@@ -533,31 +533,63 @@ impl PolicyValue {
     }
 }
 
-/// Reject common template and shell-interpolation marker tokens (`$(`, `${`, `{{`, `}}`, `` ` ``,
-/// NUL) in static policy strings as a data-DSL hygiene guard.
+/// Validate a strict semantic/opaque resource `schema_version` token.
+///
+/// Admits non-empty tokens up to 64 bytes starting with an ASCII alphanumeric character and
+/// containing only ASCII alphanumerics plus `.`, `-`, `_`, and `+` (rejecting whitespace, control
+/// bytes, quotes, backticks, `%`, and interpolation markers).
+pub(crate) fn is_valid_schema_version(version: &str) -> bool {
+    let bytes = version.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    bytes.len() <= 64
+        && first.is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'-' | b'_' | b'+'))
+}
+
+/// Reject common template/shell-interpolation marker tokens (`$(`, `${`, `{{`, `}}`, `` ` ``),
+/// disallowed control characters (all C0 controls other than `\n` and `\t`, plus DEL), and
+/// Unicode bidirectional override/isolate controls in static policy strings as a data-DSL hygiene
+/// guard.
 ///
 /// # Security Boundary
 ///
-/// This lexical guard is **not** a general command-injection or shell-escaping defense: literal
-/// text may legitimately carry other shell metacharacters, and downstream mechanisms that accept
-/// structured text MUST enforce resource-schema-specific typed validation and pass values strictly
-/// as data (argv/typed APIs) rather than invoking a shell or template expander. Any boundary that
-/// intentionally evaluates expansion syntax must define and test its own strict grammar.
+/// Legitimate multiline text may contain `\n` and `\t`; single-line or structured-text resource
+/// schemas MUST enforce their own stricter resource-boundary grammar (for example rejecting `\n`,
+/// `\t`, or `%VAR%` expansion syntax where the target resource treats them specially) and pass
+/// values strictly as typed data rather than invoking a shell or template expander.
 ///
 /// # Errors
 ///
-/// Returns [`PolicyError::ForbiddenExecutableExpression`] if any interpolation marker is detected.
+/// Returns [`PolicyError::ForbiddenExecutableExpression`] if any interpolation marker, disallowed
+/// control character, or Unicode bidi control character is detected.
 pub fn reject_executable_expression(setting_key: &str, text: &str) -> Result<(), PolicyError> {
     if text.contains("$(")
         || text.contains("${")
         || text.contains("{{")
         || text.contains("}}")
         || text.contains('`')
-        || text.contains('\0')
     {
         return Err(PolicyError::ForbiddenExecutableExpression(
             setting_key.to_owned(),
         ));
+    }
+    for ch in text.chars() {
+        let cp = u32::from(ch);
+        let disallowed_control = (cp < 0x20 && ch != '\n' && ch != '\t')
+            || cp == 0x7F
+            || matches!(
+                cp,
+                0x202A..=0x202E | 0x2066..=0x2069 | 0x200E | 0x200F | 0x061C
+            );
+        if disallowed_control {
+            return Err(PolicyError::ForbiddenExecutableExpression(
+                setting_key.to_owned(),
+            ));
+        }
     }
     Ok(())
 }
@@ -582,6 +614,10 @@ pub struct PolicySetting {
     /// Pinned resource identifier declared in [`PolicyRevision::resource_pins`].
     pub resource_id: String,
     /// Optional compliance control mapping identifiers linked to this setting.
+    ///
+    /// Treated as a set: duplicate entries are rejected by [`PolicyRevision::validate`] and
+    /// canonical serialization sorts entries lexicographically so order does not alter
+    /// [`PolicyRevision::content_digest`].
     pub compliance_mappings: Vec<String>,
 }
 
@@ -666,10 +702,7 @@ impl PolicyRevision {
                     value: pin.resource_id.clone(),
                 });
             }
-            if pin.schema_version.is_empty()
-                || pin.schema_version.len() > 64
-                || !pin.schema_version.bytes().all(|b| b.is_ascii_graphic())
-            {
+            if !is_valid_schema_version(&pin.schema_version) {
                 return Err(PolicyError::InvalidDocument(format!(
                     "resource `{pin_key}` has invalid schema_version"
                 )));
@@ -734,12 +767,19 @@ impl PolicyRevision {
                     found: setting.compliance_mappings.len(),
                 });
             }
+            let mut seen_mappings: BTreeSet<&str> = BTreeSet::new();
             for mapping in &setting.compliance_mappings {
                 if !is_canonical_identifier(mapping) {
                     return Err(PolicyError::InvalidIdentifier {
                         field: "compliance_mappings",
                         value: mapping.clone(),
                     });
+                }
+                if !seen_mappings.insert(mapping.as_str()) {
+                    return Err(PolicyError::InvalidDocument(format!(
+                        "setting `{}` contains duplicate compliance mapping `{mapping}`",
+                        setting.key
+                    )));
                 }
             }
         }
@@ -848,11 +888,11 @@ impl PolicyRevision {
                 "resource_id".to_owned(),
                 JsonValue::String(s.resource_id.clone()),
             );
-            let mappings: Vec<JsonValue> = s
-                .compliance_mappings
-                .iter()
-                .cloned()
-                .map(JsonValue::String)
+            let sorted_mappings: BTreeSet<&str> =
+                s.compliance_mappings.iter().map(String::as_str).collect();
+            let mappings: Vec<JsonValue> = sorted_mappings
+                .into_iter()
+                .map(|m| JsonValue::String(m.to_owned()))
                 .collect();
             so.insert("compliance_mappings".to_owned(), JsonValue::Array(mappings));
             settings_obj.insert(setting_key.clone(), JsonValue::Object(so));
@@ -3031,6 +3071,75 @@ mod tests {
                 .collect(),
         };
         exact_in.validate(&schema)?;
+        Ok(())
+    }
+
+    #[test]
+    fn schema_version_grammar_mapping_set_semantics_and_control_bidi_guards()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Schema version strict token grammar.
+        assert!(is_valid_schema_version("1.0.0"));
+        assert!(is_valid_schema_version("2026.12-rc_1+build2"));
+        assert!(is_valid_schema_version(&"a".repeat(64)));
+        for bad in [
+            "",
+            &"a".repeat(65),
+            ".1.0",
+            "-1.0",
+            "${ver}",
+            "1.0%PATH%",
+            "1.0 2.0",
+            "1.0;rm",
+            "1.0`id`",
+        ] {
+            assert!(
+                !is_valid_schema_version(bad),
+                "expected invalid schema_version `{bad}` to be rejected"
+            );
+        }
+
+        // Control and bidi character guards permit legitimate multiline text (\n, \t) while
+        // rejecting CR, bell, DEL, and Unicode bidi overrides/isolates.
+        reject_executable_expression("banner", "line one\n\tline two")?;
+        for bad_text in [
+            "line\rone",
+            "bell\x07text",
+            "del\x7ftext",
+            &format!("safe{}spoof", char::from_u32(0x202E).unwrap_or('\0')),
+            &format!("safe{}isolate", char::from_u32(0x2066).unwrap_or('\0')),
+            &format!("safe{}rtl", char::from_u32(0x200F).unwrap_or('\0')),
+            &format!("safe{}alm", char::from_u32(0x061C).unwrap_or('\0')),
+        ] {
+            assert!(matches!(
+                reject_executable_expression("banner", bad_text),
+                Err(PolicyError::ForbiddenExecutableExpression(ref k)) if k == "banner"
+            ));
+        }
+
+        // Compliance mappings obey canonical set semantics: [a, b] and [b, a] produce identical
+        // canonical JSON and content digests, while duplicates [a, b, a] fail closed.
+        let mut rev_ab = sample_revision()?;
+        let mut rev_ba = sample_revision()?;
+        let mut rev_dup = sample_revision()?;
+        if let Some(s) = rev_ab.settings.get_mut("kernel.kptr_restrict") {
+            s.compliance_mappings = vec!["ctrl.a".to_owned(), "ctrl.b".to_owned()];
+        }
+        if let Some(s) = rev_ba.settings.get_mut("kernel.kptr_restrict") {
+            s.compliance_mappings = vec!["ctrl.b".to_owned(), "ctrl.a".to_owned()];
+        }
+        if let Some(s) = rev_dup.settings.get_mut("kernel.kptr_restrict") {
+            s.compliance_mappings = vec![
+                "ctrl.a".to_owned(),
+                "ctrl.b".to_owned(),
+                "ctrl.a".to_owned(),
+            ];
+        }
+        assert_eq!(rev_ab.to_canonical_json()?, rev_ba.to_canonical_json()?);
+        assert_eq!(rev_ab.content_digest()?, rev_ba.content_digest()?);
+        assert!(matches!(
+            rev_dup.validate(),
+            Err(PolicyError::InvalidDocument(_))
+        ));
         Ok(())
     }
 }

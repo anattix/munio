@@ -10,8 +10,14 @@
 //!   closed with [`MergeError::DuplicatePrecedence`].
 //! - **Inheritance and enforcement:** A `block_inheritance` boundary eliminates non-enforced
 //!   ancestor contributions (`scope_depth < block_depth`), while `enforced` ancestors survive and
-//!   override non-enforced descendants. Conflicting enforced values in [`ordered_last_writer`]
-//!   fail closed with [`MergeError::EnforcedConflict`].
+//!   override all non-enforced contributions **before** the merge operator runs. Consequently,
+//!   restrictive operators ([`deny_overrides`], [`intersection`], [`most_restrictive`]) apply
+//!   strictly to the surviving active set: when an enforced ancestor declares `Allow` and a
+//!   non-enforced descendant declares `Deny`, the non-enforced `Deny` is eliminated with
+//!   [`EliminationReason::OverriddenByEnforced`] and the active set yields `Allow`. Callers that
+//!   need an un-overridable denial must mark the denying assignment `enforced = true`.
+//!   Conflicting enforced values in [`ordered_last_writer`] fail closed with
+//!   [`MergeError::EnforcedConflict`].
 //! - **Context separation:** Device and user setting contexts cannot be mixed in a single merge
 //!   evaluation ([`MergeError::ContextMismatch`]). Device security restrictions dominate user
 //!   entitlements via [`evaluate_entitlement_with_device_restriction`].
@@ -644,6 +650,14 @@ pub fn ordered_last_writer<K: Ord + Clone, V: Eq + Clone>(
 ///
 /// Any active [`EffectDecision::Deny`] contribution yields [`EffectDecision::Deny`]. Adding a
 /// deny contribution to the active set can never flip the outcome to [`EffectDecision::Allow`].
+///
+/// # Enforcement Precedence
+///
+/// Inheritance filtering runs before operator evaluation: if at least one contribution is
+/// `enforced = true`, all non-enforced contributions (including non-enforced `Deny` entries) are
+/// eliminated with [`EliminationReason::OverriddenByEnforced`]. Monotonicity therefore applies to
+/// the active set after enforcement filtering; an enforced `Allow` combined with a non-enforced
+/// `Deny` evaluates to `Allow`, whereas an enforced `Deny` always overrides an enforced `Allow`.
 ///
 /// # Errors
 ///
@@ -2711,5 +2725,61 @@ mod tests {
                 found: MAX_SET_ELEMENTS + 1,
             })
         );
+    }
+
+    #[test]
+    fn mixed_enforcement_restrictive_operators_filter_non_enforced_before_merge() {
+        // Enforced Allow + non-enforced Deny: enforcement filtering removes the non-enforced Deny
+        // before deny_overrides evaluates the active set, yielding Allow with an explicit
+        // OverriddenByEnforced trace entry.
+        let enforced_allow = Contribution {
+            key: key(0, 1, "enforced-allow"),
+            context: SettingContext::Device,
+            enforced: true,
+            value: EffectDecision::Allow,
+        };
+        let unenforced_deny = Contribution {
+            key: key(2, 1, "unenforced-deny"),
+            context: SettingContext::Device,
+            enforced: false,
+            value: EffectDecision::Deny,
+        };
+        let allow_out = deny_overrides(
+            &[enforced_allow.clone(), unenforced_deny.clone()],
+            SettingContext::Device,
+            None,
+        );
+        assert!(matches!(
+            &allow_out,
+            Ok(MergeOutcome {
+                effective: EffectDecision::Allow,
+                winning_keys,
+                eliminated,
+            }) if winning_keys == &[key(0, 1, "enforced-allow")]
+                && eliminated.len() == 1
+                && eliminated[0].key == key(2, 1, "unenforced-deny")
+                && eliminated[0].reason == EliminationReason::OverriddenByEnforced
+        ));
+
+        // Adding an enforced Deny keeps both contributions in the active set, where Deny wins.
+        let enforced_deny = Contribution {
+            key: key(1, 1, "enforced-deny"),
+            context: SettingContext::Device,
+            enforced: true,
+            value: EffectDecision::Deny,
+        };
+        let deny_out = deny_overrides(
+            &[enforced_allow, unenforced_deny, enforced_deny],
+            SettingContext::Device,
+            None,
+        );
+        assert!(matches!(
+            &deny_out,
+            Ok(MergeOutcome {
+                effective: EffectDecision::Deny,
+                winning_keys,
+                ..
+            }) if winning_keys == &[key(1, 1, "enforced-deny")]
+        ));
     }
 }

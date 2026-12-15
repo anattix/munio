@@ -20,9 +20,9 @@ use munio_contracts::plan::{
 use munio_crypto::digest::{try_sha256, try_sha256_domain};
 use munio_kernel::merge::{
     Contribution, EffectDecision, EliminatedContribution, EliminationReason,
-    ExclusiveRootContribution, MergeError, MergeOperator, PartialOrder, PrecedenceKey,
-    SettingContext, deny_overrides, first_root_exclusive, intersection, most_restrictive,
-    ordered_last_writer, union,
+    ExclusiveRootContribution, MAX_MERGE_CONTRIBUTIONS, MergeError, MergeOperator, PartialOrder,
+    PrecedenceKey, SettingContext, deny_overrides, first_root_exclusive, intersection,
+    most_restrictive, ordered_last_writer, union,
 };
 use munio_kernel::planner::compile_plan;
 
@@ -683,11 +683,7 @@ pub fn extract_action_resource_schema_pin(
         }
     };
     let schema_version = match action.extra_fields.get("schema_version") {
-        Some(JsonValue::String(s))
-            if !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_graphic()) =>
-        {
-            s.clone()
-        }
+        Some(JsonValue::String(s)) if crate::document::is_valid_schema_version(s) => s.clone(),
         _ => {
             return Err(PolicyError::ResourceSchemaPinMismatch {
                 resource_id,
@@ -727,6 +723,12 @@ pub fn extract_action_resource_schema_pin(
             });
         }
     };
+    if assertion_only && supports_delete {
+        return Err(PolicyError::ResourceSchemaPinMismatch {
+            resource_id,
+            reason: "assertion_only resource cannot declare supports_delete".to_owned(),
+        });
+    }
     let prediction_fidelity = match action.extra_fields.get("prediction_fidelity") {
         Some(JsonValue::String(raw)) => PredictionFidelity::parse(raw).ok_or_else(|| {
             PolicyError::ResourceSchemaPinMismatch {
@@ -771,33 +773,86 @@ pub struct EliminatedSetting {
 }
 
 /// Complete deterministic output of [`compile_policy_plan`].
+///
+/// All fields are sealed behind read-only accessors so downstream consumers cannot mutate
+/// compiled plan metadata out of sync with [`Self::compiled_plan`] or [`Self::plan_digest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledPolicyBundle {
-    /// Owning tenant identifier.
-    pub tenant_id: TenantId,
-    /// Target scope identifier.
-    pub target_scope_id: String,
-    /// Lifecycle mode enforced during compilation.
-    pub lifecycle_mode: PolicyLifecycleMode,
-    /// Validated drift schedule.
-    pub drift_schedule: DriftSchedule,
-    /// Scope and predicate resolution trace.
-    pub scope_resolution: ScopeResolution,
-    /// Effective merged settings keyed by canonical setting key.
-    pub effective_settings: BTreeMap<String, CompiledSetting>,
-    /// Settings whose contributions were completely eliminated by `block_inheritance`, keyed by
-    /// canonical setting key.
-    pub eliminated_settings: BTreeMap<String, EliminatedSetting>,
-    /// Unassignment diagnostics for settings removed since prior convergence.
-    pub unassign_diagnostics: Vec<UnassignDiagnostic>,
-    /// Kernel-normalized canonical [`CompiledPlan`].
-    pub compiled_plan: CompiledPlan,
-    /// Raw SHA-256 digest of [`CompiledPlan::canonical_bytes`] (preserving the canonical plan
-    /// digest contract via checked [`try_sha256`]).
-    pub plan_digest: Sha256Digest,
+    tenant_id: TenantId,
+    target_scope_id: String,
+    lifecycle_mode: PolicyLifecycleMode,
+    drift_schedule: DriftSchedule,
+    scope_resolution: ScopeResolution,
+    effective_settings: BTreeMap<String, CompiledSetting>,
+    eliminated_settings: BTreeMap<String, EliminatedSetting>,
+    unassign_diagnostics: Vec<UnassignDiagnostic>,
+    compiled_plan: CompiledPlan,
+    plan_digest: Sha256Digest,
 }
 
 impl CompiledPolicyBundle {
+    /// Owning tenant identifier.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Target scope identifier.
+    #[must_use]
+    pub fn target_scope_id(&self) -> &str {
+        &self.target_scope_id
+    }
+
+    /// Lifecycle mode enforced during compilation.
+    #[must_use]
+    pub const fn lifecycle_mode(&self) -> PolicyLifecycleMode {
+        self.lifecycle_mode
+    }
+
+    /// Validated drift schedule.
+    #[must_use]
+    pub const fn drift_schedule(&self) -> DriftSchedule {
+        self.drift_schedule
+    }
+
+    /// Scope and predicate resolution trace.
+    #[must_use]
+    pub const fn scope_resolution(&self) -> &ScopeResolution {
+        &self.scope_resolution
+    }
+
+    /// Effective merged settings keyed by canonical setting key.
+    #[must_use]
+    pub const fn effective_settings(&self) -> &BTreeMap<String, CompiledSetting> {
+        &self.effective_settings
+    }
+
+    /// Settings whose contributions were completely eliminated by `block_inheritance`, keyed by
+    /// canonical setting key.
+    #[must_use]
+    pub const fn eliminated_settings(&self) -> &BTreeMap<String, EliminatedSetting> {
+        &self.eliminated_settings
+    }
+
+    /// Unassignment diagnostics for settings removed since prior convergence.
+    #[must_use]
+    pub fn unassign_diagnostics(&self) -> &[UnassignDiagnostic] {
+        &self.unassign_diagnostics
+    }
+
+    /// Kernel-normalized canonical [`CompiledPlan`].
+    #[must_use]
+    pub const fn compiled_plan(&self) -> &CompiledPlan {
+        &self.compiled_plan
+    }
+
+    /// Raw SHA-256 digest of [`CompiledPlan::canonical_bytes`] (preserving the canonical plan
+    /// digest contract via checked [`try_sha256`]).
+    #[must_use]
+    pub const fn plan_digest(&self) -> Sha256Digest {
+        self.plan_digest
+    }
+
     /// Produce a deterministic human- and machine-readable explain summary of winning and
     /// eliminated contributions per setting (including settings fully eliminated by
     /// `block_inheritance`).
@@ -918,10 +973,7 @@ fn validate_resource_schema_pin(
             value: pin.resource_id.clone(),
         });
     }
-    if pin.schema_version.is_empty()
-        || pin.schema_version.len() > 64
-        || !pin.schema_version.bytes().all(|b| b.is_ascii_graphic())
-    {
+    if !crate::document::is_valid_schema_version(&pin.schema_version) {
         return Err(PolicyError::InvalidDocument(format!(
             "resource `{}` has invalid schema_version",
             pin.resource_id
@@ -1040,6 +1092,12 @@ pub fn compile_policy_plan(
         None
     };
 
+    // Share one validated-revision & digest cache across unknown-predicate inspection, matched
+    // assignment collection, and prior ownership-ledger authentication so each revision is
+    // validated and canonical-hashed at most once per compilation.
+    let mut validated_revisions: BTreeMap<(&str, u64), (&PolicyRevision, Sha256Digest)> =
+        BTreeMap::new();
+
     // Inspect all unknown-predicate assignments before compilation so uncertain targeting never
     // silently bypasses restrictive constraints or triggers destructive unassignment reverts.
     let mut uncertain_setting_keys: BTreeSet<String> = BTreeSet::new();
@@ -1054,28 +1112,19 @@ pub fn compile_policy_plan(
                 skipped.assignment_id
             )));
         };
-        let rev_key = (assignment.policy_id.clone(), assignment.policy_revision);
-        let Some(revision) = req.revisions.get(&rev_key) else {
-            return Err(PolicyError::InvalidPredicate(format!(
-                "unknown-predicate assignment `{}` references unavailable revision `{}@{}`",
-                skipped.assignment_id, assignment.policy_id, assignment.policy_revision
-            )));
-        };
-        if revision.tenant_id != req.tenant_id {
-            return Err(PolicyError::CrossTenantViolation);
-        }
-        if revision.policy_id != assignment.policy_id
-            || revision.revision != assignment.policy_revision
-        {
-            return Err(PolicyError::InvalidDocument(format!(
-                "revision map entry `{}@{}` does not match revision body `{}@{}`",
-                assignment.policy_id,
-                assignment.policy_revision,
-                revision.policy_id,
-                revision.revision
-            )));
-        }
-        revision.validate()?;
+        let (revision, _revision_digest) = load_validated_revision(
+            req.revisions,
+            &req.tenant_id,
+            &assignment.policy_id,
+            assignment.policy_revision,
+            || {
+                PolicyError::InvalidPredicate(format!(
+                    "unknown-predicate assignment `{}` references unavailable revision `{}@{}`",
+                    skipped.assignment_id, assignment.policy_id, assignment.policy_revision
+                ))
+            },
+            &mut validated_revisions,
+        )?;
         for (setting_key, setting) in &revision.settings {
             uncertain_setting_keys.insert(setting_key.clone());
             if req.unknown_predicate_policy == UnknownPredicatePolicy::FailClosedRestrictive
@@ -1097,43 +1146,43 @@ pub fn compile_policy_plan(
     // Collect contributions per setting key across all matched assignments.
     let mut grouped: BTreeMap<String, Vec<CollectedContribution<'_>>> = BTreeMap::new();
     for matched in &scope_resolution.matched {
-        let rev_key = (matched.policy_id.clone(), matched.policy_revision);
-        let revision = req.revisions.get(&rev_key).ok_or_else(|| {
-            PolicyError::InvalidDocument(format!(
-                "assignment `{}` references missing revision `{}@{}`",
-                matched.precedence.assignment_id, matched.policy_id, matched.policy_revision
-            ))
-        })?;
-        if revision.tenant_id != req.tenant_id {
-            return Err(PolicyError::CrossTenantViolation);
-        }
-        if revision.policy_id != matched.policy_id || revision.revision != matched.policy_revision {
-            return Err(PolicyError::InvalidDocument(format!(
-                "revision map entry `{}@{}` does not match revision body `{}@{}`",
-                matched.policy_id, matched.policy_revision, revision.policy_id, revision.revision
-            )));
-        }
-        revision.validate()?;
-        let revision_digest = revision.content_digest()?;
+        let (revision, revision_digest) = load_validated_revision(
+            req.revisions,
+            &req.tenant_id,
+            &matched.policy_id,
+            matched.policy_revision,
+            || {
+                PolicyError::InvalidDocument(format!(
+                    "assignment `{}` references missing revision `{}@{}`",
+                    matched.precedence.assignment_id, matched.policy_id, matched.policy_revision
+                ))
+            },
+            &mut validated_revisions,
+        )?;
 
         for (setting_key, setting) in &revision.settings {
             let pin = revision
                 .resource_pins
                 .get(&setting.resource_id)
                 .ok_or_else(|| PolicyError::UnpinnedResourceSchema(setting.resource_id.clone()))?;
-            grouped
-                .entry(setting_key.clone())
-                .or_default()
-                .push(CollectedContribution {
-                    precedence: matched.precedence.clone(),
-                    enforced: matched.enforced,
-                    policy_id: &matched.policy_id,
-                    policy_revision: matched.policy_revision,
-                    content_digest: revision_digest,
-                    lifecycle_mode: revision.lifecycle_mode,
-                    setting,
-                    schema_pin: pin,
+            let bucket = grouped.entry(setting_key.clone()).or_default();
+            if bucket.len() >= MAX_MERGE_CONTRIBUTIONS {
+                return Err(PolicyError::BoundExceeded {
+                    collection: "merge_contributions",
+                    max: MAX_MERGE_CONTRIBUTIONS,
+                    found: bucket.len() + 1,
                 });
+            }
+            bucket.push(CollectedContribution {
+                precedence: matched.precedence.clone(),
+                enforced: matched.enforced,
+                policy_id: &matched.policy_id,
+                policy_revision: matched.policy_revision,
+                content_digest: revision_digest,
+                lifecycle_mode: revision.lifecycle_mode,
+                setting,
+                schema_pin: pin,
+            });
         }
     }
 
@@ -1171,8 +1220,6 @@ pub fn compile_policy_plan(
 
     // Enforce cross-compilation mechanism/resource/single-owner continuity against all active
     // records in the authenticated ownership ledger (even if omitted from prior_managed_settings).
-    let mut validated_prior_revs: BTreeMap<(&str, u64), (&PolicyRevision, Sha256Digest)> =
-        BTreeMap::new();
     if let Some(ledger) = req.verified_ownership_ledger {
         for (setting_key, rec) in ledger.active_records() {
             if let Some(current) = effective_settings.get(setting_key) {
@@ -1181,7 +1228,7 @@ pub fn compile_policy_plan(
                         req,
                         setting_key,
                         rec,
-                        &mut validated_prior_revs,
+                        &mut validated_revisions,
                     )?;
                 check_cross_compilation_transition(
                     setting_key,
@@ -1243,7 +1290,7 @@ pub fn compile_policy_plan(
                         req,
                         &prior.setting_key,
                         rec,
-                        &mut validated_prior_revs,
+                        &mut validated_revisions,
                     )?;
                 verify_prior_matches_authenticated(prior, prior_rev, prior_setting, prior_pin)?;
             } else {
@@ -1264,7 +1311,7 @@ pub fn compile_policy_plan(
                     req,
                     &prior.setting_key,
                     rec,
-                    &mut validated_prior_revs,
+                    &mut validated_revisions,
                 )?;
             verify_prior_matches_authenticated(prior, prior_rev, prior_setting, prior_pin)?;
             match prior_setting.unassign_behavior {
@@ -1582,11 +1629,44 @@ pub fn compile_policy_plan(
     })
 }
 
-fn authenticate_prior_ledger_record<'a>(
+fn load_validated_revision<'a, 'k>(
+    revisions: &'a BTreeMap<(String, u64), PolicyRevision>,
+    tenant_id: &TenantId,
+    policy_id: &'k str,
+    policy_revision: u64,
+    missing_err: impl FnOnce() -> PolicyError,
+    cache: &mut BTreeMap<(&'k str, u64), (&'a PolicyRevision, Sha256Digest)>,
+) -> Result<(&'a PolicyRevision, Sha256Digest), PolicyError>
+where
+    'a: 'k,
+{
+    if let Some(&cached) = cache.get(&(policy_id, policy_revision)) {
+        return Ok(cached);
+    }
+    let rev_key = (policy_id.to_owned(), policy_revision);
+    let Some(rev) = revisions.get(&rev_key) else {
+        return Err(missing_err());
+    };
+    if rev.tenant_id != *tenant_id {
+        return Err(PolicyError::CrossTenantViolation);
+    }
+    if rev.policy_id != policy_id || rev.revision != policy_revision {
+        return Err(PolicyError::InvalidDocument(format!(
+            "revision map entry `{policy_id}@{policy_revision}` does not match revision body `{}@{}`",
+            rev.policy_id, rev.revision
+        )));
+    }
+    rev.validate()?;
+    let digest = rev.content_digest()?;
+    cache.insert((rev.policy_id.as_str(), rev.revision), (rev, digest));
+    Ok((rev, digest))
+}
+
+fn authenticate_prior_ledger_record<'a, 'k>(
     req: &PolicyCompileRequest<'a>,
     setting_key: &str,
     rec: &'a crate::prune::VerifiedOwnershipRecord,
-    cache: &mut BTreeMap<(&'a str, u64), (&'a PolicyRevision, Sha256Digest)>,
+    cache: &mut BTreeMap<(&'k str, u64), (&'a PolicyRevision, Sha256Digest)>,
 ) -> Result<
     (
         &'a PolicyRevision,
@@ -1595,36 +1675,33 @@ fn authenticate_prior_ledger_record<'a>(
         &'a ResourceSchemaPin,
     ),
     PolicyError,
-> {
-    let cache_key = (rec.policy_id(), rec.policy_revision());
-    let (prior_rev, prior_rev_digest) = if let Some(&cached) = cache.get(&cache_key) {
-        cached
-    } else {
-        let rev_key = (rec.policy_id().to_owned(), rec.policy_revision());
-        let Some(rev) = req.revisions.get(&rev_key) else {
-            return Err(PolicyError::PrunePreconditionUncertain(format!(
+>
+where
+    'a: 'k,
+{
+    let (prior_rev, prior_rev_digest) = load_validated_revision(
+        req.revisions,
+        &req.tenant_id,
+        rec.policy_id(),
+        rec.policy_revision(),
+        || {
+            PolicyError::PrunePreconditionUncertain(format!(
                 "active ownership ledger record for `{setting_key}` references unavailable prior revision `{}@{}`",
                 rec.policy_id(),
                 rec.policy_revision()
-            )));
-        };
-        if rev.tenant_id != req.tenant_id {
-            return Err(PolicyError::CrossTenantViolation);
-        }
-        if rev.policy_id != rec.policy_id() || rev.revision != rec.policy_revision() {
-            return Err(PolicyError::InvalidDocument(format!(
-                "prior revision map entry `{}@{}` does not match revision body `{}@{}`",
-                rec.policy_id(),
-                rec.policy_revision(),
-                rev.policy_id,
-                rev.revision
-            )));
-        }
-        rev.validate()?;
-        let digest = rev.content_digest()?;
-        cache.insert(cache_key, (rev, digest));
-        (rev, digest)
-    };
+            ))
+        },
+        cache,
+    )?;
+    if prior_rev_digest != rec.policy_content_digest() {
+        return Err(PolicyError::PrunePreconditionUncertain(format!(
+            "authenticated prior revision `{}@{}` content digest `{}` does not match ownership ledger digest `{}`",
+            rec.policy_id(),
+            rec.policy_revision(),
+            prior_rev_digest.to_hex(),
+            rec.policy_content_digest().to_hex(),
+        )));
+    }
     let Some(prior_setting) = prior_rev.settings.get(setting_key) else {
         return Err(PolicyError::PrunePreconditionUncertain(format!(
             "authenticated prior revision `{}@{}` does not define setting `{setting_key}`",
@@ -2251,32 +2328,52 @@ mod tests {
 
     fn make_verified_ledger(
         tenant_id: TenantId,
+        revisions: &BTreeMap<(String, u64), PolicyRevision>,
         active_entries: &[(&str, &str)],
     ) -> Result<VerifiedOwnershipLedger, Box<dyn std::error::Error>> {
-        make_verified_ledger_for_target(tenant_id, "dev-01", "policy-settings", active_entries)
+        make_verified_ledger_for_target(
+            tenant_id,
+            "dev-01",
+            "policy-settings",
+            revisions,
+            active_entries,
+        )
     }
 
     fn make_verified_ledger_for_target(
         tenant_id: TenantId,
         target_scope_id: &str,
         scope_family: &str,
+        revisions: &BTreeMap<(String, u64), PolicyRevision>,
         active_entries: &[(&str, &str)],
     ) -> Result<VerifiedOwnershipLedger, Box<dyn std::error::Error>> {
         let with_policies: Vec<(&str, &str, &str, u64)> = active_entries
             .iter()
             .map(|(obj, owner)| (*obj, *owner, "pol.prior", 1))
             .collect();
-        make_verified_ledger_with_policies(tenant_id, target_scope_id, scope_family, &with_policies)
+        make_verified_ledger_with_policies(
+            tenant_id,
+            target_scope_id,
+            scope_family,
+            revisions,
+            &with_policies,
+        )
     }
 
     fn make_verified_ledger_with_policies(
         tenant_id: TenantId,
         target_scope_id: &str,
         scope_family: &str,
+        revisions: &BTreeMap<(String, u64), PolicyRevision>,
         active_entries: &[(&str, &str, &str, u64)],
     ) -> Result<VerifiedOwnershipLedger, Box<dyn std::error::Error>> {
         let mut records = BTreeMap::new();
         for (obj_id, owner, policy_id, policy_revision) in active_entries {
+            let policy_content_digest =
+                match revisions.get(&((*policy_id).to_owned(), *policy_revision)) {
+                    Some(rev) => rev.content_digest()?,
+                    None => sha256(format!("{policy_id}@{policy_revision}").as_bytes()),
+                };
             records.insert(
                 (*obj_id).to_owned(),
                 OwnershipLedgerRecord {
@@ -2285,7 +2382,9 @@ mod tests {
                     owner: (*owner).to_owned(),
                     policy_id: (*policy_id).to_owned(),
                     policy_revision: *policy_revision,
+                    policy_content_digest,
                     expected_digest: sha256(obj_id.as_bytes()),
+                    recorded_epoch: 1,
                     deleted_tombstone: false,
                 },
             );
@@ -2296,6 +2395,7 @@ mod tests {
             scope_family: scope_family.to_owned(),
             epoch: 3,
             signer: "ledger-signer-1".to_owned(),
+            ancestor_generations: BTreeMap::new(),
             records,
             signature_bytes: Vec::new(),
         };
@@ -2555,7 +2655,11 @@ mod tests {
             ResourceMechanism::LinuxDropIn,
             &prior[..1],
         );
-        let ledger = make_verified_ledger(tid.clone(), &[("old.owned.setting", "sec-team")])?;
+        let ledger = make_verified_ledger(
+            tid.clone(),
+            &revisions,
+            &[("old.owned.setting", "sec-team")],
+        )?;
         let schema = BTreeSet::new();
         let facts = BTreeMap::new();
         let schedule = DriftSchedule {
@@ -2606,9 +2710,15 @@ mod tests {
         let bundle = compile_policy_plan(&req_auth)?;
 
         // MostRestrictive picks rank 0 (most restrictive).
+        assert_eq!(bundle.tenant_id(), &tenant_a());
+        assert_eq!(bundle.target_scope_id(), "dev-01");
+        assert_eq!(bundle.lifecycle_mode(), PolicyLifecycleMode::AutoCorrect);
+        assert_eq!(bundle.drift_schedule(), schedule);
+        assert_eq!(bundle.scope_resolution().matched.len(), 2);
+        assert!(bundle.eliminated_settings().is_empty());
         assert_eq!(
             bundle
-                .effective_settings
+                .effective_settings()
                 .get("tls.min_version")
                 .map(|s| &s.effective_value),
             Some(&PolicyValue::OrderedRank {
@@ -2619,16 +2729,20 @@ mod tests {
         // DenyOverrides picks Deny even though site allowed.
         assert_eq!(
             bundle
-                .effective_settings
+                .effective_settings()
                 .get("usb.storage")
                 .map(|s| &s.effective_value),
             Some(&PolicyValue::Effect(EffectDecision::Deny))
         );
-        assert_eq!(bundle.unassign_diagnostics.len(), 3);
-        assert_eq!(bundle.compiled_plan.snapshot().actions.len(), 3);
+        assert_eq!(bundle.unassign_diagnostics().len(), 3);
+        assert_eq!(bundle.compiled_plan().snapshot().actions.len(), 3);
+        assert_eq!(
+            bundle.plan_digest(),
+            try_sha256(bundle.compiled_plan().canonical_bytes())?
+        );
         assert!(
             bundle
-                .compiled_plan
+                .compiled_plan()
                 .snapshot()
                 .actions
                 .iter()
@@ -3192,6 +3306,7 @@ mod tests {
         );
         let ledger = make_verified_ledger(
             tid.clone(),
+            &revisions,
             &[("tls.ciphers", "sec-root"), ("old.removed", "sec-root")],
         )?;
 
@@ -4142,6 +4257,7 @@ mod tests {
             tid.clone(),
             "dev-root",
             "policy-settings",
+            &revisions,
             &ledger_refs,
         )?;
         let empty_schema = BTreeSet::new();
@@ -4571,6 +4687,7 @@ mod tests {
             tenant_a(),
             "dev-child",
             "policy-settings",
+            &revisions,
             &[("setting.parent_only", "parent-owner")],
         )?;
 
@@ -5232,6 +5349,7 @@ mod tests {
             tid.clone(),
             "dev-01",
             "policy-settings",
+            &revisions,
             &[
                 ("prior.mon", "sec-root", "pol.prior.mon", 1),
                 ("prior.audit", "sec-root", "pol.prior.audit", 1),
@@ -5647,7 +5765,11 @@ mod tests {
             1_000,
             approved_from_revisions(&revisions)?,
         )?;
-        let ledger = make_verified_ledger(tid.clone(), &[("setting.prior.uncertain", "sec-root")])?;
+        let ledger = make_verified_ledger(
+            tid.clone(),
+            &revisions,
+            &[("setting.prior.uncertain", "sec-root")],
+        )?;
         let asgs_prior = vec![
             PolicyAssignment {
                 assignment_id: "asg.base".to_owned(),
@@ -5860,64 +5982,6 @@ mod tests {
             target_predicate: None,
         }];
 
-        // Build a verified ledger with: one Active matching owner, one Active wrong owner,
-        // and one Tombstoned entry.
-        let mut records = BTreeMap::new();
-        records.insert(
-            "prior.owned".to_owned(),
-            OwnershipLedgerRecord {
-                object_id: "prior.owned".to_owned(),
-                tenant_id: tid.clone(),
-                owner: "sec-root".to_owned(),
-                policy_id: "pol.prior".to_owned(),
-                policy_revision: 1,
-                expected_digest: sha256(b"owned"),
-                deleted_tombstone: false,
-            },
-        );
-        records.insert(
-            "prior.wrong_owner".to_owned(),
-            OwnershipLedgerRecord {
-                object_id: "prior.wrong_owner".to_owned(),
-                tenant_id: tid.clone(),
-                owner: "other-team".to_owned(),
-                policy_id: "pol.prior".to_owned(),
-                policy_revision: 1,
-                expected_digest: sha256(b"wrong-owner"),
-                deleted_tombstone: false,
-            },
-        );
-        records.insert(
-            "prior.tombstoned".to_owned(),
-            OwnershipLedgerRecord {
-                object_id: "prior.tombstoned".to_owned(),
-                tenant_id: tid.clone(),
-                owner: "sec-root".to_owned(),
-                policy_id: "pol.prior".to_owned(),
-                policy_revision: 1,
-                expected_digest: sha256(b"tombstoned"),
-                deleted_tombstone: true,
-            },
-        );
-        let mut snap = OwnershipLedgerSnapshot {
-            tenant_id: tid.clone(),
-            target_scope_id: "dev-01".to_owned(),
-            scope_family: "policy-settings".to_owned(),
-            epoch: 7,
-            signer: "ledger-signer-1".to_owned(),
-            records,
-            signature_bytes: Vec::new(),
-        };
-        snap.signature_bytes = snap.canonical_payload_digest()?.as_bytes().to_vec();
-        let verified_ledger = VerifiedOwnershipLedger::verify(
-            &snap,
-            &LedgerFreshnessConstraint {
-                min_epoch: 1,
-                expected_digest: None,
-            },
-            &DigestLedgerVerifier,
-        )?;
-
         let expected_revert_pin = ResourceSchemaPin {
             resource_id: "res.revert.target".to_owned(),
             schema_version: "2.4.1".to_owned(),
@@ -5965,9 +6029,78 @@ mod tests {
             ResourceMechanism::LinuxDropIn,
             &priors[..1],
         );
+        let prior_policy_digest = revisions
+            .get(&("pol.prior".to_owned(), 1))
+            .ok_or("missing pol.prior@1")?
+            .content_digest()?;
+
+        // Build a verified ledger with: one Active matching owner, one Active wrong owner,
+        // and one Tombstoned entry.
+        let mut records = BTreeMap::new();
+        records.insert(
+            "prior.owned".to_owned(),
+            OwnershipLedgerRecord {
+                object_id: "prior.owned".to_owned(),
+                tenant_id: tid.clone(),
+                owner: "sec-root".to_owned(),
+                policy_id: "pol.prior".to_owned(),
+                policy_revision: 1,
+                policy_content_digest: prior_policy_digest,
+                expected_digest: sha256(b"owned"),
+                recorded_epoch: 1,
+                deleted_tombstone: false,
+            },
+        );
+        records.insert(
+            "prior.wrong_owner".to_owned(),
+            OwnershipLedgerRecord {
+                object_id: "prior.wrong_owner".to_owned(),
+                tenant_id: tid.clone(),
+                owner: "other-team".to_owned(),
+                policy_id: "pol.prior".to_owned(),
+                policy_revision: 1,
+                policy_content_digest: prior_policy_digest,
+                expected_digest: sha256(b"wrong-owner"),
+                recorded_epoch: 1,
+                deleted_tombstone: false,
+            },
+        );
+        records.insert(
+            "prior.tombstoned".to_owned(),
+            OwnershipLedgerRecord {
+                object_id: "prior.tombstoned".to_owned(),
+                tenant_id: tid.clone(),
+                owner: "sec-root".to_owned(),
+                policy_id: "pol.prior".to_owned(),
+                policy_revision: 1,
+                policy_content_digest: prior_policy_digest,
+                expected_digest: sha256(b"tombstoned"),
+                recorded_epoch: 1,
+                deleted_tombstone: true,
+            },
+        );
+        let mut snap = OwnershipLedgerSnapshot {
+            tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
+            scope_family: "policy-settings".to_owned(),
+            epoch: 7,
+            signer: "ledger-signer-1".to_owned(),
+            ancestor_generations: BTreeMap::new(),
+            records,
+            signature_bytes: Vec::new(),
+        };
+        snap.signature_bytes = snap.canonical_payload_digest()?.as_bytes().to_vec();
+        let verified_ledger = VerifiedOwnershipLedger::verify(
+            &snap,
+            &LedgerFreshnessConstraint {
+                min_epoch: 1,
+                expected_digest: None,
+            },
+            &DigestLedgerVerifier,
+        )?;
 
         // Cross-tenant verified ledger fails closed with CrossTenantViolation.
-        let other_ledger = make_verified_ledger(tid_b, &[("prior.owned", "sec-root")])?;
+        let other_ledger = make_verified_ledger(tid_b, &revisions, &[("prior.owned", "sec-root")])?;
         assert_eq!(
             compile_policy_plan(&PolicyCompileRequest {
                 tenant_id: tid.clone(),
@@ -6047,6 +6180,7 @@ mod tests {
             tid.clone(),
             "dev-01",
             "other-family",
+            &revisions,
             &[("prior.owned", "sec-root")],
         )?;
         assert!(matches!(
@@ -6077,6 +6211,7 @@ mod tests {
             tid.clone(),
             "dev-other",
             "policy-settings",
+            &revisions,
             &[("prior.owned", "sec-root")],
         )?;
         assert!(matches!(
@@ -6598,7 +6733,13 @@ mod tests {
             Err(PolicyError::ResourceSchemaPinMismatch { .. })
         ));
 
-        for bad_ver in [String::new(), "v".repeat(65), "1.0 0".to_owned()] {
+        for bad_ver in [
+            String::new(),
+            "v".repeat(65),
+            "1.0 0".to_owned(),
+            "1.0\x7f0".to_owned(),
+            "1.0\t0".to_owned(),
+        ] {
             let mut action = base_action();
             action
                 .extra_fields
@@ -6608,6 +6749,18 @@ mod tests {
                 Err(PolicyError::ResourceSchemaPinMismatch { .. })
             ));
         }
+
+        let mut bad_assert_del = base_action();
+        bad_assert_del
+            .extra_fields
+            .insert("assertion_only".to_owned(), JsonValue::Bool(true));
+        bad_assert_del
+            .extra_fields
+            .insert("supports_delete".to_owned(), JsonValue::Bool(true));
+        assert!(matches!(
+            extract_action_resource_schema_pin(&bad_assert_del),
+            Err(PolicyError::ResourceSchemaPinMismatch { .. })
+        ));
 
         // Skipped unknown-predicate assignment rejects single-field revision map mismatches
         // (matching policy_id with mismatched revision number, and vice versa).
@@ -7087,7 +7240,8 @@ mod tests {
             ResourceMechanism::LinuxDropIn,
             &prior,
         );
-        let ledger = make_verified_ledger(tid.clone(), &[("prior.uncovered", "sec-root")])?;
+        let ledger =
+            make_verified_ledger(tid.clone(), &revisions, &[("prior.uncovered", "sec-root")])?;
 
         // Authorize ONLY pol.approved@1 with its exact content digest.
         let only_approved = BTreeSet::from([ApprovedPolicyRevision {
@@ -7201,7 +7355,18 @@ mod tests {
         };
         let mut revisions = BTreeMap::new();
         revisions.insert(("pol.active".to_owned(), 1), rev_active);
-        let ledger = make_verified_ledger(tid.clone(), &[("prior.managed", "sec-root")])?;
+        let revs_missing_prior = revisions.clone();
+        insert_prior_revision(
+            &mut revisions,
+            tid.clone(),
+            "pol.prior",
+            1,
+            PolicyLifecycleMode::MonitorOnly,
+            ResourceMechanism::WindowsRegistryAdmx,
+            std::slice::from_ref(&authentic_prior),
+        );
+        let ledger =
+            make_verified_ledger(tid.clone(), &revisions, &[("prior.managed", "sec-root")])?;
         let assignments = vec![PolicyAssignment {
             assignment_id: "asg.active".to_owned(),
             tenant_id: tid.clone(),
@@ -7227,7 +7392,7 @@ mod tests {
                 verified_ownership_ledger: Some(&ledger),
                 scope_tree: &tree,
                 assignments: &assignments,
-                revisions: &revisions,
+                revisions: &revs_missing_prior,
                 pinned_schema_attributes: &BTreeSet::new(),
                 target_facts: &BTreeMap::new(),
                 partial_orders: &BTreeMap::new(),
@@ -7236,16 +7401,6 @@ mod tests {
             }),
             Err(PolicyError::PrunePreconditionUncertain(_))
         ));
-
-        insert_prior_revision(
-            &mut revisions,
-            tid.clone(),
-            "pol.prior",
-            1,
-            PolicyLifecycleMode::MonitorOnly,
-            ResourceMechanism::WindowsRegistryAdmx,
-            std::slice::from_ref(&authentic_prior),
-        );
 
         // Tampered unassign_behavior (Persist -> RemoveOnUnassign), schema_pin, or lifecycle_mode fail closed.
         let mut spoof_unassign = authentic_prior.clone();
@@ -7511,10 +7666,12 @@ mod tests {
             unassign_behavior: UnassignBehavior::Persist,
             prior_lifecycle_mode: PolicyLifecycleMode::MonitorOnly,
         };
+        let empty_revs = BTreeMap::new();
         let ledger = make_verified_ledger_with_policies(
             tid.clone(),
             "dev-01",
             "policy-settings",
+            &empty_revs,
             &[("prior.edge", "sec-root", "pol.prior.edge", 1)],
         )?;
         let rev_base = single_setting_rev(
@@ -7633,6 +7790,13 @@ mod tests {
             ResourceMechanism::LinuxDropIn,
             std::slice::from_ref(&other_prior),
         );
+        let ledger_noset = make_verified_ledger_with_policies(
+            tid.clone(),
+            "dev-01",
+            "policy-settings",
+            &revs_noset,
+            &[("prior.edge", "sec-root", "pol.prior.edge", 1)],
+        )?;
         assert!(matches!(
             compile_policy_plan(&PolicyCompileRequest {
                 tenant_id: tid.clone(),
@@ -7643,7 +7807,7 @@ mod tests {
                 auto_correct_authorization: None,
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: Some("policy-settings"),
-                verified_ownership_ledger: Some(&ledger),
+                verified_ownership_ledger: Some(&ledger_noset),
                 scope_tree: &tree,
                 assignments: &base_assignments,
                 revisions: &revs_noset,
@@ -7675,6 +7839,13 @@ mod tests {
             ResourceMechanism::LinuxDropIn,
             std::slice::from_ref(&wrong_owner_prior),
         );
+        let ledger_own = make_verified_ledger_with_policies(
+            tid.clone(),
+            "dev-01",
+            "policy-settings",
+            &revs_own,
+            &[("prior.edge", "sec-root", "pol.prior.edge", 1)],
+        )?;
         assert!(matches!(
             compile_policy_plan(&PolicyCompileRequest {
                 tenant_id: tid.clone(),
@@ -7685,10 +7856,59 @@ mod tests {
                 auto_correct_authorization: None,
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: Some("policy-settings"),
-                verified_ownership_ledger: Some(&ledger),
+                verified_ownership_ledger: Some(&ledger_own),
                 scope_tree: &tree,
                 assignments: &base_assignments,
                 revisions: &revs_own,
+                pinned_schema_attributes: &BTreeSet::new(),
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: std::slice::from_ref(&prior_entry),
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
+
+        // 3e. Substituted prior revision body (same policy_id/revision/setting/owner, different
+        // content digest) fails closed against the ledger's pinned policy_content_digest.
+        let mut revs_authentic = BTreeMap::new();
+        revs_authentic.insert(("pol.base.edge".to_owned(), 1), rev_base.clone());
+        insert_prior_revision(
+            &mut revs_authentic,
+            tid.clone(),
+            "pol.prior.edge",
+            1,
+            PolicyLifecycleMode::MonitorOnly,
+            ResourceMechanism::LinuxDropIn,
+            std::slice::from_ref(&prior_entry),
+        );
+        let ledger_authentic = make_verified_ledger_with_policies(
+            tid.clone(),
+            "dev-01",
+            "policy-settings",
+            &revs_authentic,
+            &[("prior.edge", "sec-root", "pol.prior.edge", 1)],
+        )?;
+        let mut revs_substituted = revs_authentic;
+        if let Some(rev) = revs_substituted.get_mut(&("pol.prior.edge".to_owned(), 1))
+            && let Some(setting) = rev.settings.get_mut("prior.edge")
+        {
+            setting.value = PolicyValue::Bool(false);
+        }
+        assert!(matches!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid.clone(),
+                plan_id: "plan.prior.subst".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: Some("policy-settings"),
+                verified_ownership_ledger: Some(&ledger_authentic),
+                scope_tree: &tree,
+                assignments: &base_assignments,
+                revisions: &revs_substituted,
                 pinned_schema_attributes: &BTreeSet::new(),
                 target_facts: &BTreeMap::new(),
                 partial_orders: &BTreeMap::new(),
@@ -7780,6 +8000,101 @@ mod tests {
             }),
             Err(PolicyError::MechanismOwnershipConflict { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn compiler_enforces_early_per_setting_merge_contribution_bound()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let tree = sample_tree()?;
+        let schedule = DriftSchedule {
+            interval_seconds: 600,
+            jitter_bps: 500,
+        };
+        let rev = single_setting_rev(
+            "pol.shared",
+            1,
+            "setting.bounded",
+            PolicyValue::Bool(true),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "res.bounded",
+        )?;
+        let revisions = BTreeMap::from([(("pol.shared".to_owned(), 1), rev)]);
+
+        let make_assignments =
+            |count: usize| -> Result<Vec<PolicyAssignment>, Box<dyn std::error::Error>> {
+                let mut out = Vec::with_capacity(count);
+                for idx in 0..count {
+                    out.push(PolicyAssignment {
+                        assignment_id: format!("asg.bound.{idx:03}"),
+                        tenant_id: tid.clone(),
+                        scope_id: "site-hospital".to_owned(),
+                        link_order: i64::try_from(idx)?,
+                        enforced: false,
+                        policy_id: "pol.shared".to_owned(),
+                        policy_revision: 1,
+                        target_predicate: None,
+                    });
+                }
+                Ok(out)
+            };
+
+        let at_limit = make_assignments(MAX_MERGE_CONTRIBUTIONS)?;
+        let ok_bundle = compile_policy_plan(&PolicyCompileRequest {
+            tenant_id: tid.clone(),
+            plan_id: "plan.bound.ok".to_owned(),
+            target_scope_id: "dev-01".to_owned(),
+            requested_mode: PolicyLifecycleMode::AuditStage,
+            compile_time_unix: 1_000,
+            auto_correct_authorization: None,
+            unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: None,
+            verified_ownership_ledger: None,
+            scope_tree: &tree,
+            assignments: &at_limit,
+            revisions: &revisions,
+            pinned_schema_attributes: &BTreeSet::new(),
+            target_facts: &BTreeMap::new(),
+            partial_orders: &BTreeMap::new(),
+            prior_managed_settings: &[],
+            drift_schedule: schedule,
+        })?;
+        assert_eq!(ok_bundle.effective_settings().len(), 1);
+        assert_eq!(
+            ok_bundle.scope_resolution().matched.len(),
+            MAX_MERGE_CONTRIBUTIONS
+        );
+
+        let over_limit = make_assignments(MAX_MERGE_CONTRIBUTIONS + 1)?;
+        assert_eq!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid,
+                plan_id: "plan.bound.over".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: None,
+                verified_ownership_ledger: None,
+                scope_tree: &tree,
+                assignments: &over_limit,
+                revisions: &revisions,
+                pinned_schema_attributes: &BTreeSet::new(),
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: &[],
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::BoundExceeded {
+                collection: "merge_contributions",
+                max: MAX_MERGE_CONTRIBUTIONS,
+                found: MAX_MERGE_CONTRIBUTIONS + 1,
+            })
+        );
         Ok(())
     }
 }
