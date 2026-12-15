@@ -2628,6 +2628,32 @@ mod tests {
         assert!(stdout.contains("\"crypto_reduced_family_diversity\":false"));
         assert!(stdout.contains("\"warning\":null"));
 
+        // Genesis hybrid signature validation also admits the dedicated execution-exception,
+        // host-ipc-authorization, and independent-verifier-authorization signing domains.
+        for domain in [
+            "execution-exception",
+            "host-ipc-authorization",
+            "independent-verifier-authorization",
+        ] {
+            let (code, stdout, stderr) = run_cli_capture(&[
+                "self",
+                "crypto",
+                "validate",
+                "--profile",
+                "hybrid-defense-in-depth",
+                "--suite",
+                "mns3-ed25519-mldsa65-slh192s-01",
+                "--domain",
+                domain,
+                "--assurance-label",
+                "full-diversity",
+            ]);
+            assert_eq!(code, MunioExitCode::Ok, "domain {domain} stderr: {stderr}");
+            assert!(stdout.contains("\"status\":\"admitted\""));
+            assert!(stdout.contains("\"available_in_production\":true"));
+            assert!(stdout.contains("\"crypto_reduced_family_diversity\":false"));
+        }
+
         // Exception-scoped mne2 without a cryptographically verified governance exception fails closed.
         let (code, stdout, stderr) = run_cli_capture(&[
             "self",

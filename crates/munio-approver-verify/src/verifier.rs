@@ -109,6 +109,15 @@ impl ReplayKey {
 /// transactional unique constraints on both `(tenant_id, ceremony_id)` and `subject_digest`
 /// persisted across restarts and replicas). [`ReplayGuard`] is an in-memory implementation
 /// intended only for single-process tests and ephemeral harnesses.
+///
+/// # Retention Horizon Obligation
+///
+/// Durable [`ReplayStore`] implementations MUST retain every consumed `(tenant_id, ceremony_id,
+/// subject_digest)` record for at least the entire active and recovery lifetime of any committed
+/// operation authorization referencing that [`ReplayKey`] (including multi-action plans,
+/// post-reboot resumes, and crash-recovery replays). Premature garbage collection while a
+/// referenced operation remains active causes [`Self::is_exact_pair_consumed`] to return `false`
+/// and fail closed on subsequent step-permit consumption.
 pub trait ReplayStore {
     /// Check whether `key` (or its `(tenant_id, ceremony_id)` or `subject_digest`) has already
     /// been consumed.
@@ -117,6 +126,22 @@ pub trait ReplayStore {
     ///
     /// Returns an [`ApproverError`] if the underlying durable store cannot be queried.
     fn is_consumed(&self, key: &ReplayKey) -> Result<bool, ApproverError>;
+
+    /// Check whether the exact `(tenant_id, ceremony_id, subject_digest)` pair of `key` has been
+    /// recorded as consumed (distinguishing an exact match from an unrelated collision on only
+    /// `ceremony_id` or only `subject_digest`).
+    ///
+    /// **Implementor migration and retention note:** Every [`ReplayStore`] implementation must
+    /// track the full `(tenant_id, ceremony_id, subject_digest)` tuple alongside its per-ceremony
+    /// and per-subject uniqueness indexes so exact-pair lookup cannot be spoofed by independent
+    /// collisions on `ceremony_id` and `subject_digest` from two unrelated prior consumptions, and
+    /// MUST retain the exact-pair tombstone for at least as long as any committed operation
+    /// authorization citing `key` remains valid or recoverable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ApproverError`] if the underlying durable store cannot be queried.
+    fn is_exact_pair_consumed(&self, key: &ReplayKey) -> Result<bool, ApproverError>;
 
     /// Atomically record `key` as consumed, failing closed with [`ApproverError::ReplayDetected`]
     /// if its `(tenant_id, ceremony_id)` or `subject_digest` was already recorded.
@@ -137,6 +162,7 @@ pub trait ReplayStore {
 pub struct ReplayGuard {
     consumed_ceremonies: BTreeSet<(TenantId, String)>,
     consumed_subjects: BTreeSet<Sha512Digest>,
+    consumed_pairs: BTreeSet<(TenantId, String, Sha512Digest)>,
 }
 
 impl ReplayGuard {
@@ -155,6 +181,17 @@ impl ReplayGuard {
             || self.consumed_subjects.contains(&key.subject_digest)
     }
 
+    /// Check whether `key`'s exact `(tenant_id, ceremony_id, subject_digest)` tuple has been
+    /// consumed in memory.
+    #[must_use]
+    pub fn is_exact_pair_consumed(&self, key: &ReplayKey) -> bool {
+        self.consumed_pairs.contains(&(
+            key.tenant_id.clone(),
+            key.ceremony_id.clone(),
+            key.subject_digest,
+        ))
+    }
+
     /// Atomically record `key`'s `(tenant_id, ceremony_id)` and `subject_digest` as consumed in
     /// memory, failing closed with [`ApproverError::ReplayDetected`] if either was already
     /// present.
@@ -164,7 +201,7 @@ impl ReplayGuard {
     /// Returns [`ApproverError::ReplayDetected`] if `(tenant_id, ceremony_id)` or
     /// `subject_digest` was previously consumed.
     pub fn consume(&mut self, key: ReplayKey) -> Result<(), ApproverError> {
-        let ceremony_key = (key.tenant_id, key.ceremony_id);
+        let ceremony_key = (key.tenant_id.clone(), key.ceremony_id.clone());
         if self.consumed_ceremonies.contains(&ceremony_key)
             || self.consumed_subjects.contains(&key.subject_digest)
         {
@@ -172,6 +209,8 @@ impl ReplayGuard {
         }
         self.consumed_ceremonies.insert(ceremony_key);
         self.consumed_subjects.insert(key.subject_digest);
+        self.consumed_pairs
+            .insert((key.tenant_id, key.ceremony_id, key.subject_digest));
         Ok(())
     }
 }
@@ -179,6 +218,10 @@ impl ReplayGuard {
 impl ReplayStore for ReplayGuard {
     fn is_consumed(&self, key: &ReplayKey) -> Result<bool, ApproverError> {
         Ok(Self::is_consumed(self, key))
+    }
+
+    fn is_exact_pair_consumed(&self, key: &ReplayKey) -> Result<bool, ApproverError> {
+        Ok(Self::is_exact_pair_consumed(self, key))
     }
 
     fn consume(&mut self, key: ReplayKey) -> Result<(), ApproverError> {
@@ -988,9 +1031,14 @@ mod replay_guard_tests {
             subject_digest: Sha512Digest::from_bytes([0x41; 64]),
         };
         assert!(!guard.is_consumed(&base));
-        assert!(guard.consume(base).is_ok());
+        assert!(!guard.is_exact_pair_consumed(&base));
+        assert!(guard.consume(base.clone()).is_ok());
+        assert!(guard.is_consumed(&base));
+        assert!(guard.is_exact_pair_consumed(&base));
         assert!(guard.is_consumed(&same_ceremony_diff_digest));
+        assert!(!guard.is_exact_pair_consumed(&same_ceremony_diff_digest));
         assert!(guard.is_consumed(&diff_ceremony_same_digest));
+        assert!(!guard.is_exact_pair_consumed(&diff_ceremony_same_digest));
         assert!(matches!(
             guard.consume(same_ceremony_diff_digest),
             Err(ApproverError::ReplayDetected)
