@@ -105,3 +105,44 @@ read-only queries, deterministic inventory snapshots, and OCSF 5001 evidence pro
   and provides an in-memory reference store (`InMemoryInventoryStore`) for deterministic
   verification and offline workflows; durable multi-tenant PostgreSQL RLS persistence adapters live
   in `L5` storage adapter crates.
+
+### Execution Bounded Context (`munio-execution`) and Kernel Lease / Lifecycle Modules
+
+Execution orchestration enters the workspace as an isolated `L3` bounded-context crate
+(`munio-execution`, `#![no_std]` with `alloc`, `#![forbid(unsafe_code)]`, zero direct
+OS/network/filesystem/thread/clock IO — enforced both by the Rust compiler via `#![no_std]` and
+mechanically by `xtask policy-check` via `[io_free_domain_crates]` in `governance/ownership.toml`
+using a fail-closed pure-`std` module allow-list and forbidden IO type/macro scanner) paired with
+two pure `#![no_std]` modules in `munio-kernel`:
+
+- `munio-kernel::lease`: authoritative half-open lease window validity, conservative symmetric
+  clock-uncertainty and offline-budget horizon validation, canonical decimal-string `u64` epoch
+  parsing, and monotonic campaign-epoch / recovery-generation renewal verified with Kani proofs.
+- `munio-kernel::exec_state`: closed 16-state execution lifecycle machine with private state
+  fields and validated rehydration (`ExecutionMachineState::rehydrate`) enforcing that `Succeeded`
+  is reachable exclusively via `Verifying -> PostconditionsVerified`, connection loss transitions
+  active states to `Unknown`, and started, uncertain, or completed destructive steps cannot
+  re-enter `Running` across retries until explicit durable reconciliation proves the effect was
+  not applied (`ExecutionEvent::ReconcileToNotApplied`), verified with Kani proofs.
+- `munio-execution`: depends strictly on lower-layer contracts, kernel, crypto verification,
+  independent tenant quorum verification (`munio-approver-verify`), and support profiles — carrying
+  zero dependencies on sibling `L3` bounded contexts, `munio-approver`, or `munio-custody`. It owns
+  tenant-scoped execution aggregates (`AgentRegistration`, `ConnectorProfile`, `ExecutionLease`,
+  `AgentlessTransportException`, `LegacyMechanismException`, and their quorum-verified witnesses
+  `VerifiedAgentlessTransportException` / `VerifiedLegacyMechanismException`), work-item
+  verification (clear vs sealed `oneOf` mutex, independent plan impact derivation, canonical
+  delivery co-signature binding lease and capabilities, local executor matching, lease/horizon
+  checks, safety gates, and independent tenant hardware quorum verification), snapshot/rehydration
+  runtime tracking (`ExecutionRuntimeSnapshot`), single-use execution permits
+  (`ConsumedExecutionPermit`), centralized agentless transport floor and host-key pinning
+  enforcement (`LIM-WINRM-PQ`, `LIM-SSH-PQ`, `LIM-WINRM-LEGACY-MECH`, `LIM-AUTH-AGENTLESS`),
+  support-profile-aware connector resolution (`ConnectorRegistry`), and the length-prefixed
+  canonical MCJ-1 privileged host-adapter IPC codec, server-authenticated client, and adapter-side
+  peer-ACL request gate (`host_ipc`). Dedicated `munio-crypto::registry::SignatureDomain` entries
+  separate time-bounded execution exceptions (`ExecutionException` -> `munio/01/execution-exception`,
+  classified alongside governance/evidence domains so `cnsa-2.0` permits hash-hedged
+  `cnsa2-mldsa87-slh256s-01` and emits the `reduced-family-diversity` warning when an exception
+  waives the default transport/mechanism floor) and ephemeral local privileged host-adapter
+  execution authorizations (`HostIpcAuthorization` -> `munio/01/host-ipc-authorization`,
+  non-long-lived-governance and non-CNSA-hash-hedged) from delivery and trust-root governance
+  domains.

@@ -8,6 +8,7 @@ use crate::hygiene::{unquote_toml_string, validate_cooldown_projection};
 
 mod cargo_config;
 mod custody_seal;
+mod io_boundary;
 mod matrix;
 mod rust_lexer;
 mod unsafe_boundary;
@@ -23,6 +24,7 @@ pub(crate) use custody_seal::{
     validate_custody_protected_backend_seal, validate_custody_seal_gate_allowlist,
     validate_custody_seal_gate_allowlist_all_features, validate_custody_seal_source_usage,
 };
+pub(crate) use io_boundary::validate_workspace_io_free_boundary;
 pub(crate) use matrix::validate_ci_matrix_bindings;
 pub(crate) use unsafe_boundary::validate_workspace_unsafe_boundary;
 use workflow::strip_comment_outside_quotes;
@@ -1563,6 +1565,7 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
         &inventory_toml,
         &cargo_metadata_json,
     )?;
+    validate_workspace_io_free_boundary(&ownership_toml, &cargo_metadata_json)?;
     validate_governance_exceptions(repo_root, &exceptions_toml, &identities_toml, today_utc)?;
     validate_adr_presence(repo_root)?;
     Ok(())

@@ -42,9 +42,10 @@ fn parse_custody_seal_gate_allowlist(gates_toml: &str) -> Result<BTreeSet<String
     Ok(allowed)
 }
 
-struct MetadataDependency<'a> {
-    name: &'a str,
+pub(super) struct MetadataDependency<'a> {
+    pub(super) name: &'a str,
     rename: Option<&'a str>,
+    pub(super) kind: Option<&'a str>,
     features: Vec<&'a str>,
     uses_default_features: bool,
     optional: bool,
@@ -52,7 +53,7 @@ struct MetadataDependency<'a> {
 }
 
 pub(super) struct MetadataTarget<'a> {
-    kind: Vec<&'a str>,
+    pub(super) kind: Vec<&'a str>,
     pub(super) src_path: &'a str,
     edition: Option<&'a str>,
 }
@@ -64,7 +65,7 @@ pub(super) struct MetadataPackage<'a> {
     pub(super) manifest_path: Option<&'a str>,
     edition: Option<&'a str>,
     features: BTreeMap<&'a str, Vec<&'a str>>,
-    dependencies: Vec<MetadataDependency<'a>>,
+    pub(super) dependencies: Vec<MetadataDependency<'a>>,
     pub(super) targets: Option<Vec<MetadataTarget<'a>>>,
 }
 
@@ -188,6 +189,11 @@ pub(super) fn parse_cargo_metadata_graph(
                 Some(JsonValue::String(r)) if !r.is_empty() => Some(r.as_str()),
                 _ => return Err("invalid-cargo-metadata-json".to_owned()),
             };
+            let kind = match dep_obj.get("kind") {
+                None | Some(JsonValue::Null) => None,
+                Some(JsonValue::String(k)) if !k.is_empty() => Some(k.as_str()),
+                _ => return Err("invalid-cargo-metadata-json".to_owned()),
+            };
             let Some(raw_dep_features) = dep_obj.get("features") else {
                 return Err("invalid-cargo-metadata-json".to_owned());
             };
@@ -209,6 +215,7 @@ pub(super) fn parse_cargo_metadata_graph(
             dependencies.push(MetadataDependency {
                 name: dep_name.as_str(),
                 rename,
+                kind,
                 features: parse_json_string_array(raw_dep_features)?,
                 uses_default_features,
                 optional,
@@ -6515,6 +6522,50 @@ impl Sealed {\n\
                 "use core::fmt::Debug;\nstruct Rogue;\nimpl ProtectedEnvelopeBackend for Rogue {}\n"
             ),
             Err("unauthorized-custody-backend-impl".to_owned())
+        );
+
+        // 7. Empty dependency `kind` string in cargo metadata JSON fails closed, while valid kind succeeds.
+        let valid_kind_meta = r#"{
+            "workspace_root": "/tmp/ws",
+            "workspace_members": ["pkg-a 0.1.0 (path+file:///tmp/a)"],
+            "packages": [{
+                "id": "pkg-a 0.1.0 (path+file:///tmp/a)",
+                "name": "pkg-a",
+                "manifest_path": "/tmp/a/Cargo.toml",
+                "dependencies": [{
+                    "name": "dep-b",
+                    "kind": "dev",
+                    "features": []
+                }],
+                "features": {}
+            }],
+            "resolve": {"nodes": []}
+        }"#;
+        let valid_kind_parsed = crate::evidence::parse_json_strict(valid_kind_meta)?;
+        assert!(parse_cargo_metadata_graph(&valid_kind_parsed).is_ok());
+
+        let empty_kind_meta = r#"{
+            "workspace_root": "/tmp/ws",
+            "workspace_members": ["pkg-a 0.1.0 (path+file:///tmp/a)"],
+            "packages": [{
+                "id": "pkg-a 0.1.0 (path+file:///tmp/a)",
+                "name": "pkg-a",
+                "manifest_path": "/tmp/a/Cargo.toml",
+                "dependencies": [{
+                    "name": "dep-b",
+                    "kind": "",
+                    "features": []
+                }],
+                "features": {}
+            }],
+            "resolve": {"nodes": []}
+        }"#;
+        let empty_kind_parsed = crate::evidence::parse_json_strict(empty_kind_meta)?;
+        assert_eq!(
+            parse_cargo_metadata_graph(&empty_kind_parsed)
+                .err()
+                .as_deref(),
+            Some("invalid-cargo-metadata-json")
         );
 
         Ok(())

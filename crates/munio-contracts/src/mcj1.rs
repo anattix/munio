@@ -1,7 +1,9 @@
 //! MCJ-1 (RFC 8785 JCS integer-safe subset) canonical JSON parser, validator, and serializer.
 
 use alloc::collections::BTreeMap;
-use alloc::string::{String, ToString};
+use alloc::string::String;
+#[cfg(test)]
+use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt;
@@ -100,7 +102,7 @@ pub enum JsonValue {
 
 /// Shared node-count and cumulative decoded string-byte budget enforced identically by both
 /// MCJ-1 parsing and MCJ-1 canonical serialization.
-struct Budget {
+pub(crate) struct Budget {
     node_count: usize,
     string_bytes: usize,
     max_string_bytes: usize,
@@ -113,7 +115,7 @@ impl Default for Budget {
 }
 
 impl Budget {
-    const fn with_max_string_bytes(max_string_bytes: usize) -> Self {
+    pub(crate) const fn with_max_string_bytes(max_string_bytes: usize) -> Self {
         Self {
             node_count: 0,
             string_bytes: 0,
@@ -121,7 +123,7 @@ impl Budget {
         }
     }
 
-    fn account_node(&mut self) -> Result<(), Mcj1Error> {
+    pub(crate) fn account_node(&mut self) -> Result<(), Mcj1Error> {
         self.node_count = self.node_count.saturating_add(1);
         if self.node_count > MCJ1_MAX_NODES {
             return Err(Mcj1Error::LimitExceeded { limit: "max_nodes" });
@@ -129,7 +131,7 @@ impl Budget {
         Ok(())
     }
 
-    fn account_string_bytes(&mut self, added: usize) -> Result<(), Mcj1Error> {
+    pub(crate) fn account_string_bytes(&mut self, added: usize) -> Result<(), Mcj1Error> {
         let next = self.string_bytes.saturating_add(added);
         if next > self.max_string_bytes {
             return Err(Mcj1Error::LimitExceeded {
@@ -149,11 +151,11 @@ const fn validate_depth_against(depth: usize, max_depth: usize) -> Result<(), Mc
     }
 }
 
-const fn validate_depth(depth: usize) -> Result<(), Mcj1Error> {
+pub(crate) const fn validate_depth(depth: usize) -> Result<(), Mcj1Error> {
     validate_depth_against(depth, MCJ1_MAX_DEPTH)
 }
 
-const fn validate_safe_int(n: i64) -> Result<i64, Mcj1Error> {
+pub(crate) const fn validate_safe_int(n: i64) -> Result<i64, Mcj1Error> {
     if n < MCJ1_MIN_SAFE_INT || n > MCJ1_MAX_SAFE_INT {
         Err(Mcj1Error::IntegerOutOfRange)
     } else {
@@ -197,13 +199,13 @@ impl JsonValue {
     ) -> Result<String, Mcj1Error> {
         let mut out = String::new();
         let mut budget = Budget::with_max_string_bytes(max_string_bytes);
-        self.write_canonical(&mut out, 0, &mut budget)?;
+        self.write_canonical_to(&mut out, 0, &mut budget)?;
         Ok(out)
     }
 
-    fn write_canonical(
+    pub(crate) fn write_canonical_to<W: CanonicalStringWriter>(
         &self,
-        out: &mut String,
+        out: &mut W,
         depth: usize,
         budget: &mut Budget,
     ) -> Result<(), Mcj1Error> {
@@ -213,40 +215,38 @@ impl JsonValue {
             Self::Null => out.push_str("null"),
             Self::Bool(true) => out.push_str("true"),
             Self::Bool(false) => out.push_str("false"),
-            Self::Int(n) => {
-                let checked = validate_safe_int(*n)?;
-                out.push_str(&checked.to_string());
-            }
+            Self::Int(n) => write_canonical_i64(*n, out)?,
             Self::String(s) => {
                 budget.account_string_bytes(s.len())?;
                 write_canonical_string(s, out);
             }
             Self::Array(items) => {
                 validate_depth(depth + 1)?;
-                out.push('[');
+                out.push_char('[');
                 for (idx, item) in items.iter().enumerate() {
                     if idx > 0 {
-                        out.push(',');
+                        out.push_char(',');
                     }
-                    item.write_canonical(out, depth + 1, budget)?;
+                    item.write_canonical_to(out, depth + 1, budget)?;
                 }
-                out.push(']');
+                out.push_char(']');
             }
             Self::Object(map) => {
                 validate_depth(depth + 1)?;
-                let mut entries: Vec<(&String, &JsonValue)> = map.iter().collect();
+                let mut entries: Vec<(&str, &JsonValue)> =
+                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
                 entries.sort_by(|(a, _), (b, _)| cmp_utf16_code_units(a, b));
-                out.push('{');
+                out.push_char('{');
                 for (idx, (k, v)) in entries.into_iter().enumerate() {
                     if idx > 0 {
-                        out.push(',');
+                        out.push_char(',');
                     }
                     budget.account_string_bytes(k.len())?;
                     write_canonical_string(k, out);
-                    out.push(':');
-                    v.write_canonical(out, depth + 1, budget)?;
+                    out.push_char(':');
+                    v.write_canonical_to(out, depth + 1, budget)?;
                 }
-                out.push('}');
+                out.push_char('}');
             }
         }
         Ok(())
@@ -259,7 +259,7 @@ pub fn cmp_utf16_code_units(a: &str, b: &str) -> Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
 
-trait CanonicalStringWriter {
+pub(crate) trait CanonicalStringWriter {
     fn push_char(&mut self, ch: char);
     fn push_str(&mut self, s: &str);
 }
@@ -272,6 +272,57 @@ impl CanonicalStringWriter for String {
     fn push_str(&mut self, s: &str) {
         Self::push_str(self, s);
     }
+}
+
+/// Zero-allocation byte-length counter implementing [`CanonicalStringWriter`] for two-pass exact
+/// pre-allocation without resizing or copying canonical JSON buffers.
+pub(crate) struct ByteCounter(pub(crate) usize);
+
+impl CanonicalStringWriter for ByteCounter {
+    fn push_char(&mut self, ch: char) {
+        self.0 = self.0.saturating_add(ch.len_utf8());
+    }
+
+    fn push_str(&mut self, s: &str) {
+        self.0 = self.0.saturating_add(s.len());
+    }
+}
+
+pub(crate) fn write_canonical_i64<W: CanonicalStringWriter>(
+    n: i64,
+    out: &mut W,
+) -> Result<(), Mcj1Error> {
+    let checked = validate_safe_int(n)?;
+    if checked < 0 {
+        out.push_char('-');
+    }
+    let mut mag = checked.unsigned_abs();
+    let mut digits = ['0'; 20];
+    let mut len = 0usize;
+    loop {
+        let ch = match mag % 10 {
+            0 => '0',
+            1 => '1',
+            2 => '2',
+            3 => '3',
+            4 => '4',
+            5 => '5',
+            6 => '6',
+            7 => '7',
+            8 => '8',
+            _ => '9',
+        };
+        digits[len] = ch;
+        len += 1;
+        mag /= 10;
+        if mag == 0 {
+            break;
+        }
+    }
+    for idx in (0..len).rev() {
+        out.push_char(digits[idx]);
+    }
+    Ok(())
 }
 
 fn write_canonical_char<W: CanonicalStringWriter>(ch: char, out: &mut W) {
@@ -294,7 +345,7 @@ fn write_canonical_char<W: CanonicalStringWriter>(ch: char, out: &mut W) {
     }
 }
 
-fn write_canonical_string<W: CanonicalStringWriter>(s: &str, out: &mut W) {
+pub(crate) fn write_canonical_string<W: CanonicalStringWriter>(s: &str, out: &mut W) {
     out.push_char('"');
     for ch in s.chars() {
         write_canonical_char(ch, out);

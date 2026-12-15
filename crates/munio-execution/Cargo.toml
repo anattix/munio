@@ -1,0 +1,19 @@
+[package]
+name = "munio-execution"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Execution bounded context: work-item verification, leases, runtime state, agentless connector floor enforcement, and privileged host IPC."
+
+[lints]
+workspace = true
+
+[dependencies]
+munio-approver-verify = { version = "0.1.0", path = "../munio-approver-verify" }
+munio-contracts = { version = "0.1.0", path = "../munio-contracts" }
+munio-crypto = { version = "0.1.0", path = "../munio-crypto" }
+munio-kernel = { version = "0.1.0", path = "../munio-kernel" }
+munio-support-profiles = { version = "0.1.0", path = "../munio-support-profiles" }
