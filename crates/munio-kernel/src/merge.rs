@@ -712,25 +712,35 @@ pub fn deny_overrides<K: Ord + Clone>(
 /// Evaluate a user-context entitlement constrained by a device-context security restriction.
 ///
 /// Device security restrictions strictly constrain user assignments: if `device_restriction` is
-/// [`EffectDecision::Deny`], the effective decision is always [`EffectDecision::Deny`], regardless
-/// of user-level grants.
+/// [`EffectDecision::Deny`], the effective decision is [`EffectDecision::Deny`] regardless of
+/// user-level grants — including when `user_contributions` is empty or fully eliminated by
+/// `block_inheritance_depth`. Structural input errors in `user_contributions` (such as
+/// [`MergeError::ContextMismatch`], [`MergeError::TooManyContributions`], or
+/// [`MergeError::DuplicatePrecedence`]) still fail closed with `Err(...)`.
 ///
 /// # Errors
 ///
-/// Returns [`MergeError`] if evaluating `user_contributions` fails.
+/// Returns [`MergeError`] on structural validation errors in `user_contributions`, or
+/// [`MergeError::EmptyContributions`] when `device_restriction` is [`EffectDecision::Allow`] and
+/// no active user contribution survives filtering.
 pub fn evaluate_entitlement_with_device_restriction<K: Ord + Clone>(
     device_restriction: EffectDecision,
     user_contributions: &[Contribution<K, EffectDecision>],
     block_inheritance_depth: Option<u32>,
 ) -> Result<EffectDecision, MergeError> {
-    let user_outcome = deny_overrides(
+    match deny_overrides(
         user_contributions,
         SettingContext::User,
         block_inheritance_depth,
-    )?;
-    match device_restriction {
-        EffectDecision::Allow => Ok(user_outcome.effective),
-        EffectDecision::Deny => Ok(EffectDecision::Deny),
+    ) {
+        Ok(user_outcome) => match device_restriction {
+            EffectDecision::Allow => Ok(user_outcome.effective),
+            EffectDecision::Deny => Ok(EffectDecision::Deny),
+        },
+        Err(MergeError::EmptyContributions) if device_restriction == EffectDecision::Deny => {
+            Ok(EffectDecision::Deny)
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -847,13 +857,18 @@ fn intersection_core<K: Ord + Clone, T: Ord + Clone, S: SortedSetView<T>>(
     expected_context: SettingContext,
     block_inheritance_depth: Option<u32>,
 ) -> Result<MergeOutcome<K, Vec<T>>, MergeError> {
+    let mut max_oversized: Option<usize> = None;
     for contrib in contributions {
-        if contrib.value.set_len() > MAX_SET_ELEMENTS {
-            return Err(MergeError::SetTooLarge {
-                max: MAX_SET_ELEMENTS,
-                found: contrib.value.set_len(),
-            });
+        let len = contrib.value.set_len();
+        if len > MAX_SET_ELEMENTS {
+            max_oversized = Some(max_oversized.map_or(len, |cur| cur.max(len)));
         }
+    }
+    if let Some(found) = max_oversized {
+        return Err(MergeError::SetTooLarge {
+            max: MAX_SET_ELEMENTS,
+            found,
+        });
     }
     let FilteredIndices {
         active,
@@ -894,13 +909,18 @@ fn union_core<K: Ord + Clone, T: Ord + Clone, S: SortedSetView<T>>(
     expected_context: SettingContext,
     block_inheritance_depth: Option<u32>,
 ) -> Result<MergeOutcome<K, Vec<T>>, MergeError> {
+    let mut max_oversized: Option<usize> = None;
     for contrib in contributions {
-        if contrib.value.set_len() > MAX_SET_ELEMENTS {
-            return Err(MergeError::SetTooLarge {
-                max: MAX_SET_ELEMENTS,
-                found: contrib.value.set_len(),
-            });
+        let len = contrib.value.set_len();
+        if len > MAX_SET_ELEMENTS {
+            max_oversized = Some(max_oversized.map_or(len, |cur| cur.max(len)));
         }
+    }
+    if let Some(found) = max_oversized {
+        return Err(MergeError::SetTooLarge {
+            max: MAX_SET_ELEMENTS,
+            found,
+        });
     }
     let FilteredIndices {
         active,
@@ -1039,13 +1059,18 @@ pub fn most_restrictive<K: Ord + Clone>(
     block_inheritance_depth: Option<u32>,
     order: &PartialOrder,
 ) -> Result<MergeOutcome<K, u8>, MergeError> {
+    let mut min_out_of_domain: Option<u8> = None;
     for contrib in contributions {
         if (contrib.value as usize) >= order.domain_size() {
-            return Err(MergeError::ValueOutOfDomain {
-                domain_size: order.domain_size(),
-                value: contrib.value,
-            });
+            min_out_of_domain =
+                Some(min_out_of_domain.map_or(contrib.value, |cur| cur.min(contrib.value)));
         }
+    }
+    if let Some(value) = min_out_of_domain {
+        return Err(MergeError::ValueOutOfDomain {
+            domain_size: order.domain_size(),
+            value,
+        });
     }
 
     let FilteredIndices {
@@ -2781,5 +2806,132 @@ mod tests {
                 ..
             }) if winning_keys == &[key(1, 1, "enforced-deny")]
         ));
+    }
+
+    #[test]
+    fn device_deny_handles_empty_or_eliminated_user_inputs_and_propagates_structural_errors() {
+        let empty: &[Contribution<&str, EffectDecision>] = &[];
+        assert_eq!(
+            evaluate_entitlement_with_device_restriction(EffectDecision::Deny, empty, None),
+            Ok(EffectDecision::Deny)
+        );
+        assert_eq!(
+            evaluate_entitlement_with_device_restriction(EffectDecision::Allow, empty, None),
+            Err(MergeError::EmptyContributions)
+        );
+
+        let blocked_user = Contribution {
+            key: key(0, 1, "blocked-allow"),
+            context: SettingContext::User,
+            enforced: false,
+            value: EffectDecision::Allow,
+        };
+        assert_eq!(
+            evaluate_entitlement_with_device_restriction(
+                EffectDecision::Deny,
+                core::slice::from_ref(&blocked_user),
+                Some(1),
+            ),
+            Ok(EffectDecision::Deny)
+        );
+        assert_eq!(
+            evaluate_entitlement_with_device_restriction(
+                EffectDecision::Allow,
+                core::slice::from_ref(&blocked_user),
+                Some(1),
+            ),
+            Err(MergeError::EmptyContributions)
+        );
+
+        let wrong_ctx = Contribution {
+            key: key(0, 1, "wrong-ctx"),
+            context: SettingContext::Device,
+            enforced: false,
+            value: EffectDecision::Allow,
+        };
+        assert_eq!(
+            evaluate_entitlement_with_device_restriction(
+                EffectDecision::Deny,
+                core::slice::from_ref(&wrong_ctx),
+                None,
+            ),
+            Err(MergeError::ContextMismatch {
+                expected: SettingContext::User,
+                found: SettingContext::Device,
+            })
+        );
+    }
+
+    #[test]
+    fn invalid_input_diagnostics_are_permutation_invariant() {
+        let big_a: BTreeSet<u16> =
+            (0..u16::try_from(MAX_SET_ELEMENTS + 1).unwrap_or(u16::MAX)).collect();
+        let big_b: BTreeSet<u16> =
+            (0..u16::try_from(MAX_SET_ELEMENTS + 3).unwrap_or(u16::MAX)).collect();
+        let ca = Contribution {
+            key: key(0, 1, "a"),
+            context: SettingContext::Device,
+            enforced: false,
+            value: big_a,
+        };
+        let cb = Contribution {
+            key: key(0, 2, "b"),
+            context: SettingContext::Device,
+            enforced: false,
+            value: big_b,
+        };
+        let expected_set_err = Err(MergeError::SetTooLarge {
+            max: MAX_SET_ELEMENTS,
+            found: MAX_SET_ELEMENTS + 3,
+        });
+        assert_eq!(
+            intersection_core(&[ca.clone(), cb.clone()], SettingContext::Device, None),
+            expected_set_err
+        );
+        assert_eq!(
+            intersection_core(&[cb.clone(), ca.clone()], SettingContext::Device, None),
+            expected_set_err
+        );
+        assert_eq!(
+            union_core(&[ca.clone(), cb.clone()], SettingContext::Device, None),
+            expected_set_err
+        );
+        assert_eq!(
+            union_core(&[cb, ca], SettingContext::Device, None),
+            expected_set_err
+        );
+
+        let Ok(order) = PartialOrder::new(&[0b011, 0b010]) else {
+            return;
+        };
+        let ood_hi = Contribution {
+            key: key(0, 1, "hi"),
+            context: SettingContext::Device,
+            enforced: false,
+            value: 9_u8,
+        };
+        let ood_lo = Contribution {
+            key: key(0, 2, "lo"),
+            context: SettingContext::Device,
+            enforced: false,
+            value: 4_u8,
+        };
+        let expected_ood_err = Err(MergeError::ValueOutOfDomain {
+            domain_size: 2,
+            value: 4,
+        });
+        assert_eq!(
+            most_restrictive(
+                &[ood_hi.clone(), ood_lo.clone()],
+                SettingContext::Device,
+                None,
+                &order,
+            ),
+            expected_ood_err
+        );
+        assert_eq!(
+            most_restrictive(&[ood_lo, ood_hi], SettingContext::Device, None, &order),
+            expected_ood_err
+        );
     }
 }

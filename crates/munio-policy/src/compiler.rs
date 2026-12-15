@@ -559,6 +559,8 @@ pub struct CompiledSetting {
     pub contributing_owners: BTreeSet<String>,
     /// Pinned resource identifier.
     pub resource_id: String,
+    /// Optional canonical target surface identifier for cross-key mechanism ownership checks.
+    pub ownership_target: Option<String>,
     /// Pinned resource schema semantic version string.
     pub schema_version: String,
     /// Pinned resource schema SHA-256 digest.
@@ -588,6 +590,7 @@ impl CompiledSetting {
     pub fn resource_schema_pin(&self) -> ResourceSchemaPin {
         ResourceSchemaPin {
             resource_id: self.resource_id.clone(),
+            mechanism: self.mechanism,
             schema_version: self.schema_version.clone(),
             schema_digest: self.schema_digest,
             assertion_only: self.assertion_only,
@@ -614,6 +617,16 @@ pub fn verify_resource_schema_pin(
             reason: format!(
                 "resource_id mismatch: expected `{}`, resolved `{}`",
                 expected.resource_id, resolved.resource_id
+            ),
+        });
+    }
+    if resolved.mechanism != expected.mechanism {
+        return Err(PolicyError::ResourceSchemaPinMismatch {
+            resource_id: expected.resource_id.clone(),
+            reason: format!(
+                "mechanism mismatch: expected `{}`, resolved `{}`",
+                expected.mechanism.as_str(),
+                resolved.mechanism.as_str()
             ),
         });
     }
@@ -682,6 +695,20 @@ pub fn extract_action_resource_schema_pin(
             });
         }
     };
+    let mechanism = match action.extra_fields.get("mechanism") {
+        Some(JsonValue::String(raw)) => {
+            ResourceMechanism::parse(raw).ok_or_else(|| PolicyError::ResourceSchemaPinMismatch {
+                resource_id: resource_id.clone(),
+                reason: format!("invalid mechanism `{raw}` in action metadata"),
+            })?
+        }
+        _ => {
+            return Err(PolicyError::ResourceSchemaPinMismatch {
+                resource_id,
+                reason: "missing mechanism in action metadata".to_owned(),
+            });
+        }
+    };
     let schema_version = match action.extra_fields.get("schema_version") {
         Some(JsonValue::String(s)) if crate::document::is_valid_schema_version(s) => s.clone(),
         _ => {
@@ -745,6 +772,7 @@ pub fn extract_action_resource_schema_pin(
     };
     Ok(ResourceSchemaPin {
         resource_id,
+        mechanism,
         schema_version,
         schema_digest,
         assertion_only,
@@ -900,6 +928,7 @@ pub fn verify_no_unknown_restrictive_assignments(
     assignments: &[PolicyAssignment],
     revisions: &BTreeMap<(String, u64), PolicyRevision>,
 ) -> Result<(), PolicyError> {
+    let mut validated_revisions = BTreeMap::new();
     for skipped in bundle.scope_resolution.unknown_predicate_assignments() {
         let Some(assignment) = assignments
             .iter()
@@ -910,13 +939,22 @@ pub fn verify_no_unknown_restrictive_assignments(
                 skipped.assignment_id
             )));
         };
-        let rev_key = (assignment.policy_id.clone(), assignment.policy_revision);
-        let Some(rev) = revisions.get(&rev_key) else {
-            return Err(PolicyError::InvalidPredicate(format!(
-                "unknown-predicate assignment `{}` references unavailable revision `{}@{}`",
-                skipped.assignment_id, assignment.policy_id, assignment.policy_revision
-            )));
-        };
+        if assignment.tenant_id != bundle.tenant_id {
+            return Err(PolicyError::CrossTenantViolation);
+        }
+        let (rev, _digest) = load_validated_revision(
+            revisions,
+            &bundle.tenant_id,
+            &assignment.policy_id,
+            assignment.policy_revision,
+            || {
+                PolicyError::InvalidPredicate(format!(
+                    "unknown-predicate assignment `{}` references unavailable revision `{}@{}`",
+                    skipped.assignment_id, assignment.policy_id, assignment.policy_revision
+                ))
+            },
+            &mut validated_revisions,
+        )?;
         let has_restrictive = rev.settings.values().any(|s| {
             matches!(
                 s.merge_operator,
@@ -1218,25 +1256,67 @@ pub fn compile_policy_plan(
         }
     }
 
-    // Enforce cross-compilation mechanism/resource/single-owner continuity against all active
-    // records in the authenticated ownership ledger (even if omitted from prior_managed_settings).
-    if let Some(ledger) = req.verified_ownership_ledger {
+    // Enforce cross-key mechanism ownership and coexistence across all effective settings.
+    let active_entries: Vec<MechanismOwnershipEntry<'_>> = effective_settings
+        .iter()
+        .map(|(setting_key, compiled)| MechanismOwnershipEntry {
+            setting_key: setting_key.as_str(),
+            mechanism: compiled.mechanism,
+            resource_id: compiled.resource_id.as_str(),
+            ownership_target: compiled.ownership_target.as_deref(),
+            owner: compiled.owner.as_str(),
+        })
+        .collect();
+    let mut remaining = active_entries.as_slice();
+    while let Some((a, tail)) = remaining.split_first() {
+        for b in tail {
+            check_cross_key_pair(a, b)?;
+        }
+        remaining = tail;
+    }
+
+    // Enforce cross-compilation mechanism/resource/single-owner continuity and cross-key
+    // ownership boundaries against all active records in the authenticated ownership ledger
+    // (even if omitted from prior_managed_settings).
+    if let Some(ledger) = req.verified_ownership_ledger
+        && !active_entries.is_empty()
+    {
         for (setting_key, rec) in ledger.active_records() {
+            let (_prior_rev, _prior_digest, prior_setting, prior_pin) =
+                authenticate_prior_ledger_record(req, setting_key, rec, &mut validated_revisions)?;
             if let Some(current) = effective_settings.get(setting_key) {
-                let (_prior_rev, _prior_digest, prior_setting, prior_pin) =
-                    authenticate_prior_ledger_record(
-                        req,
-                        setting_key,
-                        rec,
-                        &mut validated_revisions,
-                    )?;
                 check_cross_compilation_transition(
                     setting_key,
                     current,
-                    Some(prior_setting.mechanism),
+                    prior_setting.mechanism,
                     &prior_pin.resource_id,
                     prior_setting.owner.as_str(),
                 )?;
+                if prior_setting.ownership_target != current.ownership_target {
+                    return Err(PolicyError::MechanismOwnershipConflict {
+                        setting_key: setting_key.clone(),
+                        reason: format!(
+                            "cross-compilation ownership_target transition from `{}` to `{}` requires explicit migration",
+                            prior_setting
+                                .ownership_target
+                                .as_deref()
+                                .unwrap_or("<default>"),
+                            current.ownership_target.as_deref().unwrap_or("<default>"),
+                        ),
+                    });
+                }
+            }
+            let ledger_entry = MechanismOwnershipEntry {
+                setting_key: setting_key.as_str(),
+                mechanism: prior_setting.mechanism,
+                resource_id: prior_pin.resource_id.as_str(),
+                ownership_target: prior_setting.ownership_target.as_deref(),
+                owner: prior_setting.owner.as_str(),
+            };
+            for current_entry in &active_entries {
+                if current_entry.setting_key != setting_key.as_str() {
+                    check_cross_key_pair(current_entry, &ledger_entry)?;
+                }
             }
         }
     }
@@ -1297,7 +1377,7 @@ pub fn compile_policy_plan(
                 check_cross_compilation_transition(
                     &prior.setting_key,
                     current,
-                    None,
+                    prior.schema_pin.mechanism,
                     &prior.schema_pin.resource_id,
                     &prior.owner,
                 )?;
@@ -1378,6 +1458,12 @@ pub fn compile_policy_plan(
                         "resource_id".to_owned(),
                         JsonValue::String(prior_pin.resource_id.clone()),
                     );
+                    if let Some(target) = &prior_setting.ownership_target {
+                        extra.insert(
+                            "ownership_target".to_owned(),
+                            JsonValue::String(target.clone()),
+                        );
+                    }
                     extra.insert(
                         "schema_version".to_owned(),
                         JsonValue::String(prior_pin.schema_version.clone()),
@@ -1520,6 +1606,12 @@ pub fn compile_policy_plan(
             "resource_id".to_owned(),
             JsonValue::String(compiled.resource_id.clone()),
         );
+        if let Some(target) = &compiled.ownership_target {
+            extra.insert(
+                "ownership_target".to_owned(),
+                JsonValue::String(target.clone()),
+            );
+        }
         extra.insert(
             "schema_version".to_owned(),
             JsonValue::String(compiled.schema_version.clone()),
@@ -1754,16 +1846,14 @@ fn verify_prior_matches_authenticated(
 fn check_cross_compilation_transition(
     setting_key: &str,
     current: &CompiledSetting,
-    prior_mechanism: Option<ResourceMechanism>,
+    prior_mechanism: ResourceMechanism,
     prior_resource_id: &str,
     prior_owner: &str,
 ) -> Result<(), PolicyError> {
-    if let Some(prev_mech) = prior_mechanism
-        && prev_mech != current.mechanism
-    {
+    if prior_mechanism != current.mechanism {
         return Err(PolicyError::MechanismOwnershipConflict {
             setting_key: setting_key.to_owned(),
-            reason: describe_mechanism_conflict(prev_mech, current.mechanism),
+            reason: describe_mechanism_conflict(prior_mechanism, current.mechanism),
         });
     }
     if prior_resource_id != current.resource_id {
@@ -1785,6 +1875,66 @@ fn check_cross_compilation_transition(
             ),
         });
     }
+    Ok(())
+}
+
+struct MechanismOwnershipEntry<'a> {
+    setting_key: &'a str,
+    mechanism: ResourceMechanism,
+    resource_id: &'a str,
+    ownership_target: Option<&'a str>,
+    owner: &'a str,
+}
+
+fn effective_conflict_target<'a>(
+    resource_id: &'a str,
+    ownership_target: Option<&'a str>,
+) -> &'a str {
+    ownership_target.unwrap_or(resource_id)
+}
+
+fn check_cross_key_pair(
+    a: &MechanismOwnershipEntry<'_>,
+    b: &MechanismOwnershipEntry<'_>,
+) -> Result<(), PolicyError> {
+    let target_a = effective_conflict_target(a.resource_id, a.ownership_target);
+    let target_b = effective_conflict_target(b.resource_id, b.ownership_target);
+
+    if is_windows_gp_vs_mdm(a.mechanism, b.mechanism) && target_a == target_b {
+        return Err(PolicyError::MechanismOwnershipConflict {
+            setting_key: a.setting_key.to_owned(),
+            reason: format!(
+                "windows GP (`{}`) and MDM/CSP (`{}`) conflict on ownership target `{target_a}` across setting keys `{}` and `{}`",
+                a.mechanism.as_str(),
+                b.mechanism.as_str(),
+                a.setting_key,
+                b.setting_key,
+            ),
+        });
+    }
+
+    if requires_single_mechanism_owner(a.mechanism)
+        && a.mechanism == b.mechanism
+        && a.owner != b.owner
+    {
+        let target_collides = target_a == target_b
+            || (a.resource_id == b.resource_id
+                && (a.ownership_target.is_none() || b.ownership_target.is_none()));
+        if target_collides {
+            return Err(PolicyError::MechanismOwnershipConflict {
+                setting_key: a.setting_key.to_owned(),
+                reason: format!(
+                    "single-owner mechanism `{}` cannot be claimed by distinct owners `{}` (key `{}`) and `{}` (key `{}`) on overlapping surface",
+                    a.mechanism.as_str(),
+                    a.owner,
+                    a.setting_key,
+                    b.owner,
+                    b.setting_key,
+                ),
+            });
+        }
+    }
+
     Ok(())
 }
 
@@ -1839,6 +1989,23 @@ fn merge_setting_group(
                 setting_key: setting_key.to_owned(),
                 reason: format!(
                     "conflicting pinned schema metadata for resource `{expected_resource_id}`"
+                ),
+            });
+        }
+        if item.setting.ownership_target != first.setting.ownership_target {
+            return Err(PolicyError::MechanismOwnershipConflict {
+                setting_key: setting_key.to_owned(),
+                reason: format!(
+                    "conflicting ownership targets `{}` and `{}`",
+                    first
+                        .setting
+                        .ownership_target
+                        .as_deref()
+                        .unwrap_or("<default>"),
+                    item.setting
+                        .ownership_target
+                        .as_deref()
+                        .unwrap_or("<default>"),
                 ),
             });
         }
@@ -2139,6 +2306,7 @@ fn merge_setting_group(
         owner: effective_owner,
         contributing_owners,
         resource_id: expected_resource_id.to_owned(),
+        ownership_target: first.setting.ownership_target.clone(),
         schema_version: first.schema_pin.schema_version.clone(),
         schema_digest: first.schema_pin.schema_digest,
         prediction_fidelity: first.schema_pin.prediction_fidelity,
@@ -2161,8 +2329,8 @@ const fn requires_single_mechanism_owner(mechanism: ResourceMechanism) -> bool {
     )
 }
 
-fn describe_mechanism_conflict(a: ResourceMechanism, b: ResourceMechanism) -> String {
-    let is_win_gp_vs_mdm = matches!(
+const fn is_windows_gp_vs_mdm(a: ResourceMechanism, b: ResourceMechanism) -> bool {
+    matches!(
         (a, b),
         (
             ResourceMechanism::WindowsRegistryAdmx | ResourceMechanism::WindowsSecurityPolicy,
@@ -2171,8 +2339,11 @@ fn describe_mechanism_conflict(a: ResourceMechanism, b: ResourceMechanism) -> St
             ResourceMechanism::WindowsPolicyCsp,
             ResourceMechanism::WindowsRegistryAdmx | ResourceMechanism::WindowsSecurityPolicy
         )
-    );
-    if is_win_gp_vs_mdm {
+    )
+}
+
+fn describe_mechanism_conflict(a: ResourceMechanism, b: ResourceMechanism) -> String {
+    if is_windows_gp_vs_mdm(a, b) {
         format!(
             "windows GP (`{}`) and MDM/CSP (`{}`) cannot both claim ownership of the same setting",
             a.as_str(),
@@ -2269,6 +2440,7 @@ mod tests {
                     owner: p.owner.clone(),
                     unassign_behavior: p.unassign_behavior,
                     resource_id: p.schema_pin.resource_id.clone(),
+                    ownership_target: None,
                     compliance_mappings: vec![],
                 },
             );
@@ -2399,10 +2571,11 @@ mod tests {
             records,
             signature_bytes: Vec::new(),
         };
-        snapshot.signature_bytes = snapshot.canonical_payload_digest()?.as_bytes().to_vec();
+        let payload_digest = snapshot.canonical_payload_digest()?;
+        snapshot.signature_bytes = payload_digest.as_bytes().to_vec();
         let freshness = LedgerFreshnessConstraint {
-            min_epoch: 1,
-            expected_digest: None,
+            min_epoch: 3,
+            expected_digest: payload_digest,
         };
         Ok(VerifiedOwnershipLedger::verify(
             &snapshot,
@@ -2455,15 +2628,23 @@ mod tests {
         )?)
     }
 
-    fn make_pin(resource_id: &str) -> ResourceSchemaPin {
+    fn make_pin_with_mechanism(
+        resource_id: &str,
+        mechanism: ResourceMechanism,
+    ) -> ResourceSchemaPin {
         ResourceSchemaPin {
             resource_id: resource_id.to_owned(),
+            mechanism,
             schema_version: "1.0.0".to_owned(),
             schema_digest: sha256(resource_id.as_bytes()),
             assertion_only: false,
             supports_delete: true,
             prediction_fidelity: PredictionFidelity::Native,
         }
+    }
+
+    fn make_pin(resource_id: &str) -> ResourceSchemaPin {
+        make_pin_with_mechanism(resource_id, ResourceMechanism::LinuxDropIn)
     }
 
     fn make_revision(
@@ -2474,7 +2655,7 @@ mod tests {
         let mut smap = BTreeMap::new();
         for s in settings {
             pins.entry(s.resource_id.clone())
-                .or_insert_with(|| make_pin(&s.resource_id));
+                .or_insert_with(|| make_pin_with_mechanism(&s.resource_id, s.mechanism));
             smap.insert(s.key.clone(), s);
         }
         Ok(PolicyRevision {
@@ -2516,6 +2697,7 @@ mod tests {
                 owner: owner.to_owned(),
                 unassign_behavior: UnassignBehavior::Persist,
                 resource_id: resource_id.to_owned(),
+                ownership_target: None,
                 compliance_mappings: vec![],
             }],
         )?;
@@ -2547,6 +2729,7 @@ mod tests {
                     owner: "sec-team".to_owned(),
                     unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                     resource_id: "res.linux.tls".to_owned(),
+                    ownership_target: None,
                     compliance_mappings: vec!["anssi.tls.1".to_owned()],
                 },
                 PolicySetting {
@@ -2558,6 +2741,7 @@ mod tests {
                     owner: "sec-team".to_owned(),
                     unassign_behavior: UnassignBehavior::Persist,
                     resource_id: "res.linux.usb".to_owned(),
+                    ownership_target: None,
                     compliance_mappings: vec![],
                 },
             ],
@@ -2578,6 +2762,7 @@ mod tests {
                     owner: "site-team".to_owned(),
                     unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                     resource_id: "res.linux.tls".to_owned(),
+                    ownership_target: None,
                     compliance_mappings: vec!["hds.tls.strict".to_owned()],
                 },
                 PolicySetting {
@@ -2589,6 +2774,7 @@ mod tests {
                     owner: "site-team".to_owned(),
                     unassign_behavior: UnassignBehavior::Persist,
                     resource_id: "res.linux.usb".to_owned(),
+                    ownership_target: None,
                     compliance_mappings: vec![],
                 },
             ],
@@ -2767,6 +2953,7 @@ mod tests {
                 owner: "win-gp".to_owned(),
                 unassign_behavior: UnassignBehavior::Persist,
                 resource_id: "res.win.bitlocker".to_owned(),
+                ownership_target: None,
                 compliance_mappings: vec![],
             }],
         )?;
@@ -2781,6 +2968,7 @@ mod tests {
                 owner: "win-mdm".to_owned(),
                 unassign_behavior: UnassignBehavior::Persist,
                 resource_id: "res.win.bitlocker".to_owned(),
+                ownership_target: None,
                 compliance_mappings: vec![],
             }],
         )?;
@@ -2893,6 +3081,7 @@ mod tests {
                 owner: "sec-team".to_owned(),
                 unassign_behavior: UnassignBehavior::Persist,
                 resource_id: "res.linux.audit".to_owned(),
+                ownership_target: None,
                 compliance_mappings: vec![],
             }],
         )?;
@@ -2944,6 +3133,7 @@ mod tests {
                 owner: "root-team".to_owned(),
                 unassign_behavior: UnassignBehavior::Persist,
                 resource_id: "res.linux.sysctl".to_owned(),
+                ownership_target: None,
                 compliance_mappings: vec![],
             }],
         )?;
@@ -2958,6 +3148,7 @@ mod tests {
                 owner: "site-team".to_owned(),
                 unassign_behavior: UnassignBehavior::Persist,
                 resource_id: "res.linux.sysctl".to_owned(),
+                ownership_target: None,
                 compliance_mappings: vec![],
             }],
         )?;
@@ -3026,6 +3217,7 @@ mod tests {
                 owner: "site-team".to_owned(),
                 unassign_behavior: UnassignBehavior::Persist,
                 resource_id: "res.linux.sysctl".to_owned(),
+                ownership_target: None,
                 compliance_mappings: vec![],
             }],
         )?;
@@ -3185,6 +3377,7 @@ mod tests {
                     owner: "sec-root".to_owned(),
                     unassign_behavior: UnassignBehavior::Persist,
                     resource_id: "res.tls.ciphers".to_owned(),
+                    ownership_target: None,
                     compliance_mappings: vec!["ctrl.1".to_owned()],
                 },
                 PolicySetting {
@@ -3196,6 +3389,7 @@ mod tests {
                     owner: "sec-root".to_owned(),
                     unassign_behavior: UnassignBehavior::Persist,
                     resource_id: "res.audit.rules".to_owned(),
+                    ownership_target: None,
                     compliance_mappings: vec![],
                 },
                 PolicySetting {
@@ -3207,6 +3401,7 @@ mod tests {
                     owner: "net-root".to_owned(),
                     unassign_behavior: UnassignBehavior::Persist,
                     resource_id: "res.fw".to_owned(),
+                    ownership_target: None,
                     compliance_mappings: vec![],
                 },
                 PolicySetting {
@@ -3218,6 +3413,7 @@ mod tests {
                     owner: "sec-root".to_owned(),
                     unassign_behavior: UnassignBehavior::Persist,
                     resource_id: "res.probe".to_owned(),
+                    ownership_target: None,
                     compliance_mappings: vec![],
                 },
             ],
@@ -3238,6 +3434,7 @@ mod tests {
                     owner: "sec-site".to_owned(),
                     unassign_behavior: UnassignBehavior::Persist,
                     resource_id: "res.tls.ciphers".to_owned(),
+                    ownership_target: None,
                     compliance_mappings: vec!["ctrl.2".to_owned()],
                 },
                 PolicySetting {
@@ -3249,6 +3446,7 @@ mod tests {
                     owner: "sec-site".to_owned(),
                     unassign_behavior: UnassignBehavior::Persist,
                     resource_id: "res.audit.rules".to_owned(),
+                    ownership_target: None,
                     compliance_mappings: vec![],
                 },
             ],
@@ -3581,6 +3779,7 @@ mod tests {
         let digest = sha256(b"schema");
         let pin_r1 = ResourceSchemaPin {
             resource_id: "r1".to_owned(),
+            mechanism: ResourceMechanism::LinuxDropIn,
             schema_version: "1.0.0".to_owned(),
             schema_digest: digest,
             assertion_only: false,
@@ -3589,6 +3788,7 @@ mod tests {
         };
         let pin_r2 = ResourceSchemaPin {
             resource_id: "r2".to_owned(),
+            mechanism: ResourceMechanism::LinuxDropIn,
             schema_version: "1.0.0".to_owned(),
             schema_digest: digest,
             assertion_only: false,
@@ -3625,6 +3825,7 @@ mod tests {
             owner: owner.to_owned(),
             unassign_behavior: UnassignBehavior::Persist,
             resource_id: res.to_owned(),
+            ownership_target: None,
             compliance_mappings: vec![],
         };
         let p0 = PrecedenceKey {
@@ -3923,6 +4124,7 @@ mod tests {
             owner: "o1".to_owned(),
             unassign_behavior: UnassignBehavior::Persist,
             resource_id: "r1".to_owned(),
+            ownership_target: None,
             compliance_mappings: vec![],
         };
         for (v, op) in [
@@ -4194,6 +4396,7 @@ mod tests {
             owner: "sec-root".to_owned(),
             unassign_behavior: UnassignBehavior::Persist,
             resource_id: "munio.res.linux.sysctl".to_owned(),
+            ownership_target: None,
             compliance_mappings: vec![],
         };
         let rev = make_revision("pol-base", vec![setting.clone()])?;
@@ -4353,6 +4556,7 @@ mod tests {
         let digest = sha256(b"same-schema");
         let pin_native = ResourceSchemaPin {
             resource_id: setting.resource_id.clone(),
+            mechanism: ResourceMechanism::LinuxDropIn,
             schema_version: "1.0.0".to_owned(),
             schema_digest: digest,
             assertion_only: false,
@@ -5984,6 +6188,7 @@ mod tests {
 
         let expected_revert_pin = ResourceSchemaPin {
             resource_id: "res.revert.target".to_owned(),
+            mechanism: ResourceMechanism::LinuxDropIn,
             schema_version: "2.4.1".to_owned(),
             schema_digest: sha256(b"revert-schema-v241"),
             assertion_only: false,
@@ -6029,9 +6234,26 @@ mod tests {
             ResourceMechanism::LinuxDropIn,
             &priors[..1],
         );
+        let other_owner_prior = PriorManagedSetting {
+            owner: "other-team".to_owned(),
+            ..priors[1].clone()
+        };
+        insert_prior_revision(
+            &mut revisions,
+            tid.clone(),
+            "pol.prior.other",
+            1,
+            PolicyLifecycleMode::AuditStage,
+            ResourceMechanism::LinuxDropIn,
+            &[other_owner_prior],
+        );
         let prior_policy_digest = revisions
             .get(&("pol.prior".to_owned(), 1))
             .ok_or("missing pol.prior@1")?
+            .content_digest()?;
+        let other_policy_digest = revisions
+            .get(&("pol.prior.other".to_owned(), 1))
+            .ok_or("missing pol.prior.other@1")?
             .content_digest()?;
 
         // Build a verified ledger with: one Active matching owner, one Active wrong owner,
@@ -6057,9 +6279,9 @@ mod tests {
                 object_id: "prior.wrong_owner".to_owned(),
                 tenant_id: tid.clone(),
                 owner: "other-team".to_owned(),
-                policy_id: "pol.prior".to_owned(),
+                policy_id: "pol.prior.other".to_owned(),
                 policy_revision: 1,
-                policy_content_digest: prior_policy_digest,
+                policy_content_digest: other_policy_digest,
                 expected_digest: sha256(b"wrong-owner"),
                 recorded_epoch: 1,
                 deleted_tombstone: false,
@@ -6089,12 +6311,13 @@ mod tests {
             records,
             signature_bytes: Vec::new(),
         };
-        snap.signature_bytes = snap.canonical_payload_digest()?.as_bytes().to_vec();
+        let snap_digest = snap.canonical_payload_digest()?;
+        snap.signature_bytes = snap_digest.as_bytes().to_vec();
         let verified_ledger = VerifiedOwnershipLedger::verify(
             &snap,
             &LedgerFreshnessConstraint {
-                min_epoch: 1,
-                expected_digest: None,
+                min_epoch: 7,
+                expected_digest: snap_digest,
             },
             &DigestLedgerVerifier,
         )?;
@@ -6698,6 +6921,10 @@ mod tests {
                 JsonValue::String("res.valid".to_owned()),
             );
             extra.insert(
+                "mechanism".to_owned(),
+                JsonValue::String("linux-drop-in".to_owned()),
+            );
+            extra.insert(
                 "schema_version".to_owned(),
                 JsonValue::String("v".repeat(64)),
             );
@@ -6908,6 +7135,7 @@ mod tests {
                         mechanism: ResourceMechanism::LinuxDropIn,
                         merge_operator: MergeOperator::Union,
                         resource_id: "res.union".to_owned(),
+                        ownership_target: None,
                         owner: owner.to_owned(),
                         value: PolicyValue::StringSet(
                             union_items.iter().map(|s| (*s).to_owned()).collect(),
@@ -6921,6 +7149,7 @@ mod tests {
                         mechanism: ResourceMechanism::LinuxDropIn,
                         merge_operator: MergeOperator::Intersection,
                         resource_id: "res.inter".to_owned(),
+                        ownership_target: None,
                         owner: owner.to_owned(),
                         value: PolicyValue::StringSet(
                             inter_items.iter().map(|s| (*s).to_owned()).collect(),
@@ -6934,6 +7163,7 @@ mod tests {
                         mechanism: ResourceMechanism::LinuxDropIn,
                         merge_operator: MergeOperator::DenyOverrides,
                         resource_id: "res.deny".to_owned(),
+                        ownership_target: None,
                         owner: owner.to_owned(),
                         value: PolicyValue::Effect(effect),
                         unassign_behavior: UnassignBehavior::Persist,
@@ -7348,7 +7578,10 @@ mod tests {
         )?;
         let authentic_prior = PriorManagedSetting {
             setting_key: "prior.managed".to_owned(),
-            schema_pin: make_pin("res.prior.managed"),
+            schema_pin: make_pin_with_mechanism(
+                "res.prior.managed",
+                ResourceMechanism::WindowsRegistryAdmx,
+            ),
             owner: "sec-root".to_owned(),
             unassign_behavior: UnassignBehavior::Persist,
             prior_lifecycle_mode: PolicyLifecycleMode::MonitorOnly,
@@ -7944,7 +8177,7 @@ mod tests {
         }];
         let prior_res_drift = PriorManagedSetting {
             setting_key: "setting.ddm".to_owned(),
-            schema_pin: make_pin("res.ddm.v1"),
+            schema_pin: make_pin_with_mechanism("res.ddm.v1", ResourceMechanism::MacOsProfileDdm),
             owner: "owner-new".to_owned(),
             unassign_behavior: UnassignBehavior::Persist,
             prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
@@ -7973,7 +8206,7 @@ mod tests {
         ));
         let prior_owner_drift = PriorManagedSetting {
             setting_key: "setting.ddm".to_owned(),
-            schema_pin: make_pin("res.ddm.v2"),
+            schema_pin: make_pin_with_mechanism("res.ddm.v2", ResourceMechanism::MacOsProfileDdm),
             owner: "owner-old".to_owned(),
             unassign_behavior: UnassignBehavior::Persist,
             prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
@@ -8095,6 +8328,694 @@ mod tests {
                 found: MAX_MERGE_CONTRIBUTIONS + 1,
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn schema_pin_verification_and_extraction_enforce_mechanism_binding()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let expected =
+            make_pin_with_mechanism("res.win.lockout", ResourceMechanism::WindowsSecurityPolicy);
+        let mut wrong_mech = expected.clone();
+        wrong_mech.mechanism = ResourceMechanism::WindowsPolicyCsp;
+        assert!(matches!(
+            verify_resource_schema_pin(&expected, &wrong_mech),
+            Err(PolicyError::ResourceSchemaPinMismatch { .. })
+        ));
+        verify_resource_schema_pin(&expected, &expected)?;
+
+        let mut action = PlanAction {
+            action_id: "setting.win.lockout".to_owned(),
+            target: "win.lockout".to_owned(),
+            kind: ActionKind::Observe,
+            priority: 100,
+            extra_fields: BTreeMap::from([
+                (
+                    "resource_id".to_owned(),
+                    JsonValue::String(expected.resource_id.clone()),
+                ),
+                (
+                    "mechanism".to_owned(),
+                    JsonValue::String(expected.mechanism.as_str().to_owned()),
+                ),
+                (
+                    "schema_version".to_owned(),
+                    JsonValue::String(expected.schema_version.clone()),
+                ),
+                (
+                    "schema_digest".to_owned(),
+                    JsonValue::String(expected.schema_digest.to_hex()),
+                ),
+                (
+                    "assertion_only".to_owned(),
+                    JsonValue::Bool(expected.assertion_only),
+                ),
+                (
+                    "supports_delete".to_owned(),
+                    JsonValue::Bool(expected.supports_delete),
+                ),
+                (
+                    "prediction_fidelity".to_owned(),
+                    JsonValue::String(expected.prediction_fidelity.as_str().to_owned()),
+                ),
+            ]),
+        };
+        assert_eq!(extract_action_resource_schema_pin(&action)?, expected);
+
+        action.extra_fields.insert(
+            "mechanism".to_owned(),
+            JsonValue::String("unknown-mech".to_owned()),
+        );
+        assert!(matches!(
+            extract_action_resource_schema_pin(&action),
+            Err(PolicyError::ResourceSchemaPinMismatch { .. })
+        ));
+
+        action.extra_fields.remove("mechanism");
+        assert!(matches!(
+            extract_action_resource_schema_pin(&action),
+            Err(PolicyError::ResourceSchemaPinMismatch { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn verify_no_unknown_restrictive_assignments_validates_tenant_and_revisions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let tid_b = TenantId::parse("22222222-2222-4222-8222-222222222222")?;
+        let tree = sample_tree()?;
+        let schedule = DriftSchedule {
+            interval_seconds: 600,
+            jitter_bps: 500,
+        };
+        let rev_active = single_setting_rev(
+            "pol.active",
+            1,
+            "k.active",
+            PolicyValue::Bool(true),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "res.active",
+        )?;
+        let rev_unk = single_setting_rev(
+            "pol.unk",
+            1,
+            "k.unk",
+            PolicyValue::Bool(false),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "res.unk",
+        )?;
+        let mut revisions = BTreeMap::new();
+        revisions.insert(("pol.active".to_owned(), 1), rev_active);
+        revisions.insert(("pol.unk".to_owned(), 1), rev_unk.clone());
+
+        let schema = BTreeSet::from(["os.family".to_owned()]);
+        let assignments = vec![
+            PolicyAssignment {
+                assignment_id: "asg.active".to_owned(),
+                tenant_id: tid.clone(),
+                scope_id: "site-hospital".to_owned(),
+                link_order: 1,
+                enforced: false,
+                policy_id: "pol.active".to_owned(),
+                policy_revision: 1,
+                target_predicate: None,
+            },
+            PolicyAssignment {
+                assignment_id: "asg.unk".to_owned(),
+                tenant_id: tid.clone(),
+                scope_id: "site-hospital".to_owned(),
+                link_order: 2,
+                enforced: false,
+                policy_id: "pol.unk".to_owned(),
+                policy_revision: 1,
+                target_predicate: Some(crate::document::TargetPredicate::Eq {
+                    attribute: "os.family".to_owned(),
+                    expected: crate::document::AttributeValue::Text("linux".to_owned()),
+                }),
+            },
+        ];
+
+        let bundle = compile_policy_plan(&PolicyCompileRequest {
+            tenant_id: tid.clone(),
+            plan_id: "plan.unk.verify".to_owned(),
+            target_scope_id: "dev-01".to_owned(),
+            requested_mode: PolicyLifecycleMode::AuditStage,
+            compile_time_unix: 1_000,
+            auto_correct_authorization: None,
+            unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: None,
+            verified_ownership_ledger: None,
+            scope_tree: &tree,
+            assignments: &assignments,
+            revisions: &revisions,
+            pinned_schema_attributes: &schema,
+            target_facts: &BTreeMap::new(),
+            partial_orders: &BTreeMap::new(),
+            prior_managed_settings: &[],
+            drift_schedule: schedule,
+        })?;
+        verify_no_unknown_restrictive_assignments(&bundle, &assignments, &revisions)?;
+
+        // Cross-tenant assignment fails closed.
+        let mut xt_asg = assignments.clone();
+        xt_asg[1].tenant_id = tid_b.clone();
+        assert_eq!(
+            verify_no_unknown_restrictive_assignments(&bundle, &xt_asg, &revisions),
+            Err(PolicyError::CrossTenantViolation)
+        );
+
+        // Cross-tenant revision fails closed.
+        let mut xt_revs = revisions.clone();
+        let mut bad_tenant_rev = rev_unk.clone();
+        bad_tenant_rev.tenant_id = tid_b;
+        xt_revs.insert(("pol.unk".to_owned(), 1), bad_tenant_rev);
+        assert_eq!(
+            verify_no_unknown_restrictive_assignments(&bundle, &assignments, &xt_revs),
+            Err(PolicyError::CrossTenantViolation)
+        );
+
+        // Revision map-key mismatch fails closed.
+        let mut mismatch_revs = revisions.clone();
+        let mut bad_id_rev = rev_unk.clone();
+        bad_id_rev.policy_id = "pol.other".to_owned();
+        mismatch_revs.insert(("pol.unk".to_owned(), 1), bad_id_rev);
+        assert!(matches!(
+            verify_no_unknown_restrictive_assignments(&bundle, &assignments, &mismatch_revs),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+
+        // Invalid revision (missing resource pin) fails closed via rev.validate().
+        let mut invalid_revs = revisions;
+        let mut unpinned_rev = rev_unk;
+        unpinned_rev.resource_pins.clear();
+        invalid_revs.insert(("pol.unk".to_owned(), 1), unpinned_rev);
+        assert!(matches!(
+            verify_no_unknown_restrictive_assignments(&bundle, &assignments, &invalid_revs),
+            Err(PolicyError::UnpinnedResourceSchema(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn compiler_enforces_cross_key_mechanism_ownership_and_ownership_target_rules()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let tree = sample_tree()?;
+        let schedule = DriftSchedule {
+            interval_seconds: 600,
+            jitter_bps: 500,
+        };
+
+        let mk_setting = |key: &str,
+                          mech: ResourceMechanism,
+                          owner: &str,
+                          resource_id: &str,
+                          ownership_target: Option<&str>,
+                          unassign: UnassignBehavior| PolicySetting {
+            key: key.to_owned(),
+            value: PolicyValue::Bool(true),
+            context: SettingContext::Device,
+            mechanism: mech,
+            merge_operator: MergeOperator::OrderedLastWriter,
+            owner: owner.to_owned(),
+            unassign_behavior: unassign,
+            resource_id: resource_id.to_owned(),
+            ownership_target: ownership_target.map(ToOwned::to_owned),
+            compliance_mappings: vec![],
+        };
+
+        let compile_revs = |plan_id: &str,
+                            rev_list: Vec<(&str, PolicyRevision)>,
+                            priors: &[PriorManagedSetting],
+                            ledger: Option<&VerifiedOwnershipLedger>|
+         -> Result<CompiledPolicyBundle, PolicyError> {
+            let mut revisions = BTreeMap::new();
+            let mut assignments = Vec::new();
+            for (idx, (pid, rev)) in rev_list.into_iter().enumerate() {
+                let policy_revision = rev.revision;
+                revisions.insert((pid.to_owned(), policy_revision), rev);
+                assignments.push(PolicyAssignment {
+                    assignment_id: format!("asg.{idx}"),
+                    tenant_id: tid.clone(),
+                    scope_id: "site-hospital".to_owned(),
+                    link_order: i64::try_from(idx + 1).unwrap_or(1),
+                    enforced: false,
+                    policy_id: pid.to_owned(),
+                    policy_revision,
+                    target_predicate: None,
+                });
+            }
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid.clone(),
+                plan_id: plan_id.to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: ledger.map(|_| "policy-settings"),
+                verified_ownership_ledger: ledger,
+                scope_tree: &tree,
+                assignments: &assignments,
+                revisions: &revisions,
+                pinned_schema_attributes: &BTreeSet::new(),
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: priors,
+                drift_schedule: schedule,
+            })
+        };
+
+        // 1) Same-key conflicting ownership_target fails closed.
+        let r_t1 = make_revision(
+            "pol.t1",
+            vec![mk_setting(
+                "win.lockout",
+                ResourceMechanism::WindowsSecurityPolicy,
+                "sec-a",
+                "res.win.lockout",
+                Some("win.surface.a"),
+                UnassignBehavior::Persist,
+            )],
+        )?;
+        let r_t2 = make_revision(
+            "pol.t2",
+            vec![mk_setting(
+                "win.lockout",
+                ResourceMechanism::WindowsSecurityPolicy,
+                "sec-a",
+                "res.win.lockout",
+                Some("win.surface.b"),
+                UnassignBehavior::Persist,
+            )],
+        )?;
+        assert!(matches!(
+            compile_revs(
+                "plan.samekey.target",
+                vec![("pol.t1", r_t1.clone()), ("pol.t2", r_t2)],
+                &[],
+                None,
+            ),
+            Err(PolicyError::MechanismOwnershipConflict { .. })
+        ));
+
+        // 2) Cross-key Windows GP vs MDM/CSP conflict via shared explicit ownership_target.
+        let r_gp = make_revision(
+            "pol.gp",
+            vec![mk_setting(
+                "win.lockout.gp",
+                ResourceMechanism::WindowsSecurityPolicy,
+                "sec-win",
+                "res.win.secpol.lockout",
+                Some("win.account.lockout_threshold"),
+                UnassignBehavior::Persist,
+            )],
+        )?;
+        let r_csp = make_revision(
+            "pol.csp",
+            vec![mk_setting(
+                "win.lockout.csp",
+                ResourceMechanism::WindowsPolicyCsp,
+                "sec-win",
+                "res.win.csp.lockout",
+                Some("win.account.lockout_threshold"),
+                UnassignBehavior::Persist,
+            )],
+        )?;
+        assert!(matches!(
+            compile_revs(
+                "plan.gp.csp.shared.target",
+                vec![("pol.gp", r_gp.clone()), ("pol.csp", r_csp.clone())],
+                &[],
+                None,
+            ),
+            Err(PolicyError::MechanismOwnershipConflict { .. })
+        ));
+
+        // Unrelated ownership targets for GP and CSP coexist cleanly and emit ownership_target.
+        let r_csp_other = make_revision(
+            "pol.csp.other",
+            vec![mk_setting(
+                "win.bitlocker.csp",
+                ResourceMechanism::WindowsPolicyCsp,
+                "sec-win",
+                "res.win.csp.bitlocker",
+                Some("win.bitlocker.pin"),
+                UnassignBehavior::Persist,
+            )],
+        )?;
+        let ok_coexist = compile_revs(
+            "plan.gp.csp.disjoint",
+            vec![("pol.gp", r_gp.clone()), ("pol.csp.other", r_csp_other)],
+            &[],
+            None,
+        )?;
+        assert_eq!(
+            ok_coexist
+                .effective_settings()
+                .get("win.lockout.gp")
+                .and_then(|s| s.ownership_target.as_deref()),
+            Some("win.account.lockout_threshold")
+        );
+        let gp_action = ok_coexist
+            .compiled_plan()
+            .snapshot()
+            .actions
+            .iter()
+            .find(|a| a.target == "win.lockout.gp")
+            .ok_or("missing win.lockout.gp action")?;
+        assert_eq!(
+            gp_action.extra_fields.get("ownership_target"),
+            Some(&JsonValue::String(
+                "win.account.lockout_threshold".to_owned()
+            ))
+        );
+
+        // 3) Cross-key single-owner atomic mechanism checks:
+        //    (a) shared explicit ownership_target across different resource_ids -> conflict
+        let r_fw_a = make_revision(
+            "pol.fw.a",
+            vec![mk_setting(
+                "fw.ingress",
+                ResourceMechanism::LinuxFirewallAtomic,
+                "net-a",
+                "res.fw.ingress",
+                Some("linux.nft.main"),
+                UnassignBehavior::Persist,
+            )],
+        )?;
+        let r_fw_b = make_revision(
+            "pol.fw.b",
+            vec![mk_setting(
+                "fw.egress",
+                ResourceMechanism::LinuxFirewallAtomic,
+                "net-b",
+                "res.fw.egress",
+                Some("linux.nft.main"),
+                UnassignBehavior::Persist,
+            )],
+        )?;
+        assert!(matches!(
+            compile_revs(
+                "plan.fw.shared.target",
+                vec![("pol.fw.a", r_fw_a), ("pol.fw.b", r_fw_b)],
+                &[],
+                None,
+            ),
+            Err(PolicyError::MechanismOwnershipConflict { .. })
+        ));
+
+        //    (b) same resource_id, broad None vs scoped Some (both directions) -> conflict
+        let r_ddm_broad = make_revision(
+            "pol.ddm.broad",
+            vec![mk_setting(
+                "ddm.a",
+                ResourceMechanism::MacOsProfileDdm,
+                "owner-a",
+                "res.macos.ddm.profile",
+                None,
+                UnassignBehavior::Persist,
+            )],
+        )?;
+        let r_ddm_sub = make_revision(
+            "pol.ddm.sub",
+            vec![mk_setting(
+                "ddm.b",
+                ResourceMechanism::MacOsProfileDdm,
+                "owner-b",
+                "res.macos.ddm.profile",
+                Some("macos.ddm.wifi"),
+                UnassignBehavior::Persist,
+            )],
+        )?;
+        assert!(matches!(
+            compile_revs(
+                "plan.ddm.broad.vs.sub",
+                vec![
+                    ("pol.ddm.broad", r_ddm_broad.clone()),
+                    ("pol.ddm.sub", r_ddm_sub.clone()),
+                ],
+                &[],
+                None,
+            ),
+            Err(PolicyError::MechanismOwnershipConflict { .. })
+        ));
+        let r_ddm_sub_first = make_revision(
+            "pol.ddm.sub.first",
+            vec![mk_setting(
+                "ddm.a.sub",
+                ResourceMechanism::MacOsProfileDdm,
+                "owner-a",
+                "res.macos.ddm.profile",
+                Some("macos.ddm.wifi"),
+                UnassignBehavior::Persist,
+            )],
+        )?;
+        let r_ddm_broad_second = make_revision(
+            "pol.ddm.broad.second",
+            vec![mk_setting(
+                "ddm.z.broad",
+                ResourceMechanism::MacOsProfileDdm,
+                "owner-b",
+                "res.macos.ddm.profile",
+                None,
+                UnassignBehavior::Persist,
+            )],
+        )?;
+        assert!(matches!(
+            compile_revs(
+                "plan.ddm.sub.vs.broad",
+                vec![
+                    ("pol.ddm.sub.first", r_ddm_sub_first),
+                    ("pol.ddm.broad.second", r_ddm_broad_second),
+                ],
+                &[],
+                None,
+            ),
+            Err(PolicyError::MechanismOwnershipConflict { .. })
+        ));
+
+        //    (c) same resource_id, distinct explicit targets -> allowed
+        let r_ddm_vpn = make_revision(
+            "pol.ddm.vpn",
+            vec![mk_setting(
+                "ddm.c",
+                ResourceMechanism::MacOsProfileDdm,
+                "owner-a",
+                "res.macos.ddm.profile",
+                Some("macos.ddm.vpn"),
+                UnassignBehavior::Persist,
+            )],
+        )?;
+        let ok_ddm_distinct_targets = compile_revs(
+            "plan.ddm.distinct.targets",
+            vec![("pol.ddm.vpn", r_ddm_vpn), ("pol.ddm.sub", r_ddm_sub)],
+            &[],
+            None,
+        )?;
+        assert_eq!(ok_ddm_distinct_targets.effective_settings().len(), 2);
+
+        //    (d) different resource_ids, both None, distinct owners -> allowed
+        let r_ddm_other_res = make_revision(
+            "pol.ddm.other",
+            vec![mk_setting(
+                "ddm.other",
+                ResourceMechanism::MacOsProfileDdm,
+                "owner-b",
+                "res.macos.ddm.filevault",
+                None,
+                UnassignBehavior::Persist,
+            )],
+        )?;
+        let ok_ddm_diff_res = compile_revs(
+            "plan.ddm.diff.res",
+            vec![
+                ("pol.ddm.broad", r_ddm_broad),
+                ("pol.ddm.other", r_ddm_other_res),
+            ],
+            &[],
+            None,
+        )?;
+        assert_eq!(ok_ddm_diff_res.effective_settings().len(), 2);
+
+        // 4) Non-ledger cross-compilation mechanism transition via PriorManagedSetting.schema_pin.mechanism.
+        let prior_mech_drift = PriorManagedSetting {
+            setting_key: "win.lockout.csp".to_owned(),
+            schema_pin: make_pin_with_mechanism(
+                "res.win.csp.lockout",
+                ResourceMechanism::WindowsRegistryAdmx,
+            ),
+            owner: "sec-win".to_owned(),
+            unassign_behavior: UnassignBehavior::Persist,
+            prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
+        };
+        assert!(matches!(
+            compile_revs(
+                "plan.prior.mech.drift",
+                vec![("pol.csp", r_csp.clone())],
+                &[prior_mech_drift],
+                None,
+            ),
+            Err(PolicyError::MechanismOwnershipConflict { .. })
+        ));
+
+        // 5) Authenticated ownership ledger:
+        //    (a) cross-key GP vs CSP collision against active ledger entry
+        //    (b) same-key ownership_target transition against active ledger entry
+        //    (c) revert-owned emits ownership_target in action extra_fields
+        let r_prior_gp = make_revision(
+            "pol.prior.gp",
+            vec![mk_setting(
+                "win.lockout.gp",
+                ResourceMechanism::WindowsSecurityPolicy,
+                "sec-win",
+                "res.win.secpol.lockout",
+                Some("win.account.lockout_threshold"),
+                UnassignBehavior::RemoveOnUnassign,
+            )],
+        )?;
+        let mut revs_with_ledger = BTreeMap::new();
+        revs_with_ledger.insert(("pol.prior.gp".to_owned(), 1), r_prior_gp.clone());
+        revs_with_ledger.insert(("pol.csp".to_owned(), 1), r_csp);
+        let ledger_gp = make_verified_ledger_with_policies(
+            tid.clone(),
+            "dev-01",
+            "policy-settings",
+            &revs_with_ledger,
+            &[("win.lockout.gp", "sec-win", "pol.prior.gp", 1)],
+        )?;
+        let asg_csp = vec![PolicyAssignment {
+            assignment_id: "asg.csp".to_owned(),
+            tenant_id: tid.clone(),
+            scope_id: "site-hospital".to_owned(),
+            link_order: 1,
+            enforced: false,
+            policy_id: "pol.csp".to_owned(),
+            policy_revision: 1,
+            target_predicate: None,
+        }];
+        assert!(matches!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid.clone(),
+                plan_id: "plan.ledger.crosskey".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: Some("policy-settings"),
+                verified_ownership_ledger: Some(&ledger_gp),
+                scope_tree: &tree,
+                assignments: &asg_csp,
+                revisions: &revs_with_ledger,
+                pinned_schema_attributes: &BTreeSet::new(),
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: &[],
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::MechanismOwnershipConflict { .. })
+        ));
+
+        // Same-key ownership_target transition against ledger rejects.
+        let r_gp_moved = make_revision(
+            "pol.gp.moved",
+            vec![mk_setting(
+                "win.lockout.gp",
+                ResourceMechanism::WindowsSecurityPolicy,
+                "sec-win",
+                "res.win.secpol.lockout",
+                Some("win.account.other_surface"),
+                UnassignBehavior::RemoveOnUnassign,
+            )],
+        )?;
+        revs_with_ledger.insert(("pol.gp.moved".to_owned(), 1), r_gp_moved);
+        let asg_moved = vec![PolicyAssignment {
+            assignment_id: "asg.moved".to_owned(),
+            tenant_id: tid.clone(),
+            scope_id: "site-hospital".to_owned(),
+            link_order: 1,
+            enforced: false,
+            policy_id: "pol.gp.moved".to_owned(),
+            policy_revision: 1,
+            target_predicate: None,
+        }];
+        assert!(matches!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid.clone(),
+                plan_id: "plan.ledger.target.drift".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: Some("policy-settings"),
+                verified_ownership_ledger: Some(&ledger_gp),
+                scope_tree: &tree,
+                assignments: &asg_moved,
+                revisions: &revs_with_ledger,
+                pinned_schema_attributes: &BTreeSet::new(),
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: &[],
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::MechanismOwnershipConflict { .. })
+        ));
+
+        // Revert-owned carries ownership_target in action extra_fields.
+        let prior_gp_revert = PriorManagedSetting {
+            setting_key: "win.lockout.gp".to_owned(),
+            schema_pin: make_pin_with_mechanism(
+                "res.win.secpol.lockout",
+                ResourceMechanism::WindowsSecurityPolicy,
+            ),
+            owner: "sec-win".to_owned(),
+            unassign_behavior: UnassignBehavior::RemoveOnUnassign,
+            prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
+        };
+        let revert_bundle = compile_policy_plan(&PolicyCompileRequest {
+            tenant_id: tid,
+            plan_id: "plan.ledger.revert.target".to_owned(),
+            target_scope_id: "dev-01".to_owned(),
+            requested_mode: PolicyLifecycleMode::AuditStage,
+            compile_time_unix: 1_000,
+            auto_correct_authorization: None,
+            unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: Some("policy-settings"),
+            verified_ownership_ledger: Some(&ledger_gp),
+            scope_tree: &tree,
+            assignments: &[],
+            revisions: &revs_with_ledger,
+            pinned_schema_attributes: &BTreeSet::new(),
+            target_facts: &BTreeMap::new(),
+            partial_orders: &BTreeMap::new(),
+            prior_managed_settings: &[prior_gp_revert],
+            drift_schedule: schedule,
+        })?;
+        let rev_action = revert_bundle
+            .compiled_plan()
+            .snapshot()
+            .actions
+            .iter()
+            .find(|a| a.action_id == "revert.win.lockout.gp")
+            .ok_or("missing revert.win.lockout.gp action")?;
+        assert_eq!(
+            rev_action.extra_fields.get("ownership_target"),
+            Some(&JsonValue::String(
+                "win.account.lockout_threshold".to_owned()
+            ))
+        );
+        assert_eq!(
+            extract_action_resource_schema_pin(rev_action)?.mechanism,
+            ResourceMechanism::WindowsSecurityPolicy
+        );
+        let _ = r_t1;
         Ok(())
     }
 }

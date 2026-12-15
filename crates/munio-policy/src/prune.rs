@@ -356,18 +356,232 @@ impl OwnershipLedgerSnapshot {
     }
 }
 
-/// Authenticated freshness anchor required by [`VerifiedOwnershipLedger::verify`] and
-/// [`plan_three_way_prune`] to reject replayed historical ownership ledger snapshots.
+/// Authenticated freshness anchor required by [`VerifiedOwnershipLedger::verify`] and returned by
+/// [`OwnershipLedgerAnchorStore`] to reject replayed or forked ownership ledger snapshots.
 ///
-/// Callers must source `min_epoch` (and optionally `expected_digest`) from an authenticated
-/// control-plane or monotonic local floor store rather than from the candidate ledger snapshot
-/// itself.
+/// Both `min_epoch` and `expected_digest` are mandatory so neither historical epochs nor
+/// same-epoch forked snapshots can satisfy freshness verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerFreshnessConstraint {
-    /// Minimum acceptable monotonic ledger epoch (`>= 1`).
+    /// Required exact monotonic ledger epoch (`>= 1`).
     pub min_epoch: u64,
-    /// Optional exact canonical payload digest pinned by an authenticated freshness source.
-    pub expected_digest: Option<Sha256Digest>,
+    /// Required exact canonical payload digest pinned by the authoritative anchor store.
+    pub expected_digest: Sha256Digest,
+}
+
+/// Authoritative freshness-anchor store backing ownership-ledger verification, three-way prune
+/// planning, apply-time CAS validation, and atomic tombstone commits.
+///
+/// Keying anchors by `(tenant_id, target_scope_id, scope_family)` prevents callers from echoing a
+/// snapshot's own epoch/digest as a freshness constraint and ensures concurrent ledger advances
+/// are observed live before deletion or tombstone recording.
+pub trait OwnershipLedgerAnchorStore {
+    /// Load the current authoritative freshness anchor for `(tenant_id, target_scope_id, scope_family)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::InvalidIdentifier`] on nil tenant or non-canonical identifiers, or
+    /// [`PolicyError::PrunePreconditionUncertain`] if no anchor is registered or the anchor store
+    /// is unavailable.
+    fn load_anchor(
+        &self,
+        tenant_id: &TenantId,
+        target_scope_id: &str,
+        scope_family: &str,
+    ) -> Result<LedgerFreshnessConstraint, PolicyError>;
+
+    /// Atomically advance the stored freshness anchor for `(tenant_id, target_scope_id, scope_family)`
+    /// from `expected` to `next`.
+    ///
+    /// Implementations must enforce exact equality on `expected` and strictly monotonic epoch
+    /// advancement (`next.min_epoch > expected.min_epoch`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::InvalidIdentifier`] on invalid identifiers,
+    /// [`PolicyError::PrunePreconditionUncertain`] if no anchor exists, or
+    /// [`PolicyError::PruneApplyConflict`] if `expected` does not match the live anchor or `next`
+    /// does not strictly advance the epoch.
+    fn compare_and_swap_anchor(
+        &mut self,
+        tenant_id: &TenantId,
+        target_scope_id: &str,
+        scope_family: &str,
+        expected: &LedgerFreshnessConstraint,
+        next: &LedgerFreshnessConstraint,
+    ) -> Result<(), PolicyError>;
+}
+
+/// Reference in-memory implementation of [`OwnershipLedgerAnchorStore`] enforcing fail-closed
+/// registration (no silent overwrites) and strictly monotonic compare-and-swap transitions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InMemoryLedgerAnchorStore {
+    anchors: BTreeMap<(TenantId, String, String), LedgerFreshnessConstraint>,
+}
+
+impl InMemoryLedgerAnchorStore {
+    /// Construct an empty anchor store.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            anchors: BTreeMap::new(),
+        }
+    }
+
+    /// Register the initial freshness anchor for `(tenant_id, target_scope_id, scope_family)`.
+    ///
+    /// Fails closed if an anchor is already registered for the scope so existing anchors can only
+    /// advance monotonically through [`OwnershipLedgerAnchorStore::compare_and_swap_anchor`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::InvalidIdentifier`] on nil tenant or non-canonical identifiers,
+    /// [`PolicyError::PrunePreconditionUncertain`] if `anchor.min_epoch == 0`, or
+    /// [`PolicyError::PruneApplyConflict`] if an anchor is already registered for the scope.
+    pub fn register_anchor(
+        &mut self,
+        tenant_id: TenantId,
+        target_scope_id: String,
+        scope_family: String,
+        anchor: LedgerFreshnessConstraint,
+    ) -> Result<(), PolicyError> {
+        validate_anchor_scope(&tenant_id, &target_scope_id, &scope_family)?;
+        if anchor.min_epoch == 0 {
+            return Err(PolicyError::PrunePreconditionUncertain(
+                "ledger freshness anchor min_epoch must be >= 1".to_owned(),
+            ));
+        }
+        let key = (tenant_id, target_scope_id, scope_family);
+        if self.anchors.contains_key(&key) {
+            return Err(PolicyError::PruneApplyConflict(
+                "ledger freshness anchor already registered for scope; use CAS to advance"
+                    .to_owned(),
+            ));
+        }
+        self.anchors.insert(key, anchor);
+        Ok(())
+    }
+
+    /// Register the initial freshness anchor derived from `snapshot`'s canonical payload digest.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation errors from [`OwnershipLedgerSnapshot::canonical_payload_digest`] and
+    /// [`Self::register_anchor`].
+    pub fn register_snapshot_anchor(
+        &mut self,
+        snapshot: &OwnershipLedgerSnapshot,
+    ) -> Result<LedgerFreshnessConstraint, PolicyError> {
+        let expected_digest = snapshot.canonical_payload_digest()?;
+        let anchor = LedgerFreshnessConstraint {
+            min_epoch: snapshot.epoch,
+            expected_digest,
+        };
+        self.register_anchor(
+            snapshot.tenant_id.clone(),
+            snapshot.target_scope_id.clone(),
+            snapshot.scope_family.clone(),
+            anchor.clone(),
+        )?;
+        Ok(anchor)
+    }
+
+    /// Inspect the stored anchor for `(tenant_id, target_scope_id, scope_family)`, if registered.
+    #[must_use]
+    pub fn get(
+        &self,
+        tenant_id: &TenantId,
+        target_scope_id: &str,
+        scope_family: &str,
+    ) -> Option<&LedgerFreshnessConstraint> {
+        self.anchors.get(&(
+            tenant_id.clone(),
+            target_scope_id.to_owned(),
+            scope_family.to_owned(),
+        ))
+    }
+}
+
+fn validate_anchor_scope(
+    tenant_id: &TenantId,
+    target_scope_id: &str,
+    scope_family: &str,
+) -> Result<(), PolicyError> {
+    if tenant_id.is_nil() {
+        return Err(PolicyError::InvalidIdentifier {
+            field: "anchor.tenant_id",
+            value: tenant_id.as_str().to_owned(),
+        });
+    }
+    if !is_canonical_identifier(target_scope_id) {
+        return Err(PolicyError::InvalidIdentifier {
+            field: "anchor.target_scope_id",
+            value: target_scope_id.to_owned(),
+        });
+    }
+    if !is_canonical_identifier(scope_family) {
+        return Err(PolicyError::InvalidIdentifier {
+            field: "anchor.scope_family",
+            value: scope_family.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+impl OwnershipLedgerAnchorStore for InMemoryLedgerAnchorStore {
+    fn load_anchor(
+        &self,
+        tenant_id: &TenantId,
+        target_scope_id: &str,
+        scope_family: &str,
+    ) -> Result<LedgerFreshnessConstraint, PolicyError> {
+        validate_anchor_scope(tenant_id, target_scope_id, scope_family)?;
+        let key = (
+            tenant_id.clone(),
+            target_scope_id.to_owned(),
+            scope_family.to_owned(),
+        );
+        self.anchors.get(&key).cloned().ok_or_else(|| {
+            PolicyError::PrunePreconditionUncertain(format!(
+                "no ledger freshness anchor registered for `{target_scope_id}` / `{scope_family}`"
+            ))
+        })
+    }
+
+    fn compare_and_swap_anchor(
+        &mut self,
+        tenant_id: &TenantId,
+        target_scope_id: &str,
+        scope_family: &str,
+        expected: &LedgerFreshnessConstraint,
+        next: &LedgerFreshnessConstraint,
+    ) -> Result<(), PolicyError> {
+        validate_anchor_scope(tenant_id, target_scope_id, scope_family)?;
+        let key = (
+            tenant_id.clone(),
+            target_scope_id.to_owned(),
+            scope_family.to_owned(),
+        );
+        let Some(current) = self.anchors.get_mut(&key) else {
+            return Err(PolicyError::PrunePreconditionUncertain(format!(
+                "no ledger freshness anchor registered for `{target_scope_id}` / `{scope_family}`"
+            )));
+        };
+        if current != expected {
+            return Err(PolicyError::PruneApplyConflict(format!(
+                "ledger freshness anchor CAS conflict: expected epoch {} with exact predecessor digest",
+                expected.min_epoch
+            )));
+        }
+        if next.min_epoch <= expected.min_epoch {
+            return Err(PolicyError::PruneApplyConflict(
+                "ledger freshness anchor CAS requires strictly monotonic epoch advancement"
+                    .to_owned(),
+            ));
+        }
+        *current = next.clone();
+        Ok(())
+    }
 }
 
 /// Authenticated active-ownership metadata extracted from a verified [`OwnershipLedgerSnapshot`].
@@ -443,6 +657,9 @@ impl VerifiedOwnershipLedger {
     /// Authenticate `snapshot` against `verifier` and enforce `freshness`, returning a sealed
     /// [`VerifiedOwnershipLedger`] proof.
     ///
+    /// Prefer [`Self::verify_against_store`] whenever an authoritative [`OwnershipLedgerAnchorStore`]
+    /// is available so freshness anchors are loaded live rather than passed manually.
+    ///
     /// # Errors
     ///
     /// Returns [`PolicyError::PrunePreconditionUncertain`] if the signature is missing, `freshness`
@@ -460,22 +677,14 @@ impl VerifiedOwnershipLedger {
                 "ownership ledger is missing signature bytes".to_owned(),
             ));
         }
-        if freshness.min_epoch == 0 {
-            return Err(PolicyError::PrunePreconditionUncertain(
-                "ledger freshness min_epoch must be >= 1".to_owned(),
-            ));
-        }
-        if snapshot.epoch < freshness.min_epoch {
+        let ledger_digest = snapshot.canonical_payload_digest()?;
+        if snapshot.epoch != freshness.min_epoch {
             return Err(PolicyError::PrunePreconditionUncertain(format!(
-                "ownership ledger epoch {} is older than required minimum epoch {}",
+                "ownership ledger epoch {} does not match required anchor epoch {}",
                 snapshot.epoch, freshness.min_epoch
             )));
         }
-
-        let ledger_digest = snapshot.canonical_payload_digest()?;
-        if let Some(expected_digest) = freshness.expected_digest
-            && expected_digest != ledger_digest
-        {
+        if freshness.expected_digest != ledger_digest {
             return Err(PolicyError::PrunePreconditionUncertain(
                 "ownership ledger digest does not match expected freshness anchor".to_owned(),
             ));
@@ -511,6 +720,25 @@ impl VerifiedOwnershipLedger {
             ledger_digest,
             active_records,
         })
+    }
+
+    /// Load the live freshness anchor for `snapshot`'s `(tenant_id, target_scope_id, scope_family)`
+    /// from `anchor_store`, then authenticate `snapshot` via [`Self::verify`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`OwnershipLedgerAnchorStore::load_anchor`] and [`Self::verify`].
+    pub fn verify_against_store(
+        snapshot: &OwnershipLedgerSnapshot,
+        anchor_store: &dyn OwnershipLedgerAnchorStore,
+        verifier: &dyn OwnershipLedgerVerifier,
+    ) -> Result<Self, PolicyError> {
+        let freshness = anchor_store.load_anchor(
+            &snapshot.tenant_id,
+            &snapshot.target_scope_id,
+            &snapshot.scope_family,
+        )?;
+        Self::verify(snapshot, &freshness, verifier)
     }
 
     /// Owning tenant identifier.
@@ -801,8 +1029,9 @@ impl PrunePlan {
     ///    tenant, target scope, scope family, owner, and exact [`Self::desired_state_digest`]
     ///    (and does not re-declare the candidate object), preventing deletion when desired state
     ///    was superseded while the ledger epoch remained unchanged.
-    /// 2. `current_ledger_freshness` matches this plan's exact `(ledger_epoch, ledger_digest)`
-    ///    binding (`min_epoch == self.ledger_epoch` and `expected_digest == Some(self.ledger_digest)`).
+    /// 2. The live freshness anchor loaded from `anchor_store` for `(self.tenant_id,
+    ///    self.target_scope_id, self.scope_family)` matches this plan's exact `(ledger_epoch,
+    ///    ledger_digest)` binding.
     /// 3. `current` matches this plan's owning tenant, target scope, and scope family.
     /// 4. `candidate` belongs to this sealed [`PrunePlan`] and passes exact CAS
     ///    `(object_id, owner, observed_digest, observed_revision)` equality against `current.object`.
@@ -816,8 +1045,9 @@ impl PrunePlan {
     /// # Errors
     ///
     /// Returns [`PolicyError::CrossTenantViolation`] on tenant mismatch,
-    /// [`PolicyError::InvalidIdentifier`] on nil tenant or malformed identifiers, or
-    /// [`PolicyError::PruneApplyConflict`] if desired state or ledger freshness has been
+    /// [`PolicyError::InvalidIdentifier`] on nil tenant or malformed identifiers,
+    /// [`PolicyError::PrunePreconditionUncertain`] if `anchor_store` has no anchor for this scope,
+    /// or [`PolicyError::PruneApplyConflict`] if desired state or the live ledger anchor has been
     /// superseded, `current` targets another scope/family, `candidate` is not present in this
     /// plan, or CAS validation fails against `current.object`.
     pub fn validate_apply_cas(
@@ -825,7 +1055,7 @@ impl PrunePlan {
         candidate: &PruneAction,
         current: &ScopeBoundObservation<'_>,
         current_desired: &CompleteScopeDeclaration,
-        current_ledger_freshness: &LedgerFreshnessConstraint,
+        anchor_store: &dyn OwnershipLedgerAnchorStore,
     ) -> Result<(), PolicyError> {
         if current_desired.tenant_id.is_nil() {
             return Err(PolicyError::InvalidIdentifier {
@@ -873,8 +1103,10 @@ impl PrunePlan {
                     .to_owned(),
             ));
         }
+        let current_ledger_freshness =
+            anchor_store.load_anchor(&self.tenant_id, &self.target_scope_id, &self.scope_family)?;
         if current_ledger_freshness.min_epoch != self.ledger_epoch
-            || current_ledger_freshness.expected_digest != Some(self.ledger_digest)
+            || current_ledger_freshness.expected_digest != self.ledger_digest
         {
             return Err(PolicyError::PruneApplyConflict(
                 "current ledger freshness does not match prune plan ledger generation".to_owned(),
@@ -912,13 +1144,16 @@ impl PrunePlan {
 
 /// Evaluate the fail-closed three-way prune over desired `D`, ledger `L`, and observed `O`.
 ///
+/// Loads the authoritative freshness anchor for `(L.tenant_id, L.target_scope_id, L.scope_family)`
+/// directly from `anchor_store` before authenticating `L` against `verifier`.
+///
 /// # Errors
 ///
 /// Returns:
 /// - [`PolicyError::CrossTenantViolation`] on tenant mismatch across `D`, `L`, `O`.
 /// - [`PolicyError::PrunePreconditionUncertain`] if `D.complete` or `O.complete` is `false`,
-///   scope families differ, `freshness` rejects the ledger epoch or digest, or
-///   `verifier.verify_ledger` rejects `L`.
+///   scope families differ, `anchor_store` has no matching anchor or rejects `L`'s epoch/digest,
+///   or `verifier.verify_ledger` rejects `L`.
 /// - [`PolicyError::InvalidIdentifier`] if any object identifier is non-canonical (including
 ///   wildcard patterns like `*` or `?`).
 /// - [`PolicyError::BoundExceeded`] if the combined object cardinality exceeds [`MAX_PRUNE_OBJECTS`].
@@ -926,7 +1161,7 @@ pub fn plan_three_way_prune(
     desired: &CompleteScopeDeclaration,
     ledger: &OwnershipLedgerSnapshot,
     observed: &ObservedScopeSnapshot,
-    freshness: &LedgerFreshnessConstraint,
+    anchor_store: &dyn OwnershipLedgerAnchorStore,
     verifier: &dyn OwnershipLedgerVerifier,
 ) -> Result<PrunePlan, PolicyError> {
     if desired.tenant_id.is_nil() {
@@ -994,7 +1229,8 @@ pub fn plan_three_way_prune(
         });
     }
 
-    let verified_ledger = VerifiedOwnershipLedger::verify(ledger, freshness, verifier)?;
+    let verified_ledger =
+        VerifiedOwnershipLedger::verify_against_store(ledger, anchor_store, verifier)?;
     let ledger_digest = verified_ledger.ledger_digest();
 
     let mut all_ids = BTreeSet::new();
@@ -1632,17 +1868,40 @@ impl VerifiedDeletionReceipt {
 
 /// Authenticated compare-and-swap transition emitted by [`record_verified_deletions`].
 ///
-/// Binds the exact predecessor ledger generation `(predecessor_epoch, predecessor_digest)` to the
-/// computed successor [`LedgerFreshnessConstraint`]. Callers persist the updated anchor through
-/// [`Self::commit_anchor`] so concurrent-successor races and stale anchor writes fail closed.
+/// Binds the owning scope `(tenant_id, target_scope_id, scope_family)` and exact predecessor
+/// ledger generation `(predecessor_epoch, predecessor_digest)` to the computed successor
+/// [`LedgerFreshnessConstraint`]. Callers persist the updated anchor through
+/// [`Self::commit_to_store`] (or [`Self::commit_anchor`]) so concurrent-successor races and stale
+/// anchor writes fail closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerCasTransition {
+    tenant_id: TenantId,
+    target_scope_id: String,
+    scope_family: String,
     predecessor_epoch: u64,
     predecessor_digest: Sha256Digest,
     next_freshness: LedgerFreshnessConstraint,
 }
 
 impl LedgerCasTransition {
+    /// Owning tenant identifier of the ledger transition.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Target scope identifier of the ledger transition.
+    #[must_use]
+    pub fn target_scope_id(&self) -> &str {
+        &self.target_scope_id
+    }
+
+    /// Scope family of the ledger transition.
+    #[must_use]
+    pub fn scope_family(&self) -> &str {
+        &self.scope_family
+    }
+
     /// Authenticated ledger epoch prior to recording the verified deletions.
     #[must_use]
     pub const fn predecessor_epoch(&self) -> u64 {
@@ -1656,31 +1915,48 @@ impl LedgerCasTransition {
     }
 
     /// Computed successor [`LedgerFreshnessConstraint`] (`min_epoch = predecessor_epoch + 1`,
-    /// `expected_digest = Some(next_digest)`).
+    /// `expected_digest = next_digest`).
     #[must_use]
     pub const fn next_freshness(&self) -> &LedgerFreshnessConstraint {
         &self.next_freshness
     }
 
-    /// Atomically advance `stored_anchor` iff its current `(min_epoch, expected_digest)` matches
-    /// `(self.predecessor_epoch, Some(self.predecessor_digest))`.
+    /// Atomically commit this transition into `anchor_store` via
+    /// [`OwnershipLedgerAnchorStore::compare_and_swap_anchor`].
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError::PrunePreconditionUncertain`] if `stored_anchor` lacks an exact
-    /// digest pin, or [`PolicyError::PruneApplyConflict`] if `stored_anchor` has moved to another
-    /// epoch or digest (concurrent-successor race).
+    /// Propagates errors from [`OwnershipLedgerAnchorStore::compare_and_swap_anchor`].
+    pub fn commit_to_store(
+        &self,
+        anchor_store: &mut dyn OwnershipLedgerAnchorStore,
+    ) -> Result<(), PolicyError> {
+        let expected = LedgerFreshnessConstraint {
+            min_epoch: self.predecessor_epoch,
+            expected_digest: self.predecessor_digest,
+        };
+        anchor_store.compare_and_swap_anchor(
+            &self.tenant_id,
+            &self.target_scope_id,
+            &self.scope_family,
+            &expected,
+            &self.next_freshness,
+        )
+    }
+
+    /// Atomically advance `stored_anchor` iff its current `(min_epoch, expected_digest)` matches
+    /// `(self.predecessor_epoch, self.predecessor_digest)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::PruneApplyConflict`] if `stored_anchor` has moved to another epoch
+    /// or digest (concurrent-successor race).
     pub fn commit_anchor(
         &self,
         stored_anchor: &mut LedgerFreshnessConstraint,
     ) -> Result<(), PolicyError> {
-        let Some(expected_digest) = stored_anchor.expected_digest else {
-            return Err(PolicyError::PrunePreconditionUncertain(
-                "ledger freshness anchor commit requires an exact expected_digest pin".to_owned(),
-            ));
-        };
         if stored_anchor.min_epoch != self.predecessor_epoch
-            || expected_digest != self.predecessor_digest
+            || stored_anchor.expected_digest != self.predecessor_digest
         {
             return Err(PolicyError::PruneApplyConflict(format!(
                 "ledger freshness anchor CAS conflict: expected epoch {} with exact predecessor digest",
@@ -1693,12 +1969,13 @@ impl LedgerCasTransition {
 }
 
 /// Atomically mark one or more ownership ledger entries as tombstoned against an authenticated,
-/// freshness-pinned ledger generation ONLY after validating every `(candidate, receipt)` pair in
+/// store-anchored ledger generation ONLY after validating every `(candidate, receipt)` pair in
 /// `deletions`.
 ///
-/// Enforces an exact [`LedgerFreshnessConstraint`] (`min_epoch >= 1`, `ledger.epoch >= min_epoch`,
-/// and `expected_digest == Some(current_ledger_digest)`) before accepting any mutation, preventing
-/// stale-generation tombstone commits. Supports receipts bound either to the current ledger
+/// Loads the authoritative [`LedgerFreshnessConstraint`] for `(ledger.tenant_id,
+/// ledger.target_scope_id, ledger.scope_family)` directly from `anchor_store` and enforces exact
+/// `(epoch, digest)` equality before accepting any mutation, preventing stale-generation or
+/// forked-generation tombstone commits. Supports receipts bound either to the current ledger
 /// generation or to an attested ancestor generation in [`OwnershipLedgerSnapshot::ancestor_generations`]
 /// (for partial multi-object plans whose remaining receipts arrive after an intermediate commit),
 /// provided the target record is still active and matches the receipt's exact owner, policy
@@ -1711,13 +1988,13 @@ impl LedgerCasTransition {
 /// once, and `ledger.signature_bytes` is cleared so the new generation must be re-signed before
 /// reuse.
 ///
-/// Returns a [`LedgerCasTransition`] whose [`LedgerCasTransition::commit_anchor`] atomically
+/// Returns a [`LedgerCasTransition`] whose [`LedgerCasTransition::commit_to_store`] atomically
 /// advances the persisted freshness anchor under exact predecessor CAS.
 ///
 /// # Errors
 ///
-/// Returns [`PolicyError::PrunePreconditionUncertain`] if `ledger` lacks a signature, `freshness`
-/// lacks an exact digest pin or rejects `ledger`, or `verifier.verify_ledger` fails;
+/// Returns [`PolicyError::PrunePreconditionUncertain`] if `ledger` lacks a signature,
+/// `anchor_store` has no anchor or rejects `ledger`, or `verifier.verify_ledger` fails;
 /// [`PolicyError::BoundExceeded`] if `deletions.len()` exceeds [`MAX_PRUNE_OBJECTS`];
 /// [`PolicyError::CrossTenantViolation`] on tenant mismatch; or
 /// [`PolicyError::PruneApplyConflict`] if `deletions` is empty, contains duplicate objects,
@@ -1726,7 +2003,7 @@ impl LedgerCasTransition {
 /// expected digest.
 pub fn record_verified_deletions(
     ledger: &mut OwnershipLedgerSnapshot,
-    freshness: &LedgerFreshnessConstraint,
+    anchor_store: &dyn OwnershipLedgerAnchorStore,
     deletions: &[(&PruneAction, &VerifiedDeletionReceipt)],
     verifier: &dyn OwnershipLedgerVerifier,
 ) -> Result<LedgerCasTransition, PolicyError> {
@@ -1747,24 +2024,19 @@ pub fn record_verified_deletions(
             "ownership ledger is missing signature bytes".to_owned(),
         ));
     }
-    if freshness.min_epoch == 0 {
-        return Err(PolicyError::PrunePreconditionUncertain(
-            "ledger freshness min_epoch must be >= 1".to_owned(),
-        ));
-    }
-    if ledger.epoch < freshness.min_epoch {
+    let current_ledger_digest = ledger.canonical_payload_digest()?;
+    let freshness = anchor_store.load_anchor(
+        &ledger.tenant_id,
+        &ledger.target_scope_id,
+        &ledger.scope_family,
+    )?;
+    if ledger.epoch != freshness.min_epoch {
         return Err(PolicyError::PrunePreconditionUncertain(format!(
-            "ownership ledger epoch {} is older than required minimum epoch {}",
+            "ownership ledger epoch {} does not match required anchor epoch {}",
             ledger.epoch, freshness.min_epoch
         )));
     }
-    let current_ledger_digest = ledger.canonical_payload_digest()?;
-    let Some(expected_anchor_digest) = freshness.expected_digest else {
-        return Err(PolicyError::PrunePreconditionUncertain(
-            "tombstone recording requires an exact expected_digest freshness anchor".to_owned(),
-        ));
-    };
-    if expected_anchor_digest != current_ledger_digest {
+    if freshness.expected_digest != current_ledger_digest {
         return Err(PolicyError::PrunePreconditionUncertain(
             "ownership ledger digest does not match expected freshness anchor".to_owned(),
         ));
@@ -1911,19 +2183,25 @@ pub fn record_verified_deletions(
     next_ledger.epoch = next_epoch;
     next_ledger.signature_bytes.clear();
     let next_digest = next_ledger.canonical_payload_digest()?;
+    let tenant_id = next_ledger.tenant_id.clone();
+    let target_scope_id = next_ledger.target_scope_id.clone();
+    let scope_family = next_ledger.scope_family.clone();
     *ledger = next_ledger;
     Ok(LedgerCasTransition {
+        tenant_id,
+        target_scope_id,
+        scope_family,
         predecessor_epoch,
         predecessor_digest: current_ledger_digest,
         next_freshness: LedgerFreshnessConstraint {
             min_epoch: next_epoch,
-            expected_digest: Some(next_digest),
+            expected_digest: next_digest,
         },
     })
 }
 
 /// Mark a single ownership ledger entry as tombstoned ONLY after authenticating `ledger` against
-/// `freshness` and verifying a plan- and ledger-generation-bound [`VerifiedDeletionReceipt`]
+/// `anchor_store` and verifying a plan- and ledger-generation-bound [`VerifiedDeletionReceipt`]
 /// against `candidate`.
 ///
 /// Convenience wrapper around [`record_verified_deletions`] returning a [`LedgerCasTransition`].
@@ -1933,12 +2211,12 @@ pub fn record_verified_deletions(
 /// Propagates all errors from [`record_verified_deletions`].
 pub fn record_verified_deletion(
     ledger: &mut OwnershipLedgerSnapshot,
-    freshness: &LedgerFreshnessConstraint,
+    anchor_store: &dyn OwnershipLedgerAnchorStore,
     candidate: &PruneAction,
     receipt: &VerifiedDeletionReceipt,
     verifier: &dyn OwnershipLedgerVerifier,
 ) -> Result<LedgerCasTransition, PolicyError> {
-    record_verified_deletions(ledger, freshness, &[(candidate, receipt)], verifier)
+    record_verified_deletions(ledger, anchor_store, &[(candidate, receipt)], verifier)
 }
 
 fn is_windows_reserved_device_name(segment: &str) -> bool {
@@ -2045,14 +2323,41 @@ mod tests {
     fn freshness_for(ledger: &OwnershipLedgerSnapshot) -> LedgerFreshnessConstraint {
         LedgerFreshnessConstraint {
             min_epoch: ledger.epoch.max(1),
-            expected_digest: ledger.canonical_payload_digest().ok(),
+            expected_digest: ledger
+                .canonical_payload_digest()
+                .unwrap_or_else(|_| digest_of(b"invalid-ledger-fallback")),
         }
     }
 
-    fn min_epoch_only(min_epoch: u64) -> LedgerFreshnessConstraint {
-        LedgerFreshnessConstraint {
-            min_epoch,
-            expected_digest: None,
+    fn store_for(ledger: &OwnershipLedgerSnapshot) -> InMemoryLedgerAnchorStore {
+        let mut store = InMemoryLedgerAnchorStore::new();
+        let _ = store.register_snapshot_anchor(ledger);
+        store
+    }
+
+    struct StaticAnchorStore(LedgerFreshnessConstraint);
+
+    impl OwnershipLedgerAnchorStore for StaticAnchorStore {
+        fn load_anchor(
+            &self,
+            _tenant_id: &TenantId,
+            _target_scope_id: &str,
+            _scope_family: &str,
+        ) -> Result<LedgerFreshnessConstraint, PolicyError> {
+            Ok(self.0.clone())
+        }
+
+        fn compare_and_swap_anchor(
+            &mut self,
+            _tenant_id: &TenantId,
+            _target_scope_id: &str,
+            _scope_family: &str,
+            _expected: &LedgerFreshnessConstraint,
+            _next: &LedgerFreshnessConstraint,
+        ) -> Result<(), PolicyError> {
+            Err(PolicyError::PruneApplyConflict(
+                "static test anchor store does not support mutation".to_owned(),
+            ))
         }
     }
 
@@ -2265,14 +2570,16 @@ mod tests {
         let mut ledger = base_ledger();
         let verifier = DigestMatchVerifier { accept: true };
         let freshness = freshness_for(&ledger);
+        let mut anchor_store = store_for(&ledger);
 
-        let plan = match plan_three_way_prune(&desired, &ledger, &observed, &freshness, &verifier) {
-            Ok(p) => p,
-            Err(err) => {
-                assert!(err.to_string().is_empty(), "prune plan must succeed");
-                return;
-            }
-        };
+        let plan =
+            match plan_three_way_prune(&desired, &ledger, &observed, &anchor_store, &verifier) {
+                Ok(p) => p,
+                Err(err) => {
+                    assert!(err.to_string().is_empty(), "prune plan must succeed");
+                    return;
+                }
+            };
 
         // Ledger payload digest is domain-separated (differs from raw SHA-256).
         let raw_ledger_digest = {
@@ -2435,16 +2742,12 @@ mod tests {
         assert_eq!(plan.ledger_epoch(), 3);
         assert_eq!(Ok(plan.desired_state_digest()), desired.canonical_digest());
         assert_eq!(plan.actions().len(), plan.actions.len());
-        let apply_freshness = LedgerFreshnessConstraint {
-            min_epoch: plan.ledger_epoch(),
-            expected_digest: Some(plan.ledger_digest()),
-        };
         assert_eq!(
             plan.validate_apply_cas(
                 &delete_action,
                 &observed.bind_object("obj-prune-safe"),
                 &desired,
-                &apply_freshness,
+                &anchor_store,
             ),
             Ok(())
         );
@@ -2462,7 +2765,7 @@ mod tests {
                 &foreign_candidate,
                 &observed.bind_object("obj-prune-safe"),
                 &desired,
-                &apply_freshness,
+                &anchor_store,
             ),
             Err(PolicyError::PruneApplyConflict(_))
         ));
@@ -2491,7 +2794,7 @@ mod tests {
         let mut stored_anchor = freshness.clone();
         let transition = match record_verified_deletion(
             &mut ledger,
-            &stored_anchor,
+            &anchor_store,
             &delete_action,
             &good_receipt,
             &verifier,
@@ -2505,6 +2808,9 @@ mod tests {
                 return;
             }
         };
+        assert_eq!(transition.tenant_id(), &tid);
+        assert_eq!(transition.target_scope_id(), "dev-01");
+        assert_eq!(transition.scope_family(), "linux.sysctl.dropin");
         assert_eq!(transition.predecessor_epoch(), 3);
         assert_eq!(transition.predecessor_digest(), plan.ledger_digest());
         assert_eq!(ledger.epoch, 4);
@@ -2514,17 +2820,22 @@ mod tests {
         );
         assert_eq!(transition.next_freshness().min_epoch, 4);
         assert_eq!(
-            transition.next_freshness().expected_digest,
-            ledger.canonical_payload_digest().ok()
+            Ok(transition.next_freshness().expected_digest),
+            ledger.canonical_payload_digest()
         );
         assert!(ledger.signature_bytes.is_empty());
         assert_eq!(transition.commit_anchor(&mut stored_anchor), Ok(()));
         assert_eq!(&stored_anchor, transition.next_freshness());
+        assert_eq!(transition.commit_to_store(&mut anchor_store), Ok(()));
+        assert_eq!(
+            anchor_store.get(&tid, "dev-01", "linux.sysctl.dropin"),
+            Some(transition.next_freshness())
+        );
         // Replaying the same receipt fails closed on the unsigned mutated ledger AND after re-signing.
         assert!(matches!(
             record_verified_deletion(
                 &mut ledger,
-                &stored_anchor,
+                &anchor_store,
                 &delete_action,
                 &good_receipt,
                 &verifier
@@ -2535,7 +2846,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletion(
                 &mut ledger,
-                &stored_anchor,
+                &anchor_store,
                 &delete_action,
                 &good_receipt,
                 &verifier
@@ -2564,13 +2875,13 @@ mod tests {
             objects: BTreeMap::new(),
         };
         let ok_verifier = DigestMatchVerifier { accept: true };
-        let freshness = min_epoch_only(1);
+        let anchor_store = store_for(&ledger);
         assert!(matches!(
             plan_three_way_prune(
                 &desired_incomplete,
                 &ledger,
                 &observed,
-                &freshness,
+                &anchor_store,
                 &ok_verifier
             ),
             Err(PolicyError::PrunePreconditionUncertain(_))
@@ -2586,7 +2897,7 @@ mod tests {
                 &desired_complete,
                 &ledger,
                 &observed,
-                &freshness,
+                &anchor_store,
                 &bad_verifier
             ),
             Err(PolicyError::PrunePreconditionUncertain(_))
@@ -2600,47 +2911,56 @@ mod tests {
                 &desired_complete,
                 &unsigned_ledger,
                 &observed,
-                &freshness,
+                &anchor_store,
                 &ok_verifier
             ),
             Err(PolicyError::PrunePreconditionUncertain(_))
         ));
 
-        // Freshness checks fail closed on min_epoch == 0, stale epoch, and digest mismatch.
+        // Freshness checks fail closed on unregistered store, min_epoch == 0, stale epoch,
+        // unanchored future epoch, and digest mismatch.
+        let empty_store = InMemoryLedgerAnchorStore::new();
         assert!(matches!(
             plan_three_way_prune(
                 &desired_complete,
                 &ledger,
                 &observed,
-                &min_epoch_only(0),
+                &empty_store,
                 &ok_verifier
             ),
             Err(PolicyError::PrunePreconditionUncertain(_))
         ));
-        assert!(matches!(
-            plan_three_way_prune(
-                &desired_complete,
-                &ledger,
-                &observed,
-                &min_epoch_only(ledger.epoch + 1),
-                &ok_verifier
-            ),
-            Err(PolicyError::PrunePreconditionUncertain(_))
-        ));
-        let wrong_digest_freshness = LedgerFreshnessConstraint {
-            min_epoch: ledger.epoch,
-            expected_digest: Some(digest_of(b"wrong-ledger-anchor")),
-        };
-        assert!(matches!(
-            plan_three_way_prune(
-                &desired_complete,
-                &ledger,
-                &observed,
-                &wrong_digest_freshness,
-                &ok_verifier
-            ),
-            Err(PolicyError::PrunePreconditionUncertain(_))
-        ));
+        let ledger_digest = freshness_for(&ledger).expected_digest;
+        for bad_anchor in [
+            LedgerFreshnessConstraint {
+                min_epoch: 0,
+                expected_digest: ledger_digest,
+            },
+            LedgerFreshnessConstraint {
+                min_epoch: ledger.epoch + 1,
+                expected_digest: ledger_digest,
+            },
+            LedgerFreshnessConstraint {
+                min_epoch: ledger.epoch - 1,
+                expected_digest: ledger_digest,
+            },
+            LedgerFreshnessConstraint {
+                min_epoch: ledger.epoch,
+                expected_digest: digest_of(b"wrong-ledger-anchor"),
+            },
+        ] {
+            let bad_store = StaticAnchorStore(bad_anchor);
+            assert!(matches!(
+                plan_three_way_prune(
+                    &desired_complete,
+                    &ledger,
+                    &observed,
+                    &bad_store,
+                    &ok_verifier
+                ),
+                Err(PolicyError::PrunePreconditionUncertain(_))
+            ));
+        }
 
         // Invalid observed competing_owner rejected in plan and CAS apply.
         let mut bad_obs = observed.clone();
@@ -2658,7 +2978,7 @@ mod tests {
                 &desired_complete,
                 &ledger,
                 &bad_obs,
-                &freshness,
+                &anchor_store,
                 &ok_verifier
             ),
             Err(PolicyError::InvalidIdentifier {
@@ -2733,11 +3053,11 @@ mod tests {
                 return;
             }
         };
-        let overflow_freshness = freshness_for(&overflow_ledger);
+        let overflow_store = store_for(&overflow_ledger);
         assert!(matches!(
             record_verified_deletion(
                 &mut overflow_ledger,
-                &overflow_freshness,
+                &overflow_store,
                 &overflow_action,
                 &overflow_receipt,
                 &ok_verifier
@@ -2825,7 +3145,7 @@ mod tests {
                 &wildcard_desired,
                 &ledger,
                 &observed,
-                &freshness,
+                &anchor_store,
                 &ok_verifier
             ),
             Err(PolicyError::InvalidIdentifier { .. })
@@ -2991,14 +3311,14 @@ mod tests {
             objects: BTreeMap::new(),
         };
         let ledger = base_ledger();
-        let freshness = min_epoch_only(1);
+        let anchor_store = store_for(&ledger);
 
         let nil_d = CompleteScopeDeclaration {
             tenant_id: TenantId::nil(),
             ..base_desired.clone()
         };
         assert!(matches!(
-            plan_three_way_prune(&nil_d, &ledger, &base_obs, &freshness, &ok_verifier),
+            plan_three_way_prune(&nil_d, &ledger, &base_obs, &anchor_store, &ok_verifier),
             Err(PolicyError::InvalidIdentifier {
                 field: "desired.tenant_id",
                 ..
@@ -3010,7 +3330,13 @@ mod tests {
             ..base_obs.clone()
         };
         assert_eq!(
-            plan_three_way_prune(&base_desired, &ledger, &cross_obs, &freshness, &ok_verifier),
+            plan_three_way_prune(
+                &base_desired,
+                &ledger,
+                &cross_obs,
+                &anchor_store,
+                &ok_verifier
+            ),
             Err(PolicyError::CrossTenantViolation)
         );
 
@@ -3019,7 +3345,7 @@ mod tests {
             ..base_desired.clone()
         };
         assert!(matches!(
-            plan_three_way_prune(&bad_target, &ledger, &base_obs, &freshness, &ok_verifier),
+            plan_three_way_prune(&bad_target, &ledger, &base_obs, &anchor_store, &ok_verifier),
             Err(PolicyError::InvalidIdentifier {
                 field: "desired.target_scope_id",
                 ..
@@ -3035,7 +3361,7 @@ mod tests {
                 &base_desired,
                 &mismatch_target_ledger,
                 &base_obs,
-                &freshness,
+                &store_for(&mismatch_target_ledger),
                 &ok_verifier
             ),
             Err(PolicyError::PrunePreconditionUncertain(_))
@@ -3050,7 +3376,7 @@ mod tests {
                 &base_desired,
                 &ledger,
                 &mismatch_target_obs,
-                &freshness,
+                &anchor_store,
                 &ok_verifier
             ),
             Err(PolicyError::PrunePreconditionUncertain(_))
@@ -3061,7 +3387,7 @@ mod tests {
             ..base_desired.clone()
         };
         assert!(matches!(
-            plan_three_way_prune(&bad_fam, &ledger, &base_obs, &freshness, &ok_verifier),
+            plan_three_way_prune(&bad_fam, &ledger, &base_obs, &anchor_store, &ok_verifier),
             Err(PolicyError::InvalidIdentifier {
                 field: "desired.scope_family",
                 ..
@@ -3073,7 +3399,7 @@ mod tests {
             ..base_desired.clone()
         };
         assert!(matches!(
-            plan_three_way_prune(&bad_owner, &ledger, &base_obs, &freshness, &ok_verifier),
+            plan_three_way_prune(&bad_owner, &ledger, &base_obs, &anchor_store, &ok_verifier),
             Err(PolicyError::InvalidIdentifier {
                 field: "desired.owner",
                 ..
@@ -3089,7 +3415,7 @@ mod tests {
                 &base_desired,
                 &ledger,
                 &mismatch_fam_obs,
-                &freshness,
+                &anchor_store,
                 &ok_verifier
             ),
             Err(PolicyError::PrunePreconditionUncertain(_))
@@ -3104,7 +3430,7 @@ mod tests {
                 &base_desired,
                 &ledger,
                 &incomplete_obs,
-                &freshness,
+                &anchor_store,
                 &ok_verifier
             ),
             Err(PolicyError::PrunePreconditionUncertain(_))
@@ -3117,7 +3443,7 @@ mod tests {
                 .insert(format!("d-{i}"), digest_of(b"d"));
         }
         assert!(matches!(
-            plan_three_way_prune(&big_d, &ledger, &base_obs, &freshness, &ok_verifier),
+            plan_three_way_prune(&big_d, &ledger, &base_obs, &anchor_store, &ok_verifier),
             Err(PolicyError::BoundExceeded {
                 collection: "desired_objects",
                 ..
@@ -3138,7 +3464,7 @@ mod tests {
             );
         }
         assert!(matches!(
-            plan_three_way_prune(&base_desired, &ledger, &big_o, &freshness, &ok_verifier),
+            plan_three_way_prune(&base_desired, &ledger, &big_o, &anchor_store, &ok_verifier),
             Err(PolicyError::BoundExceeded {
                 collection: "observed_objects",
                 ..
@@ -3164,7 +3490,7 @@ mod tests {
             );
         }
         assert!(matches!(
-            plan_three_way_prune(&half_d, &ledger, &half_o, &freshness, &ok_verifier),
+            plan_three_way_prune(&half_d, &ledger, &half_o, &anchor_store, &ok_verifier),
             Err(PolicyError::BoundExceeded {
                 collection: "prune_objects",
                 ..
@@ -3187,7 +3513,7 @@ mod tests {
                 &base_desired,
                 &ledger,
                 &mismatch_obs,
-                &freshness,
+                &anchor_store,
                 &ok_verifier
             ),
             Err(PolicyError::InvalidIdentifier {
@@ -3272,7 +3598,7 @@ mod tests {
             );
         }
 
-        let plan = plan_three_way_prune(&mat_d, &mat_l, &mat_o, &freshness, &ok_verifier)?;
+        let plan = plan_three_way_prune(&mat_d, &mat_l, &mat_o, &store_for(&mat_l), &ok_verifier)?;
         assert!(plan.actions.contains(&PruneAction::OwnershipConflict {
             object_id: "dlo-other-owner".to_owned(),
             ledger_owner: "other-root".to_owned(),
@@ -3374,7 +3700,7 @@ mod tests {
         let ok_del_verifier = TestDeletionVerifier { accept: true };
         let mut del_ledger = base_ledger();
         let del_ledger_digest = del_ledger.canonical_payload_digest()?;
-        let del_freshness = freshness_for(&del_ledger);
+        let del_store = store_for(&del_ledger);
         let safe_cand = PruneAction::CandidateDelete {
             object_id: "obj-prune-safe".to_owned(),
             expected_observed_digest: digest_of(b"old"),
@@ -3517,7 +3843,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletion(
                 &mut del_ledger,
-                &del_freshness,
+                &del_store,
                 &retain,
                 &valid_rcpt,
                 &ok_verifier
@@ -3593,7 +3919,7 @@ mod tests {
             assert!(matches!(
                 record_verified_deletion(
                     &mut del_ledger,
-                    &del_freshness,
+                    &del_store,
                     &bad_cand,
                     &valid_rcpt,
                     &ok_verifier
@@ -3607,7 +3933,7 @@ mod tests {
         assert_eq!(
             record_verified_deletion(
                 &mut other_tenant_ledger,
-                &del_freshness,
+                &del_store,
                 &safe_cand,
                 &valid_rcpt,
                 &ok_verifier
@@ -3625,11 +3951,11 @@ mod tests {
             records: BTreeMap::new(),
             signature_bytes: vec![0xBB],
         };
-        let other_tenant_freshness = freshness_for(&consistent_other_tenant_ledger);
+        let other_tenant_store = store_for(&consistent_other_tenant_ledger);
         assert_eq!(
             record_verified_deletion(
                 &mut consistent_other_tenant_ledger,
-                &other_tenant_freshness,
+                &other_tenant_store,
                 &safe_cand,
                 &valid_rcpt,
                 &ok_verifier
@@ -3639,11 +3965,11 @@ mod tests {
         // Cross-target ledger rejected.
         let mut other_target_ledger = del_ledger.clone();
         other_target_ledger.target_scope_id = "dev-other".to_owned();
-        let other_target_freshness = freshness_for(&other_target_ledger);
+        let other_target_store = store_for(&other_target_ledger);
         assert!(matches!(
             record_verified_deletion(
                 &mut other_target_ledger,
-                &other_target_freshness,
+                &other_target_store,
                 &safe_cand,
                 &valid_rcpt,
                 &ok_verifier
@@ -3653,11 +3979,11 @@ mod tests {
         // Cross-family ledger rejected.
         let mut other_fam_ledger = del_ledger.clone();
         other_fam_ledger.scope_family = "other.family".to_owned();
-        let other_fam_freshness = freshness_for(&other_fam_ledger);
+        let other_fam_store = store_for(&other_fam_ledger);
         assert!(matches!(
             record_verified_deletion(
                 &mut other_fam_ledger,
-                &other_fam_freshness,
+                &other_fam_store,
                 &safe_cand,
                 &valid_rcpt,
                 &ok_verifier
@@ -3667,11 +3993,11 @@ mod tests {
         // Mutated ledger with same epoch but different digest rejected.
         let mut mutated_same_epoch = del_ledger.clone();
         mutated_same_epoch.signer = "signer-ledger-02".to_owned();
-        let mutated_same_epoch_freshness = freshness_for(&mutated_same_epoch);
+        let mutated_same_epoch_store = store_for(&mutated_same_epoch);
         assert!(matches!(
             record_verified_deletion(
                 &mut mutated_same_epoch,
-                &mutated_same_epoch_freshness,
+                &mutated_same_epoch_store,
                 &safe_cand,
                 &valid_rcpt,
                 &ok_verifier
@@ -3711,7 +4037,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletion(
                 &mut del_ledger,
-                &del_freshness,
+                &del_store,
                 &missing_cand,
                 &missing_rcpt,
                 &ok_verifier
@@ -3732,7 +4058,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletion(
                 &mut del_ledger,
-                &del_freshness,
+                &del_store,
                 &wrong_owner_cand,
                 &wrong_owner_rcpt,
                 &ok_verifier
@@ -3744,12 +4070,12 @@ mod tests {
         if let Some(rec) = tombstoned_ledger.records.get_mut("obj-prune-safe") {
             rec.deleted_tombstone = true;
         }
-        let tomb_freshness = freshness_for(&tombstoned_ledger);
+        let tomb_store = store_for(&tombstoned_ledger);
         let tomb_rcpt = make_rcpt_for(&tombstoned_ledger, &safe_cand)?;
         assert!(matches!(
             record_verified_deletion(
                 &mut tombstoned_ledger,
-                &tomb_freshness,
+                &tomb_store,
                 &safe_cand,
                 &tomb_rcpt,
                 &ok_verifier
@@ -3770,7 +4096,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletion(
                 &mut del_ledger,
-                &del_freshness,
+                &del_store,
                 &wrong_digest_cand,
                 &wrong_digest_rcpt,
                 &ok_verifier
@@ -3819,7 +4145,7 @@ mod tests {
                 &dotdot_decl,
                 &empty_ledger,
                 &empty_obs,
-                &min_epoch_only(1),
+                &store_for(&empty_ledger),
                 &verifier
             ),
             Err(PolicyError::InvalidIdentifier {
@@ -3889,7 +4215,7 @@ mod tests {
             &max_desired,
             &max_ledger,
             &max_obs,
-            &freshness_for(&max_ledger),
+            &store_for(&max_ledger),
             &verifier,
         )?;
         assert_eq!(plan.actions.len(), MAX_PRUNE_OBJECTS);
@@ -3931,7 +4257,7 @@ mod tests {
             records,
             signature_bytes: vec![0xA5, 0x5A],
         };
-        let initial_freshness = freshness_for(&initial_ledger);
+        let initial_store = store_for(&initial_ledger);
         let desired = CompleteScopeDeclaration {
             tenant_id: tid.clone(),
             target_scope_id: "dev-01".to_owned(),
@@ -3971,7 +4297,7 @@ mod tests {
             &desired,
             &initial_ledger,
             &observed,
-            &freshness_for(&initial_ledger),
+            &initial_store,
             &ok_ledger_verifier,
         )?;
         assert_eq!(plan.candidate_delete_count(), 2);
@@ -4010,12 +4336,7 @@ mod tests {
         // Empty batch, unauthenticated ledger, and oversized batch fail closed without mutation.
         let mut guard_ledger = initial_ledger.clone();
         assert!(matches!(
-            record_verified_deletions(
-                &mut guard_ledger,
-                &initial_freshness,
-                &[],
-                &ok_ledger_verifier
-            ),
+            record_verified_deletions(&mut guard_ledger, &initial_store, &[], &ok_ledger_verifier),
             Err(PolicyError::PruneApplyConflict(_))
         ));
         assert_eq!(guard_ledger, initial_ledger);
@@ -4023,7 +4344,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletions(
                 &mut guard_ledger,
-                &initial_freshness,
+                &initial_store,
                 &[(&cand_a, &rcpt_a), (&cand_b, &rcpt_b)],
                 &reject_ledger_verifier
             ),
@@ -4036,7 +4357,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletions(
                 &mut guard_ledger,
-                &initial_freshness,
+                &initial_store,
                 &at_cap,
                 &ok_ledger_verifier
             ),
@@ -4049,7 +4370,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletions(
                 &mut guard_ledger,
-                &initial_freshness,
+                &initial_store,
                 &oversized,
                 &ok_ledger_verifier
             ),
@@ -4064,7 +4385,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletions(
                 &mut guard_ledger,
-                &initial_freshness,
+                &initial_store,
                 &[(&cand_a, &rcpt_a), (&cand_a, &rcpt_a)],
                 &ok_ledger_verifier
             ),
@@ -4084,7 +4405,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletions(
                 &mut guard_ledger,
-                &initial_freshness,
+                &initial_store,
                 &[(&cand_a, &rcpt_a), (&bad_cand_b, &rcpt_b)],
                 &ok_ledger_verifier
             ),
@@ -4097,14 +4418,14 @@ mod tests {
         let mut ledger_ab = initial_ledger.clone();
         let trans_ab = record_verified_deletions(
             &mut ledger_ab,
-            &initial_freshness,
+            &initial_store,
             &[(&cand_a, &rcpt_a), (&cand_b, &rcpt_b)],
             &ok_ledger_verifier,
         )?;
         let mut ledger_ba = initial_ledger;
         let trans_ba = record_verified_deletions(
             &mut ledger_ba,
-            &initial_freshness,
+            &initial_store,
             &[(&cand_b, &rcpt_b), (&cand_a, &rcpt_a)],
             &ok_ledger_verifier,
         )?;
@@ -4113,7 +4434,7 @@ mod tests {
         assert_eq!(trans_ab.next_freshness().min_epoch, 6);
         assert_eq!(
             trans_ab.next_freshness().expected_digest,
-            Some(ledger_ab.canonical_payload_digest()?)
+            ledger_ab.canonical_payload_digest()?
         );
         assert_eq!(ledger_ab.epoch, 6);
         assert!(ledger_ab.signature_bytes.is_empty());
@@ -4132,11 +4453,12 @@ mod tests {
 
         // Replay of either receipt against the re-signed generation fails closed.
         ledger_ab.signature_bytes = vec![0x99, 0x88];
-        let next_fresh = trans_ab.next_freshness().clone();
+        let mut next_store = initial_store;
+        trans_ab.commit_to_store(&mut next_store)?;
         assert!(matches!(
             record_verified_deletions(
                 &mut ledger_ab,
-                &next_fresh,
+                &next_store,
                 &[(&cand_a, &rcpt_a)],
                 &ok_ledger_verifier
             ),
@@ -4145,7 +4467,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletions(
                 &mut ledger_ab,
-                &next_fresh,
+                &next_store,
                 &[(&cand_b, &rcpt_b)],
                 &ok_ledger_verifier
             ),
@@ -4165,7 +4487,7 @@ mod tests {
             &desired,
             &ledger_ab,
             &recreated_obs,
-            &freshness_for(&ledger_ab),
+            &next_store,
             &ok_ledger_verifier,
         )?;
         assert_eq!(replan.candidate_delete_count(), 0);
@@ -4194,6 +4516,12 @@ mod tests {
         }
         let verified =
             VerifiedOwnershipLedger::verify(&ledger, &freshness_for(&ledger), &ok_verifier)?;
+        let verified_via_store = VerifiedOwnershipLedger::verify_against_store(
+            &ledger,
+            &store_for(&ledger),
+            &ok_verifier,
+        )?;
+        assert_eq!(verified, verified_via_store);
         assert_eq!(verified.tenant_id(), &tid);
         assert_eq!(verified.target_scope_id(), "dev-01");
         assert_eq!(verified.scope_family(), "linux.sysctl.dropin");
@@ -4241,7 +4569,14 @@ mod tests {
             },
         );
         assert!(matches!(
-            VerifiedOwnershipLedger::verify(&dotdot_ledger, &min_epoch_only(1), &ok_verifier),
+            VerifiedOwnershipLedger::verify(
+                &dotdot_ledger,
+                &LedgerFreshnessConstraint {
+                    min_epoch: dotdot_ledger.epoch,
+                    expected_digest: digest_of(b"unused-before-digest-error"),
+                },
+                &ok_verifier
+            ),
             Err(PolicyError::InvalidIdentifier {
                 field: "object_id",
                 ..
@@ -4281,7 +4616,7 @@ mod tests {
             &desired,
             &ledger,
             &observed,
-            &freshness_for(&ledger),
+            &store_for(&ledger),
             &ok_verifier,
         )?;
         assert!(
@@ -4333,13 +4668,9 @@ mod tests {
             complete: true,
             objects: BTreeMap::new(),
         };
-        let plan = plan_three_way_prune(
-            &desired,
-            &empty_ledger,
-            &empty_obs,
-            &freshness_for(&empty_ledger),
-            &verifier,
-        )?;
+        let empty_store = store_for(&empty_ledger);
+        let plan =
+            plan_three_way_prune(&desired, &empty_ledger, &empty_obs, &empty_store, &verifier)?;
         assert!(plan.actions.contains(&PruneAction::CreateOwned {
             object_id: "etc/sysctl.d/99-munio.conf".to_owned(),
             desired_digest: digest_of(b"sysctl-v1"),
@@ -4360,7 +4691,7 @@ mod tests {
                     &bad_desired,
                     &empty_ledger,
                     &empty_obs,
-                    &freshness_for(&empty_ledger),
+                    &empty_store,
                     &verifier,
                 ),
                 Err(PolicyError::InvalidIdentifier {
@@ -4380,13 +4711,7 @@ mod tests {
                 },
             );
             assert!(matches!(
-                plan_three_way_prune(
-                    &desired,
-                    &empty_ledger,
-                    &bad_obs,
-                    &freshness_for(&empty_ledger),
-                    &verifier,
-                ),
+                plan_three_way_prune(&desired, &empty_ledger, &bad_obs, &empty_store, &verifier,),
                 Err(PolicyError::InvalidIdentifier {
                     field: "object_id",
                     ..
@@ -4514,11 +4839,12 @@ mod tests {
         };
 
         let mut stored_anchor = freshness_for(&initial_ledger);
+        let mut anchor_store = store_for(&initial_ledger);
         let plan = plan_three_way_prune(
             &desired,
             &initial_ledger,
             &observed,
-            &stored_anchor,
+            &anchor_store,
             &ok_ledger_verifier,
         )?;
         let cand_a = PruneAction::CandidateDelete {
@@ -4552,7 +4878,7 @@ mod tests {
             &ok_del_verifier,
         )?;
 
-        // Recording fails closed on min_epoch == 0, stale epoch, missing digest pin, or wrong digest.
+        // Recording fails closed on min_epoch == 0, stale epoch, unanchored future epoch, or wrong digest.
         let mut probe_ledger = initial_ledger.clone();
         for bad_fresh in [
             LedgerFreshnessConstraint {
@@ -4563,16 +4889,20 @@ mod tests {
                 min_epoch: 6,
                 expected_digest: stored_anchor.expected_digest,
             },
-            min_epoch_only(5),
+            LedgerFreshnessConstraint {
+                min_epoch: 4,
+                expected_digest: stored_anchor.expected_digest,
+            },
             LedgerFreshnessConstraint {
                 min_epoch: 5,
-                expected_digest: Some(digest_of(b"divergent-digest")),
+                expected_digest: digest_of(b"divergent-digest"),
             },
         ] {
+            let bad_store = StaticAnchorStore(bad_fresh);
             assert!(matches!(
                 record_verified_deletion(
                     &mut probe_ledger,
-                    &bad_fresh,
+                    &bad_store,
                     &cand_a,
                     &rcpt_a,
                     &ok_ledger_verifier
@@ -4583,11 +4913,11 @@ mod tests {
         }
 
         // Concurrent-successor CAS guard: two callers compute transitions from epoch 5;
-        // only the first commits against `stored_anchor`, the second is rejected on CAS mismatch.
+        // only the first commits against `anchor_store`/`stored_anchor`, the second is rejected on CAS mismatch.
         let mut ledger_a = initial_ledger.clone();
         let trans_a = record_verified_deletion(
             &mut ledger_a,
-            &stored_anchor,
+            &anchor_store,
             &cand_a,
             &rcpt_a,
             &ok_ledger_verifier,
@@ -4595,7 +4925,7 @@ mod tests {
         let mut ledger_b_concurrent = initial_ledger;
         let trans_b_concurrent = record_verified_deletion(
             &mut ledger_b_concurrent,
-            &stored_anchor,
+            &anchor_store,
             &cand_b,
             &rcpt_b,
             &ok_ledger_verifier,
@@ -4603,21 +4933,20 @@ mod tests {
         assert_eq!(trans_a.predecessor_epoch(), 5);
         assert_eq!(trans_b_concurrent.predecessor_epoch(), 5);
         assert_eq!(trans_a.commit_anchor(&mut stored_anchor), Ok(()));
+        assert_eq!(trans_a.commit_to_store(&mut anchor_store), Ok(()));
         // Second concurrent transition sees epoch 6 (divergent successor) and fails closed.
         assert!(matches!(
             trans_b_concurrent.commit_anchor(&mut stored_anchor),
             Err(PolicyError::PruneApplyConflict(_))
         ));
-        // Anchor without digest pin also fails closed in commit_anchor.
-        let mut unpinned_anchor = min_epoch_only(5);
         assert!(matches!(
-            trans_a.commit_anchor(&mut unpinned_anchor),
-            Err(PolicyError::PrunePreconditionUncertain(_))
+            trans_b_concurrent.commit_to_store(&mut anchor_store),
+            Err(PolicyError::PruneApplyConflict(_))
         ));
         // Same epoch with wrong digest, and wrong epoch with matching digest, both fail closed.
         let mut wrong_digest_anchor = LedgerFreshnessConstraint {
             min_epoch: 5,
-            expected_digest: Some(digest_of(b"wrong-predecessor-digest")),
+            expected_digest: digest_of(b"wrong-predecessor-digest"),
         };
         assert!(matches!(
             trans_a.commit_anchor(&mut wrong_digest_anchor),
@@ -4625,7 +4954,7 @@ mod tests {
         ));
         let mut wrong_epoch_anchor = LedgerFreshnessConstraint {
             min_epoch: 6,
-            expected_digest: Some(trans_a.predecessor_digest()),
+            expected_digest: trans_a.predecessor_digest(),
         };
         assert!(matches!(
             trans_a.commit_anchor(&mut wrong_epoch_anchor),
@@ -4647,11 +4976,11 @@ mod tests {
         forged_ancestor_ledger
             .ancestor_generations
             .insert(5, digest_of(b"forged-epoch-5"));
-        let forged_anchor = freshness_for(&forged_ancestor_ledger);
+        let forged_store = store_for(&forged_ancestor_ledger);
         assert!(matches!(
             record_verified_deletion(
                 &mut forged_ancestor_ledger,
-                &forged_anchor,
+                &forged_store,
                 &cand_b,
                 &rcpt_b,
                 &ok_ledger_verifier
@@ -4665,11 +4994,11 @@ mod tests {
         if let Some(rec) = recreated_b_ledger.records.get_mut("obj-b") {
             rec.recorded_epoch = 6;
         }
-        let recreated_anchor = freshness_for(&recreated_b_ledger);
+        let recreated_store = store_for(&recreated_b_ledger);
         assert!(matches!(
             record_verified_deletion(
                 &mut recreated_b_ledger,
-                &recreated_anchor,
+                &recreated_store,
                 &cand_b,
                 &rcpt_b,
                 &ok_ledger_verifier
@@ -4681,11 +5010,11 @@ mod tests {
         if let Some(rec) = changed_pol_b_ledger.records.get_mut("obj-b") {
             rec.policy_content_digest = digest_of(b"new-policy-content");
         }
-        let changed_pol_anchor = freshness_for(&changed_pol_b_ledger);
+        let changed_pol_store = store_for(&changed_pol_b_ledger);
         assert!(matches!(
             record_verified_deletion(
                 &mut changed_pol_b_ledger,
-                &changed_pol_anchor,
+                &changed_pol_store,
                 &cand_b,
                 &rcpt_b,
                 &ok_ledger_verifier
@@ -4698,11 +5027,11 @@ mod tests {
         if let Some(rec) = changed_rev_b_ledger.records.get_mut("obj-b") {
             rec.policy_revision = rec.policy_revision.saturating_add(1);
         }
-        let changed_rev_anchor = freshness_for(&changed_rev_b_ledger);
+        let changed_rev_store = store_for(&changed_rev_b_ledger);
         assert!(matches!(
             record_verified_deletion(
                 &mut changed_rev_b_ledger,
-                &changed_rev_anchor,
+                &changed_rev_store,
                 &cand_b,
                 &rcpt_b,
                 &ok_ledger_verifier
@@ -4776,12 +5105,13 @@ mod tests {
         // retains both epoch 5 and epoch 6 in `ancestor_generations`, and tombstones B.
         let trans_b = record_verified_deletion(
             &mut ledger_a,
-            &stored_anchor,
+            &anchor_store,
             &cand_b,
             &rcpt_b,
             &ok_ledger_verifier,
         )?;
         assert_eq!(trans_b.commit_anchor(&mut stored_anchor), Ok(()));
+        assert_eq!(trans_b.commit_to_store(&mut anchor_store), Ok(()));
         assert_eq!(ledger_a.epoch, 7);
         assert!(
             ledger_a
@@ -4797,7 +5127,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletion(
                 &mut ledger_a,
-                &stored_anchor,
+                &anchor_store,
                 &cand_a,
                 &rcpt_a,
                 &ok_ledger_verifier
@@ -4807,7 +5137,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletion(
                 &mut ledger_a,
-                &stored_anchor,
+                &anchor_store,
                 &cand_b,
                 &rcpt_b,
                 &ok_ledger_verifier
@@ -4825,7 +5155,7 @@ mod tests {
                 .ancestor_generations
                 .insert(ep, digest_of(&ep.to_le_bytes()));
         }
-        let bounded_fresh = freshness_for(&bounded_ledger);
+        let bounded_store = store_for(&bounded_ledger);
         let bounded_plan = PrunePlan {
             tenant_id: tid.clone(),
             target_scope_id: "dev-01".to_owned(),
@@ -4853,7 +5183,7 @@ mod tests {
         )?;
         let _ = record_verified_deletion(
             &mut bounded_ledger,
-            &bounded_fresh,
+            &bounded_store,
             &bounded_cand,
             &bounded_rcpt,
             &ok_ledger_verifier,
@@ -4946,13 +5276,8 @@ mod tests {
             complete: true,
             objects: objects.clone(),
         };
-        let plan = plan_three_way_prune(
-            &desired,
-            &ledger,
-            &observed_a,
-            &freshness_for(&ledger),
-            &verifier,
-        )?;
+        let anchor_store = store_for(&ledger);
+        let plan = plan_three_way_prune(&desired, &ledger, &observed_a, &anchor_store, &verifier)?;
         let delete_action = PruneAction::CandidateDelete {
             object_id: "obj-prune-safe".to_owned(),
             expected_observed_digest: digest_of(b"old"),
@@ -4962,16 +5287,12 @@ mod tests {
             expected_policy_content_digest: policy_digest_of("pol-base", 1),
             expected_recorded_epoch: 1,
         };
-        let apply_freshness = LedgerFreshnessConstraint {
-            min_epoch: plan.ledger_epoch(),
-            expected_digest: Some(plan.ledger_digest()),
-        };
         assert_eq!(
             plan.validate_apply_cas(
                 &delete_action,
                 &observed_a.bind_object("obj-prune-safe"),
                 &desired,
-                &apply_freshness,
+                &anchor_store,
             ),
             Ok(())
         );
@@ -4987,7 +5308,7 @@ mod tests {
                 &delete_action,
                 &observed_a.bind_object("obj-prune-safe"),
                 &desired_readded,
-                &apply_freshness,
+                &anchor_store,
             ),
             Err(PolicyError::PruneApplyConflict(_))
         ));
@@ -5002,7 +5323,7 @@ mod tests {
                 &delete_action,
                 &observed_a.bind_object("obj-prune-safe"),
                 &desired_modified,
-                &apply_freshness,
+                &anchor_store,
             ),
             Err(PolicyError::PruneApplyConflict(_))
         ));
@@ -5015,7 +5336,7 @@ mod tests {
                 &delete_action,
                 &observed_a.bind_object("obj-prune-safe"),
                 &desired_incomplete,
-                &apply_freshness,
+                &anchor_store,
             ),
             Err(PolicyError::PruneApplyConflict(_))
         ));
@@ -5028,7 +5349,7 @@ mod tests {
                 &delete_action,
                 &observed_a.bind_object("obj-prune-safe"),
                 &desired_nil_tenant,
-                &apply_freshness,
+                &anchor_store,
             ),
             Err(PolicyError::InvalidIdentifier {
                 field: "desired.tenant_id",
@@ -5044,7 +5365,7 @@ mod tests {
                 &delete_action,
                 &observed_a.bind_object("obj-prune-safe"),
                 &desired_other_tenant,
-                &apply_freshness,
+                &anchor_store,
             ),
             Err(PolicyError::CrossTenantViolation)
         );
@@ -5057,7 +5378,7 @@ mod tests {
                 &delete_action,
                 &observed_a.bind_object("obj-prune-safe"),
                 &desired_wrong_scope,
-                &apply_freshness,
+                &anchor_store,
             ),
             Err(PolicyError::PruneApplyConflict(_))
         ));
@@ -5070,7 +5391,7 @@ mod tests {
                 &delete_action,
                 &observed_a.bind_object("obj-prune-safe"),
                 &desired_wrong_family,
-                &apply_freshness,
+                &anchor_store,
             ),
             Err(PolicyError::PruneApplyConflict(_))
         ));
@@ -5083,32 +5404,39 @@ mod tests {
                 &delete_action,
                 &observed_a.bind_object("obj-prune-safe"),
                 &desired_wrong_owner,
-                &apply_freshness,
+                &anchor_store,
             ),
             Err(PolicyError::PruneApplyConflict(_))
         ));
 
-        // Stale or mismatched ledger freshness fails closed.
+        // Missing, stale, or mismatched ledger anchor fails closed.
+        let empty_store = InMemoryLedgerAnchorStore::new();
+        assert!(matches!(
+            plan.validate_apply_cas(
+                &delete_action,
+                &observed_a.bind_object("obj-prune-safe"),
+                &desired,
+                &empty_store,
+            ),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
         for bad_freshness in [
             LedgerFreshnessConstraint {
                 min_epoch: plan.ledger_epoch() + 1,
-                expected_digest: Some(plan.ledger_digest()),
+                expected_digest: plan.ledger_digest(),
             },
             LedgerFreshnessConstraint {
                 min_epoch: plan.ledger_epoch(),
-                expected_digest: None,
-            },
-            LedgerFreshnessConstraint {
-                min_epoch: plan.ledger_epoch(),
-                expected_digest: Some(digest_of(b"wrong-ledger")),
+                expected_digest: digest_of(b"wrong-ledger"),
             },
         ] {
+            let bad_store = StaticAnchorStore(bad_freshness);
             assert!(matches!(
                 plan.validate_apply_cas(
                     &delete_action,
                     &observed_a.bind_object("obj-prune-safe"),
                     &desired,
-                    &bad_freshness,
+                    &bad_store,
                 ),
                 Err(PolicyError::PruneApplyConflict(_))
             ));
@@ -5122,7 +5450,7 @@ mod tests {
             object: objects.get("obj-prune-safe"),
         };
         assert!(matches!(
-            plan.validate_apply_cas(&delete_action, &nil_tenant_obs, &desired, &apply_freshness),
+            plan.validate_apply_cas(&delete_action, &nil_tenant_obs, &desired, &anchor_store),
             Err(PolicyError::InvalidIdentifier {
                 field: "observed.tenant_id",
                 ..
@@ -5138,7 +5466,7 @@ mod tests {
                 &delete_action,
                 &cross_tenant_obs.bind_object("obj-prune-safe"),
                 &desired,
-                &apply_freshness,
+                &anchor_store,
             ),
             Err(PolicyError::CrossTenantViolation)
         );
@@ -5152,7 +5480,7 @@ mod tests {
                 &delete_action,
                 &wrong_target_obs.bind_object("obj-prune-safe"),
                 &desired,
-                &apply_freshness,
+                &anchor_store,
             ),
             Err(PolicyError::PruneApplyConflict(_))
         ));
@@ -5166,7 +5494,7 @@ mod tests {
                 &delete_action,
                 &wrong_family_obs.bind_object("obj-prune-safe"),
                 &desired,
-                &apply_freshness,
+                &anchor_store,
             ),
             Err(PolicyError::PruneApplyConflict(_))
         ));
@@ -5206,6 +5534,168 @@ mod tests {
         ] {
             validate_object_id(good_id)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn in_memory_anchor_store_enforces_registration_and_monotonic_cas()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let mut store = InMemoryLedgerAnchorStore::new();
+        let d1 = digest_of(b"epoch-1");
+        let d2 = digest_of(b"epoch-2");
+        let d3 = digest_of(b"epoch-3");
+        let a1 = LedgerFreshnessConstraint {
+            min_epoch: 2,
+            expected_digest: d1,
+        };
+
+        // Invalid scope identifiers and zero epoch fail closed on registration, load, and CAS.
+        assert!(matches!(
+            store.register_anchor(
+                TenantId::nil(),
+                "dev-01".to_owned(),
+                "linux.sysctl.dropin".to_owned(),
+                a1.clone()
+            ),
+            Err(PolicyError::InvalidIdentifier {
+                field: "anchor.tenant_id",
+                ..
+            })
+        ));
+        assert!(matches!(
+            store.register_anchor(
+                tid.clone(),
+                "BAD SCOPE".to_owned(),
+                "linux.sysctl.dropin".to_owned(),
+                a1.clone()
+            ),
+            Err(PolicyError::InvalidIdentifier {
+                field: "anchor.target_scope_id",
+                ..
+            })
+        ));
+        assert!(matches!(
+            store.register_anchor(
+                tid.clone(),
+                "dev-01".to_owned(),
+                "BAD FAM".to_owned(),
+                a1.clone()
+            ),
+            Err(PolicyError::InvalidIdentifier {
+                field: "anchor.scope_family",
+                ..
+            })
+        ));
+        assert!(matches!(
+            store.register_anchor(
+                tid.clone(),
+                "dev-01".to_owned(),
+                "linux.sysctl.dropin".to_owned(),
+                LedgerFreshnessConstraint {
+                    min_epoch: 0,
+                    expected_digest: d1,
+                }
+            ),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
+        assert!(matches!(
+            store.load_anchor(&tid, "dev-01", "linux.sysctl.dropin"),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
+        assert!(matches!(
+            store.compare_and_swap_anchor(
+                &tid,
+                "dev-01",
+                "linux.sysctl.dropin",
+                &a1,
+                &LedgerFreshnessConstraint {
+                    min_epoch: 3,
+                    expected_digest: d2,
+                }
+            ),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
+
+        // Initial registration succeeds; duplicate registration fails closed (no silent overwrite).
+        store.register_anchor(
+            tid.clone(),
+            "dev-01".to_owned(),
+            "linux.sysctl.dropin".to_owned(),
+            a1.clone(),
+        )?;
+        assert_eq!(store.get(&tid, "dev-01", "linux.sysctl.dropin"), Some(&a1));
+        assert_eq!(
+            store.load_anchor(&tid, "dev-01", "linux.sysctl.dropin"),
+            Ok(a1.clone())
+        );
+        assert!(matches!(
+            store.register_anchor(
+                tid.clone(),
+                "dev-01".to_owned(),
+                "linux.sysctl.dropin".to_owned(),
+                LedgerFreshnessConstraint {
+                    min_epoch: 3,
+                    expected_digest: d2,
+                }
+            ),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+
+        // CAS rejects wrong expected digest, wrong expected epoch, same-epoch fork, and rollback.
+        assert!(matches!(
+            store.compare_and_swap_anchor(
+                &tid,
+                "dev-01",
+                "linux.sysctl.dropin",
+                &LedgerFreshnessConstraint {
+                    min_epoch: 2,
+                    expected_digest: d2,
+                },
+                &LedgerFreshnessConstraint {
+                    min_epoch: 3,
+                    expected_digest: d3,
+                }
+            ),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+        assert!(matches!(
+            store.compare_and_swap_anchor(
+                &tid,
+                "dev-01",
+                "linux.sysctl.dropin",
+                &a1,
+                &LedgerFreshnessConstraint {
+                    min_epoch: 2,
+                    expected_digest: d2,
+                }
+            ),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+        assert!(matches!(
+            store.compare_and_swap_anchor(
+                &tid,
+                "dev-01",
+                "linux.sysctl.dropin",
+                &a1,
+                &LedgerFreshnessConstraint {
+                    min_epoch: 1,
+                    expected_digest: d2,
+                }
+            ),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+
+        // Strictly monotonic CAS succeeds and persists the new anchor.
+        let a2 = LedgerFreshnessConstraint {
+            min_epoch: 3,
+            expected_digest: d2,
+        };
+        store.compare_and_swap_anchor(&tid, "dev-01", "linux.sysctl.dropin", &a1, &a2)?;
+        assert_eq!(
+            store.load_anchor(&tid, "dev-01", "linux.sysctl.dropin"),
+            Ok(a2)
+        );
         Ok(())
     }
 }

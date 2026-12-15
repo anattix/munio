@@ -258,6 +258,8 @@ pub struct ResourceSchemaPin {
     pub schema_version: String,
     /// SHA-256 digest of the canonical resource schema.
     pub schema_digest: Sha256Digest,
+    /// Target OS configuration mechanism bound to this pinned resource schema.
+    pub mechanism: ResourceMechanism,
     /// Whether this resource exposes mutation (`set`/`delete`) or is assertion-only.
     pub assertion_only: bool,
     /// Whether `delete` is supported by this resource.
@@ -551,9 +553,11 @@ pub(crate) fn is_valid_schema_version(version: &str) -> bool {
 }
 
 /// Reject common template/shell-interpolation marker tokens (`$(`, `${`, `{{`, `}}`, `` ` ``),
-/// disallowed control characters (all C0 controls other than `\n` and `\t`, plus DEL), and
-/// Unicode bidirectional override/isolate controls in static policy strings as a data-DSL hygiene
-/// guard.
+/// disallowed control characters (all C0 controls other than `\n` and `\t`, DEL, and C1 controls),
+/// Unicode bidirectional override/isolate controls, and invisible format/annotation/tag characters
+/// (`U+00AD`, `U+180E`, `U+200B..=U+200F`, `U+2028..=U+202E`, `U+2060..=U+2064`,
+/// `U+2066..=U+2069`, `U+FEFF`, `U+FFF9..=U+FFFB`, `U+E0000..=U+E007F`) in static policy strings
+/// as a data-DSL hygiene guard.
 ///
 /// # Security Boundary
 ///
@@ -565,7 +569,7 @@ pub(crate) fn is_valid_schema_version(version: &str) -> bool {
 /// # Errors
 ///
 /// Returns [`PolicyError::ForbiddenExecutableExpression`] if any interpolation marker, disallowed
-/// control character, or Unicode bidi control character is detected.
+/// control character, Unicode bidi control, or invisible format/tag character is detected.
 pub fn reject_executable_expression(setting_key: &str, text: &str) -> Result<(), PolicyError> {
     if text.contains("$(")
         || text.contains("${")
@@ -584,12 +588,16 @@ pub fn reject_executable_expression(setting_key: &str, text: &str) -> Result<(),
             || matches!(
                 cp,
                 0x80..=0x9F
+                    | 0x00AD
                     | 0x061C
+                    | 0x180E
                     | 0x200B..=0x200F
                     | 0x2028..=0x202E
-                    | 0x2060
+                    | 0x2060..=0x2064
                     | 0x2066..=0x2069
                     | 0xFEFF
+                    | 0xFFF9..=0xFFFB
+                    | 0xE0000..=0xE007F
             );
         if disallowed_control {
             return Err(PolicyError::ForbiddenExecutableExpression(
@@ -619,6 +627,14 @@ pub struct PolicySetting {
     pub unassign_behavior: UnassignBehavior,
     /// Pinned resource identifier declared in [`PolicyRevision::resource_pins`].
     pub resource_id: String,
+    /// Optional canonical target-resource identity for cross-key atomic ownership and
+    /// cross-channel (Windows GP vs Policy CSP) overlap detection.
+    ///
+    /// When `None`, the compiler treats [`PolicySetting::resource_id`] as the ownership target
+    /// scope. When `Some(target)`, independent sub-targets (for example separate PAM stacks or
+    /// DDM payloads under one schema) can be owned distinctly while colliding targets across
+    /// distinct setting keys or across Windows GP and MDM/CSP channels fail closed.
+    pub ownership_target: Option<String>,
     /// Optional compliance control mapping identifiers linked to this setting.
     ///
     /// Treated as a set: duplicate entries are rejected by [`PolicyRevision::validate`] and
@@ -745,10 +761,28 @@ impl PolicyRevision {
                     value: setting.owner.clone(),
                 });
             }
+            if let Some(ref target) = setting.ownership_target
+                && !is_canonical_identifier(target)
+            {
+                return Err(PolicyError::InvalidIdentifier {
+                    field: "setting.ownership_target",
+                    value: target.clone(),
+                });
+            }
             let pin = self
                 .resource_pins
                 .get(&setting.resource_id)
                 .ok_or_else(|| PolicyError::UnpinnedResourceSchema(setting.resource_id.clone()))?;
+            if setting.mechanism != pin.mechanism {
+                return Err(PolicyError::ResourceSchemaPinMismatch {
+                    resource_id: setting.resource_id.clone(),
+                    reason: format!(
+                        "mechanism mismatch: pin declares `{}`, setting declares `{}`",
+                        pin.mechanism.as_str(),
+                        setting.mechanism.as_str()
+                    ),
+                });
+            }
             if pin.assertion_only && self.lifecycle_mode == PolicyLifecycleMode::AutoCorrect {
                 return Err(PolicyError::InvalidDocument(format!(
                     "assertion-only resource `{}` cannot be mutated in auto-correct mode",
@@ -853,6 +887,10 @@ impl PolicyRevision {
                 JsonValue::String(pin.schema_digest.to_hex()),
             );
             p.insert(
+                "mechanism".to_owned(),
+                JsonValue::String(pin.mechanism.as_str().to_owned()),
+            );
+            p.insert(
                 "assertion_only".to_owned(),
                 JsonValue::Bool(pin.assertion_only),
             );
@@ -893,6 +931,13 @@ impl PolicyRevision {
             so.insert(
                 "resource_id".to_owned(),
                 JsonValue::String(s.resource_id.clone()),
+            );
+            so.insert(
+                "ownership_target".to_owned(),
+                match &s.ownership_target {
+                    Some(target) => JsonValue::String(target.clone()),
+                    None => JsonValue::Null,
+                },
             );
             let sorted_mappings: BTreeSet<&str> =
                 s.compliance_mappings.iter().map(String::as_str).collect();
@@ -1045,6 +1090,7 @@ impl PolicyRevision {
                     "resource_id",
                     "schema_version",
                     "schema_digest",
+                    "mechanism",
                     "assertion_only",
                     "supports_delete",
                     "prediction_fidelity",
@@ -1058,6 +1104,10 @@ impl PolicyRevision {
                 PolicyError::InvalidDocument(format!(
                     "resource_pin `{pin_key}` invalid schema_digest"
                 ))
+            })?;
+            let raw_pin_mech = require_string(pm, "mechanism", pin_key)?;
+            let pin_mechanism = ResourceMechanism::parse(raw_pin_mech).ok_or_else(|| {
+                PolicyError::InvalidDocument(format!("resource_pin `{pin_key}` invalid mechanism"))
             })?;
             let assertion_only = require_bool(pm, "assertion_only", pin_key)?;
             let supports_delete = require_bool(pm, "supports_delete", pin_key)?;
@@ -1073,6 +1123,7 @@ impl PolicyRevision {
                     resource_id,
                     schema_version,
                     schema_digest,
+                    mechanism: pin_mechanism,
                     assertion_only,
                     supports_delete,
                     prediction_fidelity,
@@ -1110,6 +1161,7 @@ impl PolicyRevision {
                     "owner",
                     "unassign_behavior",
                     "resource_id",
+                    "ownership_target",
                     "compliance_mappings",
                 ],
                 setting_key,
@@ -1141,6 +1193,15 @@ impl PolicyRevision {
                 ))
             })?;
             let resource_id = require_string(sm, "resource_id", setting_key)?.to_owned();
+            let ownership_target = match sm.get("ownership_target") {
+                None | Some(JsonValue::Null) => None,
+                Some(JsonValue::String(target)) => Some(target.clone()),
+                Some(_) => {
+                    return Err(PolicyError::InvalidDocument(format!(
+                        "setting `{setting_key}` ownership_target must be a string or null"
+                    )));
+                }
+            };
 
             let mut compliance_mappings = Vec::new();
             if let Some(m_val) = sm.get("compliance_mappings") {
@@ -1177,6 +1238,7 @@ impl PolicyRevision {
                     owner,
                     unassign_behavior,
                     resource_id,
+                    ownership_target,
                     compliance_mappings,
                 },
             );
@@ -1612,6 +1674,7 @@ mod tests {
                 resource_id: "munio.res.linux.sysctl".to_owned(),
                 schema_version: "1.0.0".to_owned(),
                 schema_digest: sha256(b"sysctl-schema-v1"),
+                mechanism: ResourceMechanism::LinuxDropIn,
                 assertion_only: false,
                 supports_delete: true,
                 prediction_fidelity: PredictionFidelity::Native,
@@ -1629,6 +1692,7 @@ mod tests {
                 owner: "org-sec-baseline".to_owned(),
                 unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                 resource_id: "munio.res.linux.sysctl".to_owned(),
+                ownership_target: None,
                 compliance_mappings: vec!["anssi-bp028.r12".to_owned()],
             },
         );
@@ -2293,6 +2357,7 @@ mod tests {
                     resource_id: id,
                     schema_version: "1.0.0".to_owned(),
                     schema_digest: sha256(b"s"),
+                    mechanism: ResourceMechanism::LinuxDropIn,
                     assertion_only: false,
                     supports_delete: true,
                     prediction_fidelity: PredictionFidelity::Native,
@@ -2344,6 +2409,7 @@ mod tests {
                     owner: "owner-1".to_owned(),
                     unassign_behavior: UnassignBehavior::Persist,
                     resource_id: "munio.res.linux.sysctl".to_owned(),
+                    ownership_target: None,
                     compliance_mappings: vec![],
                 },
             );
@@ -2984,6 +3050,7 @@ mod tests {
                     resource_id: rid.clone(),
                     schema_version: "1.0.0".to_owned(),
                     schema_digest: sha256(rid.as_bytes()),
+                    mechanism: ResourceMechanism::LinuxDropIn,
                     assertion_only: false,
                     supports_delete: true,
                     prediction_fidelity: PredictionFidelity::Native,
@@ -3021,6 +3088,7 @@ mod tests {
                     owner: "sec-root".to_owned(),
                     unassign_behavior: UnassignBehavior::Persist,
                     resource_id: "munio.res.pin.000".to_owned(),
+                    ownership_target: None,
                     compliance_mappings: if idx == 0 {
                         max_mappings.clone()
                     } else {
@@ -3139,8 +3207,10 @@ mod tests {
             );
         }
 
-        // Control and bidi character guards permit legitimate multiline text (\n, \t) while
-        // rejecting CR, bell, DEL, and Unicode bidi overrides/isolates.
+        // Control, bidi, and invisible format/tag character guards permit legitimate multiline
+        // text (\n, \t) while rejecting CR, bell, DEL, Unicode bidi overrides/isolates, soft
+        // hyphen, Mongolian vowel separator, invisible math operators, interlinear annotations,
+        // and Unicode tag characters.
         reject_executable_expression("banner", "line one\n\tline two")?;
         for bad_text in [
             "line\rone",
@@ -3150,12 +3220,62 @@ mod tests {
             &format!("safe{}isolate", char::from_u32(0x2066).unwrap_or('\0')),
             &format!("safe{}rtl", char::from_u32(0x200F).unwrap_or('\0')),
             &format!("safe{}alm", char::from_u32(0x061C).unwrap_or('\0')),
+            &format!("safe{}shy", char::from_u32(0x00AD).unwrap_or('\0')),
+            &format!("safe{}mvs", char::from_u32(0x180E).unwrap_or('\0')),
+            &format!("safe{}math", char::from_u32(0x2061).unwrap_or('\0')),
+            &format!("safe{}math4", char::from_u32(0x2064).unwrap_or('\0')),
+            &format!("safe{}annot", char::from_u32(0xFFF9).unwrap_or('\0')),
+            &format!("safe{}annotend", char::from_u32(0xFFFB).unwrap_or('\0')),
+            &format!("safe{}tag0", char::from_u32(0xE0000).unwrap_or('\0')),
+            &format!("safe{}taga", char::from_u32(0xE0061).unwrap_or('\0')),
+            &format!("safe{}tagend", char::from_u32(0xE007F).unwrap_or('\0')),
         ] {
             assert!(matches!(
                 reject_executable_expression("banner", bad_text),
                 Err(PolicyError::ForbiddenExecutableExpression(ref k)) if k == "banner"
             ));
         }
+
+        // ResourceSchemaPin mechanism must match setting.mechanism and ownership_target must
+        // obey canonical identifier grammar and round-trip cleanly.
+        let mut rev_mech_mismatch = sample_revision()?;
+        if let Some(pin) = rev_mech_mismatch
+            .resource_pins
+            .get_mut("munio.res.linux.sysctl")
+        {
+            pin.mechanism = ResourceMechanism::LinuxPamStack;
+        }
+        assert!(matches!(
+            rev_mech_mismatch.validate(),
+            Err(PolicyError::ResourceSchemaPinMismatch { ref reason, .. })
+                if reason.contains("mechanism mismatch")
+        ));
+
+        let mut rev_target = sample_revision()?;
+        if let Some(s) = rev_target.settings.get_mut("kernel.kptr_restrict") {
+            s.ownership_target = Some("target.sysctl.kptr".to_owned());
+        }
+        let target_json = rev_target.to_canonical_json()?;
+        let target_rt = PolicyRevision::from_json(&target_json)?;
+        assert_eq!(
+            target_rt
+                .settings
+                .get("kernel.kptr_restrict")
+                .and_then(|s| s.ownership_target.as_deref()),
+            Some("target.sysctl.kptr")
+        );
+
+        let mut rev_bad_target = sample_revision()?;
+        if let Some(s) = rev_bad_target.settings.get_mut("kernel.kptr_restrict") {
+            s.ownership_target = Some("bad target!".to_owned());
+        }
+        assert!(matches!(
+            rev_bad_target.validate(),
+            Err(PolicyError::InvalidIdentifier {
+                field: "setting.ownership_target",
+                ..
+            })
+        ));
 
         // Compliance mappings obey canonical set semantics: [a, b] and [b, a] produce identical
         // canonical JSON and content digests, while duplicates [a, b, a] fail closed.

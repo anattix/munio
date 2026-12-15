@@ -250,6 +250,10 @@ fn differential_deny_overrides_monotone_and_device_dominates_user() -> TestResul
                 assert_eq!(dev_denied, Ok(EffectDecision::Deny));
                 assert_eq!(dev_allowed, Ok(user_eff));
             }
+            Err(MergeError::EmptyContributions) => {
+                assert_eq!(dev_denied, Ok(EffectDecision::Deny));
+                assert_eq!(dev_allowed, Err(MergeError::EmptyContributions));
+            }
             Err(err) => {
                 assert_eq!(dev_denied, Err(err.clone()));
                 assert_eq!(dev_allowed, Err(err));

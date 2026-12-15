@@ -202,7 +202,35 @@ impl fmt::Display for PolicyError {
     }
 }
 
-impl std::error::Error for PolicyError {}
+impl std::error::Error for PolicyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Mcj1(err) => Some(err),
+            Self::Digest(err) => Some(err),
+            Self::Merge { source, .. } => Some(source),
+            Self::Kernel(err) => Some(err),
+            Self::PlanCodec(err) => Some(err),
+            Self::UnsupportedContractVersion { .. }
+            | Self::InvalidIdentifier { .. }
+            | Self::InvalidDocument(_)
+            | Self::UnsupportedCriticalExtension(_)
+            | Self::UnpinnedResourceSchema(_)
+            | Self::ResourceSchemaPinMismatch { .. }
+            | Self::ForbiddenExecutableExpression(_)
+            | Self::UnknownPartialOrder(_)
+            | Self::InvalidPredicate(_)
+            | Self::InvalidScopeTree(_)
+            | Self::CrossTenantViolation
+            | Self::MechanismOwnershipConflict { .. }
+            | Self::AutoCorrectNotAuthorized
+            | Self::InvalidDriftSchedule(_)
+            | Self::PrunePreconditionUncertain(_)
+            | Self::PruneApplyConflict(_)
+            | Self::ComplianceAdmissionDenied(_)
+            | Self::BoundExceeded { .. } => None,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -256,5 +284,60 @@ mod tests {
         for err in variants {
             assert!(!err.to_string().is_empty());
         }
+    }
+
+    #[test]
+    fn error_source_exposes_wrapped_causes_and_returns_none_for_leaves() {
+        use std::error::Error as _;
+
+        let mcj1 = PolicyError::Mcj1(Mcj1Error::TrailingData);
+        assert!(
+            mcj1.source()
+                .and_then(|s| s.downcast_ref::<Mcj1Error>())
+                .is_some()
+        );
+
+        let digest = PolicyError::Digest(DigestError::InputTooLong);
+        assert!(
+            digest
+                .source()
+                .and_then(|s| s.downcast_ref::<DigestError>())
+                .is_some()
+        );
+
+        let merge = PolicyError::Merge {
+            setting_key: "tls.min_version".to_owned(),
+            source: MergeError::IncomparableValues,
+        };
+        assert!(
+            merge
+                .source()
+                .and_then(|s| s.downcast_ref::<MergeError>())
+                .is_some()
+        );
+
+        let kernel = PolicyError::Kernel(KernelError::EmptyActionList);
+        assert!(
+            kernel
+                .source()
+                .and_then(|s| s.downcast_ref::<KernelError>())
+                .is_some()
+        );
+
+        let plan_codec = PolicyError::PlanCodec(PlanCodecError::EmptyActionList);
+        assert!(
+            plan_codec
+                .source()
+                .and_then(|s| s.downcast_ref::<PlanCodecError>())
+                .is_some()
+        );
+
+        assert!(PolicyError::CrossTenantViolation.source().is_none());
+        assert!(PolicyError::AutoCorrectNotAuthorized.source().is_none());
+        assert!(
+            PolicyError::InvalidDocument("bad".to_owned())
+                .source()
+                .is_none()
+        );
     }
 }

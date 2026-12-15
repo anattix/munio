@@ -201,6 +201,16 @@ pub const POLICY_DISTRIBUTION_RIGHTS_DIGEST_PROFILE: &str =
 pub const DOMAIN_POLICY_DISTRIBUTION_RIGHTS_SHA256: &[u8] =
     b"munio:policy:distribution-rights:mcj1:sha256:v1\0";
 
+/// Canonical profile identifier for canonical MCJ-1 compliance pack inspected control-manifest
+/// SHA-256 digests (domain tag without trailing NUL).
+pub const POLICY_COMPLIANCE_MANIFEST_DIGEST_PROFILE: &str =
+    "munio:policy:compliance-manifest:mcj1:sha256:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 compliance pack inspected control-manifest SHA-256
+/// digests.
+pub const DOMAIN_POLICY_COMPLIANCE_MANIFEST_SHA256: &[u8] =
+    b"munio:policy:compliance-manifest:mcj1:sha256:v1\0";
+
 /// Error returned when constructing a [`DomainTag`] from invalid domain-separation bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -361,6 +371,11 @@ pub const DOMAIN_POLICY_DESIRED_SCOPE_SHA256_TAG: DomainTag<'static> =
 /// digests.
 pub const DOMAIN_POLICY_DISTRIBUTION_RIGHTS_SHA256_TAG: DomainTag<'static> =
     DomainTag(DOMAIN_POLICY_DISTRIBUTION_RIGHTS_SHA256);
+
+/// Validated [`DomainTag`] for canonical MCJ-1 compliance pack inspected control-manifest SHA-256
+/// digests.
+pub const DOMAIN_POLICY_COMPLIANCE_MANIFEST_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_POLICY_COMPLIANCE_MANIFEST_SHA256);
 
 /// Error returned when parsing a hex-encoded digest string.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -885,6 +900,14 @@ mod tests {
                 profile: POLICY_DISTRIBUTION_RIGHTS_DIGEST_PROFILE,
                 prefix: DOMAIN_POLICY_DISTRIBUTION_RIGHTS_SHA256,
                 tag: DOMAIN_POLICY_DISTRIBUTION_RIGHTS_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "POLICY_COMPLIANCE_MANIFEST_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_POLICY_COMPLIANCE_MANIFEST_SHA256",
+                tag_name: "DOMAIN_POLICY_COMPLIANCE_MANIFEST_SHA256_TAG",
+                profile: POLICY_COMPLIANCE_MANIFEST_DIGEST_PROFILE,
+                prefix: DOMAIN_POLICY_COMPLIANCE_MANIFEST_SHA256,
+                tag: DOMAIN_POLICY_COMPLIANCE_MANIFEST_SHA256_TAG,
             },
         ];
 

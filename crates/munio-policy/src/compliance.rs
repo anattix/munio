@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use munio_contracts::digest::{
     DOMAIN_EVIDENCE_OUTER_SIGNING_V1, DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256_TAG,
-    DOMAIN_POLICY_DISTRIBUTION_RIGHTS_SHA256_TAG, DOMAIN_POLICY_OSCAL_UUID_SHA256_TAG,
-    Sha256Digest,
+    DOMAIN_POLICY_COMPLIANCE_MANIFEST_SHA256_TAG, DOMAIN_POLICY_DISTRIBUTION_RIGHTS_SHA256_TAG,
+    DOMAIN_POLICY_OSCAL_UUID_SHA256_TAG, Sha256Digest,
 };
 use munio_contracts::ids::{PrincipalId, TenantId, is_canonical_identifier};
 use munio_contracts::mcj1::JsonValue;
@@ -209,6 +209,10 @@ pub struct DistributionRightsRecord {
     pub record_id: String,
     /// Target compliance pack identifier.
     pub pack_id: String,
+    /// Pinned catalog framework version bound by this rights review.
+    pub framework_version: String,
+    /// Permitted distribution mode bound by this rights review.
+    pub distribution_mode: DistributionMode,
     /// License or legal redistribution basis summary.
     pub license_basis: String,
     /// Reviewing principal who approved the rights record.
@@ -225,9 +229,9 @@ impl DistributionRightsRecord {
     /// Compute the deterministic domain-separated SHA-256 digest of the signable fields of this
     /// rights record under [`DOMAIN_POLICY_DISTRIBUTION_RIGHTS_SHA256_TAG`].
     ///
-    /// Covers `record_id`, `pack_id`, `license_basis`, `reviewed_by`, `expires_at_epoch_seconds`,
-    /// and `third_party_prose_redistributable` in canonical MCJ-1 form (excluding
-    /// `signature_bytes`).
+    /// Covers `record_id`, `pack_id`, `framework_version`, `distribution_mode`, `license_basis`,
+    /// `reviewed_by`, `expires_at_epoch_seconds`, and `third_party_prose_redistributable` in
+    /// canonical MCJ-1 form (excluding `signature_bytes`).
     ///
     /// # Errors
     ///
@@ -242,6 +246,14 @@ impl DistributionRightsRecord {
         root.insert(
             "pack_id".to_owned(),
             JsonValue::String(self.pack_id.clone()),
+        );
+        root.insert(
+            "framework_version".to_owned(),
+            JsonValue::String(self.framework_version.clone()),
+        );
+        root.insert(
+            "distribution_mode".to_owned(),
+            JsonValue::String(self.distribution_mode.as_str().to_owned()),
         );
         root.insert(
             "license_basis".to_owned(),
@@ -301,17 +313,120 @@ pub struct PackControlContent<'a> {
     pub verbatim_third_party_prose: Option<&'a str>,
 }
 
+/// Maximum number of inspected control entries admitted in a single compliance pack manifest.
+pub const MAX_PACK_CONTROLS: usize = 2048;
+
+/// Compute the deterministic domain-separated control-manifest digest and inspected control set
+/// for a compliance pack under [`DOMAIN_POLICY_COMPLIANCE_MANIFEST_SHA256_TAG`].
+fn compute_pack_control_manifest(
+    pack_id: &str,
+    framework_version: &str,
+    pack_controls: &[PackControlContent<'_>],
+) -> Result<(Sha256Digest, BTreeSet<String>, bool), PolicyError> {
+    if pack_controls.is_empty() {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "compliance pack `{pack_id}` must supply at least one inspected control"
+        )));
+    }
+    if pack_controls.len() > MAX_PACK_CONTROLS {
+        return Err(PolicyError::BoundExceeded {
+            collection: "pack_controls",
+            max: MAX_PACK_CONTROLS,
+            found: pack_controls.len(),
+        });
+    }
+
+    let mut ordered_controls: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+    let mut contains_third_party_prose = false;
+    for control in pack_controls {
+        if !is_evidence_token(control.control_id) {
+            return Err(PolicyError::InvalidIdentifier {
+                field: "pack_controls.control_id",
+                value: control.control_id.to_owned(),
+            });
+        }
+        let non_empty_prose = control
+            .verbatim_third_party_prose
+            .filter(|prose| !prose.trim().is_empty());
+        if non_empty_prose.is_some() {
+            contains_third_party_prose = true;
+        }
+        if ordered_controls
+            .insert(control.control_id, non_empty_prose)
+            .is_some()
+        {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "duplicate control_id `{}` in compliance pack `{pack_id}`",
+                control.control_id
+            )));
+        }
+    }
+
+    let mut inspected_control_ids = BTreeSet::new();
+    let mut controls_json = Vec::with_capacity(ordered_controls.len());
+    for (control_id, prose) in ordered_controls {
+        inspected_control_ids.insert(control_id.to_owned());
+        let mut entry = BTreeMap::new();
+        entry.insert(
+            "control_id".to_owned(),
+            JsonValue::String(control_id.to_owned()),
+        );
+        entry.insert("prose_present".to_owned(), JsonValue::Bool(prose.is_some()));
+        let prose_sha256 = match prose {
+            Some(text) => {
+                let digest = try_sha256(text.as_bytes()).map_err(PolicyError::Digest)?;
+                JsonValue::String(format!("sha256:{}", digest.to_hex()))
+            }
+            None => JsonValue::Null,
+        };
+        entry.insert("prose_sha256".to_owned(), prose_sha256);
+        controls_json.push(JsonValue::Object(entry));
+    }
+
+    let mut root = BTreeMap::new();
+    root.insert("pack_id".to_owned(), JsonValue::String(pack_id.to_owned()));
+    root.insert(
+        "framework_version".to_owned(),
+        JsonValue::String(framework_version.to_owned()),
+    );
+    root.insert("controls".to_owned(), JsonValue::Array(controls_json));
+    let canonical = JsonValue::Object(root)
+        .to_canonical_string()
+        .map_err(PolicyError::Mcj1)?;
+    let manifest_digest = try_sha256_domain(
+        DOMAIN_POLICY_COMPLIANCE_MANIFEST_SHA256_TAG,
+        canonical.as_bytes(),
+    )
+    .map_err(PolicyError::Digest)?;
+    Ok((
+        manifest_digest,
+        inspected_control_ids,
+        contains_third_party_prose,
+    ))
+}
+
 /// Sealed admission token proving a compliance pack passed [`admit_compliance_pack`] with a
 /// verified, non-expired [`DistributionRightsRecord`] and the ID-only third-party prose guard.
 ///
-/// The token retains the underlying rights-record expiration and prose-redistribution flag so
-/// downstream exporters can re-verify that admission rights remain active at export time.
+/// The token retains the underlying rights-record expiration, prose-redistribution flag, and a
+/// domain-separated digest plus exact set of inspected control identifiers so downstream exporters
+/// and pack loaders can bind runtime artifacts to the exact inspected pack manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmittedCompliancePack {
     spec: &'static CompliancePackSpec,
     rights_record_id: String,
     expires_at_epoch_seconds: Option<u64>,
     third_party_prose_redistributable: bool,
+    inspected_control_manifest_digest: Sha256Digest,
+    inspected_control_ids: BTreeSet<String>,
+}
+
+const fn is_spec_admissible(spec: &CompliancePackSpec) -> bool {
+    matches!(spec.status, PackStatus::Admitted)
+        && !matches!(
+            spec.distribution_mode,
+            DistributionMode::DraftBlockedPendingRightsReview
+        )
 }
 
 impl AdmittedCompliancePack {
@@ -359,15 +474,83 @@ impl AdmittedCompliancePack {
         self.third_party_prose_redistributable
     }
 
-    /// Verify that this admission token remains active (admitted and not expired) at
-    /// `now_epoch_seconds`.
+    /// Domain-separated SHA-256 digest of the inspected compliance pack control manifest under
+    /// [`DOMAIN_POLICY_COMPLIANCE_MANIFEST_SHA256_TAG`].
+    #[must_use]
+    pub const fn inspected_control_manifest_digest(&self) -> Sha256Digest {
+        self.inspected_control_manifest_digest
+    }
+
+    /// Exact sorted set of control identifiers inspected and bound by this admission token.
+    #[must_use]
+    pub const fn inspected_control_ids(&self) -> &BTreeSet<String> {
+        &self.inspected_control_ids
+    }
+
+    /// Returns `true` if `control_id` was present in the inspected pack manifest bound by this
+    /// admission token.
+    #[must_use]
+    pub fn contains_control(&self, control_id: &str) -> bool {
+        self.inspected_control_ids.contains(control_id)
+    }
+
+    /// Verify that a materialized slice of [`PackControlContent`] matches the exact control
+    /// manifest (IDs, prose presence, and prose bytes) bound by this admission token.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::ComplianceAdmissionDenied`], [`PolicyError::InvalidIdentifier`], or
+    /// [`PolicyError::BoundExceeded`] if `pack_controls` fails validation or does not match
+    /// [`Self::inspected_control_manifest_digest`].
+    pub fn verify_materialized_controls(
+        &self,
+        pack_controls: &[PackControlContent<'_>],
+    ) -> Result<(), PolicyError> {
+        let (digest, _, _) = compute_pack_control_manifest(
+            self.spec.pack_id,
+            self.spec.framework_version,
+            pack_controls,
+        )?;
+        if digest != self.inspected_control_manifest_digest {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "materialized controls for pack `{}` do not match admitted control manifest digest",
+                self.spec.pack_id
+            )));
+        }
+        Ok(())
+    }
+
+    /// Verify that the inspected control set bound by this admission token matches
+    /// `expected_control_ids` exactly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::ComplianceAdmissionDenied`] if `expected_control_ids` is empty or
+    /// differs from [`Self::inspected_control_ids`].
+    pub fn verify_expected_control_manifest(
+        &self,
+        expected_control_ids: &BTreeSet<String>,
+    ) -> Result<(), PolicyError> {
+        if expected_control_ids.is_empty() || expected_control_ids != &self.inspected_control_ids {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "admitted control manifest for pack `{}` does not match expected control set",
+                self.spec.pack_id
+            )));
+        }
+        Ok(())
+    }
+
+    /// Verify that this admission token remains active (admitted, not draft-blocked, and not
+    /// expired) at `now_epoch_seconds`.
     ///
     /// # Errors
     ///
     /// Returns [`PolicyError::ComplianceAdmissionDenied`] if the catalog status is not
-    /// [`PackStatus::Admitted`] or if `now_epoch_seconds >= exp` for a time-bounded rights record.
+    /// [`PackStatus::Admitted`], the distribution mode is
+    /// [`DistributionMode::DraftBlockedPendingRightsReview`], or `now_epoch_seconds >= exp` for a
+    /// time-bounded rights record.
     pub fn verify_active_at(&self, now_epoch_seconds: u64) -> Result<(), PolicyError> {
-        if self.spec.status != PackStatus::Admitted {
+        if !is_spec_admissible(self.spec) {
             return Err(PolicyError::ComplianceAdmissionDenied(format!(
                 "compliance pack `{}` is not admitted",
                 self.spec.pack_id
@@ -387,18 +570,21 @@ impl AdmittedCompliancePack {
 
 /// Admit a compliance pack against the catalog, its cryptographically verified
 /// [`DistributionRightsRecord`], and direct inspection of `pack_controls` under the ID-only
-/// third-party prose guard, returning a sealed [`AdmittedCompliancePack`] token required by the
-/// Evidence `0.2` and OSCAL `1.2.0` exporters.
+/// third-party prose guard, returning a sealed [`AdmittedCompliancePack`] token bound to the
+/// inspected control manifest and required by the Evidence `0.2` and OSCAL `1.2.0` exporters.
 ///
 /// # Errors
 ///
-/// Fails closed with [`PolicyError::ComplianceAdmissionDenied`] or [`PolicyError::InvalidIdentifier`] if:
+/// Fails closed with [`PolicyError::ComplianceAdmissionDenied`], [`PolicyError::InvalidIdentifier`],
+/// or [`PolicyError::BoundExceeded`] if:
 /// - `pack_id` is unknown,
 /// - the pack status is [`PackStatus::DraftBlocked`] or its distribution mode is
 ///   [`DistributionMode::DraftBlockedPendingRightsReview`],
-/// - `rights_record` is missing, malformed, targets a different pack, lacks signature bytes, fails
-///   cryptographic verification through `rights_verifier`, or is expired at `now_epoch_seconds`,
-/// - any entry in `pack_controls` carries an invalid `control_id`, or
+/// - `rights_record` is missing, malformed, targets a different pack, `framework_version`, or
+///   `distribution_mode`, lacks signature bytes, fails cryptographic verification through
+///   `rights_verifier`, or is expired at `now_epoch_seconds`,
+/// - `pack_controls` is empty, exceeds [`MAX_PACK_CONTROLS`], contains duplicate or invalid
+///   `control_id` entries, or
 /// - any entry in `pack_controls` carries non-whitespace `verbatim_third_party_prose` while the
 ///   pack mode or rights record forbids prose redistribution (ID-only guard).
 pub fn admit_compliance_pack(
@@ -413,7 +599,7 @@ pub fn admit_compliance_pack(
             "unknown compliance pack `{pack_id}`"
         )));
     };
-    if spec.status == PackStatus::DraftBlocked {
+    if !is_spec_admissible(spec) {
         return Err(PolicyError::ComplianceAdmissionDenied(format!(
             "compliance pack `{pack_id}` is draft-blocked pending rights review"
         )));
@@ -434,6 +620,20 @@ pub fn admit_compliance_pack(
         return Err(PolicyError::ComplianceAdmissionDenied(format!(
             "rights record `{}` applies to `{}`, not `{pack_id}`",
             rights.record_id, rights.pack_id
+        )));
+    }
+    if rights.framework_version != spec.framework_version {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "rights record `{}` binds framework_version `{}`, expected `{}` for `{pack_id}`",
+            rights.record_id, rights.framework_version, spec.framework_version
+        )));
+    }
+    if rights.distribution_mode != spec.distribution_mode {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "rights record `{}` binds distribution_mode `{}`, expected `{}` for `{pack_id}`",
+            rights.record_id,
+            rights.distribution_mode.as_str(),
+            spec.distribution_mode.as_str()
         )));
     }
     if rights.license_basis.trim().is_empty() {
@@ -464,21 +664,8 @@ pub fn admit_compliance_pack(
         &rights.signature_bytes,
     )?;
 
-    let mut contains_third_party_prose = false;
-    for control in pack_controls {
-        if !is_evidence_token(control.control_id) {
-            return Err(PolicyError::InvalidIdentifier {
-                field: "pack_controls.control_id",
-                value: control.control_id.to_owned(),
-            });
-        }
-        if control
-            .verbatim_third_party_prose
-            .is_some_and(|prose| !prose.trim().is_empty())
-        {
-            contains_third_party_prose = true;
-        }
-    }
+    let (inspected_control_manifest_digest, inspected_control_ids, contains_third_party_prose) =
+        compute_pack_control_manifest(pack_id, spec.framework_version, pack_controls)?;
 
     // ID-only guard: reference-mapping and customer-supplied-adapter packs never ship verbatim
     // copyrighted third-party benchmark prose.
@@ -496,6 +683,8 @@ pub fn admit_compliance_pack(
         rights_record_id: rights.record_id.clone(),
         expires_at_epoch_seconds: rights.expires_at_epoch_seconds,
         third_party_prose_redistributable: rights.third_party_prose_redistributable,
+        inspected_control_manifest_digest,
+        inspected_control_ids,
     })
 }
 
@@ -1332,11 +1521,23 @@ pub fn project_evidence_02_compliance_assessment(
             admitted_pack.framework_version()
         )));
     }
-    let mut admitted_frameworks: BTreeSet<(&str, &str)> = BTreeSet::new();
-    admitted_frameworks.insert((admitted_pack.framework(), admitted_pack.framework_version()));
+    let mut admitted_controls_by_framework: BTreeMap<(&str, &str), BTreeSet<&str>> =
+        BTreeMap::new();
+    admitted_controls_by_framework
+        .entry((admitted_pack.framework(), admitted_pack.framework_version()))
+        .or_default()
+        .extend(
+            admitted_pack
+                .inspected_control_ids()
+                .iter()
+                .map(String::as_str),
+        );
     for cw in crosswalk_admitted_packs {
         cw.verify_active_at(now_epoch_seconds)?;
-        admitted_frameworks.insert((cw.framework(), cw.framework_version()));
+        admitted_controls_by_framework
+            .entry((cw.framework(), cw.framework_version()))
+            .or_default()
+            .extend(cw.inspected_control_ids().iter().map(String::as_str));
     }
     if !is_valid_rfc3339_timestamp(&input.collected_at_rfc3339) {
         return Err(PolicyError::InvalidIdentifier {
@@ -1370,10 +1571,18 @@ pub fn project_evidence_02_compliance_assessment(
                 });
             }
         }
-        if !admitted_frameworks.contains(&(m.framework.as_str(), m.framework_version.as_str())) {
+        let Some(admitted_controls) = admitted_controls_by_framework
+            .get(&(m.framework.as_str(), m.framework_version.as_str()))
+        else {
             return Err(PolicyError::ComplianceAdmissionDenied(format!(
                 "control mapping framework `{}` version `{}` is not admitted by pack `{}` or any active crosswalk pack",
                 m.framework, m.framework_version, input.pack_id
+            )));
+        };
+        if !admitted_controls.contains(m.control_id.as_str()) {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "control mapping `{}` for framework `{}` version `{}` is not present in the admitted control manifest",
+                m.control_id, m.framework, m.framework_version
             )));
         }
     }
@@ -1590,11 +1799,15 @@ pub fn export_oscal_1_2_assessment_results(
     }
 
     let mut admitted_by_id: BTreeMap<&str, &AdmittedCompliancePack> = BTreeMap::new();
-    let mut admitted_frameworks: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut admitted_controls_by_framework: BTreeMap<(&str, &str), BTreeSet<&str>> =
+        BTreeMap::new();
     for pack in admitted_packs {
         pack.verify_active_at(now_epoch_seconds)?;
         admitted_by_id.insert(pack.pack_id(), pack);
-        admitted_frameworks.insert((pack.framework(), pack.framework_version()));
+        admitted_controls_by_framework
+            .entry((pack.framework(), pack.framework_version()))
+            .or_default()
+            .extend(pack.inspected_control_ids().iter().map(String::as_str));
     }
 
     let mut sorted_checks: Vec<&ComplianceCheckInput> = checks.iter().collect();
@@ -1686,11 +1899,18 @@ pub fn export_oscal_1_2_assessment_results(
                     value: m.control_id.clone(),
                 });
             }
-            if !admitted_frameworks.contains(&(m.framework.as_str(), m.framework_version.as_str()))
-            {
+            let Some(admitted_controls) = admitted_controls_by_framework
+                .get(&(m.framework.as_str(), m.framework_version.as_str()))
+            else {
                 return Err(PolicyError::ComplianceAdmissionDenied(format!(
                     "control mapping framework `{}` version `{}` on check `{}` has no active admitted pack token",
                     m.framework, m.framework_version, chk.record_id
+                )));
+            };
+            if !admitted_controls.contains(m.control_id.as_str()) {
+                return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                    "control mapping `{}` for framework `{}` version `{}` on check `{}` is not present in the admitted control manifest",
+                    m.control_id, m.framework, m.framework_version, chk.record_id
                 )));
             }
             reviewed_controls_by_framework
@@ -2077,10 +2297,16 @@ mod tests {
         }
     }
 
-    fn signed_rights(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test fixture builder for rights records"
+    )]
+    fn signed_rights_with(
         verifier: &KeyedRightsVerifier,
         record_id: &str,
         pack_id: &str,
+        framework_version: &str,
+        distribution_mode: DistributionMode,
         license_basis: &str,
         reviewed_by: PrincipalId,
         expires_at_epoch_seconds: Option<u64>,
@@ -2089,6 +2315,8 @@ mod tests {
         let mut rec = DistributionRightsRecord {
             record_id: record_id.to_owned(),
             pack_id: pack_id.to_owned(),
+            framework_version: framework_version.to_owned(),
+            distribution_mode,
             license_basis: license_basis.to_owned(),
             reviewed_by,
             expires_at_epoch_seconds,
@@ -2099,10 +2327,50 @@ mod tests {
         Ok(rec)
     }
 
-    const ID_ONLY_CONTROLS: [PackControlContent<'static>; 1] = [PackControlContent {
-        control_id: "HDS-2.0-ENC-01",
-        verbatim_third_party_prose: None,
-    }];
+    fn signed_rights(
+        verifier: &KeyedRightsVerifier,
+        record_id: &str,
+        pack_id: &str,
+        license_basis: &str,
+        reviewed_by: PrincipalId,
+        expires_at_epoch_seconds: Option<u64>,
+        third_party_prose_redistributable: bool,
+    ) -> Result<DistributionRightsRecord, PolicyError> {
+        let (framework_version, distribution_mode) = lookup_compliance_pack(pack_id)
+            .map_or(("1.0", DistributionMode::BuiltInReferenceMapping), |spec| {
+                (spec.framework_version, spec.distribution_mode)
+            });
+        signed_rights_with(
+            verifier,
+            record_id,
+            pack_id,
+            framework_version,
+            distribution_mode,
+            license_basis,
+            reviewed_by,
+            expires_at_epoch_seconds,
+            third_party_prose_redistributable,
+        )
+    }
+
+    const ID_ONLY_CONTROLS: [PackControlContent<'static>; 4] = [
+        PackControlContent {
+            control_id: "HDS-2.0-ENC-01",
+            verbatim_third_party_prose: None,
+        },
+        PackControlContent {
+            control_id: "HDS-01",
+            verbatim_third_party_prose: None,
+        },
+        PackControlContent {
+            control_id: "CTRL-01",
+            verbatim_third_party_prose: None,
+        },
+        PackControlContent {
+            control_id: "ANSSI-TLS-01",
+            verbatim_third_party_prose: None,
+        },
+    ];
 
     const PROSE_CONTROLS: [PackControlContent<'static>; 1] = [PackControlContent {
         control_id: "HDS-2.0-ENC-01",
@@ -4140,11 +4408,38 @@ mod tests {
 
         // Mapping capacity bounds (exact cap succeeds; cap + 1 returns BoundExceeded) in both
         // exporters.
-        let max_mappings: Vec<ControlMapping> = (0..MAX_MAPPINGS_PER_CHECK)
-            .map(|i| ControlMapping {
+        let cap_control_ids: Vec<String> = (0..MAX_MAPPINGS_PER_CHECK)
+            .map(|i| format!("HDS-CTRL-{i:03}"))
+            .collect();
+        let cap_pack_controls: Vec<PackControlContent<'_>> = cap_control_ids
+            .iter()
+            .map(|id| PackControlContent {
+                control_id: id.as_str(),
+                verbatim_third_party_prose: None,
+            })
+            .collect();
+        let cap_hds_rights = signed_rights(
+            &verifier,
+            "rights-hds-cap",
+            "hds-referentiel",
+            "ID-only technical reference mapping",
+            rev.clone(),
+            Some(TEST_EXPIRY_EPOCH),
+            false,
+        )?;
+        let cap_hds_token = admit_compliance_pack(
+            "hds-referentiel",
+            Some(&cap_hds_rights),
+            &verifier,
+            TEST_NOW_EPOCH,
+            &cap_pack_controls,
+        )?;
+        let max_mappings: Vec<ControlMapping> = cap_control_ids
+            .iter()
+            .map(|cid| ControlMapping {
                 framework: "HDS".to_owned(),
                 framework_version: "2.0".to_owned(),
-                control_id: format!("HDS-CTRL-{i:03}"),
+                control_id: cid.clone(),
                 mapping_version: "1.0".to_owned(),
             })
             .collect();
@@ -4155,7 +4450,7 @@ mod tests {
         assert!(
             project_evidence_02_compliance_assessment(
                 &cap_map_check,
-                &hds_token,
+                &cap_hds_token,
                 &[],
                 TEST_NOW_EPOCH
             )
@@ -4168,7 +4463,7 @@ mod tests {
                 "2026-12-14T10:05:00Z",
                 TEST_NOW_EPOCH,
                 std::slice::from_ref(&cap_map_check),
-                std::slice::from_ref(&hds_token),
+                std::slice::from_ref(&cap_hds_token),
             )
             .is_ok()
         );
@@ -4186,7 +4481,7 @@ mod tests {
         assert_eq!(
             project_evidence_02_compliance_assessment(
                 &over_map_check,
-                &hds_token,
+                &cap_hds_token,
                 &[],
                 TEST_NOW_EPOCH
             ),
@@ -4203,7 +4498,7 @@ mod tests {
                 "2026-12-14T10:05:00Z",
                 TEST_NOW_EPOCH,
                 std::slice::from_ref(&over_map_check),
-                std::slice::from_ref(&hds_token),
+                std::slice::from_ref(&cap_hds_token),
             ),
             Err(PolicyError::BoundExceeded {
                 collection: "mappings",
@@ -4347,6 +4642,353 @@ mod tests {
                 "expected benign wording `{allowed}` to pass"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rights_record_binds_version_mode_and_control_manifest_in_both_exporters()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rev = reviewer()?;
+        let verifier = KeyedRightsVerifier::new(rev.clone());
+
+        // Mismatched framework_version or distribution_mode fails closed even with valid signature.
+        let wrong_version_rights = signed_rights_with(
+            &verifier,
+            "rights-hds-wrong-ver",
+            "hds-referentiel",
+            "1.1",
+            DistributionMode::BuiltInReferenceMapping,
+            "ID-only technical reference mapping",
+            rev.clone(),
+            Some(TEST_EXPIRY_EPOCH),
+            false,
+        )?;
+        assert!(matches!(
+            admit_compliance_pack(
+                "hds-referentiel",
+                Some(&wrong_version_rights),
+                &verifier,
+                TEST_NOW_EPOCH,
+                &ID_ONLY_CONTROLS,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        let wrong_mode_rights = signed_rights_with(
+            &verifier,
+            "rights-hds-wrong-mode",
+            "hds-referentiel",
+            "2.0",
+            DistributionMode::BuiltInAuthoritative,
+            "ID-only technical reference mapping",
+            rev.clone(),
+            Some(TEST_EXPIRY_EPOCH),
+            false,
+        )?;
+        assert!(matches!(
+            admit_compliance_pack(
+                "hds-referentiel",
+                Some(&wrong_mode_rights),
+                &verifier,
+                TEST_NOW_EPOCH,
+                &ID_ONLY_CONTROLS,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Tampering framework_version or distribution_mode invalidates canonical_payload_digest.
+        let valid_rights = signed_rights(
+            &verifier,
+            "rights-hds-manifest",
+            "hds-referentiel",
+            "ID-only technical reference mapping",
+            rev.clone(),
+            Some(TEST_EXPIRY_EPOCH),
+            false,
+        )?;
+        let digest_orig = valid_rights.canonical_payload_digest()?;
+        let mut tampered_ver = valid_rights.clone();
+        tampered_ver.framework_version = "9.9".to_owned();
+        assert_ne!(tampered_ver.canonical_payload_digest()?, digest_orig);
+        let mut tampered_mode = valid_rights.clone();
+        tampered_mode.distribution_mode = DistributionMode::CustomerSuppliedAdapter;
+        assert_ne!(tampered_mode.canonical_payload_digest()?, digest_orig);
+
+        // Empty, duplicate, and over-bound pack_controls fail closed.
+        assert!(matches!(
+            admit_compliance_pack(
+                "hds-referentiel",
+                Some(&valid_rights),
+                &verifier,
+                TEST_NOW_EPOCH,
+                &[],
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let dup_controls = [
+            PackControlContent {
+                control_id: "HDS-2.0-ENC-01",
+                verbatim_third_party_prose: None,
+            },
+            PackControlContent {
+                control_id: "HDS-2.0-ENC-01",
+                verbatim_third_party_prose: None,
+            },
+        ];
+        assert!(matches!(
+            admit_compliance_pack(
+                "hds-referentiel",
+                Some(&valid_rights),
+                &verifier,
+                TEST_NOW_EPOCH,
+                &dup_controls,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let over_ids: Vec<String> = (0..=MAX_PACK_CONTROLS)
+            .map(|i| format!("HDS-OVER-{i:04}"))
+            .collect();
+        let over_controls: Vec<PackControlContent<'_>> = over_ids
+            .iter()
+            .map(|id| PackControlContent {
+                control_id: id.as_str(),
+                verbatim_third_party_prose: None,
+            })
+            .collect();
+        assert_eq!(
+            admit_compliance_pack(
+                "hds-referentiel",
+                Some(&valid_rights),
+                &verifier,
+                TEST_NOW_EPOCH,
+                &over_controls,
+            ),
+            Err(PolicyError::BoundExceeded {
+                collection: "pack_controls",
+                max: MAX_PACK_CONTROLS,
+                found: MAX_PACK_CONTROLS + 1,
+            })
+        );
+
+        // Order-independent manifest digest, whitespace normalization, and materialized-control checks.
+        let controls_ab = [
+            PackControlContent {
+                control_id: "HDS-2.0-ENC-01",
+                verbatim_third_party_prose: None,
+            },
+            PackControlContent {
+                control_id: "HDS-2.0-LOG-02",
+                verbatim_third_party_prose: Some("   "),
+            },
+        ];
+        let controls_ba = [
+            PackControlContent {
+                control_id: "HDS-2.0-LOG-02",
+                verbatim_third_party_prose: None,
+            },
+            PackControlContent {
+                control_id: "HDS-2.0-ENC-01",
+                verbatim_third_party_prose: None,
+            },
+        ];
+        let admitted_ab = admit_compliance_pack(
+            "hds-referentiel",
+            Some(&valid_rights),
+            &verifier,
+            TEST_NOW_EPOCH,
+            &controls_ab,
+        )?;
+        let admitted_ba = admit_compliance_pack(
+            "hds-referentiel",
+            Some(&valid_rights),
+            &verifier,
+            TEST_NOW_EPOCH,
+            &controls_ba,
+        )?;
+        assert_eq!(
+            admitted_ab.inspected_control_manifest_digest(),
+            admitted_ba.inspected_control_manifest_digest()
+        );
+        assert!(admitted_ab.contains_control("HDS-2.0-ENC-01"));
+        assert!(!admitted_ab.contains_control("HDS-2.0-UNINSPECTED-99"));
+        assert!(
+            admitted_ab
+                .verify_materialized_controls(&controls_ba)
+                .is_ok()
+        );
+
+        // Materialized controls with injected prose or missing/extra IDs fail manifest verification.
+        let injected_prose = [
+            PackControlContent {
+                control_id: "HDS-2.0-ENC-01",
+                verbatim_third_party_prose: Some("Injected copyrighted prose after admission"),
+            },
+            PackControlContent {
+                control_id: "HDS-2.0-LOG-02",
+                verbatim_third_party_prose: None,
+            },
+        ];
+        assert!(matches!(
+            admitted_ab.verify_materialized_controls(&injected_prose),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let expected_set: BTreeSet<String> = ["HDS-2.0-ENC-01", "HDS-2.0-LOG-02"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            admitted_ab
+                .verify_expected_control_manifest(&expected_set)
+                .is_ok()
+        );
+        assert!(matches!(
+            admitted_ab.verify_expected_control_manifest(&BTreeSet::new()),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let mismatched_set: BTreeSet<String> =
+            ["HDS-2.0-ENC-01"].into_iter().map(str::to_owned).collect();
+        assert!(matches!(
+            admitted_ab.verify_expected_control_manifest(&mismatched_set),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Authoritative prose digest changes when prose bytes change.
+        let nist_rights = signed_rights(
+            &verifier,
+            "rights-nist-prose",
+            "nist-800-53",
+            "US Government public domain",
+            rev,
+            Some(TEST_EXPIRY_EPOCH),
+            true,
+        )?;
+        let nist_a = admit_compliance_pack(
+            "nist-800-53",
+            Some(&nist_rights),
+            &verifier,
+            TEST_NOW_EPOCH,
+            &[PackControlContent {
+                control_id: "AC-2",
+                verbatim_third_party_prose: Some("Original NIST control text."),
+            }],
+        )?;
+        let nist_b = admit_compliance_pack(
+            "nist-800-53",
+            Some(&nist_rights),
+            &verifier,
+            TEST_NOW_EPOCH,
+            &[PackControlContent {
+                control_id: "AC-2",
+                verbatim_third_party_prose: Some("Altered NIST control text."),
+            }],
+        )?;
+        assert_ne!(
+            nist_a.inspected_control_manifest_digest(),
+            nist_b.inspected_control_manifest_digest()
+        );
+
+        // Both Evidence 0.2 and OSCAL 1.2.0 reject uninspected control_id even under an admitted framework.
+        let uninspected_check = ComplianceCheckInput {
+            record_id: "rec-uninspected-01".to_owned(),
+            tenant_id: tenant_a(),
+            asset_id: "asset-01".to_owned(),
+            policy_revision_digest: sha256(b"rev-uninspected"),
+            pack_id: "hds-referentiel".to_owned(),
+            pack_version: "2.0".to_owned(),
+            check_id: "HDS-ENC-01".to_owned(),
+            collected_at_rfc3339: "2026-12-14T10:00:00Z".to_owned(),
+            signer: "agent-01".to_owned(),
+            signature_algorithm: "ml-dsa-65".to_owned(),
+            mappings: vec![ControlMapping {
+                framework: "HDS".to_owned(),
+                framework_version: "2.0".to_owned(),
+                control_id: "HDS-2.0-UNINSPECTED-99".to_owned(),
+                mapping_version: "1.0".to_owned(),
+            }],
+            status: ComplianceCheckStatus::Pass,
+        };
+        assert!(matches!(
+            project_evidence_02_compliance_assessment(
+                &uninspected_check,
+                &admitted_ab,
+                &[],
+                TEST_NOW_EPOCH
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(matches!(
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_1,
+                tenant_a(),
+                "2026-12-14T10:05:00Z",
+                TEST_NOW_EPOCH,
+                std::slice::from_ref(&uninspected_check),
+                std::slice::from_ref(&admitted_ab),
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Defense-in-depth: verify_active_at rejects DraftBlockedPendingRightsReview even if status were Admitted.
+        static SYNTHETIC_DRAFT_MODE_SPEC: CompliancePackSpec = CompliancePackSpec {
+            pack_id: "synthetic-draft-mode",
+            framework: "SYNTH",
+            framework_version: "1.0",
+            distribution_mode: DistributionMode::DraftBlockedPendingRightsReview,
+            status: PackStatus::Admitted,
+            forbids_software_certification_claim: true,
+        };
+        let synthetic_token = AdmittedCompliancePack {
+            spec: &SYNTHETIC_DRAFT_MODE_SPEC,
+            rights_record_id: "rights-synthetic".to_owned(),
+            expires_at_epoch_seconds: None,
+            third_party_prose_redistributable: false,
+            inspected_control_manifest_digest: admitted_ab.inspected_control_manifest_digest(),
+            inspected_control_ids: admitted_ab.inspected_control_ids().clone(),
+        };
+        assert!(matches!(
+            synthetic_token.verify_active_at(TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        static SYNTHETIC_DRAFT_STATUS_SPEC: CompliancePackSpec = CompliancePackSpec {
+            pack_id: "synthetic-draft-status",
+            framework: "SYNTH",
+            framework_version: "1.0",
+            distribution_mode: DistributionMode::BuiltInReferenceMapping,
+            status: PackStatus::DraftBlocked,
+            forbids_software_certification_claim: true,
+        };
+        assert!(!is_spec_admissible(&SYNTHETIC_DRAFT_MODE_SPEC));
+        assert!(!is_spec_admissible(&SYNTHETIC_DRAFT_STATUS_SPEC));
+
+        // Exact MAX_PACK_CONTROLS boundary: MAX_PACK_CONTROLS succeeds, MAX_PACK_CONTROLS + 1 fails closed.
+        let exact_ids: Vec<String> = (0..MAX_PACK_CONTROLS)
+            .map(|i| format!("CTRL-{i:04}"))
+            .collect();
+        let exact_controls: Vec<PackControlContent<'_>> = exact_ids
+            .iter()
+            .map(|id| PackControlContent {
+                control_id: id.as_str(),
+                verbatim_third_party_prose: None,
+            })
+            .collect();
+        let (_, exact_set, exact_prose) =
+            compute_pack_control_manifest("hds-referentiel", "2.0", &exact_controls)?;
+        assert_eq!(exact_set.len(), MAX_PACK_CONTROLS);
+        assert!(!exact_prose);
+
+        let mut overflow_controls = exact_controls;
+        overflow_controls.push(PackControlContent {
+            control_id: "CTRL-OVERFLOW",
+            verbatim_third_party_prose: None,
+        });
+        assert!(matches!(
+            compute_pack_control_manifest("hds-referentiel", "2.0", &overflow_controls),
+            Err(PolicyError::BoundExceeded {
+                collection: "pack_controls",
+                max: MAX_PACK_CONTROLS,
+                found,
+            }) if found == MAX_PACK_CONTROLS + 1
+        ));
         Ok(())
     }
 }
