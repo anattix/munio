@@ -987,10 +987,11 @@ pub(super) fn line_disables_git_diff(line: &str) -> bool {
 /// and validate added lines per file so header-like content (`++ ...`) inside hunks is never
 /// dropped, `.gitattributes` cannot disable diff scanning, and each file receives its own
 /// neutrality work budget.
-pub(super) fn validate_git_patch_added_content_with_limit(
+pub(super) fn validate_git_patch_added_content_with_limits(
     patch: &str,
     policy: &TextHygienePolicy,
-    max_added_bytes: usize,
+    max_file_added_bytes: usize,
+    max_total_added_bytes: usize,
 ) -> Result<(), String> {
     let mut current_path = String::new();
     let mut current_added = String::new();
@@ -1013,10 +1014,17 @@ pub(super) fn validate_git_patch_added_content_with_limit(
                 if is_gitattributes_path(&current_path) && line_disables_git_diff(rest) {
                     return Err("forbidden-gitattributes-diff-override".to_owned());
                 }
+                let next_file = current_added
+                    .len()
+                    .saturating_add(rest.len())
+                    .saturating_add(1);
+                if next_file > max_file_added_bytes {
+                    return Err("oversized-hygiene-input".to_owned());
+                }
                 let next_total = total_added_bytes
                     .saturating_add(rest.len())
                     .saturating_add(1);
-                if next_total > max_added_bytes {
+                if next_total > max_total_added_bytes {
                     return Err("oversized-hygiene-input".to_owned());
                 }
                 total_added_bytes = next_total;
@@ -1053,13 +1061,23 @@ pub(super) fn validate_git_patch_added_content_with_limit(
     flush_file(&mut current_added)
 }
 
+#[cfg(test)]
+pub(super) fn validate_git_patch_added_content_with_limit(
+    patch: &str,
+    policy: &TextHygienePolicy,
+    max_added_bytes: usize,
+) -> Result<(), String> {
+    validate_git_patch_added_content_with_limits(patch, policy, max_added_bytes, max_added_bytes)
+}
+
 pub(super) fn handle_git_patch_output_with_limits(
     status_ok: bool,
     stdout: &[u8],
     stderr: &[u8],
     policy: &TextHygienePolicy,
     max_stdout_bytes: usize,
-    max_added_bytes: usize,
+    max_file_added_bytes: usize,
+    max_total_added_bytes: usize,
 ) -> Result<(), String> {
     if !status_ok {
         return Err(classify_git_command_failure(stderr, "git-log-failed"));
@@ -1069,8 +1087,17 @@ pub(super) fn handle_git_patch_output_with_limits(
     }
     let text =
         std::str::from_utf8(stdout).map_err(|_| "invalid-utf8-repository-file".to_owned())?;
-    validate_git_patch_added_content_with_limit(text, policy, max_added_bytes)
+    validate_git_patch_added_content_with_limits(
+        text,
+        policy,
+        max_file_added_bytes,
+        max_total_added_bytes,
+    )
 }
+
+/// Maximum cumulative added content bytes across all files in a single Git patch output,
+/// strictly bounded below [`MAX_HYGIENE_AGGREGATE_BYTES`].
+pub(super) const MAX_HYGIENE_PATCH_ADDED_BYTES: usize = MAX_HYGIENE_AGGREGATE_BYTES / 2;
 
 pub(super) fn handle_git_patch_output(
     status_ok: bool,
@@ -1085,6 +1112,7 @@ pub(super) fn handle_git_patch_output(
         policy,
         MAX_HYGIENE_AGGREGATE_BYTES,
         MAX_HYGIENE_FILE_BYTES,
+        MAX_HYGIENE_PATCH_ADDED_BYTES,
     )
 }
 
@@ -1582,11 +1610,16 @@ pub(super) fn validate_git_historical_blobs_with_budget_and_batch_size(
                     .map_err(|_| "invalid-utf8-repository-file".to_owned())?;
                 validate_text_neutrality_with_policy_cached(target, policy, &mut scan_cache)?;
             } else {
+                // Historical blobs in a fix-forward commit range are scanned for text neutrality,
+                // binary files, UTF-8 validity, and control characters; unresolved Git merge
+                // conflict markers are enforced on the tracked working tree so a subsequent fix
+                // commit can clean up an earlier stray marker without rewriting history.
                 validate_file_bytes_content_cached(
                     Path::new(path),
                     blob_bytes,
                     policy,
                     &mut scan_cache,
+                    false,
                 )?;
             }
         }
@@ -1655,13 +1688,118 @@ fn scan_printable_ascii_runs_cached(
     Ok(())
 }
 
+const CONFLICT_MARKER_FIXTURE_OPTOUT_HASH: &str = "# munio-hygiene: allow-conflict-markers-fixture";
+const CONFLICT_MARKER_FIXTURE_OPTOUT_SLASH: &str =
+    "// munio-hygiene: allow-conflict-markers-fixture";
+
+/// Returns `true` only when `repo_rel_path` is a repository-relative path whose first three
+/// normal components are `xtask/tests/fixtures` with at least one following normal component
+/// and no root, prefix, or parent-directory traversal segments.
+fn is_conflict_marker_fixture_path(repo_rel_path: &Path) -> bool {
+    let mut normals: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in repo_rel_path.components() {
+        match comp {
+            std::path::Component::RootDir
+            | std::path::Component::Prefix(_)
+            | std::path::Component::ParentDir => return false,
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => normals.push(seg),
+        }
+    }
+    normals.len() >= 4 && normals[0] == "xtask" && normals[1] == "tests" && normals[2] == "fixtures"
+}
+
+fn canonical_repo_relative_path(
+    canonical_root: &Path,
+    full_path: &Path,
+) -> Result<std::path::PathBuf, String> {
+    let canonical_file = fs::canonicalize(full_path).map_err(|e| format!("io-error: {e}"))?;
+    canonical_file
+        .strip_prefix(canonical_root)
+        .map(Path::to_path_buf)
+        .map_err(|_| "path-outside-repository-root".to_owned())
+}
+
+fn split_text_lines(content: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut rem = content;
+    std::iter::from_fn(move || {
+        if rem.is_empty() {
+            return None;
+        }
+        let (line, rest) = match rem.find(['\n', '\r']) {
+            Some(idx) => {
+                let (line, tail) = rem.split_at(idx);
+                let rest = tail
+                    .strip_prefix("\r\n")
+                    .or_else(|| tail.strip_prefix(['\r', '\n']))
+                    .unwrap_or_default();
+                (line, rest)
+            }
+            None => (rem, ""),
+        };
+        rem = rest;
+        Some(line)
+    })
+    .enumerate()
+    .map(|(idx, line)| (idx + 1, line))
+}
+
+fn is_git_conflict_marker_line(line: &str) -> bool {
+    if let Some(rest) = line
+        .strip_prefix(concat!("<<<", "<<<<"))
+        .or_else(|| line.strip_prefix(concat!("|||", "||||")))
+        .or_else(|| line.strip_prefix(concat!(">>>", ">>>>")))
+    {
+        return rest.is_empty() || rest.starts_with(' ');
+    }
+    false
+}
+
+fn format_conflict_marker_error(path: &Path, line_no: usize) -> String {
+    let display_path = path.to_string_lossy().replace('\\', "/");
+    format!("git-conflict-marker: {display_path}:{line_no}")
+}
+
+/// Reject unresolved Git merge-conflict opening, diff3 base, and closing markers (`<<<<<<<`,
+/// `|||||||`, `>>>>>>>` at column zero followed by end-of-line or a space) in tracked UTF-8
+/// repository text files across LF, CRLF (counted as one line break), and lone-CR line endings,
+/// permitting bare `=======` underlines used by Markdown setext H1 headings and RST sections.
+/// Allows the explicit line-1 fixture opt-out strictly under repository-root
+/// `xtask/tests/fixtures/**`.
+pub(super) fn validate_no_git_conflict_markers(path: &Path, content: &str) -> Result<(), String> {
+    let mut lines = split_text_lines(content);
+    let Some((first_line_no, first_line)) = lines.next() else {
+        return Ok(());
+    };
+    let first_no_bom = first_line.strip_prefix('\u{feff}').unwrap_or(first_line);
+    if is_conflict_marker_fixture_path(path) {
+        let first_trimmed = first_no_bom.trim();
+        if first_trimmed == CONFLICT_MARKER_FIXTURE_OPTOUT_HASH
+            || first_trimmed == CONFLICT_MARKER_FIXTURE_OPTOUT_SLASH
+        {
+            return Ok(());
+        }
+    }
+    if is_git_conflict_marker_line(first_no_bom) {
+        return Err(format_conflict_marker_error(path, first_line_no));
+    }
+    for (line_no, line) in lines {
+        if is_git_conflict_marker_line(line) {
+            return Err(format_conflict_marker_error(path, line_no));
+        }
+    }
+    Ok(())
+}
+
 /// Validate raw file bytes against the full repository file policy: text neutrality,
-/// bidi controls, binary file rejection, strict UTF-8, and control-character rejection.
+/// bidi controls, binary file rejection, strict UTF-8, control-character rejection, and
+/// optional Git merge-conflict marker rejection for tracked working-tree files.
 fn validate_file_bytes_content_cached(
     path: &Path,
     bytes: &[u8],
     policy: &TextHygienePolicy,
     scan_cache: &mut TreeScanCache,
+    check_conflict_markers: bool,
 ) -> Result<(), String> {
     if let Ok(content) = std::str::from_utf8(bytes) {
         validate_text_neutrality_with_policy_cached(content, policy, scan_cache)?;
@@ -1676,6 +1814,9 @@ fn validate_file_bytes_content_cached(
             .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n' | '\r'))
         {
             return Err("control-char-repository-file".to_owned());
+        }
+        if check_conflict_markers {
+            validate_no_git_conflict_markers(path, content)?;
         }
         return Ok(());
     }
@@ -1699,6 +1840,7 @@ pub(super) fn scan_file_bytes_with_budget(
     let mut scan_cache = TreeScanCache::default();
     scan_file_bytes_with_budget_cached(
         path,
+        path,
         policy,
         total_bytes,
         max_file_bytes,
@@ -1709,6 +1851,7 @@ pub(super) fn scan_file_bytes_with_budget(
 
 fn scan_file_bytes_with_budget_cached(
     path: &Path,
+    repo_rel_path: &Path,
     policy: &TextHygienePolicy,
     total_bytes: &mut usize,
     max_file_bytes: usize,
@@ -1720,7 +1863,7 @@ fn scan_file_bytes_with_budget_cached(
     if *total_bytes > max_aggregate_bytes {
         return Err("oversized-hygiene-input".to_owned());
     }
-    validate_file_bytes_content_cached(path, &bytes, policy, scan_cache)
+    validate_file_bytes_content_cached(repo_rel_path, &bytes, policy, scan_cache, true)
 }
 
 #[cfg(test)]
@@ -1742,6 +1885,7 @@ pub(super) fn scan_git_ls_files_output(
     raw_nul_paths: &[u8],
     policy: &TextHygienePolicy,
 ) -> Result<(), String> {
+    let canonical_root = fs::canonicalize(dir).map_err(|e| format!("io-error: {e}"))?;
     let mut total_bytes = 0usize;
     let mut scan_cache = TreeScanCache::default();
     for raw_rel in raw_nul_paths.split(|&b| b == 0) {
@@ -1750,7 +1894,18 @@ pub(super) fn scan_git_ls_files_output(
         }
         let rel = std::str::from_utf8(raw_rel).map_err(|_| "non-utf8-tracked-path".to_owned())?;
         validate_text_neutrality_with_policy_cached(rel, policy, &mut scan_cache)?;
-        let full = dir.join(rel);
+        let rel_path = Path::new(rel);
+        if rel_path.components().any(|comp| {
+            matches!(
+                comp,
+                std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+                    | std::path::Component::ParentDir
+            )
+        }) {
+            return Err("path-outside-repository-root".to_owned());
+        }
+        let full = dir.join(rel_path);
         let meta = match fs::symlink_metadata(&full) {
             Ok(m) => m,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -1766,8 +1921,10 @@ pub(super) fn scan_git_ls_files_output(
                 &mut scan_cache,
             )?;
         } else if meta.file_type().is_file() {
+            let repo_rel = canonical_repo_relative_path(&canonical_root, &full)?;
             scan_file_bytes_with_budget_cached(
                 &full,
+                &repo_rel,
                 policy,
                 &mut total_bytes,
                 MAX_HYGIENE_FILE_BYTES,
@@ -1815,9 +1972,17 @@ pub(super) fn scan_tree_for_internal_endpoints_with_git(
         }
         return scan_git_ls_files_output(dir, &out.stdout, policy);
     }
+    let canonical_root = fs::canonicalize(dir).map_err(|e| format!("io-error: {e}"))?;
     let mut total_bytes = 0usize;
     let mut scan_cache = TreeScanCache::default();
-    scan_dir_no_symlinks_with_budget_cached(dir, policy, true, &mut total_bytes, &mut scan_cache)
+    scan_dir_no_symlinks_with_budget_cached(
+        &canonical_root,
+        dir,
+        policy,
+        true,
+        &mut total_bytes,
+        &mut scan_cache,
+    )
 }
 
 #[cfg(test)]
@@ -1826,12 +1991,21 @@ pub(super) fn scan_dir_no_symlinks(
     policy: &TextHygienePolicy,
     is_root: bool,
 ) -> Result<(), String> {
+    let canonical_root = fs::canonicalize(dir).map_err(|e| format!("io-error: {e}"))?;
     let mut total_bytes = 0usize;
     let mut scan_cache = TreeScanCache::default();
-    scan_dir_no_symlinks_with_budget_cached(dir, policy, is_root, &mut total_bytes, &mut scan_cache)
+    scan_dir_no_symlinks_with_budget_cached(
+        &canonical_root,
+        dir,
+        policy,
+        is_root,
+        &mut total_bytes,
+        &mut scan_cache,
+    )
 }
 
 fn scan_dir_no_symlinks_with_budget_cached(
+    canonical_root: &Path,
     dir: &Path,
     policy: &TextHygienePolicy,
     is_root: bool,
@@ -1861,10 +2035,19 @@ fn scan_dir_no_symlinks_with_budget_cached(
             continue;
         }
         if file_type.is_dir() {
-            scan_dir_no_symlinks_with_budget_cached(&path, policy, false, total_bytes, scan_cache)?;
+            scan_dir_no_symlinks_with_budget_cached(
+                canonical_root,
+                &path,
+                policy,
+                false,
+                total_bytes,
+                scan_cache,
+            )?;
         } else if file_type.is_file() {
+            let repo_rel = canonical_repo_relative_path(canonical_root, &path)?;
             scan_file_bytes_with_budget_cached(
                 &path,
+                &repo_rel,
                 policy,
                 total_bytes,
                 MAX_HYGIENE_FILE_BYTES,

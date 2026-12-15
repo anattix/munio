@@ -15,6 +15,23 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   and subject uniqueness indexes and return `Ok(true)` only when the exact triple was consumed.
 
 ### Fixed
+- Separated `xtask/src/hygiene/git.rs` added patch-line hygiene budgets into distinct per-file
+  (`MAX_HYGIENE_FILE_BYTES`, 4 MiB) and cumulative (`MAX_HYGIENE_PATCH_ADDED_BYTES`, 32 MiB,
+  beneath the 64 MiB `MAX_HYGIENE_AGGREGATE_BYTES` output cap) limits so multi-file pull requests
+  do not trigger false `oversized-hygiene-input` failures while preserving bounded memory.
+- Added current-tree Git merge-conflict marker rejection in `xtask/src/hygiene/git.rs` returning
+  `git-conflict-marker: <repo-relative-path>:<1-based-line>` for column-zero `<<<<<<<`, `|||||||`,
+  and `>>>>>>>` lines followed by end-of-line or a space across LF, CRLF (counted as a single line
+  break), lone CR, and optional line-1 UTF-8 BOM, while allowing bare `=======` Markdown setext H1
+  and RST section underlines. Explicit line-1 fixture opt-out comments
+  (`# munio-hygiene: allow-conflict-markers-fixture` or
+  `// munio-hygiene: allow-conflict-markers-fixture`, permitting optional line-1 BOM and
+  surrounding whitespace) are restricted strictly to repository-root `xtask/tests/fixtures/**`.
+  Historical commit blobs scanned via `git cat-file --batch` retain neutrality, binary, UTF-8, and
+  control-character checks while skipping conflict-marker rejection to allow fix-forward cleanup.
+- Added repository-root containment checks (`path-outside-repository-root`) in
+  `xtask/src/hygiene/git.rs` rejecting root, prefix, or parent-directory traversal components in
+  enumerated paths and regular files whose canonical paths escape the repository root.
 - Raised `DEFAULT_MUTANTS_TIMEOUT_SECONDS` in `xtask/src/mutants.rs` from `120` to `300` seconds
   and `DEFAULT_FULL_MUTANT_SHARDS` in `xtask/src/cli.rs` from `24` to `48` so cold unmutated
   full-workspace mutation baselines and full-workspace mutation shards across expanding workspace
