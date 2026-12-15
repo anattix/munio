@@ -244,6 +244,44 @@ pub struct LedgerFreshnessConstraint {
     pub expected_digest: Option<Sha256Digest>,
 }
 
+/// Authenticated active-ownership metadata extracted from a verified [`OwnershipLedgerSnapshot`].
+///
+/// Can only be obtained from [`VerifiedOwnershipLedger`], preventing callers from forging prior
+/// policy revision or owner attribution outside a verified ledger snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedOwnershipRecord {
+    owner: String,
+    policy_id: String,
+    policy_revision: u64,
+    expected_digest: Sha256Digest,
+}
+
+impl VerifiedOwnershipRecord {
+    /// Authenticated owning root/policy owner identifier.
+    #[must_use]
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    /// Authenticated policy identifier that last wrote this object.
+    #[must_use]
+    pub fn policy_id(&self) -> &str {
+        &self.policy_id
+    }
+
+    /// Authenticated policy revision number that last wrote this object.
+    #[must_use]
+    pub const fn policy_revision(&self) -> u64 {
+        self.policy_revision
+    }
+
+    /// Expected content digest of the last verified Munio write.
+    #[must_use]
+    pub const fn expected_digest(&self) -> Sha256Digest {
+        self.expected_digest
+    }
+}
+
 /// Cryptographically verified, freshness-checked ownership ledger proof.
 ///
 /// Can only be constructed via [`VerifiedOwnershipLedger::verify`], authenticating an
@@ -258,7 +296,7 @@ pub struct VerifiedOwnershipLedger {
     epoch: u64,
     signer: String,
     ledger_digest: Sha256Digest,
-    active_owners: BTreeMap<String, String>,
+    active_records: BTreeMap<String, VerifiedOwnershipRecord>,
 }
 
 impl VerifiedOwnershipLedger {
@@ -307,10 +345,18 @@ impl VerifiedOwnershipLedger {
         }
         verifier.verify_ledger(snapshot, &ledger_digest)?;
 
-        let mut active_owners = BTreeMap::new();
+        let mut active_records = BTreeMap::new();
         for (k, rec) in &snapshot.records {
             if !rec.deleted_tombstone {
-                active_owners.insert(k.clone(), rec.owner.clone());
+                active_records.insert(
+                    k.clone(),
+                    VerifiedOwnershipRecord {
+                        owner: rec.owner.clone(),
+                        policy_id: rec.policy_id.clone(),
+                        policy_revision: rec.policy_revision,
+                        expected_digest: rec.expected_digest,
+                    },
+                );
             }
         }
 
@@ -321,7 +367,7 @@ impl VerifiedOwnershipLedger {
             epoch: snapshot.epoch,
             signer: snapshot.signer.clone(),
             ledger_digest,
-            active_owners,
+            active_records,
         })
     }
 
@@ -361,19 +407,33 @@ impl VerifiedOwnershipLedger {
         self.ledger_digest
     }
 
+    /// Return the authenticated active (non-tombstoned) ownership record for `object_id`, if any.
+    #[must_use]
+    pub fn active_record(&self, object_id: &str) -> Option<&VerifiedOwnershipRecord> {
+        self.active_records.get(object_id)
+    }
+
+    /// Return all active (non-tombstoned) ownership records indexed by canonical object identifier.
+    #[must_use]
+    pub const fn active_records(&self) -> &BTreeMap<String, VerifiedOwnershipRecord> {
+        &self.active_records
+    }
+
     /// Return the active (non-tombstoned) owner for `object_id`, if any.
     #[must_use]
     pub fn active_owner(&self, object_id: &str) -> Option<&str> {
-        self.active_owners.get(object_id).map(String::as_str)
+        self.active_records
+            .get(object_id)
+            .map(|rec| rec.owner.as_str())
     }
 
     /// Return `true` if `object_id` has an active (non-tombstoned) ownership record matching
     /// `owner` in this verified ledger snapshot.
     #[must_use]
     pub fn has_active_ownership(&self, object_id: &str, owner: &str) -> bool {
-        self.active_owners
+        self.active_records
             .get(object_id)
-            .is_some_and(|recorded| recorded == owner)
+            .is_some_and(|recorded| recorded.owner == owner)
     }
 }
 
@@ -478,25 +538,63 @@ pub enum PruneAction {
 }
 
 /// Deterministic three-way prune plan.
+///
+/// Sealed so external callers can only construct a `PrunePlan` via [`plan_three_way_prune`] and
+/// cannot mutate planned actions, owner binding, or ledger generation after planning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrunePlan {
-    /// Owning tenant identifier.
-    pub tenant_id: TenantId,
-    /// Target leaf scope identifier planned.
-    pub target_scope_id: String,
-    /// Scope family planned.
-    pub scope_family: String,
-    /// Declaring owner identifier.
-    pub owner: String,
-    /// Verified ledger epoch.
-    pub ledger_epoch: u64,
-    /// Verified ledger payload digest.
-    pub ledger_digest: Sha256Digest,
-    /// Deterministic actions ordered by object identifier.
-    pub actions: Vec<PruneAction>,
+    tenant_id: TenantId,
+    target_scope_id: String,
+    scope_family: String,
+    owner: String,
+    ledger_epoch: u64,
+    ledger_digest: Sha256Digest,
+    actions: Vec<PruneAction>,
 }
 
 impl PrunePlan {
+    /// Owning tenant identifier.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Target leaf scope identifier planned.
+    #[must_use]
+    pub fn target_scope_id(&self) -> &str {
+        &self.target_scope_id
+    }
+
+    /// Scope family planned.
+    #[must_use]
+    pub fn scope_family(&self) -> &str {
+        &self.scope_family
+    }
+
+    /// Declaring owner identifier.
+    #[must_use]
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    /// Verified ledger epoch.
+    #[must_use]
+    pub const fn ledger_epoch(&self) -> u64 {
+        self.ledger_epoch
+    }
+
+    /// Verified ledger payload digest.
+    #[must_use]
+    pub const fn ledger_digest(&self) -> Sha256Digest {
+        self.ledger_digest
+    }
+
+    /// Deterministic actions ordered by object identifier.
+    #[must_use]
+    pub fn actions(&self) -> &[PruneAction] {
+        &self.actions
+    }
+
     /// Return the count of [`PruneAction::CandidateDelete`] entries.
     #[must_use]
     pub fn candidate_delete_count(&self) -> usize {
@@ -504,6 +602,34 @@ impl PrunePlan {
             .iter()
             .filter(|a| matches!(a, PruneAction::CandidateDelete { .. }))
             .count()
+    }
+
+    /// Plan-bound compare-and-swap pre-flight validation before deleting `candidate`.
+    ///
+    /// Verifies that `candidate` belongs to this sealed [`PrunePlan`] and then delegates to
+    /// [`validate_prune_apply_cas`] using the plan's authenticated owner.
+    ///
+    /// # Atomicity requirement
+    ///
+    /// Because an independent observation check cannot eliminate OS-level TOCTOU races on its own,
+    /// host executors **must** pair this check with an atomic host-side compare-and-delete
+    /// primitive (such as open-handle / inode / registry-generation conditional deletion).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::PruneApplyConflict`] if `candidate` is not present in this plan or
+    /// fails CAS validation against `current`.
+    pub fn validate_apply_cas(
+        &self,
+        candidate: &PruneAction,
+        current: Option<&ObservedObject>,
+    ) -> Result<(), PolicyError> {
+        if !self.actions.contains(candidate) {
+            return Err(PolicyError::PruneApplyConflict(
+                "candidate delete action is not present in this prune plan".to_owned(),
+            ));
+        }
+        validate_prune_apply_cas(candidate, &self.owner, current)
     }
 }
 
@@ -745,6 +871,15 @@ pub fn plan_three_way_prune(
 }
 
 /// Compare-and-swap precondition check performed immediately before executing a planned deletion.
+///
+/// Prefer [`PrunePlan::validate_apply_cas`] when a sealed [`PrunePlan`] is in scope so membership
+/// and owner binding are verified simultaneously.
+///
+/// # Atomicity requirement
+///
+/// This pure domain validator is a pre-flight check only; host executors **must** pair it with an
+/// atomic host-side compare-and-delete operation (binding observed handle/inode/generation) to
+/// close the check-to-delete TOCTOU window.
 ///
 /// # Errors
 ///
@@ -1149,6 +1284,12 @@ impl VerifiedDeletionReceipt {
 /// tombstoned, `ledger.epoch` advances once, and `ledger.signature_bytes` is cleared so the new
 /// generation must be re-signed before reuse (preventing receipt replay).
 ///
+/// Returns the updated [`LedgerFreshnessConstraint`] (`min_epoch = next_epoch`,
+/// `expected_digest = Some(next_digest)`) computed from the mutated ledger snapshot. Callers
+/// **must** durably persist this freshness constraint into the authenticated monotonic freshness
+/// store and re-sign the mutated ledger before allowing any subsequent prune planning, ensuring
+/// pre-tombstone ledger snapshots can never be replayed.
+///
 /// # Errors
 ///
 /// Returns [`PolicyError::PrunePreconditionUncertain`] if `ledger` lacks a signature or fails
@@ -1161,7 +1302,7 @@ pub fn record_verified_deletions(
     ledger: &mut OwnershipLedgerSnapshot,
     deletions: &[(&PruneAction, &VerifiedDeletionReceipt)],
     verifier: &dyn OwnershipLedgerVerifier,
-) -> Result<(), PolicyError> {
+) -> Result<LedgerFreshnessConstraint, PolicyError> {
     if deletions.is_empty() {
         return Err(PolicyError::PruneApplyConflict(
             "tombstone recording requires at least one verified deletion receipt".to_owned(),
@@ -1274,15 +1415,21 @@ pub fn record_verified_deletions(
     // Advance epoch once and clear the stale signature so the mutated ledger must be re-signed.
     ledger.epoch = next_epoch;
     ledger.signature_bytes.clear();
-    Ok(())
+    let next_digest = ledger.canonical_payload_digest()?;
+    Ok(LedgerFreshnessConstraint {
+        min_epoch: next_epoch,
+        expected_digest: Some(next_digest),
+    })
 }
 
 /// Mark a single ownership ledger entry as tombstoned ONLY after authenticating `ledger` and
 /// verifying a plan- and ledger-generation-bound [`VerifiedDeletionReceipt`] against `candidate`.
 ///
-/// Convenience wrapper around [`record_verified_deletions`] for single-object prune plans. For
-/// plans with multiple [`PruneAction::CandidateDelete`] entries, call [`record_verified_deletions`]
-/// so all completed deletions commit atomically against the single ledger generation.
+/// Convenience wrapper around [`record_verified_deletions`] for single-object prune plans,
+/// returning the updated [`LedgerFreshnessConstraint`] that callers must durably persist before
+/// subsequent planning. For plans with multiple [`PruneAction::CandidateDelete`] entries, call
+/// [`record_verified_deletions`] so all completed deletions commit atomically against the single
+/// ledger generation.
 ///
 /// # Errors
 ///
@@ -1292,7 +1439,7 @@ pub fn record_verified_deletion(
     candidate: &PruneAction,
     receipt: &VerifiedDeletionReceipt,
     verifier: &dyn OwnershipLedgerVerifier,
-) -> Result<(), PolicyError> {
+) -> Result<LedgerFreshnessConstraint, PolicyError> {
     record_verified_deletions(ledger, &[(candidate, receipt)], verifier)
 }
 
@@ -1686,14 +1833,32 @@ mod tests {
                 return;
             }
         };
-        assert_eq!(plan.target_scope_id, "dev-01");
+        assert_eq!(plan.tenant_id(), &tid);
+        assert_eq!(plan.target_scope_id(), "dev-01");
+        assert_eq!(plan.scope_family(), "linux.sysctl.dropin");
+        assert_eq!(plan.owner(), "root-sec");
+        assert_eq!(plan.ledger_epoch(), 3);
+        assert_eq!(plan.actions().len(), plan.actions.len());
+        assert_eq!(
+            plan.validate_apply_cas(&delete_action, observed.objects.get("obj-prune-safe")),
+            Ok(())
+        );
+        let foreign_candidate = PruneAction::CandidateDelete {
+            object_id: "obj-not-in-plan".to_owned(),
+            expected_observed_digest: digest_of(b"old"),
+            expected_observed_revision: 11,
+        };
+        assert!(matches!(
+            plan.validate_apply_cas(&foreign_candidate, observed.objects.get("obj-prune-safe")),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
         assert_eq!(good_receipt.tenant_id(), &tid);
         assert_eq!(good_receipt.target_scope_id(), "dev-01");
         assert_eq!(good_receipt.scope_family(), "linux.sysctl.dropin");
         assert_eq!(good_receipt.object_id(), "obj-prune-safe");
         assert_eq!(good_receipt.owner(), "root-sec");
         assert_eq!(good_receipt.ledger_epoch(), 3);
-        assert_eq!(good_receipt.ledger_digest(), plan.ledger_digest);
+        assert_eq!(good_receipt.ledger_digest(), plan.ledger_digest());
         assert_eq!(good_receipt.deleted_digest(), digest_of(b"old"));
         assert_eq!(good_receipt.deleted_revision(), 11);
         assert_eq!(good_receipt.signer(), "executor-node-01");
@@ -1702,11 +1867,23 @@ mod tests {
             confirmation.canonical_payload_digest()
         );
 
-        assert_eq!(
-            record_verified_deletion(&mut ledger, &delete_action, &good_receipt, &verifier),
-            Ok(())
-        );
+        let next_freshness =
+            match record_verified_deletion(&mut ledger, &delete_action, &good_receipt, &verifier) {
+                Ok(f) => f,
+                Err(err) => {
+                    assert!(
+                        err.to_string().is_empty(),
+                        "tombstone recording must succeed"
+                    );
+                    return;
+                }
+            };
         assert_eq!(ledger.epoch, 4);
+        assert_eq!(next_freshness.min_epoch, 4);
+        assert_eq!(
+            next_freshness.expected_digest,
+            ledger.canonical_payload_digest().ok()
+        );
         assert!(ledger.signature_bytes.is_empty());
         // Replaying the same receipt fails closed on the unsigned mutated ledger AND after re-signing.
         assert!(matches!(
@@ -3108,20 +3285,27 @@ mod tests {
         ));
         assert_eq!(guard_ledger, initial_ledger);
 
-        // Both receipt orders ([A, B] and [B, A]) produce identical tombstoned ledger state.
+        // Both receipt orders ([A, B] and [B, A]) produce identical tombstoned ledger state
+        // and identical returned next-generation freshness constraints.
         let mut ledger_ab = initial_ledger.clone();
-        record_verified_deletions(
+        let next_fresh_ab = record_verified_deletions(
             &mut ledger_ab,
             &[(&cand_a, &rcpt_a), (&cand_b, &rcpt_b)],
             &ok_ledger_verifier,
         )?;
         let mut ledger_ba = initial_ledger;
-        record_verified_deletions(
+        let next_fresh_ba = record_verified_deletions(
             &mut ledger_ba,
             &[(&cand_b, &rcpt_b), (&cand_a, &rcpt_a)],
             &ok_ledger_verifier,
         )?;
         assert_eq!(ledger_ab, ledger_ba);
+        assert_eq!(next_fresh_ab, next_fresh_ba);
+        assert_eq!(next_fresh_ab.min_epoch, 6);
+        assert_eq!(
+            next_fresh_ab.expected_digest,
+            Some(ledger_ab.canonical_payload_digest()?)
+        );
         assert_eq!(ledger_ab.epoch, 6);
         assert!(ledger_ab.signature_bytes.is_empty());
         assert!(
@@ -3182,6 +3366,9 @@ mod tests {
         let reject_verifier = DigestMatchVerifier { accept: false };
 
         let mut ledger = base_ledger();
+        if let Some(rec) = ledger.records.get_mut("obj-converged") {
+            rec.policy_revision = 7;
+        }
         if let Some(rec) = ledger.records.get_mut("obj-drifted") {
             rec.deleted_tombstone = true;
         }
@@ -3194,6 +3381,16 @@ mod tests {
         assert_eq!(verified.signer(), "signer-ledger-01");
         assert_eq!(verified.ledger_digest(), ledger.canonical_payload_digest()?);
         assert_eq!(verified.active_owner("obj-converged"), Some("root-sec"));
+        let active_rec = verified.active_record("obj-converged");
+        assert!(active_rec.is_some());
+        if let Some(rec) = active_rec {
+            assert_eq!(rec.owner(), "root-sec");
+            assert_eq!(rec.policy_id(), "pol-base");
+            assert_eq!(rec.policy_revision(), 7);
+            assert_eq!(rec.expected_digest(), digest_of(b"v1"));
+        }
+        assert!(verified.active_records().contains_key("obj-converged"));
+        assert!(!verified.active_records().contains_key("obj-drifted"));
         assert!(verified.has_active_ownership("obj-converged", "root-sec"));
         assert!(!verified.has_active_ownership("obj-converged", "root-other"));
         // Tombstoned and absent records never report active ownership.

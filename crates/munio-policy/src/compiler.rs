@@ -122,6 +122,17 @@ pub fn classify_setting_drift(
     }
 }
 
+/// Approved policy revision bound into an [`AutoCorrectAuthorization`] grant.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ApprovedPolicyRevision {
+    /// Canonical policy identifier.
+    pub policy_id: String,
+    /// Monotonic policy revision number (`>= 1`).
+    pub revision: u64,
+    /// Domain-separated SHA-256 digest of the canonical [`PolicyRevision`] payload.
+    pub content_digest: Sha256Digest,
+}
+
 /// Explicit pre-existing authorization required to compile mutations under
 /// [`PolicyLifecycleMode::AutoCorrect`].
 ///
@@ -141,6 +152,12 @@ pub struct AutoCorrectAuthorization {
     pub max_mode: PolicyLifecycleMode,
     /// Exclusive Unix timestamp (seconds) after which this authorization is expired.
     pub expires_at_unix: u64,
+    /// Exact policy revisions `(policy_id, revision, content_digest)` authorized for `AutoCorrect`
+    /// mutation under this grant.
+    ///
+    /// Winning revisions not covered by this set are clamped to
+    /// [`PolicyLifecycleMode::AuditStage`] (`ActionKind::Observe`).
+    pub approved_revisions: BTreeSet<ApprovedPolicyRevision>,
     /// Detached signature bytes over [`Self::canonical_payload_digest`].
     pub signature_bytes: Vec<u8>,
 }
@@ -151,8 +168,8 @@ impl AutoCorrectAuthorization {
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError`] if identifiers are non-canonical, `expires_at_unix == 0`, or
-    /// canonical serialization fails.
+    /// Returns [`PolicyError`] if identifiers are non-canonical, `expires_at_unix == 0`,
+    /// `approved_revisions` is empty/invalid/over-bound, or canonical serialization fails.
     pub fn canonical_payload_digest(&self) -> Result<Sha256Digest, PolicyError> {
         if self.tenant_id.is_nil() {
             return Err(PolicyError::InvalidIdentifier {
@@ -176,6 +193,47 @@ impl AutoCorrectAuthorization {
             return Err(PolicyError::InvalidDocument(
                 "auto_correct_authorization.expires_at_unix must be >= 1".to_owned(),
             ));
+        }
+        if self.approved_revisions.is_empty() {
+            return Err(PolicyError::InvalidDocument(
+                "auto_correct_authorization.approved_revisions must not be empty".to_owned(),
+            ));
+        }
+        if self.approved_revisions.len() > crate::scope::MAX_POLICY_ASSIGNMENTS {
+            return Err(PolicyError::BoundExceeded {
+                collection: "auto_correct_authorization.approved_revisions",
+                max: crate::scope::MAX_POLICY_ASSIGNMENTS,
+                found: self.approved_revisions.len(),
+            });
+        }
+        let mut revs_json = Vec::with_capacity(self.approved_revisions.len());
+        for rev in &self.approved_revisions {
+            if !is_canonical_identifier(&rev.policy_id) {
+                return Err(PolicyError::InvalidIdentifier {
+                    field: "auto_correct_authorization.approved_revisions.policy_id",
+                    value: rev.policy_id.clone(),
+                });
+            }
+            if rev.revision == 0 {
+                return Err(PolicyError::InvalidDocument(format!(
+                    "auto_correct_authorization.approved_revisions `{}` revision must be >= 1",
+                    rev.policy_id
+                )));
+            }
+            let mut r_obj = BTreeMap::new();
+            r_obj.insert(
+                "policy_id".to_owned(),
+                JsonValue::String(rev.policy_id.clone()),
+            );
+            r_obj.insert(
+                "revision".to_owned(),
+                JsonValue::String(rev.revision.to_string()),
+            );
+            r_obj.insert(
+                "content_digest".to_owned(),
+                JsonValue::String(rev.content_digest.to_hex()),
+            );
+            revs_json.push(JsonValue::Object(r_obj));
         }
         let mut obj = BTreeMap::new();
         obj.insert(
@@ -202,6 +260,7 @@ impl AutoCorrectAuthorization {
             "expires_at_unix".to_owned(),
             JsonValue::String(self.expires_at_unix.to_string()),
         );
+        obj.insert("approved_revisions".to_owned(), JsonValue::Array(revs_json));
         let canonical = JsonValue::Object(obj)
             .to_canonical_string()
             .map_err(PolicyError::Mcj1)?;
@@ -241,6 +300,7 @@ pub struct VerifiedAutoCorrectAuthorization {
     scope_id: String,
     max_mode: PolicyLifecycleMode,
     expires_at_unix: u64,
+    approved_revisions: BTreeSet<ApprovedPolicyRevision>,
     authorization_digest: Sha256Digest,
 }
 
@@ -272,6 +332,7 @@ impl VerifiedAutoCorrectAuthorization {
             scope_id: authorization.scope_id.clone(),
             max_mode: authorization.max_mode,
             expires_at_unix: authorization.expires_at_unix,
+            approved_revisions: authorization.approved_revisions.clone(),
             authorization_digest,
         })
     }
@@ -310,6 +371,27 @@ impl VerifiedAutoCorrectAuthorization {
     #[must_use]
     pub const fn expires_at_unix(&self) -> u64 {
         self.expires_at_unix
+    }
+
+    /// Exact policy revisions authorized by this grant.
+    #[must_use]
+    pub const fn approved_revisions(&self) -> &BTreeSet<ApprovedPolicyRevision> {
+        &self.approved_revisions
+    }
+
+    /// Return `true` iff this verified grant explicitly authorizes `(policy_id, revision, content_digest)`.
+    #[must_use]
+    pub fn covers_revision(
+        &self,
+        policy_id: &str,
+        revision: u64,
+        content_digest: &Sha256Digest,
+    ) -> bool {
+        self.approved_revisions.iter().any(|approved| {
+            approved.policy_id == policy_id
+                && approved.revision == revision
+                && &approved.content_digest == content_digest
+        })
     }
 
     /// Domain-separated SHA-256 digest of the canonical authorization payload.
@@ -813,6 +895,9 @@ pub const fn evaluate_user_entitlement_against_device(
 struct CollectedContribution<'a> {
     precedence: PrecedenceKey<String>,
     enforced: bool,
+    policy_id: &'a str,
+    policy_revision: u64,
+    content_digest: Sha256Digest,
     lifecycle_mode: PolicyLifecycleMode,
     setting: &'a PolicySetting,
     schema_pin: &'a ResourceSchemaPin,
@@ -920,6 +1005,16 @@ pub fn compile_policy_plan(
         req.pinned_schema_attributes,
         req.target_facts,
     )?;
+    if !scope_resolution
+        .ancestor_path
+        .last()
+        .is_some_and(|node| node.kind.is_target_leaf())
+    {
+        return Err(PolicyError::InvalidScopeTree(format!(
+            "target scope `{}` must be a device or user leaf node",
+            req.target_scope_id
+        )));
+    }
 
     // Enforce cryptographically verified, non-expired AutoCorrect authorization before emitting
     // any mutating actions.
@@ -1019,6 +1114,7 @@ pub fn compile_policy_plan(
             )));
         }
         revision.validate()?;
+        let revision_digest = revision.content_digest()?;
 
         for (setting_key, setting) in &revision.settings {
             let pin = revision
@@ -1031,6 +1127,9 @@ pub fn compile_policy_plan(
                 .push(CollectedContribution {
                     precedence: matched.precedence.clone(),
                     enforced: matched.enforced,
+                    policy_id: &matched.policy_id,
+                    policy_revision: matched.policy_revision,
+                    content_digest: revision_digest,
                     lifecycle_mode: revision.lifecycle_mode,
                     setting,
                     schema_pin: pin,
@@ -1046,6 +1145,7 @@ pub fn compile_policy_plan(
             &contribs,
             scope_resolution.block_inheritance_depth,
             req.requested_mode,
+            verified_auth,
             req.partial_orders,
         )? {
             SettingGroupOutcome::Active(compiled) => {
@@ -1065,6 +1165,31 @@ pub fn compile_policy_plan(
                 return Err(PolicyError::InvalidPredicate(format!(
                     "unknown target predicate creates uncertain targeting for auto-correct setting `{setting_key}`"
                 )));
+            }
+        }
+    }
+
+    // Enforce cross-compilation mechanism/resource/single-owner continuity against all active
+    // records in the authenticated ownership ledger (even if omitted from prior_managed_settings).
+    let mut validated_prior_revs: BTreeMap<(&str, u64), (&PolicyRevision, Sha256Digest)> =
+        BTreeMap::new();
+    if let Some(ledger) = req.verified_ownership_ledger {
+        for (setting_key, rec) in ledger.active_records() {
+            if let Some(current) = effective_settings.get(setting_key) {
+                let (_prior_rev, _prior_digest, prior_setting, prior_pin) =
+                    authenticate_prior_ledger_record(
+                        req,
+                        setting_key,
+                        rec,
+                        &mut validated_prior_revs,
+                    )?;
+                check_cross_compilation_transition(
+                    setting_key,
+                    current,
+                    Some(prior_setting.mechanism),
+                    &prior_pin.resource_id,
+                    prior_setting.owner.as_str(),
+                )?;
             }
         }
     }
@@ -1103,9 +1228,173 @@ pub fn compile_policy_plan(
                 prior.setting_key
             )));
         }
-        if effective_settings.contains_key(&prior.setting_key) {
+
+        let active_owned = req.verified_ownership_ledger.and_then(|ledger| {
+            ledger
+                .active_record(&prior.setting_key)
+                .filter(|rec| rec.owner() == prior.owner)
+                .map(|rec| (ledger, rec))
+        });
+
+        if let Some(current) = effective_settings.get(&prior.setting_key) {
+            if let Some((_ledger, rec)) = active_owned {
+                let (prior_rev, _prior_digest, prior_setting, prior_pin) =
+                    authenticate_prior_ledger_record(
+                        req,
+                        &prior.setting_key,
+                        rec,
+                        &mut validated_prior_revs,
+                    )?;
+                verify_prior_matches_authenticated(prior, prior_rev, prior_setting, prior_pin)?;
+            } else {
+                check_cross_compilation_transition(
+                    &prior.setting_key,
+                    current,
+                    None,
+                    &prior.schema_pin.resource_id,
+                    &prior.owner,
+                )?;
+            }
             continue;
         }
+
+        if let Some((ledger, rec)) = active_owned {
+            let (prior_rev, prior_rev_digest, prior_setting, prior_pin) =
+                authenticate_prior_ledger_record(
+                    req,
+                    &prior.setting_key,
+                    rec,
+                    &mut validated_prior_revs,
+                )?;
+            verify_prior_matches_authenticated(prior, prior_rev, prior_setting, prior_pin)?;
+            match prior_setting.unassign_behavior {
+                UnassignBehavior::Persist => {
+                    unassign_diagnostics.push(UnassignDiagnostic::RetainedResidue {
+                        setting_key: prior.setting_key.clone(),
+                        resource_id: prior_pin.resource_id.clone(),
+                        owner: rec.owner().to_owned(),
+                    });
+                }
+                UnassignBehavior::RemoveOnUnassign => {
+                    if uncertain_setting_keys.contains(&prior.setting_key) {
+                        unassign_diagnostics.push(UnassignDiagnostic::RetainedUncertainTargeting {
+                            setting_key: prior.setting_key.clone(),
+                            resource_id: prior_pin.resource_id.clone(),
+                            owner: rec.owner().to_owned(),
+                        });
+                        continue;
+                    }
+                    unassign_diagnostics.push(UnassignDiagnostic::RevertPlanned {
+                        setting_key: prior.setting_key.clone(),
+                        resource_id: prior_pin.resource_id.clone(),
+                        owner: rec.owner().to_owned(),
+                    });
+                    let mut effective_mode = req
+                        .requested_mode
+                        .most_restrictive(prior_rev.lifecycle_mode);
+                    if effective_mode == PolicyLifecycleMode::AutoCorrect
+                        && !verified_auth.is_some_and(|auth| {
+                            auth.covers_revision(
+                                rec.policy_id(),
+                                rec.policy_revision(),
+                                &prior_rev_digest,
+                            )
+                        })
+                    {
+                        effective_mode = PolicyLifecycleMode::AuditStage;
+                    }
+                    // `PolicyRevision::validate()` guarantees `prior_pin.supports_delete` for
+                    // every `RemoveOnUnassign` setting.
+                    let kind = match effective_mode {
+                        PolicyLifecycleMode::MonitorOnly => ActionKind::Verify,
+                        PolicyLifecycleMode::AuditStage => ActionKind::Observe,
+                        PolicyLifecycleMode::AutoCorrect => ActionKind::Converge,
+                    };
+                    let mut extra = BTreeMap::new();
+                    extra.insert(
+                        "policy_operation".to_owned(),
+                        JsonValue::String("revert-owned".to_owned()),
+                    );
+                    extra.insert(
+                        "effective_lifecycle_mode".to_owned(),
+                        JsonValue::String(effective_mode.as_str().to_owned()),
+                    );
+                    extra.insert(
+                        "mechanism".to_owned(),
+                        JsonValue::String(prior_setting.mechanism.as_str().to_owned()),
+                    );
+                    extra.insert(
+                        "owner".to_owned(),
+                        JsonValue::String(rec.owner().to_owned()),
+                    );
+                    extra.insert(
+                        "resource_id".to_owned(),
+                        JsonValue::String(prior_pin.resource_id.clone()),
+                    );
+                    extra.insert(
+                        "schema_version".to_owned(),
+                        JsonValue::String(prior_pin.schema_version.clone()),
+                    );
+                    extra.insert(
+                        "schema_digest".to_owned(),
+                        JsonValue::String(prior_pin.schema_digest.to_hex()),
+                    );
+                    extra.insert(
+                        "assertion_only".to_owned(),
+                        JsonValue::Bool(prior_pin.assertion_only),
+                    );
+                    extra.insert(
+                        "supports_delete".to_owned(),
+                        JsonValue::Bool(prior_pin.supports_delete),
+                    );
+                    extra.insert(
+                        "prediction_fidelity".to_owned(),
+                        JsonValue::String(prior_pin.prediction_fidelity.as_str().to_owned()),
+                    );
+                    extra.insert(
+                        "prior_policy_id".to_owned(),
+                        JsonValue::String(rec.policy_id().to_owned()),
+                    );
+                    extra.insert(
+                        "prior_policy_revision".to_owned(),
+                        JsonValue::String(rec.policy_revision().to_string()),
+                    );
+                    extra.insert(
+                        "prior_policy_digest".to_owned(),
+                        JsonValue::String(prior_rev_digest.to_hex()),
+                    );
+                    extra.insert(
+                        "expected_object_digest".to_owned(),
+                        JsonValue::String(rec.expected_digest().to_hex()),
+                    );
+                    extra.insert(
+                        "ledger_epoch".to_owned(),
+                        JsonValue::String(ledger.epoch().to_string()),
+                    );
+                    extra.insert(
+                        "ledger_digest".to_owned(),
+                        JsonValue::String(ledger.ledger_digest().to_hex()),
+                    );
+                    extra.insert(
+                        "ownership_scope_family".to_owned(),
+                        JsonValue::String(ledger.scope_family().to_owned()),
+                    );
+                    extra.insert(
+                        "ownership_target_scope_id".to_owned(),
+                        JsonValue::String(ledger.target_scope_id().to_owned()),
+                    );
+                    revert_actions.push(PlanAction {
+                        action_id: format!("revert.{}", prior.setting_key),
+                        target: prior.setting_key.clone(),
+                        kind,
+                        priority: 200,
+                        extra_fields: extra,
+                    });
+                }
+            }
+            continue;
+        }
+
         match prior.unassign_behavior {
             UnassignBehavior::Persist => {
                 unassign_diagnostics.push(UnassignDiagnostic::RetainedResidue {
@@ -1121,94 +1410,12 @@ pub fn compile_policy_plan(
                         resource_id: prior.schema_pin.resource_id.clone(),
                         owner: prior.owner.clone(),
                     });
-                    continue;
-                }
-                let Some(ledger) = req
-                    .verified_ownership_ledger
-                    .filter(|l| l.has_active_ownership(&prior.setting_key, &prior.owner))
-                else {
+                } else {
                     unassign_diagnostics.push(UnassignDiagnostic::SkippedNotOwnedInLedger {
                         setting_key: prior.setting_key.clone(),
                         resource_id: prior.schema_pin.resource_id.clone(),
                     });
-                    continue;
-                };
-                unassign_diagnostics.push(UnassignDiagnostic::RevertPlanned {
-                    setting_key: prior.setting_key.clone(),
-                    resource_id: prior.schema_pin.resource_id.clone(),
-                    owner: prior.owner.clone(),
-                });
-                let effective_mode = req
-                    .requested_mode
-                    .most_restrictive(prior.prior_lifecycle_mode);
-                let kind = match effective_mode {
-                    PolicyLifecycleMode::MonitorOnly => ActionKind::Verify,
-                    PolicyLifecycleMode::AuditStage => ActionKind::Observe,
-                    PolicyLifecycleMode::AutoCorrect => {
-                        if !prior.schema_pin.supports_delete {
-                            ActionKind::Verify
-                        } else {
-                            ActionKind::Converge
-                        }
-                    }
-                };
-                let mut extra = BTreeMap::new();
-                extra.insert(
-                    "policy_operation".to_owned(),
-                    JsonValue::String("revert-owned".to_owned()),
-                );
-                extra.insert(
-                    "effective_lifecycle_mode".to_owned(),
-                    JsonValue::String(effective_mode.as_str().to_owned()),
-                );
-                extra.insert("owner".to_owned(), JsonValue::String(prior.owner.clone()));
-                extra.insert(
-                    "resource_id".to_owned(),
-                    JsonValue::String(prior.schema_pin.resource_id.clone()),
-                );
-                extra.insert(
-                    "schema_version".to_owned(),
-                    JsonValue::String(prior.schema_pin.schema_version.clone()),
-                );
-                extra.insert(
-                    "schema_digest".to_owned(),
-                    JsonValue::String(prior.schema_pin.schema_digest.to_hex()),
-                );
-                extra.insert(
-                    "assertion_only".to_owned(),
-                    JsonValue::Bool(prior.schema_pin.assertion_only),
-                );
-                extra.insert(
-                    "supports_delete".to_owned(),
-                    JsonValue::Bool(prior.schema_pin.supports_delete),
-                );
-                extra.insert(
-                    "prediction_fidelity".to_owned(),
-                    JsonValue::String(prior.schema_pin.prediction_fidelity.as_str().to_owned()),
-                );
-                extra.insert(
-                    "ledger_epoch".to_owned(),
-                    JsonValue::String(ledger.epoch().to_string()),
-                );
-                extra.insert(
-                    "ledger_digest".to_owned(),
-                    JsonValue::String(ledger.ledger_digest().to_hex()),
-                );
-                extra.insert(
-                    "ownership_scope_family".to_owned(),
-                    JsonValue::String(ledger.scope_family().to_owned()),
-                );
-                extra.insert(
-                    "ownership_target_scope_id".to_owned(),
-                    JsonValue::String(ledger.target_scope_id().to_owned()),
-                );
-                revert_actions.push(PlanAction {
-                    action_id: format!("revert.{}", prior.setting_key),
-                    target: prior.setting_key.clone(),
-                    kind,
-                    priority: 200,
-                    extra_fields: extra,
-                });
+                }
             }
         }
     }
@@ -1375,11 +1582,141 @@ pub fn compile_policy_plan(
     })
 }
 
+fn authenticate_prior_ledger_record<'a>(
+    req: &PolicyCompileRequest<'a>,
+    setting_key: &str,
+    rec: &'a crate::prune::VerifiedOwnershipRecord,
+    cache: &mut BTreeMap<(&'a str, u64), (&'a PolicyRevision, Sha256Digest)>,
+) -> Result<
+    (
+        &'a PolicyRevision,
+        Sha256Digest,
+        &'a PolicySetting,
+        &'a ResourceSchemaPin,
+    ),
+    PolicyError,
+> {
+    let cache_key = (rec.policy_id(), rec.policy_revision());
+    let (prior_rev, prior_rev_digest) = if let Some(&cached) = cache.get(&cache_key) {
+        cached
+    } else {
+        let rev_key = (rec.policy_id().to_owned(), rec.policy_revision());
+        let Some(rev) = req.revisions.get(&rev_key) else {
+            return Err(PolicyError::PrunePreconditionUncertain(format!(
+                "active ownership ledger record for `{setting_key}` references unavailable prior revision `{}@{}`",
+                rec.policy_id(),
+                rec.policy_revision()
+            )));
+        };
+        if rev.tenant_id != req.tenant_id {
+            return Err(PolicyError::CrossTenantViolation);
+        }
+        if rev.policy_id != rec.policy_id() || rev.revision != rec.policy_revision() {
+            return Err(PolicyError::InvalidDocument(format!(
+                "prior revision map entry `{}@{}` does not match revision body `{}@{}`",
+                rec.policy_id(),
+                rec.policy_revision(),
+                rev.policy_id,
+                rev.revision
+            )));
+        }
+        rev.validate()?;
+        let digest = rev.content_digest()?;
+        cache.insert(cache_key, (rev, digest));
+        (rev, digest)
+    };
+    let Some(prior_setting) = prior_rev.settings.get(setting_key) else {
+        return Err(PolicyError::PrunePreconditionUncertain(format!(
+            "authenticated prior revision `{}@{}` does not define setting `{setting_key}`",
+            rec.policy_id(),
+            rec.policy_revision()
+        )));
+    };
+    if prior_setting.owner != rec.owner() {
+        return Err(PolicyError::PrunePreconditionUncertain(format!(
+            "prior setting `{setting_key}` owner `{}` does not match ownership ledger owner `{}`",
+            prior_setting.owner,
+            rec.owner()
+        )));
+    }
+    let Some(prior_pin) = prior_rev.resource_pins.get(&prior_setting.resource_id) else {
+        return Err(PolicyError::UnpinnedResourceSchema(
+            prior_setting.resource_id.clone(),
+        ));
+    };
+    Ok((prior_rev, prior_rev_digest, prior_setting, prior_pin))
+}
+
+fn verify_prior_matches_authenticated(
+    prior: &PriorManagedSetting,
+    prior_rev: &PolicyRevision,
+    prior_setting: &PolicySetting,
+    prior_pin: &ResourceSchemaPin,
+) -> Result<(), PolicyError> {
+    if &prior.schema_pin != prior_pin {
+        return Err(PolicyError::PrunePreconditionUncertain(format!(
+            "caller prior schema pin for `{}` does not match authenticated prior revision `{}@{}`",
+            prior.setting_key, prior_rev.policy_id, prior_rev.revision
+        )));
+    }
+    if prior.unassign_behavior != prior_setting.unassign_behavior {
+        return Err(PolicyError::PrunePreconditionUncertain(format!(
+            "caller prior unassign_behavior for `{}` does not match authenticated prior revision `{}@{}`",
+            prior.setting_key, prior_rev.policy_id, prior_rev.revision
+        )));
+    }
+    if prior.prior_lifecycle_mode != prior_rev.lifecycle_mode {
+        return Err(PolicyError::PrunePreconditionUncertain(format!(
+            "caller prior lifecycle_mode for `{}` does not match authenticated prior revision `{}@{}`",
+            prior.setting_key, prior_rev.policy_id, prior_rev.revision
+        )));
+    }
+    Ok(())
+}
+
+fn check_cross_compilation_transition(
+    setting_key: &str,
+    current: &CompiledSetting,
+    prior_mechanism: Option<ResourceMechanism>,
+    prior_resource_id: &str,
+    prior_owner: &str,
+) -> Result<(), PolicyError> {
+    if let Some(prev_mech) = prior_mechanism
+        && prev_mech != current.mechanism
+    {
+        return Err(PolicyError::MechanismOwnershipConflict {
+            setting_key: setting_key.to_owned(),
+            reason: describe_mechanism_conflict(prev_mech, current.mechanism),
+        });
+    }
+    if prior_resource_id != current.resource_id {
+        return Err(PolicyError::MechanismOwnershipConflict {
+            setting_key: setting_key.to_owned(),
+            reason: format!(
+                "cross-compilation resource transition from `{prior_resource_id}` to `{}` requires explicit migration",
+                current.resource_id
+            ),
+        });
+    }
+    if requires_single_mechanism_owner(current.mechanism) && prior_owner != current.owner {
+        return Err(PolicyError::MechanismOwnershipConflict {
+            setting_key: setting_key.to_owned(),
+            reason: format!(
+                "single-owner mechanism `{}` cannot transition owner from `{prior_owner}` to `{}`",
+                current.mechanism.as_str(),
+                current.owner
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn merge_setting_group(
     setting_key: &str,
     contribs: &[CollectedContribution<'_>],
     block_depth: Option<u32>,
     requested_mode: PolicyLifecycleMode,
+    verified_auth: Option<&VerifiedAutoCorrectAuthorization>,
     partial_orders: &BTreeMap<String, PartialOrder>,
 ) -> Result<SettingGroupOutcome, PolicyError> {
     let Some(first) = contribs.first() else {
@@ -1677,15 +2014,28 @@ fn merge_setting_group(
 
     let mut contributing_owners = BTreeSet::new();
     let mut effective_lifecycle_mode = requested_mode;
+    let mut all_winners_authorized = true;
     for win_key in &winning_keys {
         if let Some(found) = contribs.iter().find(|c| &c.precedence == win_key) {
             contributing_owners.insert(found.setting.owner.clone());
             effective_lifecycle_mode =
                 effective_lifecycle_mode.most_restrictive(found.lifecycle_mode);
+            if !verified_auth.is_some_and(|auth| {
+                auth.covers_revision(
+                    found.policy_id,
+                    found.policy_revision,
+                    &found.content_digest,
+                )
+            }) {
+                all_winners_authorized = false;
+            }
             for m in &found.setting.compliance_mappings {
                 compliance_mappings.insert(m.clone());
             }
         }
+    }
+    if effective_lifecycle_mode == PolicyLifecycleMode::AutoCorrect && !all_winners_authorized {
+        effective_lifecycle_mode = PolicyLifecycleMode::AuditStage;
     }
     if let Some(primary_key) = winning_keys.iter().max()
         && let Some(primary) = contribs.iter().find(|c| &c.precedence == primary_key)
@@ -1805,6 +2155,72 @@ mod tests {
         }
     }
 
+    fn approved_from_revisions(
+        revisions: &BTreeMap<(String, u64), PolicyRevision>,
+    ) -> Result<BTreeSet<ApprovedPolicyRevision>, Box<dyn std::error::Error>> {
+        let mut out = BTreeSet::new();
+        for ((policy_id, revision), rev) in revisions {
+            out.insert(ApprovedPolicyRevision {
+                policy_id: policy_id.clone(),
+                revision: *revision,
+                content_digest: rev.content_digest()?,
+            });
+        }
+        Ok(out)
+    }
+
+    fn insert_prior_revision(
+        revisions: &mut BTreeMap<(String, u64), PolicyRevision>,
+        tenant_id: TenantId,
+        policy_id: &str,
+        revision: u64,
+        lifecycle_mode: PolicyLifecycleMode,
+        mechanism: ResourceMechanism,
+        priors: &[PriorManagedSetting],
+    ) {
+        let mut settings = BTreeMap::new();
+        let mut resource_pins = BTreeMap::new();
+        for p in priors {
+            settings.insert(
+                p.setting_key.clone(),
+                PolicySetting {
+                    key: p.setting_key.clone(),
+                    value: PolicyValue::Bool(true),
+                    context: SettingContext::Device,
+                    mechanism,
+                    merge_operator: MergeOperator::OrderedLastWriter,
+                    owner: p.owner.clone(),
+                    unassign_behavior: p.unassign_behavior,
+                    resource_id: p.schema_pin.resource_id.clone(),
+                    compliance_mappings: vec![],
+                },
+            );
+            resource_pins.insert(p.schema_pin.resource_id.clone(), p.schema_pin.clone());
+        }
+        let Ok(authority_principal) = PrincipalId::parse("sec-officer") else {
+            return;
+        };
+        revisions.insert(
+            (policy_id.to_owned(), revision),
+            PolicyRevision {
+                contract_version: POLICY_CONTRACT_VERSION.to_owned(),
+                tenant_id,
+                policy_id: policy_id.to_owned(),
+                revision,
+                layer: PolicyLayer::Runtime,
+                lifecycle_mode,
+                authority_principal,
+                critical_extensions: BTreeSet::new(),
+                resource_pins,
+                settings,
+            },
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test helper building verified auto-correct authorizations with explicit policy revisions"
+    )]
     fn verify_auth_with(
         authorization_id: &str,
         tenant_id: TenantId,
@@ -1813,6 +2229,7 @@ mod tests {
         max_mode: PolicyLifecycleMode,
         expires_at_unix: u64,
         verify_at_unix: u64,
+        approved_revisions: BTreeSet<ApprovedPolicyRevision>,
     ) -> Result<VerifiedAutoCorrectAuthorization, Box<dyn std::error::Error>> {
         let mut raw = AutoCorrectAuthorization {
             authorization_id: authorization_id.to_owned(),
@@ -1821,6 +2238,7 @@ mod tests {
             scope_id: scope_id.to_owned(),
             max_mode,
             expires_at_unix,
+            approved_revisions,
             signature_bytes: Vec::new(),
         };
         raw.signature_bytes = raw.canonical_payload_digest()?.as_bytes().to_vec();
@@ -1844,16 +2262,29 @@ mod tests {
         scope_family: &str,
         active_entries: &[(&str, &str)],
     ) -> Result<VerifiedOwnershipLedger, Box<dyn std::error::Error>> {
+        let with_policies: Vec<(&str, &str, &str, u64)> = active_entries
+            .iter()
+            .map(|(obj, owner)| (*obj, *owner, "pol.prior", 1))
+            .collect();
+        make_verified_ledger_with_policies(tenant_id, target_scope_id, scope_family, &with_policies)
+    }
+
+    fn make_verified_ledger_with_policies(
+        tenant_id: TenantId,
+        target_scope_id: &str,
+        scope_family: &str,
+        active_entries: &[(&str, &str, &str, u64)],
+    ) -> Result<VerifiedOwnershipLedger, Box<dyn std::error::Error>> {
         let mut records = BTreeMap::new();
-        for (obj_id, owner) in active_entries {
+        for (obj_id, owner, policy_id, policy_revision) in active_entries {
             records.insert(
                 (*obj_id).to_owned(),
                 OwnershipLedgerRecord {
                     object_id: (*obj_id).to_owned(),
                     tenant_id: tenant_id.clone(),
                     owner: (*owner).to_owned(),
-                    policy_id: "pol.prior".to_owned(),
-                    policy_revision: 1,
+                    policy_id: (*policy_id).to_owned(),
+                    policy_revision: *policy_revision,
                     expected_digest: sha256(obj_id.as_bytes()),
                     deleted_tombstone: false,
                 },
@@ -2115,6 +2546,15 @@ mod tests {
             },
         ];
 
+        insert_prior_revision(
+            &mut revisions,
+            tid.clone(),
+            "pol.prior",
+            1,
+            PolicyLifecycleMode::AutoCorrect,
+            ResourceMechanism::LinuxDropIn,
+            &prior[..1],
+        );
         let ledger = make_verified_ledger(tid.clone(), &[("old.owned.setting", "sec-team")])?;
         let schema = BTreeSet::new();
         let facts = BTreeMap::new();
@@ -2157,6 +2597,7 @@ mod tests {
             PolicyLifecycleMode::AutoCorrect,
             2_000,
             1_000,
+            approved_from_revisions(&revisions)?,
         )?;
         let req_auth = PolicyCompileRequest {
             auto_correct_authorization: Some(&auth),
@@ -2740,6 +3181,15 @@ mod tests {
                 prior_lifecycle_mode: PolicyLifecycleMode::AutoCorrect,
             },
         ];
+        insert_prior_revision(
+            &mut revisions,
+            tid.clone(),
+            "pol.prior",
+            1,
+            PolicyLifecycleMode::AutoCorrect,
+            ResourceMechanism::LinuxDropIn,
+            &prior_active_and_old,
+        );
         let ledger = make_verified_ledger(
             tid.clone(),
             &[("tls.ciphers", "sec-root"), ("old.removed", "sec-root")],
@@ -2819,6 +3269,7 @@ mod tests {
             PolicyLifecycleMode::AutoCorrect,
             2_000,
             1_000,
+            approved_from_revisions(&revisions)?,
         )?;
         let auto_bundle = compile_policy_plan(&PolicyCompileRequest {
             requested_mode: PolicyLifecycleMode::AutoCorrect,
@@ -2879,6 +3330,7 @@ mod tests {
             PolicyLifecycleMode::AutoCorrect,
             2_000,
             1_000,
+            approved_from_revisions(&revisions)?,
         )?;
         assert_eq!(
             compile_policy_plan(&PolicyCompileRequest {
@@ -2897,6 +3349,7 @@ mod tests {
             PolicyLifecycleMode::AuditStage,
             audit_auth_expires,
             1_000,
+            approved_from_revisions(&revisions)?,
         )?;
         assert_eq!(
             compile_policy_plan(&PolicyCompileRequest {
@@ -3029,6 +3482,7 @@ mod tests {
         };
         let empty_orders = BTreeMap::new();
 
+        let d_stub = Sha256Digest::from_bytes([0x01; 32]);
         // Empty contributions
         assert!(matches!(
             merge_setting_group(
@@ -3036,6 +3490,7 @@ mod tests {
                 &[],
                 None,
                 PolicyLifecycleMode::AuditStage,
+                None,
                 &empty_orders,
             ),
             Err(PolicyError::InvalidDocument(_))
@@ -3089,6 +3544,9 @@ mod tests {
             CollectedContribution {
                 precedence: p0.clone(),
                 enforced: false,
+                policy_id: "pol.a",
+                policy_revision: 1,
+                content_digest: d_stub,
                 lifecycle_mode: PolicyLifecycleMode::AuditStage,
                 setting: &s_op1,
                 schema_pin: &pin_r1,
@@ -3096,6 +3554,9 @@ mod tests {
             CollectedContribution {
                 precedence: p1.clone(),
                 enforced: false,
+                policy_id: "pol.b",
+                policy_revision: 1,
+                content_digest: d_stub,
                 lifecycle_mode: PolicyLifecycleMode::AuditStage,
                 setting: &s_op2,
                 schema_pin: &pin_r1,
@@ -3107,6 +3568,7 @@ mod tests {
                 &c_ops,
                 None,
                 PolicyLifecycleMode::AuditStage,
+                None,
                 &empty_orders,
             ),
             Err(PolicyError::MechanismOwnershipConflict { .. })
@@ -3125,6 +3587,9 @@ mod tests {
             CollectedContribution {
                 precedence: p0.clone(),
                 enforced: false,
+                policy_id: "pol.a",
+                policy_revision: 1,
+                content_digest: d_stub,
                 lifecycle_mode: PolicyLifecycleMode::AuditStage,
                 setting: &s_op1,
                 schema_pin: &pin_r1,
@@ -3132,6 +3597,9 @@ mod tests {
             CollectedContribution {
                 precedence: p1.clone(),
                 enforced: false,
+                policy_id: "pol.b",
+                policy_revision: 1,
+                content_digest: d_stub,
                 lifecycle_mode: PolicyLifecycleMode::AuditStage,
                 setting: &s_mech2,
                 schema_pin: &pin_r1,
@@ -3143,6 +3611,7 @@ mod tests {
                 &c_mech,
                 None,
                 PolicyLifecycleMode::AuditStage,
+                None,
                 &empty_orders,
             ),
             Err(PolicyError::MechanismOwnershipConflict { .. })
@@ -3161,6 +3630,9 @@ mod tests {
             CollectedContribution {
                 precedence: p0.clone(),
                 enforced: false,
+                policy_id: "pol.a",
+                policy_revision: 1,
+                content_digest: d_stub,
                 lifecycle_mode: PolicyLifecycleMode::AuditStage,
                 setting: &s_op1,
                 schema_pin: &pin_r1,
@@ -3168,6 +3640,9 @@ mod tests {
             CollectedContribution {
                 precedence: p1.clone(),
                 enforced: false,
+                policy_id: "pol.b",
+                policy_revision: 1,
+                content_digest: d_stub,
                 lifecycle_mode: PolicyLifecycleMode::AuditStage,
                 setting: &s_res2,
                 schema_pin: &pin_r2,
@@ -3179,6 +3654,7 @@ mod tests {
                 &c_res,
                 None,
                 PolicyLifecycleMode::AuditStage,
+                None,
                 &empty_orders,
             ),
             Err(PolicyError::MechanismOwnershipConflict { .. })
@@ -3205,6 +3681,9 @@ mod tests {
             CollectedContribution {
                 precedence: p0.clone(),
                 enforced: false,
+                policy_id: "pol.a",
+                policy_revision: 1,
+                content_digest: d_stub,
                 lifecycle_mode: PolicyLifecycleMode::AuditStage,
                 setting: &s_ddm1,
                 schema_pin: &pin_r1,
@@ -3212,6 +3691,9 @@ mod tests {
             CollectedContribution {
                 precedence: p1.clone(),
                 enforced: false,
+                policy_id: "pol.b",
+                policy_revision: 1,
+                content_digest: d_stub,
                 lifecycle_mode: PolicyLifecycleMode::AuditStage,
                 setting: &s_ddm2,
                 schema_pin: &pin_r1,
@@ -3223,6 +3705,7 @@ mod tests {
                 &c_ddm,
                 None,
                 PolicyLifecycleMode::AuditStage,
+                None,
                 &empty_orders,
             ),
             Err(PolicyError::MechanismOwnershipConflict { .. })
@@ -3249,6 +3732,9 @@ mod tests {
             CollectedContribution {
                 precedence: p0.clone(),
                 enforced: true,
+                policy_id: "pol.a",
+                policy_revision: 1,
+                content_digest: d_stub,
                 lifecycle_mode: PolicyLifecycleMode::AuditStage,
                 setting: &s_enf1,
                 schema_pin: &pin_r1,
@@ -3256,6 +3742,9 @@ mod tests {
             CollectedContribution {
                 precedence: p1.clone(),
                 enforced: true,
+                policy_id: "pol.b",
+                policy_revision: 1,
+                content_digest: d_stub,
                 lifecycle_mode: PolicyLifecycleMode::AuditStage,
                 setting: &s_enf2,
                 schema_pin: &pin_r1,
@@ -3267,6 +3756,7 @@ mod tests {
                 &c_enf,
                 None,
                 PolicyLifecycleMode::AuditStage,
+                None,
                 &empty_orders,
             ),
             Err(PolicyError::Merge { .. })
@@ -3290,6 +3780,9 @@ mod tests {
             let c_bad = [CollectedContribution {
                 precedence: p0.clone(),
                 enforced: false,
+                policy_id: "pol.a",
+                policy_revision: 1,
+                content_digest: d_stub,
                 lifecycle_mode: PolicyLifecycleMode::AuditStage,
                 setting: &s_bad,
                 schema_pin: &pin_r1,
@@ -3299,6 +3792,7 @@ mod tests {
                 &c_bad,
                 None,
                 PolicyLifecycleMode::AuditStage,
+                None,
                 &empty_orders,
             );
             assert!(expected_err_doc && matches!(res, Err(PolicyError::InvalidDocument(_))));
@@ -3337,6 +3831,9 @@ mod tests {
                 CollectedContribution {
                     precedence: p0.clone(),
                     enforced: false,
+                    policy_id: "pol.a",
+                    policy_revision: 1,
+                    content_digest: d_stub,
                     lifecycle_mode: PolicyLifecycleMode::AuditStage,
                     setting: &s1,
                     schema_pin: &pin_r1,
@@ -3344,6 +3841,9 @@ mod tests {
                 CollectedContribution {
                     precedence: p1.clone(),
                     enforced: false,
+                    policy_id: "pol.b",
+                    policy_revision: 1,
+                    content_digest: d_stub,
                     lifecycle_mode: PolicyLifecycleMode::AuditStage,
                     setting: &s2,
                     schema_pin: &pin_r1,
@@ -3355,6 +3855,7 @@ mod tests {
                     &cs,
                     None,
                     PolicyLifecycleMode::AuditStage,
+                    None,
                     &empty_orders,
                 ),
                 Err(PolicyError::Merge { .. })
@@ -3376,6 +3877,9 @@ mod tests {
         let c_po_unknown = [CollectedContribution {
             precedence: p0.clone(),
             enforced: false,
+            policy_id: "pol.a",
+            policy_revision: 1,
+            content_digest: d_stub,
             lifecycle_mode: PolicyLifecycleMode::AuditStage,
             setting: &s_po1,
             schema_pin: &pin_r1,
@@ -3386,6 +3890,7 @@ mod tests {
                 &c_po_unknown,
                 None,
                 PolicyLifecycleMode::AuditStage,
+                None,
                 &empty_orders,
             ),
             Err(PolicyError::UnknownPartialOrder(_))
@@ -3407,6 +3912,9 @@ mod tests {
             CollectedContribution {
                 precedence: p0.clone(),
                 enforced: false,
+                policy_id: "pol.a",
+                policy_revision: 1,
+                content_digest: d_stub,
                 lifecycle_mode: PolicyLifecycleMode::AuditStage,
                 setting: &s_po1,
                 schema_pin: &pin_r1,
@@ -3414,6 +3922,9 @@ mod tests {
             CollectedContribution {
                 precedence: p1.clone(),
                 enforced: false,
+                policy_id: "pol.b",
+                policy_revision: 1,
+                content_digest: d_stub,
                 lifecycle_mode: PolicyLifecycleMode::AuditStage,
                 setting: &s_non_rank,
                 schema_pin: &pin_r1,
@@ -3425,6 +3936,7 @@ mod tests {
                 &c_po_non_rank,
                 None,
                 PolicyLifecycleMode::AuditStage,
+                None,
                 &orders,
             ),
             Err(PolicyError::InvalidDocument(_))
@@ -3445,6 +3957,9 @@ mod tests {
             CollectedContribution {
                 precedence: p0.clone(),
                 enforced: false,
+                policy_id: "pol.a",
+                policy_revision: 1,
+                content_digest: d_stub,
                 lifecycle_mode: PolicyLifecycleMode::AuditStage,
                 setting: &s_po1,
                 schema_pin: &pin_r1,
@@ -3452,6 +3967,9 @@ mod tests {
             CollectedContribution {
                 precedence: p1.clone(),
                 enforced: false,
+                policy_id: "pol.b",
+                policy_revision: 1,
+                content_digest: d_stub,
                 lifecycle_mode: PolicyLifecycleMode::AuditStage,
                 setting: &s_po_other,
                 schema_pin: &pin_r1,
@@ -3463,6 +3981,7 @@ mod tests {
                 &c_po_conflict,
                 None,
                 PolicyLifecycleMode::AuditStage,
+                None,
                 &orders,
             ),
             Err(PolicyError::MechanismOwnershipConflict { .. })
@@ -3483,6 +4002,9 @@ mod tests {
             CollectedContribution {
                 precedence: p0,
                 enforced: false,
+                policy_id: "pol.a",
+                policy_revision: 1,
+                content_digest: d_stub,
                 lifecycle_mode: PolicyLifecycleMode::AuditStage,
                 setting: &s_po1,
                 schema_pin: &pin_r1,
@@ -3490,6 +4012,9 @@ mod tests {
             CollectedContribution {
                 precedence: p1,
                 enforced: false,
+                policy_id: "pol.b",
+                policy_revision: 1,
+                content_digest: d_stub,
                 lifecycle_mode: PolicyLifecycleMode::AuditStage,
                 setting: &s_po_incomp,
                 schema_pin: &pin_r1,
@@ -3501,6 +4026,7 @@ mod tests {
                 &c_po_incomp,
                 None,
                 PolicyLifecycleMode::AuditStage,
+                None,
                 &orders,
             ),
             Err(PolicyError::Merge { .. })
@@ -3522,18 +4048,27 @@ mod tests {
         }
         .validate()?;
 
-        // Single-node ancestor path with matching AutoCorrect auth scope succeeds (kills == -> !=),
-        // and multi-node ancestor path with off-path auth scope is denied.
+        // Minimal root-to-leaf ancestor path with matching AutoCorrect auth scope succeeds,
+        // non-leaf target scope fails closed, and multi-node off-path auth scope is denied.
         let tid = tenant_a();
-        let single_tree = ScopeTree::new(
+        let minimal_tree = ScopeTree::new(
             tid.clone(),
-            vec![ScopeNode {
-                scope_id: "tenant-root".to_owned(),
-                tenant_id: tid.clone(),
-                kind: ScopeKind::Tenant,
-                parent_id: None,
-                block_inheritance: false,
-            }],
+            vec![
+                ScopeNode {
+                    scope_id: "tenant-root".to_owned(),
+                    tenant_id: tid.clone(),
+                    kind: ScopeKind::Tenant,
+                    parent_id: None,
+                    block_inheritance: false,
+                },
+                ScopeNode {
+                    scope_id: "dev-root".to_owned(),
+                    tenant_id: tid.clone(),
+                    kind: ScopeKind::Device,
+                    parent_id: Some("tenant-root".to_owned()),
+                    block_inheritance: false,
+                },
+            ],
         )?;
         let setting = PolicySetting {
             key: "linux.sysctl.aslr".to_owned(),
@@ -3560,32 +4095,54 @@ mod tests {
             target_predicate: None,
         }];
 
-        // Exact MAX_PRIOR_MANAGED_SETTINGS entries, exercising both owned (even) and unowned (odd)
+        // Exact MAX_PRIOR_MANAGED_SETTINGS entries, exercising both owned (multiples of 8,
+        // spanning multiple prior revisions within the canonical plan string budget) and unowned
         // entries against a cryptographically verified ownership ledger under RemoveOnUnassign.
         let mut priors = Vec::with_capacity(MAX_PRIOR_MANAGED_SETTINGS);
-        let mut owned_keys = Vec::new();
+        let mut owned_priors = Vec::new();
         for idx in 0..MAX_PRIOR_MANAGED_SETTINGS {
-            let key = format!("prior.key.{idx:03}");
-            if idx % 2 == 0 {
-                owned_keys.push(key.clone());
-            }
-            priors.push(PriorManagedSetting {
+            let key = format!("prior.key.{idx:04}");
+            let entry = PriorManagedSetting {
                 setting_key: key,
                 schema_pin: make_pin("munio.res.linux.sysctl"),
                 owner: "sec-root".to_owned(),
                 unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                 prior_lifecycle_mode: PolicyLifecycleMode::AutoCorrect,
-            });
+            };
+            if idx % 8 == 0 {
+                owned_priors.push(entry.clone());
+            }
+            priors.push(entry);
         }
-        let ledger_pairs: Vec<(&str, &str)> = owned_keys
+        let mut ledger_owned: Vec<(String, String, String, u64)> =
+            Vec::with_capacity(owned_priors.len());
+        for (chunk_idx, chunk) in owned_priors
+            .chunks(crate::document::MAX_SETTINGS_PER_REVISION)
+            .enumerate()
+        {
+            let pol_id = format!("pol.prior.{chunk_idx}");
+            insert_prior_revision(
+                &mut revisions,
+                tid.clone(),
+                &pol_id,
+                1,
+                PolicyLifecycleMode::AutoCorrect,
+                ResourceMechanism::LinuxDropIn,
+                chunk,
+            );
+            for p in chunk {
+                ledger_owned.push((p.setting_key.clone(), p.owner.clone(), pol_id.clone(), 1));
+            }
+        }
+        let ledger_refs: Vec<(&str, &str, &str, u64)> = ledger_owned
             .iter()
-            .map(|k| (k.as_str(), "sec-root"))
+            .map(|(k, o, p, r)| (k.as_str(), o.as_str(), p.as_str(), *r))
             .collect();
-        let ledger = make_verified_ledger_for_target(
+        let ledger = make_verified_ledger_with_policies(
             tid.clone(),
-            "tenant-root",
+            "dev-root",
             "policy-settings",
-            &ledger_pairs,
+            &ledger_refs,
         )?;
         let empty_schema = BTreeSet::new();
         let empty_facts = BTreeMap::new();
@@ -3598,18 +4155,19 @@ mod tests {
             PolicyLifecycleMode::AutoCorrect,
             2_000,
             1_000,
+            approved_from_revisions(&revisions)?,
         )?;
         let compiled = compile_policy_plan(&PolicyCompileRequest {
             tenant_id: tid.clone(),
             plan_id: "plan-boundary".to_owned(),
-            target_scope_id: "tenant-root".to_owned(),
+            target_scope_id: "dev-root".to_owned(),
             requested_mode: PolicyLifecycleMode::AutoCorrect,
             compile_time_unix: 1_000,
             auto_correct_authorization: Some(&on_path_auth),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: Some("policy-settings"),
             verified_ownership_ledger: Some(&ledger),
-            scope_tree: &single_tree,
+            scope_tree: &minimal_tree,
             assignments: &assignments,
             revisions: &revisions,
             pinned_schema_attributes: &empty_schema,
@@ -3628,12 +4186,12 @@ mod tests {
         assert!(compiled.unassign_diagnostics.iter().any(|d| matches!(
             d,
             UnassignDiagnostic::SkippedNotOwnedInLedger { setting_key, .. }
-                if setting_key == "prior.key.001"
+                if setting_key == "prior.key.0001"
         )));
         assert!(compiled.unassign_diagnostics.iter().any(|d| matches!(
             d,
             UnassignDiagnostic::RevertPlanned { setting_key, .. }
-                if setting_key == "prior.key.000"
+                if setting_key == "prior.key.0000"
         )));
 
         // Off-path scope authorization on a multi-node tree must be denied.
@@ -3646,6 +4204,7 @@ mod tests {
             PolicyLifecycleMode::AutoCorrect,
             2_000,
             1_000,
+            approved_from_revisions(&revisions)?,
         )?;
         assert_eq!(
             compile_policy_plan(&PolicyCompileRequest {
@@ -3698,10 +4257,14 @@ mod tests {
             link_order: 1,
             assignment_id: "a1".to_owned(),
         };
+        let d_stub = Sha256Digest::from_bytes([0x02; 32]);
         let fidelity_mismatch = [
             CollectedContribution {
                 precedence: p0,
                 enforced: false,
+                policy_id: "pol.a",
+                policy_revision: 1,
+                content_digest: d_stub,
                 lifecycle_mode: PolicyLifecycleMode::AuditStage,
                 setting: &setting,
                 schema_pin: &pin_native,
@@ -3709,6 +4272,9 @@ mod tests {
             CollectedContribution {
                 precedence: p1,
                 enforced: false,
+                policy_id: "pol.b",
+                policy_revision: 1,
+                content_digest: d_stub,
                 lifecycle_mode: PolicyLifecycleMode::AuditStage,
                 setting: &setting,
                 schema_pin: &pin_synth,
@@ -3720,6 +4286,7 @@ mod tests {
                 &fidelity_mismatch,
                 None,
                 PolicyLifecycleMode::AuditStage,
+                None,
                 &empty_orders,
             ),
             Err(PolicyError::MechanismOwnershipConflict { .. })
@@ -3991,6 +4558,15 @@ mod tests {
             unassign_behavior: UnassignBehavior::RemoveOnUnassign,
             prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
         }];
+        insert_prior_revision(
+            &mut revisions,
+            tenant_a(),
+            "pol.prior",
+            1,
+            PolicyLifecycleMode::AuditStage,
+            ResourceMechanism::LinuxDropIn,
+            &prior,
+        );
         let ledger = make_verified_ledger_for_target(
             tenant_a(),
             "dev-child",
@@ -4412,10 +4988,14 @@ mod tests {
             link_order: 1,
             assignment_id: "assign.dup".to_owned(),
         };
+        let d_dup = rev_a.content_digest()?;
         let dup_contribs = vec![
             CollectedContribution {
                 precedence: dup_prec.clone(),
                 enforced: false,
+                policy_id: "pol.a",
+                policy_revision: 1,
+                content_digest: d_dup,
                 lifecycle_mode: PolicyLifecycleMode::AuditStage,
                 setting,
                 schema_pin: pin,
@@ -4423,6 +5003,9 @@ mod tests {
             CollectedContribution {
                 precedence: dup_prec,
                 enforced: false,
+                policy_id: "pol.a",
+                policy_revision: 1,
+                content_digest: d_dup,
                 lifecycle_mode: PolicyLifecycleMode::AuditStage,
                 setting,
                 schema_pin: pin,
@@ -4433,6 +5016,7 @@ mod tests {
             &dup_contribs,
             Some(1),
             PolicyLifecycleMode::AuditStage,
+            None,
             &empty_orders,
         );
         assert!(matches!(
@@ -4450,15 +5034,6 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let tid = tenant_a();
         let tree = sample_tree()?;
-        let auth = verify_auth_with(
-            "auth-clamp",
-            tid.clone(),
-            principal_admin()?,
-            "tenant-root",
-            PolicyLifecycleMode::AutoCorrect,
-            2_000,
-            1_000,
-        )?;
 
         // MonitorOnly revision, AuditStage revision, and mixed AutoCorrect + MonitorOnly winners
         // on a Union setting must all clamp down to the most restrictive lifecycle mode.
@@ -4582,8 +5157,8 @@ mod tests {
             },
         ];
 
-        // Prior managed settings covering monitor-only, audit-stage, and auto-correct modes with
-        // supports_delete = false, and one AutoCorrect with supports_delete = true.
+        // Prior managed settings covering monitor-only, audit-stage, non-deletable Persist,
+        // and AutoCorrect with supports_delete = true.
         let mut pin_no_del = make_pin("res.prior.nodel");
         pin_no_del.supports_delete = false;
         let prior = vec![
@@ -4605,7 +5180,7 @@ mod tests {
                 setting_key: "prior.nodel".to_owned(),
                 schema_pin: pin_no_del,
                 owner: "sec-root".to_owned(),
-                unassign_behavior: UnassignBehavior::RemoveOnUnassign,
+                unassign_behavior: UnassignBehavior::Persist,
                 prior_lifecycle_mode: PolicyLifecycleMode::AutoCorrect,
             },
             PriorManagedSetting {
@@ -4616,13 +5191,52 @@ mod tests {
                 prior_lifecycle_mode: PolicyLifecycleMode::AutoCorrect,
             },
         ];
-        let ledger = make_verified_ledger(
+        insert_prior_revision(
+            &mut revisions,
             tid.clone(),
+            "pol.prior.mon",
+            1,
+            PolicyLifecycleMode::MonitorOnly,
+            ResourceMechanism::LinuxDropIn,
+            &prior[0..1],
+        );
+        insert_prior_revision(
+            &mut revisions,
+            tid.clone(),
+            "pol.prior.audit",
+            1,
+            PolicyLifecycleMode::AuditStage,
+            ResourceMechanism::LinuxDropIn,
+            &prior[1..2],
+        );
+        insert_prior_revision(
+            &mut revisions,
+            tid.clone(),
+            "pol.prior.auto",
+            1,
+            PolicyLifecycleMode::AutoCorrect,
+            ResourceMechanism::LinuxDropIn,
+            &prior[2..4],
+        );
+        let auth = verify_auth_with(
+            "auth-clamp",
+            tid.clone(),
+            principal_admin()?,
+            "tenant-root",
+            PolicyLifecycleMode::AutoCorrect,
+            2_000,
+            1_000,
+            approved_from_revisions(&revisions)?,
+        )?;
+        let ledger = make_verified_ledger_with_policies(
+            tid.clone(),
+            "dev-01",
+            "policy-settings",
             &[
-                ("prior.mon", "sec-root"),
-                ("prior.audit", "sec-root"),
-                ("prior.nodel", "sec-root"),
-                ("prior.auto", "sec-root"),
+                ("prior.mon", "sec-root", "pol.prior.mon", 1),
+                ("prior.audit", "sec-root", "pol.prior.audit", 1),
+                ("prior.nodel", "sec-root", "pol.prior.auto", 1),
+                ("prior.auto", "sec-root", "pol.prior.auto", 1),
             ],
         )?;
 
@@ -4717,14 +5331,49 @@ mod tests {
             action_kind("revert.prior.audit"),
             Some((ActionKind::Observe, Some("audit-stage")))
         );
-        assert_eq!(
-            action_kind("revert.prior.nodel"),
-            Some((ActionKind::Verify, Some("auto-correct")))
-        );
+        assert_eq!(action_kind("revert.prior.nodel"), None);
+        assert!(bundle.unassign_diagnostics.iter().any(|d| matches!(
+            d,
+            UnassignDiagnostic::RetainedResidue { setting_key, .. } if setting_key == "prior.nodel"
+        )));
         assert_eq!(
             action_kind("revert.prior.auto"),
             Some((ActionKind::Converge, Some("auto-correct")))
         );
+
+        // Attempting to compile an authenticated prior revision requesting RemoveOnUnassign on a
+        // non-deletable resource must fail closed at document validation.
+        let mut invalid_revisions = revisions.clone();
+        if let Some(rev) = invalid_revisions.get_mut(&("pol.prior.auto".to_owned(), 1))
+            && let Some(setting) = rev.settings.get_mut("prior.nodel")
+        {
+            setting.unassign_behavior = UnassignBehavior::RemoveOnUnassign;
+        }
+        let mut invalid_prior = prior.clone();
+        invalid_prior[2].unassign_behavior = UnassignBehavior::RemoveOnUnassign;
+        let err = compile_policy_plan(&PolicyCompileRequest {
+            tenant_id: tenant_a(),
+            plan_id: "plan.clamp.nodel.invalid".to_owned(),
+            target_scope_id: "dev-01".to_owned(),
+            requested_mode: PolicyLifecycleMode::AutoCorrect,
+            compile_time_unix: 1_000,
+            auto_correct_authorization: Some(&auth),
+            unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: Some("policy-settings"),
+            verified_ownership_ledger: Some(&ledger),
+            scope_tree: &tree,
+            assignments: &assignments,
+            revisions: &invalid_revisions,
+            pinned_schema_attributes: &BTreeSet::new(),
+            target_facts: &BTreeMap::new(),
+            partial_orders: &BTreeMap::new(),
+            prior_managed_settings: &invalid_prior,
+            drift_schedule: DriftSchedule {
+                interval_seconds: 600,
+                jitter_bps: 500,
+            },
+        });
+        assert!(matches!(err, Err(PolicyError::InvalidDocument(_))));
         Ok(())
     }
 
@@ -4741,15 +5390,6 @@ mod tests {
             interval_seconds: 600,
             jitter_bps: 500,
         };
-        let auth = verify_auth_with(
-            "auth-unk",
-            tid.clone(),
-            principal_admin()?,
-            "tenant-root",
-            PolicyLifecycleMode::AutoCorrect,
-            2_000,
-            1_000,
-        )?;
 
         let mut rev_base = single_setting_rev(
             "pol.base",
@@ -4826,6 +5466,16 @@ mod tests {
         revisions.insert(("pol.most".to_owned(), 1), rev_most);
         revisions.insert(("pol.olw.overlap".to_owned(), 1), rev_olw_overlap);
         revisions.insert(("pol.olw.prior".to_owned(), 1), rev_olw_prior);
+        let auth = verify_auth_with(
+            "auth.unk",
+            tid.clone(),
+            principal_admin()?,
+            "dev-01",
+            PolicyLifecycleMode::AutoCorrect,
+            2_000,
+            1_000,
+            approved_from_revisions(&revisions)?,
+        )?;
 
         // Exercise missing fact, null fact, and type-mismatched fact -> all produce TriBool::Unknown.
         let pred_eq = crate::document::TargetPredicate::Eq {
@@ -4978,6 +5628,25 @@ mod tests {
             unassign_behavior: UnassignBehavior::RemoveOnUnassign,
             prior_lifecycle_mode: PolicyLifecycleMode::AutoCorrect,
         }];
+        insert_prior_revision(
+            &mut revisions,
+            tid.clone(),
+            "pol.prior",
+            1,
+            PolicyLifecycleMode::AutoCorrect,
+            ResourceMechanism::LinuxDropIn,
+            &prior_uncertain,
+        );
+        let auth = verify_auth_with(
+            "auth-unk",
+            tid.clone(),
+            principal_admin()?,
+            "tenant-root",
+            PolicyLifecycleMode::AutoCorrect,
+            2_000,
+            1_000,
+            approved_from_revisions(&revisions)?,
+        )?;
         let ledger = make_verified_ledger(tid.clone(), &[("setting.prior.uncertain", "sec-root")])?;
         let asgs_prior = vec![
             PolicyAssignment {
@@ -5287,6 +5956,15 @@ mod tests {
                 prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
             },
         ];
+        insert_prior_revision(
+            &mut revisions,
+            tid.clone(),
+            "pol.prior",
+            1,
+            PolicyLifecycleMode::AuditStage,
+            ResourceMechanism::LinuxDropIn,
+            &priors[..1],
+        );
 
         // Cross-tenant verified ledger fails closed with CrossTenantViolation.
         let other_ledger = make_verified_ledger(tid_b, &[("prior.owned", "sec-root")])?;
@@ -5637,6 +6315,21 @@ mod tests {
             jitter_bps: 500,
         };
 
+        let mut rev = single_setting_rev(
+            "pol.auto",
+            1,
+            "setting.auto",
+            PolicyValue::Bool(true),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "res.auto",
+        )?;
+        rev.lifecycle_mode = PolicyLifecycleMode::AutoCorrect;
+        let mut revisions = BTreeMap::new();
+        revisions.insert(("pol.auto".to_owned(), 1), rev);
+        let approved = approved_from_revisions(&revisions)?;
+
         // canonical_payload_digest validation guards.
         let mut raw = AutoCorrectAuthorization {
             authorization_id: "auth-sign-1".to_owned(),
@@ -5645,12 +6338,13 @@ mod tests {
             scope_id: "tenant-root".to_owned(),
             max_mode: PolicyLifecycleMode::AutoCorrect,
             expires_at_unix: 5_000,
+            approved_revisions: approved.clone(),
             signature_bytes: Vec::new(),
         };
         let digest = raw.canonical_payload_digest()?;
         assert_eq!(digest.as_bytes().len(), 32);
 
-        // Invalid authorization_id, nil tenant_id, invalid scope_id, and zero expiry rejected.
+        // Invalid authorization_id, nil tenant_id, invalid scope_id, zero expiry, and empty/invalid approved_revisions rejected.
         let mut bad_id = raw.clone();
         bad_id.authorization_id = "BAD AUTH".to_owned();
         assert!(matches!(
@@ -5684,6 +6378,35 @@ mod tests {
             bad_exp.canonical_payload_digest(),
             Err(PolicyError::InvalidDocument(_))
         ));
+        let mut empty_revs = raw.clone();
+        empty_revs.approved_revisions.clear();
+        assert!(matches!(
+            empty_revs.canonical_payload_digest(),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        let mut bad_rev_id = raw.clone();
+        bad_rev_id.approved_revisions = BTreeSet::from([ApprovedPolicyRevision {
+            policy_id: "BAD POLICY".to_owned(),
+            revision: 1,
+            content_digest: sha256(b"bad"),
+        }]);
+        assert!(matches!(
+            bad_rev_id.canonical_payload_digest(),
+            Err(PolicyError::InvalidIdentifier {
+                field: "auto_correct_authorization.approved_revisions.policy_id",
+                ..
+            })
+        ));
+        let mut zero_rev = raw.clone();
+        zero_rev.approved_revisions = BTreeSet::from([ApprovedPolicyRevision {
+            policy_id: "pol.auto".to_owned(),
+            revision: 0,
+            content_digest: sha256(b"zero"),
+        }]);
+        assert!(matches!(
+            zero_rev.canonical_payload_digest(),
+            Err(PolicyError::InvalidDocument(_))
+        ));
 
         // verify() rejects empty signature, tampered signature, and expired/boundary now_unix.
         assert_eq!(
@@ -5713,23 +6436,11 @@ mod tests {
         assert_eq!(verified_a.scope_id(), "tenant-root");
         assert_eq!(verified_a.max_mode(), PolicyLifecycleMode::AutoCorrect);
         assert_eq!(verified_a.expires_at_unix(), 5_000);
+        assert_eq!(verified_a.approved_revisions(), &approved);
         assert_eq!(verified_a.authorization_digest(), digest);
 
         // Plan metadata binds authorization fields so changing authorization_id or expiry
         //    changes canonical plan bytes and plan_digest.
-        let mut rev = single_setting_rev(
-            "pol.auto",
-            1,
-            "setting.auto",
-            PolicyValue::Bool(true),
-            MergeOperator::OrderedLastWriter,
-            ResourceMechanism::LinuxDropIn,
-            "sec-root",
-            "res.auto",
-        )?;
-        rev.lifecycle_mode = PolicyLifecycleMode::AutoCorrect;
-        let mut revisions = BTreeMap::new();
-        revisions.insert(("pol.auto".to_owned(), 1), rev);
         let assignments = vec![PolicyAssignment {
             assignment_id: "asg.auto".to_owned(),
             tenant_id: tid.clone(),
@@ -5748,6 +6459,7 @@ mod tests {
             PolicyLifecycleMode::AutoCorrect,
             5_000,
             1_000,
+            approved,
         )?;
         assert_ne!(
             verified_a.authorization_digest(),
@@ -6219,6 +6931,855 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn compiler_rejects_non_leaf_target_scope_and_admits_user_leaf()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let tree = ScopeTree::new(
+            tid.clone(),
+            vec![
+                ScopeNode {
+                    scope_id: "tenant-root".to_owned(),
+                    tenant_id: tid.clone(),
+                    kind: ScopeKind::Tenant,
+                    parent_id: None,
+                    block_inheritance: false,
+                },
+                ScopeNode {
+                    scope_id: "site-hospital".to_owned(),
+                    tenant_id: tid.clone(),
+                    kind: ScopeKind::Site,
+                    parent_id: Some("tenant-root".to_owned()),
+                    block_inheritance: false,
+                },
+                ScopeNode {
+                    scope_id: "user-alice".to_owned(),
+                    tenant_id: tid.clone(),
+                    kind: ScopeKind::User,
+                    parent_id: Some("site-hospital".to_owned()),
+                    block_inheritance: false,
+                },
+            ],
+        )?;
+        let rev = single_setting_rev(
+            "pol.base",
+            1,
+            "setting.base",
+            PolicyValue::Bool(true),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "res.base",
+        )?;
+        let revisions = BTreeMap::from([(("pol.base".to_owned(), 1), rev)]);
+        let assignments = vec![PolicyAssignment {
+            assignment_id: "asg.base".to_owned(),
+            tenant_id: tid.clone(),
+            scope_id: "site-hospital".to_owned(),
+            link_order: 1,
+            enforced: false,
+            policy_id: "pol.base".to_owned(),
+            policy_revision: 1,
+            target_predicate: None,
+        }];
+        let schedule = DriftSchedule {
+            interval_seconds: 600,
+            jitter_bps: 500,
+        };
+        for container in ["tenant-root", "site-hospital"] {
+            assert!(matches!(
+                compile_policy_plan(&PolicyCompileRequest {
+                    tenant_id: tid.clone(),
+                    plan_id: "plan.container".to_owned(),
+                    target_scope_id: container.to_owned(),
+                    requested_mode: PolicyLifecycleMode::AuditStage,
+                    compile_time_unix: 1_000,
+                    auto_correct_authorization: None,
+                    unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                    ownership_scope_family: None,
+                    verified_ownership_ledger: None,
+                    scope_tree: &tree,
+                    assignments: &assignments,
+                    revisions: &revisions,
+                    pinned_schema_attributes: &BTreeSet::new(),
+                    target_facts: &BTreeMap::new(),
+                    partial_orders: &BTreeMap::new(),
+                    prior_managed_settings: &[],
+                    drift_schedule: schedule,
+                }),
+                Err(PolicyError::InvalidScopeTree(_))
+            ));
+        }
+        let user_bundle = compile_policy_plan(&PolicyCompileRequest {
+            tenant_id: tid,
+            plan_id: "plan.user".to_owned(),
+            target_scope_id: "user-alice".to_owned(),
+            requested_mode: PolicyLifecycleMode::AuditStage,
+            compile_time_unix: 1_000,
+            auto_correct_authorization: None,
+            unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: None,
+            verified_ownership_ledger: None,
+            scope_tree: &tree,
+            assignments: &assignments,
+            revisions: &revisions,
+            pinned_schema_attributes: &BTreeSet::new(),
+            target_facts: &BTreeMap::new(),
+            partial_orders: &BTreeMap::new(),
+            prior_managed_settings: &[],
+            drift_schedule: schedule,
+        })?;
+        assert_eq!(user_bundle.target_scope_id, "user-alice");
+        Ok(())
+    }
+
+    #[test]
+    fn auto_correct_clamps_uncovered_revisions_and_uncovered_reverts_to_audit_stage()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let tree = sample_tree()?;
+        let schedule = DriftSchedule {
+            interval_seconds: 600,
+            jitter_bps: 500,
+        };
+        let mut rev_approved = single_setting_rev(
+            "pol.approved",
+            1,
+            "setting.approved",
+            PolicyValue::Bool(true),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "res.approved",
+        )?;
+        rev_approved.lifecycle_mode = PolicyLifecycleMode::AutoCorrect;
+        let mut rev_unapproved = single_setting_rev(
+            "pol.unapproved",
+            1,
+            "setting.unapproved",
+            PolicyValue::Bool(true),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "res.unapproved",
+        )?;
+        rev_unapproved.lifecycle_mode = PolicyLifecycleMode::AutoCorrect;
+
+        let prior = vec![PriorManagedSetting {
+            setting_key: "prior.uncovered".to_owned(),
+            schema_pin: make_pin("res.prior.uncovered"),
+            owner: "sec-root".to_owned(),
+            unassign_behavior: UnassignBehavior::RemoveOnUnassign,
+            prior_lifecycle_mode: PolicyLifecycleMode::AutoCorrect,
+        }];
+        let mut revisions = BTreeMap::new();
+        revisions.insert(("pol.approved".to_owned(), 1), rev_approved.clone());
+        revisions.insert(("pol.unapproved".to_owned(), 1), rev_unapproved);
+        insert_prior_revision(
+            &mut revisions,
+            tid.clone(),
+            "pol.prior",
+            1,
+            PolicyLifecycleMode::AutoCorrect,
+            ResourceMechanism::LinuxDropIn,
+            &prior,
+        );
+        let ledger = make_verified_ledger(tid.clone(), &[("prior.uncovered", "sec-root")])?;
+
+        // Authorize ONLY pol.approved@1 with its exact content digest.
+        let only_approved = BTreeSet::from([ApprovedPolicyRevision {
+            policy_id: "pol.approved".to_owned(),
+            revision: 1,
+            content_digest: rev_approved.content_digest()?,
+        }]);
+        let auth = verify_auth_with(
+            "auth-scoped",
+            tid.clone(),
+            principal_admin()?,
+            "tenant-root",
+            PolicyLifecycleMode::AutoCorrect,
+            2_000,
+            1_000,
+            only_approved,
+        )?;
+        let assignments = vec![
+            PolicyAssignment {
+                assignment_id: "asg.approved".to_owned(),
+                tenant_id: tid.clone(),
+                scope_id: "site-hospital".to_owned(),
+                link_order: 1,
+                enforced: false,
+                policy_id: "pol.approved".to_owned(),
+                policy_revision: 1,
+                target_predicate: None,
+            },
+            PolicyAssignment {
+                assignment_id: "asg.unapproved".to_owned(),
+                tenant_id: tid.clone(),
+                scope_id: "site-hospital".to_owned(),
+                link_order: 2,
+                enforced: false,
+                policy_id: "pol.unapproved".to_owned(),
+                policy_revision: 1,
+                target_predicate: None,
+            },
+        ];
+        let bundle = compile_policy_plan(&PolicyCompileRequest {
+            tenant_id: tid,
+            plan_id: "plan.revbound".to_owned(),
+            target_scope_id: "dev-01".to_owned(),
+            requested_mode: PolicyLifecycleMode::AutoCorrect,
+            compile_time_unix: 1_000,
+            auto_correct_authorization: Some(&auth),
+            unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: Some("policy-settings"),
+            verified_ownership_ledger: Some(&ledger),
+            scope_tree: &tree,
+            assignments: &assignments,
+            revisions: &revisions,
+            pinned_schema_attributes: &BTreeSet::new(),
+            target_facts: &BTreeMap::new(),
+            partial_orders: &BTreeMap::new(),
+            prior_managed_settings: &prior,
+            drift_schedule: schedule,
+        })?;
+        let actions = &bundle.compiled_plan.snapshot().actions;
+        assert!(
+            actions.iter().any(
+                |a| a.action_id == "setting.setting.approved" && a.kind == ActionKind::Converge
+            )
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| a.action_id == "setting.setting.unapproved"
+                    && a.kind == ActionKind::Observe)
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| a.action_id == "revert.prior.uncovered" && a.kind == ActionKind::Observe)
+        );
+        assert_eq!(
+            bundle
+                .effective_settings
+                .get("setting.unapproved")
+                .map(|s| s.effective_lifecycle_mode),
+            Some(PolicyLifecycleMode::AuditStage)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn prior_managed_settings_fail_closed_on_tampering_and_cross_compilation_mechanism_switch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let tree = sample_tree()?;
+        let schedule = DriftSchedule {
+            interval_seconds: 600,
+            jitter_bps: 500,
+        };
+        let rev_active = single_setting_rev(
+            "pol.active",
+            1,
+            "setting.active",
+            PolicyValue::Bool(true),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "res.active",
+        )?;
+        let authentic_prior = PriorManagedSetting {
+            setting_key: "prior.managed".to_owned(),
+            schema_pin: make_pin("res.prior.managed"),
+            owner: "sec-root".to_owned(),
+            unassign_behavior: UnassignBehavior::Persist,
+            prior_lifecycle_mode: PolicyLifecycleMode::MonitorOnly,
+        };
+        let mut revisions = BTreeMap::new();
+        revisions.insert(("pol.active".to_owned(), 1), rev_active);
+        let ledger = make_verified_ledger(tid.clone(), &[("prior.managed", "sec-root")])?;
+        let assignments = vec![PolicyAssignment {
+            assignment_id: "asg.active".to_owned(),
+            tenant_id: tid.clone(),
+            scope_id: "site-hospital".to_owned(),
+            link_order: 1,
+            enforced: false,
+            policy_id: "pol.active".to_owned(),
+            policy_revision: 1,
+            target_predicate: None,
+        }];
+
+        // Missing prior revision in req.revisions fails closed with PrunePreconditionUncertain.
+        assert!(matches!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid.clone(),
+                plan_id: "plan.missing.prior".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: Some("policy-settings"),
+                verified_ownership_ledger: Some(&ledger),
+                scope_tree: &tree,
+                assignments: &assignments,
+                revisions: &revisions,
+                pinned_schema_attributes: &BTreeSet::new(),
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: std::slice::from_ref(&authentic_prior),
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
+
+        insert_prior_revision(
+            &mut revisions,
+            tid.clone(),
+            "pol.prior",
+            1,
+            PolicyLifecycleMode::MonitorOnly,
+            ResourceMechanism::WindowsRegistryAdmx,
+            std::slice::from_ref(&authentic_prior),
+        );
+
+        // Tampered unassign_behavior (Persist -> RemoveOnUnassign), schema_pin, or lifecycle_mode fail closed.
+        let mut spoof_unassign = authentic_prior.clone();
+        spoof_unassign.unassign_behavior = UnassignBehavior::RemoveOnUnassign;
+        let mut spoof_pin = authentic_prior.clone();
+        spoof_pin.schema_pin = make_pin("res.attacker.target");
+        let mut spoof_mode = authentic_prior.clone();
+        spoof_mode.prior_lifecycle_mode = PolicyLifecycleMode::AutoCorrect;
+        for tampered in [spoof_unassign, spoof_pin, spoof_mode] {
+            assert!(matches!(
+                compile_policy_plan(&PolicyCompileRequest {
+                    tenant_id: tid.clone(),
+                    plan_id: "plan.tampered".to_owned(),
+                    target_scope_id: "dev-01".to_owned(),
+                    requested_mode: PolicyLifecycleMode::AuditStage,
+                    compile_time_unix: 1_000,
+                    auto_correct_authorization: None,
+                    unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                    ownership_scope_family: Some("policy-settings"),
+                    verified_ownership_ledger: Some(&ledger),
+                    scope_tree: &tree,
+                    assignments: &assignments,
+                    revisions: &revisions,
+                    pinned_schema_attributes: &BTreeSet::new(),
+                    target_facts: &BTreeMap::new(),
+                    partial_orders: &BTreeMap::new(),
+                    prior_managed_settings: &[tampered],
+                    drift_schedule: schedule,
+                }),
+                Err(PolicyError::PrunePreconditionUncertain(_))
+            ));
+        }
+
+        // Cross-compilation GP -> MDM/CSP mechanism transition on the same setting fails closed
+        // even when caller omits prior_managed_settings!
+        let rev_csp = single_setting_rev(
+            "pol.csp",
+            1,
+            "prior.managed",
+            PolicyValue::Bool(true),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::WindowsPolicyCsp,
+            "sec-root",
+            "res.prior.managed",
+        )?;
+        revisions.insert(("pol.csp".to_owned(), 1), rev_csp);
+        let csp_assignments = vec![PolicyAssignment {
+            assignment_id: "asg.csp".to_owned(),
+            tenant_id: tid.clone(),
+            scope_id: "site-hospital".to_owned(),
+            link_order: 1,
+            enforced: false,
+            policy_id: "pol.csp".to_owned(),
+            policy_revision: 1,
+            target_predicate: None,
+        }];
+        assert!(matches!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid,
+                plan_id: "plan.gp.to.csp".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: Some("policy-settings"),
+                verified_ownership_ledger: Some(&ledger),
+                scope_tree: &tree,
+                assignments: &csp_assignments,
+                revisions: &revisions,
+                pinned_schema_attributes: &BTreeSet::new(),
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: &[],
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::MechanismOwnershipConflict { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn prior_authentication_cross_compilation_and_unknown_restrictive_edge_cases()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let tid_b = TenantId::parse("22222222-2222-4222-8222-222222222222")?;
+        let tree = sample_tree()?;
+        let schedule = DriftSchedule {
+            interval_seconds: 600,
+            jitter_bps: 500,
+        };
+
+        // 1. AutoCorrectAuthorization::approved_revisions enforces exact MAX_POLICY_ASSIGNMENTS
+        // bound (MAX succeeds, MAX+1 fails) and covers_revision requires all 3 tuple fields.
+        let mut exact_approved = BTreeSet::new();
+        for idx in 0..crate::scope::MAX_POLICY_ASSIGNMENTS {
+            exact_approved.insert(ApprovedPolicyRevision {
+                policy_id: format!("pol.appr.{idx:04}"),
+                revision: 1,
+                content_digest: sha256(format!("rev-{idx}").as_bytes()),
+            });
+        }
+        let exact_auth = AutoCorrectAuthorization {
+            authorization_id: "auth-exact".to_owned(),
+            tenant_id: tid.clone(),
+            authorized_by: principal_admin()?,
+            scope_id: "tenant-root".to_owned(),
+            max_mode: PolicyLifecycleMode::AutoCorrect,
+            expires_at_unix: 2_000,
+            approved_revisions: exact_approved.clone(),
+            signature_bytes: Vec::new(),
+        };
+        assert!(exact_auth.canonical_payload_digest().is_ok());
+
+        let mut over_approved = exact_approved;
+        over_approved.insert(ApprovedPolicyRevision {
+            policy_id: format!("pol.appr.{:04}", crate::scope::MAX_POLICY_ASSIGNMENTS),
+            revision: 1,
+            content_digest: sha256(b"rev-overflow"),
+        });
+        let over_auth = AutoCorrectAuthorization {
+            authorization_id: "auth-over".to_owned(),
+            tenant_id: tid.clone(),
+            authorized_by: principal_admin()?,
+            scope_id: "tenant-root".to_owned(),
+            max_mode: PolicyLifecycleMode::AutoCorrect,
+            expires_at_unix: 2_000,
+            approved_revisions: over_approved,
+            signature_bytes: Vec::new(),
+        };
+        assert!(matches!(
+            over_auth.canonical_payload_digest(),
+            Err(PolicyError::BoundExceeded {
+                collection: "auto_correct_authorization.approved_revisions",
+                ..
+            })
+        ));
+        let good_digest = sha256(b"rev-good");
+        let wrong_digest = sha256(b"rev-wrong");
+        let verified_single = verify_auth_with(
+            "auth-single",
+            tid.clone(),
+            principal_admin()?,
+            "tenant-root",
+            PolicyLifecycleMode::AutoCorrect,
+            2_000,
+            1_000,
+            BTreeSet::from([ApprovedPolicyRevision {
+                policy_id: "pol.only".to_owned(),
+                revision: 3,
+                content_digest: good_digest,
+            }]),
+        )?;
+        assert!(verified_single.covers_revision("pol.only", 3, &good_digest));
+        assert!(!verified_single.covers_revision("pol.only", 3, &wrong_digest));
+        assert!(!verified_single.covers_revision("pol.only", 4, &good_digest));
+        assert!(!verified_single.covers_revision("pol.other", 3, &good_digest));
+        assert!(!verified_single.covers_revision("pol.only", 4, &wrong_digest));
+        assert!(!verified_single.covers_revision("pol.other", 3, &wrong_digest));
+        assert!(!verified_single.covers_revision("pol.other", 4, &good_digest));
+
+        // 2. verify_no_unknown_restrictive_assignments fails closed on missing assignment or revision.
+        let schema_attrs = BTreeSet::from(["os.family".to_owned()]);
+        let rev_ok = single_setting_rev(
+            "pol.base.ok",
+            1,
+            "setting.base.ok",
+            PolicyValue::Bool(true),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "res.base.ok",
+        )?;
+        let rev_unknown = single_setting_rev(
+            "pol.unknown",
+            1,
+            "setting.unknown",
+            PolicyValue::Bool(true),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "res.unknown",
+        )?;
+        let mut unk_revs = BTreeMap::new();
+        unk_revs.insert(("pol.base.ok".to_owned(), 1), rev_ok);
+        unk_revs.insert(("pol.unknown".to_owned(), 1), rev_unknown);
+        let unk_assignments = vec![
+            PolicyAssignment {
+                assignment_id: "asg.base.ok".to_owned(),
+                tenant_id: tid.clone(),
+                scope_id: "site-hospital".to_owned(),
+                link_order: 1,
+                enforced: false,
+                policy_id: "pol.base.ok".to_owned(),
+                policy_revision: 1,
+                target_predicate: None,
+            },
+            PolicyAssignment {
+                assignment_id: "asg.unknown".to_owned(),
+                tenant_id: tid.clone(),
+                scope_id: "site-hospital".to_owned(),
+                link_order: 2,
+                enforced: false,
+                policy_id: "pol.unknown".to_owned(),
+                policy_revision: 1,
+                target_predicate: Some(crate::document::TargetPredicate::Eq {
+                    attribute: "os.family".to_owned(),
+                    expected: AttributeValue::Text("linux".to_owned()),
+                }),
+            },
+        ];
+        let unowned_prior = PriorManagedSetting {
+            setting_key: "setting.unknown".to_owned(),
+            schema_pin: make_pin("res.unknown"),
+            owner: "sec-root".to_owned(),
+            unassign_behavior: UnassignBehavior::RemoveOnUnassign,
+            prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
+        };
+        let unk_bundle = compile_policy_plan(&PolicyCompileRequest {
+            tenant_id: tid.clone(),
+            plan_id: "plan.unk.edges".to_owned(),
+            target_scope_id: "dev-01".to_owned(),
+            requested_mode: PolicyLifecycleMode::AuditStage,
+            compile_time_unix: 1_000,
+            auto_correct_authorization: None,
+            unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: None,
+            verified_ownership_ledger: None,
+            scope_tree: &tree,
+            assignments: &unk_assignments,
+            revisions: &unk_revs,
+            pinned_schema_attributes: &schema_attrs,
+            target_facts: &BTreeMap::new(),
+            partial_orders: &BTreeMap::new(),
+            prior_managed_settings: std::slice::from_ref(&unowned_prior),
+            drift_schedule: schedule,
+        })?;
+        // Unowned prior targeted by unknown predicate yields RetainedUncertainTargeting.
+        assert!(unk_bundle.unassign_diagnostics.iter().any(|d| matches!(
+            d,
+            UnassignDiagnostic::RetainedUncertainTargeting { setting_key, .. }
+                if setting_key == "setting.unknown"
+        )));
+        assert!(matches!(
+            verify_no_unknown_restrictive_assignments(&unk_bundle, &[], &unk_revs),
+            Err(PolicyError::InvalidPredicate(_))
+        ));
+        assert!(matches!(
+            verify_no_unknown_restrictive_assignments(
+                &unk_bundle,
+                &unk_assignments,
+                &BTreeMap::new()
+            ),
+            Err(PolicyError::InvalidPredicate(_))
+        ));
+
+        // 3. authenticate_prior_ledger_record error paths: cross-tenant, key mismatch,
+        // missing setting in prior revision, and owner mismatch.
+        let prior_entry = PriorManagedSetting {
+            setting_key: "prior.edge".to_owned(),
+            schema_pin: make_pin("res.prior.edge"),
+            owner: "sec-root".to_owned(),
+            unassign_behavior: UnassignBehavior::Persist,
+            prior_lifecycle_mode: PolicyLifecycleMode::MonitorOnly,
+        };
+        let ledger = make_verified_ledger_with_policies(
+            tid.clone(),
+            "dev-01",
+            "policy-settings",
+            &[("prior.edge", "sec-root", "pol.prior.edge", 1)],
+        )?;
+        let rev_base = single_setting_rev(
+            "pol.base.edge",
+            1,
+            "setting.other",
+            PolicyValue::Bool(true),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "res.other",
+        )?;
+        let base_assignments = vec![PolicyAssignment {
+            assignment_id: "asg.base.edge".to_owned(),
+            tenant_id: tid.clone(),
+            scope_id: "site-hospital".to_owned(),
+            link_order: 1,
+            enforced: false,
+            policy_id: "pol.base.edge".to_owned(),
+            policy_revision: 1,
+            target_predicate: None,
+        }];
+
+        // 3a. Cross-tenant prior revision.
+        let mut revs_xt = BTreeMap::new();
+        revs_xt.insert(("pol.base.edge".to_owned(), 1), rev_base.clone());
+        insert_prior_revision(
+            &mut revs_xt,
+            tid_b,
+            "pol.prior.edge",
+            1,
+            PolicyLifecycleMode::MonitorOnly,
+            ResourceMechanism::LinuxDropIn,
+            std::slice::from_ref(&prior_entry),
+        );
+        assert!(matches!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid.clone(),
+                plan_id: "plan.prior.xt".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: Some("policy-settings"),
+                verified_ownership_ledger: Some(&ledger),
+                scope_tree: &tree,
+                assignments: &base_assignments,
+                revisions: &revs_xt,
+                pinned_schema_attributes: &BTreeSet::new(),
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: std::slice::from_ref(&prior_entry),
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::CrossTenantViolation)
+        ));
+
+        // 3b. Prior revision map key mismatch (policy_id and revision).
+        for (bad_id, bad_rev) in [("pol.wrong.id", 1_u64), ("pol.prior.edge", 2_u64)] {
+            let mut revs_km = BTreeMap::new();
+            revs_km.insert(("pol.base.edge".to_owned(), 1), rev_base.clone());
+            insert_prior_revision(
+                &mut revs_km,
+                tid.clone(),
+                "pol.prior.edge",
+                1,
+                PolicyLifecycleMode::MonitorOnly,
+                ResourceMechanism::LinuxDropIn,
+                std::slice::from_ref(&prior_entry),
+            );
+            if let Some(rev) = revs_km.get_mut(&("pol.prior.edge".to_owned(), 1)) {
+                rev.policy_id = bad_id.to_owned();
+                rev.revision = bad_rev;
+            }
+            assert!(matches!(
+                compile_policy_plan(&PolicyCompileRequest {
+                    tenant_id: tid.clone(),
+                    plan_id: "plan.prior.km".to_owned(),
+                    target_scope_id: "dev-01".to_owned(),
+                    requested_mode: PolicyLifecycleMode::AuditStage,
+                    compile_time_unix: 1_000,
+                    auto_correct_authorization: None,
+                    unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                    ownership_scope_family: Some("policy-settings"),
+                    verified_ownership_ledger: Some(&ledger),
+                    scope_tree: &tree,
+                    assignments: &base_assignments,
+                    revisions: &revs_km,
+                    pinned_schema_attributes: &BTreeSet::new(),
+                    target_facts: &BTreeMap::new(),
+                    partial_orders: &BTreeMap::new(),
+                    prior_managed_settings: std::slice::from_ref(&prior_entry),
+                    drift_schedule: schedule,
+                }),
+                Err(PolicyError::InvalidDocument(_))
+            ));
+        }
+
+        // 3c. Prior revision does not define the ledger's setting_key.
+        let mut revs_noset = BTreeMap::new();
+        revs_noset.insert(("pol.base.edge".to_owned(), 1), rev_base.clone());
+        let other_prior = PriorManagedSetting {
+            setting_key: "prior.different".to_owned(),
+            schema_pin: make_pin("res.prior.different"),
+            owner: "sec-root".to_owned(),
+            unassign_behavior: UnassignBehavior::Persist,
+            prior_lifecycle_mode: PolicyLifecycleMode::MonitorOnly,
+        };
+        insert_prior_revision(
+            &mut revs_noset,
+            tid.clone(),
+            "pol.prior.edge",
+            1,
+            PolicyLifecycleMode::MonitorOnly,
+            ResourceMechanism::LinuxDropIn,
+            std::slice::from_ref(&other_prior),
+        );
+        assert!(matches!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid.clone(),
+                plan_id: "plan.prior.noset".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: Some("policy-settings"),
+                verified_ownership_ledger: Some(&ledger),
+                scope_tree: &tree,
+                assignments: &base_assignments,
+                revisions: &revs_noset,
+                pinned_schema_attributes: &BTreeSet::new(),
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: std::slice::from_ref(&prior_entry),
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
+
+        // 3d. Prior setting owner differs from ledger owner.
+        let mut revs_own = BTreeMap::new();
+        revs_own.insert(("pol.base.edge".to_owned(), 1), rev_base.clone());
+        let wrong_owner_prior = PriorManagedSetting {
+            setting_key: "prior.edge".to_owned(),
+            schema_pin: make_pin("res.prior.edge"),
+            owner: "sec-other".to_owned(),
+            unassign_behavior: UnassignBehavior::Persist,
+            prior_lifecycle_mode: PolicyLifecycleMode::MonitorOnly,
+        };
+        insert_prior_revision(
+            &mut revs_own,
+            tid.clone(),
+            "pol.prior.edge",
+            1,
+            PolicyLifecycleMode::MonitorOnly,
+            ResourceMechanism::LinuxDropIn,
+            std::slice::from_ref(&wrong_owner_prior),
+        );
+        assert!(matches!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid.clone(),
+                plan_id: "plan.prior.owner".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: Some("policy-settings"),
+                verified_ownership_ledger: Some(&ledger),
+                scope_tree: &tree,
+                assignments: &base_assignments,
+                revisions: &revs_own,
+                pinned_schema_attributes: &BTreeSet::new(),
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: std::slice::from_ref(&prior_entry),
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
+
+        // 4. Cross-compilation resource transition and single-owner mechanism owner transition
+        // (exercising both unowned prior_managed_settings and authenticated ledger paths).
+        let rev_ddm = single_setting_rev(
+            "pol.ddm.now",
+            1,
+            "setting.ddm",
+            PolicyValue::Bool(true),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::MacOsProfileDdm,
+            "owner-new",
+            "res.ddm.v2",
+        )?;
+        let mut ddm_revs = BTreeMap::new();
+        ddm_revs.insert(("pol.ddm.now".to_owned(), 1), rev_ddm);
+        let ddm_assignments = vec![PolicyAssignment {
+            assignment_id: "asg.ddm".to_owned(),
+            tenant_id: tid.clone(),
+            scope_id: "site-hospital".to_owned(),
+            link_order: 1,
+            enforced: false,
+            policy_id: "pol.ddm.now".to_owned(),
+            policy_revision: 1,
+            target_predicate: None,
+        }];
+        let prior_res_drift = PriorManagedSetting {
+            setting_key: "setting.ddm".to_owned(),
+            schema_pin: make_pin("res.ddm.v1"),
+            owner: "owner-new".to_owned(),
+            unassign_behavior: UnassignBehavior::Persist,
+            prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
+        };
+        assert!(matches!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid.clone(),
+                plan_id: "plan.res.drift".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: None,
+                verified_ownership_ledger: None,
+                scope_tree: &tree,
+                assignments: &ddm_assignments,
+                revisions: &ddm_revs,
+                pinned_schema_attributes: &BTreeSet::new(),
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: &[prior_res_drift],
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::MechanismOwnershipConflict { .. })
+        ));
+        let prior_owner_drift = PriorManagedSetting {
+            setting_key: "setting.ddm".to_owned(),
+            schema_pin: make_pin("res.ddm.v2"),
+            owner: "owner-old".to_owned(),
+            unassign_behavior: UnassignBehavior::Persist,
+            prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
+        };
+        assert!(matches!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid,
+                plan_id: "plan.owner.drift".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: None,
+                verified_ownership_ledger: None,
+                scope_tree: &tree,
+                assignments: &ddm_assignments,
+                revisions: &ddm_revs,
+                pinned_schema_attributes: &BTreeSet::new(),
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: &[prior_owner_drift],
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::MechanismOwnershipConflict { .. })
+        ));
         Ok(())
     }
 }

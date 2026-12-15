@@ -419,6 +419,9 @@ impl ScopeTree {
                     assignment.assignment_id, assignment.scope_id
                 )));
             }
+            if let Some(predicate) = &assignment.target_predicate {
+                predicate.validate(pinned_schema_attributes)?;
+            }
 
             let Some(&scope_depth) = depth_by_scope.get(assignment.scope_id.as_str()) else {
                 skipped.push(SkippedAssignment {
@@ -1243,10 +1246,27 @@ mod tests {
             Err(PolicyError::InvalidScopeTree(_))
         ));
 
-        // Invalid predicate propagates InvalidPredicate
+        // Invalid predicate propagates InvalidPredicate (including on off-path assignments).
         let bad_pred = PolicyAssignment {
             target_predicate: Some(TargetPredicate::Eq {
                 attribute: "unpinned.attr".to_owned(),
+                expected: AttributeValue::Bool(true),
+            }),
+            ..base.clone()
+        };
+        assert!(matches!(
+            tree.resolve_assignments(
+                "dev-workstation-01",
+                &[bad_pred],
+                &empty_schema,
+                &empty_facts
+            ),
+            Err(PolicyError::InvalidPredicate(_))
+        ));
+        let bad_off_path_pred = PolicyAssignment {
+            scope_id: "site-lyon".to_owned(),
+            target_predicate: Some(TargetPredicate::Eq {
+                attribute: "unpinned.off_path".to_owned(),
                 expected: AttributeValue::Bool(true),
             }),
             ..base
@@ -1254,7 +1274,7 @@ mod tests {
         assert!(matches!(
             tree.resolve_assignments(
                 "dev-workstation-01",
-                &[bad_pred],
+                &[bad_off_path_pred],
                 &empty_schema,
                 &empty_facts
             ),
