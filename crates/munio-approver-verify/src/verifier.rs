@@ -109,6 +109,15 @@ impl ReplayKey {
 /// transactional unique constraints on both `(tenant_id, ceremony_id)` and `subject_digest`
 /// persisted across restarts and replicas). [`ReplayGuard`] is an in-memory implementation
 /// intended only for single-process tests and ephemeral harnesses.
+///
+/// # Retention Horizon Obligation
+///
+/// Durable [`ReplayStore`] implementations MUST retain every consumed `(tenant_id, ceremony_id,
+/// subject_digest)` record for at least the entire active and recovery lifetime of any committed
+/// operation authorization referencing that [`ReplayKey`] (including multi-action plans,
+/// post-reboot resumes, and crash-recovery replays). Premature garbage collection while a
+/// referenced operation remains active causes [`Self::is_exact_pair_consumed`] to return `false`
+/// and fail closed on subsequent step-permit consumption.
 pub trait ReplayStore {
     /// Check whether `key` (or its `(tenant_id, ceremony_id)` or `subject_digest`) has already
     /// been consumed.
@@ -122,10 +131,12 @@ pub trait ReplayStore {
     /// recorded as consumed (distinguishing an exact match from an unrelated collision on only
     /// `ceremony_id` or only `subject_digest`).
     ///
-    /// **Implementor migration note:** Every [`ReplayStore`] implementation must track the full
-    /// `(tenant_id, ceremony_id, subject_digest)` tuple alongside its per-ceremony and per-subject
-    /// uniqueness indexes so exact-pair lookup cannot be spoofed by independent collisions on
-    /// `ceremony_id` and `subject_digest` from two unrelated prior consumptions.
+    /// **Implementor migration and retention note:** Every [`ReplayStore`] implementation must
+    /// track the full `(tenant_id, ceremony_id, subject_digest)` tuple alongside its per-ceremony
+    /// and per-subject uniqueness indexes so exact-pair lookup cannot be spoofed by independent
+    /// collisions on `ceremony_id` and `subject_digest` from two unrelated prior consumptions, and
+    /// MUST retain the exact-pair tombstone for at least as long as any committed operation
+    /// authorization citing `key` remains valid or recoverable.
     ///
     /// # Errors
     ///

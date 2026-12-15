@@ -800,9 +800,24 @@ pub enum WorkItemOrigin {
 /// [`fmt::Debug`] output and overwrites its canonical JSON bytes (including allocated spare
 /// capacity) with zeros on [`Drop`].
 ///
-/// Every transient parsed representation created during construction or scoped inspection is held
-/// in an internal scrub-on-drop guard so decrypted plan strings, map keys, and canonical buffers
-/// are overwritten on both success and error paths.
+/// Every retained parsed representation created during construction or scoped inspection is held
+/// in an internal scrub-on-drop guard so owned decrypted plan strings, map keys, and canonical
+/// buffers are overwritten on both success and error paths.
+///
+/// # Best-Effort Heap Scrubbing Boundary
+///
+/// Scrubbing is best-effort within pure safe Rust (`#![forbid(unsafe_code)]`) without a custom
+/// zeroizing global allocator:
+/// - owned final allocations held by [`ZeroizingSealedPlan`], [`VerifiedPlanAction`],
+///   [`VerifiedConnectorTargetBinding`], and internal scrub guards are explicitly overwritten
+///   across full allocated capacity before deallocation;
+/// - transient allocations created inside the generic MCJ-1 parser (for example intermediate
+///   `String` buffer growths during JSON string unescaping, or parser-local buffers dropped on
+///   malformed-input parse errors before handing values to the outer scrub guard) cannot be
+///   intercepted or scrubbed by this wrapper; and
+/// - callers that invoke [`VerifiedConnectorTargetBinding::to_json_value`] obtain ordinary
+///   unscrubbed [`JsonValue`] copies and must avoid calling that helper on sensitive sealed
+///   verification paths.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ZeroizingSealedPlan {
     canonical_json_bytes: Vec<u8>,
@@ -1076,13 +1091,37 @@ impl WorkItemVerificationContext<'_> {
 /// legacy_mechanism_exception_id)` inside the plan prevents substituting an unsigned
 /// [`crate::aggregates::ConnectorProfile`], silently attaching a transport or legacy-mechanism
 /// exception not approved by the plan, or rerouting an authorized step to another same-tenant host.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Custom [`fmt::Debug`] redacts sealed endpoint and exception identifiers so plaintext target
+/// details never leak into diagnostic logs.
+#[derive(Clone, PartialEq, Eq)]
 pub struct VerifiedConnectorTargetBinding {
     transport: ConnectorTransport,
     host_endpoint: String,
     pinned_host_identity: Option<Sha512Digest>,
     transport_exception_id: Option<String>,
     legacy_mechanism_exception_id: Option<String>,
+}
+
+impl fmt::Debug for VerifiedConnectorTargetBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedConnectorTargetBinding")
+            .field("transport", &self.transport)
+            .field("host_endpoint", &"<redacted>")
+            .field(
+                "has_pinned_host_identity",
+                &self.pinned_host_identity.is_some(),
+            )
+            .field(
+                "has_transport_exception_id",
+                &self.transport_exception_id.is_some(),
+            )
+            .field(
+                "has_legacy_mechanism_exception_id",
+                &self.legacy_mechanism_exception_id.is_some(),
+            )
+            .finish()
+    }
 }
 
 impl VerifiedConnectorTargetBinding {
@@ -1235,7 +1274,10 @@ impl Drop for VerifiedConnectorTargetBinding {
 
 /// Authenticated projection of the single approved [`munio_contracts::plan::PlanAction`] bound to a
 /// [`VerifiedWorkItem`] and its derived [`OperationStepKind`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Custom [`fmt::Debug`] redacts action, target, and nested connector target binding identifiers so
+/// sealed plan content cannot leak when inspected through `VerifiedWorkItem` or permit accessors.
+#[derive(Clone, PartialEq, Eq)]
 pub struct VerifiedPlanAction {
     action_id: String,
     target: String,
@@ -1243,6 +1285,19 @@ pub struct VerifiedPlanAction {
     impact_class: ImpactClass,
     step_kind: OperationStepKind,
     connector_target_binding: Option<VerifiedConnectorTargetBinding>,
+}
+
+impl fmt::Debug for VerifiedPlanAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedPlanAction")
+            .field("action_id", &"<redacted>")
+            .field("target", &"<redacted>")
+            .field("kind", &self.kind)
+            .field("impact_class", &self.impact_class)
+            .field("step_kind", &self.step_kind)
+            .field("connector_target_binding", &self.connector_target_binding)
+            .finish()
+    }
 }
 
 impl VerifiedPlanAction {
@@ -1294,8 +1349,20 @@ impl Drop for VerifiedPlanAction {
 /// Scrub-on-drop wrapper around an authenticated `action_id -> VerifiedPlanAction` projection map
 /// so retained map keys (in addition to every [`VerifiedPlanAction`] value) are overwritten on
 /// drop across both success and error paths.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+///
+/// Custom [`fmt::Debug`] redacts all map keys and values to prevent sealed action details from
+/// leaking into diagnostic output.
+#[derive(Default, Clone, PartialEq, Eq)]
 pub(crate) struct ScrubbingApprovedActions(BTreeMap<String, VerifiedPlanAction>);
+
+impl fmt::Debug for ScrubbingApprovedActions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScrubbingApprovedActions")
+            .field("count", &self.0.len())
+            .field("entries", &"<redacted>")
+            .finish()
+    }
+}
 
 impl ScrubbingApprovedActions {
     pub(crate) const fn new() -> Self {

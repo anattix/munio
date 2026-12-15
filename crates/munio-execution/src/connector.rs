@@ -60,9 +60,9 @@ pub const MAX_BOUND_CREDENTIAL_LIFETIME_SECS: u64 = 3_600;
 pub const ADMITTED_TLS13_HYBRID_PQ_GROUPS: [&str; 3] =
     ["X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKEM1024"];
 
-/// Admitted classical ECDHE named groups permitted strictly under a verified WinRM-HTTPS
-/// transport downgrade exception (TLS 1.2 or newer).
-pub const ADMITTED_TLS_EXCEPTION_CLASSICAL_GROUPS: [&str; 3] = ["X25519", "SecP256r1", "SecP384r1"];
+/// Admitted classical ECDHE named groups (canonical IANA TLS Supported Groups names) permitted
+/// strictly under a verified WinRM-HTTPS transport downgrade exception (TLS 1.2 or newer).
+pub const ADMITTED_TLS_EXCEPTION_CLASSICAL_GROUPS: [&str; 3] = ["x25519", "secp256r1", "secp384r1"];
 
 /// Admitted TLS 1.3 hybrid post-quantum named group for `cnsa-2.0`.
 pub const ADMITTED_CNSA2_TLS13_GROUP: &str = "SecP384r1MLKEM1024";
@@ -1538,10 +1538,32 @@ pub enum OperationAuthorizationStatus {
     Committed,
 }
 
+/// Default crash-recovery TTL (`5` minutes) for uncommitted step-permit reservations in
+/// [`ExecutionPermitLedger`].
+pub const DEFAULT_STEP_PERMIT_RESERVATION_TTL_SECS: u64 = 300;
+
+/// Durable lease-like ownership metadata recorded alongside an uncommitted step-permit
+/// reservation so crashed executors do not strand permits permanently.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepPermitReservation {
+    /// Canonical identifier of the executor that owns this uncommitted reservation.
+    pub owner_executor_id: String,
+    /// Authoritative timestamp (Unix seconds) when the reservation was acquired.
+    pub reserved_at_unix: u64,
+    /// Authoritative expiration timestamp (Unix seconds) after which an uncommitted reservation
+    /// may be reclaimed by [`ExecutionPermitLedger::sweep_expired_reservations`].
+    pub expires_at_unix: u64,
+}
+
 /// Durable operation-level authorization record persisted via a two-phase durable staging protocol
 /// (`Pending` -> quorum consumption -> `Committed`), authorizing subsequent distinct actions in
 /// the same `(tenant_id, operation_id, plan_digest)` and enabling idempotent recovery after
 /// transient persistence faults without deleting or rolling back [`ReplayStore`] entries.
+///
+/// **Retention-horizon invariant:** durable [`ReplayStore`] implementations MUST retain every
+/// consumed `quorum_replay_key` for at least the full active lifetime of any committed
+/// [`OperationAuthorizationRecord`] referencing it (from `quorum_consumed_at_unix` until the
+/// operation's `auth_bounds` expire and no further steps can execute).
 #[derive(Clone, PartialEq, Eq)]
 pub struct OperationAuthorizationRecord {
     /// Operation-level binding key.
@@ -1554,6 +1576,9 @@ pub struct OperationAuthorizationRecord {
     pub approved_actions: BTreeMap<String, VerifiedPlanAction>,
     /// Replay key of the consumed hardware quorum (present iff quorum was required or supplied).
     pub quorum_replay_key: Option<ReplayKey>,
+    /// Authoritative timestamp (Unix seconds) when `quorum_replay_key` was durably consumed and
+    /// committed (`Some` iff `status == Committed && quorum_replay_key.is_some()`).
+    pub quorum_consumed_at_unix: Option<u64>,
     /// Durability phase (`Pending` until quorum consumption and finalization both succeed).
     pub status: OperationAuthorizationStatus,
 }
@@ -1575,6 +1600,7 @@ impl fmt::Debug for OperationAuthorizationRecord {
             .field("approved_action_count", &self.approved_actions.len())
             .field("approved_actions", &"<redacted>")
             .field("quorum_replay_key", &self.quorum_replay_key)
+            .field("quorum_consumed_at_unix", &self.quorum_consumed_at_unix)
             .field("status", &self.status)
             .finish()
     }
@@ -1629,8 +1655,8 @@ pub struct ReconciliationDecisionRecord {
 }
 
 /// Monotonic durable progress watermark persisted in [`ExecutionPermitLedger`] alongside
-/// permit-backed [`ExecutionRuntime`] transitions so stale or rolled-back snapshots are rejected
-/// fail-closed on rehydration.
+/// permit-backed [`ExecutionRuntime`] transitions so stale, rolled-back, or rewritten snapshots
+/// are rejected fail-closed on rehydration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeProgressWatermark {
     /// Highest recorded execution attempt number.
@@ -1639,6 +1665,9 @@ pub struct RuntimeProgressWatermark {
     pub history_len: usize,
     /// Lifecycle state recorded at `(attempt, history_len)`.
     pub last_state: ExecutionState,
+    /// Domain-separated SHA-512 digest over `(initial_state, initial_attempt, history)` computed
+    /// via [`crate::runtime::compute_runtime_history_digest`].
+    pub history_digest: Sha512Digest,
 }
 
 /// Lease-independent durable destructive-effect guard record maintained by
@@ -1680,6 +1709,13 @@ const fn destructive_status_rank(status: DestructiveEffectStatus) -> u8 {
 /// Durable or in-memory atomic ledger coordinating operation-scoped quorum authorizations,
 /// per-step single-use permit reservations/commits, lease-independent destructive-effect guards,
 /// and verified reconciliation decisions across multi-action plans and crash recovery.
+///
+/// **Crash-recovery & retention obligations for durable implementations:**
+/// - Uncommitted step-permit and destructive-effect reservations MUST be bounded by an explicit
+///   expiration TTL ([`StepPermitReservation`]) and reclaimed via [`Self::sweep_expired_reservations`]
+///   without ever modifying committed step permits or committed destructive-effect guards.
+/// - Any paired [`ReplayStore`] MUST retain consumed quorum replay entries across the full
+///   lifetime of committed [`OperationAuthorizationRecord`]s referencing them.
 pub trait ExecutionPermitLedger {
     /// Look up an existing durable operation-level authorization record.
     ///
@@ -1708,17 +1744,23 @@ pub trait ExecutionPermitLedger {
     ) -> Result<(), ExecutionError>;
 
     /// Atomically promote a staged [`OperationAuthorizationStatus::Pending`] record for `key` to
-    /// [`OperationAuthorizationStatus::Committed`] once quorum replay consumption succeeds.
+    /// [`OperationAuthorizationStatus::Committed`] once quorum replay consumption succeeds,
+    /// recording `quorum_consumed_at_unix` (`Some` iff the staged record carries a
+    /// `quorum_replay_key`).
     ///
-    /// Must be idempotent if `key` is already `Committed`, and fail closed with
-    /// [`ExecutionError::Conflict`] if no record exists for `key`.
+    /// Must be idempotent if `key` is already `Committed` with the same `quorum_consumed_at_unix`,
+    /// and fail closed with [`ExecutionError::Conflict`] if no record exists or conflicts, or
+    /// [`ExecutionError::Validation`] if `quorum_consumed_at_unix` presence disagrees with
+    /// `quorum_replay_key`.
     ///
     /// # Errors
     ///
-    /// Returns [`ExecutionError::Conflict`] if `key` was not staged or persistence fails.
+    /// Returns [`ExecutionError::Validation`] or [`ExecutionError::Conflict`] if `key` was not
+    /// staged, conflicts, or persistence fails.
     fn finalize_operation_authorization(
         &mut self,
         key: &OperationAuthorizationKey,
+        quorum_consumed_at_unix: Option<u64>,
     ) -> Result<(), ExecutionError>;
 
     /// Atomically check-and-reserve `key` before any quorum consumption occurs.
@@ -1730,6 +1772,42 @@ pub trait ExecutionPermitLedger {
     ///
     /// Returns [`ExecutionError::Conflict`] if `key` is already reserved or committed.
     fn reserve_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError>;
+
+    /// Atomically check-and-reserve `key` with explicit executor ownership and expiration TTL
+    /// (`reservation.expires_at_unix > reservation.reserved_at_unix`) so crashed executors can be
+    /// reclaimed via [`Self::sweep_expired_reservations`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::Validation`] if `reservation.owner_executor_id` is non-canonical
+    /// or `reservation.expires_at_unix <= reservation.reserved_at_unix`, or
+    /// [`ExecutionError::Conflict`] if `key` is already reserved or committed.
+    fn reserve_step_permit_owned(
+        &mut self,
+        key: &StepPermitReplayKey,
+        reservation: StepPermitReservation,
+    ) -> Result<(), ExecutionError>;
+
+    /// Inspect the active uncommitted [`StepPermitReservation`] for `key`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError`] if the durable ledger cannot be queried.
+    fn get_step_permit_reservation(
+        &self,
+        key: &StepPermitReplayKey,
+    ) -> Result<Option<StepPermitReservation>, ExecutionError>;
+
+    /// Reclaim uncommitted step-permit reservations (and any paired uncommitted destructive-effect
+    /// reservations for the same `(action, lease_id)`) whose `expires_at_unix <= now_unix`.
+    ///
+    /// Implementations MUST NEVER alter or delete committed step permits, committed
+    /// destructive-effect guards, or durable operation authorization records.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError`] if durable sweep persistence fails.
+    fn sweep_expired_reservations(&mut self, now_unix: u64) -> Result<usize, ExecutionError>;
 
     /// Transition an active reservation for `key` into a permanently committed step permit.
     ///
@@ -1912,7 +1990,7 @@ pub trait ExecutionPermitLedger {
         recorded_at_unix: u64,
     ) -> Result<ReconciliationDecisionRecord, ExecutionError>;
 
-    /// Look up a durable verified reconciliation decision for `(key, attempt)`.
+    /// Look up a durable verified reconciliation decision for a destructive `(key, attempt)`.
     ///
     /// # Errors
     ///
@@ -1920,6 +1998,18 @@ pub trait ExecutionPermitLedger {
     fn get_reconciliation_decision(
         &self,
         key: &ActionEffectKey,
+        attempt: u32,
+    ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError>;
+
+    /// Look up a durable verified reconciliation decision for a non-destructive lease-scoped
+    /// `(step_key, attempt)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError`] if the durable ledger cannot be queried.
+    fn get_step_reconciliation_decision(
+        &self,
+        key: &StepPermitReplayKey,
         attempt: u32,
     ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError>;
 
@@ -2087,6 +2177,10 @@ pub enum RebootCheckpointUpdate<'a> {
 pub struct RuntimeTransitionCommit<'a> {
     /// Committed step permit key whose progress watermark and optional reboot checkpoint are updated.
     pub step_key: StepPermitReplayKey,
+    /// Expected durable `history_digest` immediately prior to this transition (`None` iff no
+    /// durable watermark exists yet for `step_key`). Enforces compare-and-swap chaining against
+    /// concurrent or forked transition histories.
+    pub previous_history_digest: Option<Sha512Digest>,
     /// Optional destructive-effect guard update to validate and apply atomically.
     pub destructive_update: Option<DurableDestructiveUpdate<'a>>,
     /// Reboot-checkpoint mutation to validate and apply atomically.
@@ -2099,11 +2193,13 @@ pub struct RuntimeTransitionCommit<'a> {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct InMemoryExecutionPermitLedger {
     operations: BTreeMap<OperationAuthorizationKey, OperationAuthorizationRecord>,
-    reserved_steps: BTreeSet<StepPermitReplayKey>,
+    reserved_steps: BTreeMap<StepPermitReplayKey, StepPermitReservation>,
     committed_steps: BTreeSet<StepPermitReplayKey>,
     reserved_destructive_effects: BTreeMap<ActionEffectKey, String>,
     destructive_effects: BTreeMap<ActionEffectKey, DestructiveEffectRecord>,
     reconciliations: BTreeMap<(ActionEffectKey, u32), ReconciliationDecisionRecord>,
+    non_destructive_reconciliations:
+        BTreeMap<(StepPermitReplayKey, u32), ReconciliationDecisionRecord>,
     runtime_progress: BTreeMap<StepPermitReplayKey, RuntimeProgressWatermark>,
     reboot_checkpoints: BTreeMap<StepPermitReplayKey, RebootCheckpoint>,
     finalized_receipts: BTreeMap<StepPermitReplayKey, ExecutionReceipt>,
@@ -2115,11 +2211,12 @@ impl InMemoryExecutionPermitLedger {
     pub const fn new() -> Self {
         Self {
             operations: BTreeMap::new(),
-            reserved_steps: BTreeSet::new(),
+            reserved_steps: BTreeMap::new(),
             committed_steps: BTreeSet::new(),
             reserved_destructive_effects: BTreeMap::new(),
             destructive_effects: BTreeMap::new(),
             reconciliations: BTreeMap::new(),
+            non_destructive_reconciliations: BTreeMap::new(),
             runtime_progress: BTreeMap::new(),
             reboot_checkpoints: BTreeMap::new(),
             finalized_receipts: BTreeMap::new(),
@@ -2161,6 +2258,7 @@ impl InMemoryExecutionPermitLedger {
             && self.reserved_destructive_effects.is_empty()
             && self.destructive_effects.is_empty()
             && self.reconciliations.is_empty()
+            && self.non_destructive_reconciliations.is_empty()
             && self.runtime_progress.is_empty()
             && self.reboot_checkpoints.is_empty()
             && self.finalized_receipts.is_empty()
@@ -2251,7 +2349,7 @@ impl InMemoryExecutionPermitLedger {
         key: &ActionEffectKey,
         witness: &VerifiedReconciliationWitness,
         recorded_at_unix: u64,
-    ) -> Result<(ReconciliationDecisionRecord, bool), ExecutionError> {
+    ) -> Result<(ReconciliationDecisionRecord, Option<StepPermitReplayKey>), ExecutionError> {
         if witness.tenant_id() != &key.tenant_id
             || witness.operation_id() != key.operation_id
             || witness.step_id() != key.action_id
@@ -2287,16 +2385,16 @@ impl InMemoryExecutionPermitLedger {
                 "action target_id does not match durable operation authorization record",
             ));
         }
-        if self
-            .reconciliations
-            .contains_key(&(key.clone(), witness.attempt()))
-        {
-            return Err(ExecutionError::Conflict(
-                "reconciliation decision already recorded for this attempt",
-            ));
-        }
         match approved_action.step_kind() {
             OperationStepKind::Destructive => {
+                if self
+                    .reconciliations
+                    .contains_key(&(key.clone(), witness.attempt()))
+                {
+                    return Err(ExecutionError::Conflict(
+                        "reconciliation decision already recorded for this attempt",
+                    ));
+                }
                 let Some(rec) = self.destructive_effects.get(key) else {
                     return Err(ExecutionError::Conflict(
                         "no durable destructive-effect guard exists for action",
@@ -2331,7 +2429,7 @@ impl InMemoryExecutionPermitLedger {
                         evidence_digest: witness.evidence_digest(),
                         recorded_at_unix,
                     },
-                    true,
+                    None,
                 ))
             }
             OperationStepKind::NonDestructive => {
@@ -2343,27 +2441,27 @@ impl InMemoryExecutionPermitLedger {
                     plan_digest: key.plan_digest,
                     lease_id: witness.lease_id().to_owned(),
                 };
+                if self
+                    .non_destructive_reconciliations
+                    .contains_key(&(witness_step_key.clone(), witness.attempt()))
+                {
+                    return Err(ExecutionError::Conflict(
+                        "reconciliation decision already recorded for this step permit and attempt",
+                    ));
+                }
                 if !self.committed_steps.contains(&witness_step_key) {
                     return Err(ExecutionError::AuthDenied(
                         "non-destructive reconciliation witness lease_id is not a committed step permit",
                     ));
                 }
-                let committed_attempts = u32::try_from(
-                    self.committed_steps
-                        .iter()
-                        .filter(|k| {
-                            k.tenant_id == key.tenant_id
-                                && k.operation_id == key.operation_id
-                                && k.step_id == key.action_id
-                                && k.target_id == key.target_id
-                                && k.plan_digest == key.plan_digest
-                        })
-                        .count(),
-                )
-                .unwrap_or(u32::MAX);
-                if witness.attempt() > committed_attempts {
+                let Some(wm) = self.runtime_progress.get(&witness_step_key) else {
                     return Err(ExecutionError::AuthDenied(
-                        "non-destructive reconciliation witness attempt exceeds committed step permits",
+                        "non-destructive reconciliation witness lacks durable runtime progress for lease",
+                    ));
+                };
+                if witness.attempt() > wm.attempt {
+                    return Err(ExecutionError::AuthDenied(
+                        "non-destructive reconciliation witness attempt exceeds durable runtime progress for lease",
                     ));
                 }
                 Ok((
@@ -2373,7 +2471,7 @@ impl InMemoryExecutionPermitLedger {
                         evidence_digest: witness.evidence_digest(),
                         recorded_at_unix,
                     },
-                    false,
+                    Some(witness_step_key),
                 ))
             }
         }
@@ -2399,7 +2497,8 @@ impl InMemoryExecutionPermitLedger {
                 || (watermark.attempt == prev.attempt && watermark.history_len < prev.history_len)
                 || (watermark.attempt == prev.attempt
                     && watermark.history_len == prev.history_len
-                    && watermark.last_state != prev.last_state))
+                    && (watermark.last_state != prev.last_state
+                        || watermark.history_digest != prev.history_digest)))
         {
             return Err(ExecutionError::Conflict(
                 "runtime progress watermark cannot regress or diverge at equal length",
@@ -2553,6 +2652,11 @@ impl ExecutionPermitLedger for InMemoryExecutionPermitLedger {
                 "stage_pending_operation_authorization requires Pending status",
             ));
         }
+        if record.quorum_consumed_at_unix.is_some() {
+            return Err(ExecutionError::Validation(
+                "pending operation authorization must not carry quorum_consumed_at_unix",
+            ));
+        }
         if let Some(existing) = self.operations.get(&record.key) {
             if *existing == record {
                 return Ok(());
@@ -2568,12 +2672,27 @@ impl ExecutionPermitLedger for InMemoryExecutionPermitLedger {
     fn finalize_operation_authorization(
         &mut self,
         key: &OperationAuthorizationKey,
+        quorum_consumed_at_unix: Option<u64>,
     ) -> Result<(), ExecutionError> {
         let Some(existing) = self.operations.get_mut(key) else {
             return Err(ExecutionError::Conflict(
                 "cannot finalize missing operation authorization record",
             ));
         };
+        if existing.quorum_replay_key.is_some() != quorum_consumed_at_unix.is_some() {
+            return Err(ExecutionError::Validation(
+                "quorum_consumed_at_unix presence must match quorum_replay_key",
+            ));
+        }
+        if existing.status == OperationAuthorizationStatus::Committed {
+            if existing.quorum_consumed_at_unix != quorum_consumed_at_unix {
+                return Err(ExecutionError::Conflict(
+                    "already-committed operation authorization has a different quorum_consumed_at_unix",
+                ));
+            }
+            return Ok(());
+        }
+        existing.quorum_consumed_at_unix = quorum_consumed_at_unix;
         existing.status = OperationAuthorizationStatus::Committed;
         Ok(())
     }
@@ -2584,16 +2703,90 @@ impl ExecutionPermitLedger for InMemoryExecutionPermitLedger {
                 "execution step permit has already been consumed",
             ));
         }
-        if !self.reserved_steps.insert(key.clone()) {
+        if self.reserved_steps.contains_key(key) {
             return Err(ExecutionError::Conflict(
                 "execution step permit is already reserved",
             ));
         }
+        self.reserved_steps.insert(
+            key.clone(),
+            StepPermitReservation {
+                owner_executor_id: String::new(),
+                reserved_at_unix: 0,
+                expires_at_unix: u64::MAX,
+            },
+        );
         Ok(())
     }
 
+    fn reserve_step_permit_owned(
+        &mut self,
+        key: &StepPermitReplayKey,
+        reservation: StepPermitReservation,
+    ) -> Result<(), ExecutionError> {
+        if !is_canonical_identifier(&reservation.owner_executor_id) {
+            return Err(ExecutionError::Validation(
+                "step permit reservation owner_executor_id must be a canonical identifier",
+            ));
+        }
+        if reservation.expires_at_unix <= reservation.reserved_at_unix {
+            return Err(ExecutionError::Validation(
+                "step permit reservation expires_at_unix must exceed reserved_at_unix",
+            ));
+        }
+        if self.committed_steps.contains(key) {
+            return Err(ExecutionError::Conflict(
+                "execution step permit has already been consumed",
+            ));
+        }
+        if self.reserved_steps.contains_key(key) {
+            return Err(ExecutionError::Conflict(
+                "execution step permit is already reserved",
+            ));
+        }
+        self.reserved_steps.insert(key.clone(), reservation);
+        Ok(())
+    }
+
+    fn get_step_permit_reservation(
+        &self,
+        key: &StepPermitReplayKey,
+    ) -> Result<Option<StepPermitReservation>, ExecutionError> {
+        Ok(self.reserved_steps.get(key).cloned())
+    }
+
+    fn sweep_expired_reservations(&mut self, now_unix: u64) -> Result<usize, ExecutionError> {
+        let expired: Vec<StepPermitReplayKey> = self
+            .reserved_steps
+            .iter()
+            .filter_map(|(key, res)| {
+                (res.expires_at_unix < u64::MAX && res.expires_at_unix <= now_unix)
+                    .then_some(key.clone())
+            })
+            .collect();
+        let count = expired.len();
+        for key in expired {
+            self.reserved_steps.remove(&key);
+            let effect_key = ActionEffectKey {
+                tenant_id: key.tenant_id,
+                operation_id: key.operation_id,
+                action_id: key.step_id,
+                target_id: key.target_id,
+                plan_digest: key.plan_digest,
+            };
+            if self
+                .reserved_destructive_effects
+                .get(&effect_key)
+                .is_some_and(|reserved_lease| reserved_lease == &key.lease_id)
+            {
+                self.reserved_destructive_effects.remove(&effect_key);
+            }
+        }
+        Ok(count)
+    }
+
     fn commit_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
-        if !self.reserved_steps.remove(key) {
+        if self.reserved_steps.remove(key).is_none() {
             return Err(ExecutionError::Conflict(
                 "execution step permit reservation is missing",
             ));
@@ -2681,7 +2874,7 @@ impl ExecutionPermitLedger for InMemoryExecutionPermitLedger {
         effect_key: &ActionEffectKey,
         lease_id: &str,
     ) -> Result<DestructiveEffectRecord, ExecutionError> {
-        if !self.reserved_steps.contains(permit_key) {
+        if !self.reserved_steps.contains_key(permit_key) {
             return Err(ExecutionError::Conflict(
                 "execution step permit reservation is missing",
             ));
@@ -2809,14 +3002,22 @@ impl ExecutionPermitLedger for InMemoryExecutionPermitLedger {
         witness: &VerifiedReconciliationWitness,
         recorded_at_unix: u64,
     ) -> Result<ReconciliationDecisionRecord, ExecutionError> {
-        let (decision, clear_destructive) =
+        let (decision, non_destructive_step_key) =
             self.prepare_reconciliation_decision(key, witness, recorded_at_unix)?;
-        if clear_destructive && let Some(rec) = self.destructive_effects.get_mut(key) {
-            rec.reconciliations.push(decision.clone());
-            rec.status = DestructiveEffectStatus::NotStarted;
+        match non_destructive_step_key {
+            None => {
+                if let Some(rec) = self.destructive_effects.get_mut(key) {
+                    rec.reconciliations.push(decision.clone());
+                    rec.status = DestructiveEffectStatus::NotStarted;
+                }
+                self.reconciliations
+                    .insert((key.clone(), witness.attempt()), decision.clone());
+            }
+            Some(step_key) => {
+                self.non_destructive_reconciliations
+                    .insert((step_key, witness.attempt()), decision.clone());
+            }
         }
-        self.reconciliations
-            .insert((key.clone(), witness.attempt()), decision.clone());
         Ok(decision)
     }
 
@@ -2826,6 +3027,17 @@ impl ExecutionPermitLedger for InMemoryExecutionPermitLedger {
         attempt: u32,
     ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
         Ok(self.reconciliations.get(&(key.clone(), attempt)).cloned())
+    }
+
+    fn get_step_reconciliation_decision(
+        &self,
+        key: &StepPermitReplayKey,
+        attempt: u32,
+    ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
+        Ok(self
+            .non_destructive_reconciliations
+            .get(&(key.clone(), attempt))
+            .cloned())
     }
 
     fn record_runtime_progress(
@@ -2878,6 +3090,15 @@ impl ExecutionPermitLedger for InMemoryExecutionPermitLedger {
     ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
         // Validate every precondition read-only before applying any mutation so a rejection
         // leaves zero partial durable state behind.
+        let expected_prev_digest = self
+            .runtime_progress
+            .get(&commit.step_key)
+            .map(|wm| wm.history_digest);
+        if commit.previous_history_digest != expected_prev_digest {
+            return Err(ExecutionError::Conflict(
+                "runtime transition commit previous_history_digest does not match durable watermark",
+            ));
+        }
         self.validate_runtime_progress(&commit.step_key, commit.watermark)?;
         match &commit.reboot_checkpoint {
             RebootCheckpointUpdate::None => {}
@@ -2942,16 +3163,22 @@ impl ExecutionPermitLedger for InMemoryExecutionPermitLedger {
                     witness,
                     ..
                 }),
-                Some((decision, clear_destructive)),
+                Some((decision, non_destructive_step_key)),
             ) => {
-                if clear_destructive
-                    && let Some(rec) = self.destructive_effects.get_mut(&effect_key)
-                {
-                    rec.reconciliations.push(decision.clone());
-                    rec.status = DestructiveEffectStatus::NotStarted;
+                match non_destructive_step_key {
+                    None => {
+                        if let Some(rec) = self.destructive_effects.get_mut(&effect_key) {
+                            rec.reconciliations.push(decision.clone());
+                            rec.status = DestructiveEffectStatus::NotStarted;
+                        }
+                        self.reconciliations
+                            .insert((effect_key, witness.attempt()), decision.clone());
+                    }
+                    Some(step_key) => {
+                        self.non_destructive_reconciliations
+                            .insert((step_key, witness.attempt()), decision.clone());
+                    }
                 }
-                self.reconciliations
-                    .insert((effect_key, witness.attempt()), decision.clone());
                 Some(decision)
             }
             _ => None,
@@ -3210,7 +3437,15 @@ impl ConsumedExecutionPermit {
         // destructive-effect guard) BEFORE touching quorum_replay_store so duplicate, concurrent,
         // or un-reconciled destructive attempts fail immediately without burning an unrelated
         // quorum token.
-        permit_ledger.reserve_step_permit(&replay_key)?;
+        let reservation = StepPermitReservation {
+            owner_executor_id: dispatch_ctx.local_executor_id.to_owned(),
+            reserved_at_unix: dispatch_ctx.now_unix,
+            expires_at_unix: dispatch_ctx
+                .now_unix
+                .checked_add(DEFAULT_STEP_PERMIT_RESERVATION_TTL_SECS)
+                .ok_or(ExecutionError::Lease(LeaseError::ClockUncertaintyOverflow))?,
+        };
+        permit_ledger.reserve_step_permit_owned(&replay_key, reservation)?;
         if derived_step_kind == OperationStepKind::Destructive
             && let Err(err) =
                 permit_ledger.reserve_destructive_effect(&effect_key, parts.lease.lease_id())
@@ -3252,23 +3487,36 @@ impl ConsumedExecutionPermit {
                                 "pending operation authorization approved_actions mismatch",
                             ));
                         }
+                        let consumed_at = if let Some(ref rk) = existing.quorum_replay_key {
+                            if !quorum_replay_store.is_exact_pair_consumed(rk)? {
+                                let Some(mut quorum) = verified_quorum.take() else {
+                                    return Err(ExecutionError::AuthDenied(
+                                        "high-impact step permit requires verified tenant hardware quorum",
+                                    ));
+                                };
+                                let _ =
+                                    quorum.consume(quorum_replay_store, dispatch_ctx.now_unix)?;
+                            }
+                            Some(dispatch_ctx.now_unix)
+                        } else {
+                            None
+                        };
+                        permit_ledger.finalize_operation_authorization(&op_key, consumed_at)?;
+                    } else {
+                        if existing.quorum_replay_key.is_some()
+                            != existing.quorum_consumed_at_unix.is_some()
+                        {
+                            return Err(ExecutionError::AuthDenied(
+                                "committed operation authorization has inconsistent quorum consumption timestamp",
+                            ));
+                        }
                         if let Some(ref rk) = existing.quorum_replay_key
                             && !quorum_replay_store.is_exact_pair_consumed(rk)?
                         {
-                            let Some(mut quorum) = verified_quorum.take() else {
-                                return Err(ExecutionError::AuthDenied(
-                                    "high-impact step permit requires verified tenant hardware quorum",
-                                ));
-                            };
-                            let _ = quorum.consume(quorum_replay_store, dispatch_ctx.now_unix)?;
+                            return Err(ExecutionError::AuthDenied(
+                                "committed operation authorization references an unconsumed quorum replay key",
+                            ));
                         }
-                        permit_ledger.finalize_operation_authorization(&op_key)?;
-                    } else if let Some(ref rk) = existing.quorum_replay_key
-                        && !quorum_replay_store.is_exact_pair_consumed(rk)?
-                    {
-                        return Err(ExecutionError::AuthDenied(
-                            "committed operation authorization references an unconsumed quorum replay key",
-                        ));
                     }
                 }
                 None => {
@@ -3290,19 +3538,22 @@ impl ConsumedExecutionPermit {
                     } else {
                         None
                     };
+                    let has_quorum = quorum_replay_key.is_some();
                     let pending_record = OperationAuthorizationRecord {
                         key: op_key.clone(),
                         impact_class: parts.impact_class,
                         auth_bounds: parts.auth_bounds,
                         approved_actions: parts.approved_actions.into_map(),
                         quorum_replay_key,
+                        quorum_consumed_at_unix: None,
                         status: OperationAuthorizationStatus::Pending,
                     };
                     permit_ledger.stage_pending_operation_authorization(pending_record)?;
                     if let Some(mut quorum) = verified_quorum.take() {
                         let _ = quorum.consume(quorum_replay_store, dispatch_ctx.now_unix)?;
                     }
-                    permit_ledger.finalize_operation_authorization(&op_key)?;
+                    let consumed_at = has_quorum.then_some(dispatch_ctx.now_unix);
+                    permit_ledger.finalize_operation_authorization(&op_key, consumed_at)?;
                 }
             }
             commit_attempted = true;
@@ -3427,6 +3678,107 @@ impl ConsumedExecutionPermit {
     }
 }
 
+/// Opaque crate-internal postcondition verification witness constructed exclusively by
+/// [`execute_agentless_step`] after [`AgentlessConnector::verify_postcondition`] returns
+/// [`PostconditionResult::Verified`] and fresh post-verification horizon checks succeed.
+///
+/// External callers cannot construct or forge this type:
+///
+/// ```compile_fail
+/// use munio_execution::connector::VerifiedPostconditionWitness;
+///
+/// fn cannot_forge(w: VerifiedPostconditionWitness) {
+///     let _ = VerifiedPostconditionWitness { ..w };
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedPostconditionWitness {
+    tenant_id: TenantId,
+    operation_id: String,
+    step_id: String,
+    target_id: String,
+    lease_id: String,
+    plan_digest: Sha512Digest,
+    attempt: u32,
+    evidence_digest: Sha512Digest,
+}
+
+impl VerifiedPostconditionWitness {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Postcondition witness binds tenant, operation, step, target, lease, plan digest, attempt, and evidence digest"
+    )]
+    pub(crate) const fn new(
+        tenant_id: TenantId,
+        operation_id: String,
+        step_id: String,
+        target_id: String,
+        lease_id: String,
+        plan_digest: Sha512Digest,
+        attempt: u32,
+        evidence_digest: Sha512Digest,
+    ) -> Self {
+        Self {
+            tenant_id,
+            operation_id,
+            step_id,
+            target_id,
+            lease_id,
+            plan_digest,
+            attempt,
+            evidence_digest,
+        }
+    }
+
+    /// Owning tenant identifier.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Logical operation identifier.
+    #[must_use]
+    pub fn operation_id(&self) -> &str {
+        &self.operation_id
+    }
+
+    /// Step identifier within the plan.
+    #[must_use]
+    pub fn step_id(&self) -> &str {
+        &self.step_id
+    }
+
+    /// Target identifier bound to the verified step.
+    #[must_use]
+    pub fn target_id(&self) -> &str {
+        &self.target_id
+    }
+
+    /// Execution lease identifier bound to the verified step.
+    #[must_use]
+    pub fn lease_id(&self) -> &str {
+        &self.lease_id
+    }
+
+    /// Canonical plan SHA-512 digest.
+    #[must_use]
+    pub const fn plan_digest(&self) -> Sha512Digest {
+        self.plan_digest
+    }
+
+    /// Attempt number whose postconditions were verified.
+    #[must_use]
+    pub const fn attempt(&self) -> u32 {
+        self.attempt
+    }
+
+    /// SHA-512 digest of the postcondition verification evidence returned by the connector.
+    #[must_use]
+    pub const fn evidence_digest(&self) -> Sha512Digest {
+        self.evidence_digest
+    }
+}
+
 fn check_dispatch_horizon(
     permit: &ConsumedExecutionPermit,
     dispatch_ctx: &DispatchHorizonContext<'_>,
@@ -3542,6 +3894,13 @@ pub fn execute_agentless_step<C: AgentlessConnector, P: DispatchContextProvider>
     runtime: &mut ExecutionRuntime,
     permit_ledger: &mut dyn ExecutionPermitLedger,
 ) -> Result<(ExecutionState, Option<Sha512Digest>), ExecutionError> {
+    let effect_key = ActionEffectKey {
+        tenant_id: permit.tenant_id().clone(),
+        operation_id: permit.operation_id().to_owned(),
+        action_id: permit.step_id().to_owned(),
+        target_id: permit.target_id().to_owned(),
+        plan_digest: permit.plan_digest(),
+    };
     if runtime.tenant_id() != permit.tenant_id()
         || runtime.operation_id() != permit.operation_id()
         || runtime.step_id() != permit.step_id()
@@ -3550,8 +3909,13 @@ pub fn execute_agentless_step<C: AgentlessConnector, P: DispatchContextProvider>
         || runtime.machine().step_kind() != permit.step_kind()
         || runtime.lease_id() != Some(permit.lease().lease_id())
     {
-        return Err(ExecutionError::AuthDenied(
-            "execution runtime does not match consumed execution permit",
+        return Err(abort_unstarted_destructive_on_mismatch(
+            &permit,
+            permit_ledger,
+            &effect_key,
+            ExecutionError::AuthDenied(
+                "execution runtime does not match consumed execution permit",
+            ),
         ));
     }
     if step_input.target_id != permit.target_id()
@@ -3560,17 +3924,15 @@ pub fn execute_agentless_step<C: AgentlessConnector, P: DispatchContextProvider>
         || step_input.plan_digest != permit.plan_digest()
         || step_input.sealed_refs.as_ref() != permit.verified_sealed_refs()
     {
-        return Err(ExecutionError::AuthDenied(
-            "agentless step input does not match consumed execution permit",
+        return Err(abort_unstarted_destructive_on_mismatch(
+            &permit,
+            permit_ledger,
+            &effect_key,
+            ExecutionError::AuthDenied(
+                "agentless step input does not match consumed execution permit",
+            ),
         ));
     }
-    let effect_key = ActionEffectKey {
-        tenant_id: permit.tenant_id().clone(),
-        operation_id: permit.operation_id().to_owned(),
-        action_id: permit.step_id().to_owned(),
-        target_id: permit.target_id().to_owned(),
-        plan_digest: permit.plan_digest(),
-    };
     if permit.step_kind() == OperationStepKind::Destructive {
         let Some(rec) = permit_ledger.get_destructive_effect(&effect_key)? else {
             return Err(ExecutionError::Conflict(
@@ -3873,11 +4235,7 @@ pub fn execute_agentless_step<C: AgentlessConnector, P: DispatchContextProvider>
                 // Durably latch `Applied` (for destructive steps) and record the progress
                 // watermark BEFORE mutating in-memory state or evaluating post-execution horizon
                 // expiry so an already-applied remote action can never be re-run.
-                let _ = runtime.apply_with_durable_progress(
-                    ExecutionEvent::BeginVerify,
-                    permit_ledger,
-                    verify_ts,
-                )?;
+                let _ = runtime.begin_verify_durable(permit_ledger, verify_ts)?;
                 let post_exec_snap = match post_exec_sample {
                     Ok(snap) => {
                         let check_res = (|| -> Result<(), ExecutionError> {
@@ -3999,8 +4357,18 @@ pub fn execute_agentless_step<C: AgentlessConnector, P: DispatchContextProvider>
                                 err,
                             ));
                         }
-                        let st = runtime.apply_with_durable_progress(
-                            ExecutionEvent::PostconditionsVerified,
+                        let witness = VerifiedPostconditionWitness::new(
+                            permit.tenant_id().clone(),
+                            permit.operation_id().to_owned(),
+                            permit.step_id().to_owned(),
+                            permit.target_id().to_owned(),
+                            permit.lease().lease_id().to_owned(),
+                            permit.plan_digest(),
+                            runtime.attempt(),
+                            evidence_digest,
+                        );
+                        let st = runtime.complete_postconditions_verified(
+                            &witness,
                             permit_ledger,
                             finish_ts,
                         )?;
@@ -4059,6 +4427,29 @@ pub fn execute_agentless_step<C: AgentlessConnector, P: DispatchContextProvider>
 
     connector.release(session);
     outcome
+}
+
+fn abort_unstarted_destructive_on_mismatch(
+    permit: &ConsumedExecutionPermit,
+    permit_ledger: &mut dyn ExecutionPermitLedger,
+    effect_key: &ActionEffectKey,
+    primary_err: ExecutionError,
+) -> ExecutionError {
+    if permit.step_kind() != OperationStepKind::Destructive {
+        return primary_err;
+    }
+    let abort_res = match permit_ledger.get_destructive_effect(effect_key) {
+        Ok(Some(rec))
+            if rec.active_lease_id == permit.lease().lease_id()
+                && !rec.execution_started
+                && rec.status == DestructiveEffectStatus::PotentiallyApplied =>
+        {
+            permit_ledger.abort_destructive_prestart(effect_key, permit.lease().lease_id())
+        }
+        Ok(_) => Ok(()),
+        Err(query_err) => Err(query_err),
+    };
+    combine_secondary_error(primary_err, abort_res)
 }
 
 fn combine_secondary_error(

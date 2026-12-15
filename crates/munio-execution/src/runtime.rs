@@ -10,8 +10,10 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use munio_contracts::digest::Sha512Digest;
+use munio_contracts::envelope_frame::write_lp;
 use munio_contracts::ids::{TenantId, is_canonical_identifier};
 use munio_contracts::mcj1::JsonValue;
+use munio_crypto::digest::try_sha512;
 use munio_crypto::registry::{
     AssuranceLabel, CryptoProfile, GovernanceTrustRootBinding, PolicyDecision, SignatureDomain,
     SignatureSuite, VerifiedProfileException, VerifiedProfileSelection,
@@ -29,6 +31,7 @@ use crate::connector::{
     ActionEffectKey, ConsumedExecutionPermit, DurableDestructiveUpdate, ExecutionPermitLedger,
     OperationAuthorizationKey, OperationAuthorizationStatus, RebootCheckpointUpdate,
     RuntimeProgressWatermark, RuntimeTransitionCommit, StepPermitReplayKey,
+    VerifiedPostconditionWitness,
 };
 use crate::error::ExecutionError;
 
@@ -37,6 +40,64 @@ use crate::error::ExecutionError;
 /// Caps unbounded in-memory and serialized snapshot growth across repeated non-destructive
 /// retries.
 pub const MAX_TRANSITION_HISTORY_LEN: usize = 256;
+
+/// Domain-separation prefix for [`compute_runtime_history_digest`].
+pub const RUNTIME_HISTORY_DIGEST_PREFIX: &[u8] = b"munio/runtime-history/01";
+
+/// Compute the deterministic domain-separated SHA-512 digest binding an [`ExecutionRuntime`]'s
+/// initial state, initial attempt, and ordered transition history.
+///
+/// # Errors
+///
+/// Returns [`ExecutionError::Validation`] if `history.len()` exceeds
+/// [`MAX_TRANSITION_HISTORY_LEN`] or canonical framing fails.
+pub fn compute_runtime_history_digest(
+    initial_state: ExecutionState,
+    initial_attempt: u32,
+    history: &[TransitionRecord],
+) -> Result<Sha512Digest, ExecutionError> {
+    compute_runtime_history_digest_with_extra(initial_state, initial_attempt, history, &[])
+}
+
+fn compute_runtime_history_digest_with_extra(
+    initial_state: ExecutionState,
+    initial_attempt: u32,
+    history: &[TransitionRecord],
+    extra: &[TransitionRecord],
+) -> Result<Sha512Digest, ExecutionError> {
+    let total_len = history.len().saturating_add(extra.len());
+    if total_len > MAX_TRANSITION_HISTORY_LEN {
+        return Err(ExecutionError::Validation(
+            "execution transition history exceeds maximum length",
+        ));
+    }
+    let count_u64 = u64::try_from(total_len)
+        .map_err(|_| ExecutionError::Validation("execution transition history length overflow"))?;
+    let mut buf = Vec::with_capacity(64 + total_len.saturating_mul(84));
+    write_lp(&mut buf, RUNTIME_HISTORY_DIGEST_PREFIX)
+        .map_err(|_| ExecutionError::Validation("failed to encode runtime history prefix"))?;
+    buf.push(initial_state as u8);
+    buf.extend_from_slice(&initial_attempt.to_be_bytes());
+    buf.extend_from_slice(&count_u64.to_be_bytes());
+    for rec in history.iter().chain(extra.iter()) {
+        buf.push(rec.from as u8);
+        buf.push(rec.event as u8);
+        buf.push(rec.to as u8);
+        buf.extend_from_slice(&rec.attempt.to_be_bytes());
+        buf.extend_from_slice(&rec.recorded_at_unix.to_be_bytes());
+        match rec.evidence_digest {
+            Some(digest) => {
+                buf.push(1);
+                buf.extend_from_slice(digest.as_bytes());
+            }
+            None => {
+                buf.push(0);
+            }
+        }
+    }
+    try_sha512(&buf)
+        .map_err(|_| ExecutionError::Validation("failed to compute runtime history digest"))
+}
 
 /// Canonical MCJ-1 subject type for cryptographically signed reconciliation witnesses proving a
 /// step in [`ExecutionState::Unknown`] or [`ExecutionState::Expired`] was NOT applied on the
@@ -340,7 +401,8 @@ pub struct TransitionRecord {
     pub attempt: u32,
     /// Timestamp (Unix seconds) recorded by the caller.
     pub recorded_at_unix: u64,
-    /// Verified evidence digest attached exclusively to [`ExecutionEvent::ReconcileToNotApplied`].
+    /// Verified evidence digest attached exclusively to
+    /// [`ExecutionEvent::ReconcileToNotApplied`] and [`ExecutionEvent::PostconditionsVerified`].
     pub evidence_digest: Option<Sha512Digest>,
 }
 
@@ -587,6 +649,33 @@ pub struct ExecutionRuntimeSnapshot {
 ///     );
 /// }
 /// ```
+///
+/// External callers likewise cannot invoke internal destructive-start or verification-completion
+/// transitions directly; those must execute through [`crate::connector::execute_agentless_step`]:
+///
+/// ```compile_fail
+/// use munio_execution::connector::ExecutionPermitLedger;
+/// use munio_execution::runtime::ExecutionRuntime;
+///
+/// fn cannot_call_start_destructive(
+///     rt: &mut ExecutionRuntime,
+///     ledger: &mut dyn ExecutionPermitLedger,
+/// ) {
+///     let _ = rt.start_destructive(ledger, 1_700_000_000);
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use munio_execution::connector::ExecutionPermitLedger;
+/// use munio_execution::runtime::ExecutionRuntime;
+///
+/// fn cannot_call_begin_verify_durable(
+///     rt: &mut ExecutionRuntime,
+///     ledger: &mut dyn ExecutionPermitLedger,
+/// ) {
+///     let _ = rt.begin_verify_durable(ledger, 1_700_000_000);
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionRuntime {
     tenant_id: TenantId,
@@ -601,6 +690,8 @@ pub struct ExecutionRuntime {
     active_reboot_checkpoint: Option<RebootCheckpoint>,
     finalized_receipt: Option<ExecutionReceipt>,
     history: Vec<TransitionRecord>,
+    last_committed_history_digest: Option<Sha512Digest>,
+    verified_postcondition_digest: Option<Sha512Digest>,
 }
 
 impl ExecutionRuntime {
@@ -653,6 +744,8 @@ impl ExecutionRuntime {
             active_reboot_checkpoint: None,
             finalized_receipt: None,
             history: Vec::new(),
+            last_committed_history_digest: None,
+            verified_postcondition_digest: None,
         })
     }
 
@@ -1209,6 +1302,7 @@ impl ExecutionRuntime {
         }
 
         let mut last_recorded_at: Option<u64> = None;
+        let mut verified_postcondition_digest: Option<Sha512Digest> = None;
         for rec in &snapshot.history {
             if let Some(prev_ts) = last_recorded_at
                 && rec.recorded_at_unix < prev_ts
@@ -1229,29 +1323,66 @@ impl ExecutionRuntime {
                         "reconcile-to-not-applied transition history requires an evidence digest",
                     ));
                 };
-                let Some(durable_rec) =
-                    permit_ledger.get_reconciliation_decision(&effect_key, rec.attempt)?
-                else {
-                    return Err(ExecutionError::AuthDenied(
-                        "reconcile-to-not-applied transition lacks a trusted durable reconciliation witness record",
+                if snapshot.step_kind == OperationStepKind::Destructive {
+                    let Some(durable_rec) =
+                        permit_ledger.get_reconciliation_decision(&effect_key, rec.attempt)?
+                    else {
+                        return Err(ExecutionError::AuthDenied(
+                            "reconcile-to-not-applied transition lacks a trusted durable reconciliation witness record",
+                        ));
+                    };
+                    if durable_rec.evidence_digest != ev_digest {
+                        return Err(ExecutionError::AuthDenied(
+                            "reconcile-to-not-applied evidence digest does not match durable reconciliation witness record",
+                        ));
+                    }
+                    if let Some(ref guard) = destructive_guard
+                        && rec.attempt == guard.committed_attempts
+                        && durable_rec.lease_id != guard.active_lease_id
+                    {
+                        return Err(ExecutionError::AuthDenied(
+                            "reconcile-to-not-applied durable witness lease does not match active effect guard",
+                        ));
+                    }
+                } else {
+                    let Some(ref step_key) = step_replay_key else {
+                        return Err(ExecutionError::AuthDenied(
+                            "non-destructive reconcile-to-not-applied transition requires a committed lease_id",
+                        ));
+                    };
+                    let Some(durable_rec) =
+                        permit_ledger.get_step_reconciliation_decision(step_key, rec.attempt)?
+                    else {
+                        return Err(ExecutionError::AuthDenied(
+                            "reconcile-to-not-applied transition lacks a trusted durable reconciliation witness record",
+                        ));
+                    };
+                    if durable_rec.evidence_digest != ev_digest {
+                        return Err(ExecutionError::AuthDenied(
+                            "reconcile-to-not-applied evidence digest does not match durable reconciliation witness record",
+                        ));
+                    }
+                    if durable_rec.lease_id != step_key.lease_id {
+                        return Err(ExecutionError::AuthDenied(
+                            "reconcile-to-not-applied durable witness lease does not match committed step lease",
+                        ));
+                    }
+                }
+            } else if rec.event == ExecutionEvent::PostconditionsVerified {
+                let Some(ev_digest) = rec.evidence_digest else {
+                    return Err(ExecutionError::Validation(
+                        "postconditions-verified transition history requires an evidence digest",
                     ));
                 };
-                if durable_rec.evidence_digest != ev_digest {
+                if step_replay_key.is_none() {
                     return Err(ExecutionError::AuthDenied(
-                        "reconcile-to-not-applied evidence digest does not match durable reconciliation witness record",
+                        "postconditions-verified transition requires a committed lease_id",
                     ));
                 }
-                if let Some(ref guard) = destructive_guard
-                    && rec.attempt == guard.committed_attempts
-                    && durable_rec.lease_id != guard.active_lease_id
-                {
-                    return Err(ExecutionError::AuthDenied(
-                        "reconcile-to-not-applied durable witness lease does not match active effect guard",
-                    ));
-                }
+                verified_postcondition_digest = Some(ev_digest);
             } else if rec.evidence_digest.is_some() {
                 return Err(ExecutionError::Validation(
-                    "only reconcile-to-not-applied transitions may carry reconciliation evidence",
+                    "only reconcile-to-not-applied and postconditions-verified transitions may carry evidence digests",
                 ));
             }
             if snapshot.step_kind == OperationStepKind::Destructive
@@ -1274,32 +1405,11 @@ impl ExecutionRuntime {
                 "snapshot machine state does not match replayed transition history",
             ));
         }
-        if step_replay_key.is_some() {
-            match durable_watermark {
-                Some(wm) => {
-                    if snapshot.attempt > wm.attempt
-                        || (snapshot.attempt == wm.attempt
-                            && snapshot.history.len() > wm.history_len)
-                    {
-                        return Err(ExecutionError::Conflict(
-                            "runtime snapshot exceeds durable progress watermark",
-                        ));
-                    }
-                }
-                None => {
-                    if !snapshot.history.is_empty() {
-                        return Err(ExecutionError::Conflict(
-                            "runtime snapshot has uncommitted transitions without durable progress watermark",
-                        ));
-                    }
-                }
-            }
+        if machine.postconditions_verified() && verified_postcondition_digest.is_none() {
+            return Err(ExecutionError::Validation(
+                "postconditions-verified runtime snapshot lacks postcondition evidence digest",
+            ));
         }
-        // Destructive attempt-count parity with `destructive_guard` is already established by the
-        // `initial_attempt == 0 => committed_attempts == 1` / `initial_attempt == committed_attempts`
-        // gate above, the prohibition of in-place `ExecutionEvent::Retry` for destructive steps,
-        // and the `exec_state::step` transition rules (attempt only advances `0 -> 1` on initial
-        // `Start` and never changes otherwise without `Retry`).
         if let Some(receipt) = &snapshot.finalized_receipt {
             if !snapshot.state.is_terminal() {
                 return Err(ExecutionError::Validation(
@@ -1325,7 +1435,50 @@ impl ExecutionRuntime {
                     "finalized receipt does not match snapshot execution state",
                 ));
             }
+            if receipt.postconditions_verified
+                && verified_postcondition_digest != Some(receipt.evidence_digest)
+            {
+                return Err(ExecutionError::AuthDenied(
+                    "finalized receipt evidence_digest does not match verified postcondition witness",
+                ));
+            }
         }
+        if step_replay_key.is_some() {
+            match durable_watermark {
+                Some(wm) => {
+                    if snapshot.attempt > wm.attempt
+                        || (snapshot.attempt == wm.attempt
+                            && snapshot.history.len() > wm.history_len)
+                    {
+                        return Err(ExecutionError::Conflict(
+                            "runtime snapshot exceeds durable progress watermark",
+                        ));
+                    }
+                    let snapshot_history_digest = compute_runtime_history_digest(
+                        snapshot.initial_state,
+                        snapshot.initial_attempt,
+                        &snapshot.history,
+                    )?;
+                    if snapshot_history_digest != wm.history_digest {
+                        return Err(ExecutionError::Conflict(
+                            "runtime snapshot transition history digest does not match durable watermark",
+                        ));
+                    }
+                }
+                None => {
+                    if !snapshot.history.is_empty() {
+                        return Err(ExecutionError::Conflict(
+                            "runtime snapshot has uncommitted transitions without durable progress watermark",
+                        ));
+                    }
+                }
+            }
+        }
+        // Destructive attempt-count parity with `destructive_guard` is already established by the
+        // `initial_attempt == 0 => committed_attempts == 1` / `initial_attempt == committed_attempts`
+        // gate above, the prohibition of in-place `ExecutionEvent::Retry` for destructive steps,
+        // and the `exec_state::step` transition rules (attempt only advances `0 -> 1` on initial
+        // `Start` and never changes otherwise without `Retry`).
         if let Some(ref step_key) = step_replay_key {
             match (
                 permit_ledger.get_finalized_receipt(step_key)?,
@@ -1365,6 +1518,8 @@ impl ExecutionRuntime {
             active_reboot_checkpoint: snapshot.active_reboot_checkpoint,
             finalized_receipt: snapshot.finalized_receipt,
             history: snapshot.history,
+            last_committed_history_digest: durable_watermark.map(|wm| wm.history_digest),
+            verified_postcondition_digest,
         })
     }
 
@@ -1396,6 +1551,13 @@ impl ExecutionRuntime {
     #[must_use]
     pub fn history(&self) -> &[TransitionRecord] {
         &self.history
+    }
+
+    /// SHA-512 evidence digest recorded when postconditions were verified via the connector, if
+    /// any.
+    #[must_use]
+    pub const fn verified_postcondition_digest(&self) -> Option<Sha512Digest> {
+        self.verified_postcondition_digest
     }
 
     /// Apply one deterministic [`ExecutionEvent`] via [`munio_kernel::exec_state::step`] on a
@@ -1439,8 +1601,11 @@ impl ExecutionRuntime {
     /// Reboot lifecycle events (`RequestReboot`, `ResumeAfterRebootToRunning`, and
     /// `ResumeAfterRebootToVerifying`) must still use [`Self::checkpoint_reboot`] and
     /// [`Self::resume_from_reboot`]; [`ExecutionEvent::ReconcileToNotApplied`] must use
-    /// [`Self::reconcile_to_not_applied`]; and destructive [`ExecutionEvent::Start`] /
-    /// [`ExecutionEvent::Retry`] must use [`Self::start_destructive`] / [`Self::from_permit`].
+    /// [`Self::reconcile_to_not_applied`]; verification transitions
+    /// ([`ExecutionEvent::BeginVerify`] / [`ExecutionEvent::PostconditionsVerified`]) and
+    /// destructive [`ExecutionEvent::Start`] must be driven exclusively by the verified execution
+    /// connector ([`crate::connector::execute_agentless_step`]); and destructive
+    /// [`ExecutionEvent::Retry`] requires a fresh consumed permit via [`Self::from_permit`].
     ///
     /// # Errors
     ///
@@ -1475,6 +1640,14 @@ impl ExecutionRuntime {
                 "reconcile-to-not-applied transitions require a VerifiedReconciliationWitness via reconcile_to_not_applied",
             ));
         }
+        if matches!(
+            event,
+            ExecutionEvent::BeginVerify | ExecutionEvent::PostconditionsVerified
+        ) {
+            return Err(ExecutionError::Conflict(
+                "verification transitions must be driven by the verified execution connector",
+            ));
+        }
         if self.machine.step_kind() == OperationStepKind::Destructive {
             if event == ExecutionEvent::Retry {
                 return Err(ExecutionError::Conflict(
@@ -1483,7 +1656,7 @@ impl ExecutionRuntime {
             }
             if event == ExecutionEvent::Start {
                 return Err(ExecutionError::Conflict(
-                    "destructive start requires durable guard verification via start_destructive",
+                    "destructive start must be driven by the verified execution connector",
                 ));
             }
         }
@@ -1581,31 +1754,135 @@ impl ExecutionRuntime {
         } else {
             RebootCheckpointUpdate::None
         };
-        if let Some(step_key) = self.step_replay_key() {
-            let wm = RuntimeProgressWatermark {
-                attempt: next.attempt(),
-                history_len: self.history.len().saturating_add(1),
-                last_state: next.state(),
-            };
-            let _ = permit_ledger.commit_runtime_transition(RuntimeTransitionCommit {
-                step_key,
-                destructive_update,
-                reboot_checkpoint,
-                watermark: wm,
-            })?;
-        }
-        self.machine = next;
-        if next.state() != ExecutionState::AwaitingReboot {
-            self.active_reboot_checkpoint = None;
-        }
-        self.history.push(TransitionRecord {
+        let record = TransitionRecord {
             from,
             event,
             to: next.state(),
             attempt: next.attempt(),
             recorded_at_unix: now_unix,
             evidence_digest: None,
-        });
+        };
+        let mut committed_digest = self.last_committed_history_digest;
+        if let Some(step_key) = self.step_replay_key() {
+            let history_digest = compute_runtime_history_digest_with_extra(
+                self.initial_state,
+                self.initial_attempt,
+                &self.history,
+                core::slice::from_ref(&record),
+            )?;
+            let wm = RuntimeProgressWatermark {
+                attempt: next.attempt(),
+                history_len: self.history.len().saturating_add(1),
+                last_state: next.state(),
+                history_digest,
+            };
+            let _ = permit_ledger.commit_runtime_transition(RuntimeTransitionCommit {
+                step_key,
+                destructive_update,
+                reboot_checkpoint,
+                previous_history_digest: self.last_committed_history_digest,
+                watermark: wm,
+            })?;
+            committed_digest = Some(history_digest);
+        }
+        self.machine = next;
+        if next.state() != ExecutionState::AwaitingReboot {
+            self.active_reboot_checkpoint = None;
+        }
+        self.last_committed_history_digest = committed_digest;
+        self.history.push(record);
+        Ok(next.state())
+    }
+
+    /// Enter [`ExecutionState::Verifying`] from inside the verified execution connector,
+    /// atomically persisting any destructive `Applied` latch and durable history-digest watermark.
+    pub(crate) fn begin_verify_durable(
+        &mut self,
+        permit_ledger: &mut dyn ExecutionPermitLedger,
+        now_unix: u64,
+    ) -> Result<ExecutionState, ExecutionError> {
+        self.apply_with_durable_progress(ExecutionEvent::BeginVerify, permit_ledger, now_unix)
+    }
+
+    /// Transition from [`ExecutionState::Verifying`] to [`ExecutionState::Succeeded`] ONLY after
+    /// verifying a crate-internal [`VerifiedPostconditionWitness`] minted by
+    /// [`crate::connector::execute_agentless_step`] and atomically persisting the `Completed`
+    /// latch (for destructive steps) and history-digest progress watermark.
+    pub(crate) fn complete_postconditions_verified(
+        &mut self,
+        witness: &VerifiedPostconditionWitness,
+        permit_ledger: &mut dyn ExecutionPermitLedger,
+        now_unix: u64,
+    ) -> Result<ExecutionState, ExecutionError> {
+        if witness.tenant_id() != &self.tenant_id
+            || witness.operation_id() != self.operation_id
+            || witness.step_id() != self.step_id
+            || witness.target_id() != self.target_id
+            || self.lease_id.as_deref() != Some(witness.lease_id())
+            || witness.plan_digest() != self.plan_digest
+            || witness.attempt() != self.machine.attempt()
+        {
+            return Err(ExecutionError::AuthDenied(
+                "postcondition witness does not match runtime identity, target, lease, or attempt",
+            ));
+        }
+        if self.finalized_receipt.is_some() {
+            return Err(ExecutionError::Conflict(
+                "cannot apply transitions after execution receipt has been finalized",
+            ));
+        }
+        self.ensure_monotonic_timestamp(now_unix)?;
+        self.ensure_history_capacity(1)?;
+        let Some(step_key) = self.step_replay_key() else {
+            return Err(ExecutionError::AuthDenied(
+                "postcondition completion requires a permit-backed execution runtime with a bound lease_id",
+            ));
+        };
+        let from = self.machine.state();
+        let next = step(self.machine, ExecutionEvent::PostconditionsVerified)?;
+        let lease_id_owned = step_key.lease_id.clone();
+        let destructive_update = if next.destructive_effect() == DestructiveEffectStatus::Completed
+        {
+            Some(DurableDestructiveUpdate::Advance {
+                effect_key: self.action_effect_key(),
+                lease_id: lease_id_owned.as_str(),
+                status: next.destructive_effect(),
+            })
+        } else {
+            None
+        };
+        let record = TransitionRecord {
+            from,
+            event: ExecutionEvent::PostconditionsVerified,
+            to: next.state(),
+            attempt: next.attempt(),
+            recorded_at_unix: now_unix,
+            evidence_digest: Some(witness.evidence_digest()),
+        };
+        let history_digest = compute_runtime_history_digest_with_extra(
+            self.initial_state,
+            self.initial_attempt,
+            &self.history,
+            core::slice::from_ref(&record),
+        )?;
+        let wm = RuntimeProgressWatermark {
+            attempt: next.attempt(),
+            history_len: self.history.len().saturating_add(1),
+            last_state: next.state(),
+            history_digest,
+        };
+        let _ = permit_ledger.commit_runtime_transition(RuntimeTransitionCommit {
+            step_key,
+            destructive_update,
+            reboot_checkpoint: RebootCheckpointUpdate::None,
+            previous_history_digest: self.last_committed_history_digest,
+            watermark: wm,
+        })?;
+        self.machine = next;
+        self.active_reboot_checkpoint = None;
+        self.verified_postcondition_digest = Some(witness.evidence_digest());
+        self.last_committed_history_digest = Some(history_digest);
+        self.history.push(record);
         Ok(next.state())
     }
 
@@ -1615,14 +1892,10 @@ impl ExecutionRuntime {
     /// `runtime_bound`, matching `active_lease_id`, matching `committed_attempts == attempt`, and
     /// no prior start for this attempt).
     ///
-    /// # Errors
-    ///
-    /// Returns [`ExecutionError::Conflict`] if this runtime is non-destructive, already finalized,
-    /// lacks a bound lease, or the durable guard rejects starting; [`ExecutionError::Validation`]
-    /// if `now_unix` regresses before the prior transition timestamp or transition history reaches
-    /// [`MAX_TRANSITION_HISTORY_LEN`]; or [`ExecutionError::ExecState`] if the kernel state
-    /// machine rejects [`ExecutionEvent::Start`].
-    pub fn start_destructive(
+    /// Crate-private so callers outside `munio-execution` cannot bypass the full pre-start
+    /// appraisal, live horizon, and connector session checks in
+    /// [`crate::connector::execute_agentless_step`].
+    pub(crate) fn start_destructive(
         &mut self,
         permit_ledger: &mut dyn ExecutionPermitLedger,
         now_unix: u64,
@@ -1648,10 +1921,25 @@ impl ExecutionRuntime {
         let next = step(self.machine, ExecutionEvent::Start)?;
         let effect_key = self.action_effect_key();
         let lease_id = step_key.lease_id.clone();
+        let record = TransitionRecord {
+            from,
+            event: ExecutionEvent::Start,
+            to: next.state(),
+            attempt: next.attempt(),
+            recorded_at_unix: now_unix,
+            evidence_digest: None,
+        };
+        let history_digest = compute_runtime_history_digest_with_extra(
+            self.initial_state,
+            self.initial_attempt,
+            &self.history,
+            core::slice::from_ref(&record),
+        )?;
         let wm = RuntimeProgressWatermark {
             attempt: next.attempt(),
             history_len: self.history.len().saturating_add(1),
             last_state: next.state(),
+            history_digest,
         };
         let _ = permit_ledger.commit_runtime_transition(RuntimeTransitionCommit {
             step_key,
@@ -1661,18 +1949,13 @@ impl ExecutionRuntime {
                 attempt: next.attempt(),
             }),
             reboot_checkpoint: RebootCheckpointUpdate::None,
+            previous_history_digest: self.last_committed_history_digest,
             watermark: wm,
         })?;
         self.machine = next;
         self.active_reboot_checkpoint = None;
-        self.history.push(TransitionRecord {
-            from,
-            event: ExecutionEvent::Start,
-            to: next.state(),
-            attempt: next.attempt(),
-            recorded_at_unix: now_unix,
-            evidence_digest: None,
-        });
+        self.last_committed_history_digest = Some(history_digest);
+        self.history.push(record);
         Ok(next.state())
     }
 
@@ -1689,37 +1972,53 @@ impl ExecutionRuntime {
         let from_start = self.machine.state();
         let started = step(self.machine, ExecutionEvent::Start)?;
         let unknown = step(started, ExecutionEvent::ConnectionLost)?;
-        if let Some(step_key) = self.step_replay_key() {
-            let wm = RuntimeProgressWatermark {
-                attempt: unknown.attempt(),
-                history_len: self.history.len().saturating_add(2),
-                last_state: unknown.state(),
-            };
-            let _ = permit_ledger.commit_runtime_transition(RuntimeTransitionCommit {
-                step_key,
-                destructive_update: None,
-                reboot_checkpoint: RebootCheckpointUpdate::None,
-                watermark: wm,
-            })?;
-        }
-        self.machine = unknown;
-        self.active_reboot_checkpoint = None;
-        self.history.push(TransitionRecord {
+        let start_record = TransitionRecord {
             from: from_start,
             event: ExecutionEvent::Start,
             to: started.state(),
             attempt: started.attempt(),
             recorded_at_unix: now_unix,
             evidence_digest: None,
-        });
-        self.history.push(TransitionRecord {
+        };
+        let lost_record = TransitionRecord {
             from: started.state(),
             event: ExecutionEvent::ConnectionLost,
             to: unknown.state(),
             attempt: unknown.attempt(),
             recorded_at_unix: now_unix,
             evidence_digest: None,
-        });
+        };
+        let extra = [start_record, lost_record];
+        let mut committed_digest = self.last_committed_history_digest;
+        if let Some(step_key) = self.step_replay_key() {
+            let durable_prev_digest = permit_ledger
+                .get_runtime_progress(&step_key)?
+                .map(|w| w.history_digest);
+            let history_digest = compute_runtime_history_digest_with_extra(
+                self.initial_state,
+                self.initial_attempt,
+                &self.history,
+                &extra,
+            )?;
+            let wm = RuntimeProgressWatermark {
+                attempt: unknown.attempt(),
+                history_len: self.history.len().saturating_add(2),
+                last_state: unknown.state(),
+                history_digest,
+            };
+            let _ = permit_ledger.commit_runtime_transition(RuntimeTransitionCommit {
+                step_key,
+                destructive_update: None,
+                reboot_checkpoint: RebootCheckpointUpdate::None,
+                previous_history_digest: durable_prev_digest,
+                watermark: wm,
+            })?;
+            committed_digest = Some(history_digest);
+        }
+        self.machine = unknown;
+        self.active_reboot_checkpoint = None;
+        self.last_committed_history_digest = committed_digest;
+        self.history.extend(extra);
         Ok(unknown.state())
     }
 
@@ -1772,10 +2071,25 @@ impl ExecutionRuntime {
         let from = self.machine.state();
         let next = step(self.machine, ExecutionEvent::ReconcileToNotApplied)?;
         let effect_key = self.action_effect_key();
+        let record = TransitionRecord {
+            from,
+            event: ExecutionEvent::ReconcileToNotApplied,
+            to: next.state(),
+            attempt: next.attempt(),
+            recorded_at_unix: now_unix,
+            evidence_digest: Some(witness.evidence_digest),
+        };
+        let history_digest = compute_runtime_history_digest_with_extra(
+            self.initial_state,
+            self.initial_attempt,
+            &self.history,
+            core::slice::from_ref(&record),
+        )?;
         let wm = RuntimeProgressWatermark {
             attempt: next.attempt(),
             history_len: self.history.len().saturating_add(1),
             last_state: next.state(),
+            history_digest,
         };
         let _ = permit_ledger.commit_runtime_transition(RuntimeTransitionCommit {
             step_key,
@@ -1785,18 +2099,13 @@ impl ExecutionRuntime {
                 recorded_at_unix: now_unix,
             }),
             reboot_checkpoint: RebootCheckpointUpdate::None,
+            previous_history_digest: self.last_committed_history_digest,
             watermark: wm,
         })?;
         self.machine = next;
         self.active_reboot_checkpoint = None;
-        self.history.push(TransitionRecord {
-            from,
-            event: ExecutionEvent::ReconcileToNotApplied,
-            to: next.state(),
-            attempt: next.attempt(),
-            recorded_at_unix: now_unix,
-            evidence_digest: Some(witness.evidence_digest),
-        });
+        self.last_committed_history_digest = Some(history_digest);
+        self.history.push(record);
         Ok(next.state())
     }
 
@@ -1903,28 +2212,40 @@ impl ExecutionRuntime {
             pre_reboot_boot_digest,
             created_at_unix: now_unix,
         };
-        if let Some(step_key) = self.step_replay_key() {
-            let wm = RuntimeProgressWatermark {
-                attempt: next.attempt(),
-                history_len: self.history.len().saturating_add(1),
-                last_state: next.state(),
-            };
-            let _ = permit_ledger.commit_runtime_transition(RuntimeTransitionCommit {
-                step_key,
-                destructive_update: None,
-                reboot_checkpoint: RebootCheckpointUpdate::Record(checkpoint.clone()),
-                watermark: wm,
-            })?;
-        }
-        self.machine = next;
-        self.history.push(TransitionRecord {
+        let record = TransitionRecord {
             from,
             event: ExecutionEvent::RequestReboot,
             to: next.state(),
             attempt: next.attempt(),
             recorded_at_unix: now_unix,
             evidence_digest: None,
-        });
+        };
+        let mut committed_digest = self.last_committed_history_digest;
+        if let Some(step_key) = self.step_replay_key() {
+            let history_digest = compute_runtime_history_digest_with_extra(
+                self.initial_state,
+                self.initial_attempt,
+                &self.history,
+                core::slice::from_ref(&record),
+            )?;
+            let wm = RuntimeProgressWatermark {
+                attempt: next.attempt(),
+                history_len: self.history.len().saturating_add(1),
+                last_state: next.state(),
+                history_digest,
+            };
+            let _ = permit_ledger.commit_runtime_transition(RuntimeTransitionCommit {
+                step_key,
+                destructive_update: None,
+                reboot_checkpoint: RebootCheckpointUpdate::Record(checkpoint.clone()),
+                previous_history_digest: self.last_committed_history_digest,
+                watermark: wm,
+            })?;
+            committed_digest = Some(history_digest);
+        }
+        self.machine = next;
+        self.last_committed_history_digest = committed_digest;
+        self.history.push(record);
         Ok(self.active_reboot_checkpoint.insert(checkpoint))
     }
 
@@ -1976,6 +2297,15 @@ impl ExecutionRuntime {
         };
         let from = self.machine.state();
         let next = step(self.machine, event)?;
+        let record = TransitionRecord {
+            from,
+            event,
+            to: next.state(),
+            attempt: next.attempt(),
+            recorded_at_unix: now_unix,
+            evidence_digest: None,
+        };
+        let mut committed_digest = self.last_committed_history_digest;
         if let Some(step_key) = self.step_replay_key() {
             let durable_cp = permit_ledger.get_reboot_checkpoint(&step_key)?;
             if durable_cp.as_ref() != Some(cp) {
@@ -1995,28 +2325,31 @@ impl ExecutionRuntime {
             } else {
                 None
             };
+            let history_digest = compute_runtime_history_digest_with_extra(
+                self.initial_state,
+                self.initial_attempt,
+                &self.history,
+                core::slice::from_ref(&record),
+            )?;
             let wm = RuntimeProgressWatermark {
                 attempt: next.attempt(),
                 history_len: self.history.len().saturating_add(1),
                 last_state: next.state(),
+                history_digest,
             };
             let _ = permit_ledger.commit_runtime_transition(RuntimeTransitionCommit {
                 step_key,
                 destructive_update,
                 reboot_checkpoint: RebootCheckpointUpdate::Clear { checkpoint_id },
+                previous_history_digest: self.last_committed_history_digest,
                 watermark: wm,
             })?;
+            committed_digest = Some(history_digest);
         }
         self.machine = next;
         self.active_reboot_checkpoint = None;
-        self.history.push(TransitionRecord {
-            from,
-            event,
-            to: next.state(),
-            attempt: next.attempt(),
-            recorded_at_unix: now_unix,
-            evidence_digest: None,
-        });
+        self.last_committed_history_digest = committed_digest;
+        self.history.push(record);
         Ok(next.state())
     }
 
@@ -2093,6 +2426,13 @@ impl ExecutionRuntime {
                 "finalized receipt timestamp must not precede last transition recorded_at_unix",
             ));
         }
+        if self.machine.postconditions_verified()
+            && self.verified_postcondition_digest != Some(evidence_digest)
+        {
+            return Err(ExecutionError::AuthDenied(
+                "finalized receipt evidence_digest does not match verified postcondition witness",
+            ));
+        }
         let receipt = ExecutionReceipt {
             tenant_id: self.tenant_id.clone(),
             operation_id: self.operation_id.clone(),
@@ -2115,9 +2455,15 @@ impl ExecutionRuntime {
                     "cannot finalize execution receipt without durable runtime progress watermark",
                 ));
             };
+            let expected_history_digest = compute_runtime_history_digest(
+                self.initial_state,
+                self.initial_attempt,
+                &self.history,
+            )?;
             if wm.attempt != self.machine.attempt()
                 || wm.history_len != self.history.len()
                 || wm.last_state != self.machine.state()
+                || wm.history_digest != expected_history_digest
             {
                 return Err(ExecutionError::Conflict(
                     "execution runtime state does not match durable progress watermark",
@@ -2301,7 +2647,12 @@ mod tests {
             let _ = rt.apply_internal(ExecutionEvent::StageInputs, 14)?;
             let _ = rt.apply_internal(ExecutionEvent::Start, 15)?;
             let _ = rt.apply_internal(ExecutionEvent::BeginVerify, 16)?;
-            let _ = rt.apply_internal(ExecutionEvent::PostconditionsVerified, 17)?;
+            let _ = rt.apply_internal_with_evidence(
+                ExecutionEvent::PostconditionsVerified,
+                Some(evidence_digest),
+                17,
+            )?;
+            rt.verified_postcondition_digest = Some(evidence_digest);
             Ok(rt)
         };
 
@@ -2317,6 +2668,7 @@ mod tests {
         let base_attempt = base.attempt();
         let base_history_len = base.history().len();
         let base_state = base.state();
+        let base_digest = compute_runtime_history_digest(ExecutionState::Draft, 0, base.history())?;
 
         // 1. Only `attempt` differs.
         let mut rt1 = build_completed_runtime()?;
@@ -2324,6 +2676,7 @@ mod tests {
             attempt: base_attempt + 1,
             history_len: base_history_len,
             last_state: base_state,
+            history_digest: base_digest,
         })?;
         assert!(matches!(
             rt1.finalize_receipt_durable(evidence_digest, &mut ledger1, 20),
@@ -2338,6 +2691,7 @@ mod tests {
             attempt: base_attempt,
             history_len: base_history_len + 1,
             last_state: base_state,
+            history_digest: base_digest,
         })?;
         assert!(matches!(
             rt2.finalize_receipt_durable(evidence_digest, &mut ledger2, 20),
@@ -2352,6 +2706,7 @@ mod tests {
             attempt: base_attempt,
             history_len: base_history_len,
             last_state: ExecutionState::Verifying,
+            history_digest: base_digest,
         })?;
         assert!(matches!(
             rt3.finalize_receipt_durable(evidence_digest, &mut ledger3, 20),
@@ -2360,12 +2715,43 @@ mod tests {
             ))
         ));
 
-        // 4. Matching watermark succeeds.
+        // 4. Only `history_digest` differs.
+        let mut rt3b = build_completed_runtime()?;
+        let mut ledger3b = make_ledger(RuntimeProgressWatermark {
+            attempt: base_attempt,
+            history_len: base_history_len,
+            last_state: base_state,
+            history_digest: Sha512Digest::from_bytes([0xee; 64]),
+        })?;
+        assert!(matches!(
+            rt3b.finalize_receipt_durable(evidence_digest, &mut ledger3b, 20),
+            Err(ExecutionError::Conflict(
+                "execution runtime state does not match durable progress watermark"
+            ))
+        ));
+
+        // 5. Wrong evidence digest rejected before receipt recording.
+        let mut rt3c = build_completed_runtime()?;
+        let mut ledger3c = make_ledger(RuntimeProgressWatermark {
+            attempt: base_attempt,
+            history_len: base_history_len,
+            last_state: base_state,
+            history_digest: base_digest,
+        })?;
+        assert!(matches!(
+            rt3c.finalize_receipt_durable(Sha512Digest::from_bytes([0x99; 64]), &mut ledger3c, 20),
+            Err(ExecutionError::AuthDenied(
+                "finalized receipt evidence_digest does not match verified postcondition witness"
+            ))
+        ));
+
+        // 6. Matching watermark and verified evidence digest succeed.
         let mut rt4 = build_completed_runtime()?;
         let mut ledger4 = make_ledger(RuntimeProgressWatermark {
             attempt: base_attempt,
             history_len: base_history_len,
             last_state: base_state,
+            history_digest: base_digest,
         })?;
         let receipt = rt4.finalize_receipt_durable(evidence_digest, &mut ledger4, 20)?;
         assert_eq!(receipt.terminal_state(), ExecutionState::Succeeded);
@@ -2389,6 +2775,7 @@ mod tests {
                 attempt: 2,
                 history_len: 5,
                 last_state: ExecutionState::Succeeded,
+                history_digest: Sha512Digest::from_bytes([0x77; 64]),
             },
         )?;
         let wrong_attempt = ExecutionReceipt {
@@ -2425,6 +2812,309 @@ mod tests {
                 "finalized receipt attempt or terminal state does not match durable runtime progress watermark"
             ))
         ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn start_destructive_internal_guards_reboot_resume_and_finalized_rejection()
+    -> Result<(), ExecutionError> {
+        use crate::connector::ActionEffectKey;
+
+        let tenant = TenantId::from_bytes([0x66; 16]);
+        let plan_digest = Sha512Digest::from_bytes([0x67; 64]);
+        let boot_pre = Sha512Digest::from_bytes([0x68; 64]);
+        let boot_post = Sha512Digest::from_bytes([0x69; 64]);
+        let ev_d = Sha512Digest::from_bytes([0x6a; 64]);
+        let now = 1_700_000_500_u64;
+
+        let mut ledger = InMemoryExecutionPermitLedger::new();
+
+        // 1. start_destructive on NonDestructive runtime fails closed with Conflict.
+        let mut rt_nd = ExecutionRuntime::new_non_destructive(
+            tenant.clone(),
+            String::from("op-int-nd"),
+            String::from("s-1"),
+            String::from("host-01"),
+            plan_digest,
+        )?;
+        assert!(matches!(
+            rt_nd.start_destructive(&mut ledger, now),
+            Err(ExecutionError::Conflict(_))
+        ));
+
+        // Helper to prepare a destructive runtime in Staged state.
+        let prep_destructive = |op_id: &str,
+                                lease_id: &str,
+                                ledger: &mut InMemoryExecutionPermitLedger|
+         -> Result<
+            (ExecutionRuntime, ActionEffectKey, StepPermitReplayKey),
+            ExecutionError,
+        > {
+            let step_key = StepPermitReplayKey {
+                tenant_id: tenant.clone(),
+                operation_id: String::from(op_id),
+                step_id: String::from("s-1"),
+                target_id: String::from("host-01"),
+                plan_digest,
+                lease_id: String::from(lease_id),
+            };
+            let effect_key = ActionEffectKey {
+                tenant_id: tenant.clone(),
+                operation_id: String::from(op_id),
+                action_id: String::from("s-1"),
+                target_id: String::from("host-01"),
+                plan_digest,
+            };
+            ledger.reserve_step_permit(&step_key)?;
+            ledger.reserve_destructive_effect(&effect_key, lease_id)?;
+            let _ = ledger.commit_step_permit_and_destructive_effect(
+                &step_key,
+                &effect_key,
+                lease_id,
+            )?;
+            let _ = ledger.bind_destructive_runtime(&effect_key, lease_id)?;
+            let mut rt = ExecutionRuntime::new(
+                tenant.clone(),
+                String::from(op_id),
+                String::from("s-1"),
+                String::from("host-01"),
+                Some(String::from(lease_id)),
+                plan_digest,
+                OperationStepKind::Destructive,
+            )?;
+            let _ = rt.apply_with_durable_progress(ExecutionEvent::Evaluate, ledger, now)?;
+            let _ = rt.apply_with_durable_progress(ExecutionEvent::RequireApproval, ledger, now)?;
+            let _ = rt.apply_with_durable_progress(ExecutionEvent::Approve, ledger, now)?;
+            let _ = rt.apply_with_durable_progress(ExecutionEvent::IssueLease, ledger, now + 1)?;
+            let _ = rt.apply_with_durable_progress(ExecutionEvent::StageInputs, ledger, now + 2)?;
+            Ok((rt, effect_key, step_key))
+        };
+
+        // 2. Timestamp regression in start_destructive fails without marking ledger started;
+        //    succeeding start latches execution_started, and destructive resume_from_reboot(true)
+        //    latches Applied durably while finalized guards reject start/checkpoint/resume.
+        let (mut rt1, eff1, permit_key_a) =
+            prep_destructive("op-int-d1", "lease-int-d1", &mut ledger)?;
+        assert!(matches!(
+            rt1.start_destructive(&mut ledger, now + 1),
+            Err(ExecutionError::Validation(
+                "transition recorded_at_unix must be monotonically non-decreasing"
+            ))
+        ));
+        let before = ledger
+            .get_destructive_effect(&eff1)?
+            .ok_or(ExecutionError::NotFound("missing effect guard"))?;
+        assert!(!before.execution_started);
+
+        assert_eq!(
+            rt1.start_destructive(&mut ledger, now + 2)?,
+            ExecutionState::Running
+        );
+        let cp = rt1
+            .checkpoint_reboot(String::from("cp-int-1"), boot_pre, &mut ledger, now + 3)?
+            .clone();
+        assert_eq!(rt1.state(), ExecutionState::AwaitingReboot);
+        assert_eq!(
+            rt1.resume_from_reboot(&cp.checkpoint_id, boot_post, true, &mut ledger, now + 4)?,
+            ExecutionState::Verifying
+        );
+        assert!(ledger.get_reboot_checkpoint(&permit_key_a)?.is_none());
+        let after_resume = ledger
+            .get_destructive_effect(&eff1)?
+            .ok_or(ExecutionError::NotFound("missing effect guard"))?;
+        assert_eq!(after_resume.status, DestructiveEffectStatus::Applied);
+
+        let witness = VerifiedPostconditionWitness::new(
+            tenant.clone(),
+            String::from("op-int-d1"),
+            String::from("s-1"),
+            String::from("host-01"),
+            String::from("lease-int-d1"),
+            plan_digest,
+            1,
+            ev_d,
+        );
+        assert_eq!(
+            rt1.complete_postconditions_verified(&witness, &mut ledger, now + 5)?,
+            ExecutionState::Succeeded
+        );
+        let after_complete = ledger
+            .get_destructive_effect(&eff1)?
+            .ok_or(ExecutionError::NotFound("missing effect guard"))?;
+        assert_eq!(after_complete.status, DestructiveEffectStatus::Completed);
+        let _ = rt1.finalize_receipt_durable(ev_d, &mut ledger, now + 6)?;
+        assert!(matches!(
+            rt1.start_destructive(&mut ledger, now + 7),
+            Err(ExecutionError::Conflict(_))
+        ));
+        assert!(matches!(
+            rt1.checkpoint_reboot(String::from("cp-fin"), boot_post, &mut ledger, now + 7),
+            Err(ExecutionError::Conflict(_))
+        ));
+        assert!(matches!(
+            rt1.resume_from_reboot("cp-fin", boot_pre, false, &mut ledger, now + 7),
+            Err(ExecutionError::Conflict(_))
+        ));
+
+        // 3. start_destructive -> ExpireLease from Running enters Expired.
+        let (mut rt2, _eff2, _permit_key_b) =
+            prep_destructive("op-int-d2", "lease-int-d2", &mut ledger)?;
+        assert_eq!(
+            rt2.start_destructive(&mut ledger, now + 2)?,
+            ExecutionState::Running
+        );
+        assert_eq!(
+            rt2.apply_durable(ExecutionEvent::ExpireLease, &mut ledger, now + 700)?,
+            ExecutionState::Expired
+        );
+
+        // 4. Destructive resume with effect_already_applied = false transitions to Running
+        //    WITHOUT advancing the durable destructive effect from PotentiallyApplied to Applied.
+        let (mut rt3, eff3, permit_key_c) =
+            prep_destructive("op-int-d3", "lease-int-d3", &mut ledger)?;
+        assert_eq!(
+            rt3.start_destructive(&mut ledger, now + 2)?,
+            ExecutionState::Running
+        );
+        let cp3 = rt3
+            .checkpoint_reboot(String::from("cp-int-3"), boot_pre, &mut ledger, now + 3)?
+            .clone();
+        assert_eq!(
+            rt3.resume_from_reboot(&cp3.checkpoint_id, boot_post, false, &mut ledger, now + 4)?,
+            ExecutionState::Running
+        );
+        assert!(ledger.get_reboot_checkpoint(&permit_key_c)?.is_none());
+        let after_resume_false = ledger
+            .get_destructive_effect(&eff3)?
+            .ok_or(ExecutionError::NotFound("missing effect guard"))?;
+        assert_eq!(
+            after_resume_false.status,
+            DestructiveEffectStatus::PotentiallyApplied
+        );
+
+        // 5. History digest length boundary: exact MAX_TRANSITION_HISTORY_LEN succeeds;
+        //    MAX_TRANSITION_HISTORY_LEN + 2 fails closed.
+        let dummy_rec = TransitionRecord {
+            from: ExecutionState::Draft,
+            event: ExecutionEvent::Evaluate,
+            to: ExecutionState::Evaluated,
+            attempt: 1,
+            recorded_at_unix: 100,
+            evidence_digest: None,
+        };
+        let exact_max_hist = alloc::vec![dummy_rec.clone(); MAX_TRANSITION_HISTORY_LEN];
+        assert!(
+            compute_runtime_history_digest_with_extra(
+                ExecutionState::Draft,
+                1,
+                &exact_max_hist,
+                &[],
+            )
+            .is_ok()
+        );
+        let over_by_two = alloc::vec![dummy_rec; MAX_TRANSITION_HISTORY_LEN + 2];
+        assert!(matches!(
+            compute_runtime_history_digest_with_extra(ExecutionState::Draft, 1, &over_by_two, &[]),
+            Err(ExecutionError::Validation(
+                "execution transition history exceeds maximum length"
+            ))
+        ));
+
+        // 6. Single-field mismatches on VerifiedPostconditionWitness each fail closed.
+        let (mut rt_w, _eff_w, _pk_w) = prep_destructive("op-int-dw", "lease-int-dw", &mut ledger)?;
+        assert_eq!(
+            rt_w.start_destructive(&mut ledger, now + 2)?,
+            ExecutionState::Running
+        );
+        assert_eq!(
+            rt_w.apply_with_durable_progress(ExecutionEvent::BeginVerify, &mut ledger, now + 3,)?,
+            ExecutionState::Verifying
+        );
+        let other_tenant = TenantId::parse("99999999-9999-4999-8999-999999999999")
+            .map_err(|_| ExecutionError::Validation("invalid test tenant"))?;
+        let other_plan =
+            try_sha512(b"other-plan").map_err(|_| ExecutionError::Validation("digest failed"))?;
+        let bad_witnesses = [
+            VerifiedPostconditionWitness::new(
+                other_tenant,
+                String::from("op-int-dw"),
+                String::from("s-1"),
+                String::from("host-01"),
+                String::from("lease-int-dw"),
+                plan_digest,
+                1,
+                ev_d,
+            ),
+            VerifiedPostconditionWitness::new(
+                tenant.clone(),
+                String::from("op-other"),
+                String::from("s-1"),
+                String::from("host-01"),
+                String::from("lease-int-dw"),
+                plan_digest,
+                1,
+                ev_d,
+            ),
+            VerifiedPostconditionWitness::new(
+                tenant.clone(),
+                String::from("op-int-dw"),
+                String::from("s-other"),
+                String::from("host-01"),
+                String::from("lease-int-dw"),
+                plan_digest,
+                1,
+                ev_d,
+            ),
+            VerifiedPostconditionWitness::new(
+                tenant.clone(),
+                String::from("op-int-dw"),
+                String::from("s-1"),
+                String::from("host-other"),
+                String::from("lease-int-dw"),
+                plan_digest,
+                1,
+                ev_d,
+            ),
+            VerifiedPostconditionWitness::new(
+                tenant.clone(),
+                String::from("op-int-dw"),
+                String::from("s-1"),
+                String::from("host-01"),
+                String::from("lease-other"),
+                plan_digest,
+                1,
+                ev_d,
+            ),
+            VerifiedPostconditionWitness::new(
+                tenant.clone(),
+                String::from("op-int-dw"),
+                String::from("s-1"),
+                String::from("host-01"),
+                String::from("lease-int-dw"),
+                other_plan,
+                1,
+                ev_d,
+            ),
+            VerifiedPostconditionWitness::new(
+                tenant,
+                String::from("op-int-dw"),
+                String::from("s-1"),
+                String::from("host-01"),
+                String::from("lease-int-dw"),
+                plan_digest,
+                2,
+                ev_d,
+            ),
+        ];
+        for bad_w in &bad_witnesses {
+            assert!(matches!(
+                rt_w.complete_postconditions_verified(bad_w, &mut ledger, now + 4),
+                Err(ExecutionError::AuthDenied(
+                    "postcondition witness does not match runtime identity, target, lease, or attempt"
+                ))
+            ));
+        }
 
         Ok(())
     }

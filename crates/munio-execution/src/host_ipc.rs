@@ -525,10 +525,18 @@ impl HostIpcReplayKey {
     }
 }
 
-/// Hard default upper bound on retained entries in [`HostIpcReplayGuard`] so ACL-permitted
+/// Hard default global upper bound on retained entries in [`HostIpcReplayGuard`] so ACL-permitted
 /// peers cannot cause unbounded memory growth; when the cap is reached new authorizations are
 /// rejected fail-closed rather than evicting protective replay tombstones.
 pub const MAX_HOST_IPC_REPLAY_ENTRIES: usize = 65_536;
+
+/// Hard default per-tenant upper bound on retained entries in [`HostIpcReplayGuard`] so one
+/// tenant's valid traffic cannot starve other tenants sharing a guard instance.
+pub const MAX_HOST_IPC_REPLAY_ENTRIES_PER_TENANT: usize = 4_096;
+
+/// Hard default per-lease upper bound on retained entries in [`HostIpcReplayGuard`] so one
+/// active execution lease cannot exhaust a tenant's replay quota.
+pub const MAX_HOST_IPC_REPLAY_ENTRIES_PER_LEASE: usize = 512;
 
 /// Durable or in-memory single-use replay store enforced at the privileged host IPC boundary.
 ///
@@ -599,16 +607,20 @@ pub trait HostIpcReplayStore {
 }
 
 /// In-memory [`HostIpcReplayStore`] backed by capacity-capped, tenant/lease-indexed [`BTreeMap`]
-/// tables for both exact and window-independent logical replay keys, with per-lease retention
-/// floors and snapshot / restore helpers for persistence across adapter restarts.
+/// tables for both exact and window-independent logical replay keys, with per-tenant and per-lease
+/// isolation quotas, bounded per-lease retention floors (populated exclusively for tracked leases),
+/// and snapshot / restore helpers for persistence across adapter restarts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostIpcReplayGuard {
     consumed: BTreeMap<HostIpcReplayKey, u64>,
     consumed_logical: BTreeMap<HostIpcLogicalReplayKey, u64>,
+    entries_by_tenant: BTreeMap<TenantId, usize>,
     entries_by_lease: BTreeMap<(TenantId, String), BTreeSet<HostIpcReplayKey>>,
     logical_by_lease: BTreeMap<(TenantId, String), BTreeSet<HostIpcLogicalReplayKey>>,
     lease_retention_floors: BTreeMap<(TenantId, String), u64>,
     max_entries: usize,
+    max_entries_per_tenant: usize,
+    max_entries_per_lease: usize,
 }
 
 impl Default for HostIpcReplayGuard {
@@ -618,39 +630,121 @@ impl Default for HostIpcReplayGuard {
 }
 
 impl HostIpcReplayGuard {
-    /// Create an empty [`HostIpcReplayGuard`] with the default [`MAX_HOST_IPC_REPLAY_ENTRIES`] cap.
+    /// Create an empty [`HostIpcReplayGuard`] with the default global
+    /// ([`MAX_HOST_IPC_REPLAY_ENTRIES`]), per-tenant
+    /// ([`MAX_HOST_IPC_REPLAY_ENTRIES_PER_TENANT`]), and per-lease
+    /// ([`MAX_HOST_IPC_REPLAY_ENTRIES_PER_LEASE`]) quotas.
     #[must_use]
     pub const fn new() -> Self {
-        Self::with_max_entries(MAX_HOST_IPC_REPLAY_ENTRIES)
+        Self::with_quotas(
+            MAX_HOST_IPC_REPLAY_ENTRIES,
+            MAX_HOST_IPC_REPLAY_ENTRIES_PER_TENANT,
+            MAX_HOST_IPC_REPLAY_ENTRIES_PER_LEASE,
+        )
     }
 
-    /// Create an empty [`HostIpcReplayGuard`] with an explicit hard entry cap `max_entries`.
+    /// Create an empty [`HostIpcReplayGuard`] with an explicit global hard entry cap `max_entries`
+    /// (also setting the per-tenant and per-lease ceilings to `max_entries`).
     ///
-    /// When `len() >= max_entries`, new authorizations are refused fail-closed with
-    /// [`ExecutionError::Conflict`] without evicting existing protective tombstones.
+    /// When any configured ceiling is reached, new authorizations are refused fail-closed with
+    /// [`ExecutionError::Conflict`] without evicting existing protective tombstones or inserting
+    /// auxiliary map entries.
     #[must_use]
     pub const fn with_max_entries(max_entries: usize) -> Self {
+        Self::with_quotas(max_entries, max_entries, max_entries)
+    }
+
+    /// Create an empty [`HostIpcReplayGuard`] with explicit global, per-tenant, and per-lease hard
+    /// entry ceilings.
+    ///
+    /// Every ceiling is enforced fail-closed before mutating any internal map; protective
+    /// tombstones are never evicted to make room for new requests.
+    #[must_use]
+    pub const fn with_quotas(
+        max_entries: usize,
+        max_entries_per_tenant: usize,
+        max_entries_per_lease: usize,
+    ) -> Self {
         Self {
             consumed: BTreeMap::new(),
             consumed_logical: BTreeMap::new(),
+            entries_by_tenant: BTreeMap::new(),
             entries_by_lease: BTreeMap::new(),
             logical_by_lease: BTreeMap::new(),
             lease_retention_floors: BTreeMap::new(),
             max_entries,
+            max_entries_per_tenant,
+            max_entries_per_lease,
         }
     }
 
-    /// Hard entry cap configured on this guard.
+    /// Hard global entry cap configured on this guard.
     #[must_use]
     pub const fn max_entries(&self) -> usize {
         self.max_entries
     }
 
-    /// Reconstruct a [`HostIpcReplayGuard`] from durable snapshot entries.
+    /// Hard per-tenant entry cap configured on this guard.
+    #[must_use]
+    pub const fn max_entries_per_tenant(&self) -> usize {
+        self.max_entries_per_tenant
+    }
+
+    /// Hard per-lease entry cap configured on this guard.
+    #[must_use]
+    pub const fn max_entries_per_lease(&self) -> usize {
+        self.max_entries_per_lease
+    }
+
+    /// Number of tracked leases currently holding retention-floor metadata.
+    #[must_use]
+    pub fn lease_retention_floor_count(&self) -> usize {
+        self.lease_retention_floors.len()
+    }
+
+    /// Number of tenants with at least one retained replay tombstone.
+    #[must_use]
+    pub fn tracked_tenant_count(&self) -> usize {
+        self.entries_by_tenant.len()
+    }
+
+    /// Reconstruct a [`HostIpcReplayGuard`] from durable snapshot entries using default global,
+    /// per-tenant, and per-lease quotas (clamped up to at least the restored counts so restored
+    /// protective tombstones are never dropped).
     #[must_use]
     pub fn restore(entries: impl IntoIterator<Item = (HostIpcReplayKey, u64)>) -> Self {
+        Self::restore_with_quotas(
+            entries,
+            MAX_HOST_IPC_REPLAY_ENTRIES,
+            MAX_HOST_IPC_REPLAY_ENTRIES_PER_TENANT,
+            MAX_HOST_IPC_REPLAY_ENTRIES_PER_LEASE,
+        )
+    }
+
+    /// Reconstruct a [`HostIpcReplayGuard`] from durable snapshot entries while preserving an
+    /// explicit global hard entry cap `max_entries` (clamped up to at least the restored entry
+    /// count so no protective tombstone is dropped on restore).
+    #[must_use]
+    pub fn restore_with_max_entries(
+        entries: impl IntoIterator<Item = (HostIpcReplayKey, u64)>,
+        max_entries: usize,
+    ) -> Self {
+        Self::restore_with_quotas(entries, max_entries, max_entries, max_entries)
+    }
+
+    /// Reconstruct a [`HostIpcReplayGuard`] from durable snapshot entries while preserving
+    /// explicit global, per-tenant, and per-lease ceilings (each clamped up to at least the
+    /// corresponding restored count so no protective tombstone is ever discarded).
+    #[must_use]
+    pub fn restore_with_quotas(
+        entries: impl IntoIterator<Item = (HostIpcReplayKey, u64)>,
+        max_entries: usize,
+        max_entries_per_tenant: usize,
+        max_entries_per_lease: usize,
+    ) -> Self {
         let mut consumed = BTreeMap::new();
         let mut consumed_logical = BTreeMap::new();
+        let mut entries_by_tenant: BTreeMap<TenantId, usize> = BTreeMap::new();
         let mut entries_by_lease: BTreeMap<(TenantId, String), BTreeSet<HostIpcReplayKey>> =
             BTreeMap::new();
         let mut logical_by_lease: BTreeMap<(TenantId, String), BTreeSet<HostIpcLogicalReplayKey>> =
@@ -665,10 +759,13 @@ impl HostIpcReplayGuard {
                     *existing = (*existing).max(retain_until);
                 })
                 .or_insert(retain_until);
-            entries_by_lease
+            let inserted_exact = entries_by_lease
                 .entry(lease_key.clone())
                 .or_default()
                 .insert(key.clone());
+            if inserted_exact {
+                *entries_by_tenant.entry(key.tenant_id.clone()).or_insert(0) += 1;
+            }
             logical_by_lease
                 .entry(lease_key)
                 .or_default()
@@ -686,14 +783,22 @@ impl HostIpcReplayGuard {
                 })
                 .or_insert(retain_until);
         }
-        let max_entries = MAX_HOST_IPC_REPLAY_ENTRIES.max(consumed.len());
+        let max_restored_tenant = entries_by_tenant.values().copied().max().unwrap_or(0);
+        let max_restored_lease = entries_by_lease
+            .values()
+            .map(BTreeSet::len)
+            .max()
+            .unwrap_or(0);
         Self {
+            max_entries: max_entries.max(consumed.len()),
+            max_entries_per_tenant: max_entries_per_tenant.max(max_restored_tenant),
+            max_entries_per_lease: max_entries_per_lease.max(max_restored_lease),
             consumed,
             consumed_logical,
+            entries_by_tenant,
             entries_by_lease,
             logical_by_lease,
             lease_retention_floors,
-            max_entries,
         }
     }
 
@@ -741,7 +846,26 @@ impl HostIpcReplayStore for HostIpcReplayGuard {
                 "host IPC replay store entry capacity reached",
             ));
         }
+        let tenant_count = self
+            .entries_by_tenant
+            .get(&key.tenant_id)
+            .copied()
+            .unwrap_or(0);
+        if tenant_count >= self.max_entries_per_tenant {
+            return Err(ExecutionError::Conflict(
+                "host IPC replay store per-tenant quota reached",
+            ));
+        }
         let lease_key = (key.tenant_id.clone(), key.lease_id.clone());
+        let lease_count = self
+            .entries_by_lease
+            .get(&lease_key)
+            .map_or(0, BTreeSet::len);
+        if lease_count >= self.max_entries_per_lease {
+            return Err(ExecutionError::Conflict(
+                "host IPC replay store per-lease quota reached",
+            ));
+        }
         let effective_retain = self
             .lease_retention_floors
             .get(&lease_key)
@@ -750,6 +874,10 @@ impl HostIpcReplayStore for HostIpcReplayGuard {
             .max(retain_until_unix);
         self.lease_retention_floors
             .insert(lease_key.clone(), effective_retain);
+        *self
+            .entries_by_tenant
+            .entry(key.tenant_id.clone())
+            .or_insert(0) += 1;
         self.entries_by_lease
             .entry(lease_key.clone())
             .or_default()
@@ -770,6 +898,12 @@ impl HostIpcReplayStore for HostIpcReplayGuard {
         retain_until_unix: u64,
     ) -> Result<(), ExecutionError> {
         let lease_key = (tenant_id.clone(), lease_id.to_owned());
+        // Only extend leases that already hold tracked protective tombstones so unseen leases
+        // cannot allocate unbounded auxiliary entries in `lease_retention_floors` when the guard
+        // is at capacity or before admission succeeds.
+        if !self.entries_by_lease.contains_key(&lease_key) {
+            return Ok(());
+        }
         self.lease_retention_floors
             .entry(lease_key.clone())
             .and_modify(|existing| {
@@ -830,6 +964,7 @@ impl HostIpcReplayStore for HostIpcReplayGuard {
         }
         let mut evicted = 0usize;
         for lease_key in permanently_retired_leases {
+            let mut lease_evicted = 0usize;
             if let Some(mut exact_keys) = self.entries_by_lease.remove(&lease_key) {
                 exact_keys.retain(|key| {
                     let keep = self
@@ -837,12 +972,19 @@ impl HostIpcReplayStore for HostIpcReplayGuard {
                         .get(key)
                         .is_some_and(|retain_until| *retain_until > now_unix);
                     if !keep && self.consumed.remove(key).is_some() {
-                        evicted += 1;
+                        lease_evicted += 1;
                     }
                     keep
                 });
                 if !exact_keys.is_empty() {
                     self.entries_by_lease.insert(lease_key.clone(), exact_keys);
+                }
+            }
+            evicted += lease_evicted;
+            if let Some(count) = self.entries_by_tenant.get_mut(&lease_key.0) {
+                *count = count.saturating_sub(lease_evicted);
+                if *count == 0 {
+                    self.entries_by_tenant.remove(&lease_key.0);
                 }
             }
             if let Some(mut logical_keys) = self.logical_by_lease.remove(&lease_key) {
@@ -861,7 +1003,9 @@ impl HostIpcReplayStore for HostIpcReplayGuard {
                         .insert(lease_key.clone(), logical_keys);
                 }
             }
-            if let Some(&floor) = self.lease_retention_floors.get(&lease_key)
+            if !self.entries_by_lease.contains_key(&lease_key)
+                && !self.logical_by_lease.contains_key(&lease_key)
+                && let Some(&floor) = self.lease_retention_floors.get(&lease_key)
                 && floor <= now_unix
             {
                 self.lease_retention_floors.remove(&lease_key);
@@ -2391,6 +2535,24 @@ fn validate_host_ipc_time_window(
     Ok(())
 }
 
+/// Normalize any [`ExecutionError`] returned by [`authorize_and_decode_request`] or
+/// [`accept_and_authorize_request`] into a uniform wire-safe denial reason string before sending
+/// an error response over the local IPC socket/pipe.
+///
+/// Pre-verification checks in [`authorize_and_decode_request`] return distinct typed
+/// [`ExecutionError`] values for protected local operator audit logs (distinguishing destination
+/// mismatch, unknown lease, binding mismatch, expired window, signature failure, and replay).
+/// Concrete IPC adapters MUST map authorization, lease, replay, signature, and cryptographic
+/// failures through this helper on the wire so an ACL-admitted peer cannot probe whether candidate
+/// leases, bindings, or request identifiers exist.
+#[must_use]
+pub const fn sanitize_host_ipc_wire_error(err: &ExecutionError) -> &'static str {
+    match err {
+        ExecutionError::HostIpc(_) | ExecutionError::Validation(_) => "malformed host IPC frame",
+        _ => "host IPC request denied",
+    }
+}
+
 /// Server/adapter-side gate that enforces:
 /// 1. OS-derived client peer credential against `client_acl` **before** decoding untrusted bytes;
 /// 2. canonical MCJ-1 framing and closed-schema decoding of [`HostStepRequest`];
@@ -2407,6 +2569,13 @@ fn validate_host_ipc_time_window(
 ///    regression or expiry crossed during verification) followed by atomic single-use exact +
 ///    window-independent logical replay consumption in `replay_store` retained for at least the
 ///    checked lease lifetime.
+///
+/// # Wire Error Normalization Obligation
+///
+/// Detailed [`ExecutionError`] variants returned by this function are intended strictly for
+/// protected local diagnostics and audit logging. Concrete host IPC adapters MUST collapse wire
+/// responses through [`sanitize_host_ipc_wire_error`] so peers cannot distinguish unknown leases,
+/// binding mismatches, expired windows, or replayed requests over the IPC transport.
 ///
 /// # Errors
 ///
@@ -2630,5 +2799,85 @@ impl<T: HostIpcTransport> HostIpcClient<T> {
             ));
         }
         Ok(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct RetireOnlyLookup {
+        retired_lease_id: String,
+    }
+
+    impl HostIpcLeaseLookup for RetireOnlyLookup {
+        fn lookup_host_ipc_lease(
+            &self,
+            _tenant_id: &TenantId,
+            _lease_id: &str,
+        ) -> Result<Option<HostIpcLeaseBinding>, ExecutionError> {
+            Ok(None)
+        }
+
+        fn is_host_ipc_lease_permanently_retired(
+            &self,
+            _tenant_id: &TenantId,
+            lease_id: &str,
+        ) -> Result<bool, ExecutionError> {
+            Ok(lease_id == self.retired_lease_id)
+        }
+    }
+
+    #[test]
+    fn replay_guard_accessor_and_partial_tenant_prune_preserve_remaining_tenant()
+    -> Result<(), ExecutionError> {
+        let mut guard = HostIpcReplayGuard::with_quotas(10, 5, 2);
+        assert_eq!(guard.max_entries_per_lease(), 2);
+
+        let tenant = TenantId::parse("33333333-3333-4333-8333-333333333333")
+            .map_err(|_| ExecutionError::Validation("invalid test tenant"))?;
+        let d1 = try_sha512(b"ipc-k1").map_err(|_| ExecutionError::Validation("digest failed"))?;
+        let d2 = try_sha512(b"ipc-k2").map_err(|_| ExecutionError::Validation("digest failed"))?;
+
+        guard.consume_host_ipc_authorization(
+            &HostIpcReplayKey {
+                tenant_id: tenant.clone(),
+                request_id: String::from("req-1"),
+                operation_id: String::from("op-1"),
+                step_id: String::from("s-1"),
+                target_id: String::from("host-1"),
+                adapter_host_id: String::from("adapter-1"),
+                executor_id: String::from("exec-1"),
+                lease_id: String::from("lease-retire"),
+                plan_digest: d1,
+                subject_sha512: d1,
+            },
+            100,
+        )?;
+        guard.consume_host_ipc_authorization(
+            &HostIpcReplayKey {
+                tenant_id: tenant,
+                request_id: String::from("req-2"),
+                operation_id: String::from("op-2"),
+                step_id: String::from("s-2"),
+                target_id: String::from("host-2"),
+                adapter_host_id: String::from("adapter-1"),
+                executor_id: String::from("exec-1"),
+                lease_id: String::from("lease-keep"),
+                plan_digest: d2,
+                subject_sha512: d2,
+            },
+            100,
+        )?;
+        assert_eq!(guard.tracked_tenant_count(), 1);
+
+        let lookup = RetireOnlyLookup {
+            retired_lease_id: String::from("lease-retire"),
+        };
+        let evicted = guard.prune_expired(200, &lookup, 0)?;
+        assert_eq!(evicted, 1);
+        assert_eq!(guard.tracked_tenant_count(), 1);
+        assert_eq!(guard.len(), 1);
+        Ok(())
     }
 }

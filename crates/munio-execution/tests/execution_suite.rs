@@ -61,14 +61,15 @@ use munio_execution::connector::{
     ADMITTED_CNSA2_TLS13_GROUP, ADMITTED_TLS_EXCEPTION_CLASSICAL_GROUPS,
     ADMITTED_TLS13_HYBRID_PQ_GROUPS, ActionEffectKey, AgentlessConnector, AgentlessStepInput,
     BoundCredential, ConnectorRegistry, ConnectorStepResult, ConsumedExecutionPermit,
-    DestructiveEffectRecord, DispatchContextProvider, DispatchHorizonContext,
-    DispatchHorizonSnapshot, DurableDestructiveUpdate, ExecutionPermitLedger,
-    InMemoryExecutionPermitLedger, IndependentVerifierAuthContext, IndependentVerifierPlacement,
-    MAX_BOUND_CREDENTIAL_LIFETIME_SECS, MAX_INDEPENDENT_VERIFIER_LIFETIME_SECS,
-    NegotiatedTransportProperties, OperationAuthorizationKey, OperationAuthorizationRecord,
-    OperationAuthorizationStatus, PostconditionResult, RebootCheckpointUpdate,
-    ReconciliationDecisionRecord, RuntimeProgressWatermark, RuntimeTransitionCommit,
-    SSH_PQ_KEX_LATTICE_ONLY, SSH_PQ_KEX_PREFERRED, StepPermitReplayKey, TlsVersion,
+    DEFAULT_STEP_PERMIT_RESERVATION_TTL_SECS, DestructiveEffectRecord, DispatchContextProvider,
+    DispatchHorizonContext, DispatchHorizonSnapshot, DurableDestructiveUpdate,
+    ExecutionPermitLedger, InMemoryExecutionPermitLedger, IndependentVerifierAuthContext,
+    IndependentVerifierPlacement, MAX_BOUND_CREDENTIAL_LIFETIME_SECS,
+    MAX_INDEPENDENT_VERIFIER_LIFETIME_SECS, NegotiatedTransportProperties,
+    OperationAuthorizationKey, OperationAuthorizationRecord, OperationAuthorizationStatus,
+    PostconditionResult, RebootCheckpointUpdate, ReconciliationDecisionRecord,
+    RuntimeProgressWatermark, RuntimeTransitionCommit, SSH_PQ_KEX_LATTICE_ONLY,
+    SSH_PQ_KEX_PREFERRED, StepPermitReplayKey, StepPermitReservation, TlsVersion,
     TransportAppraisalContext, TransportAppraisalInput, VerifiedIndependentVerifier,
     VerifiedTransportAppraisal, appraise_transport_floor, encode_independent_verifier_subject,
     enforce_independent_verifier, execute_agentless_step, is_admitted_ssh_exception_kex,
@@ -91,13 +92,13 @@ use munio_execution::host_ipc::{
     MAX_HOST_IPC_AUTH_LIFETIME_SECS, MAX_HOST_IPC_FRAME_BYTES, MAX_PEER_ID_LEN,
     MAX_WINDOWS_SID_SUB_AUTHORITIES, PeerIdentity, TypedHostAction, WindowsSid,
     accept_and_authorize_request, authorize_and_decode_request, decode_frame, encode_frame,
-    encode_host_ipc_authorization_subject, read_bounded_frame_port,
+    encode_host_ipc_authorization_subject, read_bounded_frame_port, sanitize_host_ipc_wire_error,
 };
 use munio_execution::runtime::{
     ExecutionReceipt, ExecutionRuntime, ExecutionRuntimeSnapshot, MAX_TRANSITION_HISTORY_LEN,
     RECONCILIATION_WITNESS_SCHEMA_VERSION, RECONCILIATION_WITNESS_SUBJECT_TYPE, RebootCheckpoint,
     ReconciliationWitnessContext, RecoveryRecord, TransitionRecord, VerifiedReconciliationWitness,
-    encode_reconciliation_witness_subject,
+    compute_runtime_history_digest, encode_reconciliation_witness_subject,
 };
 use munio_execution::work_item::{
     CONNECTOR_TARGET_BINDING_KEY, DELIVERY_BINDING_SCHEMA_VERSION, DELIVERY_BINDING_SUBJECT_TYPE,
@@ -666,6 +667,244 @@ fn sample_plan_for(
     sample_plan_for_with_binding(tenant_id, action_id, target, kind, None)
 }
 
+fn default_test_ssh_binding() -> Result<VerifiedConnectorTargetBinding, Box<dyn std::error::Error>>
+{
+    Ok(VerifiedConnectorTargetBinding::new(
+        ConnectorTransport::Ssh,
+        String::from("test-ssh.example:22"),
+        Some(digest_of(b"default-test-ssh-host-id")?),
+    )?)
+}
+
+fn sample_bound_plan_for(
+    tenant_id: &TenantId,
+    action_id: &str,
+    target: &str,
+    kind: ActionKind,
+) -> Result<CompiledPlan, Box<dyn std::error::Error>> {
+    let binding = default_test_ssh_binding()?;
+    sample_plan_for_with_binding(tenant_id, action_id, target, kind, Some(&binding))
+}
+
+fn drive_step_via_connector(
+    permit: ConsumedExecutionPermit,
+    runtime: &mut ExecutionRuntime,
+    permit_ledger: &mut dyn ExecutionPermitLedger,
+    now_unix: u64,
+    step_result: ConnectorStepResult,
+    postcondition_result: PostconditionResult,
+) -> Result<(ExecutionState, Option<Sha512Digest>), Box<dyn std::error::Error>> {
+    struct HelperSshConnector {
+        endpoint: String,
+        observed: TransportAppraisalInput,
+        step_result: ConnectorStepResult,
+        postcondition_result: PostconditionResult,
+    }
+    impl AgentlessConnector for HelperSshConnector {
+        type Session = ();
+        fn transport(&self) -> ConnectorTransport {
+            ConnectorTransport::Ssh
+        }
+        fn acquire(
+            &mut self,
+            _appraisal: &VerifiedTransportAppraisal,
+            _credential: &BoundCredential,
+        ) -> Result<Self::Session, ExecutionError> {
+            Ok(())
+        }
+        fn negotiated_properties(
+            &self,
+            _session: &Self::Session,
+        ) -> Result<NegotiatedTransportProperties, ExecutionError> {
+            Ok(NegotiatedTransportProperties {
+                host_endpoint: self.endpoint.clone(),
+                observed: self.observed.clone(),
+                negotiated_ssh_algorithms: Vec::new(),
+            })
+        }
+        fn execute_step(
+            &mut self,
+            _session: &mut Self::Session,
+            _input: &AgentlessStepInput,
+        ) -> Result<ConnectorStepResult, ExecutionError> {
+            Ok(self.step_result)
+        }
+        fn verify_postcondition(
+            &mut self,
+            _session: &mut Self::Session,
+            _input: &AgentlessStepInput,
+        ) -> Result<PostconditionResult, ExecutionError> {
+            Ok(self.postcondition_result)
+        }
+        fn release(&mut self, _session: Self::Session) {}
+    }
+    struct HelperDispatchProvider {
+        snap: DispatchHorizonSnapshot,
+    }
+    impl DispatchContextProvider for HelperDispatchProvider {
+        fn sample_dispatch_context(&mut self) -> Result<DispatchHorizonSnapshot, ExecutionError> {
+            Ok(self.snap.clone())
+        }
+    }
+
+    let binding = permit
+        .connector_target_binding()
+        .ok_or("test helper requires a plan with connector_target_binding")?
+        .clone();
+    let pinned_host_id = binding
+        .pinned_host_identity()
+        .ok_or("test helper requires a pinned SSH host identity")?;
+    let tenant_id = permit.tenant_id().clone();
+    let operation_id = String::from(permit.operation_id());
+    let step_id = String::from(permit.step_id());
+    let target_id = String::from(permit.target_id());
+    let lease_id = String::from(permit.lease().lease_id());
+    let executor_id = String::from(permit.lease().executor_id());
+    let epoch_state = permit.lease().epoch_state();
+    let plan_digest = permit.plan_digest();
+    let impact_class = permit.impact_class();
+    let crypto_profile = permit.crypto_profile();
+    let sealed_refs = permit.verified_sealed_refs().cloned();
+
+    let profile = ConnectorProfile::new(
+        tenant_id.clone(),
+        String::from("prof-test-ssh"),
+        target_id.clone(),
+        ConnectorTransport::Ssh,
+        ConnectorTransport::Ssh.required_crypto_floor(),
+        binding.host_endpoint().to_owned(),
+        Some(pinned_host_id),
+        None,
+        None,
+        1,
+        1,
+    )?;
+    let observed = TransportAppraisalInput {
+        tls_version: None,
+        tls_named_group: None,
+        ssh_kex_algorithm: Some(String::from(SSH_PQ_KEX_PREFERRED)),
+        presented_host_identity: Some(pinned_host_id),
+    };
+    let appraisal_ctx = TransportAppraisalContext {
+        tenant_id: &tenant_id,
+        crypto_profile,
+        target_id: &target_id,
+        impact_class,
+        plan_digest: Some(plan_digest),
+        authorized_target_set: None,
+        now_unix,
+        transport_exception: None,
+        legacy_mechanism_exception: None,
+    };
+
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let (iv_trusted, iv_signing) = make_delivery_keys(suite);
+    let iv_placement = IndependentVerifierPlacement::OperatorHostedIndependent {
+        verifier_id: String::from("iv-helper-01"),
+    };
+    let iv_issued = now_unix.saturating_sub(10);
+    let iv_expires = now_unix.saturating_add(600);
+    let iv_subj = encode_independent_verifier_subject(
+        &tenant_id,
+        &operation_id,
+        &step_id,
+        Some(&lease_id),
+        plan_digest,
+        &target_id,
+        &iv_placement,
+        iv_issued,
+        iv_expires,
+    )?;
+    let iv_env = TestVerifier::sign_envelope(
+        SignatureDomain::TenantAuthorization,
+        suite,
+        iv_subj,
+        &iv_signing,
+    )?;
+    let iv_ctx = IndependentVerifierAuthContext {
+        crypto_profile,
+        expected_suite: suite,
+        profile_epoch: 0,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: None,
+        observed_assurance_label: None,
+        trusted_keys: &iv_trusted,
+        disallowed_management_keys: &[],
+        disallowed_approver_keys: &[],
+        signature_verifier: &TestVerifier,
+    };
+    let iv = VerifiedIndependentVerifier::verify(
+        tenant_id.clone(),
+        operation_id.clone(),
+        step_id.clone(),
+        Some(lease_id.clone()),
+        plan_digest,
+        target_id.clone(),
+        iv_placement,
+        iv_issued,
+        iv_expires,
+        &iv_env,
+        &iv_ctx,
+    )?;
+    let credential = BoundCredential::new(
+        tenant_id.clone(),
+        operation_id,
+        lease_id,
+        plan_digest,
+        step_id.clone(),
+        target_id.clone(),
+        now_unix.saturating_sub(10),
+        now_unix.saturating_add(600),
+        digest_of(b"helper-bound-credential")?,
+    )?;
+    let step_input = AgentlessStepInput {
+        target_id: target_id.clone(),
+        step_id,
+        impact_class,
+        plan_digest,
+        sealed_refs,
+    };
+    let mut connector = HelperSshConnector {
+        endpoint: binding.host_endpoint().to_owned(),
+        observed: observed.clone(),
+        step_result,
+        postcondition_result,
+    };
+    let mut provider = HelperDispatchProvider {
+        snap: DispatchHorizonSnapshot {
+            local_executor_id: executor_id,
+            now_unix,
+            clock_uncertainty_secs: 5,
+            offline: false,
+            offline_elapsed_secs: 0,
+            external_horizon_unix: None,
+            min_campaign_epoch: epoch_state.campaign_epoch,
+            min_recovery_generation: epoch_state.recovery_generation,
+            max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+            safety_verdict: SafetyGateVerdict::Allow,
+        },
+    };
+    let iv_arg = if impact_class == ImpactClass::Observe {
+        None
+    } else {
+        Some(&iv)
+    };
+    Ok(execute_agentless_step(
+        &mut connector,
+        &profile,
+        &observed,
+        &appraisal_ctx,
+        iv_arg,
+        &credential,
+        permit,
+        &mut provider,
+        &step_input,
+        runtime,
+        permit_ledger,
+    )?)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Test helper signs and verifies an AgentReEnrollmentApproval witness"
@@ -674,6 +913,10 @@ fn make_re_enroll_approval(
     tenant_id: &TenantId,
     agent_id: &str,
     device_id: &str,
+    previous_identity_epoch: u64,
+    previous_enrolled_identity_digest: Sha512Digest,
+    expected_revision: u64,
+    expected_quarantined: bool,
     new_identity_epoch: u64,
     new_enrolled_identity_digest: Sha512Digest,
     protocol_version: u16,
@@ -689,6 +932,10 @@ fn make_re_enroll_approval(
         tenant_id,
         agent_id,
         device_id,
+        previous_identity_epoch,
+        previous_enrolled_identity_digest,
+        expected_revision,
+        expected_quarantined,
         new_identity_epoch,
         new_enrolled_identity_digest,
         protocol_version,
@@ -718,6 +965,10 @@ fn make_re_enroll_approval(
         tenant_id.clone(),
         String::from(agent_id),
         String::from(device_id),
+        previous_identity_epoch,
+        previous_enrolled_identity_digest,
+        expected_revision,
+        expected_quarantined,
         new_identity_epoch,
         new_enrolled_identity_digest,
         protocol_version,
@@ -727,6 +978,44 @@ fn make_re_enroll_approval(
         &env,
         &ctx,
     )?)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Test helper binds AgentReEnrollmentApproval directly to a prior AgentRegistration"
+)]
+fn make_re_enroll_approval_for(
+    prior: &AgentRegistration,
+    new_identity_epoch: u64,
+    new_enrolled_identity_digest: Sha512Digest,
+    protocol_version: u16,
+    capabilities_digest: Sha512Digest,
+    issued_at_unix: u64,
+    expires_at_unix: u64,
+    now_unix: u64,
+    suite: SignatureSuite,
+    trusted: &[TrustedComponentKey],
+    signing: &[(String, String, Vec<u8>)],
+) -> Result<VerifiedAgentReEnrollmentApproval, Box<dyn std::error::Error>> {
+    make_re_enroll_approval(
+        prior.tenant_id(),
+        prior.agent_id(),
+        prior.device_id(),
+        prior.identity_epoch(),
+        prior.enrolled_identity_digest(),
+        prior.revision(),
+        prior.is_quarantined(),
+        new_identity_epoch,
+        new_enrolled_identity_digest,
+        protocol_version,
+        capabilities_digest,
+        issued_at_unix,
+        expires_at_unix,
+        now_unix,
+        suite,
+        trusted,
+        signing,
+    )
 }
 
 fn make_independent_verifier_keys(
@@ -847,9 +1136,14 @@ fn commit_op_auth_for_test(
     mut rec: OperationAuthorizationRecord,
 ) -> Result<(), ExecutionError> {
     let key = rec.key.clone();
+    let consumed_at = rec
+        .quorum_replay_key
+        .as_ref()
+        .map(|_| rec.quorum_consumed_at_unix.unwrap_or(1_700_000_000));
     rec.status = OperationAuthorizationStatus::Pending;
+    rec.quorum_consumed_at_unix = None;
     ledger.stage_pending_operation_authorization(rec)?;
-    ledger.finalize_operation_authorization(&key)
+    ledger.finalize_operation_authorization(&key, consumed_at)
 }
 
 fn sample_plan(
@@ -1845,10 +2139,8 @@ fn agent_registration_validation_hello_clone_detection_and_quarantine() -> TestR
     let d2 = compute_agent_identity_digest(suite, &agent_keys_2)?;
     let (re_auth_trusted, re_auth_signing) = make_delivery_keys(suite);
     let re_enroll_now = 1_700_000_500u64;
-    let re_approval = make_re_enroll_approval(
-        &t,
-        "agent-1",
-        "dev-1",
+    let re_approval = make_re_enroll_approval_for(
+        &reg,
         6,
         d2,
         2,
@@ -3711,9 +4003,15 @@ fn runtime_lifecycle_reboot_checkpoints_receipts_and_recovery_records() -> TestR
         Err(ExecutionError::Conflict(_))
     ));
 
+    // Direct PostconditionsVerified via `apply` MUST fail closed (requires a verified witness).
+    assert!(matches!(
+        rt.apply(ExecutionEvent::PostconditionsVerified, 40),
+        Err(ExecutionError::Conflict(_))
+    ));
+
     assert_eq!(
-        rt.apply(ExecutionEvent::PostconditionsVerified, 40)?,
-        ExecutionState::Succeeded
+        rt.apply(ExecutionEvent::PostconditionsFailed, 40)?,
+        ExecutionState::Failed
     );
     assert_eq!(rt.history().len(), 10);
     let receipt = rt.finalize_receipt(evidence_d, 41)?;
@@ -3722,8 +4020,8 @@ fn runtime_lifecycle_reboot_checkpoints_receipts_and_recovery_records() -> TestR
     assert_eq!(receipt.step_id(), "s-1");
     assert_eq!(receipt.plan_digest(), plan_d);
     assert_eq!(receipt.attempt(), 1);
-    assert_eq!(receipt.terminal_state(), ExecutionState::Succeeded);
-    assert!(receipt.postconditions_verified());
+    assert_eq!(receipt.terminal_state(), ExecutionState::Failed);
+    assert!(!receipt.postconditions_verified());
     assert_eq!(receipt.evidence_digest(), evidence_d);
     assert_eq!(receipt.finalized_at_unix(), 41);
     // Once finalized, both duplicate finalization and further state transitions fail closed.
@@ -4635,7 +4933,7 @@ fn transport_floor_appraisal_host_key_pinning_and_independent_verifier() -> Test
     assert!(!is_admitted_tls_hybrid_pq(
         CryptoProfile::HybridDefenseInDepth,
         Some(TlsVersion::Tls13),
-        Some("X25519"),
+        Some("x25519"),
     ));
     for g in ADMITTED_TLS13_HYBRID_PQ_GROUPS {
         assert!(is_admitted_tls_hybrid_pq(
@@ -4703,7 +5001,7 @@ fn transport_floor_appraisal_host_key_pinning_and_independent_verifier() -> Test
     // Non-PQ API rejected.
     let api_bad_obs = TransportAppraisalInput {
         tls_version: Some(TlsVersion::Tls13),
-        tls_named_group: Some(String::from("X25519")),
+        tls_named_group: Some(String::from("x25519")),
         ssh_kex_algorithm: None,
         presented_host_identity: None,
     };
@@ -7179,6 +7477,11 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
                 attempt: snap_tgt2.attempt,
                 history_len: snap_tgt2.history.len(),
                 last_state: snap_tgt2.state,
+                history_digest: compute_runtime_history_digest(
+                    snap_tgt2.initial_state,
+                    snap_tgt2.initial_attempt,
+                    &snap_tgt2.history,
+                )?,
             },
         )?;
         let mut rt_tgt2 = ExecutionRuntime::rehydrate(snap_tgt2, &tgt2_ledger)?;
@@ -7209,6 +7512,7 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
         struct GuardOverrideLedger {
             inner: InMemoryExecutionPermitLedger,
             effect: Option<DestructiveEffectRecord>,
+            forbid_prestart_abort: bool,
         }
         impl ExecutionPermitLedger for GuardOverrideLedger {
             fn get_operation_authorization(
@@ -7226,14 +7530,35 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
             fn finalize_operation_authorization(
                 &mut self,
                 key: &OperationAuthorizationKey,
+                quorum_consumed_at_unix: Option<u64>,
             ) -> Result<(), ExecutionError> {
-                self.inner.finalize_operation_authorization(key)
+                self.inner
+                    .finalize_operation_authorization(key, quorum_consumed_at_unix)
             }
             fn reserve_step_permit(
                 &mut self,
                 key: &StepPermitReplayKey,
             ) -> Result<(), ExecutionError> {
                 self.inner.reserve_step_permit(key)
+            }
+            fn reserve_step_permit_owned(
+                &mut self,
+                key: &StepPermitReplayKey,
+                reservation: StepPermitReservation,
+            ) -> Result<(), ExecutionError> {
+                self.inner.reserve_step_permit_owned(key, reservation)
+            }
+            fn get_step_permit_reservation(
+                &self,
+                key: &StepPermitReplayKey,
+            ) -> Result<Option<StepPermitReservation>, ExecutionError> {
+                self.inner.get_step_permit_reservation(key)
+            }
+            fn sweep_expired_reservations(
+                &mut self,
+                now_unix: u64,
+            ) -> Result<usize, ExecutionError> {
+                self.inner.sweep_expired_reservations(now_unix)
             }
             fn commit_step_permit(
                 &mut self,
@@ -7310,6 +7635,9 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
                 key: &ActionEffectKey,
                 lease_id: &str,
             ) -> Result<(), ExecutionError> {
+                if self.forbid_prestart_abort {
+                    return Err(ExecutionError::Conflict("unexpected prestart abort"));
+                }
                 self.inner.abort_destructive_prestart(key, lease_id)
             }
             fn advance_destructive_effect(
@@ -7335,6 +7663,13 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
                 attempt: u32,
             ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
                 self.inner.get_reconciliation_decision(key, attempt)
+            }
+            fn get_step_reconciliation_decision(
+                &self,
+                key: &StepPermitReplayKey,
+                attempt: u32,
+            ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
+                self.inner.get_step_reconciliation_decision(key, attempt)
             }
             fn record_runtime_progress(
                 &mut self,
@@ -7411,6 +7746,7 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
             let mut ov = GuardOverrideLedger {
                 inner: step_replay.clone(),
                 effect: Some(g_rec),
+                forbid_prestart_abort: false,
             };
             let mut conn = MockConnector {
                 transport: ConnectorTransport::Ssh,
@@ -7442,6 +7778,85 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
             ));
             assert_eq!(conn.acquired, 0);
         }
+
+        // abort_unstarted_destructive_on_mismatch must NOT invoke abort_destructive_prestart
+        // when execution_started == true, status != PotentiallyApplied, or active_lease_id differs.
+        for case in 0..3u8 {
+            let p_m = make_permit(OperationStepKind::Destructive, &mut step_replay)?;
+            let cred_m = make_cred_for_permit(&p_m)?;
+            let mut rt_m = make_leased_rt_from_permit(&p_m, &mut step_replay)?;
+            let m_key = ActionEffectKey {
+                tenant_id: p_m.tenant_id().clone(),
+                operation_id: p_m.operation_id().to_owned(),
+                action_id: p_m.step_id().to_owned(),
+                target_id: p_m.target_id().to_owned(),
+                plan_digest: p_m.plan_digest(),
+            };
+            let mut m_rec = step_replay
+                .get_destructive_effect(&m_key)?
+                .ok_or("expected guard record")?;
+            match case {
+                0 => m_rec.execution_started = true,
+                1 => m_rec.status = DestructiveEffectStatus::Applied,
+                _ => m_rec.active_lease_id = String::from("lease-other-holder"),
+            }
+            let mut ov = GuardOverrideLedger {
+                inner: step_replay.clone(),
+                effect: Some(m_rec),
+                forbid_prestart_abort: true,
+            };
+            let mut conn = MockConnector {
+                transport: ConnectorTransport::Ssh,
+                negotiated: negotiated_ok.clone(),
+                acquire_err: None,
+                exec_res: Ok(ConnectorStepResult::Failed),
+                verify_res: Ok(PostconditionResult::Failed),
+                acquired: 0,
+                released: 0,
+            };
+            let v_m = make_verifier_for_permit(&p_m)?;
+            let mismatch_input = AgentlessStepInput {
+                step_id: String::from("s-mismatch"),
+                ..step_input.clone()
+            };
+            assert!(matches!(
+                execute_agentless_step(
+                    &mut conn,
+                    &ssh_prof,
+                    &obs_ok,
+                    &ctx_ok,
+                    Some(&v_m),
+                    &cred_m,
+                    p_m,
+                    &mut StaticDispatchProvider(dispatch_snap_ok.clone()),
+                    &mismatch_input,
+                    &mut rt_m,
+                    &mut ov,
+                ),
+                Err(ExecutionError::AuthDenied(
+                    "agentless step input does not match consumed execution permit",
+                ))
+            ));
+            assert_eq!(conn.acquired, 0);
+        }
+
+        // Permanent (u64::MAX) step permit reservations are never swept even at now_unix == u64::MAX.
+        let mut sweep_ledger = InMemoryExecutionPermitLedger::new();
+        let perm_key = StepPermitReplayKey {
+            tenant_id: TenantId::parse("11111111-1111-4111-8111-111111111111")?,
+            operation_id: String::from("op-perm-res"),
+            step_id: String::from("s-perm"),
+            target_id: String::from("host-perm"),
+            plan_digest: step_input.plan_digest,
+            lease_id: String::from("lease-perm"),
+        };
+        sweep_ledger.reserve_step_permit(&perm_key)?;
+        assert_eq!(sweep_ledger.sweep_expired_reservations(u64::MAX)?, 0);
+        assert!(
+            sweep_ledger
+                .get_step_permit_reservation(&perm_key)?
+                .is_some()
+        );
     }
 
     // Permit vs step_input single-field mismatches (target_id, step_id, impact_class, plan_digest)
@@ -11656,7 +12071,7 @@ fn reconciliation_witness_and_single_finalization_latch() -> TestResult {
 
     // Build a destructive runtime via consumed permit and drive it to Unknown.
     let now = 1_700_000_500_u64;
-    let plan = sample_plan_for(&t, "s-1", "host-rec", ActionKind::Converge)?;
+    let plan = sample_bound_plan_for(&t, "s-1", "host-rec", ActionKind::Converge)?;
     let real_plan_d = try_sha512(plan.canonical_bytes())?;
     let env = make_quorum_env(&t, suite)?;
     let (deliv_trusted, deliv_signing) = make_delivery_keys(suite);
@@ -11872,12 +12287,16 @@ fn reconciliation_witness_and_single_finalization_latch() -> TestResult {
     let _ = rt.apply_durable(ExecutionEvent::RequireApproval, &mut ledger, now)?;
     let _ = rt.apply_durable(ExecutionEvent::Approve, &mut ledger, now)?;
     let _ = rt.apply_durable(ExecutionEvent::IssueLease, &mut ledger, now)?;
-    let _ = rt.apply_durable(ExecutionEvent::StageInputs, &mut ledger, now)?;
-    let _ = rt.start_destructive(&mut ledger, now)?;
-    assert_eq!(
-        rt.apply_durable(ExecutionEvent::ConnectionLost, &mut ledger, now + 1)?,
-        ExecutionState::Unknown
-    );
+    let (st_unknown, _) = drive_step_via_connector(
+        permit,
+        &mut rt,
+        &mut ledger,
+        now + 1,
+        ConnectorStepResult::ConnectionLost,
+        PostconditionResult::Failed,
+    )?;
+    assert_eq!(st_unknown, ExecutionState::Unknown);
+    assert_eq!(rt.state(), ExecutionState::Unknown);
 
     // Direct apply(ReconcileToNotApplied) is forbidden.
     assert!(matches!(
@@ -11998,11 +12417,14 @@ fn reconciliation_witness_and_single_finalization_latch() -> TestResult {
     let _ = rt_retry.apply(ExecutionEvent::ExecutionFailed, now + 5)?;
     let _ = rt_retry.apply(ExecutionEvent::Retry, now + 6)?;
     let _ = rt_retry.apply(ExecutionEvent::Start, now + 7)?;
-    let _ = rt_retry.apply(ExecutionEvent::BeginVerify, now + 8)?;
-    let _ = rt_retry.apply(ExecutionEvent::PostconditionsVerified, now + 9)?;
+    assert!(matches!(
+        rt_retry.apply(ExecutionEvent::BeginVerify, now + 8),
+        Err(ExecutionError::Conflict(_))
+    ));
+    let _ = rt_retry.apply(ExecutionEvent::ExecutionFailed, now + 8)?;
     let receipt_a2 = rt_retry.finalize_receipt(rec_digest, now + 10)?.clone();
     assert_eq!(receipt_a2.attempt(), 2);
-    assert!(receipt_a2.postconditions_verified());
+    assert!(!receipt_a2.postconditions_verified());
 
     // Rehydration preserves finalized_receipt and rejects every single-field receipt mismatch.
     let finalized_snap = rt.snapshot();
@@ -12775,6 +13197,22 @@ fn operation_scoped_quorum_reuse_commit_fault_recovery_and_epoch_floors() -> Tes
         fn reserve_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
             self.inner.reserve_step_permit(key)
         }
+        fn reserve_step_permit_owned(
+            &mut self,
+            key: &StepPermitReplayKey,
+            reservation: StepPermitReservation,
+        ) -> Result<(), ExecutionError> {
+            self.inner.reserve_step_permit_owned(key, reservation)
+        }
+        fn get_step_permit_reservation(
+            &self,
+            key: &StepPermitReplayKey,
+        ) -> Result<Option<StepPermitReservation>, ExecutionError> {
+            self.inner.get_step_permit_reservation(key)
+        }
+        fn sweep_expired_reservations(&mut self, now_unix: u64) -> Result<usize, ExecutionError> {
+            self.inner.sweep_expired_reservations(now_unix)
+        }
         fn commit_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
             if self.fail_next_commit {
                 self.fail_next_commit = false;
@@ -12866,6 +13304,13 @@ fn operation_scoped_quorum_reuse_commit_fault_recovery_and_epoch_floors() -> Tes
         ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
             self.inner.get_reconciliation_decision(key, attempt)
         }
+        fn get_step_reconciliation_decision(
+            &self,
+            key: &StepPermitReplayKey,
+            attempt: u32,
+        ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
+            self.inner.get_step_reconciliation_decision(key, attempt)
+        }
         fn mark_destructive_started(
             &mut self,
             key: &ActionEffectKey,
@@ -12890,8 +13335,10 @@ fn operation_scoped_quorum_reuse_commit_fault_recovery_and_epoch_floors() -> Tes
         fn finalize_operation_authorization(
             &mut self,
             key: &OperationAuthorizationKey,
+            quorum_consumed_at_unix: Option<u64>,
         ) -> Result<(), ExecutionError> {
-            self.inner.finalize_operation_authorization(key)
+            self.inner
+                .finalize_operation_authorization(key, quorum_consumed_at_unix)
         }
         fn record_runtime_progress(
             &mut self,
@@ -13028,10 +13475,19 @@ fn operation_scoped_quorum_reuse_commit_fault_recovery_and_epoch_floors() -> Tes
         .ok_or("expected operation authorization record")?;
     fault_ledger
         .inner
-        .finalize_operation_authorization(&op_key)?;
+        .finalize_operation_authorization(&op_key, existing.quorum_consumed_at_unix)?;
     let mut conflicting = existing.clone();
     conflicting.status = OperationAuthorizationStatus::Pending;
     conflicting.impact_class = ImpactClass::Observe;
+    assert!(matches!(
+        fault_ledger
+            .inner
+            .stage_pending_operation_authorization(conflicting.clone()),
+        Err(ExecutionError::Validation(
+            "pending operation authorization must not carry quorum_consumed_at_unix"
+        ))
+    ));
+    conflicting.quorum_consumed_at_unix = None;
     assert!(matches!(
         fault_ledger
             .inner
@@ -14424,12 +14880,16 @@ fn destructive_effect_guard_blocks_fresh_lease_until_reconciled_and_blocks_irrev
     let _ = rt1.apply_durable(ExecutionEvent::RequireApproval, &mut ledger, now)?;
     let _ = rt1.apply_durable(ExecutionEvent::Approve, &mut ledger, now)?;
     let _ = rt1.apply_durable(ExecutionEvent::IssueLease, &mut ledger, now)?;
-    let _ = rt1.apply_durable(ExecutionEvent::StageInputs, &mut ledger, now)?;
-    let _ = rt1.start_destructive(&mut ledger, now)?;
-    assert_eq!(
-        rt1.apply_durable(ExecutionEvent::ConnectionLost, &mut ledger, now + 1)?,
-        ExecutionState::Unknown
-    );
+    let (st1, _) = drive_step_via_connector(
+        p1,
+        &mut rt1,
+        &mut ledger,
+        now + 1,
+        ConnectorStepResult::ConnectionLost,
+        PostconditionResult::Failed,
+    )?;
+    assert_eq!(st1, ExecutionState::Unknown);
+    assert_eq!(rt1.state(), ExecutionState::Unknown);
     let w1 = sign_witness("op-dg-1", "lease-dg-1", 1, ev_d)?;
     assert_eq!(
         rt1.reconcile_to_not_applied(&w1, &mut ledger, now + 2)?,
@@ -14736,7 +15196,7 @@ fn rehydrate_authenticates_snapshot_classification_reconciliation_evidence_and_d
     let caps = cap_set(&["exec.ssh"]);
     let ev_d = digest_of(b"rehyd-auth-ev")?;
     let forged_ev_d = digest_of(b"rehyd-forged-ev")?;
-    let plan = sample_plan_for(&t, "s-rh", "host-rh", ActionKind::Converge)?;
+    let plan = sample_bound_plan_for(&t, "s-rh", "host-rh", ActionKind::Converge)?;
     let plan_d = try_sha512(plan.canonical_bytes())?;
 
     let mut q_replay = ReplayGuard::new();
@@ -14897,9 +15357,14 @@ fn rehydrate_authenticates_snapshot_classification_reconciliation_evidence_and_d
     let _ = rt.apply_durable(ExecutionEvent::RequireApproval, &mut ledger, now)?;
     let _ = rt.apply_durable(ExecutionEvent::Approve, &mut ledger, now)?;
     let _ = rt.apply_durable(ExecutionEvent::IssueLease, &mut ledger, now)?;
-    let _ = rt.apply_durable(ExecutionEvent::StageInputs, &mut ledger, now)?;
-    let _ = rt.start_destructive(&mut ledger, now)?;
-    let _ = rt.apply_durable(ExecutionEvent::ConnectionLost, &mut ledger, now + 1)?;
+    let _ = drive_step_via_connector(
+        permit,
+        &mut rt,
+        &mut ledger,
+        now + 1,
+        ConnectorStepResult::ConnectionLost,
+        PostconditionResult::Failed,
+    )?;
     let pre_reconcile_ledger = ledger.clone();
 
     let w_ctx = ReconciliationWitnessContext {
@@ -15310,7 +15775,7 @@ fn ledger_and_runtime_durable_guard_exhaustive_edge_cases() -> Result<(), Box<dy
     let caps = cap_set(&["exec.ssh"]);
     let ev_d = digest_of(b"edge-ev")?;
 
-    let plan_d_obj = sample_plan_for(&t, "s-edge-d", "host-edge", ActionKind::Converge)?;
+    let plan_d_obj = sample_bound_plan_for(&t, "s-edge-d", "host-edge", ActionKind::Converge)?;
     let plan_d = try_sha512(plan_d_obj.canonical_bytes())?;
     let plan_nd_obj = sample_plan_for(&t, "s-edge-nd", "host-edge", ActionKind::Observe)?;
     let plan_nd = try_sha512(plan_nd_obj.canonical_bytes())?;
@@ -15864,15 +16329,29 @@ fn ledger_and_runtime_durable_guard_exhaustive_edge_cases() -> Result<(), Box<dy
         Err(ExecutionError::Conflict(_))
     ));
     // Once started, wrong attempt number vs committed_attempts (1 vs 2) fails closed with AuthDenied.
-    let mut started_ledger = live_ledger.clone();
-    let mut rt_d1_started = ExecutionRuntime::from_permit(&p_d1, &mut started_ledger)?;
+    let mut started_ledger = InMemoryExecutionPermitLedger::new();
+    let mut started_q_replay = ReplayGuard::new();
+    let p_d1_started = make_destructive_permit(
+        "op-edge-1",
+        "lease-edge-d1",
+        1,
+        &mut started_q_replay,
+        &mut started_ledger,
+    )?;
+    let mut rt_d1_started = ExecutionRuntime::from_permit(&p_d1_started, &mut started_ledger)?;
     let _ = rt_d1_started.apply_durable(ExecutionEvent::Evaluate, &mut started_ledger, now)?;
     let _ =
         rt_d1_started.apply_durable(ExecutionEvent::RequireApproval, &mut started_ledger, now)?;
     let _ = rt_d1_started.apply_durable(ExecutionEvent::Approve, &mut started_ledger, now)?;
     let _ = rt_d1_started.apply_durable(ExecutionEvent::IssueLease, &mut started_ledger, now)?;
-    let _ = rt_d1_started.apply_durable(ExecutionEvent::StageInputs, &mut started_ledger, now)?;
-    let _ = rt_d1_started.start_destructive(&mut started_ledger, now)?;
+    let _ = drive_step_via_connector(
+        p_d1_started,
+        &mut rt_d1_started,
+        &mut started_ledger,
+        now,
+        ConnectorStepResult::ConnectionLost,
+        PostconditionResult::Failed,
+    )?;
     assert!(matches!(
         started_ledger.record_reconciliation_decision(&key_d1, &w_d1_att2, now),
         Err(ExecutionError::AuthDenied(_))
@@ -15936,6 +16415,22 @@ fn ledger_and_runtime_durable_guard_exhaustive_edge_cases() -> Result<(), Box<dy
         }
         fn reserve_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
             self.inner.reserve_step_permit(key)
+        }
+        fn reserve_step_permit_owned(
+            &mut self,
+            key: &StepPermitReplayKey,
+            reservation: StepPermitReservation,
+        ) -> Result<(), ExecutionError> {
+            self.inner.reserve_step_permit_owned(key, reservation)
+        }
+        fn get_step_permit_reservation(
+            &self,
+            key: &StepPermitReplayKey,
+        ) -> Result<Option<StepPermitReservation>, ExecutionError> {
+            self.inner.get_step_permit_reservation(key)
+        }
+        fn sweep_expired_reservations(&mut self, now_unix: u64) -> Result<usize, ExecutionError> {
+            self.inner.sweep_expired_reservations(now_unix)
         }
         fn commit_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
             self.inner.commit_step_permit(key)
@@ -16033,6 +16528,20 @@ fn ledger_and_runtime_durable_guard_exhaustive_edge_cases() -> Result<(), Box<dy
             }
             Ok(rec)
         }
+        fn get_step_reconciliation_decision(
+            &self,
+            key: &StepPermitReplayKey,
+            attempt: u32,
+        ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
+            if self.hide_reconciliation_attempt == Some(attempt) {
+                return Ok(None);
+            }
+            let mut rec = self.inner.get_step_reconciliation_decision(key, attempt)?;
+            if let (Some(r), Some(ov_lease)) = (rec.as_mut(), &self.override_reconciliation_lease) {
+                r.lease_id = ov_lease.clone();
+            }
+            Ok(rec)
+        }
         fn mark_destructive_started(
             &mut self,
             key: &ActionEffectKey,
@@ -16057,8 +16566,10 @@ fn ledger_and_runtime_durable_guard_exhaustive_edge_cases() -> Result<(), Box<dy
         fn finalize_operation_authorization(
             &mut self,
             key: &OperationAuthorizationKey,
+            quorum_consumed_at_unix: Option<u64>,
         ) -> Result<(), ExecutionError> {
-            self.inner.finalize_operation_authorization(key)
+            self.inner
+                .finalize_operation_authorization(key, quorum_consumed_at_unix)
         }
         fn record_runtime_progress(
             &mut self,
@@ -16297,9 +16808,14 @@ fn ledger_and_runtime_durable_guard_exhaustive_edge_cases() -> Result<(), Box<dy
     let _ = rt_d1.apply_durable(ExecutionEvent::RequireApproval, &mut live_ledger, now)?;
     let _ = rt_d1.apply_durable(ExecutionEvent::Approve, &mut live_ledger, now)?;
     let _ = rt_d1.apply_durable(ExecutionEvent::IssueLease, &mut live_ledger, now)?;
-    let _ = rt_d1.apply_durable(ExecutionEvent::StageInputs, &mut live_ledger, now)?;
-    let _ = rt_d1.start_destructive(&mut live_ledger, now)?;
-    let _ = rt_d1.apply_durable(ExecutionEvent::ConnectionLost, &mut live_ledger, now + 1)?;
+    let _ = drive_step_via_connector(
+        p_d1,
+        &mut rt_d1,
+        &mut live_ledger,
+        now + 1,
+        ConnectorStepResult::ConnectionLost,
+        PostconditionResult::Failed,
+    )?;
     let snap_unknown = rt_d1.snapshot();
     let ov_not_started = OverrideLedger {
         inner: live_ledger.clone(),
@@ -16399,27 +16915,19 @@ fn ledger_and_runtime_durable_guard_exhaustive_edge_cases() -> Result<(), Box<dy
     ));
 
     let _ = rt_d2.apply_durable(ExecutionEvent::IssueLease, &mut live_ledger, now + 5)?;
-    let _ = rt_d2.apply_durable(ExecutionEvent::StageInputs, &mut live_ledger, now + 6)?;
-    let _ = rt_d2.start_destructive(&mut live_ledger, now + 7)?;
-    let _ = rt_d2.apply_durable(ExecutionEvent::BeginVerify, &mut live_ledger, now + 8)?;
-    rt_d2.sync_destructive_effect(&mut live_ledger)?;
-    assert_eq!(
-        live_ledger
-            .get_destructive_effect(&key_d1)?
-            .map(|r| r.status),
-        Some(DestructiveEffectStatus::Applied)
-    );
-    // Idempotent re-advance to the same irreversible status (Applied -> Applied) succeeds.
-    live_ledger.advance_destructive_effect(
-        &key_d1,
-        "lease-edge-d2",
-        DestructiveEffectStatus::Applied,
-    )?;
-    let _ = rt_d2.apply_durable(
-        ExecutionEvent::PostconditionsVerified,
+    let (st_d2, _) = drive_step_via_connector(
+        p_d2,
+        &mut rt_d2,
         &mut live_ledger,
-        now + 9,
+        now + 8,
+        ConnectorStepResult::Applied {
+            evidence_digest: ev_d,
+        },
+        PostconditionResult::Verified {
+            evidence_digest: ev_d,
+        },
     )?;
+    assert_eq!(st_d2, ExecutionState::Succeeded);
     rt_d2.sync_destructive_effect(&mut live_ledger)?;
     assert_eq!(
         live_ledger
@@ -16427,6 +16935,12 @@ fn ledger_and_runtime_durable_guard_exhaustive_edge_cases() -> Result<(), Box<dy
             .map(|r| r.status),
         Some(DestructiveEffectStatus::Completed)
     );
+    // Idempotent re-advance to the same irreversible status (Completed -> Completed) succeeds.
+    live_ledger.advance_destructive_effect(
+        &key_d1,
+        "lease-edge-d2",
+        DestructiveEffectStatus::Completed,
+    )?;
 
     // Unused helper variable guard.
     let _ = op_auth_copy.key;
@@ -16606,7 +17120,8 @@ fn destructive_start_latch_rejects_raw_start_and_stale_snapshots() -> TestResult
     let q_env = make_quorum_env(&t, suite)?;
     let (trusted, signing) = make_delivery_keys(suite);
     let caps = cap_set(&["exec.ssh"]);
-    let (wi, auth_subj, approvals, plan_d) = make_destructive_work_item_fixture(
+    let latch_binding = default_test_ssh_binding()?;
+    let (wi, auth_subj, approvals, plan_d) = make_destructive_work_item_fixture_with_binding(
         &t,
         "op-latch-1",
         "s-latch",
@@ -16621,6 +17136,7 @@ fn destructive_start_latch_rejects_raw_start_and_stale_snapshots() -> TestResult
         &q_env,
         &signing,
         &caps,
+        Some(&latch_binding),
     )?;
     let root_binding = q_env.gov.trust_root.binding();
     let q_ctx = VerificationContext {
@@ -16695,10 +17211,9 @@ fn destructive_start_latch_rejects_raw_start_and_stale_snapshots() -> TestResult
     let _ = rt.apply_durable(ExecutionEvent::RequireApproval, &mut ledger, now)?;
     let _ = rt.apply_durable(ExecutionEvent::Approve, &mut ledger, now)?;
     let _ = rt.apply_durable(ExecutionEvent::IssueLease, &mut ledger, now)?;
-    let _ = rt.apply_durable(ExecutionEvent::StageInputs, &mut ledger, now)?;
     let stale_pre_start_snap = rt.snapshot();
 
-    // Direct Start and Retry on Destructive must be rejected by apply().
+    // Direct Start, Retry, BeginVerify, and PostconditionsVerified must be rejected by apply_durable().
     assert!(matches!(
         rt.apply_durable(ExecutionEvent::Start, &mut ledger, now),
         Err(ExecutionError::Conflict(_))
@@ -16707,24 +17222,31 @@ fn destructive_start_latch_rejects_raw_start_and_stale_snapshots() -> TestResult
         rt.apply_durable(ExecutionEvent::Retry, &mut ledger, now),
         Err(ExecutionError::Conflict(_))
     ));
+    assert!(matches!(
+        rt.apply_durable(ExecutionEvent::BeginVerify, &mut ledger, now),
+        Err(ExecutionError::Conflict(_))
+    ));
+    assert!(matches!(
+        rt.apply_durable(ExecutionEvent::PostconditionsVerified, &mut ledger, now),
+        Err(ExecutionError::Conflict(_))
+    ));
 
-    // start_destructive verifies and latches execution_started durably.
-    assert_eq!(
-        rt.start_destructive(&mut ledger, now)?,
-        ExecutionState::Running
-    );
+    // Verified connector execution latches execution_started durably and enters Unknown on disconnect.
+    let (st_latch, _) = drive_step_via_connector(
+        permit,
+        &mut rt,
+        &mut ledger,
+        now,
+        ConnectorStepResult::ConnectionLost,
+        PostconditionResult::Failed,
+    )?;
+    assert_eq!(st_latch, ExecutionState::Unknown);
 
     // Rehydrating the stale pre-Start snapshot must fail now that execution_started == true.
     assert!(matches!(
         ExecutionRuntime::rehydrate(stale_pre_start_snap, &ledger),
         Err(ExecutionError::Conflict(_))
     ));
-
-    // ExpireLease from Running enters Expired, and reconcile_to_not_applied recovers from Expired.
-    assert_eq!(
-        rt.apply_durable(ExecutionEvent::ExpireLease, &mut ledger, now + 700)?,
-        ExecutionState::Expired
-    );
 
     assert_eq!(RECONCILIATION_WITNESS_SCHEMA_VERSION, "01");
     let mut w_trusted = Vec::new();
@@ -16933,15 +17455,33 @@ fn two_phase_operation_authorization_recovers_from_staged_and_finalize_faults() 
         fn finalize_operation_authorization(
             &mut self,
             key: &OperationAuthorizationKey,
+            quorum_consumed_at_unix: Option<u64>,
         ) -> Result<(), ExecutionError> {
             if self.fail_finalize_once {
                 self.fail_finalize_once = false;
                 return Err(ExecutionError::Conflict("simulated finalize write fault"));
             }
-            self.inner.finalize_operation_authorization(key)
+            self.inner
+                .finalize_operation_authorization(key, quorum_consumed_at_unix)
         }
         fn reserve_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
             self.inner.reserve_step_permit(key)
+        }
+        fn reserve_step_permit_owned(
+            &mut self,
+            key: &StepPermitReplayKey,
+            reservation: StepPermitReservation,
+        ) -> Result<(), ExecutionError> {
+            self.inner.reserve_step_permit_owned(key, reservation)
+        }
+        fn get_step_permit_reservation(
+            &self,
+            key: &StepPermitReplayKey,
+        ) -> Result<Option<StepPermitReservation>, ExecutionError> {
+            self.inner.get_step_permit_reservation(key)
+        }
+        fn sweep_expired_reservations(&mut self, now_unix: u64) -> Result<usize, ExecutionError> {
+            self.inner.sweep_expired_reservations(now_unix)
         }
         fn commit_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
             self.inner.commit_step_permit(key)
@@ -17040,6 +17580,13 @@ fn two_phase_operation_authorization_recovers_from_staged_and_finalize_faults() 
             attempt: u32,
         ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
             self.inner.get_reconciliation_decision(key, attempt)
+        }
+        fn get_step_reconciliation_decision(
+            &self,
+            key: &StepPermitReplayKey,
+            attempt: u32,
+        ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
+            self.inner.get_step_reconciliation_decision(key, attempt)
         }
         fn record_runtime_progress(
             &mut self,
@@ -17314,10 +17861,8 @@ fn agent_registration_store_enforces_cas_sticky_quarantine_and_reenrollment() ->
                      digest: Sha512Digest,
                      proto: u16|
      -> Result<VerifiedAgentReEnrollmentApproval, Box<dyn std::error::Error>> {
-        make_re_enroll_approval(
-            &t,
-            "agent-cas-01",
-            "device-cas-01",
+        make_re_enroll_approval_for(
+            &quarantined,
             epoch,
             digest,
             proto,
@@ -17330,15 +17875,32 @@ fn agent_registration_store_enforces_cas_sticky_quarantine_and_reenrollment() ->
             &re_signing,
         )
     };
-    let appr_same_epoch = make_appr(1, id2, 1)?;
+    assert!(make_appr(1, id2, 1).is_err());
+    assert!(make_appr(2, id1, 1).is_err());
+    // Defense in depth: an approval minted for an earlier identity_epoch (0 -> 1) is rejected by
+    // re_enroll when the registration is already at epoch 1.
+    let appr_stale_epoch = make_re_enroll_approval(
+        &t,
+        "agent-cas-01",
+        "device-cas-01",
+        0,
+        id1,
+        quarantined.revision(),
+        true,
+        1,
+        id2,
+        1,
+        caps_digest,
+        now - 10,
+        now + 600,
+        now,
+        suite,
+        &re_trusted,
+        &re_signing,
+    )?;
     assert!(matches!(
-        quarantined.re_enroll(&appr_same_epoch, 1, caps.clone(), now),
-        Err(ExecutionError::Conflict(_))
-    ));
-    let appr_same_id = make_appr(2, id1, 1)?;
-    assert!(matches!(
-        quarantined.re_enroll(&appr_same_id, 1, caps.clone(), now),
-        Err(ExecutionError::Validation(_))
+        quarantined.re_enroll(&appr_stale_epoch, 1, caps.clone(), now),
+        Err(ExecutionError::AuthDenied(_) | ExecutionError::Conflict(_))
     ));
     let appr_ok = make_appr(2, id2, 2)?;
     assert!(matches!(
@@ -19094,7 +19656,7 @@ fn connector_destructive_ledger_and_pending_op_auth_recovery_branches()
         plan_digest: rec_plan_d,
     };
     assert!(matches!(
-        ledger.finalize_operation_authorization(&op_key),
+        ledger.finalize_operation_authorization(&op_key, Some(now)),
         Err(ExecutionError::Conflict(_))
     ));
     let committed_rec = OperationAuthorizationRecord {
@@ -19103,6 +19665,7 @@ fn connector_destructive_ledger_and_pending_op_auth_recovery_branches()
         auth_bounds: sample_vwi.auth_bounds(),
         approved_actions: sample_vwi.approved_actions().clone(),
         quorum_replay_key: Some(sample_rk),
+        quorum_consumed_at_unix: None,
         status: OperationAuthorizationStatus::Committed,
     };
     assert!(matches!(
@@ -19122,7 +19685,7 @@ fn connector_destructive_ledger_and_pending_op_auth_recovery_branches()
         Err(ExecutionError::Conflict(_))
     ));
     // Promoting Pending -> Committed via finalize_operation_authorization succeeds.
-    ledger.finalize_operation_authorization(&op_key)?;
+    ledger.finalize_operation_authorization(&op_key, Some(now))?;
     assert_eq!(
         ledger
             .get_operation_authorization(&op_key)?
@@ -19188,6 +19751,7 @@ fn connector_destructive_ledger_and_pending_op_auth_recovery_branches()
             auth_bounds: verified.auth_bounds(),
             approved_actions: staged_actions,
             quorum_replay_key: Some(rk.clone()),
+            quorum_consumed_at_unix: None,
             status: OperationAuthorizationStatus::Pending,
         })?;
 
@@ -19806,7 +20370,8 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
          counter: u32,
          ledger: &mut dyn ExecutionPermitLedger|
          -> Result<(ConsumedExecutionPermit, Sha512Digest), Box<dyn std::error::Error>> {
-            let (wi, subj, approvals, pd) = make_destructive_work_item_fixture(
+            let rehyd_binding = default_test_ssh_binding()?;
+            let (wi, subj, approvals, pd) = make_destructive_work_item_fixture_with_binding(
                 &t,
                 op_id,
                 "s-rehyd",
@@ -19821,6 +20386,7 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
                 &q_env,
                 &signing,
                 &caps,
+                Some(&rehyd_binding),
             )?;
             let q_ctx = VerificationContext {
                 logical_operation: op_id,
@@ -19973,7 +20539,22 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
     assert!(matches!(
         nd_ledger.record_reconciliation_decision(&nd_action_key, &w_nd_att2, now),
         Err(ExecutionError::AuthDenied(
-            "non-destructive reconciliation witness attempt exceeds committed step permits"
+            "non-destructive reconciliation witness lacks durable runtime progress for lease"
+        ))
+    ));
+    nd_ledger.record_runtime_progress(
+        &target_step_key,
+        RuntimeProgressWatermark {
+            attempt: 1,
+            history_len: 1,
+            last_state: ExecutionState::Unknown,
+            history_digest: digest_of(b"nd-cnt-attempt-1")?,
+        },
+    )?;
+    assert!(matches!(
+        nd_ledger.record_reconciliation_decision(&nd_action_key, &w_nd_att2, now),
+        Err(ExecutionError::AuthDenied(
+            "non-destructive reconciliation witness attempt exceeds durable runtime progress for lease"
         ))
     ));
 
@@ -20285,11 +20866,29 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
         fn finalize_operation_authorization(
             &mut self,
             key: &OperationAuthorizationKey,
+            quorum_consumed_at_unix: Option<u64>,
         ) -> Result<(), ExecutionError> {
-            self.inner.finalize_operation_authorization(key)
+            self.inner
+                .finalize_operation_authorization(key, quorum_consumed_at_unix)
         }
         fn reserve_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
             self.inner.reserve_step_permit(key)
+        }
+        fn reserve_step_permit_owned(
+            &mut self,
+            key: &StepPermitReplayKey,
+            reservation: StepPermitReservation,
+        ) -> Result<(), ExecutionError> {
+            self.inner.reserve_step_permit_owned(key, reservation)
+        }
+        fn get_step_permit_reservation(
+            &self,
+            key: &StepPermitReplayKey,
+        ) -> Result<Option<StepPermitReservation>, ExecutionError> {
+            self.inner.get_step_permit_reservation(key)
+        }
+        fn sweep_expired_reservations(&mut self, now_unix: u64) -> Result<usize, ExecutionError> {
+            self.inner.sweep_expired_reservations(now_unix)
         }
         fn commit_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
             self.inner.commit_step_permit(key)
@@ -20399,6 +20998,13 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
         ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
             self.inner.get_reconciliation_decision(key, attempt)
         }
+        fn get_step_reconciliation_decision(
+            &self,
+            key: &StepPermitReplayKey,
+            attempt: u32,
+        ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
+            self.inner.get_step_reconciliation_decision(key, attempt)
+        }
         fn record_runtime_progress(
             &mut self,
             key: &StepPermitReplayKey,
@@ -20493,9 +21099,17 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
     let _ = rt_comp.apply_durable(ExecutionEvent::RequireApproval, &mut comp_ledger, now)?;
     let _ = rt_comp.apply_durable(ExecutionEvent::Approve, &mut comp_ledger, now)?;
     let _ = rt_comp.apply_durable(ExecutionEvent::IssueLease, &mut comp_ledger, now)?;
-    let _ = rt_comp.apply_durable(ExecutionEvent::StageInputs, &mut comp_ledger, now + 1)?;
-    let _ = rt_comp.start_destructive(&mut comp_ledger, now + 2)?;
-    let _ = rt_comp.apply_durable(ExecutionEvent::BeginVerify, &mut comp_ledger, now + 3)?;
+    let (st_app, _) = drive_step_via_connector(
+        p_comp,
+        &mut rt_comp,
+        &mut comp_ledger,
+        now + 2,
+        ConnectorStepResult::Applied {
+            evidence_digest: digest_of(b"comp-app-ev")?,
+        },
+        PostconditionResult::Failed,
+    )?;
+    assert_eq!(st_app, ExecutionState::Failed);
     rt_comp.sync_destructive_effect(&mut comp_ledger)?;
     // Advance ledger to Applied and test Applied rehydration branches first.
     let snap_applied = rt_comp.snapshot();
@@ -20517,13 +21131,34 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
         ))
     ));
 
-    let _ = rt_comp.apply_durable(
-        ExecutionEvent::PostconditionsVerified,
+    let (p_comp2, _) = make_dest_permit(
+        "op-rehyd-comp2",
+        "lease-rehyd-comp2",
+        "ceremony:rehyd-comp2",
+        "cmVoeWQtY29tcDItbm9uYQ",
+        96_325,
+        &mut comp_ledger,
+    )?;
+    let mut rt_comp2 = ExecutionRuntime::from_permit(&p_comp2, &mut comp_ledger)?;
+    let _ = rt_comp2.apply_durable(ExecutionEvent::Evaluate, &mut comp_ledger, now)?;
+    let _ = rt_comp2.apply_durable(ExecutionEvent::RequireApproval, &mut comp_ledger, now)?;
+    let _ = rt_comp2.apply_durable(ExecutionEvent::Approve, &mut comp_ledger, now)?;
+    let _ = rt_comp2.apply_durable(ExecutionEvent::IssueLease, &mut comp_ledger, now)?;
+    let (st_comp2, _) = drive_step_via_connector(
+        p_comp2,
+        &mut rt_comp2,
         &mut comp_ledger,
         now + 4,
+        ConnectorStepResult::Applied {
+            evidence_digest: digest_of(b"comp2-app-ev")?,
+        },
+        PostconditionResult::Verified {
+            evidence_digest: digest_of(b"comp2-post-ev")?,
+        },
     )?;
-    rt_comp.sync_destructive_effect(&mut comp_ledger)?;
-    let snap_comp = rt_comp.snapshot();
+    assert_eq!(st_comp2, ExecutionState::Succeeded);
+    rt_comp2.sync_destructive_effect(&mut comp_ledger)?;
+    let snap_comp = rt_comp2.snapshot();
     assert!(ExecutionRuntime::rehydrate(snap_comp.clone(), &comp_ledger).is_ok());
     let mut snap_comp_downgrade = snap_comp.clone();
     snap_comp_downgrade.destructive_effect = DestructiveEffectStatus::Applied;
@@ -20622,9 +21257,14 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
     let _ = rt_recon.apply_durable(ExecutionEvent::RequireApproval, &mut recon_ledger, now)?;
     let _ = rt_recon.apply_durable(ExecutionEvent::Approve, &mut recon_ledger, now)?;
     let _ = rt_recon.apply_durable(ExecutionEvent::IssueLease, &mut recon_ledger, now)?;
-    let _ = rt_recon.apply_durable(ExecutionEvent::StageInputs, &mut recon_ledger, now + 1)?;
-    let _ = rt_recon.start_destructive(&mut recon_ledger, now + 2)?;
-    let _ = rt_recon.apply_durable(ExecutionEvent::ConnectionLost, &mut recon_ledger, now + 3)?;
+    let _ = drive_step_via_connector(
+        p_recon,
+        &mut rt_recon,
+        &mut recon_ledger,
+        now + 3,
+        ConnectorStepResult::ConnectionLost,
+        PostconditionResult::Failed,
+    )?;
     let w_recon = sign_witness(
         &t,
         "op-rehyd-recon",
@@ -20684,6 +21324,7 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
         fn finalize_operation_authorization(
             &mut self,
             _key: &OperationAuthorizationKey,
+            _quorum_consumed_at_unix: Option<u64>,
         ) -> Result<(), ExecutionError> {
             Err(ExecutionError::Conflict("read-only test ledger"))
         }
@@ -20691,6 +21332,22 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
             &mut self,
             _key: &StepPermitReplayKey,
         ) -> Result<(), ExecutionError> {
+            Err(ExecutionError::Conflict("read-only test ledger"))
+        }
+        fn reserve_step_permit_owned(
+            &mut self,
+            _key: &StepPermitReplayKey,
+            _reservation: StepPermitReservation,
+        ) -> Result<(), ExecutionError> {
+            Err(ExecutionError::Conflict("read-only test ledger"))
+        }
+        fn get_step_permit_reservation(
+            &self,
+            key: &StepPermitReplayKey,
+        ) -> Result<Option<StepPermitReservation>, ExecutionError> {
+            self.inner.get_step_permit_reservation(key)
+        }
+        fn sweep_expired_reservations(&mut self, _now_unix: u64) -> Result<usize, ExecutionError> {
             Err(ExecutionError::Conflict("read-only test ledger"))
         }
         fn commit_step_permit(&mut self, _key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
@@ -20787,6 +21444,13 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
             attempt: u32,
         ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
             self.inner.get_reconciliation_decision(key, attempt)
+        }
+        fn get_step_reconciliation_decision(
+            &self,
+            key: &StepPermitReplayKey,
+            attempt: u32,
+        ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
+            self.inner.get_step_reconciliation_decision(key, attempt)
         }
         fn record_runtime_progress(
             &mut self,
@@ -20927,10 +21591,8 @@ fn agent_re_enroll_min_protocol_and_store_quarantine_clear_invariants()
     let now = 1_700_010_000_u64;
     let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
     let (re_trusted, re_signing) = make_delivery_keys(suite);
-    let approval = make_re_enroll_approval(
-        &t,
-        "agent-quar-boundary",
-        "dev-quar-boundary",
+    let approval = make_re_enroll_approval_for(
+        &existing,
         2,
         digest_v2,
         MIN_AGENT_PROTOCOL_VERSION,
@@ -21610,15 +22272,6 @@ fn runtime_monotonic_timestamps_and_state_recording_failure_surfacing() -> TestR
     let _ = rt.apply_durable(ExecutionEvent::RequireApproval, &mut ledger, now + 10)?;
     let _ = rt.apply_durable(ExecutionEvent::Approve, &mut ledger, now + 10)?;
     let _ = rt.apply_durable(ExecutionEvent::IssueLease, &mut ledger, now + 11)?;
-    let _ = rt.apply_durable(ExecutionEvent::StageInputs, &mut ledger, now + 12)?;
-
-    // Regressing timestamp in start_destructive is rejected WITHOUT marking ledger started.
-    assert!(matches!(
-        rt.start_destructive(&mut ledger, now + 11),
-        Err(ExecutionError::Validation(
-            "transition recorded_at_unix must be monotonically non-decreasing"
-        ))
-    ));
     let eff_key = ActionEffectKey {
         tenant_id: t.clone(),
         operation_id: String::from("op-mono-rt"),
@@ -21631,8 +22284,15 @@ fn runtime_monotonic_timestamps_and_state_recording_failure_surfacing() -> TestR
         .ok_or("expected destructive effect record")?;
     assert!(!eff_before_start.execution_started);
 
-    let _ = rt.start_destructive(&mut ledger, now + 12)?;
-    let _ = rt.apply_durable(ExecutionEvent::ConnectionLost, &mut ledger, now + 20)?;
+    let (st_mono, _) = drive_step_via_connector(
+        permit,
+        &mut rt,
+        &mut ledger,
+        now + 20,
+        ConnectorStepResult::ConnectionLost,
+        PostconditionResult::Failed,
+    )?;
+    assert_eq!(st_mono, ExecutionState::Unknown);
 
     // Regressing timestamp in reconcile_to_not_applied is rejected WITHOUT persisting witness.
     let (ev_trusted, ev_signing) = make_delivery_keys(suite);
@@ -21741,11 +22401,29 @@ fn runtime_monotonic_timestamps_and_state_recording_failure_surfacing() -> TestR
         fn finalize_operation_authorization(
             &mut self,
             key: &OperationAuthorizationKey,
+            quorum_consumed_at_unix: Option<u64>,
         ) -> Result<(), ExecutionError> {
-            self.inner.finalize_operation_authorization(key)
+            self.inner
+                .finalize_operation_authorization(key, quorum_consumed_at_unix)
         }
         fn reserve_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
             self.inner.reserve_step_permit(key)
+        }
+        fn reserve_step_permit_owned(
+            &mut self,
+            key: &StepPermitReplayKey,
+            reservation: StepPermitReservation,
+        ) -> Result<(), ExecutionError> {
+            self.inner.reserve_step_permit_owned(key, reservation)
+        }
+        fn get_step_permit_reservation(
+            &self,
+            key: &StepPermitReplayKey,
+        ) -> Result<Option<StepPermitReservation>, ExecutionError> {
+            self.inner.get_step_permit_reservation(key)
+        }
+        fn sweep_expired_reservations(&mut self, now_unix: u64) -> Result<usize, ExecutionError> {
+            self.inner.sweep_expired_reservations(now_unix)
         }
         fn commit_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
             self.inner.commit_step_permit(key)
@@ -21847,6 +22525,13 @@ fn runtime_monotonic_timestamps_and_state_recording_failure_surfacing() -> TestR
             attempt: u32,
         ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
             self.inner.get_reconciliation_decision(key, attempt)
+        }
+        fn get_step_reconciliation_decision(
+            &self,
+            key: &StepPermitReplayKey,
+            attempt: u32,
+        ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
+            self.inner.get_step_reconciliation_decision(key, attempt)
         }
         fn record_runtime_progress(
             &mut self,
@@ -22294,6 +22979,10 @@ fn agent_registration_epoch_bounds_and_lease_cap_clamping() -> TestResult {
             &t,
             "agent-max-ok",
             "dev-max-ok",
+            max_safe_epoch,
+            d1,
+            1,
+            false,
             max_safe_epoch + 1,
             d2,
             1,
@@ -22314,10 +23003,8 @@ fn agent_registration_epoch_bounds_and_lease_cap_clamping() -> TestResult {
         max_safe_epoch - 1,
         0,
     )?;
-    let max_epoch_approval = make_re_enroll_approval(
-        &t,
-        "agent-re-max",
-        "dev-re-max",
+    let max_epoch_approval = make_re_enroll_approval_for(
+        &reg_low,
         max_safe_epoch,
         d2,
         1,
@@ -22664,14 +23351,32 @@ fn permit_commit_atomicity_release_errors_and_start_reconciliation() -> TestResu
         fn finalize_operation_authorization(
             &mut self,
             key: &OperationAuthorizationKey,
+            quorum_consumed_at_unix: Option<u64>,
         ) -> Result<(), ExecutionError> {
             if matches!(self.mode, FaultMode::FinalizeWithFailingReleases) {
                 return Err(ExecutionError::Conflict("finalize auth failed"));
             }
-            self.inner.finalize_operation_authorization(key)
+            self.inner
+                .finalize_operation_authorization(key, quorum_consumed_at_unix)
         }
         fn reserve_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
             self.inner.reserve_step_permit(key)
+        }
+        fn reserve_step_permit_owned(
+            &mut self,
+            key: &StepPermitReplayKey,
+            reservation: StepPermitReservation,
+        ) -> Result<(), ExecutionError> {
+            self.inner.reserve_step_permit_owned(key, reservation)
+        }
+        fn get_step_permit_reservation(
+            &self,
+            key: &StepPermitReplayKey,
+        ) -> Result<Option<StepPermitReservation>, ExecutionError> {
+            self.inner.get_step_permit_reservation(key)
+        }
+        fn sweep_expired_reservations(&mut self, now_unix: u64) -> Result<usize, ExecutionError> {
+            self.inner.sweep_expired_reservations(now_unix)
         }
         fn commit_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
             self.inner.commit_step_permit(key)
@@ -22839,6 +23544,13 @@ fn permit_commit_atomicity_release_errors_and_start_reconciliation() -> TestResu
             attempt: u32,
         ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
             self.inner.get_reconciliation_decision(key, attempt)
+        }
+        fn get_step_reconciliation_decision(
+            &self,
+            key: &StepPermitReplayKey,
+            attempt: u32,
+        ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
+            self.inner.get_step_reconciliation_decision(key, attempt)
         }
         fn record_runtime_progress(
             &mut self,
@@ -23390,25 +24102,31 @@ fn permit_commit_atomicity_release_errors_and_start_reconciliation() -> TestResu
         let _ = rt.apply_durable(ExecutionEvent::RequireApproval, &mut ledger, now)?;
         let _ = rt.apply_durable(ExecutionEvent::Approve, &mut ledger, now)?;
         let _ = rt.apply_durable(ExecutionEvent::IssueLease, &mut ledger, now)?;
-        let _ = rt.apply_durable(ExecutionEvent::StageInputs, &mut ledger, now + 5)?;
         // Initial pre-start snapshot (attempt == 0, committed_attempts == 1, !execution_started)
         // rehydrates cleanly.
         let prestart_snap = rt.snapshot();
         assert_eq!(prestart_snap.attempt, 0);
         let _rehydrated_prestart = ExecutionRuntime::rehydrate(prestart_snap.clone(), &ledger)?;
 
-        // Start, lose connection, reconcile to NotApplied, then verify:
+        // Start via verified connector, lose connection, reconcile to NotApplied, then verify:
         // (a) prestart snapshot (attempt 0, !execution_started) is rejected once durable guard
         //     has `execution_started == true` (attempt 1);
         // (b) forged snapshot appending in-place ExecutionEvent::Retry is rejected fail-closed;
         // (c) prestart snapshot (attempt 0) is rejected once durable guard advances to attempt 2
         //     with `!execution_started` under a fresh permit.
-        let _ = rt.start_destructive(&mut ledger, now + 5)?;
+        let (st_rehy, _) = drive_step_via_connector(
+            permit,
+            &mut rt,
+            &mut ledger,
+            now + 6,
+            ConnectorStepResult::ConnectionLost,
+            PostconditionResult::Failed,
+        )?;
+        assert_eq!(st_rehy, ExecutionState::Unknown);
         assert!(matches!(
             ExecutionRuntime::rehydrate(prestart_snap.clone(), &ledger),
             Err(ExecutionError::Conflict(_))
         ));
-        let _ = rt.apply_durable(ExecutionEvent::ConnectionLost, &mut ledger, now + 6)?;
         let (ev_trusted, ev_signing) = make_delivery_keys(suite);
         let rec_ev = digest_of(b"reconcile-evidence-retry")?;
         let witness_subj = encode_reconciliation_witness_subject(
@@ -24064,6 +24782,10 @@ fn persisted_hello_re_enrollment_and_cas_stores_enforce_monotonic_invariants() -
             &TenantId::nil(),
             "agent-pers-01",
             "dev-pers-01",
+            2,
+            id1,
+            11,
+            true,
             3,
             id2,
             2,
@@ -24078,6 +24800,10 @@ fn persisted_hello_re_enrollment_and_cas_stores_enforce_monotonic_invariants() -
             &t,
             "bad agent!",
             "dev-pers-01",
+            2,
+            id1,
+            11,
+            true,
             3,
             id2,
             2,
@@ -24092,6 +24818,10 @@ fn persisted_hello_re_enrollment_and_cas_stores_enforce_monotonic_invariants() -
             &t,
             "agent-pers-01",
             "bad device!",
+            2,
+            id1,
+            11,
+            true,
             3,
             id2,
             2,
@@ -24106,6 +24836,10 @@ fn persisted_hello_re_enrollment_and_cas_stores_enforce_monotonic_invariants() -
             &t,
             "agent-pers-01",
             "dev-pers-01",
+            2,
+            id1,
+            11,
+            true,
             1_u64 << 53,
             id2,
             2,
@@ -24120,6 +24854,10 @@ fn persisted_hello_re_enrollment_and_cas_stores_enforce_monotonic_invariants() -
             &t,
             "agent-pers-01",
             "dev-pers-01",
+            2,
+            id1,
+            11,
+            true,
             3,
             id2,
             0,
@@ -24134,6 +24872,10 @@ fn persisted_hello_re_enrollment_and_cas_stores_enforce_monotonic_invariants() -
             &t,
             "agent-pers-01",
             "dev-pers-01",
+            2,
+            id1,
+            11,
+            true,
             3,
             id2,
             2,
@@ -24150,6 +24892,10 @@ fn persisted_hello_re_enrollment_and_cas_stores_enforce_monotonic_invariants() -
             &t,
             "agent-pers-01",
             "dev-pers-01",
+            2,
+            id1,
+            11,
+            true,
             3,
             id2,
             2,
@@ -24164,6 +24910,10 @@ fn persisted_hello_re_enrollment_and_cas_stores_enforce_monotonic_invariants() -
             &t,
             "agent-pers-01",
             "dev-pers-01",
+            2,
+            id1,
+            11,
+            true,
             3,
             id2,
             2,
@@ -24179,6 +24929,10 @@ fn persisted_hello_re_enrollment_and_cas_stores_enforce_monotonic_invariants() -
         &t,
         "agent-pers-01",
         "dev-pers-01",
+        2,
+        id1,
+        11,
+        true,
         3,
         id2,
         2,
@@ -24209,6 +24963,10 @@ fn persisted_hello_re_enrollment_and_cas_stores_enforce_monotonic_invariants() -
             t.clone(),
             String::from("agent-pers-01"),
             String::from("dev-pers-01"),
+            2,
+            id1,
+            11,
+            true,
             3,
             id2,
             2,
@@ -24235,6 +24993,10 @@ fn persisted_hello_re_enrollment_and_cas_stores_enforce_monotonic_invariants() -
             t.clone(),
             String::from("agent-pers-01"),
             String::from("dev-pers-01"),
+            2,
+            id1,
+            11,
+            true,
             3,
             id2,
             2,
@@ -24256,6 +25018,10 @@ fn persisted_hello_re_enrollment_and_cas_stores_enforce_monotonic_invariants() -
             t.clone(),
             String::from("agent-pers-01"),
             String::from("dev-pers-01"),
+            2,
+            id1,
+            11,
+            true,
             3,
             id2,
             2,
@@ -24276,6 +25042,10 @@ fn persisted_hello_re_enrollment_and_cas_stores_enforce_monotonic_invariants() -
             t.clone(),
             String::from("agent-pers-01"),
             String::from("dev-pers-01"),
+            2,
+            id1,
+            11,
+            true,
             3,
             id2,
             2,
@@ -24293,6 +25063,10 @@ fn persisted_hello_re_enrollment_and_cas_stores_enforce_monotonic_invariants() -
             t.clone(),
             String::from("agent-pers-01"),
             String::from("dev-pers-01"),
+            2,
+            id1,
+            11,
+            true,
             3,
             id2,
             2,
@@ -24305,10 +25079,8 @@ fn persisted_hello_re_enrollment_and_cas_stores_enforce_monotonic_invariants() -
         Err(ExecutionError::AuthDenied(_))
     ));
 
-    let approval = make_re_enroll_approval(
-        &t,
-        "agent-pers-01",
-        "dev-pers-01",
+    let approval = make_re_enroll_approval_for(
+        &quarantined,
         3,
         id2,
         2,
@@ -24323,6 +25095,10 @@ fn persisted_hello_re_enrollment_and_cas_stores_enforce_monotonic_invariants() -
     assert_eq!(approval.tenant_id(), &t);
     assert_eq!(approval.agent_id(), "agent-pers-01");
     assert_eq!(approval.device_id(), "dev-pers-01");
+    assert_eq!(approval.previous_identity_epoch(), 2);
+    assert_eq!(approval.previous_enrolled_identity_digest(), id1);
+    assert_eq!(approval.expected_revision(), 11);
+    assert!(approval.expected_quarantined());
     assert_eq!(approval.new_identity_epoch(), 3);
     assert_eq!(approval.new_enrolled_identity_digest(), id2);
     assert_eq!(approval.protocol_version(), 2);
@@ -24340,6 +25116,10 @@ fn persisted_hello_re_enrollment_and_cas_stores_enforce_monotonic_invariants() -
         &t_b,
         "agent-pers-01",
         "dev-pers-01",
+        2,
+        id1,
+        11,
+        true,
         3,
         id2,
         2,
@@ -24355,6 +25135,10 @@ fn persisted_hello_re_enrollment_and_cas_stores_enforce_monotonic_invariants() -
         &t,
         "agent-pers-other",
         "dev-pers-01",
+        2,
+        id1,
+        11,
+        true,
         3,
         id2,
         2,
@@ -24370,6 +25154,10 @@ fn persisted_hello_re_enrollment_and_cas_stores_enforce_monotonic_invariants() -
         &t,
         "agent-pers-01",
         "dev-pers-other",
+        2,
+        id1,
+        11,
+        true,
         3,
         id2,
         2,
@@ -24381,10 +25169,8 @@ fn persisted_hello_re_enrollment_and_cas_stores_enforce_monotonic_invariants() -
         &re_trusted,
         &re_signing,
     )?;
-    let appr_wrong_epoch = make_re_enroll_approval(
-        &t,
-        "agent-pers-01",
-        "dev-pers-01",
+    let appr_wrong_epoch = make_re_enroll_approval_for(
+        &quarantined,
         4,
         id2,
         2,
@@ -24396,10 +25182,8 @@ fn persisted_hello_re_enrollment_and_cas_stores_enforce_monotonic_invariants() -
         &re_trusted,
         &re_signing,
     )?;
-    let appr_wrong_digest = make_re_enroll_approval(
-        &t,
-        "agent-pers-01",
-        "dev-pers-01",
+    let appr_wrong_digest = make_re_enroll_approval_for(
+        &quarantined,
         3,
         id3,
         2,
@@ -24411,10 +25195,8 @@ fn persisted_hello_re_enrollment_and_cas_stores_enforce_monotonic_invariants() -
         &re_trusted,
         &re_signing,
     )?;
-    let appr_min_proto_3 = make_re_enroll_approval(
-        &t,
-        "agent-pers-01",
-        "dev-pers-01",
+    let appr_min_proto_3 = make_re_enroll_approval_for(
+        &quarantined,
         3,
         id2,
         3,
@@ -24426,10 +25208,8 @@ fn persisted_hello_re_enrollment_and_cas_stores_enforce_monotonic_invariants() -
         &re_trusted,
         &re_signing,
     )?;
-    let appr_min_proto_1 = make_re_enroll_approval(
-        &t,
-        "agent-pers-01",
-        "dev-pers-01",
+    let appr_min_proto_1 = make_re_enroll_approval_for(
+        &quarantined,
         3,
         id2,
         1,
@@ -24441,10 +25221,8 @@ fn persisted_hello_re_enrollment_and_cas_stores_enforce_monotonic_invariants() -
         &re_trusted,
         &re_signing,
     )?;
-    let appr_wrong_caps = make_re_enroll_approval(
-        &t,
-        "agent-pers-01",
-        "dev-pers-01",
+    let appr_wrong_caps = make_re_enroll_approval_for(
+        &quarantined,
         3,
         id2,
         2,
@@ -27015,13 +27793,24 @@ fn tls_exception_floor_and_state_recording_refusal_code_boundaries() -> TestResu
     // TLS 1.1 or older is unconditionally prohibited even with an admitted group name.
     assert!(!is_admitted_tls_exception_floor(
         Some(TlsVersion::Tls11OrOlder),
-        Some("X25519")
+        Some("x25519")
     ));
     assert!(!is_admitted_tls_exception_floor(
         Some(TlsVersion::Tls11OrOlder),
         Some("X25519MLKEM768")
     ));
-    assert!(!is_admitted_tls_exception_floor(None, Some("X25519")));
+    assert!(!is_admitted_tls_exception_floor(None, Some("x25519")));
+    // Non-IANA mixed-case classical spellings are rejected fail-closed.
+    for non_canonical in ["X25519", "SecP256r1", "SecP384r1"] {
+        assert!(!is_admitted_tls_exception_floor(
+            Some(TlsVersion::Tls12),
+            Some(non_canonical)
+        ));
+        assert!(!is_admitted_tls_exception_floor(
+            Some(TlsVersion::Tls13),
+            Some(non_canonical)
+        ));
+    }
     assert!(!is_admitted_tls_exception_floor(
         Some(TlsVersion::Tls12),
         None
@@ -27144,7 +27933,7 @@ fn tls_exception_floor_and_state_recording_refusal_code_boundaries() -> TestResu
         &winrm_prof,
         &TransportAppraisalInput {
             tls_version: Some(TlsVersion::Tls12),
-            tls_named_group: Some(String::from("X25519")),
+            tls_named_group: Some(String::from("x25519")),
             ssh_kex_algorithm: None,
             presented_host_identity: Some(pin),
         },
@@ -27156,7 +27945,7 @@ fn tls_exception_floor_and_state_recording_refusal_code_boundaries() -> TestResu
             &winrm_prof,
             &TransportAppraisalInput {
                 tls_version: Some(TlsVersion::Tls11OrOlder),
-                tls_named_group: Some(String::from("X25519")),
+                tls_named_group: Some(String::from("x25519")),
                 ssh_kex_algorithm: None,
                 presented_host_identity: Some(pin),
             },
@@ -27234,73 +28023,12 @@ fn runtime_progress_watermark_durable_reboot_checkpoint_and_history_cap() -> Tes
     let t = tenant_a()?;
     let now = 1_700_000_500_u64;
     let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
-    let qenv = make_quorum_env(&t, suite)?;
     let (delivery_trusted, delivery_signing) = make_delivery_keys(suite);
-    let plan = sample_plan_for(&t, "s-1", "host-01", ActionKind::Converge)?;
+    let plan = sample_plan_for(&t, "s-1", "host-01", ActionKind::Observe)?;
     let plan_d = try_sha512(plan.canonical_bytes())?;
     let mut quorum_replay = ReplayGuard::new();
     let mut ledger = InMemoryExecutionPermitLedger::new();
 
-    let (ts256, ts512) = compute_target_scope_digests(&plan)?;
-    let content_digests = extract_plan_content_digests(&plan)?;
-    let window_digest = compute_window_digest(&plan)?;
-    let plan_sha256 = try_sha256(plan.canonical_bytes())?;
-    let pf = qenv.policy.fields();
-    let subj = AuthorizationSubject::new(AuthorizationSubjectInput {
-        ceremony_id: String::from("ceremony:rt-wm-reboot"),
-        logical_operation: String::from("op-rt-wm"),
-        nonce_b64: String::from("cmVwbGF5LXdtLXJlYm9vdA"),
-        tenant_id: t.clone(),
-        authority: AuthorityScope::Tenant,
-        signature_domain: SignatureDomain::TenantAuthorization,
-        plan_digest: plan_sha256,
-        secure_plan_digest: plan_d,
-        target_scope_digest: ts256,
-        secure_scope_digest: ts512,
-        impact_class: ImpactClass::Destructive,
-        content_digests,
-        window_digest,
-        approval_refs: vec![String::from("CHG-RT-WM")],
-        approval_policy_revision: qenv.policy.policy_revision(),
-        requester: default_requester()?,
-        issued_at: 1_700_000_000,
-        expires_at: 1_700_003_600,
-        recovery_generation: 1,
-        trust_epoch: 1,
-        revocation_epoch: 1,
-        profile_epoch: 0,
-        key_set_epoch: 1,
-        required_components: suite
-            .component_algorithms()
-            .iter()
-            .map(|s| String::from(*s))
-            .collect(),
-        approver_set_digest: qenv.snapshot.snapshot_digest(),
-        approval_policy_digest: qenv.policy.policy_digest(),
-        quorum: pf.quorum,
-        profile_exception_ref: None,
-        profile_selection_ref: None,
-        assurance_label: pf.assurance_label,
-    })?;
-    let approvals = vec![
-        sign_member_approval(&subj, &qenv.alice, suite, 4101)?,
-        sign_member_approval(&subj, &qenv.bob, suite, 4102)?,
-    ];
-    let root_binding = qenv.gov.trust_root.binding();
-    let vctx = VerificationContext {
-        logical_operation: "op-rt-wm",
-        expected_authority: AuthorityScope::Tenant,
-        expected_domain: SignatureDomain::TenantAuthorization,
-        expected_approver_set_digest: qenv.snapshot.snapshot_digest(),
-        expected_approval_policy_digest: qenv.policy.policy_digest(),
-        min_epochs: TrustedEpochFloors::from_policy(&qenv.policy),
-        now,
-        impact_classifier: &ConservativeImpactClassifier,
-        profile_selection: None,
-        profile_exception: None,
-        expected_trust_root: Some(&root_binding),
-        verifier: &TestVerifier,
-    };
     let lease = ExecutionLease::new(
         String::from("lease-rt-wm"),
         t.clone(),
@@ -27318,7 +28046,7 @@ fn runtime_progress_watermark_durable_reboot_checkpoint_and_history_cap() -> Tes
     let caps = cap_set(&["pkg-apply"]);
     let deliv = sign_delivery_for_work_item(
         "host-01",
-        ImpactClass::Destructive,
+        ImpactClass::Observe,
         plan_d,
         &lease,
         &caps,
@@ -27331,7 +28059,7 @@ fn runtime_progress_watermark_durable_reboot_checkpoint_and_history_cap() -> Tes
         operation_id: String::from("op-rt-wm"),
         step_id: String::from("s-1"),
         target_id: String::from("host-01"),
-        impact_class: ImpactClass::Destructive,
+        impact_class: ImpactClass::Observe,
         origin: WorkItemOrigin::Current,
         payload: WorkItemPayload::Clear {
             compiled_plan: plan,
@@ -27362,20 +28090,15 @@ fn runtime_progress_watermark_durable_reboot_checkpoint_and_history_cap() -> Tes
         observed_assurance_label: None,
         delivery_trusted_keys: &delivery_trusted,
         signature_verifier: &TestVerifier,
-        quorum_bundle: Some(QuorumAuthorizationBundle {
-            subject: &subj,
-            snapshot: &qenv.snapshot,
-            policy: &qenv.policy,
-            approvals: &approvals,
-            verification_ctx: &vctx,
-        }),
+        quorum_bundle: None,
     };
     let verified_wi = verify_work_item(&wi, &wi_ctx)?;
-    // Unsealed Debug prints action metadata cleanly.
+    // Unsealed Debug prints action struct metadata while redacting sensitive action/target fields.
     let dbg_str = format!("{verified_wi:?}");
     assert!(dbg_str.contains("VerifiedWorkItem"));
-    assert!(dbg_str.contains("verified_action"));
-    assert!(!dbg_str.contains("<redacted>"));
+    assert!(dbg_str.contains("VerifiedPlanAction"));
+    assert!(dbg_str.contains("ScrubbingApprovedActions"));
+    assert!(dbg_str.contains("<redacted>"));
 
     let dispatch_ctx = DispatchHorizonContext {
         local_executor_id: "agent-01",
@@ -27392,7 +28115,7 @@ fn runtime_progress_watermark_durable_reboot_checkpoint_and_history_cap() -> Tes
     let permit = ConsumedExecutionPermit::consume_for_step(
         verified_wi,
         "host-01",
-        OperationStepKind::Destructive,
+        OperationStepKind::NonDestructive,
         &dispatch_ctx,
         &mut quorum_replay,
         &mut ledger,
@@ -27405,20 +28128,12 @@ fn runtime_progress_watermark_durable_reboot_checkpoint_and_history_cap() -> Tes
         plan_digest: plan_d,
         lease_id: String::from("lease-rt-wm"),
     };
-    let effect_key = ActionEffectKey {
-        tenant_id: t.clone(),
-        operation_id: String::from("op-rt-wm"),
-        action_id: String::from("s-1"),
-        target_id: String::from("host-01"),
-        plan_digest: plan_d,
-    };
     let mut rt = ExecutionRuntime::from_permit(&permit, &mut ledger)?;
     let _ = rt.apply_durable(ExecutionEvent::Evaluate, &mut ledger, now)?;
-    let _ = rt.apply_durable(ExecutionEvent::RequireApproval, &mut ledger, now + 1)?;
-    let _ = rt.apply_durable(ExecutionEvent::Approve, &mut ledger, now + 2)?;
+    let _ = rt.apply_durable(ExecutionEvent::AuthorizeDirectly, &mut ledger, now + 1)?;
     let _ = rt.apply_durable(ExecutionEvent::IssueLease, &mut ledger, now + 3)?;
     let _ = rt.apply_durable(ExecutionEvent::StageInputs, &mut ledger, now + 4)?;
-    let _ = rt.start_destructive(&mut ledger, now + 5)?;
+    let _ = rt.apply_durable(ExecutionEvent::Start, &mut ledger, now + 5)?;
     let snap_running = rt.snapshot();
 
     // Durable reboot checkpoint recording & persistence.
@@ -27454,16 +28169,12 @@ fn runtime_progress_watermark_durable_reboot_checkpoint_and_history_cap() -> Tes
         ))
     ));
 
-    // Destructive resume_from_reboot(effect_already_applied = true) latches Applied durably
-    // and clears the durable reboot checkpoint so stale AwaitingReboot cannot be replayed.
+    // resume_from_reboot(effect_already_applied = true) clears the durable reboot checkpoint
+    // so stale AwaitingReboot cannot be replayed.
     let resumed_state =
         rt_rehydrated.resume_from_reboot("cp-reboot-1", post_boot, true, &mut ledger, now + 20)?;
     assert_eq!(resumed_state, ExecutionState::Verifying);
     assert!(ledger.get_reboot_checkpoint(&step_key)?.is_none());
-    let eff_after = ledger
-        .get_destructive_effect(&effect_key)?
-        .ok_or("expected destructive effect record")?;
-    assert_eq!(eff_after.status, DestructiveEffectStatus::Applied);
     assert!(matches!(
         ExecutionRuntime::rehydrate(snap_reboot, &ledger),
         Err(ExecutionError::Conflict(
@@ -27483,6 +28194,7 @@ fn runtime_progress_watermark_durable_reboot_checkpoint_and_history_cap() -> Tes
                 attempt: 1,
                 history_len: 1,
                 last_state: ExecutionState::Running,
+                history_digest: Sha512Digest::from_bytes([0x11; 64]),
             }
         ),
         Err(ExecutionError::Conflict(_))
@@ -27541,6 +28253,7 @@ fn runtime_progress_watermark_durable_reboot_checkpoint_and_history_cap() -> Tes
                 attempt: cur_wm.attempt - 1,
                 history_len: cur_wm.history_len + 5,
                 last_state: ExecutionState::Running,
+                history_digest: cur_wm.history_digest,
             }
         ),
         Err(ExecutionError::Conflict(_))
@@ -27552,6 +28265,7 @@ fn runtime_progress_watermark_durable_reboot_checkpoint_and_history_cap() -> Tes
                 attempt: cur_wm.attempt,
                 history_len: cur_wm.history_len - 1,
                 last_state: ExecutionState::Running,
+                history_digest: cur_wm.history_digest,
             }
         ),
         Err(ExecutionError::Conflict(_))
@@ -27563,6 +28277,7 @@ fn runtime_progress_watermark_durable_reboot_checkpoint_and_history_cap() -> Tes
                 attempt: cur_wm.attempt,
                 history_len: cur_wm.history_len,
                 last_state: ExecutionState::Failed,
+                history_digest: cur_wm.history_digest,
             }
         ),
         Err(ExecutionError::Conflict(_))
@@ -27652,6 +28367,7 @@ fn runtime_progress_watermark_durable_reboot_checkpoint_and_history_cap() -> Tes
             attempt: 1,
             history_len: 5,
             last_state: ExecutionState::Running,
+            history_digest: Sha512Digest::from_bytes([0x22; 64]),
         },
     )?;
     let mut ahead_snap = exact_cap_snap;
@@ -27994,6 +28710,11 @@ fn agentless_post_execution_and_post_verification_horizon_and_isolated_mismatche
                 attempt: snap.attempt,
                 history_len: snap.history.len(),
                 last_state: snap.state,
+                history_digest: compute_runtime_history_digest(
+                    snap.initial_state,
+                    snap.initial_attempt,
+                    &snap.history,
+                )?,
             },
         )?;
         let mut rt_bad_op = ExecutionRuntime::rehydrate(snap, &aux_ledger)?;
@@ -28128,6 +28849,11 @@ fn agentless_post_execution_and_post_verification_horizon_and_isolated_mismatche
                 attempt: snap.attempt,
                 history_len: snap.history.len(),
                 last_state: snap.state,
+                history_digest: compute_runtime_history_digest(
+                    snap.initial_state,
+                    snap.initial_attempt,
+                    &snap.history,
+                )?,
             },
         )?;
         let mut rt_bad_step = ExecutionRuntime::rehydrate(snap, &aux_ledger)?;
@@ -28797,7 +29523,10 @@ fn runtime_rehydrate_and_reboot_ledger_fault_paths() -> TestResult {
                                     counter: u32,
                                     ledger: &mut InMemoryExecutionPermitLedger,
                                     replay: &mut ReplayGuard|
-     -> Result<ExecutionRuntime, Box<dyn std::error::Error>> {
+     -> Result<
+        (ConsumedExecutionPermit, ExecutionRuntime),
+        Box<dyn std::error::Error>,
+    > {
         let (wi, subj, approvals, _pd) = make_destructive_work_item_fixture_with_binding(
             &t,
             op_id,
@@ -28813,7 +29542,7 @@ fn runtime_rehydrate_and_reboot_ledger_fault_paths() -> TestResult {
             &q_env,
             &delivery_signing,
             &avail_caps,
-            None,
+            Some(&default_test_ssh_binding()?),
         )?;
         let q_ctx = VerificationContext {
             logical_operation: op_id,
@@ -28873,100 +29602,15 @@ fn runtime_rehydrate_and_reboot_ledger_fault_paths() -> TestResult {
         let _ = rt.apply_durable(ExecutionEvent::RequireApproval, ledger, now - 3)?;
         let _ = rt.apply_durable(ExecutionEvent::Approve, ledger, now - 2)?;
         let _ = rt.apply_durable(ExecutionEvent::IssueLease, ledger, now - 1)?;
-        let _ = rt.apply_durable(ExecutionEvent::StageInputs, ledger, now)?;
-        Ok(rt)
+        Ok((permit, rt))
     };
 
-    // 1. start_destructive on non-destructive runtime -> Conflict.
-    {
-        let plan_d =
-            register_non_destructive_op_auth(&t, "op-rf-nd", "s-1", "host-rf-nd", &mut ledger)?;
-        let mut rt_nd = ExecutionRuntime::new_non_destructive(
-            t.clone(),
-            String::from("op-rf-nd"),
-            String::from("s-1"),
-            String::from("host-rf-nd"),
-            plan_d,
-        )?;
-        assert!(matches!(
-            rt_nd.start_destructive(&mut ledger, now),
-            Err(ExecutionError::Conflict(_))
-        ));
-    }
-
-    // 2. Destructive runtime: start_destructive -> checkpoint_reboot -> rehydrate conflicts &
-    //    resume_from_reboot durable mismatch + destructive resume with effect_already_applied=true
-    //    + finalized guards on start_destructive / checkpoint_reboot / resume_from_reboot.
-    {
-        let mut rt = make_destructive_runtime(
-            "op-rf-d1",
-            "s-1",
-            "lease-rf-d1",
-            "ceremony:rf-1",
-            "cmYtbm9uY2UtMDAwMQ",
-            99_100,
-            &mut ledger,
-            &mut replay,
-        )?;
-        assert_eq!(
-            rt.start_destructive(&mut ledger, now + 2)?,
-            ExecutionState::Running
-        );
-        let cp = rt
-            .checkpoint_reboot(String::from("cp-rf-1"), boot_pre, &mut ledger, now + 3)?
-            .clone();
-        assert_eq!(rt.state(), ExecutionState::AwaitingReboot);
-
-        // Non-reboot snapshot claiming to have progressed past AwaitingReboot conflicts with the
-        // active durable reboot checkpoint in ledger.
-        let mut pre_reboot_snap = rt.snapshot();
-        pre_reboot_snap.state = ExecutionState::Running;
-        pre_reboot_snap.active_reboot_checkpoint = None;
-        pre_reboot_snap.history.push(TransitionRecord {
-            from: ExecutionState::AwaitingReboot,
-            event: ExecutionEvent::ResumeAfterRebootToRunning,
-            to: ExecutionState::Running,
-            attempt: pre_reboot_snap.attempt,
-            recorded_at_unix: now + 4,
-            evidence_digest: None,
-        });
-        assert!(matches!(
-            ExecutionRuntime::rehydrate(pre_reboot_snap, &ledger),
-            Err(ExecutionError::Conflict(
-                "non-reboot snapshot conflicts with active durable reboot checkpoint"
-            ))
-        ));
-
-        // Destructive resume with effect_already_applied = true advances durable effect to Applied.
-        assert_eq!(
-            rt.resume_from_reboot(&cp.checkpoint_id, boot_post, true, &mut ledger, now + 4)?,
-            ExecutionState::Verifying
-        );
-        let _ = rt.apply_durable(ExecutionEvent::PostconditionsVerified, &mut ledger, now + 5)?;
-        rt.sync_destructive_effect(&mut ledger)?;
-        let _ = rt.finalize_receipt_durable(ev_d, &mut ledger, now + 6)?;
-
-        // Finalized guards reject start_destructive, checkpoint_reboot, resume_from_reboot.
-        assert!(matches!(
-            rt.start_destructive(&mut ledger, now + 7),
-            Err(ExecutionError::Conflict(_))
-        ));
-        assert!(matches!(
-            rt.checkpoint_reboot(String::from("cp-rf-fin"), boot_post, &mut ledger, now + 7),
-            Err(ExecutionError::Conflict(_))
-        ));
-        assert!(matches!(
-            rt.resume_from_reboot("cp-rf-fin", boot_pre, false, &mut ledger, now + 7),
-            Err(ExecutionError::Conflict(_))
-        ));
-    }
-
-    // 3. Rehydrate rejects:
+    // 1. Rehydrate rejects:
     //    a) ReconcileToNotApplied transition without durable reconciliation witness
     //    b) Destructive Retry in transition history
     //    c) replayed != machine state mismatch
     {
-        let mut rt = make_destructive_runtime(
+        let (permit, mut rt) = make_destructive_runtime(
             "op-rf-d2",
             "s-1",
             "lease-rf-d2",
@@ -28976,8 +29620,14 @@ fn runtime_rehydrate_and_reboot_ledger_fault_paths() -> TestResult {
             &mut ledger,
             &mut replay,
         )?;
-        let _ = rt.start_destructive(&mut ledger, now + 2)?;
-        let _ = rt.apply_durable(ExecutionEvent::ConnectionLost, &mut ledger, now + 3)?;
+        let _ = drive_step_via_connector(
+            permit,
+            &mut rt,
+            &mut ledger,
+            now + 3,
+            ConnectorStepResult::ConnectionLost,
+            PostconditionResult::Failed,
+        )?;
         assert_eq!(rt.state(), ExecutionState::Unknown);
 
         // (a) Forged ReconcileToNotApplied without ledger witness -> AuthDenied.
@@ -29071,11 +29721,29 @@ fn runtime_rehydrate_and_reboot_ledger_fault_paths() -> TestResult {
         fn finalize_operation_authorization(
             &mut self,
             key: &OperationAuthorizationKey,
+            quorum_consumed_at_unix: Option<u64>,
         ) -> Result<(), ExecutionError> {
-            self.inner.finalize_operation_authorization(key)
+            self.inner
+                .finalize_operation_authorization(key, quorum_consumed_at_unix)
         }
         fn reserve_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
             self.inner.reserve_step_permit(key)
+        }
+        fn reserve_step_permit_owned(
+            &mut self,
+            key: &StepPermitReplayKey,
+            reservation: StepPermitReservation,
+        ) -> Result<(), ExecutionError> {
+            self.inner.reserve_step_permit_owned(key, reservation)
+        }
+        fn get_step_permit_reservation(
+            &self,
+            key: &StepPermitReplayKey,
+        ) -> Result<Option<StepPermitReservation>, ExecutionError> {
+            self.inner.get_step_permit_reservation(key)
+        }
+        fn sweep_expired_reservations(&mut self, now_unix: u64) -> Result<usize, ExecutionError> {
+            self.inner.sweep_expired_reservations(now_unix)
         }
         fn commit_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
             self.inner.commit_step_permit(key)
@@ -29175,6 +29843,13 @@ fn runtime_rehydrate_and_reboot_ledger_fault_paths() -> TestResult {
         ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
             self.inner.get_reconciliation_decision(key, attempt)
         }
+        fn get_step_reconciliation_decision(
+            &self,
+            key: &StepPermitReplayKey,
+            attempt: u32,
+        ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
+            self.inner.get_step_reconciliation_decision(key, attempt)
+        }
         fn record_runtime_progress(
             &mut self,
             key: &StepPermitReplayKey,
@@ -29253,17 +29928,89 @@ fn runtime_rehydrate_and_reboot_ledger_fault_paths() -> TestResult {
         }
     }
 
-    let mut rt3 = make_destructive_runtime(
-        "op-rf-d3",
-        "s-1",
-        "lease-rf-d3",
-        "ceremony:rf-3",
-        "cmYtbm9uY2UtMDAwMw",
-        99_120,
-        &mut ledger,
-        &mut replay,
+    let plan_rf3 = sample_plan_for(&t, "s-1", "host-rf-01", ActionKind::Observe)?;
+    let plan_rf3_d = try_sha512(plan_rf3.canonical_bytes())?;
+    let lease_rf3 = ExecutionLease::new(
+        String::from("lease-rf-d3"),
+        t.clone(),
+        String::from("op-rf-d3"),
+        String::from("s-1"),
+        String::from("agent-rf-01"),
+        LeaseEpochState {
+            campaign_epoch: 1,
+            recovery_generation: 1,
+            window: LeaseWindow {
+                issued_at_unix: now - 10,
+                expires_at_unix: now + 600,
+                max_duration_secs: 1_800,
+            },
+        },
+        300,
+        false,
     )?;
-    let _ = rt3.start_destructive(&mut ledger, now + 2)?;
+    let deliv_rf3 = sign_delivery_for_work_item(
+        "host-rf-01",
+        ImpactClass::Observe,
+        plan_rf3_d,
+        &lease_rf3,
+        &avail_caps,
+        None,
+        suite,
+        &delivery_signing,
+    )?;
+    let wi_rf3 = WorkItem {
+        tenant_id: t.clone(),
+        operation_id: String::from("op-rf-d3"),
+        step_id: String::from("s-1"),
+        target_id: String::from("host-rf-01"),
+        impact_class: ImpactClass::Observe,
+        origin: WorkItemOrigin::Current,
+        payload: WorkItemPayload::Clear {
+            compiled_plan: plan_rf3,
+        },
+        lease: lease_rf3,
+        required_capabilities: avail_caps.clone(),
+        delivery_envelope: deliv_rf3,
+    };
+    let wi_rf3_ctx = WorkItemVerificationContext {
+        local_executor_id: "agent-rf-01",
+        now_unix: now,
+        clock_uncertainty_secs: 5,
+        offline: false,
+        offline_elapsed_secs: 0,
+        external_horizon_unix: None,
+        min_campaign_epoch: 1,
+        min_recovery_generation: 1,
+        max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+        safety_verdict: SafetyGateVerdict::Allow,
+        available_capabilities: &avail_caps,
+        impact_classifier: &ConservativeImpactClassifier,
+        crypto_profile: CryptoProfile::HybridDefenseInDepth,
+        expected_delivery_suite: suite,
+        profile_epoch: 0,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: None,
+        observed_assurance_label: None,
+        delivery_trusted_keys: &delivery_trusted,
+        signature_verifier: &TestVerifier,
+        quorum_bundle: None,
+    };
+    let verified_rf3 = verify_work_item(&wi_rf3, &wi_rf3_ctx)?;
+    let permit_rf3 = ConsumedExecutionPermit::consume_for_step(
+        verified_rf3,
+        "host-rf-01",
+        OperationStepKind::NonDestructive,
+        &d_ctx,
+        &mut replay,
+        &mut ledger,
+    )?;
+    let mut rt3 = ExecutionRuntime::from_permit(&permit_rf3, &mut ledger)?;
+    let _ = rt3.apply_durable(ExecutionEvent::Evaluate, &mut ledger, now - 4)?;
+    let _ = rt3.apply_durable(ExecutionEvent::AuthorizeDirectly, &mut ledger, now - 3)?;
+    let _ = rt3.apply_durable(ExecutionEvent::IssueLease, &mut ledger, now - 1)?;
+    let _ = rt3.apply_durable(ExecutionEvent::StageInputs, &mut ledger, now)?;
+    let _ = rt3.apply_durable(ExecutionEvent::Start, &mut ledger, now + 2)?;
     let mut fault_ledger = RebootFaultLedger {
         inner: ledger,
         fail_record_progress: true,
@@ -29301,6 +30048,25 @@ fn runtime_rehydrate_and_reboot_ledger_fault_paths() -> TestResult {
             now + 4,
         )?
         .clone();
+    // Non-reboot snapshot claiming to have progressed past AwaitingReboot conflicts with the
+    // active durable reboot checkpoint in ledger.
+    let mut pre_reboot_snap = rt3.snapshot();
+    pre_reboot_snap.state = ExecutionState::Running;
+    pre_reboot_snap.active_reboot_checkpoint = None;
+    pre_reboot_snap.history.push(TransitionRecord {
+        from: ExecutionState::AwaitingReboot,
+        event: ExecutionEvent::ResumeAfterRebootToRunning,
+        to: ExecutionState::Running,
+        attempt: pre_reboot_snap.attempt,
+        recorded_at_unix: now + 5,
+        evidence_digest: None,
+    });
+    assert!(matches!(
+        ExecutionRuntime::rehydrate(pre_reboot_snap, &fault_ledger),
+        Err(ExecutionError::Conflict(
+            "non-reboot snapshot conflicts with active durable reboot checkpoint"
+        ))
+    ));
     // Atomic clear failure during resume_from_reboot leaves both durable checkpoint and runtime intact.
     fault_ledger.fail_clear_checkpoint = true;
     assert!(matches!(
@@ -29335,8 +30101,8 @@ fn runtime_rehydrate_and_reboot_ledger_fault_paths() -> TestResult {
             "active reboot checkpoint does not match durable ledger record"
         ))
     ));
-    // Destructive resume with effect_already_applied = false transitions to Running WITHOUT
-    // advancing the durable destructive effect from PotentiallyApplied to Applied.
+    // Non-destructive resume with effect_already_applied = false transitions to Running and
+    // clears the durable reboot checkpoint without creating any destructive effect record.
     fault_ledger.hide_durable_checkpoint = false;
     assert_eq!(
         rt3.resume_from_reboot(
@@ -29348,6 +30114,7 @@ fn runtime_rehydrate_and_reboot_ledger_fault_paths() -> TestResult {
         )?,
         ExecutionState::Running
     );
+    assert!(fault_ledger.get_reboot_checkpoint(&step_key_3)?.is_none());
     let eff3 = fault_ledger.get_destructive_effect(&ActionEffectKey {
         tenant_id: t.clone(),
         operation_id: String::from("op-rf-d3"),
@@ -29355,10 +30122,7 @@ fn runtime_rehydrate_and_reboot_ledger_fault_paths() -> TestResult {
         target_id: String::from("host-rf-01"),
         plan_digest: rt3.plan_digest(),
     })?;
-    assert_eq!(
-        eff3.map(|r| r.status),
-        Some(DestructiveEffectStatus::PotentiallyApplied)
-    );
+    assert!(eff3.is_none());
 
     Ok(())
 }
@@ -29388,7 +30152,7 @@ fn durable_runtime_transitions_receipts_and_atomic_reconciliation_invariants() -
          ledger: &mut InMemoryExecutionPermitLedger,
          replay: &mut ReplayGuard|
          -> Result<(ConsumedExecutionPermit, Sha512Digest), Box<dyn std::error::Error>> {
-            let plan = sample_plan_for(&t, "s-dur", "host-dur-01", ActionKind::Converge)?;
+            let plan = sample_bound_plan_for(&t, "s-dur", "host-dur-01", ActionKind::Converge)?;
             let plan_d = try_sha512(plan.canonical_bytes())?;
             let lease = ExecutionLease::new(
                 String::from(lease_id),
@@ -29629,16 +30393,21 @@ fn durable_runtime_transitions_receipts_and_atomic_reconciliation_invariants() -
     let _ = rt_1.apply_durable(ExecutionEvent::RequireApproval, &mut ledger, now)?;
     let _ = rt_1.apply_durable(ExecutionEvent::Approve, &mut ledger, now)?;
     let _ = rt_1.apply_durable(ExecutionEvent::IssueLease, &mut ledger, now)?;
-    let _ = rt_1.apply_durable(ExecutionEvent::StageInputs, &mut ledger, now + 1)?;
-    let _ = rt_1.start_destructive(&mut ledger, now + 2)?;
-    let snap_running_1 = rt_1.snapshot();
+    let snap_leased_1 = rt_1.snapshot();
 
-    // BeginVerify via apply_durable atomically advances durable destructive effect to Applied
-    // AND advances the durable watermark, rejecting stale Running snapshot rehydration.
-    assert_eq!(
-        rt_1.apply_durable(ExecutionEvent::BeginVerify, &mut ledger, now + 3)?,
-        ExecutionState::Verifying
-    );
+    // Verified connector step application atomically advances durable destructive effect to
+    // Applied AND advances the durable watermark, rejecting stale pre-start snapshot rehydration.
+    let (st_1, _) = drive_step_via_connector(
+        permit_1,
+        &mut rt_1,
+        &mut ledger,
+        now + 3,
+        ConnectorStepResult::Applied {
+            evidence_digest: ev_d,
+        },
+        PostconditionResult::Failed,
+    )?;
+    assert_eq!(st_1, ExecutionState::Failed);
     let eff_1 = ledger.get_destructive_effect(&ActionEffectKey {
         tenant_id: t.clone(),
         operation_id: String::from("op-dur-1"),
@@ -29651,17 +30420,13 @@ fn durable_runtime_transitions_receipts_and_atomic_reconciliation_invariants() -
         Some(DestructiveEffectStatus::Applied)
     );
     assert!(matches!(
-        ExecutionRuntime::rehydrate(snap_running_1, &ledger),
+        ExecutionRuntime::rehydrate(snap_leased_1, &ledger),
         Err(ExecutionError::Conflict(
             "runtime snapshot is stale or rolled back relative to durable progress watermark"
         ))
     ));
 
     // Terminal unfinalized snapshot rehydrates cleanly; permit-backed finalize_receipt() fails.
-    assert_eq!(
-        rt_1.apply_durable(ExecutionEvent::PostconditionsVerified, &mut ledger, now + 4)?,
-        ExecutionState::Succeeded
-    );
     let snap_unfinalized_1 = rt_1.snapshot();
     assert!(ExecutionRuntime::rehydrate(snap_unfinalized_1.clone(), &ledger).is_ok());
     assert!(matches!(
@@ -29686,8 +30451,7 @@ fn durable_runtime_transitions_receipts_and_atomic_reconciliation_invariants() -
             let _ = rt_det.apply(ExecutionEvent::IssueLease, now)?;
             let _ = rt_det.apply(ExecutionEvent::StageInputs, now + 1)?;
             let _ = rt_det.apply(ExecutionEvent::Start, now + 2)?;
-            let _ = rt_det.apply(ExecutionEvent::BeginVerify, now + 3)?;
-            let _ = rt_det.apply(ExecutionEvent::PostconditionsVerified, now + 4)?;
+            let _ = rt_det.apply(ExecutionEvent::ExecutionFailed, now + 3)?;
             Ok(rt_det.finalize_receipt(ev, now + 5)?.clone())
         };
 
@@ -29780,27 +30544,104 @@ fn durable_runtime_transitions_receipts_and_atomic_reconciliation_invariants() -
             ExecutionState::Unknown,
         ),
     ];
-    for (idx, (tag, exit_ev, expected_state)) in reboot_exit_events.iter().enumerate() {
+    for (tag, exit_ev, expected_state) in &reboot_exit_events {
         let op_id = format!("op-dur-rb-{tag}");
         let lease_id = format!("lease-dur-rb-{tag}");
-        let cer_id = format!("ceremony:dur-rb-{tag}");
-        let nonce = format!("ZHVyLXJiLW5vbmNlLTAw{idx}");
-        let (p_rb, pd_rb) = make_dest_permit(
-            &op_id,
-            &lease_id,
-            &cer_id,
-            &nonce,
-            99_220 + idx as u64,
-            &mut ledger,
+        let plan_rb = sample_plan_for(&t, "s-dur", "host-dur-01", ActionKind::Observe)?;
+        let pd_rb = try_sha512(plan_rb.canonical_bytes())?;
+        let lease_rb = ExecutionLease::new(
+            lease_id.clone(),
+            t.clone(),
+            op_id.clone(),
+            String::from("s-dur"),
+            String::from("exec-dur"),
+            LeaseEpochState {
+                campaign_epoch: 12,
+                recovery_generation: 3,
+                window: LeaseWindow {
+                    issued_at_unix: now - 100,
+                    expires_at_unix: now + 900,
+                    max_duration_secs: 1_800,
+                },
+            },
+            300,
+            false,
+        )?;
+        let deliv_rb = sign_delivery_for_work_item(
+            "host-dur-01",
+            ImpactClass::Observe,
+            pd_rb,
+            &lease_rb,
+            &caps,
+            None,
+            suite,
+            &deliv_signing,
+        )?;
+        let wi_rb = WorkItem {
+            tenant_id: t.clone(),
+            operation_id: op_id.clone(),
+            step_id: String::from("s-dur"),
+            target_id: String::from("host-dur-01"),
+            impact_class: ImpactClass::Observe,
+            origin: WorkItemOrigin::Current,
+            payload: WorkItemPayload::Clear {
+                compiled_plan: plan_rb,
+            },
+            lease: lease_rb,
+            required_capabilities: caps.clone(),
+            delivery_envelope: deliv_rb,
+        };
+        let wi_rb_ctx = WorkItemVerificationContext {
+            local_executor_id: "exec-dur",
+            now_unix: now,
+            clock_uncertainty_secs: 5,
+            offline: false,
+            offline_elapsed_secs: 0,
+            external_horizon_unix: None,
+            min_campaign_epoch: 12,
+            min_recovery_generation: 3,
+            max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+            safety_verdict: SafetyGateVerdict::Allow,
+            available_capabilities: &caps,
+            impact_classifier: &ConservativeImpactClassifier,
+            crypto_profile: CryptoProfile::HybridDefenseInDepth,
+            expected_delivery_suite: suite,
+            profile_epoch: 0,
+            profile_selection: None,
+            profile_exception: None,
+            expected_trust_root: None,
+            observed_assurance_label: None,
+            delivery_trusted_keys: &deliv_trusted,
+            signature_verifier: &TestVerifier,
+            quorum_bundle: None,
+        };
+        let verified_rb = verify_work_item(&wi_rb, &wi_rb_ctx)?;
+        let d_rb_ctx = DispatchHorizonContext {
+            local_executor_id: "exec-dur",
+            now_unix: now,
+            clock_uncertainty_secs: 5,
+            offline: false,
+            offline_elapsed_secs: 0,
+            external_horizon_unix: None,
+            min_campaign_epoch: 12,
+            min_recovery_generation: 3,
+            max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+            safety_verdict: SafetyGateVerdict::Allow,
+        };
+        let p_rb = ConsumedExecutionPermit::consume_for_step(
+            verified_rb,
+            "host-dur-01",
+            OperationStepKind::NonDestructive,
+            &d_rb_ctx,
             &mut replay,
+            &mut ledger,
         )?;
         let mut rt_rb = ExecutionRuntime::from_permit(&p_rb, &mut ledger)?;
         let _ = rt_rb.apply_durable(ExecutionEvent::Evaluate, &mut ledger, now)?;
-        let _ = rt_rb.apply_durable(ExecutionEvent::RequireApproval, &mut ledger, now)?;
-        let _ = rt_rb.apply_durable(ExecutionEvent::Approve, &mut ledger, now)?;
+        let _ = rt_rb.apply_durable(ExecutionEvent::AuthorizeDirectly, &mut ledger, now)?;
         let _ = rt_rb.apply_durable(ExecutionEvent::IssueLease, &mut ledger, now)?;
         let _ = rt_rb.apply_durable(ExecutionEvent::StageInputs, &mut ledger, now + 1)?;
-        let _ = rt_rb.start_destructive(&mut ledger, now + 2)?;
+        let _ = rt_rb.apply_durable(ExecutionEvent::Start, &mut ledger, now + 2)?;
         let _ = rt_rb.checkpoint_reboot(format!("cp-rb-{tag}"), boot_pre, &mut ledger, now + 3)?;
         assert_eq!(
             rt_rb.apply_durable(*exit_ev, &mut ledger, now + 4)?,
@@ -29842,11 +30683,29 @@ fn durable_runtime_transitions_receipts_and_atomic_reconciliation_invariants() -
         fn finalize_operation_authorization(
             &mut self,
             key: &OperationAuthorizationKey,
+            quorum_consumed_at_unix: Option<u64>,
         ) -> Result<(), ExecutionError> {
-            self.inner.finalize_operation_authorization(key)
+            self.inner
+                .finalize_operation_authorization(key, quorum_consumed_at_unix)
         }
         fn reserve_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
             self.inner.reserve_step_permit(key)
+        }
+        fn reserve_step_permit_owned(
+            &mut self,
+            key: &StepPermitReplayKey,
+            reservation: StepPermitReservation,
+        ) -> Result<(), ExecutionError> {
+            self.inner.reserve_step_permit_owned(key, reservation)
+        }
+        fn get_step_permit_reservation(
+            &self,
+            key: &StepPermitReplayKey,
+        ) -> Result<Option<StepPermitReservation>, ExecutionError> {
+            self.inner.get_step_permit_reservation(key)
+        }
+        fn sweep_expired_reservations(&mut self, now_unix: u64) -> Result<usize, ExecutionError> {
+            self.inner.sweep_expired_reservations(now_unix)
         }
         fn commit_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
             self.inner.commit_step_permit(key)
@@ -29946,6 +30805,13 @@ fn durable_runtime_transitions_receipts_and_atomic_reconciliation_invariants() -
         ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
             self.inner.get_reconciliation_decision(key, attempt)
         }
+        fn get_step_reconciliation_decision(
+            &self,
+            key: &StepPermitReplayKey,
+            attempt: u32,
+        ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
+            self.inner.get_step_reconciliation_decision(key, attempt)
+        }
         fn record_runtime_progress(
             &mut self,
             key: &StepPermitReplayKey,
@@ -30024,12 +30890,15 @@ fn durable_runtime_transitions_receipts_and_atomic_reconciliation_invariants() -
     let _ = rt_fail.apply_durable(ExecutionEvent::RequireApproval, &mut ledger, now)?;
     let _ = rt_fail.apply_durable(ExecutionEvent::Approve, &mut ledger, now)?;
     let _ = rt_fail.apply_durable(ExecutionEvent::IssueLease, &mut ledger, now)?;
-    let _ = rt_fail.apply_durable(ExecutionEvent::StageInputs, &mut ledger, now + 1)?;
-    let _ = rt_fail.start_destructive(&mut ledger, now + 2)?;
-    assert_eq!(
-        rt_fail.apply_durable(ExecutionEvent::ExecutionFailed, &mut ledger, now + 3)?,
-        ExecutionState::Failed
-    );
+    let (st_fail, _) = drive_step_via_connector(
+        p_fail,
+        &mut rt_fail,
+        &mut ledger,
+        now + 3,
+        ConnectorStepResult::Failed,
+        PostconditionResult::Failed,
+    )?;
+    assert_eq!(st_fail, ExecutionState::Failed);
     assert_eq!(
         rt_fail.machine().destructive_effect(),
         DestructiveEffectStatus::PotentiallyApplied
@@ -31246,12 +32115,7 @@ fn transport_exception_store_cas_host_ipc_and_verifier_hardening_invariants() ->
     )?;
     let _ = rt_rcpt.apply_durable(ExecutionEvent::StageInputs, &mut step_ledger, now)?;
     let _ = rt_rcpt.apply_durable(ExecutionEvent::Start, &mut step_ledger, now)?;
-    let _ = rt_rcpt.apply_durable(ExecutionEvent::BeginVerify, &mut step_ledger, now)?;
-    let _ = rt_rcpt.apply_durable(
-        ExecutionEvent::PostconditionsVerified,
-        &mut step_ledger,
-        now,
-    )?;
+    let _ = rt_rcpt.apply_durable(ExecutionEvent::ExecutionFailed, &mut step_ledger, now)?;
     let real_receipt = rt_rcpt
         .finalize_receipt_durable(digest_of(b"rcpt-ev-guard")?, &mut step_ledger, now)?
         .clone();
@@ -31472,6 +32336,7 @@ fn hardening_rehydrate_lease_ipc_and_verifier_bindings() -> TestResult {
         let mut ledger = InMemoryExecutionPermitLedger::new();
         let mut replay = ReplayGuard::new();
 
+        let hard_binding = default_test_ssh_binding()?;
         let (wi, subj, approvals, dest_plan_d) = make_destructive_work_item_fixture_with_binding(
             &t,
             "op-hard-rt",
@@ -31487,7 +32352,7 @@ fn hardening_rehydrate_lease_ipc_and_verifier_bindings() -> TestResult {
             &q_env,
             &delivery_signing,
             &avail_caps,
-            None,
+            Some(&hard_binding),
         )?;
         let q_ctx = VerificationContext {
             logical_operation: "op-hard-rt",
@@ -31575,14 +32440,13 @@ fn hardening_rehydrate_lease_ipc_and_verifier_bindings() -> TestResult {
             ))
         ));
 
-        // Advance durable runtime to Staged (PotentiallyApplied, execution_started = false).
+        // Advance durable runtime to Leased (PotentiallyApplied, execution_started = false).
         let _ = rt.apply_durable(ExecutionEvent::Evaluate, &mut ledger, now)?;
         let _ = rt.apply_durable(ExecutionEvent::RequireApproval, &mut ledger, now + 1)?;
         let _ = rt.apply_durable(ExecutionEvent::Approve, &mut ledger, now + 2)?;
         let _ = rt.apply_durable(ExecutionEvent::IssueLease, &mut ledger, now + 3)?;
-        let _ = rt.apply_durable(ExecutionEvent::StageInputs, &mut ledger, now + 4)?;
 
-        // Before start_destructive (PotentiallyApplied, execution_started = false),
+        // Before start (PotentiallyApplied, execution_started = false),
         // claiming destructive_effect = PotentiallyApplied OR execution_started = true must fail.
         let mut forged_unstarted_effect = rt.snapshot();
         forged_unstarted_effect.destructive_effect = DestructiveEffectStatus::PotentiallyApplied;
@@ -31601,45 +32465,88 @@ fn hardening_rehydrate_lease_ipc_and_verifier_bindings() -> TestResult {
             ))
         ));
 
-        let _ = rt.start_destructive(&mut ledger, now + 5)?;
-
-        // Ahead-of-guard snapshot claiming Applied while ledger still holds PotentiallyApplied.
-        let mut ahead_snap = rt.snapshot();
-        ahead_snap.state = ExecutionState::Verifying;
-        ahead_snap.destructive_effect = DestructiveEffectStatus::Applied;
-        ahead_snap.history.push(TransitionRecord {
-            from: ExecutionState::Running,
-            event: ExecutionEvent::BeginVerify,
-            to: ExecutionState::Verifying,
-            attempt: ahead_snap.attempt,
-            recorded_at_unix: now + 6,
-            evidence_digest: None,
-        });
-        assert!(matches!(
-            ExecutionRuntime::rehydrate(ahead_snap, &ledger),
-            Err(ExecutionError::Conflict(
-                "destructive snapshot conflicts with durable potentially-applied effect guard"
-            ))
-        ));
-
-        // Now advance durable runtime to Verifying (Applied) and verify Applied->Completed guard rejection.
-        let _ = rt.apply_durable(ExecutionEvent::BeginVerify, &mut ledger, now + 6)?;
+        // Drive via connector to Applied + PostconditionResult::Failed (ledger holds Applied).
+        let (st_app_hard, _) = drive_step_via_connector(
+            permit,
+            &mut rt,
+            &mut ledger,
+            now + 6,
+            ConnectorStepResult::Applied {
+                evidence_digest: ev_d,
+            },
+            PostconditionResult::Failed,
+        )?;
+        assert_eq!(st_app_hard, ExecutionState::Failed);
         let mut forged_completed = rt.snapshot();
-        forged_completed.state = ExecutionState::Succeeded;
-        forged_completed.postconditions_verified = true;
         forged_completed.destructive_effect = DestructiveEffectStatus::Completed;
-        forged_completed.history.push(TransitionRecord {
-            from: ExecutionState::Verifying,
-            event: ExecutionEvent::PostconditionsVerified,
-            to: ExecutionState::Succeeded,
-            attempt: forged_completed.attempt,
-            recorded_at_unix: now + 7,
-            evidence_digest: None,
-        });
         assert!(matches!(
             ExecutionRuntime::rehydrate(forged_completed, &ledger),
             Err(ExecutionError::Conflict(
                 "destructive snapshot exceeds applied durable effect guard"
+            ))
+        ));
+
+        // Second permit driven with ConnectionLost leaves durable guard PotentiallyApplied
+        // (execution_started = true) so an ahead-of-guard Applied snapshot is rejected.
+        let (wi_pa, subj_pa, approvals_pa, _) = make_destructive_work_item_fixture_with_binding(
+            &t,
+            "op-hard-rt-pa",
+            "s-hard-rt-pa",
+            "host-hard-01",
+            "agent-hard-01",
+            "lease-hard-rt-pa",
+            "ceremony:hard-rt-pa",
+            "aGFyZC1ydC1wYS0x",
+            99_315,
+            now,
+            suite,
+            &q_env,
+            &delivery_signing,
+            &avail_caps,
+            Some(&hard_binding),
+        )?;
+        let q_ctx_pa = VerificationContext {
+            logical_operation: "op-hard-rt-pa",
+            ..q_ctx
+        };
+        let wi_ctx_pa = WorkItemVerificationContext {
+            quorum_bundle: Some(QuorumAuthorizationBundle {
+                subject: &subj_pa,
+                snapshot: &q_env.snapshot,
+                policy: &q_env.policy,
+                approvals: &approvals_pa,
+                verification_ctx: &q_ctx_pa,
+            }),
+            ..wi_ctx
+        };
+        let verified_pa = verify_work_item(&wi_pa, &wi_ctx_pa)?;
+        let permit_pa = ConsumedExecutionPermit::consume_for_step(
+            verified_pa,
+            "host-hard-01",
+            OperationStepKind::Destructive,
+            &d_ctx,
+            &mut replay,
+            &mut ledger,
+        )?;
+        let mut rt_pa = ExecutionRuntime::from_permit(&permit_pa, &mut ledger)?;
+        let _ = rt_pa.apply_durable(ExecutionEvent::Evaluate, &mut ledger, now)?;
+        let _ = rt_pa.apply_durable(ExecutionEvent::RequireApproval, &mut ledger, now + 1)?;
+        let _ = rt_pa.apply_durable(ExecutionEvent::Approve, &mut ledger, now + 2)?;
+        let _ = rt_pa.apply_durable(ExecutionEvent::IssueLease, &mut ledger, now + 3)?;
+        let _ = drive_step_via_connector(
+            permit_pa,
+            &mut rt_pa,
+            &mut ledger,
+            now + 5,
+            ConnectorStepResult::ConnectionLost,
+            PostconditionResult::Failed,
+        )?;
+        let mut ahead_snap = rt_pa.snapshot();
+        ahead_snap.destructive_effect = DestructiveEffectStatus::Applied;
+        assert!(matches!(
+            ExecutionRuntime::rehydrate(ahead_snap, &ledger),
+            Err(ExecutionError::Conflict(
+                "destructive snapshot conflicts with durable potentially-applied effect guard"
             ))
         ));
 
@@ -31715,8 +32622,7 @@ fn hardening_rehydrate_lease_ipc_and_verifier_bindings() -> TestResult {
         let _ = detached_rt.apply(ExecutionEvent::IssueLease, now + 2)?;
         let _ = detached_rt.apply(ExecutionEvent::StageInputs, now + 3)?;
         let _ = detached_rt.apply(ExecutionEvent::Start, now + 4)?;
-        let _ = detached_rt.apply(ExecutionEvent::BeginVerify, now + 5)?;
-        let _ = detached_rt.apply(ExecutionEvent::PostconditionsVerified, now + 6)?;
+        let _ = detached_rt.apply(ExecutionEvent::ExecutionFailed, now + 5)?;
         let receipt = detached_rt.finalize_receipt(ev_d, now + 7)?.clone();
 
         // Ledger has watermark at Evaluated (not Succeeded) -> record_finalized_receipt rejects.
@@ -32326,6 +33232,2449 @@ fn hardening_rehydrate_lease_ipc_and_verifier_bindings() -> TestResult {
             assert_eq!(conn.acquired, 0);
         }
     }
+
+    Ok(())
+}
+
+#[test]
+fn re_enrollment_approval_binds_revision_quarantine_and_identity_state() -> TestResult {
+    let t = tenant_a()?;
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let (trusted, signing) = make_delivery_keys(suite);
+    let now = 1_700_000_500_u64;
+    let caps = cap_set(&["exec.ssh"]);
+    let caps_digest = compute_capabilities_digest(&caps)?;
+    let id_v1 = digest_of(b"agent-id-re-enroll-v1")?;
+    let id_v2 = digest_of(b"agent-id-re-enroll-v2")?;
+    let id_other = digest_of(b"agent-id-re-enroll-other")?;
+
+    let mut reg = AgentRegistration::new(
+        t.clone(),
+        String::from("agent-bind-01"),
+        String::from("dev-bind-01"),
+        2,
+        caps.clone(),
+        id_v1,
+        1,
+        10,
+    )?;
+
+    // Mint an approval while the registration is healthy (expected_quarantined = false, rev = 1).
+    let pre_quarantine_approval = make_re_enroll_approval_for(
+        &reg,
+        2,
+        id_v2,
+        2,
+        caps_digest,
+        now - 10,
+        now + 600,
+        now,
+        suite,
+        &trusted,
+        &signing,
+    )?;
+
+    // Quarantine the registration: original forensic reason is latched, revision advances to 2.
+    reg.quarantine("clone_detected_primary")?;
+    assert!(reg.is_quarantined());
+    assert_eq!(reg.quarantine_reason(), Some("clone_detected_primary"));
+    let quarantined_rev = reg.revision();
+
+    // Repeated quarantine() is rejected with Conflict and preserves the original reason.
+    assert!(matches!(
+        reg.quarantine("second_reason_ignored"),
+        Err(ExecutionError::Conflict(_))
+    ));
+    assert_eq!(reg.quarantine_reason(), Some("clone_detected_primary"));
+    assert_eq!(reg.revision(), quarantined_rev);
+
+    // Pre-quarantine approval cannot silently clear quarantine after quarantine() ran.
+    assert!(matches!(
+        reg.re_enroll(&pre_quarantine_approval, 2, caps.clone(), now),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+
+    // Each individual superseded-state mismatch (expected_revision, expected_quarantined,
+    // previous_enrolled_identity_digest, device_id) is rejected fail-closed.
+    let bad_rev = make_re_enroll_approval(
+        &t,
+        "agent-bind-01",
+        "dev-bind-01",
+        1,
+        id_v1,
+        quarantined_rev + 1,
+        true,
+        2,
+        id_v2,
+        2,
+        caps_digest,
+        now - 10,
+        now + 600,
+        now,
+        suite,
+        &trusted,
+        &signing,
+    )?;
+    assert!(matches!(
+        reg.re_enroll(&bad_rev, 2, caps.clone(), now),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+
+    let bad_quarantined_flag = make_re_enroll_approval(
+        &t,
+        "agent-bind-01",
+        "dev-bind-01",
+        1,
+        id_v1,
+        quarantined_rev,
+        false,
+        2,
+        id_v2,
+        2,
+        caps_digest,
+        now - 10,
+        now + 600,
+        now,
+        suite,
+        &trusted,
+        &signing,
+    )?;
+    assert!(matches!(
+        reg.re_enroll(&bad_quarantined_flag, 2, caps.clone(), now),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+
+    let bad_prev_digest = make_re_enroll_approval(
+        &t,
+        "agent-bind-01",
+        "dev-bind-01",
+        1,
+        id_other,
+        quarantined_rev,
+        true,
+        2,
+        id_v2,
+        2,
+        caps_digest,
+        now - 10,
+        now + 600,
+        now,
+        suite,
+        &trusted,
+        &signing,
+    )?;
+    assert!(matches!(
+        reg.re_enroll(&bad_prev_digest, 2, caps.clone(), now),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+
+    let bad_device = make_re_enroll_approval(
+        &t,
+        "agent-bind-01",
+        "dev-bind-99",
+        1,
+        id_v1,
+        quarantined_rev,
+        true,
+        2,
+        id_v2,
+        2,
+        caps_digest,
+        now - 10,
+        now + 600,
+        now,
+        suite,
+        &trusted,
+        &signing,
+    )?;
+    assert!(matches!(
+        reg.re_enroll(&bad_device, 2, caps.clone(), now),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+
+    // Store persistence requires initial revision 1 and preserves sticky forensic quarantine_reason
+    // across ordinary put().
+    let mut store = InMemoryAgentRegistrationStore::new();
+    let initial_reg = AgentRegistration::new(
+        t.clone(),
+        String::from("agent-bind-01"),
+        String::from("dev-bind-01"),
+        2,
+        caps.clone(),
+        id_v1,
+        1,
+        10,
+    )?;
+    assert!(matches!(
+        store.put(reg.clone(), None),
+        Err(ExecutionError::Conflict(
+            "initial agent registration must have revision 1"
+        ))
+    ));
+    store.put(initial_reg, None)?;
+    store.put(reg.clone(), Some(1))?;
+    let mut alt_quarantined = AgentRegistration::new(
+        t.clone(),
+        String::from("agent-bind-01"),
+        String::from("dev-bind-01"),
+        2,
+        caps.clone(),
+        id_v1,
+        1,
+        10,
+    )?;
+    alt_quarantined.quarantine("forged_override_reason")?;
+    assert!(matches!(
+        store.put(alt_quarantined, Some(quarantined_rev)),
+        Err(ExecutionError::Conflict(_))
+    ));
+    let stored = store
+        .get(&t, "agent-bind-01")?
+        .ok_or("expected stored registration")?;
+    assert_eq!(stored.quarantine_reason(), Some("clone_detected_primary"));
+
+    // Fresh approval matching exact quarantined state and revision succeeds and clears quarantine.
+    let valid_approval = make_re_enroll_approval_for(
+        &reg,
+        2,
+        id_v2,
+        2,
+        caps_digest,
+        now - 10,
+        now + 600,
+        now,
+        suite,
+        &trusted,
+        &signing,
+    )?;
+    let rotated = reg.re_enroll(&valid_approval, 2, caps, now)?;
+    assert!(!rotated.is_quarantined());
+    assert_eq!(rotated.quarantine_reason(), None);
+    assert_eq!(rotated.identity_epoch(), 2);
+    assert_eq!(rotated.enrolled_identity_digest(), id_v2);
+    store.put_re_enrolled(rotated, quarantined_rev, &valid_approval, now)?;
+
+    Ok(())
+}
+
+#[test]
+fn non_destructive_reconciliation_isolated_per_lease_and_attempt() -> TestResult {
+    let t = tenant_a()?;
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let now = 1_700_000_500_u64;
+    let (trusted, signing) = make_delivery_keys(suite);
+    let (wit_trusted, wit_signing) = make_independent_verifier_keys(suite);
+    let caps = cap_set(&["exec.ssh"]);
+    let plan = sample_bound_plan_for(&t, "s-nd-iso", "host-nd-iso", ActionKind::Observe)?;
+    let plan_d = try_sha512(plan.canonical_bytes())?;
+    let mut ledger = InMemoryExecutionPermitLedger::new();
+    let mut q_replay = ReplayGuard::new();
+
+    let consume_for_lease = |lease_id: &str,
+                             ledger: &mut InMemoryExecutionPermitLedger,
+                             q_replay: &mut ReplayGuard|
+     -> Result<ConsumedExecutionPermit, Box<dyn std::error::Error>> {
+        let lease = ExecutionLease::new(
+            String::from(lease_id),
+            t.clone(),
+            String::from("op-nd-iso"),
+            String::from("s-nd-iso"),
+            String::from("exec-nd-iso"),
+            LeaseEpochState {
+                campaign_epoch: 1,
+                recovery_generation: 0,
+                window: LeaseWindow {
+                    issued_at_unix: now - 100,
+                    expires_at_unix: now + 900,
+                    max_duration_secs: 1_800,
+                },
+            },
+            300,
+            false,
+        )?;
+        let deliv = sign_delivery_for_work_item(
+            "host-nd-iso",
+            ImpactClass::Observe,
+            plan_d,
+            &lease,
+            &caps,
+            None,
+            suite,
+            &signing,
+        )?;
+        let wi = WorkItem {
+            tenant_id: t.clone(),
+            operation_id: String::from("op-nd-iso"),
+            step_id: String::from("s-nd-iso"),
+            target_id: String::from("host-nd-iso"),
+            impact_class: ImpactClass::Observe,
+            origin: WorkItemOrigin::Current,
+            payload: WorkItemPayload::Clear {
+                compiled_plan: plan.clone(),
+            },
+            lease,
+            required_capabilities: caps.clone(),
+            delivery_envelope: deliv,
+        };
+        let wi_ctx = WorkItemVerificationContext {
+            local_executor_id: "exec-nd-iso",
+            now_unix: now,
+            clock_uncertainty_secs: 5,
+            offline: false,
+            offline_elapsed_secs: 0,
+            external_horizon_unix: None,
+            min_campaign_epoch: 1,
+            min_recovery_generation: 0,
+            max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+            safety_verdict: SafetyGateVerdict::Allow,
+            available_capabilities: &caps,
+            impact_classifier: &ConservativeImpactClassifier,
+            crypto_profile: CryptoProfile::HybridDefenseInDepth,
+            expected_delivery_suite: suite,
+            profile_epoch: 0,
+            profile_selection: None,
+            profile_exception: None,
+            expected_trust_root: None,
+            observed_assurance_label: None,
+            delivery_trusted_keys: &trusted,
+            signature_verifier: &TestVerifier,
+            quorum_bundle: None,
+        };
+        let verified = verify_work_item(&wi, &wi_ctx)?;
+        let d_ctx = DispatchHorizonContext {
+            local_executor_id: "exec-nd-iso",
+            now_unix: now,
+            clock_uncertainty_secs: 5,
+            offline: false,
+            offline_elapsed_secs: 0,
+            external_horizon_unix: None,
+            min_campaign_epoch: 1,
+            min_recovery_generation: 0,
+            max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+            safety_verdict: SafetyGateVerdict::Allow,
+        };
+        Ok(ConsumedExecutionPermit::consume_for_step(
+            verified,
+            "host-nd-iso",
+            OperationStepKind::NonDestructive,
+            &d_ctx,
+            q_replay,
+            ledger,
+        )?)
+    };
+
+    let sign_witness = |lease_id: &str,
+                        attempt: u32,
+                        ev_label: &[u8]|
+     -> Result<VerifiedReconciliationWitness, Box<dyn std::error::Error>> {
+        let ev = digest_of(ev_label)?;
+        let subj = encode_reconciliation_witness_subject(
+            &t,
+            "op-nd-iso",
+            "s-nd-iso",
+            "host-nd-iso",
+            lease_id,
+            plan_d,
+            attempt,
+            ev,
+        )?;
+        let env =
+            TestVerifier::sign_envelope(SignatureDomain::Evidence, suite, subj, &wit_signing)?;
+        let ctx = ReconciliationWitnessContext {
+            crypto_profile: CryptoProfile::HybridDefenseInDepth,
+            expected_suite: suite,
+            profile_epoch: 0,
+            profile_selection: None,
+            profile_exception: None,
+            expected_trust_root: None,
+            observed_assurance_label: None,
+            trusted_keys: &wit_trusted,
+            disallowed_executor_keys: &trusted,
+            signature_verifier: &TestVerifier,
+        };
+        Ok(VerifiedReconciliationWitness::verify(
+            t.clone(),
+            String::from("op-nd-iso"),
+            String::from("s-nd-iso"),
+            String::from("host-nd-iso"),
+            String::from(lease_id),
+            plan_d,
+            attempt,
+            ev,
+            &env,
+            &ctx,
+        )?)
+    };
+
+    let p1 = consume_for_lease("lease-nd-iso-1", &mut ledger, &mut q_replay)?;
+    let p2 = consume_for_lease("lease-nd-iso-2", &mut ledger, &mut q_replay)?;
+
+    let mut rt1 = ExecutionRuntime::from_permit(&p1, &mut ledger)?;
+    let _ = rt1.apply_durable(ExecutionEvent::Evaluate, &mut ledger, now - 20)?;
+    let _ = rt1.apply_durable(ExecutionEvent::AuthorizeDirectly, &mut ledger, now - 19)?;
+    let _ = rt1.apply_durable(ExecutionEvent::IssueLease, &mut ledger, now - 18)?;
+    let _ = rt1.apply_durable(ExecutionEvent::StageInputs, &mut ledger, now - 17)?;
+    let _ = rt1.apply_durable(ExecutionEvent::Start, &mut ledger, now - 16)?;
+    let _ = rt1.apply_durable(ExecutionEvent::ConnectionLost, &mut ledger, now - 15)?;
+    assert_eq!(rt1.state(), ExecutionState::Unknown);
+
+    // Witness minted for lease-nd-iso-2 must be rejected on lease-nd-iso-1's runtime.
+    let w2_a1 = sign_witness("lease-nd-iso-2", 1, b"ev-nd-l2-a1")?;
+    assert!(matches!(
+        rt1.reconcile_to_not_applied(&w2_a1, &mut ledger, now - 14),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+
+    // Reconcile attempt 1 under lease-nd-iso-1, then retry attempt 2 (returns to Staged) and reconcile attempt 2 too.
+    let w1_a1 = sign_witness("lease-nd-iso-1", 1, b"ev-nd-l1-a1")?;
+    let _ = rt1.reconcile_to_not_applied(&w1_a1, &mut ledger, now - 13)?;
+    assert_eq!(rt1.state(), ExecutionState::Failed);
+    let _ = rt1.apply_durable(ExecutionEvent::Retry, &mut ledger, now - 12)?;
+    assert_eq!(rt1.attempt(), 2);
+    assert_eq!(rt1.state(), ExecutionState::Staged);
+    let _ = rt1.apply_durable(ExecutionEvent::Start, &mut ledger, now - 7)?;
+    let _ = rt1.apply_durable(ExecutionEvent::ConnectionLost, &mut ledger, now - 6)?;
+    let w1_a2 = sign_witness("lease-nd-iso-1", 2, b"ev-nd-l1-a2")?;
+    let _ = rt1.reconcile_to_not_applied(&w1_a2, &mut ledger, now - 5)?;
+    assert_eq!(rt1.state(), ExecutionState::Failed);
+
+    // Distinct lease-nd-iso-2 reconciles its own attempt 1 independently without colliding.
+    let mut rt2 = ExecutionRuntime::from_permit(&p2, &mut ledger)?;
+    let _ = rt2.apply_durable(ExecutionEvent::Evaluate, &mut ledger, now - 20)?;
+    let _ = rt2.apply_durable(ExecutionEvent::AuthorizeDirectly, &mut ledger, now - 19)?;
+    let _ = rt2.apply_durable(ExecutionEvent::IssueLease, &mut ledger, now - 18)?;
+    let _ = rt2.apply_durable(ExecutionEvent::StageInputs, &mut ledger, now - 17)?;
+    let _ = rt2.apply_durable(ExecutionEvent::Start, &mut ledger, now - 16)?;
+    let _ = rt2.apply_durable(ExecutionEvent::ConnectionLost, &mut ledger, now - 15)?;
+    let _ = rt2.reconcile_to_not_applied(&w2_a1, &mut ledger, now - 14)?;
+    assert_eq!(rt2.state(), ExecutionState::Failed);
+
+    // Both per-lease records coexist independently in the ledger.
+    let key1 = StepPermitReplayKey {
+        tenant_id: t.clone(),
+        operation_id: String::from("op-nd-iso"),
+        step_id: String::from("s-nd-iso"),
+        target_id: String::from("host-nd-iso"),
+        plan_digest: plan_d,
+        lease_id: String::from("lease-nd-iso-1"),
+    };
+    let key2 = StepPermitReplayKey {
+        lease_id: String::from("lease-nd-iso-2"),
+        ..key1.clone()
+    };
+    assert!(ledger.get_step_reconciliation_decision(&key1, 1)?.is_some());
+    assert!(ledger.get_step_reconciliation_decision(&key1, 2)?.is_some());
+    assert!(ledger.get_step_reconciliation_decision(&key2, 1)?.is_some());
+
+    // Cross-lease rehydrate using lease-nd-iso-2's snapshot with lease-nd-iso-1's permit fails.
+    let mut bad_snap = rt2.snapshot();
+    bad_snap.lease_id = Some(String::from("lease-nd-iso-1"));
+    assert!(matches!(
+        ExecutionRuntime::rehydrate(bad_snap, &ledger),
+        Err(ExecutionError::AuthDenied(_) | ExecutionError::Conflict(_))
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn public_runtime_verification_guards_and_receipt_digest_binding() -> TestResult {
+    let t = tenant_a()?;
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let now = 1_700_000_500_u64;
+    let (trusted, signing) = make_delivery_keys(suite);
+    let caps = cap_set(&["exec.ssh"]);
+    let plan = sample_bound_plan_for(&t, "s-vguard", "host-vguard", ActionKind::Observe)?;
+    let plan_d = try_sha512(plan.canonical_bytes())?;
+    let mut ledger = InMemoryExecutionPermitLedger::new();
+    let mut q_replay = ReplayGuard::new();
+
+    // Non-permit draft runtime rejects direct BeginVerify and PostconditionsVerified.
+    let mut draft = ExecutionRuntime::new_non_destructive(
+        t.clone(),
+        String::from("op-draft-vg"),
+        String::from("s-draft-vg"),
+        String::from("host-vguard"),
+        plan_d,
+    )?;
+    let _ = draft.apply(ExecutionEvent::Evaluate, now - 10)?;
+    let _ = draft.apply(ExecutionEvent::AuthorizeDirectly, now - 9)?;
+    let _ = draft.apply(ExecutionEvent::IssueLease, now - 8)?;
+    let _ = draft.apply(ExecutionEvent::StageInputs, now - 7)?;
+    let _ = draft.apply(ExecutionEvent::Start, now - 6)?;
+    assert!(matches!(
+        draft.apply(ExecutionEvent::BeginVerify, now - 5),
+        Err(ExecutionError::Conflict(_))
+    ));
+    assert!(matches!(
+        draft.apply(ExecutionEvent::PostconditionsVerified, now - 5),
+        Err(ExecutionError::Conflict(_))
+    ));
+
+    // Permit-backed runtime also rejects public BeginVerify / PostconditionsVerified, while
+    // succeeding through execute_agentless_step and binding verified_postcondition_digest.
+    let lease = ExecutionLease::new(
+        String::from("lease-vguard-1"),
+        t.clone(),
+        String::from("op-vguard"),
+        String::from("s-vguard"),
+        String::from("exec-vguard"),
+        LeaseEpochState {
+            campaign_epoch: 1,
+            recovery_generation: 0,
+            window: LeaseWindow {
+                issued_at_unix: now - 100,
+                expires_at_unix: now + 900,
+                max_duration_secs: 1_800,
+            },
+        },
+        300,
+        false,
+    )?;
+    let deliv = sign_delivery_for_work_item(
+        "host-vguard",
+        ImpactClass::Observe,
+        plan_d,
+        &lease,
+        &caps,
+        None,
+        suite,
+        &signing,
+    )?;
+    let wi = WorkItem {
+        tenant_id: t.clone(),
+        operation_id: String::from("op-vguard"),
+        step_id: String::from("s-vguard"),
+        target_id: String::from("host-vguard"),
+        impact_class: ImpactClass::Observe,
+        origin: WorkItemOrigin::Current,
+        payload: WorkItemPayload::Clear {
+            compiled_plan: plan,
+        },
+        lease,
+        required_capabilities: caps.clone(),
+        delivery_envelope: deliv,
+    };
+    let wi_ctx = WorkItemVerificationContext {
+        local_executor_id: "exec-vguard",
+        now_unix: now,
+        clock_uncertainty_secs: 5,
+        offline: false,
+        offline_elapsed_secs: 0,
+        external_horizon_unix: None,
+        min_campaign_epoch: 1,
+        min_recovery_generation: 0,
+        max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+        safety_verdict: SafetyGateVerdict::Allow,
+        available_capabilities: &caps,
+        impact_classifier: &ConservativeImpactClassifier,
+        crypto_profile: CryptoProfile::HybridDefenseInDepth,
+        expected_delivery_suite: suite,
+        profile_epoch: 0,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: None,
+        observed_assurance_label: None,
+        delivery_trusted_keys: &trusted,
+        signature_verifier: &TestVerifier,
+        quorum_bundle: None,
+    };
+    let verified = verify_work_item(&wi, &wi_ctx)?;
+    let d_ctx = DispatchHorizonContext {
+        local_executor_id: "exec-vguard",
+        now_unix: now,
+        clock_uncertainty_secs: 5,
+        offline: false,
+        offline_elapsed_secs: 0,
+        external_horizon_unix: None,
+        min_campaign_epoch: 1,
+        min_recovery_generation: 0,
+        max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+        safety_verdict: SafetyGateVerdict::Allow,
+    };
+    let permit = ConsumedExecutionPermit::consume_for_step(
+        verified,
+        "host-vguard",
+        OperationStepKind::NonDestructive,
+        &d_ctx,
+        &mut q_replay,
+        &mut ledger,
+    )?;
+    let mut rt = ExecutionRuntime::from_permit(&permit, &mut ledger)?;
+    let _ = rt.apply_durable(ExecutionEvent::Evaluate, &mut ledger, now - 10)?;
+    let _ = rt.apply_durable(ExecutionEvent::AuthorizeDirectly, &mut ledger, now - 9)?;
+    let _ = rt.apply_durable(ExecutionEvent::IssueLease, &mut ledger, now - 8)?;
+
+    let post_ev = digest_of(b"verified-postcondition-evidence")?;
+    let wrong_ev = digest_of(b"substituted-receipt-evidence")?;
+    let (state, out_digest) = drive_step_via_connector(
+        permit,
+        &mut rt,
+        &mut ledger,
+        now,
+        ConnectorStepResult::Applied {
+            evidence_digest: post_ev,
+        },
+        PostconditionResult::Verified {
+            evidence_digest: post_ev,
+        },
+    )?;
+    assert_eq!(state, ExecutionState::Succeeded);
+    assert_eq!(out_digest, Some(post_ev));
+    assert_eq!(rt.verified_postcondition_digest(), Some(post_ev));
+
+    // Finalizing receipt with an arbitrary digest is rejected; exact verified digest succeeds.
+    assert!(matches!(
+        rt.finalize_receipt_durable(wrong_ev, &mut ledger, now + 1),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+    let receipt = rt.finalize_receipt_durable(post_ev, &mut ledger, now + 1)?;
+    assert_eq!(receipt.evidence_digest(), post_ev);
+    assert!(receipt.postconditions_verified());
+    let rt_rehydrated = ExecutionRuntime::rehydrate(rt.snapshot(), &ledger)?;
+    assert_eq!(rt_rehydrated.state(), ExecutionState::Succeeded);
+    assert_eq!(rt_rehydrated.verified_postcondition_digest(), Some(post_ev));
+    assert!(rt_rehydrated.finalized_receipt().is_some());
+
+    // Public apply_durable also rejects ExecutionEvent::Start on destructive runtimes.
+    let qenv = make_quorum_env(&t, suite)?;
+    let (d_wi, q_subj, approvals, _d_plan_d) = make_destructive_work_item_fixture_with_binding(
+        &t,
+        "op-vguard-d",
+        "s-vguard-d",
+        "host-vguard",
+        "exec-vguard",
+        "lease-vguard-d",
+        "ceremony:vguard-d",
+        "dmd1YXJkLW5vbmNlLTAx",
+        701,
+        now,
+        suite,
+        &qenv,
+        &signing,
+        &caps,
+        Some(&default_test_ssh_binding()?),
+    )?;
+    let root_binding = qenv.gov.trust_root.binding();
+    let v_ctx = VerificationContext {
+        logical_operation: "op-vguard-d",
+        expected_authority: AuthorityScope::Tenant,
+        expected_domain: SignatureDomain::TenantAuthorization,
+        expected_approver_set_digest: qenv.snapshot.snapshot_digest(),
+        expected_approval_policy_digest: qenv.policy.policy_digest(),
+        min_epochs: TrustedEpochFloors::from_policy(&qenv.policy),
+        now,
+        impact_classifier: &ConservativeImpactClassifier,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: Some(&root_binding),
+        verifier: &TestVerifier,
+    };
+    let d_wi_ctx = WorkItemVerificationContext {
+        quorum_bundle: Some(QuorumAuthorizationBundle {
+            subject: &q_subj,
+            snapshot: &qenv.snapshot,
+            policy: &qenv.policy,
+            approvals: &approvals,
+            verification_ctx: &v_ctx,
+        }),
+        ..wi_ctx
+    };
+    let d_verified = verify_work_item(&d_wi, &d_wi_ctx)?;
+    let d_permit = ConsumedExecutionPermit::consume_for_step(
+        d_verified,
+        "host-vguard",
+        OperationStepKind::Destructive,
+        &d_ctx,
+        &mut q_replay,
+        &mut ledger,
+    )?;
+    let mut d_rt = ExecutionRuntime::from_permit(&d_permit, &mut ledger)?;
+    let _ = d_rt.apply_durable(ExecutionEvent::Evaluate, &mut ledger, now - 10)?;
+    let _ = d_rt.apply_durable(ExecutionEvent::RequireApproval, &mut ledger, now - 9)?;
+    let _ = d_rt.apply_durable(ExecutionEvent::Approve, &mut ledger, now - 8)?;
+    let _ = d_rt.apply_durable(ExecutionEvent::IssueLease, &mut ledger, now - 7)?;
+    let _ = d_rt.apply_durable(ExecutionEvent::StageInputs, &mut ledger, now - 6)?;
+    assert!(matches!(
+        d_rt.apply_durable(ExecutionEvent::Start, &mut ledger, now - 5),
+        Err(ExecutionError::Conflict(_))
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn host_ipc_replay_guard_quotas_bounds_restore_and_wire_error_sanitization() -> TestResult {
+    let ta = tenant_a()?;
+    let tb = tenant_b()?;
+    let plan_d = digest_of(b"ipc-quota-plan")?;
+    let mk_key = |tenant: &TenantId,
+                  lease_id: &str,
+                  req_id: &str,
+                  subj: &[u8]|
+     -> Result<HostIpcReplayKey, Box<dyn std::error::Error>> {
+        Ok(HostIpcReplayKey {
+            tenant_id: tenant.clone(),
+            request_id: String::from(req_id),
+            operation_id: String::from("op-ipc-q"),
+            step_id: String::from("s-ipc-q"),
+            target_id: String::from("target-ipc-q"),
+            adapter_host_id: String::from("host-ipc-q"),
+            executor_id: String::from("exec-ipc-q"),
+            lease_id: String::from(lease_id),
+            plan_digest: plan_d,
+            subject_sha512: digest_of(subj)?,
+        })
+    };
+
+    // Per-lease and per-tenant quotas isolate tenants and bound auxiliary maps on rejection.
+    let mut guard = HostIpcReplayGuard::with_quotas(4, 2, 1);
+    assert_eq!(guard.max_entries(), 4);
+    assert_eq!(guard.max_entries_per_tenant(), 2);
+    assert_eq!(guard.max_entries_per_lease(), 1);
+
+    // Extending retention on an unseen lease is a bounded no-op.
+    guard.extend_lease_retention(&ta, "unseen-lease", 2_000)?;
+    assert_eq!(guard.lease_retention_floor_count(), 0);
+    assert_eq!(guard.tracked_tenant_count(), 0);
+
+    // Tenant A consumes lease 1 (hits per-lease cap = 1).
+    let k_a1 = mk_key(&ta, "lease-a1", "req-a1", b"subj-a1")?;
+    let k_a1_dup = mk_key(&ta, "lease-a1", "req-a1b", b"subj-a1b")?;
+    guard.consume_host_ipc_authorization(&k_a1, 1_500)?;
+    assert!(matches!(
+        guard.consume_host_ipc_authorization(&k_a1_dup, 1_500),
+        Err(ExecutionError::Conflict(_))
+    ));
+    assert_eq!(guard.len(), 1);
+    assert_eq!(guard.lease_retention_floor_count(), 1);
+
+    // Tenant A consumes lease 2 (hits per-tenant cap = 2); lease 3 is rejected while tenant B succeeds.
+    let k_a2 = mk_key(&ta, "lease-a2", "req-a2", b"subj-a2")?;
+    let k_a3 = mk_key(&ta, "lease-a3", "req-a3", b"subj-a3")?;
+    guard.consume_host_ipc_authorization(&k_a2, 1_500)?;
+    assert!(matches!(
+        guard.consume_host_ipc_authorization(&k_a3, 1_500),
+        Err(ExecutionError::Conflict(_))
+    ));
+    assert_eq!(guard.len(), 2);
+    assert_eq!(guard.lease_retention_floor_count(), 2);
+    assert_eq!(guard.tracked_tenant_count(), 1);
+
+    // Tenant B still has its own quota up to global cap (4).
+    let k_b1 = mk_key(&tb, "lease-b1", "req-b1", b"subj-b1")?;
+    let k_b2 = mk_key(&tb, "lease-b2", "req-b2", b"subj-b2")?;
+    let k_b3 = mk_key(&tb, "lease-b3", "req-b3", b"subj-b3")?;
+    guard.consume_host_ipc_authorization(&k_b1, 1_500)?;
+    guard.consume_host_ipc_authorization(&k_b2, 1_500)?;
+    assert_eq!(guard.len(), 4);
+    assert_eq!(guard.tracked_tenant_count(), 2);
+    assert_eq!(guard.lease_retention_floor_count(), 4);
+
+    // Global cap rejection never inflates auxiliary maps.
+    assert!(matches!(
+        guard.consume_host_ipc_authorization(&k_b3, 1_500),
+        Err(ExecutionError::Conflict(_))
+    ));
+    assert_eq!(guard.len(), 4);
+    assert_eq!(guard.lease_retention_floor_count(), 4);
+
+    // restore_with_max_entries and restore_with_quotas clamp caps up to restored counts without
+    // discarding any protective tombstones.
+    let snap = guard.snapshot();
+    let restored_cap = HostIpcReplayGuard::restore_with_max_entries(snap.clone(), 2);
+    assert_eq!(restored_cap.len(), 4);
+    assert_eq!(restored_cap.max_entries(), 4);
+    assert!(restored_cap.is_host_ipc_authorization_consumed(&k_a1)?);
+
+    let restored_q = HostIpcReplayGuard::restore_with_quotas(snap, 1, 1, 0);
+    assert_eq!(restored_q.len(), 4);
+    assert_eq!(restored_q.max_entries(), 4);
+    assert_eq!(restored_q.max_entries_per_tenant(), 2);
+    assert_eq!(restored_q.max_entries_per_lease(), 1);
+
+    // Wire error sanitization collapses all auth/lease/conflict/crypto/limit errors uniformly while
+    // mapping framing/validation errors to a fixed non-leaking string.
+    assert_eq!(
+        sanitize_host_ipc_wire_error(&ExecutionError::HostIpc("secret-internal-detail")),
+        "malformed host IPC frame"
+    );
+    assert_eq!(
+        sanitize_host_ipc_wire_error(&ExecutionError::Validation("secret-field-name")),
+        "malformed host IPC frame"
+    );
+    assert_eq!(
+        sanitize_host_ipc_wire_error(&ExecutionError::AuthDenied("lease-id-123-unknown")),
+        "host IPC request denied"
+    );
+    assert_eq!(
+        sanitize_host_ipc_wire_error(&ExecutionError::Conflict("replay-already-consumed")),
+        "host IPC request denied"
+    );
+    assert_eq!(
+        sanitize_host_ipc_wire_error(&ExecutionError::NotFound("internal-record-missing")),
+        "host IPC request denied"
+    );
+    assert_eq!(
+        sanitize_host_ipc_wire_error(&ExecutionError::Lease(LeaseError::HorizonExceeded)),
+        "host IPC request denied"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn redacted_debug_output_and_canonical_tls_exception_groups() -> TestResult {
+    let t = tenant_a()?;
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let now = 1_700_000_500_u64;
+    let (trusted, signing) = make_delivery_keys(suite);
+    let caps = cap_set(&["exec.ssh"]);
+
+    let secret_host = "secret-admin-host.example:2222";
+    let secret_exc = "exc-sensitive-transport-01";
+    let secret_legacy = "exc-sensitive-legacy-01";
+    let binding = VerifiedConnectorTargetBinding::new(
+        ConnectorTransport::Ssh,
+        String::from(secret_host),
+        Some(digest_of(b"redacted-debug-host-pin")?),
+    )?
+    .with_transport_exception_id(String::from(secret_exc))?
+    .with_legacy_mechanism_exception_id(String::from(secret_legacy))?;
+
+    let binding_dbg = format!("{binding:?}");
+    assert!(!binding_dbg.contains(secret_host));
+    assert!(!binding_dbg.contains(secret_exc));
+    assert!(!binding_dbg.contains(secret_legacy));
+    assert!(binding_dbg.contains("<redacted>"));
+
+    let plan = sample_plan_for_with_binding(
+        &t,
+        "act-secret-action",
+        "tgt-secret-host",
+        ActionKind::Observe,
+        Some(&binding),
+    )?;
+    let plan_d = try_sha512(plan.canonical_bytes())?;
+    let lease = ExecutionLease::new(
+        String::from("lease-dbg-01"),
+        t.clone(),
+        String::from("op-dbg-01"),
+        String::from("act-secret-action"),
+        String::from("exec-dbg"),
+        LeaseEpochState {
+            campaign_epoch: 1,
+            recovery_generation: 0,
+            window: LeaseWindow {
+                issued_at_unix: now - 100,
+                expires_at_unix: now + 900,
+                max_duration_secs: 1_800,
+            },
+        },
+        300,
+        false,
+    )?;
+    let deliv = sign_delivery_for_work_item(
+        "tgt-secret-host",
+        ImpactClass::Observe,
+        plan_d,
+        &lease,
+        &caps,
+        None,
+        suite,
+        &signing,
+    )?;
+    let wi = WorkItem {
+        tenant_id: t,
+        operation_id: String::from("op-dbg-01"),
+        step_id: String::from("act-secret-action"),
+        target_id: String::from("tgt-secret-host"),
+        impact_class: ImpactClass::Observe,
+        origin: WorkItemOrigin::Current,
+        payload: WorkItemPayload::Clear {
+            compiled_plan: plan,
+        },
+        lease,
+        required_capabilities: caps.clone(),
+        delivery_envelope: deliv,
+    };
+    let wi_ctx = WorkItemVerificationContext {
+        local_executor_id: "exec-dbg",
+        now_unix: now,
+        clock_uncertainty_secs: 5,
+        offline: false,
+        offline_elapsed_secs: 0,
+        external_horizon_unix: None,
+        min_campaign_epoch: 1,
+        min_recovery_generation: 0,
+        max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+        safety_verdict: SafetyGateVerdict::Allow,
+        available_capabilities: &caps,
+        impact_classifier: &ConservativeImpactClassifier,
+        crypto_profile: CryptoProfile::HybridDefenseInDepth,
+        expected_delivery_suite: suite,
+        profile_epoch: 0,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: None,
+        observed_assurance_label: None,
+        delivery_trusted_keys: &trusted,
+        signature_verifier: &TestVerifier,
+        quorum_bundle: None,
+    };
+    let verified = verify_work_item(&wi, &wi_ctx)?;
+    let action_dbg = format!("{:?}", verified.verified_action());
+    assert!(!action_dbg.contains("act-secret-action"));
+    assert!(!action_dbg.contains("tgt-secret-host"));
+    assert!(!action_dbg.contains(secret_host));
+    assert!(action_dbg.contains("<redacted>"));
+
+    // Canonical lowercase IANA classical ECDHE names are accepted under WinRM TLS downgrade
+    // exceptions, while non-canonical casing ("X25519") is rejected.
+    for group in ADMITTED_TLS_EXCEPTION_CLASSICAL_GROUPS {
+        assert!(is_admitted_tls_exception_floor(
+            Some(TlsVersion::Tls12),
+            Some(group)
+        ));
+        assert!(is_admitted_tls_exception_floor(
+            Some(TlsVersion::Tls13),
+            Some(group)
+        ));
+    }
+    assert!(!is_admitted_tls_exception_floor(
+        Some(TlsVersion::Tls12),
+        Some("X25519")
+    ));
+    assert!(!is_admitted_tls_exception_floor(
+        Some(TlsVersion::Tls13),
+        Some("X25519")
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn connector_early_mismatch_aborts_unstarted_destructive_guard_safely() -> TestResult {
+    struct NoopSshConnector;
+    impl AgentlessConnector for NoopSshConnector {
+        type Session = ();
+        fn transport(&self) -> ConnectorTransport {
+            ConnectorTransport::Ssh
+        }
+        fn acquire(
+            &mut self,
+            _appraisal: &VerifiedTransportAppraisal,
+            _credential: &BoundCredential,
+        ) -> Result<Self::Session, ExecutionError> {
+            Err(ExecutionError::Validation("acquire must not be called"))
+        }
+        fn negotiated_properties(
+            &self,
+            _session: &Self::Session,
+        ) -> Result<NegotiatedTransportProperties, ExecutionError> {
+            Err(ExecutionError::Validation(
+                "negotiated_properties must not be called",
+            ))
+        }
+        fn execute_step(
+            &mut self,
+            _session: &mut Self::Session,
+            _input: &AgentlessStepInput,
+        ) -> Result<ConnectorStepResult, ExecutionError> {
+            Err(ExecutionError::Validation(
+                "execute_step must not be called",
+            ))
+        }
+        fn verify_postcondition(
+            &mut self,
+            _session: &mut Self::Session,
+            _input: &AgentlessStepInput,
+        ) -> Result<PostconditionResult, ExecutionError> {
+            Err(ExecutionError::Validation(
+                "verify_postcondition must not be called",
+            ))
+        }
+        fn release(&mut self, _session: Self::Session) {}
+    }
+    struct FixedProvider(DispatchHorizonSnapshot);
+    impl DispatchContextProvider for FixedProvider {
+        fn sample_dispatch_context(&mut self) -> Result<DispatchHorizonSnapshot, ExecutionError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let t = tenant_a()?;
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let now = 1_700_000_500_u64;
+    let (trusted, signing) = make_delivery_keys(suite);
+    let caps = cap_set(&["exec.ssh"]);
+    let qenv = make_quorum_env(&t, suite)?;
+    let binding = default_test_ssh_binding()?;
+    let pinned = binding
+        .pinned_host_identity()
+        .ok_or("expected SSH host pin")?;
+
+    let mut ledger = InMemoryExecutionPermitLedger::new();
+    let mut q_replay = ReplayGuard::new();
+
+    let (wi, q_subj, approvals, plan_d) = make_destructive_work_item_fixture_with_binding(
+        &t,
+        "op-early",
+        "s-early",
+        "host-early",
+        "exec-early",
+        "lease-early-1",
+        "ceremony:early-1",
+        "ZWFybHktbm9uY2UtMDAx",
+        711,
+        now,
+        suite,
+        &qenv,
+        &signing,
+        &caps,
+        Some(&binding),
+    )?;
+    let root_binding = qenv.gov.trust_root.binding();
+    let v_ctx = VerificationContext {
+        logical_operation: "op-early",
+        expected_authority: AuthorityScope::Tenant,
+        expected_domain: SignatureDomain::TenantAuthorization,
+        expected_approver_set_digest: qenv.snapshot.snapshot_digest(),
+        expected_approval_policy_digest: qenv.policy.policy_digest(),
+        min_epochs: TrustedEpochFloors::from_policy(&qenv.policy),
+        now,
+        impact_classifier: &ConservativeImpactClassifier,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: Some(&root_binding),
+        verifier: &TestVerifier,
+    };
+    let wi_ctx = WorkItemVerificationContext {
+        local_executor_id: "exec-early",
+        now_unix: now,
+        clock_uncertainty_secs: 5,
+        offline: false,
+        offline_elapsed_secs: 0,
+        external_horizon_unix: None,
+        min_campaign_epoch: 1,
+        min_recovery_generation: 0,
+        max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+        safety_verdict: SafetyGateVerdict::Allow,
+        available_capabilities: &caps,
+        impact_classifier: &ConservativeImpactClassifier,
+        crypto_profile: CryptoProfile::HybridDefenseInDepth,
+        expected_delivery_suite: suite,
+        profile_epoch: 0,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: None,
+        observed_assurance_label: None,
+        delivery_trusted_keys: &trusted,
+        signature_verifier: &TestVerifier,
+        quorum_bundle: Some(QuorumAuthorizationBundle {
+            subject: &q_subj,
+            snapshot: &qenv.snapshot,
+            policy: &qenv.policy,
+            approvals: &approvals,
+            verification_ctx: &v_ctx,
+        }),
+    };
+    let verified = verify_work_item(&wi, &wi_ctx)?;
+    let d_ctx = DispatchHorizonContext {
+        local_executor_id: "exec-early",
+        now_unix: now,
+        clock_uncertainty_secs: 5,
+        offline: false,
+        offline_elapsed_secs: 0,
+        external_horizon_unix: None,
+        min_campaign_epoch: 1,
+        min_recovery_generation: 0,
+        max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+        safety_verdict: SafetyGateVerdict::Allow,
+    };
+    let permit = ConsumedExecutionPermit::consume_for_step(
+        verified,
+        "host-early",
+        OperationStepKind::Destructive,
+        &d_ctx,
+        &mut q_replay,
+        &mut ledger,
+    )?;
+    let impact_class = permit.impact_class();
+    let mut rt = ExecutionRuntime::from_permit(&permit, &mut ledger)?;
+    let _ = rt.apply_durable(ExecutionEvent::Evaluate, &mut ledger, now - 10)?;
+    let _ = rt.apply_durable(ExecutionEvent::RequireApproval, &mut ledger, now - 9)?;
+    let _ = rt.apply_durable(ExecutionEvent::Approve, &mut ledger, now - 8)?;
+    let _ = rt.apply_durable(ExecutionEvent::IssueLease, &mut ledger, now - 7)?;
+
+    let prof = ConnectorProfile::new(
+        t.clone(),
+        String::from("prof-early"),
+        String::from("host-early"),
+        ConnectorTransport::Ssh,
+        ConnectorTransport::Ssh.required_crypto_floor(),
+        binding.host_endpoint().to_owned(),
+        Some(pinned),
+        None,
+        None,
+        1,
+        1,
+    )?;
+    let obs = TransportAppraisalInput {
+        tls_version: None,
+        tls_named_group: None,
+        ssh_kex_algorithm: Some(String::from(SSH_PQ_KEX_PREFERRED)),
+        presented_host_identity: Some(pinned),
+    };
+    let a_ctx = TransportAppraisalContext {
+        tenant_id: &t,
+        crypto_profile: CryptoProfile::HybridDefenseInDepth,
+        target_id: "host-early",
+        impact_class,
+        plan_digest: Some(plan_d),
+        authorized_target_set: None,
+        now_unix: now,
+        transport_exception: None,
+        legacy_mechanism_exception: None,
+    };
+    let cred = BoundCredential::new(
+        t.clone(),
+        String::from("op-early"),
+        String::from("lease-early-1"),
+        plan_d,
+        String::from("s-early"),
+        String::from("host-early"),
+        now - 10,
+        now + 300,
+        digest_of(b"early-cred")?,
+    )?;
+    let mismatched_step_input = AgentlessStepInput {
+        step_id: String::from("s-wrong-step"),
+        target_id: String::from("host-early"),
+        plan_digest: plan_d,
+        impact_class,
+        sealed_refs: None,
+    };
+    let mut prov = FixedProvider(DispatchHorizonSnapshot {
+        local_executor_id: String::from("exec-early"),
+        now_unix: now,
+        clock_uncertainty_secs: 5,
+        offline: false,
+        offline_elapsed_secs: 0,
+        external_horizon_unix: None,
+        min_campaign_epoch: 1,
+        min_recovery_generation: 0,
+        max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+        safety_verdict: SafetyGateVerdict::Allow,
+    });
+    let mut conn = NoopSshConnector;
+    let res = execute_agentless_step(
+        &mut conn,
+        &prof,
+        &obs,
+        &a_ctx,
+        None,
+        &cred,
+        permit,
+        &mut prov,
+        &mismatched_step_input,
+        &mut rt,
+        &mut ledger,
+    );
+    assert!(matches!(res, Err(ExecutionError::AuthDenied(_))));
+
+    let effect_key = ActionEffectKey {
+        tenant_id: t,
+        operation_id: String::from("op-early"),
+        action_id: String::from("s-early"),
+        target_id: String::from("host-early"),
+        plan_digest: plan_d,
+    };
+    let rec = ledger
+        .get_destructive_effect(&effect_key)?
+        .ok_or("expected destructive effect record")?;
+    assert_eq!(rec.status, DestructiveEffectStatus::NotStarted);
+    assert!(!rec.execution_started);
+    assert!(rec.prestart_aborted_attempts.contains(&1));
+
+    // Once execution_started is true on a destructive guard, abort_destructive_prestart refuses.
+    ledger.reserve_destructive_effect(&effect_key, "lease-early-2")?;
+    let _ = ledger.commit_destructive_effect(&effect_key, "lease-early-2")?;
+    let _ = ledger.bind_destructive_runtime(&effect_key, "lease-early-2")?;
+    ledger.mark_destructive_started(&effect_key, "lease-early-2", 2)?;
+    assert!(matches!(
+        ledger.abort_destructive_prestart(&effect_key, "lease-early-2"),
+        Err(ExecutionError::Conflict(_))
+    ));
+    let rec2 = ledger
+        .get_destructive_effect(&effect_key)?
+        .ok_or("expected started destructive record")?;
+    assert_eq!(rec2.status, DestructiveEffectStatus::PotentiallyApplied);
+    assert!(rec2.execution_started);
+
+    Ok(())
+}
+
+#[test]
+fn runtime_progress_watermark_history_digest_tampering_and_cas_guard() -> TestResult {
+    let t = tenant_a()?;
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let now = 1_700_000_500_u64;
+    let (trusted, signing) = make_delivery_keys(suite);
+    let caps = cap_set(&["exec.ssh"]);
+    let plan = sample_plan_for(&t, "s-wm", "host-wm", ActionKind::Observe)?;
+    let plan_d = try_sha512(plan.canonical_bytes())?;
+    let mut ledger = InMemoryExecutionPermitLedger::new();
+    let mut q_replay = ReplayGuard::new();
+
+    let lease = ExecutionLease::new(
+        String::from("lease-wm-1"),
+        t.clone(),
+        String::from("op-wm"),
+        String::from("s-wm"),
+        String::from("exec-wm"),
+        LeaseEpochState {
+            campaign_epoch: 1,
+            recovery_generation: 0,
+            window: LeaseWindow {
+                issued_at_unix: now - 100,
+                expires_at_unix: now + 900,
+                max_duration_secs: 1_800,
+            },
+        },
+        300,
+        false,
+    )?;
+    let deliv = sign_delivery_for_work_item(
+        "host-wm",
+        ImpactClass::Observe,
+        plan_d,
+        &lease,
+        &caps,
+        None,
+        suite,
+        &signing,
+    )?;
+    let wi = WorkItem {
+        tenant_id: t.clone(),
+        operation_id: String::from("op-wm"),
+        step_id: String::from("s-wm"),
+        target_id: String::from("host-wm"),
+        impact_class: ImpactClass::Observe,
+        origin: WorkItemOrigin::Current,
+        payload: WorkItemPayload::Clear {
+            compiled_plan: plan,
+        },
+        lease,
+        required_capabilities: caps.clone(),
+        delivery_envelope: deliv,
+    };
+    let wi_ctx = WorkItemVerificationContext {
+        local_executor_id: "exec-wm",
+        now_unix: now,
+        clock_uncertainty_secs: 5,
+        offline: false,
+        offline_elapsed_secs: 0,
+        external_horizon_unix: None,
+        min_campaign_epoch: 1,
+        min_recovery_generation: 0,
+        max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+        safety_verdict: SafetyGateVerdict::Allow,
+        available_capabilities: &caps,
+        impact_classifier: &ConservativeImpactClassifier,
+        crypto_profile: CryptoProfile::HybridDefenseInDepth,
+        expected_delivery_suite: suite,
+        profile_epoch: 0,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: None,
+        observed_assurance_label: None,
+        delivery_trusted_keys: &trusted,
+        signature_verifier: &TestVerifier,
+        quorum_bundle: None,
+    };
+    let verified = verify_work_item(&wi, &wi_ctx)?;
+    let d_ctx = DispatchHorizonContext {
+        local_executor_id: "exec-wm",
+        now_unix: now,
+        clock_uncertainty_secs: 5,
+        offline: false,
+        offline_elapsed_secs: 0,
+        external_horizon_unix: None,
+        min_campaign_epoch: 1,
+        min_recovery_generation: 0,
+        max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+        safety_verdict: SafetyGateVerdict::Allow,
+    };
+    let permit = ConsumedExecutionPermit::consume_for_step(
+        verified,
+        "host-wm",
+        OperationStepKind::NonDestructive,
+        &d_ctx,
+        &mut q_replay,
+        &mut ledger,
+    )?;
+    let mut rt = ExecutionRuntime::from_permit(&permit, &mut ledger)?;
+    let _ = rt.apply_durable(ExecutionEvent::Evaluate, &mut ledger, now - 10)?;
+    let _ = rt.apply_durable(ExecutionEvent::AuthorizeDirectly, &mut ledger, now - 8)?;
+    let _ = rt.apply_durable(ExecutionEvent::IssueLease, &mut ledger, now - 6)?;
+
+    // Genuine snapshot rehydrates cleanly.
+    let valid_snap = rt.snapshot();
+    let rehydrated = ExecutionRuntime::rehydrate(valid_snap.clone(), &ledger)?;
+    assert_eq!(rehydrated.state(), ExecutionState::Leased);
+
+    // Tampering a middle transition timestamp while keeping (attempt, history_len, last_state)
+    // identical breaks history_digest and is rejected fail-closed on rehydrate.
+    let mut tampered = valid_snap;
+    tampered.history[1].recorded_at_unix = now - 9;
+    assert!(matches!(
+        ExecutionRuntime::rehydrate(tampered, &ledger),
+        Err(ExecutionError::Conflict(_))
+    ));
+
+    // Recording a diverging history_digest at the same (attempt, history_len, last_state) is
+    // rejected by record_runtime_progress.
+    let step_key = StepPermitReplayKey {
+        tenant_id: t,
+        operation_id: String::from("op-wm"),
+        step_id: String::from("s-wm"),
+        target_id: String::from("host-wm"),
+        plan_digest: plan_d,
+        lease_id: String::from("lease-wm-1"),
+    };
+    let current_wm = ledger
+        .get_runtime_progress(&step_key)?
+        .ok_or("expected durable watermark")?;
+    let diverging_wm = RuntimeProgressWatermark {
+        history_digest: digest_of(b"diverging-history-digest")?,
+        ..current_wm
+    };
+    assert!(matches!(
+        ledger.record_runtime_progress(&step_key, diverging_wm),
+        Err(ExecutionError::Conflict(_))
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn operation_authorization_quorum_timestamp_and_owned_reservation_ttl_sweep() -> TestResult {
+    let t = tenant_a()?;
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let now = 1_700_000_500_u64;
+    let (trusted, signing) = make_delivery_keys(suite);
+    let caps = cap_set(&["exec.ssh"]);
+    let qenv = make_quorum_env(&t, suite)?;
+    let mut ledger = InMemoryExecutionPermitLedger::new();
+    let mut q_replay = ReplayGuard::new();
+
+    // High-impact quorum-backed consumption records quorum_consumed_at_unix == Some(now).
+    let (wi, q_subj, approvals, plan_d) = make_destructive_work_item_fixture_with_binding(
+        &t,
+        "op-ttl",
+        "s-ttl",
+        "host-ttl",
+        "exec-ttl",
+        "lease-ttl-committed",
+        "ceremony:ttl-1",
+        "dHRsLW5vbmNlLTAwMDAx",
+        721,
+        now,
+        suite,
+        &qenv,
+        &signing,
+        &caps,
+        Some(&default_test_ssh_binding()?),
+    )?;
+    let root_binding = qenv.gov.trust_root.binding();
+    let v_ctx = VerificationContext {
+        logical_operation: "op-ttl",
+        expected_authority: AuthorityScope::Tenant,
+        expected_domain: SignatureDomain::TenantAuthorization,
+        expected_approver_set_digest: qenv.snapshot.snapshot_digest(),
+        expected_approval_policy_digest: qenv.policy.policy_digest(),
+        min_epochs: TrustedEpochFloors::from_policy(&qenv.policy),
+        now,
+        impact_classifier: &ConservativeImpactClassifier,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: Some(&root_binding),
+        verifier: &TestVerifier,
+    };
+    let wi_ctx = WorkItemVerificationContext {
+        local_executor_id: "exec-ttl",
+        now_unix: now,
+        clock_uncertainty_secs: 5,
+        offline: false,
+        offline_elapsed_secs: 0,
+        external_horizon_unix: None,
+        min_campaign_epoch: 1,
+        min_recovery_generation: 0,
+        max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+        safety_verdict: SafetyGateVerdict::Allow,
+        available_capabilities: &caps,
+        impact_classifier: &ConservativeImpactClassifier,
+        crypto_profile: CryptoProfile::HybridDefenseInDepth,
+        expected_delivery_suite: suite,
+        profile_epoch: 0,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: None,
+        observed_assurance_label: None,
+        delivery_trusted_keys: &trusted,
+        signature_verifier: &TestVerifier,
+        quorum_bundle: Some(QuorumAuthorizationBundle {
+            subject: &q_subj,
+            snapshot: &qenv.snapshot,
+            policy: &qenv.policy,
+            approvals: &approvals,
+            verification_ctx: &v_ctx,
+        }),
+    };
+    let verified = verify_work_item(&wi, &wi_ctx)?;
+    let d_ctx = DispatchHorizonContext {
+        local_executor_id: "exec-ttl",
+        now_unix: now,
+        clock_uncertainty_secs: 5,
+        offline: false,
+        offline_elapsed_secs: 0,
+        external_horizon_unix: None,
+        min_campaign_epoch: 1,
+        min_recovery_generation: 0,
+        max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+        safety_verdict: SafetyGateVerdict::Allow,
+    };
+    let _committed_permit = ConsumedExecutionPermit::consume_for_step(
+        verified,
+        "host-ttl",
+        OperationStepKind::Destructive,
+        &d_ctx,
+        &mut q_replay,
+        &mut ledger,
+    )?;
+
+    let op_key = OperationAuthorizationKey {
+        tenant_id: t.clone(),
+        operation_id: String::from("op-ttl"),
+        plan_digest: plan_d,
+    };
+    let op_rec = ledger
+        .get_operation_authorization(&op_key)?
+        .ok_or("expected committed op authorization")?;
+    assert_eq!(op_rec.status, OperationAuthorizationStatus::Committed);
+    assert!(op_rec.quorum_replay_key.is_some());
+    assert_eq!(op_rec.quorum_consumed_at_unix, Some(now));
+
+    // Finalizing a staged record with mismatched quorum_consumed_at_unix presence fails Validation.
+    let pending_key = OperationAuthorizationKey {
+        tenant_id: t.clone(),
+        operation_id: String::from("op-ttl-pending"),
+        plan_digest: plan_d,
+    };
+    let mut pending_rec = op_rec;
+    pending_rec.key = pending_key.clone();
+    pending_rec.status = OperationAuthorizationStatus::Pending;
+    pending_rec.quorum_consumed_at_unix = None;
+    ledger.stage_pending_operation_authorization(pending_rec)?;
+    assert!(matches!(
+        ledger.finalize_operation_authorization(&pending_key, None),
+        Err(ExecutionError::Validation(_))
+    ));
+    ledger.finalize_operation_authorization(&pending_key, Some(now))?;
+
+    // Owned reservations validate executor identifier and positive TTL.
+    let expired_key = StepPermitReplayKey {
+        tenant_id: t.clone(),
+        operation_id: String::from("op-ttl-2"),
+        step_id: String::from("s-ttl-2"),
+        target_id: String::from("host-ttl"),
+        plan_digest: plan_d,
+        lease_id: String::from("lease-ttl-expired"),
+    };
+    let fresh_key = StepPermitReplayKey {
+        lease_id: String::from("lease-ttl-fresh"),
+        ..expired_key.clone()
+    };
+    let bad_exec_res = StepPermitReservation {
+        owner_executor_id: String::from("bad executor!"),
+        reserved_at_unix: now,
+        expires_at_unix: now + DEFAULT_STEP_PERMIT_RESERVATION_TTL_SECS,
+    };
+    assert!(matches!(
+        ledger.reserve_step_permit_owned(&expired_key, bad_exec_res),
+        Err(ExecutionError::Validation(_))
+    ));
+    let bad_ttl_res = StepPermitReservation {
+        owner_executor_id: String::from("exec-ttl"),
+        reserved_at_unix: now,
+        expires_at_unix: now,
+    };
+    assert!(matches!(
+        ledger.reserve_step_permit_owned(&expired_key, bad_ttl_res),
+        Err(ExecutionError::Validation(_))
+    ));
+
+    let exp_res = StepPermitReservation {
+        owner_executor_id: String::from("exec-ttl"),
+        reserved_at_unix: now,
+        expires_at_unix: now + 60,
+    };
+    let fresh_res = StepPermitReservation {
+        owner_executor_id: String::from("exec-ttl"),
+        reserved_at_unix: now,
+        expires_at_unix: now + 600,
+    };
+    ledger.reserve_step_permit_owned(&expired_key, exp_res.clone())?;
+    ledger.reserve_step_permit_owned(&fresh_key, fresh_res.clone())?;
+    assert_eq!(
+        ledger.get_step_permit_reservation(&expired_key)?,
+        Some(exp_res)
+    );
+    assert_eq!(
+        ledger.get_step_permit_reservation(&fresh_key)?,
+        Some(fresh_res.clone())
+    );
+
+    let paired_effect_key = ActionEffectKey {
+        tenant_id: t.clone(),
+        operation_id: String::from("op-ttl-2"),
+        action_id: String::from("s-ttl-2"),
+        target_id: String::from("host-ttl"),
+        plan_digest: plan_d,
+    };
+    ledger.reserve_destructive_effect(&paired_effect_key, "lease-ttl-expired")?;
+
+    // Sweeping at now + 60 reclaims only the expired reservation and its paired uncommitted
+    // destructive reservation, leaving fresh reservations and committed permits/guards untouched.
+    let swept = ledger.sweep_expired_reservations(now + 60)?;
+    assert_eq!(swept, 1);
+    assert_eq!(ledger.get_step_permit_reservation(&expired_key)?, None);
+    assert_eq!(
+        ledger.get_step_permit_reservation(&fresh_key)?,
+        Some(fresh_res)
+    );
+
+    // Paired uncommitted destructive reservation was released, so a fresh lease can now reserve it.
+    ledger.reserve_destructive_effect(&paired_effect_key, "lease-ttl-fresh")?;
+
+    // Committed permit and committed destructive guard from earlier remain intact.
+    let committed_step_key = StepPermitReplayKey {
+        tenant_id: t.clone(),
+        operation_id: String::from("op-ttl"),
+        step_id: String::from("s-ttl"),
+        target_id: String::from("host-ttl"),
+        plan_digest: plan_d,
+        lease_id: String::from("lease-ttl-committed"),
+    };
+    assert!(ledger.is_step_permit_committed(&committed_step_key)?);
+    let committed_effect_key = ActionEffectKey {
+        tenant_id: t,
+        operation_id: String::from("op-ttl"),
+        action_id: String::from("s-ttl"),
+        target_id: String::from("host-ttl"),
+        plan_digest: plan_d,
+    };
+    assert!(
+        ledger
+            .get_destructive_effect(&committed_effect_key)?
+            .is_some()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn rehydrate_non_destructive_reconciliation_and_direct_ledger_guards() -> TestResult {
+    let t = tenant_a()?;
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let now = 1_700_060_000_u64;
+    let (trusted, signing) = make_delivery_keys(suite);
+    let (wit_trusted, wit_signing) = make_independent_verifier_keys(suite);
+    let caps = cap_set(&["exec.ssh"]);
+    let plan = sample_bound_plan_for(&t, "s-nd-rehyd", "host-nd-rehyd", ActionKind::Observe)?;
+    let plan_d = try_sha512(plan.canonical_bytes())?;
+    let mut ledger = InMemoryExecutionPermitLedger::new();
+    let mut q_replay = ReplayGuard::new();
+
+    let lease = ExecutionLease::new(
+        String::from("lease-nd-rehyd-a"),
+        t.clone(),
+        String::from("op-nd-rehyd"),
+        String::from("s-nd-rehyd"),
+        String::from("exec-nd-rehyd"),
+        LeaseEpochState {
+            campaign_epoch: 1,
+            recovery_generation: 0,
+            window: LeaseWindow {
+                issued_at_unix: now - 100,
+                expires_at_unix: now + 900,
+                max_duration_secs: 1_800,
+            },
+        },
+        300,
+        false,
+    )?;
+    let deliv = sign_delivery_for_work_item(
+        "host-nd-rehyd",
+        ImpactClass::Observe,
+        plan_d,
+        &lease,
+        &caps,
+        None,
+        suite,
+        &signing,
+    )?;
+    let wi = WorkItem {
+        tenant_id: t.clone(),
+        operation_id: String::from("op-nd-rehyd"),
+        step_id: String::from("s-nd-rehyd"),
+        target_id: String::from("host-nd-rehyd"),
+        impact_class: ImpactClass::Observe,
+        origin: WorkItemOrigin::Current,
+        payload: WorkItemPayload::Clear {
+            compiled_plan: plan,
+        },
+        lease,
+        required_capabilities: caps.clone(),
+        delivery_envelope: deliv,
+    };
+    let wi_ctx = WorkItemVerificationContext {
+        local_executor_id: "exec-nd-rehyd",
+        now_unix: now,
+        clock_uncertainty_secs: 5,
+        offline: false,
+        offline_elapsed_secs: 0,
+        external_horizon_unix: None,
+        min_campaign_epoch: 1,
+        min_recovery_generation: 0,
+        max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+        safety_verdict: SafetyGateVerdict::Allow,
+        available_capabilities: &caps,
+        impact_classifier: &ConservativeImpactClassifier,
+        crypto_profile: CryptoProfile::HybridDefenseInDepth,
+        expected_delivery_suite: suite,
+        profile_epoch: 0,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: None,
+        observed_assurance_label: None,
+        delivery_trusted_keys: &trusted,
+        signature_verifier: &TestVerifier,
+        quorum_bundle: None,
+    };
+    let d_ctx = DispatchHorizonContext {
+        local_executor_id: "exec-nd-rehyd",
+        now_unix: now,
+        clock_uncertainty_secs: 5,
+        offline: false,
+        offline_elapsed_secs: 0,
+        external_horizon_unix: None,
+        min_campaign_epoch: 1,
+        min_recovery_generation: 0,
+        max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+        safety_verdict: SafetyGateVerdict::Allow,
+    };
+    let verified = verify_work_item(&wi, &wi_ctx)?;
+    let permit = ConsumedExecutionPermit::consume_for_step(
+        verified,
+        "host-nd-rehyd",
+        OperationStepKind::NonDestructive,
+        &d_ctx,
+        &mut q_replay,
+        &mut ledger,
+    )?;
+    let mut rt = ExecutionRuntime::from_permit(&permit, &mut ledger)?;
+    let _ = rt.apply_durable(ExecutionEvent::Evaluate, &mut ledger, now)?;
+    let _ = rt.apply_durable(ExecutionEvent::AuthorizeDirectly, &mut ledger, now + 1)?;
+    let _ = rt.apply_durable(ExecutionEvent::IssueLease, &mut ledger, now + 2)?;
+    let _ = rt.apply_durable(ExecutionEvent::StageInputs, &mut ledger, now + 3)?;
+    let _ = rt.apply_durable(ExecutionEvent::Start, &mut ledger, now + 4)?;
+    let _ = rt.apply_durable(ExecutionEvent::ConnectionLost, &mut ledger, now + 5)?;
+
+    let ev_rec = digest_of(b"nd-rehyd-rec-ev")?;
+    let ev_other = digest_of(b"nd-rehyd-rec-ev-other")?;
+    let wit_ctx = ReconciliationWitnessContext {
+        crypto_profile: CryptoProfile::HybridDefenseInDepth,
+        expected_suite: suite,
+        profile_epoch: 0,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: None,
+        observed_assurance_label: None,
+        trusted_keys: &wit_trusted,
+        disallowed_executor_keys: &trusted,
+        signature_verifier: &TestVerifier,
+    };
+    let eff_key = ActionEffectKey {
+        tenant_id: t.clone(),
+        operation_id: String::from("op-nd-rehyd"),
+        action_id: String::from("s-nd-rehyd"),
+        target_id: String::from("host-nd-rehyd"),
+        plan_digest: plan_d,
+    };
+    let permit_key = StepPermitReplayKey {
+        tenant_id: t.clone(),
+        operation_id: String::from("op-nd-rehyd"),
+        step_id: String::from("s-nd-rehyd"),
+        target_id: String::from("host-nd-rehyd"),
+        plan_digest: plan_d,
+        lease_id: String::from("lease-nd-rehyd-a"),
+    };
+
+    // Uncommitted lease_id fails closed when recording a non-destructive reconciliation decision.
+    let bad_lease_subj = encode_reconciliation_witness_subject(
+        &t,
+        "op-nd-rehyd",
+        "s-nd-rehyd",
+        "host-nd-rehyd",
+        "lease-nd-uncommitted",
+        plan_d,
+        1,
+        ev_rec,
+    )?;
+    let bad_lease_env = TestVerifier::sign_envelope(
+        SignatureDomain::Evidence,
+        suite,
+        bad_lease_subj,
+        &wit_signing,
+    )?;
+    let bad_lease_wit = VerifiedReconciliationWitness::verify(
+        t.clone(),
+        String::from("op-nd-rehyd"),
+        String::from("s-nd-rehyd"),
+        String::from("host-nd-rehyd"),
+        String::from("lease-nd-uncommitted"),
+        plan_d,
+        1,
+        ev_rec,
+        &bad_lease_env,
+        &wit_ctx,
+    )?;
+    assert!(matches!(
+        ledger.record_reconciliation_decision(&eff_key, &bad_lease_wit, now + 6),
+        Err(ExecutionError::AuthDenied(
+            "non-destructive reconciliation witness lease_id is not a committed step permit"
+        ))
+    ));
+
+    // Rehydrating a forged non-destructive ReconcileToNotApplied snapshot checks lease presence
+    // and durable per-lease witness existence.
+    let mut forged_no_lease = rt.snapshot();
+    forged_no_lease.lease_id = None;
+    forged_no_lease.state = ExecutionState::Failed;
+    forged_no_lease.history.push(TransitionRecord {
+        from: ExecutionState::Unknown,
+        event: ExecutionEvent::ReconcileToNotApplied,
+        to: ExecutionState::Failed,
+        attempt: 1,
+        recorded_at_unix: now + 6,
+        evidence_digest: Some(ev_rec),
+    });
+    assert!(matches!(
+        ExecutionRuntime::rehydrate(forged_no_lease, &ledger),
+        Err(ExecutionError::AuthDenied(
+            "non-destructive reconcile-to-not-applied transition requires a committed lease_id"
+        ))
+    ));
+
+    let mut forged_no_witness = rt.snapshot();
+    forged_no_witness.state = ExecutionState::Failed;
+    forged_no_witness.history.push(TransitionRecord {
+        from: ExecutionState::Unknown,
+        event: ExecutionEvent::ReconcileToNotApplied,
+        to: ExecutionState::Failed,
+        attempt: 1,
+        recorded_at_unix: now + 6,
+        evidence_digest: Some(ev_rec),
+    });
+    assert!(matches!(
+        ExecutionRuntime::rehydrate(forged_no_witness.clone(), &ledger),
+        Err(ExecutionError::AuthDenied(
+            "reconcile-to-not-applied transition lacks a trusted durable reconciliation witness record"
+        ))
+    ));
+
+    // Direct ledger record_reconciliation_decision stores the per-lease decision and rejects
+    // duplicate recording for the same `(step_key, attempt)`.
+    let good_subj = encode_reconciliation_witness_subject(
+        &t,
+        "op-nd-rehyd",
+        "s-nd-rehyd",
+        "host-nd-rehyd",
+        "lease-nd-rehyd-a",
+        plan_d,
+        1,
+        ev_rec,
+    )?;
+    let good_env =
+        TestVerifier::sign_envelope(SignatureDomain::Evidence, suite, good_subj, &wit_signing)?;
+    let good_wit = VerifiedReconciliationWitness::verify(
+        t.clone(),
+        String::from("op-nd-rehyd"),
+        String::from("s-nd-rehyd"),
+        String::from("host-nd-rehyd"),
+        String::from("lease-nd-rehyd-a"),
+        plan_d,
+        1,
+        ev_rec,
+        &good_env,
+        &wit_ctx,
+    )?;
+    let recorded = ledger.record_reconciliation_decision(&eff_key, &good_wit, now + 6)?;
+    assert_eq!(recorded.lease_id, "lease-nd-rehyd-a");
+    assert_eq!(
+        ledger.get_step_reconciliation_decision(&permit_key, 1)?,
+        Some(recorded.clone())
+    );
+    assert!(matches!(
+        ledger.record_reconciliation_decision(&eff_key, &good_wit, now + 7),
+        Err(ExecutionError::Conflict(
+            "reconciliation decision already recorded for this step permit and attempt"
+        ))
+    ));
+
+    // Mismatched evidence digest in snapshot fails closed during non-destructive rehydrate.
+    let mut forged_bad_digest = forged_no_witness.clone();
+    if let Some(last) = forged_bad_digest.history.last_mut() {
+        last.evidence_digest = Some(ev_other);
+    }
+    assert!(matches!(
+        ExecutionRuntime::rehydrate(forged_bad_digest, &ledger),
+        Err(ExecutionError::AuthDenied(
+            "reconcile-to-not-applied evidence digest does not match durable reconciliation witness record"
+        ))
+    ));
+
+    // Mismatched durable witness lease_id fails closed during non-destructive rehydrate.
+    struct BadLeaseStepLedger<'a> {
+        inner: &'a InMemoryExecutionPermitLedger,
+        override_lease: &'a str,
+    }
+    impl ExecutionPermitLedger for BadLeaseStepLedger<'_> {
+        fn get_operation_authorization(
+            &self,
+            key: &OperationAuthorizationKey,
+        ) -> Result<Option<OperationAuthorizationRecord>, ExecutionError> {
+            self.inner.get_operation_authorization(key)
+        }
+        fn stage_pending_operation_authorization(
+            &mut self,
+            _record: OperationAuthorizationRecord,
+        ) -> Result<(), ExecutionError> {
+            Err(ExecutionError::Conflict("read-only"))
+        }
+        fn finalize_operation_authorization(
+            &mut self,
+            _key: &OperationAuthorizationKey,
+            _quorum_consumed_at_unix: Option<u64>,
+        ) -> Result<(), ExecutionError> {
+            Err(ExecutionError::Conflict("read-only"))
+        }
+        fn reserve_step_permit(
+            &mut self,
+            _key: &StepPermitReplayKey,
+        ) -> Result<(), ExecutionError> {
+            Err(ExecutionError::Conflict("read-only"))
+        }
+        fn reserve_step_permit_owned(
+            &mut self,
+            _key: &StepPermitReplayKey,
+            _reservation: StepPermitReservation,
+        ) -> Result<(), ExecutionError> {
+            Err(ExecutionError::Conflict("read-only"))
+        }
+        fn get_step_permit_reservation(
+            &self,
+            key: &StepPermitReplayKey,
+        ) -> Result<Option<StepPermitReservation>, ExecutionError> {
+            self.inner.get_step_permit_reservation(key)
+        }
+        fn sweep_expired_reservations(&mut self, _now_unix: u64) -> Result<usize, ExecutionError> {
+            Err(ExecutionError::Conflict("read-only"))
+        }
+        fn commit_step_permit(&mut self, _key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
+            Err(ExecutionError::Conflict("read-only"))
+        }
+        fn commit_step_permit_and_destructive_effect(
+            &mut self,
+            _permit_key: &StepPermitReplayKey,
+            _effect_key: &ActionEffectKey,
+            _lease_id: &str,
+        ) -> Result<DestructiveEffectRecord, ExecutionError> {
+            Err(ExecutionError::Conflict("read-only"))
+        }
+        fn release_step_permit_reservation(
+            &mut self,
+            _key: &StepPermitReplayKey,
+        ) -> Result<(), ExecutionError> {
+            Err(ExecutionError::Conflict("read-only"))
+        }
+        fn is_step_permit_committed(
+            &self,
+            key: &StepPermitReplayKey,
+        ) -> Result<bool, ExecutionError> {
+            self.inner.is_step_permit_committed(key)
+        }
+        fn get_destructive_effect(
+            &self,
+            key: &ActionEffectKey,
+        ) -> Result<Option<DestructiveEffectRecord>, ExecutionError> {
+            self.inner.get_destructive_effect(key)
+        }
+        fn reserve_destructive_effect(
+            &mut self,
+            _key: &ActionEffectKey,
+            _lease_id: &str,
+        ) -> Result<(), ExecutionError> {
+            Err(ExecutionError::Conflict("read-only"))
+        }
+        fn commit_destructive_effect(
+            &mut self,
+            _key: &ActionEffectKey,
+            _lease_id: &str,
+        ) -> Result<DestructiveEffectRecord, ExecutionError> {
+            Err(ExecutionError::Conflict("read-only"))
+        }
+        fn release_destructive_effect_reservation(
+            &mut self,
+            _key: &ActionEffectKey,
+            _lease_id: &str,
+        ) -> Result<(), ExecutionError> {
+            Err(ExecutionError::Conflict("read-only"))
+        }
+        fn bind_destructive_runtime(
+            &mut self,
+            _key: &ActionEffectKey,
+            _lease_id: &str,
+        ) -> Result<DestructiveEffectRecord, ExecutionError> {
+            Err(ExecutionError::Conflict("read-only"))
+        }
+        fn mark_destructive_started(
+            &mut self,
+            _key: &ActionEffectKey,
+            _lease_id: &str,
+            _attempt: u32,
+        ) -> Result<(), ExecutionError> {
+            Err(ExecutionError::Conflict("read-only"))
+        }
+        fn abort_destructive_prestart(
+            &mut self,
+            _key: &ActionEffectKey,
+            _lease_id: &str,
+        ) -> Result<(), ExecutionError> {
+            Err(ExecutionError::Conflict("read-only"))
+        }
+        fn advance_destructive_effect(
+            &mut self,
+            _key: &ActionEffectKey,
+            _lease_id: &str,
+            _status: DestructiveEffectStatus,
+        ) -> Result<(), ExecutionError> {
+            Err(ExecutionError::Conflict("read-only"))
+        }
+        fn record_reconciliation_decision(
+            &mut self,
+            _key: &ActionEffectKey,
+            _witness: &VerifiedReconciliationWitness,
+            _recorded_at_unix: u64,
+        ) -> Result<ReconciliationDecisionRecord, ExecutionError> {
+            Err(ExecutionError::Conflict("read-only"))
+        }
+        fn get_reconciliation_decision(
+            &self,
+            key: &ActionEffectKey,
+            attempt: u32,
+        ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
+            self.inner.get_reconciliation_decision(key, attempt)
+        }
+        fn get_step_reconciliation_decision(
+            &self,
+            key: &StepPermitReplayKey,
+            attempt: u32,
+        ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
+            Ok(self
+                .inner
+                .get_step_reconciliation_decision(key, attempt)?
+                .map(|mut rec| {
+                    rec.lease_id = self.override_lease.to_owned();
+                    rec
+                }))
+        }
+        fn record_runtime_progress(
+            &mut self,
+            _key: &StepPermitReplayKey,
+            _watermark: RuntimeProgressWatermark,
+        ) -> Result<(), ExecutionError> {
+            Err(ExecutionError::Conflict("read-only"))
+        }
+        fn get_runtime_progress(
+            &self,
+            key: &StepPermitReplayKey,
+        ) -> Result<Option<RuntimeProgressWatermark>, ExecutionError> {
+            self.inner.get_runtime_progress(key)
+        }
+        fn record_reboot_checkpoint(
+            &mut self,
+            _key: &StepPermitReplayKey,
+            _checkpoint: RebootCheckpoint,
+        ) -> Result<(), ExecutionError> {
+            Err(ExecutionError::Conflict("read-only"))
+        }
+        fn get_reboot_checkpoint(
+            &self,
+            key: &StepPermitReplayKey,
+        ) -> Result<Option<RebootCheckpoint>, ExecutionError> {
+            self.inner.get_reboot_checkpoint(key)
+        }
+        fn clear_reboot_checkpoint(
+            &mut self,
+            _key: &StepPermitReplayKey,
+            _checkpoint_id: &str,
+        ) -> Result<(), ExecutionError> {
+            Err(ExecutionError::Conflict("read-only"))
+        }
+        fn record_finalized_receipt(
+            &mut self,
+            _key: &StepPermitReplayKey,
+            _receipt: ExecutionReceipt,
+        ) -> Result<(), ExecutionError> {
+            Err(ExecutionError::Conflict("read-only"))
+        }
+        fn get_finalized_receipt(
+            &self,
+            key: &StepPermitReplayKey,
+        ) -> Result<Option<ExecutionReceipt>, ExecutionError> {
+            self.inner.get_finalized_receipt(key)
+        }
+        fn commit_runtime_transition(
+            &mut self,
+            _commit: RuntimeTransitionCommit<'_>,
+        ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
+            Err(ExecutionError::Conflict("read-only"))
+        }
+    }
+    let bad_lease_ledger = BadLeaseStepLedger {
+        inner: &ledger,
+        override_lease: "lease-wrong-witness",
+    };
+    assert!(matches!(
+        ExecutionRuntime::rehydrate(forged_no_witness, &bad_lease_ledger),
+        Err(ExecutionError::AuthDenied(
+            "reconcile-to-not-applied durable witness lease does not match committed step lease"
+        ))
+    ));
+
+    // Rehydrating PostconditionsVerified rejects missing evidence digest and missing lease_id.
+    let mut snap_pv = rt.snapshot();
+    snap_pv.history.pop();
+    snap_pv.state = ExecutionState::Succeeded;
+    snap_pv.postconditions_verified = true;
+    snap_pv.history.push(TransitionRecord {
+        from: ExecutionState::Running,
+        event: ExecutionEvent::BeginVerify,
+        to: ExecutionState::Verifying,
+        attempt: 1,
+        recorded_at_unix: now + 5,
+        evidence_digest: None,
+    });
+    snap_pv.history.push(TransitionRecord {
+        from: ExecutionState::Verifying,
+        event: ExecutionEvent::PostconditionsVerified,
+        to: ExecutionState::Succeeded,
+        attempt: 1,
+        recorded_at_unix: now + 6,
+        evidence_digest: None,
+    });
+    assert!(matches!(
+        ExecutionRuntime::rehydrate(snap_pv.clone(), &ledger),
+        Err(ExecutionError::Validation(
+            "postconditions-verified transition history requires an evidence digest"
+        ))
+    ));
+    if let Some(last) = snap_pv.history.last_mut() {
+        last.evidence_digest = Some(ev_rec);
+    }
+    snap_pv.lease_id = None;
+    assert!(matches!(
+        ExecutionRuntime::rehydrate(snap_pv, &ledger),
+        Err(ExecutionError::AuthDenied(
+            "postconditions-verified transition requires a committed lease_id"
+        ))
+    ));
+
+    // Committed operation authorization with inconsistent quorum timestamp or unconsumed quorum
+    // replay key fails closed in consume_for_step.
+    let q_env = make_quorum_env(&t, suite)?;
+    let root_binding = q_env.gov.trust_root.binding();
+    let (wi_q, subj_q, approvals_q, pd_q) = make_destructive_work_item_fixture_with_binding(
+        &t,
+        "op-q-corrupt",
+        "s-q-1",
+        "host-q-01",
+        "exec-nd-rehyd",
+        "lease-q-corrupt-a",
+        "ceremony:q-corrupt",
+        "cS1jb3JydXB0LW5vbmNl",
+        99_400,
+        now,
+        suite,
+        &q_env,
+        &signing,
+        &caps,
+        Some(&default_test_ssh_binding()?),
+    )?;
+    let q_ctx = VerificationContext {
+        logical_operation: "op-q-corrupt",
+        expected_authority: AuthorityScope::Tenant,
+        expected_domain: SignatureDomain::TenantAuthorization,
+        expected_approver_set_digest: q_env.snapshot.snapshot_digest(),
+        expected_approval_policy_digest: q_env.policy.policy_digest(),
+        min_epochs: TrustedEpochFloors::from_policy(&q_env.policy),
+        now,
+        impact_classifier: &ConservativeImpactClassifier,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: Some(&root_binding),
+        verifier: &TestVerifier,
+    };
+    let wi_q_ctx = WorkItemVerificationContext {
+        quorum_bundle: Some(QuorumAuthorizationBundle {
+            subject: &subj_q,
+            snapshot: &q_env.snapshot,
+            policy: &q_env.policy,
+            approvals: &approvals_q,
+            verification_ctx: &q_ctx,
+        }),
+        ..wi_ctx
+    };
+    let mut q_ledger = InMemoryExecutionPermitLedger::new();
+    let mut q_replay_a = ReplayGuard::new();
+    let verified_q = verify_work_item(&wi_q, &wi_q_ctx)?;
+    let _ = ConsumedExecutionPermit::consume_for_step(
+        verified_q,
+        "host-q-01",
+        OperationStepKind::Destructive,
+        &d_ctx,
+        &mut q_replay_a,
+        &mut q_ledger,
+    )?;
+
+    // Direct ledger destructive reconciliation updates durable status to NotStarted, which also
+    // unlocks a retry lease under the same committed operation authorization.
+    let q_eff_key = ActionEffectKey {
+        tenant_id: t.clone(),
+        operation_id: String::from("op-q-corrupt"),
+        action_id: String::from("s-q-1"),
+        target_id: String::from("host-q-01"),
+        plan_digest: pd_q,
+    };
+    let _ = q_ledger.bind_destructive_runtime(&q_eff_key, "lease-q-corrupt-a")?;
+    q_ledger.mark_destructive_started(&q_eff_key, "lease-q-corrupt-a", 1)?;
+    let dest_wit_subj = encode_reconciliation_witness_subject(
+        &t,
+        "op-q-corrupt",
+        "s-q-1",
+        "host-q-01",
+        "lease-q-corrupt-a",
+        pd_q,
+        1,
+        ev_rec,
+    )?;
+    let dest_wit_env = TestVerifier::sign_envelope(
+        SignatureDomain::Evidence,
+        suite,
+        dest_wit_subj,
+        &wit_signing,
+    )?;
+    let dest_wit = VerifiedReconciliationWitness::verify(
+        t.clone(),
+        String::from("op-q-corrupt"),
+        String::from("s-q-1"),
+        String::from("host-q-01"),
+        String::from("lease-q-corrupt-a"),
+        pd_q,
+        1,
+        ev_rec,
+        &dest_wit_env,
+        &wit_ctx,
+    )?;
+    let dest_rec = q_ledger.record_reconciliation_decision(&q_eff_key, &dest_wit, now + 8)?;
+    assert_eq!(dest_rec.lease_id, "lease-q-corrupt-a");
+    let eff_after = q_ledger
+        .get_destructive_effect(&q_eff_key)?
+        .ok_or("expected destructive effect")?;
+    assert_eq!(eff_after.status, DestructiveEffectStatus::NotStarted);
+    assert_eq!(eff_after.reconciliations.len(), 1);
+
+    // Follow-up lease reusing the committed op auth against an empty quorum replay store fails closed.
+    let mut wi_q2 = wi_q.clone();
+    wi_q2.lease = ExecutionLease::new(
+        String::from("lease-q-corrupt-b"),
+        t.clone(),
+        String::from("op-q-corrupt"),
+        String::from("s-q-1"),
+        String::from("exec-nd-rehyd"),
+        LeaseEpochState {
+            campaign_epoch: 1,
+            recovery_generation: 0,
+            window: LeaseWindow {
+                issued_at_unix: now - 100,
+                expires_at_unix: now + 900,
+                max_duration_secs: 1_800,
+            },
+        },
+        300,
+        false,
+    )?;
+    wi_q2.delivery_envelope = sign_delivery_for_work_item(
+        "host-q-01",
+        ImpactClass::Destructive,
+        pd_q,
+        &wi_q2.lease,
+        &caps,
+        None,
+        suite,
+        &signing,
+    )?;
+    let verified_q2 = verify_work_item(&wi_q2, &wi_q_ctx)?;
+    let mut empty_q_replay = ReplayGuard::new();
+    assert!(matches!(
+        ConsumedExecutionPermit::consume_for_step(
+            verified_q2,
+            "host-q-01",
+            OperationStepKind::Destructive,
+            &d_ctx,
+            &mut empty_q_replay,
+            &mut q_ledger,
+        ),
+        Err(ExecutionError::AuthDenied(
+            "committed operation authorization references an unconsumed quorum replay key"
+        ))
+    ));
+
+    // Stripping quorum_consumed_at_unix from the committed op auth fails closed in consume_for_step.
+    struct StrippedTsLedger<'a> {
+        inner: &'a mut InMemoryExecutionPermitLedger,
+    }
+    impl ExecutionPermitLedger for StrippedTsLedger<'_> {
+        fn get_operation_authorization(
+            &self,
+            key: &OperationAuthorizationKey,
+        ) -> Result<Option<OperationAuthorizationRecord>, ExecutionError> {
+            Ok(self.inner.get_operation_authorization(key)?.map(|mut rec| {
+                rec.quorum_consumed_at_unix = None;
+                rec
+            }))
+        }
+        fn stage_pending_operation_authorization(
+            &mut self,
+            record: OperationAuthorizationRecord,
+        ) -> Result<(), ExecutionError> {
+            self.inner.stage_pending_operation_authorization(record)
+        }
+        fn finalize_operation_authorization(
+            &mut self,
+            key: &OperationAuthorizationKey,
+            quorum_consumed_at_unix: Option<u64>,
+        ) -> Result<(), ExecutionError> {
+            self.inner
+                .finalize_operation_authorization(key, quorum_consumed_at_unix)
+        }
+        fn reserve_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
+            self.inner.reserve_step_permit(key)
+        }
+        fn reserve_step_permit_owned(
+            &mut self,
+            key: &StepPermitReplayKey,
+            reservation: StepPermitReservation,
+        ) -> Result<(), ExecutionError> {
+            self.inner.reserve_step_permit_owned(key, reservation)
+        }
+        fn get_step_permit_reservation(
+            &self,
+            key: &StepPermitReplayKey,
+        ) -> Result<Option<StepPermitReservation>, ExecutionError> {
+            self.inner.get_step_permit_reservation(key)
+        }
+        fn sweep_expired_reservations(&mut self, now_unix: u64) -> Result<usize, ExecutionError> {
+            self.inner.sweep_expired_reservations(now_unix)
+        }
+        fn commit_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
+            self.inner.commit_step_permit(key)
+        }
+        fn commit_step_permit_and_destructive_effect(
+            &mut self,
+            permit_key: &StepPermitReplayKey,
+            effect_key: &ActionEffectKey,
+            lease_id: &str,
+        ) -> Result<DestructiveEffectRecord, ExecutionError> {
+            self.inner
+                .commit_step_permit_and_destructive_effect(permit_key, effect_key, lease_id)
+        }
+        fn release_step_permit_reservation(
+            &mut self,
+            key: &StepPermitReplayKey,
+        ) -> Result<(), ExecutionError> {
+            self.inner.release_step_permit_reservation(key)
+        }
+        fn is_step_permit_committed(
+            &self,
+            key: &StepPermitReplayKey,
+        ) -> Result<bool, ExecutionError> {
+            self.inner.is_step_permit_committed(key)
+        }
+        fn get_destructive_effect(
+            &self,
+            key: &ActionEffectKey,
+        ) -> Result<Option<DestructiveEffectRecord>, ExecutionError> {
+            self.inner.get_destructive_effect(key)
+        }
+        fn reserve_destructive_effect(
+            &mut self,
+            key: &ActionEffectKey,
+            lease_id: &str,
+        ) -> Result<(), ExecutionError> {
+            self.inner.reserve_destructive_effect(key, lease_id)
+        }
+        fn commit_destructive_effect(
+            &mut self,
+            key: &ActionEffectKey,
+            lease_id: &str,
+        ) -> Result<DestructiveEffectRecord, ExecutionError> {
+            self.inner.commit_destructive_effect(key, lease_id)
+        }
+        fn release_destructive_effect_reservation(
+            &mut self,
+            key: &ActionEffectKey,
+            lease_id: &str,
+        ) -> Result<(), ExecutionError> {
+            self.inner
+                .release_destructive_effect_reservation(key, lease_id)
+        }
+        fn bind_destructive_runtime(
+            &mut self,
+            key: &ActionEffectKey,
+            lease_id: &str,
+        ) -> Result<DestructiveEffectRecord, ExecutionError> {
+            self.inner.bind_destructive_runtime(key, lease_id)
+        }
+        fn mark_destructive_started(
+            &mut self,
+            key: &ActionEffectKey,
+            lease_id: &str,
+            attempt: u32,
+        ) -> Result<(), ExecutionError> {
+            self.inner.mark_destructive_started(key, lease_id, attempt)
+        }
+        fn abort_destructive_prestart(
+            &mut self,
+            key: &ActionEffectKey,
+            lease_id: &str,
+        ) -> Result<(), ExecutionError> {
+            self.inner.abort_destructive_prestart(key, lease_id)
+        }
+        fn advance_destructive_effect(
+            &mut self,
+            key: &ActionEffectKey,
+            lease_id: &str,
+            status: DestructiveEffectStatus,
+        ) -> Result<(), ExecutionError> {
+            self.inner.advance_destructive_effect(key, lease_id, status)
+        }
+        fn record_reconciliation_decision(
+            &mut self,
+            key: &ActionEffectKey,
+            witness: &VerifiedReconciliationWitness,
+            recorded_at_unix: u64,
+        ) -> Result<ReconciliationDecisionRecord, ExecutionError> {
+            self.inner
+                .record_reconciliation_decision(key, witness, recorded_at_unix)
+        }
+        fn get_reconciliation_decision(
+            &self,
+            key: &ActionEffectKey,
+            attempt: u32,
+        ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
+            self.inner.get_reconciliation_decision(key, attempt)
+        }
+        fn get_step_reconciliation_decision(
+            &self,
+            key: &StepPermitReplayKey,
+            attempt: u32,
+        ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
+            self.inner.get_step_reconciliation_decision(key, attempt)
+        }
+        fn record_runtime_progress(
+            &mut self,
+            key: &StepPermitReplayKey,
+            watermark: RuntimeProgressWatermark,
+        ) -> Result<(), ExecutionError> {
+            self.inner.record_runtime_progress(key, watermark)
+        }
+        fn get_runtime_progress(
+            &self,
+            key: &StepPermitReplayKey,
+        ) -> Result<Option<RuntimeProgressWatermark>, ExecutionError> {
+            self.inner.get_runtime_progress(key)
+        }
+        fn record_reboot_checkpoint(
+            &mut self,
+            key: &StepPermitReplayKey,
+            checkpoint: RebootCheckpoint,
+        ) -> Result<(), ExecutionError> {
+            self.inner.record_reboot_checkpoint(key, checkpoint)
+        }
+        fn get_reboot_checkpoint(
+            &self,
+            key: &StepPermitReplayKey,
+        ) -> Result<Option<RebootCheckpoint>, ExecutionError> {
+            self.inner.get_reboot_checkpoint(key)
+        }
+        fn clear_reboot_checkpoint(
+            &mut self,
+            key: &StepPermitReplayKey,
+            checkpoint_id: &str,
+        ) -> Result<(), ExecutionError> {
+            self.inner.clear_reboot_checkpoint(key, checkpoint_id)
+        }
+        fn record_finalized_receipt(
+            &mut self,
+            key: &StepPermitReplayKey,
+            receipt: ExecutionReceipt,
+        ) -> Result<(), ExecutionError> {
+            self.inner.record_finalized_receipt(key, receipt)
+        }
+        fn get_finalized_receipt(
+            &self,
+            key: &StepPermitReplayKey,
+        ) -> Result<Option<ExecutionReceipt>, ExecutionError> {
+            self.inner.get_finalized_receipt(key)
+        }
+        fn commit_runtime_transition(
+            &mut self,
+            commit: RuntimeTransitionCommit<'_>,
+        ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
+            self.inner.commit_runtime_transition(commit)
+        }
+    }
+    let verified_q3 = verify_work_item(&wi_q2, &wi_q_ctx)?;
+    let mut stripped_ledger = StrippedTsLedger {
+        inner: &mut q_ledger,
+    };
+    assert!(matches!(
+        ConsumedExecutionPermit::consume_for_step(
+            verified_q3,
+            "host-q-01",
+            OperationStepKind::Destructive,
+            &d_ctx,
+            &mut q_replay_a,
+            &mut stripped_ledger,
+        ),
+        Err(ExecutionError::AuthDenied(
+            "committed operation authorization has inconsistent quorum consumption timestamp"
+        ))
+    ));
 
     Ok(())
 }

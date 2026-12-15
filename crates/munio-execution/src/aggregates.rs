@@ -509,12 +509,16 @@ pub fn compute_capabilities_digest(
 /// bounds, or the approval window is empty/inverted or exceeds [`MAX_EXCEPTION_LIFETIME_SECS`].
 #[expect(
     clippy::too_many_arguments,
-    reason = "Canonical re-enrollment subject binds tenant, agent, device, new epoch/digest, exact protocol version, capabilities digest, and validity window"
+    reason = "Canonical re-enrollment subject binds tenant, agent, device, superseded epoch/digest/revision/quarantine state, new epoch/digest, exact protocol version, capabilities digest, and validity window"
 )]
 pub fn encode_agent_re_enrollment_subject(
     tenant_id: &TenantId,
     agent_id: &str,
     device_id: &str,
+    previous_identity_epoch: u64,
+    previous_enrolled_identity_digest: Sha512Digest,
+    expected_revision: u64,
+    expected_quarantined: bool,
     new_identity_epoch: u64,
     new_enrolled_identity_digest: Sha512Digest,
     protocol_version: u16,
@@ -533,6 +537,21 @@ pub fn encode_agent_re_enrollment_subject(
             "device_id must be a canonical identifier",
         ));
     }
+    if expected_revision == 0 {
+        return Err(ExecutionError::Validation(
+            "expected_revision must be positive",
+        ));
+    }
+    if new_identity_epoch <= previous_identity_epoch {
+        return Err(ExecutionError::Validation(
+            "new_identity_epoch must strictly exceed previous_identity_epoch",
+        ));
+    }
+    if new_enrolled_identity_digest == previous_enrolled_identity_digest {
+        return Err(ExecutionError::Validation(
+            "new_enrolled_identity_digest must differ from previous_enrolled_identity_digest",
+        ));
+    }
     if protocol_version < MIN_AGENT_PROTOCOL_VERSION {
         return Err(ExecutionError::Validation(
             "protocol_version must be at least 1",
@@ -548,6 +567,12 @@ pub fn encode_agent_re_enrollment_subject(
             "agent re-enrollment approval lifetime exceeds 30-day maximum",
         ));
     }
+    let prev_epoch_i64 = checked_mcj1_u64(previous_identity_epoch).map_err(|_| {
+        ExecutionError::Validation("previous_identity_epoch exceeds MCJ-1 safe integer range")
+    })?;
+    let expected_rev_i64 = checked_mcj1_u64(expected_revision).map_err(|_| {
+        ExecutionError::Validation("expected_revision exceeds MCJ-1 safe integer range")
+    })?;
     let epoch_i64 = checked_mcj1_u64(new_identity_epoch).map_err(|_| {
         ExecutionError::Validation("new_identity_epoch exceeds MCJ-1 safe integer range")
     })?;
@@ -573,6 +598,22 @@ pub fn encode_agent_re_enrollment_subject(
     obj.insert(
         String::from("device_id"),
         JsonValue::String(String::from(device_id)),
+    );
+    obj.insert(
+        String::from("previous_identity_epoch"),
+        JsonValue::Int(prev_epoch_i64),
+    );
+    obj.insert(
+        String::from("previous_enrolled_identity_digest"),
+        JsonValue::String(previous_enrolled_identity_digest.to_hex()),
+    );
+    obj.insert(
+        String::from("expected_revision"),
+        JsonValue::Int(expected_rev_i64),
+    );
+    obj.insert(
+        String::from("expected_quarantined"),
+        JsonValue::Bool(expected_quarantined),
     );
     obj.insert(
         String::from("new_identity_epoch"),
@@ -625,16 +666,24 @@ pub struct AgentReEnrollmentAuthContext<'a> {
 }
 
 /// Opaque witness proving that tenant authorization cryptographically approved re-enrolling a
-/// specific `(tenant_id, agent_id, device_id)` under `(new_identity_epoch,
-/// new_enrolled_identity_digest)` with exact `protocol_version`, exact `capabilities_digest`, and
-/// a bounded validity window.
+/// specific `(tenant_id, agent_id, device_id)` from its exact superseded state
+/// `(previous_identity_epoch, previous_enrolled_identity_digest, expected_revision,
+/// expected_quarantined)` to `(new_identity_epoch, new_enrolled_identity_digest)` with exact
+/// `protocol_version`, exact `capabilities_digest`, and a bounded validity window.
 ///
 /// Trust model: agent identity rotation and sticky-quarantine recovery intentionally authenticate
 /// a single policy-bound co-signed [`SignatureDomain::TenantAuthorization`] envelope minted by
-/// the tenant's trusted authorization authority (binding exact identity epoch, enrolled identity
-/// digest, wire protocol version, and capability set digest), rather than a multi-human hardware
-/// quorum ceremony. Deployments that require multi-human approval before issuing a re-enrollment
-/// authorization enforce that gate upstream of the tenant authorization signing key.
+/// the tenant's trusted authorization authority. Binding the superseded `(previous_identity_epoch,
+/// previous_enrolled_identity_digest, expected_revision, expected_quarantined)` state into the
+/// signed subject ensures:
+/// - a pre-issued approval minted prior to a subsequent quarantine or revision advance cannot
+///   silently clear quarantine without a fresh authorization decision; and
+/// - every verified approval is inherently single-use against the registration aggregate because
+///   both `revision` and `identity_epoch` advance strictly monotonically on every applied
+///   re-enrollment.
+///
+/// Deployments that require multi-human approval before issuing a re-enrollment authorization
+/// enforce that gate upstream of the tenant authorization signing key.
 ///
 /// Constructible exclusively via [`VerifiedAgentReEnrollmentApproval::verify`]:
 ///
@@ -650,6 +699,10 @@ pub struct VerifiedAgentReEnrollmentApproval {
     tenant_id: TenantId,
     agent_id: String,
     device_id: String,
+    previous_identity_epoch: u64,
+    previous_enrolled_identity_digest: Sha512Digest,
+    expected_revision: u64,
+    expected_quarantined: bool,
     new_identity_epoch: u64,
     new_enrolled_identity_digest: Sha512Digest,
     protocol_version: u16,
@@ -665,17 +718,22 @@ impl VerifiedAgentReEnrollmentApproval {
     ///
     /// # Errors
     ///
-    /// Returns [`ExecutionError::Validation`] if identifiers, protocol version, or validity bounds
-    /// are malformed, or [`ExecutionError::AuthDenied`] if the approval is inactive at
-    /// `ctx.now_unix`, the canonical subject mismatches, or co-signature verification fails.
+    /// Returns [`ExecutionError::Validation`] if identifiers, superseded-state bindings, protocol
+    /// version, or validity bounds are malformed, or [`ExecutionError::AuthDenied`] if the
+    /// approval is inactive at `ctx.now_unix`, the canonical subject mismatches, or co-signature
+    /// verification fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "Re-enrollment verification binds tenant, agent, device, new epoch/digest, exact protocol version, capabilities digest, window, and signature context"
+        reason = "Re-enrollment verification binds tenant, agent, device, superseded epoch/digest/revision/quarantine state, new epoch/digest, exact protocol version, capabilities digest, window, and signature context"
     )]
     pub fn verify(
         tenant_id: TenantId,
         agent_id: String,
         device_id: String,
+        previous_identity_epoch: u64,
+        previous_enrolled_identity_digest: Sha512Digest,
+        expected_revision: u64,
+        expected_quarantined: bool,
         new_identity_epoch: u64,
         new_enrolled_identity_digest: Sha512Digest,
         protocol_version: u16,
@@ -689,6 +747,10 @@ impl VerifiedAgentReEnrollmentApproval {
             &tenant_id,
             &agent_id,
             &device_id,
+            previous_identity_epoch,
+            previous_enrolled_identity_digest,
+            expected_revision,
+            expected_quarantined,
             new_identity_epoch,
             new_enrolled_identity_digest,
             protocol_version,
@@ -728,6 +790,10 @@ impl VerifiedAgentReEnrollmentApproval {
             tenant_id,
             agent_id,
             device_id,
+            previous_identity_epoch,
+            previous_enrolled_identity_digest,
+            expected_revision,
+            expected_quarantined,
             new_identity_epoch,
             new_enrolled_identity_digest,
             protocol_version,
@@ -754,6 +820,30 @@ impl VerifiedAgentReEnrollmentApproval {
     #[must_use]
     pub fn device_id(&self) -> &str {
         &self.device_id
+    }
+
+    /// Superseded identity epoch bound into the signed approval.
+    #[must_use]
+    pub const fn previous_identity_epoch(&self) -> u64 {
+        self.previous_identity_epoch
+    }
+
+    /// Superseded enrolled identity digest bound into the signed approval.
+    #[must_use]
+    pub const fn previous_enrolled_identity_digest(&self) -> Sha512Digest {
+        self.previous_enrolled_identity_digest
+    }
+
+    /// Exact registration revision superseded by this signed approval.
+    #[must_use]
+    pub const fn expected_revision(&self) -> u64 {
+        self.expected_revision
+    }
+
+    /// Exact quarantine state superseded by this signed approval.
+    #[must_use]
+    pub const fn expected_quarantined(&self) -> bool {
+        self.expected_quarantined
     }
 
     /// Approved target identity epoch.
@@ -1279,11 +1369,17 @@ impl AgentRegistration {
     /// # Errors
     ///
     /// Returns [`ExecutionError::Validation`] if `reason` is not a canonical identifier, or
-    /// [`ExecutionError::Conflict`] on revision overflow.
+    /// [`ExecutionError::Conflict`] if the registration is already quarantined (preserving the
+    /// original forensic quarantine reason) or on revision overflow.
     pub fn quarantine(&mut self, reason: &str) -> Result<(), ExecutionError> {
         if !is_canonical_identifier(reason) {
             return Err(ExecutionError::Validation(
                 "quarantine reason must be a canonical identifier",
+            ));
+        }
+        if self.quarantined {
+            return Err(ExecutionError::Conflict(
+                "agent registration is already quarantined",
             ));
         }
         let next_rev = self.next_revision()?;
@@ -1294,19 +1390,22 @@ impl AgentRegistration {
     }
 
     /// Re-enroll this agent registration under a cryptographically verified
-    /// [`VerifiedAgentReEnrollmentApproval`] carrying a strictly higher `new_identity_epoch`,
-    /// fresh `new_enrolled_identity_digest`, exact `protocol_version`, and exact
-    /// `capabilities_digest`, clearing any quarantine state, rejecting protocol downgrades, and
-    /// bumping `revision` for compare-and-swap persistence via
-    /// [`AgentRegistrationStore::put_re_enrolled`].
+    /// [`VerifiedAgentReEnrollmentApproval`] bound to the exact superseded registration state
+    /// (`previous_identity_epoch`, `previous_enrolled_identity_digest`, `expected_revision`,
+    /// `expected_quarantined`) and carrying a strictly higher `new_identity_epoch`, fresh
+    /// `new_enrolled_identity_digest`, exact `protocol_version`, and exact `capabilities_digest`,
+    /// clearing any quarantine state, rejecting protocol downgrades, and bumping `revision` for
+    /// compare-and-swap persistence via [`AgentRegistrationStore::put_re_enrolled`].
     ///
     /// # Errors
     ///
     /// Returns:
     /// - [`ExecutionError::AuthDenied`] if `approval` does not match `(tenant_id, agent_id,
-    ///   device_id)`, is not active at `now_unix`, `protocol_version` downgrades below
-    ///   `self.protocol_version`, `protocol_version != approval.protocol_version()`, or
-    ///   `capabilities` digest does not match `approval.capabilities_digest()`;
+    ///   device_id)` or the superseded registration state `(identity_epoch,
+    ///   enrolled_identity_digest, revision, quarantined)`, is not active at `now_unix`,
+    ///   `protocol_version` downgrades below `self.protocol_version`,
+    ///   `protocol_version != approval.protocol_version()`, or `capabilities` digest does not
+    ///   match `approval.capabilities_digest()`;
     /// - [`ExecutionError::Conflict`] if `approval.new_identity_epoch() <= self.identity_epoch` or
     ///   revision overflows;
     /// - [`ExecutionError::Validation`] if `approval.new_enrolled_identity_digest()` matches the
@@ -1325,6 +1424,15 @@ impl AgentRegistration {
         {
             return Err(ExecutionError::AuthDenied(
                 "agent re-enrollment approval does not match registration identity",
+            ));
+        }
+        if approval.previous_identity_epoch != self.identity_epoch
+            || approval.previous_enrolled_identity_digest != self.enrolled_identity_digest
+            || approval.expected_revision != self.revision
+            || approval.expected_quarantined != self.quarantined
+        {
+            return Err(ExecutionError::AuthDenied(
+                "agent re-enrollment approval does not match superseded registration state",
             ));
         }
         if now_unix < approval.issued_at_unix || now_unix >= approval.expires_at_unix {
@@ -3681,6 +3789,13 @@ impl AgentRegistrationStore for InMemoryAgentRegistrationStore {
                         "quarantined agent registration cannot be cleared without verified re-enrollment approval",
                     ));
                 }
+                if existing.is_quarantined()
+                    && registration.quarantine_reason() != existing.quarantine_reason()
+                {
+                    return Err(ExecutionError::Conflict(
+                        "quarantined agent registration reason cannot be overwritten",
+                    ));
+                }
                 if registration.identity_epoch() != existing.identity_epoch()
                     || registration.enrolled_identity_digest()
                         != existing.enrolled_identity_digest()
@@ -3744,6 +3859,15 @@ impl AgentRegistrationStore for InMemoryAgentRegistrationStore {
         {
             return Err(ExecutionError::AuthDenied(
                 "agent re-enrollment approval does not match registration update",
+            ));
+        }
+        if approval.previous_identity_epoch() != existing.identity_epoch()
+            || approval.previous_enrolled_identity_digest() != existing.enrolled_identity_digest()
+            || approval.expected_revision() != existing.revision()
+            || approval.expected_quarantined() != existing.is_quarantined()
+        {
+            return Err(ExecutionError::AuthDenied(
+                "agent re-enrollment approval does not match superseded registration state",
             ));
         }
         if registration.identity_epoch() <= existing.identity_epoch() {
@@ -4248,6 +4372,123 @@ mod tests {
             bound_store.put(over_window_max, None, 200, 0, 600),
             Err(ExecutionError::Lease(LeaseError::InvalidLeaseWindow))
         );
+
+        // Quarantined registration update via put() succeeds when quarantine_reason is preserved
+        // and fails closed if quarantine_reason is overwritten.
+        let tenant_q = TenantId::parse("22222222-2222-4222-8222-222222222222")
+            .map_err(|_| ExecutionError::Validation("invalid test tenant"))?;
+        let old_d = try_sha512(b"unit-agent-old-id")
+            .map_err(|_| ExecutionError::Validation("digest failed"))?;
+        let new_d = try_sha512(b"unit-agent-new-id")
+            .map_err(|_| ExecutionError::Validation("digest failed"))?;
+        let mut caps_q = BTreeSet::new();
+        caps_q.insert(String::from("exec.obs"));
+        let caps_d = compute_capabilities_digest(&caps_q)?;
+
+        let mut q_store = InMemoryAgentRegistrationStore::new();
+        let mut reg_q = AgentRegistration::new(
+            tenant_q.clone(),
+            String::from("agent-q1"),
+            String::from("dev-q1"),
+            MIN_AGENT_PROTOCOL_VERSION,
+            caps_q.clone(),
+            old_d,
+            1,
+            0,
+        )?;
+        reg_q.quarantined = true;
+        reg_q.quarantine_reason = Some(String::from("compromised-key"));
+        q_store.put(reg_q.clone(), None)?;
+
+        let mut reg_q_same_reason = reg_q.clone();
+        reg_q_same_reason.revision = 2;
+        reg_q_same_reason.last_observed_counter = 5;
+        q_store.put(reg_q_same_reason.clone(), Some(1))?;
+
+        let mut reg_q_diff_reason = reg_q_same_reason.clone();
+        reg_q_diff_reason.revision = 3;
+        reg_q_diff_reason.quarantine_reason = Some(String::from("other-reason"));
+        assert!(matches!(
+            q_store.put(reg_q_diff_reason, Some(2)),
+            Err(ExecutionError::Conflict(
+                "quarantined agent registration reason cannot be overwritten"
+            ))
+        ));
+
+        // Single-field superseded-state mismatches in put_re_enrolled + expected_quarantined() == false.
+        let base_approval = VerifiedAgentReEnrollmentApproval {
+            tenant_id: tenant_q.clone(),
+            agent_id: String::from("agent-q1"),
+            device_id: String::from("dev-q1"),
+            previous_identity_epoch: 1,
+            previous_enrolled_identity_digest: old_d,
+            expected_revision: 2,
+            expected_quarantined: true,
+            new_identity_epoch: 2,
+            new_enrolled_identity_digest: new_d,
+            protocol_version: MIN_AGENT_PROTOCOL_VERSION,
+            capabilities_digest: caps_d,
+            issued_at_unix: 100,
+            expires_at_unix: 500,
+            policy_decision: munio_crypto::registry::PolicyDecision {
+                profile: munio_crypto::registry::CryptoProfile::HybridDefenseInDepth,
+                suite: munio_crypto::registry::SuiteId::Mns3Ed25519MlDsa65Slh192s,
+                assurance_label: munio_crypto::registry::AssuranceLabel::FullDiversity,
+                crypto_reduced_family_diversity: false,
+            },
+        };
+        let mut rotated = AgentRegistration::new(
+            tenant_q,
+            String::from("agent-q1"),
+            String::from("dev-q1"),
+            MIN_AGENT_PROTOCOL_VERSION,
+            caps_q,
+            new_d,
+            2,
+            0,
+        )?;
+        rotated.revision = 3;
+
+        let mut bad_prev_epoch = base_approval.clone();
+        bad_prev_epoch.previous_identity_epoch = 9;
+        assert!(matches!(
+            q_store.put_re_enrolled(rotated.clone(), 2, &bad_prev_epoch, 200),
+            Err(ExecutionError::AuthDenied(
+                "agent re-enrollment approval does not match superseded registration state"
+            ))
+        ));
+
+        let mut bad_prev_digest = base_approval.clone();
+        bad_prev_digest.previous_enrolled_identity_digest = new_d;
+        assert!(matches!(
+            q_store.put_re_enrolled(rotated.clone(), 2, &bad_prev_digest, 200),
+            Err(ExecutionError::AuthDenied(
+                "agent re-enrollment approval does not match superseded registration state"
+            ))
+        ));
+
+        let mut bad_expected_rev = base_approval.clone();
+        bad_expected_rev.expected_revision = 99;
+        assert!(matches!(
+            q_store.put_re_enrolled(rotated.clone(), 2, &bad_expected_rev, 200),
+            Err(ExecutionError::AuthDenied(
+                "agent re-enrollment approval does not match superseded registration state"
+            ))
+        ));
+
+        let mut bad_expected_q = base_approval.clone();
+        bad_expected_q.expected_quarantined = false;
+        assert!(!bad_expected_q.expected_quarantined());
+        assert!(matches!(
+            q_store.put_re_enrolled(rotated.clone(), 2, &bad_expected_q, 200),
+            Err(ExecutionError::AuthDenied(
+                "agent re-enrollment approval does not match superseded registration state"
+            ))
+        ));
+
+        // Exact matching approval succeeds.
+        assert!(base_approval.expected_quarantined());
+        q_store.put_re_enrolled(rotated, 2, &base_approval, 200)?;
 
         Ok(())
     }
