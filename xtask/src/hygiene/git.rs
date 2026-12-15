@@ -987,10 +987,11 @@ pub(super) fn line_disables_git_diff(line: &str) -> bool {
 /// and validate added lines per file so header-like content (`++ ...`) inside hunks is never
 /// dropped, `.gitattributes` cannot disable diff scanning, and each file receives its own
 /// neutrality work budget.
-pub(super) fn validate_git_patch_added_content_with_limit(
+pub(super) fn validate_git_patch_added_content_with_limits(
     patch: &str,
     policy: &TextHygienePolicy,
-    max_added_bytes: usize,
+    max_file_added_bytes: usize,
+    max_total_added_bytes: usize,
 ) -> Result<(), String> {
     let mut current_path = String::new();
     let mut current_added = String::new();
@@ -1013,10 +1014,17 @@ pub(super) fn validate_git_patch_added_content_with_limit(
                 if is_gitattributes_path(&current_path) && line_disables_git_diff(rest) {
                     return Err("forbidden-gitattributes-diff-override".to_owned());
                 }
+                let next_file = current_added
+                    .len()
+                    .saturating_add(rest.len())
+                    .saturating_add(1);
+                if next_file > max_file_added_bytes {
+                    return Err("oversized-hygiene-input".to_owned());
+                }
                 let next_total = total_added_bytes
                     .saturating_add(rest.len())
                     .saturating_add(1);
-                if next_total > max_added_bytes {
+                if next_total > max_total_added_bytes {
                     return Err("oversized-hygiene-input".to_owned());
                 }
                 total_added_bytes = next_total;
@@ -1053,13 +1061,23 @@ pub(super) fn validate_git_patch_added_content_with_limit(
     flush_file(&mut current_added)
 }
 
+#[cfg(test)]
+pub(super) fn validate_git_patch_added_content_with_limit(
+    patch: &str,
+    policy: &TextHygienePolicy,
+    max_added_bytes: usize,
+) -> Result<(), String> {
+    validate_git_patch_added_content_with_limits(patch, policy, max_added_bytes, max_added_bytes)
+}
+
 pub(super) fn handle_git_patch_output_with_limits(
     status_ok: bool,
     stdout: &[u8],
     stderr: &[u8],
     policy: &TextHygienePolicy,
     max_stdout_bytes: usize,
-    max_added_bytes: usize,
+    max_file_added_bytes: usize,
+    max_total_added_bytes: usize,
 ) -> Result<(), String> {
     if !status_ok {
         return Err(classify_git_command_failure(stderr, "git-log-failed"));
@@ -1069,7 +1087,12 @@ pub(super) fn handle_git_patch_output_with_limits(
     }
     let text =
         std::str::from_utf8(stdout).map_err(|_| "invalid-utf8-repository-file".to_owned())?;
-    validate_git_patch_added_content_with_limit(text, policy, max_added_bytes)
+    validate_git_patch_added_content_with_limits(
+        text,
+        policy,
+        max_file_added_bytes,
+        max_total_added_bytes,
+    )
 }
 
 pub(super) fn handle_git_patch_output(
@@ -1085,6 +1108,7 @@ pub(super) fn handle_git_patch_output(
         policy,
         MAX_HYGIENE_AGGREGATE_BYTES,
         MAX_HYGIENE_FILE_BYTES,
+        MAX_HYGIENE_AGGREGATE_BYTES,
     )
 }
 

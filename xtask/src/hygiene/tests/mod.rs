@@ -36,8 +36,8 @@ use super::git::{
     validate_git_ceiling_entry, validate_git_commit_range_with_policy,
     validate_git_historical_blobs_with_budget,
     validate_git_historical_blobs_with_budget_and_batch_size, validate_git_log_records,
-    validate_git_patch_added_content_with_limit, validate_git_range_syntax,
-    validate_no_git_conflict_markers, verify_git_commit_rev,
+    validate_git_patch_added_content_with_limit, validate_git_patch_added_content_with_limits,
+    validate_git_range_syntax, validate_no_git_conflict_markers, verify_git_commit_rev,
 };
 #[cfg(unix)]
 use super::git::{GitChildGuard, spawn_detached_thread};

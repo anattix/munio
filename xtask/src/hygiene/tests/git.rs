@@ -21,8 +21,9 @@ use super::{
     scan_tree_for_internal_endpoints_with_git, sha256_hex, split_dco_trailer_lines,
     synthetic_policy, validate_git_commit_range_with_policy,
     validate_git_historical_blobs_with_budget_and_batch_size, validate_git_log_records,
-    validate_git_patch_added_content_with_limit, validate_git_range_syntax,
-    validate_no_git_conflict_markers, validate_public_neutrality_with_policy,
+    validate_git_patch_added_content_with_limit, validate_git_patch_added_content_with_limits,
+    validate_git_range_syntax, validate_no_git_conflict_markers,
+    validate_public_neutrality_with_policy,
 };
 #[cfg(unix)]
 use super::{GitChildGuard, spawn_detached_thread};
@@ -1138,11 +1139,66 @@ fn git_patch_size_limits_and_commit_identity_collection_enforce_boundaries() {
         Err("oversized-hygiene-input".to_owned())
     );
     assert_eq!(
-        handle_git_patch_output_with_limits(true, b"@@ -0,0 +1 @@\n+ab\n", b"", &policy, 18, 8),
+        validate_git_patch_added_content_with_limits(
+            "diff --git a/a.txt b/a.txt\n@@ -0,0 +1 @@\n+abcd\n\
+             diff --git a/b.txt b/b.txt\n@@ -0,0 +1 @@\n+efgh\n",
+            &policy,
+            5,
+            10,
+        ),
         Ok(())
     );
     assert_eq!(
-        handle_git_patch_output_with_limits(true, b"@@ -0,0 +1 @@\n+abc\n", b"", &policy, 18, 8),
+        validate_git_patch_added_content_with_limits(
+            "diff --git a/a.txt b/a.txt\n@@ -0,0 +1 @@\n+abcde\n",
+            &policy,
+            5,
+            10,
+        ),
+        Err("oversized-hygiene-input".to_owned())
+    );
+    assert_eq!(
+        validate_git_patch_added_content_with_limits(
+            "diff --git a/a.txt b/a.txt\n@@ -0,0 +1,2 @@\n+ab\n+cd\n",
+            &policy,
+            5,
+            10,
+        ),
+        Err("oversized-hygiene-input".to_owned())
+    );
+    assert_eq!(
+        validate_git_patch_added_content_with_limits(
+            "diff --git a/a.txt b/a.txt\n@@ -0,0 +1 @@\n+abcd\n\
+             diff --git a/b.txt b/b.txt\n@@ -0,0 +1 @@\n+efgh\n\
+             diff --git a/c.txt b/c.txt\n@@ -0,0 +1 @@\n+i\n",
+            &policy,
+            5,
+            10,
+        ),
+        Err("oversized-hygiene-input".to_owned())
+    );
+    assert_eq!(
+        handle_git_patch_output_with_limits(true, b"@@ -0,0 +1 @@\n+ab\n", b"", &policy, 18, 3, 8),
+        Ok(())
+    );
+    assert_eq!(
+        handle_git_patch_output_with_limits(true, b"@@ -0,0 +1 @@\n+abc\n", b"", &policy, 18, 8, 8),
+        Err("oversized-hygiene-input".to_owned())
+    );
+    assert_eq!(
+        handle_git_patch_output_with_limits(true, b"@@ -0,0 +1 @@\n+ab\n", b"", &policy, 32, 2, 8),
+        Err("oversized-hygiene-input".to_owned())
+    );
+    assert_eq!(
+        handle_git_patch_output_with_limits(
+            true,
+            b"diff --git a/a.txt b/a.txt\n@@ -0,0 +1 @@\n+ab\ndiff --git a/b.txt b/b.txt\n@@ -0,0 +1 @@\n+cd\n",
+            b"",
+            &policy,
+            128,
+            3,
+            5
+        ),
         Err("oversized-hygiene-input".to_owned())
     );
 
