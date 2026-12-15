@@ -6831,9 +6831,11 @@ mod tests {
         let synthetic_jws = format!("{jwt_hdr}.{jwt_pay}.{jwt_sig}");
         assert!(reject_secret_in_surface(&format!("{{\"token\":\"{synthetic_jws}\"}}")).is_err());
         assert!(reject_secret_in_surface(&format!("{} {synthetic_jws}", "bearer")).is_err());
-        // Short payload (< 10) or short signature (< 16) must NOT false-positive.
+        // Short payload (< 10) does not false-positive, while short or empty signatures on a valid
+        // JOSE header + payload still carry sensitive claims and MUST be rejected.
         reject_secret_in_surface(&format!("{jwt_hdr}.short.{jwt_sig}"))?;
-        reject_secret_in_surface(&format!("{jwt_hdr}.{jwt_pay}.short"))?;
+        assert!(reject_secret_in_surface(&format!("{jwt_hdr}.{jwt_pay}.short")).is_err());
+        assert!(reject_secret_in_surface(&format!("{jwt_hdr}.{jwt_pay}.")).is_err());
 
         Ok(())
     }

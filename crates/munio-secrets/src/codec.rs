@@ -2342,6 +2342,29 @@ impl<'a> JsonByteScanner<'a> {
     }
 }
 
+/// Return `(is_valid, bytes_inspected)` indicating whether `bytes` is a complete, syntactically
+/// valid, UTF-8, non-empty RFC 8259 JSON object (`{"...": ...}`) with bounded nesting depth.
+pub(crate) fn is_non_empty_json_object_bytes(bytes: &[u8]) -> (bool, usize) {
+    let mut scanner = JsonByteScanner::new(bytes);
+    if scanner.peek() != Some(b'{') {
+        return (false, scanner.pos);
+    }
+    let open_pos = scanner.pos;
+    // Fast O(1) precheck: require at least one string key immediately inside the outer object
+    // (rejects empty `{}` and fails immediately on non-object prefixes such as `{{{{`).
+    scanner.pos = open_pos.saturating_add(1);
+    if scanner.peek() != Some(b'"') {
+        return (false, scanner.pos);
+    }
+    scanner.pos = open_pos;
+    if scanner.skip_value(24).is_err() {
+        return (false, scanner.pos);
+    }
+    scanner.skip_ws();
+    let valid = scanner.pos == bytes.len() && core::str::from_utf8(bytes).is_ok();
+    (valid, scanner.pos)
+}
+
 /// Extract a KV v2 secret (`data.data.value` or `data.data.value_b64`) and validate
 /// `data.metadata.{version, destroyed, deletion_time}` directly from raw JSON response bytes
 /// without building a `JsonValue` tree or unscrubbed `String` copy of the secret.

@@ -471,10 +471,15 @@ impl fmt::Debug for SecretMaterial {
     }
 }
 
+const PEM_BEGIN_KEYWORD: &str = concat!("---", "--begin");
+#[cfg(test)]
 const PEM_BEGIN_LOWER_PREFIX: &str = concat!("---", "--begin ");
 const PEM_DASHES_DELIM: &str = concat!("---", "--");
 const MAX_PEM_LABEL_LEN: usize = 128;
 const MAX_SURFACE_PERCENT_DECODE_PASSES: usize = 8;
+const MIN_JWT_HEADER_LEN: usize = 10;
+const MIN_JWT_PAYLOAD_LEN: usize = 10;
+const MAX_JWT_HEADER_B64_LEN: usize = 16_384;
 const HVS_TOKEN_PREFIX: &str = concat!("hvs", ".");
 const HVB_TOKEN_PREFIX: &str = concat!("hvb", ".");
 const HVR_TOKEN_PREFIX: &str = concat!("hvr", ".");
@@ -486,7 +491,7 @@ enum SurfaceMarkerMode {
     BoundaryTokenPrefix,
 }
 
-/// Known secret-bearing prefixes and markers forbidden on CLI arguments, plans, or evidence.
+/// Known secret-bearing prefixes and headers forbidden on CLI arguments, plans, or evidence.
 const FORBIDDEN_SURFACE_MARKERS: &[(&str, &str, SurfaceMarkerMode)] = &[
     (
         HVS_TOKEN_PREFIX,
@@ -509,26 +514,6 @@ const FORBIDDEN_SURFACE_MARKERS: &[(&str, &str, SurfaceMarkerMode)] = &[
         SurfaceMarkerMode::BoundaryTokenPrefix,
     ),
     (
-        concat!("secret_id", "="),
-        "AppRole SecretID assignment",
-        SurfaceMarkerMode::Substring,
-    ),
-    (
-        concat!("secret-id", "="),
-        "AppRole SecretID assignment",
-        SurfaceMarkerMode::Substring,
-    ),
-    (
-        concat!("secret_id", ":"),
-        "AppRole SecretID mapping",
-        SurfaceMarkerMode::Substring,
-    ),
-    (
-        concat!("secret-id", ":"),
-        "AppRole SecretID mapping",
-        SurfaceMarkerMode::Substring,
-    ),
-    (
         concat!("x-vault-", "token"),
         "Vault/OpenBao token header",
         SurfaceMarkerMode::Substring,
@@ -538,15 +523,30 @@ const FORBIDDEN_SURFACE_MARKERS: &[(&str, &str, SurfaceMarkerMode)] = &[
         "OpenBao token header",
         SurfaceMarkerMode::Substring,
     ),
+];
+
+/// Case-insensitive secret assignment keys recognized with optional closing quote, optional ASCII
+/// whitespace, and a `=` or `:` assignment separator.
+const FORBIDDEN_ASSIGNMENT_KEYS: &[(&str, &str, &str)] = &[
     (
-        concat!("bao_token", "="),
-        "OpenBao token environment assignment",
-        SurfaceMarkerMode::Substring,
+        concat!("secret", "_id"),
+        "AppRole SecretID assignment",
+        "AppRole SecretID mapping",
     ),
     (
-        concat!("vault_token", "="),
+        concat!("secret", "-id"),
+        "AppRole SecretID assignment",
+        "AppRole SecretID mapping",
+    ),
+    (
+        concat!("bao", "_token"),
+        "OpenBao token environment assignment",
+        "OpenBao token environment assignment",
+    ),
+    (
+        concat!("vault", "_token"),
         "Vault token environment assignment",
-        SurfaceMarkerMode::Substring,
+        "Vault token environment assignment",
     ),
 ];
 
@@ -556,14 +556,15 @@ const FORBIDDEN_SURFACE_MARKERS: &[(&str, &str, SurfaceMarkerMode)] = &[
 /// # Defense-in-Depth Scope
 ///
 /// This function is a deterministic denylist covering structured secret formats (case-insensitive
-/// PEM/OpenSSH/PGP private key headers, OpenBao/Vault tokens, compact 3-segment JWTs, and common
-/// token/SecretID assignment headers), inspecting both raw text and iteratively percent-decoded
-/// views (up to a bounded fixed point, failing closed on excessively nested percent-encoding) so
-/// URL/query-encoded or punctuation-wrapped credentials cannot slip past delimiter checks. It is
-/// a secondary guardrail and does **not** attempt statistical entropy classification of arbitrary
-/// unstructured passwords; callers must still keep secret values strictly inside
-/// [`SecretMaterial`] and emit only metadata-only [`SecretRef`] identifiers on logs, CLI surfaces,
-/// plans, and evidence records.
+/// PEM/OpenSSH/PGP private key headers, OpenBao/Vault tokens, compact 3-segment JWTs including
+/// whitespace-formatted headers and short/empty signatures, and common token/SecretID assignment
+/// headers including quoted and spaced forms), inspecting raw, form-decoded (`+` -> space), and
+/// iteratively percent-decoded views (up to a bounded fixed point, failing closed on excessively
+/// nested percent-encoding) so URL/query-encoded or punctuation-wrapped credentials cannot slip
+/// past delimiter checks. It is a secondary guardrail and does **not** attempt statistical entropy
+/// classification of arbitrary unstructured passwords; callers must still keep secret values
+/// strictly inside [`SecretMaterial`] and emit only metadata-only [`SecretRef`] identifiers on
+/// logs, CLI surfaces, plans, and evidence records.
 ///
 /// # Errors
 ///
@@ -576,12 +577,12 @@ pub fn reject_secret_in_surface(text: &str) -> Result<(), SecretsError> {
             "surface text exceeds maximum inspection length",
         ));
     }
-    scan_surface_text(text)?;
+    scan_surface_with_form_view(text)?;
     let mut current = percent_decode_ascii_once(text);
     let mut passes = 0usize;
     while let Some(decoded) = current {
         passes += 1;
-        scan_surface_text(&decoded)?;
+        scan_surface_with_form_view(&decoded)?;
         let next = percent_decode_ascii_once(&decoded);
         if next.is_some() && passes >= MAX_SURFACE_PERCENT_DECODE_PASSES {
             return Err(SecretsError::SecretExposureDetected(
@@ -589,6 +590,15 @@ pub fn reject_secret_in_surface(text: &str) -> Result<(), SecretsError> {
             ));
         }
         current = next;
+    }
+    Ok(())
+}
+
+fn scan_surface_with_form_view(text: &str) -> Result<(), SecretsError> {
+    scan_surface_text(text)?;
+    if text.as_bytes().contains(&b'+') {
+        let form_decoded = text.replace('+', " ");
+        scan_surface_text(&form_decoded)?;
     }
     Ok(())
 }
@@ -610,6 +620,12 @@ fn scan_surface_text(text: &str) -> Result<(), SecretsError> {
             return Err(SecretsError::SecretExposureDetected(label));
         }
     }
+    for &(key, eq_label, colon_label) in FORBIDDEN_ASSIGNMENT_KEYS {
+        if let Some(sep) = has_secret_assignment(&lower, key) {
+            let label = if sep == b':' { colon_label } else { eq_label };
+            return Err(SecretsError::SecretExposureDetected(label));
+        }
+    }
     if has_compact_jwt(text) {
         return Err(SecretsError::SecretExposureDetected(
             "compact JWT bearer token",
@@ -618,24 +634,70 @@ fn scan_surface_text(text: &str) -> Result<(), SecretsError> {
     Ok(())
 }
 
+/// Match a case-insensitive secret assignment key followed by one optional closing quote (`"` or
+/// `'`, optionally backslash-escaped as `\"` or `\'`), optional ASCII whitespace, and an
+/// assignment separator (`=` or `:`).
+///
+/// Because `key` contains no quotes, backslashes, or ASCII whitespace, each `match_indices(key)`
+/// occurrence inspects a strictly disjoint suffix slice, guaranteeing `O(lower.len())` work.
+fn has_secret_assignment(lower: &str, key: &str) -> Option<u8> {
+    let mut inspections = 0usize;
+    has_secret_assignment_counted(lower, key, &mut inspections)
+}
+
+fn has_secret_assignment_counted(lower: &str, key: &str, inspections: &mut usize) -> Option<u8> {
+    let bytes = lower.as_bytes();
+    let klen = key.len();
+    for (abs, _) in lower.match_indices(key) {
+        let mut pos = abs + klen;
+        if let Some(&b) = bytes.get(pos) {
+            *inspections = inspections.saturating_add(1);
+            if b == b'\\' {
+                if matches!(bytes.get(pos + 1), Some(b'"' | b'\'')) {
+                    *inspections = inspections.saturating_add(1);
+                    pos += 2;
+                } else {
+                    continue;
+                }
+            } else if matches!(b, b'"' | b'\'') {
+                pos += 1;
+            }
+        }
+        let rest = &bytes[pos..];
+        let ws = rest.iter().take_while(|b| b.is_ascii_whitespace()).count();
+        *inspections = inspections.saturating_add(ws);
+        if let Some(&sep) = rest.get(ws)
+            && matches!(sep, b'=' | b':')
+        {
+            return Some(sep);
+        }
+    }
+    None
+}
+
 /// Detect any case-insensitive PEM/OpenSSH/PGP private-key header of the form
-/// `-----BEGIN <...PRIVATE KEY...>-----` on a single line regardless of algorithm name or casing,
-/// without falsely rejecting `CERTIFICATE` or `PUBLIC KEY` blocks.
+/// `-----BEGIN<sep><...PRIVATE KEY...>-----` on a single line regardless of algorithm name,
+/// casing, or opening/label separator (` `, `\t`, `+`, `-`, `_`), without falsely rejecting
+/// `CERTIFICATE` or `PUBLIC KEY` blocks.
 ///
 /// Inspects only a bounded window (`MAX_PEM_LABEL_LEN + PEM_DASHES_DELIM.len()`) after each
-/// `-----begin ` occurrence so worst-case work remains strictly linear in `lower.len()`.
+/// `-----begin<sep>` occurrence so worst-case work remains strictly linear in `lower.len()`.
 fn has_pem_private_key_marker(lower: &str) -> bool {
     let mut inspections = 0usize;
     has_pem_private_key_marker_counted(lower, &mut inspections)
 }
 
 fn has_pem_private_key_marker_counted(lower: &str, inspections: &mut usize) -> bool {
-    let prefix_len = PEM_BEGIN_LOWER_PREFIX.len();
+    let keyword_len = PEM_BEGIN_KEYWORD.len();
     let max_window = MAX_PEM_LABEL_LEN.saturating_add(PEM_DASHES_DELIM.len());
     let delim = PEM_DASHES_DELIM.as_bytes();
     let bytes = lower.as_bytes();
-    for (abs, _) in lower.match_indices(PEM_BEGIN_LOWER_PREFIX) {
-        let start = abs + prefix_len;
+    for (abs, _) in lower.match_indices(PEM_BEGIN_KEYWORD) {
+        let sep_idx = abs + keyword_len;
+        if !matches!(bytes.get(sep_idx), Some(b' ' | b'\t' | b'+')) {
+            continue;
+        }
+        let start = sep_idx + 1;
         let bound = bytes.len().min(start.saturating_add(max_window));
         let window = &bytes[start..bound];
         let line_len = window
@@ -659,7 +721,7 @@ fn has_pem_private_key_marker_counted(lower: &str, inspections: &mut usize) -> b
             continue;
         };
         let mut prev_private = false;
-        for word in label.split(|c: char| c.is_ascii_whitespace() || c == '-' || c == '_') {
+        for word in label.split(|c: char| c.is_ascii_whitespace() || matches!(c, '-' | '_' | '+')) {
             if word.is_empty() {
                 continue;
             }
@@ -720,25 +782,23 @@ fn percent_decode_ascii_once(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Detect compact three-segment JWS/JWT strings (`eyJ<header>.<payload>.<signature>`) anywhere in
-/// `text`, including when immediately preceded by an adjacent word/identifier prefix or wrapped in
-/// arbitrary delimiters (`jwt_eyJ...`, `prefixeyJ...`, `<eyJ...>`, `(eyJ...).`, `?t=eyJ...&x=1`).
+/// Detect compact three-segment JWS/JWT strings (`<header>.<payload>.<signature>`) anywhere in
+/// `text`, including headers formatted with arbitrary JSON whitespace, empty or short signature
+/// segments (`<header>.<payload>.` or `<header>.<payload>.x`), and tokens immediately preceded by
+/// an adjacent word/identifier prefix or wrapped in arbitrary delimiters (`jwt_<hdr>...`,
+/// `bearer<hdr>...`, `(<hdr>...).`, `?t=<hdr>...&x=1`).
 ///
-/// Runs in strict single-pass `O(text.len())` worst-case time by computing maximal Base64URL runs
-/// once and checking each disjoint candidate header run at most once for `eyJ`.
+/// Runs in bounded linear `O(text.len())` worst-case time by computing maximal Base64url runs
+/// once and validating at most the four Base64url phase alignments of each disjoint candidate
+/// header window via bounded Base64url decoding and RFC 8259 non-empty JSON object recognition.
 fn has_compact_jwt(text: &str) -> bool {
     let mut inspections = 0usize;
     has_compact_jwt_counted(text, &mut inspections)
 }
 
 fn has_compact_jwt_counted(text: &str, inspections: &mut usize) -> bool {
-    const MIN_HEADER_LEN: usize = 10;
-    const MIN_PAYLOAD_LEN: usize = 10;
-    const MIN_SIG_LEN: usize = 16;
-
     let bytes = text.as_bytes();
-    let mut run0: Option<(usize, usize)> = None;
-    let mut run1: Option<(usize, usize)> = None;
+    let mut prev_run: Option<(usize, usize)> = None;
     let mut cur_start: Option<usize> = None;
 
     for idx in 0..=bytes.len() {
@@ -759,33 +819,91 @@ fn has_compact_jwt_counted(text: &str, inspections: &mut usize) -> bool {
         };
         let end = idx;
 
-        if let Some((s1, e1)) = run1
-            && e1 + 1 == start
-            && bytes[e1] == b'.'
+        if let Some((s0, e0)) = prev_run
+            && e0 + 1 == start
+            && bytes[e0] == b'.'
+            && bytes.get(end) == Some(&b'.')
+            && (end - start) >= MIN_JWT_PAYLOAD_LEN
+            && has_jose_header_suffix(&bytes[s0..e0], inspections)
         {
-            if let Some((s0, e0)) = run0
-                && e0 + 1 == s1
-                && bytes[e0] == b'.'
-                && (end - start) >= MIN_SIG_LEN
-                && (e1 - s1) >= MIN_PAYLOAD_LEN
-                && (e0 - s0) >= MIN_HEADER_LEN
-            {
-                // A header starting at `k` inside `[s0, e0)` has length `e0 - k >= 10` iff
-                // `k <= e0 - 10`; checking 3-byte windows across `s0 .. e0 - 7` visits every
-                // disjoint `run0` at most once.
-                let search_end = e0 - (MIN_HEADER_LEN - 3);
-                if bytes[s0..search_end].windows(3).any(|w| {
-                    *inspections = inspections.saturating_add(1);
-                    w == b"eyJ"
-                }) {
-                    return true;
-                }
+            return true;
+        }
+        prev_run = Some((start, end));
+    }
+    false
+}
+
+/// Check whether any bounded Base64url suffix of `run0` decodes to a complete, non-empty UTF-8
+/// JSON object (the JOSE protected header format accepted by [`crate::codec`]).
+///
+/// Testing the four Base64url start alignments `0..4` covers both standalone headers and headers
+/// embedded immediately after an arbitrary Base64url identifier prefix (`bearer<hdr>`, `jwt_<hdr>`)
+/// while decoding each alignment at most once after an `O(1)` tail-byte precheck.
+fn has_jose_header_suffix(run0: &[u8], inspections: &mut usize) -> bool {
+    let window_start = run0.len().saturating_sub(MAX_JWT_HEADER_B64_LEN);
+    let slice = &run0[window_start..];
+    for offset in 0..4 {
+        let Some(sub) = slice.get(offset..) else {
+            break;
+        };
+        if sub.len() < MIN_JWT_HEADER_LEN {
+            continue;
+        }
+        let rem = sub.len() % 4;
+        let tail_len = if rem == 0 { 4 } else { rem };
+        *inspections = inspections.saturating_add(tail_len);
+        let Ok(tail_decoded) = crate::codec::decode_base64url_nopad(&sub[sub.len() - tail_len..])
+        else {
+            continue;
+        };
+        let tail_ok = tail_decoded
+            .as_slice()
+            .last()
+            .is_some_and(|&b| matches!(b, b'}' | b' ' | b'\t' | b'\r' | b'\n'));
+        if !tail_ok {
+            continue;
+        }
+        *inspections = inspections.saturating_add(sub.len());
+        let Ok(decoded) = crate::codec::decode_base64url_nopad(sub) else {
+            continue;
+        };
+        if has_aligned_json_object_suffix(decoded.as_slice(), inspections) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_aligned_json_object_suffix(decoded: &[u8], inspections: &mut usize) -> bool {
+    let trailing_ws = decoded
+        .iter()
+        .rev()
+        .take_while(|&&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .count();
+    *inspections = inspections.saturating_add(trailing_ws);
+    let trimmed = &decoded[..decoded.len() - trailing_ws];
+    if trimmed.last() != Some(&b'}') {
+        return false;
+    }
+
+    let mut next_block_min = 0usize;
+    for block_pos in (0..trimmed.len()).step_by(3) {
+        if block_pos < next_block_min {
+            continue;
+        }
+        let leading_ws = trimmed[block_pos..]
+            .iter()
+            .take_while(|&&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            .count();
+        *inspections = inspections.saturating_add(leading_ws);
+        let scan = block_pos + leading_ws;
+        next_block_min = scan;
+        if trimmed.get(scan) == Some(&b'{') {
+            let (valid, used) = crate::codec::is_non_empty_json_object_bytes(&trimmed[scan..]);
+            *inspections = inspections.saturating_add(used);
+            if valid {
+                return true;
             }
-            run0 = run1;
-            run1 = Some((start, end));
-        } else {
-            run0 = None;
-            run1 = Some((start, end));
         }
     }
     false
@@ -1016,35 +1134,181 @@ mod tests {
             );
         }
 
-        // Exact minimum segment length bounds (10, 10, 16) are caught as compact JWTs.
-        assert_eq!(
-            reject_secret_in_surface("eyJ1234567.eyJ1234567.0123456789abcdef"),
-            Err(SecretsError::SecretExposureDetected(
-                "compact JWT bearer token"
-            ))
-        );
-
-        // Short/malformed JWT-like shapes below exact segment length bounds remain allowed.
-        for non_jwt in [
-            "eyJ123456.eyJ1234567.0123456789abcdef",
-            "eyJ1234567.eyJ123456.0123456789abcdef",
-            "eyJ1234567.eyJ1234567.0123456789abcde",
-            "eyJ1234567-not-a-dot.eyJ1234567",
-            // `eyJ` appearing too close to the end of run0 (< 10 header chars remaining) must not match.
-            "0123456789eyJ123456.eyJ1234567.0123456789abcdef",
-            // Double dots break contiguous three-segment structure.
-            "eyJ1234567..eyJ1234567.0123456789abcdef",
-        ] {
-            assert_eq!(reject_secret_in_surface(non_jwt), Ok(()));
+        // Exact minimum header/payload length bounds (10 chars `{"a":1}` = `eyJhIjoxfQ`, 10-char
+        // payload) are caught with full, short, or empty signature segments.
+        let min_hdr = crate::codec::encode_base64url_nopad(br#"{"a":1}"#);
+        assert_eq!(min_hdr.len(), MIN_JWT_HEADER_LEN);
+        for sig in ["0123456789abcdef", "short", "x", ""] {
+            assert_eq!(
+                reject_secret_in_surface(&format!("{min_hdr}.0123456789.{sig}")),
+                Err(SecretsError::SecretExposureDetected(
+                    "compact JWT bearer token"
+                ))
+            );
         }
 
-        // Exact boundary where `eyJ` starts at `e0 - 10` inside a prefixed run0 MUST match.
+        // Whitespace-formatted JOSE headers (spaces, tabs, newlines before `{` or between tokens),
+        // both standalone and embedded behind Base64url prefixes, are caught with full, short, and
+        // empty signatures.
+        let ws_headers = [
+            crate::codec::encode_base64url_nopad(br#"{ "alg": "EdDSA" }"#),
+            crate::codec::encode_base64url_nopad(b"  { \"alg\": \"EdDSA\" }  "),
+            crate::codec::encode_base64url_nopad(
+                b"{\n\t\"alg\": \"EdDSA\",\n\t\"typ\": \"JWT\"\n}",
+            ),
+            crate::codec::encode_base64url_nopad(b"\r\n\t{ \"alg\" : \"none\" }\r\n"),
+        ];
+        for hdr in &ws_headers {
+            for sample in [
+                format!("{hdr}.eyJzdWIiOiJ0ZXN0In0.0123456789abcdef"),
+                format!("{hdr}.eyJzdWIiOiJ0ZXN0In0.a"),
+                format!("{hdr}.eyJzdWIiOiJ0ZXN0In0."),
+                format!("bearer{hdr}.eyJzdWIiOiJ0ZXN0In0."),
+                format!("jwt_{hdr}.eyJzdWIiOiJ0ZXN0In0.short"),
+                format!("auth-{hdr}.eyJzdWIiOiJ0ZXN0In0.0123456789abcdef"),
+                format!("x{hdr}.eyJzdWIiOiJ0ZXN0In0."),
+                format!("xy{hdr}.eyJzdWIiOiJ0ZXN0In0."),
+                format!("xyz{hdr}.eyJzdWIiOiJ0ZXN0In0."),
+            ] {
+                assert_eq!(
+                    reject_secret_in_surface(&sample),
+                    Err(SecretsError::SecretExposureDetected(
+                        "compact JWT bearer token"
+                    )),
+                    "expected whitespace-header JWT to be rejected: {sample}"
+                );
+            }
+        }
+
+        // Short/malformed/non-JSON/two-segment shapes remain allowed as benign controls.
+        let empty_obj_hdr = crate::codec::encode_base64url_nopad(b"   {}   ");
+        let array_hdr = crate::codec::encode_base64url_nopad(br#"["alg","EdDSA"]"#);
+        let invalid_json_hdr = crate::codec::encode_base64url_nopad(b"{not_json_at_all}");
+        let deep_nested_hdr = crate::codec::encode_base64url_nopad(
+            b"{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"f\":{\"g\":{\"h\":{\"i\":1}}}}}}}}}",
+        );
+        for non_jwt in [
+            format!("{min_hdr}.eyJzdWIiOiJ0ZXN0In0"),
+            format!("{min_hdr}.012345678.0123456789abcdef"),
+            format!("{empty_obj_hdr}.eyJzdWIiOiJ0ZXN0In0.0123456789abcdef"),
+            format!("{array_hdr}.eyJzdWIiOiJ0ZXN0In0.0123456789abcdef"),
+            format!("{invalid_json_hdr}.eyJzdWIiOiJ0ZXN0In0.0123456789abcdef"),
+            format!("{deep_nested_hdr}.eyJzdWIiOiJ0ZXN0In0.0123456789abcdef"),
+            String::from("eyJ123456.eyJ1234567.0123456789abcdef"),
+            String::from("eyJ1234567.eyJ1234567.0123456789abcdef"),
+            String::from("eyJ1234567-not-a-dot.eyJ1234567"),
+            String::from("0123456789eyJ123456.eyJ1234567.0123456789abcdef"),
+            format!("{min_hdr}..eyJzdWIiOiJ0ZXN0In0.0123456789abcdef"),
+        ] {
+            assert_eq!(
+                reject_secret_in_surface(&non_jwt),
+                Ok(()),
+                "expected benign non-JWT control to pass: {non_jwt}"
+            );
+        }
+
+        // Exact boundary where a 10-char JOSE header starts inside a prefixed run0 MUST match.
         assert_eq!(
-            reject_secret_in_surface("prefix_eyJ1234567.eyJ1234567.0123456789abcdef"),
+            reject_secret_in_surface(&format!("prefix_{min_hdr}.0123456789.")),
             Err(SecretsError::SecretExposureDetected(
                 "compact JWT bearer token"
             ))
         );
+
+        // Direct JSON object recognizer checks (non-object, empty object, trailing garbage).
+        assert!(!crate::codec::is_non_empty_json_object_bytes(b"[]").0);
+        assert!(!crate::codec::is_non_empty_json_object_bytes(b"{}").0);
+        assert!(!crate::codec::is_non_empty_json_object_bytes(br#"{"a":1} trailing"#).0);
+        assert!(crate::codec::is_non_empty_json_object_bytes(br#" { "a" : 1 } "#).0);
+    }
+
+    #[test]
+    fn reject_secret_in_surface_catches_quoted_spaced_assignments_and_form_or_tab_pem_markers() {
+        // Quoted, single-quoted, spaced, case-insensitive, and JSON-escaped secret assignments.
+        let secret_id_key = concat!("secret", "_id");
+        let secret_dash_key = concat!("secret", "-id");
+        let bao_key = concat!("bao", "_token");
+        let vault_key = concat!("vault", "_token");
+        for sample in [
+            format!("{{\"{secret_id_key}\": \"unprefixed-opaque-value\"}}"),
+            format!("{{\"{secret_id_key}\" : \"unprefixed-opaque-value\"}}"),
+            format!("'{secret_id_key}' : 'unprefixed-opaque-value'"),
+            format!("'{secret_id_key}'\t=\t'unprefixed-opaque-value'"),
+            format!("{secret_id_key}   =   unprefixed-opaque-value"),
+            format!("{secret_id_key}\n:\nunprefixed-opaque-value"),
+            format!("\\\"{secret_id_key}\\\": \\\"escaped-json-value\\\""),
+            format!("\\'{secret_id_key}\\' = \\'escaped-single-value\\'"),
+            concat!("SECRET", "_ID = upper-case-value").to_owned(),
+            format!("\"{secret_dash_key}\" : \"dash-value\""),
+            format!("'{secret_dash_key}' = 'dash-value'"),
+            format!("{secret_id_key}+=+form-spaced-value"),
+            format!("{secret_id_key}%2B%3Dpercent-form-value"),
+            format!("\"{bao_key}\": \"opaque-bao-value\""),
+            format!("'{bao_key}' = 'opaque-bao-value'"),
+            format!("{bao_key}   :   opaque-bao-value"),
+            format!("\"{vault_key}\": \"opaque-vault-value\""),
+            format!("'{vault_key}' = 'opaque-vault-value'"),
+            format!("{vault_key}   =   opaque-vault-value"),
+        ] {
+            assert!(
+                matches!(
+                    reject_secret_in_surface(&sample),
+                    Err(SecretsError::SecretExposureDetected(_))
+                ),
+                "expected assignment to be rejected: {sample}"
+            );
+        }
+
+        // Benign assignment controls without an assignment separator or with malformed double
+        // quotes / non-quote escapes remain allowed.
+        for benign in [
+            format!("never emit {secret_id_key} in plan evidence"),
+            format!("\"{secret_id_key}\" is redacted by policy"),
+            format!("'{secret_id_key}' must stay inside SecretMaterial"),
+            format!("{secret_id_key}\"\"=not-a-single-quote"),
+            format!("{secret_id_key}\\x=not-a-quote-escape"),
+            format!("{secret_id_key}+description+only"),
+            format!("{bao_key} and {vault_key} are unset"),
+            String::from("1+2=3"),
+        ] {
+            assert_eq!(
+                reject_secret_in_surface(&benign),
+                Ok(()),
+                "expected benign control to pass: {benign}"
+            );
+        }
+
+        // Form-encoded (`+`, `%2B`) and tab-separated PEM private-key markers are caught, while
+        // public keys/certificates and non-separator prefixes remain allowed.
+        for pem_bad in [
+            concat!("---", "--BEGIN+PRIVATE+KEY---", "--"),
+            concat!("---", "--BEGIN+RSA+PRIVATE+KEY---", "--"),
+            concat!("---", "--BEGIN+ML-DSA-65+PRIVATE+KEY---", "--"),
+            concat!("---", "--BEGIN%2BPRIVATE%2BKEY---", "--"),
+            concat!("---", "--BEGIN\tPRIVATE\tKEY---", "--"),
+            concat!("---", "--BEGIN\tEC\tPRIVATE\tKEY---", "--"),
+        ] {
+            assert_eq!(
+                reject_secret_in_surface(pem_bad),
+                Err(SecretsError::SecretExposureDetected(
+                    "PEM private key block"
+                )),
+                "expected PEM marker to be rejected: {pem_bad}"
+            );
+        }
+        for pem_ok in [
+            concat!("---", "--BEGIN+PUBLIC+KEY---", "--"),
+            concat!("---", "--BEGIN+CERTIFICATE---", "--"),
+            concat!("---", "--BEGIN\tPUBLIC\tKEY---", "--"),
+            concat!("---", "--BEGIN\tCERTIFICATE---", "--"),
+            concat!("---", "--BEGINXPRIVATE KEY---", "--"),
+        ] {
+            assert_eq!(
+                reject_secret_in_surface(pem_ok),
+                Ok(()),
+                "expected benign PEM control to pass: {pem_ok}"
+            );
+        }
     }
 
     #[test]
@@ -1071,13 +1335,63 @@ mod tests {
         assert!(jwt_work_large <= jwt_large.len().saturating_mul(2));
         assert!(jwt_work_large <= jwt_work_small.saturating_mul(12));
 
-        // Adversarial repeated `eyJ` run with 16-byte signature suffix still matches in linear time.
-        let jwt_hit = format!("{}.0123456789.0123456789abcdef", "eyJ".repeat(2_000));
+        // Adversarial whitespace-padded invalid JSON header ending in `}` scales strictly linearly
+        // (zero quadratic whitespace re-scanning across 3-byte blocks).
+        let ws_pad_small = format!(
+            "{}.0123456789.",
+            crate::codec::encode_base64url_nopad(
+                format!("{}{{invalid}}", "   ".repeat(100)).as_bytes()
+            )
+        );
+        let ws_pad_large = format!(
+            "{}.0123456789.",
+            crate::codec::encode_base64url_nopad(
+                format!("{}{{invalid}}", "   ".repeat(1_000)).as_bytes()
+            )
+        );
+        let mut ws_work_small = 0usize;
+        let mut ws_work_large = 0usize;
+        assert!(!has_compact_jwt_counted(&ws_pad_small, &mut ws_work_small));
+        assert!(!has_compact_jwt_counted(&ws_pad_large, &mut ws_work_large));
+        assert!(ws_work_large <= ws_work_small.saturating_mul(12));
+        assert!(ws_work_large <= ws_pad_large.len().saturating_mul(8));
+
+        // Adversarial repeated `eyJ` prefix ending with a real JOSE header still matches linearly.
+        let real_hdr = crate::codec::encode_base64url_nopad(br#"{ "alg": "EdDSA" }"#);
+        let jwt_hit = format!(
+            "{}{real_hdr}.0123456789.0123456789abcdef",
+            "eyJ".repeat(2_000)
+        );
         let mut jwt_hit_work = 0usize;
         assert!(has_compact_jwt_counted(&jwt_hit, &mut jwt_hit_work));
-        assert!(jwt_hit_work <= jwt_hit.len().saturating_mul(2));
+        assert!(jwt_hit_work <= jwt_hit.len().saturating_mul(8));
 
-        // Short headers (< 10 bytes, including < 7 bytes) at non-zero offsets are rejected cleanly.
+        // Repeated non-matching secret assignment keys with trailing whitespace scale linearly.
+        let assign_small = format!("{} x ", concat!("secret", "_id   ").repeat(200));
+        let assign_large = format!("{} x ", concat!("secret", "_id   ").repeat(2_000));
+        let mut assign_work_small = 0usize;
+        let mut assign_work_large = 0usize;
+        assert_eq!(
+            has_secret_assignment_counted(
+                &assign_small,
+                concat!("secret", "_id"),
+                &mut assign_work_small
+            ),
+            None
+        );
+        assert_eq!(
+            has_secret_assignment_counted(
+                &assign_large,
+                concat!("secret", "_id"),
+                &mut assign_work_large
+            ),
+            None
+        );
+        assert!(assign_work_large <= assign_work_small.saturating_mul(12));
+        assert!(assign_work_large <= assign_large.len().saturating_mul(2));
+
+        // Short headers (< 10 bytes, including < 7 bytes) at non-zero offsets are rejected cleanly,
+        // while exact minimum-length (10-char) and whitespace-padded prefixed headers are detected.
         let mut short_hdr_work = 0usize;
         assert!(!has_compact_jwt_counted(
             "prefix eyJ123456.0123456789.0123456789abcdef",
@@ -1085,6 +1399,17 @@ mod tests {
         ));
         assert!(!has_compact_jwt_counted(
             "prefix eyJ123.0123456789.0123456789abcdef",
+            &mut short_hdr_work
+        ));
+        let exact_min_hdr = crate::codec::encode_base64url_nopad(br#"{"a":1}"#);
+        assert_eq!(exact_min_hdr.len(), MIN_JWT_HEADER_LEN);
+        assert!(has_compact_jwt_counted(
+            &format!("{exact_min_hdr}.0123456789."),
+            &mut short_hdr_work
+        ));
+        let padded_hdr = crate::codec::encode_base64url_nopad(br#"  {"alg":"EdDSA"}  "#);
+        assert!(has_compact_jwt_counted(
+            &format!("abcd{padded_hdr}.0123456789.sig"),
             &mut short_hdr_work
         ));
 

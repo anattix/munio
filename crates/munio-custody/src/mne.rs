@@ -1299,6 +1299,8 @@ pub fn open_envelope(
     check_component_order(expected_algs, &provider_algs)
         .map_err(|_| CustodyEnvelopeError::Integrity)?;
 
+    let total_plaintext = envelope.validate_chunk_structure()?;
+
     // Execute every component decapsulation before collapsing any failure into Integrity.
     let mut decapped = Vec::with_capacity(expected_algs.len());
     let mut decap_ok = true;
@@ -1365,11 +1367,6 @@ pub fn open_envelope(
         &transcript_digest,
         &envelope.sender_confirmation_mac,
     )?;
-
-    if envelope.chunks.is_empty() {
-        return Err(CustodyEnvelopeError::Integrity);
-    }
-    let total_plaintext = envelope.validate_chunk_structure()?;
 
     let mut tracker = StreamCompletionTracker::new(keys.nonce_prefix);
     let mut plaintext = SecretVec::with_exact_capacity(total_plaintext);
@@ -2802,7 +2799,8 @@ mod tests {
         }
 
         // open_envelope pre-validates chunk bounds (empty chunks, > MAX_CHUNKS, oversized
-        // declared plaintext_len, ciphertext/plaintext_len mismatch) before decryption.
+        // declared plaintext_len, ciphertext/plaintext_len mismatch, wrong index/kind) BEFORE
+        // invoking any KEM provider.
         let mut empty_chunks_env = sealed_cnsa.clone();
         empty_chunks_env.chunks.clear();
         assert_eq!(
@@ -2819,6 +2817,7 @@ mod tests {
             .err(),
             Some(CustodyEnvelopeError::Integrity)
         );
+        assert_eq!(perm_kem.calls(), 0);
 
         let mut too_many_chunks_env = sealed_cnsa.clone();
         let template_chunk = sealed_cnsa.chunks[0].clone();
@@ -2838,6 +2837,7 @@ mod tests {
             .err(),
             Some(CustodyEnvelopeError::Integrity)
         );
+        assert_eq!(perm_kem.calls(), 0);
 
         let mut oversized_chunk_env = sealed_cnsa.clone();
         oversized_chunk_env.chunks[0].plaintext_len =
@@ -2856,6 +2856,7 @@ mod tests {
             .err(),
             Some(CustodyEnvelopeError::Integrity)
         );
+        assert_eq!(perm_kem.calls(), 0);
 
         let mut mismatched_len_env = sealed_cnsa.clone();
         mismatched_len_env.chunks[0].plaintext_len += 1;
@@ -2873,6 +2874,25 @@ mod tests {
             .err(),
             Some(CustodyEnvelopeError::Integrity)
         );
+        assert_eq!(perm_kem.calls(), 0);
+
+        let mut bad_kind_env = sealed_cnsa.clone();
+        bad_kind_env.chunks[0].kind = ChunkKind::Intermediate;
+        assert_eq!(
+            open_envelope(
+                &bad_kind_env,
+                EnvelopeSuite::Cnsa2MlKem1024Aes256Gcm,
+                "sender-1",
+                "receiver-1",
+                &pk_cnsa,
+                &sk_cnsa,
+                &perm_refs,
+                &aead,
+            )
+            .err(),
+            Some(CustodyEnvelopeError::Integrity)
+        );
+        assert_eq!(perm_kem.calls(), 0);
 
         // Multi-chunk failure on a later chunk scrubs the fixed-capacity SecretVec cleanly.
         let sealed_two_chunks = seal_envelope(
