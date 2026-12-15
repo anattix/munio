@@ -6,13 +6,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use munio_contracts::digest::{
     DOMAIN_EVIDENCE_OUTER_SIGNING_V1, DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256_TAG,
-    DOMAIN_POLICY_OSCAL_UUID_SHA256_TAG, Sha256Digest,
+    DOMAIN_POLICY_DISTRIBUTION_RIGHTS_SHA256_TAG, DOMAIN_POLICY_OSCAL_UUID_SHA256_TAG,
+    Sha256Digest,
 };
 use munio_contracts::ids::{PrincipalId, TenantId, is_canonical_identifier};
 use munio_contracts::mcj1::JsonValue;
 use munio_crypto::digest::{try_sha256, try_sha256_domain};
 use munio_evidence::EVIDENCE_SCHEMA_VERSION;
-use munio_evidence::verifier::EvidenceProfile;
+use munio_evidence::base64::encode_standard;
+use munio_evidence::verifier::{EvidenceProfile, MAX_SIGNATURE_VALUE_BYTES};
 
 use crate::error::PolicyError;
 
@@ -215,6 +217,88 @@ pub struct DistributionRightsRecord {
     pub expires_at_epoch_seconds: Option<u64>,
     /// Whether verbatim third-party prose is legally redistributable under this record.
     pub third_party_prose_redistributable: bool,
+    /// Detached cryptographic signature computed over [`Self::canonical_payload_digest`].
+    pub signature_bytes: Vec<u8>,
+}
+
+impl DistributionRightsRecord {
+    /// Compute the deterministic domain-separated SHA-256 digest of the signable fields of this
+    /// rights record under [`DOMAIN_POLICY_DISTRIBUTION_RIGHTS_SHA256_TAG`].
+    ///
+    /// Covers `record_id`, `pack_id`, `license_basis`, `reviewed_by`, `expires_at_epoch_seconds`,
+    /// and `third_party_prose_redistributable` in canonical MCJ-1 form (excluding
+    /// `signature_bytes`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::Mcj1`] or [`PolicyError::Digest`] if canonicalization or digest
+    /// computation fails.
+    pub fn canonical_payload_digest(&self) -> Result<Sha256Digest, PolicyError> {
+        let mut root = BTreeMap::new();
+        root.insert(
+            "record_id".to_owned(),
+            JsonValue::String(self.record_id.clone()),
+        );
+        root.insert(
+            "pack_id".to_owned(),
+            JsonValue::String(self.pack_id.clone()),
+        );
+        root.insert(
+            "license_basis".to_owned(),
+            JsonValue::String(self.license_basis.clone()),
+        );
+        root.insert(
+            "reviewed_by".to_owned(),
+            JsonValue::String(self.reviewed_by.as_str().to_owned()),
+        );
+        root.insert(
+            "expires_at_epoch_seconds".to_owned(),
+            match self.expires_at_epoch_seconds {
+                Some(ts) => JsonValue::String(ts.to_string()),
+                None => JsonValue::Null,
+            },
+        );
+        root.insert(
+            "third_party_prose_redistributable".to_owned(),
+            JsonValue::Bool(self.third_party_prose_redistributable),
+        );
+        let canonical = JsonValue::Object(root)
+            .to_canonical_string()
+            .map_err(PolicyError::Mcj1)?;
+        try_sha256_domain(
+            DOMAIN_POLICY_DISTRIBUTION_RIGHTS_SHA256_TAG,
+            canonical.as_bytes(),
+        )
+        .map_err(PolicyError::Digest)
+    }
+}
+
+/// Cryptographic verifier authenticating [`DistributionRightsRecord`] admission artifacts.
+pub trait DistributionRightsVerifier {
+    /// Verify `signature_bytes` over `payload_digest` on behalf of `reviewed_by`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::ComplianceAdmissionDenied`] if the reviewer is unauthorized or the
+    /// cryptographic signature fails verification.
+    fn verify_rights_signature(
+        &self,
+        reviewed_by: &PrincipalId,
+        payload_digest: &Sha256Digest,
+        signature_bytes: &[u8],
+    ) -> Result<(), PolicyError>;
+}
+
+/// Inspected compliance pack control entry evaluated by [`admit_compliance_pack`]'s ID-only
+/// third-party prose guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackControlContent<'a> {
+    /// Canonical control identifier referenced by this pack entry.
+    pub control_id: &'a str,
+    /// Optional verbatim third-party benchmark/standard prose bundled with this control.
+    ///
+    /// Any `Some(prose)` with non-whitespace content triggers the ID-only redistribution guard.
+    pub verbatim_third_party_prose: Option<&'a str>,
 }
 
 /// Sealed admission token proving a compliance pack passed [`admit_compliance_pack`] with a
@@ -301,25 +385,28 @@ impl AdmittedCompliancePack {
     }
 }
 
-/// Admit a compliance pack against the catalog, its [`DistributionRightsRecord`], and the ID-only
+/// Admit a compliance pack against the catalog, its cryptographically verified
+/// [`DistributionRightsRecord`], and direct inspection of `pack_controls` under the ID-only
 /// third-party prose guard, returning a sealed [`AdmittedCompliancePack`] token required by the
 /// Evidence `0.2` and OSCAL `1.2.0` exporters.
 ///
 /// # Errors
 ///
-/// Fails closed with [`PolicyError::ComplianceAdmissionDenied`] if:
+/// Fails closed with [`PolicyError::ComplianceAdmissionDenied`] or [`PolicyError::InvalidIdentifier`] if:
 /// - `pack_id` is unknown,
 /// - the pack status is [`PackStatus::DraftBlocked`] or its distribution mode is
 ///   [`DistributionMode::DraftBlockedPendingRightsReview`],
-/// - `rights_record` is missing, malformed, targets a different pack, or is expired at
-///   `now_epoch_seconds`, or
-/// - `contains_third_party_prose` is `true` while the pack mode or rights record forbids prose
-///   redistribution (ID-only guard).
+/// - `rights_record` is missing, malformed, targets a different pack, lacks signature bytes, fails
+///   cryptographic verification through `rights_verifier`, or is expired at `now_epoch_seconds`,
+/// - any entry in `pack_controls` carries an invalid `control_id`, or
+/// - any entry in `pack_controls` carries non-whitespace `verbatim_third_party_prose` while the
+///   pack mode or rights record forbids prose redistribution (ID-only guard).
 pub fn admit_compliance_pack(
     pack_id: &str,
     rights_record: Option<&DistributionRightsRecord>,
+    rights_verifier: &dyn DistributionRightsVerifier,
     now_epoch_seconds: u64,
-    contains_third_party_prose: bool,
+    pack_controls: &[PackControlContent<'_>],
 ) -> Result<AdmittedCompliancePack, PolicyError> {
     let Some(spec) = lookup_compliance_pack(pack_id) else {
         return Err(PolicyError::ComplianceAdmissionDenied(format!(
@@ -355,6 +442,12 @@ pub fn admit_compliance_pack(
             rights.record_id
         )));
     }
+    if rights.signature_bytes.is_empty() {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "rights record `{}` is missing cryptographic signature bytes",
+            rights.record_id
+        )));
+    }
     if let Some(exp) = rights.expires_at_epoch_seconds
         && now_epoch_seconds >= exp
     {
@@ -362,6 +455,29 @@ pub fn admit_compliance_pack(
             "rights record `{}` expired at epoch {exp}",
             rights.record_id
         )));
+    }
+
+    let payload_digest = rights.canonical_payload_digest()?;
+    rights_verifier.verify_rights_signature(
+        &rights.reviewed_by,
+        &payload_digest,
+        &rights.signature_bytes,
+    )?;
+
+    let mut contains_third_party_prose = false;
+    for control in pack_controls {
+        if !is_evidence_token(control.control_id) {
+            return Err(PolicyError::InvalidIdentifier {
+                field: "pack_controls.control_id",
+                value: control.control_id.to_owned(),
+            });
+        }
+        if control
+            .verbatim_third_party_prose
+            .is_some_and(|prose| !prose.trim().is_empty())
+        {
+            contains_third_party_prose = true;
+        }
     }
 
     // ID-only guard: reference-mapping and customer-supplied-adapter packs never ship verbatim
@@ -1063,8 +1179,86 @@ fn oscal_prop(name: &str, value: String) -> JsonValue {
     JsonValue::Object(prop)
 }
 
-/// Project a [`ComplianceCheckInput`] into a canonical Evidence `0.2` `compliance-assessment`
-/// [`JsonValue`] ready for signing and verification with `munio-evidence`.
+/// Unsigned Evidence `0.2` `compliance-assessment` projection paired with its exact
+/// domain-separated outer signing payload (`DOMAIN_EVIDENCE_OUTER_SIGNING_V1 || pre_canonical`).
+///
+/// The unsigned record contains `signature: { signer, algorithm }` only and intentionally omits
+/// `signature.digest` and `signature.value`. Call [`Self::attach_signature`] with raw
+/// cryptographic signature bytes computed over [`Self::signing_payload`] to produce a complete
+/// Evidence `0.2` JSON object where `signature.digest` equals
+/// `sha256:<hex(sha256(raw_signature_bytes))>` and `signature.value` holds the strict RFC 4648
+/// standard Base64 encoding verified by `munio_evidence::verifier::verify_evidence_authenticated`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsignedComplianceAssessmentEvidence {
+    unsigned_record: JsonValue,
+    signing_payload: Vec<u8>,
+}
+
+impl UnsignedComplianceAssessmentEvidence {
+    /// Unsigned Evidence `0.2` JSON object (`signature` retains `signer` and `algorithm` only).
+    #[must_use]
+    pub const fn unsigned_record(&self) -> &JsonValue {
+        &self.unsigned_record
+    }
+
+    /// Exact domain-separated outer signing payload bytes
+    /// (`DOMAIN_EVIDENCE_OUTER_SIGNING_V1 || pre_canonical`) that the caller must sign.
+    #[must_use]
+    pub fn signing_payload(&self) -> &[u8] {
+        &self.signing_payload
+    }
+
+    /// Attach raw cryptographic signature bytes produced over [`Self::signing_payload`], setting
+    /// `signature.digest` to `sha256:<hex(sha256(raw_signature_bytes))>` and `signature.value` to
+    /// the strict RFC 4648 standard Base64 encoding of `raw_signature_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::InvalidDocument`] if `raw_signature_bytes` is empty or the internal
+    /// record skeleton is malformed, [`PolicyError::BoundExceeded`] if the Base64-encoded
+    /// signature exceeds [`MAX_SIGNATURE_VALUE_BYTES`], or [`PolicyError::Digest`] if SHA-256
+    /// computation fails.
+    pub fn attach_signature(self, raw_signature_bytes: &[u8]) -> Result<JsonValue, PolicyError> {
+        if raw_signature_bytes.is_empty() {
+            return Err(PolicyError::InvalidDocument(
+                "signature bytes must not be empty".to_owned(),
+            ));
+        }
+        let encoded_sig = encode_standard(raw_signature_bytes);
+        if encoded_sig.len() > MAX_SIGNATURE_VALUE_BYTES {
+            return Err(PolicyError::BoundExceeded {
+                collection: "signature.value",
+                max: MAX_SIGNATURE_VALUE_BYTES,
+                found: encoded_sig.len(),
+            });
+        }
+        let sig_digest_hex = try_sha256(raw_signature_bytes)
+            .map_err(PolicyError::Digest)?
+            .to_hex();
+
+        let JsonValue::Object(mut root) = self.unsigned_record else {
+            return Err(PolicyError::InvalidDocument(
+                "unsigned evidence record must be a JSON object".to_owned(),
+            ));
+        };
+        let Some(JsonValue::Object(sig_obj)) = root.get_mut("signature") else {
+            return Err(PolicyError::InvalidDocument(
+                "unsigned evidence record is missing `signature` object".to_owned(),
+            ));
+        };
+        sig_obj.insert(
+            "digest".to_owned(),
+            JsonValue::String(format!("sha256:{sig_digest_hex}")),
+        );
+        sig_obj.insert("value".to_owned(), JsonValue::String(encoded_sig));
+        Ok(JsonValue::Object(root))
+    }
+}
+
+/// Project a [`ComplianceCheckInput`] into an [`UnsignedComplianceAssessmentEvidence`] container
+/// carrying both the unsigned Evidence `0.2` JSON object and the exact domain-separated outer
+/// signing payload (`DOMAIN_EVIDENCE_OUTER_SIGNING_V1 || pre_canonical`) verified by
+/// `munio-evidence`.
 ///
 /// Callers must first obtain a sealed [`AdmittedCompliancePack`] via [`admit_compliance_pack`]
 /// and supply a trusted `now_epoch_seconds` timestamp so expiring admission rights are re-checked
@@ -1072,24 +1266,25 @@ fn oscal_prop(name: &str, value: String) -> JsonValue {
 /// [`ControlMapping`] on `input` must bind to an admitted `(framework, framework_version)` covered
 /// by either `admitted_pack` or an active pack in `crosswalk_admitted_packs`.
 ///
-/// The emitted `signature.digest` binds the Evidence `0.2` domain-separated outer signing payload
-/// (`DOMAIN_EVIDENCE_OUTER_SIGNING_V1 || pre_canonical`) so callers attach signatures over the
-/// exact digest verified by `munio-evidence`.
+/// After signing [`UnsignedComplianceAssessmentEvidence::signing_payload`], callers invoke
+/// [`UnsignedComplianceAssessmentEvidence::attach_signature`] to bind `signature.digest`
+/// (`sha256:<hex(sha256(raw_signature_bytes))>`) and `signature.value` (Base64) before submitting
+/// the canonical JSON to `munio_evidence::verifier::verify_evidence_authenticated`.
 ///
 /// # Errors
 ///
 /// Returns [`PolicyError::InvalidIdentifier`], [`PolicyError::ComplianceAdmissionDenied`],
-/// [`PolicyError::BoundExceeded`], [`PolicyError::Mcj1`], or [`PolicyError::Digest`] if
-/// identifiers or timestamps are malformed, any supplied admission token is expired at
-/// `now_epoch_seconds`, `admitted_pack` does not admit `(input.pack_id, input.pack_version)`,
-/// `mappings` is empty or exceeds [`MAX_MAPPINGS_PER_CHECK`], any mapping references an
-/// unadmitted framework or framework version, or canonicalization fails.
+/// [`PolicyError::BoundExceeded`], or [`PolicyError::Mcj1`] if identifiers or timestamps are
+/// malformed, any supplied admission token is expired at `now_epoch_seconds`, `admitted_pack` does
+/// not admit `(input.pack_id, input.pack_version)`, `mappings` is empty or exceeds
+/// [`MAX_MAPPINGS_PER_CHECK`], any mapping references an unadmitted framework or framework
+/// version, or canonicalization fails.
 pub fn project_evidence_02_compliance_assessment(
     input: &ComplianceCheckInput,
     admitted_pack: &AdmittedCompliancePack,
     crosswalk_admitted_packs: &[AdmittedCompliancePack],
     now_epoch_seconds: u64,
-) -> Result<JsonValue, PolicyError> {
+) -> Result<UnsignedComplianceAssessmentEvidence, PolicyError> {
     if input.tenant_id.is_nil() {
         return Err(PolicyError::InvalidIdentifier {
             field: "tenant_id",
@@ -1290,8 +1485,9 @@ pub fn project_evidence_02_compliance_assessment(
     }
     root.insert("result".to_owned(), JsonValue::Object(result));
 
-    // Compute deterministic domain-separated outer signing payload digest matching
-    // `munio-evidence`'s `DOMAIN_EVIDENCE_OUTER_SIGNING_V1 || pre_canonical` framing.
+    // Build unsigned signature skeleton (`signer` + `algorithm` only) and compute the exact
+    // domain-separated outer signing payload matching `munio-evidence`'s
+    // `DOMAIN_EVIDENCE_OUTER_SIGNING_V1 || pre_canonical` framing.
     let mut sig_skeleton = BTreeMap::new();
     sig_skeleton.insert("signer".to_owned(), JsonValue::String(input.signer.clone()));
     sig_skeleton.insert(
@@ -1300,30 +1496,19 @@ pub fn project_evidence_02_compliance_assessment(
     );
     root.insert("signature".to_owned(), JsonValue::Object(sig_skeleton));
 
-    let pre_canonical = JsonValue::Object(root.clone())
+    let unsigned_record = JsonValue::Object(root);
+    let pre_canonical = unsigned_record
         .to_canonical_string()
         .map_err(PolicyError::Mcj1)?;
     let mut signing_payload =
         Vec::with_capacity(DOMAIN_EVIDENCE_OUTER_SIGNING_V1.len() + pre_canonical.len());
     signing_payload.extend_from_slice(DOMAIN_EVIDENCE_OUTER_SIGNING_V1);
     signing_payload.extend_from_slice(pre_canonical.as_bytes());
-    let digest_hex = try_sha256(&signing_payload)
-        .map_err(PolicyError::Digest)?
-        .to_hex();
 
-    let mut sig_full = BTreeMap::new();
-    sig_full.insert("signer".to_owned(), JsonValue::String(input.signer.clone()));
-    sig_full.insert(
-        "algorithm".to_owned(),
-        JsonValue::String(input.signature_algorithm.clone()),
-    );
-    sig_full.insert(
-        "digest".to_owned(),
-        JsonValue::String(format!("sha256:{digest_hex}")),
-    );
-    root.insert("signature".to_owned(), JsonValue::Object(sig_full));
-
-    Ok(JsonValue::Object(root))
+    Ok(UnsignedComplianceAssessmentEvidence {
+        unsigned_record,
+        signing_payload,
+    })
 }
 
 /// Deterministic OSCAL `1.2.0` assessment-results export bundle.
@@ -1793,8 +1978,136 @@ mod tests {
     use munio_contracts::mcj1;
     use munio_crypto::digest::sha256;
     use munio_evidence::verifier::{
+        EvidenceError, PinnedSignaturePolicy, PinnedSignerKey, SignatureContext, SignatureEnvelope,
+        SignaturePolicyError, SignatureVerificationBackend, SignatureVerificationState,
         evidence_outer_signing_payload, status_from_status_id, validate_evidence_schema_bytes,
+        verify_evidence_authenticated,
     };
+    use std::borrow::Cow;
+
+    struct KeyedRightsVerifier {
+        authorized_reviewer: PrincipalId,
+        secret: &'static [u8],
+    }
+
+    impl KeyedRightsVerifier {
+        fn new(authorized_reviewer: PrincipalId) -> Self {
+            Self {
+                authorized_reviewer,
+                secret: b"munio-policy-test-rights-key-v1",
+            }
+        }
+
+        fn sign(&self, record: &DistributionRightsRecord) -> Result<Vec<u8>, PolicyError> {
+            let digest = record.canonical_payload_digest()?;
+            let mut input = Vec::with_capacity(
+                self.secret.len() + record.reviewed_by.as_str().len() + digest.as_bytes().len(),
+            );
+            input.extend_from_slice(self.secret);
+            input.extend_from_slice(record.reviewed_by.as_str().as_bytes());
+            input.extend_from_slice(digest.as_bytes());
+            Ok(sha256(&input).as_bytes().to_vec())
+        }
+    }
+
+    impl DistributionRightsVerifier for KeyedRightsVerifier {
+        fn verify_rights_signature(
+            &self,
+            reviewed_by: &PrincipalId,
+            payload_digest: &Sha256Digest,
+            signature_bytes: &[u8],
+        ) -> Result<(), PolicyError> {
+            if reviewed_by != &self.authorized_reviewer {
+                return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                    "unauthorized rights reviewer `{reviewed_by}`"
+                )));
+            }
+            let mut input = Vec::with_capacity(
+                self.secret.len() + reviewed_by.as_str().len() + payload_digest.as_bytes().len(),
+            );
+            input.extend_from_slice(self.secret);
+            input.extend_from_slice(reviewed_by.as_str().as_bytes());
+            input.extend_from_slice(payload_digest.as_bytes());
+            let expected = sha256(&input);
+            if signature_bytes != expected.as_bytes() {
+                return Err(PolicyError::ComplianceAdmissionDenied(
+                    "distribution rights record signature verification failed".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    struct KeyedEvidenceBackend;
+
+    impl KeyedEvidenceBackend {
+        fn sign_payload(public_key: &[u8], signing_payload: &[u8]) -> Vec<u8> {
+            let mut msg = Vec::with_capacity(public_key.len() + signing_payload.len());
+            msg.extend_from_slice(public_key);
+            msg.extend_from_slice(signing_payload);
+            sha256(&msg).as_bytes().to_vec()
+        }
+    }
+
+    impl SignatureVerificationBackend for KeyedEvidenceBackend {
+        fn canonical_key_identity<'a>(
+            &self,
+            key: &'a PinnedSignerKey,
+        ) -> Result<Cow<'a, [u8]>, SignaturePolicyError> {
+            Ok(Cow::Borrowed(key.public_key()))
+        }
+
+        fn verify(
+            &self,
+            context: SignatureContext,
+            signing_payload: &[u8],
+            _signature: &SignatureEnvelope,
+            inline_signature_bytes: Option<&[u8]>,
+            pinned: &PinnedSignerKey,
+        ) -> Result<(), EvidenceError> {
+            let Some(raw_sig) = inline_signature_bytes else {
+                return Err(EvidenceError::SignatureVerificationFailed { context });
+            };
+            let expected = Self::sign_payload(pinned.public_key(), signing_payload);
+            if raw_sig == expected.as_slice() {
+                Ok(())
+            } else {
+                Err(EvidenceError::SignatureVerificationFailed { context })
+            }
+        }
+    }
+
+    fn signed_rights(
+        verifier: &KeyedRightsVerifier,
+        record_id: &str,
+        pack_id: &str,
+        license_basis: &str,
+        reviewed_by: PrincipalId,
+        expires_at_epoch_seconds: Option<u64>,
+        third_party_prose_redistributable: bool,
+    ) -> Result<DistributionRightsRecord, PolicyError> {
+        let mut rec = DistributionRightsRecord {
+            record_id: record_id.to_owned(),
+            pack_id: pack_id.to_owned(),
+            license_basis: license_basis.to_owned(),
+            reviewed_by,
+            expires_at_epoch_seconds,
+            third_party_prose_redistributable,
+            signature_bytes: Vec::new(),
+        };
+        rec.signature_bytes = verifier.sign(&rec)?;
+        Ok(rec)
+    }
+
+    const ID_ONLY_CONTROLS: [PackControlContent<'static>; 1] = [PackControlContent {
+        control_id: "HDS-2.0-ENC-01",
+        verbatim_third_party_prose: None,
+    }];
+
+    const PROSE_CONTROLS: [PackControlContent<'static>; 1] = [PackControlContent {
+        control_id: "HDS-2.0-ENC-01",
+        verbatim_third_party_prose: Some("Verbatim copyrighted third-party benchmark prose."),
+    }];
 
     const EXPORT_UUID_1: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     const EXPORT_UUID_2: &str = "bbbbbbbb-bbbb-4bbb-9bbb-bbbbbbbbbbbb";
@@ -2031,19 +2344,23 @@ mod tests {
         pack_id: &str,
         record_id: &str,
     ) -> Result<AdmittedCompliancePack, Box<dyn std::error::Error>> {
-        let rights = DistributionRightsRecord {
-            record_id: record_id.to_owned(),
-            pack_id: pack_id.to_owned(),
-            license_basis: "ID-only technical reference mapping".to_owned(),
-            reviewed_by: reviewer()?,
-            expires_at_epoch_seconds: Some(2_000_000_000),
-            third_party_prose_redistributable: false,
-        };
+        let rev = reviewer()?;
+        let verifier = KeyedRightsVerifier::new(rev.clone());
+        let rights = signed_rights(
+            &verifier,
+            record_id,
+            pack_id,
+            "ID-only technical reference mapping",
+            rev,
+            Some(2_000_000_000),
+            false,
+        )?;
         Ok(admit_compliance_pack(
             pack_id,
             Some(&rights),
+            &verifier,
             1_700_000_000,
-            false,
+            &ID_ONLY_CONTROLS,
         )?)
     }
 
@@ -2060,18 +2377,26 @@ mod tests {
             "customer-supplied-adapter"
         );
 
-        let hds_rights = DistributionRightsRecord {
-            record_id: "rights-hds-2026".to_owned(),
-            pack_id: "hds-referentiel".to_owned(),
-            license_basis: "ID-only technical reference mapping".to_owned(),
-            reviewed_by: reviewer()?,
-            expires_at_epoch_seconds: Some(2_000_000_000),
-            third_party_prose_redistributable: false,
-        };
+        let rev = reviewer()?;
+        let verifier = KeyedRightsVerifier::new(rev.clone());
+        let hds_rights = signed_rights(
+            &verifier,
+            "rights-hds-2026",
+            "hds-referentiel",
+            "ID-only technical reference mapping",
+            rev.clone(),
+            Some(2_000_000_000),
+            false,
+        )?;
 
         // Valid ID-only admission succeeds and mints a sealed token exposing pack metadata.
-        let admitted =
-            admit_compliance_pack("hds-referentiel", Some(&hds_rights), 1_700_000_000, false)?;
+        let admitted = admit_compliance_pack(
+            "hds-referentiel",
+            Some(&hds_rights),
+            &verifier,
+            1_700_000_000,
+            &ID_ONLY_CONTROLS,
+        )?;
         assert_eq!(admitted.pack_id(), "hds-referentiel");
         assert_eq!(admitted.framework(), "HDS");
         assert_eq!(admitted.framework_version(), "2.0");
@@ -2089,29 +2414,162 @@ mod tests {
         ));
         assert_eq!(admitted.spec().status, PackStatus::Admitted);
 
-        // Attempting to bundle third-party prose fails closed.
+        // Whitespace-only prose field is treated as absent (ID-only mapping succeeds).
+        let ws_only_controls = [PackControlContent {
+            control_id: "HDS-2.0-ENC-01",
+            verbatim_third_party_prose: Some("   \t  "),
+        }];
+        assert!(
+            admit_compliance_pack(
+                "hds-referentiel",
+                Some(&hds_rights),
+                &verifier,
+                1_700_000_000,
+                &ws_only_controls,
+            )
+            .is_ok()
+        );
+
+        // Invalid control_id in inspected pack_controls fails closed.
+        let bad_ctrl = [PackControlContent {
+            control_id: "BAD CONTROL",
+            verbatim_third_party_prose: None,
+        }];
         assert!(matches!(
-            admit_compliance_pack("hds-referentiel", Some(&hds_rights), 1_700_000_000, true),
+            admit_compliance_pack(
+                "hds-referentiel",
+                Some(&hds_rights),
+                &verifier,
+                1_700_000_000,
+                &bad_ctrl,
+            ),
+            Err(PolicyError::InvalidIdentifier {
+                field: "pack_controls.control_id",
+                ..
+            })
+        ));
+
+        // Attempting to bundle third-party prose fails closed via direct content inspection.
+        assert!(matches!(
+            admit_compliance_pack(
+                "hds-referentiel",
+                Some(&hds_rights),
+                &verifier,
+                1_700_000_000,
+                &PROSE_CONTROLS,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Missing signature, tampered payload fields, and unauthorized reviewer all fail closed.
+        let unsigned_rights = DistributionRightsRecord {
+            signature_bytes: Vec::new(),
+            ..hds_rights.clone()
+        };
+        assert!(matches!(
+            admit_compliance_pack(
+                "hds-referentiel",
+                Some(&unsigned_rights),
+                &verifier,
+                1_700_000_000,
+                &ID_ONLY_CONTROLS,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let tampered_basis = DistributionRightsRecord {
+            license_basis: "Tampered license basis".to_owned(),
+            ..hds_rights.clone()
+        };
+        assert!(matches!(
+            admit_compliance_pack(
+                "hds-referentiel",
+                Some(&tampered_basis),
+                &verifier,
+                1_700_000_000,
+                &ID_ONLY_CONTROLS,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let tampered_prose_flag = DistributionRightsRecord {
+            third_party_prose_redistributable: true,
+            ..hds_rights.clone()
+        };
+        assert!(matches!(
+            admit_compliance_pack(
+                "hds-referentiel",
+                Some(&tampered_prose_flag),
+                &verifier,
+                1_700_000_000,
+                &ID_ONLY_CONTROLS,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let tampered_expiry = DistributionRightsRecord {
+            expires_at_epoch_seconds: None,
+            ..hds_rights.clone()
+        };
+        assert!(matches!(
+            admit_compliance_pack(
+                "hds-referentiel",
+                Some(&tampered_expiry),
+                &verifier,
+                1_700_000_000,
+                &ID_ONLY_CONTROLS,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let other_reviewer = PrincipalId::parse("untrusted-reviewer")?;
+        let other_verifier = KeyedRightsVerifier::new(other_reviewer.clone());
+        let untrusted_rights = signed_rights(
+            &other_verifier,
+            "rights-hds-untrusted",
+            "hds-referentiel",
+            "ID-only technical reference mapping",
+            other_reviewer,
+            Some(2_000_000_000),
+            false,
+        )?;
+        assert!(matches!(
+            admit_compliance_pack(
+                "hds-referentiel",
+                Some(&untrusted_rights),
+                &verifier,
+                1_700_000_000,
+                &ID_ONLY_CONTROLS,
+            ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
 
         // Expired rights record fails closed.
         assert!(matches!(
-            admit_compliance_pack("hds-referentiel", Some(&hds_rights), 2_000_000_000, false),
+            admit_compliance_pack(
+                "hds-referentiel",
+                Some(&hds_rights),
+                &verifier,
+                2_000_000_000,
+                &ID_ONLY_CONTROLS,
+            ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
 
-        // Draft-blocked pack fails closed even with a rights record.
-        let bsi_rights = DistributionRightsRecord {
-            record_id: "rights-bsi-draft".to_owned(),
-            pack_id: "bsi-grundschutz".to_owned(),
-            license_basis: "pending".to_owned(),
-            reviewed_by: reviewer()?,
-            expires_at_epoch_seconds: None,
-            third_party_prose_redistributable: false,
-        };
+        // Draft-blocked pack fails closed even with a signed rights record.
+        let bsi_rights = signed_rights(
+            &verifier,
+            "rights-bsi-draft",
+            "bsi-grundschutz",
+            "pending",
+            rev,
+            None,
+            false,
+        )?;
         assert!(matches!(
-            admit_compliance_pack("bsi-grundschutz", Some(&bsi_rights), 1_700_000_000, false),
+            admit_compliance_pack(
+                "bsi-grundschutz",
+                Some(&bsi_rights),
+                &verifier,
+                1_700_000_000,
+                &ID_ONLY_CONTROLS,
+            ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
         Ok(())
@@ -2327,7 +2785,16 @@ mod tests {
             status: ComplianceCheckStatus::Pass,
         };
 
-        // Round-trip ALL four ComplianceCheckStatus variants through munio-evidence verifier.
+        // Round-trip ALL four ComplianceCheckStatus variants through munio-evidence's full
+        // authenticated verifier (`verify_evidence_authenticated` + `PinnedSignaturePolicy`).
+        let signer_pubkey = b"munio-policy-test-agent-icu-01-pubkey";
+        let mut sig_policy = PinnedSignaturePolicy::new(KeyedEvidenceBackend);
+        sig_policy.register(
+            SignatureContext::OuterRecord,
+            "agent-icu-01",
+            PinnedSignerKey::new("ml-dsa-65", signer_pubkey.to_vec())?,
+        )?;
+
         for status in [
             ComplianceCheckStatus::Pass,
             ComplianceCheckStatus::Fail,
@@ -2338,20 +2805,70 @@ mod tests {
                 status,
                 ..check.clone()
             };
-            let projected = project_evidence_02_compliance_assessment(
+            let unsigned = project_evidence_02_compliance_assessment(
                 &status_check,
                 &hds_token,
                 &[],
                 TEST_NOW_EPOCH,
             )?;
-            let raw_json = projected.to_canonical_string()?;
-            let validated = validate_evidence_schema_bytes(raw_json.as_bytes());
-            assert!(
-                validated.is_ok(),
-                "projected Evidence 0.2 compliance assessment for status `{status:?}` must pass munio-evidence verifier: {validated:?}"
+
+            // Unsigned projection omits signature.digest and signature.value and must fail
+            // schema validation until signed via `attach_signature`.
+            let JsonValue::Object(unsigned_root) = unsigned.unsigned_record() else {
+                return Err("unsigned root must be JSON object".into());
+            };
+            let unsigned_sig = require_json_obj(unsigned_root, "signature")?;
+            assert!(!unsigned_sig.contains_key("digest"));
+            assert!(!unsigned_sig.contains_key("value"));
+            let unsigned_json = unsigned.unsigned_record().to_canonical_string()?;
+            assert!(validate_evidence_schema_bytes(unsigned_json.as_bytes()).is_err());
+
+            // Signing payload matches munio-evidence's exact domain-separated outer payload.
+            assert_eq!(
+                unsigned.signing_payload(),
+                evidence_outer_signing_payload(unsigned.unsigned_record())?.as_slice()
             );
-            let JsonValue::Object(root) = &projected else {
-                return Err("projected root must be JSON object".into());
+
+            // Empty and oversized signature attachments fail closed, while exact max bound succeeds.
+            assert!(matches!(
+                unsigned.clone().attach_signature(&[]),
+                Err(PolicyError::InvalidDocument(_))
+            ));
+            let exact_max_raw = vec![0xAB; (MAX_SIGNATURE_VALUE_BYTES / 4) * 3];
+            assert_eq!(
+                encode_standard(&exact_max_raw).len(),
+                MAX_SIGNATURE_VALUE_BYTES
+            );
+            assert!(unsigned.clone().attach_signature(&exact_max_raw).is_ok());
+            let oversized = vec![0xAB; (MAX_SIGNATURE_VALUE_BYTES / 4) * 3 + 1];
+            assert!(matches!(
+                unsigned.clone().attach_signature(&oversized),
+                Err(PolicyError::BoundExceeded {
+                    collection: "signature.value",
+                    ..
+                })
+            ));
+
+            // Sign the exact payload, attach raw signature bytes, and authenticate end-to-end.
+            let raw_sig =
+                KeyedEvidenceBackend::sign_payload(signer_pubkey, unsigned.signing_payload());
+            let signed = unsigned.clone().attach_signature(&raw_sig)?;
+            let raw_json = signed.to_canonical_string()?;
+            let authenticated = verify_evidence_authenticated(raw_json.as_bytes(), &sig_policy)?;
+            assert_eq!(
+                authenticated.evidence().signature_verification(),
+                SignatureVerificationState::Authenticated
+            );
+
+            // Tampered signature bytes fail authenticated verification.
+            let mut tampered_sig = raw_sig.clone();
+            tampered_sig[0] ^= 0xFF;
+            let bad_signed = unsigned.attach_signature(&tampered_sig)?;
+            let bad_json = bad_signed.to_canonical_string()?;
+            assert!(verify_evidence_authenticated(bad_json.as_bytes(), &sig_policy).is_err());
+
+            let JsonValue::Object(root) = &signed else {
+                return Err("signed root must be JSON object".into());
             };
             let result_obj = require_json_obj(root, "result")?;
             assert_eq!(require_json_str(result_obj, "status")?, status.as_str());
@@ -2364,14 +2881,15 @@ mod tests {
             } else {
                 assert!(!result_obj.contains_key("detail"));
             }
-            // Verify signature.digest matches munio-evidence's domain-separated outer signing payload.
-            let expected_outer_digest = evidence_outer_signing_payload(&projected)
-                .ok()
-                .map(|outer_bytes| format!("sha256:{}", sha256(&outer_bytes).to_hex()));
             let sig_obj = require_json_obj(root, "signature")?;
-            let observed_sig_digest = Some(require_json_str(sig_obj, "digest")?.to_owned());
-            assert!(expected_outer_digest.is_some());
-            assert_eq!(observed_sig_digest, expected_outer_digest);
+            assert_eq!(
+                require_json_str(sig_obj, "digest")?,
+                format!("sha256:{}", sha256(&raw_sig).to_hex())
+            );
+            assert_eq!(
+                require_json_str(sig_obj, "value")?,
+                encode_standard(&raw_sig)
+            );
         }
 
         // Pack admission enforcement at Evidence 0.2 boundary (unknown, draft-blocked, mismatched token,
@@ -2500,46 +3018,112 @@ mod tests {
         );
 
         // admit_compliance_pack error paths & BuiltInAuthoritative prose admission
+        let rev = reviewer()?;
+        let verifier = KeyedRightsVerifier::new(rev.clone());
         assert!(matches!(
-            admit_compliance_pack("unknown-pack", None, 100, false),
+            admit_compliance_pack("unknown-pack", None, &verifier, 100, &ID_ONLY_CONTROLS),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
         assert!(matches!(
-            admit_compliance_pack("hds-referentiel", None, 100, false),
+            admit_compliance_pack("hds-referentiel", None, &verifier, 100, &ID_ONLY_CONTROLS),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
-        let mut rights = DistributionRightsRecord {
-            record_id: "BAD RECORD".to_owned(),
-            pack_id: "nist-800-53".to_owned(),
-            license_basis: "Public domain NIST".to_owned(),
-            reviewed_by: reviewer()?,
-            expires_at_epoch_seconds: None,
-            third_party_prose_redistributable: true,
-        };
+        let mut rights = signed_rights(
+            &verifier,
+            "BAD RECORD",
+            "nist-800-53",
+            "Public domain NIST",
+            rev.clone(),
+            None,
+            true,
+        )?;
         assert!(matches!(
-            admit_compliance_pack("nist-800-53", Some(&rights), 100, false),
+            admit_compliance_pack(
+                "nist-800-53",
+                Some(&rights),
+                &verifier,
+                100,
+                &ID_ONLY_CONTROLS
+            ),
             Err(PolicyError::InvalidIdentifier {
                 field: "rights_record.record_id",
                 ..
             })
         ));
-        rights.record_id = "rights-nist-1".to_owned();
-        rights.pack_id = "disa-stig".to_owned();
+        rights = signed_rights(
+            &verifier,
+            "rights-nist-1",
+            "disa-stig",
+            "Public domain NIST",
+            rev.clone(),
+            None,
+            true,
+        )?;
         assert!(matches!(
-            admit_compliance_pack("nist-800-53", Some(&rights), 100, false),
+            admit_compliance_pack(
+                "nist-800-53",
+                Some(&rights),
+                &verifier,
+                100,
+                &ID_ONLY_CONTROLS
+            ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
-        rights.pack_id = "nist-800-53".to_owned();
-        rights.license_basis = "   ".to_owned();
+        rights = signed_rights(
+            &verifier,
+            "rights-nist-1",
+            "nist-800-53",
+            "   ",
+            rev.clone(),
+            None,
+            true,
+        )?;
         assert!(matches!(
-            admit_compliance_pack("nist-800-53", Some(&rights), 100, false),
+            admit_compliance_pack(
+                "nist-800-53",
+                Some(&rights),
+                &verifier,
+                100,
+                &ID_ONLY_CONTROLS
+            ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
-        rights.license_basis = "Public domain NIST".to_owned();
-        assert!(admit_compliance_pack("nist-800-53", Some(&rights), 100, true).is_ok());
-        rights.third_party_prose_redistributable = false;
+        rights = signed_rights(
+            &verifier,
+            "rights-nist-1",
+            "nist-800-53",
+            "Public domain NIST",
+            rev.clone(),
+            None,
+            true,
+        )?;
+        assert!(
+            admit_compliance_pack(
+                "nist-800-53",
+                Some(&rights),
+                &verifier,
+                100,
+                &PROSE_CONTROLS
+            )
+            .is_ok()
+        );
+        rights = signed_rights(
+            &verifier,
+            "rights-nist-1",
+            "nist-800-53",
+            "Public domain NIST",
+            rev,
+            None,
+            false,
+        )?;
         assert!(matches!(
-            admit_compliance_pack("nist-800-53", Some(&rights), 100, true),
+            admit_compliance_pack(
+                "nist-800-53",
+                Some(&rights),
+                &verifier,
+                100,
+                &PROSE_CONTROLS
+            ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
 
@@ -2813,7 +3397,10 @@ mod tests {
                 &[],
                 TEST_NOW_EPOCH,
             )?;
-            let raw = projected.to_canonical_string()?;
+            let raw_sig =
+                KeyedEvidenceBackend::sign_payload(b"ts-key", projected.signing_payload());
+            let signed = projected.attach_signature(&raw_sig)?;
+            let raw = signed.to_canonical_string()?;
             assert!(
                 validate_evidence_schema_bytes(raw.as_bytes()).is_ok(),
                 "expected Evidence 0.2 round-trip success for timestamp `{good_ts}`"
@@ -3501,19 +4088,23 @@ mod tests {
             )
             .is_ok()
         );
-        let short_lived_anssi_rights = DistributionRightsRecord {
-            record_id: "rights-anssi-short".to_owned(),
-            pack_id: "anssi-guides".to_owned(),
-            license_basis: "ID-only technical reference mapping".to_owned(),
-            reviewed_by: reviewer()?,
-            expires_at_epoch_seconds: Some(TEST_NOW_EPOCH),
-            third_party_prose_redistributable: false,
-        };
+        let rev = reviewer()?;
+        let verifier = KeyedRightsVerifier::new(rev.clone());
+        let short_lived_anssi_rights = signed_rights(
+            &verifier,
+            "rights-anssi-short",
+            "anssi-guides",
+            "ID-only technical reference mapping",
+            rev.clone(),
+            Some(TEST_NOW_EPOCH),
+            false,
+        )?;
         let short_lived_anssi = admit_compliance_pack(
             "anssi-guides",
             Some(&short_lived_anssi_rights),
+            &verifier,
             TEST_NOW_EPOCH - 1,
-            false,
+            &ID_ONLY_CONTROLS,
         )?;
         assert!(matches!(
             project_evidence_02_compliance_assessment(
@@ -3664,19 +4255,21 @@ mod tests {
         );
 
         // Verify `third_party_prose_redistributable()` reflects both false and true rights records.
-        let redist_rights = DistributionRightsRecord {
-            record_id: "rights-hds-redist".to_owned(),
-            pack_id: "hds-referentiel".to_owned(),
-            license_basis: "Explicit redistribution authorization".to_owned(),
-            reviewed_by: reviewer()?,
-            expires_at_epoch_seconds: None,
-            third_party_prose_redistributable: true,
-        };
+        let redist_rights = signed_rights(
+            &verifier,
+            "rights-hds-redist",
+            "hds-referentiel",
+            "Explicit redistribution authorization",
+            rev,
+            None,
+            true,
+        )?;
         let redist_token = admit_compliance_pack(
             "hds-referentiel",
             Some(&redist_rights),
+            &verifier,
             TEST_NOW_EPOCH,
-            false,
+            &ID_ONLY_CONTROLS,
         )?;
         assert!(redist_token.third_party_prose_redistributable());
         assert!(!hds_token.third_party_prose_redistributable());

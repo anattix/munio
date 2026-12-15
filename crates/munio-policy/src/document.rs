@@ -41,11 +41,11 @@ pub const MAX_PREDICATE_NODES: usize = 64;
 /// Maximum values permitted in a [`TargetPredicate::In`] membership list.
 pub const MAX_PREDICATE_IN_LIST: usize = 64;
 
-/// Supported critical extensions understood by this compiler revision.
-pub const SUPPORTED_CRITICAL_EXTENSIONS: [&str; 2] = [
-    "munio.policy.ext/three-way-prune@1",
-    "munio.policy.ext/clinical-scope-fence@1",
-];
+/// Supported critical extensions understood and enforced by this compiler revision.
+///
+/// Empty until a critical extension has concrete compiler enforcement semantics; any declared
+/// critical extension therefore fails closed with [`PolicyError::UnsupportedCriticalExtension`].
+pub const SUPPORTED_CRITICAL_EXTENSIONS: [&str; 0] = [];
 
 /// Policy application layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -583,7 +583,13 @@ pub fn reject_executable_expression(setting_key: &str, text: &str) -> Result<(),
             || cp == 0x7F
             || matches!(
                 cp,
-                0x202A..=0x202E | 0x2066..=0x2069 | 0x200E | 0x200F | 0x061C
+                0x80..=0x9F
+                    | 0x061C
+                    | 0x200B..=0x200F
+                    | 0x2028..=0x202E
+                    | 0x2060
+                    | 0x2066..=0x2069
+                    | 0xFEFF
             );
         if disallowed_control {
             return Err(PolicyError::ForbiddenExecutableExpression(
@@ -1636,7 +1642,7 @@ mod tests {
             lifecycle_mode: PolicyLifecycleMode::AuditStage,
             resource_pins: pins,
             settings,
-            critical_extensions: BTreeSet::from(["munio.policy.ext/three-way-prune@1".to_owned()]),
+            critical_extensions: BTreeSet::new(),
         })
     }
 
@@ -2878,8 +2884,21 @@ mod tests {
             Err(PolicyError::InvalidDocument(_))
         ));
 
-        // Exact MAX_CRITICAL_EXTENSIONS (16) in validate() yields UnsupportedCriticalExtension
-        // (not BoundExceeded), and 16 supported entries in JSON pass while 17/18 hit BoundExceeded.
+        // Every critical extension fails closed while SUPPORTED_CRITICAL_EXTENSIONS is empty,
+        // including historical placeholder URIs; exact MAX_CRITICAL_EXTENSIONS (16) yields
+        // UnsupportedCriticalExtension (not BoundExceeded), while 17/18 entries hit BoundExceeded.
+        assert!(SUPPORTED_CRITICAL_EXTENSIONS.is_empty());
+        for ext_uri in [
+            "munio.policy.ext/three-way-prune@1",
+            "munio.policy.ext/clinical-scope-fence@1",
+        ] {
+            let mut single_ext = sample_revision()?;
+            single_ext.critical_extensions.insert(ext_uri.to_owned());
+            assert!(matches!(
+                single_ext.validate(),
+                Err(PolicyError::UnsupportedCriticalExtension(ref found)) if found == ext_uri
+            ));
+        }
         let mut ext_rev = sample_revision()?;
         ext_rev.critical_extensions.clear();
         for idx in 0..MAX_CRITICAL_EXTENSIONS {
@@ -2900,14 +2919,16 @@ mod tests {
             "critical_extensions".to_owned(),
             JsonValue::Array(vec![
                 JsonValue::String(
-                    SUPPORTED_CRITICAL_EXTENSIONS[0].to_owned()
+                    "munio.policy.ext/unknown@1".to_owned()
                 );
                 MAX_CRITICAL_EXTENSIONS
             ]),
         );
         let json_16 = JsonValue::Object(obj_16).to_canonical_string()?;
-        let parsed_16 = PolicyRevision::from_json(&json_16)?;
-        assert_eq!(parsed_16.critical_extensions.len(), 1);
+        assert!(matches!(
+            PolicyRevision::from_json(&json_16),
+            Err(PolicyError::UnsupportedCriticalExtension(_))
+        ));
         for count in [MAX_CRITICAL_EXTENSIONS + 1, MAX_CRITICAL_EXTENSIONS + 2] {
             let JsonValue::Object(mut obj_over) = base_json.clone() else {
                 return Err("expected object".into());
@@ -2916,7 +2937,7 @@ mod tests {
                 "critical_extensions".to_owned(),
                 JsonValue::Array(vec![
                     JsonValue::String(
-                        SUPPORTED_CRITICAL_EXTENSIONS[0].to_owned()
+                        "munio.policy.ext/unknown@1".to_owned()
                     );
                     count
                 ]),
@@ -2930,6 +2951,26 @@ mod tests {
                 })
             ));
         }
+
+        // C1 control characters, Unicode line/paragraph separators, and zero-width / BOM invisibles
+        // are rejected alongside C0 controls and bidi controls.
+        for cp in [
+            0x0080_u32, 0x0085, 0x009F, 0x200B, 0x200C, 0x200D, 0x2028, 0x2029, 0x2060, 0xFEFF,
+        ] {
+            let Some(ch) = char::from_u32(cp) else {
+                return Err("expected valid Unicode scalar".into());
+            };
+            let s = format!("safe{ch}value");
+            assert!(matches!(
+                reject_executable_expression("test.key", &s),
+                Err(PolicyError::ForbiddenExecutableExpression(_))
+            ));
+        }
+        // Adjacent non-control scalar values (e.g. U+00A0 NBSP or ordinary BMP letters) stay valid.
+        let Some(nbsp) = char::from_u32(0x00A0) else {
+            return Err("expected valid Unicode scalar".into());
+        };
+        reject_executable_expression("test.key", &format!("ok{nbsp}text\n\tline"))?;
 
         // Exact MAX_RESOURCE_PINS_PER_REVISION (128), MAX_SETTINGS_PER_REVISION (256),
         // MAX_COMPLIANCE_MAPPINGS_PER_SETTING (64), and MAX_SET_ELEMENTS (256) all round-trip.
