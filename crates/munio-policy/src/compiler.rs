@@ -8,23 +8,24 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use munio_contracts::digest::Sha256Digest;
+use munio_contracts::digest::{DOMAIN_POLICY_EFFECTIVE_VALUE_SHA256_TAG, Sha256Digest};
 use munio_contracts::ids::{PrincipalId, TenantId, is_canonical_identifier};
 use munio_contracts::mcj1::JsonValue;
 use munio_contracts::plan::{
     ActionKind, CompiledPlan, PLAN_SCHEMA_VERSION, PlanAction, PlanSnapshot,
 };
-use munio_crypto::digest::sha256;
+use munio_crypto::digest::{try_sha256, try_sha256_domain};
 use munio_kernel::merge::{
-    Contribution, EffectDecision, EliminatedContribution, ExclusiveRootContribution, MergeOperator,
-    PartialOrder, PrecedenceKey, SettingContext, deny_overrides, first_root_exclusive,
-    intersection, most_restrictive, ordered_last_writer, union,
+    Contribution, EffectDecision, EliminatedContribution, EliminationReason,
+    ExclusiveRootContribution, MergeError, MergeOperator, PartialOrder, PrecedenceKey,
+    SettingContext, deny_overrides, first_root_exclusive, intersection, most_restrictive,
+    ordered_last_writer, union,
 };
 use munio_kernel::planner::compile_plan;
 
 use crate::document::{
     AttributeValue, PolicyLifecycleMode, PolicyRevision, PolicySetting, PolicyValue,
-    PredictionFidelity, ResourceMechanism, UnassignBehavior,
+    PredictionFidelity, ResourceMechanism, ResourceSchemaPin, UnassignBehavior,
 };
 use crate::error::PolicyError;
 use crate::scope::{PolicyAssignment, ScopeResolution, ScopeTree};
@@ -226,13 +227,20 @@ pub struct CompiledSetting {
     pub owner: String,
     /// Pinned resource identifier.
     pub resource_id: String,
+    /// Pinned resource schema semantic version string.
+    pub schema_version: String,
+    /// Pinned resource schema SHA-256 digest.
+    pub schema_digest: Sha256Digest,
     /// Prediction fidelity from the pinned resource schema.
     pub prediction_fidelity: PredictionFidelity,
     /// Whether the pinned resource is assertion-only.
     pub assertion_only: bool,
+    /// Whether the pinned resource supports `delete`.
+    pub supports_delete: bool,
     /// Effective merged value.
     pub effective_value: PolicyValue,
-    /// SHA-256 digest of the canonical MCJ-1 encoding of `effective_value`.
+    /// Domain-separated SHA-256 digest of the canonical MCJ-1 encoding of `effective_value`
+    /// under [`DOMAIN_POLICY_EFFECTIVE_VALUE_SHA256_TAG`].
     pub effective_value_digest: Sha256Digest,
     /// Precedence keys of winning active contributions.
     pub winning_keys: Vec<PrecedenceKey<String>>,
@@ -240,6 +248,106 @@ pub struct CompiledSetting {
     pub eliminated: Vec<EliminatedContribution<String>>,
     /// Compliance control mappings aggregated from winning contributions.
     pub compliance_mappings: BTreeSet<String>,
+}
+
+impl CompiledSetting {
+    /// Reconstruct the complete [`ResourceSchemaPin`] bound into this compiled setting.
+    #[must_use]
+    pub fn resource_schema_pin(&self) -> ResourceSchemaPin {
+        ResourceSchemaPin {
+            resource_id: self.resource_id.clone(),
+            schema_version: self.schema_version.clone(),
+            schema_digest: self.schema_digest,
+            assertion_only: self.assertion_only,
+            supports_delete: self.supports_delete,
+            prediction_fidelity: self.prediction_fidelity,
+        }
+    }
+}
+
+/// Verify that a resolved resource implementation matches the full [`ResourceSchemaPin`] bound
+/// into a compiled setting before executing any action.
+///
+/// # Errors
+///
+/// Returns [`PolicyError::ResourceSchemaPinMismatch`] if any field of `resolved` differs from
+/// `expected`.
+pub fn verify_resource_schema_pin(
+    expected: &ResourceSchemaPin,
+    resolved: &ResourceSchemaPin,
+) -> Result<(), PolicyError> {
+    if resolved.resource_id != expected.resource_id {
+        return Err(PolicyError::ResourceSchemaPinMismatch {
+            resource_id: expected.resource_id.clone(),
+            reason: format!(
+                "resource_id mismatch: expected `{}`, resolved `{}`",
+                expected.resource_id, resolved.resource_id
+            ),
+        });
+    }
+    if resolved.schema_version != expected.schema_version {
+        return Err(PolicyError::ResourceSchemaPinMismatch {
+            resource_id: expected.resource_id.clone(),
+            reason: format!(
+                "schema_version mismatch: expected `{}`, resolved `{}`",
+                expected.schema_version, resolved.schema_version
+            ),
+        });
+    }
+    if resolved.schema_digest != expected.schema_digest {
+        return Err(PolicyError::ResourceSchemaPinMismatch {
+            resource_id: expected.resource_id.clone(),
+            reason: "schema_digest mismatch".to_owned(),
+        });
+    }
+    if resolved.assertion_only != expected.assertion_only {
+        return Err(PolicyError::ResourceSchemaPinMismatch {
+            resource_id: expected.resource_id.clone(),
+            reason: format!(
+                "assertion_only mismatch: expected {}, resolved {}",
+                expected.assertion_only, resolved.assertion_only
+            ),
+        });
+    }
+    if resolved.supports_delete != expected.supports_delete {
+        return Err(PolicyError::ResourceSchemaPinMismatch {
+            resource_id: expected.resource_id.clone(),
+            reason: format!(
+                "supports_delete mismatch: expected {}, resolved {}",
+                expected.supports_delete, resolved.supports_delete
+            ),
+        });
+    }
+    if resolved.prediction_fidelity != expected.prediction_fidelity {
+        return Err(PolicyError::ResourceSchemaPinMismatch {
+            resource_id: expected.resource_id.clone(),
+            reason: format!(
+                "prediction_fidelity mismatch: expected `{}`, resolved `{}`",
+                expected.prediction_fidelity.as_str(),
+                resolved.prediction_fidelity.as_str()
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Provenance record for a setting group whose contributions were all eliminated by
+/// `block_inheritance`, leaving no active effective setting while allowing unrelated keys and
+/// unassignment planning to proceed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EliminatedSetting {
+    /// Canonical setting key.
+    pub setting_key: String,
+    /// Declared device or user context.
+    pub context: SettingContext,
+    /// Target OS configuration mechanism.
+    pub mechanism: ResourceMechanism,
+    /// Merge operator declared on the eliminated group.
+    pub merge_operator: MergeOperator,
+    /// Pinned resource identifier.
+    pub resource_id: String,
+    /// Eliminated contributions in canonical precedence order.
+    pub eliminated: Vec<EliminatedContribution<String>>,
 }
 
 /// Complete deterministic output of [`compile_policy_plan`].
@@ -257,17 +365,22 @@ pub struct CompiledPolicyBundle {
     pub scope_resolution: ScopeResolution,
     /// Effective merged settings keyed by canonical setting key.
     pub effective_settings: BTreeMap<String, CompiledSetting>,
+    /// Settings whose contributions were completely eliminated by `block_inheritance`, keyed by
+    /// canonical setting key.
+    pub eliminated_settings: BTreeMap<String, EliminatedSetting>,
     /// Unassignment diagnostics for settings removed since prior convergence.
     pub unassign_diagnostics: Vec<UnassignDiagnostic>,
     /// Kernel-normalized canonical [`CompiledPlan`].
     pub compiled_plan: CompiledPlan,
-    /// SHA-256 digest of [`CompiledPlan::canonical_bytes`].
+    /// Raw SHA-256 digest of [`CompiledPlan::canonical_bytes`] (preserving the canonical plan
+    /// digest contract via checked [`try_sha256`]).
     pub plan_digest: Sha256Digest,
 }
 
 impl CompiledPolicyBundle {
     /// Produce a deterministic human- and machine-readable explain summary of winning and
-    /// eliminated contributions per setting.
+    /// eliminated contributions per setting (including settings fully eliminated by
+    /// `block_inheritance`).
     #[must_use]
     pub fn explain_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
@@ -286,8 +399,65 @@ impl CompiledPolicyBundle {
                 setting.eliminated.len()
             ));
         }
+        for (key, elim) in &self.eliminated_settings {
+            lines.push(format!(
+                "setting={key} op={} mechanism={} status=eliminated eliminated={}",
+                elim.merge_operator.as_str(),
+                elim.mechanism.as_str(),
+                elim.eliminated.len()
+            ));
+        }
         lines
     }
+}
+
+/// Opt-in strict gate rejecting a compiled bundle when any assignment skipped with
+/// [`crate::scope::AssignmentSkipReason::PredicateUnknown`] references a policy containing a restrictive merge
+/// operator ([`MergeOperator::DenyOverrides`], [`MergeOperator::Intersection`], or
+/// [`MergeOperator::MostRestrictive`]) or an unavailable revision.
+///
+/// # Errors
+///
+/// Returns [`PolicyError::InvalidPredicate`] if any unknown-predicate assignment could have
+/// contributed a restrictive constraint.
+pub fn verify_no_unknown_restrictive_assignments(
+    bundle: &CompiledPolicyBundle,
+    assignments: &[PolicyAssignment],
+    revisions: &BTreeMap<(String, u64), PolicyRevision>,
+) -> Result<(), PolicyError> {
+    for skipped in bundle.scope_resolution.unknown_predicate_assignments() {
+        let Some(assignment) = assignments
+            .iter()
+            .find(|a| a.assignment_id == skipped.assignment_id)
+        else {
+            return Err(PolicyError::InvalidPredicate(format!(
+                "unknown-predicate assignment `{}` not found in assignment list",
+                skipped.assignment_id
+            )));
+        };
+        let rev_key = (assignment.policy_id.clone(), assignment.policy_revision);
+        let Some(rev) = revisions.get(&rev_key) else {
+            return Err(PolicyError::InvalidPredicate(format!(
+                "unknown-predicate assignment `{}` references unavailable revision `{}@{}`",
+                skipped.assignment_id, assignment.policy_id, assignment.policy_revision
+            )));
+        };
+        let has_restrictive = rev.settings.values().any(|s| {
+            matches!(
+                s.merge_operator,
+                MergeOperator::DenyOverrides
+                    | MergeOperator::Intersection
+                    | MergeOperator::MostRestrictive
+            )
+        });
+        if has_restrictive {
+            return Err(PolicyError::InvalidPredicate(format!(
+                "unknown target predicate skipped restrictive assignment `{}` (`{}@{}`)",
+                skipped.assignment_id, assignment.policy_id, assignment.policy_revision
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Enforce device security restriction dominance over a user entitlement decision.
@@ -306,9 +476,12 @@ struct CollectedContribution<'a> {
     precedence: PrecedenceKey<String>,
     enforced: bool,
     setting: &'a PolicySetting,
-    schema_digest: Sha256Digest,
-    assertion_only: bool,
-    prediction_fidelity: PredictionFidelity,
+    schema_pin: &'a ResourceSchemaPin,
+}
+
+enum SettingGroupOutcome {
+    Active(Box<CompiledSetting>),
+    Eliminated(EliminatedSetting),
 }
 
 /// Deterministically compile resolved policy assignments into a kernel-normalized
@@ -403,22 +576,27 @@ pub fn compile_policy_plan(
                     precedence: matched.precedence.clone(),
                     enforced: matched.enforced,
                     setting,
-                    schema_digest: pin.schema_digest,
-                    assertion_only: pin.assertion_only,
-                    prediction_fidelity: pin.prediction_fidelity,
+                    schema_pin: pin,
                 });
         }
     }
 
     let mut effective_settings = BTreeMap::new();
+    let mut eliminated_settings = BTreeMap::new();
     for (setting_key, contribs) in grouped {
-        let compiled = merge_setting_group(
+        match merge_setting_group(
             &setting_key,
             &contribs,
             scope_resolution.block_inheritance_depth,
             req.partial_orders,
-        )?;
-        effective_settings.insert(setting_key, compiled);
+        )? {
+            SettingGroupOutcome::Active(compiled) => {
+                effective_settings.insert(setting_key, *compiled);
+            }
+            SettingGroupOutcome::Eliminated(eliminated) => {
+                eliminated_settings.insert(setting_key, eliminated);
+            }
+        }
     }
 
     // Handle unassignment for previously managed settings absent from current effective settings.
@@ -550,6 +728,22 @@ pub fn compile_policy_plan(
             JsonValue::String(compiled.resource_id.clone()),
         );
         extra.insert(
+            "schema_version".to_owned(),
+            JsonValue::String(compiled.schema_version.clone()),
+        );
+        extra.insert(
+            "schema_digest".to_owned(),
+            JsonValue::String(compiled.schema_digest.to_hex()),
+        );
+        extra.insert(
+            "assertion_only".to_owned(),
+            JsonValue::Bool(compiled.assertion_only),
+        );
+        extra.insert(
+            "supports_delete".to_owned(),
+            JsonValue::Bool(compiled.supports_delete),
+        );
+        extra.insert(
             "prediction_fidelity".to_owned(),
             JsonValue::String(compiled.prediction_fidelity.as_str().to_owned()),
         );
@@ -600,7 +794,7 @@ pub fn compile_policy_plan(
     };
 
     let compiled_plan = compile_plan(snapshot).map_err(PolicyError::Kernel)?;
-    let plan_digest = sha256(compiled_plan.canonical_bytes());
+    let plan_digest = try_sha256(compiled_plan.canonical_bytes()).map_err(PolicyError::Digest)?;
 
     Ok(CompiledPolicyBundle {
         tenant_id: req.tenant_id.clone(),
@@ -609,6 +803,7 @@ pub fn compile_policy_plan(
         drift_schedule: req.drift_schedule,
         scope_resolution,
         effective_settings,
+        eliminated_settings,
         unassign_diagnostics,
         compiled_plan,
         plan_digest,
@@ -620,7 +815,7 @@ fn merge_setting_group(
     contribs: &[CollectedContribution<'_>],
     block_depth: Option<u32>,
     partial_orders: &BTreeMap<String, PartialOrder>,
-) -> Result<CompiledSetting, PolicyError> {
+) -> Result<SettingGroupOutcome, PolicyError> {
     let Some(first) = contribs.first() else {
         return Err(PolicyError::InvalidDocument(format!(
             "setting `{setting_key}` has no contributions"
@@ -632,7 +827,7 @@ fn merge_setting_group(
     let expected_mechanism = first.setting.mechanism;
     let expected_resource_id = first.setting.resource_id.as_str();
 
-    // Enforce mechanism coexistence and homogeneous operator/context across assignments.
+    // Enforce mechanism coexistence and homogeneous operator/pin across assignments.
     for item in contribs.iter().skip(1) {
         if item.setting.merge_operator != expected_operator {
             return Err(PolicyError::MechanismOwnershipConflict {
@@ -659,10 +854,7 @@ fn merge_setting_group(
                 ),
             });
         }
-        if item.schema_digest != first.schema_digest
-            || item.assertion_only != first.assertion_only
-            || item.prediction_fidelity != first.prediction_fidelity
-        {
+        if item.schema_pin != first.schema_pin {
             return Err(PolicyError::MechanismOwnershipConflict {
                 setting_key: setting_key.to_owned(),
                 reason: format!(
@@ -685,6 +877,53 @@ fn merge_setting_group(
                 ),
             });
         }
+    }
+
+    // If every contribution in this group is non-enforced above `block_depth`, record total
+    // inheritance elimination with full provenance rather than aborting unrelated keys.
+    if let Some(bd) = block_depth
+        && contribs
+            .iter()
+            .all(|c| !c.enforced && c.precedence.scope_depth < bd)
+    {
+        for item in contribs {
+            if item.setting.context != expected_context {
+                return Err(PolicyError::Merge {
+                    setting_key: setting_key.to_owned(),
+                    source: MergeError::ContextMismatch {
+                        expected: expected_context,
+                        found: item.setting.context,
+                    },
+                });
+            }
+        }
+        let mut keys: Vec<PrecedenceKey<String>> =
+            contribs.iter().map(|c| c.precedence.clone()).collect();
+        keys.sort();
+        for pair in keys.windows(2) {
+            if pair[0] == pair[1] {
+                return Err(PolicyError::Merge {
+                    setting_key: setting_key.to_owned(),
+                    source: MergeError::DuplicatePrecedence,
+                });
+            }
+        }
+        let eliminated = keys
+            .into_iter()
+            .map(|key| EliminatedContribution {
+                key,
+                enforced: false,
+                reason: EliminationReason::BlockedInheritance,
+            })
+            .collect();
+        return Ok(SettingGroupOutcome::Eliminated(EliminatedSetting {
+            setting_key: setting_key.to_owned(),
+            context: expected_context,
+            mechanism: expected_mechanism,
+            merge_operator: expected_operator,
+            resource_id: expected_resource_id.to_owned(),
+            eliminated,
+        }));
     }
 
     let mut compliance_mappings = BTreeSet::new();
@@ -883,23 +1122,30 @@ fn merge_setting_group(
         .to_json_value()
         .to_canonical_string()
         .map_err(PolicyError::Mcj1)?;
-    let effective_value_digest = sha256(canonical_val.as_bytes());
+    let effective_value_digest = try_sha256_domain(
+        DOMAIN_POLICY_EFFECTIVE_VALUE_SHA256_TAG,
+        canonical_val.as_bytes(),
+    )
+    .map_err(PolicyError::Digest)?;
 
-    Ok(CompiledSetting {
+    Ok(SettingGroupOutcome::Active(Box::new(CompiledSetting {
         setting_key: setting_key.to_owned(),
         context: expected_context,
         mechanism: expected_mechanism,
         merge_operator: expected_operator,
         owner: effective_owner,
         resource_id: expected_resource_id.to_owned(),
-        prediction_fidelity: first.prediction_fidelity,
-        assertion_only: first.assertion_only,
+        schema_version: first.schema_pin.schema_version.clone(),
+        schema_digest: first.schema_pin.schema_digest,
+        prediction_fidelity: first.schema_pin.prediction_fidelity,
+        assertion_only: first.schema_pin.assertion_only,
+        supports_delete: first.schema_pin.supports_delete,
         effective_value,
         effective_value_digest,
         winning_keys,
         eliminated,
         compliance_mappings,
-    })
+    })))
 }
 
 const fn requires_single_mechanism_owner(mechanism: ResourceMechanism) -> bool {
@@ -942,6 +1188,7 @@ mod tests {
     use super::*;
     use crate::document::{POLICY_CONTRACT_VERSION, PolicyLayer, ResourceSchemaPin};
     use crate::scope::{ScopeKind, ScopeNode};
+    use munio_crypto::digest::sha256;
 
     fn tenant_a() -> TenantId {
         match TenantId::parse("11111111-1111-4111-8111-111111111111") {
@@ -1021,6 +1268,38 @@ mod tests {
             settings: smap,
             critical_extensions: BTreeSet::new(),
         })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test fixture builder for a single-setting PolicyRevision"
+    )]
+    fn single_setting_rev(
+        policy_id: &str,
+        revision: u64,
+        key: &str,
+        value: PolicyValue,
+        merge_operator: MergeOperator,
+        mechanism: ResourceMechanism,
+        owner: &str,
+        resource_id: &str,
+    ) -> Result<PolicyRevision, Box<dyn std::error::Error>> {
+        let mut rev = make_revision(
+            policy_id,
+            vec![PolicySetting {
+                key: key.to_owned(),
+                value,
+                context: SettingContext::Device,
+                mechanism,
+                merge_operator,
+                owner: owner.to_owned(),
+                unassign_behavior: UnassignBehavior::Persist,
+                resource_id: resource_id.to_owned(),
+                compliance_mappings: vec![],
+            }],
+        )?;
+        rev.revision = revision;
+        Ok(rev)
     }
 
     #[test]
@@ -1983,6 +2262,22 @@ mod tests {
     fn merge_setting_group_rejects_conflicts_mismatches_and_unknown_partial_orders()
     -> Result<(), Box<dyn std::error::Error>> {
         let digest = sha256(b"schema");
+        let pin_r1 = ResourceSchemaPin {
+            resource_id: "r1".to_owned(),
+            schema_version: "1.0.0".to_owned(),
+            schema_digest: digest,
+            assertion_only: false,
+            supports_delete: true,
+            prediction_fidelity: PredictionFidelity::Native,
+        };
+        let pin_r2 = ResourceSchemaPin {
+            resource_id: "r2".to_owned(),
+            schema_version: "1.0.0".to_owned(),
+            schema_digest: digest,
+            assertion_only: false,
+            supports_delete: true,
+            prediction_fidelity: PredictionFidelity::Native,
+        };
         let empty_orders = BTreeMap::new();
 
         // Empty contributions
@@ -2040,17 +2335,13 @@ mod tests {
                 precedence: p0.clone(),
                 enforced: false,
                 setting: &s_op1,
-                schema_digest: digest,
-                assertion_only: false,
-                prediction_fidelity: PredictionFidelity::Native,
+                schema_pin: &pin_r1,
             },
             CollectedContribution {
                 precedence: p1.clone(),
                 enforced: false,
                 setting: &s_op2,
-                schema_digest: digest,
-                assertion_only: false,
-                prediction_fidelity: PredictionFidelity::Native,
+                schema_pin: &pin_r1,
             },
         ];
         assert!(matches!(
@@ -2072,17 +2363,13 @@ mod tests {
                 precedence: p0.clone(),
                 enforced: false,
                 setting: &s_op1,
-                schema_digest: digest,
-                assertion_only: false,
-                prediction_fidelity: PredictionFidelity::Native,
+                schema_pin: &pin_r1,
             },
             CollectedContribution {
                 precedence: p1.clone(),
                 enforced: false,
                 setting: &s_mech2,
-                schema_digest: digest,
-                assertion_only: false,
-                prediction_fidelity: PredictionFidelity::Native,
+                schema_pin: &pin_r1,
             },
         ];
         assert!(matches!(
@@ -2104,17 +2391,13 @@ mod tests {
                 precedence: p0.clone(),
                 enforced: false,
                 setting: &s_op1,
-                schema_digest: digest,
-                assertion_only: false,
-                prediction_fidelity: PredictionFidelity::Native,
+                schema_pin: &pin_r1,
             },
             CollectedContribution {
                 precedence: p1.clone(),
                 enforced: false,
                 setting: &s_res2,
-                schema_digest: digest,
-                assertion_only: false,
-                prediction_fidelity: PredictionFidelity::Native,
+                schema_pin: &pin_r2,
             },
         ];
         assert!(matches!(
@@ -2144,17 +2427,13 @@ mod tests {
                 precedence: p0.clone(),
                 enforced: false,
                 setting: &s_ddm1,
-                schema_digest: digest,
-                assertion_only: false,
-                prediction_fidelity: PredictionFidelity::Native,
+                schema_pin: &pin_r1,
             },
             CollectedContribution {
                 precedence: p1.clone(),
                 enforced: false,
                 setting: &s_ddm2,
-                schema_digest: digest,
-                assertion_only: false,
-                prediction_fidelity: PredictionFidelity::Native,
+                schema_pin: &pin_r1,
             },
         ];
         assert!(matches!(
@@ -2184,17 +2463,13 @@ mod tests {
                 precedence: p0.clone(),
                 enforced: true,
                 setting: &s_enf1,
-                schema_digest: digest,
-                assertion_only: false,
-                prediction_fidelity: PredictionFidelity::Native,
+                schema_pin: &pin_r1,
             },
             CollectedContribution {
                 precedence: p1.clone(),
                 enforced: true,
                 setting: &s_enf2,
-                schema_digest: digest,
-                assertion_only: false,
-                prediction_fidelity: PredictionFidelity::Native,
+                schema_pin: &pin_r1,
             },
         ];
         assert!(matches!(
@@ -2221,9 +2496,7 @@ mod tests {
                 precedence: p0.clone(),
                 enforced: false,
                 setting: &s_bad,
-                schema_digest: digest,
-                assertion_only: false,
-                prediction_fidelity: PredictionFidelity::Native,
+                schema_pin: &pin_r1,
             }];
             let res = merge_setting_group("k", &c_bad, None, &empty_orders);
             assert!(expected_err_doc && matches!(res, Err(PolicyError::InvalidDocument(_))));
@@ -2263,17 +2536,13 @@ mod tests {
                     precedence: p0.clone(),
                     enforced: false,
                     setting: &s1,
-                    schema_digest: digest,
-                    assertion_only: false,
-                    prediction_fidelity: PredictionFidelity::Native,
+                    schema_pin: &pin_r1,
                 },
                 CollectedContribution {
                     precedence: p1.clone(),
                     enforced: false,
                     setting: &s2,
-                    schema_digest: digest,
-                    assertion_only: false,
-                    prediction_fidelity: PredictionFidelity::Native,
+                    schema_pin: &pin_r1,
                 },
             ];
             assert!(matches!(
@@ -2298,9 +2567,7 @@ mod tests {
             precedence: p0.clone(),
             enforced: false,
             setting: &s_po1,
-            schema_digest: digest,
-            assertion_only: false,
-            prediction_fidelity: PredictionFidelity::Native,
+            schema_pin: &pin_r1,
         }];
         assert!(matches!(
             merge_setting_group("k", &c_po_unknown, None, &empty_orders),
@@ -2324,17 +2591,13 @@ mod tests {
                 precedence: p0.clone(),
                 enforced: false,
                 setting: &s_po1,
-                schema_digest: digest,
-                assertion_only: false,
-                prediction_fidelity: PredictionFidelity::Native,
+                schema_pin: &pin_r1,
             },
             CollectedContribution {
                 precedence: p1.clone(),
                 enforced: false,
                 setting: &s_non_rank,
-                schema_digest: digest,
-                assertion_only: false,
-                prediction_fidelity: PredictionFidelity::Native,
+                schema_pin: &pin_r1,
             },
         ];
         assert!(matches!(
@@ -2358,17 +2621,13 @@ mod tests {
                 precedence: p0.clone(),
                 enforced: false,
                 setting: &s_po1,
-                schema_digest: digest,
-                assertion_only: false,
-                prediction_fidelity: PredictionFidelity::Native,
+                schema_pin: &pin_r1,
             },
             CollectedContribution {
                 precedence: p1.clone(),
                 enforced: false,
                 setting: &s_po_other,
-                schema_digest: digest,
-                assertion_only: false,
-                prediction_fidelity: PredictionFidelity::Native,
+                schema_pin: &pin_r1,
             },
         ];
         assert!(matches!(
@@ -2392,17 +2651,13 @@ mod tests {
                 precedence: p0,
                 enforced: false,
                 setting: &s_po1,
-                schema_digest: digest,
-                assertion_only: false,
-                prediction_fidelity: PredictionFidelity::Native,
+                schema_pin: &pin_r1,
             },
             CollectedContribution {
                 precedence: p1,
                 enforced: false,
                 setting: &s_po_incomp,
-                schema_digest: digest,
-                assertion_only: false,
-                prediction_fidelity: PredictionFidelity::Native,
+                schema_pin: &pin_r1,
             },
         ];
         assert!(matches!(
@@ -2553,6 +2808,18 @@ mod tests {
         // Single-field prediction_fidelity mismatch in merge_setting_group must conflict even when
         // schema_digest and assertion_only match.
         let digest = sha256(b"same-schema");
+        let pin_native = ResourceSchemaPin {
+            resource_id: setting.resource_id.clone(),
+            schema_version: "1.0.0".to_owned(),
+            schema_digest: digest,
+            assertion_only: false,
+            supports_delete: true,
+            prediction_fidelity: PredictionFidelity::Native,
+        };
+        let pin_synth = ResourceSchemaPin {
+            prediction_fidelity: PredictionFidelity::SynthesizedFromTest,
+            ..pin_native.clone()
+        };
         let p0 = PrecedenceKey {
             scope_depth: 0,
             link_order: 1,
@@ -2568,22 +2835,674 @@ mod tests {
                 precedence: p0,
                 enforced: false,
                 setting: &setting,
-                schema_digest: digest,
-                assertion_only: false,
-                prediction_fidelity: PredictionFidelity::Native,
+                schema_pin: &pin_native,
             },
             CollectedContribution {
                 precedence: p1,
                 enforced: false,
                 setting: &setting,
-                schema_digest: digest,
-                assertion_only: false,
-                prediction_fidelity: PredictionFidelity::SynthesizedFromTest,
+                schema_pin: &pin_synth,
             },
         ];
         assert!(matches!(
             merge_setting_group("linux.sysctl.aslr", &fidelity_mismatch, None, &empty_orders),
             Err(PolicyError::MechanismOwnershipConflict { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn schema_pin_identity_changes_plan_bytes_and_verifier_rejects_any_field_drift()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tree = sample_tree()?;
+        let empty_schema = BTreeSet::new();
+        let empty_facts = BTreeMap::new();
+        let empty_orders = BTreeMap::new();
+
+        let base_rev = single_setting_rev(
+            "pol.pin",
+            1,
+            "linux.sysctl.aslr",
+            PolicyValue::Int(2),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "munio.res.linux.sysctl",
+        )?;
+
+        let mut rev_version_changed = base_rev.clone();
+        if let Some(pin) = rev_version_changed
+            .resource_pins
+            .get_mut("munio.res.linux.sysctl")
+        {
+            pin.schema_version = "2.0.0".to_owned();
+        }
+
+        let mut rev_digest_changed = base_rev.clone();
+        if let Some(pin) = rev_digest_changed
+            .resource_pins
+            .get_mut("munio.res.linux.sysctl")
+        {
+            pin.schema_digest = sha256(b"alternate-schema-digest");
+        }
+
+        let mut rev_delete_changed = base_rev.clone();
+        if let Some(pin) = rev_delete_changed
+            .resource_pins
+            .get_mut("munio.res.linux.sysctl")
+        {
+            pin.supports_delete = false;
+        }
+
+        let assignments = vec![PolicyAssignment {
+            assignment_id: "assign.pin".to_owned(),
+            tenant_id: tenant_a(),
+            scope_id: "site-hospital".to_owned(),
+            link_order: 1,
+            enforced: false,
+            policy_id: "pol.pin".to_owned(),
+            policy_revision: 1,
+            target_predicate: None,
+        }];
+
+        let compile_with = |rev: PolicyRevision| -> Result<CompiledPolicyBundle, PolicyError> {
+            let mut revisions = BTreeMap::new();
+            revisions.insert(("pol.pin".to_owned(), 1), rev);
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tenant_a(),
+                plan_id: "plan.schema-pin".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                auto_correct_authorization: None,
+                scope_tree: &tree,
+                assignments: &assignments,
+                revisions: &revisions,
+                pinned_schema_attributes: &empty_schema,
+                target_facts: &empty_facts,
+                partial_orders: &empty_orders,
+                prior_managed_settings: &[],
+                drift_schedule: DriftSchedule {
+                    interval_seconds: 300,
+                    jitter_bps: 500,
+                },
+            })
+        };
+
+        let b_base = compile_with(base_rev)?;
+        let b_ver = compile_with(rev_version_changed)?;
+        let b_dig = compile_with(rev_digest_changed)?;
+        let b_del = compile_with(rev_delete_changed)?;
+
+        assert_ne!(
+            b_base.compiled_plan.canonical_bytes(),
+            b_ver.compiled_plan.canonical_bytes()
+        );
+        assert_ne!(b_base.plan_digest, b_ver.plan_digest);
+        assert_ne!(
+            b_base.compiled_plan.canonical_bytes(),
+            b_dig.compiled_plan.canonical_bytes()
+        );
+        assert_ne!(b_base.plan_digest, b_dig.plan_digest);
+        assert_ne!(
+            b_base.compiled_plan.canonical_bytes(),
+            b_del.compiled_plan.canonical_bytes()
+        );
+        assert_ne!(b_base.plan_digest, b_del.plan_digest);
+
+        // Canonical plan digest preserves raw SHA-256 contract; effective_value_digest is
+        // domain-separated under DOMAIN_POLICY_EFFECTIVE_VALUE_SHA256_TAG.
+        assert_eq!(
+            b_base.plan_digest,
+            try_sha256(b_base.compiled_plan.canonical_bytes())?
+        );
+        let setting = b_base
+            .effective_settings
+            .get("linux.sysctl.aslr")
+            .ok_or("missing compiled setting")?;
+        let canonical_val = setting
+            .effective_value
+            .to_json_value()
+            .to_canonical_string()?;
+        assert_eq!(
+            setting.effective_value_digest,
+            try_sha256_domain(
+                DOMAIN_POLICY_EFFECTIVE_VALUE_SHA256_TAG,
+                canonical_val.as_bytes()
+            )?
+        );
+        assert_ne!(
+            setting.effective_value_digest,
+            try_sha256(canonical_val.as_bytes())?
+        );
+
+        let expected_pin = setting.resource_schema_pin();
+        assert_eq!(
+            verify_resource_schema_pin(&expected_pin, &expected_pin),
+            Ok(())
+        );
+
+        // Each individual field drift must fail closed.
+        let mut wrong_id = expected_pin.clone();
+        wrong_id.resource_id = "munio.res.other".to_owned();
+        assert!(matches!(
+            verify_resource_schema_pin(&expected_pin, &wrong_id),
+            Err(PolicyError::ResourceSchemaPinMismatch { .. })
+        ));
+
+        let mut wrong_ver = expected_pin.clone();
+        wrong_ver.schema_version = "9.9.9".to_owned();
+        assert!(matches!(
+            verify_resource_schema_pin(&expected_pin, &wrong_ver),
+            Err(PolicyError::ResourceSchemaPinMismatch { .. })
+        ));
+
+        let mut wrong_dig = expected_pin.clone();
+        wrong_dig.schema_digest = sha256(b"wrong-digest");
+        assert!(matches!(
+            verify_resource_schema_pin(&expected_pin, &wrong_dig),
+            Err(PolicyError::ResourceSchemaPinMismatch { .. })
+        ));
+
+        let mut wrong_assert = expected_pin.clone();
+        wrong_assert.assertion_only = !expected_pin.assertion_only;
+        assert!(matches!(
+            verify_resource_schema_pin(&expected_pin, &wrong_assert),
+            Err(PolicyError::ResourceSchemaPinMismatch { .. })
+        ));
+
+        let mut wrong_del = expected_pin.clone();
+        wrong_del.supports_delete = !expected_pin.supports_delete;
+        assert!(matches!(
+            verify_resource_schema_pin(&expected_pin, &wrong_del),
+            Err(PolicyError::ResourceSchemaPinMismatch { .. })
+        ));
+
+        let mut wrong_fid = expected_pin.clone();
+        wrong_fid.prediction_fidelity = PredictionFidelity::None;
+        assert!(matches!(
+            verify_resource_schema_pin(&expected_pin, &wrong_fid),
+            Err(PolicyError::ResourceSchemaPinMismatch { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn blocked_parent_disjoint_key_is_eliminated_without_aborting_child_or_unassignment()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tree = ScopeTree::new(
+            tenant_a(),
+            vec![
+                ScopeNode {
+                    scope_id: "root".to_owned(),
+                    tenant_id: tenant_a(),
+                    kind: ScopeKind::Tenant,
+                    parent_id: None,
+                    block_inheritance: false,
+                },
+                ScopeNode {
+                    scope_id: "ou-blocked".to_owned(),
+                    tenant_id: tenant_a(),
+                    kind: ScopeKind::Organization,
+                    parent_id: Some("root".to_owned()),
+                    block_inheritance: true,
+                },
+                ScopeNode {
+                    scope_id: "dev-child".to_owned(),
+                    tenant_id: tenant_a(),
+                    kind: ScopeKind::Device,
+                    parent_id: Some("ou-blocked".to_owned()),
+                    block_inheritance: false,
+                },
+            ],
+        )?;
+
+        let parent_rev = single_setting_rev(
+            "pol.parent",
+            1,
+            "setting.parent_only",
+            PolicyValue::Bool(true),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "parent-owner",
+            "munio.res.linux.sysctl",
+        )?;
+        let child_rev = single_setting_rev(
+            "pol.child",
+            1,
+            "setting.child_only",
+            PolicyValue::Int(42),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "child-owner",
+            "munio.res.linux.sysctl",
+        )?;
+
+        let mut revisions = BTreeMap::new();
+        revisions.insert(("pol.parent".to_owned(), 1), parent_rev);
+        revisions.insert(("pol.child".to_owned(), 1), child_rev);
+
+        let assignments = vec![
+            PolicyAssignment {
+                assignment_id: "assign.parent".to_owned(),
+                tenant_id: tenant_a(),
+                scope_id: "root".to_owned(),
+                link_order: 1,
+                enforced: false,
+                policy_id: "pol.parent".to_owned(),
+                policy_revision: 1,
+                target_predicate: None,
+            },
+            PolicyAssignment {
+                assignment_id: "assign.child".to_owned(),
+                tenant_id: tenant_a(),
+                scope_id: "ou-blocked".to_owned(),
+                link_order: 1,
+                enforced: false,
+                policy_id: "pol.child".to_owned(),
+                policy_revision: 1,
+                target_predicate: None,
+            },
+        ];
+
+        let prior = vec![PriorManagedSetting {
+            setting_key: "setting.parent_only".to_owned(),
+            resource_id: "munio.res.linux.sysctl".to_owned(),
+            owner: "parent-owner".to_owned(),
+            unassign_behavior: UnassignBehavior::RemoveOnUnassign,
+            owned_in_ledger: true,
+        }];
+
+        let empty_schema = BTreeSet::new();
+        let empty_facts = BTreeMap::new();
+        let empty_orders = BTreeMap::new();
+
+        let bundle = compile_policy_plan(&PolicyCompileRequest {
+            tenant_id: tenant_a(),
+            plan_id: "plan.blocked-disjoint".to_owned(),
+            target_scope_id: "dev-child".to_owned(),
+            requested_mode: PolicyLifecycleMode::AuditStage,
+            auto_correct_authorization: None,
+            scope_tree: &tree,
+            assignments: &assignments,
+            revisions: &revisions,
+            pinned_schema_attributes: &empty_schema,
+            target_facts: &empty_facts,
+            partial_orders: &empty_orders,
+            prior_managed_settings: &prior,
+            drift_schedule: DriftSchedule {
+                interval_seconds: 300,
+                jitter_bps: 500,
+            },
+        })?;
+
+        assert!(
+            !bundle
+                .effective_settings
+                .contains_key("setting.parent_only")
+        );
+        assert!(bundle.effective_settings.contains_key("setting.child_only"));
+        let elim = bundle
+            .eliminated_settings
+            .get("setting.parent_only")
+            .ok_or("blocked parent key must appear in eliminated_settings")?;
+        assert_eq!(elim.eliminated.len(), 1);
+        assert_eq!(
+            elim.eliminated[0].reason,
+            EliminationReason::BlockedInheritance
+        );
+        assert_eq!(elim.eliminated[0].key.assignment_id, "assign.parent");
+        assert!(
+            bundle
+                .explain_lines()
+                .iter()
+                .any(|l| l.contains("setting=setting.parent_only")
+                    && l.contains("status=eliminated"))
+        );
+        assert!(matches!(
+            bundle.unassign_diagnostics.as_slice(),
+            [UnassignDiagnostic::RevertPlanned { setting_key, .. }]
+                if setting_key == "setting.parent_only"
+        ));
+
+        // Enforced parent assignment on the same disjoint key survives block_inheritance.
+        let mut enforced_assignments = assignments;
+        enforced_assignments[0].enforced = true;
+        let enforced_bundle = compile_policy_plan(&PolicyCompileRequest {
+            tenant_id: tenant_a(),
+            plan_id: "plan.enforced-disjoint".to_owned(),
+            target_scope_id: "dev-child".to_owned(),
+            requested_mode: PolicyLifecycleMode::AuditStage,
+            auto_correct_authorization: None,
+            scope_tree: &tree,
+            assignments: &enforced_assignments,
+            revisions: &revisions,
+            pinned_schema_attributes: &empty_schema,
+            target_facts: &empty_facts,
+            partial_orders: &empty_orders,
+            prior_managed_settings: &prior,
+            drift_schedule: DriftSchedule {
+                interval_seconds: 300,
+                jitter_bps: 500,
+            },
+        })?;
+        assert!(
+            enforced_bundle
+                .effective_settings
+                .contains_key("setting.parent_only")
+        );
+        assert!(enforced_bundle.eliminated_settings.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_predicate_restrictive_gate_rejects_skipped_restrictive_assignments()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tree = sample_tree()?;
+        let schema_attrs = BTreeSet::from(["os.family".to_owned()]);
+        let empty_facts = BTreeMap::new();
+        let empty_orders = BTreeMap::new();
+
+        let base_rev = single_setting_rev(
+            "pol.base",
+            1,
+            "setting.base",
+            PolicyValue::Bool(true),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "munio.res.linux.sysctl",
+        )?;
+        let deny_rev = single_setting_rev(
+            "pol.deny",
+            1,
+            "setting.deny",
+            PolicyValue::Effect(EffectDecision::Deny),
+            MergeOperator::DenyOverrides,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "munio.res.linux.sysctl",
+        )?;
+        let non_restrictive_rev = single_setting_rev(
+            "pol.opt",
+            1,
+            "setting.opt",
+            PolicyValue::Bool(false),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "munio.res.linux.sysctl",
+        )?;
+
+        let mut revisions = BTreeMap::new();
+        revisions.insert(("pol.base".to_owned(), 1), base_rev);
+        revisions.insert(("pol.deny".to_owned(), 1), deny_rev);
+        revisions.insert(("pol.opt".to_owned(), 1), non_restrictive_rev);
+
+        let pred_unknown = crate::document::TargetPredicate::Eq {
+            attribute: "os.family".to_owned(),
+            expected: AttributeValue::Text("linux".to_owned()),
+        };
+
+        let assignments_non_restrictive = vec![
+            PolicyAssignment {
+                assignment_id: "assign.base".to_owned(),
+                tenant_id: tenant_a(),
+                scope_id: "site-hospital".to_owned(),
+                link_order: 1,
+                enforced: false,
+                policy_id: "pol.base".to_owned(),
+                policy_revision: 1,
+                target_predicate: None,
+            },
+            PolicyAssignment {
+                assignment_id: "assign.opt".to_owned(),
+                tenant_id: tenant_a(),
+                scope_id: "site-hospital".to_owned(),
+                link_order: 2,
+                enforced: false,
+                policy_id: "pol.opt".to_owned(),
+                policy_revision: 1,
+                target_predicate: Some(pred_unknown.clone()),
+            },
+        ];
+
+        let b_ok = compile_policy_plan(&PolicyCompileRequest {
+            tenant_id: tenant_a(),
+            plan_id: "plan.unk-ok".to_owned(),
+            target_scope_id: "dev-01".to_owned(),
+            requested_mode: PolicyLifecycleMode::AuditStage,
+            auto_correct_authorization: None,
+            scope_tree: &tree,
+            assignments: &assignments_non_restrictive,
+            revisions: &revisions,
+            pinned_schema_attributes: &schema_attrs,
+            target_facts: &empty_facts,
+            partial_orders: &empty_orders,
+            prior_managed_settings: &[],
+            drift_schedule: DriftSchedule {
+                interval_seconds: 300,
+                jitter_bps: 500,
+            },
+        })?;
+        assert_eq!(
+            verify_no_unknown_restrictive_assignments(
+                &b_ok,
+                &assignments_non_restrictive,
+                &revisions
+            ),
+            Ok(())
+        );
+
+        let assignments_restrictive = vec![
+            assignments_non_restrictive[0].clone(),
+            PolicyAssignment {
+                assignment_id: "assign.deny".to_owned(),
+                tenant_id: tenant_a(),
+                scope_id: "site-hospital".to_owned(),
+                link_order: 2,
+                enforced: false,
+                policy_id: "pol.deny".to_owned(),
+                policy_revision: 1,
+                target_predicate: Some(pred_unknown),
+            },
+        ];
+        let b_restrictive = compile_policy_plan(&PolicyCompileRequest {
+            tenant_id: tenant_a(),
+            plan_id: "plan.unk-deny".to_owned(),
+            target_scope_id: "dev-01".to_owned(),
+            requested_mode: PolicyLifecycleMode::AuditStage,
+            auto_correct_authorization: None,
+            scope_tree: &tree,
+            assignments: &assignments_restrictive,
+            revisions: &revisions,
+            pinned_schema_attributes: &schema_attrs,
+            target_facts: &empty_facts,
+            partial_orders: &empty_orders,
+            prior_managed_settings: &[],
+            drift_schedule: DriftSchedule {
+                interval_seconds: 300,
+                jitter_bps: 500,
+            },
+        })?;
+        assert!(matches!(
+            verify_no_unknown_restrictive_assignments(
+                &b_restrictive,
+                &assignments_restrictive,
+                &revisions
+            ),
+            Err(PolicyError::InvalidPredicate(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn multiple_blocked_contributions_eliminate_cleanly_and_reject_duplicate_precedence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tree = ScopeTree::new(
+            tenant_a(),
+            vec![
+                ScopeNode {
+                    scope_id: "root".to_owned(),
+                    tenant_id: tenant_a(),
+                    kind: ScopeKind::Tenant,
+                    parent_id: None,
+                    block_inheritance: false,
+                },
+                ScopeNode {
+                    scope_id: "ou-blocked".to_owned(),
+                    tenant_id: tenant_a(),
+                    kind: ScopeKind::Organization,
+                    parent_id: Some("root".to_owned()),
+                    block_inheritance: true,
+                },
+                ScopeNode {
+                    scope_id: "dev-child".to_owned(),
+                    tenant_id: tenant_a(),
+                    kind: ScopeKind::Device,
+                    parent_id: Some("ou-blocked".to_owned()),
+                    block_inheritance: false,
+                },
+            ],
+        )?;
+
+        let rev_a = single_setting_rev(
+            "pol.parent.a",
+            1,
+            "setting.blocked_multi",
+            PolicyValue::Bool(true),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "owner-a",
+            "munio.res.linux.sysctl",
+        )?;
+        let rev_b = single_setting_rev(
+            "pol.parent.b",
+            1,
+            "setting.blocked_multi",
+            PolicyValue::Bool(false),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "owner-b",
+            "munio.res.linux.sysctl",
+        )?;
+        let rev_child = single_setting_rev(
+            "pol.child.active",
+            1,
+            "setting.child_active",
+            PolicyValue::Int(7),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "owner-child",
+            "munio.res.linux.sysctl",
+        )?;
+
+        let mut revisions = BTreeMap::new();
+        revisions.insert(("pol.parent.a".to_owned(), 1), rev_a.clone());
+        revisions.insert(("pol.parent.b".to_owned(), 1), rev_b);
+        revisions.insert(("pol.child.active".to_owned(), 1), rev_child);
+
+        let distinct_blocked = vec![
+            PolicyAssignment {
+                assignment_id: "assign.b".to_owned(),
+                tenant_id: tenant_a(),
+                scope_id: "root".to_owned(),
+                link_order: 2,
+                enforced: false,
+                policy_id: "pol.parent.b".to_owned(),
+                policy_revision: 1,
+                target_predicate: None,
+            },
+            PolicyAssignment {
+                assignment_id: "assign.a".to_owned(),
+                tenant_id: tenant_a(),
+                scope_id: "root".to_owned(),
+                link_order: 1,
+                enforced: false,
+                policy_id: "pol.parent.a".to_owned(),
+                policy_revision: 1,
+                target_predicate: None,
+            },
+            PolicyAssignment {
+                assignment_id: "assign.child".to_owned(),
+                tenant_id: tenant_a(),
+                scope_id: "ou-blocked".to_owned(),
+                link_order: 1,
+                enforced: false,
+                policy_id: "pol.child.active".to_owned(),
+                policy_revision: 1,
+                target_predicate: None,
+            },
+        ];
+
+        let empty_schema = BTreeSet::new();
+        let empty_facts = BTreeMap::new();
+        let empty_orders = BTreeMap::new();
+
+        let bundle = compile_policy_plan(&PolicyCompileRequest {
+            tenant_id: tenant_a(),
+            plan_id: "plan.blocked-multi".to_owned(),
+            target_scope_id: "dev-child".to_owned(),
+            requested_mode: PolicyLifecycleMode::AuditStage,
+            auto_correct_authorization: None,
+            scope_tree: &tree,
+            assignments: &distinct_blocked,
+            revisions: &revisions,
+            pinned_schema_attributes: &empty_schema,
+            target_facts: &empty_facts,
+            partial_orders: &empty_orders,
+            prior_managed_settings: &[],
+            drift_schedule: DriftSchedule {
+                interval_seconds: 300,
+                jitter_bps: 500,
+            },
+        })?;
+        let elim = bundle
+            .eliminated_settings
+            .get("setting.blocked_multi")
+            .ok_or("both blocked contributions must be recorded as eliminated")?;
+        assert_eq!(elim.eliminated.len(), 2);
+        assert_eq!(elim.eliminated[0].key.assignment_id, "assign.a");
+        assert_eq!(elim.eliminated[1].key.assignment_id, "assign.b");
+
+        let setting = rev_a
+            .settings
+            .get("setting.blocked_multi")
+            .ok_or("missing setting in rev_a")?;
+        let pin = rev_a
+            .resource_pins
+            .get(&setting.resource_id)
+            .ok_or("missing pin in rev_a")?;
+        let dup_prec = PrecedenceKey {
+            scope_depth: 0,
+            link_order: 1,
+            assignment_id: "assign.dup".to_owned(),
+        };
+        let dup_contribs = vec![
+            CollectedContribution {
+                precedence: dup_prec.clone(),
+                enforced: false,
+                setting,
+                schema_pin: pin,
+            },
+            CollectedContribution {
+                precedence: dup_prec,
+                enforced: false,
+                setting,
+                schema_pin: pin,
+            },
+        ];
+        let dup_err = merge_setting_group(
+            "setting.blocked_multi",
+            &dup_contribs,
+            Some(1),
+            &empty_orders,
+        );
+        assert!(matches!(
+            dup_err,
+            Err(PolicyError::Merge {
+                source: MergeError::DuplicatePrecedence,
+                ..
+            })
         ));
         Ok(())
     }

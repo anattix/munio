@@ -120,6 +120,59 @@ pub const AUTHZ_ENTITIES_SNAPSHOT_DIGEST_PROFILE: &str =
 pub const DOMAIN_AUTHZ_ENTITIES_SNAPSHOT_SHA256: &[u8] =
     b"munio:authz:entities-snapshot:mcj1:sha256:v1\0";
 
+/// Canonical profile identifier for canonical MCJ-1 policy revision content SHA-256 digests
+/// (domain tag without trailing NUL).
+pub const POLICY_REVISION_CONTENT_DIGEST_PROFILE: &str =
+    "munio:policy:revision-content:mcj1:sha256:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 policy revision content SHA-256 digests.
+pub const DOMAIN_POLICY_REVISION_CONTENT_SHA256: &[u8] =
+    b"munio:policy:revision-content:mcj1:sha256:v1\0";
+
+/// Canonical profile identifier for canonical MCJ-1 policy effective-value SHA-256 digests
+/// (domain tag without trailing NUL).
+pub const POLICY_EFFECTIVE_VALUE_DIGEST_PROFILE: &str =
+    "munio:policy:effective-value:mcj1:sha256:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 policy effective-value SHA-256 digests.
+pub const DOMAIN_POLICY_EFFECTIVE_VALUE_SHA256: &[u8] =
+    b"munio:policy:effective-value:mcj1:sha256:v1\0";
+
+/// Canonical profile identifier for canonical MCJ-1 policy ownership-ledger payload SHA-256
+/// digests (domain tag without trailing NUL).
+pub const POLICY_OWNERSHIP_LEDGER_DIGEST_PROFILE: &str =
+    "munio:policy:ownership-ledger:mcj1:sha256:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 policy ownership-ledger payload SHA-256 digests.
+pub const DOMAIN_POLICY_OWNERSHIP_LEDGER_SHA256: &[u8] =
+    b"munio:policy:ownership-ledger:mcj1:sha256:v1\0";
+
+/// Canonical profile identifier for canonical MCJ-1 policy deletion-receipt proof SHA-256 digests
+/// (domain tag without trailing NUL).
+pub const POLICY_DELETION_RECEIPT_DIGEST_PROFILE: &str =
+    "munio:policy:deletion-receipt:mcj1:sha256:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 policy deletion-receipt proof SHA-256 digests.
+pub const DOMAIN_POLICY_DELETION_RECEIPT_SHA256: &[u8] =
+    b"munio:policy:deletion-receipt:mcj1:sha256:v1\0";
+
+/// Canonical profile identifier for canonical MCJ-1 OSCAL compliance assessment-results export
+/// SHA-256 digests (domain tag without trailing NUL).
+pub const POLICY_COMPLIANCE_EXPORT_DIGEST_PROFILE: &str =
+    "munio:policy:compliance-export:mcj1:sha256:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 OSCAL compliance assessment-results export SHA-256
+/// digests.
+pub const DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256: &[u8] =
+    b"munio:policy:compliance-export:mcj1:sha256:v1\0";
+
+/// Canonical profile identifier for deterministic OSCAL UUID derivation SHA-256 digests
+/// (domain tag without trailing NUL).
+pub const POLICY_OSCAL_UUID_DIGEST_PROFILE: &str = "munio:policy:oscal-uuid:sha256:v1";
+
+/// Domain-separation prefix for deterministic OSCAL UUID derivation SHA-256 digests.
+pub const DOMAIN_POLICY_OSCAL_UUID_SHA256: &[u8] = b"munio:policy:oscal-uuid:sha256:v1\0";
+
 /// Error returned when constructing a [`DomainTag`] from invalid domain-separation bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -241,6 +294,31 @@ pub const DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG: DomainTag<'static> =
 /// digests.
 pub const DOMAIN_AUTHZ_ENTITIES_SNAPSHOT_SHA256_TAG: DomainTag<'static> =
     DomainTag(DOMAIN_AUTHZ_ENTITIES_SNAPSHOT_SHA256);
+
+/// Validated [`DomainTag`] for canonical MCJ-1 policy revision content SHA-256 digests.
+pub const DOMAIN_POLICY_REVISION_CONTENT_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_POLICY_REVISION_CONTENT_SHA256);
+
+/// Validated [`DomainTag`] for canonical MCJ-1 policy effective-value SHA-256 digests.
+pub const DOMAIN_POLICY_EFFECTIVE_VALUE_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_POLICY_EFFECTIVE_VALUE_SHA256);
+
+/// Validated [`DomainTag`] for canonical MCJ-1 policy ownership-ledger payload SHA-256 digests.
+pub const DOMAIN_POLICY_OWNERSHIP_LEDGER_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_POLICY_OWNERSHIP_LEDGER_SHA256);
+
+/// Validated [`DomainTag`] for canonical MCJ-1 policy deletion-receipt proof SHA-256 digests.
+pub const DOMAIN_POLICY_DELETION_RECEIPT_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_POLICY_DELETION_RECEIPT_SHA256);
+
+/// Validated [`DomainTag`] for canonical MCJ-1 OSCAL compliance assessment-results export SHA-256
+/// digests.
+pub const DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256);
+
+/// Validated [`DomainTag`] for deterministic OSCAL UUID derivation SHA-256 digests.
+pub const DOMAIN_POLICY_OSCAL_UUID_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_POLICY_OSCAL_UUID_SHA256);
 
 /// Error returned when parsing a hex-encoded digest string.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -693,6 +771,54 @@ mod tests {
                 profile: AUTHZ_ENTITIES_SNAPSHOT_DIGEST_PROFILE,
                 prefix: DOMAIN_AUTHZ_ENTITIES_SNAPSHOT_SHA256,
                 tag: DOMAIN_AUTHZ_ENTITIES_SNAPSHOT_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "POLICY_REVISION_CONTENT_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_POLICY_REVISION_CONTENT_SHA256",
+                tag_name: "DOMAIN_POLICY_REVISION_CONTENT_SHA256_TAG",
+                profile: POLICY_REVISION_CONTENT_DIGEST_PROFILE,
+                prefix: DOMAIN_POLICY_REVISION_CONTENT_SHA256,
+                tag: DOMAIN_POLICY_REVISION_CONTENT_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "POLICY_EFFECTIVE_VALUE_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_POLICY_EFFECTIVE_VALUE_SHA256",
+                tag_name: "DOMAIN_POLICY_EFFECTIVE_VALUE_SHA256_TAG",
+                profile: POLICY_EFFECTIVE_VALUE_DIGEST_PROFILE,
+                prefix: DOMAIN_POLICY_EFFECTIVE_VALUE_SHA256,
+                tag: DOMAIN_POLICY_EFFECTIVE_VALUE_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "POLICY_OWNERSHIP_LEDGER_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_POLICY_OWNERSHIP_LEDGER_SHA256",
+                tag_name: "DOMAIN_POLICY_OWNERSHIP_LEDGER_SHA256_TAG",
+                profile: POLICY_OWNERSHIP_LEDGER_DIGEST_PROFILE,
+                prefix: DOMAIN_POLICY_OWNERSHIP_LEDGER_SHA256,
+                tag: DOMAIN_POLICY_OWNERSHIP_LEDGER_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "POLICY_DELETION_RECEIPT_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_POLICY_DELETION_RECEIPT_SHA256",
+                tag_name: "DOMAIN_POLICY_DELETION_RECEIPT_SHA256_TAG",
+                profile: POLICY_DELETION_RECEIPT_DIGEST_PROFILE,
+                prefix: DOMAIN_POLICY_DELETION_RECEIPT_SHA256,
+                tag: DOMAIN_POLICY_DELETION_RECEIPT_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "POLICY_COMPLIANCE_EXPORT_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256",
+                tag_name: "DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256_TAG",
+                profile: POLICY_COMPLIANCE_EXPORT_DIGEST_PROFILE,
+                prefix: DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256,
+                tag: DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "POLICY_OSCAL_UUID_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_POLICY_OSCAL_UUID_SHA256",
+                tag_name: "DOMAIN_POLICY_OSCAL_UUID_SHA256_TAG",
+                profile: POLICY_OSCAL_UUID_DIGEST_PROFILE,
+                prefix: DOMAIN_POLICY_OSCAL_UUID_SHA256,
+                tag: DOMAIN_POLICY_OSCAL_UUID_SHA256_TAG,
             },
         ];
 

@@ -6,10 +6,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use munio_contracts::digest::Sha256Digest;
+use munio_contracts::digest::{DOMAIN_POLICY_REVISION_CONTENT_SHA256_TAG, Sha256Digest};
 use munio_contracts::ids::{PrincipalId, TenantId, is_canonical_identifier};
 use munio_contracts::mcj1::{self, JsonValue};
-use munio_crypto::digest::sha256;
+use munio_crypto::digest::try_sha256_domain;
 use munio_kernel::merge::{EffectDecision, MAX_SET_ELEMENTS, MergeOperator, SettingContext};
 
 use crate::error::PolicyError;
@@ -278,7 +278,9 @@ pub enum PolicyValue {
     Bool(bool),
     /// Safe integer value within MCJ-1 bounds (`+/- (2^53 - 1)`).
     Int(i64),
-    /// Constrained static text (free of shell/template interpolation).
+    /// Constrained static text (screened by [`reject_executable_expression`] for common
+    /// interpolation markers; execution safety is enforced downstream by resource-schema-specific
+    /// typed validation and argv/data-only execution boundaries).
     Text(String),
     /// Deduplicated, sorted set of static strings (for `intersection` / `union`).
     StringSet(BTreeSet<String>),
@@ -520,8 +522,16 @@ impl PolicyValue {
     }
 }
 
-/// Reject shell interpolation, command substitution, and template expression markers in static
-/// policy strings.
+/// Reject common template and shell-interpolation marker tokens (`$(`, `${`, `{{`, `}}`, `` ` ``,
+/// NUL) in static policy strings as a data-DSL hygiene guard.
+///
+/// # Security Boundary
+///
+/// This lexical guard is **not** a general command-injection or shell-escaping defense: literal
+/// text may legitimately carry other shell metacharacters, and downstream mechanisms that accept
+/// structured text MUST enforce resource-schema-specific typed validation and pass values strictly
+/// as data (argv/typed APIs) rather than invoking a shell or template expander. Any boundary that
+/// intentionally evaluates expansion syntax must define and test its own strict grammar.
 ///
 /// # Errors
 ///
@@ -843,14 +853,19 @@ impl PolicyRevision {
             .map_err(PolicyError::Mcj1)
     }
 
-    /// Compute the SHA-256 content digest of this revision's canonical MCJ-1 encoding.
+    /// Compute the domain-separated SHA-256 content digest of this revision's canonical MCJ-1
+    /// encoding using [`DOMAIN_POLICY_REVISION_CONTENT_SHA256_TAG`].
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError`] if validation or canonicalization fails.
+    /// Returns [`PolicyError`] if validation, canonicalization, or checked hashing fails.
     pub fn content_digest(&self) -> Result<Sha256Digest, PolicyError> {
         let canonical = self.to_canonical_json()?;
-        Ok(sha256(canonical.as_bytes()))
+        try_sha256_domain(
+            DOMAIN_POLICY_REVISION_CONTENT_SHA256_TAG,
+            canonical.as_bytes(),
+        )
+        .map_err(PolicyError::Digest)
     }
 
     /// Parse and validate a [`PolicyRevision`] from strict JSON (rejecting duplicate keys and
@@ -1528,6 +1543,7 @@ fn eval_eq(observed: Option<&AttributeValue>, expected: &AttributeValue) -> TriB
 #[cfg(test)]
 mod tests {
     use super::*;
+    use munio_crypto::digest::{sha256, try_sha256};
 
     fn sample_revision() -> Result<PolicyRevision, Box<dyn std::error::Error>> {
         let tenant_id = TenantId::parse("11111111-1111-4111-8111-111111111111")?;
@@ -1652,7 +1668,10 @@ mod tests {
         let json = rev.to_canonical_json()?;
         let parsed = PolicyRevision::from_json(&json);
         assert_eq!(parsed, Ok(rev.clone()));
-        assert_eq!(rev.content_digest(), Ok(sha256(json.as_bytes())));
+        let expected_domain =
+            try_sha256_domain(DOMAIN_POLICY_REVISION_CONTENT_SHA256_TAG, json.as_bytes())?;
+        assert_eq!(rev.content_digest(), Ok(expected_domain));
+        assert_ne!(rev.content_digest()?, try_sha256(json.as_bytes())?);
 
         // Duplicate keys rejected by strict MCJ-1 parser.
         let dup_json =

@@ -342,6 +342,16 @@ impl ScopeTree {
     /// Every non-applicable assignment is recorded in [`ScopeResolution::skipped`] with an exact
     /// [`AssignmentSkipReason`] for full auditability.
     ///
+    /// # Security Semantics of [`AssignmentSkipReason::PredicateUnknown`]
+    ///
+    /// A target predicate evaluating to [`TriBool::Unknown`] is fail-closed with respect to
+    /// *matching* that assignment (the assignment is excluded and recorded with
+    /// [`AssignmentSkipReason::PredicateUnknown`]). However, excluding a restrictive assignment
+    /// (such as a `deny-overrides`, `intersection`, or `most-restrictive` policy) when other
+    /// assignments still apply can weaken the resulting configuration. Callers that enforce
+    /// restrictive baselines can inspect [`ScopeResolution::unknown_predicate_assignments`] or
+    /// enable strict compiler rejection for unknown restrictive assignments.
+    ///
     /// # Errors
     ///
     /// Returns [`PolicyError::CrossTenantViolation`] if any assignment belongs to another tenant,
@@ -498,7 +508,10 @@ pub enum AssignmentSkipReason {
     NotInAncestorPath,
     /// Target predicate evaluated definitively to `False`.
     PredicateFalse,
-    /// Target predicate evaluated to `Unknown` (fail-closed non-matching).
+    /// Target predicate evaluated to `Unknown` (fail-closed for matching this assignment; note
+    /// that skipping a restrictive assignment such as `deny-overrides`, `intersection`, or
+    /// `most-restrictive` can weaken the effective configuration when other assignments still
+    /// apply).
     PredicateUnknown,
 }
 
@@ -541,6 +554,17 @@ pub struct ScopeResolution {
     pub matched: Vec<ResolvedAssignment>,
     /// Non-matching assignments with exact exclusion reasons.
     pub skipped: Vec<SkippedAssignment>,
+}
+
+impl ScopeResolution {
+    /// Return all skipped assignments whose target predicate evaluated to [`TriBool::Unknown`].
+    #[must_use]
+    pub fn unknown_predicate_assignments(&self) -> Vec<&SkippedAssignment> {
+        self.skipped
+            .iter()
+            .filter(|entry| entry.reason == AssignmentSkipReason::PredicateUnknown)
+            .collect()
+    }
 }
 
 #[cfg(test)]

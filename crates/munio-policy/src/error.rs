@@ -5,6 +5,7 @@ use std::fmt;
 use munio_contracts::ids::format_escaped_bounded;
 use munio_contracts::mcj1::Mcj1Error;
 use munio_contracts::plan::PlanCodecError;
+use munio_crypto::digest::DigestError;
 use munio_kernel::KernelError;
 use munio_kernel::merge::MergeError;
 
@@ -32,6 +33,15 @@ pub enum PolicyError {
     UnsupportedCriticalExtension(String),
     /// Setting referenced a resource schema that is not pinned in the revision.
     UnpinnedResourceSchema(String),
+    /// Resolved resource implementation metadata did not match the compiled resource schema pin.
+    ResourceSchemaPinMismatch {
+        /// Canonical resource identifier.
+        resource_id: String,
+        /// Exact mismatch description.
+        reason: String,
+    },
+    /// Cryptographic digest operation failed (e.g. FIPS 180-4 input length bound overflow).
+    Digest(DigestError),
     /// Setting value carried an executable or interpolated expression forbidden by the data DSL.
     ForbiddenExecutableExpression(String),
     /// Setting referenced an unknown or invalid partial order for `most-restrictive`.
@@ -107,6 +117,18 @@ impl fmt::Display for PolicyError {
                 let safe = format_escaped_bounded(res, 64);
                 write!(f, "policy: unpinned resource schema `{safe}`")
             }
+            Self::ResourceSchemaPinMismatch {
+                resource_id,
+                reason,
+            } => {
+                let safe_id = format_escaped_bounded(resource_id, 64);
+                let safe_reason = format_escaped_bounded(reason, 128);
+                write!(
+                    f,
+                    "policy: resource schema pin mismatch on `{safe_id}`: {safe_reason}"
+                )
+            }
+            Self::Digest(err) => write!(f, "policy: digest error: {err}"),
             Self::ForbiddenExecutableExpression(key) => {
                 let safe = format_escaped_bounded(key, 64);
                 write!(
@@ -200,6 +222,11 @@ mod tests {
             PolicyError::InvalidDocument("missing settings".to_owned()),
             PolicyError::UnsupportedCriticalExtension("ext.unknown/1".to_owned()),
             PolicyError::UnpinnedResourceSchema("res.firewall/1".to_owned()),
+            PolicyError::ResourceSchemaPinMismatch {
+                resource_id: "res.firewall/1".to_owned(),
+                reason: "schema_digest mismatch".to_owned(),
+            },
+            PolicyError::Digest(DigestError::InputTooLong),
             PolicyError::ForbiddenExecutableExpression("ssh.banner".to_owned()),
             PolicyError::UnknownPartialOrder("po.tls".to_owned()),
             PolicyError::InvalidPredicate("depth exceeded".to_owned()),

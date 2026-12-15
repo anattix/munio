@@ -426,6 +426,134 @@ impl PartialOrder {
     }
 }
 
+trait MergeEntry<K> {
+    fn key(&self) -> &PrecedenceKey<K>;
+    fn context(&self) -> SettingContext;
+    fn enforced(&self) -> bool;
+}
+
+impl<K, V> MergeEntry<K> for Contribution<K, V> {
+    fn key(&self) -> &PrecedenceKey<K> {
+        &self.key
+    }
+
+    fn context(&self) -> SettingContext {
+        self.context
+    }
+
+    fn enforced(&self) -> bool {
+        self.enforced
+    }
+}
+
+impl<K, R, V> MergeEntry<K> for ExclusiveRootContribution<K, R, V> {
+    fn key(&self) -> &PrecedenceKey<K> {
+        &self.key
+    }
+
+    fn context(&self) -> SettingContext {
+        self.context
+    }
+
+    fn enforced(&self) -> bool {
+        self.enforced
+    }
+}
+
+struct FilteredIndices<K> {
+    active: [u8; MAX_MERGE_CONTRIBUTIONS],
+    active_len: usize,
+    eliminated: Vec<EliminatedContribution<K>>,
+}
+
+/// Internal zero-clone filtering helper returning active input indices in canonical precedence
+/// order on the stack alongside eliminated contribution records.
+fn filter_effective_indices<K: Ord + Clone, E: MergeEntry<K>>(
+    contributions: &[E],
+    expected_context: SettingContext,
+    block_inheritance_depth: Option<u32>,
+) -> Result<FilteredIndices<K>, MergeError> {
+    let len = contributions.len();
+    if len == 0 {
+        return Err(MergeError::EmptyContributions);
+    }
+    if len > MAX_MERGE_CONTRIBUTIONS {
+        return Err(MergeError::TooManyContributions {
+            max: MAX_MERGE_CONTRIBUTIONS,
+            found: len,
+        });
+    }
+
+    let mut order = [0_u8; MAX_MERGE_CONTRIBUTIONS];
+    let mut has_enforced = false;
+    for (idx, contrib) in contributions.iter().enumerate() {
+        if contrib.context() != expected_context {
+            return Err(MergeError::ContextMismatch {
+                expected: expected_context,
+                found: contrib.context(),
+            });
+        }
+        has_enforced |= contrib.enforced();
+        order[idx] = u8::try_from(idx).map_err(|_| MergeError::TooManyContributions {
+            max: MAX_MERGE_CONTRIBUTIONS,
+            found: len,
+        })?;
+    }
+
+    // Bounded insertion sort (`len <= MAX_MERGE_CONTRIBUTIONS = 64`): deterministic total order,
+    // rejects duplicate precedence keys inline so ordering is strictly total and permutation-invariant.
+    for i in 1..len {
+        for j in (1..=i).rev() {
+            match contributions[usize::from(order[j - 1])]
+                .key()
+                .cmp(contributions[usize::from(order[j])].key())
+            {
+                core::cmp::Ordering::Greater => order.swap(j - 1, j),
+                core::cmp::Ordering::Equal => return Err(MergeError::DuplicatePrecedence),
+                core::cmp::Ordering::Less => break,
+            }
+        }
+    }
+
+    let mut active = [0_u8; MAX_MERGE_CONTRIBUTIONS];
+    let mut active_len = 0_usize;
+    let mut eliminated = Vec::with_capacity(len);
+
+    for &idx in &order[..len] {
+        let contrib = &contributions[usize::from(idx)];
+        let blocked = match block_inheritance_depth {
+            Some(block_depth) => !contrib.enforced() && contrib.key().scope_depth < block_depth,
+            None => false,
+        };
+        if blocked {
+            eliminated.push(EliminatedContribution {
+                key: contrib.key().clone(),
+                enforced: contrib.enforced(),
+                reason: EliminationReason::BlockedInheritance,
+            });
+        } else if has_enforced && !contrib.enforced() {
+            eliminated.push(EliminatedContribution {
+                key: contrib.key().clone(),
+                enforced: contrib.enforced(),
+                reason: EliminationReason::OverriddenByEnforced,
+            });
+        } else {
+            active[active_len] = idx;
+            active_len += 1;
+        }
+    }
+
+    if active_len == 0 {
+        return Err(MergeError::EmptyContributions);
+    }
+
+    Ok(FilteredIndices {
+        active,
+        active_len,
+        eliminated,
+    })
+}
+
 /// Sort contributions canonically, reject duplicate precedence keys or context mismatches,
 /// apply `block_inheritance_depth`, and enforce ancestor-override rules.
 ///
@@ -438,68 +566,15 @@ pub fn filter_effective_contributions<K: Ord + Clone, V: Clone>(
     expected_context: SettingContext,
     block_inheritance_depth: Option<u32>,
 ) -> Result<InheritanceFilterResult<K, V>, MergeError> {
-    if contributions.is_empty() {
-        return Err(MergeError::EmptyContributions);
+    let FilteredIndices {
+        active: active_idx,
+        active_len,
+        eliminated,
+    } = filter_effective_indices(contributions, expected_context, block_inheritance_depth)?;
+    let mut active = Vec::with_capacity(active_len);
+    for &idx in &active_idx[..active_len] {
+        active.push(contributions[usize::from(idx)].clone());
     }
-    if contributions.len() > MAX_MERGE_CONTRIBUTIONS {
-        return Err(MergeError::TooManyContributions {
-            max: MAX_MERGE_CONTRIBUTIONS,
-            found: contributions.len(),
-        });
-    }
-
-    for contrib in contributions {
-        if contrib.context != expected_context {
-            return Err(MergeError::ContextMismatch {
-                expected: expected_context,
-                found: contrib.context,
-            });
-        }
-    }
-
-    let mut sorted = contributions.to_vec();
-    // Bounded insertion sort (`len <= MAX_MERGE_CONTRIBUTIONS = 64`): deterministic total order,
-    // rejects duplicate precedence keys inline so ordering is strictly total and permutation-invariant.
-    for i in 1..sorted.len() {
-        for j in (1..=i).rev() {
-            match sorted[j - 1].key.cmp(&sorted[j].key) {
-                core::cmp::Ordering::Greater => sorted.swap(j - 1, j),
-                core::cmp::Ordering::Equal => return Err(MergeError::DuplicatePrecedence),
-                core::cmp::Ordering::Less => break,
-            }
-        }
-    }
-
-    let has_enforced = sorted.iter().any(|c| c.enforced);
-    let mut active = Vec::with_capacity(sorted.len());
-    let mut eliminated = Vec::with_capacity(sorted.len());
-
-    for contrib in sorted {
-        let blocked = match block_inheritance_depth {
-            Some(block_depth) => !contrib.enforced && contrib.key.scope_depth < block_depth,
-            None => false,
-        };
-        if blocked {
-            eliminated.push(EliminatedContribution {
-                key: contrib.key,
-                enforced: contrib.enforced,
-                reason: EliminationReason::BlockedInheritance,
-            });
-        } else if has_enforced && !contrib.enforced {
-            eliminated.push(EliminatedContribution {
-                key: contrib.key,
-                enforced: contrib.enforced,
-                reason: EliminationReason::OverriddenByEnforced,
-            });
-        } else {
-            active.push(contrib);
-        }
-    }
-
-    if active.is_empty() {
-        return Err(MergeError::EmptyContributions);
-    }
-
     Ok(InheritanceFilterResult { active, eliminated })
 }
 
@@ -518,20 +593,26 @@ pub fn ordered_last_writer<K: Ord + Clone, V: Eq + Clone>(
     expected_context: SettingContext,
     block_inheritance_depth: Option<u32>,
 ) -> Result<MergeOutcome<K, V>, MergeError> {
-    let InheritanceFilterResult {
-        mut active,
+    let FilteredIndices {
+        active,
+        active_len,
         mut eliminated,
-    } = filter_effective_contributions(contributions, expected_context, block_inheritance_depth)?;
+    } = filter_effective_indices(contributions, expected_context, block_inheritance_depth)?;
+    let active_slice = &active[..active_len];
 
-    if active[0].enforced {
-        let reference = &active[0].value;
-        for contrib in active.iter().skip(1) {
-            if &contrib.value != reference {
+    let first = &contributions[usize::from(active_slice[0])];
+    if first.enforced {
+        let reference = &first.value;
+        for &idx in &active_slice[1..] {
+            if &contributions[usize::from(idx)].value != reference {
                 return Err(MergeError::EnforcedConflict);
             }
         }
         let effective = reference.clone();
-        let winning_keys = active.into_iter().map(|c| c.key).collect();
+        let mut winning_keys = Vec::with_capacity(active_len);
+        for &idx in active_slice {
+            winning_keys.push(contributions[usize::from(idx)].key.clone());
+        }
         return Ok(MergeOutcome {
             effective,
             winning_keys,
@@ -539,20 +620,22 @@ pub fn ordered_last_writer<K: Ord + Clone, V: Eq + Clone>(
         });
     }
 
-    let Some(winner) = active.pop() else {
-        return Err(MergeError::EmptyContributions);
-    };
-    for superseded in active {
+    let (&winner_idx, superseded_indices) = active_slice
+        .split_last()
+        .ok_or(MergeError::EmptyContributions)?;
+    for &idx in superseded_indices {
+        let superseded = &contributions[usize::from(idx)];
         eliminated.push(EliminatedContribution {
-            key: superseded.key,
+            key: superseded.key.clone(),
             enforced: superseded.enforced,
             reason: EliminationReason::SupersededByHigherPrecedence,
         });
     }
+    let winner = &contributions[usize::from(winner_idx)];
 
     Ok(MergeOutcome {
-        effective: winner.value,
-        winning_keys: alloc::vec![winner.key],
+        effective: winner.value.clone(),
+        winning_keys: alloc::vec![winner.key.clone()],
         eliminated,
     })
 }
@@ -570,20 +653,25 @@ pub fn deny_overrides<K: Ord + Clone>(
     expected_context: SettingContext,
     block_inheritance_depth: Option<u32>,
 ) -> Result<MergeOutcome<K, EffectDecision>, MergeError> {
-    let InheritanceFilterResult {
+    let FilteredIndices {
         active,
+        active_len,
         mut eliminated,
-    } = filter_effective_contributions(contributions, expected_context, block_inheritance_depth)?;
+    } = filter_effective_indices(contributions, expected_context, block_inheritance_depth)?;
+    let active_slice = &active[..active_len];
 
-    let has_deny = active.iter().any(|c| c.value == EffectDecision::Deny);
+    let has_deny = active_slice
+        .iter()
+        .any(|&idx| contributions[usize::from(idx)].value == EffectDecision::Deny);
     if has_deny {
-        let mut winning_keys = Vec::with_capacity(active.len());
-        for contrib in active {
+        let mut winning_keys = Vec::with_capacity(active_len);
+        for &idx in active_slice {
+            let contrib = &contributions[usize::from(idx)];
             if contrib.value == EffectDecision::Deny {
-                winning_keys.push(contrib.key);
+                winning_keys.push(contrib.key.clone());
             } else {
                 eliminated.push(EliminatedContribution {
-                    key: contrib.key,
+                    key: contrib.key.clone(),
                     enforced: contrib.enforced,
                     reason: EliminationReason::SupersededByDeny,
                 });
@@ -595,7 +683,10 @@ pub fn deny_overrides<K: Ord + Clone>(
             eliminated,
         })
     } else {
-        let winning_keys = active.into_iter().map(|c| c.key).collect();
+        let mut winning_keys = Vec::with_capacity(active_len);
+        for &idx in active_slice {
+            winning_keys.push(contributions[usize::from(idx)].key.clone());
+        }
         Ok(MergeOutcome {
             effective: EffectDecision::Allow,
             winning_keys,
@@ -690,6 +781,128 @@ fn union_two_sorted<T: Ord + Clone>(
     Ok(out)
 }
 
+trait SortedSetView<T: Ord + Clone> {
+    fn set_len(&self) -> usize;
+    fn to_sorted_vec(&self) -> Vec<T>;
+    fn with_sorted_slice<R>(&self, f: impl FnOnce(&[T]) -> R) -> R;
+}
+
+impl<T: Ord + Clone> SortedSetView<T> for BTreeSet<T> {
+    fn set_len(&self) -> usize {
+        self.len()
+    }
+
+    fn to_sorted_vec(&self) -> Vec<T> {
+        self.iter().cloned().collect()
+    }
+
+    fn with_sorted_slice<R>(&self, f: impl FnOnce(&[T]) -> R) -> R {
+        let buf = self.to_sorted_vec();
+        f(&buf)
+    }
+}
+
+#[cfg(any(kani, test))]
+impl<T: Ord + Clone> SortedSetView<T> for &[T] {
+    fn set_len(&self) -> usize {
+        self.len()
+    }
+
+    fn to_sorted_vec(&self) -> Vec<T> {
+        self.to_vec()
+    }
+
+    fn with_sorted_slice<R>(&self, f: impl FnOnce(&[T]) -> R) -> R {
+        f(self)
+    }
+}
+
+fn intersection_core<K: Ord + Clone, T: Ord + Clone, S: SortedSetView<T>>(
+    contributions: &[Contribution<K, S>],
+    expected_context: SettingContext,
+    block_inheritance_depth: Option<u32>,
+) -> Result<MergeOutcome<K, Vec<T>>, MergeError> {
+    for contrib in contributions {
+        if contrib.value.set_len() > MAX_SET_ELEMENTS {
+            return Err(MergeError::SetTooLarge {
+                max: MAX_SET_ELEMENTS,
+                found: contrib.value.set_len(),
+            });
+        }
+    }
+    let FilteredIndices {
+        active,
+        active_len,
+        eliminated,
+    } = filter_effective_indices(contributions, expected_context, block_inheritance_depth)?;
+    let active_slice = &active[..active_len];
+
+    let (&first_idx, rest_indices) = active_slice
+        .split_first()
+        .ok_or(MergeError::EmptyContributions)?;
+    let first = &contributions[usize::from(first_idx)];
+    let mut acc: Vec<T> = first.value.to_sorted_vec();
+    let mut winning_keys = Vec::with_capacity(active_len);
+    winning_keys.push(first.key.clone());
+
+    for &idx in rest_indices {
+        let contrib = &contributions[usize::from(idx)];
+        acc = contrib
+            .value
+            .with_sorted_slice(|next| intersect_two_sorted(&acc, next));
+        winning_keys.push(contrib.key.clone());
+    }
+
+    Ok(MergeOutcome {
+        effective: acc,
+        winning_keys,
+        eliminated,
+    })
+}
+
+fn union_core<K: Ord + Clone, T: Ord + Clone, S: SortedSetView<T>>(
+    contributions: &[Contribution<K, S>],
+    expected_context: SettingContext,
+    block_inheritance_depth: Option<u32>,
+) -> Result<MergeOutcome<K, Vec<T>>, MergeError> {
+    for contrib in contributions {
+        if contrib.value.set_len() > MAX_SET_ELEMENTS {
+            return Err(MergeError::SetTooLarge {
+                max: MAX_SET_ELEMENTS,
+                found: contrib.value.set_len(),
+            });
+        }
+    }
+    let FilteredIndices {
+        active,
+        active_len,
+        eliminated,
+    } = filter_effective_indices(contributions, expected_context, block_inheritance_depth)?;
+    let active_slice = &active[..active_len];
+
+    let (&first_idx, rest_indices) = active_slice
+        .split_first()
+        .ok_or(MergeError::EmptyContributions)?;
+    let first = &contributions[usize::from(first_idx)];
+    let mut acc: Vec<T> = first.value.to_sorted_vec();
+    let mut winning_keys = Vec::with_capacity(active_len);
+    winning_keys.push(first.key.clone());
+
+    for &idx in rest_indices {
+        let contrib = &contributions[usize::from(idx)];
+        acc = contrib
+            .value
+            .with_sorted_slice(|next| union_two_sorted(&acc, next, MAX_SET_ELEMENTS))?;
+        winning_keys.push(contrib.key.clone());
+    }
+
+    Ok(MergeOutcome {
+        effective: acc,
+        winning_keys,
+        eliminated,
+    })
+}
+
 /// Evaluate [`MergeOperator::Intersection`] over typed sorted sets.
 ///
 /// The resulting set is sorted, deduplicated, and a subset of every active input set.
@@ -702,35 +915,11 @@ pub fn intersection<K: Ord + Clone, T: Ord + Clone>(
     expected_context: SettingContext,
     block_inheritance_depth: Option<u32>,
 ) -> Result<MergeOutcome<K, BTreeSet<T>>, MergeError> {
-    for contrib in contributions {
-        if contrib.value.len() > MAX_SET_ELEMENTS {
-            return Err(MergeError::SetTooLarge {
-                max: MAX_SET_ELEMENTS,
-                found: contrib.value.len(),
-            });
-        }
-    }
-    let InheritanceFilterResult { active, eliminated } =
-        filter_effective_contributions(contributions, expected_context, block_inheritance_depth)?;
-
-    let mut iter = active.into_iter();
-    let Some(first) = iter.next() else {
-        return Err(MergeError::EmptyContributions);
-    };
-    let mut acc: Vec<T> = first.value.into_iter().collect();
-    let mut winning_keys = Vec::with_capacity(contributions.len());
-    winning_keys.push(first.key);
-
-    for contrib in iter {
-        let next: Vec<T> = contrib.value.into_iter().collect();
-        acc = intersect_two_sorted(&acc, &next);
-        winning_keys.push(contrib.key);
-    }
-
+    let outcome = intersection_core(contributions, expected_context, block_inheritance_depth)?;
     Ok(MergeOutcome {
-        effective: acc.into_iter().collect(),
-        winning_keys,
-        eliminated,
+        effective: outcome.effective.into_iter().collect(),
+        winning_keys: outcome.winning_keys,
+        eliminated: outcome.eliminated,
     })
 }
 
@@ -747,30 +936,11 @@ pub fn union<K: Ord + Clone, T: Ord + Clone>(
     expected_context: SettingContext,
     block_inheritance_depth: Option<u32>,
 ) -> Result<MergeOutcome<K, BTreeSet<T>>, MergeError> {
-    for contrib in contributions {
-        if contrib.value.len() > MAX_SET_ELEMENTS {
-            return Err(MergeError::SetTooLarge {
-                max: MAX_SET_ELEMENTS,
-                found: contrib.value.len(),
-            });
-        }
-    }
-    let InheritanceFilterResult { active, eliminated } =
-        filter_effective_contributions(contributions, expected_context, block_inheritance_depth)?;
-
-    let mut acc: Vec<T> = Vec::new();
-    let mut winning_keys = Vec::with_capacity(active.len());
-
-    for contrib in active {
-        let next: Vec<T> = contrib.value.into_iter().collect();
-        acc = union_two_sorted(&acc, &next, MAX_SET_ELEMENTS)?;
-        winning_keys.push(contrib.key);
-    }
-
+    let outcome = union_core(contributions, expected_context, block_inheritance_depth)?;
     Ok(MergeOutcome {
-        effective: acc.into_iter().collect(),
-        winning_keys,
-        eliminated,
+        effective: outcome.effective.into_iter().collect(),
+        winning_keys: outcome.winning_keys,
+        eliminated: outcome.eliminated,
     })
 }
 
@@ -788,41 +958,34 @@ pub fn first_root_exclusive<K: Ord + Clone, R: Eq + Clone, V: Eq + Clone>(
     expected_context: SettingContext,
     block_inheritance_depth: Option<u32>,
 ) -> Result<ExclusiveRootOutcome<K, R, V>, MergeError> {
-    let mut wrapped = Vec::with_capacity(contributions.len());
-    for c in contributions {
-        wrapped.push(Contribution {
-            key: c.key.clone(),
-            context: c.context,
-            enforced: c.enforced,
-            value: (c.root_owner.clone(), c.value.clone()),
-        });
-    }
+    let FilteredIndices {
+        active,
+        active_len,
+        eliminated,
+    } = filter_effective_indices(contributions, expected_context, block_inheritance_depth)?;
+    let active_slice = &active[..active_len];
 
-    let InheritanceFilterResult { active, eliminated } =
-        filter_effective_contributions(&wrapped, expected_context, block_inheritance_depth)?;
+    let (&first_idx, rest_indices) = active_slice
+        .split_first()
+        .ok_or(MergeError::EmptyContributions)?;
+    let first = &contributions[usize::from(first_idx)];
+    let mut winning_keys = Vec::with_capacity(active_len);
+    winning_keys.push(first.key.clone());
 
-    let mut iter = active.into_iter();
-    let Some(first) = iter.next() else {
-        return Err(MergeError::EmptyContributions);
-    };
-    let (owner, effective) = first.value;
-    let mut winning_keys = Vec::with_capacity(contributions.len());
-    winning_keys.push(first.key);
-
-    for contrib in iter {
-        let (other_owner, other_value) = contrib.value;
-        if other_owner != owner {
+    for &idx in rest_indices {
+        let contrib = &contributions[usize::from(idx)];
+        if contrib.root_owner != first.root_owner {
             return Err(MergeError::CompetingExclusiveRoot);
         }
-        if other_value != effective {
+        if contrib.value != first.value {
             return Err(MergeError::ConflictingRootValue);
         }
-        winning_keys.push(contrib.key);
+        winning_keys.push(contrib.key.clone());
     }
 
     Ok(ExclusiveRootOutcome {
-        root_owner: owner,
-        effective,
+        root_owner: first.root_owner.clone(),
+        effective: first.value.clone(),
         winning_keys,
         eliminated,
     })
@@ -852,15 +1015,19 @@ pub fn most_restrictive<K: Ord + Clone>(
         }
     }
 
-    let InheritanceFilterResult {
+    let FilteredIndices {
         active,
+        active_len,
         mut eliminated,
-    } = filter_effective_contributions(contributions, expected_context, block_inheritance_depth)?;
+    } = filter_effective_indices(contributions, expected_context, block_inheritance_depth)?;
+    let active_slice = &active[..active_len];
 
     let mut candidate: Option<u8> = None;
-    for contrib in &active {
-        let v = contrib.value;
-        let is_lower_bound = active.iter().all(|other| order.is_le(v, other.value));
+    for &idx in active_slice {
+        let v = contributions[usize::from(idx)].value;
+        let is_lower_bound = active_slice
+            .iter()
+            .all(|&other_idx| order.is_le(v, contributions[usize::from(other_idx)].value));
         if is_lower_bound {
             candidate = Some(v);
             break;
@@ -871,13 +1038,14 @@ pub fn most_restrictive<K: Ord + Clone>(
         return Err(MergeError::IncomparableValues);
     };
 
-    let mut winning_keys = Vec::with_capacity(active.len());
-    for contrib in active {
+    let mut winning_keys = Vec::with_capacity(active_len);
+    for &idx in active_slice {
+        let contrib = &contributions[usize::from(idx)];
         if contrib.value == effective {
-            winning_keys.push(contrib.key);
+            winning_keys.push(contrib.key.clone());
         } else {
             eliminated.push(EliminatedContribution {
-                key: contrib.key,
+                key: contrib.key.clone(),
                 enforced: contrib.enforced,
                 reason: EliminationReason::SupersededByMoreRestrictive,
             });
@@ -994,34 +1162,83 @@ mod kani_proofs {
             value: v1,
         };
 
-        let r_fwd = ordered_last_writer(&[c0.clone(), c1.clone()], ctx, block_opt);
-        let r_rev = ordered_last_writer(&[c1.clone(), c0.clone()], ctx, block_opt);
+        let reversed: bool = kani::any();
+        let input = if reversed {
+            [c1.clone(), c0.clone()]
+        } else {
+            [c0.clone(), c1.clone()]
+        };
+        let res = ordered_last_writer(&input, ctx, block_opt);
 
-        // Permutation invariance across swapped orderings (structural check avoids memcmp).
-        match (&r_fwd, &r_rev) {
-            (Ok(a), Ok(b)) => {
-                assert_eq!(a.effective, b.effective);
-                assert_eq!(a.winning_keys.len(), b.winning_keys.len());
-                assert_eq!(a.eliminated.len(), b.eliminated.len());
+        // Canonical oracle independent of `reversed` proves both exact functional semantics
+        // and permutation invariance across `[c0, c1]` vs `[c1, c0]`.
+        if c0.key == c1.key {
+            assert_eq!(res, Err(MergeError::DuplicatePrecedence));
+            return;
+        }
+        let (lo, hi) = if c0.key < c1.key {
+            (&c0, &c1)
+        } else {
+            (&c1, &c0)
+        };
+        let any_enf = lo.enforced || hi.enforced;
+        let a_lo = if any_enf {
+            lo.enforced
+        } else {
+            !matches!(block_opt, Some(bd) if lo.key.scope_depth < bd)
+        };
+        let a_hi = if any_enf {
+            hi.enforced
+        } else {
+            !matches!(block_opt, Some(bd) if hi.key.scope_depth < bd)
+        };
+        match (any_enf, a_lo, a_hi) {
+            (_, false, false) => assert_eq!(res, Err(MergeError::EmptyContributions)),
+            (true, true, true) if lo.value != hi.value => {
+                assert_eq!(res, Err(MergeError::EnforcedConflict));
             }
-            (Err(a), Err(b)) => assert_eq!(a, b),
-            _ => assert!(false),
+            (true, true, true) => {
+                if let Ok(outcome) = &res {
+                    assert_eq!(outcome.effective, lo.value);
+                    assert_eq!(outcome.winning_keys.len(), 2);
+                    assert_eq!(outcome.eliminated.len(), 0);
+                } else {
+                    assert!(false);
+                }
+            }
+            (_, true, false) => {
+                if let Ok(outcome) = &res {
+                    assert_eq!(outcome.effective, lo.value);
+                    assert_eq!(outcome.winning_keys.len(), 1);
+                    assert_eq!(outcome.eliminated.len(), 1);
+                } else {
+                    assert!(false);
+                }
+            }
+            (_, _, true) => {
+                if let Ok(outcome) = &res {
+                    assert_eq!(outcome.effective, hi.value);
+                    assert_eq!(outcome.winning_keys.len(), 1);
+                    assert_eq!(outcome.eliminated.len(), 1);
+                } else {
+                    assert!(false);
+                }
+            }
         }
 
         // Enforced ancestor survival across block_inheritance.
         if e0
             && !e1
-            && c0.key != c1.key
             && let Some(bd) = block_opt
             && d0 < bd
         {
-            if let Ok(outcome) = &r_fwd {
+            if let Ok(outcome) = &res {
                 assert_eq!(outcome.effective, v0);
                 kani::cover!(true, "enforced_ancestor_survives_block_inheritance");
             }
         }
 
-        if let Ok(outcome) = &r_fwd {
+        if let Ok(outcome) = &res {
             if !e0 && !e1 {
                 kani::cover!(
                     outcome.effective == v0 || outcome.effective == v1,
@@ -1030,9 +1247,36 @@ mod kani_proofs {
             }
         }
         kani::cover!(
-            matches!(r_fwd, Err(MergeError::EnforcedConflict)),
+            matches!(res, Err(MergeError::EnforcedConflict)),
             "ordered_last_writer_enforced_conflict"
         );
+    }
+
+    fn arbitrary_block_depth_2() -> Option<u32> {
+        if kani::any() {
+            let raw: u8 = kani::any();
+            kani::assume(raw < 3);
+            Some(u32::from(raw))
+        } else {
+            None
+        }
+    }
+
+    /// Build a strictly sorted symbolic subset of `{0, 1}` on the stack with its 2-bit mask.
+    fn arbitrary_sorted_subset_2() -> ([u8; 2], usize, u8) {
+        let mask: u8 = kani::any();
+        kani::assume(mask < 4);
+        let mut buf = [0_u8; 2];
+        let mut len = 0;
+        if (mask & 1) != 0 {
+            buf[len] = 0;
+            len += 1;
+        }
+        if (mask & 2) != 0 {
+            buf[len] = 1;
+            len += 1;
+        }
+        (buf, len, mask)
     }
 
     #[kani::proof]
@@ -1041,69 +1285,111 @@ mod kani_proofs {
         let ctx = arbitrary_context();
         let e0 = arbitrary_effect();
         let e1 = arbitrary_effect();
+        let enf0: bool = kani::any();
+        let enf1: bool = kani::any();
+        let block_opt = arbitrary_block_depth_2();
 
-        let base = [
-            Contribution {
-                key: PrecedenceKey {
-                    scope_depth: 0,
-                    link_order: 0,
-                    assignment_id: 0_u8,
-                },
-                context: ctx,
-                enforced: false,
-                value: e0,
+        let c0 = Contribution {
+            key: PrecedenceKey {
+                scope_depth: 0,
+                link_order: 0,
+                assignment_id: 0_u8,
             },
-            Contribution {
-                key: PrecedenceKey {
-                    scope_depth: 1,
-                    link_order: 0,
-                    assignment_id: 1_u8,
-                },
-                context: ctx,
-                enforced: false,
-                value: e1,
+            context: ctx,
+            enforced: enf0,
+            value: e0,
+        };
+        let c1 = Contribution {
+            key: PrecedenceKey {
+                scope_depth: 1,
+                link_order: 0,
+                assignment_id: 1_u8,
             },
-        ];
+            context: ctx,
+            enforced: enf1,
+            value: e1,
+        };
 
-        let outcome = deny_overrides(&base, ctx, None);
-        assert!(outcome.is_ok());
-        if let Ok(res) = outcome {
-            let expected = if e0 == EffectDecision::Deny || e1 == EffectDecision::Deny {
-                EffectDecision::Deny
-            } else {
-                EffectDecision::Allow
-            };
-            assert_eq!(res.effective, expected);
-            kani::cover!(
-                res.effective == EffectDecision::Allow,
-                "deny_overrides_allow"
-            );
-            kani::cover!(res.effective == EffectDecision::Deny, "deny_overrides_deny");
-        }
+        let reversed: bool = kani::any();
+        let add_enforced_deny: bool = kani::any();
 
-        // Monotonicity: adding a Deny contribution never yields Allow.
-        let with_deny = [
-            base[0].clone(),
-            base[1].clone(),
-            Contribution {
+        if add_enforced_deny {
+            // Monotonicity: adding an active (enforced) Deny contribution always yields Deny
+            // regardless of input ordering.
+            let c_deny = Contribution {
                 key: PrecedenceKey {
                     scope_depth: 2,
                     link_order: 0,
                     assignment_id: 2_u8,
                 },
                 context: ctx,
-                enforced: false,
+                enforced: true,
                 value: EffectDecision::Deny,
-            },
-        ];
-        let after = deny_overrides(&with_deny, ctx, None);
-        assert!(matches!(
-            after,
-            Ok(MergeOutcome {
-                effective: EffectDecision::Deny,
-                ..
-            })
-        ));
+            };
+            let with_deny = if reversed {
+                [c_deny, c1, c0]
+            } else {
+                [c0, c1, c_deny]
+            };
+            let after = deny_overrides(&with_deny, ctx, block_opt);
+            assert!(matches!(
+                after,
+                Ok(MergeOutcome {
+                    effective: EffectDecision::Deny,
+                    ..
+                })
+            ));
+            kani::cover!(true, "deny_overrides_monotonic_with_enforced_deny");
+            return;
+        }
+
+        // Canonical oracle independent of `reversed` proves both exact functional semantics
+        // and permutation invariance across `[c0, c1]` vs `[c1, c0]`.
+        let input = if reversed { [c1, c0] } else { [c0, c1] };
+        let res = deny_overrides(&input, ctx, block_opt);
+
+        let any_enf = enf0 || enf1;
+        let a0 = if any_enf {
+            enf0
+        } else {
+            !matches!(block_opt, Some(bd) if 0 < bd)
+        };
+        let a1 = if any_enf {
+            enf1
+        } else {
+            !matches!(block_opt, Some(bd) if 1 < bd)
+        };
+
+        if !a0 && !a1 {
+            assert_eq!(res, Err(MergeError::EmptyContributions));
+            kani::cover!(true, "deny_overrides_all_blocked");
+        } else if let Ok(outcome) = &res {
+            let d0 = a0 && e0 == EffectDecision::Deny;
+            let d1 = a1 && e1 == EffectDecision::Deny;
+            let expected = if d0 || d1 {
+                EffectDecision::Deny
+            } else {
+                EffectDecision::Allow
+            };
+            let expected_winners = if expected == EffectDecision::Deny {
+                usize::from(d0) + usize::from(d1)
+            } else {
+                usize::from(a0) + usize::from(a1)
+            };
+            assert_eq!(outcome.effective, expected);
+            assert_eq!(outcome.winning_keys.len(), expected_winners);
+            assert_eq!(outcome.eliminated.len(), 2 - expected_winners);
+            kani::cover!(
+                outcome.effective == EffectDecision::Allow,
+                "deny_overrides_allow"
+            );
+            kani::cover!(
+                outcome.effective == EffectDecision::Deny,
+                "deny_overrides_deny"
+            );
+        } else {
+            assert!(false);
+        }
     }
 
     #[kani::proof]
@@ -1132,6 +1418,83 @@ mod kani_proofs {
 
     #[kani::proof]
     #[kani::unwind(4)]
+    fn kani_merge_intersection_wrapper() {
+        let ctx = arbitrary_context();
+        let (b0, l0, m0) = arbitrary_sorted_subset_2();
+        let (b1, l1, m1) = arbitrary_sorted_subset_2();
+        let enf0: bool = kani::any();
+        let enf1: bool = kani::any();
+        let block_opt = arbitrary_block_depth_2();
+        let reversed: bool = kani::any();
+
+        let c0 = Contribution {
+            key: PrecedenceKey {
+                scope_depth: 0,
+                link_order: 0,
+                assignment_id: 0_u8,
+            },
+            context: ctx,
+            enforced: enf0,
+            value: &b0[..l0],
+        };
+        let c1 = Contribution {
+            key: PrecedenceKey {
+                scope_depth: 1,
+                link_order: 0,
+                assignment_id: 1_u8,
+            },
+            context: ctx,
+            enforced: enf1,
+            value: &b1[..l1],
+        };
+
+        // Canonical oracle independent of `reversed` proves both exact set semantics
+        // and permutation invariance across `[c0, c1]` vs `[c1, c0]`.
+        let input = if reversed { [c1, c0] } else { [c0, c1] };
+        let res = intersection_core(&input, ctx, block_opt);
+
+        let any_enf = enf0 || enf1;
+        let a0 = if any_enf {
+            enf0
+        } else {
+            !matches!(block_opt, Some(bd) if 0 < bd)
+        };
+        let a1 = if any_enf {
+            enf1
+        } else {
+            !matches!(block_opt, Some(bd) if 1 < bd)
+        };
+
+        if !a0 && !a1 {
+            assert_eq!(res, Err(MergeError::EmptyContributions));
+            kani::cover!(true, "intersection_wrapper_all_blocked");
+        } else if let Ok(outcome) = &res {
+            let expected_mask = match (a0, a1) {
+                (true, true) => m0 & m1,
+                (true, false) => m0,
+                (false, true) => m1,
+                (false, false) => 0,
+            };
+            let expected_active = usize::from(a0) + usize::from(a1);
+            assert_eq!(
+                slice_contains_u8(&outcome.effective, 0),
+                (expected_mask & 1) != 0
+            );
+            assert_eq!(
+                slice_contains_u8(&outcome.effective, 1),
+                (expected_mask & 2) != 0
+            );
+            assert_eq!(outcome.winning_keys.len(), expected_active);
+            assert_eq!(outcome.eliminated.len(), 2 - expected_active);
+            kani::cover!(expected_mask != 0, "intersection_wrapper_non_empty");
+            kani::cover!(expected_mask == 0, "intersection_wrapper_empty");
+        } else {
+            assert!(false);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
     fn kani_merge_union() {
         let (b0, l0) = arbitrary_sorted_subset_3();
         let (b1, l1) = arbitrary_sorted_subset_3();
@@ -1154,6 +1517,83 @@ mod kani_proofs {
             }
             kani::cover!(!res.is_empty(), "union_non_empty");
             kani::cover!(res.is_empty(), "union_empty");
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn kani_merge_union_wrapper() {
+        let ctx = arbitrary_context();
+        let (b0, l0, m0) = arbitrary_sorted_subset_2();
+        let (b1, l1, m1) = arbitrary_sorted_subset_2();
+        let enf0: bool = kani::any();
+        let enf1: bool = kani::any();
+        let block_opt = arbitrary_block_depth_2();
+        let reversed: bool = kani::any();
+
+        let c0 = Contribution {
+            key: PrecedenceKey {
+                scope_depth: 0,
+                link_order: 0,
+                assignment_id: 0_u8,
+            },
+            context: ctx,
+            enforced: enf0,
+            value: &b0[..l0],
+        };
+        let c1 = Contribution {
+            key: PrecedenceKey {
+                scope_depth: 1,
+                link_order: 0,
+                assignment_id: 1_u8,
+            },
+            context: ctx,
+            enforced: enf1,
+            value: &b1[..l1],
+        };
+
+        // Canonical oracle independent of `reversed` proves both exact set semantics
+        // and permutation invariance across `[c0, c1]` vs `[c1, c0]`.
+        let input = if reversed { [c1, c0] } else { [c0, c1] };
+        let res = union_core(&input, ctx, block_opt);
+
+        let any_enf = enf0 || enf1;
+        let a0 = if any_enf {
+            enf0
+        } else {
+            !matches!(block_opt, Some(bd) if 0 < bd)
+        };
+        let a1 = if any_enf {
+            enf1
+        } else {
+            !matches!(block_opt, Some(bd) if 1 < bd)
+        };
+
+        if !a0 && !a1 {
+            assert_eq!(res, Err(MergeError::EmptyContributions));
+            kani::cover!(true, "union_wrapper_all_blocked");
+        } else if let Ok(outcome) = &res {
+            let expected_mask = match (a0, a1) {
+                (true, true) => m0 | m1,
+                (true, false) => m0,
+                (false, true) => m1,
+                (false, false) => 0,
+            };
+            let expected_active = usize::from(a0) + usize::from(a1);
+            assert_eq!(
+                slice_contains_u8(&outcome.effective, 0),
+                (expected_mask & 1) != 0
+            );
+            assert_eq!(
+                slice_contains_u8(&outcome.effective, 1),
+                (expected_mask & 2) != 0
+            );
+            assert_eq!(outcome.winning_keys.len(), expected_active);
+            assert_eq!(outcome.eliminated.len(), 2 - expected_active);
+            kani::cover!(expected_mask != 0, "union_wrapper_non_empty");
+            kani::cover!(expected_mask == 0, "union_wrapper_empty");
+        } else {
+            assert!(false);
         }
     }
 
@@ -1190,56 +1630,117 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(4)]
     fn kani_merge_first_root_exclusive() {
         let ctx = arbitrary_context();
         let r0: u8 = kani::any();
         let r1: u8 = kani::any();
         let v0: u8 = kani::any();
         let v1: u8 = kani::any();
-        kani::assume(r0 < 3 && r1 < 3 && v0 < 3 && v1 < 3);
+        kani::assume(r0 < 2 && r1 < 2 && v0 < 2 && v1 < 2);
+        let enf0: bool = kani::any();
+        let enf1: bool = kani::any();
+        let block_opt = arbitrary_block_depth_2();
+        let reversed: bool = kani::any();
 
-        let pair = [
-            ExclusiveRootContribution {
-                key: PrecedenceKey {
-                    scope_depth: 0,
-                    link_order: 0,
-                    assignment_id: 0_u8,
-                },
-                context: ctx,
-                enforced: false,
-                root_owner: r0,
-                value: v0,
+        let c0 = ExclusiveRootContribution {
+            key: PrecedenceKey {
+                scope_depth: 0,
+                link_order: 0,
+                assignment_id: 0_u8,
             },
-            ExclusiveRootContribution {
-                key: PrecedenceKey {
-                    scope_depth: 1,
-                    link_order: 0,
-                    assignment_id: 1_u8,
-                },
-                context: ctx,
-                enforced: false,
-                root_owner: r1,
-                value: v1,
+            context: ctx,
+            enforced: enf0,
+            root_owner: r0,
+            value: v0,
+        };
+        let c1 = ExclusiveRootContribution {
+            key: PrecedenceKey {
+                scope_depth: 1,
+                link_order: 0,
+                assignment_id: 1_u8,
             },
-        ];
-        let pair_res = first_root_exclusive(&pair, ctx, None);
-        if r0 != r1 {
-            assert_eq!(pair_res, Err(MergeError::CompetingExclusiveRoot));
-            kani::cover!(true, "competing_root_rejected");
-        } else if v0 != v1 {
-            assert_eq!(pair_res, Err(MergeError::ConflictingRootValue));
-            kani::cover!(true, "conflicting_same_root_value_rejected");
+            context: ctx,
+            enforced: enf1,
+            root_owner: r1,
+            value: v1,
+        };
+
+        // Canonical oracle independent of `reversed` proves both exact functional semantics
+        // and permutation invariance across `[c0, c1]` vs `[c1, c0]`.
+        let input = if reversed { [c1, c0] } else { [c0, c1] };
+        let res = first_root_exclusive(&input, ctx, block_opt);
+
+        let any_enf = enf0 || enf1;
+        let a0 = if any_enf {
+            enf0
         } else {
-            assert!(matches!(
-                pair_res,
-                Ok(ExclusiveRootOutcome {
-                    root_owner,
-                    effective,
-                    ..
-                }) if root_owner == r0 && effective == v0
-            ));
-            kani::cover!(true, "identical_root_accepted");
+            !matches!(block_opt, Some(bd) if 0 < bd)
+        };
+        let a1 = if any_enf {
+            enf1
+        } else {
+            !matches!(block_opt, Some(bd) if 1 < bd)
+        };
+
+        match (a0, a1) {
+            (false, false) => {
+                assert_eq!(res, Err(MergeError::EmptyContributions));
+                kani::cover!(true, "first_root_all_blocked");
+            }
+            (true, false) => {
+                assert!(matches!(
+                    &res,
+                    Ok(ExclusiveRootOutcome {
+                        root_owner,
+                        effective,
+                        winning_keys,
+                        eliminated,
+                    }) if *root_owner == r0
+                        && *effective == v0
+                        && winning_keys.len() == 1
+                        && eliminated.len() == 1
+                ));
+                kani::cover!(true, "first_root_single_ancestor");
+            }
+            (false, true) => {
+                assert!(matches!(
+                    &res,
+                    Ok(ExclusiveRootOutcome {
+                        root_owner,
+                        effective,
+                        winning_keys,
+                        eliminated,
+                    }) if *root_owner == r1
+                        && *effective == v1
+                        && winning_keys.len() == 1
+                        && eliminated.len() == 1
+                ));
+                kani::cover!(true, "first_root_single_descendant");
+            }
+            (true, true) => {
+                if r0 != r1 {
+                    assert_eq!(res, Err(MergeError::CompetingExclusiveRoot));
+                    kani::cover!(true, "competing_root_rejected");
+                } else if v0 != v1 {
+                    assert_eq!(res, Err(MergeError::ConflictingRootValue));
+                    kani::cover!(true, "conflicting_same_root_value_rejected");
+                } else {
+                    assert!(matches!(
+                        &res,
+                        Ok(ExclusiveRootOutcome {
+                            root_owner,
+                            effective,
+                            winning_keys,
+                            eliminated,
+                        }) if *root_owner == r0
+                            && *effective == v0
+                            && winning_keys.len() == 2
+                            && eliminated.is_empty()
+                    ));
+                    kani::cover!(true, "identical_root_accepted");
+                }
+            }
         }
     }
 
@@ -1260,46 +1761,96 @@ mod kani_proofs {
         let v0: u8 = kani::any();
         let v1: u8 = kani::any();
         kani::assume(v0 < 3 && v1 < 3);
+        let enf0: bool = kani::any();
+        let enf1: bool = kani::any();
+        let block_opt = arbitrary_block_depth_2();
+        let reversed: bool = kani::any();
 
-        let contribs = [
-            Contribution {
-                key: PrecedenceKey {
-                    scope_depth: 0,
-                    link_order: 0,
-                    assignment_id: 0_u8,
-                },
-                context: ctx,
-                enforced: false,
-                value: v0,
+        let c0 = Contribution {
+            key: PrecedenceKey {
+                scope_depth: 0,
+                link_order: 0,
+                assignment_id: 0_u8,
             },
-            Contribution {
-                key: PrecedenceKey {
-                    scope_depth: 1,
-                    link_order: 0,
-                    assignment_id: 1_u8,
-                },
-                context: ctx,
-                enforced: false,
-                value: v1,
+            context: ctx,
+            enforced: enf0,
+            value: v0,
+        };
+        let c1 = Contribution {
+            key: PrecedenceKey {
+                scope_depth: 1,
+                link_order: 0,
+                assignment_id: 1_u8,
             },
-        ];
+            context: ctx,
+            enforced: enf1,
+            value: v1,
+        };
 
-        match most_restrictive(&contribs, ctx, None, &order) {
-            Ok(outcome) => {
-                let m = outcome.effective;
-                assert!(m == v0 || m == v1);
-                assert!(order.is_le(m, v0));
-                assert!(order.is_le(m, v1));
-                kani::cover!(true, "most_restrictive_lower_bound_found");
+        // Canonical oracle independent of `reversed` proves both exact lower-bound semantics
+        // and permutation invariance across `[c0, c1]` vs `[c1, c0]`.
+        let input = if reversed { [c1, c0] } else { [c0, c1] };
+        let res = most_restrictive(&input, ctx, block_opt, &order);
+
+        let any_enf = enf0 || enf1;
+        let a0 = if any_enf {
+            enf0
+        } else {
+            !matches!(block_opt, Some(bd) if 0 < bd)
+        };
+        let a1 = if any_enf {
+            enf1
+        } else {
+            !matches!(block_opt, Some(bd) if 1 < bd)
+        };
+
+        match (a0, a1) {
+            (false, false) => {
+                assert_eq!(res, Err(MergeError::EmptyContributions));
+                kani::cover!(true, "most_restrictive_all_blocked");
             }
-            Err(MergeError::IncomparableValues) => {
-                assert!(!order.is_le(v0, v1));
-                assert!(!order.is_le(v1, v0));
-                kani::cover!(true, "most_restrictive_incomparable_rejected");
+            (true, false) => {
+                assert!(matches!(
+                    &res,
+                    Ok(MergeOutcome {
+                        effective,
+                        winning_keys,
+                        eliminated,
+                    }) if *effective == v0 && winning_keys.len() == 1 && eliminated.len() == 1
+                ));
+                kani::cover!(true, "most_restrictive_single_ancestor");
             }
-            Err(_) => {
-                assert!(false);
+            (false, true) => {
+                assert!(matches!(
+                    &res,
+                    Ok(MergeOutcome {
+                        effective,
+                        winning_keys,
+                        eliminated,
+                    }) if *effective == v1 && winning_keys.len() == 1 && eliminated.len() == 1
+                ));
+                kani::cover!(true, "most_restrictive_single_descendant");
             }
+            (true, true) => match res {
+                Ok(outcome) => {
+                    let m = outcome.effective;
+                    assert!(m == v0 || m == v1);
+                    assert!(order.is_le(m, v0));
+                    assert!(order.is_le(m, v1));
+                    let expected_winners = if v0 == v1 { 2 } else { 1 };
+                    assert_eq!(outcome.winning_keys.len(), expected_winners);
+                    assert_eq!(outcome.eliminated.len(), 2 - expected_winners);
+                    kani::cover!(true, "most_restrictive_lower_bound_found");
+                }
+                Err(MergeError::IncomparableValues) => {
+                    assert!(!order.is_le(v0, v1));
+                    assert!(!order.is_le(v1, v0));
+                    kani::cover!(true, "most_restrictive_incomparable_rejected");
+                }
+                Err(_) => {
+                    assert!(false);
+                }
+            },
         }
     }
 }
@@ -2002,6 +2553,140 @@ mod tests {
         );
         assert_eq!(
             union(&blocked_oversized, SettingContext::Device, Some(1)),
+            Err(MergeError::SetTooLarge {
+                max: MAX_SET_ELEMENTS,
+                found: MAX_SET_ELEMENTS + 1,
+            })
+        );
+    }
+
+    #[test]
+    fn first_root_exclusive_honors_enforced_across_block_inheritance() {
+        let enforced_parent = ExclusiveRootContribution {
+            key: key(0, 1, "enforced-parent"),
+            context: SettingContext::Device,
+            enforced: true,
+            root_owner: "root-a",
+            value: "keep-me",
+        };
+        let unenforced_parent = ExclusiveRootContribution {
+            key: key(0, 2, "unenforced-parent"),
+            context: SettingContext::Device,
+            enforced: false,
+            root_owner: "root-b",
+            value: "block-me",
+        };
+        let child = ExclusiveRootContribution {
+            key: key(2, 1, "child"),
+            context: SettingContext::Device,
+            enforced: false,
+            root_owner: "root-c",
+            value: "child-loses-to-enforced",
+        };
+
+        let outcome = first_root_exclusive(
+            &[enforced_parent, unenforced_parent, child],
+            SettingContext::Device,
+            Some(1),
+        );
+        assert!(matches!(
+            &outcome,
+            Ok(ExclusiveRootOutcome {
+                root_owner: "root-a",
+                effective: "keep-me",
+                winning_keys,
+                eliminated,
+            }) if winning_keys == &[key(0, 1, "enforced-parent")]
+                && eliminated.len() == 2
+                && eliminated[0].key == key(0, 2, "unenforced-parent")
+                && eliminated[0].reason == EliminationReason::BlockedInheritance
+                && eliminated[1].key == key(2, 1, "child")
+                && eliminated[1].reason == EliminationReason::OverriddenByEnforced
+        ));
+
+        // Without any enforced root, an unenforced parent below block_inheritance_depth is blocked
+        // so the descendant root wins instead.
+        let unenforced_only = ExclusiveRootContribution {
+            key: key(0, 1, "unenforced-only"),
+            context: SettingContext::Device,
+            enforced: false,
+            root_owner: "root-parent",
+            value: "blocked",
+        };
+        let child_wins = ExclusiveRootContribution {
+            key: key(2, 1, "child-wins"),
+            context: SettingContext::Device,
+            enforced: false,
+            root_owner: "root-child",
+            value: "winner",
+        };
+        let blocked_outcome = first_root_exclusive(
+            &[unenforced_only, child_wins],
+            SettingContext::Device,
+            Some(1),
+        );
+        assert!(matches!(
+            &blocked_outcome,
+            Ok(ExclusiveRootOutcome {
+                root_owner: "root-child",
+                effective: "winner",
+                winning_keys,
+                eliminated,
+            }) if winning_keys == &[key(2, 1, "child-wins")]
+                && eliminated.len() == 1
+                && eliminated[0].key == key(0, 1, "unenforced-only")
+                && eliminated[0].reason == EliminationReason::BlockedInheritance
+        ));
+    }
+
+    #[test]
+    fn sorted_slice_view_intersection_and_union_core_behavior() {
+        let s1: &[u8] = &[1, 2, 4];
+        let s2: &[u8] = &[2, 3, 4];
+        let contribs = [
+            Contribution {
+                key: key(0, 1, "a"),
+                context: SettingContext::Device,
+                enforced: false,
+                value: s1,
+            },
+            Contribution {
+                key: key(1, 1, "b"),
+                context: SettingContext::Device,
+                enforced: false,
+                value: s2,
+            },
+        ];
+
+        let inter = intersection_core(&contribs, SettingContext::Device, None);
+        assert!(matches!(
+            &inter,
+            Ok(MergeOutcome { effective, .. }) if effective == &[2, 4]
+        ));
+
+        let uni = union_core(&contribs, SettingContext::Device, None);
+        assert!(matches!(
+            &uni,
+            Ok(MergeOutcome { effective, .. }) if effective == &[1, 2, 3, 4]
+        ));
+
+        let oversized: Vec<usize> = (0..=MAX_SET_ELEMENTS).collect();
+        let oversized_slice: &[usize] = &oversized;
+        let oversized_contribs = [Contribution {
+            key: key(0, 1, "big"),
+            context: SettingContext::Device,
+            enforced: false,
+            value: oversized_slice,
+        }];
+        assert_eq!(
+            intersection_core(&oversized_contribs, SettingContext::Device, None),
+            Err(MergeError::SetTooLarge {
+                max: MAX_SET_ELEMENTS,
+                found: MAX_SET_ELEMENTS + 1,
+            })
+        );
+        assert_eq!(
+            union_core(&oversized_contribs, SettingContext::Device, None),
             Err(MergeError::SetTooLarge {
                 max: MAX_SET_ELEMENTS,
                 found: MAX_SET_ELEMENTS + 1,

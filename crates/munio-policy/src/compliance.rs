@@ -2,12 +2,15 @@
 //! retention/legal-hold arbitration, Evidence `0.2` projections, and deterministic OSCAL `1.2.x`
 //! assessment-results export.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use munio_contracts::digest::Sha256Digest;
+use munio_contracts::digest::{
+    DOMAIN_EVIDENCE_OUTER_SIGNING_V1, DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256_TAG,
+    DOMAIN_POLICY_OSCAL_UUID_SHA256_TAG, Sha256Digest,
+};
 use munio_contracts::ids::{PrincipalId, TenantId, is_canonical_identifier};
 use munio_contracts::mcj1::JsonValue;
-use munio_crypto::digest::sha256;
+use munio_crypto::digest::{try_sha256, try_sha256_domain};
 use munio_evidence::EVIDENCE_SCHEMA_VERSION;
 use munio_evidence::verifier::EvidenceProfile;
 
@@ -15,6 +18,9 @@ use crate::error::PolicyError;
 
 /// OSCAL specification version emitted by [`export_oscal_1_2_assessment_results`].
 pub const OSCAL_VERSION: &str = "1.2.0";
+
+/// Namespace URI for Munio-specific OSCAL `props` entries.
+pub const MUNIO_OSCAL_NS: &str = "https://anattix.github.io/munio/ns/oscal";
 
 /// Permitted distribution mode for a compliance pack in the Munio catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -589,13 +595,195 @@ fn is_evidence_token(raw: &str) -> bool {
     !raw.is_empty() && raw.len() <= 256 && raw.bytes().all(|b| b.is_ascii_graphic())
 }
 
+fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
+    let mut acc = 0_u32;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc * 10 + u32::from(b - b'0');
+    }
+    Some(acc)
+}
+
+const fn is_leap_year(year: u32) -> bool {
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+}
+
+const fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Validate a strict canonical RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|±HH:MM)`),
+/// matching `munio-evidence`'s calendar and offset rules.
+fn is_valid_rfc3339_timestamp(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    if b.len() < 20 {
+        return false;
+    }
+    if b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return false;
+    }
+    let Some(year) = parse_ascii_digits(&b[0..4]) else {
+        return false;
+    };
+    let Some(month) = parse_ascii_digits(&b[5..7]) else {
+        return false;
+    };
+    let Some(day) = parse_ascii_digits(&b[8..10]) else {
+        return false;
+    };
+    let Some(hour) = parse_ascii_digits(&b[11..13]) else {
+        return false;
+    };
+    let Some(minute) = parse_ascii_digits(&b[14..16]) else {
+        return false;
+    };
+    let Some(second) = parse_ascii_digits(&b[17..19]) else {
+        return false;
+    };
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return false;
+    }
+    let mut rest = &b[19..];
+    if let Some(after_dot) = rest.strip_prefix(b".") {
+        let frac_len = after_dot
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if frac_len == 0 || frac_len > 9 {
+            return false;
+        }
+        rest = &after_dot[frac_len..];
+    }
+    match rest {
+        b"Z" => true,
+        [b'+' | b'-', h0, h1, b':', m0, m1] => {
+            let Some(off_h) = parse_ascii_digits(&[*h0, *h1]) else {
+                return false;
+            };
+            let Some(off_m) = parse_ascii_digits(&[*m0, *m1]) else {
+                return false;
+            };
+            off_h <= 23 && off_m <= 59
+        }
+        _ => false,
+    }
+}
+
+/// Validate a canonical lowercase RFC 4122 version 4 or version 5 UUID as required by NIST OSCAL
+/// `1.2.0` (`^[0-9a-f]{8}-[0-9a-f]{4}-[45][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`).
+#[must_use]
+pub fn is_valid_oscal_uuid(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (idx, &ch) in b.iter().enumerate() {
+        match idx {
+            8 | 13 | 18 | 23 => {
+                if ch != b'-' {
+                    return false;
+                }
+            }
+            14 => {
+                if ch != b'4' && ch != b'5' {
+                    return false;
+                }
+            }
+            19 => {
+                if !matches!(ch, b'8' | b'9' | b'a' | b'b') {
+                    return false;
+                }
+            }
+            _ => {
+                if !matches!(ch, b'0'..=b'9' | b'a'..=b'f') {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn format_uuid_bytes(bytes: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(36);
+    for (i, &byte) in bytes.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+/// Deterministically derive a canonical RFC 4122 v5-shaped UUID from domain-separated SHA-256.
+fn derive_oscal_uuid(kind: &str, parts: &[&str]) -> Result<String, PolicyError> {
+    let mut payload = Vec::new();
+    let kind_len = u64::try_from(kind.len())
+        .map_err(|_| PolicyError::InvalidDocument("OSCAL UUID kind length overflow".to_owned()))?;
+    payload.extend_from_slice(&kind_len.to_be_bytes());
+    payload.extend_from_slice(kind.as_bytes());
+    for part in parts {
+        let part_len = u64::try_from(part.len()).map_err(|_| {
+            PolicyError::InvalidDocument("OSCAL UUID part length overflow".to_owned())
+        })?;
+        payload.extend_from_slice(&part_len.to_be_bytes());
+        payload.extend_from_slice(part.as_bytes());
+    }
+    let digest = try_sha256_domain(DOMAIN_POLICY_OSCAL_UUID_SHA256_TAG, &payload)
+        .map_err(PolicyError::Digest)?;
+    let mut uuid = [0_u8; 16];
+    uuid.copy_from_slice(&digest.as_bytes()[..16]);
+    // Set RFC 4122 version 5 (`0x50`) and variant 1 (`0x80`) high bits on disjoint masked nibbles.
+    uuid[6] = 0x50 + (uuid[6] & 0x0f);
+    uuid[8] = 0x80 + (uuid[8] & 0x3f);
+    Ok(format_uuid_bytes(&uuid))
+}
+
+fn oscal_prop(name: &str, value: String) -> JsonValue {
+    let mut prop = BTreeMap::new();
+    prop.insert("name".to_owned(), JsonValue::String(name.to_owned()));
+    prop.insert(
+        "ns".to_owned(),
+        JsonValue::String(MUNIO_OSCAL_NS.to_owned()),
+    );
+    prop.insert("value".to_owned(), JsonValue::String(value));
+    JsonValue::Object(prop)
+}
+
 /// Project a [`ComplianceCheckInput`] into a canonical Evidence `0.2` `compliance-assessment`
 /// [`JsonValue`] ready for signing and verification with `munio-evidence`.
 ///
+/// The emitted `signature.digest` binds the Evidence `0.2` domain-separated outer signing payload
+/// (`DOMAIN_EVIDENCE_OUTER_SIGNING_V1 || pre_canonical`) so callers attach signatures over the
+/// exact digest verified by `munio-evidence`.
+///
 /// # Errors
 ///
-/// Returns [`PolicyError::InvalidIdentifier`] or [`PolicyError::ComplianceAdmissionDenied`] if
-/// identifiers are malformed or `mappings` is empty.
+/// Returns [`PolicyError::InvalidIdentifier`], [`PolicyError::ComplianceAdmissionDenied`],
+/// [`PolicyError::Mcj1`], or [`PolicyError::Digest`] if identifiers or timestamps are malformed,
+/// `mappings` is empty, or canonicalization fails.
 pub fn project_evidence_02_compliance_assessment(
     input: &ComplianceCheckInput,
 ) -> Result<JsonValue, PolicyError> {
@@ -622,7 +810,6 @@ pub fn project_evidence_02_compliance_assessment(
     for (field, val) in [
         ("check_id", input.check_id.as_str()),
         ("pack_version", input.pack_version.as_str()),
-        ("collected_at_rfc3339", input.collected_at_rfc3339.as_str()),
     ] {
         if !is_evidence_token(val) {
             return Err(PolicyError::InvalidIdentifier {
@@ -630,6 +817,12 @@ pub fn project_evidence_02_compliance_assessment(
                 value: val.to_owned(),
             });
         }
+    }
+    if !is_valid_rfc3339_timestamp(&input.collected_at_rfc3339) {
+        return Err(PolicyError::InvalidIdentifier {
+            field: "collected_at_rfc3339",
+            value: input.collected_at_rfc3339.clone(),
+        });
     }
     if input.mappings.is_empty() {
         return Err(PolicyError::ComplianceAdmissionDenied(
@@ -753,7 +946,8 @@ pub fn project_evidence_02_compliance_assessment(
     );
     root.insert("result".to_owned(), JsonValue::Object(result));
 
-    // Compute deterministic outer digest over payload skeleton before attaching signature block.
+    // Compute deterministic domain-separated outer signing payload digest matching
+    // `munio-evidence`'s `DOMAIN_EVIDENCE_OUTER_SIGNING_V1 || pre_canonical` framing.
     let mut sig_skeleton = BTreeMap::new();
     sig_skeleton.insert("signer".to_owned(), JsonValue::String(input.signer.clone()));
     sig_skeleton.insert(
@@ -765,7 +959,13 @@ pub fn project_evidence_02_compliance_assessment(
     let pre_canonical = JsonValue::Object(root.clone())
         .to_canonical_string()
         .map_err(PolicyError::Mcj1)?;
-    let digest_hex = sha256(pre_canonical.as_bytes()).to_hex();
+    let mut signing_payload =
+        Vec::with_capacity(DOMAIN_EVIDENCE_OUTER_SIGNING_V1.len() + pre_canonical.len());
+    signing_payload.extend_from_slice(DOMAIN_EVIDENCE_OUTER_SIGNING_V1);
+    signing_payload.extend_from_slice(pre_canonical.as_bytes());
+    let digest_hex = try_sha256(&signing_payload)
+        .map_err(PolicyError::Digest)?
+        .to_hex();
 
     let mut sig_full = BTreeMap::new();
     sig_full.insert("signer".to_owned(), JsonValue::String(input.signer.clone()));
@@ -782,29 +982,38 @@ pub fn project_evidence_02_compliance_assessment(
     Ok(JsonValue::Object(root))
 }
 
-/// Deterministic OSCAL `1.2.x` assessment-results export bundle.
+/// Deterministic OSCAL `1.2.0` assessment-results export bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OscalExportBundle {
     /// Canonical MCJ-1 JSON representation of the OSCAL `assessment-results` document.
     pub canonical_json: String,
-    /// SHA-256 digest of `canonical_json`.
+    /// Domain-separated SHA-256 digest of `canonical_json` under
+    /// [`DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256_TAG`].
     pub digest: Sha256Digest,
 }
 
-/// Export compliance check results into a deterministic OSCAL `1.2.0` `assessment-results`
+/// Export compliance check results into a deterministic NIST OSCAL `1.2.0` `assessment-results`
 /// canonical JSON document.
+///
+/// Every emitted UUID satisfies RFC 4122 v4/v5 (`export_id` is validated directly and child UUIDs
+/// for results, observations, findings, and inventory subjects are deterministically derived via
+/// domain-separated SHA-256). Finding statuses strictly use OSCAL's `"satisfied"` /
+/// `"not-satisfied"` enumeration: `NotApplicable` and `Unknown` map fail-closed to
+/// `"not-satisfied"` with `reason: "other"`, explanatory `remarks`, and the exact original status
+/// preserved in a namespaced `evaluation-status` property under [`MUNIO_OSCAL_NS`].
 ///
 /// # Errors
 ///
-/// Returns [`PolicyError`] if `export_id` is non-canonical, `checks` is empty, cross-tenant
-/// records are mixed, or MCJ-1 canonicalization fails.
+/// Returns [`PolicyError`] if `export_id` is not a valid RFC 4122 v4/v5 UUID, `tenant_id` is nil,
+/// timestamps are not strict RFC 3339, `checks` or any check's `mappings` is empty, duplicate
+/// `record_id` values or cross-tenant records are supplied, or MCJ-1/digest computation fails.
 pub fn export_oscal_1_2_assessment_results(
     export_id: &str,
     tenant_id: TenantId,
     generated_at_rfc3339: &str,
     checks: &[ComplianceCheckInput],
 ) -> Result<OscalExportBundle, PolicyError> {
-    if !is_canonical_identifier(export_id) {
+    if !is_valid_oscal_uuid(export_id) {
         return Err(PolicyError::InvalidIdentifier {
             field: "export_id",
             value: export_id.to_owned(),
@@ -816,7 +1025,7 @@ pub fn export_oscal_1_2_assessment_results(
             value: tenant_id.as_str().to_owned(),
         });
     }
-    if !is_evidence_token(generated_at_rfc3339) {
+    if !is_valid_rfc3339_timestamp(generated_at_rfc3339) {
         return Err(PolicyError::InvalidIdentifier {
             field: "generated_at_rfc3339",
             value: generated_at_rfc3339.to_owned(),
@@ -833,7 +1042,8 @@ pub fn export_oscal_1_2_assessment_results(
 
     let mut observations = Vec::with_capacity(sorted_checks.len());
     let mut findings = Vec::with_capacity(sorted_checks.len());
-    let mut seen_record_ids = std::collections::BTreeSet::new();
+    let mut seen_record_ids = BTreeSet::new();
+    let mut reviewed_control_ids = BTreeSet::new();
 
     for chk in sorted_checks {
         if chk.tenant_id != tenant_id {
@@ -853,7 +1063,7 @@ pub fn export_oscal_1_2_assessment_results(
         }
         for (field, val) in [
             ("check_id", chk.check_id.as_str()),
-            ("collected_at_rfc3339", chk.collected_at_rfc3339.as_str()),
+            ("pack_version", chk.pack_version.as_str()),
         ] {
             if !is_evidence_token(val) {
                 return Err(PolicyError::InvalidIdentifier {
@@ -862,56 +1072,200 @@ pub fn export_oscal_1_2_assessment_results(
                 });
             }
         }
+        if !is_valid_rfc3339_timestamp(&chk.collected_at_rfc3339) {
+            return Err(PolicyError::InvalidIdentifier {
+                field: "collected_at_rfc3339",
+                value: chk.collected_at_rfc3339.clone(),
+            });
+        }
+        if chk.mappings.is_empty() {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "compliance check `{}` requires at least one control mapping for OSCAL export",
+                chk.record_id
+            )));
+        }
+        for m in &chk.mappings {
+            for (field, val) in [
+                ("mappings.framework", m.framework.as_str()),
+                ("mappings.framework_version", m.framework_version.as_str()),
+                ("mappings.control_id", m.control_id.as_str()),
+                ("mappings.mapping_version", m.mapping_version.as_str()),
+            ] {
+                if !is_evidence_token(val) {
+                    return Err(PolicyError::InvalidIdentifier {
+                        field,
+                        value: val.to_owned(),
+                    });
+                }
+            }
+            reviewed_control_ids.insert(m.control_id.clone());
+        }
         if !seen_record_ids.insert(chk.record_id.as_str()) {
             return Err(PolicyError::ComplianceAdmissionDenied(format!(
                 "duplicate compliance check record_id `{}`",
                 chk.record_id
             )));
         }
+
+        let obs_uuid = derive_oscal_uuid(
+            "observation",
+            &[export_id, tenant_id.as_str(), chk.record_id.as_str()],
+        )?;
+        let subject_uuid =
+            derive_oscal_uuid("subject", &[tenant_id.as_str(), chk.asset_id.as_str()])?;
+        let finding_uuid = derive_oscal_uuid(
+            "finding",
+            &[export_id, tenant_id.as_str(), chk.record_id.as_str()],
+        )?;
+
+        let mut subject = BTreeMap::new();
+        subject.insert("subject-uuid".to_owned(), JsonValue::String(subject_uuid));
+        subject.insert(
+            "type".to_owned(),
+            JsonValue::String("inventory-item".to_owned()),
+        );
+        subject.insert("title".to_owned(), JsonValue::String(chk.asset_id.clone()));
+
         let mut obs = BTreeMap::new();
-        obs.insert("uuid".to_owned(), JsonValue::String(chk.record_id.clone()));
+        obs.insert("uuid".to_owned(), JsonValue::String(obs_uuid.clone()));
         obs.insert(
-            "collected".to_owned(),
-            JsonValue::String(chk.collected_at_rfc3339.clone()),
+            "title".to_owned(),
+            JsonValue::String(format!(
+                "Compliance check {} on {}",
+                chk.check_id, chk.asset_id
+            )),
+        );
+        obs.insert(
+            "description".to_owned(),
+            JsonValue::String(format!(
+                "Observed {} check {} ({}) on asset {}.",
+                chk.pack_id,
+                chk.check_id,
+                chk.status.as_str(),
+                chk.asset_id
+            )),
         );
         obs.insert(
             "methods".to_owned(),
             JsonValue::Array(vec![JsonValue::String("EXAMINE".to_owned())]),
         );
         obs.insert(
-            "subject_asset".to_owned(),
-            JsonValue::String(chk.asset_id.clone()),
+            "collected".to_owned(),
+            JsonValue::String(chk.collected_at_rfc3339.clone()),
+        );
+        obs.insert(
+            "subjects".to_owned(),
+            JsonValue::Array(vec![JsonValue::Object(subject)]),
+        );
+        obs.insert(
+            "props".to_owned(),
+            JsonValue::Array(vec![
+                oscal_prop("record-id", chk.record_id.clone()),
+                oscal_prop("asset-id", chk.asset_id.clone()),
+                oscal_prop("pack-id", chk.pack_id.clone()),
+                oscal_prop("pack-version", chk.pack_version.clone()),
+                oscal_prop(
+                    "policy-revision-digest",
+                    format!("sha256:{}", chk.policy_revision_digest.to_hex()),
+                ),
+                oscal_prop("evaluation-status", chk.status.as_str().to_owned()),
+            ]),
         );
         observations.push(JsonValue::Object(obs));
 
-        let state = match chk.status {
-            ComplianceCheckStatus::Pass => "satisfied",
-            ComplianceCheckStatus::Fail => "not-satisfied",
-            ComplianceCheckStatus::NotApplicable => "not-applicable",
-            ComplianceCheckStatus::Unknown => "undetermined",
+        let (state, reason, remarks) = match chk.status {
+            ComplianceCheckStatus::Pass => ("satisfied", "pass", None),
+            ComplianceCheckStatus::Fail => ("not-satisfied", "fail", None),
+            ComplianceCheckStatus::NotApplicable => (
+                "not-satisfied",
+                "other",
+                Some(
+                    "Original evaluation status was not_applicable; mapped fail-closed to OSCAL not-satisfied with evaluation-status prop.",
+                ),
+            ),
+            ComplianceCheckStatus::Unknown => (
+                "not-satisfied",
+                "other",
+                Some(
+                    "Original evaluation status was unknown; mapped fail-closed to OSCAL not-satisfied with evaluation-status prop.",
+                ),
+            ),
         };
+        let mut status_obj = BTreeMap::new();
+        status_obj.insert("state".to_owned(), JsonValue::String(state.to_owned()));
+        status_obj.insert("reason".to_owned(), JsonValue::String(reason.to_owned()));
+        if let Some(note) = remarks {
+            status_obj.insert("remarks".to_owned(), JsonValue::String(note.to_owned()));
+        }
+
         let mut target = BTreeMap::new();
+        target.insert(
+            "type".to_owned(),
+            JsonValue::String("objective-id".to_owned()),
+        );
         target.insert(
             "target-id".to_owned(),
             JsonValue::String(chk.check_id.clone()),
         );
-        let mut status_obj = BTreeMap::new();
-        status_obj.insert("state".to_owned(), JsonValue::String(state.to_owned()));
         target.insert("status".to_owned(), JsonValue::Object(status_obj));
 
+        let mut rel_obs = BTreeMap::new();
+        rel_obs.insert("observation-uuid".to_owned(), JsonValue::String(obs_uuid));
+
         let mut finding = BTreeMap::new();
+        finding.insert("uuid".to_owned(), JsonValue::String(finding_uuid));
         finding.insert(
-            "uuid".to_owned(),
-            JsonValue::String(format!("finding-{}", chk.record_id)),
+            "title".to_owned(),
+            JsonValue::String(format!(
+                "Finding for check {} ({})",
+                chk.check_id, chk.record_id
+            )),
         );
-        finding.insert("pack-id".to_owned(), JsonValue::String(chk.pack_id.clone()));
+        finding.insert(
+            "description".to_owned(),
+            JsonValue::String(format!(
+                "Evaluation outcome for check {} under pack {} {}.",
+                chk.check_id, chk.pack_id, chk.pack_version
+            )),
+        );
         finding.insert("target".to_owned(), JsonValue::Object(target));
         finding.insert(
             "related-observations".to_owned(),
-            JsonValue::Array(vec![JsonValue::String(chk.record_id.clone())]),
+            JsonValue::Array(vec![JsonValue::Object(rel_obs)]),
+        );
+        finding.insert(
+            "props".to_owned(),
+            JsonValue::Array(vec![
+                oscal_prop("pack-id", chk.pack_id.clone()),
+                oscal_prop("record-id", chk.record_id.clone()),
+                oscal_prop("evaluation-status", chk.status.as_str().to_owned()),
+            ]),
         );
         findings.push(JsonValue::Object(finding));
     }
+
+    let include_controls: Vec<JsonValue> = reviewed_control_ids
+        .into_iter()
+        .map(|cid| {
+            let mut c = BTreeMap::new();
+            c.insert("control-id".to_owned(), JsonValue::String(cid));
+            JsonValue::Object(c)
+        })
+        .collect();
+    let mut selection = BTreeMap::new();
+    selection.insert(
+        "description".to_owned(),
+        JsonValue::String("Controls evaluated by Munio compliance checks.".to_owned()),
+    );
+    selection.insert(
+        "include-controls".to_owned(),
+        JsonValue::Array(include_controls),
+    );
+    let mut reviewed_controls = BTreeMap::new();
+    reviewed_controls.insert(
+        "control-selections".to_owned(),
+        JsonValue::Array(vec![JsonValue::Object(selection)]),
+    );
 
     let mut metadata = BTreeMap::new();
     metadata.insert(
@@ -930,19 +1284,45 @@ pub fn export_oscal_1_2_assessment_results(
         "oscal-version".to_owned(),
         JsonValue::String(OSCAL_VERSION.to_owned()),
     );
+    metadata.insert(
+        "props".to_owned(),
+        JsonValue::Array(vec![oscal_prop("tenant-id", tenant_id.as_str().to_owned())]),
+    );
 
+    let mut import_ap = BTreeMap::new();
+    import_ap.insert(
+        "href".to_owned(),
+        JsonValue::String(format!(
+            "urn:munio:assessment-plan:{}:{export_id}",
+            tenant_id.as_str()
+        )),
+    );
+
+    let result_uuid = derive_oscal_uuid("result", &[export_id, tenant_id.as_str()])?;
     let mut result_entry = BTreeMap::new();
+    result_entry.insert("uuid".to_owned(), JsonValue::String(result_uuid));
     result_entry.insert(
-        "uuid".to_owned(),
-        JsonValue::String(format!("result-{export_id}")),
+        "title".to_owned(),
+        JsonValue::String("Munio Tenant Compliance Assessment Result".to_owned()),
+    );
+    result_entry.insert(
+        "description".to_owned(),
+        JsonValue::String(format!(
+            "Deterministic compliance assessment results for tenant {}.",
+            tenant_id.as_str()
+        )),
     );
     result_entry.insert(
         "start".to_owned(),
         JsonValue::String(generated_at_rfc3339.to_owned()),
     );
     result_entry.insert(
-        "tenant-id".to_owned(),
-        JsonValue::String(tenant_id.as_str().to_owned()),
+        "props".to_owned(),
+        JsonValue::Array(vec![oscal_prop("tenant-id", tenant_id.as_str().to_owned())]),
+    );
+    result_entry.insert(
+        "reviewed-controls".to_owned(),
+        JsonValue::Object(reviewed_controls),
     );
     result_entry.insert("observations".to_owned(), JsonValue::Array(observations));
     result_entry.insert("findings".to_owned(), JsonValue::Array(findings));
@@ -950,6 +1330,7 @@ pub fn export_oscal_1_2_assessment_results(
     let mut ar = BTreeMap::new();
     ar.insert("uuid".to_owned(), JsonValue::String(export_id.to_owned()));
     ar.insert("metadata".to_owned(), JsonValue::Object(metadata));
+    ar.insert("import-ap".to_owned(), JsonValue::Object(import_ap));
     ar.insert(
         "results".to_owned(),
         JsonValue::Array(vec![JsonValue::Object(result_entry)]),
@@ -961,7 +1342,11 @@ pub fn export_oscal_1_2_assessment_results(
     let canonical_json = JsonValue::Object(root)
         .to_canonical_string()
         .map_err(PolicyError::Mcj1)?;
-    let digest = sha256(canonical_json.as_bytes());
+    let digest = try_sha256_domain(
+        DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256_TAG,
+        canonical_json.as_bytes(),
+    )
+    .map_err(PolicyError::Digest)?;
     Ok(OscalExportBundle {
         canonical_json,
         digest,
@@ -971,7 +1356,206 @@ pub fn export_oscal_1_2_assessment_results(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use munio_evidence::verifier::validate_evidence_schema_bytes;
+    use munio_contracts::mcj1;
+    use munio_crypto::digest::sha256;
+    use munio_evidence::verifier::{
+        evidence_outer_signing_payload, validate_evidence_schema_bytes,
+    };
+
+    const EXPORT_UUID_1: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const EXPORT_UUID_2: &str = "bbbbbbbb-bbbb-4bbb-9bbb-bbbbbbbbbbbb";
+    const EXPORT_UUID_3: &str = "cccccccc-cccc-5ccc-accc-cccccccccccc";
+    const EXPORT_UUID_ALL: &str = "dddddddd-dddd-4ddd-bddd-dddddddddddd";
+
+    fn require_json_obj<'a>(
+        map: &'a BTreeMap<String, JsonValue>,
+        key: &str,
+    ) -> Result<&'a BTreeMap<String, JsonValue>, Box<dyn std::error::Error>> {
+        match map.get(key) {
+            Some(JsonValue::Object(obj)) => Ok(obj),
+            other => Err(format!("expected JSON object at `{key}`, found {other:?}").into()),
+        }
+    }
+
+    fn require_json_arr<'a>(
+        map: &'a BTreeMap<String, JsonValue>,
+        key: &str,
+    ) -> Result<&'a [JsonValue], Box<dyn std::error::Error>> {
+        match map.get(key) {
+            Some(JsonValue::Array(arr)) => Ok(arr.as_slice()),
+            other => Err(format!("expected JSON array at `{key}`, found {other:?}").into()),
+        }
+    }
+
+    fn require_json_str<'a>(
+        map: &'a BTreeMap<String, JsonValue>,
+        key: &str,
+    ) -> Result<&'a str, Box<dyn std::error::Error>> {
+        match map.get(key) {
+            Some(JsonValue::String(s)) => Ok(s.as_str()),
+            other => Err(format!("expected JSON string at `{key}`, found {other:?}").into()),
+        }
+    }
+
+    fn validate_oscal_props(
+        props: &[JsonValue],
+        expected_names: &[&str],
+    ) -> Result<BTreeMap<String, String>, Box<dyn std::error::Error>> {
+        let mut by_name = BTreeMap::new();
+        for item in props {
+            let JsonValue::Object(obj) = item else {
+                return Err("OSCAL prop entry must be a JSON object".into());
+            };
+            let name = require_json_str(obj, "name")?;
+            let ns = require_json_str(obj, "ns")?;
+            let value = require_json_str(obj, "value")?;
+            assert_eq!(ns, MUNIO_OSCAL_NS);
+            assert!(!value.is_empty());
+            by_name.insert(name.to_owned(), value.to_owned());
+        }
+        for req in expected_names {
+            assert!(
+                by_name.contains_key(*req),
+                "missing required namespaced OSCAL prop `{req}`"
+            );
+        }
+        Ok(by_name)
+    }
+
+    /// Self-contained structural validator enforcing NIST OSCAL 1.2.0 `assessment-results`
+    /// top-level, metadata, import-ap, reviewed-controls, observations, findings, UUID, and
+    /// RFC 3339 schema constraints.
+    fn assert_valid_oscal_1_2_assessment_results(
+        canonical_json: &str,
+        expected_export_id: &str,
+        expected_check_count: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let parsed = mcj1::parse(canonical_json)?;
+        let JsonValue::Object(root) = parsed else {
+            return Err("OSCAL root must be a JSON object".into());
+        };
+        assert_eq!(root.len(), 1);
+        let ar = require_json_obj(&root, "assessment-results")?;
+        let ar_uuid = require_json_str(ar, "uuid")?;
+        assert_eq!(ar_uuid, expected_export_id);
+        assert!(is_valid_oscal_uuid(ar_uuid));
+
+        let metadata = require_json_obj(ar, "metadata")?;
+        assert!(!require_json_str(metadata, "title")?.is_empty());
+        assert!(is_valid_rfc3339_timestamp(require_json_str(
+            metadata,
+            "last-modified"
+        )?));
+        assert_eq!(
+            require_json_str(metadata, "version")?,
+            EVIDENCE_SCHEMA_VERSION
+        );
+        assert_eq!(require_json_str(metadata, "oscal-version")?, OSCAL_VERSION);
+        let _ = validate_oscal_props(require_json_arr(metadata, "props")?, &["tenant-id"])?;
+
+        let import_ap = require_json_obj(ar, "import-ap")?;
+        assert!(require_json_str(import_ap, "href")?.starts_with("urn:munio:assessment-plan:"));
+
+        let results = require_json_arr(ar, "results")?;
+        assert_eq!(results.len(), 1);
+        let JsonValue::Object(res) = &results[0] else {
+            return Err("result entry must be an object".into());
+        };
+        assert!(!res.contains_key("tenant-id"));
+        assert!(is_valid_oscal_uuid(require_json_str(res, "uuid")?));
+        assert!(!require_json_str(res, "title")?.is_empty());
+        assert!(!require_json_str(res, "description")?.is_empty());
+        assert!(is_valid_rfc3339_timestamp(require_json_str(res, "start")?));
+        let _ = validate_oscal_props(require_json_arr(res, "props")?, &["tenant-id"])?;
+
+        let reviewed = require_json_obj(res, "reviewed-controls")?;
+        let selections = require_json_arr(reviewed, "control-selections")?;
+        assert!(!selections.is_empty());
+        let JsonValue::Object(sel0) = &selections[0] else {
+            return Err("control-selection entry must be an object".into());
+        };
+        assert!(!require_json_str(sel0, "description")?.is_empty());
+        let included = require_json_arr(sel0, "include-controls")?;
+        assert!(!included.is_empty());
+
+        let observations = require_json_arr(res, "observations")?;
+        assert_eq!(observations.len(), expected_check_count);
+        let mut obs_uuids = BTreeSet::new();
+        for item in observations {
+            let JsonValue::Object(obs) = item else {
+                return Err("observation entry must be an object".into());
+            };
+            assert!(!obs.contains_key("subject_asset"));
+            let obs_uuid = require_json_str(obs, "uuid")?;
+            assert!(is_valid_oscal_uuid(obs_uuid));
+            assert!(obs_uuids.insert(obs_uuid.to_owned()));
+            assert!(!require_json_str(obs, "title")?.is_empty());
+            assert!(!require_json_str(obs, "description")?.is_empty());
+            assert!(is_valid_rfc3339_timestamp(require_json_str(
+                obs,
+                "collected"
+            )?));
+            let methods = require_json_arr(obs, "methods")?;
+            assert_eq!(methods, &[JsonValue::String("EXAMINE".to_owned())]);
+            let subjects = require_json_arr(obs, "subjects")?;
+            assert_eq!(subjects.len(), 1);
+            let JsonValue::Object(subj) = &subjects[0] else {
+                return Err("subject entry must be an object".into());
+            };
+            assert!(is_valid_oscal_uuid(require_json_str(subj, "subject-uuid")?));
+            assert_eq!(require_json_str(subj, "type")?, "inventory-item");
+            assert!(!require_json_str(subj, "title")?.is_empty());
+            let _ = validate_oscal_props(
+                require_json_arr(obs, "props")?,
+                &[
+                    "record-id",
+                    "asset-id",
+                    "pack-id",
+                    "pack-version",
+                    "policy-revision-digest",
+                    "evaluation-status",
+                ],
+            )?;
+        }
+
+        let findings = require_json_arr(res, "findings")?;
+        assert_eq!(findings.len(), expected_check_count);
+        for item in findings {
+            let JsonValue::Object(finding) = item else {
+                return Err("finding entry must be an object".into());
+            };
+            assert!(!finding.contains_key("pack-id"));
+            assert!(is_valid_oscal_uuid(require_json_str(finding, "uuid")?));
+            assert!(!require_json_str(finding, "title")?.is_empty());
+            assert!(!require_json_str(finding, "description")?.is_empty());
+
+            let target = require_json_obj(finding, "target")?;
+            assert_eq!(require_json_str(target, "type")?, "objective-id");
+            assert!(!require_json_str(target, "target-id")?.is_empty());
+            let status = require_json_obj(target, "status")?;
+            let state = require_json_str(status, "state")?;
+            assert!(
+                matches!(state, "satisfied" | "not-satisfied"),
+                "OSCAL 1.2.0 status.state must be satisfied or not-satisfied, got `{state}`"
+            );
+            let reason = require_json_str(status, "reason")?;
+            assert!(matches!(reason, "pass" | "fail" | "other"));
+
+            let rel_obs = require_json_arr(finding, "related-observations")?;
+            assert_eq!(rel_obs.len(), 1);
+            let JsonValue::Object(rel0) = &rel_obs[0] else {
+                return Err("related-observations entry must be an object".into());
+            };
+            let linked_uuid = require_json_str(rel0, "observation-uuid")?;
+            assert!(obs_uuids.contains(linked_uuid));
+
+            let _ = validate_oscal_props(
+                require_json_arr(finding, "props")?,
+                &["pack-id", "record-id", "evaluation-status"],
+            )?;
+        }
+        Ok(())
+    }
 
     fn tenant_a() -> TenantId {
         match TenantId::parse("11111111-1111-4111-8111-111111111111") {
@@ -1206,15 +1790,31 @@ mod tests {
             validated.is_ok(),
             "projected Evidence 0.2 compliance assessment must pass munio-evidence verifier: {validated:?}"
         );
+        // Verify signature.digest matches munio-evidence's domain-separated outer signing payload.
+        let expected_outer_digest = evidence_outer_signing_payload(&projected)
+            .ok()
+            .map(|outer_bytes| format!("sha256:{}", sha256(&outer_bytes).to_hex()));
+        let observed_sig_digest = match &projected {
+            JsonValue::Object(obj) => match obj.get("signature") {
+                Some(JsonValue::Object(sig)) => match sig.get("digest") {
+                    Some(JsonValue::String(s)) => Some(s.clone()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        assert!(expected_outer_digest.is_some());
+        assert_eq!(observed_sig_digest, expected_outer_digest);
 
         let oscal_a = export_oscal_1_2_assessment_results(
-            "oscal-exp-01",
+            EXPORT_UUID_1,
             tenant_a(),
             "2026-12-14T10:05:00Z",
             std::slice::from_ref(&check),
         );
         let oscal_b = export_oscal_1_2_assessment_results(
-            "oscal-exp-01",
+            EXPORT_UUID_1,
             tenant_a(),
             "2026-12-14T10:05:00Z",
             std::slice::from_ref(&check),
@@ -1226,12 +1826,22 @@ mod tests {
                     .canonical_json
                     .contains("\"oscal-version\":\"1.2.0\"")
             );
+            let expected_digest = try_sha256_domain(
+                DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256_TAG,
+                bundle.canonical_json.as_bytes(),
+            );
+            assert_eq!(expected_digest.ok(), Some(bundle.digest));
+            assert_ne!(bundle.digest, sha256(bundle.canonical_json.as_bytes()));
+            assert!(
+                assert_valid_oscal_1_2_assessment_results(&bundle.canonical_json, EXPORT_UUID_1, 1)
+                    .is_ok()
+            );
         }
 
         // Duplicate record_id rejected in OSCAL export.
         assert!(matches!(
             export_oscal_1_2_assessment_results(
-                "oscal-exp-02",
+                EXPORT_UUID_2,
                 tenant_a(),
                 "2026-12-14T10:05:00Z",
                 &[check.clone(), check.clone()],
@@ -1243,7 +1853,7 @@ mod tests {
         bad_check.asset_id = "BAD ASSET".to_owned();
         assert!(matches!(
             export_oscal_1_2_assessment_results(
-                "oscal-exp-03",
+                EXPORT_UUID_3,
                 tenant_a(),
                 "2026-12-14T10:05:00Z",
                 &[bad_check],
@@ -1521,6 +2131,57 @@ mod tests {
             })
         ));
 
+        // Strict RFC 3339 validation on Evidence 0.2 projection.
+        for bad_ts in [
+            "not-a-timestamp",
+            "2026-02-29T10:00:00Z",
+            "2026-12-14t10:00:00Z",
+            "2026-12-14T10:00:60Z",
+            "2026-12-14T10:00:00+24:00",
+            "2026-12-14T10:00:00.Z",
+            "2026-12-14T10:00:00.1234567890Z",
+            "2026-12-14T10:00:00",
+        ] {
+            let bad_ts_check = ComplianceCheckInput {
+                collected_at_rfc3339: bad_ts.to_owned(),
+                ..base_check.clone()
+            };
+            assert!(matches!(
+                project_evidence_02_compliance_assessment(&bad_ts_check),
+                Err(PolicyError::InvalidIdentifier {
+                    field: "collected_at_rfc3339",
+                    ..
+                })
+            ));
+        }
+        // Leap day, fractional seconds, and numeric offset are valid RFC 3339 timestamps.
+        for good_ts in [
+            "2024-02-29T23:59:59Z",
+            "2000-02-29T00:00:00.123456789+02:30",
+            "2026-12-14T10:00:00-05:00",
+        ] {
+            let good_ts_check = ComplianceCheckInput {
+                collected_at_rfc3339: good_ts.to_owned(),
+                ..base_check.clone()
+            };
+            assert!(project_evidence_02_compliance_assessment(&good_ts_check).is_ok());
+        }
+
+        // Strict RFC 4122 v4/v5 UUID validation helper boundaries.
+        assert!(is_valid_oscal_uuid(EXPORT_UUID_1));
+        assert!(is_valid_oscal_uuid(EXPORT_UUID_3));
+        for bad_uuid in [
+            "exp-1",
+            "00000000-0000-0000-0000-000000000000",
+            "aaaaaaaa-aaaa-3aaa-8aaa-aaaaaaaaaaaa",
+            "aaaaaaaa-aaaa-4aaa-7aaa-aaaaaaaaaaaa",
+            "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA",
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaag",
+            "aaaaaaaa_aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        ] {
+            assert!(!is_valid_oscal_uuid(bad_uuid));
+        }
+
         // export_oscal_1_2_assessment_results error paths and all 4 statuses
         assert!(matches!(
             export_oscal_1_2_assessment_results(
@@ -1537,6 +2198,18 @@ mod tests {
         assert!(matches!(
             export_oscal_1_2_assessment_results(
                 "exp-1",
+                tenant_a(),
+                "2026-12-14T10:05:00Z",
+                std::slice::from_ref(&base_check),
+            ),
+            Err(PolicyError::InvalidIdentifier {
+                field: "export_id",
+                ..
+            })
+        ));
+        assert!(matches!(
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_1,
                 TenantId::nil(),
                 "2026-12-14T10:05:00Z",
                 std::slice::from_ref(&base_check),
@@ -1548,7 +2221,7 @@ mod tests {
         ));
         assert!(matches!(
             export_oscal_1_2_assessment_results(
-                "exp-1",
+                EXPORT_UUID_1,
                 tenant_a(),
                 "bad timestamp",
                 std::slice::from_ref(&base_check),
@@ -1559,7 +2232,12 @@ mod tests {
             })
         ));
         assert!(matches!(
-            export_oscal_1_2_assessment_results("exp-1", tenant_a(), "2026-12-14T10:05:00Z", &[]),
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_1,
+                tenant_a(),
+                "2026-12-14T10:05:00Z",
+                &[]
+            ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
         let other_tid = TenantId::parse("22222222-2222-4222-8222-222222222222")?;
@@ -1569,7 +2247,7 @@ mod tests {
         };
         assert_eq!(
             export_oscal_1_2_assessment_results(
-                "exp-1",
+                EXPORT_UUID_1,
                 tenant_a(),
                 "2026-12-14T10:05:00Z",
                 &[cross_chk],
@@ -1582,13 +2260,79 @@ mod tests {
         };
         assert!(matches!(
             export_oscal_1_2_assessment_results(
-                "exp-1",
+                EXPORT_UUID_1,
                 tenant_a(),
                 "2026-12-14T10:05:00Z",
                 &[bad_chk_tok],
             ),
             Err(PolicyError::InvalidIdentifier {
                 field: "check_id",
+                ..
+            })
+        ));
+        let bad_chk_ver = ComplianceCheckInput {
+            pack_version: "bad ver".to_owned(),
+            ..base_check.clone()
+        };
+        assert!(matches!(
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_1,
+                tenant_a(),
+                "2026-12-14T10:05:00Z",
+                &[bad_chk_ver],
+            ),
+            Err(PolicyError::InvalidIdentifier {
+                field: "pack_version",
+                ..
+            })
+        ));
+        let bad_chk_ts = ComplianceCheckInput {
+            collected_at_rfc3339: "2025-02-29T10:00:00Z".to_owned(),
+            ..base_check.clone()
+        };
+        assert!(matches!(
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_1,
+                tenant_a(),
+                "2026-12-14T10:05:00Z",
+                &[bad_chk_ts],
+            ),
+            Err(PolicyError::InvalidIdentifier {
+                field: "collected_at_rfc3339",
+                ..
+            })
+        ));
+        let empty_oscal_maps = ComplianceCheckInput {
+            mappings: Vec::new(),
+            ..base_check.clone()
+        };
+        assert!(matches!(
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_1,
+                tenant_a(),
+                "2026-12-14T10:05:00Z",
+                &[empty_oscal_maps],
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let bad_oscal_map = ComplianceCheckInput {
+            mappings: vec![ControlMapping {
+                framework: "HDS".to_owned(),
+                framework_version: "2.0".to_owned(),
+                control_id: "BAD CONTROL".to_owned(),
+                mapping_version: "1.0".to_owned(),
+            }],
+            ..base_check.clone()
+        };
+        assert!(matches!(
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_1,
+                tenant_a(),
+                "2026-12-14T10:05:00Z",
+                &[bad_oscal_map],
+            ),
+            Err(PolicyError::InvalidIdentifier {
+                field: "mappings.control_id",
                 ..
             })
         ));
@@ -1616,15 +2360,26 @@ mod tests {
             },
         ];
         let bundle = export_oscal_1_2_assessment_results(
-            "exp-all",
+            EXPORT_UUID_ALL,
             tenant_a(),
             "2026-12-14T10:05:00Z",
             &all_status_checks,
         )?;
-        assert!(bundle.canonical_json.contains("\"satisfied\""));
-        assert!(bundle.canonical_json.contains("\"not-satisfied\""));
-        assert!(bundle.canonical_json.contains("\"not-applicable\""));
-        assert!(bundle.canonical_json.contains("\"undetermined\""));
+        assert_valid_oscal_1_2_assessment_results(&bundle.canonical_json, EXPORT_UUID_ALL, 4)?;
+        assert!(bundle.canonical_json.contains("\"state\":\"satisfied\""));
+        assert!(
+            bundle
+                .canonical_json
+                .contains("\"state\":\"not-satisfied\"")
+        );
+        assert!(!bundle.canonical_json.contains("\"not-applicable\""));
+        assert!(!bundle.canonical_json.contains("\"undetermined\""));
+        assert!(
+            bundle
+                .canonical_json
+                .contains("\"value\":\"not_applicable\"")
+        );
+        assert!(bundle.canonical_json.contains("\"value\":\"unknown\""));
         Ok(())
     }
 
@@ -1700,6 +2455,72 @@ mod tests {
                 effective_retention_days: 365,
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rfc3339_timestamp_and_oscal_uuid_derivation_edge_cases()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Valid 30-day months, leap days, fractional precision, and timezone offsets.
+        for valid in [
+            "2026-04-30T00:00:00Z",
+            "2026-06-30T23:59:59.1Z",
+            "2026-09-30T12:34:56.123456789+02:00",
+            "2026-11-30T08:15:30-05:30",
+            "2024-02-29T23:59:59Z",
+            "2000-02-29T00:00:00+00:00",
+        ] {
+            assert!(
+                is_valid_rfc3339_timestamp(valid),
+                "expected valid RFC 3339 timestamp: {valid}"
+            );
+        }
+
+        // Reject each single-position separator, range, calendar, fractional, and offset violation.
+        for invalid in [
+            "2026/04-30T00:00:00Z",
+            "2026-04/30T00:00:00Z",
+            "2026-04-30 00:00:00Z",
+            "2026-04-30T00-00:00Z",
+            "2026-04-30T00:00-00Z",
+            "1969-12-31T23:59:59Z",
+            "2026-00-15T00:00:00Z",
+            "2026-13-15T00:00:00Z",
+            "2026-04-00T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "2026-02-29T00:00:00Z",
+            "1900-02-29T00:00:00Z",
+            "2026-04-30T24:00:00Z",
+            "2026-04-30T00:60:00Z",
+            "2026-04-30T00:00:60Z",
+            "2026-04-30T00:00:00.Z",
+            "2026-04-30T00:00:00.1234567890Z",
+            "2026-04-30T00:00:00.123",
+            "2026-04-30T00:00:00",
+            "2026-04-30T00:00:00Z0",
+            "2026-04-30T00:00:00+0200",
+            "2026-04-30T00:00:00+02-00",
+            "2026-04-30T00:00:00+02:000",
+            "2026-04-30T00:00:00+24:00",
+            "2026-04-30T00:00:00+00:60",
+            "2026-04-30T00:00:00+ab:00",
+            "2026-04-30T00:00:00+00:ab",
+        ] {
+            assert!(
+                !is_valid_rfc3339_timestamp(invalid),
+                "expected invalid RFC 3339 timestamp: {invalid}"
+            );
+        }
+
+        // Verify derived OSCAL UUID strictly sets RFC 4122 version 5 and variant 1 bits.
+        for seed in ["seed-a", "seed-b", "seed-c", "seed-d", "seed-e"] {
+            let derived = derive_oscal_uuid("assessment", &[seed])?;
+            assert!(is_valid_oscal_uuid(&derived));
+            assert_eq!(derived.as_bytes()[14], b'5');
+            assert!(matches!(derived.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
+            // Determinism check and version-5 bit preservation against non-zero low nibbles.
+            assert_eq!(derived, derive_oscal_uuid("assessment", &[seed])?);
+        }
         Ok(())
     }
 }

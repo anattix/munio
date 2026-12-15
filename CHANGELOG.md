@@ -32,23 +32,32 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 
 ### Added
 - Pure `#![no_std]` GPO-class policy scope inheritance and merge algebra (`munio-kernel::merge`)
-  with bounded Kani verification harnesses covering all six declared per-setting merge operators
-  (`ordered-last-writer`, `deny-overrides`, `intersection`, `union`, `first-root-exclusive`, and
-  validated partial-order `most-restrictive`), canonical `(scope_depth, link_order, assignment_id)`
-  permutation invariance, `block_inheritance` and `enforced` precedence, fail-closed enforced and
-  incomparable conflict rejection, and device-over-user security restriction dominance.
+  backed by nine bounded Kani proof harnesses in `ci/gates.toml`
+  (`kani_merge_ordered_last_writer`, `kani_merge_deny_overrides`, `kani_merge_intersection`,
+  `kani_merge_intersection_wrapper`, `kani_merge_union`, `kani_merge_union_cap`,
+  `kani_merge_union_wrapper`, `kani_merge_first_root_exclusive`, and `kani_merge_most_restrictive`)
+  verifying 2-contribution bounded permutation invariance, `block_inheritance` and `enforced`
+  precedence across all six declared per-setting merge operators (`ordered-last-writer`,
+  `deny-overrides`, `intersection`, `union`, `first-root-exclusive`, and validated 3-element
+  partial-order `most-restrictive`), fail-closed enforced and incomparable conflict rejection,
+  bounded sorted-set intersection/union and cap enforcement, and device-over-user security
+  restriction dominance (supplemented by exhaustive randomized differential tests).
 - Cross-OS GPO-class desired-state policy compiler, three-way prune, and compliance governance
   crate (`munio-policy`, `#![forbid(unsafe_code)]`) implementing typed `munio.policy/0.1` revision
-  documents with MCJ-1 canonicalization, schema pinning, executable-expression rejection, and
-  bounded Kleene three-valued target predicate evaluation; single-tenant acyclic scope hierarchy
-  resolution (`Tenant -> Organization -> Site -> Department -> Unit` with `Device`/`User` leaves);
-  deterministic compiler front-end enforcing OS mechanism ownership and coexistence, explicit
-  `AutoCorrect` authorization, unassignment handling, and `CompiledPlan` emission; fail-closed
-  three-way prune over complete desired scope `D`, cryptographically verified ownership ledger `L`,
-  and observed state `O` with CAS apply validation and verified deletion tombstones; and the
-  fourteen-pack compliance catalog with distribution-rights admission, ID-only third-party prose
-  enforcement, permitted claim templates, longest-wins retention/legal-hold arbitration, Evidence
-  `0.2` projections, and deterministic OSCAL `1.2.x` export.
+  documents with MCJ-1 canonicalization, domain-separated SHA-256 digests, full
+  `ResourceSchemaPin` binding verification, executable-expression rejection, and bounded Kleene
+  three-valued target predicate evaluation; single-tenant acyclic scope hierarchy resolution
+  (`Tenant -> Organization -> Site -> Department -> Unit` with `Device`/`User` leaves) tracking
+  unknown-predicate assignments; deterministic compiler front-end enforcing OS mechanism ownership
+  and coexistence, explicit `AutoCorrect` authorization, unassignment and inheritance-blocked
+  setting provenance, and `CompiledPlan` emission; fail-closed three-way prune over complete
+  desired scope `D`, cryptographically verified ownership ledger `L` with explicit
+  `LedgerFreshnessConstraint` enforcement, and observed state `O` with CAS apply validation and
+  cryptographically verified `VerifiedDeletionReceipt` tombstones; and the fourteen-pack compliance
+  catalog with distribution-rights admission, ID-only third-party prose enforcement, permitted
+  claim templates, longest-wins retention/legal-hold arbitration, Evidence `0.2` projections with
+  domain-separated outer signing digests and strict RFC 3339 validation, and deterministic NIST
+  OSCAL `1.2.0` `assessment-results` export.
 - Multi-tenant domain contracts (`munio-contracts::tenancy`) and IO-free tenancy bounded context
   crate (`munio-tenancy`, `#![no_std]` with `alloc`, `#![forbid(unsafe_code)]`, depending on
   `munio-contracts` and `munio-kernel`) providing canonical lowercase hyphenated tenant UUID text
