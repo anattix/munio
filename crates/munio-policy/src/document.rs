@@ -554,13 +554,16 @@ pub(crate) fn is_valid_schema_version(version: &str) -> bool {
 
 /// Reject common template/shell-interpolation marker tokens (`$(`, `${`, `{{`, `}}`, `` ` ``),
 /// disallowed control characters (all C0 controls other than `\n` and `\t`, DEL, and C1 controls),
-/// Unicode bidirectional override/isolate controls, and invisible format/annotation/tag characters
-/// (`U+00AD`, `U+180E`, `U+200B..=U+200F`, `U+2028..=U+202E`, `U+2060..=U+2064`,
-/// `U+2066..=U+2069`, `U+FEFF`, `U+FFF9..=U+FFFB`, `U+E0000..=U+E007F`) in static policy strings
-/// as a data-DSL hygiene guard.
+/// Unicode bidirectional override/isolate controls, and an explicitly enumerated set of invisible
+/// format/annotation/filler/variation/tag characters (`U+00AD`, `U+034F`, `U+061C`, `U+115F..=U+1160`,
+/// `U+180B..=U+180F`, `U+200B..=U+200F`, `U+2028..=U+202E`, `U+2060..=U+2069`, `U+3164`,
+/// `U+FE00..=U+FE0F`, `U+FEFF`, `U+FFA0`, `U+FFF9..=U+FFFB`, `U+13430..=U+1343F`,
+/// `U+1BCA0..=U+1BCA3`, `U+1D173..=U+1D17A`, `U+E0000..=U+E007F`, `U+E0100..=U+E01EF`) in static
+/// policy strings as a data-DSL hygiene guard.
 ///
 /// # Security Boundary
 ///
+/// This helper enforces an explicit enumerated blocklist rather than a resource-specific grammar.
 /// Legitimate multiline text may contain `\n` and `\t`; single-line or structured-text resource
 /// schemas MUST enforce their own stricter resource-boundary grammar (for example rejecting `\n`,
 /// `\t`, or `%VAR%` expansion syntax where the target resource treats them specially) and pass
@@ -569,7 +572,8 @@ pub(crate) fn is_valid_schema_version(version: &str) -> bool {
 /// # Errors
 ///
 /// Returns [`PolicyError::ForbiddenExecutableExpression`] if any interpolation marker, disallowed
-/// control character, Unicode bidi control, or invisible format/tag character is detected.
+/// control character, Unicode bidi control, or enumerated invisible format/filler/variation/tag
+/// character is detected.
 pub fn reject_executable_expression(setting_key: &str, text: &str) -> Result<(), PolicyError> {
     if text.contains("$(")
         || text.contains("${")
@@ -589,15 +593,23 @@ pub fn reject_executable_expression(setting_key: &str, text: &str) -> Result<(),
                 cp,
                 0x80..=0x9F
                     | 0x00AD
+                    | 0x034F
                     | 0x061C
-                    | 0x180E
+                    | 0x115F..=0x1160
+                    | 0x180B..=0x180F
                     | 0x200B..=0x200F
                     | 0x2028..=0x202E
-                    | 0x2060..=0x2064
-                    | 0x2066..=0x2069
+                    | 0x2060..=0x2069
+                    | 0x3164
+                    | 0xFE00..=0xFE0F
                     | 0xFEFF
+                    | 0xFFA0
                     | 0xFFF9..=0xFFFB
+                    | 0x13430..=0x1343F
+                    | 0x1BCA0..=0x1BCA3
+                    | 0x1D173..=0x1D17A
                     | 0xE0000..=0xE007F
+                    | 0xE0100..=0xE01EF
             );
         if disallowed_control {
             return Err(PolicyError::ForbiddenExecutableExpression(
@@ -3301,6 +3313,26 @@ mod tests {
             rev_dup.validate(),
             Err(PolicyError::InvalidDocument(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn reject_executable_expression_blocks_extended_invisible_code_points()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for cp in [
+            0x034F_u32, 0x115F, 0x1160, 0x180B, 0x180F, 0x2065, 0x3164, 0xFE00, 0xFE0F, 0xFFA0,
+            0x13430, 0x1343F, 0x1BCA0, 0x1BCA3, 0x1D173, 0x1D17A, 0xE0100, 0xE01EF,
+        ] {
+            let ch = char::from_u32(cp).ok_or("valid unicode scalar")?;
+            let payload = format!("safe{ch}value");
+            assert_eq!(
+                reject_executable_expression("net.banner", &payload),
+                Err(PolicyError::ForbiddenExecutableExpression(
+                    "net.banner".to_owned()
+                ))
+            );
+        }
+        assert!(reject_executable_expression("net.banner", "line1\n\tline2").is_ok());
         Ok(())
     }
 }

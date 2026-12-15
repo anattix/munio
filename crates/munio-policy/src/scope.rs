@@ -339,8 +339,13 @@ impl ScopeTree {
     /// Resolve all assignments applicable to `target_scope_id`, checking tenant boundaries,
     /// ancestor reachability, and three-valued Kleene target predicates.
     ///
-    /// Every non-applicable assignment is recorded in [`ScopeResolution::skipped`] with an exact
-    /// [`AssignmentSkipReason`] for full auditability.
+    /// Every assignment excluded during scope and predicate evaluation (outside the ancestor path,
+    /// `PredicateFalse`, or `PredicateUnknown`) is recorded in [`ScopeResolution::skipped`] with an
+    /// exact [`AssignmentSkipReason`] for full auditability. Non-enforced ancestor assignments that
+    /// fall above [`ScopeResolution::block_inheritance_depth`] remain in
+    /// [`ScopeResolution::matched`] so that the merge engine evaluates `block_inheritance` uniformly
+    /// per setting and records [`munio_kernel::merge::EliminationReason::BlockedInheritance`]
+    /// provenance.
     ///
     /// # Security Semantics of [`AssignmentSkipReason::PredicateUnknown`]
     ///
@@ -492,8 +497,9 @@ pub struct PolicyAssignment {
     pub scope_id: String,
     /// Explicit integer link order at `scope_id`.
     pub link_order: i64,
-    /// Whether this assignment is enforced (survives `block_inheritance` and overrides
-    /// non-enforced descendant assignments).
+    /// Whether this assignment is enforced (survives `block_inheritance` boundaries and eliminates
+    /// non-enforced contributions at the same scope or deeper (`scope_depth >= d`), while
+    /// preserving non-enforced strict ancestors (`scope_depth < d`)).
     pub enforced: bool,
     /// Target policy identifier.
     pub policy_id: String,

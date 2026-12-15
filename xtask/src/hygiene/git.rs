@@ -1095,6 +1095,10 @@ pub(super) fn handle_git_patch_output_with_limits(
     )
 }
 
+/// Maximum cumulative added content bytes across all files in a single Git patch output,
+/// strictly bounded below [`MAX_HYGIENE_AGGREGATE_BYTES`].
+pub(super) const MAX_HYGIENE_PATCH_ADDED_BYTES: usize = MAX_HYGIENE_AGGREGATE_BYTES / 2;
+
 pub(super) fn handle_git_patch_output(
     status_ok: bool,
     stdout: &[u8],
@@ -1108,7 +1112,7 @@ pub(super) fn handle_git_patch_output(
         policy,
         MAX_HYGIENE_AGGREGATE_BYTES,
         MAX_HYGIENE_FILE_BYTES,
-        MAX_HYGIENE_AGGREGATE_BYTES,
+        MAX_HYGIENE_PATCH_ADDED_BYTES,
     )
 }
 
@@ -1688,30 +1692,52 @@ const CONFLICT_MARKER_FIXTURE_OPTOUT_HASH: &str = "# munio-hygiene: allow-confli
 const CONFLICT_MARKER_FIXTURE_OPTOUT_SLASH: &str =
     "// munio-hygiene: allow-conflict-markers-fixture";
 
+/// Returns `true` only when `path` resides strictly beneath `xtask/tests/fixtures/` with no
+/// parent-directory traversal segments.
+fn is_conflict_marker_fixture_path(path: &Path) -> bool {
+    let mut normals: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::ParentDir => return false,
+            std::path::Component::Normal(seg) => normals.push(seg),
+            std::path::Component::RootDir
+            | std::path::Component::Prefix(_)
+            | std::path::Component::CurDir => {}
+        }
+    }
+    normals
+        .windows(4)
+        .any(|win| win[0] == "xtask" && win[1] == "tests" && win[2] == "fixtures")
+}
+
 fn is_git_conflict_marker_line(line: &str) -> bool {
-    if let Some(rest) = line
+    let trimmed = line.trim_end_matches('\r');
+    if let Some(rest) = trimmed
         .strip_prefix(concat!("<<<", "<<<<"))
-        .or_else(|| line.strip_prefix(concat!("|||", "||||")))
-        .or_else(|| line.strip_prefix(concat!(">>>", ">>>>")))
+        .or_else(|| trimmed.strip_prefix(concat!("|||", "||||")))
+        .or_else(|| trimmed.strip_prefix(concat!(">>>", ">>>>")))
     {
         return rest.is_empty() || rest.starts_with(' ');
     }
-    line == concat!("===", "====")
+    trimmed == concat!("===", "====")
 }
 
 /// Reject unresolved Git merge-conflict markers (`<<<<<<<`, `|||||||`, `=======`, `>>>>>>>`)
-/// in tracked UTF-8 repository text files unless line 1 declares an explicit fixture opt-out.
-pub(super) fn validate_no_git_conflict_markers(content: &str) -> Result<(), String> {
-    let mut lines = content.lines();
+/// in tracked UTF-8 repository text files (including LF, CRLF, and lone-CR line endings),
+/// allowing the line-1 fixture opt-out strictly under `xtask/tests/fixtures/**`.
+pub(super) fn validate_no_git_conflict_markers(path: &Path, content: &str) -> Result<(), String> {
+    let mut lines = content.split(['\n', '\r']);
     let Some(first_line) = lines.next() else {
         return Ok(());
     };
     let first_no_bom = first_line.strip_prefix('\u{feff}').unwrap_or(first_line);
-    let first_trimmed = first_no_bom.trim();
-    if first_trimmed == CONFLICT_MARKER_FIXTURE_OPTOUT_HASH
-        || first_trimmed == CONFLICT_MARKER_FIXTURE_OPTOUT_SLASH
-    {
-        return Ok(());
+    if is_conflict_marker_fixture_path(path) {
+        let first_trimmed = first_no_bom.trim();
+        if first_trimmed == CONFLICT_MARKER_FIXTURE_OPTOUT_HASH
+            || first_trimmed == CONFLICT_MARKER_FIXTURE_OPTOUT_SLASH
+        {
+            return Ok(());
+        }
     }
     if is_git_conflict_marker_line(first_no_bom) || lines.any(is_git_conflict_marker_line) {
         return Err("git-conflict-marker".to_owned());
@@ -1744,7 +1770,7 @@ fn validate_file_bytes_content_cached(
             return Err("control-char-repository-file".to_owned());
         }
         if check_conflict_markers {
-            validate_no_git_conflict_markers(content)?;
+            validate_no_git_conflict_markers(path, content)?;
         }
         return Ok(());
     }

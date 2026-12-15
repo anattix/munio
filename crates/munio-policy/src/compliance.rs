@@ -494,8 +494,9 @@ impl AdmittedCompliancePack {
         self.inspected_control_ids.contains(control_id)
     }
 
-    /// Verify that a materialized slice of [`PackControlContent`] matches the exact control
-    /// manifest (IDs, prose presence, and prose bytes) bound by this admission token.
+    /// Verify that a materialized slice of [`PackControlContent`] matches the canonical control
+    /// manifest (IDs, non-whitespace prose presence, and exact bytes of any non-whitespace prose;
+    /// whitespace-only prose normalizes to absent) bound by this admission token.
     ///
     /// # Errors
     ///
@@ -769,17 +770,19 @@ pub fn render_controlled_claim(
 /// Render a vetted, regulator-safe compliance statement and reject forbidden certification claims
 /// (including HDS software-certification claims).
 ///
-/// The optional `custom_qualifier` applies defense-in-depth screening (character allowlist,
-/// diacritic/leetspeak/confusable folding, and multilingual certification/endorsement stem
-/// rejection) intended for short scope labels. Callers requiring strict zero-free-text legal
-/// guarantees must pass `None` or restrict qualifiers to a controlled vocabulary.
+/// Prefer [`render_controlled_claim`] whenever possible so callers emit strictly controlled-vocabulary
+/// scope labels without free-text qualifiers. The optional `custom_qualifier` here applies
+/// defense-in-depth screening (plain-text character allowlist rejecting HTML/Markdown markup,
+/// diacritic/leetspeak/confusable folding, and multilingual certification/conformity/endorsement
+/// stem and whole-token rejection) intended for short plain-text scope labels. Trailing periods on
+/// `custom_qualifier` are stripped before appending the final sentence terminator.
 ///
 /// # Errors
 ///
 /// Returns [`PolicyError::ComplianceAdmissionDenied`] if the pack is unknown,
 /// `claims_software_certification` is `true`, or `custom_qualifier` exceeds
-/// [`MAX_CLAIM_QUALIFIER_LEN`], contains control or disallowed non-Latin-1/homoglyph/combining
-/// characters, or matches screened certification/endorsement stems.
+/// [`MAX_CLAIM_QUALIFIER_LEN`], contains control, markup, or disallowed non-Latin-1/homoglyph/combining
+/// characters, or matches screened certification/conformity/endorsement terms.
 pub fn render_permitted_claim(
     pack_id: &str,
     template: PermittedClaimTemplate,
@@ -812,29 +815,49 @@ pub fn render_permitted_claim(
         ),
     };
     Ok(match custom_qualifier {
-        Some(q) if !q.trim().is_empty() => format!("{base} Scope: {}.", q.trim()),
-        _ => base,
+        Some(q) => {
+            let trimmed = q.trim().trim_end_matches('.').trim_end();
+            if trimmed.is_empty() {
+                base
+            } else {
+                format!("{base} Scope: {trimmed}.")
+            }
+        }
+        None => base,
     })
 }
 
 fn is_admitted_qualifier_char(ch: char) -> bool {
     matches!(
         ch,
-        ' '..='~' | 'À'..='Ö' | 'Ø'..='ö' | 'ø'..='ÿ'
+        'a'..='z'
+            | 'A'..='Z'
+            | '0'..='9'
+            | ' '
+            | '-'
+            | '_'
+            | '.'
+            | '/'
+            | ':'
+            | ','
+            | '+'
+            | 'À'..='Ö'
+            | 'Ø'..='ö'
+            | 'ø'..='ÿ'
     )
 }
 
 fn fold_qualifier_char(ch: char) -> char {
     match ch {
-        'À'..='Å' | 'à'..='å' | '4' | '@' => 'a',
+        'À'..='Å' | 'à'..='å' | '4' => 'a',
         'Ç' | 'ç' => 'c',
         'È'..='Ë' | 'è'..='ë' | '3' => 'e',
-        'Ì'..='Ï' | 'ì'..='ï' | '1' | '!' | '|' => 'i',
+        'Ì'..='Ï' | 'ì'..='ï' | '1' => 'i',
         'Ñ' | 'ñ' => 'n',
         'Ò'..='Ö' | 'Ø' | 'ò'..='ö' | 'ø' | '0' => 'o',
         'Ù'..='Ü' | 'ù'..='ü' => 'u',
         'Ý' | 'ý' | 'ÿ' => 'y',
-        '5' | '$' => 's',
+        '5' => 's',
         '7' => 't',
         '8' => 'b',
         other => other.to_ascii_lowercase(),
@@ -849,7 +872,7 @@ fn validate_claim_qualifier(pack_id: &str, raw: &str) -> Result<(), PolicyError>
     }
     if !raw.chars().all(is_admitted_qualifier_char) {
         return Err(PolicyError::ComplianceAdmissionDenied(format!(
-            "qualifier for `{pack_id}` contains disallowed control, non-Latin-1, or obfuscation characters"
+            "qualifier for `{pack_id}` contains disallowed control, markup, non-Latin-1, or obfuscation characters"
         )));
     }
     if contains_forbidden_certification_wording(raw) {
@@ -861,14 +884,20 @@ fn validate_claim_qualifier(pack_id: &str, raw: &str) -> Result<(), PolicyError>
 }
 
 fn contains_forbidden_certification_wording(raw: &str) -> bool {
-    const FORBIDDEN_STEMS: [&str; 16] = [
-        "certif", "zertifiz", "zertifik", "gepruft", "complian", "validat", "labelis", "labellis",
-        "accredit", "akkredit", "homolog", "qualif", "agrem", "approv", "endors", "attest",
+    const FORBIDDEN_STEMS: [&str; 18] = [
+        "certif", "zertifiz", "zertifik", "gepruft", "complian", "conform", "konform", "validat",
+        "labelis", "labellis", "accredit", "akkredit", "homolog", "qualif", "agrem", "approv",
+        "endors", "attest",
     ];
-    // French "agréé(e)(s)" folds to "agree(e)(s)". Matching as whole tokens (or full collapsed
-    // input for separator-obfuscated forms like `a.g.r.e.e`) blocks certification endorsements
-    // without rejecting benign scope labels such as "service agreement".
-    const FORBIDDEN_EXACT_TOKENS: [&str; 4] = ["agree", "agreee", "agrees", "agreees"];
+    // Whole-token (and full collapsed separator-obfuscated) forbidden terms:
+    // - French "agréé(e)(s)" folds to "agree(e)(s)" without rejecting "service agreement";
+    // - "cert"/"certs" blocks "HDS cert." without rejecting benign words like "concert";
+    // - "audited"/"passed" (and French "audité(e)(s)") block audit-pass claims without
+    //   rejecting benign scope labels like "audit-log-scope" or "password-policy".
+    const FORBIDDEN_EXACT_TOKENS: [&str; 12] = [
+        "agree", "agreee", "agrees", "agreees", "cert", "certs", "audited", "passed", "audite",
+        "auditee", "audites", "auditees",
+    ];
 
     let mut tokenized = String::with_capacity(raw.len());
     let mut collapsed = String::with_capacity(raw.len());
@@ -4616,6 +4645,16 @@ mod tests {
             "labelisé santé",
             "agréée HDS",
             "a.g.r.e.e",
+            "conforme HDS",
+            "HDS cert.",
+            "c.e.r.t",
+            "ISO 27001 conformant",
+            "BSI konform",
+            "SOC 2 audited and passed",
+            "audité HDS",
+            "<b>x</b>",
+            "[link](https://example.invalid)",
+            "`backtick`",
         ] {
             assert!(
                 matches!(
@@ -4630,7 +4669,13 @@ mod tests {
                 "expected forbidden wording rejection for `{forbidden}`"
             );
         }
-        for allowed in ["service agreement", "data processing agreement"] {
+        for allowed in [
+            "service agreement",
+            "data processing agreement",
+            "password-policy",
+            "audit-log-scope",
+            "concert-venue-fleet",
+        ] {
             assert!(
                 render_permitted_claim(
                     "hds-referentiel",
@@ -4642,6 +4687,22 @@ mod tests {
                 "expected benign wording `{allowed}` to pass"
             );
         }
+        // Trailing periods on benign qualifiers are stripped so rendering never produces `..`.
+        let with_dot = render_permitted_claim(
+            "hds-referentiel",
+            PermittedClaimTemplate::TechnicalControlAlignment,
+            false,
+            Some("hospital-icu-fleet."),
+        )?;
+        assert!(with_dot.ends_with("Scope: hospital-icu-fleet."));
+        assert!(!with_dot.ends_with(".."));
+        let dots_only = render_permitted_claim(
+            "hds-referentiel",
+            PermittedClaimTemplate::TechnicalControlAlignment,
+            false,
+            Some(" ... "),
+        )?;
+        assert!(!dots_only.contains("Scope:"));
         Ok(())
     }
 

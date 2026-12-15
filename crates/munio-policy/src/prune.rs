@@ -157,6 +157,12 @@ pub struct OwnershipLedgerRecord {
     /// Domain-separated canonical content digest of the policy revision that last wrote this object.
     pub policy_content_digest: Sha256Digest,
     /// Monotonic ledger epoch (`1..=ledger.epoch`) at which this active record was recorded.
+    ///
+    /// **Re-acquisition monotonicity contract:** Whenever an object is created, adopted, or
+    /// recreated/re-acquired after deletion or tombstone, the ledger writer **must** advance
+    /// `recorded_epoch` to the new monotonic ledger epoch (strictly greater than any prior epoch
+    /// for that object) so delayed deletion receipts from an earlier attested ancestor generation
+    /// cannot match and tombstone the recreated object.
     pub recorded_epoch: u64,
     /// Expected content digest of the last verified Munio write.
     pub expected_digest: Sha256Digest,
@@ -165,6 +171,12 @@ pub struct OwnershipLedgerRecord {
 }
 
 /// Authenticated ownership ledger snapshot (`L`).
+///
+/// Ledger writers maintaining `records` across generations must satisfy two monotonicity
+/// invariants: `epoch` strictly increases on every state transition, and any newly created or
+/// recreated/re-acquired object record must carry `recorded_epoch` equal to the new epoch at
+/// creation time so historical receipts bound to [`Self::ancestor_generations`] cannot tombstone
+/// a subsequent incarnation of the same `object_id`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnershipLedgerSnapshot {
     /// Owning tenant identifier.
@@ -356,8 +368,9 @@ impl OwnershipLedgerSnapshot {
     }
 }
 
-/// Authenticated freshness anchor required by [`VerifiedOwnershipLedger::verify`] and returned by
-/// [`OwnershipLedgerAnchorStore`] to reject replayed or forked ownership ledger snapshots.
+/// Authenticated freshness anchor returned by [`OwnershipLedgerAnchorStore`] and enforced by
+/// [`VerifiedOwnershipLedger::verify_against_store`] to reject replayed or forked ownership ledger
+/// snapshots.
 ///
 /// Both `min_epoch` and `expected_digest` are mandatory so neither historical epochs nor
 /// same-epoch forked snapshots can satisfy freshness verification.
@@ -638,10 +651,10 @@ impl VerifiedOwnershipRecord {
 
 /// Cryptographically verified, freshness-checked ownership ledger proof.
 ///
-/// Can only be constructed via [`VerifiedOwnershipLedger::verify`], authenticating an
-/// [`OwnershipLedgerSnapshot`] against [`OwnershipLedgerVerifier`] and enforcing
-/// [`LedgerFreshnessConstraint`]. Provides verified active-ownership queries for both three-way
-/// prune planning and policy unassignment compilation.
+/// Can only be constructed via [`VerifiedOwnershipLedger::verify_against_store`], loading the live
+/// [`LedgerFreshnessConstraint`] from [`OwnershipLedgerAnchorStore`] and authenticating an
+/// [`OwnershipLedgerSnapshot`] against [`OwnershipLedgerVerifier`]. Provides verified
+/// active-ownership queries for both three-way prune planning and policy unassignment compilation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedOwnershipLedger {
     tenant_id: TenantId,
@@ -654,20 +667,7 @@ pub struct VerifiedOwnershipLedger {
 }
 
 impl VerifiedOwnershipLedger {
-    /// Authenticate `snapshot` against `verifier` and enforce `freshness`, returning a sealed
-    /// [`VerifiedOwnershipLedger`] proof.
-    ///
-    /// Prefer [`Self::verify_against_store`] whenever an authoritative [`OwnershipLedgerAnchorStore`]
-    /// is available so freshness anchors are loaded live rather than passed manually.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PolicyError::PrunePreconditionUncertain`] if the signature is missing, `freshness`
-    /// rejects the epoch or canonical payload digest, or `verifier` rejects the snapshot;
-    /// [`PolicyError::InvalidIdentifier`] if any object identifier is non-canonical or contains
-    /// path traversal segments; or [`PolicyError::CrossTenantViolation`] /
-    /// [`PolicyError::BoundExceeded`] from canonical digest validation.
-    pub fn verify(
+    fn verify(
         snapshot: &OwnershipLedgerSnapshot,
         freshness: &LedgerFreshnessConstraint,
         verifier: &dyn OwnershipLedgerVerifier,
@@ -723,11 +723,20 @@ impl VerifiedOwnershipLedger {
     }
 
     /// Load the live freshness anchor for `snapshot`'s `(tenant_id, target_scope_id, scope_family)`
-    /// from `anchor_store`, then authenticate `snapshot` via [`Self::verify`].
+    /// from `anchor_store`, then authenticate `snapshot` against `verifier` and return a sealed
+    /// [`VerifiedOwnershipLedger`] proof.
+    ///
+    /// Loading the freshness anchor directly from [`OwnershipLedgerAnchorStore`] ensures callers
+    /// cannot bypass freshness enforcement by echoing `snapshot`'s own epoch and digest.
     ///
     /// # Errors
     ///
-    /// Propagates errors from [`OwnershipLedgerAnchorStore::load_anchor`] and [`Self::verify`].
+    /// Returns [`PolicyError::PrunePreconditionUncertain`] if `anchor_store` has no anchor for the
+    /// scope, the signature is missing, the live anchor rejects the epoch or canonical payload
+    /// digest, or `verifier` rejects the snapshot; [`PolicyError::InvalidIdentifier`] if any scope
+    /// or object identifier is non-canonical or contains path traversal segments; or
+    /// [`PolicyError::CrossTenantViolation`] / [`PolicyError::BoundExceeded`] from canonical
+    /// digest validation.
     pub fn verify_against_store(
         snapshot: &OwnershipLedgerSnapshot,
         anchor_store: &dyn OwnershipLedgerAnchorStore,
@@ -1968,28 +1977,30 @@ impl LedgerCasTransition {
     }
 }
 
-/// Atomically mark one or more ownership ledger entries as tombstoned against an authenticated,
-/// store-anchored ledger generation ONLY after validating every `(candidate, receipt)` pair in
-/// `deletions`.
+/// Prepare a tombstoned successor [`OwnershipLedgerSnapshot`] and its compare-and-swap
+/// [`LedgerCasTransition`] against an authenticated, store-anchored ledger generation ONLY after
+/// validating every `(candidate, receipt)` pair in `deletions`.
 ///
 /// Loads the authoritative [`LedgerFreshnessConstraint`] for `(ledger.tenant_id,
 /// ledger.target_scope_id, ledger.scope_family)` directly from `anchor_store` and enforces exact
-/// `(epoch, digest)` equality before accepting any mutation, preventing stale-generation or
+/// `(epoch, digest)` equality before accepting any transition, preventing stale-generation or
 /// forked-generation tombstone commits. Supports receipts bound either to the current ledger
 /// generation or to an attested ancestor generation in [`OwnershipLedgerSnapshot::ancestor_generations`]
 /// (for partial multi-object plans whose remaining receipts arrive after an intermediate commit),
 /// provided the target record is still active and matches the receipt's exact owner, policy
 /// provenance `(policy_id, policy_revision, policy_content_digest, recorded_epoch)`, and expected
-/// object digest.
+/// object digest. Callers that recreate or re-acquire an object must advance `recorded_epoch` to
+/// the new ledger epoch so receipts from an earlier ancestor generation cannot tombstone the
+/// recreated incarnation.
 ///
-/// If any entry fails validation, `ledger` is left completely unmodified. When all entries pass,
-/// every target record is tombstoned, `(old_epoch, current_ledger_digest)` is appended to
-/// `ledger.ancestor_generations` (bounded to [`MAX_ANCESTOR_GENERATIONS`]), `ledger.epoch` advances
-/// once, and `ledger.signature_bytes` is cleared so the new generation must be re-signed before
-/// reuse.
-///
-/// Returns a [`LedgerCasTransition`] whose [`LedgerCasTransition::commit_to_store`] atomically
-/// advances the persisted freshness anchor under exact predecessor CAS.
+/// `ledger` is borrowed immutably and never mutated in place. When all entries pass, this returns
+/// `(next_ledger, transition)` where every target record in `next_ledger` is tombstoned,
+/// `(old_epoch, current_ledger_digest)` is appended to `next_ledger.ancestor_generations` (bounded
+/// to [`MAX_ANCESTOR_GENERATIONS`]), `next_ledger.epoch` advances once, and
+/// `next_ledger.signature_bytes` is cleared so the new generation must be re-signed before reuse.
+/// Callers should commit `transition` via [`LedgerCasTransition::commit_to_store`] and only swap
+/// in and re-sign `next_ledger` after CAS succeeds; if CAS fails, the caller's original `ledger`
+/// remains untouched.
 ///
 /// # Errors
 ///
@@ -2002,11 +2013,11 @@ impl LedgerCasTransition {
 /// candidate, ledger generation/ancestry, owner, policy/epoch provenance, tombstone status, or
 /// expected digest.
 pub fn record_verified_deletions(
-    ledger: &mut OwnershipLedgerSnapshot,
+    ledger: &OwnershipLedgerSnapshot,
     anchor_store: &dyn OwnershipLedgerAnchorStore,
     deletions: &[(&PruneAction, &VerifiedDeletionReceipt)],
     verifier: &dyn OwnershipLedgerVerifier,
-) -> Result<LedgerCasTransition, PolicyError> {
+) -> Result<(OwnershipLedgerSnapshot, LedgerCasTransition), PolicyError> {
     if deletions.is_empty() {
         return Err(PolicyError::PruneApplyConflict(
             "tombstone recording requires at least one verified deletion receipt".to_owned(),
@@ -2160,8 +2171,9 @@ pub fn record_verified_deletions(
         validated_object_ids.push(receipt.object_id.as_str());
     }
 
-    // All entries validated against the authenticated ledger generation; stage mutations on a
-    // clone so `&mut ledger` remains completely unmodified if digest computation fails.
+    // All entries validated against the authenticated ledger generation; stage tombstones on a
+    // fresh successor snapshot so the caller retains the original signed snapshot untouched until
+    // `LedgerCasTransition::commit_to_store` succeeds.
     let mut next_ledger = ledger.clone();
     for object_id in validated_object_ids {
         if let Some(rec) = next_ledger.records.get_mut(object_id) {
@@ -2179,43 +2191,46 @@ pub fn record_verified_deletions(
     for _ in 0..overflow {
         let _ = next_ledger.ancestor_generations.pop_first();
     }
-    // Advance epoch once and clear the stale signature so the mutated ledger must be re-signed.
+    // Advance epoch once and clear the stale signature so the successor ledger must be re-signed.
     next_ledger.epoch = next_epoch;
     next_ledger.signature_bytes.clear();
     let next_digest = next_ledger.canonical_payload_digest()?;
     let tenant_id = next_ledger.tenant_id.clone();
     let target_scope_id = next_ledger.target_scope_id.clone();
     let scope_family = next_ledger.scope_family.clone();
-    *ledger = next_ledger;
-    Ok(LedgerCasTransition {
-        tenant_id,
-        target_scope_id,
-        scope_family,
-        predecessor_epoch,
-        predecessor_digest: current_ledger_digest,
-        next_freshness: LedgerFreshnessConstraint {
-            min_epoch: next_epoch,
-            expected_digest: next_digest,
+    Ok((
+        next_ledger,
+        LedgerCasTransition {
+            tenant_id,
+            target_scope_id,
+            scope_family,
+            predecessor_epoch,
+            predecessor_digest: current_ledger_digest,
+            next_freshness: LedgerFreshnessConstraint {
+                min_epoch: next_epoch,
+                expected_digest: next_digest,
+            },
         },
-    })
+    ))
 }
 
-/// Mark a single ownership ledger entry as tombstoned ONLY after authenticating `ledger` against
-/// `anchor_store` and verifying a plan- and ledger-generation-bound [`VerifiedDeletionReceipt`]
-/// against `candidate`.
+/// Prepare a tombstoned successor [`OwnershipLedgerSnapshot`] for a single verified deletion ONLY
+/// after authenticating `ledger` against `anchor_store` and verifying a plan- and
+/// ledger-generation-bound [`VerifiedDeletionReceipt`] against `candidate`.
 ///
-/// Convenience wrapper around [`record_verified_deletions`] returning a [`LedgerCasTransition`].
+/// Convenience wrapper around [`record_verified_deletions`] returning
+/// `(next_ledger, transition)` without mutating `ledger` in place.
 ///
 /// # Errors
 ///
 /// Propagates all errors from [`record_verified_deletions`].
 pub fn record_verified_deletion(
-    ledger: &mut OwnershipLedgerSnapshot,
+    ledger: &OwnershipLedgerSnapshot,
     anchor_store: &dyn OwnershipLedgerAnchorStore,
     candidate: &PruneAction,
     receipt: &VerifiedDeletionReceipt,
     verifier: &dyn OwnershipLedgerVerifier,
-) -> Result<LedgerCasTransition, PolicyError> {
+) -> Result<(OwnershipLedgerSnapshot, LedgerCasTransition), PolicyError> {
     record_verified_deletions(ledger, anchor_store, &[(candidate, receipt)], verifier)
 }
 
@@ -2567,7 +2582,7 @@ mod tests {
             complete: true,
             objects,
         };
-        let mut ledger = base_ledger();
+        let ledger = base_ledger();
         let verifier = DigestMatchVerifier { accept: true };
         let freshness = freshness_for(&ledger);
         let mut anchor_store = store_for(&ledger);
@@ -2792,14 +2807,14 @@ mod tests {
         );
 
         let mut stored_anchor = freshness.clone();
-        let transition = match record_verified_deletion(
-            &mut ledger,
+        let (mut next_ledger, transition) = match record_verified_deletion(
+            &ledger,
             &anchor_store,
             &delete_action,
             &good_receipt,
             &verifier,
         ) {
-            Ok(t) => t,
+            Ok(res) => res,
             Err(err) => {
                 assert!(
                     err.to_string().is_empty(),
@@ -2808,22 +2823,25 @@ mod tests {
                 return;
             }
         };
+        // Original caller ledger remains completely untouched before CAS commit.
+        assert_eq!(ledger.epoch, 3);
+        assert!(!ledger.signature_bytes.is_empty());
         assert_eq!(transition.tenant_id(), &tid);
         assert_eq!(transition.target_scope_id(), "dev-01");
         assert_eq!(transition.scope_family(), "linux.sysctl.dropin");
         assert_eq!(transition.predecessor_epoch(), 3);
         assert_eq!(transition.predecessor_digest(), plan.ledger_digest());
-        assert_eq!(ledger.epoch, 4);
+        assert_eq!(next_ledger.epoch, 4);
         assert_eq!(
-            ledger.ancestor_generations.get(&3),
+            next_ledger.ancestor_generations.get(&3),
             Some(&plan.ledger_digest())
         );
         assert_eq!(transition.next_freshness().min_epoch, 4);
         assert_eq!(
             Ok(transition.next_freshness().expected_digest),
-            ledger.canonical_payload_digest()
+            next_ledger.canonical_payload_digest()
         );
-        assert!(ledger.signature_bytes.is_empty());
+        assert!(next_ledger.signature_bytes.is_empty());
         assert_eq!(transition.commit_anchor(&mut stored_anchor), Ok(()));
         assert_eq!(&stored_anchor, transition.next_freshness());
         assert_eq!(transition.commit_to_store(&mut anchor_store), Ok(()));
@@ -2831,10 +2849,10 @@ mod tests {
             anchor_store.get(&tid, "dev-01", "linux.sysctl.dropin"),
             Some(transition.next_freshness())
         );
-        // Replaying the same receipt fails closed on the unsigned mutated ledger AND after re-signing.
+        // Replaying the same receipt fails closed on the unsigned successor ledger AND after re-signing.
         assert!(matches!(
             record_verified_deletion(
-                &mut ledger,
+                &next_ledger,
                 &anchor_store,
                 &delete_action,
                 &good_receipt,
@@ -2842,10 +2860,10 @@ mod tests {
             ),
             Err(PolicyError::PrunePreconditionUncertain(_))
         ));
-        ledger.signature_bytes = vec![0x5A, 0xA5];
+        next_ledger.signature_bytes = vec![0x5A, 0xA5];
         assert!(matches!(
             record_verified_deletion(
-                &mut ledger,
+                &next_ledger,
                 &anchor_store,
                 &delete_action,
                 &good_receipt,
@@ -3056,7 +3074,7 @@ mod tests {
         let overflow_store = store_for(&overflow_ledger);
         assert!(matches!(
             record_verified_deletion(
-                &mut overflow_ledger,
+                &overflow_ledger,
                 &overflow_store,
                 &overflow_action,
                 &overflow_receipt,
@@ -3698,7 +3716,7 @@ mod tests {
 
         // VerifiedDeletionReceipt::verify_from_plan & record_verified_deletion error paths
         let ok_del_verifier = TestDeletionVerifier { accept: true };
-        let mut del_ledger = base_ledger();
+        let del_ledger = base_ledger();
         let del_ledger_digest = del_ledger.canonical_payload_digest()?;
         let del_store = store_for(&del_ledger);
         let safe_cand = PruneAction::CandidateDelete {
@@ -3841,13 +3859,7 @@ mod tests {
         )?;
         // Non-CandidateDelete rejected by record_verified_deletion.
         assert!(matches!(
-            record_verified_deletion(
-                &mut del_ledger,
-                &del_store,
-                &retain,
-                &valid_rcpt,
-                &ok_verifier
-            ),
+            record_verified_deletion(&del_ledger, &del_store, &retain, &valid_rcpt, &ok_verifier),
             Err(PolicyError::PruneApplyConflict(_))
         ));
         // Mismatched candidate object_id / digest / revision / policy binding rejected.
@@ -3918,7 +3930,7 @@ mod tests {
         ] {
             assert!(matches!(
                 record_verified_deletion(
-                    &mut del_ledger,
+                    &del_ledger,
                     &del_store,
                     &bad_cand,
                     &valid_rcpt,
@@ -3932,7 +3944,7 @@ mod tests {
         other_tenant_ledger.tenant_id = tid_b.clone();
         assert_eq!(
             record_verified_deletion(
-                &mut other_tenant_ledger,
+                &other_tenant_ledger,
                 &del_store,
                 &safe_cand,
                 &valid_rcpt,
@@ -3941,7 +3953,7 @@ mod tests {
             Err(PolicyError::CrossTenantViolation)
         );
         // Cross-tenant ledger with consistent tenant_b records also fails closed on receipt tenant.
-        let mut consistent_other_tenant_ledger = OwnershipLedgerSnapshot {
+        let consistent_other_tenant_ledger = OwnershipLedgerSnapshot {
             tenant_id: tid_b.clone(),
             target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
@@ -3954,7 +3966,7 @@ mod tests {
         let other_tenant_store = store_for(&consistent_other_tenant_ledger);
         assert_eq!(
             record_verified_deletion(
-                &mut consistent_other_tenant_ledger,
+                &consistent_other_tenant_ledger,
                 &other_tenant_store,
                 &safe_cand,
                 &valid_rcpt,
@@ -3968,7 +3980,7 @@ mod tests {
         let other_target_store = store_for(&other_target_ledger);
         assert!(matches!(
             record_verified_deletion(
-                &mut other_target_ledger,
+                &other_target_ledger,
                 &other_target_store,
                 &safe_cand,
                 &valid_rcpt,
@@ -3982,7 +3994,7 @@ mod tests {
         let other_fam_store = store_for(&other_fam_ledger);
         assert!(matches!(
             record_verified_deletion(
-                &mut other_fam_ledger,
+                &other_fam_ledger,
                 &other_fam_store,
                 &safe_cand,
                 &valid_rcpt,
@@ -3996,7 +4008,7 @@ mod tests {
         let mutated_same_epoch_store = store_for(&mutated_same_epoch);
         assert!(matches!(
             record_verified_deletion(
-                &mut mutated_same_epoch,
+                &mutated_same_epoch,
                 &mutated_same_epoch_store,
                 &safe_cand,
                 &valid_rcpt,
@@ -4036,7 +4048,7 @@ mod tests {
         let missing_rcpt = make_rcpt_for(&del_ledger, &missing_cand)?;
         assert!(matches!(
             record_verified_deletion(
-                &mut del_ledger,
+                &del_ledger,
                 &del_store,
                 &missing_cand,
                 &missing_rcpt,
@@ -4057,7 +4069,7 @@ mod tests {
         let wrong_owner_rcpt = make_rcpt_for(&del_ledger, &wrong_owner_cand)?;
         assert!(matches!(
             record_verified_deletion(
-                &mut del_ledger,
+                &del_ledger,
                 &del_store,
                 &wrong_owner_cand,
                 &wrong_owner_rcpt,
@@ -4074,7 +4086,7 @@ mod tests {
         let tomb_rcpt = make_rcpt_for(&tombstoned_ledger, &safe_cand)?;
         assert!(matches!(
             record_verified_deletion(
-                &mut tombstoned_ledger,
+                &tombstoned_ledger,
                 &tomb_store,
                 &safe_cand,
                 &tomb_rcpt,
@@ -4095,7 +4107,7 @@ mod tests {
         let wrong_digest_rcpt = make_rcpt_for(&del_ledger, &wrong_digest_cand)?;
         assert!(matches!(
             record_verified_deletion(
-                &mut del_ledger,
+                &del_ledger,
                 &del_store,
                 &wrong_digest_cand,
                 &wrong_digest_rcpt,
@@ -4334,42 +4346,38 @@ mod tests {
         )?;
 
         // Empty batch, unauthenticated ledger, and oversized batch fail closed without mutation.
-        let mut guard_ledger = initial_ledger.clone();
         assert!(matches!(
-            record_verified_deletions(&mut guard_ledger, &initial_store, &[], &ok_ledger_verifier),
+            record_verified_deletions(&initial_ledger, &initial_store, &[], &ok_ledger_verifier),
             Err(PolicyError::PruneApplyConflict(_))
         ));
-        assert_eq!(guard_ledger, initial_ledger);
 
         assert!(matches!(
             record_verified_deletions(
-                &mut guard_ledger,
+                &initial_ledger,
                 &initial_store,
                 &[(&cand_a, &rcpt_a), (&cand_b, &rcpt_b)],
                 &reject_ledger_verifier
             ),
             Err(PolicyError::PrunePreconditionUncertain(_))
         ));
-        assert_eq!(guard_ledger, initial_ledger);
 
         let at_cap: Vec<(&PruneAction, &VerifiedDeletionReceipt)> =
             vec![(&cand_a, &rcpt_a); MAX_PRUNE_OBJECTS];
         assert!(matches!(
             record_verified_deletions(
-                &mut guard_ledger,
+                &initial_ledger,
                 &initial_store,
                 &at_cap,
                 &ok_ledger_verifier
             ),
             Err(PolicyError::PruneApplyConflict(_))
         ));
-        assert_eq!(guard_ledger, initial_ledger);
 
         let oversized: Vec<(&PruneAction, &VerifiedDeletionReceipt)> =
             vec![(&cand_a, &rcpt_a); MAX_PRUNE_OBJECTS + 1];
         assert!(matches!(
             record_verified_deletions(
-                &mut guard_ledger,
+                &initial_ledger,
                 &initial_store,
                 &oversized,
                 &ok_ledger_verifier
@@ -4379,19 +4387,17 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(guard_ledger, initial_ledger);
 
         // Failed batch (duplicate entry or mismatched second item) leaves ZERO partial mutation.
         assert!(matches!(
             record_verified_deletions(
-                &mut guard_ledger,
+                &initial_ledger,
                 &initial_store,
                 &[(&cand_a, &rcpt_a), (&cand_a, &rcpt_a)],
                 &ok_ledger_verifier
             ),
             Err(PolicyError::PruneApplyConflict(_))
         ));
-        assert_eq!(guard_ledger, initial_ledger);
 
         let bad_cand_b = PruneAction::CandidateDelete {
             object_id: "obj-b".to_owned(),
@@ -4404,27 +4410,24 @@ mod tests {
         };
         assert!(matches!(
             record_verified_deletions(
-                &mut guard_ledger,
+                &initial_ledger,
                 &initial_store,
                 &[(&cand_a, &rcpt_a), (&bad_cand_b, &rcpt_b)],
                 &ok_ledger_verifier
             ),
             Err(PolicyError::PruneApplyConflict(_))
         ));
-        assert_eq!(guard_ledger, initial_ledger);
 
         // Both receipt orders ([A, B] and [B, A]) produce identical tombstoned ledger state
         // and identical returned next-generation CAS transitions.
-        let mut ledger_ab = initial_ledger.clone();
-        let trans_ab = record_verified_deletions(
-            &mut ledger_ab,
+        let (mut ledger_ab, trans_ab) = record_verified_deletions(
+            &initial_ledger,
             &initial_store,
             &[(&cand_a, &rcpt_a), (&cand_b, &rcpt_b)],
             &ok_ledger_verifier,
         )?;
-        let mut ledger_ba = initial_ledger;
-        let trans_ba = record_verified_deletions(
-            &mut ledger_ba,
+        let (ledger_ba, trans_ba) = record_verified_deletions(
+            &initial_ledger,
             &initial_store,
             &[(&cand_b, &rcpt_b), (&cand_a, &rcpt_a)],
             &ok_ledger_verifier,
@@ -4457,7 +4460,7 @@ mod tests {
         trans_ab.commit_to_store(&mut next_store)?;
         assert!(matches!(
             record_verified_deletions(
-                &mut ledger_ab,
+                &ledger_ab,
                 &next_store,
                 &[(&cand_a, &rcpt_a)],
                 &ok_ledger_verifier
@@ -4466,7 +4469,7 @@ mod tests {
         ));
         assert!(matches!(
             record_verified_deletions(
-                &mut ledger_ab,
+                &ledger_ab,
                 &next_store,
                 &[(&cand_b, &rcpt_b)],
                 &ok_ledger_verifier
@@ -4514,14 +4517,9 @@ mod tests {
         if let Some(rec) = ledger.records.get_mut("obj-drifted") {
             rec.deleted_tombstone = true;
         }
+        let mut anchor_store = store_for(&ledger);
         let verified =
-            VerifiedOwnershipLedger::verify(&ledger, &freshness_for(&ledger), &ok_verifier)?;
-        let verified_via_store = VerifiedOwnershipLedger::verify_against_store(
-            &ledger,
-            &store_for(&ledger),
-            &ok_verifier,
-        )?;
-        assert_eq!(verified, verified_via_store);
+            VerifiedOwnershipLedger::verify_against_store(&ledger, &anchor_store, &ok_verifier)?;
         assert_eq!(verified.tenant_id(), &tid);
         assert_eq!(verified.target_scope_id(), "dev-01");
         assert_eq!(verified.scope_family(), "linux.sysctl.dropin");
@@ -4548,9 +4546,29 @@ mod tests {
         assert!(!verified.has_active_ownership("obj-drifted", "root-sec"));
         assert!(!verified.has_active_ownership("obj-missing", "root-sec"));
 
+        // Advancing the authoritative anchor store rejects the stale signed epoch-3 snapshot.
+        anchor_store.compare_and_swap_anchor(
+            &tid,
+            "dev-01",
+            "linux.sysctl.dropin",
+            &freshness_for(&ledger),
+            &LedgerFreshnessConstraint {
+                min_epoch: 4,
+                expected_digest: digest_of(b"epoch-4-ledger"),
+            },
+        )?;
+        assert!(matches!(
+            VerifiedOwnershipLedger::verify_against_store(&ledger, &anchor_store, &ok_verifier),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
+
         // Verification fails closed on bad verifier or path-traversal record key.
         assert!(matches!(
-            VerifiedOwnershipLedger::verify(&ledger, &freshness_for(&ledger), &reject_verifier),
+            VerifiedOwnershipLedger::verify_against_store(
+                &ledger,
+                &store_for(&ledger),
+                &reject_verifier
+            ),
             Err(PolicyError::PrunePreconditionUncertain(_))
         ));
         let mut dotdot_ledger = ledger.clone();
@@ -4569,12 +4587,12 @@ mod tests {
             },
         );
         assert!(matches!(
-            VerifiedOwnershipLedger::verify(
+            VerifiedOwnershipLedger::verify_against_store(
                 &dotdot_ledger,
-                &LedgerFreshnessConstraint {
+                &StaticAnchorStore(LedgerFreshnessConstraint {
                     min_epoch: dotdot_ledger.epoch,
                     expected_digest: digest_of(b"unused-before-digest-error"),
-                },
+                }),
                 &ok_verifier
             ),
             Err(PolicyError::InvalidIdentifier {
@@ -4879,7 +4897,7 @@ mod tests {
         )?;
 
         // Recording fails closed on min_epoch == 0, stale epoch, unanchored future epoch, or wrong digest.
-        let mut probe_ledger = initial_ledger.clone();
+        let probe_ledger = initial_ledger.clone();
         for bad_fresh in [
             LedgerFreshnessConstraint {
                 min_epoch: 0,
@@ -4901,7 +4919,7 @@ mod tests {
             let bad_store = StaticAnchorStore(bad_fresh);
             assert!(matches!(
                 record_verified_deletion(
-                    &mut probe_ledger,
+                    &probe_ledger,
                     &bad_store,
                     &cand_a,
                     &rcpt_a,
@@ -4912,19 +4930,18 @@ mod tests {
             assert_eq!(probe_ledger, initial_ledger);
         }
 
-        // Concurrent-successor CAS guard: two callers compute transitions from epoch 5;
-        // only the first commits against `anchor_store`/`stored_anchor`, the second is rejected on CAS mismatch.
-        let mut ledger_a = initial_ledger.clone();
-        let trans_a = record_verified_deletion(
-            &mut ledger_a,
+        // Concurrent-successor CAS guard: two callers compute successor snapshots from epoch 5;
+        // only the first commits against `anchor_store`/`stored_anchor`, the second is rejected on
+        // CAS mismatch while the caller's original `initial_ledger` remains intact and signed.
+        let (mut ledger_a, trans_a) = record_verified_deletion(
+            &initial_ledger,
             &anchor_store,
             &cand_a,
             &rcpt_a,
             &ok_ledger_verifier,
         )?;
-        let mut ledger_b_concurrent = initial_ledger;
-        let trans_b_concurrent = record_verified_deletion(
-            &mut ledger_b_concurrent,
+        let (ledger_b_concurrent, trans_b_concurrent) = record_verified_deletion(
+            &initial_ledger,
             &anchor_store,
             &cand_b,
             &rcpt_b,
@@ -4934,7 +4951,8 @@ mod tests {
         assert_eq!(trans_b_concurrent.predecessor_epoch(), 5);
         assert_eq!(trans_a.commit_anchor(&mut stored_anchor), Ok(()));
         assert_eq!(trans_a.commit_to_store(&mut anchor_store), Ok(()));
-        // Second concurrent transition sees epoch 6 (divergent successor) and fails closed.
+        // Second concurrent transition sees epoch 6 (divergent successor) and fails closed;
+        // caller's original `initial_ledger` is never clobbered by the failed transition.
         assert!(matches!(
             trans_b_concurrent.commit_anchor(&mut stored_anchor),
             Err(PolicyError::PruneApplyConflict(_))
@@ -4943,6 +4961,9 @@ mod tests {
             trans_b_concurrent.commit_to_store(&mut anchor_store),
             Err(PolicyError::PruneApplyConflict(_))
         ));
+        assert_eq!(initial_ledger.epoch, 5);
+        assert!(!initial_ledger.signature_bytes.is_empty());
+        assert_ne!(ledger_b_concurrent.epoch, initial_ledger.epoch);
         // Same epoch with wrong digest, and wrong epoch with matching digest, both fail closed.
         let mut wrong_digest_anchor = LedgerFreshnessConstraint {
             min_epoch: 5,
@@ -4979,7 +5000,7 @@ mod tests {
         let forged_store = store_for(&forged_ancestor_ledger);
         assert!(matches!(
             record_verified_deletion(
-                &mut forged_ancestor_ledger,
+                &forged_ancestor_ledger,
                 &forged_store,
                 &cand_b,
                 &rcpt_b,
@@ -4997,7 +5018,7 @@ mod tests {
         let recreated_store = store_for(&recreated_b_ledger);
         assert!(matches!(
             record_verified_deletion(
-                &mut recreated_b_ledger,
+                &recreated_b_ledger,
                 &recreated_store,
                 &cand_b,
                 &rcpt_b,
@@ -5013,7 +5034,7 @@ mod tests {
         let changed_pol_store = store_for(&changed_pol_b_ledger);
         assert!(matches!(
             record_verified_deletion(
-                &mut changed_pol_b_ledger,
+                &changed_pol_b_ledger,
                 &changed_pol_store,
                 &cand_b,
                 &rcpt_b,
@@ -5030,7 +5051,7 @@ mod tests {
         let changed_rev_store = store_for(&changed_rev_b_ledger);
         assert!(matches!(
             record_verified_deletion(
-                &mut changed_rev_b_ledger,
+                &changed_rev_b_ledger,
                 &changed_rev_store,
                 &cand_b,
                 &rcpt_b,
@@ -5047,9 +5068,9 @@ mod tests {
             rec.recorded_epoch = 9;
             rec.deleted_tombstone = false;
         }
-        let boundary_verified = VerifiedOwnershipLedger::verify(
+        let boundary_verified = VerifiedOwnershipLedger::verify_against_store(
             &boundary_ledger,
-            &freshness_for(&boundary_ledger),
+            &store_for(&boundary_ledger),
             &ok_ledger_verifier,
         )?;
         assert_eq!(
@@ -5103,8 +5124,8 @@ mod tests {
 
         // Genuine partial reconciliation of B against epoch 6 succeeds, advances to epoch 7,
         // retains both epoch 5 and epoch 6 in `ancestor_generations`, and tombstones B.
-        let trans_b = record_verified_deletion(
-            &mut ledger_a,
+        let (mut ledger_epoch7, trans_b) = record_verified_deletion(
+            &ledger_a,
             &anchor_store,
             &cand_b,
             &rcpt_b,
@@ -5112,21 +5133,21 @@ mod tests {
         )?;
         assert_eq!(trans_b.commit_anchor(&mut stored_anchor), Ok(()));
         assert_eq!(trans_b.commit_to_store(&mut anchor_store), Ok(()));
-        assert_eq!(ledger_a.epoch, 7);
+        assert_eq!(ledger_epoch7.epoch, 7);
         assert!(
-            ledger_a
+            ledger_epoch7
                 .records
                 .get("obj-b")
                 .is_some_and(|r| r.deleted_tombstone)
         );
-        assert!(ledger_a.ancestor_generations.contains_key(&5));
-        assert!(ledger_a.ancestor_generations.contains_key(&6));
+        assert!(ledger_epoch7.ancestor_generations.contains_key(&5));
+        assert!(ledger_epoch7.ancestor_generations.contains_key(&6));
 
         // Replaying either A or B after re-signing epoch 7 fails closed.
-        ledger_a.signature_bytes = vec![0x77, 0x88];
+        ledger_epoch7.signature_bytes = vec![0x77, 0x88];
         assert!(matches!(
             record_verified_deletion(
-                &mut ledger_a,
+                &ledger_epoch7,
                 &anchor_store,
                 &cand_a,
                 &rcpt_a,
@@ -5136,7 +5157,7 @@ mod tests {
         ));
         assert!(matches!(
             record_verified_deletion(
-                &mut ledger_a,
+                &ledger_epoch7,
                 &anchor_store,
                 &cand_b,
                 &rcpt_b,
@@ -5181,19 +5202,19 @@ mod tests {
             &confirmation_from(&bounded_plan, &bounded_cand),
             &ok_del_verifier,
         )?;
-        let _ = record_verified_deletion(
-            &mut bounded_ledger,
+        let (bounded_next, _bounded_trans) = record_verified_deletion(
+            &bounded_ledger,
             &bounded_store,
             &bounded_cand,
             &bounded_rcpt,
             &ok_ledger_verifier,
         )?;
         assert_eq!(
-            bounded_ledger.ancestor_generations.len(),
+            bounded_next.ancestor_generations.len(),
             MAX_ANCESTOR_GENERATIONS
         );
-        assert!(!bounded_ledger.ancestor_generations.contains_key(&1));
-        assert!(bounded_ledger.ancestor_generations.contains_key(&100));
+        assert!(!bounded_next.ancestor_generations.contains_key(&1));
+        assert!(bounded_next.ancestor_generations.contains_key(&100));
 
         let mut bad_anc_epoch = base_ledger();
         bad_anc_epoch

@@ -89,11 +89,17 @@ fn oracle_filter<K: Ord + Clone, V: Clone>(
     if after_block.is_empty() {
         return Err(MergeError::EmptyContributions);
     }
-    let any_enforced = after_block.iter().any(|c| c.enforced);
-    let active: Vec<Contribution<K, V>> = if any_enforced {
-        after_block.into_iter().filter(|c| c.enforced).collect()
-    } else {
-        after_block
+    let min_enforced_depth = after_block
+        .iter()
+        .filter(|c| c.enforced)
+        .map(|c| c.key.scope_depth)
+        .min();
+    let active: Vec<Contribution<K, V>> = match min_enforced_depth {
+        Some(enforced_depth) => after_block
+            .into_iter()
+            .filter(|c| c.enforced || c.key.scope_depth < enforced_depth)
+            .collect(),
+        None => after_block,
     };
     if active.is_empty() {
         return Err(MergeError::EmptyContributions);
@@ -130,10 +136,11 @@ fn differential_ordered_last_writer_matches_oracle_and_is_permutation_invariant(
 
         let expected =
             oracle_filter(&contribs, SettingContext::Device, block_depth).and_then(|active| {
-                if active[0].enforced {
-                    let first_val = active[0].value;
-                    if active.iter().all(|c| c.value == first_val) {
-                        Ok(first_val)
+                let enforced: Vec<&Contribution<String, u16>> =
+                    active.iter().filter(|c| c.enforced).collect();
+                if let Some((first, rest)) = enforced.split_first() {
+                    if rest.iter().all(|c| c.value == first.value) {
+                        Ok(first.value)
                     } else {
                         Err(MergeError::EnforcedConflict)
                     }
@@ -474,6 +481,262 @@ fn differential_most_restrictive_across_all_poset_shapes() -> TestResult {
                     canonical
                 );
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn differential_duplicate_precedence_rejected_across_all_operators_and_permutations() -> TestResult
+{
+    let dup_key = PrecedenceKey {
+        scope_depth: 1,
+        link_order: 0,
+        assignment_id: "dup-assign".to_owned(),
+    };
+    let other_key = PrecedenceKey {
+        scope_depth: 0,
+        link_order: 0,
+        assignment_id: "anc-assign".to_owned(),
+    };
+
+    let olw_inputs = vec![
+        Contribution {
+            key: other_key.clone(),
+            context: SettingContext::Device,
+            enforced: false,
+            value: 1_u16,
+        },
+        Contribution {
+            key: dup_key.clone(),
+            context: SettingContext::Device,
+            enforced: false,
+            value: 2_u16,
+        },
+        Contribution {
+            key: dup_key.clone(),
+            context: SettingContext::Device,
+            enforced: true,
+            value: 3_u16,
+        },
+    ];
+    for perm in all_permutations(&olw_inputs) {
+        assert_eq!(
+            oracle_filter(&perm, SettingContext::Device, None),
+            Err(MergeError::DuplicatePrecedence)
+        );
+        assert_eq!(
+            ordered_last_writer(&perm, SettingContext::Device, None),
+            Err(MergeError::DuplicatePrecedence)
+        );
+    }
+
+    let deny_inputs = vec![
+        Contribution {
+            key: dup_key.clone(),
+            context: SettingContext::User,
+            enforced: false,
+            value: EffectDecision::Allow,
+        },
+        Contribution {
+            key: dup_key.clone(),
+            context: SettingContext::User,
+            enforced: true,
+            value: EffectDecision::Deny,
+        },
+    ];
+    for perm in all_permutations(&deny_inputs) {
+        assert_eq!(
+            deny_overrides(&perm, SettingContext::User, None),
+            Err(MergeError::DuplicatePrecedence)
+        );
+        assert_eq!(
+            evaluate_entitlement_with_device_restriction(EffectDecision::Deny, &perm, None),
+            Err(MergeError::DuplicatePrecedence)
+        );
+    }
+
+    let set_inputs = vec![
+        Contribution {
+            key: dup_key.clone(),
+            context: SettingContext::Device,
+            enforced: false,
+            value: BTreeSet::from([1_u8, 2_u8]),
+        },
+        Contribution {
+            key: dup_key.clone(),
+            context: SettingContext::Device,
+            enforced: false,
+            value: BTreeSet::from([2_u8, 3_u8]),
+        },
+    ];
+    for perm in all_permutations(&set_inputs) {
+        assert_eq!(
+            intersection(&perm, SettingContext::Device, None),
+            Err(MergeError::DuplicatePrecedence)
+        );
+        assert_eq!(
+            union(&perm, SettingContext::Device, None),
+            Err(MergeError::DuplicatePrecedence)
+        );
+    }
+
+    let root_inputs = vec![
+        ExclusiveRootContribution {
+            key: dup_key.clone(),
+            context: SettingContext::Device,
+            enforced: false,
+            root_owner: "root-a".to_owned(),
+            value: 1_u8,
+        },
+        ExclusiveRootContribution {
+            key: dup_key.clone(),
+            context: SettingContext::Device,
+            enforced: true,
+            root_owner: "root-a".to_owned(),
+            value: 1_u8,
+        },
+    ];
+    for perm in all_permutations(&root_inputs) {
+        assert_eq!(
+            first_root_exclusive(&perm, SettingContext::Device, None),
+            Err(MergeError::DuplicatePrecedence)
+        );
+    }
+
+    let order = PartialOrder::new(&[0b11, 0b10])?;
+    let rank_inputs = vec![
+        Contribution {
+            key: dup_key.clone(),
+            context: SettingContext::Device,
+            enforced: false,
+            value: 0_u8,
+        },
+        Contribution {
+            key: dup_key,
+            context: SettingContext::Device,
+            enforced: true,
+            value: 1_u8,
+        },
+    ];
+    for perm in all_permutations(&rank_inputs) {
+        assert_eq!(
+            most_restrictive(&perm, SettingContext::Device, None, &order),
+            Err(MergeError::DuplicatePrecedence)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn differential_enforced_descendant_cannot_weaken_non_enforced_ancestor() -> TestResult {
+    let order = PartialOrder::new(&[0b1111, 0b1110, 0b1100, 0b1000])?;
+
+    for desc_depth in 1..=3_u32 {
+        let anc_key = PrecedenceKey {
+            scope_depth: 0,
+            link_order: 0,
+            assignment_id: "anc".to_owned(),
+        };
+        let desc_key = PrecedenceKey {
+            scope_depth: desc_depth,
+            link_order: 0,
+            assignment_id: "desc-enforced".to_owned(),
+        };
+
+        // 1. deny_overrides: non-enforced ancestor Deny beats enforced descendant Allow.
+        let deny_pair = vec![
+            Contribution {
+                key: anc_key.clone(),
+                context: SettingContext::Device,
+                enforced: false,
+                value: EffectDecision::Deny,
+            },
+            Contribution {
+                key: desc_key.clone(),
+                context: SettingContext::Device,
+                enforced: true,
+                value: EffectDecision::Allow,
+            },
+        ];
+        for perm in all_permutations(&deny_pair) {
+            assert_eq!(
+                deny_overrides(&perm, SettingContext::Device, None)?.effective,
+                EffectDecision::Deny
+            );
+            // When block_inheritance explicitly cuts off depth 0, descendant Allow takes effect.
+            assert_eq!(
+                deny_overrides(&perm, SettingContext::Device, Some(1))?.effective,
+                EffectDecision::Allow
+            );
+        }
+
+        // 2. intersection: enforced descendant superset cannot widen non-enforced ancestor set.
+        let inter_pair = vec![
+            Contribution {
+                key: anc_key.clone(),
+                context: SettingContext::Device,
+                enforced: false,
+                value: BTreeSet::from([1_u8]),
+            },
+            Contribution {
+                key: desc_key.clone(),
+                context: SettingContext::Device,
+                enforced: true,
+                value: BTreeSet::from([1_u8, 2_u8, 3_u8]),
+            },
+        ];
+        for perm in all_permutations(&inter_pair) {
+            assert_eq!(
+                intersection(&perm, SettingContext::Device, None)?.effective,
+                BTreeSet::from([1_u8])
+            );
+        }
+
+        // 3. most_restrictive: enforced descendant permissive rank cannot weaken ancestor rank 0.
+        let rank_pair = vec![
+            Contribution {
+                key: anc_key.clone(),
+                context: SettingContext::Device,
+                enforced: false,
+                value: 0_u8,
+            },
+            Contribution {
+                key: desc_key.clone(),
+                context: SettingContext::Device,
+                enforced: true,
+                value: 3_u8,
+            },
+        ];
+        for perm in all_permutations(&rank_pair) {
+            assert_eq!(
+                most_restrictive(&perm, SettingContext::Device, None, &order)?.effective,
+                0_u8
+            );
+        }
+
+        // 4. first_root_exclusive: enforced descendant competing root cannot hijack ancestor root.
+        let root_pair = vec![
+            ExclusiveRootContribution {
+                key: anc_key,
+                context: SettingContext::Device,
+                enforced: false,
+                root_owner: "anc-root".to_owned(),
+                value: 1_u8,
+            },
+            ExclusiveRootContribution {
+                key: desc_key,
+                context: SettingContext::Device,
+                enforced: true,
+                root_owner: "desc-root".to_owned(),
+                value: 2_u8,
+            },
+        ];
+        for perm in all_permutations(&root_pair) {
+            assert_eq!(
+                first_root_exclusive(&perm, SettingContext::Device, None),
+                Err(MergeError::CompetingExclusiveRoot)
+            );
         }
     }
     Ok(())

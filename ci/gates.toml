@@ -374,6 +374,7 @@ harnesses = [
     "munio_kernel::lease::kani_proofs::kani_lease_validate_horizon_uncertainty",
     "munio_kernel::lease::kani_proofs::kani_lease_validity_iff",
     "munio_kernel::merge::kani_proofs::kani_merge_deny_overrides",
+    "munio_kernel::merge::kani_proofs::kani_merge_device_restriction_dominance",
     "munio_kernel::merge::kani_proofs::kani_merge_first_root_exclusive",
     "munio_kernel::merge::kani_proofs::kani_merge_intersection",
     "munio_kernel::merge::kani_proofs::kani_merge_intersection_wrapper",
