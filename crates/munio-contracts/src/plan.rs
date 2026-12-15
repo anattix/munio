@@ -455,7 +455,7 @@ impl PlanSnapshot {
             }
         }
 
-        self.actions.sort_by(|a, b| {
+        self.actions.sort_unstable_by(|a, b| {
             a.priority
                 .cmp(&b.priority)
                 .then_with(|| a.action_id.cmp(&b.action_id))
@@ -467,9 +467,10 @@ impl PlanSnapshot {
     /// Serialize this plan snapshot directly into canonical MCJ-1 UTF-8 JSON without cloning
     /// intermediate [`JsonValue`] trees or reallocating the output buffer.
     ///
-    /// Performs a zero-allocation first pass to validate all schema and MCJ-1 budgets and compute
-    /// the exact UTF-8 byte length, then allocates a single exact-capacity [`String`] and writes
-    /// canonical MCJ-1 directly into it.
+    /// Performs a sizing first pass that validates all schema and MCJ-1 budgets and computes the
+    /// exact UTF-8 byte length without cloning intermediate [`JsonValue`] trees or allocating
+    /// output text (using only temporary field-ordering vectors), then allocates a single
+    /// exact-capacity [`String`] and writes canonical MCJ-1 directly into it.
     ///
     /// # Errors
     ///

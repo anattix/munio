@@ -227,13 +227,19 @@ fn admitted_tls_groups_for_profile(profile: CryptoProfile) -> Vec<&'static str> 
     }
 }
 
-fn admitted_tls_groups_for_exception() -> Vec<&'static str> {
-    let mut groups = Vec::with_capacity(
-        ADMITTED_TLS13_HYBRID_PQ_GROUPS.len() + ADMITTED_TLS_EXCEPTION_CLASSICAL_GROUPS.len(),
-    );
-    groups.extend_from_slice(&ADMITTED_TLS13_HYBRID_PQ_GROUPS);
-    groups.extend_from_slice(&ADMITTED_TLS_EXCEPTION_CLASSICAL_GROUPS);
-    groups
+fn admitted_tls_groups_for_exception(profile: CryptoProfile) -> Vec<&'static str> {
+    match profile {
+        CryptoProfile::HybridDefenseInDepth => {
+            let mut groups = Vec::with_capacity(
+                ADMITTED_TLS13_HYBRID_PQ_GROUPS.len()
+                    + ADMITTED_TLS_EXCEPTION_CLASSICAL_GROUPS.len(),
+            );
+            groups.extend_from_slice(&ADMITTED_TLS13_HYBRID_PQ_GROUPS);
+            groups.extend_from_slice(&ADMITTED_TLS_EXCEPTION_CLASSICAL_GROUPS);
+            groups
+        }
+        CryptoProfile::Cnsa2_0 => vec![ADMITTED_CNSA2_TLS13_GROUP, "secp384r1"],
+    }
 }
 
 fn admitted_ssh_kex_for_profile(profile: CryptoProfile) -> Vec<&'static str> {
@@ -246,24 +252,38 @@ fn admitted_ssh_kex_for_profile(profile: CryptoProfile) -> Vec<&'static str> {
 }
 
 /// Returns `true` if `kex` meets the minimum SSH key-exchange floor permitted under a verified
-/// SSH transport downgrade exception (either an admitted hybrid-PQ KEX or an approved modern
-/// classical KEX in [`ADMITTED_SSH_EXCEPTION_CLASSICAL_KEX`]).
+/// SSH transport downgrade exception for `crypto_profile`.
+///
+/// Under [`CryptoProfile::HybridDefenseInDepth`], admits approved hybrid-PQ KEX or modern
+/// classical KEX in [`ADMITTED_SSH_EXCEPTION_CLASSICAL_KEX`]. Under [`CryptoProfile::Cnsa2_0`],
+/// admits only CNSA-aligned P-384 ECDH (`"ecdh-sha2-nistp384"`), rejecting Curve25519 and
+/// non-CNSA hybrid algorithms.
 #[must_use]
-pub fn is_admitted_ssh_exception_kex(kex: Option<&str>) -> bool {
+pub fn is_admitted_ssh_exception_kex(crypto_profile: CryptoProfile, kex: Option<&str>) -> bool {
     let Some(alg) = kex else {
         return false;
     };
-    alg == SSH_PQ_KEX_PREFERRED
-        || alg == SSH_PQ_KEX_LATTICE_ONLY
-        || ADMITTED_SSH_EXCEPTION_CLASSICAL_KEX.contains(&alg)
+    match crypto_profile {
+        CryptoProfile::HybridDefenseInDepth => {
+            alg == SSH_PQ_KEX_PREFERRED
+                || alg == SSH_PQ_KEX_LATTICE_ONLY
+                || ADMITTED_SSH_EXCEPTION_CLASSICAL_KEX.contains(&alg)
+        }
+        CryptoProfile::Cnsa2_0 => alg == "ecdh-sha2-nistp384",
+    }
 }
 
-fn admitted_ssh_kex_for_exception() -> Vec<&'static str> {
-    let mut kex = Vec::with_capacity(2 + ADMITTED_SSH_EXCEPTION_CLASSICAL_KEX.len());
-    kex.push(SSH_PQ_KEX_PREFERRED);
-    kex.push(SSH_PQ_KEX_LATTICE_ONLY);
-    kex.extend_from_slice(&ADMITTED_SSH_EXCEPTION_CLASSICAL_KEX);
-    kex
+fn admitted_ssh_kex_for_exception(profile: CryptoProfile) -> Vec<&'static str> {
+    match profile {
+        CryptoProfile::HybridDefenseInDepth => {
+            let mut kex = Vec::with_capacity(2 + ADMITTED_SSH_EXCEPTION_CLASSICAL_KEX.len());
+            kex.push(SSH_PQ_KEX_PREFERRED);
+            kex.push(SSH_PQ_KEX_LATTICE_ONLY);
+            kex.extend_from_slice(&ADMITTED_SSH_EXCEPTION_CLASSICAL_KEX);
+            kex
+        }
+        CryptoProfile::Cnsa2_0 => vec!["ecdh-sha2-nistp384"],
+    }
 }
 
 fn legacy_allowlist_from_ctx(ctx: &TransportAppraisalContext<'_>) -> Vec<String> {
@@ -297,10 +317,17 @@ pub fn is_admitted_tls_hybrid_pq(
 }
 
 /// Returns `true` if `(tls_version, tls_named_group)` meets the minimum cryptographic floor
-/// permitted under a verified WinRM-HTTPS transport downgrade exception (`TLS >= 1.2` with an
-/// admitted classical ECDHE or hybrid-PQ named group).
+/// permitted under a verified WinRM-HTTPS transport downgrade exception (`TLS >= 1.2`) for
+/// `crypto_profile`.
+///
+/// Under [`CryptoProfile::HybridDefenseInDepth`], admits classical ECDHE groups in
+/// [`ADMITTED_TLS_EXCEPTION_CLASSICAL_GROUPS`] and hybrid-PQ groups in
+/// [`ADMITTED_TLS13_HYBRID_PQ_GROUPS`]. Under [`CryptoProfile::Cnsa2_0`], admits only
+/// `"secp384r1"` and [`ADMITTED_CNSA2_TLS13_GROUP`], rejecting `x25519`, `secp256r1`, and
+/// non-CNSA hybrid groups.
 #[must_use]
 pub fn is_admitted_tls_exception_floor(
+    crypto_profile: CryptoProfile,
     tls_version: Option<TlsVersion>,
     tls_named_group: Option<&str>,
 ) -> bool {
@@ -310,8 +337,13 @@ pub fn is_admitted_tls_exception_floor(
     let Some(group) = tls_named_group else {
         return false;
     };
-    ADMITTED_TLS_EXCEPTION_CLASSICAL_GROUPS.contains(&group)
-        || ADMITTED_TLS13_HYBRID_PQ_GROUPS.contains(&group)
+    match crypto_profile {
+        CryptoProfile::HybridDefenseInDepth => {
+            ADMITTED_TLS_EXCEPTION_CLASSICAL_GROUPS.contains(&group)
+                || ADMITTED_TLS13_HYBRID_PQ_GROUPS.contains(&group)
+        }
+        CryptoProfile::Cnsa2_0 => group == "secp384r1" || group == ADMITTED_CNSA2_TLS13_GROUP,
+    }
 }
 
 /// Context for centralized transport PQ floor and host-key pinning appraisal.
@@ -499,12 +531,13 @@ pub fn appraise_transport_floor(
                     "winrm-https target lacks TLS 1.3 hybrid-PQ floor and has no valid transport exception",
                 )?;
                 if !is_admitted_tls_exception_floor(
+                    ctx.crypto_profile,
                     observed.tls_version,
                     observed.tls_named_group.as_deref(),
                 ) {
                     return Err(ExecutionError::CryptoProfileUnavailable {
                         limit_id: Some(LIMIT_WINRM_PQ),
-                        reason: "winrm-https transport downgrade exception requires TLS 1.2 or newer with an admitted named group",
+                        reason: "winrm-https transport downgrade exception requires TLS 1.2 or newer with an admitted named group for the active crypto profile",
                     });
                 }
                 Ok(VerifiedTransportAppraisal {
@@ -512,7 +545,7 @@ pub fn appraise_transport_floor(
                     profile_id: profile.profile_id().to_owned(),
                     host_endpoint: profile.host_endpoint().to_owned(),
                     pinned_host_identity: profile.pinned_host_identity(),
-                    admitted_tls_groups: admitted_tls_groups_for_exception(),
+                    admitted_tls_groups: admitted_tls_groups_for_exception(ctx.crypto_profile),
                     admitted_ssh_kex: Vec::new(),
                     legacy_algorithm_allowlist,
                     exception_applied,
@@ -578,10 +611,10 @@ pub fn appraise_transport_floor(
                         LIMIT_SSH_PQ,
                         "ssh target lacks an admitted hybrid-PQ KEX for active profile and has no valid transport exception",
                     )?;
-                    if !is_admitted_ssh_exception_kex(kex) {
+                    if !is_admitted_ssh_exception_kex(ctx.crypto_profile, kex) {
                         return Err(ExecutionError::CryptoProfileUnavailable {
                             limit_id: Some(LIMIT_SSH_PQ),
-                            reason: "ssh transport exception still requires an admitted hybrid-PQ or modern classical key-exchange algorithm",
+                            reason: "ssh transport exception requires a key-exchange algorithm admitted by the active crypto profile",
                         });
                     }
                     Ok(VerifiedTransportAppraisal {
@@ -590,7 +623,7 @@ pub fn appraise_transport_floor(
                         host_endpoint: profile.host_endpoint().to_owned(),
                         pinned_host_identity: Some(pinned),
                         admitted_tls_groups: Vec::new(),
-                        admitted_ssh_kex: admitted_ssh_kex_for_exception(),
+                        admitted_ssh_kex: admitted_ssh_kex_for_exception(ctx.crypto_profile),
                         legacy_algorithm_allowlist,
                         exception_applied,
                         lattice_only_pq: kex == Some(SSH_PQ_KEX_LATTICE_ONLY),
@@ -607,6 +640,7 @@ fn appraise_transport_with_uncertainty(
     base_ctx: &TransportAppraisalContext<'_>,
     now_unix: u64,
     clock_uncertainty_secs: u64,
+    snap_min_epochs: TrustedEpochFloors,
     min_recovery_generation: u64,
 ) -> Result<VerifiedTransportAppraisal, ExecutionError> {
     let earliest = now_unix
@@ -616,10 +650,29 @@ fn appraise_transport_with_uncertainty(
         .checked_add(clock_uncertainty_secs)
         .ok_or(ExecutionError::Lease(LeaseError::ClockUncertaintyOverflow))?;
 
-    let mut effective_epochs = base_ctx.min_epochs;
-    effective_epochs.min_recovery_generation = effective_epochs
-        .min_recovery_generation
-        .max(min_recovery_generation);
+    let effective_epochs = TrustedEpochFloors {
+        min_trust_epoch: base_ctx
+            .min_epochs
+            .min_trust_epoch
+            .max(snap_min_epochs.min_trust_epoch),
+        min_revocation_epoch: base_ctx
+            .min_epochs
+            .min_revocation_epoch
+            .max(snap_min_epochs.min_revocation_epoch),
+        min_profile_epoch: base_ctx
+            .min_epochs
+            .min_profile_epoch
+            .max(snap_min_epochs.min_profile_epoch),
+        min_key_set_epoch: base_ctx
+            .min_epochs
+            .min_key_set_epoch
+            .max(snap_min_epochs.min_key_set_epoch),
+        min_recovery_generation: base_ctx
+            .min_epochs
+            .min_recovery_generation
+            .max(snap_min_epochs.min_recovery_generation)
+            .max(min_recovery_generation),
+    };
 
     let mut ctx_earliest = *base_ctx;
     ctx_earliest.now_unix = earliest;
@@ -655,6 +708,20 @@ pub enum IndependentVerifierPlacement {
         /// Canonical verifier identifier.
         verifier_id: String,
     },
+}
+
+impl IndependentVerifierPlacement {
+    /// Returns `true` when this placement resides outside the management server trust domain and
+    /// carries a canonical `verifier_id`.
+    #[must_use]
+    pub fn is_outside_management_domain(&self) -> bool {
+        matches!(
+            self,
+            Self::TargetSideTenantControlled { verifier_id }
+                | Self::OperatorHostedIndependent { verifier_id }
+                if is_canonical_identifier(verifier_id)
+        )
+    }
 }
 
 /// Build the canonical MCJ-1 byte subject signed in
@@ -794,6 +861,17 @@ pub fn encode_independent_verifier_subject(
         .map_err(|_| ExecutionError::Validation("failed to encode independent verifier subject"))
 }
 
+/// Registered independent verifier binding an authoritative placement outside the management
+/// server trust domain to its dedicated trusted component signing keys.
+#[derive(Clone, Copy)]
+pub struct RegisteredIndependentVerifier<'a> {
+    /// Authoritative trust-boundary placement for this registered verifier (must be outside the
+    /// management server trust domain).
+    pub placement: &'a IndependentVerifierPlacement,
+    /// Dedicated trusted component public keys permitted to sign attestations for `placement`.
+    pub trusted_keys: &'a [TrustedComponentKey],
+}
+
 /// Verification context for [`VerifiedIndependentVerifier::verify`].
 #[derive(Clone, Copy)]
 pub struct IndependentVerifierAuthContext<'a> {
@@ -811,14 +889,17 @@ pub struct IndependentVerifierAuthContext<'a> {
     pub expected_trust_root: Option<&'a GovernanceTrustRootBinding>,
     /// Optional observed assurance label.
     pub observed_assurance_label: Option<AssuranceLabel>,
-    /// Ordered trusted independent-verifier component public keys.
-    pub trusted_keys: &'a [TrustedComponentKey],
+    /// Authoritative registry binding each permitted independent-verifier placement to its own
+    /// dedicated trusted public keys so no verifier key can forge attestations for another
+    /// placement.
+    pub registered_verifiers: &'a [RegisteredIndependentVerifier<'a>],
     /// Management-server component keys prohibited from acting as an independent verifier
-    /// (`trusted_keys` must be strictly disjoint by both `key_id` and `public_key`).
+    /// (every registered verifier's keys must be strictly disjoint by both `key_id` and
+    /// `public_key`).
     pub disallowed_management_keys: &'a [TrustedComponentKey],
-    /// Tenant-approver keys prohibited from acting as an independent verifier (`trusted_keys`
-    /// must be strictly disjoint by both `key_id` and `public_key` so tenant approver keys
-    /// cannot self-attest independent-verifier authorization).
+    /// Tenant-approver keys prohibited from acting as an independent verifier (every registered
+    /// verifier's keys must be strictly disjoint by both `key_id` and `public_key` so tenant
+    /// approver keys cannot self-attest independent-verifier authorization).
     pub disallowed_approver_keys: &'a [TrustedComponentKey],
     /// Pure-Rust signature verifier.
     pub signature_verifier: &'a dyn SignatureVerifier,
@@ -890,10 +971,10 @@ impl VerifiedIndependentVerifier {
         envelope: &CoSignatureEnvelope,
         ctx: &IndependentVerifierAuthContext<'_>,
     ) -> Result<Self, ExecutionError> {
-        if ctx.trusted_keys.is_empty() {
+        if ctx.registered_verifiers.is_empty() {
             return Err(ExecutionError::IndependentAuthorizationUnavailable {
                 limit_id: LIMIT_AUTH_AGENTLESS,
-                reason: "independent verifier requires at least one trusted verifier key",
+                reason: "independent verifier requires at least one registered verifier entry",
             });
         }
         if ctx.disallowed_management_keys.is_empty() {
@@ -908,24 +989,56 @@ impl VerifiedIndependentVerifier {
                 reason: "independent verifier requires a non-empty tenant-approver key exclusion set",
             });
         }
-        for vk in ctx.trusted_keys {
-            for mk in ctx.disallowed_management_keys {
-                if vk.key_id == mk.key_id || vk.public_key == mk.public_key {
+        let mut matched_keys: Option<&[TrustedComponentKey]> = None;
+        for (idx, reg) in ctx.registered_verifiers.iter().enumerate() {
+            if !reg.placement.is_outside_management_domain() {
+                return Err(ExecutionError::IndependentAuthorizationUnavailable {
+                    limit_id: LIMIT_AUTH_AGENTLESS,
+                    reason: "registered independent verifier placement must reside outside the management trust domain",
+                });
+            }
+            if reg.trusted_keys.is_empty() {
+                return Err(ExecutionError::IndependentAuthorizationUnavailable {
+                    limit_id: LIMIT_AUTH_AGENTLESS,
+                    reason: "registered independent verifier requires at least one trusted verifier key",
+                });
+            }
+            for earlier in &ctx.registered_verifiers[..idx] {
+                if earlier.placement == reg.placement {
                     return Err(ExecutionError::IndependentAuthorizationUnavailable {
                         limit_id: LIMIT_AUTH_AGENTLESS,
-                        reason: "independent verifier key set must be disjoint from management server keys",
+                        reason: "duplicate placement entry in registered independent verifiers",
                     });
                 }
             }
-            for ak in ctx.disallowed_approver_keys {
-                if vk.key_id == ak.key_id || vk.public_key == ak.public_key {
-                    return Err(ExecutionError::IndependentAuthorizationUnavailable {
-                        limit_id: LIMIT_AUTH_AGENTLESS,
-                        reason: "independent verifier key set must be disjoint from tenant approver keys",
-                    });
+            for vk in reg.trusted_keys {
+                for mk in ctx.disallowed_management_keys {
+                    if vk.key_id == mk.key_id || vk.public_key == mk.public_key {
+                        return Err(ExecutionError::IndependentAuthorizationUnavailable {
+                            limit_id: LIMIT_AUTH_AGENTLESS,
+                            reason: "independent verifier key set must be disjoint from management server keys",
+                        });
+                    }
                 }
+                for ak in ctx.disallowed_approver_keys {
+                    if vk.key_id == ak.key_id || vk.public_key == ak.public_key {
+                        return Err(ExecutionError::IndependentAuthorizationUnavailable {
+                            limit_id: LIMIT_AUTH_AGENTLESS,
+                            reason: "independent verifier key set must be disjoint from tenant approver keys",
+                        });
+                    }
+                }
+            }
+            if reg.placement == &placement {
+                matched_keys = Some(reg.trusted_keys);
             }
         }
+        let Some(bound_trusted_keys) = matched_keys else {
+            return Err(ExecutionError::IndependentAuthorizationUnavailable {
+                limit_id: LIMIT_AUTH_AGENTLESS,
+                reason: "claimed independent verifier placement is not registered",
+            });
+        };
         let expected_subject = encode_independent_verifier_subject(
             &tenant_id,
             &operation_id,
@@ -952,7 +1065,7 @@ impl VerifiedIndependentVerifier {
             ctx.profile_exception,
             ctx.expected_trust_root,
             ctx.observed_assurance_label,
-            ctx.trusted_keys,
+            bound_trusted_keys,
             ctx.signature_verifier,
         )?;
         Ok(Self {
@@ -1556,6 +1669,9 @@ pub struct DispatchHorizonSnapshot {
     pub min_campaign_epoch: u64,
     /// Independently trusted minimum recovery generation maintained by the local executor.
     pub min_recovery_generation: u64,
+    /// Independently trusted governance epoch floors (trust, revocation, profile, keyset, and
+    /// recovery generation) sampled live for transport exception re-validation.
+    pub min_epochs: TrustedEpochFloors,
     /// Independently trusted maximum lease validity duration enforced locally.
     pub max_lease_duration_secs: u64,
     /// Live safety-gate verdict evaluated at sample time.
@@ -1716,6 +1832,18 @@ pub struct ActionEffectKey {
     pub target_id: String,
     /// Canonical compiled plan SHA-512 digest.
     pub plan_digest: Sha512Digest,
+}
+
+/// Returns `true` when an execution step requires the lease-independent durable effect guard
+/// (`ActionEffectKey` + reconciliation witness before any retry): all
+/// [`OperationStepKind::Destructive`] steps and all quorum-gated high-impact classes
+/// ([`ImpactClass::requires_tenant_quorum`]).
+#[must_use]
+pub(crate) const fn requires_action_effect_guard(
+    step_kind: OperationStepKind,
+    impact_class: ImpactClass,
+) -> bool {
+    matches!(step_kind, OperationStepKind::Destructive) || impact_class.requires_tenant_quorum()
 }
 
 /// Durable reconciliation decision persisted in [`ExecutionPermitLedger`] after verifying a
@@ -2464,95 +2592,92 @@ impl InMemoryExecutionPermitLedger {
                 "action target_id does not match durable operation authorization record",
             ));
         }
-        match approved_action.step_kind() {
-            OperationStepKind::Destructive => {
-                if self
-                    .reconciliations
-                    .contains_key(&(key.clone(), witness.attempt()))
-                {
-                    return Err(ExecutionError::Conflict(
-                        "reconciliation decision already recorded for this attempt",
-                    ));
-                }
-                let Some(rec) = self.destructive_effects.get(key) else {
-                    return Err(ExecutionError::Conflict(
-                        "no durable destructive-effect guard exists for action",
-                    ));
-                };
-                if rec.status.is_irreversible() {
-                    return Err(ExecutionError::Conflict(
-                        "irreversible destructive effect cannot be reconciled",
-                    ));
-                }
-                if rec.status != DestructiveEffectStatus::PotentiallyApplied {
-                    return Err(ExecutionError::Conflict(
-                        "destructive effect is not in an uncertain state",
-                    ));
-                }
-                if !rec.runtime_bound || !rec.execution_started {
-                    return Err(ExecutionError::Conflict(
-                        "unstarted destructive attempt cannot be reconciled; abort pre-start instead",
-                    ));
-                }
-                if witness.attempt() != rec.committed_attempts
-                    || witness.lease_id() != rec.active_lease_id
-                {
-                    return Err(ExecutionError::AuthDenied(
-                        "reconciliation witness attempt or lease does not match latest committed destructive attempt",
-                    ));
-                }
-                Ok((
-                    ReconciliationDecisionRecord {
-                        attempt: witness.attempt(),
-                        lease_id: rec.active_lease_id.clone(),
-                        evidence_digest: witness.evidence_digest(),
-                        recorded_at_unix,
-                    },
-                    None,
-                ))
+        if requires_action_effect_guard(approved_action.step_kind(), op_auth.impact_class) {
+            if self
+                .reconciliations
+                .contains_key(&(key.clone(), witness.attempt()))
+            {
+                return Err(ExecutionError::Conflict(
+                    "reconciliation decision already recorded for this attempt",
+                ));
             }
-            OperationStepKind::NonDestructive => {
-                let witness_step_key = StepPermitReplayKey {
-                    tenant_id: key.tenant_id.clone(),
-                    operation_id: key.operation_id.clone(),
-                    step_id: key.action_id.clone(),
-                    target_id: key.target_id.clone(),
-                    plan_digest: key.plan_digest,
+            let Some(rec) = self.destructive_effects.get(key) else {
+                return Err(ExecutionError::Conflict(
+                    "no durable destructive-effect guard exists for action",
+                ));
+            };
+            if rec.status.is_irreversible() {
+                return Err(ExecutionError::Conflict(
+                    "irreversible destructive effect cannot be reconciled",
+                ));
+            }
+            if rec.status != DestructiveEffectStatus::PotentiallyApplied {
+                return Err(ExecutionError::Conflict(
+                    "destructive effect is not in an uncertain state",
+                ));
+            }
+            if !rec.runtime_bound || !rec.execution_started {
+                return Err(ExecutionError::Conflict(
+                    "unstarted destructive attempt cannot be reconciled; abort pre-start instead",
+                ));
+            }
+            if witness.attempt() != rec.committed_attempts
+                || witness.lease_id() != rec.active_lease_id
+            {
+                return Err(ExecutionError::AuthDenied(
+                    "reconciliation witness attempt or lease does not match latest committed destructive attempt",
+                ));
+            }
+            Ok((
+                ReconciliationDecisionRecord {
+                    attempt: witness.attempt(),
+                    lease_id: rec.active_lease_id.clone(),
+                    evidence_digest: witness.evidence_digest(),
+                    recorded_at_unix,
+                },
+                None,
+            ))
+        } else {
+            let witness_step_key = StepPermitReplayKey {
+                tenant_id: key.tenant_id.clone(),
+                operation_id: key.operation_id.clone(),
+                step_id: key.action_id.clone(),
+                target_id: key.target_id.clone(),
+                plan_digest: key.plan_digest,
+                lease_id: witness.lease_id().to_owned(),
+            };
+            if self
+                .non_destructive_reconciliations
+                .contains_key(&(witness_step_key.clone(), witness.attempt()))
+            {
+                return Err(ExecutionError::Conflict(
+                    "reconciliation decision already recorded for this step permit and attempt",
+                ));
+            }
+            if !self.committed_steps.contains(&witness_step_key) {
+                return Err(ExecutionError::AuthDenied(
+                    "non-destructive reconciliation witness lease_id is not a committed step permit",
+                ));
+            }
+            let Some(wm) = self.runtime_progress.get(&witness_step_key) else {
+                return Err(ExecutionError::AuthDenied(
+                    "non-destructive reconciliation witness lacks durable runtime progress for lease",
+                ));
+            };
+            if witness.attempt() > wm.attempt {
+                return Err(ExecutionError::AuthDenied(
+                    "non-destructive reconciliation witness attempt exceeds durable runtime progress for lease",
+                ));
+            }
+            Ok((
+                ReconciliationDecisionRecord {
+                    attempt: witness.attempt(),
                     lease_id: witness.lease_id().to_owned(),
-                };
-                if self
-                    .non_destructive_reconciliations
-                    .contains_key(&(witness_step_key.clone(), witness.attempt()))
-                {
-                    return Err(ExecutionError::Conflict(
-                        "reconciliation decision already recorded for this step permit and attempt",
-                    ));
-                }
-                if !self.committed_steps.contains(&witness_step_key) {
-                    return Err(ExecutionError::AuthDenied(
-                        "non-destructive reconciliation witness lease_id is not a committed step permit",
-                    ));
-                }
-                let Some(wm) = self.runtime_progress.get(&witness_step_key) else {
-                    return Err(ExecutionError::AuthDenied(
-                        "non-destructive reconciliation witness lacks durable runtime progress for lease",
-                    ));
-                };
-                if witness.attempt() > wm.attempt {
-                    return Err(ExecutionError::AuthDenied(
-                        "non-destructive reconciliation witness attempt exceeds durable runtime progress for lease",
-                    ));
-                }
-                Ok((
-                    ReconciliationDecisionRecord {
-                        attempt: witness.attempt(),
-                        lease_id: witness.lease_id().to_owned(),
-                        evidence_digest: witness.evidence_digest(),
-                        recorded_at_unix,
-                    },
-                    Some(witness_step_key),
-                ))
-            }
+                    evidence_digest: witness.evidence_digest(),
+                    recorded_at_unix,
+                },
+                Some(witness_step_key),
+            ))
         }
     }
 
@@ -3524,8 +3649,9 @@ impl ConsumedExecutionPermit {
                 .checked_add(DEFAULT_STEP_PERMIT_RESERVATION_TTL_SECS)
                 .ok_or(ExecutionError::Lease(LeaseError::ClockUncertaintyOverflow))?,
         };
+        let effect_guarded = requires_action_effect_guard(derived_step_kind, parts.impact_class);
         permit_ledger.reserve_step_permit_owned(&replay_key, reservation)?;
-        if derived_step_kind == OperationStepKind::Destructive
+        if effect_guarded
             && let Err(err) =
                 permit_ledger.reserve_destructive_effect(&effect_key, parts.lease.lease_id())
         {
@@ -3636,7 +3762,7 @@ impl ConsumedExecutionPermit {
                 }
             }
             commit_attempted = true;
-            if derived_step_kind == OperationStepKind::Destructive {
+            if effect_guarded {
                 let _ = permit_ledger.commit_step_permit_and_destructive_effect(
                     &replay_key,
                     &effect_key,
@@ -3654,7 +3780,7 @@ impl ConsumedExecutionPermit {
                 &replay_key,
                 &effect_key,
                 parts.lease.lease_id(),
-                derived_step_kind,
+                effect_guarded,
                 commit_attempted,
                 err,
             ));
@@ -3730,6 +3856,13 @@ impl ConsumedExecutionPermit {
     #[must_use]
     pub const fn step_kind(&self) -> OperationStepKind {
         self.step_kind
+    }
+
+    /// Returns `true` when this permit requires the lease-independent durable action-effect guard
+    /// (all destructive steps and all quorum-gated high-impact steps).
+    #[must_use]
+    pub const fn requires_effect_guard(&self) -> bool {
+        requires_action_effect_guard(self.step_kind, self.impact_class)
     }
 
     /// Authenticated plan action projection bound to this permit.
@@ -4061,6 +4194,7 @@ fn verify_live_post_step_gates(
         appraisal_ctx,
         snap.now_unix,
         snap.clock_uncertainty_secs,
+        snap.min_epochs,
         snap.min_recovery_generation,
     )?;
     enforce_independent_verifier(
@@ -4146,6 +4280,7 @@ fn verify_negotiated_session_post_acquire<C: AgentlessConnector>(
         appraisal_ctx,
         post_snap.now_unix,
         post_snap.clock_uncertainty_secs,
+        post_snap.min_epochs,
         post_snap.min_recovery_generation,
     )?;
     if !negotiated.negotiated_ssh_algorithms.is_empty() {
@@ -4526,7 +4661,7 @@ pub fn execute_agentless_step<C: AgentlessConnector, P: DispatchContextProvider>
             ),
         ));
     }
-    if permit.step_kind() == OperationStepKind::Destructive {
+    if permit.requires_effect_guard() {
         let Some(rec) = permit_ledger.get_destructive_effect(&effect_key)? else {
             return Err(ExecutionError::Conflict(
                 "destructive execution step lacks a durable effect guard",
@@ -4613,6 +4748,7 @@ pub fn execute_agentless_step<C: AgentlessConnector, P: DispatchContextProvider>
             appraisal_ctx,
             pre_snap.now_unix,
             pre_snap.clock_uncertainty_secs,
+            pre_snap.min_epochs,
             pre_snap.min_recovery_generation,
         )?;
         enforce_independent_verifier(
@@ -4735,7 +4871,7 @@ pub fn execute_agentless_step<C: AgentlessConnector, P: DispatchContextProvider>
             }
         };
 
-        if permit.step_kind() == OperationStepKind::Destructive {
+        if permit.requires_effect_guard() {
             if let Err(err) = runtime.start_destructive(permit_ledger, post_snap.now_unix) {
                 return Err(reconcile_destructive_start_failure(
                     runtime,
@@ -4933,7 +5069,7 @@ pub fn resume_agentless_reboot<C: AgentlessConnector, P: DispatchContextProvider
             "agentless step input does not match awaiting-reboot runtime or durable authorization",
         ));
     }
-    if runtime.machine().step_kind() == OperationStepKind::Destructive {
+    if runtime.is_effect_guarded() {
         let effect_key = ActionEffectKey {
             tenant_id: runtime.tenant_id().clone(),
             operation_id: runtime.operation_id().to_owned(),
@@ -5025,6 +5161,7 @@ pub fn resume_agentless_reboot<C: AgentlessConnector, P: DispatchContextProvider
             appraisal_ctx,
             pre_snap.now_unix,
             pre_snap.clock_uncertainty_secs,
+            pre_snap.min_epochs,
             pre_snap.min_recovery_generation,
         )?;
         enforce_independent_verifier(
@@ -5165,7 +5302,7 @@ fn abort_unstarted_destructive_on_mismatch(
     effect_key: &ActionEffectKey,
     primary_err: ExecutionError,
 ) -> ExecutionError {
-    if permit.step_kind() != OperationStepKind::Destructive {
+    if !permit.requires_effect_guard() {
         return primary_err;
     }
     let abort_res = match permit_ledger.get_destructive_effect(effect_key) {
@@ -5225,7 +5362,7 @@ fn cleanup_after_permit_commit_failure(
     replay_key: &StepPermitReplayKey,
     effect_key: &ActionEffectKey,
     lease_id: &str,
-    step_kind: OperationStepKind,
+    effect_guarded: bool,
     commit_attempted: bool,
     primary_err: ExecutionError,
 ) -> ExecutionError {
@@ -5240,7 +5377,7 @@ fn cleanup_after_permit_commit_failure(
     } else {
         permit_ledger.release_step_permit_reservation(replay_key)
     };
-    let destructive_cleanup = if step_kind == OperationStepKind::Destructive {
+    let destructive_cleanup = if effect_guarded {
         if commit_attempted {
             match permit_ledger.get_destructive_effect(effect_key) {
                 Ok(Some(rec)) if rec.active_lease_id == lease_id => Err(ExecutionError::Conflict(
@@ -5290,7 +5427,7 @@ fn reconcile_destructive_start_failure(
             if rec.active_lease_id == permit.lease().lease_id() && rec.execution_started =>
         {
             let rt_res = runtime
-                .record_uncertain_destructive_start(permit_ledger, failure_ts)
+                .record_uncertain_destructive_start(permit_ledger, now_unix, failure_ts)
                 .map(|_| ());
             combine_secondary_error(primary_err, rt_res)
         }
@@ -5319,7 +5456,7 @@ fn record_prestart_failure(
     let runtime_res = runtime
         .apply_with_durable_progress(event, permit_ledger, now_unix)
         .map(|_| ());
-    let abort_res = if permit.step_kind() == OperationStepKind::Destructive {
+    let abort_res = if permit.requires_effect_guard() {
         permit_ledger.abort_destructive_prestart(effect_key, permit.lease().lease_id())
     } else {
         Ok(())
@@ -5472,5 +5609,75 @@ impl ConnectorRegistry {
             transport: *transport,
             support_outcome: outcome,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_exception_kex_admits_all_approved_algorithms_and_rejects_unapproved() {
+        assert!(is_admitted_ssh_exception_kex(
+            CryptoProfile::HybridDefenseInDepth,
+            Some(SSH_PQ_KEX_PREFERRED),
+        ));
+        assert!(is_admitted_ssh_exception_kex(
+            CryptoProfile::HybridDefenseInDepth,
+            Some(SSH_PQ_KEX_LATTICE_ONLY),
+        ));
+        assert!(is_admitted_ssh_exception_kex(
+            CryptoProfile::HybridDefenseInDepth,
+            Some("curve25519-sha256"),
+        ));
+        assert!(!is_admitted_ssh_exception_kex(
+            CryptoProfile::HybridDefenseInDepth,
+            Some("diffie-hellman-group14-sha256"),
+        ));
+        assert!(!is_admitted_ssh_exception_kex(
+            CryptoProfile::HybridDefenseInDepth,
+            None,
+        ));
+        assert!(is_admitted_ssh_exception_kex(
+            CryptoProfile::Cnsa2_0,
+            Some("ecdh-sha2-nistp384"),
+        ));
+        assert!(!is_admitted_ssh_exception_kex(
+            CryptoProfile::Cnsa2_0,
+            Some(SSH_PQ_KEX_PREFERRED),
+        ));
+    }
+
+    #[test]
+    fn independent_verifier_placement_rejects_management_server_and_non_canonical_ids() {
+        assert!(!IndependentVerifierPlacement::None.is_outside_management_domain());
+        assert!(
+            !IndependentVerifierPlacement::InsideManagementTrustDomain
+                .is_outside_management_domain()
+        );
+        assert!(
+            !IndependentVerifierPlacement::TargetSideTenantControlled {
+                verifier_id: String::new(),
+            }
+            .is_outside_management_domain()
+        );
+        assert!(
+            !IndependentVerifierPlacement::OperatorHostedIndependent {
+                verifier_id: String::from("bad verifier id!"),
+            }
+            .is_outside_management_domain()
+        );
+        assert!(
+            IndependentVerifierPlacement::TargetSideTenantControlled {
+                verifier_id: String::from("verifier-tenant-01"),
+            }
+            .is_outside_management_domain()
+        );
+        assert!(
+            IndependentVerifierPlacement::OperatorHostedIndependent {
+                verifier_id: String::from("verifier-op-01"),
+            }
+            .is_outside_management_domain()
+        );
     }
 }

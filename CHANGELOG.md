@@ -40,13 +40,17 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `docs/decisions/0006-quality-proofs.md`.
 
 ### Added
-- `munio-crypto::registry::SignatureDomain::ExecutionException` and
-  `SignatureDomain::HostIpcAuthorization` (workspace-internal breaking update): dedicated
-  `execution-exception` (`munio/01/execution-exception`) and `host-ipc-authorization`
-  (`munio/01/host-ipc-authorization`; non-long-lived-governance, non-CNSA-hash-hedged) signing
-  domains separating time-bounded execution transport/legacy-mechanism exceptions and ephemeral
-  local privileged host-adapter execution authorizations from delivery and governance signing
-  domains, expanding `SignatureDomain::ALL` from 8 to 10 elements.
+- `munio-crypto::registry::SignatureDomain::ExecutionException`,
+  `SignatureDomain::HostIpcAuthorization`, and
+  `SignatureDomain::IndependentVerifierAuthorization` (workspace-internal breaking update):
+  dedicated `execution-exception` (`munio/01/execution-exception`; governance/evidence class),
+  `host-ipc-authorization` (`munio/01/host-ipc-authorization`; non-long-lived-governance,
+  non-CNSA-hash-hedged), and `independent-verifier-authorization`
+  (`munio/01/independent-verifier-authorization`; long-lived governance class) signing domains
+  separating time-bounded execution transport/legacy-mechanism exceptions, ephemeral local
+  privileged host-adapter execution authorizations, and out-of-band independent verifier
+  authorizations from delivery and trust-root governance domains, expanding `SignatureDomain::ALL`
+  from 8 to 11 elements.
 - Pure `#![no_std]` (`#![forbid(unsafe_code)]`) execution lease and lifecycle kernel modules in
   `munio-kernel` plus the `#![no_std]` (`alloc`, `#![forbid(unsafe_code)]`) execution bounded
   context crate (`munio-execution`):
@@ -58,11 +62,11 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     `succeeded`, `failed`, `canceled`, `expired`, `blocked`, `unknown`, `safety-unknown`) with
     private state fields, prerequisite authorization/lease/start progress tracking, and validated
     rehydration (`ExecutionMachineState::rehydrate`), guaranteeing authorization and active-lease
-    prerequisites before execution start, fresh lease issuance after expiry, pre-start vs.
-    post-start connection-loss semantics, postcondition verification before `succeeded`, and
-    non-reexecution of started, uncertain, or completed destructive steps across retries until
-    explicit durable reconciliation (`ExecutionEvent::ReconcileToNotApplied`), backed by Kani
-    proofs.
+    prerequisites before execution start, fresh lease issuance after expiry, explicit safety-gate
+    recovery (`ExecutionEvent::SafetyCleared`), pre-start vs. post-start connection-loss
+    semantics, postcondition verification before `succeeded`, and non-reexecution of started,
+    uncertain, or completed destructive or high-impact steps across retries until explicit durable
+    reconciliation (`ExecutionEvent::ReconcileToNotApplied`), backed by Kani proofs.
   - `munio-execution`: tenant-scoped `AgentRegistration` (requiring authenticated
     `SignatureDomain::HandshakeAuthentication` hello proofs bound to enrolled public key-set
     digests and freshness nonces before counter/epoch checks or quarantine), `ConnectorProfile`

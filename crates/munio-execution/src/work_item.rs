@@ -345,7 +345,10 @@ impl ScrubbingArray {
             let mut grown = Vec::with_capacity(next_cap);
             let mut old = core::mem::take(&mut self.0);
             for slot in &mut old {
-                grown.push(core::mem::replace(slot, ScrubbingNode::Null));
+                let moved = core::mem::replace(slot, ScrubbingNode::Int(0));
+                let _ = core::hint::black_box(&*slot);
+                *slot = ScrubbingNode::Null;
+                grown.push(moved);
             }
             old.clear();
             drop(old);
@@ -1037,10 +1040,29 @@ pub enum WorkItemOrigin {
 /// - callers that invoke [`VerifiedConnectorTargetBinding::to_json_value`] obtain ordinary
 ///   unscrubbed [`JsonValue`] copies and must avoid calling that helper on sensitive sealed
 ///   verification paths.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct ZeroizingSealedPlan {
     canonical_json_bytes: Vec<u8>,
 }
+
+impl PartialEq for ZeroizingSealedPlan {
+    fn eq(&self, other: &Self) -> bool {
+        if self.canonical_json_bytes.len() != other.canonical_json_bytes.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (a, b) in self
+            .canonical_json_bytes
+            .iter()
+            .zip(other.canonical_json_bytes.iter())
+        {
+            diff |= *a ^ *b;
+        }
+        core::hint::black_box(diff) == 0
+    }
+}
+
+impl Eq for ZeroizingSealedPlan {}
 
 impl ZeroizingSealedPlan {
     /// Copy a decrypted [`CompiledPlan`]'s canonical MCJ-1 UTF-8 bytes into a zeroizing buffer.
@@ -1556,6 +1578,24 @@ impl VerifiedPlanAction {
     pub const fn connector_target_binding(&self) -> Option<&VerifiedConnectorTargetBinding> {
         self.connector_target_binding.as_ref()
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        action_id: String,
+        target: String,
+        kind: ActionKind,
+        impact_class: ImpactClass,
+        step_kind: OperationStepKind,
+    ) -> Self {
+        Self {
+            action_id,
+            target,
+            kind,
+            impact_class,
+            step_kind,
+            connector_target_binding: None,
+        }
+    }
 }
 
 impl Drop for VerifiedPlanAction {
@@ -1664,6 +1704,14 @@ pub struct SignedAuthorizationBounds {
 }
 
 impl SignedAuthorizationBounds {
+    #[cfg(test)]
+    pub(crate) const fn unbounded_for_test() -> Self {
+        Self {
+            not_before_unix: None,
+            expires_at_unix: None,
+        }
+    }
+
     fn from_windows(
         plan_window: Option<&ExecutionWindow>,
         quorum: Option<&VerifiedQuorum>,

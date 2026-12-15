@@ -142,7 +142,10 @@ two pure `#![no_std]` modules in `munio-kernel`:
   separate time-bounded execution exceptions (`ExecutionException` -> `munio/01/execution-exception`,
   classified alongside governance/evidence domains so `cnsa-2.0` permits hash-hedged
   `cnsa2-mldsa87-slh256s-01` and emits the `reduced-family-diversity` warning when an exception
-  waives the default transport/mechanism floor) and ephemeral local privileged host-adapter
+  waives the default transport/mechanism floor), ephemeral local privileged host-adapter
   execution authorizations (`HostIpcAuthorization` -> `munio/01/host-ipc-authorization`,
-  non-long-lived-governance and non-CNSA-hash-hedged) from delivery and trust-root governance
-  domains.
+  non-long-lived-governance and non-CNSA-hash-hedged), and out-of-band independent verifier
+  authorizations (`IndependentVerifierAuthorization` ->
+  `munio/01/independent-verifier-authorization`, classified as long-lived governance so `cnsa-2.0`
+  permits hash-hedged `cnsa2-mldsa87-slh256s-01` and emits the `reduced-family-diversity` warning)
+  from delivery and trust-root governance domains (`SignatureDomain::ALL` expands from 8 to 11).

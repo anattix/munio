@@ -96,6 +96,25 @@ pub enum TypedHostAction {
 }
 
 impl TypedHostAction {
+    /// Returns `true` for mutating host actions that alter endpoint state and therefore admit at
+    /// most one execution per `(tenant_id, operation_id, step_id, lease_id, action, params_sha512)`
+    /// across distinct `request_id`s within a lease lifetime.
+    ///
+    /// Read-only inspection and postcondition verification actions (`InspectFacts`,
+    /// `VerifyPostcondition`) return `false` so legitimate multi-probe workflows may issue
+    /// distinct correlated requests under the same lease.
+    #[must_use]
+    pub const fn is_mutating(self) -> bool {
+        matches!(
+            self,
+            Self::ManagePackage
+                | Self::ManageService
+                | Self::ManageFile
+                | Self::ApplyPolicySetting
+                | Self::ScheduleReboot
+        )
+    }
+
     /// Canonical lowercase wire string.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -486,6 +505,25 @@ pub struct HostIpcLogicalReplayKey {
     pub request_id: String,
 }
 
+/// Request-ID-independent mutating-action replay key preventing re-signed retries of the same
+/// mutating `(action, params)` under a fresh `request_id` within the same
+/// `(tenant_id, operation_id, step_id, lease_id)`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HostIpcMutatingActionReplayKey {
+    /// Owning tenant identifier.
+    pub tenant_id: TenantId,
+    /// Logical operation identifier.
+    pub operation_id: String,
+    /// Step identifier within the plan.
+    pub step_id: String,
+    /// Bound execution lease identifier.
+    pub lease_id: String,
+    /// Mutating typed host action.
+    pub action: TypedHostAction,
+    /// SHA-512 digest of the canonical MCJ-1 encoding of `params`.
+    pub params_sha512: Sha512Digest,
+}
+
 /// Replay key uniquely identifying a single consumed privileged host IPC authorization.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HostIpcReplayKey {
@@ -507,6 +545,10 @@ pub struct HostIpcReplayKey {
     pub lease_id: String,
     /// Canonical plan SHA-512 digest.
     pub plan_digest: Sha512Digest,
+    /// Typed host action authorized by this request.
+    pub action: TypedHostAction,
+    /// SHA-512 digest of the canonical MCJ-1 encoding of `params`.
+    pub params_sha512: Sha512Digest,
     /// SHA-512 digest of the canonical signed authorization subject.
     pub subject_sha512: Sha512Digest,
 }
@@ -522,6 +564,22 @@ impl HostIpcReplayKey {
             lease_id: self.lease_id.clone(),
             request_id: self.request_id.clone(),
         }
+    }
+
+    /// Derive the request-ID-independent mutating-action replay key when `self.action` mutates
+    /// host state, or `None` for read-only actions (`InspectFacts`, `VerifyPostcondition`).
+    #[must_use]
+    pub fn mutating_action_key(&self) -> Option<HostIpcMutatingActionReplayKey> {
+        self.action
+            .is_mutating()
+            .then(|| HostIpcMutatingActionReplayKey {
+                tenant_id: self.tenant_id.clone(),
+                operation_id: self.operation_id.clone(),
+                step_id: self.step_id.clone(),
+                lease_id: self.lease_id.clone(),
+                action: self.action,
+                params_sha512: self.params_sha512,
+            })
     }
 }
 
@@ -607,16 +665,20 @@ pub trait HostIpcReplayStore {
 }
 
 /// In-memory [`HostIpcReplayStore`] backed by capacity-capped, tenant/lease-indexed [`BTreeMap`]
-/// tables for both exact and window-independent logical replay keys, with per-tenant and per-lease
-/// isolation quotas, bounded per-lease retention floors (populated exclusively for tracked leases),
-/// and snapshot / restore helpers for persistence across adapter restarts.
+/// tables for exact, window-independent logical, and request-ID-independent mutating-action replay
+/// keys, with per-tenant and per-lease isolation quotas, bounded per-lease retention floors
+/// (populated exclusively for tracked leases), and snapshot / restore helpers for persistence
+/// across adapter restarts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostIpcReplayGuard {
     consumed: BTreeMap<HostIpcReplayKey, u64>,
     consumed_logical: BTreeMap<HostIpcLogicalReplayKey, u64>,
+    consumed_mutating_actions: BTreeMap<HostIpcMutatingActionReplayKey, u64>,
     entries_by_tenant: BTreeMap<TenantId, usize>,
     entries_by_lease: BTreeMap<(TenantId, String), BTreeSet<HostIpcReplayKey>>,
     logical_by_lease: BTreeMap<(TenantId, String), BTreeSet<HostIpcLogicalReplayKey>>,
+    mutating_actions_by_lease:
+        BTreeMap<(TenantId, String), BTreeSet<HostIpcMutatingActionReplayKey>>,
     lease_retention_floors: BTreeMap<(TenantId, String), u64>,
     max_entries: usize,
     max_entries_per_tenant: usize,
@@ -668,9 +730,11 @@ impl HostIpcReplayGuard {
         Self {
             consumed: BTreeMap::new(),
             consumed_logical: BTreeMap::new(),
+            consumed_mutating_actions: BTreeMap::new(),
             entries_by_tenant: BTreeMap::new(),
             entries_by_lease: BTreeMap::new(),
             logical_by_lease: BTreeMap::new(),
+            mutating_actions_by_lease: BTreeMap::new(),
             lease_retention_floors: BTreeMap::new(),
             max_entries,
             max_entries_per_tenant,
@@ -744,14 +808,20 @@ impl HostIpcReplayGuard {
     ) -> Self {
         let mut consumed = BTreeMap::new();
         let mut consumed_logical = BTreeMap::new();
+        let mut consumed_mutating_actions = BTreeMap::new();
         let mut entries_by_tenant: BTreeMap<TenantId, usize> = BTreeMap::new();
         let mut entries_by_lease: BTreeMap<(TenantId, String), BTreeSet<HostIpcReplayKey>> =
             BTreeMap::new();
         let mut logical_by_lease: BTreeMap<(TenantId, String), BTreeSet<HostIpcLogicalReplayKey>> =
             BTreeMap::new();
+        let mut mutating_actions_by_lease: BTreeMap<
+            (TenantId, String),
+            BTreeSet<HostIpcMutatingActionReplayKey>,
+        > = BTreeMap::new();
         let mut lease_retention_floors = BTreeMap::new();
         for (key, retain_until) in entries {
             let logical = key.logical_key();
+            let mutating = key.mutating_action_key();
             let lease_key = (key.tenant_id.clone(), key.lease_id.clone());
             lease_retention_floors
                 .entry(lease_key.clone())
@@ -767,9 +837,21 @@ impl HostIpcReplayGuard {
                 *entries_by_tenant.entry(key.tenant_id.clone()).or_insert(0) += 1;
             }
             logical_by_lease
-                .entry(lease_key)
+                .entry(lease_key.clone())
                 .or_default()
                 .insert(logical.clone());
+            if let Some(mutating_key) = mutating {
+                mutating_actions_by_lease
+                    .entry(lease_key)
+                    .or_default()
+                    .insert(mutating_key.clone());
+                consumed_mutating_actions
+                    .entry(mutating_key)
+                    .and_modify(|existing: &mut u64| {
+                        *existing = (*existing).max(retain_until);
+                    })
+                    .or_insert(retain_until);
+            }
             consumed
                 .entry(key)
                 .and_modify(|existing: &mut u64| {
@@ -795,9 +877,11 @@ impl HostIpcReplayGuard {
             max_entries_per_lease: max_entries_per_lease.max(max_restored_lease),
             consumed,
             consumed_logical,
+            consumed_mutating_actions,
             entries_by_tenant,
             entries_by_lease,
             logical_by_lease,
+            mutating_actions_by_lease,
             lease_retention_floors,
         }
     }
@@ -827,7 +911,12 @@ impl HostIpcReplayStore for HostIpcReplayGuard {
         key: &HostIpcReplayKey,
     ) -> Result<bool, ExecutionError> {
         let logical = key.logical_key();
-        Ok(self.consumed.contains_key(key) || self.consumed_logical.contains_key(&logical))
+        let mutating_consumed = key
+            .mutating_action_key()
+            .is_some_and(|mk| self.consumed_mutating_actions.contains_key(&mk));
+        Ok(self.consumed.contains_key(key)
+            || self.consumed_logical.contains_key(&logical)
+            || mutating_consumed)
     }
 
     fn consume_host_ipc_authorization(
@@ -836,7 +925,13 @@ impl HostIpcReplayStore for HostIpcReplayGuard {
         retain_until_unix: u64,
     ) -> Result<(), ExecutionError> {
         let logical = key.logical_key();
-        if self.consumed.contains_key(key) || self.consumed_logical.contains_key(&logical) {
+        let mutating = key.mutating_action_key();
+        if self.consumed.contains_key(key)
+            || self.consumed_logical.contains_key(&logical)
+            || mutating
+                .as_ref()
+                .is_some_and(|mk| self.consumed_mutating_actions.contains_key(mk))
+        {
             return Err(ExecutionError::Conflict(
                 "host IPC authorization has already been consumed",
             ));
@@ -883,9 +978,17 @@ impl HostIpcReplayStore for HostIpcReplayGuard {
             .or_default()
             .insert(key.clone());
         self.logical_by_lease
-            .entry(lease_key)
+            .entry(lease_key.clone())
             .or_default()
             .insert(logical.clone());
+        if let Some(mutating_key) = mutating {
+            self.mutating_actions_by_lease
+                .entry(lease_key)
+                .or_default()
+                .insert(mutating_key.clone());
+            self.consumed_mutating_actions
+                .insert(mutating_key, effective_retain);
+        }
         self.consumed.insert(key.clone(), effective_retain);
         self.consumed_logical.insert(logical, effective_retain);
         Ok(())
@@ -924,6 +1027,13 @@ impl HostIpcReplayStore for HostIpcReplayGuard {
                 }
             }
         }
+        if let Some(mutating_keys) = self.mutating_actions_by_lease.get(&lease_key) {
+            for mutating_key in mutating_keys {
+                if let Some(retain_until) = self.consumed_mutating_actions.get_mut(mutating_key) {
+                    *retain_until = (*retain_until).max(retain_until_unix);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -940,6 +1050,9 @@ impl HostIpcReplayStore for HostIpcReplayGuard {
             referenced_leases.insert(lease_key.clone());
         }
         for lease_key in self.logical_by_lease.keys() {
+            referenced_leases.insert(lease_key.clone());
+        }
+        for lease_key in self.mutating_actions_by_lease.keys() {
             referenced_leases.insert(lease_key.clone());
         }
         for lease_key in self.lease_retention_floors.keys() {
@@ -1003,8 +1116,25 @@ impl HostIpcReplayStore for HostIpcReplayGuard {
                         .insert(lease_key.clone(), logical_keys);
                 }
             }
+            if let Some(mut mutating_keys) = self.mutating_actions_by_lease.remove(&lease_key) {
+                mutating_keys.retain(|mutating_key| {
+                    let keep = self
+                        .consumed_mutating_actions
+                        .get(mutating_key)
+                        .is_some_and(|retain_until| *retain_until > now_unix);
+                    if !keep {
+                        let _ = self.consumed_mutating_actions.remove(mutating_key);
+                    }
+                    keep
+                });
+                if !mutating_keys.is_empty() {
+                    self.mutating_actions_by_lease
+                        .insert(lease_key.clone(), mutating_keys);
+                }
+            }
             if !self.entries_by_lease.contains_key(&lease_key)
                 && !self.logical_by_lease.contains_key(&lease_key)
+                && !self.mutating_actions_by_lease.contains_key(&lease_key)
                 && let Some(&floor) = self.lease_retention_floors.get(&lease_key)
                 && floor <= now_unix
             {
@@ -2637,6 +2767,15 @@ pub fn authorize_and_decode_request(
         auth_ctx.trusted_max_lease_duration_secs,
     )?;
 
+    let params_canonical = JsonValue::Object(req.params.clone())
+        .to_canonical_string()
+        .map_err(|_| ExecutionError::Validation("failed to canonicalize host IPC action params"))?;
+    let params_sha512 = try_sha512(params_canonical.as_bytes()).map_err(|_| {
+        ExecutionError::CryptoProfileUnavailable {
+            limit_id: None,
+            reason: "failed to hash canonical host IPC action params (sha512)",
+        }
+    })?;
     let replay_key = HostIpcReplayKey {
         tenant_id: req.tenant_id.clone(),
         request_id: req.request_id.clone(),
@@ -2647,6 +2786,8 @@ pub fn authorize_and_decode_request(
         executor_id: req.executor_id.clone(),
         lease_id: req.lease_id.clone(),
         plan_digest: req.plan_digest,
+        action: req.action,
+        params_sha512,
         subject_sha512: req.authorization.envelope.subject_sha512,
     };
     // Read-only replay precheck BEFORE expensive co-signature verification; atomic single-use
@@ -2850,6 +2991,8 @@ mod tests {
                 executor_id: String::from("exec-1"),
                 lease_id: String::from("lease-retire"),
                 plan_digest: d1,
+                action: TypedHostAction::ApplyPolicySetting,
+                params_sha512: d1,
                 subject_sha512: d1,
             },
             100,
@@ -2865,6 +3008,8 @@ mod tests {
                 executor_id: String::from("exec-1"),
                 lease_id: String::from("lease-keep"),
                 plan_digest: d2,
+                action: TypedHostAction::ApplyPolicySetting,
+                params_sha512: d2,
                 subject_sha512: d2,
             },
             100,
@@ -2878,6 +3023,56 @@ mod tests {
         assert_eq!(evicted, 1);
         assert_eq!(guard.tracked_tenant_count(), 1);
         assert_eq!(guard.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn prune_expired_retains_unexpired_retired_mutating_actions_and_evicts_at_boundary()
+    -> Result<(), ExecutionError> {
+        let mut guard = HostIpcReplayGuard::with_quotas(10, 5, 2);
+        let tenant = TenantId::parse("44444444-4444-4444-8444-444444444444")
+            .map_err(|_| ExecutionError::Validation("invalid test tenant"))?;
+        let d1 =
+            try_sha512(b"ipc-mut-1").map_err(|_| ExecutionError::Validation("digest failed"))?;
+        let lease_key = (tenant.clone(), String::from("lease-retire-mut"));
+
+        guard.consume_host_ipc_authorization(
+            &HostIpcReplayKey {
+                tenant_id: tenant.clone(),
+                request_id: String::from("req-mut-1"),
+                operation_id: String::from("op-mut-1"),
+                step_id: String::from("s-1"),
+                target_id: String::from("host-1"),
+                adapter_host_id: String::from("adapter-1"),
+                executor_id: String::from("exec-1"),
+                lease_id: String::from("lease-retire-mut"),
+                plan_digest: d1,
+                action: TypedHostAction::ApplyPolicySetting,
+                params_sha512: d1,
+                subject_sha512: d1,
+            },
+            500,
+        )?;
+        assert_eq!(guard.consumed_mutating_actions.len(), 1);
+        assert!(guard.mutating_actions_by_lease.contains_key(&lease_key));
+
+        let lookup = RetireOnlyLookup {
+            retired_lease_id: String::from("lease-retire-mut"),
+        };
+
+        // Before retention deadline (500 > 200): mutating action tombstone and lease index stay live.
+        let evicted_early = guard.prune_expired(200, &lookup, 0)?;
+        assert_eq!(evicted_early, 0);
+        assert_eq!(guard.consumed_mutating_actions.len(), 1);
+        assert!(guard.mutating_actions_by_lease.contains_key(&lease_key));
+        assert!(guard.lease_retention_floors.contains_key(&lease_key));
+
+        // At exact retention deadline (500 > 500 is false): mutating action evicted and lease floor cleaned.
+        let evicted_boundary = guard.prune_expired(500, &lookup, 0)?;
+        assert_eq!(evicted_boundary, 1);
+        assert!(guard.consumed_mutating_actions.is_empty());
+        assert!(!guard.mutating_actions_by_lease.contains_key(&lease_key));
+        assert!(!guard.lease_retention_floors.contains_key(&lease_key));
         Ok(())
     }
 }

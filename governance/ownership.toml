@@ -50,3 +50,4 @@ allowed_dependencies = [
   "munio-crypto",
   "munio-support-profiles",
 ]
+allowed_registry_dependencies = []

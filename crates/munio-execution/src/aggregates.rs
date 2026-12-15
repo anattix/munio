@@ -4179,19 +4179,14 @@ impl ExecutionLeaseStore for InMemoryExecutionLeaseStore {
                         "initial execution lease must have revision 1",
                     ));
                 }
-                let Some(duration) = lease
-                    .window()
-                    .expires_at_unix
-                    .checked_sub(lease.window().issued_at_unix)
-                else {
-                    return Err(ExecutionError::Lease(LeaseError::InvalidLeaseWindow));
-                };
-                if duration == 0
-                    || duration > trusted_ceiling
-                    || duration > lease.window().max_duration_secs
-                {
-                    return Err(ExecutionError::Lease(LeaseError::InvalidLeaseWindow));
-                }
+                lease.validate_at_with_max_duration(
+                    now_unix,
+                    clock_uncertainty_secs,
+                    false,
+                    0,
+                    None,
+                    trusted_ceiling,
+                )?;
                 self.records.insert(key, lease);
                 Ok(())
             }

@@ -356,6 +356,7 @@ harnesses = [
     "munio_kernel::device_safety::kani_proofs::kani_intrusive_non_overridable_exclusions_and_unknown_never_allow",
     "munio_kernel::device_safety::kani_proofs::kani_intrusive_veto_always_blocks_regardless_of_override",
     "munio_kernel::device_safety::kani_proofs::kani_passive_broad_scope_excludes_passive_only_classes",
+    "munio_kernel::exec_state::kani_proofs::kani_exec_state_blocked_safety_unknown_requires_safety_cleared",
     "munio_kernel::exec_state::kani_proofs::kani_exec_state_prereq_and_lease_enforced",
     "munio_kernel::exec_state::kani_proofs::kani_exec_state_retry_no_reexecute",
     "munio_kernel::exec_state::kani_proofs::kani_exec_state_success_needs_postcondition",

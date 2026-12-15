@@ -46,6 +46,7 @@ pub(super) struct MetadataDependency<'a> {
     pub(super) name: &'a str,
     rename: Option<&'a str>,
     pub(super) kind: Option<&'a str>,
+    pub(super) source: Option<&'a str>,
     features: Vec<&'a str>,
     uses_default_features: bool,
     optional: bool,
@@ -61,7 +62,7 @@ pub(super) struct MetadataTarget<'a> {
 pub(super) struct MetadataPackage<'a> {
     pub(super) id: &'a str,
     pub(super) name: &'a str,
-    source: Option<&'a str>,
+    pub(super) source: Option<&'a str>,
     pub(super) manifest_path: Option<&'a str>,
     edition: Option<&'a str>,
     features: BTreeMap<&'a str, Vec<&'a str>>,
@@ -69,8 +70,14 @@ pub(super) struct MetadataPackage<'a> {
     pub(super) targets: Option<Vec<MetadataTarget<'a>>>,
 }
 
-struct MetadataResolveNode<'a> {
-    dependencies: Vec<&'a str>,
+pub(super) struct MetadataResolveDep<'a> {
+    pub(super) pkg: &'a str,
+    pub(super) has_non_dev_kind: bool,
+}
+
+pub(super) struct MetadataResolveNode<'a> {
+    pub(super) dependencies: Vec<&'a str>,
+    pub(super) deps: Option<Vec<MetadataResolveDep<'a>>>,
     features: Vec<&'a str>,
 }
 
@@ -79,7 +86,7 @@ pub(super) struct CargoMetadataGraph<'a> {
     pub(super) target_directory: Option<std::path::PathBuf>,
     workspace_members: BTreeSet<&'a str>,
     pub(super) packages: Vec<MetadataPackage<'a>>,
-    resolve_nodes: BTreeMap<&'a str, MetadataResolveNode<'a>>,
+    pub(super) resolve_nodes: BTreeMap<&'a str, MetadataResolveNode<'a>>,
 }
 
 fn parse_json_string_array(val: &crate::evidence::JsonValue) -> Result<Vec<&str>, String> {
@@ -194,6 +201,11 @@ pub(super) fn parse_cargo_metadata_graph(
                 Some(JsonValue::String(k)) if !k.is_empty() => Some(k.as_str()),
                 _ => return Err("invalid-cargo-metadata-json".to_owned()),
             };
+            let dep_source = match dep_obj.get("source") {
+                None | Some(JsonValue::Null) => None,
+                Some(JsonValue::String(s)) if !s.is_empty() => Some(s.as_str()),
+                _ => return Err("invalid-cargo-metadata-json".to_owned()),
+            };
             let Some(raw_dep_features) = dep_obj.get("features") else {
                 return Err("invalid-cargo-metadata-json".to_owned());
             };
@@ -216,6 +228,7 @@ pub(super) fn parse_cargo_metadata_graph(
                 name: dep_name.as_str(),
                 rename,
                 kind,
+                source: dep_source,
                 features: parse_json_string_array(raw_dep_features)?,
                 uses_default_features,
                 optional,
@@ -299,6 +312,54 @@ pub(super) fn parse_cargo_metadata_graph(
         if !node_deps.iter().all(|dep_id| package_ids.contains(dep_id)) {
             return Err("invalid-cargo-metadata-json".to_owned());
         }
+        let parsed_node_deps = match node_obj.get("deps") {
+            None => None,
+            Some(JsonValue::Array(raw_deps)) => {
+                let mut out = Vec::with_capacity(raw_deps.len());
+                for raw_dep in raw_deps {
+                    let JsonValue::Object(dep_obj) = raw_dep else {
+                        return Err("invalid-cargo-metadata-json".to_owned());
+                    };
+                    let Some(JsonValue::String(dep_pkg)) = dep_obj.get("pkg") else {
+                        return Err("invalid-cargo-metadata-json".to_owned());
+                    };
+                    if !package_ids.contains(dep_pkg.as_str()) {
+                        return Err("invalid-cargo-metadata-json".to_owned());
+                    }
+                    let has_non_dev_kind = match dep_obj.get("dep_kinds") {
+                        None => true,
+                        Some(JsonValue::Array(kinds)) if kinds.is_empty() => true,
+                        Some(JsonValue::Array(kinds)) => {
+                            let mut non_dev = false;
+                            for kind_entry in kinds {
+                                let JsonValue::Object(kind_obj) = kind_entry else {
+                                    return Err("invalid-cargo-metadata-json".to_owned());
+                                };
+                                match kind_obj.get("kind") {
+                                    None | Some(JsonValue::Null) => {
+                                        non_dev = true;
+                                    }
+                                    Some(JsonValue::String(k)) if !k.is_empty() => {
+                                        if k != "dev" {
+                                            non_dev = true;
+                                        }
+                                    }
+                                    _ => return Err("invalid-cargo-metadata-json".to_owned()),
+                                }
+                            }
+                            non_dev
+                        }
+                        Some(_) => return Err("invalid-cargo-metadata-json".to_owned()),
+                    };
+                    out.push(MetadataResolveDep {
+                        pkg: dep_pkg.as_str(),
+                        has_non_dev_kind,
+                    });
+                }
+                Some(out)
+            }
+            Some(_) => return Err("invalid-cargo-metadata-json".to_owned()),
+        };
         let Some(raw_node_features) = node_obj.get("features") else {
             return Err("invalid-cargo-metadata-json".to_owned());
         };
@@ -308,6 +369,7 @@ pub(super) fn parse_cargo_metadata_graph(
                 node_id.as_str(),
                 MetadataResolveNode {
                     dependencies: node_deps,
+                    deps: parsed_node_deps,
                     features: node_features,
                 },
             )
@@ -6563,6 +6625,110 @@ impl Sealed {\n\
         let empty_kind_parsed = crate::evidence::parse_json_strict(empty_kind_meta)?;
         assert_eq!(
             parse_cargo_metadata_graph(&empty_kind_parsed)
+                .err()
+                .as_deref(),
+            Some("invalid-cargo-metadata-json")
+        );
+
+        let empty_dep_source_meta = r#"{
+            "workspace_root": "/tmp/ws",
+            "workspace_members": ["pkg-a 0.1.0 (path+file:///tmp/a)"],
+            "packages": [{
+                "id": "pkg-a 0.1.0 (path+file:///tmp/a)",
+                "name": "pkg-a",
+                "manifest_path": "/tmp/a/Cargo.toml",
+                "dependencies": [{
+                    "name": "dep-b",
+                    "source": "",
+                    "features": []
+                }],
+                "features": {}
+            }],
+            "resolve": {"nodes": []}
+        }"#;
+        let empty_dep_source_parsed = crate::evidence::parse_json_strict(empty_dep_source_meta)?;
+        assert_eq!(
+            parse_cargo_metadata_graph(&empty_dep_source_parsed)
+                .err()
+                .as_deref(),
+            Some("invalid-cargo-metadata-json")
+        );
+
+        let empty_dep_kinds_array_meta = r#"{
+            "workspace_root": "/tmp/ws",
+            "workspace_members": ["pkg-a 0.1.0 (path+file:///tmp/a)"],
+            "packages": [{
+                "id": "pkg-a 0.1.0 (path+file:///tmp/a)",
+                "name": "pkg-a",
+                "manifest_path": "/tmp/a/Cargo.toml",
+                "dependencies": [],
+                "features": {}
+            }, {
+                "id": "dep-b 0.1.0 (path+file:///tmp/b)",
+                "name": "dep-b",
+                "manifest_path": "/tmp/b/Cargo.toml",
+                "dependencies": [],
+                "features": {}
+            }],
+            "resolve": {
+                "nodes": [{
+                    "id": "pkg-a 0.1.0 (path+file:///tmp/a)",
+                    "dependencies": ["dep-b 0.1.0 (path+file:///tmp/b)"],
+                    "deps": [{
+                        "pkg": "dep-b 0.1.0 (path+file:///tmp/b)",
+                        "dep_kinds": []
+                    }],
+                    "features": []
+                }]
+            }
+        }"#;
+        let empty_dep_kinds_parsed =
+            crate::evidence::parse_json_strict(empty_dep_kinds_array_meta)?;
+        let parsed_graph = parse_cargo_metadata_graph(&empty_dep_kinds_parsed)?;
+        let Some(node) = parsed_graph
+            .resolve_nodes
+            .get("pkg-a 0.1.0 (path+file:///tmp/a)")
+        else {
+            return Err("missing expected resolve node".to_owned());
+        };
+        let Some(deps) = node.deps.as_ref() else {
+            return Err("missing expected resolve deps".to_owned());
+        };
+        assert_eq!(deps.len(), 1);
+        assert!(deps[0].has_non_dev_kind);
+
+        let empty_dep_kind_string_meta = r#"{
+            "workspace_root": "/tmp/ws",
+            "workspace_members": ["pkg-a 0.1.0 (path+file:///tmp/a)"],
+            "packages": [{
+                "id": "pkg-a 0.1.0 (path+file:///tmp/a)",
+                "name": "pkg-a",
+                "manifest_path": "/tmp/a/Cargo.toml",
+                "dependencies": [],
+                "features": {}
+            }, {
+                "id": "dep-b 0.1.0 (path+file:///tmp/b)",
+                "name": "dep-b",
+                "manifest_path": "/tmp/b/Cargo.toml",
+                "dependencies": [],
+                "features": {}
+            }],
+            "resolve": {
+                "nodes": [{
+                    "id": "pkg-a 0.1.0 (path+file:///tmp/a)",
+                    "dependencies": ["dep-b 0.1.0 (path+file:///tmp/b)"],
+                    "deps": [{
+                        "pkg": "dep-b 0.1.0 (path+file:///tmp/b)",
+                        "dep_kinds": [{"kind": ""}]
+                    }],
+                    "features": []
+                }]
+            }
+        }"#;
+        let empty_dep_kind_string_parsed =
+            crate::evidence::parse_json_strict(empty_dep_kind_string_meta)?;
+        assert_eq!(
+            parse_cargo_metadata_graph(&empty_dep_kind_string_parsed)
                 .err()
                 .as_deref(),
             Some("invalid-cargo-metadata-json")

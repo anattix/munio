@@ -68,12 +68,13 @@ use munio_execution::connector::{
     MAX_INDEPENDENT_VERIFIER_LIFETIME_SECS, NegotiatedTransportProperties,
     OperationAuthorizationKey, OperationAuthorizationRecord, OperationAuthorizationStatus,
     PostconditionResult, RebootBootObservation, RebootCheckpointUpdate,
-    ReconciliationDecisionRecord, RuntimeProgressWatermark, RuntimeTransitionCommit,
-    SSH_PQ_KEX_LATTICE_ONLY, SSH_PQ_KEX_PREFERRED, StepPermitReplayKey, StepPermitReservation,
-    TlsVersion, TransportAppraisalContext, TransportAppraisalInput, VerifiedIndependentVerifier,
-    VerifiedTransportAppraisal, appraise_transport_floor, encode_independent_verifier_subject,
-    enforce_independent_verifier, execute_agentless_step, is_admitted_ssh_exception_kex,
-    is_admitted_tls_exception_floor, is_admitted_tls_hybrid_pq, resume_agentless_reboot,
+    ReconciliationDecisionRecord, RegisteredIndependentVerifier, RuntimeProgressWatermark,
+    RuntimeTransitionCommit, SSH_PQ_KEX_LATTICE_ONLY, SSH_PQ_KEX_PREFERRED, StepPermitReplayKey,
+    StepPermitReservation, TlsVersion, TransportAppraisalContext, TransportAppraisalInput,
+    VerifiedIndependentVerifier, VerifiedTransportAppraisal, appraise_transport_floor,
+    encode_independent_verifier_subject, enforce_independent_verifier, execute_agentless_step,
+    is_admitted_ssh_exception_kex, is_admitted_tls_exception_floor, is_admitted_tls_hybrid_pq,
+    resume_agentless_reboot,
 };
 use munio_execution::error::{
     ExecutionError, LIMIT_AUTH_AGENTLESS, LIMIT_SSH_PQ, LIMIT_WINRM_LEGACY_MECH, LIMIT_WINRM_PQ,
@@ -164,6 +165,14 @@ impl HostIpcInboundFramePort for SliceInboundPort<'_> {
         self.pos += take;
         Ok(take)
     }
+}
+
+fn sample_disjoint_executor_keys(suite: SignatureSuite) -> Vec<TrustedComponentKey> {
+    vec![TrustedComponentKey {
+        algorithm: String::from(suite.as_str()),
+        key_id: String::from("disjoint-executor-key-0"),
+        public_key: vec![0xE5; 32],
+    }]
 }
 
 fn register_non_destructive_op_auth(
@@ -838,6 +847,10 @@ fn drive_step_via_connector(
         iv_subj,
         &iv_signing,
     )?;
+    let iv_registered = [RegisteredIndependentVerifier {
+        placement: &iv_placement,
+        trusted_keys: &iv_trusted,
+    }];
     let iv_ctx = IndependentVerifierAuthContext {
         crypto_profile,
         expected_suite: suite,
@@ -846,7 +859,7 @@ fn drive_step_via_connector(
         profile_exception: None,
         expected_trust_root: None,
         observed_assurance_label: None,
-        trusted_keys: &iv_trusted,
+        registered_verifiers: &iv_registered,
         disallowed_management_keys: &iv_mgmt_disjoint,
         disallowed_approver_keys: &iv_approver_disjoint,
         signature_verifier: &TestVerifier,
@@ -858,7 +871,7 @@ fn drive_step_via_connector(
         Some(lease_id.clone()),
         plan_digest,
         target_id.clone(),
-        iv_placement,
+        iv_placement.clone(),
         iv_issued,
         iv_expires,
         &iv_env,
@@ -898,6 +911,7 @@ fn drive_step_via_connector(
             external_horizon_unix: None,
             min_campaign_epoch: epoch_state.campaign_epoch,
             min_recovery_generation: epoch_state.recovery_generation,
+            min_epochs: zero_epoch_floors(),
             max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
             safety_verdict: SafetyGateVerdict::Allow,
         },
@@ -1094,6 +1108,10 @@ fn make_verified_independent_verifier(
         subject,
         &signing,
     )?;
+    let registered = [RegisteredIndependentVerifier {
+        placement: &placement,
+        trusted_keys: &trusted,
+    }];
     let ctx = IndependentVerifierAuthContext {
         crypto_profile: CryptoProfile::HybridDefenseInDepth,
         expected_suite: suite,
@@ -1102,7 +1120,7 @@ fn make_verified_independent_verifier(
         profile_exception: None,
         expected_trust_root: None,
         observed_assurance_label: None,
-        trusted_keys: &trusted,
+        registered_verifiers: &registered,
         disallowed_management_keys: &mgmt_keys,
         disallowed_approver_keys: &approver_keys,
         signature_verifier: &TestVerifier,
@@ -1114,7 +1132,7 @@ fn make_verified_independent_verifier(
         lease_id.map(String::from),
         plan_digest,
         String::from(target_id),
-        placement,
+        placement.clone(),
         issued_at_unix,
         expires_at_unix,
         &env,
@@ -4575,6 +4593,8 @@ fn host_ipc_codec_acl_framing_and_client_correlation() -> TestResult {
             executor_id: String::from(DEFAULT_IPC_EXECUTOR_ID),
             lease_id: String::from(DEFAULT_IPC_LEASE_ID),
             plan_digest: plan_d,
+            action: TypedHostAction::ManagePackage,
+            params_sha512: digest_of(b"fresh-tamper-params")?,
             subject_sha512: digest_of(b"fresh-tamper-check")?,
         })?
     );
@@ -4589,7 +4609,7 @@ fn host_ipc_codec_acl_framing_and_client_correlation() -> TestResult {
         "op-01",
         "s-01",
         plan_d,
-        TypedHostAction::ManagePackage,
+        TypedHostAction::VerifyPostcondition,
         req.params.clone(),
         1_700_000_000,
         1_700_000_900,
@@ -4681,6 +4701,8 @@ fn host_ipc_codec_acl_framing_and_client_correlation() -> TestResult {
                     executor_id: String::from(DEFAULT_IPC_EXECUTOR_ID),
                     lease_id: String::from(DEFAULT_IPC_LEASE_ID),
                     plan_digest: plan_d,
+                    action: TypedHostAction::VerifyPostcondition,
+                    params_sha512: req_fresh.authorization.envelope.subject_sha512,
                     subject_sha512: req_fresh.authorization.envelope.subject_sha512,
                 },
                 1_700_000_900,
@@ -6645,6 +6667,7 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
         external_horizon_unix: None,
         min_campaign_epoch: 1,
         min_recovery_generation: 0,
+        min_epochs: zero_epoch_floors(),
         max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
         safety_verdict: SafetyGateVerdict::Allow,
     };
@@ -9928,7 +9951,8 @@ fn runtime_prereq_retry_reboot_guards_and_rehydrate_checks() -> TestResult {
     let plan_d = digest_of(b"rt-prereq-plan")?;
     let boot_d = digest_of(b"boot-pre")?;
 
-    // 1. SafetyBlocked / SafetyUnknown -> Retry returns to Evaluated (never Authorized!).
+    // 1. SafetyBlocked / SafetyUnknown -> Retry fails closed; explicit SafetyCleared is required
+    //    to return to Evaluated (never Authorized!).
     let mut rt_sb = ExecutionRuntime::new_non_destructive(
         t.clone(),
         String::from("op:rt-sb"),
@@ -9939,7 +9963,16 @@ fn runtime_prereq_retry_reboot_guards_and_rehydrate_checks() -> TestResult {
     let _ = rt_sb.apply(ExecutionEvent::Evaluate, 10)?;
     let _ = rt_sb.apply(ExecutionEvent::SafetyBlocked, 11)?;
     assert_eq!(rt_sb.state(), ExecutionState::Blocked);
-    let _ = rt_sb.apply(ExecutionEvent::Retry, 12)?;
+    assert!(matches!(
+        rt_sb.apply(ExecutionEvent::Retry, 12),
+        Err(ExecutionError::ExecState(
+            ExecStateError::InvalidTransition {
+                from: ExecutionState::Blocked,
+                event: ExecutionEvent::Retry,
+            }
+        ))
+    ));
+    let _ = rt_sb.apply(ExecutionEvent::SafetyCleared, 12)?;
     assert_eq!(rt_sb.state(), ExecutionState::Evaluated);
     assert_eq!(rt_sb.machine().prerequisite(), PrerequisiteStage::Evaluated);
     // Cannot jump directly to IssueLease without approval!
@@ -10453,6 +10486,7 @@ fn agentless_post_acquire_toctou_and_auth_bounds_enforcement() -> TestResult {
         external_horizon_unix: None,
         min_campaign_epoch: 1,
         min_recovery_generation: 0,
+        min_epochs: zero_epoch_floors(),
         max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
         safety_verdict: SafetyGateVerdict::Allow,
     };
@@ -11993,6 +12027,7 @@ fn reconciliation_witness_and_single_finalization_latch() -> TestResult {
     let subject_str = core::str::from_utf8(&subject)?;
     assert!(subject_str.contains(RECONCILIATION_WITNESS_SUBJECT_TYPE));
 
+    let disjoint_exec = sample_disjoint_executor_keys(suite);
     let ctx = ReconciliationWitnessContext {
         crypto_profile: CryptoProfile::HybridDefenseInDepth,
         expected_suite: suite,
@@ -12002,7 +12037,7 @@ fn reconciliation_witness_and_single_finalization_latch() -> TestResult {
         expected_trust_root: None,
         observed_assurance_label: None,
         trusted_keys: &ev_trusted,
-        disallowed_executor_keys: &[],
+        disallowed_executor_keys: &disjoint_exec,
         signature_verifier: &TestVerifier,
     };
 
@@ -12666,6 +12701,8 @@ fn credential_and_host_ipc_bounds_pruning_and_destination_binding() -> TestResul
         executor_id: String::from(DEFAULT_IPC_EXECUTOR_ID),
         lease_id: String::from(DEFAULT_IPC_LEASE_ID),
         plan_digest: plan_d,
+        action: TypedHostAction::VerifyPostcondition,
+        params_sha512: plan_d,
         subject_sha512: plan_d,
     };
     let rk1 = make_rk("req-p1");
@@ -13868,6 +13905,7 @@ fn post_acquire_negotiated_properties_and_agent_challenge_replay() -> TestResult
         external_horizon_unix: None,
         min_campaign_epoch: 5,
         min_recovery_generation: 2,
+        min_epochs: zero_epoch_floors(),
         max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
         safety_verdict: SafetyGateVerdict::Allow,
     };
@@ -14380,6 +14418,7 @@ fn post_acquire_negotiated_properties_and_agent_challenge_replay() -> TestResult
             "rec-bump",
             DispatchHorizonSnapshot {
                 min_recovery_generation: 3,
+                min_epochs: zero_epoch_floors(),
                 ..snap_ok.clone()
             },
             false,
@@ -14862,6 +14901,7 @@ fn destructive_effect_guard_blocks_fresh_lease_until_reconciled_and_blocks_irrev
             )?)
         };
 
+    let disjoint_exec = sample_disjoint_executor_keys(suite);
     let witness_ctx = ReconciliationWitnessContext {
         crypto_profile: CryptoProfile::HybridDefenseInDepth,
         expected_suite: suite,
@@ -14871,7 +14911,7 @@ fn destructive_effect_guard_blocks_fresh_lease_until_reconciled_and_blocks_irrev
         expected_trust_root: None,
         observed_assurance_label: None,
         trusted_keys: &ev_trusted,
-        disallowed_executor_keys: &[],
+        disallowed_executor_keys: &disjoint_exec,
         signature_verifier: &TestVerifier,
     };
     let sign_witness = |op_id: &str,
@@ -15101,6 +15141,7 @@ fn destructive_effect_guard_blocks_fresh_lease_until_reconciled_and_blocks_irrev
         external_horizon_unix: None,
         min_campaign_epoch: 1,
         min_recovery_generation: 1,
+        min_epochs: zero_epoch_floors(),
         max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
         safety_verdict: SafetyGateVerdict::Allow,
     };
@@ -15422,6 +15463,7 @@ fn rehydrate_authenticates_snapshot_classification_reconciliation_evidence_and_d
     )?;
     let pre_reconcile_ledger = ledger.clone();
 
+    let disjoint_exec = sample_disjoint_executor_keys(suite);
     let w_ctx = ReconciliationWitnessContext {
         crypto_profile: CryptoProfile::HybridDefenseInDepth,
         expected_suite: suite,
@@ -15431,7 +15473,7 @@ fn rehydrate_authenticates_snapshot_classification_reconciliation_evidence_and_d
         expected_trust_root: None,
         observed_assurance_label: None,
         trusted_keys: &ev_trusted,
-        disallowed_executor_keys: &[],
+        disallowed_executor_keys: &disjoint_exec,
         signature_verifier: &TestVerifier,
     };
     let subj = encode_reconciliation_witness_subject(
@@ -15946,6 +15988,7 @@ fn ledger_and_runtime_durable_guard_exhaustive_edge_cases() -> Result<(), Box<dy
     ));
 
     // 3. Reconciliation witness helper + record_reconciliation_decision negative/non-destructive paths.
+    let disjoint_exec = sample_disjoint_executor_keys(suite);
     let witness_ctx = ReconciliationWitnessContext {
         crypto_profile: CryptoProfile::HybridDefenseInDepth,
         expected_suite: suite,
@@ -15955,7 +15998,7 @@ fn ledger_and_runtime_durable_guard_exhaustive_edge_cases() -> Result<(), Box<dy
         expected_trust_root: None,
         observed_assurance_label: None,
         trusted_keys: &ev_trusted,
-        disallowed_executor_keys: &[],
+        disallowed_executor_keys: &disjoint_exec,
         signature_verifier: &TestVerifier,
     };
     let sign_witness = |op_id: &str,
@@ -18876,6 +18919,7 @@ fn agentless_runtime_permit_field_mismatches_and_prestart_abort_recovery() -> Te
         external_horizon_unix: None,
         min_campaign_epoch: 1,
         min_recovery_generation: 1,
+        min_epochs: zero_epoch_floors(),
         max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
         safety_verdict: SafetyGateVerdict::Allow,
     });
@@ -20303,6 +20347,8 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
         executor_id: String::from("exec-ipc-01"),
         lease_id: String::from("lease-ipc-1"),
         plan_digest: exc_pd,
+        action: TypedHostAction::ApplyPolicySetting,
+        params_sha512: subj,
         subject_sha512: subj,
     };
     ipc_guard.consume_host_ipc_authorization(&make_ipc_key("req-a", ipc_subj_a), 1_000)?;
@@ -20333,6 +20379,7 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
             tenant, op_id, step_id, target_id, lease_id, pd, attempt, ev_d,
         )?;
         let env = TestVerifier::sign_envelope(SignatureDomain::Evidence, suite, subj, &w_signing)?;
+        let disjoint_exec = sample_disjoint_executor_keys(suite);
         let w_ctx = ReconciliationWitnessContext {
             expected_suite: suite,
             crypto_profile: CryptoProfile::HybridDefenseInDepth,
@@ -20342,7 +20389,7 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
             expected_trust_root: None,
             observed_assurance_label: None,
             trusted_keys: &w_trusted,
-            disallowed_executor_keys: &[],
+            disallowed_executor_keys: &disjoint_exec,
             signature_verifier: &TestVerifier,
         };
         Ok(VerifiedReconciliationWitness::verify(
@@ -20637,6 +20684,7 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
                 external_horizon_unix: None,
                 min_campaign_epoch: 1,
                 min_recovery_generation: 1,
+                min_epochs: zero_epoch_floors(),
                 max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
                 safety_verdict: SafetyGateVerdict::Allow,
             })
@@ -22366,6 +22414,7 @@ fn runtime_monotonic_timestamps_and_state_recording_failure_surfacing() -> TestR
     )?;
     let witness_env =
         TestVerifier::sign_envelope(SignatureDomain::Evidence, suite, witness_subj, &ev_signing)?;
+    let disjoint_exec = sample_disjoint_executor_keys(suite);
     let witness_ctx = ReconciliationWitnessContext {
         crypto_profile: CryptoProfile::HybridDefenseInDepth,
         expected_suite: suite,
@@ -22375,7 +22424,7 @@ fn runtime_monotonic_timestamps_and_state_recording_failure_surfacing() -> TestR
         expected_trust_root: None,
         observed_assurance_label: None,
         trusted_keys: &ev_trusted,
-        disallowed_executor_keys: &[],
+        disallowed_executor_keys: &disjoint_exec,
         signature_verifier: &TestVerifier,
     };
     let verified_witness = VerifiedReconciliationWitness::verify(
@@ -23826,6 +23875,7 @@ fn permit_commit_atomicity_release_errors_and_start_reconciliation() -> TestResu
                 external_horizon_unix: None,
                 min_campaign_epoch: 1,
                 min_recovery_generation: 1,
+                min_epochs: zero_epoch_floors(),
                 max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
                 safety_verdict: SafetyGateVerdict::Allow,
             })
@@ -24208,6 +24258,7 @@ fn permit_commit_atomicity_release_errors_and_start_reconciliation() -> TestResu
             witness_subj,
             &ev_signing,
         )?;
+        let disjoint_exec = sample_disjoint_executor_keys(suite);
         let witness_ctx = ReconciliationWitnessContext {
             crypto_profile: CryptoProfile::HybridDefenseInDepth,
             expected_suite: suite,
@@ -24217,7 +24268,7 @@ fn permit_commit_atomicity_release_errors_and_start_reconciliation() -> TestResu
             expected_trust_root: None,
             observed_assurance_label: None,
             trusted_keys: &ev_trusted,
-            disallowed_executor_keys: &[],
+            disallowed_executor_keys: &disjoint_exec,
             signature_verifier: &TestVerifier,
         };
         let verified_witness = VerifiedReconciliationWitness::verify(
@@ -25873,6 +25924,7 @@ fn agentless_target_binding_profile_quorum_replay_and_stage_abort_invariants() -
         external_horizon_unix: None,
         min_campaign_epoch: 1,
         min_recovery_generation: 1,
+        min_epochs: zero_epoch_floors(),
         max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
         safety_verdict: SafetyGateVerdict::Allow,
     };
@@ -27498,6 +27550,10 @@ fn verified_independent_verifier_disjoint_keys_and_bounds() -> TestResult {
         public_key: vec![0xD3; 32],
     }];
 
+    let iv_registered = [RegisteredIndependentVerifier {
+        placement: &placement,
+        trusted_keys: &iv_trusted,
+    }];
     // Overlap by key_id OR by public_key must fail closed.
     for overlapping in [&mgmt_same_key_id, &mgmt_same_pubkey] {
         let ctx_overlap = IndependentVerifierAuthContext {
@@ -27508,7 +27564,7 @@ fn verified_independent_verifier_disjoint_keys_and_bounds() -> TestResult {
             profile_exception: None,
             expected_trust_root: None,
             observed_assurance_label: None,
-            trusted_keys: &iv_trusted,
+            registered_verifiers: &iv_registered,
             disallowed_management_keys: overlapping,
             disallowed_approver_keys: &approver_disjoint,
             signature_verifier: &TestVerifier,
@@ -27542,7 +27598,7 @@ fn verified_independent_verifier_disjoint_keys_and_bounds() -> TestResult {
         profile_exception: None,
         expected_trust_root: None,
         observed_assurance_label: None,
-        trusted_keys: &iv_trusted,
+        registered_verifiers: &iv_registered,
         disallowed_management_keys: &mgmt_disjoint,
         disallowed_approver_keys: &approver_disjoint,
         signature_verifier: &TestVerifier,
@@ -27594,7 +27650,8 @@ fn verified_independent_verifier_disjoint_keys_and_bounds() -> TestResult {
         AssuranceLabel::FullDiversity
     );
 
-    // TargetSideTenantControlled placement also verifies cleanly.
+    // TargetSideTenantControlled placement fails closed unless explicitly registered, and verifies
+    // cleanly once registered with its trusted keys.
     let ts_subject = encode_independent_verifier_subject(
         &t,
         "op-iv-1",
@@ -27612,6 +27669,39 @@ fn verified_independent_verifier_disjoint_keys_and_bounds() -> TestResult {
         ts_subject,
         &iv_signing,
     )?;
+    assert!(matches!(
+        VerifiedIndependentVerifier::verify(
+            t.clone(),
+            String::from("op-iv-1"),
+            String::from("act-iv-1"),
+            Some(String::from("lease-iv-1")),
+            plan_d,
+            String::from("host-01"),
+            target_side_placement.clone(),
+            now - 10,
+            now + 600,
+            &ts_env,
+            &ctx_ok,
+        ),
+        Err(ExecutionError::IndependentAuthorizationUnavailable {
+            limit_id: LIMIT_AUTH_AGENTLESS,
+            ..
+        })
+    ));
+    let iv_registered_both = [
+        RegisteredIndependentVerifier {
+            placement: &placement,
+            trusted_keys: &iv_trusted,
+        },
+        RegisteredIndependentVerifier {
+            placement: &target_side_placement,
+            trusted_keys: &iv_trusted,
+        },
+    ];
+    let ctx_ok_both = IndependentVerifierAuthContext {
+        registered_verifiers: &iv_registered_both,
+        ..ctx_ok
+    };
     let ts_verified = VerifiedIndependentVerifier::verify(
         t.clone(),
         String::from("op-iv-1"),
@@ -27619,11 +27709,11 @@ fn verified_independent_verifier_disjoint_keys_and_bounds() -> TestResult {
         Some(String::from("lease-iv-1")),
         plan_d,
         String::from("host-01"),
-        target_side_placement,
+        target_side_placement.clone(),
         now - 10,
         now + 600,
         &ts_env,
-        &ctx_ok,
+        &ctx_ok_both,
     )?;
     assert!(
         ts_verified
@@ -27870,45 +27960,58 @@ fn verified_independent_verifier_disjoint_keys_and_bounds() -> TestResult {
 fn tls_exception_floor_and_state_recording_refusal_code_boundaries() -> TestResult {
     // TLS 1.1 or older is unconditionally prohibited even with an admitted group name.
     assert!(!is_admitted_tls_exception_floor(
+        CryptoProfile::HybridDefenseInDepth,
         Some(TlsVersion::Tls11OrOlder),
         Some("x25519")
     ));
     assert!(!is_admitted_tls_exception_floor(
+        CryptoProfile::HybridDefenseInDepth,
         Some(TlsVersion::Tls11OrOlder),
         Some("X25519MLKEM768")
     ));
-    assert!(!is_admitted_tls_exception_floor(None, Some("x25519")));
+    assert!(!is_admitted_tls_exception_floor(
+        CryptoProfile::HybridDefenseInDepth,
+        None,
+        Some("x25519")
+    ));
     // Non-IANA mixed-case classical spellings are rejected fail-closed.
     for non_canonical in ["X25519", "SecP256r1", "SecP384r1"] {
         assert!(!is_admitted_tls_exception_floor(
+            CryptoProfile::HybridDefenseInDepth,
             Some(TlsVersion::Tls12),
             Some(non_canonical)
         ));
         assert!(!is_admitted_tls_exception_floor(
+            CryptoProfile::HybridDefenseInDepth,
             Some(TlsVersion::Tls13),
             Some(non_canonical)
         ));
     }
     assert!(!is_admitted_tls_exception_floor(
+        CryptoProfile::HybridDefenseInDepth,
         Some(TlsVersion::Tls12),
         None
     ));
     assert!(!is_admitted_tls_exception_floor(
+        CryptoProfile::HybridDefenseInDepth,
         Some(TlsVersion::Tls12),
         Some("FFDHE2048")
     ));
     for g in ADMITTED_TLS_EXCEPTION_CLASSICAL_GROUPS {
         assert!(is_admitted_tls_exception_floor(
+            CryptoProfile::HybridDefenseInDepth,
             Some(TlsVersion::Tls12),
             Some(g)
         ));
         assert!(is_admitted_tls_exception_floor(
+            CryptoProfile::HybridDefenseInDepth,
             Some(TlsVersion::Tls13),
             Some(g)
         ));
     }
     for g in ADMITTED_TLS13_HYBRID_PQ_GROUPS {
         assert!(is_admitted_tls_exception_floor(
+            CryptoProfile::HybridDefenseInDepth,
             Some(TlsVersion::Tls12),
             Some(g)
         ));
@@ -28715,6 +28818,7 @@ fn agentless_post_execution_and_post_verification_horizon_and_isolated_mismatche
         external_horizon_unix: None,
         min_campaign_epoch: 1,
         min_recovery_generation: 0,
+        min_epochs: zero_epoch_floors(),
         max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
         safety_verdict: SafetyGateVerdict::Allow,
     };
@@ -30423,6 +30527,7 @@ fn durable_runtime_transitions_receipts_and_atomic_reconciliation_invariants() -
         )?;
         let env_sig =
             TestVerifier::sign_envelope(SignatureDomain::Evidence, suite, subject, &signing)?;
+        let disjoint_exec = sample_disjoint_executor_keys(suite);
         let w_ctx = ReconciliationWitnessContext {
             crypto_profile: CryptoProfile::HybridDefenseInDepth,
             expected_suite: suite,
@@ -30432,7 +30537,7 @@ fn durable_runtime_transitions_receipts_and_atomic_reconciliation_invariants() -
             expected_trust_root: None,
             observed_assurance_label: None,
             trusted_keys: &trusted,
-            disallowed_executor_keys: &[],
+            disallowed_executor_keys: &disjoint_exec,
             signature_verifier: &TestVerifier,
         };
         Ok(VerifiedReconciliationWitness::verify(
@@ -31076,12 +31181,22 @@ fn transport_exception_store_cas_host_ipc_and_verifier_hardening_invariants() ->
     // 1. SSH transport exception KEX floor: rejects None & obsolete SHA-1 KEX, accepts modern
     //    classical KEX with non-empty admitted_ssh_kex, and marks sntrup761x25519-sha512 as
     //    lattice_only_pq under Cnsa2_0 transport exception.
-    assert!(!is_admitted_ssh_exception_kex(None));
-    assert!(!is_admitted_ssh_exception_kex(Some(
-        "diffie-hellman-group14-sha1"
-    )));
-    assert!(is_admitted_ssh_exception_kex(Some("curve25519-sha256")));
-    assert!(is_admitted_ssh_exception_kex(Some("ecdh-sha2-nistp384")));
+    assert!(!is_admitted_ssh_exception_kex(
+        CryptoProfile::HybridDefenseInDepth,
+        None
+    ));
+    assert!(!is_admitted_ssh_exception_kex(
+        CryptoProfile::HybridDefenseInDepth,
+        Some("diffie-hellman-group14-sha1")
+    ));
+    assert!(is_admitted_ssh_exception_kex(
+        CryptoProfile::HybridDefenseInDepth,
+        Some("curve25519-sha256")
+    ));
+    assert!(is_admitted_ssh_exception_kex(
+        CryptoProfile::HybridDefenseInDepth,
+        Some("ecdh-sha2-nistp384")
+    ));
 
     let ssh_exc_rec = AgentlessTransportException::new(
         String::from("exc-ssh-kex-floor"),
@@ -31181,7 +31296,60 @@ fn transport_exception_store_cas_host_ipc_and_verifier_hardening_invariants() ->
         crypto_profile: CryptoProfile::Cnsa2_0,
         ..ssh_ctx
     };
-    let app_cnsa_sntrup = appraise_transport_floor(
+    // Under CNSA 2.0, non-CNSA KEX (sntrup761x25519-sha512, curve25519-sha256) is rejected even
+    // when a transport exception is supplied; only CNSA-admitted classical KEX (ecdh-sha2-nistp384)
+    // is permitted under a transport exception.
+    assert!(matches!(
+        appraise_transport_floor(
+            &ssh_prof,
+            &TransportAppraisalInput {
+                tls_version: None,
+                tls_named_group: None,
+                ssh_kex_algorithm: Some(String::from(SSH_PQ_KEX_LATTICE_ONLY)),
+                presented_host_identity: Some(host_key_d),
+            },
+            &ssh_ctx_cnsa,
+        ),
+        Err(ExecutionError::CryptoProfileUnavailable {
+            limit_id: Some(LIMIT_SSH_PQ),
+            ..
+        })
+    ));
+    assert!(matches!(
+        appraise_transport_floor(
+            &ssh_prof,
+            &TransportAppraisalInput {
+                tls_version: None,
+                tls_named_group: None,
+                ssh_kex_algorithm: Some(String::from("curve25519-sha256")),
+                presented_host_identity: Some(host_key_d),
+            },
+            &ssh_ctx_cnsa,
+        ),
+        Err(ExecutionError::CryptoProfileUnavailable {
+            limit_id: Some(LIMIT_SSH_PQ),
+            ..
+        })
+    ));
+    let app_cnsa_nistp384 = appraise_transport_floor(
+        &ssh_prof,
+        &TransportAppraisalInput {
+            tls_version: None,
+            tls_named_group: None,
+            ssh_kex_algorithm: Some(String::from("ecdh-sha2-nistp384")),
+            presented_host_identity: Some(host_key_d),
+        },
+        &ssh_ctx_cnsa,
+    )?;
+    assert!(app_cnsa_nistp384.exception_applied());
+    assert!(!app_cnsa_nistp384.lattice_only_pq());
+    assert!(
+        app_cnsa_nistp384
+            .admitted_ssh_kex()
+            .contains(&"ecdh-sha2-nistp384")
+    );
+    // Under HybridDefenseInDepth, sntrup761x25519-sha512 is admitted as lattice-only PQ.
+    let app_hybrid_sntrup = appraise_transport_floor(
         &ssh_prof,
         &TransportAppraisalInput {
             tls_version: None,
@@ -31189,10 +31357,10 @@ fn transport_exception_store_cas_host_ipc_and_verifier_hardening_invariants() ->
             ssh_kex_algorithm: Some(String::from(SSH_PQ_KEX_LATTICE_ONLY)),
             presented_host_identity: Some(host_key_d),
         },
-        &ssh_ctx_cnsa,
+        &ssh_ctx,
     )?;
-    assert!(app_cnsa_sntrup.exception_applied());
-    assert!(app_cnsa_sntrup.lattice_only_pq());
+    assert!(!app_hybrid_sntrup.exception_applied());
+    assert!(app_hybrid_sntrup.lattice_only_pq());
 
     // 2. Store CAS monotonicity & authenticated hello clone quarantine even on protocol mismatch.
     let mut agent_trusted = Vec::new();
@@ -31845,6 +32013,7 @@ fn transport_exception_store_cas_host_ipc_and_verifier_hardening_invariants() ->
         external_horizon_unix: None,
         min_campaign_epoch: 1,
         min_recovery_generation: 1,
+        min_epochs: zero_epoch_floors(),
         max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
         safety_verdict: SafetyGateVerdict::Allow,
     };
@@ -32114,6 +32283,10 @@ fn transport_exception_store_cas_host_ipc_and_verifier_hardening_invariants() ->
         key_id: String::from("distinct-approver-kid"),
         public_key: iv_trusted[0].public_key.clone(),
     }];
+    let iv_registered = [RegisteredIndependentVerifier {
+        placement: &iv_placement,
+        trusted_keys: &iv_trusted,
+    }];
     let iv_ctx_kid = IndependentVerifierAuthContext {
         crypto_profile: CryptoProfile::HybridDefenseInDepth,
         expected_suite: suite,
@@ -32122,7 +32295,7 @@ fn transport_exception_store_cas_host_ipc_and_verifier_hardening_invariants() ->
         profile_exception: None,
         expected_trust_root: None,
         observed_assurance_label: None,
-        trusted_keys: &iv_trusted,
+        registered_verifiers: &iv_registered,
         disallowed_management_keys: &disjoint_mgmt_keys,
         disallowed_approver_keys: &overlap_by_kid,
         signature_verifier: &TestVerifier,
@@ -32186,7 +32359,7 @@ fn transport_exception_store_cas_host_ipc_and_verifier_hardening_invariants() ->
         Some(String::from("lease-iv-dis")),
         plan_d,
         String::from("host-kex-01"),
-        iv_placement,
+        iv_placement.clone(),
         now - 30,
         now + 300,
         &iv_env,
@@ -32264,6 +32437,8 @@ fn transport_exception_store_cas_host_ipc_and_verifier_hardening_invariants() ->
         executor_id: String::from("exec-guard"),
         lease_id: String::from(lid),
         plan_digest: plan_d,
+        action: TypedHostAction::ApplyPolicySetting,
+        params_sha512: guard_subject_digest,
         subject_sha512: guard_subject_digest,
     };
     let rk_match = mk_rk(&t, "lease-a", "req-a1", "step-a");
@@ -32992,6 +33167,8 @@ fn hardening_rehydrate_lease_ipc_and_verifier_bindings() -> TestResult {
             executor_id: String::from("exec-hard-01"),
             lease_id: String::from("lease-hard-ipc"),
             plan_digest: plan_d,
+            action: TypedHostAction::ApplyPolicySetting,
+            params_sha512: subj_d2,
             subject_sha512: subj_d2,
         };
         let rk3 = HostIpcReplayKey {
@@ -33004,6 +33181,8 @@ fn hardening_rehydrate_lease_ipc_and_verifier_bindings() -> TestResult {
             executor_id: String::from("exec-hard-01"),
             lease_id: String::from("lease-hard-ipc"),
             plan_digest: plan_d,
+            action: TypedHostAction::ApplyPolicySetting,
+            params_sha512: subj_d3,
             subject_sha512: subj_d3,
         };
         guard.consume_host_ipc_authorization(&rk2, now + 100)?;
@@ -33165,6 +33344,7 @@ fn hardening_rehydrate_lease_ipc_and_verifier_bindings() -> TestResult {
             external_horizon_unix: None,
             min_campaign_epoch: 1,
             min_recovery_generation: 0,
+            min_epochs: zero_epoch_floors(),
             max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
             safety_verdict: SafetyGateVerdict::Allow,
         };
@@ -34013,6 +34193,8 @@ fn host_ipc_replay_guard_quotas_bounds_restore_and_wire_error_sanitization() -> 
             executor_id: String::from("exec-ipc-q"),
             lease_id: String::from(lease_id),
             plan_digest: plan_d,
+            action: TypedHostAction::VerifyPostcondition,
+            params_sha512: digest_of(subj)?,
             subject_sha512: digest_of(subj)?,
         })
     };
@@ -34223,19 +34405,23 @@ fn redacted_debug_output_and_canonical_tls_exception_groups() -> TestResult {
     // exceptions, while non-canonical casing ("X25519") is rejected.
     for group in ADMITTED_TLS_EXCEPTION_CLASSICAL_GROUPS {
         assert!(is_admitted_tls_exception_floor(
+            CryptoProfile::HybridDefenseInDepth,
             Some(TlsVersion::Tls12),
             Some(group)
         ));
         assert!(is_admitted_tls_exception_floor(
+            CryptoProfile::HybridDefenseInDepth,
             Some(TlsVersion::Tls13),
             Some(group)
         ));
     }
     assert!(!is_admitted_tls_exception_floor(
+        CryptoProfile::HybridDefenseInDepth,
         Some(TlsVersion::Tls12),
         Some("X25519")
     ));
     assert!(!is_admitted_tls_exception_floor(
+        CryptoProfile::HybridDefenseInDepth,
         Some(TlsVersion::Tls13),
         Some("X25519")
     ));
@@ -34455,6 +34641,7 @@ fn connector_early_mismatch_aborts_unstarted_destructive_guard_safely() -> TestR
         external_horizon_unix: None,
         min_campaign_epoch: 1,
         min_recovery_generation: 0,
+        min_epochs: zero_epoch_floors(),
         max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
         safety_verdict: SafetyGateVerdict::Allow,
     });
@@ -36285,6 +36472,7 @@ fn exception_epoch_floors_and_independent_verifier_domain_isolation() -> TestRes
             external_horizon_unix: None,
             min_campaign_epoch: 1,
             min_recovery_generation: 50,
+            min_epochs: zero_epoch_floors(),
             max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
             safety_verdict: SafetyGateVerdict::Allow,
         }],
@@ -36336,6 +36524,7 @@ fn exception_epoch_floors_and_independent_verifier_domain_isolation() -> TestRes
             external_horizon_unix: None,
             min_campaign_epoch: 1,
             min_recovery_generation: 51,
+            min_epochs: zero_epoch_floors(),
             max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
             safety_verdict: SafetyGateVerdict::Allow,
         }],
@@ -36386,11 +36575,13 @@ fn exception_epoch_floors_and_independent_verifier_domain_isolation() -> TestRes
         external_horizon_unix: None,
         min_campaign_epoch: 1,
         min_recovery_generation: 50,
+        min_epochs: zero_epoch_floors(),
         max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
         safety_verdict: SafetyGateVerdict::Allow,
     };
     let snap_51 = DispatchHorizonSnapshot {
         min_recovery_generation: 51,
+        min_epochs: zero_epoch_floors(),
         ..snap_50.clone()
     };
     let mut prov_c = VecProvider {
@@ -36454,6 +36645,10 @@ fn exception_epoch_floors_and_independent_verifier_domain_isolation() -> TestRes
         iv_subj,
         &iv_signing,
     )?;
+    let iv_registered = [RegisteredIndependentVerifier {
+        placement: &placement,
+        trusted_keys: &iv_trusted,
+    }];
     let valid_ctx = IndependentVerifierAuthContext {
         crypto_profile: CryptoProfile::HybridDefenseInDepth,
         expected_suite: suite,
@@ -36462,7 +36657,7 @@ fn exception_epoch_floors_and_independent_verifier_domain_isolation() -> TestRes
         profile_exception: None,
         expected_trust_root: None,
         observed_assurance_label: None,
-        trusted_keys: &iv_trusted,
+        registered_verifiers: &iv_registered,
         disallowed_management_keys: &mgmt_disjoint,
         disallowed_approver_keys: &approver_disjoint,
         signature_verifier: &TestVerifier,
@@ -36486,10 +36681,19 @@ fn exception_epoch_floors_and_independent_verifier_domain_isolation() -> TestRes
         Err(ExecutionError::DeliverySignature(_))
     ));
 
-    // Empty trusted_keys, disallowed_management_keys, or disallowed_approver_keys all fail closed.
+    // Empty registered_verifiers, empty trusted_keys, disallowed_management_keys, or
+    // disallowed_approver_keys all fail closed.
+    let empty_keys_registered = [RegisteredIndependentVerifier {
+        placement: &placement,
+        trusted_keys: &[],
+    }];
     for bad_ctx in [
         IndependentVerifierAuthContext {
-            trusted_keys: &[],
+            registered_verifiers: &[],
+            ..valid_ctx
+        },
+        IndependentVerifierAuthContext {
+            registered_verifiers: &empty_keys_registered,
             ..valid_ctx
         },
         IndependentVerifierAuthContext {
@@ -36530,7 +36734,7 @@ fn exception_epoch_floors_and_independent_verifier_domain_isolation() -> TestRes
         Some(String::from("lease-iv-dom")),
         plan_d,
         String::from("host-epoch-01"),
-        placement,
+        placement.clone(),
         now - 10,
         now + 600,
         &env_good_domain,
@@ -37021,6 +37225,7 @@ fn durable_reboot_resume_and_poststart_ledger_fault_containment() -> TestResult 
         external_horizon_unix: None,
         min_campaign_epoch: 1,
         min_recovery_generation: 1,
+        min_epochs: zero_epoch_floors(),
         max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
         safety_verdict: SafetyGateVerdict::Allow,
     };
@@ -38784,6 +38989,1219 @@ fn durable_reboot_resume_and_poststart_ledger_fault_containment() -> TestResult 
     assert_eq!(rt_nd_fail.state(), ExecutionState::Failed);
     assert_eq!(cn_nd.execute_calls, 0);
     assert_eq!(cn_nd.releases, 1);
+
+    Ok(())
+}
+
+#[test]
+fn security_hardening_regression_invariants() -> TestResult {
+    let t = tenant_a()?;
+    let now = 1_700_000_500_u64;
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let plan_d = digest_of(b"hardening-plan")?;
+    let pin = digest_of(b"hardening-pin")?;
+    let ev_d = digest_of(b"hardening-evidence")?;
+    let qenv = make_quorum_env(&t, suite)?;
+    let requester = default_requester()?;
+
+    // 1. CNSA 2.0 WinRM/TLS and SSH exception floor enforcement.
+    assert!(is_admitted_tls_exception_floor(
+        CryptoProfile::Cnsa2_0,
+        Some(TlsVersion::Tls12),
+        Some("secp384r1"),
+    ));
+    assert!(is_admitted_tls_exception_floor(
+        CryptoProfile::Cnsa2_0,
+        Some(TlsVersion::Tls13),
+        Some(ADMITTED_CNSA2_TLS13_GROUP),
+    ));
+    for forbidden_group in ["x25519", "secp256r1", "X25519MLKEM768"] {
+        assert!(!is_admitted_tls_exception_floor(
+            CryptoProfile::Cnsa2_0,
+            Some(TlsVersion::Tls13),
+            Some(forbidden_group),
+        ));
+    }
+    assert!(!is_admitted_tls_exception_floor(
+        CryptoProfile::Cnsa2_0,
+        Some(TlsVersion::Tls11OrOlder),
+        Some("secp384r1"),
+    ));
+    assert!(is_admitted_ssh_exception_kex(
+        CryptoProfile::Cnsa2_0,
+        Some("ecdh-sha2-nistp384"),
+    ));
+    for forbidden_kex in [
+        "curve25519-sha256",
+        SSH_PQ_KEX_PREFERRED,
+        SSH_PQ_KEX_LATTICE_ONLY,
+    ] {
+        assert!(!is_admitted_ssh_exception_kex(
+            CryptoProfile::Cnsa2_0,
+            Some(forbidden_kex),
+        ));
+    }
+    assert!(!is_admitted_ssh_exception_kex(CryptoProfile::Cnsa2_0, None));
+
+    // Appraising WinRM-HTTPS under Cnsa2_0 with an exception admits secp384r1 and rejects x25519.
+    let winrm_profile = ConnectorProfile::new(
+        t.clone(),
+        String::from("prof-cnsa-winrm"),
+        String::from("win-cnsa-01"),
+        ConnectorTransport::WinRmHttps,
+        ConnectorTransport::WinRmHttps.required_crypto_floor(),
+        String::from("win-cnsa-01.example.invalid:5986"),
+        None,
+        Some(String::from("exc-cnsa-winrm")),
+        None,
+        1,
+        1,
+    )?;
+    let winrm_exc = AgentlessTransportException::new(
+        String::from("exc-cnsa-winrm"),
+        t.clone(),
+        requester.clone(),
+        ConnectorTransport::WinRmHttps,
+        AgentlessExceptionScope::Plan {
+            plan_digest: plan_d,
+        },
+        ImpactClass::StandardChange,
+        now - 60,
+        now + 3_000,
+        qenv.policy.policy_digest(),
+        qenv.snapshot.snapshot_digest(),
+        TrustedEpochFloors::from_policy(&qenv.policy),
+        None,
+        None,
+        SignatureDomain::ExecutionException,
+    )?;
+    let v_winrm_exc = verify_transport_exception_fixture(winrm_exc, &qenv, suite, now, 7100)?;
+    let winrm_ctx = TransportAppraisalContext {
+        tenant_id: &t,
+        crypto_profile: CryptoProfile::Cnsa2_0,
+        target_id: "win-cnsa-01",
+        impact_class: ImpactClass::StandardChange,
+        plan_digest: Some(plan_d),
+        authorized_target_set: None,
+        now_unix: now,
+        transport_exception: Some(&v_winrm_exc),
+        legacy_mechanism_exception: None,
+        min_epochs: zero_epoch_floors(),
+    };
+    let ok_winrm = appraise_transport_floor(
+        &winrm_profile,
+        &TransportAppraisalInput {
+            tls_version: Some(TlsVersion::Tls12),
+            tls_named_group: Some(String::from("secp384r1")),
+            ssh_kex_algorithm: None,
+            presented_host_identity: None,
+        },
+        &winrm_ctx,
+    )?;
+    assert_eq!(
+        ok_winrm.admitted_tls_groups(),
+        &[ADMITTED_CNSA2_TLS13_GROUP, "secp384r1"]
+    );
+    assert!(matches!(
+        appraise_transport_floor(
+            &winrm_profile,
+            &TransportAppraisalInput {
+                tls_version: Some(TlsVersion::Tls13),
+                tls_named_group: Some(String::from("x25519")),
+                ssh_kex_algorithm: None,
+                presented_host_identity: None,
+            },
+            &winrm_ctx,
+        ),
+        Err(ExecutionError::CryptoProfileUnavailable {
+            limit_id: Some(LIMIT_WINRM_PQ),
+            ..
+        })
+    ));
+
+    // 2. Reconciliation witness key-set validation: empty trusted/disallowed or key overlap fails closed.
+    let (wit_trusted, wit_signing) = make_delivery_keys(suite);
+    let wit_disjoint = sample_disjoint_executor_keys(suite);
+    let wit_subj = encode_reconciliation_witness_subject(
+        &t,
+        "op-wit-1",
+        "s-wit-1",
+        "lease-wit-1",
+        "host-wit-01",
+        plan_d,
+        1,
+        ev_d,
+    )?;
+    let wit_env =
+        TestVerifier::sign_envelope(SignatureDomain::Evidence, suite, wit_subj, &wit_signing)?;
+    let base_wit_ctx = ReconciliationWitnessContext {
+        crypto_profile: CryptoProfile::HybridDefenseInDepth,
+        expected_suite: suite,
+        profile_epoch: 0,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: None,
+        observed_assurance_label: None,
+        trusted_keys: &wit_trusted,
+        disallowed_executor_keys: &wit_disjoint,
+        signature_verifier: &TestVerifier,
+    };
+    let _ = VerifiedReconciliationWitness::verify(
+        t.clone(),
+        String::from("op-wit-1"),
+        String::from("s-wit-1"),
+        String::from("lease-wit-1"),
+        String::from("host-wit-01"),
+        plan_d,
+        1,
+        ev_d,
+        &wit_env,
+        &base_wit_ctx,
+    )?;
+    assert!(matches!(
+        VerifiedReconciliationWitness::verify(
+            t.clone(),
+            String::from("op-wit-1"),
+            String::from("s-wit-1"),
+            String::from("lease-wit-1"),
+            String::from("host-wit-01"),
+            plan_d,
+            1,
+            ev_d,
+            &wit_env,
+            &ReconciliationWitnessContext {
+                trusted_keys: &[],
+                ..base_wit_ctx
+            },
+        ),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+    assert!(matches!(
+        VerifiedReconciliationWitness::verify(
+            t.clone(),
+            String::from("op-wit-1"),
+            String::from("s-wit-1"),
+            String::from("lease-wit-1"),
+            String::from("host-wit-01"),
+            plan_d,
+            1,
+            ev_d,
+            &wit_env,
+            &ReconciliationWitnessContext {
+                disallowed_executor_keys: &[],
+                ..base_wit_ctx
+            },
+        ),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+    let overlap_by_key_id = vec![TrustedComponentKey {
+        algorithm: wit_trusted[0].algorithm.clone(),
+        key_id: wit_trusted[0].key_id.clone(),
+        public_key: vec![0x99; 32],
+    }];
+    assert!(matches!(
+        VerifiedReconciliationWitness::verify(
+            t.clone(),
+            String::from("op-wit-1"),
+            String::from("s-wit-1"),
+            String::from("lease-wit-1"),
+            String::from("host-wit-01"),
+            plan_d,
+            1,
+            ev_d,
+            &wit_env,
+            &ReconciliationWitnessContext {
+                disallowed_executor_keys: &overlap_by_key_id,
+                ..base_wit_ctx
+            },
+        ),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+    let overlap_by_pubkey = vec![TrustedComponentKey {
+        algorithm: wit_trusted[0].algorithm.clone(),
+        key_id: String::from("other-exec-key-id"),
+        public_key: wit_trusted[0].public_key.clone(),
+    }];
+    assert!(matches!(
+        VerifiedReconciliationWitness::verify(
+            t.clone(),
+            String::from("op-wit-1"),
+            String::from("s-wit-1"),
+            String::from("lease-wit-1"),
+            String::from("host-wit-01"),
+            plan_d,
+            1,
+            ev_d,
+            &wit_env,
+            &ReconciliationWitnessContext {
+                disallowed_executor_keys: &overlap_by_pubkey,
+                ..base_wit_ctx
+            },
+        ),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+
+    // 3. RegisteredIndependentVerifier placement-to-key binding and validation guards.
+    let (iv_keys_a, iv_sign_a) = make_independent_verifier_keys(suite);
+    let (iv_keys_b, _iv_sign_b) = make_delivery_keys(suite);
+    let mgmt_disjoint = vec![TrustedComponentKey {
+        algorithm: String::from(suite.as_str()),
+        key_id: String::from("mgmt-hardening-0"),
+        public_key: vec![0xB1; 32],
+    }];
+    let approver_disjoint = vec![TrustedComponentKey {
+        algorithm: String::from(suite.as_str()),
+        key_id: String::from("approver-hardening-0"),
+        public_key: vec![0xC2; 32],
+    }];
+    let place_a = IndependentVerifierPlacement::OperatorHostedIndependent {
+        verifier_id: String::from("iv-place-a"),
+    };
+    let place_b = IndependentVerifierPlacement::TargetSideTenantControlled {
+        verifier_id: String::from("iv-place-b"),
+    };
+    let place_mgmt = IndependentVerifierPlacement::InsideManagementTrustDomain;
+    let iv_subj_b = encode_independent_verifier_subject(
+        &t,
+        "op-iv",
+        "s-iv",
+        Some("lease-iv"),
+        plan_d,
+        "host-01",
+        &place_b,
+        now - 10,
+        now + 600,
+    )?;
+    // Sign place_b's subject with place_a's keys: cross-placement forgery MUST fail.
+    let iv_env_forged = TestVerifier::sign_envelope(
+        SignatureDomain::IndependentVerifierAuthorization,
+        suite,
+        iv_subj_b,
+        &iv_sign_a,
+    )?;
+    let reg_both = [
+        RegisteredIndependentVerifier {
+            placement: &place_a,
+            trusted_keys: &iv_keys_a,
+        },
+        RegisteredIndependentVerifier {
+            placement: &place_b,
+            trusted_keys: &iv_keys_b,
+        },
+    ];
+    let iv_ctx_base = IndependentVerifierAuthContext {
+        crypto_profile: CryptoProfile::HybridDefenseInDepth,
+        expected_suite: suite,
+        profile_epoch: 0,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: None,
+        observed_assurance_label: None,
+        registered_verifiers: &reg_both,
+        disallowed_management_keys: &mgmt_disjoint,
+        disallowed_approver_keys: &approver_disjoint,
+        signature_verifier: &TestVerifier,
+    };
+    assert!(
+        VerifiedIndependentVerifier::verify(
+            t.clone(),
+            String::from("op-iv"),
+            String::from("s-iv"),
+            Some(String::from("lease-iv")),
+            plan_d,
+            String::from("host-01"),
+            place_b.clone(),
+            now - 10,
+            now + 600,
+            &iv_env_forged,
+            &iv_ctx_base,
+        )
+        .is_err()
+    );
+    // Empty registry, management-colocated registration, empty per-entry keys, duplicate placement.
+    let reg_mgmt = [RegisteredIndependentVerifier {
+        placement: &place_mgmt,
+        trusted_keys: &iv_keys_a,
+    }];
+    let reg_empty_keys = [RegisteredIndependentVerifier {
+        placement: &place_a,
+        trusted_keys: &[],
+    }];
+    let reg_dup = [
+        RegisteredIndependentVerifier {
+            placement: &place_a,
+            trusted_keys: &iv_keys_a,
+        },
+        RegisteredIndependentVerifier {
+            placement: &place_a,
+            trusted_keys: &iv_keys_b,
+        },
+    ];
+    for bad_regs in [&[][..], &reg_mgmt[..], &reg_empty_keys[..], &reg_dup[..]] {
+        assert!(matches!(
+            VerifiedIndependentVerifier::verify(
+                t.clone(),
+                String::from("op-iv"),
+                String::from("s-iv"),
+                Some(String::from("lease-iv")),
+                plan_d,
+                String::from("host-01"),
+                place_a.clone(),
+                now - 10,
+                now + 600,
+                &iv_env_forged,
+                &IndependentVerifierAuthContext {
+                    registered_verifiers: bad_regs,
+                    ..iv_ctx_base
+                },
+            ),
+            Err(ExecutionError::IndependentAuthorizationUnavailable {
+                limit_id: LIMIT_AUTH_AGENTLESS,
+                ..
+            })
+        ));
+    }
+
+    // 4. Kernel SafetyCleared semantics and Blocked/SafetyUnknown -> ReconcileToNotApplied prereq drop.
+    let mut m_safety =
+        munio_kernel::exec_state::ExecutionMachineState::new(OperationStepKind::NonDestructive);
+    for ev in [
+        ExecutionEvent::Evaluate,
+        ExecutionEvent::AuthorizeDirectly,
+        ExecutionEvent::IssueLease,
+        ExecutionEvent::StageInputs,
+        ExecutionEvent::SafetyBlocked,
+    ] {
+        m_safety = munio_kernel::exec_state::step(m_safety, ev)?;
+    }
+    assert_eq!(m_safety.state(), ExecutionState::Blocked);
+    assert_eq!(m_safety.prerequisite(), PrerequisiteStage::Staged);
+    assert_eq!(m_safety.attempt(), 0);
+    assert!(matches!(
+        munio_kernel::exec_state::step(m_safety, ExecutionEvent::Retry),
+        Err(ExecStateError::InvalidTransition {
+            from: ExecutionState::Blocked,
+            event: ExecutionEvent::Retry
+        })
+    ));
+    let cleared = munio_kernel::exec_state::step(m_safety, ExecutionEvent::SafetyCleared)?;
+    assert_eq!(cleared.state(), ExecutionState::Leased);
+    assert_eq!(cleared.prerequisite(), PrerequisiteStage::Leased);
+    assert_eq!(cleared.attempt(), 1);
+    assert!(matches!(
+        munio_kernel::exec_state::step(cleared, ExecutionEvent::SafetyCleared),
+        Err(ExecStateError::InvalidTransition {
+            from: ExecutionState::Leased,
+            event: ExecutionEvent::SafetyCleared
+        })
+    ));
+    // ReconcileToNotApplied from Blocked on a started destructive step resets prerequisite to Authorized.
+    let mut m_destr =
+        munio_kernel::exec_state::ExecutionMachineState::new(OperationStepKind::Destructive);
+    for ev in [
+        ExecutionEvent::Evaluate,
+        ExecutionEvent::RequireApproval,
+        ExecutionEvent::Approve,
+        ExecutionEvent::IssueLease,
+        ExecutionEvent::StageInputs,
+        ExecutionEvent::Start,
+        ExecutionEvent::SafetyBlocked,
+    ] {
+        m_destr = munio_kernel::exec_state::step(m_destr, ev)?;
+    }
+    assert_eq!(m_destr.state(), ExecutionState::Blocked);
+    assert!(matches!(
+        munio_kernel::exec_state::step(m_destr, ExecutionEvent::SafetyCleared),
+        Err(ExecStateError::CompletedDestructiveReexecutionForbidden)
+    ));
+    let reconciled =
+        munio_kernel::exec_state::step(m_destr, ExecutionEvent::ReconcileToNotApplied)?;
+    assert_eq!(reconciled.state(), ExecutionState::Failed);
+    assert_eq!(reconciled.prerequisite(), PrerequisiteStage::Authorized);
+
+    // 5. Host IPC mutating-action replay across distinct request_ids + read-only multi-probe + GC.
+    for a in [
+        TypedHostAction::ManagePackage,
+        TypedHostAction::ManageService,
+        TypedHostAction::ManageFile,
+        TypedHostAction::ApplyPolicySetting,
+        TypedHostAction::ScheduleReboot,
+    ] {
+        assert!(a.is_mutating());
+    }
+    for a in [
+        TypedHostAction::InspectFacts,
+        TypedHostAction::VerifyPostcondition,
+    ] {
+        assert!(!a.is_mutating());
+    }
+    let (ipc_trusted, ipc_signing) = make_delivery_keys(suite);
+    let allowed_unix = PeerIdentity::Unix {
+        uid: 1000,
+        gid: 1000,
+    };
+    let acl = HostIpcAclPolicy::new(BTreeSet::from([allowed_unix.clone()]))?;
+    let mut ipc_lease_lookup = make_ipc_lease_lookup(
+        &t,
+        DEFAULT_IPC_LEASE_ID,
+        "op-ipc-mut",
+        "s-ipc-mut",
+        DEFAULT_IPC_TARGET_ID,
+        DEFAULT_IPC_EXECUTOR_ID,
+        now - 100,
+        now + 600,
+    )?;
+    let ipc_clock = FixedHostIpcClock::new(now, 5);
+    let ipc_ctx = HostIpcAuthContext {
+        local_target_id: DEFAULT_IPC_TARGET_ID,
+        local_adapter_host_id: DEFAULT_IPC_ADAPTER_HOST_ID,
+        expected_executor_id: DEFAULT_IPC_EXECUTOR_ID,
+        crypto_profile: CryptoProfile::HybridDefenseInDepth,
+        expected_suite: suite,
+        profile_epoch: 0,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: None,
+        observed_assurance_label: None,
+        trusted_keys: &ipc_trusted,
+        signature_verifier: &TestVerifier,
+        lease_lookup: &ipc_lease_lookup,
+        trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+        clock_provider: &ipc_clock,
+    };
+    let mut ipc_replay = HostIpcReplayGuard::new();
+    let mut params_a = BTreeMap::new();
+    params_a.insert(String::from("pkg"), JsonValue::String(String::from("curl")));
+    let mut params_b = BTreeMap::new();
+    params_b.insert(String::from("pkg"), JsonValue::String(String::from("git")));
+    let req_mut_1 = make_signed_host_request(
+        "req-mut-1",
+        &t,
+        "op-ipc-mut",
+        "s-ipc-mut",
+        plan_d,
+        TypedHostAction::ManagePackage,
+        params_a.clone(),
+        now - 10,
+        now + 600,
+        suite,
+        &ipc_signing,
+    )?;
+    let req_mut_2_same_params = make_signed_host_request(
+        "req-mut-2",
+        &t,
+        "op-ipc-mut",
+        "s-ipc-mut",
+        plan_d,
+        TypedHostAction::ManagePackage,
+        params_a.clone(),
+        now - 10,
+        now + 600,
+        suite,
+        &ipc_signing,
+    )?;
+    let req_mut_3_diff_params = make_signed_host_request(
+        "req-mut-3",
+        &t,
+        "op-ipc-mut",
+        "s-ipc-mut",
+        plan_d,
+        TypedHostAction::ManagePackage,
+        params_b,
+        now - 10,
+        now + 600,
+        suite,
+        &ipc_signing,
+    )?;
+    let _ = authorize_and_decode_request(
+        &allowed_unix,
+        &acl,
+        &ipc_ctx,
+        &mut ipc_replay,
+        &encode_frame(&req_mut_1.to_json()?)?,
+    )?;
+    // Same mutating (action, params) under a fresh request_id MUST be rejected.
+    assert!(matches!(
+        authorize_and_decode_request(
+            &allowed_unix,
+            &acl,
+            &ipc_ctx,
+            &mut ipc_replay,
+            &encode_frame(&req_mut_2_same_params.to_json()?)?,
+        ),
+        Err(ExecutionError::Conflict(_))
+    ));
+    // Distinct params under a fresh request_id succeeds.
+    let _ = authorize_and_decode_request(
+        &allowed_unix,
+        &acl,
+        &ipc_ctx,
+        &mut ipc_replay,
+        &encode_frame(&req_mut_3_diff_params.to_json()?)?,
+    )?;
+    // Read-only probes with identical params and distinct request_ids both succeed.
+    for probe_id in ["req-probe-1", "req-probe-2"] {
+        let probe = make_signed_host_request(
+            probe_id,
+            &t,
+            "op-ipc-mut",
+            "s-ipc-mut",
+            plan_d,
+            TypedHostAction::InspectFacts,
+            params_a.clone(),
+            now - 10,
+            now + 600,
+            suite,
+            &ipc_signing,
+        )?;
+        let _ = authorize_and_decode_request(
+            &allowed_unix,
+            &acl,
+            &ipc_ctx,
+            &mut ipc_replay,
+            &encode_frame(&probe.to_json()?)?,
+        )?;
+    }
+    // While the lease is not permanently retired, prune_expired retains tombstones.
+    let pruned_active = ipc_replay.prune_expired(now + 10_000, &ipc_lease_lookup, 5)?;
+    assert_eq!(pruned_active, 0);
+    // After permanent lease retirement and retention horizon expiry, prune_expired retires consumed
+    // exact, logical, and mutating-action keys so the replay store drains cleanly.
+    ipc_lease_lookup.retire_lease_permanently(&t, DEFAULT_IPC_LEASE_ID);
+    let pruned = ipc_replay.prune_expired(now + 10_000, &ipc_lease_lookup, 5)?;
+    assert!(pruned >= 4);
+    assert!(ipc_replay.is_empty());
+
+    // 6. ZeroizingSealedPlan constant-time PartialEq.
+    let plan_obj_1 = sample_plan_for(&t, "s-z1", "host-z1", ActionKind::Observe)?;
+    let plan_obj_2 = sample_plan_for(&t, "s-z1", "host-z1", ActionKind::Observe)?;
+    let plan_obj_diff_same_len = sample_plan_for(&t, "s-z2", "host-z1", ActionKind::Observe)?;
+    let plan_obj_diff_len = sample_plan_for(&t, "s-z1-longer", "host-z1", ActionKind::Observe)?;
+    let zp1 = ZeroizingSealedPlan::from_compiled_plan(&plan_obj_1);
+    let zp2 = ZeroizingSealedPlan::from_compiled_plan(&plan_obj_2);
+    let zp_diff = ZeroizingSealedPlan::from_compiled_plan(&plan_obj_diff_same_len);
+    let zp_len = ZeroizingSealedPlan::from_compiled_plan(&plan_obj_diff_len);
+    assert_eq!(zp1, zp2);
+    assert_ne!(zp1, zp_diff);
+    assert_ne!(zp1, zp_len);
+
+    // 7. InMemoryExecutionLeaseStore::put enforces full temporal & ceiling validation on initial insert.
+    let mut lease_store = InMemoryExecutionLeaseStore::new();
+    let expired_lease = ExecutionLease::new(
+        String::from("lease-exp-init"),
+        t.clone(),
+        String::from("op-init"),
+        String::from("s-init"),
+        String::from("exec-init"),
+        LeaseEpochState {
+            campaign_epoch: 1,
+            recovery_generation: 0,
+            window: LeaseWindow {
+                issued_at_unix: now - 500,
+                expires_at_unix: now - 10,
+                max_duration_secs: 600,
+            },
+        },
+        300,
+        false,
+    )?;
+    assert!(matches!(
+        lease_store.put(
+            expired_lease,
+            None,
+            now,
+            5,
+            MAX_EXECUTION_LEASE_DURATION_SECS,
+        ),
+        Err(ExecutionError::Lease(LeaseError::LeaseNotActive))
+    ));
+    let future_lease = ExecutionLease::new(
+        String::from("lease-fut-init"),
+        t.clone(),
+        String::from("op-init"),
+        String::from("s-init"),
+        String::from("exec-init"),
+        LeaseEpochState {
+            campaign_epoch: 1,
+            recovery_generation: 0,
+            window: LeaseWindow {
+                issued_at_unix: now + 100,
+                expires_at_unix: now + 700,
+                max_duration_secs: 600,
+            },
+        },
+        300,
+        false,
+    )?;
+    assert!(matches!(
+        lease_store.put(
+            future_lease,
+            None,
+            now,
+            5,
+            MAX_EXECUTION_LEASE_DURATION_SECS,
+        ),
+        Err(ExecutionError::Lease(LeaseError::LeaseNotActive))
+    ));
+
+    // 8. DispatchHorizonSnapshot.min_epochs propagates into transport appraisal during execution.
+    struct LocalSshConnector {
+        endpoint: String,
+        observed: TransportAppraisalInput,
+        ev: Sha512Digest,
+    }
+    impl AgentlessConnector for LocalSshConnector {
+        type Session = ();
+        fn transport(&self) -> ConnectorTransport {
+            ConnectorTransport::Ssh
+        }
+        fn acquire(
+            &mut self,
+            _appraisal: &VerifiedTransportAppraisal,
+            _credential: &BoundCredential,
+        ) -> Result<Self::Session, ExecutionError> {
+            Ok(())
+        }
+        fn negotiated_properties(
+            &self,
+            _session: &Self::Session,
+        ) -> Result<NegotiatedTransportProperties, ExecutionError> {
+            Ok(NegotiatedTransportProperties {
+                host_endpoint: self.endpoint.clone(),
+                observed: self.observed.clone(),
+                negotiated_ssh_algorithms: Vec::new(),
+            })
+        }
+        fn execute_step(
+            &mut self,
+            _session: &mut Self::Session,
+            _input: &AgentlessStepInput,
+        ) -> Result<ConnectorStepResult, ExecutionError> {
+            Ok(ConnectorStepResult::Applied {
+                evidence_digest: self.ev,
+            })
+        }
+        fn verify_postcondition(
+            &mut self,
+            _session: &mut Self::Session,
+            _input: &AgentlessStepInput,
+        ) -> Result<PostconditionResult, ExecutionError> {
+            Ok(PostconditionResult::Verified {
+                evidence_digest: self.ev,
+            })
+        }
+        fn release(&mut self, _session: Self::Session) {}
+    }
+
+    let ssh_profile = ConnectorProfile::new(
+        t.clone(),
+        String::from("prof-epoch-ssh"),
+        String::from("host-epoch-01"),
+        ConnectorTransport::Ssh,
+        ConnectorTransport::Ssh.required_crypto_floor(),
+        String::from("host-epoch-01.example.invalid:22"),
+        Some(pin),
+        Some(String::from("exc-epoch-ssh")),
+        None,
+        1,
+        1,
+    )?;
+    let epoch_binding = VerifiedConnectorTargetBinding::new(
+        ConnectorTransport::Ssh,
+        String::from("host-epoch-01.example.invalid:22"),
+        Some(pin),
+    )?
+    .with_transport_exception_id(String::from("exc-epoch-ssh"))?;
+    let epoch_plan = sample_plan_for_with_binding(
+        &t,
+        "s-epoch",
+        "host-epoch-01",
+        ActionKind::Observe,
+        Some(&epoch_binding),
+    )?;
+    let epoch_plan_d = try_sha512(epoch_plan.canonical_bytes())?;
+    let base_policy_epochs = TrustedEpochFloors::from_policy(&qenv.policy);
+    let ssh_exc = AgentlessTransportException::new(
+        String::from("exc-epoch-ssh"),
+        t.clone(),
+        requester.clone(),
+        ConnectorTransport::Ssh,
+        AgentlessExceptionScope::Plan {
+            plan_digest: epoch_plan_d,
+        },
+        ImpactClass::Observe,
+        now - 60,
+        now + 3_000,
+        qenv.policy.policy_digest(),
+        qenv.snapshot.snapshot_digest(),
+        base_policy_epochs,
+        None,
+        None,
+        SignatureDomain::ExecutionException,
+    )?;
+    let v_ssh_exc = verify_transport_exception_fixture(ssh_exc, &qenv, suite, now, 7200)?;
+    let classical_ssh_obs = TransportAppraisalInput {
+        tls_version: None,
+        tls_named_group: None,
+        ssh_kex_algorithm: Some(String::from("curve25519-sha256")),
+        presented_host_identity: Some(pin),
+    };
+    let epoch_app_ctx = TransportAppraisalContext {
+        tenant_id: &t,
+        crypto_profile: CryptoProfile::HybridDefenseInDepth,
+        target_id: "host-epoch-01",
+        impact_class: ImpactClass::Observe,
+        plan_digest: Some(epoch_plan_d),
+        authorized_target_set: None,
+        now_unix: now,
+        transport_exception: Some(&v_ssh_exc),
+        legacy_mechanism_exception: None,
+        min_epochs: zero_epoch_floors(),
+    };
+    let (deliv_trusted, deliv_signing) = make_delivery_keys(suite);
+    let ssh_caps = cap_set(&["exec.ssh"]);
+    for (idx, bumped_floors) in [
+        TrustedEpochFloors {
+            min_trust_epoch: base_policy_epochs.min_trust_epoch + 1,
+            ..base_policy_epochs
+        },
+        TrustedEpochFloors {
+            min_revocation_epoch: base_policy_epochs.min_revocation_epoch + 1,
+            ..base_policy_epochs
+        },
+        TrustedEpochFloors {
+            min_profile_epoch: base_policy_epochs.min_profile_epoch + 1,
+            ..base_policy_epochs
+        },
+        TrustedEpochFloors {
+            min_key_set_epoch: base_policy_epochs.min_key_set_epoch + 1,
+            ..base_policy_epochs
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let op_id = format!("op-epoch-{idx}");
+        let lease_id = format!("lease-epoch-{idx}");
+        let lease = ExecutionLease::new(
+            lease_id.clone(),
+            t.clone(),
+            op_id.clone(),
+            String::from("s-epoch"),
+            String::from("exec-epoch"),
+            LeaseEpochState {
+                campaign_epoch: 1,
+                recovery_generation: 0,
+                window: LeaseWindow {
+                    issued_at_unix: now - 100,
+                    expires_at_unix: now + 900,
+                    max_duration_secs: 1_800,
+                },
+            },
+            300,
+            false,
+        )?;
+        let deliv = sign_delivery_for_work_item(
+            "host-epoch-01",
+            ImpactClass::Observe,
+            epoch_plan_d,
+            &lease,
+            &ssh_caps,
+            None,
+            suite,
+            &deliv_signing,
+        )?;
+        let wi = WorkItem {
+            tenant_id: t.clone(),
+            operation_id: op_id.clone(),
+            step_id: String::from("s-epoch"),
+            target_id: String::from("host-epoch-01"),
+            impact_class: ImpactClass::Observe,
+            origin: WorkItemOrigin::Current,
+            payload: WorkItemPayload::Clear {
+                compiled_plan: epoch_plan.clone(),
+            },
+            lease,
+            required_capabilities: ssh_caps.clone(),
+            delivery_envelope: deliv,
+        };
+        let mut ledger = InMemoryExecutionPermitLedger::new();
+        let mut replay = ReplayGuard::new();
+        let wi_ctx = WorkItemVerificationContext {
+            local_executor_id: "exec-epoch",
+            available_capabilities: &ssh_caps,
+            impact_classifier: &ConservativeImpactClassifier,
+            crypto_profile: CryptoProfile::HybridDefenseInDepth,
+            expected_delivery_suite: suite,
+            profile_epoch: 0,
+            profile_selection: None,
+            profile_exception: None,
+            expected_trust_root: None,
+            observed_assurance_label: None,
+            delivery_trusted_keys: &deliv_trusted,
+            signature_verifier: &TestVerifier,
+            now_unix: now,
+            clock_uncertainty_secs: 5,
+            offline: false,
+            offline_elapsed_secs: 0,
+            external_horizon_unix: None,
+            min_campaign_epoch: 1,
+            min_recovery_generation: 0,
+            max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+            safety_verdict: SafetyGateVerdict::Allow,
+            quorum_bundle: None,
+        };
+        let verified = verify_work_item(&wi, &wi_ctx)?;
+        let d_ctx = DispatchHorizonContext {
+            local_executor_id: "exec-epoch",
+            now_unix: now,
+            clock_uncertainty_secs: 5,
+            offline: false,
+            offline_elapsed_secs: 0,
+            external_horizon_unix: None,
+            min_campaign_epoch: 1,
+            min_recovery_generation: 0,
+            max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+            safety_verdict: SafetyGateVerdict::Allow,
+        };
+        let permit = ConsumedExecutionPermit::consume_for_step(
+            verified,
+            "host-epoch-01",
+            OperationStepKind::NonDestructive,
+            &d_ctx,
+            &mut replay,
+            &mut ledger,
+        )?;
+        let mut rt = ExecutionRuntime::from_permit(&permit, &mut ledger)?;
+        for ev in [
+            ExecutionEvent::Evaluate,
+            ExecutionEvent::AuthorizeDirectly,
+            ExecutionEvent::IssueLease,
+        ] {
+            let _ = rt.apply_durable(ev, &mut ledger, now)?;
+        }
+        let cred = BoundCredential::new(
+            t.clone(),
+            op_id,
+            lease_id,
+            epoch_plan_d,
+            String::from("s-epoch"),
+            String::from("host-epoch-01"),
+            now - 10,
+            now + 600,
+            digest_of(b"epoch-cred")?,
+        )?;
+        let step_in = AgentlessStepInput {
+            target_id: String::from("host-epoch-01"),
+            step_id: String::from("s-epoch"),
+            impact_class: ImpactClass::Observe,
+            plan_digest: epoch_plan_d,
+            sealed_refs: None,
+        };
+        let mut conn = LocalSshConnector {
+            endpoint: String::from("host-epoch-01.example.invalid:22"),
+            observed: classical_ssh_obs.clone(),
+            ev: ev_d,
+        };
+        let mut prov = StaticDispatchProvider(DispatchHorizonSnapshot {
+            local_executor_id: String::from("exec-epoch"),
+            now_unix: now,
+            clock_uncertainty_secs: 5,
+            offline: false,
+            offline_elapsed_secs: 0,
+            external_horizon_unix: None,
+            min_campaign_epoch: 1,
+            min_recovery_generation: 0,
+            min_epochs: bumped_floors,
+            max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+            safety_verdict: SafetyGateVerdict::Allow,
+        });
+        let res = execute_agentless_step(
+            &mut conn,
+            &ssh_profile,
+            &classical_ssh_obs,
+            &epoch_app_ctx,
+            None,
+            &cred,
+            permit,
+            &mut prov,
+            &step_in,
+            &mut rt,
+            &mut ledger,
+        );
+        assert!(
+            matches!(
+                res,
+                Err(ExecutionError::CryptoProfileUnavailable {
+                    limit_id: Some(LIMIT_SSH_PQ),
+                    ..
+                })
+            ),
+            "idx={idx}: unexpected result {res:?}"
+        );
+    }
+
+    // 9. Non-destructive DisruptiveChange quorum step acquires a durable ActionEffectGuard and blocks replay.
+    let hi_binding = VerifiedConnectorTargetBinding::new(
+        ConnectorTransport::Ssh,
+        String::from("host-hi-01.example.invalid:22"),
+        Some(pin),
+    )?;
+    let hi_plan = sample_plan_for_with_binding(
+        &t,
+        "s-hi-nd",
+        "host-hi-01",
+        ActionKind::Observe,
+        Some(&hi_binding),
+    )?;
+    let hi_plan_d = try_sha512(hi_plan.canonical_bytes())?;
+    let hi_plan_256 = try_sha256(hi_plan.canonical_bytes())?;
+    let (hi_ts256, hi_ts512) = compute_target_scope_digests(&hi_plan)?;
+    let hi_p = qenv.policy.fields();
+    let hi_subject = AuthorizationSubject::new(AuthorizationSubjectInput {
+        ceremony_id: String::from("ceremony:hi-nd-1"),
+        logical_operation: String::from("op-hi-nd"),
+        nonce_b64: String::from("YWJjZGVmZ2hpamtsbW7300"),
+        tenant_id: t.clone(),
+        authority: AuthorityScope::Tenant,
+        signature_domain: SignatureDomain::TenantAuthorization,
+        plan_digest: hi_plan_256,
+        secure_plan_digest: hi_plan_d,
+        target_scope_digest: hi_ts256,
+        secure_scope_digest: hi_ts512,
+        impact_class: ImpactClass::DisruptiveChange,
+        content_digests: extract_plan_content_digests(&hi_plan)?,
+        window_digest: compute_window_digest(&hi_plan)?,
+        approval_refs: vec![String::from("CHG-HI-ND")],
+        approval_policy_revision: qenv.policy.policy_revision(),
+        requester,
+        issued_at: now - 500,
+        expires_at: now + 3_100,
+        recovery_generation: 1,
+        trust_epoch: 1,
+        revocation_epoch: 1,
+        profile_epoch: 0,
+        key_set_epoch: 1,
+        required_components: suite
+            .component_algorithms()
+            .iter()
+            .map(|s| String::from(*s))
+            .collect(),
+        approver_set_digest: qenv.snapshot.snapshot_digest(),
+        approval_policy_digest: qenv.policy.policy_digest(),
+        quorum: hi_p.quorum,
+        profile_exception_ref: None,
+        profile_selection_ref: None,
+        assurance_label: hi_p.assurance_label,
+    })?;
+    let hi_approvals = vec![
+        sign_member_approval(&hi_subject, &qenv.alice, suite, 7300)?,
+        sign_member_approval(&hi_subject, &qenv.bob, suite, 7301)?,
+    ];
+    let hi_root_binding = qenv.gov.trust_root.binding();
+    let hi_vctx = VerificationContext {
+        logical_operation: "op-hi-nd",
+        expected_authority: AuthorityScope::Tenant,
+        expected_domain: SignatureDomain::TenantAuthorization,
+        expected_approver_set_digest: qenv.snapshot.snapshot_digest(),
+        expected_approval_policy_digest: qenv.policy.policy_digest(),
+        min_epochs: TrustedEpochFloors::from_policy(&qenv.policy),
+        now,
+        impact_classifier: &ConservativeImpactClassifier,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: Some(&hi_root_binding),
+        verifier: &TestVerifier,
+    };
+    let hi_lease = ExecutionLease::new(
+        String::from("lease-hi-nd-1"),
+        t.clone(),
+        String::from("op-hi-nd"),
+        String::from("s-hi-nd"),
+        String::from("exec-hi"),
+        LeaseEpochState {
+            campaign_epoch: 1,
+            recovery_generation: 0,
+            window: LeaseWindow {
+                issued_at_unix: now - 100,
+                expires_at_unix: now + 900,
+                max_duration_secs: 1_800,
+            },
+        },
+        300,
+        false,
+    )?;
+    let hi_deliv = sign_delivery_for_work_item(
+        "host-hi-01",
+        ImpactClass::DisruptiveChange,
+        hi_plan_d,
+        &hi_lease,
+        &ssh_caps,
+        None,
+        suite,
+        &deliv_signing,
+    )?;
+    let hi_wi = WorkItem {
+        tenant_id: t.clone(),
+        operation_id: String::from("op-hi-nd"),
+        step_id: String::from("s-hi-nd"),
+        target_id: String::from("host-hi-01"),
+        impact_class: ImpactClass::DisruptiveChange,
+        origin: WorkItemOrigin::Current,
+        payload: WorkItemPayload::Clear {
+            compiled_plan: hi_plan.clone(),
+        },
+        lease: hi_lease,
+        required_capabilities: ssh_caps.clone(),
+        delivery_envelope: hi_deliv,
+    };
+    let hi_ctx = WorkItemVerificationContext {
+        local_executor_id: "exec-hi",
+        available_capabilities: &ssh_caps,
+        impact_classifier: &ConservativeImpactClassifier,
+        crypto_profile: CryptoProfile::HybridDefenseInDepth,
+        expected_delivery_suite: suite,
+        profile_epoch: 0,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: None,
+        observed_assurance_label: None,
+        delivery_trusted_keys: &deliv_trusted,
+        signature_verifier: &TestVerifier,
+        now_unix: now,
+        clock_uncertainty_secs: 5,
+        offline: false,
+        offline_elapsed_secs: 0,
+        external_horizon_unix: None,
+        min_campaign_epoch: 1,
+        min_recovery_generation: 0,
+        max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+        safety_verdict: SafetyGateVerdict::Allow,
+        quorum_bundle: Some(QuorumAuthorizationBundle {
+            subject: &hi_subject,
+            snapshot: &qenv.snapshot,
+            policy: &qenv.policy,
+            approvals: &hi_approvals,
+            verification_ctx: &hi_vctx,
+        }),
+    };
+    let hi_d_ctx = DispatchHorizonContext {
+        local_executor_id: "exec-hi",
+        now_unix: now,
+        clock_uncertainty_secs: 5,
+        offline: false,
+        offline_elapsed_secs: 0,
+        external_horizon_unix: None,
+        min_campaign_epoch: 1,
+        min_recovery_generation: 0,
+        max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+        safety_verdict: SafetyGateVerdict::Allow,
+    };
+    let mut hi_replay = ReplayGuard::new();
+    let mut hi_ledger = InMemoryExecutionPermitLedger::new();
+    let hi_verified = verify_work_item(&hi_wi, &hi_ctx)?;
+    let hi_permit = ConsumedExecutionPermit::consume_for_step(
+        hi_verified,
+        "host-hi-01",
+        OperationStepKind::NonDestructive,
+        &hi_d_ctx,
+        &mut hi_replay,
+        &mut hi_ledger,
+    )?;
+    assert_eq!(hi_permit.step_kind(), OperationStepKind::NonDestructive);
+    assert!(hi_permit.requires_effect_guard());
+    let mut hi_rt = ExecutionRuntime::from_permit(&hi_permit, &mut hi_ledger)?;
+    for ev in [
+        ExecutionEvent::Evaluate,
+        ExecutionEvent::RequireApproval,
+        ExecutionEvent::Approve,
+        ExecutionEvent::IssueLease,
+    ] {
+        let _ = hi_rt.apply_durable(ev, &mut hi_ledger, now)?;
+    }
+    let (hi_state, hi_ev) = drive_step_via_connector(
+        hi_permit,
+        &mut hi_rt,
+        &mut hi_ledger,
+        now,
+        ConnectorStepResult::Applied {
+            evidence_digest: ev_d,
+        },
+        PostconditionResult::Verified {
+            evidence_digest: ev_d,
+        },
+    )?;
+    assert_eq!(hi_state, ExecutionState::Succeeded);
+    assert_eq!(hi_ev, Some(ev_d));
+    let effect_rec = hi_ledger
+        .get_destructive_effect(&ActionEffectKey {
+            tenant_id: t.clone(),
+            operation_id: String::from("op-hi-nd"),
+            action_id: String::from("s-hi-nd"),
+            target_id: String::from("host-hi-01"),
+            plan_digest: hi_plan_d,
+        })?
+        .ok_or("expected durable ActionEffectGuard for non-destructive DisruptiveChange step")?;
+    assert!(effect_rec.status.is_irreversible());
+    assert!(effect_rec.execution_started);
+    // Rehydrating the completed non-destructive DisruptiveChange snapshot succeeds and preserves completed state.
+    let rehydrated = ExecutionRuntime::rehydrate(hi_rt.snapshot(), &hi_ledger)?;
+    assert_eq!(rehydrated.state(), ExecutionState::Succeeded);
+    // Attempting to consume a second lease for the completed DisruptiveChange step fails closed.
+    let hi_lease_2 = ExecutionLease::new(
+        String::from("lease-hi-nd-2"),
+        t.clone(),
+        String::from("op-hi-nd"),
+        String::from("s-hi-nd"),
+        String::from("exec-hi"),
+        LeaseEpochState {
+            campaign_epoch: 1,
+            recovery_generation: 0,
+            window: LeaseWindow {
+                issued_at_unix: now - 50,
+                expires_at_unix: now + 900,
+                max_duration_secs: 1_800,
+            },
+        },
+        300,
+        false,
+    )?;
+    let hi_deliv_2 = sign_delivery_for_work_item(
+        "host-hi-01",
+        ImpactClass::DisruptiveChange,
+        hi_plan_d,
+        &hi_lease_2,
+        &ssh_caps,
+        None,
+        suite,
+        &deliv_signing,
+    )?;
+    let hi_wi_2 = WorkItem {
+        tenant_id: t,
+        operation_id: String::from("op-hi-nd"),
+        step_id: String::from("s-hi-nd"),
+        target_id: String::from("host-hi-01"),
+        impact_class: ImpactClass::DisruptiveChange,
+        origin: WorkItemOrigin::Current,
+        payload: WorkItemPayload::Clear {
+            compiled_plan: hi_plan,
+        },
+        lease: hi_lease_2,
+        required_capabilities: ssh_caps.clone(),
+        delivery_envelope: hi_deliv_2,
+    };
+    let hi_verified_2 = verify_work_item(&hi_wi_2, &hi_ctx)?;
+    assert!(matches!(
+        ConsumedExecutionPermit::consume_for_step(
+            hi_verified_2,
+            "host-hi-01",
+            OperationStepKind::NonDestructive,
+            &hi_d_ctx,
+            &mut hi_replay,
+            &mut hi_ledger,
+        ),
+        Err(ExecutionError::Conflict(_))
+    ));
 
     Ok(())
 }

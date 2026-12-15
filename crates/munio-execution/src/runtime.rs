@@ -31,7 +31,7 @@ use crate::connector::{
     ActionEffectKey, ConsumedExecutionPermit, DurableDestructiveUpdate, ExecutionPermitLedger,
     OperationAuthorizationKey, OperationAuthorizationStatus, RebootCheckpointUpdate,
     RuntimeProgressWatermark, RuntimeTransitionCommit, StepPermitReplayKey,
-    VerifiedPostconditionWitness,
+    VerifiedPostconditionWitness, requires_action_effect_guard,
 };
 use crate::error::ExecutionError;
 
@@ -283,6 +283,16 @@ impl VerifiedReconciliationWitness {
         envelope: &CoSignatureEnvelope,
         ctx: &ReconciliationWitnessContext<'_>,
     ) -> Result<Self, ExecutionError> {
+        if ctx.trusted_keys.is_empty() {
+            return Err(ExecutionError::AuthDenied(
+                "reconciliation witness verification requires at least one trusted witness key",
+            ));
+        }
+        if ctx.disallowed_executor_keys.is_empty() {
+            return Err(ExecutionError::AuthDenied(
+                "reconciliation witness verification requires a non-empty disallowed executor key set",
+            ));
+        }
         for wk in ctx.trusted_keys {
             for ek in ctx.disallowed_executor_keys {
                 if wk.key_id == ek.key_id || wk.public_key == ek.public_key {
@@ -691,6 +701,7 @@ pub struct ExecutionRuntime {
     plan_digest: Sha512Digest,
     initial_state: ExecutionState,
     initial_attempt: u32,
+    effect_guarded: bool,
     machine: ExecutionMachineState,
     active_reboot_checkpoint: Option<RebootCheckpoint>,
     finalized_receipt: Option<ExecutionReceipt>,
@@ -745,6 +756,7 @@ impl ExecutionRuntime {
             plan_digest,
             initial_state: ExecutionState::Draft,
             initial_attempt: 0,
+            effect_guarded: matches!(step_kind, OperationStepKind::Destructive),
             machine: ExecutionMachineState::new(step_kind),
             active_reboot_checkpoint: None,
             finalized_receipt: None,
@@ -825,7 +837,9 @@ impl ExecutionRuntime {
             permit.step_kind(),
         )?;
 
-        if permit.step_kind() == OperationStepKind::Destructive {
+        rt.effect_guarded = permit.requires_effect_guard();
+
+        if rt.effect_guarded {
             let effect_key = ActionEffectKey {
                 tenant_id: permit.tenant_id().clone(),
                 operation_id: String::from(permit.operation_id()),
@@ -860,7 +874,7 @@ impl ExecutionRuntime {
             if effect_rec.committed_attempts >= 2 {
                 let machine = ExecutionMachineState::rehydrate(
                     ExecutionState::Authorized,
-                    OperationStepKind::Destructive,
+                    permit.step_kind(),
                     effect_rec.committed_attempts,
                     false,
                     DestructiveEffectStatus::NotStarted,
@@ -1052,6 +1066,7 @@ impl ExecutionRuntime {
                 "snapshot step_kind does not match durable operation authorization",
             ));
         }
+        let effect_guarded = requires_action_effect_guard(snapshot.step_kind, op_auth.impact_class);
 
         let (step_replay_key, durable_watermark) = if let Some(ref lid) = snapshot.lease_id {
             let replay_key = StepPermitReplayKey {
@@ -1080,9 +1095,7 @@ impl ExecutionRuntime {
                 ));
             }
             (Some(replay_key), wm)
-        } else if snapshot.step_kind == OperationStepKind::Destructive
-            || snapshot.initial_attempt > 0
-        {
+        } else if effect_guarded || snapshot.initial_attempt > 0 {
             return Err(ExecutionError::AuthDenied(
                 "destructive or recovery snapshot requires a committed lease_id",
             ));
@@ -1099,17 +1112,15 @@ impl ExecutionRuntime {
         };
 
         let mut replayed = match (
-            snapshot.step_kind,
+            effect_guarded,
             snapshot.initial_state,
             snapshot.initial_attempt,
         ) {
             (_, ExecutionState::Draft, 0) => ExecutionMachineState::new(snapshot.step_kind),
-            (OperationStepKind::Destructive, ExecutionState::Authorized, initial_attempt)
-                if initial_attempt >= 2 =>
-            {
+            (true, ExecutionState::Authorized, initial_attempt) if initial_attempt >= 2 => {
                 ExecutionMachineState::rehydrate(
                     ExecutionState::Authorized,
-                    OperationStepKind::Destructive,
+                    snapshot.step_kind,
                     initial_attempt,
                     false,
                     DestructiveEffectStatus::NotStarted,
@@ -1124,7 +1135,7 @@ impl ExecutionRuntime {
             }
         };
 
-        let destructive_guard = if snapshot.step_kind == OperationStepKind::Destructive {
+        let destructive_guard = if effect_guarded {
             let Some(rec) = permit_ledger.get_destructive_effect(&effect_key)? else {
                 return Err(ExecutionError::AuthDenied(
                     "destructive snapshot lacks a durable destructive-effect guard record",
@@ -1163,40 +1174,72 @@ impl ExecutionRuntime {
                     }
                 }
             }
+            let is_destructive = snapshot.step_kind == OperationStepKind::Destructive;
             match rec.status {
                 DestructiveEffectStatus::Completed => {
-                    if snapshot.destructive_effect != DestructiveEffectStatus::Completed
-                        || !snapshot.execution_started
-                    {
+                    let status_ok = if is_destructive {
+                        snapshot.destructive_effect == DestructiveEffectStatus::Completed
+                            && snapshot.execution_started
+                    } else {
+                        snapshot.state == ExecutionState::Succeeded
+                    };
+                    if !status_ok {
                         return Err(ExecutionError::Conflict(
                             "destructive snapshot downgrades completed durable effect guard",
                         ));
                     }
                 }
                 DestructiveEffectStatus::Applied => {
-                    if !snapshot.destructive_effect.is_irreversible() || !snapshot.execution_started
+                    if is_destructive {
+                        if !snapshot.destructive_effect.is_irreversible()
+                            || !snapshot.execution_started
+                        {
+                            return Err(ExecutionError::Conflict(
+                                "destructive snapshot downgrades applied durable effect guard",
+                            ));
+                        }
+                        if snapshot.destructive_effect != DestructiveEffectStatus::Applied {
+                            return Err(ExecutionError::Conflict(
+                                "destructive snapshot exceeds applied durable effect guard",
+                            ));
+                        }
+                    } else if !snapshot.execution_started
+                        || !matches!(
+                            snapshot.state,
+                            ExecutionState::Verifying
+                                | ExecutionState::Unknown
+                                | ExecutionState::Failed
+                                | ExecutionState::Expired
+                                | ExecutionState::Canceled
+                        )
                     {
                         return Err(ExecutionError::Conflict(
-                            "destructive snapshot downgrades applied durable effect guard",
-                        ));
-                    }
-                    if snapshot.destructive_effect != DestructiveEffectStatus::Applied {
-                        return Err(ExecutionError::Conflict(
-                            "destructive snapshot exceeds applied durable effect guard",
+                            "effect-guarded snapshot conflicts with applied durable effect guard",
                         ));
                     }
                 }
                 DestructiveEffectStatus::PotentiallyApplied => {
-                    let expected_snapshot_effect = if rec.execution_started {
-                        DestructiveEffectStatus::PotentiallyApplied
-                    } else {
-                        DestructiveEffectStatus::NotStarted
-                    };
-                    if snapshot.execution_started != rec.execution_started
-                        || snapshot.destructive_effect != expected_snapshot_effect
+                    if is_destructive {
+                        let expected_snapshot_effect = if rec.execution_started {
+                            DestructiveEffectStatus::PotentiallyApplied
+                        } else {
+                            DestructiveEffectStatus::NotStarted
+                        };
+                        if snapshot.execution_started != rec.execution_started
+                            || snapshot.destructive_effect != expected_snapshot_effect
+                        {
+                            return Err(ExecutionError::Conflict(
+                                "destructive snapshot conflicts with durable potentially-applied effect guard",
+                            ));
+                        }
+                    } else if snapshot.execution_started != rec.execution_started
+                        || matches!(
+                            snapshot.state,
+                            ExecutionState::Verifying | ExecutionState::Succeeded
+                        )
                     {
                         return Err(ExecutionError::Conflict(
-                            "destructive snapshot conflicts with durable potentially-applied effect guard",
+                            "effect-guarded snapshot conflicts with durable potentially-applied effect guard",
                         ));
                     }
                 }
@@ -1276,9 +1319,7 @@ impl ExecutionRuntime {
                         "reboot checkpoint created_at_unix must match final RequestReboot transition timestamp",
                     ));
                 }
-                if snapshot.step_kind == OperationStepKind::Destructive
-                    && cp.resume_binding_digest.is_none()
-                {
+                if effect_guarded && cp.resume_binding_digest.is_none() {
                     return Err(ExecutionError::Validation(
                         "destructive awaiting-reboot checkpoint requires a connector resume_binding_digest",
                     ));
@@ -1335,7 +1376,7 @@ impl ExecutionRuntime {
                         "reconcile-to-not-applied transition history requires an evidence digest",
                     ));
                 };
-                if snapshot.step_kind == OperationStepKind::Destructive {
+                if effect_guarded {
                     let Some(durable_rec) =
                         permit_ledger.get_reconciliation_decision(&effect_key, rec.attempt)?
                     else {
@@ -1397,8 +1438,11 @@ impl ExecutionRuntime {
                     "only reconcile-to-not-applied and postconditions-verified transitions may carry evidence digests",
                 ));
             }
-            if snapshot.step_kind == OperationStepKind::Destructive
-                && rec.event == ExecutionEvent::Retry
+            if effect_guarded
+                && matches!(
+                    rec.event,
+                    ExecutionEvent::Retry | ExecutionEvent::SafetyCleared
+                )
             {
                 return Err(ExecutionError::Conflict(
                     "destructive retries require a fresh consumed permit via ExecutionRuntime::from_permit",
@@ -1526,6 +1570,7 @@ impl ExecutionRuntime {
             plan_digest: snapshot.plan_digest,
             initial_state: snapshot.initial_state,
             initial_attempt: snapshot.initial_attempt,
+            effect_guarded,
             machine,
             active_reboot_checkpoint: snapshot.active_reboot_checkpoint,
             finalized_receipt: snapshot.finalized_receipt,
@@ -1533,6 +1578,13 @@ impl ExecutionRuntime {
             last_committed_history_digest: durable_watermark.map(|wm| wm.history_digest),
             verified_postcondition_digest,
         })
+    }
+
+    /// Returns `true` when this runtime is protected by a lease-independent durable action-effect
+    /// guard (true for all destructive steps and all quorum-requiring impact classes).
+    #[must_use]
+    pub(crate) const fn is_effect_guarded(&self) -> bool {
+        self.effect_guarded
     }
 
     /// Current execution lifecycle state.
@@ -1660,8 +1712,8 @@ impl ExecutionRuntime {
                 "verification transitions must be driven by the verified execution connector",
             ));
         }
-        if self.machine.step_kind() == OperationStepKind::Destructive {
-            if event == ExecutionEvent::Retry {
+        if self.effect_guarded {
+            if matches!(event, ExecutionEvent::Retry | ExecutionEvent::SafetyCleared) {
                 return Err(ExecutionError::Conflict(
                     "destructive retries require a fresh consumed permit via ExecutionRuntime::from_permit",
                 ));
@@ -1736,9 +1788,22 @@ impl ExecutionRuntime {
         self.ensure_history_capacity(1)?;
         let from = self.machine.state();
         let next = step(self.machine, event)?;
-        let destructive_update = if self.machine.step_kind() == OperationStepKind::Destructive
-            && next.destructive_effect().is_irreversible()
-        {
+        let advance_status = if self.machine.step_kind() == OperationStepKind::Destructive {
+            next.destructive_effect()
+                .is_irreversible()
+                .then_some(next.destructive_effect())
+        } else if self.effect_guarded {
+            if next.state() == ExecutionState::Succeeded {
+                Some(DestructiveEffectStatus::Completed)
+            } else if next.state() == ExecutionState::Verifying {
+                Some(DestructiveEffectStatus::Applied)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let destructive_update = if let Some(status) = advance_status {
             let Some(ref lid) = self.lease_id else {
                 return Err(ExecutionError::Conflict(
                     "destructive runtime lacks a bound lease_id",
@@ -1747,7 +1812,7 @@ impl ExecutionRuntime {
             Some(DurableDestructiveUpdate::Advance {
                 effect_key: self.action_effect_key(),
                 lease_id: lid.as_str(),
-                status: next.destructive_effect(),
+                status,
             })
         } else {
             None
@@ -1853,12 +1918,11 @@ impl ExecutionRuntime {
         let from = self.machine.state();
         let next = step(self.machine, ExecutionEvent::PostconditionsVerified)?;
         let lease_id_owned = step_key.lease_id.clone();
-        let destructive_update = if next.destructive_effect() == DestructiveEffectStatus::Completed
-        {
+        let destructive_update = if self.effect_guarded {
             Some(DurableDestructiveUpdate::Advance {
                 effect_key: self.action_effect_key(),
                 lease_id: lease_id_owned.as_str(),
-                status: next.destructive_effect(),
+                status: DestructiveEffectStatus::Completed,
             })
         } else {
             None
@@ -1912,7 +1976,7 @@ impl ExecutionRuntime {
         permit_ledger: &mut dyn ExecutionPermitLedger,
         now_unix: u64,
     ) -> Result<ExecutionState, ExecutionError> {
-        if self.machine.step_kind() != OperationStepKind::Destructive {
+        if !self.effect_guarded {
             return Err(ExecutionError::Conflict(
                 "start_destructive is only valid for destructive execution runtimes",
             ));
@@ -1973,13 +2037,20 @@ impl ExecutionRuntime {
 
     /// Record post-start uncertainty (`Start` followed by `ConnectionLost` -> [`ExecutionState::Unknown`])
     /// when a destructive start marker was durably persisted despite an error returned by
-    /// `commit_runtime_transition`, keeping the in-memory runtime aligned with the durable guard.
+    /// `commit_runtime_transition`, keeping the in-memory runtime aligned with the durable guard
+    /// while preserving strict runtime-history compare-and-swap semantics.
     pub(crate) fn record_uncertain_destructive_start(
         &mut self,
         permit_ledger: &mut dyn ExecutionPermitLedger,
-        now_unix: u64,
+        start_ts: u64,
+        failure_ts: u64,
     ) -> Result<ExecutionState, ExecutionError> {
-        self.ensure_monotonic_timestamp(now_unix)?;
+        if failure_ts < start_ts {
+            return Err(ExecutionError::Validation(
+                "uncertain destructive start failure timestamp must not precede start timestamp",
+            ));
+        }
+        self.ensure_monotonic_timestamp(start_ts)?;
         self.ensure_history_capacity(2)?;
         let from_start = self.machine.state();
         let started = step(self.machine, ExecutionEvent::Start)?;
@@ -1989,7 +2060,7 @@ impl ExecutionRuntime {
             event: ExecutionEvent::Start,
             to: started.state(),
             attempt: started.attempt(),
-            recorded_at_unix: now_unix,
+            recorded_at_unix: start_ts,
             evidence_digest: None,
         };
         let lost_record = TransitionRecord {
@@ -1997,15 +2068,36 @@ impl ExecutionRuntime {
             event: ExecutionEvent::ConnectionLost,
             to: unknown.state(),
             attempt: unknown.attempt(),
-            recorded_at_unix: now_unix,
+            recorded_at_unix: failure_ts,
             evidence_digest: None,
         };
         let extra = [start_record, lost_record];
         let mut committed_digest = self.last_committed_history_digest;
         if let Some(step_key) = self.step_replay_key() {
-            let durable_prev_digest = permit_ledger
-                .get_runtime_progress(&step_key)?
-                .map(|w| w.history_digest);
+            let expected_post_start_digest = compute_runtime_history_digest_with_extra(
+                self.initial_state,
+                self.initial_attempt,
+                &self.history,
+                core::slice::from_ref(&extra[0]),
+            )?;
+            let durable_wm = permit_ledger.get_runtime_progress(&step_key)?;
+            let previous_history_digest = match (durable_wm, self.last_committed_history_digest) {
+                (None, None) => None,
+                (Some(wm), Some(local)) if wm.history_digest == local => Some(local),
+                (Some(wm), _)
+                    if wm.history_digest == expected_post_start_digest
+                        && wm.history_len == self.history.len().saturating_add(1)
+                        && wm.last_state == started.state()
+                        && wm.attempt == started.attempt() =>
+                {
+                    Some(expected_post_start_digest)
+                }
+                _ => {
+                    return Err(ExecutionError::Conflict(
+                        "durable runtime history diverged from local history before uncertain destructive start reconciliation",
+                    ));
+                }
+            };
             let history_digest = compute_runtime_history_digest_with_extra(
                 self.initial_state,
                 self.initial_attempt,
@@ -2022,7 +2114,7 @@ impl ExecutionRuntime {
                 step_key,
                 destructive_update: None,
                 reboot_checkpoint: RebootCheckpointUpdate::None,
-                previous_history_digest: durable_prev_digest,
+                previous_history_digest,
                 watermark: wm,
             })?;
             committed_digest = Some(history_digest);
@@ -2135,10 +2227,18 @@ impl ExecutionRuntime {
         &self,
         permit_ledger: &mut dyn ExecutionPermitLedger,
     ) -> Result<(), ExecutionError> {
-        if self.machine.step_kind() != OperationStepKind::Destructive {
+        if !self.effect_guarded {
             return Ok(());
         }
-        let status = self.machine.destructive_effect();
+        let status = if self.machine.step_kind() == OperationStepKind::Destructive {
+            self.machine.destructive_effect()
+        } else if self.machine.state() == ExecutionState::Succeeded {
+            DestructiveEffectStatus::Completed
+        } else if self.machine.state() == ExecutionState::Verifying {
+            DestructiveEffectStatus::Applied
+        } else {
+            DestructiveEffectStatus::NotStarted
+        };
         if !status.is_irreversible() {
             return Ok(());
         }
@@ -2212,7 +2312,7 @@ impl ExecutionRuntime {
         permit_ledger: &mut dyn ExecutionPermitLedger,
         now_unix: u64,
     ) -> Result<&RebootCheckpoint, ExecutionError> {
-        if self.machine.step_kind() == OperationStepKind::Destructive {
+        if self.effect_guarded {
             return Err(ExecutionError::Conflict(
                 "destructive reboot transitions must be driven by the verified execution connector",
             ));
@@ -2239,9 +2339,7 @@ impl ExecutionRuntime {
                 "checkpoint_id must be a canonical identifier",
             ));
         }
-        if self.machine.step_kind() == OperationStepKind::Destructive
-            && resume_binding_digest.is_none()
-        {
+        if self.effect_guarded && resume_binding_digest.is_none() {
             return Err(ExecutionError::Validation(
                 "destructive reboot checkpoint requires a connector resume_binding_digest",
             ));
@@ -2324,7 +2422,7 @@ impl ExecutionRuntime {
         permit_ledger: &mut dyn ExecutionPermitLedger,
         now_unix: u64,
     ) -> Result<ExecutionState, ExecutionError> {
-        if self.machine.step_kind() == OperationStepKind::Destructive {
+        if self.effect_guarded {
             return Err(ExecutionError::Conflict(
                 "destructive reboot transitions must be driven by the verified execution connector",
             ));
@@ -2388,9 +2486,7 @@ impl ExecutionRuntime {
                 ));
             }
             let lease_id = step_key.lease_id.clone();
-            let destructive_update = if self.machine.step_kind() == OperationStepKind::Destructive
-                && effect_already_applied
-            {
+            let destructive_update = if self.effect_guarded && effect_already_applied {
                 Some(DurableDestructiveUpdate::Advance {
                     effect_key: self.action_effect_key(),
                     lease_id: lease_id.as_str(),
@@ -3255,6 +3351,477 @@ mod tests {
                 ))
             ));
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn uncertain_start_sync_effect_and_finalize_guard_branches() -> Result<(), ExecutionError> {
+        use crate::connector::ActionEffectKey;
+
+        let tenant = TenantId::from_bytes([0x71; 16]);
+        let plan_digest = Sha512Digest::from_bytes([0x72; 64]);
+        let ev_d = Sha512Digest::from_bytes([0x73; 64]);
+        let now = 1_700_001_000_u64;
+
+        // 1. `record_uncertain_destructive_start`:
+        //    (a) failure_ts < start_ts rejected.
+        //    (b) (None, None) fresh ledger watermark path succeeds -> Unknown.
+        //    (c) (Some(wm), _) matching expected post-start watermark reconciles -> Unknown.
+        //    (d) diverged durable watermark fails closed with Conflict.
+        let make_staged_destructive =
+            |op_id: &str,
+             lease_id: &str|
+             -> Result<(ExecutionRuntime, StepPermitReplayKey), ExecutionError> {
+                let step_key = StepPermitReplayKey {
+                    tenant_id: tenant.clone(),
+                    operation_id: String::from(op_id),
+                    step_id: String::from("s-1"),
+                    target_id: String::from("host-01"),
+                    plan_digest,
+                    lease_id: String::from(lease_id),
+                };
+                let mut rt = ExecutionRuntime::new(
+                    tenant.clone(),
+                    String::from(op_id),
+                    String::from("s-1"),
+                    String::from("host-01"),
+                    Some(String::from(lease_id)),
+                    plan_digest,
+                    OperationStepKind::Destructive,
+                )?;
+                let _ = rt.apply_internal(ExecutionEvent::Evaluate, now)?;
+                let _ = rt.apply_internal(ExecutionEvent::RequireApproval, now)?;
+                let _ = rt.apply_internal(ExecutionEvent::Approve, now)?;
+                let _ = rt.apply_internal(ExecutionEvent::IssueLease, now + 1)?;
+                let _ = rt.apply_internal(ExecutionEvent::StageInputs, now + 2)?;
+                Ok((rt, step_key))
+            };
+
+        // (a) failure_ts < start_ts
+        let (mut rt_ts, sk_ts) = make_staged_destructive("op-unc-ts", "lease-unc-ts")?;
+        let mut ledger = InMemoryExecutionPermitLedger::new();
+        ledger.reserve_step_permit(&sk_ts)?;
+        ledger.commit_step_permit(&sk_ts)?;
+        assert!(matches!(
+            rt_ts.record_uncertain_destructive_start(&mut ledger, now + 5, now + 4),
+            Err(ExecutionError::Validation(
+                "uncertain destructive start failure timestamp must not precede start timestamp"
+            ))
+        ));
+
+        // (b) (None, None) watermark branch
+        assert_eq!(
+            rt_ts.record_uncertain_destructive_start(&mut ledger, now + 5, now + 6)?,
+            ExecutionState::Unknown
+        );
+        assert_eq!(rt_ts.state(), ExecutionState::Unknown);
+
+        // (c) (Some(wm), _) matching expected_post_start_digest reconciles cleanly
+        let (mut rt_post, sk_post) = make_staged_destructive("op-unc-post", "lease-unc-post")?;
+        ledger.reserve_step_permit(&sk_post)?;
+        ledger.commit_step_permit(&sk_post)?;
+        let start_rec = TransitionRecord {
+            from: ExecutionState::Staged,
+            event: ExecutionEvent::Start,
+            to: ExecutionState::Running,
+            attempt: 1,
+            recorded_at_unix: now + 5,
+            evidence_digest: None,
+        };
+        let post_start_digest = compute_runtime_history_digest_with_extra(
+            rt_post.initial_state,
+            rt_post.initial_attempt,
+            &rt_post.history,
+            core::slice::from_ref(&start_rec),
+        )?;
+        ledger.record_runtime_progress(
+            &sk_post,
+            RuntimeProgressWatermark {
+                attempt: 1,
+                history_len: rt_post.history.len() + 1,
+                last_state: ExecutionState::Running,
+                history_digest: post_start_digest,
+            },
+        )?;
+        assert_eq!(
+            rt_post.record_uncertain_destructive_start(&mut ledger, now + 5, now + 6)?,
+            ExecutionState::Unknown
+        );
+
+        // (d) Diverged durable watermark fails closed
+        let (mut rt_div, sk_div) = make_staged_destructive("op-unc-div", "lease-unc-div")?;
+        ledger.reserve_step_permit(&sk_div)?;
+        ledger.commit_step_permit(&sk_div)?;
+        ledger.record_runtime_progress(
+            &sk_div,
+            RuntimeProgressWatermark {
+                attempt: 1,
+                history_len: rt_div.history.len() + 1,
+                last_state: ExecutionState::Running,
+                history_digest: Sha512Digest::from_bytes([0xee; 64]),
+            },
+        )?;
+        assert!(matches!(
+            rt_div.record_uncertain_destructive_start(&mut ledger, now + 5, now + 6),
+            Err(ExecutionError::Conflict(
+                "durable runtime history diverged from local history before uncertain destructive start reconciliation"
+            ))
+        ));
+
+        // 2. `sync_destructive_effect` on non-destructive effect-guarded runtimes:
+        //    - non-verifying/non-succeeded state -> no-op Ok(())
+        //    - Verifying -> advances effect guard to Applied
+        //    - Succeeded -> advances effect guard to Completed
+        //    - missing lease_id while irreversible -> Conflict
+        let eff_nd = ActionEffectKey {
+            tenant_id: tenant.clone(),
+            operation_id: String::from("op-sync-nd"),
+            action_id: String::from("s-1"),
+            target_id: String::from("host-01"),
+            plan_digest,
+        };
+        let sk_nd = StepPermitReplayKey {
+            tenant_id: tenant.clone(),
+            operation_id: String::from("op-sync-nd"),
+            step_id: String::from("s-1"),
+            target_id: String::from("host-01"),
+            plan_digest,
+            lease_id: String::from("lease-sync-nd"),
+        };
+        ledger.reserve_step_permit(&sk_nd)?;
+        ledger.reserve_destructive_effect(&eff_nd, "lease-sync-nd")?;
+        let _ =
+            ledger.commit_step_permit_and_destructive_effect(&sk_nd, &eff_nd, "lease-sync-nd")?;
+        let _ = ledger.bind_destructive_runtime(&eff_nd, "lease-sync-nd")?;
+
+        let mut rt_eg = ExecutionRuntime::new(
+            tenant.clone(),
+            String::from("op-sync-nd"),
+            String::from("s-1"),
+            String::from("host-01"),
+            Some(String::from("lease-sync-nd")),
+            plan_digest,
+            OperationStepKind::NonDestructive,
+        )?;
+        rt_eg.effect_guarded = true;
+        let _ = rt_eg.apply_internal(ExecutionEvent::Evaluate, now)?;
+        let _ = rt_eg.apply_internal(ExecutionEvent::RequireApproval, now)?;
+        let _ = rt_eg.apply_internal(ExecutionEvent::Approve, now)?;
+        let _ = rt_eg.apply_internal(ExecutionEvent::IssueLease, now + 1)?;
+        let _ = rt_eg.apply_internal(ExecutionEvent::StageInputs, now + 2)?;
+        let _ = rt_eg.apply_internal(ExecutionEvent::Start, now + 3)?;
+        // Running -> NotStarted -> Ok(()) without advancing durable guard.
+        rt_eg.sync_destructive_effect(&mut ledger)?;
+        assert_eq!(
+            ledger.get_destructive_effect(&eff_nd)?.map(|r| r.status),
+            Some(DestructiveEffectStatus::PotentiallyApplied)
+        );
+        // Verifying -> Applied (requires durable execution_started latch first)
+        ledger.mark_destructive_started(&eff_nd, "lease-sync-nd", 1)?;
+        let _ = rt_eg.apply_internal(ExecutionEvent::BeginVerify, now + 4)?;
+        rt_eg.sync_destructive_effect(&mut ledger)?;
+        assert_eq!(
+            ledger.get_destructive_effect(&eff_nd)?.map(|r| r.status),
+            Some(DestructiveEffectStatus::Applied)
+        );
+        // Missing lease_id while effect_guarded & irreversible -> Conflict
+        let saved_lease = rt_eg.lease_id.take();
+        assert!(matches!(
+            rt_eg.sync_destructive_effect(&mut ledger),
+            Err(ExecutionError::Conflict(
+                "destructive runtime lacks a bound lease_id"
+            ))
+        ));
+        rt_eg.lease_id = saved_lease;
+        // Succeeded -> Completed
+        let _ = rt_eg.apply_internal_with_evidence(
+            ExecutionEvent::PostconditionsVerified,
+            Some(ev_d),
+            now + 5,
+        )?;
+        rt_eg.verified_postcondition_digest = Some(ev_d);
+        rt_eg.sync_destructive_effect(&mut ledger)?;
+        assert_eq!(
+            ledger.get_destructive_effect(&eff_nd)?.map(|r| r.status),
+            Some(DestructiveEffectStatus::Completed)
+        );
+
+        // 3. `finalize_receipt` / `finalize_receipt_inner` / `finalize_receipt_durable`:
+        //    - permit-backed runtime without durable permit ledger -> Conflict
+        //    - permit-backed runtime with missing durable watermark -> Conflict
+        assert!(matches!(
+            rt_eg.finalize_receipt(ev_d, now + 6),
+            Err(ExecutionError::Conflict(
+                "permit-backed execution runtimes must use finalize_receipt_durable with an ExecutionPermitLedger"
+            ))
+        ));
+        assert!(matches!(
+            rt_eg.finalize_receipt_inner(ev_d, None, now + 6),
+            Err(ExecutionError::Conflict(
+                "permit-backed execution runtimes require a durable permit ledger to finalize receipts"
+            ))
+        ));
+        assert!(matches!(
+            rt_eg.finalize_receipt_durable(ev_d, &mut ledger, now + 6),
+            Err(ExecutionError::Conflict(
+                "cannot finalize execution receipt without durable runtime progress watermark"
+            ))
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn non_destructive_effect_guarded_durable_progress_and_rehydrate_checks()
+    -> Result<(), ExecutionError> {
+        use crate::connector::{OperationAuthorizationRecord, OperationAuthorizationStatus};
+        use crate::work_item::{SignedAuthorizationBounds, VerifiedPlanAction};
+        use alloc::collections::BTreeMap;
+        use munio_approver_verify::subject::ImpactClass;
+        use munio_contracts::plan::ActionKind;
+
+        let tenant = TenantId::parse("22222222-2222-4222-8222-222222222222")
+            .map_err(|_| ExecutionError::Validation("invalid test tenant"))?;
+        let plan_digest =
+            try_sha512(b"nd-eg-plan").map_err(|_| ExecutionError::Validation("digest failed"))?;
+        let now = 1_700_000_500_u64;
+
+        let eff_nd = ActionEffectKey {
+            tenant_id: tenant.clone(),
+            operation_id: String::from("op-nd-dur"),
+            action_id: String::from("s-1"),
+            target_id: String::from("host-01"),
+            plan_digest,
+        };
+        let sk_nd = StepPermitReplayKey {
+            tenant_id: tenant.clone(),
+            operation_id: String::from("op-nd-dur"),
+            step_id: String::from("s-1"),
+            target_id: String::from("host-01"),
+            plan_digest,
+            lease_id: String::from("lease-nd-dur"),
+        };
+
+        let make_rehydrate_ledger =
+            |durable_status: DestructiveEffectStatus,
+             wm_snap: Option<&ExecutionRuntimeSnapshot>|
+             -> Result<InMemoryExecutionPermitLedger, ExecutionError> {
+                let mut l = InMemoryExecutionPermitLedger::new();
+                let mut actions = BTreeMap::new();
+                actions.insert(
+                    String::from("s-1"),
+                    VerifiedPlanAction::for_test(
+                        String::from("s-1"),
+                        String::from("host-01"),
+                        ActionKind::Converge,
+                        ImpactClass::DisruptiveChange,
+                        OperationStepKind::NonDestructive,
+                    ),
+                );
+                let op_key = OperationAuthorizationKey {
+                    tenant_id: tenant.clone(),
+                    operation_id: String::from("op-nd-dur"),
+                    plan_digest,
+                };
+                l.stage_pending_operation_authorization(OperationAuthorizationRecord {
+                    key: op_key.clone(),
+                    impact_class: ImpactClass::DisruptiveChange,
+                    auth_bounds: SignedAuthorizationBounds::unbounded_for_test(),
+                    approved_actions: actions,
+                    quorum_replay_key: None,
+                    quorum_consumed_at_unix: None,
+                    status: OperationAuthorizationStatus::Pending,
+                })?;
+                l.finalize_operation_authorization(&op_key, None)?;
+                l.reserve_step_permit(&sk_nd)?;
+                l.reserve_destructive_effect(&eff_nd, "lease-nd-dur")?;
+                let _ =
+                    l.commit_step_permit_and_destructive_effect(&sk_nd, &eff_nd, "lease-nd-dur")?;
+                let _ = l.bind_destructive_runtime(&eff_nd, "lease-nd-dur")?;
+                l.mark_destructive_started(&eff_nd, "lease-nd-dur", 1)?;
+                match durable_status {
+                    DestructiveEffectStatus::PotentiallyApplied => {}
+                    DestructiveEffectStatus::Applied => {
+                        l.advance_destructive_effect(
+                            &eff_nd,
+                            "lease-nd-dur",
+                            DestructiveEffectStatus::Applied,
+                        )?;
+                    }
+                    DestructiveEffectStatus::Completed => {
+                        l.advance_destructive_effect(
+                            &eff_nd,
+                            "lease-nd-dur",
+                            DestructiveEffectStatus::Applied,
+                        )?;
+                        l.advance_destructive_effect(
+                            &eff_nd,
+                            "lease-nd-dur",
+                            DestructiveEffectStatus::Completed,
+                        )?;
+                    }
+                    DestructiveEffectStatus::NotStarted => {}
+                }
+                if let Some(snap) = wm_snap {
+                    let history_digest = compute_runtime_history_digest_with_extra(
+                        snap.initial_state,
+                        snap.initial_attempt,
+                        &snap.history,
+                        &[],
+                    )?;
+                    l.record_runtime_progress(
+                        &sk_nd,
+                        RuntimeProgressWatermark {
+                            attempt: snap.attempt,
+                            history_len: snap.history.len(),
+                            last_state: snap.state,
+                            history_digest,
+                        },
+                    )?;
+                }
+                Ok(l)
+            };
+
+        let mut ledger = make_rehydrate_ledger(DestructiveEffectStatus::PotentiallyApplied, None)?;
+        let mut rt = ExecutionRuntime::new(
+            tenant.clone(),
+            String::from("op-nd-dur"),
+            String::from("s-1"),
+            String::from("host-01"),
+            Some(String::from("lease-nd-dur")),
+            plan_digest,
+            OperationStepKind::NonDestructive,
+        )?;
+        rt.effect_guarded = true;
+        let _ = rt.apply_with_durable_progress(ExecutionEvent::Evaluate, &mut ledger, now)?;
+        let _ =
+            rt.apply_with_durable_progress(ExecutionEvent::RequireApproval, &mut ledger, now)?;
+        let _ = rt.apply_with_durable_progress(ExecutionEvent::Approve, &mut ledger, now)?;
+        let _ = rt.apply_with_durable_progress(ExecutionEvent::IssueLease, &mut ledger, now + 1)?;
+        let _ =
+            rt.apply_with_durable_progress(ExecutionEvent::StageInputs, &mut ledger, now + 2)?;
+        let _ = rt.apply_with_durable_progress(ExecutionEvent::Start, &mut ledger, now + 3)?;
+
+        // Durable guard is still PotentiallyApplied while Running.
+        assert_eq!(
+            ledger.get_destructive_effect(&eff_nd)?.map(|r| r.status),
+            Some(DestructiveEffectStatus::PotentiallyApplied)
+        );
+        let running_snap = rt.snapshot();
+        // Valid rehydrate while PotentiallyApplied + Running (execution_started matches durable latch).
+        let pa_valid_ledger = make_rehydrate_ledger(
+            DestructiveEffectStatus::PotentiallyApplied,
+            Some(&running_snap),
+        )?;
+        assert_eq!(
+            ExecutionRuntime::rehydrate(running_snap.clone(), &pa_valid_ledger)?.state(),
+            ExecutionState::Running
+        );
+        // PotentiallyApplied rejects execution_started mismatch (false vs true).
+        let mut wrong_started_snap = running_snap.clone();
+        wrong_started_snap.execution_started = false;
+        let pa_wrong_started_ledger = make_rehydrate_ledger(
+            DestructiveEffectStatus::PotentiallyApplied,
+            Some(&wrong_started_snap),
+        )?;
+        assert!(matches!(
+            ExecutionRuntime::rehydrate(wrong_started_snap, &pa_wrong_started_ledger),
+            Err(ExecutionError::Conflict(
+                "effect-guarded snapshot conflicts with durable potentially-applied effect guard"
+            ))
+        ));
+        // PotentiallyApplied rejects Verifying snapshot even when execution_started matches.
+        let mut premature_verifying_snap = running_snap;
+        premature_verifying_snap.state = ExecutionState::Verifying;
+        let pa_verifying_ledger = make_rehydrate_ledger(
+            DestructiveEffectStatus::PotentiallyApplied,
+            Some(&premature_verifying_snap),
+        )?;
+        assert!(matches!(
+            ExecutionRuntime::rehydrate(premature_verifying_snap, &pa_verifying_ledger),
+            Err(ExecutionError::Conflict(
+                "effect-guarded snapshot conflicts with durable potentially-applied effect guard"
+            ))
+        ));
+
+        // Transition Running -> Verifying via apply_with_durable_progress must advance durable guard to Applied.
+        assert_eq!(
+            rt.apply_with_durable_progress(ExecutionEvent::BeginVerify, &mut ledger, now + 4)?,
+            ExecutionState::Verifying
+        );
+        assert_eq!(
+            ledger.get_destructive_effect(&eff_nd)?.map(|r| r.status),
+            Some(DestructiveEffectStatus::Applied)
+        );
+        let verifying_snap = rt.snapshot();
+        let applied_valid_ledger =
+            make_rehydrate_ledger(DestructiveEffectStatus::Applied, Some(&verifying_snap))?;
+        // Valid rehydrate while Applied + Verifying.
+        assert_eq!(
+            ExecutionRuntime::rehydrate(verifying_snap.clone(), &applied_valid_ledger)?.state(),
+            ExecutionState::Verifying
+        );
+        // Applied rejects execution_started == false even when state is Failed.
+        let mut applied_not_started = verifying_snap.clone();
+        applied_not_started.state = ExecutionState::Failed;
+        applied_not_started.execution_started = false;
+        let applied_not_started_ledger =
+            make_rehydrate_ledger(DestructiveEffectStatus::Applied, Some(&applied_not_started))?;
+        assert!(matches!(
+            ExecutionRuntime::rehydrate(applied_not_started, &applied_not_started_ledger),
+            Err(ExecutionError::Conflict(
+                "effect-guarded snapshot conflicts with applied durable effect guard"
+            ))
+        ));
+        // Applied rejects Running snapshot even when execution_started == true.
+        let mut applied_running = verifying_snap;
+        applied_running.state = ExecutionState::Running;
+        let applied_running_ledger =
+            make_rehydrate_ledger(DestructiveEffectStatus::Applied, Some(&applied_running))?;
+        assert!(matches!(
+            ExecutionRuntime::rehydrate(applied_running, &applied_running_ledger),
+            Err(ExecutionError::Conflict(
+                "effect-guarded snapshot conflicts with applied durable effect guard"
+            ))
+        ));
+
+        // Transition Verifying -> Succeeded via apply_with_durable_progress must advance durable guard to Completed.
+        assert_eq!(
+            rt.apply_with_durable_progress(
+                ExecutionEvent::PostconditionsVerified,
+                &mut ledger,
+                now + 5,
+            )?,
+            ExecutionState::Succeeded
+        );
+        assert_eq!(
+            ledger.get_destructive_effect(&eff_nd)?.map(|r| r.status),
+            Some(DestructiveEffectStatus::Completed)
+        );
+        let mut succeeded_snap = rt.snapshot();
+        if let Some(last) = succeeded_snap.history.last_mut() {
+            last.evidence_digest = Some(plan_digest);
+        }
+        let completed_valid_ledger =
+            make_rehydrate_ledger(DestructiveEffectStatus::Completed, Some(&succeeded_snap))?;
+        assert_eq!(
+            ExecutionRuntime::rehydrate(succeeded_snap.clone(), &completed_valid_ledger)?.state(),
+            ExecutionState::Succeeded
+        );
+        // Completed rejects non-Succeeded snapshot.
+        let mut completed_downgrade = succeeded_snap;
+        completed_downgrade.state = ExecutionState::Verifying;
+        let completed_downgrade_ledger = make_rehydrate_ledger(
+            DestructiveEffectStatus::Completed,
+            Some(&completed_downgrade),
+        )?;
+        assert!(matches!(
+            ExecutionRuntime::rehydrate(completed_downgrade, &completed_downgrade_ledger),
+            Err(ExecutionError::Conflict(
+                "destructive snapshot downgrades completed durable effect guard"
+            ))
+        ));
 
         Ok(())
     }

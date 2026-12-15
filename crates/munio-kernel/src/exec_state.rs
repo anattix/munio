@@ -663,15 +663,20 @@ pub enum ExecutionEvent {
     /// satisfied (`draft`/`evaluated`/`awaiting-approval`/`authorized`/`leased`/`staged`).
     Retry = 21,
     /// Durable receipt reconciliation proved an uncertain destructive attempt (`PotentiallyApplied`)
-    /// never applied its effect on target (`unknown -> failed`, or `expired -> failed` when
-    /// `execution_started` is true), clearing the uncertain latch so an explicit retry may proceed.
+    /// never applied its effect on target (`unknown -> failed`, or `expired|failed|blocked|safety-unknown`
+    /// when `execution_started` is true), clearing the uncertain latch so an explicit retry may proceed.
     /// Forbidden once `Applied` or `Completed`.
     ReconcileToNotApplied = 22,
+    /// Explicit safety-gate clearance exiting `blocked` or `safety-unknown`, capping any prior
+    /// `staged` prerequisite back to `leased` so inputs must be re-staged before `start`, and
+    /// advancing the attempt counter when already authorized. Forbidden for destructive steps while
+    /// an effect latch blocks re-execution.
+    SafetyCleared = 23,
 }
 
 impl ExecutionEvent {
-    /// All 23 events in discriminant order.
-    pub const ALL: [Self; 23] = [
+    /// All 24 events in discriminant order.
+    pub const ALL: [Self; 24] = [
         Self::Evaluate,
         Self::RequireApproval,
         Self::AuthorizeDirectly,
@@ -695,9 +700,10 @@ impl ExecutionEvent {
         Self::Cancel,
         Self::Retry,
         Self::ReconcileToNotApplied,
+        Self::SafetyCleared,
     ];
 
-    /// Convert from discriminant `0..23`.
+    /// Convert from discriminant `0..24`.
     #[must_use]
     pub const fn from_u8(raw: u8) -> Option<Self> {
         match raw {
@@ -724,6 +730,7 @@ impl ExecutionEvent {
             20 => Some(Self::Cancel),
             21 => Some(Self::Retry),
             22 => Some(Self::ReconcileToNotApplied),
+            23 => Some(Self::SafetyCleared),
             _ => None,
         }
     }
@@ -1127,12 +1134,7 @@ pub const fn step(
                     current.prerequisite,
                     false,
                 )),
-                ExecutionState::Expired
-                | ExecutionState::Failed
-                | ExecutionState::Blocked
-                | ExecutionState::SafetyUnknown
-                    if current.execution_started =>
-                {
+                ExecutionState::Expired | ExecutionState::Failed if current.execution_started => {
                     Ok(transition_state(
                         current,
                         ExecutionState::Failed,
@@ -1140,6 +1142,22 @@ pub const fn step(
                         false,
                         DestructiveEffectStatus::NotStarted,
                         current.prerequisite,
+                        false,
+                    ))
+                }
+                ExecutionState::Blocked | ExecutionState::SafetyUnknown
+                    if current.execution_started =>
+                {
+                    // Reconciling a started step out of a safety-halted state clears the started
+                    // latch into Failed while dropping any active-lease/staged prerequisite back
+                    // to Authorized so a fresh lease + safety check is required before retry.
+                    Ok(transition_state(
+                        current,
+                        ExecutionState::Failed,
+                        current.attempt,
+                        false,
+                        DestructiveEffectStatus::NotStarted,
+                        PrerequisiteStage::Authorized,
                         false,
                     ))
                 }
@@ -1250,11 +1268,7 @@ pub const fn step(
                 return Err(ExecStateError::CompletedDestructiveReexecutionForbidden);
             }
             match current.state {
-                ExecutionState::Failed
-                | ExecutionState::Expired
-                | ExecutionState::Blocked
-                | ExecutionState::SafetyUnknown
-                | ExecutionState::Unknown => {
+                ExecutionState::Failed | ExecutionState::Expired | ExecutionState::Unknown => {
                     let target = current.prerequisite.retry_target_state();
                     let next_attempt = if current.prerequisite.is_authorized() {
                         let Some(next) = current.attempt.checked_add(1) else {
@@ -1271,6 +1285,38 @@ pub const fn step(
                         false,
                         DestructiveEffectStatus::NotStarted,
                         current.prerequisite,
+                        false,
+                    ))
+                }
+                from => Err(ExecStateError::InvalidTransition { from, event }),
+            }
+        }
+        ExecutionEvent::SafetyCleared => {
+            if is_destructive && effect.blocks_reexecution() {
+                return Err(ExecStateError::CompletedDestructiveReexecutionForbidden);
+            }
+            match current.state {
+                ExecutionState::Blocked | ExecutionState::SafetyUnknown => {
+                    let cleared_prereq = match current.prerequisite {
+                        PrerequisiteStage::Staged => PrerequisiteStage::Leased,
+                        other => other,
+                    };
+                    let target = cleared_prereq.retry_target_state();
+                    let next_attempt = if current.prerequisite.is_authorized() {
+                        let Some(next) = current.attempt.checked_add(1) else {
+                            return Err(ExecStateError::AttemptCounterOverflow);
+                        };
+                        next
+                    } else {
+                        current.attempt
+                    };
+                    Ok(transition_state(
+                        current,
+                        target,
+                        next_attempt,
+                        false,
+                        DestructiveEffectStatus::NotStarted,
+                        cleared_prereq,
                         false,
                     ))
                 }
@@ -1294,7 +1340,7 @@ mod kani_proofs {
             return;
         };
         let event_raw: u8 = kani::any();
-        kani::assume(event_raw < 23);
+        kani::assume(event_raw < 24);
         let Some(event) = ExecutionEvent::from_u8(event_raw) else {
             return;
         };
@@ -1431,7 +1477,7 @@ mod kani_proofs {
             let mut i = 0;
             while i < 4 {
                 let ev_raw: u8 = kani::any();
-                kani::assume(ev_raw < 23);
+                kani::assume(ev_raw < 24);
                 kani::assume(ev_raw != ExecutionEvent::AuthorizeDirectly as u8);
                 kani::assume(ev_raw != ExecutionEvent::Approve as u8);
                 if let Some(ev) = ExecutionEvent::from_u8(ev_raw)
@@ -1479,7 +1525,7 @@ mod kani_proofs {
             let mut j = 0;
             while j < 4 {
                 let ev_raw: u8 = kani::any();
-                kani::assume(ev_raw < 23);
+                kani::assume(ev_raw < 24);
                 kani::assume(ev_raw != ExecutionEvent::IssueLease as u8);
                 if let Some(ev) = ExecutionEvent::from_u8(ev_raw)
                     && let Ok(next) = step(exp, ev)
@@ -1543,7 +1589,7 @@ mod kani_proofs {
         let mut i = 0;
         while i < 4 {
             let ev_raw: u8 = kani::any();
-            kani::assume(ev_raw < 23);
+            kani::assume(ev_raw < 24);
             if let Some(ev) = ExecutionEvent::from_u8(ev_raw)
                 && let Ok(next) = step(cur, ev)
             {
@@ -1634,7 +1680,7 @@ mod kani_proofs {
             let mut k = 0;
             while k < 3 {
                 let ev_raw: u8 = kani::any();
-                kani::assume(ev_raw < 23);
+                kani::assume(ev_raw < 24);
                 kani::assume(ev_raw != ExecutionEvent::ReconcileToNotApplied as u8);
                 if let Some(ev) = ExecutionEvent::from_u8(ev_raw)
                     && let Ok(next) = step(started_cur, ev)
@@ -1681,6 +1727,79 @@ mod kani_proofs {
         }
         kani::cover!(retried.is_ok(), "non-destructive retry advances attempt");
     }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::solver(cadical)]
+    fn kani_exec_state_blocked_safety_unknown_requires_safety_cleared() {
+        let state = if kani::any() {
+            ExecutionState::Blocked
+        } else {
+            ExecutionState::SafetyUnknown
+        };
+        let is_destructive: bool = kani::any();
+        let kind = if is_destructive {
+            OperationStepKind::Destructive
+        } else {
+            OperationStepKind::NonDestructive
+        };
+        let attempt: u32 = kani::any();
+        let effect_raw: u8 = kani::any();
+        kani::assume(effect_raw < 4);
+        let Some(effect) = DestructiveEffectStatus::from_u8(effect_raw) else {
+            return;
+        };
+        let prereq_raw: u8 = kani::any();
+        kani::assume(prereq_raw < 6);
+        let Some(prereq) = PrerequisiteStage::from_u8(prereq_raw) else {
+            return;
+        };
+        let started: bool = kani::any();
+
+        let Ok(start) =
+            ExecutionMachineState::rehydrate(state, kind, attempt, false, effect, prereq, started)
+        else {
+            return;
+        };
+
+        // Direct Retry out of Blocked/SafetyUnknown is always forbidden.
+        assert!(step(start, ExecutionEvent::Retry).is_err());
+
+        // Without SafetyCleared AND without a fresh IssueLease (which re-evaluates the live
+        // safety gate at dispatch), no sequence of up to 5 events can reach Running or Staged.
+        let mut cur = start;
+        let mut i = 0;
+        while i < 5 {
+            let ev_raw: u8 = kani::any();
+            kani::assume(ev_raw < 24);
+            kani::assume(ev_raw != ExecutionEvent::SafetyCleared as u8);
+            kani::assume(ev_raw != ExecutionEvent::IssueLease as u8);
+            if let Some(ev) = ExecutionEvent::from_u8(ev_raw)
+                && let Ok(next) = step(cur, ev)
+            {
+                assert_ne!(next.state, ExecutionState::Running);
+                assert_ne!(next.state, ExecutionState::Staged);
+                cur = next;
+            }
+            i += 1;
+        }
+
+        // Even WITH SafetyCleared, a Staged prerequisite is capped to Leased so Start cannot
+        // fire immediately without an explicit StageInputs transition.
+        if let Ok(cleared) = step(start, ExecutionEvent::SafetyCleared) {
+            assert_ne!(cleared.state, ExecutionState::Staged);
+            assert_ne!(cleared.state, ExecutionState::Running);
+            assert!(step(cleared, ExecutionEvent::Start).is_err());
+        }
+        kani::cover!(
+            prereq == PrerequisiteStage::Staged && !is_destructive,
+            "staged non-destructive blocked state requires SafetyCleared and re-staging"
+        );
+        kani::cover!(
+            state == ExecutionState::SafetyUnknown && is_destructive && started,
+            "started destructive safety-unknown state requires reconciliation and fresh lease"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1705,7 +1824,9 @@ mod tests {
 
         if is_destructive {
             match ev {
-                ExecutionEvent::Start | ExecutionEvent::Retry if effect.blocks_reexecution() => {
+                ExecutionEvent::Start | ExecutionEvent::Retry | ExecutionEvent::SafetyCleared
+                    if effect.blocks_reexecution() =>
+                {
                     return Err(ExecStateError::CompletedDestructiveReexecutionForbidden);
                 }
                 ExecutionEvent::ResumeAfterRebootToRunning
@@ -1829,13 +1950,19 @@ mod tests {
             ) if cur.prerequisite.is_authorized() => Some(ExecutionState::Expired),
             (s, ExecutionEvent::Cancel) if !s.is_terminal() => Some(ExecutionState::Canceled),
             (
-                ExecutionState::Failed
-                | ExecutionState::Expired
-                | ExecutionState::Blocked
-                | ExecutionState::SafetyUnknown
-                | ExecutionState::Unknown,
+                ExecutionState::Failed | ExecutionState::Expired | ExecutionState::Unknown,
                 ExecutionEvent::Retry,
             ) => Some(cur.prerequisite.retry_target_state()),
+            (
+                ExecutionState::Blocked | ExecutionState::SafetyUnknown,
+                ExecutionEvent::SafetyCleared,
+            ) => {
+                let cleared_prereq = match cur.prerequisite {
+                    PrerequisiteStage::Staged => PrerequisiteStage::Leased,
+                    other => other,
+                };
+                Some(cleared_prereq.retry_target_state())
+            }
             _ => None,
         };
 
@@ -1852,6 +1979,18 @@ mod tests {
             ExecutionEvent::AuthorizeDirectly
             | ExecutionEvent::Approve
             | ExecutionEvent::ExpireLease => PrerequisiteStage::Authorized,
+            ExecutionEvent::ReconcileToNotApplied
+                if matches!(
+                    cur.state,
+                    ExecutionState::Blocked | ExecutionState::SafetyUnknown
+                ) =>
+            {
+                PrerequisiteStage::Authorized
+            }
+            ExecutionEvent::SafetyCleared => match cur.prerequisite {
+                PrerequisiteStage::Staged => PrerequisiteStage::Leased,
+                other => other,
+            },
             ExecutionEvent::IssueLease => PrerequisiteStage::Leased,
             ExecutionEvent::StageInputs | ExecutionEvent::Start => PrerequisiteStage::Staged,
             _ => cur.prerequisite,
@@ -1864,7 +2003,8 @@ mod tests {
             | ExecutionEvent::IssueLease
             | ExecutionEvent::StageInputs
             | ExecutionEvent::ReconcileToNotApplied
-            | ExecutionEvent::Retry => false,
+            | ExecutionEvent::Retry
+            | ExecutionEvent::SafetyCleared => false,
             ExecutionEvent::ConnectionLost | ExecutionEvent::ExecutionFailed
                 if matches!(cur.state, ExecutionState::Leased | ExecutionState::Staged) =>
             {
@@ -1875,10 +2015,13 @@ mod tests {
         };
         let next_attempt = match ev {
             ExecutionEvent::Start if cur.attempt == 0 => 1,
-            ExecutionEvent::Retry if cur.prerequisite.is_authorized() => cur
-                .attempt
-                .checked_add(1)
-                .ok_or(ExecStateError::AttemptCounterOverflow)?,
+            ExecutionEvent::Retry | ExecutionEvent::SafetyCleared
+                if cur.prerequisite.is_authorized() =>
+            {
+                cur.attempt
+                    .checked_add(1)
+                    .ok_or(ExecStateError::AttemptCounterOverflow)?
+            }
             _ => cur.attempt,
         };
         let verified = ev == ExecutionEvent::PostconditionsVerified;
@@ -1900,9 +2043,9 @@ mod tests {
                     }
                 }
                 ExecutionEvent::PostconditionsVerified => DestructiveEffectStatus::Completed,
-                ExecutionEvent::ReconcileToNotApplied | ExecutionEvent::Retry => {
-                    DestructiveEffectStatus::NotStarted
-                }
+                ExecutionEvent::ReconcileToNotApplied
+                | ExecutionEvent::Retry
+                | ExecutionEvent::SafetyCleared => DestructiveEffectStatus::NotStarted,
                 ExecutionEvent::ConnectionLost | ExecutionEvent::ExecutionFailed
                     if matches!(cur.state, ExecutionState::Leased | ExecutionState::Staged) =>
                 {
@@ -2021,7 +2164,7 @@ mod tests {
         for (idx, ev) in ExecutionEvent::ALL.iter().copied().enumerate() {
             assert_eq!(ExecutionEvent::from_u8(idx as u8), Some(ev));
         }
-        assert_eq!(ExecutionEvent::from_u8(23), None);
+        assert_eq!(ExecutionEvent::from_u8(24), None);
 
         for (idx, st) in DestructiveEffectStatus::ALL.iter().copied().enumerate() {
             assert_eq!(DestructiveEffectStatus::from_u8(idx as u8), Some(st));
@@ -2267,26 +2410,75 @@ mod tests {
     #[test]
     fn retry_never_bypasses_authorization_or_lease_and_prestart_loss_fails_closed()
     -> Result<(), ExecStateError> {
-        // Draft -> SafetyBlocked -> Retry must return to Draft, never Staged/Running.
+        // Draft -> SafetyBlocked rejects direct Retry; SafetyCleared returns to Draft, never
+        // Staged/Running.
         let m = ExecutionMachineState::new(OperationStepKind::NonDestructive);
         let blocked = step(m, ExecutionEvent::SafetyBlocked)?;
         assert_eq!(blocked.state(), ExecutionState::Blocked);
         assert_eq!(blocked.prerequisite(), PrerequisiteStage::Draft);
         assert!(step(blocked, ExecutionEvent::ExpireLease).is_err());
-        let retried = step(blocked, ExecutionEvent::Retry)?;
-        assert_eq!(retried.state(), ExecutionState::Draft);
-        assert!(step(retried, ExecutionEvent::Start).is_err());
+        assert!(step(blocked, ExecutionEvent::Retry).is_err());
+        let cleared = step(blocked, ExecutionEvent::SafetyCleared)?;
+        assert_eq!(cleared.state(), ExecutionState::Draft);
+        assert!(step(cleared, ExecutionEvent::Start).is_err());
 
-        // AwaitingApproval -> SafetyIndeterminate -> Retry must return to AwaitingApproval.
+        // AwaitingApproval -> SafetyIndeterminate rejects direct Retry; SafetyCleared returns to
+        // AwaitingApproval.
         let awaiting = step(
             step(m, ExecutionEvent::Evaluate)?,
             ExecutionEvent::RequireApproval,
         )?;
         let safety_unknown = step(awaiting, ExecutionEvent::SafetyIndeterminate)?;
-        let retried_approval = step(safety_unknown, ExecutionEvent::Retry)?;
-        assert_eq!(retried_approval.state(), ExecutionState::AwaitingApproval);
-        assert!(step(retried_approval, ExecutionEvent::IssueLease).is_err());
-        assert!(step(retried_approval, ExecutionEvent::Start).is_err());
+        assert!(step(safety_unknown, ExecutionEvent::Retry).is_err());
+        let cleared_approval = step(safety_unknown, ExecutionEvent::SafetyCleared)?;
+        assert_eq!(cleared_approval.state(), ExecutionState::AwaitingApproval);
+        assert!(step(cleared_approval, ExecutionEvent::IssueLease).is_err());
+        assert!(step(cleared_approval, ExecutionEvent::Start).is_err());
+
+        // Staged -> SafetyBlocked rejects direct Retry; SafetyCleared caps prerequisite back to
+        // Leased so Start requires explicit re-staging via StageInputs.
+        let leased_for_block = step(
+            step(awaiting, ExecutionEvent::Approve)?,
+            ExecutionEvent::IssueLease,
+        )?;
+        let staged_for_block = step(leased_for_block, ExecutionEvent::StageInputs)?;
+        let blocked_staged = step(staged_for_block, ExecutionEvent::SafetyBlocked)?;
+        assert!(step(blocked_staged, ExecutionEvent::Retry).is_err());
+        let cleared_leased = step(blocked_staged, ExecutionEvent::SafetyCleared)?;
+        assert_eq!(cleared_leased.state(), ExecutionState::Leased);
+        assert_eq!(cleared_leased.prerequisite(), PrerequisiteStage::Leased);
+        assert_eq!(cleared_leased.attempt(), 1);
+        assert!(step(cleared_leased, ExecutionEvent::Start).is_err());
+        let restaged = step(cleared_leased, ExecutionEvent::StageInputs)?;
+        let restarted_after_clear = step(restaged, ExecutionEvent::Start)?;
+        assert_eq!(restarted_after_clear.state(), ExecutionState::Running);
+        assert_eq!(restarted_after_clear.attempt(), 1);
+
+        // Started Destructive -> SafetyBlocked rejects SafetyCleared until ReconcileToNotApplied,
+        // which drops prerequisite to Authorized so a fresh lease is required before Start.
+        let mut d_blocked = ExecutionMachineState::new(OperationStepKind::Destructive);
+        for ev in [
+            ExecutionEvent::Evaluate,
+            ExecutionEvent::RequireApproval,
+            ExecutionEvent::Approve,
+            ExecutionEvent::IssueLease,
+            ExecutionEvent::StageInputs,
+            ExecutionEvent::Start,
+            ExecutionEvent::SafetyBlocked,
+        ] {
+            d_blocked = step(d_blocked, ev)?;
+        }
+        assert_eq!(
+            step(d_blocked, ExecutionEvent::SafetyCleared),
+            Err(ExecStateError::CompletedDestructiveReexecutionForbidden)
+        );
+        let d_reconciled = step(d_blocked, ExecutionEvent::ReconcileToNotApplied)?;
+        assert_eq!(d_reconciled.state(), ExecutionState::Failed);
+        assert_eq!(d_reconciled.prerequisite(), PrerequisiteStage::Authorized);
+        let d_retried = step(d_reconciled, ExecutionEvent::Retry)?;
+        assert_eq!(d_retried.state(), ExecutionState::Authorized);
+        assert!(step(d_retried, ExecutionEvent::StageInputs).is_err());
+        assert!(step(d_retried, ExecutionEvent::Start).is_err());
 
         // Expired -> Retry must return to Authorized and require a fresh IssueLease -> StageInputs.
         let leased = step(

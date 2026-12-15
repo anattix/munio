@@ -203,8 +203,11 @@ fn write_minimal_offline_workspace(dst_root: &Path) -> Result<(), String> {
         "[package]\nname = \"munio-contracts\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n\n[features]\ndefault = []\ncustody-seal-gate = []\n",
     )
     .map_err(|e| format!("write minimal munio-contracts Cargo.toml: {e}"))?;
-    fs::write(dst_root.join("crates/munio-contracts/src/lib.rs"), "")
-        .map_err(|e| format!("write minimal munio-contracts lib.rs: {e}"))?;
+    fs::write(
+        dst_root.join("crates/munio-contracts/src/lib.rs"),
+        "#![no_std]\n",
+    )
+    .map_err(|e| format!("write minimal munio-contracts lib.rs: {e}"))?;
     fs::write(
         dst_root.join("crates/munio-contracts/src/protection.rs"),
         MINIMAL_VALID_PROTECTION_RS,
@@ -725,7 +728,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
             .replace('"', "\\\"")
     };
     let fake_metadata_json = format!(
-        r#"{{"workspace_root":"{}","workspace_members":["ws:munio-contracts","ws:munio-custody","ws:munio-kernel","ws:munio-execution"],"packages":[{{"id":"ws:munio-contracts","name":"munio-contracts","edition":"2024","source":null,"manifest_path":"{}","targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}],"features":{{"default":[],"custody-seal-gate":[]}},"dependencies":[]}},{{"id":"ws:munio-custody","name":"munio-custody","edition":"2024","source":null,"manifest_path":"{}","targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}],"features":{{"default":[]}},"dependencies":[]}},{{"id":"ws:munio-kernel","name":"munio-kernel","edition":"2024","source":null,"manifest_path":"{}","targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}],"features":{{"default":[]}},"dependencies":[]}},{{"id":"ws:munio-execution","name":"munio-execution","edition":"2024","source":null,"manifest_path":"{}","targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}],"features":{{"default":[]}},"dependencies":[]}}],"resolve":{{"nodes":[{{"id":"ws:munio-contracts","dependencies":[],"features":[]}},{{"id":"ws:munio-custody","dependencies":[],"features":[]}},{{"id":"ws:munio-kernel","dependencies":[],"features":[]}},{{"id":"ws:munio-execution","dependencies":[],"features":[]}}]}}}}"#,
+        r#"{{"workspace_root":"{}","workspace_members":["ws:munio-contracts","ws:munio-custody","ws:munio-kernel","ws:munio-execution"],"packages":[{{"id":"ws:munio-contracts","name":"munio-contracts","edition":"2024","source":null,"manifest_path":"{}","targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}],"features":{{"default":[],"custody-seal-gate":[]}},"dependencies":[]}},{{"id":"ws:munio-custody","name":"munio-custody","edition":"2024","source":null,"manifest_path":"{}","targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}],"features":{{"default":[]}},"dependencies":[]}},{{"id":"ws:munio-kernel","name":"munio-kernel","edition":"2024","source":null,"manifest_path":"{}","targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}],"features":{{"default":[]}},"dependencies":[]}},{{"id":"ws:munio-execution","name":"munio-execution","edition":"2024","source":null,"manifest_path":"{}","targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}],"features":{{"default":[]}},"dependencies":[]}}],"resolve":{{"nodes":[{{"id":"ws:munio-contracts","dependencies":[],"deps":[],"features":[]}},{{"id":"ws:munio-custody","dependencies":[],"deps":[],"features":[]}},{{"id":"ws:munio-kernel","dependencies":[],"deps":[],"features":[]}},{{"id":"ws:munio-execution","dependencies":[],"deps":[],"features":[]}}]}}}}"#,
         json_escape_path(&root),
         json_escape_path(&root.join("crates/munio-contracts/Cargo.toml")),
         json_escape_path(&root.join("crates/munio-contracts/src/lib.rs")),

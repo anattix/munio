@@ -2,7 +2,7 @@
 //! `[io_free_domain_crates]` (`crates` + `allowed_dependencies`) and pure-ASCII Rust lexical
 //! scanning.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -90,6 +90,7 @@ const FORBIDDEN_IO_TYPE_IDENTS: [&str; 16] = [
 struct IoFreeDomainPolicy {
     crates: BTreeSet<String>,
     allowed_dependencies: BTreeSet<String>,
+    allowed_registry_dependencies: BTreeSet<String>,
 }
 
 fn parse_crate_name_array(
@@ -145,9 +146,28 @@ fn parse_io_free_domain_policy(ownership_toml: &str) -> Result<IoFreeDomainPolic
         None,
         "invalid-io-free-allowed-dependencies",
     )?;
+    let allowed_registry_dependencies = if extract_toml_array(
+        ownership_toml,
+        "io_free_domain_crates",
+        "allowed_registry_dependencies",
+    )
+    .is_some()
+    {
+        parse_crate_name_array(
+            ownership_toml,
+            "io_free_domain_crates",
+            "allowed_registry_dependencies",
+            "missing-io-free-allowed-registry-dependencies-policy",
+            None,
+            "invalid-io-free-allowed-registry-dependencies",
+        )?
+    } else {
+        BTreeSet::new()
+    };
     Ok(IoFreeDomainPolicy {
         crates,
         allowed_dependencies,
+        allowed_registry_dependencies,
     })
 }
 
@@ -389,9 +409,96 @@ pub(super) fn validate_rust_source_io_free(source: &str) -> Result<(), String> {
     validate_rust_tokens_io_free(&tokens)
 }
 
+/// Scan a transitive workspace `#![no_std]` dependency's lexical token stream and fail closed on
+/// source-code inclusion escapes (`#[path = ...]`, `#[cfg_attr(..., path = ...)]`, `include!`) or
+/// any `extern crate` import other than `alloc`, `core`, or a top-level
+/// `#[cfg(test)] extern crate std;` (which `rustc` strips in all non-test library builds).
+fn validate_transitive_no_std_tokens(tokens: &[RustToken<'_>]) -> Result<(), String> {
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut paren_depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        let top_level = brace_depth == 0 && bracket_depth == 0 && paren_depth == 0;
+        if matches!(tok, RustToken::Punct('#')) {
+            if matches!(tokens.get(idx + 1), Some(RustToken::Punct('['))) {
+                scan_attribute_bracket_for_path(tokens, idx + 1)?;
+            } else if matches!(
+                (tokens.get(idx + 1), tokens.get(idx + 2)),
+                (Some(RustToken::Punct('!')), Some(RustToken::Punct('[')))
+            ) {
+                scan_attribute_bracket_for_path(tokens, idx + 2)?;
+            }
+        }
+        if let RustToken::Ident { text, raw } = tok {
+            if *text == "include" && matches!(tokens.get(idx + 1), Some(RustToken::Punct('!'))) {
+                return Err("unauthorized-source-inclusion-in-io-free-crate".to_owned());
+            }
+            if !*raw
+                && *text == "extern"
+                && matches!(
+                    tokens.get(idx + 1),
+                    Some(RustToken::Ident {
+                        text: "crate",
+                        raw: false
+                    })
+                )
+            {
+                let is_alloc_or_core = matches!(
+                    tokens.get(idx + 2),
+                    Some(RustToken::Ident {
+                        text: "alloc" | "core",
+                        raw: false
+                    })
+                );
+                let is_top_level_cfg_test_std = top_level
+                    && idx >= 7
+                    && matches!(
+                        tokens.get(idx - 7..idx),
+                        Some([
+                            RustToken::Punct('#'),
+                            RustToken::Punct('['),
+                            RustToken::Ident {
+                                text: "cfg",
+                                raw: false
+                            },
+                            RustToken::Punct('('),
+                            RustToken::Ident {
+                                text: "test",
+                                raw: false
+                            },
+                            RustToken::Punct(')'),
+                            RustToken::Punct(']'),
+                        ])
+                    )
+                    && matches!(
+                        tokens.get(idx + 2),
+                        Some(RustToken::Ident {
+                            text: "std",
+                            raw: false
+                        })
+                    );
+                if !is_alloc_or_core && !is_top_level_cfg_test_std {
+                    return Err("unauthorized-io-in-domain-crate".to_owned());
+                }
+            }
+        }
+        match tok {
+            RustToken::Punct('{') => brace_depth += 1,
+            RustToken::Punct('}') => brace_depth = brace_depth.saturating_sub(1),
+            RustToken::Punct('[') => bracket_depth += 1,
+            RustToken::Punct(']') => bracket_depth = bracket_depth.saturating_sub(1),
+            RustToken::Punct('(') => paren_depth += 1,
+            RustToken::Punct(')') => paren_depth = paren_depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn scan_dir_for_io_free(
     dir: &Path,
     cargo_target_dir: Option<&Path>,
+    is_primary_io_free: bool,
     prod_roots: &BTreeSet<PathBuf>,
     verified_roots: &mut BTreeSet<PathBuf>,
     budget: &mut CustodySealSourceBudget,
@@ -412,11 +519,22 @@ fn scan_dir_for_io_free(
             {
                 continue;
             }
-            scan_dir_for_io_free(&path, cargo_target_dir, prod_roots, verified_roots, budget)?;
+            scan_dir_for_io_free(
+                &path,
+                cargo_target_dir,
+                is_primary_io_free,
+                prod_roots,
+                verified_roots,
+                budget,
+            )?;
         } else if file_type.is_file() && classify_rust_source_extension(&path)? {
             let content = read_custody_seal_source_bounded(&path, budget)?;
             let tokens = tokenize_rust_source(&content)?;
-            validate_rust_tokens_io_free(&tokens)?;
+            if is_primary_io_free {
+                validate_rust_tokens_io_free(&tokens)?;
+            } else {
+                validate_transitive_no_std_tokens(&tokens)?;
+            }
             let canonical_file = canonical_or_raw_path(&path);
             if prod_roots.contains(&canonical_file) {
                 if !has_crate_root_no_std_attr(&tokens) {
@@ -430,14 +548,16 @@ fn scan_dir_for_io_free(
 }
 
 /// Enforce `governance/ownership.toml` `[io_free_domain_crates]` across all listed workspace
-/// members:
-/// - every non-dev dependency edge across all features must target either a protected IO-free
-///   crate or an explicitly allowed dependency in `allowed_dependencies`;
-/// - every production target root must live inside the crate's `src/` tree (no out-of-`src/`
-///   production roots that could pull unscanned child modules) and declare unconditional
-///   crate-root `#![no_std]`;
-/// - every Rust source file under `src/` must pass [`validate_rust_source_io_free`] with zero
-///   source-inclusion escapes (`#[path = ...]`, `include*!`).
+/// members AND their full transitive non-dev dependency closure:
+/// - every non-dev manifest dependency edge and every resolved non-dev edge across the transitive
+///   closure must resolve either to a workspace path member (`source == None`) listed in
+///   `crates` / `allowed_dependencies`, or to a `registry+` package explicitly allow-listed in
+///   `allowed_registry_dependencies` (same-name registry/git swaps and transitive unauthorized
+///   dependencies fail closed);
+/// - every workspace member in the transitive closure must keep all production target roots inside
+///   its `src/` tree, declare unconditional crate-root `#![no_std]`, and pass
+///   [`validate_rust_source_io_free`] with zero source-inclusion escapes (`#[path = ...]`,
+///   `include*!`).
 pub(crate) fn validate_workspace_io_free_boundary(
     ownership_toml: &str,
     cargo_metadata_json: &str,
@@ -448,36 +568,115 @@ pub(crate) fn validate_workspace_io_free_boundary(
     let graph = parse_cargo_metadata_graph(&parsed)?;
     let (_contracts_pkg, member_dirs) = validate_custody_seal_metadata_boundary(&graph)?;
 
-    let member_names: BTreeSet<&str> = graph
-        .packages
-        .iter()
-        .filter(|pkg| member_dirs.contains_key(pkg.id))
-        .map(|pkg| pkg.name)
-        .collect();
-    for crate_name in &policy.crates {
-        if !member_names.contains(crate_name.as_str()) {
-            return Err("unknown-io-free-domain-crate".to_owned());
+    let mut packages_by_id = BTreeMap::new();
+    let mut member_ids_by_name: BTreeMap<&str, &str> = BTreeMap::new();
+    for pkg in &graph.packages {
+        packages_by_id.insert(pkg.id, pkg);
+        if member_dirs.contains_key(pkg.id) {
+            member_ids_by_name.insert(pkg.name, pkg.id);
         }
     }
 
-    let mut budget = CustodySealSourceBudget::default_limits();
-    for pkg in &graph.packages {
-        let Some(pkg_dir) = member_dirs.get(pkg.id) else {
-            continue;
+    let mut workspace_queue = VecDeque::new();
+    let mut visited_workspace = BTreeSet::new();
+    for crate_name in &policy.crates {
+        let Some(&pkg_id) = member_ids_by_name.get(crate_name.as_str()) else {
+            return Err("unknown-io-free-domain-crate".to_owned());
         };
-        if !policy.crates.contains(pkg.name) {
-            continue;
+        if visited_workspace.insert(pkg_id) {
+            workspace_queue.push_back(pkg_id);
+        }
+    }
+
+    let mut registry_queue = VecDeque::new();
+    let mut visited_registry = BTreeSet::new();
+    let mut budget = CustodySealSourceBudget::default_limits();
+
+    while let Some(pkg_id) = workspace_queue.pop_front() {
+        let Some(&pkg) = packages_by_id.get(pkg_id) else {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        };
+        let Some(pkg_dir) = member_dirs.get(pkg.id) else {
+            return Err("unauthorized-dependency-source-in-io-free-crate".to_owned());
+        };
+        if pkg.source.is_some() {
+            return Err("unauthorized-dependency-source-in-io-free-crate".to_owned());
         }
         validate_package_editions_for_scanner(pkg)?;
+
+        // Check direct manifest dependencies so disabled optional or build dependencies cannot
+        // smuggle unauthorized names or non-workspace sources into the manifest.
         for dep in &pkg.dependencies {
             if dep.kind == Some("dev") {
                 continue;
             }
-            if !policy.crates.contains(dep.name) && !policy.allowed_dependencies.contains(dep.name)
-            {
-                return Err("unauthorized-dependency-in-io-free-crate".to_owned());
+            let is_ws_allowed =
+                policy.crates.contains(dep.name) || policy.allowed_dependencies.contains(dep.name);
+            let is_reg_allowed = policy.allowed_registry_dependencies.contains(dep.name);
+            match dep.source {
+                Some(src) => {
+                    if !src.starts_with("registry+") || !is_reg_allowed {
+                        if is_ws_allowed || is_reg_allowed {
+                            return Err(
+                                "unauthorized-dependency-source-in-io-free-crate".to_owned()
+                            );
+                        }
+                        return Err("unauthorized-dependency-in-io-free-crate".to_owned());
+                    }
+                }
+                None => {
+                    if !is_ws_allowed {
+                        return Err("unauthorized-dependency-in-io-free-crate".to_owned());
+                    }
+                }
             }
         }
+
+        // Walk the resolved non-dev dependency graph to verify source origin and transitive closure.
+        let Some(resolve_node) = graph.resolve_nodes.get(pkg.id) else {
+            return Err("missing-resolve-node-in-io-free-crate".to_owned());
+        };
+        let Some(resolved_deps) = resolve_node.deps.as_deref() else {
+            return Err("missing-resolve-node-in-io-free-crate".to_owned());
+        };
+        for rdep in resolved_deps {
+            if !rdep.has_non_dev_kind {
+                continue;
+            }
+            let Some(&dep_pkg) = packages_by_id.get(rdep.pkg) else {
+                return Err("invalid-cargo-metadata-json".to_owned());
+            };
+            let is_ws_allowed = policy.crates.contains(dep_pkg.name)
+                || policy.allowed_dependencies.contains(dep_pkg.name);
+            let is_reg_allowed = policy.allowed_registry_dependencies.contains(dep_pkg.name);
+            match dep_pkg.source {
+                None => {
+                    if !member_dirs.contains_key(dep_pkg.id) {
+                        return Err("unauthorized-dependency-source-in-io-free-crate".to_owned());
+                    }
+                    if !is_ws_allowed {
+                        return Err("unauthorized-dependency-in-io-free-crate".to_owned());
+                    }
+                    if visited_workspace.insert(dep_pkg.id) {
+                        workspace_queue.push_back(dep_pkg.id);
+                    }
+                }
+                Some(src) => {
+                    if !src.starts_with("registry+") || !is_reg_allowed {
+                        if is_ws_allowed || is_reg_allowed {
+                            return Err(
+                                "unauthorized-dependency-source-in-io-free-crate".to_owned()
+                            );
+                        }
+                        return Err("unauthorized-dependency-in-io-free-crate".to_owned());
+                    }
+                    if visited_registry.insert(dep_pkg.id) {
+                        registry_queue.push_back(dep_pkg.id);
+                    }
+                }
+            }
+        }
+
         let src_dir = pkg_dir.join("src");
         let meta = fs::symlink_metadata(&src_dir)
             .map_err(|_| "unreadable-io-free-source-dir".to_owned())?;
@@ -512,10 +711,12 @@ pub(crate) fn validate_workspace_io_free_boundary(
         if prod_roots.is_empty() {
             return Err("missing-targets-in-io-free-crate".to_owned());
         }
+        let is_primary_io_free = policy.crates.contains(pkg.name);
         let mut verified_roots = BTreeSet::new();
         scan_dir_for_io_free(
             &src_dir,
             graph.target_directory.as_deref(),
+            is_primary_io_free,
             &prod_roots,
             &mut verified_roots,
             &mut budget,
@@ -524,6 +725,38 @@ pub(crate) fn validate_workspace_io_free_boundary(
             return Err("unreadable-io-free-source-dir".to_owned());
         }
     }
+
+    // Verify transitive non-dev dependencies of any explicitly allow-listed registry crates.
+    while let Some(reg_id) = registry_queue.pop_front() {
+        let Some(resolve_node) = graph.resolve_nodes.get(reg_id) else {
+            return Err("missing-resolve-node-in-io-free-crate".to_owned());
+        };
+        let Some(resolved_deps) = resolve_node.deps.as_deref() else {
+            return Err("missing-resolve-node-in-io-free-crate".to_owned());
+        };
+        for rdep in resolved_deps {
+            if !rdep.has_non_dev_kind {
+                continue;
+            }
+            let Some(&dep_pkg) = packages_by_id.get(rdep.pkg) else {
+                return Err("invalid-cargo-metadata-json".to_owned());
+            };
+            let Some(src) = dep_pkg.source else {
+                return Err("unauthorized-dependency-source-in-io-free-crate".to_owned());
+            };
+            let is_reg_allowed = policy.allowed_registry_dependencies.contains(dep_pkg.name);
+            if !src.starts_with("registry+") || !is_reg_allowed {
+                if is_reg_allowed {
+                    return Err("unauthorized-dependency-source-in-io-free-crate".to_owned());
+                }
+                return Err("unauthorized-dependency-in-io-free-crate".to_owned());
+            }
+            if visited_registry.insert(dep_pkg.id) {
+                registry_queue.push_back(dep_pkg.id);
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -765,6 +998,18 @@ mod tests {
             .as_deref(),
             Some("invalid-io-free-allowed-dependencies")
         );
+        let with_reg = parse_io_free_domain_policy(
+            "[io_free_domain_crates]\ncrates = [\"munio-kernel\"]\nallowed_dependencies = []\nallowed_registry_dependencies = [\"subtle\"]\n",
+        )?;
+        assert!(with_reg.allowed_registry_dependencies.contains("subtle"));
+        assert_eq!(
+            parse_io_free_domain_policy(
+                "[io_free_domain_crates]\ncrates = [\"munio-kernel\"]\nallowed_dependencies = []\nallowed_registry_dependencies = [\"dup\", \"dup\"]\n"
+            )
+            .err()
+            .as_deref(),
+            Some("invalid-io-free-allowed-registry-dependencies")
+        );
         Ok(())
     }
 
@@ -785,8 +1030,11 @@ mod tests {
             "[package]\nname = \"munio-contracts\"\n",
         )
         .map_err(|e| e.to_string())?;
-        fs::write(contracts_dir.join("src/lib.rs"), "pub fn pure() {}\n")
-            .map_err(|e| e.to_string())?;
+        fs::write(
+            contracts_dir.join("src/lib.rs"),
+            "#![no_std]\npub fn pure() {}\n",
+        )
+        .map_err(|e| e.to_string())?;
         fs::write(
             exec_dir.join("Cargo.toml"),
             "[package]\nname = \"munio-execution\"\n",
@@ -837,7 +1085,24 @@ mod tests {
                   "targets": [{{ "kind": ["lib"], "edition": "2024", "src_path": "{es}" }}]
                 }}
               ],
-              "resolve": {{ "nodes": [] }}
+              "resolve": {{
+                "nodes": [
+                  {{
+                    "id": "contracts-id",
+                    "dependencies": [],
+                    "features": [],
+                    "deps": []
+                  }},
+                  {{
+                    "id": "exec-id",
+                    "dependencies": ["contracts-id"],
+                    "features": [],
+                    "deps": [
+                      {{ "pkg": "contracts-id", "dep_kinds": [{{ "kind": null }}] }}
+                    ]
+                  }}
+                ]
+              }}
             }}"#,
             ws = root.display().to_string().replace('\\', "\\\\"),
             td = target_dir.display().to_string().replace('\\', "\\\\"),
@@ -935,7 +1200,24 @@ mod tests {
                   ]
                 }}
               ],
-              "resolve": {{ "nodes": [] }}
+              "resolve": {{
+                "nodes": [
+                  {{
+                    "id": "contracts-id",
+                    "dependencies": [],
+                    "features": [],
+                    "deps": []
+                  }},
+                  {{
+                    "id": "exec-id",
+                    "dependencies": ["contracts-id"],
+                    "features": [],
+                    "deps": [
+                      {{ "pkg": "contracts-id", "dep_kinds": [{{ "kind": null }}] }}
+                    ]
+                  }}
+                ]
+              }}
             }}"#,
             ws = root.display().to_string().replace('\\', "\\\\"),
             td = target_dir.display().to_string().replace('\\', "\\\\"),
@@ -1050,7 +1332,258 @@ mod tests {
                     .as_deref(),
                 Some("symlink-in-io-free-source-scan")
             );
+            fs::remove_file(exec_dir.join("src")).map_err(|e| e.to_string())?;
+            fs::rename(&real_src, exec_dir.join("src")).map_err(|e| e.to_string())?;
         }
+        fs::write(
+            nested_src.join("mod.rs"),
+            "pub fn pure_exec() -> u64 { 1 }\n",
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Transitive workspace dependency (`munio-contracts`) is also verified for `#![no_std]`,
+        // zero non-test `extern crate std`, and zero source-inclusion escapes while permitting
+        // top-level `#[cfg(test)] extern crate std;` (stripped by `rustc` in non-test builds).
+        fs::write(
+            contracts_dir.join("src/lib.rs"),
+            "pub fn missing_no_std() {}\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            validate_workspace_io_free_boundary(ownership, &meta)
+                .err()
+                .as_deref(),
+            Some("missing-no-std-in-io-free-crate")
+        );
+        fs::write(
+            contracts_dir.join("src/lib.rs"),
+            "#![no_std]\nextern crate std;\npub fn leak() {}\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            validate_workspace_io_free_boundary(ownership, &meta)
+                .err()
+                .as_deref(),
+            Some("unauthorized-io-in-domain-crate")
+        );
+        fs::write(
+            contracts_dir.join("src/lib.rs"),
+            "#![no_std]\n#[cfg(any(test, unix))]\nextern crate std;\npub fn leak() {}\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            validate_workspace_io_free_boundary(ownership, &meta)
+                .err()
+                .as_deref(),
+            Some("unauthorized-io-in-domain-crate")
+        );
+        fs::write(
+            contracts_dir.join("src/lib.rs"),
+            "#![no_std]\n#[path = \"../escaped.rs\"]\nmod escaped;\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            validate_workspace_io_free_boundary(ownership, &meta)
+                .err()
+                .as_deref(),
+            Some("unauthorized-source-inclusion-in-io-free-crate")
+        );
+        fs::write(
+            contracts_dir.join("src/lib.rs"),
+            "#![no_std]\nextern crate alloc;\n#[cfg(test)]\nextern crate std;\npub fn pure() {}\n",
+        )
+        .map_err(|e| e.to_string())?;
+        validate_workspace_io_free_boundary(ownership, &meta)?;
+        fs::write(
+            contracts_dir.join("src/lib.rs"),
+            "#![no_std]\npub fn pure() {}\n",
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Same-name registry swap or git swap for an allow-listed workspace dependency fails
+        // closed in both manifest dependencies and resolved graph.
+        let meta_registry_swap = meta.replace(
+            r#"{ "name": "munio-contracts", "kind": null, "features": [] }"#,
+            r#"{ "name": "munio-contracts", "source": "registry+https://github.com/rust-lang/crates.io-index", "kind": null, "features": [] }"#,
+        );
+        assert_eq!(
+            validate_workspace_io_free_boundary(ownership, &meta_registry_swap)
+                .err()
+                .as_deref(),
+            Some("unauthorized-dependency-source-in-io-free-crate")
+        );
+        let meta_git_swap = meta.replace(
+            r#"{ "name": "munio-contracts", "kind": null, "features": [] }"#,
+            r#"{ "name": "munio-contracts", "source": "git+https://example.invalid/munio-contracts", "kind": null, "features": [] }"#,
+        );
+        assert_eq!(
+            validate_workspace_io_free_boundary(ownership, &meta_git_swap)
+                .err()
+                .as_deref(),
+            Some("unauthorized-dependency-source-in-io-free-crate")
+        );
+
+        // Missing resolve node and missing `deps` array on a resolve node both fail closed.
+        let meta_missing_resolve = meta.replace(
+            r#"{
+                    "id": "contracts-id",
+                    "dependencies": [],
+                    "features": [],
+                    "deps": []
+                  },
+                  "#,
+            "",
+        );
+        assert_eq!(
+            validate_workspace_io_free_boundary(ownership, &meta_missing_resolve)
+                .err()
+                .as_deref(),
+            Some("missing-resolve-node-in-io-free-crate")
+        );
+        let meta_missing_deps = meta.replace(
+            r#""id": "contracts-id",
+                    "dependencies": [],
+                    "features": [],
+                    "deps": []"#,
+            r#""id": "contracts-id",
+                    "dependencies": [],
+                    "features": []"#,
+        );
+        assert_eq!(
+            validate_workspace_io_free_boundary(ownership, &meta_missing_deps)
+                .err()
+                .as_deref(),
+            Some("missing-resolve-node-in-io-free-crate")
+        );
+
+        // Transitive unauthorized dependency pulled by `munio-contracts` in `resolve.nodes` fails
+        // closed, while explicitly allow-listed registry dependencies and their transitive
+        // allow-listed registry deps pass.
+        let meta_transitive_reg = format!(
+            r#"{{
+              "workspace_root": "{ws}",
+              "target_directory": "{td}",
+              "workspace_members": ["contracts-id", "exec-id"],
+              "packages": [
+                {{
+                  "id": "contracts-id",
+                  "name": "munio-contracts",
+                  "edition": "2024",
+                  "features": {{}},
+                  "dependencies": [
+                    {{ "name": "subtle", "source": "registry+https://github.com/rust-lang/crates.io-index", "kind": null, "features": [] }}
+                  ],
+                  "manifest_path": "{cm}",
+                  "targets": [{{ "kind": ["lib"], "edition": "2024", "src_path": "{cs}" }}]
+                }},
+                {{
+                  "id": "exec-id",
+                  "name": "munio-execution",
+                  "edition": "2024",
+                  "features": {{}},
+                  "dependencies": [
+                    {{ "name": "munio-contracts", "kind": null, "features": [] }}
+                  ],
+                  "manifest_path": "{em}",
+                  "targets": [{{ "kind": ["lib"], "edition": "2024", "src_path": "{es}" }}]
+                }},
+                {{
+                  "id": "subtle-id",
+                  "name": "subtle",
+                  "source": "registry+https://github.com/rust-lang/crates.io-index",
+                  "edition": "2024",
+                  "features": {{}},
+                  "dependencies": [],
+                  "manifest_path": "{cm}",
+                  "targets": []
+                }},
+                {{
+                  "id": "sneaky-id",
+                  "name": "sneaky-io",
+                  "source": "registry+https://github.com/rust-lang/crates.io-index",
+                  "edition": "2024",
+                  "features": {{}},
+                  "dependencies": [],
+                  "manifest_path": "{cm}",
+                  "targets": []
+                }}
+              ],
+              "resolve": {{
+                "nodes": [
+                  {{
+                    "id": "contracts-id",
+                    "dependencies": ["subtle-id"],
+                    "features": [],
+                    "deps": [
+                      {{ "pkg": "subtle-id", "dep_kinds": [{{ "kind": null }}] }}
+                    ]
+                  }},
+                  {{
+                    "id": "exec-id",
+                    "dependencies": ["contracts-id"],
+                    "features": [],
+                    "deps": [
+                      {{ "pkg": "contracts-id", "dep_kinds": [{{ "kind": null }}] }}
+                    ]
+                  }},
+                  {{
+                    "id": "subtle-id",
+                    "dependencies": ["sneaky-id"],
+                    "features": [],
+                    "deps": [
+                      {{ "pkg": "sneaky-id", "dep_kinds": [{{ "kind": null }}] }}
+                    ]
+                  }},
+                  {{
+                    "id": "sneaky-id",
+                    "dependencies": [],
+                    "features": [],
+                    "deps": []
+                  }}
+                ]
+              }}
+            }}"#,
+            ws = root.display().to_string().replace('\\', "\\\\"),
+            td = target_dir.display().to_string().replace('\\', "\\\\"),
+            cm = contracts_dir
+                .join("Cargo.toml")
+                .display()
+                .to_string()
+                .replace('\\', "\\\\"),
+            cs = contracts_dir
+                .join("src/lib.rs")
+                .display()
+                .to_string()
+                .replace('\\', "\\\\"),
+            em = exec_dir
+                .join("Cargo.toml")
+                .display()
+                .to_string()
+                .replace('\\', "\\\\"),
+            es = exec_dir
+                .join("src/lib.rs")
+                .display()
+                .to_string()
+                .replace('\\', "\\\\"),
+        );
+        // Without `subtle` allow-listed in registry deps -> rejected.
+        assert_eq!(
+            validate_workspace_io_free_boundary(ownership, &meta_transitive_reg)
+                .err()
+                .as_deref(),
+            Some("unauthorized-dependency-in-io-free-crate")
+        );
+        // With `subtle` allow-listed, its transitive non-dev dep `sneaky-io` is still rejected.
+        let ownership_subtle = "[io_free_domain_crates]\ncrates = [\"munio-execution\"]\nallowed_dependencies = [\"munio-contracts\"]\nallowed_registry_dependencies = [\"subtle\"]\n";
+        assert_eq!(
+            validate_workspace_io_free_boundary(ownership_subtle, &meta_transitive_reg)
+                .err()
+                .as_deref(),
+            Some("unauthorized-dependency-in-io-free-crate")
+        );
+        // When both `subtle` and `sneaky-io` are explicitly allow-listed, transitive check passes.
+        let ownership_both = "[io_free_domain_crates]\ncrates = [\"munio-execution\"]\nallowed_dependencies = [\"munio-contracts\"]\nallowed_registry_dependencies = [\"subtle\", \"sneaky-io\"]\n";
+        validate_workspace_io_free_boundary(ownership_both, &meta_transitive_reg)?;
         Ok(())
     }
 
@@ -1107,6 +1640,308 @@ mod tests {
         assert!(has_crate_root_no_std_attr(&tokenize_rust_source(
             "fn f() { { let _ = 1; } }\nconst A: [[u8; 1]; 1] = [[0]];\nconst B: ((u8,),) = ((1,),);\n#![no_std]\n"
         )?));
+
+        Ok(())
+    }
+
+    #[test]
+    fn io_free_boundary_covers_edge_errors_and_transitive_guards() -> Result<(), String> {
+        // Unclosed nested brace group under an allowed std module fails closed.
+        assert_eq!(
+            validate_rust_source_io_free("use std::{collections::{BTreeMap")
+                .err()
+                .as_deref(),
+            Some("unauthorized-io-in-domain-crate")
+        );
+
+        // Transitive `#![no_std]` token scanner edge cases: inner `#![path = ...]`, `include!`,
+        // nested `#[cfg(test)] extern crate std;` inside `{...}`, `[...]`, `(...)`, and valid
+        // top-level `#[cfg(test)] extern crate std;` after balanced delimiters.
+        for bad_inc in [
+            "#![no_std]\n#![path = \"../escaped.rs\"]\n",
+            "#![no_std]\ninclude!(\"../escaped.rs\");\n",
+        ] {
+            let tokens = tokenize_rust_source(bad_inc)?;
+            assert_eq!(
+                validate_transitive_no_std_tokens(&tokens).err().as_deref(),
+                Some("unauthorized-source-inclusion-in-io-free-crate")
+            );
+        }
+        for nested_std in [
+            "#![no_std]\nfn f() { #[cfg(test)] extern crate std; }\n",
+            "#![no_std]\nconst A: () = [ #[cfg(test)] extern crate std; ];\n",
+            "#![no_std]\nconst B: () = ( #[cfg(test)] extern crate std; );\n",
+        ] {
+            let tokens = tokenize_rust_source(nested_std)?;
+            assert_eq!(
+                validate_transitive_no_std_tokens(&tokens).err().as_deref(),
+                Some("unauthorized-io-in-domain-crate")
+            );
+        }
+        let balanced_ok = tokenize_rust_source(
+            "#![no_std]\nfn f(a: [u8; 1]) { let _ = (a,); }\n#[cfg(test)]\nextern crate std;\n",
+        )?;
+        validate_transitive_no_std_tokens(&balanced_ok)?;
+
+        // Edge cases in `validate_workspace_io_free_boundary` across workspace and registry queues.
+        let tmp = create_private_temp_dir("io-boundary-edges")?;
+        let root = tmp.path();
+        let contracts_dir = root.join("crates/munio-contracts");
+        let exec_dir = root.join("crates/munio-execution");
+        let extra_dir = root.join("crates/munio-extra");
+        for dir in [&contracts_dir, &exec_dir, &extra_dir] {
+            fs::create_dir_all(dir.join("src")).map_err(|e| e.to_string())?;
+            fs::write(dir.join("src/lib.rs"), "#![no_std]\npub fn ok() {}\n")
+                .map_err(|e| e.to_string())?;
+        }
+        fs::write(
+            contracts_dir.join("Cargo.toml"),
+            "[package]\nname = \"munio-contracts\"\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            exec_dir.join("Cargo.toml"),
+            "[package]\nname = \"munio-execution\"\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            extra_dir.join("Cargo.toml"),
+            "[package]\nname = \"munio-extra\"\n",
+        )
+        .map_err(|e| e.to_string())?;
+        let test_only_rs = exec_dir.join("tests_only.rs");
+        fs::write(&test_only_rs, "fn t() {}\n").map_err(|e| e.to_string())?;
+
+        let esc = |p: &Path| p.display().to_string().replace('\\', "\\\\");
+        let ws = esc(root);
+        let cm = esc(&contracts_dir.join("Cargo.toml"));
+        let cs = esc(&contracts_dir.join("src/lib.rs"));
+        let em = esc(&exec_dir.join("Cargo.toml"));
+        let es = esc(&exec_dir.join("src/lib.rs"));
+        let xm = esc(&extra_dir.join("Cargo.toml"));
+        let xs = esc(&extra_dir.join("src/lib.rs"));
+        let to = esc(&test_only_rs);
+
+        let ownership = "[io_free_domain_crates]\ncrates = [\"munio-execution\"]\nallowed_dependencies = [\"munio-contracts\"]\nallowed_registry_dependencies = [\"subtle\", \"reg-dep\"]\n";
+
+        // 1. Omitted `targets` and test-only `targets` both fail closed.
+        let meta_no_targets = format!(
+            r#"{{
+              "workspace_root": "{ws}",
+              "workspace_members": ["contracts-id", "exec-id"],
+              "packages": [
+                {{ "id": "contracts-id", "name": "munio-contracts", "edition": "2024", "features": {{}}, "dependencies": [], "manifest_path": "{cm}", "targets": [{{ "kind": ["lib"], "edition": "2024", "src_path": "{cs}" }}] }},
+                {{ "id": "exec-id", "name": "munio-execution", "edition": "2024", "features": {{}}, "dependencies": [], "manifest_path": "{em}" }}
+              ],
+              "resolve": {{ "nodes": [
+                {{ "id": "contracts-id", "dependencies": [], "features": [], "deps": [] }},
+                {{ "id": "exec-id", "dependencies": [], "features": [], "deps": [] }}
+              ] }}
+            }}"#
+        );
+        assert_eq!(
+            validate_workspace_io_free_boundary(ownership, &meta_no_targets)
+                .err()
+                .as_deref(),
+            Some("missing-package-targets")
+        );
+        let meta_test_only_targets = format!(
+            r#"{{
+              "workspace_root": "{ws}",
+              "workspace_members": ["contracts-id", "exec-id"],
+              "packages": [
+                {{ "id": "contracts-id", "name": "munio-contracts", "edition": "2024", "features": {{}}, "dependencies": [], "manifest_path": "{cm}", "targets": [{{ "kind": ["lib"], "edition": "2024", "src_path": "{cs}" }}] }},
+                {{ "id": "exec-id", "name": "munio-execution", "edition": "2024", "features": {{}}, "dependencies": [], "manifest_path": "{em}", "targets": [{{ "kind": ["test"], "edition": "2024", "src_path": "{to}" }}] }}
+              ],
+              "resolve": {{ "nodes": [
+                {{ "id": "contracts-id", "dependencies": [], "features": [], "deps": [] }},
+                {{ "id": "exec-id", "dependencies": [], "features": [], "deps": [] }}
+              ] }}
+            }}"#
+        );
+        assert_eq!(
+            validate_workspace_io_free_boundary(ownership, &meta_test_only_targets)
+                .err()
+                .as_deref(),
+            Some("missing-targets-in-io-free-crate")
+        );
+
+        // 2. Resolved edge pointing to an unauthorized workspace member fails closed, while a
+        // dev-only resolved edge is skipped.
+        let meta_unallowed_ws_rdep = format!(
+            r#"{{
+              "workspace_root": "{ws}",
+              "workspace_members": ["contracts-id", "exec-id", "extra-id"],
+              "packages": [
+                {{ "id": "contracts-id", "name": "munio-contracts", "edition": "2024", "features": {{}}, "dependencies": [], "manifest_path": "{cm}", "targets": [{{ "kind": ["lib"], "edition": "2024", "src_path": "{cs}" }}] }},
+                {{ "id": "exec-id", "name": "munio-execution", "edition": "2024", "features": {{}}, "dependencies": [], "manifest_path": "{em}", "targets": [{{ "kind": ["lib"], "edition": "2024", "src_path": "{es}" }}] }},
+                {{ "id": "extra-id", "name": "munio-extra", "edition": "2024", "features": {{}}, "dependencies": [], "manifest_path": "{xm}", "targets": [{{ "kind": ["lib"], "edition": "2024", "src_path": "{xs}" }}] }}
+              ],
+              "resolve": {{ "nodes": [
+                {{ "id": "contracts-id", "dependencies": [], "features": [], "deps": [] }},
+                {{ "id": "exec-id", "dependencies": ["extra-id"], "features": [], "deps": [{{ "pkg": "extra-id", "dep_kinds": [{{ "kind": null }}] }}] }},
+                {{ "id": "extra-id", "dependencies": [], "features": [], "deps": [] }}
+              ] }}
+            }}"#
+        );
+        assert_eq!(
+            validate_workspace_io_free_boundary(ownership, &meta_unallowed_ws_rdep)
+                .err()
+                .as_deref(),
+            Some("unauthorized-dependency-in-io-free-crate")
+        );
+        let meta_dev_only_rdep = meta_unallowed_ws_rdep.replace(
+            r#""dep_kinds": [{ "kind": null }]"#,
+            r#""dep_kinds": [{ "kind": "dev" }]"#,
+        );
+        validate_workspace_io_free_boundary(ownership, &meta_dev_only_rdep)?;
+
+        // 3. Resolved path dep outside workspace_members (`source: null` not in `member_dirs`)
+        // and git-sourced resolved deps (allow-listed and non-allow-listed) fail closed.
+        let meta_external_path_rdep = format!(
+            r#"{{
+              "workspace_root": "{ws}",
+              "workspace_members": ["contracts-id", "exec-id"],
+              "packages": [
+                {{ "id": "contracts-id", "name": "munio-contracts", "edition": "2024", "features": {{}}, "dependencies": [], "manifest_path": "{cm}", "targets": [{{ "kind": ["lib"], "edition": "2024", "src_path": "{cs}" }}] }},
+                {{ "id": "exec-id", "name": "munio-execution", "edition": "2024", "features": {{}}, "dependencies": [], "manifest_path": "{em}", "targets": [{{ "kind": ["lib"], "edition": "2024", "src_path": "{es}" }}] }},
+                {{ "id": "ext-id", "name": "ext-path-dep", "edition": "2024", "features": {{}}, "dependencies": [], "manifest_path": "{xm}", "targets": [] }}
+              ],
+              "resolve": {{ "nodes": [
+                {{ "id": "contracts-id", "dependencies": [], "features": [], "deps": [] }},
+                {{ "id": "exec-id", "dependencies": ["ext-id"], "features": [], "deps": [{{ "pkg": "ext-id", "dep_kinds": [{{ "kind": null }}] }}] }},
+                {{ "id": "ext-id", "dependencies": [], "features": [], "deps": [] }}
+              ] }}
+            }}"#
+        );
+        assert_eq!(
+            validate_workspace_io_free_boundary(ownership, &meta_external_path_rdep)
+                .err()
+                .as_deref(),
+            Some("uninspected-custody-seal-external-path-package")
+        );
+        let meta_git_rdep_allowed_name = meta_external_path_rdep.replace(
+            r#""id": "ext-id", "name": "ext-path-dep""#,
+            r#""id": "ext-id", "name": "subtle", "source": "git+https://example.invalid/subtle""#,
+        );
+        assert_eq!(
+            validate_workspace_io_free_boundary(ownership, &meta_git_rdep_allowed_name)
+                .err()
+                .as_deref(),
+            Some("unauthorized-dependency-source-in-io-free-crate")
+        );
+        let meta_git_rdep_unknown_name = meta_external_path_rdep.replace(
+            r#""id": "ext-id", "name": "ext-path-dep""#,
+            r#""id": "ext-id", "name": "rogue", "source": "git+https://example.invalid/rogue""#,
+        );
+        assert_eq!(
+            validate_workspace_io_free_boundary(ownership, &meta_git_rdep_unknown_name)
+                .err()
+                .as_deref(),
+            Some("unauthorized-dependency-in-io-free-crate")
+        );
+
+        // 4. Registry queue edge errors: missing resolve node, missing deps array, dev-only skip,
+        // path-sourced transitive dep, and git-sourced allow-listed transitive dep.
+        let make_reg_meta = |reg_nodes: &str, dep_pkg_json: &str| {
+            format!(
+                r#"{{
+                  "workspace_root": "{ws}",
+                  "workspace_members": ["contracts-id", "exec-id"],
+                  "packages": [
+                    {{ "id": "contracts-id", "name": "munio-contracts", "edition": "2024", "features": {{}}, "dependencies": [], "manifest_path": "{cm}", "targets": [{{ "kind": ["lib"], "edition": "2024", "src_path": "{cs}" }}] }},
+                    {{ "id": "exec-id", "name": "munio-execution", "edition": "2024", "features": {{}}, "dependencies": [{{ "name": "subtle", "source": "registry+https://github.com/rust-lang/crates.io-index", "kind": null, "features": [] }}], "manifest_path": "{em}", "targets": [{{ "kind": ["lib"], "edition": "2024", "src_path": "{es}" }}] }},
+                    {{ "id": "subtle-id", "name": "subtle", "source": "registry+https://github.com/rust-lang/crates.io-index", "edition": "2024", "features": {{}}, "dependencies": [], "manifest_path": "{cm}", "targets": [] }},
+                    {dep_pkg_json}
+                  ],
+                  "resolve": {{ "nodes": [
+                    {{ "id": "contracts-id", "dependencies": [], "features": [], "deps": [] }},
+                    {{ "id": "exec-id", "dependencies": ["subtle-id"], "features": [], "deps": [{{ "pkg": "subtle-id", "dep_kinds": [{{ "kind": null }}] }}] }}
+                    {reg_nodes}
+                  ] }}
+                }}"#
+            )
+        };
+        let dummy_dep = format!(
+            r#"{{ "id": "reg-dep-id", "name": "reg-dep", "source": "registry+https://github.com/rust-lang/crates.io-index", "edition": "2024", "features": {{}}, "dependencies": [], "manifest_path": "{cm}", "targets": [] }}"#
+        );
+        // Missing resolve node for subtle-id.
+        assert_eq!(
+            validate_workspace_io_free_boundary(ownership, &make_reg_meta("", &dummy_dep))
+                .err()
+                .as_deref(),
+            Some("missing-resolve-node-in-io-free-crate")
+        );
+        // Missing `deps` array on subtle-id resolve node.
+        assert_eq!(
+            validate_workspace_io_free_boundary(
+                ownership,
+                &make_reg_meta(
+                    r#", { "id": "subtle-id", "dependencies": [], "features": [] }"#,
+                    &dummy_dep
+                )
+            )
+            .err()
+            .as_deref(),
+            Some("missing-resolve-node-in-io-free-crate")
+        );
+        // Dev-only transitive dependency of a registry crate is skipped.
+        validate_workspace_io_free_boundary(
+            ownership,
+            &make_reg_meta(
+                r#", { "id": "subtle-id", "dependencies": ["reg-dep-id"], "features": [], "deps": [{ "pkg": "reg-dep-id", "dep_kinds": [{ "kind": "dev" }] }] }"#,
+                &dummy_dep,
+            ),
+        )?;
+        // Transitive dependency of a registry crate with `source: null` fails closed.
+        let path_dep = format!(
+            r#"{{ "id": "reg-dep-id", "name": "reg-dep", "edition": "2024", "features": {{}}, "dependencies": [], "manifest_path": "{cm}", "targets": [] }}"#
+        );
+        assert_eq!(
+            validate_workspace_io_free_boundary(
+                ownership,
+                &make_reg_meta(
+                    r#", { "id": "subtle-id", "dependencies": ["reg-dep-id"], "features": [], "deps": [{ "pkg": "reg-dep-id", "dep_kinds": [{ "kind": null }] }] }"#,
+                    &path_dep
+                )
+            )
+            .err()
+            .as_deref(),
+            Some("uninspected-custody-seal-external-path-package")
+        );
+        // Transitive allow-listed dependency with `git+` source fails closed.
+        let git_dep = format!(
+            r#"{{ "id": "reg-dep-id", "name": "reg-dep", "source": "git+https://example.invalid/reg-dep", "edition": "2024", "features": {{}}, "dependencies": [], "manifest_path": "{cm}", "targets": [] }}"#
+        );
+        assert_eq!(
+            validate_workspace_io_free_boundary(
+                ownership,
+                &make_reg_meta(
+                    r#", { "id": "subtle-id", "dependencies": ["reg-dep-id"], "features": [], "deps": [{ "pkg": "reg-dep-id", "dep_kinds": [{ "kind": null }] }] }"#,
+                    &git_dep
+                )
+            )
+            .err()
+            .as_deref(),
+            Some("unauthorized-dependency-source-in-io-free-crate")
+        );
+
+        // 5. Symlinked production target root inside `src/` fails closed on Unix.
+        #[cfg(unix)]
+        {
+            let real_lib = exec_dir.join("src/real_lib.rs");
+            fs::rename(exec_dir.join("src/lib.rs"), &real_lib).map_err(|e| e.to_string())?;
+            std::os::unix::fs::symlink(&real_lib, exec_dir.join("src/lib.rs"))
+                .map_err(|e| e.to_string())?;
+            assert_eq!(
+                validate_workspace_io_free_boundary(ownership, &meta_dev_only_rdep)
+                    .err()
+                    .as_deref(),
+                Some("symlink-in-io-free-source-scan")
+            );
+            fs::remove_file(exec_dir.join("src/lib.rs")).map_err(|e| e.to_string())?;
+            fs::rename(&real_lib, exec_dir.join("src/lib.rs")).map_err(|e| e.to_string())?;
+        }
 
         Ok(())
     }
