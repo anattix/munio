@@ -13,6 +13,7 @@ members = [
     "crates/munio-evidence",
     "crates/munio-inventory",
     "crates/munio-kernel",
+    "crates/munio-secrets",
     "crates/munio-store-local",
     "crates/munio-support-profiles",
     "crates/munio-tenancy",

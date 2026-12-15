@@ -11,9 +11,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use munio_contracts::envelope_frame::{
-    ChunkKind, MAX_CHUNKS, MAX_LP_LEN, check_component_order, write_lp,
-};
+use munio_contracts::digest::Sha512Digest;
+use munio_contracts::envelope_frame::{check_component_order, read_lp_at, write_lp};
 use munio_contracts::ids::{MunioExitCode, TenantId};
 use munio_contracts::protection::{
     AssertedCustodySeal, EncryptedEnvelopeRef, MNE3_SUITE_ID, PayloadClass, ProtectedClass,
@@ -21,19 +20,27 @@ use munio_contracts::protection::{
 };
 use munio_crypto::registry::{
     AssuranceLabel, CRYPTO_PROFILE_UNAVAILABLE_CODE, CryptoPolicyError, CryptoProfile,
-    EnvelopeSuite, GovernanceTrustRootBinding, StopGateLimitation, SuiteAvailability,
-    VerifiedProfileException, VerifiedProfileSelection, validate_envelope_policy,
+    EnvelopeSuite, GovernanceTrustRootBinding, SignatureDomain, SignatureSuite, StopGateLimitation,
+    SuiteAvailability, VerifiedProfileException, VerifiedProfileSelection,
+    validate_envelope_policy,
+};
+use munio_crypto::roles::SignatureVerifier;
+use munio_crypto::verify::{
+    CoSignatureEnvelope, GovernanceTrustRoot, PolicyVerifyError, TrustedComponentKey,
+    governance_suite_admits_profile, verify_cosignature_envelope_with_policy,
 };
 
 use crate::kdf::SHA512_DIGEST_LEN;
 use crate::keyset::{CustodyKeysetError, RecipientCustodyStore, RecipientKeySet};
 use crate::mne::{
-    AeadCipher, CustodyEnvelopeError, EncryptedEnvelope, KemComponent, MAX_CHUNK_PLAINTEXT_LEN,
-    RecipientSecretComponent, expected_ciphertext_len, open_envelope,
+    AeadCipher, CustodyEnvelopeError, EncryptedEnvelope, KemComponent, RecipientSecretComponent,
+    expected_ciphertext_len, open_envelope,
 };
 use crate::secret::SecretVec;
 
 const PROTECTED_HEADER_PREFIX: &[u8] = b"munio/protected-header/01";
+const PROTECTED_ATTESTATION_PREFIX: &[u8] = b"munio/protected-envelope-attestation/01";
+const CUSTODY_AUTHORITY_REGISTRATION_PREFIX: &[u8] = b"munio/custody-authority-registration/01";
 
 /// Error returned when sealing or unsealing a protected payload at the custody boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,7 +187,13 @@ fn validate_resolved_recipient_keyset(
     Ok(())
 }
 
-fn encode_protected_envelope_header(
+/// Encode the canonical length-prefixed protected-envelope public header binding suite, payload
+/// class, tenant, recipient key-set identifier and epoch, and caller metadata.
+///
+/// # Errors
+///
+/// Returns [`ProtectedSealError::Envelope`] if any header component exceeds length-prefix bounds.
+pub fn encode_protected_envelope_header(
     suite: EnvelopeSuite,
     payload_class: PayloadClass,
     tenant_id: &TenantId,
@@ -200,22 +213,209 @@ fn encode_protected_envelope_header(
     Ok(out)
 }
 
-fn read_lp<'a>(input: &'a [u8], offset: &mut usize) -> Result<&'a [u8], ProtectedSealError> {
+/// Maximum admitted validity window for a custody-attested protected-envelope attestation (`24`
+/// hours).
+pub const MAX_PROTECTED_ENVELOPE_ATTESTATION_TTL_SECS: u64 = 86_400;
+
+/// Maximum admitted validity duration for a governance-signed custody authority registration
+/// (`90` days = `7_776_000` seconds).
+pub const MAX_CUSTODY_AUTHORITY_REGISTRATION_TTL_SECS: u64 = 90 * 86_400;
+
+fn validate_attestation_window(
+    issued_at_unix_secs: u64,
+    expires_at_unix_secs: u64,
+) -> Result<(), ProtectedSealError> {
+    if issued_at_unix_secs == 0
+        || expires_at_unix_secs <= issued_at_unix_secs
+        || expires_at_unix_secs.saturating_sub(issued_at_unix_secs)
+            > MAX_PROTECTED_ENVELOPE_ATTESTATION_TTL_SECS
+    {
+        return Err(ProtectedSealError::Envelope(
+            CustodyEnvelopeError::Integrity,
+        ));
+    }
+    Ok(())
+}
+
+/// Encode the canonical attestation subject signed by a custody authority to bind a sealed
+/// `mne3` [`EncryptedEnvelope`] to its payload class, tenant, recipient key-set/epoch, direction
+/// labels, canonical SHA-512 envelope digest, and bounded validity window
+/// `[issued_at_unix_secs, expires_at_unix_secs)`.
+///
+/// # Errors
+///
+/// Returns [`ProtectedSealError::Envelope`] if `payload_class` is unprotected, the validity window
+/// is empty or exceeds [`MAX_PROTECTED_ENVELOPE_ATTESTATION_TTL_SECS`], or any component exceeds
+/// length-prefix bounds.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Canonical custody attestation subject explicitly binds identity, digest, and validity window"
+)]
+pub fn encode_protected_envelope_attestation_subject(
+    payload_class: PayloadClass,
+    tenant_id: &TenantId,
+    keyset_id: &str,
+    keyset_epoch: u64,
+    sender_id: &str,
+    receiver_id: &str,
+    envelope_digest: &Sha512Digest,
+    issued_at_unix_secs: u64,
+    expires_at_unix_secs: u64,
+) -> Result<Vec<u8>, ProtectedSealError> {
     let invalid = || ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity);
-    let len_end = offset.checked_add(4).ok_or_else(invalid)?;
-    let len_bytes: [u8; 4] = input
-        .get(*offset..len_end)
-        .ok_or_else(invalid)?
-        .try_into()
-        .map_err(|_| invalid())?;
-    let len = usize::try_from(u32::from_be_bytes(len_bytes)).map_err(|_| invalid())?;
-    if len > MAX_LP_LEN {
+    if !payload_class.is_protected() {
         return Err(invalid());
     }
-    let data_end = len_end.checked_add(len).ok_or_else(invalid)?;
-    let data = input.get(len_end..data_end).ok_or_else(invalid)?;
-    *offset = data_end;
-    Ok(data)
+    validate_attestation_window(issued_at_unix_secs, expires_at_unix_secs)?;
+    let mut out = Vec::new();
+    write_lp(&mut out, PROTECTED_ATTESTATION_PREFIX).map_err(|_| invalid())?;
+    write_lp(&mut out, MNE3_SUITE_ID.as_bytes()).map_err(|_| invalid())?;
+    write_lp(&mut out, payload_class.as_str().as_bytes()).map_err(|_| invalid())?;
+    write_lp(&mut out, tenant_id.as_str().as_bytes()).map_err(|_| invalid())?;
+    write_lp(&mut out, keyset_id.as_bytes()).map_err(|_| invalid())?;
+    out.extend_from_slice(&keyset_epoch.to_be_bytes());
+    write_lp(&mut out, sender_id.as_bytes()).map_err(|_| invalid())?;
+    write_lp(&mut out, receiver_id.as_bytes()).map_err(|_| invalid())?;
+    write_lp(&mut out, envelope_digest.as_bytes()).map_err(|_| invalid())?;
+    out.extend_from_slice(&issued_at_unix_secs.to_be_bytes());
+    out.extend_from_slice(&expires_at_unix_secs.to_be_bytes());
+    Ok(out)
+}
+
+/// Opaque, custody-verified protected `mne3` envelope ready for defense-in-depth storage wrapping.
+///
+/// External callers can only mint a [`VerifiedProtectedEnvelope`] through
+/// [`verify_custody_attested_protected_envelope`], which verifies the `mne3` envelope structure,
+/// protected header bindings, canonical MNE-01 serialization/digest, recipient key-set
+/// registration, tenant-bound [`CustodyAttestationAuthority`], and a policy-verified custody
+/// co-signature attestation in [`SignatureDomain::CustodyAttestation`].
+///
+/// # Authority Provenance & Validity Bounds
+///
+/// In addition to the verified envelope reference and canonical bytes, this witness carries the
+/// authenticated governance trust root, authority revocation epoch, and attestation/authority
+/// validity windows proven during verification. Downstream storage boundaries (such as
+/// `StorageKekRing::wrap_protected_envelope`) MUST recheck these fields against their current
+/// pinned governance trust root, monotonic revocation floor, and trusted clock before sealing.
+///
+/// Unattested construction is rejected at compile time:
+///
+/// ```compile_fail,E0451
+/// use munio_contracts::protection::EncryptedEnvelopeRef;
+/// use munio_custody::protection::VerifiedProtectedEnvelope;
+///
+/// fn forge(envelope_ref: EncryptedEnvelopeRef) -> VerifiedProtectedEnvelope {
+///     VerifiedProtectedEnvelope {
+///         envelope_ref,
+///         canonical_bytes: Vec::new(),
+///     }
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedProtectedEnvelope {
+    envelope_ref: EncryptedEnvelopeRef,
+    canonical_bytes: Vec<u8>,
+    governance_trust_root: GovernanceTrustRootBinding,
+    authority_revocation_epoch: u64,
+    attestation_issued_at_unix_secs: u64,
+    attestation_expires_at_unix_secs: u64,
+}
+
+impl VerifiedProtectedEnvelope {
+    /// Verified metadata reference for this protected `mne3` envelope.
+    #[must_use]
+    pub const fn envelope_ref(&self) -> &EncryptedEnvelopeRef {
+        &self.envelope_ref
+    }
+
+    /// Protected payload class bound to this envelope.
+    #[must_use]
+    pub const fn payload_class(&self) -> PayloadClass {
+        self.envelope_ref.payload_class()
+    }
+
+    /// Non-nil tenant owning this protected envelope.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        self.envelope_ref.tenant_id()
+    }
+
+    /// Recipient custody key-set identifier.
+    #[must_use]
+    pub fn recipient_keyset_id(&self) -> &str {
+        self.envelope_ref.recipient_keyset_id()
+    }
+
+    /// Recipient custody key-set epoch.
+    #[must_use]
+    pub const fn recipient_keyset_epoch(&self) -> u64 {
+        self.envelope_ref.recipient_keyset_epoch()
+    }
+
+    /// Canonical SHA-512 digest of [`Self::canonical_bytes`].
+    #[must_use]
+    pub const fn envelope_digest(&self) -> &Sha512Digest {
+        self.envelope_ref.envelope_digest()
+    }
+
+    /// Canonical MNE-01 wire bytes whose SHA-512 equals [`Self::envelope_digest`].
+    #[must_use]
+    pub fn canonical_bytes(&self) -> &[u8] {
+        &self.canonical_bytes
+    }
+
+    /// Governance trust-root binding that authenticated the custody attestation authority.
+    #[must_use]
+    pub const fn governance_trust_root(&self) -> GovernanceTrustRootBinding {
+        self.governance_trust_root
+    }
+
+    /// Monotonic governance revocation epoch of the custody attestation authority.
+    #[must_use]
+    pub const fn authority_revocation_epoch(&self) -> u64 {
+        self.authority_revocation_epoch
+    }
+
+    /// Inclusive UTC Unix timestamp when the envelope's custody attestation became valid
+    /// (proven at verification time to lie within the registering authority's validity window).
+    #[must_use]
+    pub const fn attestation_issued_at_unix_secs(&self) -> u64 {
+        self.attestation_issued_at_unix_secs
+    }
+
+    /// Exclusive UTC Unix timestamp when the envelope's custody attestation expires
+    /// (proven at verification time to lie within the registering authority's validity window).
+    #[must_use]
+    pub const fn attestation_expires_at_unix_secs(&self) -> u64 {
+        self.attestation_expires_at_unix_secs
+    }
+
+    /// Returns `true` iff this witness satisfies `expected_trust_root`,
+    /// `min_authority_revocation_epoch`, and the verified attestation validity window at
+    /// `now_unix_secs`.
+    ///
+    /// Because [`verify_custody_attested_protected_envelope`] enforces that the attestation window
+    /// is contained within the authority's registration window, satisfying
+    /// `[attestation_issued_at_unix_secs, attestation_expires_at_unix_secs)` guarantees both
+    /// attestation and authority temporal freshness.
+    #[must_use]
+    pub fn is_valid_for_policy(
+        &self,
+        expected_trust_root: GovernanceTrustRootBinding,
+        min_authority_revocation_epoch: u64,
+        now_unix_secs: u64,
+    ) -> bool {
+        min_authority_revocation_epoch > 0
+            && self.governance_trust_root == expected_trust_root
+            && self.authority_revocation_epoch >= min_authority_revocation_epoch
+            && now_unix_secs >= self.attestation_issued_at_unix_secs
+            && now_unix_secs < self.attestation_expires_at_unix_secs
+    }
+}
+
+fn read_lp<'a>(input: &'a [u8], offset: &mut usize) -> Result<&'a [u8], ProtectedSealError> {
+    read_lp_at(input, offset)
+        .map_err(|_| ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity))
 }
 
 fn verify_protected_envelope_header(
@@ -259,13 +459,13 @@ fn validate_sealed_envelope_structure(
     envelope: &EncryptedEnvelope,
     expected_sender_id: &str,
     expected_receiver_id: &str,
-    expected_public_header: &[u8],
+    expected_public_header: Option<&[u8]>,
 ) -> Result<(), ProtectedSealError> {
     let invalid = || ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity);
     if envelope.suite != EnvelopeSuite::Mne3X25519MlKem768Hqc3
         || envelope.sender_id != expected_sender_id
         || envelope.receiver_id != expected_receiver_id
-        || envelope.public_header.as_slice() != expected_public_header
+        || expected_public_header.is_some_and(|hdr| envelope.public_header.as_slice() != hdr)
         || envelope.sender_confirmation_mac.len() != SHA512_DIGEST_LEN
         || envelope.chunks.is_empty()
     {
@@ -290,26 +490,7 @@ fn validate_sealed_envelope_structure(
         return Err(invalid());
     }
 
-    let chunk_count = u64::try_from(envelope.chunks.len()).map_err(|_| invalid())?;
-    if chunk_count > MAX_CHUNKS {
-        return Err(invalid());
-    }
-    let max_chunk_len = u64::try_from(MAX_CHUNK_PLAINTEXT_LEN).map_err(|_| invalid())?;
-    for (idx, chunk) in envelope.chunks.iter().enumerate() {
-        let expected_index = u64::try_from(idx).map_err(|_| invalid())?;
-        let expected_kind = if idx + 1 == envelope.chunks.len() {
-            ChunkKind::Final
-        } else {
-            ChunkKind::Intermediate
-        };
-        if chunk.index != expected_index
-            || chunk.kind != expected_kind
-            || chunk.plaintext_len > max_chunk_len
-            || u64::try_from(chunk.ciphertext.len()).map_err(|_| invalid())? != chunk.plaintext_len
-        {
-            return Err(invalid());
-        }
-    }
+    let _ = envelope.validate_chunk_structure().map_err(|_| invalid())?;
 
     Ok(())
 }
@@ -449,7 +630,7 @@ fn seal_protected_payload_inner<C: ProtectedClass>(
         chunk_size,
     )?;
 
-    validate_sealed_envelope_structure(&envelope, sender_id, receiver_id, &effective_header)?;
+    validate_sealed_envelope_structure(&envelope, sender_id, receiver_id, Some(&effective_header))?;
 
     let envelope_digest = envelope
         .canonical_digest()
@@ -566,6 +747,526 @@ pub fn unseal_protected_payload<C: ProtectedClass>(
         aead,
     )
     .map_err(ProtectedSealError::Envelope)
+}
+
+#[cfg(test)]
+fn verify_sealed_protected_envelope<C: ProtectedClass>(
+    sealed: &Sealed<C>,
+    envelope: &EncryptedEnvelope,
+    expected_tenant_id: &TenantId,
+    expected_recipient_keyset_id: &str,
+    expected_sender_id: &str,
+    expected_receiver_id: &str,
+    store: &dyn RecipientCustodyStore,
+) -> Result<VerifiedProtectedEnvelope, ProtectedSealError> {
+    let env_ref = sealed.envelope();
+    if env_ref.tenant_id() != expected_tenant_id
+        || env_ref.recipient_keyset_id() != expected_recipient_keyset_id
+    {
+        return Err(ProtectedSealError::Envelope(
+            CustodyEnvelopeError::Integrity,
+        ));
+    }
+
+    let expected_epoch = env_ref.recipient_keyset_epoch();
+    verify_protected_envelope_header(
+        &envelope.public_header,
+        EnvelopeSuite::Mne3X25519MlKem768Hqc3,
+        C::CLASS,
+        expected_tenant_id,
+        expected_recipient_keyset_id,
+        expected_epoch,
+    )?;
+    validate_sealed_envelope_structure(envelope, expected_sender_id, expected_receiver_id, None)?;
+
+    let keyset = store
+        .resolve_epoch(
+            expected_tenant_id,
+            expected_recipient_keyset_id,
+            expected_epoch,
+            EnvelopeSuite::Mne3X25519MlKem768Hqc3,
+        )
+        .map_err(ProtectedSealError::Keyset)?;
+    validate_resolved_recipient_keyset(
+        keyset,
+        expected_tenant_id,
+        expected_recipient_keyset_id,
+        Some(expected_epoch),
+    )?;
+
+    let canonical_bytes = envelope
+        .encode_canonical_bytes()
+        .map_err(ProtectedSealError::Envelope)?;
+    let computed_digest = envelope
+        .canonical_digest()
+        .map_err(ProtectedSealError::Envelope)?;
+    if &computed_digest != env_ref.envelope_digest() {
+        return Err(ProtectedSealError::Envelope(
+            CustodyEnvelopeError::Integrity,
+        ));
+    }
+
+    let test_sig_suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let test_keys: Vec<TrustedComponentKey> = test_sig_suite
+        .component_algorithms()
+        .iter()
+        .enumerate()
+        .map(|(idx, alg)| TrustedComponentKey {
+            algorithm: String::from(*alg),
+            key_id: alloc::format!("test-verify-sealed-gov-{idx}"),
+            public_key: alloc::vec![0x5Au8; 32],
+        })
+        .collect();
+    let test_gov_register =
+        munio_crypto::verify::GovernanceTrustRootRegister::from_configured_entries(alloc::vec![
+            munio_crypto::verify::GovernanceTrustRootEntry {
+                root_epoch: 1,
+                governance_suite: test_sig_suite,
+                trusted_keys: test_keys,
+            }
+        ])
+        .map_err(|_| ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity))?;
+
+    Ok(VerifiedProtectedEnvelope {
+        envelope_ref: env_ref.clone(),
+        canonical_bytes,
+        governance_trust_root: test_gov_register.active_root().binding(),
+        authority_revocation_epoch: 1,
+        attestation_issued_at_unix_secs: 1,
+        attestation_expires_at_unix_secs: u64::MAX,
+    })
+}
+
+/// Explicit role separating machine custody attestation keys from human or policy tenant
+/// approver keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CustodyAuthorityRole {
+    /// Dedicated machine custody key set authorized to attest sealed `mne3` protected envelopes.
+    EnvelopeAttestation,
+    /// Human or policy tenant approver key set (forbidden from signing machine custody
+    /// attestations).
+    TenantApprover,
+}
+
+impl CustodyAuthorityRole {
+    /// Canonical lowercase wire string bound into signed governance key-registration records.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EnvelopeAttestation => "envelope-attestation",
+            Self::TenantApprover => "tenant-approver",
+        }
+    }
+}
+
+fn validate_authority_trusted_keys(
+    trusted_keys: &[TrustedComponentKey],
+) -> Result<(), ProtectedSealError> {
+    if trusted_keys.is_empty() {
+        return Err(ProtectedSealError::Envelope(
+            CustodyEnvelopeError::Integrity,
+        ));
+    }
+    for (idx, key) in trusted_keys.iter().enumerate() {
+        if key.algorithm.is_empty() || key.key_id.is_empty() || key.public_key.is_empty() {
+            return Err(ProtectedSealError::Envelope(
+                CustodyEnvelopeError::Integrity,
+            ));
+        }
+        if trusted_keys[..idx]
+            .iter()
+            .any(|prior| prior.key_id == key.key_id)
+        {
+            return Err(ProtectedSealError::Envelope(
+                CustodyEnvelopeError::Integrity,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Encode the canonical domain-separated subject signed by a configured [`GovernanceTrustRoot`]
+/// in [`SignatureDomain::CustodyAuthorityRegistration`] to register a role-tagged, time-bounded,
+/// revocation-epoch-bound tenant key set.
+///
+/// Binding `(tenant_id, role, governance_root_binding, issued_at_unix_secs, expires_at_unix_secs,
+/// revocation_epoch, trusted_keys)` prevents substituting [`CustodyAuthorityRole::TenantApprover`]
+/// keys, cross-tenant keys, or expired/revoked authority registrations into
+/// [`CustodyAttestationAuthority`].
+///
+/// # Errors
+///
+/// Returns [`ProtectedSealError::Envelope`] (`CustodyEnvelopeError::Integrity`) if `tenant_id` is
+/// nil, the validity window or revocation epoch is invalid, `trusted_keys` is empty or
+/// malformed/duplicate, or length-prefixed encoding overflows.
+pub fn encode_custody_authority_registration_subject(
+    tenant_id: &TenantId,
+    role: CustodyAuthorityRole,
+    trusted_keys: &[TrustedComponentKey],
+    governance_root_binding: &GovernanceTrustRootBinding,
+    issued_at_unix_secs: u64,
+    expires_at_unix_secs: u64,
+    revocation_epoch: u64,
+) -> Result<Vec<u8>, ProtectedSealError> {
+    if tenant_id.is_nil()
+        || issued_at_unix_secs == 0
+        || expires_at_unix_secs <= issued_at_unix_secs
+        || expires_at_unix_secs.saturating_sub(issued_at_unix_secs)
+            > MAX_CUSTODY_AUTHORITY_REGISTRATION_TTL_SECS
+        || revocation_epoch == 0
+    {
+        return Err(ProtectedSealError::Envelope(
+            CustodyEnvelopeError::Integrity,
+        ));
+    }
+    validate_authority_trusted_keys(trusted_keys)?;
+    let key_count = u32::try_from(trusted_keys.len())
+        .map_err(|_| ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity))?;
+    let mut out = Vec::new();
+    let fail = |_| ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity);
+    write_lp(&mut out, CUSTODY_AUTHORITY_REGISTRATION_PREFIX).map_err(fail)?;
+    write_lp(&mut out, tenant_id.as_str().as_bytes()).map_err(fail)?;
+    write_lp(&mut out, role.as_str().as_bytes()).map_err(fail)?;
+    out.extend_from_slice(&governance_root_binding.root_epoch().to_be_bytes());
+    write_lp(&mut out, governance_root_binding.keyset_digest().as_bytes()).map_err(fail)?;
+    out.extend_from_slice(&issued_at_unix_secs.to_be_bytes());
+    out.extend_from_slice(&expires_at_unix_secs.to_be_bytes());
+    out.extend_from_slice(&revocation_epoch.to_be_bytes());
+    out.extend_from_slice(&key_count.to_be_bytes());
+    for key in trusted_keys {
+        write_lp(&mut out, key.algorithm.as_bytes()).map_err(fail)?;
+        write_lp(&mut out, key.key_id.as_bytes()).map_err(fail)?;
+        write_lp(&mut out, &key.public_key).map_err(fail)?;
+    }
+    Ok(out)
+}
+
+/// Governance-verified, tenant-bound, time-bounded custody attestation authority key set admitted
+/// by [`verify_custody_attested_protected_envelope`].
+///
+/// Instances can only be constructed by verifying a [`SignatureDomain::CustodyAuthorityRegistration`]
+/// registration signature from a configured [`GovernanceTrustRoot`] binding the key set to
+/// [`CustodyAuthorityRole::EnvelopeAttestation`], a single non-nil tenant, a bounded validity
+/// window (`[issued_at_unix_secs, expires_at_unix_secs)`), and a monotonic `revocation_epoch`.
+/// Keys registered for [`CustodyAuthorityRole::TenantApprover`], signed under another domain,
+/// expired, or below `min_revocation_epoch` are rejected fail-closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustodyAttestationAuthority {
+    tenant_id: TenantId,
+    role: CustodyAuthorityRole,
+    trust_root_binding: GovernanceTrustRootBinding,
+    issued_at_unix_secs: u64,
+    expires_at_unix_secs: u64,
+    revocation_epoch: u64,
+    trusted_keys: Vec<TrustedComponentKey>,
+}
+
+impl CustodyAttestationAuthority {
+    /// Construct a custody attestation authority by verifying a governance-signed key registration
+    /// under `trust_root` in [`SignatureDomain::CustodyAuthorityRegistration`].
+    ///
+    /// Only key sets explicitly signed for [`CustodyAuthorityRole::EnvelopeAttestation`] under a
+    /// [`GovernanceTrustRoot`] admitted for `profile`, active at `now_unix_secs` within
+    /// `[issued_at_unix_secs, expires_at_unix_secs)`, and meeting `revocation_epoch >=
+    /// min_revocation_epoch` are accepted; there is no caller-supplied role parameter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtectedSealError::Policy`] if cryptographic policy rejects the governance
+    /// signature or profile, or [`ProtectedSealError::Envelope`] (`CustodyEnvelopeError::Integrity`)
+    /// if `tenant_id` is nil, the validity window or revocation epoch fails checks, `trusted_keys`
+    /// is invalid, the governance root suite is not admitted for `profile`, or the registration
+    /// subject/signature verification fails (including when the key set was registered for
+    /// [`CustodyAuthorityRole::TenantApprover`] or under another signature domain).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Explicit governance trust-root, temporal, revocation, profile, witness, and verifier bindings prevent caller-asserted authority provenance"
+    )]
+    pub fn from_governance_registration(
+        tenant_id: TenantId,
+        trusted_keys: Vec<TrustedComponentKey>,
+        registration_attestation: &CoSignatureEnvelope,
+        trust_root: &GovernanceTrustRoot,
+        issued_at_unix_secs: u64,
+        expires_at_unix_secs: u64,
+        revocation_epoch: u64,
+        now_unix_secs: u64,
+        min_revocation_epoch: u64,
+        profile: CryptoProfile,
+        profile_epoch: u64,
+        selection: Option<&VerifiedProfileSelection>,
+        exception: Option<&VerifiedProfileException>,
+        observed_assurance_label: Option<AssuranceLabel>,
+        verifier: &dyn SignatureVerifier,
+    ) -> Result<Self, ProtectedSealError> {
+        if !governance_suite_admits_profile(trust_root.governance_suite(), profile) {
+            return Err(ProtectedSealError::Envelope(
+                CustodyEnvelopeError::Integrity,
+            ));
+        }
+        if min_revocation_epoch == 0
+            || now_unix_secs < issued_at_unix_secs
+            || now_unix_secs >= expires_at_unix_secs
+            || revocation_epoch < min_revocation_epoch
+        {
+            return Err(ProtectedSealError::Envelope(
+                CustodyEnvelopeError::Integrity,
+            ));
+        }
+        let binding = trust_root.binding();
+        let expected_subject = encode_custody_authority_registration_subject(
+            &tenant_id,
+            CustodyAuthorityRole::EnvelopeAttestation,
+            &trusted_keys,
+            &binding,
+            issued_at_unix_secs,
+            expires_at_unix_secs,
+            revocation_epoch,
+        )?;
+        if registration_attestation.canonical_subject != expected_subject {
+            return Err(ProtectedSealError::Envelope(
+                CustodyEnvelopeError::Integrity,
+            ));
+        }
+        verify_cosignature_envelope_with_policy(
+            registration_attestation,
+            profile,
+            SignatureDomain::CustodyAuthorityRegistration,
+            trust_root.governance_suite(),
+            profile_epoch,
+            selection,
+            exception,
+            Some(&binding),
+            observed_assurance_label,
+            trust_root.trusted_keys(),
+            verifier,
+        )
+        .map_err(|err| match err {
+            PolicyVerifyError::Policy(policy_err) => ProtectedSealError::Policy(policy_err),
+            _ => ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity),
+        })?;
+        Ok(Self {
+            tenant_id,
+            role: CustodyAuthorityRole::EnvelopeAttestation,
+            trust_root_binding: binding,
+            issued_at_unix_secs,
+            expires_at_unix_secs,
+            revocation_epoch,
+            trusted_keys,
+        })
+    }
+
+    /// Tenant identifier bound to this custody attestation authority.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Verified custody authority role (always [`CustodyAuthorityRole::EnvelopeAttestation`]).
+    #[must_use]
+    pub const fn role(&self) -> CustodyAuthorityRole {
+        self.role
+    }
+
+    /// Immutable governance trust-root binding that authenticated this authority's key set.
+    #[must_use]
+    pub const fn trust_root_binding(&self) -> GovernanceTrustRootBinding {
+        self.trust_root_binding
+    }
+
+    /// Inclusive UTC Unix timestamp when this authority registration became valid.
+    #[must_use]
+    pub const fn issued_at_unix_secs(&self) -> u64 {
+        self.issued_at_unix_secs
+    }
+
+    /// Exclusive UTC Unix timestamp when this authority registration expires.
+    #[must_use]
+    pub const fn expires_at_unix_secs(&self) -> u64 {
+        self.expires_at_unix_secs
+    }
+
+    /// Monotonic governance revocation epoch signed into this authority registration.
+    #[must_use]
+    pub const fn revocation_epoch(&self) -> u64 {
+        self.revocation_epoch
+    }
+
+    /// Returns `true` iff this authority registration is active at `now_unix_secs` and has not
+    /// been revoked by `min_revocation_epoch`.
+    #[must_use]
+    pub const fn is_valid_at(&self, now_unix_secs: u64, min_revocation_epoch: u64) -> bool {
+        min_revocation_epoch > 0
+            && now_unix_secs >= self.issued_at_unix_secs
+            && now_unix_secs < self.expires_at_unix_secs
+            && self.revocation_epoch >= min_revocation_epoch
+    }
+
+    /// Trusted public verification keys for this custody attestation authority.
+    #[must_use]
+    pub fn trusted_keys(&self) -> &[TrustedComponentKey] {
+        &self.trusted_keys
+    }
+}
+
+/// Verify an externally delivered `mne3` [`EncryptedEnvelope`] authenticated by a policy-verified
+/// custody [`CoSignatureEnvelope`] in [`SignatureDomain::CustodyAttestation`], returning a
+/// [`VerifiedProtectedEnvelope`] holding its canonical MNE-01 wire bytes.
+///
+/// This boundary never mints a [`Sealed`] carrier or bypasses [`ProductionHqcStopGate`]; it
+/// admits only already-sealed `mne3` envelopes whose full structure, header bindings, recipient
+/// key-set registration, canonical digest, tenant-bound [`CustodyAttestationAuthority`], and
+/// custody co-signature attestation verify fail-closed under
+/// [`SignatureDomain::CustodyAttestation`].
+///
+/// # Errors
+///
+/// Returns [`ProtectedSealError`] if payload class, recipient key-set, header, envelope structure,
+/// canonical serialization, attestation subject binding, authority tenant binding, or policy-bound
+/// co-signature verification fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Explicit custody attestation verification inputs prevent ambient tenant, trust-root, freshness, or policy defaults"
+)]
+pub fn verify_custody_attested_protected_envelope(
+    envelope: &EncryptedEnvelope,
+    payload_class: PayloadClass,
+    expected_tenant_id: &TenantId,
+    expected_recipient_keyset_id: &str,
+    expected_recipient_keyset_epoch: u64,
+    expected_sender_id: &str,
+    expected_receiver_id: &str,
+    store: &dyn RecipientCustodyStore,
+    custody_attestation: &CoSignatureEnvelope,
+    attestation_issued_at_unix_secs: u64,
+    attestation_expires_at_unix_secs: u64,
+    now_unix_secs: u64,
+    profile: CryptoProfile,
+    signature_suite: SignatureSuite,
+    profile_epoch: u64,
+    selection: Option<&VerifiedProfileSelection>,
+    exception: Option<&VerifiedProfileException>,
+    expected_trust_root: &GovernanceTrustRootBinding,
+    observed_assurance_label: Option<AssuranceLabel>,
+    authority: &CustodyAttestationAuthority,
+    min_authority_revocation_epoch: u64,
+    verifier: &dyn SignatureVerifier,
+) -> Result<VerifiedProtectedEnvelope, ProtectedSealError> {
+    if !payload_class.is_protected() || authority.tenant_id() != expected_tenant_id {
+        return Err(ProtectedSealError::Envelope(
+            CustodyEnvelopeError::Integrity,
+        ));
+    }
+    if authority.trust_root_binding() != *expected_trust_root
+        || !authority.is_valid_at(now_unix_secs, min_authority_revocation_epoch)
+    {
+        return Err(ProtectedSealError::Envelope(
+            CustodyEnvelopeError::Integrity,
+        ));
+    }
+    validate_attestation_window(
+        attestation_issued_at_unix_secs,
+        attestation_expires_at_unix_secs,
+    )?;
+    if attestation_issued_at_unix_secs < authority.issued_at_unix_secs()
+        || attestation_expires_at_unix_secs > authority.expires_at_unix_secs()
+    {
+        return Err(ProtectedSealError::Envelope(
+            CustodyEnvelopeError::Integrity,
+        ));
+    }
+    if now_unix_secs < attestation_issued_at_unix_secs
+        || now_unix_secs >= attestation_expires_at_unix_secs
+    {
+        return Err(ProtectedSealError::Envelope(
+            CustodyEnvelopeError::Integrity,
+        ));
+    }
+    verify_protected_envelope_header(
+        &envelope.public_header,
+        EnvelopeSuite::Mne3X25519MlKem768Hqc3,
+        payload_class,
+        expected_tenant_id,
+        expected_recipient_keyset_id,
+        expected_recipient_keyset_epoch,
+    )?;
+    validate_sealed_envelope_structure(envelope, expected_sender_id, expected_receiver_id, None)?;
+
+    let keyset = store
+        .resolve_epoch(
+            expected_tenant_id,
+            expected_recipient_keyset_id,
+            expected_recipient_keyset_epoch,
+            EnvelopeSuite::Mne3X25519MlKem768Hqc3,
+        )
+        .map_err(ProtectedSealError::Keyset)?;
+    validate_resolved_recipient_keyset(
+        keyset,
+        expected_tenant_id,
+        expected_recipient_keyset_id,
+        Some(expected_recipient_keyset_epoch),
+    )?;
+
+    let canonical_bytes = envelope
+        .encode_canonical_bytes()
+        .map_err(ProtectedSealError::Envelope)?;
+    let envelope_digest = envelope
+        .canonical_digest()
+        .map_err(ProtectedSealError::Envelope)?;
+
+    let expected_subject = encode_protected_envelope_attestation_subject(
+        payload_class,
+        expected_tenant_id,
+        expected_recipient_keyset_id,
+        expected_recipient_keyset_epoch,
+        expected_sender_id,
+        expected_receiver_id,
+        &envelope_digest,
+        attestation_issued_at_unix_secs,
+        attestation_expires_at_unix_secs,
+    )?;
+    if custody_attestation.canonical_subject != expected_subject {
+        return Err(ProtectedSealError::Envelope(
+            CustodyEnvelopeError::Integrity,
+        ));
+    }
+
+    verify_cosignature_envelope_with_policy(
+        custody_attestation,
+        profile,
+        SignatureDomain::CustodyAttestation,
+        signature_suite,
+        profile_epoch,
+        selection,
+        exception,
+        Some(expected_trust_root),
+        observed_assurance_label,
+        authority.trusted_keys(),
+        verifier,
+    )
+    .map_err(|err| match err {
+        PolicyVerifyError::Policy(policy_err) => ProtectedSealError::Policy(policy_err),
+        _ => ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity),
+    })?;
+
+    let envelope_ref = EncryptedEnvelopeRef::new(
+        MNE3_SUITE_ID,
+        payload_class,
+        expected_tenant_id.clone(),
+        String::from(keyset.keyset_id()),
+        keyset.keyset_epoch(),
+        envelope_digest,
+    )
+    .map_err(ProtectedSealError::Protection)?;
+
+    Ok(VerifiedProtectedEnvelope {
+        envelope_ref,
+        canonical_bytes,
+        governance_trust_root: authority.trust_root_binding(),
+        authority_revocation_epoch: authority.revocation_epoch(),
+        attestation_issued_at_unix_secs,
+        attestation_expires_at_unix_secs,
+    })
 }
 
 #[cfg(kani)]
@@ -730,6 +1431,7 @@ mod tests {
     use alloc::format;
     use alloc::vec;
 
+    use munio_contracts::envelope_frame::{ChunkKind, MAX_CHUNKS, MAX_LP_LEN};
     use munio_contracts::ids::TenantIdError;
     use munio_contracts::protection::{
         Backup, BundleAtRest, EscrowSecret, EvidenceWithPii, PayloadClass, PlanWithSealedRefs,
@@ -747,7 +1449,8 @@ mod tests {
     use crate::keyset::InMemoryCustodyStore;
     use crate::mne::test_adapters::{DeterministicTestAead, DeterministicTestKem};
     use crate::mne::{
-        ML_KEM_768_CIPHERTEXT_LEN, RecipientPublicComponent, X25519_CIPHERTEXT_LEN, seal_envelope,
+        MAX_CHUNK_PLAINTEXT_LEN, ML_KEM_768_CIPHERTEXT_LEN, RecipientPublicComponent,
+        X25519_CIPHERTEXT_LEN, seal_envelope,
     };
     use crate::sign::{
         CustodySignError, SignatureSigner, SigningComponentKey, sign_cosignature_envelope,
@@ -1710,7 +2413,12 @@ mod tests {
             chunks: exact_chunks,
         };
         assert_eq!(
-            validate_sealed_envelope_structure(&env_exact_count, "agent-01", "server-01", b"hdr"),
+            validate_sealed_envelope_structure(
+                &env_exact_count,
+                "agent-01",
+                "server-01",
+                Some(b"hdr"),
+            ),
             Ok(())
         );
 
@@ -1726,7 +2434,12 @@ mod tests {
             tag: [0xBB; 16],
         });
         assert_eq!(
-            validate_sealed_envelope_structure(&env_over_count, "agent-01", "server-01", b"hdr"),
+            validate_sealed_envelope_structure(
+                &env_over_count,
+                "agent-01",
+                "server-01",
+                Some(b"hdr"),
+            ),
             Err(ProtectedSealError::Envelope(
                 CustodyEnvelopeError::Integrity
             ))
@@ -1749,7 +2462,12 @@ mod tests {
             }],
         };
         assert_eq!(
-            validate_sealed_envelope_structure(&env_exact_len, "agent-01", "server-01", b"hdr"),
+            validate_sealed_envelope_structure(
+                &env_exact_len,
+                "agent-01",
+                "server-01",
+                Some(b"hdr"),
+            ),
             Ok(())
         );
 
@@ -1757,7 +2475,12 @@ mod tests {
         env_over_len.chunks[0].plaintext_len = max_len_u64 + 1;
         env_over_len.chunks[0].ciphertext.push(0xCC);
         assert_eq!(
-            validate_sealed_envelope_structure(&env_over_len, "agent-01", "server-01", b"hdr"),
+            validate_sealed_envelope_structure(
+                &env_over_len,
+                "agent-01",
+                "server-01",
+                Some(b"hdr"),
+            ),
             Err(ProtectedSealError::Envelope(
                 CustodyEnvelopeError::Integrity
             ))
@@ -2217,6 +2940,1407 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    struct DeterministicTestCustodyVerifier;
+
+    impl SignatureVerifier for DeterministicTestCustodyVerifier {
+        fn verify_component(
+            &self,
+            algorithm: &str,
+            public_key: &[u8],
+            preimage: &[u8],
+            context: Option<&[u8]>,
+            signature: &[u8],
+        ) -> bool {
+            for prefix in [b"att-sk/".as_slice(), b"gov-sk/".as_slice()] {
+                let mut key = Vec::new();
+                key.extend_from_slice(prefix);
+                key.extend_from_slice(algorithm.as_bytes());
+                let expected_pk = DeterministicTestGovernanceSigner::derive_pk(algorithm, &key);
+                if public_key == expected_pk.as_slice() {
+                    let Ok(expected_sig) = DeterministicTestGovernanceSigner
+                        .sign_component(algorithm, &key, preimage, context)
+                    else {
+                        return false;
+                    };
+                    return signature == expected_sig.as_slice();
+                }
+            }
+            false
+        }
+    }
+
+    #[test]
+    fn verified_protected_envelope_sealed_and_attested_admission() -> Result<(), ProtectedSealError>
+    {
+        let tenant = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")
+            .map_err(|_| ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity))?;
+        let other_tenant = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ff")
+            .map_err(|_| ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity))?;
+        let (store, _sks1) = setup_store(&tenant).map_err(ProtectedSealError::Keyset)?;
+        let backend = TestQualifiedMne3Backend::new();
+        let (sealed, env) = seal_protected_payload_inner::<EscrowSecret>(
+            CryptoProfile::HybridDefenseInDepth,
+            EnvelopeSuite::Mne3X25519MlKem768Hqc3,
+            0,
+            None,
+            None,
+            None,
+            None,
+            tenant.clone(),
+            "ks-mne3-prod",
+            "agent-01",
+            "server-01",
+            b"meta",
+            b"escrow-material",
+            64,
+            &store,
+            &backend,
+            false,
+        )?;
+
+        let verified = verify_sealed_protected_envelope(
+            &sealed,
+            &env,
+            &tenant,
+            "ks-mne3-prod",
+            "agent-01",
+            "server-01",
+            &store,
+        )?;
+        assert_eq!(verified.envelope_ref(), sealed.envelope());
+        assert_eq!(verified.payload_class(), PayloadClass::EscrowSecret);
+        assert_eq!(verified.tenant_id(), &tenant);
+        assert_eq!(verified.recipient_keyset_id(), "ks-mne3-prod");
+        assert_eq!(verified.recipient_keyset_epoch(), 1);
+        assert_eq!(
+            verified.envelope_digest(),
+            sealed.envelope().envelope_digest()
+        );
+        assert_eq!(
+            munio_crypto::digest::try_sha512(verified.canonical_bytes())
+                .map_err(|_| ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity))?,
+            *verified.envelope_digest()
+        );
+
+        // Wrong tenant / keyset / sender / digest fail closed for verify_sealed_protected_envelope.
+        assert!(
+            verify_sealed_protected_envelope(
+                &sealed,
+                &env,
+                &other_tenant,
+                "ks-mne3-prod",
+                "agent-01",
+                "server-01",
+                &store,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_sealed_protected_envelope(
+                &sealed,
+                &env,
+                &tenant,
+                "ks-other",
+                "agent-01",
+                "server-01",
+                &store,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_sealed_protected_envelope(
+                &sealed,
+                &env,
+                &tenant,
+                "ks-mne3-prod",
+                "wrong-sender",
+                "server-01",
+                &store,
+            )
+            .is_err()
+        );
+        let mut tampered_env = env.clone();
+        tampered_env.chunks[0].ciphertext[0] ^= 0x01;
+        assert!(
+            verify_sealed_protected_envelope(
+                &sealed,
+                &tampered_env,
+                &tenant,
+                "ks-mne3-prod",
+                "agent-01",
+                "server-01",
+                &store,
+            )
+            .is_err()
+        );
+
+        // Custody-attested verification path (without Sealed<C> / without bypassing stop gate).
+        let att_issued_at = 1_700_000_000u64;
+        let att_expires_at = att_issued_at + 3_600;
+        let att_now = att_issued_at + 60;
+        let subject = encode_protected_envelope_attestation_subject(
+            PayloadClass::EscrowSecret,
+            &tenant,
+            "ks-mne3-prod",
+            1,
+            "agent-01",
+            "server-01",
+            verified.envelope_digest(),
+            att_issued_at,
+            att_expires_at,
+        )?;
+        assert!(
+            encode_protected_envelope_attestation_subject(
+                PayloadClass::Unprotected,
+                &tenant,
+                "ks-mne3-prod",
+                1,
+                "agent-01",
+                "server-01",
+                verified.envelope_digest(),
+                att_issued_at,
+                att_expires_at,
+            )
+            .is_err()
+        );
+        // Zero issued_at, empty window, and > MAX TTL window are rejected fail-closed.
+        assert!(
+            encode_protected_envelope_attestation_subject(
+                PayloadClass::EscrowSecret,
+                &tenant,
+                "ks-mne3-prod",
+                1,
+                "agent-01",
+                "server-01",
+                verified.envelope_digest(),
+                0,
+                3_600,
+            )
+            .is_err()
+        );
+        assert!(
+            encode_protected_envelope_attestation_subject(
+                PayloadClass::EscrowSecret,
+                &tenant,
+                "ks-mne3-prod",
+                1,
+                "agent-01",
+                "server-01",
+                verified.envelope_digest(),
+                att_issued_at,
+                att_issued_at,
+            )
+            .is_err()
+        );
+        assert!(
+            encode_protected_envelope_attestation_subject(
+                PayloadClass::EscrowSecret,
+                &tenant,
+                "ks-mne3-prod",
+                1,
+                "agent-01",
+                "server-01",
+                verified.envelope_digest(),
+                att_issued_at,
+                att_issued_at + MAX_PROTECTED_ENVELOPE_ATTESTATION_TTL_SECS + 1,
+            )
+            .is_err()
+        );
+
+        let sig_suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+        let mut gov_signing_keys = Vec::new();
+        let mut gov_trusted_keys = Vec::new();
+        for (idx, alg) in sig_suite.component_algorithms().iter().enumerate() {
+            let mut sk = Vec::new();
+            sk.extend_from_slice(b"gov-sk/");
+            sk.extend_from_slice(alg.as_bytes());
+            let pk = DeterministicTestGovernanceSigner::derive_pk(alg, &sk);
+            let key_id = format!("gov-k{idx}");
+            gov_signing_keys.push(SigningComponentKey {
+                algorithm: String::from(*alg),
+                key_id: key_id.clone(),
+                secret_key: SecretVec::new(sk),
+            });
+            gov_trusted_keys.push(TrustedComponentKey {
+                algorithm: String::from(*alg),
+                key_id,
+                public_key: pk,
+            });
+        }
+        let gov_register =
+            munio_crypto::verify::GovernanceTrustRootRegister::from_configured_entries(
+                alloc::vec![munio_crypto::verify::GovernanceTrustRootEntry {
+                    root_epoch: 1,
+                    governance_suite: sig_suite,
+                    trusted_keys: gov_trusted_keys.clone(),
+                }],
+            )
+            .map_err(|_| ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity))?;
+        let gov_root = gov_register.active_root();
+
+        let mut signing_keys = Vec::new();
+        let mut trusted_keys = Vec::new();
+        for (idx, alg) in sig_suite.component_algorithms().iter().enumerate() {
+            let mut sk = Vec::new();
+            sk.extend_from_slice(b"att-sk/");
+            sk.extend_from_slice(alg.as_bytes());
+            let pk = DeterministicTestGovernanceSigner::derive_pk(alg, &sk);
+            let key_id = format!("att-k{idx}");
+            signing_keys.push(SigningComponentKey {
+                algorithm: String::from(*alg),
+                key_id: key_id.clone(),
+                secret_key: SecretVec::new(sk),
+            });
+            trusted_keys.push(TrustedComponentKey {
+                algorithm: String::from(*alg),
+                key_id,
+                public_key: pk,
+            });
+        }
+        let auth_issued_at = att_issued_at - 3_600;
+        let auth_expires_at = att_issued_at + 86_400;
+        let auth_revocation_epoch = 3_u64;
+        let reg_subject = encode_custody_authority_registration_subject(
+            &tenant,
+            CustodyAuthorityRole::EnvelopeAttestation,
+            &trusted_keys,
+            &gov_root.binding(),
+            auth_issued_at,
+            auth_expires_at,
+            auth_revocation_epoch,
+        )?;
+        let reg_attestation = sign_cosignature_envelope(
+            SignatureDomain::CustodyAuthorityRegistration,
+            sig_suite,
+            &reg_subject,
+            &gov_signing_keys,
+            &DeterministicTestGovernanceSigner,
+        )
+        .map_err(|_| ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity))?;
+        let authority = CustodyAttestationAuthority::from_governance_registration(
+            tenant.clone(),
+            trusted_keys.clone(),
+            &reg_attestation,
+            gov_root,
+            auth_issued_at,
+            auth_expires_at,
+            auth_revocation_epoch,
+            att_now,
+            auth_revocation_epoch,
+            CryptoProfile::HybridDefenseInDepth,
+            0,
+            None,
+            None,
+            None,
+            &DeterministicTestCustodyVerifier,
+        )?;
+        assert_eq!(authority.tenant_id(), &tenant);
+        assert_eq!(authority.role(), CustodyAuthorityRole::EnvelopeAttestation);
+        assert_eq!(authority.trust_root_binding(), gov_root.binding());
+        assert_eq!(authority.issued_at_unix_secs(), auth_issued_at);
+        assert_eq!(authority.expires_at_unix_secs(), auth_expires_at);
+        assert_eq!(authority.revocation_epoch(), auth_revocation_epoch);
+        assert!(authority.is_valid_at(auth_issued_at, auth_revocation_epoch));
+        assert!(authority.is_valid_at(auth_expires_at - 1, auth_revocation_epoch));
+        assert!(!authority.is_valid_at(auth_issued_at - 1, auth_revocation_epoch));
+        assert!(!authority.is_valid_at(auth_expires_at, auth_revocation_epoch));
+        assert!(!authority.is_valid_at(att_now, auth_revocation_epoch + 1));
+        assert!(!authority.is_valid_at(att_now, 0));
+        assert_eq!(authority.trusted_keys().len(), trusted_keys.len());
+
+        // Registration signed under TrustRootUpdate instead of CustodyAuthorityRegistration MUST fail.
+        let wrong_domain_reg = sign_cosignature_envelope(
+            SignatureDomain::TrustRootUpdate,
+            sig_suite,
+            &reg_subject,
+            &gov_signing_keys,
+            &DeterministicTestGovernanceSigner,
+        )
+        .map_err(|_| ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity))?;
+        assert!(
+            CustodyAttestationAuthority::from_governance_registration(
+                tenant.clone(),
+                trusted_keys.clone(),
+                &wrong_domain_reg,
+                gov_root,
+                auth_issued_at,
+                auth_expires_at,
+                auth_revocation_epoch,
+                att_now,
+                auth_revocation_epoch,
+                CryptoProfile::HybridDefenseInDepth,
+                0,
+                None,
+                None,
+                None,
+                &DeterministicTestCustodyVerifier,
+            )
+            .is_err()
+        );
+
+        // Expired, not-yet-valid, zero-min-epoch, or revoked authority registration MUST fail.
+        for (now, min_epoch) in [
+            (auth_issued_at - 1, auth_revocation_epoch),
+            (auth_expires_at, auth_revocation_epoch),
+            (att_now, auth_revocation_epoch + 1),
+            (att_now, 0),
+        ] {
+            assert!(
+                CustodyAttestationAuthority::from_governance_registration(
+                    tenant.clone(),
+                    trusted_keys.clone(),
+                    &reg_attestation,
+                    gov_root,
+                    auth_issued_at,
+                    auth_expires_at,
+                    auth_revocation_epoch,
+                    now,
+                    min_epoch,
+                    CryptoProfile::HybridDefenseInDepth,
+                    0,
+                    None,
+                    None,
+                    None,
+                    &DeterministicTestCustodyVerifier,
+                )
+                .is_err()
+            );
+        }
+
+        // Invalid validity window or zero revocation epoch fails subject encoding.
+        assert!(
+            encode_custody_authority_registration_subject(
+                &tenant,
+                CustodyAuthorityRole::EnvelopeAttestation,
+                &trusted_keys,
+                &gov_root.binding(),
+                0,
+                auth_expires_at,
+                auth_revocation_epoch,
+            )
+            .is_err()
+        );
+        assert!(
+            encode_custody_authority_registration_subject(
+                &tenant,
+                CustodyAuthorityRole::EnvelopeAttestation,
+                &trusted_keys,
+                &gov_root.binding(),
+                auth_expires_at,
+                auth_expires_at,
+                auth_revocation_epoch,
+            )
+            .is_err()
+        );
+        assert!(
+            encode_custody_authority_registration_subject(
+                &tenant,
+                CustodyAuthorityRole::EnvelopeAttestation,
+                &trusted_keys,
+                &gov_root.binding(),
+                auth_issued_at,
+                auth_expires_at,
+                0,
+            )
+            .is_err()
+        );
+        // Registration lifetime is bounded by MAX_CUSTODY_AUTHORITY_REGISTRATION_TTL_SECS.
+        assert!(
+            encode_custody_authority_registration_subject(
+                &tenant,
+                CustodyAuthorityRole::EnvelopeAttestation,
+                &trusted_keys,
+                &gov_root.binding(),
+                auth_issued_at,
+                auth_issued_at + MAX_CUSTODY_AUTHORITY_REGISTRATION_TTL_SECS,
+                auth_revocation_epoch,
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            encode_custody_authority_registration_subject(
+                &tenant,
+                CustodyAuthorityRole::EnvelopeAttestation,
+                &trusted_keys,
+                &gov_root.binding(),
+                auth_issued_at,
+                auth_issued_at + MAX_CUSTODY_AUTHORITY_REGISTRATION_TTL_SECS + 1,
+                auth_revocation_epoch,
+            ),
+            Err(ProtectedSealError::Envelope(
+                CustodyEnvelopeError::Integrity
+            ))
+        );
+
+        // Keys registered by the governance root as TenantApprover MUST be refused fail-closed.
+        let approver_reg_subject = encode_custody_authority_registration_subject(
+            &tenant,
+            CustodyAuthorityRole::TenantApprover,
+            &trusted_keys,
+            &gov_root.binding(),
+            auth_issued_at,
+            auth_expires_at,
+            auth_revocation_epoch,
+        )?;
+        let approver_reg_attestation = sign_cosignature_envelope(
+            SignatureDomain::CustodyAuthorityRegistration,
+            sig_suite,
+            &approver_reg_subject,
+            &gov_signing_keys,
+            &DeterministicTestGovernanceSigner,
+        )
+        .map_err(|_| ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity))?;
+        assert!(
+            CustodyAttestationAuthority::from_governance_registration(
+                tenant.clone(),
+                trusted_keys.clone(),
+                &approver_reg_attestation,
+                gov_root,
+                auth_issued_at,
+                auth_expires_at,
+                auth_revocation_epoch,
+                att_now,
+                auth_revocation_epoch,
+                CryptoProfile::HybridDefenseInDepth,
+                0,
+                None,
+                None,
+                None,
+                &DeterministicTestCustodyVerifier,
+            )
+            .is_err()
+        );
+
+        // Exact issuance boundary (`now_unix_secs == auth_issued_at`) is accepted.
+        assert!(
+            CustodyAttestationAuthority::from_governance_registration(
+                tenant.clone(),
+                trusted_keys.clone(),
+                &reg_attestation,
+                gov_root,
+                auth_issued_at,
+                auth_expires_at,
+                auth_revocation_epoch,
+                auth_issued_at,
+                auth_revocation_epoch,
+                CryptoProfile::HybridDefenseInDepth,
+                0,
+                None,
+                None,
+                None,
+                &DeterministicTestCustodyVerifier,
+            )
+            .is_ok()
+        );
+
+        // Tampered registration signature, cross-profile root, nil tenant, empty/malformed/duplicate keys are rejected.
+        let mut tampered_reg = reg_attestation.clone();
+        tampered_reg.components[0].signature[0] ^= 0xFF;
+        assert!(
+            CustodyAttestationAuthority::from_governance_registration(
+                tenant.clone(),
+                trusted_keys.clone(),
+                &tampered_reg,
+                gov_root,
+                auth_issued_at,
+                auth_expires_at,
+                auth_revocation_epoch,
+                att_now,
+                auth_revocation_epoch,
+                CryptoProfile::HybridDefenseInDepth,
+                0,
+                None,
+                None,
+                None,
+                &DeterministicTestCustodyVerifier,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            CustodyAttestationAuthority::from_governance_registration(
+                tenant.clone(),
+                trusted_keys.clone(),
+                &reg_attestation,
+                gov_root,
+                auth_issued_at,
+                auth_expires_at,
+                auth_revocation_epoch,
+                att_now,
+                auth_revocation_epoch,
+                CryptoProfile::Cnsa2_0,
+                0,
+                None,
+                None,
+                None,
+                &DeterministicTestCustodyVerifier,
+            ),
+            Err(ProtectedSealError::Envelope(
+                CustodyEnvelopeError::Integrity
+            ))
+        );
+        assert!(matches!(
+            CustodyAttestationAuthority::from_governance_registration(
+                tenant.clone(),
+                trusted_keys.clone(),
+                &reg_attestation,
+                gov_root,
+                auth_issued_at,
+                auth_expires_at,
+                auth_revocation_epoch,
+                att_now,
+                auth_revocation_epoch,
+                CryptoProfile::HybridDefenseInDepth,
+                0,
+                None,
+                None,
+                Some(AssuranceLabel::CnsaSingleFamily),
+                &DeterministicTestCustodyVerifier,
+            ),
+            Err(ProtectedSealError::Policy(_))
+        ));
+        assert!(
+            encode_custody_authority_registration_subject(
+                &TenantId::nil(),
+                CustodyAuthorityRole::EnvelopeAttestation,
+                &trusted_keys,
+                &gov_root.binding(),
+                auth_issued_at,
+                auth_expires_at,
+                auth_revocation_epoch,
+            )
+            .is_err()
+        );
+        assert!(
+            encode_custody_authority_registration_subject(
+                &tenant,
+                CustodyAuthorityRole::EnvelopeAttestation,
+                &[],
+                &gov_root.binding(),
+                auth_issued_at,
+                auth_expires_at,
+                auth_revocation_epoch,
+            )
+            .is_err()
+        );
+        let mut bad_alg_keys = trusted_keys.clone();
+        bad_alg_keys[0].algorithm.clear();
+        assert!(
+            encode_custody_authority_registration_subject(
+                &tenant,
+                CustodyAuthorityRole::EnvelopeAttestation,
+                &bad_alg_keys,
+                &gov_root.binding(),
+                auth_issued_at,
+                auth_expires_at,
+                auth_revocation_epoch,
+            )
+            .is_err()
+        );
+        let mut bad_kid_keys = trusted_keys.clone();
+        bad_kid_keys[0].key_id.clear();
+        assert!(
+            encode_custody_authority_registration_subject(
+                &tenant,
+                CustodyAuthorityRole::EnvelopeAttestation,
+                &bad_kid_keys,
+                &gov_root.binding(),
+                auth_issued_at,
+                auth_expires_at,
+                auth_revocation_epoch,
+            )
+            .is_err()
+        );
+        let mut bad_pk_keys = trusted_keys.clone();
+        bad_pk_keys[0].public_key.clear();
+        assert!(
+            encode_custody_authority_registration_subject(
+                &tenant,
+                CustodyAuthorityRole::EnvelopeAttestation,
+                &bad_pk_keys,
+                &gov_root.binding(),
+                auth_issued_at,
+                auth_expires_at,
+                auth_revocation_epoch,
+            )
+            .is_err()
+        );
+        let mut dup_kid_keys = trusted_keys.clone();
+        dup_kid_keys[1].key_id = dup_kid_keys[0].key_id.clone();
+        assert!(
+            encode_custody_authority_registration_subject(
+                &tenant,
+                CustodyAuthorityRole::EnvelopeAttestation,
+                &dup_kid_keys,
+                &gov_root.binding(),
+                auth_issued_at,
+                auth_expires_at,
+                auth_revocation_epoch,
+            )
+            .is_err()
+        );
+
+        let attestation = sign_cosignature_envelope(
+            SignatureDomain::CustodyAttestation,
+            sig_suite,
+            &subject,
+            &signing_keys,
+            &DeterministicTestGovernanceSigner,
+        )
+        .map_err(|_| ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity))?;
+
+        let gov_root_binding = gov_root.binding();
+        let verified_attested = verify_custody_attested_protected_envelope(
+            &env,
+            PayloadClass::EscrowSecret,
+            &tenant,
+            "ks-mne3-prod",
+            1,
+            "agent-01",
+            "server-01",
+            &store,
+            &attestation,
+            att_issued_at,
+            att_expires_at,
+            att_now,
+            CryptoProfile::HybridDefenseInDepth,
+            sig_suite,
+            0,
+            None,
+            None,
+            &gov_root_binding,
+            None,
+            &authority,
+            auth_revocation_epoch,
+            &DeterministicTestCustodyVerifier,
+        )?;
+        assert_eq!(verified_attested.envelope_ref(), verified.envelope_ref());
+        assert_eq!(
+            verified_attested.canonical_bytes(),
+            verified.canonical_bytes()
+        );
+        assert_eq!(verified_attested.governance_trust_root(), gov_root_binding);
+        assert_eq!(
+            verified_attested.authority_revocation_epoch(),
+            auth_revocation_epoch
+        );
+        assert_eq!(
+            verified_attested.attestation_issued_at_unix_secs(),
+            att_issued_at
+        );
+        assert_eq!(
+            verified_attested.attestation_expires_at_unix_secs(),
+            att_expires_at
+        );
+
+        // Authority revocation epoch floor advancement or expiry rejects verification even when
+        // the envelope attestation itself is still within its validity window.
+        assert!(
+            verify_custody_attested_protected_envelope(
+                &env,
+                PayloadClass::EscrowSecret,
+                &tenant,
+                "ks-mne3-prod",
+                1,
+                "agent-01",
+                "server-01",
+                &store,
+                &attestation,
+                att_issued_at,
+                att_expires_at,
+                att_now,
+                CryptoProfile::HybridDefenseInDepth,
+                sig_suite,
+                0,
+                None,
+                None,
+                &gov_root_binding,
+                None,
+                &authority,
+                auth_revocation_epoch + 1,
+                &DeterministicTestCustodyVerifier,
+            )
+            .is_err()
+        );
+
+        // Attestation validity interval MUST nest inside the authority registration window
+        // (`[authority.issued_at, authority.expires_at]`), even when `now` is valid in both.
+        let env_digest = env
+            .canonical_digest()
+            .map_err(ProtectedSealError::Envelope)?;
+        for (sub_issued, sub_expires, sub_now, expect_ok) in [
+            (
+                auth_issued_at - 1,
+                auth_issued_at + 60,
+                auth_issued_at,
+                false,
+            ),
+            (auth_issued_at, auth_issued_at + 60, auth_issued_at, true),
+            (
+                auth_expires_at - 60,
+                auth_expires_at,
+                auth_expires_at - 1,
+                true,
+            ),
+            (
+                auth_expires_at - 60,
+                auth_expires_at + 1,
+                auth_expires_at - 1,
+                false,
+            ),
+        ] {
+            let nested_subject = encode_protected_envelope_attestation_subject(
+                PayloadClass::EscrowSecret,
+                &tenant,
+                "ks-mne3-prod",
+                1,
+                "agent-01",
+                "server-01",
+                &env_digest,
+                sub_issued,
+                sub_expires,
+            )?;
+            let nested_att = sign_cosignature_envelope(
+                SignatureDomain::CustodyAttestation,
+                sig_suite,
+                &nested_subject,
+                &signing_keys,
+                &DeterministicTestGovernanceSigner,
+            )
+            .map_err(|_| ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity))?;
+            let res = verify_custody_attested_protected_envelope(
+                &env,
+                PayloadClass::EscrowSecret,
+                &tenant,
+                "ks-mne3-prod",
+                1,
+                "agent-01",
+                "server-01",
+                &store,
+                &nested_att,
+                sub_issued,
+                sub_expires,
+                sub_now,
+                CryptoProfile::HybridDefenseInDepth,
+                sig_suite,
+                0,
+                None,
+                None,
+                &gov_root_binding,
+                None,
+                &authority,
+                auth_revocation_epoch,
+                &DeterministicTestCustodyVerifier,
+            );
+            assert_eq!(res.is_ok(), expect_ok);
+        }
+
+        // Freshness boundaries: before issued_at and at/after expires_at are rejected fail-closed;
+        // exact issued_at and expires_at - 1 succeed.
+        assert!(
+            verify_custody_attested_protected_envelope(
+                &env,
+                PayloadClass::EscrowSecret,
+                &tenant,
+                "ks-mne3-prod",
+                1,
+                "agent-01",
+                "server-01",
+                &store,
+                &attestation,
+                att_issued_at,
+                att_expires_at,
+                att_issued_at - 1,
+                CryptoProfile::HybridDefenseInDepth,
+                sig_suite,
+                0,
+                None,
+                None,
+                &gov_root_binding,
+                None,
+                &authority,
+                auth_revocation_epoch,
+                &DeterministicTestCustodyVerifier,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_custody_attested_protected_envelope(
+                &env,
+                PayloadClass::EscrowSecret,
+                &tenant,
+                "ks-mne3-prod",
+                1,
+                "agent-01",
+                "server-01",
+                &store,
+                &attestation,
+                att_issued_at,
+                att_expires_at,
+                att_expires_at,
+                CryptoProfile::HybridDefenseInDepth,
+                sig_suite,
+                0,
+                None,
+                None,
+                &gov_root_binding,
+                None,
+                &authority,
+                auth_revocation_epoch,
+                &DeterministicTestCustodyVerifier,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_custody_attested_protected_envelope(
+                &env,
+                PayloadClass::EscrowSecret,
+                &tenant,
+                "ks-mne3-prod",
+                1,
+                "agent-01",
+                "server-01",
+                &store,
+                &attestation,
+                att_issued_at,
+                att_expires_at,
+                att_issued_at,
+                CryptoProfile::HybridDefenseInDepth,
+                sig_suite,
+                0,
+                None,
+                None,
+                &gov_root_binding,
+                None,
+                &authority,
+                auth_revocation_epoch,
+                &DeterministicTestCustodyVerifier,
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_custody_attested_protected_envelope(
+                &env,
+                PayloadClass::EscrowSecret,
+                &tenant,
+                "ks-mne3-prod",
+                1,
+                "agent-01",
+                "server-01",
+                &store,
+                &attestation,
+                att_issued_at,
+                att_expires_at,
+                att_expires_at - 1,
+                CryptoProfile::HybridDefenseInDepth,
+                sig_suite,
+                0,
+                None,
+                None,
+                &gov_root_binding,
+                None,
+                &authority,
+                auth_revocation_epoch,
+                &DeterministicTestCustodyVerifier,
+            )
+            .is_ok()
+        );
+
+        // Mismatched expected_trust_root binding is rejected fail-closed.
+        let alt_gov_register =
+            munio_crypto::verify::GovernanceTrustRootRegister::from_configured_entries(
+                alloc::vec![munio_crypto::verify::GovernanceTrustRootEntry {
+                    root_epoch: 2,
+                    governance_suite: sig_suite,
+                    trusted_keys: gov_trusted_keys,
+                },],
+            )
+            .map_err(|_| ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity))?;
+        let alt_gov_binding = alt_gov_register.active_root().binding();
+        assert!(
+            verify_custody_attested_protected_envelope(
+                &env,
+                PayloadClass::EscrowSecret,
+                &tenant,
+                "ks-mne3-prod",
+                1,
+                "agent-01",
+                "server-01",
+                &store,
+                &attestation,
+                att_issued_at,
+                att_expires_at,
+                att_now,
+                CryptoProfile::HybridDefenseInDepth,
+                sig_suite,
+                0,
+                None,
+                None,
+                &alt_gov_binding,
+                None,
+                &authority,
+                auth_revocation_epoch,
+                &DeterministicTestCustodyVerifier,
+            )
+            .is_err()
+        );
+
+        // Signatures minted under TenantAuthorization must be rejected by CustodyAttestation.
+        let tenant_auth_sig = sign_cosignature_envelope(
+            SignatureDomain::TenantAuthorization,
+            sig_suite,
+            &subject,
+            &signing_keys,
+            &DeterministicTestGovernanceSigner,
+        )
+        .map_err(|_| ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity))?;
+        assert!(
+            verify_custody_attested_protected_envelope(
+                &env,
+                PayloadClass::EscrowSecret,
+                &tenant,
+                "ks-mne3-prod",
+                1,
+                "agent-01",
+                "server-01",
+                &store,
+                &tenant_auth_sig,
+                att_issued_at,
+                att_expires_at,
+                att_now,
+                CryptoProfile::HybridDefenseInDepth,
+                sig_suite,
+                0,
+                None,
+                None,
+                &gov_root_binding,
+                None,
+                &authority,
+                auth_revocation_epoch,
+                &DeterministicTestCustodyVerifier,
+            )
+            .is_err()
+        );
+
+        // Cross-tenant authority must be rejected fail-closed.
+        let other_tenant = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-ffffffffffff")
+            .map_err(|_| ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity))?;
+        let other_reg_subject = encode_custody_authority_registration_subject(
+            &other_tenant,
+            CustodyAuthorityRole::EnvelopeAttestation,
+            &trusted_keys,
+            &gov_root.binding(),
+            auth_issued_at,
+            auth_expires_at,
+            auth_revocation_epoch,
+        )?;
+        let other_reg_attestation = sign_cosignature_envelope(
+            SignatureDomain::CustodyAuthorityRegistration,
+            sig_suite,
+            &other_reg_subject,
+            &gov_signing_keys,
+            &DeterministicTestGovernanceSigner,
+        )
+        .map_err(|_| ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity))?;
+        let other_authority = CustodyAttestationAuthority::from_governance_registration(
+            other_tenant.clone(),
+            trusted_keys,
+            &other_reg_attestation,
+            gov_root,
+            auth_issued_at,
+            auth_expires_at,
+            auth_revocation_epoch,
+            att_now,
+            auth_revocation_epoch,
+            CryptoProfile::HybridDefenseInDepth,
+            0,
+            None,
+            None,
+            None,
+            &DeterministicTestCustodyVerifier,
+        )?;
+        assert!(
+            verify_custody_attested_protected_envelope(
+                &env,
+                PayloadClass::EscrowSecret,
+                &tenant,
+                "ks-mne3-prod",
+                1,
+                "agent-01",
+                "server-01",
+                &store,
+                &attestation,
+                att_issued_at,
+                att_expires_at,
+                att_now,
+                CryptoProfile::HybridDefenseInDepth,
+                sig_suite,
+                0,
+                None,
+                None,
+                &gov_root_binding,
+                None,
+                &other_authority,
+                auth_revocation_epoch,
+                &DeterministicTestCustodyVerifier,
+            )
+            .is_err()
+        );
+
+        // Unprotected class, wrong subject, corrupted signature, and policy refusal all fail closed.
+        assert!(
+            verify_custody_attested_protected_envelope(
+                &env,
+                PayloadClass::Unprotected,
+                &tenant,
+                "ks-mne3-prod",
+                1,
+                "agent-01",
+                "server-01",
+                &store,
+                &attestation,
+                att_issued_at,
+                att_expires_at,
+                att_now,
+                CryptoProfile::HybridDefenseInDepth,
+                sig_suite,
+                0,
+                None,
+                None,
+                &gov_root_binding,
+                None,
+                &authority,
+                auth_revocation_epoch,
+                &DeterministicTestCustodyVerifier,
+            )
+            .is_err()
+        );
+
+        assert!(
+            verify_custody_attested_protected_envelope(
+                &tampered_env,
+                PayloadClass::EscrowSecret,
+                &tenant,
+                "ks-mne3-prod",
+                1,
+                "agent-01",
+                "server-01",
+                &store,
+                &attestation,
+                att_issued_at,
+                att_expires_at,
+                att_now,
+                CryptoProfile::HybridDefenseInDepth,
+                sig_suite,
+                0,
+                None,
+                None,
+                &gov_root_binding,
+                None,
+                &authority,
+                auth_revocation_epoch,
+                &DeterministicTestCustodyVerifier,
+            )
+            .is_err()
+        );
+
+        let mut bad_sig_att = attestation.clone();
+        bad_sig_att.components[0].signature[0] ^= 0xFF;
+        assert!(
+            verify_custody_attested_protected_envelope(
+                &env,
+                PayloadClass::EscrowSecret,
+                &tenant,
+                "ks-mne3-prod",
+                1,
+                "agent-01",
+                "server-01",
+                &store,
+                &bad_sig_att,
+                att_issued_at,
+                att_expires_at,
+                att_now,
+                CryptoProfile::HybridDefenseInDepth,
+                sig_suite,
+                0,
+                None,
+                None,
+                &gov_root_binding,
+                None,
+                &authority,
+                auth_revocation_epoch,
+                &DeterministicTestCustodyVerifier,
+            )
+            .is_err()
+        );
+
+        assert!(matches!(
+            verify_custody_attested_protected_envelope(
+                &env,
+                PayloadClass::EscrowSecret,
+                &tenant,
+                "ks-mne3-prod",
+                1,
+                "agent-01",
+                "server-01",
+                &store,
+                &attestation,
+                att_issued_at,
+                att_expires_at,
+                att_now,
+                CryptoProfile::Cnsa2_0,
+                sig_suite,
+                0,
+                None,
+                None,
+                &gov_root_binding,
+                None,
+                &authority,
+                auth_revocation_epoch,
+                &DeterministicTestCustodyVerifier,
+            ),
+            Err(ProtectedSealError::Policy(_))
+        ));
+
+        // Non-unit epoch (`2`) propagates faithfully through `VerifiedProtectedEnvelope::recipient_keyset_epoch`.
+        let (ks_epoch2, _sks_epoch2) =
+            keypair_for_epoch(&tenant, 2, 10).map_err(ProtectedSealError::Keyset)?;
+        let mut store_epoch2 = InMemoryCustodyStore::new();
+        store_epoch2
+            .insert(ks_epoch2)
+            .map_err(ProtectedSealError::Keyset)?;
+        let (sealed_epoch2, env_epoch2) = seal_protected_payload_inner::<EscrowSecret>(
+            CryptoProfile::HybridDefenseInDepth,
+            EnvelopeSuite::Mne3X25519MlKem768Hqc3,
+            0,
+            None,
+            None,
+            None,
+            None,
+            tenant.clone(),
+            "ks-mne3-prod",
+            "agent-01",
+            "server-01",
+            b"meta-e2",
+            b"escrow-epoch2",
+            64,
+            &store_epoch2,
+            &backend,
+            false,
+        )?;
+        let verified_epoch2 = verify_sealed_protected_envelope(
+            &sealed_epoch2,
+            &env_epoch2,
+            &tenant,
+            "ks-mne3-prod",
+            "agent-01",
+            "server-01",
+            &store_epoch2,
+        )?;
+        assert_eq!(verified_epoch2.recipient_keyset_epoch(), 2);
+
+        // Single-field carrier mismatches (tenant-only or keyset-only) fail closed with Integrity
+        // BEFORE consulting the custody store (distinguishable from Keyset(NotFound)).
+        let (other_tenant_store, _sks_other_tenant) =
+            setup_store(&other_tenant).map_err(ProtectedSealError::Keyset)?;
+        let (_sealed_other_tenant, env_other_tenant) = seal_protected_payload_inner::<EscrowSecret>(
+            CryptoProfile::HybridDefenseInDepth,
+            EnvelopeSuite::Mne3X25519MlKem768Hqc3,
+            0,
+            None,
+            None,
+            None,
+            None,
+            other_tenant.clone(),
+            "ks-mne3-prod",
+            "agent-01",
+            "server-01",
+            b"meta-ot",
+            b"other-tenant-secret",
+            64,
+            &other_tenant_store,
+            &backend,
+            false,
+        )?;
+        assert_eq!(
+            verify_sealed_protected_envelope(
+                &sealed,
+                &env_other_tenant,
+                &other_tenant,
+                "ks-mne3-prod",
+                "agent-01",
+                "server-01",
+                &store,
+            ),
+            Err(ProtectedSealError::Envelope(
+                CustodyEnvelopeError::Integrity
+            ))
+        );
+
+        let (ks_other_base, _sks_other_ks) =
+            keypair_for_epoch(&tenant, 1, 20).map_err(ProtectedSealError::Keyset)?;
+        let ks_other = RecipientKeySet::new(
+            tenant.clone(),
+            String::from("ks-other"),
+            1,
+            EnvelopeSuite::Mne3X25519MlKem768Hqc3,
+            ks_other_base.components().to_vec(),
+        )
+        .map_err(ProtectedSealError::Keyset)?;
+        let mut other_ks_store = InMemoryCustodyStore::new();
+        other_ks_store
+            .insert(ks_other)
+            .map_err(ProtectedSealError::Keyset)?;
+        let (_sealed_other_ks, env_other_ks) = seal_protected_payload_inner::<EscrowSecret>(
+            CryptoProfile::HybridDefenseInDepth,
+            EnvelopeSuite::Mne3X25519MlKem768Hqc3,
+            0,
+            None,
+            None,
+            None,
+            None,
+            tenant.clone(),
+            "ks-other",
+            "agent-01",
+            "server-01",
+            b"meta-ok",
+            b"other-ks-secret",
+            64,
+            &other_ks_store,
+            &backend,
+            false,
+        )?;
+        assert_eq!(
+            verify_sealed_protected_envelope(
+                &sealed,
+                &env_other_ks,
+                &tenant,
+                "ks-other",
+                "agent-01",
+                "server-01",
+                &store,
+            ),
+            Err(ProtectedSealError::Envelope(
+                CustodyEnvelopeError::Integrity
+            ))
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn attestation_window_exact_max_ttl_and_boundary_rejections() -> Result<(), ProtectedSealError>
+    {
+        let tenant = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")
+            .map_err(|_| ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity))?;
+        let digest = Sha512Digest::from_bytes([0x55; 64]);
+        let issued = 1_796_083_200_u64;
+        let max_expires = issued + MAX_PROTECTED_ENVELOPE_ATTESTATION_TTL_SECS;
+
+        // Exact maximum TTL is accepted.
+        let ok_subject = encode_protected_envelope_attestation_subject(
+            PayloadClass::EscrowSecret,
+            &tenant,
+            "ks-boundary",
+            1,
+            "sender-a",
+            "receiver-b",
+            &digest,
+            issued,
+            max_expires,
+        )?;
+        assert!(!ok_subject.is_empty());
+
+        // Zero issued_at, expires <= issued, and TTL > MAX are all rejected.
+        for (i, e) in [
+            (0, 60),
+            (issued, issued),
+            (issued, issued - 1),
+            (issued, max_expires + 1),
+        ] {
+            assert_eq!(
+                encode_protected_envelope_attestation_subject(
+                    PayloadClass::EscrowSecret,
+                    &tenant,
+                    "ks-boundary",
+                    1,
+                    "sender-a",
+                    "receiver-b",
+                    &digest,
+                    i,
+                    e,
+                ),
+                Err(ProtectedSealError::Envelope(
+                    CustodyEnvelopeError::Integrity
+                ))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verified_protected_envelope_policy_recheck_enforces_root_epoch_and_window()
+    -> Result<(), ProtectedSealError> {
+        let tenant = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")
+            .map_err(|_| ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity))?;
+        let make_binding = |seed: u8| -> Result<GovernanceTrustRootBinding, ProtectedSealError> {
+            let sig_suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+            let keys: Vec<TrustedComponentKey> = sig_suite
+                .component_algorithms()
+                .iter()
+                .enumerate()
+                .map(|(idx, alg)| TrustedComponentKey {
+                    algorithm: String::from(*alg),
+                    key_id: alloc::format!("policy-recheck-{seed}-{idx}"),
+                    public_key: alloc::vec![seed; 32],
+                })
+                .collect();
+            let reg = GovernanceTrustRootRegister::from_configured_entries(alloc::vec![
+                GovernanceTrustRootEntry {
+                    root_epoch: 3,
+                    governance_suite: sig_suite,
+                    trusted_keys: keys,
+                },
+            ])
+            .map_err(|_| ProtectedSealError::Envelope(CustodyEnvelopeError::Integrity))?;
+            Ok(reg.active_root().binding())
+        };
+        let root_a = make_binding(0xA1)?;
+        let root_b = make_binding(0xB2)?;
+        let envelope_ref = EncryptedEnvelopeRef::new(
+            MNE3_SUITE_ID,
+            PayloadClass::EscrowSecret,
+            tenant,
+            String::from("ks-policy"),
+            1,
+            Sha512Digest::from_bytes([0x33; 64]),
+        )
+        .map_err(ProtectedSealError::Protection)?;
+        let witness = VerifiedProtectedEnvelope {
+            envelope_ref,
+            canonical_bytes: vec![0x01, 0x02],
+            governance_trust_root: root_a,
+            authority_revocation_epoch: 5,
+            attestation_issued_at_unix_secs: 1_000,
+            attestation_expires_at_unix_secs: 2_000,
+        };
+        assert_eq!(witness.governance_trust_root(), root_a);
+        assert_eq!(witness.authority_revocation_epoch(), 5);
+        assert_eq!(witness.attestation_issued_at_unix_secs(), 1_000);
+        assert_eq!(witness.attestation_expires_at_unix_secs(), 2_000);
+
+        // Exact inclusive lower bound, exact epoch match, and valid upper bound - 1 pass.
+        assert!(witness.is_valid_for_policy(root_a, 5, 1_000));
+        assert!(witness.is_valid_for_policy(root_a, 1, 1_999));
+
+        // Zero min_authority_revocation_epoch, wrong root, revoked epoch, and out-of-window timestamps fail.
+        assert!(!witness.is_valid_for_policy(root_a, 0, 1_500));
+        assert!(!witness.is_valid_for_policy(root_b, 5, 1_500));
+        assert!(!witness.is_valid_for_policy(root_a, 6, 1_500));
+        assert!(!witness.is_valid_for_policy(root_a, 5, 999));
+        assert!(!witness.is_valid_for_policy(root_a, 5, 2_000));
         Ok(())
     }
 }
