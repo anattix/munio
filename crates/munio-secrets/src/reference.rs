@@ -14,6 +14,10 @@ pub const MAX_SECRET_PATH_LEN: usize = 256;
 /// Maximum number of slash-separated path segments inside a [`SecretRef`].
 pub const MAX_SECRET_PATH_SEGMENTS: usize = 16;
 
+/// Maximum admitted byte length of a non-secret text surface inspected by
+/// [`reject_secret_in_surface`] (`64` KiB). Oversized surfaces fail closed to bound CPU work.
+pub const MAX_SURFACE_SCAN_BYTES: usize = 65_536;
+
 /// External or offline custody provider backing a [`SecretRef`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SecretProviderKind {
@@ -563,9 +567,15 @@ const FORBIDDEN_SURFACE_MARKERS: &[(&str, &str, SurfaceMarkerMode)] = &[
 ///
 /// # Errors
 ///
-/// Returns [`SecretsError::SecretExposureDetected`] if any forbidden secret marker, compact JWT
-/// token, or excessively nested percent-encoded text is present.
+/// Returns [`SecretsError::SecretExposureDetected`] if the input exceeds
+/// [`MAX_SURFACE_SCAN_BYTES`], contains any forbidden secret marker or compact JWT token, or
+/// contains excessively nested percent-encoded text.
 pub fn reject_secret_in_surface(text: &str) -> Result<(), SecretsError> {
+    if text.len() > MAX_SURFACE_SCAN_BYTES {
+        return Err(SecretsError::SecretExposureDetected(
+            "surface text exceeds maximum inspection length",
+        ));
+    }
     scan_surface_text(text)?;
     let mut current = percent_decode_ascii_once(text);
     let mut passes = 0usize;
@@ -611,18 +621,43 @@ fn scan_surface_text(text: &str) -> Result<(), SecretsError> {
 /// Detect any case-insensitive PEM/OpenSSH/PGP private-key header of the form
 /// `-----BEGIN <...PRIVATE KEY...>-----` on a single line regardless of algorithm name or casing,
 /// without falsely rejecting `CERTIFICATE` or `PUBLIC KEY` blocks.
+///
+/// Inspects only a bounded window (`MAX_PEM_LABEL_LEN + PEM_DASHES_DELIM.len()`) after each
+/// `-----begin ` occurrence so worst-case work remains strictly linear in `lower.len()`.
 fn has_pem_private_key_marker(lower: &str) -> bool {
+    let mut inspections = 0usize;
+    has_pem_private_key_marker_counted(lower, &mut inspections)
+}
+
+fn has_pem_private_key_marker_counted(lower: &str, inspections: &mut usize) -> bool {
     let prefix_len = PEM_BEGIN_LOWER_PREFIX.len();
+    let max_window = MAX_PEM_LABEL_LEN.saturating_add(PEM_DASHES_DELIM.len());
+    let delim = PEM_DASHES_DELIM.as_bytes();
+    let bytes = lower.as_bytes();
     for (abs, _) in lower.match_indices(PEM_BEGIN_LOWER_PREFIX) {
-        let rest = &lower[abs + prefix_len..];
-        let line = rest.split(['\n', '\r']).next().unwrap_or(rest);
-        let Some(end_idx) = line.find(PEM_DASHES_DELIM) else {
+        let start = abs + prefix_len;
+        let bound = bytes.len().min(start.saturating_add(max_window));
+        let window = &bytes[start..bound];
+        let line_len = window
+            .iter()
+            .take_while(|&&b| {
+                *inspections = inspections.saturating_add(1);
+                !matches!(b, b'\n' | b'\r')
+            })
+            .count();
+        let line = &window[..line_len];
+        let Some(end_idx) = line.windows(delim.len()).position(|w| {
+            *inspections = inspections.saturating_add(1);
+            w == delim
+        }) else {
             continue;
         };
         if end_idx > MAX_PEM_LABEL_LEN {
             continue;
         }
-        let label = &line[..end_idx];
+        let Ok(label) = core::str::from_utf8(&line[..end_idx]) else {
+            continue;
+        };
         let mut prev_private = false;
         for word in label.split(|c: char| c.is_ascii_whitespace() || c == '-' || c == '_') {
             if word.is_empty() {
@@ -688,29 +723,69 @@ fn percent_decode_ascii_once(text: &str) -> Option<String> {
 /// Detect compact three-segment JWS/JWT strings (`eyJ<header>.<payload>.<signature>`) anywhere in
 /// `text`, including when immediately preceded by an adjacent word/identifier prefix or wrapped in
 /// arbitrary delimiters (`jwt_eyJ...`, `prefixeyJ...`, `<eyJ...>`, `(eyJ...).`, `?t=eyJ...&x=1`).
+///
+/// Runs in strict single-pass `O(text.len())` worst-case time by computing maximal Base64URL runs
+/// once and checking each disjoint candidate header run at most once for `eyJ`.
 fn has_compact_jwt(text: &str) -> bool {
+    let mut inspections = 0usize;
+    has_compact_jwt_counted(text, &mut inspections)
+}
+
+fn has_compact_jwt_counted(text: &str, inspections: &mut usize) -> bool {
+    const MIN_HEADER_LEN: usize = 10;
+    const MIN_PAYLOAD_LEN: usize = 10;
+    const MIN_SIG_LEN: usize = 16;
+
     let bytes = text.as_bytes();
-    for (abs, _) in text.match_indices("eyJ") {
-        let rest = &bytes[abs..];
-        let header_len = rest.iter().take_while(|&&b| is_base64url_byte(b)).count();
-        if header_len < 10 || rest.get(header_len) != Some(&b'.') {
+    let mut run0: Option<(usize, usize)> = None;
+    let mut run1: Option<(usize, usize)> = None;
+    let mut cur_start: Option<usize> = None;
+
+    for idx in 0..=bytes.len() {
+        let in_run = if let Some(&b) = bytes.get(idx) {
+            *inspections = inspections.saturating_add(1);
+            is_base64url_byte(b)
+        } else {
+            false
+        };
+        if in_run {
+            if cur_start.is_none() {
+                cur_start = Some(idx);
+            }
             continue;
         }
-        let after_header = &rest[header_len + 1..];
-        let payload_len = after_header
-            .iter()
-            .take_while(|&&b| is_base64url_byte(b))
-            .count();
-        if payload_len < 10 || after_header.get(payload_len) != Some(&b'.') {
+        let Some(start) = cur_start.take() else {
             continue;
-        }
-        let after_payload = &after_header[payload_len + 1..];
-        let sig_len = after_payload
-            .iter()
-            .take_while(|&&b| is_base64url_byte(b))
-            .count();
-        if sig_len >= 16 {
-            return true;
+        };
+        let end = idx;
+
+        if let Some((s1, e1)) = run1
+            && e1 + 1 == start
+            && bytes[e1] == b'.'
+        {
+            if let Some((s0, e0)) = run0
+                && e0 + 1 == s1
+                && bytes[e0] == b'.'
+                && (end - start) >= MIN_SIG_LEN
+                && (e1 - s1) >= MIN_PAYLOAD_LEN
+                && (e0 - s0) >= MIN_HEADER_LEN
+            {
+                // A header starting at `k` inside `[s0, e0)` has length `e0 - k >= 10` iff
+                // `k <= e0 - 10`; checking 3-byte windows across `s0 .. e0 - 7` visits every
+                // disjoint `run0` at most once.
+                let search_end = e0 - (MIN_HEADER_LEN - 3);
+                if bytes[s0..search_end].windows(3).any(|w| {
+                    *inspections = inspections.saturating_add(1);
+                    w == b"eyJ"
+                }) {
+                    return true;
+                }
+            }
+            run0 = run1;
+            run1 = Some((start, end));
+        } else {
+            run0 = None;
+            run1 = Some((start, end));
         }
     }
     false
@@ -725,7 +800,22 @@ const fn is_base64url_byte(byte: u8) -> bool {
 /// character (`[A-Za-z0-9_-]`) are ignored so ordinary English words like `"keys."` or `"docs."`
 /// never trigger false positives. Unambiguous prefixes (`hvs.`, `hvb.`, `hvr.`) inspect embedded
 /// occurrences regardless of preceding characters.
+///
+/// Rejects invalid boundaries before inspecting suffix bytes and inspects at most the fixed
+/// minimum suffix length (`12`) per match, guaranteeing strict linear worst-case work.
 fn has_token_prefix(lower: &str, prefix: &str, require_boundary: bool) -> bool {
+    let mut inspections = 0usize;
+    has_token_prefix_counted(lower, prefix, require_boundary, &mut inspections)
+}
+
+fn has_token_prefix_counted(
+    lower: &str,
+    prefix: &str,
+    require_boundary: bool,
+    inspections: &mut usize,
+) -> bool {
+    const MIN_TOKEN_SUFFIX_LEN: usize = 12;
+
     let bytes = lower.as_bytes();
     let plen = prefix.len();
     for (abs, _) in lower.match_indices(prefix) {
@@ -734,12 +824,22 @@ fn has_token_prefix(lower: &str, prefix: &str, require_boundary: bool) -> bool {
                 let prev = bytes[prev_idx];
                 !prev.is_ascii_alphanumeric() && prev != b'_' && prev != b'-'
             });
+        if !boundary_ok {
+            continue;
+        }
         let after = &bytes[abs + plen..];
-        let token_chars = after
-            .iter()
-            .take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-            .count();
-        if boundary_ok && token_chars >= 12 {
+        if after.len() < MIN_TOKEN_SUFFIX_LEN {
+            continue;
+        }
+        let mut ok = true;
+        for &b in &after[..MIN_TOKEN_SUFFIX_LEN] {
+            *inspections = inspections.saturating_add(1);
+            if !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
             return true;
         }
     }
@@ -930,8 +1030,108 @@ mod tests {
             "eyJ1234567.eyJ123456.0123456789abcdef",
             "eyJ1234567.eyJ1234567.0123456789abcde",
             "eyJ1234567-not-a-dot.eyJ1234567",
+            // `eyJ` appearing too close to the end of run0 (< 10 header chars remaining) must not match.
+            "0123456789eyJ123456.eyJ1234567.0123456789abcdef",
+            // Double dots break contiguous three-segment structure.
+            "eyJ1234567..eyJ1234567.0123456789abcdef",
         ] {
             assert_eq!(reject_secret_in_surface(non_jwt), Ok(()));
         }
+
+        // Exact boundary where `eyJ` starts at `e0 - 10` inside a prefixed run0 MUST match.
+        assert_eq!(
+            reject_secret_in_surface("prefix_eyJ1234567.eyJ1234567.0123456789abcdef"),
+            Err(SecretsError::SecretExposureDetected(
+                "compact JWT bearer token"
+            ))
+        );
+    }
+
+    #[test]
+    fn surface_detectors_enforce_length_bound_and_strict_linear_work() {
+        // Oversize surfaces fail closed at MAX_SURFACE_SCAN_BYTES + 1.
+        let exact_ok = "a".repeat(MAX_SURFACE_SCAN_BYTES);
+        assert_eq!(reject_secret_in_surface(&exact_ok), Ok(()));
+        let oversize = "a".repeat(MAX_SURFACE_SCAN_BYTES + 1);
+        assert_eq!(
+            reject_secret_in_surface(&oversize),
+            Err(SecretsError::SecretExposureDetected(
+                "surface text exceeds maximum inspection length"
+            ))
+        );
+
+        // Adversarial repeated `eyJ` run with valid payload/sig suffix scales strictly linearly.
+        let jwt_small = format!("{}.eyJ1234567.short", "eyJ".repeat(200));
+        let jwt_large = format!("{}.eyJ1234567.short", "eyJ".repeat(2_000));
+        let mut jwt_work_small = 0usize;
+        let mut jwt_work_large = 0usize;
+        assert!(!has_compact_jwt_counted(&jwt_small, &mut jwt_work_small));
+        assert!(!has_compact_jwt_counted(&jwt_large, &mut jwt_work_large));
+        assert!(jwt_work_small <= jwt_small.len().saturating_mul(2));
+        assert!(jwt_work_large <= jwt_large.len().saturating_mul(2));
+        assert!(jwt_work_large <= jwt_work_small.saturating_mul(12));
+
+        // Adversarial repeated `eyJ` run with 16-byte signature suffix still matches in linear time.
+        let jwt_hit = format!("{}.0123456789.0123456789abcdef", "eyJ".repeat(2_000));
+        let mut jwt_hit_work = 0usize;
+        assert!(has_compact_jwt_counted(&jwt_hit, &mut jwt_hit_work));
+        assert!(jwt_hit_work <= jwt_hit.len().saturating_mul(2));
+
+        // Short headers (< 10 bytes, including < 7 bytes) at non-zero offsets are rejected cleanly.
+        let mut short_hdr_work = 0usize;
+        assert!(!has_compact_jwt_counted(
+            "prefix eyJ123456.0123456789.0123456789abcdef",
+            &mut short_hdr_work
+        ));
+        assert!(!has_compact_jwt_counted(
+            "prefix eyJ123.0123456789.0123456789abcdef",
+            &mut short_hdr_work
+        ));
+
+        // Boundary-rejected `s.` candidates do ZERO suffix inspections even when every `s.` is
+        // immediately followed by 12 valid token bytes.
+        let bad_boundary_s = "words.1234567890ab ".repeat(2_000);
+        let mut s_bad_work = 0usize;
+        assert!(!has_token_prefix_counted(
+            &bad_boundary_s,
+            "s.",
+            true,
+            &mut s_bad_work
+        ));
+        assert_eq!(s_bad_work, 0);
+
+        // Non-matching token prefixes inspect at most 12 bytes per match (strictly linear).
+        let hvs_small = format!("{}!", "hvs.1234567890!".repeat(200));
+        let hvs_large = format!("{}!", "hvs.1234567890!".repeat(2_000));
+        let mut hvs_work_small = 0usize;
+        let mut hvs_work_large = 0usize;
+        assert!(!has_token_prefix_counted(
+            &hvs_small,
+            "hvs.",
+            false,
+            &mut hvs_work_small
+        ));
+        assert!(!has_token_prefix_counted(
+            &hvs_large,
+            "hvs.",
+            false,
+            &mut hvs_work_large
+        ));
+        assert!(hvs_work_large <= hvs_work_small.saturating_mul(11));
+
+        // Repeated PEM begin markers without newlines scale strictly linearly.
+        let pem_small = "-----begin ".repeat(200);
+        let pem_large = "-----begin ".repeat(2_000);
+        let mut pem_work_small = 0usize;
+        let mut pem_work_large = 0usize;
+        assert!(!has_pem_private_key_marker_counted(
+            &pem_small,
+            &mut pem_work_small
+        ));
+        assert!(!has_pem_private_key_marker_counted(
+            &pem_large,
+            &mut pem_work_large
+        ));
+        assert!(pem_work_large <= pem_work_small.saturating_mul(12));
     }
 }

@@ -2146,12 +2146,28 @@ impl StorageKekRing {
             .saturating_add(self.controls.auto_rotate_period_secs)
     }
 
-    /// Configure the bounded maximum single-step forward clock jump admitted by this ring's
-    /// monotonic clock ratchet.
-    #[must_use]
-    pub const fn with_clock_jump_policy(mut self, policy: ClockJumpPolicy) -> Self {
+    /// Tighten the bounded single-step forward clock-jump and idle-advance policy admitted by this
+    /// ring's monotonic clock ratchet.
+    ///
+    /// This method is strictly **tighten-only**: once a ring is initialized or restored from a
+    /// [`RestoredKekAnchor`], callers may lower `max_forward_jump_secs` or `max_idle_advance_secs`
+    /// but may never relax either bound beyond the ring's active [`ClockJumpPolicy`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretsError::StorageConfigurationError`] if either
+    /// `policy.max_forward_jump_secs()` or `policy.max_idle_advance_secs()` exceeds the ring's
+    /// current active policy.
+    pub fn with_clock_jump_policy(mut self, policy: ClockJumpPolicy) -> Result<Self, SecretsError> {
+        if policy.max_forward_jump_secs() > self.clock_jump_policy.max_forward_jump_secs()
+            || policy.max_idle_advance_secs() > self.clock_jump_policy.max_idle_advance_secs()
+        {
+            return Err(SecretsError::StorageConfigurationError(
+                "storage KEK clock jump policy can only be tightened, never relaxed beyond active or restored bounds",
+            ));
+        }
         self.clock_jump_policy = policy;
-        self
+        Ok(self)
     }
 
     /// Active bounded forward clock-jump policy enforced on this ring's monotonic clock ratchet.
@@ -3314,15 +3330,22 @@ impl StorageKekRing {
         })
     }
 
-    /// Re-encrypt an object under a fresh per-object DEK and latest KEK version after verifying
-    /// `(expected_object_id, expected_payload_class, expected_revision)`, advancing
-    /// `object_revision` by `1` and generating new ciphertext.
+    /// Re-encrypt an [`PayloadClass::Unprotected`] storage object under a fresh per-object DEK and
+    /// latest KEK version after verifying `(expected_object_id, expected_payload_class,
+    /// expected_revision)`, advancing `object_revision` by `1` and generating new ciphertext.
+    ///
+    /// Protected payload classes (and any object carrying a `protected_envelope_digest`) are
+    /// unconditionally refused with [`SecretsError::AuthPolicyViolation`]; callers must pass a
+    /// policy-valid [`VerifiedProtectedEnvelope`] to [`Self::reencrypt_protected_envelope`] so
+    /// governance root, authority revocation epoch, and custody attestation validity windows are
+    /// revalidated before sealing a new revision.
     ///
     /// # Errors
     ///
-    /// Returns [`SecretsError::TenantMismatch`], [`SecretsError::KeyVersionUnavailable`],
-    /// [`SecretsError::KeyVersionDestroyed`], [`SecretsError::KeyRotationRequired`],
-    /// [`SecretsError::StorageRevisionConflict`], or [`SecretsError::StorageIntegrityFailure`].
+    /// Returns [`SecretsError::TenantMismatch`], [`SecretsError::AuthPolicyViolation`],
+    /// [`SecretsError::KeyVersionUnavailable`], [`SecretsError::KeyVersionDestroyed`],
+    /// [`SecretsError::KeyRotationRequired`], [`SecretsError::StorageRevisionConflict`],
+    /// [`SecretsError::StorageConfigurationError`], or [`SecretsError::StorageIntegrityFailure`].
     #[expect(
         clippy::too_many_arguments,
         reason = "Object re-encryption explicitly binds AEAD cipher, CSPRNG entropy, trusted clock, wrapped object, and authoritative object identity/class/revision expectations"
@@ -3337,6 +3360,16 @@ impl StorageKekRing {
         expected_payload_class: PayloadClass,
         expected_revision: u64,
     ) -> Result<WrappedStorageObject, SecretsError> {
+        self.verify_aead_suite(aead)?;
+        self.verify_object_binding(object)?;
+        if expected_payload_class.is_protected()
+            || object.payload_class.is_protected()
+            || object.protected_envelope_digest.is_some()
+        {
+            return Err(SecretsError::AuthPolicyViolation(
+                "protected storage objects must be re-encrypted via reencrypt_protected_envelope with a policy-valid VerifiedProtectedEnvelope",
+            ));
+        }
         let plaintext = self.unwrap_object(
             aead,
             object,
@@ -3359,7 +3392,92 @@ impl StorageKekRing {
             object.payload_class,
             next_revision,
             plaintext.expose_bytes(),
-            object.protected_envelope_digest,
+            None,
+        )
+    }
+
+    /// Re-encrypt a defense-in-depth wrapped protected envelope under a fresh per-object DEK and
+    /// latest KEK version after verifying `(expected_object_id, expected_revision)`, matching both
+    /// `protected_envelope_digest` and unwrapped canonical bytes against `verified`, and
+    /// revalidating `verified` against this ring's pinned [`GovernanceTrustRootBinding`],
+    /// `min_authority_revocation_epoch`, and current trusted clock (and monotonic clock floor).
+    ///
+    /// Advances `object_revision` by `1` and generates new ciphertext without advancing clock state
+    /// on policy, digest, or integrity rejection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretsError::TenantMismatch`], [`SecretsError::AuthPolicyViolation`],
+    /// [`SecretsError::KeyVersionUnavailable`], [`SecretsError::KeyVersionDestroyed`],
+    /// [`SecretsError::KeyRotationRequired`], [`SecretsError::StorageRevisionConflict`],
+    /// [`SecretsError::StorageConfigurationError`], or [`SecretsError::StorageIntegrityFailure`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Protected envelope re-encryption explicitly binds AEAD cipher, CSPRNG entropy, trusted clock, wrapped object, authoritative object identity/revision expectations, and verified protected envelope"
+    )]
+    pub fn reencrypt_protected_envelope(
+        &self,
+        aead: &dyn AeadCipher,
+        entropy: &dyn StorageEntropySource,
+        clock: &dyn TrustedClock,
+        object: &WrappedStorageObject,
+        expected_object_id: &str,
+        expected_revision: u64,
+        verified: &VerifiedProtectedEnvelope,
+    ) -> Result<WrappedStorageObject, SecretsError> {
+        if verified.tenant_id() != &self.tenant_id {
+            return Err(SecretsError::TenantMismatch);
+        }
+        self.verify_aead_suite(aead)?;
+        self.verify_object_binding(object)?;
+        if object.protected_envelope_digest != Some(*verified.envelope_digest()) {
+            return Err(SecretsError::StorageIntegrityFailure(
+                "wrapped protected object digest does not match verified protected envelope",
+            ));
+        }
+        let (raw_now, current_floor) = self.sample_clock_secs(clock)?;
+        if !verified.is_valid_for_policy(
+            self.governance_trust_root,
+            self.min_authority_revocation_epoch,
+            raw_now,
+        ) || !verified.is_valid_for_policy(
+            self.governance_trust_root,
+            self.min_authority_revocation_epoch,
+            raw_now.max(current_floor),
+        ) {
+            return Err(SecretsError::AuthPolicyViolation(
+                "verified protected envelope governance root, revocation epoch, or attestation validity window is not valid for this storage KEK ring",
+            ));
+        }
+        let plaintext = self.unwrap_object(
+            aead,
+            object,
+            expected_object_id,
+            verified.payload_class(),
+            expected_revision,
+        )?;
+        if !ct_eq_slices(plaintext.expose_bytes(), verified.canonical_bytes()) {
+            return Err(SecretsError::StorageIntegrityFailure(
+                "wrapped protected object plaintext does not match verified protected envelope",
+            ));
+        }
+        let next_revision =
+            object
+                .object_revision
+                .checked_add(1)
+                .ok_or(SecretsError::StorageRevisionConflict(
+                    "object revision counter overflow",
+                ))?;
+        self.seal_object_inner_with_sample(
+            aead,
+            entropy,
+            raw_now,
+            current_floor,
+            &object.object_id,
+            verified.payload_class(),
+            next_revision,
+            verified.canonical_bytes(),
+            Some(*verified.envelope_digest()),
         )
     }
 
@@ -3538,17 +3656,11 @@ impl StorageKekRing {
         raw_now: u64,
         current_floor: u64,
     ) -> Result<(u64, &SecretBytes<32>), SecretsError> {
-        if raw_now < self.monotonic_clock_floor_secs {
+        if raw_now < current_floor {
             return Err(SecretsError::StorageConfigurationError(
-                "trusted clock regressed below persisted storage KEK monotonic clock floor",
+                "trusted clock regressed below storage KEK monotonic clock floor",
             ));
         }
-        validate_rotation_freshness(
-            current_floor,
-            self.active_activated_at_secs,
-            self.controls.auto_rotate_period_secs,
-            self.latest_version,
-        )?;
         if let Err(err) = validate_rotation_freshness(
             raw_now,
             self.active_activated_at_secs,
@@ -4765,7 +4877,7 @@ mod tests {
                 PayloadClass::EscrowSecret,
                 1,
             ),
-            Err(SecretsError::StorageIntegrityFailure(_))
+            Err(SecretsError::AuthPolicyViolation(_))
         ));
 
         // Rewrap rejects revision mismatch, degenerate salt, and identical salt reuse.
@@ -6588,8 +6700,8 @@ mod tests {
         assert_eq!(ring.monotonic_clock_floor_secs(), 4_600);
 
         // Clock rewinds back to t = 1_200 (>= activated_at 1_000, < due_at 4_600):
-        // active KEK v1 MUST stay overdue across is_rotation_due, wrap, rewrap, and reencrypt,
-        // and rotate MUST reject the regressed clock.
+        // active KEK v1 MUST stay overdue (is_rotation_due) and fail closed on clock regression
+        // across wrap, rewrap, reencrypt, and rotate.
         let rewound = FixedClock(1_200);
         assert!(ring.is_rotation_due(&rewound));
         assert_eq!(
@@ -6603,7 +6715,9 @@ mod tests {
                 None,
             )
             .err(),
-            Some(SecretsError::KeyRotationRequired(1))
+            Some(SecretsError::StorageConfigurationError(
+                "trusted clock regressed below storage KEK monotonic clock floor"
+            ))
         );
         assert_eq!(
             ring.rewrap_dek(
@@ -6616,7 +6730,9 @@ mod tests {
                 1,
             )
             .err(),
-            Some(SecretsError::KeyRotationRequired(1))
+            Some(SecretsError::StorageConfigurationError(
+                "trusted clock regressed below storage KEK monotonic clock floor"
+            ))
         );
         assert_eq!(
             ring.reencrypt_object(
@@ -6629,7 +6745,9 @@ mod tests {
                 1,
             )
             .err(),
-            Some(SecretsError::KeyRotationRequired(1))
+            Some(SecretsError::StorageConfigurationError(
+                "trusted clock regressed below storage KEK monotonic clock floor"
+            ))
         );
         assert!(matches!(
             ring.rotate(boxed_kek(0x47)?, &rewound),
@@ -7109,34 +7227,60 @@ mod tests {
 
         // Custom tightened ClockJumpPolicy is exported in RestoredKekAnchor and enforced after restore.
         let tight_policy = ClockJumpPolicy::new(60)?;
-        let ring = ring.with_clock_jump_policy(tight_policy);
+        let ring = ring.with_clock_jump_policy(tight_policy)?;
         let exported_anchor = ring.export_restore_anchor()?;
         assert_eq!(exported_anchor.clock_jump_policy, tight_policy);
-        let restored = StorageKekRing::restore(
-            tenant,
-            "ring-no-poison",
-            "tenant/no-poison",
-            ring.controls(),
-            gov_binding,
-            &exported_anchor,
-            BTreeMap::from([
-                (
-                    1u64,
-                    RestoredKekVersion::DecryptOnly {
-                        key: boxed_kek(0x41)?,
-                        activated_at_secs: 1_000,
-                    },
-                ),
-                (
-                    2u64,
-                    RestoredKekVersion::Active {
-                        key: boxed_kek(0x42)?,
-                        activated_at_secs: 4_600,
-                    },
-                ),
-            ]),
-            BTreeSet::new(),
-        )?;
+        let restore_ring = || -> Result<StorageKekRing, SecretsError> {
+            StorageKekRing::restore(
+                tenant.clone(),
+                "ring-no-poison",
+                "tenant/no-poison",
+                ring.controls(),
+                gov_binding,
+                &exported_anchor,
+                BTreeMap::from([
+                    (
+                        1u64,
+                        RestoredKekVersion::DecryptOnly {
+                            key: boxed_kek(0x41)?,
+                            activated_at_secs: 1_000,
+                        },
+                    ),
+                    (
+                        2u64,
+                        RestoredKekVersion::Active {
+                            key: boxed_kek(0x42)?,
+                            activated_at_secs: 4_600,
+                        },
+                    ),
+                ]),
+                BTreeSet::new(),
+            )
+        };
+        // Restored ClockJumpPolicy accepts exact equality and tightening, but cannot be relaxed.
+        let same_policy = restore_ring()?.with_clock_jump_policy(tight_policy)?;
+        assert_eq!(same_policy.clock_jump_policy(), tight_policy);
+        assert!(matches!(
+            restore_ring()?.with_clock_jump_policy(ClockJumpPolicy::new(61)?),
+            Err(SecretsError::StorageConfigurationError(_))
+        ));
+        assert!(matches!(
+            restore_ring()?.with_clock_jump_policy(
+                ClockJumpPolicy::new(60)?
+                    .with_max_idle_advance_secs(tight_policy.max_idle_advance_secs() + 1)?
+            ),
+            Err(SecretsError::StorageConfigurationError(_))
+        ));
+        let tighter_policy = ClockJumpPolicy::new(30)?
+            .with_max_idle_advance_secs(tight_policy.max_idle_advance_secs() - 60)?;
+        let tightened = restore_ring()?.with_clock_jump_policy(tighter_policy)?;
+        assert_eq!(tightened.clock_jump_policy(), tighter_policy);
+        assert_eq!(
+            tightened.export_restore_anchor()?.clock_jump_policy,
+            tighter_policy
+        );
+
+        let restored = restore_ring()?;
         assert_eq!(restored.clock_jump_policy(), tight_policy);
         assert_eq!(restored.monotonic_clock_floor_secs(), 4_600);
         // Step within 60s succeeds; jump of 61s beyond floor is rejected fail-closed without mutating floor.
@@ -7164,6 +7308,100 @@ mod tests {
         )?;
         assert_eq!(ok_after_restore.kek_version(), 2);
         assert_eq!(restored.monotonic_clock_floor_secs(), 4_660);
+
+        // Regression between persisted floor (4_600) and in-process observed high-water mark (4_660)
+        // must fail closed across wrap, rewrap, and reencrypt, while exact equality (4_660) succeeds.
+        assert!(matches!(
+            restored.wrap_unprotected_object(
+                &aead,
+                &entropy,
+                &FixedClock(4_630),
+                "obj/rewind-wrap",
+                PayloadClass::Unprotected,
+                b"rewound",
+                None,
+            ),
+            Err(SecretsError::StorageConfigurationError(_))
+        ));
+        assert!(matches!(
+            restored.rewrap_dek(
+                &aead,
+                &entropy,
+                &FixedClock(4_630),
+                &ok_after_restore,
+                "obj/jump-ok",
+                PayloadClass::Unprotected,
+                1,
+            ),
+            Err(SecretsError::StorageConfigurationError(_))
+        ));
+        assert!(matches!(
+            restored.reencrypt_object(
+                &aead,
+                &entropy,
+                &FixedClock(4_630),
+                &ok_after_restore,
+                "obj/jump-ok",
+                PayloadClass::Unprotected,
+                1,
+            ),
+            Err(SecretsError::StorageConfigurationError(_))
+        ));
+        let reenc_at_hwm = restored.reencrypt_object(
+            &aead,
+            &entropy,
+            &FixedClock(4_660),
+            &ok_after_restore,
+            "obj/jump-ok",
+            PayloadClass::Unprotected,
+            1,
+        )?;
+        assert_eq!(reenc_at_hwm.object_revision(), 2);
+
+        // Each disjunct of the protected-class guard in `reencrypt_object` rejects independently:
+        // 1. Protected expected class against an unprotected object (no digest).
+        assert!(matches!(
+            restored.reencrypt_object(
+                &aead,
+                &entropy,
+                &FixedClock(4_660),
+                &ok_after_restore,
+                "obj/jump-ok",
+                PayloadClass::EscrowSecret,
+                1,
+            ),
+            Err(SecretsError::AuthPolicyViolation(_))
+        ));
+        // 2. Protected object class with no digest against unprotected expected class.
+        let mut crafted_prot_class = ok_after_restore.clone();
+        crafted_prot_class.payload_class = PayloadClass::EscrowSecret;
+        assert!(matches!(
+            restored.reencrypt_object(
+                &aead,
+                &entropy,
+                &FixedClock(4_660),
+                &crafted_prot_class,
+                "obj/jump-ok",
+                PayloadClass::Unprotected,
+                1,
+            ),
+            Err(SecretsError::AuthPolicyViolation(_))
+        ));
+        // 3. Unprotected object carrying a protected_envelope_digest against unprotected expected class.
+        let mut crafted_stray_digest = ok_after_restore;
+        crafted_stray_digest.protected_envelope_digest = Some(Sha512Digest::from_bytes([0xAB; 64]));
+        assert!(matches!(
+            restored.reencrypt_object(
+                &aead,
+                &entropy,
+                &FixedClock(4_660),
+                &crafted_stray_digest,
+                "obj/jump-ok",
+                PayloadClass::Unprotected,
+                1,
+            ),
+            Err(SecretsError::AuthPolicyViolation(_))
+        ));
         Ok(())
     }
 }

@@ -19,6 +19,10 @@
 #![forbid(unsafe_code)]
 
 extern crate alloc;
+#[cfg(all(feature = "scrub-observer", not(debug_assertions), not(test)))]
+compile_error!(
+    "munio-custody feature `scrub-observer` is test-only instrumentation and must not be enabled in release builds"
+);
 #[cfg(any(test, feature = "scrub-observer"))]
 extern crate std;
 

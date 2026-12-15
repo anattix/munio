@@ -48,6 +48,13 @@ pub const MAX_BOOTSTRAP_ISSUER_CAPABILITY_TTL_SECS: u64 = 300;
 /// Exact byte length of a high-entropy single-use response-wrapped bearer token (`256` bits).
 pub const RESPONSE_WRAP_TOKEN_BYTES: usize = 32;
 
+/// Hard upper bound for aggregate capacity limits across all in-memory authentication and
+/// replay-tracking tables (`65_536` entries).
+///
+/// Prevents unbounded worst-case memory and CPU work from oversized operator overrides while
+/// supporting high-throughput multi-tenant fleets.
+pub const MAX_AUTH_TABLE_CAPACITY: usize = 65_536;
+
 /// Default maximum number of unexpired AppRole SecretID credentials tracked by
 /// [`CryptographicWorkloadVerifier`].
 pub const DEFAULT_MAX_APPROLE_SECRET_IDS: usize = 4_096;
@@ -414,10 +421,24 @@ impl InternalAuthFailureAudit {
 /// Combined result returned by [`CryptographicWorkloadVerifier::authenticate_external`], pairing
 /// the uniform externally visible [`ExternalAuthFailure`] with the structured
 /// [`InternalAuthFailureAudit`] for internal access-controlled logging.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Both [`fmt::Display`] and [`fmt::Debug`] expose only the uniform [`ExternalAuthFailure`] and
+/// redact `internal_audit` so `{:?}` logging or error-chain formatting cannot leak tenant or
+/// policy-internal failure reasons. Access-controlled audit sinks must explicitly inspect
+/// [`Self::internal_audit`].
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExternalAuthRejection {
     external: ExternalAuthFailure,
     internal_audit: InternalAuthFailureAudit,
+}
+
+impl fmt::Debug for ExternalAuthRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExternalAuthRejection")
+            .field("external", &self.external)
+            .field("internal_audit", &"<redacted>")
+            .finish()
+    }
 }
 
 impl ExternalAuthRejection {
@@ -1374,17 +1395,35 @@ fn check_reserved_capacity_fit(
     Ok(())
 }
 
-fn check_reserved_occupancy_fit<K: Ord>(
+fn count_reserved_entries<'r, 'e, K: Ord + 'e>(
+    reserved_keys: &'r BTreeSet<K>,
+    entry_keys: impl Iterator<Item = &'e K>,
+) -> BTreeMap<&'r K, usize> {
+    let mut counts: BTreeMap<&'r K, usize> = BTreeMap::new();
+    if reserved_keys.is_empty() {
+        return counts;
+    }
+    for key in entry_keys {
+        if let Some(reserved_key) = reserved_keys.get(key) {
+            let count = counts.entry(reserved_key).or_insert(0);
+            *count = count.saturating_add(1);
+        }
+    }
+    counts
+}
+
+fn check_reserved_occupancy_fit<'e, K: Ord + 'e>(
     reserved_keys: &BTreeSet<K>,
     max_entries: usize,
     max_per_key: usize,
     total_entries: usize,
-    count_for_key: impl Fn(&K) -> usize,
+    entry_keys: impl Iterator<Item = &'e K>,
     err_msg: &'static str,
 ) -> Result<(), SecretsError> {
+    let counts = count_reserved_entries(reserved_keys, entry_keys);
     let mut reserved_unfilled = 0usize;
     for reserved_key in reserved_keys {
-        let used = count_for_key(reserved_key);
+        let used = counts.get(&reserved_key).copied().unwrap_or(0);
         reserved_unfilled = reserved_unfilled
             .checked_add(max_per_key.saturating_sub(used))
             .ok_or(SecretsError::AuthPolicyViolation(err_msg))?;
@@ -1398,19 +1437,19 @@ fn check_reserved_occupancy_fit<K: Ord>(
     Ok(())
 }
 
-fn check_aggregate_with_reserved_headroom<K: Ord>(
+fn check_aggregate_with_reserved_counts<K: Ord>(
     reserved_keys: &BTreeSet<K>,
     candidate_key: &K,
     max_entries: usize,
     max_per_key: usize,
     total_entries: usize,
-    count_for_key: impl Fn(&K) -> usize,
+    reserved_counts: &BTreeMap<&K, usize>,
     err_msg: &'static str,
 ) -> Result<(), SecretsError> {
     let mut reserved_unfilled_others = 0usize;
     for reserved_key in reserved_keys {
         if reserved_key != candidate_key {
-            let used = count_for_key(reserved_key);
+            let used = reserved_counts.get(&reserved_key).copied().unwrap_or(0);
             reserved_unfilled_others =
                 reserved_unfilled_others.saturating_add(max_per_key.saturating_sub(used));
         }
@@ -1419,6 +1458,27 @@ fn check_aggregate_with_reserved_headroom<K: Ord>(
         return Err(SecretsError::AuthPolicyViolation(err_msg));
     }
     Ok(())
+}
+
+fn check_aggregate_with_reserved_headroom<'e, K: Ord + 'e>(
+    reserved_keys: &BTreeSet<K>,
+    candidate_key: &K,
+    max_entries: usize,
+    max_per_key: usize,
+    total_entries: usize,
+    entry_keys: impl Iterator<Item = &'e K>,
+    err_msg: &'static str,
+) -> Result<(), SecretsError> {
+    let counts = count_reserved_entries(reserved_keys, entry_keys);
+    check_aggregate_with_reserved_counts(
+        reserved_keys,
+        candidate_key,
+        max_entries,
+        max_per_key,
+        total_entries,
+        &counts,
+        err_msg,
+    )
 }
 
 /// Internal locked state of [`InMemoryWrapStore`], keyed by SHA-256 digests of 256-bit bearer
@@ -1512,14 +1572,15 @@ impl<'a> InMemoryWrapStore<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`SecretsError::AuthPolicyViolation`] if `max_entries` is zero.
+    /// Returns [`SecretsError::AuthPolicyViolation`] if `max_entries` is outside
+    /// `1..=MAX_AUTH_TABLE_CAPACITY`.
     pub fn with_max_entries(
         clock: &'a dyn TrustedClock,
         max_entries: usize,
     ) -> Result<Self, SecretsError> {
-        if max_entries == 0 {
+        if max_entries == 0 || max_entries > MAX_AUTH_TABLE_CAPACITY {
             return Err(SecretsError::AuthPolicyViolation(
-                "authoritative wrap store max_entries must be >= 1",
+                "authoritative wrap store max_entries must be within 1..=MAX_AUTH_TABLE_CAPACITY",
             ));
         }
         Ok(Self {
@@ -1678,13 +1739,7 @@ impl<'a> InMemoryWrapStore<'a> {
                 self.max_entries,
                 max_per_tenant,
                 guard.entries.len(),
-                |reserved| {
-                    guard
-                        .entries
-                        .values()
-                        .filter(|entry| &entry.tenant_id == reserved)
-                        .count()
-                },
+                guard.entries.values().map(|entry| &entry.tenant_id),
                 "authoritative wrap store reserved tenant capacity exceeds max_entries",
             )?;
         }
@@ -1732,13 +1787,7 @@ impl<'a> InMemoryWrapStore<'a> {
                 self.max_entries,
                 self.max_entries_per_tenant,
                 guard.entries.len(),
-                |reserved| {
-                    guard
-                        .entries
-                        .values()
-                        .filter(|entry| &entry.tenant_id == reserved)
-                        .count()
-                },
+                guard.entries.values().map(|entry| &entry.tenant_id),
                 "authoritative wrap store reserved tenant capacity exceeds max_entries",
             )?;
         }
@@ -1909,13 +1958,7 @@ impl AuthoritativeWrapStore for InMemoryWrapStore<'_> {
             self.max_entries,
             self.max_entries_per_tenant,
             guard.entries.len(),
-            |reserved| {
-                guard
-                    .entries
-                    .values()
-                    .filter(|entry| &entry.tenant_id == reserved)
-                    .count()
-            },
+            guard.entries.values().map(|entry| &entry.tenant_id),
             "authoritative wrap store capacity limit reached",
         )?;
         let issuer_count = guard
@@ -3497,32 +3540,27 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
             max_challenges,
             max_per_source,
             guard.entries.len(),
-            |reserved| {
-                guard
-                    .entries
-                    .values()
-                    .filter(|entry| &entry.transport_source == reserved)
-                    .count()
-            },
+            guard.entries.values().map(|entry| &entry.transport_source),
             "SPIFFE proof-of-possession reserved transport source capacity exceeds failed-attempt tracker capacity",
         )
     }
 
     /// Override the aggregate maximum number of unexpired MAC-authenticated SPIFFE challenges
-    /// tracked in the failed-attempt limiter (`>= 1`), clamping the per-source limit if needed
-    /// while preserving reserved transport-source headroom.
+    /// tracked in the failed-attempt limiter (`1..=MAX_AUTH_TABLE_CAPACITY`), clamping the
+    /// per-source limit if needed while preserving reserved transport-source headroom.
     ///
     /// # Errors
     ///
-    /// Returns [`SecretsError::AuthPolicyViolation`] if `max_challenges` is zero, cannot fit
-    /// existing reserved transport-source guarantees, or if an internal lock is poisoned.
+    /// Returns [`SecretsError::AuthPolicyViolation`] if `max_challenges` is outside
+    /// `1..=MAX_AUTH_TABLE_CAPACITY`, cannot fit existing reserved transport-source guarantees,
+    /// or if an internal lock is poisoned.
     pub fn with_max_pop_tracked_failed_challenges(
         mut self,
         max_challenges: usize,
     ) -> Result<Self, SecretsError> {
-        if max_challenges == 0 {
+        if max_challenges == 0 || max_challenges > MAX_AUTH_TABLE_CAPACITY {
             return Err(SecretsError::AuthPolicyViolation(
-                "SPIFFE proof-of-possession failed-attempt tracker capacity must be >= 1",
+                "SPIFFE proof-of-possession failed-attempt tracker capacity must be within 1..=MAX_AUTH_TABLE_CAPACITY",
             ));
         }
         let next_per_source = self
@@ -4001,13 +4039,7 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                 max_entries,
                 max_per_tenant,
                 state.entries.len(),
-                |reserved| {
-                    state
-                        .entries
-                        .values()
-                        .filter(|entry| &entry.tenant_id == reserved)
-                        .count()
-                },
+                state.entries.values().map(|entry| &entry.tenant_id),
                 err_msg,
             )?;
         }
@@ -4099,13 +4131,7 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
             max_entries,
             max_per_tenant,
             guard.records.len(),
-            |reserved| {
-                guard
-                    .records
-                    .values()
-                    .filter(|record| &record.tenant_id == reserved)
-                    .count()
-            },
+            guard.records.values().map(|record| &record.tenant_id),
             ERR_MSG,
         )
     }
@@ -4133,13 +4159,7 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
             max_entries,
             max_per_tenant,
             guard.entries.len(),
-            |reserved| {
-                guard
-                    .entries
-                    .values()
-                    .filter(|entry| &entry.tenant_id == reserved)
-                    .count()
-            },
+            guard.entries.values().map(|entry| &entry.tenant_id),
             ERR_MSG,
         )
     }
@@ -4206,12 +4226,13 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`SecretsError::AuthPolicyViolation`] if `max_entries` is zero or would
-    /// over-commit capacity already reserved for tenants or occupied by unexpired replay entries.
+    /// Returns [`SecretsError::AuthPolicyViolation`] if `max_entries` is outside
+    /// `1..=MAX_AUTH_TABLE_CAPACITY` or would over-commit capacity already reserved for tenants
+    /// or occupied by unexpired replay entries.
     pub fn with_max_oidc_jti_entries(mut self, max_entries: usize) -> Result<Self, SecretsError> {
-        if max_entries == 0 {
+        if max_entries == 0 || max_entries > MAX_AUTH_TABLE_CAPACITY {
             return Err(SecretsError::AuthPolicyViolation(
-                "OIDC JWT replay cache capacity must be >= 1",
+                "OIDC JWT replay cache capacity must be within 1..=MAX_AUTH_TABLE_CAPACITY",
             ));
         }
         let next_per_tenant = self.max_oidc_jti_entries_per_tenant.min(max_entries);
@@ -4282,15 +4303,16 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`SecretsError::AuthPolicyViolation`] if `max_secret_ids` is zero or would
-    /// over-commit capacity already reserved for tenants or occupied by unexpired entries.
+    /// Returns [`SecretsError::AuthPolicyViolation`] if `max_secret_ids` is outside
+    /// `1..=MAX_AUTH_TABLE_CAPACITY` or would over-commit capacity already reserved for tenants
+    /// or occupied by unexpired entries.
     pub fn with_max_approle_secret_ids(
         mut self,
         max_secret_ids: usize,
     ) -> Result<Self, SecretsError> {
-        if max_secret_ids == 0 {
+        if max_secret_ids == 0 || max_secret_ids > MAX_AUTH_TABLE_CAPACITY {
             return Err(SecretsError::AuthPolicyViolation(
-                "AppRole SecretID registry capacity must be >= 1",
+                "AppRole SecretID registry capacity must be within 1..=MAX_AUTH_TABLE_CAPACITY",
             ));
         }
         let next_per_tenant = self.max_approle_secret_ids_per_tenant.min(max_secret_ids);
@@ -4363,12 +4385,13 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`SecretsError::AuthPolicyViolation`] if `max_challenges` is zero or would
-    /// over-commit capacity already reserved for tenants or occupied by unexpired replay entries.
+    /// Returns [`SecretsError::AuthPolicyViolation`] if `max_challenges` is outside
+    /// `1..=MAX_AUTH_TABLE_CAPACITY` or would over-commit capacity already reserved for tenants
+    /// or occupied by unexpired replay entries.
     pub fn with_max_pop_challenges(mut self, max_challenges: usize) -> Result<Self, SecretsError> {
-        if max_challenges == 0 {
+        if max_challenges == 0 || max_challenges > MAX_AUTH_TABLE_CAPACITY {
             return Err(SecretsError::AuthPolicyViolation(
-                "SPIFFE proof-of-possession challenge store capacity must be >= 1",
+                "SPIFFE proof-of-possession challenge store capacity must be within 1..=MAX_AUTH_TABLE_CAPACITY",
             ));
         }
         let next_per_tenant = self.max_pop_challenges_per_tenant.min(max_challenges);
@@ -5133,13 +5156,7 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                 self.max_approle_secret_ids,
                 self.max_approle_secret_ids_per_tenant,
                 guard.records.len(),
-                |reserved| {
-                    guard
-                        .records
-                        .values()
-                        .filter(|record| &record.tenant_id == reserved)
-                        .count()
-                },
+                guard.records.values().map(|record| &record.tenant_id),
                 "AppRole SecretID registry capacity limit reached",
             )?;
             let issuer_count = guard
@@ -5573,28 +5590,32 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
             .entries
             .retain(|_, entry| entry.in_flight > 0 || prune_now < entry.expires_at_secs);
 
-        let channel_attempts: usize = guard
-            .entries
-            .values()
-            .filter(|entry| ct_eq_slices(&entry.channel_binding, observed_channel_binding))
-            .fold(0usize, |acc, entry| {
-                acc.saturating_add(entry.failed_attempts)
-                    .saturating_add(entry.in_flight)
-            });
+        let mut channel_attempts = 0usize;
+        let mut source_attempts = 0usize;
+        let mut source_tracked = 0usize;
+        let mut reserved_source_counts: BTreeMap<&SpiffeTransportSource, usize> = BTreeMap::new();
+        for entry in guard.entries.values() {
+            let entry_attempts = entry.failed_attempts.saturating_add(entry.in_flight);
+            if ct_eq_slices(&entry.channel_binding, observed_channel_binding) {
+                channel_attempts = channel_attempts.saturating_add(entry_attempts);
+            }
+            if entry.transport_source == observed_transport_source {
+                source_attempts = source_attempts.saturating_add(entry_attempts);
+                source_tracked = source_tracked.saturating_add(1);
+            }
+            if let Some(reserved_source) = self
+                .reserved_spiffe_transport_sources
+                .get(&entry.transport_source)
+            {
+                let count = reserved_source_counts.entry(reserved_source).or_insert(0);
+                *count = count.saturating_add(1);
+            }
+        }
         if channel_attempts >= self.max_pop_failed_attempts_per_channel {
             return Err(SecretsError::AuthPolicyViolation(
                 "SPIFFE proof-of-possession per-channel failed verification limit reached",
             ));
         }
-
-        let source_attempts: usize = guard
-            .entries
-            .values()
-            .filter(|entry| entry.transport_source == observed_transport_source)
-            .fold(0usize, |acc, entry| {
-                acc.saturating_add(entry.failed_attempts)
-                    .saturating_add(entry.in_flight)
-            });
         if source_attempts >= self.max_pop_failed_attempts_per_source {
             return Err(SecretsError::AuthPolicyViolation(
                 "SPIFFE proof-of-possession per-source failed verification limit reached",
@@ -5611,29 +5632,18 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
             }
             entry.in_flight = entry.in_flight.saturating_add(1);
         } else {
-            let source_tracked = guard
-                .entries
-                .values()
-                .filter(|entry| entry.transport_source == observed_transport_source)
-                .count();
             if source_tracked >= self.max_pop_tracked_failed_challenges_per_source {
                 return Err(SecretsError::AuthPolicyViolation(
                     "SPIFFE proof-of-possession per-source failed-attempt tracker limit reached",
                 ));
             }
-            check_aggregate_with_reserved_headroom(
+            check_aggregate_with_reserved_counts(
                 &self.reserved_spiffe_transport_sources,
                 &observed_transport_source,
                 self.max_pop_tracked_failed_challenges,
                 self.max_pop_tracked_failed_challenges_per_source,
                 guard.entries.len(),
-                |reserved| {
-                    guard
-                        .entries
-                        .values()
-                        .filter(|entry| &entry.transport_source == reserved)
-                        .count()
-                },
+                &reserved_source_counts,
                 "SPIFFE proof-of-possession failed-attempt tracker capacity reached",
             )?;
             guard.entries.insert(
@@ -6084,13 +6094,7 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
             self.max_pop_challenges,
             self.max_pop_challenges_per_tenant,
             guard.entries.len(),
-            |reserved| {
-                guard
-                    .entries
-                    .values()
-                    .filter(|entry| &entry.tenant_id == reserved)
-                    .count()
-            },
+            guard.entries.values().map(|entry| &entry.tenant_id),
             "SPIFFE proof-of-possession replay table capacity limit reached",
         )?;
         let principal_count = guard
@@ -6276,13 +6280,7 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
                 self.max_oidc_jti_entries,
                 self.max_oidc_jti_entries_per_tenant,
                 issuer_state.entries.len(),
-                |reserved| {
-                    issuer_state
-                        .entries
-                        .values()
-                        .filter(|entry| &entry.tenant_id == reserved)
-                        .count()
-                },
+                issuer_state.entries.values().map(|entry| &entry.tenant_id),
                 "OIDC JWT replay cache capacity limit reached for issuer",
             )?;
             let principal_count = issuer_state
@@ -10695,6 +10693,248 @@ mod unit_tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             assert!(!state.entries.contains_key(&pb.challenge_nonce));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn external_auth_rejection_debug_and_display_redact_internal_audit() {
+        let rej_tenant = ExternalAuthRejection {
+            external: ExternalAuthFailure::from_error(&SecretsError::TenantMismatch),
+            internal_audit: InternalAuthFailureAudit {
+                error: SecretsError::TenantMismatch,
+            },
+        };
+        let rej_policy = ExternalAuthRejection {
+            external: ExternalAuthFailure::from_error(&SecretsError::AuthPolicyViolation(
+                "distinct internal tenant binding detail",
+            )),
+            internal_audit: InternalAuthFailureAudit {
+                error: SecretsError::AuthPolicyViolation("distinct internal tenant binding detail"),
+            },
+        };
+        assert_eq!(rej_tenant.external(), rej_policy.external());
+        assert_ne!(
+            rej_tenant.internal_audit().error_code(),
+            rej_policy.internal_audit().error_code()
+        );
+        let dbg_tenant = format!("{rej_tenant:?}");
+        let dbg_policy = format!("{rej_policy:?}");
+        assert_eq!(dbg_tenant, dbg_policy);
+        assert!(dbg_tenant.contains("ExternalAuthRejection"));
+        assert!(dbg_tenant.contains("<redacted>"));
+        assert!(!dbg_policy.contains("distinct internal tenant binding detail"));
+        assert!(!dbg_tenant.contains("TenantMismatch"));
+        assert_eq!(format!("{rej_tenant}"), format!("{rej_policy}"));
+    }
+
+    #[test]
+    fn reserved_headroom_single_pass_complexity_and_capacity_ceilings() -> Result<(), SecretsError>
+    {
+        use std::cell::Cell;
+        use std::sync::atomic::AtomicUsize;
+
+        thread_local! {
+            static CMP_COUNT: Cell<usize> = const { Cell::new(0) };
+        }
+
+        #[derive(Clone, Copy)]
+        struct CountingKey(usize);
+
+        impl PartialEq for CountingKey {
+            fn eq(&self, other: &Self) -> bool {
+                self.cmp(other) == core::cmp::Ordering::Equal
+            }
+        }
+
+        impl Eq for CountingKey {}
+
+        impl PartialOrd for CountingKey {
+            fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        impl Ord for CountingKey {
+            fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+                CMP_COUNT.with(|c| c.set(c.get().saturating_add(1)));
+                self.0.cmp(&other.0)
+            }
+        }
+
+        let reset_cmps = || CMP_COUNT.with(|c| c.set(0));
+        let get_cmps = || CMP_COUNT.with(Cell::get);
+        let make_key = CountingKey;
+
+        // Empty reserved set short-circuits in O(1) without iterating entry keys.
+        let empty_reserved: BTreeSet<CountingKey> = BTreeSet::new();
+        let sample_entries: Vec<CountingKey> = (0..64).map(make_key).collect();
+        let iter_steps = Arc::new(AtomicUsize::new(0));
+        let iter_steps_ref = Arc::clone(&iter_steps);
+        reset_cmps();
+        check_reserved_occupancy_fit(
+            &empty_reserved,
+            64,
+            4,
+            sample_entries.len(),
+            sample_entries.iter().inspect(|_| {
+                iter_steps_ref.fetch_add(1, Ordering::Relaxed);
+            }),
+            "capacity",
+        )?;
+        check_aggregate_with_reserved_headroom(
+            &empty_reserved,
+            &make_key(999),
+            65,
+            4,
+            sample_entries.len(),
+            sample_entries.iter().inspect(|_| {
+                iter_steps_ref.fetch_add(1, Ordering::Relaxed);
+            }),
+            "capacity",
+        )?;
+        assert_eq!(iter_steps.load(Ordering::Relaxed), 0);
+        assert_eq!(get_cmps(), 0);
+
+        // Non-empty reserved set (R = 128, E = 256): single-pass O(E log R + R) stays far
+        // below quadratic R * E (32_768) while preserving exact reserved occupancy accounting.
+        let reserved_count = 128usize;
+        let max_per_key = 4usize;
+        let reserved: BTreeSet<CountingKey> = (0..reserved_count).map(make_key).collect();
+        // Two entries for each of the first 64 reserved keys (128 reserved entries) plus 128
+        // unreserved entries -> 256 total entries.
+        let mut entries: Vec<CountingKey> = Vec::with_capacity(256);
+        for id in 0..64 {
+            entries.push(make_key(id));
+            entries.push(make_key(id));
+        }
+        for id in 1000..1128 {
+            entries.push(make_key(id));
+        }
+        // Reserved unfilled = 64 * (4 - 2) + 64 * 4 = 384; committed = 256 + 384 = 640.
+        reset_cmps();
+        check_reserved_occupancy_fit(
+            &reserved,
+            640,
+            max_per_key,
+            entries.len(),
+            entries.iter(),
+            "occupancy",
+        )?;
+        let occupancy_cmps = get_cmps();
+        assert!(
+            occupancy_cmps < (reserved_count * entries.len()) / 2,
+            "expected single-pass O(E log R) comparisons, observed {occupancy_cmps}"
+        );
+        assert!(
+            check_reserved_occupancy_fit(
+                &reserved,
+                639,
+                max_per_key,
+                entries.len(),
+                entries.iter(),
+                "occupancy",
+            )
+            .is_err()
+        );
+
+        // Candidate is reserved key 0 (used = 2, unfilled = 2); other reserved unfilled = 382.
+        // total (256) + 382 = 638, so max_entries = 639 admits and max_entries = 638 rejects.
+        let candidate_reserved = make_key(0);
+        reset_cmps();
+        check_aggregate_with_reserved_headroom(
+            &reserved,
+            &candidate_reserved,
+            639,
+            max_per_key,
+            entries.len(),
+            entries.iter(),
+            "headroom",
+        )?;
+        let headroom_cmps = get_cmps();
+        assert!(
+            headroom_cmps < (reserved_count * entries.len()) / 2,
+            "expected single-pass O(E log R) comparisons, observed {headroom_cmps}"
+        );
+        assert!(
+            check_aggregate_with_reserved_headroom(
+                &reserved,
+                &candidate_reserved,
+                638,
+                max_per_key,
+                entries.len(),
+                entries.iter(),
+                "headroom",
+            )
+            .is_err()
+        );
+
+        // Hard ceiling MAX_AUTH_TABLE_CAPACITY enforced across all 5 aggregate capacity setters.
+        let clock = AtomicClock::new(100_000);
+        let wrap_ok = InMemoryWrapStore::with_max_entries(&clock, MAX_AUTH_TABLE_CAPACITY)?;
+        assert_eq!(wrap_ok.max_entries(), MAX_AUTH_TABLE_CAPACITY);
+        assert!(InMemoryWrapStore::with_max_entries(&clock, 0).is_err());
+        assert!(InMemoryWrapStore::with_max_entries(&clock, MAX_AUTH_TABLE_CAPACITY + 1).is_err());
+
+        let base_wrap = InMemoryWrapStore::new(&clock);
+        let verifier_at_cap = CryptographicWorkloadVerifier::new(
+            &NoopSignatureVerifier,
+            &base_wrap,
+            Arc::new(clock.clone()),
+        )
+        .with_max_pop_tracked_failed_challenges(MAX_AUTH_TABLE_CAPACITY)?
+        .with_max_oidc_jti_entries(MAX_AUTH_TABLE_CAPACITY)?
+        .with_max_approle_secret_ids(MAX_AUTH_TABLE_CAPACITY)?
+        .with_max_pop_challenges(MAX_AUTH_TABLE_CAPACITY)?;
+        assert_eq!(
+            verifier_at_cap.max_pop_tracked_failed_challenges,
+            MAX_AUTH_TABLE_CAPACITY
+        );
+        assert_eq!(
+            verifier_at_cap.max_oidc_jti_entries,
+            MAX_AUTH_TABLE_CAPACITY
+        );
+        assert_eq!(
+            verifier_at_cap.max_approle_secret_ids,
+            MAX_AUTH_TABLE_CAPACITY
+        );
+        assert_eq!(verifier_at_cap.max_pop_challenges, MAX_AUTH_TABLE_CAPACITY);
+
+        assert!(
+            CryptographicWorkloadVerifier::new(
+                &NoopSignatureVerifier,
+                &base_wrap,
+                Arc::new(clock.clone()),
+            )
+            .with_max_pop_tracked_failed_challenges(MAX_AUTH_TABLE_CAPACITY + 1)
+            .is_err()
+        );
+        assert!(
+            CryptographicWorkloadVerifier::new(
+                &NoopSignatureVerifier,
+                &base_wrap,
+                Arc::new(clock.clone()),
+            )
+            .with_max_oidc_jti_entries(MAX_AUTH_TABLE_CAPACITY + 1)
+            .is_err()
+        );
+        assert!(
+            CryptographicWorkloadVerifier::new(
+                &NoopSignatureVerifier,
+                &base_wrap,
+                Arc::new(clock.clone()),
+            )
+            .with_max_approle_secret_ids(MAX_AUTH_TABLE_CAPACITY + 1)
+            .is_err()
+        );
+        assert!(
+            CryptographicWorkloadVerifier::new(
+                &NoopSignatureVerifier,
+                &base_wrap,
+                Arc::new(clock.clone()),
+            )
+            .with_max_pop_challenges(MAX_AUTH_TABLE_CAPACITY + 1)
+            .is_err()
+        );
         Ok(())
     }
 }

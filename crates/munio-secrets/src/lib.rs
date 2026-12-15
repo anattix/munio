@@ -4343,14 +4343,60 @@ mod tests {
             .expose_bytes(),
             verified_ta.canonical_bytes()
         );
-        let reenc_prot = ring.reencrypt_object(
+        assert!(matches!(
+            ring.reencrypt_object(
+                &aead,
+                &entropy,
+                &ring_clock,
+                &rewrapped_prot,
+                "escrow-obj-1",
+                PayloadClass::EscrowSecret,
+                1,
+            ),
+            Err(SecretsError::AuthPolicyViolation(_))
+        ));
+        assert_eq!(
+            ring.reencrypt_protected_envelope(
+                &aead,
+                &entropy,
+                &ring_clock,
+                &rewrapped_prot,
+                "escrow-obj-1",
+                1,
+                &verified_tb,
+            ),
+            Err(SecretsError::TenantMismatch)
+        );
+        let verified_ta_other = build_verified_protected_envelope_with_policy(
+            ta.clone(),
+            PayloadClass::EscrowSecret,
+            b"different-escrow-secret",
+            "gov-k",
+            0x63,
+            1,
+            TEST_ISSUED_AT,
+            TEST_ISSUED_AT + 3_600,
+        )?;
+        assert!(matches!(
+            ring.reencrypt_protected_envelope(
+                &aead,
+                &entropy,
+                &ring_clock,
+                &rewrapped_prot,
+                "escrow-obj-1",
+                1,
+                &verified_ta_other,
+            ),
+            Err(SecretsError::StorageIntegrityFailure(_))
+        ));
+        let reenc_prot = ring.reencrypt_protected_envelope(
             &aead,
             &entropy,
             &ring_clock,
             &rewrapped_prot,
             "escrow-obj-1",
-            PayloadClass::EscrowSecret,
             1,
+            &verified_ta,
         )?;
         assert_eq!(reenc_prot.object_revision(), 2);
         assert_eq!(
@@ -4368,6 +4414,148 @@ mod tests {
             .expose_bytes(),
             verified_ta.canonical_bytes()
         );
+
+        // Protected re-encryption revalidates revocation floor and attestation expiry fail-closed
+        // without advancing monotonic clock state on rejection.
+        let verified_short = build_verified_protected_envelope_with_policy(
+            ta.clone(),
+            PayloadClass::EscrowSecret,
+            b"short-lived-escrow",
+            "gov-k",
+            0x63,
+            1,
+            TEST_ISSUED_AT,
+            TEST_ISSUED_AT + 120,
+        )?;
+        let mut ring_revoked_reenc = StorageKekRing::new(
+            ta.clone(),
+            "ring-revoked-reenc",
+            "storage/blobs",
+            Box::new(SecretBytes::from_array([0x17; 32])),
+            StorageEncryptionControls::standard(86_400),
+            test_governance_trust_root("gov-k", 0x63)?,
+            &ring_clock,
+        )?;
+        let wrapped_short = ring_revoked_reenc.wrap_protected_envelope(
+            &aead,
+            &entropy,
+            &ring_clock,
+            "escrow-short",
+            &verified_short,
+            None,
+        )?;
+        let exp_clock = FixedClock::new(TEST_ISSUED_AT + 120);
+        assert!(matches!(
+            ring_revoked_reenc.reencrypt_protected_envelope(
+                &aead,
+                &entropy,
+                &exp_clock,
+                &wrapped_short,
+                "escrow-short",
+                1,
+                &verified_short,
+            ),
+            Err(SecretsError::AuthPolicyViolation(_))
+        ));
+        assert_eq!(
+            ring_revoked_reenc.monotonic_clock_floor_secs(),
+            TEST_ISSUED_AT
+        );
+        // A rewound clock cannot bypass an already-ratcheted monotonic clock floor past expiry.
+        let ring_rewound_reenc = StorageKekRing::new(
+            ta.clone(),
+            "ring-rewound-reenc",
+            "tenant/kek-rewound-reenc",
+            Box::new(SecretBytes::from_array([0x52; 32])),
+            StorageEncryptionControls::standard(86_400),
+            test_governance_trust_root("gov-k", 0x63)?,
+            &ring_clock,
+        )?;
+        let wrapped_rewound = ring_rewound_reenc.wrap_protected_envelope(
+            &aead,
+            &entropy,
+            &ring_clock,
+            "escrow-rewound",
+            &verified_short,
+            None,
+        )?;
+        let _ = ring_rewound_reenc.wrap_unprotected_object(
+            &aead,
+            &entropy,
+            &exp_clock,
+            "advance-floor",
+            PayloadClass::Unprotected,
+            b"tick",
+            None,
+        )?;
+        assert!(matches!(
+            ring_rewound_reenc.reencrypt_protected_envelope(
+                &aead,
+                &entropy,
+                &ring_clock,
+                &wrapped_rewound,
+                "escrow-rewound",
+                1,
+                &verified_short,
+            ),
+            Err(SecretsError::AuthPolicyViolation(_))
+        ));
+        let rev_sig_suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+        let (rev_gov_sign, rev_gov_trusted) = test_cosign_keypair(rev_sig_suite, "gov-k", 0x63);
+        let rev_gov_reg =
+            GovernanceTrustRootRegister::from_configured_entries(vec![GovernanceTrustRootEntry {
+                root_epoch: 1,
+                governance_suite: rev_sig_suite,
+                trusted_keys: rev_gov_trusted,
+            }])?;
+        let rev_gov_root = rev_gov_reg.active_root();
+        let rev_gov_binding = rev_gov_root.binding();
+        let rev_floor_subj = encode_authority_revocation_floor_approval_subject(
+            &ta,
+            "ring-revoked-reenc",
+            ring_revoked_reenc.ring_genesis_fingerprint(),
+            "storage/blobs",
+            &rev_gov_binding,
+            2,
+            TEST_ISSUED_AT,
+            TEST_ISSUED_AT + 60,
+        )?;
+        let rev_floor_sig = sign_cosignature_envelope(
+            SignatureDomain::CustodyAuthorityRegistration,
+            rev_sig_suite,
+            &rev_floor_subj,
+            &rev_gov_sign,
+            &HmacSignatureVerifier,
+        )?;
+        let rev_floor_approval = AuthorityRevocationFloorApproval {
+            issued_at_secs: TEST_ISSUED_AT,
+            expires_at_secs: TEST_ISSUED_AT + 60,
+            governance_signature: rev_floor_sig,
+        };
+        ring_revoked_reenc.advance_min_authority_revocation_epoch(
+            2,
+            &rev_floor_approval,
+            rev_gov_root,
+            CryptoProfile::HybridDefenseInDepth,
+            0,
+            None,
+            None,
+            None,
+            &HmacSignatureVerifier,
+            &ring_clock,
+        )?;
+        assert!(matches!(
+            ring_revoked_reenc.reencrypt_protected_envelope(
+                &aead,
+                &entropy,
+                &ring_clock,
+                &wrapped_short,
+                "escrow-short",
+                1,
+                &verified_short,
+            ),
+            Err(SecretsError::AuthPolicyViolation(_))
+        ));
 
         advance_ring_min_decryption_version(&mut ring, 2, "chg-floor-99", 0x63)?;
         assert!(
@@ -8185,7 +8373,7 @@ mod tests {
         let inter_pk = [0xC2u8; 32];
         let issuing_pk = TEST_CA_PK;
 
-        let (root_ca_pem, _) = build_x509_v3_ca_cert_pem_signed(
+        let (root_ca_pem, root_fp) = build_x509_v3_ca_cert_pem_signed(
             PkiSignatureAlgorithm::Ed25519,
             &root_pk,
             "Munio Root CA",
@@ -8219,7 +8407,7 @@ mod tests {
             ],
             false,
         )?;
-        let (issuing_from_inter_pem, issuing_fp) = build_x509_v3_ca_cert_pem_signed(
+        let (issuing_from_inter_pem, _issuing_fp) = build_x509_v3_ca_cert_pem_signed(
             PkiSignatureAlgorithm::Ed25519,
             &issuing_pk,
             TEST_ISSUER_CN,
@@ -8255,7 +8443,7 @@ mod tests {
                 inter_ca_pem.clone(),
                 root_ca_pem.clone(),
             ],
-            &PinnedCaTrustAnchor::IssuingCaCertSha256(issuing_fp),
+            &PinnedCaTrustAnchor::RootCaCertSha256(root_fp),
             "10:20",
             Some(TEST_ISSUED_AT + 3_600),
             2,
@@ -8272,7 +8460,7 @@ mod tests {
                     &leaf_pem,
                     &issuing_from_inter_pem,
                     vec![inter_ca_pem.clone(), root_ca_pem.clone()],
-                    &PinnedCaTrustAnchor::IssuingCaCertSha256(issuing_fp),
+                    &PinnedCaTrustAnchor::RootCaCertSha256(root_fp),
                     "10:20",
                     Some(TEST_ISSUED_AT + 3_600),
                     2,
@@ -8290,7 +8478,7 @@ mod tests {
                     &leaf_pem,
                     &issuing_from_inter_pem,
                     vec![issuing_from_inter_pem.clone(), root_ca_pem.clone()],
-                    &PinnedCaTrustAnchor::IssuingCaCertSha256(issuing_fp),
+                    &PinnedCaTrustAnchor::RootCaCertSha256(root_fp),
                     "10:20",
                     Some(TEST_ISSUED_AT + 3_600),
                     2,
@@ -8329,7 +8517,7 @@ mod tests {
                         forged_inter_pem,
                         root_ca_pem.clone(),
                     ],
-                    &PinnedCaTrustAnchor::IssuingCaCertSha256(issuing_fp),
+                    &PinnedCaTrustAnchor::RootCaCertSha256(root_fp),
                     "10:20",
                     Some(TEST_ISSUED_AT + 3_600),
                     2,
@@ -8340,7 +8528,7 @@ mod tests {
         );
 
         // Forged self-signed root signature rejected.
-        let (forged_root_pem, _) = build_x509_v3_ca_cert_pem_signed(
+        let (forged_root_pem, forged_root_fp) = build_x509_v3_ca_cert_pem_signed(
             PkiSignatureAlgorithm::Ed25519,
             &root_pk,
             "Munio Root CA",
@@ -8368,7 +8556,7 @@ mod tests {
                         inter_ca_pem.clone(),
                         forged_root_pem,
                     ],
-                    &PinnedCaTrustAnchor::IssuingCaCertSha256(issuing_fp),
+                    &PinnedCaTrustAnchor::RootCaCertSha256(forged_root_fp),
                     "10:20",
                     Some(TEST_ISSUED_AT + 3_600),
                     2,
@@ -8379,7 +8567,7 @@ mod tests {
         );
 
         // pathLenConstraint violation: root with pathLen=0 cannot sign intermediate + issuing CA.
-        let (tight_root_pem, _) = build_x509_v3_ca_cert_pem_signed(
+        let (tight_root_pem, tight_root_fp) = build_x509_v3_ca_cert_pem_signed(
             PkiSignatureAlgorithm::Ed25519,
             &root_pk,
             "Munio Root CA",
@@ -8407,7 +8595,7 @@ mod tests {
                         inter_ca_pem.clone(),
                         tight_root_pem,
                     ],
-                    &PinnedCaTrustAnchor::IssuingCaCertSha256(issuing_fp),
+                    &PinnedCaTrustAnchor::RootCaCertSha256(tight_root_fp),
                     "10:20",
                     Some(TEST_ISSUED_AT + 3_600),
                     2,
@@ -8445,7 +8633,7 @@ mod tests {
                         tight_inter_pem,
                         root_ca_pem.clone(),
                     ],
-                    &PinnedCaTrustAnchor::IssuingCaCertSha256(issuing_fp),
+                    &PinnedCaTrustAnchor::RootCaCertSha256(root_fp),
                     "10:20",
                     Some(TEST_ISSUED_AT + 3_600),
                     2,
@@ -8484,7 +8672,7 @@ mod tests {
                         short_inter_pem,
                         root_ca_pem.clone(),
                     ],
-                    &PinnedCaTrustAnchor::IssuingCaCertSha256(issuing_fp),
+                    &PinnedCaTrustAnchor::RootCaCertSha256(root_fp),
                     "10:20",
                     Some(TEST_ISSUED_AT + 3_600),
                     2,
@@ -8523,7 +8711,7 @@ mod tests {
                         dup_key_inter_pem,
                         root_ca_pem.clone(),
                     ],
-                    &PinnedCaTrustAnchor::IssuingCaCertSha256(issuing_fp),
+                    &PinnedCaTrustAnchor::RootCaCertSha256(root_fp),
                     "10:20",
                     Some(TEST_ISSUED_AT + 3_600),
                     2,
@@ -8542,7 +8730,7 @@ mod tests {
                     &leaf_pem,
                     &issuing_from_inter_pem,
                     oversized_chain,
-                    &PinnedCaTrustAnchor::IssuingCaCertSha256(issuing_fp),
+                    &PinnedCaTrustAnchor::RootCaCertSha256(root_fp),
                     "10:20",
                     Some(TEST_ISSUED_AT + 3_600),
                     2,
@@ -8554,7 +8742,7 @@ mod tests {
 
         // Disallowed CA signature algorithm in chain rejected.
         let mldsa_root_pk = vec![0xC1u8; PkiSignatureAlgorithm::MlDsa65.public_key_len()];
-        let (mldsa_root_pem, _) = build_x509_v3_ca_cert_pem_signed(
+        let (mldsa_root_pem, mldsa_root_fp) = build_x509_v3_ca_cert_pem_signed(
             PkiSignatureAlgorithm::MlDsa65,
             &mldsa_root_pk,
             "Munio Root CA",
@@ -8571,7 +8759,7 @@ mod tests {
             ],
             false,
         )?;
-        let (issuing_from_mldsa_pem, issuing_mldsa_fp) = build_x509_v3_ca_cert_pem_signed(
+        let (issuing_from_mldsa_pem, _issuing_mldsa_fp) = build_x509_v3_ca_cert_pem_signed(
             PkiSignatureAlgorithm::Ed25519,
             &issuing_pk,
             TEST_ISSUER_CN,
@@ -8602,7 +8790,7 @@ mod tests {
                     &leaf_pem,
                     &issuing_from_mldsa_pem,
                     vec![issuing_from_mldsa_pem.clone(), mldsa_root_pem.clone()],
-                    &PinnedCaTrustAnchor::IssuingCaCertSha256(issuing_mldsa_fp),
+                    &PinnedCaTrustAnchor::RootCaCertSha256(mldsa_root_fp),
                     "10:20",
                     Some(TEST_ISSUED_AT + 3_600),
                     2,
@@ -8617,7 +8805,7 @@ mod tests {
             &leaf_pem,
             &issuing_from_mldsa_pem,
             vec![issuing_from_mldsa_pem.clone(), mldsa_root_pem],
-            &PinnedCaTrustAnchor::IssuingCaCertSha256(issuing_mldsa_fp),
+            &PinnedCaTrustAnchor::RootCaCertSha256(mldsa_root_fp),
             "10:20",
             Some(TEST_ISSUED_AT + 3_600),
             2,
@@ -9097,7 +9285,7 @@ mod tests {
             names.push(format!("Munio Chain CA {idx}"));
         }
         let mut chain_8: Vec<String> = Vec::with_capacity(8);
-        let mut issuing_fp_8 = Sha256Digest::from_bytes([0u8; 32]);
+        let mut root_fp_8 = Sha256Digest::from_bytes([0u8; 32]);
         for idx in 0..8 {
             let issuer_idx = if idx + 1 < 8 { idx + 1 } else { idx };
             let (pem, fp) = build_x509_v3_ca_cert_pem_signed(
@@ -9117,8 +9305,8 @@ mod tests {
                 ],
                 false,
             )?;
-            if idx == 0 {
-                issuing_fp_8 = fp;
+            if idx == 7 {
+                root_fp_8 = fp;
             }
             chain_8.push(pem);
         }
@@ -9127,7 +9315,7 @@ mod tests {
             &leaf_pem,
             &chain_8[0],
             chain_8.clone(),
-            &PinnedCaTrustAnchor::IssuingCaCertSha256(issuing_fp_8),
+            &PinnedCaTrustAnchor::RootCaCertSha256(root_fp_8),
             "20:01",
             Some(TEST_ISSUED_AT + 3_600),
             1,
@@ -9144,7 +9332,7 @@ mod tests {
                 &leaf_pem,
                 &chain_8[0],
                 chain_9,
-                &PinnedCaTrustAnchor::IssuingCaCertSha256(issuing_fp_8),
+                &PinnedCaTrustAnchor::RootCaCertSha256(root_fp_8),
                 "20:01",
                 Some(TEST_ISSUED_AT + 3_600),
                 1,
@@ -9157,7 +9345,7 @@ mod tests {
         // 2. Parent CA not yet valid at issuance time (now_secs < issuer.not_before_secs,
         //    with now_secs < issuer.not_after_secs) is rejected.
         let future_root_pk = [0xE1u8; 32];
-        let (future_root_pem, _) = build_x509_v3_ca_cert_pem_signed(
+        let (future_root_pem, future_root_fp) = build_x509_v3_ca_cert_pem_signed(
             PkiSignatureAlgorithm::Ed25519,
             &future_root_pk,
             "Munio Future Root",
@@ -9174,7 +9362,7 @@ mod tests {
             ],
             false,
         )?;
-        let (issuing_under_future_pem, issuing_under_future_fp) = build_x509_v3_ca_cert_pem_signed(
+        let (issuing_under_future_pem, _) = build_x509_v3_ca_cert_pem_signed(
             PkiSignatureAlgorithm::Ed25519,
             &TEST_CA_PK,
             TEST_ISSUER_CN,
@@ -9198,7 +9386,7 @@ mod tests {
                     &leaf_pem,
                     &issuing_under_future_pem,
                     vec![issuing_under_future_pem.clone(), future_root_pem.clone()],
-                    &PinnedCaTrustAnchor::IssuingCaCertSha256(issuing_under_future_fp),
+                    &PinnedCaTrustAnchor::RootCaCertSha256(future_root_fp),
                     "20:01",
                     Some(TEST_ISSUED_AT + 3_600),
                     1,
@@ -9214,7 +9402,7 @@ mod tests {
         // 3. Child CA with notBefore strictly earlier than parent CA notBefore (while both are
         //    valid at evaluation time) is rejected.
         let late_root_pk = [0xE2u8; 32];
-        let (late_root_pem, _) = build_x509_v3_ca_cert_pem_signed(
+        let (late_root_pem, late_root_fp) = build_x509_v3_ca_cert_pem_signed(
             PkiSignatureAlgorithm::Ed25519,
             &late_root_pk,
             "Munio Late Root",
@@ -9231,7 +9419,7 @@ mod tests {
             ],
             false,
         )?;
-        let (early_child_pem, early_child_fp) = build_x509_v3_ca_cert_pem_signed(
+        let (early_child_pem, _) = build_x509_v3_ca_cert_pem_signed(
             PkiSignatureAlgorithm::Ed25519,
             &TEST_CA_PK,
             TEST_ISSUER_CN,
@@ -9254,7 +9442,7 @@ mod tests {
                 &leaf_pem,
                 &early_child_pem,
                 vec![early_child_pem.clone(), late_root_pem],
-                &PinnedCaTrustAnchor::IssuingCaCertSha256(early_child_fp),
+                &PinnedCaTrustAnchor::RootCaCertSha256(late_root_fp),
                 "20:01",
                 Some(TEST_ISSUED_AT + 3_600),
                 1,
@@ -14168,7 +14356,7 @@ mod tests {
             build_raw_eku_ext(false, &[]),
             build_raw_eku_ext(false, &[OID_EKU_SERVER_AUTH, OID_EKU_SERVER_AUTH]),
         ] {
-            let (bad_inter, bad_inter_fp) = build_inter_ca_pem(Some(bad_eku_ext))?;
+            let (bad_inter, _) = build_inter_ca_pem(Some(bad_eku_ext))?;
             let chain = vec![bad_inter.clone(), unrestricted_root_pem.clone()];
             assert!(
                 policy
@@ -14177,7 +14365,7 @@ mod tests {
                         &leaf_under_inter_pem,
                         &bad_inter,
                         chain.clone(),
-                        &PinnedCaTrustAnchor::IssuingCaCertSha256(bad_inter_fp),
+                        &PinnedCaTrustAnchor::RootCaCertSha256(unrestricted_root_fp),
                         "0b",
                         Some(TEST_ISSUED_AT + 1_800),
                         1,
@@ -14196,14 +14384,14 @@ mod tests {
             build_raw_eku_ext(false, &[OID_EKU_SERVER_AUTH, OID_EKU_CLIENT_AUTH]),
             build_raw_eku_ext(false, &[OID_EKU_ANY_EXTENDED_KEY_USAGE]),
         ] {
-            let (good_inter, good_inter_fp) = build_inter_ca_pem(Some(good_eku_ext))?;
+            let (good_inter, _) = build_inter_ca_pem(Some(good_eku_ext))?;
             let chain = vec![good_inter.clone(), unrestricted_root_pem.clone()];
             policy.verify_issued_leaf_certificate(
                 &dual_csr,
                 &leaf_under_inter_pem,
                 &good_inter,
                 chain.clone(),
-                &PinnedCaTrustAnchor::IssuingCaCertSha256(good_inter_fp),
+                &PinnedCaTrustAnchor::RootCaCertSha256(unrestricted_root_fp),
                 "0b",
                 Some(TEST_ISSUED_AT + 1_800),
                 1,
@@ -14232,7 +14420,7 @@ mod tests {
                     bad_root_eku,
                 ],
             )?;
-            let (unrestricted_inter, unrestricted_inter_fp) = build_inter_ca_pem(None)?;
+            let (unrestricted_inter, _) = build_inter_ca_pem(None)?;
             let chain = vec![unrestricted_inter.clone(), bad_root_pem];
             assert!(
                 policy
@@ -14241,7 +14429,7 @@ mod tests {
                         &leaf_under_inter_pem,
                         &unrestricted_inter,
                         chain.clone(),
-                        &PinnedCaTrustAnchor::IssuingCaCertSha256(unrestricted_inter_fp),
+                        &PinnedCaTrustAnchor::RootCaCertSha256(bad_root_fp),
                         "0b",
                         Some(TEST_ISSUED_AT + 1_800),
                         1,
@@ -15672,9 +15860,9 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         assert_ne!(root_codesign_fp, root_codesign_spki_fp);
         let leaf_fp = Sha256Digest::from_hex(OPENSSL_LEAF_SPKI_SHA256_HEX)?;
         let inter_ca_der = decode_pem(OPENSSL_INTER_CA_PEM, "CERTIFICATE")?;
-        let inter_fp = try_sha256(&inter_ca_der)?;
+        let _inter_fp = try_sha256(&inter_ca_der)?;
         let inter_serveronly_der = decode_pem(OPENSSL_INTER_SERVERONLY_CA_PEM, "CERTIFICATE")?;
-        let inter_serveronly_fp = try_sha256(&inter_serveronly_der)?;
+        let _inter_serveronly_fp = try_sha256(&inter_serveronly_der)?;
         let csr_der = decode_base64_strict(OPENSSL_LEAF_CSR_DER_B64.as_bytes())?;
 
         let default_empty_policy = PkiIssuancePolicy::new(
@@ -15710,7 +15898,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 OPENSSL_LEAF_CERT_PEM,
                 OPENSSL_INTER_CA_PEM,
                 valid_chain.clone(),
-                &PinnedCaTrustAnchor::IssuingCaCertSha256(inter_fp),
+                &PinnedCaTrustAnchor::RootCaCertSha256(root_fp),
                 "11:22:33:44",
                 Some(TEST_ISSUED_AT + 1_800),
                 7,
@@ -15726,7 +15914,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             OPENSSL_LEAF_CERT_PEM,
             OPENSSL_INTER_CA_PEM,
             valid_chain.clone(),
-            &PinnedCaTrustAnchor::IssuingCaCertSha256(inter_fp),
+            &PinnedCaTrustAnchor::RootCaCertSha256(root_fp),
             "11:22:33:44",
             Some(TEST_ISSUED_AT + 1_800),
             7,
@@ -15753,7 +15941,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                     &tampered_leaf_pem,
                     OPENSSL_INTER_CA_PEM,
                     valid_chain.clone(),
-                    &PinnedCaTrustAnchor::IssuingCaCertSha256(inter_fp),
+                    &PinnedCaTrustAnchor::RootCaCertSha256(root_fp),
                     "11:22:33:44",
                     Some(TEST_ISSUED_AT + 1_800),
                     7,
@@ -15775,7 +15963,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                     OPENSSL_LEAF_UNDER_SERVERONLY_PEM,
                     OPENSSL_INTER_SERVERONLY_CA_PEM,
                     serveronly_chain.clone(),
-                    &PinnedCaTrustAnchor::IssuingCaCertSha256(inter_serveronly_fp),
+                    &PinnedCaTrustAnchor::RootCaCertSha256(root_fp),
                     "11:22:33:45",
                     Some(TEST_ISSUED_AT + 1_800),
                     7,
@@ -17706,7 +17894,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             &csr,
             &chained_leaf_pem,
             &inter_pem,
-            vec![inter_pem.clone(), root_pem],
+            vec![inter_pem.clone(), root_pem.clone()],
             &PinnedCaTrustAnchor::RootCaCertSha256(root_der_fp),
             "33:44",
             None,
@@ -17714,6 +17902,40 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             &HmacSignatureVerifier,
             timing,
         )?;
+        // IssuingCaCertSha256 accepts the single pinned issuing CA certificate without ancestors
+        // and rejects any appended ancestor certificate (even a validly signed parent root CA).
+        let ok_issuing_only = policy.verify_issued_leaf_certificate(
+            &csr,
+            &chained_leaf_pem,
+            &inter_pem,
+            vec![inter_pem.clone()],
+            &PinnedCaTrustAnchor::IssuingCaCertSha256(inter_der_fp),
+            "33:44",
+            None,
+            1,
+            &HmacSignatureVerifier,
+            timing,
+        )?;
+        assert_eq!(ok_issuing_only.ca_chain_pem().len(), 1);
+        assert_eq!(
+            policy
+                .verify_issued_leaf_certificate(
+                    &csr,
+                    &chained_leaf_pem,
+                    &inter_pem,
+                    vec![inter_pem.clone(), root_pem],
+                    &PinnedCaTrustAnchor::IssuingCaCertSha256(inter_der_fp),
+                    "33:44",
+                    None,
+                    1,
+                    &HmacSignatureVerifier,
+                    timing,
+                )
+                .err(),
+            Some(SecretsError::PkiConstraintViolation(
+                "issuing-CA-pinned trust anchor forbids unauthenticated ancestor certificates in ca_chain_pem; use RootCaCertSha256 for multi-CA chains",
+            ))
+        );
         // Intermediate-only chain fails closed when RootCaCertSha256 is required.
         assert!(matches!(
             policy.verify_issued_leaf_certificate(
@@ -26352,7 +26574,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         }
         let mut exact_chain_items = Vec::with_capacity(crate::pki::MAX_CA_CHAIN_LEN);
         let mut exact_issuing_ca_pem = String::new();
-        let mut exact_issuing_ca_fp = None;
+        let mut exact_root_ca_fp = None;
         for idx in 0..crate::pki::MAX_CA_CHAIN_LEN {
             let issuer_idx = if idx + 1 < crate::pki::MAX_CA_CHAIN_LEN {
                 idx + 1
@@ -26378,12 +26600,13 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             )?;
             if idx == 0 {
                 exact_issuing_ca_pem = link_pem.clone();
-                exact_issuing_ca_fp = Some(link_fp);
+            }
+            if idx + 1 == crate::pki::MAX_CA_CHAIN_LEN {
+                exact_root_ca_fp = Some(link_fp);
             }
             exact_chain_items.push(JsonValue::String(link_pem));
         }
-        let exact_issuing_ca_fp =
-            exact_issuing_ca_fp.ok_or("missing exact issuing CA fingerprint")?;
+        let exact_root_ca_fp = exact_root_ca_fp.ok_or("missing exact root CA fingerprint")?;
         let mut exact_data_obj = BTreeMap::new();
         exact_data_obj.insert(String::from("certificate"), JsonValue::String(cert_pem));
         exact_data_obj.insert(
@@ -26412,7 +26635,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         let mut qual_exact = standard_openbao_qualification(2)?;
         qual_exact.mounts = OpenBaoMountConfig::standard(
             2,
-            PinnedCaTrustAnchor::IssuingCaCertSha256(exact_issuing_ca_fp),
+            PinnedCaTrustAnchor::RootCaCertSha256(exact_root_ca_fp),
         )?;
         let openbao_exact_chain = OpenBaoProvider::new(transport_exact_chain, qual_exact)?;
         let exact_issued = openbao_exact_chain.issue_leaf_certificate(
@@ -27462,7 +27685,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             gov_root_binding,
             &FixedClock::new(TEST_ISSUED_AT),
         )?
-        .with_clock_jump_policy(tight_policy);
+        .with_clock_jump_policy(tight_policy)?;
         assert_eq!(ring.clock_jump_policy(), tight_policy);
 
         // Observational `is_rotation_due` with far-future clock reports true WITHOUT mutating floor

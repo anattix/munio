@@ -441,6 +441,14 @@ impl EncryptedEnvelope {
         &self,
         sink: &mut S,
     ) -> Result<(), CustodyEnvelopeError> {
+        let _ = self.validate_chunk_structure()?;
+        self.write_canonical_fields_unchecked(sink)
+    }
+
+    fn write_canonical_fields_unchecked<S: CanonicalFieldSink>(
+        &self,
+        sink: &mut S,
+    ) -> Result<(), CustodyEnvelopeError> {
         sink.write_lp(ENVELOPE_DIGEST_PREFIX)?;
         sink.write_lp(self.suite.as_str().as_bytes())?;
         sink.write_lp(self.sender_id.as_bytes())?;
@@ -531,12 +539,14 @@ impl EncryptedEnvelope {
     }
 
     /// Compute the canonical SHA-512 digest over every field of the encrypted envelope
-    /// using incremental streaming (constant working memory, zero ciphertext duplication).
+    /// using incremental streaming (constant working memory, zero ciphertext duplication),
+    /// enforcing both canonical wire framing and structural chunk invariants
+    /// ([`Self::validate_chunk_structure`]).
     ///
     /// # Errors
     ///
-    /// Returns [`CustodyEnvelopeError::Integrity`] if any field violates LP framing bounds or
-    /// exceeds the SHA-512 streaming input limit.
+    /// Returns [`CustodyEnvelopeError::Integrity`] if any field violates LP framing bounds,
+    /// count bounds, chunk-structure invariants, or exceeds the SHA-512 streaming input limit.
     pub fn canonical_digest(&self) -> Result<Sha512Digest, CustodyEnvelopeError> {
         let mut hasher = Sha512StreamHasher::new();
         self.write_canonical_fields(&mut hasher)?;
@@ -546,11 +556,13 @@ impl EncryptedEnvelope {
     }
 
     /// Encode this envelope into its exact canonical wire byte representation whose SHA-512
-    /// digest equals [`Self::canonical_digest`].
+    /// digest equals [`Self::canonical_digest`], enforcing both canonical wire framing and
+    /// structural chunk invariants ([`Self::validate_chunk_structure`]).
     ///
     /// # Errors
     ///
-    /// Returns [`CustodyEnvelopeError::Integrity`] if any field exceeds LP framing or count bounds.
+    /// Returns [`CustodyEnvelopeError::Integrity`] if any field violates LP framing bounds,
+    /// count bounds, or chunk-structure invariants.
     pub fn encode_canonical_bytes(&self) -> Result<Vec<u8>, CustodyEnvelopeError> {
         let mut out = Vec::new();
         self.write_canonical_fields(&mut out)?;
@@ -4033,58 +4045,51 @@ mod tests {
             sender_confirmation_mac: b"mac".to_vec(),
         };
 
-        // 1. Empty chunk vector must be rejected.
-        let empty_bytes = make_env(Vec::new()).encode_canonical_bytes()?;
-        assert_eq!(
-            EncryptedEnvelope::decode_canonical_bytes(&empty_bytes),
-            Err(CustodyEnvelopeError::Integrity)
-        );
+        let encode_raw_unchecked =
+            |env: &EncryptedEnvelope| -> Result<Vec<u8>, CustodyEnvelopeError> {
+                let mut out = Vec::new();
+                env.write_canonical_fields_unchecked(&mut out)?;
+                Ok(out)
+            };
 
-        // 2. Non-sequential chunk index (starts at 1 instead of 0).
-        let bad_index_bytes =
-            make_env(vec![valid_chunk(1, ChunkKind::Final, 2, b"ab")]).encode_canonical_bytes()?;
-        assert_eq!(
-            EncryptedEnvelope::decode_canonical_bytes(&bad_index_bytes),
-            Err(CustodyEnvelopeError::Integrity)
-        );
-
-        // 3. Missing Final marker on last chunk.
-        let missing_final_bytes = make_env(vec![valid_chunk(0, ChunkKind::Intermediate, 2, b"ab")])
-            .encode_canonical_bytes()?;
-        assert_eq!(
-            EncryptedEnvelope::decode_canonical_bytes(&missing_final_bytes),
-            Err(CustodyEnvelopeError::Integrity)
-        );
-
-        // 4. Premature Final marker followed by another chunk.
-        let premature_final_bytes = make_env(vec![
-            valid_chunk(0, ChunkKind::Final, 2, b"ab"),
-            valid_chunk(1, ChunkKind::Final, 2, b"cd"),
-        ])
-        .encode_canonical_bytes()?;
-        assert_eq!(
-            EncryptedEnvelope::decode_canonical_bytes(&premature_final_bytes),
-            Err(CustodyEnvelopeError::Integrity)
-        );
-
-        // 5. Declared plaintext_len mismatch against ciphertext length.
-        let len_mismatch_bytes =
-            make_env(vec![valid_chunk(0, ChunkKind::Final, 4, b"ab")]).encode_canonical_bytes()?;
-        assert_eq!(
-            EncryptedEnvelope::decode_canonical_bytes(&len_mismatch_bytes),
-            Err(CustodyEnvelopeError::Integrity)
-        );
-
-        // 6. Declared plaintext_len above MAX_CHUNK_PLAINTEXT_LEN.
         let over_max_len = u64::try_from(MAX_CHUNK_PLAINTEXT_LEN)
             .map_err(|_| CustodyEnvelopeError::Integrity)?
             + 1;
-        let over_max_bytes = make_env(vec![valid_chunk(0, ChunkKind::Final, over_max_len, b"ab")])
-            .encode_canonical_bytes()?;
-        assert_eq!(
-            EncryptedEnvelope::decode_canonical_bytes(&over_max_bytes),
-            Err(CustodyEnvelopeError::Integrity)
-        );
+        let malformed_cases = [
+            // 1. Empty chunk vector must be rejected.
+            make_env(Vec::new()),
+            // 2. Non-sequential chunk index (starts at 1 instead of 0).
+            make_env(vec![valid_chunk(1, ChunkKind::Final, 2, b"ab")]),
+            // 3. Missing Final marker on last chunk.
+            make_env(vec![valid_chunk(0, ChunkKind::Intermediate, 2, b"ab")]),
+            // 4. Premature Final marker followed by another chunk.
+            make_env(vec![
+                valid_chunk(0, ChunkKind::Final, 2, b"ab"),
+                valid_chunk(1, ChunkKind::Final, 2, b"cd"),
+            ]),
+            // 5. Declared plaintext_len mismatch against ciphertext length.
+            make_env(vec![valid_chunk(0, ChunkKind::Final, 4, b"ab")]),
+            // 6. Declared plaintext_len above MAX_CHUNK_PLAINTEXT_LEN.
+            make_env(vec![valid_chunk(0, ChunkKind::Final, over_max_len, b"ab")]),
+        ];
+
+        for malformed in &malformed_cases {
+            // Canonical encoder, streaming canonical digest, and decoder must all reject
+            // malformed chunk structures identically.
+            assert_eq!(
+                malformed.encode_canonical_bytes(),
+                Err(CustodyEnvelopeError::Integrity)
+            );
+            assert_eq!(
+                malformed.canonical_digest(),
+                Err(CustodyEnvelopeError::Integrity)
+            );
+            let raw_wire = encode_raw_unchecked(malformed)?;
+            assert_eq!(
+                EncryptedEnvelope::decode_canonical_bytes(&raw_wire),
+                Err(CustodyEnvelopeError::Integrity)
+            );
+        }
 
         // 7. Well-formed multi-chunk envelope decodes cleanly and preserves digest parity.
         let good = make_env(vec![

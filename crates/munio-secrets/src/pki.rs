@@ -115,6 +115,10 @@ pub(crate) fn verify_x509_chain(
                 "CA chain certificate issuer DN does not match parent subject DN",
             ));
         }
+        // RFC 5280 §4.2.1.2 / §6.1 policy: this explicit-chain validator always verifies ordered
+        // DN linkage and cryptographic signatures across every certificate link regardless of
+        // optional SKI/AKI extension presence; whenever both AKI and SKI are present, exact
+        // key-identifier equality is additionally enforced.
         if let (Some(child_aki), Some(issuer_ski)) = (
             child.authority_key_identifier,
             issuer.subject_key_identifier,
@@ -1054,6 +1058,11 @@ impl PkiIssuancePolicy {
 
         let require_self_signed_root = match pinned_ca_anchor {
             PinnedCaTrustAnchor::IssuingCaCertSha256(expected_digest) => {
+                if chain_ders.len() != 1 {
+                    return Err(SecretsError::PkiConstraintViolation(
+                        "issuing-CA-pinned trust anchor forbids unauthenticated ancestor certificates in ca_chain_pem; use RootCaCertSha256 for multi-CA chains",
+                    ));
+                }
                 let observed_digest = try_sha256(&issuing_ca_der).map_err(|_| {
                     SecretsError::PkiConstraintViolation(
                         "failed to hash issuing CA DER certificate",
@@ -1227,9 +1236,19 @@ impl PkiIssuancePolicy {
 /// Pinning the complete X.509 v3 DER certificate (rather than only `SubjectPublicKeyInfo`) binds
 /// the CA's public key, subject DN, validity window, `BasicConstraints` (`pathLenConstraint`),
 /// and `ExtendedKeyUsage` constraints against key-reuse substitution.
+///
+/// # Trust anchor vs. presented chain material
+///
+/// - [`Self::IssuingCaCertSha256`] pins **only** the issuing CA certificate and rejects any extra
+///   unauthenticated ancestor certificates in `ca_chain_pem` (`ca_chain_pem.len() == 1`).
+/// - [`Self::RootCaCertSha256`] pins an independently trusted self-signed root CA and validates
+///   the complete intermediate chain up to that root. Callers presenting chains in TLS handshakes
+///   must still treat only their independently configured trust anchor as a trust root, not every
+///   intermediate certificate in [`IssuedLeafCertificate::ca_chain_pem`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PinnedCaTrustAnchor {
-    /// Pin the full X.509 v3 DER certificate of the issuing CA (`SHA-256(issuing_ca_der)`).
+    /// Pin the full X.509 v3 DER certificate of the issuing CA (`SHA-256(issuing_ca_der)`),
+    /// permitting no unauthenticated ancestor certificates above it (`ca_chain_pem.len() == 1`).
     IssuingCaCertSha256(Sha256Digest),
     /// Pin the full X.509 v3 DER certificate of the self-signed root CA (`SHA-256(root_ca_der)`),
     /// requiring a complete verified chain from leaf through issuing CA to that self-signed root.
@@ -1317,7 +1336,12 @@ impl IssuedLeafCertificate {
         &self.issuing_ca_pem
     }
 
-    /// Verified CA chain PEM blocks returned by the PKI backend.
+    /// Verified CA chain PEM blocks authenticated under the caller's [`PinnedCaTrustAnchor`].
+    ///
+    /// Under [`PinnedCaTrustAnchor::IssuingCaCertSha256`], this contains exclusively the single
+    /// pinned issuing CA certificate. Under [`PinnedCaTrustAnchor::RootCaCertSha256`], this
+    /// contains the ordered chain from the issuing CA up to the pinned self-signed root CA.
+    /// Consumers must not promote intermediate chain certificates to independent trust anchors.
     #[must_use]
     pub fn ca_chain_pem(&self) -> &[String] {
         &self.ca_chain_pem

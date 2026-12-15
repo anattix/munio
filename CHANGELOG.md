@@ -55,18 +55,22 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     per-wrap `HKDF-SHA-512` KEK subkeys and nonce derivation, heap-resident `Box<SecretBytes<32>>`
     KEK ring storage, clock-enforced `auto_rotate_period_secs` activation timestamps and
     rotation-due gating, KEK rotation, revision-checked ciphertext-preserving DEK rewrap and
-    monotonic revision-advancing wrapping/re-encryption, anchored anti-rollback restore
-    (`RestoredKekAnchor`) binding active activation timestamps, version floors, destroyed-version
-    monotonicity, and KEK fingerprints, cryptographically signed tenant-authorized
-    `set_min_decryption_version` (`MinDecryptionFloorApproval`) and irreversible key destruction
-    with domain-separated governance authority registration (`SignatureDomain::CustodyAuthorityRegistration`),
+    monotonic revision-advancing wrapping/re-encryption (`reencrypt_object` for unprotected
+    payloads and policy-revalidated `reencrypt_protected_envelope` for protected envelopes),
+    anchored anti-rollback restore (`RestoredKekAnchor`) binding active activation timestamps,
+    version floors, destroyed-version monotonicity, tighten-only `ClockJumpPolicy`, and KEK
+    fingerprints, cryptographically signed tenant-authorized `set_min_decryption_version`
+    (`MinDecryptionFloorApproval`) and irreversible key destruction with domain-separated
+    governance authority registration (`SignatureDomain::CustodyAuthorityRegistration`),
     convergent-encryption/export bans, and governance-registered `munio-custody`
     `VerifiedProtectedEnvelope` defense-in-depth wrapping.
   - `munio-secrets::pki`: strict pure-Rust ASN.1 DER PKCS#10 CSR proof-of-possession verification
     with pre-signature EKU, required `digitalSignature` KeyUsage, X.509 Name control-character
     rejection, and single-URI SAN policy enforcement, strict 64-character PEM wrapping, RFC 5280
     pre-1970 `UTCTime` parsing, issued X.509 v3 SPIFFE X.509-SVID leaf and full CA-chain
-    cryptographic verification, and bounded session revalidation.
+    cryptographic verification (enforcing single-CA chain confinement under
+    `PinnedCaTrustAnchor::IssuingCaCertSha256` and full root-anchored chains under
+    `PinnedCaTrustAnchor::RootCaCertSha256`), and bounded session revalidation.
   - `munio-secrets::provider`: transport-agnostic native OpenBao 2.2.0 `OpenBaoProvider` (enforcing
     configured `PinnedTransportEndpoint` consistency against the injected `OpenBaoTransport` on
     every call alongside advisory `/v1/sys/health` misconfiguration checks while delegating live
@@ -75,6 +79,33 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     without unscrubbed JSON trees or skipped-string allocations, and native PKI `sign/<role>`
     issuance), separately qualified `VaultCompatProvider`, and strictly offline
     `OfflineLocalProvider` adapters.
+- Custody, framing, and workspace compatibility updates supporting `munio-secrets`:
+  - `munio-contracts::envelope_frame`: added length-prefixed framing reader `read_lp_at` alongside
+    `write_lp` / `MAX_LP_LEN`.
+  - `munio-crypto::registry` (workspace-internal breaking update): expanded `SignatureDomain`
+    (exhaustive enum) with `CustodyAttestation` and `CustodyAuthorityRegistration`, expanding
+    `SignatureDomain::ALL` from 6 to 8 elements; downstream exhaustive matches must handle the new
+    custody-attestation and authority-registration domains.
+  - `munio-custody::mne` (workspace-internal breaking update): added required
+    `AeadCipher::suite_id(&self) -> &str` so every AEAD adapter explicitly declares its wire suite;
+    added `EncryptedEnvelope::encode_canonical_bytes`, `decode_canonical_bytes`, and
+    `validate_chunk_structure`, and enforced bounded KEM/chunk counts plus chunk-structure
+    validation consistently across `canonical_digest`, `encode_canonical_bytes`, and
+    `decode_canonical_bytes`.
+  - `munio-custody::protection`: added governance-registered custody-authority attestation APIs
+    (`CustodyAuthorityRole`, `CustodyAttestationAuthority`, `VerifiedProtectedEnvelope`,
+    `verify_custody_attested_protected_envelope`, `encode_protected_envelope_header`,
+    `encode_protected_envelope_attestation_subject`,
+    `encode_custody_authority_registration_subject`,
+    `MAX_PROTECTED_ENVELOPE_ATTESTATION_TTL_SECS`, and
+    `MAX_CUSTODY_AUTHORITY_REGISTRATION_TTL_SECS`) binding tenant-scoped protected envelopes to a
+    pinned governance trust root and monotonic revocation epoch floor.
+  - `munio-custody::secret`: added `SecretBytes::try_from_filled`,
+    `SecretBytes::try_boxed_from_filled`, `SecretCapacityExceeded`,
+    `SecretVec::with_exact_capacity`, `SecretVec::capacity`, `SecretVec::try_extend_from_slice`,
+    and `SecretVec::try_append_with`; added opt-in test-only `scrub-observer` feature
+    (`reset_scrub_observer`, `scrub_observer_stats`) guarded by a release `compile_error!` and
+    `cargo xtask policy-check` confinement to `[dev-dependencies]`.
 - Multi-tenant domain contracts (`munio-contracts::tenancy`) and IO-free tenancy bounded context
   crate (`munio-tenancy`, `#![no_std]` with `alloc`, `#![forbid(unsafe_code)]`, depending on
   `munio-contracts` and `munio-kernel`) providing canonical lowercase hyphenated tenant UUID text
