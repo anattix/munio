@@ -1692,42 +1692,83 @@ const CONFLICT_MARKER_FIXTURE_OPTOUT_HASH: &str = "# munio-hygiene: allow-confli
 const CONFLICT_MARKER_FIXTURE_OPTOUT_SLASH: &str =
     "// munio-hygiene: allow-conflict-markers-fixture";
 
-/// Returns `true` only when `path` resides strictly beneath `xtask/tests/fixtures/` with no
-/// parent-directory traversal segments.
-fn is_conflict_marker_fixture_path(path: &Path) -> bool {
+/// Returns `true` only when `repo_rel_path` is a repository-relative path whose first three
+/// normal components are `xtask/tests/fixtures` with at least one following normal component
+/// and no root, prefix, or parent-directory traversal segments.
+fn is_conflict_marker_fixture_path(repo_rel_path: &Path) -> bool {
     let mut normals: Vec<&std::ffi::OsStr> = Vec::new();
-    for comp in path.components() {
+    for comp in repo_rel_path.components() {
         match comp {
-            std::path::Component::ParentDir => return false,
-            std::path::Component::Normal(seg) => normals.push(seg),
             std::path::Component::RootDir
             | std::path::Component::Prefix(_)
-            | std::path::Component::CurDir => {}
+            | std::path::Component::ParentDir => return false,
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => normals.push(seg),
         }
     }
-    normals
-        .windows(4)
-        .any(|win| win[0] == "xtask" && win[1] == "tests" && win[2] == "fixtures")
+    normals.len() >= 4 && normals[0] == "xtask" && normals[1] == "tests" && normals[2] == "fixtures"
+}
+
+fn canonical_repo_relative_path(
+    canonical_root: &Path,
+    full_path: &Path,
+) -> Result<std::path::PathBuf, String> {
+    let canonical_file = fs::canonicalize(full_path).map_err(|e| format!("io-error: {e}"))?;
+    canonical_file
+        .strip_prefix(canonical_root)
+        .map(Path::to_path_buf)
+        .map_err(|_| "path-outside-repository-root".to_owned())
+}
+
+fn split_text_lines(content: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut rem = content;
+    std::iter::from_fn(move || {
+        if rem.is_empty() {
+            return None;
+        }
+        let (line, rest) = match rem.find(['\n', '\r']) {
+            Some(idx) => {
+                let (line, tail) = rem.split_at(idx);
+                let rest = tail
+                    .strip_prefix("\r\n")
+                    .or_else(|| tail.strip_prefix(['\r', '\n']))
+                    .unwrap_or_default();
+                (line, rest)
+            }
+            None => (rem, ""),
+        };
+        rem = rest;
+        Some(line)
+    })
+    .enumerate()
+    .map(|(idx, line)| (idx + 1, line))
 }
 
 fn is_git_conflict_marker_line(line: &str) -> bool {
-    let trimmed = line.trim_end_matches('\r');
-    if let Some(rest) = trimmed
+    if let Some(rest) = line
         .strip_prefix(concat!("<<<", "<<<<"))
-        .or_else(|| trimmed.strip_prefix(concat!("|||", "||||")))
-        .or_else(|| trimmed.strip_prefix(concat!(">>>", ">>>>")))
+        .or_else(|| line.strip_prefix(concat!("|||", "||||")))
+        .or_else(|| line.strip_prefix(concat!(">>>", ">>>>")))
     {
         return rest.is_empty() || rest.starts_with(' ');
     }
-    trimmed == concat!("===", "====")
+    false
 }
 
-/// Reject unresolved Git merge-conflict markers (`<<<<<<<`, `|||||||`, `=======`, `>>>>>>>`)
-/// in tracked UTF-8 repository text files (including LF, CRLF, and lone-CR line endings),
-/// allowing the line-1 fixture opt-out strictly under `xtask/tests/fixtures/**`.
+fn format_conflict_marker_error(path: &Path, line_no: usize) -> String {
+    let display_path = path.to_string_lossy().replace('\\', "/");
+    format!("git-conflict-marker: {display_path}:{line_no}")
+}
+
+/// Reject unresolved Git merge-conflict opening, diff3 base, and closing markers (`<<<<<<<`,
+/// `|||||||`, `>>>>>>>` at column zero followed by end-of-line or a space) in tracked UTF-8
+/// repository text files across LF, CRLF (counted as one line break), and lone-CR line endings,
+/// permitting bare `=======` underlines used by Markdown setext H1 headings and RST sections.
+/// Allows the explicit line-1 fixture opt-out strictly under repository-root
+/// `xtask/tests/fixtures/**`.
 pub(super) fn validate_no_git_conflict_markers(path: &Path, content: &str) -> Result<(), String> {
-    let mut lines = content.split(['\n', '\r']);
-    let Some(first_line) = lines.next() else {
+    let mut lines = split_text_lines(content);
+    let Some((first_line_no, first_line)) = lines.next() else {
         return Ok(());
     };
     let first_no_bom = first_line.strip_prefix('\u{feff}').unwrap_or(first_line);
@@ -1739,8 +1780,13 @@ pub(super) fn validate_no_git_conflict_markers(path: &Path, content: &str) -> Re
             return Ok(());
         }
     }
-    if is_git_conflict_marker_line(first_no_bom) || lines.any(is_git_conflict_marker_line) {
-        return Err("git-conflict-marker".to_owned());
+    if is_git_conflict_marker_line(first_no_bom) {
+        return Err(format_conflict_marker_error(path, first_line_no));
+    }
+    for (line_no, line) in lines {
+        if is_git_conflict_marker_line(line) {
+            return Err(format_conflict_marker_error(path, line_no));
+        }
     }
     Ok(())
 }
@@ -1794,6 +1840,7 @@ pub(super) fn scan_file_bytes_with_budget(
     let mut scan_cache = TreeScanCache::default();
     scan_file_bytes_with_budget_cached(
         path,
+        path,
         policy,
         total_bytes,
         max_file_bytes,
@@ -1804,6 +1851,7 @@ pub(super) fn scan_file_bytes_with_budget(
 
 fn scan_file_bytes_with_budget_cached(
     path: &Path,
+    repo_rel_path: &Path,
     policy: &TextHygienePolicy,
     total_bytes: &mut usize,
     max_file_bytes: usize,
@@ -1815,7 +1863,7 @@ fn scan_file_bytes_with_budget_cached(
     if *total_bytes > max_aggregate_bytes {
         return Err("oversized-hygiene-input".to_owned());
     }
-    validate_file_bytes_content_cached(path, &bytes, policy, scan_cache, true)
+    validate_file_bytes_content_cached(repo_rel_path, &bytes, policy, scan_cache, true)
 }
 
 #[cfg(test)]
@@ -1837,6 +1885,7 @@ pub(super) fn scan_git_ls_files_output(
     raw_nul_paths: &[u8],
     policy: &TextHygienePolicy,
 ) -> Result<(), String> {
+    let canonical_root = fs::canonicalize(dir).map_err(|e| format!("io-error: {e}"))?;
     let mut total_bytes = 0usize;
     let mut scan_cache = TreeScanCache::default();
     for raw_rel in raw_nul_paths.split(|&b| b == 0) {
@@ -1845,7 +1894,18 @@ pub(super) fn scan_git_ls_files_output(
         }
         let rel = std::str::from_utf8(raw_rel).map_err(|_| "non-utf8-tracked-path".to_owned())?;
         validate_text_neutrality_with_policy_cached(rel, policy, &mut scan_cache)?;
-        let full = dir.join(rel);
+        let rel_path = Path::new(rel);
+        if rel_path.components().any(|comp| {
+            matches!(
+                comp,
+                std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+                    | std::path::Component::ParentDir
+            )
+        }) {
+            return Err("path-outside-repository-root".to_owned());
+        }
+        let full = dir.join(rel_path);
         let meta = match fs::symlink_metadata(&full) {
             Ok(m) => m,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -1861,8 +1921,10 @@ pub(super) fn scan_git_ls_files_output(
                 &mut scan_cache,
             )?;
         } else if meta.file_type().is_file() {
+            let repo_rel = canonical_repo_relative_path(&canonical_root, &full)?;
             scan_file_bytes_with_budget_cached(
                 &full,
+                &repo_rel,
                 policy,
                 &mut total_bytes,
                 MAX_HYGIENE_FILE_BYTES,
@@ -1910,9 +1972,17 @@ pub(super) fn scan_tree_for_internal_endpoints_with_git(
         }
         return scan_git_ls_files_output(dir, &out.stdout, policy);
     }
+    let canonical_root = fs::canonicalize(dir).map_err(|e| format!("io-error: {e}"))?;
     let mut total_bytes = 0usize;
     let mut scan_cache = TreeScanCache::default();
-    scan_dir_no_symlinks_with_budget_cached(dir, policy, true, &mut total_bytes, &mut scan_cache)
+    scan_dir_no_symlinks_with_budget_cached(
+        &canonical_root,
+        dir,
+        policy,
+        true,
+        &mut total_bytes,
+        &mut scan_cache,
+    )
 }
 
 #[cfg(test)]
@@ -1921,12 +1991,21 @@ pub(super) fn scan_dir_no_symlinks(
     policy: &TextHygienePolicy,
     is_root: bool,
 ) -> Result<(), String> {
+    let canonical_root = fs::canonicalize(dir).map_err(|e| format!("io-error: {e}"))?;
     let mut total_bytes = 0usize;
     let mut scan_cache = TreeScanCache::default();
-    scan_dir_no_symlinks_with_budget_cached(dir, policy, is_root, &mut total_bytes, &mut scan_cache)
+    scan_dir_no_symlinks_with_budget_cached(
+        &canonical_root,
+        dir,
+        policy,
+        is_root,
+        &mut total_bytes,
+        &mut scan_cache,
+    )
 }
 
 fn scan_dir_no_symlinks_with_budget_cached(
+    canonical_root: &Path,
     dir: &Path,
     policy: &TextHygienePolicy,
     is_root: bool,
@@ -1956,10 +2035,19 @@ fn scan_dir_no_symlinks_with_budget_cached(
             continue;
         }
         if file_type.is_dir() {
-            scan_dir_no_symlinks_with_budget_cached(&path, policy, false, total_bytes, scan_cache)?;
+            scan_dir_no_symlinks_with_budget_cached(
+                canonical_root,
+                &path,
+                policy,
+                false,
+                total_bytes,
+                scan_cache,
+            )?;
         } else if file_type.is_file() {
+            let repo_rel = canonical_repo_relative_path(canonical_root, &path)?;
             scan_file_bytes_with_budget_cached(
                 &path,
+                &repo_rel,
                 policy,
                 total_bytes,
                 MAX_HYGIENE_FILE_BYTES,
