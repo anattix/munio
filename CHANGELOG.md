@@ -45,19 +45,26 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 - Cross-OS GPO-class desired-state policy compiler, three-way prune, and compliance governance
   crate (`munio-policy`, `#![forbid(unsafe_code)]`) implementing typed `munio.policy/0.1` revision
   documents with MCJ-1 canonicalization, domain-separated SHA-256 digests, full
-  `ResourceSchemaPin` binding verification, executable-expression rejection, and bounded Kleene
-  three-valued target predicate evaluation; single-tenant acyclic scope hierarchy resolution
+  `ResourceSchemaPin` binding verification (including `extract_action_resource_schema_pin` across
+  apply and revert actions), executable-expression rejection, and bounded Kleene three-valued
+  target predicate evaluation; single-tenant acyclic scope hierarchy resolution
   (`Tenant -> Organization -> Site -> Department -> Unit` with `Device`/`User` leaves) tracking
   unknown-predicate assignments; deterministic compiler front-end enforcing OS mechanism ownership
-  and coexistence, explicit `AutoCorrect` authorization, unassignment and inheritance-blocked
-  setting provenance, and `CompiledPlan` emission; fail-closed three-way prune over complete
-  desired scope `D`, cryptographically verified ownership ledger `L` with explicit
-  `LedgerFreshnessConstraint` enforcement, and observed state `O` with CAS apply validation and
-  cryptographically verified `VerifiedDeletionReceipt` tombstones; and the fourteen-pack compliance
-  catalog with distribution-rights admission, ID-only third-party prose enforcement, permitted
-  claim templates, longest-wins retention/legal-hold arbitration, Evidence `0.2` projections with
-  domain-separated outer signing digests and strict RFC 3339 validation, and deterministic NIST
-  OSCAL `1.2.0` `assessment-results` export.
+  and coexistence, per-revision `PolicyLifecycleMode` restriction clamping, cryptographically
+  verified and expiry-checked `VerifiedAutoCorrectAuthorization`, default fail-closed unknown
+  predicate gating (`UnknownPredicatePolicy::FailClosedRestrictive`), authenticated ledger-backed
+  unassignment (`VerifiedOwnershipLedger`) and inheritance-blocked setting provenance, and
+  `CompiledPlan` emission; fail-closed three-way prune over complete desired scope `D`,
+  cryptographically verified ownership ledger `L` (`VerifiedOwnershipLedger`) with explicit
+  `LedgerFreshnessConstraint` enforcement, and observed state `O` with unmanaged preexisting
+  conflict classification (`PruneAction::UnmanagedPreexistingConflict`), CAS apply validation, and
+  atomic batch `record_verified_deletions` over cryptographically verified
+  `VerifiedDeletionReceipt` tombstones; and the fourteen-pack compliance catalog with
+  distribution-rights admission, ID-only third-party prose enforcement, strict ASCII/Latin-1
+  allowlisted claim-qualifier sanitization, longest-wins retention/legal-hold arbitration, Evidence
+  `0.2` projections with domain-separated outer signing digests and strict RFC 3339 validation, and
+  deterministic NIST OSCAL `1.2.0` `assessment-results` export using deterministic v5-shaped
+  SHA-256-derived UUIDs (distinct from RFC 9562/4122 SHA-1 UUIDv5).
 - Multi-tenant domain contracts (`munio-contracts::tenancy`) and IO-free tenancy bounded context
   crate (`munio-tenancy`, `#![no_std]` with `alloc`, `#![forbid(unsafe_code)]`, depending on
   `munio-contracts` and `munio-kernel`) providing canonical lowercase hyphenated tenant UUID text

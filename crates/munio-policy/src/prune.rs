@@ -216,8 +216,8 @@ impl OwnershipLedgerSnapshot {
     }
 }
 
-/// Authenticated freshness anchor required by [`plan_three_way_prune`] to reject replayed
-/// historical ownership ledger snapshots.
+/// Authenticated freshness anchor required by [`VerifiedOwnershipLedger::verify`] and
+/// [`plan_three_way_prune`] to reject replayed historical ownership ledger snapshots.
 ///
 /// Callers must source `min_epoch` (and optionally `expected_digest`) from an authenticated
 /// control-plane or monotonic local floor store rather than from the candidate ledger snapshot
@@ -228,6 +228,131 @@ pub struct LedgerFreshnessConstraint {
     pub min_epoch: u64,
     /// Optional exact canonical payload digest pinned by an authenticated freshness source.
     pub expected_digest: Option<Sha256Digest>,
+}
+
+/// Cryptographically verified, freshness-checked ownership ledger proof.
+///
+/// Can only be constructed via [`VerifiedOwnershipLedger::verify`], authenticating an
+/// [`OwnershipLedgerSnapshot`] against [`OwnershipLedgerVerifier`] and enforcing
+/// [`LedgerFreshnessConstraint`]. Provides verified active-ownership queries for both three-way
+/// prune planning and policy unassignment compilation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedOwnershipLedger {
+    tenant_id: TenantId,
+    scope_family: String,
+    epoch: u64,
+    signer: String,
+    ledger_digest: Sha256Digest,
+    active_owners: BTreeMap<String, String>,
+}
+
+impl VerifiedOwnershipLedger {
+    /// Authenticate `snapshot` against `verifier` and enforce `freshness`, returning a sealed
+    /// [`VerifiedOwnershipLedger`] proof.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::PrunePreconditionUncertain`] if the signature is missing, `freshness`
+    /// rejects the epoch or canonical payload digest, or `verifier` rejects the snapshot;
+    /// [`PolicyError::InvalidIdentifier`] if any object identifier is non-canonical or contains
+    /// path traversal segments; or [`PolicyError::CrossTenantViolation`] /
+    /// [`PolicyError::BoundExceeded`] from canonical digest validation.
+    pub fn verify(
+        snapshot: &OwnershipLedgerSnapshot,
+        freshness: &LedgerFreshnessConstraint,
+        verifier: &dyn OwnershipLedgerVerifier,
+    ) -> Result<Self, PolicyError> {
+        if snapshot.signature_bytes.is_empty() {
+            return Err(PolicyError::PrunePreconditionUncertain(
+                "ownership ledger is missing signature bytes".to_owned(),
+            ));
+        }
+        if freshness.min_epoch == 0 {
+            return Err(PolicyError::PrunePreconditionUncertain(
+                "ledger freshness min_epoch must be >= 1".to_owned(),
+            ));
+        }
+        if snapshot.epoch < freshness.min_epoch {
+            return Err(PolicyError::PrunePreconditionUncertain(format!(
+                "ownership ledger epoch {} is older than required minimum epoch {}",
+                snapshot.epoch, freshness.min_epoch
+            )));
+        }
+
+        let ledger_digest = snapshot.canonical_payload_digest()?;
+        if let Some(expected_digest) = freshness.expected_digest
+            && expected_digest != ledger_digest
+        {
+            return Err(PolicyError::PrunePreconditionUncertain(
+                "ownership ledger digest does not match expected freshness anchor".to_owned(),
+            ));
+        }
+        for k in snapshot.records.keys() {
+            validate_object_id(k)?;
+        }
+        verifier.verify_ledger(snapshot, &ledger_digest)?;
+
+        let mut active_owners = BTreeMap::new();
+        for (k, rec) in &snapshot.records {
+            if !rec.deleted_tombstone {
+                active_owners.insert(k.clone(), rec.owner.clone());
+            }
+        }
+
+        Ok(Self {
+            tenant_id: snapshot.tenant_id.clone(),
+            scope_family: snapshot.scope_family.clone(),
+            epoch: snapshot.epoch,
+            signer: snapshot.signer.clone(),
+            ledger_digest,
+            active_owners,
+        })
+    }
+
+    /// Owning tenant identifier.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Scope family covered by this verified ledger snapshot.
+    #[must_use]
+    pub fn scope_family(&self) -> &str {
+        &self.scope_family
+    }
+
+    /// Verified monotonic ledger epoch.
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Verified ledger signer identifier.
+    #[must_use]
+    pub fn signer(&self) -> &str {
+        &self.signer
+    }
+
+    /// Domain-separated canonical payload digest of the verified ledger snapshot.
+    #[must_use]
+    pub const fn ledger_digest(&self) -> Sha256Digest {
+        self.ledger_digest
+    }
+
+    /// Return the active (non-tombstoned) owner for `object_id`, if any.
+    #[must_use]
+    pub fn active_owner(&self, object_id: &str) -> Option<&str> {
+        self.active_owners.get(object_id).map(String::as_str)
+    }
+
+    /// Return `true` if `object_id` has an active (non-tombstoned) ownership record matching
+    /// `owner` in this verified ledger snapshot.
+    #[must_use]
+    pub fn has_active_ownership(&self, object_id: &str, owner: &str) -> bool {
+        self.active_owners
+            .get(object_id)
+            .is_some_and(|recorded| recorded == owner)
+    }
 }
 
 /// Single observed object on the target endpoint (`O`).
@@ -294,7 +419,8 @@ pub enum PruneAction {
         /// Actual digest observed on the endpoint.
         observed_digest: Sha256Digest,
     },
-    /// Object is owned by a different owner or reports a competing owner; blocked from deletion.
+    /// Object is actively owned by a different owner in the ledger or reports a competing host
+    /// owner against an active ledger record; blocked from deletion and overwrite.
     OwnershipConflict {
         /// Canonical object identifier.
         object_id: String,
@@ -302,6 +428,18 @@ pub enum PruneAction {
         ledger_owner: String,
         /// Competing owner identifier.
         competing_owner: String,
+    },
+    /// Object is desired in `D` and already exists in `O`, but has no active ownership record in
+    /// `L`; blocked from silent overwrite so any adoption remains explicit and authenticated.
+    UnmanagedPreexistingConflict {
+        /// Canonical object identifier.
+        object_id: String,
+        /// Desired content digest declared in `D`.
+        desired_digest: Sha256Digest,
+        /// Observed content digest currently present on the endpoint in `O`.
+        observed_digest: Sha256Digest,
+        /// Optional competing owner reported by endpoint observation (never a synthetic fallback).
+        observed_competing_owner: Option<String>,
     },
     /// Safe deletion candidate: absent from complete `D`, actively owned by `D.owner` in verified
     /// `L`, observed in complete `O` with exact digest match and no competing owner.
@@ -399,22 +537,6 @@ pub fn plan_three_way_prune(
             "observed scope snapshot is incomplete; pruning blocked fail-closed".to_owned(),
         ));
     }
-    if ledger.signature_bytes.is_empty() {
-        return Err(PolicyError::PrunePreconditionUncertain(
-            "ownership ledger is missing signature bytes".to_owned(),
-        ));
-    }
-    if freshness.min_epoch == 0 {
-        return Err(PolicyError::PrunePreconditionUncertain(
-            "ledger freshness min_epoch must be >= 1".to_owned(),
-        ));
-    }
-    if ledger.epoch < freshness.min_epoch {
-        return Err(PolicyError::PrunePreconditionUncertain(format!(
-            "ownership ledger epoch {} is older than required minimum epoch {}",
-            ledger.epoch, freshness.min_epoch
-        )));
-    }
     if desired.desired_objects.len() > MAX_PRUNE_OBJECTS {
         return Err(PolicyError::BoundExceeded {
             collection: "desired_objects",
@@ -430,29 +552,15 @@ pub fn plan_three_way_prune(
         });
     }
 
-    let ledger_digest = ledger.canonical_payload_digest()?;
-    if let Some(expected_digest) = freshness.expected_digest
-        && expected_digest != ledger_digest
-    {
-        return Err(PolicyError::PrunePreconditionUncertain(
-            "ownership ledger digest does not match expected freshness anchor".to_owned(),
-        ));
-    }
-    verifier.verify_ledger(ledger, &ledger_digest)?;
+    let verified_ledger = VerifiedOwnershipLedger::verify(ledger, freshness, verifier)?;
+    let ledger_digest = verified_ledger.ledger_digest();
 
     let mut all_ids = BTreeSet::new();
     for id in desired.desired_objects.keys() {
         validate_object_id(id)?;
         all_ids.insert(id.clone());
     }
-    for (k, rec) in &ledger.records {
-        validate_object_id(k)?;
-        if k != &rec.object_id {
-            return Err(PolicyError::InvalidIdentifier {
-                field: "ledger.object_id",
-                value: rec.object_id.clone(),
-            });
-        }
+    for k in ledger.records.keys() {
         all_ids.insert(k.clone());
     }
     for (k, obs) in &observed.objects {
@@ -532,18 +640,14 @@ pub fn plan_three_way_prune(
             }
             (Some(desired_digest), None, Some(o_rec)) => {
                 // Object already exists on host without an active Munio ownership ledger record:
-                // check for competing owner; otherwise report conflict rather than clobbering
-                // unowned host state silently.
-                let comp = o_rec
-                    .competing_owner
-                    .clone()
-                    .unwrap_or_else(|| "unowned-host-object".to_owned());
-                actions.push(PruneAction::OwnershipConflict {
+                // emit a dedicated unmanaged-preexisting conflict without fabricating a synthetic
+                // ledger owner so any adoption remains explicit and authenticated.
+                actions.push(PruneAction::UnmanagedPreexistingConflict {
                     object_id,
-                    ledger_owner: comp,
-                    competing_owner: desired.owner.clone(),
+                    desired_digest: *desired_digest,
+                    observed_digest: o_rec.observed_digest,
+                    observed_competing_owner: o_rec.competing_owner.clone(),
                 });
-                let _ = desired_digest;
             }
             (Some(desired_digest), None, None) => {
                 actions.push(PruneAction::CreateOwned {
@@ -969,92 +1073,155 @@ impl VerifiedDeletionReceipt {
     }
 }
 
-/// Mark an ownership ledger entry as tombstoned ONLY after verifying a plan- and
-/// ledger-generation-bound [`VerifiedDeletionReceipt`] against the planned `candidate` action.
+/// Atomically mark one or more ownership ledger entries as tombstoned against one authenticated,
+/// immutable ledger generation ONLY after validating every `(candidate, receipt)` pair in
+/// `deletions`.
+///
+/// If any entry fails validation (duplicate `object_id`, mismatched candidate/receipt/ledger
+/// generation, wrong owner, already tombstoned, digest drift, empty batch, or unauthenticated
+/// ledger), `ledger` is left completely unmodified. When all entries pass, every target record is
+/// tombstoned, `ledger.epoch` advances once, and `ledger.signature_bytes` is cleared so the new
+/// generation must be re-signed before reuse (preventing receipt replay).
 ///
 /// # Errors
 ///
-/// Returns [`PolicyError::CrossTenantViolation`] on tenant mismatch, or
-/// [`PolicyError::PruneApplyConflict`] if `candidate` is not a matching
-/// [`PruneAction::CandidateDelete`], the ledger scope family / epoch / canonical digest no longer
-/// match the receipt, the object does not exist in the ledger, its expected digest drifted, it is
-/// already tombstoned, or it belongs to another owner.
+/// Returns [`PolicyError::PrunePreconditionUncertain`] if `ledger` lacks a signature or fails
+/// `verifier.verify_ledger`; [`PolicyError::BoundExceeded`] if `deletions.len()` exceeds
+/// [`MAX_PRUNE_OBJECTS`]; [`PolicyError::CrossTenantViolation`] on tenant mismatch; or
+/// [`PolicyError::PruneApplyConflict`] if `deletions` is empty, contains duplicate objects,
+/// includes a non-[`PruneAction::CandidateDelete`] action, or any receipt disagrees with the
+/// candidate, ledger generation, owner, tombstone status, or expected digest.
+pub fn record_verified_deletions(
+    ledger: &mut OwnershipLedgerSnapshot,
+    deletions: &[(&PruneAction, &VerifiedDeletionReceipt)],
+    verifier: &dyn OwnershipLedgerVerifier,
+) -> Result<(), PolicyError> {
+    if deletions.is_empty() {
+        return Err(PolicyError::PruneApplyConflict(
+            "tombstone recording requires at least one verified deletion receipt".to_owned(),
+        ));
+    }
+    if deletions.len() > MAX_PRUNE_OBJECTS {
+        return Err(PolicyError::BoundExceeded {
+            collection: "deletion_batch",
+            max: MAX_PRUNE_OBJECTS,
+            found: deletions.len(),
+        });
+    }
+    if ledger.signature_bytes.is_empty() {
+        return Err(PolicyError::PrunePreconditionUncertain(
+            "ownership ledger is missing signature bytes".to_owned(),
+        ));
+    }
+    let current_ledger_digest = ledger.canonical_payload_digest()?;
+    verifier.verify_ledger(ledger, &current_ledger_digest)?;
+
+    let next_epoch = ledger.epoch.checked_add(1).ok_or_else(|| {
+        PolicyError::PruneApplyConflict("ownership ledger epoch arithmetic overflow".to_owned())
+    })?;
+
+    let mut seen_objects: BTreeSet<&str> = BTreeSet::new();
+    let mut validated_object_ids: Vec<&str> = Vec::with_capacity(deletions.len());
+    for (candidate, receipt) in deletions {
+        let PruneAction::CandidateDelete {
+            object_id,
+            expected_observed_digest,
+            expected_observed_revision,
+        } = candidate
+        else {
+            return Err(PolicyError::PruneApplyConflict(
+                "tombstone recording requires a CandidateDelete action".to_owned(),
+            ));
+        };
+        if receipt.tenant_id != ledger.tenant_id {
+            return Err(PolicyError::CrossTenantViolation);
+        }
+        if receipt.scope_family != ledger.scope_family {
+            return Err(PolicyError::PruneApplyConflict(format!(
+                "deletion receipt scope_family `{}` does not match ledger `{}`",
+                receipt.scope_family, ledger.scope_family
+            )));
+        }
+        if receipt.object_id != *object_id
+            || receipt.deleted_digest != *expected_observed_digest
+            || receipt.deleted_revision != *expected_observed_revision
+        {
+            return Err(PolicyError::PruneApplyConflict(format!(
+                "deletion receipt does not match planned CandidateDelete for `{object_id}`"
+            )));
+        }
+        if receipt.ledger_epoch != ledger.epoch {
+            return Err(PolicyError::PruneApplyConflict(format!(
+                "deletion receipt ledger epoch {} does not match current ledger epoch {}",
+                receipt.ledger_epoch, ledger.epoch
+            )));
+        }
+        if receipt.ledger_digest != current_ledger_digest {
+            return Err(PolicyError::PruneApplyConflict(
+                "deletion receipt ledger digest does not match current ledger snapshot".to_owned(),
+            ));
+        }
+        if !seen_objects.insert(object_id.as_str()) {
+            return Err(PolicyError::PruneApplyConflict(format!(
+                "duplicate deletion receipt for object `{object_id}` in batch"
+            )));
+        }
+        let Some(rec) = ledger.records.get(&receipt.object_id) else {
+            return Err(PolicyError::PruneApplyConflict(format!(
+                "object `{}` is not tracked in ownership ledger",
+                receipt.object_id
+            )));
+        };
+        if rec.owner != receipt.owner {
+            return Err(PolicyError::PruneApplyConflict(format!(
+                "owner `{}` cannot tombstone object `{}` owned by `{}`",
+                receipt.owner, receipt.object_id, rec.owner
+            )));
+        }
+        if rec.deleted_tombstone {
+            return Err(PolicyError::PruneApplyConflict(format!(
+                "object `{}` is already tombstoned",
+                receipt.object_id
+            )));
+        }
+        if rec.expected_digest != receipt.deleted_digest {
+            return Err(PolicyError::PruneApplyConflict(format!(
+                "ledger expected_digest for `{}` does not match verified deleted_digest",
+                receipt.object_id
+            )));
+        }
+        validated_object_ids.push(receipt.object_id.as_str());
+    }
+
+    // All entries validated against the authenticated ledger generation; apply atomically.
+    for object_id in validated_object_ids {
+        if let Some(rec) = ledger.records.get_mut(object_id) {
+            rec.deleted_tombstone = true;
+        }
+    }
+    // Advance epoch once and clear the stale signature so the mutated ledger must be re-signed.
+    ledger.epoch = next_epoch;
+    ledger.signature_bytes.clear();
+    Ok(())
+}
+
+/// Mark a single ownership ledger entry as tombstoned ONLY after authenticating `ledger` and
+/// verifying a plan- and ledger-generation-bound [`VerifiedDeletionReceipt`] against `candidate`.
+///
+/// Convenience wrapper around [`record_verified_deletions`] for single-object prune plans. For
+/// plans with multiple [`PruneAction::CandidateDelete`] entries, call [`record_verified_deletions`]
+/// so all completed deletions commit atomically against the single ledger generation.
+///
+/// # Errors
+///
+/// Propagates all errors from [`record_verified_deletions`].
 pub fn record_verified_deletion(
     ledger: &mut OwnershipLedgerSnapshot,
     candidate: &PruneAction,
     receipt: &VerifiedDeletionReceipt,
+    verifier: &dyn OwnershipLedgerVerifier,
 ) -> Result<(), PolicyError> {
-    let PruneAction::CandidateDelete {
-        object_id,
-        expected_observed_digest,
-        expected_observed_revision,
-    } = candidate
-    else {
-        return Err(PolicyError::PruneApplyConflict(
-            "tombstone recording requires a CandidateDelete action".to_owned(),
-        ));
-    };
-    if receipt.tenant_id != ledger.tenant_id {
-        return Err(PolicyError::CrossTenantViolation);
-    }
-    if receipt.scope_family != ledger.scope_family {
-        return Err(PolicyError::PruneApplyConflict(format!(
-            "deletion receipt scope_family `{}` does not match ledger `{}`",
-            receipt.scope_family, ledger.scope_family
-        )));
-    }
-    if receipt.object_id != *object_id
-        || receipt.deleted_digest != *expected_observed_digest
-        || receipt.deleted_revision != *expected_observed_revision
-    {
-        return Err(PolicyError::PruneApplyConflict(format!(
-            "deletion receipt does not match planned CandidateDelete for `{object_id}`"
-        )));
-    }
-    if receipt.ledger_epoch != ledger.epoch {
-        return Err(PolicyError::PruneApplyConflict(format!(
-            "deletion receipt ledger epoch {} does not match current ledger epoch {}",
-            receipt.ledger_epoch, ledger.epoch
-        )));
-    }
-    let current_ledger_digest = ledger.canonical_payload_digest()?;
-    if receipt.ledger_digest != current_ledger_digest {
-        return Err(PolicyError::PruneApplyConflict(
-            "deletion receipt ledger digest does not match current ledger snapshot".to_owned(),
-        ));
-    }
-    let next_epoch = ledger.epoch.checked_add(1).ok_or_else(|| {
-        PolicyError::PruneApplyConflict("ownership ledger epoch arithmetic overflow".to_owned())
-    })?;
-    let Some(rec) = ledger.records.get_mut(&receipt.object_id) else {
-        return Err(PolicyError::PruneApplyConflict(format!(
-            "object `{}` is not tracked in ownership ledger",
-            receipt.object_id
-        )));
-    };
-    if rec.owner != receipt.owner {
-        return Err(PolicyError::PruneApplyConflict(format!(
-            "owner `{}` cannot tombstone object `{}` owned by `{}`",
-            receipt.owner, receipt.object_id, rec.owner
-        )));
-    }
-    if rec.deleted_tombstone {
-        return Err(PolicyError::PruneApplyConflict(format!(
-            "object `{}` is already tombstoned",
-            receipt.object_id
-        )));
-    }
-    if rec.expected_digest != receipt.deleted_digest {
-        return Err(PolicyError::PruneApplyConflict(format!(
-            "ledger expected_digest for `{}` does not match verified deleted_digest",
-            receipt.object_id
-        )));
-    }
-    rec.deleted_tombstone = true;
-    // Advance epoch and clear the stale signature so the mutated ledger must be re-signed.
-    ledger.epoch = next_epoch;
-    ledger.signature_bytes.clear();
-    Ok(())
+    record_verified_deletions(ledger, &[(candidate, receipt)], verifier)
 }
 
 fn validate_object_id(object_id: &str) -> Result<(), PolicyError> {
@@ -1454,14 +1621,19 @@ mod tests {
         );
 
         assert_eq!(
-            record_verified_deletion(&mut ledger, &delete_action, &good_receipt),
+            record_verified_deletion(&mut ledger, &delete_action, &good_receipt, &verifier),
             Ok(())
         );
         assert_eq!(ledger.epoch, 4);
         assert!(ledger.signature_bytes.is_empty());
-        // Replaying the same receipt fails closed because ledger epoch and digest advanced.
+        // Replaying the same receipt fails closed on the unsigned mutated ledger AND after re-signing.
         assert!(matches!(
-            record_verified_deletion(&mut ledger, &delete_action, &good_receipt),
+            record_verified_deletion(&mut ledger, &delete_action, &good_receipt, &verifier),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
+        ledger.signature_bytes = vec![0x5A, 0xA5];
+        assert!(matches!(
+            record_verified_deletion(&mut ledger, &delete_action, &good_receipt, &verifier),
             Err(PolicyError::PruneApplyConflict(_))
         ));
     }
@@ -1645,7 +1817,12 @@ mod tests {
             }
         };
         assert!(matches!(
-            record_verified_deletion(&mut overflow_ledger, &overflow_action, &overflow_receipt),
+            record_verified_deletion(
+                &mut overflow_ledger,
+                &overflow_action,
+                &overflow_receipt,
+                &ok_verifier
+            ),
             Err(PolicyError::PruneApplyConflict(_))
         ));
 
@@ -2119,11 +2296,15 @@ mod tests {
             object_id: "dl-none-update".to_owned(),
             desired_digest: digest_of(b"e"),
         }));
-        assert!(plan.actions.contains(&PruneAction::OwnershipConflict {
-            object_id: "d-none-o-unowned".to_owned(),
-            ledger_owner: "unowned-host-object".to_owned(),
-            competing_owner: "root-sec".to_owned(),
-        }));
+        assert!(
+            plan.actions
+                .contains(&PruneAction::UnmanagedPreexistingConflict {
+                    object_id: "d-none-o-unowned".to_owned(),
+                    desired_digest: digest_of(b"f"),
+                    observed_digest: digest_of(b"f"),
+                    observed_competing_owner: None,
+                })
+        );
         assert!(plan.actions.contains(&PruneAction::OwnershipConflict {
             object_id: "none-l-o-competing".to_owned(),
             ledger_owner: "root-sec".to_owned(),
@@ -2298,7 +2479,7 @@ mod tests {
         )?;
         // Non-CandidateDelete rejected by record_verified_deletion.
         assert!(matches!(
-            record_verified_deletion(&mut del_ledger, &retain, &valid_rcpt),
+            record_verified_deletion(&mut del_ledger, &retain, &valid_rcpt, &ok_verifier),
             Err(PolicyError::PruneApplyConflict(_))
         ));
         // Mismatched candidate object_id / digest / revision rejected.
@@ -2320,7 +2501,7 @@ mod tests {
             },
         ] {
             assert!(matches!(
-                record_verified_deletion(&mut del_ledger, &bad_cand, &valid_rcpt),
+                record_verified_deletion(&mut del_ledger, &bad_cand, &valid_rcpt, &ok_verifier),
                 Err(PolicyError::PruneApplyConflict(_))
             ));
         }
@@ -2328,21 +2509,49 @@ mod tests {
         let mut other_tenant_ledger = del_ledger.clone();
         other_tenant_ledger.tenant_id = tid_b.clone();
         assert_eq!(
-            record_verified_deletion(&mut other_tenant_ledger, &safe_cand, &valid_rcpt),
+            record_verified_deletion(
+                &mut other_tenant_ledger,
+                &safe_cand,
+                &valid_rcpt,
+                &ok_verifier
+            ),
+            Err(PolicyError::CrossTenantViolation)
+        );
+        // Cross-tenant ledger with consistent tenant_b records also fails closed on receipt tenant.
+        let mut consistent_other_tenant_ledger = OwnershipLedgerSnapshot {
+            tenant_id: tid_b.clone(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            epoch: del_ledger.epoch,
+            signer: "signer-ledger-b".to_owned(),
+            records: BTreeMap::new(),
+            signature_bytes: vec![0xBB],
+        };
+        assert_eq!(
+            record_verified_deletion(
+                &mut consistent_other_tenant_ledger,
+                &safe_cand,
+                &valid_rcpt,
+                &ok_verifier
+            ),
             Err(PolicyError::CrossTenantViolation)
         );
         // Cross-family ledger rejected.
         let mut other_fam_ledger = del_ledger.clone();
         other_fam_ledger.scope_family = "other.family".to_owned();
         assert!(matches!(
-            record_verified_deletion(&mut other_fam_ledger, &safe_cand, &valid_rcpt),
+            record_verified_deletion(&mut other_fam_ledger, &safe_cand, &valid_rcpt, &ok_verifier),
             Err(PolicyError::PruneApplyConflict(_))
         ));
         // Mutated ledger with same epoch but different digest rejected.
         let mut mutated_same_epoch = del_ledger.clone();
         mutated_same_epoch.signer = "signer-ledger-02".to_owned();
         assert!(matches!(
-            record_verified_deletion(&mut mutated_same_epoch, &safe_cand, &valid_rcpt),
+            record_verified_deletion(
+                &mut mutated_same_epoch,
+                &safe_cand,
+                &valid_rcpt,
+                &ok_verifier
+            ),
             Err(PolicyError::PruneApplyConflict(_))
         ));
 
@@ -2379,7 +2588,7 @@ mod tests {
             11,
         )?;
         assert!(matches!(
-            record_verified_deletion(&mut del_ledger, &missing_cand, &missing_rcpt),
+            record_verified_deletion(&mut del_ledger, &missing_cand, &missing_rcpt, &ok_verifier),
             Err(PolicyError::PruneApplyConflict(_))
         ));
 
@@ -2396,7 +2605,12 @@ mod tests {
             13,
         )?;
         assert!(matches!(
-            record_verified_deletion(&mut del_ledger, &wrong_owner_cand, &wrong_owner_rcpt),
+            record_verified_deletion(
+                &mut del_ledger,
+                &wrong_owner_cand,
+                &wrong_owner_rcpt,
+                &ok_verifier
+            ),
             Err(PolicyError::PruneApplyConflict(_))
         ));
 
@@ -2412,7 +2626,7 @@ mod tests {
             11,
         )?;
         assert!(matches!(
-            record_verified_deletion(&mut tombstoned_ledger, &safe_cand, &tomb_rcpt),
+            record_verified_deletion(&mut tombstoned_ledger, &safe_cand, &tomb_rcpt, &ok_verifier),
             Err(PolicyError::PruneApplyConflict(_))
         ));
 
@@ -2429,7 +2643,12 @@ mod tests {
             11,
         )?;
         assert!(matches!(
-            record_verified_deletion(&mut del_ledger, &wrong_digest_cand, &wrong_digest_rcpt),
+            record_verified_deletion(
+                &mut del_ledger,
+                &wrong_digest_cand,
+                &wrong_digest_rcpt,
+                &ok_verifier
+            ),
             Err(PolicyError::PruneApplyConflict(_))
         ));
         Ok(())
@@ -2538,6 +2757,328 @@ mod tests {
             &verifier,
         )?;
         assert_eq!(plan.actions.len(), MAX_PRUNE_OBJECTS);
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_batch_deletions_handle_both_orders_atomicity_replay_and_same_id_recreation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let ok_ledger_verifier = DigestMatchVerifier { accept: true };
+        let reject_ledger_verifier = DigestMatchVerifier { accept: false };
+        let ok_del_verifier = TestDeletionVerifier { accept: true };
+
+        let mut records = BTreeMap::new();
+        for (oid, content) in [("obj-a", b"content-a".as_slice()), ("obj-b", b"content-b")] {
+            records.insert(
+                oid.to_owned(),
+                OwnershipLedgerRecord {
+                    object_id: oid.to_owned(),
+                    tenant_id: tid.clone(),
+                    owner: "root-sec".to_owned(),
+                    policy_id: "pol-base".to_owned(),
+                    policy_revision: 1,
+                    expected_digest: digest_of(content),
+                    deleted_tombstone: false,
+                },
+            );
+        }
+        let initial_ledger = OwnershipLedgerSnapshot {
+            tenant_id: tid.clone(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            epoch: 5,
+            signer: "signer-ledger-01".to_owned(),
+            records,
+            signature_bytes: vec![0xA5, 0x5A],
+        };
+        let desired = CompleteScopeDeclaration {
+            tenant_id: tid.clone(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            owner: "root-sec".to_owned(),
+            complete: true,
+            desired_objects: BTreeMap::new(),
+        };
+        let mut obs_objects = BTreeMap::new();
+        obs_objects.insert(
+            "obj-a".to_owned(),
+            ObservedObject {
+                object_id: "obj-a".to_owned(),
+                observed_digest: digest_of(b"content-a"),
+                observed_revision: 21,
+                competing_owner: None,
+            },
+        );
+        obs_objects.insert(
+            "obj-b".to_owned(),
+            ObservedObject {
+                object_id: "obj-b".to_owned(),
+                observed_digest: digest_of(b"content-b"),
+                observed_revision: 22,
+                competing_owner: None,
+            },
+        );
+        let observed = ObservedScopeSnapshot {
+            tenant_id: tid.clone(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            complete: true,
+            objects: obs_objects.clone(),
+        };
+
+        let plan = plan_three_way_prune(
+            &desired,
+            &initial_ledger,
+            &observed,
+            &freshness_for(&initial_ledger),
+            &ok_ledger_verifier,
+        )?;
+        assert_eq!(plan.candidate_delete_count(), 2);
+
+        let cand_a = PruneAction::CandidateDelete {
+            object_id: "obj-a".to_owned(),
+            expected_observed_digest: digest_of(b"content-a"),
+            expected_observed_revision: 21,
+        };
+        let cand_b = PruneAction::CandidateDelete {
+            object_id: "obj-b".to_owned(),
+            expected_observed_digest: digest_of(b"content-b"),
+            expected_observed_revision: 22,
+        };
+        let rcpt_a = VerifiedDeletionReceipt::verify_from_plan(
+            &plan,
+            &cand_a,
+            &confirmation_from(&plan, "obj-a", digest_of(b"content-a"), 21),
+            &ok_del_verifier,
+        )?;
+        let rcpt_b = VerifiedDeletionReceipt::verify_from_plan(
+            &plan,
+            &cand_b,
+            &confirmation_from(&plan, "obj-b", digest_of(b"content-b"), 22),
+            &ok_del_verifier,
+        )?;
+
+        // Empty batch, unauthenticated ledger, and oversized batch fail closed without mutation.
+        let mut guard_ledger = initial_ledger.clone();
+        assert!(matches!(
+            record_verified_deletions(&mut guard_ledger, &[], &ok_ledger_verifier),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+        assert_eq!(guard_ledger, initial_ledger);
+
+        assert!(matches!(
+            record_verified_deletions(
+                &mut guard_ledger,
+                &[(&cand_a, &rcpt_a), (&cand_b, &rcpt_b)],
+                &reject_ledger_verifier
+            ),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
+        assert_eq!(guard_ledger, initial_ledger);
+
+        let at_cap: Vec<(&PruneAction, &VerifiedDeletionReceipt)> =
+            vec![(&cand_a, &rcpt_a); MAX_PRUNE_OBJECTS];
+        assert!(matches!(
+            record_verified_deletions(&mut guard_ledger, &at_cap, &ok_ledger_verifier),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+        assert_eq!(guard_ledger, initial_ledger);
+
+        let oversized: Vec<(&PruneAction, &VerifiedDeletionReceipt)> =
+            vec![(&cand_a, &rcpt_a); MAX_PRUNE_OBJECTS + 1];
+        assert!(matches!(
+            record_verified_deletions(&mut guard_ledger, &oversized, &ok_ledger_verifier),
+            Err(PolicyError::BoundExceeded {
+                collection: "deletion_batch",
+                ..
+            })
+        ));
+        assert_eq!(guard_ledger, initial_ledger);
+
+        // Failed batch (duplicate entry or mismatched second item) leaves ZERO partial mutation.
+        assert!(matches!(
+            record_verified_deletions(
+                &mut guard_ledger,
+                &[(&cand_a, &rcpt_a), (&cand_a, &rcpt_a)],
+                &ok_ledger_verifier
+            ),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+        assert_eq!(guard_ledger, initial_ledger);
+
+        let bad_cand_b = PruneAction::CandidateDelete {
+            object_id: "obj-b".to_owned(),
+            expected_observed_digest: digest_of(b"wrong"),
+            expected_observed_revision: 22,
+        };
+        assert!(matches!(
+            record_verified_deletions(
+                &mut guard_ledger,
+                &[(&cand_a, &rcpt_a), (&bad_cand_b, &rcpt_b)],
+                &ok_ledger_verifier
+            ),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+        assert_eq!(guard_ledger, initial_ledger);
+
+        // Both receipt orders ([A, B] and [B, A]) produce identical tombstoned ledger state.
+        let mut ledger_ab = initial_ledger.clone();
+        record_verified_deletions(
+            &mut ledger_ab,
+            &[(&cand_a, &rcpt_a), (&cand_b, &rcpt_b)],
+            &ok_ledger_verifier,
+        )?;
+        let mut ledger_ba = initial_ledger;
+        record_verified_deletions(
+            &mut ledger_ba,
+            &[(&cand_b, &rcpt_b), (&cand_a, &rcpt_a)],
+            &ok_ledger_verifier,
+        )?;
+        assert_eq!(ledger_ab, ledger_ba);
+        assert_eq!(ledger_ab.epoch, 6);
+        assert!(ledger_ab.signature_bytes.is_empty());
+        assert!(
+            ledger_ab
+                .records
+                .get("obj-a")
+                .is_some_and(|r| r.deleted_tombstone)
+        );
+        assert!(
+            ledger_ab
+                .records
+                .get("obj-b")
+                .is_some_and(|r| r.deleted_tombstone)
+        );
+
+        // Replay of either receipt against the re-signed generation fails closed.
+        ledger_ab.signature_bytes = vec![0x99, 0x88];
+        assert!(matches!(
+            record_verified_deletions(&mut ledger_ab, &[(&cand_a, &rcpt_a)], &ok_ledger_verifier),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+        assert!(matches!(
+            record_verified_deletions(&mut ledger_ab, &[(&cand_b, &rcpt_b)], &ok_ledger_verifier),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+
+        // Same-ID recreation by an unrelated actor with identical content digest MUST produce
+        // RetainUnowned (NEVER CandidateDelete) once both objects are tombstoned.
+        let recreated_obs = ObservedScopeSnapshot {
+            tenant_id: tid,
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            complete: true,
+            objects: obs_objects,
+        };
+        let replan = plan_three_way_prune(
+            &desired,
+            &ledger_ab,
+            &recreated_obs,
+            &freshness_for(&ledger_ab),
+            &ok_ledger_verifier,
+        )?;
+        assert_eq!(replan.candidate_delete_count(), 0);
+        assert!(replan.actions.contains(&PruneAction::RetainUnowned {
+            object_id: "obj-a".to_owned(),
+        }));
+        assert!(replan.actions.contains(&PruneAction::RetainUnowned {
+            object_id: "obj-b".to_owned(),
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn verified_ownership_ledger_and_unmanaged_preexisting_competing_owner_contract()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let ok_verifier = DigestMatchVerifier { accept: true };
+        let reject_verifier = DigestMatchVerifier { accept: false };
+
+        let mut ledger = base_ledger();
+        if let Some(rec) = ledger.records.get_mut("obj-drifted") {
+            rec.deleted_tombstone = true;
+        }
+        let verified =
+            VerifiedOwnershipLedger::verify(&ledger, &freshness_for(&ledger), &ok_verifier)?;
+        assert_eq!(verified.tenant_id(), &tid);
+        assert_eq!(verified.scope_family(), "linux.sysctl.dropin");
+        assert_eq!(verified.epoch(), 3);
+        assert_eq!(verified.signer(), "signer-ledger-01");
+        assert_eq!(verified.ledger_digest(), ledger.canonical_payload_digest()?);
+        assert_eq!(verified.active_owner("obj-converged"), Some("root-sec"));
+        assert!(verified.has_active_ownership("obj-converged", "root-sec"));
+        assert!(!verified.has_active_ownership("obj-converged", "root-other"));
+        // Tombstoned and absent records never report active ownership.
+        assert_eq!(verified.active_owner("obj-drifted"), None);
+        assert!(!verified.has_active_ownership("obj-drifted", "root-sec"));
+        assert!(!verified.has_active_ownership("obj-missing", "root-sec"));
+
+        // Verification fails closed on bad verifier or path-traversal record key.
+        assert!(matches!(
+            VerifiedOwnershipLedger::verify(&ledger, &freshness_for(&ledger), &reject_verifier),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
+        let mut dotdot_ledger = ledger.clone();
+        dotdot_ledger.records.insert(
+            "obj..bad".to_owned(),
+            OwnershipLedgerRecord {
+                object_id: "obj..bad".to_owned(),
+                tenant_id: tid.clone(),
+                owner: "root-sec".to_owned(),
+                policy_id: "pol-base".to_owned(),
+                policy_revision: 1,
+                expected_digest: digest_of(b"bad"),
+                deleted_tombstone: false,
+            },
+        );
+        assert!(matches!(
+            VerifiedOwnershipLedger::verify(&dotdot_ledger, &min_epoch_only(1), &ok_verifier),
+            Err(PolicyError::InvalidIdentifier {
+                field: "object_id",
+                ..
+            })
+        ));
+
+        // Unmanaged preexisting object with observed competing owner preserves competing owner
+        // without fabricating a synthetic ledger owner.
+        let mut desired_objects = BTreeMap::new();
+        desired_objects.insert("obj-preexisting-mdm".to_owned(), digest_of(b"desired-mdm"));
+        let desired = CompleteScopeDeclaration {
+            tenant_id: tid.clone(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            owner: "root-sec".to_owned(),
+            complete: true,
+            desired_objects,
+        };
+        let mut objects = BTreeMap::new();
+        objects.insert(
+            "obj-preexisting-mdm".to_owned(),
+            ObservedObject {
+                object_id: "obj-preexisting-mdm".to_owned(),
+                observed_digest: digest_of(b"existing-mdm"),
+                observed_revision: 9,
+                competing_owner: Some("ext-mdm".to_owned()),
+            },
+        );
+        let observed = ObservedScopeSnapshot {
+            tenant_id: tid,
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            complete: true,
+            objects,
+        };
+        let plan = plan_three_way_prune(
+            &desired,
+            &ledger,
+            &observed,
+            &freshness_for(&ledger),
+            &ok_verifier,
+        )?;
+        assert!(
+            plan.actions
+                .contains(&PruneAction::UnmanagedPreexistingConflict {
+                    object_id: "obj-preexisting-mdm".to_owned(),
+                    desired_digest: digest_of(b"desired-mdm"),
+                    observed_digest: digest_of(b"existing-mdm"),
+                    observed_competing_owner: Some("ext-mdm".to_owned()),
+                })
+        );
         Ok(())
     }
 }

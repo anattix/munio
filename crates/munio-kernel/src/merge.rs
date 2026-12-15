@@ -723,20 +723,20 @@ pub fn evaluate_entitlement_with_device_restriction<K: Ord + Clone>(
 /// Intersect two strictly sorted slices in linear time without extra hashing or tree balancing.
 fn intersect_two_sorted<T: Ord + Clone>(a: &[T], b: &[T]) -> Vec<T> {
     let mut out = Vec::with_capacity(a.len().min(b.len()));
-    let mut ia = a.iter().peekable();
-    let mut ib = b.iter().peekable();
-    while let (Some(&av), Some(&bv)) = (ia.peek(), ib.peek()) {
+    let mut ra = a;
+    let mut rb = b;
+    while let (Some((av, ta)), Some((bv, tb))) = (ra.split_first(), rb.split_first()) {
         match av.cmp(bv) {
             core::cmp::Ordering::Less => {
-                let _ = ia.next();
+                ra = ta;
             }
             core::cmp::Ordering::Greater => {
-                let _ = ib.next();
+                rb = tb;
             }
             core::cmp::Ordering::Equal => {
                 out.push(av.clone());
-                let _ = ia.next();
-                let _ = ib.next();
+                ra = ta;
+                rb = tb;
             }
         }
     }
@@ -752,31 +752,42 @@ fn union_two_sorted<T: Ord + Clone>(
 ) -> Result<Vec<T>, MergeError> {
     let cap = a.len().saturating_add(b.len()).min(max_elements);
     let mut out = Vec::with_capacity(cap);
-    let mut ia = a.iter().peekable();
-    let mut ib = b.iter().peekable();
+    let mut ra = a;
+    let mut rb = b;
     loop {
-        let next = match (ia.peek(), ib.peek()) {
-            (Some(&av), Some(&bv)) => match av.cmp(bv) {
-                core::cmp::Ordering::Less => ia.next(),
-                core::cmp::Ordering::Greater => ib.next(),
+        let next = match (ra.split_first(), rb.split_first()) {
+            (Some((av, ta)), Some((bv, tb))) => match av.cmp(bv) {
+                core::cmp::Ordering::Less => {
+                    ra = ta;
+                    av
+                }
+                core::cmp::Ordering::Greater => {
+                    rb = tb;
+                    bv
+                }
                 core::cmp::Ordering::Equal => {
-                    let _ = ib.next();
-                    ia.next()
+                    ra = ta;
+                    rb = tb;
+                    av
                 }
             },
-            (Some(_), None) => ia.next(),
-            (None, Some(_)) => ib.next(),
+            (Some((av, ta)), None) => {
+                ra = ta;
+                av
+            }
+            (None, Some((bv, tb))) => {
+                rb = tb;
+                bv
+            }
             (None, None) => break,
         };
-        if let Some(elem) = next {
-            if out.len() >= max_elements {
-                return Err(MergeError::SetTooLarge {
-                    max: max_elements,
-                    found: out.len().saturating_add(1),
-                });
-            }
-            out.push(elem.clone());
+        if out.len() >= max_elements {
+            return Err(MergeError::SetTooLarge {
+                max: max_elements,
+                found: out.len().saturating_add(1),
+            });
         }
+        out.push(next.clone());
     }
     Ok(out)
 }
@@ -845,7 +856,11 @@ fn intersection_core<K: Ord + Clone, T: Ord + Clone, S: SortedSetView<T>>(
     let mut winning_keys = Vec::with_capacity(active_len);
     winning_keys.push(first.key.clone());
 
-    for &idx in rest_indices {
+    let max_rest = contributions.len().saturating_sub(1);
+    for pos in 0..max_rest {
+        let Some(&idx) = rest_indices.get(pos) else {
+            break;
+        };
         let contrib = &contributions[usize::from(idx)];
         acc = contrib
             .value
@@ -888,7 +903,11 @@ fn union_core<K: Ord + Clone, T: Ord + Clone, S: SortedSetView<T>>(
     let mut winning_keys = Vec::with_capacity(active_len);
     winning_keys.push(first.key.clone());
 
-    for &idx in rest_indices {
+    let max_rest = contributions.len().saturating_sub(1);
+    for pos in 0..max_rest {
+        let Some(&idx) = rest_indices.get(pos) else {
+            break;
+        };
         let contrib = &contributions[usize::from(idx)];
         acc = contrib
             .value

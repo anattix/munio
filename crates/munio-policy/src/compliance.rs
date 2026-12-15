@@ -293,6 +293,9 @@ pub fn admit_compliance_pack(
     Ok(spec)
 }
 
+/// Maximum length in bytes admitted for a custom compliance claim qualifier.
+pub const MAX_CLAIM_QUALIFIER_LEN: usize = 160;
+
 /// Permitted neutral wording template for compliance statements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -308,8 +311,11 @@ pub enum PermittedClaimTemplate {
 ///
 /// # Errors
 ///
-/// Returns [`PolicyError::ComplianceAdmissionDenied`] if the pack is unknown, `claims_software_certification`
-/// is `true`, or `custom_qualifier` contains forbidden certification wording.
+/// Returns [`PolicyError::ComplianceAdmissionDenied`] if the pack is unknown,
+/// `claims_software_certification` is `true`, or `custom_qualifier` exceeds
+/// [`MAX_CLAIM_QUALIFIER_LEN`], contains control or disallowed non-Latin-1/homoglyph/combining
+/// characters, or contains forbidden certification wording (including spaced, punctuated,
+/// accented, or leetspeak obfuscations).
 pub fn render_permitted_claim(
     pack_id: &str,
     template: PermittedClaimTemplate,
@@ -327,12 +333,8 @@ pub fn render_permitted_claim(
             spec.framework
         )));
     }
-    if let Some(qual) = custom_qualifier
-        && contains_forbidden_certification_wording(qual)
-    {
-        return Err(PolicyError::ComplianceAdmissionDenied(format!(
-            "qualifier for `{pack_id}` contains forbidden certification wording"
-        )));
+    if let Some(qual) = custom_qualifier {
+        validate_claim_qualifier(pack_id, qual)?;
     }
 
     let base = match template {
@@ -351,31 +353,70 @@ pub fn render_permitted_claim(
     })
 }
 
+fn is_admitted_qualifier_char(ch: char) -> bool {
+    matches!(
+        ch,
+        ' '..='~' | 'À'..='Ö' | 'Ø'..='ö' | 'ø'..='ÿ'
+    )
+}
+
+fn fold_qualifier_char(ch: char) -> char {
+    match ch {
+        'À'..='Å' | 'à'..='å' | '4' | '@' => 'a',
+        'Ç' | 'ç' => 'c',
+        'È'..='Ë' | 'è'..='ë' | '3' => 'e',
+        'Ì'..='Ï' | 'ì'..='ï' | '1' | '!' | '|' => 'i',
+        'Ñ' | 'ñ' => 'n',
+        'Ò'..='Ö' | 'Ø' | 'ò'..='ö' | 'ø' | '0' => 'o',
+        'Ù'..='Ü' | 'ù'..='ü' => 'u',
+        'Ý' | 'ý' | 'ÿ' => 'y',
+        '5' | '$' => 's',
+        '7' => 't',
+        '8' => 'b',
+        other => other.to_ascii_lowercase(),
+    }
+}
+
+fn validate_claim_qualifier(pack_id: &str, raw: &str) -> Result<(), PolicyError> {
+    if raw.len() > MAX_CLAIM_QUALIFIER_LEN {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "qualifier for `{pack_id}` exceeds maximum length of {MAX_CLAIM_QUALIFIER_LEN} bytes"
+        )));
+    }
+    if !raw.chars().all(is_admitted_qualifier_char) {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "qualifier for `{pack_id}` contains disallowed control, non-Latin-1, or obfuscation characters"
+        )));
+    }
+    if contains_forbidden_certification_wording(raw) {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "qualifier for `{pack_id}` contains forbidden certification wording"
+        )));
+    }
+    Ok(())
+}
+
 fn contains_forbidden_certification_wording(raw: &str) -> bool {
-    let mut normalized = String::with_capacity(raw.len());
+    const FORBIDDEN_STEMS: [&str; 5] = ["certif", "accredit", "homologu", "agrem", "agree"];
+
+    let mut tokenized = String::with_capacity(raw.len());
+    let mut collapsed = String::with_capacity(raw.len());
     for ch in raw.chars() {
-        let folded = match ch {
-            'À'..='Å' | 'à'..='å' => 'a',
-            'Ç' | 'ç' => 'c',
-            'È'..='Ë' | 'è'..='ë' => 'e',
-            'Ì'..='Ï' | 'ì'..='ï' => 'i',
-            'Ò'..='Ö' | 'ò'..='ö' => 'o',
-            'Ù'..='Ü' | 'ù'..='ü' => 'u',
-            '\u{0300}'..='\u{036F}' => continue,
-            other => other.to_ascii_lowercase(),
-        };
+        let folded = fold_qualifier_char(ch);
         if folded.is_ascii_alphanumeric() {
-            normalized.push(folded);
+            tokenized.push(folded);
+            collapsed.push(folded);
         } else {
-            normalized.push(' ');
+            tokenized.push(' ');
         }
     }
-    normalized.split_whitespace().any(|tok| {
-        tok.starts_with("certif")
-            || tok.starts_with("accredit")
-            || tok.starts_with("homologu")
-            || tok.starts_with("agree")
-    })
+    if tokenized
+        .split_whitespace()
+        .any(|tok| FORBIDDEN_STEMS.iter().any(|stem| tok.contains(stem)))
+    {
+        return true;
+    }
+    FORBIDDEN_STEMS.iter().any(|stem| collapsed.contains(stem))
 }
 
 /// Legal or regulatory retention obligation on a compliance or audit dataset.
@@ -737,7 +778,14 @@ fn format_uuid_bytes(bytes: &[u8; 16]) -> String {
     out
 }
 
-/// Deterministically derive a canonical RFC 4122 v5-shaped UUID from domain-separated SHA-256.
+/// Deterministically derive a NIST OSCAL `1.2.0`-compatible v5-shaped UUID from domain-separated
+/// SHA-256 (`DOMAIN_POLICY_OSCAL_UUID_SHA256`).
+///
+/// The NIST OSCAL `1.2.0` UUID schema regex strictly requires version nibble `[45]` and RFC 4122
+/// variant `[89ab]`. Rather than introducing legacy SHA-1 (RFC 4122 / RFC 9562 name-based UUIDv5),
+/// Munio truncates a domain-separated SHA-256 digest and explicitly sets version nibble `0x50` and
+/// variant `0x80`. Callers must treat derived identifiers as Munio-scoped deterministic OSCAL
+/// `1.2.0` UUIDs, NOT standard RFC 9562 SHA-1 UUIDv5 values.
 fn derive_oscal_uuid(kind: &str, parts: &[&str]) -> Result<String, PolicyError> {
     let mut payload = Vec::new();
     let kind_len = u64::try_from(kind.len())
@@ -755,7 +803,9 @@ fn derive_oscal_uuid(kind: &str, parts: &[&str]) -> Result<String, PolicyError> 
         .map_err(PolicyError::Digest)?;
     let mut uuid = [0_u8; 16];
     uuid.copy_from_slice(&digest.as_bytes()[..16]);
-    // Set RFC 4122 version 5 (`0x50`) and variant 1 (`0x80`) high bits on disjoint masked nibbles.
+    // Intentionally set version nibble `0x50` and RFC 4122 variant `0x80` on disjoint masked
+    // nibbles to satisfy the NIST OSCAL 1.2.0 UUID pattern (`[45]`) using SHA-256 rather than
+    // legacy SHA-1; this is NOT an RFC 9562 / RFC 4122 SHA-1 name-based UUIDv5.
     uuid[6] = 0x50 + (uuid[6] & 0x0f);
     uuid[8] = 0x80 + (uuid[8] & 0x3f);
     Ok(format_uuid_bytes(&uuid))
@@ -995,10 +1045,11 @@ pub struct OscalExportBundle {
 /// Export compliance check results into a deterministic NIST OSCAL `1.2.0` `assessment-results`
 /// canonical JSON document.
 ///
-/// Every emitted UUID satisfies RFC 4122 v4/v5 (`export_id` is validated directly and child UUIDs
-/// for results, observations, findings, and inventory subjects are deterministically derived via
-/// domain-separated SHA-256). Finding statuses strictly use OSCAL's `"satisfied"` /
-/// `"not-satisfied"` enumeration: `NotApplicable` and `Unknown` map fail-closed to
+/// Every emitted UUID satisfies the NIST OSCAL `1.2.0` UUID pattern (`export_id` is validated
+/// directly and child UUIDs for results, observations, findings, and inventory subjects are
+/// deterministically derived via domain-separated SHA-256 with version nibble `0x50` and variant
+/// `0x80` rather than legacy SHA-1 RFC 9562 UUIDv5). Finding statuses strictly use OSCAL's
+/// `"satisfied"` / `"not-satisfied"` enumeration: `NotApplicable` and `Unknown` map fail-closed to
 /// `"not-satisfied"` with `reason: "other"`, explanatory `remarks`, and the exact original status
 /// preserved in a namespaced `evaluation-status` property under [`MUNIO_OSCAL_NS`].
 ///
@@ -1673,6 +1724,60 @@ mod tests {
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
+        // Obfuscated separators, leetspeak, substrings, French agrément, control chars,
+        // non-Latin-1 homoglyphs/fullwidth/combining/zero-width, and oversized qualifiers
+        // are all rejected fail-closed.
+        let mut obfuscated_cases: Vec<String> = vec![
+            "c.e.r.t.i.f.i.e.d".to_owned(),
+            "c e r t i f i e d".to_owned(),
+            "hds-certified".to_owned(),
+            "c3rt1f13d".to_owned(),
+            "4ccr3d1t3d".to_owned(),
+            "Agrément HDS".to_owned(),
+            "h0m0l0gu3".to_owned(),
+            "scope\nnewline".to_owned(),
+            "scope\rreturn".to_owned(),
+            "scope\ttab".to_owned(),
+            "scope\0nul".to_owned(),
+            "a".repeat(MAX_CLAIM_QUALIFIER_LEN + 1),
+        ];
+        if let Some(cyrillic_e) = char::from_u32(0x0435) {
+            obfuscated_cases.push(format!("c{cyrillic_e}rtified"));
+        }
+        if let Some(fullwidth_c) = char::from_u32(0xFF43) {
+            obfuscated_cases.push(format!("{fullwidth_c}ertified"));
+        }
+        if let Some(zwsp) = char::from_u32(0x200B) {
+            obfuscated_cases.push(format!("certif{zwsp}ied"));
+        }
+        if let Some(combining_acute) = char::from_u32(0x0301) {
+            obfuscated_cases.push(format!("agre{combining_acute}e"));
+        }
+        for bad in &obfuscated_cases {
+            assert!(
+                matches!(
+                    render_permitted_claim(
+                        "hds-referentiel",
+                        PermittedClaimTemplate::AuditEvidenceSupport,
+                        false,
+                        Some(bad.as_str()),
+                    ),
+                    Err(PolicyError::ComplianceAdmissionDenied(_))
+                ),
+                "expected rejection for qualifier `{bad}`"
+            );
+        }
+        // Boundary length (exact MAX_CLAIM_QUALIFIER_LEN) of benign text is accepted.
+        let exact_max = "a".repeat(MAX_CLAIM_QUALIFIER_LEN);
+        assert!(
+            render_permitted_claim(
+                "hds-referentiel",
+                PermittedClaimTemplate::TechnicalControlAlignment,
+                false,
+                Some(&exact_max),
+            )
+            .is_ok()
+        );
     }
 
     #[test]

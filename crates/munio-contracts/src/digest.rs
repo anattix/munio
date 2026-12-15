@@ -173,6 +173,15 @@ pub const POLICY_OSCAL_UUID_DIGEST_PROFILE: &str = "munio:policy:oscal-uuid:sha2
 /// Domain-separation prefix for deterministic OSCAL UUID derivation SHA-256 digests.
 pub const DOMAIN_POLICY_OSCAL_UUID_SHA256: &[u8] = b"munio:policy:oscal-uuid:sha256:v1\0";
 
+/// Canonical profile identifier for canonical MCJ-1 policy auto-correct authorization SHA-256
+/// digests (domain tag without trailing NUL).
+pub const POLICY_AUTOCORRECT_AUTH_DIGEST_PROFILE: &str =
+    "munio:policy:autocorrect-auth:mcj1:sha256:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 policy auto-correct authorization SHA-256 digests.
+pub const DOMAIN_POLICY_AUTOCORRECT_AUTH_SHA256: &[u8] =
+    b"munio:policy:autocorrect-auth:mcj1:sha256:v1\0";
+
 /// Error returned when constructing a [`DomainTag`] from invalid domain-separation bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -319,6 +328,10 @@ pub const DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256_TAG: DomainTag<'static> =
 /// Validated [`DomainTag`] for deterministic OSCAL UUID derivation SHA-256 digests.
 pub const DOMAIN_POLICY_OSCAL_UUID_SHA256_TAG: DomainTag<'static> =
     DomainTag(DOMAIN_POLICY_OSCAL_UUID_SHA256);
+
+/// Validated [`DomainTag`] for canonical MCJ-1 policy auto-correct authorization SHA-256 digests.
+pub const DOMAIN_POLICY_AUTOCORRECT_AUTH_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_POLICY_AUTOCORRECT_AUTH_SHA256);
 
 /// Error returned when parsing a hex-encoded digest string.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -819,6 +832,14 @@ mod tests {
                 profile: POLICY_OSCAL_UUID_DIGEST_PROFILE,
                 prefix: DOMAIN_POLICY_OSCAL_UUID_SHA256,
                 tag: DOMAIN_POLICY_OSCAL_UUID_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "POLICY_AUTOCORRECT_AUTH_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_POLICY_AUTOCORRECT_AUTH_SHA256",
+                tag_name: "DOMAIN_POLICY_AUTOCORRECT_AUTH_SHA256_TAG",
+                profile: POLICY_AUTOCORRECT_AUTH_DIGEST_PROFILE,
+                prefix: DOMAIN_POLICY_AUTOCORRECT_AUTH_SHA256,
+                tag: DOMAIN_POLICY_AUTOCORRECT_AUTH_SHA256_TAG,
             },
         ];
 

@@ -111,6 +111,17 @@ impl PolicyLifecycleMode {
             _ => None,
         }
     }
+
+    /// Return the more restrictive (less mutating) of `self` and `other` under the total order
+    /// `MonitorOnly < AuditStage < AutoCorrect`.
+    #[must_use]
+    pub const fn most_restrictive(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::MonitorOnly, _) | (_, Self::MonitorOnly) => Self::MonitorOnly,
+            (Self::AuditStage, _) | (_, Self::AuditStage) => Self::AuditStage,
+            (Self::AutoCorrect, Self::AutoCorrect) => Self::AutoCorrect,
+        }
+    }
 }
 
 /// Behavior when a previously assigned policy setting is unassigned.
