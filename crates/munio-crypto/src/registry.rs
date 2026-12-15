@@ -544,7 +544,7 @@ impl fmt::Display for SignatureSuite {
     }
 }
 
-/// Closed set of six cryptographic signature domains.
+/// Closed set of eight cryptographic signature domains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SignatureDomain {
     /// Control-plane delivery signature (`delivery`).
@@ -559,17 +559,24 @@ pub enum SignatureDomain {
     TrustRootUpdate,
     /// Online key-exchange handshake authentication (`handshake-authentication`).
     HandshakeAuthentication,
+    /// Machine custody attestation authenticating sealed protected envelopes (`custody-attestation`).
+    CustodyAttestation,
+    /// Governance-signed registration of tenant custody authority key sets
+    /// (`custody-authority-registration`).
+    CustodyAuthorityRegistration,
 }
 
 impl SignatureDomain {
-    /// All six registered signature domains in canonical order.
-    pub const ALL: [Self; 6] = [
+    /// All eight registered signature domains in canonical order.
+    pub const ALL: [Self; 8] = [
         Self::Delivery,
         Self::TenantAuthorization,
         Self::Evidence,
         Self::ContentManifest,
         Self::TrustRootUpdate,
         Self::HandshakeAuthentication,
+        Self::CustodyAttestation,
+        Self::CustodyAuthorityRegistration,
     ];
 
     /// Canonical wire string for this domain.
@@ -582,6 +589,8 @@ impl SignatureDomain {
             Self::ContentManifest => "content-manifest",
             Self::TrustRootUpdate => "trust-root-update",
             Self::HandshakeAuthentication => "handshake-authentication",
+            Self::CustodyAttestation => "custody-attestation",
+            Self::CustodyAuthorityRegistration => "custody-authority-registration",
         }
     }
 
@@ -595,6 +604,8 @@ impl SignatureDomain {
             "content-manifest" => Some(Self::ContentManifest),
             "trust-root-update" => Some(Self::TrustRootUpdate),
             "handshake-authentication" => Some(Self::HandshakeAuthentication),
+            "custody-attestation" => Some(Self::CustodyAttestation),
+            "custody-authority-registration" => Some(Self::CustodyAuthorityRegistration),
             _ => None,
         }
     }
@@ -609,13 +620,18 @@ impl SignatureDomain {
             Self::ContentManifest => "munio/01/content-manifest",
             Self::TrustRootUpdate => "munio/01/trust-root-update",
             Self::HandshakeAuthentication => "munio/01/handshake-authentication",
+            Self::CustodyAttestation => "munio/01/custody-attestation",
+            Self::CustodyAuthorityRegistration => "munio/01/custody-authority-registration",
         }
     }
 
     /// Returns `true` iff this domain admits `cnsa2-mldsa87-slh256s-01`.
     #[must_use]
     pub const fn admits_cnsa_hash_hedged(self) -> bool {
-        matches!(self, Self::TrustRootUpdate | Self::Evidence)
+        matches!(
+            self,
+            Self::TrustRootUpdate | Self::Evidence | Self::CustodyAuthorityRegistration
+        )
     }
 
     /// Returns `true` for long-lived governance/evidence domains that emit the
@@ -624,7 +640,10 @@ impl SignatureDomain {
     pub const fn is_long_lived_governance_domain(self) -> bool {
         matches!(
             self,
-            Self::TenantAuthorization | Self::TrustRootUpdate | Self::Evidence
+            Self::TenantAuthorization
+                | Self::TrustRootUpdate
+                | Self::Evidence
+                | Self::CustodyAuthorityRegistration
         )
     }
 }
@@ -636,7 +655,7 @@ impl fmt::Display for SignatureDomain {
 }
 
 const _: () = {
-    assert!(SignatureDomain::ALL.len() == 6);
+    assert!(SignatureDomain::ALL.len() == 8);
     assert!(SignatureDomain::Delivery.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES);
     assert!(
         SignatureDomain::TenantAuthorization.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES
@@ -646,6 +665,15 @@ const _: () = {
     assert!(SignatureDomain::TrustRootUpdate.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES);
     assert!(
         SignatureDomain::HandshakeAuthentication
+            .context_string()
+            .len()
+            <= MAX_SIGNATURE_CONTEXT_BYTES
+    );
+    assert!(
+        SignatureDomain::CustodyAttestation.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES
+    );
+    assert!(
+        SignatureDomain::CustodyAuthorityRegistration
             .context_string()
             .len()
             <= MAX_SIGNATURE_CONTEXT_BYTES
@@ -2660,6 +2688,7 @@ mod tests {
             SignatureDomain::TenantAuthorization,
             SignatureDomain::TrustRootUpdate,
             SignatureDomain::Evidence,
+            SignatureDomain::CustodyAuthorityRegistration,
         ] {
             let dec = validate_signature_policy(
                 CryptoProfile::Cnsa2_0,
@@ -2700,8 +2729,12 @@ mod tests {
             })
         );
 
-        // CNSA hash-hedged admitted ONLY in TrustRootUpdate and Evidence.
-        for domain in [SignatureDomain::TrustRootUpdate, SignatureDomain::Evidence] {
+        // CNSA hash-hedged admitted ONLY in TrustRootUpdate, Evidence, and CustodyAuthorityRegistration.
+        for domain in [
+            SignatureDomain::TrustRootUpdate,
+            SignatureDomain::Evidence,
+            SignatureDomain::CustodyAuthorityRegistration,
+        ] {
             assert_eq!(
                 validate_signature_policy(
                     CryptoProfile::Cnsa2_0,
@@ -2726,6 +2759,7 @@ mod tests {
             SignatureDomain::TenantAuthorization,
             SignatureDomain::ContentManifest,
             SignatureDomain::HandshakeAuthentication,
+            SignatureDomain::CustodyAttestation,
         ] {
             assert_eq!(
                 validate_signature_policy(

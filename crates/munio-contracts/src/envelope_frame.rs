@@ -134,6 +134,30 @@ pub fn read_lp_exact(input: &[u8]) -> Result<&[u8], EnvelopeFrameError> {
     Ok(payload)
 }
 
+/// Decode a single length-prefixed field starting at `*offset` in `input` and advance `*offset`
+/// past the consumed length header and payload bytes.
+///
+/// Delegates directly to [`read_lp`] so all MNE-01 and custody envelope parsers share one
+/// canonical framing implementation.
+///
+/// # Errors
+///
+/// Returns [`EnvelopeFrameError::Integrity`] if `*offset > input.len()` or if [`read_lp`] rejects
+/// the remaining slice (truncated header, declared length exceeding [`MAX_LP_LEN`], or truncated
+/// payload). On error, `*offset` is left unchanged.
+pub fn read_lp_at<'a>(input: &'a [u8], offset: &mut usize) -> Result<&'a [u8], EnvelopeFrameError> {
+    let tail = input.get(*offset..).ok_or(EnvelopeFrameError::Integrity)?;
+    let (payload, rest) = read_lp(tail)?;
+    let consumed = tail
+        .len()
+        .checked_sub(rest.len())
+        .ok_or(EnvelopeFrameError::Integrity)?;
+    *offset = offset
+        .checked_add(consumed)
+        .ok_or(EnvelopeFrameError::Integrity)?;
+    Ok(payload)
+}
+
 /// Position role of an encrypted chunk within an MNE-01 payload stream.
 ///
 /// [`chunk_nonce`] binds `ChunkKind` into the 12-byte AEAD nonce via [`FINAL_CHUNK_NONCE_BIT`],
@@ -594,6 +618,29 @@ mod tests {
 
         // Exact rejects trailing bytes.
         assert_eq!(read_lp_exact(&out), Err(EnvelopeFrameError::Integrity));
+        // Cursor reader `read_lp_at` advances offset identically and leaves offset untouched on error.
+        let mut off = 0usize;
+        assert_eq!(read_lp_at(&out, &mut off)?, b"hello");
+        assert_eq!(off, 9);
+        assert_eq!(read_lp_at(&out, &mut off)?, b"");
+        assert_eq!(off, out.len());
+        assert_eq!(
+            read_lp_at(&out, &mut off),
+            Err(EnvelopeFrameError::Integrity)
+        );
+        assert_eq!(off, out.len());
+        let mut oob = out.len() + 1;
+        assert_eq!(
+            read_lp_at(&out, &mut oob),
+            Err(EnvelopeFrameError::Integrity)
+        );
+        assert_eq!(oob, out.len() + 1);
+        let mut trunc_off = 0usize;
+        assert_eq!(
+            read_lp_at(&[0, 0, 0, 5, 1, 2], &mut trunc_off),
+            Err(EnvelopeFrameError::Integrity)
+        );
+        assert_eq!(trunc_off, 0);
         // Short header / truncated body / oversized length rejected.
         assert_eq!(read_lp(b"abc"), Err(EnvelopeFrameError::Integrity));
         assert_eq!(
@@ -767,6 +814,59 @@ mod tests {
         let mut larger_buf = [0u8; 6];
         assert_eq!(write_direction_label_into(b"a", b"b", &mut larger_buf)?, 4);
         assert_eq!(&larger_buf[..4], b"a->b");
+        Ok(())
+    }
+
+    #[test]
+    fn read_lp_at_advances_cursor_and_preserves_offset_on_error() -> Result<(), EnvelopeFrameError>
+    {
+        let mut buf = Vec::new();
+        write_lp(&mut buf, b"alpha")?;
+        write_lp(&mut buf, b"")?;
+        write_lp(&mut buf, b"omega")?;
+
+        let mut offset = 0usize;
+        assert_eq!(read_lp_at(&buf, &mut offset)?, b"alpha");
+        assert_eq!(offset, 4 + 5);
+        assert_eq!(read_lp_at(&buf, &mut offset)?, b"");
+        assert_eq!(offset, 4 + 5 + 4);
+        assert_eq!(read_lp_at(&buf, &mut offset)?, b"omega");
+        assert_eq!(offset, buf.len());
+
+        // Reading at exact end fails and leaves offset unchanged.
+        assert_eq!(
+            read_lp_at(&buf, &mut offset),
+            Err(EnvelopeFrameError::Integrity)
+        );
+        assert_eq!(offset, buf.len());
+
+        // Out-of-bounds offset fails and leaves offset unchanged.
+        let mut oob = buf.len() + 1;
+        assert_eq!(
+            read_lp_at(&buf, &mut oob),
+            Err(EnvelopeFrameError::Integrity)
+        );
+        assert_eq!(oob, buf.len() + 1);
+
+        // Truncated payload or over-limit length fails without advancing offset.
+        let truncated = [0, 0, 0, 10, b'x', b'y'];
+        let mut t_off = 0usize;
+        assert_eq!(
+            read_lp_at(&truncated, &mut t_off),
+            Err(EnvelopeFrameError::Integrity)
+        );
+        assert_eq!(t_off, 0);
+
+        let too_large = u32::try_from(MAX_LP_LEN + 1)
+            .map_err(|_| EnvelopeFrameError::Integrity)?
+            .to_be_bytes();
+        let mut l_off = 0usize;
+        assert_eq!(
+            read_lp_at(&too_large, &mut l_off),
+            Err(EnvelopeFrameError::Integrity)
+        );
+        assert_eq!(l_off, 0);
+
         Ok(())
     }
 }

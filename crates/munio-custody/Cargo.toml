@@ -8,6 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# Opt-in test instrumentation exposing thread-local scrub counts for cross-crate scrub tests.
+scrub-observer = []
+
 [dependencies]
 munio-contracts = { version = "0.1.0", path = "../munio-contracts", features = ["custody-seal-gate"] }
 munio-crypto = { version = "0.1.0", path = "../munio-crypto" }

@@ -32,6 +32,7 @@ pub(crate) use workflow::{
 };
 
 const DEV_ONLY_REFERENCE_CRATES: [&str; 1] = ["munio-authz-ref"];
+const DEV_ONLY_CRATE_FEATURES: [(&str, &str); 1] = [("munio-custody", "scrub-observer")];
 const APPROVER_BOUNDARY_CRATE: &str = "munio-approver";
 const APPROVER_VERIFY_CRATE: &str = "munio-approver-verify";
 const REQUIRED_VERIFIER_FORBIDDEN_CRATES: [&str; 2] = ["munio-approver", "munio-custody"];
@@ -299,6 +300,98 @@ pub(crate) fn validate_dev_only_reference_crates(cargo_metadata_json: &str) -> R
                 );
                 if !is_dev {
                     return Err("dev-only-reference-crate-in-non-dev-dependencies".to_owned());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verify that test-only crate features (such as `munio-custody/scrub-observer`) are never enabled
+/// through normal or build dependencies, never enabled by a crate's `default` feature, and never
+/// forwarded by another crate's `[features]` table across the Cargo metadata graph.
+pub(crate) fn validate_dev_only_crate_features(cargo_metadata_json: &str) -> Result<(), String> {
+    use crate::evidence::JsonValue;
+
+    let parsed = crate::evidence::parse_json_strict(cargo_metadata_json)
+        .map_err(|_| "invalid-cargo-metadata-json".to_owned())?;
+    let JsonValue::Object(root) = parsed else {
+        return Err("invalid-cargo-metadata-json".to_owned());
+    };
+    let Some(JsonValue::Array(packages)) = root.get("packages") else {
+        return Err("invalid-cargo-metadata-json".to_owned());
+    };
+    for raw_pkg in packages {
+        let JsonValue::Object(pkg) = raw_pkg else {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        };
+        let Some(JsonValue::String(pkg_name)) = pkg.get("name") else {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        };
+        let Some(JsonValue::Array(deps)) = pkg.get("dependencies") else {
+            return Err("invalid-cargo-metadata-json".to_owned());
+        };
+
+        let mut alias_to_target: BTreeMap<&str, &str> = BTreeMap::new();
+        for raw_dep in deps {
+            let JsonValue::Object(dep) = raw_dep else {
+                return Err("invalid-cargo-metadata-json".to_owned());
+            };
+            let Some(JsonValue::String(dep_name)) = dep.get("name") else {
+                return Err("invalid-cargo-metadata-json".to_owned());
+            };
+            let key_in_manifest = match dep.get("rename") {
+                Some(JsonValue::String(renamed)) => renamed.as_str(),
+                Some(JsonValue::Null) | None => dep_name.as_str(),
+                _ => return Err("invalid-cargo-metadata-json".to_owned()),
+            };
+            alias_to_target.insert(key_in_manifest, dep_name.as_str());
+
+            let Some(JsonValue::Array(dep_features)) = dep.get("features") else {
+                return Err("invalid-cargo-metadata-json".to_owned());
+            };
+            let is_dev = matches!(
+                dep.get("kind"),
+                Some(JsonValue::String(kind)) if kind == "dev"
+            );
+            for raw_feat in dep_features {
+                let JsonValue::String(feat_name) = raw_feat else {
+                    return Err("invalid-cargo-metadata-json".to_owned());
+                };
+                if DEV_ONLY_CRATE_FEATURES.contains(&(dep_name.as_str(), feat_name.as_str()))
+                    && !is_dev
+                {
+                    return Err("dev-only-feature-in-non-dev-dependencies".to_owned());
+                }
+            }
+        }
+
+        if let Some(raw_features) = pkg.get("features") {
+            let JsonValue::Object(features_map) = raw_features else {
+                return Err("invalid-cargo-metadata-json".to_owned());
+            };
+            for (feat_key, raw_targets) in features_map {
+                let JsonValue::Array(targets) = raw_targets else {
+                    return Err("invalid-cargo-metadata-json".to_owned());
+                };
+                for raw_target in targets {
+                    let JsonValue::String(target) = raw_target else {
+                        return Err("invalid-cargo-metadata-json".to_owned());
+                    };
+                    if let Some((dep_prefix, target_feat)) = target.split_once('/') {
+                        let dep_alias = dep_prefix.strip_suffix('?').unwrap_or(dep_prefix);
+                        let dep_alias = dep_alias.strip_prefix("dep:").unwrap_or(dep_alias);
+                        let resolved_crate =
+                            alias_to_target.get(dep_alias).copied().unwrap_or(dep_alias);
+                        if DEV_ONLY_CRATE_FEATURES.contains(&(resolved_crate, target_feat)) {
+                            return Err("dev-only-feature-forwarded-in-manifest".to_owned());
+                        }
+                    } else if DEV_ONLY_CRATE_FEATURES
+                        .contains(&(pkg_name.as_str(), target.as_str()))
+                        && feat_key != target
+                    {
+                        return Err("dev-only-feature-enabled-by-crate-feature".to_owned());
+                    }
                 }
             }
         }
@@ -1459,6 +1552,8 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     validate_custody_seal_source_usage(&gates_toml, &cargo_metadata_json)?;
     validate_dev_only_reference_crates(&cargo_metadata_json)?;
     validate_dev_only_reference_crates(&cargo_metadata_all_features_json)?;
+    validate_dev_only_crate_features(&cargo_metadata_json)?;
+    validate_dev_only_crate_features(&cargo_metadata_all_features_json)?;
     validate_approver_boundary(&gates_toml, &cargo_metadata_json)?;
     validate_approver_boundary(&gates_toml, &cargo_metadata_all_features_json)?;
     validate_custody_protected_backend_seal(&cargo_metadata_json)?;
@@ -2794,6 +2889,110 @@ cover_exempt_harnesses = []
         ] {
             assert_eq!(
                 validate_dev_only_reference_crates(malformed),
+                Err("invalid-cargo-metadata-json".to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn dev_only_crate_features_are_confined_to_dev_dependencies() {
+        let valid = r#"{
+            "packages": [
+                {
+                    "name": "munio-custody",
+                    "dependencies": [],
+                    "features": {"default": [], "scrub-observer": []}
+                },
+                {
+                    "name": "munio-secrets",
+                    "dependencies": [
+                        {"name": "munio-custody", "kind": null, "features": []},
+                        {"name": "munio-custody", "kind": "dev", "features": ["scrub-observer"]}
+                    ],
+                    "features": {"default": []}
+                }
+            ]
+        }"#;
+        assert_eq!(validate_dev_only_crate_features(valid), Ok(()));
+
+        let normal_dep = r#"{
+            "packages": [
+                {
+                    "name": "munio-secrets",
+                    "dependencies": [
+                        {"name": "munio-custody", "kind": null, "features": ["scrub-observer"]}
+                    ],
+                    "features": {}
+                }
+            ]
+        }"#;
+        assert_eq!(
+            validate_dev_only_crate_features(normal_dep),
+            Err("dev-only-feature-in-non-dev-dependencies".to_owned())
+        );
+
+        let build_dep = r#"{
+            "packages": [
+                {
+                    "name": "munio-secrets",
+                    "dependencies": [
+                        {"name": "munio-custody", "kind": "build", "features": ["scrub-observer"]}
+                    ],
+                    "features": {}
+                }
+            ]
+        }"#;
+        assert_eq!(
+            validate_dev_only_crate_features(build_dep),
+            Err("dev-only-feature-in-non-dev-dependencies".to_owned())
+        );
+
+        let forwarded_feature = r#"{
+            "packages": [
+                {
+                    "name": "munio-secrets",
+                    "dependencies": [
+                        {"name": "munio-custody", "rename": "cust", "kind": null, "features": []}
+                    ],
+                    "features": {"obs": ["cust?/scrub-observer"]}
+                }
+            ]
+        }"#;
+        assert_eq!(
+            validate_dev_only_crate_features(forwarded_feature),
+            Err("dev-only-feature-forwarded-in-manifest".to_owned())
+        );
+
+        let default_enabled = r#"{
+            "packages": [
+                {
+                    "name": "munio-custody",
+                    "dependencies": [],
+                    "features": {"default": ["scrub-observer"], "scrub-observer": []}
+                }
+            ]
+        }"#;
+        assert_eq!(
+            validate_dev_only_crate_features(default_enabled),
+            Err("dev-only-feature-enabled-by-crate-feature".to_owned())
+        );
+
+        for malformed in [
+            "not-json",
+            "[]",
+            "{}",
+            r#"{"packages": [1]}"#,
+            r#"{"packages": [{}]}"#,
+            r#"{"packages": [{"name": "a"}]}"#,
+            r#"{"packages": [{"name": "a", "dependencies": [1]}]}"#,
+            r#"{"packages": [{"name": "a", "dependencies": [{"name": "b", "features": [1]}]}]}"#,
+            r#"{"packages": [{"name": "a", "dependencies": [{"name": "b", "rename": 1, "features": []}]}]}"#,
+            r#"{"packages": [{"name": "a", "dependencies": [], "features": []}]}"#,
+            r#"{"packages": [{"name": "a", "dependencies": [], "features": {"x": 1}}]}"#,
+            r#"{"packages": [{"name": "a", "dependencies": [], "features": {"x": [1]}}]}"#,
+        ] {
+            assert_eq!(
+                validate_dev_only_crate_features(malformed),
                 Err("invalid-cargo-metadata-json".to_owned())
             );
         }

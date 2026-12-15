@@ -1,0 +1,20 @@
+[package]
+name = "munio-secrets"
+description = "Provider-agnostic secrets custody, canonical secretref:// identifiers, four-domain isolation, per-object storage encryption, and short-lived transport PKI for Munio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+munio-contracts = { version = "0.1.0", path = "../munio-contracts" }
+munio-crypto = { version = "0.1.0", path = "../munio-crypto" }
+munio-custody = { version = "0.1.0", path = "../munio-custody" }
+
+[dev-dependencies]
+munio-custody = { version = "0.1.0", path = "../munio-custody", features = ["scrub-observer"] }
+
+[lints]
+workspace = true
