@@ -5,6 +5,15 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 
 ## [Unreleased]
 
+### Changed
+- **Breaking trait addition (`munio-approver-verify`):** Added required method
+  `ReplayStore::is_exact_pair_consumed(&self, key: &ReplayKey) -> Result<bool, ApproverError>` so
+  execution permit reconciliation can distinguish an exact consumed
+  `(tenant_id, ceremony_id, subject_digest)` triple from coincidental separate collisions on
+  `ceremony_id` and `subject_digest`. Custom `ReplayStore` implementations must persist the
+  consumed `(tenant_id, ceremony_id, subject_digest)` tuple alongside their independent ceremony
+  and subject uniqueness indexes and return `Ok(true)` only when the exact triple was consumed.
+
 ### Fixed
 - Raised `DEFAULT_MUTANTS_TIMEOUT_SECONDS` in `xtask/src/mutants.rs` from `120` to `300` seconds
   and `DEFAULT_FULL_MUTANT_SHARDS` in `xtask/src/cli.rs` from `24` to `48` so cold unmutated
@@ -31,6 +40,63 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `docs/decisions/0006-quality-proofs.md`.
 
 ### Added
+- `munio-crypto::registry::SignatureDomain::ExecutionException`,
+  `SignatureDomain::HostIpcAuthorization`, and
+  `SignatureDomain::IndependentVerifierAuthorization` (workspace-internal breaking update):
+  dedicated `execution-exception` (`munio/01/execution-exception`; governance/evidence class),
+  `host-ipc-authorization` (`munio/01/host-ipc-authorization`; non-long-lived-governance,
+  non-CNSA-hash-hedged), and `independent-verifier-authorization`
+  (`munio/01/independent-verifier-authorization`; long-lived governance class) signing domains
+  separating time-bounded execution transport/legacy-mechanism exceptions, ephemeral local
+  privileged host-adapter execution authorizations, and out-of-band independent verifier
+  authorizations from delivery and trust-root governance domains, expanding `SignatureDomain::ALL`
+  from 8 to 11 elements.
+- Pure `#![no_std]` (`#![forbid(unsafe_code)]`) execution lease and lifecycle kernel modules in
+  `munio-kernel` plus the `#![no_std]` (`alloc`, `#![forbid(unsafe_code)]`) execution bounded
+  context crate (`munio-execution`):
+  - `munio-kernel::lease`: half-open lease window validity, conservative symmetric
+    clock-uncertainty and offline-budget horizon checks, canonical decimal-string `u64` epoch
+    parsing without wraparound, and monotonic campaign-epoch / recovery-generation renewal backed
+    by Kani proofs.
+  - `munio-kernel::exec_state`: closed 16-state execution lifecycle machine (`draft` through
+    `succeeded`, `failed`, `canceled`, `expired`, `blocked`, `unknown`, `safety-unknown`) with
+    private state fields, prerequisite authorization/lease/start progress tracking, and validated
+    rehydration (`ExecutionMachineState::rehydrate`), guaranteeing authorization and active-lease
+    prerequisites before execution start, fresh lease issuance after expiry, explicit safety-gate
+    recovery (`ExecutionEvent::SafetyCleared`), pre-start vs. post-start connection-loss
+    semantics, postcondition verification before `succeeded`, and non-reexecution of started,
+    uncertain, or completed destructive or high-impact steps across retries until explicit durable
+    reconciliation (`ExecutionEvent::ReconcileToNotApplied`), backed by Kani proofs.
+  - `munio-execution`: tenant-scoped `AgentRegistration` (requiring authenticated
+    `SignatureDomain::HandshakeAuthentication` hello proofs bound to enrolled public key-set
+    digests and freshness nonces before counter/epoch checks or quarantine), `ConnectorProfile`
+    (enforcing strict transport/crypto-floor pairing and rejecting free-string `exception_ref`),
+    `<= 30`-day `AgentlessTransportException` (with canonical authorized target-set membership
+    checks for observe-only scopes) and `LegacyMechanismException` (`LIM-WINRM-LEGACY-MECH`
+    fail-closed for NTLM/CredSSP) authenticated via opaque hardware-quorum witnesses
+    (`VerifiedAgentlessTransportException`, `VerifiedLegacyMechanismException` in
+    `SignatureDomain::ExecutionException`), `ExecutionLease`, `ExecutionRuntime` (reboot
+    checkpoints, immutable receipts, separated `RecoveryRecord`, rejection of uncheckpointed
+    reboot events in `apply`, and ledger-bound history-verified `ExecutionRuntimeSnapshot` /
+    `ExecutionRuntime::rehydrate` cross-checking durable operation authorizations and
+    reconciliation witness records), `verify_work_item` (rejecting archival
+    `plan_authorization_envelope`, enforcing clear/sealed `oneOf` mutex with mandatory decrypted
+    plan inspection and verified sealed-envelope reference binding, projecting and verifying exact
+    approved plan actions and target bindings, retaining signed authorization and execution-window
+    bounds, independently deriving minimum impact class via `ActionImpactClassifier`, binding
+    an explicit delivery-binding subject type tag and tenant/operation/step/target/plan/lease/
+    capabilities/sealed-refs into the canonical `SignatureDomain::Delivery` co-signature subject,
+    enforcing local executor identity, lease/horizon, safety gates, capabilities, and independent
+    tenant hardware quorum), single-use `ConsumedExecutionPermit` bound to verified plan actions,
+    targets, derived step kinds, and signed bounds with durable lease-independent destructive-effect
+    guards and reconciliation tracking (`ExecutionPermitLedger`, reference implementation
+    `InMemoryExecutionPermitLedger`), centralized pre-acquire and live post-acquire / pre-execution agentless transport floor, credential, safety, and horizon
+    revalidation via `DispatchContextProvider` (`LIM-WINRM-PQ`, `LIM-SSH-PQ`,
+    `LIM-AUTH-AGENTLESS`) with unconditional session release, `ConnectorRegistry` backed by
+    `munio-support-profiles`, and the 1 MiB length-prefixed canonical MCJ-1 `host_ipc` codec,
+    adapter-side peer-ACL + single-use cryptographic execution authorization and replay gate
+    (`authorize_and_decode_request`), and server-authenticated client with full response
+    correlation (`request_id`, `tenant_id`, `operation_id`, `step_id`, `plan_digest`, `action`).
 - Provider-agnostic secrets custody, storage key wrapping, and short-lived transport PKI crate
   (`munio-secrets`, `#![forbid(unsafe_code)]`):
   - `munio-secrets::reference`: metadata-only canonical `SecretRef` identifiers

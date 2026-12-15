@@ -1,7 +1,9 @@
 //! MCJ-1 (RFC 8785 JCS integer-safe subset) canonical JSON parser, validator, and serializer.
 
 use alloc::collections::BTreeMap;
-use alloc::string::{String, ToString};
+use alloc::string::String;
+#[cfg(test)]
+use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt;
@@ -100,7 +102,7 @@ pub enum JsonValue {
 
 /// Shared node-count and cumulative decoded string-byte budget enforced identically by both
 /// MCJ-1 parsing and MCJ-1 canonical serialization.
-struct Budget {
+pub(crate) struct Budget {
     node_count: usize,
     string_bytes: usize,
     max_string_bytes: usize,
@@ -113,7 +115,7 @@ impl Default for Budget {
 }
 
 impl Budget {
-    const fn with_max_string_bytes(max_string_bytes: usize) -> Self {
+    pub(crate) const fn with_max_string_bytes(max_string_bytes: usize) -> Self {
         Self {
             node_count: 0,
             string_bytes: 0,
@@ -121,7 +123,7 @@ impl Budget {
         }
     }
 
-    fn account_node(&mut self) -> Result<(), Mcj1Error> {
+    pub(crate) fn account_node(&mut self) -> Result<(), Mcj1Error> {
         self.node_count = self.node_count.saturating_add(1);
         if self.node_count > MCJ1_MAX_NODES {
             return Err(Mcj1Error::LimitExceeded { limit: "max_nodes" });
@@ -129,7 +131,11 @@ impl Budget {
         Ok(())
     }
 
-    fn account_string_bytes(&mut self, added: usize) -> Result<(), Mcj1Error> {
+    pub(crate) const fn remaining_string_bytes(&self) -> usize {
+        self.max_string_bytes.saturating_sub(self.string_bytes)
+    }
+
+    pub(crate) fn account_string_bytes(&mut self, added: usize) -> Result<(), Mcj1Error> {
         let next = self.string_bytes.saturating_add(added);
         if next > self.max_string_bytes {
             return Err(Mcj1Error::LimitExceeded {
@@ -149,11 +155,11 @@ const fn validate_depth_against(depth: usize, max_depth: usize) -> Result<(), Mc
     }
 }
 
-const fn validate_depth(depth: usize) -> Result<(), Mcj1Error> {
+pub(crate) const fn validate_depth(depth: usize) -> Result<(), Mcj1Error> {
     validate_depth_against(depth, MCJ1_MAX_DEPTH)
 }
 
-const fn validate_safe_int(n: i64) -> Result<i64, Mcj1Error> {
+pub(crate) const fn validate_safe_int(n: i64) -> Result<i64, Mcj1Error> {
     if n < MCJ1_MIN_SAFE_INT || n > MCJ1_MAX_SAFE_INT {
         Err(Mcj1Error::IntegerOutOfRange)
     } else {
@@ -197,13 +203,13 @@ impl JsonValue {
     ) -> Result<String, Mcj1Error> {
         let mut out = String::new();
         let mut budget = Budget::with_max_string_bytes(max_string_bytes);
-        self.write_canonical(&mut out, 0, &mut budget)?;
+        self.write_canonical_to(&mut out, 0, &mut budget)?;
         Ok(out)
     }
 
-    fn write_canonical(
+    pub(crate) fn write_canonical_to<W: CanonicalStringWriter>(
         &self,
-        out: &mut String,
+        out: &mut W,
         depth: usize,
         budget: &mut Budget,
     ) -> Result<(), Mcj1Error> {
@@ -213,40 +219,38 @@ impl JsonValue {
             Self::Null => out.push_str("null"),
             Self::Bool(true) => out.push_str("true"),
             Self::Bool(false) => out.push_str("false"),
-            Self::Int(n) => {
-                let checked = validate_safe_int(*n)?;
-                out.push_str(&checked.to_string());
-            }
+            Self::Int(n) => write_canonical_i64(*n, out)?,
             Self::String(s) => {
                 budget.account_string_bytes(s.len())?;
                 write_canonical_string(s, out);
             }
             Self::Array(items) => {
                 validate_depth(depth + 1)?;
-                out.push('[');
+                out.push_char('[');
                 for (idx, item) in items.iter().enumerate() {
                     if idx > 0 {
-                        out.push(',');
+                        out.push_char(',');
                     }
-                    item.write_canonical(out, depth + 1, budget)?;
+                    item.write_canonical_to(out, depth + 1, budget)?;
                 }
-                out.push(']');
+                out.push_char(']');
             }
             Self::Object(map) => {
                 validate_depth(depth + 1)?;
-                let mut entries: Vec<(&String, &JsonValue)> = map.iter().collect();
+                let mut entries: Vec<(&str, &JsonValue)> =
+                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
                 entries.sort_by(|(a, _), (b, _)| cmp_utf16_code_units(a, b));
-                out.push('{');
+                out.push_char('{');
                 for (idx, (k, v)) in entries.into_iter().enumerate() {
                     if idx > 0 {
-                        out.push(',');
+                        out.push_char(',');
                     }
                     budget.account_string_bytes(k.len())?;
                     write_canonical_string(k, out);
-                    out.push(':');
-                    v.write_canonical(out, depth + 1, budget)?;
+                    out.push_char(':');
+                    v.write_canonical_to(out, depth + 1, budget)?;
                 }
-                out.push('}');
+                out.push_char('}');
             }
         }
         Ok(())
@@ -259,7 +263,7 @@ pub fn cmp_utf16_code_units(a: &str, b: &str) -> Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
 
-trait CanonicalStringWriter {
+pub(crate) trait CanonicalStringWriter {
     fn push_char(&mut self, ch: char);
     fn push_str(&mut self, s: &str);
 }
@@ -272,6 +276,57 @@ impl CanonicalStringWriter for String {
     fn push_str(&mut self, s: &str) {
         Self::push_str(self, s);
     }
+}
+
+/// Zero-allocation byte-length counter implementing [`CanonicalStringWriter`] for two-pass exact
+/// pre-allocation without resizing or copying canonical JSON buffers.
+pub(crate) struct ByteCounter(pub(crate) usize);
+
+impl CanonicalStringWriter for ByteCounter {
+    fn push_char(&mut self, ch: char) {
+        self.0 = self.0.saturating_add(ch.len_utf8());
+    }
+
+    fn push_str(&mut self, s: &str) {
+        self.0 = self.0.saturating_add(s.len());
+    }
+}
+
+pub(crate) fn write_canonical_i64<W: CanonicalStringWriter>(
+    n: i64,
+    out: &mut W,
+) -> Result<(), Mcj1Error> {
+    let checked = validate_safe_int(n)?;
+    if checked < 0 {
+        out.push_char('-');
+    }
+    let mut mag = checked.unsigned_abs();
+    let mut digits = ['0'; 20];
+    let mut len = 0usize;
+    loop {
+        let ch = match mag % 10 {
+            0 => '0',
+            1 => '1',
+            2 => '2',
+            3 => '3',
+            4 => '4',
+            5 => '5',
+            6 => '6',
+            7 => '7',
+            8 => '8',
+            _ => '9',
+        };
+        digits[len] = ch;
+        len += 1;
+        mag /= 10;
+        if mag == 0 {
+            break;
+        }
+    }
+    for idx in (0..len).rev() {
+        out.push_char(digits[idx]);
+    }
+    Ok(())
 }
 
 fn write_canonical_char<W: CanonicalStringWriter>(ch: char, out: &mut W) {
@@ -294,7 +349,7 @@ fn write_canonical_char<W: CanonicalStringWriter>(ch: char, out: &mut W) {
     }
 }
 
-fn write_canonical_string<W: CanonicalStringWriter>(s: &str, out: &mut W) {
+pub(crate) fn write_canonical_string<W: CanonicalStringWriter>(s: &str, out: &mut W) {
     out.push_char('"');
     for ch in s.chars() {
         write_canonical_char(ch, out);
@@ -312,6 +367,23 @@ pub fn parse(input: &str) -> Result<JsonValue, Mcj1Error> {
     Parser::new(input).parse_root()
 }
 
+/// Parse a JSON document under strict MCJ-1 rules directly into a caller-supplied [`Mcj1ParseSink`].
+///
+/// Unlike [`parse`], every heap allocation for decoded strings, object keys, arrays, objects, and
+/// values is owned by `sink`. Whenever parsing fails for any reason (trailing data, duplicate
+/// keys, invalid escapes, unescaped control characters, truncated input, or depth/node/string
+/// budget exhaustion), the parser drops its active string buffer, pending object key, and
+/// container stack before returning so sink-owned [`Drop`] implementations can scrub every
+/// intermediate allocation.
+///
+/// # Errors
+///
+/// Returns [`Mcj1Error`] on syntax errors, duplicate keys, non-integer numbers, out-of-range
+/// integers, invalid escapes, unescaped control characters, or resource/depth limit violations.
+pub fn parse_with_sink<S: Mcj1ParseSink>(input: &str, sink: &mut S) -> Result<S::Value, Mcj1Error> {
+    Parser::new(input).parse_root_with(sink)
+}
+
 /// Parse and immediately re-serialize `input` into canonical MCJ-1 JSON text.
 ///
 /// # Errors
@@ -321,30 +393,69 @@ pub fn canonicalize(input: &str) -> Result<String, Mcj1Error> {
     parse(input)?.to_canonical_string()
 }
 
-trait ParseSink {
+/// Streaming construction sink for strict MCJ-1 parsing via [`parse_with_sink`].
+///
+/// Implementations control all allocations for decoded strings, pending object keys, partial
+/// arrays, partial objects, and diagnostic behavior on duplicate keys.
+pub trait Mcj1ParseSink {
+    /// Parsed JSON value representation owned by the sink.
     type Value;
-    type Array: Default;
-    type Object: Default;
+    /// Mutable string builder owned by the sink while unescaping a JSON string.
+    type StringBuf;
+    /// Decoded object-key representation produced from [`Self::StringBuf`].
+    type Key;
+    /// Mutable array container builder owned by the sink.
+    type Array;
+    /// Mutable object container builder owned by the sink.
+    type Object;
 
+    /// Construct a `null` value.
     fn null(&mut self) -> Self::Value;
+    /// Construct a boolean value.
     fn bool(&mut self, value: bool) -> Self::Value;
+    /// Construct a validated safe integer value.
     fn int(&mut self, value: i64) -> Self::Value;
-    fn string(&mut self, value: String) -> Self::Value;
+    /// Allocate a string buffer sized for at most `max_decoded_bytes` UTF-8 bytes.
+    ///
+    /// The parser guarantees that the cumulative UTF-8 bytes pushed via [`Self::string_push`] for
+    /// this string will never exceed `max_decoded_bytes`, allowing scrub-aware sinks to pre-size
+    /// storage and avoid un-scrubbed intermediate buffer reallocations.
+    fn string_begin(&mut self, max_decoded_bytes: usize) -> Self::StringBuf;
+    /// Append one decoded Unicode scalar value to `buf`.
+    fn string_push(&mut self, buf: &mut Self::StringBuf, ch: char);
+    /// Finalize `buf` into a decoded object key.
+    fn string_finish_key(&mut self, buf: Self::StringBuf) -> Self::Key;
+    /// Finalize `buf` into a decoded JSON string value.
+    fn string_finish_value(&mut self, buf: Self::StringBuf) -> Self::Value;
+    /// Create an empty array container builder.
+    fn array_begin(&mut self) -> Self::Array;
+    /// Append `item` to `array`.
     fn array_push(&mut self, array: &mut Self::Array, item: Self::Value);
+    /// Finalize `array` into a JSON array value.
     fn array_finish(&mut self, array: Self::Array) -> Self::Value;
+    /// Create an empty object container builder.
+    fn object_begin(&mut self) -> Self::Object;
+    /// Insert `(key, value)` into `object`.
+    ///
+    /// # Errors
+    ///
+    /// Must return [`Mcj1Error::DuplicateKey`] if `key` is already present in `object`.
     fn object_insert(
         &mut self,
         object: &mut Self::Object,
-        key: String,
+        key: Self::Key,
         value: Self::Value,
     ) -> Result<(), Mcj1Error>;
+    /// Finalize `object` into a JSON object value.
     fn object_finish(&mut self, object: Self::Object) -> Self::Value;
 }
 
 struct AstSink;
 
-impl ParseSink for AstSink {
+impl Mcj1ParseSink for AstSink {
     type Value = JsonValue;
+    type StringBuf = String;
+    type Key = String;
     type Array = Vec<JsonValue>;
     type Object = BTreeMap<String, JsonValue>;
 
@@ -360,8 +471,24 @@ impl ParseSink for AstSink {
         JsonValue::Int(value)
     }
 
-    fn string(&mut self, value: String) -> Self::Value {
-        JsonValue::String(value)
+    fn string_begin(&mut self, max_decoded_bytes: usize) -> Self::StringBuf {
+        String::with_capacity(max_decoded_bytes)
+    }
+
+    fn string_push(&mut self, buf: &mut Self::StringBuf, ch: char) {
+        buf.push(ch);
+    }
+
+    fn string_finish_key(&mut self, buf: Self::StringBuf) -> Self::Key {
+        buf
+    }
+
+    fn string_finish_value(&mut self, buf: Self::StringBuf) -> Self::Value {
+        JsonValue::String(buf)
+    }
+
+    fn array_begin(&mut self) -> Self::Array {
+        Default::default()
     }
 
     fn array_push(&mut self, array: &mut Self::Array, item: Self::Value) {
@@ -372,10 +499,14 @@ impl ParseSink for AstSink {
         JsonValue::Array(array)
     }
 
+    fn object_begin(&mut self) -> Self::Object {
+        Default::default()
+    }
+
     fn object_insert(
         &mut self,
         object: &mut Self::Object,
-        key: String,
+        key: Self::Key,
         value: Self::Value,
     ) -> Result<(), Mcj1Error> {
         if object.contains_key(&key) {
@@ -417,7 +548,7 @@ impl<'a> Parser<'a> {
         self.parse_root_with(&mut AstSink)
     }
 
-    fn parse_root_with<S: ParseSink>(&mut self, sink: &mut S) -> Result<S::Value, Mcj1Error> {
+    fn parse_root_with<S: Mcj1ParseSink>(&mut self, sink: &mut S) -> Result<S::Value, Mcj1Error> {
         self.skip_ws();
         let val = self.parse_value_with(sink)?;
         self.skip_ws();
@@ -440,11 +571,15 @@ impl<'a> Parser<'a> {
         self.pos = self.pos.saturating_add(count);
     }
 
-    fn parse_object_key_and_colon(&mut self) -> Result<String, Mcj1Error> {
+    fn parse_object_key_and_colon<S: Mcj1ParseSink>(
+        &mut self,
+        sink: &mut S,
+    ) -> Result<S::Key, Mcj1Error> {
         if self.peek() != Some(b'"') {
             return Err(Mcj1Error::UnexpectedByte { offset: self.pos });
         }
-        let key = self.parse_string()?;
+        let buf = self.parse_string_buf(sink)?;
+        let key = sink.string_finish_key(buf);
         self.skip_ws();
         if self.peek() != Some(b':') {
             return Err(Mcj1Error::UnexpectedByte { offset: self.pos });
@@ -454,13 +589,16 @@ impl<'a> Parser<'a> {
         Ok(key)
     }
 
-    fn parse_value_with<S: ParseSink>(&mut self, sink: &mut S) -> Result<S::Value, Mcj1Error> {
-        enum ContainerFrame<A, O> {
+    fn parse_value_with<S: Mcj1ParseSink>(&mut self, sink: &mut S) -> Result<S::Value, Mcj1Error> {
+        enum ContainerFrame<A, O, K> {
             Array(A),
-            Object { map: O, pending_key: String },
+            Object { map: O, pending_key: K },
         }
 
-        let mut frames: Vec<ContainerFrame<S::Array, S::Object>> = Vec::new();
+        // Pre-allocate to `max_depth + 1` so container-stack pushes never reallocate and release
+        // un-scrubbed pending-key or container handles before drop.
+        let mut frames: Vec<ContainerFrame<S::Array, S::Object, S::Key>> =
+            Vec::with_capacity(self.max_depth.saturating_add(1));
         loop {
             let depth = frames.len();
             validate_depth_against(depth, self.max_depth)?;
@@ -479,12 +617,15 @@ impl<'a> Parser<'a> {
                     self.parse_literal_bytes(b"false")?;
                     sink.bool(false)
                 }
-                b'"' => sink.string(self.parse_string()?),
+                b'"' => {
+                    let buf = self.parse_string_buf(sink)?;
+                    sink.string_finish_value(buf)
+                }
                 b'[' => {
                     validate_depth_against(depth + 1, self.max_depth)?;
                     self.pos += 1;
                     self.skip_ws();
-                    let arr = S::Array::default();
+                    let arr = sink.array_begin();
                     if self.peek() == Some(b']') {
                         self.pos += 1;
                         sink.array_finish(arr)
@@ -497,12 +638,12 @@ impl<'a> Parser<'a> {
                     validate_depth_against(depth + 1, self.max_depth)?;
                     self.pos += 1;
                     self.skip_ws();
-                    let map = S::Object::default();
+                    let map = sink.object_begin();
                     if self.peek() == Some(b'}') {
                         self.pos += 1;
                         sink.object_finish(map)
                     } else {
-                        let key = self.parse_object_key_and_colon()?;
+                        let key = self.parse_object_key_and_colon(sink)?;
                         frames.push(ContainerFrame::Object {
                             map,
                             pending_key: key,
@@ -547,7 +688,7 @@ impl<'a> Parser<'a> {
                             Some(b',') => {
                                 self.pos += 1;
                                 self.skip_ws();
-                                let key = self.parse_object_key_and_colon()?;
+                                let key = self.parse_object_key_and_colon(sink)?;
                                 frames.push(ContainerFrame::Object {
                                     map,
                                     pending_key: key,
@@ -617,10 +758,31 @@ impl<'a> Parser<'a> {
         validate_safe_int(acc)
     }
 
-    fn parse_string(&mut self) -> Result<String, Mcj1Error> {
-        let mut out = String::new();
-        self.parse_string_with(|ch| out.push(ch))?;
-        Ok(out)
+    fn scan_string_capacity_bound(&self) -> usize {
+        let remaining_budget = self.budget.remaining_string_bytes();
+        let start = self.pos.saturating_add(1);
+        let tail = self.bytes.get(start..).unwrap_or(&[]);
+        let mut escaped = false;
+        for (offset, &b) in tail.iter().take(remaining_budget).enumerate() {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                return offset;
+            }
+        }
+        tail.len().min(remaining_budget)
+    }
+
+    fn parse_string_buf<S: Mcj1ParseSink>(
+        &mut self,
+        sink: &mut S,
+    ) -> Result<S::StringBuf, Mcj1Error> {
+        let max_decoded_bytes = self.scan_string_capacity_bound();
+        let mut buf = sink.string_begin(max_decoded_bytes);
+        self.parse_string_with(|ch| sink.string_push(&mut buf, ch))?;
+        Ok(buf)
     }
 
     fn parse_string_with(&mut self, mut on_char: impl FnMut(char)) -> Result<(), Mcj1Error> {
@@ -757,8 +919,10 @@ mod kani_proofs {
 
     struct VerifySink;
 
-    impl ParseSink for VerifySink {
+    impl Mcj1ParseSink for VerifySink {
         type Value = VerifiedValue;
+        type StringBuf = (usize, u8);
+        type Key = ();
         type Array = ();
         type Object = ();
 
@@ -774,13 +938,31 @@ mod kani_proofs {
             VerifiedValue::Int(value)
         }
 
-        fn string(&mut self, value: String) -> Self::Value {
-            let bytes = value.as_bytes();
+        fn string_begin(&mut self, _max_decoded_bytes: usize) -> Self::StringBuf {
+            (0, 0)
+        }
+
+        fn string_push(&mut self, buf: &mut Self::StringBuf, ch: char) {
+            let mut enc = [0u8; 4];
+            let bytes = ch.encode_utf8(&mut enc).as_bytes();
+            if buf.0 == 0
+                && let Some(&first) = bytes.first()
+            {
+                buf.1 = first;
+            }
+            buf.0 = buf.0.saturating_add(bytes.len());
+        }
+
+        fn string_finish_key(&mut self, _buf: Self::StringBuf) -> Self::Key {}
+
+        fn string_finish_value(&mut self, buf: Self::StringBuf) -> Self::Value {
             VerifiedValue::String {
-                len: bytes.len(),
-                first: bytes.first().copied().unwrap_or(0),
+                len: buf.0,
+                first: buf.1,
             }
         }
+
+        fn array_begin(&mut self) -> Self::Array {}
 
         fn array_push(&mut self, _array: &mut Self::Array, _item: Self::Value) {}
 
@@ -788,10 +970,12 @@ mod kani_proofs {
             VerifiedValue::Array
         }
 
+        fn object_begin(&mut self) -> Self::Object {}
+
         fn object_insert(
             &mut self,
             _object: &mut Self::Object,
-            _key: String,
+            _key: Self::Key,
             _value: Self::Value,
         ) -> Result<(), Mcj1Error> {
             Ok(())
@@ -1672,5 +1856,107 @@ mod tests {
             assert!(disp.len() < 256, "Display output unbounded: {}", disp.len());
             assert_eq!(err.clone(), err);
         }
+    }
+
+    #[test]
+    fn scan_string_capacity_bound_respects_escapes_and_remaining_budget() {
+        struct RecordingSink {
+            inner: AstSink,
+            hints: Vec<usize>,
+        }
+
+        impl Mcj1ParseSink for RecordingSink {
+            type StringBuf = String;
+            type Key = String;
+            type Value = JsonValue;
+            type Array = Vec<JsonValue>;
+            type Object = BTreeMap<String, JsonValue>;
+
+            fn null(&mut self) -> Self::Value {
+                self.inner.null()
+            }
+            fn bool(&mut self, value: bool) -> Self::Value {
+                self.inner.bool(value)
+            }
+            fn int(&mut self, value: i64) -> Self::Value {
+                self.inner.int(value)
+            }
+            fn string_begin(&mut self, max_decoded_bytes: usize) -> Self::StringBuf {
+                self.hints.push(max_decoded_bytes);
+                self.inner.string_begin(max_decoded_bytes)
+            }
+            fn string_push(&mut self, buf: &mut Self::StringBuf, ch: char) {
+                self.inner.string_push(buf, ch);
+            }
+            fn string_finish_key(&mut self, buf: Self::StringBuf) -> Self::Key {
+                self.inner.string_finish_key(buf)
+            }
+            fn string_finish_value(&mut self, buf: Self::StringBuf) -> Self::Value {
+                self.inner.string_finish_value(buf)
+            }
+            fn array_begin(&mut self) -> Self::Array {
+                self.inner.array_begin()
+            }
+            fn array_push(&mut self, array: &mut Self::Array, item: Self::Value) {
+                self.inner.array_push(array, item);
+            }
+            fn array_finish(&mut self, array: Self::Array) -> Self::Value {
+                self.inner.array_finish(array)
+            }
+            fn object_begin(&mut self) -> Self::Object {
+                self.inner.object_begin()
+            }
+            fn object_insert(
+                &mut self,
+                object: &mut Self::Object,
+                key: Self::Key,
+                value: Self::Value,
+            ) -> Result<(), Mcj1Error> {
+                self.inner.object_insert(object, key, value)
+            }
+            fn object_finish(&mut self, object: Self::Object) -> Self::Value {
+                self.inner.object_finish(object)
+            }
+        }
+
+        // Direct Budget::remaining_string_bytes accounting check.
+        let mut budget = Budget::with_max_string_bytes(MCJ1_MAX_STRING_BYTES);
+        assert_eq!(budget.remaining_string_bytes(), MCJ1_MAX_STRING_BYTES);
+        assert!(budget.account_string_bytes(10).is_ok());
+        assert_eq!(budget.remaining_string_bytes(), MCJ1_MAX_STRING_BYTES - 10);
+
+        // Plain string and escaped quote string report exact raw lengths.
+        let mut sink = RecordingSink {
+            inner: AstSink,
+            hints: Vec::new(),
+        };
+        let parsed = parse_with_sink(r#"["hello","a\"b"]"#, &mut sink);
+        assert!(parsed.is_ok());
+        assert_eq!(sink.hints, alloc::vec![5, 4]);
+
+        // Second string longer than remaining budget is capped to exact remaining budget.
+        let first_len = MCJ1_MAX_STRING_BYTES - 3;
+        let capped_input = format!("[\"{}\",\"abcdef\"]", "a".repeat(first_len));
+        let mut capped_sink = RecordingSink {
+            inner: AstSink,
+            hints: Vec::new(),
+        };
+        let capped_res = parse_with_sink(&capped_input, &mut capped_sink);
+        assert_eq!(
+            capped_res,
+            Err(Mcj1Error::LimitExceeded {
+                limit: "max_string_bytes"
+            })
+        );
+        assert_eq!(capped_sink.hints, alloc::vec![first_len, 3]);
+
+        // Unterminated string falls through to tail.len().min(remaining_budget).
+        let mut eof_sink = RecordingSink {
+            inner: AstSink,
+            hints: Vec::new(),
+        };
+        let eof_res = parse_with_sink("\"xyz", &mut eof_sink);
+        assert_eq!(eof_res, Err(Mcj1Error::UnexpectedEof));
+        assert_eq!(eof_sink.hints, alloc::vec![3]);
     }
 }

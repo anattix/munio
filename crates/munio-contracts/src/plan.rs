@@ -1,12 +1,16 @@
 //! Canonical Plan document models with lossless unknown-field preservation.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
 
 use crate::ids::{TenantId, is_canonical_identifier};
-use crate::mcj1::{JsonValue, Mcj1Error};
+use crate::mcj1::{
+    Budget, ByteCounter, CanonicalStringWriter, JsonValue, Mcj1Error, cmp_utf16_code_units,
+    write_canonical_i64, write_canonical_string,
+};
 
 /// Reserved top-level keys on a canonical [`PlanSnapshot`].
 const RESERVED_PLAN_KEYS: [&str; 4] = ["schema_version", "tenant_id", "plan_id", "actions"];
@@ -112,15 +116,30 @@ impl CompiledPlan {
     /// conflicting `converge` targets, `extra_fields` contains a reserved key, or MCJ-1
     /// canonicalization fails.
     pub fn from_snapshot(snapshot: PlanSnapshot) -> Result<Self, PlanCodecError> {
-        let snapshot = snapshot.normalize()?;
-        let canonical_json = snapshot
-            .to_json_value()?
-            .to_canonical_string()
-            .map_err(PlanCodecError::Mcj1)?;
-        Ok(Self {
-            snapshot,
-            canonical_json,
-        })
+        Self::from_snapshot_or_return(snapshot).map_err(|boxed| boxed.0)
+    }
+
+    /// Construct a normalized [`CompiledPlan`] via zero-clone direct MCJ-1 canonicalization,
+    /// returning ownership of `snapshot` on error so security-sensitive callers can deterministically
+    /// scrub every owned plaintext string and map entry across every failure path.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Box<(PlanCodecError, PlanSnapshot)>` on any validation, normalization, or MCJ-1
+    /// canonicalization failure, preserving ownership of `snapshot` without cloning.
+    pub fn from_snapshot_or_return(
+        mut snapshot: PlanSnapshot,
+    ) -> Result<Self, Box<(PlanCodecError, PlanSnapshot)>> {
+        if let Err(err) = snapshot.normalize_in_place() {
+            return Err(Box::new((err, snapshot)));
+        }
+        match snapshot.to_canonical_string() {
+            Ok(canonical_json) => Ok(Self {
+                snapshot,
+                canonical_json,
+            }),
+            Err(err) => Err(Box::new((err, snapshot))),
+        }
     }
 
     /// Borrow the normalized [`PlanSnapshot`].
@@ -228,7 +247,83 @@ impl core::error::Error for PlanCodecError {
     }
 }
 
+enum PlanFieldValue<'a> {
+    Int(i64),
+    Str(&'a str),
+    Actions(&'a [PlanAction]),
+    Json(&'a JsonValue),
+}
+
+enum ActionFieldValue<'a> {
+    Int(i64),
+    Str(&'a str),
+    Json(&'a JsonValue),
+}
+
 impl PlanAction {
+    fn write_canonical_to<W: CanonicalStringWriter>(
+        &self,
+        out: &mut W,
+        budget: &mut Budget,
+    ) -> Result<(), PlanCodecError> {
+        if !is_canonical_identifier(&self.action_id) {
+            return Err(PlanCodecError::InvalidField("action_id"));
+        }
+        if !is_canonical_identifier(&self.target) {
+            return Err(PlanCodecError::InvalidField("target"));
+        }
+        for reserved in RESERVED_ACTION_KEYS {
+            if self.extra_fields.contains_key(reserved) {
+                return Err(PlanCodecError::ReservedExtraField(reserved));
+            }
+        }
+        budget.account_node().map_err(PlanCodecError::Mcj1)?;
+
+        let mut entries: Vec<(&str, ActionFieldValue<'_>)> =
+            Vec::with_capacity(self.extra_fields.len().saturating_add(4));
+        entries.push(("action_id", ActionFieldValue::Str(&self.action_id)));
+        entries.push(("target", ActionFieldValue::Str(&self.target)));
+        entries.push(("kind", ActionFieldValue::Str(self.kind.as_str())));
+        entries.push(("priority", ActionFieldValue::Int(self.priority)));
+        for (k, v) in &self.extra_fields {
+            entries.push((k.as_str(), ActionFieldValue::Json(v)));
+        }
+        entries.sort_by(|(a, _), (b, _)| cmp_utf16_code_units(a, b));
+
+        out.push_char('{');
+        for (idx, (k, val)) in entries.into_iter().enumerate() {
+            if idx > 0 {
+                out.push_char(',');
+            }
+            budget
+                .account_string_bytes(k.len())
+                .map_err(PlanCodecError::Mcj1)?;
+            write_canonical_string(k, out);
+            out.push_char(':');
+            match val {
+                ActionFieldValue::Str(s) => {
+                    budget.account_node().map_err(PlanCodecError::Mcj1)?;
+                    budget
+                        .account_string_bytes(s.len())
+                        .map_err(PlanCodecError::Mcj1)?;
+                    write_canonical_string(s, out);
+                }
+                ActionFieldValue::Int(n) => {
+                    budget.account_node().map_err(PlanCodecError::Mcj1)?;
+                    write_canonical_i64(n, out).map_err(PlanCodecError::Mcj1)?;
+                }
+                ActionFieldValue::Json(v) => {
+                    // PlanSnapshot root = depth 0, actions[] = depth 1, PlanAction = depth 2,
+                    // so every action field value starts at depth 3.
+                    v.write_canonical_to(out, 3, budget)
+                        .map_err(PlanCodecError::Mcj1)?;
+                }
+            }
+        }
+        out.push_char('}');
+        Ok(())
+    }
+
     /// Convert this action into an MCJ-1 [`JsonValue`] preserving all unknown fields.
     ///
     /// # Errors
@@ -312,6 +407,19 @@ impl PlanSnapshot {
     /// non-canonical, `actions` is empty, an `action_id` is duplicated, or two `converge` actions
     /// target the same resource.
     pub fn normalize(mut self) -> Result<Self, PlanCodecError> {
+        self.normalize_in_place()?;
+        Ok(self)
+    }
+
+    /// Validate plan and action invariants and sort `actions` in place deterministically by
+    /// `(priority, action_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanCodecError`] if `schema_version` is unsupported, identifiers are
+    /// non-canonical, `actions` is empty, an `action_id` is duplicated, or two `converge` actions
+    /// target the same resource.
+    pub fn normalize_in_place(&mut self) -> Result<(), PlanCodecError> {
         if self.schema_version != PLAN_SCHEMA_VERSION {
             return Err(PlanCodecError::UnsupportedSchemaVersion {
                 found: self.schema_version,
@@ -347,13 +455,111 @@ impl PlanSnapshot {
             }
         }
 
-        self.actions.sort_by(|a, b| {
+        self.actions.sort_unstable_by(|a, b| {
             a.priority
                 .cmp(&b.priority)
                 .then_with(|| a.action_id.cmp(&b.action_id))
         });
 
-        Ok(self)
+        Ok(())
+    }
+
+    /// Serialize this plan snapshot directly into canonical MCJ-1 UTF-8 JSON without cloning
+    /// intermediate [`JsonValue`] trees or reallocating the output buffer.
+    ///
+    /// Performs a sizing first pass that validates all schema and MCJ-1 budgets and computes the
+    /// exact UTF-8 byte length without cloning intermediate [`JsonValue`] trees or allocating
+    /// output text (using only temporary field-ordering vectors), then allocates a single
+    /// exact-capacity [`String`] and writes canonical MCJ-1 directly into it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanCodecError`] on unsupported `schema_version`, non-canonical identifiers,
+    /// reserved keys inside `extra_fields`, or MCJ-1 depth/budget/integer violations.
+    pub fn to_canonical_string(&self) -> Result<String, PlanCodecError> {
+        let mut counter = ByteCounter(0);
+        let mut count_budget = Budget::default();
+        self.write_canonical_to(&mut counter, &mut count_budget)?;
+
+        let mut out = String::with_capacity(counter.0);
+        let mut write_budget = Budget::default();
+        self.write_canonical_to(&mut out, &mut write_budget)?;
+        Ok(out)
+    }
+
+    fn write_canonical_to<W: CanonicalStringWriter>(
+        &self,
+        out: &mut W,
+        budget: &mut Budget,
+    ) -> Result<(), PlanCodecError> {
+        if self.schema_version != PLAN_SCHEMA_VERSION {
+            return Err(PlanCodecError::UnsupportedSchemaVersion {
+                found: self.schema_version,
+            });
+        }
+        if !is_canonical_identifier(&self.plan_id) {
+            return Err(PlanCodecError::InvalidField("plan_id"));
+        }
+        for reserved in RESERVED_PLAN_KEYS {
+            if self.extra_fields.contains_key(reserved) {
+                return Err(PlanCodecError::ReservedExtraField(reserved));
+            }
+        }
+        budget.account_node().map_err(PlanCodecError::Mcj1)?;
+
+        let mut entries: Vec<(&str, PlanFieldValue<'_>)> =
+            Vec::with_capacity(self.extra_fields.len().saturating_add(4));
+        entries.push(("schema_version", PlanFieldValue::Int(self.schema_version)));
+        entries.push(("tenant_id", PlanFieldValue::Str(self.tenant_id.as_str())));
+        entries.push(("plan_id", PlanFieldValue::Str(&self.plan_id)));
+        entries.push(("actions", PlanFieldValue::Actions(&self.actions)));
+        for (k, v) in &self.extra_fields {
+            entries.push((k.as_str(), PlanFieldValue::Json(v)));
+        }
+        entries.sort_by(|(a, _), (b, _)| cmp_utf16_code_units(a, b));
+
+        out.push_char('{');
+        for (idx, (k, val)) in entries.into_iter().enumerate() {
+            if idx > 0 {
+                out.push_char(',');
+            }
+            budget
+                .account_string_bytes(k.len())
+                .map_err(PlanCodecError::Mcj1)?;
+            write_canonical_string(k, out);
+            out.push_char(':');
+            match val {
+                PlanFieldValue::Int(n) => {
+                    budget.account_node().map_err(PlanCodecError::Mcj1)?;
+                    write_canonical_i64(n, out).map_err(PlanCodecError::Mcj1)?;
+                }
+                PlanFieldValue::Str(s) => {
+                    budget.account_node().map_err(PlanCodecError::Mcj1)?;
+                    budget
+                        .account_string_bytes(s.len())
+                        .map_err(PlanCodecError::Mcj1)?;
+                    write_canonical_string(s, out);
+                }
+                PlanFieldValue::Actions(actions) => {
+                    budget.account_node().map_err(PlanCodecError::Mcj1)?;
+                    out.push_char('[');
+                    for (action_idx, action) in actions.iter().enumerate() {
+                        if action_idx > 0 {
+                            out.push_char(',');
+                        }
+                        action.write_canonical_to(out, budget)?;
+                    }
+                    out.push_char(']');
+                }
+                PlanFieldValue::Json(v) => {
+                    // PlanSnapshot root = depth 0, so top-level extra_fields start at depth 1.
+                    v.write_canonical_to(out, 1, budget)
+                        .map_err(PlanCodecError::Mcj1)?;
+                }
+            }
+        }
+        out.push_char('}');
+        Ok(())
     }
 
     /// Convert this plan snapshot into an MCJ-1 [`JsonValue`] preserving all unknown fields.
@@ -834,6 +1040,186 @@ mod tests {
         assert_eq!(owned_snap, expected_snap);
         assert_eq!(owned_json, expected_json);
         assert_eq!(compiled_b.into_canonical_json(), expected_json);
+        Ok(())
+    }
+
+    #[test]
+    fn plan_snapshot_direct_canonicalization_matches_json_value_and_preserves_snapshot_on_error()
+    -> Result<(), PlanCodecError> {
+        let tenant = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")
+            .map_err(|_| PlanCodecError::InvalidField("tenant_id"))?;
+        let mut action_extra = BTreeMap::new();
+        action_extra.insert(
+            "z_note".to_string(),
+            JsonValue::String("line1\n\"quoted\"\\tab\t".to_string()),
+        );
+        action_extra.insert("neg_count".to_string(), JsonValue::Int(-42));
+        action_extra.insert("zero_count".to_string(), JsonValue::Int(0));
+        let mut plan_extra = BTreeMap::new();
+        plan_extra.insert("alpha".to_string(), JsonValue::Bool(true));
+        plan_extra.insert("omega".to_string(), JsonValue::Null);
+
+        let snap = PlanSnapshot {
+            schema_version: PLAN_SCHEMA_VERSION,
+            tenant_id: tenant.clone(),
+            plan_id: "plan-direct-canon".to_string(),
+            actions: alloc::vec![
+                PlanAction {
+                    action_id: "act-neg".to_string(),
+                    target: "host-01".to_string(),
+                    kind: ActionKind::Observe,
+                    priority: -9_007_199_254_740_991,
+                    extra_fields: action_extra,
+                },
+                PlanAction {
+                    action_id: "act-pos".to_string(),
+                    target: "host-02".to_string(),
+                    kind: ActionKind::Converge,
+                    priority: 9_007_199_254_740_991,
+                    extra_fields: BTreeMap::new(),
+                },
+            ],
+            extra_fields: plan_extra,
+        };
+
+        let direct = snap.to_canonical_string()?;
+        let via_json = snap
+            .to_json_value()?
+            .to_canonical_string()
+            .map_err(PlanCodecError::Mcj1)?;
+        assert_eq!(direct, via_json);
+        assert_eq!(direct.capacity(), direct.len());
+
+        // Normalization error returns the caller's snapshot intact for scrub-on-drop ownership.
+        let invalid_snap = PlanSnapshot {
+            schema_version: PLAN_SCHEMA_VERSION,
+            tenant_id: tenant.clone(),
+            plan_id: String::new(),
+            actions: snap.actions.clone(),
+            extra_fields: BTreeMap::new(),
+        };
+        let invalid_err = CompiledPlan::from_snapshot_or_return(invalid_snap.clone());
+        assert_eq!(
+            invalid_err,
+            Err(Box::new((
+                PlanCodecError::InvalidField("plan_id"),
+                invalid_snap
+            )))
+        );
+
+        // Canonicalization error (priority outside IEEE-754 safe integer range) returns the
+        // snapshot intact so callers can scrub every owned field before returning.
+        let unsafe_int_snap = PlanSnapshot {
+            schema_version: PLAN_SCHEMA_VERSION,
+            tenant_id: tenant,
+            plan_id: "plan-unsafe-int".to_string(),
+            actions: alloc::vec![PlanAction {
+                action_id: "act-huge".to_string(),
+                target: "host-01".to_string(),
+                kind: ActionKind::Observe,
+                priority: i64::MAX,
+                extra_fields: BTreeMap::new(),
+            }],
+            extra_fields: BTreeMap::new(),
+        };
+        let huge_err = CompiledPlan::from_snapshot_or_return(unsafe_int_snap.clone());
+        assert!(huge_err.is_err());
+        if let Err(boxed_huge) = huge_err {
+            let (huge_code, returned_huge) = *boxed_huge;
+            assert!(matches!(huge_code, PlanCodecError::Mcj1(_)));
+            assert!(!huge_code.to_string().is_empty());
+            assert_eq!(returned_huge, unsafe_int_snap);
+        }
+
+        // Direct `to_canonical_string` and `normalize` validation paths.
+        let normalized = snap.clone().normalize()?;
+        assert_eq!(normalized.to_canonical_string()?, direct);
+
+        let mut bad_ver = snap.clone();
+        bad_ver.schema_version = 99;
+        assert_eq!(
+            bad_ver.to_canonical_string(),
+            Err(PlanCodecError::UnsupportedSchemaVersion { found: 99 })
+        );
+
+        let mut bad_pid = snap.clone();
+        bad_pid.plan_id = "BAD PLAN".to_string();
+        assert_eq!(
+            bad_pid.to_canonical_string(),
+            Err(PlanCodecError::InvalidField("plan_id"))
+        );
+
+        let mut bad_aid = snap.clone();
+        bad_aid.actions[0].action_id = "BAD ACTION".to_string();
+        assert_eq!(
+            bad_aid.to_canonical_string(),
+            Err(PlanCodecError::InvalidField("action_id"))
+        );
+
+        let mut bad_tgt = snap.clone();
+        bad_tgt.actions[0].target = "BAD TARGET".to_string();
+        assert_eq!(
+            bad_tgt.to_canonical_string(),
+            Err(PlanCodecError::InvalidField("target"))
+        );
+
+        let mut bad_act_extra = snap.clone();
+        bad_act_extra.actions[0]
+            .extra_fields
+            .insert("kind".to_string(), JsonValue::String("verify".to_string()));
+        assert_eq!(
+            bad_act_extra.to_canonical_string(),
+            Err(PlanCodecError::ReservedExtraField("kind"))
+        );
+
+        // Depth parity between direct streaming `to_canonical_string` and `to_json_value`
+        // at the exact MCJ-1 depth boundary for both plan-level and action-level extra_fields.
+        let nest = |layers: usize| -> JsonValue {
+            let mut val = JsonValue::Int(1);
+            for _ in 0..layers {
+                val = JsonValue::Array(alloc::vec![val]);
+            }
+            val
+        };
+        let mut plan_max_depth = snap.clone();
+        plan_max_depth
+            .extra_fields
+            .insert("deep".to_string(), nest(crate::mcj1::MCJ1_MAX_DEPTH - 1));
+        assert_eq!(
+            plan_max_depth.to_canonical_string()?,
+            plan_max_depth
+                .to_json_value()?
+                .to_canonical_string()
+                .map_err(PlanCodecError::Mcj1)?
+        );
+        let mut plan_over_depth = snap.clone();
+        plan_over_depth
+            .extra_fields
+            .insert("deep".to_string(), nest(crate::mcj1::MCJ1_MAX_DEPTH));
+        assert!(matches!(
+            plan_over_depth.to_canonical_string(),
+            Err(PlanCodecError::Mcj1(Mcj1Error::MaxDepthExceeded))
+        ));
+
+        let mut action_max_depth = snap.clone();
+        action_max_depth.actions[0]
+            .extra_fields
+            .insert("deep".to_string(), nest(crate::mcj1::MCJ1_MAX_DEPTH - 3));
+        assert_eq!(
+            action_max_depth.to_canonical_string()?,
+            action_max_depth
+                .to_json_value()?
+                .to_canonical_string()
+                .map_err(PlanCodecError::Mcj1)?
+        );
+        let mut action_over_depth = snap;
+        action_over_depth.actions[0]
+            .extra_fields
+            .insert("deep".to_string(), nest(crate::mcj1::MCJ1_MAX_DEPTH - 2));
+        assert!(matches!(
+            action_over_depth.to_canonical_string(),
+            Err(PlanCodecError::Mcj1(Mcj1Error::MaxDepthExceeded))
+        ));
         Ok(())
     }
 }

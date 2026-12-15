@@ -544,7 +544,7 @@ impl fmt::Display for SignatureSuite {
     }
 }
 
-/// Closed set of eight cryptographic signature domains.
+/// Closed set of eleven cryptographic signature domains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SignatureDomain {
     /// Control-plane delivery signature (`delivery`).
@@ -559,24 +559,34 @@ pub enum SignatureDomain {
     TrustRootUpdate,
     /// Online key-exchange handshake authentication (`handshake-authentication`).
     HandshakeAuthentication,
+    /// Time-bounded execution transport or legacy-mechanism exception (`execution-exception`).
+    ExecutionException,
+    /// Local privileged host-adapter action authorization (`host-ipc-authorization`).
+    HostIpcAuthorization,
     /// Machine custody attestation authenticating sealed protected envelopes (`custody-attestation`).
     CustodyAttestation,
     /// Governance-signed registration of tenant custody authority key sets
     /// (`custody-authority-registration`).
     CustodyAuthorityRegistration,
+    /// Out-of-band independent verifier authorization for high-impact agentless steps
+    /// (`independent-verifier-authorization`).
+    IndependentVerifierAuthorization,
 }
 
 impl SignatureDomain {
-    /// All eight registered signature domains in canonical order.
-    pub const ALL: [Self; 8] = [
+    /// All eleven registered signature domains in canonical order.
+    pub const ALL: [Self; 11] = [
         Self::Delivery,
         Self::TenantAuthorization,
         Self::Evidence,
         Self::ContentManifest,
         Self::TrustRootUpdate,
         Self::HandshakeAuthentication,
+        Self::ExecutionException,
+        Self::HostIpcAuthorization,
         Self::CustodyAttestation,
         Self::CustodyAuthorityRegistration,
+        Self::IndependentVerifierAuthorization,
     ];
 
     /// Canonical wire string for this domain.
@@ -589,8 +599,11 @@ impl SignatureDomain {
             Self::ContentManifest => "content-manifest",
             Self::TrustRootUpdate => "trust-root-update",
             Self::HandshakeAuthentication => "handshake-authentication",
+            Self::ExecutionException => "execution-exception",
+            Self::HostIpcAuthorization => "host-ipc-authorization",
             Self::CustodyAttestation => "custody-attestation",
             Self::CustodyAuthorityRegistration => "custody-authority-registration",
+            Self::IndependentVerifierAuthorization => "independent-verifier-authorization",
         }
     }
 
@@ -604,8 +617,11 @@ impl SignatureDomain {
             "content-manifest" => Some(Self::ContentManifest),
             "trust-root-update" => Some(Self::TrustRootUpdate),
             "handshake-authentication" => Some(Self::HandshakeAuthentication),
+            "execution-exception" => Some(Self::ExecutionException),
+            "host-ipc-authorization" => Some(Self::HostIpcAuthorization),
             "custody-attestation" => Some(Self::CustodyAttestation),
             "custody-authority-registration" => Some(Self::CustodyAuthorityRegistration),
+            "independent-verifier-authorization" => Some(Self::IndependentVerifierAuthorization),
             _ => None,
         }
     }
@@ -620,22 +636,38 @@ impl SignatureDomain {
             Self::ContentManifest => "munio/01/content-manifest",
             Self::TrustRootUpdate => "munio/01/trust-root-update",
             Self::HandshakeAuthentication => "munio/01/handshake-authentication",
+            Self::ExecutionException => "munio/01/execution-exception",
+            Self::HostIpcAuthorization => "munio/01/host-ipc-authorization",
             Self::CustodyAttestation => "munio/01/custody-attestation",
             Self::CustodyAuthorityRegistration => "munio/01/custody-authority-registration",
+            Self::IndependentVerifierAuthorization => "munio/01/independent-verifier-authorization",
         }
     }
 
     /// Returns `true` iff this domain admits `cnsa2-mldsa87-slh256s-01`.
+    ///
+    /// Includes [`Self::ExecutionException`] and [`Self::CustodyAuthorityRegistration`] because
+    /// transport/legacy-mechanism exceptions and custody-authority governance registrations must
+    /// remain verifiable with hash-hedged signatures in long-horizon audit trails under `cnsa-2.0`.
     #[must_use]
     pub const fn admits_cnsa_hash_hedged(self) -> bool {
         matches!(
             self,
-            Self::TrustRootUpdate | Self::Evidence | Self::CustodyAuthorityRegistration
+            Self::TrustRootUpdate
+                | Self::Evidence
+                | Self::ExecutionException
+                | Self::CustodyAuthorityRegistration
         )
     }
 
-    /// Returns `true` for long-lived governance/evidence domains that emit the
-    /// `reduced-family-diversity` warning under `cnsa-2.0`.
+    /// Returns `true` for governance/evidence domains that emit the `reduced-family-diversity`
+    /// warning under `cnsa-2.0`.
+    ///
+    /// [`Self::ExecutionException`], [`Self::CustodyAuthorityRegistration`], and
+    /// [`Self::IndependentVerifierAuthorization`] are intentionally classified here because
+    /// waiving a default transport/mechanism floor, registering custody authorities, or issuing
+    /// out-of-band independent verifier authorizations is a governance/authorization decision
+    /// whose audit record must surface reduced family diversity under `cnsa-2.0`.
     #[must_use]
     pub const fn is_long_lived_governance_domain(self) -> bool {
         matches!(
@@ -643,7 +675,9 @@ impl SignatureDomain {
             Self::TenantAuthorization
                 | Self::TrustRootUpdate
                 | Self::Evidence
+                | Self::ExecutionException
                 | Self::CustodyAuthorityRegistration
+                | Self::IndependentVerifierAuthorization
         )
     }
 }
@@ -655,7 +689,7 @@ impl fmt::Display for SignatureDomain {
 }
 
 const _: () = {
-    assert!(SignatureDomain::ALL.len() == 8);
+    assert!(SignatureDomain::ALL.len() == 11);
     assert!(SignatureDomain::Delivery.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES);
     assert!(
         SignatureDomain::TenantAuthorization.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES
@@ -670,10 +704,22 @@ const _: () = {
             <= MAX_SIGNATURE_CONTEXT_BYTES
     );
     assert!(
+        SignatureDomain::ExecutionException.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES
+    );
+    assert!(
+        SignatureDomain::HostIpcAuthorization.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES
+    );
+    assert!(
         SignatureDomain::CustodyAttestation.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES
     );
     assert!(
         SignatureDomain::CustodyAuthorityRegistration
+            .context_string()
+            .len()
+            <= MAX_SIGNATURE_CONTEXT_BYTES
+    );
+    assert!(
+        SignatureDomain::IndependentVerifierAuthorization
             .context_string()
             .len()
             <= MAX_SIGNATURE_CONTEXT_BYTES
@@ -2664,7 +2710,7 @@ mod tests {
             })
         );
 
-        // CNSA 2.0 single-family on Delivery has no warning; on TenantAuthorization/TrustRootUpdate/Evidence emits warning.
+        // CNSA 2.0 single-family on Delivery has no warning; on TenantAuthorization/TrustRootUpdate/Evidence/ExecutionException emits warning.
         let cnsa_delivery = validate_signature_policy(
             CryptoProfile::Cnsa2_0,
             SignatureSuite::Cnsa2MlDsa87,
@@ -2688,7 +2734,9 @@ mod tests {
             SignatureDomain::TenantAuthorization,
             SignatureDomain::TrustRootUpdate,
             SignatureDomain::Evidence,
+            SignatureDomain::ExecutionException,
             SignatureDomain::CustodyAuthorityRegistration,
+            SignatureDomain::IndependentVerifierAuthorization,
         ] {
             let dec = validate_signature_policy(
                 CryptoProfile::Cnsa2_0,
@@ -2729,10 +2777,12 @@ mod tests {
             })
         );
 
-        // CNSA hash-hedged admitted ONLY in TrustRootUpdate, Evidence, and CustodyAuthorityRegistration.
+        // CNSA hash-hedged admitted ONLY in TrustRootUpdate, Evidence, ExecutionException,
+        // and CustodyAuthorityRegistration.
         for domain in [
             SignatureDomain::TrustRootUpdate,
             SignatureDomain::Evidence,
+            SignatureDomain::ExecutionException,
             SignatureDomain::CustodyAuthorityRegistration,
         ] {
             assert_eq!(
@@ -2759,7 +2809,9 @@ mod tests {
             SignatureDomain::TenantAuthorization,
             SignatureDomain::ContentManifest,
             SignatureDomain::HandshakeAuthentication,
+            SignatureDomain::HostIpcAuthorization,
             SignatureDomain::CustodyAttestation,
+            SignatureDomain::IndependentVerifierAuthorization,
         ] {
             assert_eq!(
                 validate_signature_policy(
