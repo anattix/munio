@@ -1582,11 +1582,16 @@ pub(super) fn validate_git_historical_blobs_with_budget_and_batch_size(
                     .map_err(|_| "invalid-utf8-repository-file".to_owned())?;
                 validate_text_neutrality_with_policy_cached(target, policy, &mut scan_cache)?;
             } else {
+                // Historical blobs in a fix-forward commit range are scanned for text neutrality,
+                // binary files, UTF-8 validity, and control characters; unresolved Git merge
+                // conflict markers are enforced on the tracked working tree so a subsequent fix
+                // commit can clean up an earlier stray marker without rewriting history.
                 validate_file_bytes_content_cached(
                     Path::new(path),
                     blob_bytes,
                     policy,
                     &mut scan_cache,
+                    false,
                 )?;
             }
         }
@@ -1655,13 +1660,50 @@ fn scan_printable_ascii_runs_cached(
     Ok(())
 }
 
+const CONFLICT_MARKER_FIXTURE_OPTOUT_HASH: &str = "# munio-hygiene: allow-conflict-markers-fixture";
+const CONFLICT_MARKER_FIXTURE_OPTOUT_SLASH: &str =
+    "// munio-hygiene: allow-conflict-markers-fixture";
+
+fn is_git_conflict_marker_line(line: &str) -> bool {
+    if let Some(rest) = line
+        .strip_prefix(concat!("<<<", "<<<<"))
+        .or_else(|| line.strip_prefix(concat!("|||", "||||")))
+        .or_else(|| line.strip_prefix(concat!(">>>", ">>>>")))
+    {
+        return rest.is_empty() || rest.starts_with(' ');
+    }
+    line == concat!("===", "====")
+}
+
+/// Reject unresolved Git merge-conflict markers (`<<<<<<<`, `|||||||`, `=======`, `>>>>>>>`)
+/// in tracked UTF-8 repository text files unless line 1 declares an explicit fixture opt-out.
+pub(super) fn validate_no_git_conflict_markers(content: &str) -> Result<(), String> {
+    let mut lines = content.lines();
+    let Some(first_line) = lines.next() else {
+        return Ok(());
+    };
+    let first_no_bom = first_line.strip_prefix('\u{feff}').unwrap_or(first_line);
+    let first_trimmed = first_no_bom.trim();
+    if first_trimmed == CONFLICT_MARKER_FIXTURE_OPTOUT_HASH
+        || first_trimmed == CONFLICT_MARKER_FIXTURE_OPTOUT_SLASH
+    {
+        return Ok(());
+    }
+    if is_git_conflict_marker_line(first_no_bom) || lines.any(is_git_conflict_marker_line) {
+        return Err("git-conflict-marker".to_owned());
+    }
+    Ok(())
+}
+
 /// Validate raw file bytes against the full repository file policy: text neutrality,
-/// bidi controls, binary file rejection, strict UTF-8, and control-character rejection.
+/// bidi controls, binary file rejection, strict UTF-8, control-character rejection, and
+/// optional Git merge-conflict marker rejection for tracked working-tree files.
 fn validate_file_bytes_content_cached(
     path: &Path,
     bytes: &[u8],
     policy: &TextHygienePolicy,
     scan_cache: &mut TreeScanCache,
+    check_conflict_markers: bool,
 ) -> Result<(), String> {
     if let Ok(content) = std::str::from_utf8(bytes) {
         validate_text_neutrality_with_policy_cached(content, policy, scan_cache)?;
@@ -1676,6 +1718,9 @@ fn validate_file_bytes_content_cached(
             .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n' | '\r'))
         {
             return Err("control-char-repository-file".to_owned());
+        }
+        if check_conflict_markers {
+            validate_no_git_conflict_markers(content)?;
         }
         return Ok(());
     }
@@ -1720,7 +1765,7 @@ fn scan_file_bytes_with_budget_cached(
     if *total_bytes > max_aggregate_bytes {
         return Err("oversized-hygiene-input".to_owned());
     }
-    validate_file_bytes_content_cached(path, &bytes, policy, scan_cache)
+    validate_file_bytes_content_cached(path, &bytes, policy, scan_cache, true)
 }
 
 #[cfg(test)]

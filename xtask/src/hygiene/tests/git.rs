@@ -22,7 +22,7 @@ use super::{
     synthetic_policy, validate_git_commit_range_with_policy,
     validate_git_historical_blobs_with_budget_and_batch_size, validate_git_log_records,
     validate_git_patch_added_content_with_limit, validate_git_range_syntax,
-    validate_public_neutrality_with_policy,
+    validate_no_git_conflict_markers, validate_public_neutrality_with_policy,
 };
 #[cfg(unix)]
 use super::{GitChildGuard, spawn_detached_thread};
@@ -2803,6 +2803,7 @@ fn git_cat_file_batch_parser_and_multi_chunk_historical_blob_scan() -> Result<()
     let b3 = write_blob(b"clean gamma\n")?;
     let b4 = write_blob(b"clean delta\n")?;
     let b5 = write_blob(b"clean epsilon\n")?;
+    let b_hist_conflict = write_blob(concat!("ok\n", ">>>", ">>>> origin/main\n").as_bytes())?;
     let b_link_ok = write_blob(b"docs/target.md")?;
     let b_link_bad = write_blob(b"docs/bramble.md")?;
     let b_link_non_utf8 = write_blob(&[0xFF, 0xFE])?;
@@ -2900,6 +2901,24 @@ fn git_cat_file_batch_parser_and_multi_chunk_historical_blob_scan() -> Result<()
         Err("oversized-hygiene-input".to_owned())
     );
 
+    // Historical blobs with a conflict marker fixed in a later commit do not retroactively
+    // block fix-forward commit-range checks (tracked tree scans enforce conflict markers).
+    assert_eq!(
+        validate_git_historical_blobs_with_budget_and_batch_size(
+            repo,
+            &[(
+                "100644".to_owned(),
+                b_hist_conflict,
+                "CHANGELOG.md".to_owned()
+            )],
+            &policy,
+            64,
+            256,
+            2,
+        ),
+        Ok(())
+    );
+
     // Symlink neutrality violation, non-UTF8 symlink target, missing object, gitlink, and
     // invalid OID all fail closed.
     assert_eq!(
@@ -2969,6 +2988,118 @@ fn git_cat_file_batch_parser_and_multi_chunk_historical_blob_scan() -> Result<()
         ),
         Err("git-log-failed".to_owned())
     );
+    Ok(())
+}
+
+#[test]
+fn git_conflict_markers_rejected_in_tracked_files_with_fixture_optout() -> Result<(), String> {
+    // Empty and ordinary text files (including 6-char, 8-char, indented, or non-space-delimited
+    // decorative lines) pass cleanly.
+    for clean in [
+        "",
+        "plain line\n",
+        concat!("<<<", "<<< HEAD\n"),
+        concat!("<<<", "<<<<< HEAD\n"),
+        concat!("<<<", "<<<<HEAD\n"),
+        concat!(" ", "<<<", "<<<< HEAD\n"),
+        concat!("|||", "||| base\n"),
+        concat!("|||", "||||| base\n"),
+        concat!("|||", "||||base\n"),
+        concat!("===", "===\n"),
+        concat!("===", "=====\n"),
+        concat!("===", "==== extra\n"),
+        concat!(">>>", ">>> origin/main\n"),
+        concat!(">>>", ">>>>> origin/main\n"),
+        concat!(">>>", ">>>>origin/main\n"),
+    ] {
+        assert_eq!(
+            validate_no_git_conflict_markers(clean),
+            Ok(()),
+            "expected clean text to pass: `{clean:?}`"
+        );
+    }
+
+    // All four standard Git conflict marker forms (bare, labeled, line 1, later line, BOM, CRLF)
+    // must fail closed with `git-conflict-marker`.
+    for polluted in [
+        concat!("<<<", "<<<<\n"),
+        concat!("<<<", "<<<< HEAD\n"),
+        concat!("\u{feff}", "<<<", "<<<< HEAD\n"),
+        concat!("ok\r\n", "<<<", "<<<< HEAD\r\n"),
+        concat!("|||", "||||\n"),
+        concat!("|||", "|||| merged common ancestors\n"),
+        concat!("ok\n", "|||", "|||| base\n"),
+        concat!("===", "====\n"),
+        concat!("ok\r\n", "===", "====\r\n"),
+        concat!(">>>", ">>>>\n"),
+        concat!(">>>", ">>>> origin/main\n"),
+        concat!("ok\n", ">>>", ">>>> origin/main\n"),
+    ] {
+        assert_eq!(
+            validate_no_git_conflict_markers(polluted),
+            Err("git-conflict-marker".to_owned()),
+            "expected git-conflict-marker rejection for `{polluted:?}`"
+        );
+    }
+
+    // Explicit line-1 fixture opt-out comments (`#` or `//`, with optional BOM/whitespace) allow
+    // intentional conflict-marker test fixtures, whereas placing the comment on line 2 does NOT.
+    for opted_out in [
+        concat!(
+            "# munio-hygiene: allow-conflict-markers-fixture\n",
+            "<<<",
+            "<<<< HEAD\n",
+            "===",
+            "====\n",
+            ">>>",
+            ">>>> origin/main\n"
+        ),
+        concat!(
+            "\u{feff}  // munio-hygiene: allow-conflict-markers-fixture  \r\n",
+            ">>>",
+            ">>>> origin/main\r\n"
+        ),
+    ] {
+        assert_eq!(
+            validate_no_git_conflict_markers(opted_out),
+            Ok(()),
+            "expected explicit line-1 fixture opt-out to pass"
+        );
+    }
+    let line2_optout = concat!(
+        "heading\n",
+        "# munio-hygiene: allow-conflict-markers-fixture\n",
+        ">>>",
+        ">>>> origin/main\n"
+    );
+    assert_eq!(
+        validate_no_git_conflict_markers(line2_optout),
+        Err("git-conflict-marker".to_owned())
+    );
+
+    // End-to-end tracked-file and directory scans enforce conflict-marker rejection.
+    let scratch = create_private_temp_dir("munio-conflict-marker-scan")?;
+    let policy = TextHygienePolicy::default();
+    let changelog = scratch.0.join("CHANGELOG.md");
+    fs::write(
+        &changelog,
+        concat!("# Changelog\n\n", ">>>", ">>>> origin/main\n"),
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(
+        scan_file_bytes(&changelog, &policy),
+        Err("git-conflict-marker".to_owned())
+    );
+    assert_eq!(
+        scan_dir_no_symlinks(&scratch.0, &policy, true),
+        Err("git-conflict-marker".to_owned())
+    );
+    assert_eq!(
+        scan_git_ls_files_output(&scratch.0, b"CHANGELOG.md\0", &policy),
+        Err("git-conflict-marker".to_owned())
+    );
+    fs::write(&changelog, "# Changelog\n\nClean entry.\n").map_err(|e| e.to_string())?;
+    assert_eq!(scan_dir_no_symlinks(&scratch.0, &policy, true), Ok(()));
     Ok(())
 }
 

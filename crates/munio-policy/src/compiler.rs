@@ -430,6 +430,12 @@ pub struct PolicyCompileRequest<'a> {
     pub auto_correct_authorization: Option<&'a VerifiedAutoCorrectAuthorization>,
     /// Policy governing assignments whose target predicates evaluate to `TriBool::Unknown`.
     pub unknown_predicate_policy: UnknownPredicatePolicy,
+    /// Optional canonical ownership scope family binding `verified_ownership_ledger`.
+    ///
+    /// Required whenever `verified_ownership_ledger` is `Some(_)`; the ledger's authenticated
+    /// `scope_family` must match this value and its authenticated `target_scope_id` must match
+    /// `target_scope_id`.
+    pub ownership_scope_family: Option<&'a str>,
     /// Optional authenticated ownership ledger required to authorize `remove-on-unassign` revert
     /// actions.
     pub verified_ownership_ledger: Option<&'a VerifiedOwnershipLedger>,
@@ -464,8 +470,11 @@ pub struct CompiledSetting {
     pub merge_operator: MergeOperator,
     /// Effective lifecycle mode clamped across winning revisions and `requested_mode`.
     pub effective_lifecycle_mode: PolicyLifecycleMode,
-    /// Effective owner identifier.
+    /// Primary effective owner identifier (the owner of the highest-precedence winning
+    /// contribution).
     pub owner: String,
+    /// All distinct owner identifiers across winning contributions, sorted canonically.
+    pub contributing_owners: BTreeSet<String>,
     /// Pinned resource identifier.
     pub resource_id: String,
     /// Pinned resource schema semantic version string.
@@ -871,10 +880,37 @@ pub fn compile_policy_plan(
             value: req.plan_id.clone(),
         });
     }
-    if let Some(ledger) = req.verified_ownership_ledger
-        && ledger.tenant_id() != &req.tenant_id
+    if let Some(family) = req.ownership_scope_family
+        && !is_canonical_identifier(family)
     {
-        return Err(PolicyError::CrossTenantViolation);
+        return Err(PolicyError::InvalidIdentifier {
+            field: "ownership_scope_family",
+            value: family.to_owned(),
+        });
+    }
+    if let Some(ledger) = req.verified_ownership_ledger {
+        if ledger.tenant_id() != &req.tenant_id {
+            return Err(PolicyError::CrossTenantViolation);
+        }
+        let Some(expected_family) = req.ownership_scope_family else {
+            return Err(PolicyError::PrunePreconditionUncertain(
+                "verified ownership ledger requires explicit ownership_scope_family binding"
+                    .to_owned(),
+            ));
+        };
+        if ledger.scope_family() != expected_family {
+            return Err(PolicyError::PrunePreconditionUncertain(format!(
+                "verified ownership ledger scope family `{}` does not match request family `{expected_family}`",
+                ledger.scope_family()
+            )));
+        }
+        if ledger.target_scope_id() != req.target_scope_id {
+            return Err(PolicyError::PrunePreconditionUncertain(format!(
+                "verified ownership ledger target scope `{}` does not match compilation target `{}`",
+                ledger.target_scope_id(),
+                req.target_scope_id
+            )));
+        }
     }
     req.drift_schedule.validate()?;
 
@@ -1158,6 +1194,14 @@ pub fn compile_policy_plan(
                     "ledger_digest".to_owned(),
                     JsonValue::String(ledger.ledger_digest().to_hex()),
                 );
+                extra.insert(
+                    "ownership_scope_family".to_owned(),
+                    JsonValue::String(ledger.scope_family().to_owned()),
+                );
+                extra.insert(
+                    "ownership_target_scope_id".to_owned(),
+                    JsonValue::String(ledger.target_scope_id().to_owned()),
+                );
                 revert_actions.push(PlanAction {
                     action_id: format!("revert.{}", prior.setting_key),
                     target: prior.setting_key.clone(),
@@ -1207,6 +1251,16 @@ pub fn compile_policy_plan(
         extra.insert(
             "owner".to_owned(),
             JsonValue::String(compiled.owner.clone()),
+        );
+        extra.insert(
+            "contributing_owners".to_owned(),
+            JsonValue::Array(
+                compiled
+                    .contributing_owners
+                    .iter()
+                    .map(|owner| JsonValue::String(owner.clone()))
+                    .collect(),
+            ),
         );
         extra.insert(
             "resource_id".to_owned(),
@@ -1621,16 +1675,22 @@ fn merge_setting_group(
             }
         };
 
+    let mut contributing_owners = BTreeSet::new();
     let mut effective_lifecycle_mode = requested_mode;
     for win_key in &winning_keys {
         if let Some(found) = contribs.iter().find(|c| &c.precedence == win_key) {
-            effective_owner = found.setting.owner.clone();
+            contributing_owners.insert(found.setting.owner.clone());
             effective_lifecycle_mode =
                 effective_lifecycle_mode.most_restrictive(found.lifecycle_mode);
             for m in &found.setting.compliance_mappings {
                 compliance_mappings.insert(m.clone());
             }
         }
+    }
+    if let Some(primary_key) = winning_keys.iter().max()
+        && let Some(primary) = contribs.iter().find(|c| &c.precedence == primary_key)
+    {
+        effective_owner = primary.setting.owner.clone();
     }
 
     let canonical_val = effective_value
@@ -1650,6 +1710,7 @@ fn merge_setting_group(
         merge_operator: expected_operator,
         effective_lifecycle_mode,
         owner: effective_owner,
+        contributing_owners,
         resource_id: expected_resource_id.to_owned(),
         schema_version: first.schema_pin.schema_version.clone(),
         schema_digest: first.schema_pin.schema_digest,
@@ -1774,6 +1835,15 @@ mod tests {
         tenant_id: TenantId,
         active_entries: &[(&str, &str)],
     ) -> Result<VerifiedOwnershipLedger, Box<dyn std::error::Error>> {
+        make_verified_ledger_for_target(tenant_id, "dev-01", "policy-settings", active_entries)
+    }
+
+    fn make_verified_ledger_for_target(
+        tenant_id: TenantId,
+        target_scope_id: &str,
+        scope_family: &str,
+        active_entries: &[(&str, &str)],
+    ) -> Result<VerifiedOwnershipLedger, Box<dyn std::error::Error>> {
         let mut records = BTreeMap::new();
         for (obj_id, owner) in active_entries {
             records.insert(
@@ -1791,7 +1861,8 @@ mod tests {
         }
         let mut snapshot = OwnershipLedgerSnapshot {
             tenant_id,
-            scope_family: "policy-settings".to_owned(),
+            target_scope_id: target_scope_id.to_owned(),
+            scope_family: scope_family.to_owned(),
             epoch: 3,
             signer: "ledger-signer-1".to_owned(),
             records,
@@ -2061,6 +2132,7 @@ mod tests {
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: Some("policy-settings"),
             verified_ownership_ledger: Some(&ledger),
             scope_tree: &tree,
             assignments: &assignments,
@@ -2192,6 +2264,7 @@ mod tests {
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: None,
             verified_ownership_ledger: None,
             scope_tree: &tree,
             assignments: &assignments,
@@ -2288,6 +2361,7 @@ mod tests {
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: None,
             verified_ownership_ledger: None,
             scope_tree: &tree,
             assignments: &bad_asg,
@@ -2368,6 +2442,7 @@ mod tests {
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: None,
             verified_ownership_ledger: None,
             scope_tree: &tree,
             assignments: &asgs_pair,
@@ -2427,6 +2502,7 @@ mod tests {
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: None,
             verified_ownership_ledger: None,
             scope_tree: &tree,
             assignments: &asgs_pair,
@@ -2471,6 +2547,7 @@ mod tests {
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: None,
             verified_ownership_ledger: None,
             scope_tree: &tree,
             assignments: &asgs_pair,
@@ -2676,6 +2753,7 @@ mod tests {
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: Some("policy-settings"),
             verified_ownership_ledger: Some(&ledger),
             scope_tree: &tree,
             assignments: &assignments,
@@ -3503,7 +3581,12 @@ mod tests {
             .iter()
             .map(|k| (k.as_str(), "sec-root"))
             .collect();
-        let ledger = make_verified_ledger(tid.clone(), &ledger_pairs)?;
+        let ledger = make_verified_ledger_for_target(
+            tid.clone(),
+            "tenant-root",
+            "policy-settings",
+            &ledger_pairs,
+        )?;
         let empty_schema = BTreeSet::new();
         let empty_facts = BTreeMap::new();
         let empty_orders = BTreeMap::new();
@@ -3524,6 +3607,7 @@ mod tests {
             compile_time_unix: 1_000,
             auto_correct_authorization: Some(&on_path_auth),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: Some("policy-settings"),
             verified_ownership_ledger: Some(&ledger),
             scope_tree: &single_tree,
             assignments: &assignments,
@@ -3572,6 +3656,7 @@ mod tests {
                 compile_time_unix: 1_000,
                 auto_correct_authorization: Some(&off_path_auth),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: None,
                 verified_ownership_ledger: None,
                 scope_tree: &multi_tree,
                 assignments: &assignments,
@@ -3707,6 +3792,7 @@ mod tests {
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: None,
                 verified_ownership_ledger: None,
                 scope_tree: &tree,
                 assignments: &assignments,
@@ -3905,7 +3991,12 @@ mod tests {
             unassign_behavior: UnassignBehavior::RemoveOnUnassign,
             prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
         }];
-        let ledger = make_verified_ledger(tenant_a(), &[("setting.parent_only", "parent-owner")])?;
+        let ledger = make_verified_ledger_for_target(
+            tenant_a(),
+            "dev-child",
+            "policy-settings",
+            &[("setting.parent_only", "parent-owner")],
+        )?;
 
         let empty_schema = BTreeSet::new();
         let empty_facts = BTreeMap::new();
@@ -3919,6 +4010,7 @@ mod tests {
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: Some("policy-settings"),
             verified_ownership_ledger: Some(&ledger),
             scope_tree: &tree,
             assignments: &assignments,
@@ -3973,6 +4065,7 @@ mod tests {
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: Some("policy-settings"),
             verified_ownership_ledger: Some(&ledger),
             scope_tree: &tree,
             assignments: &enforced_assignments,
@@ -4075,6 +4168,7 @@ mod tests {
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: None,
             verified_ownership_ledger: None,
             scope_tree: &tree,
             assignments: &assignments_non_restrictive,
@@ -4121,6 +4215,7 @@ mod tests {
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: None,
                 verified_ownership_ledger: None,
                 scope_tree: &tree,
                 assignments: &assignments_restrictive,
@@ -4146,6 +4241,7 @@ mod tests {
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
             unknown_predicate_policy: UnknownPredicatePolicy::AllowSkipRestrictive,
+            ownership_scope_family: None,
             verified_ownership_ledger: None,
             scope_tree: &tree,
             assignments: &assignments_restrictive,
@@ -4281,6 +4377,7 @@ mod tests {
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: None,
             verified_ownership_ledger: None,
             scope_tree: &tree,
             assignments: &distinct_blocked,
@@ -4537,6 +4634,7 @@ mod tests {
             compile_time_unix: 1_000,
             auto_correct_authorization: Some(&auth),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: Some("policy-settings"),
             verified_ownership_ledger: Some(&ledger),
             scope_tree: &tree,
             assignments: &assignments,
@@ -4784,6 +4882,7 @@ mod tests {
                         None
                     },
                     unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                    ownership_scope_family: None,
                     verified_ownership_ledger: None,
                     scope_tree: &tree,
                     assignments: &asgs,
@@ -4831,6 +4930,7 @@ mod tests {
                 compile_time_unix: 1_000,
                 auto_correct_authorization: Some(&auth),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: None,
                 verified_ownership_ledger: None,
                 scope_tree: &tree,
                 assignments: &asgs_overlap,
@@ -4851,6 +4951,7 @@ mod tests {
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: None,
             verified_ownership_ledger: None,
             scope_tree: &tree,
             assignments: &asgs_overlap,
@@ -4908,6 +5009,7 @@ mod tests {
             compile_time_unix: 1_000,
             auto_correct_authorization: Some(&auth),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: Some("policy-settings"),
             verified_ownership_ledger: Some(&ledger),
             scope_tree: &tree,
             assignments: &asgs_prior,
@@ -4940,6 +5042,7 @@ mod tests {
             compile_time_unix: 1_000,
             auto_correct_authorization: Some(&auth),
             unknown_predicate_policy: UnknownPredicatePolicy::AllowSkipRestrictive,
+            ownership_scope_family: Some("policy-settings"),
             verified_ownership_ledger: Some(&ledger),
             scope_tree: &tree,
             assignments: &asgs_prior,
@@ -4990,6 +5093,7 @@ mod tests {
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: None,
                 verified_ownership_ledger: None,
                 scope_tree: &tree,
                 assignments: &asg_missing,
@@ -5038,6 +5142,7 @@ mod tests {
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: None,
                 verified_ownership_ledger: None,
                 scope_tree: &tree,
                 assignments: &asg_cross,
@@ -5127,6 +5232,7 @@ mod tests {
         );
         let mut snap = OwnershipLedgerSnapshot {
             tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
             scope_family: "policy-settings".to_owned(),
             epoch: 7,
             signer: "ledger-signer-1".to_owned(),
@@ -5193,6 +5299,7 @@ mod tests {
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: Some("policy-settings"),
                 verified_ownership_ledger: Some(&other_ledger),
                 scope_tree: &tree,
                 assignments: &assignments,
@@ -5206,6 +5313,117 @@ mod tests {
             Err(PolicyError::CrossTenantViolation)
         );
 
+        // Invalid ownership_scope_family fails closed before ledger admission.
+        assert_eq!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid.clone(),
+                plan_id: "plan.badfam".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: Some("bad family!"),
+                verified_ownership_ledger: Some(&verified_ledger),
+                scope_tree: &tree,
+                assignments: &assignments,
+                revisions: &revisions,
+                pinned_schema_attributes: &BTreeSet::new(),
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: &priors,
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::InvalidIdentifier {
+                field: "ownership_scope_family",
+                value: "bad family!".to_owned(),
+            })
+        );
+
+        // Verified ledger without explicit ownership_scope_family fails closed.
+        assert!(matches!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid.clone(),
+                plan_id: "plan.nofam".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: None,
+                verified_ownership_ledger: Some(&verified_ledger),
+                scope_tree: &tree,
+                assignments: &assignments,
+                revisions: &revisions,
+                pinned_schema_attributes: &BTreeSet::new(),
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: &priors,
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
+
+        // Ledger authenticated for a foreign scope_family fails closed.
+        let wrong_family_ledger = make_verified_ledger_for_target(
+            tid.clone(),
+            "dev-01",
+            "other-family",
+            &[("prior.owned", "sec-root")],
+        )?;
+        assert!(matches!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid.clone(),
+                plan_id: "plan.wrongfam".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: Some("policy-settings"),
+                verified_ownership_ledger: Some(&wrong_family_ledger),
+                scope_tree: &tree,
+                assignments: &assignments,
+                revisions: &revisions,
+                pinned_schema_attributes: &BTreeSet::new(),
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: &priors,
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
+
+        // Ledger authenticated for a foreign target_scope_id fails closed.
+        let wrong_target_ledger = make_verified_ledger_for_target(
+            tid.clone(),
+            "dev-other",
+            "policy-settings",
+            &[("prior.owned", "sec-root")],
+        )?;
+        assert!(matches!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid.clone(),
+                plan_id: "plan.wrongtarget".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: Some("policy-settings"),
+                verified_ownership_ledger: Some(&wrong_target_ledger),
+                scope_tree: &tree,
+                assignments: &assignments,
+                revisions: &revisions,
+                pinned_schema_attributes: &BTreeSet::new(),
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: &priors,
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
+
         // Missing ledger skips every RemoveOnUnassign setting fail-closed.
         let b_no_ledger = compile_policy_plan(&PolicyCompileRequest {
             tenant_id: tid.clone(),
@@ -5215,6 +5433,7 @@ mod tests {
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: None,
             verified_ownership_ledger: None,
             scope_tree: &tree,
             assignments: &assignments,
@@ -5242,6 +5461,7 @@ mod tests {
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: Some("policy-settings"),
             verified_ownership_ledger: Some(&verified_ledger),
             scope_tree: &tree,
             assignments: &assignments,
@@ -5294,6 +5514,14 @@ mod tests {
         assert_eq!(
             revert_action.extra_fields.get("ledger_digest"),
             Some(&JsonValue::String(verified_ledger.ledger_digest().to_hex()))
+        );
+        assert_eq!(
+            revert_action.extra_fields.get("ownership_scope_family"),
+            Some(&JsonValue::String("policy-settings".to_owned()))
+        );
+        assert_eq!(
+            revert_action.extra_fields.get("ownership_target_scope_id"),
+            Some(&JsonValue::String("dev-01".to_owned()))
         );
 
         // extract_action_resource_schema_pin fails closed if ANY field is missing or malformed.
@@ -5351,6 +5579,7 @@ mod tests {
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: Some("policy-settings"),
                 verified_ownership_ledger: Some(&verified_ledger),
                 scope_tree: &tree,
                 assignments: &assignments,
@@ -5382,6 +5611,7 @@ mod tests {
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: Some("policy-settings"),
                 verified_ownership_ledger: Some(&verified_ledger),
                 scope_tree: &tree,
                 assignments: &assignments,
@@ -5532,6 +5762,7 @@ mod tests {
             compile_time_unix: 1_000,
             auto_correct_authorization: Some(&verified_a),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: None,
             verified_ownership_ledger: None,
             scope_tree: &tree,
             assignments: &assignments,
@@ -5550,6 +5781,7 @@ mod tests {
             compile_time_unix: 1_000,
             auto_correct_authorization: Some(&verified_b),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: None,
             verified_ownership_ledger: None,
             scope_tree: &tree,
             assignments: &assignments,
@@ -5732,6 +5964,7 @@ mod tests {
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
                 unknown_predicate_policy: UnknownPredicatePolicy::AllowSkipRestrictive,
+                ownership_scope_family: None,
                 verified_ownership_ledger: None,
                 scope_tree: &tree,
                 assignments: &[active_assign.clone(), skipped_assign.clone()],
@@ -5768,6 +6001,7 @@ mod tests {
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
                 unknown_predicate_policy: UnknownPredicatePolicy::AllowSkipRestrictive,
+                ownership_scope_family: None,
                 verified_ownership_ledger: None,
                 scope_tree: &tree,
                 assignments: &[active_assign, skipped_assign],
@@ -5780,6 +6014,210 @@ mod tests {
             }),
             Err(PolicyError::InvalidDocument(_))
         ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn multi_owner_merge_preserves_contributing_owners_and_deterministic_primary_owner()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let tree = sample_tree()?;
+        let schedule = DriftSchedule {
+            interval_seconds: 300,
+            jitter_bps: 500,
+        };
+
+        let make_rev = |policy_id: &str,
+                        owner: &str,
+                        union_items: &[&str],
+                        inter_items: &[&str],
+                        effect: EffectDecision|
+         -> Result<PolicyRevision, Box<dyn std::error::Error>> {
+            make_revision(
+                policy_id,
+                vec![
+                    PolicySetting {
+                        key: "set.union".to_owned(),
+                        context: SettingContext::Device,
+                        mechanism: ResourceMechanism::LinuxDropIn,
+                        merge_operator: MergeOperator::Union,
+                        resource_id: "res.union".to_owned(),
+                        owner: owner.to_owned(),
+                        value: PolicyValue::StringSet(
+                            union_items.iter().map(|s| (*s).to_owned()).collect(),
+                        ),
+                        unassign_behavior: UnassignBehavior::Persist,
+                        compliance_mappings: vec![],
+                    },
+                    PolicySetting {
+                        key: "set.inter".to_owned(),
+                        context: SettingContext::Device,
+                        mechanism: ResourceMechanism::LinuxDropIn,
+                        merge_operator: MergeOperator::Intersection,
+                        resource_id: "res.inter".to_owned(),
+                        owner: owner.to_owned(),
+                        value: PolicyValue::StringSet(
+                            inter_items.iter().map(|s| (*s).to_owned()).collect(),
+                        ),
+                        unassign_behavior: UnassignBehavior::Persist,
+                        compliance_mappings: vec![],
+                    },
+                    PolicySetting {
+                        key: "set.deny".to_owned(),
+                        context: SettingContext::Device,
+                        mechanism: ResourceMechanism::LinuxDropIn,
+                        merge_operator: MergeOperator::DenyOverrides,
+                        resource_id: "res.deny".to_owned(),
+                        owner: owner.to_owned(),
+                        value: PolicyValue::Effect(effect),
+                        unassign_behavior: UnassignBehavior::Persist,
+                        compliance_mappings: vec![],
+                    },
+                ],
+            )
+        };
+
+        let rev_ancestor = make_rev(
+            "pol-ancestor",
+            "owner-zeta",
+            &["a", "b"],
+            &["x", "y"],
+            EffectDecision::Deny,
+        )?;
+        let rev_descendant = make_rev(
+            "pol-descendant",
+            "owner-alpha",
+            &["b", "c"],
+            &["y", "z"],
+            EffectDecision::Deny,
+        )?;
+        let mut revisions = BTreeMap::new();
+        revisions.insert(("pol-ancestor".to_owned(), 1), rev_ancestor);
+        revisions.insert(("pol-descendant".to_owned(), 1), rev_descendant);
+
+        let assign_ancestor = PolicyAssignment {
+            assignment_id: "assign-ancestor".to_owned(),
+            tenant_id: tid.clone(),
+            scope_id: "site-hospital".to_owned(),
+            link_order: 1,
+            enforced: false,
+            policy_id: "pol-ancestor".to_owned(),
+            policy_revision: 1,
+            target_predicate: None,
+        };
+        let assign_descendant = PolicyAssignment {
+            assignment_id: "assign-descendant".to_owned(),
+            tenant_id: tid.clone(),
+            scope_id: "dev-01".to_owned(),
+            link_order: 1,
+            enforced: false,
+            policy_id: "pol-descendant".to_owned(),
+            policy_revision: 1,
+            target_predicate: None,
+        };
+
+        // Both assignment permutations must produce identical owner, contributing_owners,
+        // and serialized action extra_fields.
+        let order_a = [assign_ancestor.clone(), assign_descendant.clone()];
+        let order_b = [assign_descendant.clone(), assign_ancestor.clone()];
+
+        let expected_owners = BTreeSet::from(["owner-alpha".to_owned(), "owner-zeta".to_owned()]);
+        let expected_owners_json = JsonValue::Array(vec![
+            JsonValue::String("owner-alpha".to_owned()),
+            JsonValue::String("owner-zeta".to_owned()),
+        ]);
+
+        let mut plan_digests = Vec::new();
+        for assignments in [&order_a, &order_b] {
+            let bundle = compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid.clone(),
+                plan_id: "plan.multiowner".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: None,
+                verified_ownership_ledger: None,
+                scope_tree: &tree,
+                assignments,
+                revisions: &revisions,
+                pinned_schema_attributes: &BTreeSet::new(),
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: &[],
+                drift_schedule: schedule,
+            })?;
+            plan_digests.push(bundle.plan_digest);
+
+            for key in ["set.union", "set.inter", "set.deny"] {
+                let compiled = bundle
+                    .effective_settings
+                    .get(key)
+                    .ok_or("missing multi-owner setting")?;
+                assert_eq!(
+                    compiled.owner, "owner-alpha",
+                    "highest-precedence descendant winner must deterministically select primary owner for {key}"
+                );
+                assert_eq!(compiled.contributing_owners, expected_owners);
+
+                let action = bundle
+                    .compiled_plan
+                    .snapshot()
+                    .actions
+                    .iter()
+                    .find(|a| a.action_id == format!("setting.{key}"))
+                    .ok_or("missing active action")?;
+                assert_eq!(
+                    action.extra_fields.get("owner"),
+                    Some(&JsonValue::String("owner-alpha".to_owned()))
+                );
+                assert_eq!(
+                    action.extra_fields.get("contributing_owners"),
+                    Some(&expected_owners_json)
+                );
+            }
+        }
+        assert_eq!(plan_digests[0], plan_digests[1]);
+
+        // Enforced ancestor overrides non-enforced descendant so only the enforced ancestor
+        // remains in `contributing_owners` and becomes primary `owner`.
+        let mut enforced_ancestor = assign_ancestor;
+        enforced_ancestor.enforced = true;
+        for assignments in [
+            [enforced_ancestor.clone(), assign_descendant.clone()],
+            [assign_descendant, enforced_ancestor],
+        ] {
+            let bundle = compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid.clone(),
+                plan_id: "plan.multiowner.enforced".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: None,
+                verified_ownership_ledger: None,
+                scope_tree: &tree,
+                assignments: &assignments,
+                revisions: &revisions,
+                pinned_schema_attributes: &BTreeSet::new(),
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: &[],
+                drift_schedule: schedule,
+            })?;
+            let compiled = bundle
+                .effective_settings
+                .get("set.union")
+                .ok_or("missing union setting")?;
+            assert_eq!(compiled.owner, "owner-zeta");
+            assert_eq!(
+                compiled.contributing_owners,
+                BTreeSet::from(["owner-zeta".to_owned()])
+            );
+        }
 
         Ok(())
     }

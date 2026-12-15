@@ -45,11 +45,13 @@ pub trait OwnershipLedgerVerifier {
     ) -> Result<(), PolicyError>;
 }
 
-/// Complete-scope desired-state declaration (`D`) for a single owner and resource scope.
+/// Complete-scope desired-state declaration (`D`) for a single target, owner, and resource scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompleteScopeDeclaration {
     /// Owning tenant identifier.
     pub tenant_id: TenantId,
+    /// Target leaf scope identifier (e.g. device or user scope ID) covered by this declaration.
+    pub target_scope_id: String,
     /// Canonical scope / resource family identifier (e.g. `linux.sysctl.dropin`).
     pub scope_family: String,
     /// Explicit owning authority / policy root identifier.
@@ -84,6 +86,8 @@ pub struct OwnershipLedgerRecord {
 pub struct OwnershipLedgerSnapshot {
     /// Owning tenant identifier.
     pub tenant_id: TenantId,
+    /// Target leaf scope identifier (e.g. device or user scope ID) bound to this ledger snapshot.
+    pub target_scope_id: String,
     /// Scope family covered by this ledger snapshot.
     pub scope_family: String,
     /// Monotonic ledger epoch (`>= 1`).
@@ -108,6 +112,12 @@ impl OwnershipLedgerSnapshot {
             return Err(PolicyError::InvalidIdentifier {
                 field: "ledger.tenant_id",
                 value: self.tenant_id.as_str().to_owned(),
+            });
+        }
+        if !is_canonical_identifier(&self.target_scope_id) {
+            return Err(PolicyError::InvalidIdentifier {
+                field: "ledger.target_scope_id",
+                value: self.target_scope_id.clone(),
             });
         }
         if !is_canonical_identifier(&self.scope_family) {
@@ -139,6 +149,10 @@ impl OwnershipLedgerSnapshot {
         root.insert(
             "tenant_id".to_owned(),
             JsonValue::String(self.tenant_id.as_str().to_owned()),
+        );
+        root.insert(
+            "target_scope_id".to_owned(),
+            JsonValue::String(self.target_scope_id.clone()),
         );
         root.insert(
             "scope_family".to_owned(),
@@ -239,6 +253,7 @@ pub struct LedgerFreshnessConstraint {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedOwnershipLedger {
     tenant_id: TenantId,
+    target_scope_id: String,
     scope_family: String,
     epoch: u64,
     signer: String,
@@ -301,6 +316,7 @@ impl VerifiedOwnershipLedger {
 
         Ok(Self {
             tenant_id: snapshot.tenant_id.clone(),
+            target_scope_id: snapshot.target_scope_id.clone(),
             scope_family: snapshot.scope_family.clone(),
             epoch: snapshot.epoch,
             signer: snapshot.signer.clone(),
@@ -313,6 +329,12 @@ impl VerifiedOwnershipLedger {
     #[must_use]
     pub const fn tenant_id(&self) -> &TenantId {
         &self.tenant_id
+    }
+
+    /// Target scope identifier bound to this verified ledger snapshot.
+    #[must_use]
+    pub fn target_scope_id(&self) -> &str {
+        &self.target_scope_id
     }
 
     /// Scope family covered by this verified ledger snapshot.
@@ -373,6 +395,8 @@ pub struct ObservedObject {
 pub struct ObservedScopeSnapshot {
     /// Owning tenant identifier.
     pub tenant_id: TenantId,
+    /// Target leaf scope identifier observed.
+    pub target_scope_id: String,
     /// Scope family observed.
     pub scope_family: String,
     /// Must be `true` to confirm exhaustive observation; partial observations never prune.
@@ -458,6 +482,8 @@ pub enum PruneAction {
 pub struct PrunePlan {
     /// Owning tenant identifier.
     pub tenant_id: TenantId,
+    /// Target leaf scope identifier planned.
+    pub target_scope_id: String,
     /// Scope family planned.
     pub scope_family: String,
     /// Declaring owner identifier.
@@ -509,6 +535,12 @@ pub fn plan_three_way_prune(
     if ledger.tenant_id != desired.tenant_id || observed.tenant_id != desired.tenant_id {
         return Err(PolicyError::CrossTenantViolation);
     }
+    if !is_canonical_identifier(&desired.target_scope_id) {
+        return Err(PolicyError::InvalidIdentifier {
+            field: "desired.target_scope_id",
+            value: desired.target_scope_id.clone(),
+        });
+    }
     if !is_canonical_identifier(&desired.scope_family) {
         return Err(PolicyError::InvalidIdentifier {
             field: "desired.scope_family",
@@ -520,6 +552,13 @@ pub fn plan_three_way_prune(
             field: "desired.owner",
             value: desired.owner.clone(),
         });
+    }
+    if ledger.target_scope_id != desired.target_scope_id
+        || observed.target_scope_id != desired.target_scope_id
+    {
+        return Err(PolicyError::PrunePreconditionUncertain(
+            "target_scope_id mismatch across desired, ledger, and observed snapshots".to_owned(),
+        ));
     }
     if ledger.scope_family != desired.scope_family || observed.scope_family != desired.scope_family
     {
@@ -696,6 +735,7 @@ pub fn plan_three_way_prune(
 
     Ok(PrunePlan {
         tenant_id: desired.tenant_id.clone(),
+        target_scope_id: desired.target_scope_id.clone(),
         scope_family: desired.scope_family.clone(),
         owner: desired.owner.clone(),
         ledger_epoch: ledger.epoch,
@@ -775,6 +815,8 @@ pub fn validate_prune_apply_cas(
 pub struct DeletionConfirmation {
     /// Owning tenant identifier.
     pub tenant_id: TenantId,
+    /// Target leaf scope identifier where the object was deleted.
+    pub target_scope_id: String,
     /// Scope family of the deleted object.
     pub scope_family: String,
     /// Deleted object identifier.
@@ -810,6 +852,12 @@ impl DeletionConfirmation {
                 value: self.tenant_id.as_str().to_owned(),
             });
         }
+        if !is_canonical_identifier(&self.target_scope_id) {
+            return Err(PolicyError::InvalidIdentifier {
+                field: "confirmation.target_scope_id",
+                value: self.target_scope_id.clone(),
+            });
+        }
         if !is_canonical_identifier(&self.scope_family) {
             return Err(PolicyError::InvalidIdentifier {
                 field: "confirmation.scope_family",
@@ -839,6 +887,10 @@ impl DeletionConfirmation {
         root.insert(
             "tenant_id".to_owned(),
             JsonValue::String(self.tenant_id.as_str().to_owned()),
+        );
+        root.insert(
+            "target_scope_id".to_owned(),
+            JsonValue::String(self.target_scope_id.clone()),
         );
         root.insert(
             "scope_family".to_owned(),
@@ -901,6 +953,7 @@ pub trait DeletionReceiptVerifier {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedDeletionReceipt {
     tenant_id: TenantId,
+    target_scope_id: String,
     scope_family: String,
     object_id: String,
     owner: String,
@@ -953,6 +1006,12 @@ impl VerifiedDeletionReceipt {
         if confirmation.tenant_id != plan.tenant_id {
             return Err(PolicyError::CrossTenantViolation);
         }
+        if confirmation.target_scope_id != plan.target_scope_id {
+            return Err(PolicyError::PruneApplyConflict(format!(
+                "deletion confirmation target_scope_id `{}` does not match plan `{}`",
+                confirmation.target_scope_id, plan.target_scope_id
+            )));
+        }
         if confirmation.scope_family != plan.scope_family {
             return Err(PolicyError::PruneApplyConflict(format!(
                 "deletion confirmation scope_family `{}` does not match plan `{}`",
@@ -1000,6 +1059,7 @@ impl VerifiedDeletionReceipt {
 
         Ok(Self {
             tenant_id: confirmation.tenant_id.clone(),
+            target_scope_id: confirmation.target_scope_id.clone(),
             scope_family: confirmation.scope_family.clone(),
             object_id: confirmation.object_id.clone(),
             owner: confirmation.owner.clone(),
@@ -1016,6 +1076,12 @@ impl VerifiedDeletionReceipt {
     #[must_use]
     pub const fn tenant_id(&self) -> &TenantId {
         &self.tenant_id
+    }
+
+    /// Target scope identifier where the object was deleted.
+    #[must_use]
+    pub fn target_scope_id(&self) -> &str {
+        &self.target_scope_id
     }
 
     /// Scope family of the deleted object.
@@ -1135,6 +1201,12 @@ pub fn record_verified_deletions(
         };
         if receipt.tenant_id != ledger.tenant_id {
             return Err(PolicyError::CrossTenantViolation);
+        }
+        if receipt.target_scope_id != ledger.target_scope_id {
+            return Err(PolicyError::PruneApplyConflict(format!(
+                "deletion receipt target_scope_id `{}` does not match ledger `{}`",
+                receipt.target_scope_id, ledger.target_scope_id
+            )));
         }
         if receipt.scope_family != ledger.scope_family {
             return Err(PolicyError::PruneApplyConflict(format!(
@@ -1305,6 +1377,7 @@ mod tests {
     ) -> DeletionConfirmation {
         DeletionConfirmation {
             tenant_id: plan.tenant_id.clone(),
+            target_scope_id: plan.target_scope_id.clone(),
             scope_family: plan.scope_family.clone(),
             object_id: object_id.to_owned(),
             owner: plan.owner.clone(),
@@ -1384,6 +1457,7 @@ mod tests {
         );
         OwnershipLedgerSnapshot {
             tenant_id: tid,
+            target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             epoch: 3,
             signer: "signer-ledger-01".to_owned(),
@@ -1401,6 +1475,7 @@ mod tests {
 
         let desired = CompleteScopeDeclaration {
             tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             owner: "root-sec".to_owned(),
             complete: true,
@@ -1456,6 +1531,7 @@ mod tests {
 
         let observed = ObservedScopeSnapshot {
             tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             complete: true,
             objects,
@@ -1478,6 +1554,10 @@ mod tests {
             root.insert(
                 "tenant_id".to_owned(),
                 JsonValue::String(tid.as_str().to_owned()),
+            );
+            root.insert(
+                "target_scope_id".to_owned(),
+                JsonValue::String(ledger.target_scope_id.clone()),
             );
             root.insert(
                 "scope_family".to_owned(),
@@ -1606,7 +1686,9 @@ mod tests {
                 return;
             }
         };
+        assert_eq!(plan.target_scope_id, "dev-01");
         assert_eq!(good_receipt.tenant_id(), &tid);
+        assert_eq!(good_receipt.target_scope_id(), "dev-01");
         assert_eq!(good_receipt.scope_family(), "linux.sysctl.dropin");
         assert_eq!(good_receipt.object_id(), "obj-prune-safe");
         assert_eq!(good_receipt.owner(), "root-sec");
@@ -1644,6 +1726,7 @@ mod tests {
         let ledger = base_ledger();
         let desired_incomplete = CompleteScopeDeclaration {
             tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             owner: "root-sec".to_owned(),
             complete: false,
@@ -1651,6 +1734,7 @@ mod tests {
         };
         let observed = ObservedScopeSnapshot {
             tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             complete: true,
             objects: BTreeMap::new(),
@@ -1795,6 +1879,7 @@ mod tests {
         };
         let overflow_plan = PrunePlan {
             tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             owner: "root-sec".to_owned(),
             ledger_epoch: u64::MAX,
@@ -1848,6 +1933,21 @@ mod tests {
                 ..
             })
         ));
+        let mut bad_target_conf = overflow_conf.clone();
+        bad_target_conf.target_scope_id = "BAD TARGET".to_owned();
+        assert!(matches!(
+            bad_target_conf.canonical_payload_digest(),
+            Err(PolicyError::InvalidIdentifier {
+                field: "confirmation.target_scope_id",
+                ..
+            })
+        ));
+        let mut alt_target_conf = overflow_conf.clone();
+        alt_target_conf.target_scope_id = "dev-02".to_owned();
+        assert_ne!(
+            alt_target_conf.canonical_payload_digest(),
+            overflow_conf.canonical_payload_digest()
+        );
         let mut bad_fam_conf = overflow_conf.clone();
         bad_fam_conf.scope_family = "BAD FAM".to_owned();
         assert!(matches!(
@@ -1915,6 +2015,22 @@ mod tests {
                 ..
             })
         ));
+
+        let mut l = base_ledger();
+        l.target_scope_id = "BAD TARGET".to_owned();
+        assert!(matches!(
+            l.canonical_payload_digest(),
+            Err(PolicyError::InvalidIdentifier {
+                field: "ledger.target_scope_id",
+                ..
+            })
+        ));
+        let mut alt_target_ledger = base_ledger();
+        alt_target_ledger.target_scope_id = "dev-02".to_owned();
+        assert_ne!(
+            alt_target_ledger.canonical_payload_digest()?,
+            base_ledger().canonical_payload_digest()?
+        );
 
         let mut l = base_ledger();
         l.scope_family = "BAD FAMILY".to_owned();
@@ -2025,6 +2141,7 @@ mod tests {
         // plan_three_way_prune precondition & bound checks
         let base_desired = CompleteScopeDeclaration {
             tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             owner: "root-sec".to_owned(),
             complete: true,
@@ -2032,6 +2149,7 @@ mod tests {
         };
         let base_obs = ObservedScopeSnapshot {
             tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             complete: true,
             objects: BTreeMap::new(),
@@ -2059,6 +2177,48 @@ mod tests {
             plan_three_way_prune(&base_desired, &ledger, &cross_obs, &freshness, &ok_verifier),
             Err(PolicyError::CrossTenantViolation)
         );
+
+        let bad_target = CompleteScopeDeclaration {
+            target_scope_id: "BAD TARGET".to_owned(),
+            ..base_desired.clone()
+        };
+        assert!(matches!(
+            plan_three_way_prune(&bad_target, &ledger, &base_obs, &freshness, &ok_verifier),
+            Err(PolicyError::InvalidIdentifier {
+                field: "desired.target_scope_id",
+                ..
+            })
+        ));
+
+        let mismatch_target_ledger = OwnershipLedgerSnapshot {
+            target_scope_id: "dev-other".to_owned(),
+            ..ledger.clone()
+        };
+        assert!(matches!(
+            plan_three_way_prune(
+                &base_desired,
+                &mismatch_target_ledger,
+                &base_obs,
+                &freshness,
+                &ok_verifier
+            ),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
+
+        let mismatch_target_obs = ObservedScopeSnapshot {
+            target_scope_id: "dev-other".to_owned(),
+            ..base_obs.clone()
+        };
+        assert!(matches!(
+            plan_three_way_prune(
+                &base_desired,
+                &ledger,
+                &mismatch_target_obs,
+                &freshness,
+                &ok_verifier
+            ),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
 
         let bad_fam = CompleteScopeDeclaration {
             scope_family: "BAD FAM".to_owned(),
@@ -2223,6 +2383,7 @@ mod tests {
 
         let mut mat_l = OwnershipLedgerSnapshot {
             tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             epoch: 1,
             signer: "signer-1".to_owned(),
@@ -2377,6 +2538,7 @@ mod tests {
         };
         let safe_plan = PrunePlan {
             tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             owner: "root-sec".to_owned(),
             ledger_epoch: del_ledger.epoch,
@@ -2424,9 +2586,13 @@ mod tests {
             ),
             Err(PolicyError::CrossTenantViolation)
         );
-        // Scope family, owner, object_id, ledger_epoch, ledger_digest, deleted_digest,
-        // deleted_revision, and empty signature mismatches all fail closed.
+        // Target scope, scope family, owner, object_id, ledger_epoch, ledger_digest,
+        // deleted_digest, deleted_revision, and empty signature mismatches all fail closed.
         for bad_conf in [
+            DeletionConfirmation {
+                target_scope_id: "dev-other".to_owned(),
+                ..base_conf.clone()
+            },
             DeletionConfirmation {
                 scope_family: "other.family".to_owned(),
                 ..base_conf.clone()
@@ -2520,6 +2686,7 @@ mod tests {
         // Cross-tenant ledger with consistent tenant_b records also fails closed on receipt tenant.
         let mut consistent_other_tenant_ledger = OwnershipLedgerSnapshot {
             tenant_id: tid_b.clone(),
+            target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             epoch: del_ledger.epoch,
             signer: "signer-ledger-b".to_owned(),
@@ -2535,6 +2702,18 @@ mod tests {
             ),
             Err(PolicyError::CrossTenantViolation)
         );
+        // Cross-target ledger rejected.
+        let mut other_target_ledger = del_ledger.clone();
+        other_target_ledger.target_scope_id = "dev-other".to_owned();
+        assert!(matches!(
+            record_verified_deletion(
+                &mut other_target_ledger,
+                &safe_cand,
+                &valid_rcpt,
+                &ok_verifier
+            ),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
         // Cross-family ledger rejected.
         let mut other_fam_ledger = del_ledger.clone();
         other_fam_ledger.scope_family = "other.family".to_owned();
@@ -2565,6 +2744,7 @@ mod tests {
          -> Result<VerifiedDeletionReceipt, PolicyError> {
             let p = PrunePlan {
                 tenant_id: l.tenant_id.clone(),
+                target_scope_id: l.target_scope_id.clone(),
                 scope_family: l.scope_family.clone(),
                 owner: "root-sec".to_owned(),
                 ledger_epoch: l.epoch,
@@ -2665,6 +2845,7 @@ mod tests {
         dotdot_desired.insert("obj..escape".to_owned(), digest_of(b"x"));
         let dotdot_decl = CompleteScopeDeclaration {
             tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.dropin".to_owned(),
             owner: "root-sec".to_owned(),
             complete: true,
@@ -2672,6 +2853,7 @@ mod tests {
         };
         let empty_ledger = OwnershipLedgerSnapshot {
             tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.dropin".to_owned(),
             epoch: 1,
             signer: "signer-1".to_owned(),
@@ -2680,6 +2862,7 @@ mod tests {
         };
         let empty_obs = ObservedScopeSnapshot {
             tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.dropin".to_owned(),
             complete: true,
             objects: BTreeMap::new(),
@@ -2730,6 +2913,7 @@ mod tests {
         }
         let max_desired = CompleteScopeDeclaration {
             tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.dropin".to_owned(),
             owner: "root-sec".to_owned(),
             complete: true,
@@ -2737,6 +2921,7 @@ mod tests {
         };
         let max_ledger = OwnershipLedgerSnapshot {
             tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.dropin".to_owned(),
             epoch: 1,
             signer: "signer-1".to_owned(),
@@ -2745,6 +2930,7 @@ mod tests {
         };
         let max_obs = ObservedScopeSnapshot {
             tenant_id: tid,
+            target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.dropin".to_owned(),
             complete: true,
             objects,
@@ -2785,6 +2971,7 @@ mod tests {
         }
         let initial_ledger = OwnershipLedgerSnapshot {
             tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             epoch: 5,
             signer: "signer-ledger-01".to_owned(),
@@ -2793,6 +2980,7 @@ mod tests {
         };
         let desired = CompleteScopeDeclaration {
             tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             owner: "root-sec".to_owned(),
             complete: true,
@@ -2819,6 +3007,7 @@ mod tests {
         );
         let observed = ObservedScopeSnapshot {
             tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             complete: true,
             objects: obs_objects.clone(),
@@ -2963,6 +3152,7 @@ mod tests {
         // RetainUnowned (NEVER CandidateDelete) once both objects are tombstoned.
         let recreated_obs = ObservedScopeSnapshot {
             tenant_id: tid,
+            target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             complete: true,
             objects: obs_objects,
@@ -2998,6 +3188,7 @@ mod tests {
         let verified =
             VerifiedOwnershipLedger::verify(&ledger, &freshness_for(&ledger), &ok_verifier)?;
         assert_eq!(verified.tenant_id(), &tid);
+        assert_eq!(verified.target_scope_id(), "dev-01");
         assert_eq!(verified.scope_family(), "linux.sysctl.dropin");
         assert_eq!(verified.epoch(), 3);
         assert_eq!(verified.signer(), "signer-ledger-01");
@@ -3042,6 +3233,7 @@ mod tests {
         desired_objects.insert("obj-preexisting-mdm".to_owned(), digest_of(b"desired-mdm"));
         let desired = CompleteScopeDeclaration {
             tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             owner: "root-sec".to_owned(),
             complete: true,
@@ -3059,6 +3251,7 @@ mod tests {
         );
         let observed = ObservedScopeSnapshot {
             tenant_id: tid,
+            target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             complete: true,
             objects,

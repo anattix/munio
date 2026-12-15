@@ -140,7 +140,6 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     and `SecretVec::try_append_with`; added opt-in test-only `scrub-observer` feature
     (`reset_scrub_observer`, `scrub_observer_stats`) guarded by a release `compile_error!` and
     `cargo xtask policy-check` confinement to `[dev-dependencies]`.
->>>>>>> origin/main
 - Multi-tenant domain contracts (`munio-contracts::tenancy`) and IO-free tenancy bounded context
   crate (`munio-tenancy`, `#![no_std]` with `alloc`, `#![forbid(unsafe_code)]`, depending on
   `munio-contracts` and `munio-kernel`) providing canonical lowercase hyphenated tenant UUID text

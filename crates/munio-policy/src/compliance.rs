@@ -459,6 +459,10 @@ pub enum ErasureOutcome {
         effective_retention_days: u32,
         /// Winning obligation identifier driving the longest retention.
         governing_obligation_id: String,
+        /// Deterministic lexicographically smallest immutable obligation identifier whenever at
+        /// least one active obligation declares `audit_immutable == true`, distinguishing
+        /// immutability provenance from longest-retention provenance.
+        immutability_obligation_id: Option<String>,
     },
     /// Retention period has elapsed with no legal hold and no immutability lock; full erasure allowed.
     PermittedErasure {
@@ -486,7 +490,7 @@ pub fn arbitrate_retention_and_erasure(
     }
 
     let mut winner: Option<(u32, &str)> = None;
-    let mut any_immutable = false;
+    let mut immutability_obligation: Option<&str> = None;
 
     for ob in obligations {
         if !is_canonical_identifier(&ob.obligation_id) {
@@ -502,7 +506,11 @@ pub fn arbitrate_retention_and_erasure(
             )));
         }
         if ob.audit_immutable {
-            any_immutable = true;
+            immutability_obligation = Some(
+                immutability_obligation.map_or(ob.obligation_id.as_str(), |prev| {
+                    prev.min(ob.obligation_id.as_str())
+                }),
+            );
         }
         winner = Some(match winner {
             None => (ob.min_retention_days, ob.obligation_id.as_str()),
@@ -540,10 +548,11 @@ pub fn arbitrate_retention_and_erasure(
         });
     }
 
-    if record_age_days < longest_days || any_immutable {
+    if record_age_days < longest_days || immutability_obligation.is_some() {
         Ok(ErasureOutcome::PseudonymizeOnly {
             effective_retention_days: longest_days,
             governing_obligation_id: governing_id.to_owned(),
+            immutability_obligation_id: immutability_obligation.map(str::to_owned),
         })
     } else {
         Ok(ErasureOutcome::PermittedErasure {
@@ -1836,6 +1845,7 @@ mod tests {
             Ok(ErasureOutcome::PseudonymizeOnly {
                 effective_retention_days: 1095,
                 governing_obligation_id: "hds.audit".to_owned(),
+                immutability_obligation_id: Some("hds.audit".to_owned()),
             })
         );
 
@@ -2108,6 +2118,7 @@ mod tests {
             Ok(ErasureOutcome::PseudonymizeOnly {
                 effective_retention_days: 365,
                 governing_obligation_id: "ob.a".to_owned(),
+                immutability_obligation_id: None,
             })
         );
         // Invalid hold_id rejected; inactive hold ignored; larger active hold does not replace smaller
@@ -2545,6 +2556,7 @@ mod tests {
             ErasureOutcome::PseudonymizeOnly {
                 effective_retention_days: 365,
                 governing_obligation_id: "alpha.ret".to_owned(),
+                immutability_obligation_id: None,
             }
         );
         assert_eq!(
@@ -2552,6 +2564,7 @@ mod tests {
             ErasureOutcome::PseudonymizeOnly {
                 effective_retention_days: 365,
                 governing_obligation_id: "alpha.ret".to_owned(),
+                immutability_obligation_id: None,
             }
         );
         assert_eq!(
@@ -2559,6 +2572,46 @@ mod tests {
             ErasureOutcome::PermittedErasure {
                 effective_retention_days: 365,
             }
+        );
+
+        // When all retention periods have elapsed (`record_age_days >= longest_days`), a shorter
+        // immutable obligation still forces PseudonymizeOnly while accurately distinguishing
+        // longest-retention provenance from immutability provenance (deterministically selecting
+        // the lexicographically smallest immutable obligation_id across input permutations).
+        let long_mutable = RetentionObligation {
+            obligation_id: "long.mutable".to_owned(),
+            framework: "GDPR".to_owned(),
+            min_retention_days: 1095,
+            audit_immutable: false,
+        };
+        let immut_z = RetentionObligation {
+            obligation_id: "z.immutable".to_owned(),
+            framework: "HDS".to_owned(),
+            min_retention_days: 180,
+            audit_immutable: true,
+        };
+        let immut_a = RetentionObligation {
+            obligation_id: "a.immutable".to_owned(),
+            framework: "NIS2".to_owned(),
+            min_retention_days: 90,
+            audit_immutable: true,
+        };
+        let expected_elapsed_immut = ErasureOutcome::PseudonymizeOnly {
+            effective_retention_days: 1095,
+            governing_obligation_id: "long.mutable".to_owned(),
+            immutability_obligation_id: Some("a.immutable".to_owned()),
+        };
+        assert_eq!(
+            arbitrate_retention_and_erasure(
+                &[long_mutable.clone(), immut_z.clone(), immut_a.clone()],
+                &[],
+                2000
+            )?,
+            expected_elapsed_immut
+        );
+        assert_eq!(
+            arbitrate_retention_and_erasure(&[immut_a, long_mutable, immut_z], &[], 2000)?,
+            expected_elapsed_immut
         );
         Ok(())
     }
