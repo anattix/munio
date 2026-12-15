@@ -1,0 +1,476 @@
+//! Differential oracle tests comparing `munio_kernel::merge` against an independent naive
+//! specification across all six merge operators, permutations, inheritance boundaries, partial
+//! orders, and device-vs-user entitlement arbitration.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeSet;
+
+use munio_kernel::merge::{
+    Contribution, EffectDecision, ExclusiveRootContribution, MergeError, PartialOrder,
+    PrecedenceKey, SettingContext, deny_overrides, evaluate_entitlement_with_device_restriction,
+    first_root_exclusive, intersection, most_restrictive, ordered_last_writer, union,
+};
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+/// Deterministic splitmix64 PRNG so randomized differential sweeps are 100% reproducible.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    const fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_usize(&mut self, bound: usize) -> usize {
+        if bound == 0 {
+            return 0;
+        }
+        usize::try_from(self.next_u64() % u64::try_from(bound).unwrap_or(1)).unwrap_or(0)
+    }
+}
+
+/// Generate all permutations of `items` (bounded to small lengths `<= 5`).
+fn all_permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+    if items.len() <= 1 {
+        return vec![items.to_vec()];
+    }
+    let mut out = Vec::new();
+    for idx in 0..items.len() {
+        let mut rest = Vec::with_capacity(items.len() - 1);
+        rest.extend_from_slice(&items[..idx]);
+        rest.extend_from_slice(&items[idx + 1..]);
+        for mut tail in all_permutations(&rest) {
+            let mut perm = Vec::with_capacity(items.len());
+            perm.push(items[idx].clone());
+            perm.append(&mut tail);
+            out.push(perm);
+        }
+    }
+    out
+}
+
+/// Independent reference specification for inheritance filtering.
+fn oracle_filter<K: Ord + Clone, V: Clone>(
+    contributions: &[Contribution<K, V>],
+    expected_context: SettingContext,
+    block_depth: Option<u32>,
+) -> Result<Vec<Contribution<K, V>>, MergeError> {
+    if contributions.is_empty() {
+        return Err(MergeError::EmptyContributions);
+    }
+    for c in contributions {
+        if c.context != expected_context {
+            return Err(MergeError::ContextMismatch {
+                expected: expected_context,
+                found: c.context,
+            });
+        }
+    }
+    let mut sorted = contributions.to_vec();
+    sorted.sort_by(|a, b| a.key.cmp(&b.key));
+    for pair in sorted.windows(2) {
+        if pair[0].key == pair[1].key {
+            return Err(MergeError::DuplicatePrecedence);
+        }
+    }
+    let after_block: Vec<Contribution<K, V>> = sorted
+        .into_iter()
+        .filter(|c| !matches!(block_depth, Some(depth) if !c.enforced && c.key.scope_depth < depth))
+        .collect();
+    if after_block.is_empty() {
+        return Err(MergeError::EmptyContributions);
+    }
+    let any_enforced = after_block.iter().any(|c| c.enforced);
+    let active: Vec<Contribution<K, V>> = if any_enforced {
+        after_block.into_iter().filter(|c| c.enforced).collect()
+    } else {
+        after_block
+    };
+    if active.is_empty() {
+        return Err(MergeError::EmptyContributions);
+    }
+    Ok(active)
+}
+
+#[test]
+fn differential_ordered_last_writer_matches_oracle_and_is_permutation_invariant() -> TestResult {
+    let mut rng = SplitMix64::new(0x0102_0304_0506_0708);
+    for case in 0..240_u32 {
+        let len = 1 + rng.next_usize(4);
+        let mut contribs = Vec::with_capacity(len);
+        for i in 0..len {
+            let depth = u32::try_from(rng.next_usize(4))?;
+            let link_order = i64::try_from(rng.next_usize(3))? - 1;
+            let enforced = rng.next_usize(4) == 0;
+            let value = u16::try_from(rng.next_usize(4))?;
+            contribs.push(Contribution {
+                key: PrecedenceKey {
+                    scope_depth: depth,
+                    link_order,
+                    assignment_id: format!("a-{case}-{i}"),
+                },
+                context: SettingContext::Device,
+                enforced,
+                value,
+            });
+        }
+        let block_depth = match rng.next_usize(5) {
+            0 => None,
+            d => Some(u32::try_from(d - 1)?),
+        };
+
+        let expected =
+            oracle_filter(&contribs, SettingContext::Device, block_depth).and_then(|active| {
+                if active[0].enforced {
+                    let first_val = active[0].value;
+                    if active.iter().all(|c| c.value == first_val) {
+                        Ok(first_val)
+                    } else {
+                        Err(MergeError::EnforcedConflict)
+                    }
+                } else {
+                    active
+                        .last()
+                        .map(|c| c.value)
+                        .ok_or(MergeError::EmptyContributions)
+                }
+            });
+
+        let canonical_outcome = ordered_last_writer(&contribs, SettingContext::Device, block_depth);
+        assert_eq!(
+            canonical_outcome
+                .as_ref()
+                .map(|o| o.effective)
+                .map_err(Clone::clone),
+            expected,
+            "case {case} diverged from ordered_last_writer oracle"
+        );
+
+        for perm in all_permutations(&contribs) {
+            let perm_outcome = ordered_last_writer(&perm, SettingContext::Device, block_depth);
+            assert_eq!(
+                perm_outcome, canonical_outcome,
+                "case {case} broke permutation invariance"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn differential_deny_overrides_monotone_and_device_dominates_user() -> TestResult {
+    let mut rng = SplitMix64::new(0x1122_3344_5566_7788);
+    for case in 0..200_u32 {
+        let len = 1 + rng.next_usize(4);
+        let mut contribs = Vec::with_capacity(len);
+        for i in 0..len {
+            let depth = u32::try_from(rng.next_usize(4))?;
+            let link_order = i64::try_from(rng.next_usize(3))?;
+            let enforced = rng.next_usize(5) == 0;
+            let value = if rng.next_usize(3) == 0 {
+                EffectDecision::Deny
+            } else {
+                EffectDecision::Allow
+            };
+            contribs.push(Contribution {
+                key: PrecedenceKey {
+                    scope_depth: depth,
+                    link_order,
+                    assignment_id: format!("u-{case}-{i}"),
+                },
+                context: SettingContext::User,
+                enforced,
+                value,
+            });
+        }
+        let block_depth = match rng.next_usize(5) {
+            0 => None,
+            d => Some(u32::try_from(d - 1)?),
+        };
+
+        let oracle_eff =
+            oracle_filter(&contribs, SettingContext::User, block_depth).map(|active| {
+                if active.iter().any(|c| c.value == EffectDecision::Deny) {
+                    EffectDecision::Deny
+                } else {
+                    EffectDecision::Allow
+                }
+            });
+        let actual = deny_overrides(&contribs, SettingContext::User, block_depth);
+        assert_eq!(
+            actual.as_ref().map(|o| o.effective).map_err(Clone::clone),
+            oracle_eff
+        );
+
+        // Permutation invariance.
+        for perm in all_permutations(&contribs) {
+            assert_eq!(
+                deny_overrides(&perm, SettingContext::User, block_depth),
+                actual
+            );
+        }
+
+        // Monotonicity: adding an enforced Deny never flips Deny -> Allow, and forces Deny.
+        let mut with_deny = contribs.clone();
+        with_deny.push(Contribution {
+            key: PrecedenceKey {
+                scope_depth: 0,
+                link_order: 99,
+                assignment_id: format!("deny-{case}"),
+            },
+            context: SettingContext::User,
+            enforced: true,
+            value: EffectDecision::Deny,
+        });
+        let deny_outcome = deny_overrides(&with_deny, SettingContext::User, block_depth)?;
+        assert_eq!(deny_outcome.effective, EffectDecision::Deny);
+
+        // Device restriction dominance over user entitlements.
+        let dev_denied = evaluate_entitlement_with_device_restriction(
+            EffectDecision::Deny,
+            &contribs,
+            block_depth,
+        );
+        let dev_allowed = evaluate_entitlement_with_device_restriction(
+            EffectDecision::Allow,
+            &contribs,
+            block_depth,
+        );
+        match oracle_eff {
+            Ok(user_eff) => {
+                assert_eq!(dev_denied, Ok(EffectDecision::Deny));
+                assert_eq!(dev_allowed, Ok(user_eff));
+            }
+            Err(err) => {
+                assert_eq!(dev_denied, Err(err.clone()));
+                assert_eq!(dev_allowed, Err(err));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn differential_intersection_and_union_match_set_algebra() -> TestResult {
+    let mut rng = SplitMix64::new(0xAAAA_BBBB_CCCC_DDDD);
+    for case in 0..160_u32 {
+        let len = 1 + rng.next_usize(4);
+        let mut contribs = Vec::with_capacity(len);
+        for i in 0..len {
+            let depth = u32::try_from(rng.next_usize(4))?;
+            let enforced = rng.next_usize(5) == 0;
+            let mut set = BTreeSet::new();
+            for elem in 0..8_u8 {
+                if rng.next_usize(2) == 0 {
+                    set.insert(elem);
+                }
+            }
+            contribs.push(Contribution {
+                key: PrecedenceKey {
+                    scope_depth: depth,
+                    link_order: i64::try_from(i)?,
+                    assignment_id: format!("s-{case}-{i}"),
+                },
+                context: SettingContext::Device,
+                enforced,
+                value: set,
+            });
+        }
+        let block_depth = match rng.next_usize(5) {
+            0 => None,
+            d => Some(u32::try_from(d - 1)?),
+        };
+
+        let oracle_active = oracle_filter(&contribs, SettingContext::Device, block_depth);
+        let actual_inter = intersection(&contribs, SettingContext::Device, block_depth);
+        let actual_union = union(&contribs, SettingContext::Device, block_depth);
+
+        match oracle_active {
+            Ok(active) => {
+                let mut ref_inter = BTreeSet::new();
+                let mut ref_union = BTreeSet::new();
+                for elem in 0..8_u8 {
+                    if active.iter().all(|c| c.value.contains(&elem)) {
+                        ref_inter.insert(elem);
+                    }
+                    if active.iter().any(|c| c.value.contains(&elem)) {
+                        ref_union.insert(elem);
+                    }
+                }
+                let inter_out = actual_inter?;
+                let union_out = actual_union?;
+                assert_eq!(inter_out.effective, ref_inter);
+                assert_eq!(union_out.effective, ref_union);
+                for c in &active {
+                    assert!(inter_out.effective.is_subset(&c.value));
+                    assert!(c.value.is_subset(&union_out.effective));
+                }
+                for perm in all_permutations(&contribs) {
+                    assert_eq!(
+                        intersection(&perm, SettingContext::Device, block_depth)?,
+                        inter_out
+                    );
+                    assert_eq!(
+                        union(&perm, SettingContext::Device, block_depth)?,
+                        union_out
+                    );
+                }
+            }
+            Err(err) => {
+                assert_eq!(actual_inter, Err(err.clone()));
+                assert_eq!(actual_union, Err(err));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn differential_first_root_exclusive_matches_oracle_across_permutations() -> TestResult {
+    let mut rng = SplitMix64::new(0xDEAD_BEEF_1234_5678);
+    for case in 0..160_u32 {
+        let len = 1 + rng.next_usize(4);
+        let mut contribs = Vec::with_capacity(len);
+        let mut wrapped = Vec::with_capacity(len);
+        for i in 0..len {
+            let depth = u32::try_from(rng.next_usize(3))?;
+            let enforced = rng.next_usize(5) == 0;
+            let root = format!("root-{}", rng.next_usize(2));
+            let val = u8::try_from(rng.next_usize(2))?;
+            let key = PrecedenceKey {
+                scope_depth: depth,
+                link_order: i64::try_from(i)?,
+                assignment_id: format!("r-{case}-{i}"),
+            };
+            contribs.push(ExclusiveRootContribution {
+                key: key.clone(),
+                context: SettingContext::Device,
+                enforced,
+                root_owner: root.clone(),
+                value: val,
+            });
+            wrapped.push(Contribution {
+                key,
+                context: SettingContext::Device,
+                enforced,
+                value: (root, val),
+            });
+        }
+        let block_depth = match rng.next_usize(4) {
+            0 => None,
+            d => Some(u32::try_from(d - 1)?),
+        };
+
+        let expected =
+            oracle_filter(&wrapped, SettingContext::Device, block_depth).and_then(|active| {
+                let (ref first_root, first_val) = active[0].value;
+                for c in active.iter().skip(1) {
+                    if &c.value.0 != first_root {
+                        return Err(MergeError::CompetingExclusiveRoot);
+                    }
+                    if c.value.1 != first_val {
+                        return Err(MergeError::ConflictingRootValue);
+                    }
+                }
+                Ok((first_root.clone(), first_val))
+            });
+
+        let canonical = first_root_exclusive(&contribs, SettingContext::Device, block_depth);
+        assert_eq!(
+            canonical
+                .as_ref()
+                .map(|o| (o.root_owner.clone(), o.effective))
+                .map_err(Clone::clone),
+            expected
+        );
+        for perm in all_permutations(&contribs) {
+            assert_eq!(
+                first_root_exclusive(&perm, SettingContext::Device, block_depth),
+                canonical
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn differential_most_restrictive_across_all_poset_shapes() -> TestResult {
+    // Diamond poset: 0 <= 1, 0 <= 2, 1 <= 3, 2 <= 3 (1 and 2 incomparable).
+    let diamond = PartialOrder::new(&[0b1111, 0b1010, 0b1100, 0b1000])?;
+    // Two disjoint chains: {0 <= 1} and {2 <= 3}.
+    let disjoint = PartialOrder::new(&[0b0011, 0b0010, 0b1100, 0b1000])?;
+    // Total chain: 0 <= 1 <= 2 <= 3.
+    let chain = PartialOrder::new(&[0b1111, 0b1110, 0b1100, 0b1000])?;
+
+    let mut rng = SplitMix64::new(0x5555_6666_7777_8888);
+    for order in [&diamond, &disjoint, &chain] {
+        for case in 0..120_u32 {
+            let len = 1 + rng.next_usize(4);
+            let mut contribs = Vec::with_capacity(len);
+            for i in 0..len {
+                let depth = u32::try_from(rng.next_usize(3))?;
+                let enforced = rng.next_usize(5) == 0;
+                let value = u8::try_from(rng.next_usize(4))?;
+                contribs.push(Contribution {
+                    key: PrecedenceKey {
+                        scope_depth: depth,
+                        link_order: i64::try_from(i)?,
+                        assignment_id: format!("m-{case}-{i}"),
+                    },
+                    context: SettingContext::Device,
+                    enforced,
+                    value,
+                });
+            }
+            let block_depth = match rng.next_usize(4) {
+                0 => None,
+                d => Some(u32::try_from(d - 1)?),
+            };
+
+            let expected =
+                oracle_filter(&contribs, SettingContext::Device, block_depth).and_then(|active| {
+                    let mut mins = BTreeSet::new();
+                    for cand in &active {
+                        if active
+                            .iter()
+                            .all(|other| order.is_le(cand.value, other.value))
+                        {
+                            mins.insert(cand.value);
+                        }
+                    }
+                    if mins.len() == 1 {
+                        mins.into_iter()
+                            .next()
+                            .ok_or(MergeError::IncomparableValues)
+                    } else {
+                        Err(MergeError::IncomparableValues)
+                    }
+                });
+
+            let canonical = most_restrictive(&contribs, SettingContext::Device, block_depth, order);
+            assert_eq!(
+                canonical
+                    .as_ref()
+                    .map(|o| o.effective)
+                    .map_err(Clone::clone),
+                expected
+            );
+            for perm in all_permutations(&contribs) {
+                assert_eq!(
+                    most_restrictive(&perm, SettingContext::Device, block_depth, order),
+                    canonical
+                );
+            }
+        }
+    }
+    Ok(())
+}

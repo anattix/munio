@@ -31,6 +31,24 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `docs/decisions/0006-quality-proofs.md`.
 
 ### Added
+- Pure `#![no_std]` GPO-class policy scope inheritance and merge algebra (`munio-kernel::merge`)
+  with bounded Kani verification harnesses covering all six declared per-setting merge operators
+  (`ordered-last-writer`, `deny-overrides`, `intersection`, `union`, `first-root-exclusive`, and
+  validated partial-order `most-restrictive`), canonical `(scope_depth, link_order, assignment_id)`
+  permutation invariance, `block_inheritance` and `enforced` precedence, fail-closed enforced and
+  incomparable conflict rejection, and device-over-user security restriction dominance.
+- Cross-OS GPO-class desired-state policy compiler, three-way prune, and compliance governance
+  crate (`munio-policy`, `#![forbid(unsafe_code)]`) implementing typed `munio.policy/0.1` revision
+  documents with MCJ-1 canonicalization, schema pinning, executable-expression rejection, and
+  bounded Kleene three-valued target predicate evaluation; single-tenant acyclic scope hierarchy
+  resolution (`Tenant -> Organization -> Site -> Department -> Unit` with `Device`/`User` leaves);
+  deterministic compiler front-end enforcing OS mechanism ownership and coexistence, explicit
+  `AutoCorrect` authorization, unassignment handling, and `CompiledPlan` emission; fail-closed
+  three-way prune over complete desired scope `D`, cryptographically verified ownership ledger `L`,
+  and observed state `O` with CAS apply validation and verified deletion tombstones; and the
+  fourteen-pack compliance catalog with distribution-rights admission, ID-only third-party prose
+  enforcement, permitted claim templates, longest-wins retention/legal-hold arbitration, Evidence
+  `0.2` projections, and deterministic OSCAL `1.2.x` export.
 - Multi-tenant domain contracts (`munio-contracts::tenancy`) and IO-free tenancy bounded context
   crate (`munio-tenancy`, `#![no_std]` with `alloc`, `#![forbid(unsafe_code)]`, depending on
   `munio-contracts` and `munio-kernel`) providing canonical lowercase hyphenated tenant UUID text

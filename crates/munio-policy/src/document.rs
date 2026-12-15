@@ -1,0 +1,3006 @@
+//! Constrained typed policy document model (`munio.policy/0.1`) and bounded three-valued
+//! Kleene target predicate evaluator.
+//!
+//! No loops, network/time/random builtins, arbitrary host reads, unbounded regular expressions,
+//! or shell interpolation expressions exist in the policy document language.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use munio_contracts::digest::Sha256Digest;
+use munio_contracts::ids::{PrincipalId, TenantId, is_canonical_identifier};
+use munio_contracts::mcj1::{self, JsonValue};
+use munio_crypto::digest::sha256;
+use munio_kernel::merge::{EffectDecision, MAX_SET_ELEMENTS, MergeOperator, SettingContext};
+
+use crate::error::PolicyError;
+
+/// Canonical contract version for the Munio policy document language.
+pub const POLICY_CONTRACT_VERSION: &str = "munio.policy/0.1";
+
+/// Maximum settings permitted in a single [`PolicyRevision`].
+pub const MAX_SETTINGS_PER_REVISION: usize = 256;
+
+/// Maximum pinned resource schemas permitted in a single [`PolicyRevision`].
+pub const MAX_RESOURCE_PINS_PER_REVISION: usize = 128;
+
+/// Maximum critical extensions declared on a single [`PolicyRevision`].
+pub const MAX_CRITICAL_EXTENSIONS: usize = 16;
+
+/// Maximum compliance control mappings attached to a single [`PolicySetting`].
+pub const MAX_COMPLIANCE_MAPPINGS_PER_SETTING: usize = 64;
+
+/// Maximum absolute integer value admitted by MCJ-1 (`2^53 - 1`).
+const MAX_MCJ1_SAFE_INT: i64 = 9_007_199_254_740_991;
+
+/// Maximum nesting depth permitted in a [`TargetPredicate`].
+pub const MAX_PREDICATE_DEPTH: usize = 8;
+
+/// Maximum AST nodes permitted in a [`TargetPredicate`].
+pub const MAX_PREDICATE_NODES: usize = 64;
+
+/// Maximum values permitted in a [`TargetPredicate::In`] membership list.
+pub const MAX_PREDICATE_IN_LIST: usize = 64;
+
+/// Supported critical extensions understood by this compiler revision.
+pub const SUPPORTED_CRITICAL_EXTENSIONS: [&str; 2] = [
+    "munio.policy.ext/three-way-prune@1",
+    "munio.policy.ext/clinical-scope-fence@1",
+];
+
+/// Policy application layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum PolicyLayer {
+    /// Applied during template/image build time.
+    BuildTime,
+    /// Applied at endpoint runtime.
+    Runtime,
+}
+
+impl PolicyLayer {
+    /// Canonical wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BuildTime => "build-time",
+            Self::Runtime => "runtime",
+        }
+    }
+
+    /// Parse from canonical wire string.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "build-time" => Some(Self::BuildTime),
+            "runtime" => Some(Self::Runtime),
+            _ => None,
+        }
+    }
+}
+
+/// Lifecycle enforcement mode declared by a policy revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum PolicyLifecycleMode {
+    /// Record compliance/drift findings only; emit observe/verify actions without mutation.
+    MonitorOnly,
+    /// Compute and record proposed convergence effects without applying mutations.
+    AuditStage,
+    /// Converge desired state automatically when explicit pre-existing authorization is present.
+    AutoCorrect,
+}
+
+impl PolicyLifecycleMode {
+    /// Canonical wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MonitorOnly => "monitor-only",
+            Self::AuditStage => "audit-stage",
+            Self::AutoCorrect => "auto-correct",
+        }
+    }
+
+    /// Parse from canonical wire string.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "monitor-only" => Some(Self::MonitorOnly),
+            "audit-stage" => Some(Self::AuditStage),
+            "auto-correct" => Some(Self::AutoCorrect),
+            _ => None,
+        }
+    }
+}
+
+/// Behavior when a previously assigned policy setting is unassigned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum UnassignBehavior {
+    /// Emit an explicit revert step for objects owned in the ledger (never unowned objects).
+    RemoveOnUnassign,
+    /// Retain current state and record retained residue explicitly in plan diagnostics.
+    Persist,
+}
+
+impl UnassignBehavior {
+    /// Canonical wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RemoveOnUnassign => "remove-on-unassign",
+            Self::Persist => "persist",
+        }
+    }
+
+    /// Parse from canonical wire string.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "remove-on-unassign" => Some(Self::RemoveOnUnassign),
+            "persist" => Some(Self::Persist),
+            _ => None,
+        }
+    }
+}
+
+/// OS configuration mechanism owning a policy setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum ResourceMechanism {
+    /// Windows registry policy / ADMX template.
+    WindowsRegistryAdmx,
+    /// Windows local security policy.
+    WindowsSecurityPolicy,
+    /// Windows Policy CSP / MDM channel.
+    WindowsPolicyCsp,
+    /// Windows typed direct OS API.
+    WindowsDirectApi,
+    /// Linux owned high-sorting drop-in file.
+    LinuxDropIn,
+    /// Linux complete ordered PAM stack.
+    LinuxPamStack,
+    /// Linux atomic kernel firewall transaction.
+    LinuxFirewallAtomic,
+    /// macOS declarative device management / external MDM profile payload.
+    MacOsProfileDdm,
+    /// Attested image digest plus runtime overlay.
+    ImageRuntimeOverlay,
+}
+
+impl ResourceMechanism {
+    /// Canonical wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WindowsRegistryAdmx => "windows-registry-admx",
+            Self::WindowsSecurityPolicy => "windows-security-policy",
+            Self::WindowsPolicyCsp => "windows-policy-csp",
+            Self::WindowsDirectApi => "windows-direct-api",
+            Self::LinuxDropIn => "linux-drop-in",
+            Self::LinuxPamStack => "linux-pam-stack",
+            Self::LinuxFirewallAtomic => "linux-firewall-atomic",
+            Self::MacOsProfileDdm => "macos-profile-ddm",
+            Self::ImageRuntimeOverlay => "image-runtime-overlay",
+        }
+    }
+
+    /// Parse from canonical wire string.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "windows-registry-admx" => Some(Self::WindowsRegistryAdmx),
+            "windows-security-policy" => Some(Self::WindowsSecurityPolicy),
+            "windows-policy-csp" => Some(Self::WindowsPolicyCsp),
+            "windows-direct-api" => Some(Self::WindowsDirectApi),
+            "linux-drop-in" => Some(Self::LinuxDropIn),
+            "linux-pam-stack" => Some(Self::LinuxPamStack),
+            "linux-firewall-atomic" => Some(Self::LinuxFirewallAtomic),
+            "macos-profile-ddm" => Some(Self::MacOsProfileDdm),
+            "image-runtime-overlay" => Some(Self::ImageRuntimeOverlay),
+            _ => None,
+        }
+    }
+}
+
+/// Prediction fidelity declared by a resource capability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum PredictionFidelity {
+    /// Native dry-run/what-if supported by the mechanism.
+    Native,
+    /// Synthesized from non-mutating test probe; cannot establish reversibility or safety.
+    SynthesizedFromTest,
+    /// Prediction unavailable; plans stay visibly unknown.
+    None,
+}
+
+impl PredictionFidelity {
+    /// Canonical wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::SynthesizedFromTest => "synthesized-from-test",
+            Self::None => "none",
+        }
+    }
+
+    /// Parse from canonical wire string.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "native" => Some(Self::Native),
+            "synthesized-from-test" => Some(Self::SynthesizedFromTest),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+/// Pinned resource schema metadata admitted by a [`PolicyRevision`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceSchemaPin {
+    /// Canonical resource identifier (e.g. `munio.res.linux.sysctl`).
+    pub resource_id: String,
+    /// Exact semantic version string.
+    pub schema_version: String,
+    /// SHA-256 digest of the canonical resource schema.
+    pub schema_digest: Sha256Digest,
+    /// Whether this resource exposes mutation (`set`/`delete`) or is assertion-only.
+    pub assertion_only: bool,
+    /// Whether `delete` is supported by this resource.
+    pub supports_delete: bool,
+    /// Declared prediction fidelity.
+    pub prediction_fidelity: PredictionFidelity,
+}
+
+/// Metadata-only reference to a secret stored in the tenant custody backend.
+///
+/// Never carries raw secret material.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PolicySecretRef {
+    /// Logical secret reference identifier.
+    pub ref_id: String,
+    /// Immutable secret version pin.
+    pub version: u64,
+    /// Custody domain name (e.g. `tenant-escrow` or `workload-delivery`).
+    pub custody_domain: String,
+}
+
+/// Typed constrained data value carried by a [`PolicySetting`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PolicyValue {
+    /// Explicit null (cannot be lossily omitted).
+    Null,
+    /// Boolean configuration value.
+    Bool(bool),
+    /// Safe integer value within MCJ-1 bounds (`+/- (2^53 - 1)`).
+    Int(i64),
+    /// Constrained static text (free of shell/template interpolation).
+    Text(String),
+    /// Deduplicated, sorted set of static strings (for `intersection` / `union`).
+    StringSet(BTreeSet<String>),
+    /// Allow/deny effect decision (for `deny-overrides`).
+    Effect(EffectDecision),
+    /// Discrete element index into a declared partial order (for `most-restrictive`).
+    OrderedRank {
+        /// Identifier of the declared partial order catalog entry.
+        partial_order_id: String,
+        /// Zero-based rank index within `0..domain_size`.
+        rank: u8,
+    },
+    /// Metadata-only reference to a custody secret (never plaintext).
+    SecretRef(PolicySecretRef),
+}
+
+impl PolicyValue {
+    /// Encode this value as canonical [`JsonValue`].
+    #[must_use]
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = BTreeMap::new();
+        match self {
+            Self::Null => {
+                obj.insert("kind".to_owned(), JsonValue::String("null".to_owned()));
+                obj.insert("value".to_owned(), JsonValue::Null);
+            }
+            Self::Bool(b) => {
+                obj.insert("kind".to_owned(), JsonValue::String("bool".to_owned()));
+                obj.insert("value".to_owned(), JsonValue::Bool(*b));
+            }
+            Self::Int(n) => {
+                obj.insert("kind".to_owned(), JsonValue::String("int".to_owned()));
+                obj.insert("value".to_owned(), JsonValue::Int(*n));
+            }
+            Self::Text(s) => {
+                obj.insert("kind".to_owned(), JsonValue::String("text".to_owned()));
+                obj.insert("value".to_owned(), JsonValue::String(s.clone()));
+            }
+            Self::StringSet(set) => {
+                obj.insert(
+                    "kind".to_owned(),
+                    JsonValue::String("string-set".to_owned()),
+                );
+                let items = set.iter().cloned().map(JsonValue::String).collect();
+                obj.insert("value".to_owned(), JsonValue::Array(items));
+            }
+            Self::Effect(eff) => {
+                obj.insert("kind".to_owned(), JsonValue::String("effect".to_owned()));
+                obj.insert(
+                    "value".to_owned(),
+                    JsonValue::String(eff.as_str().to_owned()),
+                );
+            }
+            Self::OrderedRank {
+                partial_order_id,
+                rank,
+            } => {
+                obj.insert(
+                    "kind".to_owned(),
+                    JsonValue::String("ordered-rank".to_owned()),
+                );
+                obj.insert(
+                    "partial_order_id".to_owned(),
+                    JsonValue::String(partial_order_id.clone()),
+                );
+                obj.insert("rank".to_owned(), JsonValue::Int(i64::from(*rank)));
+            }
+            Self::SecretRef(secret_ref) => {
+                obj.insert(
+                    "kind".to_owned(),
+                    JsonValue::String("secret-ref".to_owned()),
+                );
+                obj.insert(
+                    "ref_id".to_owned(),
+                    JsonValue::String(secret_ref.ref_id.clone()),
+                );
+                obj.insert(
+                    "version".to_owned(),
+                    JsonValue::String(secret_ref.version.to_string()),
+                );
+                obj.insert(
+                    "custody_domain".to_owned(),
+                    JsonValue::String(secret_ref.custody_domain.clone()),
+                );
+            }
+        }
+        JsonValue::Object(obj)
+    }
+
+    /// Parse a typed [`PolicyValue`] from canonical [`JsonValue`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::InvalidDocument`] or [`PolicyError::ForbiddenExecutableExpression`]
+    /// if the representation is malformed or contains shell/template interpolation syntax.
+    pub fn from_json_value(key: &str, value: &JsonValue) -> Result<Self, PolicyError> {
+        let JsonValue::Object(map) = value else {
+            return Err(PolicyError::InvalidDocument(format!(
+                "setting `{key}` value must be a JSON object"
+            )));
+        };
+        let kind = require_string(map, "kind", key)?;
+        match kind {
+            "null" => {
+                reject_extra_keys(map, &["kind", "value"], key)?;
+                if !matches!(map.get("value"), Some(JsonValue::Null)) {
+                    return Err(PolicyError::InvalidDocument(format!(
+                        "setting `{key}` null kind requires JSON null value"
+                    )));
+                }
+                Ok(Self::Null)
+            }
+            "bool" => {
+                reject_extra_keys(map, &["kind", "value"], key)?;
+                match map.get("value") {
+                    Some(JsonValue::Bool(b)) => Ok(Self::Bool(*b)),
+                    _ => Err(PolicyError::InvalidDocument(format!(
+                        "setting `{key}` bool kind requires boolean value"
+                    ))),
+                }
+            }
+            "int" => {
+                reject_extra_keys(map, &["kind", "value"], key)?;
+                match map.get("value") {
+                    Some(JsonValue::Int(n)) => {
+                        if !(-MAX_MCJ1_SAFE_INT..=MAX_MCJ1_SAFE_INT).contains(n) {
+                            return Err(PolicyError::InvalidDocument(format!(
+                                "setting `{key}` int value `{n}` outside MCJ-1 safe range"
+                            )));
+                        }
+                        Ok(Self::Int(*n))
+                    }
+                    _ => Err(PolicyError::InvalidDocument(format!(
+                        "setting `{key}` int kind requires integer value"
+                    ))),
+                }
+            }
+            "text" => {
+                reject_extra_keys(map, &["kind", "value"], key)?;
+                let text = require_string(map, "value", key)?;
+                reject_executable_expression(key, text)?;
+                Ok(Self::Text(text.to_owned()))
+            }
+            "string-set" => {
+                reject_extra_keys(map, &["kind", "value"], key)?;
+                let Some(JsonValue::Array(items)) = map.get("value") else {
+                    return Err(PolicyError::InvalidDocument(format!(
+                        "setting `{key}` string-set kind requires string array"
+                    )));
+                };
+                if items.len() > MAX_SET_ELEMENTS {
+                    return Err(PolicyError::BoundExceeded {
+                        collection: "string_set",
+                        max: MAX_SET_ELEMENTS,
+                        found: items.len(),
+                    });
+                }
+                let mut set = BTreeSet::new();
+                for item in items {
+                    let JsonValue::String(s) = item else {
+                        return Err(PolicyError::InvalidDocument(format!(
+                            "setting `{key}` string-set elements must be strings"
+                        )));
+                    };
+                    reject_executable_expression(key, s)?;
+                    set.insert(s.clone());
+                }
+                Ok(Self::StringSet(set))
+            }
+            "effect" => {
+                reject_extra_keys(map, &["kind", "value"], key)?;
+                let raw = require_string(map, "value", key)?;
+                let eff = EffectDecision::parse(raw).ok_or_else(|| {
+                    PolicyError::InvalidDocument(format!("setting `{key}` invalid effect `{raw}`"))
+                })?;
+                Ok(Self::Effect(eff))
+            }
+            "ordered-rank" => {
+                reject_extra_keys(map, &["kind", "partial_order_id", "rank"], key)?;
+                let po_id = require_string(map, "partial_order_id", key)?;
+                if !is_canonical_identifier(po_id) {
+                    return Err(PolicyError::InvalidIdentifier {
+                        field: "partial_order_id",
+                        value: po_id.to_owned(),
+                    });
+                }
+                let Some(JsonValue::Int(raw_rank)) = map.get("rank") else {
+                    return Err(PolicyError::InvalidDocument(format!(
+                        "setting `{key}` ordered-rank requires integer rank"
+                    )));
+                };
+                let rank = u8::try_from(*raw_rank).map_err(|_| {
+                    PolicyError::InvalidDocument(format!(
+                        "setting `{key}` ordered-rank `{raw_rank}` out of u8 range"
+                    ))
+                })?;
+                Ok(Self::OrderedRank {
+                    partial_order_id: po_id.to_owned(),
+                    rank,
+                })
+            }
+            "secret-ref" => {
+                reject_extra_keys(map, &["kind", "ref_id", "version", "custody_domain"], key)?;
+                let ref_id = require_string(map, "ref_id", key)?;
+                if !is_canonical_identifier(ref_id) {
+                    return Err(PolicyError::InvalidIdentifier {
+                        field: "secret_ref.ref_id",
+                        value: ref_id.to_owned(),
+                    });
+                }
+                let raw_ver = require_string(map, "version", key)?;
+                let version = raw_ver.parse::<u64>().map_err(|_| {
+                    PolicyError::InvalidDocument(format!(
+                        "setting `{key}` invalid secret-ref version"
+                    ))
+                })?;
+                if version == 0 || version.to_string() != raw_ver {
+                    return Err(PolicyError::InvalidDocument(format!(
+                        "setting `{key}` secret-ref version must be canonical >= 1"
+                    )));
+                }
+                let domain = require_string(map, "custody_domain", key)?;
+                if !is_canonical_identifier(domain) {
+                    return Err(PolicyError::InvalidIdentifier {
+                        field: "secret_ref.custody_domain",
+                        value: domain.to_owned(),
+                    });
+                }
+                Ok(Self::SecretRef(PolicySecretRef {
+                    ref_id: ref_id.to_owned(),
+                    version,
+                    custody_domain: domain.to_owned(),
+                }))
+            }
+            other => Err(PolicyError::InvalidDocument(format!(
+                "setting `{key}` unknown value kind `{other}`"
+            ))),
+        }
+    }
+}
+
+/// Reject shell interpolation, command substitution, and template expression markers in static
+/// policy strings.
+///
+/// # Errors
+///
+/// Returns [`PolicyError::ForbiddenExecutableExpression`] if any interpolation marker is detected.
+pub fn reject_executable_expression(setting_key: &str, text: &str) -> Result<(), PolicyError> {
+    if text.contains("$(")
+        || text.contains("${")
+        || text.contains("{{")
+        || text.contains("}}")
+        || text.contains('`')
+        || text.contains('\0')
+    {
+        return Err(PolicyError::ForbiddenExecutableExpression(
+            setting_key.to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Single declared policy setting inside a [`PolicyRevision`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicySetting {
+    /// Stable canonical setting key (unique within a revision).
+    pub key: String,
+    /// Typed setting value or secret reference.
+    pub value: PolicyValue,
+    /// Explicit device or user context bound to this setting.
+    pub context: SettingContext,
+    /// Target OS configuration mechanism.
+    pub mechanism: ResourceMechanism,
+    /// Declared merge operator (exactly one per setting).
+    pub merge_operator: MergeOperator,
+    /// Explicit setting owner / root identifier (used for ownership and `first-root-exclusive`).
+    pub owner: String,
+    /// Behavior when this setting is unassigned.
+    pub unassign_behavior: UnassignBehavior,
+    /// Pinned resource identifier declared in [`PolicyRevision::resource_pins`].
+    pub resource_id: String,
+    /// Optional compliance control mapping identifiers linked to this setting.
+    pub compliance_mappings: Vec<String>,
+}
+
+/// Immutable versioned policy revision (`munio.policy/0.1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyRevision {
+    /// Contract version (must equal [`POLICY_CONTRACT_VERSION`]).
+    pub contract_version: String,
+    /// Owning tenant identifier.
+    pub tenant_id: TenantId,
+    /// Authenticated author / authority principal.
+    pub authority_principal: PrincipalId,
+    /// Stable canonical policy identifier.
+    pub policy_id: String,
+    /// Monotonic revision number (`>= 1`).
+    pub revision: u64,
+    /// Application layer (`build-time` or `runtime`).
+    pub layer: PolicyLayer,
+    /// Lifecycle mode (`monitor-only`, `audit-stage`, or `auto-correct`).
+    pub lifecycle_mode: PolicyLifecycleMode,
+    /// Pinned resource schemas referenced by settings in this revision.
+    pub resource_pins: BTreeMap<String, ResourceSchemaPin>,
+    /// Settings keyed by canonical setting key.
+    pub settings: BTreeMap<String, PolicySetting>,
+    /// Critical extensions that must all be supported by the compiler.
+    pub critical_extensions: BTreeSet<String>,
+}
+
+impl PolicyRevision {
+    /// Validate all structural, schema-pin, operator-type, executable-expression, and critical
+    /// extension invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError`] if any invariant fails.
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        if self.contract_version != POLICY_CONTRACT_VERSION {
+            return Err(PolicyError::UnsupportedContractVersion {
+                found: self.contract_version.clone(),
+            });
+        }
+        if self.tenant_id.is_nil() {
+            return Err(PolicyError::InvalidIdentifier {
+                field: "tenant_id",
+                value: self.tenant_id.as_str().to_owned(),
+            });
+        }
+        if !is_canonical_identifier(&self.policy_id) {
+            return Err(PolicyError::InvalidIdentifier {
+                field: "policy_id",
+                value: self.policy_id.clone(),
+            });
+        }
+        if self.revision == 0 {
+            return Err(PolicyError::InvalidDocument(
+                "policy revision must be >= 1".to_owned(),
+            ));
+        }
+        if self.critical_extensions.len() > MAX_CRITICAL_EXTENSIONS {
+            return Err(PolicyError::BoundExceeded {
+                collection: "critical_extensions",
+                max: MAX_CRITICAL_EXTENSIONS,
+                found: self.critical_extensions.len(),
+            });
+        }
+        for ext in &self.critical_extensions {
+            if !SUPPORTED_CRITICAL_EXTENSIONS.contains(&ext.as_str()) {
+                return Err(PolicyError::UnsupportedCriticalExtension(ext.clone()));
+            }
+        }
+        if self.resource_pins.len() > MAX_RESOURCE_PINS_PER_REVISION {
+            return Err(PolicyError::BoundExceeded {
+                collection: "resource_pins",
+                max: MAX_RESOURCE_PINS_PER_REVISION,
+                found: self.resource_pins.len(),
+            });
+        }
+        for (pin_key, pin) in &self.resource_pins {
+            if pin_key != &pin.resource_id || !is_canonical_identifier(&pin.resource_id) {
+                return Err(PolicyError::InvalidIdentifier {
+                    field: "resource_id",
+                    value: pin.resource_id.clone(),
+                });
+            }
+            if pin.schema_version.is_empty()
+                || pin.schema_version.len() > 64
+                || !pin.schema_version.bytes().all(|b| b.is_ascii_graphic())
+            {
+                return Err(PolicyError::InvalidDocument(format!(
+                    "resource `{pin_key}` has invalid schema_version"
+                )));
+            }
+            if pin.assertion_only && pin.supports_delete {
+                return Err(PolicyError::InvalidDocument(format!(
+                    "assertion-only resource `{pin_key}` cannot declare supports_delete"
+                )));
+            }
+        }
+        if self.settings.is_empty() {
+            return Err(PolicyError::InvalidDocument(
+                "policy revision must declare at least one setting".to_owned(),
+            ));
+        }
+        if self.settings.len() > MAX_SETTINGS_PER_REVISION {
+            return Err(PolicyError::BoundExceeded {
+                collection: "settings",
+                max: MAX_SETTINGS_PER_REVISION,
+                found: self.settings.len(),
+            });
+        }
+
+        for (map_key, setting) in &self.settings {
+            if map_key != &setting.key || !is_canonical_identifier(&setting.key) {
+                return Err(PolicyError::InvalidIdentifier {
+                    field: "setting.key",
+                    value: setting.key.clone(),
+                });
+            }
+            if !is_canonical_identifier(&setting.owner) {
+                return Err(PolicyError::InvalidIdentifier {
+                    field: "setting.owner",
+                    value: setting.owner.clone(),
+                });
+            }
+            let pin = self
+                .resource_pins
+                .get(&setting.resource_id)
+                .ok_or_else(|| PolicyError::UnpinnedResourceSchema(setting.resource_id.clone()))?;
+            if pin.assertion_only && self.lifecycle_mode == PolicyLifecycleMode::AutoCorrect {
+                return Err(PolicyError::InvalidDocument(format!(
+                    "assertion-only resource `{}` cannot be mutated in auto-correct mode",
+                    setting.resource_id
+                )));
+            }
+            // Assertion-only pins already forbid `supports_delete` above, so `!pin.supports_delete`
+            // rejects both assertion-only and non-deletable resources.
+            if setting.unassign_behavior == UnassignBehavior::RemoveOnUnassign
+                && !pin.supports_delete
+            {
+                return Err(PolicyError::InvalidDocument(format!(
+                    "setting `{}` requests remove-on-unassign on non-deletable resource `{}`",
+                    setting.key, setting.resource_id
+                )));
+            }
+            validate_setting_value_and_operator(setting)?;
+            if setting.compliance_mappings.len() > MAX_COMPLIANCE_MAPPINGS_PER_SETTING {
+                return Err(PolicyError::BoundExceeded {
+                    collection: "compliance_mappings",
+                    max: MAX_COMPLIANCE_MAPPINGS_PER_SETTING,
+                    found: setting.compliance_mappings.len(),
+                });
+            }
+            for mapping in &setting.compliance_mappings {
+                if !is_canonical_identifier(mapping) {
+                    return Err(PolicyError::InvalidIdentifier {
+                        field: "compliance_mappings",
+                        value: mapping.clone(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Serialize this revision into canonical MCJ-1 JSON bytes after validating all invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError`] if validation or MCJ-1 serialization fails.
+    pub fn to_canonical_json(&self) -> Result<String, PolicyError> {
+        self.validate()?;
+        let mut root = BTreeMap::new();
+        root.insert(
+            "contract_version".to_owned(),
+            JsonValue::String(self.contract_version.clone()),
+        );
+        root.insert(
+            "tenant_id".to_owned(),
+            JsonValue::String(self.tenant_id.as_str().to_owned()),
+        );
+        root.insert(
+            "authority_principal".to_owned(),
+            JsonValue::String(self.authority_principal.as_str().to_owned()),
+        );
+        root.insert(
+            "policy_id".to_owned(),
+            JsonValue::String(self.policy_id.clone()),
+        );
+        root.insert(
+            "revision".to_owned(),
+            JsonValue::String(self.revision.to_string()),
+        );
+        root.insert(
+            "layer".to_owned(),
+            JsonValue::String(self.layer.as_str().to_owned()),
+        );
+        root.insert(
+            "lifecycle_mode".to_owned(),
+            JsonValue::String(self.lifecycle_mode.as_str().to_owned()),
+        );
+
+        let exts: Vec<JsonValue> = self
+            .critical_extensions
+            .iter()
+            .cloned()
+            .map(JsonValue::String)
+            .collect();
+        root.insert("critical_extensions".to_owned(), JsonValue::Array(exts));
+
+        let mut pins_obj = BTreeMap::new();
+        for (pin_key, pin) in &self.resource_pins {
+            let mut p = BTreeMap::new();
+            p.insert(
+                "resource_id".to_owned(),
+                JsonValue::String(pin.resource_id.clone()),
+            );
+            p.insert(
+                "schema_version".to_owned(),
+                JsonValue::String(pin.schema_version.clone()),
+            );
+            p.insert(
+                "schema_digest".to_owned(),
+                JsonValue::String(pin.schema_digest.to_hex()),
+            );
+            p.insert(
+                "assertion_only".to_owned(),
+                JsonValue::Bool(pin.assertion_only),
+            );
+            p.insert(
+                "supports_delete".to_owned(),
+                JsonValue::Bool(pin.supports_delete),
+            );
+            p.insert(
+                "prediction_fidelity".to_owned(),
+                JsonValue::String(pin.prediction_fidelity.as_str().to_owned()),
+            );
+            pins_obj.insert(pin_key.clone(), JsonValue::Object(p));
+        }
+        root.insert("resource_pins".to_owned(), JsonValue::Object(pins_obj));
+
+        let mut settings_obj = BTreeMap::new();
+        for (setting_key, s) in &self.settings {
+            let mut so = BTreeMap::new();
+            so.insert("key".to_owned(), JsonValue::String(s.key.clone()));
+            so.insert("value".to_owned(), s.value.to_json_value());
+            so.insert(
+                "context".to_owned(),
+                JsonValue::String(s.context.as_str().to_owned()),
+            );
+            so.insert(
+                "mechanism".to_owned(),
+                JsonValue::String(s.mechanism.as_str().to_owned()),
+            );
+            so.insert(
+                "merge_operator".to_owned(),
+                JsonValue::String(s.merge_operator.as_str().to_owned()),
+            );
+            so.insert("owner".to_owned(), JsonValue::String(s.owner.clone()));
+            so.insert(
+                "unassign_behavior".to_owned(),
+                JsonValue::String(s.unassign_behavior.as_str().to_owned()),
+            );
+            so.insert(
+                "resource_id".to_owned(),
+                JsonValue::String(s.resource_id.clone()),
+            );
+            let mappings: Vec<JsonValue> = s
+                .compliance_mappings
+                .iter()
+                .cloned()
+                .map(JsonValue::String)
+                .collect();
+            so.insert("compliance_mappings".to_owned(), JsonValue::Array(mappings));
+            settings_obj.insert(setting_key.clone(), JsonValue::Object(so));
+        }
+        root.insert("settings".to_owned(), JsonValue::Object(settings_obj));
+
+        JsonValue::Object(root)
+            .to_canonical_string()
+            .map_err(PolicyError::Mcj1)
+    }
+
+    /// Compute the SHA-256 content digest of this revision's canonical MCJ-1 encoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError`] if validation or canonicalization fails.
+    pub fn content_digest(&self) -> Result<Sha256Digest, PolicyError> {
+        let canonical = self.to_canonical_json()?;
+        Ok(sha256(canonical.as_bytes()))
+    }
+
+    /// Parse and validate a [`PolicyRevision`] from strict JSON (rejecting duplicate keys and
+    /// non-finite values via MCJ-1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError`] if parsing or validation fails.
+    pub fn from_json(raw: &str) -> Result<Self, PolicyError> {
+        let parsed = mcj1::parse(raw).map_err(PolicyError::Mcj1)?;
+        let JsonValue::Object(map) = parsed else {
+            return Err(PolicyError::InvalidDocument(
+                "policy document root must be a JSON object".to_owned(),
+            ));
+        };
+        reject_extra_keys(
+            &map,
+            &[
+                "contract_version",
+                "tenant_id",
+                "authority_principal",
+                "policy_id",
+                "revision",
+                "layer",
+                "lifecycle_mode",
+                "critical_extensions",
+                "resource_pins",
+                "settings",
+            ],
+            "root",
+        )?;
+
+        let contract_version = require_string(&map, "contract_version", "root")?.to_owned();
+        if contract_version != POLICY_CONTRACT_VERSION {
+            return Err(PolicyError::UnsupportedContractVersion {
+                found: contract_version,
+            });
+        }
+
+        let raw_tenant = require_string(&map, "tenant_id", "root")?;
+        let tenant_id =
+            TenantId::parse(raw_tenant).map_err(|_| PolicyError::InvalidIdentifier {
+                field: "tenant_id",
+                value: raw_tenant.to_owned(),
+            })?;
+
+        let raw_principal = require_string(&map, "authority_principal", "root")?;
+        let authority_principal =
+            PrincipalId::parse(raw_principal).map_err(|_| PolicyError::InvalidIdentifier {
+                field: "authority_principal",
+                value: raw_principal.to_owned(),
+            })?;
+
+        let policy_id = require_string(&map, "policy_id", "root")?.to_owned();
+        let raw_rev = require_string(&map, "revision", "root")?;
+        let revision = raw_rev.parse::<u64>().map_err(|_| {
+            PolicyError::InvalidDocument("revision must be a canonical u64 string".to_owned())
+        })?;
+        if revision == 0 || revision.to_string() != raw_rev {
+            return Err(PolicyError::InvalidDocument(
+                "revision must be a canonical u64 string >= 1".to_owned(),
+            ));
+        }
+
+        let raw_layer = require_string(&map, "layer", "root")?;
+        let layer = PolicyLayer::parse(raw_layer)
+            .ok_or_else(|| PolicyError::InvalidDocument(format!("invalid layer `{raw_layer}`")))?;
+
+        let raw_mode = require_string(&map, "lifecycle_mode", "root")?;
+        let lifecycle_mode = PolicyLifecycleMode::parse(raw_mode).ok_or_else(|| {
+            PolicyError::InvalidDocument(format!("invalid lifecycle_mode `{raw_mode}`"))
+        })?;
+
+        let mut critical_extensions = BTreeSet::new();
+        if let Some(ext_val) = map.get("critical_extensions") {
+            let JsonValue::Array(items) = ext_val else {
+                return Err(PolicyError::InvalidDocument(
+                    "critical_extensions must be a string array".to_owned(),
+                ));
+            };
+            if items.len() > MAX_CRITICAL_EXTENSIONS {
+                return Err(PolicyError::BoundExceeded {
+                    collection: "critical_extensions",
+                    max: MAX_CRITICAL_EXTENSIONS,
+                    found: items.len(),
+                });
+            }
+            for item in items {
+                let JsonValue::String(s) = item else {
+                    return Err(PolicyError::InvalidDocument(
+                        "critical_extensions elements must be strings".to_owned(),
+                    ));
+                };
+                critical_extensions.insert(s.clone());
+            }
+        }
+
+        let Some(JsonValue::Object(pins_map)) = map.get("resource_pins") else {
+            return Err(PolicyError::InvalidDocument(
+                "resource_pins must be a JSON object".to_owned(),
+            ));
+        };
+        if pins_map.len() > MAX_RESOURCE_PINS_PER_REVISION {
+            return Err(PolicyError::BoundExceeded {
+                collection: "resource_pins",
+                max: MAX_RESOURCE_PINS_PER_REVISION,
+                found: pins_map.len(),
+            });
+        }
+        let mut resource_pins = BTreeMap::new();
+        for (pin_key, pin_val) in pins_map {
+            let JsonValue::Object(pm) = pin_val else {
+                return Err(PolicyError::InvalidDocument(format!(
+                    "resource_pin `{pin_key}` must be a JSON object"
+                )));
+            };
+            reject_extra_keys(
+                pm,
+                &[
+                    "resource_id",
+                    "schema_version",
+                    "schema_digest",
+                    "assertion_only",
+                    "supports_delete",
+                    "prediction_fidelity",
+                ],
+                pin_key,
+            )?;
+            let resource_id = require_string(pm, "resource_id", pin_key)?.to_owned();
+            let schema_version = require_string(pm, "schema_version", pin_key)?.to_owned();
+            let raw_digest = require_string(pm, "schema_digest", pin_key)?;
+            let schema_digest = Sha256Digest::from_hex(raw_digest).map_err(|_| {
+                PolicyError::InvalidDocument(format!(
+                    "resource_pin `{pin_key}` invalid schema_digest"
+                ))
+            })?;
+            let assertion_only = require_bool(pm, "assertion_only", pin_key)?;
+            let supports_delete = require_bool(pm, "supports_delete", pin_key)?;
+            let raw_fidelity = require_string(pm, "prediction_fidelity", pin_key)?;
+            let prediction_fidelity = PredictionFidelity::parse(raw_fidelity).ok_or_else(|| {
+                PolicyError::InvalidDocument(format!(
+                    "resource_pin `{pin_key}` invalid prediction_fidelity"
+                ))
+            })?;
+            resource_pins.insert(
+                pin_key.clone(),
+                ResourceSchemaPin {
+                    resource_id,
+                    schema_version,
+                    schema_digest,
+                    assertion_only,
+                    supports_delete,
+                    prediction_fidelity,
+                },
+            );
+        }
+
+        let Some(JsonValue::Object(settings_map)) = map.get("settings") else {
+            return Err(PolicyError::InvalidDocument(
+                "settings must be a JSON object".to_owned(),
+            ));
+        };
+        if settings_map.len() > MAX_SETTINGS_PER_REVISION {
+            return Err(PolicyError::BoundExceeded {
+                collection: "settings",
+                max: MAX_SETTINGS_PER_REVISION,
+                found: settings_map.len(),
+            });
+        }
+        let mut settings = BTreeMap::new();
+        for (setting_key, setting_val) in settings_map {
+            let JsonValue::Object(sm) = setting_val else {
+                return Err(PolicyError::InvalidDocument(format!(
+                    "setting `{setting_key}` must be a JSON object"
+                )));
+            };
+            reject_extra_keys(
+                sm,
+                &[
+                    "key",
+                    "value",
+                    "context",
+                    "mechanism",
+                    "merge_operator",
+                    "owner",
+                    "unassign_behavior",
+                    "resource_id",
+                    "compliance_mappings",
+                ],
+                setting_key,
+            )?;
+            let key = require_string(sm, "key", setting_key)?.to_owned();
+            let raw_val = sm.get("value").ok_or_else(|| {
+                PolicyError::InvalidDocument(format!("setting `{setting_key}` missing value"))
+            })?;
+            let value = PolicyValue::from_json_value(setting_key, raw_val)?;
+            let raw_ctx = require_string(sm, "context", setting_key)?;
+            let context = SettingContext::parse(raw_ctx).ok_or_else(|| {
+                PolicyError::InvalidDocument(format!("setting `{setting_key}` invalid context"))
+            })?;
+            let raw_mech = require_string(sm, "mechanism", setting_key)?;
+            let mechanism = ResourceMechanism::parse(raw_mech).ok_or_else(|| {
+                PolicyError::InvalidDocument(format!("setting `{setting_key}` invalid mechanism"))
+            })?;
+            let raw_op = require_string(sm, "merge_operator", setting_key)?;
+            let merge_operator = MergeOperator::parse(raw_op).ok_or_else(|| {
+                PolicyError::InvalidDocument(format!(
+                    "setting `{setting_key}` invalid merge_operator"
+                ))
+            })?;
+            let owner = require_string(sm, "owner", setting_key)?.to_owned();
+            let raw_unassign = require_string(sm, "unassign_behavior", setting_key)?;
+            let unassign_behavior = UnassignBehavior::parse(raw_unassign).ok_or_else(|| {
+                PolicyError::InvalidDocument(format!(
+                    "setting `{setting_key}` invalid unassign_behavior"
+                ))
+            })?;
+            let resource_id = require_string(sm, "resource_id", setting_key)?.to_owned();
+
+            let mut compliance_mappings = Vec::new();
+            if let Some(m_val) = sm.get("compliance_mappings") {
+                let JsonValue::Array(items) = m_val else {
+                    return Err(PolicyError::InvalidDocument(format!(
+                        "setting `{setting_key}` compliance_mappings must be an array"
+                    )));
+                };
+                if items.len() > MAX_COMPLIANCE_MAPPINGS_PER_SETTING {
+                    return Err(PolicyError::BoundExceeded {
+                        collection: "compliance_mappings",
+                        max: MAX_COMPLIANCE_MAPPINGS_PER_SETTING,
+                        found: items.len(),
+                    });
+                }
+                for item in items {
+                    let JsonValue::String(s) = item else {
+                        return Err(PolicyError::InvalidDocument(format!(
+                            "setting `{setting_key}` compliance_mappings elements must be strings"
+                        )));
+                    };
+                    compliance_mappings.push(s.clone());
+                }
+            }
+
+            settings.insert(
+                setting_key.clone(),
+                PolicySetting {
+                    key,
+                    value,
+                    context,
+                    mechanism,
+                    merge_operator,
+                    owner,
+                    unassign_behavior,
+                    resource_id,
+                    compliance_mappings,
+                },
+            );
+        }
+
+        let revision_doc = Self {
+            contract_version,
+            tenant_id,
+            authority_principal,
+            policy_id,
+            revision,
+            layer,
+            lifecycle_mode,
+            resource_pins,
+            settings,
+            critical_extensions,
+        };
+        revision_doc.validate()?;
+        Ok(revision_doc)
+    }
+}
+
+fn validate_setting_value_and_operator(setting: &PolicySetting) -> Result<(), PolicyError> {
+    match &setting.value {
+        PolicyValue::Int(n) => {
+            if !(-MAX_MCJ1_SAFE_INT..=MAX_MCJ1_SAFE_INT).contains(n) {
+                return Err(PolicyError::InvalidDocument(format!(
+                    "setting `{}` int value `{n}` outside MCJ-1 safe range",
+                    setting.key
+                )));
+            }
+        }
+        PolicyValue::Text(s) => reject_executable_expression(&setting.key, s)?,
+        PolicyValue::StringSet(set) => {
+            if set.len() > MAX_SET_ELEMENTS {
+                return Err(PolicyError::BoundExceeded {
+                    collection: "string_set",
+                    max: MAX_SET_ELEMENTS,
+                    found: set.len(),
+                });
+            }
+            for item in set {
+                reject_executable_expression(&setting.key, item)?;
+            }
+        }
+        PolicyValue::SecretRef(sr) => {
+            if !is_canonical_identifier(&sr.ref_id) {
+                return Err(PolicyError::InvalidIdentifier {
+                    field: "secret_ref.ref_id",
+                    value: sr.ref_id.clone(),
+                });
+            }
+            if sr.version == 0 {
+                return Err(PolicyError::InvalidDocument(format!(
+                    "setting `{}` secret_ref version must be >= 1",
+                    setting.key
+                )));
+            }
+            if !is_canonical_identifier(&sr.custody_domain) {
+                return Err(PolicyError::InvalidIdentifier {
+                    field: "secret_ref.custody_domain",
+                    value: sr.custody_domain.clone(),
+                });
+            }
+        }
+        PolicyValue::OrderedRank {
+            partial_order_id, ..
+        } => {
+            if !is_canonical_identifier(partial_order_id) {
+                return Err(PolicyError::InvalidIdentifier {
+                    field: "partial_order_id",
+                    value: partial_order_id.clone(),
+                });
+            }
+        }
+        PolicyValue::Null | PolicyValue::Bool(_) | PolicyValue::Effect(_) => {}
+    }
+
+    // Verify merge_operator compatibility with the setting's value type.
+    let compatible = match setting.merge_operator {
+        MergeOperator::DenyOverrides => matches!(setting.value, PolicyValue::Effect(_)),
+        MergeOperator::Intersection | MergeOperator::Union => {
+            matches!(setting.value, PolicyValue::StringSet(_))
+        }
+        MergeOperator::MostRestrictive => matches!(setting.value, PolicyValue::OrderedRank { .. }),
+        MergeOperator::OrderedLastWriter | MergeOperator::FirstRootExclusive => !matches!(
+            setting.value,
+            PolicyValue::Effect(_) | PolicyValue::OrderedRank { .. }
+        ),
+        _ => false,
+    };
+    if !compatible {
+        return Err(PolicyError::InvalidDocument(format!(
+            "setting `{}` value type is incompatible with merge operator `{}`",
+            setting.key,
+            setting.merge_operator.as_str()
+        )));
+    }
+    Ok(())
+}
+
+fn reject_extra_keys(
+    map: &BTreeMap<String, JsonValue>,
+    allowed: &[&str],
+    context: &str,
+) -> Result<(), PolicyError> {
+    for key in map.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(PolicyError::InvalidDocument(format!(
+                "`{context}` contains unexpected field `{key}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn require_string<'a>(
+    map: &'a BTreeMap<String, JsonValue>,
+    field: &str,
+    context: &str,
+) -> Result<&'a str, PolicyError> {
+    match map.get(field) {
+        Some(JsonValue::String(s)) => Ok(s.as_str()),
+        _ => Err(PolicyError::InvalidDocument(format!(
+            "`{context}` missing string field `{field}`"
+        ))),
+    }
+}
+
+fn require_bool(
+    map: &BTreeMap<String, JsonValue>,
+    field: &str,
+    context: &str,
+) -> Result<bool, PolicyError> {
+    match map.get(field) {
+        Some(JsonValue::Bool(b)) => Ok(*b),
+        _ => Err(PolicyError::InvalidDocument(format!(
+            "`{context}` missing boolean field `{field}`"
+        ))),
+    }
+}
+
+/// Three-valued Kleene logic truth value for target predicate evaluation.
+///
+/// [`TriBool::Unknown`] propagates conservatively and NEVER authorizes targeting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TriBool {
+    /// Predicate definitively holds.
+    True,
+    /// Predicate definitively does not hold.
+    False,
+    /// Required inventory fact is null, missing, or unknown; fails closed to non-matching.
+    Unknown,
+}
+
+impl TriBool {
+    /// Kleene strong negation.
+    #[must_use]
+    pub const fn not(self) -> Self {
+        match self {
+            Self::True => Self::False,
+            Self::False => Self::True,
+            Self::Unknown => Self::Unknown,
+        }
+    }
+
+    /// Kleene strong conjunction (`False` dominates `Unknown`).
+    #[must_use]
+    pub const fn and(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::False, _) | (_, Self::False) => Self::False,
+            (Self::True, Self::True) => Self::True,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Kleene strong disjunction (`True` dominates `Unknown`).
+    #[must_use]
+    pub const fn or(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::True, _) | (_, Self::True) => Self::True,
+            (Self::False, Self::False) => Self::False,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Return `true` ONLY when the predicate evaluated definitively to [`TriBool::True`].
+    #[must_use]
+    pub const fn authorizes_targeting(self) -> bool {
+        matches!(self, Self::True)
+    }
+}
+
+/// Typed scalar inventory attribute admitted in [`TargetPredicate`] comparisons.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum AttributeValue {
+    /// Explicit null / unknown inventory value.
+    Null,
+    /// Boolean inventory attribute.
+    Bool(bool),
+    /// Signed integer inventory attribute.
+    Int(i64),
+    /// Static text inventory attribute.
+    Text(String),
+}
+
+/// Bounded typed Boolean predicate over a pinned inventory schema.
+///
+/// Admits only equality, inequality, bounded membership, conjunction, disjunction, and negation.
+/// Unbounded regex, loops, and executable builtins are unrepresentable by construction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TargetPredicate {
+    /// Attribute equals literal (`Null` on either side yields [`TriBool::Unknown`]).
+    Eq {
+        /// Pinned inventory schema attribute name.
+        attribute: String,
+        /// Typed literal value.
+        expected: AttributeValue,
+    },
+    /// Attribute does not equal literal (`Null` on either side yields [`TriBool::Unknown`]).
+    Ne {
+        /// Pinned inventory schema attribute name.
+        attribute: String,
+        /// Typed literal value.
+        expected: AttributeValue,
+    },
+    /// Attribute is a member of a bounded set of candidate literals (null or mismatched-type
+    /// candidates propagate [`TriBool::Unknown`]).
+    In {
+        /// Pinned inventory schema attribute name.
+        attribute: String,
+        /// Bounded candidate literal values.
+        candidates: Vec<AttributeValue>,
+    },
+    /// Logical conjunction of child predicates.
+    And(Vec<TargetPredicate>),
+    /// Logical disjunction of child predicates.
+    Or(Vec<TargetPredicate>),
+    /// Logical negation of a child predicate.
+    Not(Box<TargetPredicate>),
+}
+
+impl TargetPredicate {
+    /// Validate predicate depth, total AST node count, non-empty combinators, membership bounds,
+    /// and that every referenced attribute exists in `pinned_schema_attributes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::InvalidPredicate`] on any violation.
+    pub fn validate(&self, pinned_schema_attributes: &BTreeSet<String>) -> Result<(), PolicyError> {
+        let mut nodes = 0_usize;
+        self.validate_inner(1, &mut nodes, pinned_schema_attributes)
+    }
+
+    fn validate_inner(
+        &self,
+        depth: usize,
+        nodes: &mut usize,
+        pinned_schema_attributes: &BTreeSet<String>,
+    ) -> Result<(), PolicyError> {
+        if depth > MAX_PREDICATE_DEPTH {
+            return Err(PolicyError::InvalidPredicate(format!(
+                "predicate depth exceeds maximum {MAX_PREDICATE_DEPTH}"
+            )));
+        }
+        *nodes = nodes.saturating_add(1);
+        if *nodes > MAX_PREDICATE_NODES {
+            return Err(PolicyError::InvalidPredicate(format!(
+                "predicate node count exceeds maximum {MAX_PREDICATE_NODES}"
+            )));
+        }
+
+        match self {
+            Self::Eq { attribute, .. } | Self::Ne { attribute, .. } => {
+                validate_pinned_attribute(attribute, pinned_schema_attributes)?;
+            }
+            Self::In {
+                attribute,
+                candidates,
+            } => {
+                validate_pinned_attribute(attribute, pinned_schema_attributes)?;
+                if candidates.is_empty() || candidates.len() > MAX_PREDICATE_IN_LIST {
+                    return Err(PolicyError::InvalidPredicate(format!(
+                        "`in` list size {} outside 1..={MAX_PREDICATE_IN_LIST}",
+                        candidates.len()
+                    )));
+                }
+            }
+            Self::And(children) | Self::Or(children) => {
+                if children.is_empty() {
+                    return Err(PolicyError::InvalidPredicate(
+                        "boolean combinator must have at least one child".to_owned(),
+                    ));
+                }
+                for child in children {
+                    child.validate_inner(depth + 1, nodes, pinned_schema_attributes)?;
+                }
+            }
+            Self::Not(child) => {
+                child.validate_inner(depth + 1, nodes, pinned_schema_attributes)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluate this predicate against an inventory snapshot under three-valued Kleene logic.
+    ///
+    /// Validates the predicate against `pinned_schema_attributes` before evaluation. Any missing
+    /// or `Null` attribute propagates as [`TriBool::Unknown`] and cannot authorize targeting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::InvalidPredicate`] if predicate validation fails.
+    pub fn evaluate(
+        &self,
+        pinned_schema_attributes: &BTreeSet<String>,
+        facts: &BTreeMap<String, AttributeValue>,
+    ) -> Result<TriBool, PolicyError> {
+        self.validate(pinned_schema_attributes)?;
+        Ok(self.eval_validated(facts))
+    }
+
+    fn eval_validated(&self, facts: &BTreeMap<String, AttributeValue>) -> TriBool {
+        match self {
+            Self::Eq {
+                attribute,
+                expected,
+            } => eval_eq(facts.get(attribute), expected),
+            Self::Ne {
+                attribute,
+                expected,
+            } => eval_eq(facts.get(attribute), expected).not(),
+            Self::In {
+                attribute,
+                candidates,
+            } => {
+                let Some(observed) = facts.get(attribute) else {
+                    return TriBool::Unknown;
+                };
+                if matches!(observed, AttributeValue::Null) {
+                    return TriBool::Unknown;
+                }
+                let mut saw_unknown = false;
+                for cand in candidates {
+                    match eval_eq(Some(observed), cand) {
+                        TriBool::True => return TriBool::True,
+                        TriBool::Unknown => saw_unknown = true,
+                        TriBool::False => {}
+                    }
+                }
+                if saw_unknown {
+                    TriBool::Unknown
+                } else {
+                    TriBool::False
+                }
+            }
+            Self::And(children) => {
+                let mut acc = TriBool::True;
+                for child in children {
+                    acc = acc.and(child.eval_validated(facts));
+                }
+                acc
+            }
+            Self::Or(children) => {
+                let mut acc = TriBool::False;
+                for child in children {
+                    acc = acc.or(child.eval_validated(facts));
+                }
+                acc
+            }
+            Self::Not(child) => child.eval_validated(facts).not(),
+        }
+    }
+}
+
+fn validate_pinned_attribute(
+    attribute: &str,
+    pinned_schema_attributes: &BTreeSet<String>,
+) -> Result<(), PolicyError> {
+    if !is_canonical_identifier(attribute) || !pinned_schema_attributes.contains(attribute) {
+        return Err(PolicyError::InvalidPredicate(format!(
+            "attribute `{attribute}` is not in the pinned inventory schema"
+        )));
+    }
+    Ok(())
+}
+
+fn eval_eq(observed: Option<&AttributeValue>, expected: &AttributeValue) -> TriBool {
+    let Some(obs) = observed else {
+        return TriBool::Unknown;
+    };
+    // Any `AttributeValue::Null` operand or mismatched scalar kind falls into `_ => Unknown`.
+    match (obs, expected) {
+        (AttributeValue::Bool(a), AttributeValue::Bool(b)) => {
+            if a == b {
+                TriBool::True
+            } else {
+                TriBool::False
+            }
+        }
+        (AttributeValue::Int(a), AttributeValue::Int(b)) => {
+            if a == b {
+                TriBool::True
+            } else {
+                TriBool::False
+            }
+        }
+        (AttributeValue::Text(a), AttributeValue::Text(b)) => {
+            if a == b {
+                TriBool::True
+            } else {
+                TriBool::False
+            }
+        }
+        _ => TriBool::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_revision() -> Result<PolicyRevision, Box<dyn std::error::Error>> {
+        let tenant_id = TenantId::parse("11111111-1111-4111-8111-111111111111")?;
+        let authority_principal = PrincipalId::parse("policy-admin@hospital.example")?;
+        let mut pins = BTreeMap::new();
+        pins.insert(
+            "munio.res.linux.sysctl".to_owned(),
+            ResourceSchemaPin {
+                resource_id: "munio.res.linux.sysctl".to_owned(),
+                schema_version: "1.0.0".to_owned(),
+                schema_digest: sha256(b"sysctl-schema-v1"),
+                assertion_only: false,
+                supports_delete: true,
+                prediction_fidelity: PredictionFidelity::Native,
+            },
+        );
+        let mut settings = BTreeMap::new();
+        settings.insert(
+            "kernel.kptr_restrict".to_owned(),
+            PolicySetting {
+                key: "kernel.kptr_restrict".to_owned(),
+                value: PolicyValue::Int(2),
+                context: SettingContext::Device,
+                mechanism: ResourceMechanism::LinuxDropIn,
+                merge_operator: MergeOperator::OrderedLastWriter,
+                owner: "org-sec-baseline".to_owned(),
+                unassign_behavior: UnassignBehavior::RemoveOnUnassign,
+                resource_id: "munio.res.linux.sysctl".to_owned(),
+                compliance_mappings: vec!["anssi-bp028.r12".to_owned()],
+            },
+        );
+        Ok(PolicyRevision {
+            contract_version: POLICY_CONTRACT_VERSION.to_owned(),
+            tenant_id,
+            authority_principal,
+            policy_id: "linux-hardening".to_owned(),
+            revision: 1,
+            layer: PolicyLayer::Runtime,
+            lifecycle_mode: PolicyLifecycleMode::AuditStage,
+            resource_pins: pins,
+            settings,
+            critical_extensions: BTreeSet::from(["munio.policy.ext/three-way-prune@1".to_owned()]),
+        })
+    }
+
+    #[test]
+    fn enum_wire_roundtrips_and_rejections() {
+        for (v, s) in [
+            (PolicyLayer::BuildTime, "build-time"),
+            (PolicyLayer::Runtime, "runtime"),
+        ] {
+            assert_eq!(v.as_str(), s);
+            assert_eq!(PolicyLayer::parse(s), Some(v));
+        }
+        assert_eq!(PolicyLayer::parse("other"), None);
+
+        for (v, s) in [
+            (PolicyLifecycleMode::MonitorOnly, "monitor-only"),
+            (PolicyLifecycleMode::AuditStage, "audit-stage"),
+            (PolicyLifecycleMode::AutoCorrect, "auto-correct"),
+        ] {
+            assert_eq!(v.as_str(), s);
+            assert_eq!(PolicyLifecycleMode::parse(s), Some(v));
+        }
+        assert_eq!(PolicyLifecycleMode::parse("enforce"), None);
+
+        for (v, s) in [
+            (UnassignBehavior::RemoveOnUnassign, "remove-on-unassign"),
+            (UnassignBehavior::Persist, "persist"),
+        ] {
+            assert_eq!(v.as_str(), s);
+            assert_eq!(UnassignBehavior::parse(s), Some(v));
+        }
+        assert_eq!(UnassignBehavior::parse("wipe"), None);
+
+        for (v, s) in [
+            (
+                ResourceMechanism::WindowsRegistryAdmx,
+                "windows-registry-admx",
+            ),
+            (
+                ResourceMechanism::WindowsSecurityPolicy,
+                "windows-security-policy",
+            ),
+            (ResourceMechanism::WindowsPolicyCsp, "windows-policy-csp"),
+            (ResourceMechanism::WindowsDirectApi, "windows-direct-api"),
+            (ResourceMechanism::LinuxDropIn, "linux-drop-in"),
+            (ResourceMechanism::LinuxPamStack, "linux-pam-stack"),
+            (
+                ResourceMechanism::LinuxFirewallAtomic,
+                "linux-firewall-atomic",
+            ),
+            (ResourceMechanism::MacOsProfileDdm, "macos-profile-ddm"),
+            (
+                ResourceMechanism::ImageRuntimeOverlay,
+                "image-runtime-overlay",
+            ),
+        ] {
+            assert_eq!(v.as_str(), s);
+            assert_eq!(ResourceMechanism::parse(s), Some(v));
+        }
+        assert_eq!(ResourceMechanism::parse("shell"), None);
+
+        for (v, s) in [
+            (PredictionFidelity::Native, "native"),
+            (
+                PredictionFidelity::SynthesizedFromTest,
+                "synthesized-from-test",
+            ),
+            (PredictionFidelity::None, "none"),
+        ] {
+            assert_eq!(v.as_str(), s);
+            assert_eq!(PredictionFidelity::parse(s), Some(v));
+        }
+        assert_eq!(PredictionFidelity::parse("guess"), None);
+    }
+
+    #[test]
+    fn policy_revision_canonical_json_roundtrip_and_digest_determinism()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rev = sample_revision()?;
+        let json = rev.to_canonical_json()?;
+        let parsed = PolicyRevision::from_json(&json);
+        assert_eq!(parsed, Ok(rev.clone()));
+        assert_eq!(rev.content_digest(), Ok(sha256(json.as_bytes())));
+
+        // Duplicate keys rejected by strict MCJ-1 parser.
+        let dup_json =
+            "{\"contract_version\":\"munio.policy/0.1\",\"contract_version\":\"munio.policy/0.1\"}";
+        assert!(matches!(
+            PolicyRevision::from_json(dup_json),
+            Err(PolicyError::Mcj1(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn policy_revision_rejects_unknown_critical_extension_unpinned_resource_and_interpolation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut bad_ext = sample_revision()?;
+        bad_ext
+            .critical_extensions
+            .insert("munio.policy.ext/future-unknown@9".to_owned());
+        assert!(matches!(
+            bad_ext.validate(),
+            Err(PolicyError::UnsupportedCriticalExtension(_))
+        ));
+
+        let mut bad_res = sample_revision()?;
+        bad_res.resource_pins.clear();
+        assert!(matches!(
+            bad_res.validate(),
+            Err(PolicyError::UnpinnedResourceSchema(_))
+        ));
+
+        let mut bad_expr = sample_revision()?;
+        if let Some(s) = bad_expr.settings.get_mut("kernel.kptr_restrict") {
+            s.value = PolicyValue::Text("$(whoami)".to_owned());
+        }
+        assert!(matches!(
+            bad_expr.validate(),
+            Err(PolicyError::ForbiddenExecutableExpression(_))
+        ));
+
+        // Assertion-only resource cannot be auto-corrected or declare remove-on-unassign.
+        let mut assertion_rev = sample_revision()?;
+        if let Some(pin) = assertion_rev
+            .resource_pins
+            .get_mut("munio.res.linux.sysctl")
+        {
+            pin.assertion_only = true;
+            pin.supports_delete = false;
+        }
+        assert!(matches!(
+            assertion_rev.validate(),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        if let Some(s) = assertion_rev.settings.get_mut("kernel.kptr_restrict") {
+            s.unassign_behavior = UnassignBehavior::Persist;
+        }
+        assert!(assertion_rev.validate().is_ok());
+        assertion_rev.lifecycle_mode = PolicyLifecycleMode::AutoCorrect;
+        assert!(matches!(
+            assertion_rev.validate(),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn policy_value_json_roundtrips_all_variants() {
+        let values = [
+            PolicyValue::Null,
+            PolicyValue::Bool(true),
+            PolicyValue::Int(-42),
+            PolicyValue::Text("strict".to_owned()),
+            PolicyValue::StringSet(BTreeSet::from(["a".to_owned(), "b".to_owned()])),
+            PolicyValue::Effect(EffectDecision::Deny),
+            PolicyValue::OrderedRank {
+                partial_order_id: "tls-profile".to_owned(),
+                rank: 1,
+            },
+            PolicyValue::SecretRef(PolicySecretRef {
+                ref_id: "bitlocker-key".to_owned(),
+                version: 3,
+                custody_domain: "tenant-escrow".to_owned(),
+            }),
+        ];
+        for v in values {
+            let encoded = v.to_json_value();
+            assert_eq!(PolicyValue::from_json_value("k", &encoded), Ok(v));
+        }
+
+        // Interpolation rejected on text and string-set parsing.
+        assert!(reject_executable_expression("k", "${env.SECRET}").is_err());
+        assert!(reject_executable_expression("k", "{{template}}").is_err());
+        assert!(reject_executable_expression("k", "`id`").is_err());
+        assert!(reject_executable_expression("k", "safe-value").is_ok());
+    }
+
+    #[test]
+    fn target_predicate_kleene_three_valued_logic_and_bounds() {
+        let schema = BTreeSet::from([
+            "os.family".to_owned(),
+            "device.criticality".to_owned(),
+            "os.major".to_owned(),
+            "fips.enabled".to_owned(),
+        ]);
+        let mut facts = BTreeMap::new();
+        facts.insert(
+            "os.family".to_owned(),
+            AttributeValue::Text("linux".to_owned()),
+        );
+        facts.insert("device.criticality".to_owned(), AttributeValue::Null);
+        facts.insert("os.major".to_owned(), AttributeValue::Int(24));
+        facts.insert("fips.enabled".to_owned(), AttributeValue::Bool(true));
+
+        let pred_true = TargetPredicate::And(vec![
+            TargetPredicate::Eq {
+                attribute: "os.family".to_owned(),
+                expected: AttributeValue::Text("linux".to_owned()),
+            },
+            TargetPredicate::In {
+                attribute: "os.major".to_owned(),
+                candidates: vec![AttributeValue::Int(22), AttributeValue::Int(24)],
+            },
+            TargetPredicate::Ne {
+                attribute: "fips.enabled".to_owned(),
+                expected: AttributeValue::Bool(false),
+            },
+        ]);
+        assert_eq!(pred_true.evaluate(&schema, &facts), Ok(TriBool::True));
+        assert!(TriBool::True.authorizes_targeting());
+
+        // Null attribute propagates Unknown and CANNOT authorize targeting.
+        let pred_unknown = TargetPredicate::Eq {
+            attribute: "device.criticality".to_owned(),
+            expected: AttributeValue::Text("standard".to_owned()),
+        };
+        assert_eq!(pred_unknown.evaluate(&schema, &facts), Ok(TriBool::Unknown));
+        assert!(!TriBool::Unknown.authorizes_targeting());
+        assert!(!TriBool::False.authorizes_targeting());
+
+        // Not(Unknown) stays Unknown; True AND Unknown = Unknown; False AND Unknown = False;
+        // True OR Unknown = True; False OR Unknown = Unknown.
+        assert_eq!(TriBool::Unknown.not(), TriBool::Unknown);
+        assert_eq!(TriBool::True.and(TriBool::Unknown), TriBool::Unknown);
+        assert_eq!(TriBool::False.and(TriBool::Unknown), TriBool::False);
+        assert_eq!(TriBool::True.or(TriBool::Unknown), TriBool::True);
+        assert_eq!(TriBool::False.or(TriBool::Unknown), TriBool::Unknown);
+
+        // Unpinned attribute rejected before evaluation.
+        let unpinned = TargetPredicate::Eq {
+            attribute: "secret.token".to_owned(),
+            expected: AttributeValue::Text("x".to_owned()),
+        };
+        assert!(matches!(
+            unpinned.evaluate(&schema, &facts),
+            Err(PolicyError::InvalidPredicate(_))
+        ));
+
+        // Excessive nesting depth rejected.
+        let mut deep = TargetPredicate::Eq {
+            attribute: "os.family".to_owned(),
+            expected: AttributeValue::Text("linux".to_owned()),
+        };
+        for _ in 0..MAX_PREDICATE_DEPTH {
+            deep = TargetPredicate::Not(Box::new(deep));
+        }
+        assert!(matches!(
+            deep.validate(&schema),
+            Err(PolicyError::InvalidPredicate(_))
+        ));
+    }
+
+    #[test]
+    fn document_hardening_rejects_extra_keys_unsafe_ints_noncanonical_u64_and_bounds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Extra root key rejected.
+        let base_json = sample_revision()?.to_canonical_json()?;
+        let with_extra_root = format!(
+            "{},\"unexpected\":true}}",
+            &base_json[..base_json.len() - 1]
+        );
+        assert!(matches!(
+            PolicyRevision::from_json(&with_extra_root),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+
+        // Non-canonical u64 revision string (leading zero) rejected.
+        let leading_zero_rev = base_json.replace("\"revision\":\"1\"", "\"revision\":\"01\"");
+        assert!(matches!(
+            PolicyRevision::from_json(&leading_zero_rev),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+
+        // Extra key inside PolicyValue object rejected.
+        let mut extra_val_map = BTreeMap::new();
+        extra_val_map.insert("kind".to_owned(), JsonValue::String("bool".to_owned()));
+        extra_val_map.insert("value".to_owned(), JsonValue::Bool(true));
+        extra_val_map.insert("extra".to_owned(), JsonValue::Bool(false));
+        assert!(matches!(
+            PolicyValue::from_json_value("k", &JsonValue::Object(extra_val_map)),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+
+        // Non-canonical SecretRef version string rejected.
+        let mut bad_sr = BTreeMap::new();
+        bad_sr.insert(
+            "kind".to_owned(),
+            JsonValue::String("secret-ref".to_owned()),
+        );
+        bad_sr.insert("ref_id".to_owned(), JsonValue::String("k1".to_owned()));
+        bad_sr.insert("version".to_owned(), JsonValue::String("007".to_owned()));
+        bad_sr.insert(
+            "custody_domain".to_owned(),
+            JsonValue::String("dom".to_owned()),
+        );
+        assert!(matches!(
+            PolicyValue::from_json_value("k", &JsonValue::Object(bad_sr)),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+
+        // Out-of-range MCJ-1 integer rejected in both from_json_value and validate().
+        let mut bad_int_map = BTreeMap::new();
+        bad_int_map.insert("kind".to_owned(), JsonValue::String("int".to_owned()));
+        bad_int_map.insert("value".to_owned(), JsonValue::Int(MAX_MCJ1_SAFE_INT + 1));
+        assert!(matches!(
+            PolicyValue::from_json_value("k", &JsonValue::Object(bad_int_map)),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+
+        let mut bad_int_rev = sample_revision()?;
+        if let Some(s) = bad_int_rev.settings.get_mut("kernel.kptr_restrict") {
+            s.value = PolicyValue::Int(-(MAX_MCJ1_SAFE_INT + 1));
+        }
+        assert!(matches!(
+            bad_int_rev.validate(),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+
+        // StringSet exceeding MAX_SET_ELEMENTS rejected in validate() and from_json_value.
+        let big_set: BTreeSet<String> = (0..=MAX_SET_ELEMENTS).map(|i| format!("el-{i}")).collect();
+        let mut bad_set_rev = sample_revision()?;
+        if let Some(s) = bad_set_rev.settings.get_mut("kernel.kptr_restrict") {
+            s.merge_operator = MergeOperator::Union;
+            s.value = PolicyValue::StringSet(big_set);
+        }
+        assert!(matches!(
+            bad_set_rev.validate(),
+            Err(PolicyError::BoundExceeded {
+                collection: "string_set",
+                ..
+            })
+        ));
+
+        // Excess compliance_mappings rejected in validate().
+        let mut bad_map_rev = sample_revision()?;
+        if let Some(s) = bad_map_rev.settings.get_mut("kernel.kptr_restrict") {
+            s.compliance_mappings = (0..=MAX_COMPLIANCE_MAPPINGS_PER_SETTING)
+                .map(|i| format!("ctrl-{i}"))
+                .collect();
+        }
+        assert!(matches!(
+            bad_map_rev.validate(),
+            Err(PolicyError::BoundExceeded {
+                collection: "compliance_mappings",
+                ..
+            })
+        ));
+
+        // Whitespace in pin.schema_version rejected.
+        let mut bad_ver_rev = sample_revision()?;
+        if let Some(pin) = bad_ver_rev.resource_pins.get_mut("munio.res.linux.sysctl") {
+            pin.schema_version = "1.0.0 beta".to_owned();
+        }
+        assert!(matches!(
+            bad_ver_rev.validate(),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn policy_value_from_json_rejects_all_malformed_shapes() {
+        let obj = |pairs: &[(&str, JsonValue)]| -> JsonValue {
+            let mut m = BTreeMap::new();
+            for (k, v) in pairs {
+                m.insert((*k).to_owned(), v.clone());
+            }
+            JsonValue::Object(m)
+        };
+
+        // Non-object root
+        assert!(matches!(
+            PolicyValue::from_json_value("k", &JsonValue::Null),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        // Null kind with non-null value
+        assert!(matches!(
+            PolicyValue::from_json_value(
+                "k",
+                &obj(&[
+                    ("kind", JsonValue::String("null".to_owned())),
+                    ("value", JsonValue::Int(0)),
+                ])
+            ),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        // Bool kind with non-bool value
+        assert!(matches!(
+            PolicyValue::from_json_value(
+                "k",
+                &obj(&[
+                    ("kind", JsonValue::String("bool".to_owned())),
+                    ("value", JsonValue::Int(1)),
+                ])
+            ),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        // Int kind with non-int value
+        assert!(matches!(
+            PolicyValue::from_json_value(
+                "k",
+                &obj(&[
+                    ("kind", JsonValue::String("int".to_owned())),
+                    ("value", JsonValue::Bool(true)),
+                ])
+            ),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        // Text kind missing value & forbidden expression
+        assert!(matches!(
+            PolicyValue::from_json_value(
+                "k",
+                &obj(&[("kind", JsonValue::String("text".to_owned()))])
+            ),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        assert!(matches!(
+            PolicyValue::from_json_value(
+                "k",
+                &obj(&[
+                    ("kind", JsonValue::String("text".to_owned())),
+                    ("value", JsonValue::String("$(id)".to_owned())),
+                ])
+            ),
+            Err(PolicyError::ForbiddenExecutableExpression(_))
+        ));
+        // StringSet non-array, too large, non-string element, forbidden expression
+        assert!(matches!(
+            PolicyValue::from_json_value(
+                "k",
+                &obj(&[
+                    ("kind", JsonValue::String("string-set".to_owned())),
+                    ("value", JsonValue::String("nope".to_owned())),
+                ])
+            ),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        let too_many_items: Vec<JsonValue> = (0..=MAX_SET_ELEMENTS)
+            .map(|i| JsonValue::String(format!("s-{i}")))
+            .collect();
+        assert!(matches!(
+            PolicyValue::from_json_value(
+                "k",
+                &obj(&[
+                    ("kind", JsonValue::String("string-set".to_owned())),
+                    ("value", JsonValue::Array(too_many_items)),
+                ])
+            ),
+            Err(PolicyError::BoundExceeded {
+                collection: "string_set",
+                ..
+            })
+        ));
+        assert!(matches!(
+            PolicyValue::from_json_value(
+                "k",
+                &obj(&[
+                    ("kind", JsonValue::String("string-set".to_owned())),
+                    ("value", JsonValue::Array(vec![JsonValue::Int(1)])),
+                ])
+            ),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        assert!(matches!(
+            PolicyValue::from_json_value(
+                "k",
+                &obj(&[
+                    ("kind", JsonValue::String("string-set".to_owned())),
+                    (
+                        "value",
+                        JsonValue::Array(vec![JsonValue::String("`uname`".to_owned())])
+                    ),
+                ])
+            ),
+            Err(PolicyError::ForbiddenExecutableExpression(_))
+        ));
+        // Effect invalid value
+        assert!(matches!(
+            PolicyValue::from_json_value(
+                "k",
+                &obj(&[
+                    ("kind", JsonValue::String("effect".to_owned())),
+                    ("value", JsonValue::String("maybe".to_owned())),
+                ])
+            ),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        // OrderedRank invalid partial_order_id, non-int rank, out-of-u8 rank
+        assert!(matches!(
+            PolicyValue::from_json_value(
+                "k",
+                &obj(&[
+                    ("kind", JsonValue::String("ordered-rank".to_owned())),
+                    ("partial_order_id", JsonValue::String("BAD PO".to_owned())),
+                    ("rank", JsonValue::Int(0)),
+                ])
+            ),
+            Err(PolicyError::InvalidIdentifier {
+                field: "partial_order_id",
+                ..
+            })
+        ));
+        assert!(matches!(
+            PolicyValue::from_json_value(
+                "k",
+                &obj(&[
+                    ("kind", JsonValue::String("ordered-rank".to_owned())),
+                    ("partial_order_id", JsonValue::String("po.1".to_owned())),
+                    ("rank", JsonValue::String("0".to_owned())),
+                ])
+            ),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        assert!(matches!(
+            PolicyValue::from_json_value(
+                "k",
+                &obj(&[
+                    ("kind", JsonValue::String("ordered-rank".to_owned())),
+                    ("partial_order_id", JsonValue::String("po.1".to_owned())),
+                    ("rank", JsonValue::Int(300)),
+                ])
+            ),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        // SecretRef invalid ref_id, non-numeric version, version 0, invalid custody_domain
+        assert!(matches!(
+            PolicyValue::from_json_value(
+                "k",
+                &obj(&[
+                    ("kind", JsonValue::String("secret-ref".to_owned())),
+                    ("ref_id", JsonValue::String("BAD REF".to_owned())),
+                    ("version", JsonValue::String("1".to_owned())),
+                    ("custody_domain", JsonValue::String("dom".to_owned())),
+                ])
+            ),
+            Err(PolicyError::InvalidIdentifier {
+                field: "secret_ref.ref_id",
+                ..
+            })
+        ));
+        assert!(matches!(
+            PolicyValue::from_json_value(
+                "k",
+                &obj(&[
+                    ("kind", JsonValue::String("secret-ref".to_owned())),
+                    ("ref_id", JsonValue::String("r1".to_owned())),
+                    ("version", JsonValue::String("abc".to_owned())),
+                    ("custody_domain", JsonValue::String("dom".to_owned())),
+                ])
+            ),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        assert!(matches!(
+            PolicyValue::from_json_value(
+                "k",
+                &obj(&[
+                    ("kind", JsonValue::String("secret-ref".to_owned())),
+                    ("ref_id", JsonValue::String("r1".to_owned())),
+                    ("version", JsonValue::String("0".to_owned())),
+                    ("custody_domain", JsonValue::String("dom".to_owned())),
+                ])
+            ),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        assert!(matches!(
+            PolicyValue::from_json_value(
+                "k",
+                &obj(&[
+                    ("kind", JsonValue::String("secret-ref".to_owned())),
+                    ("ref_id", JsonValue::String("r1".to_owned())),
+                    ("version", JsonValue::String("1".to_owned())),
+                    ("custody_domain", JsonValue::String("BAD DOM".to_owned())),
+                ])
+            ),
+            Err(PolicyError::InvalidIdentifier {
+                field: "secret_ref.custody_domain",
+                ..
+            })
+        ));
+        // Unknown kind
+        assert!(matches!(
+            PolicyValue::from_json_value(
+                "k",
+                &obj(&[("kind", JsonValue::String("unknown-kind".to_owned()))])
+            ),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+    }
+
+    #[test]
+    fn policy_revision_validate_and_from_json_cover_all_error_branches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // validate() error branches
+        let mut r = sample_revision()?;
+        r.contract_version = "munio.policy/9.9".to_owned();
+        assert!(matches!(
+            r.validate(),
+            Err(PolicyError::UnsupportedContractVersion { .. })
+        ));
+
+        let mut r = sample_revision()?;
+        r.tenant_id = TenantId::nil();
+        assert!(matches!(
+            r.validate(),
+            Err(PolicyError::InvalidIdentifier {
+                field: "tenant_id",
+                ..
+            })
+        ));
+
+        let mut r = sample_revision()?;
+        r.policy_id = "BAD POL".to_owned();
+        assert!(matches!(
+            r.validate(),
+            Err(PolicyError::InvalidIdentifier {
+                field: "policy_id",
+                ..
+            })
+        ));
+
+        let mut r = sample_revision()?;
+        r.revision = 0;
+        assert!(matches!(r.validate(), Err(PolicyError::InvalidDocument(_))));
+
+        let mut r = sample_revision()?;
+        r.critical_extensions = (0..=MAX_CRITICAL_EXTENSIONS)
+            .map(|i| format!("ext-{i}"))
+            .collect();
+        assert!(matches!(
+            r.validate(),
+            Err(PolicyError::BoundExceeded {
+                collection: "critical_extensions",
+                ..
+            })
+        ));
+
+        let mut r = sample_revision()?;
+        for i in 0..=MAX_RESOURCE_PINS_PER_REVISION {
+            let id = format!("res-{i}");
+            r.resource_pins.insert(
+                id.clone(),
+                ResourceSchemaPin {
+                    resource_id: id,
+                    schema_version: "1.0.0".to_owned(),
+                    schema_digest: sha256(b"s"),
+                    assertion_only: false,
+                    supports_delete: true,
+                    prediction_fidelity: PredictionFidelity::Native,
+                },
+            );
+        }
+        assert!(matches!(
+            r.validate(),
+            Err(PolicyError::BoundExceeded {
+                collection: "resource_pins",
+                ..
+            })
+        ));
+
+        let mut r = sample_revision()?;
+        if let Some(pin) = r.resource_pins.get_mut("munio.res.linux.sysctl") {
+            pin.resource_id = "different-id".to_owned();
+        }
+        assert!(matches!(
+            r.validate(),
+            Err(PolicyError::InvalidIdentifier {
+                field: "resource_id",
+                ..
+            })
+        ));
+
+        let mut r = sample_revision()?;
+        if let Some(pin) = r.resource_pins.get_mut("munio.res.linux.sysctl") {
+            pin.assertion_only = true;
+            pin.supports_delete = true;
+        }
+        assert!(matches!(r.validate(), Err(PolicyError::InvalidDocument(_))));
+
+        let mut r = sample_revision()?;
+        r.settings.clear();
+        assert!(matches!(r.validate(), Err(PolicyError::InvalidDocument(_))));
+
+        let mut r = sample_revision()?;
+        for i in 0..=MAX_SETTINGS_PER_REVISION {
+            let k = format!("set-{i}");
+            r.settings.insert(
+                k.clone(),
+                PolicySetting {
+                    key: k,
+                    value: PolicyValue::Bool(true),
+                    context: SettingContext::Device,
+                    mechanism: ResourceMechanism::LinuxDropIn,
+                    merge_operator: MergeOperator::OrderedLastWriter,
+                    owner: "owner-1".to_owned(),
+                    unassign_behavior: UnassignBehavior::Persist,
+                    resource_id: "munio.res.linux.sysctl".to_owned(),
+                    compliance_mappings: vec![],
+                },
+            );
+        }
+        assert!(matches!(
+            r.validate(),
+            Err(PolicyError::BoundExceeded {
+                collection: "settings",
+                ..
+            })
+        ));
+
+        let mut r = sample_revision()?;
+        if let Some(s) = r.settings.get_mut("kernel.kptr_restrict") {
+            s.key = "wrong-key".to_owned();
+        }
+        assert!(matches!(
+            r.validate(),
+            Err(PolicyError::InvalidIdentifier {
+                field: "setting.key",
+                ..
+            })
+        ));
+
+        let mut r = sample_revision()?;
+        if let Some(s) = r.settings.get_mut("kernel.kptr_restrict") {
+            s.owner = "BAD OWNER".to_owned();
+        }
+        assert!(matches!(
+            r.validate(),
+            Err(PolicyError::InvalidIdentifier {
+                field: "setting.owner",
+                ..
+            })
+        ));
+
+        let mut r = sample_revision()?;
+        if let Some(s) = r.settings.get_mut("kernel.kptr_restrict") {
+            s.compliance_mappings = vec!["BAD MAP".to_owned()];
+        }
+        assert!(matches!(
+            r.validate(),
+            Err(PolicyError::InvalidIdentifier {
+                field: "compliance_mappings",
+                ..
+            })
+        ));
+
+        // validate_setting_value_and_operator edge branches
+        let mut r = sample_revision()?;
+        if let Some(s) = r.settings.get_mut("kernel.kptr_restrict") {
+            s.merge_operator = MergeOperator::Union;
+            s.value = PolicyValue::StringSet(BTreeSet::from(["$(bad)".to_owned()]));
+        }
+        assert!(matches!(
+            r.validate(),
+            Err(PolicyError::ForbiddenExecutableExpression(_))
+        ));
+
+        for bad_sr in [
+            PolicySecretRef {
+                ref_id: "BAD REF".to_owned(),
+                version: 1,
+                custody_domain: "dom".to_owned(),
+            },
+            PolicySecretRef {
+                ref_id: "r1".to_owned(),
+                version: 0,
+                custody_domain: "dom".to_owned(),
+            },
+            PolicySecretRef {
+                ref_id: "r1".to_owned(),
+                version: 1,
+                custody_domain: "BAD DOM".to_owned(),
+            },
+        ] {
+            let mut r = sample_revision()?;
+            if let Some(s) = r.settings.get_mut("kernel.kptr_restrict") {
+                s.value = PolicyValue::SecretRef(bad_sr);
+            }
+            assert!(r.validate().is_err());
+        }
+
+        let mut r = sample_revision()?;
+        if let Some(s) = r.settings.get_mut("kernel.kptr_restrict") {
+            s.merge_operator = MergeOperator::MostRestrictive;
+            s.value = PolicyValue::OrderedRank {
+                partial_order_id: "BAD PO".to_owned(),
+                rank: 0,
+            };
+        }
+        assert!(matches!(
+            r.validate(),
+            Err(PolicyError::InvalidIdentifier {
+                field: "partial_order_id",
+                ..
+            })
+        ));
+
+        // Incompatible merge_operator/value combinations
+        for (op, val) in [
+            (MergeOperator::DenyOverrides, PolicyValue::Bool(true)),
+            (MergeOperator::Intersection, PolicyValue::Int(1)),
+            (MergeOperator::MostRestrictive, PolicyValue::Null),
+            (
+                MergeOperator::OrderedLastWriter,
+                PolicyValue::Effect(EffectDecision::Allow),
+            ),
+            (
+                MergeOperator::FirstRootExclusive,
+                PolicyValue::OrderedRank {
+                    partial_order_id: "po.1".to_owned(),
+                    rank: 0,
+                },
+            ),
+        ] {
+            let mut r = sample_revision()?;
+            if let Some(s) = r.settings.get_mut("kernel.kptr_restrict") {
+                s.merge_operator = op;
+                s.value = val;
+            }
+            assert!(matches!(r.validate(), Err(PolicyError::InvalidDocument(_))));
+        }
+
+        // from_json malformed document variants (mutating parsed JSON cleanly)
+        assert!(matches!(
+            PolicyRevision::from_json("[]"),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+
+        let base_json = sample_revision()?.to_canonical_json()?;
+        let mutate_root = |mutator: &dyn Fn(&mut BTreeMap<String, JsonValue>)| -> Result<PolicyRevision, PolicyError> {
+            let parsed = mcj1::parse(&base_json).map_err(PolicyError::Mcj1)?;
+            let JsonValue::Object(mut map) = parsed else {
+                return Err(PolicyError::InvalidDocument("expected object".to_owned()));
+            };
+            mutator(&mut map);
+            let encoded = JsonValue::Object(map)
+                .to_canonical_string()
+                .map_err(PolicyError::Mcj1)?;
+            PolicyRevision::from_json(&encoded)
+        };
+
+        assert!(matches!(
+            mutate_root(&|m| {
+                m.insert(
+                    "contract_version".to_owned(),
+                    JsonValue::String("munio.policy/9.9".to_owned()),
+                );
+            }),
+            Err(PolicyError::UnsupportedContractVersion { .. })
+        ));
+        assert!(matches!(
+            mutate_root(&|m| {
+                m.insert(
+                    "tenant_id".to_owned(),
+                    JsonValue::String("not-a-uuid".to_owned()),
+                );
+            }),
+            Err(PolicyError::InvalidIdentifier {
+                field: "tenant_id",
+                ..
+            })
+        ));
+        assert!(matches!(
+            mutate_root(&|m| {
+                m.insert(
+                    "authority_principal".to_owned(),
+                    JsonValue::String("".to_owned()),
+                );
+            }),
+            Err(PolicyError::InvalidIdentifier {
+                field: "authority_principal",
+                ..
+            })
+        ));
+        assert!(matches!(
+            mutate_root(&|m| {
+                m.insert(
+                    "revision".to_owned(),
+                    JsonValue::String("not-u64".to_owned()),
+                );
+            }),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        assert!(matches!(
+            mutate_root(&|m| {
+                m.insert("layer".to_owned(), JsonValue::String("unknown".to_owned()));
+            }),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        assert!(matches!(
+            mutate_root(&|m| {
+                m.insert(
+                    "lifecycle_mode".to_owned(),
+                    JsonValue::String("unknown".to_owned()),
+                );
+            }),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        assert!(matches!(
+            mutate_root(&|m| {
+                m.insert("critical_extensions".to_owned(), JsonValue::Bool(false));
+            }),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        assert!(matches!(
+            mutate_root(&|m| {
+                let many: Vec<JsonValue> = (0..=MAX_CRITICAL_EXTENSIONS)
+                    .map(|i| JsonValue::String(format!("e-{i}")))
+                    .collect();
+                m.insert("critical_extensions".to_owned(), JsonValue::Array(many));
+            }),
+            Err(PolicyError::BoundExceeded {
+                collection: "critical_extensions",
+                ..
+            })
+        ));
+        assert!(matches!(
+            mutate_root(&|m| {
+                m.insert(
+                    "critical_extensions".to_owned(),
+                    JsonValue::Array(vec![JsonValue::Int(1)]),
+                );
+            }),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        assert!(matches!(
+            mutate_root(&|m| {
+                m.insert("resource_pins".to_owned(), JsonValue::Null);
+            }),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        assert!(matches!(
+            mutate_root(&|m| {
+                let mut many = BTreeMap::new();
+                for i in 0..=MAX_RESOURCE_PINS_PER_REVISION {
+                    many.insert(format!("r-{i}"), JsonValue::Null);
+                }
+                m.insert("resource_pins".to_owned(), JsonValue::Object(many));
+            }),
+            Err(PolicyError::BoundExceeded {
+                collection: "resource_pins",
+                ..
+            })
+        ));
+        assert!(matches!(
+            mutate_root(&|m| {
+                let mut bad = BTreeMap::new();
+                bad.insert("r1".to_owned(), JsonValue::Null);
+                m.insert("resource_pins".to_owned(), JsonValue::Object(bad));
+            }),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        assert!(matches!(
+            mutate_root(&|m| {
+                if let Some(JsonValue::Object(pins)) = m.get_mut("resource_pins")
+                    && let Some(JsonValue::Object(pin)) = pins.get_mut("munio.res.linux.sysctl")
+                {
+                    pin.insert(
+                        "schema_digest".to_owned(),
+                        JsonValue::String("zz".to_owned()),
+                    );
+                }
+            }),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        assert!(matches!(
+            mutate_root(&|m| {
+                if let Some(JsonValue::Object(pins)) = m.get_mut("resource_pins")
+                    && let Some(JsonValue::Object(pin)) = pins.get_mut("munio.res.linux.sysctl")
+                {
+                    pin.insert(
+                        "assertion_only".to_owned(),
+                        JsonValue::String("no".to_owned()),
+                    );
+                }
+            }),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        assert!(matches!(
+            mutate_root(&|m| {
+                if let Some(JsonValue::Object(pins)) = m.get_mut("resource_pins")
+                    && let Some(JsonValue::Object(pin)) = pins.get_mut("munio.res.linux.sysctl")
+                {
+                    pin.insert(
+                        "prediction_fidelity".to_owned(),
+                        JsonValue::String("guess".to_owned()),
+                    );
+                }
+            }),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        assert!(matches!(
+            mutate_root(&|m| {
+                m.insert("settings".to_owned(), JsonValue::Null);
+            }),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        assert!(matches!(
+            mutate_root(&|m| {
+                let mut many = BTreeMap::new();
+                for i in 0..=MAX_SETTINGS_PER_REVISION {
+                    many.insert(format!("s-{i}"), JsonValue::Null);
+                }
+                m.insert("settings".to_owned(), JsonValue::Object(many));
+            }),
+            Err(PolicyError::BoundExceeded {
+                collection: "settings",
+                ..
+            })
+        ));
+        assert!(matches!(
+            mutate_root(&|m| {
+                let mut bad = BTreeMap::new();
+                bad.insert("s1".to_owned(), JsonValue::Null);
+                m.insert("settings".to_owned(), JsonValue::Object(bad));
+            }),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        for (field, bad_val) in [
+            ("context", JsonValue::String("bad".to_owned())),
+            ("mechanism", JsonValue::String("bad".to_owned())),
+            ("merge_operator", JsonValue::String("bad".to_owned())),
+            ("unassign_behavior", JsonValue::String("bad".to_owned())),
+            ("compliance_mappings", JsonValue::Bool(true)),
+            (
+                "compliance_mappings",
+                JsonValue::Array(vec![JsonValue::Int(1)]),
+            ),
+        ] {
+            assert!(matches!(
+                mutate_root(&|m| {
+                    if let Some(JsonValue::Object(sets)) = m.get_mut("settings")
+                        && let Some(JsonValue::Object(s)) = sets.get_mut("kernel.kptr_restrict")
+                    {
+                        s.insert(field.to_owned(), bad_val.clone());
+                    }
+                }),
+                Err(PolicyError::InvalidDocument(_))
+            ));
+        }
+        assert!(matches!(
+            mutate_root(&|m| {
+                if let Some(JsonValue::Object(sets)) = m.get_mut("settings")
+                    && let Some(JsonValue::Object(s)) = sets.get_mut("kernel.kptr_restrict")
+                {
+                    s.remove("value");
+                }
+            }),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        assert!(matches!(
+            mutate_root(&|m| {
+                if let Some(JsonValue::Object(sets)) = m.get_mut("settings")
+                    && let Some(JsonValue::Object(s)) = sets.get_mut("kernel.kptr_restrict")
+                {
+                    let many: Vec<JsonValue> = (0..=MAX_COMPLIANCE_MAPPINGS_PER_SETTING)
+                        .map(|i| JsonValue::String(format!("c-{i}")))
+                        .collect();
+                    s.insert("compliance_mappings".to_owned(), JsonValue::Array(many));
+                }
+            }),
+            Err(PolicyError::BoundExceeded {
+                collection: "compliance_mappings",
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn target_predicate_covers_or_not_in_type_mismatch_and_node_bounds() {
+        // Full TriBool truth tables
+        assert_eq!(TriBool::True.not(), TriBool::False);
+        assert_eq!(TriBool::False.not(), TriBool::True);
+        assert_eq!(TriBool::False.or(TriBool::False), TriBool::False);
+
+        let schema = BTreeSet::from([
+            "os.family".to_owned(),
+            "os.major".to_owned(),
+            "fips.enabled".to_owned(),
+            "missing.attr".to_owned(),
+            "null.attr".to_owned(),
+        ]);
+        let mut facts = BTreeMap::new();
+        facts.insert(
+            "os.family".to_owned(),
+            AttributeValue::Text("linux".to_owned()),
+        );
+        facts.insert("os.major".to_owned(), AttributeValue::Int(24));
+        facts.insert("fips.enabled".to_owned(), AttributeValue::Bool(true));
+        facts.insert("null.attr".to_owned(), AttributeValue::Null);
+
+        // Node count > MAX_PREDICATE_NODES rejected
+        let too_many_children: Vec<TargetPredicate> = (0..MAX_PREDICATE_NODES)
+            .map(|_| TargetPredicate::Eq {
+                attribute: "os.family".to_owned(),
+                expected: AttributeValue::Text("linux".to_owned()),
+            })
+            .collect();
+        assert!(matches!(
+            TargetPredicate::And(too_many_children).validate(&schema),
+            Err(PolicyError::InvalidPredicate(_))
+        ));
+
+        // Empty In, oversized In, empty And, empty Or
+        assert!(matches!(
+            TargetPredicate::In {
+                attribute: "os.family".to_owned(),
+                candidates: Vec::new(),
+            }
+            .validate(&schema),
+            Err(PolicyError::InvalidPredicate(_))
+        ));
+        assert!(matches!(
+            TargetPredicate::In {
+                attribute: "os.family".to_owned(),
+                candidates: vec![AttributeValue::Int(1); MAX_PREDICATE_IN_LIST + 1],
+            }
+            .validate(&schema),
+            Err(PolicyError::InvalidPredicate(_))
+        ));
+        assert!(matches!(
+            TargetPredicate::And(Vec::new()).validate(&schema),
+            Err(PolicyError::InvalidPredicate(_))
+        ));
+        assert!(matches!(
+            TargetPredicate::Or(Vec::new()).validate(&schema),
+            Err(PolicyError::InvalidPredicate(_))
+        ));
+
+        // In with missing attr, null attr, null candidate (saw_unknown), definite false, type mismatch
+        assert_eq!(
+            TargetPredicate::In {
+                attribute: "missing.attr".to_owned(),
+                candidates: vec![AttributeValue::Int(1)],
+            }
+            .evaluate(&schema, &facts),
+            Ok(TriBool::Unknown)
+        );
+        assert_eq!(
+            TargetPredicate::In {
+                attribute: "null.attr".to_owned(),
+                candidates: vec![AttributeValue::Int(1)],
+            }
+            .evaluate(&schema, &facts),
+            Ok(TriBool::Unknown)
+        );
+        assert_eq!(
+            TargetPredicate::In {
+                attribute: "os.major".to_owned(),
+                candidates: vec![AttributeValue::Int(10), AttributeValue::Null],
+            }
+            .evaluate(&schema, &facts),
+            Ok(TriBool::Unknown)
+        );
+        assert_eq!(
+            TargetPredicate::In {
+                attribute: "os.major".to_owned(),
+                candidates: vec![AttributeValue::Int(10), AttributeValue::Int(12)],
+            }
+            .evaluate(&schema, &facts),
+            Ok(TriBool::False)
+        );
+        // Type mismatch (Int vs Text) yields Unknown
+        assert_eq!(
+            TargetPredicate::Eq {
+                attribute: "os.major".to_owned(),
+                expected: AttributeValue::Text("24".to_owned()),
+            }
+            .evaluate(&schema, &facts),
+            Ok(TriBool::Unknown)
+        );
+        // Bool equal true, Text not equal false, Or and Not evaluation
+        let or_and_not = TargetPredicate::Or(vec![
+            TargetPredicate::Not(Box::new(TargetPredicate::Eq {
+                attribute: "fips.enabled".to_owned(),
+                expected: AttributeValue::Bool(true),
+            })),
+            TargetPredicate::Eq {
+                attribute: "os.family".to_owned(),
+                expected: AttributeValue::Text("windows".to_owned()),
+            },
+        ]);
+        assert_eq!(or_and_not.evaluate(&schema, &facts), Ok(TriBool::False));
+    }
+
+    #[test]
+    fn document_and_predicate_exact_boundaries() -> Result<(), Box<dyn std::error::Error>> {
+        // Standalone `}}` must be rejected by executable-expression guard.
+        assert!(matches!(
+            reject_executable_expression("k", "plain-value}}"),
+            Err(PolicyError::ForbiddenExecutableExpression(_))
+        ));
+
+        // Exact MCJ-1 safe integer boundary (2^53 - 1) accepted; 2^53 rejected.
+        let mut int_rev = sample_revision()?;
+        let Some(s) = int_rev.settings.get_mut("kernel.kptr_restrict") else {
+            return Err("missing sample setting".into());
+        };
+        s.value = PolicyValue::Int(9_007_199_254_740_991);
+        int_rev.validate()?;
+        let Some(s) = int_rev.settings.get_mut("kernel.kptr_restrict") else {
+            return Err("missing sample setting".into());
+        };
+        s.value = PolicyValue::Int(9_007_199_254_740_992);
+        assert!(matches!(
+            int_rev.validate(),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+
+        // schema_version exact length 64 accepted; empty and 65/66 rejected.
+        let mut sv_rev = sample_revision()?;
+        if let Some(pin) = sv_rev.resource_pins.get_mut("munio.res.linux.sysctl") {
+            pin.schema_version = "v".repeat(64);
+        }
+        sv_rev.validate()?;
+        if let Some(pin) = sv_rev.resource_pins.get_mut("munio.res.linux.sysctl") {
+            pin.schema_version = String::new();
+        }
+        assert!(matches!(
+            sv_rev.validate(),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        if let Some(pin) = sv_rev.resource_pins.get_mut("munio.res.linux.sysctl") {
+            pin.schema_version = "v".repeat(65);
+        }
+        assert!(matches!(
+            sv_rev.validate(),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        if let Some(pin) = sv_rev.resource_pins.get_mut("munio.res.linux.sysctl") {
+            pin.schema_version = "v".repeat(66);
+        }
+        assert!(matches!(
+            sv_rev.validate(),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+
+        // Exact MAX_CRITICAL_EXTENSIONS (16) in validate() yields UnsupportedCriticalExtension
+        // (not BoundExceeded), and 16 supported entries in JSON pass while 17/18 hit BoundExceeded.
+        let mut ext_rev = sample_revision()?;
+        ext_rev.critical_extensions.clear();
+        for idx in 0..MAX_CRITICAL_EXTENSIONS {
+            ext_rev
+                .critical_extensions
+                .insert(format!("munio.policy.ext/custom-{idx:02}@1"));
+        }
+        assert!(matches!(
+            ext_rev.validate(),
+            Err(PolicyError::UnsupportedCriticalExtension(_))
+        ));
+        let base_json_str = sample_revision()?.to_canonical_json()?;
+        let base_json = mcj1::parse(&base_json_str)?;
+        let JsonValue::Object(mut obj_16) = base_json.clone() else {
+            return Err("expected object".into());
+        };
+        obj_16.insert(
+            "critical_extensions".to_owned(),
+            JsonValue::Array(vec![
+                JsonValue::String(
+                    SUPPORTED_CRITICAL_EXTENSIONS[0].to_owned()
+                );
+                MAX_CRITICAL_EXTENSIONS
+            ]),
+        );
+        let json_16 = JsonValue::Object(obj_16).to_canonical_string()?;
+        let parsed_16 = PolicyRevision::from_json(&json_16)?;
+        assert_eq!(parsed_16.critical_extensions.len(), 1);
+        for count in [MAX_CRITICAL_EXTENSIONS + 1, MAX_CRITICAL_EXTENSIONS + 2] {
+            let JsonValue::Object(mut obj_over) = base_json.clone() else {
+                return Err("expected object".into());
+            };
+            obj_over.insert(
+                "critical_extensions".to_owned(),
+                JsonValue::Array(vec![
+                    JsonValue::String(
+                        SUPPORTED_CRITICAL_EXTENSIONS[0].to_owned()
+                    );
+                    count
+                ]),
+            );
+            let raw_over = JsonValue::Object(obj_over).to_canonical_string()?;
+            assert!(matches!(
+                PolicyRevision::from_json(&raw_over),
+                Err(PolicyError::BoundExceeded {
+                    collection: "critical_extensions",
+                    ..
+                })
+            ));
+        }
+
+        // Exact MAX_RESOURCE_PINS_PER_REVISION (128), MAX_SETTINGS_PER_REVISION (256),
+        // MAX_COMPLIANCE_MAPPINGS_PER_SETTING (64), and MAX_SET_ELEMENTS (256) all round-trip.
+        let mut full_rev = sample_revision()?;
+        full_rev.resource_pins.clear();
+        for idx in 0..MAX_RESOURCE_PINS_PER_REVISION {
+            let rid = format!("munio.res.pin.{idx:03}");
+            full_rev.resource_pins.insert(
+                rid.clone(),
+                ResourceSchemaPin {
+                    resource_id: rid.clone(),
+                    schema_version: "1.0.0".to_owned(),
+                    schema_digest: sha256(rid.as_bytes()),
+                    assertion_only: false,
+                    supports_delete: true,
+                    prediction_fidelity: PredictionFidelity::Native,
+                },
+            );
+        }
+        let max_set: BTreeSet<String> = (0..MAX_SET_ELEMENTS)
+            .map(|i| format!("el-{i:03}"))
+            .collect();
+        let max_mappings: Vec<String> = (0..MAX_COMPLIANCE_MAPPINGS_PER_SETTING)
+            .map(|i| format!("ctrl.{i:02}"))
+            .collect();
+        full_rev.settings.clear();
+        for idx in 0..MAX_SETTINGS_PER_REVISION {
+            let skey = format!("setting.exact.{idx:03}");
+            let (value, op) = if idx == 0 {
+                (
+                    PolicyValue::StringSet(max_set.clone()),
+                    MergeOperator::Union,
+                )
+            } else {
+                (
+                    PolicyValue::Int(i64::try_from(idx).unwrap_or(0)),
+                    MergeOperator::OrderedLastWriter,
+                )
+            };
+            full_rev.settings.insert(
+                skey.clone(),
+                PolicySetting {
+                    key: skey,
+                    value,
+                    context: SettingContext::Device,
+                    mechanism: ResourceMechanism::LinuxDropIn,
+                    merge_operator: op,
+                    owner: "sec-root".to_owned(),
+                    unassign_behavior: UnassignBehavior::Persist,
+                    resource_id: "munio.res.pin.000".to_owned(),
+                    compliance_mappings: if idx == 0 {
+                        max_mappings.clone()
+                    } else {
+                        vec![]
+                    },
+                },
+            );
+        }
+        full_rev.validate()?;
+        let full_json_str = full_rev.to_canonical_json()?;
+        let roundtripped = PolicyRevision::from_json(&full_json_str)?;
+        assert_eq!(
+            roundtripped.resource_pins.len(),
+            MAX_RESOURCE_PINS_PER_REVISION
+        );
+        assert_eq!(roundtripped.settings.len(), MAX_SETTINGS_PER_REVISION);
+
+        // Compliance mappings > MAX_COMPLIANCE_MAPPINGS_PER_SETTING in JSON (both +1 and +2).
+        for count in [
+            MAX_COMPLIANCE_MAPPINGS_PER_SETTING + 1,
+            MAX_COMPLIANCE_MAPPINGS_PER_SETTING + 2,
+        ] {
+            let JsonValue::Object(mut obj_over) = base_json.clone() else {
+                return Err("expected object".into());
+            };
+            if let Some(JsonValue::Object(settings_map)) = obj_over.get_mut("settings")
+                && let Some(JsonValue::Object(sm)) = settings_map.get_mut("kernel.kptr_restrict")
+            {
+                sm.insert(
+                    "compliance_mappings".to_owned(),
+                    JsonValue::Array(
+                        (0..count)
+                            .map(|i| JsonValue::String(format!("ctrl.{i:02}")))
+                            .collect(),
+                    ),
+                );
+            }
+            let raw_over = JsonValue::Object(obj_over).to_canonical_string()?;
+            assert!(matches!(
+                PolicyRevision::from_json(&raw_over),
+                Err(PolicyError::BoundExceeded {
+                    collection: "compliance_mappings",
+                    ..
+                })
+            ));
+        }
+
+        // TargetPredicate exact depth (8 via And), depth 9 & 10 rejected, exact nodes (64)
+        // accepted, 65 & 66 rejected, exact In list (64) accepted.
+        let mut schema = BTreeSet::new();
+        schema.insert("os.family".to_owned());
+        let leaf = TargetPredicate::Eq {
+            attribute: "os.family".to_owned(),
+            expected: AttributeValue::Text("linux".to_owned()),
+        };
+        let mut depth8 = leaf.clone();
+        for _ in 1..MAX_PREDICATE_DEPTH {
+            depth8 = TargetPredicate::And(vec![depth8]);
+        }
+        depth8.validate(&schema)?;
+        let depth9 = TargetPredicate::And(vec![depth8]);
+        assert!(matches!(
+            depth9.validate(&schema),
+            Err(PolicyError::InvalidPredicate(_))
+        ));
+        let depth10 = TargetPredicate::And(vec![depth9]);
+        assert!(matches!(
+            depth10.validate(&schema),
+            Err(PolicyError::InvalidPredicate(_))
+        ));
+
+        let exact_nodes = TargetPredicate::And(vec![leaf.clone(); MAX_PREDICATE_NODES - 1]);
+        exact_nodes.validate(&schema)?;
+        let over_nodes_65 = TargetPredicate::And(vec![leaf.clone(); MAX_PREDICATE_NODES]);
+        assert!(matches!(
+            over_nodes_65.validate(&schema),
+            Err(PolicyError::InvalidPredicate(_))
+        ));
+        let over_nodes_66 = TargetPredicate::And(vec![leaf; MAX_PREDICATE_NODES + 1]);
+        assert!(matches!(
+            over_nodes_66.validate(&schema),
+            Err(PolicyError::InvalidPredicate(_))
+        ));
+
+        let exact_in = TargetPredicate::In {
+            attribute: "os.family".to_owned(),
+            candidates: (0..MAX_PREDICATE_IN_LIST)
+                .map(|i| AttributeValue::Int(i64::try_from(i).unwrap_or(0)))
+                .collect(),
+        };
+        exact_in.validate(&schema)?;
+        Ok(())
+    }
+}
