@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use super::{
     DEFAULT_GIT_COMMAND_TIMEOUT, DEFAULT_RULES_REL_PATH, GIT_POLL_INITIAL_INTERVAL,
-    GIT_POLL_MAX_INTERVAL, GitRunnerOps, MAX_CAT_FILE_BATCH_OIDS, TempDirGuard, TextHygienePolicy,
+    GIT_POLL_MAX_INTERVAL, GitRunnerOps, MAX_CAT_FILE_BATCH_OIDS, MAX_HYGIENE_AGGREGATE_BYTES,
+    MAX_HYGIENE_FILE_BYTES, MAX_HYGIENE_PATCH_ADDED_BYTES, TempDirGuard, TextHygienePolicy,
     classify_git_command_failure, collect_commit_range_identities, create_private_temp_dir,
     format_teardown_error, handle_commit_identity_log_output, handle_git_log_output,
     handle_git_name_only_output, handle_git_patch_output, handle_git_patch_output_with_limits,
@@ -21,7 +22,8 @@ use super::{
     scan_tree_for_internal_endpoints_with_git, sha256_hex, split_dco_trailer_lines,
     synthetic_policy, validate_git_commit_range_with_policy,
     validate_git_historical_blobs_with_budget_and_batch_size, validate_git_log_records,
-    validate_git_patch_added_content_with_limit, validate_git_range_syntax,
+    validate_git_patch_added_content_with_limit, validate_git_patch_added_content_with_limits,
+    validate_git_range_syntax, validate_no_git_conflict_markers,
     validate_public_neutrality_with_policy,
 };
 #[cfg(unix)]
@@ -1138,11 +1140,66 @@ fn git_patch_size_limits_and_commit_identity_collection_enforce_boundaries() {
         Err("oversized-hygiene-input".to_owned())
     );
     assert_eq!(
-        handle_git_patch_output_with_limits(true, b"@@ -0,0 +1 @@\n+ab\n", b"", &policy, 18, 8),
+        validate_git_patch_added_content_with_limits(
+            "diff --git a/a.txt b/a.txt\n@@ -0,0 +1 @@\n+abcd\n\
+             diff --git a/b.txt b/b.txt\n@@ -0,0 +1 @@\n+efgh\n",
+            &policy,
+            5,
+            10,
+        ),
         Ok(())
     );
     assert_eq!(
-        handle_git_patch_output_with_limits(true, b"@@ -0,0 +1 @@\n+abc\n", b"", &policy, 18, 8),
+        validate_git_patch_added_content_with_limits(
+            "diff --git a/a.txt b/a.txt\n@@ -0,0 +1 @@\n+abcde\n",
+            &policy,
+            5,
+            10,
+        ),
+        Err("oversized-hygiene-input".to_owned())
+    );
+    assert_eq!(
+        validate_git_patch_added_content_with_limits(
+            "diff --git a/a.txt b/a.txt\n@@ -0,0 +1,2 @@\n+ab\n+cd\n",
+            &policy,
+            5,
+            10,
+        ),
+        Err("oversized-hygiene-input".to_owned())
+    );
+    assert_eq!(
+        validate_git_patch_added_content_with_limits(
+            "diff --git a/a.txt b/a.txt\n@@ -0,0 +1 @@\n+abcd\n\
+             diff --git a/b.txt b/b.txt\n@@ -0,0 +1 @@\n+efgh\n\
+             diff --git a/c.txt b/c.txt\n@@ -0,0 +1 @@\n+i\n",
+            &policy,
+            5,
+            10,
+        ),
+        Err("oversized-hygiene-input".to_owned())
+    );
+    assert_eq!(
+        handle_git_patch_output_with_limits(true, b"@@ -0,0 +1 @@\n+ab\n", b"", &policy, 18, 3, 8),
+        Ok(())
+    );
+    assert_eq!(
+        handle_git_patch_output_with_limits(true, b"@@ -0,0 +1 @@\n+abc\n", b"", &policy, 18, 8, 8),
+        Err("oversized-hygiene-input".to_owned())
+    );
+    assert_eq!(
+        handle_git_patch_output_with_limits(true, b"@@ -0,0 +1 @@\n+ab\n", b"", &policy, 32, 2, 8),
+        Err("oversized-hygiene-input".to_owned())
+    );
+    assert_eq!(
+        handle_git_patch_output_with_limits(
+            true,
+            b"diff --git a/a.txt b/a.txt\n@@ -0,0 +1 @@\n+ab\ndiff --git a/b.txt b/b.txt\n@@ -0,0 +1 @@\n+cd\n",
+            b"",
+            &policy,
+            128,
+            3,
+            5
+        ),
         Err("oversized-hygiene-input".to_owned())
     );
 
@@ -2803,6 +2860,7 @@ fn git_cat_file_batch_parser_and_multi_chunk_historical_blob_scan() -> Result<()
     let b3 = write_blob(b"clean gamma\n")?;
     let b4 = write_blob(b"clean delta\n")?;
     let b5 = write_blob(b"clean epsilon\n")?;
+    let b_hist_conflict = write_blob(concat!("ok\n", ">>>", ">>>> origin/main\n").as_bytes())?;
     let b_link_ok = write_blob(b"docs/target.md")?;
     let b_link_bad = write_blob(b"docs/bramble.md")?;
     let b_link_non_utf8 = write_blob(&[0xFF, 0xFE])?;
@@ -2900,6 +2958,24 @@ fn git_cat_file_batch_parser_and_multi_chunk_historical_blob_scan() -> Result<()
         Err("oversized-hygiene-input".to_owned())
     );
 
+    // Historical blobs with a conflict marker fixed in a later commit do not retroactively
+    // block fix-forward commit-range checks (tracked tree scans enforce conflict markers).
+    assert_eq!(
+        validate_git_historical_blobs_with_budget_and_batch_size(
+            repo,
+            &[(
+                "100644".to_owned(),
+                b_hist_conflict,
+                "CHANGELOG.md".to_owned()
+            )],
+            &policy,
+            64,
+            256,
+            2,
+        ),
+        Ok(())
+    );
+
     // Symlink neutrality violation, non-UTF8 symlink target, missing object, gitlink, and
     // invalid OID all fail closed.
     assert_eq!(
@@ -2968,6 +3044,284 @@ fn git_cat_file_batch_parser_and_multi_chunk_historical_blob_scan() -> Result<()
             2,
         ),
         Err("git-log-failed".to_owned())
+    );
+    Ok(())
+}
+
+#[test]
+fn git_conflict_markers_rejected_in_tracked_files_with_fixture_optout() -> Result<(), String> {
+    let normal_path = std::path::Path::new("crates/munio-policy/src/lib.rs");
+    let fixture_path = std::path::Path::new("xtask/tests/fixtures/conflict-sample.txt");
+    let traversal_path = std::path::Path::new("xtask/tests/fixtures/../src/lib.rs");
+
+    // Empty and ordinary text files (including 6-char, 8-char, indented, non-space-delimited
+    // decorative lines, and valid Markdown setext H1 / RST section underlines of seven `=`)
+    // pass cleanly.
+    for clean in [
+        "",
+        "plain line\n",
+        concat!("Probe Title\n", "===", "====\n"),
+        concat!("Probe Title\r\n", "===", "====\r\n"),
+        concat!("===", "====\n"),
+        concat!("===", "====\r"),
+        concat!("<<<", "<<< HEAD\n"),
+        concat!("<<<", "<<<<< HEAD\n"),
+        concat!("<<<", "<<<<HEAD\n"),
+        concat!(" ", "<<<", "<<<< HEAD\n"),
+        concat!("|||", "||| base\n"),
+        concat!("|||", "||||| base\n"),
+        concat!("|||", "||||base\n"),
+        concat!("===", "===\n"),
+        concat!("===", "=====\n"),
+        concat!("===", "==== extra\n"),
+        concat!(">>>", ">>> origin/main\n"),
+        concat!(">>>", ">>>>> origin/main\n"),
+        concat!(">>>", ">>>>origin/main\n"),
+    ] {
+        assert_eq!(
+            validate_no_git_conflict_markers(normal_path, clean),
+            Ok(()),
+            "expected clean text to pass: `{clean:?}`"
+        );
+    }
+
+    // Complete conflict triples and standalone opening, diff3 base, and closing markers (bare,
+    // labeled, line 1, later lines, BOM, LF, CRLF counted as one line break, and lone-CR line
+    // endings) must fail closed with `git-conflict-marker: <path>:<1-based line>`.
+    for (polluted, expected_line) in [
+        (concat!("<<<", "<<<<\n"), 1),
+        (concat!("<<<", "<<<< HEAD\n"), 1),
+        (concat!("\u{feff}", "<<<", "<<<< HEAD\n"), 1),
+        (concat!("ok\r\n", "<<<", "<<<< HEAD\r\n"), 2),
+        (concat!("ok\r", "<<<", "<<<< HEAD\r"), 2),
+        (concat!("a\r\nb\r\n", "<<<", "<<<< HEAD\r\n"), 3),
+        (
+            concat!(
+                "intro\n",
+                "<<<",
+                "<<<< HEAD\n",
+                "ours\n",
+                "===",
+                "====\n",
+                "theirs\n",
+                ">>>",
+                ">>>> origin/main\n"
+            ),
+            2,
+        ),
+        (
+            concat!("===", "====\r\ntheirs\r\n", ">>>", ">>>> origin/main\r\n"),
+            3,
+        ),
+        (concat!("|||", "||||\n"), 1),
+        (concat!("|||", "|||| merged common ancestors\n"), 1),
+        (concat!("ok\n", "|||", "|||| base\n"), 2),
+        (concat!(">>>", ">>>>\n"), 1),
+        (concat!(">>>", ">>>> origin/main\n"), 1),
+        (concat!("ok\n", ">>>", ">>>> origin/main\n"), 2),
+        (concat!("ok\r", ">>>", ">>>> origin/main\r"), 2),
+    ] {
+        assert_eq!(
+            validate_no_git_conflict_markers(normal_path, polluted),
+            Err(format!(
+                "git-conflict-marker: crates/munio-policy/src/lib.rs:{expected_line}"
+            )),
+            "expected git-conflict-marker rejection at line {expected_line} for `{polluted:?}`"
+        );
+    }
+
+    // Explicit line-1 fixture opt-out comments (`#` or `//`, with optional BOM/whitespace) allow
+    // intentional conflict-marker test fixtures ONLY under `xtask/tests/fixtures/**` (never in
+    // ordinary tracked files, path traversals, or on line 2).
+    for opted_out in [
+        concat!(
+            "# munio-hygiene: allow-conflict-markers-fixture\n",
+            "<<<",
+            "<<<< HEAD\n",
+            "===",
+            "====\n",
+            ">>>",
+            ">>>> origin/main\n"
+        ),
+        concat!(
+            "\u{feff}  // munio-hygiene: allow-conflict-markers-fixture  \r\n",
+            ">>>",
+            ">>>> origin/main\r\n"
+        ),
+    ] {
+        assert_eq!(
+            validate_no_git_conflict_markers(fixture_path, opted_out),
+            Ok(()),
+            "expected explicit line-1 fixture opt-out to pass under xtask/tests/fixtures/"
+        );
+        assert_eq!(
+            validate_no_git_conflict_markers(normal_path, opted_out),
+            Err("git-conflict-marker: crates/munio-policy/src/lib.rs:2".to_owned()),
+            "non-fixture tracked files must reject conflict-marker opt-out"
+        );
+        assert_eq!(
+            validate_no_git_conflict_markers(traversal_path, opted_out),
+            Err("git-conflict-marker: xtask/tests/fixtures/../src/lib.rs:2".to_owned()),
+            "parent-dir traversal must not qualify as fixture path"
+        );
+        assert_eq!(
+            validate_no_git_conflict_markers(
+                std::path::Path::new("xtask/tests/fixtures/nested/sample.txt"),
+                opted_out,
+            ),
+            Ok(()),
+            "nested files beneath repository-root xtask/tests/fixtures/ must allow fixture opt-out"
+        );
+        for non_fixture in [
+            std::path::Path::new("xtask/tests/fixtures"),
+            std::path::Path::new("other/tests/fixtures/sample.txt"),
+            std::path::Path::new("xtask/other/fixtures/sample.txt"),
+            std::path::Path::new("xtask/tests/other/sample.txt"),
+            std::path::Path::new("repo/sub/xtask/tests/fixtures/nested/sample.txt"),
+            std::path::Path::new("crates/foo/xtask/tests/fixtures/sample.txt"),
+            std::path::Path::new("/xtask/tests/fixtures/sample.txt"),
+        ] {
+            let expected = format!(
+                "git-conflict-marker: {}:2",
+                non_fixture.to_string_lossy().replace('\\', "/")
+            );
+            assert_eq!(
+                validate_no_git_conflict_markers(non_fixture, opted_out),
+                Err(expected),
+                "non-fixture path `{}` must reject conflict-marker opt-out",
+                non_fixture.display()
+            );
+        }
+    }
+    const {
+        assert!(MAX_HYGIENE_FILE_BYTES <= MAX_HYGIENE_PATCH_ADDED_BYTES);
+        assert!(MAX_HYGIENE_PATCH_ADDED_BYTES < MAX_HYGIENE_AGGREGATE_BYTES);
+        assert!(MAX_HYGIENE_PATCH_ADDED_BYTES == 32 * 1024 * 1024);
+    }
+    let line2_optout = concat!(
+        "heading\n",
+        "# munio-hygiene: allow-conflict-markers-fixture\n",
+        ">>>",
+        ">>>> origin/main\n"
+    );
+    assert_eq!(
+        validate_no_git_conflict_markers(fixture_path, line2_optout),
+        Err("git-conflict-marker: xtask/tests/fixtures/conflict-sample.txt:3".to_owned())
+    );
+
+    // End-to-end tracked-file and directory scans enforce conflict-marker rejection and
+    // root-anchored fixture containment.
+    let scratch = create_private_temp_dir("munio-conflict-marker-scan")?;
+    let policy = TextHygienePolicy::default();
+    let opted_out_fixture = concat!(
+        "# munio-hygiene: allow-conflict-markers-fixture\n",
+        "<<<",
+        "<<<< HEAD\n",
+        "===",
+        "====\n",
+        ">>>",
+        ">>>> origin/main\n"
+    );
+    let changelog = scratch.0.join("CHANGELOG.md");
+    fs::write(
+        &changelog,
+        concat!("# Changelog\n\n", ">>>", ">>>> origin/main\n"),
+    )
+    .map_err(|e| e.to_string())?;
+    let scan_file_err = scan_file_bytes(&changelog, &policy);
+    assert_eq!(
+        scan_file_err,
+        Err(format!(
+            "git-conflict-marker: {}:3",
+            changelog.to_string_lossy().replace('\\', "/")
+        ))
+    );
+    assert_eq!(
+        scan_dir_no_symlinks(&scratch.0, &policy, true),
+        Err("git-conflict-marker: CHANGELOG.md:3".to_owned())
+    );
+    assert_eq!(
+        scan_git_ls_files_output(&scratch.0, b"CHANGELOG.md\0", &policy),
+        Err("git-conflict-marker: CHANGELOG.md:3".to_owned())
+    );
+    // Valid Markdown setext H1 heading passes end-to-end tree and Git scans.
+    fs::write(
+        &changelog,
+        concat!("Heading\n", "===", "====\n\nClean entry.\n"),
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(scan_dir_no_symlinks(&scratch.0, &policy, true), Ok(()));
+    assert_eq!(
+        scan_git_ls_files_output(&scratch.0, b"CHANGELOG.md\0", &policy),
+        Ok(())
+    );
+
+    // Legitimate fixture under `<root>/xtask/tests/fixtures/` passes both tree and Git scans.
+    let real_fixture_dir = scratch.0.join("xtask").join("tests").join("fixtures");
+    fs::create_dir_all(&real_fixture_dir).map_err(|e| e.to_string())?;
+    fs::write(real_fixture_dir.join("sample.txt"), opted_out_fixture).map_err(|e| e.to_string())?;
+    assert_eq!(scan_dir_no_symlinks(&scratch.0, &policy, true), Ok(()));
+    assert_eq!(
+        scan_git_ls_files_output(
+            &scratch.0,
+            b"CHANGELOG.md\0xtask/tests/fixtures/sample.txt\0",
+            &policy
+        ),
+        Ok(())
+    );
+
+    // Nested lookalike directory `<root>/crates/foo/xtask/tests/fixtures/` must NOT be exempted.
+    let nested_lookalike_dir = scratch
+        .0
+        .join("crates")
+        .join("foo")
+        .join("xtask")
+        .join("tests")
+        .join("fixtures");
+    fs::create_dir_all(&nested_lookalike_dir).map_err(|e| e.to_string())?;
+    let nested_lookalike = nested_lookalike_dir.join("sample.txt");
+    fs::write(&nested_lookalike, opted_out_fixture).map_err(|e| e.to_string())?;
+    assert_eq!(
+        scan_dir_no_symlinks(&scratch.0, &policy, true),
+        Err("git-conflict-marker: crates/foo/xtask/tests/fixtures/sample.txt:2".to_owned())
+    );
+    assert_eq!(
+        scan_git_ls_files_output(
+            &scratch.0,
+            b"crates/foo/xtask/tests/fixtures/sample.txt\0",
+            &policy
+        ),
+        Err("git-conflict-marker: crates/foo/xtask/tests/fixtures/sample.txt:2".to_owned())
+    );
+    fs::remove_file(&nested_lookalike).map_err(|e| e.to_string())?;
+
+    // Checkout parent containing `xtask/tests/fixtures` must NOT exempt non-fixture repo files.
+    let parent_lookalike_repo = scratch
+        .0
+        .join("xtask")
+        .join("tests")
+        .join("fixtures")
+        .join("nested-checkout");
+    let parent_lookalike_src = parent_lookalike_repo.join("src");
+    fs::create_dir_all(&parent_lookalike_src).map_err(|e| e.to_string())?;
+    fs::write(parent_lookalike_src.join("lib.rs"), opted_out_fixture).map_err(|e| e.to_string())?;
+    assert_eq!(
+        scan_dir_no_symlinks(&parent_lookalike_repo, &policy, true),
+        Err("git-conflict-marker: src/lib.rs:2".to_owned())
+    );
+    assert_eq!(
+        scan_git_ls_files_output(&parent_lookalike_repo, b"src/lib.rs\0", &policy),
+        Err("git-conflict-marker: src/lib.rs:2".to_owned())
+    );
+
+    // Tracked paths attempting traversal or root escape fail closed before reading.
+    assert_eq!(
+        scan_git_ls_files_output(&scratch.0, b"../escape.txt\0", &policy),
+        Err("path-outside-repository-root".to_owned())
+    );
+    assert_eq!(
+        scan_git_ls_files_output(&scratch.0, b"/etc/hosts\0", &policy),
+        Err("path-outside-repository-root".to_owned())
     );
     Ok(())
 }
