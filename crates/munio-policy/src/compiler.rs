@@ -823,6 +823,7 @@ pub struct CompiledPolicyBundle {
     lifecycle_mode: PolicyLifecycleMode,
     drift_schedule: DriftSchedule,
     scope_resolution: ScopeResolution,
+    unknown_predicate_bindings: BTreeMap<String, (String, u64, Sha256Digest)>,
     effective_settings: BTreeMap<String, CompiledSetting>,
     eliminated_settings: BTreeMap<String, EliminatedSetting>,
     unassign_diagnostics: Vec<UnassignDiagnostic>,
@@ -942,6 +943,15 @@ pub fn verify_no_unknown_restrictive_assignments(
 ) -> Result<(), PolicyError> {
     let mut validated_revisions = BTreeMap::new();
     for skipped in bundle.scope_resolution.unknown_predicate_assignments() {
+        let Some((bound_policy_id, bound_policy_revision, bound_digest)) = bundle
+            .unknown_predicate_bindings
+            .get(&skipped.assignment_id)
+        else {
+            return Err(PolicyError::InvalidPredicate(format!(
+                "unknown-predicate assignment `{}` is missing compiled revision binding",
+                skipped.assignment_id
+            )));
+        };
         let Some(assignment) = assignments
             .iter()
             .find(|a| a.assignment_id == skipped.assignment_id)
@@ -954,7 +964,15 @@ pub fn verify_no_unknown_restrictive_assignments(
         if assignment.tenant_id != bundle.tenant_id {
             return Err(PolicyError::CrossTenantViolation);
         }
-        let (rev, _digest) = load_validated_revision(
+        if assignment.policy_id != *bound_policy_id
+            || assignment.policy_revision != *bound_policy_revision
+        {
+            return Err(PolicyError::InvalidPredicate(format!(
+                "unknown-predicate assignment `{}` policy binding `{}@{}` does not match compiled binding `{bound_policy_id}@{bound_policy_revision}`",
+                skipped.assignment_id, assignment.policy_id, assignment.policy_revision
+            )));
+        }
+        let (rev, digest) = load_validated_revision(
             revisions,
             &bundle.tenant_id,
             &assignment.policy_id,
@@ -967,6 +985,12 @@ pub fn verify_no_unknown_restrictive_assignments(
             },
             &mut validated_revisions,
         )?;
+        if digest != *bound_digest {
+            return Err(PolicyError::InvalidPredicate(format!(
+                "unknown-predicate assignment `{}` revision `{}@{}` digest does not match compiled binding",
+                skipped.assignment_id, assignment.policy_id, assignment.policy_revision
+            )));
+        }
         let has_restrictive = rev.settings.values().any(|s| {
             matches!(
                 s.merge_operator,
@@ -1149,8 +1173,12 @@ pub fn compile_policy_plan(
         BTreeMap::new();
 
     // Inspect all unknown-predicate assignments before compilation so uncertain targeting never
-    // silently bypasses restrictive constraints or triggers destructive unassignment reverts.
+    // silently bypasses restrictive constraints or triggers destructive unassignment reverts, and
+    // record each assignment's authenticated `(policy_id, revision, content_digest)` binding in
+    // the compiled bundle so post-compile gates cannot be fooled by substituted inputs.
     let mut uncertain_setting_keys: BTreeSet<String> = BTreeSet::new();
+    let mut unknown_predicate_bindings: BTreeMap<String, (String, u64, Sha256Digest)> =
+        BTreeMap::new();
     for skipped in scope_resolution.unknown_predicate_assignments() {
         let Some(assignment) = req
             .assignments
@@ -1162,7 +1190,7 @@ pub fn compile_policy_plan(
                 skipped.assignment_id
             )));
         };
-        let (revision, _revision_digest) = load_validated_revision(
+        let (revision, revision_digest) = load_validated_revision(
             req.revisions,
             &req.tenant_id,
             &assignment.policy_id,
@@ -1175,6 +1203,14 @@ pub fn compile_policy_plan(
             },
             &mut validated_revisions,
         )?;
+        unknown_predicate_bindings.insert(
+            skipped.assignment_id.clone(),
+            (
+                assignment.policy_id.clone(),
+                assignment.policy_revision,
+                revision_digest,
+            ),
+        );
         for (setting_key, setting) in &revision.settings {
             uncertain_setting_keys.insert(setting_key.clone());
             if req.unknown_predicate_policy == UnknownPredicatePolicy::FailClosedRestrictive
@@ -1385,36 +1421,21 @@ pub fn compile_policy_plan(
             )));
         }
 
-        let active_owned = req.verified_ownership_ledger.and_then(|ledger| {
+        let active_record = req.verified_ownership_ledger.and_then(|ledger| {
             ledger
                 .active_record(&prior.setting_key)
-                .filter(|rec| rec.owner() == prior.owner)
                 .map(|rec| (ledger, rec))
         });
 
-        if let Some(current) = effective_settings.get(&prior.setting_key) {
-            if let Some((_ledger, rec)) = active_owned {
-                let (prior_rev, _prior_digest, prior_setting, prior_pin) =
-                    authenticate_prior_ledger_record(
-                        req,
-                        &prior.setting_key,
-                        rec,
-                        &mut validated_revisions,
-                    )?;
-                verify_prior_matches_authenticated(prior, prior_rev, prior_setting, prior_pin)?;
-            } else {
-                check_cross_compilation_transition(
-                    &prior.setting_key,
-                    current,
-                    prior.schema_pin.mechanism,
-                    &prior.schema_pin.resource_id,
-                    &prior.owner,
-                )?;
+        if let Some((ledger, rec)) = active_record {
+            if rec.owner() != prior.owner {
+                return Err(PolicyError::PrunePreconditionUncertain(format!(
+                    "caller prior owner `{}` for `{}` does not match authenticated ownership ledger owner `{}`",
+                    prior.owner,
+                    prior.setting_key,
+                    rec.owner()
+                )));
             }
-            continue;
-        }
-
-        if let Some((ledger, rec)) = active_owned {
             let (prior_rev, prior_rev_digest, prior_setting, prior_pin) =
                 authenticate_prior_ledger_record(
                     req,
@@ -1423,6 +1444,18 @@ pub fn compile_policy_plan(
                     &mut validated_revisions,
                 )?;
             verify_prior_matches_authenticated(prior, prior_rev, prior_setting, prior_pin)?;
+
+            if let Some(current) = effective_settings.get(&prior.setting_key) {
+                check_cross_compilation_transition(
+                    &prior.setting_key,
+                    current,
+                    prior_setting.mechanism,
+                    &prior_pin.resource_id,
+                    prior_setting.owner.as_str(),
+                )?;
+                continue;
+            }
+
             match prior_setting.unassign_behavior {
                 UnassignBehavior::Persist => {
                     unassign_diagnostics.push(UnassignDiagnostic::RetainedResidue {
@@ -1554,6 +1587,17 @@ pub fn compile_policy_plan(
                     });
                 }
             }
+            continue;
+        }
+
+        if let Some(current) = effective_settings.get(&prior.setting_key) {
+            check_cross_compilation_transition(
+                &prior.setting_key,
+                current,
+                prior.schema_pin.mechanism,
+                &prior.schema_pin.resource_id,
+                &prior.owner,
+            )?;
             continue;
         }
 
@@ -1771,6 +1815,7 @@ pub fn compile_policy_plan(
         lifecycle_mode: req.requested_mode,
         drift_schedule: req.drift_schedule,
         scope_resolution,
+        unknown_predicate_bindings,
         effective_settings,
         eliminated_settings,
         unassign_diagnostics,
@@ -2786,6 +2831,7 @@ mod tests {
                     policy_content_digest,
                     expected_digest: sha256(obj_id.as_bytes()),
                     recorded_epoch: 1,
+                    recorded_host_revision: 1,
                     deleted_tombstone: false,
                 },
             );
@@ -6507,6 +6553,7 @@ mod tests {
                 policy_content_digest: prior_policy_digest,
                 expected_digest: sha256(b"owned"),
                 recorded_epoch: 1,
+                recorded_host_revision: 1,
                 deleted_tombstone: false,
             },
         );
@@ -6521,6 +6568,7 @@ mod tests {
                 policy_content_digest: other_policy_digest,
                 expected_digest: sha256(b"wrong-owner"),
                 recorded_epoch: 1,
+                recorded_host_revision: 1,
                 deleted_tombstone: false,
             },
         );
@@ -6535,6 +6583,7 @@ mod tests {
                 policy_content_digest: prior_policy_digest,
                 expected_digest: sha256(b"tombstoned"),
                 recorded_epoch: 1,
+                recorded_host_revision: 1,
                 deleted_tombstone: true,
             },
         );
@@ -6731,8 +6780,42 @@ mod tests {
                 .all(|d| matches!(d, UnassignDiagnostic::SkippedNotOwnedInLedger { .. }))
         );
 
-        // Verified ledger admits ONLY `prior.owned` and binds full ResourceSchemaPin +
-        //    ledger_epoch + ledger_digest into the revert action.
+        // Spoofed/mismatched caller prior owner against an active ledger record MUST fail closed
+        // with PrunePreconditionUncertain (never fall through to unauthenticated handling or skip
+        // ledger reconciliation).
+        assert!(matches!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid.clone(),
+                plan_id: "plan.spoofowner".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: Some("policy-settings"),
+                verified_ownership_ledger: Some(&verified_ledger),
+                scope_tree: &tree,
+                assignments: &assignments,
+                revisions: &revisions,
+                pinned_schema_attributes: &BTreeSet::new(),
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: &priors,
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::PrunePreconditionUncertain(msg))
+                if msg.contains("prior.wrong_owner") && msg.contains("other-team")
+        ));
+
+        // When prior_managed_settings reports the honest authenticated owner for every active
+        // ledger entry, verified ledger admits active entries and skips tombstoned/absent entries.
+        let mut honest_priors = priors;
+        if let Some(wrong_prior) = honest_priors
+            .iter_mut()
+            .find(|p| p.setting_key == "prior.wrong_owner")
+        {
+            wrong_prior.owner = "other-team".to_owned();
+        }
         let bundle = compile_policy_plan(&PolicyCompileRequest {
             tenant_id: tid.clone(),
             plan_id: "plan.revertpin".to_owned(),
@@ -6749,14 +6832,14 @@ mod tests {
             pinned_schema_attributes: &BTreeSet::new(),
             target_facts: &BTreeMap::new(),
             partial_orders: &BTreeMap::new(),
-            prior_managed_settings: &priors,
+            prior_managed_settings: &honest_priors,
             drift_schedule: schedule,
         })?;
         assert!(bundle.unassign_diagnostics.iter().any(|d| matches!(
             d,
             UnassignDiagnostic::RevertPlanned { setting_key, .. } if setting_key == "prior.owned"
         )));
-        for skipped in ["prior.wrong_owner", "prior.tombstoned", "prior.absent"] {
+        for skipped in ["prior.tombstoned", "prior.absent"] {
             assert!(bundle.unassign_diagnostics.iter().any(|d| matches!(
                 d,
                 UnassignDiagnostic::SkippedNotOwnedInLedger { setting_key, .. }
@@ -8753,6 +8836,35 @@ mod tests {
             Err(PolicyError::InvalidDocument(_))
         ));
 
+        // Substituted assignment pointing at a different policy_id OR a different policy_revision
+        // fails closed on the policy-binding guard even if the substituted revision is
+        // non-restrictive.
+        let mut sub_asg = assignments.clone();
+        sub_asg[1].policy_id = "pol.active".to_owned();
+        assert!(matches!(
+            verify_no_unknown_restrictive_assignments(&bundle, &sub_asg, &revisions),
+            Err(PolicyError::InvalidPredicate(msg)) if msg.contains("policy binding")
+        ));
+        let mut sub_rev_asg = assignments.clone();
+        sub_rev_asg[1].policy_revision = 2;
+        assert!(matches!(
+            verify_no_unknown_restrictive_assignments(&bundle, &sub_rev_asg, &revisions),
+            Err(PolicyError::InvalidPredicate(msg)) if msg.contains("policy binding")
+        ));
+
+        // Substituted revision body with the same `(policy_id, revision)` key but different digest
+        // fails closed.
+        let mut sub_body_revs = revisions.clone();
+        let mut altered_rev = rev_unk.clone();
+        if let Some(setting) = altered_rev.settings.get_mut("k.unk") {
+            setting.value = PolicyValue::Bool(true);
+        }
+        sub_body_revs.insert(("pol.unk".to_owned(), 1), altered_rev);
+        assert!(matches!(
+            verify_no_unknown_restrictive_assignments(&bundle, &assignments, &sub_body_revs),
+            Err(PolicyError::InvalidPredicate(msg)) if msg.contains("digest does not match")
+        ));
+
         // Invalid revision (missing resource pin) fails closed via rev.validate().
         let mut invalid_revs = revisions;
         let mut unpinned_rev = rev_unk;
@@ -9774,5 +9886,162 @@ mod tests {
             Some(("k4", "o3")),
             "grouping repeated owner entries into one slot must preserve room for a third owner"
         );
+    }
+
+    #[test]
+    fn spoofed_prior_owner_fails_closed_for_unassigned_and_still_assigned_settings()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let tree = sample_tree()?;
+        let schedule = DriftSchedule {
+            interval_seconds: 600,
+            jitter_bps: 500,
+        };
+        let rev_active = single_setting_rev(
+            "pol.active",
+            1,
+            "k.active",
+            PolicyValue::Bool(true),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "res.active",
+        )?;
+        let mut rev_prior = single_setting_rev(
+            "pol.prior",
+            1,
+            "k.prior",
+            PolicyValue::Bool(true),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "res.prior",
+        )?;
+        if let Some(s) = rev_prior.settings.get_mut("k.prior") {
+            s.unassign_behavior = UnassignBehavior::RemoveOnUnassign;
+        }
+        if let Some(p) = rev_prior.resource_pins.get_mut("res.prior") {
+            p.supports_delete = true;
+        }
+        let prior_pin = rev_prior
+            .resource_pins
+            .get("res.prior")
+            .cloned()
+            .ok_or("missing res.prior pin")?;
+        let active_pin = rev_active
+            .resource_pins
+            .get("res.active")
+            .cloned()
+            .ok_or("missing res.active pin")?;
+
+        let mut revisions = BTreeMap::new();
+        revisions.insert(("pol.active".to_owned(), 1), rev_active);
+        revisions.insert(("pol.prior".to_owned(), 1), rev_prior);
+
+        let assignments = vec![PolicyAssignment {
+            assignment_id: "asg.active".to_owned(),
+            tenant_id: tid.clone(),
+            scope_id: "site-hospital".to_owned(),
+            link_order: 1,
+            enforced: false,
+            policy_id: "pol.active".to_owned(),
+            policy_revision: 1,
+            target_predicate: None,
+        }];
+
+        let ledger = make_verified_ledger_with_policies(
+            tid.clone(),
+            "dev-01",
+            "policy-settings",
+            &revisions,
+            &[
+                ("k.prior", "sec-root", "pol.prior", 1),
+                ("k.active", "sec-root", "pol.active", 1),
+            ],
+        )?;
+
+        // Case 1: Unassigned ledger-active `RemoveOnUnassign` setting with spoofed caller owner
+        // and forged `Persist` behavior MUST fail closed instead of returning `RetainedResidue`.
+        let spoofed_unassigned = vec![
+            PriorManagedSetting {
+                setting_key: "k.prior".to_owned(),
+                owner: "sec-spoof".to_owned(),
+                schema_pin: prior_pin.clone(),
+                unassign_behavior: UnassignBehavior::Persist,
+                prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
+            },
+            PriorManagedSetting {
+                setting_key: "k.active".to_owned(),
+                owner: "sec-root".to_owned(),
+                schema_pin: active_pin.clone(),
+                unassign_behavior: UnassignBehavior::Persist,
+                prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
+            },
+        ];
+        assert!(matches!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid.clone(),
+                plan_id: "plan.spoof.unassigned".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: Some("policy-settings"),
+                verified_ownership_ledger: Some(&ledger),
+                scope_tree: &tree,
+                assignments: &assignments,
+                revisions: &revisions,
+                pinned_schema_attributes: &BTreeSet::new(),
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: &spoofed_unassigned,
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::PrunePreconditionUncertain(msg))
+                if msg.contains("sec-spoof") && msg.contains("sec-root")
+        ));
+
+        // Case 2: Still-assigned setting with spoofed caller owner MUST also fail closed.
+        let spoofed_still_assigned = vec![
+            PriorManagedSetting {
+                setting_key: "k.prior".to_owned(),
+                owner: "sec-root".to_owned(),
+                schema_pin: prior_pin,
+                unassign_behavior: UnassignBehavior::RemoveOnUnassign,
+                prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
+            },
+            PriorManagedSetting {
+                setting_key: "k.active".to_owned(),
+                owner: "sec-spoof".to_owned(),
+                schema_pin: active_pin,
+                unassign_behavior: UnassignBehavior::Persist,
+                prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
+            },
+        ];
+        assert!(matches!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid,
+                plan_id: "plan.spoof.active".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: Some("policy-settings"),
+                verified_ownership_ledger: Some(&ledger),
+                scope_tree: &tree,
+                assignments: &assignments,
+                revisions: &revisions,
+                pinned_schema_attributes: &BTreeSet::new(),
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: &spoofed_still_assigned,
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::PrunePreconditionUncertain(msg))
+                if msg.contains("sec-spoof") && msg.contains("k.active")
+        ));
+        Ok(())
     }
 }

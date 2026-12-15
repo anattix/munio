@@ -459,7 +459,11 @@ impl PolicyValue {
                         )));
                     };
                     reject_executable_expression(key, s)?;
-                    set.insert(s.clone());
+                    if !set.insert(s.clone()) {
+                        return Err(PolicyError::InvalidDocument(format!(
+                            "setting `{key}` contains duplicate string-set element `{s}`"
+                        )));
+                    }
                 }
                 Ok(Self::StringSet(set))
             }
@@ -552,28 +556,65 @@ pub(crate) fn is_valid_schema_version(version: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'-' | b'_' | b'+'))
 }
 
+/// Sorted, non-overlapping inclusive ranges covering all Unicode C1 control characters,
+/// line/paragraph separators (`U+2028..=U+2029`), Unicode General Category `Cf` (Format) code
+/// points, and the full Unicode `Default_Ignorable_Code_Point` property set (Unicode 17.0).
+const DISALLOWED_FORMAT_AND_IGNORABLE_RANGES: &[(u32, u32)] = &[
+    (0x0080, 0x009F),
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x0600, 0x0605),
+    (0x061C, 0x061C),
+    (0x06DD, 0x06DD),
+    (0x070F, 0x070F),
+    (0x0890, 0x0891),
+    (0x08E2, 0x08E2),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x2028, 0x202E),
+    (0x2060, 0x206F),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFFB),
+    (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD),
+    (0x13430, 0x1343F),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+];
+
+fn is_disallowed_format_or_ignorable(cp: u32) -> bool {
+    DISALLOWED_FORMAT_AND_IGNORABLE_RANGES
+        .iter()
+        .any(|&(lo, hi)| (lo..=hi).contains(&cp))
+}
+
 /// Reject common template/shell-interpolation marker tokens (`$(`, `${`, `{{`, `}}`, `` ` ``),
 /// disallowed control characters (all C0 controls other than `\n` and `\t`, DEL, and C1 controls),
-/// Unicode bidirectional override/isolate controls, and an explicitly enumerated set of invisible
-/// format/annotation/filler/variation/tag characters (`U+00AD`, `U+034F`, `U+061C`, `U+115F..=U+1160`,
-/// `U+180B..=U+180F`, `U+200B..=U+200F`, `U+2028..=U+202E`, `U+2060..=U+2069`, `U+3164`,
-/// `U+FE00..=U+FE0F`, `U+FEFF`, `U+FFA0`, `U+FFF9..=U+FFFB`, `U+13430..=U+1343F`,
-/// `U+1BCA0..=U+1BCA3`, `U+1D173..=U+1D17A`, `U+E0000..=U+E007F`, `U+E0100..=U+E01EF`) in static
-/// policy strings as a data-DSL hygiene guard.
+/// line/paragraph separators (`U+2028..=U+2029`), all Unicode General Category `Cf` (Format) code
+/// points (including bidirectional override/isolate controls), and the complete Unicode
+/// `Default_Ignorable_Code_Point` property set in static policy strings as a data-DSL hygiene
+/// guard.
 ///
 /// # Security Boundary
 ///
-/// This helper enforces an explicit enumerated blocklist rather than a resource-specific grammar.
-/// Legitimate multiline text may contain `\n` and `\t`; single-line or structured-text resource
-/// schemas MUST enforce their own stricter resource-boundary grammar (for example rejecting `\n`,
-/// `\t`, or `%VAR%` expansion syntax where the target resource treats them specially) and pass
-/// values strictly as typed data rather than invoking a shell or template expander.
+/// This helper enforces an explicit Unicode control/format/default-ignorable blocklist rather than
+/// a resource-specific grammar. Legitimate multiline text may contain `\n` and `\t`; single-line
+/// or structured-text resource schemas MUST enforce their own stricter resource-boundary grammar
+/// (for example rejecting `\n`, `\t`, or `%VAR%` expansion syntax where the target resource treats
+/// them specially) and pass values strictly as typed data rather than invoking a shell or template
+/// expander.
 ///
 /// # Errors
 ///
 /// Returns [`PolicyError::ForbiddenExecutableExpression`] if any interpolation marker, disallowed
-/// control character, Unicode bidi control, or enumerated invisible format/filler/variation/tag
-/// character is detected.
+/// control character, Unicode General Category `Cf` format character, or Unicode
+/// `Default_Ignorable_Code_Point` is detected.
 pub fn reject_executable_expression(setting_key: &str, text: &str) -> Result<(), PolicyError> {
     if text.contains("$(")
         || text.contains("${")
@@ -589,28 +630,7 @@ pub fn reject_executable_expression(setting_key: &str, text: &str) -> Result<(),
         let cp = u32::from(ch);
         let disallowed_control = (cp < 0x20 && ch != '\n' && ch != '\t')
             || cp == 0x7F
-            || matches!(
-                cp,
-                0x80..=0x9F
-                    | 0x00AD
-                    | 0x034F
-                    | 0x061C
-                    | 0x115F..=0x1160
-                    | 0x180B..=0x180F
-                    | 0x200B..=0x200F
-                    | 0x2028..=0x202E
-                    | 0x2060..=0x2069
-                    | 0x3164
-                    | 0xFE00..=0xFE0F
-                    | 0xFEFF
-                    | 0xFFA0
-                    | 0xFFF9..=0xFFFB
-                    | 0x13430..=0x1343F
-                    | 0x1BCA0..=0x1BCA3
-                    | 0x1D173..=0x1D17A
-                    | 0xE0000..=0xE007F
-                    | 0xE0100..=0xE01EF
-            );
+            || is_disallowed_format_or_ignorable(cp);
         if disallowed_control {
             return Err(PolicyError::ForbiddenExecutableExpression(
                 setting_key.to_owned(),
@@ -3317,14 +3337,34 @@ mod tests {
     }
 
     #[test]
-    fn reject_executable_expression_blocks_extended_invisible_code_points()
+    fn reject_executable_expression_blocks_full_default_ignorable_and_cf_sets()
     -> Result<(), Box<dyn std::error::Error>> {
+        // Every range boundary in DISALLOWED_FORMAT_AND_IGNORABLE_RANGES must be rejected, and
+        // table invariants (strictly sorted, non-overlapping) must hold.
+        for pair in DISALLOWED_FORMAT_AND_IGNORABLE_RANGES.windows(2) {
+            assert!(pair[0].0 <= pair[0].1);
+            assert!(pair[0].1 < pair[1].0);
+        }
+        for &(lo, hi) in DISALLOWED_FORMAT_AND_IGNORABLE_RANGES {
+            for cp in [lo, hi] {
+                let ch = char::from_u32(cp).ok_or("valid unicode scalar")?;
+                let payload = format!("allow{ch}list");
+                assert_eq!(
+                    reject_executable_expression("net.banner", &payload),
+                    Err(PolicyError::ForbiddenExecutableExpression(
+                        "net.banner".to_owned()
+                    ))
+                );
+            }
+        }
+        // Explicitly verify format/deprecated/ignorable points including U+206B, U+17B4..U+17B5,
+        // U+FFF0..U+FFF8, U+0600..U+0605, U+06DD, U+070F, U+0890..U+0891, U+08E2, U+110BD, U+110CD.
         for cp in [
-            0x034F_u32, 0x115F, 0x1160, 0x180B, 0x180F, 0x2065, 0x3164, 0xFE00, 0xFE0F, 0xFFA0,
-            0x13430, 0x1343F, 0x1BCA0, 0x1BCA3, 0x1D173, 0x1D17A, 0xE0100, 0xE01EF,
+            0x0600_u32, 0x0605, 0x06DD, 0x070F, 0x0890, 0x0891, 0x08E2, 0x17B4, 0x17B5, 0x206A,
+            0x206B, 0x206F, 0xFFF0, 0xFFF8, 0x110BD, 0x110CD, 0xE0FFF,
         ] {
             let ch = char::from_u32(cp).ok_or("valid unicode scalar")?;
-            let payload = format!("safe{ch}value");
+            let payload = format!("allow{ch}list");
             assert_eq!(
                 reject_executable_expression("net.banner", &payload),
                 Err(PolicyError::ForbiddenExecutableExpression(
@@ -3333,6 +3373,25 @@ mod tests {
             );
         }
         assert!(reject_executable_expression("net.banner", "line1\n\tline2").is_ok());
+
+        // Duplicate entries in string-set must be rejected rather than silently collapsed.
+        let mut dup_map = BTreeMap::new();
+        dup_map.insert(
+            "kind".to_owned(),
+            JsonValue::String("string-set".to_owned()),
+        );
+        dup_map.insert(
+            "value".to_owned(),
+            JsonValue::Array(vec![
+                JsonValue::String("alpha".to_owned()),
+                JsonValue::String("beta".to_owned()),
+                JsonValue::String("alpha".to_owned()),
+            ]),
+        );
+        assert!(matches!(
+            PolicyValue::from_json_value("pkg.allowed", &JsonValue::Object(dup_map)),
+            Err(PolicyError::InvalidDocument(ref msg)) if msg.contains("duplicate string-set")
+        ));
         Ok(())
     }
 }

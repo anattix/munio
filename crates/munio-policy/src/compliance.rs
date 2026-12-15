@@ -207,6 +207,12 @@ pub fn lookup_compliance_pack(pack_id: &str) -> Option<&'static CompliancePackSp
 pub struct DistributionRightsRecord {
     /// Canonical rights record identifier.
     pub record_id: String,
+    /// Optional owning tenant identifier scoping this rights record.
+    ///
+    /// Required (`Some(non_nil)`) for [`DistributionMode::CustomerSuppliedAdapter`] packs so
+    /// customer-licensed benchmarks cannot be shared across tenants; `None` denotes a shared
+    /// catalog-wide rights record for built-in packs.
+    pub tenant_id: Option<TenantId>,
     /// Target compliance pack identifier.
     pub pack_id: String,
     /// Pinned catalog framework version bound by this rights review.
@@ -217,10 +223,18 @@ pub struct DistributionRightsRecord {
     pub license_basis: String,
     /// Reviewing principal who approved the rights record.
     pub reviewed_by: PrincipalId,
-    /// Optional expiration timestamp (Unix epoch seconds).
+    /// Issuance timestamp (Unix epoch seconds, must be `>= 1`) when this rights record takes
+    /// effect.
+    pub issued_at_epoch_seconds: u64,
+    /// Optional expiration timestamp (Unix epoch seconds, strictly greater than
+    /// `issued_at_epoch_seconds` when present; required for
+    /// [`DistributionMode::CustomerSuppliedAdapter`] packs).
     pub expires_at_epoch_seconds: Option<u64>,
     /// Whether verbatim third-party prose is legally redistributable under this record.
     pub third_party_prose_redistributable: bool,
+    /// Domain-separated SHA-256 digest of the approved pack control manifest computed by
+    /// [`compute_pack_control_manifest_digest`].
+    pub control_manifest_digest: Sha256Digest,
     /// Detached cryptographic signature computed over [`Self::canonical_payload_digest`].
     pub signature_bytes: Vec<u8>,
 }
@@ -229,9 +243,10 @@ impl DistributionRightsRecord {
     /// Compute the deterministic domain-separated SHA-256 digest of the signable fields of this
     /// rights record under [`DOMAIN_POLICY_DISTRIBUTION_RIGHTS_SHA256_TAG`].
     ///
-    /// Covers `record_id`, `pack_id`, `framework_version`, `distribution_mode`, `license_basis`,
-    /// `reviewed_by`, `expires_at_epoch_seconds`, and `third_party_prose_redistributable` in
-    /// canonical MCJ-1 form (excluding `signature_bytes`).
+    /// Covers `record_id`, `tenant_id`, `pack_id`, `framework_version`, `distribution_mode`,
+    /// `license_basis`, `reviewed_by`, `issued_at_epoch_seconds`, `expires_at_epoch_seconds`,
+    /// `third_party_prose_redistributable`, and `control_manifest_digest` in canonical MCJ-1 form
+    /// (excluding `signature_bytes`).
     ///
     /// # Errors
     ///
@@ -242,6 +257,13 @@ impl DistributionRightsRecord {
         root.insert(
             "record_id".to_owned(),
             JsonValue::String(self.record_id.clone()),
+        );
+        root.insert(
+            "tenant_id".to_owned(),
+            match &self.tenant_id {
+                Some(tid) => JsonValue::String(tid.as_str().to_owned()),
+                None => JsonValue::Null,
+            },
         );
         root.insert(
             "pack_id".to_owned(),
@@ -264,6 +286,10 @@ impl DistributionRightsRecord {
             JsonValue::String(self.reviewed_by.as_str().to_owned()),
         );
         root.insert(
+            "issued_at_epoch_seconds".to_owned(),
+            JsonValue::String(self.issued_at_epoch_seconds.to_string()),
+        );
+        root.insert(
             "expires_at_epoch_seconds".to_owned(),
             match self.expires_at_epoch_seconds {
                 Some(ts) => JsonValue::String(ts.to_string()),
@@ -273,6 +299,10 @@ impl DistributionRightsRecord {
         root.insert(
             "third_party_prose_redistributable".to_owned(),
             JsonValue::Bool(self.third_party_prose_redistributable),
+        );
+        root.insert(
+            "control_manifest_digest".to_owned(),
+            JsonValue::String(self.control_manifest_digest.to_hex()),
         );
         let canonical = JsonValue::Object(root)
             .to_canonical_string()
@@ -315,6 +345,36 @@ pub struct PackControlContent<'a> {
 
 /// Maximum number of inspected control entries admitted in a single compliance pack manifest.
 pub const MAX_PACK_CONTROLS: usize = 2048;
+
+/// Compute the deterministic domain-separated SHA-256 digest of a compliance pack control
+/// manifest under [`DOMAIN_POLICY_COMPLIANCE_MANIFEST_SHA256_TAG`] for signing inside
+/// [`DistributionRightsRecord::control_manifest_digest`].
+///
+/// # Errors
+///
+/// Returns [`PolicyError::InvalidIdentifier`], [`PolicyError::ComplianceAdmissionDenied`],
+/// [`PolicyError::BoundExceeded`], [`PolicyError::Mcj1`], or [`PolicyError::Digest`] if
+/// `pack_id`, `framework_version`, or `pack_controls` fails validation.
+pub fn compute_pack_control_manifest_digest(
+    pack_id: &str,
+    framework_version: &str,
+    pack_controls: &[PackControlContent<'_>],
+) -> Result<Sha256Digest, PolicyError> {
+    if !is_canonical_identifier(pack_id) {
+        return Err(PolicyError::InvalidIdentifier {
+            field: "pack_id",
+            value: pack_id.to_owned(),
+        });
+    }
+    if !is_evidence_token(framework_version) {
+        return Err(PolicyError::InvalidIdentifier {
+            field: "framework_version",
+            value: framework_version.to_owned(),
+        });
+    }
+    let (digest, _, _) = compute_pack_control_manifest(pack_id, framework_version, pack_controls)?;
+    Ok(digest)
+}
 
 /// Compute the deterministic domain-separated control-manifest digest and inspected control set
 /// for a compliance pack under [`DOMAIN_POLICY_COMPLIANCE_MANIFEST_SHA256_TAG`].
@@ -415,6 +475,8 @@ fn compute_pack_control_manifest(
 pub struct AdmittedCompliancePack {
     spec: &'static CompliancePackSpec,
     rights_record_id: String,
+    tenant_id: Option<TenantId>,
+    issued_at_epoch_seconds: u64,
     expires_at_epoch_seconds: Option<u64>,
     third_party_prose_redistributable: bool,
     inspected_control_manifest_digest: Sha256Digest,
@@ -458,6 +520,19 @@ impl AdmittedCompliancePack {
     #[must_use]
     pub fn rights_record_id(&self) -> &str {
         &self.rights_record_id
+    }
+
+    /// Optional owning tenant identifier carried from the admitting [`DistributionRightsRecord`].
+    #[must_use]
+    pub const fn tenant_id(&self) -> Option<&TenantId> {
+        self.tenant_id.as_ref()
+    }
+
+    /// Issuance timestamp (Unix epoch seconds) carried from the admitting
+    /// [`DistributionRightsRecord`].
+    #[must_use]
+    pub const fn issued_at_epoch_seconds(&self) -> u64 {
+        self.issued_at_epoch_seconds
     }
 
     /// Optional expiration timestamp (Unix epoch seconds) carried from the admitting
@@ -541,15 +616,51 @@ impl AdmittedCompliancePack {
         Ok(())
     }
 
-    /// Verify that this admission token remains active (admitted, not draft-blocked, and not
-    /// expired) at `now_epoch_seconds`.
+    /// Verify that this admission token is authorized for `tenant_id`.
+    ///
+    /// Tenant-scoped rights records (mandatory for [`DistributionMode::CustomerSuppliedAdapter`]
+    /// packs) must match `tenant_id` exactly; shared built-in rights records (`tenant_id == None`)
+    /// are authorized for any valid non-nil tenant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::InvalidIdentifier`] if `tenant_id` is nil,
+    /// [`PolicyError::ComplianceAdmissionDenied`] if a customer-supplied pack lacks tenant
+    /// scoping, or [`PolicyError::CrossTenantViolation`] if the token is bound to a different
+    /// tenant.
+    pub fn verify_tenant(&self, tenant_id: &TenantId) -> Result<(), PolicyError> {
+        if tenant_id.is_nil() {
+            return Err(PolicyError::InvalidIdentifier {
+                field: "tenant_id",
+                value: tenant_id.as_str().to_owned(),
+            });
+        }
+        if self.spec.distribution_mode == DistributionMode::CustomerSuppliedAdapter
+            && self.tenant_id.is_none()
+        {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "customer-supplied compliance pack `{}` requires a tenant-scoped admission token",
+                self.spec.pack_id
+            )));
+        }
+        if let Some(bound) = &self.tenant_id
+            && bound != tenant_id
+        {
+            return Err(PolicyError::CrossTenantViolation);
+        }
+        Ok(())
+    }
+
+    /// Verify that this admission token remains active (admitted, not draft-blocked, not before
+    /// `issued_at_epoch_seconds`, and not expired) at `now_epoch_seconds`.
     ///
     /// # Errors
     ///
     /// Returns [`PolicyError::ComplianceAdmissionDenied`] if the catalog status is not
     /// [`PackStatus::Admitted`], the distribution mode is
-    /// [`DistributionMode::DraftBlockedPendingRightsReview`], or `now_epoch_seconds >= exp` for a
-    /// time-bounded rights record.
+    /// [`DistributionMode::DraftBlockedPendingRightsReview`], a customer-supplied pack lacks an
+    /// expiration timestamp, `issued_at_epoch_seconds == 0`, `now_epoch_seconds < issued_at`, or
+    /// `now_epoch_seconds >= exp` for a time-bounded rights record.
     pub fn verify_active_at(&self, now_epoch_seconds: u64) -> Result<(), PolicyError> {
         if !is_spec_admissible(self.spec) {
             return Err(PolicyError::ComplianceAdmissionDenied(format!(
@@ -557,13 +668,39 @@ impl AdmittedCompliancePack {
                 self.spec.pack_id
             )));
         }
-        if let Some(exp) = self.expires_at_epoch_seconds
-            && now_epoch_seconds >= exp
-        {
+        if self.issued_at_epoch_seconds == 0 {
             return Err(PolicyError::ComplianceAdmissionDenied(format!(
-                "rights record `{}` for pack `{}` expired at epoch {exp}",
+                "rights record `{}` for pack `{}` must declare issued_at_epoch_seconds >= 1",
                 self.rights_record_id, self.spec.pack_id
             )));
+        }
+        if self.spec.distribution_mode == DistributionMode::CustomerSuppliedAdapter
+            && self.expires_at_epoch_seconds.is_none()
+        {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "customer-supplied compliance pack `{}` requires a finite expiration timestamp",
+                self.spec.pack_id
+            )));
+        }
+        if now_epoch_seconds < self.issued_at_epoch_seconds {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "rights record `{}` for pack `{}` is not active before epoch {}",
+                self.rights_record_id, self.spec.pack_id, self.issued_at_epoch_seconds
+            )));
+        }
+        if let Some(exp) = self.expires_at_epoch_seconds {
+            if exp <= self.issued_at_epoch_seconds {
+                return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                    "rights record `{}` for pack `{}` has expiration {exp} not after issuance {}",
+                    self.rights_record_id, self.spec.pack_id, self.issued_at_epoch_seconds
+                )));
+            }
+            if now_epoch_seconds >= exp {
+                return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                    "rights record `{}` for pack `{}` expired at epoch {exp}",
+                    self.rights_record_id, self.spec.pack_id
+                )));
+            }
         }
         Ok(())
     }
@@ -617,6 +754,21 @@ pub fn admit_compliance_pack(
             value: rights.record_id.clone(),
         });
     }
+    if let Some(tid) = &rights.tenant_id
+        && tid.is_nil()
+    {
+        return Err(PolicyError::InvalidIdentifier {
+            field: "rights_record.tenant_id",
+            value: tid.as_str().to_owned(),
+        });
+    }
+    if spec.distribution_mode == DistributionMode::CustomerSuppliedAdapter
+        && rights.tenant_id.is_none()
+    {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "customer-supplied compliance pack `{pack_id}` requires a tenant-scoped rights record"
+        )));
+    }
     if rights.pack_id != pack_id {
         return Err(PolicyError::ComplianceAdmissionDenied(format!(
             "rights record `{}` applies to `{}`, not `{pack_id}`",
@@ -649,13 +801,38 @@ pub fn admit_compliance_pack(
             rights.record_id
         )));
     }
-    if let Some(exp) = rights.expires_at_epoch_seconds
-        && now_epoch_seconds >= exp
-    {
+    if rights.issued_at_epoch_seconds == 0 {
         return Err(PolicyError::ComplianceAdmissionDenied(format!(
-            "rights record `{}` expired at epoch {exp}",
+            "rights record `{}` must declare issued_at_epoch_seconds >= 1",
             rights.record_id
         )));
+    }
+    if spec.distribution_mode == DistributionMode::CustomerSuppliedAdapter
+        && rights.expires_at_epoch_seconds.is_none()
+    {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "customer-supplied compliance pack `{pack_id}` requires an expiring rights record"
+        )));
+    }
+    if now_epoch_seconds < rights.issued_at_epoch_seconds {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "rights record `{}` is not active before epoch {}",
+            rights.record_id, rights.issued_at_epoch_seconds
+        )));
+    }
+    if let Some(exp) = rights.expires_at_epoch_seconds {
+        if exp <= rights.issued_at_epoch_seconds {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "rights record `{}` expiration {exp} must exceed issued_at_epoch_seconds {}",
+                rights.record_id, rights.issued_at_epoch_seconds
+            )));
+        }
+        if now_epoch_seconds >= exp {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "rights record `{}` expired at epoch {exp}",
+                rights.record_id
+            )));
+        }
     }
 
     let payload_digest = rights.canonical_payload_digest()?;
@@ -667,6 +844,12 @@ pub fn admit_compliance_pack(
 
     let (inspected_control_manifest_digest, inspected_control_ids, contains_third_party_prose) =
         compute_pack_control_manifest(pack_id, spec.framework_version, pack_controls)?;
+    if rights.control_manifest_digest != inspected_control_manifest_digest {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "rights record `{}` control_manifest_digest does not match inspected controls for `{pack_id}`",
+            rights.record_id
+        )));
+    }
 
     // ID-only guard: reference-mapping and customer-supplied-adapter packs never ship verbatim
     // copyrighted third-party benchmark prose.
@@ -682,6 +865,8 @@ pub fn admit_compliance_pack(
     Ok(AdmittedCompliancePack {
         spec,
         rights_record_id: rights.record_id.clone(),
+        tenant_id: rights.tenant_id.clone(),
+        issued_at_epoch_seconds: rights.issued_at_epoch_seconds,
         expires_at_epoch_seconds: rights.expires_at_epoch_seconds,
         third_party_prose_redistributable: rights.third_party_prose_redistributable,
         inspected_control_manifest_digest,
@@ -847,20 +1032,59 @@ fn is_admitted_qualifier_char(ch: char) -> bool {
     )
 }
 
-fn fold_qualifier_char(ch: char) -> char {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FoldedQualifier {
+    Ascii(char),
+    Str(&'static str),
+    Separator,
+}
+
+fn fold_qualifier_primary(ch: char) -> FoldedQualifier {
     match ch {
-        'À'..='Å' | 'à'..='å' | '4' => 'a',
-        'Ç' | 'ç' => 'c',
-        'È'..='Ë' | 'è'..='ë' | '3' => 'e',
-        'Ì'..='Ï' | 'ì'..='ï' | '1' => 'i',
-        'Ñ' | 'ñ' => 'n',
-        'Ò'..='Ö' | 'Ø' | 'ò'..='ö' | 'ø' | '0' => 'o',
-        'Ù'..='Ü' | 'ù'..='ü' => 'u',
-        'Ý' | 'ý' | 'ÿ' => 'y',
-        '5' => 's',
-        '7' => 't',
-        '8' => 'b',
-        other => other.to_ascii_lowercase(),
+        'À'..='Å' | 'à'..='å' | '4' => FoldedQualifier::Ascii('a'),
+        'Æ' | 'æ' => FoldedQualifier::Str("ae"),
+        'Ç' | 'ç' => FoldedQualifier::Ascii('c'),
+        'Ð' | 'ð' => FoldedQualifier::Ascii('d'),
+        'È'..='Ë' | 'è'..='ë' | '3' => FoldedQualifier::Ascii('e'),
+        'Ì'..='Ï' | 'ì'..='ï' | '1' => FoldedQualifier::Ascii('i'),
+        'Ñ' | 'ñ' => FoldedQualifier::Ascii('n'),
+        'Ò'..='Ö' | 'Ø' | 'ò'..='ö' | 'ø' | '0' => FoldedQualifier::Ascii('o'),
+        'ß' => FoldedQualifier::Str("ss"),
+        'Þ' | 'þ' => FoldedQualifier::Str("th"),
+        'Ù'..='Ü' | 'ù'..='ü' => FoldedQualifier::Ascii('u'),
+        'Ý' | 'ý' | 'ÿ' => FoldedQualifier::Ascii('y'),
+        '5' => FoldedQualifier::Ascii('s'),
+        '7' => FoldedQualifier::Ascii('t'),
+        '8' => FoldedQualifier::Ascii('b'),
+        other if other.is_ascii_alphanumeric() => {
+            FoldedQualifier::Ascii(other.to_ascii_lowercase())
+        }
+        _ => FoldedQualifier::Separator,
+    }
+}
+
+fn fold_qualifier_visual(ch: char) -> FoldedQualifier {
+    match ch {
+        'Æ' | 'æ' => FoldedQualifier::Ascii('a'),
+        'Þ' | 'þ' => FoldedQualifier::Ascii('p'),
+        'ß' => FoldedQualifier::Ascii('b'),
+        other => fold_qualifier_primary(other),
+    }
+}
+
+fn push_folded_qualifier(folded: FoldedQualifier, tokenized: &mut String, collapsed: &mut String) {
+    match folded {
+        FoldedQualifier::Ascii(c) => {
+            tokenized.push(c);
+            collapsed.push(c);
+        }
+        FoldedQualifier::Str(s) => {
+            tokenized.push_str(s);
+            collapsed.push_str(s);
+        }
+        FoldedQualifier::Separator => {
+            tokenized.push(' ');
+        }
     }
 }
 
@@ -899,26 +1123,34 @@ fn contains_forbidden_certification_wording(raw: &str) -> bool {
         "auditee", "audites", "auditees",
     ];
 
-    let mut tokenized = String::with_capacity(raw.len());
-    let mut collapsed = String::with_capacity(raw.len());
-    let mut confusable_tokenized = String::with_capacity(raw.len());
-    let mut confusable_collapsed = String::with_capacity(raw.len());
+    let mut primary_tokenized = String::with_capacity(raw.len());
+    let mut primary_collapsed = String::with_capacity(raw.len());
+    let mut visual_tokenized = String::with_capacity(raw.len());
+    let mut visual_collapsed = String::with_capacity(raw.len());
+    let mut confusable_l_tokenized = String::with_capacity(raw.len());
+    let mut confusable_l_collapsed = String::with_capacity(raw.len());
     for ch in raw.chars() {
-        let folded = fold_qualifier_char(ch);
-        if folded.is_ascii_alphanumeric() {
-            tokenized.push(folded);
-            collapsed.push(folded);
-            let confusable = if folded == 'l' { 'i' } else { folded };
-            confusable_tokenized.push(confusable);
-            confusable_collapsed.push(confusable);
-        } else {
-            tokenized.push(' ');
-            confusable_tokenized.push(' ');
-        }
+        let primary = fold_qualifier_primary(ch);
+        push_folded_qualifier(primary, &mut primary_tokenized, &mut primary_collapsed);
+        let visual = fold_qualifier_visual(ch);
+        push_folded_qualifier(visual, &mut visual_tokenized, &mut visual_collapsed);
+        let confusable_l = match visual {
+            FoldedQualifier::Ascii('l') => FoldedQualifier::Ascii('i'),
+            other => other,
+        };
+        push_folded_qualifier(
+            confusable_l,
+            &mut confusable_l_tokenized,
+            &mut confusable_l_collapsed,
+        );
     }
     for (tok_str, col_str) in [
-        (tokenized.as_str(), collapsed.as_str()),
-        (confusable_tokenized.as_str(), confusable_collapsed.as_str()),
+        (primary_tokenized.as_str(), primary_collapsed.as_str()),
+        (visual_tokenized.as_str(), visual_collapsed.as_str()),
+        (
+            confusable_l_tokenized.as_str(),
+            confusable_l_collapsed.as_str(),
+        ),
     ] {
         if tok_str.split_whitespace().any(|tok| {
             FORBIDDEN_STEMS.iter().any(|stem| tok.contains(stem))
@@ -1535,6 +1767,7 @@ pub fn project_evidence_02_compliance_assessment(
         }
     }
     admitted_pack.verify_active_at(now_epoch_seconds)?;
+    admitted_pack.verify_tenant(&input.tenant_id)?;
     if admitted_pack.pack_id() != input.pack_id {
         return Err(PolicyError::ComplianceAdmissionDenied(format!(
             "compliance pack `{}` is not admitted by token for `{}`",
@@ -1563,6 +1796,7 @@ pub fn project_evidence_02_compliance_assessment(
         );
     for cw in crosswalk_admitted_packs {
         cw.verify_active_at(now_epoch_seconds)?;
+        cw.verify_tenant(&input.tenant_id)?;
         admitted_controls_by_framework
             .entry((cw.framework(), cw.framework_version()))
             .or_default()
@@ -1832,6 +2066,7 @@ pub fn export_oscal_1_2_assessment_results(
         BTreeMap::new();
     for pack in admitted_packs {
         pack.verify_active_at(now_epoch_seconds)?;
+        pack.verify_tenant(&tenant_id)?;
         admitted_by_id.insert(pack.pack_id(), pack);
         admitted_controls_by_framework
             .entry((pack.framework(), pack.framework_version()))
@@ -2333,27 +2568,69 @@ mod tests {
     fn signed_rights_with(
         verifier: &KeyedRightsVerifier,
         record_id: &str,
+        tenant_id: Option<TenantId>,
         pack_id: &str,
         framework_version: &str,
         distribution_mode: DistributionMode,
         license_basis: &str,
         reviewed_by: PrincipalId,
+        issued_at_epoch_seconds: u64,
         expires_at_epoch_seconds: Option<u64>,
         third_party_prose_redistributable: bool,
+        control_manifest_digest: Sha256Digest,
     ) -> Result<DistributionRightsRecord, PolicyError> {
         let mut rec = DistributionRightsRecord {
             record_id: record_id.to_owned(),
+            tenant_id,
             pack_id: pack_id.to_owned(),
             framework_version: framework_version.to_owned(),
             distribution_mode,
             license_basis: license_basis.to_owned(),
             reviewed_by,
+            issued_at_epoch_seconds,
             expires_at_epoch_seconds,
             third_party_prose_redistributable,
+            control_manifest_digest,
             signature_bytes: Vec::new(),
         };
         rec.signature_bytes = verifier.sign(&rec)?;
         Ok(rec)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test fixture builder for rights records over custom controls"
+    )]
+    fn signed_rights_for_controls(
+        verifier: &KeyedRightsVerifier,
+        record_id: &str,
+        pack_id: &str,
+        license_basis: &str,
+        reviewed_by: PrincipalId,
+        expires_at_epoch_seconds: Option<u64>,
+        third_party_prose_redistributable: bool,
+        pack_controls: &[PackControlContent<'_>],
+    ) -> Result<DistributionRightsRecord, PolicyError> {
+        let (framework_version, distribution_mode) = lookup_compliance_pack(pack_id)
+            .map_or(("1.0", DistributionMode::BuiltInReferenceMapping), |spec| {
+                (spec.framework_version, spec.distribution_mode)
+            });
+        let manifest_digest =
+            compute_pack_control_manifest_digest(pack_id, framework_version, pack_controls)?;
+        signed_rights_with(
+            verifier,
+            record_id,
+            None,
+            pack_id,
+            framework_version,
+            distribution_mode,
+            license_basis,
+            reviewed_by,
+            TEST_ISSUED_EPOCH,
+            expires_at_epoch_seconds,
+            third_party_prose_redistributable,
+            manifest_digest,
+        )
     }
 
     fn signed_rights(
@@ -2365,20 +2642,15 @@ mod tests {
         expires_at_epoch_seconds: Option<u64>,
         third_party_prose_redistributable: bool,
     ) -> Result<DistributionRightsRecord, PolicyError> {
-        let (framework_version, distribution_mode) = lookup_compliance_pack(pack_id)
-            .map_or(("1.0", DistributionMode::BuiltInReferenceMapping), |spec| {
-                (spec.framework_version, spec.distribution_mode)
-            });
-        signed_rights_with(
+        signed_rights_for_controls(
             verifier,
             record_id,
             pack_id,
-            framework_version,
-            distribution_mode,
             license_basis,
             reviewed_by,
             expires_at_epoch_seconds,
             third_party_prose_redistributable,
+            &ID_ONLY_CONTROLS,
         )
     }
 
@@ -2410,6 +2682,7 @@ mod tests {
     const EXPORT_UUID_2: &str = "bbbbbbbb-bbbb-4bbb-9bbb-bbbbbbbbbbbb";
     const EXPORT_UUID_3: &str = "cccccccc-cccc-5ccc-accc-cccccccccccc";
     const EXPORT_UUID_ALL: &str = "dddddddd-dddd-4ddd-bddd-dddddddddddd";
+    const TEST_ISSUED_EPOCH: u64 = 1_600_000_000;
     const TEST_NOW_EPOCH: u64 = 1_750_000_000;
     const TEST_EXPIRY_EPOCH: u64 = 2_000_000_000;
 
@@ -2712,6 +2985,20 @@ mod tests {
         assert_eq!(admitted.spec().status, PackStatus::Admitted);
 
         // Whitespace-only prose field is treated as absent (ID-only mapping succeeds).
+        let ws_base_controls = [PackControlContent {
+            control_id: "HDS-2.0-ENC-01",
+            verbatim_third_party_prose: None,
+        }];
+        let ws_rights = signed_rights_for_controls(
+            &verifier,
+            "rights-hds-ws-2026",
+            "hds-referentiel",
+            "ID-only technical reference mapping",
+            rev.clone(),
+            Some(2_000_000_000),
+            false,
+            &ws_base_controls,
+        )?;
         let ws_only_controls = [PackControlContent {
             control_id: "HDS-2.0-ENC-01",
             verbatim_third_party_prose: Some("   \t  "),
@@ -2719,7 +3006,7 @@ mod tests {
         assert!(
             admit_compliance_pack(
                 "hds-referentiel",
-                Some(&hds_rights),
+                Some(&ws_rights),
                 &verifier,
                 1_700_000_000,
                 &ws_only_controls,
@@ -2746,11 +3033,22 @@ mod tests {
             })
         ));
 
-        // Attempting to bundle third-party prose fails closed via direct content inspection.
+        // Attempting to bundle third-party prose fails closed via direct content inspection
+        // even when a signed rights record commits to the prose control manifest digest.
+        let hds_prose_rights = signed_rights_for_controls(
+            &verifier,
+            "rights-hds-prose-2026",
+            "hds-referentiel",
+            "ID-only technical reference mapping",
+            rev.clone(),
+            Some(2_000_000_000),
+            false,
+            &PROSE_CONTROLS,
+        )?;
         assert!(matches!(
             admit_compliance_pack(
                 "hds-referentiel",
-                Some(&hds_rights),
+                Some(&hds_prose_rights),
                 &verifier,
                 1_700_000_000,
                 &PROSE_CONTROLS,
@@ -3318,11 +3616,23 @@ mod tests {
         let rev = reviewer()?;
         let verifier = KeyedRightsVerifier::new(rev.clone());
         assert!(matches!(
-            admit_compliance_pack("unknown-pack", None, &verifier, 100, &ID_ONLY_CONTROLS),
+            admit_compliance_pack(
+                "unknown-pack",
+                None,
+                &verifier,
+                TEST_NOW_EPOCH,
+                &ID_ONLY_CONTROLS
+            ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
         assert!(matches!(
-            admit_compliance_pack("hds-referentiel", None, &verifier, 100, &ID_ONLY_CONTROLS),
+            admit_compliance_pack(
+                "hds-referentiel",
+                None,
+                &verifier,
+                TEST_NOW_EPOCH,
+                &ID_ONLY_CONTROLS
+            ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
         let mut rights = signed_rights(
@@ -3339,7 +3649,7 @@ mod tests {
                 "nist-800-53",
                 Some(&rights),
                 &verifier,
-                100,
+                TEST_NOW_EPOCH,
                 &ID_ONLY_CONTROLS
             ),
             Err(PolicyError::InvalidIdentifier {
@@ -3361,7 +3671,7 @@ mod tests {
                 "nist-800-53",
                 Some(&rights),
                 &verifier,
-                100,
+                TEST_NOW_EPOCH,
                 &ID_ONLY_CONTROLS
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
@@ -3380,12 +3690,12 @@ mod tests {
                 "nist-800-53",
                 Some(&rights),
                 &verifier,
-                100,
+                TEST_NOW_EPOCH,
                 &ID_ONLY_CONTROLS
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
-        rights = signed_rights(
+        rights = signed_rights_for_controls(
             &verifier,
             "rights-nist-1",
             "nist-800-53",
@@ -3393,18 +3703,19 @@ mod tests {
             rev.clone(),
             None,
             true,
+            &PROSE_CONTROLS,
         )?;
         assert!(
             admit_compliance_pack(
                 "nist-800-53",
                 Some(&rights),
                 &verifier,
-                100,
+                TEST_NOW_EPOCH,
                 &PROSE_CONTROLS
             )
             .is_ok()
         );
-        rights = signed_rights(
+        rights = signed_rights_for_controls(
             &verifier,
             "rights-nist-1",
             "nist-800-53",
@@ -3412,13 +3723,14 @@ mod tests {
             rev,
             None,
             false,
+            &PROSE_CONTROLS,
         )?;
         assert!(matches!(
             admit_compliance_pack(
                 "nist-800-53",
                 Some(&rights),
                 &verifier,
-                100,
+                TEST_NOW_EPOCH,
                 &PROSE_CONTROLS
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
@@ -4447,7 +4759,7 @@ mod tests {
                 verbatim_third_party_prose: None,
             })
             .collect();
-        let cap_hds_rights = signed_rights(
+        let cap_hds_rights = signed_rights_for_controls(
             &verifier,
             "rights-hds-cap",
             "hds-referentiel",
@@ -4455,6 +4767,7 @@ mod tests {
             rev.clone(),
             Some(TEST_EXPIRY_EPOCH),
             false,
+            &cap_pack_controls,
         )?;
         let cap_hds_token = admit_compliance_pack(
             "hds-referentiel",
@@ -4713,16 +5026,21 @@ mod tests {
         let verifier = KeyedRightsVerifier::new(rev.clone());
 
         // Mismatched framework_version or distribution_mode fails closed even with valid signature.
+        let hds_manifest_digest =
+            compute_pack_control_manifest_digest("hds-referentiel", "2.0", &ID_ONLY_CONTROLS)?;
         let wrong_version_rights = signed_rights_with(
             &verifier,
             "rights-hds-wrong-ver",
+            None,
             "hds-referentiel",
             "1.1",
             DistributionMode::BuiltInReferenceMapping,
             "ID-only technical reference mapping",
             rev.clone(),
+            TEST_ISSUED_EPOCH,
             Some(TEST_EXPIRY_EPOCH),
             false,
+            hds_manifest_digest,
         )?;
         assert!(matches!(
             admit_compliance_pack(
@@ -4738,13 +5056,16 @@ mod tests {
         let wrong_mode_rights = signed_rights_with(
             &verifier,
             "rights-hds-wrong-mode",
+            None,
             "hds-referentiel",
             "2.0",
             DistributionMode::BuiltInAuthoritative,
             "ID-only technical reference mapping",
             rev.clone(),
+            TEST_ISSUED_EPOCH,
             Some(TEST_EXPIRY_EPOCH),
             false,
+            hds_manifest_digest,
         )?;
         assert!(matches!(
             admit_compliance_pack(
@@ -4852,16 +5173,26 @@ mod tests {
                 verbatim_third_party_prose: None,
             },
         ];
+        let ab_rights = signed_rights_for_controls(
+            &verifier,
+            "rights-hds-ab-manifest",
+            "hds-referentiel",
+            "ID-only technical reference mapping",
+            rev.clone(),
+            Some(TEST_EXPIRY_EPOCH),
+            false,
+            &controls_ab,
+        )?;
         let admitted_ab = admit_compliance_pack(
             "hds-referentiel",
-            Some(&valid_rights),
+            Some(&ab_rights),
             &verifier,
             TEST_NOW_EPOCH,
             &controls_ab,
         )?;
         let admitted_ba = admit_compliance_pack(
             "hds-referentiel",
-            Some(&valid_rights),
+            Some(&ab_rights),
             &verifier,
             TEST_NOW_EPOCH,
             &controls_ba,
@@ -4913,35 +5244,59 @@ mod tests {
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
 
-        // Authoritative prose digest changes when prose bytes change.
-        let nist_rights = signed_rights(
+        // Authoritative prose digest changes when prose bytes change, and rights record binds
+        // the exact control manifest digest (rejecting substituted prose under the first record).
+        let nist_controls_a = [PackControlContent {
+            control_id: "AC-2",
+            verbatim_third_party_prose: Some("Original NIST control text."),
+        }];
+        let nist_controls_b = [PackControlContent {
+            control_id: "AC-2",
+            verbatim_third_party_prose: Some("Altered NIST control text."),
+        }];
+        let nist_rights_a = signed_rights_for_controls(
             &verifier,
-            "rights-nist-prose",
+            "rights-nist-prose-a",
+            "nist-800-53",
+            "US Government public domain",
+            rev.clone(),
+            Some(TEST_EXPIRY_EPOCH),
+            true,
+            &nist_controls_a,
+        )?;
+        let nist_rights_b = signed_rights_for_controls(
+            &verifier,
+            "rights-nist-prose-b",
             "nist-800-53",
             "US Government public domain",
             rev,
             Some(TEST_EXPIRY_EPOCH),
             true,
+            &nist_controls_b,
         )?;
         let nist_a = admit_compliance_pack(
             "nist-800-53",
-            Some(&nist_rights),
+            Some(&nist_rights_a),
             &verifier,
             TEST_NOW_EPOCH,
-            &[PackControlContent {
-                control_id: "AC-2",
-                verbatim_third_party_prose: Some("Original NIST control text."),
-            }],
+            &nist_controls_a,
         )?;
+        assert!(matches!(
+            admit_compliance_pack(
+                "nist-800-53",
+                Some(&nist_rights_a),
+                &verifier,
+                TEST_NOW_EPOCH,
+                &nist_controls_b,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
         let nist_b = admit_compliance_pack(
             "nist-800-53",
-            Some(&nist_rights),
+            Some(&nist_rights_b),
             &verifier,
             TEST_NOW_EPOCH,
-            &[PackControlContent {
-                control_id: "AC-2",
-                verbatim_third_party_prose: Some("Altered NIST control text."),
-            }],
+            &nist_controls_b,
         )?;
         assert_ne!(
             nist_a.inspected_control_manifest_digest(),
@@ -5001,6 +5356,8 @@ mod tests {
         let synthetic_token = AdmittedCompliancePack {
             spec: &SYNTHETIC_DRAFT_MODE_SPEC,
             rights_record_id: "rights-synthetic".to_owned(),
+            tenant_id: None,
+            issued_at_epoch_seconds: TEST_ISSUED_EPOCH,
             expires_at_epoch_seconds: None,
             third_party_prose_redistributable: false,
             inspected_control_manifest_digest: admitted_ab.inspected_control_manifest_digest(),
@@ -5050,6 +5407,438 @@ mod tests {
                 found,
             }) if found == MAX_PACK_CONTROLS + 1
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn rights_tenant_scoping_manifest_binding_temporal_bounds_and_latin1_confusables()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rev = reviewer()?;
+        let verifier = KeyedRightsVerifier::new(rev.clone());
+        let tenant_b = TenantId::parse("22222222-2222-4222-8222-222222222222")?;
+
+        // Public control manifest digest helper validates pack_id & framework_version.
+        assert!(matches!(
+            compute_pack_control_manifest_digest("BAD PACK", "8.0", &ID_ONLY_CONTROLS),
+            Err(PolicyError::InvalidIdentifier {
+                field: "pack_id",
+                ..
+            })
+        ));
+        assert!(matches!(
+            compute_pack_control_manifest_digest(
+                "cis-benchmarks",
+                "bad version",
+                &ID_ONLY_CONTROLS
+            ),
+            Err(PolicyError::InvalidIdentifier {
+                field: "framework_version",
+                ..
+            })
+        ));
+        let cis_controls = [PackControlContent {
+            control_id: "CIS-8.0-1.1",
+            verbatim_third_party_prose: None,
+        }];
+        let cis_manifest_digest =
+            compute_pack_control_manifest_digest("cis-benchmarks", "8.0", &cis_controls)?;
+
+        // CustomerSuppliedAdapter requires non-nil tenant_id AND finite expires_at_epoch_seconds.
+        let cis_missing_tenant = signed_rights_with(
+            &verifier,
+            "rights-cis-no-tenant",
+            None,
+            "cis-benchmarks",
+            "8.0",
+            DistributionMode::CustomerSuppliedAdapter,
+            "Customer CIS membership license",
+            rev.clone(),
+            TEST_ISSUED_EPOCH,
+            Some(TEST_EXPIRY_EPOCH),
+            false,
+            cis_manifest_digest,
+        )?;
+        assert!(matches!(
+            admit_compliance_pack(
+                "cis-benchmarks",
+                Some(&cis_missing_tenant),
+                &verifier,
+                TEST_NOW_EPOCH,
+                &cis_controls,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        let cis_nil_tenant = signed_rights_with(
+            &verifier,
+            "rights-cis-nil-tenant",
+            Some(TenantId::nil()),
+            "cis-benchmarks",
+            "8.0",
+            DistributionMode::CustomerSuppliedAdapter,
+            "Customer CIS membership license",
+            rev.clone(),
+            TEST_ISSUED_EPOCH,
+            Some(TEST_EXPIRY_EPOCH),
+            false,
+            cis_manifest_digest,
+        )?;
+        assert!(matches!(
+            admit_compliance_pack(
+                "cis-benchmarks",
+                Some(&cis_nil_tenant),
+                &verifier,
+                TEST_NOW_EPOCH,
+                &cis_controls,
+            ),
+            Err(PolicyError::InvalidIdentifier {
+                field: "rights_record.tenant_id",
+                ..
+            })
+        ));
+
+        let cis_no_expiry = signed_rights_with(
+            &verifier,
+            "rights-cis-no-expiry",
+            Some(tenant_a()),
+            "cis-benchmarks",
+            "8.0",
+            DistributionMode::CustomerSuppliedAdapter,
+            "Customer CIS membership license",
+            rev.clone(),
+            TEST_ISSUED_EPOCH,
+            None,
+            false,
+            cis_manifest_digest,
+        )?;
+        assert!(matches!(
+            admit_compliance_pack(
+                "cis-benchmarks",
+                Some(&cis_no_expiry),
+                &verifier,
+                TEST_NOW_EPOCH,
+                &cis_controls,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Temporal validity bounds: issued_at == 0, exp <= issued_at, and now < issued_at fail closed.
+        let cis_zero_issued = signed_rights_with(
+            &verifier,
+            "rights-cis-zero-issued",
+            Some(tenant_a()),
+            "cis-benchmarks",
+            "8.0",
+            DistributionMode::CustomerSuppliedAdapter,
+            "Customer CIS membership license",
+            rev.clone(),
+            0,
+            Some(TEST_EXPIRY_EPOCH),
+            false,
+            cis_manifest_digest,
+        )?;
+        assert!(matches!(
+            admit_compliance_pack(
+                "cis-benchmarks",
+                Some(&cis_zero_issued),
+                &verifier,
+                TEST_NOW_EPOCH,
+                &cis_controls,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        let cis_equal_expiry = signed_rights_with(
+            &verifier,
+            "rights-cis-eq-exp",
+            Some(tenant_a()),
+            "cis-benchmarks",
+            "8.0",
+            DistributionMode::CustomerSuppliedAdapter,
+            "Customer CIS membership license",
+            rev.clone(),
+            TEST_ISSUED_EPOCH,
+            Some(TEST_ISSUED_EPOCH),
+            false,
+            cis_manifest_digest,
+        )?;
+        assert!(matches!(
+            admit_compliance_pack(
+                "cis-benchmarks",
+                Some(&cis_equal_expiry),
+                &verifier,
+                TEST_ISSUED_EPOCH,
+                &cis_controls,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        let cis_valid_rights = signed_rights_with(
+            &verifier,
+            "rights-cis-tenant-a",
+            Some(tenant_a()),
+            "cis-benchmarks",
+            "8.0",
+            DistributionMode::CustomerSuppliedAdapter,
+            "Customer CIS membership license",
+            rev.clone(),
+            TEST_ISSUED_EPOCH,
+            Some(TEST_EXPIRY_EPOCH),
+            false,
+            cis_manifest_digest,
+        )?;
+        // canonical_payload_digest commits to tenant_id, issued_at_epoch_seconds, and control_manifest_digest.
+        let base_digest = cis_valid_rights.canonical_payload_digest()?;
+        let mut diff_tenant = cis_valid_rights.clone();
+        diff_tenant.tenant_id = Some(tenant_b.clone());
+        assert_ne!(diff_tenant.canonical_payload_digest()?, base_digest);
+        let mut diff_issued = cis_valid_rights.clone();
+        diff_issued.issued_at_epoch_seconds = TEST_ISSUED_EPOCH + 1;
+        assert_ne!(diff_issued.canonical_payload_digest()?, base_digest);
+        let mut diff_manifest = cis_valid_rights.clone();
+        diff_manifest.control_manifest_digest = sha256(b"other-manifest");
+        assert_ne!(diff_manifest.canonical_payload_digest()?, base_digest);
+
+        // Admission before issued_at fails; exact issued_at succeeds.
+        assert!(matches!(
+            admit_compliance_pack(
+                "cis-benchmarks",
+                Some(&cis_valid_rights),
+                &verifier,
+                TEST_ISSUED_EPOCH - 1,
+                &cis_controls,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let cis_token_a = admit_compliance_pack(
+            "cis-benchmarks",
+            Some(&cis_valid_rights),
+            &verifier,
+            TEST_ISSUED_EPOCH,
+            &cis_controls,
+        )?;
+        assert_eq!(cis_token_a.tenant_id(), Some(&tenant_a()));
+        assert_eq!(cis_token_a.issued_at_epoch_seconds(), TEST_ISSUED_EPOCH);
+        assert!(cis_token_a.verify_active_at(TEST_ISSUED_EPOCH).is_ok());
+        assert!(matches!(
+            cis_token_a.verify_active_at(TEST_ISSUED_EPOCH - 1),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(cis_token_a.verify_tenant(&tenant_a()).is_ok());
+        assert_eq!(
+            cis_token_a.verify_tenant(&tenant_b),
+            Err(PolicyError::CrossTenantViolation)
+        );
+        assert!(matches!(
+            cis_token_a.verify_tenant(&TenantId::nil()),
+            Err(PolicyError::InvalidIdentifier {
+                field: "tenant_id",
+                ..
+            })
+        ));
+
+        // Both Evidence 0.2 and OSCAL 1.2.0 reject cross-tenant primary AND crosswalk packs.
+        let hds_shared = admitted_pack("hds-referentiel", "rights-hds-shared")?;
+        assert_eq!(hds_shared.tenant_id(), None);
+        assert!(hds_shared.verify_tenant(&tenant_a()).is_ok());
+        assert!(hds_shared.verify_tenant(&tenant_b).is_ok());
+
+        let cis_check_a = ComplianceCheckInput {
+            record_id: "rec-cis-tenant-a".to_owned(),
+            tenant_id: tenant_a(),
+            asset_id: "asset-a-01".to_owned(),
+            policy_revision_digest: sha256(b"cis-rev-1"),
+            pack_id: "cis-benchmarks".to_owned(),
+            pack_version: "8.0".to_owned(),
+            check_id: "CIS-CHECK-01".to_owned(),
+            collected_at_rfc3339: "2026-12-15T10:00:00Z".to_owned(),
+            signer: "agent-a-01".to_owned(),
+            signature_algorithm: "ml-dsa-65".to_owned(),
+            mappings: vec![ControlMapping {
+                framework: "CIS".to_owned(),
+                framework_version: "8.0".to_owned(),
+                control_id: "CIS-8.0-1.1".to_owned(),
+                mapping_version: "1.0".to_owned(),
+            }],
+            status: ComplianceCheckStatus::Pass,
+        };
+        assert!(
+            project_evidence_02_compliance_assessment(
+                &cis_check_a,
+                &cis_token_a,
+                &[],
+                TEST_NOW_EPOCH
+            )
+            .is_ok()
+        );
+        assert!(
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_1,
+                tenant_a(),
+                "2026-12-15T10:05:00Z",
+                TEST_NOW_EPOCH,
+                std::slice::from_ref(&cis_check_a),
+                std::slice::from_ref(&cis_token_a),
+            )
+            .is_ok()
+        );
+
+        let cis_check_b = ComplianceCheckInput {
+            tenant_id: tenant_b.clone(),
+            ..cis_check_a.clone()
+        };
+        assert_eq!(
+            project_evidence_02_compliance_assessment(
+                &cis_check_b,
+                &cis_token_a,
+                &[],
+                TEST_NOW_EPOCH
+            ),
+            Err(PolicyError::CrossTenantViolation)
+        );
+        assert_eq!(
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_1,
+                tenant_b.clone(),
+                "2026-12-15T10:05:00Z",
+                TEST_NOW_EPOCH,
+                std::slice::from_ref(&cis_check_b),
+                std::slice::from_ref(&cis_token_a),
+            ),
+            Err(PolicyError::CrossTenantViolation)
+        );
+        let hds_check_b = ComplianceCheckInput {
+            record_id: "rec-hds-crosswalk-b".to_owned(),
+            tenant_id: tenant_b,
+            pack_id: "hds-referentiel".to_owned(),
+            pack_version: "2.0".to_owned(),
+            mappings: vec![ControlMapping {
+                framework: "HDS".to_owned(),
+                framework_version: "2.0".to_owned(),
+                control_id: "HDS-2.0-ENC-01".to_owned(),
+                mapping_version: "1.0".to_owned(),
+            }],
+            ..cis_check_a
+        };
+        assert_eq!(
+            project_evidence_02_compliance_assessment(
+                &hds_check_b,
+                &hds_shared,
+                std::slice::from_ref(&cis_token_a),
+                TEST_NOW_EPOCH
+            ),
+            Err(PolicyError::CrossTenantViolation)
+        );
+
+        // Defense-in-depth on AdmittedCompliancePack invariants.
+        let Some(cis_spec) = lookup_compliance_pack("cis-benchmarks") else {
+            return Err("cis-benchmarks must exist in catalog".into());
+        };
+        let bad_csa_no_tenant = AdmittedCompliancePack {
+            spec: cis_spec,
+            rights_record_id: "rights-bad-csa-1".to_owned(),
+            tenant_id: None,
+            issued_at_epoch_seconds: TEST_ISSUED_EPOCH,
+            expires_at_epoch_seconds: Some(TEST_EXPIRY_EPOCH),
+            third_party_prose_redistributable: false,
+            inspected_control_manifest_digest: cis_manifest_digest,
+            inspected_control_ids: cis_token_a.inspected_control_ids().clone(),
+        };
+        assert!(matches!(
+            bad_csa_no_tenant.verify_tenant(&tenant_a()),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let bad_csa_no_expiry = AdmittedCompliancePack {
+            tenant_id: Some(tenant_a()),
+            expires_at_epoch_seconds: None,
+            ..bad_csa_no_tenant.clone()
+        };
+        assert!(matches!(
+            bad_csa_no_expiry.verify_active_at(TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let bad_zero_issued = AdmittedCompliancePack {
+            tenant_id: Some(tenant_a()),
+            issued_at_epoch_seconds: 0,
+            expires_at_epoch_seconds: Some(TEST_EXPIRY_EPOCH),
+            ..bad_csa_no_tenant.clone()
+        };
+        assert!(matches!(
+            bad_zero_issued.verify_active_at(TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let bad_exp_le_issued = AdmittedCompliancePack {
+            tenant_id: Some(tenant_a()),
+            issued_at_epoch_seconds: TEST_ISSUED_EPOCH,
+            expires_at_epoch_seconds: Some(TEST_ISSUED_EPOCH),
+            ..bad_csa_no_tenant
+        };
+        assert!(matches!(
+            bad_exp_le_issued.verify_active_at(TEST_ISSUED_EPOCH - 1),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(matches!(
+            bad_exp_le_issued.verify_active_at(TEST_ISSUED_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Latin-1 letter confusables (Æ/æ, Ð/ð, Þ/þ, ß) and leetspeak digits (5/7/8) are folded
+        // without silently dropping to separators.
+        for bad in [
+            "HDS ACCREÐITED",
+            "hds accreðited",
+            "VALIÐATED",
+            "ENÐORSED",
+            "ÆCCREDITED",
+            "æccredited",
+            "PAßED",
+            "PA55ED",
+            "CER7IFIED",
+            "CERTIFÞ",
+            "certifþ",
+            "AÞÞROVED",
+            "LAßELISE",
+            "LA8ELISE",
+        ] {
+            assert!(
+                matches!(
+                    render_permitted_claim(
+                        "hds-referentiel",
+                        PermittedClaimTemplate::AuditEvidenceSupport,
+                        false,
+                        Some(bad),
+                    ),
+                    Err(PolicyError::ComplianceAdmissionDenied(_))
+                ),
+                "expected Latin-1 confusable qualifier `{bad}` to be rejected"
+            );
+        }
+        for ch in '\u{0080}'..='\u{017F}' {
+            if is_admitted_qualifier_char(ch) {
+                for folded in [fold_qualifier_primary(ch), fold_qualifier_visual(ch)] {
+                    match folded {
+                        FoldedQualifier::Ascii(c) => {
+                            assert!(
+                                c.is_ascii_lowercase(),
+                                "admitted Latin-1 char `{ch}` must fold to lowercase ASCII, got `{c}`"
+                            );
+                        }
+                        FoldedQualifier::Str(s) => {
+                            assert!(
+                                !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase()),
+                                "admitted Latin-1 char `{ch}` must fold to non-empty lowercase ASCII, got `{s}`"
+                            );
+                        }
+                        FoldedQualifier::Separator => {
+                            return Err(format!(
+                                "admitted Latin-1 char `{ch}` must never silently fold to a separator"
+                            )
+                            .into());
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
