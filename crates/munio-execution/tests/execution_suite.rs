@@ -67,13 +67,13 @@ use munio_execution::connector::{
     IndependentVerifierPlacement, MAX_BOUND_CREDENTIAL_LIFETIME_SECS,
     MAX_INDEPENDENT_VERIFIER_LIFETIME_SECS, NegotiatedTransportProperties,
     OperationAuthorizationKey, OperationAuthorizationRecord, OperationAuthorizationStatus,
-    PostconditionResult, RebootCheckpointUpdate, ReconciliationDecisionRecord,
-    RuntimeProgressWatermark, RuntimeTransitionCommit, SSH_PQ_KEX_LATTICE_ONLY,
-    SSH_PQ_KEX_PREFERRED, StepPermitReplayKey, StepPermitReservation, TlsVersion,
-    TransportAppraisalContext, TransportAppraisalInput, VerifiedIndependentVerifier,
+    PostconditionResult, RebootBootObservation, RebootCheckpointUpdate,
+    ReconciliationDecisionRecord, RuntimeProgressWatermark, RuntimeTransitionCommit,
+    SSH_PQ_KEX_LATTICE_ONLY, SSH_PQ_KEX_PREFERRED, StepPermitReplayKey, StepPermitReservation,
+    TlsVersion, TransportAppraisalContext, TransportAppraisalInput, VerifiedIndependentVerifier,
     VerifiedTransportAppraisal, appraise_transport_floor, encode_independent_verifier_subject,
     enforce_independent_verifier, execute_agentless_step, is_admitted_ssh_exception_kex,
-    is_admitted_tls_exception_floor, is_admitted_tls_hybrid_pq,
+    is_admitted_tls_exception_floor, is_admitted_tls_hybrid_pq, resume_agentless_reboot,
 };
 use munio_execution::error::{
     ExecutionError, LIMIT_AUTH_AGENTLESS, LIMIT_SSH_PQ, LIMIT_WINRM_LEGACY_MECH, LIMIT_WINRM_PQ,
@@ -284,6 +284,16 @@ fn digest_of(label: &[u8]) -> Result<Sha512Digest, Box<dyn std::error::Error>> {
 
 fn cap_set(items: &[&str]) -> BTreeSet<String> {
     items.iter().map(|s| String::from(*s)).collect()
+}
+
+const fn zero_epoch_floors() -> TrustedEpochFloors {
+    TrustedEpochFloors {
+        min_recovery_generation: 0,
+        min_trust_epoch: 0,
+        min_revocation_epoch: 0,
+        min_profile_epoch: 0,
+        min_key_set_epoch: 0,
+    }
 }
 
 fn sample_lease(
@@ -795,10 +805,17 @@ fn drive_step_via_connector(
         now_unix,
         transport_exception: None,
         legacy_mechanism_exception: None,
+        min_epochs: zero_epoch_floors(),
     };
 
     let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
-    let (iv_trusted, iv_signing) = make_delivery_keys(suite);
+    let (iv_trusted, iv_signing) = make_independent_verifier_keys(suite);
+    let (iv_mgmt_disjoint, _) = make_delivery_keys(suite);
+    let iv_approver_disjoint = vec![TrustedComponentKey {
+        algorithm: iv_trusted[0].algorithm.clone(),
+        key_id: String::from("helper-approver-disjoint-0"),
+        public_key: vec![0xE1; 32],
+    }];
     let iv_placement = IndependentVerifierPlacement::OperatorHostedIndependent {
         verifier_id: String::from("iv-helper-01"),
     };
@@ -816,7 +833,7 @@ fn drive_step_via_connector(
         iv_expires,
     )?;
     let iv_env = TestVerifier::sign_envelope(
-        SignatureDomain::TenantAuthorization,
+        SignatureDomain::IndependentVerifierAuthorization,
         suite,
         iv_subj,
         &iv_signing,
@@ -830,8 +847,8 @@ fn drive_step_via_connector(
         expected_trust_root: None,
         observed_assurance_label: None,
         trusted_keys: &iv_trusted,
-        disallowed_management_keys: &[],
-        disallowed_approver_keys: &[],
+        disallowed_management_keys: &iv_mgmt_disjoint,
+        disallowed_approver_keys: &iv_approver_disjoint,
         signature_verifier: &TestVerifier,
     };
     let iv = VerifiedIndependentVerifier::verify(
@@ -1055,6 +1072,11 @@ fn make_verified_independent_verifier(
 ) -> Result<VerifiedIndependentVerifier, Box<dyn std::error::Error>> {
     let (trusted, signing) = make_independent_verifier_keys(suite);
     let (mgmt_keys, _) = make_delivery_keys(suite);
+    let approver_keys = vec![TrustedComponentKey {
+        algorithm: trusted[0].algorithm.clone(),
+        key_id: String::from("helper-disjoint-approver-key-0"),
+        public_key: vec![0xE2; 32],
+    }];
     let subject = encode_independent_verifier_subject(
         tenant_id,
         operation_id,
@@ -1067,7 +1089,7 @@ fn make_verified_independent_verifier(
         expires_at_unix,
     )?;
     let env = TestVerifier::sign_envelope(
-        SignatureDomain::TenantAuthorization,
+        SignatureDomain::IndependentVerifierAuthorization,
         suite,
         subject,
         &signing,
@@ -1082,7 +1104,7 @@ fn make_verified_independent_verifier(
         observed_assurance_label: None,
         trusted_keys: &trusted,
         disallowed_management_keys: &mgmt_keys,
-        disallowed_approver_keys: &[],
+        disallowed_approver_keys: &approver_keys,
         signature_verifier: &TestVerifier,
     };
     Ok(VerifiedIndependentVerifier::verify(
@@ -2833,6 +2855,7 @@ fn connector_profile_transports_floors_and_exceptions() -> TestResult {
         ImpactClass::StandardChange,
         Some(plan_d),
         None,
+        exc_min_epochs,
         issued,
     )?;
     plan_exc.validate_for_step(
@@ -2842,6 +2865,7 @@ fn connector_profile_transports_floors_and_exceptions() -> TestResult {
         ImpactClass::Observe,
         Some(plan_d),
         None,
+        exc_min_epochs,
         exact_max_exp - 1,
     )?;
     assert!(matches!(
@@ -2852,7 +2876,8 @@ fn connector_profile_transports_floors_and_exceptions() -> TestResult {
             ImpactClass::Observe,
             Some(plan_d),
             None,
-            issued
+            exc_min_epochs,
+            issued,
         ),
         Err(ExecutionError::CryptoProfileUnavailable { .. })
     ));
@@ -2864,7 +2889,8 @@ fn connector_profile_transports_floors_and_exceptions() -> TestResult {
             ImpactClass::Observe,
             Some(plan_d),
             None,
-            issued
+            exc_min_epochs,
+            issued,
         ),
         Err(ExecutionError::CryptoProfileUnavailable { .. })
     ));
@@ -2876,7 +2902,8 @@ fn connector_profile_transports_floors_and_exceptions() -> TestResult {
             ImpactClass::Observe,
             Some(plan_d),
             None,
-            issued - 1
+            exc_min_epochs,
+            issued - 1,
         ),
         Err(ExecutionError::CryptoProfileUnavailable { .. })
     ));
@@ -2888,7 +2915,8 @@ fn connector_profile_transports_floors_and_exceptions() -> TestResult {
             ImpactClass::Observe,
             Some(plan_d),
             None,
-            exact_max_exp
+            exc_min_epochs,
+            exact_max_exp,
         ),
         Err(ExecutionError::CryptoProfileUnavailable { .. })
     ));
@@ -2900,7 +2928,8 @@ fn connector_profile_transports_floors_and_exceptions() -> TestResult {
             ImpactClass::Destructive,
             Some(plan_d),
             None,
-            issued
+            exc_min_epochs,
+            issued,
         ),
         Err(ExecutionError::CryptoProfileUnavailable { .. })
     ));
@@ -2912,7 +2941,8 @@ fn connector_profile_transports_floors_and_exceptions() -> TestResult {
             ImpactClass::StandardChange,
             Some(other_d),
             None,
-            issued
+            exc_min_epochs,
+            issued,
         ),
         Err(ExecutionError::CryptoProfileUnavailable { .. })
     ));
@@ -2943,6 +2973,7 @@ fn connector_profile_transports_floors_and_exceptions() -> TestResult {
         ImpactClass::Observe,
         None,
         Some(&auth_target_set),
+        exc_min_epochs,
         issued,
     )?;
     // Out-of-set target MUST fail closed even with a matching AuthorizedTargetSet digest.
@@ -2954,6 +2985,7 @@ fn connector_profile_transports_floors_and_exceptions() -> TestResult {
             ImpactClass::Observe,
             None,
             Some(&auth_target_set),
+            exc_min_epochs,
             issued,
         ),
         Err(ExecutionError::CryptoProfileUnavailable { .. })
@@ -2966,6 +2998,7 @@ fn connector_profile_transports_floors_and_exceptions() -> TestResult {
             ImpactClass::Observe,
             None,
             Some(&other_target_set),
+            exc_min_epochs,
             issued,
         ),
         Err(ExecutionError::CryptoProfileUnavailable { .. })
@@ -3282,6 +3315,7 @@ fn connector_profile_transports_floors_and_exceptions() -> TestResult {
         "host-01",
         "srv-01.example:22",
         ImpactClass::StandardChange,
+        exc_min_epochs,
         issued,
     )?;
     leg.validate_active(
@@ -3290,6 +3324,7 @@ fn connector_profile_transports_floors_and_exceptions() -> TestResult {
         "host-01",
         "srv-01.example:22",
         ImpactClass::Observe,
+        exc_min_epochs,
         exact_max_exp - 1,
     )?;
     assert!(matches!(
@@ -3299,6 +3334,7 @@ fn connector_profile_transports_floors_and_exceptions() -> TestResult {
             "host-01",
             "srv-01.example:22",
             ImpactClass::StandardChange,
+            exc_min_epochs,
             issued,
         ),
         Err(ExecutionError::CryptoProfileUnavailable { .. })
@@ -3310,6 +3346,7 @@ fn connector_profile_transports_floors_and_exceptions() -> TestResult {
             "host-01",
             "srv-01.example:22",
             ImpactClass::StandardChange,
+            exc_min_epochs,
             issued,
         ),
         Err(ExecutionError::CryptoProfileUnavailable { .. })
@@ -3321,6 +3358,7 @@ fn connector_profile_transports_floors_and_exceptions() -> TestResult {
             "host-01",
             "srv-01.example:22",
             ImpactClass::StandardChange,
+            exc_min_epochs,
             issued - 1,
         ),
         Err(ExecutionError::CryptoProfileUnavailable { .. })
@@ -3332,6 +3370,7 @@ fn connector_profile_transports_floors_and_exceptions() -> TestResult {
             "host-01",
             "srv-01.example:22",
             ImpactClass::StandardChange,
+            exc_min_epochs,
             exact_max_exp,
         ),
         Err(ExecutionError::CryptoProfileUnavailable { .. })
@@ -4983,6 +5022,7 @@ fn transport_floor_appraisal_host_key_pinning_and_independent_verifier() -> Test
         now_unix: now,
         transport_exception: None,
         legacy_mechanism_exception: None,
+        min_epochs: zero_epoch_floors(),
     };
     let api_res = appraise_transport_floor(&api_prof, &api_ok_obs, &api_ctx)?;
     assert_eq!(api_res.transport(), ConnectorTransport::Api);
@@ -5749,6 +5789,7 @@ fn transport_floor_appraisal_host_key_pinning_and_independent_verifier() -> Test
         now_unix: now,
         transport_exception: None,
         legacy_mechanism_exception: None,
+        min_epochs: zero_epoch_floors(),
     };
     let w_pq = appraise_transport_floor(&winrm_prof, &api_ok_obs, &winrm_ctx_no_exc)?;
     assert_eq!(w_pq.transport(), ConnectorTransport::WinRmHttps);
@@ -5870,6 +5911,7 @@ fn transport_floor_appraisal_host_key_pinning_and_independent_verifier() -> Test
         now_unix: now,
         transport_exception: None,
         legacy_mechanism_exception: None,
+        min_epochs: zero_epoch_floors(),
     };
     assert!(matches!(
         appraise_transport_floor(&krb_prof, &api_ok_obs, &krb_ctx_missing),
@@ -5952,6 +5994,7 @@ fn transport_floor_appraisal_host_key_pinning_and_independent_verifier() -> Test
         now_unix: now,
         transport_exception: None,
         legacy_mechanism_exception: None,
+        min_epochs: zero_epoch_floors(),
     };
 
     let ssh_prof = ConnectorProfile::new(
@@ -6033,6 +6076,7 @@ fn transport_floor_appraisal_host_key_pinning_and_independent_verifier() -> Test
     ));
     let ssh_ctx_bad_leg = TransportAppraisalContext {
         legacy_mechanism_exception: Some(&ssh_leg_other),
+        min_epochs: zero_epoch_floors(),
         ..ssh_ctx
     };
     assert!(matches!(
@@ -6042,6 +6086,7 @@ fn transport_floor_appraisal_host_key_pinning_and_independent_verifier() -> Test
 
     let ssh_ctx_leg = TransportAppraisalContext {
         legacy_mechanism_exception: Some(&ssh_leg),
+        min_epochs: zero_epoch_floors(),
         ..ssh_ctx
     };
     // Missing presented key or mismatched host key fail even with legacy exception.
@@ -6558,6 +6603,7 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
         now_unix: now,
         transport_exception: None,
         legacy_mechanism_exception: None,
+        min_epochs: zero_epoch_floors(),
     };
     let make_verifier_for_permit = |permit: &ConsumedExecutionPermit| -> Result<
         VerifiedIndependentVerifier,
@@ -8295,6 +8341,7 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
         now_unix: now,
         transport_exception: Some(&ssh_exc_uncert),
         legacy_mechanism_exception: None,
+        min_epochs: zero_epoch_floors(),
     };
     let obs_cred_uncert = BoundCredential::new(
         t.clone(),
@@ -10419,6 +10466,7 @@ fn agentless_post_acquire_toctou_and_auth_bounds_enforcement() -> TestResult {
         now_unix: now,
         transport_exception: None,
         legacy_mechanism_exception: None,
+        min_epochs: zero_epoch_floors(),
     };
 
     // 1. Sealed permit MUST reject AgentlessStepInput with sealed_refs: None before acquire().
@@ -13787,6 +13835,7 @@ fn post_acquire_negotiated_properties_and_agent_challenge_replay() -> TestResult
         now_unix: now,
         transport_exception: None,
         legacy_mechanism_exception: None,
+        min_epochs: zero_epoch_floors(),
     };
     let pa_cred_digest = digest_of(b"pa-cred")?;
     let make_cred_for =
@@ -13956,7 +14005,10 @@ fn post_acquire_negotiated_properties_and_agent_challenge_replay() -> TestResult
         now + 900,
         env.policy.policy_digest(),
         env.snapshot.snapshot_digest(),
-        TrustedEpochFloors::from_policy(&env.policy),
+        TrustedEpochFloors {
+            min_recovery_generation: 2,
+            ..TrustedEpochFloors::from_policy(&env.policy)
+        },
         None,
         None,
         SignatureDomain::ExecutionException,
@@ -13992,6 +14044,7 @@ fn post_acquire_negotiated_properties_and_agent_challenge_replay() -> TestResult
     let ctx_leg_ok = TransportAppraisalContext {
         plan_digest: Some(leg_plan_d),
         legacy_mechanism_exception: Some(&leg_verified),
+        min_epochs: zero_epoch_floors(),
         ..appraisal_ctx
     };
     let mut c_leg_unbound = PostAcquireConnector {
@@ -14011,6 +14064,7 @@ fn post_acquire_negotiated_properties_and_agent_challenge_replay() -> TestResult
     let mut rt_leg_unbound = make_rt(&p_leg_unbound, &mut ledger)?;
     let ctx_leg_unbound = TransportAppraisalContext {
         legacy_mechanism_exception: Some(&leg_verified),
+        min_epochs: zero_epoch_floors(),
         ..appraisal_ctx
     };
     assert!(matches!(
@@ -15013,6 +15067,7 @@ fn destructive_effect_guard_blocks_fresh_lease_until_reconciled_and_blocks_irrev
         now_unix: now + 5,
         transport_exception: None,
         legacy_mechanism_exception: None,
+        min_epochs: zero_epoch_floors(),
     };
     let dg_cred_digest = digest_of(b"dg-cred")?;
     let make_dg_cred = |op_id: &str, lease_id: &str| -> Result<BoundCredential, ExecutionError> {
@@ -18793,6 +18848,7 @@ fn agentless_runtime_permit_field_mismatches_and_prestart_abort_recovery() -> Te
         now_unix: now - 3,
         transport_exception: None,
         legacy_mechanism_exception: None,
+        min_epochs: zero_epoch_floors(),
     };
     let make_ag_verifier =
         |permit: &ConsumedExecutionPermit| -> Result<VerifiedIndependentVerifier, Box<dyn std::error::Error>> {
@@ -20778,6 +20834,7 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
             now_unix: now,
             transport_exception: None,
             legacy_mechanism_exception: None,
+            min_epochs: zero_epoch_floors(),
         };
         let mut provider = ScriptedContextProvider {
             fail_on_call: match gate {
@@ -22718,6 +22775,7 @@ fn runtime_monotonic_timestamps_and_state_recording_failure_surfacing() -> TestR
         now_unix: now,
         transport_exception: None,
         legacy_mechanism_exception: None,
+        min_epochs: zero_epoch_floors(),
     };
     let iv_fb = make_verified_independent_verifier(
         &t,
@@ -22804,6 +22862,7 @@ fn runtime_monotonic_timestamps_and_state_recording_failure_surfacing() -> TestR
         now_unix: now,
         transport_exception: None,
         legacy_mechanism_exception: None,
+        min_epochs: zero_epoch_floors(),
     };
     let iv_srf = make_verified_independent_verifier(
         &t,
@@ -22884,6 +22943,7 @@ fn runtime_monotonic_timestamps_and_state_recording_failure_surfacing() -> TestR
         now_unix: now,
         transport_exception: None,
         legacy_mechanism_exception: None,
+        min_epochs: zero_epoch_floors(),
     };
     let iv_pf = make_verified_independent_verifier(
         &t,
@@ -23819,6 +23879,7 @@ fn permit_commit_atomicity_release_errors_and_start_reconciliation() -> TestResu
             now_unix: now,
             transport_exception: None,
             legacy_mechanism_exception: None,
+            min_epochs: zero_epoch_floors(),
         };
         let input = AgentlessStepInput {
             target_id: String::from("host:rec-01"),
@@ -23925,6 +23986,7 @@ fn permit_commit_atomicity_release_errors_and_start_reconciliation() -> TestResu
             now_unix: now,
             transport_exception: None,
             legacy_mechanism_exception: None,
+            min_epochs: zero_epoch_floors(),
         };
         let input = AgentlessStepInput {
             target_id: String::from("host:rec-01"),
@@ -24032,6 +24094,7 @@ fn permit_commit_atomicity_release_errors_and_start_reconciliation() -> TestResu
             now_unix: now,
             transport_exception: None,
             legacy_mechanism_exception: None,
+            min_epochs: zero_epoch_floors(),
         };
         let input = AgentlessStepInput {
             target_id: String::from("host:rec-01"),
@@ -25967,6 +26030,7 @@ fn agentless_target_binding_profile_quorum_replay_and_stage_abort_invariants() -
         now_unix: now,
         transport_exception: None,
         legacy_mechanism_exception: None,
+        min_epochs: zero_epoch_floors(),
     };
     let mut provider = StaticDispatchProvider(snap_ok.clone());
     assert!(matches!(
@@ -26283,12 +26347,14 @@ fn agentless_target_binding_profile_quorum_replay_and_stage_abort_invariants() -
         SignatureDomain::ExecutionException,
     )?;
     let verified_leg = verify_legacy_exception_fixture(leg_rec, &q_env, suite, now, 98_600)?;
+    let reg_min_epochs = TrustedEpochFloors::from_policy(&q_env.policy);
     verified_leg.validate_active(
         &t,
         ConnectorTransport::Ssh,
         "host:reg-01",
         "srv-reg.example.invalid:22",
         ImpactClass::Destructive,
+        reg_min_epochs,
         now,
     )?;
     assert!(
@@ -26299,6 +26365,7 @@ fn agentless_target_binding_profile_quorum_replay_and_stage_abort_invariants() -
                 "host:reg-01",
                 "srv-reg.example.invalid:22",
                 ImpactClass::Observe,
+                reg_min_epochs,
                 now,
             )
             .is_err()
@@ -26311,6 +26378,7 @@ fn agentless_target_binding_profile_quorum_replay_and_stage_abort_invariants() -
                 "host:other",
                 "srv-reg.example.invalid:22",
                 ImpactClass::Observe,
+                reg_min_epochs,
                 now,
             )
             .is_err()
@@ -26323,6 +26391,7 @@ fn agentless_target_binding_profile_quorum_replay_and_stage_abort_invariants() -
                 "host:reg-01",
                 "srv-other.example.invalid:22",
                 ImpactClass::Observe,
+                reg_min_epochs,
                 now,
             )
             .is_err()
@@ -26335,6 +26404,7 @@ fn agentless_target_binding_profile_quorum_replay_and_stage_abort_invariants() -
                 "host:reg-01",
                 "srv-reg.example.invalid:22",
                 ImpactClass::Observe,
+                reg_min_epochs,
                 now + 600,
             )
             .is_err()
@@ -26383,6 +26453,7 @@ fn agentless_target_binding_profile_quorum_replay_and_stage_abort_invariants() -
     let appraisal_no_leg_bind = TransportAppraisalContext {
         plan_digest: Some(pd_no_leg_bind),
         legacy_mechanism_exception: Some(&verified_leg),
+        min_epochs: zero_epoch_floors(),
         ..appraisal_no_bind
     };
     assert!(matches!(
@@ -26440,6 +26511,7 @@ fn agentless_target_binding_profile_quorum_replay_and_stage_abort_invariants() -
     let appraisal_leg = TransportAppraisalContext {
         plan_digest: Some(pd_unlisted),
         legacy_mechanism_exception: Some(&verified_leg),
+        min_epochs: zero_epoch_floors(),
         ..appraisal_no_bind
     };
     assert!(matches!(
@@ -26499,6 +26571,7 @@ fn agentless_target_binding_profile_quorum_replay_and_stage_abort_invariants() -
     let appraisal_leg_ok = TransportAppraisalContext {
         plan_digest: Some(pd_listed),
         legacy_mechanism_exception: Some(&verified_leg),
+        min_epochs: zero_epoch_floors(),
         ..appraisal_no_bind
     };
     let (final_state, ev_opt) = execute_agentless_step(
@@ -27414,11 +27487,16 @@ fn verified_independent_verifier_disjoint_keys_and_bounds() -> TestResult {
         now + 600,
     )?;
     let env_ok = TestVerifier::sign_envelope(
-        SignatureDomain::TenantAuthorization,
+        SignatureDomain::IndependentVerifierAuthorization,
         suite,
         subject,
         &iv_signing,
     )?;
+    let approver_disjoint = vec![TrustedComponentKey {
+        algorithm: iv_trusted[0].algorithm.clone(),
+        key_id: String::from("approver-disjoint-kid-0"),
+        public_key: vec![0xD3; 32],
+    }];
 
     // Overlap by key_id OR by public_key must fail closed.
     for overlapping in [&mgmt_same_key_id, &mgmt_same_pubkey] {
@@ -27432,7 +27510,7 @@ fn verified_independent_verifier_disjoint_keys_and_bounds() -> TestResult {
             observed_assurance_label: None,
             trusted_keys: &iv_trusted,
             disallowed_management_keys: overlapping,
-            disallowed_approver_keys: &[],
+            disallowed_approver_keys: &approver_disjoint,
             signature_verifier: &TestVerifier,
         };
         assert!(matches!(
@@ -27466,7 +27544,7 @@ fn verified_independent_verifier_disjoint_keys_and_bounds() -> TestResult {
         observed_assurance_label: None,
         trusted_keys: &iv_trusted,
         disallowed_management_keys: &mgmt_disjoint,
-        disallowed_approver_keys: &[],
+        disallowed_approver_keys: &approver_disjoint,
         signature_verifier: &TestVerifier,
     };
 
@@ -27529,7 +27607,7 @@ fn verified_independent_verifier_disjoint_keys_and_bounds() -> TestResult {
         now + 600,
     )?;
     let ts_env = TestVerifier::sign_envelope(
-        SignatureDomain::TenantAuthorization,
+        SignatureDomain::IndependentVerifierAuthorization,
         suite,
         ts_subject,
         &iv_signing,
@@ -27928,6 +28006,7 @@ fn tls_exception_floor_and_state_recording_refusal_code_boundaries() -> TestResu
         now_unix: now,
         transport_exception: Some(&winrm_exc),
         legacy_mechanism_exception: None,
+        min_epochs: zero_epoch_floors(),
     };
     let ok_tls12 = appraise_transport_floor(
         &winrm_prof,
@@ -28211,6 +28290,7 @@ fn runtime_progress_watermark_durable_reboot_checkpoint_and_history_cap() -> Tes
                 attempt: 1,
                 pre_reboot_boot_digest: pre_boot,
                 created_at_unix: now,
+                resume_binding_digest: None,
             }
         ),
         Err(ExecutionError::Validation(_))
@@ -28223,6 +28303,7 @@ fn runtime_progress_watermark_durable_reboot_checkpoint_and_history_cap() -> Tes
                 attempt: 0,
                 pre_reboot_boot_digest: pre_boot,
                 created_at_unix: now,
+                resume_binding_digest: None,
             }
         ),
         Err(ExecutionError::Validation(_))
@@ -28552,6 +28633,7 @@ fn agentless_post_execution_and_post_verification_horizon_and_isolated_mismatche
         now_unix: now,
         transport_exception: None,
         legacy_mechanism_exception: None,
+        min_epochs: zero_epoch_floors(),
     };
     let step_input = AgentlessStepInput {
         target_id: String::from("host-01"),
@@ -31043,6 +31125,7 @@ fn transport_exception_store_cas_host_ipc_and_verifier_hardening_invariants() ->
         now_unix: now,
         transport_exception: Some(&ssh_exc),
         legacy_mechanism_exception: None,
+        min_epochs: zero_epoch_floors(),
     };
     assert!(matches!(
         appraise_transport_floor(
@@ -31873,6 +31956,7 @@ fn transport_exception_store_cas_host_ipc_and_verifier_hardening_invariants() ->
         now_unix: now,
         transport_exception: Some(&post_exc),
         legacy_mechanism_exception: None,
+        min_epochs: zero_epoch_floors(),
     };
     let post_input = AgentlessStepInput {
         target_id: String::from("host-kex-01"),
@@ -32010,11 +32094,16 @@ fn transport_exception_store_cas_host_ipc_and_verifier_hardening_invariants() ->
         now + 300,
     )?;
     let iv_env = TestVerifier::sign_envelope(
-        SignatureDomain::TenantAuthorization,
+        SignatureDomain::IndependentVerifierAuthorization,
         suite,
         iv_subj,
         &iv_signing,
     )?;
+    let disjoint_mgmt_keys = vec![TrustedComponentKey {
+        algorithm: iv_trusted[0].algorithm.clone(),
+        key_id: String::from("totally-disjoint-mgmt-kid"),
+        public_key: vec![0xCC; 32],
+    }];
     let overlap_by_kid = vec![TrustedComponentKey {
         algorithm: iv_trusted[0].algorithm.clone(),
         key_id: iv_trusted[0].key_id.clone(),
@@ -32034,7 +32123,7 @@ fn transport_exception_store_cas_host_ipc_and_verifier_hardening_invariants() ->
         expected_trust_root: None,
         observed_assurance_label: None,
         trusted_keys: &iv_trusted,
-        disallowed_management_keys: &[],
+        disallowed_management_keys: &disjoint_mgmt_keys,
         disallowed_approver_keys: &overlap_by_kid,
         signature_verifier: &TestVerifier,
     };
@@ -33009,6 +33098,7 @@ fn hardening_rehydrate_lease_ipc_and_verifier_bindings() -> TestResult {
             now_unix: now,
             transport_exception: None,
             legacy_mechanism_exception: None,
+            min_epochs: zero_epoch_floors(),
         };
         let step_input = AgentlessStepInput {
             target_id: String::from("host-iv-01"),
@@ -34336,6 +34426,7 @@ fn connector_early_mismatch_aborts_unstarted_destructive_guard_safely() -> TestR
         now_unix: now,
         transport_exception: None,
         legacy_mechanism_exception: None,
+        min_epochs: zero_epoch_floors(),
     };
     let cred = BoundCredential::new(
         t.clone(),
@@ -35675,6 +35766,3024 @@ fn rehydrate_non_destructive_reconciliation_and_direct_ledger_guards() -> TestRe
             "committed operation authorization has inconsistent quorum consumption timestamp"
         ))
     ));
+
+    Ok(())
+}
+
+#[test]
+fn exception_epoch_floors_and_independent_verifier_domain_isolation() -> TestResult {
+    let t = tenant_a()?;
+    let now = 1_700_400_000_u64;
+    let host_key = digest_of(b"host-key-epoch-iv")?;
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let q_env = make_quorum_env(&t, suite)?;
+    let requester = default_requester()?;
+    let caps = cap_set(&["cap.agentless"]);
+
+    let target_binding = VerifiedConnectorTargetBinding::new(
+        ConnectorTransport::Ssh,
+        String::from("srv-epoch.example.invalid:22"),
+        Some(host_key),
+    )?
+    .with_transport_exception_id(String::from("exc-epoch-ssh"))?;
+    let plan = sample_plan_for_with_binding(
+        &t,
+        "s-ep",
+        "host-epoch-01",
+        ActionKind::Observe,
+        Some(&target_binding),
+    )?;
+    let plan_d = try_sha512(plan.canonical_bytes())?;
+
+    let base_floors = TrustedEpochFloors {
+        min_recovery_generation: 50,
+        min_trust_epoch: 20,
+        min_revocation_epoch: 30,
+        min_profile_epoch: 10,
+        min_key_set_epoch: 40,
+    };
+
+    // 1. AgentlessTransportException & VerifiedAgentlessTransportException +
+    //    LegacyMechanismException & VerifiedLegacyMechanismException reject stale bounds
+    //    across every TrustedEpochFloors field independently, while accepting exact equality.
+    let trans_exc = AgentlessTransportException::new(
+        String::from("exc-epoch-ssh"),
+        t.clone(),
+        requester.clone(),
+        ConnectorTransport::Ssh,
+        AgentlessExceptionScope::Plan {
+            plan_digest: plan_d,
+        },
+        ImpactClass::StandardChange,
+        now - 30,
+        now + 600,
+        q_env.policy.policy_digest(),
+        q_env.snapshot.snapshot_digest(),
+        base_floors,
+        None,
+        None,
+        SignatureDomain::ExecutionException,
+    )?;
+    let verified_trans =
+        verify_transport_exception_fixture(trans_exc.clone(), &q_env, suite, now, 99_100)?;
+
+    let leg_exc = LegacyMechanismException::new(
+        String::from("leg-epoch-ssh"),
+        t.clone(),
+        requester,
+        ConnectorTransport::Ssh,
+        String::from("host-epoch-01"),
+        String::from("srv-epoch.example.invalid:22"),
+        ImpactClass::StandardChange,
+        LegacyMechanismKind::SshLegacyPeer {
+            legacy_algorithms: vec![String::from("rsa-sha2-256")],
+        },
+        now - 30,
+        now + 600,
+        q_env.policy.policy_digest(),
+        q_env.snapshot.snapshot_digest(),
+        base_floors,
+        None,
+        None,
+        SignatureDomain::ExecutionException,
+    )?;
+    let verified_leg =
+        verify_legacy_exception_fixture(leg_exc.clone(), &q_env, suite, now, 99_200)?;
+
+    // Exact floor equality passes on both raw and verified exception types.
+    trans_exc.validate_for_step(
+        &t,
+        ConnectorTransport::Ssh,
+        "host-epoch-01",
+        ImpactClass::StandardChange,
+        Some(plan_d),
+        None,
+        base_floors,
+        now,
+    )?;
+    verified_trans.validate_for_step(
+        &t,
+        ConnectorTransport::Ssh,
+        "host-epoch-01",
+        ImpactClass::StandardChange,
+        Some(plan_d),
+        None,
+        base_floors,
+        now,
+    )?;
+    leg_exc.validate_active(
+        &t,
+        ConnectorTransport::Ssh,
+        "host-epoch-01",
+        "srv-epoch.example.invalid:22",
+        ImpactClass::StandardChange,
+        base_floors,
+        now,
+    )?;
+    verified_leg.validate_active(
+        &t,
+        ConnectorTransport::Ssh,
+        "host-epoch-01",
+        "srv-epoch.example.invalid:22",
+        ImpactClass::StandardChange,
+        base_floors,
+        now,
+    )?;
+
+    // Raising any single floor by +1 invalidates both exception kinds with EpochRegression.
+    let stale_cases = [
+        TrustedEpochFloors {
+            min_recovery_generation: base_floors.min_recovery_generation + 1,
+            ..base_floors
+        },
+        TrustedEpochFloors {
+            min_trust_epoch: base_floors.min_trust_epoch + 1,
+            ..base_floors
+        },
+        TrustedEpochFloors {
+            min_revocation_epoch: base_floors.min_revocation_epoch + 1,
+            ..base_floors
+        },
+        TrustedEpochFloors {
+            min_profile_epoch: base_floors.min_profile_epoch + 1,
+            ..base_floors
+        },
+        TrustedEpochFloors {
+            min_key_set_epoch: base_floors.min_key_set_epoch + 1,
+            ..base_floors
+        },
+    ];
+    for stricter in stale_cases {
+        assert!(matches!(
+            trans_exc.validate_for_step(
+                &t,
+                ConnectorTransport::Ssh,
+                "host-epoch-01",
+                ImpactClass::StandardChange,
+                Some(plan_d),
+                None,
+                stricter,
+                now,
+            ),
+            Err(ExecutionError::Quorum(
+                ApproverError::EpochRegression { .. }
+            ))
+        ));
+        assert!(matches!(
+            verified_trans.validate_for_step(
+                &t,
+                ConnectorTransport::Ssh,
+                "host-epoch-01",
+                ImpactClass::StandardChange,
+                Some(plan_d),
+                None,
+                stricter,
+                now,
+            ),
+            Err(ExecutionError::Quorum(
+                ApproverError::EpochRegression { .. }
+            ))
+        ));
+        assert!(matches!(
+            leg_exc.validate_active(
+                &t,
+                ConnectorTransport::Ssh,
+                "host-epoch-01",
+                "srv-epoch.example.invalid:22",
+                ImpactClass::StandardChange,
+                stricter,
+                now,
+            ),
+            Err(ExecutionError::Quorum(
+                ApproverError::EpochRegression { .. }
+            ))
+        ));
+        assert!(matches!(
+            verified_leg.validate_active(
+                &t,
+                ConnectorTransport::Ssh,
+                "host-epoch-01",
+                "srv-epoch.example.invalid:22",
+                ImpactClass::StandardChange,
+                stricter,
+                now,
+            ),
+            Err(ExecutionError::Quorum(
+                ApproverError::EpochRegression { .. }
+            ))
+        ));
+    }
+
+    // Direct appraise_transport_floor enforces TransportAppraisalContext::min_epochs for both
+    // transport exceptions and legacy mechanism exceptions.
+    let ssh_prof_both = ConnectorProfile::new(
+        t.clone(),
+        String::from("prof-epoch-ssh-both"),
+        String::from("host-epoch-01"),
+        ConnectorTransport::Ssh,
+        ConnectorTransport::Ssh.required_crypto_floor(),
+        String::from("srv-epoch.example.invalid:22"),
+        Some(host_key),
+        Some(String::from("exc-epoch-ssh")),
+        Some(String::from("leg-epoch-ssh")),
+        1,
+        1,
+    )?;
+    let ssh_prof_trans_only = ConnectorProfile::new(
+        t.clone(),
+        String::from("prof-epoch-ssh"),
+        String::from("host-epoch-01"),
+        ConnectorTransport::Ssh,
+        ConnectorTransport::Ssh.required_crypto_floor(),
+        String::from("srv-epoch.example.invalid:22"),
+        Some(host_key),
+        Some(String::from("exc-epoch-ssh")),
+        None,
+        1,
+        1,
+    )?;
+    let classical_obs = TransportAppraisalInput {
+        tls_version: None,
+        tls_named_group: None,
+        ssh_kex_algorithm: Some(String::from("curve25519-sha256")),
+        presented_host_identity: Some(host_key),
+    };
+    let app_ctx_both_ok = TransportAppraisalContext {
+        tenant_id: &t,
+        crypto_profile: CryptoProfile::HybridDefenseInDepth,
+        target_id: "host-epoch-01",
+        impact_class: ImpactClass::Observe,
+        plan_digest: Some(plan_d),
+        authorized_target_set: None,
+        now_unix: now,
+        min_epochs: base_floors,
+        transport_exception: Some(&verified_trans),
+        legacy_mechanism_exception: Some(&verified_leg),
+    };
+    assert!(appraise_transport_floor(&ssh_prof_both, &classical_obs, &app_ctx_both_ok).is_ok());
+
+    let app_ctx_both_stale = TransportAppraisalContext {
+        min_epochs: TrustedEpochFloors {
+            min_key_set_epoch: base_floors.min_key_set_epoch + 1,
+            ..base_floors
+        },
+        ..app_ctx_both_ok
+    };
+    assert!(matches!(
+        appraise_transport_floor(&ssh_prof_both, &classical_obs, &app_ctx_both_stale),
+        Err(ExecutionError::Quorum(
+            ApproverError::EpochRegression { .. }
+        ))
+    ));
+
+    let app_ctx_ok = TransportAppraisalContext {
+        legacy_mechanism_exception: None,
+        ..app_ctx_both_ok
+    };
+    assert!(appraise_transport_floor(&ssh_prof_trans_only, &classical_obs, &app_ctx_ok).is_ok());
+    let app_ctx_trans_stale = TransportAppraisalContext {
+        min_epochs: TrustedEpochFloors {
+            min_key_set_epoch: base_floors.min_key_set_epoch + 1,
+            ..base_floors
+        },
+        ..app_ctx_ok
+    };
+    assert!(matches!(
+        appraise_transport_floor(&ssh_prof_trans_only, &classical_obs, &app_ctx_trans_stale),
+        Err(ExecutionError::CryptoProfileUnavailable {
+            limit_id: Some(LIMIT_SSH_PQ),
+            ..
+        })
+    ));
+
+    // Live dispatch min_recovery_generation advancement invalidates a previously valid exception
+    // inside execute_agentless_step (both when appraisal_ctx floor exceeds live snapshot AND when
+    // live snapshot exceeds appraisal_ctx floor, pre-acquire and post-acquire).
+    let (delivery_trusted, delivery_signing) = make_delivery_keys(suite);
+    let mut replay = ReplayGuard::new();
+    let mut ledger = InMemoryExecutionPermitLedger::new();
+
+    struct EpochStepConnector {
+        endpoint: String,
+        obs: TransportAppraisalInput,
+        releases: usize,
+    }
+    impl AgentlessConnector for EpochStepConnector {
+        type Session = u32;
+        fn transport(&self) -> ConnectorTransport {
+            ConnectorTransport::Ssh
+        }
+        fn acquire(
+            &mut self,
+            _appraisal: &VerifiedTransportAppraisal,
+            _credential: &BoundCredential,
+        ) -> Result<Self::Session, ExecutionError> {
+            Ok(1)
+        }
+        fn negotiated_properties(
+            &self,
+            _session: &Self::Session,
+        ) -> Result<NegotiatedTransportProperties, ExecutionError> {
+            Ok(NegotiatedTransportProperties {
+                host_endpoint: self.endpoint.clone(),
+                observed: self.obs.clone(),
+                negotiated_ssh_algorithms: Vec::new(),
+            })
+        }
+        fn execute_step(
+            &mut self,
+            _session: &mut Self::Session,
+            _input: &AgentlessStepInput,
+        ) -> Result<ConnectorStepResult, ExecutionError> {
+            Ok(ConnectorStepResult::Applied {
+                evidence_digest: digest_of(b"ev-epoch-applied")
+                    .map_err(|_| ExecutionError::Validation("digest failed"))?,
+            })
+        }
+        fn verify_postcondition(
+            &mut self,
+            _session: &mut Self::Session,
+            _input: &AgentlessStepInput,
+        ) -> Result<PostconditionResult, ExecutionError> {
+            Ok(PostconditionResult::Verified {
+                evidence_digest: digest_of(b"ev-epoch-ok")
+                    .map_err(|_| ExecutionError::Validation("digest failed"))?,
+            })
+        }
+        fn release(&mut self, _session: Self::Session) {
+            self.releases += 1;
+        }
+    }
+    struct VecProvider {
+        snaps: Vec<DispatchHorizonSnapshot>,
+        cursor: usize,
+    }
+    impl DispatchContextProvider for VecProvider {
+        fn sample_dispatch_context(&mut self) -> Result<DispatchHorizonSnapshot, ExecutionError> {
+            let idx = self.cursor.min(self.snaps.len().saturating_sub(1));
+            self.cursor += 1;
+            Ok(self.snaps[idx].clone())
+        }
+    }
+
+    type EpochPermitBundle = (
+        ConsumedExecutionPermit,
+        ExecutionRuntime,
+        BoundCredential,
+        VerifiedIndependentVerifier,
+    );
+    let make_epoch_permit = |op_id: &str,
+                             lease_id: &str,
+                             rec_gen: u64,
+                             replay_store: &mut ReplayGuard,
+                             permit_ledger: &mut InMemoryExecutionPermitLedger|
+     -> Result<EpochPermitBundle, Box<dyn std::error::Error>> {
+        let lease = ExecutionLease::new(
+            String::from(lease_id),
+            t.clone(),
+            String::from(op_id),
+            String::from("s-ep"),
+            String::from("exec-ep"),
+            LeaseEpochState {
+                campaign_epoch: 1,
+                recovery_generation: rec_gen,
+                window: LeaseWindow {
+                    issued_at_unix: now - 30,
+                    expires_at_unix: now + 300,
+                    max_duration_secs: 600,
+                },
+            },
+            30,
+            false,
+        )?;
+        let deliv = sign_delivery_for_work_item(
+            "host-epoch-01",
+            ImpactClass::Observe,
+            plan_d,
+            &lease,
+            &caps,
+            None,
+            suite,
+            &delivery_signing,
+        )?;
+        let wi = WorkItem {
+            tenant_id: t.clone(),
+            operation_id: String::from(op_id),
+            step_id: String::from("s-ep"),
+            target_id: String::from("host-epoch-01"),
+            impact_class: ImpactClass::Observe,
+            origin: WorkItemOrigin::Current,
+            payload: WorkItemPayload::Clear {
+                compiled_plan: plan.clone(),
+            },
+            lease,
+            required_capabilities: caps.clone(),
+            delivery_envelope: deliv,
+        };
+        let verified = verify_work_item(
+            &wi,
+            &WorkItemVerificationContext {
+                local_executor_id: "exec-ep",
+                available_capabilities: &caps,
+                impact_classifier: &ConservativeImpactClassifier,
+                crypto_profile: CryptoProfile::HybridDefenseInDepth,
+                expected_delivery_suite: suite,
+                profile_epoch: 0,
+                profile_selection: None,
+                profile_exception: None,
+                expected_trust_root: None,
+                observed_assurance_label: None,
+                delivery_trusted_keys: &delivery_trusted,
+                signature_verifier: &TestVerifier,
+                now_unix: now,
+                clock_uncertainty_secs: 5,
+                offline: false,
+                offline_elapsed_secs: 0,
+                external_horizon_unix: None,
+                min_campaign_epoch: 1,
+                min_recovery_generation: rec_gen,
+                max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+                safety_verdict: SafetyGateVerdict::Allow,
+                quorum_bundle: None,
+            },
+        )?;
+        let d_ctx = DispatchHorizonContext {
+            local_executor_id: "exec-ep",
+            now_unix: now,
+            clock_uncertainty_secs: 5,
+            offline: false,
+            offline_elapsed_secs: 0,
+            external_horizon_unix: None,
+            min_campaign_epoch: 1,
+            min_recovery_generation: rec_gen,
+            max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+            safety_verdict: SafetyGateVerdict::Allow,
+        };
+        let permit = ConsumedExecutionPermit::consume_for_step(
+            verified,
+            "host-epoch-01",
+            OperationStepKind::NonDestructive,
+            &d_ctx,
+            replay_store,
+            permit_ledger,
+        )?;
+        let mut rt = ExecutionRuntime::from_permit(&permit, permit_ledger)?;
+        let _ = rt.apply_durable(ExecutionEvent::Evaluate, permit_ledger, now)?;
+        let _ = rt.apply_durable(ExecutionEvent::AuthorizeDirectly, permit_ledger, now)?;
+        let _ = rt.apply_durable(ExecutionEvent::IssueLease, permit_ledger, now)?;
+        let cred = BoundCredential::new(
+            t.clone(),
+            String::from(op_id),
+            String::from(lease_id),
+            plan_d,
+            String::from("s-ep"),
+            String::from("host-epoch-01"),
+            now - 10,
+            now + 600,
+            digest_of(b"cred-epoch")?,
+        )?;
+        let iv = make_verified_independent_verifier(
+            &t,
+            plan_d,
+            op_id,
+            "s-ep",
+            Some(lease_id),
+            "host-epoch-01",
+            IndependentVerifierPlacement::OperatorHostedIndependent {
+                verifier_id: String::from("iv-epoch-01"),
+            },
+            now - 10,
+            now + 600,
+            suite,
+        )?;
+        Ok((permit, rt, cred, iv))
+    };
+
+    let step_input = AgentlessStepInput {
+        target_id: String::from("host-epoch-01"),
+        step_id: String::from("s-ep"),
+        impact_class: ImpactClass::Observe,
+        plan_digest: plan_d,
+        sealed_refs: None,
+    };
+
+    // Case A: appraisal_ctx.min_epochs.min_recovery_generation (51) > live snapshot (50) -> rejected.
+    let (p_a, mut rt_a, cred_a, iv_a) =
+        make_epoch_permit("op-ep-a", "lease-ep-a", 50, &mut replay, &mut ledger)?;
+    let mut conn_a = EpochStepConnector {
+        endpoint: String::from("srv-epoch.example.invalid:22"),
+        obs: classical_obs.clone(),
+        releases: 0,
+    };
+    let mut prov_a = VecProvider {
+        snaps: vec![DispatchHorizonSnapshot {
+            local_executor_id: String::from("exec-ep"),
+            now_unix: now,
+            clock_uncertainty_secs: 5,
+            offline: false,
+            offline_elapsed_secs: 0,
+            external_horizon_unix: None,
+            min_campaign_epoch: 1,
+            min_recovery_generation: 50,
+            max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+            safety_verdict: SafetyGateVerdict::Allow,
+        }],
+        cursor: 0,
+    };
+    let ctx_higher_static = TransportAppraisalContext {
+        min_epochs: TrustedEpochFloors {
+            min_recovery_generation: 51,
+            ..base_floors
+        },
+        ..app_ctx_ok
+    };
+    assert!(matches!(
+        execute_agentless_step(
+            &mut conn_a,
+            &ssh_prof_trans_only,
+            &classical_obs,
+            &ctx_higher_static,
+            Some(&iv_a),
+            &cred_a,
+            p_a,
+            &mut prov_a,
+            &step_input,
+            &mut rt_a,
+            &mut ledger,
+        ),
+        Err(ExecutionError::CryptoProfileUnavailable {
+            limit_id: Some(LIMIT_SSH_PQ),
+            ..
+        })
+    ));
+    assert_eq!(conn_a.releases, 0);
+
+    // Case B: live snapshot min_recovery_generation (51) > appraisal_ctx (0) -> rejected pre-acquire.
+    let (p_b, mut rt_b, cred_b, iv_b) =
+        make_epoch_permit("op-ep-b", "lease-ep-b", 51, &mut replay, &mut ledger)?;
+    let mut conn_b = EpochStepConnector {
+        endpoint: String::from("srv-epoch.example.invalid:22"),
+        obs: classical_obs.clone(),
+        releases: 0,
+    };
+    let mut prov_b = VecProvider {
+        snaps: vec![DispatchHorizonSnapshot {
+            local_executor_id: String::from("exec-ep"),
+            now_unix: now,
+            clock_uncertainty_secs: 5,
+            offline: false,
+            offline_elapsed_secs: 0,
+            external_horizon_unix: None,
+            min_campaign_epoch: 1,
+            min_recovery_generation: 51,
+            max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+            safety_verdict: SafetyGateVerdict::Allow,
+        }],
+        cursor: 0,
+    };
+    let ctx_zero_rec = TransportAppraisalContext {
+        min_epochs: TrustedEpochFloors {
+            min_recovery_generation: 0,
+            ..base_floors
+        },
+        ..app_ctx_ok
+    };
+    assert!(matches!(
+        execute_agentless_step(
+            &mut conn_b,
+            &ssh_prof_trans_only,
+            &classical_obs,
+            &ctx_zero_rec,
+            Some(&iv_b),
+            &cred_b,
+            p_b,
+            &mut prov_b,
+            &step_input,
+            &mut rt_b,
+            &mut ledger,
+        ),
+        Err(ExecutionError::CryptoProfileUnavailable {
+            limit_id: Some(LIMIT_SSH_PQ),
+            ..
+        })
+    ));
+
+    // Case C: live snapshot min_recovery_generation advances from 50 -> 51 right after acquire ->
+    // rejected post-acquire (and session released cleanly).
+    let (p_c, mut rt_c, cred_c, iv_c) =
+        make_epoch_permit("op-ep-c", "lease-ep-c", 51, &mut replay, &mut ledger)?;
+    let mut conn_c = EpochStepConnector {
+        endpoint: String::from("srv-epoch.example.invalid:22"),
+        obs: classical_obs.clone(),
+        releases: 0,
+    };
+    let snap_50 = DispatchHorizonSnapshot {
+        local_executor_id: String::from("exec-ep"),
+        now_unix: now,
+        clock_uncertainty_secs: 5,
+        offline: false,
+        offline_elapsed_secs: 0,
+        external_horizon_unix: None,
+        min_campaign_epoch: 1,
+        min_recovery_generation: 50,
+        max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+        safety_verdict: SafetyGateVerdict::Allow,
+    };
+    let snap_51 = DispatchHorizonSnapshot {
+        min_recovery_generation: 51,
+        ..snap_50.clone()
+    };
+    let mut prov_c = VecProvider {
+        snaps: vec![snap_50, snap_51],
+        cursor: 0,
+    };
+    assert!(matches!(
+        execute_agentless_step(
+            &mut conn_c,
+            &ssh_prof_trans_only,
+            &classical_obs,
+            &ctx_zero_rec,
+            Some(&iv_c),
+            &cred_c,
+            p_c,
+            &mut prov_c,
+            &step_input,
+            &mut rt_c,
+            &mut ledger,
+        ),
+        Err(ExecutionError::CryptoProfileUnavailable {
+            limit_id: Some(LIMIT_SSH_PQ),
+            ..
+        })
+    ));
+    assert_eq!(conn_c.releases, 1);
+    assert!(!rt_c.machine().execution_started());
+
+    // 2. VerifiedIndependentVerifier::verify requires dedicated IndependentVerifierAuthorization
+    //    domain and non-empty trusted, disallowed_management, and disallowed_approver key sets.
+    let (iv_trusted, iv_signing) = make_independent_verifier_keys(suite);
+    let (mgmt_disjoint, _) = make_delivery_keys(suite);
+    let approver_disjoint = vec![TrustedComponentKey {
+        algorithm: iv_trusted[0].algorithm.clone(),
+        key_id: String::from("approver-sep-kid-0"),
+        public_key: vec![0xA7; 32],
+    }];
+    let placement = IndependentVerifierPlacement::OperatorHostedIndependent {
+        verifier_id: String::from("iv-domain-sep-01"),
+    };
+    let iv_subj = encode_independent_verifier_subject(
+        &t,
+        "op-iv-dom",
+        "s-iv-dom",
+        Some("lease-iv-dom"),
+        plan_d,
+        "host-epoch-01",
+        &placement,
+        now - 10,
+        now + 600,
+    )?;
+    let env_good_domain = TestVerifier::sign_envelope(
+        SignatureDomain::IndependentVerifierAuthorization,
+        suite,
+        iv_subj.clone(),
+        &iv_signing,
+    )?;
+    let env_wrong_domain = TestVerifier::sign_envelope(
+        SignatureDomain::TenantAuthorization,
+        suite,
+        iv_subj,
+        &iv_signing,
+    )?;
+    let valid_ctx = IndependentVerifierAuthContext {
+        crypto_profile: CryptoProfile::HybridDefenseInDepth,
+        expected_suite: suite,
+        profile_epoch: 0,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: None,
+        observed_assurance_label: None,
+        trusted_keys: &iv_trusted,
+        disallowed_management_keys: &mgmt_disjoint,
+        disallowed_approver_keys: &approver_disjoint,
+        signature_verifier: &TestVerifier,
+    };
+
+    // Wrong domain (TenantAuthorization) is rejected even when keys are valid and disjoint.
+    assert!(matches!(
+        VerifiedIndependentVerifier::verify(
+            t.clone(),
+            String::from("op-iv-dom"),
+            String::from("s-iv-dom"),
+            Some(String::from("lease-iv-dom")),
+            plan_d,
+            String::from("host-epoch-01"),
+            placement.clone(),
+            now - 10,
+            now + 600,
+            &env_wrong_domain,
+            &valid_ctx,
+        ),
+        Err(ExecutionError::DeliverySignature(_))
+    ));
+
+    // Empty trusted_keys, disallowed_management_keys, or disallowed_approver_keys all fail closed.
+    for bad_ctx in [
+        IndependentVerifierAuthContext {
+            trusted_keys: &[],
+            ..valid_ctx
+        },
+        IndependentVerifierAuthContext {
+            disallowed_management_keys: &[],
+            ..valid_ctx
+        },
+        IndependentVerifierAuthContext {
+            disallowed_approver_keys: &[],
+            ..valid_ctx
+        },
+    ] {
+        assert!(matches!(
+            VerifiedIndependentVerifier::verify(
+                t.clone(),
+                String::from("op-iv-dom"),
+                String::from("s-iv-dom"),
+                Some(String::from("lease-iv-dom")),
+                plan_d,
+                String::from("host-epoch-01"),
+                placement.clone(),
+                now - 10,
+                now + 600,
+                &env_good_domain,
+                &bad_ctx,
+            ),
+            Err(ExecutionError::IndependentAuthorizationUnavailable {
+                limit_id: LIMIT_AUTH_AGENTLESS,
+                ..
+            })
+        ));
+    }
+
+    // Valid dedicated domain + non-empty disjoint key sets succeeds cleanly.
+    let verified_iv = VerifiedIndependentVerifier::verify(
+        t,
+        String::from("op-iv-dom"),
+        String::from("s-iv-dom"),
+        Some(String::from("lease-iv-dom")),
+        plan_d,
+        String::from("host-epoch-01"),
+        placement,
+        now - 10,
+        now + 600,
+        &env_good_domain,
+        &valid_ctx,
+    )?;
+    assert_eq!(verified_iv.operation_id(), "op-iv-dom");
+
+    Ok(())
+}
+
+#[test]
+fn durable_reboot_resume_and_poststart_ledger_fault_containment() -> TestResult {
+    let t = tenant_a()?;
+    let now = 1_700_450_000_u64;
+    let host_key = digest_of(b"host-key-reboot-orch")?;
+    let boot_gen_a = digest_of(b"boot-gen-alpha")?;
+    let boot_gen_b = digest_of(b"boot-gen-beta")?;
+    let boot_gen_c = digest_of(b"boot-gen-gamma")?;
+    let ev_applied = digest_of(b"ev-reboot-applied")?;
+    let ev_d = digest_of(b"ev-post-reboot-verified")?;
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let q_env = make_quorum_env(&t, suite)?;
+    let root_binding = q_env.gov.trust_root.binding();
+    let (delivery_trusted, delivery_signing) = make_delivery_keys(suite);
+    let caps = cap_set(&["cap.agentless"]);
+    let mut replay = ReplayGuard::new();
+
+    let target_binding = VerifiedConnectorTargetBinding::new(
+        ConnectorTransport::Ssh,
+        String::from("srv-reb.example.invalid:22"),
+        Some(host_key),
+    )?;
+    let expected_plan = sample_plan_for_with_binding(
+        &t,
+        "s-reb",
+        "host-reb-01",
+        ActionKind::Converge,
+        Some(&target_binding),
+    )?;
+    let plan_d = try_sha512(expected_plan.canonical_bytes())?;
+
+    let profile = ConnectorProfile::new(
+        t.clone(),
+        String::from("prof-reb-ssh"),
+        String::from("host-reb-01"),
+        ConnectorTransport::Ssh,
+        ConnectorTransport::Ssh.required_crypto_floor(),
+        String::from("srv-reb.example.invalid:22"),
+        Some(host_key),
+        None,
+        None,
+        1,
+        1,
+    )?;
+    let pq_obs = TransportAppraisalInput {
+        tls_version: None,
+        tls_named_group: None,
+        ssh_kex_algorithm: Some(String::from(SSH_PQ_KEX_PREFERRED)),
+        presented_host_identity: Some(host_key),
+    };
+    let base_app_ctx = TransportAppraisalContext {
+        tenant_id: &t,
+        crypto_profile: CryptoProfile::HybridDefenseInDepth,
+        target_id: "host-reb-01",
+        impact_class: ImpactClass::Destructive,
+        plan_digest: Some(plan_d),
+        authorized_target_set: None,
+        now_unix: now,
+        min_epochs: zero_epoch_floors(),
+        transport_exception: None,
+        legacy_mechanism_exception: None,
+    };
+    let step_input = AgentlessStepInput {
+        target_id: String::from("host-reb-01"),
+        step_id: String::from("s-reb"),
+        impact_class: ImpactClass::Destructive,
+        plan_digest: plan_d,
+        sealed_refs: None,
+    };
+
+    // Default AgentlessConnector::probe_boot_identity MUST fail closed when unimplemented.
+    struct MinimalConnector {
+        endpoint: String,
+        obs: TransportAppraisalInput,
+    }
+    impl AgentlessConnector for MinimalConnector {
+        type Session = u8;
+        fn transport(&self) -> ConnectorTransport {
+            ConnectorTransport::Ssh
+        }
+        fn acquire(
+            &mut self,
+            _appraisal: &VerifiedTransportAppraisal,
+            _credential: &BoundCredential,
+        ) -> Result<Self::Session, ExecutionError> {
+            Ok(7)
+        }
+        fn negotiated_properties(
+            &self,
+            _session: &Self::Session,
+        ) -> Result<NegotiatedTransportProperties, ExecutionError> {
+            Ok(NegotiatedTransportProperties {
+                host_endpoint: self.endpoint.clone(),
+                observed: self.obs.clone(),
+                negotiated_ssh_algorithms: Vec::new(),
+            })
+        }
+        fn execute_step(
+            &mut self,
+            _session: &mut Self::Session,
+            _input: &AgentlessStepInput,
+        ) -> Result<ConnectorStepResult, ExecutionError> {
+            Ok(ConnectorStepResult::Applied {
+                evidence_digest: digest_of(b"min-applied")
+                    .map_err(|_| ExecutionError::Validation("digest failed"))?,
+            })
+        }
+        fn verify_postcondition(
+            &mut self,
+            _session: &mut Self::Session,
+            _input: &AgentlessStepInput,
+        ) -> Result<PostconditionResult, ExecutionError> {
+            Ok(PostconditionResult::Verified {
+                evidence_digest: digest_of(b"min-ev")
+                    .map_err(|_| ExecutionError::Validation("digest failed"))?,
+            })
+        }
+        fn release(&mut self, _session: Self::Session) {}
+    }
+    let mut min_conn = MinimalConnector {
+        endpoint: String::from("srv-reb.example.invalid:22"),
+        obs: pq_obs.clone(),
+    };
+    let mut min_sess = 7_u8;
+    assert!(matches!(
+        min_conn.probe_boot_identity(&mut min_sess, &step_input),
+        Err(ExecutionError::Connector(_))
+    ));
+
+    // Programmable connector + provider + ledger fault wrapper for end-to-end orchestration tests.
+    struct RebootTestConnector {
+        transport: ConnectorTransport,
+        endpoint: String,
+        obs: TransportAppraisalInput,
+        step_results: Vec<Result<ConnectorStepResult, ExecutionError>>,
+        step_cursor: usize,
+        boot_probes: Vec<Result<RebootBootObservation, ExecutionError>>,
+        probe_cursor: usize,
+        post_result: Result<PostconditionResult, ExecutionError>,
+        releases: usize,
+        execute_calls: usize,
+    }
+    impl AgentlessConnector for RebootTestConnector {
+        type Session = usize;
+        fn transport(&self) -> ConnectorTransport {
+            self.transport
+        }
+        fn acquire(
+            &mut self,
+            _appraisal: &VerifiedTransportAppraisal,
+            _credential: &BoundCredential,
+        ) -> Result<Self::Session, ExecutionError> {
+            Ok(self.releases + 1)
+        }
+        fn negotiated_properties(
+            &self,
+            _session: &Self::Session,
+        ) -> Result<NegotiatedTransportProperties, ExecutionError> {
+            Ok(NegotiatedTransportProperties {
+                host_endpoint: self.endpoint.clone(),
+                observed: self.obs.clone(),
+                negotiated_ssh_algorithms: Vec::new(),
+            })
+        }
+        fn probe_boot_identity(
+            &mut self,
+            _session: &mut Self::Session,
+            _input: &AgentlessStepInput,
+        ) -> Result<RebootBootObservation, ExecutionError> {
+            let idx = self
+                .probe_cursor
+                .min(self.boot_probes.len().saturating_sub(1));
+            self.probe_cursor += 1;
+            self.boot_probes[idx].clone()
+        }
+        fn execute_step(
+            &mut self,
+            _session: &mut Self::Session,
+            _input: &AgentlessStepInput,
+        ) -> Result<ConnectorStepResult, ExecutionError> {
+            self.execute_calls += 1;
+            let idx = self
+                .step_cursor
+                .min(self.step_results.len().saturating_sub(1));
+            self.step_cursor += 1;
+            self.step_results[idx].clone()
+        }
+        fn verify_postcondition(
+            &mut self,
+            _session: &mut Self::Session,
+            _input: &AgentlessStepInput,
+        ) -> Result<PostconditionResult, ExecutionError> {
+            self.post_result.clone()
+        }
+        fn release(&mut self, _session: Self::Session) {
+            self.releases += 1;
+        }
+    }
+
+    struct ScriptedProvider {
+        items: Vec<Result<DispatchHorizonSnapshot, ExecutionError>>,
+        cursor: usize,
+    }
+    impl DispatchContextProvider for ScriptedProvider {
+        fn sample_dispatch_context(&mut self) -> Result<DispatchHorizonSnapshot, ExecutionError> {
+            let idx = self.cursor.min(self.items.len().saturating_sub(1));
+            self.cursor += 1;
+            self.items[idx].clone()
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FaultMode {
+        Off,
+        FailOnceOnState(ExecutionState),
+        FailAllCommitsAfter(ExecutionState),
+    }
+    #[derive(Clone, PartialEq, Eq)]
+    enum ReadTamper {
+        None,
+        ReplaceApprovedAction {
+            step_id: String,
+            replacement: Box<munio_execution::VerifiedPlanAction>,
+        },
+        EffectRuntimeBoundFalse,
+        EffectExecutionStartedFalse,
+        EffectStatus(DestructiveEffectStatus),
+    }
+    struct CommitFaultLedger {
+        inner: InMemoryExecutionPermitLedger,
+        mode: FaultMode,
+        triggered: bool,
+        read_tamper: ReadTamper,
+    }
+    impl ExecutionPermitLedger for CommitFaultLedger {
+        fn get_operation_authorization(
+            &self,
+            key: &OperationAuthorizationKey,
+        ) -> Result<Option<OperationAuthorizationRecord>, ExecutionError> {
+            let mut rec = self.inner.get_operation_authorization(key)?;
+            if let (
+                Some(auth),
+                ReadTamper::ReplaceApprovedAction {
+                    step_id,
+                    replacement,
+                },
+            ) = (&mut rec, &self.read_tamper)
+            {
+                auth.approved_actions
+                    .insert(step_id.clone(), replacement.as_ref().clone());
+            }
+            Ok(rec)
+        }
+        fn stage_pending_operation_authorization(
+            &mut self,
+            record: OperationAuthorizationRecord,
+        ) -> Result<(), ExecutionError> {
+            self.inner.stage_pending_operation_authorization(record)
+        }
+        fn finalize_operation_authorization(
+            &mut self,
+            key: &OperationAuthorizationKey,
+            quorum_consumed_at_unix: Option<u64>,
+        ) -> Result<(), ExecutionError> {
+            self.inner
+                .finalize_operation_authorization(key, quorum_consumed_at_unix)
+        }
+        fn reserve_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
+            self.inner.reserve_step_permit(key)
+        }
+        fn reserve_step_permit_owned(
+            &mut self,
+            key: &StepPermitReplayKey,
+            reservation: StepPermitReservation,
+        ) -> Result<(), ExecutionError> {
+            self.inner.reserve_step_permit_owned(key, reservation)
+        }
+        fn get_step_permit_reservation(
+            &self,
+            key: &StepPermitReplayKey,
+        ) -> Result<Option<StepPermitReservation>, ExecutionError> {
+            self.inner.get_step_permit_reservation(key)
+        }
+        fn sweep_expired_reservations(&mut self, now_unix: u64) -> Result<usize, ExecutionError> {
+            self.inner.sweep_expired_reservations(now_unix)
+        }
+        fn commit_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
+            self.inner.commit_step_permit(key)
+        }
+        fn release_step_permit_reservation(
+            &mut self,
+            key: &StepPermitReplayKey,
+        ) -> Result<(), ExecutionError> {
+            self.inner.release_step_permit_reservation(key)
+        }
+        fn is_step_permit_committed(
+            &self,
+            key: &StepPermitReplayKey,
+        ) -> Result<bool, ExecutionError> {
+            self.inner.is_step_permit_committed(key)
+        }
+        fn get_destructive_effect(
+            &self,
+            key: &ActionEffectKey,
+        ) -> Result<Option<DestructiveEffectRecord>, ExecutionError> {
+            let mut rec = self.inner.get_destructive_effect(key)?;
+            if let Some(eff) = &mut rec {
+                match self.read_tamper {
+                    ReadTamper::EffectRuntimeBoundFalse => eff.runtime_bound = false,
+                    ReadTamper::EffectExecutionStartedFalse => eff.execution_started = false,
+                    ReadTamper::EffectStatus(status) => eff.status = status,
+                    ReadTamper::None | ReadTamper::ReplaceApprovedAction { .. } => {}
+                }
+            }
+            Ok(rec)
+        }
+        fn reserve_destructive_effect(
+            &mut self,
+            key: &ActionEffectKey,
+            lease_id: &str,
+        ) -> Result<(), ExecutionError> {
+            self.inner.reserve_destructive_effect(key, lease_id)
+        }
+        fn commit_destructive_effect(
+            &mut self,
+            key: &ActionEffectKey,
+            lease_id: &str,
+        ) -> Result<DestructiveEffectRecord, ExecutionError> {
+            self.inner.commit_destructive_effect(key, lease_id)
+        }
+        fn commit_step_permit_and_destructive_effect(
+            &mut self,
+            permit_key: &StepPermitReplayKey,
+            effect_key: &ActionEffectKey,
+            lease_id: &str,
+        ) -> Result<DestructiveEffectRecord, ExecutionError> {
+            self.inner
+                .commit_step_permit_and_destructive_effect(permit_key, effect_key, lease_id)
+        }
+        fn release_destructive_effect_reservation(
+            &mut self,
+            key: &ActionEffectKey,
+            lease_id: &str,
+        ) -> Result<(), ExecutionError> {
+            self.inner
+                .release_destructive_effect_reservation(key, lease_id)
+        }
+        fn bind_destructive_runtime(
+            &mut self,
+            key: &ActionEffectKey,
+            lease_id: &str,
+        ) -> Result<DestructiveEffectRecord, ExecutionError> {
+            self.inner.bind_destructive_runtime(key, lease_id)
+        }
+        fn mark_destructive_started(
+            &mut self,
+            key: &ActionEffectKey,
+            lease_id: &str,
+            attempt: u32,
+        ) -> Result<(), ExecutionError> {
+            self.inner.mark_destructive_started(key, lease_id, attempt)
+        }
+        fn abort_destructive_prestart(
+            &mut self,
+            key: &ActionEffectKey,
+            lease_id: &str,
+        ) -> Result<(), ExecutionError> {
+            self.inner.abort_destructive_prestart(key, lease_id)
+        }
+        fn advance_destructive_effect(
+            &mut self,
+            key: &ActionEffectKey,
+            lease_id: &str,
+            status: DestructiveEffectStatus,
+        ) -> Result<(), ExecutionError> {
+            self.inner.advance_destructive_effect(key, lease_id, status)
+        }
+        fn record_reconciliation_decision(
+            &mut self,
+            key: &ActionEffectKey,
+            witness: &VerifiedReconciliationWitness,
+            recorded_at_unix: u64,
+        ) -> Result<ReconciliationDecisionRecord, ExecutionError> {
+            self.inner
+                .record_reconciliation_decision(key, witness, recorded_at_unix)
+        }
+        fn get_reconciliation_decision(
+            &self,
+            key: &ActionEffectKey,
+            attempt: u32,
+        ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
+            self.inner.get_reconciliation_decision(key, attempt)
+        }
+        fn get_step_reconciliation_decision(
+            &self,
+            key: &StepPermitReplayKey,
+            attempt: u32,
+        ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
+            self.inner.get_step_reconciliation_decision(key, attempt)
+        }
+        fn record_runtime_progress(
+            &mut self,
+            key: &StepPermitReplayKey,
+            watermark: RuntimeProgressWatermark,
+        ) -> Result<(), ExecutionError> {
+            self.inner.record_runtime_progress(key, watermark)
+        }
+        fn get_runtime_progress(
+            &self,
+            key: &StepPermitReplayKey,
+        ) -> Result<Option<RuntimeProgressWatermark>, ExecutionError> {
+            self.inner.get_runtime_progress(key)
+        }
+        fn record_reboot_checkpoint(
+            &mut self,
+            key: &StepPermitReplayKey,
+            checkpoint: RebootCheckpoint,
+        ) -> Result<(), ExecutionError> {
+            self.inner.record_reboot_checkpoint(key, checkpoint)
+        }
+        fn get_reboot_checkpoint(
+            &self,
+            key: &StepPermitReplayKey,
+        ) -> Result<Option<RebootCheckpoint>, ExecutionError> {
+            self.inner.get_reboot_checkpoint(key)
+        }
+        fn clear_reboot_checkpoint(
+            &mut self,
+            key: &StepPermitReplayKey,
+            checkpoint_id: &str,
+        ) -> Result<(), ExecutionError> {
+            self.inner.clear_reboot_checkpoint(key, checkpoint_id)
+        }
+        fn record_finalized_receipt(
+            &mut self,
+            key: &StepPermitReplayKey,
+            receipt: ExecutionReceipt,
+        ) -> Result<(), ExecutionError> {
+            self.inner.record_finalized_receipt(key, receipt)
+        }
+        fn get_finalized_receipt(
+            &self,
+            key: &StepPermitReplayKey,
+        ) -> Result<Option<ExecutionReceipt>, ExecutionError> {
+            self.inner.get_finalized_receipt(key)
+        }
+        fn commit_runtime_transition(
+            &mut self,
+            commit: RuntimeTransitionCommit<'_>,
+        ) -> Result<Option<ReconciliationDecisionRecord>, ExecutionError> {
+            match self.mode {
+                FaultMode::Off => {}
+                FaultMode::FailOnceOnState(target) => {
+                    if !self.triggered && commit.watermark.last_state == target {
+                        self.triggered = true;
+                        return Err(ExecutionError::Conflict(
+                            "injected single-shot ledger commit failure",
+                        ));
+                    }
+                }
+                FaultMode::FailAllCommitsAfter(target) => {
+                    if self.triggered || commit.watermark.last_state == target {
+                        self.triggered = true;
+                        return Err(ExecutionError::Conflict("injected total ledger outage"));
+                    }
+                }
+            }
+            self.inner.commit_runtime_transition(commit)
+        }
+    }
+
+    let ok_snap = DispatchHorizonSnapshot {
+        local_executor_id: String::from("exec-reb"),
+        now_unix: now,
+        clock_uncertainty_secs: 5,
+        offline: false,
+        offline_elapsed_secs: 0,
+        external_horizon_unix: None,
+        min_campaign_epoch: 1,
+        min_recovery_generation: 1,
+        max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+        safety_verdict: SafetyGateVerdict::Allow,
+    };
+
+    let mut q_seq = 99_300_u32;
+    type DestructiveRebootBundle = (
+        ExecutionLease,
+        ConsumedExecutionPermit,
+        ExecutionRuntime,
+        BoundCredential,
+        VerifiedIndependentVerifier,
+    );
+    let mut mint_destructive = |op_id: &str,
+                                lease_id: &str,
+                                permit_ledger: &mut CommitFaultLedger,
+                                replay_store: &mut ReplayGuard|
+     -> Result<DestructiveRebootBundle, Box<dyn std::error::Error>> {
+        q_seq += 10;
+        let cer_id = format!("ceremony:{op_id}");
+        let nonce_b64 = format!("cmVib290bm9uY2Ut{q_seq:06}");
+        let (wi, auth_subj, approvals, pd) = make_destructive_work_item_fixture_with_binding(
+            &t,
+            op_id,
+            "s-reb",
+            "host-reb-01",
+            "exec-reb",
+            lease_id,
+            &cer_id,
+            &nonce_b64,
+            q_seq,
+            now,
+            suite,
+            &q_env,
+            &delivery_signing,
+            &caps,
+            Some(&target_binding),
+        )?;
+        assert_eq!(pd, plan_d);
+        let lease = wi.lease.clone();
+        let q_ctx = VerificationContext {
+            logical_operation: op_id,
+            expected_authority: AuthorityScope::Tenant,
+            expected_domain: SignatureDomain::TenantAuthorization,
+            expected_approver_set_digest: q_env.snapshot.snapshot_digest(),
+            expected_approval_policy_digest: q_env.policy.policy_digest(),
+            min_epochs: TrustedEpochFloors::from_policy(&q_env.policy),
+            now,
+            impact_classifier: &ConservativeImpactClassifier,
+            profile_selection: None,
+            profile_exception: None,
+            expected_trust_root: Some(&root_binding),
+            verifier: &TestVerifier,
+        };
+        let verified = verify_work_item(
+            &wi,
+            &WorkItemVerificationContext {
+                local_executor_id: "exec-reb",
+                available_capabilities: &caps,
+                impact_classifier: &ConservativeImpactClassifier,
+                crypto_profile: CryptoProfile::HybridDefenseInDepth,
+                expected_delivery_suite: suite,
+                profile_epoch: 0,
+                profile_selection: None,
+                profile_exception: None,
+                expected_trust_root: None,
+                observed_assurance_label: None,
+                delivery_trusted_keys: &delivery_trusted,
+                signature_verifier: &TestVerifier,
+                now_unix: now,
+                clock_uncertainty_secs: 5,
+                offline: false,
+                offline_elapsed_secs: 0,
+                external_horizon_unix: None,
+                min_campaign_epoch: 1,
+                min_recovery_generation: 1,
+                max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+                safety_verdict: SafetyGateVerdict::Allow,
+                quorum_bundle: Some(QuorumAuthorizationBundle {
+                    subject: &auth_subj,
+                    snapshot: &q_env.snapshot,
+                    policy: &q_env.policy,
+                    approvals: &approvals,
+                    verification_ctx: &q_ctx,
+                }),
+            },
+        )?;
+        let permit = ConsumedExecutionPermit::consume_for_step(
+            verified,
+            "host-reb-01",
+            OperationStepKind::Destructive,
+            &ok_snap.as_context(),
+            replay_store,
+            permit_ledger,
+        )?;
+        let mut rt = ExecutionRuntime::from_permit(&permit, permit_ledger)?;
+        let _ = rt.apply_durable(ExecutionEvent::Evaluate, permit_ledger, now)?;
+        let _ = rt.apply_durable(ExecutionEvent::RequireApproval, permit_ledger, now)?;
+        let _ = rt.apply_durable(ExecutionEvent::Approve, permit_ledger, now)?;
+        let _ = rt.apply_durable(ExecutionEvent::IssueLease, permit_ledger, now)?;
+        let cred = BoundCredential::new(
+            t.clone(),
+            String::from(op_id),
+            String::from(lease_id),
+            plan_d,
+            String::from("s-reb"),
+            String::from("host-reb-01"),
+            now - 10,
+            now + 600,
+            digest_of(b"cred-reboot")?,
+        )?;
+        let iv = make_verified_independent_verifier(
+            &t,
+            plan_d,
+            op_id,
+            "s-reb",
+            Some(lease_id),
+            "host-reb-01",
+            IndependentVerifierPlacement::OperatorHostedIndependent {
+                verifier_id: String::from("iv-reb-01"),
+            },
+            now - 10,
+            now + 600,
+            suite,
+        )?;
+        Ok((lease, permit, rt, cred, iv))
+    };
+
+    // 1. Durable post-start ledger failure containment: single-shot faults on Verifying,
+    //    AwaitingReboot, and Succeeded transition fail-closed to Unknown; total ledger outage
+    //    surfaces StateRecordingFailed { primary, secondary } without stranding in Running.
+    for (label, target_state, step_res) in [
+        (
+            "begin-verify",
+            ExecutionState::Verifying,
+            ConnectorStepResult::Applied {
+                evidence_digest: ev_applied,
+            },
+        ),
+        (
+            "checkpoint-reboot",
+            ExecutionState::AwaitingReboot,
+            ConnectorStepResult::RebootRequired {
+                pre_reboot_boot_digest: boot_gen_a,
+            },
+        ),
+        (
+            "complete-postcond",
+            ExecutionState::Succeeded,
+            ConnectorStepResult::Applied {
+                evidence_digest: ev_applied,
+            },
+        ),
+    ] {
+        // Single-shot failure -> transitions runtime cleanly to Unknown and returns primary error.
+        let mut ledger_once = CommitFaultLedger {
+            inner: InMemoryExecutionPermitLedger::new(),
+            mode: FaultMode::Off,
+            triggered: false,
+            read_tamper: ReadTamper::None,
+        };
+        let op_once = format!("op-fault-once-{label}");
+        let lease_once = format!("lease-fault-once-{label}");
+        let (_, p_once, mut rt_once, cred_once, iv_once) =
+            mint_destructive(&op_once, &lease_once, &mut ledger_once, &mut replay)?;
+        ledger_once.mode = FaultMode::FailOnceOnState(target_state);
+        let mut conn_once = RebootTestConnector {
+            transport: ConnectorTransport::Ssh,
+            endpoint: String::from("srv-reb.example.invalid:22"),
+            obs: pq_obs.clone(),
+            step_results: vec![Ok(step_res)],
+            step_cursor: 0,
+            boot_probes: vec![],
+            probe_cursor: 0,
+            post_result: Ok(PostconditionResult::Verified {
+                evidence_digest: ev_d,
+            }),
+            releases: 0,
+            execute_calls: 0,
+        };
+        let mut prov_once = ScriptedProvider {
+            items: vec![Ok(ok_snap.clone())],
+            cursor: 0,
+        };
+        assert!(matches!(
+            execute_agentless_step(
+                &mut conn_once,
+                &profile,
+                &pq_obs,
+                &base_app_ctx,
+                Some(&iv_once),
+                &cred_once,
+                p_once,
+                &mut prov_once,
+                &step_input,
+                &mut rt_once,
+                &mut ledger_once,
+            ),
+            Err(ExecutionError::Conflict(
+                "injected single-shot ledger commit failure"
+            ))
+        ));
+        assert_eq!(rt_once.state(), ExecutionState::Unknown);
+        assert_eq!(conn_once.releases, 1);
+
+        // Total outage on primary AND fallback Unknown commit -> StateRecordingFailed.
+        let mut ledger_out = CommitFaultLedger {
+            inner: InMemoryExecutionPermitLedger::new(),
+            mode: FaultMode::Off,
+            triggered: false,
+            read_tamper: ReadTamper::None,
+        };
+        let op_out = format!("op-fault-out-{label}");
+        let lease_out = format!("lease-fault-out-{label}");
+        let (_, p_out, mut rt_out, cred_out, iv_out) =
+            mint_destructive(&op_out, &lease_out, &mut ledger_out, &mut replay)?;
+        ledger_out.mode = FaultMode::FailAllCommitsAfter(target_state);
+        let mut conn_out = RebootTestConnector {
+            transport: ConnectorTransport::Ssh,
+            endpoint: String::from("srv-reb.example.invalid:22"),
+            obs: pq_obs.clone(),
+            step_results: vec![Ok(step_res)],
+            step_cursor: 0,
+            boot_probes: vec![],
+            probe_cursor: 0,
+            post_result: Ok(PostconditionResult::Verified {
+                evidence_digest: ev_d,
+            }),
+            releases: 0,
+            execute_calls: 0,
+        };
+        let mut prov_out = ScriptedProvider {
+            items: vec![Ok(ok_snap.clone())],
+            cursor: 0,
+        };
+        assert!(matches!(
+            execute_agentless_step(
+                &mut conn_out,
+                &profile,
+                &pq_obs,
+                &base_app_ctx,
+                Some(&iv_out),
+                &cred_out,
+                p_out,
+                &mut prov_out,
+                &step_input,
+                &mut rt_out,
+                &mut ledger_out,
+            ),
+            Err(ExecutionError::StateRecordingFailed { .. })
+        ));
+        assert_eq!(conn_out.releases, 1);
+    }
+
+    // 2. Destructive reboot via execute_agentless_step -> AwaitingReboot -> crash rehydration ->
+    //    resume_agentless_reboot guard matrix -> effect_already_applied = true -> Succeeded.
+    let mut ledger = CommitFaultLedger {
+        inner: InMemoryExecutionPermitLedger::new(),
+        mode: FaultMode::Off,
+        triggered: false,
+        read_tamper: ReadTamper::None,
+    };
+    let (lease_1, p_1, mut rt_1, cred_1, iv_1) = mint_destructive(
+        "op-reb-applied",
+        "lease-reb-applied",
+        &mut ledger,
+        &mut replay,
+    )?;
+    let mut conn_1 = RebootTestConnector {
+        transport: ConnectorTransport::Ssh,
+        endpoint: String::from("srv-reb.example.invalid:22"),
+        obs: pq_obs.clone(),
+        step_results: vec![Ok(ConnectorStepResult::RebootRequired {
+            pre_reboot_boot_digest: boot_gen_a,
+        })],
+        step_cursor: 0,
+        boot_probes: vec![
+            Ok(RebootBootObservation {
+                boot_digest: boot_gen_a,
+                effect_already_applied: false,
+            }),
+            Ok(RebootBootObservation {
+                boot_digest: boot_gen_b,
+                effect_already_applied: true,
+            }),
+        ],
+        probe_cursor: 0,
+        post_result: Ok(PostconditionResult::Verified {
+            evidence_digest: ev_d,
+        }),
+        releases: 0,
+        execute_calls: 0,
+    };
+    let mut prov_1 = ScriptedProvider {
+        items: vec![Ok(ok_snap.clone())],
+        cursor: 0,
+    };
+    let (st_rb, ev_rb) = execute_agentless_step(
+        &mut conn_1,
+        &profile,
+        &pq_obs,
+        &base_app_ctx,
+        Some(&iv_1),
+        &cred_1,
+        p_1,
+        &mut prov_1,
+        &step_input,
+        &mut rt_1,
+        &mut ledger,
+    )?;
+    assert_eq!(st_rb, ExecutionState::AwaitingReboot);
+    assert_eq!(ev_rb, None);
+    assert_eq!(conn_1.releases, 1);
+    let cp_1 = rt_1
+        .active_reboot_checkpoint()
+        .ok_or("expected active reboot checkpoint")?
+        .clone();
+    assert_eq!(cp_1.pre_reboot_boot_digest, boot_gen_a);
+    assert!(cp_1.resume_binding_digest.is_some());
+
+    // Public resume_from_reboot fails closed on destructive runtimes.
+    assert!(matches!(
+        rt_1.resume_from_reboot(&cp_1.checkpoint_id, boot_gen_b, true, &mut ledger, now + 5),
+        Err(ExecutionError::Conflict(
+            "destructive reboot transitions must be driven by the verified execution connector"
+        ))
+    ));
+
+    // Rehydration rejects a destructive AwaitingReboot snapshot missing resume_binding_digest
+    // or carrying a tampered resume_binding_digest, while accepting the authentic snapshot.
+    let snap_1 = rt_1.snapshot();
+    let mut snap_missing_bind = snap_1.clone();
+    if let Some(ref mut cp) = snap_missing_bind.active_reboot_checkpoint {
+        cp.resume_binding_digest = None;
+    }
+    assert!(matches!(
+        ExecutionRuntime::rehydrate(snap_missing_bind, &ledger),
+        Err(ExecutionError::Validation(
+            "destructive awaiting-reboot checkpoint requires a connector resume_binding_digest"
+        ))
+    ));
+    let mut snap_tampered_bind = snap_1.clone();
+    if let Some(ref mut cp) = snap_tampered_bind.active_reboot_checkpoint {
+        cp.resume_binding_digest = Some(Sha512Digest::from_bytes([0xEE; 64]));
+    }
+    assert!(matches!(
+        ExecutionRuntime::rehydrate(snap_tampered_bind, &ledger),
+        Err(ExecutionError::Conflict(
+            "awaiting-reboot snapshot does not match durable reboot checkpoint"
+        ))
+    ));
+    let mut rt_1 = ExecutionRuntime::rehydrate(snap_1, &ledger)?;
+    assert_eq!(rt_1.state(), ExecutionState::AwaitingReboot);
+
+    // Tampered lease fields (executor_id, campaign_epoch, recovery_generation, window,
+    // max_offline_secs, is_strict_stop, revision) and tampered crypto_profile MUST fail closed
+    // against resume_binding_digest without leaving AwaitingReboot.
+    let mut forged_leases = Vec::new();
+    for (exec_id, camp_ep, rec_gen, win_exp, max_off, strict) in [
+        ("exec-rogue", 1, 1, now + 600, 300, true),
+        ("exec-reb", 2, 1, now + 600, 300, true),
+        ("exec-reb", 1, 2, now + 600, 300, true),
+        ("exec-reb", 1, 1, now + 601, 300, true),
+        ("exec-reb", 1, 1, now + 600, 301, true),
+        ("exec-reb", 1, 1, now + 600, 300, false),
+    ] {
+        forged_leases.push(ExecutionLease::new(
+            String::from("lease-reb-applied"),
+            t.clone(),
+            String::from("op-reb-applied"),
+            String::from("s-reb"),
+            String::from(exec_id),
+            LeaseEpochState {
+                campaign_epoch: camp_ep,
+                recovery_generation: rec_gen,
+                window: LeaseWindow {
+                    issued_at_unix: now - 10,
+                    expires_at_unix: win_exp,
+                    max_duration_secs: 1_800,
+                },
+            },
+            max_off,
+            strict,
+        )?);
+    }
+    for forged in &forged_leases {
+        assert!(matches!(
+            resume_agentless_reboot(
+                &mut conn_1,
+                &profile,
+                &pq_obs,
+                &base_app_ctx,
+                Some(&iv_1),
+                &cred_1,
+                forged,
+                &mut prov_1,
+                &step_input,
+                &mut rt_1,
+                &mut ledger,
+            ),
+            Err(ExecutionError::AuthDenied(
+                "lease, crypto_profile, or sealed_refs do not match durable reboot checkpoint binding"
+            ))
+        ));
+    }
+    let bad_profile_ctx = TransportAppraisalContext {
+        crypto_profile: CryptoProfile::Cnsa2_0,
+        ..base_app_ctx
+    };
+    assert!(matches!(
+        resume_agentless_reboot(
+            &mut conn_1,
+            &profile,
+            &pq_obs,
+            &bad_profile_ctx,
+            Some(&iv_1),
+            &cred_1,
+            &lease_1,
+            &mut prov_1,
+            &step_input,
+            &mut rt_1,
+            &mut ledger,
+        ),
+        Err(ExecutionError::AuthDenied(
+            "lease, crypto_profile, or sealed_refs do not match durable reboot checkpoint binding"
+        ))
+    ));
+    let wrong_lease_id = ExecutionLease::new(
+        String::from("lease-other"),
+        t.clone(),
+        String::from("op-reb-applied"),
+        String::from("s-reb"),
+        String::from("exec-reb"),
+        LeaseEpochState {
+            campaign_epoch: 1,
+            recovery_generation: 1,
+            window: LeaseWindow {
+                issued_at_unix: now - 10,
+                expires_at_unix: now + 600,
+                max_duration_secs: 1_800,
+            },
+        },
+        300,
+        true,
+    )?;
+    assert!(matches!(
+        resume_agentless_reboot(
+            &mut conn_1,
+            &profile,
+            &pq_obs,
+            &base_app_ctx,
+            Some(&iv_1),
+            &cred_1,
+            &wrong_lease_id,
+            &mut prov_1,
+            &step_input,
+            &mut rt_1,
+            &mut ledger,
+        ),
+        Err(ExecutionError::AuthDenied(
+            "execution lease does not match awaiting-reboot runtime"
+        ))
+    ));
+    let wrong_lease_op = ExecutionLease::new(
+        String::from("lease-reb-applied"),
+        t.clone(),
+        String::from("op-other"),
+        String::from("s-reb"),
+        String::from("exec-reb"),
+        LeaseEpochState {
+            campaign_epoch: 1,
+            recovery_generation: 1,
+            window: LeaseWindow {
+                issued_at_unix: now - 10,
+                expires_at_unix: now + 600,
+                max_duration_secs: 1_800,
+            },
+        },
+        300,
+        true,
+    )?;
+    assert!(matches!(
+        resume_agentless_reboot(
+            &mut conn_1,
+            &profile,
+            &pq_obs,
+            &base_app_ctx,
+            Some(&iv_1),
+            &cred_1,
+            &wrong_lease_op,
+            &mut prov_1,
+            &step_input,
+            &mut rt_1,
+            &mut ledger,
+        ),
+        Err(ExecutionError::AuthDenied(
+            "execution lease does not match awaiting-reboot runtime"
+        ))
+    ));
+    let wrong_lease_step = ExecutionLease::new(
+        String::from("lease-reb-applied"),
+        t.clone(),
+        String::from("op-reb-applied"),
+        String::from("s-other"),
+        String::from("exec-reb"),
+        LeaseEpochState {
+            campaign_epoch: 1,
+            recovery_generation: 1,
+            window: LeaseWindow {
+                issued_at_unix: now - 10,
+                expires_at_unix: now + 600,
+                max_duration_secs: 1_800,
+            },
+        },
+        300,
+        true,
+    )?;
+    assert!(matches!(
+        resume_agentless_reboot(
+            &mut conn_1,
+            &profile,
+            &pq_obs,
+            &base_app_ctx,
+            Some(&iv_1),
+            &cred_1,
+            &wrong_lease_step,
+            &mut prov_1,
+            &step_input,
+            &mut rt_1,
+            &mut ledger,
+        ),
+        Err(ExecutionError::AuthDenied(
+            "execution lease does not match awaiting-reboot runtime"
+        ))
+    ));
+    let mut bad_step_id_input = step_input.clone();
+    bad_step_id_input.step_id = String::from("s-other");
+    assert!(matches!(
+        resume_agentless_reboot(
+            &mut conn_1,
+            &profile,
+            &pq_obs,
+            &base_app_ctx,
+            Some(&iv_1),
+            &cred_1,
+            &lease_1,
+            &mut prov_1,
+            &bad_step_id_input,
+            &mut rt_1,
+            &mut ledger,
+        ),
+        Err(ExecutionError::AuthDenied(
+            "agentless step input does not match awaiting-reboot runtime or durable authorization"
+        ))
+    ));
+    for tamper in [
+        ReadTamper::EffectRuntimeBoundFalse,
+        ReadTamper::EffectExecutionStartedFalse,
+        ReadTamper::EffectStatus(DestructiveEffectStatus::Applied),
+    ] {
+        ledger.read_tamper = tamper;
+        assert!(matches!(
+            resume_agentless_reboot(
+                &mut conn_1,
+                &profile,
+                &pq_obs,
+                &base_app_ctx,
+                Some(&iv_1),
+                &cred_1,
+                &lease_1,
+                &mut prov_1,
+                &step_input,
+                &mut rt_1,
+                &mut ledger,
+            ),
+            Err(ExecutionError::Conflict(
+                "durable destructive-effect guard blocks resuming this reboot checkpoint"
+            ))
+        ));
+    }
+    ledger.read_tamper = ReadTamper::None;
+    let mut bad_input = step_input.clone();
+    bad_input.impact_class = ImpactClass::Observe;
+    assert!(matches!(
+        resume_agentless_reboot(
+            &mut conn_1,
+            &profile,
+            &pq_obs,
+            &base_app_ctx,
+            Some(&iv_1),
+            &cred_1,
+            &lease_1,
+            &mut prov_1,
+            &bad_input,
+            &mut rt_1,
+            &mut ledger,
+        ),
+        Err(ExecutionError::AuthDenied(
+            "agentless step input does not match awaiting-reboot runtime or durable authorization"
+        ))
+    ));
+    let mut wrong_tr_conn = RebootTestConnector {
+        transport: ConnectorTransport::WinRmHttps,
+        endpoint: String::from("srv-reb.example.invalid:22"),
+        obs: pq_obs.clone(),
+        step_results: vec![],
+        step_cursor: 0,
+        boot_probes: vec![],
+        probe_cursor: 0,
+        post_result: Ok(PostconditionResult::Verified {
+            evidence_digest: ev_d,
+        }),
+        releases: 0,
+        execute_calls: 0,
+    };
+    assert!(matches!(
+        resume_agentless_reboot(
+            &mut wrong_tr_conn,
+            &profile,
+            &pq_obs,
+            &base_app_ctx,
+            Some(&iv_1),
+            &cred_1,
+            &lease_1,
+            &mut prov_1,
+            &step_input,
+            &mut rt_1,
+            &mut ledger,
+        ),
+        Err(ExecutionError::Validation(
+            "connector transport does not match connector profile"
+        ))
+    ));
+    let wrong_ep_profile = ConnectorProfile::new(
+        t.clone(),
+        String::from("prof-reb-other-ep"),
+        String::from("host-reb-01"),
+        ConnectorTransport::Ssh,
+        ConnectorTransport::Ssh.required_crypto_floor(),
+        String::from("srv-other.example.invalid:22"),
+        Some(host_key),
+        None,
+        None,
+        1,
+        1,
+    )?;
+    assert!(matches!(
+        resume_agentless_reboot(
+            &mut conn_1,
+            &wrong_ep_profile,
+            &pq_obs,
+            &base_app_ctx,
+            Some(&iv_1),
+            &cred_1,
+            &lease_1,
+            &mut prov_1,
+            &step_input,
+            &mut rt_1,
+            &mut ledger,
+        ),
+        Err(ExecutionError::AuthDenied(
+            "connector profile does not match plan-bound connector_target_binding"
+        ))
+    ));
+    let wrong_tr_exc_profile = ConnectorProfile::new(
+        t.clone(),
+        String::from("prof-reb-tr-exc"),
+        String::from("host-reb-01"),
+        ConnectorTransport::Ssh,
+        ConnectorTransport::Ssh.required_crypto_floor(),
+        String::from("srv-reb.example.invalid:22"),
+        Some(host_key),
+        Some(String::from("exc-transport-mismatch")),
+        None,
+        1,
+        1,
+    )?;
+    assert!(matches!(
+        resume_agentless_reboot(
+            &mut conn_1,
+            &wrong_tr_exc_profile,
+            &pq_obs,
+            &base_app_ctx,
+            Some(&iv_1),
+            &cred_1,
+            &lease_1,
+            &mut prov_1,
+            &step_input,
+            &mut rt_1,
+            &mut ledger,
+        ),
+        Err(ExecutionError::AuthDenied(
+            "connector profile does not match plan-bound connector_target_binding"
+        ))
+    ));
+    let wrong_leg_exc_profile = ConnectorProfile::new(
+        t.clone(),
+        String::from("prof-reb-leg-exc"),
+        String::from("host-reb-01"),
+        ConnectorTransport::Ssh,
+        ConnectorTransport::Ssh.required_crypto_floor(),
+        String::from("srv-reb.example.invalid:22"),
+        Some(host_key),
+        None,
+        Some(String::from("exc-legacy-mismatch")),
+        1,
+        1,
+    )?;
+    assert!(matches!(
+        resume_agentless_reboot(
+            &mut conn_1,
+            &wrong_leg_exc_profile,
+            &pq_obs,
+            &base_app_ctx,
+            Some(&iv_1),
+            &cred_1,
+            &lease_1,
+            &mut prov_1,
+            &step_input,
+            &mut rt_1,
+            &mut ledger,
+        ),
+        Err(ExecutionError::AuthDenied(
+            "connector profile does not match plan-bound connector_target_binding"
+        ))
+    ));
+    let wrong_target_ctx = TransportAppraisalContext {
+        target_id: "host-other",
+        ..base_app_ctx
+    };
+    assert!(matches!(
+        resume_agentless_reboot(
+            &mut conn_1,
+            &profile,
+            &pq_obs,
+            &wrong_target_ctx,
+            Some(&iv_1),
+            &cred_1,
+            &lease_1,
+            &mut prov_1,
+            &step_input,
+            &mut rt_1,
+            &mut ledger,
+        ),
+        Err(ExecutionError::AuthDenied(
+            "transport appraisal context does not match awaiting-reboot runtime or durable authorization"
+        ))
+    ));
+    let missing_plan_ctx = TransportAppraisalContext {
+        plan_digest: None,
+        ..base_app_ctx
+    };
+    assert!(matches!(
+        resume_agentless_reboot(
+            &mut conn_1,
+            &profile,
+            &pq_obs,
+            &missing_plan_ctx,
+            Some(&iv_1),
+            &cred_1,
+            &lease_1,
+            &mut prov_1,
+            &step_input,
+            &mut rt_1,
+            &mut ledger,
+        ),
+        Err(ExecutionError::AuthDenied(
+            "transport appraisal context does not match awaiting-reboot runtime or durable authorization"
+        ))
+    ));
+
+    // Unchanged boot_digest returns Conflict, releases the session, and preserves AwaitingReboot.
+    let mut prov_resume_1 = ScriptedProvider {
+        items: vec![Ok(DispatchHorizonSnapshot {
+            now_unix: now + 10,
+            ..ok_snap.clone()
+        })],
+        cursor: 0,
+    };
+    assert!(matches!(
+        resume_agentless_reboot(
+            &mut conn_1,
+            &profile,
+            &pq_obs,
+            &base_app_ctx,
+            Some(&iv_1),
+            &cred_1,
+            &lease_1,
+            &mut prov_resume_1,
+            &step_input,
+            &mut rt_1,
+            &mut ledger,
+        ),
+        Err(ExecutionError::Conflict(
+            "host boot digest unchanged; reboot not confirmed"
+        ))
+    ));
+    assert_eq!(rt_1.state(), ExecutionState::AwaitingReboot);
+    assert_eq!(conn_1.releases, 2);
+
+    // Next probe returns a new boot_digest with effect_already_applied = true -> latches Applied,
+    // skips re-executing execute_step, verifies postcondition, reaches Succeeded + Completed.
+    let mut prov_resume_2 = ScriptedProvider {
+        items: vec![Ok(DispatchHorizonSnapshot {
+            now_unix: now + 20,
+            ..ok_snap.clone()
+        })],
+        cursor: 0,
+    };
+    let (st_done, ev_done) = resume_agentless_reboot(
+        &mut conn_1,
+        &profile,
+        &pq_obs,
+        &base_app_ctx,
+        Some(&iv_1),
+        &cred_1,
+        &lease_1,
+        &mut prov_resume_2,
+        &step_input,
+        &mut rt_1,
+        &mut ledger,
+    )?;
+    assert_eq!(st_done, ExecutionState::Succeeded);
+    assert_eq!(ev_done, Some(ev_d));
+    assert_eq!(conn_1.execute_calls, 1);
+    assert_eq!(conn_1.releases, 3);
+    assert!(rt_1.active_reboot_checkpoint().is_none());
+    let eff_1 = ledger
+        .get_destructive_effect(&ActionEffectKey {
+            tenant_id: t.clone(),
+            operation_id: String::from("op-reb-applied"),
+            action_id: String::from("s-reb"),
+            target_id: String::from("host-reb-01"),
+            plan_digest: plan_d,
+        })?
+        .ok_or("expected destructive effect record")?;
+    assert_eq!(eff_1.status, DestructiveEffectStatus::Completed);
+
+    // Calling resume_agentless_reboot on a non-AwaitingReboot runtime fails closed with Conflict.
+    assert!(matches!(
+        resume_agentless_reboot(
+            &mut conn_1,
+            &profile,
+            &pq_obs,
+            &base_app_ctx,
+            Some(&iv_1),
+            &cred_1,
+            &lease_1,
+            &mut prov_resume_2,
+            &step_input,
+            &mut rt_1,
+            &mut ledger,
+        ),
+        Err(ExecutionError::Conflict(
+            "resume_agentless_reboot requires runtime in AwaitingReboot state"
+        ))
+    ));
+
+    // 3. Chained reboot + effect_already_applied = false path:
+    //    RebootRequired(boot_a) -> resume(boot_b, false) -> RebootRequired(boot_b) ->
+    //    resume(boot_c, false) -> Applied -> Verifying -> Succeeded.
+    let (lease_2, p_2, mut rt_2, cred_2, iv_2) =
+        mint_destructive("op-reb-chain", "lease-reb-chain", &mut ledger, &mut replay)?;
+    let mut conn_2 = RebootTestConnector {
+        transport: ConnectorTransport::Ssh,
+        endpoint: String::from("srv-reb.example.invalid:22"),
+        obs: pq_obs.clone(),
+        step_results: vec![
+            Ok(ConnectorStepResult::RebootRequired {
+                pre_reboot_boot_digest: boot_gen_a,
+            }),
+            Ok(ConnectorStepResult::RebootRequired {
+                pre_reboot_boot_digest: boot_gen_b,
+            }),
+            Ok(ConnectorStepResult::Applied {
+                evidence_digest: ev_applied,
+            }),
+        ],
+        step_cursor: 0,
+        boot_probes: vec![
+            Ok(RebootBootObservation {
+                boot_digest: boot_gen_b,
+                effect_already_applied: false,
+            }),
+            Ok(RebootBootObservation {
+                boot_digest: boot_gen_c,
+                effect_already_applied: false,
+            }),
+        ],
+        probe_cursor: 0,
+        post_result: Ok(PostconditionResult::Verified {
+            evidence_digest: ev_d,
+        }),
+        releases: 0,
+        execute_calls: 0,
+    };
+    let mut prov_2 = ScriptedProvider {
+        items: vec![Ok(ok_snap.clone())],
+        cursor: 0,
+    };
+    let (st_2a, _) = execute_agentless_step(
+        &mut conn_2,
+        &profile,
+        &pq_obs,
+        &base_app_ctx,
+        Some(&iv_2),
+        &cred_2,
+        p_2,
+        &mut prov_2,
+        &step_input,
+        &mut rt_2,
+        &mut ledger,
+    )?;
+    assert_eq!(st_2a, ExecutionState::AwaitingReboot);
+    let (st_2b, _) = resume_agentless_reboot(
+        &mut conn_2,
+        &profile,
+        &pq_obs,
+        &base_app_ctx,
+        Some(&iv_2),
+        &cred_2,
+        &lease_2,
+        &mut prov_2,
+        &step_input,
+        &mut rt_2,
+        &mut ledger,
+    )?;
+    assert_eq!(st_2b, ExecutionState::AwaitingReboot);
+    let (st_2c, ev_2c) = resume_agentless_reboot(
+        &mut conn_2,
+        &profile,
+        &pq_obs,
+        &base_app_ctx,
+        Some(&iv_2),
+        &cred_2,
+        &lease_2,
+        &mut prov_2,
+        &step_input,
+        &mut rt_2,
+        &mut ledger,
+    )?;
+    assert_eq!(st_2c, ExecutionState::Succeeded);
+    assert_eq!(ev_2c, Some(ev_d));
+    assert_eq!(conn_2.execute_calls, 3);
+    assert_eq!(conn_2.releases, 3);
+
+    // 4. Lease expiry during resume_agentless_reboot transitions AwaitingReboot -> Expired and
+    //    clears the durable reboot checkpoint atomically.
+    let (lease_3, p_3, mut rt_3, cred_3, iv_3) =
+        mint_destructive("op-reb-exp", "lease-reb-exp", &mut ledger, &mut replay)?;
+    let mut conn_3 = RebootTestConnector {
+        transport: ConnectorTransport::Ssh,
+        endpoint: String::from("srv-reb.example.invalid:22"),
+        obs: pq_obs.clone(),
+        step_results: vec![Ok(ConnectorStepResult::RebootRequired {
+            pre_reboot_boot_digest: boot_gen_a,
+        })],
+        step_cursor: 0,
+        boot_probes: vec![],
+        probe_cursor: 0,
+        post_result: Ok(PostconditionResult::Verified {
+            evidence_digest: ev_d,
+        }),
+        releases: 0,
+        execute_calls: 0,
+    };
+    let mut prov_3 = ScriptedProvider {
+        items: vec![Ok(ok_snap.clone())],
+        cursor: 0,
+    };
+    let (st_3, _) = execute_agentless_step(
+        &mut conn_3,
+        &profile,
+        &pq_obs,
+        &base_app_ctx,
+        Some(&iv_3),
+        &cred_3,
+        p_3,
+        &mut prov_3,
+        &step_input,
+        &mut rt_3,
+        &mut ledger,
+    )?;
+    assert_eq!(st_3, ExecutionState::AwaitingReboot);
+    let mut prov_3_exp = ScriptedProvider {
+        items: vec![Ok(DispatchHorizonSnapshot {
+            now_unix: now + 900,
+            ..ok_snap.clone()
+        })],
+        cursor: 0,
+    };
+    assert!(matches!(
+        resume_agentless_reboot(
+            &mut conn_3,
+            &profile,
+            &pq_obs,
+            &base_app_ctx,
+            Some(&iv_3),
+            &cred_3,
+            &lease_3,
+            &mut prov_3_exp,
+            &step_input,
+            &mut rt_3,
+            &mut ledger,
+        ),
+        Err(ExecutionError::Lease(_))
+    ));
+    assert_eq!(rt_3.state(), ExecutionState::Expired);
+    assert!(rt_3.active_reboot_checkpoint().is_none());
+
+    // 5. SafetyBlocked during post-acquire check of resume_agentless_reboot transitions
+    //    AwaitingReboot -> Blocked, releases the session, and clears the durable checkpoint.
+    let (lease_4, p_4, mut rt_4, cred_4, iv_4) =
+        mint_destructive("op-reb-blk", "lease-reb-blk", &mut ledger, &mut replay)?;
+    let mut conn_4 = RebootTestConnector {
+        transport: ConnectorTransport::Ssh,
+        endpoint: String::from("srv-reb.example.invalid:22"),
+        obs: pq_obs.clone(),
+        step_results: vec![Ok(ConnectorStepResult::RebootRequired {
+            pre_reboot_boot_digest: boot_gen_a,
+        })],
+        step_cursor: 0,
+        boot_probes: vec![],
+        probe_cursor: 0,
+        post_result: Ok(PostconditionResult::Verified {
+            evidence_digest: ev_d,
+        }),
+        releases: 0,
+        execute_calls: 0,
+    };
+    let mut prov_4 = ScriptedProvider {
+        items: vec![Ok(ok_snap.clone())],
+        cursor: 0,
+    };
+    let (st_4, _) = execute_agentless_step(
+        &mut conn_4,
+        &profile,
+        &pq_obs,
+        &base_app_ctx,
+        Some(&iv_4),
+        &cred_4,
+        p_4,
+        &mut prov_4,
+        &step_input,
+        &mut rt_4,
+        &mut ledger,
+    )?;
+    assert_eq!(st_4, ExecutionState::AwaitingReboot);
+    let mut prov_4_blk = ScriptedProvider {
+        items: vec![
+            Ok(ok_snap.clone()),
+            Ok(DispatchHorizonSnapshot {
+                safety_verdict: SafetyGateVerdict::Blocked("emergency maintenance block"),
+                ..ok_snap.clone()
+            }),
+        ],
+        cursor: 0,
+    };
+    assert!(matches!(
+        resume_agentless_reboot(
+            &mut conn_4,
+            &profile,
+            &pq_obs,
+            &base_app_ctx,
+            Some(&iv_4),
+            &cred_4,
+            &lease_4,
+            &mut prov_4_blk,
+            &step_input,
+            &mut rt_4,
+            &mut ledger,
+        ),
+        Err(ExecutionError::SafetyBlocked(_))
+    ));
+    assert_eq!(rt_4.state(), ExecutionState::Blocked);
+    assert_eq!(conn_4.releases, 2);
+    assert!(rt_4.active_reboot_checkpoint().is_none());
+
+    // 6. Sealed-envelope reboot resume binding (plan_ref + sealed_payloads) and durable/provider
+    //    guard rejection paths in resume_agentless_reboot and execute_agentless_step.
+    let obs_plan = sample_plan_for_with_binding(
+        &t,
+        "s-reb",
+        "host-reb-01",
+        ActionKind::Observe,
+        Some(&target_binding),
+    )?;
+    let obs_plan_d = try_sha512(obs_plan.canonical_bytes())?;
+    let plan_ref_a = EncryptedEnvelopeRef::new(
+        MNE3_SUITE_ID,
+        PayloadClass::PlanWithSealedRefs,
+        t.clone(),
+        String::from("ks/reb-a"),
+        1,
+        digest_of(b"reb-sealed-plan-a")?,
+    )?;
+    let secret_ref_a = EncryptedEnvelopeRef::new(
+        MNE3_SUITE_ID,
+        PayloadClass::EscrowSecret,
+        t.clone(),
+        String::from("ks/reb-a"),
+        1,
+        digest_of(b"reb-sealed-secret-a")?,
+    )?;
+    let secret_ref_b = EncryptedEnvelopeRef::new(
+        MNE3_SUITE_ID,
+        PayloadClass::EscrowSecret,
+        t.clone(),
+        String::from("ks/reb-a"),
+        2,
+        digest_of(b"reb-sealed-secret-b")?,
+    )?;
+    type SealedObsBundle = (
+        ExecutionLease,
+        ConsumedExecutionPermit,
+        ExecutionRuntime,
+        BoundCredential,
+        VerifiedSealedEnvelopeRefs,
+    );
+    let mint_sealed_obs = |op_id: &str,
+                           lease_id: &str,
+                           p_ref: &EncryptedEnvelopeRef,
+                           s_refs: &[EncryptedEnvelopeRef],
+                           permit_ledger: &mut CommitFaultLedger,
+                           replay_store: &mut ReplayGuard|
+     -> Result<SealedObsBundle, Box<dyn std::error::Error>> {
+        let lease = ExecutionLease::new(
+            String::from(lease_id),
+            t.clone(),
+            String::from(op_id),
+            String::from("s-reb"),
+            String::from("exec-reb"),
+            LeaseEpochState {
+                campaign_epoch: 1,
+                recovery_generation: 1,
+                window: LeaseWindow {
+                    issued_at_unix: now - 30,
+                    expires_at_unix: now + 600,
+                    max_duration_secs: 1_800,
+                },
+            },
+            300,
+            false,
+        )?;
+        let deliv = sign_delivery_for_work_item(
+            "host-reb-01",
+            ImpactClass::Observe,
+            obs_plan_d,
+            &lease,
+            &caps,
+            Some(DeliverySealedPayloadRefs {
+                sealed_plan_ref: p_ref,
+                sealed_payloads: s_refs,
+            }),
+            suite,
+            &delivery_signing,
+        )?;
+        let wi = WorkItem {
+            tenant_id: t.clone(),
+            operation_id: String::from(op_id),
+            step_id: String::from("s-reb"),
+            target_id: String::from("host-reb-01"),
+            impact_class: ImpactClass::Observe,
+            origin: WorkItemOrigin::Current,
+            payload: WorkItemPayload::Sealed {
+                sealed_plan_ref: Box::new(p_ref.clone()),
+                sealed_payloads: s_refs.to_vec(),
+                plan_digest: obs_plan_d,
+                decrypted_plan: Some(ZeroizingSealedPlan::from_compiled_plan(&obs_plan)),
+            },
+            lease: lease.clone(),
+            required_capabilities: caps.clone(),
+            delivery_envelope: deliv,
+        };
+        let verified = verify_work_item(
+            &wi,
+            &WorkItemVerificationContext {
+                local_executor_id: "exec-reb",
+                available_capabilities: &caps,
+                impact_classifier: &ConservativeImpactClassifier,
+                crypto_profile: CryptoProfile::HybridDefenseInDepth,
+                expected_delivery_suite: suite,
+                profile_epoch: 0,
+                profile_selection: None,
+                profile_exception: None,
+                expected_trust_root: None,
+                observed_assurance_label: None,
+                delivery_trusted_keys: &delivery_trusted,
+                signature_verifier: &TestVerifier,
+                now_unix: now,
+                clock_uncertainty_secs: 5,
+                offline: false,
+                offline_elapsed_secs: 0,
+                external_horizon_unix: None,
+                min_campaign_epoch: 1,
+                min_recovery_generation: 1,
+                max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+                safety_verdict: SafetyGateVerdict::Allow,
+                quorum_bundle: None,
+            },
+        )?;
+        let Some(v_refs) = verified.verified_sealed_refs().cloned() else {
+            return Err(Box::from("expected verified sealed refs"));
+        };
+        let permit = ConsumedExecutionPermit::consume_for_step(
+            verified,
+            "host-reb-01",
+            OperationStepKind::NonDestructive,
+            &ok_snap.as_context(),
+            replay_store,
+            permit_ledger,
+        )?;
+        let mut rt = ExecutionRuntime::from_permit(&permit, permit_ledger)?;
+        let _ = rt.apply_durable(ExecutionEvent::Evaluate, permit_ledger, now)?;
+        let _ = rt.apply_durable(ExecutionEvent::AuthorizeDirectly, permit_ledger, now)?;
+        let _ = rt.apply_durable(ExecutionEvent::IssueLease, permit_ledger, now)?;
+        let cred = BoundCredential::new(
+            t.clone(),
+            String::from(op_id),
+            String::from(lease_id),
+            obs_plan_d,
+            String::from("s-reb"),
+            String::from("host-reb-01"),
+            now - 30,
+            now + 600,
+            digest_of(op_id.as_bytes())?,
+        )?;
+        Ok((lease, permit, rt, cred, v_refs))
+    };
+
+    let obs_app_ctx = TransportAppraisalContext {
+        impact_class: ImpactClass::Observe,
+        plan_digest: Some(obs_plan_d),
+        ..base_app_ctx
+    };
+    let (lease_s1, p_s1, mut rt_s1, cred_s1, v_refs_a) = mint_sealed_obs(
+        "op-reb-sealed-1",
+        "lease-reb-sealed-1",
+        &plan_ref_a,
+        std::slice::from_ref(&secret_ref_a),
+        &mut ledger,
+        &mut replay,
+    )?;
+    let (_, _, _, _, v_refs_b) = mint_sealed_obs(
+        "op-reb-sealed-alt",
+        "lease-reb-sealed-alt",
+        &plan_ref_a,
+        &[secret_ref_b],
+        &mut ledger,
+        &mut replay,
+    )?;
+    let sealed_step_in = AgentlessStepInput {
+        target_id: String::from("host-reb-01"),
+        step_id: String::from("s-reb"),
+        impact_class: ImpactClass::Observe,
+        plan_digest: obs_plan_d,
+        sealed_refs: Some(v_refs_a),
+    };
+    let mut conn_s1 = RebootTestConnector {
+        transport: ConnectorTransport::Ssh,
+        endpoint: String::from("srv-reb.example.invalid:22"),
+        obs: pq_obs.clone(),
+        step_results: vec![Ok(ConnectorStepResult::RebootRequired {
+            pre_reboot_boot_digest: boot_gen_a,
+        })],
+        step_cursor: 0,
+        boot_probes: vec![Ok(RebootBootObservation {
+            boot_digest: boot_gen_b,
+            effect_already_applied: true,
+        })],
+        probe_cursor: 0,
+        post_result: Ok(PostconditionResult::Verified {
+            evidence_digest: ev_d,
+        }),
+        releases: 0,
+        execute_calls: 0,
+    };
+    // Provider returns Err after RebootRequired so cp_ts falls back to start_now_unix cleanly.
+    let mut prov_s1_init = ScriptedProvider {
+        items: vec![
+            Ok(ok_snap.clone()),
+            Ok(ok_snap.clone()),
+            Err(ExecutionError::Connector("transient post-step clock miss")),
+        ],
+        cursor: 0,
+    };
+    let (st_s1, _) = execute_agentless_step(
+        &mut conn_s1,
+        &profile,
+        &pq_obs,
+        &obs_app_ctx,
+        None,
+        &cred_s1,
+        p_s1,
+        &mut prov_s1_init,
+        &sealed_step_in,
+        &mut rt_s1,
+        &mut ledger,
+    )?;
+    assert_eq!(st_s1, ExecutionState::AwaitingReboot);
+
+    // Durable approved_action.step_kind mismatch against awaiting-reboot runtime fails closed.
+    let destructive_action = ledger
+        .get_operation_authorization(&OperationAuthorizationKey {
+            tenant_id: t.clone(),
+            operation_id: String::from("op-reb-applied"),
+            plan_digest: plan_d,
+        })?
+        .and_then(|rec| rec.approved_actions.get("s-reb").cloned())
+        .ok_or("expected durable destructive approved action")?;
+    let mut prov_step_kind = ScriptedProvider {
+        items: vec![Ok(ok_snap.clone())],
+        cursor: 0,
+    };
+    ledger.read_tamper = ReadTamper::ReplaceApprovedAction {
+        step_id: String::from("s-reb"),
+        replacement: Box::new(destructive_action),
+    };
+    assert!(matches!(
+        resume_agentless_reboot(
+            &mut conn_s1,
+            &profile,
+            &pq_obs,
+            &obs_app_ctx,
+            None,
+            &cred_s1,
+            &lease_s1,
+            &mut prov_step_kind,
+            &sealed_step_in,
+            &mut rt_s1,
+            &mut ledger,
+        ),
+        Err(ExecutionError::AuthDenied(
+            "awaiting-reboot runtime target or step kind does not match durable authorization"
+        ))
+    ));
+    ledger.read_tamper = ReadTamper::None;
+
+    // Tampered/missing sealed_refs MUST fail closed against resume_binding_digest.
+    let mut prov_ok = ScriptedProvider {
+        items: vec![Ok(ok_snap.clone())],
+        cursor: 0,
+    };
+    let missing_sealed_in = AgentlessStepInput {
+        sealed_refs: None,
+        ..sealed_step_in.clone()
+    };
+    assert!(matches!(
+        resume_agentless_reboot(
+            &mut conn_s1,
+            &profile,
+            &pq_obs,
+            &obs_app_ctx,
+            None,
+            &cred_s1,
+            &lease_s1,
+            &mut prov_ok,
+            &missing_sealed_in,
+            &mut rt_s1,
+            &mut ledger,
+        ),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+    let tampered_sealed_in = AgentlessStepInput {
+        sealed_refs: Some(v_refs_b),
+        ..sealed_step_in.clone()
+    };
+    assert!(matches!(
+        resume_agentless_reboot(
+            &mut conn_s1,
+            &profile,
+            &pq_obs,
+            &obs_app_ctx,
+            None,
+            &cred_s1,
+            &lease_s1,
+            &mut prov_ok,
+            &tampered_sealed_in,
+            &mut rt_s1,
+            &mut ledger,
+        ),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+
+    // Empty ledger (uncommitted permit) and wrong profile target_id both fail closed before acquire.
+    let mut empty_ledger = InMemoryExecutionPermitLedger::new();
+    assert!(matches!(
+        resume_agentless_reboot(
+            &mut conn_s1,
+            &profile,
+            &pq_obs,
+            &obs_app_ctx,
+            None,
+            &cred_s1,
+            &lease_s1,
+            &mut prov_ok,
+            &sealed_step_in,
+            &mut rt_s1,
+            &mut empty_ledger,
+        ),
+        Err(ExecutionError::Conflict(_))
+    ));
+    let wrong_target_profile = ConnectorProfile::new(
+        t.clone(),
+        String::from("prof-wrong-target"),
+        String::from("host-other-99"),
+        ConnectorTransport::Ssh,
+        ConnectorTransport::Ssh.required_crypto_floor(),
+        String::from("srv-reb.example.invalid:22"),
+        Some(host_key),
+        None,
+        None,
+        1,
+        1,
+    )?;
+    assert!(matches!(
+        resume_agentless_reboot(
+            &mut conn_s1,
+            &wrong_target_profile,
+            &pq_obs,
+            &obs_app_ctx,
+            None,
+            &cred_s1,
+            &lease_s1,
+            &mut prov_ok,
+            &sealed_step_in,
+            &mut rt_s1,
+            &mut ledger,
+        ),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+    // Non-terminal context provider error at pre-acquire leaves AwaitingReboot intact.
+    let mut prov_non_term = ScriptedProvider {
+        items: vec![Err(ExecutionError::Connector("transient provider poll"))],
+        cursor: 0,
+    };
+    assert!(matches!(
+        resume_agentless_reboot(
+            &mut conn_s1,
+            &profile,
+            &pq_obs,
+            &obs_app_ctx,
+            None,
+            &cred_s1,
+            &lease_s1,
+            &mut prov_non_term,
+            &sealed_step_in,
+            &mut rt_s1,
+            &mut ledger,
+        ),
+        Err(ExecutionError::Connector(_))
+    ));
+    assert_eq!(rt_s1.state(), ExecutionState::AwaitingReboot);
+
+    // Post-probe provider Err (falls back to post_snap.now_unix for verify_ts) fails closed
+    // before postcondition verification and transitions to Unknown.
+    let mut prov_s1_err = ScriptedProvider {
+        items: vec![
+            Ok(ok_snap.clone()),
+            Ok(ok_snap.clone()),
+            Err(ExecutionError::Connector("post-probe sample unavailable")),
+        ],
+        cursor: 0,
+    };
+    assert!(matches!(
+        resume_agentless_reboot(
+            &mut conn_s1,
+            &profile,
+            &pq_obs,
+            &obs_app_ctx,
+            None,
+            &cred_s1,
+            &lease_s1,
+            &mut prov_s1_err,
+            &sealed_step_in,
+            &mut rt_s1,
+            &mut ledger,
+        ),
+        Err(ExecutionError::Connector(_))
+    ));
+    assert_eq!(rt_s1.state(), ExecutionState::Unknown);
+
+    // Authentic sealed_refs resume with healthy post-probe provider succeeds end-to-end.
+    let (lease_s2, p_s2, mut rt_s2, cred_s2, v_refs_s2) = mint_sealed_obs(
+        "op-reb-sealed-2",
+        "lease-reb-sealed-2",
+        &plan_ref_a,
+        std::slice::from_ref(&secret_ref_a),
+        &mut ledger,
+        &mut replay,
+    )?;
+    let sealed_step_in_2 = AgentlessStepInput {
+        sealed_refs: Some(v_refs_s2),
+        ..sealed_step_in.clone()
+    };
+    let mut conn_s2 = RebootTestConnector {
+        transport: ConnectorTransport::Ssh,
+        endpoint: String::from("srv-reb.example.invalid:22"),
+        obs: pq_obs.clone(),
+        step_results: vec![Ok(ConnectorStepResult::RebootRequired {
+            pre_reboot_boot_digest: boot_gen_a,
+        })],
+        step_cursor: 0,
+        boot_probes: vec![Ok(RebootBootObservation {
+            boot_digest: boot_gen_b,
+            effect_already_applied: true,
+        })],
+        probe_cursor: 0,
+        post_result: Ok(PostconditionResult::Verified {
+            evidence_digest: ev_d,
+        }),
+        releases: 0,
+        execute_calls: 0,
+    };
+    let mut prov_s2 = ScriptedProvider {
+        items: vec![Ok(ok_snap.clone())],
+        cursor: 0,
+    };
+    let (st_s2, _) = execute_agentless_step(
+        &mut conn_s2,
+        &profile,
+        &pq_obs,
+        &obs_app_ctx,
+        None,
+        &cred_s2,
+        p_s2,
+        &mut prov_s2,
+        &sealed_step_in_2,
+        &mut rt_s2,
+        &mut ledger,
+    )?;
+    assert_eq!(st_s2, ExecutionState::AwaitingReboot);
+    let (st_s2_done, ev_s2_done) = resume_agentless_reboot(
+        &mut conn_s2,
+        &profile,
+        &pq_obs,
+        &obs_app_ctx,
+        None,
+        &cred_s2,
+        &lease_s2,
+        &mut prov_s2,
+        &sealed_step_in_2,
+        &mut rt_s2,
+        &mut ledger,
+    )?;
+    assert_eq!(st_s2_done, ExecutionState::Succeeded);
+    assert_eq!(ev_s2_done, Some(ev_d));
+
+    // Terminal SafetyBlocked from context_provider at pre-acquire and post-acquire transitions
+    // AwaitingReboot -> Blocked cleanly.
+    for fail_at_post in [false, true] {
+        let op_name = if fail_at_post {
+            "op-reb-prov-post"
+        } else {
+            "op-reb-prov-pre"
+        };
+        let lease_name = if fail_at_post {
+            "lease-reb-prov-post"
+        } else {
+            "lease-reb-prov-pre"
+        };
+        let (l_p, p_p, mut rt_p, c_p, vr_p) = mint_sealed_obs(
+            op_name,
+            lease_name,
+            &plan_ref_a,
+            std::slice::from_ref(&secret_ref_a),
+            &mut ledger,
+            &mut replay,
+        )?;
+        let in_p = AgentlessStepInput {
+            sealed_refs: Some(vr_p),
+            ..sealed_step_in.clone()
+        };
+        let mut cn_p = RebootTestConnector {
+            transport: ConnectorTransport::Ssh,
+            endpoint: String::from("srv-reb.example.invalid:22"),
+            obs: pq_obs.clone(),
+            step_results: vec![Ok(ConnectorStepResult::RebootRequired {
+                pre_reboot_boot_digest: boot_gen_a,
+            })],
+            step_cursor: 0,
+            boot_probes: vec![],
+            probe_cursor: 0,
+            post_result: Ok(PostconditionResult::Verified {
+                evidence_digest: ev_d,
+            }),
+            releases: 0,
+            execute_calls: 0,
+        };
+        let mut pr_init = ScriptedProvider {
+            items: vec![Ok(ok_snap.clone())],
+            cursor: 0,
+        };
+        let (st_init, _) = execute_agentless_step(
+            &mut cn_p,
+            &profile,
+            &pq_obs,
+            &obs_app_ctx,
+            None,
+            &c_p,
+            p_p,
+            &mut pr_init,
+            &in_p,
+            &mut rt_p,
+            &mut ledger,
+        )?;
+        assert_eq!(st_init, ExecutionState::AwaitingReboot);
+        let mut pr_blk = ScriptedProvider {
+            items: if fail_at_post {
+                vec![
+                    Ok(ok_snap.clone()),
+                    Err(ExecutionError::SafetyBlocked("post-acquire emergency stop")),
+                ]
+            } else {
+                vec![Err(ExecutionError::SafetyBlocked(
+                    "pre-acquire emergency stop",
+                ))]
+            },
+            cursor: 0,
+        };
+        assert!(matches!(
+            resume_agentless_reboot(
+                &mut cn_p,
+                &profile,
+                &pq_obs,
+                &obs_app_ctx,
+                None,
+                &c_p,
+                &l_p,
+                &mut pr_blk,
+                &in_p,
+                &mut rt_p,
+                &mut ledger,
+            ),
+            Err(ExecutionError::SafetyBlocked(_))
+        ));
+        assert_eq!(rt_p.state(), ExecutionState::Blocked);
+    }
+
+    // Terminal SafetyUnknown from context_provider during awaiting-reboot transitions to Unknown.
+    let (l_unk, p_unk, mut rt_unk, c_unk, vr_unk) = mint_sealed_obs(
+        "op-reb-prov-unk",
+        "lease-reb-prov-unk",
+        &plan_ref_a,
+        std::slice::from_ref(&secret_ref_a),
+        &mut ledger,
+        &mut replay,
+    )?;
+    let in_unk = AgentlessStepInput {
+        sealed_refs: Some(vr_unk),
+        ..sealed_step_in.clone()
+    };
+    let mut cn_unk = RebootTestConnector {
+        transport: ConnectorTransport::Ssh,
+        endpoint: String::from("srv-reb.example.invalid:22"),
+        obs: pq_obs.clone(),
+        step_results: vec![Ok(ConnectorStepResult::RebootRequired {
+            pre_reboot_boot_digest: boot_gen_a,
+        })],
+        step_cursor: 0,
+        boot_probes: vec![],
+        probe_cursor: 0,
+        post_result: Ok(PostconditionResult::Verified {
+            evidence_digest: ev_d,
+        }),
+        releases: 0,
+        execute_calls: 0,
+    };
+    let mut pr_unk_init = ScriptedProvider {
+        items: vec![Ok(ok_snap.clone())],
+        cursor: 0,
+    };
+    let (st_unk_init, _) = execute_agentless_step(
+        &mut cn_unk,
+        &profile,
+        &pq_obs,
+        &obs_app_ctx,
+        None,
+        &c_unk,
+        p_unk,
+        &mut pr_unk_init,
+        &in_unk,
+        &mut rt_unk,
+        &mut ledger,
+    )?;
+    assert_eq!(st_unk_init, ExecutionState::AwaitingReboot);
+    let mut pr_unk = ScriptedProvider {
+        items: vec![Err(ExecutionError::SafetyUnknown(
+            "safety indeterminate during reboot",
+        ))],
+        cursor: 0,
+    };
+    assert!(matches!(
+        resume_agentless_reboot(
+            &mut cn_unk,
+            &profile,
+            &pq_obs,
+            &obs_app_ctx,
+            None,
+            &c_unk,
+            &l_unk,
+            &mut pr_unk,
+            &in_unk,
+            &mut rt_unk,
+            &mut ledger,
+        ),
+        Err(ExecutionError::SafetyUnknown(_))
+    ));
+    assert_eq!(rt_unk.state(), ExecutionState::SafetyUnknown);
+
+    // Ledger failure on Start transition triggers record_prestart_failure on non-destructive step.
+    let (_, p_nd_fail, mut rt_nd_fail, c_nd_fail, vr_nd_fail) = mint_sealed_obs(
+        "op-reb-nd-start-fail",
+        "lease-reb-nd-start-fail",
+        &plan_ref_a,
+        &[secret_ref_a],
+        &mut ledger,
+        &mut replay,
+    )?;
+    let in_nd_fail = AgentlessStepInput {
+        sealed_refs: Some(vr_nd_fail),
+        ..sealed_step_in
+    };
+    let mut cn_nd = RebootTestConnector {
+        transport: ConnectorTransport::Ssh,
+        endpoint: String::from("srv-reb.example.invalid:22"),
+        obs: pq_obs.clone(),
+        step_results: vec![Ok(ConnectorStepResult::Applied {
+            evidence_digest: ev_d,
+        })],
+        step_cursor: 0,
+        boot_probes: vec![],
+        probe_cursor: 0,
+        post_result: Ok(PostconditionResult::Verified {
+            evidence_digest: ev_d,
+        }),
+        releases: 0,
+        execute_calls: 0,
+    };
+    let mut pr_nd = ScriptedProvider {
+        items: vec![Ok(ok_snap)],
+        cursor: 0,
+    };
+    ledger.mode = FaultMode::FailOnceOnState(ExecutionState::Running);
+    ledger.triggered = false;
+    assert!(matches!(
+        execute_agentless_step(
+            &mut cn_nd,
+            &profile,
+            &pq_obs,
+            &obs_app_ctx,
+            None,
+            &c_nd_fail,
+            p_nd_fail,
+            &mut pr_nd,
+            &in_nd_fail,
+            &mut rt_nd_fail,
+            &mut ledger,
+        ),
+        Err(ExecutionError::Conflict(_))
+    ));
+    assert_eq!(rt_nd_fail.state(), ExecutionState::Failed);
+    assert_eq!(cn_nd.execute_calls, 0);
+    assert_eq!(cn_nd.releases, 1);
 
     Ok(())
 }

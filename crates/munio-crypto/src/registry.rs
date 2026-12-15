@@ -544,7 +544,7 @@ impl fmt::Display for SignatureSuite {
     }
 }
 
-/// Closed set of ten cryptographic signature domains.
+/// Closed set of eleven cryptographic signature domains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SignatureDomain {
     /// Control-plane delivery signature (`delivery`).
@@ -568,11 +568,14 @@ pub enum SignatureDomain {
     /// Governance-signed registration of tenant custody authority key sets
     /// (`custody-authority-registration`).
     CustodyAuthorityRegistration,
+    /// Out-of-band independent verifier authorization for high-impact agentless steps
+    /// (`independent-verifier-authorization`).
+    IndependentVerifierAuthorization,
 }
 
 impl SignatureDomain {
-    /// All ten registered signature domains in canonical order.
-    pub const ALL: [Self; 10] = [
+    /// All eleven registered signature domains in canonical order.
+    pub const ALL: [Self; 11] = [
         Self::Delivery,
         Self::TenantAuthorization,
         Self::Evidence,
@@ -583,6 +586,7 @@ impl SignatureDomain {
         Self::HostIpcAuthorization,
         Self::CustodyAttestation,
         Self::CustodyAuthorityRegistration,
+        Self::IndependentVerifierAuthorization,
     ];
 
     /// Canonical wire string for this domain.
@@ -599,6 +603,7 @@ impl SignatureDomain {
             Self::HostIpcAuthorization => "host-ipc-authorization",
             Self::CustodyAttestation => "custody-attestation",
             Self::CustodyAuthorityRegistration => "custody-authority-registration",
+            Self::IndependentVerifierAuthorization => "independent-verifier-authorization",
         }
     }
 
@@ -616,6 +621,7 @@ impl SignatureDomain {
             "host-ipc-authorization" => Some(Self::HostIpcAuthorization),
             "custody-attestation" => Some(Self::CustodyAttestation),
             "custody-authority-registration" => Some(Self::CustodyAuthorityRegistration),
+            "independent-verifier-authorization" => Some(Self::IndependentVerifierAuthorization),
             _ => None,
         }
     }
@@ -634,6 +640,7 @@ impl SignatureDomain {
             Self::HostIpcAuthorization => "munio/01/host-ipc-authorization",
             Self::CustodyAttestation => "munio/01/custody-attestation",
             Self::CustodyAuthorityRegistration => "munio/01/custody-authority-registration",
+            Self::IndependentVerifierAuthorization => "munio/01/independent-verifier-authorization",
         }
     }
 
@@ -656,10 +663,11 @@ impl SignatureDomain {
     /// Returns `true` for governance/evidence domains that emit the `reduced-family-diversity`
     /// warning under `cnsa-2.0`.
     ///
-    /// [`Self::ExecutionException`] and [`Self::CustodyAuthorityRegistration`] are intentionally
-    /// classified here because waiving a default transport/mechanism floor or registering custody
-    /// authorities is a governance decision whose audit record must surface reduced family
-    /// diversity under `cnsa-2.0`.
+    /// [`Self::ExecutionException`], [`Self::CustodyAuthorityRegistration`], and
+    /// [`Self::IndependentVerifierAuthorization`] are intentionally classified here because
+    /// waiving a default transport/mechanism floor, registering custody authorities, or issuing
+    /// out-of-band independent verifier authorizations is a governance/authorization decision
+    /// whose audit record must surface reduced family diversity under `cnsa-2.0`.
     #[must_use]
     pub const fn is_long_lived_governance_domain(self) -> bool {
         matches!(
@@ -669,6 +677,7 @@ impl SignatureDomain {
                 | Self::Evidence
                 | Self::ExecutionException
                 | Self::CustodyAuthorityRegistration
+                | Self::IndependentVerifierAuthorization
         )
     }
 }
@@ -680,7 +689,7 @@ impl fmt::Display for SignatureDomain {
 }
 
 const _: () = {
-    assert!(SignatureDomain::ALL.len() == 10);
+    assert!(SignatureDomain::ALL.len() == 11);
     assert!(SignatureDomain::Delivery.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES);
     assert!(
         SignatureDomain::TenantAuthorization.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES
@@ -705,6 +714,12 @@ const _: () = {
     );
     assert!(
         SignatureDomain::CustodyAuthorityRegistration
+            .context_string()
+            .len()
+            <= MAX_SIGNATURE_CONTEXT_BYTES
+    );
+    assert!(
+        SignatureDomain::IndependentVerifierAuthorization
             .context_string()
             .len()
             <= MAX_SIGNATURE_CONTEXT_BYTES
@@ -2721,6 +2736,7 @@ mod tests {
             SignatureDomain::Evidence,
             SignatureDomain::ExecutionException,
             SignatureDomain::CustodyAuthorityRegistration,
+            SignatureDomain::IndependentVerifierAuthorization,
         ] {
             let dec = validate_signature_policy(
                 CryptoProfile::Cnsa2_0,
@@ -2795,6 +2811,7 @@ mod tests {
             SignatureDomain::HandshakeAuthentication,
             SignatureDomain::HostIpcAuthorization,
             SignatureDomain::CustodyAttestation,
+            SignatureDomain::IndependentVerifierAuthorization,
         ] {
             assert_eq!(
                 validate_signature_policy(

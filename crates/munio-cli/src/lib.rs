@@ -2628,9 +2628,13 @@ mod tests {
         assert!(stdout.contains("\"crypto_reduced_family_diversity\":false"));
         assert!(stdout.contains("\"warning\":null"));
 
-        // Genesis hybrid signature validation also admits the dedicated execution-exception and
-        // host-ipc-authorization signing domains.
-        for domain in ["execution-exception", "host-ipc-authorization"] {
+        // Genesis hybrid signature validation also admits the dedicated execution-exception,
+        // host-ipc-authorization, and independent-verifier-authorization signing domains.
+        for domain in [
+            "execution-exception",
+            "host-ipc-authorization",
+            "independent-verifier-authorization",
+        ] {
             let (code, stdout, stderr) = run_cli_capture(&[
                 "self",
                 "crypto",

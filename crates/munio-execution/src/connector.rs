@@ -19,10 +19,13 @@ use core::fmt;
 
 use munio_approver_verify::subject::ImpactClass;
 use munio_approver_verify::subject::checked_mcj1_u64;
-use munio_approver_verify::verifier::{ReplayKey, ReplayStore, VerifiedQuorum};
+use munio_approver_verify::verifier::{ReplayKey, ReplayStore, TrustedEpochFloors, VerifiedQuorum};
 use munio_contracts::digest::Sha512Digest;
+use munio_contracts::envelope_frame::write_lp;
 use munio_contracts::ids::{TenantId, is_canonical_identifier};
 use munio_contracts::mcj1::JsonValue;
+use munio_contracts::protection::EncryptedEnvelopeRef;
+use munio_crypto::digest::try_sha512;
 use munio_crypto::registry::{
     AssuranceLabel, CryptoProfile, GovernanceTrustRootBinding, PolicyDecision, SignatureDomain,
     SignatureSuite, VerifiedProfileException, VerifiedProfileSelection,
@@ -329,6 +332,9 @@ pub struct TransportAppraisalContext<'a> {
     pub authorized_target_set: Option<&'a AuthorizedTargetSet>,
     /// Current Unix timestamp (seconds).
     pub now_unix: u64,
+    /// Independently trusted monotonic epoch floors enforced on bound transport and
+    /// legacy-mechanism exceptions.
+    pub min_epochs: TrustedEpochFloors,
     /// Optional quorum-verified transport downgrade exception witness matching
     /// `profile.transport_exception_id()`.
     pub transport_exception: Option<&'a VerifiedAgentlessTransportException>,
@@ -397,6 +403,7 @@ pub fn appraise_transport_floor(
             ctx.target_id,
             profile.host_endpoint(),
             ctx.impact_class,
+            ctx.min_epochs,
             ctx.now_unix,
         )?;
     } else if profile.legacy_mechanism_exception_id().is_some() {
@@ -427,6 +434,7 @@ pub fn appraise_transport_floor(
                 ctx.impact_class,
                 ctx.plan_digest,
                 ctx.authorized_target_set,
+                ctx.min_epochs,
                 ctx.now_unix,
             )
             .map_err(|_| ExecutionError::CryptoProfileUnavailable {
@@ -599,6 +607,7 @@ fn appraise_transport_with_uncertainty(
     base_ctx: &TransportAppraisalContext<'_>,
     now_unix: u64,
     clock_uncertainty_secs: u64,
+    min_recovery_generation: u64,
 ) -> Result<VerifiedTransportAppraisal, ExecutionError> {
     let earliest = now_unix
         .checked_sub(clock_uncertainty_secs)
@@ -607,13 +616,20 @@ fn appraise_transport_with_uncertainty(
         .checked_add(clock_uncertainty_secs)
         .ok_or(ExecutionError::Lease(LeaseError::ClockUncertaintyOverflow))?;
 
+    let mut effective_epochs = base_ctx.min_epochs;
+    effective_epochs.min_recovery_generation = effective_epochs
+        .min_recovery_generation
+        .max(min_recovery_generation);
+
     let mut ctx_earliest = *base_ctx;
     ctx_earliest.now_unix = earliest;
+    ctx_earliest.min_epochs = effective_epochs;
     let appraisal = appraise_transport_floor(profile, observed, &ctx_earliest)?;
 
     if latest != earliest {
         let mut ctx_latest = *base_ctx;
         ctx_latest.now_unix = latest;
+        ctx_latest.min_epochs = effective_epochs;
         let _ = appraise_transport_floor(profile, observed, &ctx_latest)?;
     }
 
@@ -641,10 +657,10 @@ pub enum IndependentVerifierPlacement {
     },
 }
 
-/// Build the canonical MCJ-1 byte subject signed in [`SignatureDomain::TenantAuthorization`]
-/// by an independent verifier outside the management server trust domain, binding
-/// `(tenant_id, operation_id, action_id, lease_id, plan_digest, target_id, placement,
-/// issued_at_unix, expires_at_unix)`.
+/// Build the canonical MCJ-1 byte subject signed in
+/// [`SignatureDomain::IndependentVerifierAuthorization`] by an independent verifier outside the
+/// management server trust domain, binding `(tenant_id, operation_id, action_id, lease_id,
+/// plan_digest, target_id, placement, issued_at_unix, expires_at_unix)`.
 ///
 /// # Errors
 ///
@@ -837,21 +853,25 @@ pub struct VerifiedIndependentVerifier {
 }
 
 impl VerifiedIndependentVerifier {
-    /// Verify a co-signed [`SignatureDomain::TenantAuthorization`] attestation issued by an
-    /// independent verifier outside the management server trust domain under keys strictly
-    /// disjoint from both `ctx.disallowed_management_keys` and `ctx.disallowed_approver_keys`.
+    /// Verify a co-signed [`SignatureDomain::IndependentVerifierAuthorization`] attestation issued
+    /// by an independent verifier outside the management server trust domain under non-empty
+    /// verifier keys strictly disjoint from non-empty `ctx.disallowed_management_keys` and
+    /// `ctx.disallowed_approver_keys`.
     ///
-    /// Exact canonical-subject equality (`INDEPENDENT_VERIFIER_SUBJECT_TYPE`) combined with
-    /// management-key and approver-key disjointness prevents cross-role signature reuse.
+    /// Dedicated domain separation (`IndependentVerifierAuthorization`) combined with exact
+    /// canonical-subject equality (`INDEPENDENT_VERIFIER_SUBJECT_TYPE`) and mandatory non-empty
+    /// management-key and approver-key exclusion sets prevents cross-role signature reuse.
     ///
     /// # Errors
     ///
     /// Returns [`ExecutionError::IndependentAuthorizationUnavailable`] if `placement` is not
-    /// outside the management trust domain or `ctx.trusted_keys` overlaps
-    /// `ctx.disallowed_management_keys` or `ctx.disallowed_approver_keys`,
-    /// [`ExecutionError::Validation`] if identifiers or lifetime bounds are invalid,
+    /// outside the management trust domain, any of `ctx.trusted_keys`,
+    /// `ctx.disallowed_management_keys`, or `ctx.disallowed_approver_keys` is empty, or
+    /// `ctx.trusted_keys` overlaps `ctx.disallowed_management_keys` or
+    /// `ctx.disallowed_approver_keys`;
+    /// [`ExecutionError::Validation`] if identifiers or lifetime bounds are invalid;
     /// [`ExecutionError::IntegrityMismatch`] if `envelope.canonical_subject` does not match the
-    /// bound parameters, or [`ExecutionError::DeliverySignature`] if co-signature verification
+    /// bound parameters; or [`ExecutionError::DeliverySignature`] if co-signature verification
     /// fails.
     #[expect(
         clippy::too_many_arguments,
@@ -870,6 +890,24 @@ impl VerifiedIndependentVerifier {
         envelope: &CoSignatureEnvelope,
         ctx: &IndependentVerifierAuthContext<'_>,
     ) -> Result<Self, ExecutionError> {
+        if ctx.trusted_keys.is_empty() {
+            return Err(ExecutionError::IndependentAuthorizationUnavailable {
+                limit_id: LIMIT_AUTH_AGENTLESS,
+                reason: "independent verifier requires at least one trusted verifier key",
+            });
+        }
+        if ctx.disallowed_management_keys.is_empty() {
+            return Err(ExecutionError::IndependentAuthorizationUnavailable {
+                limit_id: LIMIT_AUTH_AGENTLESS,
+                reason: "independent verifier requires a non-empty management-server key exclusion set",
+            });
+        }
+        if ctx.disallowed_approver_keys.is_empty() {
+            return Err(ExecutionError::IndependentAuthorizationUnavailable {
+                limit_id: LIMIT_AUTH_AGENTLESS,
+                reason: "independent verifier requires a non-empty tenant-approver key exclusion set",
+            });
+        }
         for vk in ctx.trusted_keys {
             for mk in ctx.disallowed_management_keys {
                 if vk.key_id == mk.key_id || vk.public_key == mk.public_key {
@@ -907,7 +945,7 @@ impl VerifiedIndependentVerifier {
         let policy_decision = verify_cosignature_envelope_with_policy(
             envelope,
             ctx.crypto_profile,
-            SignatureDomain::TenantAuthorization,
+            SignatureDomain::IndependentVerifierAuthorization,
             ctx.expected_suite,
             ctx.profile_epoch,
             ctx.profile_selection,
@@ -1320,10 +1358,32 @@ pub enum ConnectorStepResult {
         /// SHA-512 digest of the remote step output evidence.
         evidence_digest: Sha512Digest,
     },
+    /// Remote action initiated a planned host reboot before completion; the orchestrator
+    /// durably persists a [`RebootCheckpoint`] and transitions to
+    /// [`ExecutionState::AwaitingReboot`] until [`resume_agentless_reboot`] observes a changed
+    /// host boot identity on a newly verified connector session.
+    RebootRequired {
+        /// Authenticated pre-reboot host boot identity digest observed on the active session.
+        pre_reboot_boot_digest: Sha512Digest,
+    },
     /// Remote action failed deterministically prior to postcondition verification.
     Failed,
     /// Transport connection was interrupted mid-flight; executor must record `Unknown`.
     ConnectionLost,
+}
+
+/// Authenticated post-reboot host observation returned by
+/// [`AgentlessConnector::probe_boot_identity`] on a newly acquired and verified connector session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RebootBootObservation {
+    /// Authenticated host boot identity digest observed on the live session.
+    pub boot_digest: Sha512Digest,
+    /// `true` iff the target host state proves the step's remote action already took effect
+    /// before or during the reboot (resuming straight into [`ExecutionState::Verifying`] and
+    /// latching [`DestructiveEffectStatus::Applied`] for destructive steps); `false` iff the
+    /// reboot was a prerequisite and the step action must still be executed
+    /// ([`ExecutionState::Running`]).
+    pub effect_already_applied: bool,
 }
 
 /// Deterministic postcondition verification outcome returned by
@@ -1401,6 +1461,25 @@ pub trait AgentlessConnector {
         session: &mut Self::Session,
         input: &AgentlessStepInput,
     ) -> Result<PostconditionResult, ExecutionError>;
+
+    /// Probe an authenticated post-reboot session for the host's current boot identity and
+    /// whether the step's remote action already took effect before or during the reboot.
+    ///
+    /// Connectors that do not support reboot-spanning steps inherit this fail-closed default.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::Connector`] if post-reboot boot-identity probing is unsupported
+    /// or fails on the live session.
+    fn probe_boot_identity(
+        &mut self,
+        _session: &mut Self::Session,
+        _input: &AgentlessStepInput,
+    ) -> Result<RebootBootObservation, ExecutionError> {
+        Err(ExecutionError::Connector(
+            "connector does not support post-reboot boot-identity probing",
+        ))
+    }
 
     /// Release the remote session and zeroize session-scoped credentials.
     fn release(&mut self, session: Self::Session);
@@ -3779,8 +3858,104 @@ impl VerifiedPostconditionWitness {
     }
 }
 
-fn check_dispatch_horizon(
-    permit: &ConsumedExecutionPermit,
+const REBOOT_RESUME_BINDING_PREFIX: &[u8] = b"munio/reboot-resume-binding/01";
+
+fn encode_encrypted_envelope_ref(
+    buf: &mut Vec<u8>,
+    env_ref: &EncryptedEnvelopeRef,
+) -> Result<(), ExecutionError> {
+    write_lp(buf, env_ref.suite_id().as_bytes())
+        .map_err(|_| ExecutionError::Validation("failed to encode sealed ref suite_id"))?;
+    write_lp(buf, env_ref.payload_class().as_str().as_bytes())
+        .map_err(|_| ExecutionError::Validation("failed to encode sealed ref payload_class"))?;
+    write_lp(buf, env_ref.tenant_id().as_str().as_bytes())
+        .map_err(|_| ExecutionError::Validation("failed to encode sealed ref tenant_id"))?;
+    write_lp(buf, env_ref.recipient_keyset_id().as_bytes())
+        .map_err(|_| ExecutionError::Validation("failed to encode sealed ref keyset_id"))?;
+    buf.extend_from_slice(&env_ref.recipient_keyset_epoch().to_be_bytes());
+    buf.extend_from_slice(env_ref.envelope_digest().as_bytes());
+    Ok(())
+}
+
+fn compute_reboot_resume_binding_digest(
+    lease: &ExecutionLease,
+    crypto_profile: CryptoProfile,
+    sealed_refs: Option<&VerifiedSealedEnvelopeRefs>,
+) -> Result<Sha512Digest, ExecutionError> {
+    let mut buf = Vec::with_capacity(256);
+    write_lp(&mut buf, REBOOT_RESUME_BINDING_PREFIX)
+        .map_err(|_| ExecutionError::Validation("failed to encode reboot binding prefix"))?;
+    write_lp(&mut buf, lease.lease_id().as_bytes())
+        .map_err(|_| ExecutionError::Validation("failed to encode reboot binding lease_id"))?;
+    write_lp(&mut buf, lease.tenant_id().as_str().as_bytes())
+        .map_err(|_| ExecutionError::Validation("failed to encode reboot binding tenant_id"))?;
+    write_lp(&mut buf, lease.operation_id().as_bytes())
+        .map_err(|_| ExecutionError::Validation("failed to encode reboot binding operation_id"))?;
+    write_lp(&mut buf, lease.step_id().as_bytes())
+        .map_err(|_| ExecutionError::Validation("failed to encode reboot binding step_id"))?;
+    write_lp(&mut buf, lease.executor_id().as_bytes())
+        .map_err(|_| ExecutionError::Validation("failed to encode reboot binding executor_id"))?;
+    let epoch = lease.epoch_state();
+    buf.extend_from_slice(&epoch.campaign_epoch.to_be_bytes());
+    buf.extend_from_slice(&epoch.recovery_generation.to_be_bytes());
+    buf.extend_from_slice(&epoch.window.issued_at_unix.to_be_bytes());
+    buf.extend_from_slice(&epoch.window.expires_at_unix.to_be_bytes());
+    buf.extend_from_slice(&epoch.window.max_duration_secs.to_be_bytes());
+    buf.extend_from_slice(&lease.max_offline_secs().to_be_bytes());
+    buf.push(u8::from(lease.is_strict_stop()));
+    buf.extend_from_slice(&lease.revision().to_be_bytes());
+    write_lp(&mut buf, crypto_profile.as_str().as_bytes()).map_err(|_| {
+        ExecutionError::Validation("failed to encode reboot binding crypto_profile")
+    })?;
+    match sealed_refs {
+        None => buf.push(0),
+        Some(refs) => {
+            buf.push(1);
+            encode_encrypted_envelope_ref(&mut buf, refs.sealed_plan_ref())?;
+            let payload_count = u64::try_from(refs.sealed_payloads().len()).map_err(|_| {
+                ExecutionError::Validation("sealed payload count overflow in reboot binding")
+            })?;
+            buf.extend_from_slice(&payload_count.to_be_bytes());
+            for env_ref in refs.sealed_payloads() {
+                encode_encrypted_envelope_ref(&mut buf, env_ref)?;
+            }
+        }
+    }
+    try_sha512(&buf).map_err(|_| ExecutionError::Validation("failed to hash reboot resume binding"))
+}
+
+struct VerifiedDispatchBinding<'a> {
+    tenant_id: &'a TenantId,
+    operation_id: &'a str,
+    step_id: &'a str,
+    target_id: &'a str,
+    plan_digest: Sha512Digest,
+    crypto_profile: CryptoProfile,
+    impact_class: ImpactClass,
+    auth_bounds: SignedAuthorizationBounds,
+    lease: &'a ExecutionLease,
+    verified_sealed_refs: Option<&'a VerifiedSealedEnvelopeRefs>,
+}
+
+impl<'a> VerifiedDispatchBinding<'a> {
+    fn from_permit(permit: &'a ConsumedExecutionPermit) -> Self {
+        Self {
+            tenant_id: permit.tenant_id(),
+            operation_id: permit.operation_id(),
+            step_id: permit.step_id(),
+            target_id: permit.target_id(),
+            plan_digest: permit.plan_digest(),
+            crypto_profile: permit.crypto_profile(),
+            impact_class: permit.impact_class(),
+            auth_bounds: permit.auth_bounds(),
+            lease: permit.lease(),
+            verified_sealed_refs: permit.verified_sealed_refs(),
+        }
+    }
+}
+
+fn check_dispatch_horizon_binding(
+    binding: &VerifiedDispatchBinding<'_>,
     dispatch_ctx: &DispatchHorizonContext<'_>,
 ) -> Result<(), ExecutionError> {
     if !is_canonical_identifier(dispatch_ctx.local_executor_id) {
@@ -3788,7 +3963,7 @@ fn check_dispatch_horizon(
             "local_executor_id must be a canonical identifier",
         ));
     }
-    if permit.lease().executor_id() != dispatch_ctx.local_executor_id {
+    if binding.lease.executor_id() != dispatch_ctx.local_executor_id {
         return Err(ExecutionError::AuthDenied(
             "execution lease executor_id does not match local executor",
         ));
@@ -3800,7 +3975,7 @@ fn check_dispatch_horizon(
             return Err(ExecutionError::SafetyUnknown(reason));
         }
     }
-    let epoch_state = permit.lease().epoch_state();
+    let epoch_state = binding.lease.epoch_state();
     if epoch_state.campaign_epoch < dispatch_ctx.min_campaign_epoch {
         return Err(ExecutionError::Lease(LeaseError::CampaignEpochRegression {
             current: dispatch_ctx.min_campaign_epoch,
@@ -3815,13 +3990,13 @@ fn check_dispatch_horizon(
             },
         ));
     }
-    permit
-        .auth_bounds()
+    binding
+        .auth_bounds
         .validate_at(dispatch_ctx.now_unix, dispatch_ctx.clock_uncertainty_secs)?;
-    let clamped_horizon = permit
-        .auth_bounds()
+    let clamped_horizon = binding
+        .auth_bounds
         .clamp_external_horizon(dispatch_ctx.external_horizon_unix);
-    permit.lease().validate_at_with_max_duration(
+    binding.lease.validate_at_with_max_duration(
         dispatch_ctx.now_unix,
         dispatch_ctx.clock_uncertainty_secs,
         dispatch_ctx.offline,
@@ -3829,6 +4004,13 @@ fn check_dispatch_horizon(
         clamped_horizon,
         dispatch_ctx.effective_max_lease_duration_secs(),
     )
+}
+
+fn check_dispatch_horizon(
+    permit: &ConsumedExecutionPermit,
+    dispatch_ctx: &DispatchHorizonContext<'_>,
+) -> Result<(), ExecutionError> {
+    check_dispatch_horizon_binding(&VerifiedDispatchBinding::from_permit(permit), dispatch_ctx)
 }
 
 const fn prestart_rejection_event(err: &ExecutionError) -> ExecutionEvent {
@@ -3847,11 +4029,422 @@ const fn poststart_horizon_event(err: &ExecutionError) -> ExecutionEvent {
     }
 }
 
+const fn awaiting_reboot_termination_event(err: &ExecutionError) -> Option<ExecutionEvent> {
+    match err {
+        ExecutionError::Lease(_) => Some(ExecutionEvent::ExpireLease),
+        ExecutionError::SafetyBlocked(_) => Some(ExecutionEvent::SafetyBlocked),
+        ExecutionError::SafetyUnknown(_) => Some(ExecutionEvent::SafetyIndeterminate),
+        _ => None,
+    }
+}
+
 fn monotonic_runtime_ts(runtime: &ExecutionRuntime, candidate: u64) -> u64 {
     runtime
         .history()
         .last()
         .map_or(candidate, |last| last.recorded_at_unix.max(candidate))
+}
+
+fn verify_live_post_step_gates(
+    binding: &VerifiedDispatchBinding<'_>,
+    profile: &ConnectorProfile,
+    observed: &TransportAppraisalInput,
+    appraisal_ctx: &TransportAppraisalContext<'_>,
+    independent_verifier: Option<&VerifiedIndependentVerifier>,
+    credential: &BoundCredential,
+    snap: &DispatchHorizonSnapshot,
+) -> Result<(), ExecutionError> {
+    check_dispatch_horizon_binding(binding, &snap.as_context())?;
+    let _ = appraise_transport_with_uncertainty(
+        profile,
+        observed,
+        appraisal_ctx,
+        snap.now_unix,
+        snap.clock_uncertainty_secs,
+        snap.min_recovery_generation,
+    )?;
+    enforce_independent_verifier(
+        binding.impact_class,
+        independent_verifier,
+        binding.tenant_id,
+        binding.operation_id,
+        binding.step_id,
+        Some(binding.lease.lease_id()),
+        binding.plan_digest,
+        binding.target_id,
+        snap.now_unix,
+        snap.clock_uncertainty_secs,
+    )?;
+    credential.verify_binding_with_uncertainty(
+        binding.tenant_id,
+        binding.operation_id,
+        binding.lease.lease_id(),
+        binding.plan_digest,
+        binding.step_id,
+        binding.target_id,
+        snap.now_unix,
+        snap.clock_uncertainty_secs,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Explicit post-acquire session validation binds connector session, target binding, live snapshot, transport floor, independent verifier, and credential"
+)]
+fn verify_negotiated_session_post_acquire<C: AgentlessConnector>(
+    connector: &C,
+    session: &C::Session,
+    profile: &ConnectorProfile,
+    target_binding: &VerifiedConnectorTargetBinding,
+    binding: &VerifiedDispatchBinding<'_>,
+    appraisal_ctx: &TransportAppraisalContext<'_>,
+    independent_verifier: Option<&VerifiedIndependentVerifier>,
+    credential: &BoundCredential,
+    post_snap: &DispatchHorizonSnapshot,
+) -> Result<NegotiatedTransportProperties, ExecutionError> {
+    check_dispatch_horizon_binding(binding, &post_snap.as_context())?;
+    enforce_independent_verifier(
+        binding.impact_class,
+        independent_verifier,
+        binding.tenant_id,
+        binding.operation_id,
+        binding.step_id,
+        Some(binding.lease.lease_id()),
+        binding.plan_digest,
+        binding.target_id,
+        post_snap.now_unix,
+        post_snap.clock_uncertainty_secs,
+    )?;
+    credential.verify_binding_with_uncertainty(
+        binding.tenant_id,
+        binding.operation_id,
+        binding.lease.lease_id(),
+        binding.plan_digest,
+        binding.step_id,
+        binding.target_id,
+        post_snap.now_unix,
+        post_snap.clock_uncertainty_secs,
+    )?;
+    let negotiated = connector.negotiated_properties(session)?;
+    if negotiated.host_endpoint != target_binding.host_endpoint() {
+        return Err(ExecutionError::AuthDenied(
+            "negotiated session endpoint does not match plan-bound connector target binding",
+        ));
+    }
+    if let Some(bound_host_identity) = target_binding.pinned_host_identity() {
+        match negotiated.observed.presented_host_identity {
+            None => return Err(ExecutionError::UnknownHostIdentity),
+            Some(presented) if presented != bound_host_identity => {
+                return Err(ExecutionError::HostKeyMismatch);
+            }
+            Some(_) => {}
+        }
+    }
+    let post_appraisal = appraise_transport_with_uncertainty(
+        profile,
+        &negotiated.observed,
+        appraisal_ctx,
+        post_snap.now_unix,
+        post_snap.clock_uncertainty_secs,
+        post_snap.min_recovery_generation,
+    )?;
+    if !negotiated.negotiated_ssh_algorithms.is_empty() {
+        if profile.transport() != ConnectorTransport::Ssh {
+            return Err(ExecutionError::CryptoProfileUnavailable {
+                limit_id: None,
+                reason: "negotiated SSH legacy algorithms reported for non-SSH transport",
+            });
+        }
+        let allowlist = post_appraisal.legacy_algorithm_allowlist();
+        if !negotiated
+            .negotiated_ssh_algorithms
+            .iter()
+            .all(|alg| allowlist.contains(alg))
+        {
+            return Err(ExecutionError::CryptoProfileUnavailable {
+                limit_id: Some(LIMIT_SSH_PQ),
+                reason: "negotiated legacy SSH algorithm is not authorized by bound exception",
+            });
+        }
+    }
+    Ok(negotiated)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Postcondition verification enforces fresh live horizon/transport/verifier/credential checks and durable completion"
+)]
+fn verify_postcondition_and_finalize<C: AgentlessConnector, P: DispatchContextProvider>(
+    connector: &mut C,
+    session: &mut C::Session,
+    profile: &ConnectorProfile,
+    negotiated: &NegotiatedTransportProperties,
+    appraisal_ctx: &TransportAppraisalContext<'_>,
+    independent_verifier: Option<&VerifiedIndependentVerifier>,
+    credential: &BoundCredential,
+    binding: &VerifiedDispatchBinding<'_>,
+    context_provider: &mut P,
+    step_input: &AgentlessStepInput,
+    runtime: &mut ExecutionRuntime,
+    permit_ledger: &mut dyn ExecutionPermitLedger,
+    start_now_unix: u64,
+    post_exec_sample: Result<DispatchHorizonSnapshot, ExecutionError>,
+    verify_ts: u64,
+) -> Result<(ExecutionState, Option<Sha512Digest>), ExecutionError> {
+    let post_exec_snap = match post_exec_sample {
+        Ok(snap) => {
+            let check_res = (|| -> Result<(), ExecutionError> {
+                if snap.now_unix < start_now_unix {
+                    return Err(ExecutionError::Validation(
+                        "post-execution clock regressed below start timestamp",
+                    ));
+                }
+                verify_live_post_step_gates(
+                    binding,
+                    profile,
+                    &negotiated.observed,
+                    appraisal_ctx,
+                    independent_verifier,
+                    credential,
+                    &snap,
+                )
+            })();
+            match check_res {
+                Ok(()) => snap,
+                Err(err) => {
+                    return Err(record_poststart_failure(
+                        runtime,
+                        permit_ledger,
+                        poststart_horizon_event(&err),
+                        verify_ts,
+                        err,
+                    ));
+                }
+            }
+        }
+        Err(err) => {
+            return Err(record_poststart_failure(
+                runtime,
+                permit_ledger,
+                poststart_horizon_event(&err),
+                verify_ts,
+                err,
+            ));
+        }
+    };
+    match connector.verify_postcondition(session, step_input) {
+        Ok(PostconditionResult::Verified { evidence_digest }) => {
+            let post_verify_sample = context_provider.sample_dispatch_context();
+            let finish_ts = match &post_verify_sample {
+                Ok(snap) => monotonic_runtime_ts(runtime, snap.now_unix),
+                Err(_) => monotonic_runtime_ts(runtime, post_exec_snap.now_unix),
+            };
+            let post_verify_res = match post_verify_sample {
+                Ok(snap) => {
+                    if snap.now_unix < post_exec_snap.now_unix {
+                        Err(ExecutionError::Validation(
+                            "post-verification clock regressed below verification start timestamp",
+                        ))
+                    } else {
+                        verify_live_post_step_gates(
+                            binding,
+                            profile,
+                            &negotiated.observed,
+                            appraisal_ctx,
+                            independent_verifier,
+                            credential,
+                            &snap,
+                        )
+                    }
+                }
+                Err(err) => Err(err),
+            };
+            if let Err(err) = post_verify_res {
+                return Err(record_poststart_failure(
+                    runtime,
+                    permit_ledger,
+                    poststart_horizon_event(&err),
+                    finish_ts,
+                    err,
+                ));
+            }
+            let witness = VerifiedPostconditionWitness::new(
+                binding.tenant_id.clone(),
+                binding.operation_id.to_owned(),
+                binding.step_id.to_owned(),
+                binding.target_id.to_owned(),
+                binding.lease.lease_id().to_owned(),
+                binding.plan_digest,
+                runtime.attempt(),
+                evidence_digest,
+            );
+            match runtime.complete_postconditions_verified(&witness, permit_ledger, finish_ts) {
+                Ok(st) => Ok((st, Some(evidence_digest))),
+                Err(err) => Err(record_poststart_failure(
+                    runtime,
+                    permit_ledger,
+                    ExecutionEvent::ConnectionLost,
+                    finish_ts,
+                    err,
+                )),
+            }
+        }
+        Ok(PostconditionResult::Failed) => {
+            let st = runtime.apply_with_durable_progress(
+                ExecutionEvent::PostconditionsFailed,
+                permit_ledger,
+                monotonic_runtime_ts(runtime, post_exec_snap.now_unix),
+            )?;
+            Ok((st, None))
+        }
+        Ok(PostconditionResult::ConnectionLost) => {
+            let st = runtime.apply_with_durable_progress(
+                ExecutionEvent::ConnectionLost,
+                permit_ledger,
+                monotonic_runtime_ts(runtime, post_exec_snap.now_unix),
+            )?;
+            Ok((st, None))
+        }
+        Err(err) => Err(record_poststart_failure(
+            runtime,
+            permit_ledger,
+            ExecutionEvent::ConnectionLost,
+            monotonic_runtime_ts(runtime, post_exec_snap.now_unix),
+            err,
+        )),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Running-step orchestration explicitly carries verified binding, connector session, live context provider, and durable permit ledger"
+)]
+fn run_connector_step_and_finalize<C: AgentlessConnector, P: DispatchContextProvider>(
+    connector: &mut C,
+    session: &mut C::Session,
+    profile: &ConnectorProfile,
+    negotiated: &NegotiatedTransportProperties,
+    appraisal_ctx: &TransportAppraisalContext<'_>,
+    independent_verifier: Option<&VerifiedIndependentVerifier>,
+    credential: &BoundCredential,
+    binding: &VerifiedDispatchBinding<'_>,
+    context_provider: &mut P,
+    step_input: &AgentlessStepInput,
+    runtime: &mut ExecutionRuntime,
+    permit_ledger: &mut dyn ExecutionPermitLedger,
+    start_now_unix: u64,
+) -> Result<(ExecutionState, Option<Sha512Digest>), ExecutionError> {
+    match connector.execute_step(session, step_input) {
+        Ok(ConnectorStepResult::Applied { .. }) => {
+            let post_exec_sample = context_provider.sample_dispatch_context();
+            let verify_ts = match &post_exec_sample {
+                Ok(snap) => monotonic_runtime_ts(runtime, snap.now_unix),
+                Err(_) => monotonic_runtime_ts(runtime, start_now_unix),
+            };
+            // Durably latch `Applied` (for destructive steps) and record the progress watermark
+            // BEFORE mutating in-memory state or evaluating post-execution horizon expiry so an
+            // already-applied remote action can never be re-run. If durable persistence fails,
+            // transition the runtime fail-closed via `record_poststart_failure` instead of leaving
+            // it stranded in `Running`.
+            if let Err(err) = runtime.begin_verify_durable(permit_ledger, verify_ts) {
+                return Err(record_poststart_failure(
+                    runtime,
+                    permit_ledger,
+                    ExecutionEvent::ConnectionLost,
+                    verify_ts,
+                    err,
+                ));
+            }
+            verify_postcondition_and_finalize(
+                connector,
+                session,
+                profile,
+                negotiated,
+                appraisal_ctx,
+                independent_verifier,
+                credential,
+                binding,
+                context_provider,
+                step_input,
+                runtime,
+                permit_ledger,
+                start_now_unix,
+                post_exec_sample,
+                verify_ts,
+            )
+        }
+        Ok(ConnectorStepResult::RebootRequired {
+            pre_reboot_boot_digest,
+        }) => {
+            let post_exec_sample = context_provider.sample_dispatch_context();
+            let cp_ts = match &post_exec_sample {
+                Ok(snap) => monotonic_runtime_ts(runtime, snap.now_unix),
+                Err(_) => monotonic_runtime_ts(runtime, start_now_unix),
+            };
+            let resume_binding_digest = match compute_reboot_resume_binding_digest(
+                binding.lease,
+                binding.crypto_profile,
+                binding.verified_sealed_refs,
+            ) {
+                Ok(digest) => digest,
+                Err(err) => {
+                    return Err(record_poststart_failure(
+                        runtime,
+                        permit_ledger,
+                        ExecutionEvent::ConnectionLost,
+                        cp_ts,
+                        err,
+                    ));
+                }
+            };
+            let boot_hex = pre_reboot_boot_digest.to_hex();
+            let short_hex = &boot_hex[..16];
+            let checkpoint_id = format!(
+                "reboot-a{}-h{}-{short_hex}",
+                runtime.attempt(),
+                runtime.history().len(),
+            );
+            if let Err(err) = runtime.checkpoint_reboot_durable(
+                checkpoint_id,
+                pre_reboot_boot_digest,
+                Some(resume_binding_digest),
+                permit_ledger,
+                cp_ts,
+            ) {
+                return Err(record_poststart_failure(
+                    runtime,
+                    permit_ledger,
+                    ExecutionEvent::ConnectionLost,
+                    cp_ts,
+                    err,
+                ));
+            }
+            Ok((ExecutionState::AwaitingReboot, None))
+        }
+        Ok(ConnectorStepResult::Failed) => {
+            let st = runtime.apply_with_durable_progress(
+                ExecutionEvent::ExecutionFailed,
+                permit_ledger,
+                monotonic_runtime_ts(runtime, start_now_unix),
+            )?;
+            Ok((st, None))
+        }
+        Ok(ConnectorStepResult::ConnectionLost) => {
+            let st = runtime.apply_with_durable_progress(
+                ExecutionEvent::ConnectionLost,
+                permit_ledger,
+                monotonic_runtime_ts(runtime, start_now_unix),
+            )?;
+            Ok((st, None))
+        }
+        Err(err) => Err(record_poststart_failure(
+            runtime,
+            permit_ledger,
+            ExecutionEvent::ConnectionLost,
+            monotonic_runtime_ts(runtime, start_now_unix),
+            err,
+        )),
+    }
 }
 
 /// Orchestrate one agentless step with mandatory single-use [`ConsumedExecutionPermit`],
@@ -3860,17 +4453,17 @@ fn monotonic_runtime_ts(runtime: &ExecutionRuntime, candidate: u64) -> u64 {
 /// finalization** via `context_provider`, centralized transport floor, post-acquire verification
 /// of actual negotiated session parameters, cryptographically verified independent verifier, and
 /// step-bound credential enforcement, driving [`ExecutionRuntime`] strictly through
-/// `Leased -> Staged -> Running -> Verifying -> Succeeded|Failed|Unknown|Expired`.
+/// `Leased -> Staged -> Running -> AwaitingReboot|Verifying -> Succeeded|Failed|Unknown|Expired`.
 ///
 /// Any pre-acquire or post-acquire gate rejection on a matched runtime transitions it
 /// deterministically (leaving `execution_started = false` and `DestructiveEffectStatus::NotStarted`).
 /// [`ExecutionEvent::Start`] is applied **only after** `connector.acquire` succeeds AND fresh
 /// post-acquire revalidation (including [`AgentlessConnector::negotiated_properties`]) passes.
-/// Irreversible destructive-effect advancements (`Applied` / `Completed`) and monotonic progress
-/// watermarks are persisted in `permit_ledger` **before** mutating the in-memory runtime. Once
-/// `connector.acquire` succeeds, `connector.release` is invoked unconditionally across every
-/// success or error path, and connector/validation errors are never masked by follow-up runtime
-/// state transitions.
+/// Irreversible destructive-effect advancements (`Applied` / `Completed`), reboot checkpoints, and
+/// monotonic progress watermarks are persisted in `permit_ledger` **before** mutating the in-memory
+/// runtime. Once `connector.acquire` succeeds, `connector.release` is invoked unconditionally
+/// across every success or error path, and connector/validation errors are never masked by
+/// follow-up runtime state transitions.
 ///
 /// # Errors
 ///
@@ -4020,6 +4613,7 @@ pub fn execute_agentless_step<C: AgentlessConnector, P: DispatchContextProvider>
             appraisal_ctx,
             pre_snap.now_unix,
             pre_snap.clock_uncertainty_secs,
+            pre_snap.min_recovery_generation,
         )?;
         enforce_independent_verifier(
             step_input.impact_class,
@@ -4095,6 +4689,8 @@ pub fn execute_agentless_step<C: AgentlessConnector, P: DispatchContextProvider>
         }
     };
 
+    let binding = VerifiedDispatchBinding::from_permit(&permit);
+
     // No early returns are permitted between `acquire` and `release`: wrap the entire in-session
     // execution inside a closure so `connector.release(session)` always runs unconditionally.
     let outcome = (|| -> Result<(ExecutionState, Option<Sha512Digest>), ExecutionError> {
@@ -4113,76 +4709,18 @@ pub fn execute_agentless_step<C: AgentlessConnector, P: DispatchContextProvider>
                 ));
             }
         };
-        let post_ctx = post_snap.as_context();
 
-        let negotiated = match (|| -> Result<NegotiatedTransportProperties, ExecutionError> {
-            check_dispatch_horizon(&permit, &post_ctx)?;
-            enforce_independent_verifier(
-                step_input.impact_class,
-                independent_verifier,
-                permit.tenant_id(),
-                permit.operation_id(),
-                permit.step_id(),
-                Some(permit.lease().lease_id()),
-                permit.plan_digest(),
-                permit.target_id(),
-                post_snap.now_unix,
-                post_snap.clock_uncertainty_secs,
-            )?;
-            credential.verify_binding_with_uncertainty(
-                permit.tenant_id(),
-                permit.operation_id(),
-                permit.lease().lease_id(),
-                permit.plan_digest(),
-                permit.step_id(),
-                permit.target_id(),
-                post_snap.now_unix,
-                post_snap.clock_uncertainty_secs,
-            )?;
-            let negotiated = connector.negotiated_properties(&session)?;
-            // `profile.host_endpoint() == target_binding.host_endpoint()` was verified before acquire.
-            if negotiated.host_endpoint != target_binding.host_endpoint() {
-                return Err(ExecutionError::AuthDenied(
-                    "negotiated session endpoint does not match plan-bound connector target binding",
-                ));
-            }
-            if let Some(bound_host_identity) = target_binding.pinned_host_identity() {
-                match negotiated.observed.presented_host_identity {
-                    None => return Err(ExecutionError::UnknownHostIdentity),
-                    Some(presented) if presented != bound_host_identity => {
-                        return Err(ExecutionError::HostKeyMismatch);
-                    }
-                    Some(_) => {}
-                }
-            }
-            let post_appraisal = appraise_transport_with_uncertainty(
-                profile,
-                &negotiated.observed,
-                appraisal_ctx,
-                post_snap.now_unix,
-                post_snap.clock_uncertainty_secs,
-            )?;
-            if !negotiated.negotiated_ssh_algorithms.is_empty() {
-                if profile.transport() != ConnectorTransport::Ssh {
-                    return Err(ExecutionError::CryptoProfileUnavailable {
-                        limit_id: None,
-                        reason: "negotiated SSH legacy algorithms reported for non-SSH transport",
-                    });
-                }
-                let allowlist = post_appraisal.legacy_algorithm_allowlist();
-                if !negotiated
-                    .negotiated_ssh_algorithms
-                    .iter()
-                    .all(|alg| allowlist.contains(alg))
-                {
-                    return Err(ExecutionError::CryptoProfileUnavailable {
-                        limit_id: Some(LIMIT_SSH_PQ),
-                        reason: "negotiated legacy SSH algorithm is not authorized by bound exception",
-                    });
-                }
-            }
-            Ok(negotiated)
-        })() {
+        let negotiated = match verify_negotiated_session_post_acquire(
+            connector,
+            &session,
+            profile,
+            &target_binding,
+            &binding,
+            appraisal_ctx,
+            independent_verifier,
+            credential,
+            &post_snap,
+        ) {
             Ok(negotiated) => negotiated,
             Err(err) => {
                 return Err(record_prestart_failure(
@@ -4225,203 +4763,395 @@ pub fn execute_agentless_step<C: AgentlessConnector, P: DispatchContextProvider>
             ));
         }
 
-        match connector.execute_step(&mut session, step_input) {
-            Ok(ConnectorStepResult::Applied { .. }) => {
-                let post_exec_sample = context_provider.sample_dispatch_context();
-                let verify_ts = match &post_exec_sample {
-                    Ok(snap) => monotonic_runtime_ts(runtime, snap.now_unix),
-                    Err(_) => monotonic_runtime_ts(runtime, post_snap.now_unix),
-                };
-                // Durably latch `Applied` (for destructive steps) and record the progress
-                // watermark BEFORE mutating in-memory state or evaluating post-execution horizon
-                // expiry so an already-applied remote action can never be re-run.
-                let _ = runtime.begin_verify_durable(permit_ledger, verify_ts)?;
-                let post_exec_snap = match post_exec_sample {
-                    Ok(snap) => {
-                        let check_res = (|| -> Result<(), ExecutionError> {
-                            if snap.now_unix < post_snap.now_unix {
-                                return Err(ExecutionError::Validation(
-                                    "post-execution clock regressed below start timestamp",
-                                ));
-                            }
-                            check_dispatch_horizon(&permit, &snap.as_context())?;
-                            let _ = appraise_transport_with_uncertainty(
-                                profile,
-                                &negotiated.observed,
-                                appraisal_ctx,
-                                snap.now_unix,
-                                snap.clock_uncertainty_secs,
-                            )?;
-                            enforce_independent_verifier(
-                                step_input.impact_class,
-                                independent_verifier,
-                                permit.tenant_id(),
-                                permit.operation_id(),
-                                permit.step_id(),
-                                Some(permit.lease().lease_id()),
-                                permit.plan_digest(),
-                                permit.target_id(),
-                                snap.now_unix,
-                                snap.clock_uncertainty_secs,
-                            )?;
-                            credential.verify_binding_with_uncertainty(
-                                permit.tenant_id(),
-                                permit.operation_id(),
-                                permit.lease().lease_id(),
-                                permit.plan_digest(),
-                                permit.step_id(),
-                                permit.target_id(),
-                                snap.now_unix,
-                                snap.clock_uncertainty_secs,
-                            )
-                        })();
-                        match check_res {
-                            Ok(()) => snap,
-                            Err(err) => {
-                                return Err(record_poststart_failure(
-                                    runtime,
-                                    permit_ledger,
-                                    poststart_horizon_event(&err),
-                                    verify_ts,
-                                    err,
-                                ));
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        return Err(record_poststart_failure(
-                            runtime,
-                            permit_ledger,
-                            poststart_horizon_event(&err),
-                            verify_ts,
-                            err,
-                        ));
-                    }
-                };
-                match connector.verify_postcondition(&mut session, step_input) {
-                    Ok(PostconditionResult::Verified { evidence_digest }) => {
-                        let post_verify_sample = context_provider.sample_dispatch_context();
-                        let finish_ts = match &post_verify_sample {
-                            Ok(snap) => monotonic_runtime_ts(runtime, snap.now_unix),
-                            Err(_) => monotonic_runtime_ts(runtime, post_exec_snap.now_unix),
-                        };
-                        let post_verify_res = match post_verify_sample {
-                            Ok(snap) => {
-                                if snap.now_unix < post_exec_snap.now_unix {
-                                    Err(ExecutionError::Validation(
-                                        "post-verification clock regressed below verification start timestamp",
-                                    ))
-                                } else {
-                                    (|| -> Result<(), ExecutionError> {
-                                        check_dispatch_horizon(&permit, &snap.as_context())?;
-                                        let _ = appraise_transport_with_uncertainty(
-                                            profile,
-                                            &negotiated.observed,
-                                            appraisal_ctx,
-                                            snap.now_unix,
-                                            snap.clock_uncertainty_secs,
-                                        )?;
-                                        enforce_independent_verifier(
-                                            step_input.impact_class,
-                                            independent_verifier,
-                                            permit.tenant_id(),
-                                            permit.operation_id(),
-                                            permit.step_id(),
-                                            Some(permit.lease().lease_id()),
-                                            permit.plan_digest(),
-                                            permit.target_id(),
-                                            snap.now_unix,
-                                            snap.clock_uncertainty_secs,
-                                        )?;
-                                        credential.verify_binding_with_uncertainty(
-                                            permit.tenant_id(),
-                                            permit.operation_id(),
-                                            permit.lease().lease_id(),
-                                            permit.plan_digest(),
-                                            permit.step_id(),
-                                            permit.target_id(),
-                                            snap.now_unix,
-                                            snap.clock_uncertainty_secs,
-                                        )
-                                    })()
-                                }
-                            }
-                            Err(err) => Err(err),
-                        };
-                        if let Err(err) = post_verify_res {
-                            return Err(record_poststart_failure(
-                                runtime,
-                                permit_ledger,
-                                poststart_horizon_event(&err),
-                                finish_ts,
-                                err,
-                            ));
-                        }
-                        let witness = VerifiedPostconditionWitness::new(
-                            permit.tenant_id().clone(),
-                            permit.operation_id().to_owned(),
-                            permit.step_id().to_owned(),
-                            permit.target_id().to_owned(),
-                            permit.lease().lease_id().to_owned(),
-                            permit.plan_digest(),
-                            runtime.attempt(),
-                            evidence_digest,
-                        );
-                        let st = runtime.complete_postconditions_verified(
-                            &witness,
-                            permit_ledger,
-                            finish_ts,
-                        )?;
-                        Ok((st, Some(evidence_digest)))
-                    }
-                    Ok(PostconditionResult::Failed) => {
-                        let st = runtime.apply_with_durable_progress(
-                            ExecutionEvent::PostconditionsFailed,
-                            permit_ledger,
-                            monotonic_runtime_ts(runtime, post_exec_snap.now_unix),
-                        )?;
-                        Ok((st, None))
-                    }
-                    Ok(PostconditionResult::ConnectionLost) => {
-                        let st = runtime.apply_with_durable_progress(
-                            ExecutionEvent::ConnectionLost,
-                            permit_ledger,
-                            monotonic_runtime_ts(runtime, post_exec_snap.now_unix),
-                        )?;
-                        Ok((st, None))
-                    }
-                    Err(err) => Err(record_poststart_failure(
-                        runtime,
-                        permit_ledger,
-                        ExecutionEvent::ConnectionLost,
-                        monotonic_runtime_ts(runtime, post_exec_snap.now_unix),
-                        err,
-                    )),
-                }
-            }
-            Ok(ConnectorStepResult::Failed) => {
-                let st = runtime.apply_with_durable_progress(
-                    ExecutionEvent::ExecutionFailed,
-                    permit_ledger,
-                    monotonic_runtime_ts(runtime, post_snap.now_unix),
-                )?;
-                Ok((st, None))
-            }
-            Ok(ConnectorStepResult::ConnectionLost) => {
-                let st = runtime.apply_with_durable_progress(
-                    ExecutionEvent::ConnectionLost,
-                    permit_ledger,
-                    monotonic_runtime_ts(runtime, post_snap.now_unix),
-                )?;
-                Ok((st, None))
-            }
-            Err(err) => Err(record_poststart_failure(
+        run_connector_step_and_finalize(
+            connector,
+            &mut session,
+            profile,
+            &negotiated,
+            appraisal_ctx,
+            independent_verifier,
+            credential,
+            &binding,
+            context_provider,
+            step_input,
+            runtime,
+            permit_ledger,
+            post_snap.now_unix,
+        )
+    })();
+
+    connector.release(session);
+    outcome
+}
+
+fn fail_awaiting_reboot_if_terminal(
+    runtime: &mut ExecutionRuntime,
+    permit_ledger: &mut dyn ExecutionPermitLedger,
+    fallback_ts: u64,
+    err: ExecutionError,
+) -> ExecutionError {
+    if let Some(ev) = awaiting_reboot_termination_event(&err) {
+        return record_poststart_failure(runtime, permit_ledger, ev, fallback_ts, err);
+    }
+    err
+}
+
+/// Resume an agentless step currently paused in [`ExecutionState::AwaitingReboot`] after
+/// [`execute_agentless_step`] recorded a durable [`RebootCheckpoint`], including after executor
+/// process restart and [`ExecutionRuntime::rehydrate`] rehydration.
+///
+/// Re-verifies every durable binding (`OperationAuthorizationRecord`, committed step permit,
+/// active destructive-effect guard, and the checkpoint's cryptographic `resume_binding_digest`
+/// over `(lease, crypto_profile, sealed_refs)`), acquires and re-appraises a fresh connector
+/// session, probes authenticated host boot state via [`AgentlessConnector::probe_boot_identity`],
+/// and transitions atomically:
+/// - If `boot_digest` matches `pre_reboot_boot_digest`, returns [`ExecutionError::Conflict`] while
+///   leaving `runtime` intact in [`ExecutionState::AwaitingReboot`].
+/// - If `effect_already_applied == true`, atomically clears the checkpoint, latches
+///   [`DestructiveEffectStatus::Applied`] (for destructive steps), enters
+///   [`ExecutionState::Verifying`], and runs independent postcondition verification.
+/// - If `effect_already_applied == false`, atomically clears the checkpoint, enters
+///   [`ExecutionState::Running`], and executes the step on the authenticated post-reboot session.
+///
+/// Once `connector.acquire` succeeds, `connector.release` runs unconditionally across every
+/// success or error path.
+///
+/// # Errors
+///
+/// Returns [`ExecutionError`] if durable bindings or `resume_binding_digest` fail verification,
+/// live horizon/safety/transport/verifier/credential checks fail, the host has not rebooted, or
+/// connector/ledger operations fail.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Explicit post-reboot resumption arguments enforce durable binding, transport floor, independent verifier, credential, and live horizon gates without ambient state"
+)]
+pub fn resume_agentless_reboot<C: AgentlessConnector, P: DispatchContextProvider>(
+    connector: &mut C,
+    profile: &ConnectorProfile,
+    observed_transport: &TransportAppraisalInput,
+    appraisal_ctx: &TransportAppraisalContext<'_>,
+    independent_verifier: Option<&VerifiedIndependentVerifier>,
+    credential: &BoundCredential,
+    lease: &ExecutionLease,
+    context_provider: &mut P,
+    step_input: &AgentlessStepInput,
+    runtime: &mut ExecutionRuntime,
+    permit_ledger: &mut dyn ExecutionPermitLedger,
+) -> Result<(ExecutionState, Option<Sha512Digest>), ExecutionError> {
+    if runtime.state() != ExecutionState::AwaitingReboot {
+        return Err(ExecutionError::Conflict(
+            "resume_agentless_reboot requires runtime in AwaitingReboot state",
+        ));
+    }
+    let Some(mem_cp) = runtime.active_reboot_checkpoint().cloned() else {
+        return Err(ExecutionError::Conflict(
+            "awaiting-reboot runtime lacks an active reboot checkpoint",
+        ));
+    };
+    if runtime.lease_id() != Some(lease.lease_id())
+        || lease.tenant_id() != runtime.tenant_id()
+        || lease.operation_id() != runtime.operation_id()
+        || lease.step_id() != runtime.step_id()
+    {
+        return Err(ExecutionError::AuthDenied(
+            "execution lease does not match awaiting-reboot runtime",
+        ));
+    }
+    let step_key = StepPermitReplayKey {
+        tenant_id: runtime.tenant_id().clone(),
+        operation_id: runtime.operation_id().to_owned(),
+        step_id: runtime.step_id().to_owned(),
+        target_id: runtime.target_id().to_owned(),
+        plan_digest: runtime.plan_digest(),
+        lease_id: lease.lease_id().to_owned(),
+    };
+    if !permit_ledger.is_step_permit_committed(&step_key)? {
+        return Err(ExecutionError::Conflict(
+            "awaiting-reboot step permit is not durably committed",
+        ));
+    }
+    let durable_cp = permit_ledger.get_reboot_checkpoint(&step_key)?;
+    if durable_cp.as_ref() != Some(&mem_cp) {
+        return Err(ExecutionError::Conflict(
+            "active reboot checkpoint does not match durable ledger record",
+        ));
+    }
+    let Some(expected_binding_digest) = mem_cp.resume_binding_digest else {
+        return Err(ExecutionError::AuthDenied(
+            "reboot checkpoint lacks connector resume_binding_digest",
+        ));
+    };
+    let candidate_binding_digest = compute_reboot_resume_binding_digest(
+        lease,
+        appraisal_ctx.crypto_profile,
+        step_input.sealed_refs.as_ref(),
+    )?;
+    if candidate_binding_digest != expected_binding_digest {
+        return Err(ExecutionError::AuthDenied(
+            "lease, crypto_profile, or sealed_refs do not match durable reboot checkpoint binding",
+        ));
+    }
+
+    let op_key = OperationAuthorizationKey {
+        tenant_id: runtime.tenant_id().clone(),
+        operation_id: runtime.operation_id().to_owned(),
+        plan_digest: runtime.plan_digest(),
+    };
+    let Some(op_auth) = permit_ledger.get_operation_authorization(&op_key)? else {
+        return Err(ExecutionError::AuthDenied(
+            "awaiting-reboot runtime lacks a durable operation authorization record",
+        ));
+    };
+    if op_auth.status != OperationAuthorizationStatus::Committed {
+        return Err(ExecutionError::AuthDenied(
+            "awaiting-reboot operation authorization is not committed",
+        ));
+    }
+    let Some(approved_action) = op_auth.approved_actions.get(runtime.step_id()) else {
+        return Err(ExecutionError::AuthDenied(
+            "awaiting-reboot step is not present in durable operation authorization",
+        ));
+    };
+    if approved_action.target() != runtime.target_id()
+        || approved_action.step_kind() != runtime.machine().step_kind()
+    {
+        return Err(ExecutionError::AuthDenied(
+            "awaiting-reboot runtime target or step kind does not match durable authorization",
+        ));
+    }
+    let Some(target_binding) = approved_action.connector_target_binding().cloned() else {
+        return Err(ExecutionError::AuthDenied(
+            "agentless reboot resume requires a signed connector_target_binding in durable authorization",
+        ));
+    };
+    if step_input.target_id != runtime.target_id()
+        || step_input.step_id != runtime.step_id()
+        || step_input.impact_class != op_auth.impact_class
+        || step_input.plan_digest != runtime.plan_digest()
+    {
+        return Err(ExecutionError::AuthDenied(
+            "agentless step input does not match awaiting-reboot runtime or durable authorization",
+        ));
+    }
+    if runtime.machine().step_kind() == OperationStepKind::Destructive {
+        let effect_key = ActionEffectKey {
+            tenant_id: runtime.tenant_id().clone(),
+            operation_id: runtime.operation_id().to_owned(),
+            action_id: runtime.step_id().to_owned(),
+            target_id: runtime.target_id().to_owned(),
+            plan_digest: runtime.plan_digest(),
+        };
+        let Some(rec) = permit_ledger.get_destructive_effect(&effect_key)? else {
+            return Err(ExecutionError::Conflict(
+                "destructive awaiting-reboot step lacks a durable effect guard",
+            ));
+        };
+        if rec.active_lease_id != lease.lease_id()
+            || !rec.runtime_bound
+            || !rec.execution_started
+            || rec.status != DestructiveEffectStatus::PotentiallyApplied
+        {
+            return Err(ExecutionError::Conflict(
+                "durable destructive-effect guard blocks resuming this reboot checkpoint",
+            ));
+        }
+    }
+    if connector.transport() != profile.transport() {
+        return Err(ExecutionError::Validation(
+            "connector transport does not match connector profile",
+        ));
+    }
+    if profile.target_id() != runtime.target_id() {
+        return Err(ExecutionError::AuthDenied(
+            "connector profile target_id does not match awaiting-reboot runtime",
+        ));
+    }
+    if profile.transport() != target_binding.transport()
+        || profile.host_endpoint() != target_binding.host_endpoint()
+        || profile.pinned_host_identity() != target_binding.pinned_host_identity()
+        || profile.transport_exception_id() != target_binding.transport_exception_id()
+        || profile.legacy_mechanism_exception_id() != target_binding.legacy_mechanism_exception_id()
+    {
+        return Err(ExecutionError::AuthDenied(
+            "connector profile does not match plan-bound connector_target_binding",
+        ));
+    }
+    if appraisal_ctx.tenant_id != runtime.tenant_id()
+        || appraisal_ctx.target_id != runtime.target_id()
+        || appraisal_ctx.impact_class != op_auth.impact_class
+        || appraisal_ctx.plan_digest != Some(runtime.plan_digest())
+    {
+        return Err(ExecutionError::AuthDenied(
+            "transport appraisal context does not match awaiting-reboot runtime or durable authorization",
+        ));
+    }
+
+    let tenant_id = runtime.tenant_id().clone();
+    let operation_id = runtime.operation_id().to_owned();
+    let step_id = runtime.step_id().to_owned();
+    let target_id = runtime.target_id().to_owned();
+    let plan_digest = runtime.plan_digest();
+    let binding = VerifiedDispatchBinding {
+        tenant_id: &tenant_id,
+        operation_id: &operation_id,
+        step_id: &step_id,
+        target_id: &target_id,
+        plan_digest,
+        crypto_profile: appraisal_ctx.crypto_profile,
+        impact_class: op_auth.impact_class,
+        auth_bounds: op_auth.auth_bounds,
+        lease,
+        verified_sealed_refs: step_input.sealed_refs.as_ref(),
+    };
+
+    let pre_snap = match context_provider.sample_dispatch_context() {
+        Ok(snap) => snap,
+        Err(err) => {
+            let fallback_ts = monotonic_runtime_ts(runtime, lease.window().issued_at_unix);
+            return Err(fail_awaiting_reboot_if_terminal(
                 runtime,
                 permit_ledger,
-                ExecutionEvent::ConnectionLost,
-                monotonic_runtime_ts(runtime, post_snap.now_unix),
+                fallback_ts,
                 err,
-            )),
+            ));
+        }
+    };
+
+    let appraisal = match (|| -> Result<VerifiedTransportAppraisal, ExecutionError> {
+        check_dispatch_horizon_binding(&binding, &pre_snap.as_context())?;
+        let appraisal = appraise_transport_with_uncertainty(
+            profile,
+            observed_transport,
+            appraisal_ctx,
+            pre_snap.now_unix,
+            pre_snap.clock_uncertainty_secs,
+            pre_snap.min_recovery_generation,
+        )?;
+        enforce_independent_verifier(
+            binding.impact_class,
+            independent_verifier,
+            binding.tenant_id,
+            binding.operation_id,
+            binding.step_id,
+            Some(binding.lease.lease_id()),
+            binding.plan_digest,
+            binding.target_id,
+            pre_snap.now_unix,
+            pre_snap.clock_uncertainty_secs,
+        )?;
+        credential.verify_binding_with_uncertainty(
+            binding.tenant_id,
+            binding.operation_id,
+            binding.lease.lease_id(),
+            binding.plan_digest,
+            binding.step_id,
+            binding.target_id,
+            pre_snap.now_unix,
+            pre_snap.clock_uncertainty_secs,
+        )?;
+        Ok(appraisal)
+    })() {
+        Ok(a) => a,
+        Err(err) => {
+            let fallback_ts = monotonic_runtime_ts(runtime, pre_snap.now_unix);
+            return Err(fail_awaiting_reboot_if_terminal(
+                runtime,
+                permit_ledger,
+                fallback_ts,
+                err,
+            ));
+        }
+    };
+
+    let mut session = connector.acquire(&appraisal, credential)?;
+
+    let outcome = (|| -> Result<(ExecutionState, Option<Sha512Digest>), ExecutionError> {
+        let post_snap = match context_provider.sample_dispatch_context() {
+            Ok(snap) => snap,
+            Err(err) => {
+                let fallback_ts = monotonic_runtime_ts(runtime, pre_snap.now_unix);
+                return Err(fail_awaiting_reboot_if_terminal(
+                    runtime,
+                    permit_ledger,
+                    fallback_ts,
+                    err,
+                ));
+            }
+        };
+
+        let negotiated = match verify_negotiated_session_post_acquire(
+            connector,
+            &session,
+            profile,
+            &target_binding,
+            &binding,
+            appraisal_ctx,
+            independent_verifier,
+            credential,
+            &post_snap,
+        ) {
+            Ok(negotiated) => negotiated,
+            Err(err) => {
+                let fallback_ts = monotonic_runtime_ts(runtime, post_snap.now_unix);
+                return Err(fail_awaiting_reboot_if_terminal(
+                    runtime,
+                    permit_ledger,
+                    fallback_ts,
+                    err,
+                ));
+            }
+        };
+
+        let obs = connector.probe_boot_identity(&mut session, step_input)?;
+        let resume_ts = monotonic_runtime_ts(runtime, post_snap.now_unix);
+        let resumed_state = runtime.resume_from_reboot_durable(
+            &mem_cp.checkpoint_id,
+            obs.boot_digest,
+            obs.effect_already_applied,
+            permit_ledger,
+            resume_ts,
+        )?;
+
+        if obs.effect_already_applied {
+            let post_probe_sample = context_provider.sample_dispatch_context();
+            let verify_ts = match &post_probe_sample {
+                Ok(snap) => monotonic_runtime_ts(runtime, snap.now_unix),
+                Err(_) => monotonic_runtime_ts(runtime, post_snap.now_unix),
+            };
+            verify_postcondition_and_finalize(
+                connector,
+                &mut session,
+                profile,
+                &negotiated,
+                appraisal_ctx,
+                independent_verifier,
+                credential,
+                &binding,
+                context_provider,
+                step_input,
+                runtime,
+                permit_ledger,
+                post_snap.now_unix,
+                post_probe_sample,
+                verify_ts,
+            )
+        } else {
+            let _ = resumed_state;
+            run_connector_step_and_finalize(
+                connector,
+                &mut session,
+                profile,
+                &negotiated,
+                appraisal_ctx,
+                independent_verifier,
+                credential,
+                &binding,
+                context_provider,
+                step_input,
+                runtime,
+                permit_ledger,
+                post_snap.now_unix,
+            )
         }
     })();
 

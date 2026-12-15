@@ -9,6 +9,8 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::borrow::Borrow;
+use core::cmp::Ordering;
 use core::fmt;
 
 use munio_approver_verify::enrollment::{ApprovalPolicy, ApproverSetSnapshot};
@@ -24,7 +26,7 @@ use munio_approver_verify::verifier::{
 };
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::{TenantId, is_canonical_identifier};
-use munio_contracts::mcj1::{JsonValue, parse as parse_mcj1};
+use munio_contracts::mcj1::{JsonValue, Mcj1Error, Mcj1ParseSink, parse_with_sink};
 use munio_contracts::plan::{
     ActionKind, CompiledPlan, PLAN_SCHEMA_VERSION, PlanAction, PlanCodecError, PlanSnapshot,
 };
@@ -72,6 +74,14 @@ const TEST_SENTINEL_BINDING_HOST: &[u8] = b"sentinel-bind-host-3e9c";
 const TEST_SENTINEL_BINDING_EXC: &[u8] = b"sentinel-bind-exc-2d4a";
 #[cfg(test)]
 const TEST_SENTINEL_BINDING_LEG: &[u8] = b"sentinel-bind-leg-8b5e";
+#[cfg(test)]
+const TEST_SENTINEL_PARSER_ERR: &[u8] = b"sentinel-parser-err-5e1c";
+#[cfg(test)]
+const TEST_SENTINEL_DUP_KEY: &[u8] = b"sentinel-dup-key-6d2b";
+#[cfg(test)]
+const TEST_SENTINEL_PENDING_KEY: &[u8] = b"sentinel-pend-key-1a9f";
+#[cfg(test)]
+const TEST_SENTINEL_GROW_STR: &[u8] = b"sentinel-grow-str-8c4d";
 
 #[cfg(test)]
 static TEST_SCRUBBED_CANONICAL_OK: core::sync::atomic::AtomicUsize =
@@ -93,6 +103,18 @@ static TEST_SCRUBBED_BINDING_EXC: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 #[cfg(test)]
 static TEST_SCRUBBED_BINDING_LEG: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_SCRUBBED_PARSER_ERR: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_SCRUBBED_DUP_KEY: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_SCRUBBED_PENDING_KEY: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_SCRUBBED_GROW_STR: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 #[cfg(test)]
 static TEST_NONZERO_AFTER_ZEROIZE: core::sync::atomic::AtomicUsize =
@@ -125,6 +147,18 @@ fn observe_zeroize_sentinels(buf: &[u8]) {
     }
     if contains_subslice(buf, TEST_SENTINEL_BINDING_LEG) {
         TEST_SCRUBBED_BINDING_LEG.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    if contains_subslice(buf, TEST_SENTINEL_PARSER_ERR) {
+        TEST_SCRUBBED_PARSER_ERR.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    if contains_subslice(buf, TEST_SENTINEL_DUP_KEY) {
+        TEST_SCRUBBED_DUP_KEY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    if contains_subslice(buf, TEST_SENTINEL_PENDING_KEY) {
+        TEST_SCRUBBED_PENDING_KEY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    if contains_subslice(buf, TEST_SENTINEL_GROW_STR) {
+        TEST_SCRUBBED_GROW_STR.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -210,7 +244,7 @@ fn zeroize_compiled_plan(plan: CompiledPlan) {
 }
 
 #[cfg(test)]
-static SCRUBBED_JSON_VALUE_DROPS: core::sync::atomic::AtomicUsize =
+static SCRUBBED_STRING_DROPS: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
@@ -221,15 +255,253 @@ static SCRUBBED_COMPILED_PLAN_DROPS: core::sync::atomic::AtomicUsize =
 static SCRUBBED_PLAN_SNAPSHOT_DROPS: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
-struct ScrubbingJsonValue(Option<JsonValue>);
+struct ScrubbingString(Option<String>);
 
-impl Drop for ScrubbingJsonValue {
-    fn drop(&mut self) {
-        if let Some(mut val) = self.0.take() {
-            zeroize_json_value(&mut val);
-            #[cfg(test)]
-            SCRUBBED_JSON_VALUE_DROPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+impl ScrubbingString {
+    fn with_capacity(capacity: usize) -> Self {
+        Self(Some(String::with_capacity(capacity)))
+    }
+
+    fn as_str(&self) -> &str {
+        self.0.as_deref().unwrap_or("")
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.0.as_ref().map_or(0, String::capacity)
+    }
+
+    fn push(&mut self, ch: char) {
+        let buf = self.0.get_or_insert_with(String::new);
+        let needed = buf.len().saturating_add(ch.len_utf8());
+        if buf.capacity().checked_sub(needed).is_none() {
+            let next_cap = needed.checked_next_power_of_two().unwrap_or(needed).max(16);
+            let mut grown = String::with_capacity(next_cap);
+            grown.push_str(buf.as_str());
+            grown.push(ch);
+            let mut old = core::mem::replace(buf, grown);
+            zeroize_string(&mut old);
+        } else {
+            buf.push(ch);
         }
+    }
+
+    fn into_string(mut self) -> String {
+        self.0.take().unwrap_or_default()
+    }
+}
+
+impl Borrow<str> for ScrubbingString {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq for ScrubbingString {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for ScrubbingString {}
+
+impl PartialOrd for ScrubbingString {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ScrubbingString {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl Drop for ScrubbingString {
+    fn drop(&mut self) {
+        if let Some(mut s) = self.0.take() {
+            zeroize_string(&mut s);
+            #[cfg(test)]
+            SCRUBBED_STRING_DROPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+struct ScrubbingArray(Vec<ScrubbingNode>);
+
+impl ScrubbingArray {
+    const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn push(&mut self, value: ScrubbingNode) {
+        if self.0.len() == self.0.capacity() {
+            let next_cap = self
+                .0
+                .capacity()
+                .checked_mul(2)
+                .unwrap_or(self.0.len().saturating_add(1))
+                .max(4);
+            let mut grown = Vec::with_capacity(next_cap);
+            let mut old = core::mem::take(&mut self.0);
+            for slot in &mut old {
+                grown.push(core::mem::replace(slot, ScrubbingNode::Null));
+            }
+            old.clear();
+            drop(old);
+            self.0 = grown;
+        }
+        self.0.push(value);
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn reverse(&mut self) {
+        self.0.reverse();
+    }
+
+    fn pop(&mut self) -> Option<ScrubbingNode> {
+        self.0.pop()
+    }
+
+    fn into_json_vec(mut self) -> Vec<JsonValue> {
+        let mut out = Vec::with_capacity(self.0.len());
+        self.0.reverse();
+        while let Some(item) = self.0.pop() {
+            out.push(item.into_json_value());
+        }
+        out
+    }
+}
+
+struct ScrubbingObject(BTreeMap<ScrubbingString, ScrubbingNode>);
+
+impl ScrubbingObject {
+    const fn new() -> Self {
+        Self(BTreeMap::new())
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.0.contains_key(key)
+    }
+
+    fn insert(&mut self, key: ScrubbingString, value: ScrubbingNode) {
+        let _ = self.0.insert(key, value);
+    }
+
+    fn remove(&mut self, key: &str) -> Option<ScrubbingNode> {
+        self.0.remove(key)
+    }
+
+    fn into_json_map(mut self) -> BTreeMap<String, JsonValue> {
+        let mut out = BTreeMap::new();
+        while let Some((key, val)) = self.0.pop_first() {
+            let _ = out.insert(key.into_string(), val.into_json_value());
+        }
+        out
+    }
+}
+
+enum ScrubbingNode {
+    Null,
+    Bool(bool),
+    Int(i64),
+    String(ScrubbingString),
+    Array(ScrubbingArray),
+    Object(ScrubbingObject),
+}
+
+impl ScrubbingNode {
+    fn into_json_value(self) -> JsonValue {
+        match self {
+            Self::Null => JsonValue::Null,
+            Self::Bool(b) => JsonValue::Bool(b),
+            Self::Int(n) => JsonValue::Int(n),
+            Self::String(s) => JsonValue::String(s.into_string()),
+            Self::Array(arr) => JsonValue::Array(arr.into_json_vec()),
+            Self::Object(obj) => JsonValue::Object(obj.into_json_map()),
+        }
+    }
+}
+
+struct ScrubbingMcj1Sink;
+
+impl Mcj1ParseSink for ScrubbingMcj1Sink {
+    type StringBuf = ScrubbingString;
+    type Key = ScrubbingString;
+    type Array = ScrubbingArray;
+    type Object = ScrubbingObject;
+    type Value = ScrubbingNode;
+
+    fn string_begin(&mut self, max_decoded_bytes: usize) -> Self::StringBuf {
+        ScrubbingString::with_capacity(max_decoded_bytes)
+    }
+
+    fn string_push(&mut self, buf: &mut Self::StringBuf, ch: char) {
+        buf.push(ch);
+    }
+
+    fn string_finish_key(&mut self, buf: Self::StringBuf) -> Self::Key {
+        buf
+    }
+
+    fn string_finish_value(&mut self, buf: Self::StringBuf) -> Self::Value {
+        ScrubbingNode::String(buf)
+    }
+
+    fn null(&mut self) -> Self::Value {
+        ScrubbingNode::Null
+    }
+
+    fn bool(&mut self, value: bool) -> Self::Value {
+        ScrubbingNode::Bool(value)
+    }
+
+    fn int(&mut self, value: i64) -> Self::Value {
+        ScrubbingNode::Int(value)
+    }
+
+    fn array_begin(&mut self) -> Self::Array {
+        ScrubbingArray::new()
+    }
+
+    fn array_push(&mut self, array: &mut Self::Array, value: Self::Value) {
+        array.push(value);
+    }
+
+    fn array_finish(&mut self, array: Self::Array) -> Self::Value {
+        ScrubbingNode::Array(array)
+    }
+
+    fn object_begin(&mut self) -> Self::Object {
+        ScrubbingObject::new()
+    }
+
+    fn object_insert(
+        &mut self,
+        object: &mut Self::Object,
+        key: Self::Key,
+        value: Self::Value,
+    ) -> Result<(), Mcj1Error> {
+        if object.contains_key(key.as_str()) {
+            drop(key);
+            drop(value);
+            // Return an empty key diagnostic so zero decrypted key bytes escape into an
+            // un-scrubbed error allocation.
+            return Err(Mcj1Error::DuplicateKey(String::new()));
+        }
+        object.insert(key, value);
+        Ok(())
+    }
+
+    fn object_finish(&mut self, object: Self::Object) -> Self::Value {
+        ScrubbingNode::Object(object)
     }
 }
 
@@ -269,40 +541,30 @@ fn parse_scrubbing_compiled_plan(bytes: &[u8]) -> Result<ScrubbingCompiledPlan, 
     let json = core::str::from_utf8(bytes).map_err(|_| {
         ExecutionError::Validation("sealed decrypted plan bytes are not valid UTF-8")
     })?;
-    let mut raw = ScrubbingJsonValue(Some(parse_mcj1(json).map_err(|_| {
+    let mut sink = ScrubbingMcj1Sink;
+    let raw = parse_with_sink(json, &mut sink).map_err(|_| {
         ExecutionError::Validation("sealed decrypted plan bytes are not valid canonical MCJ-1")
-    })?));
+    })?;
 
-    let Some(JsonValue::Object(ref mut map)) = raw.0 else {
+    let ScrubbingNode::Object(mut map) = raw else {
         return Err(ExecutionError::Validation(
             "sealed decrypted plan root must be a JSON object",
         ));
     };
 
     let schema_version = match map.remove("schema_version") {
-        Some(JsonValue::Int(v)) if v == PLAN_SCHEMA_VERSION => v,
-        Some(mut other) => {
-            zeroize_json_value(&mut other);
-            return Err(ExecutionError::Validation(
-                "sealed decrypted plan has missing or unsupported schema_version",
-            ));
-        }
-        None => {
+        Some(ScrubbingNode::Int(v)) if v == PLAN_SCHEMA_VERSION => v,
+        Some(_) | None => {
             return Err(ExecutionError::Validation(
                 "sealed decrypted plan has missing or unsupported schema_version",
             ));
         }
     };
     let tenant_id = match map.remove("tenant_id") {
-        Some(JsonValue::String(mut s)) => {
-            let parsed = TenantId::parse(&s);
-            zeroize_string(&mut s);
-            parsed.map_err(|_| {
-                ExecutionError::Validation("sealed decrypted plan has invalid tenant_id")
-            })?
-        }
-        Some(mut other) => {
-            zeroize_json_value(&mut other);
+        Some(ScrubbingNode::String(s)) => TenantId::parse(s.as_str()).map_err(|_| {
+            ExecutionError::Validation("sealed decrypted plan has invalid tenant_id")
+        })?,
+        Some(_) => {
             return Err(ExecutionError::Validation(
                 "sealed decrypted plan has non-string tenant_id",
             ));
@@ -314,9 +576,8 @@ fn parse_scrubbing_compiled_plan(bytes: &[u8]) -> Result<ScrubbingCompiledPlan, 
         }
     };
     let plan_id = match map.remove("plan_id") {
-        Some(JsonValue::String(s)) => s,
-        Some(mut other) => {
-            zeroize_json_value(&mut other);
+        Some(ScrubbingNode::String(s)) => s,
+        Some(_) => {
             return Err(ExecutionError::Validation(
                 "sealed decrypted plan has non-string plan_id",
             ));
@@ -328,10 +589,7 @@ fn parse_scrubbing_compiled_plan(bytes: &[u8]) -> Result<ScrubbingCompiledPlan, 
         }
     };
 
-    let mut actions_raw = ScrubbingJsonValue(map.remove("actions"));
-    let Some(JsonValue::Array(ref mut raw_actions)) = actions_raw.0 else {
-        let mut pid = plan_id;
-        zeroize_string(&mut pid);
+    let Some(ScrubbingNode::Array(mut raw_actions)) = map.remove("actions") else {
         return Err(ExecutionError::Validation(
             "sealed decrypted plan actions must be a non-empty array",
         ));
@@ -340,7 +598,7 @@ fn parse_scrubbing_compiled_plan(bytes: &[u8]) -> Result<ScrubbingCompiledPlan, 
     let mut snap_guard = ScrubbingPlanSnapshot(Some(PlanSnapshot {
         schema_version,
         tenant_id,
-        plan_id,
+        plan_id: plan_id.into_string(),
         actions: Vec::with_capacity(raw_actions.len()),
         extra_fields: BTreeMap::new(),
     }));
@@ -351,28 +609,25 @@ fn parse_scrubbing_compiled_plan(bytes: &[u8]) -> Result<ScrubbingCompiledPlan, 
         ));
     }
 
-    // Pop actions from the reversed vector instead of draining so any unvisited pending entries
-    // remain owned inside `actions_raw` (`ScrubbingJsonValue`) and are scrubbed on early error.
+    // Pop actions from the reversed scrubbing array so any unvisited entries remain owned inside
+    // `raw_actions` (`ScrubbingArray`) and are scrubbed automatically on early error.
     raw_actions.reverse();
     while let Some(entry) = raw_actions.pop() {
-        let mut entry_guard = ScrubbingJsonValue(Some(entry));
-        let Some(JsonValue::Object(ref mut amap)) = entry_guard.0 else {
+        let ScrubbingNode::Object(mut amap) = entry else {
             return Err(ExecutionError::Validation(
                 "sealed decrypted plan action entry must be a JSON object",
             ));
         };
         let action_id = match amap.remove("action_id") {
-            Some(JsonValue::String(mut s)) => {
-                if !is_canonical_identifier(&s) {
-                    zeroize_string(&mut s);
+            Some(ScrubbingNode::String(s)) => {
+                if !is_canonical_identifier(s.as_str()) {
                     return Err(ExecutionError::Validation(
                         "sealed decrypted plan action has non-canonical action_id",
                     ));
                 }
                 s
             }
-            Some(mut other) => {
-                zeroize_json_value(&mut other);
+            Some(_) => {
                 return Err(ExecutionError::Validation(
                     "sealed decrypted plan action has non-string action_id",
                 ));
@@ -384,99 +639,59 @@ fn parse_scrubbing_compiled_plan(bytes: &[u8]) -> Result<ScrubbingCompiledPlan, 
             }
         };
         let target = match amap.remove("target") {
-            Some(JsonValue::String(mut s)) => {
-                if !is_canonical_identifier(&s) {
-                    let mut aid = action_id;
-                    zeroize_string(&mut aid);
-                    zeroize_string(&mut s);
+            Some(ScrubbingNode::String(s)) => {
+                if !is_canonical_identifier(s.as_str()) {
                     return Err(ExecutionError::Validation(
                         "sealed decrypted plan action has non-canonical target",
                     ));
                 }
                 s
             }
-            Some(mut other) => {
-                let mut aid = action_id;
-                zeroize_string(&mut aid);
-                zeroize_json_value(&mut other);
+            Some(_) => {
                 return Err(ExecutionError::Validation(
                     "sealed decrypted plan action has non-string target",
                 ));
             }
             None => {
-                let mut aid = action_id;
-                zeroize_string(&mut aid);
                 return Err(ExecutionError::Validation(
                     "sealed decrypted plan action is missing target",
                 ));
             }
         };
         let kind = match amap.remove("kind") {
-            Some(JsonValue::String(mut s)) => {
-                let parsed = ActionKind::parse(&s);
-                zeroize_string(&mut s);
-                match parsed {
-                    Some(k) => k,
-                    None => {
-                        let mut aid = action_id;
-                        let mut tgt = target;
-                        zeroize_string(&mut aid);
-                        zeroize_string(&mut tgt);
-                        return Err(ExecutionError::Validation(
-                            "sealed decrypted plan action has invalid kind",
-                        ));
-                    }
-                }
-            }
-            Some(mut other) => {
-                let mut aid = action_id;
-                let mut tgt = target;
-                zeroize_string(&mut aid);
-                zeroize_string(&mut tgt);
-                zeroize_json_value(&mut other);
+            Some(ScrubbingNode::String(s)) => ActionKind::parse(s.as_str()).ok_or(
+                ExecutionError::Validation("sealed decrypted plan action has invalid kind"),
+            )?,
+            Some(_) => {
                 return Err(ExecutionError::Validation(
                     "sealed decrypted plan action has non-string kind",
                 ));
             }
             None => {
-                let mut aid = action_id;
-                let mut tgt = target;
-                zeroize_string(&mut aid);
-                zeroize_string(&mut tgt);
                 return Err(ExecutionError::Validation(
                     "sealed decrypted plan action is missing kind",
                 ));
             }
         };
         let priority = match amap.remove("priority") {
-            Some(JsonValue::Int(n)) => n,
-            Some(mut other) => {
-                let mut aid = action_id;
-                let mut tgt = target;
-                zeroize_string(&mut aid);
-                zeroize_string(&mut tgt);
-                zeroize_json_value(&mut other);
+            Some(ScrubbingNode::Int(n)) => n,
+            Some(_) => {
                 return Err(ExecutionError::Validation(
                     "sealed decrypted plan action has non-integer priority",
                 ));
             }
             None => {
-                let mut aid = action_id;
-                let mut tgt = target;
-                zeroize_string(&mut aid);
-                zeroize_string(&mut tgt);
                 return Err(ExecutionError::Validation(
                     "sealed decrypted plan action is missing priority",
                 ));
             }
         };
-        let extra_fields = core::mem::take(amap);
         let action = PlanAction {
-            action_id,
-            target,
+            action_id: action_id.into_string(),
+            target: target.into_string(),
             kind,
             priority,
-            extra_fields,
+            extra_fields: amap.into_json_map(),
         };
         if let Some(ref mut snap) = snap_guard.0 {
             snap.actions.push(action);
@@ -505,7 +720,7 @@ fn parse_scrubbing_compiled_plan(bytes: &[u8]) -> Result<ScrubbingCompiledPlan, 
     }
 
     if let Some(ref mut snap) = snap_guard.0 {
-        snap.extra_fields = core::mem::take(map);
+        snap.extra_fields = map.into_json_map();
     }
 
     let snapshot = snap_guard.0.take().ok_or(ExecutionError::Validation(
@@ -808,13 +1023,17 @@ pub enum WorkItemOrigin {
 ///
 /// Scrubbing is best-effort within pure safe Rust (`#![forbid(unsafe_code)]`) without a custom
 /// zeroizing global allocator:
+/// - MCJ-1 parsing for sealed plans runs through a dedicated scrub-aware sink
+///   ([`munio_contracts::mcj1::parse_with_sink`]) that pre-sizes string buffers from the raw JSON
+///   span, scrubs any defensive reallocation, and owns every parsed string, key, array, and object
+///   in scrub-on-drop guards so malformed-input parse failures (including duplicate keys, invalid
+///   escapes, truncated containers, and budget/depth limit rejections) scrub all parser-owned
+///   plaintext allocations before returning;
 /// - owned final allocations held by [`ZeroizingSealedPlan`], [`VerifiedPlanAction`],
 ///   [`VerifiedConnectorTargetBinding`], and internal scrub guards are explicitly overwritten
 ///   across full allocated capacity before deallocation;
-/// - transient allocations created inside the generic MCJ-1 parser (for example intermediate
-///   `String` buffer growths during JSON string unescaping, or parser-local buffers dropped on
-///   malformed-input parse errors before handing values to the outer scrub guard) cannot be
-///   intercepted or scrubbed by this wrapper; and
+/// - container internal metadata allocated by `alloc::collections::BTreeMap` nodes (not the owned
+///   string buffers themselves) is not intercepted without a custom zeroizing global allocator; and
 /// - callers that invoke [`VerifiedConnectorTargetBinding::to_json_value`] obtain ordinary
 ///   unscrubbed [`JsonValue`] copies and must avoid calling that helper on sensitive sealed
 ///   verification paths.
@@ -2307,13 +2526,13 @@ mod tests {
         let after = ZEROIZING_SEALED_PLAN_DROPS.load(core::sync::atomic::Ordering::Relaxed);
         assert!(after > before);
 
-        let before_json = SCRUBBED_JSON_VALUE_DROPS.load(core::sync::atomic::Ordering::Relaxed);
+        let before_strings = SCRUBBED_STRING_DROPS.load(core::sync::atomic::Ordering::Relaxed);
         let err = ZeroizingSealedPlan::from_canonical_bytes(
             b"{\"plan_id\":\"secret-p\",\"schema_version\":99}".to_vec(),
         );
         assert!(err.is_err());
-        let after_json = SCRUBBED_JSON_VALUE_DROPS.load(core::sync::atomic::Ordering::Relaxed);
-        assert!(after_json > before_json);
+        let after_strings = SCRUBBED_STRING_DROPS.load(core::sync::atomic::Ordering::Relaxed);
+        assert!(after_strings > before_strings);
 
         let canonical_plan = CompiledPlan::from_snapshot(PlanSnapshot {
             schema_version: PLAN_SCHEMA_VERSION,
@@ -2680,5 +2899,166 @@ mod tests {
             0
         );
         Ok(())
+    }
+
+    #[test]
+    fn scrubbing_mcj1_sink_scrubs_parser_allocations_on_all_error_paths() {
+        use core::sync::atomic::Ordering;
+        use munio_contracts::mcj1::{MCJ1_MAX_DEPTH, MCJ1_MAX_NODES, MCJ1_MAX_STRING_BYTES};
+
+        // 1. Trailing data after valid root object scrubs all parsed strings on Drop.
+        let before = TEST_SCRUBBED_PARSER_ERR.load(Ordering::Relaxed);
+        let trailing = r#"{"secret":"sentinel-parser-err-5e1c"} trailing"#;
+        assert!(matches!(
+            parse_scrubbing_compiled_plan(trailing.as_bytes()),
+            Err(ExecutionError::Validation(
+                "sealed decrypted plan bytes are not valid canonical MCJ-1"
+            ))
+        ));
+        assert!(TEST_SCRUBBED_PARSER_ERR.load(Ordering::Relaxed) > before);
+
+        // 2. Duplicate key scrubs BOTH the original entry and the duplicate key/value AND returns
+        //    an empty duplicate-key diagnostic string (zero plaintext leaked in the error).
+        let before_dup = TEST_SCRUBBED_DUP_KEY.load(Ordering::Relaxed);
+        let dup_json = r#"{"sentinel-dup-key-6d2b":"v1","sentinel-dup-key-6d2b":"v2"}"#;
+        let mut sink = ScrubbingMcj1Sink;
+        let dup_err = parse_with_sink(dup_json, &mut sink);
+        assert!(matches!(
+            dup_err,
+            Err(Mcj1Error::DuplicateKey(ref key)) if key.is_empty()
+        ));
+        assert!(TEST_SCRUBBED_DUP_KEY.load(Ordering::Relaxed) >= before_dup + 2);
+
+        // 3. Invalid escape inside string scrubs the partially decoded string buffer.
+        let before = TEST_SCRUBBED_PARSER_ERR.load(Ordering::Relaxed);
+        let bad_escape = r#"{"k":"sentinel-parser-err-5e1c\q"}"#;
+        assert!(parse_scrubbing_compiled_plan(bad_escape.as_bytes()).is_err());
+        assert!(TEST_SCRUBBED_PARSER_ERR.load(Ordering::Relaxed) > before);
+
+        // 4. Unescaped control character inside string scrubs the partial string buffer.
+        let before = TEST_SCRUBBED_PARSER_ERR.load(Ordering::Relaxed);
+        let ctrl = "{\"k\":\"sentinel-parser-err-5e1c\x01\"}";
+        assert!(parse_scrubbing_compiled_plan(ctrl.as_bytes()).is_err());
+        assert!(TEST_SCRUBBED_PARSER_ERR.load(Ordering::Relaxed) > before);
+
+        // 5. Truncated string scrubs the partial string buffer.
+        let before = TEST_SCRUBBED_PARSER_ERR.load(Ordering::Relaxed);
+        let trunc_str = r#"{"k":"sentinel-parser-err-5e1c"#;
+        assert!(parse_scrubbing_compiled_plan(trunc_str.as_bytes()).is_err());
+        assert!(TEST_SCRUBBED_PARSER_ERR.load(Ordering::Relaxed) > before);
+
+        // 6. Missing colon after object key scrubs the pending key held in the parser frame.
+        let before_pend = TEST_SCRUBBED_PENDING_KEY.load(Ordering::Relaxed);
+        let missing_colon = r#"{"sentinel-pend-key-1a9f" 123}"#;
+        assert!(parse_scrubbing_compiled_plan(missing_colon.as_bytes()).is_err());
+        assert!(TEST_SCRUBBED_PENDING_KEY.load(Ordering::Relaxed) > before_pend);
+
+        // 7. Truncated array/object scrubs already-parsed sibling values inside active frames.
+        let before = TEST_SCRUBBED_PARSER_ERR.load(Ordering::Relaxed);
+        let trunc_arr = r#"{"arr":["sentinel-parser-err-5e1c","more""#;
+        assert!(parse_scrubbing_compiled_plan(trunc_arr.as_bytes()).is_err());
+        assert!(TEST_SCRUBBED_PARSER_ERR.load(Ordering::Relaxed) > before);
+
+        // 8. Depth limit exceeded scrubs previously parsed strings in outer frames.
+        let before = TEST_SCRUBBED_PARSER_ERR.load(Ordering::Relaxed);
+        let mut deep = String::from(r#"{"keep":"sentinel-parser-err-5e1c","deep":"#);
+        for _ in 0..=MCJ1_MAX_DEPTH {
+            deep.push('[');
+        }
+        assert!(parse_scrubbing_compiled_plan(deep.as_bytes()).is_err());
+        assert!(TEST_SCRUBBED_PARSER_ERR.load(Ordering::Relaxed) > before);
+
+        // 9. Node budget exceeded scrubs earlier strings in active frames.
+        let before = TEST_SCRUBBED_PARSER_ERR.load(Ordering::Relaxed);
+        let mut many_nodes = String::from(r#"["sentinel-parser-err-5e1c""#);
+        for _ in 0..=MCJ1_MAX_NODES {
+            many_nodes.push_str(",0");
+        }
+        many_nodes.push(']');
+        assert!(parse_scrubbing_compiled_plan(many_nodes.as_bytes()).is_err());
+        assert!(TEST_SCRUBBED_PARSER_ERR.load(Ordering::Relaxed) > before);
+
+        // 10. String byte budget exceeded scrubs earlier strings and the partial offending string.
+        let before = TEST_SCRUBBED_PARSER_ERR.load(Ordering::Relaxed);
+        let mut over_budget = String::from(r#"["sentinel-parser-err-5e1c",""#);
+        over_budget.extend(core::iter::repeat_n('a', MCJ1_MAX_STRING_BYTES));
+        over_budget.push_str("\"]");
+        assert!(parse_scrubbing_compiled_plan(over_budget.as_bytes()).is_err());
+        assert!(TEST_SCRUBBED_PARSER_ERR.load(Ordering::Relaxed) > before);
+
+        // 11. Defensive scrub-on-grow in ScrubbingString scrubs the superseded buffer when capacity
+        //     is exceeded.
+        let before_grow = TEST_SCRUBBED_GROW_STR.load(Ordering::Relaxed);
+        {
+            let mut s = ScrubbingString::with_capacity(4);
+            for ch in "sentinel-grow-str-8c4d-extra-bytes-to-force-reallocation".chars() {
+                s.push(ch);
+            }
+            assert!(TEST_SCRUBBED_GROW_STR.load(Ordering::Relaxed) > before_grow);
+            drop(s);
+        }
+        assert!(TEST_SCRUBBED_GROW_STR.load(Ordering::Relaxed) >= before_grow + 2);
+
+        // 12. Defensive growth in ScrubbingArray preserves every item and scrubs all items on drop.
+        let before = TEST_SCRUBBED_PARSER_ERR.load(Ordering::Relaxed);
+        let mut arr_json = String::from("[");
+        for i in 0..10usize {
+            if i > 0 {
+                arr_json.push(',');
+            }
+            arr_json.push_str("\"sentinel-parser-err-5e1c\"");
+        }
+        arr_json.push(']');
+        let mut arr_sink = ScrubbingMcj1Sink;
+        let parsed = parse_with_sink(&arr_json, &mut arr_sink);
+        assert!(parsed.is_ok());
+        drop(parsed);
+        assert!(TEST_SCRUBBED_PARSER_ERR.load(Ordering::Relaxed) >= before + 10);
+
+        assert_eq!(TEST_NONZERO_AFTER_ZEROIZE.load(Ordering::Relaxed), 0);
+        assert!(SCRUBBED_STRING_DROPS.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn scrubbing_primitives_exact_capacity_equality_and_array_ops() {
+        // Exact capacity boundary: pushing up to capacity does not reallocate; exceeding grows.
+        let mut exact = ScrubbingString::with_capacity(4);
+        assert_eq!(exact.capacity(), 4);
+        exact.push('a');
+        assert_eq!(exact.capacity(), 4);
+        exact.push('b');
+        exact.push('c');
+        exact.push('d');
+        assert_eq!(exact.capacity(), 4);
+        assert_eq!(exact.as_str(), "abcd");
+        exact.push('e');
+        assert!(exact.capacity() >= 16);
+        assert_eq!(exact.as_str(), "abcde");
+
+        // PartialEq distinguishes equal vs unequal ScrubbingString values.
+        let mut same = ScrubbingString::with_capacity(5);
+        for ch in "abcde".chars() {
+            same.push(ch);
+        }
+        let mut diff = ScrubbingString::with_capacity(5);
+        for ch in "abcfg".chars() {
+            diff.push(ch);
+        }
+        assert!(exact == same);
+        assert!(exact != diff);
+
+        // ScrubbingArray::is_empty, len, reverse, and pop preserve element order.
+        let mut arr = ScrubbingArray::new();
+        assert!(arr.is_empty());
+        assert_eq!(arr.len(), 0);
+        arr.push(ScrubbingNode::Int(10));
+        arr.push(ScrubbingNode::Int(20));
+        assert!(!arr.is_empty());
+        assert_eq!(arr.len(), 2);
+        arr.reverse();
+        assert!(matches!(arr.pop(), Some(ScrubbingNode::Int(10))));
+        assert!(matches!(arr.pop(), Some(ScrubbingNode::Int(20))));
+        assert!(arr.is_empty());
+        assert_eq!(arr.len(), 0);
     }
 }

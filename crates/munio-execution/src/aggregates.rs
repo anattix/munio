@@ -2235,17 +2235,19 @@ impl AgentlessTransportException {
         self.signing_domain
     }
 
-    /// Validate that this exception's tenant, transport, window, impact ceiling, scope digest,
-    /// and (for observe-only target-set exceptions) concrete target membership match a step at
-    /// `now_unix`.
+    /// Validate that this exception's tenant, transport, window, impact ceiling, monotonic
+    /// governance epoch floors, scope digest, and (for observe-only target-set exceptions)
+    /// concrete target membership match a step at `now_unix`.
     ///
     /// # Errors
     ///
-    /// Returns [`ExecutionError::CryptoProfileUnavailable`] on any tenant, transport, time,
+    /// Returns [`ExecutionError::Quorum`] (`ApproverError::EpochRegression`) if any bound minimum
+    /// governance epoch floor regressed below `current_epoch_floors`, or
+    /// [`ExecutionError::CryptoProfileUnavailable`] on any tenant, transport, time,
     /// impact-ceiling, scope digest, or target membership mismatch.
     #[expect(
         clippy::too_many_arguments,
-        reason = "Step validation binds tenant, transport, target, impact class, plan digest, authorized target set, and timestamp"
+        reason = "Step validation binds tenant, transport, target, impact class, plan digest, authorized target set, epoch floors, and timestamp"
     )]
     pub fn validate_for_step(
         &self,
@@ -2255,6 +2257,7 @@ impl AgentlessTransportException {
         impact_class: ImpactClass,
         plan_digest: Option<Sha512Digest>,
         authorized_target_set: Option<&AuthorizedTargetSet>,
+        current_epoch_floors: TrustedEpochFloors,
         now_unix: u64,
     ) -> Result<(), ExecutionError> {
         if self.tenant_id != *tenant_id {
@@ -2269,6 +2272,7 @@ impl AgentlessTransportException {
                 reason: "transport exception does not match connector transport",
             });
         }
+        validate_exception_min_epochs(self.min_epochs, current_epoch_floors)?;
         if now_unix < self.issued_at_unix || now_unix >= self.expires_at_unix {
             return Err(ExecutionError::CryptoProfileUnavailable {
                 limit_id: None,
@@ -2725,13 +2729,20 @@ impl LegacyMechanismException {
         false
     }
 
-    /// Validate that this legacy-mechanism exception is active and scoped for
-    /// `(tenant_id, transport, target_id, host_endpoint, impact_class, now_unix)`.
+    /// Validate that this legacy-mechanism exception is active, meets current monotonic
+    /// governance epoch floors, and is scoped for
+    /// `(tenant_id, transport, target_id, host_endpoint, impact_class, current_epoch_floors, now_unix)`.
     ///
     /// # Errors
     ///
-    /// Returns [`ExecutionError::CryptoProfileUnavailable`] if tenant, transport, target, host
-    /// endpoint, impact ceiling, or active window does not match.
+    /// Returns [`ExecutionError::Quorum`] (`ApproverError::EpochRegression`) if any bound minimum
+    /// governance epoch floor regressed below `current_epoch_floors`, or
+    /// [`ExecutionError::CryptoProfileUnavailable`] if tenant, transport, target, host endpoint,
+    /// impact ceiling, or active window does not match.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Legacy exception validation binds tenant, transport, target, endpoint, impact class, epoch floors, and timestamp"
+    )]
     pub fn validate_active(
         &self,
         tenant_id: &TenantId,
@@ -2739,6 +2750,7 @@ impl LegacyMechanismException {
         target_id: &str,
         host_endpoint: &str,
         impact_class: ImpactClass,
+        current_epoch_floors: TrustedEpochFloors,
         now_unix: u64,
     ) -> Result<(), ExecutionError> {
         if self.tenant_id != *tenant_id {
@@ -2771,6 +2783,7 @@ impl LegacyMechanismException {
                 reason: "step impact class exceeds legacy mechanism exception ceiling",
             });
         }
+        validate_exception_min_epochs(self.min_epochs, current_epoch_floors)?;
         if now_unix < self.issued_at_unix || now_unix >= self.expires_at_unix {
             return Err(ExecutionError::CryptoProfileUnavailable {
                 limit_id: None,
@@ -2779,6 +2792,50 @@ impl LegacyMechanismException {
         }
         Ok(())
     }
+}
+
+fn validate_exception_min_epochs(
+    bound: TrustedEpochFloors,
+    current_floors: TrustedEpochFloors,
+) -> Result<(), ExecutionError> {
+    let checks = [
+        (
+            "recovery_generation",
+            bound.min_recovery_generation,
+            current_floors.min_recovery_generation,
+        ),
+        (
+            "trust_epoch",
+            bound.min_trust_epoch,
+            current_floors.min_trust_epoch,
+        ),
+        (
+            "revocation_epoch",
+            bound.min_revocation_epoch,
+            current_floors.min_revocation_epoch,
+        ),
+        (
+            "profile_epoch",
+            bound.min_profile_epoch,
+            current_floors.min_profile_epoch,
+        ),
+        (
+            "key_set_epoch",
+            bound.min_key_set_epoch,
+            current_floors.min_key_set_epoch,
+        ),
+    ];
+    for (field, bound_min, required_min) in checks {
+        if bound_min < required_min {
+            return Err(ApproverError::EpochRegression {
+                field,
+                required_min,
+                found: bound_min,
+            }
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// Executor-side cryptographic verification context for authenticating hardware-quorum-signed
@@ -3239,15 +3296,18 @@ impl VerifiedAgentlessTransportException {
         self.policy_decision
     }
 
-    /// Validate that this verified exception authorizes a concrete step at `now_unix`.
+    /// Validate that this verified exception authorizes a concrete step at `now_unix` under
+    /// `current_epoch_floors`.
     ///
     /// # Errors
     ///
-    /// Returns [`ExecutionError::CryptoProfileUnavailable`] on any tenant, transport, time,
+    /// Returns [`ExecutionError::Quorum`] (`ApproverError::EpochRegression`) if any bound
+    /// governance epoch floor regressed below `current_epoch_floors`, or
+    /// [`ExecutionError::CryptoProfileUnavailable`] on any tenant, transport, time,
     /// impact-ceiling, scope digest, or target membership mismatch.
     #[expect(
         clippy::too_many_arguments,
-        reason = "Step validation binds tenant, transport, target, impact class, plan digest, authorized target set, and timestamp"
+        reason = "Step validation binds tenant, transport, target, impact class, plan digest, authorized target set, epoch floors, and timestamp"
     )]
     pub fn validate_for_step(
         &self,
@@ -3257,6 +3317,7 @@ impl VerifiedAgentlessTransportException {
         impact_class: ImpactClass,
         plan_digest: Option<Sha512Digest>,
         authorized_target_set: Option<&AuthorizedTargetSet>,
+        current_epoch_floors: TrustedEpochFloors,
         now_unix: u64,
     ) -> Result<(), ExecutionError> {
         self.record.validate_for_step(
@@ -3266,6 +3327,7 @@ impl VerifiedAgentlessTransportException {
             impact_class,
             plan_digest,
             authorized_target_set,
+            current_epoch_floors,
             now_unix,
         )
     }
@@ -3362,12 +3424,18 @@ impl VerifiedLegacyMechanismException {
     }
 
     /// Validate that this verified legacy-mechanism exception is active for
-    /// `(tenant_id, transport, target_id, host_endpoint, impact_class, now_unix)`.
+    /// `(tenant_id, transport, target_id, host_endpoint, impact_class, current_epoch_floors, now_unix)`.
     ///
     /// # Errors
     ///
-    /// Returns [`ExecutionError::CryptoProfileUnavailable`] if tenant, transport, target,
-    /// endpoint, impact-class ceiling, or active window does not match.
+    /// Returns [`ExecutionError::Quorum`] (`ApproverError::EpochRegression`) if any bound
+    /// governance epoch floor regressed below `current_epoch_floors`, or
+    /// [`ExecutionError::CryptoProfileUnavailable`] if tenant, transport, target, endpoint,
+    /// impact-class ceiling, or active window does not match.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Legacy exception validation binds tenant, transport, target, endpoint, impact class, epoch floors, and timestamp"
+    )]
     pub fn validate_active(
         &self,
         tenant_id: &TenantId,
@@ -3375,6 +3443,7 @@ impl VerifiedLegacyMechanismException {
         target_id: &str,
         host_endpoint: &str,
         impact_class: ImpactClass,
+        current_epoch_floors: TrustedEpochFloors,
         now_unix: u64,
     ) -> Result<(), ExecutionError> {
         self.record.validate_active(
@@ -3383,6 +3452,7 @@ impl VerifiedLegacyMechanismException {
             target_id,
             host_endpoint,
             impact_class,
+            current_epoch_floors,
             now_unix,
         )
     }

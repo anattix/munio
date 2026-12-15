@@ -417,6 +417,11 @@ pub struct RebootCheckpoint {
     pub pre_reboot_boot_digest: Sha512Digest,
     /// Timestamp (Unix seconds) when the reboot checkpoint was persisted.
     pub created_at_unix: u64,
+    /// Optional domain-separated SHA-512 binding digest anchored when the checkpoint is recorded
+    /// by the verified execution connector, cryptographically binding the consumed execution
+    /// lease, cryptographic profile, and verified sealed-envelope references across crash
+    /// recovery so post-reboot resumption cannot be forged.
+    pub resume_binding_digest: Option<Sha512Digest>,
 }
 
 /// Immutable receipt produced once an execution attempt reaches a terminal outcome
@@ -1269,6 +1274,13 @@ impl ExecutionRuntime {
                 {
                     return Err(ExecutionError::Validation(
                         "reboot checkpoint created_at_unix must match final RequestReboot transition timestamp",
+                    ));
+                }
+                if snapshot.step_kind == OperationStepKind::Destructive
+                    && cp.resume_binding_digest.is_none()
+                {
+                    return Err(ExecutionError::Validation(
+                        "destructive awaiting-reboot checkpoint requires a connector resume_binding_digest",
                     ));
                 }
                 if let Some(ref step_key) = step_replay_key {
@@ -2175,16 +2187,24 @@ impl ExecutionRuntime {
         Ok(next.state())
     }
 
-    /// Transition from `Running` to `AwaitingReboot`, durably anchoring the [`RebootCheckpoint`]
-    /// (including `pre_reboot_boot_digest` and `created_at_unix`) and advancing the durable
-    /// progress watermark in `permit_ledger` before mutating in-memory state.
+    /// Transition a **non-destructive** runtime from `Running` to `AwaitingReboot`, durably
+    /// anchoring the [`RebootCheckpoint`] (including `pre_reboot_boot_digest` and
+    /// `created_at_unix`) and advancing the durable progress watermark in `permit_ledger` before
+    /// mutating in-memory state.
+    ///
+    /// For [`OperationStepKind::Destructive`] runtimes, this method fails closed: destructive
+    /// reboot checkpointing and post-reboot resumption MUST be driven by the verified execution
+    /// connector ([`crate::connector::execute_agentless_step`] /
+    /// [`crate::connector::resume_agentless_reboot`]) so boot identity and applied-effect state
+    /// come from an authenticated connector session rather than unverified caller booleans.
     ///
     /// # Errors
     ///
-    /// Returns [`ExecutionError::Validation`] if `checkpoint_id` is non-canonical, `now_unix`
-    /// regresses, or transition history exceeds [`MAX_TRANSITION_HISTORY_LEN`];
-    /// [`ExecutionError::Conflict`] if a receipt is finalized or durable checkpoint persistence
-    /// fails; or [`ExecutionError::ExecState`] if not currently in [`ExecutionState::Running`].
+    /// Returns [`ExecutionError::Conflict`] if `self.step_kind()` is
+    /// [`OperationStepKind::Destructive`], a receipt is finalized, or durable checkpoint
+    /// persistence fails; [`ExecutionError::Validation`] if `checkpoint_id` is non-canonical,
+    /// `now_unix` regresses, or transition history exceeds [`MAX_TRANSITION_HISTORY_LEN`]; or
+    /// [`ExecutionError::ExecState`] if not currently in [`ExecutionState::Running`].
     pub fn checkpoint_reboot(
         &mut self,
         checkpoint_id: String,
@@ -2192,9 +2212,38 @@ impl ExecutionRuntime {
         permit_ledger: &mut dyn ExecutionPermitLedger,
         now_unix: u64,
     ) -> Result<&RebootCheckpoint, ExecutionError> {
+        if self.machine.step_kind() == OperationStepKind::Destructive {
+            return Err(ExecutionError::Conflict(
+                "destructive reboot transitions must be driven by the verified execution connector",
+            ));
+        }
+        self.checkpoint_reboot_durable(
+            checkpoint_id,
+            pre_reboot_boot_digest,
+            None,
+            permit_ledger,
+            now_unix,
+        )
+    }
+
+    pub(crate) fn checkpoint_reboot_durable(
+        &mut self,
+        checkpoint_id: String,
+        pre_reboot_boot_digest: Sha512Digest,
+        resume_binding_digest: Option<Sha512Digest>,
+        permit_ledger: &mut dyn ExecutionPermitLedger,
+        now_unix: u64,
+    ) -> Result<&RebootCheckpoint, ExecutionError> {
         if !is_canonical_identifier(&checkpoint_id) {
             return Err(ExecutionError::Validation(
                 "checkpoint_id must be a canonical identifier",
+            ));
+        }
+        if self.machine.step_kind() == OperationStepKind::Destructive
+            && resume_binding_digest.is_none()
+        {
+            return Err(ExecutionError::Validation(
+                "destructive reboot checkpoint requires a connector resume_binding_digest",
             ));
         }
         if self.finalized_receipt.is_some() {
@@ -2211,6 +2260,7 @@ impl ExecutionRuntime {
             attempt: next.attempt(),
             pre_reboot_boot_digest,
             created_at_unix: now_unix,
+            resume_binding_digest,
         };
         let record = TransitionRecord {
             from,
@@ -2249,22 +2299,46 @@ impl ExecutionRuntime {
         Ok(self.active_reboot_checkpoint.insert(checkpoint))
     }
 
-    /// Resume after a reboot checkpoint, verifying that `checkpoint_id` matches the active and
-    /// durable checkpoint and that `post_reboot_boot_digest` changed relative to pre-reboot.
+    /// Resume a **non-destructive** runtime after a reboot checkpoint, verifying that
+    /// `checkpoint_id` matches the active and durable checkpoint and that
+    /// `post_reboot_boot_digest` changed relative to pre-reboot.
     ///
-    /// For [`OperationStepKind::Destructive`] runtimes with `effect_already_applied == true`,
-    /// durably latches [`DestructiveEffectStatus::Applied`] in `permit_ledger` **before**
-    /// mutating the in-memory runtime so a post-resume crash can never replay the stale
-    /// `AwaitingReboot` checkpoint with `effect_already_applied = false`.
+    /// For [`OperationStepKind::Destructive`] runtimes, this method fails closed: destructive
+    /// post-reboot resumption MUST be driven by [`crate::connector::resume_agentless_reboot`]
+    /// using an authenticated [`crate::connector::RebootBootObservation`] so callers cannot forge
+    /// `effect_already_applied` or skip durable `Applied` latching.
     ///
     /// # Errors
     ///
-    /// Returns [`ExecutionError::Conflict`] if no matching checkpoint is active/durable, the host
-    /// has not actually rebooted (identical boot digest), or durable ledger advancement fails;
+    /// Returns [`ExecutionError::Conflict`] if `self.step_kind()` is
+    /// [`OperationStepKind::Destructive`], no matching checkpoint is active/durable, the host has
+    /// not actually rebooted (identical boot digest), or durable ledger advancement fails;
     /// [`ExecutionError::Validation`] if `now_unix` regresses or history reaches
     /// [`MAX_TRANSITION_HISTORY_LEN`]; or [`ExecutionError::ExecState`] if the state transition
     /// fails.
     pub fn resume_from_reboot(
+        &mut self,
+        checkpoint_id: &str,
+        post_reboot_boot_digest: Sha512Digest,
+        effect_already_applied: bool,
+        permit_ledger: &mut dyn ExecutionPermitLedger,
+        now_unix: u64,
+    ) -> Result<ExecutionState, ExecutionError> {
+        if self.machine.step_kind() == OperationStepKind::Destructive {
+            return Err(ExecutionError::Conflict(
+                "destructive reboot transitions must be driven by the verified execution connector",
+            ));
+        }
+        self.resume_from_reboot_durable(
+            checkpoint_id,
+            post_reboot_boot_digest,
+            effect_already_applied,
+            permit_ledger,
+            now_unix,
+        )
+    }
+
+    pub(crate) fn resume_from_reboot_durable(
         &mut self,
         checkpoint_id: &str,
         post_reboot_boot_digest: Sha512Digest,
@@ -2911,12 +2985,59 @@ mod tests {
             rt1.start_destructive(&mut ledger, now + 2)?,
             ExecutionState::Running
         );
+        // Public `checkpoint_reboot` fails closed on destructive runtimes.
+        assert!(matches!(
+            rt1.checkpoint_reboot(String::from("cp-pub-deny"), boot_pre, &mut ledger, now + 3),
+            Err(ExecutionError::Conflict(
+                "destructive reboot transitions must be driven by the verified execution connector"
+            ))
+        ));
+        // Destructive internal checkpoint without a connector resume_binding_digest fails closed.
+        assert!(matches!(
+            rt1.checkpoint_reboot_durable(
+                String::from("cp-no-bind"),
+                boot_pre,
+                None,
+                &mut ledger,
+                now + 3,
+            ),
+            Err(ExecutionError::Validation(
+                "destructive reboot checkpoint requires a connector resume_binding_digest"
+            ))
+        ));
+        let bind_d1 = Sha512Digest::from_bytes([0x51; 64]);
         let cp = rt1
-            .checkpoint_reboot(String::from("cp-int-1"), boot_pre, &mut ledger, now + 3)?
+            .checkpoint_reboot_durable(
+                String::from("cp-int-1"),
+                boot_pre,
+                Some(bind_d1),
+                &mut ledger,
+                now + 3,
+            )?
             .clone();
+        assert_eq!(cp.resume_binding_digest, Some(bind_d1));
         assert_eq!(rt1.state(), ExecutionState::AwaitingReboot);
+        // Public `resume_from_reboot` fails closed on destructive runtimes (both true and false).
+        assert!(matches!(
+            rt1.resume_from_reboot(&cp.checkpoint_id, boot_post, false, &mut ledger, now + 4),
+            Err(ExecutionError::Conflict(
+                "destructive reboot transitions must be driven by the verified execution connector"
+            ))
+        ));
+        assert!(matches!(
+            rt1.resume_from_reboot(&cp.checkpoint_id, boot_post, true, &mut ledger, now + 4),
+            Err(ExecutionError::Conflict(
+                "destructive reboot transitions must be driven by the verified execution connector"
+            ))
+        ));
         assert_eq!(
-            rt1.resume_from_reboot(&cp.checkpoint_id, boot_post, true, &mut ledger, now + 4)?,
+            rt1.resume_from_reboot_durable(
+                &cp.checkpoint_id,
+                boot_post,
+                true,
+                &mut ledger,
+                now + 4
+            )?,
             ExecutionState::Verifying
         );
         assert!(ledger.get_reboot_checkpoint(&permit_key_a)?.is_none());
@@ -2949,11 +3070,17 @@ mod tests {
             Err(ExecutionError::Conflict(_))
         ));
         assert!(matches!(
-            rt1.checkpoint_reboot(String::from("cp-fin"), boot_post, &mut ledger, now + 7),
+            rt1.checkpoint_reboot_durable(
+                String::from("cp-fin"),
+                boot_post,
+                Some(bind_d1),
+                &mut ledger,
+                now + 7,
+            ),
             Err(ExecutionError::Conflict(_))
         ));
         assert!(matches!(
-            rt1.resume_from_reboot("cp-fin", boot_pre, false, &mut ledger, now + 7),
+            rt1.resume_from_reboot_durable("cp-fin", boot_pre, false, &mut ledger, now + 7),
             Err(ExecutionError::Conflict(_))
         ));
 
@@ -2977,11 +3104,24 @@ mod tests {
             rt3.start_destructive(&mut ledger, now + 2)?,
             ExecutionState::Running
         );
+        let bind_d3 = Sha512Digest::from_bytes([0x53; 64]);
         let cp3 = rt3
-            .checkpoint_reboot(String::from("cp-int-3"), boot_pre, &mut ledger, now + 3)?
+            .checkpoint_reboot_durable(
+                String::from("cp-int-3"),
+                boot_pre,
+                Some(bind_d3),
+                &mut ledger,
+                now + 3,
+            )?
             .clone();
         assert_eq!(
-            rt3.resume_from_reboot(&cp3.checkpoint_id, boot_post, false, &mut ledger, now + 4)?,
+            rt3.resume_from_reboot_durable(
+                &cp3.checkpoint_id,
+                boot_post,
+                false,
+                &mut ledger,
+                now + 4
+            )?,
             ExecutionState::Running
         );
         assert!(ledger.get_reboot_checkpoint(&permit_key_c)?.is_none());
