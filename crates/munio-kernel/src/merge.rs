@@ -1905,7 +1905,7 @@ mod kani_proofs {
             None
         };
         let a0 = !matches!(block_opt, Some(bd) if !enf0 && 0 < bd)
-            && !matches!(min_enf_depth, Some(ed) if 0 > ed || (!enf0 && 0 == ed));
+            && !matches!(min_enf_depth, Some(ed) if !enf0 && ed == 0);
         let a1 = !matches!(block_opt, Some(bd) if !enf1 && 1 < bd)
             && !matches!(min_enf_depth, Some(ed) if 1 > ed || (!enf1 && 1 == ed));
 
@@ -2023,7 +2023,7 @@ mod kani_proofs {
             None
         };
         let a0 = !matches!(block_opt, Some(bd) if !enf0 && 0 < bd)
-            && !matches!(min_enf_depth, Some(ed) if 0 > ed || (!enf0 && 0 == ed));
+            && !matches!(min_enf_depth, Some(ed) if !enf0 && ed == 0);
         let a1 = !matches!(block_opt, Some(bd) if !enf1 && 1 < bd)
             && !matches!(min_enf_depth, Some(ed) if 1 > ed || (!enf1 && 1 == ed));
 
@@ -2093,16 +2093,15 @@ mod kani_proofs {
     }
 
     /// Proves the exact acceptance biconditional of [`PartialOrder::new`] over all 3-element
-    /// adjacency matrices (including stray out-of-domain bit `0b1000`): `PartialOrder::new`
-    /// returns `Ok` if and only if no stray bits are set and the relation is reflexive,
-    /// antisymmetric, and transitive.
+    /// adjacency matrices across full `u32` rows (including all stray out-of-domain bits
+    /// `3..=31`): `PartialOrder::new` returns `Ok` if and only if no stray bits are set and the
+    /// relation is reflexive, antisymmetric, and transitive.
     #[kani::proof]
     #[kani::unwind(5)]
     fn kani_partial_order_constructor_biconditional_three_elements() {
         let r0: u32 = kani::any();
         let r1: u32 = kani::any();
         let r2: u32 = kani::any();
-        kani::assume(r0 < 16 && r1 < 16 && r2 < 16);
 
         let rows = [r0, r1, r2];
         let rel = |a: usize, b: usize| (rows[a] & (1_u32 << b)) != 0;
@@ -2149,6 +2148,10 @@ mod kani_proofs {
                 assert_eq!(err, MergeError::InvalidPartialOrder);
                 kani::cover!(!no_stray, "partial_order_3_rejected_stray_bits");
                 kani::cover!(
+                    (r0 | r1 | r2) >= (1_u32 << 16),
+                    "partial_order_3_rejected_high_stray_bits"
+                );
+                kani::cover!(
                     no_stray && !reflexive,
                     "partial_order_3_rejected_reflexivity"
                 );
@@ -2177,6 +2180,7 @@ mod kani_proofs {
         let Ok(order) = PartialOrder::new(&[r0, r1, r2]) else {
             return;
         };
+        kani::cover!(true, "most_restrictive_valid_order");
 
         let v0: u8 = kani::any();
         let v1: u8 = kani::any();

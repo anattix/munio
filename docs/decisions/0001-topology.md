@@ -161,8 +161,17 @@ module in `munio-kernel`:
   the six declared per-setting merge operators (`ordered-last-writer`, `deny-overrides`,
   `intersection`, `union`, `first-root-exclusive`, and validated partial-order `most-restrictive`),
   implementing `block_inheritance` and `enforced` precedence, fail-closed conflict rejection,
-  bounded sorted-set caps, and device-over-user security restriction dominance, backed by ten
+  bounded sorted-set caps, and device-over-user security restriction dominance, backed by twelve
   bounded Kani proof harnesses in `ci/gates.toml`.
+- **Dedicated Policy Signature Domains (`munio-crypto::registry::SignatureDomain`):** Five
+  dedicated domains (`PolicyAutoCorrectAuthorization` -> `munio/01/policy-autocorrect-authorization`,
+  `PolicyOwnershipLedger` -> `munio/01/policy-ownership-ledger`, `PolicyDesiredScope` ->
+  `munio/01/policy-desired-scope`, `PolicyDeletionConfirmation` ->
+  `munio/01/policy-deletion-confirmation`, and `PolicyDistributionRights` ->
+  `munio/01/policy-distribution-rights`; all classified as long-lived governance domains admitting
+  hash-hedged `cnsa2-mldsa87-slh256s-01` under `cnsa-2.0`) isolate the five policy verifier ports
+  from broad `Delivery`, `TenantAuthorization`, `Evidence`, and `TrustRootUpdate` domains
+  (`SignatureDomain::ALL` expands from 11 to 16).
 - **Layer & Dependency Discipline:** `munio-policy` sits strictly at `L3` and depends only downward
   on `L0` (`munio-contracts`), `L1` (`munio-evidence`, `munio-kernel`), and `L2` (`munio-crypto`).
   It carries zero inter-context `L3` edges, zero storage/network/runtime adapter dependencies

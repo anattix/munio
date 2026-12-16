@@ -70,6 +70,24 @@ impl ScopeKind {
     pub const fn is_target_leaf(self) -> bool {
         matches!(self, Self::Device | Self::User)
     }
+
+    /// Structural rank in the scope hierarchy (`Tenant = 0`, `Organization = 1`, `Site = 2`,
+    /// `Department = 3`, `Unit = 4`, `Device | User = 5`).
+    ///
+    /// Container parents must satisfy `parent.hierarchy_rank() <= child.hierarchy_rank()`,
+    /// rejecting upward rank inversions (such as `Unit -> Organization`) while permitting skipped
+    /// intermediate tiers and same-kind sub-container nesting up to [`MAX_SCOPE_DEPTH`].
+    #[must_use]
+    pub const fn hierarchy_rank(self) -> u8 {
+        match self {
+            Self::Tenant => 0,
+            Self::Organization => 1,
+            Self::Site => 2,
+            Self::Department => 3,
+            Self::Unit => 4,
+            Self::Device | Self::User => 5,
+        }
+    }
 }
 
 /// Node in a single-tenant policy scope hierarchy.
@@ -117,7 +135,8 @@ impl ScopeTree {
     /// Returns [`PolicyError::CrossTenantViolation`] if any node belongs to another tenant,
     /// [`PolicyError::BoundExceeded`] if `nodes.len() > MAX_SCOPE_NODES`, or
     /// [`PolicyError::InvalidScopeTree`] / [`PolicyError::InvalidIdentifier`] on missing root,
-    /// duplicate IDs, non-container parents, cycles, or depth overflow.
+    /// duplicate IDs, non-container parents, upward container-kind rank inversions, cycles, or
+    /// depth overflow.
     pub fn new(tenant_id: TenantId, nodes: Vec<ScopeNode>) -> Result<Self, PolicyError> {
         if tenant_id.is_nil() {
             return Err(PolicyError::InvalidIdentifier {
@@ -231,6 +250,14 @@ impl ScopeTree {
                             return Err(PolicyError::InvalidScopeTree(format!(
                                 "leaf scope `{parent_id}` cannot parent child `{}`",
                                 node.scope_id
+                            )));
+                        }
+                        if parent_node.kind.hierarchy_rank() > node.kind.hierarchy_rank() {
+                            return Err(PolicyError::InvalidScopeTree(format!(
+                                "scope `{}` (`{}`) cannot descend from narrower container `{parent_id}` (`{}`)",
+                                node.scope_id,
+                                node.kind.as_str(),
+                                parent_node.kind.as_str(),
                             )));
                         }
                         depth_hops = depth_hops.checked_add(1).ok_or_else(|| {
@@ -1307,6 +1334,108 @@ mod tests {
             &empty_facts,
         )?;
         assert_eq!(exact_res.matched.len(), MAX_POLICY_ASSIGNMENTS);
+        Ok(())
+    }
+
+    #[test]
+    fn scope_tree_enforces_monotonic_container_kind_hierarchy_rank()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+
+        assert_eq!(ScopeKind::Tenant.hierarchy_rank(), 0);
+        assert_eq!(ScopeKind::Organization.hierarchy_rank(), 1);
+        assert_eq!(ScopeKind::Site.hierarchy_rank(), 2);
+        assert_eq!(ScopeKind::Department.hierarchy_rank(), 3);
+        assert_eq!(ScopeKind::Unit.hierarchy_rank(), 4);
+        assert_eq!(ScopeKind::Device.hierarchy_rank(), 5);
+        assert_eq!(ScopeKind::User.hierarchy_rank(), 5);
+
+        // Upward container-kind inversions must fail closed.
+        let inverted_chains = [
+            (ScopeKind::Unit, ScopeKind::Organization),
+            (ScopeKind::Unit, ScopeKind::Site),
+            (ScopeKind::Unit, ScopeKind::Department),
+            (ScopeKind::Department, ScopeKind::Site),
+            (ScopeKind::Department, ScopeKind::Organization),
+            (ScopeKind::Site, ScopeKind::Organization),
+        ];
+        for (parent_kind, child_kind) in inverted_chains {
+            let err = ScopeTree::new(
+                tid.clone(),
+                vec![
+                    ScopeNode {
+                        scope_id: "root".to_owned(),
+                        tenant_id: tid.clone(),
+                        kind: ScopeKind::Tenant,
+                        parent_id: None,
+                        block_inheritance: false,
+                    },
+                    ScopeNode {
+                        scope_id: "parent-node".to_owned(),
+                        tenant_id: tid.clone(),
+                        kind: parent_kind,
+                        parent_id: Some("root".to_owned()),
+                        block_inheritance: false,
+                    },
+                    ScopeNode {
+                        scope_id: "child-node".to_owned(),
+                        tenant_id: tid.clone(),
+                        kind: child_kind,
+                        parent_id: Some("parent-node".to_owned()),
+                        block_inheritance: false,
+                    },
+                ],
+            );
+            assert!(
+                matches!(err, Err(PolicyError::InvalidScopeTree(_))),
+                "expected rank inversion `{}` -> `{}` to be rejected",
+                parent_kind.as_str(),
+                child_kind.as_str(),
+            );
+        }
+
+        // Valid monotonic hierarchy allowing skipped tiers and same-kind sub-container nesting.
+        let valid = ScopeTree::new(
+            tid.clone(),
+            vec![
+                ScopeNode {
+                    scope_id: "root".to_owned(),
+                    tenant_id: tid.clone(),
+                    kind: ScopeKind::Tenant,
+                    parent_id: None,
+                    block_inheritance: false,
+                },
+                ScopeNode {
+                    scope_id: "site-eu".to_owned(),
+                    tenant_id: tid.clone(),
+                    kind: ScopeKind::Site,
+                    parent_id: Some("root".to_owned()),
+                    block_inheritance: false,
+                },
+                ScopeNode {
+                    scope_id: "unit-a".to_owned(),
+                    tenant_id: tid.clone(),
+                    kind: ScopeKind::Unit,
+                    parent_id: Some("site-eu".to_owned()),
+                    block_inheritance: false,
+                },
+                ScopeNode {
+                    scope_id: "unit-b".to_owned(),
+                    tenant_id: tid.clone(),
+                    kind: ScopeKind::Unit,
+                    parent_id: Some("unit-a".to_owned()),
+                    block_inheritance: false,
+                },
+                ScopeNode {
+                    scope_id: "dev-1".to_owned(),
+                    tenant_id: tid,
+                    kind: ScopeKind::Device,
+                    parent_id: Some("unit-b".to_owned()),
+                    block_inheritance: false,
+                },
+            ],
+        )?;
+        assert_eq!(valid.depth_of("dev-1"), Some(4));
         Ok(())
     }
 }

@@ -57,6 +57,10 @@ pub const MAX_EFFECTIVE_SETTINGS: usize = 512;
 /// single policy compilation.
 pub const MAX_TOTAL_CONTRIBUTIONS: usize = 4_096;
 
+/// Maximum distinct policy revisions validated and canonical-hashed during a single policy
+/// compilation or post-compile unknown-predicate gate verification.
+pub const MAX_VALIDATED_REVISIONS: usize = 256;
+
 /// Bounded drift detection schedule configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DriftSchedule {
@@ -968,7 +972,27 @@ pub fn verify_no_unknown_restrictive_assignments(
     assignments: &[PolicyAssignment],
     revisions: &BTreeMap<(String, u64), PolicyRevision>,
 ) -> Result<(), PolicyError> {
+    if assignments.len() > crate::scope::MAX_POLICY_ASSIGNMENTS {
+        return Err(PolicyError::BoundExceeded {
+            collection: "policy_assignments",
+            max: crate::scope::MAX_POLICY_ASSIGNMENTS,
+            found: assignments.len(),
+        });
+    }
+    let mut assignments_by_id: BTreeMap<&str, &PolicyAssignment> = BTreeMap::new();
+    for assignment in assignments {
+        if assignments_by_id
+            .insert(assignment.assignment_id.as_str(), assignment)
+            .is_some()
+        {
+            return Err(PolicyError::InvalidPredicate(format!(
+                "duplicate assignment_id `{}` in assignment list",
+                assignment.assignment_id
+            )));
+        }
+    }
     let mut validated_revisions = BTreeMap::new();
+    let mut revision_has_restrictive: BTreeMap<(&str, u64), bool> = BTreeMap::new();
     for skipped in bundle.scope_resolution.unknown_predicate_assignments() {
         let Some((bound_policy_id, bound_policy_revision, bound_digest)) = bundle
             .unknown_predicate_bindings
@@ -979,9 +1003,9 @@ pub fn verify_no_unknown_restrictive_assignments(
                 skipped.assignment_id
             )));
         };
-        let Some(assignment) = assignments
-            .iter()
-            .find(|a| a.assignment_id == skipped.assignment_id)
+        let Some(assignment) = assignments_by_id
+            .get(skipped.assignment_id.as_str())
+            .copied()
         else {
             return Err(PolicyError::InvalidPredicate(format!(
                 "unknown-predicate assignment `{}` not found in assignment list",
@@ -1018,10 +1042,13 @@ pub fn verify_no_unknown_restrictive_assignments(
                 skipped.assignment_id, assignment.policy_id, assignment.policy_revision
             )));
         }
-        let has_restrictive = rev
-            .settings
-            .values()
-            .any(|s| s.merge_operator.is_restrictive());
+        let has_restrictive = *revision_has_restrictive
+            .entry((rev.policy_id.as_str(), rev.revision))
+            .or_insert_with(|| {
+                rev.settings
+                    .values()
+                    .any(|s| s.merge_operator.is_restrictive())
+            });
         if has_restrictive {
             return Err(PolicyError::InvalidPredicate(format!(
                 "unknown target predicate skipped restrictive assignment `{}` (`{}@{}`)",
@@ -1195,18 +1222,23 @@ pub fn compile_policy_plan(
     let mut validated_revisions: BTreeMap<(&str, u64), (&PolicyRevision, Sha256Digest)> =
         BTreeMap::new();
 
-    // Inspect all unknown-predicate assignments before compilation so uncertain targeting never
-    // silently bypasses restrictive constraints or triggers destructive unassignment reverts, and
-    // record each assignment's authenticated `(policy_id, revision, content_digest)` binding in
-    // the compiled bundle so post-compile gates cannot be fooled by substituted inputs.
+    // Index assignments once by ID to avoid O(M^2) scans during unknown-predicate inspection,
+    // and deduplicate per-revision setting scans so repeated assignments referencing the same
+    // revision stay strictly bounded in time and memory.
+    let assignments_by_id: BTreeMap<&str, &PolicyAssignment> = req
+        .assignments
+        .iter()
+        .map(|a| (a.assignment_id.as_str(), a))
+        .collect();
     let mut uncertain_setting_keys: BTreeSet<String> = BTreeSet::new();
     let mut unknown_predicate_bindings: BTreeMap<String, (String, u64, Sha256Digest)> =
         BTreeMap::new();
+    let mut inspected_unknown_revisions: BTreeSet<(&str, u64)> = BTreeSet::new();
+    let mut inspected_unknown_settings: usize = 0;
     for skipped in scope_resolution.unknown_predicate_assignments() {
-        let Some(assignment) = req
-            .assignments
-            .iter()
-            .find(|a| a.assignment_id == skipped.assignment_id)
+        let Some(assignment) = assignments_by_id
+            .get(skipped.assignment_id.as_str())
+            .copied()
         else {
             return Err(PolicyError::InvalidPredicate(format!(
                 "unknown-predicate assignment `{}` not found in assignment list",
@@ -1234,15 +1266,34 @@ pub fn compile_policy_plan(
                 revision_digest,
             ),
         );
-        for (setting_key, setting) in &revision.settings {
-            uncertain_setting_keys.insert(setting_key.clone());
-            if req.unknown_predicate_policy == UnknownPredicatePolicy::FailClosedRestrictive
-                && setting.merge_operator.is_restrictive()
-            {
-                return Err(PolicyError::InvalidPredicate(format!(
-                    "unknown target predicate skipped restrictive assignment `{}` (`{}@{}`)",
-                    skipped.assignment_id, assignment.policy_id, assignment.policy_revision
-                )));
+        if inspected_unknown_revisions.insert((revision.policy_id.as_str(), revision.revision)) {
+            for (setting_key, setting) in &revision.settings {
+                inspected_unknown_settings = inspected_unknown_settings.saturating_add(1);
+                if inspected_unknown_settings > MAX_TOTAL_CONTRIBUTIONS {
+                    return Err(PolicyError::BoundExceeded {
+                        collection: "unknown_predicate_settings",
+                        max: MAX_TOTAL_CONTRIBUTIONS,
+                        found: inspected_unknown_settings,
+                    });
+                }
+                if !uncertain_setting_keys.contains(setting_key)
+                    && uncertain_setting_keys.len() >= MAX_EFFECTIVE_SETTINGS
+                {
+                    return Err(PolicyError::BoundExceeded {
+                        collection: "uncertain_setting_keys",
+                        max: MAX_EFFECTIVE_SETTINGS,
+                        found: uncertain_setting_keys.len().saturating_add(1),
+                    });
+                }
+                uncertain_setting_keys.insert(setting_key.clone());
+                if req.unknown_predicate_policy == UnknownPredicatePolicy::FailClosedRestrictive
+                    && setting.merge_operator.is_restrictive()
+                {
+                    return Err(PolicyError::InvalidPredicate(format!(
+                        "unknown target predicate skipped restrictive assignment `{}` (`{}@{}`)",
+                        skipped.assignment_id, assignment.policy_id, assignment.policy_revision
+                    )));
+                }
             }
         }
     }
@@ -1895,6 +1946,13 @@ where
 {
     if let Some(&cached) = cache.get(&(policy_id, policy_revision)) {
         return Ok(cached);
+    }
+    if cache.len() >= MAX_VALIDATED_REVISIONS {
+        return Err(PolicyError::BoundExceeded {
+            collection: "validated_revisions",
+            max: MAX_VALIDATED_REVISIONS,
+            found: cache.len().saturating_add(1),
+        });
     }
     let rev_key = (policy_id.to_owned(), policy_revision);
     let Some(rev) = revisions.get(&rev_key) else {
@@ -2716,11 +2774,40 @@ mod tests {
     use super::*;
     use crate::document::{POLICY_CONTRACT_VERSION, PolicyLayer, ResourceSchemaPin};
     use crate::prune::{
-        InMemoryLedgerAnchorStore, OwnershipLedgerRecord, OwnershipLedgerSnapshot,
-        OwnershipLedgerVerifier,
+        DurableFreshnessAuthority, InMemoryLedgerAnchorStore, OwnershipLedgerRecord,
+        OwnershipLedgerSnapshot, OwnershipLedgerVerifier, TrustedFreshnessBootstrap,
     };
     use crate::scope::{ScopeKind, ScopeNode};
     use munio_crypto::digest::sha256;
+
+    struct TestFreshnessAuthority;
+
+    impl DurableFreshnessAuthority for TestFreshnessAuthority {
+        fn authority_id(&self) -> &'static str {
+            "compiler-test-freshness-authority"
+        }
+
+        fn authorize_ledger_bootstrap(
+            &self,
+            _tenant_id: &TenantId,
+            _target_scope_id: &str,
+            _scope_family: &str,
+            _anchor: &crate::prune::LedgerFreshnessConstraint,
+        ) -> Result<(), PolicyError> {
+            Ok(())
+        }
+
+        fn authorize_desired_bootstrap(
+            &self,
+            _tenant_id: &TenantId,
+            _target_scope_id: &str,
+            _scope_family: &str,
+            _owner: &str,
+            _anchor: &crate::prune::DesiredScopeFreshnessAnchor,
+        ) -> Result<(), PolicyError> {
+            Ok(())
+        }
+    }
 
     struct DigestAuthVerifier;
 
@@ -2928,7 +3015,14 @@ mod tests {
         let payload_digest = snapshot.canonical_payload_digest()?;
         snapshot.signature_bytes = payload_digest.as_bytes().to_vec();
         let mut anchor_store = InMemoryLedgerAnchorStore::default();
-        anchor_store.register_snapshot_anchor(&snapshot, &DigestLedgerVerifier)?;
+        anchor_store.register_snapshot_anchor(
+            &snapshot,
+            &DigestLedgerVerifier,
+            TrustedFreshnessBootstrap::authorize_ledger_snapshot(
+                &TestFreshnessAuthority,
+                &snapshot,
+            )?,
+        )?;
         Ok(VerifiedOwnershipLedger::verify_against_store(
             &snapshot,
             &anchor_store,
@@ -6690,7 +6784,11 @@ mod tests {
         let snap_digest = snap.canonical_payload_digest()?;
         snap.signature_bytes = snap_digest.as_bytes().to_vec();
         let mut anchor_store = InMemoryLedgerAnchorStore::default();
-        anchor_store.register_snapshot_anchor(&snap, &DigestLedgerVerifier)?;
+        anchor_store.register_snapshot_anchor(
+            &snap,
+            &DigestLedgerVerifier,
+            TrustedFreshnessBootstrap::authorize_ledger_snapshot(&TestFreshnessAuthority, &snap)?,
+        )?;
         let verified_ledger = VerifiedOwnershipLedger::verify_against_store(
             &snap,
             &anchor_store,
@@ -10551,6 +10649,582 @@ mod tests {
         assert_eq!(
             inter_res.effective_value,
             PolicyValue::StringSet(BTreeSet::from(["aes256-gcm".to_owned()]))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn check_cross_key_pair_distinguishes_conflicts_from_non_conflicting_surfaces()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let gp_a = MechanismOwnershipEntry {
+            setting_key: "gp.key",
+            mechanism: ResourceMechanism::WindowsRegistryAdmx,
+            resource_id: "res.reg.a",
+            ownership_target: Some("HKLM\\Software\\Policies\\TargetA"),
+            owner: "team-a",
+        };
+        let mdm_same_target = MechanismOwnershipEntry {
+            setting_key: "mdm.key",
+            mechanism: ResourceMechanism::WindowsPolicyCsp,
+            resource_id: "res.csp.a",
+            ownership_target: Some("HKLM\\Software\\Policies\\TargetA"),
+            owner: "team-b",
+        };
+        let mdm_other_target = MechanismOwnershipEntry {
+            setting_key: "mdm.other",
+            mechanism: ResourceMechanism::WindowsPolicyCsp,
+            resource_id: "res.csp.b",
+            ownership_target: Some("HKLM\\Software\\Policies\\TargetB"),
+            owner: "team-b",
+        };
+        // GP vs MDM on same target fails closed; on distinct targets succeeds.
+        assert!(matches!(
+            check_cross_key_pair(&gp_a, &mdm_same_target),
+            Err(PolicyError::MechanismOwnershipConflict { .. })
+        ));
+        assert!(check_cross_key_pair(&gp_a, &mdm_other_target).is_ok());
+
+        // Non-GP/MDM, non-single-owner mechanisms with identical target and distinct owners succeed.
+        let dropin_a = MechanismOwnershipEntry {
+            setting_key: "dropin.a",
+            mechanism: ResourceMechanism::LinuxDropIn,
+            resource_id: "res.dropin",
+            ownership_target: Some("/etc/sysctl.d/90-net.conf"),
+            owner: "team-a",
+        };
+        let dropin_b = MechanismOwnershipEntry {
+            setting_key: "dropin.b",
+            mechanism: ResourceMechanism::LinuxDropIn,
+            resource_id: "res.dropin",
+            ownership_target: Some("/etc/sysctl.d/90-net.conf"),
+            owner: "team-b",
+        };
+        assert!(check_cross_key_pair(&dropin_a, &dropin_b).is_ok());
+
+        // Single-owner mechanism with same owner on same target succeeds; distinct owner fails.
+        let fw_owner_a_1 = MechanismOwnershipEntry {
+            setting_key: "fw.a1",
+            mechanism: ResourceMechanism::LinuxFirewallAtomic,
+            resource_id: "res.fw",
+            ownership_target: Some("table.inet.filter"),
+            owner: "netsec",
+        };
+        let fw_owner_a_2 = MechanismOwnershipEntry {
+            setting_key: "fw.a2",
+            mechanism: ResourceMechanism::LinuxFirewallAtomic,
+            resource_id: "res.fw",
+            ownership_target: Some("table.inet.filter"),
+            owner: "netsec",
+        };
+        let fw_owner_b = MechanismOwnershipEntry {
+            setting_key: "fw.b",
+            mechanism: ResourceMechanism::LinuxFirewallAtomic,
+            resource_id: "res.fw",
+            ownership_target: Some("table.inet.filter"),
+            owner: "ops",
+        };
+        let fw_owner_b_other_target = MechanismOwnershipEntry {
+            setting_key: "fw.b.other",
+            mechanism: ResourceMechanism::LinuxFirewallAtomic,
+            resource_id: "res.fw",
+            ownership_target: Some("table.inet.nat"),
+            owner: "ops",
+        };
+        let pam_owner_b = MechanismOwnershipEntry {
+            setting_key: "pam.b",
+            mechanism: ResourceMechanism::LinuxPamStack,
+            resource_id: "res.fw",
+            ownership_target: Some("table.inet.filter"),
+            owner: "ops",
+        };
+        assert!(check_cross_key_pair(&fw_owner_a_1, &fw_owner_a_2).is_ok());
+        assert!(check_cross_key_pair(&fw_owner_a_1, &pam_owner_b).is_ok());
+        assert!(check_cross_key_pair(&fw_owner_a_1, &fw_owner_b_other_target).is_ok());
+        assert!(matches!(
+            check_cross_key_pair(&fw_owner_a_1, &fw_owner_b),
+            Err(PolicyError::MechanismOwnershipConflict { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_predicate_inspection_deduplicates_revisions_and_enforces_revision_and_setting_bounds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let tree = sample_tree()?;
+        let pin = ResourceSchemaPin {
+            resource_id: "res.dropin".to_owned(),
+            mechanism: ResourceMechanism::LinuxDropIn,
+            schema_version: "1.0.0".to_owned(),
+            schema_digest: sha256(b"res.dropin:1.0.0"),
+            assertion_only: false,
+            supports_delete: true,
+            prediction_fidelity: PredictionFidelity::Native,
+        };
+        let schedule = DriftSchedule {
+            interval_seconds: 300,
+            jitter_bps: 500,
+        };
+        let unknown_pred = Some(crate::document::TargetPredicate::Eq {
+            attribute: "os.build".to_owned(),
+            expected: AttributeValue::Text("unknown-trigger".to_owned()),
+        });
+        let schema_attrs = BTreeSet::from(["os.build".to_owned()]);
+
+        // 1. Max admitted assignments (4_096) all hitting unknown predicate and sharing one
+        //    2-setting revision succeed in both compile_policy_plan and
+        //    verify_no_unknown_restrictive_assignments because per-revision scanning is
+        //    deduplicated (without deduplication, 4_096 * 2 = 8_192 > MAX_TOTAL_CONTRIBUTIONS).
+        let mut shared_settings = BTreeMap::new();
+        for idx in 0..2 {
+            let key = format!("shared.opt.{idx}");
+            shared_settings.insert(
+                key.clone(),
+                PolicySetting {
+                    key,
+                    value: PolicyValue::Bool(true),
+                    context: SettingContext::Device,
+                    mechanism: ResourceMechanism::LinuxDropIn,
+                    merge_operator: MergeOperator::OrderedLastWriter,
+                    owner: "sec-team".to_owned(),
+                    unassign_behavior: UnassignBehavior::Persist,
+                    resource_id: pin.resource_id.clone(),
+                    ownership_target: None,
+                    compliance_mappings: vec![],
+                },
+            );
+        }
+        let shared_rev = PolicyRevision {
+            contract_version: POLICY_CONTRACT_VERSION.to_owned(),
+            tenant_id: tid.clone(),
+            policy_id: "pol.shared.unknown".to_owned(),
+            revision: 1,
+            layer: PolicyLayer::Runtime,
+            lifecycle_mode: PolicyLifecycleMode::AuditStage,
+            authority_principal: principal_admin()?,
+            critical_extensions: BTreeSet::new(),
+            resource_pins: BTreeMap::from([(pin.resource_id.clone(), pin.clone())]),
+            settings: shared_settings,
+        };
+        let mut base_settings = BTreeMap::new();
+        base_settings.insert(
+            "base.000".to_owned(),
+            PolicySetting {
+                key: "base.000".to_owned(),
+                value: PolicyValue::Bool(true),
+                context: SettingContext::Device,
+                mechanism: ResourceMechanism::LinuxDropIn,
+                merge_operator: MergeOperator::OrderedLastWriter,
+                owner: "sec-team".to_owned(),
+                unassign_behavior: UnassignBehavior::Persist,
+                resource_id: pin.resource_id.clone(),
+                ownership_target: None,
+                compliance_mappings: vec![],
+            },
+        );
+        let base_only_rev = PolicyRevision {
+            contract_version: POLICY_CONTRACT_VERSION.to_owned(),
+            tenant_id: tid.clone(),
+            policy_id: "pol.base.only".to_owned(),
+            revision: 1,
+            layer: PolicyLayer::Runtime,
+            lifecycle_mode: PolicyLifecycleMode::AuditStage,
+            authority_principal: principal_admin()?,
+            critical_extensions: BTreeSet::new(),
+            resource_pins: BTreeMap::from([(pin.resource_id.clone(), pin.clone())]),
+            settings: base_settings,
+        };
+        let shared_revs = BTreeMap::from([
+            (("pol.base.only".to_owned(), 1), base_only_rev.clone()),
+            (("pol.shared.unknown".to_owned(), 1), shared_rev.clone()),
+        ]);
+        let max_assignments: Vec<PolicyAssignment> = (0..crate::scope::MAX_POLICY_ASSIGNMENTS)
+            .map(|idx| PolicyAssignment {
+                assignment_id: format!("asgn.unk.{idx:04}"),
+                tenant_id: tid.clone(),
+                scope_id: "site-hospital".to_owned(),
+                policy_id: if idx == 0 {
+                    "pol.base.only".to_owned()
+                } else {
+                    "pol.shared.unknown".to_owned()
+                },
+                policy_revision: 1,
+                link_order: i64::try_from(idx).unwrap_or(i64::MAX),
+                enforced: false,
+                target_predicate: if idx == 0 { None } else { unknown_pred.clone() },
+            })
+            .collect();
+
+        let compiled_max = compile_policy_plan(&PolicyCompileRequest {
+            tenant_id: tid.clone(),
+            plan_id: "plan.unk.max".to_owned(),
+            target_scope_id: "dev-01".to_owned(),
+            requested_mode: PolicyLifecycleMode::AuditStage,
+            compile_time_unix: 1_000,
+            auto_correct_authorization: None,
+            unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: None,
+            verified_ownership_ledger: None,
+            scope_tree: &tree,
+            assignments: &max_assignments,
+            revisions: &shared_revs,
+            pinned_schema_attributes: &schema_attrs,
+            target_facts: &BTreeMap::new(),
+            partial_orders: &BTreeMap::new(),
+            prior_managed_settings: &[],
+            drift_schedule: schedule,
+        })?;
+        assert_eq!(
+            compiled_max
+                .scope_resolution()
+                .unknown_predicate_assignments()
+                .len(),
+            crate::scope::MAX_POLICY_ASSIGNMENTS - 1
+        );
+        verify_no_unknown_restrictive_assignments(&compiled_max, &max_assignments, &shared_revs)?;
+
+        // Duplicate assignment_id and over-limit assignment lists fail closed in the gate.
+        let mut dup_assignments = vec![max_assignments[0].clone(), max_assignments[0].clone()];
+        assert!(matches!(
+            verify_no_unknown_restrictive_assignments(&compiled_max, &dup_assignments, &shared_revs),
+            Err(PolicyError::InvalidPredicate(msg)) if msg.contains("duplicate assignment_id")
+        ));
+        dup_assignments.clear();
+        let mut over_assignments = max_assignments.clone();
+        over_assignments.push(PolicyAssignment {
+            assignment_id: "asgn.unk.overflow".to_owned(),
+            tenant_id: tid.clone(),
+            scope_id: "site-hospital".to_owned(),
+            policy_id: "pol.shared.unknown".to_owned(),
+            policy_revision: 1,
+            link_order: 99_999,
+            enforced: false,
+            target_predicate: unknown_pred.clone(),
+        });
+        assert_eq!(
+            verify_no_unknown_restrictive_assignments(
+                &compiled_max,
+                &over_assignments,
+                &shared_revs
+            ),
+            Err(PolicyError::BoundExceeded {
+                collection: "policy_assignments",
+                max: crate::scope::MAX_POLICY_ASSIGNMENTS,
+                found: crate::scope::MAX_POLICY_ASSIGNMENTS + 1,
+            })
+        );
+
+        // 2. MAX_VALIDATED_REVISIONS: 256 distinct revisions succeed; 257 fail closed.
+        type RevisionBatch = (
+            Vec<PolicyAssignment>,
+            BTreeMap<(String, u64), PolicyRevision>,
+        );
+        let build_distinct = |count: usize| -> Result<RevisionBatch, Box<dyn std::error::Error>> {
+            let mut revs = BTreeMap::new();
+            let mut asgns = Vec::with_capacity(count);
+            for idx in 0..count {
+                let policy_id = format!("pol.rev.{idx:03}");
+                let mut rev = if idx == 0 {
+                    base_only_rev.clone()
+                } else {
+                    shared_rev.clone()
+                };
+                rev.policy_id = policy_id.clone();
+                revs.insert((policy_id.clone(), 1), rev);
+                asgns.push(PolicyAssignment {
+                    assignment_id: format!("asgn.rev.{idx:03}"),
+                    tenant_id: tid.clone(),
+                    scope_id: "site-hospital".to_owned(),
+                    policy_id,
+                    policy_revision: 1,
+                    link_order: i64::try_from(idx)?,
+                    enforced: false,
+                    target_predicate: if idx == 0 { None } else { unknown_pred.clone() },
+                });
+            }
+            Ok((asgns, revs))
+        };
+        let (asgns_256, revs_256) = build_distinct(MAX_VALIDATED_REVISIONS)?;
+        let compiled_256 = compile_policy_plan(&PolicyCompileRequest {
+            tenant_id: tid.clone(),
+            plan_id: "plan.rev.256".to_owned(),
+            target_scope_id: "dev-01".to_owned(),
+            requested_mode: PolicyLifecycleMode::AuditStage,
+            compile_time_unix: 1_000,
+            auto_correct_authorization: None,
+            unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: None,
+            verified_ownership_ledger: None,
+            scope_tree: &tree,
+            assignments: &asgns_256,
+            revisions: &revs_256,
+            pinned_schema_attributes: &schema_attrs,
+            target_facts: &BTreeMap::new(),
+            partial_orders: &BTreeMap::new(),
+            prior_managed_settings: &[],
+            drift_schedule: schedule,
+        })?;
+        verify_no_unknown_restrictive_assignments(&compiled_256, &asgns_256, &revs_256)?;
+
+        let (asgns_257, revs_257) = build_distinct(MAX_VALIDATED_REVISIONS + 1)?;
+        assert_eq!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid.clone(),
+                plan_id: "plan.rev.257".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: None,
+                verified_ownership_ledger: None,
+                scope_tree: &tree,
+                assignments: &asgns_257,
+                revisions: &revs_257,
+                pinned_schema_attributes: &schema_attrs,
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: &[],
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::BoundExceeded {
+                collection: "validated_revisions",
+                max: MAX_VALIDATED_REVISIONS,
+                found: MAX_VALIDATED_REVISIONS + 1,
+            })
+        );
+
+        // 3. MAX_EFFECTIVE_SETTINGS cap on uncertain_setting_keys (512 succeed, 513 fail closed)
+        //    and MAX_TOTAL_CONTRIBUTIONS cap on inspected unknown settings (4_096 succeed, 4_097 fail).
+        let make_block_rev = |policy_id: &str,
+                              key_prefix: &str,
+                              count: usize|
+         -> Result<PolicyRevision, Box<dyn std::error::Error>> {
+            let mut settings = BTreeMap::new();
+            for idx in 0..count {
+                let key = format!("{key_prefix}.{idx:03}");
+                settings.insert(
+                    key.clone(),
+                    PolicySetting {
+                        key,
+                        value: PolicyValue::Bool(true),
+                        context: SettingContext::Device,
+                        mechanism: ResourceMechanism::LinuxDropIn,
+                        merge_operator: MergeOperator::OrderedLastWriter,
+                        owner: "sec-team".to_owned(),
+                        unassign_behavior: UnassignBehavior::Persist,
+                        resource_id: pin.resource_id.clone(),
+                        ownership_target: None,
+                        compliance_mappings: vec![],
+                    },
+                );
+            }
+            Ok(PolicyRevision {
+                contract_version: POLICY_CONTRACT_VERSION.to_owned(),
+                tenant_id: tid.clone(),
+                policy_id: policy_id.to_owned(),
+                revision: 1,
+                layer: PolicyLayer::Runtime,
+                lifecycle_mode: PolicyLifecycleMode::AuditStage,
+                authority_principal: principal_admin()?,
+                critical_extensions: BTreeSet::new(),
+                resource_pins: BTreeMap::from([(pin.resource_id.clone(), pin.clone())]),
+                settings,
+            })
+        };
+        let base_rev = make_block_rev("pol.base", "base", 1)?;
+        let base_asgn = PolicyAssignment {
+            assignment_id: "asgn.base".to_owned(),
+            tenant_id: tid.clone(),
+            scope_id: "site-hospital".to_owned(),
+            policy_id: "pol.base".to_owned(),
+            policy_revision: 1,
+            link_order: -1,
+            enforced: false,
+            target_predicate: None,
+        };
+        let mut unc_revs = BTreeMap::new();
+        unc_revs.insert(("pol.base".to_owned(), 1), base_rev.clone());
+        unc_revs.insert(
+            ("pol.unc.0".to_owned(), 1),
+            make_block_rev("pol.unc.0", "u0", 256)?,
+        );
+        unc_revs.insert(
+            ("pol.unc.1".to_owned(), 1),
+            make_block_rev("pol.unc.1", "u1", 256)?,
+        );
+        unc_revs.insert(
+            ("pol.unc.2".to_owned(), 1),
+            make_block_rev("pol.unc.2", "u2", 1)?,
+        );
+        let unc_asgns_512 = vec![
+            base_asgn.clone(),
+            PolicyAssignment {
+                assignment_id: "asgn.unc.0".to_owned(),
+                tenant_id: tid.clone(),
+                scope_id: "site-hospital".to_owned(),
+                policy_id: "pol.unc.0".to_owned(),
+                policy_revision: 1,
+                link_order: 0,
+                enforced: false,
+                target_predicate: unknown_pred.clone(),
+            },
+            PolicyAssignment {
+                assignment_id: "asgn.unc.1".to_owned(),
+                tenant_id: tid.clone(),
+                scope_id: "site-hospital".to_owned(),
+                policy_id: "pol.unc.1".to_owned(),
+                policy_revision: 1,
+                link_order: 1,
+                enforced: false,
+                target_predicate: unknown_pred.clone(),
+            },
+        ];
+        let compiled_512 = compile_policy_plan(&PolicyCompileRequest {
+            tenant_id: tid.clone(),
+            plan_id: "plan.unc.512".to_owned(),
+            target_scope_id: "dev-01".to_owned(),
+            requested_mode: PolicyLifecycleMode::AuditStage,
+            compile_time_unix: 1_000,
+            auto_correct_authorization: None,
+            unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: None,
+            verified_ownership_ledger: None,
+            scope_tree: &tree,
+            assignments: &unc_asgns_512,
+            revisions: &unc_revs,
+            pinned_schema_attributes: &schema_attrs,
+            target_facts: &BTreeMap::new(),
+            partial_orders: &BTreeMap::new(),
+            prior_managed_settings: &[],
+            drift_schedule: schedule,
+        })?;
+        assert_eq!(
+            compiled_512
+                .scope_resolution()
+                .unknown_predicate_assignments()
+                .len(),
+            2
+        );
+
+        let mut unc_asgns_513 = unc_asgns_512;
+        unc_asgns_513.push(PolicyAssignment {
+            assignment_id: "asgn.unc.2".to_owned(),
+            tenant_id: tid.clone(),
+            scope_id: "site-hospital".to_owned(),
+            policy_id: "pol.unc.2".to_owned(),
+            policy_revision: 1,
+            link_order: 2,
+            enforced: false,
+            target_predicate: unknown_pred.clone(),
+        });
+        assert_eq!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid.clone(),
+                plan_id: "plan.unc.513".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: None,
+                verified_ownership_ledger: None,
+                scope_tree: &tree,
+                assignments: &unc_asgns_513,
+                revisions: &unc_revs,
+                pinned_schema_attributes: &schema_attrs,
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: &[],
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::BoundExceeded {
+                collection: "uncertain_setting_keys",
+                max: MAX_EFFECTIVE_SETTINGS,
+                found: MAX_EFFECTIVE_SETTINGS + 1,
+            })
+        );
+
+        // 16 distinct revisions each defining the same 256 keys = 4_096 inspected settings (passes);
+        // a 17th distinct revision with 1 overlapping key = 4_097 inspected settings (fails closed).
+        let mut tot_revs = BTreeMap::new();
+        tot_revs.insert(("pol.base".to_owned(), 1), base_rev);
+        let mut tot_asgns_16 = vec![base_asgn];
+        for idx in 0..16 {
+            let pid = format!("pol.tot.{idx:02}");
+            tot_revs.insert((pid.clone(), 1), make_block_rev(&pid, "same", 256)?);
+            tot_asgns_16.push(PolicyAssignment {
+                assignment_id: format!("asgn.tot.{idx:02}"),
+                tenant_id: tid.clone(),
+                scope_id: "site-hospital".to_owned(),
+                policy_id: pid,
+                policy_revision: 1,
+                link_order: i64::from(idx),
+                enforced: false,
+                target_predicate: unknown_pred.clone(),
+            });
+        }
+        let compiled_4096 = compile_policy_plan(&PolicyCompileRequest {
+            tenant_id: tid.clone(),
+            plan_id: "plan.tot.4096".to_owned(),
+            target_scope_id: "dev-01".to_owned(),
+            requested_mode: PolicyLifecycleMode::AuditStage,
+            compile_time_unix: 1_000,
+            auto_correct_authorization: None,
+            unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: None,
+            verified_ownership_ledger: None,
+            scope_tree: &tree,
+            assignments: &tot_asgns_16,
+            revisions: &tot_revs,
+            pinned_schema_attributes: &schema_attrs,
+            target_facts: &BTreeMap::new(),
+            partial_orders: &BTreeMap::new(),
+            prior_managed_settings: &[],
+            drift_schedule: schedule,
+        })?;
+        verify_no_unknown_restrictive_assignments(&compiled_4096, &tot_asgns_16, &tot_revs)?;
+
+        tot_revs.insert(
+            ("pol.tot.16".to_owned(), 1),
+            make_block_rev("pol.tot.16", "same", 1)?,
+        );
+        let mut tot_asgns_17 = tot_asgns_16;
+        tot_asgns_17.push(PolicyAssignment {
+            assignment_id: "asgn.tot.16".to_owned(),
+            tenant_id: tid.clone(),
+            scope_id: "site-hospital".to_owned(),
+            policy_id: "pol.tot.16".to_owned(),
+            policy_revision: 1,
+            link_order: 16,
+            enforced: false,
+            target_predicate: unknown_pred,
+        });
+        assert_eq!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid,
+                plan_id: "plan.tot.4097".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: None,
+                verified_ownership_ledger: None,
+                scope_tree: &tree,
+                assignments: &tot_asgns_17,
+                revisions: &tot_revs,
+                pinned_schema_attributes: &schema_attrs,
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: &[],
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::BoundExceeded {
+                collection: "unknown_predicate_settings",
+                max: MAX_TOTAL_CONTRIBUTIONS,
+                found: MAX_TOTAL_CONTRIBUTIONS + 1,
+            })
         );
         Ok(())
     }

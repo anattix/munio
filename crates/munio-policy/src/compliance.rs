@@ -1103,14 +1103,38 @@ pub struct RetentionObligation {
 }
 
 /// Active legal hold suspending erasure regardless of retention expiration.
+///
+/// Bound explicitly to `tenant_id`, `subject_id` (dataset or record subject identifier), and an
+/// authorized `issued_by` principal so holds belonging to another tenant, another dataset, or an
+/// unauthorized issuer are rejected fail-closed by [`arbitrate_retention_and_erasure`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegalHold {
     /// Canonical legal hold identifier.
     pub hold_id: String,
+    /// Owning tenant identifier to which this hold applies.
+    pub tenant_id: TenantId,
+    /// Canonical dataset or subject identifier to which this hold applies.
+    pub subject_id: String,
     /// Issuing governance principal.
     pub issued_by: PrincipalId,
     /// Whether this hold is currently active.
     pub active: bool,
+}
+
+/// Target identity and authorized legal-hold issuers for [`arbitrate_retention_and_erasure`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErasureArbitrationContext {
+    /// Owning tenant identifier of the dataset/record being arbitrated.
+    pub tenant_id: TenantId,
+    /// Canonical dataset or subject identifier of the record being arbitrated.
+    pub subject_id: String,
+    /// Explicit allowlist of governance principals authorized to issue legal holds for this
+    /// `(tenant_id, subject_id)`.
+    ///
+    /// Whenever `legal_holds` is non-empty, every supplied hold's `issued_by` principal MUST be
+    /// present in this allowlist; an empty allowlist therefore rejects any supplied hold
+    /// fail-closed.
+    pub authorized_hold_issuers: BTreeSet<PrincipalId>,
 }
 
 /// Outcome of GDPR erasure arbitration against active retention obligations and legal holds.
@@ -1142,17 +1166,34 @@ pub enum ErasureOutcome {
 }
 
 /// Resolve effective retention by **longest-wins** and arbitrate a GDPR erasure request against
-/// legal holds and immutable audit-log constraints.
+/// tenant/subject-bound, issuer-authorized legal holds and immutable audit-log constraints.
 ///
 /// # Errors
 ///
-/// Returns [`PolicyError::ComplianceAdmissionDenied`] if `obligations` is empty or any obligation
-/// declares `min_retention_days == 0`.
+/// Returns [`PolicyError::InvalidIdentifier`] on nil tenant IDs or non-canonical identifiers,
+/// [`PolicyError::CrossTenantViolation`] if any supplied [`LegalHold`] belongs to a different
+/// tenant than `context.tenant_id`, or [`PolicyError::ComplianceAdmissionDenied`] if `obligations`
+/// is empty, any obligation declares `min_retention_days == 0`, or any supplied [`LegalHold`]
+/// targets a different subject or was issued by a principal absent from
+/// `context.authorized_hold_issuers`.
 pub fn arbitrate_retention_and_erasure(
+    context: &ErasureArbitrationContext,
     obligations: &[RetentionObligation],
     legal_holds: &[LegalHold],
     record_age_days: u32,
 ) -> Result<ErasureOutcome, PolicyError> {
+    if context.tenant_id.is_nil() {
+        return Err(PolicyError::InvalidIdentifier {
+            field: "tenant_id",
+            value: context.tenant_id.as_str().to_owned(),
+        });
+    }
+    if !is_canonical_identifier(&context.subject_id) {
+        return Err(PolicyError::InvalidIdentifier {
+            field: "subject_id",
+            value: context.subject_id.clone(),
+        });
+    }
     if obligations.is_empty() {
         return Err(PolicyError::ComplianceAdmissionDenied(
             "at least one retention obligation must be supplied".to_owned(),
@@ -1197,7 +1238,8 @@ pub fn arbitrate_retention_and_erasure(
         ));
     };
 
-    // Validate all legal holds and select the deterministic lexicographically smallest active hold.
+    // Validate every legal hold's identifier, tenant binding, subject binding, and issuer
+    // authorization before selecting the deterministic lexicographically smallest active hold.
     let mut winning_hold: Option<&str> = None;
     for hold in legal_holds {
         if !is_canonical_identifier(&hold.hold_id) {
@@ -1205,6 +1247,33 @@ pub fn arbitrate_retention_and_erasure(
                 field: "hold_id",
                 value: hold.hold_id.clone(),
             });
+        }
+        if hold.tenant_id.is_nil() {
+            return Err(PolicyError::InvalidIdentifier {
+                field: "hold.tenant_id",
+                value: hold.tenant_id.as_str().to_owned(),
+            });
+        }
+        if hold.tenant_id != context.tenant_id {
+            return Err(PolicyError::CrossTenantViolation);
+        }
+        if !is_canonical_identifier(&hold.subject_id) {
+            return Err(PolicyError::InvalidIdentifier {
+                field: "hold.subject_id",
+                value: hold.subject_id.clone(),
+            });
+        }
+        if hold.subject_id != context.subject_id {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "legal hold `{}` subject `{}` does not match target subject `{}`",
+                hold.hold_id, hold.subject_id, context.subject_id
+            )));
+        }
+        if !context.authorized_hold_issuers.contains(&hold.issued_by) {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "legal hold `{}` issuer `{}` is not authorized for tenant/subject",
+                hold.hold_id, hold.issued_by
+            )));
         }
         if hold.active {
             winning_hold = Some(winning_hold.map_or(hold.hold_id.as_str(), |prev| {
@@ -3970,22 +4039,31 @@ mod tests {
                 audit_immutable: true,
             },
         ];
+        let ctx = ErasureArbitrationContext {
+            tenant_id: tenant_a(),
+            subject_id: "dataset-audit-2026".to_owned(),
+            authorized_hold_issuers: BTreeSet::from([reviewer()?]),
+        };
         // Multiple active holds choose lexicographically smallest hold_id deterministically.
         let active_holds = vec![
             LegalHold {
                 hold_id: "hold-litigation-02".to_owned(),
+                tenant_id: tenant_a(),
+                subject_id: "dataset-audit-2026".to_owned(),
                 issued_by: reviewer()?,
                 active: true,
             },
             LegalHold {
                 hold_id: "hold-litigation-01".to_owned(),
+                tenant_id: tenant_a(),
+                subject_id: "dataset-audit-2026".to_owned(),
                 issued_by: reviewer()?,
                 active: true,
             },
         ];
 
         assert_eq!(
-            arbitrate_retention_and_erasure(&obligations, &active_holds, 2000),
+            arbitrate_retention_and_erasure(&ctx, &obligations, &active_holds, 2000),
             Ok(ErasureOutcome::BlockedByLegalHold {
                 hold_id: "hold-litigation-01".to_owned(),
             })
@@ -3998,14 +4076,14 @@ mod tests {
             audit_immutable: false,
         }];
         assert!(matches!(
-            arbitrate_retention_and_erasure(&invalid_obligations, &active_holds, 100),
+            arbitrate_retention_and_erasure(&ctx, &invalid_obligations, &active_holds, 100),
             Err(PolicyError::InvalidIdentifier {
                 field: "obligation_id",
                 ..
             })
         ));
         assert_eq!(
-            arbitrate_retention_and_erasure(&obligations, &[], 500),
+            arbitrate_retention_and_erasure(&ctx, &obligations, &[], 500),
             Ok(ErasureOutcome::PseudonymizeOnly {
                 effective_retention_days: 1095,
                 governing_obligation_id: "hds.audit".to_owned(),
@@ -4020,11 +4098,109 @@ mod tests {
             audit_immutable: false,
         }];
         assert_eq!(
-            arbitrate_retention_and_erasure(&mutable_only, &[], 31),
+            arbitrate_retention_and_erasure(&ctx, &mutable_only, &[], 31),
             Ok(ErasureOutcome::PermittedErasure {
                 effective_retention_days: 30,
             })
         );
+
+        // Legal hold tenant/subject/issuer mismatch rejections (fail closed).
+        let tenant_b = TenantId::parse("0196f800-0000-7000-8000-0000000000b2")?;
+        let unauthorized_issuer = PrincipalId::parse("user:untrusted-caller@example.org")?;
+        let cross_tenant_hold = vec![LegalHold {
+            hold_id: "hold-other-tenant".to_owned(),
+            tenant_id: tenant_b,
+            subject_id: "dataset-audit-2026".to_owned(),
+            issued_by: reviewer()?,
+            active: true,
+        }];
+        assert_eq!(
+            arbitrate_retention_and_erasure(&ctx, &mutable_only, &cross_tenant_hold, 31),
+            Err(PolicyError::CrossTenantViolation)
+        );
+        let nil_tenant_hold = vec![LegalHold {
+            hold_id: "hold-nil-tenant".to_owned(),
+            tenant_id: TenantId::nil(),
+            subject_id: "dataset-audit-2026".to_owned(),
+            issued_by: reviewer()?,
+            active: true,
+        }];
+        assert!(matches!(
+            arbitrate_retention_and_erasure(&ctx, &mutable_only, &nil_tenant_hold, 31),
+            Err(PolicyError::InvalidIdentifier {
+                field: "hold.tenant_id",
+                ..
+            })
+        ));
+        let bad_subject_hold = vec![LegalHold {
+            hold_id: "hold-bad-subj".to_owned(),
+            tenant_id: tenant_a(),
+            subject_id: "BAD SUBJECT".to_owned(),
+            issued_by: reviewer()?,
+            active: true,
+        }];
+        assert!(matches!(
+            arbitrate_retention_and_erasure(&ctx, &mutable_only, &bad_subject_hold, 31),
+            Err(PolicyError::InvalidIdentifier {
+                field: "hold.subject_id",
+                ..
+            })
+        ));
+        let wrong_subject_hold = vec![LegalHold {
+            hold_id: "hold-other-dataset".to_owned(),
+            tenant_id: tenant_a(),
+            subject_id: "dataset-billing-2026".to_owned(),
+            issued_by: reviewer()?,
+            active: true,
+        }];
+        assert!(matches!(
+            arbitrate_retention_and_erasure(&ctx, &mutable_only, &wrong_subject_hold, 31),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let unauth_issuer_hold = vec![LegalHold {
+            hold_id: "hold-unauth".to_owned(),
+            tenant_id: tenant_a(),
+            subject_id: "dataset-audit-2026".to_owned(),
+            issued_by: unauthorized_issuer,
+            active: true,
+        }];
+        assert!(matches!(
+            arbitrate_retention_and_erasure(&ctx, &mutable_only, &unauth_issuer_hold, 31),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let empty_issuer_ctx = ErasureArbitrationContext {
+            tenant_id: tenant_a(),
+            subject_id: "dataset-audit-2026".to_owned(),
+            authorized_hold_issuers: BTreeSet::new(),
+        };
+        assert!(matches!(
+            arbitrate_retention_and_erasure(&empty_issuer_ctx, &mutable_only, &active_holds, 31),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let nil_ctx = ErasureArbitrationContext {
+            tenant_id: TenantId::nil(),
+            subject_id: "dataset-audit-2026".to_owned(),
+            authorized_hold_issuers: BTreeSet::new(),
+        };
+        assert!(matches!(
+            arbitrate_retention_and_erasure(&nil_ctx, &mutable_only, &[], 31),
+            Err(PolicyError::InvalidIdentifier {
+                field: "tenant_id",
+                ..
+            })
+        ));
+        let bad_subj_ctx = ErasureArbitrationContext {
+            tenant_id: tenant_a(),
+            subject_id: "BAD SUBJECT".to_owned(),
+            authorized_hold_issuers: BTreeSet::new(),
+        };
+        assert!(matches!(
+            arbitrate_retention_and_erasure(&bad_subj_ctx, &mutable_only, &[], 31),
+            Err(PolicyError::InvalidIdentifier {
+                field: "subject_id",
+                ..
+            })
+        ));
         Ok(())
     }
 
@@ -4423,8 +4599,13 @@ mod tests {
         assert!(!audit_claim.contains("Scope:"));
 
         // arbitrate_retention_and_erasure error paths & tie-breakers
+        let erasure_ctx = ErasureArbitrationContext {
+            tenant_id: tenant_a(),
+            subject_id: "dataset-audit-2026".to_owned(),
+            authorized_hold_issuers: BTreeSet::from([reviewer()?]),
+        };
         assert!(matches!(
-            arbitrate_retention_and_erasure(&[], &[], 10),
+            arbitrate_retention_and_erasure(&erasure_ctx, &[], &[], 10),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
         let zero_ob = vec![RetentionObligation {
@@ -4434,7 +4615,7 @@ mod tests {
             audit_immutable: false,
         }];
         assert!(matches!(
-            arbitrate_retention_and_erasure(&zero_ob, &[], 10),
+            arbitrate_retention_and_erasure(&erasure_ctx, &zero_ob, &[], 10),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
         // Equal retention tie-breaker chooses lexicographically smaller obligation_id
@@ -4453,7 +4634,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            arbitrate_retention_and_erasure(&tied_obs, &[], 100),
+            arbitrate_retention_and_erasure(&erasure_ctx, &tied_obs, &[], 100),
             Ok(ErasureOutcome::PseudonymizeOnly {
                 effective_retention_days: 365,
                 governing_obligation_id: "ob.a".to_owned(),
@@ -4463,11 +4644,13 @@ mod tests {
         // Invalid hold_id rejected; inactive hold ignored; larger active hold does not replace smaller
         let bad_hold = vec![LegalHold {
             hold_id: "BAD HOLD".to_owned(),
+            tenant_id: tenant_a(),
+            subject_id: "dataset-audit-2026".to_owned(),
             issued_by: reviewer()?,
             active: false,
         }];
         assert!(matches!(
-            arbitrate_retention_and_erasure(&tied_obs, &bad_hold, 400),
+            arbitrate_retention_and_erasure(&erasure_ctx, &tied_obs, &bad_hold, 400),
             Err(PolicyError::InvalidIdentifier {
                 field: "hold_id",
                 ..
@@ -4476,22 +4659,28 @@ mod tests {
         let ordered_holds = vec![
             LegalHold {
                 hold_id: "hold-00-inactive".to_owned(),
+                tenant_id: tenant_a(),
+                subject_id: "dataset-audit-2026".to_owned(),
                 issued_by: reviewer()?,
                 active: false,
             },
             LegalHold {
                 hold_id: "hold-01".to_owned(),
+                tenant_id: tenant_a(),
+                subject_id: "dataset-audit-2026".to_owned(),
                 issued_by: reviewer()?,
                 active: true,
             },
             LegalHold {
                 hold_id: "hold-99".to_owned(),
+                tenant_id: tenant_a(),
+                subject_id: "dataset-audit-2026".to_owned(),
                 issued_by: reviewer()?,
                 active: true,
             },
         ];
         assert_eq!(
-            arbitrate_retention_and_erasure(&tied_obs, &ordered_holds, 400),
+            arbitrate_retention_and_erasure(&erasure_ctx, &tied_obs, &ordered_holds, 400),
             Ok(ErasureOutcome::BlockedByLegalHold {
                 hold_id: "hold-01".to_owned(),
             })
@@ -5052,8 +5241,14 @@ mod tests {
             min_retention_days: 30,
             audit_immutable: false,
         };
+        let erasure_ctx = ErasureArbitrationContext {
+            tenant_id: tenant_a(),
+            subject_id: "dataset-audit-2026".to_owned(),
+            authorized_hold_issuers: BTreeSet::new(),
+        };
         assert_eq!(
             arbitrate_retention_and_erasure(
+                &erasure_ctx,
                 &[ob_b.clone(), ob_a.clone(), ob_short.clone()],
                 &[],
                 100
@@ -5065,7 +5260,12 @@ mod tests {
             }
         );
         assert_eq!(
-            arbitrate_retention_and_erasure(&[ob_a, ob_b.clone(), ob_short], &[], 100)?,
+            arbitrate_retention_and_erasure(
+                &erasure_ctx,
+                &[ob_a, ob_b.clone(), ob_short],
+                &[],
+                100
+            )?,
             ErasureOutcome::PseudonymizeOnly {
                 effective_retention_days: 365,
                 governing_obligation_id: "alpha.ret".to_owned(),
@@ -5073,7 +5273,7 @@ mod tests {
             }
         );
         assert_eq!(
-            arbitrate_retention_and_erasure(&[ob_b], &[], 365)?,
+            arbitrate_retention_and_erasure(&erasure_ctx, &[ob_b], &[], 365)?,
             ErasureOutcome::PermittedErasure {
                 effective_retention_days: 365,
             }
@@ -5108,6 +5308,7 @@ mod tests {
         };
         assert_eq!(
             arbitrate_retention_and_erasure(
+                &erasure_ctx,
                 &[long_mutable.clone(), immut_z.clone(), immut_a.clone()],
                 &[],
                 2000
@@ -5115,7 +5316,12 @@ mod tests {
             expected_elapsed_immut
         );
         assert_eq!(
-            arbitrate_retention_and_erasure(&[immut_a, long_mutable, immut_z], &[], 2000)?,
+            arbitrate_retention_and_erasure(
+                &erasure_ctx,
+                &[immut_a, long_mutable, immut_z],
+                &[],
+                2000
+            )?,
             expected_elapsed_immut
         );
         Ok(())
@@ -5160,6 +5366,7 @@ mod tests {
             "2026-04-30T00-00:00Z",
             "2026-04-30T00:00-00Z",
             "1969-12-31T23:59:59Z",
+            "1969-12-31T23:30:00-01:00",
             "2026-00-15T00:00:00Z",
             "2026-13-15T00:00:00Z",
             "2026-04-00T00:00:00Z",

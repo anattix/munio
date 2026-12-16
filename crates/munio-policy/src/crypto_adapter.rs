@@ -31,14 +31,38 @@ use crate::prune::{
     OwnershipLedgerSnapshot, OwnershipLedgerVerifier,
 };
 
+/// Maximum raw byte length of a single component signature (covers Ed25519 = 64 B,
+/// ML-DSA-65 = 3,309 B, ML-DSA-87 = 4,627 B, SLH-DSA-SHA2-192s = 16,224 B, and
+/// SLH-DSA-SHA2-256s = 29,792 B).
+pub const MAX_COMPONENT_SIGNATURE_BYTES: usize = 32_768;
+
+/// Sum of standard raw signature byte lengths for the largest admitted signature suite
+/// (`cnsa2-mldsa87-slh256s-01`: ML-DSA-87 4,627 B + SLH-DSA-SHA2-256s 29,792 B = 34,419 B).
+pub const MAX_ADMITTED_SUITE_RAW_SIGNATURE_BYTES: usize = 4_627 + 29_792;
+
+/// Reserved byte budget for canonical MCJ-1 envelope headers, digests, and component metadata.
+pub const MAX_DETACHED_ENVELOPE_METADATA_BYTES: usize = 8_192;
+
+/// Maximum byte length of a single component `algorithm` identifier.
+pub const MAX_COMPONENT_ALGORITHM_BYTES: usize = 64;
+
+/// Maximum byte length of a single component `key_id` identifier.
+pub const MAX_COMPONENT_KEY_ID_BYTES: usize = 256;
+
 /// Maximum encoded byte length admitted for a detached co-signature envelope.
-pub const MAX_DETACHED_ENVELOPE_BYTES: usize = 65_536;
+///
+/// Sized above `2 * MAX_ADMITTED_SUITE_RAW_SIGNATURE_BYTES + MAX_DETACHED_ENVELOPE_METADATA_BYTES`
+/// so every admitted signature suite (including hex-encoded `cnsa2-mldsa87-slh256s-01`) fits with
+/// explicit headroom while bounding allocation and parser work fail-closed.
+pub const MAX_DETACHED_ENVELOPE_BYTES: usize = 131_072;
 
 /// Maximum number of co-signature components admitted in a detached co-signature envelope.
 pub const MAX_COMPONENT_SIGNATURES: usize = 8;
 
-/// Maximum raw byte length of a single component signature (covers ML-DSA and SLH-DSA-256s).
-pub const MAX_COMPONENT_SIGNATURE_BYTES: usize = 32_768;
+const _: () = assert!(
+    MAX_ADMITTED_SUITE_RAW_SIGNATURE_BYTES * 2 + MAX_DETACHED_ENVELOPE_METADATA_BYTES
+        <= MAX_DETACHED_ENVELOPE_BYTES
+);
 
 /// Canonical MCJ-1 subject kind tag for signed [`AutoCorrectAuthorization`] records.
 pub const AUTOCORRECT_AUTHORIZATION_SUBJECT_KIND: &str =
@@ -246,6 +270,20 @@ pub fn encode_detached_cosignature_envelope(
                     .to_owned(),
             ));
         }
+        if comp.algorithm.len() > MAX_COMPONENT_ALGORITHM_BYTES {
+            return Err(PolicyError::BoundExceeded {
+                collection: "cosignature_component_algorithm",
+                max: MAX_COMPONENT_ALGORITHM_BYTES,
+                found: comp.algorithm.len(),
+            });
+        }
+        if comp.key_id.len() > MAX_COMPONENT_KEY_ID_BYTES {
+            return Err(PolicyError::BoundExceeded {
+                collection: "cosignature_component_key_id",
+                max: MAX_COMPONENT_KEY_ID_BYTES,
+                found: comp.key_id.len(),
+            });
+        }
         if comp.signature.len() > MAX_COMPONENT_SIGNATURE_BYTES {
             return Err(PolicyError::BoundExceeded {
                 collection: "cosignature_component_bytes",
@@ -401,7 +439,21 @@ pub fn decode_detached_cosignature_envelope(
             ));
         }
         let algorithm = require_string_field(comp_obj, "algorithm")?.to_owned();
+        if algorithm.len() > MAX_COMPONENT_ALGORITHM_BYTES {
+            return Err(PolicyError::BoundExceeded {
+                collection: "cosignature_component_algorithm",
+                max: MAX_COMPONENT_ALGORITHM_BYTES,
+                found: algorithm.len(),
+            });
+        }
         let key_id = require_string_field(comp_obj, "key_id")?.to_owned();
+        if key_id.len() > MAX_COMPONENT_KEY_ID_BYTES {
+            return Err(PolicyError::BoundExceeded {
+                collection: "cosignature_component_key_id",
+                max: MAX_COMPONENT_KEY_ID_BYTES,
+                found: key_id.len(),
+            });
+        }
         let sig_hex = require_string_field(comp_obj, "signature_hex")?;
         let signature =
             decode_hex_lower(sig_hex, MAX_COMPONENT_SIGNATURE_BYTES).ok_or_else(|| {
@@ -785,7 +837,7 @@ impl AutoCorrectAuthorizationVerifier for PolicyCryptoVerifier<'_> {
             })
             .map(|grant| grant.trusted_keys.as_slice());
         self.verify_against_key_sets(
-            SignatureDomain::TenantAuthorization,
+            SignatureDomain::PolicyAutoCorrectAuthorization,
             &authorization.signature_bytes,
             subject,
             matching_keys,
@@ -812,7 +864,7 @@ impl OwnershipLedgerVerifier for PolicyCryptoVerifier<'_> {
             })
             .map(|grant| grant.trusted_keys.as_slice());
         self.verify_against_key_sets(
-            SignatureDomain::Evidence,
+            SignatureDomain::PolicyOwnershipLedger,
             &ledger.signature_bytes,
             subject,
             matching_keys,
@@ -841,7 +893,7 @@ impl DesiredScopeVerifier for PolicyCryptoVerifier<'_> {
             })
             .map(|grant| grant.trusted_keys.as_slice());
         self.verify_against_key_sets(
-            SignatureDomain::Delivery,
+            SignatureDomain::PolicyDesiredScope,
             signature_bytes,
             subject,
             matching_keys,
@@ -869,7 +921,7 @@ impl DeletionReceiptVerifier for PolicyCryptoVerifier<'_> {
             })
             .map(|grant| grant.trusted_keys.as_slice());
         self.verify_against_key_sets(
-            SignatureDomain::Evidence,
+            SignatureDomain::PolicyDeletionConfirmation,
             &confirmation.signature_bytes,
             subject,
             matching_keys,
@@ -897,7 +949,7 @@ impl DistributionRightsVerifier for PolicyCryptoVerifier<'_> {
             })
             .map(|grant| grant.trusted_keys.as_slice());
         self.verify_against_key_sets(
-            SignatureDomain::TrustRootUpdate,
+            SignatureDomain::PolicyDistributionRights,
             &record.signature_bytes,
             subject,
             matching_keys,
@@ -917,7 +969,40 @@ mod tests {
     use crate::compliance::{
         PackControlContent, admit_compliance_pack, compute_pack_control_manifest_digest,
     };
-    use crate::prune::{OwnershipLedgerRecord, VerifiedOwnershipLedger, VerifiedScopeDeclaration};
+    use crate::prune::{
+        DesiredScopeFreshnessAnchor, DurableFreshnessAuthority, LedgerFreshnessConstraint,
+        OwnershipLedgerRecord, TrustedFreshnessBootstrap, VerifiedOwnershipLedger,
+        VerifiedScopeDeclaration,
+    };
+
+    struct TestBootstrapAuthority;
+
+    impl DurableFreshnessAuthority for TestBootstrapAuthority {
+        fn authority_id(&self) -> &str {
+            "test-adapter-durable-authority"
+        }
+
+        fn authorize_ledger_bootstrap(
+            &self,
+            _tenant_id: &TenantId,
+            _target_scope_id: &str,
+            _scope_family: &str,
+            _anchor: &LedgerFreshnessConstraint,
+        ) -> Result<(), PolicyError> {
+            Ok(())
+        }
+
+        fn authorize_desired_bootstrap(
+            &self,
+            _tenant_id: &TenantId,
+            _target_scope_id: &str,
+            _scope_family: &str,
+            _owner: &str,
+            _anchor: &DesiredScopeFreshnessAnchor,
+        ) -> Result<(), PolicyError> {
+            Ok(())
+        }
+    }
 
     use super::*;
 
@@ -1056,19 +1141,67 @@ mod tests {
         assert_eq!(max_comp_decoded.components.len(), MAX_COMPONENT_SIGNATURES);
 
         let mut exact_env = decoded.clone();
-        exact_env.components = vec![ComponentSignature {
-            algorithm: "ed25519".to_owned(),
-            key_id: "k".to_owned(),
-            signature: vec![0xaa; 32_000],
-        }];
+        exact_env.components = vec![
+            ComponentSignature {
+                algorithm: "ml-dsa-87".to_owned(),
+                key_id: "k0".to_owned(),
+                signature: vec![0xaa; 32_768],
+            },
+            ComponentSignature {
+                algorithm: "slh-dsa-sha2-256s".to_owned(),
+                key_id: "k1".to_owned(),
+                signature: vec![0xbb; 32_500],
+            },
+        ];
         let base_len = encode_detached_cosignature_envelope(&exact_env)?.len();
         assert!(base_len < MAX_DETACHED_ENVELOPE_BYTES);
-        let pad_len = (MAX_DETACHED_ENVELOPE_BYTES - base_len) + 1;
-        exact_env.components[0].key_id = "k".repeat(pad_len);
+        let remaining = MAX_DETACHED_ENVELOPE_BYTES - base_len;
+        let extra_sig_bytes = remaining / 2;
+        exact_env.components[1]
+            .signature
+            .resize(32_500 + extra_sig_bytes, 0xbb);
+        if remaining % 2 == 1 {
+            exact_env.components[1].key_id.push('x');
+        }
         let exact_bytes = encode_detached_cosignature_envelope(&exact_env)?;
         assert_eq!(exact_bytes.len(), MAX_DETACHED_ENVELOPE_BYTES);
         let exact_decoded = decode_detached_cosignature_envelope(&exact_bytes, subject.clone())?;
-        assert_eq!(exact_decoded.components[0].key_id.len(), pad_len);
+        assert_eq!(exact_decoded.components.len(), 2);
+
+        // Exact boundary acceptance and over-limit rejection for algorithm and key_id metadata.
+        let mut max_meta = decoded.clone();
+        max_meta.components[0].algorithm = "a".repeat(MAX_COMPONENT_ALGORITHM_BYTES);
+        max_meta.components[0].key_id = "k".repeat(MAX_COMPONENT_KEY_ID_BYTES);
+        let max_meta_bytes = encode_detached_cosignature_envelope(&max_meta)?;
+        let max_meta_decoded =
+            decode_detached_cosignature_envelope(&max_meta_bytes, subject.clone())?;
+        assert_eq!(
+            max_meta_decoded.components[0].algorithm.len(),
+            MAX_COMPONENT_ALGORITHM_BYTES
+        );
+        assert_eq!(
+            max_meta_decoded.components[0].key_id.len(),
+            MAX_COMPONENT_KEY_ID_BYTES
+        );
+
+        let mut over_alg = decoded.clone();
+        over_alg.components[0].algorithm = "a".repeat(MAX_COMPONENT_ALGORITHM_BYTES + 1);
+        assert!(matches!(
+            encode_detached_cosignature_envelope(&over_alg),
+            Err(PolicyError::BoundExceeded {
+                collection: "cosignature_component_algorithm",
+                ..
+            })
+        ));
+        let mut over_kid = decoded.clone();
+        over_kid.components[0].key_id = "k".repeat(MAX_COMPONENT_KEY_ID_BYTES + 1);
+        assert!(matches!(
+            encode_detached_cosignature_envelope(&over_kid),
+            Err(PolicyError::BoundExceeded {
+                collection: "cosignature_component_key_id",
+                ..
+            })
+        ));
 
         // Encode rejections: empty components, too many components, empty fields, oversized sig,
         // oversized encoded envelope.
@@ -1291,9 +1424,54 @@ mod tests {
         assert!(matches!(
             decode_detached_cosignature_envelope(
                 &build_raw(JsonValue::Array(vec![JsonValue::Object(empty_str_field)]))?,
-                subject
+                subject.clone()
             ),
             Err(PolicyError::InvalidDocument(_))
+        ));
+
+        let mut over_alg_comp = BTreeMap::new();
+        over_alg_comp.insert(
+            "algorithm".to_owned(),
+            JsonValue::String("a".repeat(MAX_COMPONENT_ALGORITHM_BYTES + 1)),
+        );
+        over_alg_comp.insert("key_id".to_owned(), JsonValue::String("k0".to_owned()));
+        over_alg_comp.insert(
+            "signature_hex".to_owned(),
+            JsonValue::String("aa".to_owned()),
+        );
+        assert!(matches!(
+            decode_detached_cosignature_envelope(
+                &build_raw(JsonValue::Array(vec![JsonValue::Object(over_alg_comp)]))?,
+                subject.clone()
+            ),
+            Err(PolicyError::BoundExceeded {
+                collection: "cosignature_component_algorithm",
+                ..
+            })
+        ));
+
+        let mut over_kid_comp = BTreeMap::new();
+        over_kid_comp.insert(
+            "algorithm".to_owned(),
+            JsonValue::String("ed25519".to_owned()),
+        );
+        over_kid_comp.insert(
+            "key_id".to_owned(),
+            JsonValue::String("k".repeat(MAX_COMPONENT_KEY_ID_BYTES + 1)),
+        );
+        over_kid_comp.insert(
+            "signature_hex".to_owned(),
+            JsonValue::String("aa".to_owned()),
+        );
+        assert!(matches!(
+            decode_detached_cosignature_envelope(
+                &build_raw(JsonValue::Array(vec![JsonValue::Object(over_kid_comp)]))?,
+                subject
+            ),
+            Err(PolicyError::BoundExceeded {
+                collection: "cosignature_component_key_id",
+                ..
+            })
         ));
         Ok(())
     }
@@ -1392,7 +1570,7 @@ mod tests {
         };
         let auth_digest = auth.canonical_payload_digest()?;
         auth.signature_bytes = sign_detached(
-            SignatureDomain::TenantAuthorization,
+            SignatureDomain::PolicyAutoCorrectAuthorization,
             SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
             autocorrect_authorization_subject(&auth, &auth_digest)?,
             &k_auth,
@@ -1404,7 +1582,7 @@ mod tests {
         over_mode.authorized_by = other_principal.clone();
         let over_mode_digest = over_mode.canonical_payload_digest()?;
         over_mode.signature_bytes = sign_detached(
-            SignatureDomain::TenantAuthorization,
+            SignatureDomain::PolicyAutoCorrectAuthorization,
             SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
             autocorrect_authorization_subject(&over_mode, &over_mode_digest)?,
             &k_rogue,
@@ -1418,7 +1596,7 @@ mod tests {
         in_mode.max_mode = PolicyLifecycleMode::AuditStage;
         let in_mode_digest = in_mode.canonical_payload_digest()?;
         in_mode.signature_bytes = sign_detached(
-            SignatureDomain::TenantAuthorization,
+            SignatureDomain::PolicyAutoCorrectAuthorization,
             SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
             autocorrect_authorization_subject(&in_mode, &in_mode_digest)?,
             &k_rogue,
@@ -1435,7 +1613,7 @@ mod tests {
         wrong_tenant_auth.tenant_id = tb.clone();
         let wrong_tenant_digest = wrong_tenant_auth.canonical_payload_digest()?;
         wrong_tenant_auth.signature_bytes = sign_detached(
-            SignatureDomain::TenantAuthorization,
+            SignatureDomain::PolicyAutoCorrectAuthorization,
             SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
             autocorrect_authorization_subject(&wrong_tenant_auth, &wrong_tenant_digest)?,
             &k_auth,
@@ -1448,7 +1626,7 @@ mod tests {
         wrong_scope_auth.scope_id = "org-other".to_owned();
         let wrong_scope_digest = wrong_scope_auth.canonical_payload_digest()?;
         wrong_scope_auth.signature_bytes = sign_detached(
-            SignatureDomain::TenantAuthorization,
+            SignatureDomain::PolicyAutoCorrectAuthorization,
             SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
             autocorrect_authorization_subject(&wrong_scope_auth, &wrong_scope_digest)?,
             &k_auth,
@@ -1459,7 +1637,7 @@ mod tests {
         );
         let mut wrong_key_auth = auth.clone();
         wrong_key_auth.signature_bytes = sign_detached(
-            SignatureDomain::TenantAuthorization,
+            SignatureDomain::PolicyAutoCorrectAuthorization,
             SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
             autocorrect_authorization_subject(&wrong_key_auth, &auth_digest)?,
             &k_ledger,
@@ -1470,7 +1648,7 @@ mod tests {
         );
         let mut wrong_domain_auth = auth.clone();
         wrong_domain_auth.signature_bytes = sign_detached(
-            SignatureDomain::Delivery,
+            SignatureDomain::TenantAuthorization,
             SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
             autocorrect_authorization_subject(&wrong_domain_auth, &auth_digest)?,
             &k_auth,
@@ -1509,13 +1687,18 @@ mod tests {
         };
         let ledger_digest = ledger.canonical_payload_digest()?;
         ledger.signature_bytes = sign_detached(
-            SignatureDomain::Evidence,
+            SignatureDomain::PolicyOwnershipLedger,
             SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
             ownership_ledger_subject(&ledger, &ledger_digest)?,
             &k_ledger,
         )?;
         let mut anchor_store = crate::prune::InMemoryLedgerAnchorStore::default();
-        anchor_store.register_snapshot_anchor(&ledger, &verifier)?;
+        let boot_auth = TestBootstrapAuthority;
+        anchor_store.register_snapshot_anchor(
+            &ledger,
+            &verifier,
+            TrustedFreshnessBootstrap::authorize_ledger_snapshot(&boot_auth, &ledger)?,
+        )?;
         assert!(
             VerifiedOwnershipLedger::verify_against_store(&ledger, &anchor_store, &verifier)
                 .is_ok()
@@ -1537,7 +1720,7 @@ mod tests {
             mutate(&mut bad);
             let bad_digest = bad.canonical_payload_digest()?;
             bad.signature_bytes = sign_detached(
-                SignatureDomain::Evidence,
+                SignatureDomain::PolicyOwnershipLedger,
                 SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
                 ownership_ledger_subject(&bad, &bad_digest)?,
                 &k_ledger,
@@ -1571,7 +1754,7 @@ mod tests {
         };
         let desired_digest = desired.canonical_digest()?;
         let desired_sig = sign_detached(
-            SignatureDomain::Delivery,
+            SignatureDomain::PolicyDesiredScope,
             SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
             desired_scope_subject(&desired, &desired_digest)?,
             &k_desired,
@@ -1590,7 +1773,7 @@ mod tests {
             mutate(&mut bad);
             let bad_digest = bad.canonical_digest()?;
             let bad_sig = sign_detached(
-                SignatureDomain::Delivery,
+                SignatureDomain::PolicyDesiredScope,
                 SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
                 desired_scope_subject(&bad, &bad_digest)?,
                 &k_desired,
@@ -1622,7 +1805,7 @@ mod tests {
         };
         let conf_digest = confirmation.canonical_payload_digest()?;
         confirmation.signature_bytes = sign_detached(
-            SignatureDomain::Evidence,
+            SignatureDomain::PolicyDeletionConfirmation,
             SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
             deletion_confirmation_subject(&confirmation, &conf_digest)?,
             &k_deletion,
@@ -1645,7 +1828,7 @@ mod tests {
             mutate(&mut bad);
             let bad_digest = bad.canonical_payload_digest()?;
             bad.signature_bytes = sign_detached(
-                SignatureDomain::Evidence,
+                SignatureDomain::PolicyDeletionConfirmation,
                 SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
                 deletion_confirmation_subject(&bad, &bad_digest)?,
                 &k_deletion,
@@ -1689,7 +1872,7 @@ mod tests {
         };
         let builtin_digest = builtin_rights.canonical_payload_digest()?;
         builtin_rights.signature_bytes = sign_detached(
-            SignatureDomain::TrustRootUpdate,
+            SignatureDomain::PolicyDistributionRights,
             SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
             distribution_rights_subject(&builtin_rights, &builtin_digest)?,
             &k_rights_builtin,
@@ -1729,7 +1912,7 @@ mod tests {
         };
         let cust_digest = customer_rights.canonical_payload_digest()?;
         customer_rights.signature_bytes = sign_detached(
-            SignatureDomain::TrustRootUpdate,
+            SignatureDomain::PolicyDistributionRights,
             SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
             distribution_rights_subject(&customer_rights, &cust_digest)?,
             &k_rights_customer,
@@ -1760,7 +1943,7 @@ mod tests {
             mutate(&mut bad);
             let bad_digest = bad.canonical_payload_digest()?;
             bad.signature_bytes = sign_detached(
-                SignatureDomain::TrustRootUpdate,
+                SignatureDomain::PolicyDistributionRights,
                 SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
                 distribution_rights_subject(&bad, &bad_digest)?,
                 &k_rights_customer,
@@ -1802,6 +1985,579 @@ mod tests {
             rotated_verifier.verify_desired_scope(&desired, &desired_digest, &desired_sig),
             Err(PolicyError::PrunePreconditionUncertain(_))
         ));
+        Ok(())
+    }
+
+    fn standard_raw_signature_len(algorithm: &str) -> Result<usize, Box<dyn std::error::Error>> {
+        match algorithm {
+            "ed25519" => Ok(64),
+            "ml-dsa-65" => Ok(3_309),
+            "ml-dsa-87" => Ok(4_627),
+            "slh-dsa-sha2-192s" => Ok(16_224),
+            "slh-dsa-sha2-256s" => Ok(29_792),
+            other => Err(format!("unexpected component algorithm `{other}`").into()),
+        }
+    }
+
+    struct StandardSizedDeterministicVerifier;
+
+    impl StandardSizedDeterministicVerifier {
+        fn compute_sig(
+            algorithm: &str,
+            public_key: &[u8],
+            message: &[u8],
+            context: Option<&[u8]>,
+        ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            let target_len = standard_raw_signature_len(algorithm)?;
+            let seed = DeterministicVerifier::compute_sig(algorithm, public_key, message, context);
+            let mut out = vec![0x5c; target_len];
+            let copy_len = seed.len().min(target_len);
+            out[..copy_len].copy_from_slice(&seed[..copy_len]);
+            Ok(out)
+        }
+    }
+
+    impl SignatureVerifier for StandardSizedDeterministicVerifier {
+        fn verify_component(
+            &self,
+            algorithm: &str,
+            public_key: &[u8],
+            message: &[u8],
+            context: Option<&[u8]>,
+            signature: &[u8],
+        ) -> bool {
+            Self::compute_sig(algorithm, public_key, message, context)
+                .is_ok_and(|expected| expected == signature)
+        }
+    }
+
+    fn make_suite_keys(suite: SignatureSuite, seed: &str) -> Vec<TrustedComponentKey> {
+        suite
+            .component_algorithms()
+            .iter()
+            .enumerate()
+            .map(|(idx, &alg)| TrustedComponentKey {
+                algorithm: alg.to_owned(),
+                key_id: format!("{seed}-k{idx}"),
+                public_key: format!("pk:{seed}:{alg}").into_bytes(),
+            })
+            .collect()
+    }
+
+    fn sign_standard_sized_envelope(
+        domain: SignatureDomain,
+        suite: SignatureSuite,
+        canonical_subject: Vec<u8>,
+        keys: &[TrustedComponentKey],
+    ) -> Result<CoSignatureEnvelope, Box<dyn std::error::Error>> {
+        let subject_sha256 = sha256(&canonical_subject);
+        let subject_sha512 = sha512(&canonical_subject);
+        let mut components = Vec::with_capacity(keys.len());
+        for key in keys {
+            let preimage =
+                encode_signature_preimage(domain, suite, &key.algorithm, &canonical_subject)?;
+            let ctx = signature_context(domain, &key.algorithm)?;
+            let sig = StandardSizedDeterministicVerifier::compute_sig(
+                &key.algorithm,
+                &key.public_key,
+                &preimage,
+                ctx,
+            )?;
+            components.push(ComponentSignature {
+                algorithm: key.algorithm.clone(),
+                key_id: key.key_id.clone(),
+                signature: sig,
+            });
+        }
+        Ok(CoSignatureEnvelope {
+            domain,
+            suite,
+            subject_sha256,
+            subject_sha512,
+            canonical_subject,
+            components,
+        })
+    }
+
+    #[test]
+    fn detached_envelope_admits_all_standard_signature_suites_including_cnsa2_slh256s()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let subject = b"{\"kind\":\"suite-sizing-check\"}".to_vec();
+        for suite in SignatureSuite::ALL {
+            let keys = make_suite_keys(suite, "sizing");
+            let env = sign_standard_sized_envelope(
+                SignatureDomain::PolicyOwnershipLedger,
+                suite,
+                subject.clone(),
+                &keys,
+            )?;
+            let encoded = encode_detached_cosignature_envelope(&env)?;
+            assert!(
+                encoded.len() <= MAX_DETACHED_ENVELOPE_BYTES,
+                "suite {} encoded to {} bytes > {}",
+                suite.as_str(),
+                encoded.len(),
+                MAX_DETACHED_ENVELOPE_BYTES
+            );
+            let decoded = decode_detached_cosignature_envelope(&encoded, subject.clone())?;
+            assert_eq!(decoded, env);
+        }
+
+        // 1. Direct envelope roundtrip and verification under CNSA 2.0 `cnsa2-mldsa87-slh256s-01`
+        //    with full standard signature sizes (ML-DSA-87 4,627 B + SLH-DSA-SHA2-256s 29,792 B =>
+        //    > 68 KiB hex, exceeding the prior 65,536-byte limit) across all 5 dedicated policy
+        //    signature domains.
+        let sized_verifier = StandardSizedDeterministicVerifier;
+        let cnsa_suite = SignatureSuite::Cnsa2MlDsa87Slh256s;
+        let cnsa_keys = make_suite_keys(cnsa_suite, "cnsa-policy");
+        for domain in [
+            SignatureDomain::PolicyAutoCorrectAuthorization,
+            SignatureDomain::PolicyOwnershipLedger,
+            SignatureDomain::PolicyDesiredScope,
+            SignatureDomain::PolicyDeletionConfirmation,
+            SignatureDomain::PolicyDistributionRights,
+        ] {
+            let subject = format!("cnsa2-domain-subject:{}", domain.as_str()).into_bytes();
+            let env =
+                sign_standard_sized_envelope(domain, cnsa_suite, subject.clone(), &cnsa_keys)?;
+            let encoded = encode_detached_cosignature_envelope(&env)?;
+            assert!(
+                encoded.len() > 65_536 && encoded.len() <= MAX_DETACHED_ENVELOPE_BYTES,
+                "CNSA 2.0 hash-hedged envelope for {} encoded to {} bytes",
+                domain.as_str(),
+                encoded.len()
+            );
+            let decoded = decode_detached_cosignature_envelope(&encoded, subject)?;
+            assert_eq!(decoded, env);
+            assert_eq!(decoded.components.len(), cnsa_keys.len());
+            for (comp, key) in decoded.components.iter().zip(cnsa_keys.iter()) {
+                assert_eq!(comp.key_id, key.key_id);
+                assert_eq!(comp.algorithm, key.algorithm);
+                let preimage = encode_signature_preimage(
+                    domain,
+                    cnsa_suite,
+                    &comp.algorithm,
+                    &decoded.canonical_subject,
+                )?;
+                let ctx = signature_context(domain, &comp.algorithm)?;
+                assert!(sized_verifier.verify_component(
+                    &comp.algorithm,
+                    &key.public_key,
+                    &preimage,
+                    ctx,
+                    &comp.signature,
+                ));
+            }
+        }
+
+        // 2. End-to-end `PolicyCryptoVerifier` verification across all 5 policy ports using full
+        //    standard-sized `mns3-ed25519-mldsa65-slh192s-01` signatures (64 + 3,309 + 16,224 B).
+        let ta = tenant_a()?;
+        let mns3_suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+        let mns3_keys = make_suite_keys(mns3_suite, "mns3-sized-policy");
+        let principal_id = principal("0196f800-0000-7000-8000-00000000c001")?;
+        let verifier =
+            PolicyCryptoVerifier::new(PolicyCryptoContext::hybrid_genesis(), &sized_verifier)
+                .with_autocorrect_grant(AutoCorrectAuthorityGrant {
+                    tenant_id: ta.clone(),
+                    principal_id: principal_id.clone(),
+                    scope_id: "org-cnsa".to_owned(),
+                    max_mode: PolicyLifecycleMode::AutoCorrect,
+                    trusted_keys: mns3_keys.clone(),
+                })
+                .with_ownership_ledger_grant(OwnershipLedgerAuthorityGrant {
+                    tenant_id: ta.clone(),
+                    target_scope_id: "dev-cnsa".to_owned(),
+                    scope_family: "linux.sysctl.dropin".to_owned(),
+                    signer: "cnsa-ledger-01".to_owned(),
+                    trusted_keys: mns3_keys.clone(),
+                })
+                .with_desired_scope_grant(DesiredScopeAuthorityGrant {
+                    tenant_id: ta.clone(),
+                    target_scope_id: "dev-cnsa".to_owned(),
+                    scope_family: "linux.sysctl.dropin".to_owned(),
+                    owner: "policy-cnsa".to_owned(),
+                    signer: "cnsa-desired-01".to_owned(),
+                    trusted_keys: mns3_keys.clone(),
+                })
+                .with_deletion_receipt_grant(DeletionReceiptAuthorityGrant {
+                    tenant_id: ta.clone(),
+                    target_scope_id: "dev-cnsa".to_owned(),
+                    scope_family: "linux.sysctl.dropin".to_owned(),
+                    owner: "policy-cnsa".to_owned(),
+                    signer: "cnsa-agent-01".to_owned(),
+                    trusted_keys: mns3_keys.clone(),
+                })
+                .with_distribution_rights_grant(DistributionRightsAuthorityGrant {
+                    tenant_id: None,
+                    pack_id: "hds-referentiel".to_owned(),
+                    framework_version: "2.0".to_owned(),
+                    distribution_mode: DistributionMode::BuiltInReferenceMapping,
+                    reviewed_by: principal_id.clone(),
+                    trusted_keys: mns3_keys.clone(),
+                });
+
+        let mut approved = BTreeSet::new();
+        approved.insert(ApprovedPolicyRevision {
+            policy_id: "pol-cnsa".to_owned(),
+            revision: 1,
+            content_digest: sha256(b"pol-cnsa-v1"),
+        });
+        let mut auth = AutoCorrectAuthorization {
+            authorization_id: "ac-cnsa".to_owned(),
+            tenant_id: ta.clone(),
+            authorized_by: principal_id.clone(),
+            scope_id: "org-cnsa".to_owned(),
+            max_mode: PolicyLifecycleMode::AutoCorrect,
+            expires_at_unix: 2_000_000_000,
+            approved_revisions: approved,
+            signature_bytes: Vec::new(),
+        };
+        let auth_digest = auth.canonical_payload_digest()?;
+        let auth_env = sign_standard_sized_envelope(
+            SignatureDomain::PolicyAutoCorrectAuthorization,
+            mns3_suite,
+            autocorrect_authorization_subject(&auth, &auth_digest)?,
+            &mns3_keys,
+        )?;
+        auth.signature_bytes = encode_detached_cosignature_envelope(&auth_env)?;
+        assert!(auth.signature_bytes.len() > 39_000);
+        verifier.verify_authorization(&auth, &auth_digest)?;
+
+        let mut ledger = OwnershipLedgerSnapshot {
+            tenant_id: ta.clone(),
+            target_scope_id: "dev-cnsa".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            epoch: 1,
+            ancestor_generations: BTreeMap::new(),
+            signer: "cnsa-ledger-01".to_owned(),
+            records: BTreeMap::new(),
+            signature_bytes: Vec::new(),
+        };
+        let ledger_digest = ledger.canonical_payload_digest()?;
+        let ledger_env = sign_standard_sized_envelope(
+            SignatureDomain::PolicyOwnershipLedger,
+            mns3_suite,
+            ownership_ledger_subject(&ledger, &ledger_digest)?,
+            &mns3_keys,
+        )?;
+        ledger.signature_bytes = encode_detached_cosignature_envelope(&ledger_env)?;
+        assert!(ledger.signature_bytes.len() > 39_000);
+        verifier.verify_ledger(&ledger, &ledger_digest)?;
+
+        let desired = CompleteScopeDeclaration {
+            tenant_id: ta.clone(),
+            target_scope_id: "dev-cnsa".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            owner: "policy-cnsa".to_owned(),
+            signer: "cnsa-desired-01".to_owned(),
+            desired_generation: 1,
+            policy_id: "pol-cnsa".to_owned(),
+            policy_revision: 1,
+            policy_content_digest: sha256(b"pol-cnsa-v1"),
+            bound_ledger_epoch: 1,
+            complete: true,
+            desired_objects: BTreeMap::new(),
+        };
+        let desired_digest = desired.canonical_digest()?;
+        let desired_env = sign_standard_sized_envelope(
+            SignatureDomain::PolicyDesiredScope,
+            mns3_suite,
+            desired_scope_subject(&desired, &desired_digest)?,
+            &mns3_keys,
+        )?;
+        let desired_sig = encode_detached_cosignature_envelope(&desired_env)?;
+        assert!(desired_sig.len() > 39_000);
+        verifier.verify_desired_scope(&desired, &desired_digest, &desired_sig)?;
+
+        let mut confirmation = DeletionConfirmation {
+            tenant_id: ta,
+            target_scope_id: "dev-cnsa".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            object_id: "99-cnsa.conf".to_owned(),
+            owner: "policy-cnsa".to_owned(),
+            policy_id: "pol-cnsa".to_owned(),
+            policy_revision: 1,
+            policy_content_digest: sha256(b"pol-cnsa-v1"),
+            recorded_epoch: 1,
+            ledger_epoch: 1,
+            ledger_digest,
+            deleted_digest: sha256(b"val-cnsa"),
+            deleted_revision: 1,
+            signer: "cnsa-agent-01".to_owned(),
+            signature_bytes: Vec::new(),
+        };
+        let conf_digest = confirmation.canonical_payload_digest()?;
+        let conf_env = sign_standard_sized_envelope(
+            SignatureDomain::PolicyDeletionConfirmation,
+            mns3_suite,
+            deletion_confirmation_subject(&confirmation, &conf_digest)?,
+            &mns3_keys,
+        )?;
+        confirmation.signature_bytes = encode_detached_cosignature_envelope(&conf_env)?;
+        assert!(confirmation.signature_bytes.len() > 39_000);
+        verifier.verify_deletion_confirmation(&confirmation, &conf_digest)?;
+
+        let hds_controls = [PackControlContent {
+            control_id: "HDS-2.0-ENC-01",
+            verbatim_third_party_prose: None,
+        }];
+        let mut rights = DistributionRightsRecord {
+            record_id: "rights-cnsa-01".to_owned(),
+            tenant_id: None,
+            pack_id: "hds-referentiel".to_owned(),
+            framework_version: "2.0".to_owned(),
+            distribution_mode: DistributionMode::BuiltInReferenceMapping,
+            license_basis: "ID-only technical reference mapping".to_owned(),
+            reviewed_by: principal_id,
+            issued_at_epoch_seconds: 1_790_000_000,
+            expires_at_epoch_seconds: Some(1_810_000_000),
+            third_party_prose_redistributable: false,
+            control_manifest_digest: compute_pack_control_manifest_digest(
+                "hds-referentiel",
+                "2.0",
+                &hds_controls,
+            )?,
+            signature_bytes: Vec::new(),
+        };
+        let rights_digest = rights.canonical_payload_digest()?;
+        let rights_env = sign_standard_sized_envelope(
+            SignatureDomain::PolicyDistributionRights,
+            mns3_suite,
+            distribution_rights_subject(&rights, &rights_digest)?,
+            &mns3_keys,
+        )?;
+        rights.signature_bytes = encode_detached_cosignature_envelope(&rights_env)?;
+        assert!(rights.signature_bytes.len() > 39_000);
+        verifier.verify_rights_signature(&rights, &rights_digest)?;
+        Ok(())
+    }
+
+    #[test]
+    fn dedicated_policy_domains_reject_broad_domains_and_same_key_cross_port_replay()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ta = tenant_a()?;
+        let shared_principal = principal("0196f800-0000-7000-8000-00000000d001")?;
+        let shared_keys = make_mns3_keys("shared-key-isolation");
+        let det = DeterministicVerifier;
+
+        // Grant the EXACT SAME key material to all 5 policy roles so cryptographic domain
+        // separation alone must prevent broad-domain or cross-port substitution.
+        let verifier = PolicyCryptoVerifier::new(PolicyCryptoContext::hybrid_genesis(), &det)
+            .with_autocorrect_grant(AutoCorrectAuthorityGrant {
+                tenant_id: ta.clone(),
+                principal_id: shared_principal.clone(),
+                scope_id: "org-iso".to_owned(),
+                max_mode: PolicyLifecycleMode::AutoCorrect,
+                trusted_keys: shared_keys.clone(),
+            })
+            .with_ownership_ledger_grant(OwnershipLedgerAuthorityGrant {
+                tenant_id: ta.clone(),
+                target_scope_id: "dev-iso".to_owned(),
+                scope_family: "linux.sysctl.dropin".to_owned(),
+                signer: "shared-signer".to_owned(),
+                trusted_keys: shared_keys.clone(),
+            })
+            .with_desired_scope_grant(DesiredScopeAuthorityGrant {
+                tenant_id: ta.clone(),
+                target_scope_id: "dev-iso".to_owned(),
+                scope_family: "linux.sysctl.dropin".to_owned(),
+                owner: "policy-iso".to_owned(),
+                signer: "shared-signer".to_owned(),
+                trusted_keys: shared_keys.clone(),
+            })
+            .with_deletion_receipt_grant(DeletionReceiptAuthorityGrant {
+                tenant_id: ta.clone(),
+                target_scope_id: "dev-iso".to_owned(),
+                scope_family: "linux.sysctl.dropin".to_owned(),
+                owner: "policy-iso".to_owned(),
+                signer: "shared-signer".to_owned(),
+                trusted_keys: shared_keys.clone(),
+            })
+            .with_distribution_rights_grant(DistributionRightsAuthorityGrant {
+                tenant_id: None,
+                pack_id: "hds-referentiel".to_owned(),
+                framework_version: "2.0".to_owned(),
+                distribution_mode: DistributionMode::BuiltInReferenceMapping,
+                reviewed_by: shared_principal.clone(),
+                trusted_keys: shared_keys.clone(),
+            });
+
+        // 1. AutoCorrect rejects broad TenantAuthorization and sibling policy domains.
+        let mut approved = BTreeSet::new();
+        approved.insert(ApprovedPolicyRevision {
+            policy_id: "pol-iso".to_owned(),
+            revision: 1,
+            content_digest: sha256(b"pol-iso-v1"),
+        });
+        let mut auth = AutoCorrectAuthorization {
+            authorization_id: "ac-iso".to_owned(),
+            tenant_id: ta.clone(),
+            authorized_by: shared_principal.clone(),
+            scope_id: "org-iso".to_owned(),
+            max_mode: PolicyLifecycleMode::AutoCorrect,
+            expires_at_unix: 2_000_000_000,
+            approved_revisions: approved,
+            signature_bytes: Vec::new(),
+        };
+        let auth_digest = auth.canonical_payload_digest()?;
+        for wrong_domain in [
+            SignatureDomain::TenantAuthorization,
+            SignatureDomain::PolicyOwnershipLedger,
+            SignatureDomain::PolicyDesiredScope,
+            SignatureDomain::PolicyDeletionConfirmation,
+            SignatureDomain::PolicyDistributionRights,
+        ] {
+            auth.signature_bytes = sign_detached(
+                wrong_domain,
+                SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+                autocorrect_authorization_subject(&auth, &auth_digest)?,
+                &shared_keys,
+            )?;
+            assert_eq!(
+                verifier.verify_authorization(&auth, &auth_digest),
+                Err(PolicyError::AutoCorrectNotAuthorized)
+            );
+        }
+
+        // 2. OwnershipLedger rejects broad Evidence and sibling PolicyDeletionConfirmation.
+        let mut ledger = OwnershipLedgerSnapshot {
+            tenant_id: ta.clone(),
+            target_scope_id: "dev-iso".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            epoch: 1,
+            ancestor_generations: BTreeMap::new(),
+            signer: "shared-signer".to_owned(),
+            records: BTreeMap::new(),
+            signature_bytes: Vec::new(),
+        };
+        let ledger_digest = ledger.canonical_payload_digest()?;
+        for wrong_domain in [
+            SignatureDomain::Evidence,
+            SignatureDomain::PolicyDeletionConfirmation,
+            SignatureDomain::PolicyDesiredScope,
+        ] {
+            ledger.signature_bytes = sign_detached(
+                wrong_domain,
+                SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+                ownership_ledger_subject(&ledger, &ledger_digest)?,
+                &shared_keys,
+            )?;
+            assert!(matches!(
+                verifier.verify_ledger(&ledger, &ledger_digest),
+                Err(PolicyError::PrunePreconditionUncertain(_))
+            ));
+        }
+
+        // 3. DesiredScope rejects broad Delivery and sibling PolicyOwnershipLedger.
+        let desired = CompleteScopeDeclaration {
+            tenant_id: ta.clone(),
+            target_scope_id: "dev-iso".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            owner: "policy-iso".to_owned(),
+            signer: "shared-signer".to_owned(),
+            desired_generation: 1,
+            policy_id: "pol-iso".to_owned(),
+            policy_revision: 1,
+            policy_content_digest: sha256(b"pol-iso-v1"),
+            bound_ledger_epoch: 1,
+            complete: true,
+            desired_objects: BTreeMap::new(),
+        };
+        let desired_digest = desired.canonical_digest()?;
+        for wrong_domain in [
+            SignatureDomain::Delivery,
+            SignatureDomain::PolicyOwnershipLedger,
+            SignatureDomain::PolicyDeletionConfirmation,
+        ] {
+            let sig = sign_detached(
+                wrong_domain,
+                SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+                desired_scope_subject(&desired, &desired_digest)?,
+                &shared_keys,
+            )?;
+            assert!(matches!(
+                verifier.verify_desired_scope(&desired, &desired_digest, &sig),
+                Err(PolicyError::PrunePreconditionUncertain(_))
+            ));
+        }
+
+        // 4. DeletionConfirmation rejects broad Evidence and sibling PolicyOwnershipLedger.
+        let mut confirmation = DeletionConfirmation {
+            tenant_id: ta,
+            target_scope_id: "dev-iso".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            object_id: "99-iso.conf".to_owned(),
+            owner: "policy-iso".to_owned(),
+            policy_id: "pol-iso".to_owned(),
+            policy_revision: 1,
+            policy_content_digest: sha256(b"pol-iso-v1"),
+            recorded_epoch: 1,
+            ledger_epoch: 1,
+            ledger_digest,
+            deleted_digest: sha256(b"val-iso"),
+            deleted_revision: 1,
+            signer: "shared-signer".to_owned(),
+            signature_bytes: Vec::new(),
+        };
+        let conf_digest = confirmation.canonical_payload_digest()?;
+        for wrong_domain in [
+            SignatureDomain::Evidence,
+            SignatureDomain::PolicyOwnershipLedger,
+            SignatureDomain::PolicyDesiredScope,
+        ] {
+            confirmation.signature_bytes = sign_detached(
+                wrong_domain,
+                SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+                deletion_confirmation_subject(&confirmation, &conf_digest)?,
+                &shared_keys,
+            )?;
+            assert!(matches!(
+                verifier.verify_deletion_confirmation(&confirmation, &conf_digest),
+                Err(PolicyError::PruneApplyConflict(_))
+            ));
+        }
+
+        // 5. DistributionRights rejects broad TrustRootUpdate and sibling policy domains.
+        let hds_controls = [PackControlContent {
+            control_id: "HDS-2.0-ENC-01",
+            verbatim_third_party_prose: None,
+        }];
+        let mut rights = DistributionRightsRecord {
+            record_id: "rights-iso-01".to_owned(),
+            tenant_id: None,
+            pack_id: "hds-referentiel".to_owned(),
+            framework_version: "2.0".to_owned(),
+            distribution_mode: DistributionMode::BuiltInReferenceMapping,
+            license_basis: "ID-only technical reference mapping".to_owned(),
+            reviewed_by: shared_principal,
+            issued_at_epoch_seconds: 1_790_000_000,
+            expires_at_epoch_seconds: Some(1_810_000_000),
+            third_party_prose_redistributable: false,
+            control_manifest_digest: compute_pack_control_manifest_digest(
+                "hds-referentiel",
+                "2.0",
+                &hds_controls,
+            )?,
+            signature_bytes: Vec::new(),
+        };
+        let rights_digest = rights.canonical_payload_digest()?;
+        for wrong_domain in [
+            SignatureDomain::TrustRootUpdate,
+            SignatureDomain::PolicyAutoCorrectAuthorization,
+            SignatureDomain::PolicyOwnershipLedger,
+        ] {
+            rights.signature_bytes = sign_detached(
+                wrong_domain,
+                SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+                distribution_rights_subject(&rights, &rights_digest)?,
+                &shared_keys,
+            )?;
+            assert!(matches!(
+                verifier.verify_rights_signature(&rights, &rights_digest),
+                Err(PolicyError::ComplianceAdmissionDenied(_))
+            ));
+        }
         Ok(())
     }
 }
