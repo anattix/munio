@@ -149,7 +149,6 @@ two pure `#![no_std]` modules in `munio-kernel`:
   `munio/01/independent-verifier-authorization`, classified as long-lived governance so `cnsa-2.0`
   permits hash-hedged `cnsa2-mldsa87-slh256s-01` and emits the `reduced-family-diversity` warning)
   from delivery and trust-root governance domains (`SignatureDomain::ALL` expands from 8 to 11).
-
 ### Policy, Three-Way Prune, and Compliance Governance Bounded Context (`munio-policy`) and Kernel Merge Module
 
 Cross-OS GPO-class desired-state policy compilation, fail-closed three-way prune, and compliance
@@ -198,3 +197,37 @@ module in `munio-kernel`:
   cryptographically authenticated retention provenance (`RetentionProvenanceSnapshot`), and
   currentness-checked longest-wins retention and legal-hold arbitration with an
   `ErasureExecutionFence` against concurrent hold publication.
+
+### Patch Management Bounded Context (`munio-patch`) and Kernel Window / Gate Modules
+
+Patch catalog governance, release-age gating, recovery-class enforcement, ring/wave campaign
+orchestration, endpoint execution deduplication, and patch compliance evidence enter the workspace
+as an isolated `L3` bounded-context library crate (`munio-patch`, `std`, `#![forbid(unsafe_code)]`)
+paired with two pure `#![no_std]` modules in `munio-kernel`:
+
+- `munio-kernel::window`: pure `#![no_std]` DST-safe maintenance-window evaluation over pinned
+  timezone rules, fit checking (`fit_checked` against update duration and safe-stop margin), and
+  multi-scope overlap algebra (`ScopedWindow` union for identical `(scope, gate_policy_digest)`
+  and intersection across differing scopes or policy digests; clinical/OT vetoes and emergency
+  overrides are evaluated separately by `munio-kernel::device_safety` and `munio-patch::campaign`),
+  backed by bounded Kani proofs in `ci/gates.toml`.
+- `munio-kernel::gate`: pure `#![no_std]` rational promotion-gate evaluator (`u128` cross-multiplied
+  failure-rate and success-rate thresholds with zero floating-point arithmetic), cohort accounting,
+  monotonic soak clocks, and fail-closed health-signal halts, backed by bounded Kani proofs in
+  `ci/gates.toml`.
+- **Layer & Dependency Discipline:** `munio-patch` sits strictly at `L3` and depends only downward
+  on `L0` (`munio-contracts`), `L1` (`munio-evidence`, `munio-kernel`), and `L2` (`munio-crypto`).
+  It carries zero inter-context `L3` edges, zero storage/network/runtime adapter dependencies
+  (`L4`/`L5`/`L6`), zero external registry dependencies, and zero custody or signing-ceremony
+  dependencies (`munio-custody`, `munio-approver`).
+- **Standard Library Boundary:** `munio-patch` uses `std` for host-side collections, campaign
+  registries, bounded execution ledgers, and Evidence `0.2` / OCSF `1.10.0` projection while
+  delegating pure `#![no_std]` maintenance-window, promotion-gate, and device-safety predicates
+  directly to `munio-kernel::{window, gate, device_safety}`.
+- **Trusted Verifier-Port Composition Contract:** Cryptographic verification across
+  `VerifiedCatalogSnapshot`, `import_offline_catalog_bundle`, `VerifiedEmergencyAgeWaiver`,
+  `VerifiedDecisionNotToPatch`, `VerifiedReversalFixture`, `VerifiedPauseReceipt`, and
+  `emit_patch_compliance_evidence` requires explicit `(TenantId, PrincipalId, SignerPurpose)`
+  authorization tables (`AuthorizedSigner`) and `PatchCryptoContext` policy bindings wired once at
+  `L6` startup; signers and verifiers MUST NEVER be caller-selectable across untrusted API or
+  network boundaries.

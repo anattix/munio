@@ -125,6 +125,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "munio-patch"
+version = "0.1.0"
+dependencies = [
+ "munio-contracts",
+ "munio-crypto",
+ "munio-evidence",
+ "munio-kernel",
+]
+
+[[package]]
 name = "munio-policy"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,1923 @@
+//! Retired campaign high-water mark archives, durable floor anchors, checkpoint
+//! digests, and restart-persistent marker export/restore continuity.
+
+use std::collections::BTreeMap;
+#[cfg(any(test, feature = "test-support"))]
+use std::collections::VecDeque;
+use std::sync::Arc;
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::RwLock;
+
+use munio_contracts::digest::{
+    DOMAIN_PATCH_FLOOR_ANCHOR_HISTORY_SHA256_TAG, DOMAIN_PATCH_FLOOR_ANCHOR_STATE_SHA256_TAG,
+    Sha256Digest,
+};
+use munio_contracts::ids::TenantId;
+use munio_crypto::digest::Sha256DomainHasher;
+
+use crate::error::PatchError;
+
+use super::ledger::EndpointExecutionLedger;
+use super::{update_len_prefixed_chunk, validate_campaign_id};
+
+/// Durable snapshot entry representing a retired campaign revision high-water mark.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetiredCampaignMarker {
+    /// Tenant owning the retired campaign.
+    pub tenant_id: TenantId,
+    /// Campaign identifier.
+    pub campaign_id: String,
+    /// Highest retired campaign revision (`>= 1`) blocked from re-entering execution.
+    pub retired_high_water_mark: u64,
+}
+
+/// Maximum byte length permitted for [`DurableRetiredFloorAnchor`] identifiers.
+pub const MAX_FLOOR_ANCHOR_ID_BYTES: usize = 128;
+
+/// Maximum number of `(campaign_id, floor)` pairs sealed per batch during offloading or explicit
+/// anchor migration.
+pub const MAX_FLOOR_ANCHOR_MIGRATION_BATCH: usize = 256;
+
+/// Default maximum total `(tenant_id, campaign_id)` floors stored by the non-durable test-support
+/// anchor implementation.
+#[cfg(any(test, feature = "test-support"))]
+pub const DEFAULT_MAX_IN_MEMORY_ANCHOR_FLOORS: usize = 4_096;
+
+/// Maximum number of `(campaign_id, floor)` entries accepted in a single seal call by the
+/// non-durable test-support anchor implementation.
+#[cfg(any(test, feature = "test-support"))]
+pub const MAX_IN_MEMORY_ANCHOR_SEAL_BATCH: usize = 256;
+
+/// Maximum number of historical checkpoints retained per tenant by the non-durable test-support
+/// anchor implementation for continuity proofs.
+#[cfg(any(test, feature = "test-support"))]
+pub const MAX_IN_MEMORY_ANCHOR_CHECKPOINT_HISTORY_PER_TENANT: usize = 1_024;
+
+/// Validate that a [`DurableRetiredFloorAnchor`] identifier is non-empty, within
+/// [`MAX_FLOOR_ANCHOR_ID_BYTES`], and composed solely of canonical ASCII token characters
+/// (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `:`, `/`).
+///
+/// # Errors
+///
+/// Returns [`PatchError::InvalidField`] (`field: "anchor_id"`) if validation fails.
+pub fn validate_floor_anchor_id(anchor_id: &str) -> Result<(), PatchError> {
+    if anchor_id.is_empty()
+        || anchor_id.len() > MAX_FLOOR_ANCHOR_ID_BYTES
+        || !anchor_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
+    {
+        return Err(PatchError::InvalidField { field: "anchor_id" });
+    }
+    Ok(())
+}
+
+/// Cryptographically chained checkpoint committing a [`DurableRetiredFloorAnchor`]'s identity,
+/// monotonic per-tenant generation, cumulative history digest, and complete tenant floor-map state
+/// digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DurableFloorAnchorCheckpoint {
+    /// Stable unique identifier of the durable anchor instance producing this checkpoint.
+    pub anchor_id: String,
+    /// Strictly positive monotonic per-tenant checkpoint generation (`>= 1`).
+    pub generation: u64,
+    /// Domain-separated cumulative hash chain digest linking this checkpoint to all prior
+    /// checkpoints sealed by `anchor_id` for the tenant.
+    pub history_digest: Sha256Digest,
+    /// Domain-separated digest over the complete sorted `(campaign_id, floor)` map sealed for the
+    /// tenant at `generation`.
+    pub floors_state_digest: Sha256Digest,
+}
+
+impl DurableFloorAnchorCheckpoint {
+    /// Validate structural invariants of this checkpoint (`anchor_id` syntax and `generation >= 1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError::InvalidField`] if `anchor_id` is invalid or `generation == 0`.
+    pub fn validate(&self) -> Result<(), PatchError> {
+        validate_floor_anchor_id(&self.anchor_id)?;
+        if self.generation == 0 {
+            return Err(PatchError::InvalidField {
+                field: "durable_floor_anchor_checkpoints",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Compute the deterministic domain-separated state digest committing a tenant's complete sorted
+/// `(campaign_id, floor)` map in a [`DurableRetiredFloorAnchor`].
+///
+/// # Errors
+///
+/// Returns [`PatchError::InvalidField`] if any campaign identifier is invalid or any floor is `0`,
+/// or [`PatchError::Digest`] on hashing failure.
+pub fn compute_floor_anchor_state_digest(
+    tenant_id: &TenantId,
+    floors: &BTreeMap<String, u64>,
+) -> Result<Sha256Digest, PatchError> {
+    let mut hasher = Sha256DomainHasher::try_new(DOMAIN_PATCH_FLOOR_ANCHOR_STATE_SHA256_TAG)?;
+    update_len_prefixed_chunk(&mut hasher, b"munio.patch.floor-anchor-state.v1")?;
+    update_len_prefixed_chunk(&mut hasher, tenant_id.as_str().as_bytes())?;
+    let count = u64::try_from(floors.len()).map_err(|_| PatchError::InvalidField {
+        field: "reclaimed_watermarks",
+    })?;
+    hasher.try_update(&count.to_be_bytes())?;
+    for (campaign_id, &floor) in floors {
+        validate_campaign_id(campaign_id)?;
+        if floor == 0 {
+            return Err(PatchError::InvalidField { field: "revision" });
+        }
+        update_len_prefixed_chunk(&mut hasher, campaign_id.as_bytes())?;
+        hasher.try_update(&floor.to_be_bytes())?;
+    }
+    Ok(hasher.try_finalize()?)
+}
+
+/// Compute the deterministic domain-separated cumulative history digest linking `generation` on
+/// `(anchor_id, tenant_id)` to `previous_history_digest` and `floors_state_digest`.
+///
+/// Genesis checkpoints (`generation == 1`) require `previous_history_digest.is_none()`, whereas
+/// successor checkpoints (`generation > 1`) require `previous_history_digest.is_some()`.
+///
+/// # Errors
+///
+/// Returns [`PatchError::InvalidField`] if `anchor_id` is invalid, `generation == 0`, or the
+/// genesis/successor presence of `previous_history_digest` is inconsistent, or
+/// [`PatchError::Digest`] on hashing failure.
+pub fn compute_floor_anchor_history_digest(
+    anchor_id: &str,
+    tenant_id: &TenantId,
+    generation: u64,
+    previous_history_digest: Option<&Sha256Digest>,
+    floors_state_digest: &Sha256Digest,
+) -> Result<Sha256Digest, PatchError> {
+    validate_floor_anchor_id(anchor_id)?;
+    if generation == 0
+        || (generation == 1 && previous_history_digest.is_some())
+        || (generation > 1 && previous_history_digest.is_none())
+    {
+        return Err(PatchError::InvalidField {
+            field: "durable_floor_anchor_checkpoints",
+        });
+    }
+    let mut hasher = Sha256DomainHasher::try_new(DOMAIN_PATCH_FLOOR_ANCHOR_HISTORY_SHA256_TAG)?;
+    update_len_prefixed_chunk(&mut hasher, b"munio.patch.floor-anchor-history.v1")?;
+    update_len_prefixed_chunk(&mut hasher, anchor_id.as_bytes())?;
+    update_len_prefixed_chunk(&mut hasher, tenant_id.as_str().as_bytes())?;
+    hasher.try_update(&generation.to_be_bytes())?;
+    if let Some(prev) = previous_history_digest {
+        hasher.try_update(&[1u8])?;
+        hasher.try_update(prev.as_bytes())?;
+    } else {
+        hasher.try_update(&[0u8])?;
+    }
+    hasher.try_update(floors_state_digest.as_bytes())?;
+    Ok(hasher.try_finalize()?)
+}
+
+/// Deterministic snapshot of in-memory retired campaign high-water marks, confirmed
+/// reclaimed-watermark continuity floors, and per-tenant cryptographic durable floor-anchor
+/// checkpoints for persistence across process restarts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetiredMarkersSnapshot {
+    /// Active in-memory retired campaign high-water marks.
+    pub retired_markers: Vec<RetiredCampaignMarker>,
+    /// Confirmed durable-archive continuity floors for previously reclaimed keys retained locally.
+    pub reclaimed_watermarks: Vec<RetiredCampaignMarker>,
+    /// Per-tenant cryptographic checkpoints sealed into an external [`DurableRetiredFloorAnchor`].
+    pub durable_floor_anchor_checkpoints: BTreeMap<TenantId, DurableFloorAnchorCheckpoint>,
+}
+/// External durable archive consulted for retired-campaign revision high-water marks offloaded
+/// from in-memory [`EndpointExecutionLedger`] capacity.
+pub trait RetiredCampaignArchive: Send + Sync {
+    /// Return the durable retired revision high-water mark for `(tenant_id, campaign_id)`, if
+    /// archived.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError`] if the durable archive cannot be queried; callers fail closed.
+    fn archived_high_water_mark(
+        &self,
+        tenant_id: &TenantId,
+        campaign_id: &str,
+    ) -> Result<Option<u64>, PatchError>;
+}
+
+/// Exported durable retired-floor anchor checkpoint paired with its tenant floor map.
+pub type ExportedTenantFloors = (DurableFloorAnchorCheckpoint, BTreeMap<String, u64>);
+
+/// External monotonic durable floor anchor storing confirmed reclaimed-watermark continuity
+/// floors offloaded from bounded in-memory [`EndpointExecutionLedger`] capacity so long-lived
+/// ledgers can process unbounded distinct campaign lifecycles without losing archive regression
+/// detection.
+///
+/// Implementations must persist sealed floors, monotonic per-tenant generations, and cumulative
+/// hash-chained [`DurableFloorAnchorCheckpoint`] history in durable transactional storage so
+/// restarts and anchor replacements fail closed against unrelated, stale, or tampered backends.
+pub trait DurableRetiredFloorAnchor: Send + Sync {
+    /// Stable unique identifier of this durable anchor instance.
+    fn anchor_id(&self) -> &str;
+
+    /// Return the current cryptographic checkpoint for `tenant_id`, or `None` if nothing has been
+    /// sealed yet for `tenant_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError`] if the anchor cannot be queried; callers fail closed.
+    fn anchor_checkpoint(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Option<DurableFloorAnchorCheckpoint>, PatchError>;
+
+    /// Verify that `expected` is an authentic ancestor (or the exact current head) on this
+    /// anchor's hash-chained checkpoint history for `tenant_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError`] if the anchor cannot be queried; callers fail closed.
+    fn verify_checkpoint_continuity(
+        &self,
+        tenant_id: &TenantId,
+        expected: &DurableFloorAnchorCheckpoint,
+    ) -> Result<bool, PatchError>;
+
+    /// Return the durably sealed continuity floor for `(tenant_id, campaign_id)`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError`] if the anchor cannot be queried; callers fail closed.
+    fn anchored_floor(
+        &self,
+        tenant_id: &TenantId,
+        campaign_id: &str,
+    ) -> Result<Option<u64>, PatchError>;
+
+    /// Atomically export the current [`DurableFloorAnchorCheckpoint`] together with the complete
+    /// sorted `(campaign_id, floor)` map for `tenant_id`, or `None` if nothing has been sealed yet.
+    ///
+    /// Callers recompute [`compute_floor_anchor_state_digest`] over the returned map and verify it
+    /// against `checkpoint.floors_state_digest` before accepting anchor replacement or migration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError`] if the anchor cannot be queried; callers fail closed.
+    fn export_tenant_floors(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Option<ExportedTenantFloors>, PatchError>;
+
+    /// Atomically seal `(campaign_id, floor)` continuity floors for `tenant_id` (taking
+    /// `max(existing, floor)` per key) and return the strictly incremented, hash-chained
+    /// [`DurableFloorAnchorCheckpoint`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError`] if validation fails, capacity or generation bounds are exceeded, or
+    /// durable persistence fails.
+    fn seal_reclaimed_floors(
+        &self,
+        tenant_id: &TenantId,
+        entries: &[(String, u64)],
+    ) -> Result<DurableFloorAnchorCheckpoint, PatchError>;
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug)]
+struct InMemoryFloorAnchorState {
+    anchor_id: String,
+    max_floors: usize,
+    max_history_per_tenant: usize,
+    checkpoints: BTreeMap<TenantId, DurableFloorAnchorCheckpoint>,
+    history: BTreeMap<TenantId, VecDeque<DurableFloorAnchorCheckpoint>>,
+    floors: BTreeMap<(TenantId, String), u64>,
+}
+
+/// Non-durable, bounded in-memory test-support implementation of [`DurableRetiredFloorAnchor`].
+///
+/// **Not for production use:** all sealed floors and checkpoints reside strictly in process memory
+/// and are lost on restart. Production deployments must implement [`DurableRetiredFloorAnchor`]
+/// backed by durable transactional storage.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug)]
+pub struct InMemoryDurableRetiredFloorAnchor {
+    anchor_id: String,
+    state: RwLock<InMemoryFloorAnchorState>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Default for InMemoryDurableRetiredFloorAnchor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl InMemoryDurableRetiredFloorAnchor {
+    /// Construct an empty non-durable test-support anchor with default identity
+    /// `"in-memory-test-anchor"`, capacity [`DEFAULT_MAX_IN_MEMORY_ANCHOR_FLOORS`], and
+    /// per-tenant checkpoint history bound [`MAX_IN_MEMORY_ANCHOR_CHECKPOINT_HISTORY_PER_TENANT`].
+    #[must_use]
+    pub fn new() -> Self {
+        let anchor_id = String::from("in-memory-test-anchor");
+        Self {
+            anchor_id: anchor_id.clone(),
+            state: RwLock::new(InMemoryFloorAnchorState {
+                anchor_id,
+                max_floors: DEFAULT_MAX_IN_MEMORY_ANCHOR_FLOORS,
+                max_history_per_tenant: MAX_IN_MEMORY_ANCHOR_CHECKPOINT_HISTORY_PER_TENANT,
+                checkpoints: BTreeMap::new(),
+                history: BTreeMap::new(),
+                floors: BTreeMap::new(),
+            }),
+        }
+    }
+
+    /// Construct an empty non-durable test-support anchor with an explicit validated `anchor_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError::InvalidField`] if `anchor_id` fails [`validate_floor_anchor_id`].
+    pub fn with_anchor_id(anchor_id: impl Into<String>) -> Result<Self, PatchError> {
+        Self::with_limits(
+            anchor_id,
+            DEFAULT_MAX_IN_MEMORY_ANCHOR_FLOORS,
+            MAX_IN_MEMORY_ANCHOR_CHECKPOINT_HISTORY_PER_TENANT,
+        )
+    }
+
+    /// Construct an empty non-durable test-support anchor with explicit identity, total floor
+    /// capacity, and per-tenant checkpoint history depth bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError::InvalidField`] if `anchor_id` is invalid or either bound is zero.
+    pub fn with_limits(
+        anchor_id: impl Into<String>,
+        max_floors: usize,
+        max_history_per_tenant: usize,
+    ) -> Result<Self, PatchError> {
+        let anchor_id = anchor_id.into();
+        validate_floor_anchor_id(&anchor_id)?;
+        if max_floors == 0 || max_history_per_tenant == 0 {
+            return Err(PatchError::InvalidField {
+                field: "max_entries",
+            });
+        }
+        Ok(Self {
+            anchor_id: anchor_id.clone(),
+            state: RwLock::new(InMemoryFloorAnchorState {
+                anchor_id,
+                max_floors,
+                max_history_per_tenant,
+                checkpoints: BTreeMap::new(),
+                history: BTreeMap::new(),
+                floors: BTreeMap::new(),
+            }),
+        })
+    }
+
+    /// Return the total number of distinct `(tenant_id, campaign_id)` floors currently sealed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError::RetiredCampaignArchiveFailed`] if the internal lock is poisoned.
+    pub fn floor_count(&self) -> Result<usize, PatchError> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                reason: "durable retired floor anchor lock poisoned",
+            })?;
+        Ok(guard.floors.len())
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl DurableRetiredFloorAnchor for InMemoryDurableRetiredFloorAnchor {
+    fn anchor_id(&self) -> &str {
+        &self.anchor_id
+    }
+
+    fn anchor_checkpoint(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Option<DurableFloorAnchorCheckpoint>, PatchError> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                reason: "durable retired floor anchor lock poisoned",
+            })?;
+        Ok(guard.checkpoints.get(tenant_id).cloned())
+    }
+
+    fn verify_checkpoint_continuity(
+        &self,
+        tenant_id: &TenantId,
+        expected: &DurableFloorAnchorCheckpoint,
+    ) -> Result<bool, PatchError> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                reason: "durable retired floor anchor lock poisoned",
+            })?;
+        Ok(guard
+            .history
+            .get(tenant_id)
+            .is_some_and(|entries| entries.iter().any(|cp| cp == expected)))
+    }
+
+    fn anchored_floor(
+        &self,
+        tenant_id: &TenantId,
+        campaign_id: &str,
+    ) -> Result<Option<u64>, PatchError> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                reason: "durable retired floor anchor lock poisoned",
+            })?;
+        Ok(guard
+            .floors
+            .get(&(tenant_id.clone(), campaign_id.to_owned()))
+            .copied())
+    }
+
+    fn export_tenant_floors(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Option<ExportedTenantFloors>, PatchError> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                reason: "durable retired floor anchor lock poisoned",
+            })?;
+        let Some(cp) = guard.checkpoints.get(tenant_id).cloned() else {
+            return Ok(None);
+        };
+        let mut tenant_floors = BTreeMap::new();
+        for ((t, cid), &floor) in &guard.floors {
+            if t == tenant_id {
+                tenant_floors.insert(cid.clone(), floor);
+            }
+        }
+        Ok(Some((cp, tenant_floors)))
+    }
+
+    fn seal_reclaimed_floors(
+        &self,
+        tenant_id: &TenantId,
+        entries: &[(String, u64)],
+    ) -> Result<DurableFloorAnchorCheckpoint, PatchError> {
+        if entries.is_empty() {
+            return Err(PatchError::InvalidField {
+                field: "reclaimed_watermarks",
+            });
+        }
+        if entries.len() > MAX_IN_MEMORY_ANCHOR_SEAL_BATCH {
+            return Err(PatchError::ExecutionLedgerCapacityExceeded {
+                max_entries: MAX_IN_MEMORY_ANCHOR_SEAL_BATCH,
+            });
+        }
+        let mut coalesced: BTreeMap<String, u64> = BTreeMap::new();
+        for (campaign_id, floor) in entries {
+            validate_campaign_id(campaign_id)?;
+            if *floor == 0 {
+                return Err(PatchError::InvalidField { field: "revision" });
+            }
+            coalesced
+                .entry(campaign_id.clone())
+                .and_modify(|existing| *existing = (*existing).max(*floor))
+                .or_insert(*floor);
+        }
+        let mut guard =
+            self.state
+                .write()
+                .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                    reason: "durable retired floor anchor lock poisoned",
+                })?;
+        let new_keys = coalesced
+            .keys()
+            .filter(|cid| {
+                !guard
+                    .floors
+                    .contains_key(&(tenant_id.clone(), (*cid).clone()))
+            })
+            .count();
+        if guard.floors.len().saturating_add(new_keys) > guard.max_floors {
+            return Err(PatchError::ExecutionLedgerCapacityExceeded {
+                max_entries: guard.max_floors,
+            });
+        }
+
+        let prev_cp = guard.checkpoints.get(tenant_id).cloned();
+        let current_gen = prev_cp.as_ref().map_or(0, |cp| cp.generation);
+        let next_gen =
+            current_gen
+                .checked_add(1)
+                .ok_or(PatchError::RetiredCampaignArchiveFailed {
+                    reason: "durable retired floor anchor generation exhausted",
+                })?;
+
+        let mut candidate_tenant_floors = BTreeMap::new();
+        for ((t, cid), &floor) in &guard.floors {
+            if t == tenant_id {
+                candidate_tenant_floors.insert(cid.clone(), floor);
+            }
+        }
+        for (campaign_id, &floor) in &coalesced {
+            candidate_tenant_floors
+                .entry(campaign_id.clone())
+                .and_modify(|existing| *existing = (*existing).max(floor))
+                .or_insert(floor);
+        }
+        let floors_state_digest =
+            compute_floor_anchor_state_digest(tenant_id, &candidate_tenant_floors)?;
+        let history_digest = compute_floor_anchor_history_digest(
+            &guard.anchor_id,
+            tenant_id,
+            next_gen,
+            prev_cp.as_ref().map(|cp| &cp.history_digest),
+            &floors_state_digest,
+        )?;
+        let next_cp = DurableFloorAnchorCheckpoint {
+            anchor_id: guard.anchor_id.clone(),
+            generation: next_gen,
+            history_digest,
+            floors_state_digest,
+        };
+
+        for (campaign_id, floor) in coalesced {
+            let key = (tenant_id.clone(), campaign_id);
+            guard
+                .floors
+                .entry(key)
+                .and_modify(|existing| *existing = (*existing).max(floor))
+                .or_insert(floor);
+        }
+        guard.checkpoints.insert(tenant_id.clone(), next_cp.clone());
+        let max_history = guard.max_history_per_tenant;
+        let hist = guard.history.entry(tenant_id.clone()).or_default();
+        if hist.len() >= max_history {
+            let _ = hist.pop_front();
+        }
+        hist.push_back(next_cp.clone());
+        Ok(next_cp)
+    }
+}
+
+fn verify_anchor_against_expected_checkpoint(
+    anchor: &dyn DurableRetiredFloorAnchor,
+    tenant_id: &TenantId,
+    expected: &DurableFloorAnchorCheckpoint,
+) -> Result<DurableFloorAnchorCheckpoint, PatchError> {
+    let anchor_id = anchor.anchor_id();
+    if validate_floor_anchor_id(anchor_id).is_err() {
+        return Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor reported invalid anchor identity",
+        });
+    }
+    if anchor_id != expected.anchor_id {
+        return Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor identity mismatch; use explicit migration",
+        });
+    }
+    let actual_opt = anchor.anchor_checkpoint(tenant_id).map_err(|_| {
+        PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor checkpoint lookup failed",
+        }
+    })?;
+    let Some(actual) = actual_opt else {
+        return Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor missing expected tenant checkpoint",
+        });
+    };
+    if actual.validate().is_err() || actual.anchor_id != expected.anchor_id {
+        return Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor reported invalid or mismatched checkpoint",
+        });
+    }
+    if actual.generation < expected.generation {
+        return Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor regressed below sealed generation",
+        });
+    }
+    if actual.generation == expected.generation && actual != *expected {
+        return Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor checkpoint digest mismatch at sealed generation",
+        });
+    }
+    let continuous = anchor
+        .verify_checkpoint_continuity(tenant_id, expected)
+        .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor continuity verification failed",
+        })?;
+    if !continuous {
+        return Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor failed checkpoint continuity proof",
+        });
+    }
+    Ok(actual)
+}
+
+fn verify_exported_tenant_floors(
+    anchor: &dyn DurableRetiredFloorAnchor,
+    tenant_id: &TenantId,
+    expected_cp: &DurableFloorAnchorCheckpoint,
+) -> Result<ExportedTenantFloors, PatchError> {
+    let exported_opt = anchor.export_tenant_floors(tenant_id).map_err(|_| {
+        PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor export failed",
+        }
+    })?;
+    let Some((exported_cp, floors)) = exported_opt else {
+        return Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor missing exported floors for sealed tenant",
+        });
+    };
+    if exported_cp.validate().is_err() || exported_cp.anchor_id != expected_cp.anchor_id {
+        return Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor exported invalid or mismatched checkpoint",
+        });
+    }
+    if exported_cp.generation < expected_cp.generation {
+        return Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor exported checkpoint regressed below sealed generation",
+        });
+    }
+    if exported_cp.generation == expected_cp.generation && exported_cp != *expected_cp {
+        return Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor exported checkpoint digest mismatch",
+        });
+    }
+    let continuous = anchor
+        .verify_checkpoint_continuity(tenant_id, expected_cp)
+        .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor export continuity verification failed",
+        })?;
+    if !continuous {
+        return Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor exported state failed checkpoint continuity proof",
+        });
+    }
+    let computed_state_digest =
+        compute_floor_anchor_state_digest(tenant_id, &floors).map_err(|_| {
+            PatchError::RetiredCampaignArchiveFailed {
+                reason: "durable retired floor anchor exported invalid floor entries",
+            }
+        })?;
+    if computed_state_digest != exported_cp.floors_state_digest {
+        return Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor exported floor state digest mismatch",
+        });
+    }
+    Ok((exported_cp, floors))
+}
+
+pub(super) struct ReclaimedWatermarkPreflightState<'a> {
+    pub(super) reclaimed_watermarks: &'a BTreeMap<(TenantId, String), u64>,
+    pub(super) reclaimed_tenant_counts: &'a BTreeMap<TenantId, usize>,
+    pub(super) durable_floor_anchor: Option<&'a Arc<dyn DurableRetiredFloorAnchor>>,
+    pub(super) durable_floor_anchor_checkpoints:
+        &'a BTreeMap<TenantId, DurableFloorAnchorCheckpoint>,
+    pub(super) max_reclaimed_watermarks_global: usize,
+    pub(super) max_reclaimed_watermarks_per_tenant: usize,
+}
+
+impl EndpointExecutionLedger {
+    /// Attach or replace the durable [`RetiredCampaignArchive`] consulted fail-closed alongside
+    /// in-memory retired high-water marks so markers reclaimed from RAM retain full replay
+    /// protection.
+    ///
+    /// If any markers have already been reclaimed, replacement succeeds **only** after verifying
+    /// that `archive` reports a durable high-water mark `>= floor` for every previously reclaimed
+    /// `(tenant_id, campaign_id)` key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError::RetiredCampaignArchiveFailed`] if `archive` errors or lacks
+    /// continuity for any previously reclaimed watermark.
+    pub fn with_retired_campaign_archive(
+        mut self,
+        archive: Arc<dyn RetiredCampaignArchive>,
+    ) -> Result<Self, PatchError> {
+        self.set_retired_campaign_archive(archive)?;
+        Ok(self)
+    }
+
+    /// Attach or replace the durable [`RetiredCampaignArchive`] in place, verifying continuity
+    /// across every previously reclaimed watermark before mutating the configured archive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError::RetiredCampaignArchiveFailed`] without modifying the currently
+    /// configured archive if `archive` errors or lacks a high-water mark `>= floor` for any
+    /// previously reclaimed key.
+    pub fn set_retired_campaign_archive(
+        &mut self,
+        archive: Arc<dyn RetiredCampaignArchive>,
+    ) -> Result<(), PatchError> {
+        for (tenant_id, expected_cp) in &self.durable_floor_anchor_checkpoints {
+            self.check_durable_floor_anchor_checkpoint(tenant_id)?;
+            if let Some(anchor) = self.durable_floor_anchor.as_ref() {
+                let (_, anchored_floors) =
+                    verify_exported_tenant_floors(anchor.as_ref(), tenant_id, expected_cp)?;
+                for (campaign_id, floor) in &anchored_floors {
+                    let archived_hwm = archive
+                        .archived_high_water_mark(tenant_id, campaign_id)
+                        .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                            reason: "replacement retired campaign archive verification failed",
+                        })?;
+                    if !archived_hwm.is_some_and(|v| v >= *floor) {
+                        return Err(PatchError::RetiredCampaignArchiveFailed {
+                            reason: "replacement retired campaign archive lacks continuity for durably anchored high-water marks",
+                        });
+                    }
+                }
+            }
+        }
+        let mut confirmed_floors = Vec::with_capacity(self.reclaimed_watermarks.len());
+        for ((tenant_id, campaign_id), &floor) in &self.reclaimed_watermarks {
+            let archived_hwm = archive
+                .archived_high_water_mark(tenant_id, campaign_id)
+                .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                    reason: "replacement retired campaign archive verification failed",
+                })?;
+            let Some(hwm) = archived_hwm.filter(|&v| v >= floor) else {
+                return Err(PatchError::RetiredCampaignArchiveFailed {
+                    reason: "replacement retired campaign archive lacks continuity for reclaimed high-water marks",
+                });
+            };
+            confirmed_floors.push(((tenant_id.clone(), campaign_id.clone()), hwm));
+        }
+        for (key, hwm) in confirmed_floors {
+            self.reclaimed_watermarks.insert(key, hwm);
+        }
+        self.retired_archive = Some(archive);
+        Ok(())
+    }
+
+    /// Attach a durable [`DurableRetiredFloorAnchor`] to offload reclaimed-watermark continuity
+    /// floors out of bounded in-memory capacity while preserving cryptographic checkpoint
+    /// continuity and archive regression detection across unbounded distinct campaign lifecycles.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError::InvalidField`] if `anchor.anchor_id()` is invalid, or
+    /// [`PatchError::RetiredCampaignArchiveFailed`] if `anchor` errors, has a mismatched identity
+    /// for already-sealed tenants, regresses below any recorded checkpoint, fails continuity
+    /// proof, or drops/regresses any floor relative to the currently attached anchor.
+    pub fn with_durable_floor_anchor(
+        mut self,
+        anchor: Arc<dyn DurableRetiredFloorAnchor>,
+    ) -> Result<Self, PatchError> {
+        self.set_durable_floor_anchor(anchor)?;
+        Ok(self)
+    }
+
+    /// Attach or replace the durable [`DurableRetiredFloorAnchor`] in place for the same anchor
+    /// identity, verifying cryptographic checkpoint continuity, exported floor-state digests, and
+    /// monotonic per-key floor coverage before mutating the configured anchor.
+    ///
+    /// To transition sealed tenants to a new anchor with a distinct `anchor_id`, use
+    /// [`Self::migrate_durable_floor_anchor`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError::InvalidField`] if `anchor.anchor_id()` is invalid, or
+    /// [`PatchError::RetiredCampaignArchiveFailed`] without modifying the currently configured
+    /// anchor if identity, checkpoint continuity, exported state digest, or per-key floor
+    /// monotonicity verification fails.
+    pub fn set_durable_floor_anchor(
+        &mut self,
+        anchor: Arc<dyn DurableRetiredFloorAnchor>,
+    ) -> Result<(), PatchError> {
+        validate_floor_anchor_id(anchor.anchor_id())?;
+        let mut confirmed_checkpoints =
+            Vec::with_capacity(self.durable_floor_anchor_checkpoints.len());
+        for (tenant_id, expected_cp) in &self.durable_floor_anchor_checkpoints {
+            let verified_cp =
+                verify_anchor_against_expected_checkpoint(anchor.as_ref(), tenant_id, expected_cp)?;
+            let (exported_cp, new_floors) =
+                verify_exported_tenant_floors(anchor.as_ref(), tenant_id, &verified_cp)?;
+            if let Some(current_anchor) = self.durable_floor_anchor.as_ref() {
+                let (_, cur_floors) =
+                    verify_exported_tenant_floors(current_anchor.as_ref(), tenant_id, expected_cp)?;
+                for (campaign_id, &cur_floor) in &cur_floors {
+                    if !new_floors
+                        .get(campaign_id)
+                        .is_some_and(|&new_floor| new_floor >= cur_floor)
+                    {
+                        return Err(PatchError::RetiredCampaignArchiveFailed {
+                            reason: "replacement durable retired floor anchor dropped or regressed a sealed floor",
+                        });
+                    }
+                }
+            }
+            confirmed_checkpoints.push((tenant_id.clone(), exported_cp));
+        }
+        for (tenant_id, exported_cp) in confirmed_checkpoints {
+            self.durable_floor_anchor_checkpoints
+                .insert(tenant_id, exported_cp);
+        }
+        self.durable_floor_anchor = Some(anchor);
+        Ok(())
+    }
+
+    /// Explicitly migrate all sealed tenant continuity floors from the currently attached
+    /// [`DurableRetiredFloorAnchor`] to `new_anchor` (which must carry a distinct `anchor_id`),
+    /// exporting and verifying source floor state digests, sealing them in bounded batches into
+    /// `new_anchor`, verifying destination state digests and per-key floor coverage, and only then
+    /// switching the ledger atomically to `new_anchor`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError::InvalidField`] if `new_anchor.anchor_id()` is invalid or matches an
+    /// already-recorded checkpoint's `anchor_id`, or
+    /// [`PatchError::RetiredCampaignArchiveFailed`] without modifying this ledger if no source
+    /// anchor is attached for sealed tenants, source export/continuity verification fails, sealing
+    /// into `new_anchor` fails, or post-migration destination verification fails.
+    pub fn migrate_durable_floor_anchor(
+        &mut self,
+        new_anchor: Arc<dyn DurableRetiredFloorAnchor>,
+    ) -> Result<(), PatchError> {
+        validate_floor_anchor_id(new_anchor.anchor_id())?;
+        if self.durable_floor_anchor_checkpoints.is_empty() {
+            self.durable_floor_anchor = Some(new_anchor);
+            return Ok(());
+        }
+        let Some(current_anchor) = self.durable_floor_anchor.as_ref().map(Arc::clone) else {
+            return Err(PatchError::RetiredCampaignArchiveFailed {
+                reason: "current durable retired floor anchor required before migration",
+            });
+        };
+        if new_anchor.anchor_id() == current_anchor.anchor_id() {
+            return Err(PatchError::InvalidField { field: "anchor_id" });
+        }
+
+        // Export and verify every sealed tenant from the source anchor without mutating.
+        let mut source_plan: Vec<(
+            TenantId,
+            BTreeMap<String, u64>,
+            Option<DurableFloorAnchorCheckpoint>,
+        )> = Vec::with_capacity(self.durable_floor_anchor_checkpoints.len());
+        for (tenant_id, expected_cp) in &self.durable_floor_anchor_checkpoints {
+            if new_anchor.anchor_id() == expected_cp.anchor_id {
+                return Err(PatchError::InvalidField { field: "anchor_id" });
+            }
+            let verified_src_cp = verify_anchor_against_expected_checkpoint(
+                current_anchor.as_ref(),
+                tenant_id,
+                expected_cp,
+            )?;
+            let (_, src_floors) = verify_exported_tenant_floors(
+                current_anchor.as_ref(),
+                tenant_id,
+                &verified_src_cp,
+            )?;
+            if src_floors.is_empty() {
+                return Err(PatchError::RetiredCampaignArchiveFailed {
+                    reason: "source durable retired floor anchor exported empty floor map for sealed tenant",
+                });
+            }
+            let existing_dst_cp = new_anchor.anchor_checkpoint(tenant_id).map_err(|_| {
+                PatchError::RetiredCampaignArchiveFailed {
+                    reason: "destination durable retired floor anchor checkpoint lookup failed",
+                }
+            })?;
+            if let Some(ref dst_cp) = existing_dst_cp
+                && (dst_cp.validate().is_err() || dst_cp.anchor_id != new_anchor.anchor_id())
+            {
+                return Err(PatchError::RetiredCampaignArchiveFailed {
+                    reason: "destination durable retired floor anchor reported invalid checkpoint",
+                });
+            }
+            source_plan.push((tenant_id.clone(), src_floors, existing_dst_cp));
+        }
+
+        // Seal into destination in bounded chunks and verify complete post-seal state.
+        let mut migrated_checkpoints: Vec<(TenantId, DurableFloorAnchorCheckpoint)> =
+            Vec::with_capacity(source_plan.len());
+        for (tenant_id, src_floors, mut running_cp) in source_plan {
+            let entries: Vec<(String, u64)> = src_floors
+                .iter()
+                .map(|(cid, &floor)| (cid.clone(), floor))
+                .collect();
+            for chunk in entries.chunks(MAX_FLOOR_ANCHOR_MIGRATION_BATCH) {
+                let prev_gen = running_cp.as_ref().map_or(0, |cp| cp.generation);
+                let sealed_cp = new_anchor
+                    .seal_reclaimed_floors(&tenant_id, chunk)
+                    .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                        reason: "destination durable retired floor anchor seal failed during migration",
+                    })?;
+                if sealed_cp.validate().is_err()
+                    || sealed_cp.anchor_id != new_anchor.anchor_id()
+                    || sealed_cp.generation <= prev_gen
+                {
+                    return Err(PatchError::RetiredCampaignArchiveFailed {
+                        reason: "destination durable retired floor anchor failed to advance checkpoint monotonically",
+                    });
+                }
+                if let Some(ref prev) = running_cp {
+                    let continuous = new_anchor
+                        .verify_checkpoint_continuity(&tenant_id, prev)
+                        .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                            reason: "destination durable retired floor anchor continuity check failed during migration",
+                        })?;
+                    if !continuous {
+                        return Err(PatchError::RetiredCampaignArchiveFailed {
+                            reason: "destination durable retired floor anchor broke checkpoint continuity during migration",
+                        });
+                    }
+                }
+                running_cp = Some(sealed_cp);
+            }
+            let Some(last_cp) = running_cp else {
+                return Err(PatchError::RetiredCampaignArchiveFailed {
+                    reason: "destination durable retired floor anchor produced no checkpoint during migration",
+                });
+            };
+            let confirmed_cp = verify_anchor_against_expected_checkpoint(
+                new_anchor.as_ref(),
+                &tenant_id,
+                &last_cp,
+            )?;
+            let (exported_cp, dst_floors) =
+                verify_exported_tenant_floors(new_anchor.as_ref(), &tenant_id, &confirmed_cp)?;
+            for (campaign_id, &src_floor) in &src_floors {
+                if !dst_floors
+                    .get(campaign_id)
+                    .is_some_and(|&dst_floor| dst_floor >= src_floor)
+                {
+                    return Err(PatchError::RetiredCampaignArchiveFailed {
+                        reason: "destination durable retired floor anchor missing migrated continuity floor",
+                    });
+                }
+            }
+            migrated_checkpoints.push((tenant_id, exported_cp));
+        }
+
+        // Cut over ledger state atomically.
+        for (tenant_id, migrated_cp) in migrated_checkpoints {
+            self.durable_floor_anchor_checkpoints
+                .insert(tenant_id, migrated_cp);
+        }
+        self.durable_floor_anchor = Some(new_anchor);
+        Ok(())
+    }
+
+    /// Return the sealed cryptographic [`DurableFloorAnchorCheckpoint`] recorded for `tenant_id`,
+    /// if any floors have been offloaded for `tenant_id`.
+    #[must_use]
+    pub fn durable_floor_anchor_checkpoint(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Option<&DurableFloorAnchorCheckpoint> {
+        self.durable_floor_anchor_checkpoints.get(tenant_id)
+    }
+
+    /// Return the sealed monotonic [`DurableRetiredFloorAnchor`] generation recorded for
+    /// `tenant_id` (`0` if no floors have been offloaded for `tenant_id`).
+    #[must_use]
+    pub fn durable_floor_anchor_generation(&self, tenant_id: &TenantId) -> u64 {
+        self.durable_floor_anchor_checkpoints
+            .get(tenant_id)
+            .map_or(0, |cp| cp.generation)
+    }
+
+    /// Offload in-memory reclaimed-watermark continuity floors for `keys` into the configured
+    /// [`DurableRetiredFloorAnchor`], freeing in-memory `reclaimed_watermarks` quota only after
+    /// the anchor confirms strict monotonic checkpoint advancement, cryptographic continuity, and
+    /// readable floors `>= floor` for every sealed key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError::RetiredCampaignArchiveFailed`] if no durable floor anchor is
+    /// configured, if anchor checkpoint verification fails, if sealing fails or does not strictly
+    /// advance checkpoint generation, or if post-seal verification fails.
+    pub fn offload_reclaimed_watermarks_to_durable_anchor(
+        &mut self,
+        keys: &[(TenantId, String)],
+    ) -> Result<usize, PatchError> {
+        let Some(anchor) = self.durable_floor_anchor.as_ref().map(Arc::clone) else {
+            return Err(PatchError::RetiredCampaignArchiveFailed {
+                reason: "no durable retired floor anchor configured",
+            });
+        };
+        if validate_floor_anchor_id(anchor.anchor_id()).is_err() {
+            return Err(PatchError::RetiredCampaignArchiveFailed {
+                reason: "durable retired floor anchor reported invalid anchor identity",
+            });
+        }
+
+        let mut by_tenant: BTreeMap<TenantId, BTreeMap<String, u64>> = BTreeMap::new();
+        for (tenant_id, campaign_id) in keys {
+            let key = (tenant_id.clone(), campaign_id.clone());
+            let Some(&floor) = self.reclaimed_watermarks.get(&key) else {
+                continue;
+            };
+            by_tenant
+                .entry(tenant_id.clone())
+                .or_default()
+                .insert(campaign_id.clone(), floor);
+        }
+        if by_tenant.is_empty() {
+            return Ok(0);
+        }
+
+        // Pre-verify anchor checkpoint continuity for every involved tenant before mutating.
+        let mut expected_cps: BTreeMap<TenantId, Option<DurableFloorAnchorCheckpoint>> =
+            BTreeMap::new();
+        for tenant_id in by_tenant.keys() {
+            let current_cp = if let Some(expected_cp) =
+                self.durable_floor_anchor_checkpoints.get(tenant_id)
+            {
+                Some(verify_anchor_against_expected_checkpoint(
+                    anchor.as_ref(),
+                    tenant_id,
+                    expected_cp,
+                )?)
+            } else {
+                let existing_opt = anchor.anchor_checkpoint(tenant_id).map_err(|_| {
+                    PatchError::RetiredCampaignArchiveFailed {
+                        reason: "durable retired floor anchor checkpoint lookup failed",
+                    }
+                })?;
+                if let Some(ref cp) = existing_opt
+                    && (cp.validate().is_err() || cp.anchor_id != anchor.anchor_id())
+                {
+                    return Err(PatchError::RetiredCampaignArchiveFailed {
+                        reason: "durable retired floor anchor reported invalid or mismatched checkpoint",
+                    });
+                }
+                existing_opt
+            };
+            expected_cps.insert(tenant_id.clone(), current_cp);
+        }
+
+        let mut offloaded = 0usize;
+        for (tenant_id, entries_map) in by_tenant {
+            let mut running_cp = expected_cps.remove(&tenant_id).flatten();
+            let entries: Vec<(String, u64)> = entries_map
+                .iter()
+                .map(|(campaign_id, &floor)| (campaign_id.clone(), floor))
+                .collect();
+            for chunk in entries.chunks(MAX_FLOOR_ANCHOR_MIGRATION_BATCH) {
+                let prev_gen = running_cp.as_ref().map_or(0, |cp| cp.generation);
+                let new_cp = anchor
+                    .seal_reclaimed_floors(&tenant_id, chunk)
+                    .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                        reason: "durable retired floor anchor seal failed",
+                    })?;
+                if new_cp.validate().is_err()
+                    || new_cp.anchor_id != anchor.anchor_id()
+                    || new_cp.generation <= prev_gen
+                {
+                    return Err(PatchError::RetiredCampaignArchiveFailed {
+                        reason: "durable retired floor anchor failed to advance tenant checkpoint monotonically",
+                    });
+                }
+                if let Some(ref prev) = running_cp {
+                    let continuous = anchor
+                        .verify_checkpoint_continuity(&tenant_id, prev)
+                        .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                            reason: "durable retired floor anchor post-seal continuity check failed",
+                        })?;
+                    if !continuous {
+                        return Err(PatchError::RetiredCampaignArchiveFailed {
+                            reason: "durable retired floor anchor broke checkpoint continuity after seal",
+                        });
+                    }
+                }
+                running_cp = Some(new_cp);
+            }
+            let Some(last_cp) = running_cp else {
+                return Err(PatchError::RetiredCampaignArchiveFailed {
+                    reason: "durable retired floor anchor produced no checkpoint",
+                });
+            };
+            let confirmed_cp =
+                verify_anchor_against_expected_checkpoint(anchor.as_ref(), &tenant_id, &last_cp)?;
+            for (campaign_id, floor) in &entries {
+                let anchored = anchor
+                    .anchored_floor(&tenant_id, campaign_id)
+                    .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                        reason: "durable retired floor anchor post-seal floor check failed",
+                    })?;
+                if !anchored.is_some_and(|v| v >= *floor) {
+                    return Err(PatchError::RetiredCampaignArchiveFailed {
+                        reason: "durable retired floor anchor lacks sealed continuity floor after seal",
+                    });
+                }
+            }
+            self.durable_floor_anchor_checkpoints
+                .insert(tenant_id.clone(), confirmed_cp);
+            for (campaign_id, _) in entries {
+                let key = (tenant_id.clone(), campaign_id);
+                if self.reclaimed_watermarks.remove(&key).is_some() {
+                    offloaded = offloaded.saturating_add(1);
+                    if let Some(count) = self.reclaimed_tenant_counts.get_mut(&tenant_id) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            self.reclaimed_tenant_counts.remove(&tenant_id);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(offloaded)
+    }
+
+    pub(super) fn check_durable_floor_anchor_checkpoint_in(
+        durable_floor_anchor: Option<&Arc<dyn DurableRetiredFloorAnchor>>,
+        durable_floor_anchor_checkpoints: &BTreeMap<TenantId, DurableFloorAnchorCheckpoint>,
+        tenant_id: &TenantId,
+    ) -> Result<(), PatchError> {
+        let Some(expected_cp) = durable_floor_anchor_checkpoints.get(tenant_id) else {
+            return Ok(());
+        };
+        let Some(anchor) = durable_floor_anchor else {
+            return Err(PatchError::RetiredCampaignArchiveFailed {
+                reason: "durable retired floor anchor required for previously offloaded tenant continuity floors",
+            });
+        };
+        let _ = verify_anchor_against_expected_checkpoint(anchor.as_ref(), tenant_id, expected_cp)?;
+        Ok(())
+    }
+
+    pub(super) fn check_durable_floor_anchor_checkpoint(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<(), PatchError> {
+        Self::check_durable_floor_anchor_checkpoint_in(
+            self.durable_floor_anchor.as_ref(),
+            &self.durable_floor_anchor_checkpoints,
+            tenant_id,
+        )
+    }
+
+    pub(super) fn read_durable_anchored_floor_in(
+        durable_floor_anchor: Option<&Arc<dyn DurableRetiredFloorAnchor>>,
+        durable_floor_anchor_checkpoints: &BTreeMap<TenantId, DurableFloorAnchorCheckpoint>,
+        tenant_id: &TenantId,
+        campaign_id: &str,
+    ) -> Result<Option<u64>, PatchError> {
+        Self::check_durable_floor_anchor_checkpoint_in(
+            durable_floor_anchor,
+            durable_floor_anchor_checkpoints,
+            tenant_id,
+        )?;
+        let Some(anchor) = durable_floor_anchor else {
+            return Ok(None);
+        };
+        let anchored = anchor.anchored_floor(tenant_id, campaign_id).map_err(|_| {
+            PatchError::RetiredCampaignArchiveFailed {
+                reason: "durable retired floor anchor lookup failed",
+            }
+        })?;
+        if anchored == Some(0) {
+            return Err(PatchError::RetiredCampaignArchiveFailed {
+                reason: "durable retired floor anchor reported invalid zero floor",
+            });
+        }
+        Ok(anchored)
+    }
+
+    pub(super) fn read_durable_anchored_floor(
+        &self,
+        tenant_id: &TenantId,
+        campaign_id: &str,
+    ) -> Result<Option<u64>, PatchError> {
+        Self::read_durable_anchored_floor_in(
+            self.durable_floor_anchor.as_ref(),
+            &self.durable_floor_anchor_checkpoints,
+            tenant_id,
+            campaign_id,
+        )
+    }
+
+    pub(super) fn preflight_reclaimed_watermark_capacity_in(
+        state: &ReclaimedWatermarkPreflightState<'_>,
+        tenant_id: &TenantId,
+        campaign_id: &str,
+        observed_hwm: Option<u64>,
+    ) -> Result<(), PatchError> {
+        let Some(hwm) = observed_hwm else {
+            return Ok(());
+        };
+        let key = (tenant_id.clone(), campaign_id.to_owned());
+        if state.reclaimed_watermarks.contains_key(&key) {
+            return Ok(());
+        }
+        if let Some(anchored) = Self::read_durable_anchored_floor_in(
+            state.durable_floor_anchor,
+            state.durable_floor_anchor_checkpoints,
+            tenant_id,
+            campaign_id,
+        )? && anchored >= hwm
+        {
+            return Ok(());
+        }
+        let tenant_count = state
+            .reclaimed_tenant_counts
+            .get(tenant_id)
+            .copied()
+            .unwrap_or(0);
+        if tenant_count >= state.max_reclaimed_watermarks_per_tenant {
+            return Err(PatchError::TenantExecutionLedgerQuotaExceeded {
+                max_entries_per_tenant: state.max_reclaimed_watermarks_per_tenant,
+            });
+        }
+        if state.reclaimed_watermarks.len() >= state.max_reclaimed_watermarks_global {
+            return Err(PatchError::ExecutionLedgerCapacityExceeded {
+                max_entries: state.max_reclaimed_watermarks_global,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn preflight_reclaimed_watermark_capacity(
+        &self,
+        tenant_id: &TenantId,
+        campaign_id: &str,
+        observed_hwm: Option<u64>,
+    ) -> Result<(), PatchError> {
+        let state = ReclaimedWatermarkPreflightState {
+            reclaimed_watermarks: &self.reclaimed_watermarks,
+            reclaimed_tenant_counts: &self.reclaimed_tenant_counts,
+            durable_floor_anchor: self.durable_floor_anchor.as_ref(),
+            durable_floor_anchor_checkpoints: &self.durable_floor_anchor_checkpoints,
+            max_reclaimed_watermarks_global: self.max_reclaimed_watermarks_global,
+            max_reclaimed_watermarks_per_tenant: self.max_reclaimed_watermarks_per_tenant,
+        };
+        Self::preflight_reclaimed_watermark_capacity_in(
+            &state,
+            tenant_id,
+            campaign_id,
+            observed_hwm,
+        )
+    }
+
+    /// Configured global maximum number of active campaign authority entries retained in memory.
+    #[must_use]
+    pub const fn campaign_authority_limit(&self) -> usize {
+        self.max_campaign_authorities_global
+    }
+
+    /// Configured per-tenant maximum number of active campaign authority entries retained in
+    /// memory.
+    #[must_use]
+    pub const fn per_tenant_campaign_authority_limit(&self) -> usize {
+        self.max_campaign_authorities_per_tenant
+    }
+
+    /// Current total number of active campaign authority entries retained in memory across all
+    /// tenants.
+    #[must_use]
+    pub fn campaign_authority_count(&self) -> usize {
+        self.campaign_authority.len()
+    }
+
+    /// Current number of active campaign authority entries retained in memory for `tenant_id`.
+    #[must_use]
+    pub fn tenant_campaign_authority_count(&self, tenant_id: &TenantId) -> usize {
+        self.authority_tenant_counts
+            .get(tenant_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Configured global maximum number of distinct retired campaign high-water-mark entries.
+    #[must_use]
+    pub const fn retired_campaign_limit(&self) -> usize {
+        self.max_retired_campaigns_global
+    }
+
+    /// Configured per-tenant maximum number of distinct retired campaign high-water-mark entries.
+    #[must_use]
+    pub const fn per_tenant_retired_campaign_limit(&self) -> usize {
+        self.max_retired_campaigns_per_tenant
+    }
+
+    /// Current total number of distinct retired campaign high-water-mark entries retained in
+    /// memory across all tenants.
+    #[must_use]
+    pub fn retired_campaign_count(&self) -> usize {
+        self.retired_high_water_marks.len()
+    }
+
+    /// Configured global maximum number of reclaimed-watermark continuity floor entries.
+    #[must_use]
+    pub const fn reclaimed_watermark_limit(&self) -> usize {
+        self.max_reclaimed_watermarks_global
+    }
+
+    /// Configured per-tenant maximum number of reclaimed-watermark continuity floor entries.
+    #[must_use]
+    pub const fn per_tenant_reclaimed_watermark_limit(&self) -> usize {
+        self.max_reclaimed_watermarks_per_tenant
+    }
+
+    /// Current number of reclaimed-watermark continuity floor entries tracked by this ledger.
+    #[must_use]
+    pub fn reclaimed_watermark_count(&self) -> usize {
+        self.reclaimed_watermarks.len()
+    }
+
+    /// Current number of reclaimed-watermark continuity floor entries tracked for `tenant_id`.
+    #[must_use]
+    pub fn tenant_reclaimed_watermark_count(&self, tenant_id: &TenantId) -> usize {
+        self.reclaimed_tenant_counts
+            .get(tenant_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Return the highest retired revision high-water mark currently retained in memory for
+    /// `(tenant_id, campaign_id)`, if any.
+    #[must_use]
+    pub fn retired_revision_high_water_mark(
+        &self,
+        tenant_id: &TenantId,
+        campaign_id: &str,
+    ) -> Option<u64> {
+        self.retired_high_water_marks
+            .get(&(tenant_id.clone(), campaign_id.to_owned()))
+            .copied()
+    }
+
+    pub(super) fn read_effective_retired_high_water_mark(
+        &self,
+        tenant_id: &TenantId,
+        campaign_id: &str,
+    ) -> Result<(Option<u64>, Option<u64>), PatchError> {
+        let key = (tenant_id.clone(), campaign_id.to_owned());
+        let in_memory = self.retired_high_water_marks.get(&key).copied();
+        let reclaimed_floor = self.reclaimed_watermarks.get(&key).copied();
+        let anchored_floor = self.read_durable_anchored_floor(tenant_id, campaign_id)?;
+        let required_floor = match (reclaimed_floor, anchored_floor) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let archived = if let Some(archive) = &self.retired_archive {
+            archive
+                .archived_high_water_mark(tenant_id, campaign_id)
+                .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                    reason: "durable retired campaign archive lookup failed",
+                })?
+        } else {
+            None
+        };
+        if archived == Some(0) {
+            return Err(PatchError::RetiredCampaignArchiveFailed {
+                reason: "durable retired campaign archive reported invalid zero high-water mark",
+            });
+        }
+        if let Some(floor) = required_floor
+            && !archived.is_some_and(|hwm| hwm >= floor)
+        {
+            return Err(PatchError::RetiredCampaignArchiveFailed {
+                reason: "durable retired campaign archive regressed below confirmed reclaimed high-water mark",
+            });
+        }
+        let effective = match (in_memory, archived) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        Ok((effective, archived))
+    }
+
+    pub(super) fn persist_reclaimed_watermark_if_room(
+        &mut self,
+        tenant_id: &TenantId,
+        campaign_id: &str,
+        observed_hwm: Option<u64>,
+    ) {
+        let Some(hwm) = observed_hwm else {
+            return;
+        };
+        let key = (tenant_id.clone(), campaign_id.to_owned());
+        if let Some(floor) = self.reclaimed_watermarks.get_mut(&key) {
+            *floor = (*floor).max(hwm);
+            return;
+        }
+        if self
+            .read_durable_anchored_floor(tenant_id, campaign_id)
+            .ok()
+            .flatten()
+            .is_some_and(|anchored| anchored >= hwm)
+        {
+            return;
+        }
+        let tenant_count = self
+            .reclaimed_tenant_counts
+            .get(tenant_id)
+            .copied()
+            .unwrap_or(0);
+        if tenant_count < self.max_reclaimed_watermarks_per_tenant
+            && self.reclaimed_watermarks.len() < self.max_reclaimed_watermarks_global
+        {
+            self.reclaimed_watermarks.insert(key, hwm);
+            *self
+                .reclaimed_tenant_counts
+                .entry(tenant_id.clone())
+                .or_insert(0) += 1;
+        }
+    }
+
+    /// Return the effective retired revision high-water mark for `(tenant_id, campaign_id)`
+    /// across both in-memory markers and the configured [`RetiredCampaignArchive`], retaining
+    /// every successful archive observation as a monotonic continuity floor
+    /// (`max(previous_floor, observed_hwm)`) before returning and failing closed if the archive
+    /// lookup fails, reports zero, regresses below a previously observed floor, or would exceed
+    /// per-tenant or global floor quotas for a newly tracked key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError::RetiredCampaignArchiveFailed`] if the configured durable archive
+    /// returns an error, reports a zero watermark, or reports a watermark missing or lower than a
+    /// previously confirmed continuity floor, [`PatchError::InvalidField`] if an archived key
+    /// carries an invalid `campaign_id`, [`PatchError::TenantExecutionLedgerQuotaExceeded`] if
+    /// tracking a newly observed floor would exceed the per-tenant reclaimed-watermark bound, or
+    /// [`PatchError::ExecutionLedgerCapacityExceeded`] if tracking a newly observed floor would
+    /// exceed the global reclaimed-watermark bound.
+    pub fn effective_retired_revision_high_water_mark(
+        &mut self,
+        tenant_id: &TenantId,
+        campaign_id: &str,
+    ) -> Result<Option<u64>, PatchError> {
+        let (effective, archived) =
+            self.read_effective_retired_high_water_mark(tenant_id, campaign_id)?;
+        if let Some(observed_hwm) = archived {
+            let key = (tenant_id.clone(), campaign_id.to_owned());
+            if let Some(floor) = self.reclaimed_watermarks.get_mut(&key) {
+                *floor = (*floor).max(observed_hwm);
+            } else {
+                let anchored_covers = self
+                    .read_durable_anchored_floor(tenant_id, campaign_id)?
+                    .is_some_and(|anchored| anchored >= observed_hwm);
+                if !anchored_covers {
+                    validate_campaign_id(campaign_id)?;
+                    let tenant_count = self
+                        .reclaimed_tenant_counts
+                        .get(tenant_id)
+                        .copied()
+                        .unwrap_or(0);
+                    if tenant_count >= self.max_reclaimed_watermarks_per_tenant {
+                        return Err(PatchError::TenantExecutionLedgerQuotaExceeded {
+                            max_entries_per_tenant: self.max_reclaimed_watermarks_per_tenant,
+                        });
+                    }
+                    if self.reclaimed_watermarks.len() >= self.max_reclaimed_watermarks_global {
+                        return Err(PatchError::ExecutionLedgerCapacityExceeded {
+                            max_entries: self.max_reclaimed_watermarks_global,
+                        });
+                    }
+                    self.reclaimed_watermarks.insert(key, observed_hwm);
+                    *self
+                        .reclaimed_tenant_counts
+                        .entry(tenant_id.clone())
+                        .or_insert(0) += 1;
+                }
+            }
+        }
+        Ok(effective)
+    }
+
+    /// Export a deterministic snapshot of all in-memory retired campaign high-water marks and
+    /// confirmed reclaimed-watermark continuity floors so operators can persist both across
+    /// process restarts without losing archive regression detection.
+    #[must_use]
+    pub fn export_retired_markers(&self) -> RetiredMarkersSnapshot {
+        let retired_markers = self
+            .retired_high_water_marks
+            .iter()
+            .map(
+                |((tenant_id, campaign_id), &retired_high_water_mark)| RetiredCampaignMarker {
+                    tenant_id: tenant_id.clone(),
+                    campaign_id: campaign_id.clone(),
+                    retired_high_water_mark,
+                },
+            )
+            .collect();
+        let reclaimed_watermarks = self
+            .reclaimed_watermarks
+            .iter()
+            .map(
+                |((tenant_id, campaign_id), &retired_high_water_mark)| RetiredCampaignMarker {
+                    tenant_id: tenant_id.clone(),
+                    campaign_id: campaign_id.clone(),
+                    retired_high_water_mark,
+                },
+            )
+            .collect();
+        RetiredMarkersSnapshot {
+            retired_markers,
+            reclaimed_watermarks,
+            durable_floor_anchor_checkpoints: self.durable_floor_anchor_checkpoints.clone(),
+        }
+    }
+
+    /// Reclaim in-memory retired campaign markers for `keys` **only after** verifying against
+    /// this ledger's configured [`RetiredCampaignArchive`] that every requested present marker is
+    /// durably persisted at an equal or higher high-water mark.
+    ///
+    /// The configured archive is the sole authority for both reclamation and subsequent lookup;
+    /// reclamation fails closed if no archive is configured. Every confirmed reclaimed watermark
+    /// is recorded as a monotonic continuity floor bounded both per-tenant and globally, and
+    /// enforced on subsequent lookups and archive replacements. Validation runs in full before
+    /// any in-memory marker is removed so partial failures leave all replay-protection markers
+    /// intact.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError::RetiredCampaignArchiveFailed`] if no archive is configured, if the
+    /// configured archive returns an error, or if it lacks a durable high-water mark
+    /// `>= max(in_memory_hwm, prior_reclaimed_floor)` for any present key in `keys`,
+    /// [`PatchError::TenantExecutionLedgerQuotaExceeded`] if tracking new reclaimed watermark
+    /// floors would exceed the per-tenant reclaimed-watermark bound, or
+    /// [`PatchError::ExecutionLedgerCapacityExceeded`] if tracking new reclaimed watermark floors
+    /// would exceed the configured global reclaimed-watermark bound.
+    pub fn reclaim_archived_retired_markers(
+        &mut self,
+        keys: &[(TenantId, String)],
+    ) -> Result<usize, PatchError> {
+        let Some(archive) = self.retired_archive.as_ref() else {
+            return Err(PatchError::RetiredCampaignArchiveFailed {
+                reason: "no durable retired campaign archive configured",
+            });
+        };
+
+        let mut to_reclaim: BTreeMap<(TenantId, String), Option<u64>> = BTreeMap::new();
+        let mut new_reclaimed_by_tenant: BTreeMap<TenantId, usize> = BTreeMap::new();
+        let mut new_reclaimed_keys = 0usize;
+        for (tenant_id, campaign_id) in keys {
+            let key = (tenant_id.clone(), campaign_id.clone());
+            let Some(&in_mem_hwm) = self.retired_high_water_marks.get(&key) else {
+                continue;
+            };
+            if to_reclaim.contains_key(&key) {
+                continue;
+            }
+            let existing_floor = self.reclaimed_watermarks.get(&key).copied().unwrap_or(0);
+            let anchored_floor = self
+                .read_durable_anchored_floor(tenant_id, campaign_id)?
+                .unwrap_or(0);
+            let required_hwm = in_mem_hwm.max(existing_floor).max(anchored_floor);
+            let archived_hwm = archive
+                .archived_high_water_mark(tenant_id, campaign_id)
+                .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                    reason: "durable retired campaign archive verification failed before reclaim",
+                })?;
+            let Some(archived) = archived_hwm.filter(|&v| v >= required_hwm) else {
+                return Err(PatchError::RetiredCampaignArchiveFailed {
+                    reason: "archived retired campaign high-water mark is missing or behind in-memory marker",
+                });
+            };
+            let covered_by_anchor = existing_floor == 0 && anchored_floor >= archived;
+            if existing_floor == 0 && !covered_by_anchor {
+                let base_tenant = self
+                    .reclaimed_tenant_counts
+                    .get(tenant_id)
+                    .copied()
+                    .unwrap_or(0);
+                let tenant_total = new_reclaimed_by_tenant
+                    .entry(tenant_id.clone())
+                    .or_insert(base_tenant);
+                *tenant_total = tenant_total.saturating_add(1);
+                if *tenant_total > self.max_reclaimed_watermarks_per_tenant {
+                    return Err(PatchError::TenantExecutionLedgerQuotaExceeded {
+                        max_entries_per_tenant: self.max_reclaimed_watermarks_per_tenant,
+                    });
+                }
+                new_reclaimed_keys = new_reclaimed_keys.saturating_add(1);
+            }
+            to_reclaim.insert(key, (!covered_by_anchor).then_some(archived));
+        }
+
+        if self
+            .reclaimed_watermarks
+            .len()
+            .saturating_add(new_reclaimed_keys)
+            > self.max_reclaimed_watermarks_global
+        {
+            return Err(PatchError::ExecutionLedgerCapacityExceeded {
+                max_entries: self.max_reclaimed_watermarks_global,
+            });
+        }
+
+        let reclaimed = to_reclaim.len();
+        for (key, maybe_confirmed_floor) in to_reclaim {
+            let tenant_id = key.0.clone();
+            self.retired_high_water_marks.remove(&key);
+            if let Some(count) = self.retired_tenant_counts.get_mut(&tenant_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.retired_tenant_counts.remove(&tenant_id);
+                }
+            }
+            if let Some(confirmed_floor) = maybe_confirmed_floor {
+                if let Some(floor) = self.reclaimed_watermarks.get_mut(&key) {
+                    *floor = (*floor).max(confirmed_floor);
+                } else {
+                    self.reclaimed_watermarks.insert(key, confirmed_floor);
+                    *self.reclaimed_tenant_counts.entry(tenant_id).or_insert(0) += 1;
+                }
+            }
+        }
+        Ok(reclaimed)
+    }
+
+    /// Atomically restore a [`RetiredMarkersSnapshot`] (both in-memory retired high-water marks
+    /// and confirmed reclaimed-watermark continuity floors, for example on process restart),
+    /// failing closed without partial mutation if any entry is invalid, conflicts with an active
+    /// execution, violates continuity with a configured archive, or would exceed per-tenant or
+    /// global capacity limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError::InvalidField`], [`PatchError::InvalidCampaignState`],
+    /// [`PatchError::RetiredCampaignArchiveFailed`],
+    /// [`PatchError::TenantExecutionLedgerQuotaExceeded`], or
+    /// [`PatchError::ExecutionLedgerCapacityExceeded`].
+    pub fn restore_retired_markers(
+        &mut self,
+        snapshot: &RetiredMarkersSnapshot,
+    ) -> Result<usize, PatchError> {
+        let mut coalesced_retired: BTreeMap<(TenantId, String), u64> = BTreeMap::new();
+        for marker in &snapshot.retired_markers {
+            validate_campaign_id(&marker.campaign_id)?;
+            if marker.retired_high_water_mark == 0 {
+                return Err(PatchError::InvalidField { field: "revision" });
+            }
+            let key = (marker.tenant_id.clone(), marker.campaign_id.clone());
+            coalesced_retired
+                .entry(key)
+                .and_modify(|hwm| *hwm = (*hwm).max(marker.retired_high_water_mark))
+                .or_insert(marker.retired_high_water_mark);
+        }
+
+        let mut coalesced_reclaimed: BTreeMap<(TenantId, String), u64> = BTreeMap::new();
+        for marker in &snapshot.reclaimed_watermarks {
+            validate_campaign_id(&marker.campaign_id)?;
+            if marker.retired_high_water_mark == 0 {
+                return Err(PatchError::InvalidField { field: "revision" });
+            }
+            let key = (marker.tenant_id.clone(), marker.campaign_id.clone());
+            coalesced_reclaimed
+                .entry(key)
+                .and_modify(|hwm| *hwm = (*hwm).max(marker.retired_high_water_mark))
+                .or_insert(marker.retired_high_water_mark);
+        }
+
+        let mut new_retired_global = self.retired_high_water_marks.len();
+        let mut new_retired_per_tenant: BTreeMap<TenantId, usize> = BTreeMap::new();
+        for ((tenant_id, campaign_id), &revision) in &coalesced_retired {
+            if self.has_active_executions_at_or_below(tenant_id, campaign_id, revision) {
+                return Err(PatchError::InvalidCampaignState {
+                    reason: "cannot restore retired campaign high-water mark while non-terminal endpoint executions remain active at or below the retired revision",
+                });
+            }
+            if !self
+                .retired_high_water_marks
+                .contains_key(&(tenant_id.clone(), campaign_id.clone()))
+            {
+                let base_tenant = self
+                    .retired_tenant_counts
+                    .get(tenant_id)
+                    .copied()
+                    .unwrap_or(0);
+                let tenant_total = new_retired_per_tenant
+                    .entry(tenant_id.clone())
+                    .or_insert(base_tenant);
+                *tenant_total = tenant_total.saturating_add(1);
+                if *tenant_total > self.max_retired_campaigns_per_tenant {
+                    return Err(PatchError::TenantExecutionLedgerQuotaExceeded {
+                        max_entries_per_tenant: self.max_retired_campaigns_per_tenant,
+                    });
+                }
+                new_retired_global = new_retired_global.saturating_add(1);
+                if new_retired_global > self.max_retired_campaigns_global {
+                    return Err(PatchError::ExecutionLedgerCapacityExceeded {
+                        max_entries: self.max_retired_campaigns_global,
+                    });
+                }
+            }
+        }
+
+        let mut new_reclaimed_global = self.reclaimed_watermarks.len();
+        let mut new_reclaimed_per_tenant: BTreeMap<TenantId, usize> = BTreeMap::new();
+        let mut confirmed_reclaimed: Vec<((TenantId, String), u64)> =
+            Vec::with_capacity(coalesced_reclaimed.len());
+        for ((tenant_id, campaign_id), &floor) in &coalesced_reclaimed {
+            let key = (tenant_id.clone(), campaign_id.clone());
+            let existing_floor = self.reclaimed_watermarks.get(&key).copied().unwrap_or(0);
+            let required_floor = floor.max(existing_floor);
+            if self.has_active_executions_at_or_below(tenant_id, campaign_id, required_floor) {
+                return Err(PatchError::InvalidCampaignState {
+                    reason: "cannot restore reclaimed watermark floor while non-terminal endpoint executions remain active at or below the retired revision",
+                });
+            }
+            let effective_floor = if let Some(archive) = &self.retired_archive {
+                let archived_hwm = archive
+                    .archived_high_water_mark(tenant_id, campaign_id)
+                    .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                        reason: "durable retired campaign archive verification failed during restore",
+                    })?;
+                let Some(hwm) = archived_hwm.filter(|&v| v >= required_floor) else {
+                    return Err(PatchError::RetiredCampaignArchiveFailed {
+                        reason: "configured retired campaign archive lacks continuity for restored reclaimed high-water marks",
+                    });
+                };
+                if self.has_active_executions_at_or_below(tenant_id, campaign_id, hwm) {
+                    return Err(PatchError::InvalidCampaignState {
+                        reason: "cannot restore reclaimed watermark floor while non-terminal endpoint executions remain active at or below the retired revision",
+                    });
+                }
+                hwm
+            } else {
+                required_floor
+            };
+            if !self.reclaimed_watermarks.contains_key(&key) {
+                let base_tenant = self
+                    .reclaimed_tenant_counts
+                    .get(tenant_id)
+                    .copied()
+                    .unwrap_or(0);
+                let tenant_total = new_reclaimed_per_tenant
+                    .entry(tenant_id.clone())
+                    .or_insert(base_tenant);
+                *tenant_total = tenant_total.saturating_add(1);
+                if *tenant_total > self.max_reclaimed_watermarks_per_tenant {
+                    return Err(PatchError::TenantExecutionLedgerQuotaExceeded {
+                        max_entries_per_tenant: self.max_reclaimed_watermarks_per_tenant,
+                    });
+                }
+                new_reclaimed_global = new_reclaimed_global.saturating_add(1);
+                if new_reclaimed_global > self.max_reclaimed_watermarks_global {
+                    return Err(PatchError::ExecutionLedgerCapacityExceeded {
+                        max_entries: self.max_reclaimed_watermarks_global,
+                    });
+                }
+            }
+            confirmed_reclaimed.push(((tenant_id.clone(), campaign_id.clone()), effective_floor));
+        }
+
+        let mut confirmed_anchor_cps: Vec<(TenantId, DurableFloorAnchorCheckpoint)> =
+            Vec::with_capacity(snapshot.durable_floor_anchor_checkpoints.len());
+        for (tenant_id, snap_cp) in &snapshot.durable_floor_anchor_checkpoints {
+            if snap_cp.validate().is_err() {
+                return Err(PatchError::InvalidField {
+                    field: "durable_floor_anchor_checkpoints",
+                });
+            }
+            let existing_cp = self.durable_floor_anchor_checkpoints.get(tenant_id);
+            if let Some(existing) = existing_cp {
+                if existing.anchor_id != snap_cp.anchor_id {
+                    return Err(PatchError::RetiredCampaignArchiveFailed {
+                        reason: "restored durable retired floor anchor identity conflicts with existing ledger checkpoint",
+                    });
+                }
+                if existing.generation == snap_cp.generation && existing != snap_cp {
+                    return Err(PatchError::RetiredCampaignArchiveFailed {
+                        reason: "restored durable retired floor anchor checkpoint diverges at equal generation",
+                    });
+                }
+            }
+            let effective_cp = if let Some(anchor) = &self.durable_floor_anchor {
+                let actual_from_snap =
+                    verify_anchor_against_expected_checkpoint(anchor.as_ref(), tenant_id, snap_cp)?;
+                if let Some(existing) = existing_cp {
+                    let _ = verify_anchor_against_expected_checkpoint(
+                        anchor.as_ref(),
+                        tenant_id,
+                        existing,
+                    )?;
+                }
+                actual_from_snap
+            } else if let Some(existing) = existing_cp {
+                if existing != snap_cp {
+                    return Err(PatchError::RetiredCampaignArchiveFailed {
+                        reason: "cannot reconcile distinct durable retired floor anchor checkpoints without an attached anchor",
+                    });
+                }
+                existing.clone()
+            } else {
+                snap_cp.clone()
+            };
+            confirmed_anchor_cps.push((tenant_id.clone(), effective_cp));
+        }
+
+        let restored = coalesced_retired
+            .len()
+            .saturating_add(confirmed_reclaimed.len());
+        for (key, revision) in coalesced_retired {
+            let tenant_id = key.0.clone();
+            if let Some(existing) = self.retired_high_water_marks.get_mut(&key) {
+                *existing = (*existing).max(revision);
+            } else {
+                self.retired_high_water_marks.insert(key, revision);
+                *self.retired_tenant_counts.entry(tenant_id).or_insert(0) += 1;
+            }
+        }
+        for (key, floor) in confirmed_reclaimed {
+            let tenant_id = key.0.clone();
+            if let Some(existing) = self.reclaimed_watermarks.get_mut(&key) {
+                *existing = (*existing).max(floor);
+            } else {
+                self.reclaimed_watermarks.insert(key, floor);
+                *self.reclaimed_tenant_counts.entry(tenant_id).or_insert(0) += 1;
+            }
+        }
+        for (tenant_id, effective_cp) in confirmed_anchor_cps {
+            self.durable_floor_anchor_checkpoints
+                .insert(tenant_id, effective_cp);
+        }
+        Ok(restored)
+    }
+
+    /// Seed or restore a durable retired-campaign high-water mark across process restarts so
+    /// previously pruned campaign revisions remain blocked from re-entering execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError::InvalidField`] if `campaign_id` fails [`validate_campaign_id`] or
+    /// `retired_revision == 0`, [`PatchError::InvalidCampaignState`] if any non-terminal endpoint
+    /// execution for `(tenant_id, campaign_id)` at revision `<= retired_revision` is still active
+    /// across any content digest, [`PatchError::TenantExecutionLedgerQuotaExceeded`] if the
+    /// per-tenant retired registry capacity bound would be exceeded for a new
+    /// `(tenant_id, campaign_id)` key, or [`PatchError::ExecutionLedgerCapacityExceeded`] if the
+    /// global retired registry capacity bound would be exceeded for a new key.
+    pub fn record_retired_revision_high_water_mark(
+        &mut self,
+        tenant_id: TenantId,
+        campaign_id: impl Into<String>,
+        retired_revision: u64,
+    ) -> Result<(), PatchError> {
+        let campaign_id = campaign_id.into();
+        validate_campaign_id(&campaign_id)?;
+        if retired_revision == 0 {
+            return Err(PatchError::InvalidField { field: "revision" });
+        }
+        self.upsert_retired_high_water_mark(&tenant_id, &campaign_id, retired_revision)
+    }
+
+    pub(super) fn has_active_executions_at_or_below(
+        &self,
+        tenant_id: &TenantId,
+        campaign_id: &str,
+        revision: u64,
+    ) -> bool {
+        let start = (tenant_id.clone(), campaign_id.to_owned(), String::new());
+        self.active_by_campaign_endpoint
+            .range(start..)
+            .take_while(|((t, c, _), _)| t == tenant_id && c == campaign_id)
+            .any(|(_, (active_rev, _, _))| *active_rev <= revision)
+    }
+
+    pub(super) fn upsert_retired_high_water_mark(
+        &mut self,
+        tenant_id: &TenantId,
+        campaign_id: &str,
+        revision: u64,
+    ) -> Result<(), PatchError> {
+        if self.has_active_executions_at_or_below(tenant_id, campaign_id, revision) {
+            return Err(PatchError::InvalidCampaignState {
+                reason: "cannot advance retired campaign high-water mark while non-terminal endpoint executions remain active at or below the retired revision",
+            });
+        }
+        let hwm_key = (tenant_id.clone(), campaign_id.to_owned());
+        if let Some(existing) = self.retired_high_water_marks.get_mut(&hwm_key) {
+            *existing = (*existing).max(revision);
+            return Ok(());
+        }
+        let retired_count = self
+            .retired_tenant_counts
+            .get(tenant_id)
+            .copied()
+            .unwrap_or(0);
+        if retired_count >= self.max_retired_campaigns_per_tenant {
+            return Err(PatchError::TenantExecutionLedgerQuotaExceeded {
+                max_entries_per_tenant: self.max_retired_campaigns_per_tenant,
+            });
+        }
+        if self.retired_high_water_marks.len() >= self.max_retired_campaigns_global {
+            return Err(PatchError::ExecutionLedgerCapacityExceeded {
+                max_entries: self.max_retired_campaigns_global,
+            });
+        }
+        self.retired_high_water_marks.insert(hwm_key, revision);
+        *self
+            .retired_tenant_counts
+            .entry(tenant_id.clone())
+            .or_insert(0) += 1;
+        Ok(())
+    }
+}

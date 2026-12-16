@@ -1,0 +1,23 @@
+[package]
+name = "munio-patch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Patch catalog snapshots, release-age gates, recovery taxonomy, ring campaigns, and endpoint execution evidence for Munio"
+
+[lints]
+workspace = true
+
+[features]
+# Exposes non-durable in-memory test-support helpers such as `InMemoryDurableRetiredFloorAnchor`
+# for downstream integration tests. Never enable this feature in production builds.
+test-support = []
+
+[dependencies]
+munio-contracts = { version = "0.1.0", path = "../munio-contracts" }
+munio-crypto = { version = "0.1.0", path = "../munio-crypto" }
+munio-evidence = { version = "0.1.0", path = "../munio-evidence" }
+munio-kernel = { version = "0.1.0", path = "../munio-kernel" }
