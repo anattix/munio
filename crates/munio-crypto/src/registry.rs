@@ -544,7 +544,7 @@ impl fmt::Display for SignatureSuite {
     }
 }
 
-/// Closed set of eleven cryptographic signature domains.
+/// Closed set of eighteen cryptographic signature domains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SignatureDomain {
     /// Control-plane delivery signature (`delivery`).
@@ -571,11 +571,26 @@ pub enum SignatureDomain {
     /// Out-of-band independent verifier authorization for high-impact agentless steps
     /// (`independent-verifier-authorization`).
     IndependentVerifierAuthorization,
+    /// Policy `AutoCorrect` lifecycle authorization (`policy-autocorrect-authorization`).
+    PolicyAutoCorrectAuthorization,
+    /// Authenticated policy ownership ledger snapshot (`policy-ownership-ledger`).
+    PolicyOwnershipLedger,
+    /// Authenticated policy complete desired-scope declaration (`policy-desired-scope`).
+    PolicyDesiredScope,
+    /// Authenticated policy three-way prune deletion confirmation (`policy-deletion-confirmation`).
+    PolicyDeletionConfirmation,
+    /// Governance-approved compliance pack distribution rights (`policy-distribution-rights`).
+    PolicyDistributionRights,
+    /// Governance-attested complete legal-hold snapshot (`policy-legal-hold-snapshot`).
+    PolicyLegalHoldSnapshot,
+    /// Governance-attested retention provenance and obligations snapshot
+    /// (`policy-retention-provenance`).
+    PolicyRetentionProvenance,
 }
 
 impl SignatureDomain {
-    /// All eleven registered signature domains in canonical order.
-    pub const ALL: [Self; 11] = [
+    /// All eighteen registered signature domains in canonical order.
+    pub const ALL: [Self; 18] = [
         Self::Delivery,
         Self::TenantAuthorization,
         Self::Evidence,
@@ -587,6 +602,13 @@ impl SignatureDomain {
         Self::CustodyAttestation,
         Self::CustodyAuthorityRegistration,
         Self::IndependentVerifierAuthorization,
+        Self::PolicyAutoCorrectAuthorization,
+        Self::PolicyOwnershipLedger,
+        Self::PolicyDesiredScope,
+        Self::PolicyDeletionConfirmation,
+        Self::PolicyDistributionRights,
+        Self::PolicyLegalHoldSnapshot,
+        Self::PolicyRetentionProvenance,
     ];
 
     /// Canonical wire string for this domain.
@@ -604,6 +626,13 @@ impl SignatureDomain {
             Self::CustodyAttestation => "custody-attestation",
             Self::CustodyAuthorityRegistration => "custody-authority-registration",
             Self::IndependentVerifierAuthorization => "independent-verifier-authorization",
+            Self::PolicyAutoCorrectAuthorization => "policy-autocorrect-authorization",
+            Self::PolicyOwnershipLedger => "policy-ownership-ledger",
+            Self::PolicyDesiredScope => "policy-desired-scope",
+            Self::PolicyDeletionConfirmation => "policy-deletion-confirmation",
+            Self::PolicyDistributionRights => "policy-distribution-rights",
+            Self::PolicyLegalHoldSnapshot => "policy-legal-hold-snapshot",
+            Self::PolicyRetentionProvenance => "policy-retention-provenance",
         }
     }
 
@@ -622,6 +651,13 @@ impl SignatureDomain {
             "custody-attestation" => Some(Self::CustodyAttestation),
             "custody-authority-registration" => Some(Self::CustodyAuthorityRegistration),
             "independent-verifier-authorization" => Some(Self::IndependentVerifierAuthorization),
+            "policy-autocorrect-authorization" => Some(Self::PolicyAutoCorrectAuthorization),
+            "policy-ownership-ledger" => Some(Self::PolicyOwnershipLedger),
+            "policy-desired-scope" => Some(Self::PolicyDesiredScope),
+            "policy-deletion-confirmation" => Some(Self::PolicyDeletionConfirmation),
+            "policy-distribution-rights" => Some(Self::PolicyDistributionRights),
+            "policy-legal-hold-snapshot" => Some(Self::PolicyLegalHoldSnapshot),
+            "policy-retention-provenance" => Some(Self::PolicyRetentionProvenance),
             _ => None,
         }
     }
@@ -641,14 +677,23 @@ impl SignatureDomain {
             Self::CustodyAttestation => "munio/01/custody-attestation",
             Self::CustodyAuthorityRegistration => "munio/01/custody-authority-registration",
             Self::IndependentVerifierAuthorization => "munio/01/independent-verifier-authorization",
+            Self::PolicyAutoCorrectAuthorization => "munio/01/policy-autocorrect-authorization",
+            Self::PolicyOwnershipLedger => "munio/01/policy-ownership-ledger",
+            Self::PolicyDesiredScope => "munio/01/policy-desired-scope",
+            Self::PolicyDeletionConfirmation => "munio/01/policy-deletion-confirmation",
+            Self::PolicyDistributionRights => "munio/01/policy-distribution-rights",
+            Self::PolicyLegalHoldSnapshot => "munio/01/policy-legal-hold-snapshot",
+            Self::PolicyRetentionProvenance => "munio/01/policy-retention-provenance",
         }
     }
 
     /// Returns `true` iff this domain admits `cnsa2-mldsa87-slh256s-01`.
     ///
-    /// Includes [`Self::ExecutionException`] and [`Self::CustodyAuthorityRegistration`] because
-    /// transport/legacy-mechanism exceptions and custody-authority governance registrations must
-    /// remain verifiable with hash-hedged signatures in long-horizon audit trails under `cnsa-2.0`.
+    /// Includes [`Self::ExecutionException`], [`Self::CustodyAuthorityRegistration`], and the seven
+    /// dedicated policy governance/audit domains because transport/legacy-mechanism exceptions,
+    /// custody-authority registrations, and policy authorization/ledger/scope/deletion/rights/hold/
+    /// retention-provenance records must remain verifiable with hash-hedged signatures in
+    /// long-horizon audit trails under `cnsa-2.0`.
     #[must_use]
     pub const fn admits_cnsa_hash_hedged(self) -> bool {
         matches!(
@@ -657,17 +702,26 @@ impl SignatureDomain {
                 | Self::Evidence
                 | Self::ExecutionException
                 | Self::CustodyAuthorityRegistration
+                | Self::PolicyAutoCorrectAuthorization
+                | Self::PolicyOwnershipLedger
+                | Self::PolicyDesiredScope
+                | Self::PolicyDeletionConfirmation
+                | Self::PolicyDistributionRights
+                | Self::PolicyLegalHoldSnapshot
+                | Self::PolicyRetentionProvenance
         )
     }
 
     /// Returns `true` for governance/evidence domains that emit the `reduced-family-diversity`
     /// warning under `cnsa-2.0`.
     ///
-    /// [`Self::ExecutionException`], [`Self::CustodyAuthorityRegistration`], and
-    /// [`Self::IndependentVerifierAuthorization`] are intentionally classified here because
-    /// waiving a default transport/mechanism floor, registering custody authorities, or issuing
-    /// out-of-band independent verifier authorizations is a governance/authorization decision
-    /// whose audit record must surface reduced family diversity under `cnsa-2.0`.
+    /// [`Self::ExecutionException`], [`Self::CustodyAuthorityRegistration`],
+    /// [`Self::IndependentVerifierAuthorization`], and the seven dedicated policy domains are
+    /// intentionally classified here because waiving a default transport/mechanism floor,
+    /// registering custody authorities, issuing out-of-band independent verifier authorizations,
+    /// or signing policy authorization/ledger/scope/deletion/rights/legal-hold/retention-provenance
+    /// records is a governance/audit decision whose record must surface reduced family diversity
+    /// under `cnsa-2.0`.
     #[must_use]
     pub const fn is_long_lived_governance_domain(self) -> bool {
         matches!(
@@ -678,6 +732,13 @@ impl SignatureDomain {
                 | Self::ExecutionException
                 | Self::CustodyAuthorityRegistration
                 | Self::IndependentVerifierAuthorization
+                | Self::PolicyAutoCorrectAuthorization
+                | Self::PolicyOwnershipLedger
+                | Self::PolicyDesiredScope
+                | Self::PolicyDeletionConfirmation
+                | Self::PolicyDistributionRights
+                | Self::PolicyLegalHoldSnapshot
+                | Self::PolicyRetentionProvenance
         )
     }
 }
@@ -689,7 +750,7 @@ impl fmt::Display for SignatureDomain {
 }
 
 const _: () = {
-    assert!(SignatureDomain::ALL.len() == 11);
+    assert!(SignatureDomain::ALL.len() == 18);
     assert!(SignatureDomain::Delivery.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES);
     assert!(
         SignatureDomain::TenantAuthorization.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES
@@ -720,6 +781,45 @@ const _: () = {
     );
     assert!(
         SignatureDomain::IndependentVerifierAuthorization
+            .context_string()
+            .len()
+            <= MAX_SIGNATURE_CONTEXT_BYTES
+    );
+    assert!(
+        SignatureDomain::PolicyAutoCorrectAuthorization
+            .context_string()
+            .len()
+            <= MAX_SIGNATURE_CONTEXT_BYTES
+    );
+    assert!(
+        SignatureDomain::PolicyOwnershipLedger
+            .context_string()
+            .len()
+            <= MAX_SIGNATURE_CONTEXT_BYTES
+    );
+    assert!(
+        SignatureDomain::PolicyDesiredScope.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES
+    );
+    assert!(
+        SignatureDomain::PolicyDeletionConfirmation
+            .context_string()
+            .len()
+            <= MAX_SIGNATURE_CONTEXT_BYTES
+    );
+    assert!(
+        SignatureDomain::PolicyDistributionRights
+            .context_string()
+            .len()
+            <= MAX_SIGNATURE_CONTEXT_BYTES
+    );
+    assert!(
+        SignatureDomain::PolicyLegalHoldSnapshot
+            .context_string()
+            .len()
+            <= MAX_SIGNATURE_CONTEXT_BYTES
+    );
+    assert!(
+        SignatureDomain::PolicyRetentionProvenance
             .context_string()
             .len()
             <= MAX_SIGNATURE_CONTEXT_BYTES
@@ -2737,6 +2837,13 @@ mod tests {
             SignatureDomain::ExecutionException,
             SignatureDomain::CustodyAuthorityRegistration,
             SignatureDomain::IndependentVerifierAuthorization,
+            SignatureDomain::PolicyAutoCorrectAuthorization,
+            SignatureDomain::PolicyOwnershipLedger,
+            SignatureDomain::PolicyDesiredScope,
+            SignatureDomain::PolicyDeletionConfirmation,
+            SignatureDomain::PolicyDistributionRights,
+            SignatureDomain::PolicyLegalHoldSnapshot,
+            SignatureDomain::PolicyRetentionProvenance,
         ] {
             let dec = validate_signature_policy(
                 CryptoProfile::Cnsa2_0,
@@ -2778,12 +2885,19 @@ mod tests {
         );
 
         // CNSA hash-hedged admitted ONLY in TrustRootUpdate, Evidence, ExecutionException,
-        // and CustodyAuthorityRegistration.
+        // CustodyAuthorityRegistration, and the seven dedicated policy domains.
         for domain in [
             SignatureDomain::TrustRootUpdate,
             SignatureDomain::Evidence,
             SignatureDomain::ExecutionException,
             SignatureDomain::CustodyAuthorityRegistration,
+            SignatureDomain::PolicyAutoCorrectAuthorization,
+            SignatureDomain::PolicyOwnershipLedger,
+            SignatureDomain::PolicyDesiredScope,
+            SignatureDomain::PolicyDeletionConfirmation,
+            SignatureDomain::PolicyDistributionRights,
+            SignatureDomain::PolicyLegalHoldSnapshot,
+            SignatureDomain::PolicyRetentionProvenance,
         ] {
             assert_eq!(
                 validate_signature_policy(

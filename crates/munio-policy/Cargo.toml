@@ -1,0 +1,18 @@
+[package]
+name = "munio-policy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Cross-OS GPO-class policy document compiler, scope inheritance, three-way prune, and compliance pack catalog for Munio"
+
+[lints]
+workspace = true
+
+[dependencies]
+munio-contracts = { version = "0.1.0", path = "../munio-contracts" }
+munio-crypto = { version = "0.1.0", path = "../munio-crypto" }
+munio-evidence = { version = "0.1.0", path = "../munio-evidence" }
+munio-kernel = { version = "0.1.0", path = "../munio-kernel" }
