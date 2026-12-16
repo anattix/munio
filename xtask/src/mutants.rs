@@ -1018,8 +1018,14 @@ members = [
         assert!(max.is_ok());
         if let Ok(list) = max {
             assert_eq!(list.len(), MAX_MUTANT_SHARDS as usize);
-            assert_eq!(list.first().map(String::as_str), Some("0/64"));
-            assert_eq!(list.last().map(String::as_str), Some("63/64"));
+            assert_eq!(
+                list.first().map(String::as_str),
+                Some(format!("0/{MAX_MUTANT_SHARDS}").as_str())
+            );
+            assert_eq!(
+                list.last().map(String::as_str),
+                Some(format!("{}/{MAX_MUTANT_SHARDS}", MAX_MUTANT_SHARDS - 1).as_str())
+            );
         }
         assert_eq!(
             build_shard_specs(MAX_MUTANT_SHARDS + 1),
