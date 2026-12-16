@@ -827,7 +827,7 @@ impl CampaignRevision {
         paused_at_secs: i64,
         pause_challenge_nonce: String,
     ) -> Result<u64, PatchError> {
-        let observed_hwm = ledger.check_not_retired(self)?;
+        let retirement_check = ledger.check_not_retired_for_safety_stop(self)?;
         ledger.check_revision_digest(self)?;
         ledger.check_campaign_authority_active(self)?;
         ledger.check_campaign_authority_capacity(self)?;
@@ -838,7 +838,11 @@ impl CampaignRevision {
             let next_authority =
                 ledger.prepare_campaign_authority(&candidate, AuthorityTransition::Pause)?;
             *self = candidate;
-            ledger.commit_campaign_authority(self, next_authority, observed_hwm);
+            ledger.commit_campaign_authority_with_retirement_check(
+                self,
+                next_authority,
+                retirement_check,
+            );
         }
         result
     }
@@ -872,7 +876,7 @@ impl CampaignRevision {
         halted_at_secs: i64,
         halt_challenge_nonce: String,
     ) -> Result<u64, PatchError> {
-        let observed_hwm = ledger.check_not_retired(self)?;
+        let retirement_check = ledger.check_not_retired_for_safety_stop(self)?;
         ledger.check_revision_digest(self)?;
         ledger.check_campaign_authority_capacity(self)?;
         validate_challenge_nonce(&halt_challenge_nonce)?;
@@ -904,7 +908,11 @@ impl CampaignRevision {
             let next_authority =
                 ledger.prepare_campaign_authority(&candidate, AuthorityTransition::Halt)?;
             *self = candidate;
-            ledger.commit_campaign_authority(self, next_authority, observed_hwm);
+            ledger.commit_campaign_authority_with_retirement_check(
+                self,
+                next_authority,
+                retirement_check,
+            );
         }
         result
     }
@@ -1180,7 +1188,17 @@ impl CampaignRevision {
                 reason: "campaign must be Active to evaluate ring promotion gates",
             });
         }
-        let observed_hwm = ledger.check_not_retired(self)?;
+        let (retirement_check, deferred_strict_err) = match ledger.check_not_retired(self) {
+            Ok(observed_hwm) => (
+                super::archive::SafetyStopRetirementCheck::Verified { observed_hwm },
+                None,
+            ),
+            Err(err @ PatchError::CampaignRevisionRetired { .. }) => return Err(err),
+            Err(strict_err) => (
+                ledger.check_not_retired_for_safety_stop(self)?,
+                Some(strict_err),
+            ),
+        };
         ledger.check_revision_digest(self)?;
         ledger.check_campaign_authority_active(self)?;
         ledger.check_campaign_authority_capacity(self)?;
@@ -1271,7 +1289,11 @@ impl CampaignRevision {
                 let next_authority = ledger
                     .prepare_campaign_authority(&candidate, AuthorityTransition::GateEvaluation)?;
                 *self = candidate;
-                ledger.commit_campaign_authority(self, next_authority, observed_hwm);
+                ledger.commit_campaign_authority_with_retirement_check(
+                    self,
+                    next_authority,
+                    retirement_check,
+                );
                 return Err(PatchError::EpochExhausted);
             };
             candidate.epoch = next_epoch;
@@ -1279,7 +1301,11 @@ impl CampaignRevision {
             let next_authority = ledger
                 .prepare_campaign_authority(&candidate, AuthorityTransition::GateEvaluation)?;
             *self = candidate;
-            ledger.commit_campaign_authority(self, next_authority, observed_hwm);
+            ledger.commit_campaign_authority_with_retirement_check(
+                self,
+                next_authority,
+                retirement_check,
+            );
             return Ok(GateEvaluation {
                 decision: GateDecision::Halted {
                     reason: GateHaltReason::FailureThresholdExceeded,
@@ -1304,24 +1330,40 @@ impl CampaignRevision {
         }
         let result = candidate.evaluate_active_ring_gate(&observation, halt_challenge_nonce);
         if matches!(result, Ok(_) | Err(PatchError::EpochExhausted)) {
-            if matches!(
+            let is_halt = matches!(
                 result,
                 Ok(GateEvaluation {
-                    decision: GateDecision::Promote { .. },
+                    decision: GateDecision::Halted { .. },
                     ..
-                })
-            ) {
-                ledger.preflight_reclaimed_watermark_capacity(
-                    self.tenant_id(),
-                    self.campaign_id(),
-                    observed_hwm,
-                )?;
+                }) | Err(PatchError::EpochExhausted)
+            );
+            if !is_halt {
+                if let Some(strict_err) = deferred_strict_err {
+                    return Err(strict_err);
+                }
+                if matches!(
+                    result,
+                    Ok(GateEvaluation {
+                        decision: GateDecision::Promote { .. },
+                        ..
+                    })
+                ) {
+                    ledger.preflight_reclaimed_watermark_capacity(
+                        self.tenant_id(),
+                        self.campaign_id(),
+                        retirement_check.observed_hwm(),
+                    )?;
+                }
             }
             candidate.evaluation_version = next_evaluation_version;
             let next_authority = ledger
                 .prepare_campaign_authority(&candidate, AuthorityTransition::GateEvaluation)?;
             *self = candidate;
-            ledger.commit_campaign_authority(self, next_authority, observed_hwm);
+            ledger.commit_campaign_authority_with_retirement_check(
+                self,
+                next_authority,
+                retirement_check,
+            );
         }
         result
     }

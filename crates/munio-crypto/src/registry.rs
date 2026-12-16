@@ -544,7 +544,7 @@ impl fmt::Display for SignatureSuite {
     }
 }
 
-/// Closed set of eighteen cryptographic signature domains.
+/// Closed set of twenty-two cryptographic signature domains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SignatureDomain {
     /// Control-plane delivery signature (`delivery`).
@@ -586,11 +586,19 @@ pub enum SignatureDomain {
     /// Governance-attested retention provenance and obligations snapshot
     /// (`policy-retention-provenance`).
     PolicyRetentionProvenance,
+    /// Signed patch catalog snapshot (`patch-catalog-snapshot`).
+    PatchCatalogSnapshot,
+    /// Signed air-gapped offline patch catalog bundle (`patch-offline-bundle`).
+    PatchOfflineBundle,
+    /// Governance-signed time-bounded decision not to patch (`patch-decision-not-to-patch`).
+    PatchDecisionNotToPatch,
+    /// Dual-approver emergency release-age waiver (`patch-emergency-age-waiver`).
+    PatchEmergencyAgeWaiver,
 }
 
 impl SignatureDomain {
-    /// All eighteen registered signature domains in canonical order.
-    pub const ALL: [Self; 18] = [
+    /// All twenty-two registered signature domains in canonical order.
+    pub const ALL: [Self; 22] = [
         Self::Delivery,
         Self::TenantAuthorization,
         Self::Evidence,
@@ -609,6 +617,10 @@ impl SignatureDomain {
         Self::PolicyDistributionRights,
         Self::PolicyLegalHoldSnapshot,
         Self::PolicyRetentionProvenance,
+        Self::PatchCatalogSnapshot,
+        Self::PatchOfflineBundle,
+        Self::PatchDecisionNotToPatch,
+        Self::PatchEmergencyAgeWaiver,
     ];
 
     /// Canonical wire string for this domain.
@@ -633,6 +645,10 @@ impl SignatureDomain {
             Self::PolicyDistributionRights => "policy-distribution-rights",
             Self::PolicyLegalHoldSnapshot => "policy-legal-hold-snapshot",
             Self::PolicyRetentionProvenance => "policy-retention-provenance",
+            Self::PatchCatalogSnapshot => "patch-catalog-snapshot",
+            Self::PatchOfflineBundle => "patch-offline-bundle",
+            Self::PatchDecisionNotToPatch => "patch-decision-not-to-patch",
+            Self::PatchEmergencyAgeWaiver => "patch-emergency-age-waiver",
         }
     }
 
@@ -658,6 +674,10 @@ impl SignatureDomain {
             "policy-distribution-rights" => Some(Self::PolicyDistributionRights),
             "policy-legal-hold-snapshot" => Some(Self::PolicyLegalHoldSnapshot),
             "policy-retention-provenance" => Some(Self::PolicyRetentionProvenance),
+            "patch-catalog-snapshot" => Some(Self::PatchCatalogSnapshot),
+            "patch-offline-bundle" => Some(Self::PatchOfflineBundle),
+            "patch-decision-not-to-patch" => Some(Self::PatchDecisionNotToPatch),
+            "patch-emergency-age-waiver" => Some(Self::PatchEmergencyAgeWaiver),
             _ => None,
         }
     }
@@ -684,16 +704,20 @@ impl SignatureDomain {
             Self::PolicyDistributionRights => "munio/01/policy-distribution-rights",
             Self::PolicyLegalHoldSnapshot => "munio/01/policy-legal-hold-snapshot",
             Self::PolicyRetentionProvenance => "munio/01/policy-retention-provenance",
+            Self::PatchCatalogSnapshot => "munio/01/patch-catalog-snapshot",
+            Self::PatchOfflineBundle => "munio/01/patch-offline-bundle",
+            Self::PatchDecisionNotToPatch => "munio/01/patch-decision-not-to-patch",
+            Self::PatchEmergencyAgeWaiver => "munio/01/patch-emergency-age-waiver",
         }
     }
 
     /// Returns `true` iff this domain admits `cnsa2-mldsa87-slh256s-01`.
     ///
-    /// Includes [`Self::ExecutionException`], [`Self::CustodyAuthorityRegistration`], and the seven
-    /// dedicated policy governance/audit domains because transport/legacy-mechanism exceptions,
-    /// custody-authority registrations, and policy authorization/ledger/scope/deletion/rights/hold/
-    /// retention-provenance records must remain verifiable with hash-hedged signatures in
-    /// long-horizon audit trails under `cnsa-2.0`.
+    /// Includes [`Self::ExecutionException`], [`Self::CustodyAuthorityRegistration`], the seven
+    /// dedicated policy governance/audit domains, and the four dedicated patch governance/catalog
+    /// domains because transport/legacy-mechanism exceptions, custody-authority registrations,
+    /// policy records, and signed patch catalogs/bundles/decisions/waivers must remain verifiable
+    /// with hash-hedged signatures in long-horizon audit trails under `cnsa-2.0`.
     #[must_use]
     pub const fn admits_cnsa_hash_hedged(self) -> bool {
         matches!(
@@ -709,6 +733,10 @@ impl SignatureDomain {
                 | Self::PolicyDistributionRights
                 | Self::PolicyLegalHoldSnapshot
                 | Self::PolicyRetentionProvenance
+                | Self::PatchCatalogSnapshot
+                | Self::PatchOfflineBundle
+                | Self::PatchDecisionNotToPatch
+                | Self::PatchEmergencyAgeWaiver
         )
     }
 
@@ -716,12 +744,12 @@ impl SignatureDomain {
     /// warning under `cnsa-2.0`.
     ///
     /// [`Self::ExecutionException`], [`Self::CustodyAuthorityRegistration`],
-    /// [`Self::IndependentVerifierAuthorization`], and the seven dedicated policy domains are
-    /// intentionally classified here because waiving a default transport/mechanism floor,
-    /// registering custody authorities, issuing out-of-band independent verifier authorizations,
-    /// or signing policy authorization/ledger/scope/deletion/rights/legal-hold/retention-provenance
-    /// records is a governance/audit decision whose record must surface reduced family diversity
-    /// under `cnsa-2.0`.
+    /// [`Self::IndependentVerifierAuthorization`], the seven dedicated policy domains, and the
+    /// four dedicated patch domains are intentionally classified here because waiving a default
+    /// transport/mechanism floor, registering custody authorities, issuing out-of-band independent
+    /// verifier authorizations, signing policy governance records, or signing patch catalogs,
+    /// air-gapped bundles, risk decisions, and release-age waivers is a governance/audit decision
+    /// whose record must surface reduced family diversity under `cnsa-2.0`.
     #[must_use]
     pub const fn is_long_lived_governance_domain(self) -> bool {
         matches!(
@@ -739,6 +767,10 @@ impl SignatureDomain {
                 | Self::PolicyDistributionRights
                 | Self::PolicyLegalHoldSnapshot
                 | Self::PolicyRetentionProvenance
+                | Self::PatchCatalogSnapshot
+                | Self::PatchOfflineBundle
+                | Self::PatchDecisionNotToPatch
+                | Self::PatchEmergencyAgeWaiver
         )
     }
 }
@@ -750,7 +782,7 @@ impl fmt::Display for SignatureDomain {
 }
 
 const _: () = {
-    assert!(SignatureDomain::ALL.len() == 18);
+    assert!(SignatureDomain::ALL.len() == 22);
     assert!(SignatureDomain::Delivery.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES);
     assert!(
         SignatureDomain::TenantAuthorization.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES
@@ -820,6 +852,24 @@ const _: () = {
     );
     assert!(
         SignatureDomain::PolicyRetentionProvenance
+            .context_string()
+            .len()
+            <= MAX_SIGNATURE_CONTEXT_BYTES
+    );
+    assert!(
+        SignatureDomain::PatchCatalogSnapshot.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES
+    );
+    assert!(
+        SignatureDomain::PatchOfflineBundle.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES
+    );
+    assert!(
+        SignatureDomain::PatchDecisionNotToPatch
+            .context_string()
+            .len()
+            <= MAX_SIGNATURE_CONTEXT_BYTES
+    );
+    assert!(
+        SignatureDomain::PatchEmergencyAgeWaiver
             .context_string()
             .len()
             <= MAX_SIGNATURE_CONTEXT_BYTES
@@ -2844,6 +2894,10 @@ mod tests {
             SignatureDomain::PolicyDistributionRights,
             SignatureDomain::PolicyLegalHoldSnapshot,
             SignatureDomain::PolicyRetentionProvenance,
+            SignatureDomain::PatchCatalogSnapshot,
+            SignatureDomain::PatchOfflineBundle,
+            SignatureDomain::PatchDecisionNotToPatch,
+            SignatureDomain::PatchEmergencyAgeWaiver,
         ] {
             let dec = validate_signature_policy(
                 CryptoProfile::Cnsa2_0,
@@ -2885,7 +2939,8 @@ mod tests {
         );
 
         // CNSA hash-hedged admitted ONLY in TrustRootUpdate, Evidence, ExecutionException,
-        // CustodyAuthorityRegistration, and the seven dedicated policy domains.
+        // CustodyAuthorityRegistration, the seven dedicated policy domains, and the four
+        // dedicated patch domains.
         for domain in [
             SignatureDomain::TrustRootUpdate,
             SignatureDomain::Evidence,
@@ -2898,6 +2953,10 @@ mod tests {
             SignatureDomain::PolicyDistributionRights,
             SignatureDomain::PolicyLegalHoldSnapshot,
             SignatureDomain::PolicyRetentionProvenance,
+            SignatureDomain::PatchCatalogSnapshot,
+            SignatureDomain::PatchOfflineBundle,
+            SignatureDomain::PatchDecisionNotToPatch,
+            SignatureDomain::PatchEmergencyAgeWaiver,
         ] {
             assert_eq!(
                 validate_signature_policy(

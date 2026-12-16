@@ -344,19 +344,23 @@ pub fn emit_patch_compliance_evidence(
     Ok((validated, projection))
 }
 
-/// Look up an authoritative [`EndpointExecutionRecord`] in `ledger`, verify the outer
-/// co-signature envelope under `lookup.tenant_id` in [`SignatureDomain::Evidence`], and emit a
-/// schema-validated Evidence 0.2 `compliance-assessment` record and its pinned OCSF 1.10.0
-/// (`2003`) projection.
+/// Look up an authoritative execution outcome (live [`EndpointExecutionRecord`] or compacted
+/// terminal tombstone) in `ledger`, verify the outer co-signature envelope under
+/// `lookup.tenant_id` in [`SignatureDomain::Evidence`], and emit a schema-validated Evidence 0.2
+/// `compliance-assessment` record and its pinned OCSF 1.10.0 (`2003`) projection.
 ///
-/// Fails closed with [`PatchError::InvalidCampaignState`] if no matching execution record exists
-/// in `ledger`, preventing forged or unrecorded execution outcomes from entering evidence
-/// emission.
+/// Remains available after [`EndpointExecutionLedger::compact_terminal_records_for_tenant`]
+/// because terminal tombstones preserve the execution key, final [`EndpointExecutionState`], and
+/// `campaign_epoch` needed to reconstruct the canonical evidence subject.
+///
+/// Fails closed with [`PatchError::InvalidCampaignState`] if no matching execution record or
+/// tombstone exists in `ledger`, preventing forged or unrecorded execution outcomes from entering
+/// evidence emission.
 ///
 /// # Errors
 ///
-/// Returns [`PatchError::InvalidCampaignState`] if no matching execution record exists in
-/// `ledger`, or any error from [`emit_patch_compliance_evidence`].
+/// Returns [`PatchError::InvalidCampaignState`] if no matching execution record or tombstone
+/// exists in `ledger`, or any error from [`emit_patch_compliance_evidence`].
 pub fn emit_patch_compliance_evidence_from_ledger(
     ledger: &EndpointExecutionLedger,
     lookup: &LedgerExecutionLookup<'_>,
@@ -365,8 +369,8 @@ pub fn emit_patch_compliance_evidence_from_ledger(
     authorized_signers: &[AuthorizedSigner<'_>],
     crypto: &PatchCryptoContext<'_>,
 ) -> Result<(SchemaValidatedEvidence, OcsfProjection), PatchError> {
-    let record = ledger
-        .get(
+    let (state, campaign_epoch) = ledger
+        .get_evidence_outcome(
             lookup.tenant_id,
             lookup.campaign_id,
             lookup.campaign_revision,
@@ -377,5 +381,16 @@ pub fn emit_patch_compliance_evidence_from_ledger(
         .ok_or(PatchError::InvalidCampaignState {
             reason: "execution record not found in ledger",
         })?;
-    emit_patch_compliance_evidence(record, metadata, envelope, authorized_signers, crypto)
+    let record = EndpointExecutionRecord {
+        tenant_id: lookup.tenant_id.clone(),
+        campaign_id: lookup.campaign_id.to_owned(),
+        campaign_revision: lookup.campaign_revision,
+        content_digest: lookup.content_digest,
+        endpoint_id: lookup.endpoint_id.to_owned(),
+        idempotency_key: lookup.idempotency_key.to_owned(),
+        campaign_epoch,
+        attempt: 1,
+        state,
+    };
+    emit_patch_compliance_evidence(&record, metadata, envelope, authorized_signers, crypto)
 }

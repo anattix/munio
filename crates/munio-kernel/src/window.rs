@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use munio_contracts::digest::Sha256Digest;
-use munio_contracts::ids::TenantId;
+use munio_contracts::ids::{TenantId, is_canonical_identifier};
 
 /// Maximum magnitude of a valid UTC timezone offset in seconds (`+/- 18 hours`).
 pub const MAX_TZ_OFFSET_SECS: i32 = 18 * 3600;
@@ -68,6 +68,8 @@ pub enum WindowError {
     InvalidWindowInterval,
     /// A scoped window had an empty target scope identifier.
     EmptyTargetScope,
+    /// A scoped window had a target scope identifier that is neither `"*"` nor canonical.
+    InvalidTargetScope,
 }
 
 impl fmt::Display for WindowError {
@@ -107,6 +109,9 @@ impl fmt::Display for WindowError {
             Self::EmptyTargetScope => {
                 f.write_str("window: target scope identifier must not be empty")
             }
+            Self::InvalidTargetScope => f.write_str(
+                "window: target scope identifier must be \"*\" or a canonical lowercase ASCII identifier",
+            ),
         }
     }
 }
@@ -521,27 +526,48 @@ pub const fn fit_checked(
     Ok(required_end <= window_end_utc)
 }
 
-/// Merge overlapping or contiguous intervals within a single policy/scope group.
-fn union_intervals(mut intervals: Vec<WindowInterval>) -> Vec<WindowInterval> {
+/// Merge overlapping or contiguous intervals in place within a single policy/scope group,
+/// returning the number of canonical sorted disjoint intervals written to `intervals[..len]`.
+fn union_intervals_in_place(intervals: &mut [WindowInterval]) -> usize {
     if intervals.is_empty() {
-        return Vec::new();
+        return 0;
     }
-    intervals.sort_unstable();
-    let mut merged: Vec<WindowInterval> = Vec::with_capacity(intervals.len());
-    for interval in intervals {
-        match merged.last_mut() {
-            Some(last) if interval.start_utc <= last.end_utc => {
-                last.end_utc = last.end_utc.max(interval.end_utc);
+    for i in 1..intervals.len() {
+        for j in (1..=i).rev() {
+            match intervals[j - 1].start_utc.cmp(&intervals[j].start_utc) {
+                core::cmp::Ordering::Greater => intervals.swap(j - 1, j),
+                core::cmp::Ordering::Less | core::cmp::Ordering::Equal => break,
             }
-            _ => merged.push(interval),
         }
     }
-    merged
+    let mut write_idx = 0usize;
+    for read_idx in 1..intervals.len() {
+        let next = intervals[read_idx];
+        if next.start_utc <= intervals[write_idx].end_utc {
+            intervals[write_idx].end_utc = intervals[write_idx].end_utc.max(next.end_utc);
+        } else {
+            write_idx += 1;
+            intervals[write_idx] = next;
+        }
+    }
+    write_idx + 1
 }
 
-/// Intersect two sorted, disjoint interval lists.
-fn intersect_sorted_intervals(a: &[WindowInterval], b: &[WindowInterval]) -> Vec<WindowInterval> {
-    let mut out = Vec::new();
+/// Merge overlapping or contiguous intervals within a single policy/scope group.
+fn union_intervals(mut intervals: Vec<WindowInterval>) -> Vec<WindowInterval> {
+    let merged_len = union_intervals_in_place(&mut intervals);
+    intervals.truncate(merged_len);
+    intervals
+}
+
+/// Intersect two sorted, disjoint interval slices into `out` (caller provides
+/// `out.len() >= a.len() + b.len()`), returning the number of written intervals.
+fn intersect_sorted_intervals_into(
+    a: &[WindowInterval],
+    b: &[WindowInterval],
+    out: &mut [WindowInterval],
+) -> usize {
+    let mut write_idx = 0usize;
     let mut i = 0usize;
     let mut j = 0usize;
     while i < a.len() && j < b.len() {
@@ -556,17 +582,52 @@ fn intersect_sorted_intervals(a: &[WindowInterval], b: &[WindowInterval]) -> Vec
             b[j].end_utc
         };
         if start < end {
-            out.push(WindowInterval {
+            out[write_idx] = WindowInterval {
                 start_utc: start,
                 end_utc: end,
-            });
+            };
+            write_idx += 1;
         }
         match a[i].end_utc.cmp(&b[j].end_utc) {
             core::cmp::Ordering::Less => i += 1,
-            core::cmp::Ordering::Greater | core::cmp::Ordering::Equal => j += 1,
+            core::cmp::Ordering::Equal | core::cmp::Ordering::Greater => j += 1,
         }
     }
+    write_idx
+}
+
+/// Intersect two sorted, disjoint interval lists.
+fn intersect_sorted_intervals(a: &[WindowInterval], b: &[WindowInterval]) -> Vec<WindowInterval> {
+    let cap = a.len().saturating_add(b.len());
+    if cap == 0 {
+        return Vec::new();
+    }
+    let mut out = alloc::vec![
+        WindowInterval {
+            start_utc: 0,
+            end_utc: 0,
+        };
+        cap
+    ];
+    let written = intersect_sorted_intervals_into(a, b, &mut out);
+    out.truncate(written);
     out
+}
+
+/// Union intervals within each policy/scope group and intersect across distinct groups.
+fn combine_interval_groups<I>(groups: I) -> Vec<WindowInterval>
+where
+    I: IntoIterator<Item = Vec<WindowInterval>>,
+{
+    let mut effective: Option<Vec<WindowInterval>> = None;
+    for intervals in groups {
+        let unioned = union_intervals(intervals);
+        effective = Some(match effective {
+            None => unioned,
+            Some(acc) => intersect_sorted_intervals(&acc, &unioned),
+        });
+    }
+    effective.unwrap_or_default()
 }
 
 /// Combine applicable maintenance windows using the normative overlap rule:
@@ -579,8 +640,10 @@ fn intersect_sorted_intervals(a: &[WindowInterval], b: &[WindowInterval]) -> Vec
 ///
 /// # Errors
 ///
-/// Returns [`WindowError::InvalidWindowInterval`] if any interval has `start_utc >= end_utc`, or
-/// [`WindowError::EmptyTargetScope`] if any window has an empty `target_scope`.
+/// Returns [`WindowError::InvalidWindowInterval`] if any interval has `start_utc >= end_utc`,
+/// [`WindowError::EmptyTargetScope`] if any window has an empty `target_scope`, or
+/// [`WindowError::InvalidTargetScope`] if any window has a `target_scope` that is neither `"*"`
+/// nor a canonical identifier.
 pub fn evaluate_overlapping_windows(
     windows: &[ScopedWindow],
 ) -> Result<Vec<WindowInterval>, WindowError> {
@@ -594,6 +657,9 @@ pub fn evaluate_overlapping_windows(
         if w.scope.target_scope.is_empty() {
             return Err(WindowError::EmptyTargetScope);
         }
+        if w.scope.target_scope != "*" && !is_canonical_identifier(&w.scope.target_scope) {
+            return Err(WindowError::InvalidTargetScope);
+        }
         let validated = WindowInterval::new(w.interval.start_utc, w.interval.end_utc)?;
         groups
             .entry((&w.scope, w.gate_policy_digest))
@@ -601,16 +667,7 @@ pub fn evaluate_overlapping_windows(
             .push(validated);
     }
 
-    let mut effective: Option<Vec<WindowInterval>> = None;
-    for intervals in groups.into_values() {
-        let unioned = union_intervals(intervals);
-        effective = Some(match effective {
-            None => unioned,
-            Some(acc) => intersect_sorted_intervals(&acc, &unioned),
-        });
-    }
-
-    Ok(effective.unwrap_or_default())
+    Ok(combine_interval_groups(groups.into_values()))
 }
 
 #[cfg(kani)]
@@ -988,6 +1045,130 @@ mod kani_proofs {
                 }
             }
         }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::solver(cadical)]
+    fn kani_window_overlap_algebra_matches_pointwise_oracle() {
+        const MAX_ITEMS: usize = 3;
+        const MAX_GROUPS: usize = 3;
+        let zero = WindowInterval {
+            start_utc: 0,
+            end_utc: 1,
+        };
+
+        let count: usize = usize::from(kani::any::<u8>() % 4);
+        let mut group_ids = [0usize; MAX_ITEMS];
+        let mut starts = [0i64; MAX_ITEMS];
+        let mut ends = [1i64; MAX_ITEMS];
+        let mut buckets = [[zero; MAX_ITEMS]; MAX_GROUPS];
+        let mut bucket_lens = [0usize; MAX_GROUPS];
+
+        let mut i = 0usize;
+        while i < count {
+            let g = usize::from(kani::any::<u8>() % 3);
+            let s = i64::from(kani::any::<u8>() % 5);
+            let e = i64::from(kani::any::<u8>() % 6);
+            kani::assume(s < e);
+            group_ids[i] = g;
+            starts[i] = s;
+            ends[i] = e;
+            if let Ok(iv) = WindowInterval::new(s, e) {
+                let len = bucket_lens[g];
+                buckets[g][len] = iv;
+                bucket_lens[g] = len + 1;
+            }
+            i += 1;
+        }
+
+        // Execute the exact production union-within-group + intersect-across-groups algebra
+        // over stack buffers (zero heap allocations).
+        let mut has_effective = false;
+        let mut effective = [zero; MAX_ITEMS];
+        let mut effective_len = 0usize;
+        let mut g = 0usize;
+        while g < MAX_GROUPS {
+            let blen = bucket_lens[g];
+            if blen > 0 {
+                let merged_len = union_intervals_in_place(&mut buckets[g][..blen]);
+                if !has_effective {
+                    let mut idx = 0usize;
+                    while idx < merged_len {
+                        effective[idx] = buckets[g][idx];
+                        idx += 1;
+                    }
+                    effective_len = merged_len;
+                    has_effective = true;
+                } else {
+                    let mut next = [zero; MAX_ITEMS];
+                    let next_len = intersect_sorted_intervals_into(
+                        &effective[..effective_len],
+                        &buckets[g][..merged_len],
+                        &mut next,
+                    );
+                    effective = next;
+                    effective_len = next_len;
+                }
+            }
+            g += 1;
+        }
+
+        // Canonical strictly sorted, disjoint, non-contiguous intervals.
+        let mut prev_end: Option<i64> = None;
+        let mut idx = 0usize;
+        while idx < effective_len {
+            let iv = effective[idx];
+            assert!(iv.start_utc < iv.end_utc);
+            if let Some(pe) = prev_end {
+                assert!(pe < iv.start_utc);
+            }
+            prev_end = Some(iv.end_utc);
+            idx += 1;
+        }
+
+        // Independent pointwise membership oracle universally quantified over arbitrary `t` in [0, 6).
+        let t = i64::from(kani::any::<u8>() % 6);
+        let mut in_result = false;
+        let mut r = 0usize;
+        while r < effective_len {
+            if effective[r].start_utc <= t && t < effective[r].end_utc {
+                in_result = true;
+            }
+            r += 1;
+        }
+        let in_oracle = if count == 0 {
+            false
+        } else {
+            let mut all_present_groups_cover = true;
+            let mut grp = 0usize;
+            while grp < MAX_GROUPS {
+                let mut group_present = false;
+                let mut group_covers = false;
+                let mut k = 0usize;
+                while k < count {
+                    if group_ids[k] == grp {
+                        group_present = true;
+                        if starts[k] <= t && t < ends[k] {
+                            group_covers = true;
+                        }
+                    }
+                    k += 1;
+                }
+                if group_present && !group_covers {
+                    all_present_groups_cover = false;
+                }
+                grp += 1;
+            }
+            all_present_groups_cover
+        };
+        assert_eq!(in_result, in_oracle);
+
+        kani::cover!(count == 0 && effective_len == 0);
+        kani::cover!(count == 2 && group_ids[0] == group_ids[1] && effective_len == 1);
+        kani::cover!(count == 2 && group_ids[0] != group_ids[1] && effective_len > 0);
+        kani::cover!(count == 2 && group_ids[0] != group_ids[1] && effective_len == 0);
+        kani::cover!(count == 3 && effective_len > 0);
     }
 }
 
@@ -1408,7 +1589,7 @@ mod tests {
         assert_eq!(
             evaluate_overlapping_windows(&[ScopedWindow {
                 scope: WindowScopeKey {
-                    tenant_id: tenant_b,
+                    tenant_id: tenant_b.clone(),
                     target_scope: String::new(),
                 },
                 gate_policy_digest: policy_1,
@@ -1418,6 +1599,47 @@ mod tests {
                 },
             }]),
             Err(WindowError::EmptyTargetScope)
+        );
+        for bad_scope in [
+            String::from("site1 "),
+            String::from(" site1"),
+            String::from("Site1"),
+            String::from("site\t1"),
+            String::from(" * "),
+            String::from("*foo"),
+            "a".repeat(257),
+        ] {
+            assert_eq!(
+                evaluate_overlapping_windows(&[ScopedWindow {
+                    scope: WindowScopeKey {
+                        tenant_id: tenant_b.clone(),
+                        target_scope: bad_scope,
+                    },
+                    gate_policy_digest: policy_1,
+                    interval: WindowInterval {
+                        start_utc: 100,
+                        end_utc: 200,
+                    },
+                }]),
+                Err(WindowError::InvalidTargetScope)
+            );
+        }
+        assert_eq!(
+            evaluate_overlapping_windows(&[ScopedWindow {
+                scope: WindowScopeKey {
+                    tenant_id: tenant_b.clone(),
+                    target_scope: String::from("*"),
+                },
+                gate_policy_digest: policy_1,
+                interval: WindowInterval {
+                    start_utc: 100,
+                    end_utc: 200,
+                },
+            }]),
+            Ok(vec![WindowInterval {
+                start_utc: 100,
+                end_utc: 200,
+            }])
         );
         assert_eq!(
             evaluate_overlapping_windows(&[ScopedWindow {
@@ -1451,6 +1673,7 @@ mod tests {
             WindowError::NegativeDuration,
             WindowError::InvalidWindowInterval,
             WindowError::EmptyTargetScope,
+            WindowError::InvalidTargetScope,
         ];
         for err in errs {
             let rendered = format!("{err}");
@@ -1642,5 +1865,114 @@ mod tests {
         let expected: Vec<SelectedInstant> =
             probes.iter().filter_map(|&w| linear_resolve(w)).collect();
         assert_eq!(actual, Ok(expected));
+    }
+
+    #[test]
+    fn interval_heapsort_union_intersection_and_target_scope_validation() {
+        let mut intervals = [
+            WindowInterval {
+                start_utc: 50,
+                end_utc: 60,
+            },
+            WindowInterval {
+                start_utc: 10,
+                end_utc: 20,
+            },
+            WindowInterval {
+                start_utc: 30,
+                end_utc: 45,
+            },
+            WindowInterval {
+                start_utc: 10,
+                end_utc: 15,
+            },
+            WindowInterval {
+                start_utc: 5,
+                end_utc: 8,
+            },
+            WindowInterval {
+                start_utc: 40,
+                end_utc: 50,
+            },
+            WindowInterval {
+                start_utc: 20,
+                end_utc: 25,
+            },
+            WindowInterval {
+                start_utc: 10,
+                end_utc: 20,
+            },
+            WindowInterval {
+                start_utc: 0,
+                end_utc: 3,
+            },
+        ];
+        let merged_len = union_intervals_in_place(&mut intervals);
+        assert_eq!(
+            &intervals[..merged_len],
+            &[
+                WindowInterval {
+                    start_utc: 0,
+                    end_utc: 3,
+                },
+                WindowInterval {
+                    start_utc: 5,
+                    end_utc: 8,
+                },
+                WindowInterval {
+                    start_utc: 10,
+                    end_utc: 25,
+                },
+                WindowInterval {
+                    start_utc: 30,
+                    end_utc: 60,
+                },
+            ]
+        );
+
+        let empty_merged: Vec<WindowInterval> = union_intervals(Vec::new());
+        assert!(empty_merged.is_empty());
+        assert!(intersect_sorted_intervals(&[], &[]).is_empty());
+        assert_eq!(combine_interval_groups(core::iter::empty()), Vec::new());
+
+        let tenant = TenantId::from_bytes([0x44; 16]);
+        let policy = Sha256Digest::from_bytes([0x55; 32]);
+        let wildcard = ScopedWindow {
+            scope: WindowScopeKey {
+                tenant_id: tenant.clone(),
+                target_scope: String::from("*"),
+            },
+            gate_policy_digest: policy,
+            interval: WindowInterval {
+                start_utc: 10,
+                end_utc: 30,
+            },
+        };
+        assert_eq!(
+            evaluate_overlapping_windows(&[wildcard]),
+            Ok(vec![WindowInterval {
+                start_utc: 10,
+                end_utc: 30,
+            }])
+        );
+
+        for invalid_scope in ["Site-A", "site a", "**", "site@a", "site\na"] {
+            let bad = ScopedWindow {
+                scope: WindowScopeKey {
+                    tenant_id: tenant.clone(),
+                    target_scope: String::from(invalid_scope),
+                },
+                gate_policy_digest: policy,
+                interval: WindowInterval {
+                    start_utc: 10,
+                    end_utc: 30,
+                },
+            };
+            assert_eq!(
+                evaluate_overlapping_windows(&[bad]),
+                Err(WindowError::InvalidTargetScope)
+            );
+        }
+        assert!(format!("{}", WindowError::InvalidTargetScope).contains("canonical"));
     }
 }

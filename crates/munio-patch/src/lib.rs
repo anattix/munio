@@ -12,19 +12,21 @@
 //!
 //! # Signed-Schema and Signer-Purpose Separation Invariant
 //!
-//! Multiple patch record types share broad [`munio_crypto::registry::SignatureDomain`] tags.
-//! Cross-type and cross-role signature confusion is prevented by BOTH explicit
+//! Each patch catalog, offline bundle, risk-decision, and release-age waiver payload binds its own
+//! dedicated [`munio_crypto::registry::SignatureDomain`] tag in addition to explicit
 //! [`catalog::SignerPurpose`] authorization binding on every [`catalog::AuthorizedSigner`] entry
-//! AND exact MCJ-1 canonical subject matching paired with distinct signed `"schema"` (or Evidence
+//! and exact MCJ-1 canonical subject matching paired with distinct signed `"schema"` (or Evidence
 //! `"schema_version"` + `"profile"`) discriminators:
-//! - [`munio_crypto::registry::SignatureDomain::ContentManifest`]:
+//! - [`munio_crypto::registry::SignatureDomain::PatchCatalogSnapshot`]:
 //!   - [`catalog::SignerPurpose::CatalogSnapshot`] -> `munio.patch.catalog-snapshot.v1`
 //!     ([`catalog::VerifiedCatalogSnapshot`])
+//! - [`munio_crypto::registry::SignatureDomain::PatchOfflineBundle`]:
 //!   - [`catalog::SignerPurpose::OfflineBundle`] -> `munio.patch.offline-catalog-bundle.v1`
 //!     ([`catalog::import_offline_catalog_bundle`])
-//! - [`munio_crypto::registry::SignatureDomain::TenantAuthorization`]:
+//! - [`munio_crypto::registry::SignatureDomain::PatchEmergencyAgeWaiver`]:
 //!   - [`catalog::SignerPurpose::EmergencyAgeWaiver`] -> `munio.patch.emergency-age-waiver.v1`
 //!     ([`catalog::VerifiedEmergencyAgeWaiver`])
+//! - [`munio_crypto::registry::SignatureDomain::PatchDecisionNotToPatch`]:
 //!   - [`catalog::SignerPurpose::DecisionNotToPatch`] -> `munio.patch.decision-not-to-patch.v1`
 //!     ([`catalog::VerifiedDecisionNotToPatch`])
 //! - [`munio_crypto::registry::SignatureDomain::Evidence`]:
@@ -135,7 +137,7 @@
 //! };
 //! snapshot.catalog_digest = compute_catalog_snapshot_digest(&snapshot)?;
 //! let payload = encode_catalog_snapshot_payload(&snapshot)?;
-//! let domain = SignatureDomain::ContentManifest;
+//! let domain = SignatureDomain::PatchCatalogSnapshot;
 //! let mut components = Vec::new();
 //! for key in &keys {
 //!     let preimage = encode_signature_preimage(domain, suite, &key.algorithm, &payload)?;

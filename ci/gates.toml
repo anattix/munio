@@ -427,6 +427,7 @@ harnesses = [
     "munio_kernel::window::kani_proofs::kani_window_fit_checked",
     "munio_kernel::window::kani_proofs::kani_window_fold_earlier_offset",
     "munio_kernel::window::kani_proofs::kani_window_gap_skip",
+    "munio_kernel::window::kani_proofs::kani_window_overlap_algebra_matches_pointwise_oracle",
     "munio_secrets::auth::kani_proofs::kani_auth_is_all_zero_ct_matches_reference",
     "munio_secrets::auth::kani_proofs::kani_cidr_breadth_policy_and_ipv4_mapped_v6_guard",
     "munio_secrets::auth::kani_proofs::kani_parsed_cidr_contains_matches_bit_reference",

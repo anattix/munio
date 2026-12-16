@@ -298,7 +298,7 @@ fn end_to_end_airgap_catalog_channel_revocation_eligibility_and_sla()
 
     let snap = build_snapshot(&tenant_id, published_at, catalog_signer.clone())?;
     let snap_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&snap)?,
         &catalog_keys,
     );
@@ -312,7 +312,7 @@ fn end_to_end_airgap_catalog_channel_revocation_eligibility_and_sla()
         &bundle_signer,
     )?;
     let bundle_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchOfflineBundle,
         bundle_payload,
         &bundle_keys,
     );
@@ -369,12 +369,12 @@ fn end_to_end_airgap_catalog_channel_revocation_eligibility_and_sla()
     };
     let waiver_payload = encode_emergency_waiver_payload(&waiver_raw)?;
     let waiver_env_a = sign_envelope(
-        SignatureDomain::TenantAuthorization,
+        SignatureDomain::PatchEmergencyAgeWaiver,
         waiver_payload.clone(),
         &approver_a_keys,
     );
     let waiver_env_b = sign_envelope(
-        SignatureDomain::TenantAuthorization,
+        SignatureDomain::PatchEmergencyAgeWaiver,
         waiver_payload,
         &approver_b_keys,
     );
@@ -498,7 +498,7 @@ fn end_to_end_airgap_catalog_channel_revocation_eligibility_and_sla()
         expires_at_secs: now_mature + 3_600,
     };
     let dntp_env = sign_envelope(
-        SignatureDomain::TenantAuthorization,
+        SignatureDomain::PatchDecisionNotToPatch,
         encode_decision_not_to_patch_payload(&dntp_raw)?,
         &ciso_keys,
     );
@@ -1423,7 +1423,7 @@ fn catalog_canonical_fields_waiver_disjointness_and_eligibility_boundaries()
         },
     ];
     let dummy_env = sign_envelope(
-        SignatureDomain::TenantAuthorization,
+        SignatureDomain::PatchEmergencyAgeWaiver,
         b"dummy".to_vec(),
         &keys_a,
     );
@@ -1501,7 +1501,7 @@ fn catalog_canonical_fields_waiver_disjointness_and_eligibility_boundaries()
     dep_snap.catalog_digest = compute_catalog_snapshot_digest(&dep_snap)?;
     let dep_snap_digest = dep_snap.catalog_digest;
     let dep_snap_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&dep_snap)?,
         &signer_keyset,
     );
@@ -1633,12 +1633,12 @@ fn catalog_canonical_fields_waiver_disjointness_and_eligibility_boundaries()
     // and reports BlockedByInadmissibleDependency(BlockedByReleaseAge) rather than waiver mismatch.
     let waiver_payload = encode_emergency_waiver_payload(&base_waiver)?;
     let waiver_env_a = sign_envelope(
-        SignatureDomain::TenantAuthorization,
+        SignatureDomain::PatchEmergencyAgeWaiver,
         waiver_payload.clone(),
         &keys_a,
     );
     let waiver_env_b = sign_envelope(
-        SignatureDomain::TenantAuthorization,
+        SignatureDomain::PatchEmergencyAgeWaiver,
         waiver_payload,
         &keys_b,
     );
@@ -1696,7 +1696,7 @@ fn catalog_canonical_fields_waiver_disjointness_and_eligibility_boundaries()
         expires_at_secs: now_mature + 3_600,
     };
     let other_scope_env = sign_envelope(
-        SignatureDomain::TenantAuthorization,
+        SignatureDomain::PatchDecisionNotToPatch,
         encode_decision_not_to_patch_payload(&other_scope_raw)?,
         &ciso_keys,
     );
@@ -1716,7 +1716,7 @@ fn catalog_canonical_fields_waiver_disjointness_and_eligibility_boundaries()
         expires_at_secs: now_mature,
     };
     let expired_env = sign_envelope(
-        SignatureDomain::TenantAuthorization,
+        SignatureDomain::PatchDecisionNotToPatch,
         encode_decision_not_to_patch_payload(&expired_raw)?,
         &ciso_keys,
     );
@@ -1800,7 +1800,7 @@ fn end_to_end_large_cycle_rejection_scope_tampering_backdating_ledger_and_stale_
     };
     big_cycle_snap.catalog_digest = compute_catalog_snapshot_digest(&big_cycle_snap)?;
     let big_cycle_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&big_cycle_snap)?,
         &signer_keyset,
     );

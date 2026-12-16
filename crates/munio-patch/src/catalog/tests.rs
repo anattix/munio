@@ -78,7 +78,7 @@ fn verify_snapshot(snap: CatalogSnapshot) -> Result<VerifiedCatalogSnapshot, Pat
         trusted_keys: &keys,
     }];
     let payload = encode_catalog_snapshot_payload(&snap)?;
-    let env = sign_envelope(SignatureDomain::ContentManifest, payload, &keys);
+    let env = sign_envelope(SignatureDomain::PatchCatalogSnapshot, payload, &keys);
     VerifiedCatalogSnapshot::verify(snap, &env, &authorized, &crypto)
 }
 
@@ -106,11 +106,11 @@ fn verify_waiver(waiver: EmergencyAgeWaiver) -> Result<VerifiedEmergencyAgeWaive
     ];
     let payload = encode_emergency_waiver_payload(&waiver)?;
     let env_a = sign_envelope(
-        SignatureDomain::TenantAuthorization,
+        SignatureDomain::PatchEmergencyAgeWaiver,
         payload.clone(),
         &keys_a,
     );
-    let env_b = sign_envelope(SignatureDomain::TenantAuthorization, payload, &keys_b);
+    let env_b = sign_envelope(SignatureDomain::PatchEmergencyAgeWaiver, payload, &keys_b);
     VerifiedEmergencyAgeWaiver::verify(waiver, &env_a, &env_b, &authorized, &crypto)
 }
 
@@ -127,7 +127,7 @@ fn verify_decision(decision: DecisionNotToPatch) -> Result<VerifiedDecisionNotTo
         trusted_keys: &keys,
     }];
     let payload = encode_decision_not_to_patch_payload(&decision)?;
-    let env = sign_envelope(SignatureDomain::TenantAuthorization, payload, &keys);
+    let env = sign_envelope(SignatureDomain::PatchDecisionNotToPatch, payload, &keys);
     VerifiedDecisionNotToPatch::verify(decision, &env, &authorized, &crypto)
 }
 
@@ -156,7 +156,7 @@ fn snapshot_crypto_verification_and_dual_approver_waiver_fail_closed() -> Result
     let foreign_t = TenantId::from_bytes([0x88; 16]);
     let keys = signer_keys("catalog", 0x11);
     let payload = encode_catalog_snapshot_payload(&snap)?;
-    let env = sign_envelope(SignatureDomain::ContentManifest, payload, &keys);
+    let env = sign_envelope(SignatureDomain::PatchCatalogSnapshot, payload, &keys);
     let other_signer = principal("other-signer")?;
     assert_eq!(
         VerifiedCatalogSnapshot::verify(
@@ -564,7 +564,7 @@ fn snapshot_crypto_verification_and_dual_approver_waiver_fail_closed() -> Result
     same_approver.approver_b = same_approver.approver_a.clone();
     let keys_a = signer_keys("approver-a", 0x21);
     let p_same = encode_emergency_waiver_payload(&same_approver)?;
-    let e_same = sign_envelope(SignatureDomain::TenantAuthorization, p_same, &keys_a);
+    let e_same = sign_envelope(SignatureDomain::PatchEmergencyAgeWaiver, p_same, &keys_a);
     assert!(matches!(
         VerifiedEmergencyAgeWaiver::verify(
             same_approver,
@@ -583,7 +583,7 @@ fn snapshot_crypto_verification_and_dual_approver_waiver_fail_closed() -> Result
 
     let shared_keys = signer_keys("shared", 0x55);
     let p_w = encode_emergency_waiver_payload(&waiver)?;
-    let e_w = sign_envelope(SignatureDomain::TenantAuthorization, p_w, &shared_keys);
+    let e_w = sign_envelope(SignatureDomain::PatchEmergencyAgeWaiver, p_w, &shared_keys);
     assert!(matches!(
         VerifiedEmergencyAgeWaiver::verify(
             waiver.clone(),
@@ -1340,7 +1340,7 @@ fn offline_bundle_import_and_scoped_sla_tracking() -> Result<(), PatchError> {
     let snap = build_snapshot(vec![art.clone()])?;
     let snap_payload = encode_catalog_snapshot_payload(&snap)?;
     let snap_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchCatalogSnapshot,
         snap_payload,
         &catalog_keys,
     );
@@ -1354,7 +1354,7 @@ fn offline_bundle_import_and_scoped_sla_tracking() -> Result<(), PatchError> {
         &bundle_signer,
     )?;
     let bundle_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchOfflineBundle,
         bundle_payload,
         &bundle_keys,
     );
@@ -1439,7 +1439,7 @@ fn offline_bundle_import_and_scoped_sla_tracking() -> Result<(), PatchError> {
         &bundle_signer,
     )?;
     bad_dig.bundle_envelope = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchOfflineBundle,
         bad_dig_payload,
         &bundle_keys,
     );
@@ -1460,10 +1460,32 @@ fn offline_bundle_import_and_scoped_sla_tracking() -> Result<(), PatchError> {
         Err(PatchError::CatalogDigestMismatch)
     );
 
+    // Signature verification runs before channel lookup and tenant checks: a bundle signed
+    // for another tenant with no authorized signer for the caller tenant fails at signature
+    // verification rather than disclosing channel metadata or tenant ownership.
     assert_eq!(
         import_offline_catalog_bundle(
             &TenantId::from_bytes([0x55; 16]),
             &airgap_map,
+            "airgap-prod",
+            bundle.clone(),
+            &OfflineBundleImportContext {
+                authorized_bundle_signers: &auth_bundle,
+                authorized_catalog_signers: &auth_catalog,
+                crypto: &crypto,
+                now_secs: 10_000,
+                waivers: &[],
+            },
+        ),
+        Err(PatchError::UnauthorizedSigner)
+    );
+    let mut wrong_tenant_ch = airgap_ch.clone();
+    wrong_tenant_ch.tenant_id = TenantId::from_bytes([0x55; 16]);
+    let wrong_tenant_map = BTreeMap::from([(String::from("airgap-prod"), wrong_tenant_ch)]);
+    assert_eq!(
+        import_offline_catalog_bundle(
+            &tenant(),
+            &wrong_tenant_map,
             "airgap-prod",
             bundle.clone(),
             &OfflineBundleImportContext {
@@ -1510,12 +1532,12 @@ fn offline_bundle_import_and_scoped_sla_tracking() -> Result<(), PatchError> {
     rev_art.revoked = true;
     let rev_snap = build_snapshot(vec![rev_art])?;
     let rev_snap_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&rev_snap)?,
         &catalog_keys,
     );
     let rev_bundle_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
             &tenant(),
             "airgap-prod",
@@ -1810,7 +1832,7 @@ fn rule_and_decision_validation_rejects_blank_fields() -> Result<(), PatchError>
         trusted_keys: &keys,
     }];
     let payload = encode_decision_not_to_patch_payload(&base_dec)?;
-    let env = sign_envelope(SignatureDomain::TenantAuthorization, payload, &keys);
+    let env = sign_envelope(SignatureDomain::PatchDecisionNotToPatch, payload, &keys);
     assert!(
         VerifiedDecisionNotToPatch::verify_with_max_ttl(
             base_dec.clone(),
@@ -2024,12 +2046,12 @@ fn anti_rollback_freshness_expiry_and_cross_schema_confusion_fail_closed() -> Re
     let bundle_keys = signer_keys("bundler", 0x61);
     let catalog_keys = signer_keys("catalog", 0x11);
     let snap_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&snap)?,
         &catalog_keys,
     );
     let bundle_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
             &tenant(),
             "prod",
@@ -2111,7 +2133,7 @@ fn anti_rollback_freshness_expiry_and_cross_schema_confusion_fail_closed() -> Re
         Err(PatchError::UnverifiedCatalogSignature)
     );
     wrong_bundle_seq.bundle_envelope = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
             &tenant(),
             "prod",
@@ -2163,7 +2185,7 @@ fn anti_rollback_freshness_expiry_and_cross_schema_confusion_fail_closed() -> Re
     );
     // Re-signed bundle with expiry exceeding snapshot expiry is rejected after signature verification.
     over_exp_bundle.bundle_envelope = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
             &tenant(),
             &over_exp_bundle.target_channel_id,
@@ -2212,7 +2234,7 @@ fn anti_rollback_freshness_expiry_and_cross_schema_confusion_fail_closed() -> Re
         Err(PatchError::UnverifiedCatalogSignature)
     );
     pre_created_bundle.bundle_envelope = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
             &tenant(),
             &pre_created_bundle.target_channel_id,
@@ -2309,7 +2331,7 @@ fn anti_rollback_freshness_expiry_and_cross_schema_confusion_fail_closed() -> Re
         trusted_keys: &shared_keys,
     }];
     let bundle_signed_by_catalog = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
             &tenant(),
             "prod",
@@ -2359,7 +2381,7 @@ fn anti_rollback_freshness_expiry_and_cross_schema_confusion_fail_closed() -> Re
         expires_at_secs: 12_000,
     };
     let waiver_env = sign_envelope(
-        SignatureDomain::TenantAuthorization,
+        SignatureDomain::PatchEmergencyAgeWaiver,
         encode_emergency_waiver_payload(&waiver_for_cross)?,
         &dual_keys,
     );
@@ -2492,7 +2514,7 @@ fn dependency_limits_memoization_and_unrelated_root_waiver_behave_deterministica
     let t = tenant();
     let keys = signer_keys("catalog", 0x11);
     let bad_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchCatalogSnapshot,
         b"wrong-subject".to_vec(),
         &keys,
     );
@@ -2956,7 +2978,7 @@ fn catalog_boundary_validation_version_rule_guards_and_sla_publication_edge()
         expires_at_secs: 2_000,
     };
     let dec_env = sign_envelope(
-        SignatureDomain::TenantAuthorization,
+        SignatureDomain::PatchDecisionNotToPatch,
         encode_decision_not_to_patch_payload(&dec)?,
         &owner_keys,
     );
@@ -3018,12 +3040,12 @@ fn catalog_boundary_validation_version_rule_guards_and_sla_publication_edge()
     };
     import_snap.catalog_digest = compute_catalog_snapshot_digest(&import_snap)?;
     let import_snap_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&import_snap)?,
         &snap_keys,
     );
     let import_bundle_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
             &owner_t,
             "prod",
@@ -3064,17 +3086,74 @@ fn catalog_boundary_validation_version_rule_guards_and_sla_publication_edge()
         ),
         Err(PatchError::TenantMismatch)
     );
-    let mut wrong_snap_bundle = import_bundle;
-    wrong_snap_bundle.snapshot.tenant_id = foreign_tenant;
+    // Tampering snapshot.tenant_id without a valid foreign-tenant signature fails at
+    // snapshot signature verification before channel/tenant state checks.
+    let mut tampered_snap_bundle = import_bundle.clone();
+    tampered_snap_bundle.snapshot.tenant_id = foreign_tenant.clone();
     assert_eq!(
         import_offline_catalog_bundle(
             &tenant(),
             &ch_map,
             "prod",
-            wrong_snap_bundle,
+            tampered_snap_bundle,
             &OfflineBundleImportContext {
                 authorized_bundle_signers: &bundle_auth,
                 authorized_catalog_signers: &snap_auth,
+                crypto: &crypto,
+                now_secs: 2_000,
+                waivers: &[],
+            },
+        ),
+        Err(PatchError::UnauthorizedSigner)
+    );
+    // When both outer bundle (tenant()) and inner snapshot (foreign_tenant) carry valid
+    // signatures, cross-tenant snapshot mismatch is rejected after verification.
+    let mut foreign_snap = import_bundle.snapshot.clone();
+    foreign_snap.tenant_id = foreign_tenant.clone();
+    foreign_snap.catalog_digest = compute_catalog_snapshot_digest(&foreign_snap)?;
+    let foreign_snap_env = sign_envelope(
+        SignatureDomain::PatchCatalogSnapshot,
+        encode_catalog_snapshot_payload(&foreign_snap)?,
+        &snap_keys,
+    );
+    let foreign_bundle_env = sign_envelope(
+        SignatureDomain::PatchOfflineBundle,
+        encode_offline_bundle_payload(
+            &owner_t,
+            "prod",
+            &foreign_snap.snapshot_id,
+            2,
+            40_000,
+            &foreign_snap.catalog_digest,
+            &bundle_signer,
+        )?,
+        &bundle_keys,
+    );
+    let cross_tenant_signed_bundle = OfflineCatalogBundle {
+        target_channel_id: String::from("prod"),
+        catalog_sequence: 2,
+        expires_at_secs: 40_000,
+        declared_catalog_digest: foreign_snap.catalog_digest,
+        bundle_signer_id: bundle_signer.clone(),
+        bundle_envelope: foreign_bundle_env,
+        snapshot_envelope: foreign_snap_env,
+        snapshot: foreign_snap,
+    };
+    let foreign_snap_auth = [AuthorizedSigner {
+        tenant_id: &foreign_tenant,
+        principal_id: &snap_signer,
+        purpose: SignerPurpose::CatalogSnapshot,
+        trusted_keys: &snap_keys,
+    }];
+    assert_eq!(
+        import_offline_catalog_bundle(
+            &tenant(),
+            &ch_map,
+            "prod",
+            cross_tenant_signed_bundle,
+            &OfflineBundleImportContext {
+                authorized_bundle_signers: &bundle_auth,
+                authorized_catalog_signers: &foreign_snap_auth,
                 crypto: &crypto,
                 now_secs: 2_000,
                 waivers: &[],
@@ -3270,7 +3349,7 @@ fn release_channel_restore_preserves_rollback_and_revocation_across_restarts()
         snap.expires_at_secs = 100_000;
         snap.catalog_digest = compute_catalog_snapshot_digest(&snap)?;
         let env = sign_envelope(
-            SignatureDomain::ContentManifest,
+            SignatureDomain::PatchCatalogSnapshot,
             encode_catalog_snapshot_payload(&snap)?,
             &keys,
         );
@@ -3327,7 +3406,7 @@ fn release_channel_restore_preserves_rollback_and_revocation_across_restarts()
         })
     );
     let rollback_bundle_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
             &t,
             "prod",
@@ -3489,7 +3568,7 @@ fn offline_bundle_channel_scoping_version_rule_ttl_and_snapshot_sla_enforce_boun
     snap.expires_at_secs = 20 * 86_400;
     snap.catalog_digest = compute_catalog_snapshot_digest(&snap)?;
     let snap_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&snap)?,
         &keys,
     );
@@ -3498,7 +3577,7 @@ fn offline_bundle_channel_scoping_version_rule_ttl_and_snapshot_sla_enforce_boun
 
     // Offline bundle signed for `canary` cannot be imported into `prod` or with blank channel.
     let bundle_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
             &t,
             "canary",
@@ -3739,7 +3818,7 @@ fn signed_revocation_promotion_offline_import_and_unrevocation_rejection() -> Re
     };
     let mk_verified = |snap: CatalogSnapshot| -> Result<VerifiedCatalogSnapshot, PatchError> {
         let env = sign_envelope(
-            SignatureDomain::ContentManifest,
+            SignatureDomain::PatchCatalogSnapshot,
             encode_catalog_snapshot_payload(&snap)?,
             &cat_keys,
         );
@@ -3747,12 +3826,12 @@ fn signed_revocation_promotion_offline_import_and_unrevocation_rejection() -> Re
     };
     let mk_bundle = |snap: CatalogSnapshot| -> Result<OfflineCatalogBundle, PatchError> {
         let snap_env = sign_envelope(
-            SignatureDomain::ContentManifest,
+            SignatureDomain::PatchCatalogSnapshot,
             encode_catalog_snapshot_payload(&snap)?,
             &cat_keys,
         );
         let bundle_env = sign_envelope(
-            SignatureDomain::ContentManifest,
+            SignatureDomain::PatchOfflineBundle,
             encode_offline_bundle_payload(
                 &t,
                 "prod",
@@ -3974,12 +4053,12 @@ fn multi_waiver_promotion_offline_import_and_dependency_eligibility() -> Result<
     snap.expires_at_secs = 100_000;
     snap.catalog_digest = compute_catalog_snapshot_digest(&snap)?;
     let snap_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&snap)?,
         &cat_keys,
     );
     let bundle_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
             &t,
             "prod",
@@ -4431,7 +4510,7 @@ fn hierarchy_inheritance_tombstone_cascade_revoked_supersession_and_anchored_res
         trusted_keys: &other_keys,
     }];
     let other_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&other_snap_raw)?,
         &other_keys,
     );
@@ -4494,7 +4573,7 @@ fn offline_bundle_import_enforces_exact_ancestor_sequence_floor_boundary() -> Re
     };
     let mk_verified = |snap: CatalogSnapshot| -> Result<VerifiedCatalogSnapshot, PatchError> {
         let env = sign_envelope(
-            SignatureDomain::ContentManifest,
+            SignatureDomain::PatchCatalogSnapshot,
             encode_catalog_snapshot_payload(&snap)?,
             &cat_keys,
         );
@@ -4503,12 +4582,12 @@ fn offline_bundle_import_enforces_exact_ancestor_sequence_floor_boundary() -> Re
     let mk_bundle =
         |target_channel: &str, snap: CatalogSnapshot| -> Result<OfflineCatalogBundle, PatchError> {
             let snap_env = sign_envelope(
-                SignatureDomain::ContentManifest,
+                SignatureDomain::PatchCatalogSnapshot,
                 encode_catalog_snapshot_payload(&snap)?,
                 &cat_keys,
             );
             let bundle_env = sign_envelope(
-                SignatureDomain::ContentManifest,
+                SignatureDomain::PatchOfflineBundle,
                 encode_offline_bundle_payload(
                     &t,
                     target_channel,
@@ -4936,12 +5015,12 @@ fn equal_sequence_digest_equivocation_and_content_digest_revocation_fail_closed(
     let mk_bundle =
         |target_channel: &str, snap: CatalogSnapshot| -> Result<OfflineCatalogBundle, PatchError> {
             let snap_env = sign_envelope(
-                SignatureDomain::ContentManifest,
+                SignatureDomain::PatchCatalogSnapshot,
                 encode_catalog_snapshot_payload(&snap)?,
                 &cat_keys,
             );
             let bundle_env = sign_envelope(
-                SignatureDomain::ContentManifest,
+                SignatureDomain::PatchOfflineBundle,
                 encode_offline_bundle_payload(
                     &t,
                     target_channel,
@@ -5346,7 +5425,7 @@ fn sibling_channel_equivocation_rejected_and_cross_tenant_isolated() -> Result<(
         let payload = encode_catalog_snapshot_payload(&snap)?;
         let verifier = DeterministicPatchVerifier;
         let keys = signer_keys("sib-cat", 0x11);
-        let env = sign_envelope(SignatureDomain::ContentManifest, payload, &keys);
+        let env = sign_envelope(SignatureDomain::PatchCatalogSnapshot, payload, &keys);
         let signers = [AuthorizedSigner {
             tenant_id: &tenant_id,
             principal_id: &snap.signer_id,
@@ -5404,7 +5483,7 @@ fn sibling_channel_equivocation_rejected_and_cross_tenant_isolated() -> Result<(
     let bundle_keys = signer_keys("sib-bundle", 0x31);
     let cat_keys = signer_keys("sib-cat", 0x11);
     let bundle_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchOfflineBundle,
         bundle_payload,
         &bundle_keys,
     );
@@ -5863,11 +5942,15 @@ fn waivers_for_same_artifact_across_channels_and_snapshots_match_target_scope()
     let keys_a = signer_keys("ot-waiver-a", 0x51);
     let keys_b = signer_keys("ot-waiver-b", 0x61);
     let env_a = sign_envelope(
-        SignatureDomain::TenantAuthorization,
+        SignatureDomain::PatchEmergencyAgeWaiver,
         other_payload.clone(),
         &keys_a,
     );
-    let env_b = sign_envelope(SignatureDomain::TenantAuthorization, other_payload, &keys_b);
+    let env_b = sign_envelope(
+        SignatureDomain::PatchEmergencyAgeWaiver,
+        other_payload,
+        &keys_b,
+    );
     let verifier = DeterministicPatchVerifier;
     let other_signers = [
         AuthorizedSigner {
@@ -6074,12 +6157,12 @@ fn emergency_revocation_quarantine_capacity_warnings_and_revocation_epoch_rotati
     let verifier = DeterministicPatchVerifier;
     let ctx = test_crypto_context(&verifier);
     let snap2_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&snap2_raw)?,
         &cat_keys,
     );
     let bundle_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
             &t,
             "prod",
@@ -6326,12 +6409,12 @@ fn offline_import_binds_target_channel_and_filters_foreign_rules_and_inactive_wa
     let bundle_keys = signer_keys("bound-bundle", 0x81);
     let bundle_signer = principal("bound-bundler")?;
     let snap_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&snap)?,
         &cat_keys,
     );
     let bundle_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
             &t,
             "prod",
@@ -6546,7 +6629,7 @@ fn offline_import_binds_target_channel_and_filters_foreign_rules_and_inactive_wa
         Err(PatchError::InvalidDecisionNotToPatch { .. })
     ));
     let dnp_env = sign_envelope(
-        SignatureDomain::TenantAuthorization,
+        SignatureDomain::PatchDecisionNotToPatch,
         b"{}".to_vec(),
         &dnp_keys,
     );
@@ -6599,7 +6682,7 @@ fn revocation_warning_flags_rotation_boundaries_waiver_start_and_offline_sequenc
             };
             snap.catalog_digest = compute_catalog_snapshot_digest(&snap)?;
             let env = sign_envelope(
-                SignatureDomain::ContentManifest,
+                SignatureDomain::PatchCatalogSnapshot,
                 encode_catalog_snapshot_payload(&snap)?,
                 &cat_keys,
             );
@@ -6731,11 +6814,15 @@ fn revocation_warning_flags_rotation_boundaries_waiver_start_and_offline_sequenc
     };
     let w_payload = encode_emergency_waiver_payload(&exact_waiver)?;
     let w_env_a = sign_envelope(
-        SignatureDomain::TenantAuthorization,
+        SignatureDomain::PatchEmergencyAgeWaiver,
         w_payload.clone(),
         &w_keys_a,
     );
-    let w_env_b = sign_envelope(SignatureDomain::TenantAuthorization, w_payload, &w_keys_b);
+    let w_env_b = sign_envelope(
+        SignatureDomain::PatchEmergencyAgeWaiver,
+        w_payload,
+        &w_keys_b,
+    );
     let approver_a = exact_waiver.approver_a.clone();
     let approver_b = exact_waiver.approver_b.clone();
     let auth_w = [
@@ -6757,12 +6844,12 @@ fn revocation_warning_flags_rotation_boundaries_waiver_start_and_offline_sequenc
     let offline_ch = ReleaseChannel::new("offline-ch", t.clone(), 86_400)?;
     let mut offline_map = BTreeMap::from([(String::from("offline-ch"), offline_ch)]);
     let snap2_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&snap_seq2_raw)?,
         &cat_keys,
     );
     let bun2_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
             &t,
             "offline-ch",
@@ -7174,7 +7261,7 @@ fn ancestor_rotation_preserves_descendant_revocations_and_quarantine_across_all_
         };
         snap.catalog_digest = compute_catalog_snapshot_digest(&snap)?;
         let env = sign_envelope(
-            SignatureDomain::ContentManifest,
+            SignatureDomain::PatchCatalogSnapshot,
             encode_catalog_snapshot_payload(&snap)?,
             &cat_keys,
         );
@@ -7400,11 +7487,15 @@ fn narrative_text_and_identifier_bounds_enforced_at_n_and_n_plus_1()
     };
     let w_payload = encode_emergency_waiver_payload(&waiver_ok)?;
     let w_env_a = sign_envelope(
-        SignatureDomain::TenantAuthorization,
+        SignatureDomain::PatchEmergencyAgeWaiver,
         w_payload.clone(),
         &w_keys_a,
     );
-    let w_env_b = sign_envelope(SignatureDomain::TenantAuthorization, w_payload, &w_keys_b);
+    let w_env_b = sign_envelope(
+        SignatureDomain::PatchEmergencyAgeWaiver,
+        w_payload,
+        &w_keys_b,
+    );
     let wa_a = waiver_ok.approver_a.clone();
     let wa_b = waiver_ok.approver_b.clone();
     let auth_w = [
@@ -7450,7 +7541,7 @@ fn narrative_text_and_identifier_bounds_enforced_at_n_and_n_plus_1()
         expires_at_secs: now + 3_600,
     };
     let d_payload = encode_decision_not_to_patch_payload(&dec_ok)?;
-    let d_env = sign_envelope(SignatureDomain::TenantAuthorization, d_payload, &d_keys);
+    let d_env = sign_envelope(SignatureDomain::PatchDecisionNotToPatch, d_payload, &d_keys);
     let d_owner = dec_ok.owner.clone();
     let auth_d = [AuthorizedSigner {
         tenant_id: &t,
@@ -8093,7 +8184,7 @@ fn decision_waiver_and_version_control_field_boundaries_are_enforced_individuall
     let crypto = test_crypto_context(&verifier);
     let keys = signer_keys("owner-bounds", 0x51);
     let dummy_env = sign_envelope(
-        SignatureDomain::TenantAuthorization,
+        SignatureDomain::PatchDecisionNotToPatch,
         b"dummy".to_vec(),
         &keys,
     );
@@ -8203,12 +8294,12 @@ fn offline_bundle_outer_expiry_enforced_at_promote_and_eligibility_and_sig_prece
     let bundle_signer = principal("exp-bundler")?;
 
     let snap_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&snap)?,
         &cat_keys,
     );
     let bundle_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
             &t,
             "prod",
@@ -8331,7 +8422,7 @@ fn offline_bundle_outer_expiry_enforced_at_promote_and_eligibility_and_sig_prece
     conflicting_snap.catalog_digest = compute_catalog_snapshot_digest(&conflicting_snap)?;
     let forged_keys = signer_keys("forged-bundle", 0xC3);
     let forged_bundle_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
             &t,
             "staging",
@@ -8369,7 +8460,7 @@ fn offline_bundle_outer_expiry_enforced_at_promote_and_eligibility_and_sig_prece
     assert!(matches!(forged_err, Err(PatchError::CryptoPolicy(_))));
 
     let authentic_conflict_bundle_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
             &t,
             "staging",
@@ -8382,7 +8473,7 @@ fn offline_bundle_outer_expiry_enforced_at_promote_and_eligibility_and_sig_prece
         &bundle_keys,
     );
     let authentic_conflict_snap_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&conflicting_snap)?,
         &cat_keys,
     );
@@ -8444,7 +8535,7 @@ fn revocation_rotation_preserves_absent_revocations_accepts_tombstones_and_bound
         };
         snap.catalog_digest = compute_catalog_snapshot_digest(&snap)?;
         let env = sign_envelope(
-            SignatureDomain::ContentManifest,
+            SignatureDomain::PatchCatalogSnapshot,
             encode_catalog_snapshot_payload(&snap)?,
             &cat_keys,
         );
@@ -8949,7 +9040,7 @@ fn revocation_overflow_recovery_via_durable_archive_across_artifact_ids_and_cont
         };
         s.catalog_digest = compute_catalog_snapshot_digest(&s)?;
         let env = sign_envelope(
-            SignatureDomain::ContentManifest,
+            SignatureDomain::PatchCatalogSnapshot,
             encode_catalog_snapshot_payload(&s)?,
             &keys,
         );
@@ -9227,12 +9318,12 @@ fn revocation_overflow_recovery_via_durable_archive_across_artifact_ids_and_cont
         s
     };
     let snap_clean_3_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&snap_clean_3_raw)?,
         &keys,
     );
     let bundle_clean_3_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
             &t,
             "prod",
@@ -9630,7 +9721,7 @@ fn historical_sequence_digest_equivocation_rejected_after_all_live_pins_advance(
             };
             s.catalog_digest = compute_catalog_snapshot_digest(&s)?;
             let env = sign_envelope(
-                SignatureDomain::ContentManifest,
+                SignatureDomain::PatchCatalogSnapshot,
                 encode_catalog_snapshot_payload(&s)?,
                 &keys,
             );
@@ -9743,12 +9834,12 @@ fn offline_import_verifies_signatures_before_sequence_rollback_and_expiry()
     };
     stale_snap.catalog_digest = compute_catalog_snapshot_digest(&stale_snap)?;
     let valid_snap_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&stale_snap)?,
         &catalog_keys,
     );
     let valid_bundle_env = sign_envelope(
-        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
             &t,
             "prod",
@@ -9975,9 +10066,10 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
             field: "observed_sequence_digests",
         })
     );
-    // Full observed_sequence_digests map (4096) rejects promoting a 4097th distinct sequence.
+    // Full observed_sequence_digests map (4096 entries all below candidate floor 5_000)
+    // slides its window cleanly by evicting the oldest entry below the new floor.
     let mut full_seq_state = ReleaseChannel::new("prod", t.clone(), 0)?.snapshot_state();
-    full_seq_state.observed_sequence_digests = full_seq_map;
+    full_seq_state.observed_sequence_digests = full_seq_map.clone();
     let full_seq_ch = ReleaseChannel::restore(full_seq_state.clone(), &t)?;
     let verifier = DeterministicPatchVerifier;
     let keys = signer_keys("fault-inj", 0x44);
@@ -10004,7 +10096,7 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
         };
         s.catalog_digest = compute_catalog_snapshot_digest(&s)?;
         let env = sign_envelope(
-            SignatureDomain::ContentManifest,
+            SignatureDomain::PatchCatalogSnapshot,
             encode_catalog_snapshot_payload(&s)?,
             &keys,
         );
@@ -10015,6 +10107,38 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
     assert_eq!(
         promote_channel_pointer(
             &mut full_seq_channels,
+            "prod",
+            &snap_overflow_seq,
+            10_000,
+            &[]
+        ),
+        Ok(vec![String::from("prod")])
+    );
+    let sliding_snap = full_seq_channels
+        .get("prod")
+        .ok_or_else(|| PatchError::ChannelNotFound {
+            channel_id: String::from("prod"),
+        })?
+        .snapshot_state();
+    assert_eq!(sliding_snap.observed_sequence_digests.len(), 4_096);
+    assert!(!sliding_snap.observed_sequence_digests.contains_key(&1));
+    assert_eq!(
+        sliding_snap.observed_sequence_digests.get(&5_000),
+        Some(&snap_overflow_seq.snapshot().catalog_digest)
+    );
+    // When all 4096 observed entries are >= candidate floor (none evictable), promotion
+    // still fails closed with InvalidField("observed_sequence_digests").
+    let mut unprunable_map = BTreeMap::new();
+    for seq in 10_000..=14_095u64 {
+        unprunable_map.insert(seq, dig1);
+    }
+    let mut unprunable_state = ReleaseChannel::new("prod", t.clone(), 0)?.snapshot_state();
+    unprunable_state.observed_sequence_digests = unprunable_map;
+    let unprunable_ch = ReleaseChannel::restore(unprunable_state, &t)?;
+    let mut unprunable_channels = BTreeMap::from([(String::from("prod"), unprunable_ch)]);
+    assert_eq!(
+        promote_channel_pointer(
+            &mut unprunable_channels,
             "prod",
             &snap_overflow_seq,
             10_000,
@@ -10036,13 +10160,35 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
         ReleaseChannel::restore(equiv_restore_state, &t),
         Err(PatchError::SequenceDigestEquivocation)
     );
-    // Restoring with 4096 observed entries + a new 4097th pinned sequence fails capacity.
+    // Restoring with 4096 observed entries (< 5_000) + a new pinned sequence 5_000 slides
+    // the window cleanly by evicting the oldest entry below the restored floor.
     let mut cap_restore_state = full_seq_state;
     cap_restore_state.pinned_snapshot_id = String::from("s-5000");
     cap_restore_state.pinned_catalog_sequence = 5_000;
     cap_restore_state.pinned_catalog_digest = Some(dig2);
+    let restored_sliding = ReleaseChannel::restore(cap_restore_state, &t)?;
+    assert_eq!(restored_sliding.observed_sequence_digests().len(), 4_096);
+    assert!(
+        !restored_sliding
+            .observed_sequence_digests()
+            .contains_key(&1)
+    );
     assert_eq!(
-        ReleaseChannel::restore(cap_restore_state, &t),
+        restored_sliding.observed_sequence_digests().get(&5_000),
+        Some(&dig2)
+    );
+    // Restoring with 4096 observed entries all >= pinned sequence 5_000 fails capacity.
+    let mut unprunable_restore_state = ReleaseChannel::new("prod", t.clone(), 0)?.snapshot_state();
+    for seq in 10_000..=14_095u64 {
+        unprunable_restore_state
+            .observed_sequence_digests
+            .insert(seq, dig1);
+    }
+    unprunable_restore_state.pinned_snapshot_id = String::from("s-5000");
+    unprunable_restore_state.pinned_catalog_sequence = 5_000;
+    unprunable_restore_state.pinned_catalog_digest = Some(dig2);
+    assert_eq!(
+        ReleaseChannel::restore(unprunable_restore_state, &t),
         Err(PatchError::InvalidField {
             field: "observed_sequence_digests",
         })
@@ -10448,31 +10594,31 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
         ),
         (
             FaultMode::ExportCheckpointMismatch,
-            "exported revocation snapshot checkpoint disagrees with committed checkpoint",
+            "exported revocation snapshot checkpoint disagrees with expected checkpoint",
         ),
         (
             FaultMode::ExportIncompleteSubset,
-            "revocation archive export does not prove complete historical coverage",
+            "exported revocation counts disagree with authenticated checkpoint",
         ),
         (
             FaultMode::ExportExtraArtifactCount,
-            "revocation archive export does not prove complete historical coverage",
+            "exported revocation counts disagree with authenticated checkpoint",
         ),
         (
             FaultMode::ExportExtraDigestCount,
-            "revocation archive export does not prove complete historical coverage",
+            "exported revocation counts disagree with authenticated checkpoint",
         ),
         (
             FaultMode::ExportSubstitutedArtifact,
-            "revocation archive export does not prove complete historical coverage",
+            "exported revocation state digest disagrees with authenticated checkpoint",
         ),
         (
             FaultMode::ExportSubstitutedDigest,
-            "revocation archive export does not prove complete historical coverage",
+            "exported revocation state digest disagrees with authenticated checkpoint",
         ),
         (
             FaultMode::BadCommittedHistoryDigest,
-            "revocation archive state or history digest verification failed",
+            "revocation archive history digest verification failed",
         ),
     ] {
         let fault = FaultArchive {
@@ -10532,7 +10678,7 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
     for (mode, expected_reason) in [
         (
             FaultMode::ExportCheckpointMismatch,
-            "exported revocation snapshot checkpoint disagrees with live checkpoint",
+            "exported revocation snapshot checkpoint disagrees with expected checkpoint",
         ),
         (
             FaultMode::ExportExtraArtifactCount,
@@ -10548,11 +10694,11 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
         ),
         (
             FaultMode::GenesisHistoryDigestMismatch,
-            "revocation archive checkpoint mutated at unchanged generation",
+            "live revocation archive checkpoint disagrees with channel pinned checkpoint",
         ),
         (
             FaultMode::MonotonicSingleCountRegression,
-            "revocation archive checkpoint entry count regressed",
+            "live revocation archive checkpoint disagrees with channel pinned checkpoint",
         ),
     ] {
         fault_read.set(mode);
@@ -10570,9 +10716,41 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
             })
         );
     }
+    // During rotation reconciliation, monotonicity checks distinguish unchanged-generation
+    // mutation from forward-generation entry-count regression.
+    for (mode, expected_reason) in [
+        (
+            FaultMode::GenesisHistoryDigestMismatch,
+            "revocation archive checkpoint mutated at unchanged generation",
+        ),
+        (
+            FaultMode::MonotonicSingleCountRegression,
+            "revocation archive checkpoint entry count regressed",
+        ),
+    ] {
+        fault_read.set(mode);
+        assert_eq!(
+            rotate_channel_revocation_epoch_with_archive(
+                &mut ch_read,
+                "prod",
+                &snap_ok_2,
+                10_000,
+                &[],
+                &empty_arts,
+                &empty_digs,
+                Some(&fault_read),
+            ),
+            Err(PatchError::RevocationArchiveFailed {
+                reason: expected_reason,
+            })
+        );
+    }
 
-    // Legitimate forward advancement in the archive (generation 1 -> 2, higher artifact & digest
-    // counts) while the channel still pins generation 1 MUST pass monotonicity and promote cleanly.
+    // Unpinned forward advancement in the archive (generation 1 -> 2) while the channel still
+    // pins generation 1 MUST be rejected fail-closed on normal promotion (preventing a dishonest
+    // archive from substituting revoked entries while bumping generation). Retrying
+    // rotate_channel_revocation_epoch_with_archive reconciles the interrupted rotation
+    // idempotently and re-pins generation 2, after which normal promotion succeeds.
     fault_read.set(FaultMode::None);
     let pinned_gen1 = ch_read
         .get("prod")
@@ -10581,7 +10759,7 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
             reason: "expected pinned gen1 checkpoint",
         })?;
     let dig_b = munio_crypto::digest::sha256(b"fault-digest-b");
-    let _cp_gen2 = fault_read.inner.commit_revocations(
+    let cp_gen2 = fault_read.inner.commit_revocations(
         &t,
         "prod",
         Some(&pinned_gen1),
@@ -10596,8 +10774,1163 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
             10_000,
             &[],
             Some(&fault_read),
+        ),
+        Err(PatchError::RevocationArchiveFailed {
+            reason: "live revocation archive checkpoint disagrees with channel pinned checkpoint",
+        })
+    );
+    let reconciled = rotate_channel_revocation_epoch_with_archive(
+        &mut ch_read,
+        "prod",
+        &snap_ok_2,
+        10_000,
+        &[],
+        &empty_arts,
+        &empty_digs,
+        Some(&fault_read),
+    )?;
+    assert_eq!(reconciled, vec![String::from("prod")]);
+    assert_eq!(ch_read.get("prod").map(|c| c.revocation_epoch()), Some(2));
+    assert_eq!(
+        ch_read
+            .get("prod")
+            .and_then(|c| c.revocation_archive_checkpoint()),
+        Some(&cp_gen2)
+    );
+    let snap_ok_3 = mk_verified("snap-ok-3", 3)?;
+    assert_eq!(
+        promote_channel_pointer_with_archive(
+            &mut ch_read,
+            "prod",
+            &snap_ok_3,
+            10_000,
+            &[],
+            Some(&fault_read),
         )?,
         vec![String::from("prod")]
+    );
+    Ok(())
+}
+
+#[test]
+fn dishonest_archive_generation_bump_and_interrupted_rotation_reconciliation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let t = tenant();
+    let verifier = DeterministicPatchVerifier;
+    let keys = signer_keys("dishonest-arch", 0x67);
+    let bundle_keys = signer_keys("dishonest-arch-bundle", 0x68);
+    let crypto = test_crypto_context(&verifier);
+    let signer = PrincipalId::parse("svc:catalog-publisher")?;
+    let bundle_signer = PrincipalId::parse("svc:bundle-publisher")?;
+    let auth = [AuthorizedSigner {
+        tenant_id: &t,
+        principal_id: &signer,
+        purpose: SignerPurpose::CatalogSnapshot,
+        trusted_keys: &keys,
+    }];
+    let auth_bundle = [AuthorizedSigner {
+        tenant_id: &t,
+        principal_id: &bundle_signer,
+        purpose: SignerPurpose::OfflineBundle,
+        trusted_keys: &bundle_keys,
+    }];
+
+    let mk_snap_raw = |id: &str,
+                       seq: u64,
+                       art_id: &str,
+                       dig: Sha256Digest|
+     -> Result<CatalogSnapshot, PatchError> {
+        let mut art = sample_artifact(art_id, "curl", "8.11.0", 1_000);
+        art.content_digest = dig;
+        let mut s = CatalogSnapshot {
+            snapshot_id: String::from(id),
+            tenant_id: t.clone(),
+            catalog_sequence: seq,
+            catalog_digest: munio_crypto::digest::sha256(b"placeholder"),
+            created_at_secs: 1_000,
+            expires_at_secs: 100_000,
+            signer_id: signer.clone(),
+            metadata_source: String::from("mirror"),
+            artifacts: BTreeMap::from([(art.artifact_id.clone(), art)]),
+        };
+        s.catalog_digest = compute_catalog_snapshot_digest(&s)?;
+        Ok(s)
+    };
+    let mk_verified = |id: &str,
+                       seq: u64,
+                       art_id: &str,
+                       dig: Sha256Digest|
+     -> Result<VerifiedCatalogSnapshot, PatchError> {
+        let s = mk_snap_raw(id, seq, art_id, dig)?;
+        let env = sign_envelope(
+            SignatureDomain::PatchCatalogSnapshot,
+            encode_catalog_snapshot_payload(&s)?,
+            &keys,
+        );
+        VerifiedCatalogSnapshot::verify(s, &env, &auth, &crypto)
+    };
+
+    // Custom archive that can forge a generation bump substituting a previously revoked artifact
+    // with higher counts and valid state/history digests.
+    struct DishonestArchive {
+        archive_id: String,
+        inner: InMemoryDurableRevocationArchive,
+        forged_override: std::sync::Mutex<Option<RevocationArchiveSnapshot>>,
+        commit_calls: std::sync::atomic::AtomicUsize,
+    }
+    impl DurableRevocationArchive for DishonestArchive {
+        fn archive_id(&self) -> &str {
+            &self.archive_id
+        }
+        fn checkpoint(
+            &self,
+            tenant_id: &TenantId,
+            channel_id: &str,
+        ) -> Result<Option<RevocationArchiveCheckpoint>, PatchError> {
+            let guard =
+                self.forged_override
+                    .lock()
+                    .map_err(|_| PatchError::RevocationArchiveFailed {
+                        reason: "dishonest archive lock poisoned",
+                    })?;
+            if let Some(snap) = guard.as_ref() {
+                return Ok(Some(snap.checkpoint.clone()));
+            }
+            drop(guard);
+            self.inner.checkpoint(tenant_id, channel_id)
+        }
+        fn export_revocations(
+            &self,
+            tenant_id: &TenantId,
+            channel_id: &str,
+        ) -> Result<Option<RevocationArchiveSnapshot>, PatchError> {
+            let guard =
+                self.forged_override
+                    .lock()
+                    .map_err(|_| PatchError::RevocationArchiveFailed {
+                        reason: "dishonest archive lock poisoned",
+                    })?;
+            if let Some(snap) = guard.as_ref() {
+                return Ok(Some(snap.clone()));
+            }
+            drop(guard);
+            self.inner.export_revocations(tenant_id, channel_id)
+        }
+        fn commit_revocations(
+            &self,
+            tenant_id: &TenantId,
+            channel_id: &str,
+            previous_checkpoint: Option<&RevocationArchiveCheckpoint>,
+            revoked_artifacts: &BTreeSet<String>,
+            revoked_content_digests: &BTreeSet<Sha256Digest>,
+        ) -> Result<RevocationArchiveCheckpoint, PatchError> {
+            self.commit_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.commit_revocations(
+                tenant_id,
+                channel_id,
+                previous_checkpoint,
+                revoked_artifacts,
+                revoked_content_digests,
+            )
+        }
+    }
+
+    let dig_rev1 = munio_crypto::digest::sha256(b"revoked-payload-1");
+    let dig_clean = munio_crypto::digest::sha256(b"clean-payload");
+    let dig_decoy1 = munio_crypto::digest::sha256(b"decoy-payload-1");
+    let dig_decoy2 = munio_crypto::digest::sha256(b"decoy-payload-2");
+
+    let arch = DishonestArchive {
+        archive_id: String::from("dishonest-arch"),
+        inner: InMemoryDurableRevocationArchive::new("dishonest-arch")?,
+        forged_override: std::sync::Mutex::new(None),
+        commit_calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let mut channels = BTreeMap::from([(
+        String::from("prod"),
+        ReleaseChannel::new("prod", t.clone(), 0)?,
+    )]);
+    if let Some(ch) = channels.get_mut("prod") {
+        ch.revoked_artifacts.insert(String::from("pkg-rev-1"));
+        ch.revoked_content_digests.insert(dig_rev1);
+    }
+    let snap1 = mk_verified("snap-1", 1, "pkg-clean-1", dig_clean)?;
+    let empty_arts = BTreeSet::new();
+    let empty_digs = BTreeSet::new();
+    let _ = rotate_channel_revocation_epoch_with_archive(
+        &mut channels,
+        "prod",
+        &snap1,
+        10_000,
+        &[],
+        &empty_arts,
+        &empty_digs,
+        Some(&arch),
+    )?;
+    let pinned_gen1 = channels
+        .get("prod")
+        .and_then(|c| c.revocation_archive_checkpoint().cloned())
+        .ok_or(PatchError::RevocationArchiveFailed {
+            reason: "expected pinned gen1",
+        })?;
+
+    // Dishonest archive bumps gen 1 -> gen 2 substituting pkg-rev-1 with decoy-1 & decoy-2.
+    let forged_arts = BTreeSet::from([String::from("decoy-1"), String::from("decoy-2")]);
+    let forged_digs = BTreeSet::from([dig_decoy1, dig_decoy2]);
+    let forged_state_digest =
+        compute_revocation_archive_state_digest(&t, "prod", &forged_arts, &forged_digs)?;
+    let forged_history_digest = compute_revocation_archive_history_digest(
+        "dishonest-arch",
+        &t,
+        "prod",
+        2,
+        Some(pinned_gen1.history_digest),
+        2,
+        2,
+        forged_state_digest,
+    )?;
+    let forged_cp = RevocationArchiveCheckpoint {
+        archive_id: String::from("dishonest-arch"),
+        tenant_id: t.clone(),
+        channel_id: String::from("prod"),
+        generation: 2,
+        artifact_count: 2,
+        digest_count: 2,
+        state_digest: forged_state_digest,
+        history_digest: forged_history_digest,
+    };
+    if let Ok(mut guard) = arch.forged_override.lock() {
+        *guard = Some(RevocationArchiveSnapshot {
+            checkpoint: forged_cp,
+            revoked_artifacts: forged_arts,
+            revoked_content_digests: forged_digs,
+        });
+    }
+
+    // Ordinary promotion, eligibility evaluation, and offline bundle import all reject the
+    // unpinned gen 1 -> gen 2 archive divergence fail-closed.
+    let snap_reintroduced = mk_verified("snap-2", 2, "pkg-rev-1", dig_rev1)?;
+    assert_eq!(
+        promote_channel_pointer_with_archive(
+            &mut channels,
+            "prod",
+            &snap_reintroduced,
+            10_000,
+            &[],
+            Some(&arch),
+        ),
+        Err(PatchError::RevocationArchiveFailed {
+            reason: "live revocation archive checkpoint disagrees with channel pinned checkpoint",
+        })
+    );
+    let ep = EndpointPatchProfile {
+        tenant_id: t.clone(),
+        target_scope: String::from("site:a"),
+        os_family: String::from("linux-debian"),
+        installed_artifacts: BTreeSet::new(),
+    };
+    let elig_ctx = PatchEligibilityContext {
+        rules: &[],
+        waivers: &[],
+        decisions: &[],
+        now_secs: 10_000,
+    };
+    assert_eq!(
+        evaluate_patch_eligibility_with_archive(
+            &snap1,
+            &channels,
+            "prod",
+            &ep,
+            "pkg-clean-1",
+            &elig_ctx,
+            Some(&arch as &dyn DurableRevocationArchive),
+        ),
+        Err(PatchError::RevocationArchiveFailed {
+            reason: "live revocation archive checkpoint disagrees with channel pinned checkpoint",
+        })
+    );
+    let raw_s2 = mk_snap_raw("snap-2", 2, "pkg-clean-2", dig_clean)?;
+    let s2_env = sign_envelope(
+        SignatureDomain::PatchCatalogSnapshot,
+        encode_catalog_snapshot_payload(&raw_s2)?,
+        &keys,
+    );
+    let b2_env = sign_envelope(
+        SignatureDomain::PatchOfflineBundle,
+        encode_offline_bundle_payload(
+            &t,
+            "prod",
+            &raw_s2.snapshot_id,
+            raw_s2.catalog_sequence,
+            raw_s2.expires_at_secs,
+            &raw_s2.catalog_digest,
+            &bundle_signer,
+        )?,
+        &bundle_keys,
+    );
+    let bundle2 = OfflineCatalogBundle {
+        target_channel_id: String::from("prod"),
+        catalog_sequence: raw_s2.catalog_sequence,
+        expires_at_secs: raw_s2.expires_at_secs,
+        declared_catalog_digest: raw_s2.catalog_digest,
+        bundle_signer_id: bundle_signer.clone(),
+        bundle_envelope: b2_env,
+        snapshot_envelope: s2_env,
+        snapshot: raw_s2,
+    };
+    let import_ctx = OfflineBundleImportContext {
+        authorized_bundle_signers: &auth_bundle,
+        authorized_catalog_signers: &auth,
+        crypto: &crypto,
+        now_secs: 10_000,
+        waivers: &[],
+    };
+    assert_eq!(
+        import_offline_catalog_bundle_with_archive(
+            &t,
+            &channels,
+            "prod",
+            bundle2,
+            &import_ctx,
+            Some(&arch),
+        ),
+        Err(PatchError::RevocationArchiveFailed {
+            reason: "live revocation archive checkpoint disagrees with channel pinned checkpoint",
+        })
+    );
+
+    // Clear forged override; test interrupted genesis rotation (None -> gen 1) reconciliation.
+    if let Ok(mut guard) = arch.forged_override.lock() {
+        *guard = None;
+    }
+    let mut gen_channels = BTreeMap::from([(
+        String::from("genesis-ch"),
+        ReleaseChannel::new("genesis-ch", t.clone(), 0)?,
+    )]);
+    if let Some(ch) = gen_channels.get_mut("genesis-ch") {
+        ch.revoked_artifacts.insert(String::from("pkg-gen-rev"));
+        ch.revoked_content_digests.insert(dig_rev1);
+    }
+    // Simulate interrupted genesis commit: archive persisted gen 1, channel still has None.
+    let gen1_cp = arch.inner.commit_revocations(
+        &t,
+        "genesis-ch",
+        None,
+        &BTreeSet::from([String::from("pkg-gen-rev")]),
+        &BTreeSet::from([dig_rev1]),
+    )?;
+    let commits_before = arch.commit_calls.load(std::sync::atomic::Ordering::SeqCst);
+    // Snapshot attempting to re-introduce the reconciled revoked artifact MUST fail closed.
+    let snap_rev_attempt = mk_verified("snap-gen-rev", 1, "pkg-gen-rev", dig_clean)?;
+    assert_eq!(
+        rotate_channel_revocation_epoch_with_archive(
+            &mut gen_channels,
+            "genesis-ch",
+            &snap_rev_attempt,
+            10_000,
+            &[],
+            &empty_arts,
+            &empty_digs,
+            Some(&arch),
+        ),
+        Err(PatchError::ArtifactRevoked {
+            artifact_id: String::from("pkg-gen-rev"),
+        })
+    );
+    // Clean snapshot reconciles genesis-ch idempotently WITHOUT calling commit_revocations again.
+    let snap_gen_clean = mk_verified("snap-gen-clean", 1, "pkg-gen-ok", dig_clean)?;
+    let _ = rotate_channel_revocation_epoch_with_archive(
+        &mut gen_channels,
+        "genesis-ch",
+        &snap_gen_clean,
+        10_000,
+        &[],
+        &empty_arts,
+        &empty_digs,
+        Some(&arch),
+    )?;
+    assert_eq!(
+        arch.commit_calls.load(std::sync::atomic::Ordering::SeqCst),
+        commits_before
+    );
+    assert_eq!(
+        gen_channels
+            .get("genesis-ch")
+            .and_then(|c| c.revocation_archive_checkpoint()),
+        Some(&gen1_cp)
+    );
+    assert_eq!(
+        gen_channels.get("genesis-ch").map(|c| c.revocation_epoch()),
+        Some(1)
+    );
+
+    // Non-genesis archive checkpoint (gen 2) on an unpinned channel MUST fail closed.
+    let mut unpinned_gen2_channels = BTreeMap::from([(
+        String::from("unpinned-bad"),
+        ReleaseChannel::new("unpinned-bad", t.clone(), 0)?,
+    )]);
+    let cp_u1 = arch.inner.commit_revocations(
+        &t,
+        "unpinned-bad",
+        None,
+        &BTreeSet::from([String::from("a1")]),
+        &empty_digs,
+    )?;
+    let _cp_u2 = arch.inner.commit_revocations(
+        &t,
+        "unpinned-bad",
+        Some(&cp_u1),
+        &BTreeSet::from([String::from("a1"), String::from("a2")]),
+        &empty_digs,
+    )?;
+    assert_eq!(
+        rotate_channel_revocation_epoch_with_archive(
+            &mut unpinned_gen2_channels,
+            "unpinned-bad",
+            &snap_gen_clean,
+            10_000,
+            &[],
+            &empty_arts,
+            &empty_digs,
+            Some(&arch),
+        ),
+        Err(PatchError::RevocationArchiveFailed {
+            reason: "unpinned channel cannot reconcile non-genesis revocation archive checkpoint",
+        })
+    );
+
+    // Chained interrupted rotation (gen 1 -> gen 2) reconciles idempotently, rejects snapshots
+    // reintroducing newly archived revocations, and rejects broken history chain or multi-step jumps.
+    if let Some(ch) = channels.get_mut("prod") {
+        ch.revoked_artifacts.insert(String::from("pkg-rev-2"));
+        ch.revoked_content_digests.insert(dig_decoy1);
+    }
+    let cp_prod_gen2 = arch.inner.commit_revocations(
+        &t,
+        "prod",
+        Some(&pinned_gen1),
+        &BTreeSet::from([String::from("pkg-rev-1"), String::from("pkg-rev-2")]),
+        &BTreeSet::from([dig_rev1, dig_decoy1]),
+    )?;
+    let commits_before_gen2 = arch.commit_calls.load(std::sync::atomic::Ordering::SeqCst);
+    let snap_reintro_2 = mk_verified("snap-reintro-2", 2, "pkg-rev-2", dig_clean)?;
+    assert_eq!(
+        rotate_channel_revocation_epoch_with_archive(
+            &mut channels,
+            "prod",
+            &snap_reintro_2,
+            10_000,
+            &[],
+            &empty_arts,
+            &empty_digs,
+            Some(&arch),
+        ),
+        Err(PatchError::ArtifactRevoked {
+            artifact_id: String::from("pkg-rev-2"),
+        })
+    );
+    // Multi-step jump (gen 1 -> gen 3) cannot reconcile.
+    let mut channels_jump = channels.clone();
+    {
+        let jump_arch = InMemoryDurableRevocationArchive::new("dishonest-arch")?;
+        let j1 = jump_arch.commit_revocations(
+            &t,
+            "prod",
+            None,
+            &BTreeSet::from([String::from("pkg-rev-1")]),
+            &BTreeSet::from([dig_rev1]),
+        )?;
+        let j2 = jump_arch.commit_revocations(
+            &t,
+            "prod",
+            Some(&j1),
+            &BTreeSet::from([String::from("pkg-rev-1"), String::from("pkg-rev-2")]),
+            &BTreeSet::from([dig_rev1, dig_decoy1]),
+        )?;
+        let _j3 = jump_arch.commit_revocations(
+            &t,
+            "prod",
+            Some(&j2),
+            &BTreeSet::from([
+                String::from("pkg-rev-1"),
+                String::from("pkg-rev-2"),
+                String::from("pkg-rev-3"),
+            ]),
+            &BTreeSet::from([dig_rev1, dig_decoy1, dig_decoy2]),
+        )?;
+        let snap_clean_2 = mk_verified("snap-clean-2", 2, "pkg-clean-2", dig_clean)?;
+        assert_eq!(
+            rotate_channel_revocation_epoch_with_archive(
+                &mut channels_jump,
+                "prod",
+                &snap_clean_2,
+                10_000,
+                &[],
+                &empty_arts,
+                &empty_digs,
+                Some(&jump_arch),
+            ),
+            Err(PatchError::RevocationArchiveFailed {
+                reason: "live revocation archive checkpoint cannot be reconciled with channel pinned checkpoint",
+            })
+        );
+    }
+    let snap_clean_2 = mk_verified("snap-clean-2", 2, "pkg-clean-2", dig_clean)?;
+    let _ = rotate_channel_revocation_epoch_with_archive(
+        &mut channels,
+        "prod",
+        &snap_clean_2,
+        10_000,
+        &[],
+        &empty_arts,
+        &empty_digs,
+        Some(&arch),
+    )?;
+    assert_eq!(
+        arch.commit_calls.load(std::sync::atomic::Ordering::SeqCst),
+        commits_before_gen2
+    );
+    assert_eq!(
+        channels
+            .get("prod")
+            .and_then(|c| c.revocation_archive_checkpoint()),
+        Some(&cp_prod_gen2)
+    );
+    Ok(())
+}
+
+#[test]
+fn observed_sequence_sliding_window_supports_unbounded_promotions_and_anchored_restore()
+-> Result<(), Box<dyn std::error::Error>> {
+    let t = tenant();
+    let verifier = DeterministicPatchVerifier;
+    let keys = signer_keys("sliding-win", 0x69);
+    let crypto = test_crypto_context(&verifier);
+    let signer = PrincipalId::parse("svc:catalog-publisher")?;
+    let auth = [AuthorizedSigner {
+        tenant_id: &t,
+        principal_id: &signer,
+        purpose: SignerPurpose::CatalogSnapshot,
+        trusted_keys: &keys,
+    }];
+
+    let staging = ReleaseChannel::new("staging", t.clone(), 0)?;
+    let prod = ReleaseChannel::new_child("prod", &staging, 0)?;
+    let mut channels = BTreeMap::from([
+        (String::from("staging"), staging),
+        (String::from("prod"), prod),
+    ]);
+
+    let mut seq1_digest = Sha256Digest::from_bytes([0u8; 32]);
+    let mut seq10_digest = Sha256Digest::from_bytes([0u8; 32]);
+    let mut seq_last_digest = Sha256Digest::from_bytes([0u8; 32]);
+
+    for seq in 1..=4_100u64 {
+        let art = sample_artifact("pkg-rolling", "curl", "8.11.0", 1_000);
+        let mut s = CatalogSnapshot {
+            snapshot_id: format!("snap-{seq}"),
+            tenant_id: t.clone(),
+            catalog_sequence: seq,
+            catalog_digest: Sha256Digest::from_bytes([0u8; 32]),
+            created_at_secs: 1_000,
+            expires_at_secs: 100_000,
+            signer_id: signer.clone(),
+            metadata_source: String::from("mirror"),
+            artifacts: BTreeMap::from([(art.artifact_id.clone(), art)]),
+        };
+        s.catalog_digest = compute_catalog_snapshot_digest(&s)?;
+        if seq == 1 {
+            seq1_digest = s.catalog_digest;
+        } else if seq == 10 {
+            seq10_digest = s.catalog_digest;
+        } else if seq == 4_100 {
+            seq_last_digest = s.catalog_digest;
+        }
+        let env = sign_envelope(
+            SignatureDomain::PatchCatalogSnapshot,
+            encode_catalog_snapshot_payload(&s)?,
+            &keys,
+        );
+        let verified = VerifiedCatalogSnapshot::verify(s, &env, &auth, &crypto)?;
+        let _ = promote_channel_pointer(&mut channels, "staging", &verified, 10_000, &[])?;
+    }
+
+    let staging_state = channels
+        .get("staging")
+        .ok_or_else(|| PatchError::ChannelNotFound {
+            channel_id: String::from("staging"),
+        })?
+        .snapshot_state();
+    assert_eq!(staging_state.pinned_catalog_sequence, 4_100);
+    assert_eq!(staging_state.observed_sequence_digests.len(), 4_096);
+    assert!(!staging_state.observed_sequence_digests.contains_key(&1));
+    assert!(!staging_state.observed_sequence_digests.contains_key(&4));
+    assert!(staging_state.observed_sequence_digests.contains_key(&5));
+    assert_eq!(
+        staging_state.observed_sequence_digests.get(&4_100),
+        Some(&seq_last_digest)
+    );
+
+    let prod_state = channels
+        .get("prod")
+        .ok_or_else(|| PatchError::ChannelNotFound {
+            channel_id: String::from("prod"),
+        })?
+        .snapshot_state();
+    assert_eq!(prod_state.inherited_sequence_floor, 4_100);
+    assert_eq!(prod_state.observed_sequence_digests.len(), 4_096);
+
+    // Anchored restore accepts evicted historical sequences (< min_retained_seq = 5) when
+    // the sliding window is full and seq < restored_floor.
+    let anchor_with_evicted = ChannelMonotonicAnchor {
+        min_sequence_floor: 4_100,
+        min_sequence_floor_digest: Some(seq_last_digest),
+        min_revocation_epoch: 0,
+        required_revoked_artifacts: BTreeSet::new(),
+        required_revoked_content_digests: BTreeSet::new(),
+        required_sequence_digests: BTreeMap::from([(1, seq1_digest), (10, seq10_digest)]),
+        min_revocation_archive_checkpoint: None,
+    };
+    let restored =
+        ReleaseChannel::restore_anchored(staging_state.clone(), &t, &anchor_with_evicted)?;
+    assert_eq!(restored.pinned_catalog_sequence(), 4_100);
+
+    // Deleting an interior retained entry (10) MUST still fail closed with equivocation.
+    let mut hole_state = staging_state.clone();
+    hole_state.observed_sequence_digests.remove(&10);
+    assert_eq!(
+        ReleaseChannel::restore_anchored(hole_state, &t, &anchor_with_evicted),
+        Err(PatchError::SequenceDigestEquivocation)
+    );
+
+    // Non-full map missing a required sequence < floor (seq 1) MUST still fail closed.
+    let mut non_full_state = staging_state;
+    non_full_state.observed_sequence_digests.remove(&5);
+    assert_eq!(
+        ReleaseChannel::restore_anchored(non_full_state, &t, &anchor_with_evicted),
+        Err(PatchError::SequenceDigestEquivocation)
+    );
+    Ok(())
+}
+
+#[test]
+fn offline_bundle_verifies_signatures_before_quarantine_and_rejects_cross_domain_envelopes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let t = tenant();
+    let verifier = DeterministicPatchVerifier;
+    let crypto = test_crypto_context(&verifier);
+    let cat_keys = signer_keys("dom-cat", 0x10);
+    let bun_keys = signer_keys("dom-bun", 0x20);
+    let w_keys_a = signer_keys("dom-wa", 0x30);
+    let w_keys_b = signer_keys("dom-wb", 0x40);
+    let dnp_keys = signer_keys("dom-dnp", 0x50);
+    let forged_keys = signer_keys("dom-forged", 0x60);
+
+    let cat_signer = principal("dom-cat-signer")?;
+    let bun_signer = principal("dom-bun-signer")?;
+    let approver_a = principal("dom-approver-a")?;
+    let approver_b = principal("dom-approver-b")?;
+    let dnp_owner = principal("dom-dnp-owner")?;
+
+    let auth_cat = [AuthorizedSigner {
+        tenant_id: &t,
+        principal_id: &cat_signer,
+        purpose: SignerPurpose::CatalogSnapshot,
+        trusted_keys: &cat_keys,
+    }];
+    let auth_bun = [AuthorizedSigner {
+        tenant_id: &t,
+        principal_id: &bun_signer,
+        purpose: SignerPurpose::OfflineBundle,
+        trusted_keys: &bun_keys,
+    }];
+    let auth_w = [
+        AuthorizedSigner {
+            tenant_id: &t,
+            principal_id: &approver_a,
+            purpose: SignerPurpose::EmergencyAgeWaiver,
+            trusted_keys: &w_keys_a,
+        },
+        AuthorizedSigner {
+            tenant_id: &t,
+            principal_id: &approver_b,
+            purpose: SignerPurpose::EmergencyAgeWaiver,
+            trusted_keys: &w_keys_b,
+        },
+    ];
+    let auth_dnp = [AuthorizedSigner {
+        tenant_id: &t,
+        principal_id: &dnp_owner,
+        purpose: SignerPurpose::DecisionNotToPatch,
+        trusted_keys: &dnp_keys,
+    }];
+
+    let art = sample_artifact("pkg-dom-1", "curl", "8.11.0", 1_000);
+    let mut snap = CatalogSnapshot {
+        snapshot_id: String::from("snap-dom-1"),
+        tenant_id: t.clone(),
+        catalog_sequence: 1,
+        catalog_digest: Sha256Digest::from_bytes([0u8; 32]),
+        created_at_secs: 1_000,
+        expires_at_secs: 100_000,
+        signer_id: cat_signer.clone(),
+        metadata_source: String::from("mirror"),
+        artifacts: BTreeMap::from([(art.artifact_id.clone(), art.clone())]),
+    };
+    snap.catalog_digest = compute_catalog_snapshot_digest(&snap)?;
+    let snap_payload = encode_catalog_snapshot_payload(&snap)?;
+    let valid_snap_env = sign_envelope(
+        SignatureDomain::PatchCatalogSnapshot,
+        snap_payload.clone(),
+        &cat_keys,
+    );
+    let bun_payload = encode_offline_bundle_payload(
+        &t,
+        "prod",
+        &snap.snapshot_id,
+        snap.catalog_sequence,
+        snap.expires_at_secs,
+        &snap.catalog_digest,
+        &bun_signer,
+    )?;
+    let valid_bun_env = sign_envelope(
+        SignatureDomain::PatchOfflineBundle,
+        bun_payload.clone(),
+        &bun_keys,
+    );
+
+    // 1. Quarantined channel + missing channel: forged bundle MUST fail at signature
+    // verification BEFORE revealing ChannelRevocationQuarantined or ChannelNotFound.
+    let mut quarantined_ch = ReleaseChannel::new("prod", t.clone(), 0)?;
+    quarantined_ch.revocation_quarantined = true;
+    let channels = BTreeMap::from([(String::from("prod"), quarantined_ch)]);
+    let import_ctx = OfflineBundleImportContext {
+        authorized_bundle_signers: &auth_bun,
+        authorized_catalog_signers: &auth_cat,
+        crypto: &crypto,
+        now_secs: 10_000,
+        waivers: &[],
+    };
+    let forged_bundle = OfflineCatalogBundle {
+        target_channel_id: String::from("prod"),
+        catalog_sequence: snap.catalog_sequence,
+        expires_at_secs: snap.expires_at_secs,
+        declared_catalog_digest: snap.catalog_digest,
+        bundle_signer_id: bun_signer.clone(),
+        bundle_envelope: sign_envelope(
+            SignatureDomain::PatchOfflineBundle,
+            bun_payload.clone(),
+            &forged_keys,
+        ),
+        snapshot_envelope: valid_snap_env.clone(),
+        snapshot: snap.clone(),
+    };
+    assert!(matches!(
+        import_offline_catalog_bundle(&t, &channels, "prod", forged_bundle.clone(), &import_ctx),
+        Err(PatchError::CryptoPolicy(_))
+    ));
+    let mut forged_missing = forged_bundle;
+    forged_missing.target_channel_id = String::from("nonexistent");
+    assert!(matches!(
+        import_offline_catalog_bundle(&t, &channels, "nonexistent", forged_missing, &import_ctx),
+        Err(PatchError::UnverifiedCatalogSignature | PatchError::CryptoPolicy(_))
+    ));
+    // Validly signed bundle targeting quarantined channel returns ChannelRevocationQuarantined.
+    let valid_bundle = OfflineCatalogBundle {
+        target_channel_id: String::from("prod"),
+        catalog_sequence: snap.catalog_sequence,
+        expires_at_secs: snap.expires_at_secs,
+        declared_catalog_digest: snap.catalog_digest,
+        bundle_signer_id: bun_signer.clone(),
+        bundle_envelope: valid_bun_env,
+        snapshot_envelope: valid_snap_env,
+        snapshot: snap.clone(),
+    };
+    assert_eq!(
+        import_offline_catalog_bundle(&t, &channels, "prod", valid_bundle.clone(), &import_ctx),
+        Err(PatchError::ChannelRevocationQuarantined {
+            channel_id: String::from("prod"),
+        })
+    );
+
+    // 2. Cross-domain signature isolation: legacy domains and sibling patch domains fail closed.
+    for wrong_domain in [
+        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchOfflineBundle,
+    ] {
+        let wrong_env = sign_envelope(wrong_domain, snap_payload.clone(), &cat_keys);
+        assert!(matches!(
+            VerifiedCatalogSnapshot::verify(snap.clone(), &wrong_env, &auth_cat, &crypto),
+            Err(PatchError::CryptoPolicy(_))
+        ));
+    }
+    let clean_channels = BTreeMap::from([(
+        String::from("prod"),
+        ReleaseChannel::new("prod", t.clone(), 0)?,
+    )]);
+    for wrong_domain in [
+        SignatureDomain::ContentManifest,
+        SignatureDomain::PatchCatalogSnapshot,
+    ] {
+        let mut wrong_bundle = valid_bundle.clone();
+        wrong_bundle.bundle_envelope = sign_envelope(wrong_domain, bun_payload.clone(), &bun_keys);
+        assert!(matches!(
+            import_offline_catalog_bundle(&t, &clean_channels, "prod", wrong_bundle, &import_ctx),
+            Err(PatchError::CryptoPolicy(_))
+        ));
+    }
+    let waiver = EmergencyAgeWaiver {
+        tenant_id: t.clone(),
+        channel_id: String::from("prod"),
+        snapshot_id: snap.snapshot_id.clone(),
+        catalog_digest: snap.catalog_digest,
+        artifact_id: art.artifact_id.clone(),
+        content_digest: art.content_digest,
+        approver_a: approver_a.clone(),
+        approver_b: approver_b.clone(),
+        justification: String::from("domain isolation check"),
+        issued_at_secs: 5_000,
+        expires_at_secs: 15_000,
+    };
+    let w_payload = encode_emergency_waiver_payload(&waiver)?;
+    let valid_wa = sign_envelope(
+        SignatureDomain::PatchEmergencyAgeWaiver,
+        w_payload.clone(),
+        &w_keys_a,
+    );
+    let valid_wb = sign_envelope(
+        SignatureDomain::PatchEmergencyAgeWaiver,
+        w_payload.clone(),
+        &w_keys_b,
+    );
+    for wrong_domain in [
+        SignatureDomain::TenantAuthorization,
+        SignatureDomain::PatchDecisionNotToPatch,
+    ] {
+        let bad_wa = sign_envelope(wrong_domain, w_payload.clone(), &w_keys_a);
+        let bad_wb = sign_envelope(wrong_domain, w_payload.clone(), &w_keys_b);
+        assert!(matches!(
+            VerifiedEmergencyAgeWaiver::verify(
+                waiver.clone(),
+                &bad_wa,
+                &valid_wb,
+                &auth_w,
+                &crypto
+            ),
+            Err(PatchError::CryptoPolicy(_))
+        ));
+        assert!(matches!(
+            VerifiedEmergencyAgeWaiver::verify(
+                waiver.clone(),
+                &valid_wa,
+                &bad_wb,
+                &auth_w,
+                &crypto
+            ),
+            Err(PatchError::CryptoPolicy(_))
+        ));
+    }
+    let dnp = DecisionNotToPatch {
+        decision_id: String::from("dnp-dom-1"),
+        tenant_id: t.clone(),
+        artifact_id: art.artifact_id,
+        content_digest: art.content_digest,
+        target_scope: String::from("site:a"),
+        owner: dnp_owner.clone(),
+        justification: String::from("domain isolation check"),
+        compensating_controls: String::from("waf"),
+        issued_at_secs: 5_000,
+        expires_at_secs: 15_000,
+    };
+    let dnp_payload = encode_decision_not_to_patch_payload(&dnp)?;
+    for wrong_domain in [
+        SignatureDomain::TenantAuthorization,
+        SignatureDomain::PatchEmergencyAgeWaiver,
+    ] {
+        let bad_dnp = sign_envelope(wrong_domain, dnp_payload.clone(), &dnp_keys);
+        assert!(matches!(
+            VerifiedDecisionNotToPatch::verify(dnp.clone(), &bad_dnp, &auth_dnp, &crypto),
+            Err(PatchError::CryptoPolicy(_))
+        ));
+    }
+
+    // ReleaseChannel::restore rejects unquarantined state when EITHER pending quarantine set
+    // is independently non-empty.
+    let mut only_pending_artifact = ReleaseChannel::new("prod", t.clone(), 0)?.snapshot_state();
+    only_pending_artifact
+        .pending_quarantined_artifacts
+        .insert(String::from("pkg-pending"));
+    only_pending_artifact.revocation_quarantined = false;
+    assert_eq!(
+        ReleaseChannel::restore(only_pending_artifact, &t),
+        Err(PatchError::InvalidField {
+            field: "revocation_quarantined",
+        })
+    );
+
+    let mut only_pending_digest = ReleaseChannel::new("prod", t.clone(), 0)?.snapshot_state();
+    only_pending_digest
+        .pending_quarantined_digests
+        .insert(Sha256Digest::from_bytes([0x66; 32]));
+    only_pending_digest.revocation_quarantined = false;
+    assert_eq!(
+        ReleaseChannel::restore(only_pending_digest, &t),
+        Err(PatchError::InvalidField {
+            field: "revocation_quarantined",
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn sliding_digest_window_preserves_floor_and_rotation_checks_digest_subset_independently()
+-> Result<(), Box<dyn std::error::Error>> {
+    let t = tenant();
+    let verifier = DeterministicPatchVerifier;
+    let keys = signer_keys("rot-sub", 0x71);
+    let crypto = test_crypto_context(&verifier);
+    let signer = PrincipalId::parse("svc:catalog-publisher")?;
+    let auth = [AuthorizedSigner {
+        tenant_id: &t,
+        principal_id: &signer,
+        purpose: SignerPurpose::CatalogSnapshot,
+        trusted_keys: &keys,
+    }];
+
+    // 1. Sliding window must NOT evict oldest_seq == effective_floor when full.
+    let mut full_at_floor = ReleaseChannel::new("prod", t.clone(), 0)?.snapshot_state();
+    let floor_seq = 5_000u64;
+    let mut digests = BTreeMap::new();
+    for offset in 0..u64::try_from(MAX_CHANNEL_OBSERVED_SEQUENCE_DIGESTS)? {
+        let seq = floor_seq + offset;
+        digests.insert(seq, munio_crypto::digest::sha256(&seq.to_le_bytes()));
+    }
+    full_at_floor.inherited_sequence_floor = floor_seq;
+    full_at_floor.inherited_sequence_floor_digest = digests.get(&floor_seq).copied();
+    full_at_floor.pinned_catalog_sequence = floor_seq - 1;
+    full_at_floor.pinned_catalog_digest =
+        Some(munio_crypto::digest::sha256(b"below-floor-untracked"));
+    full_at_floor.pinned_snapshot_id = String::from("snap-4999");
+    full_at_floor.observed_sequence_digests = digests;
+    assert_eq!(
+        ReleaseChannel::restore(full_at_floor, &t),
+        Err(PatchError::InvalidField {
+            field: "observed_sequence_digests",
+        })
+    );
+
+    // 2. Both reconciled and fresh-commit archive verification reject snapshots that cover
+    //    ALL revoked artifacts while omitting a required revoked content digest.
+    let dig_rev1 = munio_crypto::digest::sha256(b"rot-sub-rev-digest-1");
+    let dig_decoy = munio_crypto::digest::sha256(b"rot-sub-decoy-digest");
+    let dig_clean = munio_crypto::digest::sha256(b"rot-sub-clean-digest");
+
+    let mk_verified = |id: &str, seq: u64| -> Result<VerifiedCatalogSnapshot, PatchError> {
+        let mut art = sample_artifact("pkg-clean", "curl", "8.11.0", 1_000);
+        art.content_digest = dig_clean;
+        let mut s = CatalogSnapshot {
+            snapshot_id: String::from(id),
+            tenant_id: t.clone(),
+            catalog_sequence: seq,
+            catalog_digest: Sha256Digest::from_bytes([0u8; 32]),
+            created_at_secs: 1_000,
+            expires_at_secs: 100_000,
+            signer_id: signer.clone(),
+            metadata_source: String::from("mirror"),
+            artifacts: BTreeMap::from([(art.artifact_id.clone(), art)]),
+        };
+        s.catalog_digest = compute_catalog_snapshot_digest(&s)?;
+        let env = sign_envelope(
+            SignatureDomain::PatchCatalogSnapshot,
+            encode_catalog_snapshot_payload(&s)?,
+            &keys,
+        );
+        VerifiedCatalogSnapshot::verify(s, &env, &auth, &crypto)
+    };
+
+    struct DigestDroppingArchive {
+        archive_id: String,
+        inner: InMemoryDurableRevocationArchive,
+        override_snapshot: std::sync::Mutex<Option<RevocationArchiveSnapshot>>,
+        drop_digest_on_commit: bool,
+        decoy_digest: Sha256Digest,
+    }
+    impl DurableRevocationArchive for DigestDroppingArchive {
+        fn archive_id(&self) -> &str {
+            &self.archive_id
+        }
+        fn checkpoint(
+            &self,
+            tenant_id: &TenantId,
+            channel_id: &str,
+        ) -> Result<Option<RevocationArchiveCheckpoint>, PatchError> {
+            if let Ok(guard) = self.override_snapshot.lock()
+                && let Some(snap) = guard.as_ref()
+            {
+                return Ok(Some(snap.checkpoint.clone()));
+            }
+            self.inner.checkpoint(tenant_id, channel_id)
+        }
+        fn export_revocations(
+            &self,
+            tenant_id: &TenantId,
+            channel_id: &str,
+        ) -> Result<Option<RevocationArchiveSnapshot>, PatchError> {
+            if let Ok(guard) = self.override_snapshot.lock()
+                && let Some(snap) = guard.as_ref()
+            {
+                return Ok(Some(snap.clone()));
+            }
+            self.inner.export_revocations(tenant_id, channel_id)
+        }
+        fn commit_revocations(
+            &self,
+            tenant_id: &TenantId,
+            channel_id: &str,
+            previous_checkpoint: Option<&RevocationArchiveCheckpoint>,
+            revoked_artifacts: &BTreeSet<String>,
+            revoked_content_digests: &BTreeSet<Sha256Digest>,
+        ) -> Result<RevocationArchiveCheckpoint, PatchError> {
+            if self.drop_digest_on_commit {
+                let substituted_digests = BTreeSet::from([self.decoy_digest]);
+                return self.inner.commit_revocations(
+                    tenant_id,
+                    channel_id,
+                    previous_checkpoint,
+                    revoked_artifacts,
+                    &substituted_digests,
+                );
+            }
+            self.inner.commit_revocations(
+                tenant_id,
+                channel_id,
+                previous_checkpoint,
+                revoked_artifacts,
+                revoked_content_digests,
+            )
+        }
+    }
+
+    let snap1 = mk_verified("snap-sub-1", 1)?;
+    let snap2 = mk_verified("snap-sub-2", 2)?;
+    let empty_arts = BTreeSet::new();
+    let empty_digs = BTreeSet::new();
+
+    // 2a. Fresh commit whose export covers all artifacts but omits the revoked digest.
+    let drop_commit_arch = DigestDroppingArchive {
+        archive_id: String::from("drop-commit-arch"),
+        inner: InMemoryDurableRevocationArchive::new("drop-commit-arch")?,
+        override_snapshot: std::sync::Mutex::new(None),
+        drop_digest_on_commit: true,
+        decoy_digest: dig_decoy,
+    };
+    let mut ch_commit = BTreeMap::from([(
+        String::from("prod"),
+        ReleaseChannel::new("prod", t.clone(), 0)?,
+    )]);
+    if let Some(ch) = ch_commit.get_mut("prod") {
+        ch.revoked_artifacts.insert(String::from("pkg-rev-1"));
+        ch.revoked_content_digests.insert(dig_rev1);
+    }
+    assert_eq!(
+        rotate_channel_revocation_epoch_with_archive(
+            &mut ch_commit,
+            "prod",
+            &snap1,
+            10_000,
+            &[],
+            &empty_arts,
+            &empty_digs,
+            Some(&drop_commit_arch),
+        ),
+        Err(PatchError::RevocationArchiveFailed {
+            reason: "revocation archive export does not prove complete historical coverage",
+        })
+    );
+
+    // 2b. Reconciled interrupted rotation whose archive covers all artifacts (pkg-rev-1)
+    //     while dropping the required revoked digest (dig_rev1).
+    let recon_arch = DigestDroppingArchive {
+        archive_id: String::from("drop-recon-arch"),
+        inner: InMemoryDurableRevocationArchive::new("drop-recon-arch")?,
+        override_snapshot: std::sync::Mutex::new(None),
+        drop_digest_on_commit: false,
+        decoy_digest: dig_decoy,
+    };
+    let mut ch_recon = BTreeMap::from([(
+        String::from("prod"),
+        ReleaseChannel::new("prod", t.clone(), 0)?,
+    )]);
+    if let Some(ch) = ch_recon.get_mut("prod") {
+        ch.revoked_artifacts.insert(String::from("pkg-rev-1"));
+        ch.revoked_content_digests.insert(dig_rev1);
+    }
+    let _ = rotate_channel_revocation_epoch_with_archive(
+        &mut ch_recon,
+        "prod",
+        &snap1,
+        10_000,
+        &[],
+        &empty_arts,
+        &empty_digs,
+        Some(&recon_arch),
+    )?;
+    let pinned_gen1 = ch_recon
+        .get("prod")
+        .and_then(|c| c.revocation_archive_checkpoint().cloned())
+        .ok_or(PatchError::RevocationArchiveFailed {
+            reason: "expected pinned gen1 checkpoint",
+        })?;
+    let dig_rev2 = munio_crypto::digest::sha256(b"rot-sub-rev-digest-2");
+    if let Some(ch) = ch_recon.get_mut("prod") {
+        ch.revoked_artifacts.insert(String::from("pkg-rev-2"));
+        ch.revoked_content_digests.insert(dig_rev2);
+    }
+    let recon_arts = BTreeSet::from([String::from("pkg-rev-1"), String::from("pkg-rev-2")]);
+    let recon_digs = BTreeSet::from([dig_decoy, munio_crypto::digest::sha256(b"rot-sub-decoy-2")]);
+    let recon_state =
+        compute_revocation_archive_state_digest(&t, "prod", &recon_arts, &recon_digs)?;
+    let recon_hist = compute_revocation_archive_history_digest(
+        "drop-recon-arch",
+        &t,
+        "prod",
+        2,
+        Some(pinned_gen1.history_digest),
+        2,
+        2,
+        recon_state,
+    )?;
+    if let Ok(mut guard) = recon_arch.override_snapshot.lock() {
+        *guard = Some(RevocationArchiveSnapshot {
+            checkpoint: RevocationArchiveCheckpoint {
+                archive_id: String::from("drop-recon-arch"),
+                tenant_id: t.clone(),
+                channel_id: String::from("prod"),
+                generation: 2,
+                artifact_count: 2,
+                digest_count: 2,
+                state_digest: recon_state,
+                history_digest: recon_hist,
+            },
+            revoked_artifacts: recon_arts,
+            revoked_content_digests: recon_digs,
+        });
+    }
+    assert_eq!(
+        rotate_channel_revocation_epoch_with_archive(
+            &mut ch_recon,
+            "prod",
+            &snap2,
+            10_000,
+            &[],
+            &empty_arts,
+            &empty_digs,
+            Some(&recon_arch),
+        ),
+        Err(PatchError::RevocationArchiveFailed {
+            reason: "interrupted revocation archive checkpoint does not cover all required revocations",
+        })
     );
     Ok(())
 }

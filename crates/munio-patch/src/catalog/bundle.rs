@@ -288,15 +288,17 @@ pub fn import_offline_catalog_bundle(
 /// an archived revocation checkpoint.
 ///
 /// Cryptographic verification of the outer bundle co-signature and embedded snapshot co-signature
-/// runs strictly **before** channel-state-dependent target-channel, digest, sequence-rollback, and
-/// expiration checks so forged bundles cannot probe channel sequence floors via rollback errors.
+/// runs strictly **before** channel-state-dependent existence, tenant, quarantine, target-channel,
+/// digest, sequence-rollback, revocation-archive, and expiration checks so forged bundles cannot
+/// probe channel state, tenant ownership, quarantine status, or sequence floors via state errors.
 ///
 /// # Errors
 ///
-/// Returns [`PatchError`] on inconsistent channel maps, invalid hierarchy, missing channel,
-/// revocation archive failure, signature failure, unauthorized signer, digest mismatch, tenant
-/// mismatch, bundle/snapshot sequence mismatch, sequence rollback, future/expired metadata,
-/// duplicate waivers, attempted un-revocation of a revoked artifact, or release-age gate failure.
+/// Returns [`PatchError`] on inconsistent channel maps, invalid target-channel identifier,
+/// signature failure, unauthorized signer, invalid hierarchy, missing channel, revocation archive
+/// failure, tenant mismatch, channel quarantine, digest mismatch, bundle/snapshot sequence
+/// mismatch, sequence rollback, future/expired metadata, duplicate waivers, attempted
+/// un-revocation of a revoked artifact, or release-age gate failure.
 pub fn import_offline_catalog_bundle_with_archive(
     expected_tenant: &TenantId,
     channels: &BTreeMap<String, ReleaseChannel>,
@@ -305,29 +307,15 @@ pub fn import_offline_catalog_bundle_with_archive(
     context: &OfflineBundleImportContext<'_>,
     revocation_archive: Option<&dyn DurableRevocationArchive>,
 ) -> Result<ImportedOfflineCatalog, PatchError> {
-    let ancestry = resolve_channel_ancestry_with_archive(channels, channel_id, revocation_archive)?;
-    let Some(channel) = channels.get(channel_id) else {
-        return Err(PatchError::ChannelNotFound {
-            channel_id: channel_id.to_owned(),
-        });
-    };
-    if channel.tenant_id != *expected_tenant || bundle.snapshot.tenant_id != *expected_tenant {
-        return Err(PatchError::TenantMismatch);
-    }
-    if ancestry.effective_quarantined {
-        return Err(PatchError::ChannelRevocationQuarantined {
-            channel_id: channel_id.to_owned(),
-        });
-    }
     if !is_valid_catalog_id(&bundle.target_channel_id) {
         return Err(PatchError::InvalidField {
             field: "target_channel_id",
         });
     }
 
-    // Authenticate outer bundle and embedded snapshot signatures BEFORE state-dependent channel,
-    // digest, sequence-rollback, and expiration checks so forged bundles fail authentication
-    // instead of disclosing channel sequence floors.
+    // Authenticate outer bundle and embedded snapshot signatures BEFORE channel lookup, ancestry/
+    // archive reads, tenant ownership, quarantine, digest, sequence-rollback, and expiration
+    // checks so forged bundles fail authentication instead of disclosing channel or tenant state.
     let bundle_payload = encode_offline_bundle_payload(
         expected_tenant,
         &bundle.target_channel_id,
@@ -342,7 +330,7 @@ pub fn import_offline_catalog_bundle_with_archive(
         signer_id: &bundle.bundle_signer_id,
         expected_purpose: SignerPurpose::OfflineBundle,
         expected_payload: &bundle_payload,
-        expected_domain: SignatureDomain::ContentManifest,
+        expected_domain: SignatureDomain::PatchOfflineBundle,
         envelope: &bundle.bundle_envelope,
         authorized_signers: context.authorized_bundle_signers,
         crypto: context.crypto,
@@ -355,6 +343,21 @@ pub fn import_offline_catalog_bundle_with_archive(
         context.crypto,
     )?;
     let snap = verified_snapshot.snapshot();
+
+    let ancestry = resolve_channel_ancestry_with_archive(channels, channel_id, revocation_archive)?;
+    let Some(channel) = channels.get(channel_id) else {
+        return Err(PatchError::ChannelNotFound {
+            channel_id: channel_id.to_owned(),
+        });
+    };
+    if channel.tenant_id != *expected_tenant || snap.tenant_id != *expected_tenant {
+        return Err(PatchError::TenantMismatch);
+    }
+    if ancestry.effective_quarantined {
+        return Err(PatchError::ChannelRevocationQuarantined {
+            channel_id: channel_id.to_owned(),
+        });
+    }
 
     if bundle.target_channel_id != channel.channel_id {
         return Err(PatchError::OfflineBundleChannelMismatch {

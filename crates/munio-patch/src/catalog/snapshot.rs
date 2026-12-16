@@ -676,7 +676,7 @@ impl CatalogSnapshot {
 ///
 /// Constructed exclusively by [`VerifiedCatalogSnapshot::verify`] after structural validation,
 /// canonical digest recomputation, authorized-signer verification, and strict policy-bound
-/// co-signature verification in [`SignatureDomain::ContentManifest`].
+/// co-signature verification in [`SignatureDomain::PatchCatalogSnapshot`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedCatalogSnapshot {
     snapshot: CatalogSnapshot,
@@ -709,7 +709,7 @@ impl VerifiedCatalogSnapshot {
             signer_id: &snapshot.signer_id,
             expected_purpose: SignerPurpose::CatalogSnapshot,
             expected_payload: &payload,
-            expected_domain: SignatureDomain::ContentManifest,
+            expected_domain: SignatureDomain::PatchCatalogSnapshot,
             envelope,
             authorized_signers,
             crypto,

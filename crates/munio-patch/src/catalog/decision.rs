@@ -248,7 +248,7 @@ pub struct VerifiedDecisionNotToPatch {
 
 impl VerifiedDecisionNotToPatch {
     /// Verify `decision` structurally and cryptographically under `decision.owner` in
-    /// [`SignatureDomain::TenantAuthorization`], enforcing a bounded policy lifetime
+    /// [`SignatureDomain::PatchDecisionNotToPatch`], enforcing a bounded policy lifetime
     /// (`expires_at_secs > issued_at_secs` and TTL `<= MAX_DECISION_NOT_TO_PATCH_TTL_SECS`).
     ///
     /// # Errors
@@ -306,7 +306,7 @@ impl VerifiedDecisionNotToPatch {
             signer_id: &decision.owner,
             expected_purpose: SignerPurpose::DecisionNotToPatch,
             expected_payload: &payload,
-            expected_domain: SignatureDomain::TenantAuthorization,
+            expected_domain: SignatureDomain::PatchDecisionNotToPatch,
             envelope,
             authorized_signers: authorized_owners,
             crypto,

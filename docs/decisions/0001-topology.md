@@ -149,6 +149,7 @@ two pure `#![no_std]` modules in `munio-kernel`:
   `munio/01/independent-verifier-authorization`, classified as long-lived governance so `cnsa-2.0`
   permits hash-hedged `cnsa2-mldsa87-slh256s-01` and emits the `reduced-family-diversity` warning)
   from delivery and trust-root governance domains (`SignatureDomain::ALL` expands from 8 to 11).
+
 ### Policy, Three-Way Prune, and Compliance Governance Bounded Context (`munio-policy`) and Kernel Merge Module
 
 Cross-OS GPO-class desired-state policy compilation, fail-closed three-way prune, and compliance
@@ -215,6 +216,15 @@ paired with two pure `#![no_std]` modules in `munio-kernel`:
   failure-rate and success-rate thresholds with zero floating-point arithmetic), cohort accounting,
   monotonic soak clocks, and fail-closed health-signal halts, backed by bounded Kani proofs in
   `ci/gates.toml`.
+- **Dedicated Patch Signature Domains (`munio-crypto::registry::SignatureDomain`):** Four dedicated
+  domains (`PatchCatalogSnapshot` -> `munio/01/patch-catalog-snapshot`, `PatchOfflineBundle` ->
+  `munio/01/patch-offline-bundle`, `PatchDecisionNotToPatch` ->
+  `munio/01/patch-decision-not-to-patch`, and `PatchEmergencyAgeWaiver` ->
+  `munio/01/patch-emergency-age-waiver`; all classified as long-lived governance domains admitting
+  hash-hedged `cnsa2-mldsa87-slh256s-01` under `cnsa-2.0`) isolate signed patch catalogs,
+  air-gapped offline bundles, risk-acceptance decisions, and dual-approver release-age waivers from
+  broad `ContentManifest` and `TenantAuthorization` domains (`SignatureDomain::ALL` expands from 18
+  to 22).
 - **Layer & Dependency Discipline:** `munio-patch` sits strictly at `L3` and depends only downward
   on `L0` (`munio-contracts`), `L1` (`munio-evidence`, `munio-kernel`), and `L2` (`munio-crypto`).
   It carries zero inter-context `L3` edges, zero storage/network/runtime adapter dependencies

@@ -138,7 +138,7 @@ pub struct VerifiedEmergencyAgeWaiver {
 
 impl VerifiedEmergencyAgeWaiver {
     /// Verify `waiver` under two distinct authorized approvers with disjoint key material in
-    /// [`SignatureDomain::TenantAuthorization`], enforcing a bounded policy lifetime
+    /// [`SignatureDomain::PatchEmergencyAgeWaiver`], enforcing a bounded policy lifetime
     /// (`expires_at_secs > issued_at_secs` and TTL `<= MAX_EMERGENCY_WAIVER_TTL_SECS`).
     ///
     /// # Errors
@@ -197,7 +197,7 @@ impl VerifiedEmergencyAgeWaiver {
             signer_id: &waiver.approver_a,
             expected_purpose: SignerPurpose::EmergencyAgeWaiver,
             expected_payload: &payload,
-            expected_domain: SignatureDomain::TenantAuthorization,
+            expected_domain: SignatureDomain::PatchEmergencyAgeWaiver,
             envelope: envelope_a,
             authorized_signers: authorized_approvers,
             crypto,
@@ -207,7 +207,7 @@ impl VerifiedEmergencyAgeWaiver {
             signer_id: &waiver.approver_b,
             expected_purpose: SignerPurpose::EmergencyAgeWaiver,
             expected_payload: &payload,
-            expected_domain: SignatureDomain::TenantAuthorization,
+            expected_domain: SignatureDomain::PatchEmergencyAgeWaiver,
             envelope: envelope_b,
             authorized_signers: authorized_approvers,
             crypto,

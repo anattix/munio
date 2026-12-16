@@ -13,7 +13,8 @@ use crate::error::PatchError;
 
 use super::archive::{
     DurableFloorAnchorCheckpoint, DurableRetiredFloorAnchor, ReclaimedWatermarkPreflightState,
-    RetiredCampaignArchive, VerifiedAnchorFloorCache,
+    RetiredCampaignArchive, SafetyStopRetirementCheck, VerifiedAnchorFloorCache,
+    WatermarkPersistenceOutcome,
 };
 use super::revision::{CampaignRevision, CampaignState};
 use super::{
@@ -949,6 +950,7 @@ impl EndpointExecutionLedger {
     ) -> Result<Self, PatchError> {
         if max_anchored_tenants == 0
             || max_anchored_tenants < self.durable_floor_anchor_checkpoints.len()
+            || max_anchored_tenants < self.verified_anchor_floor_cache.observed_len()
         {
             return Err(PatchError::InvalidField {
                 field: "max_anchored_tenants",
@@ -1172,6 +1174,19 @@ impl EndpointExecutionLedger {
         next_authority: CampaignAuthorityState,
         observed_hwm: Option<u64>,
     ) {
+        self.commit_campaign_authority_with_retirement_check(
+            campaign,
+            next_authority,
+            SafetyStopRetirementCheck::Verified { observed_hwm },
+        );
+    }
+
+    pub(super) fn commit_campaign_authority_with_retirement_check(
+        &mut self,
+        campaign: &CampaignRevision,
+        next_authority: CampaignAuthorityState,
+        check: SafetyStopRetirementCheck,
+    ) {
         let tenant_id = campaign.tenant_id().clone();
         let key = (
             tenant_id.clone(),
@@ -1191,11 +1206,46 @@ impl EndpointExecutionLedger {
                 .entry(tenant_id.clone())
                 .or_insert(0) += 1;
         }
-        let _ = self.persist_reclaimed_watermark_if_room(
-            &tenant_id,
-            campaign.campaign_id(),
-            observed_hwm,
-        );
+        match check {
+            SafetyStopRetirementCheck::Verified { observed_hwm } => {
+                let _ = self.persist_reclaimed_watermark_if_room(
+                    &tenant_id,
+                    campaign.campaign_id(),
+                    observed_hwm,
+                );
+            }
+            SafetyStopRetirementCheck::AnchorLookupFailed {
+                observed_hwm: Some(hwm),
+            } => {
+                let outcome = self.persist_reclaimed_watermark_if_room(
+                    &tenant_id,
+                    campaign.campaign_id(),
+                    Some(hwm),
+                );
+                if outcome == WatermarkPersistenceOutcome::PersistedLocally {
+                    self.last_watermark_persistence_outcome =
+                        WatermarkPersistenceOutcome::PersistedLocallyAfterAnchorError;
+                }
+            }
+            SafetyStopRetirementCheck::AnchorLookupFailed { observed_hwm: None } => {
+                self.deferred_watermark_observations =
+                    self.deferred_watermark_observations.saturating_add(1);
+                self.last_watermark_persistence_outcome =
+                    WatermarkPersistenceOutcome::DeferredAnchorLookupFailed;
+            }
+            SafetyStopRetirementCheck::ArchiveLookupFailed => {
+                self.deferred_watermark_observations =
+                    self.deferred_watermark_observations.saturating_add(1);
+                self.last_watermark_persistence_outcome =
+                    WatermarkPersistenceOutcome::DeferredArchiveLookupFailed;
+            }
+            SafetyStopRetirementCheck::ArchiveRegressionObserved => {
+                self.deferred_watermark_observations =
+                    self.deferred_watermark_observations.saturating_add(1);
+                self.last_watermark_persistence_outcome =
+                    WatermarkPersistenceOutcome::DeferredArchiveRegressionObserved;
+            }
+        }
     }
 
     /// Monotonically synchronize `campaign`'s authoritative epoch, progress generation, active
@@ -1829,7 +1879,14 @@ impl EndpointExecutionLedger {
                 presented_epoch,
             });
         }
-        let observed_hwm = self.check_not_retired(campaign)?;
+        let retirement_check = if next_state.is_terminal() {
+            self.check_not_retired_for_safety_stop(campaign)?
+        } else {
+            SafetyStopRetirementCheck::Verified {
+                observed_hwm: self.check_not_retired(campaign)?,
+            }
+        };
+        let observed_hwm = retirement_check.observed_hwm();
         self.check_revision_digest(campaign)?;
         self.check_campaign_authority_capacity(campaign)?;
         let (
@@ -1923,7 +1980,11 @@ impl EndpointExecutionLedger {
                     campaign,
                     AuthorityTransition::Observe,
                 )?;
-                self.commit_campaign_authority(campaign, next_authority, observed_hwm);
+                self.commit_campaign_authority_with_retirement_check(
+                    campaign,
+                    next_authority,
+                    retirement_check,
+                );
                 return Ok(DeliveryOutcome::Deduplicated);
             }
             if !is_valid_execution_transition(existing.state, next_state) {
@@ -1995,7 +2056,11 @@ impl EndpointExecutionLedger {
                     self.durable_succeeded.insert(target);
                 }
             }
-            self.commit_campaign_authority(campaign, next_authority, observed_hwm);
+            self.commit_campaign_authority_with_retirement_check(
+                campaign,
+                next_authority,
+                retirement_check,
+            );
             return Ok(DeliveryOutcome::Transitioned);
         }
 
@@ -2012,7 +2077,11 @@ impl EndpointExecutionLedger {
                     campaign,
                     AuthorityTransition::Observe,
                 )?;
-                self.commit_campaign_authority(campaign, next_authority, observed_hwm);
+                self.commit_campaign_authority_with_retirement_check(
+                    campaign,
+                    next_authority,
+                    retirement_check,
+                );
                 return Ok(DeliveryOutcome::Deduplicated);
             }
             if !is_valid_execution_transition(tombstone.state, next_state) {
@@ -2039,7 +2108,11 @@ impl EndpointExecutionLedger {
             )?;
             tombstone.state = next_state;
             tombstone.campaign_epoch = presented_epoch;
-            self.commit_campaign_authority(campaign, next_authority, observed_hwm);
+            self.commit_campaign_authority_with_retirement_check(
+                campaign,
+                next_authority,
+                retirement_check,
+            );
             return Ok(DeliveryOutcome::Transitioned);
         }
 
@@ -2140,8 +2213,9 @@ impl EndpointExecutionLedger {
     /// Reads active (non-compacted) entries in `records` only and returns `None` for terminal
     /// records that have been compacted into tombstones via
     /// [`Self::compact_terminal_records_for_tenant`], even though those tombstones continue to
-    /// participate in deduplication, [`Self::len`], [`Self::tombstone_count`], and
-    /// [`Self::derive_active_wave_cohort_counts`].
+    /// participate in deduplication, [`Self::len`], [`Self::tombstone_count`],
+    /// [`Self::derive_active_wave_cohort_counts`], and
+    /// [`super::emit_patch_compliance_evidence_from_ledger`].
     #[must_use]
     pub fn get(
         &self,
@@ -2161,6 +2235,31 @@ impl EndpointExecutionLedger {
             idempotency_key: idempotency_key.to_owned(),
         };
         self.records.get(&key)
+    }
+
+    pub(super) fn get_evidence_outcome(
+        &self,
+        tenant_id: &TenantId,
+        campaign_id: &str,
+        campaign_revision: u64,
+        content_digest: Sha256Digest,
+        endpoint_id: &str,
+        idempotency_key: &str,
+    ) -> Option<(EndpointExecutionState, u64)> {
+        let key = ExecutionKey {
+            tenant_id: tenant_id.clone(),
+            campaign_id: campaign_id.to_owned(),
+            campaign_revision,
+            content_digest,
+            endpoint_id: endpoint_id.to_owned(),
+            idempotency_key: idempotency_key.to_owned(),
+        };
+        if let Some(rec) = self.records.get(&key) {
+            return Some((rec.state, rec.campaign_epoch));
+        }
+        self.terminal_tombstones
+            .get(&key)
+            .map(|tomb| (tomb.state, tomb.campaign_epoch))
     }
 }
 
