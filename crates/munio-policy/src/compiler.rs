@@ -1592,8 +1592,15 @@ pub fn compile_policy_plan(
     }
 
     // Collect contributions per setting key across all matched assignments, enforcing aggregate
-    // and distinct-key bounds prior to bucket allocation.
-    let mut grouped: BTreeMap<String, Vec<CollectedContribution<'_>>> = BTreeMap::new();
+    // and distinct-key bounds prior to bucket allocation. Non-enforced ancestor contributions
+    // strictly above `block_inheritance_depth` are still bounded by `MAX_TOTAL_CONTRIBUTIONS`
+    // and preserved for validation/provenance, but do not consume the per-setting active merge
+    // budget (`MAX_MERGE_CONTRIBUTIONS`).
+    struct SettingContributionBucket<'a> {
+        contribs: Vec<CollectedContribution<'a>>,
+        active_count: usize,
+    }
+    let mut grouped: BTreeMap<String, SettingContributionBucket<'_>> = BTreeMap::new();
     let mut total_contributions: usize = 0;
     for matched in &scope_resolution.matched {
         let (revision, revision_digest) = load_validated_revision(
@@ -1609,6 +1616,12 @@ pub fn compile_policy_plan(
             },
             &mut validated_revisions,
         )?;
+
+        let blocked_by_inheritance = is_blocked_by_inheritance(
+            scope_resolution.block_inheritance_depth,
+            matched.enforced,
+            matched.precedence.scope_depth,
+        );
 
         for (setting_key, setting) in &revision.settings {
             let pin = revision
@@ -1637,16 +1650,25 @@ pub fn compile_policy_plan(
                     found: grouped.len().saturating_add(1),
                 });
             }
-            let bucket = grouped.entry(setting_key.clone()).or_default();
-            if bucket.len() >= MAX_MERGE_CONTRIBUTIONS {
-                return Err(PolicyError::BoundExceeded {
-                    collection: "merge_contributions",
-                    max: MAX_MERGE_CONTRIBUTIONS,
-                    found: bucket.len().saturating_add(1),
-                });
+            let bucket =
+                grouped
+                    .entry(setting_key.clone())
+                    .or_insert_with(|| SettingContributionBucket {
+                        contribs: Vec::new(),
+                        active_count: 0,
+                    });
+            if !blocked_by_inheritance {
+                if bucket.active_count >= MAX_MERGE_CONTRIBUTIONS {
+                    return Err(PolicyError::BoundExceeded {
+                        collection: "merge_contributions",
+                        max: MAX_MERGE_CONTRIBUTIONS,
+                        found: bucket.active_count.saturating_add(1),
+                    });
+                }
+                bucket.active_count = bucket.active_count.saturating_add(1);
             }
             total_contributions = next_total;
-            bucket.push(CollectedContribution {
+            bucket.contribs.push(CollectedContribution {
                 precedence: matched.precedence.clone(),
                 enforced: matched.enforced,
                 policy_id: &matched.policy_id,
@@ -1661,10 +1683,10 @@ pub fn compile_policy_plan(
 
     let mut effective_settings = BTreeMap::new();
     let mut eliminated_settings = BTreeMap::new();
-    for (setting_key, contribs) in grouped {
+    for (setting_key, bucket) in grouped {
         match merge_setting_group(
             &setting_key,
-            &contribs,
+            &bucket.contribs,
             scope_resolution.block_inheritance_depth,
             req.requested_mode,
             verified_auth,
@@ -2582,6 +2604,17 @@ impl<'a> MechanismOwnershipIndex<'a> {
     }
 }
 
+const fn is_blocked_by_inheritance(
+    block_depth: Option<u32>,
+    enforced: bool,
+    scope_depth: u32,
+) -> bool {
+    match block_depth {
+        Some(bd) => !enforced && scope_depth < bd,
+        None => false,
+    }
+}
+
 const fn is_windows_gp_mechanism(mechanism: ResourceMechanism) -> bool {
     matches!(
         mechanism,
@@ -2733,36 +2766,50 @@ fn merge_setting_group(
         }
     }
 
+    // Validate context consistency and duplicate precedence across ALL contributions (including
+    // those eliminated by `block_inheritance`) so malformed or duplicate ancestor assignments are
+    // never silently masked by inheritance blocking.
+    for item in contribs {
+        if item.setting.context != expected_context {
+            return Err(PolicyError::Merge {
+                setting_key: setting_key.to_owned(),
+                source: MergeError::ContextMismatch {
+                    expected: expected_context,
+                    found: item.setting.context,
+                },
+            });
+        }
+    }
+    let mut all_keys: Vec<PrecedenceKey<String>> =
+        contribs.iter().map(|c| c.precedence.clone()).collect();
+    all_keys.sort();
+    for pair in all_keys.windows(2) {
+        if pair[0] == pair[1] {
+            return Err(PolicyError::Merge {
+                setting_key: setting_key.to_owned(),
+                source: MergeError::DuplicatePrecedence,
+            });
+        }
+    }
+
+    // Partition non-enforced contributions strictly above `block_depth` out of the kernel merge
+    // slice so >64 blocked ancestor contributions cannot exhaust `MAX_MERGE_CONTRIBUTIONS` while
+    // preserving full elimination provenance.
+    let mut active_contribs: Vec<&CollectedContribution<'_>> = Vec::with_capacity(contribs.len());
+    let mut preblocked_keys: Vec<PrecedenceKey<String>> = Vec::new();
+    for item in contribs {
+        if is_blocked_by_inheritance(block_depth, item.enforced, item.precedence.scope_depth) {
+            preblocked_keys.push(item.precedence.clone());
+        } else {
+            active_contribs.push(item);
+        }
+    }
+
     // If every contribution in this group is non-enforced above `block_depth`, record total
     // inheritance elimination with full provenance rather than aborting unrelated keys.
-    if let Some(bd) = block_depth
-        && contribs
-            .iter()
-            .all(|c| !c.enforced && c.precedence.scope_depth < bd)
-    {
-        for item in contribs {
-            if item.setting.context != expected_context {
-                return Err(PolicyError::Merge {
-                    setting_key: setting_key.to_owned(),
-                    source: MergeError::ContextMismatch {
-                        expected: expected_context,
-                        found: item.setting.context,
-                    },
-                });
-            }
-        }
-        let mut keys: Vec<PrecedenceKey<String>> =
-            contribs.iter().map(|c| c.precedence.clone()).collect();
-        keys.sort();
-        for pair in keys.windows(2) {
-            if pair[0] == pair[1] {
-                return Err(PolicyError::Merge {
-                    setting_key: setting_key.to_owned(),
-                    source: MergeError::DuplicatePrecedence,
-                });
-            }
-        }
-        let eliminated = keys
+    if active_contribs.is_empty() {
+        preblocked_keys.sort();
+        let eliminated = preblocked_keys
             .into_iter()
             .map(|key| EliminatedContribution {
                 key,
@@ -2780,12 +2827,20 @@ fn merge_setting_group(
         }));
     }
 
+    if active_contribs.len() > MAX_MERGE_CONTRIBUTIONS {
+        return Err(PolicyError::BoundExceeded {
+            collection: "merge_contributions",
+            max: MAX_MERGE_CONTRIBUTIONS,
+            found: active_contribs.len(),
+        });
+    }
+
     let mut compliance_mappings = BTreeSet::new();
     let mut effective_owner = first.setting.owner.clone();
-    let (effective_value, winning_keys, eliminated) =
+    let (effective_value, winning_keys, mut eliminated) =
         match expected_operator {
             MergeOperator::OrderedLastWriter => {
-                let inputs: Vec<Contribution<String, PolicyValue>> = contribs
+                let inputs: Vec<Contribution<String, PolicyValue>> = active_contribs
                     .iter()
                     .map(|c| Contribution {
                         key: c.precedence.clone(),
@@ -2803,8 +2858,15 @@ fn merge_setting_group(
                 (outcome.effective, outcome.winning_keys, outcome.eliminated)
             }
             MergeOperator::DenyOverrides => {
-                let mut inputs = Vec::with_capacity(contribs.len());
                 for c in contribs {
+                    if !matches!(c.setting.value, PolicyValue::Effect(_)) {
+                        return Err(PolicyError::InvalidDocument(format!(
+                            "setting `{setting_key}` requires effect value for deny-overrides"
+                        )));
+                    }
+                }
+                let mut inputs = Vec::with_capacity(active_contribs.len());
+                for c in &active_contribs {
                     let PolicyValue::Effect(eff) = c.setting.value else {
                         return Err(PolicyError::InvalidDocument(format!(
                             "setting `{setting_key}` requires effect value for deny-overrides"
@@ -2831,8 +2893,15 @@ fn merge_setting_group(
                 )
             }
             MergeOperator::Intersection => {
-                let mut inputs = Vec::with_capacity(contribs.len());
                 for c in contribs {
+                    if !matches!(c.setting.value, PolicyValue::StringSet(_)) {
+                        return Err(PolicyError::InvalidDocument(format!(
+                            "setting `{setting_key}` requires string-set value for intersection"
+                        )));
+                    }
+                }
+                let mut inputs = Vec::with_capacity(active_contribs.len());
+                for c in &active_contribs {
                     let PolicyValue::StringSet(set) = &c.setting.value else {
                         return Err(PolicyError::InvalidDocument(format!(
                             "setting `{setting_key}` requires string-set value for intersection"
@@ -2859,8 +2928,15 @@ fn merge_setting_group(
                 )
             }
             MergeOperator::Union => {
-                let mut inputs = Vec::with_capacity(contribs.len());
                 for c in contribs {
+                    if !matches!(c.setting.value, PolicyValue::StringSet(_)) {
+                        return Err(PolicyError::InvalidDocument(format!(
+                            "setting `{setting_key}` requires string-set value for union"
+                        )));
+                    }
+                }
+                let mut inputs = Vec::with_capacity(active_contribs.len());
+                for c in &active_contribs {
                     let PolicyValue::StringSet(set) = &c.setting.value else {
                         return Err(PolicyError::InvalidDocument(format!(
                             "setting `{setting_key}` requires string-set value for union"
@@ -2886,16 +2962,17 @@ fn merge_setting_group(
                 )
             }
             MergeOperator::FirstRootExclusive => {
-                let inputs: Vec<ExclusiveRootContribution<String, String, PolicyValue>> = contribs
-                    .iter()
-                    .map(|c| ExclusiveRootContribution {
-                        key: c.precedence.clone(),
-                        context: c.setting.context,
-                        enforced: c.enforced,
-                        root_owner: c.setting.owner.clone(),
-                        value: c.setting.value.clone(),
-                    })
-                    .collect();
+                let inputs: Vec<ExclusiveRootContribution<String, String, PolicyValue>> =
+                    active_contribs
+                        .iter()
+                        .map(|c| ExclusiveRootContribution {
+                            key: c.precedence.clone(),
+                            context: c.setting.context,
+                            enforced: c.enforced,
+                            root_owner: c.setting.owner.clone(),
+                            value: c.setting.value.clone(),
+                        })
+                        .collect();
                 let outcome = first_root_exclusive(&inputs, expected_context, block_depth)
                     .map_err(|source| PolicyError::Merge {
                         setting_key: setting_key.to_owned(),
@@ -2926,12 +3003,11 @@ fn merge_setting_group(
                         actual_digest.to_hex()
                     )));
                 }
-                let mut inputs = Vec::with_capacity(contribs.len());
                 for c in contribs {
                     let PolicyValue::OrderedRank {
                         partial_order_id: cid,
                         partial_order_digest: cdigest,
-                        rank,
+                        ..
                     } = &c.setting.value
                     else {
                         return Err(PolicyError::InvalidDocument(format!(
@@ -2948,6 +3024,14 @@ fn merge_setting_group(
                             ),
                         });
                     }
+                }
+                let mut inputs = Vec::with_capacity(active_contribs.len());
+                for c in &active_contribs {
+                    let PolicyValue::OrderedRank { rank, .. } = &c.setting.value else {
+                        return Err(PolicyError::InvalidDocument(format!(
+                            "setting `{setting_key}` requires ordered-rank value"
+                        )));
+                    };
                     inputs.push(Contribution {
                         key: c.precedence.clone(),
                         context: c.setting.context,
@@ -2976,6 +3060,18 @@ fn merge_setting_group(
                 )));
             }
         };
+    if !preblocked_keys.is_empty() {
+        eliminated.extend(
+            preblocked_keys
+                .into_iter()
+                .map(|key| EliminatedContribution {
+                    key,
+                    enforced: false,
+                    reason: EliminationReason::BlockedInheritance,
+                }),
+        );
+        eliminated.sort_by(|a, b| a.key.cmp(&b.key));
+    }
 
     let mut contributing_owners = BTreeSet::new();
     let mut winning_revisions = BTreeSet::new();
@@ -12321,6 +12417,182 @@ mod tests {
                 drift_schedule: schedule,
             }),
             Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn blocked_ancestor_contributions_above_merge_cap_do_not_exhaust_active_budget()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let tree = ScopeTree::new(
+            tid.clone(),
+            vec![
+                ScopeNode {
+                    scope_id: "org-root".to_owned(),
+                    tenant_id: tid.clone(),
+                    kind: ScopeKind::Tenant,
+                    parent_id: None,
+                    block_inheritance: false,
+                },
+                ScopeNode {
+                    scope_id: "ou-isolated".to_owned(),
+                    tenant_id: tid.clone(),
+                    kind: ScopeKind::Organization,
+                    parent_id: Some("org-root".to_owned()),
+                    block_inheritance: true,
+                },
+                ScopeNode {
+                    scope_id: "dev-isolated".to_owned(),
+                    tenant_id: tid.clone(),
+                    kind: ScopeKind::Device,
+                    parent_id: Some("ou-isolated".to_owned()),
+                    block_inheritance: false,
+                },
+            ],
+        )?;
+        let schedule = DriftSchedule {
+            interval_seconds: 600,
+            jitter_bps: 500,
+        };
+        let rev_ancestor = single_setting_rev(
+            "pol.ancestor.blocked",
+            1,
+            "setting.blocked.cap",
+            PolicyValue::Bool(false),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "res.blocked.cap",
+        )?;
+        let rev_child = single_setting_rev(
+            "pol.child.active",
+            1,
+            "setting.blocked.cap",
+            PolicyValue::Bool(true),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "res.blocked.cap",
+        )?;
+        let mut revisions = BTreeMap::new();
+        revisions.insert(("pol.ancestor.blocked".to_owned(), 1), rev_ancestor);
+        revisions.insert(("pol.child.active".to_owned(), 1), rev_child);
+
+        // Attach 70 (> MAX_MERGE_CONTRIBUTIONS = 64) non-enforced ancestor assignments above the
+        // `block_inheritance: true` boundary plus 2 active child assignments.
+        let blocked_count = MAX_MERGE_CONTRIBUTIONS + 6;
+        let mut assignments = Vec::with_capacity(blocked_count + 2);
+        for idx in 0..blocked_count {
+            assignments.push(PolicyAssignment {
+                assignment_id: format!("asg.blocked.{idx:03}"),
+                tenant_id: tid.clone(),
+                scope_id: "org-root".to_owned(),
+                link_order: i64::try_from(idx)?,
+                enforced: false,
+                policy_id: "pol.ancestor.blocked".to_owned(),
+                policy_revision: 1,
+                target_predicate: None,
+            });
+        }
+        assignments.push(PolicyAssignment {
+            assignment_id: "asg.child.001".to_owned(),
+            tenant_id: tid.clone(),
+            scope_id: "ou-isolated".to_owned(),
+            link_order: 1,
+            enforced: false,
+            policy_id: "pol.child.active".to_owned(),
+            policy_revision: 1,
+            target_predicate: None,
+        });
+        assignments.push(PolicyAssignment {
+            assignment_id: "asg.child.002".to_owned(),
+            tenant_id: tid.clone(),
+            scope_id: "ou-isolated".to_owned(),
+            link_order: 2,
+            enforced: false,
+            policy_id: "pol.child.active".to_owned(),
+            policy_revision: 1,
+            target_predicate: None,
+        });
+
+        let compiled = compile_policy_plan(&PolicyCompileRequest {
+            tenant_id: tid.clone(),
+            plan_id: "plan.blocked.cap".to_owned(),
+            target_scope_id: "dev-isolated".to_owned(),
+            requested_mode: PolicyLifecycleMode::AuditStage,
+            compile_time_unix: 1_000,
+            auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
+            unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: None,
+            verified_ownership_ledger: None,
+            scope_tree: &tree,
+            assignments: &assignments,
+            revisions: &revisions,
+            pinned_schema_attributes: &BTreeSet::new(),
+            target_facts: &BTreeMap::new(),
+            partial_orders: &BTreeMap::new(),
+            prior_managed_settings: &[],
+            drift_schedule: schedule,
+        })?;
+        let Some(effective) = compiled.effective_settings.get("setting.blocked.cap") else {
+            return Err("expected compiled setting.blocked.cap".into());
+        };
+        assert_eq!(effective.effective_value, PolicyValue::Bool(true));
+        assert_eq!(effective.winning_keys.len(), 1);
+        assert_eq!(effective.winning_keys[0].assignment_id, "asg.child.002");
+        assert_eq!(effective.eliminated.len(), blocked_count + 1);
+        assert_eq!(
+            effective
+                .eliminated
+                .iter()
+                .filter(|e| e.reason == EliminationReason::BlockedInheritance)
+                .count(),
+            blocked_count
+        );
+
+        // When > MAX_MERGE_CONTRIBUTIONS contributions are actually ACTIVE at the child scope,
+        // compilation still fails closed with BoundExceeded on the first overflowing contribution.
+        let mut active_overflow = Vec::with_capacity(MAX_MERGE_CONTRIBUTIONS + 2);
+        for idx in 0..=(MAX_MERGE_CONTRIBUTIONS + 1) {
+            active_overflow.push(PolicyAssignment {
+                assignment_id: format!("asg.active.{idx:03}"),
+                tenant_id: tid.clone(),
+                scope_id: "ou-isolated".to_owned(),
+                link_order: i64::try_from(idx)?,
+                enforced: false,
+                policy_id: "pol.child.active".to_owned(),
+                policy_revision: 1,
+                target_predicate: None,
+            });
+        }
+        assert!(matches!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid,
+                plan_id: "plan.active.cap".to_owned(),
+                target_scope_id: "dev-isolated".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: None,
+                verified_ownership_ledger: None,
+                scope_tree: &tree,
+                assignments: &active_overflow,
+                revisions: &revisions,
+                pinned_schema_attributes: &BTreeSet::new(),
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: &[],
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::BoundExceeded {
+                collection: "merge_contributions",
+                max,
+                found,
+            }) if max == MAX_MERGE_CONTRIBUTIONS && found == MAX_MERGE_CONTRIBUTIONS + 1
         ));
         Ok(())
     }

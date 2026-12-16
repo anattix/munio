@@ -1345,69 +1345,119 @@ mod kani_proofs {
         };
         let res = ordered_last_writer(&input, ctx, block_opt);
 
-        // Canonical oracle independent of `reversed` proves both exact functional semantics
-        // and permutation invariance across `[c0, c1]` vs `[c1, c0]`.
+        // Structurally distinct two-pass authority oracle (independent of `reversed` and distinct
+        // from `ordered_last_writer`'s single-pass filtering):
+        //   Pass 1: apply inheritance blocking (`!enforced && scope_depth < block_depth`).
+        //   Pass 2: compute the shallowest enforced depth among surviving entries, filter out
+        //           deeper entries and same-depth non-enforced entries, then select the winner(s).
         if c0.key == c1.key {
             assert_eq!(res, Err(MergeError::DuplicatePrecedence));
             return;
         }
-        let (lo, hi) = if c0.key < c1.key {
-            (&c0, &c1)
-        } else {
-            (&c1, &c0)
-        };
-        let min_enf_depth = match (lo.enforced, hi.enforced) {
-            (true, _) => Some(lo.key.scope_depth),
-            (false, true) => Some(hi.key.scope_depth),
-            (false, false) => None,
-        };
-        let a_lo = !matches!(block_opt, Some(bd) if !lo.enforced && lo.key.scope_depth < bd)
-            && !matches!(min_enf_depth, Some(ed) if lo.key.scope_depth > ed || (!lo.enforced && lo.key.scope_depth == ed));
-        let a_hi = !matches!(block_opt, Some(bd) if !hi.enforced && hi.key.scope_depth < bd)
-            && !matches!(min_enf_depth, Some(ed) if hi.key.scope_depth > ed || (!hi.enforced && hi.key.scope_depth == ed));
-        let both_enforced = a_lo && lo.enforced && a_hi && hi.enforced;
-        match (both_enforced, a_lo, a_hi) {
-            (_, false, false) => assert_eq!(res, Err(MergeError::EmptyContributions)),
-            (true, true, true) if lo.value != hi.value => {
+        let pair = [c0, c1];
+        let mut after_block = [false; 2];
+        let mut idx = 0;
+        while idx < 2 {
+            let is_blocked = match block_opt {
+                Some(bd) => !pair[idx].enforced && pair[idx].key.scope_depth < bd,
+                None => false,
+            };
+            after_block[idx] = !is_blocked;
+            idx += 1;
+        }
+
+        let mut min_enf_depth: Option<u32> = None;
+        let mut idx = 0;
+        while idx < 2 {
+            if after_block[idx] && pair[idx].enforced {
+                let d = pair[idx].key.scope_depth;
+                min_enf_depth = match min_enf_depth {
+                    Some(cur) if cur <= d => Some(cur),
+                    _ => Some(d),
+                };
+            }
+            idx += 1;
+        }
+
+        let mut survivors = [false; 2];
+        let mut survivor_count: usize = 0;
+        let mut idx = 0;
+        while idx < 2 {
+            if after_block[idx] {
+                let kept = match min_enf_depth {
+                    Some(ed) => {
+                        pair[idx].key.scope_depth < ed
+                            || (pair[idx].enforced && pair[idx].key.scope_depth == ed)
+                    }
+                    None => true,
+                };
+                if kept {
+                    survivors[idx] = true;
+                    survivor_count += 1;
+                }
+            }
+            idx += 1;
+        }
+
+        if survivor_count == 0 {
+            assert_eq!(res, Err(MergeError::EmptyContributions));
+        } else if let Some(ed) = min_enf_depth {
+            // Among survivors, enforced entries at `ed` have highest precedence over any
+            // non-enforced ancestor at `< ed`; multiple enforced entries at `ed` must agree.
+            let mut enf_count: usize = 0;
+            let mut enf_val: Option<u8> = None;
+            let mut conflict = false;
+            let mut idx = 0;
+            while idx < 2 {
+                if survivors[idx] && pair[idx].enforced && pair[idx].key.scope_depth == ed {
+                    enf_count += 1;
+                    match enf_val {
+                        None => enf_val = Some(pair[idx].value),
+                        Some(v) if v != pair[idx].value => conflict = true,
+                        Some(_) => {}
+                    }
+                }
+                idx += 1;
+            }
+            if conflict {
                 assert_eq!(res, Err(MergeError::EnforcedConflict));
+            } else if let (Ok(outcome), Some(expected_val)) = (&res, enf_val) {
+                assert_eq!(outcome.effective, expected_val);
+                assert_eq!(outcome.winning_keys.len(), enf_count);
+                assert_eq!(outcome.eliminated.len(), 2 - enf_count);
+            } else {
+                assert!(false);
             }
-            (true, true, true) => {
-                if let Ok(outcome) = &res {
-                    assert_eq!(outcome.effective, lo.value);
-                    assert_eq!(outcome.winning_keys.len(), 2);
-                    assert_eq!(outcome.eliminated.len(), 0);
-                } else {
-                    assert!(false);
-                }
-            }
-            (_, true, false) => {
-                if let Ok(outcome) = &res {
-                    assert_eq!(outcome.effective, lo.value);
-                    assert_eq!(outcome.winning_keys.len(), 1);
-                    assert_eq!(outcome.eliminated.len(), 1);
-                } else {
-                    assert!(false);
-                }
-            }
-            (_, _, true) => {
-                if let Ok(outcome) = &res {
-                    assert_eq!(outcome.effective, hi.value);
-                    assert_eq!(outcome.winning_keys.len(), 1);
-                    assert_eq!(outcome.eliminated.len(), 1);
-                } else {
-                    assert!(false);
-                }
+        } else {
+            // No surviving enforced entry: pick the surviving entry with maximum PrecedenceKey.
+            let win_idx = if survivors[0] && survivors[1] {
+                if pair[0].key > pair[1].key { 0 } else { 1 }
+            } else if survivors[0] {
+                0
+            } else {
+                1
+            };
+            if let Ok(outcome) = &res {
+                assert_eq!(outcome.effective, pair[win_idx].value);
+                assert_eq!(outcome.winning_keys.len(), 1);
+                assert_eq!(outcome.winning_keys[0], pair[win_idx].key);
+                assert_eq!(outcome.eliminated.len(), 1);
+            } else {
+                assert!(false);
             }
         }
         kani::cover!(
-            lo.enforced
-                && hi.enforced
-                && lo.key.scope_depth < hi.key.scope_depth
-                && lo.value != hi.value,
+            pair[0].enforced
+                && pair[1].enforced
+                && pair[0].key.scope_depth != pair[1].key.scope_depth
+                && pair[0].value != pair[1].value,
             "ordered_last_writer_shallow_enforced_overrides_deeper_enforced"
         );
         kani::cover!(
-            !lo.enforced && hi.enforced && lo.key.scope_depth < hi.key.scope_depth && a_lo,
+            survivors[0]
+                && survivors[1]
+                && pair[0].enforced != pair[1].enforced
+                && pair[0].key.scope_depth != pair[1].key.scope_depth,
             "ordered_last_writer_non_enforced_ancestor_preserved_until_merge"
         );
 
@@ -1501,54 +1551,68 @@ mod kani_proofs {
         };
         let res = ordered_last_writer(&input, ctx, block_opt);
 
-        // Independent authority-derived specification over the 3 contributions.
+        // Structurally distinct two-pass authority oracle over the 3 contributions:
+        //   Pass 1: filter non-enforced entries strictly above `block_opt`.
+        //   Pass 2: compute shallowest enforced depth among Pass-1 survivors, separate enforced
+        //           entries at that depth from non-enforced survivors, then resolve winners.
+        let mut after_block = [false; 3];
+        let mut i = 0;
+        while i < 3 {
+            let blocked = match block_opt {
+                Some(bd) => !cs[i].enforced && cs[i].key.scope_depth < bd,
+                None => false,
+            };
+            after_block[i] = !blocked;
+            i += 1;
+        }
+
         let mut min_enf_depth: Option<u32> = None;
         let mut i = 0;
         while i < 3 {
-            if cs[i].enforced {
+            if after_block[i] && cs[i].enforced {
                 let dep = cs[i].key.scope_depth;
-                min_enf_depth = Some(match min_enf_depth {
-                    Some(cur) if cur < dep => cur,
-                    _ => dep,
-                });
+                min_enf_depth = match min_enf_depth {
+                    Some(cur) if cur <= dep => Some(cur),
+                    _ => Some(dep),
+                };
             }
             i += 1;
         }
 
-        let mut active = [false; 3];
         let mut active_count: usize = 0;
-        let mut enforced_active_count: usize = 0;
+        let mut enforced_at_min_count: usize = 0;
         let mut first_enf_val: Option<u8> = None;
         let mut enf_conflict = false;
         let mut non_enf_ancestor_count: usize = 0;
-        let mut max_active_idx: Option<usize> = None;
+        let mut max_non_enf_idx: Option<usize> = None;
 
         let mut j = 0;
         while j < 3 {
-            let blocked =
-                matches!(block_opt, Some(bd) if !cs[j].enforced && cs[j].key.scope_depth < bd);
-            let overridden = matches!(
-                min_enf_depth,
-                Some(ed) if cs[j].key.scope_depth > ed || (!cs[j].enforced && cs[j].key.scope_depth == ed)
-            );
-            if !blocked && !overridden {
-                active[j] = true;
-                active_count += 1;
-                if cs[j].enforced {
-                    enforced_active_count += 1;
-                    match first_enf_val {
-                        None => first_enf_val = Some(cs[j].value),
-                        Some(v) if v != cs[j].value => enf_conflict = true,
-                        Some(_) => {}
+            if after_block[j] {
+                match min_enf_depth {
+                    Some(ed) => {
+                        if cs[j].enforced && cs[j].key.scope_depth == ed {
+                            active_count += 1;
+                            enforced_at_min_count += 1;
+                            match first_enf_val {
+                                None => first_enf_val = Some(cs[j].value),
+                                Some(v) if v != cs[j].value => enf_conflict = true,
+                                Some(_) => {}
+                            }
+                        } else if !cs[j].enforced && cs[j].key.scope_depth < ed {
+                            active_count += 1;
+                            non_enf_ancestor_count += 1;
+                        }
                     }
-                } else if min_enf_depth.is_some() {
-                    non_enf_ancestor_count += 1;
+                    None => {
+                        active_count += 1;
+                        max_non_enf_idx = Some(match max_non_enf_idx {
+                            None => j,
+                            Some(cur) if cs[j].key > cs[cur].key => j,
+                            Some(cur) => cur,
+                        });
+                    }
                 }
-                max_active_idx = Some(match max_active_idx {
-                    None => j,
-                    Some(cur) if cs[j].key > cs[cur].key => j,
-                    Some(cur) => cur,
-                });
             }
             j += 1;
         }
@@ -1556,31 +1620,31 @@ mod kani_proofs {
         if active_count == 0 {
             assert_eq!(res, Err(MergeError::EmptyContributions));
             kani::cover!(true, "olw3_all_blocked");
-        } else if enforced_active_count > 0 {
+        } else if enforced_at_min_count > 0 {
             if enf_conflict {
                 assert_eq!(res, Err(MergeError::EnforcedConflict));
                 kani::cover!(
-                    non_enf_ancestor_count == 1 && enforced_active_count == 2,
+                    non_enf_ancestor_count == 1 && enforced_at_min_count == 2,
                     "olw3_two_peer_enforced_conflict_over_ancestor"
                 );
             } else if let (Ok(outcome), Some(expected_val)) = (&res, first_enf_val) {
                 assert_eq!(outcome.effective, expected_val);
-                assert_eq!(outcome.winning_keys.len(), enforced_active_count);
-                assert_eq!(outcome.eliminated.len(), 3 - enforced_active_count);
+                assert_eq!(outcome.winning_keys.len(), enforced_at_min_count);
+                assert_eq!(outcome.eliminated.len(), 3 - enforced_at_min_count);
                 kani::cover!(
-                    non_enf_ancestor_count == 1 && enforced_active_count == 2,
+                    non_enf_ancestor_count == 1 && enforced_at_min_count == 2,
                     "olw3_two_peer_enforced_agree_over_ancestor"
                 );
                 kani::cover!(
                     min_enf_depth == Some(0)
                         && (e0 as u8 + e1 as u8 + e2 as u8) >= 2
-                        && enforced_active_count == 1,
+                        && enforced_at_min_count == 1,
                     "olw3_shallow_enforced_overrides_deeper_enforced"
                 );
             } else {
                 assert!(false);
             }
-        } else if let (Ok(outcome), Some(win_idx)) = (&res, max_active_idx) {
+        } else if let (Ok(outcome), Some(win_idx)) = (&res, max_non_enf_idx) {
             assert_eq!(outcome.effective, cs[win_idx].value);
             assert_eq!(outcome.winning_keys.len(), 1);
             assert_eq!(outcome.winning_keys[0], cs[win_idx].key);
@@ -2166,11 +2230,15 @@ mod kani_proofs {
     #[kani::unwind(4)]
     fn kani_merge_first_root_exclusive() {
         let ctx = arbitrary_context();
+        let d0_raw: u8 = kani::any();
+        let d1_raw: u8 = kani::any();
         let r0: u8 = kani::any();
         let r1: u8 = kani::any();
         let v0: u8 = kani::any();
         let v1: u8 = kani::any();
-        kani::assume(r0 < 2 && r1 < 2 && v0 < 2 && v1 < 2);
+        kani::assume(d0_raw < 2 && d1_raw < 2 && r0 < 2 && r1 < 2 && v0 < 2 && v1 < 2);
+        let d0 = u32::from(d0_raw);
+        let d1 = u32::from(d1_raw);
         let enf0: bool = kani::any();
         let enf1: bool = kani::any();
         let block_opt = arbitrary_block_depth_2();
@@ -2178,7 +2246,7 @@ mod kani_proofs {
 
         let c0 = ExclusiveRootContribution {
             key: PrecedenceKey {
-                scope_depth: 0,
+                scope_depth: d0,
                 link_order: 0,
                 assignment_id: 0_u8,
             },
@@ -2189,7 +2257,7 @@ mod kani_proofs {
         };
         let c1 = ExclusiveRootContribution {
             key: PrecedenceKey {
-                scope_depth: 1,
+                scope_depth: d1,
                 link_order: 0,
                 assignment_id: 1_u8,
             },
@@ -2199,22 +2267,35 @@ mod kani_proofs {
             value: v1,
         };
 
-        // Canonical oracle independent of `reversed` proves both exact functional semantics
-        // and permutation invariance across `[c0, c1]` vs `[c1, c0]`.
+        // Structurally distinct two-pass authority oracle independent of `reversed` covering
+        // both cross-depth and competing same-depth enforced roots (`d0 == d1`, `enf0 && enf1`).
         let input = if reversed { [c1, c0] } else { [c0, c1] };
         let res = first_root_exclusive(&input, ctx, block_opt);
 
-        let min_enf_depth: Option<u32> = if enf0 {
-            Some(0)
-        } else if enf1 {
-            Some(1)
-        } else {
-            None
+        let b0 = match block_opt {
+            Some(bd) => !enf0 && d0 < bd,
+            None => false,
         };
-        let a0 = !matches!(block_opt, Some(bd) if !enf0 && 0 < bd)
-            && !matches!(min_enf_depth, Some(ed) if !enf0 && ed == 0);
-        let a1 = !matches!(block_opt, Some(bd) if !enf1 && 1 < bd)
-            && !matches!(min_enf_depth, Some(ed) if 1 > ed || (!enf1 && 1 == ed));
+        let b1 = match block_opt {
+            Some(bd) => !enf1 && d1 < bd,
+            None => false,
+        };
+        let min_enf_depth: Option<u32> = match (!b0 && enf0, !b1 && enf1) {
+            (true, true) => Some(if d0 <= d1 { d0 } else { d1 }),
+            (true, false) => Some(d0),
+            (false, true) => Some(d1),
+            (false, false) => None,
+        };
+        let a0 = !b0
+            && match min_enf_depth {
+                Some(ed) => d0 < ed || (enf0 && d0 == ed),
+                None => true,
+            };
+        let a1 = !b1
+            && match min_enf_depth {
+                Some(ed) => d1 < ed || (enf1 && d1 == ed),
+                None => true,
+            };
 
         match (a0, a1) {
             (false, false) => {
@@ -2235,10 +2316,10 @@ mod kani_proofs {
                         && eliminated.len() == 1
                 ));
                 kani::cover!(
-                    enf0 && enf1 && r0 != r1,
+                    enf0 && enf1 && d0 < d1 && r0 != r1,
                     "first_root_shallow_enforced_overrides_deeper_enforced_root"
                 );
-                kani::cover!(true, "first_root_single_ancestor");
+                kani::cover!(true, "first_root_single_c0");
             }
             (false, true) => {
                 assert!(matches!(
@@ -2253,15 +2334,27 @@ mod kani_proofs {
                         && winning_keys.len() == 1
                         && eliminated.len() == 1
                 ));
-                kani::cover!(true, "first_root_single_descendant");
+                kani::cover!(
+                    enf0 && enf1 && d1 < d0 && r0 != r1,
+                    "first_root_shallow_enforced_c1_overrides_deeper_enforced_c0"
+                );
+                kani::cover!(true, "first_root_single_c1");
             }
             (true, true) => {
                 if r0 != r1 {
                     assert_eq!(res, Err(MergeError::CompetingExclusiveRoot));
                     kani::cover!(true, "competing_root_rejected");
+                    kani::cover!(
+                        d0 == d1 && enf0 && enf1,
+                        "competing_same_depth_enforced_roots_rejected"
+                    );
                 } else if v0 != v1 {
                     assert_eq!(res, Err(MergeError::ConflictingRootValue));
                     kani::cover!(true, "conflicting_same_root_value_rejected");
+                    kani::cover!(
+                        d0 == d1 && enf0 && enf1,
+                        "conflicting_same_depth_enforced_same_root_rejected"
+                    );
                 } else {
                     assert!(matches!(
                         &res,

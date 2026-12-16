@@ -2512,7 +2512,12 @@ pub enum ErasureOutcome {
         hold_id: String,
     },
     /// Retention period is still active or audit immutability applies; erase PII by
-    /// pseudonymization only while preserving the immutable audit chain.
+    /// pseudonymization only while preserving the immutable audit chain, and only after
+    /// re-verifying `execution_fence` immediately before pseudonymization.
+    ///
+    /// Note that [`ErasureExecutionFence::verify_before_erasure`] enforces pre-execution authority
+    /// freshness and expiration checks; durable storage adapters must additionally coordinate
+    /// authority checks with storage mutation via transactional fencing or leases.
     PseudonymizeOnly {
         /// Effective longest retention period in days.
         effective_retention_days: u32,
@@ -2522,6 +2527,11 @@ pub enum ErasureOutcome {
         /// least one active obligation declares `audit_immutable == true`, distinguishing
         /// immutability provenance from longest-retention provenance.
         immutability_obligation_id: Option<String>,
+        /// Sealed pre-execution fence that MUST be verified via
+        /// [`ErasureExecutionFence::verify_before_erasure`] against
+        /// [`LegalHoldCurrentnessAuthority`] and [`RetentionProvenanceCurrentnessAuthority`]
+        /// immediately before executing pseudonymization.
+        execution_fence: ErasureExecutionFence,
     },
     /// Retention period has elapsed with no legal hold and no immutability lock; full erasure
     /// allowed only after re-verifying `execution_fence` immediately before destructive storage
@@ -2741,48 +2751,51 @@ pub fn arbitrate_retention_and_erasure(
         });
     }
 
+    let legal_hold_expires_at_epoch_seconds = legal_hold_snapshot.expires_at_epoch_seconds();
+    let legal_hold_freshness_deadline_epoch_seconds = legal_hold_snapshot
+        .attested_at_epoch_seconds()
+        .saturating_add(MAX_ERASURE_LEGAL_HOLD_AGE_SECS);
+    let retention_expires_at_epoch_seconds = retention_provenance.expires_at_epoch_seconds();
+    let valid_until_epoch_seconds = legal_hold_expires_at_epoch_seconds
+        .min(legal_hold_freshness_deadline_epoch_seconds)
+        .min(retention_expires_at_epoch_seconds);
+    if now_epoch_seconds >= valid_until_epoch_seconds {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "erasure authorization for `{}` expired at epoch {} (legal_hold_expires={}, legal_hold_freshness_deadline={}, retention_expires={})",
+            context.subject_id,
+            valid_until_epoch_seconds,
+            legal_hold_expires_at_epoch_seconds,
+            legal_hold_freshness_deadline_epoch_seconds,
+            retention_expires_at_epoch_seconds
+        )));
+    }
+    let execution_fence = ErasureExecutionFence {
+        tenant_id: context.tenant_id.clone(),
+        subject_id: context.subject_id.clone(),
+        snapshot_id: legal_hold_snapshot.snapshot_id().to_owned(),
+        generation: legal_hold_snapshot.generation(),
+        snapshot_payload_digest: legal_hold_snapshot.payload_digest(),
+        legal_hold_expires_at_epoch_seconds,
+        legal_hold_freshness_deadline_epoch_seconds,
+        retention_snapshot_id: retention_provenance.snapshot_id().to_owned(),
+        retention_generation: retention_provenance.generation(),
+        retention_payload_digest: retention_provenance.payload_digest(),
+        retention_expires_at_epoch_seconds,
+        arbitrated_at_epoch_seconds: now_epoch_seconds,
+        valid_until_epoch_seconds,
+    };
+
     if record_age_days < longest_days || immutability_obligation.is_some() {
         Ok(ErasureOutcome::PseudonymizeOnly {
             effective_retention_days: longest_days,
             governing_obligation_id: governing_id.to_owned(),
             immutability_obligation_id: immutability_obligation.map(str::to_owned),
+            execution_fence,
         })
     } else {
-        let legal_hold_expires_at_epoch_seconds = legal_hold_snapshot.expires_at_epoch_seconds();
-        let legal_hold_freshness_deadline_epoch_seconds = legal_hold_snapshot
-            .attested_at_epoch_seconds()
-            .saturating_add(MAX_ERASURE_LEGAL_HOLD_AGE_SECS);
-        let retention_expires_at_epoch_seconds = retention_provenance.expires_at_epoch_seconds();
-        let valid_until_epoch_seconds = legal_hold_expires_at_epoch_seconds
-            .min(legal_hold_freshness_deadline_epoch_seconds)
-            .min(retention_expires_at_epoch_seconds);
-        if now_epoch_seconds >= valid_until_epoch_seconds {
-            return Err(PolicyError::ComplianceAdmissionDenied(format!(
-                "erasure authorization for `{}` expired at epoch {} (legal_hold_expires={}, legal_hold_freshness_deadline={}, retention_expires={})",
-                context.subject_id,
-                valid_until_epoch_seconds,
-                legal_hold_expires_at_epoch_seconds,
-                legal_hold_freshness_deadline_epoch_seconds,
-                retention_expires_at_epoch_seconds
-            )));
-        }
         Ok(ErasureOutcome::PermittedErasure {
             effective_retention_days: longest_days,
-            execution_fence: ErasureExecutionFence {
-                tenant_id: context.tenant_id.clone(),
-                subject_id: context.subject_id.clone(),
-                snapshot_id: legal_hold_snapshot.snapshot_id().to_owned(),
-                generation: legal_hold_snapshot.generation(),
-                snapshot_payload_digest: legal_hold_snapshot.payload_digest(),
-                legal_hold_expires_at_epoch_seconds,
-                legal_hold_freshness_deadline_epoch_seconds,
-                retention_snapshot_id: retention_provenance.snapshot_id().to_owned(),
-                retention_generation: retention_provenance.generation(),
-                retention_payload_digest: retention_provenance.payload_digest(),
-                retention_expires_at_epoch_seconds,
-                arbitrated_at_epoch_seconds: now_epoch_seconds,
-                valid_until_epoch_seconds,
-            },
+            execution_fence,
         })
     }
 }
@@ -3875,7 +3888,8 @@ pub fn export_oscal_1_2_assessment_results(
     let mut reviewed_controls_by_framework: BTreeMap<(String, String), BTreeSet<String>> =
         BTreeMap::new();
     let mut inventory_items_by_uuid: BTreeMap<String, String> = BTreeMap::new();
-    let mut objectives_by_check_id: BTreeMap<String, BTreeSet<(String, String, String)>> =
+    type PackCheckObjectiveEntry = (String, BTreeSet<(String, String, String)>);
+    let mut objectives_by_pack_check: BTreeMap<(String, String), PackCheckObjectiveEntry> =
         BTreeMap::new();
 
     for chk in sorted_checks {
@@ -3948,6 +3962,10 @@ pub fn export_oscal_1_2_assessment_results(
             });
         }
         let sorted_mappings = canonicalize_control_mappings(&chk.mappings, &chk.record_id)?;
+        let objective_id = format!(
+            "obj-{}",
+            derive_oscal_uuid("objective", &[chk.pack_id.as_str(), chk.check_id.as_str()])?
+        );
         for m in &sorted_mappings {
             for (field, val) in [
                 ("mappings.framework", m.framework.as_str()),
@@ -3985,9 +4003,10 @@ pub fn export_oscal_1_2_assessment_results(
                 .entry((m.framework.clone(), m.framework_version.clone()))
                 .or_default()
                 .insert(m.control_id.clone());
-            objectives_by_check_id
-                .entry(chk.check_id.clone())
-                .or_default()
+            objectives_by_pack_check
+                .entry((chk.pack_id.clone(), chk.check_id.clone()))
+                .or_insert_with(|| (objective_id.clone(), BTreeSet::new()))
+                .1
                 .insert((
                     m.control_id.clone(),
                     m.framework.clone(),
@@ -4116,10 +4135,7 @@ pub fn export_oscal_1_2_assessment_results(
             "type".to_owned(),
             JsonValue::String("objective-id".to_owned()),
         );
-        target.insert(
-            "target-id".to_owned(),
-            JsonValue::String(chk.check_id.clone()),
-        );
+        target.insert("target-id".to_owned(), JsonValue::String(objective_id));
         target.insert("status".to_owned(), JsonValue::Object(status_obj));
 
         let mut obs_link = BTreeMap::new();
@@ -4227,15 +4243,15 @@ pub fn export_oscal_1_2_assessment_results(
         .collect();
 
     let mut objectives_and_methods: Vec<JsonValue> =
-        Vec::with_capacity(objectives_by_check_id.len());
-    for (check_id, mapped_controls) in objectives_by_check_id {
+        Vec::with_capacity(objectives_by_pack_check.len());
+    for ((pack_id, check_id), (objective_id, mapped_controls)) in objectives_by_pack_check {
         let Some((primary_control_id, primary_framework, primary_framework_version)) =
             mapped_controls.iter().next()
         else {
             continue;
         };
         let mut objective_part = BTreeMap::new();
-        objective_part.insert("id".to_owned(), JsonValue::String(check_id.clone()));
+        objective_part.insert("id".to_owned(), JsonValue::String(objective_id));
         objective_part.insert(
             "name".to_owned(),
             JsonValue::String("assessment-objective".to_owned()),
@@ -4243,9 +4259,22 @@ pub fn export_oscal_1_2_assessment_results(
         objective_part.insert(
             "prose".to_owned(),
             JsonValue::String(format!(
-                "Local assessment objective for compliance check {check_id} mapped to {primary_framework} {primary_framework_version} {primary_control_id}."
+                "Local assessment objective for pack {pack_id} compliance check {check_id} mapped to {primary_framework} {primary_framework_version} {primary_control_id}."
             )),
         );
+
+        let mut props = vec![
+            oscal_prop("pack-id", pack_id.clone()),
+            oscal_prop("check-id", check_id.clone()),
+            oscal_prop("framework", primary_framework.clone()),
+            oscal_prop("framework-version", primary_framework_version.clone()),
+        ];
+        for (control_id, framework, framework_version) in &mapped_controls {
+            props.push(oscal_prop(
+                "mapped-control",
+                format!("{framework}/{framework_version}/{control_id}"),
+            ));
+        }
 
         let mut local_objective = BTreeMap::new();
         local_objective.insert(
@@ -4255,17 +4284,10 @@ pub fn export_oscal_1_2_assessment_results(
         local_objective.insert(
             "description".to_owned(),
             JsonValue::String(format!(
-                "Assessment objective definition for check {check_id}."
+                "Assessment objective definition for pack {pack_id} check {check_id}."
             )),
         );
-        local_objective.insert(
-            "props".to_owned(),
-            JsonValue::Array(vec![
-                oscal_prop("check-id", check_id),
-                oscal_prop("framework", primary_framework.clone()),
-                oscal_prop("framework-version", primary_framework_version.clone()),
-            ]),
-        );
+        local_objective.insert("props".to_owned(), JsonValue::Array(props));
         local_objective.insert(
             "parts".to_owned(),
             JsonValue::Array(vec![JsonValue::Object(objective_part)]),
@@ -5114,7 +5136,13 @@ mod tests {
             assert!(!require_json_str(obj, "description")?.is_empty());
             let _ = validate_oscal_props(
                 require_json_arr(obj, "props")?,
-                &["check-id", "framework", "framework-version"],
+                &[
+                    "pack-id",
+                    "check-id",
+                    "framework",
+                    "framework-version",
+                    "mapped-control",
+                ],
             )?;
             let parts = require_json_arr(obj, "parts")?;
             assert_eq!(parts.len(), 1);
@@ -5900,21 +5928,36 @@ mod tests {
         let prov_500 =
             verified_retention_provenance(tenant_a(), "dataset-audit-2026", obligations, 500)?;
         let ret_auth_500 = retention_authority_with_snapshot(&prov_500)?;
-        assert_eq!(
-            arbitrate_retention_and_erasure(
-                &ctx,
-                &prov_500,
-                &ret_auth_500,
-                &empty_snapshot,
-                &empty_authority,
-                TEST_NOW_EPOCH,
-            ),
-            Ok(ErasureOutcome::PseudonymizeOnly {
-                effective_retention_days: 1095,
-                governing_obligation_id: "hds.audit".to_owned(),
-                immutability_obligation_id: Some("hds.audit".to_owned()),
-            })
-        );
+        let pseudo_500 = arbitrate_retention_and_erasure(
+            &ctx,
+            &prov_500,
+            &ret_auth_500,
+            &empty_snapshot,
+            &empty_authority,
+            TEST_NOW_EPOCH,
+        )?;
+        match pseudo_500 {
+            ErasureOutcome::PseudonymizeOnly {
+                effective_retention_days,
+                governing_obligation_id,
+                immutability_obligation_id,
+                execution_fence,
+            } => {
+                assert_eq!(effective_retention_days, 1095);
+                assert_eq!(governing_obligation_id, "hds.audit");
+                assert_eq!(immutability_obligation_id.as_deref(), Some("hds.audit"));
+                assert_eq!(execution_fence.tenant_id(), &tenant_a());
+                assert_eq!(execution_fence.subject_id(), "dataset-audit-2026");
+                assert!(
+                    execution_fence
+                        .verify_before_erasure(&empty_authority, &ret_auth_500, TEST_NOW_EPOCH)
+                        .is_ok()
+                );
+            }
+            other => {
+                return Err(format!("expected PseudonymizeOnly, got {other:?}").into());
+            }
+        }
 
         let mutable_only = vec![RetentionObligation {
             obligation_id: "short.mutable".to_owned(),
@@ -6639,7 +6682,7 @@ mod tests {
         let prov_tied_100 =
             verified_retention_provenance(tenant_a(), "dataset-audit-2026", tied_obs.clone(), 100)?;
         let ret_auth_tied_100 = retention_authority_with_snapshot(&prov_tied_100)?;
-        assert_eq!(
+        assert!(matches!(
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
                 &prov_tied_100,
@@ -6650,10 +6693,11 @@ mod tests {
             ),
             Ok(ErasureOutcome::PseudonymizeOnly {
                 effective_retention_days: 365,
-                governing_obligation_id: "ob.a".to_owned(),
+                governing_obligation_id,
                 immutability_obligation_id: None,
-            })
-        );
+                ..
+            }) if governing_obligation_id == "ob.a"
+        ));
         // Invalid hold_id rejected; inactive hold ignored; larger active hold does not replace smaller
         let forged_bad_hold_snap = VerifiedLegalHoldSnapshot {
             holds: vec![LegalHold {
@@ -7343,7 +7387,7 @@ mod tests {
             100,
         )?;
         let ret_auth_ba = retention_authority_with_snapshot(&prov_ba)?;
-        assert_eq!(
+        assert!(matches!(
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
                 &prov_ba,
@@ -7354,10 +7398,11 @@ mod tests {
             )?,
             ErasureOutcome::PseudonymizeOnly {
                 effective_retention_days: 365,
-                governing_obligation_id: "alpha.ret".to_owned(),
+                governing_obligation_id,
                 immutability_obligation_id: None,
-            }
-        );
+                ..
+            } if governing_obligation_id == "alpha.ret"
+        ));
         let prov_ab = verified_retention_provenance(
             tenant_a(),
             "dataset-audit-2026",
@@ -7365,7 +7410,7 @@ mod tests {
             100,
         )?;
         let ret_auth_ab = retention_authority_with_snapshot(&prov_ab)?;
-        assert_eq!(
+        assert!(matches!(
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
                 &prov_ab,
@@ -7376,10 +7421,11 @@ mod tests {
             )?,
             ErasureOutcome::PseudonymizeOnly {
                 effective_retention_days: 365,
-                governing_obligation_id: "alpha.ret".to_owned(),
+                governing_obligation_id,
                 immutability_obligation_id: None,
-            }
-        );
+                ..
+            } if governing_obligation_id == "alpha.ret"
+        ));
         let prov_elapsed =
             verified_retention_provenance(tenant_a(), "dataset-audit-2026", vec![ob_b], 365)?;
         let ret_auth_elapsed = retention_authority_with_snapshot(&prov_elapsed)?;
@@ -7420,11 +7466,6 @@ mod tests {
             min_retention_days: 90,
             audit_immutable: true,
         };
-        let expected_elapsed_immut = ErasureOutcome::PseudonymizeOnly {
-            effective_retention_days: 1095,
-            governing_obligation_id: "long.mutable".to_owned(),
-            immutability_obligation_id: Some("a.immutable".to_owned()),
-        };
         let prov_immut_1 = verified_retention_provenance(
             tenant_a(),
             "dataset-audit-2026",
@@ -7432,7 +7473,7 @@ mod tests {
             2000,
         )?;
         let ret_auth_immut_1 = retention_authority_with_snapshot(&prov_immut_1)?;
-        assert_eq!(
+        assert!(matches!(
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
                 &prov_immut_1,
@@ -7441,8 +7482,14 @@ mod tests {
                 &empty_auth,
                 TEST_NOW_EPOCH,
             )?,
-            expected_elapsed_immut
-        );
+            ErasureOutcome::PseudonymizeOnly {
+                effective_retention_days: 1095,
+                governing_obligation_id,
+                immutability_obligation_id,
+                ..
+            } if governing_obligation_id == "long.mutable"
+                && immutability_obligation_id.as_deref() == Some("a.immutable")
+        ));
         let prov_immut_2 = verified_retention_provenance(
             tenant_a(),
             "dataset-audit-2026",
@@ -7450,7 +7497,7 @@ mod tests {
             2000,
         )?;
         let ret_auth_immut_2 = retention_authority_with_snapshot(&prov_immut_2)?;
-        assert_eq!(
+        assert!(matches!(
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
                 &prov_immut_2,
@@ -7459,8 +7506,14 @@ mod tests {
                 &empty_auth,
                 TEST_NOW_EPOCH,
             )?,
-            expected_elapsed_immut
-        );
+            ErasureOutcome::PseudonymizeOnly {
+                effective_retention_days: 1095,
+                governing_obligation_id,
+                immutability_obligation_id,
+                ..
+            } if governing_obligation_id == "long.mutable"
+                && immutability_obligation_id.as_deref() == Some("a.immutable")
+        ));
         Ok(())
     }
 
@@ -10882,21 +10935,82 @@ mod tests {
             short_fence.verify_before_erasure(&authority, &ret_authority, TEST_NOW_EPOCH),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
-        assert_eq!(
-            arbitrate_retention_and_erasure(
-                &ctx,
-                &verified_strict_ret,
-                &ret_authority,
-                &verified_hold,
-                &authority,
-                TEST_NOW_EPOCH,
-            ),
-            Ok(ErasureOutcome::PseudonymizeOnly {
-                effective_retention_days: 3650,
-                governing_obligation_id: "hds.strict".to_owned(),
-                immutability_obligation_id: Some("hds.strict".to_owned()),
-            })
+        let pseudo_strict = arbitrate_retention_and_erasure(
+            &ctx,
+            &verified_strict_ret,
+            &ret_authority,
+            &verified_hold,
+            &authority,
+            TEST_NOW_EPOCH,
+        )?;
+        let pseudo_fence = match pseudo_strict {
+            ErasureOutcome::PseudonymizeOnly {
+                effective_retention_days,
+                governing_obligation_id,
+                immutability_obligation_id,
+                execution_fence,
+            } => {
+                assert_eq!(effective_retention_days, 3650);
+                assert_eq!(governing_obligation_id, "hds.strict");
+                assert_eq!(immutability_obligation_id.as_deref(), Some("hds.strict"));
+                execution_fence
+            }
+            other => {
+                return Err(format!("expected PseudonymizeOnly, got {other:?}").into());
+            }
+        };
+        // PseudonymizeOnly fence verifies while both anchors remain current and unexpired.
+        assert!(
+            pseudo_fence
+                .verify_before_erasure(&authority, &ret_authority, TEST_NOW_EPOCH)
+                .is_ok()
         );
+        // Expiry invalidates the PseudonymizeOnly fence fail-closed.
+        assert!(matches!(
+            pseudo_fence.verify_before_erasure(
+                &authority,
+                &ret_authority,
+                pseudo_fence.valid_until_epoch_seconds(),
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        // Post-arbitration legal-hold generation advance invalidates the PseudonymizeOnly fence
+        // before pseudonymization can run on a newly held subject.
+        let mut hold_snap_gen2 = hold_snap.clone();
+        hold_snap_gen2.snapshot_id = "lh-bounds-03".to_owned();
+        hold_snap_gen2.generation = hold_snap.generation + 1;
+        hold_snap_gen2.holds = vec![LegalHold {
+            hold_id: "hold-post-arb-01".to_owned(),
+            tenant_id: tenant_a(),
+            subject_id: "dataset-bounds-01".to_owned(),
+            issued_by: PrincipalId::parse("legal-counsel-01")?,
+            active: true,
+        }];
+        hold_snap_gen2.signature_bytes = hold_verifier.sign(&hold_snap_gen2)?;
+        let verified_hold_gen2 =
+            verify_legal_hold_snapshot(&hold_snap_gen2, &hold_verifier, TEST_NOW_EPOCH)?;
+        authority.commit_verified_snapshot(&verified_hold_gen2)?;
+        assert!(matches!(
+            pseudo_fence.verify_before_erasure(&authority, &ret_authority, TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        // Retention provenance advancing also invalidates a PseudonymizeOnly fence even if the
+        // legal-hold authority stays at generation 1.
+        let mut fresh_hold_auth = InMemoryLegalHoldAuthority::new();
+        fresh_hold_auth.commit_verified_snapshot(&verified_hold)?;
+        let mut ret_snap_gen4 = strict_ret_snap.clone();
+        ret_snap_gen4.snapshot_id = "rp-bounds-strict-04".to_owned();
+        ret_snap_gen4.generation = 4;
+        ret_snap_gen4.signature_bytes = verifier.sign(&ret_snap_gen4)?;
+        let verified_ret_gen4 =
+            verify_retention_provenance(&ret_snap_gen4, &verifier, TEST_NOW_EPOCH)?;
+        ret_authority.commit_verified_snapshot(&verified_ret_gen4)?;
+        assert!(matches!(
+            pseudo_fence.verify_before_erasure(&fresh_hold_auth, &ret_authority, TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        // Restore generation 1 hold authority so subsequent direct anchor tests below remain unaffected.
+        let authority = fresh_hold_auth;
 
         // Direct InMemoryRetentionProvenanceAuthority::verify_erasure_fence_retention per-field checks.
         let mut ret_auth_for_gen1 = InMemoryRetentionProvenanceAuthority::new();
@@ -11182,6 +11296,227 @@ mod tests {
             };
             assert_eq!(canonical, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn oscal_export_preserves_distinct_objectives_for_same_check_id_across_packs_and_multi_controls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rev = reviewer()?;
+        let verifier = KeyedRightsVerifier::new(rev.clone());
+        let hds_controls = [
+            PackControlContent {
+                control_id: "HDS-2.0-ENC-01",
+                verbatim_third_party_prose: None,
+            },
+            PackControlContent {
+                control_id: "HDS-2.0-LOG-02",
+                verbatim_third_party_prose: None,
+            },
+        ];
+        let anssi_controls = [
+            PackControlContent {
+                control_id: "ANSSI-2024-TLS-01",
+                verbatim_third_party_prose: None,
+            },
+            PackControlContent {
+                control_id: "ANSSI-2024-AUD-02",
+                verbatim_third_party_prose: None,
+            },
+        ];
+        let hds_digest =
+            compute_pack_control_manifest_digest("hds-referentiel", "2.0", &hds_controls)?;
+        let hds_rights = signed_rights_with(
+            &verifier,
+            "rights-hds-colliding-check",
+            None,
+            "hds-referentiel",
+            "2.0",
+            DistributionMode::BuiltInReferenceMapping,
+            "ID-only technical reference mapping",
+            rev.clone(),
+            TEST_ISSUED_EPOCH,
+            Some(TEST_EXPIRY_EPOCH),
+            false,
+            hds_digest,
+        )?;
+        let hds_token = admit_compliance_pack(
+            "hds-referentiel",
+            Some(&hds_rights),
+            &verifier,
+            TEST_NOW_EPOCH,
+            &hds_controls,
+        )?;
+        let anssi_digest =
+            compute_pack_control_manifest_digest("anssi-guides", "2024", &anssi_controls)?;
+        let anssi_rights = signed_rights_with(
+            &verifier,
+            "rights-anssi-colliding-check",
+            None,
+            "anssi-guides",
+            "2024",
+            DistributionMode::BuiltInReferenceMapping,
+            "ID-only technical reference mapping",
+            rev,
+            TEST_ISSUED_EPOCH,
+            Some(TEST_EXPIRY_EPOCH),
+            false,
+            anssi_digest,
+        )?;
+        let anssi_token = admit_compliance_pack(
+            "anssi-guides",
+            Some(&anssi_rights),
+            &verifier,
+            TEST_NOW_EPOCH,
+            &anssi_controls,
+        )?;
+
+        let shared_check_id = "CHK.SHARED.01";
+        let checks = vec![
+            ComplianceCheckInput {
+                record_id: "rec-hds-same-check".to_owned(),
+                tenant_id: tenant_a(),
+                asset_id: "node-clinic-01".to_owned(),
+                policy_revision_digest: sha256(b"rev-hds-shared-check"),
+                pack_id: "hds-referentiel".to_owned(),
+                pack_version: "2.0".to_owned(),
+                check_id: shared_check_id.to_owned(),
+                collected_at_rfc3339: "2026-12-14T10:00:00Z".to_owned(),
+                signer: "agent-clinic-01".to_owned(),
+                signature_algorithm: "ml-dsa-65".to_owned(),
+                status: ComplianceCheckStatus::Pass,
+                mappings: vec![
+                    ControlMapping {
+                        framework: "HDS".to_owned(),
+                        framework_version: "2.0".to_owned(),
+                        control_id: "HDS-2.0-ENC-01".to_owned(),
+                        mapping_version: "1.0".to_owned(),
+                    },
+                    ControlMapping {
+                        framework: "HDS".to_owned(),
+                        framework_version: "2.0".to_owned(),
+                        control_id: "HDS-2.0-LOG-02".to_owned(),
+                        mapping_version: "1.0".to_owned(),
+                    },
+                ],
+            },
+            ComplianceCheckInput {
+                record_id: "rec-anssi-same-check".to_owned(),
+                tenant_id: tenant_a(),
+                asset_id: "node-clinic-01".to_owned(),
+                policy_revision_digest: sha256(b"rev-anssi-shared-check"),
+                pack_id: "anssi-guides".to_owned(),
+                pack_version: "2024".to_owned(),
+                check_id: shared_check_id.to_owned(),
+                collected_at_rfc3339: "2026-12-14T10:01:00Z".to_owned(),
+                signer: "agent-clinic-01".to_owned(),
+                signature_algorithm: "ml-dsa-65".to_owned(),
+                status: ComplianceCheckStatus::Fail,
+                mappings: vec![
+                    ControlMapping {
+                        framework: "ANSSI".to_owned(),
+                        framework_version: "2024".to_owned(),
+                        control_id: "ANSSI-2024-TLS-01".to_owned(),
+                        mapping_version: "1.0".to_owned(),
+                    },
+                    ControlMapping {
+                        framework: "ANSSI".to_owned(),
+                        framework_version: "2024".to_owned(),
+                        control_id: "ANSSI-2024-AUD-02".to_owned(),
+                        mapping_version: "1.0".to_owned(),
+                    },
+                ],
+            },
+        ];
+
+        let bundle = export_oscal_1_2_assessment_results(
+            EXPORT_UUID_1,
+            tenant_a(),
+            "2026-12-14T10:05:00Z",
+            TEST_NOW_EPOCH,
+            &checks,
+            &[hds_token, anssi_token],
+            &AllowAllRevocationChecker,
+        )?;
+        assert_valid_oscal_1_2_bundle(&bundle, EXPORT_UUID_1, 2)?;
+
+        let parsed = mcj1::parse(&bundle.canonical_json)?;
+        let JsonValue::Object(root) = parsed else {
+            return Err("OSCAL root must be object".into());
+        };
+        let ar = require_json_obj(&root, "assessment-results")?;
+        let local_defs = require_json_obj(ar, "local-definitions")?;
+        let objectives = require_json_arr(local_defs, "objectives-and-methods")?;
+        assert_eq!(objectives.len(), 2);
+
+        let mut obj_by_pack: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+        for obj_val in objectives {
+            let JsonValue::Object(obj) = obj_val else {
+                return Err("objective entry must be object".into());
+            };
+            let props = require_json_arr(obj, "props")?;
+            let mut pack_id = String::new();
+            let mut mapped = Vec::new();
+            for prop_val in props {
+                let JsonValue::Object(prop) = prop_val else {
+                    return Err("prop entry must be object".into());
+                };
+                match require_json_str(prop, "name")? {
+                    "pack-id" => pack_id = require_json_str(prop, "value")?.to_owned(),
+                    "mapped-control" => {
+                        mapped.push(require_json_str(prop, "value")?.to_owned());
+                    }
+                    _ => {}
+                }
+            }
+            let parts = require_json_arr(obj, "parts")?;
+            let JsonValue::Object(part0) = &parts[0] else {
+                return Err("objective part must be object".into());
+            };
+            let part_id = require_json_str(part0, "id")?.to_owned();
+            obj_by_pack.insert(pack_id, (part_id, mapped));
+        }
+        assert_eq!(obj_by_pack.len(), 2);
+        let Some((hds_obj_id, hds_mapped)) = obj_by_pack.get("hds-referentiel") else {
+            return Err("missing hds-referentiel objective".into());
+        };
+        let Some((anssi_obj_id, anssi_mapped)) = obj_by_pack.get("anssi-guides") else {
+            return Err("missing anssi-guides objective".into());
+        };
+        assert_ne!(hds_obj_id, anssi_obj_id);
+        assert_eq!(
+            hds_mapped,
+            &vec![
+                "HDS/2.0/HDS-2.0-ENC-01".to_owned(),
+                "HDS/2.0/HDS-2.0-LOG-02".to_owned(),
+            ]
+        );
+        assert_eq!(
+            anssi_mapped,
+            &vec![
+                "ANSSI/2024/ANSSI-2024-AUD-02".to_owned(),
+                "ANSSI/2024/ANSSI-2024-TLS-01".to_owned(),
+            ]
+        );
+
+        let results = require_json_arr(ar, "results")?;
+        let JsonValue::Object(res0) = &results[0] else {
+            return Err("result entry must be object".into());
+        };
+        let findings = require_json_arr(res0, "findings")?;
+        assert_eq!(findings.len(), 2);
+        let mut finding_targets = BTreeSet::new();
+        for f_val in findings {
+            let JsonValue::Object(f) = f_val else {
+                return Err("finding must be object".into());
+            };
+            let target = require_json_obj(f, "target")?;
+            finding_targets.insert(require_json_str(target, "target-id")?.to_owned());
+        }
+        assert_eq!(
+            finding_targets,
+            BTreeSet::from([hds_obj_id.clone(), anssi_obj_id.clone()])
+        );
         Ok(())
     }
 }

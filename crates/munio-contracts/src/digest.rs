@@ -341,15 +341,17 @@ impl<'a> DomainTag<'a> {
     /// Returns [`DomainTagError::MissingPrefixOrTrailingNul`] if `bytes` is empty, contains only a
     /// NUL byte, or does not end with `0x00`, or [`DomainTagError::InteriorNul`] if any byte
     /// before the terminal `0x00` is `0x00`.
-    pub fn new(bytes: &'a [u8]) -> Result<Self, DomainTagError> {
-        let Some((&last, prefix)) = bytes.split_last() else {
-            return Err(DomainTagError::MissingPrefixOrTrailingNul);
-        };
-        if prefix.is_empty() || last != 0 {
+    pub const fn new(bytes: &'a [u8]) -> Result<Self, DomainTagError> {
+        let len = bytes.len();
+        if len < 2 || bytes[len - 1] != 0 {
             return Err(DomainTagError::MissingPrefixOrTrailingNul);
         }
-        if let Some(index) = prefix.iter().position(|&b| b == 0) {
-            return Err(DomainTagError::InteriorNul { index });
+        let mut index = 0;
+        while index < len - 1 {
+            if bytes[index] == 0 {
+                return Err(DomainTagError::InteriorNul { index });
+            }
+            index += 1;
         }
         Ok(Self(bytes))
     }
@@ -497,6 +499,77 @@ pub const DOMAIN_POLICY_ASSIGNMENT_SET_SHA256_TAG: DomainTag<'static> =
 /// Validated [`DomainTag`] for canonical MCJ-1 sealed prune-apply token SHA-256 digests.
 pub const DOMAIN_POLICY_PRUNE_APPLY_TOKEN_SHA256_TAG: DomainTag<'static> =
     DomainTag(DOMAIN_POLICY_PRUNE_APPLY_TOKEN_SHA256);
+
+const BUILTIN_DOMAIN_TAGS: &[DomainTag<'static>] = &[
+    DOMAIN_PLAN_CANONICAL_SHA512_TAG,
+    DOMAIN_CAS_OBJECT_SHA256_TAG,
+    DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256_TAG,
+    DOMAIN_EVIDENCE_OUTER_SIGNING_V1_TAG,
+    DOMAIN_ROTATION_WAL_ACTIVE_SHA256_TAG,
+    DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256_TAG,
+    DOMAIN_ROTATION_WAL_SEALED_NEXT_SHA256_TAG,
+    DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG,
+    DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256_TAG,
+    DOMAIN_AUTHZ_INPUT_SHA256_TAG,
+    DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256_TAG,
+    DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG,
+    DOMAIN_AUTHZ_ENTITIES_SNAPSHOT_SHA256_TAG,
+    DOMAIN_POLICY_REVISION_CONTENT_SHA256_TAG,
+    DOMAIN_POLICY_EFFECTIVE_VALUE_SHA256_TAG,
+    DOMAIN_POLICY_OWNERSHIP_LEDGER_SHA256_TAG,
+    DOMAIN_POLICY_DELETION_RECEIPT_SHA256_TAG,
+    DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256_TAG,
+    DOMAIN_POLICY_OSCAL_UUID_SHA256_TAG,
+    DOMAIN_POLICY_AUTOCORRECT_AUTH_SHA256_TAG,
+    DOMAIN_POLICY_DESIRED_SCOPE_SHA256_TAG,
+    DOMAIN_POLICY_DISTRIBUTION_RIGHTS_SHA256_TAG,
+    DOMAIN_POLICY_COMPLIANCE_MANIFEST_SHA256_TAG,
+    DOMAIN_POLICY_PARTIAL_ORDER_SHA256_TAG,
+    DOMAIN_POLICY_COMPLIANCE_ASSESSMENT_PLAN_SHA256_TAG,
+    DOMAIN_POLICY_LEGAL_HOLD_SNAPSHOT_SHA256_TAG,
+    DOMAIN_POLICY_SCOPE_TREE_SHA256_TAG,
+    DOMAIN_POLICY_RETENTION_PROVENANCE_SHA256_TAG,
+    DOMAIN_POLICY_COMPLIANCE_CHECK_CONTENT_SHA256_TAG,
+    DOMAIN_POLICY_COMPLIANCE_EXPORT_CONTENT_SHA256_TAG,
+    DOMAIN_POLICY_ASSIGNMENT_SET_SHA256_TAG,
+    DOMAIN_POLICY_PRUNE_APPLY_TOKEN_SHA256_TAG,
+];
+
+const fn const_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn domain_tags_valid_and_distinct(tags: &[DomainTag<'_>]) -> bool {
+    let mut i = 0;
+    while i < tags.len() {
+        if DomainTag::new(tags[i].as_bytes()).is_err() {
+            return false;
+        }
+        let mut j = i + 1;
+        while j < tags.len() {
+            if const_bytes_eq(tags[i].as_bytes(), tags[j].as_bytes()) {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Compile-time proof that every built-in `DomainTag` satisfies `DomainTag::new` (non-empty prefix,
+// single trailing NUL, no interior NULs) and that all built-in domain tags are pairwise distinct.
+const _: [(); 1] = [(); domain_tags_valid_and_distinct(BUILTIN_DOMAIN_TAGS) as usize];
 
 /// Error returned when parsing a hex-encoded digest string.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1646,5 +1719,23 @@ mod tests {
             "domain tag contains an interior NUL byte at index 7"
         );
         Ok(())
+    }
+
+    #[test]
+    fn const_domain_tag_validation_helpers_catch_invalid_and_duplicate_tags() {
+        assert!(const_bytes_eq(b"ab\0", b"ab\0"));
+        assert!(!const_bytes_eq(b"a\0", b"ab\0"));
+        assert!(!const_bytes_eq(b"ab\0", b"ac\0"));
+        assert!(domain_tags_valid_and_distinct(BUILTIN_DOMAIN_TAGS));
+        assert!(!domain_tags_valid_and_distinct(&[DomainTag(b"no-nul")]));
+        assert!(!domain_tags_valid_and_distinct(&[
+            DomainTag(b"a\0"),
+            DomainTag(b"a\0"),
+        ]));
+        assert!(!domain_tags_valid_and_distinct(&[
+            DomainTag(b"a\0"),
+            DomainTag(b"b\0"),
+            DomainTag(b"a\0"),
+        ]));
     }
 }

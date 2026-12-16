@@ -1792,7 +1792,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_crypto_verifier_enforces_all_five_ports_and_scope_isolation()
+    fn policy_crypto_verifier_enforces_all_seven_ports_and_scope_isolation()
     -> Result<(), Box<dyn std::error::Error>> {
         let ta = tenant_a()?;
         let tb = tenant_b()?;
@@ -1800,6 +1800,8 @@ mod tests {
         let other_principal = principal("sec-approver-2")?;
         let reviewer_builtin = principal("legal-builtin")?;
         let reviewer_customer = principal("legal-tenant-a")?;
+        let hold_attester = principal("legal-hold-gov")?;
+        let retention_attester = principal("retention-gov")?;
 
         let k_auth = make_mns3_keys("auth");
         let k_ledger = make_mns3_keys("ledger");
@@ -1807,6 +1809,8 @@ mod tests {
         let k_deletion = make_mns3_keys("deletion");
         let k_rights_builtin = make_mns3_keys("rights-builtin");
         let k_rights_customer = make_mns3_keys("rights-customer");
+        let k_legal_hold = make_mns3_keys("legal-hold");
+        let k_retention = make_mns3_keys("retention-prov");
         let k_rogue = make_mns3_keys("rogue");
 
         let det = DeterministicVerifier;
@@ -1863,6 +1867,18 @@ mod tests {
                 distribution_mode: DistributionMode::CustomerSuppliedAdapter,
                 reviewed_by: reviewer_customer.clone(),
                 trusted_keys: k_rights_customer.clone(),
+            })
+            .with_legal_hold_snapshot_grant(LegalHoldSnapshotAuthorityGrant {
+                tenant_id: ta.clone(),
+                subject_id: "dataset-audit-2026".to_owned(),
+                attested_by: hold_attester.clone(),
+                trusted_keys: k_legal_hold.clone(),
+            })
+            .with_retention_provenance_grant(RetentionProvenanceAuthorityGrant {
+                tenant_id: ta.clone(),
+                subject_id: "dataset-audit-2026".to_owned(),
+                attested_by: retention_attester.clone(),
+                trusted_keys: k_retention.clone(),
             });
 
         // 1. AutoCorrectAuthorizationVerifier: valid grant succeeds; wrong tenant, principal,
@@ -2224,7 +2240,7 @@ mod tests {
         }];
         let mut customer_rights = DistributionRightsRecord {
             record_id: "rights-cis-ta".to_owned(),
-            tenant_id: Some(ta),
+            tenant_id: Some(ta.clone()),
             pack_id: "cis-benchmarks".to_owned(),
             framework_version: "8.0".to_owned(),
             distribution_mode: DistributionMode::CustomerSuppliedAdapter,
@@ -2284,6 +2300,156 @@ mod tests {
                 Err(PolicyError::ComplianceAdmissionDenied(_))
             ));
         }
+
+        // 6. LegalHoldSnapshotVerifier: valid grant succeeds; wrong tenant, subject, attester,
+        //    wrong key, and cross-domain replay fail closed.
+        let mut hold_snapshot = LegalHoldSnapshot {
+            snapshot_id: "lh-all7-01".to_owned(),
+            tenant_id: ta.clone(),
+            subject_id: "dataset-audit-2026".to_owned(),
+            generation: 1,
+            holds: vec![LegalHold {
+                hold_id: "hold-all7-01".to_owned(),
+                tenant_id: ta.clone(),
+                subject_id: "dataset-audit-2026".to_owned(),
+                issued_by: hold_attester.clone(),
+                active: true,
+            }],
+            attested_by: hold_attester.clone(),
+            attested_at_epoch_seconds: 1_795_000_000,
+            expires_at_epoch_seconds: 1_795_003_600,
+            signature_bytes: Vec::new(),
+        };
+        let hold_digest = hold_snapshot.canonical_payload_digest()?;
+        hold_snapshot.signature_bytes = sign_detached(
+            SignatureDomain::PolicyLegalHoldSnapshot,
+            SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+            legal_hold_snapshot_subject(&hold_snapshot, &hold_digest)?,
+            &k_legal_hold,
+        )?;
+        assert!(verify_legal_hold_snapshot(&hold_snapshot, &verifier, 1_795_000_000).is_ok());
+        let hold_mutations: [&dyn Fn(&mut LegalHoldSnapshot); 3] = [
+            &|s: &mut LegalHoldSnapshot| {
+                s.tenant_id = tb.clone();
+                for h in &mut s.holds {
+                    h.tenant_id = tb.clone();
+                }
+            },
+            &|s: &mut LegalHoldSnapshot| {
+                s.subject_id = "dataset-other".to_owned();
+                for h in &mut s.holds {
+                    h.subject_id = "dataset-other".to_owned();
+                }
+            },
+            &|s: &mut LegalHoldSnapshot| s.attested_by = other_principal.clone(),
+        ];
+        for mutate in hold_mutations {
+            let mut bad = hold_snapshot.clone();
+            mutate(&mut bad);
+            let bad_digest = bad.canonical_payload_digest()?;
+            bad.signature_bytes = sign_detached(
+                SignatureDomain::PolicyLegalHoldSnapshot,
+                SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+                legal_hold_snapshot_subject(&bad, &bad_digest)?,
+                &k_legal_hold,
+            )?;
+            assert!(matches!(
+                verifier.verify_legal_hold_snapshot(&bad, &bad_digest),
+                Err(PolicyError::ComplianceAdmissionDenied(_))
+            ));
+        }
+        let mut wrong_key_hold = hold_snapshot.clone();
+        wrong_key_hold.signature_bytes = sign_detached(
+            SignatureDomain::PolicyLegalHoldSnapshot,
+            SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+            legal_hold_snapshot_subject(&wrong_key_hold, &hold_digest)?,
+            &k_retention,
+        )?;
+        assert!(matches!(
+            verifier.verify_legal_hold_snapshot(&wrong_key_hold, &hold_digest),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let mut wrong_domain_hold = hold_snapshot.clone();
+        wrong_domain_hold.signature_bytes = sign_detached(
+            SignatureDomain::PolicyRetentionProvenance,
+            SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+            legal_hold_snapshot_subject(&wrong_domain_hold, &hold_digest)?,
+            &k_legal_hold,
+        )?;
+        assert!(matches!(
+            verifier.verify_legal_hold_snapshot(&wrong_domain_hold, &hold_digest),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // 7. RetentionProvenanceVerifier: valid grant succeeds; wrong tenant, subject, attester,
+        //    wrong key, and cross-domain replay fail closed.
+        let mut ret_snapshot = RetentionProvenanceSnapshot {
+            snapshot_id: "rp-all7-01".to_owned(),
+            tenant_id: ta,
+            subject_id: "dataset-audit-2026".to_owned(),
+            generation: 1,
+            record_created_at_epoch_seconds: 1_780_000_000,
+            obligations: vec![RetentionObligation {
+                obligation_id: "hds.audit".to_owned(),
+                framework: "HDS".to_owned(),
+                min_retention_days: 1095,
+                audit_immutable: true,
+            }],
+            attested_by: retention_attester,
+            attested_at_epoch_seconds: 1_795_000_000,
+            expires_at_epoch_seconds: 1_795_003_600,
+            signature_bytes: Vec::new(),
+        };
+        let ret_digest = ret_snapshot.canonical_payload_digest()?;
+        ret_snapshot.signature_bytes = sign_detached(
+            SignatureDomain::PolicyRetentionProvenance,
+            SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+            retention_provenance_subject(&ret_snapshot, &ret_digest)?,
+            &k_retention,
+        )?;
+        assert!(verify_retention_provenance(&ret_snapshot, &verifier, 1_795_000_000).is_ok());
+        let ret_mutations: [&dyn Fn(&mut RetentionProvenanceSnapshot); 3] = [
+            &|s: &mut RetentionProvenanceSnapshot| s.tenant_id = tb.clone(),
+            &|s: &mut RetentionProvenanceSnapshot| s.subject_id = "dataset-other".to_owned(),
+            &|s: &mut RetentionProvenanceSnapshot| s.attested_by = other_principal.clone(),
+        ];
+        for mutate in ret_mutations {
+            let mut bad = ret_snapshot.clone();
+            mutate(&mut bad);
+            let bad_digest = bad.canonical_payload_digest()?;
+            bad.signature_bytes = sign_detached(
+                SignatureDomain::PolicyRetentionProvenance,
+                SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+                retention_provenance_subject(&bad, &bad_digest)?,
+                &k_retention,
+            )?;
+            assert!(matches!(
+                verifier.verify_retention_provenance(&bad, &bad_digest),
+                Err(PolicyError::ComplianceAdmissionDenied(_))
+            ));
+        }
+        let mut wrong_key_ret = ret_snapshot.clone();
+        wrong_key_ret.signature_bytes = sign_detached(
+            SignatureDomain::PolicyRetentionProvenance,
+            SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+            retention_provenance_subject(&wrong_key_ret, &ret_digest)?,
+            &k_legal_hold,
+        )?;
+        assert!(matches!(
+            verifier.verify_retention_provenance(&wrong_key_ret, &ret_digest),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let mut wrong_domain_ret = ret_snapshot;
+        wrong_domain_ret.signature_bytes = sign_detached(
+            SignatureDomain::PolicyLegalHoldSnapshot,
+            SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+            retention_provenance_subject(&wrong_domain_ret, &ret_digest)?,
+            &k_retention,
+        )?;
+        assert!(matches!(
+            verifier.verify_retention_provenance(&wrong_domain_ret, &ret_digest),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
 
         // Key-rotation / multi-grant fallback: when two matching grants exist, the second valid
         // key set still verifies after the first key set fails.

@@ -382,7 +382,11 @@ impl ScopeTree {
                     "target scope `{target_scope_id}` does not exist in tenant scope tree"
                 )));
             };
-            let depth = self.depths.get(cursor).copied().unwrap_or(0);
+            let Some(&depth) = self.depths.get(cursor) else {
+                return Err(PolicyError::InvalidScopeTree(format!(
+                    "scope `{cursor}` is missing precomputed depth in tenant scope tree"
+                )));
+            };
             reverse_path.push(ScopeAncestor {
                 scope_id: node.scope_id.clone(),
                 kind: node.kind,

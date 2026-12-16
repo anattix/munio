@@ -62,22 +62,21 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   (`kani_merge_deny_overrides`,
   `kani_merge_deny_overrides_same_depth_and_non_enforced_monotonicity`,
   `kani_merge_device_restriction_dominance`,
-  `kani_merge_first_root_exclusive`, `kani_merge_intersection_core`,
-  `kani_merge_intersection_wrapper`, `kani_merge_most_restrictive`,
+  `kani_merge_first_root_exclusive`, `kani_merge_intersection`,
+  `kani_merge_intersection_core`, `kani_merge_most_restrictive`,
   `kani_merge_most_restrictive_three_active`, `kani_merge_ordered_last_writer`,
-  `kani_merge_ordered_last_writer_three_contributions`, `kani_merge_union_core`,
-  `kani_merge_union_cap`, `kani_merge_union_wrapper`, and
+  `kani_merge_ordered_last_writer_three_contributions`, `kani_merge_union`,
+  `kani_merge_union_cap`, `kani_merge_union_core`, and
   `kani_partial_order_constructor_biconditional_three_elements`)
-  verifying bounded permutation invariance, `block_inheritance` and shallowest-root `enforced`
-  precedence across all six declared per-setting merge operators (`ordered-last-writer`,
-  `deny-overrides`, `intersection`, `union`, `first-root-exclusive`, and validated 3-element
-  partial-order `most-restrictive`), operator-aware enforced override filtering (allowing
-  `enforced` to bypass `block_inheritance` strictly on restrictive operators while preventing
-  permissive `union` overrides), same-depth enforced-vs-non-enforced peer dominance and
-  fixed-enforced-set added non-enforced `Deny` monotonicity, fail-closed enforced and incomparable
-  conflict rejection, bounded sorted-set intersection/union and cap enforcement, and
-  device-over-user security restriction dominance (supplemented by exhaustive randomized
-  differential tests).
+  verifying bounded permutation invariance, `block_inheritance` bypass for `enforced`
+  contributions across every operator, and operator-specific enforced override filtering
+  (shallowest-enforced-depth authority for `ordered-last-writer`, `union`, and
+  `first-root-exclusive`, vs allowing deeper `enforced` tightening for restrictive operators
+  `deny-overrides`, `intersection`, and validated 3-element partial-order `most-restrictive`),
+  same-depth enforced-vs-non-enforced peer dominance and fixed-enforced-set added non-enforced
+  `Deny` monotonicity, fail-closed enforced and incomparable conflict rejection, bounded
+  sorted-set intersection/union two-slice helpers and cap enforcement, and device-over-user
+  security restriction dominance (supplemented by exhaustive randomized differential tests).
 - Cross-OS GPO-class desired-state policy compiler, three-way prune, and compliance governance
   crate (`munio-policy`, `#![forbid(unsafe_code)]`) implementing typed `munio.policy/0.1` revision
   documents with MCJ-1 canonicalization, domain-separated SHA-256 digests, full

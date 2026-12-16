@@ -466,6 +466,19 @@ impl VerifiedDesiredAnchorAdvance {
 /// [`VerifiedScopeDeclaration`] can never be replayed after a newer desired generation has been
 /// committed.
 ///
+/// # Concurrency & Fencing Protocol
+///
+/// [`PruneApplyToken::verify_live_fences`] is an **advisory preflight check** when invoked outside
+/// a coordinated anchor-writer transaction: it fast-fails already-stale tokens, but cannot by
+/// itself close the window between preflight verification and host mutation across concurrent
+/// writers.
+///
+/// Production deployments MUST coordinate [`DesiredScopeAnchorStore`] and
+/// [`OwnershipLedgerAnchorStore`] mutations with [`FencedPruneExecutor::delete_fenced_leaf`] (for
+/// example, via a serialized per-scope lease, distributed fencing token, or durable storage
+/// transaction) so that anchor re-verification and atomic host-side CAS deletion execute inside the
+/// same coordination boundary.
+///
 /// # Durability and Trusted Freshness Bootstrap
 ///
 /// Authenticating a signed [`CompleteScopeDeclaration`] alone cannot prove that an empty or
@@ -2495,10 +2508,19 @@ impl PrunePlan {
     /// # Fenced Execution & Atomicity Requirement
     ///
     /// Host executors MUST consume the returned [`PruneApplyToken`] through
-    /// [`PruneApplyToken::execute_fenced_delete`] (which re-checks both live anchor stores
-    /// immediately before invoking the destructive step) and pair it with an atomic non-recursive
-    /// host-side compare-and-delete primitive (such as open-handle / inode / registry-generation
-    /// conditional deletion that fails if children exist).
+    /// [`PruneApplyToken::execute_fenced_delete`] (which runs an advisory live-anchor preflight
+    /// check and then passes both anchor stores into [`FencedPruneExecutor::delete_fenced_leaf`]).
+    /// Inside [`FencedPruneExecutor::delete_fenced_leaf`], production executors MUST acquire the
+    /// per-scope coordination boundary shared with desired-scope / ledger anchor writers, re-check
+    /// [`PruneApplyToken::verify_live_fences`] inside that boundary, and pair it with an atomic
+    /// non-recursive host-side compare-and-delete primitive (such as open-handle / inode /
+    /// registry-generation conditional deletion that fails if children exist).
+    ///
+    /// Note that `PruneApplyToken` is a move-only (non-`Clone`) Rust capability value, whereas
+    /// calling `validate_apply_cas` repeatedly while live anchors have not advanced re-mints an
+    /// equivalent deterministic `apply_token_digest`. Cross-invocation replay is bounded by
+    /// host-side atomic CAS (`expected_observed_digest`, `expected_observed_revision`) and
+    /// post-deletion ledger epoch advancement via [`record_verified_deletion`].
     ///
     /// # Errors
     ///
@@ -2782,39 +2804,54 @@ fn compute_prune_apply_token_digest(
 
 /// Host-side destructive executor port consumed by [`PruneApplyToken::execute_fenced_delete`].
 ///
-/// # Executor Security Contract
+/// # Executor Security & Concurrency Contract
 ///
 /// Implementations MUST:
 /// 1. Execute deletion exclusively via typed OS / API primitives (never shell interpolation or
 ///    unseparated CLI argument parsing, even though `object_id` already forbids leading `-` and
 ///    shell metacharacters).
-/// 2. Enforce non-recursive leaf-only deletion (`token.deletion_mode() == NonRecursiveLeafOnly`)
+/// 2. Coordinate with the desired-scope and ownership-ledger anchor writer (for example, via a
+///    per-scope lease, distributed fencing token, or durable storage transaction), re-verify
+///    `token.verify_live_fences(desired_anchor_store, anchor_store)` **inside** that coordination
+///    boundary before mutating the host, and abort with [`PolicyError::PruneApplyConflict`] if
+///    either anchor advanced after the advisory preflight check in
+///    [`PruneApplyToken::execute_fenced_delete`].
+/// 3. Enforce non-recursive leaf-only deletion (`token.deletion_mode() == NonRecursiveLeafOnly`)
 ///    paired with an atomic host-side CAS check against `token.expected_observed_digest()` and
-///    `token.expected_observed_revision()`.
-/// 3. Sign and return a [`DeletionConfirmation`] binding `token.desired_generation()`,
+///    `token.expected_observed_revision()` before releasing the coordination boundary.
+/// 4. Sign and return a [`DeletionConfirmation`] binding `token.desired_generation()`,
 ///    `token.desired_state_digest()`, `token.apply_token_digest()`, `token.ledger_epoch()`, and
 ///    `token.ledger_digest()`.
 pub trait FencedPruneExecutor {
-    /// Execute a single fenced non-recursive leaf deletion authorized by `token` and return the
+    /// Execute a single fenced non-recursive leaf deletion authorized by `token` under a
+    /// coordinated fence check against `desired_anchor_store` and `anchor_store`, returning the
     /// executor's signed [`DeletionConfirmation`].
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError::PruneApplyConflict`] if host-side CAS fails, the target has
-    /// children, or deletion cannot be confirmed.
+    /// Returns [`PolicyError::PruneApplyConflict`] if either live anchor advances before host
+    /// deletion, host-side CAS fails, the target has children, or deletion cannot be confirmed.
     fn delete_fenced_leaf(
         &mut self,
         token: &PruneApplyToken,
+        desired_anchor_store: &dyn DesiredScopeAnchorStore,
+        anchor_store: &dyn OwnershipLedgerAnchorStore,
     ) -> Result<DeletionConfirmation, PolicyError>;
 }
 
-/// Sealed, single-use prune apply capability minted exclusively by
+/// Sealed, move-only (non-`Clone`) prune apply capability minted exclusively by
 /// [`PrunePlan::validate_apply_cas`].
 ///
 /// Carries the exact desired-state `(desired_generation, desired_state_digest)`, ledger
 /// `(ledger_epoch, ledger_digest)`, ownership provenance, and CAS `(digest, revision)` fence.
-/// Consume via [`Self::execute_fenced_delete`] so live desired-state and ledger anchors are
-/// re-verified immediately before destructive deletion runs.
+///
+/// Each value is consumed by value in [`Self::execute_fenced_delete`] (which runs an advisory
+/// preflight anchor check and passes the live anchor stores into
+/// [`FencedPruneExecutor::delete_fenced_leaf`] for coordinated re-verification). Calling
+/// [`PrunePlan::validate_apply_cas`] again while live anchors remain unchanged mints a token with
+/// the same deterministic `apply_token_digest`; cross-invocation replay is bounded by host-side
+/// atomic CAS (`expected_observed_digest`, `expected_observed_revision`) and post-deletion ledger
+/// epoch advancement via [`record_verified_deletion`].
 #[derive(Debug, PartialEq, Eq)]
 pub struct PruneApplyToken {
     tenant_id: TenantId,
@@ -2939,8 +2976,14 @@ impl PruneApplyToken {
         self.apply_token_digest
     }
 
-    /// Re-verify both the live desired-scope anchor and live ownership-ledger anchor immediately
-    /// before destructive deletion.
+    /// Verify both the live desired-scope anchor and live ownership-ledger anchor against this
+    /// token's pinned generations and digests.
+    ///
+    /// When called outside an anchor-writer/executor coordination boundary (for example, as the
+    /// preflight check in [`Self::execute_fenced_delete`]), this check is **advisory**: it
+    /// fast-fails already-stale tokens, while production [`FencedPruneExecutor`] implementations
+    /// MUST invoke it again **inside** their coordinated transaction / lease boundary before
+    /// executing host-side CAS deletion.
     ///
     /// # Errors
     ///
@@ -2979,12 +3022,14 @@ impl PruneApplyToken {
         Ok(())
     }
 
-    /// Consume this single-use apply token to execute a fenced deletion:
-    /// 1. Re-verify both live `desired_anchor_store` and `anchor_store` fences fail-closed before
-    ///    touching the host (aborting before `executor.delete_fenced_leaf` is called if desired
-    ///    state or ledger state changed).
-    /// 2. Invoke `executor.delete_fenced_leaf(&self)`.
-    /// 3. Cryptographically verify the returned [`DeletionConfirmation`] against `plan`,
+    /// Consume this move-only apply token to execute a fenced deletion:
+    /// 1. Verify that `plan` and `candidate` match this token's exact `apply_token_digest`.
+    /// 2. Run an advisory preflight check via [`Self::verify_live_fences`] so already-stale tokens
+    ///    abort fail-closed before touching the executor.
+    /// 3. Invoke `executor.delete_fenced_leaf(&self, desired_anchor_store, anchor_store)` so the
+    ///    executor can re-verify live fences inside its coordinated anchor-writer transaction /
+    ///    lease boundary atomically with the host-side non-recursive CAS delete.
+    /// 4. Cryptographically verify the returned [`DeletionConfirmation`] against `plan`,
     ///    `candidate`, this token's exact `apply_token_digest`, and `receipt_verifier`.
     ///
     /// # Errors
@@ -3007,7 +3052,8 @@ impl PruneApplyToken {
             ));
         }
         self.verify_live_fences(desired_anchor_store, anchor_store)?;
-        let confirmation = executor.delete_fenced_leaf(&self)?;
+        let confirmation =
+            executor.delete_fenced_leaf(&self, desired_anchor_store, anchor_store)?;
         if confirmation.apply_token_digest != self.apply_token_digest {
             return Err(PolicyError::PruneApplyConflict(
                 "deletion confirmation apply_token_digest does not match fenced apply token"
@@ -10754,7 +10800,10 @@ mod tests {
         fn delete_fenced_leaf(
             &mut self,
             token: &PruneApplyToken,
+            desired_anchor_store: &dyn DesiredScopeAnchorStore,
+            anchor_store: &dyn OwnershipLedgerAnchorStore,
         ) -> Result<DeletionConfirmation, PolicyError> {
+            token.verify_live_fences(desired_anchor_store, anchor_store)?;
             self.calls = self.calls.saturating_add(1);
             Ok(DeletionConfirmation {
                 tenant_id: token.tenant_id().clone(),
@@ -11087,6 +11136,93 @@ mod tests {
             ),
             Err(PolicyError::PruneApplyConflict(_))
         ));
+
+        // Coordinated executor boundary catches an interleaved desired-scope advance occurring
+        // AFTER execute_fenced_delete's advisory preflight check and BEFORE host deletion,
+        // aborting with zero host mutation.
+        let shared_desired = std::cell::RefCell::new(desired_store_for(&decl_v1));
+        struct SharedDesiredStore<'a>(
+            &'a std::cell::RefCell<InMemoryDesiredScopeAnchorStore<TestDurableAuthority>>,
+        );
+        impl DesiredScopeAnchorStore for SharedDesiredStore<'_> {
+            fn load_desired_anchor(
+                &self,
+                tenant_id: &TenantId,
+                target_scope_id: &str,
+                scope_family: &str,
+                owner: &str,
+            ) -> Result<DesiredScopeFreshnessAnchor, PolicyError> {
+                self.0
+                    .borrow()
+                    .load_desired_anchor(tenant_id, target_scope_id, scope_family, owner)
+            }
+
+            fn compare_and_swap_desired_anchor(
+                &mut self,
+                advance: &VerifiedDesiredAnchorAdvance,
+            ) -> Result<(), PolicyError> {
+                self.0.borrow_mut().compare_and_swap_desired_anchor(advance)
+            }
+        }
+        struct InterleavingCoordinatedExecutor<'a> {
+            shared_desired:
+                &'a std::cell::RefCell<InMemoryDesiredScopeAnchorStore<TestDurableAuthority>>,
+            decl_v2: &'a VerifiedScopeDeclaration,
+            host_mutated: bool,
+        }
+        impl FencedPruneExecutor for InterleavingCoordinatedExecutor<'_> {
+            fn delete_fenced_leaf(
+                &mut self,
+                token: &PruneApplyToken,
+                desired_anchor_store: &dyn DesiredScopeAnchorStore,
+                anchor_store: &dyn OwnershipLedgerAnchorStore,
+            ) -> Result<DeletionConfirmation, PolicyError> {
+                // Simulate a concurrent desired-state writer committing generation 2 right after
+                // execute_fenced_delete's advisory preflight check passed.
+                {
+                    let mut store = self.shared_desired.borrow_mut();
+                    let cur = store.load_desired_anchor(
+                        token.tenant_id(),
+                        token.target_scope_id(),
+                        token.scope_family(),
+                        token.owner(),
+                    )?;
+                    store.advance_verified_declaration(&cur, self.decl_v2)?;
+                }
+                // Coordinated executor re-verifies live fences inside its transaction boundary
+                // before mutating the host, aborting before any host deletion occurs.
+                token.verify_live_fences(desired_anchor_store, anchor_store)?;
+                self.host_mutated = true;
+                Err(PolicyError::PruneApplyConflict(
+                    "unreachable after stale fence".to_owned(),
+                ))
+            }
+        }
+        let shared_desired_view = SharedDesiredStore(&shared_desired);
+        let tok_interleaved = plan.validate_apply_cas(
+            &delete_action,
+            &observed.bind_object("obj-prune-safe"),
+            &decl_v1,
+            &shared_desired_view,
+            &ledger_store,
+        )?;
+        let mut coordinated_exec = InterleavingCoordinatedExecutor {
+            shared_desired: &shared_desired,
+            decl_v2: &decl_v2,
+            host_mutated: false,
+        };
+        assert!(matches!(
+            tok_interleaved.execute_fenced_delete(
+                &plan,
+                &delete_action,
+                &shared_desired_view,
+                &ledger_store,
+                &mut coordinated_exec,
+                &ok_del_verifier,
+            ),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+        assert!(!coordinated_exec.host_mutated);
         Ok(())
     }
 
