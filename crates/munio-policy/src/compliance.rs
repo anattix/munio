@@ -11,7 +11,7 @@ use munio_contracts::digest::{
     Sha256Digest,
 };
 use munio_contracts::ids::{PrincipalId, TenantId, is_canonical_identifier};
-use munio_contracts::mcj1::JsonValue;
+use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_NODES, MCJ1_MAX_STRING_BYTES};
 use munio_crypto::digest::{try_sha256, try_sha256_domain};
 use munio_evidence::EVIDENCE_SCHEMA_VERSION;
 use munio_evidence::base64::encode_standard;
@@ -877,9 +877,12 @@ pub fn admit_compliance_pack(
 
 /// Maximum number of compliance checks admitted in a single bounded OSCAL `1.2.0` export bundle.
 ///
-/// Sized to keep serialized exports safely within MCJ-1 canonicalization bounds (`65,536` nodes
-/// and `1 MiB` cumulative string bytes). Larger assessments should be partitioned by scope or
-/// collection window into multiple export bundles.
+/// In addition to this per-bundle check count cap, [`export_oscal_1_2_assessment_results`]
+/// enforces aggregate MCJ-1 canonicalization budgets ([`MCJ1_MAX_NODES`] JSON nodes and
+/// [`MCJ1_MAX_STRING_BYTES`] cumulative UTF-8 string bytes) up front via
+/// [`PolicyError::BoundExceeded`], because worst-case maximum-length identifiers can exceed the
+/// aggregate MCJ-1 byte budget below `MAX_OSCAL_EXPORT_CHECKS`. Larger assessments should be
+/// partitioned by scope or collection window into multiple export bundles.
 pub const MAX_OSCAL_EXPORT_CHECKS: usize = 512;
 
 /// Maximum number of control mappings admitted on a single [`ComplianceCheckInput`] during
@@ -928,21 +931,26 @@ impl ControlledClaimScope {
 }
 
 /// Render a vetted, regulator-safe compliance statement using a controlled scope vocabulary
-/// backed by an active, admitted [`AdmittedCompliancePack`] token (zero free-text surface).
+/// backed by an active, tenant-bound [`AdmittedCompliancePack`] token (zero free-text surface).
 ///
 /// # Errors
 ///
-/// Returns [`PolicyError::ComplianceAdmissionDenied`] if `admitted_pack` is draft-blocked, not
-/// yet active, or expired at `now_epoch_seconds`, or if `claims_software_certification` is `true`
-/// for a pack that forbids software certification claims.
+/// Returns [`PolicyError::InvalidIdentifier`] if `tenant_id` is nil,
+/// [`PolicyError::CrossTenantViolation`] if `admitted_pack` is bound to a different tenant, or
+/// [`PolicyError::ComplianceAdmissionDenied`] if `admitted_pack` is draft-blocked, unscoped for a
+/// customer-supplied pack, not yet active, or expired at `now_epoch_seconds`, or if
+/// `claims_software_certification` is `true` for a pack that forbids software certification
+/// claims.
 pub fn render_controlled_claim(
     admitted_pack: &AdmittedCompliancePack,
+    tenant_id: &TenantId,
     template: PermittedClaimTemplate,
     claims_software_certification: bool,
     scope: Option<ControlledClaimScope>,
     now_epoch_seconds: u64,
 ) -> Result<String, PolicyError> {
     admitted_pack.verify_active_at(now_epoch_seconds)?;
+    admitted_pack.verify_tenant(tenant_id)?;
     let spec = admitted_pack.spec();
     if claims_software_certification && spec.forbids_software_certification_claim {
         return Err(PolicyError::ComplianceAdmissionDenied(format!(
@@ -1508,18 +1516,7 @@ impl UnsignedComplianceAssessmentEvidence {
     }
 }
 
-/// Project a [`ComplianceCheckInput`] into an [`UnsignedComplianceAssessmentEvidence`] container
-/// carrying both the unsigned Evidence `0.2` JSON object and the exact domain-separated outer
-/// signing payload (`DOMAIN_EVIDENCE_OUTER_SIGNING_V1 || pre_canonical`) verified by
-/// `munio-evidence`.
-///
-/// Callers must first obtain a sealed [`AdmittedCompliancePack`] via [`admit_compliance_pack`]
-/// and supply a trusted `now_epoch_seconds` timestamp so expiring admission rights are re-checked
-/// at export time. The input's `pack_id` and `pack_version` must match `admitted_pack`, and every
-/// [`ControlMapping`] on `input` must bind to an admitted `(framework, framework_version)` covered
-/// by either `admitted_pack` or an active pack in `crosswalk_admitted_packs`.
-///
-/// After signing [`UnsignedComplianceAssessmentEvidence::signing_payload`], callers invoke
+/// Sort control mappings into canonical order and fail closed on duplicates.
 fn canonicalize_control_mappings<'a>(
     mappings: &'a [ControlMapping],
     record_id: &str,
@@ -1626,6 +1623,8 @@ pub fn project_evidence_02_compliance_assessment(
             admitted_pack.framework_version()
         )));
     }
+    let mut seen_pack_ids: BTreeSet<&str> = BTreeSet::new();
+    seen_pack_ids.insert(admitted_pack.pack_id());
     let mut admitted_controls_by_framework: BTreeMap<(&str, &str), BTreeSet<&str>> =
         BTreeMap::new();
     admitted_controls_by_framework
@@ -1640,6 +1639,12 @@ pub fn project_evidence_02_compliance_assessment(
     for cw in crosswalk_admitted_packs {
         cw.verify_active_at(now_epoch_seconds)?;
         cw.verify_tenant(&input.tenant_id)?;
+        if !seen_pack_ids.insert(cw.pack_id()) {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "duplicate admitted compliance pack `{}` in crosswalk_admitted_packs",
+                cw.pack_id()
+            )));
+        }
         admitted_controls_by_framework
             .entry((cw.framework(), cw.framework_version()))
             .or_default()
@@ -1844,6 +1849,57 @@ pub struct OscalExportBundle {
     pub assessment_plan_digest: Sha256Digest,
 }
 
+fn enforce_oscal_mcj1_budget(root: &JsonValue) -> Result<(), PolicyError> {
+    let mut nodes: usize = 0;
+    let mut string_bytes: usize = 0;
+    let mut stack: Vec<&JsonValue> = vec![root];
+    while let Some(value) = stack.pop() {
+        nodes = nodes.saturating_add(1);
+        if nodes > MCJ1_MAX_NODES {
+            return Err(PolicyError::BoundExceeded {
+                collection: "oscal_export_nodes",
+                max: MCJ1_MAX_NODES,
+                found: nodes,
+            });
+        }
+        match value {
+            JsonValue::String(s) => {
+                string_bytes = string_bytes.saturating_add(s.len());
+                if string_bytes > MCJ1_MAX_STRING_BYTES {
+                    return Err(PolicyError::BoundExceeded {
+                        collection: "oscal_export_string_bytes",
+                        max: MCJ1_MAX_STRING_BYTES,
+                        found: string_bytes,
+                    });
+                }
+            }
+            JsonValue::Array(items) => {
+                stack.extend(items.iter());
+            }
+            JsonValue::Object(map) => {
+                for (k, v) in map {
+                    string_bytes = string_bytes.saturating_add(k.len());
+                    if string_bytes > MCJ1_MAX_STRING_BYTES {
+                        return Err(PolicyError::BoundExceeded {
+                            collection: "oscal_export_string_bytes",
+                            max: MCJ1_MAX_STRING_BYTES,
+                            found: string_bytes,
+                        });
+                    }
+                    stack.push(v);
+                }
+            }
+            JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn canonicalize_oscal_document(doc: &JsonValue) -> Result<String, PolicyError> {
+    enforce_oscal_mcj1_budget(doc)?;
+    doc.to_canonical_string().map_err(PolicyError::Mcj1)
+}
+
 /// Export compliance check results into a deterministic, schema-valid NIST OSCAL `1.2.0`
 /// `assessment-results` canonical JSON document paired with its companion `assessment-plan`
 /// document.
@@ -1851,10 +1907,12 @@ pub struct OscalExportBundle {
 /// Every referenced compliance pack and every control mapping `(framework, framework_version)`
 /// must be covered by an active (non-expired at `now_epoch_seconds`) sealed
 /// [`AdmittedCompliancePack`] token in `admitted_packs` with matching `pack_id` and catalog
-/// `framework_version`. Duplicate control mappings within a check fail closed and mappings are
-/// canonically sorted so exports are permutation-invariant. Each export is bounded to at most
-/// [`MAX_OSCAL_EXPORT_CHECKS`] checks and [`MAX_MAPPINGS_PER_CHECK`] mappings per check to remain
-/// safely within MCJ-1 canonicalization limits.
+/// `framework_version`. Duplicate `pack_id` tokens in `admitted_packs` and duplicate control
+/// mappings within a check fail closed, and mappings are canonically sorted so exports are
+/// permutation-invariant. Each export is bounded to at most [`MAX_OSCAL_EXPORT_CHECKS`] checks,
+/// [`MAX_MAPPINGS_PER_CHECK`] mappings per check, and aggregate MCJ-1 canonicalization budgets
+/// ([`MCJ1_MAX_NODES`] JSON nodes and [`MCJ1_MAX_STRING_BYTES`] cumulative UTF-8 string bytes,
+/// enforced up front via [`PolicyError::BoundExceeded`]).
 ///
 /// Internal referential integrity is self-contained and schema-conformant against official NIST
 /// OSCAL `1.2.0` JSON schemas:
@@ -1923,7 +1981,12 @@ pub fn export_oscal_1_2_assessment_results(
     for pack in admitted_packs {
         pack.verify_active_at(now_epoch_seconds)?;
         pack.verify_tenant(&tenant_id)?;
-        admitted_by_id.insert(pack.pack_id(), pack);
+        if admitted_by_id.insert(pack.pack_id(), pack).is_some() {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "duplicate admitted compliance pack `{}` in admitted_packs",
+                pack.pack_id()
+            )));
+        }
         admitted_controls_by_framework
             .entry((pack.framework(), pack.framework_version()))
             .or_default()
@@ -2418,9 +2481,8 @@ pub fn export_oscal_1_2_assessment_results(
 
     let mut ap_root = BTreeMap::new();
     ap_root.insert("assessment-plan".to_owned(), JsonValue::Object(ap));
-    let assessment_plan_canonical_json = JsonValue::Object(ap_root)
-        .to_canonical_string()
-        .map_err(PolicyError::Mcj1)?;
+    let ap_doc = JsonValue::Object(ap_root);
+    let assessment_plan_canonical_json = canonicalize_oscal_document(&ap_doc)?;
     let assessment_plan_digest = try_sha256_domain(
         DOMAIN_POLICY_COMPLIANCE_ASSESSMENT_PLAN_SHA256_TAG,
         assessment_plan_canonical_json.as_bytes(),
@@ -2573,9 +2635,8 @@ pub fn export_oscal_1_2_assessment_results(
     let mut root = BTreeMap::new();
     root.insert("assessment-results".to_owned(), JsonValue::Object(ar));
 
-    let canonical_json = JsonValue::Object(root)
-        .to_canonical_string()
-        .map_err(PolicyError::Mcj1)?;
+    let ar_doc = JsonValue::Object(root);
+    let canonical_json = canonicalize_oscal_document(&ar_doc)?;
     let digest = try_sha256_domain(
         DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256_TAG,
         canonical_json.as_bytes(),
@@ -3453,9 +3514,12 @@ mod tests {
     #[test]
     fn controlled_claim_templates_require_active_admission_and_block_hds_software_certification()
     -> Result<(), Box<dyn std::error::Error>> {
+        let tid_a = tenant_a();
+        let tid_b = TenantId::parse("22222222-2222-4222-8222-222222222222")?;
         let hds_token = admitted_pack("hds-referentiel", "rights-hds-claim")?;
         let ok_claim = render_controlled_claim(
             &hds_token,
+            &tid_a,
             PermittedClaimTemplate::TechnicalControlAlignment,
             false,
             Some(ControlledClaimScope::ClinicalEndpoints),
@@ -3466,6 +3530,7 @@ mod tests {
         assert!(matches!(
             render_controlled_claim(
                 &hds_token,
+                &tid_a,
                 PermittedClaimTemplate::AuditEvidenceSupport,
                 true,
                 None,
@@ -3473,10 +3538,74 @@ mod tests {
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
+        // Nil tenant_id fails closed with InvalidIdentifier.
+        assert!(matches!(
+            render_controlled_claim(
+                &hds_token,
+                &TenantId::nil(),
+                PermittedClaimTemplate::TechnicalControlAlignment,
+                false,
+                None,
+                TEST_NOW_EPOCH,
+            ),
+            Err(PolicyError::InvalidIdentifier {
+                field: "tenant_id",
+                ..
+            })
+        ));
+        // Tenant-bound token fails closed for another tenant with CrossTenantViolation.
+        let rev = reviewer()?;
+        let verifier = KeyedRightsVerifier::new(rev.clone());
+        let cis_manifest_digest =
+            compute_pack_control_manifest_digest("cis-benchmarks", "8.0", &ID_ONLY_CONTROLS)?;
+        let cis_rights_a = signed_rights_with(
+            &verifier,
+            "rights-cis-claim-tenant-a",
+            Some(tid_a.clone()),
+            "cis-benchmarks",
+            "8.0",
+            DistributionMode::CustomerSuppliedAdapter,
+            "Customer-licensed CIS token for tenant A",
+            rev,
+            TEST_ISSUED_EPOCH,
+            Some(TEST_EXPIRY_EPOCH),
+            false,
+            cis_manifest_digest,
+        )?;
+        let cis_token_a = admit_compliance_pack(
+            "cis-benchmarks",
+            Some(&cis_rights_a),
+            &verifier,
+            TEST_NOW_EPOCH,
+            &ID_ONLY_CONTROLS,
+        )?;
+        assert!(
+            render_controlled_claim(
+                &cis_token_a,
+                &tid_a,
+                PermittedClaimTemplate::TechnicalControlAlignment,
+                false,
+                None,
+                TEST_NOW_EPOCH,
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            render_controlled_claim(
+                &cis_token_a,
+                &tid_b,
+                PermittedClaimTemplate::TechnicalControlAlignment,
+                false,
+                None,
+                TEST_NOW_EPOCH,
+            ),
+            Err(PolicyError::CrossTenantViolation)
+        ));
         // Pre-issuance and expired admission timestamps fail closed.
         assert!(matches!(
             render_controlled_claim(
                 &hds_token,
+                &tid_a,
                 PermittedClaimTemplate::TechnicalControlAlignment,
                 false,
                 None,
@@ -3487,6 +3616,7 @@ mod tests {
         assert!(matches!(
             render_controlled_claim(
                 &hds_token,
+                &tid_a,
                 PermittedClaimTemplate::TechnicalControlAlignment,
                 false,
                 None,
@@ -3511,6 +3641,7 @@ mod tests {
         assert!(matches!(
             render_controlled_claim(
                 &forged_draft,
+                &tid_a,
                 PermittedClaimTemplate::TechnicalControlAlignment,
                 false,
                 None,
@@ -3981,6 +4112,7 @@ mod tests {
         let hds_claim_token = admitted_pack("hds-referentiel", "rights-hds-claim-audit")?;
         let audit_claim = render_controlled_claim(
             &hds_claim_token,
+            &tenant_a(),
             PermittedClaimTemplate::AuditEvidenceSupport,
             false,
             None,
@@ -4581,6 +4713,7 @@ mod tests {
         let hds_scope_token = admitted_pack("hds-referentiel", "rights-hds-scope-check")?;
         let with_scope = render_controlled_claim(
             &hds_scope_token,
+            &tenant_a(),
             PermittedClaimTemplate::TechnicalControlAlignment,
             false,
             Some(ControlledClaimScope::ProductionTenant),
@@ -4589,6 +4722,7 @@ mod tests {
         assert!(with_scope.ends_with("Scope: production tenant scope."));
         let without_scope = render_controlled_claim(
             &hds_scope_token,
+            &tenant_a(),
             PermittedClaimTemplate::TechnicalControlAlignment,
             false,
             None,
@@ -5136,6 +5270,7 @@ mod tests {
             assert_eq!(scope.as_str(), expected_label);
             let rendered = render_controlled_claim(
                 &hds_token,
+                &tenant_a(),
                 PermittedClaimTemplate::TechnicalControlAlignment,
                 false,
                 Some(scope),
@@ -5146,6 +5281,7 @@ mod tests {
         assert!(
             render_controlled_claim(
                 &hds_token,
+                &tenant_a(),
                 PermittedClaimTemplate::AuditEvidenceSupport,
                 false,
                 None,
@@ -5988,7 +6124,7 @@ mod tests {
 
         let dup_check = ComplianceCheckInput {
             mappings: vec![mapping_hds.clone(), mapping_hds],
-            ..check_order_a
+            ..check_order_a.clone()
         };
         assert!(matches!(
             project_evidence_02_compliance_assessment(&dup_check, &hds_multi, &[], TEST_NOW_EPOCH,),
@@ -6001,9 +6137,120 @@ mod tests {
                 "2026-12-15T10:05:00Z",
                 TEST_NOW_EPOCH,
                 &[dup_check],
-                &[hds_multi],
+                std::slice::from_ref(&hds_multi),
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Duplicate pack_id tokens fail closed in both Evidence 0.2 crosswalks and OSCAL exports.
+        assert!(matches!(
+            project_evidence_02_compliance_assessment(
+                &check_order_a,
+                &hds_multi,
+                std::slice::from_ref(&hds_multi),
+                TEST_NOW_EPOCH,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(ref msg))
+                if msg.contains("duplicate admitted compliance pack")
+        ));
+        assert!(matches!(
+            project_evidence_02_compliance_assessment(
+                &check_order_a,
+                &hds_multi,
+                &[anssi_multi.clone(), anssi_multi.clone()],
+                TEST_NOW_EPOCH,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(ref msg))
+                if msg.contains("duplicate admitted compliance pack")
+        ));
+        assert!(matches!(
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_2,
+                tenant_a(),
+                "2026-12-15T10:05:00Z",
+                TEST_NOW_EPOCH,
+                std::slice::from_ref(&check_order_a),
+                &[hds_multi.clone(), hds_multi.clone(), anssi_multi],
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(ref msg))
+                if msg.contains("duplicate admitted compliance pack")
+        ));
+
+        // Aggregate MCJ-1 node and string-byte budgets are enforced up front via BoundExceeded.
+        let at_nodes = JsonValue::Array(vec![JsonValue::Int(0); MCJ1_MAX_NODES - 1]);
+        enforce_oscal_mcj1_budget(&at_nodes)?;
+        let over_nodes = JsonValue::Array(vec![JsonValue::Int(0); MCJ1_MAX_NODES]);
+        assert_eq!(
+            enforce_oscal_mcj1_budget(&over_nodes),
+            Err(PolicyError::BoundExceeded {
+                collection: "oscal_export_nodes",
+                max: MCJ1_MAX_NODES,
+                found: MCJ1_MAX_NODES + 1,
+            })
+        );
+        let exact_str = JsonValue::String("a".repeat(MCJ1_MAX_STRING_BYTES));
+        enforce_oscal_mcj1_budget(&exact_str)?;
+        let over_str = JsonValue::String("a".repeat(MCJ1_MAX_STRING_BYTES + 1));
+        assert_eq!(
+            enforce_oscal_mcj1_budget(&over_str),
+            Err(PolicyError::BoundExceeded {
+                collection: "oscal_export_string_bytes",
+                max: MCJ1_MAX_STRING_BYTES,
+                found: MCJ1_MAX_STRING_BYTES + 1,
+            })
+        );
+        let mut exact_key_obj = BTreeMap::new();
+        exact_key_obj.insert("k".repeat(MCJ1_MAX_STRING_BYTES), JsonValue::Null);
+        enforce_oscal_mcj1_budget(&JsonValue::Object(exact_key_obj))?;
+        let mut over_key_obj = BTreeMap::new();
+        over_key_obj.insert("k".repeat(MCJ1_MAX_STRING_BYTES + 1), JsonValue::Null);
+        assert_eq!(
+            enforce_oscal_mcj1_budget(&JsonValue::Object(over_key_obj)),
+            Err(PolicyError::BoundExceeded {
+                collection: "oscal_export_string_bytes",
+                max: MCJ1_MAX_STRING_BYTES,
+                found: MCJ1_MAX_STRING_BYTES + 1,
+            })
+        );
+
+        // Worst-case long identifiers below/at MAX_OSCAL_EXPORT_CHECKS fail closed with
+        // BoundExceeded instead of an opaque MCJ-1 error.
+        let long_prefix = "x".repeat(240);
+        let heavy_checks: Vec<ComplianceCheckInput> = (0..MAX_OSCAL_EXPORT_CHECKS)
+            .map(|idx| ComplianceCheckInput {
+                record_id: format!("{long_prefix}-rec-{idx:04}"),
+                tenant_id: tenant_a(),
+                asset_id: format!("{long_prefix}-ast-{idx:04}"),
+                check_id: format!("{long_prefix}-CHK-{idx:04}"),
+                pack_id: "hds-referentiel".to_owned(),
+                pack_version: "2.0".to_owned(),
+                policy_revision_digest: Sha256Digest::from_bytes([0x55; 32]),
+                collected_at_rfc3339: "2026-12-15T10:00:00Z".to_owned(),
+                status: ComplianceCheckStatus::Pass,
+                mappings: vec![ControlMapping {
+                    framework: "HDS".to_owned(),
+                    framework_version: "2.0".to_owned(),
+                    control_id: "CTRL-01".to_owned(),
+                    mapping_version: "1.0".to_owned(),
+                }],
+                signer: "signer-perm".to_owned(),
+                signature_algorithm: "ml-dsa-65".to_owned(),
+            })
+            .collect();
+        assert!(matches!(
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_2,
+                tenant_a(),
+                "2026-12-15T10:05:00Z",
+                TEST_NOW_EPOCH,
+                &heavy_checks,
+                &[hds_multi],
+            ),
+            Err(PolicyError::BoundExceeded {
+                collection: "oscal_export_string_bytes",
+                max: MCJ1_MAX_STRING_BYTES,
+                ..
+            })
         ));
         Ok(())
     }

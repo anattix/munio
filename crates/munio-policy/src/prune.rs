@@ -310,7 +310,10 @@ pub trait DesiredScopeAnchorStore {
     ///
     /// Implementations must enforce exact equality on `expected`, strictly monotonic
     /// `desired_generation` advancement (`next.desired_generation > expected.desired_generation`),
-    /// and non-decreasing `bound_ledger_epoch` (`next.bound_ledger_epoch >= expected.bound_ledger_epoch`).
+    /// non-decreasing `bound_ledger_epoch` (`next.bound_ledger_epoch >= expected.bound_ledger_epoch`),
+    /// unchanged `policy_id` (`next.policy_id == expected.policy_id`; cross-policy migration requires
+    /// an explicit administrative transition outside routine CAS), and non-decreasing
+    /// `policy_revision` (`next.policy_revision >= expected.policy_revision`).
     ///
     /// # Errors
     ///
@@ -542,6 +545,16 @@ impl DesiredScopeAnchorStore for InMemoryDesiredScopeAnchorStore {
         if next.bound_ledger_epoch < expected.bound_ledger_epoch {
             return Err(PolicyError::PruneApplyConflict(
                 "desired scope freshness anchor CAS forbids bound_ledger_epoch rollback".to_owned(),
+            ));
+        }
+        if next.policy_id != expected.policy_id {
+            return Err(PolicyError::PruneApplyConflict(
+                "desired scope freshness anchor CAS forbids policy_id substitution".to_owned(),
+            ));
+        }
+        if next.policy_revision < expected.policy_revision {
+            return Err(PolicyError::PruneApplyConflict(
+                "desired scope freshness anchor CAS forbids policy_revision rollback".to_owned(),
             ));
         }
         *current = next.clone();
@@ -1457,9 +1470,20 @@ pub enum PruneAction {
         /// Sorted canonical identifiers of strict descendants preventing deletion.
         protected_descendants: Vec<String>,
     },
+    /// Object is absent from `D` and owned by `D.owner` in `L`, but `L.recorded_epoch` is strictly
+    /// newer than `D.bound_ledger_epoch`; blocked from automatic deletion because the desired
+    /// declaration predates the ledger record's creation epoch.
+    StaleDesiredBinding {
+        /// Canonical object identifier.
+        object_id: String,
+        /// Monotonic ledger epoch at which this active ownership record was recorded.
+        recorded_epoch: u64,
+        /// Ledger epoch against which the desired declaration was issued.
+        bound_ledger_epoch: u64,
+    },
     /// Safe deletion candidate: absent from complete `D`, actively owned by `D.owner` in verified
-    /// `L`, observed in complete `O` with exact digest match, no competing owner, and zero
-    /// protected descendants.
+    /// `L` with `L.recorded_epoch <= D.bound_ledger_epoch`, observed in complete `O` with exact
+    /// digest match, no competing owner, and zero protected descendants.
     CandidateDelete {
         /// Canonical relative slash-delimited object identifier (`seg(/seg)*`).
         object_id: String,
@@ -1947,6 +1971,12 @@ pub fn plan_three_way_prune(
                         object_id: object_id.clone(),
                         ledger_owner: l_rec.owner.clone(),
                         competing_owner: comp.clone(),
+                    })
+                } else if l_rec.recorded_epoch > desired_decl.bound_ledger_epoch {
+                    Some(PruneAction::StaleDesiredBinding {
+                        object_id: object_id.clone(),
+                        recorded_epoch: l_rec.recorded_epoch,
+                        bound_ledger_epoch: desired_decl.bound_ledger_epoch,
                     })
                 } else if o_rec.observed_digest != l_rec.expected_digest
                     || o_rec.observed_revision != l_rec.recorded_host_revision
@@ -5152,7 +5182,7 @@ mod tests {
             policy_id: "pol-base".to_owned(),
             policy_revision: 1,
             policy_content_digest: policy_digest_of("pol-base", 1),
-            bound_ledger_epoch: 1,
+            bound_ledger_epoch: 5,
             complete: true,
             desired_objects: BTreeMap::new(),
         })?;
@@ -5739,7 +5769,7 @@ mod tests {
             policy_id: "pol-base".to_owned(),
             policy_revision: 1,
             policy_content_digest: policy_digest_of("pol-base", 1),
-            bound_ledger_epoch: 1,
+            bound_ledger_epoch: 5,
             complete: true,
             desired_objects: BTreeMap::new(),
         })?;
@@ -7100,18 +7130,40 @@ mod tests {
             Err(PolicyError::PruneApplyConflict(_))
         ));
 
+        // CAS rejects policy_id substitution on an existing anchored scope.
+        let mut swapped_policy = base_decl.clone();
+        swapped_policy.desired_generation = 2;
+        swapped_policy.policy_id = "pol-other".to_owned();
+        swapped_policy.policy_content_digest = policy_digest_of("pol-other", 1);
+        let verified_swapped_policy = try_verify_desired(swapped_policy)?;
+        assert!(matches!(
+            desired_store.advance_verified_declaration(&anchor_gen1, &verified_swapped_policy),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+
         // Advance desired anchor store to gen-2 (re-adding obj-prune-safe under pol-base@2).
-        let mut gen2_decl = base_decl;
+        let mut gen2_decl = base_decl.clone();
         gen2_decl.desired_generation = 2;
         gen2_decl.policy_revision = 2;
         gen2_decl.policy_content_digest = policy_digest_of("pol-base", 2);
         gen2_decl
             .desired_objects
             .insert("obj-prune-safe".to_owned(), digest_of(b"old"));
-        let verified_gen2 = try_verify_desired(gen2_decl)?;
+        let verified_gen2 = try_verify_desired(gen2_decl.clone())?;
         let anchor_gen2 =
             desired_store.advance_verified_declaration(&anchor_gen1, &verified_gen2)?;
         assert_eq!(anchor_gen2.desired_generation, 2);
+
+        // CAS rejects policy_revision rollback even when desired_generation strictly advances.
+        let mut rollback_policy_rev = base_decl;
+        rollback_policy_rev.desired_generation = 3;
+        rollback_policy_rev.policy_revision = 1;
+        rollback_policy_rev.policy_content_digest = policy_digest_of("pol-base", 1);
+        let verified_rollback_policy_rev = try_verify_desired(rollback_policy_rev)?;
+        assert!(matches!(
+            desired_store.advance_verified_declaration(&anchor_gen2, &verified_rollback_policy_rev),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
 
         // Stale CAS expected anchor fails closed.
         assert!(matches!(
@@ -7142,6 +7194,15 @@ mod tests {
             ),
             Err(PolicyError::PruneApplyConflict(_))
         ));
+
+        // Advancing desired_generation at equal policy_revision (same policy_id) succeeds.
+        let mut gen3_same_rev = gen2_decl;
+        gen3_same_rev.desired_generation = 3;
+        let verified_gen3 = try_verify_desired(gen3_same_rev)?;
+        let anchor_gen3 =
+            desired_store.advance_verified_declaration(&anchor_gen2, &verified_gen3)?;
+        assert_eq!(anchor_gen3.desired_generation, 3);
+        assert_eq!(anchor_gen3.policy_revision, 2);
         Ok(())
     }
 
@@ -7647,6 +7708,116 @@ mod tests {
                 "very-long-top-level-candidate-object",
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stale_desired_binding_blocks_deletion_and_protects_ancestors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let verifier = DigestMatchVerifier { accept: true };
+        let make_rec = |id: &str, recorded_epoch: u64| OwnershipLedgerRecord {
+            object_id: id.to_owned(),
+            tenant_id: tid.clone(),
+            owner: "root-sec".to_owned(),
+            policy_id: "pol-stale".to_owned(),
+            policy_revision: 1,
+            policy_content_digest: policy_digest_of("pol-stale", 1),
+            recorded_epoch,
+            recorded_host_revision: 1,
+            expected_digest: digest_of(id.as_bytes()),
+            deleted_tombstone: false,
+        };
+        let make_obs = |id: &str| ObservedObject {
+            object_id: id.to_owned(),
+            observed_digest: digest_of(id.as_bytes()),
+            observed_revision: 1,
+            competing_owner: None,
+        };
+
+        // Ledger snapshot is at a newer epoch (6) than the desired declaration's bound_ledger_epoch
+        // (5). `dir/newer` was recorded at 6 (> 5) so it must emit StaleDesiredBinding and protect
+        // its ancestor `dir` (recorded at 5); `boundary-safe` (recorded at 5 == 5) remains a
+        // valid CandidateDelete.
+        let mut records = BTreeMap::new();
+        records.insert("dir".to_owned(), make_rec("dir", 5));
+        records.insert("dir/newer".to_owned(), make_rec("dir/newer", 6));
+        records.insert("boundary-safe".to_owned(), make_rec("boundary-safe", 5));
+
+        let mut observed = BTreeMap::new();
+        for id in ["dir", "dir/newer", "boundary-safe"] {
+            observed.insert(id.to_owned(), make_obs(id));
+        }
+
+        let ledger = OwnershipLedgerSnapshot {
+            tenant_id: tid.clone(),
+            target_scope_id: "dev-stale".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            epoch: 6,
+            ancestor_generations: BTreeMap::new(),
+            signer: "signer-ledger-01".to_owned(),
+            records,
+            signature_bytes: vec![0xA5, 0x5A],
+        };
+        let obs = ObservedScopeSnapshot {
+            tenant_id: tid.clone(),
+            target_scope_id: "dev-stale".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            complete: true,
+            objects: observed,
+        };
+        let decl = try_verify_desired(CompleteScopeDeclaration {
+            tenant_id: tid,
+            target_scope_id: "dev-stale".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            owner: "root-sec".to_owned(),
+            desired_generation: 2,
+            policy_id: "pol-stale".to_owned(),
+            policy_revision: 2,
+            policy_content_digest: policy_digest_of("pol-stale", 2),
+            bound_ledger_epoch: 5,
+            complete: true,
+            desired_objects: BTreeMap::new(),
+        })?;
+
+        let mut lstore = InMemoryLedgerAnchorStore::new();
+        lstore.register_snapshot_anchor(&ledger, &verifier)?;
+        let mut dstore = InMemoryDesiredScopeAnchorStore::new();
+        dstore.register_verified_declaration(&decl)?;
+
+        let plan = plan_three_way_prune(&decl, &ledger, &obs, &dstore, &lstore, &verifier)?;
+        let stale_action = PruneAction::StaleDesiredBinding {
+            object_id: "dir/newer".to_owned(),
+            recorded_epoch: 6,
+            bound_ledger_epoch: 5,
+        };
+        assert!(plan.actions().contains(&stale_action));
+        assert!(
+            plan.actions()
+                .contains(&PruneAction::ProtectedDescendantConflict {
+                    object_id: "dir".to_owned(),
+                    protected_descendants: vec!["dir/newer".to_owned()],
+                })
+        );
+        assert_eq!(plan.candidate_delete_count(), 1);
+        assert!(plan.actions().iter().any(|act| matches!(
+            act,
+            PruneAction::CandidateDelete {
+                object_id,
+                expected_recorded_epoch: 5,
+                ..
+            } if object_id == "boundary-safe"
+        )));
+        assert!(matches!(
+            plan.validate_apply_cas(
+                &stale_action,
+                &obs.bind_object("dir/newer"),
+                &decl,
+                &dstore,
+                &lstore,
+            ),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
         Ok(())
     }
 }
