@@ -62,15 +62,18 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   (`kani_merge_deny_overrides`,
   `kani_merge_deny_overrides_same_depth_and_non_enforced_monotonicity`,
   `kani_merge_device_restriction_dominance`,
-  `kani_merge_first_root_exclusive`, `kani_merge_intersection`, `kani_merge_intersection_wrapper`,
-  `kani_merge_most_restrictive`, `kani_merge_most_restrictive_three_active`,
-  `kani_merge_ordered_last_writer`, `kani_merge_ordered_last_writer_three_contributions`,
-  `kani_merge_union`, `kani_merge_union_cap`, `kani_merge_union_wrapper`, and
+  `kani_merge_first_root_exclusive`, `kani_merge_intersection_core`,
+  `kani_merge_intersection_wrapper`, `kani_merge_most_restrictive`,
+  `kani_merge_most_restrictive_three_active`, `kani_merge_ordered_last_writer`,
+  `kani_merge_ordered_last_writer_three_contributions`, `kani_merge_union_core`,
+  `kani_merge_union_cap`, `kani_merge_union_wrapper`, and
   `kani_partial_order_constructor_biconditional_three_elements`)
   verifying bounded permutation invariance, `block_inheritance` and shallowest-root `enforced`
   precedence across all six declared per-setting merge operators (`ordered-last-writer`,
   `deny-overrides`, `intersection`, `union`, `first-root-exclusive`, and validated 3-element
-  partial-order `most-restrictive`), same-depth enforced-vs-non-enforced peer dominance and
+  partial-order `most-restrictive`), operator-aware enforced override filtering (allowing
+  `enforced` to bypass `block_inheritance` strictly on restrictive operators while preventing
+  permissive `union` overrides), same-depth enforced-vs-non-enforced peer dominance and
   fixed-enforced-set added non-enforced `Deny` monotonicity, fail-closed enforced and incomparable
   conflict rejection, bounded sorted-set intersection/union and cap enforcement, and
   device-over-user security restriction dominance (supplemented by exhaustive randomized
@@ -81,43 +84,50 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `ResourceSchemaPin` binding verification (including `extract_action_resource_schema_pin` across
   apply and revert actions), executable-expression rejection, Unicode non-canonical text rejection
   (including Kirat Rai combining signs), and bounded Kleene three-valued target predicate
-  evaluation; single-tenant acyclic scope hierarchy resolution (`ScopeTree::canonical_digest`)
-  enforcing monotonic container-kind rank ordering (`Tenant -> Organization -> Site -> Department
-  -> Unit` with `Device`/`User` leaves) and tracking unknown-predicate assignments; deterministic
-  compiler front-end enforcing OS mechanism ownership and coexistence, per-revision
-  `PolicyLifecycleMode` restriction clamping, cryptographically verified, topology-bound
-  (`scope_tree_digest`), lifetime-bounded (`<= 7` days from `issued_at_unix`), and use-time
-  revocation-checked (`AutoCorrectAuthorizationRevocationChecker`)
-  `VerifiedAutoCorrectAuthorization` (requiring explicit signed consent to skip unknown restrictive
-  predicates under `AutoCorrect` and recording `scope_tree_digest` and `compile_time_unix` in plan
-  metadata), default fail-closed unknown predicate gating
-  (`UnknownPredicatePolicy::FailClosedRestrictive`, rejecting unknown-predicate enforced
-  assignments regardless of merge operator), bounded distinct-revision validation and O(log N)
-  assignment lookup, authenticated ledger-backed unassignment (`VerifiedOwnershipLedger`, binding
-  `unassign_behavior`) and inheritance-blocked setting provenance, and `CompiledPlan` emission;
-  fail-closed three-way prune over signer-bound complete desired scope `D` (carrying signed
-  `retained_persist_objects`), cryptographically verified ownership ledger `L`
-  (`VerifiedOwnershipLedger`, carrying signed `unassign_behavior`) with pinned
-  `DurableFreshnessAuthority`-backed anchor stores (`InMemoryDesiredScopeAnchorStore`,
-  `InMemoryLedgerAnchorStore`), sealed verified CAS advancement tokens
-  (`VerifiedDesiredAnchorAdvance`, `VerifiedLedgerAnchorAdvance`) enforcing consecutive `+1`
-  epoch CAS and predecessor-ancestor attestation (forbidding raw unverified anchor writes,
-  same-revision content mutation, and epoch skipping), cross-policy lineage conflict detection
-  (`PruneAction::PolicyLineageConflict`), persistent residue retention
+  evaluation; single-tenant acyclic scope hierarchy resolution (`ScopeTree::canonical_digest`,
+  `canonical_assignment_set_digest`) enforcing monotonic container-kind rank ordering (`Tenant ->
+  Organization -> Site -> Department -> Unit` with `Device`/`User` leaves) and tracking
+  unknown-predicate assignments; deterministic compiler front-end enforcing OS mechanism ownership
+  and coexistence, per-revision `PolicyLifecycleMode` risk-rank ceiling clamping
+  (`PolicyLifecycleMode::within_ceiling`), cryptographically verified, topology- and
+  assignment-bound (`scope_tree_digest`, `approved_assignments_digest`), lifetime-bounded
+  (`<= 7` days from `issued_at_unix`), and use-time revocation-checked
+  (`AutoCorrectAuthorizationRevocationChecker`) `VerifiedAutoCorrectAuthorization` (requiring
+  explicit signed consent to skip unknown restrictive predicates under `AutoCorrect` and recording
+  `scope_tree_digest`, `approved_assignments_digest`, and `compile_time_unix` in plan metadata),
+  default fail-closed unknown predicate gating (`UnknownPredicatePolicy::FailClosedRestrictive`,
+  rejecting unknown-predicate enforced assignments regardless of merge operator), bounded
+  distinct-revision validation and O(log N) assignment lookup, authenticated ledger-backed
+  unassignment (`VerifiedOwnershipLedger`, binding `unassign_behavior`) and inheritance-blocked
+  setting provenance, and `CompiledPlan` emission; fail-closed three-way prune over signer-bound
+  complete desired scope `D` (carrying signed `retained_persist_objects`), cryptographically
+  verified ownership ledger `L` (`VerifiedOwnershipLedger`, carrying signed `unassign_behavior`)
+  with non-clonable, pinned `DurableFreshnessAuthority`-backed anchor stores
+  (`InMemoryDesiredScopeAnchorStore`, `InMemoryLedgerAnchorStore`), sealed verified CAS
+  advancement tokens (`VerifiedDesiredAnchorAdvance`, `VerifiedLedgerAnchorAdvance`) enforcing
+  consecutive `+1` epoch CAS and predecessor-ancestor attestation (forbidding raw unverified anchor
+  writes, same-revision content mutation, and epoch skipping), cross-policy lineage conflict
+  detection (`PruneAction::PolicyLineageConflict`), persistent residue retention
   (`PruneAction::RetainPersistentResidue`), observed state `O` with unmanaged preexisting conflict
-  classification (`PruneAction::UnmanagedPreexistingConflict`), bounded-sample O(N * depth)
-  `ProtectedDescendantConflict` propagation, CAS apply validation, and atomic batch
-  `record_verified_deletions` over cryptographically verified `VerifiedDeletionReceipt` tombstones;
-  the fourteen-pack compliance catalog with bounded-lifetime distribution-rights admission,
+  classification (`PruneAction::UnmanagedPreexistingConflict`), leading-hyphen object-ID rejection,
+  bounded-sample O(N * depth) `ProtectedDescendantConflict` propagation, CAS apply validation
+  minting single-use `PruneApplyToken` capabilities executed through `FencedPruneExecutor` with
+  pre-delete live desired/ledger re-fencing (`PruneApplyToken::execute_fenced_delete`), and atomic
+  batch `record_verified_deletions` re-verifying live desired-scope anchors over cryptographically
+  verified, plan- and token-bound `VerifiedDeletionReceipt` tombstones; the fourteen-pack
+  compliance catalog with bounded-lifetime distribution-rights admission,
   `DistributionRightsRevocationChecker` withdrawal enforcement on admission and across every
   downstream claim/projection/export (including crosswalk target packs), ID-only third-party prose
   enforcement, strict ASCII/Latin-1 allowlisted claim-qualifier sanitization, cryptographically
   authenticated retention provenance (`RetentionProvenanceSnapshot`,
-  `RetentionProvenanceVerifier`, `VerifiedRetentionProvenance`), cryptographically verified
-  complete legal-hold snapshot arbitration (`LegalHoldSnapshotVerifier`,
-  `VerifiedLegalHoldSnapshot`) with signed monotonic `generation`, live
-  `LegalHoldCurrentnessAuthority` verification, 900-second erasure hold-age cap, and sealed
-  `ErasureExecutionFence` against concurrent hold publication, Evidence `0.2` projections with
+  `RetentionProvenanceVerifier`, `VerifiedRetentionProvenance`) with signed monotonic `generation`
+  and live `RetentionProvenanceCurrentnessAuthority` / `InMemoryRetentionProvenanceAuthority`
+  supersession fencing, cryptographically verified complete legal-hold snapshot arbitration
+  (`LegalHoldSnapshotVerifier`, `VerifiedLegalHoldSnapshot`) with signed monotonic `generation`,
+  live `LegalHoldCurrentnessAuthority` verification, 900-second erasure hold-age cap, and sealed
+  `ErasureExecutionFence` capping validity to the minimum of legal-hold freshness, legal-hold
+  expiry, and retention-provenance expiry while re-verifying live legal-hold and retention
+  authorities against concurrent publication, Evidence `0.2` projections with
   distinct domain-separated SHA-256 tags across check content, export content, and OSCAL documents
   plus nanosecond-normalized canonical UTC RFC 3339 timestamps, and deterministic NIST OSCAL
   `1.2.0` `assessment-results` export using content-bound deterministic v5-shaped SHA-256-derived

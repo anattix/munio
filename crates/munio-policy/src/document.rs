@@ -116,6 +116,24 @@ impl PolicyLifecycleMode {
         }
     }
 
+    /// Explicit risk rank used for authorization ceiling checks without depending on derived enum
+    /// variant declaration order.
+    #[must_use]
+    pub const fn risk_rank(self) -> u8 {
+        match self {
+            Self::MonitorOnly => 0,
+            Self::AuditStage => 1,
+            Self::AutoCorrect => 2,
+        }
+    }
+
+    /// Return `true` iff `self` does not exceed the authorized `ceiling` lifecycle mode under the
+    /// explicit [`Self::risk_rank`] hierarchy (`MonitorOnly < AuditStage < AutoCorrect`).
+    #[must_use]
+    pub const fn within_ceiling(self, ceiling: Self) -> bool {
+        self.risk_rank() <= ceiling.risk_rank()
+    }
+
     /// Return the more restrictive (less mutating) of `self` and `other` under the total order
     /// `MonitorOnly < AuditStage < AutoCorrect`.
     #[must_use]
@@ -1563,6 +1581,34 @@ pub enum AttributeValue {
     Text(String),
 }
 
+impl AttributeValue {
+    /// Serialize this typed attribute value into a canonical, type-tagged MCJ-1 [`JsonValue`] so
+    /// distinct variants (for example `Int(1)` vs `Text("1")`) never collide.
+    #[must_use]
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = BTreeMap::new();
+        match self {
+            Self::Null => {
+                obj.insert("type".to_owned(), JsonValue::String("null".to_owned()));
+                obj.insert("value".to_owned(), JsonValue::Null);
+            }
+            Self::Bool(v) => {
+                obj.insert("type".to_owned(), JsonValue::String("bool".to_owned()));
+                obj.insert("value".to_owned(), JsonValue::Bool(*v));
+            }
+            Self::Int(v) => {
+                obj.insert("type".to_owned(), JsonValue::String("int".to_owned()));
+                obj.insert("value".to_owned(), JsonValue::String(v.to_string()));
+            }
+            Self::Text(v) => {
+                obj.insert("type".to_owned(), JsonValue::String("text".to_owned()));
+                obj.insert("value".to_owned(), JsonValue::String(v.clone()));
+            }
+        }
+        JsonValue::Object(obj)
+    }
+}
+
 /// Bounded typed Boolean predicate over a pinned inventory schema.
 ///
 /// Admits only equality, inequality, bounded membership, conjunction, disjunction, and negation.
@@ -1610,6 +1656,100 @@ impl TargetPredicate {
     pub fn validate(&self, pinned_schema_attributes: &BTreeSet<String>) -> Result<(), PolicyError> {
         let mut nodes = 0_usize;
         self.validate_inner(1, &mut nodes, pinned_schema_attributes)
+    }
+
+    /// Serialize this predicate AST into a canonical MCJ-1 [`JsonValue`], enforcing the same
+    /// depth, AST node-count, and `In` membership bounds as [`Self::validate`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::InvalidPredicate`] if depth, total AST nodes, or `In` candidate
+    /// count exceeds its compile-time bound.
+    pub fn to_json_value(&self) -> Result<JsonValue, PolicyError> {
+        let mut nodes = 0_usize;
+        self.to_json_value_inner(1, &mut nodes)
+    }
+
+    fn to_json_value_inner(
+        &self,
+        depth: usize,
+        nodes: &mut usize,
+    ) -> Result<JsonValue, PolicyError> {
+        if depth > MAX_PREDICATE_DEPTH {
+            return Err(PolicyError::InvalidPredicate(format!(
+                "predicate depth exceeds maximum {MAX_PREDICATE_DEPTH}"
+            )));
+        }
+        *nodes = nodes.saturating_add(1);
+        if *nodes > MAX_PREDICATE_NODES {
+            return Err(PolicyError::InvalidPredicate(format!(
+                "predicate node count exceeds maximum {MAX_PREDICATE_NODES}"
+            )));
+        }
+        let mut obj = BTreeMap::new();
+        match self {
+            Self::Eq {
+                attribute,
+                expected,
+            } => {
+                obj.insert("op".to_owned(), JsonValue::String("eq".to_owned()));
+                obj.insert("attribute".to_owned(), JsonValue::String(attribute.clone()));
+                obj.insert("expected".to_owned(), expected.to_json_value());
+            }
+            Self::Ne {
+                attribute,
+                expected,
+            } => {
+                obj.insert("op".to_owned(), JsonValue::String("ne".to_owned()));
+                obj.insert("attribute".to_owned(), JsonValue::String(attribute.clone()));
+                obj.insert("expected".to_owned(), expected.to_json_value());
+            }
+            Self::In {
+                attribute,
+                candidates,
+            } => {
+                if candidates.len() > MAX_PREDICATE_IN_LIST {
+                    return Err(PolicyError::InvalidPredicate(format!(
+                        "predicate `in` candidate count exceeds maximum {MAX_PREDICATE_IN_LIST}"
+                    )));
+                }
+                obj.insert("op".to_owned(), JsonValue::String("in".to_owned()));
+                obj.insert("attribute".to_owned(), JsonValue::String(attribute.clone()));
+                obj.insert(
+                    "candidates".to_owned(),
+                    JsonValue::Array(
+                        candidates
+                            .iter()
+                            .map(AttributeValue::to_json_value)
+                            .collect(),
+                    ),
+                );
+            }
+            Self::And(children) => {
+                obj.insert("op".to_owned(), JsonValue::String("and".to_owned()));
+                let mut encoded = Vec::with_capacity(children.len());
+                for child in children {
+                    encoded.push(child.to_json_value_inner(depth + 1, nodes)?);
+                }
+                obj.insert("children".to_owned(), JsonValue::Array(encoded));
+            }
+            Self::Or(children) => {
+                obj.insert("op".to_owned(), JsonValue::String("or".to_owned()));
+                let mut encoded = Vec::with_capacity(children.len());
+                for child in children {
+                    encoded.push(child.to_json_value_inner(depth + 1, nodes)?);
+                }
+                obj.insert("children".to_owned(), JsonValue::Array(encoded));
+            }
+            Self::Not(child) => {
+                obj.insert("op".to_owned(), JsonValue::String("not".to_owned()));
+                obj.insert(
+                    "child".to_owned(),
+                    child.to_json_value_inner(depth + 1, nodes)?,
+                );
+            }
+        }
+        Ok(JsonValue::Object(obj))
     }
 
     fn validate_inner(
@@ -4217,6 +4357,86 @@ mod tests {
             PolicyRevision::from_json(&dup_ext_raw),
             Err(PolicyError::InvalidDocument(ref msg))
                 if msg.contains("duplicate critical extension")
+        ));
+
+        // Explicit lifecycle risk rank hierarchy (`MonitorOnly < AuditStage < AutoCorrect`).
+        assert_eq!(PolicyLifecycleMode::MonitorOnly.risk_rank(), 0);
+        assert_eq!(PolicyLifecycleMode::AuditStage.risk_rank(), 1);
+        assert_eq!(PolicyLifecycleMode::AutoCorrect.risk_rank(), 2);
+        assert!(PolicyLifecycleMode::MonitorOnly.within_ceiling(PolicyLifecycleMode::MonitorOnly));
+        assert!(PolicyLifecycleMode::MonitorOnly.within_ceiling(PolicyLifecycleMode::AuditStage));
+        assert!(PolicyLifecycleMode::MonitorOnly.within_ceiling(PolicyLifecycleMode::AutoCorrect));
+        assert!(!PolicyLifecycleMode::AuditStage.within_ceiling(PolicyLifecycleMode::MonitorOnly));
+        assert!(PolicyLifecycleMode::AuditStage.within_ceiling(PolicyLifecycleMode::AuditStage));
+        assert!(PolicyLifecycleMode::AuditStage.within_ceiling(PolicyLifecycleMode::AutoCorrect));
+        assert!(!PolicyLifecycleMode::AutoCorrect.within_ceiling(PolicyLifecycleMode::MonitorOnly));
+        assert!(!PolicyLifecycleMode::AutoCorrect.within_ceiling(PolicyLifecycleMode::AuditStage));
+        assert!(PolicyLifecycleMode::AutoCorrect.within_ceiling(PolicyLifecycleMode::AutoCorrect));
+        Ok(())
+    }
+
+    #[test]
+    fn target_predicate_to_json_value_enforces_exact_depth_node_and_in_list_bounds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let leaf = || TargetPredicate::Eq {
+            attribute: "host.os".to_owned(),
+            expected: AttributeValue::Text("linux".to_owned()),
+        };
+
+        // Depth boundary across And, Or, and Not: exact MAX_PREDICATE_DEPTH succeeds; +1 fails.
+        for kind in ["and", "or", "not"] {
+            let mut at_limit = leaf();
+            for _ in 1..MAX_PREDICATE_DEPTH {
+                at_limit = match kind {
+                    "and" => TargetPredicate::And(vec![at_limit]),
+                    "or" => TargetPredicate::Or(vec![at_limit]),
+                    _ => TargetPredicate::Not(Box::new(at_limit)),
+                };
+            }
+            assert!(at_limit.to_json_value().is_ok());
+
+            let over_limit = match kind {
+                "and" => TargetPredicate::And(vec![at_limit]),
+                "or" => TargetPredicate::Or(vec![at_limit]),
+                _ => TargetPredicate::Not(Box::new(at_limit)),
+            };
+            assert!(matches!(
+                over_limit.to_json_value(),
+                Err(PolicyError::InvalidPredicate(ref msg)) if msg.contains("depth")
+            ));
+        }
+
+        // Total node count boundary: root And + (MAX_PREDICATE_NODES - 1) leaves == MAX_PREDICATE_NODES.
+        let at_node_limit = TargetPredicate::And(vec![leaf(); MAX_PREDICATE_NODES - 1]);
+        assert!(at_node_limit.to_json_value().is_ok());
+        let over_node_limit = TargetPredicate::And(vec![leaf(); MAX_PREDICATE_NODES]);
+        assert!(matches!(
+            over_node_limit.to_json_value(),
+            Err(PolicyError::InvalidPredicate(ref msg)) if msg.contains("node count")
+        ));
+
+        // `In` candidate list boundary: below limit, exact MAX_PREDICATE_IN_LIST, and +1.
+        let below_in_limit = TargetPredicate::In {
+            attribute: "host.os".to_owned(),
+            candidates: vec![AttributeValue::Text("linux".to_owned())],
+        };
+        assert!(below_in_limit.to_json_value().is_ok());
+        let at_in_limit = TargetPredicate::In {
+            attribute: "host.os".to_owned(),
+            candidates: (0..MAX_PREDICATE_IN_LIST)
+                .map(|idx| AttributeValue::Int(idx as i64))
+                .collect(),
+        };
+        assert!(at_in_limit.to_json_value().is_ok());
+        let over_in_limit = TargetPredicate::In {
+            attribute: "host.os".to_owned(),
+            candidates: (0..=MAX_PREDICATE_IN_LIST)
+                .map(|idx| AttributeValue::Int(idx as i64))
+                .collect(),
+        };
+        assert!(matches!(
+            over_in_limit.to_json_value(),
+            Err(PolicyError::InvalidPredicate(ref msg)) if msg.contains("candidate count")
         ));
         Ok(())
     }

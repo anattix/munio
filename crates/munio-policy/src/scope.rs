@@ -6,7 +6,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use munio_contracts::digest::{DOMAIN_POLICY_SCOPE_TREE_SHA256_TAG, Sha256Digest};
+use munio_contracts::digest::{
+    DOMAIN_POLICY_ASSIGNMENT_SET_SHA256_TAG, DOMAIN_POLICY_SCOPE_TREE_SHA256_TAG, Sha256Digest,
+};
 use munio_contracts::ids::{TenantId, is_canonical_identifier};
 use munio_contracts::mcj1::JsonValue;
 use munio_crypto::digest::try_sha256_domain;
@@ -590,6 +592,138 @@ pub struct PolicyAssignment {
     pub policy_revision: u64,
     /// Optional bounded three-valued Kleene target predicate.
     pub target_predicate: Option<TargetPredicate>,
+}
+
+/// Compute a deterministic, permutation-invariant, domain-separated SHA-256 digest of a tenant's
+/// complete [`PolicyAssignment`] set under [`DOMAIN_POLICY_ASSIGNMENT_SET_SHA256_TAG`].
+///
+/// Covers `assignment_id`, `tenant_id`, `policy_id`, `policy_revision`, `scope_id`, `link_order`,
+/// `enforced`, and `target_predicate` for every assignment, sorted canonically by `assignment_id`.
+///
+/// # Errors
+///
+/// Returns [`PolicyError::InvalidIdentifier`] on nil `tenant_id` or non-canonical identifiers,
+/// [`PolicyError::CrossTenantViolation`] if any assignment belongs to another tenant,
+/// [`PolicyError::BoundExceeded`] if `assignments.len() > MAX_POLICY_ASSIGNMENTS`,
+/// [`PolicyError::InvalidScopeTree`] on duplicate `assignment_id` or `policy_revision == 0`,
+/// [`PolicyError::InvalidPredicate`] on over-bound predicates, or [`PolicyError::Mcj1`] /
+/// [`PolicyError::Digest`] on canonicalization/digest errors.
+pub fn canonical_assignment_set_digest(
+    tenant_id: &TenantId,
+    assignments: &[PolicyAssignment],
+) -> Result<Sha256Digest, PolicyError> {
+    if tenant_id.is_nil() {
+        return Err(PolicyError::InvalidIdentifier {
+            field: "tenant_id",
+            value: tenant_id.as_str().to_owned(),
+        });
+    }
+    if assignments.len() > MAX_POLICY_ASSIGNMENTS {
+        return Err(PolicyError::BoundExceeded {
+            collection: "policy_assignments",
+            max: MAX_POLICY_ASSIGNMENTS,
+            found: assignments.len(),
+        });
+    }
+
+    let mut by_id: BTreeMap<&str, &PolicyAssignment> = BTreeMap::new();
+    for assignment in assignments {
+        if assignment.tenant_id.is_nil() {
+            return Err(PolicyError::InvalidIdentifier {
+                field: "assignment.tenant_id",
+                value: assignment.tenant_id.as_str().to_owned(),
+            });
+        }
+        if assignment.tenant_id != *tenant_id {
+            return Err(PolicyError::CrossTenantViolation);
+        }
+        if !is_canonical_identifier(&assignment.assignment_id) {
+            return Err(PolicyError::InvalidIdentifier {
+                field: "assignment_id",
+                value: assignment.assignment_id.clone(),
+            });
+        }
+        if !is_canonical_identifier(&assignment.scope_id) {
+            return Err(PolicyError::InvalidIdentifier {
+                field: "assignment.scope_id",
+                value: assignment.scope_id.clone(),
+            });
+        }
+        if !is_canonical_identifier(&assignment.policy_id) {
+            return Err(PolicyError::InvalidIdentifier {
+                field: "assignment.policy_id",
+                value: assignment.policy_id.clone(),
+            });
+        }
+        if assignment.policy_revision == 0 {
+            return Err(PolicyError::InvalidScopeTree(format!(
+                "assignment `{}` references invalid policy_revision 0",
+                assignment.assignment_id
+            )));
+        }
+        if by_id
+            .insert(assignment.assignment_id.as_str(), assignment)
+            .is_some()
+        {
+            return Err(PolicyError::InvalidScopeTree(format!(
+                "duplicate assignment_id `{}`",
+                assignment.assignment_id
+            )));
+        }
+    }
+
+    let mut encoded = Vec::with_capacity(by_id.len());
+    for assignment in by_id.into_values() {
+        let mut entry = BTreeMap::new();
+        entry.insert(
+            "assignment_id".to_owned(),
+            JsonValue::String(assignment.assignment_id.clone()),
+        );
+        entry.insert(
+            "tenant_id".to_owned(),
+            JsonValue::String(assignment.tenant_id.as_str().to_owned()),
+        );
+        entry.insert(
+            "policy_id".to_owned(),
+            JsonValue::String(assignment.policy_id.clone()),
+        );
+        entry.insert(
+            "policy_revision".to_owned(),
+            JsonValue::String(assignment.policy_revision.to_string()),
+        );
+        entry.insert(
+            "scope_id".to_owned(),
+            JsonValue::String(assignment.scope_id.clone()),
+        );
+        entry.insert(
+            "link_order".to_owned(),
+            JsonValue::String(assignment.link_order.to_string()),
+        );
+        entry.insert("enforced".to_owned(), JsonValue::Bool(assignment.enforced));
+        entry.insert(
+            "target_predicate".to_owned(),
+            match &assignment.target_predicate {
+                Some(pred) => pred.to_json_value()?,
+                None => JsonValue::Null,
+            },
+        );
+        encoded.push(JsonValue::Object(entry));
+    }
+
+    let mut root = BTreeMap::new();
+    root.insert(
+        "tenant_id".to_owned(),
+        JsonValue::String(tenant_id.as_str().to_owned()),
+    );
+    root.insert("assignments".to_owned(), JsonValue::Array(encoded));
+    let canonical = JsonValue::Object(root)
+        .to_canonical_string()
+        .map_err(PolicyError::Mcj1)?;
+    try_sha256_domain(
+        DOMAIN_POLICY_ASSIGNMENT_SET_SHA256_TAG,
+        canonical.as_bytes(),
+    )
+    .map_err(PolicyError::Digest)
 }
 
 /// Reason an assignment did not apply to the evaluated target.
@@ -1492,6 +1626,133 @@ mod tests {
             ],
         )?;
         assert_eq!(valid.depth_of("dev-1"), Some(4));
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_assignment_set_digest_enforces_exact_max_assignments_bound()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let make_assignment = |idx: usize| PolicyAssignment {
+            assignment_id: format!("asgn-{idx:04}"),
+            tenant_id: tid.clone(),
+            policy_id: format!("pol-{idx:04}"),
+            policy_revision: 1,
+            scope_id: "root".to_owned(),
+            link_order: idx as i64,
+            enforced: false,
+            target_predicate: None,
+        };
+
+        let at_limit: Vec<PolicyAssignment> =
+            (0..MAX_POLICY_ASSIGNMENTS).map(make_assignment).collect();
+        assert!(canonical_assignment_set_digest(&tid, &at_limit).is_ok());
+
+        let mut over_limit = at_limit;
+        over_limit.push(make_assignment(MAX_POLICY_ASSIGNMENTS));
+        assert!(matches!(
+            canonical_assignment_set_digest(&tid, &over_limit),
+            Err(PolicyError::BoundExceeded {
+                collection: "policy_assignments",
+                max,
+                found,
+            }) if max == MAX_POLICY_ASSIGNMENTS && found == MAX_POLICY_ASSIGNMENTS + 1
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_assignment_set_digest_rejects_all_invalid_inputs_and_binds_predicates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let other_tid = TenantId::parse("22222222-2222-4222-8222-222222222222")?;
+        let base = PolicyAssignment {
+            assignment_id: "asgn-0001".to_owned(),
+            tenant_id: tid.clone(),
+            policy_id: "pol-0001".to_owned(),
+            policy_revision: 1,
+            scope_id: "root".to_owned(),
+            link_order: 10,
+            enforced: false,
+            target_predicate: Some(TargetPredicate::Eq {
+                attribute: "host.os".to_owned(),
+                expected: AttributeValue::Text("linux".to_owned()),
+            }),
+        };
+
+        // Order-independent digest for valid assignments with predicates.
+        let mut second = base.clone();
+        second.assignment_id = "asgn-0002".to_owned();
+        second.target_predicate = None;
+        let d_ab = canonical_assignment_set_digest(&tid, &[base.clone(), second.clone()])?;
+        let d_ba = canonical_assignment_set_digest(&tid, &[second, base.clone()])?;
+        assert_eq!(d_ab, d_ba);
+
+        // Nil top-level tenant.
+        assert!(matches!(
+            canonical_assignment_set_digest(&TenantId::nil(), std::slice::from_ref(&base)),
+            Err(PolicyError::InvalidIdentifier {
+                field: "tenant_id",
+                ..
+            })
+        ));
+        // Nil assignment tenant.
+        let mut nil_asgn = base.clone();
+        nil_asgn.tenant_id = TenantId::nil();
+        assert!(matches!(
+            canonical_assignment_set_digest(&tid, &[nil_asgn]),
+            Err(PolicyError::InvalidIdentifier {
+                field: "assignment.tenant_id",
+                ..
+            })
+        ));
+        // Cross-tenant assignment.
+        let mut cross = base.clone();
+        cross.tenant_id = other_tid;
+        assert!(matches!(
+            canonical_assignment_set_digest(&tid, &[cross]),
+            Err(PolicyError::CrossTenantViolation)
+        ));
+        // Non-canonical assignment_id, scope_id, policy_id.
+        let mut bad_id = base.clone();
+        bad_id.assignment_id = "BAD ID".to_owned();
+        assert!(matches!(
+            canonical_assignment_set_digest(&tid, &[bad_id]),
+            Err(PolicyError::InvalidIdentifier {
+                field: "assignment_id",
+                ..
+            })
+        ));
+        let mut bad_scope = base.clone();
+        bad_scope.scope_id = "BAD SCOPE".to_owned();
+        assert!(matches!(
+            canonical_assignment_set_digest(&tid, &[bad_scope]),
+            Err(PolicyError::InvalidIdentifier {
+                field: "assignment.scope_id",
+                ..
+            })
+        ));
+        let mut bad_pol = base.clone();
+        bad_pol.policy_id = "BAD POL".to_owned();
+        assert!(matches!(
+            canonical_assignment_set_digest(&tid, &[bad_pol]),
+            Err(PolicyError::InvalidIdentifier {
+                field: "assignment.policy_id",
+                ..
+            })
+        ));
+        // Zero policy_revision.
+        let mut zero_rev = base.clone();
+        zero_rev.policy_revision = 0;
+        assert!(matches!(
+            canonical_assignment_set_digest(&tid, &[zero_rev]),
+            Err(PolicyError::InvalidScopeTree(ref msg)) if msg.contains("policy_revision 0")
+        ));
+        // Duplicate assignment_id.
+        assert!(matches!(
+            canonical_assignment_set_digest(&tid, &[base.clone(), base]),
+            Err(PolicyError::InvalidScopeTree(ref msg)) if msg.contains("duplicate assignment_id")
+        ));
         Ok(())
     }
 }

@@ -1590,9 +1590,11 @@ pub struct LegalHoldCurrentnessAnchor {
 /// Sealed pre-erasure execution fence minted exclusively by [`arbitrate_retention_and_erasure`]
 /// when returning [`ErasureOutcome::PermittedErasure`].
 ///
-/// Destructive storage executors MUST call [`Self::verify_before_erasure`] against the
-/// authoritative [`LegalHoldCurrentnessAuthority`] immediately before deleting data so any legal
-/// hold committed between arbitration and erasure aborts fail-closed.
+/// Destructive storage executors MUST call [`Self::verify_before_erasure`] against BOTH the
+/// authoritative [`LegalHoldCurrentnessAuthority`] and [`RetentionProvenanceCurrentnessAuthority`]
+/// immediately before deleting data so any legal hold or retention-obligation update committed
+/// between arbitration and erasure — or expiry of either governing authorization — aborts
+/// fail-closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErasureExecutionFence {
     tenant_id: TenantId,
@@ -1600,6 +1602,12 @@ pub struct ErasureExecutionFence {
     snapshot_id: String,
     generation: u64,
     snapshot_payload_digest: Sha256Digest,
+    legal_hold_expires_at_epoch_seconds: u64,
+    legal_hold_freshness_deadline_epoch_seconds: u64,
+    retention_snapshot_id: String,
+    retention_generation: u64,
+    retention_payload_digest: Sha256Digest,
+    retention_expires_at_epoch_seconds: u64,
     arbitrated_at_epoch_seconds: u64,
     valid_until_epoch_seconds: u64,
 }
@@ -1635,30 +1643,71 @@ impl ErasureExecutionFence {
         self.snapshot_payload_digest
     }
 
+    /// Expiration timestamp (Unix epoch seconds) of the legal-hold snapshot pinned by this fence.
+    #[must_use]
+    pub const fn legal_hold_expires_at_epoch_seconds(&self) -> u64 {
+        self.legal_hold_expires_at_epoch_seconds
+    }
+
+    /// Erasure freshness deadline (Unix epoch seconds) derived from the legal-hold snapshot
+    /// attestation timestamp plus [`MAX_ERASURE_LEGAL_HOLD_AGE_SECS`].
+    #[must_use]
+    pub const fn legal_hold_freshness_deadline_epoch_seconds(&self) -> u64 {
+        self.legal_hold_freshness_deadline_epoch_seconds
+    }
+
+    /// Authoritative retention provenance snapshot identifier pinned by this fence.
+    #[must_use]
+    pub fn retention_snapshot_id(&self) -> &str {
+        &self.retention_snapshot_id
+    }
+
+    /// Authoritative retention provenance snapshot generation pinned by this fence.
+    #[must_use]
+    pub const fn retention_generation(&self) -> u64 {
+        self.retention_generation
+    }
+
+    /// Authoritative retention provenance payload digest pinned by this fence.
+    #[must_use]
+    pub const fn retention_payload_digest(&self) -> Sha256Digest {
+        self.retention_payload_digest
+    }
+
+    /// Expiration timestamp (Unix epoch seconds) of the retention provenance snapshot pinned by
+    /// this fence.
+    #[must_use]
+    pub const fn retention_expires_at_epoch_seconds(&self) -> u64 {
+        self.retention_expires_at_epoch_seconds
+    }
+
     /// Unix epoch timestamp (seconds) when erasure arbitration minted this fence.
     #[must_use]
     pub const fn arbitrated_at_epoch_seconds(&self) -> u64 {
         self.arbitrated_at_epoch_seconds
     }
 
-    /// Strict Unix epoch deadline (seconds) after which this fence refuses erasure.
+    /// Strict Unix epoch deadline (seconds) after which this fence refuses erasure
+    /// (`min(legal_hold_expires, legal_hold_freshness_deadline, retention_expires)`).
     #[must_use]
     pub const fn valid_until_epoch_seconds(&self) -> u64 {
         self.valid_until_epoch_seconds
     }
 
-    /// Re-verify this erasure execution fence against `authority` immediately prior to destructive
-    /// erasure at `now_epoch_seconds`.
+    /// Re-verify this erasure execution fence against both `legal_hold_authority` and
+    /// `retention_authority` immediately prior to destructive erasure at `now_epoch_seconds`.
     ///
     /// # Errors
     ///
     /// Fails closed with [`PolicyError::ComplianceAdmissionDenied`] or
     /// [`PolicyError::CrossTenantViolation`] if `now_epoch_seconds` precedes arbitration, reaches
-    /// or exceeds `valid_until_epoch_seconds`, or if `authority` reports that the legal-hold state
-    /// has been superseded or is unavailable.
+    /// or exceeds `valid_until_epoch_seconds` (bounded by legal-hold expiry, legal-hold erasure
+    /// freshness, and retention-provenance expiry), or if either live authority reports that its
+    /// state has been superseded or is unavailable.
     pub fn verify_before_erasure(
         &self,
-        authority: &dyn LegalHoldCurrentnessAuthority,
+        legal_hold_authority: &dyn LegalHoldCurrentnessAuthority,
+        retention_authority: &dyn RetentionProvenanceCurrentnessAuthority,
         now_epoch_seconds: u64,
     ) -> Result<(), PolicyError> {
         if now_epoch_seconds < self.arbitrated_at_epoch_seconds {
@@ -1669,11 +1718,16 @@ impl ErasureExecutionFence {
         }
         if now_epoch_seconds >= self.valid_until_epoch_seconds {
             return Err(PolicyError::ComplianceAdmissionDenied(format!(
-                "erasure execution fence for `{}` expired at epoch {}",
-                self.subject_id, self.valid_until_epoch_seconds
+                "erasure execution fence for `{}` expired at epoch {} (legal_hold_expires={}, legal_hold_freshness_deadline={}, retention_expires={})",
+                self.subject_id,
+                self.valid_until_epoch_seconds,
+                self.legal_hold_expires_at_epoch_seconds,
+                self.legal_hold_freshness_deadline_epoch_seconds,
+                self.retention_expires_at_epoch_seconds
             )));
         }
-        authority.verify_erasure_fence(self, now_epoch_seconds)
+        legal_hold_authority.verify_erasure_fence(self, now_epoch_seconds)?;
+        retention_authority.verify_erasure_fence_retention(self, now_epoch_seconds)
     }
 }
 
@@ -1713,7 +1767,10 @@ pub trait LegalHoldCurrentnessAuthority {
 
 /// Reference in-memory [`LegalHoldCurrentnessAuthority`] enforcing strictly monotonic legal-hold
 /// snapshot generations per `(tenant_id, subject_id)`.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+///
+/// Intentionally does not implement `Clone` so callers cannot snapshot and roll back authoritative
+/// currentness state by cloning an older anchor table.
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct InMemoryLegalHoldAuthority {
     anchors: BTreeMap<(TenantId, String), LegalHoldCurrentnessAnchor>,
 }
@@ -1797,8 +1854,12 @@ impl LegalHoldCurrentnessAuthority for InMemoryLegalHoldAuthority {
             || now_epoch_seconds >= fence.valid_until_epoch_seconds()
         {
             return Err(PolicyError::ComplianceAdmissionDenied(format!(
-                "erasure execution fence for `{}` is outside its valid execution window",
-                fence.subject_id()
+                "erasure execution fence for `{}` is outside its valid execution window (valid_until={}, legal_hold_expires={}, legal_hold_freshness_deadline={}, retention_expires={})",
+                fence.subject_id(),
+                fence.valid_until_epoch_seconds(),
+                fence.legal_hold_expires_at_epoch_seconds(),
+                fence.legal_hold_freshness_deadline_epoch_seconds(),
+                fence.retention_expires_at_epoch_seconds()
             )));
         }
         let current = self.load_current_legal_hold_anchor(fence.tenant_id(), fence.subject_id())?;
@@ -1837,6 +1898,10 @@ pub struct RetentionProvenanceSnapshot {
     pub tenant_id: TenantId,
     /// Canonical dataset or subject identifier.
     pub subject_id: String,
+    /// Monotonic retention provenance generation (`>= 1`) enforced by
+    /// [`RetentionProvenanceCurrentnessAuthority`] so superseded retention obligations cannot be
+    /// replayed within their signing TTL.
+    pub generation: u64,
     /// Authoritative governance or storage principal attesting obligations and creation timestamp.
     pub attested_by: PrincipalId,
     /// Authoritative Unix epoch timestamp (seconds, `>= 1`) when the governed record was created.
@@ -1902,6 +1967,10 @@ impl RetentionProvenanceSnapshot {
             JsonValue::String(self.subject_id.clone()),
         );
         root.insert(
+            "generation".to_owned(),
+            JsonValue::String(self.generation.to_string()),
+        );
+        root.insert(
             "attested_by".to_owned(),
             JsonValue::String(self.attested_by.as_str().to_owned()),
         );
@@ -1947,6 +2016,12 @@ impl RetentionProvenanceSnapshot {
                 field: "subject_id",
                 value: self.subject_id.clone(),
             });
+        }
+        if self.generation == 0 {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "retention provenance `{}` must declare generation >= 1",
+                self.snapshot_id
+            )));
         }
         if self.record_created_at_epoch_seconds == 0 {
             return Err(PolicyError::ComplianceAdmissionDenied(format!(
@@ -2049,6 +2124,7 @@ pub struct VerifiedRetentionProvenance {
     snapshot_id: String,
     tenant_id: TenantId,
     subject_id: String,
+    generation: u64,
     attested_by: PrincipalId,
     record_created_at_epoch_seconds: u64,
     attested_at_epoch_seconds: u64,
@@ -2074,6 +2150,12 @@ impl VerifiedRetentionProvenance {
     #[must_use]
     pub fn subject_id(&self) -> &str {
         &self.subject_id
+    }
+
+    /// Monotonic retention provenance generation (`>= 1`).
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Authoritative principal that attested this provenance snapshot.
@@ -2224,6 +2306,7 @@ pub fn verify_retention_provenance(
         snapshot_id: snapshot.snapshot_id.clone(),
         tenant_id: snapshot.tenant_id.clone(),
         subject_id: snapshot.subject_id.clone(),
+        generation: snapshot.generation,
         attested_by: snapshot.attested_by.clone(),
         record_created_at_epoch_seconds: snapshot.record_created_at_epoch_seconds,
         attested_at_epoch_seconds: snapshot.attested_at_epoch_seconds,
@@ -2231,6 +2314,175 @@ pub fn verify_retention_provenance(
         obligations: sorted_obligations,
         payload_digest,
     })
+}
+
+/// Authoritative current retention-provenance snapshot anchor for `(tenant_id, subject_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionProvenanceCurrentnessAnchor {
+    /// Owning tenant identifier.
+    pub tenant_id: TenantId,
+    /// Canonical dataset or subject identifier.
+    pub subject_id: String,
+    /// Current authoritative retention provenance snapshot identifier.
+    pub snapshot_id: String,
+    /// Current monotonic retention provenance generation (`>= 1`).
+    pub generation: u64,
+    /// Current authenticated retention provenance payload digest.
+    pub payload_digest: Sha256Digest,
+}
+
+/// Authoritative live retention-provenance currentness service consulted during
+/// [`arbitrate_retention_and_erasure`] and pre-erasure [`ErasureExecutionFence::verify_before_erasure`].
+///
+/// Prevents replay of an older still-unexpired signed [`VerifiedRetentionProvenance`] after a newer
+/// retention provenance generation (such as an extended retention obligation or newly added
+/// immutability lock) has been committed, and blocks destructive erasure fail-closed if the
+/// authority is unreachable or retention provenance is updated between arbitration and execution.
+pub trait RetentionProvenanceCurrentnessAuthority {
+    /// Load the latest authoritative [`RetentionProvenanceCurrentnessAnchor`] for
+    /// `(tenant_id, subject_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::ComplianceAdmissionDenied`] if no authoritative anchor exists or the
+    /// retention currentness service is unavailable.
+    fn load_current_retention_provenance_anchor(
+        &self,
+        tenant_id: &TenantId,
+        subject_id: &str,
+    ) -> Result<RetentionProvenanceCurrentnessAnchor, PolicyError>;
+
+    /// Verify that `fence` remains valid and unsuperseded with respect to retention provenance at
+    /// `now_epoch_seconds` immediately before destructive erasure executes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::ComplianceAdmissionDenied`] or
+    /// [`PolicyError::CrossTenantViolation`] if `fence` is expired, mismatched, superseded by a
+    /// newer retention provenance generation, or the authority is unavailable.
+    fn verify_erasure_fence_retention(
+        &self,
+        fence: &ErasureExecutionFence,
+        now_epoch_seconds: u64,
+    ) -> Result<(), PolicyError>;
+}
+
+/// Reference in-memory [`RetentionProvenanceCurrentnessAuthority`] enforcing strictly monotonic
+/// retention provenance snapshot generations per `(tenant_id, subject_id)`.
+///
+/// Intentionally does not implement `Clone` so callers cannot snapshot and roll back authoritative
+/// currentness state by cloning an older anchor table.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct InMemoryRetentionProvenanceAuthority {
+    anchors: BTreeMap<(TenantId, String), RetentionProvenanceCurrentnessAnchor>,
+}
+
+impl InMemoryRetentionProvenanceAuthority {
+    /// Create an empty fail-closed retention-provenance currentness authority.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            anchors: BTreeMap::new(),
+        }
+    }
+
+    /// Commit a cryptographically verified [`VerifiedRetentionProvenance`] as the new authoritative
+    /// current state for `(tenant_id, subject_id)`, enforcing strictly monotonic generations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::ComplianceAdmissionDenied`] if `snapshot.generation() == 0` or does
+    /// not strictly exceed the previously committed generation for `(tenant_id, subject_id)`.
+    pub fn commit_verified_snapshot(
+        &mut self,
+        snapshot: &VerifiedRetentionProvenance,
+    ) -> Result<(), PolicyError> {
+        if snapshot.generation() == 0 {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "retention provenance `{}` must declare generation >= 1",
+                snapshot.snapshot_id()
+            )));
+        }
+        let key = (
+            snapshot.tenant_id().clone(),
+            snapshot.subject_id().to_owned(),
+        );
+        if let Some(existing) = self.anchors.get(&key)
+            && snapshot.generation() <= existing.generation
+        {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "retention provenance `{}` generation {} does not strictly advance current generation {}",
+                snapshot.snapshot_id(),
+                snapshot.generation(),
+                existing.generation
+            )));
+        }
+        self.anchors.insert(
+            key,
+            RetentionProvenanceCurrentnessAnchor {
+                tenant_id: snapshot.tenant_id().clone(),
+                subject_id: snapshot.subject_id().to_owned(),
+                snapshot_id: snapshot.snapshot_id().to_owned(),
+                generation: snapshot.generation(),
+                payload_digest: snapshot.payload_digest(),
+            },
+        );
+        Ok(())
+    }
+}
+
+impl RetentionProvenanceCurrentnessAuthority for InMemoryRetentionProvenanceAuthority {
+    fn load_current_retention_provenance_anchor(
+        &self,
+        tenant_id: &TenantId,
+        subject_id: &str,
+    ) -> Result<RetentionProvenanceCurrentnessAnchor, PolicyError> {
+        self.anchors
+            .get(&(tenant_id.clone(), subject_id.to_owned()))
+            .cloned()
+            .ok_or_else(|| {
+                PolicyError::ComplianceAdmissionDenied(format!(
+                    "no authoritative retention provenance currentness anchor registered for subject `{subject_id}`"
+                ))
+            })
+    }
+
+    fn verify_erasure_fence_retention(
+        &self,
+        fence: &ErasureExecutionFence,
+        now_epoch_seconds: u64,
+    ) -> Result<(), PolicyError> {
+        if now_epoch_seconds < fence.arbitrated_at_epoch_seconds()
+            || now_epoch_seconds >= fence.valid_until_epoch_seconds()
+        {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "erasure execution fence for `{}` is outside its valid execution window (valid_until={}, legal_hold_expires={}, legal_hold_freshness_deadline={}, retention_expires={})",
+                fence.subject_id(),
+                fence.valid_until_epoch_seconds(),
+                fence.legal_hold_expires_at_epoch_seconds(),
+                fence.legal_hold_freshness_deadline_epoch_seconds(),
+                fence.retention_expires_at_epoch_seconds()
+            )));
+        }
+        let current =
+            self.load_current_retention_provenance_anchor(fence.tenant_id(), fence.subject_id())?;
+        if current.tenant_id != *fence.tenant_id() {
+            return Err(PolicyError::CrossTenantViolation);
+        }
+        if current.subject_id != fence.subject_id()
+            || current.generation != fence.retention_generation()
+            || current.snapshot_id != fence.retention_snapshot_id()
+            || current.payload_digest != fence.retention_payload_digest()
+        {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "erasure execution fence for `{}` was superseded by retention provenance `{}` generation {}",
+                fence.subject_id(),
+                current.snapshot_id,
+                current.generation
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Target identity and authorized legal-hold issuers for [`arbitrate_retention_and_erasure`].
@@ -2285,22 +2537,24 @@ pub enum ErasureOutcome {
 
 /// Resolve effective retention by **longest-wins** and arbitrate a GDPR erasure request against
 /// cryptographically verified [`VerifiedRetentionProvenance`], a verified complete
-/// [`VerifiedLegalHoldSnapshot`], and a live authoritative [`LegalHoldCurrentnessAuthority`].
+/// [`VerifiedLegalHoldSnapshot`], and live authoritative
+/// [`RetentionProvenanceCurrentnessAuthority`] and [`LegalHoldCurrentnessAuthority`] services.
 ///
 /// # Errors
 ///
 /// Returns [`PolicyError::InvalidIdentifier`] on nil tenant IDs or non-canonical identifiers,
 /// [`PolicyError::CrossTenantViolation`] if `retention_provenance`, `legal_hold_snapshot`, any
-/// hold inside it, or the live currentness anchor belongs to a different tenant than
+/// hold inside it, or either live currentness anchor belongs to a different tenant than
 /// `context.tenant_id`, or [`PolicyError::ComplianceAdmissionDenied`] if either verified snapshot
-/// is inactive, expired, targets a different subject, has empty/invalid obligations, if
-/// `legal_hold_snapshot` is superseded by a newer generation or differs from the live
-/// `currentness_authority`, if any [`LegalHold`] was issued by a principal absent from
-/// `context.authorized_hold_issuers`, or if destructive erasure is attempted with a legal-hold
-/// snapshot attested more than [`MAX_ERASURE_LEGAL_HOLD_AGE_SECS`] before `now_epoch_seconds`.
+/// is inactive, expired, targets a different subject, has empty/invalid obligations, if either
+/// snapshot is superseded by a newer generation or differs from its live currentness authority, if
+/// any [`LegalHold`] was issued by a principal absent from `context.authorized_hold_issuers`, or
+/// if destructive erasure is attempted past any governing deadline (legal-hold expiry, legal-hold
+/// [`MAX_ERASURE_LEGAL_HOLD_AGE_SECS`] freshness bound, or retention-provenance expiry).
 pub fn arbitrate_retention_and_erasure(
     context: &ErasureArbitrationContext,
     retention_provenance: &VerifiedRetentionProvenance,
+    retention_currentness_authority: &dyn RetentionProvenanceCurrentnessAuthority,
     legal_hold_snapshot: &VerifiedLegalHoldSnapshot,
     currentness_authority: &dyn LegalHoldCurrentnessAuthority,
     now_epoch_seconds: u64,
@@ -2328,6 +2582,31 @@ pub fn arbitrate_retention_and_erasure(
             retention_provenance.snapshot_id(),
             retention_provenance.subject_id(),
             context.subject_id
+        )));
+    }
+    let current_retention_anchor = retention_currentness_authority
+        .load_current_retention_provenance_anchor(&context.tenant_id, &context.subject_id)?;
+    if current_retention_anchor.tenant_id != context.tenant_id {
+        return Err(PolicyError::CrossTenantViolation);
+    }
+    if current_retention_anchor.subject_id != context.subject_id
+        || current_retention_anchor.generation == 0
+    {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "retention provenance currentness anchor for `{}` is malformed or mismatched",
+            context.subject_id
+        )));
+    }
+    if retention_provenance.generation() != current_retention_anchor.generation
+        || retention_provenance.snapshot_id() != current_retention_anchor.snapshot_id
+        || retention_provenance.payload_digest() != current_retention_anchor.payload_digest
+    {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "retention provenance `{}` generation {} does not match authoritative current snapshot `{}` generation {}",
+            retention_provenance.snapshot_id(),
+            retention_provenance.generation(),
+            current_retention_anchor.snapshot_id,
+            current_retention_anchor.generation
         )));
     }
     let record_age_days = retention_provenance.derived_record_age_days(now_epoch_seconds)?;
@@ -2469,17 +2748,22 @@ pub fn arbitrate_retention_and_erasure(
             immutability_obligation_id: immutability_obligation.map(str::to_owned),
         })
     } else {
-        let erasure_freshness_deadline = legal_hold_snapshot
+        let legal_hold_expires_at_epoch_seconds = legal_hold_snapshot.expires_at_epoch_seconds();
+        let legal_hold_freshness_deadline_epoch_seconds = legal_hold_snapshot
             .attested_at_epoch_seconds()
             .saturating_add(MAX_ERASURE_LEGAL_HOLD_AGE_SECS);
-        let valid_until_epoch_seconds = legal_hold_snapshot
-            .expires_at_epoch_seconds()
-            .min(erasure_freshness_deadline);
+        let retention_expires_at_epoch_seconds = retention_provenance.expires_at_epoch_seconds();
+        let valid_until_epoch_seconds = legal_hold_expires_at_epoch_seconds
+            .min(legal_hold_freshness_deadline_epoch_seconds)
+            .min(retention_expires_at_epoch_seconds);
         if now_epoch_seconds >= valid_until_epoch_seconds {
             return Err(PolicyError::ComplianceAdmissionDenied(format!(
-                "legal hold snapshot `{}` exceeded maximum erasure freshness age of {} seconds",
-                legal_hold_snapshot.snapshot_id(),
-                MAX_ERASURE_LEGAL_HOLD_AGE_SECS
+                "erasure authorization for `{}` expired at epoch {} (legal_hold_expires={}, legal_hold_freshness_deadline={}, retention_expires={})",
+                context.subject_id,
+                valid_until_epoch_seconds,
+                legal_hold_expires_at_epoch_seconds,
+                legal_hold_freshness_deadline_epoch_seconds,
+                retention_expires_at_epoch_seconds
             )));
         }
         Ok(ErasureOutcome::PermittedErasure {
@@ -2490,6 +2774,12 @@ pub fn arbitrate_retention_and_erasure(
                 snapshot_id: legal_hold_snapshot.snapshot_id().to_owned(),
                 generation: legal_hold_snapshot.generation(),
                 snapshot_payload_digest: legal_hold_snapshot.payload_digest(),
+                legal_hold_expires_at_epoch_seconds,
+                legal_hold_freshness_deadline_epoch_seconds,
+                retention_snapshot_id: retention_provenance.snapshot_id().to_owned(),
+                retention_generation: retention_provenance.generation(),
+                retention_payload_digest: retention_provenance.payload_digest(),
+                retention_expires_at_epoch_seconds,
                 arbitrated_at_epoch_seconds: now_epoch_seconds,
                 valid_until_epoch_seconds,
             },
@@ -4440,6 +4730,7 @@ mod tests {
             snapshot_id: "rp-snap-test-01".to_owned(),
             tenant_id,
             subject_id: subject_id.to_owned(),
+            generation: 1,
             attested_by: attester,
             record_created_at_epoch_seconds: created_at,
             attested_at_epoch_seconds: TEST_NOW_EPOCH - 60,
@@ -4453,6 +4744,14 @@ mod tests {
             &verifier,
             TEST_NOW_EPOCH,
         )?)
+    }
+
+    fn retention_authority_with_snapshot(
+        snapshot: &VerifiedRetentionProvenance,
+    ) -> Result<InMemoryRetentionProvenanceAuthority, Box<dyn std::error::Error>> {
+        let mut authority = InMemoryRetentionProvenanceAuthority::new();
+        authority.commit_verified_snapshot(snapshot)?;
+        Ok(authority)
     }
 
     fn authority_with_snapshot(
@@ -5560,10 +5859,12 @@ mod tests {
             obligations.clone(),
             2000,
         )?;
+        let ret_auth_2000 = retention_authority_with_snapshot(&prov_2000)?;
         assert_eq!(
             arbitrate_retention_and_erasure(
                 &ctx,
                 &prov_2000,
+                &ret_auth_2000,
                 &active_snapshot,
                 &active_authority,
                 TEST_NOW_EPOCH,
@@ -5586,6 +5887,7 @@ mod tests {
             arbitrate_retention_and_erasure(
                 &ctx,
                 &forged_invalid_obligations,
+                &ret_auth_2000,
                 &active_snapshot,
                 &active_authority,
                 TEST_NOW_EPOCH,
@@ -5597,10 +5899,12 @@ mod tests {
         ));
         let prov_500 =
             verified_retention_provenance(tenant_a(), "dataset-audit-2026", obligations, 500)?;
+        let ret_auth_500 = retention_authority_with_snapshot(&prov_500)?;
         assert_eq!(
             arbitrate_retention_and_erasure(
                 &ctx,
                 &prov_500,
+                &ret_auth_500,
                 &empty_snapshot,
                 &empty_authority,
                 TEST_NOW_EPOCH,
@@ -5624,9 +5928,11 @@ mod tests {
             mutable_only.clone(),
             31,
         )?;
+        let ret_auth_mut = retention_authority_with_snapshot(&prov_mutable_31)?;
         let permitted = arbitrate_retention_and_erasure(
             &ctx,
             &prov_mutable_31,
+            &ret_auth_mut,
             &empty_snapshot,
             &empty_authority,
             TEST_NOW_EPOCH,
@@ -5637,7 +5943,11 @@ mod tests {
                 execution_fence,
             } => {
                 assert_eq!(effective_retention_days, 30);
-                execution_fence.verify_before_erasure(&empty_authority, TEST_NOW_EPOCH)?;
+                execution_fence.verify_before_erasure(
+                    &empty_authority,
+                    &ret_auth_mut,
+                    TEST_NOW_EPOCH,
+                )?;
             }
             other => {
                 return Err(format!("expected PermittedErasure, got {other:?}").into());
@@ -5654,6 +5964,7 @@ mod tests {
             arbitrate_retention_and_erasure(
                 &ctx,
                 &prov_mutable_31,
+                &ret_auth_mut,
                 &cross_tenant_snapshot,
                 &cross_tenant_authority,
                 TEST_NOW_EPOCH,
@@ -5675,6 +5986,7 @@ mod tests {
             arbitrate_retention_and_erasure(
                 &ctx,
                 &prov_mutable_31,
+                &ret_auth_mut,
                 &forged_cross_tenant_hold,
                 &empty_authority,
                 TEST_NOW_EPOCH,
@@ -5695,6 +6007,7 @@ mod tests {
             arbitrate_retention_and_erasure(
                 &ctx,
                 &prov_mutable_31,
+                &ret_auth_mut,
                 &forged_nil_tenant_hold,
                 &empty_authority,
                 TEST_NOW_EPOCH,
@@ -5718,6 +6031,7 @@ mod tests {
             arbitrate_retention_and_erasure(
                 &ctx,
                 &prov_mutable_31,
+                &ret_auth_mut,
                 &forged_bad_subject_hold,
                 &empty_authority,
                 TEST_NOW_EPOCH,
@@ -5734,6 +6048,7 @@ mod tests {
             arbitrate_retention_and_erasure(
                 &ctx,
                 &prov_mutable_31,
+                &ret_auth_mut,
                 &wrong_subject_snapshot,
                 &wrong_subject_authority,
                 TEST_NOW_EPOCH,
@@ -5754,6 +6069,7 @@ mod tests {
             arbitrate_retention_and_erasure(
                 &ctx,
                 &prov_mutable_31,
+                &ret_auth_mut,
                 &forged_wrong_subject_hold,
                 &empty_authority,
                 TEST_NOW_EPOCH,
@@ -5776,6 +6092,7 @@ mod tests {
             arbitrate_retention_and_erasure(
                 &ctx,
                 &prov_mutable_31,
+                &ret_auth_mut,
                 &unauth_issuer_snapshot,
                 &unauth_issuer_authority,
                 TEST_NOW_EPOCH,
@@ -5791,6 +6108,7 @@ mod tests {
             arbitrate_retention_and_erasure(
                 &empty_issuer_ctx,
                 &prov_mutable_31,
+                &ret_auth_mut,
                 &active_snapshot,
                 &active_authority,
                 TEST_NOW_EPOCH,
@@ -5806,6 +6124,7 @@ mod tests {
             arbitrate_retention_and_erasure(
                 &nil_ctx,
                 &prov_mutable_31,
+                &ret_auth_mut,
                 &empty_snapshot,
                 &empty_authority,
                 TEST_NOW_EPOCH,
@@ -5824,6 +6143,7 @@ mod tests {
             arbitrate_retention_and_erasure(
                 &bad_subj_ctx,
                 &prov_mutable_31,
+                &ret_auth_mut,
                 &empty_snapshot,
                 &empty_authority,
                 TEST_NOW_EPOCH,
@@ -6265,6 +6585,7 @@ mod tests {
             }],
             10,
         )?;
+        let base_ret_auth = retention_authority_with_snapshot(&base_prov)?;
         let forged_empty_obs = VerifiedRetentionProvenance {
             obligations: Vec::new(),
             ..base_prov.clone()
@@ -6273,6 +6594,7 @@ mod tests {
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
                 &forged_empty_obs,
+                &base_ret_auth,
                 &empty_erasure_snap,
                 &empty_erasure_auth,
                 TEST_NOW_EPOCH,
@@ -6292,6 +6614,7 @@ mod tests {
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
                 &forged_zero_ob,
+                &base_ret_auth,
                 &empty_erasure_snap,
                 &empty_erasure_auth,
                 TEST_NOW_EPOCH,
@@ -6315,10 +6638,12 @@ mod tests {
         ];
         let prov_tied_100 =
             verified_retention_provenance(tenant_a(), "dataset-audit-2026", tied_obs.clone(), 100)?;
+        let ret_auth_tied_100 = retention_authority_with_snapshot(&prov_tied_100)?;
         assert_eq!(
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
                 &prov_tied_100,
+                &ret_auth_tied_100,
                 &empty_erasure_snap,
                 &empty_erasure_auth,
                 TEST_NOW_EPOCH,
@@ -6342,10 +6667,12 @@ mod tests {
         };
         let prov_tied_400 =
             verified_retention_provenance(tenant_a(), "dataset-audit-2026", tied_obs, 400)?;
+        let ret_auth_tied_400 = retention_authority_with_snapshot(&prov_tied_400)?;
         assert!(matches!(
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
                 &prov_tied_400,
+                &ret_auth_tied_400,
                 &forged_bad_hold_snap,
                 &empty_erasure_auth,
                 TEST_NOW_EPOCH,
@@ -6387,6 +6714,7 @@ mod tests {
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
                 &prov_tied_400,
+                &ret_auth_tied_400,
                 &ordered_holds_snap,
                 &ordered_holds_auth,
                 TEST_NOW_EPOCH,
@@ -7014,10 +7342,12 @@ mod tests {
             vec![ob_b.clone(), ob_a.clone(), ob_short.clone()],
             100,
         )?;
+        let ret_auth_ba = retention_authority_with_snapshot(&prov_ba)?;
         assert_eq!(
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
                 &prov_ba,
+                &ret_auth_ba,
                 &empty_snap,
                 &empty_auth,
                 TEST_NOW_EPOCH,
@@ -7034,10 +7364,12 @@ mod tests {
             vec![ob_a, ob_b.clone(), ob_short],
             100,
         )?;
+        let ret_auth_ab = retention_authority_with_snapshot(&prov_ab)?;
         assert_eq!(
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
                 &prov_ab,
+                &ret_auth_ab,
                 &empty_snap,
                 &empty_auth,
                 TEST_NOW_EPOCH,
@@ -7050,10 +7382,12 @@ mod tests {
         );
         let prov_elapsed =
             verified_retention_provenance(tenant_a(), "dataset-audit-2026", vec![ob_b], 365)?;
+        let ret_auth_elapsed = retention_authority_with_snapshot(&prov_elapsed)?;
         assert!(matches!(
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
                 &prov_elapsed,
+                &ret_auth_elapsed,
                 &empty_snap,
                 &empty_auth,
                 TEST_NOW_EPOCH,
@@ -7097,10 +7431,12 @@ mod tests {
             vec![long_mutable.clone(), immut_z.clone(), immut_a.clone()],
             2000,
         )?;
+        let ret_auth_immut_1 = retention_authority_with_snapshot(&prov_immut_1)?;
         assert_eq!(
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
                 &prov_immut_1,
+                &ret_auth_immut_1,
                 &empty_snap,
                 &empty_auth,
                 TEST_NOW_EPOCH,
@@ -7113,10 +7449,12 @@ mod tests {
             vec![immut_a, long_mutable, immut_z],
             2000,
         )?;
+        let ret_auth_immut_2 = retention_authority_with_snapshot(&prov_immut_2)?;
         assert_eq!(
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
                 &prov_immut_2,
+                &ret_auth_immut_2,
                 &empty_snap,
                 &empty_auth,
                 TEST_NOW_EPOCH,
@@ -9650,6 +9988,7 @@ mod tests {
             snapshot_id: "rp-snap-window".to_owned(),
             tenant_id: tenant_a(),
             subject_id: "dataset-audit-2026".to_owned(),
+            generation: 1,
             attested_by: reviewer()?,
             record_created_at_epoch_seconds: TEST_NOW_EPOCH - 60 * 86_400,
             attested_at_epoch_seconds: TEST_NOW_EPOCH,
@@ -9660,12 +9999,14 @@ mod tests {
         prov_snap.signature_bytes = prov_verifier.sign(&prov_snap)?;
         let prov_verified =
             verify_retention_provenance(&prov_snap, &prov_verifier, TEST_NOW_EPOCH)?;
+        let ret_auth = retention_authority_with_snapshot(&prov_verified)?;
         let hold_auth = authority_with_snapshot(&verified)?;
         // Pre-active and expired snapshots fail closed at arbitration time.
         assert!(matches!(
             arbitrate_retention_and_erasure(
                 &ctx,
                 &prov_verified,
+                &ret_auth,
                 &verified,
                 &hold_auth,
                 TEST_NOW_EPOCH - 1,
@@ -9676,6 +10017,7 @@ mod tests {
             arbitrate_retention_and_erasure(
                 &ctx,
                 &prov_verified,
+                &ret_auth,
                 &verified,
                 &hold_auth,
                 TEST_NOW_EPOCH + MAX_LEGAL_HOLD_SNAPSHOT_LIFETIME_SECS,
@@ -9687,6 +10029,7 @@ mod tests {
             arbitrate_retention_and_erasure(
                 &ctx,
                 &prov_verified,
+                &ret_auth,
                 &verified,
                 &hold_auth,
                 TEST_NOW_EPOCH,
@@ -9699,6 +10042,7 @@ mod tests {
             arbitrate_retention_and_erasure(
                 &ctx,
                 &prov_verified,
+                &ret_auth,
                 &verified,
                 &hold_auth,
                 TEST_NOW_EPOCH + MAX_LEGAL_HOLD_SNAPSHOT_LIFETIME_SECS - 1,
@@ -9731,6 +10075,7 @@ mod tests {
             }],
             60,
         )?;
+        let ret_authority = retention_authority_with_snapshot(&prov)?;
 
         // Generation 1: authentic, unexpired empty legal-hold snapshot.
         let mut snap_gen1 = LegalHoldSnapshot {
@@ -9753,8 +10098,21 @@ mod tests {
             arbitrate_retention_and_erasure(
                 &ctx,
                 &prov,
+                &ret_authority,
                 &verified_gen1,
                 &empty_authority,
+                TEST_NOW_EPOCH,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let empty_ret_authority = InMemoryRetentionProvenanceAuthority::new();
+        assert!(matches!(
+            arbitrate_retention_and_erasure(
+                &ctx,
+                &prov,
+                &empty_ret_authority,
+                &verified_gen1,
+                &authority_with_snapshot(&verified_gen1)?,
                 TEST_NOW_EPOCH,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
@@ -9769,6 +10127,7 @@ mod tests {
         } = arbitrate_retention_and_erasure(
             &ctx,
             &prov,
+            &ret_authority,
             &verified_gen1,
             &authority,
             TEST_NOW_EPOCH,
@@ -9779,7 +10138,9 @@ mod tests {
         assert_eq!(effective_retention_days, 30);
         assert_eq!(execution_fence.generation(), 1);
         assert_eq!(execution_fence.snapshot_id(), "lh-gen-1");
-        execution_fence.verify_before_erasure(&authority, TEST_NOW_EPOCH)?;
+        assert_eq!(execution_fence.retention_generation(), 1);
+        assert_eq!(execution_fence.retention_snapshot_id(), "rp-snap-test-01");
+        execution_fence.verify_before_erasure(&authority, &ret_authority, TEST_NOW_EPOCH)?;
 
         // Generation 2 published concurrently with a new active litigation hold.
         let mut snap_gen2 = LegalHoldSnapshot {
@@ -9814,6 +10175,7 @@ mod tests {
             arbitrate_retention_and_erasure(
                 &ctx,
                 &prov,
+                &ret_authority,
                 &verified_gen1,
                 &authority,
                 TEST_NOW_EPOCH,
@@ -9822,7 +10184,7 @@ mod tests {
         ));
         // Previously issued ErasureExecutionFence is immediately invalidated by concurrent gen 2!
         assert!(matches!(
-            execution_fence.verify_before_erasure(&authority, TEST_NOW_EPOCH),
+            execution_fence.verify_before_erasure(&authority, &ret_authority, TEST_NOW_EPOCH),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
         // Arbitrating with current gen 2 blocks erasure with the new hold.
@@ -9830,6 +10192,7 @@ mod tests {
             arbitrate_retention_and_erasure(
                 &ctx,
                 &prov,
+                &ret_authority,
                 &verified_gen2,
                 &authority,
                 TEST_NOW_EPOCH,
@@ -9861,6 +10224,7 @@ mod tests {
             arbitrate_retention_and_erasure(
                 &ctx,
                 &prov,
+                &ret_authority,
                 &verified_gen3,
                 &authority,
                 TEST_NOW_EPOCH,
@@ -9871,6 +10235,7 @@ mod tests {
             arbitrate_retention_and_erasure(
                 &ctx,
                 &prov,
+                &ret_authority,
                 &verified_gen3,
                 &authority,
                 TEST_NOW_EPOCH + 1,
@@ -9895,6 +10260,7 @@ mod tests {
             snapshot_id: "rp-snap-sec".to_owned(),
             tenant_id: tenant_a(),
             subject_id: "dataset-audit-2026".to_owned(),
+            generation: 1,
             attested_by: attester,
             record_created_at_epoch_seconds: TEST_NOW_EPOCH - 40 * 86_400,
             attested_at_epoch_seconds: TEST_NOW_EPOCH - 60,
@@ -9957,10 +10323,12 @@ mod tests {
             snap.obligations.clone(),
             40,
         )?;
+        let wrong_tenant_ret_auth = retention_authority_with_snapshot(&wrong_tenant_prov)?;
         assert_eq!(
             arbitrate_retention_and_erasure(
                 &ctx,
                 &wrong_tenant_prov,
+                &wrong_tenant_ret_auth,
                 &hold_snap,
                 &hold_auth,
                 TEST_NOW_EPOCH,
@@ -9969,10 +10337,12 @@ mod tests {
         );
         let wrong_subj_prov =
             verified_retention_provenance(tenant_a(), "dataset-other-2026", snap.obligations, 40)?;
+        let wrong_subj_ret_auth = retention_authority_with_snapshot(&wrong_subj_prov)?;
         assert!(matches!(
             arbitrate_retention_and_erasure(
                 &ctx,
                 &wrong_subj_prov,
+                &wrong_subj_ret_auth,
                 &hold_snap,
                 &hold_auth,
                 TEST_NOW_EPOCH,
@@ -10133,6 +10503,7 @@ mod tests {
             snapshot_id: "rp-bounds-01".to_owned(),
             tenant_id: tenant_a(),
             subject_id: "dataset-bounds-01".to_owned(),
+            generation: 1,
             record_created_at_epoch_seconds: TEST_NOW_EPOCH - 40 * 86_400,
             obligations: vec![ob.clone()],
             attested_by: attester.clone(),
@@ -10146,6 +10517,7 @@ mod tests {
 
         // Exercise all VerifiedRetentionProvenance accessors.
         assert_eq!(verified.snapshot_id(), "rp-bounds-01");
+        assert_eq!(verified.generation(), 1);
         assert_eq!(verified.attested_by(), &attester);
         assert_eq!(
             verified.record_created_at_epoch_seconds(),
@@ -10203,6 +10575,16 @@ mod tests {
                 field: "subject_id",
                 ..
             })
+        ));
+        let mut zero_gen = valid.clone();
+        zero_gen.generation = 0;
+        assert!(matches!(
+            zero_gen.canonical_payload_digest(),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(matches!(
+            verify_retention_provenance(&zero_gen, &verifier, TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
         let mut zero_created = valid.clone();
         zero_created.record_created_at_epoch_seconds = 0;
@@ -10346,16 +10728,19 @@ mod tests {
         let verified_hold = verify_legal_hold_snapshot(&hold_snap, &hold_verifier, TEST_NOW_EPOCH)?;
         let mut authority = InMemoryLegalHoldAuthority::new();
         authority.commit_verified_snapshot(&verified_hold)?;
+        let mut ret_authority = InMemoryRetentionProvenanceAuthority::new();
+        ret_authority.commit_verified_snapshot(&verified)?;
         let ctx = ErasureArbitrationContext {
             tenant_id: tenant_a(),
             subject_id: "dataset-bounds-01".to_owned(),
-            authorized_hold_issuers: BTreeSet::from([attester]),
+            authorized_hold_issuers: BTreeSet::from([attester.clone()]),
         };
         let ErasureOutcome::PermittedErasure {
             execution_fence, ..
         } = arbitrate_retention_and_erasure(
             &ctx,
             &verified,
+            &ret_authority,
             &verified_hold,
             &authority,
             TEST_NOW_EPOCH,
@@ -10364,20 +10749,264 @@ mod tests {
             return Err("expected PermittedErasure".into());
         };
         assert_eq!(execution_fence.generation(), 2);
+        assert_eq!(execution_fence.retention_generation(), 1);
+        assert_eq!(execution_fence.retention_snapshot_id(), "rp-bounds-01");
+        assert_eq!(
+            execution_fence.retention_payload_digest(),
+            verified.payload_digest()
+        );
         assert_eq!(
             execution_fence.arbitrated_at_epoch_seconds(),
             TEST_NOW_EPOCH
         );
-        execution_fence.verify_before_erasure(&authority, TEST_NOW_EPOCH + 1)?;
+        execution_fence.verify_before_erasure(&authority, &ret_authority, TEST_NOW_EPOCH + 1)?;
         assert!(matches!(
-            execution_fence.verify_before_erasure(&authority, TEST_NOW_EPOCH - 1),
+            execution_fence.verify_before_erasure(&authority, &ret_authority, TEST_NOW_EPOCH - 1),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
         assert!(matches!(
-            execution_fence
-                .verify_before_erasure(&authority, execution_fence.valid_until_epoch_seconds()),
+            execution_fence.verify_before_erasure(
+                &authority,
+                &ret_authority,
+                execution_fence.valid_until_epoch_seconds(),
+            ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
+
+        // Retention expiry shorter than both legal-hold expiry and legal-hold freshness deadline
+        // strictly caps ErasureExecutionFence::valid_until_epoch_seconds and fails closed at/after
+        // retention_expires with deadline diagnostics.
+        let retention_expires = TEST_NOW_EPOCH + 120;
+        let mut short_ret_snap = RetentionProvenanceSnapshot {
+            snapshot_id: "rp-bounds-short-02".to_owned(),
+            tenant_id: tenant_a(),
+            subject_id: "dataset-bounds-01".to_owned(),
+            generation: 2,
+            record_created_at_epoch_seconds: TEST_NOW_EPOCH - 40 * 86_400,
+            obligations: vec![ob.clone()],
+            attested_by: attester.clone(),
+            attested_at_epoch_seconds: TEST_NOW_EPOCH - 10,
+            expires_at_epoch_seconds: retention_expires,
+            signature_bytes: Vec::new(),
+        };
+        short_ret_snap.signature_bytes = verifier.sign(&short_ret_snap)?;
+        let verified_short_ret =
+            verify_retention_provenance(&short_ret_snap, &verifier, TEST_NOW_EPOCH)?;
+        ret_authority.commit_verified_snapshot(&verified_short_ret)?;
+        // Rollback / same-generation commit to retention authority fails closed.
+        assert!(matches!(
+            ret_authority.commit_verified_snapshot(&verified),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(matches!(
+            ret_authority.commit_verified_snapshot(&verified_short_ret),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        // Previously issued fence from retention generation 1 is immediately invalidated!
+        assert!(matches!(
+            execution_fence.verify_before_erasure(&authority, &ret_authority, TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        // Superseded retention generation 1 is rejected at arbitration time!
+        assert!(matches!(
+            arbitrate_retention_and_erasure(
+                &ctx,
+                &verified,
+                &ret_authority,
+                &verified_hold,
+                &authority,
+                TEST_NOW_EPOCH,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        // Current retention generation 2 produces a fence capped strictly by retention_expires.
+        let ErasureOutcome::PermittedErasure {
+            execution_fence: short_fence,
+            ..
+        } = arbitrate_retention_and_erasure(
+            &ctx,
+            &verified_short_ret,
+            &ret_authority,
+            &verified_hold,
+            &authority,
+            TEST_NOW_EPOCH,
+        )?
+        else {
+            return Err("expected PermittedErasure for short retention TTL".into());
+        };
+        assert_eq!(short_fence.valid_until_epoch_seconds(), retention_expires);
+        assert_eq!(
+            short_fence.retention_expires_at_epoch_seconds(),
+            retention_expires
+        );
+        assert!(short_fence.legal_hold_expires_at_epoch_seconds() > retention_expires);
+        assert!(short_fence.legal_hold_freshness_deadline_epoch_seconds() > retention_expires);
+        short_fence.verify_before_erasure(&authority, &ret_authority, retention_expires - 1)?;
+        for expired_ts in [retention_expires, retention_expires + 1] {
+            let err = short_fence.verify_before_erasure(&authority, &ret_authority, expired_ts);
+            match err {
+                Err(PolicyError::ComplianceAdmissionDenied(msg)) => {
+                    assert!(msg.contains("retention_expires"));
+                    assert!(msg.contains("legal_hold_expires"));
+                    assert!(msg.contains("legal_hold_freshness_deadline"));
+                }
+                other => {
+                    return Err(format!("expected ComplianceAdmissionDenied, got {other:?}").into());
+                }
+            }
+        }
+        // Advancing retention provenance to generation 3 with stricter obligation invalidates
+        // short_fence immediately even before retention_expires.
+        let mut strict_ret_snap = RetentionProvenanceSnapshot {
+            snapshot_id: "rp-bounds-strict-03".to_owned(),
+            tenant_id: tenant_a(),
+            subject_id: "dataset-bounds-01".to_owned(),
+            generation: 3,
+            record_created_at_epoch_seconds: TEST_NOW_EPOCH - 40 * 86_400,
+            obligations: vec![RetentionObligation {
+                obligation_id: "hds.strict".to_owned(),
+                framework: "HDS".to_owned(),
+                min_retention_days: 3650,
+                audit_immutable: true,
+            }],
+            attested_by: attester,
+            attested_at_epoch_seconds: TEST_NOW_EPOCH,
+            expires_at_epoch_seconds: TEST_NOW_EPOCH + 3_600,
+            signature_bytes: Vec::new(),
+        };
+        strict_ret_snap.signature_bytes = verifier.sign(&strict_ret_snap)?;
+        let verified_strict_ret =
+            verify_retention_provenance(&strict_ret_snap, &verifier, TEST_NOW_EPOCH)?;
+        ret_authority.commit_verified_snapshot(&verified_strict_ret)?;
+        assert!(matches!(
+            short_fence.verify_before_erasure(&authority, &ret_authority, TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert_eq!(
+            arbitrate_retention_and_erasure(
+                &ctx,
+                &verified_strict_ret,
+                &ret_authority,
+                &verified_hold,
+                &authority,
+                TEST_NOW_EPOCH,
+            ),
+            Ok(ErasureOutcome::PseudonymizeOnly {
+                effective_retention_days: 3650,
+                governing_obligation_id: "hds.strict".to_owned(),
+                immutability_obligation_id: Some("hds.strict".to_owned()),
+            })
+        );
+
+        // Direct InMemoryRetentionProvenanceAuthority::verify_erasure_fence_retention per-field checks.
+        let mut ret_auth_for_gen1 = InMemoryRetentionProvenanceAuthority::new();
+        ret_auth_for_gen1.commit_verified_snapshot(&verified)?;
+        let ret_key = (tenant_a(), "dataset-bounds-01".to_owned());
+        let base_ret_anchor = ret_auth_for_gen1
+            .load_current_retention_provenance_anchor(&tenant_a(), "dataset-bounds-01")?;
+        for (mutated, expected_cross_tenant) in [
+            (
+                RetentionProvenanceCurrentnessAnchor {
+                    tenant_id: TenantId::parse("22222222-2222-4222-8222-222222222222")?,
+                    ..base_ret_anchor.clone()
+                },
+                true,
+            ),
+            (
+                RetentionProvenanceCurrentnessAnchor {
+                    subject_id: "dataset-other".to_owned(),
+                    ..base_ret_anchor.clone()
+                },
+                false,
+            ),
+            (
+                RetentionProvenanceCurrentnessAnchor {
+                    generation: base_ret_anchor.generation + 1,
+                    ..base_ret_anchor.clone()
+                },
+                false,
+            ),
+            (
+                RetentionProvenanceCurrentnessAnchor {
+                    snapshot_id: "rp-fence-other".to_owned(),
+                    ..base_ret_anchor.clone()
+                },
+                false,
+            ),
+            (
+                RetentionProvenanceCurrentnessAnchor {
+                    payload_digest: Sha256Digest::from_bytes([0xee; 32]),
+                    ..base_ret_anchor.clone()
+                },
+                false,
+            ),
+        ] {
+            let mut tampered_ret = InMemoryRetentionProvenanceAuthority::new();
+            tampered_ret.anchors.insert(ret_key.clone(), mutated);
+            let res = tampered_ret.verify_erasure_fence_retention(&execution_fence, TEST_NOW_EPOCH);
+            if expected_cross_tenant {
+                assert!(matches!(res, Err(PolicyError::CrossTenantViolation)));
+            } else {
+                assert!(matches!(
+                    res,
+                    Err(PolicyError::ComplianceAdmissionDenied(_))
+                ));
+            }
+        }
+        // Custom RetentionProvenanceCurrentnessAuthority returning tampered anchors fails closed
+        // at arbitrate_retention_and_erasure.
+        struct FixedRetAnchorAuthority(RetentionProvenanceCurrentnessAnchor);
+        impl RetentionProvenanceCurrentnessAuthority for FixedRetAnchorAuthority {
+            fn load_current_retention_provenance_anchor(
+                &self,
+                _tenant_id: &TenantId,
+                _subject_id: &str,
+            ) -> Result<RetentionProvenanceCurrentnessAnchor, PolicyError> {
+                Ok(self.0.clone())
+            }
+            fn verify_erasure_fence_retention(
+                &self,
+                _fence: &ErasureExecutionFence,
+                _now_epoch_seconds: u64,
+            ) -> Result<(), PolicyError> {
+                Ok(())
+            }
+        }
+        for bad_ret_anchor in [
+            RetentionProvenanceCurrentnessAnchor {
+                subject_id: "dataset-wrong".to_owned(),
+                ..base_ret_anchor.clone()
+            },
+            RetentionProvenanceCurrentnessAnchor {
+                generation: 0,
+                ..base_ret_anchor.clone()
+            },
+            RetentionProvenanceCurrentnessAnchor {
+                generation: base_ret_anchor.generation + 1,
+                ..base_ret_anchor.clone()
+            },
+            RetentionProvenanceCurrentnessAnchor {
+                snapshot_id: "rp-wrong-id".to_owned(),
+                ..base_ret_anchor.clone()
+            },
+            RetentionProvenanceCurrentnessAnchor {
+                payload_digest: Sha256Digest::from_bytes([0xcc; 32]),
+                ..base_ret_anchor
+            },
+        ] {
+            let mock_ret = FixedRetAnchorAuthority(bad_ret_anchor);
+            assert!(matches!(
+                arbitrate_retention_and_erasure(
+                    &ctx,
+                    &verified,
+                    &mock_ret,
+                    &verified_hold,
+                    &authority,
+                    TEST_NOW_EPOCH,
+                ),
+                Err(PolicyError::ComplianceAdmissionDenied(_))
+            ));
+        }
 
         // Direct InMemoryLegalHoldAuthority::verify_erasure_fence boundary & per-field checks.
         authority.verify_erasure_fence(&execution_fence, TEST_NOW_EPOCH + 1)?;
@@ -10491,6 +11120,7 @@ mod tests {
                 arbitrate_retention_and_erasure(
                     &ctx,
                     &verified,
+                    &ret_auth_for_gen1,
                     &verified_hold,
                     &mock_auth,
                     TEST_NOW_EPOCH,
@@ -10501,7 +11131,39 @@ mod tests {
 
         let empty_authority = InMemoryLegalHoldAuthority::new();
         assert!(matches!(
-            execution_fence.verify_before_erasure(&empty_authority, TEST_NOW_EPOCH),
+            execution_fence.verify_before_erasure(
+                &empty_authority,
+                &ret_auth_for_gen1,
+                TEST_NOW_EPOCH,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let empty_ret_authority = InMemoryRetentionProvenanceAuthority::new();
+        assert!(matches!(
+            execution_fence
+                .verify_before_erasure(&authority, &empty_ret_authority, TEST_NOW_EPOCH,),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(
+            ret_auth_for_gen1
+                .verify_erasure_fence_retention(
+                    &execution_fence,
+                    execution_fence.arbitrated_at_epoch_seconds(),
+                )
+                .is_ok()
+        );
+        assert!(matches!(
+            ret_auth_for_gen1.verify_erasure_fence_retention(
+                &execution_fence,
+                execution_fence.arbitrated_at_epoch_seconds() - 1,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(matches!(
+            ret_auth_for_gen1.verify_erasure_fence_retention(
+                &execution_fence,
+                execution_fence.valid_until_epoch_seconds(),
+            ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
 

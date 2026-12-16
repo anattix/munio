@@ -21,7 +21,8 @@ use std::sync::Arc;
 
 use munio_contracts::digest::{
     DOMAIN_POLICY_DELETION_RECEIPT_SHA256_TAG, DOMAIN_POLICY_DESIRED_SCOPE_SHA256_TAG,
-    DOMAIN_POLICY_OWNERSHIP_LEDGER_SHA256_TAG, Sha256Digest,
+    DOMAIN_POLICY_OWNERSHIP_LEDGER_SHA256_TAG, DOMAIN_POLICY_PRUNE_APPLY_TOKEN_SHA256_TAG,
+    Sha256Digest,
 };
 use munio_contracts::ids::{TenantId, is_canonical_identifier};
 use munio_contracts::mcj1::JsonValue;
@@ -909,7 +910,10 @@ impl TrustedFreshnessBootstrap {
 /// single [`DurableFreshnessAuthority`] handle `A`, enforcing fail-closed bootstrap registration
 /// (no authority substitution, no silent overwrites) and strictly monotonic verified CAS
 /// transitions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Intentionally does not implement `Clone` so callers cannot snapshot and roll back authoritative
+/// desired-scope anchors by cloning an older store instance.
+#[derive(Debug, PartialEq, Eq)]
 pub struct InMemoryDesiredScopeAnchorStore<A: DurableFreshnessAuthority> {
     authority: A,
     anchors: BTreeMap<(TenantId, String, String, String), DesiredScopeFreshnessAnchor>,
@@ -1622,7 +1626,10 @@ pub trait OwnershipLedgerAnchorStore {
 /// Reference in-memory implementation of [`OwnershipLedgerAnchorStore`] pinning a single
 /// [`DurableFreshnessAuthority`] at construction time, enforcing fail-closed registration (no
 /// silent overwrites), and allowing only cryptographically verified compare-and-swap transitions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Intentionally does not implement `Clone` so callers cannot snapshot and roll back authoritative
+/// ledger anchors by cloning an older store instance.
+#[derive(Debug, PartialEq, Eq)]
 pub struct InMemoryLedgerAnchorStore<A: DurableFreshnessAuthority> {
     authority: A,
     anchors: BTreeMap<(TenantId, String, String), LedgerFreshnessConstraint>,
@@ -2167,6 +2174,16 @@ pub enum DeletionMode {
     NonRecursiveLeafOnly,
 }
 
+impl DeletionMode {
+    /// Canonical lowercase identifier for this deletion contract.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NonRecursiveLeafOnly => "non_recursive_leaf_only",
+        }
+    }
+}
+
 /// Deterministic decision emitted for each object in the three-way prune plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -2405,10 +2422,63 @@ impl PrunePlan {
             .count()
     }
 
-    /// Plan-, desired-state-, ledger-, and scope-bound compare-and-swap pre-flight validation
-    /// before deleting `candidate`.
+    /// Compute the deterministic domain-separated SHA-256 digest of the sealed [`PruneApplyToken`]
+    /// corresponding to `candidate` under this [`PrunePlan`].
     ///
-    /// Verifies all of the following fail-closed preconditions before permitting a host deletion:
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::PruneApplyConflict`] if `candidate` is not a
+    /// [`PruneAction::CandidateDelete`] entry in this plan, or [`PolicyError::Mcj1`] /
+    /// [`PolicyError::Digest`] on canonicalization/digest failure.
+    pub fn expected_apply_token_digest(
+        &self,
+        candidate: &PruneAction,
+    ) -> Result<Sha256Digest, PolicyError> {
+        let PruneAction::CandidateDelete {
+            object_id,
+            deletion_mode,
+            expected_policy_id,
+            expected_policy_revision,
+            expected_policy_content_digest,
+            expected_recorded_epoch,
+            expected_observed_digest,
+            expected_observed_revision,
+        } = candidate
+        else {
+            return Err(PolicyError::PruneApplyConflict(
+                "apply token requires a CandidateDelete action".to_owned(),
+            ));
+        };
+        if !self.actions.contains(candidate) {
+            return Err(PolicyError::PruneApplyConflict(format!(
+                "candidate delete action for `{object_id}` is not present in this prune plan"
+            )));
+        }
+        compute_prune_apply_token_digest(&PruneApplyTokenInput {
+            tenant_id: &self.tenant_id,
+            target_scope_id: &self.target_scope_id,
+            scope_family: &self.scope_family,
+            owner: &self.owner,
+            object_id,
+            deletion_mode: *deletion_mode,
+            policy_id: expected_policy_id,
+            policy_revision: *expected_policy_revision,
+            policy_content_digest: expected_policy_content_digest,
+            recorded_epoch: *expected_recorded_epoch,
+            desired_generation: self.desired_generation,
+            desired_state_digest: &self.desired_state_digest,
+            ledger_epoch: self.ledger_epoch,
+            ledger_digest: &self.ledger_digest,
+            expected_observed_digest,
+            expected_observed_revision: *expected_observed_revision,
+        })
+    }
+
+    /// Plan-, desired-state-, ledger-, and scope-bound compare-and-swap pre-flight validation
+    /// before deleting `candidate`, returning a sealed [`PruneApplyToken`] bound to the exact
+    /// desired-state generation/digest, ledger generation/digest, and CAS expectation.
+    ///
+    /// Verifies all of the following fail-closed preconditions before minting [`PruneApplyToken`]:
     /// 1. `current_desired` is a complete desired-state declaration matching this plan's owning
     ///    tenant, target scope, scope family, owner, and exact [`Self::desired_state_digest`]
     ///    (and does not re-declare the candidate object), AND matches the live
@@ -2422,12 +2492,13 @@ impl PrunePlan {
     ///    [`DeletionMode::NonRecursiveLeafOnly`], and passes exact CAS
     ///    `(object_id, owner, observed_digest, observed_revision)` equality against `current.object`.
     ///
-    /// # Atomicity requirement
+    /// # Fenced Execution & Atomicity Requirement
     ///
-    /// Because an independent observation check cannot eliminate OS-level TOCTOU races on its own,
-    /// host executors **must** pair this check with an atomic non-recursive host-side
-    /// compare-and-delete primitive (such as open-handle / inode / registry-generation conditional
-    /// deletion that fails if children exist).
+    /// Host executors MUST consume the returned [`PruneApplyToken`] through
+    /// [`PruneApplyToken::execute_fenced_delete`] (which re-checks both live anchor stores
+    /// immediately before invoking the destructive step) and pair it with an atomic non-recursive
+    /// host-side compare-and-delete primitive (such as open-handle / inode / registry-generation
+    /// conditional deletion that fails if children exist).
     ///
     /// # Errors
     ///
@@ -2444,7 +2515,7 @@ impl PrunePlan {
         current_desired: &VerifiedScopeDeclaration,
         desired_anchor_store: &dyn DesiredScopeAnchorStore,
         anchor_store: &dyn OwnershipLedgerAnchorStore,
-    ) -> Result<(), PolicyError> {
+    ) -> Result<PruneApplyToken, PolicyError> {
         let desired_decl = current_desired.declaration();
         if desired_decl.tenant_id != self.tenant_id {
             return Err(PolicyError::CrossTenantViolation);
@@ -2556,7 +2627,394 @@ impl PrunePlan {
                 "candidate delete action is not present in this prune plan".to_owned(),
             ));
         }
-        validate_prune_apply_cas(candidate, &self.owner, current.object)
+        validate_prune_apply_cas(candidate, &self.owner, current.object)?;
+        let PruneAction::CandidateDelete {
+            object_id,
+            deletion_mode,
+            expected_policy_id,
+            expected_policy_revision,
+            expected_policy_content_digest,
+            expected_recorded_epoch,
+            expected_observed_digest,
+            expected_observed_revision,
+        } = candidate
+        else {
+            return Err(PolicyError::PruneApplyConflict(
+                "apply token requires a CandidateDelete action".to_owned(),
+            ));
+        };
+        let apply_token_digest = compute_prune_apply_token_digest(&PruneApplyTokenInput {
+            tenant_id: &self.tenant_id,
+            target_scope_id: &self.target_scope_id,
+            scope_family: &self.scope_family,
+            owner: &self.owner,
+            object_id,
+            deletion_mode: *deletion_mode,
+            policy_id: expected_policy_id,
+            policy_revision: *expected_policy_revision,
+            policy_content_digest: expected_policy_content_digest,
+            recorded_epoch: *expected_recorded_epoch,
+            desired_generation: self.desired_generation,
+            desired_state_digest: &self.desired_state_digest,
+            ledger_epoch: self.ledger_epoch,
+            ledger_digest: &self.ledger_digest,
+            expected_observed_digest,
+            expected_observed_revision: *expected_observed_revision,
+        })?;
+        Ok(PruneApplyToken {
+            tenant_id: self.tenant_id.clone(),
+            target_scope_id: self.target_scope_id.clone(),
+            scope_family: self.scope_family.clone(),
+            owner: self.owner.clone(),
+            object_id: object_id.clone(),
+            deletion_mode: *deletion_mode,
+            policy_id: expected_policy_id.clone(),
+            policy_revision: *expected_policy_revision,
+            policy_content_digest: *expected_policy_content_digest,
+            recorded_epoch: *expected_recorded_epoch,
+            desired_generation: self.desired_generation,
+            desired_state_digest: self.desired_state_digest,
+            ledger_epoch: self.ledger_epoch,
+            ledger_digest: self.ledger_digest,
+            expected_observed_digest: *expected_observed_digest,
+            expected_observed_revision: *expected_observed_revision,
+            apply_token_digest,
+        })
+    }
+}
+
+struct PruneApplyTokenInput<'a> {
+    tenant_id: &'a TenantId,
+    target_scope_id: &'a str,
+    scope_family: &'a str,
+    owner: &'a str,
+    object_id: &'a str,
+    deletion_mode: DeletionMode,
+    policy_id: &'a str,
+    policy_revision: u64,
+    policy_content_digest: &'a Sha256Digest,
+    recorded_epoch: u64,
+    desired_generation: u64,
+    desired_state_digest: &'a Sha256Digest,
+    ledger_epoch: u64,
+    ledger_digest: &'a Sha256Digest,
+    expected_observed_digest: &'a Sha256Digest,
+    expected_observed_revision: u64,
+}
+
+fn compute_prune_apply_token_digest(
+    input: &PruneApplyTokenInput<'_>,
+) -> Result<Sha256Digest, PolicyError> {
+    let mut root = BTreeMap::new();
+    root.insert(
+        "tenant_id".to_owned(),
+        JsonValue::String(input.tenant_id.as_str().to_owned()),
+    );
+    root.insert(
+        "target_scope_id".to_owned(),
+        JsonValue::String(input.target_scope_id.to_owned()),
+    );
+    root.insert(
+        "scope_family".to_owned(),
+        JsonValue::String(input.scope_family.to_owned()),
+    );
+    root.insert(
+        "owner".to_owned(),
+        JsonValue::String(input.owner.to_owned()),
+    );
+    root.insert(
+        "object_id".to_owned(),
+        JsonValue::String(input.object_id.to_owned()),
+    );
+    root.insert(
+        "deletion_mode".to_owned(),
+        JsonValue::String(input.deletion_mode.as_str().to_owned()),
+    );
+    root.insert(
+        "policy_id".to_owned(),
+        JsonValue::String(input.policy_id.to_owned()),
+    );
+    root.insert(
+        "policy_revision".to_owned(),
+        JsonValue::String(input.policy_revision.to_string()),
+    );
+    root.insert(
+        "policy_content_digest".to_owned(),
+        JsonValue::String(input.policy_content_digest.to_hex()),
+    );
+    root.insert(
+        "recorded_epoch".to_owned(),
+        JsonValue::String(input.recorded_epoch.to_string()),
+    );
+    root.insert(
+        "desired_generation".to_owned(),
+        JsonValue::String(input.desired_generation.to_string()),
+    );
+    root.insert(
+        "desired_state_digest".to_owned(),
+        JsonValue::String(input.desired_state_digest.to_hex()),
+    );
+    root.insert(
+        "ledger_epoch".to_owned(),
+        JsonValue::String(input.ledger_epoch.to_string()),
+    );
+    root.insert(
+        "ledger_digest".to_owned(),
+        JsonValue::String(input.ledger_digest.to_hex()),
+    );
+    root.insert(
+        "expected_observed_digest".to_owned(),
+        JsonValue::String(input.expected_observed_digest.to_hex()),
+    );
+    root.insert(
+        "expected_observed_revision".to_owned(),
+        JsonValue::String(input.expected_observed_revision.to_string()),
+    );
+    let canonical = JsonValue::Object(root)
+        .to_canonical_string()
+        .map_err(PolicyError::Mcj1)?;
+    try_sha256_domain(
+        DOMAIN_POLICY_PRUNE_APPLY_TOKEN_SHA256_TAG,
+        canonical.as_bytes(),
+    )
+    .map_err(PolicyError::Digest)
+}
+
+/// Host-side destructive executor port consumed by [`PruneApplyToken::execute_fenced_delete`].
+///
+/// # Executor Security Contract
+///
+/// Implementations MUST:
+/// 1. Execute deletion exclusively via typed OS / API primitives (never shell interpolation or
+///    unseparated CLI argument parsing, even though `object_id` already forbids leading `-` and
+///    shell metacharacters).
+/// 2. Enforce non-recursive leaf-only deletion (`token.deletion_mode() == NonRecursiveLeafOnly`)
+///    paired with an atomic host-side CAS check against `token.expected_observed_digest()` and
+///    `token.expected_observed_revision()`.
+/// 3. Sign and return a [`DeletionConfirmation`] binding `token.desired_generation()`,
+///    `token.desired_state_digest()`, `token.apply_token_digest()`, `token.ledger_epoch()`, and
+///    `token.ledger_digest()`.
+pub trait FencedPruneExecutor {
+    /// Execute a single fenced non-recursive leaf deletion authorized by `token` and return the
+    /// executor's signed [`DeletionConfirmation`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::PruneApplyConflict`] if host-side CAS fails, the target has
+    /// children, or deletion cannot be confirmed.
+    fn delete_fenced_leaf(
+        &mut self,
+        token: &PruneApplyToken,
+    ) -> Result<DeletionConfirmation, PolicyError>;
+}
+
+/// Sealed, single-use prune apply capability minted exclusively by
+/// [`PrunePlan::validate_apply_cas`].
+///
+/// Carries the exact desired-state `(desired_generation, desired_state_digest)`, ledger
+/// `(ledger_epoch, ledger_digest)`, ownership provenance, and CAS `(digest, revision)` fence.
+/// Consume via [`Self::execute_fenced_delete`] so live desired-state and ledger anchors are
+/// re-verified immediately before destructive deletion runs.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PruneApplyToken {
+    tenant_id: TenantId,
+    target_scope_id: String,
+    scope_family: String,
+    owner: String,
+    object_id: String,
+    deletion_mode: DeletionMode,
+    policy_id: String,
+    policy_revision: u64,
+    policy_content_digest: Sha256Digest,
+    recorded_epoch: u64,
+    desired_generation: u64,
+    desired_state_digest: Sha256Digest,
+    ledger_epoch: u64,
+    ledger_digest: Sha256Digest,
+    expected_observed_digest: Sha256Digest,
+    expected_observed_revision: u64,
+    apply_token_digest: Sha256Digest,
+}
+
+impl PruneApplyToken {
+    /// Owning tenant identifier.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Target scope identifier.
+    #[must_use]
+    pub fn target_scope_id(&self) -> &str {
+        &self.target_scope_id
+    }
+
+    /// Scope family identifier.
+    #[must_use]
+    pub fn scope_family(&self) -> &str {
+        &self.scope_family
+    }
+
+    /// Owner identifier.
+    #[must_use]
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    /// Target object identifier authorized for leaf-only deletion.
+    #[must_use]
+    pub fn object_id(&self) -> &str {
+        &self.object_id
+    }
+
+    /// Deletion mode authorized by this token.
+    #[must_use]
+    pub const fn deletion_mode(&self) -> DeletionMode {
+        self.deletion_mode
+    }
+
+    /// Policy identifier bound to the deleted ownership record.
+    #[must_use]
+    pub fn policy_id(&self) -> &str {
+        &self.policy_id
+    }
+
+    /// Policy revision bound to the deleted ownership record.
+    #[must_use]
+    pub const fn policy_revision(&self) -> u64 {
+        self.policy_revision
+    }
+
+    /// Policy content digest bound to the deleted ownership record.
+    #[must_use]
+    pub const fn policy_content_digest(&self) -> Sha256Digest {
+        self.policy_content_digest
+    }
+
+    /// Ledger epoch at which ownership was recorded.
+    #[must_use]
+    pub const fn recorded_epoch(&self) -> u64 {
+        self.recorded_epoch
+    }
+
+    /// Monotonic desired-scope generation fenced by this token.
+    #[must_use]
+    pub const fn desired_generation(&self) -> u64 {
+        self.desired_generation
+    }
+
+    /// Canonical desired-scope digest fenced by this token.
+    #[must_use]
+    pub const fn desired_state_digest(&self) -> Sha256Digest {
+        self.desired_state_digest
+    }
+
+    /// Verified ledger epoch fenced by this token.
+    #[must_use]
+    pub const fn ledger_epoch(&self) -> u64 {
+        self.ledger_epoch
+    }
+
+    /// Verified ledger payload digest fenced by this token.
+    #[must_use]
+    pub const fn ledger_digest(&self) -> Sha256Digest {
+        self.ledger_digest
+    }
+
+    /// Expected observed content digest for host-side CAS.
+    #[must_use]
+    pub const fn expected_observed_digest(&self) -> Sha256Digest {
+        self.expected_observed_digest
+    }
+
+    /// Expected observed revision for host-side CAS.
+    #[must_use]
+    pub const fn expected_observed_revision(&self) -> u64 {
+        self.expected_observed_revision
+    }
+
+    /// Domain-separated SHA-256 digest uniquely binding all fields of this apply token.
+    #[must_use]
+    pub const fn apply_token_digest(&self) -> Sha256Digest {
+        self.apply_token_digest
+    }
+
+    /// Re-verify both the live desired-scope anchor and live ownership-ledger anchor immediately
+    /// before destructive deletion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::PrunePreconditionUncertain`] if either anchor store lacks an anchor,
+    /// or [`PolicyError::PruneApplyConflict`] if desired state or the ledger has advanced since
+    /// this token was minted.
+    pub fn verify_live_fences(
+        &self,
+        desired_anchor_store: &dyn DesiredScopeAnchorStore,
+        anchor_store: &dyn OwnershipLedgerAnchorStore,
+    ) -> Result<(), PolicyError> {
+        let live_desired = desired_anchor_store.load_desired_anchor(
+            &self.tenant_id,
+            &self.target_scope_id,
+            &self.scope_family,
+            &self.owner,
+        )?;
+        if live_desired.desired_generation != self.desired_generation
+            || live_desired.expected_digest != self.desired_state_digest
+        {
+            return Err(PolicyError::PruneApplyConflict(format!(
+                "desired state advanced from generation {} to {} before fenced delete of `{}`",
+                self.desired_generation, live_desired.desired_generation, self.object_id
+            )));
+        }
+        let live_ledger =
+            anchor_store.load_anchor(&self.tenant_id, &self.target_scope_id, &self.scope_family)?;
+        if live_ledger.min_epoch != self.ledger_epoch
+            || live_ledger.expected_digest != self.ledger_digest
+        {
+            return Err(PolicyError::PruneApplyConflict(format!(
+                "ownership ledger advanced from epoch {} to {} before fenced delete of `{}`",
+                self.ledger_epoch, live_ledger.min_epoch, self.object_id
+            )));
+        }
+        Ok(())
+    }
+
+    /// Consume this single-use apply token to execute a fenced deletion:
+    /// 1. Re-verify both live `desired_anchor_store` and `anchor_store` fences fail-closed before
+    ///    touching the host (aborting before `executor.delete_fenced_leaf` is called if desired
+    ///    state or ledger state changed).
+    /// 2. Invoke `executor.delete_fenced_leaf(&self)`.
+    /// 3. Cryptographically verify the returned [`DeletionConfirmation`] against `plan`,
+    ///    `candidate`, this token's exact `apply_token_digest`, and `receipt_verifier`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError`] if either live anchor advanced, `plan`/`candidate` do not match
+    /// this token, the executor aborts, or confirmation verification fails.
+    pub fn execute_fenced_delete(
+        self,
+        plan: &PrunePlan,
+        candidate: &PruneAction,
+        desired_anchor_store: &dyn DesiredScopeAnchorStore,
+        anchor_store: &dyn OwnershipLedgerAnchorStore,
+        executor: &mut dyn FencedPruneExecutor,
+        receipt_verifier: &dyn DeletionReceiptVerifier,
+    ) -> Result<VerifiedDeletionReceipt, PolicyError> {
+        let expected_digest = plan.expected_apply_token_digest(candidate)?;
+        if expected_digest != self.apply_token_digest {
+            return Err(PolicyError::PruneApplyConflict(
+                "prune apply token does not match supplied plan and candidate".to_owned(),
+            ));
+        }
+        self.verify_live_fences(desired_anchor_store, anchor_store)?;
+        let confirmation = executor.delete_fenced_leaf(&self)?;
+        if confirmation.apply_token_digest != self.apply_token_digest {
+            return Err(PolicyError::PruneApplyConflict(
+                "deletion confirmation apply_token_digest does not match fenced apply token"
+                    .to_owned(),
+            ));
+        }
+        VerifiedDeletionReceipt::verify_from_plan(plan, candidate, &confirmation, receipt_verifier)
     }
 }
 
@@ -2994,6 +3452,12 @@ pub struct DeletionConfirmation {
     pub policy_content_digest: Sha256Digest,
     /// Monotonic ledger epoch at which the deleted ownership record was recorded.
     pub recorded_epoch: u64,
+    /// Monotonic desired-scope generation bound to the prune plan that authorized this deletion.
+    pub desired_generation: u64,
+    /// Canonical digest of the complete desired-scope declaration bound to the prune plan.
+    pub desired_state_digest: Sha256Digest,
+    /// Domain-separated digest of the sealed [`PruneApplyToken`] authorizing this deletion.
+    pub apply_token_digest: Sha256Digest,
     /// Verified ledger epoch under which the prune plan was produced.
     pub ledger_epoch: u64,
     /// Verified ledger canonical payload digest under which the prune plan was produced.
@@ -3059,6 +3523,11 @@ impl DeletionConfirmation {
                 value: self.signer.clone(),
             });
         }
+        if self.desired_generation == 0 {
+            return Err(PolicyError::PruneApplyConflict(
+                "deletion confirmation desired_generation must be >= 1".to_owned(),
+            ));
+        }
         if self.ledger_epoch == 0 {
             return Err(PolicyError::PruneApplyConflict(
                 "deletion confirmation ledger_epoch must be >= 1".to_owned(),
@@ -3104,6 +3573,18 @@ impl DeletionConfirmation {
         root.insert(
             "recorded_epoch".to_owned(),
             JsonValue::String(self.recorded_epoch.to_string()),
+        );
+        root.insert(
+            "desired_generation".to_owned(),
+            JsonValue::String(self.desired_generation.to_string()),
+        );
+        root.insert(
+            "desired_state_digest".to_owned(),
+            JsonValue::String(self.desired_state_digest.to_hex()),
+        );
+        root.insert(
+            "apply_token_digest".to_owned(),
+            JsonValue::String(self.apply_token_digest.to_hex()),
         );
         root.insert(
             "ledger_epoch".to_owned(),
@@ -3180,6 +3661,9 @@ pub struct VerifiedDeletionReceipt {
     policy_revision: u64,
     policy_content_digest: Sha256Digest,
     recorded_epoch: u64,
+    desired_generation: u64,
+    desired_state_digest: Sha256Digest,
+    apply_token_digest: Sha256Digest,
     ledger_epoch: u64,
     ledger_digest: Sha256Digest,
     deleted_digest: Sha256Digest,
@@ -3267,6 +3751,20 @@ impl VerifiedDeletionReceipt {
                 "deletion confirmation provenance does not match planned candidate for `{object_id}`"
             )));
         }
+        if confirmation.desired_generation != plan.desired_generation
+            || confirmation.desired_state_digest != plan.desired_state_digest
+        {
+            return Err(PolicyError::PruneApplyConflict(
+                "deletion confirmation desired-state binding does not match prune plan".to_owned(),
+            ));
+        }
+        let expected_apply_token_digest = plan.expected_apply_token_digest(candidate)?;
+        if confirmation.apply_token_digest != expected_apply_token_digest {
+            return Err(PolicyError::PruneApplyConflict(
+                "deletion confirmation apply_token_digest does not match prune plan candidate"
+                    .to_owned(),
+            ));
+        }
         if confirmation.ledger_epoch != plan.ledger_epoch
             || confirmation.ledger_digest != plan.ledger_digest
         {
@@ -3304,6 +3802,9 @@ impl VerifiedDeletionReceipt {
             policy_revision: confirmation.policy_revision,
             policy_content_digest: confirmation.policy_content_digest,
             recorded_epoch: confirmation.recorded_epoch,
+            desired_generation: confirmation.desired_generation,
+            desired_state_digest: confirmation.desired_state_digest,
+            apply_token_digest: confirmation.apply_token_digest,
             ledger_epoch: confirmation.ledger_epoch,
             ledger_digest: confirmation.ledger_digest,
             deleted_digest: confirmation.deleted_digest,
@@ -3365,6 +3866,24 @@ impl VerifiedDeletionReceipt {
     #[must_use]
     pub const fn recorded_epoch(&self) -> u64 {
         self.recorded_epoch
+    }
+
+    /// Monotonic desired-scope generation bound to this receipt.
+    #[must_use]
+    pub const fn desired_generation(&self) -> u64 {
+        self.desired_generation
+    }
+
+    /// Canonical desired-scope declaration digest bound to this receipt.
+    #[must_use]
+    pub const fn desired_state_digest(&self) -> Sha256Digest {
+        self.desired_state_digest
+    }
+
+    /// Domain-separated [`PruneApplyToken`] digest bound to this receipt.
+    #[must_use]
+    pub const fn apply_token_digest(&self) -> Sha256Digest {
+        self.apply_token_digest
     }
 
     /// Verified ledger epoch bound to this receipt.
@@ -3594,6 +4113,7 @@ impl LedgerCasTransition {
 /// expected digest.
 pub fn record_verified_deletions(
     ledger: &OwnershipLedgerSnapshot,
+    desired_anchor_store: &dyn DesiredScopeAnchorStore,
     anchor_store: &dyn OwnershipLedgerAnchorStore,
     deletions: &[(&PruneAction, &VerifiedDeletionReceipt)],
     verifier: &dyn OwnershipLedgerVerifier,
@@ -3669,6 +4189,20 @@ pub fn record_verified_deletions(
             return Err(PolicyError::PruneApplyConflict(format!(
                 "deletion receipt scope_family `{}` does not match ledger `{}`",
                 receipt.scope_family, ledger.scope_family
+            )));
+        }
+        let live_desired_anchor = desired_anchor_store.load_desired_anchor(
+            &ledger.tenant_id,
+            &ledger.target_scope_id,
+            &ledger.scope_family,
+            &receipt.owner,
+        )?;
+        if receipt.desired_generation != live_desired_anchor.desired_generation
+            || receipt.desired_state_digest != live_desired_anchor.expected_digest
+        {
+            return Err(PolicyError::PruneApplyConflict(format!(
+                "deletion receipt desired-state generation {} does not match live desired anchor generation {} for `{object_id}`",
+                receipt.desired_generation, live_desired_anchor.desired_generation
             )));
         }
         if receipt.object_id != *object_id
@@ -3808,8 +4342,9 @@ pub fn record_verified_deletions(
 }
 
 /// Prepare a tombstoned successor [`OwnershipLedgerSnapshot`] for a single verified deletion ONLY
-/// after authenticating `ledger` against `anchor_store` and verifying a plan- and
-/// ledger-generation-bound [`VerifiedDeletionReceipt`] against `candidate`.
+/// after authenticating `ledger` against `anchor_store`, re-verifying the live desired-scope
+/// freshness anchor in `desired_anchor_store`, and verifying a plan-, desired-generation-,
+/// apply-token-, and ledger-generation-bound [`VerifiedDeletionReceipt`] against `candidate`.
 ///
 /// Convenience wrapper around [`record_verified_deletions`] returning
 /// `(next_ledger, transition)` without mutating `ledger` in place.
@@ -3819,12 +4354,19 @@ pub fn record_verified_deletions(
 /// Propagates all errors from [`record_verified_deletions`].
 pub fn record_verified_deletion(
     ledger: &OwnershipLedgerSnapshot,
+    desired_anchor_store: &dyn DesiredScopeAnchorStore,
     anchor_store: &dyn OwnershipLedgerAnchorStore,
     candidate: &PruneAction,
     receipt: &VerifiedDeletionReceipt,
     verifier: &dyn OwnershipLedgerVerifier,
 ) -> Result<(OwnershipLedgerSnapshot, LedgerCasTransition), PolicyError> {
-    record_verified_deletions(ledger, anchor_store, &[(candidate, receipt)], verifier)
+    record_verified_deletions(
+        ledger,
+        desired_anchor_store,
+        anchor_store,
+        &[(candidate, receipt)],
+        verifier,
+    )
 }
 
 fn is_windows_reserved_device_name(segment: &str) -> bool {
@@ -3861,16 +4403,20 @@ fn is_windows_reserved_device_name(segment: &str) -> bool {
 fn validate_object_id(object_id: &str) -> Result<(), PolicyError> {
     // Prune object identifiers are canonical relative slash-delimited resource keys (`seg(/seg)*`):
     // `is_canonical_identifier` already rejects wildcards (`*`, `?`), backslashes (`\`), uppercase,
-    // whitespace, and control bytes. We additionally reject colons (`:` — Windows drive letters /
-    // NTFS alternate data streams), empty segments, `.` / `..`, trailing dots in any segment
-    // (Windows path canonicalization aliasing), and Windows reserved device names (`con`, `prn`,
-    // `aux`, `nul`, `com0`..`com9`, `lpt0`..`lpt9`, exact or as dot-stem).
+    // whitespace, and control bytes. We additionally reject leading `-` on the full identifier or
+    // any path segment (defense-in-depth against CLI option injection; executors must still use
+    // typed OS/API calls rather than shells), colons (`:` — Windows drive letters / NTFS alternate
+    // data streams), empty segments, `.` / `..`, trailing dots in any segment (Windows path
+    // canonicalization aliasing), and Windows reserved device names (`con`, `prn`, `aux`, `nul`,
+    // `com0`..`com9`, `lpt0`..`lpt9`, exact or as dot-stem).
     if !is_canonical_identifier(object_id)
+        || object_id.starts_with('-')
         || object_id.contains("..")
         || object_id.contains(':')
         || object_id.split('/').any(|seg| {
             seg.is_empty()
                 || seg == "."
+                || seg.starts_with('-')
                 || seg.ends_with('.')
                 || is_windows_reserved_device_name(seg)
         })
@@ -4104,34 +4650,92 @@ mod tests {
         }
     }
 
+    struct StaticDesiredAnchorStore(DesiredScopeFreshnessAnchor);
+
+    impl DesiredScopeAnchorStore for StaticDesiredAnchorStore {
+        fn load_desired_anchor(
+            &self,
+            _tenant_id: &TenantId,
+            _target_scope_id: &str,
+            _scope_family: &str,
+            _owner: &str,
+        ) -> Result<DesiredScopeFreshnessAnchor, PolicyError> {
+            Ok(self.0.clone())
+        }
+
+        fn compare_and_swap_desired_anchor(
+            &mut self,
+            _advance: &VerifiedDesiredAnchorAdvance,
+        ) -> Result<(), PolicyError> {
+            Err(PolicyError::PruneApplyConflict(
+                "static test desired anchor store does not support mutation".to_owned(),
+            ))
+        }
+    }
+
+    fn desired_anchor_for_plan(plan: &PrunePlan) -> StaticDesiredAnchorStore {
+        StaticDesiredAnchorStore(DesiredScopeFreshnessAnchor {
+            desired_generation: plan.desired_generation,
+            expected_digest: plan.desired_state_digest,
+            policy_id: plan.desired_policy_id.clone(),
+            policy_revision: plan.desired_policy_revision,
+            policy_content_digest: plan.desired_policy_content_digest,
+            bound_ledger_epoch: plan.desired_bound_ledger_epoch,
+        })
+    }
+
     fn confirmation_from(plan: &PrunePlan, candidate: &PruneAction) -> DeletionConfirmation {
         match candidate {
             PruneAction::CandidateDelete {
                 object_id,
-                deletion_mode: _,
+                deletion_mode,
                 expected_observed_digest,
                 expected_observed_revision,
                 expected_policy_id,
                 expected_policy_revision,
                 expected_policy_content_digest,
                 expected_recorded_epoch,
-            } => DeletionConfirmation {
-                tenant_id: plan.tenant_id.clone(),
-                target_scope_id: plan.target_scope_id.clone(),
-                scope_family: plan.scope_family.clone(),
-                object_id: object_id.clone(),
-                owner: plan.owner.clone(),
-                policy_id: expected_policy_id.clone(),
-                policy_revision: *expected_policy_revision,
-                policy_content_digest: *expected_policy_content_digest,
-                recorded_epoch: *expected_recorded_epoch,
-                ledger_epoch: plan.ledger_epoch,
-                ledger_digest: plan.ledger_digest,
-                deleted_digest: *expected_observed_digest,
-                deleted_revision: *expected_observed_revision,
-                signer: "executor-node-01".to_owned(),
-                signature_bytes: vec![0xDE, 0xAD, 0xBE, 0xEF],
-            },
+            } => {
+                let apply_token_digest = compute_prune_apply_token_digest(&PruneApplyTokenInput {
+                    tenant_id: &plan.tenant_id,
+                    target_scope_id: &plan.target_scope_id,
+                    scope_family: &plan.scope_family,
+                    owner: &plan.owner,
+                    object_id,
+                    deletion_mode: *deletion_mode,
+                    policy_id: expected_policy_id,
+                    policy_revision: *expected_policy_revision,
+                    policy_content_digest: expected_policy_content_digest,
+                    recorded_epoch: *expected_recorded_epoch,
+                    desired_generation: plan.desired_generation,
+                    desired_state_digest: &plan.desired_state_digest,
+                    ledger_epoch: plan.ledger_epoch,
+                    ledger_digest: &plan.ledger_digest,
+                    expected_observed_digest,
+                    expected_observed_revision: *expected_observed_revision,
+                })
+                .unwrap_or_else(|_| digest_of(b"invalid-token"));
+                DeletionConfirmation {
+                    tenant_id: plan.tenant_id.clone(),
+                    target_scope_id: plan.target_scope_id.clone(),
+                    scope_family: plan.scope_family.clone(),
+                    object_id: object_id.clone(),
+                    owner: plan.owner.clone(),
+                    policy_id: expected_policy_id.clone(),
+                    policy_revision: *expected_policy_revision,
+                    policy_content_digest: *expected_policy_content_digest,
+                    recorded_epoch: *expected_recorded_epoch,
+                    desired_generation: plan.desired_generation,
+                    desired_state_digest: plan.desired_state_digest,
+                    apply_token_digest,
+                    ledger_epoch: plan.ledger_epoch,
+                    ledger_digest: plan.ledger_digest,
+                    deleted_digest: *expected_observed_digest,
+                    deleted_revision: *expected_observed_revision,
+                    signer: "executor-node-01".to_owned(),
+                    signature_bytes: vec![0xDE, 0xAD, 0xBE, 0xEF],
+                }
+            }
             _ => DeletionConfirmation {
                 tenant_id: plan.tenant_id.clone(),
                 target_scope_id: plan.target_scope_id.clone(),
@@ -4142,6 +4746,9 @@ mod tests {
                 policy_revision: 1,
                 policy_content_digest: digest_of(b"pol-base-v1"),
                 recorded_epoch: 1,
+                desired_generation: plan.desired_generation,
+                desired_state_digest: plan.desired_state_digest,
+                apply_token_digest: digest_of(b"invalid-token"),
                 ledger_epoch: plan.ledger_epoch,
                 ledger_digest: plan.ledger_digest,
                 deleted_digest: digest_of(b"invalid"),
@@ -4522,15 +5129,34 @@ mod tests {
         assert_eq!(plan.ledger_epoch(), 3);
         assert_eq!(plan.desired_state_digest(), desired.canonical_digest());
         assert_eq!(plan.actions().len(), plan.actions.len());
+        let desired_store = desired_store_for(&desired);
+        let apply_token = match plan.validate_apply_cas(
+            &delete_action,
+            &observed.bind_object("obj-prune-safe"),
+            &desired,
+            &desired_store,
+            &anchor_store,
+        ) {
+            Ok(tok) => tok,
+            Err(err) => {
+                assert!(
+                    err.to_string().is_empty(),
+                    "validate_apply_cas must succeed"
+                );
+                return;
+            }
+        };
         assert_eq!(
-            plan.validate_apply_cas(
-                &delete_action,
-                &observed.bind_object("obj-prune-safe"),
-                &desired,
-                &desired_store_for(&desired),
-                &anchor_store,
-            ),
-            Ok(())
+            apply_token.apply_token_digest(),
+            good_receipt.apply_token_digest()
+        );
+        assert_eq!(
+            apply_token.desired_generation(),
+            good_receipt.desired_generation()
+        );
+        assert_eq!(
+            apply_token.desired_state_digest(),
+            good_receipt.desired_state_digest()
         );
         let foreign_candidate = PruneAction::CandidateDelete {
             object_id: "obj-not-in-plan".to_owned(),
@@ -4577,6 +5203,7 @@ mod tests {
         let mut stored_anchor = freshness.clone();
         let (mut next_ledger, transition) = match record_verified_deletion(
             &ledger,
+            &desired_store,
             &anchor_store,
             &delete_action,
             &good_receipt,
@@ -4636,6 +5263,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletion(
                 &unsigned_next_ledger,
+                &desired_store,
                 &anchor_store,
                 &delete_action,
                 &good_receipt,
@@ -4646,6 +5274,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletion(
                 &next_ledger,
+                &desired_store,
                 &anchor_store,
                 &delete_action,
                 &good_receipt,
@@ -4888,9 +5517,11 @@ mod tests {
             }
         };
         let overflow_store = store_for(&overflow_ledger);
+        let overflow_desired_store = desired_anchor_for_plan(&overflow_plan);
         assert!(matches!(
             record_verified_deletion(
                 &overflow_ledger,
+                &overflow_desired_store,
                 &overflow_store,
                 &overflow_action,
                 &overflow_receipt,
@@ -5727,9 +6358,17 @@ mod tests {
             &base_conf,
             &ok_del_verifier,
         )?;
+        let safe_desired_store = desired_anchor_for_plan(&safe_plan);
         // Non-CandidateDelete rejected by record_verified_deletion.
         assert!(matches!(
-            record_verified_deletion(&del_ledger, &del_store, &retain, &valid_rcpt, &ok_verifier),
+            record_verified_deletion(
+                &del_ledger,
+                &safe_desired_store,
+                &del_store,
+                &retain,
+                &valid_rcpt,
+                &ok_verifier
+            ),
             Err(PolicyError::PruneApplyConflict(_))
         ));
         // Mismatched candidate object_id / digest / revision / policy binding rejected.
@@ -5808,6 +6447,7 @@ mod tests {
             assert!(matches!(
                 record_verified_deletion(
                     &del_ledger,
+                    &safe_desired_store,
                     &del_store,
                     &bad_cand,
                     &valid_rcpt,
@@ -5822,6 +6462,7 @@ mod tests {
         assert_eq!(
             record_verified_deletion(
                 &other_tenant_ledger,
+                &safe_desired_store,
                 &del_store,
                 &safe_cand,
                 &valid_rcpt,
@@ -5844,6 +6485,7 @@ mod tests {
         assert_eq!(
             record_verified_deletion(
                 &consistent_other_tenant_ledger,
+                &safe_desired_store,
                 &other_tenant_store,
                 &safe_cand,
                 &valid_rcpt,
@@ -5858,6 +6500,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletion(
                 &other_target_ledger,
+                &safe_desired_store,
                 &other_target_store,
                 &safe_cand,
                 &valid_rcpt,
@@ -5872,6 +6515,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletion(
                 &other_fam_ledger,
+                &safe_desired_store,
                 &other_fam_store,
                 &safe_cand,
                 &valid_rcpt,
@@ -5886,6 +6530,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletion(
                 &mutated_same_epoch,
+                &safe_desired_store,
                 &mutated_same_epoch_store,
                 &safe_cand,
                 &valid_rcpt,
@@ -5896,6 +6541,14 @@ mod tests {
 
         // Synthetic plan matching a ledger without the object, with wrong owner, already
         // tombstoned, or with drifted expected_digest exercises the defensive ledger checks.
+        let synth_desired_store = StaticDesiredAnchorStore(DesiredScopeFreshnessAnchor {
+            desired_generation: 1,
+            expected_digest: digest_of(b"desired-synth"),
+            policy_id: "pol-base".to_owned(),
+            policy_revision: 1,
+            policy_content_digest: policy_digest_of("pol-base", 1),
+            bound_ledger_epoch: 1,
+        });
         let make_rcpt_for = |l: &OwnershipLedgerSnapshot,
                              cand: &PruneAction|
          -> Result<VerifiedDeletionReceipt, PolicyError> {
@@ -5932,6 +6585,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletion(
                 &del_ledger,
+                &synth_desired_store,
                 &del_store,
                 &missing_cand,
                 &missing_rcpt,
@@ -5954,6 +6608,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletion(
                 &del_ledger,
+                &synth_desired_store,
                 &del_store,
                 &wrong_owner_cand,
                 &wrong_owner_rcpt,
@@ -5971,6 +6626,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletion(
                 &tombstoned_ledger,
+                &synth_desired_store,
                 &tomb_store,
                 &safe_cand,
                 &tomb_rcpt,
@@ -5993,6 +6649,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletion(
                 &del_ledger,
+                &synth_desired_store,
                 &del_store,
                 &wrong_digest_cand,
                 &wrong_digest_rcpt,
@@ -6239,15 +6896,23 @@ mod tests {
             &ok_del_verifier,
         )?;
 
+        let batch_desired_store = desired_store_for(&desired);
         // Empty batch, unauthenticated ledger, and oversized batch fail closed without mutation.
         assert!(matches!(
-            record_verified_deletions(&initial_ledger, &initial_store, &[], &ok_ledger_verifier),
+            record_verified_deletions(
+                &initial_ledger,
+                &batch_desired_store,
+                &initial_store,
+                &[],
+                &ok_ledger_verifier
+            ),
             Err(PolicyError::PruneApplyConflict(_))
         ));
 
         assert!(matches!(
             record_verified_deletions(
                 &initial_ledger,
+                &batch_desired_store,
                 &initial_store,
                 &[(&cand_a, &rcpt_a), (&cand_b, &rcpt_b)],
                 &reject_ledger_verifier
@@ -6260,6 +6925,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletions(
                 &initial_ledger,
+                &batch_desired_store,
                 &initial_store,
                 &at_cap,
                 &ok_ledger_verifier
@@ -6272,6 +6938,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletions(
                 &initial_ledger,
+                &batch_desired_store,
                 &initial_store,
                 &oversized,
                 &ok_ledger_verifier
@@ -6286,6 +6953,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletions(
                 &initial_ledger,
+                &batch_desired_store,
                 &initial_store,
                 &[(&cand_a, &rcpt_a), (&cand_a, &rcpt_a)],
                 &ok_ledger_verifier
@@ -6306,6 +6974,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletions(
                 &initial_ledger,
+                &batch_desired_store,
                 &initial_store,
                 &[(&cand_a, &rcpt_a), (&bad_cand_b, &rcpt_b)],
                 &ok_ledger_verifier
@@ -6317,12 +6986,14 @@ mod tests {
         // and identical returned next-generation CAS transitions.
         let (mut ledger_ab, trans_ab) = record_verified_deletions(
             &initial_ledger,
+            &batch_desired_store,
             &initial_store,
             &[(&cand_a, &rcpt_a), (&cand_b, &rcpt_b)],
             &ok_ledger_verifier,
         )?;
         let (ledger_ba, trans_ba) = record_verified_deletions(
             &initial_ledger,
+            &batch_desired_store,
             &initial_store,
             &[(&cand_b, &rcpt_b), (&cand_a, &rcpt_a)],
             &ok_ledger_verifier,
@@ -6356,6 +7027,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletions(
                 &ledger_ab,
+                &batch_desired_store,
                 &next_store,
                 &[(&cand_a, &rcpt_a)],
                 &ok_ledger_verifier
@@ -6365,6 +7037,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletions(
                 &ledger_ab,
+                &batch_desired_store,
                 &next_store,
                 &[(&cand_b, &rcpt_b)],
                 &ok_ledger_verifier
@@ -6693,6 +7366,9 @@ mod tests {
                 policy_revision: 1,
                 policy_content_digest: policy_digest_of("pol-base", 1),
                 recorded_epoch: 1,
+                desired_generation: 1,
+                desired_state_digest: digest_of(b"desired"),
+                apply_token_digest: digest_of(b"token"),
                 ledger_epoch: 1,
                 ledger_digest: digest_of(b"ledger"),
                 deleted_digest: digest_of(b"x"),
@@ -6835,6 +7511,7 @@ mod tests {
             &ok_del_verifier,
         )?;
 
+        let rec_desired_store = desired_store_for(&desired);
         // Recording fails closed on min_epoch == 0, stale epoch, unanchored future epoch, or wrong digest.
         let probe_ledger = initial_ledger.clone();
         for bad_fresh in [
@@ -6859,6 +7536,7 @@ mod tests {
             assert!(matches!(
                 record_verified_deletion(
                     &probe_ledger,
+                    &rec_desired_store,
                     &bad_store,
                     &cand_a,
                     &rcpt_a,
@@ -6874,6 +7552,7 @@ mod tests {
         // CAS mismatch while the caller's original `initial_ledger` remains intact and signed.
         let (mut ledger_a, trans_a) = record_verified_deletion(
             &initial_ledger,
+            &rec_desired_store,
             &anchor_store,
             &cand_a,
             &rcpt_a,
@@ -6881,6 +7560,7 @@ mod tests {
         )?;
         let (mut ledger_b_concurrent, trans_b_concurrent) = record_verified_deletion(
             &initial_ledger,
+            &rec_desired_store,
             &anchor_store,
             &cand_b,
             &rcpt_b,
@@ -6948,6 +7628,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletion(
                 &forged_ancestor_ledger,
+                &rec_desired_store,
                 &forged_store,
                 &cand_b,
                 &rcpt_b,
@@ -6966,6 +7647,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletion(
                 &recreated_b_ledger,
+                &rec_desired_store,
                 &recreated_store,
                 &cand_b,
                 &rcpt_b,
@@ -6982,6 +7664,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletion(
                 &changed_pol_b_ledger,
+                &rec_desired_store,
                 &changed_pol_store,
                 &cand_b,
                 &rcpt_b,
@@ -6999,6 +7682,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletion(
                 &changed_rev_b_ledger,
+                &rec_desired_store,
                 &changed_rev_store,
                 &cand_b,
                 &rcpt_b,
@@ -7079,6 +7763,7 @@ mod tests {
         // retains both epoch 5 and epoch 6 in `ancestor_generations`, and tombstones B.
         let (mut ledger_epoch7, trans_b) = record_verified_deletion(
             &ledger_a,
+            &rec_desired_store,
             &anchor_store,
             &cand_b,
             &rcpt_b,
@@ -7104,6 +7789,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletion(
                 &ledger_epoch7,
+                &rec_desired_store,
                 &anchor_store,
                 &cand_a,
                 &rcpt_a,
@@ -7114,6 +7800,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletion(
                 &ledger_epoch7,
+                &rec_desired_store,
                 &anchor_store,
                 &cand_b,
                 &rcpt_b,
@@ -7164,8 +7851,10 @@ mod tests {
             &confirmation_from(&bounded_plan, &bounded_cand),
             &ok_del_verifier,
         )?;
+        let bounded_desired_store = desired_anchor_for_plan(&bounded_plan);
         let (bounded_next, _bounded_trans) = record_verified_deletion(
             &bounded_ledger,
+            &bounded_desired_store,
             &bounded_store,
             &bounded_cand,
             &bounded_rcpt,
@@ -7286,15 +7975,15 @@ mod tests {
             expected_policy_content_digest: policy_digest_of("pol-base", 1),
             expected_recorded_epoch: 1,
         };
-        assert_eq!(
+        assert!(
             plan.validate_apply_cas(
                 &delete_action,
                 &observed_a.bind_object("obj-prune-safe"),
                 &verified_desired,
                 &desired_store_for(&verified_desired),
                 &anchor_store,
-            ),
-            Ok(())
+            )
+            .is_ok()
         );
 
         // Supersession guard: re-adding the pruned object to desired state while the ledger epoch
@@ -7880,9 +8569,11 @@ mod tests {
             &confirmation_from(&wrong_rev_plan, &cand),
             &ok_del_verifier,
         )?;
+        let wrong_rev_desired_store = desired_store_for(&verified_decl);
         assert!(matches!(
             record_verified_deletion(
                 &wrong_rev_ledger,
+                &wrong_rev_desired_store,
                 &wrong_rev_store,
                 &cand,
                 &wrong_rev_rcpt,
@@ -7893,8 +8584,14 @@ mod tests {
 
         // LedgerCasTransition::commit_to_store enforces signed, scope-, epoch-, and digest-bound
         // successor ledger verification before mutating the anchor store.
-        let (next_unsigned, transition) =
-            record_verified_deletion(&ledger, &store, &cand, &rcpt, &ok_ledger_verifier)?;
+        let (next_unsigned, transition) = record_verified_deletion(
+            &ledger,
+            &wrong_rev_desired_store,
+            &store,
+            &cand,
+            &rcpt,
+            &ok_ledger_verifier,
+        )?;
         let mut commit_store = store;
 
         // 1. Unsigned successor snapshot fails closed without advancing store.
@@ -9786,6 +10483,7 @@ mod tests {
             expected_observed_revision: 1,
         };
         let conf = confirmation_from(&plan, &forged_persist_delete);
+        let persist_desired_store = desired_anchor_for_plan(&plan);
         let receipt = VerifiedDeletionReceipt {
             tenant_id: tid,
             target_scope_id: "dev-persist".to_owned(),
@@ -9796,6 +10494,9 @@ mod tests {
             policy_revision: 1,
             policy_content_digest: policy_digest_of("pol-persist", 1),
             recorded_epoch: 2,
+            desired_generation: conf.desired_generation,
+            desired_state_digest: conf.desired_state_digest,
+            apply_token_digest: conf.apply_token_digest,
             ledger_epoch: ledger.epoch,
             ledger_digest: ledger.canonical_payload_digest()?,
             deleted_digest: digest_of(b"dir-a/persist-ledger"),
@@ -9806,6 +10507,7 @@ mod tests {
         assert!(matches!(
             record_verified_deletions(
                 &ledger,
+                &persist_desired_store,
                 &lstore,
                 &[(&forged_persist_delete, &receipt)],
                 &verifier,
@@ -10040,6 +10742,582 @@ mod tests {
                 found,
             }) if max == MAX_PRUNE_OBJECTS && found == MAX_PRUNE_OBJECTS + 1
         ));
+        Ok(())
+    }
+
+    struct CountingFencedExecutor {
+        calls: usize,
+        override_apply_token_digest: Option<Sha256Digest>,
+    }
+
+    impl FencedPruneExecutor for CountingFencedExecutor {
+        fn delete_fenced_leaf(
+            &mut self,
+            token: &PruneApplyToken,
+        ) -> Result<DeletionConfirmation, PolicyError> {
+            self.calls = self.calls.saturating_add(1);
+            Ok(DeletionConfirmation {
+                tenant_id: token.tenant_id().clone(),
+                target_scope_id: token.target_scope_id().to_owned(),
+                scope_family: token.scope_family().to_owned(),
+                object_id: token.object_id().to_owned(),
+                owner: token.owner().to_owned(),
+                policy_id: token.policy_id().to_owned(),
+                policy_revision: token.policy_revision(),
+                policy_content_digest: token.policy_content_digest(),
+                recorded_epoch: token.recorded_epoch(),
+                desired_generation: token.desired_generation(),
+                desired_state_digest: token.desired_state_digest(),
+                apply_token_digest: self
+                    .override_apply_token_digest
+                    .unwrap_or_else(|| token.apply_token_digest()),
+                ledger_epoch: token.ledger_epoch(),
+                ledger_digest: token.ledger_digest(),
+                deleted_digest: token.expected_observed_digest(),
+                deleted_revision: token.expected_observed_revision(),
+                signer: "executor-fenced-01".to_owned(),
+                signature_bytes: vec![0xCA, 0xFE],
+            })
+        }
+    }
+
+    #[test]
+    fn fenced_apply_token_aborts_before_executor_when_desired_or_ledger_advances()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let ledger = base_ledger();
+        let verifier = DigestMatchVerifier { accept: true };
+        let ok_del_verifier = TestDeletionVerifier { accept: true };
+
+        let decl_v1_raw = CompleteScopeDeclaration {
+            tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            owner: "root-sec".to_owned(),
+            signer: "desired-signer-01".to_owned(),
+            desired_generation: 1,
+            policy_id: "pol-base".to_owned(),
+            policy_revision: 1,
+            policy_content_digest: policy_digest_of("pol-base", 1),
+            bound_ledger_epoch: 1,
+            complete: true,
+            desired_objects: BTreeMap::new(),
+            retained_persist_objects: BTreeSet::new(),
+        };
+        let decl_v1 = try_verify_desired(decl_v1_raw.clone())?;
+        let mut objects = BTreeMap::new();
+        objects.insert(
+            "obj-prune-safe".to_owned(),
+            ObservedObject {
+                object_id: "obj-prune-safe".to_owned(),
+                observed_digest: digest_of(b"old"),
+                observed_revision: 11,
+                competing_owner: None,
+            },
+        );
+        let observed = ObservedScopeSnapshot {
+            tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            complete: true,
+            objects,
+        };
+        let mut desired_store = desired_store_for(&decl_v1);
+        let ledger_store = store_for(&ledger);
+
+        let plan = plan_three_way_prune(
+            &decl_v1,
+            &ledger,
+            &observed,
+            &desired_store,
+            &ledger_store,
+            &verifier,
+        )?;
+        let delete_action = PruneAction::CandidateDelete {
+            object_id: "obj-prune-safe".to_owned(),
+            deletion_mode: DeletionMode::NonRecursiveLeafOnly,
+            expected_observed_digest: digest_of(b"old"),
+            expected_observed_revision: 11,
+            expected_policy_id: "pol-base".to_owned(),
+            expected_policy_revision: 1,
+            expected_policy_content_digest: policy_digest_of("pol-base", 1),
+            expected_recorded_epoch: 1,
+        };
+
+        // Mint apply token at generation 1 and verify all token accessors.
+        let tok_happy = plan.validate_apply_cas(
+            &delete_action,
+            &observed.bind_object("obj-prune-safe"),
+            &decl_v1,
+            &desired_store,
+            &ledger_store,
+        )?;
+        assert_eq!(tok_happy.tenant_id(), &tid);
+        assert_eq!(tok_happy.target_scope_id(), "dev-01");
+        assert_eq!(tok_happy.scope_family(), "linux.sysctl.dropin");
+        assert_eq!(tok_happy.owner(), "root-sec");
+        assert_eq!(tok_happy.object_id(), "obj-prune-safe");
+        assert_eq!(
+            tok_happy.deletion_mode(),
+            DeletionMode::NonRecursiveLeafOnly
+        );
+        assert_eq!(tok_happy.policy_id(), "pol-base");
+        assert_eq!(tok_happy.policy_revision(), 1);
+        assert_eq!(
+            tok_happy.policy_content_digest(),
+            policy_digest_of("pol-base", 1)
+        );
+        assert_eq!(tok_happy.recorded_epoch(), 1);
+        assert_eq!(tok_happy.desired_generation(), 1);
+        assert_eq!(tok_happy.desired_state_digest(), decl_v1.canonical_digest());
+        assert_eq!(tok_happy.ledger_epoch(), 3);
+        assert_eq!(tok_happy.ledger_digest(), plan.ledger_digest());
+        assert_eq!(tok_happy.expected_observed_digest(), digest_of(b"old"));
+        assert_eq!(tok_happy.expected_observed_revision(), 11);
+        assert_eq!(
+            tok_happy.apply_token_digest(),
+            plan.expected_apply_token_digest(&delete_action)?
+        );
+
+        // Happy path invokes executor once and returns a token-bound VerifiedDeletionReceipt.
+        let mut happy_exec = CountingFencedExecutor {
+            calls: 0,
+            override_apply_token_digest: None,
+        };
+        let receipt = tok_happy.execute_fenced_delete(
+            &plan,
+            &delete_action,
+            &desired_store,
+            &ledger_store,
+            &mut happy_exec,
+            &ok_del_verifier,
+        )?;
+        assert_eq!(happy_exec.calls, 1);
+        assert_eq!(receipt.desired_generation(), 1);
+        assert_eq!(receipt.desired_state_digest(), decl_v1.canonical_digest());
+        assert_eq!(
+            receipt.apply_token_digest(),
+            plan.expected_apply_token_digest(&delete_action)?
+        );
+
+        // Executor returning mismatched apply_token_digest fails closed.
+        let tok_bad_rcpt = plan.validate_apply_cas(
+            &delete_action,
+            &observed.bind_object("obj-prune-safe"),
+            &decl_v1,
+            &desired_store,
+            &ledger_store,
+        )?;
+        let mut bad_exec = CountingFencedExecutor {
+            calls: 0,
+            override_apply_token_digest: Some(digest_of(b"wrong-token-digest")),
+        };
+        assert!(matches!(
+            tok_bad_rcpt.execute_fenced_delete(
+                &plan,
+                &delete_action,
+                &desired_store,
+                &ledger_store,
+                &mut bad_exec,
+                &ok_del_verifier,
+            ),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+        assert_eq!(bad_exec.calls, 1);
+
+        // Token executed against a mismatched plan fails closed BEFORE invoking executor.
+        let tok_wrong_plan = plan.validate_apply_cas(
+            &delete_action,
+            &observed.bind_object("obj-prune-safe"),
+            &decl_v1,
+            &desired_store,
+            &ledger_store,
+        )?;
+        let mut mutated_plan = plan.clone();
+        mutated_plan.desired_generation = 99;
+        let mut never_exec = CountingFencedExecutor {
+            calls: 0,
+            override_apply_token_digest: None,
+        };
+        assert!(matches!(
+            tok_wrong_plan.execute_fenced_delete(
+                &mutated_plan,
+                &delete_action,
+                &desired_store,
+                &ledger_store,
+                &mut never_exec,
+                &ok_del_verifier,
+            ),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+        assert_eq!(never_exec.calls, 0);
+
+        // Ledger anchor advancing after validate_apply_cas aborts BEFORE invoking executor.
+        let tok_stale_ledger = plan.validate_apply_cas(
+            &delete_action,
+            &observed.bind_object("obj-prune-safe"),
+            &decl_v1,
+            &desired_store,
+            &ledger_store,
+        )?;
+        let advanced_ledger_store = StaticAnchorStore(LedgerFreshnessConstraint {
+            min_epoch: ledger.epoch + 1,
+            expected_digest: plan.ledger_digest(),
+        });
+        assert!(matches!(
+            tok_stale_ledger.execute_fenced_delete(
+                &plan,
+                &delete_action,
+                &desired_store,
+                &advanced_ledger_store,
+                &mut never_exec,
+                &ok_del_verifier,
+            ),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+        assert_eq!(never_exec.calls, 0);
+
+        let tok_divergent_ledger_digest = plan.validate_apply_cas(
+            &delete_action,
+            &observed.bind_object("obj-prune-safe"),
+            &decl_v1,
+            &desired_store,
+            &ledger_store,
+        )?;
+        let divergent_ledger_store = StaticAnchorStore(LedgerFreshnessConstraint {
+            min_epoch: ledger.epoch,
+            expected_digest: digest_of(b"divergent-ledger-digest"),
+        });
+        assert!(matches!(
+            tok_divergent_ledger_digest.execute_fenced_delete(
+                &plan,
+                &delete_action,
+                &desired_store,
+                &divergent_ledger_store,
+                &mut never_exec,
+                &ok_del_verifier,
+            ),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+        assert_eq!(never_exec.calls, 0);
+
+        // Desired state advancing between validate_apply_cas and execute_fenced_delete aborts
+        // BEFORE invoking executor AND causes record_verified_deletions to reject the earlier
+        // generation-1 receipt.
+        let tok_stale_desired = plan.validate_apply_cas(
+            &delete_action,
+            &observed.bind_object("obj-prune-safe"),
+            &decl_v1,
+            &desired_store,
+            &ledger_store,
+        )?;
+        let mut decl_v2_raw = decl_v1_raw;
+        decl_v2_raw.desired_generation = 2;
+        decl_v2_raw
+            .desired_objects
+            .insert("obj-prune-safe".to_owned(), digest_of(b"old"));
+        let decl_v2 = try_verify_desired(decl_v2_raw)?;
+        let prev_anchor =
+            desired_store.load_desired_anchor(&tid, "dev-01", "linux.sysctl.dropin", "root-sec")?;
+        desired_store.advance_verified_declaration(&prev_anchor, &decl_v2)?;
+
+        assert!(matches!(
+            tok_stale_desired.execute_fenced_delete(
+                &plan,
+                &delete_action,
+                &desired_store,
+                &ledger_store,
+                &mut never_exec,
+                &ok_del_verifier,
+            ),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+        assert_eq!(never_exec.calls, 0);
+
+        // Even a previously verified generation-1 receipt cannot mutate the ledger after desired
+        // state advanced to generation 2.
+        assert!(matches!(
+            record_verified_deletion(
+                &ledger,
+                &desired_store,
+                &ledger_store,
+                &delete_action,
+                &receipt,
+                &verifier,
+            ),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+
+        // Same generation with divergent desired digest also fails closed at both fence and ledger.
+        let tok_divergent_desired = plan.validate_apply_cas(
+            &delete_action,
+            &observed.bind_object("obj-prune-safe"),
+            &decl_v1,
+            &desired_store_for(&decl_v1),
+            &ledger_store,
+        )?;
+        let divergent_desired_store = StaticDesiredAnchorStore(DesiredScopeFreshnessAnchor {
+            desired_generation: 1,
+            expected_digest: digest_of(b"divergent-desired-digest"),
+            policy_id: "pol-base".to_owned(),
+            policy_revision: 1,
+            policy_content_digest: policy_digest_of("pol-base", 1),
+            bound_ledger_epoch: 1,
+        });
+        assert!(matches!(
+            tok_divergent_desired.execute_fenced_delete(
+                &plan,
+                &delete_action,
+                &divergent_desired_store,
+                &ledger_store,
+                &mut never_exec,
+                &ok_del_verifier,
+            ),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+        assert_eq!(never_exec.calls, 0);
+        assert!(matches!(
+            record_verified_deletion(
+                &ledger,
+                &divergent_desired_store,
+                &ledger_store,
+                &delete_action,
+                &receipt,
+                &verifier,
+            ),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn deletion_confirmation_rejects_cross_plan_desired_and_apply_token_substitution()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let ledger = base_ledger();
+        let verifier = DigestMatchVerifier { accept: true };
+        let ok_del_verifier = TestDeletionVerifier { accept: true };
+
+        let decl_v1 = try_verify_desired(CompleteScopeDeclaration {
+            tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            owner: "root-sec".to_owned(),
+            signer: "desired-signer-01".to_owned(),
+            desired_generation: 1,
+            policy_id: "pol-base".to_owned(),
+            policy_revision: 1,
+            policy_content_digest: policy_digest_of("pol-base", 1),
+            bound_ledger_epoch: 1,
+            complete: true,
+            desired_objects: BTreeMap::new(),
+            retained_persist_objects: BTreeSet::new(),
+        })?;
+        let mut objects = BTreeMap::new();
+        objects.insert(
+            "obj-prune-safe".to_owned(),
+            ObservedObject {
+                object_id: "obj-prune-safe".to_owned(),
+                observed_digest: digest_of(b"old"),
+                observed_revision: 11,
+                competing_owner: None,
+            },
+        );
+        let observed = ObservedScopeSnapshot {
+            tenant_id: tid,
+            target_scope_id: "dev-01".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            complete: true,
+            objects,
+        };
+        let plan = plan_three_way_prune(
+            &decl_v1,
+            &ledger,
+            &observed,
+            &desired_store_for(&decl_v1),
+            &store_for(&ledger),
+            &verifier,
+        )?;
+        let delete_action = PruneAction::CandidateDelete {
+            object_id: "obj-prune-safe".to_owned(),
+            deletion_mode: DeletionMode::NonRecursiveLeafOnly,
+            expected_observed_digest: digest_of(b"old"),
+            expected_observed_revision: 11,
+            expected_policy_id: "pol-base".to_owned(),
+            expected_policy_revision: 1,
+            expected_policy_content_digest: policy_digest_of("pol-base", 1),
+            expected_recorded_epoch: 1,
+        };
+        let base_conf = confirmation_from(&plan, &delete_action);
+
+        // Zero desired_generation is rejected by canonical_payload_digest.
+        let zero_gen = DeletionConfirmation {
+            desired_generation: 0,
+            ..base_conf.clone()
+        };
+        assert!(matches!(
+            zero_gen.canonical_payload_digest(),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+
+        // Cross-plan substitution on desired_generation, desired_state_digest, or
+        // apply_token_digest all fail closed.
+        for bad_conf in [
+            DeletionConfirmation {
+                desired_generation: 2,
+                ..base_conf.clone()
+            },
+            DeletionConfirmation {
+                desired_state_digest: digest_of(b"other-desired-plan"),
+                ..base_conf.clone()
+            },
+            DeletionConfirmation {
+                apply_token_digest: digest_of(b"other-apply-token"),
+                ..base_conf.clone()
+            },
+        ] {
+            assert_ne!(
+                bad_conf.canonical_payload_digest()?,
+                base_conf.canonical_payload_digest()?
+            );
+            assert!(matches!(
+                VerifiedDeletionReceipt::verify_from_plan(
+                    &plan,
+                    &delete_action,
+                    &bad_conf,
+                    &ok_del_verifier,
+                ),
+                Err(PolicyError::PruneApplyConflict(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn object_id_validation_rejects_leading_hyphen_segments_while_allowing_internal_hyphens() {
+        for valid in ["obj-prune-safe", "dir-a/leaf-b", "a/b-c/d_e.conf"] {
+            assert_eq!(validate_object_id(valid), Ok(()));
+        }
+        for invalid in ["-rf", "-flag", "dir/-rf", "a/-b/c", "-"] {
+            assert!(matches!(
+                validate_object_id(invalid),
+                Err(PolicyError::InvalidIdentifier {
+                    field: "object_id",
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn apply_token_and_deletion_receipt_accessors_preserve_non_trivial_values()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            DeletionMode::NonRecursiveLeafOnly.as_str(),
+            "non_recursive_leaf_only"
+        );
+
+        let tid = tenant_a();
+        let verifier = DigestMatchVerifier { accept: true };
+        let ok_del_verifier = TestDeletionVerifier { accept: true };
+        let decl_v7 = try_verify_desired(CompleteScopeDeclaration {
+            tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            owner: "root-sec".to_owned(),
+            signer: "desired-signer-01".to_owned(),
+            desired_generation: 7,
+            policy_id: "pol-base".to_owned(),
+            policy_revision: 3,
+            policy_content_digest: policy_digest_of("pol-base", 3),
+            bound_ledger_epoch: 4,
+            complete: true,
+            desired_objects: BTreeMap::new(),
+            retained_persist_objects: BTreeSet::new(),
+        })?;
+        let mut records = BTreeMap::new();
+        records.insert(
+            "obj-prune-nontrivial".to_owned(),
+            OwnershipLedgerRecord {
+                object_id: "obj-prune-nontrivial".to_owned(),
+                tenant_id: tid.clone(),
+                owner: "root-sec".to_owned(),
+                policy_id: "pol-base".to_owned(),
+                policy_revision: 3,
+                policy_content_digest: policy_digest_of("pol-base", 3),
+                recorded_epoch: 4,
+                recorded_host_revision: 19,
+                expected_digest: digest_of(b"old"),
+                unassign_behavior: UnassignBehavior::RemoveOnUnassign,
+                deleted_tombstone: false,
+            },
+        );
+        let ledger = OwnershipLedgerSnapshot {
+            tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            epoch: 4,
+            ancestor_generations: BTreeMap::new(),
+            records,
+            signer: "ledger-signer-01".to_owned(),
+            signature_bytes: vec![0xAB; 32],
+        };
+        let mut objects = BTreeMap::new();
+        objects.insert(
+            "obj-prune-nontrivial".to_owned(),
+            ObservedObject {
+                object_id: "obj-prune-nontrivial".to_owned(),
+                observed_digest: digest_of(b"old"),
+                observed_revision: 19,
+                competing_owner: None,
+            },
+        );
+        let observed = ObservedScopeSnapshot {
+            tenant_id: tid,
+            target_scope_id: "dev-01".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            complete: true,
+            objects,
+        };
+        let desired_store = desired_store_for(&decl_v7);
+        let ledger_store = store_for(&ledger);
+        let plan = plan_three_way_prune(
+            &decl_v7,
+            &ledger,
+            &observed,
+            &desired_store,
+            &ledger_store,
+            &verifier,
+        )?;
+        let delete_action = PruneAction::CandidateDelete {
+            object_id: "obj-prune-nontrivial".to_owned(),
+            deletion_mode: DeletionMode::NonRecursiveLeafOnly,
+            expected_observed_digest: digest_of(b"old"),
+            expected_observed_revision: 19,
+            expected_policy_id: "pol-base".to_owned(),
+            expected_policy_revision: 3,
+            expected_policy_content_digest: policy_digest_of("pol-base", 3),
+            expected_recorded_epoch: 4,
+        };
+        let token = plan.validate_apply_cas(
+            &delete_action,
+            &observed.bind_object("obj-prune-nontrivial"),
+            &decl_v7,
+            &desired_store,
+            &ledger_store,
+        )?;
+        assert_eq!(token.policy_revision(), 3);
+        assert_eq!(token.recorded_epoch(), 4);
+        assert_eq!(token.desired_generation(), 7);
+        assert_eq!(token.ledger_epoch(), 4);
+        let conf = confirmation_from(&plan, &delete_action);
+        let receipt = VerifiedDeletionReceipt::verify_from_plan(
+            &plan,
+            &delete_action,
+            &conf,
+            &ok_del_verifier,
+        )?;
+        assert_eq!(receipt.desired_generation(), 7);
         Ok(())
     }
 }

@@ -551,6 +551,10 @@ pub fn autocorrect_authorization_subject(
         JsonValue::String(authorization.scope_tree_digest.to_hex()),
     );
     root.insert(
+        "approved_assignments_digest".to_owned(),
+        JsonValue::String(authorization.approved_assignments_digest.to_hex()),
+    );
+    root.insert(
         "max_mode".to_owned(),
         JsonValue::String(authorization.max_mode.as_str().to_owned()),
     );
@@ -700,6 +704,18 @@ pub fn deletion_confirmation_subject(
         JsonValue::String(confirmation.object_id.clone()),
     );
     root.insert(
+        "desired_generation".to_owned(),
+        JsonValue::String(confirmation.desired_generation.to_string()),
+    );
+    root.insert(
+        "desired_state_digest".to_owned(),
+        JsonValue::String(confirmation.desired_state_digest.to_hex()),
+    );
+    root.insert(
+        "apply_token_digest".to_owned(),
+        JsonValue::String(confirmation.apply_token_digest.to_hex()),
+    );
+    root.insert(
         "signer".to_owned(),
         JsonValue::String(confirmation.signer.clone()),
     );
@@ -842,6 +858,10 @@ pub fn retention_provenance_subject(
     root.insert(
         "subject_id".to_owned(),
         JsonValue::String(snapshot.subject_id.clone()),
+    );
+    root.insert(
+        "generation".to_owned(),
+        JsonValue::String(snapshot.generation.to_string()),
     );
     root.insert(
         "record_created_at_epoch_seconds".to_owned(),
@@ -1020,7 +1040,7 @@ impl AutoCorrectAuthorizationVerifier for PolicyCryptoVerifier<'_> {
                 grant.tenant_id == authorization.tenant_id
                     && grant.principal_id == authorization.authorized_by
                     && grant.scope_id == authorization.scope_id
-                    && authorization.max_mode <= grant.max_mode
+                    && authorization.max_mode.within_ceiling(grant.max_mode)
             })
             .map(|grant| grant.trusted_keys.as_slice());
         self.verify_against_key_sets(
@@ -1859,6 +1879,7 @@ mod tests {
             authorized_by: auth_principal,
             scope_id: "org-prod".to_owned(),
             scope_tree_digest: sha256(b"scope-tree-prod"),
+            approved_assignments_digest: sha256(b"assignments-prod"),
             max_mode: PolicyLifecycleMode::AutoCorrect,
             issued_at_unix: 1_899_900_000,
             expires_at_unix: 1_900_200_000,
@@ -2099,6 +2120,9 @@ mod tests {
             policy_id: "pol-1".to_owned(),
             policy_revision: 1,
             policy_content_digest: sha256(b"pol-1-v1"),
+            desired_generation: 1,
+            desired_state_digest: desired_digest,
+            apply_token_digest: sha256(b"apply-token-01"),
             recorded_epoch: 1,
             ledger_epoch: 1,
             ledger_digest,
@@ -2516,6 +2540,7 @@ mod tests {
             authorized_by: principal_id.clone(),
             scope_id: "org-cnsa".to_owned(),
             scope_tree_digest: sha256(b"scope-tree-cnsa"),
+            approved_assignments_digest: sha256(b"assignments-cnsa"),
             max_mode: PolicyLifecycleMode::AutoCorrect,
             issued_at_unix: 1_999_900_000,
             expires_at_unix: 2_000_000_000,
@@ -2590,6 +2615,9 @@ mod tests {
             policy_id: "pol-cnsa".to_owned(),
             policy_revision: 1,
             policy_content_digest: sha256(b"pol-cnsa-v1"),
+            desired_generation: 1,
+            desired_state_digest: desired_digest,
+            apply_token_digest: sha256(b"apply-token-cnsa"),
             recorded_epoch: 1,
             ledger_epoch: 1,
             ledger_digest,
@@ -2719,6 +2747,7 @@ mod tests {
             authorized_by: shared_principal.clone(),
             scope_id: "org-iso".to_owned(),
             scope_tree_digest: sha256(b"scope-tree-iso"),
+            approved_assignments_digest: sha256(b"assignments-iso"),
             max_mode: PolicyLifecycleMode::AutoCorrect,
             issued_at_unix: 1_999_900_000,
             expires_at_unix: 2_000_000_000,
@@ -2819,6 +2848,9 @@ mod tests {
             policy_id: "pol-iso".to_owned(),
             policy_revision: 1,
             policy_content_digest: sha256(b"pol-iso-v1"),
+            desired_generation: 1,
+            desired_state_digest: desired_digest,
+            apply_token_digest: sha256(b"apply-token-iso"),
             recorded_epoch: 1,
             ledger_epoch: 1,
             ledger_digest,
@@ -2924,6 +2956,7 @@ mod tests {
             snapshot_id: "rp-snap-iso".to_owned(),
             tenant_id: ta,
             subject_id: "dataset-iso".to_owned(),
+            generation: 1,
             attested_by: shared_principal,
             record_created_at_epoch_seconds: 1_700_000_000,
             attested_at_epoch_seconds: 1_795_000_000,
@@ -3145,6 +3178,7 @@ mod tests {
             authorized_by: p.clone(),
             scope_id: "org-dig".to_owned(),
             scope_tree_digest: sha256(b"scope-tree-dig"),
+            approved_assignments_digest: sha256(b"assignments-dig"),
             max_mode: PolicyLifecycleMode::AutoCorrect,
             issued_at_unix: 1_999_900_000,
             expires_at_unix: 2_000_000_000,
@@ -3222,6 +3256,9 @@ mod tests {
             policy_id: "pol-dig".to_owned(),
             policy_revision: 1,
             policy_content_digest: sha256(b"pol-dig-v1"),
+            desired_generation: 1,
+            desired_state_digest: desired.canonical_digest()?,
+            apply_token_digest: sha256(b"apply-token-dig"),
             recorded_epoch: 1,
             ledger_epoch: 1,
             ledger_digest: ledger.canonical_payload_digest()?,
@@ -3303,6 +3340,7 @@ mod tests {
             snapshot_id: "rp-snap-dig".to_owned(),
             tenant_id: ta,
             subject_id: "dataset-dig".to_owned(),
+            generation: 1,
             attested_by: p,
             record_created_at_epoch_seconds: 1_700_000_000,
             attested_at_epoch_seconds: 1_795_000_000,
@@ -3357,6 +3395,7 @@ mod tests {
                 snapshot_id: "rp-conj".to_owned(),
                 tenant_id,
                 subject_id: subject_id.to_owned(),
+                generation: 1,
                 attested_by,
                 record_created_at_epoch_seconds: 1_700_000_000,
                 attested_at_epoch_seconds: 1_795_000_000,
@@ -3397,6 +3436,166 @@ mod tests {
         let (wrong_attester, wa_digest) = sign_snapshot(ta, "dataset-ok", p_other)?;
         assert!(matches!(
             verifier.verify_retention_provenance(&wrong_attester, &wa_digest),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn authentic_policy_crypto_verifier_enforces_retention_expiry_cap_and_supersession_on_erasure_fence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::compliance::{
+            ErasureArbitrationContext, ErasureOutcome, InMemoryLegalHoldAuthority,
+            InMemoryRetentionProvenanceAuthority, arbitrate_retention_and_erasure,
+            verify_legal_hold_snapshot, verify_retention_provenance,
+        };
+
+        let ta = tenant_a()?;
+        let attester = principal("svc:compliance-auth")?;
+        let k_hold = make_mns3_keys("e2e-hold");
+        let k_ret = make_mns3_keys("e2e-ret");
+        let det = DeterministicVerifier;
+        let verifier = PolicyCryptoVerifier::new(PolicyCryptoContext::hybrid_genesis(), &det)
+            .with_legal_hold_snapshot_grant(LegalHoldSnapshotAuthorityGrant {
+                tenant_id: ta.clone(),
+                subject_id: "dataset-e2e".to_owned(),
+                attested_by: attester.clone(),
+                trusted_keys: k_hold.clone(),
+            })
+            .with_retention_provenance_grant(RetentionProvenanceAuthorityGrant {
+                tenant_id: ta.clone(),
+                subject_id: "dataset-e2e".to_owned(),
+                attested_by: attester.clone(),
+                trusted_keys: k_ret.clone(),
+            });
+
+        let now = 1_795_000_000_u64;
+        let retention_expires = now + 90;
+        let mut hold_snap = LegalHoldSnapshot {
+            snapshot_id: "lh-e2e-01".to_owned(),
+            tenant_id: ta.clone(),
+            subject_id: "dataset-e2e".to_owned(),
+            generation: 1,
+            attested_by: attester.clone(),
+            attested_at_epoch_seconds: now - 10,
+            expires_at_epoch_seconds: now + 3_600,
+            holds: Vec::new(),
+            signature_bytes: Vec::new(),
+        };
+        let hold_digest = hold_snap.canonical_payload_digest()?;
+        hold_snap.signature_bytes = sign_detached(
+            SignatureDomain::PolicyLegalHoldSnapshot,
+            SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+            legal_hold_snapshot_subject(&hold_snap, &hold_digest)?,
+            &k_hold,
+        )?;
+        let verified_hold = verify_legal_hold_snapshot(&hold_snap, &verifier, now)?;
+        let mut hold_authority = InMemoryLegalHoldAuthority::new();
+        hold_authority.commit_verified_snapshot(&verified_hold)?;
+
+        let mut ret_snap_1 = RetentionProvenanceSnapshot {
+            snapshot_id: "rp-e2e-01".to_owned(),
+            tenant_id: ta.clone(),
+            subject_id: "dataset-e2e".to_owned(),
+            generation: 1,
+            attested_by: attester.clone(),
+            record_created_at_epoch_seconds: now - 45 * 86_400,
+            attested_at_epoch_seconds: now - 10,
+            expires_at_epoch_seconds: retention_expires,
+            obligations: vec![RetentionObligation {
+                obligation_id: "gdpr.e2e".to_owned(),
+                framework: "GDPR".to_owned(),
+                min_retention_days: 30,
+                audit_immutable: false,
+            }],
+            signature_bytes: Vec::new(),
+        };
+        let ret_digest_1 = ret_snap_1.canonical_payload_digest()?;
+        ret_snap_1.signature_bytes = sign_detached(
+            SignatureDomain::PolicyRetentionProvenance,
+            SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+            retention_provenance_subject(&ret_snap_1, &ret_digest_1)?,
+            &k_ret,
+        )?;
+        let verified_ret_1 = verify_retention_provenance(&ret_snap_1, &verifier, now)?;
+        let mut ret_authority = InMemoryRetentionProvenanceAuthority::new();
+        ret_authority.commit_verified_snapshot(&verified_ret_1)?;
+
+        let ctx = ErasureArbitrationContext {
+            tenant_id: ta.clone(),
+            subject_id: "dataset-e2e".to_owned(),
+            authorized_hold_issuers: BTreeSet::from([attester.clone()]),
+        };
+        let ErasureOutcome::PermittedErasure {
+            execution_fence, ..
+        } = arbitrate_retention_and_erasure(
+            &ctx,
+            &verified_ret_1,
+            &ret_authority,
+            &verified_hold,
+            &hold_authority,
+            now,
+        )?
+        else {
+            return Err("expected PermittedErasure".into());
+        };
+
+        assert_eq!(
+            execution_fence.valid_until_epoch_seconds(),
+            retention_expires
+        );
+        execution_fence.verify_before_erasure(
+            &hold_authority,
+            &ret_authority,
+            retention_expires - 1,
+        )?;
+        assert!(matches!(
+            execution_fence.verify_before_erasure(
+                &hold_authority,
+                &ret_authority,
+                retention_expires,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(matches!(
+            execution_fence.verify_before_erasure(
+                &hold_authority,
+                &ret_authority,
+                retention_expires + 1,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Supersede retention provenance to generation 2 under authentic PolicyCryptoVerifier.
+        let mut ret_snap_2 = RetentionProvenanceSnapshot {
+            snapshot_id: "rp-e2e-02".to_owned(),
+            tenant_id: ta,
+            subject_id: "dataset-e2e".to_owned(),
+            generation: 2,
+            attested_by: attester,
+            record_created_at_epoch_seconds: now - 45 * 86_400,
+            attested_at_epoch_seconds: now,
+            expires_at_epoch_seconds: now + 3_600,
+            obligations: vec![RetentionObligation {
+                obligation_id: "hds.e2e".to_owned(),
+                framework: "HDS".to_owned(),
+                min_retention_days: 3650,
+                audit_immutable: true,
+            }],
+            signature_bytes: Vec::new(),
+        };
+        let ret_digest_2 = ret_snap_2.canonical_payload_digest()?;
+        ret_snap_2.signature_bytes = sign_detached(
+            SignatureDomain::PolicyRetentionProvenance,
+            SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+            retention_provenance_subject(&ret_snap_2, &ret_digest_2)?,
+            &k_ret,
+        )?;
+        let verified_ret_2 = verify_retention_provenance(&ret_snap_2, &verifier, now)?;
+        ret_authority.commit_verified_snapshot(&verified_ret_2)?;
+
+        assert!(matches!(
+            execution_fence.verify_before_erasure(&hold_authority, &ret_authority, now),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
         Ok(())

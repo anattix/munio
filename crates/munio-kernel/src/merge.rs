@@ -658,7 +658,13 @@ fn filter_effective_indices<K: Ord + Clone, E: MergeEntry<K>>(
 }
 
 /// Sort contributions canonically, reject duplicate precedence keys or context mismatches,
-/// apply `block_inheritance_depth`, and enforce ancestor-override rules.
+/// apply `block_inheritance_depth`, and enforce the operator-specific ancestor-override rule.
+///
+/// Restrictive operators ([`MergeOperator::DenyOverrides`], [`MergeOperator::Intersection`],
+/// [`MergeOperator::MostRestrictive`]) retain deeper `enforced` contributions so descendants can
+/// tighten an enforced ancestor; non-restrictive operators ([`MergeOperator::OrderedLastWriter`],
+/// [`MergeOperator::Union`], [`MergeOperator::FirstRootExclusive`]) enforce shallowest-enforced-depth
+/// authority and eliminate all strictly deeper contributions.
 ///
 /// # Errors
 ///
@@ -668,12 +674,18 @@ pub fn filter_effective_contributions<K: Ord + Clone, V: Clone>(
     contributions: &[Contribution<K, V>],
     expected_context: SettingContext,
     block_inheritance_depth: Option<u32>,
+    operator: MergeOperator,
 ) -> Result<InheritanceFilterResult<K, V>, MergeError> {
+    let enforced_rule = if operator.is_restrictive() {
+        EnforcedDepthRule::AllowDeeperEnforced
+    } else {
+        EnforcedDepthRule::ShallowestOnly
+    };
     let filtered = filter_effective_indices(
         contributions,
         expected_context,
         block_inheritance_depth,
-        EnforcedDepthRule::AllowDeeperEnforced,
+        enforced_rule,
     )?;
     let active = filtered.active[..filtered.active_len]
         .iter()
@@ -1932,7 +1944,7 @@ mod kani_proofs {
     /// cross-checked against `intersection_core` by differential tests in `mod tests`.
     #[kani::proof]
     #[kani::unwind(4)]
-    fn kani_merge_intersection_wrapper() {
+    fn kani_merge_intersection_core() {
         let ctx = arbitrary_context();
         let (b0, l0, m0) = arbitrary_sorted_subset_2();
         let (b1, l1, m1) = arbitrary_sorted_subset_2();
@@ -2039,7 +2051,7 @@ mod kani_proofs {
     /// is additionally cross-checked against `union_core` by differential tests in `mod tests`.
     #[kani::proof]
     #[kani::unwind(4)]
-    fn kani_merge_union_wrapper() {
+    fn kani_merge_union_core() {
         let ctx = arbitrary_context();
         let (b0, l0, m0) = arbitrary_sorted_subset_2();
         let (b1, l1, m1) = arbitrary_sorted_subset_2();
@@ -3393,10 +3405,63 @@ mod tests {
                 value: idx,
             });
         }
-        let filtered = filter_effective_contributions(&exact_max, SettingContext::Device, None);
+        let filtered = filter_effective_contributions(
+            &exact_max,
+            SettingContext::Device,
+            None,
+            MergeOperator::OrderedLastWriter,
+        );
         assert!(filtered.is_ok());
         if let Ok(res) = filtered {
             assert_eq!(res.active.len(), MAX_MERGE_CONTRIBUTIONS);
+        }
+
+        // Operator-specific enforced-depth filtering: non-restrictive operators eliminate deeper
+        // enforced descendants, while restrictive operators preserve them.
+        let nested_enforced = vec![
+            Contribution {
+                key: key(0, 0, "root-enforced"),
+                context: SettingContext::Device,
+                enforced: true,
+                value: 1_usize,
+            },
+            Contribution {
+                key: key(1, 0, "child-enforced"),
+                context: SettingContext::Device,
+                enforced: true,
+                value: 2_usize,
+            },
+        ];
+        for op in [
+            MergeOperator::OrderedLastWriter,
+            MergeOperator::Union,
+            MergeOperator::FirstRootExclusive,
+        ] {
+            let res =
+                filter_effective_contributions(&nested_enforced, SettingContext::Device, None, op);
+            assert!(res.is_ok());
+            if let Ok(filtered) = res {
+                assert_eq!(filtered.active.len(), 1);
+                assert_eq!(filtered.active[0].value, 1);
+                assert_eq!(filtered.eliminated.len(), 1);
+                assert_eq!(
+                    filtered.eliminated[0].reason,
+                    EliminationReason::OverriddenByEnforced
+                );
+            }
+        }
+        for op in [
+            MergeOperator::DenyOverrides,
+            MergeOperator::Intersection,
+            MergeOperator::MostRestrictive,
+        ] {
+            let res =
+                filter_effective_contributions(&nested_enforced, SettingContext::Device, None, op);
+            assert!(res.is_ok());
+            if let Ok(filtered) = res {
+                assert_eq!(filtered.active.len(), 2);
+                assert!(filtered.eliminated.is_empty());
+            }
         }
     }
 

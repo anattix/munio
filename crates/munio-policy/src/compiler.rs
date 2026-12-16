@@ -33,7 +33,7 @@ use crate::document::{
 };
 use crate::error::PolicyError;
 use crate::prune::VerifiedOwnershipLedger;
-use crate::scope::{PolicyAssignment, ScopeResolution, ScopeTree};
+use crate::scope::{PolicyAssignment, ScopeResolution, ScopeTree, canonical_assignment_set_digest};
 
 /// Minimum admitted drift detection interval (60 seconds).
 pub const MIN_DRIFT_INTERVAL_SECONDS: u64 = 60;
@@ -171,6 +171,11 @@ pub struct AutoCorrectAuthorization {
     /// Domain-separated SHA-256 digest of the authoritative [`ScopeTree`] topology
     /// ([`ScopeTree::canonical_digest`]) under which `scope_id` ancestry is authorized.
     pub scope_tree_digest: Sha256Digest,
+    /// Domain-separated SHA-256 digest of the approved [`PolicyAssignment`] set
+    /// ([`canonical_assignment_set_digest`]), binding assignment IDs, scopes, link orders,
+    /// `enforced` flags, pinned revisions, and target predicates so an attacker cannot broaden
+    /// scope targeting or flip enforcement precedence under an unchanged grant.
+    pub approved_assignments_digest: Sha256Digest,
     /// Highest lifecycle mode admitted by this authorization.
     pub max_mode: PolicyLifecycleMode,
     /// Inclusive Unix timestamp (seconds) when this authorization was issued (`>= 1`).
@@ -302,6 +307,10 @@ impl AutoCorrectAuthorization {
             JsonValue::String(self.scope_tree_digest.to_hex()),
         );
         obj.insert(
+            "approved_assignments_digest".to_owned(),
+            JsonValue::String(self.approved_assignments_digest.to_hex()),
+        );
+        obj.insert(
             "max_mode".to_owned(),
             JsonValue::String(self.max_mode.as_str().to_owned()),
         );
@@ -358,7 +367,10 @@ pub trait AutoCorrectAuthorizationRevocationChecker {
 
 /// Reference in-memory [`AutoCorrectAuthorizationRevocationChecker`] supporting explicit
 /// per-authorization and per-principal withdrawal.
-#[derive(Debug, Clone, Default)]
+///
+/// Intentionally does not implement `Clone` so callers cannot snapshot and roll back revocation
+/// state by cloning an older registry instance.
+#[derive(Debug, Default)]
 pub struct InMemoryAutoCorrectRevocationRegistry {
     revoked_authorizations: BTreeSet<(TenantId, String)>,
     revoked_principals: BTreeSet<(TenantId, PrincipalId)>,
@@ -454,11 +466,13 @@ pub struct VerifiedAutoCorrectAuthorization {
     authorized_by: PrincipalId,
     scope_id: String,
     scope_tree_digest: Sha256Digest,
+    approved_assignments_digest: Sha256Digest,
     max_mode: PolicyLifecycleMode,
     issued_at_unix: u64,
     expires_at_unix: u64,
     allow_skip_restrictive_unknown_predicates: bool,
     approved_revisions: BTreeSet<ApprovedPolicyRevision>,
+    approved_revisions_index: BTreeMap<String, BTreeSet<(u64, Sha256Digest)>>,
     authorization_digest: Sha256Digest,
 }
 
@@ -493,18 +507,28 @@ impl VerifiedAutoCorrectAuthorization {
             &authorization.scope_id,
             now_unix,
         )?;
+        let mut approved_revisions_index: BTreeMap<String, BTreeSet<(u64, Sha256Digest)>> =
+            BTreeMap::new();
+        for rev in &authorization.approved_revisions {
+            approved_revisions_index
+                .entry(rev.policy_id.clone())
+                .or_default()
+                .insert((rev.revision, rev.content_digest));
+        }
         Ok(Self {
             authorization_id: authorization.authorization_id.clone(),
             tenant_id: authorization.tenant_id.clone(),
             authorized_by: authorization.authorized_by.clone(),
             scope_id: authorization.scope_id.clone(),
             scope_tree_digest: authorization.scope_tree_digest,
+            approved_assignments_digest: authorization.approved_assignments_digest,
             max_mode: authorization.max_mode,
             issued_at_unix: authorization.issued_at_unix,
             expires_at_unix: authorization.expires_at_unix,
             allow_skip_restrictive_unknown_predicates: authorization
                 .allow_skip_restrictive_unknown_predicates,
             approved_revisions: authorization.approved_revisions.clone(),
+            approved_revisions_index,
             authorization_digest,
         })
     }
@@ -563,6 +587,12 @@ impl VerifiedAutoCorrectAuthorization {
         self.scope_tree_digest
     }
 
+    /// Domain-separated SHA-256 digest of the [`PolicyAssignment`] set bound by this grant.
+    #[must_use]
+    pub const fn approved_assignments_digest(&self) -> Sha256Digest {
+        self.approved_assignments_digest
+    }
+
     /// Highest admitted lifecycle mode.
     #[must_use]
     pub const fn max_mode(&self) -> PolicyLifecycleMode {
@@ -602,11 +632,9 @@ impl VerifiedAutoCorrectAuthorization {
         revision: u64,
         content_digest: &Sha256Digest,
     ) -> bool {
-        self.approved_revisions.iter().any(|approved| {
-            approved.policy_id == policy_id
-                && approved.revision == revision
-                && &approved.content_digest == content_digest
-        })
+        self.approved_revisions_index
+            .get(policy_id)
+            .is_some_and(|entries| entries.contains(&(revision, *content_digest)))
     }
 
     /// Domain-separated SHA-256 digest of the canonical authorization payload.
@@ -1452,6 +1480,10 @@ pub fn compile_policy_plan(
         if auth.scope_tree_digest() != scope_tree_digest {
             return Err(PolicyError::AutoCorrectNotAuthorized);
         }
+        let assignments_digest = canonical_assignment_set_digest(&req.tenant_id, req.assignments)?;
+        if auth.approved_assignments_digest() != assignments_digest {
+            return Err(PolicyError::AutoCorrectNotAuthorized);
+        }
         if req.unknown_predicate_policy == UnknownPredicatePolicy::AllowSkipRestrictive
             && !auth.allow_skip_restrictive_unknown_predicates()
         {
@@ -2177,6 +2209,10 @@ pub fn compile_policy_plan(
         plan_extra.insert(
             "authorization_allows_skip_restrictive_unknown_predicates".to_owned(),
             JsonValue::Bool(auth.allow_skip_restrictive_unknown_predicates()),
+        );
+        plan_extra.insert(
+            "approved_assignments_digest".to_owned(),
+            JsonValue::String(auth.approved_assignments_digest().to_hex()),
         );
         plan_extra.insert(
             "authorization_digest".to_owned(),
@@ -3215,6 +3251,7 @@ mod tests {
         authorized_by: PrincipalId,
         scope_id: &str,
         scope_tree_digest: Sha256Digest,
+        approved_assignments_digest: Sha256Digest,
         max_mode: PolicyLifecycleMode,
         issued_at_unix: u64,
         expires_at_unix: u64,
@@ -3228,6 +3265,7 @@ mod tests {
             authorized_by,
             scope_id: scope_id.to_owned(),
             scope_tree_digest,
+            approved_assignments_digest,
             max_mode,
             issued_at_unix,
             expires_at_unix,
@@ -3253,18 +3291,26 @@ mod tests {
         tenant_id: TenantId,
         authorized_by: PrincipalId,
         scope_id: &str,
+        assignments: &[PolicyAssignment],
         max_mode: PolicyLifecycleMode,
         expires_at_unix: u64,
         verify_at_unix: u64,
         approved_revisions: BTreeSet<ApprovedPolicyRevision>,
     ) -> Result<VerifiedAutoCorrectAuthorization, Box<dyn std::error::Error>> {
         let issued_at_unix = verify_at_unix.min(expires_at_unix.saturating_sub(1)).max(1);
+        let assignments_digest = if assignments.is_empty() {
+            crate::scope::canonical_assignment_set_digest(&tenant_id, assignments)?
+        } else {
+            let asg_tid = &assignments[0].tenant_id;
+            crate::scope::canonical_assignment_set_digest(asg_tid, assignments)?
+        };
         verify_auth_with_options(
             authorization_id,
             tenant_id,
             authorized_by,
             scope_id,
             sample_tree()?.canonical_digest()?,
+            assignments_digest,
             max_mode,
             issued_at_unix,
             expires_at_unix,
@@ -3668,6 +3714,7 @@ mod tests {
             tid,
             principal_admin()?,
             "site-hospital",
+            &assignments,
             PolicyLifecycleMode::AutoCorrect,
             2_000,
             1_000,
@@ -4372,6 +4419,7 @@ mod tests {
             tid.clone(),
             principal_admin()?,
             "tenant-root",
+            &assignments,
             PolicyLifecycleMode::AutoCorrect,
             2_000,
             1_000,
@@ -4434,6 +4482,7 @@ mod tests {
             tid_b.clone(),
             principal_admin()?,
             "tenant-root",
+            &assignments,
             PolicyLifecycleMode::AutoCorrect,
             2_000,
             1_000,
@@ -4454,6 +4503,7 @@ mod tests {
             tid.clone(),
             principal_admin()?,
             "tenant-root",
+            &assignments,
             PolicyLifecycleMode::AuditStage,
             audit_auth_expires,
             1_000,
@@ -5281,6 +5331,7 @@ mod tests {
             principal_admin()?,
             "tenant-root",
             minimal_tree.canonical_digest()?,
+            crate::scope::canonical_assignment_set_digest(&tid, &assignments)?,
             PolicyLifecycleMode::AutoCorrect,
             500,
             2_000,
@@ -5333,6 +5384,7 @@ mod tests {
             tid.clone(),
             principal_admin()?,
             "other-site",
+            &assignments,
             PolicyLifecycleMode::AutoCorrect,
             2_000,
             1_000,
@@ -6365,6 +6417,7 @@ mod tests {
             tid.clone(),
             principal_admin()?,
             "tenant-root",
+            &assignments,
             PolicyLifecycleMode::AutoCorrect,
             2_000,
             1_000,
@@ -6615,18 +6668,6 @@ mod tests {
         revisions.insert(("pol.most".to_owned(), 1), rev_most);
         revisions.insert(("pol.olw.overlap".to_owned(), 1), rev_olw_overlap);
         revisions.insert(("pol.olw.prior".to_owned(), 1), rev_olw_prior);
-        let auth = verify_auth_with(
-            "auth.unk",
-            tid.clone(),
-            principal_admin()?,
-            "dev-01",
-            PolicyLifecycleMode::AutoCorrect,
-            2_000,
-            1_000,
-            approved_from_revisions(&revisions)?,
-        )?;
-
-        // Exercise missing fact, null fact, and type-mismatched fact -> all produce TriBool::Unknown.
         let pred_eq = crate::document::TargetPredicate::Eq {
             attribute: "os.family".to_owned(),
             expected: AttributeValue::Text("linux".to_owned()),
@@ -6664,6 +6705,17 @@ mod tests {
                     target_predicate: Some(pred_eq.clone()),
                 },
             ];
+            let auth = verify_auth_with(
+                "auth.unk",
+                tid.clone(),
+                principal_admin()?,
+                "dev-01",
+                &asgs,
+                PolicyLifecycleMode::AutoCorrect,
+                2_000,
+                1_000,
+                approved_from_revisions(&revisions)?,
+            )?;
             for mode in [
                 PolicyLifecycleMode::MonitorOnly,
                 PolicyLifecycleMode::AuditStage,
@@ -6721,6 +6773,17 @@ mod tests {
                 target_predicate: Some(pred_eq.clone()),
             },
         ];
+        let auth_overlap = verify_auth_with(
+            "auth.unk.overlap",
+            tid.clone(),
+            principal_admin()?,
+            "dev-01",
+            &asgs_overlap,
+            PolicyLifecycleMode::AutoCorrect,
+            2_000,
+            1_000,
+            approved_from_revisions(&revisions)?,
+        )?;
         assert!(matches!(
             compile_policy_plan(&PolicyCompileRequest {
                 tenant_id: tid.clone(),
@@ -6728,7 +6791,7 @@ mod tests {
                 target_scope_id: "dev-01".to_owned(),
                 requested_mode: PolicyLifecycleMode::AutoCorrect,
                 compile_time_unix: 1_000,
-                auto_correct_authorization: Some(&auth),
+                auto_correct_authorization: Some(&auth_overlap),
                 auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: None,
@@ -6789,16 +6852,6 @@ mod tests {
             ResourceMechanism::LinuxDropIn,
             &prior_uncertain,
         );
-        let auth = verify_auth_with(
-            "auth-unk",
-            tid.clone(),
-            principal_admin()?,
-            "tenant-root",
-            PolicyLifecycleMode::AutoCorrect,
-            2_000,
-            1_000,
-            approved_from_revisions(&revisions)?,
-        )?;
         let ledger = make_verified_ledger(
             tid.clone(),
             &revisions,
@@ -6826,6 +6879,17 @@ mod tests {
                 target_predicate: Some(pred_eq.clone()),
             },
         ];
+        let auth = verify_auth_with(
+            "auth-unk",
+            tid.clone(),
+            principal_admin()?,
+            "tenant-root",
+            &asgs_prior,
+            PolicyLifecycleMode::AutoCorrect,
+            2_000,
+            1_000,
+            approved_from_revisions(&revisions)?,
+        )?;
         let b_fail_closed = compile_policy_plan(&PolicyCompileRequest {
             tenant_id: tid.clone(),
             plan_id: "plan.unk.prior".to_owned(),
@@ -6892,6 +6956,7 @@ mod tests {
             principal_admin()?,
             "tenant-root",
             tree.canonical_digest()?,
+            crate::scope::canonical_assignment_set_digest(&tid, &asgs_prior)?,
             PolicyLifecycleMode::AutoCorrect,
             1_000,
             2_000,
@@ -7610,6 +7675,18 @@ mod tests {
         revisions.insert(("pol.auto".to_owned(), 1), rev);
         let approved = approved_from_revisions(&revisions)?;
 
+        let assignments = vec![PolicyAssignment {
+            assignment_id: "asg.auto".to_owned(),
+            tenant_id: tid.clone(),
+            scope_id: "site-hospital".to_owned(),
+            link_order: 1,
+            enforced: false,
+            policy_id: "pol.auto".to_owned(),
+            policy_revision: 1,
+            target_predicate: None,
+        }];
+        let assignments_digest = crate::scope::canonical_assignment_set_digest(&tid, &assignments)?;
+
         // canonical_payload_digest validation guards.
         let mut raw = AutoCorrectAuthorization {
             authorization_id: "auth-sign-1".to_owned(),
@@ -7617,6 +7694,7 @@ mod tests {
             authorized_by: principal_admin()?,
             scope_id: "tenant-root".to_owned(),
             scope_tree_digest: tree.canonical_digest()?,
+            approved_assignments_digest: assignments_digest,
             max_mode: PolicyLifecycleMode::AutoCorrect,
             issued_at_unix: 1_000,
             expires_at_unix: 5_000,
@@ -7748,21 +7826,12 @@ mod tests {
 
         // Plan metadata binds authorization fields so changing authorization_id or expiry
         //    changes canonical plan bytes and plan_digest.
-        let assignments = vec![PolicyAssignment {
-            assignment_id: "asg.auto".to_owned(),
-            tenant_id: tid.clone(),
-            scope_id: "site-hospital".to_owned(),
-            link_order: 1,
-            enforced: false,
-            policy_id: "pol.auto".to_owned(),
-            policy_revision: 1,
-            target_predicate: None,
-        }];
         let verified_b = verify_auth_with(
             "auth-sign-2",
             tid.clone(),
             principal_admin()?,
             "tenant-root",
+            &assignments,
             PolicyLifecycleMode::AutoCorrect,
             5_000,
             1_000,
@@ -8436,16 +8505,6 @@ mod tests {
             revision: 1,
             content_digest: rev_approved.content_digest()?,
         }]);
-        let auth = verify_auth_with(
-            "auth-scoped",
-            tid.clone(),
-            principal_admin()?,
-            "tenant-root",
-            PolicyLifecycleMode::AutoCorrect,
-            2_000,
-            1_000,
-            only_approved,
-        )?;
         let assignments = vec![
             PolicyAssignment {
                 assignment_id: "asg.approved".to_owned(),
@@ -8468,6 +8527,17 @@ mod tests {
                 target_predicate: None,
             },
         ];
+        let auth = verify_auth_with(
+            "auth-scoped",
+            tid.clone(),
+            principal_admin()?,
+            "tenant-root",
+            &assignments,
+            PolicyLifecycleMode::AutoCorrect,
+            2_000,
+            1_000,
+            only_approved,
+        )?;
         let bundle = compile_policy_plan(&PolicyCompileRequest {
             tenant_id: tid,
             plan_id: "plan.revbound".to_owned(),
@@ -8703,6 +8773,7 @@ mod tests {
             authorized_by: principal_admin()?,
             scope_id: "tenant-root".to_owned(),
             scope_tree_digest: sample_tree()?.canonical_digest()?,
+            approved_assignments_digest: crate::scope::canonical_assignment_set_digest(&tid, &[])?,
             max_mode: PolicyLifecycleMode::AutoCorrect,
             issued_at_unix: 1_000,
             expires_at_unix: 2_000,
@@ -8724,6 +8795,7 @@ mod tests {
             authorized_by: principal_admin()?,
             scope_id: "tenant-root".to_owned(),
             scope_tree_digest: sample_tree()?.canonical_digest()?,
+            approved_assignments_digest: crate::scope::canonical_assignment_set_digest(&tid, &[])?,
             max_mode: PolicyLifecycleMode::AutoCorrect,
             issued_at_unix: 1_000,
             expires_at_unix: 2_000,
@@ -8745,6 +8817,7 @@ mod tests {
             tid.clone(),
             principal_admin()?,
             "tenant-root",
+            &[],
             PolicyLifecycleMode::AutoCorrect,
             2_000,
             1_000,
@@ -10783,6 +10856,7 @@ mod tests {
             tid.clone(),
             PrincipalId::parse("sec-approver")?,
             "tenant-root",
+            &assignments,
             PolicyLifecycleMode::AutoCorrect,
             2_000,
             1_000,
@@ -11785,6 +11859,7 @@ mod tests {
             jitter_bps: 500,
         };
 
+        let assignments_digest = crate::scope::canonical_assignment_set_digest(&tid, &assignments)?;
         // Lifetime bounds: issued_at == 0, expires_at <= issued_at, lifetime > 7 days fail closed.
         let base_raw = AutoCorrectAuthorization {
             authorization_id: "auth-harden-01".to_owned(),
@@ -11792,6 +11867,7 @@ mod tests {
             authorized_by: principal_admin()?,
             scope_id: "tenant-root".to_owned(),
             scope_tree_digest: tree_digest,
+            approved_assignments_digest: assignments_digest,
             max_mode: PolicyLifecycleMode::AutoCorrect,
             issued_at_unix: 10_000,
             expires_at_unix: 10_000 + MAX_AUTOCORRECT_AUTHORIZATION_LIFETIME_SECS,
@@ -11933,6 +12009,104 @@ mod tests {
         revoked_by_principal.revoke_principal(tid.clone(), principal_admin()?);
         assert_eq!(
             compile_with(10_500, &tree, Some(&revoked_by_principal)),
+            Err(PolicyError::AutoCorrectNotAuthorized)
+        );
+
+        // Tampering with assignment target_predicate, enforced flag, or link_order under an
+        // unchanged signed authorization MUST fail closed.
+        assert_eq!(verified.approved_assignments_digest(), assignments_digest);
+        assert_eq!(
+            extra.get("approved_assignments_digest"),
+            Some(&JsonValue::String(assignments_digest.to_hex()))
+        );
+
+        let pred_linux = crate::document::TargetPredicate::Eq {
+            attribute: "os.family".to_owned(),
+            expected: AttributeValue::Text("linux".to_owned()),
+        };
+        let pred_windows = crate::document::TargetPredicate::Eq {
+            attribute: "os.family".to_owned(),
+            expected: AttributeValue::Text("windows".to_owned()),
+        };
+        let predicated_assignments = vec![PolicyAssignment {
+            assignment_id: "asg.auto.harden".to_owned(),
+            tenant_id: tid.clone(),
+            scope_id: "site-hospital".to_owned(),
+            link_order: 1,
+            enforced: false,
+            policy_id: "pol.auto.harden".to_owned(),
+            policy_revision: 1,
+            target_predicate: Some(pred_linux),
+        }];
+        let pred_auth = verify_auth_with_options(
+            "auth-harden-pred",
+            tid.clone(),
+            principal_admin()?,
+            "tenant-root",
+            tree_digest,
+            crate::scope::canonical_assignment_set_digest(&tid, &predicated_assignments)?,
+            PolicyLifecycleMode::AutoCorrect,
+            10_000,
+            10_000 + MAX_AUTOCORRECT_AUTHORIZATION_LIFETIME_SECS,
+            false,
+            10_000,
+            approved,
+        )?;
+        let pinned_os = BTreeSet::from(["os.family".to_owned()]);
+        let linux_facts = BTreeMap::from([(
+            "os.family".to_owned(),
+            AttributeValue::Text("linux".to_owned()),
+        )]);
+        let compile_pred = |req_assignments: &[PolicyAssignment]| {
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid.clone(),
+                plan_id: "plan.auto.pred".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AutoCorrect,
+                compile_time_unix: 10_500,
+                auto_correct_authorization: Some(&pred_auth),
+                auto_correct_revocation_checker: Some(&revocations),
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: None,
+                verified_ownership_ledger: None,
+                scope_tree: &tree,
+                assignments: req_assignments,
+                revisions: &revisions,
+                pinned_schema_attributes: &pinned_os,
+                target_facts: &linux_facts,
+                partial_orders: &empty_orders,
+                prior_managed_settings: &[],
+                drift_schedule: schedule,
+            })
+        };
+        assert!(compile_pred(&predicated_assignments).is_ok());
+
+        // Removing target_predicate under unchanged authorization fails closed.
+        let mut stripped_pred = predicated_assignments.clone();
+        stripped_pred[0].target_predicate = None;
+        assert_eq!(
+            compile_pred(&stripped_pred),
+            Err(PolicyError::AutoCorrectNotAuthorized)
+        );
+        // Altering target_predicate under unchanged authorization fails closed.
+        let mut altered_pred = predicated_assignments.clone();
+        altered_pred[0].target_predicate = Some(pred_windows);
+        assert_eq!(
+            compile_pred(&altered_pred),
+            Err(PolicyError::AutoCorrectNotAuthorized)
+        );
+        // Flipping enforced flag under unchanged authorization fails closed.
+        let mut flipped_enforced = predicated_assignments.clone();
+        flipped_enforced[0].enforced = true;
+        assert_eq!(
+            compile_pred(&flipped_enforced),
+            Err(PolicyError::AutoCorrectNotAuthorized)
+        );
+        // Altering link_order under unchanged authorization fails closed.
+        let mut changed_order = predicated_assignments;
+        changed_order[0].link_order = 2;
+        assert_eq!(
+            compile_pred(&changed_order),
             Err(PolicyError::AutoCorrectNotAuthorized)
         );
         Ok(())
