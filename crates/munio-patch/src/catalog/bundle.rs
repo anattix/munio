@@ -11,12 +11,13 @@ use munio_crypto::verify::CoSignatureEnvelope;
 use crate::error::PatchError;
 
 use super::channel::{
-    ReleaseChannel, check_sequence_digest_binding, check_tenant_sequence_digest_consistency,
-    promote_channel_pointer, resolve_channel_ancestry,
+    DurableRevocationArchive, ReleaseChannel, check_sequence_digest_binding,
+    check_tenant_sequence_digest_consistency, promote_channel_pointer_with_archive,
+    resolve_channel_ancestry_with_archive,
 };
 use super::eligibility::{
     EndpointPatchProfile, PatchEligibilityContext, PatchEligibilityReport,
-    evaluate_patch_eligibility,
+    evaluate_patch_eligibility_with_archive,
 };
 use super::snapshot::{CatalogSnapshot, VerifiedCatalogSnapshot};
 use super::waiver::{
@@ -243,13 +244,18 @@ impl core::fmt::Debug for OfflineBundleImportContext<'_> {
 
 /// Import and validate an air-gapped [`OfflineCatalogBundle`] against `channel_id` in the
 /// authoritative channel map `channels`, enforcing hierarchy validity, tenant isolation,
-/// monotonic anti-rollback sequence (`bundle.catalog_sequence > channel.pinned_catalog_sequence()`
-/// and `bundle.catalog_sequence >= effective ancestor sequence floor`), bundle and snapshot
-/// freshness/expiry, authorized bundle and snapshot co-signatures, recomputed digest matching,
-/// snapshot and ancestor-inclusive channel revocation monotonicity (admitting signed
-/// `artifact.revoked == true` tombstones while rejecting attempted un-revocation of artifacts
-/// revoked in `channel_id` or any ancestor), and the mandatory release-age gate on every
-/// non-revoked artifact (supporting distinct per-artifact emergency waivers in `context.waivers`).
+/// authorized outer bundle and embedded snapshot co-signatures **before** state-dependent channel,
+/// digest, sequence rollback, and expiry checks, monotonic anti-rollback sequence
+/// (`bundle.catalog_sequence > channel.pinned_catalog_sequence()` and
+/// `bundle.catalog_sequence >= effective ancestor sequence floor`), bundle and snapshot
+/// freshness/expiry, recomputed digest matching, snapshot and ancestor-inclusive channel
+/// revocation monotonicity (admitting signed `artifact.revoked == true` tombstones while rejecting
+/// attempted un-revocation of artifacts revoked in `channel_id` or any ancestor), and the
+/// mandatory release-age gate on every non-revoked artifact (supporting distinct per-artifact
+/// emergency waivers in `context.waivers`).
+///
+/// Fails closed if `channel_id` or any ancestor pins a durable revocation archive checkpoint; use
+/// [`import_offline_catalog_bundle_with_archive`] when backed by a [`DurableRevocationArchive`].
 ///
 /// To import and immediately promote + cascade revocations and sequence floors atomically, use
 /// [`import_and_promote_offline_catalog_bundle`].
@@ -257,9 +263,9 @@ impl core::fmt::Debug for OfflineBundleImportContext<'_> {
 /// # Errors
 ///
 /// Returns [`PatchError`] on inconsistent channel maps, invalid hierarchy, missing channel,
-/// signature failure, unauthorized signer, digest mismatch, tenant mismatch, bundle/snapshot
-/// sequence mismatch, sequence rollback, future/expired metadata, duplicate waivers, attempted
-/// un-revocation of a revoked artifact, or release-age gate failure.
+/// missing or invalid revocation archive, signature failure, unauthorized signer, digest mismatch,
+/// tenant mismatch, bundle/snapshot sequence mismatch, sequence rollback, future/expired metadata,
+/// duplicate waivers, attempted un-revocation of a revoked artifact, or release-age gate failure.
 pub fn import_offline_catalog_bundle(
     expected_tenant: &TenantId,
     channels: &BTreeMap<String, ReleaseChannel>,
@@ -267,7 +273,39 @@ pub fn import_offline_catalog_bundle(
     bundle: OfflineCatalogBundle,
     context: &OfflineBundleImportContext<'_>,
 ) -> Result<ImportedOfflineCatalog, PatchError> {
-    let ancestry = resolve_channel_ancestry(channels, channel_id)?;
+    import_offline_catalog_bundle_with_archive(
+        expected_tenant,
+        channels,
+        channel_id,
+        bundle,
+        context,
+        None,
+    )
+}
+
+/// Import and validate an air-gapped [`OfflineCatalogBundle`] against `channel_id` while
+/// consulting an optional [`DurableRevocationArchive`] whenever `channel_id` or any ancestor pins
+/// an archived revocation checkpoint.
+///
+/// Cryptographic verification of the outer bundle co-signature and embedded snapshot co-signature
+/// runs strictly **before** channel-state-dependent target-channel, digest, sequence-rollback, and
+/// expiration checks so forged bundles cannot probe channel sequence floors via rollback errors.
+///
+/// # Errors
+///
+/// Returns [`PatchError`] on inconsistent channel maps, invalid hierarchy, missing channel,
+/// revocation archive failure, signature failure, unauthorized signer, digest mismatch, tenant
+/// mismatch, bundle/snapshot sequence mismatch, sequence rollback, future/expired metadata,
+/// duplicate waivers, attempted un-revocation of a revoked artifact, or release-age gate failure.
+pub fn import_offline_catalog_bundle_with_archive(
+    expected_tenant: &TenantId,
+    channels: &BTreeMap<String, ReleaseChannel>,
+    channel_id: &str,
+    bundle: OfflineCatalogBundle,
+    context: &OfflineBundleImportContext<'_>,
+    revocation_archive: Option<&dyn DurableRevocationArchive>,
+) -> Result<ImportedOfflineCatalog, PatchError> {
+    let ancestry = resolve_channel_ancestry_with_archive(channels, channel_id, revocation_archive)?;
     let Some(channel) = channels.get(channel_id) else {
         return Err(PatchError::ChannelNotFound {
             channel_id: channel_id.to_owned(),
@@ -286,44 +324,10 @@ pub fn import_offline_catalog_bundle(
             field: "target_channel_id",
         });
     }
-    if bundle.target_channel_id != channel.channel_id {
-        return Err(PatchError::OfflineBundleChannelMismatch {
-            bundle_channel_id: bundle.target_channel_id,
-            target_channel_id: channel.channel_id.clone(),
-        });
-    }
-    if bundle.declared_catalog_digest != bundle.snapshot.catalog_digest {
-        return Err(PatchError::CatalogDigestMismatch);
-    }
-    if bundle.catalog_sequence == 0 || bundle.catalog_sequence != bundle.snapshot.catalog_sequence {
-        return Err(PatchError::OfflineBundleSequenceMismatch {
-            bundle_sequence: bundle.catalog_sequence,
-            snapshot_sequence: bundle.snapshot.catalog_sequence,
-        });
-    }
-    if bundle.catalog_sequence <= channel.pinned_catalog_sequence
-        || bundle.catalog_sequence < ancestry.ancestor_sequence_floor
-    {
-        return Err(PatchError::CatalogSequenceRollback {
-            current_sequence: channel
-                .pinned_catalog_sequence
-                .max(ancestry.ancestor_sequence_floor),
-            candidate_sequence: bundle.catalog_sequence,
-        });
-    }
-    if bundle.expires_at_secs <= bundle.snapshot.created_at_secs
-        || bundle.expires_at_secs > bundle.snapshot.expires_at_secs
-    {
-        return Err(PatchError::InvalidField {
-            field: "expires_at_secs",
-        });
-    }
-    if context.now_secs >= bundle.expires_at_secs {
-        return Err(PatchError::CatalogSnapshotExpired {
-            snapshot_id: bundle.snapshot.snapshot_id.clone(),
-        });
-    }
 
+    // Authenticate outer bundle and embedded snapshot signatures BEFORE state-dependent channel,
+    // digest, sequence-rollback, and expiration checks so forged bundles fail authentication
+    // instead of disclosing channel sequence floors.
     let bundle_payload = encode_offline_bundle_payload(
         expected_tenant,
         &bundle.target_channel_id,
@@ -351,6 +355,44 @@ pub fn import_offline_catalog_bundle(
         context.crypto,
     )?;
     let snap = verified_snapshot.snapshot();
+
+    if bundle.target_channel_id != channel.channel_id {
+        return Err(PatchError::OfflineBundleChannelMismatch {
+            bundle_channel_id: bundle.target_channel_id,
+            target_channel_id: channel.channel_id.clone(),
+        });
+    }
+    if bundle.declared_catalog_digest != snap.catalog_digest {
+        return Err(PatchError::CatalogDigestMismatch);
+    }
+    if bundle.catalog_sequence == 0 || bundle.catalog_sequence != snap.catalog_sequence {
+        return Err(PatchError::OfflineBundleSequenceMismatch {
+            bundle_sequence: bundle.catalog_sequence,
+            snapshot_sequence: snap.catalog_sequence,
+        });
+    }
+    if bundle.catalog_sequence <= channel.pinned_catalog_sequence
+        || bundle.catalog_sequence < ancestry.ancestor_sequence_floor
+    {
+        return Err(PatchError::CatalogSequenceRollback {
+            current_sequence: channel
+                .pinned_catalog_sequence
+                .max(ancestry.ancestor_sequence_floor),
+            candidate_sequence: bundle.catalog_sequence,
+        });
+    }
+    if bundle.expires_at_secs <= snap.created_at_secs
+        || bundle.expires_at_secs > snap.expires_at_secs
+    {
+        return Err(PatchError::InvalidField {
+            field: "expires_at_secs",
+        });
+    }
+    if context.now_secs >= bundle.expires_at_secs {
+        return Err(PatchError::CatalogSnapshotExpired {
+            snapshot_id: snap.snapshot_id.clone(),
+        });
+    }
     snap.validate_freshness(context.now_secs)?;
     check_sequence_digest_binding(&ancestry, bundle.catalog_sequence, snap.catalog_digest)?;
     check_tenant_sequence_digest_consistency(
@@ -422,24 +464,44 @@ pub fn import_offline_catalog_bundle(
 /// # Errors
 ///
 /// Returns [`PatchError::CatalogSnapshotExpired`] if `now_secs >= imported.bundle_expires_at_secs()`
-/// or any error from [`promote_channel_pointer`] without mutating `channels` on failure.
+/// or any error from [`promote_channel_pointer_with_archive`] without mutating `channels` on
+/// failure.
 pub fn promote_imported_offline_catalog(
     channels: &mut BTreeMap<String, ReleaseChannel>,
     imported: &ImportedOfflineCatalog,
     now_secs: i64,
     waivers: &[VerifiedEmergencyAgeWaiver],
 ) -> Result<Vec<String>, PatchError> {
+    promote_imported_offline_catalog_with_archive(channels, imported, now_secs, waivers, None)
+}
+
+/// Archive-aware variant of [`promote_imported_offline_catalog`] consulting an optional
+/// [`DurableRevocationArchive`].
+///
+/// # Errors
+///
+/// Returns [`PatchError::CatalogSnapshotExpired`] if `now_secs >= imported.bundle_expires_at_secs()`
+/// or any error from [`promote_channel_pointer_with_archive`] without mutating `channels` on
+/// failure.
+pub fn promote_imported_offline_catalog_with_archive(
+    channels: &mut BTreeMap<String, ReleaseChannel>,
+    imported: &ImportedOfflineCatalog,
+    now_secs: i64,
+    waivers: &[VerifiedEmergencyAgeWaiver],
+    revocation_archive: Option<&dyn DurableRevocationArchive>,
+) -> Result<Vec<String>, PatchError> {
     if now_secs >= imported.bundle_expires_at_secs {
         return Err(PatchError::CatalogSnapshotExpired {
             snapshot_id: imported.snapshot_id().to_owned(),
         });
     }
-    promote_channel_pointer(
+    promote_channel_pointer_with_archive(
         channels,
         &imported.target_channel_id,
         &imported.snapshot,
         now_secs,
         waivers,
+        revocation_archive,
     )
 }
 
@@ -451,7 +513,7 @@ pub fn promote_imported_offline_catalog(
 ///
 /// Returns [`PatchError::CatalogSnapshotExpired`] if
 /// `context.now_secs >= imported.bundle_expires_at_secs()` or any error from
-/// [`evaluate_patch_eligibility`].
+/// [`evaluate_patch_eligibility_with_archive`].
 pub fn evaluate_imported_offline_catalog_eligibility(
     imported: &ImportedOfflineCatalog,
     channels: &BTreeMap<String, ReleaseChannel>,
@@ -459,18 +521,45 @@ pub fn evaluate_imported_offline_catalog_eligibility(
     artifact_id: &str,
     context: &PatchEligibilityContext<'_>,
 ) -> Result<PatchEligibilityReport, PatchError> {
+    evaluate_imported_offline_catalog_eligibility_with_archive(
+        imported,
+        channels,
+        endpoint,
+        artifact_id,
+        context,
+        None,
+    )
+}
+
+/// Archive-aware variant of [`evaluate_imported_offline_catalog_eligibility`] consulting an
+/// optional [`DurableRevocationArchive`].
+///
+/// # Errors
+///
+/// Returns [`PatchError::CatalogSnapshotExpired`] if
+/// `context.now_secs >= imported.bundle_expires_at_secs()` or any error from
+/// [`evaluate_patch_eligibility_with_archive`].
+pub fn evaluate_imported_offline_catalog_eligibility_with_archive(
+    imported: &ImportedOfflineCatalog,
+    channels: &BTreeMap<String, ReleaseChannel>,
+    endpoint: &EndpointPatchProfile,
+    artifact_id: &str,
+    context: &PatchEligibilityContext<'_>,
+    revocation_archive: Option<&dyn DurableRevocationArchive>,
+) -> Result<PatchEligibilityReport, PatchError> {
     if context.now_secs >= imported.bundle_expires_at_secs {
         return Err(PatchError::CatalogSnapshotExpired {
             snapshot_id: imported.snapshot_id().to_owned(),
         });
     }
-    evaluate_patch_eligibility(
+    evaluate_patch_eligibility_with_archive(
         &imported.snapshot,
         channels,
         &imported.target_channel_id,
         endpoint,
         artifact_id,
         context,
+        revocation_archive,
     )
 }
 
@@ -491,9 +580,45 @@ pub fn import_and_promote_offline_catalog_bundle(
     bundle: OfflineCatalogBundle,
     context: &OfflineBundleImportContext<'_>,
 ) -> Result<(ImportedOfflineCatalog, Vec<String>), PatchError> {
-    let imported =
-        import_offline_catalog_bundle(expected_tenant, channels, channel_id, bundle, context)?;
-    let updated_channels =
-        promote_imported_offline_catalog(channels, &imported, context.now_secs, context.waivers)?;
+    import_and_promote_offline_catalog_bundle_with_archive(
+        expected_tenant,
+        channels,
+        channel_id,
+        bundle,
+        context,
+        None,
+    )
+}
+
+/// Archive-aware variant of [`import_and_promote_offline_catalog_bundle`] consulting an optional
+/// [`DurableRevocationArchive`].
+///
+/// # Errors
+///
+/// Returns any error from [`import_offline_catalog_bundle_with_archive`] or
+/// [`promote_imported_offline_catalog_with_archive`] without mutating `channels` on failure.
+pub fn import_and_promote_offline_catalog_bundle_with_archive(
+    expected_tenant: &TenantId,
+    channels: &mut BTreeMap<String, ReleaseChannel>,
+    channel_id: &str,
+    bundle: OfflineCatalogBundle,
+    context: &OfflineBundleImportContext<'_>,
+    revocation_archive: Option<&dyn DurableRevocationArchive>,
+) -> Result<(ImportedOfflineCatalog, Vec<String>), PatchError> {
+    let imported = import_offline_catalog_bundle_with_archive(
+        expected_tenant,
+        channels,
+        channel_id,
+        bundle,
+        context,
+        revocation_archive,
+    )?;
+    let updated_channels = promote_imported_offline_catalog_with_archive(
+        channels,
+        &imported,
+        context.now_secs,
+        context.waivers,
+        revocation_archive,
+    )?;
     Ok((imported, updated_channels))
 }

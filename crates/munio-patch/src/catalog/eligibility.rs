@@ -8,7 +8,10 @@ use munio_contracts::ids::TenantId;
 
 use crate::error::PatchError;
 
-use super::channel::{ReleaseChannel, collect_snapshot_revoked_digests, resolve_channel_ancestry};
+use super::channel::{
+    DurableRevocationArchive, ReleaseChannel, collect_snapshot_revoked_digests,
+    resolve_channel_ancestry_with_archive,
+};
 use super::decision::{VerifiedDecisionNotToPatch, VersionControlKind, VersionControlRule};
 use super::is_valid_os_family;
 use super::snapshot::{ArtifactEntry, CatalogSnapshot, UpdateSeverity, VerifiedCatalogSnapshot};
@@ -210,7 +213,38 @@ pub fn evaluate_patch_eligibility(
     artifact_id: &str,
     context: &PatchEligibilityContext<'_>,
 ) -> Result<PatchEligibilityReport, PatchError> {
-    let ancestry = resolve_channel_ancestry(channels, channel_id)?;
+    evaluate_patch_eligibility_with_archive(
+        snapshot,
+        channels,
+        channel_id,
+        endpoint,
+        artifact_id,
+        context,
+        None,
+    )
+}
+
+/// Archive-aware variant of [`evaluate_patch_eligibility`] consulting an optional
+/// [`DurableRevocationArchive`] whenever `channel_id` or any ancestor pins an archived revocation
+/// checkpoint.
+///
+/// # Errors
+///
+/// Returns [`PatchError`] if `channels` is inconsistent or has invalid ancestry, `channel_id` is
+/// missing, revocation archive lookup/verification fails, tenant IDs mismatch, `snapshot` does not
+/// match the pinned snapshot ID, digest, or sequence of `channel_id`, `artifact_id` is absent from
+/// `snapshot`, a version-control rule is malformed, or a presented waiver/publication timestamp
+/// fails closed.
+pub fn evaluate_patch_eligibility_with_archive(
+    snapshot: &VerifiedCatalogSnapshot,
+    channels: &BTreeMap<String, ReleaseChannel>,
+    channel_id: &str,
+    endpoint: &EndpointPatchProfile,
+    artifact_id: &str,
+    context: &PatchEligibilityContext<'_>,
+    revocation_archive: Option<&dyn DurableRevocationArchive>,
+) -> Result<PatchEligibilityReport, PatchError> {
+    let ancestry = resolve_channel_ancestry_with_archive(channels, channel_id, revocation_archive)?;
     let Some(channel) = channels.get(channel_id) else {
         return Err(PatchError::ChannelNotFound {
             channel_id: channel_id.to_owned(),
@@ -742,7 +776,38 @@ pub fn evaluate_sla_status_for_snapshot(
     artifact_id: &str,
     context: &PatchSlaEvaluationContext<'_>,
 ) -> Result<PatchSlaStatus, PatchError> {
-    let ancestry = resolve_channel_ancestry(channels, channel_id)?;
+    evaluate_sla_status_for_snapshot_with_archive(
+        endpoint,
+        snapshot,
+        channels,
+        channel_id,
+        artifact_id,
+        context,
+        None,
+    )
+}
+
+/// Archive-aware variant of [`evaluate_sla_status_for_snapshot`] consulting an optional
+/// [`DurableRevocationArchive`] whenever `channel_id` or any ancestor pins an archived revocation
+/// checkpoint.
+///
+/// # Errors
+///
+/// Returns [`PatchError`] if `channels` is inconsistent or has invalid ancestry, `channel_id` is
+/// absent, revocation archive lookup/verification fails, `snapshot`/`channel`/`active_decision`
+/// belongs to another tenant, `snapshot` does not match the snapshot ID, digest, or sequence
+/// pinned to `channel_id`, `snapshot` is not fresh at `context.now_secs`, `artifact_id` is absent
+/// from `snapshot`, or `artifact.published_at_secs > context.now_secs`.
+pub fn evaluate_sla_status_for_snapshot_with_archive(
+    endpoint: &EndpointPatchProfile,
+    snapshot: &VerifiedCatalogSnapshot,
+    channels: &BTreeMap<String, ReleaseChannel>,
+    channel_id: &str,
+    artifact_id: &str,
+    context: &PatchSlaEvaluationContext<'_>,
+    revocation_archive: Option<&dyn DurableRevocationArchive>,
+) -> Result<PatchSlaStatus, PatchError> {
+    let ancestry = resolve_channel_ancestry_with_archive(channels, channel_id, revocation_archive)?;
     let Some(channel) = channels.get(channel_id) else {
         return Err(PatchError::ChannelNotFound {
             channel_id: channel_id.to_owned(),

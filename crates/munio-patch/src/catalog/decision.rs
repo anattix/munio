@@ -17,7 +17,7 @@ use super::snapshot::{
 };
 use super::{
     AuthorizedSigner, PatchCryptoContext, SignedPayloadVerification, SignerPurpose,
-    is_valid_bounded_text, is_valid_catalog_id, verify_signed_payload,
+    is_valid_bounded_text, is_valid_canonical_label, is_valid_catalog_id, verify_signed_payload,
 };
 
 /// Kind of scoped version-control rule applied to a package name.
@@ -76,9 +76,7 @@ impl VersionControlRule {
     /// bounds.
     pub fn validate(&self) -> Result<(), PatchError> {
         if !is_valid_catalog_id(&self.rule_id)
-            || self.artifact_name.trim().is_empty()
-            || self.artifact_name.trim() != self.artifact_name
-            || self.artifact_name.len() > MAX_ARTIFACT_NAME_BYTES
+            || !is_valid_canonical_label(&self.artifact_name, MAX_ARTIFACT_NAME_BYTES)
             || !is_valid_bounded_text(&self.reason, MAX_VERSION_CONTROL_REASON_BYTES)
         {
             return Err(PatchError::InvalidField {
@@ -88,10 +86,7 @@ impl VersionControlRule {
         match &self.kind {
             VersionControlKind::Exclusion => Ok(()),
             VersionControlKind::Blocklist { blocked_version } => {
-                if blocked_version.trim().is_empty()
-                    || blocked_version.trim() != blocked_version
-                    || blocked_version.len() > MAX_ARTIFACT_VERSION_BYTES
-                {
+                if !is_valid_canonical_label(blocked_version, MAX_ARTIFACT_VERSION_BYTES) {
                     return Err(PatchError::InvalidField {
                         field: "blocked_version",
                     });
@@ -99,10 +94,7 @@ impl VersionControlRule {
                 Ok(())
             }
             VersionControlKind::Pin { pinned_version } => {
-                if pinned_version.trim().is_empty()
-                    || pinned_version.trim() != pinned_version
-                    || pinned_version.len() > MAX_ARTIFACT_VERSION_BYTES
-                {
+                if !is_valid_canonical_label(pinned_version, MAX_ARTIFACT_VERSION_BYTES) {
                     return Err(PatchError::InvalidField {
                         field: "pinned_version",
                     });

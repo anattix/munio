@@ -12,8 +12,11 @@ description = "Patch catalog snapshots, release-age gates, recovery taxonomy, ri
 workspace = true
 
 [features]
-# Exposes non-durable in-memory test-support helpers such as `InMemoryDurableRetiredFloorAnchor`
-# for downstream integration tests. Never enable this feature in production builds.
+default = []
+# Exposes non-durable in-memory test-support helpers (such as
+# `InMemoryDurableRetiredFloorAnchor` and `InMemoryDurableRevocationArchive`)
+# strictly for `[dev-dependencies]` integration tests. Enforced by
+# `cargo xtask policy-check` (`validate_dev_only_crate_features`).
 test-support = []
 
 [dependencies]

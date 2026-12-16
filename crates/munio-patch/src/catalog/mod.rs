@@ -24,15 +24,24 @@ use crate::error::PatchError;
 pub use self::bundle::{
     CatalogMetadataProvider, ImportedOfflineCatalog, OfflineBundleImportContext,
     OfflineCatalogBundle, encode_offline_bundle_payload,
-    evaluate_imported_offline_catalog_eligibility, import_and_promote_offline_catalog_bundle,
-    import_offline_catalog_bundle, promote_imported_offline_catalog,
+    evaluate_imported_offline_catalog_eligibility,
+    evaluate_imported_offline_catalog_eligibility_with_archive,
+    import_and_promote_offline_catalog_bundle,
+    import_and_promote_offline_catalog_bundle_with_archive, import_offline_catalog_bundle,
+    import_offline_catalog_bundle_with_archive, promote_imported_offline_catalog,
+    promote_imported_offline_catalog_with_archive,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use self::channel::InMemoryDurableRevocationArchive;
 pub use self::channel::{
-    ChannelMonotonicAnchor, EmergencyRevocationOutcome, ReleaseChannel, ReleaseChannelState,
+    ChannelMonotonicAnchor, DurableRevocationArchive, EmergencyRevocationOutcome, ReleaseChannel,
+    ReleaseChannelState, RevocationArchiveCheckpoint, RevocationArchiveSnapshot,
     RevocationCapacityStatus, cascade_content_digest_revocation, cascade_revocation,
-    check_revocation_capacity_warnings, emergency_cascade_artifact_revocation,
+    check_revocation_capacity_warnings, compute_revocation_archive_history_digest,
+    compute_revocation_archive_state_digest, emergency_cascade_artifact_revocation,
     emergency_cascade_content_digest_revocation, promote_channel_pointer,
-    rotate_channel_revocation_epoch,
+    promote_channel_pointer_with_archive, rotate_channel_revocation_epoch,
+    rotate_channel_revocation_epoch_with_archive,
 };
 pub use self::decision::{
     DecisionNotToPatch, MAX_VERSION_CONTROL_RULE_TTL_SECS, VerifiedDecisionNotToPatch,
@@ -41,16 +50,18 @@ pub use self::decision::{
 pub use self::eligibility::{
     ApplicabilityStatus, DependencyBlockKind, EndpointPatchProfile, InstallabilityStatus,
     PatchEligibilityContext, PatchEligibilityReport, PatchSlaEvaluationContext, PatchSlaPolicy,
-    PatchSlaStatus, evaluate_patch_eligibility, evaluate_sla_status,
-    evaluate_sla_status_for_snapshot,
+    PatchSlaStatus, evaluate_patch_eligibility, evaluate_patch_eligibility_with_archive,
+    evaluate_sla_status, evaluate_sla_status_for_snapshot,
+    evaluate_sla_status_for_snapshot_with_archive,
 };
 pub use self::snapshot::{
     ArtifactEntry, CatalogSnapshot, MAX_APPLICABLE_OS_FAMILIES, MAX_ARTIFACT_DEPENDENCIES,
     MAX_ARTIFACT_NAME_BYTES, MAX_ARTIFACT_SUPERSEDES, MAX_ARTIFACT_VERSION_BYTES,
     MAX_CATALOG_ARTIFACTS, MAX_CATALOG_DEPENDENCY_EDGES, MAX_CATALOG_ID_BYTES,
-    MAX_CATALOG_SNAPSHOT_TTL_SECS, MAX_CHANNEL_REVOKED_ARTIFACTS,
-    MAX_CHANNEL_REVOKED_CONTENT_DIGESTS, MAX_DECISION_COMPENSATING_CONTROLS_BYTES,
-    MAX_DECISION_JUSTIFICATION_BYTES, MAX_DECISION_NOT_TO_PATCH_TTL_SECS, MAX_DEPENDENCY_DEPTH,
+    MAX_CATALOG_SNAPSHOT_TTL_SECS, MAX_CHANNEL_OBSERVED_SEQUENCE_DIGESTS,
+    MAX_CHANNEL_REVOKED_ARTIFACTS, MAX_CHANNEL_REVOKED_CONTENT_DIGESTS,
+    MAX_DECISION_COMPENSATING_CONTROLS_BYTES, MAX_DECISION_JUSTIFICATION_BYTES,
+    MAX_DECISION_NOT_TO_PATCH_TTL_SECS, MAX_DEPENDENCY_DEPTH,
     MAX_EMERGENCY_WAIVER_JUSTIFICATION_BYTES, MAX_EMERGENCY_WAIVER_TTL_SECS,
     MAX_METADATA_SOURCE_BYTES, MAX_OS_FAMILY_BYTES, MAX_PENDING_QUARANTINE_REVOCATIONS,
     MAX_VERSION_CONTROL_REASON_BYTES, REVOCATION_CAPACITY_WARNING_PERCENT, UpdateKind,
@@ -200,6 +211,16 @@ pub(super) fn is_valid_catalog_id(id: &str) -> bool {
 
 pub(super) fn is_valid_bounded_text(text: &str, max_bytes: usize) -> bool {
     !text.trim().is_empty() && text.len() <= max_bytes
+}
+
+/// Shared canonical label validator enforced identically on catalog artifact names/versions and
+/// version-control rule names/versions so leading/trailing whitespace or control characters cannot
+/// cause silent rule mismatches.
+pub(super) fn is_valid_canonical_label(text: &str, max_bytes: usize) -> bool {
+    !text.is_empty()
+        && text.len() <= max_bytes
+        && text.trim() == text
+        && !text.chars().any(char::is_control)
 }
 
 pub(super) fn is_valid_os_family(os_family: &str) -> bool {

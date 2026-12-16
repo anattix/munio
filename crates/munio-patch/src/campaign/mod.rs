@@ -85,6 +85,10 @@ pub const DEFAULT_MAX_CAMPAIGN_AUTHORITIES_PER_TENANT: usize = 16_384;
 /// in [`EndpointExecutionLedger`].
 pub const DEFAULT_MAX_CAMPAIGN_AUTHORITIES_GLOBAL: usize = 262_144;
 
+/// Default maximum number of distinct tenants with pinned [`DurableFloorAnchorCheckpoint`]
+/// entries retained in [`EndpointExecutionLedger`].
+pub const DEFAULT_MAX_ANCHORED_TENANTS: usize = 65_536;
+
 /// Maximum byte length permitted for [`CampaignRevision::campaign_id`] so emitted Evidence 0.2
 /// `check_id` tokens (`patch-campaign:<id>:rev-<rev>:epoch-<epoch>:sha256:<digest>`) always remain
 /// within the 256-byte Evidence token limit even at `u64::MAX`.

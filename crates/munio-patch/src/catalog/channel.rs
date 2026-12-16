@@ -2,22 +2,424 @@
 //! and revocation-epoch rotation.
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::Mutex;
 
-use munio_contracts::digest::Sha256Digest;
+use munio_contracts::digest::{
+    DOMAIN_PATCH_REVOCATION_ARCHIVE_HISTORY_SHA256_TAG,
+    DOMAIN_PATCH_REVOCATION_ARCHIVE_STATE_SHA256_TAG, Sha256Digest,
+};
 use munio_contracts::ids::TenantId;
+use munio_crypto::digest::Sha256DomainHasher;
 
 use crate::error::PatchError;
 
 use super::is_valid_catalog_id;
 use super::snapshot::{
-    CatalogSnapshot, MAX_CHANNEL_REVOKED_ARTIFACTS, MAX_CHANNEL_REVOKED_CONTENT_DIGESTS,
-    MAX_PENDING_QUARANTINE_REVOCATIONS, REVOCATION_CAPACITY_WARNING_PERCENT,
-    VerifiedCatalogSnapshot,
+    CatalogSnapshot, MAX_CHANNEL_OBSERVED_SEQUENCE_DIGESTS, MAX_CHANNEL_REVOKED_ARTIFACTS,
+    MAX_CHANNEL_REVOKED_CONTENT_DIGESTS, MAX_PENDING_QUARANTINE_REVOCATIONS,
+    REVOCATION_CAPACITY_WARNING_PERCENT, VerifiedCatalogSnapshot,
 };
 use super::waiver::{
     ReleaseAgeGateInput, VerifiedEmergencyAgeWaiver, enforce_release_age_gate,
     index_verified_waivers,
 };
+
+/// Authenticated checkpoint pinned on a [`ReleaseChannel`] committing the full historical set of
+/// revoked artifact IDs and content digests persisted in a [`DurableRevocationArchive`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevocationArchiveCheckpoint {
+    /// Stable identifier of the durable revocation archive store.
+    pub archive_id: String,
+    /// Tenant owning the archived revocations.
+    pub tenant_id: TenantId,
+    /// Channel identifier owning the archived revocations.
+    pub channel_id: String,
+    /// Strictly increasing monotonic archive commit generation (`>= 1`).
+    pub generation: u64,
+    /// Exact count of revoked artifact IDs committed in `state_digest`.
+    pub artifact_count: u64,
+    /// Exact count of revoked payload content digests committed in `state_digest`.
+    pub digest_count: u64,
+    /// Domain-separated SHA-256 digest committing `(tenant_id, channel_id, revoked_artifacts,
+    /// revoked_content_digests)`.
+    pub state_digest: Sha256Digest,
+    /// Domain-separated SHA-256 history chain digest linking this generation to the previous
+    /// generation's `history_digest`.
+    pub history_digest: Sha256Digest,
+}
+
+impl RevocationArchiveCheckpoint {
+    /// Validate checkpoint identity, tenant/channel binding, and generation monotonicity (`>= 1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError::TenantMismatch`] on cross-tenant mismatch or
+    /// [`PatchError::RevocationArchiveFailed`] on malformed identifier, channel mismatch, or zero
+    /// generation.
+    pub fn validate(
+        &self,
+        expected_tenant: &TenantId,
+        expected_channel_id: &str,
+    ) -> Result<(), PatchError> {
+        if self.tenant_id != *expected_tenant {
+            return Err(PatchError::TenantMismatch);
+        }
+        if !is_valid_catalog_id(&self.archive_id) {
+            return Err(PatchError::RevocationArchiveFailed {
+                reason: "revocation archive checkpoint has invalid archive_id",
+            });
+        }
+        if !is_valid_catalog_id(&self.channel_id) || self.channel_id != expected_channel_id {
+            return Err(PatchError::RevocationArchiveFailed {
+                reason: "revocation archive checkpoint channel_id mismatch",
+            });
+        }
+        if self.generation == 0 {
+            return Err(PatchError::RevocationArchiveFailed {
+                reason: "revocation archive checkpoint generation must be >= 1",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Complete exported revocation snapshot returned by [`DurableRevocationArchive::export_revocations`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevocationArchiveSnapshot {
+    /// Authenticated checkpoint committing the exported revocation sets.
+    pub checkpoint: RevocationArchiveCheckpoint,
+    /// Complete set of archived revoked artifact IDs.
+    pub revoked_artifacts: BTreeSet<String>,
+    /// Complete set of archived revoked payload content digests.
+    pub revoked_content_digests: BTreeSet<Sha256Digest>,
+}
+
+fn len_to_u64(len: usize, reason: &'static str) -> Result<u64, PatchError> {
+    u64::try_from(len).map_err(|_| PatchError::RevocationArchiveFailed { reason })
+}
+
+/// Compute the canonical domain-separated SHA-256 state digest committing a channel's archived
+/// revoked artifact IDs and payload content digests.
+///
+/// # Errors
+///
+/// Returns [`PatchError::RevocationArchiveFailed`] if `channel_id` or any artifact ID is invalid
+/// or exceeds bounds, or [`PatchError::Digest`] if hashing fails.
+pub fn compute_revocation_archive_state_digest(
+    tenant_id: &TenantId,
+    channel_id: &str,
+    artifacts: &BTreeSet<String>,
+    digests: &BTreeSet<Sha256Digest>,
+) -> Result<Sha256Digest, PatchError> {
+    if !is_valid_catalog_id(channel_id) {
+        return Err(PatchError::RevocationArchiveFailed {
+            reason: "revocation archive state channel_id is invalid",
+        });
+    }
+    let mut hasher = Sha256DomainHasher::try_new(DOMAIN_PATCH_REVOCATION_ARCHIVE_STATE_SHA256_TAG)?;
+    hasher.try_update(tenant_id.as_bytes())?;
+    let channel_len = len_to_u64(
+        channel_id.len(),
+        "revocation archive channel_id length overflow",
+    )?;
+    hasher.try_update(&channel_len.to_be_bytes())?;
+    hasher.try_update(channel_id.as_bytes())?;
+
+    let artifact_count = len_to_u64(
+        artifacts.len(),
+        "revocation archive artifact count overflow",
+    )?;
+    hasher.try_update(&artifact_count.to_be_bytes())?;
+    for artifact_id in artifacts {
+        if !is_valid_catalog_id(artifact_id) {
+            return Err(PatchError::RevocationArchiveFailed {
+                reason: "revocation archive contains invalid artifact_id",
+            });
+        }
+        let id_len = len_to_u64(
+            artifact_id.len(),
+            "revocation archive artifact_id length overflow",
+        )?;
+        hasher.try_update(&id_len.to_be_bytes())?;
+        hasher.try_update(artifact_id.as_bytes())?;
+    }
+
+    let digest_count = len_to_u64(digests.len(), "revocation archive digest count overflow")?;
+    hasher.try_update(&digest_count.to_be_bytes())?;
+    for digest in digests {
+        hasher.try_update(digest.as_bytes())?;
+    }
+    Ok(hasher.try_finalize()?)
+}
+
+/// Compute the domain-separated SHA-256 history-chain digest binding a [`RevocationArchiveCheckpoint`]
+/// generation to its predecessor.
+///
+/// # Errors
+///
+/// Returns [`PatchError::RevocationArchiveFailed`] if identifiers or generation/predecessor
+/// invariants are invalid, or [`PatchError::Digest`] if hashing fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "history digest binds all eight immutable checkpoint header fields explicitly"
+)]
+pub fn compute_revocation_archive_history_digest(
+    archive_id: &str,
+    tenant_id: &TenantId,
+    channel_id: &str,
+    generation: u64,
+    previous_history_digest: Option<Sha256Digest>,
+    artifact_count: u64,
+    digest_count: u64,
+    state_digest: Sha256Digest,
+) -> Result<Sha256Digest, PatchError> {
+    if !is_valid_catalog_id(archive_id) || !is_valid_catalog_id(channel_id) {
+        return Err(PatchError::RevocationArchiveFailed {
+            reason: "revocation archive history digest identifiers are invalid",
+        });
+    }
+    if generation == 0 || (generation == 1) != previous_history_digest.is_none() {
+        return Err(PatchError::RevocationArchiveFailed {
+            reason: "revocation archive generation and predecessor linkage are inconsistent",
+        });
+    }
+    let mut hasher =
+        Sha256DomainHasher::try_new(DOMAIN_PATCH_REVOCATION_ARCHIVE_HISTORY_SHA256_TAG)?;
+    let archive_id_len = len_to_u64(archive_id.len(), "revocation archive_id length overflow")?;
+    hasher.try_update(&archive_id_len.to_be_bytes())?;
+    hasher.try_update(archive_id.as_bytes())?;
+    hasher.try_update(tenant_id.as_bytes())?;
+    let channel_len = len_to_u64(
+        channel_id.len(),
+        "revocation archive channel_id length overflow",
+    )?;
+    hasher.try_update(&channel_len.to_be_bytes())?;
+    hasher.try_update(channel_id.as_bytes())?;
+    hasher.try_update(&generation.to_be_bytes())?;
+    if let Some(prev) = previous_history_digest {
+        hasher.try_update(&[1u8])?;
+        hasher.try_update(prev.as_bytes())?;
+    } else {
+        hasher.try_update(&[0u8])?;
+    }
+    hasher.try_update(&artifact_count.to_be_bytes())?;
+    hasher.try_update(&digest_count.to_be_bytes())?;
+    hasher.try_update(state_digest.as_bytes())?;
+    Ok(hasher.try_finalize()?)
+}
+
+/// Authenticated durable revocation archive consulted during revocation-epoch rotation, channel
+/// promotion, offline bundle import, patch eligibility, SLA evaluation, and anchored restoration.
+///
+/// Enables overflowed or saturated channels (`> MAX_CHANNEL_REVOKED_ARTIFACTS` or
+/// `> MAX_CHANNEL_REVOKED_CONTENT_DIGESTS`) to commit and cryptographically verify coverage of all
+/// historical and pending revocations in durable storage before compacting their in-memory working
+/// set and atomically clearing revocation quarantine.
+pub trait DurableRevocationArchive {
+    /// Stable identifier of this durable revocation archive store.
+    fn archive_id(&self) -> &str;
+
+    /// Read the current authenticated [`RevocationArchiveCheckpoint`] for `(tenant_id, channel_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError::RevocationArchiveFailed`] if the backing store cannot be read.
+    fn checkpoint(
+        &self,
+        tenant_id: &TenantId,
+        channel_id: &str,
+    ) -> Result<Option<RevocationArchiveCheckpoint>, PatchError>;
+
+    /// Atomically commit the monotonic union of `artifacts` and `digests` for
+    /// `(tenant_id, channel_id)`, chained strictly from `expected_previous`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError::RevocationArchiveFailed`] on predecessor mismatch, invalid inputs, or
+    /// persistence failure, or [`PatchError::EpochExhausted`] on generation overflow.
+    fn commit_revocations(
+        &self,
+        tenant_id: &TenantId,
+        channel_id: &str,
+        expected_previous: Option<&RevocationArchiveCheckpoint>,
+        artifacts: &BTreeSet<String>,
+        digests: &BTreeSet<Sha256Digest>,
+    ) -> Result<RevocationArchiveCheckpoint, PatchError>;
+
+    /// Export the complete archived revocation snapshot and matching checkpoint for
+    /// `(tenant_id, channel_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError::RevocationArchiveFailed`] if the backing store cannot be exported.
+    fn export_revocations(
+        &self,
+        tenant_id: &TenantId,
+        channel_id: &str,
+    ) -> Result<Option<RevocationArchiveSnapshot>, PatchError>;
+}
+
+/// Test-only in-memory [`DurableRevocationArchive`] implementation.
+///
+/// **Do not use in production.** Production deployments must back [`DurableRevocationArchive`]
+/// with durable replicated storage; the `test-support` feature is prohibited on non-dev workspace
+/// dependencies by `cargo xtask policy-check`.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug)]
+pub struct InMemoryDurableRevocationArchive {
+    archive_id: String,
+    entries: Mutex<BTreeMap<(TenantId, String), RevocationArchiveSnapshot>>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl InMemoryDurableRevocationArchive {
+    /// Construct a new empty in-memory revocation archive with identifier `archive_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError::InvalidField`] if `archive_id` is not a valid canonical catalog ID.
+    pub fn new(archive_id: impl Into<String>) -> Result<Self, PatchError> {
+        let archive_id = archive_id.into();
+        if !is_valid_catalog_id(&archive_id) {
+            return Err(PatchError::InvalidField {
+                field: "archive_id",
+            });
+        }
+        Ok(Self {
+            archive_id,
+            entries: Mutex::new(BTreeMap::new()),
+        })
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl DurableRevocationArchive for InMemoryDurableRevocationArchive {
+    fn archive_id(&self) -> &str {
+        &self.archive_id
+    }
+
+    fn checkpoint(
+        &self,
+        tenant_id: &TenantId,
+        channel_id: &str,
+    ) -> Result<Option<RevocationArchiveCheckpoint>, PatchError> {
+        let guard = self
+            .entries
+            .lock()
+            .map_err(|_| PatchError::RevocationArchiveFailed {
+                reason: "in-memory revocation archive lock poisoned",
+            })?;
+        Ok(guard
+            .get(&(tenant_id.clone(), channel_id.to_owned()))
+            .map(|snap| snap.checkpoint.clone()))
+    }
+
+    fn commit_revocations(
+        &self,
+        tenant_id: &TenantId,
+        channel_id: &str,
+        expected_previous: Option<&RevocationArchiveCheckpoint>,
+        artifacts: &BTreeSet<String>,
+        digests: &BTreeSet<Sha256Digest>,
+    ) -> Result<RevocationArchiveCheckpoint, PatchError> {
+        if !is_valid_catalog_id(channel_id) {
+            return Err(PatchError::RevocationArchiveFailed {
+                reason: "revocation archive commit channel_id is invalid",
+            });
+        }
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| PatchError::RevocationArchiveFailed {
+                reason: "in-memory revocation archive lock poisoned",
+            })?;
+        let key = (tenant_id.clone(), channel_id.to_owned());
+        let existing = guard.get(&key);
+        match (existing, expected_previous) {
+            (Some(curr), Some(prev)) if curr.checkpoint == *prev => {}
+            (None, None) => {}
+            _ => {
+                return Err(PatchError::RevocationArchiveFailed {
+                    reason: "revocation archive expected previous checkpoint mismatch",
+                });
+            }
+        }
+        let mut merged_artifacts =
+            existing.map_or_else(BTreeSet::new, |curr| curr.revoked_artifacts.clone());
+        merged_artifacts.extend(artifacts.iter().cloned());
+        let mut merged_digests =
+            existing.map_or_else(BTreeSet::new, |curr| curr.revoked_content_digests.clone());
+        merged_digests.extend(digests.iter().copied());
+
+        let generation = match expected_previous {
+            Some(prev) => prev
+                .generation
+                .checked_add(1)
+                .ok_or(PatchError::EpochExhausted)?,
+            None => 1,
+        };
+        let artifact_count = len_to_u64(
+            merged_artifacts.len(),
+            "revocation archive artifact count overflow",
+        )?;
+        let digest_count = len_to_u64(
+            merged_digests.len(),
+            "revocation archive digest count overflow",
+        )?;
+        let state_digest = compute_revocation_archive_state_digest(
+            tenant_id,
+            channel_id,
+            &merged_artifacts,
+            &merged_digests,
+        )?;
+        let history_digest = compute_revocation_archive_history_digest(
+            &self.archive_id,
+            tenant_id,
+            channel_id,
+            generation,
+            expected_previous.map(|prev| prev.history_digest),
+            artifact_count,
+            digest_count,
+            state_digest,
+        )?;
+        let checkpoint = RevocationArchiveCheckpoint {
+            archive_id: self.archive_id.clone(),
+            tenant_id: tenant_id.clone(),
+            channel_id: channel_id.to_owned(),
+            generation,
+            artifact_count,
+            digest_count,
+            state_digest,
+            history_digest,
+        };
+        guard.insert(
+            key,
+            RevocationArchiveSnapshot {
+                checkpoint: checkpoint.clone(),
+                revoked_artifacts: merged_artifacts,
+                revoked_content_digests: merged_digests,
+            },
+        );
+        Ok(checkpoint)
+    }
+
+    fn export_revocations(
+        &self,
+        tenant_id: &TenantId,
+        channel_id: &str,
+    ) -> Result<Option<RevocationArchiveSnapshot>, PatchError> {
+        let guard = self
+            .entries
+            .lock()
+            .map_err(|_| PatchError::RevocationArchiveFailed {
+                reason: "in-memory revocation archive lock poisoned",
+            })?;
+        Ok(guard
+            .get(&(tenant_id.clone(), channel_id.to_owned()))
+            .cloned())
+    }
+}
 
 /// Capacity telemetry for a [`ReleaseChannel`]'s bounded revocation sets.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,11 +510,18 @@ pub struct ReleaseChannelState {
     /// quarantined so [`rotate_channel_revocation_epoch`] cannot clear quarantine without
     /// preserving them.
     pub pending_quarantined_digests: BTreeSet<Sha256Digest>,
+    /// Bounded append-only history of `(catalog_sequence, catalog_digest)` bindings observed by
+    /// this channel so historical tenant-wide sequence equivocation remains detectable even after
+    /// live pins advance.
+    pub observed_sequence_digests: BTreeMap<u64, Sha256Digest>,
+    /// Optional authenticated checkpoint pinning this channel's durable archived revocations inside
+    /// a [`DurableRevocationArchive`].
+    pub revocation_archive_checkpoint: Option<RevocationArchiveCheckpoint>,
 }
 
-/// Externally anchored monotonic watermark used by [`ReleaseChannel::restore_anchored`] to reject
-/// stale or rolled-back durable channel snapshots during recovery from untrusted or replicated
-/// storage.
+/// Externally anchored monotonic watermark used by [`ReleaseChannel::restore_anchored`] and
+/// [`ReleaseChannel::restore_anchored_with_archive`] to reject stale or rolled-back durable
+/// channel snapshots during recovery from untrusted or replicated storage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelMonotonicAnchor {
     /// Minimum permitted [`ReleaseChannel::effective_sequence_floor`] upon restoration.
@@ -122,12 +531,18 @@ pub struct ChannelMonotonicAnchor {
     pub min_sequence_floor_digest: Option<Sha256Digest>,
     /// Minimum permitted [`ReleaseChannel::revocation_epoch`] upon restoration.
     pub min_revocation_epoch: u64,
-    /// Artifact IDs known to have been revoked that must remain present in
-    /// [`ReleaseChannel::revoked_artifacts`] upon restoration.
+    /// Artifact IDs known to have been revoked that must remain enforced (in memory, pending
+    /// quarantine, or verified durable archive) upon restoration.
     pub required_revoked_artifacts: BTreeSet<String>,
     /// Artifact payload SHA-256 content digests known to have been revoked that must remain
-    /// present in [`ReleaseChannel::revoked_content_digests`] upon restoration.
+    /// enforced (in memory, pending quarantine, or verified durable archive) upon restoration.
     pub required_revoked_content_digests: BTreeSet<Sha256Digest>,
+    /// Historical `(catalog_sequence, catalog_digest)` bindings that must remain intact in
+    /// [`ReleaseChannel::observed_sequence_digests`] upon restoration so restarts cannot erase
+    /// prior equivocation evidence.
+    pub required_sequence_digests: BTreeMap<u64, Sha256Digest>,
+    /// Optional minimum [`RevocationArchiveCheckpoint`] that must be preserved upon restoration.
+    pub min_revocation_archive_checkpoint: Option<RevocationArchiveCheckpoint>,
 }
 
 /// Named release channel pointing to an immutable [`CatalogSnapshot`].
@@ -160,6 +575,8 @@ pub struct ReleaseChannel {
     pub(super) revocation_quarantined: bool,
     pub(super) pending_quarantined_artifacts: BTreeSet<String>,
     pub(super) pending_quarantined_digests: BTreeSet<Sha256Digest>,
+    pub(super) observed_sequence_digests: BTreeMap<u64, Sha256Digest>,
+    pub(super) revocation_archive_checkpoint: Option<RevocationArchiveCheckpoint>,
 }
 
 impl ReleaseChannel {
@@ -208,6 +625,8 @@ impl ReleaseChannel {
             revocation_quarantined: false,
             pending_quarantined_artifacts: BTreeSet::new(),
             pending_quarantined_digests: BTreeSet::new(),
+            observed_sequence_digests: BTreeMap::new(),
+            revocation_archive_checkpoint: None,
         })
     }
 
@@ -249,6 +668,8 @@ impl ReleaseChannel {
             revocation_quarantined: parent.revocation_quarantined,
             pending_quarantined_artifacts: parent.pending_quarantined_artifacts.clone(),
             pending_quarantined_digests: parent.pending_quarantined_digests.clone(),
+            observed_sequence_digests: parent.observed_sequence_digests.clone(),
+            revocation_archive_checkpoint: None,
         })
     }
 
@@ -367,6 +788,18 @@ impl ReleaseChannel {
         &self.pending_quarantined_digests
     }
 
+    /// Historical `(catalog_sequence, catalog_digest)` bindings observed by this channel.
+    #[must_use]
+    pub const fn observed_sequence_digests(&self) -> &BTreeMap<u64, Sha256Digest> {
+        &self.observed_sequence_digests
+    }
+
+    /// Optional authenticated [`RevocationArchiveCheckpoint`] pinned on this channel.
+    #[must_use]
+    pub const fn revocation_archive_checkpoint(&self) -> Option<&RevocationArchiveCheckpoint> {
+        self.revocation_archive_checkpoint.as_ref()
+    }
+
     /// Report current revocation-set utilization, approaching-capacity warning flags, and
     /// quarantine status for this channel.
     #[must_use]
@@ -411,6 +844,8 @@ impl ReleaseChannel {
             revocation_quarantined: self.revocation_quarantined,
             pending_quarantined_artifacts: self.pending_quarantined_artifacts.clone(),
             pending_quarantined_digests: self.pending_quarantined_digests.clone(),
+            observed_sequence_digests: self.observed_sequence_digests.clone(),
+            revocation_archive_checkpoint: self.revocation_archive_checkpoint.clone(),
         }
     }
 
@@ -514,6 +949,27 @@ impl ReleaseChannel {
                 field: "revocation_quarantined",
             });
         }
+        if state.observed_sequence_digests.len() > MAX_CHANNEL_OBSERVED_SEQUENCE_DIGESTS
+            || state.observed_sequence_digests.contains_key(&0)
+        {
+            return Err(PatchError::InvalidField {
+                field: "observed_sequence_digests",
+            });
+        }
+        if let Some(cp) = &state.revocation_archive_checkpoint {
+            cp.validate(&state.tenant_id, &state.channel_id)?;
+        }
+        let mut observed_sequence_digests = state.observed_sequence_digests;
+        record_sequence_digest_bounded(
+            &mut observed_sequence_digests,
+            state.pinned_catalog_sequence,
+            state.pinned_catalog_digest,
+        )?;
+        record_sequence_digest_bounded(
+            &mut observed_sequence_digests,
+            state.inherited_sequence_floor,
+            state.inherited_sequence_floor_digest,
+        )?;
         Ok(Self {
             channel_id: state.channel_id,
             tenant_id: state.tenant_id,
@@ -530,29 +986,52 @@ impl ReleaseChannel {
             revocation_quarantined: state.revocation_quarantined,
             pending_quarantined_artifacts: state.pending_quarantined_artifacts,
             pending_quarantined_digests: state.pending_quarantined_digests,
+            observed_sequence_digests,
+            revocation_archive_checkpoint: state.revocation_archive_checkpoint,
         })
     }
 
     /// Restore a [`ReleaseChannel`] from durable [`ReleaseChannelState`] while enforcing an
     /// external [`ChannelMonotonicAnchor`] against stale-snapshot sequence rollback,
-    /// equal-sequence digest equivocation, revocation-epoch rollback, and dropped artifact or
-    /// content-digest revocations.
+    /// equal-sequence digest equivocation, historical sequence-digest erasure, revocation-epoch
+    /// rollback, and dropped artifact or content-digest revocations.
+    ///
+    /// Fails closed if `state` or `anchor` pins a [`RevocationArchiveCheckpoint`]; use
+    /// [`Self::restore_anchored_with_archive`] when backed by a [`DurableRevocationArchive`].
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`Self::restore_anchored_with_archive`].
+    pub fn restore_anchored(
+        state: ReleaseChannelState,
+        expected_tenant_id: &TenantId,
+        anchor: &ChannelMonotonicAnchor,
+    ) -> Result<Self, PatchError> {
+        Self::restore_anchored_with_archive(state, expected_tenant_id, anchor, None)
+    }
+
+    /// Restore a [`ReleaseChannel`] from durable [`ReleaseChannelState`] while enforcing an
+    /// external [`ChannelMonotonicAnchor`] and verifying any pinned [`RevocationArchiveCheckpoint`]
+    /// against `revocation_archive`.
     ///
     /// # Errors
     ///
     /// Returns any error from [`Self::restore`], [`PatchError::CatalogSequenceRollback`] if
     /// `effective_sequence_floor() < anchor.min_sequence_floor`,
     /// [`PatchError::SequenceDigestEquivocation`] if `effective_sequence_floor() ==
-    /// anchor.min_sequence_floor` and `anchor.min_sequence_floor_digest` disagrees with the
-    /// restored digest, [`PatchError::ChannelHierarchyInvalid`] if `revocation_epoch() <
-    /// anchor.min_revocation_epoch`, [`PatchError::ArtifactRevoked`] if any required revoked
-    /// artifact ID in `anchor` is absent from `state`, or
-    /// [`PatchError::RevokedContentDigestMissing`] if any required revoked content digest in
-    /// `anchor` is absent from `state`.
-    pub fn restore_anchored(
+    /// anchor.min_sequence_floor` and `anchor.min_sequence_floor_digest` disagrees or if any
+    /// entry in `anchor.required_sequence_digests` is missing or altered,
+    /// [`PatchError::ChannelHierarchyInvalid`] if `revocation_epoch() <
+    /// anchor.min_revocation_epoch`, [`PatchError::RevocationArchiveFailed`] if the archive
+    /// checkpoint regresses or the archive cannot prove coverage, [`PatchError::ArtifactRevoked`]
+    /// if any required revoked artifact ID in `anchor` is absent from in-memory, pending, and
+    /// archived sets, or [`PatchError::RevokedContentDigestMissing`] if any required revoked
+    /// content digest in `anchor` is absent.
+    pub fn restore_anchored_with_archive(
         state: ReleaseChannelState,
         expected_tenant_id: &TenantId,
         anchor: &ChannelMonotonicAnchor,
+        revocation_archive: Option<&dyn DurableRevocationArchive>,
     ) -> Result<Self, PatchError> {
         let restored = Self::restore(state, expected_tenant_id)?;
         let restored_floor = restored.effective_sequence_floor();
@@ -568,16 +1047,40 @@ impl ReleaseChannel {
         {
             return Err(PatchError::SequenceDigestEquivocation);
         }
+        for (&seq, &expected_digest) in &anchor.required_sequence_digests {
+            if seq == 0 {
+                return Err(PatchError::InvalidField {
+                    field: "required_sequence_digests",
+                });
+            }
+            if restored.observed_sequence_digests.get(&seq) != Some(&expected_digest) {
+                return Err(PatchError::SequenceDigestEquivocation);
+            }
+        }
         if restored.revocation_epoch < anchor.min_revocation_epoch {
             return Err(PatchError::ChannelHierarchyInvalid {
                 reason: "restored revocation epoch regresses below monotonic anchor",
             });
         }
+        if let Some(min_cp) = &anchor.min_revocation_archive_checkpoint {
+            min_cp.validate(expected_tenant_id, &restored.channel_id)?;
+            let Some(restored_cp) = &restored.revocation_archive_checkpoint else {
+                return Err(PatchError::RevocationArchiveFailed {
+                    reason: "restored channel dropped pinned revocation archive checkpoint",
+                });
+            };
+            verify_revocation_checkpoint_monotonicity(min_cp, restored_cp)?;
+        }
+        let archived = load_verified_archived_revocations(&restored, revocation_archive)?;
         for required_revoked in &anchor.required_revoked_artifacts {
+            let in_archive = archived
+                .as_ref()
+                .is_some_and(|snap| snap.revoked_artifacts.contains(required_revoked));
             if !restored.revoked_artifacts.contains(required_revoked)
                 && !restored
                     .pending_quarantined_artifacts
                     .contains(required_revoked)
+                && !in_archive
             {
                 return Err(PatchError::ArtifactRevoked {
                     artifact_id: required_revoked.clone(),
@@ -585,10 +1088,14 @@ impl ReleaseChannel {
             }
         }
         for required_digest in &anchor.required_revoked_content_digests {
+            let in_archive = archived
+                .as_ref()
+                .is_some_and(|snap| snap.revoked_content_digests.contains(required_digest));
             if !restored.revoked_content_digests.contains(required_digest)
                 && !restored
                     .pending_quarantined_digests
                     .contains(required_digest)
+                && !in_archive
             {
                 return Err(PatchError::RevokedContentDigestMissing {
                     content_digest: *required_digest,
@@ -602,13 +1109,135 @@ impl ReleaseChannel {
 pub(super) struct ResolvedChannelAncestry {
     pub(super) effective_revoked: BTreeSet<String>,
     pub(super) effective_revoked_digests: BTreeSet<Sha256Digest>,
-    pub(super) ancestor_revoked: BTreeSet<String>,
-    pub(super) ancestor_revoked_digests: BTreeSet<Sha256Digest>,
+    pub(super) in_memory_propagated_revoked: BTreeSet<String>,
+    pub(super) in_memory_propagated_revoked_digests: BTreeSet<Sha256Digest>,
+    pub(super) ancestor_in_memory_revoked: BTreeSet<String>,
+    pub(super) ancestor_in_memory_revoked_digests: BTreeSet<Sha256Digest>,
     pub(super) ancestor_sequence_floor: u64,
     pub(super) ancestor_sequence_floor_digest: Option<Sha256Digest>,
     pub(super) ancestor_sequence_digests: BTreeMap<u64, Sha256Digest>,
     pub(super) ancestor_quarantined: Option<String>,
     pub(super) effective_quarantined: bool,
+}
+
+fn verify_revocation_checkpoint_monotonicity(
+    pinned: &RevocationArchiveCheckpoint,
+    candidate: &RevocationArchiveCheckpoint,
+) -> Result<(), PatchError> {
+    if candidate.archive_id != pinned.archive_id {
+        return Err(PatchError::RevocationArchiveFailed {
+            reason: "revocation archive identifier changed unexpectedly",
+        });
+    }
+    if candidate.tenant_id != pinned.tenant_id {
+        return Err(PatchError::TenantMismatch);
+    }
+    if candidate.channel_id != pinned.channel_id {
+        return Err(PatchError::RevocationArchiveFailed {
+            reason: "revocation archive checkpoint channel_id mismatch",
+        });
+    }
+    if candidate.generation < pinned.generation {
+        return Err(PatchError::RevocationArchiveFailed {
+            reason: "revocation archive checkpoint generation regressed",
+        });
+    }
+    if candidate.generation == pinned.generation && candidate != pinned {
+        return Err(PatchError::RevocationArchiveFailed {
+            reason: "revocation archive checkpoint mutated at unchanged generation",
+        });
+    }
+    if candidate.artifact_count < pinned.artifact_count
+        || candidate.digest_count < pinned.digest_count
+    {
+        return Err(PatchError::RevocationArchiveFailed {
+            reason: "revocation archive checkpoint entry count regressed",
+        });
+    }
+    Ok(())
+}
+
+fn load_verified_archived_revocations(
+    channel: &ReleaseChannel,
+    revocation_archive: Option<&dyn DurableRevocationArchive>,
+) -> Result<Option<RevocationArchiveSnapshot>, PatchError> {
+    let Some(pinned_cp) = &channel.revocation_archive_checkpoint else {
+        return Ok(None);
+    };
+    pinned_cp.validate(&channel.tenant_id, &channel.channel_id)?;
+    let Some(archive) = revocation_archive else {
+        return Err(PatchError::RevocationArchiveFailed {
+            reason: "channel pins a durable revocation archive checkpoint but no archive was supplied",
+        });
+    };
+    if archive.archive_id() != pinned_cp.archive_id {
+        return Err(PatchError::RevocationArchiveFailed {
+            reason: "supplied revocation archive identifier does not match channel pinned checkpoint",
+        });
+    }
+    let Some(live_cp) = archive.checkpoint(&channel.tenant_id, &channel.channel_id)? else {
+        return Err(PatchError::RevocationArchiveFailed {
+            reason: "durable revocation archive is missing checkpoint for pinned channel",
+        });
+    };
+    live_cp.validate(&channel.tenant_id, &channel.channel_id)?;
+    verify_revocation_checkpoint_monotonicity(pinned_cp, &live_cp)?;
+
+    let Some(exported) = archive.export_revocations(&channel.tenant_id, &channel.channel_id)?
+    else {
+        return Err(PatchError::RevocationArchiveFailed {
+            reason: "durable revocation archive is missing exported snapshot for pinned channel",
+        });
+    };
+    if exported.checkpoint != live_cp {
+        return Err(PatchError::RevocationArchiveFailed {
+            reason: "exported revocation snapshot checkpoint disagrees with live checkpoint",
+        });
+    }
+    let exported_artifacts_u64 = len_to_u64(
+        exported.revoked_artifacts.len(),
+        "exported revocation artifact count overflow",
+    )?;
+    let exported_digests_u64 = len_to_u64(
+        exported.revoked_content_digests.len(),
+        "exported revocation digest count overflow",
+    )?;
+    if exported_artifacts_u64 != live_cp.artifact_count
+        || exported_digests_u64 != live_cp.digest_count
+    {
+        return Err(PatchError::RevocationArchiveFailed {
+            reason: "exported revocation counts disagree with authenticated checkpoint",
+        });
+    }
+    let recomputed_state = compute_revocation_archive_state_digest(
+        &channel.tenant_id,
+        &channel.channel_id,
+        &exported.revoked_artifacts,
+        &exported.revoked_content_digests,
+    )?;
+    if recomputed_state != live_cp.state_digest {
+        return Err(PatchError::RevocationArchiveFailed {
+            reason: "exported revocation state digest disagrees with authenticated checkpoint",
+        });
+    }
+    if live_cp.generation == 1 {
+        let recomputed_history = compute_revocation_archive_history_digest(
+            &live_cp.archive_id,
+            &live_cp.tenant_id,
+            &live_cp.channel_id,
+            1,
+            None,
+            live_cp.artifact_count,
+            live_cp.digest_count,
+            live_cp.state_digest,
+        )?;
+        if recomputed_history != live_cp.history_digest {
+            return Err(PatchError::RevocationArchiveFailed {
+                reason: "revocation archive genesis history digest verification failed",
+            });
+        }
+    }
+    Ok(Some(exported))
 }
 
 pub(super) fn validate_channel_map_keys(
@@ -644,9 +1273,55 @@ fn record_sequence_digest(
     Ok(())
 }
 
-pub(super) fn resolve_channel_ancestry(
+fn record_sequence_digest_bounded(
+    map: &mut BTreeMap<u64, Sha256Digest>,
+    sequence: u64,
+    digest: Option<Sha256Digest>,
+) -> Result<(), PatchError> {
+    if sequence == 0 {
+        return Ok(());
+    }
+    let Some(digest) = digest else {
+        return Err(PatchError::SequenceDigestEquivocation);
+    };
+    if let Some(&existing) = map.get(&sequence) {
+        if existing != digest {
+            return Err(PatchError::SequenceDigestEquivocation);
+        }
+        return Ok(());
+    }
+    if map.len() >= MAX_CHANNEL_OBSERVED_SEQUENCE_DIGESTS {
+        return Err(PatchError::InvalidField {
+            field: "observed_sequence_digests",
+        });
+    }
+    map.insert(sequence, digest);
+    Ok(())
+}
+
+fn check_observed_sequence_capacity(
+    channel: &ReleaseChannel,
+    sequence: u64,
+    digest: Sha256Digest,
+) -> Result<(), PatchError> {
+    if let Some(&existing) = channel.observed_sequence_digests.get(&sequence) {
+        if existing != digest {
+            return Err(PatchError::SequenceDigestEquivocation);
+        }
+        return Ok(());
+    }
+    if channel.observed_sequence_digests.len() >= MAX_CHANNEL_OBSERVED_SEQUENCE_DIGESTS {
+        return Err(PatchError::InvalidField {
+            field: "observed_sequence_digests",
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn resolve_channel_ancestry_with_archive(
     channels: &BTreeMap<String, ReleaseChannel>,
     channel_id: &str,
+    revocation_archive: Option<&dyn DurableRevocationArchive>,
 ) -> Result<ResolvedChannelAncestry, PatchError> {
     validate_channel_map_keys(channels)?;
     let Some(target) = channels.get(channel_id) else {
@@ -655,17 +1330,31 @@ pub(super) fn resolve_channel_ancestry(
         });
     };
 
-    let mut effective_revoked = target.revoked_artifacts.clone();
-    effective_revoked.extend(target.pending_quarantined_artifacts.iter().cloned());
-    let mut effective_revoked_digests = target.revoked_content_digests.clone();
-    effective_revoked_digests.extend(target.pending_quarantined_digests.iter().copied());
-    let mut ancestor_revoked = BTreeSet::new();
-    let mut ancestor_revoked_digests = BTreeSet::new();
+    let mut in_memory_propagated_revoked = target.revoked_artifacts.clone();
+    in_memory_propagated_revoked.extend(target.pending_quarantined_artifacts.iter().cloned());
+    let mut in_memory_propagated_revoked_digests = target.revoked_content_digests.clone();
+    in_memory_propagated_revoked_digests.extend(target.pending_quarantined_digests.iter().copied());
+
+    let mut effective_revoked = in_memory_propagated_revoked.clone();
+    let mut effective_revoked_digests = in_memory_propagated_revoked_digests.clone();
+    if let Some(target_archived) = load_verified_archived_revocations(target, revocation_archive)? {
+        effective_revoked.extend(target_archived.revoked_artifacts);
+        effective_revoked_digests.extend(target_archived.revoked_content_digests);
+    }
+
+    let mut ancestor_in_memory_revoked = BTreeSet::new();
+    let mut ancestor_in_memory_revoked_digests = BTreeSet::new();
     let mut ancestor_quarantined: Option<String> = None;
     let mut effective_quarantined = target.revocation_quarantined;
     let mut ancestor_sequence_digests = BTreeMap::new();
+    let mut ancestor_floor_candidates = BTreeMap::new();
     record_sequence_digest(
         &mut ancestor_sequence_digests,
+        target.inherited_sequence_floor,
+        target.inherited_sequence_floor_digest,
+    )?;
+    record_sequence_digest(
+        &mut ancestor_floor_candidates,
         target.inherited_sequence_floor,
         target.inherited_sequence_floor_digest,
     )?;
@@ -694,14 +1383,26 @@ pub(super) fn resolve_channel_ancestry(
                 ancestor_quarantined = Some(parent.channel_id.clone());
             }
         }
-        ancestor_revoked.extend(parent.revoked_artifacts.iter().cloned());
-        ancestor_revoked.extend(parent.pending_quarantined_artifacts.iter().cloned());
-        ancestor_revoked_digests.extend(parent.revoked_content_digests.iter().copied());
-        ancestor_revoked_digests.extend(parent.pending_quarantined_digests.iter().copied());
+        ancestor_in_memory_revoked.extend(parent.revoked_artifacts.iter().cloned());
+        ancestor_in_memory_revoked.extend(parent.pending_quarantined_artifacts.iter().cloned());
+        ancestor_in_memory_revoked_digests.extend(parent.revoked_content_digests.iter().copied());
+        ancestor_in_memory_revoked_digests
+            .extend(parent.pending_quarantined_digests.iter().copied());
+        in_memory_propagated_revoked.extend(parent.revoked_artifacts.iter().cloned());
+        in_memory_propagated_revoked.extend(parent.pending_quarantined_artifacts.iter().cloned());
+        in_memory_propagated_revoked_digests.extend(parent.revoked_content_digests.iter().copied());
+        in_memory_propagated_revoked_digests
+            .extend(parent.pending_quarantined_digests.iter().copied());
         effective_revoked.extend(parent.revoked_artifacts.iter().cloned());
         effective_revoked.extend(parent.pending_quarantined_artifacts.iter().cloned());
         effective_revoked_digests.extend(parent.revoked_content_digests.iter().copied());
         effective_revoked_digests.extend(parent.pending_quarantined_digests.iter().copied());
+        if let Some(parent_archived) =
+            load_verified_archived_revocations(parent, revocation_archive)?
+        {
+            effective_revoked.extend(parent_archived.revoked_artifacts);
+            effective_revoked_digests.extend(parent_archived.revoked_content_digests);
+        }
         record_sequence_digest(
             &mut ancestor_sequence_digests,
             parent.pinned_catalog_sequence,
@@ -712,18 +1413,33 @@ pub(super) fn resolve_channel_ancestry(
             parent.inherited_sequence_floor,
             parent.inherited_sequence_floor_digest,
         )?;
+        for (&seq, &digest) in &parent.observed_sequence_digests {
+            record_sequence_digest(&mut ancestor_sequence_digests, seq, Some(digest))?;
+        }
+        record_sequence_digest(
+            &mut ancestor_floor_candidates,
+            parent.pinned_catalog_sequence,
+            parent.pinned_catalog_digest,
+        )?;
+        record_sequence_digest(
+            &mut ancestor_floor_candidates,
+            parent.inherited_sequence_floor,
+            parent.inherited_sequence_floor_digest,
+        )?;
         cursor = parent;
     }
 
-    let (ancestor_sequence_floor, ancestor_sequence_floor_digest) = ancestor_sequence_digests
+    let (ancestor_sequence_floor, ancestor_sequence_floor_digest) = ancestor_floor_candidates
         .last_key_value()
         .map_or((0, None), |(&seq, &digest)| (seq, Some(digest)));
 
     Ok(ResolvedChannelAncestry {
         effective_revoked,
         effective_revoked_digests,
-        ancestor_revoked,
-        ancestor_revoked_digests,
+        in_memory_propagated_revoked,
+        in_memory_propagated_revoked_digests,
+        ancestor_in_memory_revoked,
+        ancestor_in_memory_revoked_digests,
         ancestor_sequence_floor,
         ancestor_sequence_floor_digest,
         ancestor_sequence_digests,
@@ -801,6 +1517,9 @@ pub(super) fn check_tenant_sequence_digest_consistency(
             ch.inherited_sequence_floor,
             ch.inherited_sequence_floor_digest,
         )?;
+        for (&seq, &digest) in &ch.observed_sequence_digests {
+            record_sequence_digest(&mut tenant_sequence_digests, seq, Some(digest))?;
+        }
     }
     record_sequence_digest(
         &mut tenant_sequence_digests,
@@ -902,7 +1621,33 @@ pub fn promote_channel_pointer(
     now_secs: i64,
     waivers: &[VerifiedEmergencyAgeWaiver],
 ) -> Result<Vec<String>, PatchError> {
-    let ancestry = resolve_channel_ancestry(channels, channel_id)?;
+    promote_channel_pointer_with_archive(
+        channels,
+        channel_id,
+        target_snapshot,
+        now_secs,
+        waivers,
+        None,
+    )
+}
+
+/// Archive-aware variant of [`promote_channel_pointer`] consulting an optional
+/// [`DurableRevocationArchive`] whenever `channel_id` or any ancestor pins an archived revocation
+/// checkpoint.
+///
+/// # Errors
+///
+/// Returns [`PatchError`] atomically without mutating `channels` on any validation, archive,
+/// hierarchy, sequence, equivocation, revocation, or release-age failure.
+pub fn promote_channel_pointer_with_archive(
+    channels: &mut BTreeMap<String, ReleaseChannel>,
+    channel_id: &str,
+    target_snapshot: &VerifiedCatalogSnapshot,
+    now_secs: i64,
+    waivers: &[VerifiedEmergencyAgeWaiver],
+    revocation_archive: Option<&dyn DurableRevocationArchive>,
+) -> Result<Vec<String>, PatchError> {
+    let ancestry = resolve_channel_ancestry_with_archive(channels, channel_id, revocation_archive)?;
     let descendants = collect_descendants_fail_closed(channels, channel_id)?;
 
     let snap = target_snapshot.snapshot();
@@ -938,6 +1683,12 @@ pub fn promote_channel_pointer(
         snap.catalog_sequence,
         snap.catalog_digest,
     )?;
+    check_observed_sequence_capacity(channel, snap.catalog_sequence, snap.catalog_digest)?;
+    for desc_id in &descendants {
+        if let Some(desc_ch) = channels.get(desc_id) {
+            check_observed_sequence_capacity(desc_ch, snap.catalog_sequence, snap.catalog_digest)?;
+        }
+    }
     let waiver_index = index_verified_waivers(
         waivers,
         &channel.tenant_id,
@@ -962,7 +1713,7 @@ pub fn promote_channel_pointer(
     }
 
     let mut effective_revoked_digests = ancestry.effective_revoked_digests;
-    effective_revoked_digests.extend(newly_revoked_digests);
+    effective_revoked_digests.extend(newly_revoked_digests.iter().copied());
 
     for artifact in snap.artifacts.values() {
         if artifact.revoked {
@@ -987,23 +1738,25 @@ pub fn promote_channel_pointer(
         })?;
     }
 
-    let mut merged_revoked = ancestry.effective_revoked;
+    let mut propagated_revoked = ancestry.in_memory_propagated_revoked;
     for artifact_id in newly_revoked {
-        merged_revoked.insert(artifact_id);
+        propagated_revoked.insert(artifact_id);
     }
+    let mut propagated_revoked_digests = ancestry.in_memory_propagated_revoked_digests;
+    propagated_revoked_digests.extend(newly_revoked_digests);
     check_revocation_union_bounds(
         &channel.revoked_artifacts,
-        &merged_revoked,
+        &propagated_revoked,
         &channel.revoked_content_digests,
-        &effective_revoked_digests,
+        &propagated_revoked_digests,
     )?;
     for desc_id in &descendants {
         if let Some(desc_ch) = channels.get(desc_id) {
             check_revocation_union_bounds(
                 &desc_ch.revoked_artifacts,
-                &merged_revoked,
+                &propagated_revoked,
                 &desc_ch.revoked_content_digests,
-                &effective_revoked_digests,
+                &propagated_revoked_digests,
             )?;
         }
     }
@@ -1012,15 +1765,18 @@ pub fn promote_channel_pointer(
     if let Some(target_ch) = channels.get_mut(channel_id) {
         target_ch
             .revoked_artifacts
-            .extend(merged_revoked.iter().cloned());
+            .extend(propagated_revoked.iter().cloned());
         target_ch
             .revoked_content_digests
-            .extend(effective_revoked_digests.iter().copied());
+            .extend(propagated_revoked_digests.iter().copied());
         target_ch.inherited_sequence_floor = ancestry.ancestor_sequence_floor;
         target_ch.inherited_sequence_floor_digest = ancestry.ancestor_sequence_floor_digest;
         target_ch.pinned_snapshot_id = snap.snapshot_id.clone();
         target_ch.pinned_catalog_digest = Some(snap.catalog_digest);
         target_ch.pinned_catalog_sequence = snap.catalog_sequence;
+        target_ch
+            .observed_sequence_digests
+            .insert(snap.catalog_sequence, snap.catalog_digest);
     }
 
     let mut affected = Vec::with_capacity(1 + descendants.len());
@@ -1029,10 +1785,10 @@ pub fn promote_channel_pointer(
         if let Some(desc_ch) = channels.get_mut(&desc_id) {
             desc_ch
                 .revoked_artifacts
-                .extend(merged_revoked.iter().cloned());
+                .extend(propagated_revoked.iter().cloned());
             desc_ch
                 .revoked_content_digests
-                .extend(effective_revoked_digests.iter().copied());
+                .extend(propagated_revoked_digests.iter().copied());
             let (next_floor, next_digest) = core::cmp::max_by_key(
                 (
                     desc_ch.inherited_sequence_floor,
@@ -1043,6 +1799,9 @@ pub fn promote_channel_pointer(
             );
             desc_ch.inherited_sequence_floor = next_floor;
             desc_ch.inherited_sequence_floor_digest = next_digest;
+            desc_ch
+                .observed_sequence_digests
+                .insert(snap.catalog_sequence, snap.catalog_digest);
             affected.push(desc_id);
         }
     }
@@ -1351,7 +2110,54 @@ pub fn rotate_channel_revocation_epoch(
     retained_emergency_artifacts: &BTreeSet<String>,
     retained_emergency_digests: &BTreeSet<Sha256Digest>,
 ) -> Result<Vec<String>, PatchError> {
-    let ancestry = resolve_channel_ancestry(channels, channel_id)?;
+    rotate_channel_revocation_epoch_with_archive(
+        channels,
+        channel_id,
+        target_snapshot,
+        now_secs,
+        waivers,
+        retained_emergency_artifacts,
+        retained_emergency_digests,
+        None,
+    )
+}
+
+/// Rotate the revocation epoch of `channel_id` onto a clean superseding `target_snapshot`,
+/// optionally persisting and cryptographically verifying full historical + own + pending
+/// revocation coverage inside `revocation_archive` before bounding the in-memory working sets and
+/// atomically clearing revocation quarantine.
+///
+/// When `revocation_archive` is `Some(archive)`, channels quarantined due to true capacity
+/// overflow (`> MAX_CHANNEL_REVOKED_ARTIFACTS` or `> MAX_CHANNEL_REVOKED_CONTENT_DIGESTS`) recover
+/// cleanly without dropping any revocation: the complete union of prior archived, ancestor, own,
+/// pending quarantine, retained emergency, and snapshot tombstone revocations is atomically
+/// committed to `archive`, re-read and verified by state and history-chain digest, pinned on
+/// `channel_id`'s [`RevocationArchiveCheckpoint`], and subsequently enforced by every archive-aware
+/// promotion, offline import, eligibility, SLA, and anchored restore operation.
+///
+/// # Errors
+///
+/// Returns [`PatchError`] atomically without mutating `channels` if hierarchy/tenant/freshness/
+/// sequence/equivocation/waiver/release-age/archive checks fail, an upstream ancestor is still
+/// quarantined, `retained_emergency_artifacts` contains an invalid ID, any non-revoked artifact in
+/// `target_snapshot` matches a prior or retained revocation, any required revocation is omitted
+/// when rotating without an archive, the compacted working set exceeds capacity bounds, or
+/// `revocation_epoch` / archive generation would overflow `u64::MAX`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "archive-aware rotation mirrors rotate_channel_revocation_epoch with one optional archive handle"
+)]
+pub fn rotate_channel_revocation_epoch_with_archive(
+    channels: &mut BTreeMap<String, ReleaseChannel>,
+    channel_id: &str,
+    target_snapshot: &VerifiedCatalogSnapshot,
+    now_secs: i64,
+    waivers: &[VerifiedEmergencyAgeWaiver],
+    retained_emergency_artifacts: &BTreeSet<String>,
+    retained_emergency_digests: &BTreeSet<Sha256Digest>,
+    revocation_archive: Option<&dyn DurableRevocationArchive>,
+) -> Result<Vec<String>, PatchError> {
+    let ancestry = resolve_channel_ancestry_with_archive(channels, channel_id, revocation_archive)?;
     let descendants = collect_descendants_fail_closed(channels, channel_id)?;
     if let Some(quarantined_ancestor) = ancestry.ancestor_quarantined {
         return Err(PatchError::ChannelRevocationQuarantined {
@@ -1399,6 +2205,12 @@ pub fn rotate_channel_revocation_epoch(
         snap.catalog_sequence,
         snap.catalog_digest,
     )?;
+    check_observed_sequence_capacity(channel, snap.catalog_sequence, snap.catalog_digest)?;
+    for desc_id in &descendants {
+        if let Some(desc_ch) = channels.get(desc_id) {
+            check_observed_sequence_capacity(desc_ch, snap.catalog_sequence, snap.catalog_digest)?;
+        }
+    }
     let waiver_index = index_verified_waivers(
         waivers,
         &channel.tenant_id,
@@ -1424,6 +2236,7 @@ pub fn rotate_channel_revocation_epoch(
 
     let mut forbidden_artifacts = ancestry.effective_revoked;
     forbidden_artifacts.extend(retained_emergency_artifacts.iter().cloned());
+    forbidden_artifacts.extend(newly_revoked.iter().cloned());
     let mut forbidden_digests = ancestry.effective_revoked_digests;
     forbidden_digests.extend(retained_emergency_digests.iter().copied());
     forbidden_digests.extend(newly_revoked_digests.iter().copied());
@@ -1451,50 +2264,174 @@ pub fn rotate_channel_revocation_epoch(
         })?;
     }
 
-    let mut compacted_artifacts = ancestry.ancestor_revoked;
-    compacted_artifacts.extend(retained_emergency_artifacts.iter().cloned());
-    compacted_artifacts.extend(newly_revoked);
-    for required_art in channel
-        .revoked_artifacts
-        .iter()
-        .chain(channel.pending_quarantined_artifacts.iter())
-    {
-        if !compacted_artifacts.contains(required_art) {
-            return Err(PatchError::ArtifactRevoked {
-                artifact_id: required_art.clone(),
-            });
-        }
-    }
-    if compacted_artifacts.len() > MAX_CHANNEL_REVOKED_ARTIFACTS {
-        return Err(PatchError::InvalidField {
-            field: "revoked_artifacts",
-        });
-    }
-
-    let mut compacted_digests = ancestry.ancestor_revoked_digests;
-    compacted_digests.extend(retained_emergency_digests.iter().copied());
-    compacted_digests.extend(newly_revoked_digests);
-    for required_dig in channel
-        .revoked_content_digests
-        .iter()
-        .chain(channel.pending_quarantined_digests.iter())
-    {
-        if !compacted_digests.contains(required_dig) {
-            return Err(PatchError::RevokedContentDigestMissing {
-                content_digest: *required_dig,
-            });
-        }
-    }
-    if compacted_digests.len() > MAX_CHANNEL_REVOKED_CONTENT_DIGESTS {
-        return Err(PatchError::InvalidField {
-            field: "revoked_content_digests",
-        });
-    }
-
     let next_epoch = channel
         .revocation_epoch
         .checked_add(1)
         .ok_or(PatchError::EpochExhausted)?;
+
+    let (compacted_artifacts, compacted_digests, next_archive_checkpoint) = if let Some(archive) =
+        revocation_archive
+    {
+        let mut working_artifacts = retained_emergency_artifacts.clone();
+        working_artifacts.extend(newly_revoked);
+        if working_artifacts.len() > MAX_CHANNEL_REVOKED_ARTIFACTS {
+            return Err(PatchError::InvalidField {
+                field: "revoked_artifacts",
+            });
+        }
+        let mut working_digests = retained_emergency_digests.clone();
+        working_digests.extend(newly_revoked_digests);
+        if working_digests.len() > MAX_CHANNEL_REVOKED_CONTENT_DIGESTS {
+            return Err(PatchError::InvalidField {
+                field: "revoked_content_digests",
+            });
+        }
+
+        if !is_valid_catalog_id(archive.archive_id()) {
+            return Err(PatchError::RevocationArchiveFailed {
+                reason: "durable revocation archive identifier is invalid",
+            });
+        }
+        let expected_prev = channel.revocation_archive_checkpoint.as_ref();
+        if let Some(prev) = expected_prev
+            && prev.archive_id != archive.archive_id()
+        {
+            return Err(PatchError::RevocationArchiveFailed {
+                reason: "durable revocation archive identifier disagrees with channel checkpoint",
+            });
+        }
+        let expected_generation = match expected_prev {
+            Some(prev) => prev
+                .generation
+                .checked_add(1)
+                .ok_or(PatchError::EpochExhausted)?,
+            None => 1,
+        };
+
+        let committed_cp = archive.commit_revocations(
+            &channel.tenant_id,
+            &channel.channel_id,
+            expected_prev,
+            &forbidden_artifacts,
+            &forbidden_digests,
+        )?;
+        committed_cp.validate(&channel.tenant_id, &channel.channel_id)?;
+        if committed_cp.archive_id != archive.archive_id()
+            || committed_cp.generation != expected_generation
+        {
+            return Err(PatchError::RevocationArchiveFailed {
+                reason: "committed revocation archive checkpoint identity or generation mismatch",
+            });
+        }
+        let Some(live_cp) = archive.checkpoint(&channel.tenant_id, &channel.channel_id)? else {
+            return Err(PatchError::RevocationArchiveFailed {
+                reason: "revocation archive checkpoint missing immediately after commit",
+            });
+        };
+        if live_cp != committed_cp {
+            return Err(PatchError::RevocationArchiveFailed {
+                reason: "live revocation archive checkpoint disagrees with committed checkpoint",
+            });
+        }
+        let Some(exported) = archive.export_revocations(&channel.tenant_id, &channel.channel_id)?
+        else {
+            return Err(PatchError::RevocationArchiveFailed {
+                reason: "revocation archive export missing immediately after commit",
+            });
+        };
+        if exported.checkpoint != committed_cp {
+            return Err(PatchError::RevocationArchiveFailed {
+                reason: "exported revocation snapshot checkpoint disagrees with committed checkpoint",
+            });
+        }
+        let exported_art_count = len_to_u64(
+            exported.revoked_artifacts.len(),
+            "exported revocation artifact count overflow",
+        )?;
+        let exported_dig_count = len_to_u64(
+            exported.revoked_content_digests.len(),
+            "exported revocation digest count overflow",
+        )?;
+        if exported_art_count != committed_cp.artifact_count
+            || exported_dig_count != committed_cp.digest_count
+            || !forbidden_artifacts.is_subset(&exported.revoked_artifacts)
+            || !forbidden_digests.is_subset(&exported.revoked_content_digests)
+        {
+            return Err(PatchError::RevocationArchiveFailed {
+                reason: "revocation archive export does not prove complete historical coverage",
+            });
+        }
+        let expected_state = compute_revocation_archive_state_digest(
+            &channel.tenant_id,
+            &channel.channel_id,
+            &exported.revoked_artifacts,
+            &exported.revoked_content_digests,
+        )?;
+        let expected_history = compute_revocation_archive_history_digest(
+            &committed_cp.archive_id,
+            &channel.tenant_id,
+            &channel.channel_id,
+            expected_generation,
+            expected_prev.map(|prev| prev.history_digest),
+            committed_cp.artifact_count,
+            committed_cp.digest_count,
+            expected_state,
+        )?;
+        if committed_cp.state_digest != expected_state
+            || committed_cp.history_digest != expected_history
+        {
+            return Err(PatchError::RevocationArchiveFailed {
+                reason: "revocation archive state or history digest verification failed",
+            });
+        }
+        (working_artifacts, working_digests, Some(committed_cp))
+    } else {
+        let mut in_mem_artifacts = ancestry.ancestor_in_memory_revoked;
+        in_mem_artifacts.extend(retained_emergency_artifacts.iter().cloned());
+        in_mem_artifacts.extend(newly_revoked);
+        for required_art in channel
+            .revoked_artifacts
+            .iter()
+            .chain(channel.pending_quarantined_artifacts.iter())
+        {
+            if !in_mem_artifacts.contains(required_art) {
+                return Err(PatchError::ArtifactRevoked {
+                    artifact_id: required_art.clone(),
+                });
+            }
+        }
+        if in_mem_artifacts.len() > MAX_CHANNEL_REVOKED_ARTIFACTS {
+            return Err(PatchError::InvalidField {
+                field: "revoked_artifacts",
+            });
+        }
+
+        let mut in_mem_digests = ancestry.ancestor_in_memory_revoked_digests;
+        in_mem_digests.extend(retained_emergency_digests.iter().copied());
+        in_mem_digests.extend(newly_revoked_digests);
+        for required_dig in channel
+            .revoked_content_digests
+            .iter()
+            .chain(channel.pending_quarantined_digests.iter())
+        {
+            if !in_mem_digests.contains(required_dig) {
+                return Err(PatchError::RevokedContentDigestMissing {
+                    content_digest: *required_dig,
+                });
+            }
+        }
+        if in_mem_digests.len() > MAX_CHANNEL_REVOKED_CONTENT_DIGESTS {
+            return Err(PatchError::InvalidField {
+                field: "revoked_content_digests",
+            });
+        }
+        (
+            in_mem_artifacts,
+            in_mem_digests,
+            channel.revocation_archive_checkpoint.clone(),
+        )
+    };
+
     let promoted_floor = snap.catalog_sequence;
 
     if let Some(target_ch) = channels.get_mut(channel_id) {
@@ -1502,6 +2439,7 @@ pub fn rotate_channel_revocation_epoch(
         target_ch.revoked_content_digests = compacted_digests.clone();
         target_ch.pending_quarantined_artifacts.clear();
         target_ch.pending_quarantined_digests.clear();
+        target_ch.revocation_archive_checkpoint = next_archive_checkpoint;
         target_ch.revocation_epoch = next_epoch;
         target_ch.revocation_quarantined = false;
         target_ch.inherited_sequence_floor = ancestry.ancestor_sequence_floor;
@@ -1509,6 +2447,9 @@ pub fn rotate_channel_revocation_epoch(
         target_ch.pinned_snapshot_id = snap.snapshot_id.clone();
         target_ch.pinned_catalog_digest = Some(snap.catalog_digest);
         target_ch.pinned_catalog_sequence = snap.catalog_sequence;
+        target_ch
+            .observed_sequence_digests
+            .insert(snap.catalog_sequence, snap.catalog_digest);
     }
 
     let mut affected = Vec::with_capacity(1 + descendants.len());
@@ -1526,6 +2467,9 @@ pub fn rotate_channel_revocation_epoch(
             desc_ch.inherited_sequence_floor = next_floor;
             desc_ch.inherited_sequence_floor_digest = next_digest;
             desc_ch.revocation_epoch = desc_ch.revocation_epoch.max(next_epoch);
+            desc_ch
+                .observed_sequence_digests
+                .insert(snap.catalog_sequence, snap.catalog_digest);
 
             if check_revocation_union_bounds(
                 &desc_ch.revoked_artifacts,

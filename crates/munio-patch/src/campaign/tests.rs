@@ -13482,3 +13482,681 @@ fn restore_retired_markers_monotonic_merge_and_fresh_ledger_stale_snapshot_bound
     );
     Ok(())
 }
+
+#[test]
+fn anchor_coverage_pins_checkpoint_before_discarding_local_continuity() -> Result<(), PatchError> {
+    use std::sync::Mutex;
+
+    struct RollbackableAnchor {
+        inner: InMemoryDurableRetiredFloorAnchor,
+        forced_checkpoint: Mutex<Option<Option<DurableFloorAnchorCheckpoint>>>,
+    }
+
+    impl RollbackableAnchor {
+        fn new(id: &str) -> Result<Self, PatchError> {
+            Ok(Self {
+                inner: InMemoryDurableRetiredFloorAnchor::with_anchor_id(id)?,
+                forced_checkpoint: Mutex::new(None),
+            })
+        }
+    }
+
+    impl DurableRetiredFloorAnchor for RollbackableAnchor {
+        fn anchor_id(&self) -> &str {
+            self.inner.anchor_id()
+        }
+
+        fn anchored_floor(
+            &self,
+            tenant_id: &TenantId,
+            campaign_id: &str,
+        ) -> Result<Option<u64>, PatchError> {
+            self.inner.anchored_floor(tenant_id, campaign_id)
+        }
+
+        fn anchor_checkpoint(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<DurableFloorAnchorCheckpoint>, PatchError> {
+            if let Ok(guard) = self.forced_checkpoint.lock()
+                && let Some(ref forced) = *guard
+            {
+                return Ok(forced.clone());
+            }
+            self.inner.anchor_checkpoint(tenant_id)
+        }
+
+        fn verify_checkpoint_continuity(
+            &self,
+            tenant_id: &TenantId,
+            expected: &DurableFloorAnchorCheckpoint,
+        ) -> Result<bool, PatchError> {
+            self.inner.verify_checkpoint_continuity(tenant_id, expected)
+        }
+
+        fn export_tenant_floors(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<ExportedTenantFloors>, PatchError> {
+            self.inner.export_tenant_floors(tenant_id)
+        }
+
+        fn seal_reclaimed_floors(
+            &self,
+            tenant_id: &TenantId,
+            entries: &[(String, u64)],
+        ) -> Result<DurableFloorAnchorCheckpoint, PatchError> {
+            self.inner.seal_reclaimed_floors(tenant_id, entries)
+        }
+    }
+
+    let t = TenantId::from_bytes([0x91; 16]);
+    let t2 = TenantId::from_bytes([0x92; 16]);
+    let digest = Sha256Digest::from_bytes([0x41; 32]);
+    let archive1 = Arc::new(TestRetiredArchive::new());
+    archive1.insert(t.clone(), "camp-unpinned", 4);
+    let anchor_a = Arc::new(RollbackableAnchor::new("anchor-a")?);
+    let sealed_cp = anchor_a
+        .inner
+        .seal_reclaimed_floors(&t, &[(String::from("camp-unpinned"), 4)])?;
+
+    // Fresh ledger has NO recorded checkpoint for tenant `t`, yet attaches Archive 1 and Anchor A.
+    let mut ledger = EndpointExecutionLedger::new()
+        .with_retired_campaign_archive(Arc::clone(&archive1) as Arc<dyn RetiredCampaignArchive>)?
+        .with_durable_floor_anchor(Arc::clone(&anchor_a) as Arc<dyn DurableRetiredFloorAnchor>)?;
+    assert_eq!(ledger.durable_floor_anchor_checkpoint(&t), None);
+
+    // Record local retired marker and reclaim under initially unrecorded anchor coverage.
+    ledger.record_retired_revision_high_water_mark(t.clone(), "camp-unpinned", 4)?;
+    assert_eq!(
+        ledger.reclaim_archived_retired_markers(&[(t.clone(), String::from("camp-unpinned"))])?,
+        1
+    );
+    // The verified checkpoint MUST now be pinned before discarding the local marker.
+    assert_eq!(ledger.durable_floor_anchor_checkpoint(&t), Some(&sealed_cp));
+    assert_eq!(ledger.reclaimed_watermark_count(), 0);
+    assert_eq!(ledger.retired_campaign_count(), 0);
+
+    // Unchanged Archive 1 + Anchor A still reject re-admission of revision <= 4.
+    let stale_rev =
+        build_active_campaign_with_params("camp-unpinned", 4, t.clone(), digest, &["ep-1"])?;
+    assert_eq!(
+        ledger.admit_campaign(&stale_rev, 1),
+        Err(PatchError::CampaignRevisionRetired {
+            campaign_id: String::from("camp-unpinned"),
+            presented_revision: 4,
+            retired_high_water_mark: 4,
+        })
+    );
+
+    // Replacing Anchor A with a different anchor identity lacking the floor is REJECTED.
+    let anchor_b = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
+        "anchor-b",
+    )?);
+    assert!(matches!(
+        ledger.set_durable_floor_anchor(anchor_b),
+        Err(PatchError::RetiredCampaignArchiveFailed { .. })
+    ));
+
+    // Replacing Archive 1 with an empty archive lacking the floor is REJECTED.
+    let empty_archive = Arc::new(TestRetiredArchive::new());
+    assert!(matches!(
+        ledger.set_retired_campaign_archive(empty_archive),
+        Err(PatchError::RetiredCampaignArchiveFailed { .. })
+    ));
+
+    // Rolling back Anchor A to None (or lower generation) is REJECTED even if Archive 1 is untouched.
+    if let Ok(mut guard) = anchor_a.forced_checkpoint.lock() {
+        *guard = Some(None);
+    }
+    assert!(matches!(
+        ledger.admit_campaign(&stale_rev, 1),
+        Err(PatchError::RetiredCampaignArchiveFailed { .. })
+    ));
+    if let Ok(mut guard) = anchor_a.forced_checkpoint.lock() {
+        *guard = None;
+    }
+    // Restoring honest Anchor A resumes normal retired-revision rejection.
+    assert!(matches!(
+        ledger.admit_campaign(&stale_rev, 1),
+        Err(PatchError::CampaignRevisionRetired { .. })
+    ));
+
+    // When max_anchored_tenants is saturated by another tenant, unrecorded coverage for `t`
+    // MUST NOT discard local continuity; it retains a local reclaimed_watermarks floor instead.
+    let anchor_cap = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
+        "anchor-cap",
+    )?);
+    let _ = anchor_cap.seal_reclaimed_floors(&t2, &[(String::from("camp-t2"), 2)])?;
+    let _ = anchor_cap.seal_reclaimed_floors(&t, &[(String::from("camp-unpinned"), 4)])?;
+    let archive_cap = Arc::new(TestRetiredArchive::new());
+    archive_cap.insert(t2.clone(), "camp-t2", 2);
+    archive_cap.insert(t.clone(), "camp-unpinned", 4);
+    let mut bounded = EndpointExecutionLedger::new()
+        .with_max_anchored_tenants(1)?
+        .with_retired_campaign_archive(Arc::clone(&archive_cap) as Arc<dyn RetiredCampaignArchive>)?
+        .with_durable_floor_anchor(Arc::clone(&anchor_cap) as Arc<dyn DurableRetiredFloorAnchor>)?;
+    // Pin t2 first (fills max_anchored_tenants == 1).
+    assert_eq!(
+        bounded.effective_retired_revision_high_water_mark(&t2, "camp-t2")?,
+        Some(2)
+    );
+    assert_eq!(bounded.anchored_tenant_count(), 1);
+    assert_eq!(
+        bounded.last_watermark_persistence_outcome(),
+        WatermarkPersistenceOutcome::CoveredByDurableAnchor
+    );
+    // Now reclaim for unrecorded tenant `t`: cannot pin checkpoint, so retains local floor!
+    bounded.record_retired_revision_high_water_mark(t.clone(), "camp-unpinned", 4)?;
+    assert_eq!(
+        bounded.reclaim_archived_retired_markers(&[(t.clone(), String::from("camp-unpinned"))])?,
+        1
+    );
+    assert_eq!(bounded.durable_floor_anchor_checkpoint(&t), None);
+    assert_eq!(bounded.reclaimed_watermark_count(), 1);
+    assert_eq!(bounded.tenant_reclaimed_watermark_count(&t), 1);
+    Ok(())
+}
+
+#[test]
+fn verified_anchor_floor_cache_avoids_repeated_full_exports_while_catching_rollback_and_dishonesty()
+-> Result<(), PatchError> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingAnchor {
+        inner: InMemoryDurableRetiredFloorAnchor,
+        export_calls: AtomicUsize,
+        lie_floor: Mutex<Option<Option<u64>>>,
+        tamper_state_digest: Mutex<bool>,
+        rollback_to_prev: Mutex<Option<DurableFloorAnchorCheckpoint>>,
+    }
+
+    impl CountingAnchor {
+        fn new(id: &str) -> Result<Self, PatchError> {
+            Ok(Self {
+                inner: InMemoryDurableRetiredFloorAnchor::with_anchor_id(id)?,
+                export_calls: AtomicUsize::new(0),
+                lie_floor: Mutex::new(None),
+                tamper_state_digest: Mutex::new(false),
+                rollback_to_prev: Mutex::new(None),
+            })
+        }
+    }
+
+    impl DurableRetiredFloorAnchor for CountingAnchor {
+        fn anchor_id(&self) -> &str {
+            self.inner.anchor_id()
+        }
+
+        fn anchored_floor(
+            &self,
+            tenant_id: &TenantId,
+            campaign_id: &str,
+        ) -> Result<Option<u64>, PatchError> {
+            if let Ok(guard) = self.lie_floor.lock()
+                && let Some(forced) = *guard
+            {
+                return Ok(forced);
+            }
+            self.inner.anchored_floor(tenant_id, campaign_id)
+        }
+
+        fn anchor_checkpoint(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<DurableFloorAnchorCheckpoint>, PatchError> {
+            if let Ok(guard) = self.rollback_to_prev.lock()
+                && let Some(ref prev) = *guard
+            {
+                return Ok(Some(prev.clone()));
+            }
+            let mut cp = self.inner.anchor_checkpoint(tenant_id)?;
+            if let Some(ref mut c) = cp
+                && self.tamper_state_digest.lock().is_ok_and(|g| *g)
+            {
+                c.floors_state_digest = Sha256Digest::from_bytes([0xBB; 32]);
+            }
+            Ok(cp)
+        }
+
+        fn verify_checkpoint_continuity(
+            &self,
+            tenant_id: &TenantId,
+            expected: &DurableFloorAnchorCheckpoint,
+        ) -> Result<bool, PatchError> {
+            self.inner.verify_checkpoint_continuity(tenant_id, expected)
+        }
+
+        fn export_tenant_floors(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<ExportedTenantFloors>, PatchError> {
+            self.export_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.export_tenant_floors(tenant_id)
+        }
+
+        fn seal_reclaimed_floors(
+            &self,
+            tenant_id: &TenantId,
+            entries: &[(String, u64)],
+        ) -> Result<DurableFloorAnchorCheckpoint, PatchError> {
+            self.inner.seal_reclaimed_floors(tenant_id, entries)
+        }
+    }
+
+    let t = TenantId::from_bytes([0x93; 16]);
+    let digest = Sha256Digest::from_bytes([0x43; 32]);
+    let archive = Arc::new(TestRetiredArchive::new());
+    archive.insert(t.clone(), "camp-c1", 3);
+    archive.insert(t.clone(), "camp-c2", 5);
+    let anchor = Arc::new(CountingAnchor::new("anchor-cache")?);
+
+    let mut ledger = EndpointExecutionLedger::new()
+        .with_retired_campaign_archive(Arc::clone(&archive) as Arc<dyn RetiredCampaignArchive>)?
+        .with_durable_floor_anchor(Arc::clone(&anchor) as Arc<dyn DurableRetiredFloorAnchor>)?;
+    ledger.record_retired_revision_high_water_mark(t.clone(), "camp-c1", 3)?;
+    let _ = ledger.reclaim_archived_retired_markers(&[(t.clone(), String::from("camp-c1"))])?;
+    assert_eq!(
+        ledger.offload_reclaimed_watermarks_to_durable_anchor(&[(
+            t.clone(),
+            String::from("camp-c1"),
+        )])?,
+        1
+    );
+    let cp_gen1 =
+        ledger
+            .durable_floor_anchor_checkpoint(&t)
+            .cloned()
+            .ok_or(PatchError::InvalidField {
+                field: "checkpoint",
+            })?;
+
+    // Offload already populated the verified cache; 10 repeated checks do ZERO additional exports!
+    let exports_after_offload = anchor.export_calls.load(Ordering::SeqCst);
+    for _ in 0..10 {
+        assert_eq!(
+            ledger.effective_retired_revision_high_water_mark(&t, "camp-c1")?,
+            Some(3)
+        );
+        let stale = build_active_campaign_with_params("camp-c1", 2, t.clone(), digest, &["ep-1"])?;
+        assert!(matches!(
+            ledger.admit_campaign(&stale, 1),
+            Err(PatchError::CampaignRevisionRetired { .. })
+        ));
+    }
+    assert_eq!(
+        anchor.export_calls.load(Ordering::SeqCst),
+        exports_after_offload
+    );
+
+    // Dishonest point read at unchanged checkpoint is STILL rejected immediately!
+    if let Ok(mut guard) = anchor.lie_floor.lock() {
+        *guard = Some(Some(1));
+    }
+    assert_eq!(
+        ledger.effective_retired_revision_high_water_mark(&t, "camp-c1"),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor floor lookup disagreed with verified exported state",
+        })
+    );
+    if let Ok(mut guard) = anchor.lie_floor.lock() {
+        *guard = None;
+    }
+
+    // Same generation with tampered floors_state_digest is STILL rejected immediately!
+    if let Ok(mut guard) = anchor.tamper_state_digest.lock() {
+        *guard = true;
+    }
+    assert!(matches!(
+        ledger.effective_retired_revision_high_water_mark(&t, "camp-c1"),
+        Err(PatchError::RetiredCampaignArchiveFailed { .. })
+    ));
+    if let Ok(mut guard) = anchor.tamper_state_digest.lock() {
+        *guard = false;
+    }
+
+    // Honest advancement to generation 2 causes exactly 1 fresh export, then steady-state caching!
+    let _ = anchor
+        .inner
+        .seal_reclaimed_floors(&t, &[(String::from("camp-c2"), 5)])?;
+    let exports_before_adv = anchor.export_calls.load(Ordering::SeqCst);
+    assert_eq!(
+        ledger.effective_retired_revision_high_water_mark(&t, "camp-c2")?,
+        Some(5)
+    );
+    assert_eq!(
+        anchor.export_calls.load(Ordering::SeqCst),
+        exports_before_adv + 1
+    );
+    for _ in 0..5 {
+        assert_eq!(
+            ledger.effective_retired_revision_high_water_mark(&t, "camp-c2")?,
+            Some(5)
+        );
+    }
+    assert_eq!(
+        anchor.export_calls.load(Ordering::SeqCst),
+        exports_before_adv + 1
+    );
+
+    // Rollback back to generation 1 is rejected fail-closed!
+    if let Ok(mut guard) = anchor.rollback_to_prev.lock() {
+        *guard = Some(cp_gen1);
+    }
+    assert!(matches!(
+        ledger.effective_retired_revision_high_water_mark(&t, "camp-c2"),
+        Err(PatchError::RetiredCampaignArchiveFailed { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn anchored_tenant_checkpoint_count_bounded_across_restore_and_offload() -> Result<(), PatchError> {
+    let t1 = TenantId::from_bytes([0xA1; 16]);
+    let t2 = TenantId::from_bytes([0xA2; 16]);
+    let t3 = TenantId::from_bytes([0xA3; 16]);
+
+    // Invalid max_anchored_tenants == 0 rejected.
+    assert!(matches!(
+        EndpointExecutionLedger::new().with_max_anchored_tenants(0),
+        Err(PatchError::InvalidField {
+            field: "max_anchored_tenants",
+        })
+    ));
+
+    let anchor = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
+        "anchor-bound",
+    )?);
+    let cp1 = anchor.seal_reclaimed_floors(&t1, &[(String::from("c1"), 1)])?;
+    let cp2 = anchor.seal_reclaimed_floors(&t2, &[(String::from("c2"), 2)])?;
+    let cp3 = anchor.seal_reclaimed_floors(&t3, &[(String::from("c3"), 3)])?;
+
+    // 1. Single oversized restore (3 tenants > max_anchored_tenants == 2) fails atomically.
+    let mut oversized_snap = RetiredMarkersSnapshot::default();
+    oversized_snap
+        .durable_floor_anchor_checkpoints
+        .insert(t1.clone(), cp1.clone());
+    oversized_snap
+        .durable_floor_anchor_checkpoints
+        .insert(t2.clone(), cp2.clone());
+    oversized_snap
+        .durable_floor_anchor_checkpoints
+        .insert(t3.clone(), cp3.clone());
+    let mut ledger = EndpointExecutionLedger::new().with_max_anchored_tenants(2)?;
+    assert_eq!(ledger.max_anchored_tenants(), 2);
+    assert_eq!(
+        ledger.restore_retired_markers(&oversized_snap),
+        Err(PatchError::ExecutionLedgerCapacityExceeded { max_entries: 2 })
+    );
+    assert_eq!(ledger.anchored_tenant_count(), 0);
+
+    // 2. Cumulative restores up to 2 succeed (and updating an existing tenant stays at 2),
+    //    then restoring a 3rd distinct tenant fails closed without mutating ledger.
+    let mut snap1 = RetiredMarkersSnapshot::default();
+    snap1
+        .durable_floor_anchor_checkpoints
+        .insert(t1.clone(), cp1.clone());
+    let _ = ledger.restore_retired_markers(&snap1)?;
+    assert_eq!(ledger.anchored_tenant_count(), 1);
+
+    // Shrinking max_anchored_tenants below current count fails.
+    let mut snap2 = RetiredMarkersSnapshot::default();
+    snap2
+        .durable_floor_anchor_checkpoints
+        .insert(t2.clone(), cp2);
+    let _ = ledger.restore_retired_markers(&snap2)?;
+    assert_eq!(ledger.anchored_tenant_count(), 2);
+    assert!(matches!(
+        ledger.clone().with_max_anchored_tenants(1),
+        Err(PatchError::InvalidField {
+            field: "max_anchored_tenants",
+        })
+    ));
+    // Re-restoring existing tenant t1 stays within limit 2.
+    let _ = ledger.restore_retired_markers(&snap1)?;
+    assert_eq!(ledger.anchored_tenant_count(), 2);
+
+    // Cumulative 3rd distinct tenant fails closed.
+    let mut snap3 = RetiredMarkersSnapshot::default();
+    snap3
+        .durable_floor_anchor_checkpoints
+        .insert(t3.clone(), cp3);
+    assert_eq!(
+        ledger.restore_retired_markers(&snap3),
+        Err(PatchError::ExecutionLedgerCapacityExceeded { max_entries: 2 })
+    );
+    assert_eq!(ledger.anchored_tenant_count(), 2);
+
+    // 3. Offloading a 3rd distinct tenant when 2 tenants are already anchored fails closed.
+    let archive = Arc::new(TestRetiredArchive::new());
+    archive.insert(t1.clone(), "c1", 1);
+    archive.insert(t2.clone(), "c2", 2);
+    archive.insert(t3.clone(), "c3", 3);
+    let anchor_off = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
+        "anchor-off",
+    )?);
+    let mut off_ledger = EndpointExecutionLedger::new()
+        .with_max_anchored_tenants(2)?
+        .with_retired_campaign_archive(Arc::clone(&archive) as Arc<dyn RetiredCampaignArchive>)?
+        .with_durable_floor_anchor(Arc::clone(&anchor_off) as Arc<dyn DurableRetiredFloorAnchor>)?;
+    for (tid, cid, hwm) in [
+        (t1.clone(), "c1", 1),
+        (t2.clone(), "c2", 2),
+        (t3.clone(), "c3", 3),
+    ] {
+        off_ledger.record_retired_revision_high_water_mark(tid.clone(), cid, hwm)?;
+        let _ = off_ledger.reclaim_archived_retired_markers(&[(tid, String::from(cid))])?;
+    }
+    assert_eq!(
+        off_ledger.offload_reclaimed_watermarks_to_durable_anchor(&[
+            (t1.clone(), String::from("c1")),
+            (t2.clone(), String::from("c2")),
+        ])?,
+        2
+    );
+    assert_eq!(off_ledger.anchored_tenant_count(), 2);
+    assert_eq!(
+        off_ledger
+            .offload_reclaimed_watermarks_to_durable_anchor(&[(t3.clone(), String::from("c3"),)]),
+        Err(PatchError::ExecutionLedgerCapacityExceeded { max_entries: 2 })
+    );
+    assert_eq!(anchor_off.anchor_checkpoint(&t3)?, None);
+    Ok(())
+}
+
+#[test]
+fn verified_anchor_floor_cache_and_exact_anchored_tenant_boundaries() -> Result<(), PatchError> {
+    use super::archive::VerifiedAnchorFloorCache;
+
+    let t1 = TenantId::from_bytes([0x11; 16]);
+    let t2 = TenantId::from_bytes([0x22; 16]);
+    let t3 = TenantId::from_bytes([0x33; 16]);
+
+    let anchor_a = InMemoryDurableRetiredFloorAnchor::with_anchor_id("anchor-a")?;
+    let anchor_b = InMemoryDurableRetiredFloorAnchor::with_anchor_id("anchor-b")?;
+    let cp_a1 = anchor_a.seal_reclaimed_floors(&t1, &[(String::from("c1"), 10)])?;
+    let cp_a1_g2 = anchor_a.seal_reclaimed_floors(&t1, &[(String::from("c1"), 20)])?;
+    let cp_a2 = anchor_a.seal_reclaimed_floors(&t2, &[(String::from("c2"), 30)])?;
+    let cp_a3 = anchor_a.seal_reclaimed_floors(&t3, &[(String::from("c3"), 40)])?;
+    let cp_b1 = anchor_b.seal_reclaimed_floors(&t1, &[(String::from("c1"), 5)])?;
+
+    // 1. Direct VerifiedAnchorFloorCache clear(), eviction, and anchor_id regression separation.
+    let cache = VerifiedAnchorFloorCache::new();
+    cache.insert_verified(
+        &t1,
+        cp_a1_g2.clone(),
+        BTreeMap::from([(String::from("c1"), 20)]),
+        2,
+    );
+    assert_eq!(
+        cache.lookup_verified_floor(&t1, &cp_a1_g2, "c1")?,
+        Some(Some(20))
+    );
+    // Same anchor_id with lower generation fails closed.
+    assert!(matches!(
+        cache.lookup_verified_floor(&t1, &cp_a1, "c1"),
+        Err(PatchError::RetiredCampaignArchiveFailed { .. })
+    ));
+    // Different anchor_id with lower generation is a cache miss (Ok(None)), not regression.
+    assert_eq!(cache.lookup_verified_floor(&t1, &cp_b1, "c1")?, None);
+
+    // Updating existing key below cap does not evict itself.
+    cache.insert_verified(
+        &t1,
+        cp_a1_g2.clone(),
+        BTreeMap::from([(String::from("c1"), 21)]),
+        2,
+    );
+    assert_eq!(
+        cache.lookup_verified_floor(&t1, &cp_a1_g2, "c1")?,
+        Some(Some(21))
+    );
+    // Reaching cap with t2, then updating t2 in place must NOT evict t1.
+    cache.insert_verified(
+        &t2,
+        cp_a2.clone(),
+        BTreeMap::from([(String::from("c2"), 30)]),
+        2,
+    );
+    cache.insert_verified(
+        &t2,
+        cp_a2.clone(),
+        BTreeMap::from([(String::from("c2"), 31)]),
+        2,
+    );
+    assert_eq!(
+        cache.lookup_verified_floor(&t1, &cp_a1_g2, "c1")?,
+        Some(Some(21))
+    );
+    assert_eq!(
+        cache.lookup_verified_floor(&t2, &cp_a2, "c2")?,
+        Some(Some(31))
+    );
+    // Inserting a 3rd distinct tenant at cap 2 evicts the first (t1).
+    cache.insert_verified(
+        &t3,
+        cp_a3.clone(),
+        BTreeMap::from([(String::from("c3"), 40)]),
+        2,
+    );
+    assert_eq!(cache.lookup_verified_floor(&t1, &cp_a1_g2, "c1")?, None);
+    assert_eq!(
+        cache.lookup_verified_floor(&t2, &cp_a2, "c2")?,
+        Some(Some(31))
+    );
+    assert_eq!(
+        cache.lookup_verified_floor(&t3, &cp_a3, "c3")?,
+        Some(Some(40))
+    );
+    // clear() removes every cached entry.
+    cache.clear();
+    assert_eq!(cache.lookup_verified_floor(&t2, &cp_a2, "c2")?, None);
+    assert_eq!(cache.lookup_verified_floor(&t3, &cp_a3, "c3")?, None);
+
+    // 2. Exact boundary on restore_retired_markers (snapshot.len() == max_anchored_tenants)
+    //    and with_max_anchored_tenants (exact current anchored count succeeds).
+    let mut exact_snap = RetiredMarkersSnapshot::default();
+    exact_snap
+        .durable_floor_anchor_checkpoints
+        .insert(t1.clone(), cp_a1_g2.clone());
+    exact_snap
+        .durable_floor_anchor_checkpoints
+        .insert(t2.clone(), cp_a2.clone());
+    let mut exact_ledger = EndpointExecutionLedger::new().with_max_anchored_tenants(2)?;
+    let _ = exact_ledger.restore_retired_markers(&exact_snap)?;
+    assert_eq!(exact_ledger.anchored_tenant_count(), 2);
+    let exact_ledger = exact_ledger.with_max_anchored_tenants(2)?;
+    assert_eq!(exact_ledger.max_anchored_tenants(), 2);
+
+    // 3. Single-batch reclaim covering TWO retired campaigns for the SAME unpinned tenant
+    //    under max_anchored_tenants == 1 must pin the tenant once and cover both via anchor.
+    let anchor_same = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
+        "anchor-same-tenant",
+    )?);
+    let _ = anchor_same
+        .seal_reclaimed_floors(&t1, &[(String::from("c1"), 5), (String::from("c2"), 7)])?;
+    let archive_same = Arc::new(TestRetiredArchive::new());
+    archive_same.insert(t1.clone(), "c1", 5);
+    archive_same.insert(t1.clone(), "c2", 7);
+    let mut same_ledger =
+        EndpointExecutionLedger::new()
+            .with_max_anchored_tenants(1)?
+            .with_reclaimed_watermark_limits(1, 1)?
+            .with_retired_campaign_archive(
+                Arc::clone(&archive_same) as Arc<dyn RetiredCampaignArchive>
+            )?
+            .with_durable_floor_anchor(
+                Arc::clone(&anchor_same) as Arc<dyn DurableRetiredFloorAnchor>
+            )?;
+    same_ledger.record_retired_revision_high_water_mark(t1.clone(), "c1", 5)?;
+    same_ledger.record_retired_revision_high_water_mark(t1.clone(), "c2", 7)?;
+    assert_eq!(
+        same_ledger.reclaim_archived_retired_markers(&[
+            (t1.clone(), String::from("c1")),
+            (t1.clone(), String::from("c2")),
+        ])?,
+        2
+    );
+    assert_eq!(same_ledger.anchored_tenant_count(), 1);
+    assert_eq!(same_ledger.reclaimed_watermark_count(), 0);
+
+    // 4. Preflight capacity at exact max_anchored_tenants boundary (1/1 pinned by t1):
+    //    unpinned t2 with a full reclaimed watermark slot cannot rely on anchor pinning
+    //    even when the anchor covers (t2, "c-target") >= observed_hwm.
+    let anchor_preflight = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
+        "anchor-preflight",
+    )?);
+    let cp_pf_t1 = anchor_preflight.seal_reclaimed_floors(&t1, &[(String::from("c1"), 2)])?;
+    let _ = anchor_preflight.seal_reclaimed_floors(&t2, &[(String::from("c-target"), 5)])?;
+    let archive_pf = Arc::new(TestRetiredArchive::new());
+    archive_pf.insert(t2.clone(), "c-other", 1);
+    archive_pf.insert(t2.clone(), "c-target", 5);
+
+    let mut pf_snap = RetiredMarkersSnapshot::default();
+    pf_snap
+        .durable_floor_anchor_checkpoints
+        .insert(t1.clone(), cp_pf_t1);
+    let mut pf_ledger = EndpointExecutionLedger::new()
+        .with_max_anchored_tenants(1)?
+        .with_reclaimed_watermark_limits(2, 1)?
+        .with_retired_campaign_archive(Arc::clone(&archive_pf) as Arc<dyn RetiredCampaignArchive>)?
+        .with_durable_floor_anchor(
+            Arc::clone(&anchor_preflight) as Arc<dyn DurableRetiredFloorAnchor>
+        )?;
+    let _ = pf_ledger.restore_retired_markers(&pf_snap)?;
+    // Fill t2's sole reclaimed watermark slot with c-other (not in anchor).
+    pf_ledger.record_retired_revision_high_water_mark(t2.clone(), "c-other", 1)?;
+    let _ = pf_ledger.reclaim_archived_retired_markers(&[(t2.clone(), String::from("c-other"))])?;
+    assert_eq!(pf_ledger.anchored_tenant_count(), 1);
+    assert_eq!(pf_ledger.reclaimed_watermark_count(), 1);
+
+    let mut t2_camp = CampaignRevision::new(CampaignRevisionSpec {
+        campaign_id: String::from("c-target"),
+        revision: 6,
+        tenant_id: t2.clone(),
+        catalog_snapshot_id: String::from("snap-1"),
+        artifact_ids: BTreeSet::from([String::from("pkg-1")]),
+        content_digest: default_content_digest(),
+        recovery_plan: valid_recovery_for_tenant_and_digest(t2, None, default_content_digest())?,
+        ring_specs: vec![RingBuildSpec {
+            template: RingTemplate {
+                name: String::from("r0"),
+                gate_policy: gate_policy(),
+                default_window_revision_id: String::from("w1"),
+                default_window_registry_digest: Sha256Digest::from_bytes([0xbb; 32]),
+            },
+            wave_cohorts: vec![cohort_with_digest(&["ep-1"])?],
+        }],
+        strict_stop: true,
+        now_secs: 1_000,
+    })?;
+    t2_camp.activate()?;
+    assert_eq!(
+        pf_ledger.admit_campaign(&t2_camp, 1),
+        Err(PatchError::TenantExecutionLedgerQuotaExceeded {
+            max_entries_per_tenant: 1,
+        })
+    );
+    Ok(())
+}

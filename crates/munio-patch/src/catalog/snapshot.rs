@@ -16,7 +16,7 @@ use crate::error::PatchError;
 
 use super::{
     AuthorizedSigner, PatchCryptoContext, SignedPayloadVerification, SignerPurpose,
-    is_valid_catalog_id, is_valid_os_family, verify_signed_payload,
+    is_valid_canonical_label, is_valid_catalog_id, is_valid_os_family, verify_signed_payload,
 };
 
 /// Category of software update managed by the patch catalog.
@@ -118,6 +118,10 @@ pub const MAX_CHANNEL_REVOKED_ARTIFACTS: usize = MAX_CATALOG_ARTIFACTS;
 
 /// Maximum number of revoked payload content digests retained on a single [`super::ReleaseChannel`].
 pub const MAX_CHANNEL_REVOKED_CONTENT_DIGESTS: usize = MAX_CATALOG_ARTIFACTS;
+
+/// Maximum number of historical `(catalog_sequence, catalog_digest)` bindings retained per
+/// [`super::ReleaseChannel`] for tenant-wide sequence equivocation detection.
+pub const MAX_CHANNEL_OBSERVED_SEQUENCE_DIGESTS: usize = MAX_CATALOG_ARTIFACTS;
 
 /// Maximum number of overflowing emergency revocations persisted in a channel's quarantine pending
 /// set per dimension (artifact IDs and payload content digests) before failing closed.
@@ -571,10 +575,8 @@ impl CatalogSnapshot {
         for (key, entry) in &self.artifacts {
             if !is_valid_catalog_id(key)
                 || entry.artifact_id != *key
-                || entry.name.trim().is_empty()
-                || entry.name.len() > MAX_ARTIFACT_NAME_BYTES
-                || entry.version.trim().is_empty()
-                || entry.version.len() > MAX_ARTIFACT_VERSION_BYTES
+                || !is_valid_canonical_label(&entry.name, MAX_ARTIFACT_NAME_BYTES)
+                || !is_valid_canonical_label(&entry.version, MAX_ARTIFACT_VERSION_BYTES)
                 || entry.applicable_os_families.len() > MAX_APPLICABLE_OS_FAMILIES
                 || entry
                     .applicable_os_families

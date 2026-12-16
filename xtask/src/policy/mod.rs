@@ -34,7 +34,11 @@ pub(crate) use workflow::{
 };
 
 const DEV_ONLY_REFERENCE_CRATES: [&str; 1] = ["munio-authz-ref"];
-const DEV_ONLY_CRATE_FEATURES: [(&str, &str); 1] = [("munio-custody", "scrub-observer")];
+const DEV_ONLY_CRATE_FEATURES: [(&str, &str); 3] = [
+    ("munio-custody", "scrub-observer"),
+    ("munio-patch", "test-support"),
+    ("munio-tenancy", "compile-fail-fingerprint"),
+];
 const APPROVER_BOUNDARY_CRATE: &str = "munio-approver";
 const APPROVER_VERIFY_CRATE: &str = "munio-approver-verify";
 const REQUIRED_VERIFIER_FORBIDDEN_CRATES: [&str; 2] = ["munio-approver", "munio-custody"];
@@ -309,7 +313,8 @@ pub(crate) fn validate_dev_only_reference_crates(cargo_metadata_json: &str) -> R
     Ok(())
 }
 
-/// Verify that test-only crate features (such as `munio-custody/scrub-observer`) are never enabled
+/// Verify that test-only crate features (such as `munio-custody/scrub-observer`,
+/// `munio-patch/test-support`, and `munio-tenancy/compile-fail-fingerprint`) are never enabled
 /// through normal or build dependencies, never enabled by a crate's `default` feature, and never
 /// forwarded by another crate's `[features]` table across the Cargo metadata graph.
 pub(crate) fn validate_dev_only_crate_features(cargo_metadata_json: &str) -> Result<(), String> {
@@ -2977,6 +2982,71 @@ cover_exempt_harnesses = []
         }"#;
         assert_eq!(
             validate_dev_only_crate_features(default_enabled),
+            Err("dev-only-feature-enabled-by-crate-feature".to_owned())
+        );
+
+        let patch_valid_dev = r#"{
+            "packages": [
+                {
+                    "name": "munio-patch",
+                    "dependencies": [],
+                    "features": {"default": [], "test-support": []}
+                },
+                {
+                    "name": "munio-app",
+                    "dependencies": [
+                        {"name": "munio-patch", "kind": null, "features": []},
+                        {"name": "munio-patch", "kind": "dev", "features": ["test-support"]}
+                    ],
+                    "features": {"default": []}
+                }
+            ]
+        }"#;
+        assert_eq!(validate_dev_only_crate_features(patch_valid_dev), Ok(()));
+
+        let patch_normal_dep = r#"{
+            "packages": [
+                {
+                    "name": "munio-app",
+                    "dependencies": [
+                        {"name": "munio-patch", "kind": null, "features": ["test-support"]}
+                    ],
+                    "features": {}
+                }
+            ]
+        }"#;
+        assert_eq!(
+            validate_dev_only_crate_features(patch_normal_dep),
+            Err("dev-only-feature-in-non-dev-dependencies".to_owned())
+        );
+
+        let patch_forwarded = r#"{
+            "packages": [
+                {
+                    "name": "munio-app",
+                    "dependencies": [
+                        {"name": "munio-patch", "rename": "patcher", "kind": null, "features": []}
+                    ],
+                    "features": {"in-mem": ["patcher/test-support"]}
+                }
+            ]
+        }"#;
+        assert_eq!(
+            validate_dev_only_crate_features(patch_forwarded),
+            Err("dev-only-feature-forwarded-in-manifest".to_owned())
+        );
+
+        let patch_default_enabled = r#"{
+            "packages": [
+                {
+                    "name": "munio-patch",
+                    "dependencies": [],
+                    "features": {"default": ["test-support"], "test-support": []}
+                }
+            ]
+        }"#;
+        assert_eq!(
+            validate_dev_only_crate_features(patch_default_enabled),
             Err("dev-only-feature-enabled-by-crate-feature".to_owned())
         );
 

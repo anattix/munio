@@ -313,7 +313,7 @@ impl HealthSignalObservation<'_> {
     }
 }
 
-/// Outcome of a single [`advance_soak`] transition.
+/// Outcome of a single [`advance_soak_unchecked`] transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoakOutcome {
     /// One or more required predicates failed; soak clock reset.
@@ -340,7 +340,7 @@ pub enum SoakOutcome {
     },
 }
 
-/// Deterministic result of [`advance_soak`].
+/// Deterministic result of [`advance_soak_unchecked`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SoakStepDecision {
     /// Evaluated soak outcome.
@@ -418,7 +418,7 @@ const fn compute_soak_progress(
 /// - Returns [`GateError::InvalidRequiredSignals`] if `predicates` is empty.
 /// - Returns [`GateError::ClockRegression`] if an active unbroken soak clock has
 ///   `previous_started_at_secs > now_secs`.
-pub fn advance_soak(
+pub fn advance_soak_unchecked(
     now_secs: i64,
     required_soak_secs: u64,
     minimum_sample_met: bool,
@@ -762,10 +762,13 @@ pub fn evaluate_promotion_gate(
         }
     }
 
-    if let Some(prev) = previous_soak
-        && prev.started_at_secs > prev.last_evaluated_at_secs
-    {
-        return Err(GateError::InvalidSoakClock);
+    if let Some(prev) = previous_soak {
+        if prev.started_at_secs > prev.last_evaluated_at_secs {
+            return Err(GateError::InvalidSoakClock);
+        }
+        if observation.now_secs < prev.last_evaluated_at_secs {
+            return Err(GateError::ClockRegression);
+        }
     }
 
     let summary = denominator(&observation.counts);
@@ -865,12 +868,8 @@ pub fn evaluate_promotion_gate(
             if prev.cohort_digest != observation.cohort_digest
                 || prev.content_digest != observation.content_digest
                 || prev.policy != *policy
-            {
-                (true, None)
-            } else if observation.now_secs < prev.last_evaluated_at_secs {
-                return Err(GateError::ClockRegression);
-            } else if observation.now_secs.abs_diff(prev.last_evaluated_at_secs)
-                > policy.max_evaluation_gap_secs
+                || observation.now_secs.abs_diff(prev.last_evaluated_at_secs)
+                    > policy.max_evaluation_gap_secs
             {
                 (true, None)
             } else {
@@ -1180,7 +1179,7 @@ mod kani_proofs {
         let prev_val: i64 = kani::any();
         let previous_started = if has_prev { Some(prev_val) } else { None };
 
-        let result = advance_soak(
+        let result = advance_soak_unchecked(
             now_secs,
             required_soak_secs,
             minimum_sample_met,
@@ -1599,12 +1598,13 @@ mod kani_proofs {
 
         let obs_stale = now_secs.abs_diff(obs_at) > req_max_age_secs;
         let changed = has_prev_soak && (!same_cohort || !same_content);
-        let expect_clock_regression =
-            !obs_stale && has_prev_soak && !changed && prev_started_at > now_secs;
+        let expect_clock_regression = has_prev_soak && prev_started_at > now_secs;
 
         if expect_clock_regression {
             assert_eq!(res, Err(GateError::ClockRegression));
-            kani::cover!(true);
+            kani::cover!(obs_stale);
+            kani::cover!(changed);
+            kani::cover!(!obs_stale && !changed);
         } else {
             assert!(res.is_ok());
             if let Ok(eval) = res {
@@ -1783,7 +1783,7 @@ mod kani_proofs {
         }
 
         // 2. Direct soak advancement fails closed on zero soak duration or empty predicates.
-        let bad_soak_zero = advance_soak(
+        let bad_soak_zero = advance_soak_unchecked(
             now_secs,
             0,
             true,
@@ -1792,7 +1792,7 @@ mod kani_proofs {
             None,
         );
         assert_eq!(bad_soak_zero, Err(GateError::InvalidSoakDuration));
-        let bad_soak_empty = advance_soak(now_secs, 60, true, false, &[], None);
+        let bad_soak_empty = advance_soak_unchecked(now_secs, 60, true, false, &[], None);
         assert_eq!(bad_soak_empty, Err(GateError::InvalidRequiredSignals));
 
         // 3. Persisted soak clock ordering (started_at_secs <= last_evaluated_at_secs) and
@@ -1899,11 +1899,13 @@ mod kani_proofs {
                     );
                     assert!(eval.next_soak.is_none());
                     kani::cover!(obs_b_at < started_at);
-                } else if obs_a_at < started_at || obs_b_at < started_at {
+                } else if obs_a_at <= started_at || obs_b_at <= started_at {
                     assert_eq!(eval.decision, GateDecision::Unknown);
                     assert!(eval.next_soak.is_none());
-                    kani::cover!(obs_a_at >= started_at && obs_b_at < started_at);
-                    kani::cover!(obs_a_at < started_at && obs_b_at >= started_at);
+                    kani::cover!(obs_a_at > started_at && obs_b_at < started_at);
+                    kani::cover!(obs_a_at < started_at && obs_b_at > started_at);
+                    kani::cover!(obs_a_at == started_at && obs_b_at == now_secs);
+                    kani::cover!(obs_a_at == now_secs && obs_b_at == started_at);
                 } else {
                     assert_eq!(
                         eval.decision,
@@ -1912,7 +1914,6 @@ mod kani_proofs {
                             elapsed_secs: 60,
                         }
                     );
-                    kani::cover!(obs_a_at == started_at && obs_b_at == started_at);
                     kani::cover!(obs_a_at == now_secs && obs_b_at == now_secs);
                 }
             }
@@ -2192,7 +2193,15 @@ mod kani_proofs {
                 }
             }
         };
-        if eff1 == HealthPredicateStatus::Fail || eff2 == HealthPredicateStatus::Fail {
+        if soak_case == 3 {
+            assert_eq!(res, Err(GateError::ClockRegression));
+            kani::cover!(
+                eff1 == HealthPredicateStatus::Fail || eff2 == HealthPredicateStatus::Fail
+            );
+            kani::cover!(
+                eff1 == HealthPredicateStatus::Pass && eff2 == HealthPredicateStatus::Pass
+            );
+        } else if eff1 == HealthPredicateStatus::Fail || eff2 == HealthPredicateStatus::Fail {
             assert!(matches!(
                 res,
                 Ok(GateEvaluation {
@@ -2220,9 +2229,6 @@ mod kani_proofs {
                     && eff2 == HealthPredicateStatus::Unknown
                     && default_max_age == 0
             );
-        } else if soak_case == 3 {
-            assert_eq!(res, Err(GateError::ClockRegression));
-            kani::cover!(true);
         } else {
             assert!(res.is_ok());
             if let Ok(eval) = res {
@@ -2411,8 +2417,8 @@ mod tests {
     }
 
     #[test]
-    fn advance_soak_handles_progression_reset_and_clock_regression() {
-        let s1 = advance_soak(
+    fn advance_soak_unchecked_handles_progression_reset_and_clock_regression() {
+        let s1 = advance_soak_unchecked(
             1_000,
             300,
             true,
@@ -2432,7 +2438,7 @@ mod tests {
             })
         );
 
-        let s2 = advance_soak(
+        let s2 = advance_soak_unchecked(
             1_300,
             300,
             true,
@@ -2452,7 +2458,7 @@ mod tests {
         );
 
         // Cohort/content change resets soak start to now_secs.
-        let s_reset = advance_soak(
+        let s_reset = advance_soak_unchecked(
             1_300,
             300,
             true,
@@ -2474,7 +2480,7 @@ mod tests {
 
         // Failed / Unknown / InsufficientEvidence all clear next_started_at_secs.
         assert_eq!(
-            advance_soak(
+            advance_soak_unchecked(
                 1_200,
                 300,
                 true,
@@ -2488,7 +2494,7 @@ mod tests {
             })
         );
         assert_eq!(
-            advance_soak(
+            advance_soak_unchecked(
                 1_200,
                 300,
                 true,
@@ -2502,7 +2508,7 @@ mod tests {
             })
         );
         assert_eq!(
-            advance_soak(
+            advance_soak_unchecked(
                 1_200,
                 300,
                 false,
@@ -2518,7 +2524,7 @@ mod tests {
 
         // Clock regression returns typed error.
         assert_eq!(
-            advance_soak(
+            advance_soak_unchecked(
                 999,
                 300,
                 true,
@@ -2530,11 +2536,11 @@ mod tests {
         );
         // Zero required soak duration and empty predicate slices are rejected.
         assert_eq!(
-            advance_soak(1_000, 0, true, false, &[HealthPredicateStatus::Pass], None),
+            advance_soak_unchecked(1_000, 0, true, false, &[HealthPredicateStatus::Pass], None),
             Err(GateError::InvalidSoakDuration)
         );
         assert_eq!(
-            advance_soak(1_000, 300, true, false, &[], None),
+            advance_soak_unchecked(1_000, 300, true, false, &[], None),
             Err(GateError::InvalidRequiredSignals)
         );
     }
@@ -3144,7 +3150,7 @@ mod tests {
 
         // compute_soak_progress: exact same timestamp (now == previous_started_at_secs) is not
         // regression, and partial progress computes exact remaining_secs = required - elapsed.
-        let same_ts = advance_soak(
+        let same_ts = advance_soak_unchecked(
             1_000,
             100,
             true,
@@ -3163,7 +3169,7 @@ mod tests {
                 next_started_at_secs: Some(1_000),
             })
         );
-        let partial = advance_soak(
+        let partial = advance_soak_unchecked(
             1_040,
             100,
             true,
@@ -4030,6 +4036,190 @@ mod tests {
                 None,
             ),
             Err(GateError::InvalidHealthSignals)
+        );
+    }
+
+    #[test]
+    fn clock_regression_is_reported_consistently_across_early_returns_and_binding_changes() {
+        let policy = test_policy();
+        let cohort_a = Sha256Digest::from_bytes([0x11; 32]);
+        let cohort_b = Sha256Digest::from_bytes([0x22; 32]);
+        let content_a = Sha256Digest::from_bytes([0x33; 32]);
+        let content_b = Sha256Digest::from_bytes([0x44; 32]);
+        let prev = SoakClock {
+            started_at_secs: 1_000,
+            last_evaluated_at_secs: 1_200,
+            cohort_digest: cohort_a,
+            content_digest: content_a,
+            policy: policy.clone(),
+        };
+        let regressed_now = 1_199;
+        let pass_sig = [HealthSignalObservation {
+            signal_id: "crash-rate",
+            status: Some(HealthPredicateStatus::Pass),
+            observed_at_secs: regressed_now,
+        }];
+        let fail_sig = [HealthSignalObservation {
+            signal_id: "crash-rate",
+            status: Some(HealthPredicateStatus::Fail),
+            observed_at_secs: regressed_now,
+        }];
+        let unknown_sig = [HealthSignalObservation {
+            signal_id: "crash-rate",
+            status: Some(HealthPredicateStatus::Unknown),
+            observed_at_secs: regressed_now,
+        }];
+        let good_counts = CohortCounts {
+            verified_succeeded: 20,
+            ..CohortCounts::default()
+        };
+
+        // 1. Empty cohort
+        assert_eq!(
+            evaluate_promotion_gate(
+                &policy,
+                &GateObservation {
+                    now_secs: regressed_now,
+                    cohort_digest: cohort_a,
+                    content_digest: content_a,
+                    counts: CohortCounts::default(),
+                    health_signals: &pass_sig,
+                },
+                Some(&prev),
+            ),
+            Err(GateError::ClockRegression)
+        );
+        // 2. Failure threshold exceeded
+        assert_eq!(
+            evaluate_promotion_gate(
+                &policy,
+                &GateObservation {
+                    now_secs: regressed_now,
+                    cohort_digest: cohort_a,
+                    content_digest: content_a,
+                    counts: CohortCounts {
+                        verified_succeeded: 10,
+                        failed_terminal: 10,
+                        ..CohortCounts::default()
+                    },
+                    health_signals: &pass_sig,
+                },
+                Some(&prev),
+            ),
+            Err(GateError::ClockRegression)
+        );
+        // 3. Health predicate failed
+        assert_eq!(
+            evaluate_promotion_gate(
+                &policy,
+                &GateObservation {
+                    now_secs: regressed_now,
+                    cohort_digest: cohort_a,
+                    content_digest: content_a,
+                    counts: good_counts,
+                    health_signals: &fail_sig,
+                },
+                Some(&prev),
+            ),
+            Err(GateError::ClockRegression)
+        );
+        // 4. Health predicate unknown
+        assert_eq!(
+            evaluate_promotion_gate(
+                &policy,
+                &GateObservation {
+                    now_secs: regressed_now,
+                    cohort_digest: cohort_a,
+                    content_digest: content_a,
+                    counts: good_counts,
+                    health_signals: &unknown_sig,
+                },
+                Some(&prev),
+            ),
+            Err(GateError::ClockRegression)
+        );
+        // 5. Insufficient sample
+        assert_eq!(
+            evaluate_promotion_gate(
+                &policy,
+                &GateObservation {
+                    now_secs: regressed_now,
+                    cohort_digest: cohort_a,
+                    content_digest: content_a,
+                    counts: CohortCounts {
+                        verified_succeeded: 2,
+                        pending: 10,
+                        ..CohortCounts::default()
+                    },
+                    health_signals: &pass_sig,
+                },
+                Some(&prev),
+            ),
+            Err(GateError::ClockRegression)
+        );
+        // 6. Success threshold not met
+        assert_eq!(
+            evaluate_promotion_gate(
+                &policy,
+                &GateObservation {
+                    now_secs: regressed_now,
+                    cohort_digest: cohort_a,
+                    content_digest: content_a,
+                    counts: CohortCounts {
+                        verified_succeeded: 10,
+                        pending: 10,
+                        ..CohortCounts::default()
+                    },
+                    health_signals: &pass_sig,
+                },
+                Some(&prev),
+            ),
+            Err(GateError::ClockRegression)
+        );
+        // 7. Changed cohort, content, and policy bindings still report clock regression.
+        assert_eq!(
+            evaluate_promotion_gate(
+                &policy,
+                &GateObservation {
+                    now_secs: regressed_now,
+                    cohort_digest: cohort_b,
+                    content_digest: content_a,
+                    counts: good_counts,
+                    health_signals: &pass_sig,
+                },
+                Some(&prev),
+            ),
+            Err(GateError::ClockRegression)
+        );
+        assert_eq!(
+            evaluate_promotion_gate(
+                &policy,
+                &GateObservation {
+                    now_secs: regressed_now,
+                    cohort_digest: cohort_a,
+                    content_digest: content_b,
+                    counts: good_counts,
+                    health_signals: &pass_sig,
+                },
+                Some(&prev),
+            ),
+            Err(GateError::ClockRegression)
+        );
+        let mut altered_policy = policy.clone();
+        altered_policy.required_soak_secs = 300;
+        assert_eq!(
+            evaluate_promotion_gate(
+                &altered_policy,
+                &GateObservation {
+                    now_secs: regressed_now,
+                    cohort_digest: cohort_a,
+                    content_digest: content_a,
+                    counts: good_counts,
+                    health_signals: &pass_sig,
+                },
+                Some(&prev),
+            ),
+            Err(GateError::ClockRegression)
         );
     }
 }

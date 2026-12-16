@@ -247,6 +247,11 @@ pub enum PatchError {
         /// Channel identifier that is quarantined (or inherits quarantine from an ancestor).
         channel_id: String,
     },
+    /// Durable channel revocation archive verification, commit, or lookup failed closed.
+    RevocationArchiveFailed {
+        /// Static explanation of the revocation archive failure.
+        reason: &'static str,
+    },
     /// Recovery plan failed taxonomy or reversal-fixture validation.
     InvalidRecoveryPlan {
         /// Static reason explaining why validation failed.
@@ -617,6 +622,9 @@ impl fmt::Display for PatchError {
                     "patch: release channel `{safe}` is quarantined due to revocation capacity saturation"
                 )
             }
+            Self::RevocationArchiveFailed { reason } => {
+                write!(f, "patch: durable revocation archive check failed ({reason})")
+            }
             Self::InvalidRecoveryPlan { reason } => {
                 write!(f, "patch: invalid recovery plan ({reason})")
             }
@@ -735,6 +743,7 @@ impl std::error::Error for PatchError {
             | Self::ArtifactRevoked { .. }
             | Self::RevokedContentDigestMissing { .. }
             | Self::ChannelRevocationQuarantined { .. }
+            | Self::RevocationArchiveFailed { .. }
             | Self::InvalidRecoveryPlan { .. }
             | Self::RecoveryReclassificationRequiresNewPlan
             | Self::InvalidDecisionNotToPatch { .. }
@@ -967,6 +976,12 @@ mod tests {
             (
                 PatchError::ChannelRevocationQuarantined {
                     channel_id: String::from("prod\x1b[31m"),
+                },
+                false,
+            ),
+            (
+                PatchError::RevocationArchiveFailed {
+                    reason: "archive checkpoint rollback",
                 },
                 false,
             ),

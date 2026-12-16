@@ -4,9 +4,9 @@
 use std::collections::BTreeMap;
 #[cfg(any(test, feature = "test-support"))]
 use std::collections::VecDeque;
-use std::sync::Arc;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::RwLock;
+use std::sync::{Arc, Mutex};
 
 use munio_contracts::digest::{
     DOMAIN_PATCH_FLOOR_ANCHOR_HISTORY_SHA256_TAG, DOMAIN_PATCH_FLOOR_ANCHOR_STATE_SHA256_TAG,
@@ -789,12 +789,98 @@ fn verify_exported_tenant_floors(
     Ok((exported_cp, floors))
 }
 
+#[derive(Debug, Clone)]
+struct VerifiedAnchorFloorCacheEntry {
+    checkpoint: DurableFloorAnchorCheckpoint,
+    floors: BTreeMap<String, u64>,
+}
+
+/// Thread-safe, bounded cache of cryptographically verified tenant floor exports keyed by
+/// [`TenantId`].
+///
+/// Every retirement check still obtains and validates the anchor's live checkpoint and live
+/// per-key floor; a cached floor map is consulted **only** when the live checkpoint equals the
+/// exact cached [`DurableFloorAnchorCheckpoint`] across all fields (`anchor_id`, `generation`,
+/// `floors_state_digest`, and `history_digest`) and the live point-read agrees with the verified
+/// floor committed by `floors_state_digest`.
+pub(super) struct VerifiedAnchorFloorCache {
+    entries: Mutex<BTreeMap<TenantId, VerifiedAnchorFloorCacheEntry>>,
+}
+
+impl VerifiedAnchorFloorCache {
+    pub(super) const fn new() -> Self {
+        Self {
+            entries: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub(super) fn clear(&self) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.clear();
+        }
+    }
+
+    pub(super) fn lookup_verified_floor(
+        &self,
+        tenant_id: &TenantId,
+        live_cp: &DurableFloorAnchorCheckpoint,
+        campaign_id: &str,
+    ) -> Result<Option<Option<u64>>, PatchError> {
+        let Ok(guard) = self.entries.lock() else {
+            return Ok(None);
+        };
+        let Some(entry) = guard.get(tenant_id) else {
+            return Ok(None);
+        };
+        if entry.checkpoint == *live_cp {
+            return Ok(Some(entry.floors.get(campaign_id).copied()));
+        }
+        if entry.checkpoint.anchor_id == live_cp.anchor_id
+            && live_cp.generation <= entry.checkpoint.generation
+        {
+            return Err(PatchError::RetiredCampaignArchiveFailed {
+                reason: "durable retired floor anchor checkpoint regressed or diverged relative to verified cached checkpoint",
+            });
+        }
+        Ok(None)
+    }
+
+    pub(super) fn insert_verified(
+        &self,
+        tenant_id: &TenantId,
+        checkpoint: DurableFloorAnchorCheckpoint,
+        floors: BTreeMap<String, u64>,
+        max_entries: usize,
+    ) {
+        if let Ok(mut guard) = self.entries.lock() {
+            if max_entries == 0 {
+                return;
+            }
+            if !guard.contains_key(tenant_id) && guard.len() >= max_entries {
+                let _ = guard.pop_first();
+            }
+            guard.insert(
+                tenant_id.clone(),
+                VerifiedAnchorFloorCacheEntry { checkpoint, floors },
+            );
+        }
+    }
+}
+
+impl Clone for VerifiedAnchorFloorCache {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
+
 pub(super) struct ReclaimedWatermarkPreflightState<'a> {
     pub(super) reclaimed_watermarks: &'a BTreeMap<(TenantId, String), u64>,
     pub(super) reclaimed_tenant_counts: &'a BTreeMap<TenantId, usize>,
     pub(super) durable_floor_anchor: Option<&'a Arc<dyn DurableRetiredFloorAnchor>>,
     pub(super) durable_floor_anchor_checkpoints:
         &'a BTreeMap<TenantId, DurableFloorAnchorCheckpoint>,
+    pub(super) verified_anchor_floor_cache: &'a VerifiedAnchorFloorCache,
+    pub(super) max_anchored_tenants: usize,
     pub(super) max_reclaimed_watermarks_global: usize,
     pub(super) max_reclaimed_watermarks_per_tenant: usize,
 }
@@ -936,6 +1022,7 @@ impl EndpointExecutionLedger {
                 .insert(tenant_id, exported_cp);
         }
         self.durable_floor_anchor = Some(anchor);
+        self.verified_anchor_floor_cache.clear();
         Ok(())
     }
 
@@ -959,6 +1046,7 @@ impl EndpointExecutionLedger {
         validate_floor_anchor_id(new_anchor.anchor_id())?;
         if self.durable_floor_anchor_checkpoints.is_empty() {
             self.durable_floor_anchor = Some(new_anchor);
+            self.verified_anchor_floor_cache.clear();
             return Ok(());
         }
         let Some(current_anchor) = self.durable_floor_anchor.as_ref().map(Arc::clone) else {
@@ -1086,6 +1174,7 @@ impl EndpointExecutionLedger {
                 .insert(tenant_id, migrated_cp);
         }
         self.durable_floor_anchor = Some(new_anchor);
+        self.verified_anchor_floor_cache.clear();
         Ok(())
     }
 
@@ -1146,6 +1235,25 @@ impl EndpointExecutionLedger {
         }
         if by_tenant.is_empty() {
             return Ok(0);
+        }
+
+        let new_anchored_tenants = by_tenant
+            .keys()
+            .filter(|tenant_id| {
+                !self
+                    .durable_floor_anchor_checkpoints
+                    .contains_key(*tenant_id)
+            })
+            .count();
+        if self
+            .durable_floor_anchor_checkpoints
+            .len()
+            .saturating_add(new_anchored_tenants)
+            > self.max_anchored_tenants
+        {
+            return Err(PatchError::ExecutionLedgerCapacityExceeded {
+                max_entries: self.max_anchored_tenants,
+            });
         }
 
         // Pre-verify anchor checkpoint continuity for every involved tenant before mutating.
@@ -1250,7 +1358,13 @@ impl EndpointExecutionLedger {
                 }
             }
             self.durable_floor_anchor_checkpoints
-                .insert(tenant_id.clone(), exported_cp);
+                .insert(tenant_id.clone(), exported_cp.clone());
+            self.verified_anchor_floor_cache.insert_verified(
+                &tenant_id,
+                exported_cp,
+                exported_floors,
+                self.max_anchored_tenants,
+            );
             for (campaign_id, _) in entries {
                 let key = (tenant_id.clone(), campaign_id);
                 if self.reclaimed_watermarks.remove(&key).is_some() {
@@ -1295,12 +1409,14 @@ impl EndpointExecutionLedger {
         )
     }
 
-    pub(super) fn read_durable_anchored_floor_in(
+    pub(super) fn read_durable_anchored_floor_with_checkpoint_in(
         durable_floor_anchor: Option<&Arc<dyn DurableRetiredFloorAnchor>>,
         durable_floor_anchor_checkpoints: &BTreeMap<TenantId, DurableFloorAnchorCheckpoint>,
+        verified_anchor_floor_cache: &VerifiedAnchorFloorCache,
+        max_anchored_tenants: usize,
         tenant_id: &TenantId,
         campaign_id: &str,
-    ) -> Result<Option<u64>, PatchError> {
+    ) -> Result<Option<(u64, DurableFloorAnchorCheckpoint)>, PatchError> {
         let Some(anchor) = durable_floor_anchor else {
             if durable_floor_anchor_checkpoints.contains_key(tenant_id) {
                 return Err(PatchError::RetiredCampaignArchiveFailed {
@@ -1356,14 +1472,46 @@ impl EndpointExecutionLedger {
             }
             return Ok(None);
         };
-        let (_, exported_floors) = verify_exported_tenant_floors(anchor.as_ref(), tenant_id, &cp)?;
+        if let Some(expected_floor) =
+            verified_anchor_floor_cache.lookup_verified_floor(tenant_id, &cp, campaign_id)?
+        {
+            if anchored != expected_floor {
+                return Err(PatchError::RetiredCampaignArchiveFailed {
+                    reason: "durable retired floor anchor floor lookup disagreed with verified exported state",
+                });
+            }
+            return Ok(anchored.map(|floor| (floor, cp)));
+        }
+        let (exported_cp, exported_floors) =
+            verify_exported_tenant_floors(anchor.as_ref(), tenant_id, &cp)?;
         let expected_floor = exported_floors.get(campaign_id).copied();
         if anchored != expected_floor {
             return Err(PatchError::RetiredCampaignArchiveFailed {
                 reason: "durable retired floor anchor floor lookup disagreed with verified exported state",
             });
         }
-        Ok(anchored)
+        verified_anchor_floor_cache.insert_verified(
+            tenant_id,
+            exported_cp.clone(),
+            exported_floors,
+            max_anchored_tenants,
+        );
+        Ok(anchored.map(|floor| (floor, exported_cp)))
+    }
+
+    pub(super) fn read_durable_anchored_floor_with_checkpoint(
+        &self,
+        tenant_id: &TenantId,
+        campaign_id: &str,
+    ) -> Result<Option<(u64, DurableFloorAnchorCheckpoint)>, PatchError> {
+        Self::read_durable_anchored_floor_with_checkpoint_in(
+            self.durable_floor_anchor.as_ref(),
+            &self.durable_floor_anchor_checkpoints,
+            &self.verified_anchor_floor_cache,
+            self.max_anchored_tenants,
+            tenant_id,
+            campaign_id,
+        )
     }
 
     pub(super) fn read_durable_anchored_floor(
@@ -1371,12 +1519,26 @@ impl EndpointExecutionLedger {
         tenant_id: &TenantId,
         campaign_id: &str,
     ) -> Result<Option<u64>, PatchError> {
-        Self::read_durable_anchored_floor_in(
-            self.durable_floor_anchor.as_ref(),
-            &self.durable_floor_anchor_checkpoints,
-            tenant_id,
-            campaign_id,
-        )
+        Ok(self
+            .read_durable_anchored_floor_with_checkpoint(tenant_id, campaign_id)?
+            .map(|(floor, _)| floor))
+    }
+
+    fn try_pin_verified_anchor_checkpoint(
+        &mut self,
+        tenant_id: &TenantId,
+        cp: DurableFloorAnchorCheckpoint,
+    ) -> bool {
+        if let Some(existing) = self.durable_floor_anchor_checkpoints.get_mut(tenant_id) {
+            *existing = cp;
+            return true;
+        }
+        if self.durable_floor_anchor_checkpoints.len() >= self.max_anchored_tenants {
+            return false;
+        }
+        self.durable_floor_anchor_checkpoints
+            .insert(tenant_id.clone(), cp);
+        true
     }
 
     pub(super) fn preflight_reclaimed_watermark_capacity_in(
@@ -1392,12 +1554,19 @@ impl EndpointExecutionLedger {
         if state.reclaimed_watermarks.contains_key(&key) {
             return Ok(());
         }
-        if let Some(anchored) = Self::read_durable_anchored_floor_in(
+        let can_pin_anchor = state
+            .durable_floor_anchor_checkpoints
+            .contains_key(tenant_id)
+            || state.durable_floor_anchor_checkpoints.len() < state.max_anchored_tenants;
+        if let Some((anchored, _)) = Self::read_durable_anchored_floor_with_checkpoint_in(
             state.durable_floor_anchor,
             state.durable_floor_anchor_checkpoints,
+            state.verified_anchor_floor_cache,
+            state.max_anchored_tenants,
             tenant_id,
             campaign_id,
         )? && anchored >= hwm
+            && can_pin_anchor
         {
             return Ok(());
         }
@@ -1430,6 +1599,8 @@ impl EndpointExecutionLedger {
             reclaimed_tenant_counts: &self.reclaimed_tenant_counts,
             durable_floor_anchor: self.durable_floor_anchor.as_ref(),
             durable_floor_anchor_checkpoints: &self.durable_floor_anchor_checkpoints,
+            verified_anchor_floor_cache: &self.verified_anchor_floor_cache,
+            max_anchored_tenants: self.max_anchored_tenants,
             max_reclaimed_watermarks_global: self.max_reclaimed_watermarks_global,
             max_reclaimed_watermarks_per_tenant: self.max_reclaimed_watermarks_per_tenant,
         };
@@ -1516,6 +1687,19 @@ impl EndpointExecutionLedger {
             .unwrap_or(0)
     }
 
+    /// Configured global maximum number of distinct tenants with pinned
+    /// [`DurableFloorAnchorCheckpoint`] entries.
+    #[must_use]
+    pub const fn max_anchored_tenants(&self) -> usize {
+        self.max_anchored_tenants
+    }
+
+    /// Current number of distinct tenants with pinned [`DurableFloorAnchorCheckpoint`] entries.
+    #[must_use]
+    pub fn anchored_tenant_count(&self) -> usize {
+        self.durable_floor_anchor_checkpoints.len()
+    }
+
     /// Number of observed archive continuity floors that could not be persisted locally during
     /// non-preflighted safety-stop or terminal commits because local `reclaimed_watermarks`
     /// capacity was exhausted (or the durable floor anchor lookup failed while capacity was full).
@@ -1599,10 +1783,11 @@ impl EndpointExecutionLedger {
             self.last_watermark_persistence_outcome = WatermarkPersistenceOutcome::PersistedLocally;
             return Ok(());
         }
-        let anchored_covers = self
-            .read_durable_anchored_floor(tenant_id, campaign_id)?
-            .is_some_and(|anchored| anchored >= observed_hwm);
-        if anchored_covers {
+        if let Some((anchored, cp)) =
+            self.read_durable_anchored_floor_with_checkpoint(tenant_id, campaign_id)?
+            && anchored >= observed_hwm
+            && self.try_pin_verified_anchor_checkpoint(tenant_id, cp)
+        {
             self.last_watermark_persistence_outcome =
                 WatermarkPersistenceOutcome::CoveredByDurableAnchor;
             return Ok(());
@@ -1648,15 +1833,19 @@ impl EndpointExecutionLedger {
             self.last_watermark_persistence_outcome = WatermarkPersistenceOutcome::PersistedLocally;
             return WatermarkPersistenceOutcome::PersistedLocally;
         }
-        let anchor_failed = match self.read_durable_anchored_floor(tenant_id, campaign_id) {
-            Ok(Some(anchored)) if anchored >= hwm => {
-                self.last_watermark_persistence_outcome =
-                    WatermarkPersistenceOutcome::CoveredByDurableAnchor;
-                return WatermarkPersistenceOutcome::CoveredByDurableAnchor;
-            }
-            Ok(_) => false,
-            Err(_) => true,
-        };
+        let anchor_failed =
+            match self.read_durable_anchored_floor_with_checkpoint(tenant_id, campaign_id) {
+                Ok(Some((anchored, cp))) if anchored >= hwm => {
+                    if self.try_pin_verified_anchor_checkpoint(tenant_id, cp) {
+                        self.last_watermark_persistence_outcome =
+                            WatermarkPersistenceOutcome::CoveredByDurableAnchor;
+                        return WatermarkPersistenceOutcome::CoveredByDurableAnchor;
+                    }
+                    false
+                }
+                Ok(_) => false,
+                Err(_) => true,
+            };
         let tenant_count = self
             .reclaimed_tenant_counts
             .get(tenant_id)
@@ -1789,6 +1978,9 @@ impl EndpointExecutionLedger {
         };
 
         let mut to_reclaim: BTreeMap<(TenantId, String), Option<u64>> = BTreeMap::new();
+        let mut pending_anchor_pins: BTreeMap<TenantId, DurableFloorAnchorCheckpoint> =
+            BTreeMap::new();
+        let mut new_pinned_tenants = 0usize;
         let mut new_reclaimed_by_tenant: BTreeMap<TenantId, usize> = BTreeMap::new();
         let mut new_reclaimed_keys = 0usize;
         for (tenant_id, campaign_id) in keys {
@@ -1800,9 +1992,9 @@ impl EndpointExecutionLedger {
                 continue;
             }
             let existing_floor = self.reclaimed_watermarks.get(&key).copied().unwrap_or(0);
-            let anchored_floor = self
-                .read_durable_anchored_floor(tenant_id, campaign_id)?
-                .unwrap_or(0);
+            let anchored_with_cp =
+                self.read_durable_anchored_floor_with_checkpoint(tenant_id, campaign_id)?;
+            let anchored_floor = anchored_with_cp.as_ref().map_or(0, |(floor, _)| *floor);
             let required_hwm = in_mem_hwm.max(existing_floor).max(anchored_floor);
             let archived_hwm = archive
                 .archived_high_water_mark(tenant_id, campaign_id)
@@ -1814,7 +2006,32 @@ impl EndpointExecutionLedger {
                     reason: "archived retired campaign high-water mark is missing or behind in-memory marker",
                 });
             };
-            let covered_by_anchor = existing_floor == 0 && anchored_floor >= archived;
+            let covered_by_anchor = if existing_floor == 0
+                && let Some((_, cp)) = anchored_with_cp
+                && anchored_floor >= archived
+            {
+                let is_new_anchor_tenant = !self
+                    .durable_floor_anchor_checkpoints
+                    .contains_key(tenant_id)
+                    && !pending_anchor_pins.contains_key(tenant_id);
+                let can_pin = !is_new_anchor_tenant
+                    || self
+                        .durable_floor_anchor_checkpoints
+                        .len()
+                        .saturating_add(new_pinned_tenants)
+                        < self.max_anchored_tenants;
+                if can_pin {
+                    if is_new_anchor_tenant {
+                        new_pinned_tenants = new_pinned_tenants.saturating_add(1);
+                    }
+                    pending_anchor_pins.insert(tenant_id.clone(), cp);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
             if existing_floor == 0 && !covered_by_anchor {
                 let base_tenant = self
                     .reclaimed_tenant_counts
@@ -1844,6 +2061,12 @@ impl EndpointExecutionLedger {
             return Err(PatchError::ExecutionLedgerCapacityExceeded {
                 max_entries: self.max_reclaimed_watermarks_global,
             });
+        }
+
+        // Persist newly relied-upon anchor checkpoints before discarding any local continuity
+        // state so anchor rollback, replacement, or archive regression can never slip past.
+        for (tenant_id, cp) in pending_anchor_pins {
+            let _ = self.try_pin_verified_anchor_checkpoint(&tenant_id, cp);
         }
 
         let reclaimed = to_reclaim.len();
@@ -2014,6 +2237,31 @@ impl EndpointExecutionLedger {
             confirmed_reclaimed.push(((tenant_id.clone(), campaign_id.clone()), effective_floor));
         }
 
+        if snapshot.durable_floor_anchor_checkpoints.len() > self.max_anchored_tenants {
+            return Err(PatchError::ExecutionLedgerCapacityExceeded {
+                max_entries: self.max_anchored_tenants,
+            });
+        }
+        let new_anchored_tenants = snapshot
+            .durable_floor_anchor_checkpoints
+            .keys()
+            .filter(|tenant_id| {
+                !self
+                    .durable_floor_anchor_checkpoints
+                    .contains_key(*tenant_id)
+            })
+            .count();
+        if self
+            .durable_floor_anchor_checkpoints
+            .len()
+            .saturating_add(new_anchored_tenants)
+            > self.max_anchored_tenants
+        {
+            return Err(PatchError::ExecutionLedgerCapacityExceeded {
+                max_entries: self.max_anchored_tenants,
+            });
+        }
+
         let mut confirmed_anchor_cps: Vec<(TenantId, DurableFloorAnchorCheckpoint)> =
             Vec::with_capacity(snapshot.durable_floor_anchor_checkpoints.len());
         for (tenant_id, snap_cp) in &snapshot.durable_floor_anchor_checkpoints {
@@ -2091,6 +2339,7 @@ impl EndpointExecutionLedger {
             self.durable_floor_anchor_checkpoints
                 .insert(tenant_id, effective_cp);
         }
+        self.verified_anchor_floor_cache.clear();
         Ok(restored)
     }
 

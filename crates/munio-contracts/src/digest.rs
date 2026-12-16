@@ -370,6 +370,24 @@ pub const PATCH_FLOOR_ANCHOR_HISTORY_DIGEST_PROFILE: &str =
 /// digests.
 pub const DOMAIN_PATCH_FLOOR_ANCHOR_HISTORY_SHA256: &[u8] =
     b"munio:patch:floor-anchor-history:sha256:v1\0";
+
+/// Canonical profile identifier for durable revocation archive state SHA-256 digests
+/// (domain tag without trailing NUL).
+pub const PATCH_REVOCATION_ARCHIVE_STATE_DIGEST_PROFILE: &str =
+    "munio:patch:revocation-archive-state:sha256:v1";
+
+/// Domain-separation prefix for durable revocation archive state SHA-256 digests.
+pub const DOMAIN_PATCH_REVOCATION_ARCHIVE_STATE_SHA256: &[u8] =
+    b"munio:patch:revocation-archive-state:sha256:v1\0";
+
+/// Canonical profile identifier for durable revocation archive history-chain SHA-256 digests
+/// (domain tag without trailing NUL).
+pub const PATCH_REVOCATION_ARCHIVE_HISTORY_DIGEST_PROFILE: &str =
+    "munio:patch:revocation-archive-history:sha256:v1";
+
+/// Domain-separation prefix for durable revocation archive history-chain SHA-256 digests.
+pub const DOMAIN_PATCH_REVOCATION_ARCHIVE_HISTORY_SHA256: &[u8] =
+    b"munio:patch:revocation-archive-history:sha256:v1\0";
 /// Error returned when constructing a [`DomainTag`] from invalid domain-separation bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -614,6 +632,14 @@ pub const DOMAIN_PATCH_FLOOR_ANCHOR_STATE_SHA256_TAG: DomainTag<'static> =
 pub const DOMAIN_PATCH_FLOOR_ANCHOR_HISTORY_SHA256_TAG: DomainTag<'static> =
     DomainTag(DOMAIN_PATCH_FLOOR_ANCHOR_HISTORY_SHA256);
 
+/// Validated [`DomainTag`] for durable revocation archive state SHA-256 digests.
+pub const DOMAIN_PATCH_REVOCATION_ARCHIVE_STATE_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_PATCH_REVOCATION_ARCHIVE_STATE_SHA256);
+
+/// Validated [`DomainTag`] for durable revocation archive history-chain SHA-256 digests.
+pub const DOMAIN_PATCH_REVOCATION_ARCHIVE_HISTORY_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_PATCH_REVOCATION_ARCHIVE_HISTORY_SHA256);
+
 const BUILTIN_DOMAIN_TAGS: &[DomainTag<'static>] = &[
     DOMAIN_PLAN_CANONICAL_SHA512_TAG,
     DOMAIN_CAS_OBJECT_SHA256_TAG,
@@ -656,6 +682,8 @@ const BUILTIN_DOMAIN_TAGS: &[DomainTag<'static>] = &[
     DOMAIN_PATCH_CAMPAIGN_STRUCTURE_SHA256_TAG,
     DOMAIN_PATCH_FLOOR_ANCHOR_STATE_SHA256_TAG,
     DOMAIN_PATCH_FLOOR_ANCHOR_HISTORY_SHA256_TAG,
+    DOMAIN_PATCH_REVOCATION_ARCHIVE_STATE_SHA256_TAG,
+    DOMAIN_PATCH_REVOCATION_ARCHIVE_HISTORY_SHA256_TAG,
 ];
 
 const fn const_bytes_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1368,6 +1396,22 @@ mod tests {
                 profile: PATCH_FLOOR_ANCHOR_HISTORY_DIGEST_PROFILE,
                 prefix: DOMAIN_PATCH_FLOOR_ANCHOR_HISTORY_SHA256,
                 tag: DOMAIN_PATCH_FLOOR_ANCHOR_HISTORY_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "PATCH_REVOCATION_ARCHIVE_STATE_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_PATCH_REVOCATION_ARCHIVE_STATE_SHA256",
+                tag_name: "DOMAIN_PATCH_REVOCATION_ARCHIVE_STATE_SHA256_TAG",
+                profile: PATCH_REVOCATION_ARCHIVE_STATE_DIGEST_PROFILE,
+                prefix: DOMAIN_PATCH_REVOCATION_ARCHIVE_STATE_SHA256,
+                tag: DOMAIN_PATCH_REVOCATION_ARCHIVE_STATE_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "PATCH_REVOCATION_ARCHIVE_HISTORY_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_PATCH_REVOCATION_ARCHIVE_HISTORY_SHA256",
+                tag_name: "DOMAIN_PATCH_REVOCATION_ARCHIVE_HISTORY_SHA256_TAG",
+                profile: PATCH_REVOCATION_ARCHIVE_HISTORY_DIGEST_PROFILE,
+                prefix: DOMAIN_PATCH_REVOCATION_ARCHIVE_HISTORY_SHA256,
+                tag: DOMAIN_PATCH_REVOCATION_ARCHIVE_HISTORY_SHA256_TAG,
             },
         ];
 
