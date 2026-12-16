@@ -1,11 +1,12 @@
-//! Reference `munio-crypto` verifier adapter for all five `munio-policy` cryptographic
+//! Reference `munio-crypto` verifier adapter for all six `munio-policy` cryptographic
 //! verification ports.
 //!
 //! [`PolicyCryptoVerifier`] bridges [`AutoCorrectAuthorizationVerifier`],
-//! [`OwnershipLedgerVerifier`], [`DesiredScopeVerifier`], [`DeletionReceiptVerifier`], and
-//! [`DistributionRightsVerifier`] onto [`verify_cosignature_envelope_with_policy`] with strict
-//! per-role domain separation, canonical MCJ-1 subject tagging, and explicit per-authority grant
-//! authorization (never accepting an arbitrary key from a global trusted-key pool).
+//! [`OwnershipLedgerVerifier`], [`DesiredScopeVerifier`], [`DeletionReceiptVerifier`],
+//! [`DistributionRightsVerifier`], and [`LegalHoldSnapshotVerifier`] onto
+//! [`verify_cosignature_envelope_with_policy`] with strict per-role domain separation, canonical
+//! MCJ-1 subject tagging, and explicit per-authority grant authorization (never accepting an
+//! arbitrary key from a global trusted-key pool).
 
 use std::collections::BTreeMap;
 
@@ -23,7 +24,10 @@ use munio_crypto::verify::{
 };
 
 use crate::compiler::{AutoCorrectAuthorization, AutoCorrectAuthorizationVerifier};
-use crate::compliance::{DistributionMode, DistributionRightsRecord, DistributionRightsVerifier};
+use crate::compliance::{
+    DistributionMode, DistributionRightsRecord, DistributionRightsVerifier, LegalHoldSnapshot,
+    LegalHoldSnapshotVerifier,
+};
 use crate::document::PolicyLifecycleMode;
 use crate::error::PolicyError;
 use crate::prune::{
@@ -79,6 +83,9 @@ pub const DELETION_CONFIRMATION_SUBJECT_KIND: &str = "munio.policy.deletion-conf
 
 /// Canonical MCJ-1 subject kind tag for signed [`DistributionRightsRecord`] records.
 pub const DISTRIBUTION_RIGHTS_SUBJECT_KIND: &str = "munio.policy.distribution-rights.v1";
+
+/// Canonical MCJ-1 subject kind tag for signed [`LegalHoldSnapshot`] records.
+pub const LEGAL_HOLD_SNAPSHOT_SUBJECT_KIND: &str = "munio.policy.legal-hold-snapshot.v1";
 
 /// Cryptographic policy context forwarded to [`verify_cosignature_envelope_with_policy`].
 #[derive(Debug, Clone, Copy)]
@@ -199,6 +206,20 @@ pub struct DistributionRightsAuthorityGrant {
     pub distribution_mode: DistributionMode,
     /// Authorized reviewing principal identifier.
     pub reviewed_by: PrincipalId,
+    /// Ordered trusted component keys bound strictly to this grant.
+    pub trusted_keys: Vec<TrustedComponentKey>,
+}
+
+/// Explicit per-authority grant authorizing `attested_by` to attest complete
+/// [`LegalHoldSnapshot`] artifacts for `(tenant_id, subject_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegalHoldSnapshotAuthorityGrant {
+    /// Authorized owning tenant identifier.
+    pub tenant_id: TenantId,
+    /// Authorized canonical dataset or subject identifier.
+    pub subject_id: String,
+    /// Authorized attesting governance principal identifier.
+    pub attested_by: PrincipalId,
     /// Ordered trusted component keys bound strictly to this grant.
     pub trusted_keys: Vec<TrustedComponentKey>,
 }
@@ -710,7 +731,55 @@ pub fn distribution_rights_subject(
         .map_err(PolicyError::Mcj1)
 }
 
-/// Reference `munio-crypto` verifier implementing all five `munio-policy` cryptographic
+/// Build the canonical role-tagged MCJ-1 subject bytes signed for a [`LegalHoldSnapshot`].
+///
+/// # Errors
+///
+/// Returns [`PolicyError::Mcj1`] if canonicalization fails.
+pub fn legal_hold_snapshot_subject(
+    snapshot: &LegalHoldSnapshot,
+    payload_digest: &Sha256Digest,
+) -> Result<Vec<u8>, PolicyError> {
+    let mut root = BTreeMap::new();
+    root.insert(
+        "kind".to_owned(),
+        JsonValue::String(LEGAL_HOLD_SNAPSHOT_SUBJECT_KIND.to_owned()),
+    );
+    root.insert(
+        "snapshot_id".to_owned(),
+        JsonValue::String(snapshot.snapshot_id.clone()),
+    );
+    root.insert(
+        "tenant_id".to_owned(),
+        JsonValue::String(snapshot.tenant_id.as_str().to_owned()),
+    );
+    root.insert(
+        "subject_id".to_owned(),
+        JsonValue::String(snapshot.subject_id.clone()),
+    );
+    root.insert(
+        "attested_by".to_owned(),
+        JsonValue::String(snapshot.attested_by.as_str().to_owned()),
+    );
+    root.insert(
+        "attested_at_epoch_seconds".to_owned(),
+        JsonValue::String(snapshot.attested_at_epoch_seconds.to_string()),
+    );
+    root.insert(
+        "expires_at_epoch_seconds".to_owned(),
+        JsonValue::String(snapshot.expires_at_epoch_seconds.to_string()),
+    );
+    root.insert(
+        "payload_digest".to_owned(),
+        JsonValue::String(payload_digest.to_hex()),
+    );
+    JsonValue::Object(root)
+        .to_canonical_string()
+        .map(String::into_bytes)
+        .map_err(PolicyError::Mcj1)
+}
+
+/// Reference `munio-crypto` verifier implementing all six `munio-policy` cryptographic
 /// verification ports with strict role separation and per-authority authorization grants.
 pub struct PolicyCryptoVerifier<'a> {
     context: PolicyCryptoContext<'a>,
@@ -720,6 +789,7 @@ pub struct PolicyCryptoVerifier<'a> {
     desired_scope_grants: Vec<DesiredScopeAuthorityGrant>,
     deletion_receipt_grants: Vec<DeletionReceiptAuthorityGrant>,
     distribution_rights_grants: Vec<DistributionRightsAuthorityGrant>,
+    legal_hold_snapshot_grants: Vec<LegalHoldSnapshotAuthorityGrant>,
 }
 
 impl<'a> PolicyCryptoVerifier<'a> {
@@ -737,6 +807,7 @@ impl<'a> PolicyCryptoVerifier<'a> {
             desired_scope_grants: Vec::new(),
             deletion_receipt_grants: Vec::new(),
             distribution_rights_grants: Vec::new(),
+            legal_hold_snapshot_grants: Vec::new(),
         }
     }
 
@@ -775,6 +846,16 @@ impl<'a> PolicyCryptoVerifier<'a> {
         grant: DistributionRightsAuthorityGrant,
     ) -> Self {
         self.distribution_rights_grants.push(grant);
+        self
+    }
+
+    /// Register an explicit [`LegalHoldSnapshotAuthorityGrant`].
+    #[must_use]
+    pub fn with_legal_hold_snapshot_grant(
+        mut self,
+        grant: LegalHoldSnapshotAuthorityGrant,
+    ) -> Self {
+        self.legal_hold_snapshot_grants.push(grant);
         self
     }
 
@@ -825,7 +906,11 @@ impl AutoCorrectAuthorizationVerifier for PolicyCryptoVerifier<'_> {
         authorization: &AutoCorrectAuthorization,
         payload_digest: &Sha256Digest,
     ) -> Result<(), PolicyError> {
-        let subject = autocorrect_authorization_subject(authorization, payload_digest)?;
+        let computed_digest = authorization.canonical_payload_digest()?;
+        if &computed_digest != payload_digest {
+            return Err(PolicyError::AutoCorrectNotAuthorized);
+        }
+        let subject = autocorrect_authorization_subject(authorization, &computed_digest)?;
         let matching_keys = self
             .autocorrect_grants
             .iter()
@@ -852,7 +937,13 @@ impl OwnershipLedgerVerifier for PolicyCryptoVerifier<'_> {
         ledger: &OwnershipLedgerSnapshot,
         canonical_payload_digest: &Sha256Digest,
     ) -> Result<(), PolicyError> {
-        let subject = ownership_ledger_subject(ledger, canonical_payload_digest)?;
+        let computed_digest = ledger.canonical_payload_digest()?;
+        if &computed_digest != canonical_payload_digest {
+            return Err(PolicyError::PrunePreconditionUncertain(
+                "ownership ledger canonical payload digest mismatch".to_owned(),
+            ));
+        }
+        let subject = ownership_ledger_subject(ledger, &computed_digest)?;
         let matching_keys = self
             .ownership_ledger_grants
             .iter()
@@ -880,7 +971,13 @@ impl DesiredScopeVerifier for PolicyCryptoVerifier<'_> {
         canonical_digest: &Sha256Digest,
         signature_bytes: &[u8],
     ) -> Result<(), PolicyError> {
-        let subject = desired_scope_subject(desired, canonical_digest)?;
+        let computed_digest = desired.canonical_digest()?;
+        if &computed_digest != canonical_digest {
+            return Err(PolicyError::PrunePreconditionUncertain(
+                "desired scope canonical digest mismatch".to_owned(),
+            ));
+        }
+        let subject = desired_scope_subject(desired, &computed_digest)?;
         let matching_keys = self
             .desired_scope_grants
             .iter()
@@ -908,7 +1005,13 @@ impl DeletionReceiptVerifier for PolicyCryptoVerifier<'_> {
         confirmation: &DeletionConfirmation,
         canonical_payload_digest: &Sha256Digest,
     ) -> Result<(), PolicyError> {
-        let subject = deletion_confirmation_subject(confirmation, canonical_payload_digest)?;
+        let computed_digest = confirmation.canonical_payload_digest()?;
+        if &computed_digest != canonical_payload_digest {
+            return Err(PolicyError::PruneApplyConflict(
+                "deletion confirmation canonical payload digest mismatch".to_owned(),
+            ));
+        }
+        let subject = deletion_confirmation_subject(confirmation, &computed_digest)?;
         let matching_keys = self
             .deletion_receipt_grants
             .iter()
@@ -936,7 +1039,13 @@ impl DistributionRightsVerifier for PolicyCryptoVerifier<'_> {
         record: &DistributionRightsRecord,
         payload_digest: &Sha256Digest,
     ) -> Result<(), PolicyError> {
-        let subject = distribution_rights_subject(record, payload_digest)?;
+        let computed_digest = record.canonical_payload_digest()?;
+        if &computed_digest != payload_digest {
+            return Err(PolicyError::ComplianceAdmissionDenied(
+                "distribution rights canonical payload digest mismatch".to_owned(),
+            ));
+        }
+        let subject = distribution_rights_subject(record, &computed_digest)?;
         let matching_keys = self
             .distribution_rights_grants
             .iter()
@@ -958,6 +1067,38 @@ impl DistributionRightsVerifier for PolicyCryptoVerifier<'_> {
     }
 }
 
+impl LegalHoldSnapshotVerifier for PolicyCryptoVerifier<'_> {
+    fn verify_legal_hold_snapshot(
+        &self,
+        snapshot: &LegalHoldSnapshot,
+        payload_digest: &Sha256Digest,
+    ) -> Result<(), PolicyError> {
+        let computed_digest = snapshot.canonical_payload_digest()?;
+        if &computed_digest != payload_digest {
+            return Err(PolicyError::ComplianceAdmissionDenied(
+                "legal hold snapshot canonical payload digest mismatch".to_owned(),
+            ));
+        }
+        let subject = legal_hold_snapshot_subject(snapshot, &computed_digest)?;
+        let matching_keys = self
+            .legal_hold_snapshot_grants
+            .iter()
+            .filter(|grant| {
+                grant.tenant_id == snapshot.tenant_id
+                    && grant.subject_id == snapshot.subject_id
+                    && grant.attested_by == snapshot.attested_by
+            })
+            .map(|grant| grant.trusted_keys.as_slice());
+        self.verify_against_key_sets(
+            SignatureDomain::PolicyLegalHoldSnapshot,
+            &snapshot.signature_bytes,
+            subject,
+            matching_keys,
+        )
+        .map_err(PolicyError::ComplianceAdmissionDenied)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
@@ -967,8 +1108,25 @@ mod tests {
 
     use crate::compiler::{ApprovedPolicyRevision, VerifiedAutoCorrectAuthorization};
     use crate::compliance::{
-        PackControlContent, admit_compliance_pack, compute_pack_control_manifest_digest,
+        DistributionRightsRevocationChecker, LegalHold, PackControlContent,
+        admit_compliance_pack_with_revocation, compute_pack_control_manifest_digest,
+        verify_legal_hold_snapshot,
     };
+
+    struct TestAllowAllRevocationChecker;
+
+    impl DistributionRightsRevocationChecker for TestAllowAllRevocationChecker {
+        fn verify_not_revoked(
+            &self,
+            _rights_record_id: &str,
+            _pack_id: &str,
+            _tenant_id: Option<&TenantId>,
+            _reviewed_by: &PrincipalId,
+            _now_epoch_seconds: u64,
+        ) -> Result<(), PolicyError> {
+            Ok(())
+        }
+    }
     use crate::prune::{
         DesiredScopeFreshnessAnchor, DurableFreshnessAuthority, LedgerFreshnessConstraint,
         OwnershipLedgerRecord, TrustedFreshnessBootstrap, VerifiedOwnershipLedger,
@@ -1877,11 +2035,13 @@ mod tests {
             distribution_rights_subject(&builtin_rights, &builtin_digest)?,
             &k_rights_builtin,
         )?;
+        let revocation_checker = TestAllowAllRevocationChecker;
         assert!(
-            admit_compliance_pack(
+            admit_compliance_pack_with_revocation(
                 "hds-referentiel",
                 Some(&builtin_rights),
                 &verifier,
+                &revocation_checker,
                 1_795_000_000,
                 &hds_controls,
             )
@@ -1918,10 +2078,11 @@ mod tests {
             &k_rights_customer,
         )?;
         assert!(
-            admit_compliance_pack(
+            admit_compliance_pack_with_revocation(
                 "cis-benchmarks",
                 Some(&customer_rights),
                 &verifier,
+                &revocation_checker,
                 1_795_000_000,
                 &cis_controls,
             )
@@ -2271,7 +2432,7 @@ mod tests {
         verifier.verify_desired_scope(&desired, &desired_digest, &desired_sig)?;
 
         let mut confirmation = DeletionConfirmation {
-            tenant_id: ta,
+            tenant_id: ta.clone(),
             target_scope_id: "dev-cnsa".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             object_id: "99-cnsa.conf".to_owned(),
@@ -2381,6 +2542,12 @@ mod tests {
                 distribution_mode: DistributionMode::BuiltInReferenceMapping,
                 reviewed_by: shared_principal.clone(),
                 trusted_keys: shared_keys.clone(),
+            })
+            .with_legal_hold_snapshot_grant(LegalHoldSnapshotAuthorityGrant {
+                tenant_id: ta.clone(),
+                subject_id: "dataset-iso".to_owned(),
+                attested_by: shared_principal.clone(),
+                trusted_keys: shared_keys.clone(),
             });
 
         // 1. AutoCorrect rejects broad TenantAuthorization and sibling policy domains.
@@ -2484,7 +2651,7 @@ mod tests {
 
         // 4. DeletionConfirmation rejects broad Evidence and sibling PolicyOwnershipLedger.
         let mut confirmation = DeletionConfirmation {
-            tenant_id: ta,
+            tenant_id: ta.clone(),
             target_scope_id: "dev-iso".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             object_id: "99-iso.conf".to_owned(),
@@ -2530,7 +2697,7 @@ mod tests {
             framework_version: "2.0".to_owned(),
             distribution_mode: DistributionMode::BuiltInReferenceMapping,
             license_basis: "ID-only technical reference mapping".to_owned(),
-            reviewed_by: shared_principal,
+            reviewed_by: shared_principal.clone(),
             issued_at_epoch_seconds: 1_790_000_000,
             expires_at_epoch_seconds: Some(1_810_000_000),
             third_party_prose_redistributable: false,
@@ -2546,6 +2713,7 @@ mod tests {
             SignatureDomain::TrustRootUpdate,
             SignatureDomain::PolicyAutoCorrectAuthorization,
             SignatureDomain::PolicyOwnershipLedger,
+            SignatureDomain::PolicyLegalHoldSnapshot,
         ] {
             rights.signature_bytes = sign_detached(
                 wrong_domain,
@@ -2558,6 +2726,359 @@ mod tests {
                 Err(PolicyError::ComplianceAdmissionDenied(_))
             ));
         }
+
+        // 6. LegalHoldSnapshot rejects broad TrustRootUpdate and sibling policy domains.
+        let mut snapshot = LegalHoldSnapshot {
+            snapshot_id: "lh-snap-iso".to_owned(),
+            tenant_id: ta,
+            subject_id: "dataset-iso".to_owned(),
+            attested_by: shared_principal,
+            attested_at_epoch_seconds: 1_795_000_000,
+            expires_at_epoch_seconds: 1_795_003_600,
+            holds: Vec::new(),
+            signature_bytes: Vec::new(),
+        };
+        let snap_digest = snapshot.canonical_payload_digest()?;
+        for wrong_domain in [
+            SignatureDomain::TrustRootUpdate,
+            SignatureDomain::PolicyDistributionRights,
+            SignatureDomain::PolicyAutoCorrectAuthorization,
+            SignatureDomain::PolicyOwnershipLedger,
+        ] {
+            snapshot.signature_bytes = sign_detached(
+                wrong_domain,
+                SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+                legal_hold_snapshot_subject(&snapshot, &snap_digest)?,
+                &shared_keys,
+            )?;
+            assert!(matches!(
+                verifier.verify_legal_hold_snapshot(&snapshot, &snap_digest),
+                Err(PolicyError::ComplianceAdmissionDenied(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legal_hold_snapshot_verifier_enforces_grants_and_completeness()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ta = tenant_a()?;
+        let tb = tenant_b()?;
+        let attester = principal("0196f800-0000-7000-8000-00000000e001")?;
+        let other_attester = principal("0196f800-0000-7000-8000-00000000e002")?;
+        let issuer = principal("0196f800-0000-7000-8000-00000000e003")?;
+        let k_lh = make_mns3_keys("legal-hold-snap-key");
+        let det = DeterministicVerifier;
+
+        let verifier = PolicyCryptoVerifier::new(PolicyCryptoContext::hybrid_genesis(), &det)
+            .with_legal_hold_snapshot_grant(LegalHoldSnapshotAuthorityGrant {
+                tenant_id: ta.clone(),
+                subject_id: "dataset-patient-01".to_owned(),
+                attested_by: attester.clone(),
+                trusted_keys: k_lh.clone(),
+            });
+
+        let hold = LegalHold {
+            hold_id: "hold-litigation-01".to_owned(),
+            tenant_id: ta.clone(),
+            subject_id: "dataset-patient-01".to_owned(),
+            issued_by: issuer,
+            active: true,
+        };
+        let mut snapshot = LegalHoldSnapshot {
+            snapshot_id: "lh-snap-01".to_owned(),
+            tenant_id: ta.clone(),
+            subject_id: "dataset-patient-01".to_owned(),
+            attested_by: attester.clone(),
+            attested_at_epoch_seconds: 1_795_000_000,
+            expires_at_epoch_seconds: 1_795_003_600,
+            holds: vec![hold],
+            signature_bytes: Vec::new(),
+        };
+        let digest = snapshot.canonical_payload_digest()?;
+        snapshot.signature_bytes = sign_detached(
+            SignatureDomain::PolicyLegalHoldSnapshot,
+            SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+            legal_hold_snapshot_subject(&snapshot, &digest)?,
+            &k_lh,
+        )?;
+        let verified = verify_legal_hold_snapshot(&snapshot, &verifier, 1_795_000_100)?;
+        assert_eq!(verified.holds().len(), 1);
+        assert_eq!(verified.payload_digest(), digest);
+
+        // Silent omission of the active hold invalidates the signature fail-closed.
+        let mut omitted = snapshot.clone();
+        omitted.holds.clear();
+        assert!(matches!(
+            verify_legal_hold_snapshot(&omitted, &verifier, 1_795_000_100),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Signed empty complete-set snapshot succeeds when legitimately attested.
+        let mut empty_snap = LegalHoldSnapshot {
+            snapshot_id: "lh-snap-empty".to_owned(),
+            tenant_id: ta,
+            subject_id: "dataset-patient-01".to_owned(),
+            attested_by: attester,
+            attested_at_epoch_seconds: 1_795_000_000,
+            expires_at_epoch_seconds: 1_795_003_600,
+            holds: Vec::new(),
+            signature_bytes: Vec::new(),
+        };
+        let empty_digest = empty_snap.canonical_payload_digest()?;
+        empty_snap.signature_bytes = sign_detached(
+            SignatureDomain::PolicyLegalHoldSnapshot,
+            SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+            legal_hold_snapshot_subject(&empty_snap, &empty_digest)?,
+            &k_lh,
+        )?;
+        assert!(
+            verify_legal_hold_snapshot(&empty_snap, &verifier, 1_795_000_100)?
+                .holds()
+                .is_empty()
+        );
+
+        // Wrong tenant, wrong subject, and wrong attester are rejected even when freshly signed
+        // with the same key material.
+        let mutations: [&dyn Fn(&mut LegalHoldSnapshot); 3] = [
+            &|s: &mut LegalHoldSnapshot| s.tenant_id = tb.clone(),
+            &|s: &mut LegalHoldSnapshot| s.subject_id = "dataset-other".to_owned(),
+            &|s: &mut LegalHoldSnapshot| s.attested_by = other_attester.clone(),
+        ];
+        for mutate in mutations {
+            let mut bad = empty_snap.clone();
+            mutate(&mut bad);
+            let bad_digest = bad.canonical_payload_digest()?;
+            bad.signature_bytes = sign_detached(
+                SignatureDomain::PolicyLegalHoldSnapshot,
+                SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+                legal_hold_snapshot_subject(&bad, &bad_digest)?,
+                &k_lh,
+            )?;
+            assert!(matches!(
+                verifier.verify_legal_hold_snapshot(&bad, &bad_digest),
+                Err(PolicyError::ComplianceAdmissionDenied(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn all_six_verifiers_reject_mismatched_caller_supplied_digest()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ta = tenant_a()?;
+        let p = principal("0196f800-0000-7000-8000-00000000f001")?;
+        let keys = make_mns3_keys("digest-check-key");
+        let det = DeterministicVerifier;
+        let bogus_digest = sha256(b"unrelated-forged-payload-digest");
+
+        let verifier = PolicyCryptoVerifier::new(PolicyCryptoContext::hybrid_genesis(), &det)
+            .with_autocorrect_grant(AutoCorrectAuthorityGrant {
+                tenant_id: ta.clone(),
+                principal_id: p.clone(),
+                scope_id: "org-dig".to_owned(),
+                max_mode: PolicyLifecycleMode::AutoCorrect,
+                trusted_keys: keys.clone(),
+            })
+            .with_ownership_ledger_grant(OwnershipLedgerAuthorityGrant {
+                tenant_id: ta.clone(),
+                target_scope_id: "dev-dig".to_owned(),
+                scope_family: "linux.sysctl.dropin".to_owned(),
+                signer: "signer-dig".to_owned(),
+                trusted_keys: keys.clone(),
+            })
+            .with_desired_scope_grant(DesiredScopeAuthorityGrant {
+                tenant_id: ta.clone(),
+                target_scope_id: "dev-dig".to_owned(),
+                scope_family: "linux.sysctl.dropin".to_owned(),
+                owner: "owner-dig".to_owned(),
+                signer: "signer-dig".to_owned(),
+                trusted_keys: keys.clone(),
+            })
+            .with_deletion_receipt_grant(DeletionReceiptAuthorityGrant {
+                tenant_id: ta.clone(),
+                target_scope_id: "dev-dig".to_owned(),
+                scope_family: "linux.sysctl.dropin".to_owned(),
+                owner: "owner-dig".to_owned(),
+                signer: "signer-dig".to_owned(),
+                trusted_keys: keys.clone(),
+            })
+            .with_distribution_rights_grant(DistributionRightsAuthorityGrant {
+                tenant_id: None,
+                pack_id: "hds-referentiel".to_owned(),
+                framework_version: "2.0".to_owned(),
+                distribution_mode: DistributionMode::BuiltInReferenceMapping,
+                reviewed_by: p.clone(),
+                trusted_keys: keys.clone(),
+            })
+            .with_legal_hold_snapshot_grant(LegalHoldSnapshotAuthorityGrant {
+                tenant_id: ta.clone(),
+                subject_id: "dataset-dig".to_owned(),
+                attested_by: p.clone(),
+                trusted_keys: keys.clone(),
+            });
+
+        // 1. AutoCorrectAuthorizationVerifier: even if signature matches bogus_digest, mismatch
+        //    against authorization.canonical_payload_digest() fails closed.
+        let mut approved = BTreeSet::new();
+        approved.insert(ApprovedPolicyRevision {
+            policy_id: "pol-dig".to_owned(),
+            revision: 1,
+            content_digest: sha256(b"pol-dig-v1"),
+        });
+        let mut auth = AutoCorrectAuthorization {
+            authorization_id: "ac-dig".to_owned(),
+            tenant_id: ta.clone(),
+            authorized_by: p.clone(),
+            scope_id: "org-dig".to_owned(),
+            max_mode: PolicyLifecycleMode::AutoCorrect,
+            expires_at_unix: 2_000_000_000,
+            approved_revisions: approved,
+            signature_bytes: Vec::new(),
+        };
+        auth.signature_bytes = sign_detached(
+            SignatureDomain::PolicyAutoCorrectAuthorization,
+            SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+            autocorrect_authorization_subject(&auth, &bogus_digest)?,
+            &keys,
+        )?;
+        assert_eq!(
+            verifier.verify_authorization(&auth, &bogus_digest),
+            Err(PolicyError::AutoCorrectNotAuthorized)
+        );
+
+        // 2. OwnershipLedgerVerifier
+        let mut ledger = OwnershipLedgerSnapshot {
+            tenant_id: ta.clone(),
+            target_scope_id: "dev-dig".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            epoch: 1,
+            ancestor_generations: BTreeMap::new(),
+            signer: "signer-dig".to_owned(),
+            records: BTreeMap::new(),
+            signature_bytes: Vec::new(),
+        };
+        ledger.signature_bytes = sign_detached(
+            SignatureDomain::PolicyOwnershipLedger,
+            SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+            ownership_ledger_subject(&ledger, &bogus_digest)?,
+            &keys,
+        )?;
+        assert!(matches!(
+            verifier.verify_ledger(&ledger, &bogus_digest),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
+
+        // 3. DesiredScopeVerifier
+        let desired = CompleteScopeDeclaration {
+            tenant_id: ta.clone(),
+            target_scope_id: "dev-dig".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            owner: "owner-dig".to_owned(),
+            signer: "signer-dig".to_owned(),
+            desired_generation: 1,
+            policy_id: "pol-dig".to_owned(),
+            policy_revision: 1,
+            policy_content_digest: sha256(b"pol-dig-v1"),
+            bound_ledger_epoch: 1,
+            complete: true,
+            desired_objects: BTreeMap::new(),
+        };
+        let desired_sig = sign_detached(
+            SignatureDomain::PolicyDesiredScope,
+            SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+            desired_scope_subject(&desired, &bogus_digest)?,
+            &keys,
+        )?;
+        assert!(matches!(
+            verifier.verify_desired_scope(&desired, &bogus_digest, &desired_sig),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
+
+        // 4. DeletionReceiptVerifier
+        let mut confirmation = DeletionConfirmation {
+            tenant_id: ta.clone(),
+            target_scope_id: "dev-dig".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            object_id: "99-dig.conf".to_owned(),
+            owner: "owner-dig".to_owned(),
+            policy_id: "pol-dig".to_owned(),
+            policy_revision: 1,
+            policy_content_digest: sha256(b"pol-dig-v1"),
+            recorded_epoch: 1,
+            ledger_epoch: 1,
+            ledger_digest: ledger.canonical_payload_digest()?,
+            deleted_digest: sha256(b"val-dig"),
+            deleted_revision: 1,
+            signer: "signer-dig".to_owned(),
+            signature_bytes: Vec::new(),
+        };
+        confirmation.signature_bytes = sign_detached(
+            SignatureDomain::PolicyDeletionConfirmation,
+            SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+            deletion_confirmation_subject(&confirmation, &bogus_digest)?,
+            &keys,
+        )?;
+        assert!(matches!(
+            verifier.verify_deletion_confirmation(&confirmation, &bogus_digest),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+
+        // 5. DistributionRightsVerifier
+        let hds_controls = [PackControlContent {
+            control_id: "HDS-2.0-ENC-01",
+            verbatim_third_party_prose: None,
+        }];
+        let mut rights = DistributionRightsRecord {
+            record_id: "rights-dig-01".to_owned(),
+            tenant_id: None,
+            pack_id: "hds-referentiel".to_owned(),
+            framework_version: "2.0".to_owned(),
+            distribution_mode: DistributionMode::BuiltInReferenceMapping,
+            license_basis: "ID-only technical reference mapping".to_owned(),
+            reviewed_by: p.clone(),
+            issued_at_epoch_seconds: 1_790_000_000,
+            expires_at_epoch_seconds: Some(1_810_000_000),
+            third_party_prose_redistributable: false,
+            control_manifest_digest: compute_pack_control_manifest_digest(
+                "hds-referentiel",
+                "2.0",
+                &hds_controls,
+            )?,
+            signature_bytes: Vec::new(),
+        };
+        rights.signature_bytes = sign_detached(
+            SignatureDomain::PolicyDistributionRights,
+            SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+            distribution_rights_subject(&rights, &bogus_digest)?,
+            &keys,
+        )?;
+        assert!(matches!(
+            verifier.verify_rights_signature(&rights, &bogus_digest),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // 6. LegalHoldSnapshotVerifier
+        let mut snapshot = LegalHoldSnapshot {
+            snapshot_id: "lh-snap-dig".to_owned(),
+            tenant_id: ta,
+            subject_id: "dataset-dig".to_owned(),
+            attested_by: p,
+            attested_at_epoch_seconds: 1_795_000_000,
+            expires_at_epoch_seconds: 1_795_003_600,
+            holds: Vec::new(),
+            signature_bytes: Vec::new(),
+        };
+        snapshot.signature_bytes = sign_detached(
+            SignatureDomain::PolicyLegalHoldSnapshot,
+            SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+            legal_hold_snapshot_subject(&snapshot, &bogus_digest)?,
+            &keys,
+        )?;
+        assert!(matches!(
+            verifier.verify_legal_hold_snapshot(&snapshot, &bogus_digest),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
         Ok(())
     }
 }

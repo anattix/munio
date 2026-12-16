@@ -2278,6 +2278,156 @@ mod kani_proofs {
         }
     }
 
+    /// Proves [`most_restrictive`] across three active contributions over all valid 3-element
+    /// partial orders and all six input permutations: chooses the unique active input value that
+    /// is `<=` every active input (including when two inputs are mutually incomparable and the
+    /// third active input is their common lower bound), or returns
+    /// [`MergeError::IncomparableValues`] (never synthesizing an unoffered lower bound from the
+    /// poset).
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn kani_merge_most_restrictive_three_active() {
+        let ctx = arbitrary_context();
+        let r0: u32 = kani::any();
+        let r1: u32 = kani::any();
+        let r2: u32 = kani::any();
+        kani::assume(r0 < 8 && r1 < 8 && r2 < 8);
+
+        let Ok(order) = PartialOrder::new(&[r0, r1, r2]) else {
+            return;
+        };
+
+        let v0: u8 = kani::any();
+        let v1: u8 = kani::any();
+        let v2: u8 = kani::any();
+        kani::assume(v0 < 3 && v1 < 3 && v2 < 3);
+
+        let perm: u8 = kani::any();
+        kani::assume(perm < 6);
+
+        let c0 = Contribution {
+            key: PrecedenceKey {
+                scope_depth: 0,
+                link_order: 0,
+                assignment_id: 0_u8,
+            },
+            context: ctx,
+            enforced: false,
+            value: v0,
+        };
+        let c1 = Contribution {
+            key: PrecedenceKey {
+                scope_depth: 1,
+                link_order: 0,
+                assignment_id: 1_u8,
+            },
+            context: ctx,
+            enforced: false,
+            value: v1,
+        };
+        let c2 = Contribution {
+            key: PrecedenceKey {
+                scope_depth: 2,
+                link_order: 0,
+                assignment_id: 2_u8,
+            },
+            context: ctx,
+            enforced: false,
+            value: v2,
+        };
+
+        let input = match perm {
+            0 => [c0, c1, c2],
+            1 => [c0, c2, c1],
+            2 => [c1, c0, c2],
+            3 => [c1, c2, c0],
+            4 => [c2, c0, c1],
+            _ => [c2, c1, c0],
+        };
+
+        let res = most_restrictive(&input, ctx, None, &order);
+
+        let v0_lb = order.is_le(v0, v1) && order.is_le(v0, v2);
+        let v1_lb = order.is_le(v1, v0) && order.is_le(v1, v2);
+        let v2_lb = order.is_le(v2, v0) && order.is_le(v2, v1);
+
+        // Antisymmetry guarantees any lower bound among active inputs is unique.
+        if v0_lb && v1_lb {
+            assert_eq!(v0, v1);
+        }
+        if v0_lb && v2_lb {
+            assert_eq!(v0, v2);
+        }
+        if v1_lb && v2_lb {
+            assert_eq!(v1, v2);
+        }
+
+        let expected_opt = if v0_lb {
+            Some(v0)
+        } else if v1_lb {
+            Some(v1)
+        } else if v2_lb {
+            Some(v2)
+        } else {
+            None
+        };
+
+        match expected_opt {
+            Some(expected) => match res {
+                Ok(outcome) => {
+                    let m = outcome.effective;
+                    assert_eq!(m, expected);
+                    assert!(m == v0 || m == v1 || m == v2);
+                    assert!(order.is_le(m, v0));
+                    assert!(order.is_le(m, v1));
+                    assert!(order.is_le(m, v2));
+                    let expected_winners = usize::from(v0 == expected)
+                        + usize::from(v1 == expected)
+                        + usize::from(v2 == expected);
+                    assert_eq!(outcome.winning_keys.len(), expected_winners);
+                    assert_eq!(outcome.eliminated.len(), 3 - expected_winners);
+                    kani::cover!(
+                        v0 != v1 && !order.is_le(v0, v1) && !order.is_le(v1, v0) && v2 == expected,
+                        "most_restrictive_3_incomparable_pair_with_active_common_min"
+                    );
+                    kani::cover!(
+                        expected_winners == 2,
+                        "most_restrictive_3_two_tied_min_winners"
+                    );
+                    kani::cover!(expected_winners == 3, "most_restrictive_3_all_tied");
+                }
+                Err(_) => {
+                    assert!(false);
+                }
+            },
+            None => {
+                assert_eq!(res, Err(MergeError::IncomparableValues));
+                let mut outside_common_lb = false;
+                let mut x: u8 = 0;
+                while x < 3 {
+                    if x != v0
+                        && x != v1
+                        && x != v2
+                        && order.is_le(x, v0)
+                        && order.is_le(x, v1)
+                        && order.is_le(x, v2)
+                    {
+                        outside_common_lb = true;
+                    }
+                    x += 1;
+                }
+                kani::cover!(
+                    outside_common_lb,
+                    "most_restrictive_3_never_invents_unoffered_lower_bound"
+                );
+                kani::cover!(
+                    !outside_common_lb,
+                    "most_restrictive_3_no_lower_bound_anywhere"
+                );
+            }
+        }
+    }
+
     #[kani::proof]
     #[kani::unwind(4)]
     fn kani_merge_device_restriction_dominance() {

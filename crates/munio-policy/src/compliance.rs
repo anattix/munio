@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use munio_contracts::digest::{
     DOMAIN_EVIDENCE_OUTER_SIGNING_V1, DOMAIN_POLICY_COMPLIANCE_ASSESSMENT_PLAN_SHA256_TAG,
     DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256_TAG, DOMAIN_POLICY_COMPLIANCE_MANIFEST_SHA256_TAG,
-    DOMAIN_POLICY_DISTRIBUTION_RIGHTS_SHA256_TAG, DOMAIN_POLICY_OSCAL_UUID_SHA256_TAG,
-    Sha256Digest,
+    DOMAIN_POLICY_DISTRIBUTION_RIGHTS_SHA256_TAG, DOMAIN_POLICY_LEGAL_HOLD_SNAPSHOT_SHA256_TAG,
+    DOMAIN_POLICY_OSCAL_UUID_SHA256_TAG, Sha256Digest,
 };
 use munio_contracts::ids::{PrincipalId, TenantId, is_canonical_identifier};
 use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_NODES, MCJ1_MAX_STRING_BYTES};
@@ -388,8 +388,8 @@ pub trait DistributionRightsRevocationChecker {
     ) -> Result<(), PolicyError>;
 }
 
-/// Inspected compliance pack control entry evaluated by [`admit_compliance_pack`]'s ID-only
-/// third-party prose guard.
+/// Inspected compliance pack control entry evaluated by
+/// [`admit_compliance_pack_with_revocation`]'s ID-only third-party prose guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PackControlContent<'a> {
     /// Canonical control identifier referenced by this pack entry.
@@ -522,8 +522,9 @@ fn compute_pack_control_manifest(
     ))
 }
 
-/// Sealed admission token proving a compliance pack passed [`admit_compliance_pack`] with a
-/// verified, non-expired [`DistributionRightsRecord`] and the ID-only third-party prose guard.
+/// Sealed admission token proving a compliance pack passed
+/// [`admit_compliance_pack_with_revocation`] with a verified, non-expired, non-revoked
+/// [`DistributionRightsRecord`] and the ID-only third-party prose guard.
 ///
 /// The token retains the underlying rights-record expiration, prose-redistribution flag, and a
 /// domain-separated digest plus exact set of inspected control identifiers so downstream exporters
@@ -727,7 +728,7 @@ impl AdmittedCompliancePack {
     /// timestamp, `issued_at_epoch_seconds == 0`, `expires_at <= issued_at`, lifetime exceeds
     /// [`MAX_RIGHTS_TOKEN_LIFETIME_SECS`], `now_epoch_seconds < issued_at`, or
     /// `now_epoch_seconds >= exp`.
-    pub fn verify_active_at(&self, now_epoch_seconds: u64) -> Result<(), PolicyError> {
+    pub(crate) fn verify_active_at(&self, now_epoch_seconds: u64) -> Result<(), PolicyError> {
         if !is_spec_admissible(self.spec) {
             return Err(PolicyError::ComplianceAdmissionDenied(format!(
                 "compliance pack `{}` is not admitted",
@@ -773,13 +774,16 @@ impl AdmittedCompliancePack {
         Ok(())
     }
 
-    /// Verify that this admission token is both active at `now_epoch_seconds` and not withdrawn
-    /// according to an authoritative [`DistributionRightsRevocationChecker`].
+    /// Verify that this admission token is both active at `now_epoch_seconds` (admitted, not
+    /// draft-blocked, bounded lifetime `<= MAX_RIGHTS_TOKEN_LIFETIME_SECS`, within
+    /// `[issued_at_epoch_seconds, expires_at_epoch_seconds)`) and not withdrawn according to an
+    /// authoritative [`DistributionRightsRevocationChecker`].
     ///
     /// # Errors
     ///
-    /// Propagates errors from [`Self::verify_active_at`] or
-    /// [`DistributionRightsRevocationChecker::verify_not_revoked`].
+    /// Returns [`PolicyError::ComplianceAdmissionDenied`] if the admission token is draft-blocked,
+    /// has an invalid or excessive lifetime, is not yet active or expired at `now_epoch_seconds`,
+    /// or fails [`DistributionRightsRevocationChecker::verify_not_revoked`].
     pub fn verify_active_with_revocation(
         &self,
         now_epoch_seconds: u64,
@@ -815,7 +819,7 @@ impl AdmittedCompliancePack {
 ///   `control_id` entries, or
 /// - any entry in `pack_controls` carries non-whitespace `verbatim_third_party_prose` while the
 ///   pack mode or rights record forbids prose redistribution (ID-only guard).
-pub fn admit_compliance_pack(
+pub(crate) fn admit_compliance_pack(
     pack_id: &str,
     rights_record: Option<&DistributionRightsRecord>,
     rights_verifier: &dyn DistributionRightsVerifier,
@@ -963,13 +967,18 @@ pub fn admit_compliance_pack(
     })
 }
 
-/// Admit a compliance pack and additionally confirm via `revocation_checker` that neither the
-/// rights record nor its reviewer has been withdrawn at `now_epoch_seconds`.
+/// Admit a compliance pack against the catalog, its cryptographically verified
+/// [`DistributionRightsRecord`], direct inspection of `pack_controls` under the ID-only
+/// third-party prose guard, and an authoritative [`DistributionRightsRevocationChecker`],
+/// returning a sealed [`AdmittedCompliancePack`] token bound to the inspected control manifest.
 ///
 /// # Errors
 ///
-/// Propagates errors from [`admit_compliance_pack`] and
-/// [`AdmittedCompliancePack::verify_active_with_revocation`].
+/// Fails closed with [`PolicyError::ComplianceAdmissionDenied`], [`PolicyError::InvalidIdentifier`],
+/// or [`PolicyError::BoundExceeded`] if the pack is unknown or draft-blocked, the rights record
+/// is missing, malformed, mismatched, expired, over-TTL, fails cryptographic signature
+/// verification, fails control-manifest binding or ID-only prose inspection, or if either the
+/// rights record or its reviewer is withdrawn according to `revocation_checker`.
 pub fn admit_compliance_pack_with_revocation(
     pack_id: &str,
     rights_record: Option<&DistributionRightsRecord>,
@@ -1052,9 +1061,9 @@ impl ControlledClaimScope {
 /// Returns [`PolicyError::InvalidIdentifier`] if `tenant_id` is nil,
 /// [`PolicyError::CrossTenantViolation`] if `admitted_pack` is bound to a different tenant, or
 /// [`PolicyError::ComplianceAdmissionDenied`] if `admitted_pack` is draft-blocked, unscoped for a
-/// customer-supplied pack, not yet active, or expired at `now_epoch_seconds`, or if
-/// `claims_software_certification` is `true` for a pack that forbids software certification
-/// claims.
+/// customer-supplied pack, not yet active, expired, or revoked according to `revocation_checker`
+/// at `now_epoch_seconds`, or if `claims_software_certification` is `true` for a pack that
+/// forbids software certification claims.
 pub fn render_controlled_claim(
     admitted_pack: &AdmittedCompliancePack,
     tenant_id: &TenantId,
@@ -1062,8 +1071,9 @@ pub fn render_controlled_claim(
     claims_software_certification: bool,
     scope: Option<ControlledClaimScope>,
     now_epoch_seconds: u64,
+    revocation_checker: &dyn DistributionRightsRevocationChecker,
 ) -> Result<String, PolicyError> {
-    admitted_pack.verify_active_at(now_epoch_seconds)?;
+    admitted_pack.verify_active_with_revocation(now_epoch_seconds, revocation_checker)?;
     admitted_pack.verify_tenant(tenant_id)?;
     let spec = admitted_pack.spec();
     if claims_software_certification && spec.forbids_software_certification_claim {
@@ -1105,8 +1115,9 @@ pub struct RetentionObligation {
 /// Active legal hold suspending erasure regardless of retention expiration.
 ///
 /// Bound explicitly to `tenant_id`, `subject_id` (dataset or record subject identifier), and an
-/// authorized `issued_by` principal so holds belonging to another tenant, another dataset, or an
-/// unauthorized issuer are rejected fail-closed by [`arbitrate_retention_and_erasure`].
+/// authorized `issued_by` principal inside a cryptographically attested [`LegalHoldSnapshot`] so
+/// holds cannot be omitted, forged, or replayed across tenants or subjects during
+/// [`arbitrate_retention_and_erasure`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegalHold {
     /// Canonical legal hold identifier.
@@ -1121,6 +1132,403 @@ pub struct LegalHold {
     pub active: bool,
 }
 
+/// Maximum number of legal holds admitted in a single [`LegalHoldSnapshot`].
+pub const MAX_LEGAL_HOLDS_PER_SNAPSHOT: usize = 256;
+
+/// Maximum permitted validity window (24 hours in seconds) for a signed [`LegalHoldSnapshot`].
+///
+/// Bounding snapshot lifetime ensures erasure arbitration cannot rely on stale legal-hold state
+/// that predates newly issued holds.
+pub const MAX_LEGAL_HOLD_SNAPSHOT_LIFETIME_SECS: u64 = 86_400;
+
+/// Signed complete-set snapshot of all legal holds governing `(tenant_id, subject_id)`.
+///
+/// Callers cannot pass an unauthenticated `&[LegalHold]` slice (or omit active holds by passing
+/// an empty slice) directly into [`arbitrate_retention_and_erasure`]. An authoritative legal-hold
+/// governance service must attest the complete hold set (which may be empty only when no holds
+/// apply) under a bounded validity window `[attested_at_epoch_seconds, expires_at_epoch_seconds)`
+/// and verify it via [`verify_legal_hold_snapshot`] to obtain a sealed
+/// [`VerifiedLegalHoldSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegalHoldSnapshot {
+    /// Canonical snapshot identifier.
+    pub snapshot_id: String,
+    /// Owning tenant identifier to which this snapshot applies.
+    pub tenant_id: TenantId,
+    /// Canonical dataset or subject identifier to which this snapshot applies.
+    pub subject_id: String,
+    /// Authoritative governance principal attesting the completeness of `holds`.
+    pub attested_by: PrincipalId,
+    /// Unix epoch timestamp (seconds, `>= 1`) when this snapshot was attested.
+    pub attested_at_epoch_seconds: u64,
+    /// Strict expiration timestamp (Unix epoch seconds) of this snapshot.
+    pub expires_at_epoch_seconds: u64,
+    /// Complete set of legal holds governing `(tenant_id, subject_id)` as of
+    /// `attested_at_epoch_seconds` (empty if and only if no holds exist).
+    pub holds: Vec<LegalHold>,
+    /// Cryptographic signature bytes authenticated by a [`LegalHoldSnapshotVerifier`].
+    pub signature_bytes: Vec<u8>,
+}
+
+impl LegalHoldSnapshot {
+    /// Validate snapshot structural invariants and compute its deterministic domain-separated
+    /// SHA-256 signing digest under [`DOMAIN_POLICY_LEGAL_HOLD_SNAPSHOT_SHA256_TAG`].
+    ///
+    /// Holds are canonically ordered by `hold_id` before hashing so equivalent complete hold sets
+    /// produce identical digests while duplicate `hold_id` entries, cross-tenant holds, or
+    /// mismatched-subject holds fail closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::InvalidIdentifier`], [`PolicyError::CrossTenantViolation`],
+    /// [`PolicyError::ComplianceAdmissionDenied`], [`PolicyError::BoundExceeded`],
+    /// [`PolicyError::Mcj1`], or [`PolicyError::Digest`] on any invalid field, duplicate hold,
+    /// mismatched tenant/subject, or bound violation.
+    pub fn canonical_payload_digest(&self) -> Result<Sha256Digest, PolicyError> {
+        let sorted_holds = self.validate_and_sort_holds()?;
+        let mut holds_json = Vec::with_capacity(sorted_holds.len());
+        for hold in sorted_holds {
+            let mut hold_obj = BTreeMap::new();
+            hold_obj.insert(
+                "hold_id".to_owned(),
+                JsonValue::String(hold.hold_id.clone()),
+            );
+            hold_obj.insert(
+                "tenant_id".to_owned(),
+                JsonValue::String(hold.tenant_id.as_str().to_owned()),
+            );
+            hold_obj.insert(
+                "subject_id".to_owned(),
+                JsonValue::String(hold.subject_id.clone()),
+            );
+            hold_obj.insert(
+                "issued_by".to_owned(),
+                JsonValue::String(hold.issued_by.as_str().to_owned()),
+            );
+            hold_obj.insert("active".to_owned(), JsonValue::Bool(hold.active));
+            holds_json.push(JsonValue::Object(hold_obj));
+        }
+
+        let mut root = BTreeMap::new();
+        root.insert(
+            "snapshot_id".to_owned(),
+            JsonValue::String(self.snapshot_id.clone()),
+        );
+        root.insert(
+            "tenant_id".to_owned(),
+            JsonValue::String(self.tenant_id.as_str().to_owned()),
+        );
+        root.insert(
+            "subject_id".to_owned(),
+            JsonValue::String(self.subject_id.clone()),
+        );
+        root.insert(
+            "attested_by".to_owned(),
+            JsonValue::String(self.attested_by.as_str().to_owned()),
+        );
+        root.insert(
+            "attested_at_epoch_seconds".to_owned(),
+            JsonValue::String(self.attested_at_epoch_seconds.to_string()),
+        );
+        root.insert(
+            "expires_at_epoch_seconds".to_owned(),
+            JsonValue::String(self.expires_at_epoch_seconds.to_string()),
+        );
+        root.insert("holds".to_owned(), JsonValue::Array(holds_json));
+
+        let canonical = JsonValue::Object(root)
+            .to_canonical_string()
+            .map_err(PolicyError::Mcj1)?;
+        try_sha256_domain(
+            DOMAIN_POLICY_LEGAL_HOLD_SNAPSHOT_SHA256_TAG,
+            canonical.as_bytes(),
+        )
+        .map_err(PolicyError::Digest)
+    }
+
+    fn validate_and_sort_holds(&self) -> Result<Vec<&LegalHold>, PolicyError> {
+        if !is_canonical_identifier(&self.snapshot_id) {
+            return Err(PolicyError::InvalidIdentifier {
+                field: "snapshot_id",
+                value: self.snapshot_id.clone(),
+            });
+        }
+        if self.tenant_id.is_nil() {
+            return Err(PolicyError::InvalidIdentifier {
+                field: "tenant_id",
+                value: self.tenant_id.as_str().to_owned(),
+            });
+        }
+        if !is_canonical_identifier(&self.subject_id) {
+            return Err(PolicyError::InvalidIdentifier {
+                field: "subject_id",
+                value: self.subject_id.clone(),
+            });
+        }
+        if self.holds.len() > MAX_LEGAL_HOLDS_PER_SNAPSHOT {
+            return Err(PolicyError::BoundExceeded {
+                collection: "legal_holds",
+                max: MAX_LEGAL_HOLDS_PER_SNAPSHOT,
+                found: self.holds.len(),
+            });
+        }
+        let mut by_id: BTreeMap<&str, &LegalHold> = BTreeMap::new();
+        for hold in &self.holds {
+            if !is_canonical_identifier(&hold.hold_id) {
+                return Err(PolicyError::InvalidIdentifier {
+                    field: "hold_id",
+                    value: hold.hold_id.clone(),
+                });
+            }
+            if hold.tenant_id.is_nil() {
+                return Err(PolicyError::InvalidIdentifier {
+                    field: "hold.tenant_id",
+                    value: hold.tenant_id.as_str().to_owned(),
+                });
+            }
+            if hold.tenant_id != self.tenant_id {
+                return Err(PolicyError::CrossTenantViolation);
+            }
+            if !is_canonical_identifier(&hold.subject_id) {
+                return Err(PolicyError::InvalidIdentifier {
+                    field: "hold.subject_id",
+                    value: hold.subject_id.clone(),
+                });
+            }
+            if hold.subject_id != self.subject_id {
+                return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                    "legal hold `{}` subject `{}` does not match snapshot subject `{}`",
+                    hold.hold_id, hold.subject_id, self.subject_id
+                )));
+            }
+            if by_id.insert(hold.hold_id.as_str(), hold).is_some() {
+                return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                    "duplicate legal hold `{}` in snapshot `{}`",
+                    hold.hold_id, self.snapshot_id
+                )));
+            }
+        }
+        Ok(by_id.into_values().collect())
+    }
+}
+
+/// Cryptographic verifier authenticating signed complete-set [`LegalHoldSnapshot`] artifacts.
+///
+/// # Normative Authorization Contract
+///
+/// Production implementations MUST NOT accept any arbitrary key in a global trusted-key pool.
+/// Implementations MUST:
+/// 1. Recompute `snapshot.canonical_payload_digest()` internally and fail closed if it differs
+///    from `payload_digest`.
+/// 2. Authenticate `snapshot.signature_bytes` cryptographically over the canonical subject bound
+///    to `payload_digest` against the trusted public key(s) authorized for `snapshot.attested_by`.
+/// 3. Verify that `snapshot.attested_by` is explicitly authorized to attest complete legal-hold
+///    snapshots for `(snapshot.tenant_id, snapshot.subject_id)`.
+/// 4. Reject signatures minted for another role/domain, tenant, subject, or attester.
+///
+/// See [`crate::crypto_adapter::PolicyCryptoVerifier`] for the reference `munio-crypto` adapter.
+pub trait LegalHoldSnapshotVerifier {
+    /// Verify `snapshot.signature_bytes` over `payload_digest` on behalf of `snapshot.attested_by`
+    /// and enforce tenant/subject attester authorization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::ComplianceAdmissionDenied`] if `snapshot.attested_by` is
+    /// unauthorized for `(snapshot.tenant_id, snapshot.subject_id)` or the cryptographic
+    /// signature fails verification.
+    fn verify_legal_hold_snapshot(
+        &self,
+        snapshot: &LegalHoldSnapshot,
+        payload_digest: &Sha256Digest,
+    ) -> Result<(), PolicyError>;
+}
+
+/// Sealed cryptographic token proving a complete [`LegalHoldSnapshot`] was authenticated by a
+/// [`LegalHoldSnapshotVerifier`] for `(tenant_id, subject_id)` within a bounded validity window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedLegalHoldSnapshot {
+    snapshot_id: String,
+    tenant_id: TenantId,
+    subject_id: String,
+    attested_by: PrincipalId,
+    attested_at_epoch_seconds: u64,
+    expires_at_epoch_seconds: u64,
+    holds: Vec<LegalHold>,
+    payload_digest: Sha256Digest,
+}
+
+impl VerifiedLegalHoldSnapshot {
+    /// Canonical snapshot identifier.
+    #[must_use]
+    pub fn snapshot_id(&self) -> &str {
+        &self.snapshot_id
+    }
+
+    /// Owning tenant identifier bound to this snapshot.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Canonical dataset or subject identifier bound to this snapshot.
+    #[must_use]
+    pub fn subject_id(&self) -> &str {
+        &self.subject_id
+    }
+
+    /// Authoritative governance principal that attested this snapshot.
+    #[must_use]
+    pub const fn attested_by(&self) -> &PrincipalId {
+        &self.attested_by
+    }
+
+    /// Unix epoch timestamp (seconds) when this snapshot was attested.
+    #[must_use]
+    pub const fn attested_at_epoch_seconds(&self) -> u64 {
+        self.attested_at_epoch_seconds
+    }
+
+    /// Strict expiration timestamp (Unix epoch seconds) of this snapshot.
+    #[must_use]
+    pub const fn expires_at_epoch_seconds(&self) -> u64 {
+        self.expires_at_epoch_seconds
+    }
+
+    /// Complete, canonically `hold_id`-sorted legal-hold list attested by this snapshot.
+    #[must_use]
+    pub fn holds(&self) -> &[LegalHold] {
+        &self.holds
+    }
+
+    /// Domain-separated SHA-256 digest authenticated for this snapshot.
+    #[must_use]
+    pub const fn payload_digest(&self) -> Sha256Digest {
+        self.payload_digest
+    }
+
+    /// Verify that this legal-hold snapshot remains within its bounded validity window at
+    /// `now_epoch_seconds`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::ComplianceAdmissionDenied`] if the snapshot has an invalid or
+    /// over-TTL validity window, is not yet active (`now_epoch_seconds < attested_at_epoch_seconds`),
+    /// or has expired (`now_epoch_seconds >= expires_at_epoch_seconds`).
+    pub fn verify_active_at(&self, now_epoch_seconds: u64) -> Result<(), PolicyError> {
+        if self.attested_at_epoch_seconds == 0 {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "legal hold snapshot `{}` must declare attested_at_epoch_seconds >= 1",
+                self.snapshot_id
+            )));
+        }
+        if self.expires_at_epoch_seconds <= self.attested_at_epoch_seconds {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "legal hold snapshot `{}` expiration {} must exceed attested_at_epoch_seconds {}",
+                self.snapshot_id, self.expires_at_epoch_seconds, self.attested_at_epoch_seconds
+            )));
+        }
+        if self.expires_at_epoch_seconds - self.attested_at_epoch_seconds
+            > MAX_LEGAL_HOLD_SNAPSHOT_LIFETIME_SECS
+        {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "legal hold snapshot `{}` exceeds maximum bounded lifetime of {} seconds",
+                self.snapshot_id, MAX_LEGAL_HOLD_SNAPSHOT_LIFETIME_SECS
+            )));
+        }
+        if now_epoch_seconds < self.attested_at_epoch_seconds {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "legal hold snapshot `{}` is not active before epoch {}",
+                self.snapshot_id, self.attested_at_epoch_seconds
+            )));
+        }
+        if now_epoch_seconds >= self.expires_at_epoch_seconds {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "legal hold snapshot `{}` expired at epoch {}",
+                self.snapshot_id, self.expires_at_epoch_seconds
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Verify a signed complete-set [`LegalHoldSnapshot`] against `verifier` at `now_epoch_seconds`
+/// and return a sealed [`VerifiedLegalHoldSnapshot`] token required by
+/// [`arbitrate_retention_and_erasure`].
+///
+/// # Errors
+///
+/// Fails closed with [`PolicyError::InvalidIdentifier`], [`PolicyError::CrossTenantViolation`],
+/// [`PolicyError::BoundExceeded`], [`PolicyError::ComplianceAdmissionDenied`],
+/// [`PolicyError::Mcj1`], or [`PolicyError::Digest`] if any identifier is invalid, any hold
+/// belongs to another tenant/subject or duplicates a `hold_id`, `signature_bytes` is empty, the
+/// validity window is invalid/over-TTL/not-yet-active/expired at `now_epoch_seconds`, or
+/// `verifier` rejects the signature.
+pub fn verify_legal_hold_snapshot(
+    snapshot: &LegalHoldSnapshot,
+    verifier: &dyn LegalHoldSnapshotVerifier,
+    now_epoch_seconds: u64,
+) -> Result<VerifiedLegalHoldSnapshot, PolicyError> {
+    if snapshot.signature_bytes.is_empty() {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "legal hold snapshot `{}` is missing cryptographic signature bytes",
+            snapshot.snapshot_id
+        )));
+    }
+    if snapshot.attested_at_epoch_seconds == 0 {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "legal hold snapshot `{}` must declare attested_at_epoch_seconds >= 1",
+            snapshot.snapshot_id
+        )));
+    }
+    if snapshot.expires_at_epoch_seconds <= snapshot.attested_at_epoch_seconds {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "legal hold snapshot `{}` expiration {} must exceed attested_at_epoch_seconds {}",
+            snapshot.snapshot_id,
+            snapshot.expires_at_epoch_seconds,
+            snapshot.attested_at_epoch_seconds
+        )));
+    }
+    if snapshot.expires_at_epoch_seconds - snapshot.attested_at_epoch_seconds
+        > MAX_LEGAL_HOLD_SNAPSHOT_LIFETIME_SECS
+    {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "legal hold snapshot `{}` exceeds maximum bounded lifetime of {} seconds",
+            snapshot.snapshot_id, MAX_LEGAL_HOLD_SNAPSHOT_LIFETIME_SECS
+        )));
+    }
+    if now_epoch_seconds < snapshot.attested_at_epoch_seconds {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "legal hold snapshot `{}` is not active before epoch {}",
+            snapshot.snapshot_id, snapshot.attested_at_epoch_seconds
+        )));
+    }
+    if now_epoch_seconds >= snapshot.expires_at_epoch_seconds {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "legal hold snapshot `{}` expired at epoch {}",
+            snapshot.snapshot_id, snapshot.expires_at_epoch_seconds
+        )));
+    }
+
+    let sorted_holds: Vec<LegalHold> = snapshot
+        .validate_and_sort_holds()?
+        .into_iter()
+        .cloned()
+        .collect();
+    let payload_digest = snapshot.canonical_payload_digest()?;
+    verifier.verify_legal_hold_snapshot(snapshot, &payload_digest)?;
+
+    Ok(VerifiedLegalHoldSnapshot {
+        snapshot_id: snapshot.snapshot_id.clone(),
+        tenant_id: snapshot.tenant_id.clone(),
+        subject_id: snapshot.subject_id.clone(),
+        attested_by: snapshot.attested_by.clone(),
+        attested_at_epoch_seconds: snapshot.attested_at_epoch_seconds,
+        expires_at_epoch_seconds: snapshot.expires_at_epoch_seconds,
+        holds: sorted_holds,
+        payload_digest,
+    })
+}
+
 /// Target identity and authorized legal-hold issuers for [`arbitrate_retention_and_erasure`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErasureArbitrationContext {
@@ -1131,9 +1539,9 @@ pub struct ErasureArbitrationContext {
     /// Explicit allowlist of governance principals authorized to issue legal holds for this
     /// `(tenant_id, subject_id)`.
     ///
-    /// Whenever `legal_holds` is non-empty, every supplied hold's `issued_by` principal MUST be
-    /// present in this allowlist; an empty allowlist therefore rejects any supplied hold
-    /// fail-closed.
+    /// Whenever the verified snapshot contains one or more holds, every hold's `issued_by`
+    /// principal MUST be present in this allowlist; an empty allowlist therefore rejects any
+    /// non-empty hold set fail-closed.
     pub authorized_hold_issuers: BTreeSet<PrincipalId>,
 }
 
@@ -1165,22 +1573,25 @@ pub enum ErasureOutcome {
     },
 }
 
-/// Resolve effective retention by **longest-wins** and arbitrate a GDPR erasure request against
-/// tenant/subject-bound, issuer-authorized legal holds and immutable audit-log constraints.
+/// Resolve effective retention by **longest-wins** and arbitrate a GDPR erasure request against a
+/// cryptographically verified complete [`VerifiedLegalHoldSnapshot`] and immutable audit-log
+/// constraints.
 ///
 /// # Errors
 ///
 /// Returns [`PolicyError::InvalidIdentifier`] on nil tenant IDs or non-canonical identifiers,
-/// [`PolicyError::CrossTenantViolation`] if any supplied [`LegalHold`] belongs to a different
-/// tenant than `context.tenant_id`, or [`PolicyError::ComplianceAdmissionDenied`] if `obligations`
-/// is empty, any obligation declares `min_retention_days == 0`, or any supplied [`LegalHold`]
-/// targets a different subject or was issued by a principal absent from
+/// [`PolicyError::CrossTenantViolation`] if `legal_hold_snapshot` (or any hold inside it) belongs
+/// to a different tenant than `context.tenant_id`, or [`PolicyError::ComplianceAdmissionDenied`]
+/// if `obligations` is empty, any obligation declares `min_retention_days == 0`,
+/// `legal_hold_snapshot` is not active or expired at `now_epoch_seconds`, targets a different
+/// subject, or contains any [`LegalHold`] issued by a principal absent from
 /// `context.authorized_hold_issuers`.
 pub fn arbitrate_retention_and_erasure(
     context: &ErasureArbitrationContext,
     obligations: &[RetentionObligation],
-    legal_holds: &[LegalHold],
+    legal_hold_snapshot: &VerifiedLegalHoldSnapshot,
     record_age_days: u32,
+    now_epoch_seconds: u64,
 ) -> Result<ErasureOutcome, PolicyError> {
     if context.tenant_id.is_nil() {
         return Err(PolicyError::InvalidIdentifier {
@@ -1238,10 +1649,23 @@ pub fn arbitrate_retention_and_erasure(
         ));
     };
 
+    legal_hold_snapshot.verify_active_at(now_epoch_seconds)?;
+    if legal_hold_snapshot.tenant_id() != &context.tenant_id {
+        return Err(PolicyError::CrossTenantViolation);
+    }
+    if legal_hold_snapshot.subject_id() != context.subject_id {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "legal hold snapshot `{}` subject `{}` does not match target subject `{}`",
+            legal_hold_snapshot.snapshot_id(),
+            legal_hold_snapshot.subject_id(),
+            context.subject_id
+        )));
+    }
+
     // Validate every legal hold's identifier, tenant binding, subject binding, and issuer
     // authorization before selecting the deterministic lexicographically smallest active hold.
     let mut winning_hold: Option<&str> = None;
-    for hold in legal_holds {
+    for hold in legal_hold_snapshot.holds() {
         if !is_canonical_identifier(&hold.hold_id) {
             return Err(PolicyError::InvalidIdentifier {
                 field: "hold_id",
@@ -1459,11 +1883,15 @@ const fn days_in_month(year: u32, month: u32) -> u32 {
 }
 
 /// Parse a strict canonical RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|±HH:MM)`) into
-/// non-negative Unix UTC epoch seconds.
+/// a non-negative Unix UTC instant `(utc_seconds, nanoseconds)` where `nanoseconds < 1_000_000_000`.
+///
+/// Fractional seconds (`1..=9` ASCII digits) are normalized to exact nanoseconds so same-second
+/// timestamps with different fractional precisions (e.g. `.5Z` vs `.500000000Z`) and different
+/// numeric offsets (e.g. `10:00:00.5Z` vs `12:00:00.50+02:00`) compare identically.
 ///
 /// Rejects `-00:00` (RFC 3339 section 4.3 unknown local offset) because compliance evidence and
 /// OSCAL exports require a known UTC instant; `Z` and `+00:00` are accepted.
-fn parse_rfc3339_utc_seconds(raw: &str) -> Option<u64> {
+fn parse_rfc3339_utc_instant(raw: &str) -> Option<(u64, u32)> {
     let b = raw.as_bytes();
     if b.len() < 20 {
         return None;
@@ -1488,6 +1916,7 @@ fn parse_rfc3339_utc_seconds(raw: &str) -> Option<u64> {
         return None;
     }
     let mut rest = &b[19..];
+    let mut nanos = 0_u32;
     if let Some(after_dot) = rest.strip_prefix(b".") {
         let frac_len = after_dot
             .iter()
@@ -1496,6 +1925,9 @@ fn parse_rfc3339_utc_seconds(raw: &str) -> Option<u64> {
         if frac_len == 0 || frac_len > 9 {
             return None;
         }
+        let frac_val = parse_ascii_digits(&after_dot[..frac_len])?;
+        let scale = 10_u32.pow(u32::try_from(9 - frac_len).ok()?);
+        nanos = frac_val * scale;
         rest = &after_dot[frac_len..];
     }
     let offset_seconds: i64 = match rest {
@@ -1517,8 +1949,8 @@ fn parse_rfc3339_utc_seconds(raw: &str) -> Option<u64> {
     let days = days_from_unix_epoch(i64::from(year), i64::from(month), i64::from(day));
     let local_secs =
         days * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second);
-    let utc_secs = local_secs - offset_seconds;
-    u64::try_from(utc_secs).ok()
+    let utc_secs = u64::try_from(local_secs - offset_seconds).ok()?;
+    Some((utc_secs, nanos))
 }
 
 /// Validate a canonical lowercase RFC 4122 version 4 or version 5 UUID as required by NIST OSCAL
@@ -1738,15 +2170,16 @@ fn canonicalize_control_mappings<'a>(
 ///
 /// Returns [`PolicyError::InvalidIdentifier`], [`PolicyError::ComplianceAdmissionDenied`],
 /// [`PolicyError::BoundExceeded`], or [`PolicyError::Mcj1`] if identifiers or timestamps are
-/// malformed, any supplied admission token is expired at `now_epoch_seconds`, `admitted_pack` does
-/// not admit `(input.pack_id, input.pack_version)`, `mappings` is empty, contains duplicates, or
-/// exceeds [`MAX_MAPPINGS_PER_CHECK`], any mapping references an unadmitted framework or framework
-/// version, or canonicalization fails.
+/// malformed, any supplied admission token is expired or revoked according to `revocation_checker`
+/// at `now_epoch_seconds`, `admitted_pack` does not admit `(input.pack_id, input.pack_version)`,
+/// `mappings` is empty, contains duplicates, or exceeds [`MAX_MAPPINGS_PER_CHECK`], any mapping
+/// references an unadmitted framework or framework version, or canonicalization fails.
 pub fn project_evidence_02_compliance_assessment(
     input: &ComplianceCheckInput,
     admitted_pack: &AdmittedCompliancePack,
     crosswalk_admitted_packs: &[AdmittedCompliancePack],
     now_epoch_seconds: u64,
+    revocation_checker: &dyn DistributionRightsRevocationChecker,
 ) -> Result<UnsignedComplianceAssessmentEvidence, PolicyError> {
     if input.tenant_id.is_nil() {
         return Err(PolicyError::InvalidIdentifier {
@@ -1779,7 +2212,7 @@ pub fn project_evidence_02_compliance_assessment(
             });
         }
     }
-    admitted_pack.verify_active_at(now_epoch_seconds)?;
+    admitted_pack.verify_active_with_revocation(now_epoch_seconds, revocation_checker)?;
     admitted_pack.verify_tenant(&input.tenant_id)?;
     if admitted_pack.pack_id() != input.pack_id {
         return Err(PolicyError::ComplianceAdmissionDenied(format!(
@@ -1810,7 +2243,7 @@ pub fn project_evidence_02_compliance_assessment(
                 .map(String::as_str),
         );
     for cw in crosswalk_admitted_packs {
-        cw.verify_active_at(now_epoch_seconds)?;
+        cw.verify_active_with_revocation(now_epoch_seconds, revocation_checker)?;
         cw.verify_tenant(&input.tenant_id)?;
         if !seen_pack_ids.insert(cw.pack_id()) {
             return Err(PolicyError::ComplianceAdmissionDenied(format!(
@@ -1823,13 +2256,18 @@ pub fn project_evidence_02_compliance_assessment(
             .or_default()
             .extend(cw.inspected_control_ids().iter().map(String::as_str));
     }
-    let Some(collected_epoch) = parse_rfc3339_utc_seconds(&input.collected_at_rfc3339) else {
+    let Some(collected_instant) = parse_rfc3339_utc_instant(&input.collected_at_rfc3339) else {
         return Err(PolicyError::InvalidIdentifier {
             field: "collected_at_rfc3339",
             value: input.collected_at_rfc3339.clone(),
         });
     };
-    if collected_epoch > now_epoch_seconds.saturating_add(MAX_EVIDENCE_CLOCK_SKEW_SECS) {
+    if collected_instant
+        > (
+            now_epoch_seconds.saturating_add(MAX_EVIDENCE_CLOCK_SKEW_SECS),
+            0,
+        )
+    {
         return Err(PolicyError::ComplianceAdmissionDenied(format!(
             "compliance check `{}` collected_at_rfc3339 exceeds now_epoch_seconds + {}s skew",
             input.record_id, MAX_EVIDENCE_CLOCK_SKEW_SECS
@@ -2228,10 +2666,11 @@ fn compute_export_content_digest_hex(
 /// `generated_at_rfc3339` exceeds `now_epoch_seconds + MAX_EVIDENCE_CLOCK_SKEW_SECS`, any check's
 /// `collected_at_rfc3339` is later than `generated_at_rfc3339`, `checks` is empty or exceeds
 /// [`MAX_OSCAL_EXPORT_CHECKS`], any check's `mappings` is empty, contains duplicates, or exceeds
-/// [`MAX_MAPPINGS_PER_CHECK`], any pack token is expired at `now_epoch_seconds`, any check's pack,
-/// version, or mapping `(framework, framework_version)` is not admitted by `admitted_packs`, any
-/// `check_id` or `control_id` violates OSCAL token syntax, duplicate `record_id` values or
-/// cross-tenant records are supplied, or MCJ-1/digest computation fails.
+/// [`MAX_MAPPINGS_PER_CHECK`], any pack token is expired or revoked according to
+/// `revocation_checker` at `now_epoch_seconds`, any check's pack, version, or mapping
+/// `(framework, framework_version)` is not admitted by `admitted_packs`, any `check_id` or
+/// `control_id` violates OSCAL token syntax, duplicate `record_id` values or cross-tenant records
+/// are supplied, or MCJ-1/digest computation fails.
 pub fn export_oscal_1_2_assessment_results(
     export_id: &str,
     tenant_id: TenantId,
@@ -2239,6 +2678,7 @@ pub fn export_oscal_1_2_assessment_results(
     now_epoch_seconds: u64,
     checks: &[ComplianceCheckInput],
     admitted_packs: &[AdmittedCompliancePack],
+    revocation_checker: &dyn DistributionRightsRevocationChecker,
 ) -> Result<OscalExportBundle, PolicyError> {
     if !is_valid_oscal_uuid(export_id) {
         return Err(PolicyError::InvalidIdentifier {
@@ -2252,13 +2692,18 @@ pub fn export_oscal_1_2_assessment_results(
             value: tenant_id.as_str().to_owned(),
         });
     }
-    let Some(generated_epoch) = parse_rfc3339_utc_seconds(generated_at_rfc3339) else {
+    let Some(generated_instant) = parse_rfc3339_utc_instant(generated_at_rfc3339) else {
         return Err(PolicyError::InvalidIdentifier {
             field: "generated_at_rfc3339",
             value: generated_at_rfc3339.to_owned(),
         });
     };
-    if generated_epoch > now_epoch_seconds.saturating_add(MAX_EVIDENCE_CLOCK_SKEW_SECS) {
+    if generated_instant
+        > (
+            now_epoch_seconds.saturating_add(MAX_EVIDENCE_CLOCK_SKEW_SECS),
+            0,
+        )
+    {
         return Err(PolicyError::ComplianceAdmissionDenied(format!(
             "OSCAL export generated_at_rfc3339 `{generated_at_rfc3339}` exceeds caller clock {now_epoch_seconds} by more than {MAX_EVIDENCE_CLOCK_SKEW_SECS}s"
         )));
@@ -2280,7 +2725,7 @@ pub fn export_oscal_1_2_assessment_results(
     let mut admitted_controls_by_framework: BTreeMap<(&str, &str), BTreeSet<&str>> =
         BTreeMap::new();
     for pack in admitted_packs {
-        pack.verify_active_at(now_epoch_seconds)?;
+        pack.verify_active_with_revocation(now_epoch_seconds, revocation_checker)?;
         pack.verify_tenant(&tenant_id)?;
         if admitted_by_id.insert(pack.pack_id(), pack).is_some() {
             return Err(PolicyError::ComplianceAdmissionDenied(format!(
@@ -2349,13 +2794,13 @@ pub fn export_oscal_1_2_assessment_results(
                 admitted.framework_version()
             )));
         }
-        let Some(collected_epoch) = parse_rfc3339_utc_seconds(&chk.collected_at_rfc3339) else {
+        let Some(collected_instant) = parse_rfc3339_utc_instant(&chk.collected_at_rfc3339) else {
             return Err(PolicyError::InvalidIdentifier {
                 field: "collected_at_rfc3339",
                 value: chk.collected_at_rfc3339.clone(),
             });
         };
-        if collected_epoch > generated_epoch {
+        if collected_instant > generated_instant {
             return Err(PolicyError::ComplianceAdmissionDenied(format!(
                 "compliance check `{}` collected_at_rfc3339 `{}` is later than export generated_at_rfc3339 `{generated_at_rfc3339}`",
                 chk.record_id, chk.collected_at_rfc3339
@@ -3011,6 +3456,107 @@ mod tests {
     };
     use std::borrow::Cow;
 
+    struct AllowAllRevocationChecker;
+
+    impl DistributionRightsRevocationChecker for AllowAllRevocationChecker {
+        fn verify_not_revoked(
+            &self,
+            _rights_record_id: &str,
+            _pack_id: &str,
+            _tenant_id: Option<&TenantId>,
+            _reviewed_by: &PrincipalId,
+            _now_epoch_seconds: u64,
+        ) -> Result<(), PolicyError> {
+            Ok(())
+        }
+    }
+
+    struct KeyedLegalHoldSnapshotVerifier {
+        authorized_attester: PrincipalId,
+        secret: &'static [u8],
+    }
+
+    impl KeyedLegalHoldSnapshotVerifier {
+        fn new(authorized_attester: PrincipalId) -> Self {
+            Self {
+                authorized_attester,
+                secret: b"munio-policy-test-legal-hold-snapshot-key-v1",
+            }
+        }
+
+        fn sign(&self, snapshot: &LegalHoldSnapshot) -> Result<Vec<u8>, PolicyError> {
+            let digest = snapshot.canonical_payload_digest()?;
+            let mut input = Vec::with_capacity(
+                self.secret.len() + snapshot.attested_by.as_str().len() + digest.as_bytes().len(),
+            );
+            input.extend_from_slice(self.secret);
+            input.extend_from_slice(snapshot.attested_by.as_str().as_bytes());
+            input.extend_from_slice(digest.as_bytes());
+            Ok(sha256(&input).as_bytes().to_vec())
+        }
+    }
+
+    impl LegalHoldSnapshotVerifier for KeyedLegalHoldSnapshotVerifier {
+        fn verify_legal_hold_snapshot(
+            &self,
+            snapshot: &LegalHoldSnapshot,
+            payload_digest: &Sha256Digest,
+        ) -> Result<(), PolicyError> {
+            let recomputed = snapshot.canonical_payload_digest()?;
+            if recomputed != *payload_digest {
+                return Err(PolicyError::ComplianceAdmissionDenied(
+                    "legal hold snapshot payload digest mismatch".to_owned(),
+                ));
+            }
+            if snapshot.attested_by != self.authorized_attester {
+                return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                    "unauthorized legal hold snapshot attester `{}`",
+                    snapshot.attested_by
+                )));
+            }
+            let mut input = Vec::with_capacity(
+                self.secret.len()
+                    + snapshot.attested_by.as_str().len()
+                    + payload_digest.as_bytes().len(),
+            );
+            input.extend_from_slice(self.secret);
+            input.extend_from_slice(snapshot.attested_by.as_str().as_bytes());
+            input.extend_from_slice(payload_digest.as_bytes());
+            let expected = sha256(&input);
+            if snapshot.signature_bytes != expected.as_bytes() {
+                return Err(PolicyError::ComplianceAdmissionDenied(
+                    "legal hold snapshot signature verification failed".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    fn verified_hold_snapshot(
+        tenant_id: TenantId,
+        subject_id: &str,
+        holds: Vec<LegalHold>,
+    ) -> Result<VerifiedLegalHoldSnapshot, Box<dyn std::error::Error>> {
+        let attester = reviewer()?;
+        let verifier = KeyedLegalHoldSnapshotVerifier::new(attester.clone());
+        let mut snapshot = LegalHoldSnapshot {
+            snapshot_id: "lh-snap-test-01".to_owned(),
+            tenant_id,
+            subject_id: subject_id.to_owned(),
+            attested_by: attester,
+            attested_at_epoch_seconds: TEST_NOW_EPOCH - 60,
+            expires_at_epoch_seconds: TEST_NOW_EPOCH + 3_600,
+            holds,
+            signature_bytes: Vec::new(),
+        };
+        snapshot.signature_bytes = verifier.sign(&snapshot)?;
+        Ok(verify_legal_hold_snapshot(
+            &snapshot,
+            &verifier,
+            TEST_NOW_EPOCH,
+        )?)
+    }
+
     struct KeyedRightsVerifier {
         authorized_reviewer: PrincipalId,
         secret: &'static [u8],
@@ -3303,7 +3849,7 @@ mod tests {
 
         let metadata = require_json_obj(ar, "metadata")?;
         assert!(!require_json_str(metadata, "title")?.is_empty());
-        assert!(parse_rfc3339_utc_seconds(require_json_str(metadata, "last-modified")?).is_some());
+        assert!(parse_rfc3339_utc_instant(require_json_str(metadata, "last-modified")?).is_some());
         assert_eq!(
             require_json_str(metadata, "version")?,
             EVIDENCE_SCHEMA_VERSION
@@ -3363,7 +3909,7 @@ mod tests {
         assert!(is_valid_oscal_uuid(require_json_str(res, "uuid")?));
         assert!(!require_json_str(res, "title")?.is_empty());
         assert!(!require_json_str(res, "description")?.is_empty());
-        assert!(parse_rfc3339_utc_seconds(require_json_str(res, "start")?).is_some());
+        assert!(parse_rfc3339_utc_instant(require_json_str(res, "start")?).is_some());
         let _ = validate_oscal_props(require_json_arr(res, "props")?, &["tenant-id"])?;
 
         let res_local_defs = require_json_obj(res, "local-definitions")?;
@@ -3421,7 +3967,7 @@ mod tests {
             assert!(obs_uuids.insert(obs_uuid.to_owned()));
             assert!(!require_json_str(obs, "title")?.is_empty());
             assert!(!require_json_str(obs, "description")?.is_empty());
-            assert!(parse_rfc3339_utc_seconds(require_json_str(obs, "collected")?).is_some());
+            assert!(parse_rfc3339_utc_instant(require_json_str(obs, "collected")?).is_some());
             let methods = require_json_arr(obs, "methods")?;
             assert_eq!(methods, &[JsonValue::String("EXAMINE".to_owned())]);
             let subjects = require_json_arr(obs, "subjects")?;
@@ -3893,6 +4439,7 @@ mod tests {
             false,
             Some(ControlledClaimScope::ClinicalEndpoints),
             TEST_NOW_EPOCH,
+            &AllowAllRevocationChecker,
         )?;
         assert!(ok_claim.contains("HDS 2.0"));
         assert!(ok_claim.ends_with("Scope: clinical endpoint fleet."));
@@ -3904,6 +4451,7 @@ mod tests {
                 true,
                 None,
                 TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
@@ -3916,6 +4464,7 @@ mod tests {
                 false,
                 None,
                 TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::InvalidIdentifier {
                 field: "tenant_id",
@@ -3956,6 +4505,7 @@ mod tests {
                 false,
                 None,
                 TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
             )
             .is_ok()
         );
@@ -3967,6 +4517,7 @@ mod tests {
                 false,
                 None,
                 TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::CrossTenantViolation)
         ));
@@ -3979,6 +4530,7 @@ mod tests {
                 false,
                 None,
                 hds_token.issued_at_epoch_seconds().saturating_sub(1),
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
@@ -3990,6 +4542,7 @@ mod tests {
                 false,
                 None,
                 TEST_EXPIRY_EPOCH,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
@@ -4016,6 +4569,7 @@ mod tests {
                 false,
                 None,
                 TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
@@ -4062,8 +4616,18 @@ mod tests {
             },
         ];
 
+        let active_snapshot =
+            verified_hold_snapshot(tenant_a(), "dataset-audit-2026", active_holds)?;
+        let empty_snapshot = verified_hold_snapshot(tenant_a(), "dataset-audit-2026", Vec::new())?;
+
         assert_eq!(
-            arbitrate_retention_and_erasure(&ctx, &obligations, &active_holds, 2000),
+            arbitrate_retention_and_erasure(
+                &ctx,
+                &obligations,
+                &active_snapshot,
+                2000,
+                TEST_NOW_EPOCH,
+            ),
             Ok(ErasureOutcome::BlockedByLegalHold {
                 hold_id: "hold-litigation-01".to_owned(),
             })
@@ -4076,14 +4640,26 @@ mod tests {
             audit_immutable: false,
         }];
         assert!(matches!(
-            arbitrate_retention_and_erasure(&ctx, &invalid_obligations, &active_holds, 100),
+            arbitrate_retention_and_erasure(
+                &ctx,
+                &invalid_obligations,
+                &active_snapshot,
+                100,
+                TEST_NOW_EPOCH,
+            ),
             Err(PolicyError::InvalidIdentifier {
                 field: "obligation_id",
                 ..
             })
         ));
         assert_eq!(
-            arbitrate_retention_and_erasure(&ctx, &obligations, &[], 500),
+            arbitrate_retention_and_erasure(
+                &ctx,
+                &obligations,
+                &empty_snapshot,
+                500,
+                TEST_NOW_EPOCH,
+            ),
             Ok(ErasureOutcome::PseudonymizeOnly {
                 effective_retention_days: 1095,
                 governing_obligation_id: "hds.audit".to_owned(),
@@ -4098,74 +4674,151 @@ mod tests {
             audit_immutable: false,
         }];
         assert_eq!(
-            arbitrate_retention_and_erasure(&ctx, &mutable_only, &[], 31),
+            arbitrate_retention_and_erasure(
+                &ctx,
+                &mutable_only,
+                &empty_snapshot,
+                31,
+                TEST_NOW_EPOCH,
+            ),
             Ok(ErasureOutcome::PermittedErasure {
                 effective_retention_days: 30,
             })
         );
 
-        // Legal hold tenant/subject/issuer mismatch rejections (fail closed).
+        // Legal hold snapshot & individual hold tenant/subject/issuer mismatch rejections (fail closed).
         let tenant_b = TenantId::parse("0196f800-0000-7000-8000-0000000000b2")?;
         let unauthorized_issuer = PrincipalId::parse("user:untrusted-caller@example.org")?;
-        let cross_tenant_hold = vec![LegalHold {
-            hold_id: "hold-other-tenant".to_owned(),
-            tenant_id: tenant_b,
-            subject_id: "dataset-audit-2026".to_owned(),
-            issued_by: reviewer()?,
-            active: true,
-        }];
+        let cross_tenant_snapshot =
+            verified_hold_snapshot(tenant_b.clone(), "dataset-audit-2026", Vec::new())?;
         assert_eq!(
-            arbitrate_retention_and_erasure(&ctx, &mutable_only, &cross_tenant_hold, 31),
+            arbitrate_retention_and_erasure(
+                &ctx,
+                &mutable_only,
+                &cross_tenant_snapshot,
+                31,
+                TEST_NOW_EPOCH,
+            ),
             Err(PolicyError::CrossTenantViolation)
         );
-        let nil_tenant_hold = vec![LegalHold {
-            hold_id: "hold-nil-tenant".to_owned(),
-            tenant_id: TenantId::nil(),
-            subject_id: "dataset-audit-2026".to_owned(),
-            issued_by: reviewer()?,
-            active: true,
-        }];
+        // Defense-in-depth: forged VerifiedLegalHoldSnapshot carrying mismatched inner hold fields.
+        let forged_cross_tenant_hold = VerifiedLegalHoldSnapshot {
+            holds: vec![LegalHold {
+                hold_id: "hold-other-tenant".to_owned(),
+                tenant_id: tenant_b,
+                subject_id: "dataset-audit-2026".to_owned(),
+                issued_by: reviewer()?,
+                active: true,
+            }],
+            ..empty_snapshot.clone()
+        };
+        assert_eq!(
+            arbitrate_retention_and_erasure(
+                &ctx,
+                &mutable_only,
+                &forged_cross_tenant_hold,
+                31,
+                TEST_NOW_EPOCH,
+            ),
+            Err(PolicyError::CrossTenantViolation)
+        );
+        let forged_nil_tenant_hold = VerifiedLegalHoldSnapshot {
+            holds: vec![LegalHold {
+                hold_id: "hold-nil-tenant".to_owned(),
+                tenant_id: TenantId::nil(),
+                subject_id: "dataset-audit-2026".to_owned(),
+                issued_by: reviewer()?,
+                active: true,
+            }],
+            ..empty_snapshot.clone()
+        };
         assert!(matches!(
-            arbitrate_retention_and_erasure(&ctx, &mutable_only, &nil_tenant_hold, 31),
+            arbitrate_retention_and_erasure(
+                &ctx,
+                &mutable_only,
+                &forged_nil_tenant_hold,
+                31,
+                TEST_NOW_EPOCH,
+            ),
             Err(PolicyError::InvalidIdentifier {
                 field: "hold.tenant_id",
                 ..
             })
         ));
-        let bad_subject_hold = vec![LegalHold {
-            hold_id: "hold-bad-subj".to_owned(),
-            tenant_id: tenant_a(),
-            subject_id: "BAD SUBJECT".to_owned(),
-            issued_by: reviewer()?,
-            active: true,
-        }];
+        let forged_bad_subject_hold = VerifiedLegalHoldSnapshot {
+            holds: vec![LegalHold {
+                hold_id: "hold-bad-subj".to_owned(),
+                tenant_id: tenant_a(),
+                subject_id: "BAD SUBJECT".to_owned(),
+                issued_by: reviewer()?,
+                active: true,
+            }],
+            ..empty_snapshot.clone()
+        };
         assert!(matches!(
-            arbitrate_retention_and_erasure(&ctx, &mutable_only, &bad_subject_hold, 31),
+            arbitrate_retention_and_erasure(
+                &ctx,
+                &mutable_only,
+                &forged_bad_subject_hold,
+                31,
+                TEST_NOW_EPOCH,
+            ),
             Err(PolicyError::InvalidIdentifier {
                 field: "hold.subject_id",
                 ..
             })
         ));
-        let wrong_subject_hold = vec![LegalHold {
-            hold_id: "hold-other-dataset".to_owned(),
-            tenant_id: tenant_a(),
-            subject_id: "dataset-billing-2026".to_owned(),
-            issued_by: reviewer()?,
-            active: true,
-        }];
+        let wrong_subject_snapshot =
+            verified_hold_snapshot(tenant_a(), "dataset-billing-2026", Vec::new())?;
         assert!(matches!(
-            arbitrate_retention_and_erasure(&ctx, &mutable_only, &wrong_subject_hold, 31),
+            arbitrate_retention_and_erasure(
+                &ctx,
+                &mutable_only,
+                &wrong_subject_snapshot,
+                31,
+                TEST_NOW_EPOCH,
+            ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
-        let unauth_issuer_hold = vec![LegalHold {
-            hold_id: "hold-unauth".to_owned(),
-            tenant_id: tenant_a(),
-            subject_id: "dataset-audit-2026".to_owned(),
-            issued_by: unauthorized_issuer,
-            active: true,
-        }];
+        let forged_wrong_subject_hold = VerifiedLegalHoldSnapshot {
+            holds: vec![LegalHold {
+                hold_id: "hold-other-dataset".to_owned(),
+                tenant_id: tenant_a(),
+                subject_id: "dataset-billing-2026".to_owned(),
+                issued_by: reviewer()?,
+                active: true,
+            }],
+            ..empty_snapshot.clone()
+        };
         assert!(matches!(
-            arbitrate_retention_and_erasure(&ctx, &mutable_only, &unauth_issuer_hold, 31),
+            arbitrate_retention_and_erasure(
+                &ctx,
+                &mutable_only,
+                &forged_wrong_subject_hold,
+                31,
+                TEST_NOW_EPOCH,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let unauth_issuer_snapshot = verified_hold_snapshot(
+            tenant_a(),
+            "dataset-audit-2026",
+            vec![LegalHold {
+                hold_id: "hold-unauth".to_owned(),
+                tenant_id: tenant_a(),
+                subject_id: "dataset-audit-2026".to_owned(),
+                issued_by: unauthorized_issuer,
+                active: true,
+            }],
+        )?;
+        assert!(matches!(
+            arbitrate_retention_and_erasure(
+                &ctx,
+                &mutable_only,
+                &unauth_issuer_snapshot,
+                31,
+                TEST_NOW_EPOCH,
+            ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
         let empty_issuer_ctx = ErasureArbitrationContext {
@@ -4174,7 +4827,13 @@ mod tests {
             authorized_hold_issuers: BTreeSet::new(),
         };
         assert!(matches!(
-            arbitrate_retention_and_erasure(&empty_issuer_ctx, &mutable_only, &active_holds, 31),
+            arbitrate_retention_and_erasure(
+                &empty_issuer_ctx,
+                &mutable_only,
+                &active_snapshot,
+                31,
+                TEST_NOW_EPOCH,
+            ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
         let nil_ctx = ErasureArbitrationContext {
@@ -4183,7 +4842,13 @@ mod tests {
             authorized_hold_issuers: BTreeSet::new(),
         };
         assert!(matches!(
-            arbitrate_retention_and_erasure(&nil_ctx, &mutable_only, &[], 31),
+            arbitrate_retention_and_erasure(
+                &nil_ctx,
+                &mutable_only,
+                &empty_snapshot,
+                31,
+                TEST_NOW_EPOCH,
+            ),
             Err(PolicyError::InvalidIdentifier {
                 field: "tenant_id",
                 ..
@@ -4195,7 +4860,13 @@ mod tests {
             authorized_hold_issuers: BTreeSet::new(),
         };
         assert!(matches!(
-            arbitrate_retention_and_erasure(&bad_subj_ctx, &mutable_only, &[], 31),
+            arbitrate_retention_and_erasure(
+                &bad_subj_ctx,
+                &mutable_only,
+                &empty_snapshot,
+                31,
+                TEST_NOW_EPOCH,
+            ),
             Err(PolicyError::InvalidIdentifier {
                 field: "subject_id",
                 ..
@@ -4254,6 +4925,7 @@ mod tests {
                 &hds_token,
                 &[],
                 TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
             )?;
 
             // Unsigned projection omits signature.digest and signature.value and must fail
@@ -4347,7 +5019,8 @@ mod tests {
                 &unknown_pack_check,
                 &hds_token,
                 &[],
-                TEST_NOW_EPOCH
+                TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
@@ -4361,12 +5034,19 @@ mod tests {
                 &blocked_pack_check,
                 &hds_token,
                 &[],
-                TEST_NOW_EPOCH
+                TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
         assert!(matches!(
-            project_evidence_02_compliance_assessment(&check, &anssi_token, &[], TEST_NOW_EPOCH),
+            project_evidence_02_compliance_assessment(
+                &check,
+                &anssi_token,
+                &[],
+                TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
+            ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
         let wrong_version_check = ComplianceCheckInput {
@@ -4378,7 +5058,8 @@ mod tests {
                 &wrong_version_check,
                 &hds_token,
                 &[],
-                TEST_NOW_EPOCH
+                TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
@@ -4391,6 +5072,7 @@ mod tests {
             TEST_NOW_EPOCH,
             std::slice::from_ref(&check),
             &admitted_slice,
+            &AllowAllRevocationChecker,
         );
         let oscal_b = export_oscal_1_2_assessment_results(
             EXPORT_UUID_1,
@@ -4399,6 +5081,7 @@ mod tests {
             TEST_NOW_EPOCH,
             std::slice::from_ref(&check),
             &admitted_slice,
+            &AllowAllRevocationChecker,
         );
         assert_eq!(oscal_a, oscal_b);
         if let Ok(bundle) = oscal_a {
@@ -4425,6 +5108,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 &[check.clone(), check.clone()],
                 &admitted_slice,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
@@ -4439,6 +5123,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 &[bad_check],
                 &admitted_slice,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::InvalidIdentifier {
                 field: "asset_id",
@@ -4594,6 +5279,7 @@ mod tests {
             false,
             None,
             TEST_NOW_EPOCH,
+            &AllowAllRevocationChecker,
         )?;
         assert!(audit_claim.contains("Signed evidence export"));
         assert!(!audit_claim.contains("Scope:"));
@@ -4604,8 +5290,16 @@ mod tests {
             subject_id: "dataset-audit-2026".to_owned(),
             authorized_hold_issuers: BTreeSet::from([reviewer()?]),
         };
+        let empty_erasure_snap =
+            verified_hold_snapshot(tenant_a(), "dataset-audit-2026", Vec::new())?;
         assert!(matches!(
-            arbitrate_retention_and_erasure(&erasure_ctx, &[], &[], 10),
+            arbitrate_retention_and_erasure(
+                &erasure_ctx,
+                &[],
+                &empty_erasure_snap,
+                10,
+                TEST_NOW_EPOCH,
+            ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
         let zero_ob = vec![RetentionObligation {
@@ -4615,7 +5309,13 @@ mod tests {
             audit_immutable: false,
         }];
         assert!(matches!(
-            arbitrate_retention_and_erasure(&erasure_ctx, &zero_ob, &[], 10),
+            arbitrate_retention_and_erasure(
+                &erasure_ctx,
+                &zero_ob,
+                &empty_erasure_snap,
+                10,
+                TEST_NOW_EPOCH,
+            ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
         // Equal retention tie-breaker chooses lexicographically smaller obligation_id
@@ -4634,7 +5334,13 @@ mod tests {
             },
         ];
         assert_eq!(
-            arbitrate_retention_and_erasure(&erasure_ctx, &tied_obs, &[], 100),
+            arbitrate_retention_and_erasure(
+                &erasure_ctx,
+                &tied_obs,
+                &empty_erasure_snap,
+                100,
+                TEST_NOW_EPOCH,
+            ),
             Ok(ErasureOutcome::PseudonymizeOnly {
                 effective_retention_days: 365,
                 governing_obligation_id: "ob.a".to_owned(),
@@ -4642,45 +5348,64 @@ mod tests {
             })
         );
         // Invalid hold_id rejected; inactive hold ignored; larger active hold does not replace smaller
-        let bad_hold = vec![LegalHold {
-            hold_id: "BAD HOLD".to_owned(),
-            tenant_id: tenant_a(),
-            subject_id: "dataset-audit-2026".to_owned(),
-            issued_by: reviewer()?,
-            active: false,
-        }];
+        let forged_bad_hold_snap = VerifiedLegalHoldSnapshot {
+            holds: vec![LegalHold {
+                hold_id: "BAD HOLD".to_owned(),
+                tenant_id: tenant_a(),
+                subject_id: "dataset-audit-2026".to_owned(),
+                issued_by: reviewer()?,
+                active: false,
+            }],
+            ..empty_erasure_snap.clone()
+        };
         assert!(matches!(
-            arbitrate_retention_and_erasure(&erasure_ctx, &tied_obs, &bad_hold, 400),
+            arbitrate_retention_and_erasure(
+                &erasure_ctx,
+                &tied_obs,
+                &forged_bad_hold_snap,
+                400,
+                TEST_NOW_EPOCH,
+            ),
             Err(PolicyError::InvalidIdentifier {
                 field: "hold_id",
                 ..
             })
         ));
-        let ordered_holds = vec![
-            LegalHold {
-                hold_id: "hold-00-inactive".to_owned(),
-                tenant_id: tenant_a(),
-                subject_id: "dataset-audit-2026".to_owned(),
-                issued_by: reviewer()?,
-                active: false,
-            },
-            LegalHold {
-                hold_id: "hold-01".to_owned(),
-                tenant_id: tenant_a(),
-                subject_id: "dataset-audit-2026".to_owned(),
-                issued_by: reviewer()?,
-                active: true,
-            },
-            LegalHold {
-                hold_id: "hold-99".to_owned(),
-                tenant_id: tenant_a(),
-                subject_id: "dataset-audit-2026".to_owned(),
-                issued_by: reviewer()?,
-                active: true,
-            },
-        ];
+        let ordered_holds_snap = verified_hold_snapshot(
+            tenant_a(),
+            "dataset-audit-2026",
+            vec![
+                LegalHold {
+                    hold_id: "hold-00-inactive".to_owned(),
+                    tenant_id: tenant_a(),
+                    subject_id: "dataset-audit-2026".to_owned(),
+                    issued_by: reviewer()?,
+                    active: false,
+                },
+                LegalHold {
+                    hold_id: "hold-01".to_owned(),
+                    tenant_id: tenant_a(),
+                    subject_id: "dataset-audit-2026".to_owned(),
+                    issued_by: reviewer()?,
+                    active: true,
+                },
+                LegalHold {
+                    hold_id: "hold-99".to_owned(),
+                    tenant_id: tenant_a(),
+                    subject_id: "dataset-audit-2026".to_owned(),
+                    issued_by: reviewer()?,
+                    active: true,
+                },
+            ],
+        )?;
         assert_eq!(
-            arbitrate_retention_and_erasure(&erasure_ctx, &tied_obs, &ordered_holds, 400),
+            arbitrate_retention_and_erasure(
+                &erasure_ctx,
+                &tied_obs,
+                &ordered_holds_snap,
+                400,
+                TEST_NOW_EPOCH,
+            ),
             Ok(ErasureOutcome::BlockedByLegalHold {
                 hold_id: "hold-01".to_owned(),
             })
@@ -4733,7 +5458,13 @@ mod tests {
             ..base_check.clone()
         };
         assert!(matches!(
-            project_evidence_02_compliance_assessment(&nil_check, &hds_token, &[], TEST_NOW_EPOCH),
+            project_evidence_02_compliance_assessment(
+                &nil_check,
+                &hds_token,
+                &[],
+                TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
+            ),
             Err(PolicyError::InvalidIdentifier {
                 field: "tenant_id",
                 ..
@@ -4744,7 +5475,13 @@ mod tests {
             ..base_check.clone()
         };
         assert!(matches!(
-            project_evidence_02_compliance_assessment(&bad_rec, &hds_token, &[], TEST_NOW_EPOCH),
+            project_evidence_02_compliance_assessment(
+                &bad_rec,
+                &hds_token,
+                &[],
+                TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
+            ),
             Err(PolicyError::InvalidIdentifier {
                 field: "record_id",
                 ..
@@ -4755,7 +5492,13 @@ mod tests {
             ..base_check.clone()
         };
         assert!(matches!(
-            project_evidence_02_compliance_assessment(&bad_tok, &hds_token, &[], TEST_NOW_EPOCH),
+            project_evidence_02_compliance_assessment(
+                &bad_tok,
+                &hds_token,
+                &[],
+                TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
+            ),
             Err(PolicyError::InvalidIdentifier {
                 field: "check_id",
                 ..
@@ -4766,7 +5509,13 @@ mod tests {
             ..base_check.clone()
         };
         assert!(matches!(
-            project_evidence_02_compliance_assessment(&empty_maps, &hds_token, &[], TEST_NOW_EPOCH),
+            project_evidence_02_compliance_assessment(
+                &empty_maps,
+                &hds_token,
+                &[],
+                TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
+            ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
         let bad_map = ComplianceCheckInput {
@@ -4779,7 +5528,13 @@ mod tests {
             ..base_check.clone()
         };
         assert!(matches!(
-            project_evidence_02_compliance_assessment(&bad_map, &hds_token, &[], TEST_NOW_EPOCH),
+            project_evidence_02_compliance_assessment(
+                &bad_map,
+                &hds_token,
+                &[],
+                TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
+            ),
             Err(PolicyError::InvalidIdentifier {
                 field: "mappings.framework",
                 ..
@@ -4807,7 +5562,8 @@ mod tests {
                     &bad_ts_check,
                     &hds_token,
                     &[],
-                    TEST_NOW_EPOCH
+                    TEST_NOW_EPOCH,
+                    &AllowAllRevocationChecker,
                 ),
                 Err(PolicyError::InvalidIdentifier {
                     field: "collected_at_rfc3339",
@@ -4834,6 +5590,7 @@ mod tests {
                 &hds_token,
                 &[],
                 TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
             )?;
             let raw_sig =
                 KeyedEvidenceBackend::sign_payload(b"ts-key", projected.signing_payload());
@@ -4870,6 +5627,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 std::slice::from_ref(&base_check),
                 &hds_only,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::InvalidIdentifier {
                 field: "export_id",
@@ -4884,6 +5642,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 std::slice::from_ref(&base_check),
                 &hds_only,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::InvalidIdentifier {
                 field: "export_id",
@@ -4898,6 +5657,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 std::slice::from_ref(&base_check),
                 &hds_only,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::InvalidIdentifier {
                 field: "tenant_id",
@@ -4912,6 +5672,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 std::slice::from_ref(&base_check),
                 &hds_only,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::InvalidIdentifier {
                 field: "generated_at_rfc3339",
@@ -4926,6 +5687,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 &[],
                 &hds_only,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
@@ -4938,6 +5700,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 std::slice::from_ref(&base_check),
                 &[],
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
@@ -4954,6 +5717,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 &[blocked_oscal_chk],
                 &hds_only,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
@@ -4969,6 +5733,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 &[wrong_ver_oscal_chk],
                 &hds_only,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
@@ -4985,6 +5750,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 &[cross_chk],
                 &hds_only,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::CrossTenantViolation)
         );
@@ -5002,6 +5768,7 @@ mod tests {
                     TEST_NOW_EPOCH,
                     &[bad_chk_tok],
                     &hds_only,
+                    &AllowAllRevocationChecker,
                 ),
                 Err(PolicyError::InvalidIdentifier {
                     field: "check_id",
@@ -5025,6 +5792,7 @@ mod tests {
                     TEST_NOW_EPOCH,
                     &[bad_ctrl_tok],
                     &hds_only,
+                    &AllowAllRevocationChecker,
                 ),
                 Err(PolicyError::InvalidIdentifier {
                     field: "mappings.control_id",
@@ -5044,6 +5812,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 &[bad_chk_ver],
                 &hds_only,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::InvalidIdentifier {
                 field: "pack_version",
@@ -5062,6 +5831,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 &[bad_chk_ts],
                 &hds_only,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::InvalidIdentifier {
                 field: "collected_at_rfc3339",
@@ -5080,6 +5850,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 &[empty_oscal_maps],
                 &hds_only,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
@@ -5121,6 +5892,7 @@ mod tests {
             TEST_NOW_EPOCH,
             &multi_fw_checks,
             &[hds_token, anssi_token],
+            &AllowAllRevocationChecker,
         )?;
         assert_valid_oscal_1_2_bundle(&multi_fw_bundle, EXPORT_UUID_2, 2)?;
         let parsed_multi = mcj1::parse(&multi_fw_bundle.canonical_json)?;
@@ -5169,6 +5941,7 @@ mod tests {
             TEST_NOW_EPOCH,
             &all_status_checks,
             &hds_only,
+            &AllowAllRevocationChecker,
         )?;
         assert_valid_oscal_1_2_bundle(&bundle, EXPORT_UUID_ALL, 4)?;
         assert!(bundle.canonical_json.contains("\"state\":\"satisfied\""));
@@ -5208,6 +5981,7 @@ mod tests {
             false,
             Some(ControlledClaimScope::ProductionTenant),
             TEST_NOW_EPOCH,
+            &AllowAllRevocationChecker,
         )?;
         assert!(with_scope.ends_with("Scope: production tenant scope."));
         let without_scope = render_controlled_claim(
@@ -5217,6 +5991,7 @@ mod tests {
             false,
             None,
             TEST_NOW_EPOCH,
+            &AllowAllRevocationChecker,
         )?;
         assert!(!without_scope.contains("Scope:"));
 
@@ -5246,12 +6021,14 @@ mod tests {
             subject_id: "dataset-audit-2026".to_owned(),
             authorized_hold_issuers: BTreeSet::new(),
         };
+        let empty_snap = verified_hold_snapshot(tenant_a(), "dataset-audit-2026", Vec::new())?;
         assert_eq!(
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
                 &[ob_b.clone(), ob_a.clone(), ob_short.clone()],
-                &[],
-                100
+                &empty_snap,
+                100,
+                TEST_NOW_EPOCH,
             )?,
             ErasureOutcome::PseudonymizeOnly {
                 effective_retention_days: 365,
@@ -5263,8 +6040,9 @@ mod tests {
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
                 &[ob_a, ob_b.clone(), ob_short],
-                &[],
-                100
+                &empty_snap,
+                100,
+                TEST_NOW_EPOCH,
             )?,
             ErasureOutcome::PseudonymizeOnly {
                 effective_retention_days: 365,
@@ -5273,7 +6051,13 @@ mod tests {
             }
         );
         assert_eq!(
-            arbitrate_retention_and_erasure(&erasure_ctx, &[ob_b], &[], 365)?,
+            arbitrate_retention_and_erasure(
+                &erasure_ctx,
+                &[ob_b],
+                &empty_snap,
+                365,
+                TEST_NOW_EPOCH,
+            )?,
             ErasureOutcome::PermittedErasure {
                 effective_retention_days: 365,
             }
@@ -5310,8 +6094,9 @@ mod tests {
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
                 &[long_mutable.clone(), immut_z.clone(), immut_a.clone()],
-                &[],
-                2000
+                &empty_snap,
+                2000,
+                TEST_NOW_EPOCH,
             )?,
             expected_elapsed_immut
         );
@@ -5319,8 +6104,9 @@ mod tests {
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
                 &[immut_a, long_mutable, immut_z],
-                &[],
-                2000
+                &empty_snap,
+                2000,
+                TEST_NOW_EPOCH,
             )?,
             expected_elapsed_immut
         );
@@ -5347,7 +6133,7 @@ mod tests {
             "2000-02-29T00:00:00+00:00",
         ] {
             assert!(
-                parse_rfc3339_utc_seconds(valid).is_some(),
+                parse_rfc3339_utc_instant(valid).is_some(),
                 "expected valid RFC 3339 timestamp: {valid}"
             );
         }
@@ -5390,7 +6176,7 @@ mod tests {
             "2026-04-30T00:00:00+00:ab",
         ] {
             assert!(
-                parse_rfc3339_utc_seconds(invalid).is_none(),
+                parse_rfc3339_utc_instant(invalid).is_none(),
                 "expected invalid RFC 3339 timestamp: {invalid}"
             );
         }
@@ -5452,7 +6238,13 @@ mod tests {
         // Evidence 0.2 projection and OSCAL 1.2.0 export.
         for expired_now in [TEST_EXPIRY_EPOCH, TEST_EXPIRY_EPOCH + 1] {
             assert!(matches!(
-                project_evidence_02_compliance_assessment(&check, &hds_token, &[], expired_now),
+                project_evidence_02_compliance_assessment(
+                    &check,
+                    &hds_token,
+                    &[],
+                    expired_now,
+                    &AllowAllRevocationChecker,
+                ),
                 Err(PolicyError::ComplianceAdmissionDenied(_))
             ));
             assert!(matches!(
@@ -5463,6 +6255,7 @@ mod tests {
                     expired_now,
                     std::slice::from_ref(&check),
                     std::slice::from_ref(&hds_token),
+                    &AllowAllRevocationChecker,
                 ),
                 Err(PolicyError::ComplianceAdmissionDenied(_))
             ));
@@ -5493,7 +6286,8 @@ mod tests {
                     bad_map_check,
                     &hds_token,
                     &[],
-                    TEST_NOW_EPOCH
+                    TEST_NOW_EPOCH,
+                    &AllowAllRevocationChecker,
                 ),
                 Err(PolicyError::ComplianceAdmissionDenied(_))
             ));
@@ -5505,6 +6299,7 @@ mod tests {
                     TEST_NOW_EPOCH,
                     std::slice::from_ref(bad_map_check),
                     std::slice::from_ref(&hds_token),
+                    &AllowAllRevocationChecker,
                 ),
                 Err(PolicyError::ComplianceAdmissionDenied(_))
             ));
@@ -5534,7 +6329,8 @@ mod tests {
                 &crosswalk_check,
                 &hds_token,
                 &[],
-                TEST_NOW_EPOCH
+                TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
@@ -5544,6 +6340,7 @@ mod tests {
                 &hds_token,
                 std::slice::from_ref(&anssi_token),
                 TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
             )
             .is_ok()
         );
@@ -5571,6 +6368,7 @@ mod tests {
                 &hds_token,
                 std::slice::from_ref(&short_lived_anssi),
                 TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
@@ -5582,6 +6380,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 std::slice::from_ref(&crosswalk_check),
                 &[hds_token.clone(), anssi_token],
+                &AllowAllRevocationChecker,
             )
             .is_ok()
         );
@@ -5593,6 +6392,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 std::slice::from_ref(&crosswalk_check),
                 &[hds_token.clone(), short_lived_anssi],
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
@@ -5644,7 +6444,8 @@ mod tests {
                 &cap_map_check,
                 &cap_hds_token,
                 &[],
-                TEST_NOW_EPOCH
+                TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
             )
             .is_ok()
         );
@@ -5656,6 +6457,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 std::slice::from_ref(&cap_map_check),
                 std::slice::from_ref(&cap_hds_token),
+                &AllowAllRevocationChecker,
             )
             .is_ok()
         );
@@ -5675,7 +6477,8 @@ mod tests {
                 &over_map_check,
                 &cap_hds_token,
                 &[],
-                TEST_NOW_EPOCH
+                TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::BoundExceeded {
                 collection: "mappings",
@@ -5691,6 +6494,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 std::slice::from_ref(&over_map_check),
                 std::slice::from_ref(&cap_hds_token),
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::BoundExceeded {
                 collection: "mappings",
@@ -5714,6 +6518,7 @@ mod tests {
             TEST_NOW_EPOCH,
             &max_checks,
             std::slice::from_ref(&hds_token),
+            &AllowAllRevocationChecker,
         )?;
         assert_valid_oscal_1_2_bundle(&cap_bundle, EXPORT_UUID_2, MAX_OSCAL_EXPORT_CHECKS)?;
         let mut over_checks = max_checks;
@@ -5729,6 +6534,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 &over_checks,
                 std::slice::from_ref(&hds_token),
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::BoundExceeded {
                 collection: "checks",
@@ -5785,6 +6591,7 @@ mod tests {
                 false,
                 Some(scope),
                 TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
             )?;
             assert!(rendered.ends_with(&format!("Scope: {expected_label}.")));
         }
@@ -5796,6 +6603,7 @@ mod tests {
                 false,
                 None,
                 TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
             )
             .is_ok()
         );
@@ -6111,7 +6919,8 @@ mod tests {
                 &uninspected_check,
                 &admitted_ab,
                 &[],
-                TEST_NOW_EPOCH
+                TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
@@ -6123,6 +6932,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 std::slice::from_ref(&uninspected_check),
                 std::slice::from_ref(&admitted_ab),
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
@@ -6451,7 +7261,8 @@ mod tests {
                 &cis_check_a,
                 &cis_token_a,
                 &[],
-                TEST_NOW_EPOCH
+                TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
             )
             .is_ok()
         );
@@ -6463,6 +7274,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 std::slice::from_ref(&cis_check_a),
                 std::slice::from_ref(&cis_token_a),
+                &AllowAllRevocationChecker,
             )
             .is_ok()
         );
@@ -6476,7 +7288,8 @@ mod tests {
                 &cis_check_b,
                 &cis_token_a,
                 &[],
-                TEST_NOW_EPOCH
+                TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::CrossTenantViolation)
         );
@@ -6488,6 +7301,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 std::slice::from_ref(&cis_check_b),
                 std::slice::from_ref(&cis_token_a),
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::CrossTenantViolation)
         );
@@ -6509,7 +7323,8 @@ mod tests {
                 &hds_check_b,
                 &hds_shared,
                 std::slice::from_ref(&cis_token_a),
-                TEST_NOW_EPOCH
+                TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::CrossTenantViolation)
         );
@@ -6606,12 +7421,14 @@ mod tests {
             &hds_multi,
             std::slice::from_ref(&anssi_multi),
             TEST_NOW_EPOCH,
+            &AllowAllRevocationChecker,
         )?;
         let ev_b = project_evidence_02_compliance_assessment(
             &check_order_b,
             &hds_multi,
             std::slice::from_ref(&anssi_multi),
             TEST_NOW_EPOCH,
+            &AllowAllRevocationChecker,
         )?;
         assert_eq!(ev_a, ev_b);
 
@@ -6622,6 +7439,7 @@ mod tests {
             TEST_NOW_EPOCH,
             std::slice::from_ref(&check_order_a),
             &[hds_multi.clone(), anssi_multi.clone()],
+            &AllowAllRevocationChecker,
         )?;
         let oscal_perm_b = export_oscal_1_2_assessment_results(
             EXPORT_UUID_1,
@@ -6630,6 +7448,7 @@ mod tests {
             TEST_NOW_EPOCH,
             std::slice::from_ref(&check_order_b),
             &[hds_multi.clone(), anssi_multi.clone()],
+            &AllowAllRevocationChecker,
         )?;
         assert_eq!(oscal_perm_a, oscal_perm_b);
         assert_valid_oscal_1_2_bundle(&oscal_perm_a, EXPORT_UUID_1, 1)?;
@@ -6639,7 +7458,13 @@ mod tests {
             ..check_order_a.clone()
         };
         assert!(matches!(
-            project_evidence_02_compliance_assessment(&dup_check, &hds_multi, &[], TEST_NOW_EPOCH,),
+            project_evidence_02_compliance_assessment(
+                &dup_check,
+                &hds_multi,
+                &[],
+                TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
+            ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
         assert!(matches!(
@@ -6650,6 +7475,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 &[dup_check],
                 std::slice::from_ref(&hds_multi),
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
@@ -6661,6 +7487,7 @@ mod tests {
                 &hds_multi,
                 std::slice::from_ref(&hds_multi),
                 TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(ref msg))
                 if msg.contains("duplicate admitted compliance pack")
@@ -6671,6 +7498,7 @@ mod tests {
                 &hds_multi,
                 &[anssi_multi.clone(), anssi_multi.clone()],
                 TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(ref msg))
                 if msg.contains("duplicate admitted compliance pack")
@@ -6683,6 +7511,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 std::slice::from_ref(&check_order_a),
                 &[hds_multi.clone(), hds_multi.clone(), anssi_multi],
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(ref msg))
                 if msg.contains("duplicate admitted compliance pack")
@@ -6757,6 +7586,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 &heavy_checks,
                 &[hds_multi],
+                &AllowAllRevocationChecker,
             ),
             Err(PolicyError::BoundExceeded {
                 collection: "oscal_export_string_bytes",
@@ -6917,12 +7747,18 @@ mod tests {
         ));
 
         // Temporal consistency & clock-skew bounds in Evidence 0.2 and OSCAL 1.2.0 exports.
-        let Some(collected_epoch) = parse_rfc3339_utc_seconds("2026-12-14T10:00:00Z") else {
+        let Some((collected_epoch, collected_nanos)) =
+            parse_rfc3339_utc_instant("2026-12-14T10:00:00Z")
+        else {
             return Err("valid timestamp must parse".into());
         };
-        let Some(generated_epoch) = parse_rfc3339_utc_seconds("2026-12-14T10:05:00Z") else {
+        let Some((generated_epoch, generated_nanos)) =
+            parse_rfc3339_utc_instant("2026-12-14T10:05:00Z")
+        else {
             return Err("valid timestamp must parse".into());
         };
+        assert_eq!(collected_nanos, 0);
+        assert_eq!(generated_nanos, 0);
         assert_eq!(generated_epoch - collected_epoch, 300);
 
         let base_check = ComplianceCheckInput {
@@ -6951,6 +7787,7 @@ mod tests {
                 &admitted_rev,
                 &[],
                 collected_epoch - MAX_EVIDENCE_CLOCK_SKEW_SECS,
+                &clean_revocations,
             )
             .is_ok()
         );
@@ -6960,6 +7797,7 @@ mod tests {
                 &admitted_rev,
                 &[],
                 collected_epoch - MAX_EVIDENCE_CLOCK_SKEW_SECS - 1,
+                &clean_revocations,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
@@ -6971,6 +7809,7 @@ mod tests {
                 generated_epoch - MAX_EVIDENCE_CLOCK_SKEW_SECS,
                 std::slice::from_ref(&base_check),
                 std::slice::from_ref(&admitted_rev),
+                &clean_revocations,
             )
             .is_ok()
         );
@@ -6982,6 +7821,7 @@ mod tests {
                 generated_epoch - MAX_EVIDENCE_CLOCK_SKEW_SECS - 1,
                 std::slice::from_ref(&base_check),
                 std::slice::from_ref(&admitted_rev),
+                &clean_revocations,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
@@ -6994,6 +7834,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 std::slice::from_ref(&base_check),
                 std::slice::from_ref(&admitted_rev),
+                &clean_revocations,
             )
             .is_ok()
         );
@@ -7005,6 +7846,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 std::slice::from_ref(&base_check),
                 std::slice::from_ref(&admitted_rev),
+                &clean_revocations,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
@@ -7019,6 +7861,7 @@ mod tests {
                 &admitted_rev,
                 &[],
                 TEST_NOW_EPOCH,
+                &clean_revocations,
             ),
             Err(PolicyError::InvalidIdentifier {
                 field: "collected_at_rfc3339",
@@ -7033,6 +7876,7 @@ mod tests {
                 TEST_NOW_EPOCH,
                 std::slice::from_ref(&base_check),
                 std::slice::from_ref(&admitted_rev),
+                &clean_revocations,
             ),
             Err(PolicyError::InvalidIdentifier {
                 field: "generated_at_rfc3339",
@@ -7049,6 +7893,7 @@ mod tests {
             TEST_NOW_EPOCH,
             std::slice::from_ref(&base_check),
             std::slice::from_ref(&admitted_rev),
+            &clean_revocations,
         )?;
         let mutated_check = ComplianceCheckInput {
             status: ComplianceCheckStatus::Fail,
@@ -7061,6 +7906,7 @@ mod tests {
             TEST_NOW_EPOCH,
             std::slice::from_ref(&mutated_check),
             std::slice::from_ref(&admitted_rev),
+            &clean_revocations,
         )?;
         assert_valid_oscal_1_2_bundle(&bundle_pass, EXPORT_UUID_1, 1)?;
         assert_valid_oscal_1_2_bundle(&bundle_fail, EXPORT_UUID_1, 1)?;
@@ -7132,6 +7978,693 @@ mod tests {
         assert_ne!(obs1, obs2);
         assert_ne!(fnd1, fnd2);
         assert_eq!(subj1, subj2);
+        Ok(())
+    }
+
+    #[test]
+    fn downstream_claims_and_exports_enforce_revocation_on_primary_and_crosswalk_packs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rev = reviewer()?;
+        let verifier = KeyedRightsVerifier::new(rev.clone());
+        let clean = DenyListRevocationChecker {
+            revoked_records: BTreeSet::new(),
+            revoked_reviewers: BTreeSet::new(),
+        };
+
+        let hds_rights = signed_rights(
+            &verifier,
+            "rights-hds-rev-check",
+            "hds-referentiel",
+            "ID-only technical reference mapping",
+            rev.clone(),
+            Some(TEST_EXPIRY_EPOCH),
+            false,
+        )?;
+        let anssi_rights = signed_rights(
+            &verifier,
+            "rights-anssi-rev-check",
+            "anssi-guides",
+            "ID-only technical reference mapping",
+            rev.clone(),
+            Some(TEST_EXPIRY_EPOCH),
+            false,
+        )?;
+        let hds_token = admit_compliance_pack_with_revocation(
+            "hds-referentiel",
+            Some(&hds_rights),
+            &verifier,
+            &clean,
+            TEST_NOW_EPOCH,
+            &ID_ONLY_CONTROLS,
+        )?;
+        let anssi_token = admit_compliance_pack_with_revocation(
+            "anssi-guides",
+            Some(&anssi_rights),
+            &verifier,
+            &clean,
+            TEST_NOW_EPOCH,
+            &ID_ONLY_CONTROLS,
+        )?;
+
+        let crosswalk_check = ComplianceCheckInput {
+            record_id: "rec-rev-01".to_owned(),
+            tenant_id: tenant_a(),
+            asset_id: "asset-rev-01".to_owned(),
+            policy_revision_digest: sha256(b"rev-policy"),
+            pack_id: "hds-referentiel".to_owned(),
+            pack_version: "2.0".to_owned(),
+            check_id: "HDS-REV-01".to_owned(),
+            collected_at_rfc3339: "2026-12-14T10:00:00Z".to_owned(),
+            signer: "agent-rev-01".to_owned(),
+            signature_algorithm: "ml-dsa-65".to_owned(),
+            mappings: vec![
+                ControlMapping {
+                    framework: "HDS".to_owned(),
+                    framework_version: "2.0".to_owned(),
+                    control_id: "HDS-2.0-ENC-01".to_owned(),
+                    mapping_version: "1.0".to_owned(),
+                },
+                ControlMapping {
+                    framework: "ANSSI".to_owned(),
+                    framework_version: "2024".to_owned(),
+                    control_id: "ANSSI-TLS-01".to_owned(),
+                    mapping_version: "1.0".to_owned(),
+                },
+            ],
+            status: ComplianceCheckStatus::Pass,
+        };
+
+        // Baseline succeeds under clean revocation state.
+        assert!(
+            render_controlled_claim(
+                &hds_token,
+                &tenant_a(),
+                PermittedClaimTemplate::TechnicalControlAlignment,
+                false,
+                None,
+                TEST_NOW_EPOCH,
+                &clean,
+            )
+            .is_ok()
+        );
+        assert!(
+            project_evidence_02_compliance_assessment(
+                &crosswalk_check,
+                &hds_token,
+                std::slice::from_ref(&anssi_token),
+                TEST_NOW_EPOCH,
+                &clean,
+            )
+            .is_ok()
+        );
+        assert!(
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_1,
+                tenant_a(),
+                "2026-12-14T10:05:00Z",
+                TEST_NOW_EPOCH,
+                std::slice::from_ref(&crosswalk_check),
+                &[hds_token.clone(), anssi_token.clone()],
+                &clean,
+            )
+            .is_ok()
+        );
+
+        // Revoking primary rights record blocks claims, Evidence 0.2, and OSCAL 1.2.0.
+        let primary_revoked = DenyListRevocationChecker {
+            revoked_records: ["rights-hds-rev-check".to_owned()].into_iter().collect(),
+            revoked_reviewers: BTreeSet::new(),
+        };
+        assert!(matches!(
+            render_controlled_claim(
+                &hds_token,
+                &tenant_a(),
+                PermittedClaimTemplate::TechnicalControlAlignment,
+                false,
+                None,
+                TEST_NOW_EPOCH,
+                &primary_revoked,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(matches!(
+            project_evidence_02_compliance_assessment(
+                &crosswalk_check,
+                &hds_token,
+                std::slice::from_ref(&anssi_token),
+                TEST_NOW_EPOCH,
+                &primary_revoked,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(matches!(
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_1,
+                tenant_a(),
+                "2026-12-14T10:05:00Z",
+                TEST_NOW_EPOCH,
+                std::slice::from_ref(&crosswalk_check),
+                &[hds_token.clone(), anssi_token.clone()],
+                &primary_revoked,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Revoking crosswalk pack blocks both Evidence 0.2 and OSCAL 1.2.0 exports even when
+        // primary pack remains valid.
+        let crosswalk_revoked = DenyListRevocationChecker {
+            revoked_records: ["rights-anssi-rev-check".to_owned()].into_iter().collect(),
+            revoked_reviewers: BTreeSet::new(),
+        };
+        assert!(matches!(
+            project_evidence_02_compliance_assessment(
+                &crosswalk_check,
+                &hds_token,
+                std::slice::from_ref(&anssi_token),
+                TEST_NOW_EPOCH,
+                &crosswalk_revoked,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(matches!(
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_1,
+                tenant_a(),
+                "2026-12-14T10:05:00Z",
+                TEST_NOW_EPOCH,
+                std::slice::from_ref(&crosswalk_check),
+                &[hds_token.clone(), anssi_token.clone()],
+                &crosswalk_revoked,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Withdrawing reviewer authority blocks claims, Evidence 0.2, and OSCAL 1.2.0 exports.
+        let reviewer_revoked = DenyListRevocationChecker {
+            revoked_records: BTreeSet::new(),
+            revoked_reviewers: [rev.as_str().to_owned()].into_iter().collect(),
+        };
+        assert!(matches!(
+            render_controlled_claim(
+                &hds_token,
+                &tenant_a(),
+                PermittedClaimTemplate::AuditEvidenceSupport,
+                false,
+                None,
+                TEST_NOW_EPOCH,
+                &reviewer_revoked,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(matches!(
+            project_evidence_02_compliance_assessment(
+                &crosswalk_check,
+                &hds_token,
+                std::slice::from_ref(&anssi_token),
+                TEST_NOW_EPOCH,
+                &reviewer_revoked,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(matches!(
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_1,
+                tenant_a(),
+                "2026-12-14T10:05:00Z",
+                TEST_NOW_EPOCH,
+                std::slice::from_ref(&crosswalk_check),
+                &[hds_token, anssi_token],
+                &reviewer_revoked,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn subsecond_rfc3339_normalization_and_chronology_enforcement()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Fractional digit scaling normalizes 1..=9 digits to exact nanoseconds and preserves
+        // UTC offset equivalence.
+        let base_instant = parse_rfc3339_utc_instant("2026-12-14T10:00:00.5Z");
+        assert_eq!(
+            base_instant,
+            parse_rfc3339_utc_instant("2026-12-14T10:00:00.500000000Z")
+        );
+        assert_eq!(
+            base_instant,
+            parse_rfc3339_utc_instant("2026-12-14T12:00:00.50+02:00")
+        );
+        let Some((base_secs, base_nanos)) = base_instant else {
+            return Err("fractional timestamp must parse".into());
+        };
+        assert_eq!(base_nanos, 500_000_000);
+        assert_eq!(
+            parse_rfc3339_utc_instant("2026-12-14T10:00:00.000000001Z"),
+            Some((base_secs, 1))
+        );
+        assert_eq!(
+            parse_rfc3339_utc_instant("2026-12-14T10:00:00.999999999Z"),
+            Some((base_secs, 999_999_999))
+        );
+        assert_eq!(
+            parse_rfc3339_utc_instant("2026-12-14T10:00:00.0Z"),
+            Some((base_secs, 0))
+        );
+
+        let hds_token = admitted_pack("hds-referentiel", "rights-hds-subsec")?;
+        let make_check = |collected_at: &str| ComplianceCheckInput {
+            record_id: "rec-subsec-01".to_owned(),
+            tenant_id: tenant_a(),
+            asset_id: "asset-subsec-01".to_owned(),
+            policy_revision_digest: sha256(b"rev-subsec"),
+            pack_id: "hds-referentiel".to_owned(),
+            pack_version: "2.0".to_owned(),
+            check_id: "HDS-SUBSEC-01".to_owned(),
+            collected_at_rfc3339: collected_at.to_owned(),
+            signer: "agent-subsec-01".to_owned(),
+            signature_algorithm: "ml-dsa-65".to_owned(),
+            mappings: vec![ControlMapping {
+                framework: "HDS".to_owned(),
+                framework_version: "2.0".to_owned(),
+                control_id: "HDS-2.0-ENC-01".to_owned(),
+                mapping_version: "1.0".to_owned(),
+            }],
+            status: ComplianceCheckStatus::Pass,
+        };
+
+        // Reversed same-second fractional instants fail closed in OSCAL export.
+        let check_900 = make_check("2026-12-14T10:00:00.900Z");
+        assert!(matches!(
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_1,
+                tenant_a(),
+                "2026-12-14T10:00:00.100Z",
+                TEST_NOW_EPOCH,
+                std::slice::from_ref(&check_900),
+                std::slice::from_ref(&hds_token),
+                &AllowAllRevocationChecker,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Equal instants across different fractional lengths and timezone offsets succeed.
+        let check_5 = make_check("2026-12-14T10:00:00.5Z");
+        assert!(
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_1,
+                tenant_a(),
+                "2026-12-14T12:00:00.500000+02:00",
+                TEST_NOW_EPOCH,
+                std::slice::from_ref(&check_5),
+                std::slice::from_ref(&hds_token),
+                &AllowAllRevocationChecker,
+            )
+            .is_ok()
+        );
+
+        // Strictly earlier same-second fractional instant succeeds.
+        let check_100 = make_check("2026-12-14T10:00:00.100Z");
+        assert!(
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_1,
+                tenant_a(),
+                "2026-12-14T10:00:00.900Z",
+                TEST_NOW_EPOCH,
+                std::slice::from_ref(&check_100),
+                std::slice::from_ref(&hds_token),
+                &AllowAllRevocationChecker,
+            )
+            .is_ok()
+        );
+
+        // Sub-second skew overflow (+1ns past MAX_EVIDENCE_CLOCK_SKEW_SECS) fails closed in both
+        // Evidence 0.2 projection and OSCAL 1.2.0 export, whereas .000000000 at exact skew passes.
+        let exact_skew_now = base_secs - MAX_EVIDENCE_CLOCK_SKEW_SECS;
+        let check_exact_zero = make_check("2026-12-14T10:00:00.000000000Z");
+        let check_plus_1ns = make_check("2026-12-14T10:00:00.000000001Z");
+        assert!(
+            project_evidence_02_compliance_assessment(
+                &check_exact_zero,
+                &hds_token,
+                &[],
+                exact_skew_now,
+                &AllowAllRevocationChecker,
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            project_evidence_02_compliance_assessment(
+                &check_plus_1ns,
+                &hds_token,
+                &[],
+                exact_skew_now,
+                &AllowAllRevocationChecker,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_1,
+                tenant_a(),
+                "2026-12-14T10:00:00.000000000Z",
+                exact_skew_now,
+                std::slice::from_ref(&check_exact_zero),
+                std::slice::from_ref(&hds_token),
+                &AllowAllRevocationChecker,
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_1,
+                tenant_a(),
+                "2026-12-14T10:00:00.000000001Z",
+                exact_skew_now,
+                std::slice::from_ref(&check_exact_zero),
+                std::slice::from_ref(&hds_token),
+                &AllowAllRevocationChecker,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn signed_complete_legal_hold_snapshot_verification_and_arbitration_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let attester = reviewer()?;
+        let verifier = KeyedLegalHoldSnapshotVerifier::new(attester.clone());
+        let other_principal = PrincipalId::parse("user:rogue-attester@example.org")?;
+        let tenant_b = TenantId::parse("0196f800-0000-7000-8000-0000000000b2")?;
+
+        let hold_a = LegalHold {
+            hold_id: "hold-a".to_owned(),
+            tenant_id: tenant_a(),
+            subject_id: "dataset-audit-2026".to_owned(),
+            issued_by: attester.clone(),
+            active: true,
+        };
+        let hold_b = LegalHold {
+            hold_id: "hold-b".to_owned(),
+            tenant_id: tenant_a(),
+            subject_id: "dataset-audit-2026".to_owned(),
+            issued_by: attester.clone(),
+            active: false,
+        };
+
+        let make_signed = |holds: Vec<LegalHold>,
+                           attested_at: u64,
+                           expires_at: u64|
+         -> Result<LegalHoldSnapshot, PolicyError> {
+            let mut snap = LegalHoldSnapshot {
+                snapshot_id: "lh-snap-01".to_owned(),
+                tenant_id: tenant_a(),
+                subject_id: "dataset-audit-2026".to_owned(),
+                attested_by: attester.clone(),
+                attested_at_epoch_seconds: attested_at,
+                expires_at_epoch_seconds: expires_at,
+                holds,
+                signature_bytes: Vec::new(),
+            };
+            snap.signature_bytes = verifier.sign(&snap)?;
+            Ok(snap)
+        };
+
+        // Canonical digest is permutation-invariant across hold ordering and commits to all fields.
+        let snap_ab = make_signed(
+            vec![hold_a.clone(), hold_b.clone()],
+            TEST_NOW_EPOCH,
+            TEST_NOW_EPOCH + MAX_LEGAL_HOLD_SNAPSHOT_LIFETIME_SECS,
+        )?;
+        let snap_ba = make_signed(
+            vec![hold_b.clone(), hold_a.clone()],
+            TEST_NOW_EPOCH,
+            TEST_NOW_EPOCH + MAX_LEGAL_HOLD_SNAPSHOT_LIFETIME_SECS,
+        )?;
+        assert_eq!(
+            snap_ab.canonical_payload_digest()?,
+            snap_ba.canonical_payload_digest()?
+        );
+
+        let verified = verify_legal_hold_snapshot(&snap_ba, &verifier, TEST_NOW_EPOCH)?;
+        assert_eq!(verified.snapshot_id(), "lh-snap-01");
+        assert_eq!(verified.tenant_id(), &tenant_a());
+        assert_eq!(verified.subject_id(), "dataset-audit-2026");
+        assert_eq!(verified.attested_by(), &attester);
+        assert_eq!(verified.attested_at_epoch_seconds(), TEST_NOW_EPOCH);
+        assert_eq!(
+            verified.expires_at_epoch_seconds(),
+            TEST_NOW_EPOCH + MAX_LEGAL_HOLD_SNAPSHOT_LIFETIME_SECS
+        );
+        assert_eq!(
+            verified.payload_digest(),
+            snap_ab.canonical_payload_digest()?
+        );
+        assert_eq!(verified.holds(), &[hold_a.clone(), hold_b]);
+
+        // Tampering (omitting an active hold to force erasure) breaks signature verification.
+        let mut omitted = snap_ab.clone();
+        omitted.holds.clear();
+        assert!(matches!(
+            verify_legal_hold_snapshot(&omitted, &verifier, TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Empty signature fails closed.
+        let mut empty_sig = snap_ab.clone();
+        empty_sig.signature_bytes.clear();
+        assert!(matches!(
+            verify_legal_hold_snapshot(&empty_sig, &verifier, TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Unauthorized attester fails closed.
+        let mut wrong_attester = snap_ab.clone();
+        wrong_attester.attested_by = other_principal;
+        assert!(matches!(
+            verify_legal_hold_snapshot(&wrong_attester, &verifier, TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Structural validation errors on snapshot_id, tenant_id, subject_id, duplicate holds,
+        // cross-tenant/mismatched-subject holds, and MAX_LEGAL_HOLDS_PER_SNAPSHOT bound.
+        let mut bad_snap_id = snap_ab.clone();
+        bad_snap_id.snapshot_id = "BAD SNAP".to_owned();
+        assert!(matches!(
+            bad_snap_id.canonical_payload_digest(),
+            Err(PolicyError::InvalidIdentifier {
+                field: "snapshot_id",
+                ..
+            })
+        ));
+        let mut nil_snap_tenant = snap_ab.clone();
+        nil_snap_tenant.tenant_id = TenantId::nil();
+        assert!(matches!(
+            nil_snap_tenant.canonical_payload_digest(),
+            Err(PolicyError::InvalidIdentifier {
+                field: "tenant_id",
+                ..
+            })
+        ));
+        let mut bad_snap_subj = snap_ab.clone();
+        bad_snap_subj.subject_id = "BAD SUBJECT".to_owned();
+        assert!(matches!(
+            bad_snap_subj.canonical_payload_digest(),
+            Err(PolicyError::InvalidIdentifier {
+                field: "subject_id",
+                ..
+            })
+        ));
+        let mut dup_hold_snap = snap_ab.clone();
+        dup_hold_snap.holds = vec![hold_a.clone(), hold_a.clone()];
+        assert!(matches!(
+            dup_hold_snap.canonical_payload_digest(),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let mut bad_hold_id_snap = snap_ab.clone();
+        bad_hold_id_snap.holds = vec![LegalHold {
+            hold_id: "BAD HOLD".to_owned(),
+            ..hold_a.clone()
+        }];
+        assert!(matches!(
+            bad_hold_id_snap.canonical_payload_digest(),
+            Err(PolicyError::InvalidIdentifier {
+                field: "hold_id",
+                ..
+            })
+        ));
+        let mut nil_hold_tenant = snap_ab.clone();
+        nil_hold_tenant.holds = vec![LegalHold {
+            tenant_id: TenantId::nil(),
+            ..hold_a.clone()
+        }];
+        assert!(matches!(
+            nil_hold_tenant.canonical_payload_digest(),
+            Err(PolicyError::InvalidIdentifier {
+                field: "hold.tenant_id",
+                ..
+            })
+        ));
+        let mut cross_tenant_hold = snap_ab.clone();
+        cross_tenant_hold.holds = vec![LegalHold {
+            tenant_id: tenant_b,
+            ..hold_a.clone()
+        }];
+        assert_eq!(
+            cross_tenant_hold.canonical_payload_digest(),
+            Err(PolicyError::CrossTenantViolation)
+        );
+        let mut bad_hold_subj = snap_ab.clone();
+        bad_hold_subj.holds = vec![LegalHold {
+            subject_id: "BAD SUBJECT".to_owned(),
+            ..hold_a.clone()
+        }];
+        assert!(matches!(
+            bad_hold_subj.canonical_payload_digest(),
+            Err(PolicyError::InvalidIdentifier {
+                field: "hold.subject_id",
+                ..
+            })
+        ));
+        let mut mismatched_hold_subj = snap_ab.clone();
+        mismatched_hold_subj.holds = vec![LegalHold {
+            subject_id: "other-dataset".to_owned(),
+            ..hold_a.clone()
+        }];
+        assert!(matches!(
+            mismatched_hold_subj.canonical_payload_digest(),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let max_holds: Vec<LegalHold> = (0..MAX_LEGAL_HOLDS_PER_SNAPSHOT)
+            .map(|idx| LegalHold {
+                hold_id: format!("hold-{idx:04}"),
+                ..hold_a.clone()
+            })
+            .collect();
+        let at_cap_snap = make_signed(max_holds.clone(), TEST_NOW_EPOCH, TEST_NOW_EPOCH + 60)?;
+        assert!(verify_legal_hold_snapshot(&at_cap_snap, &verifier, TEST_NOW_EPOCH).is_ok());
+        let mut over_cap_holds = max_holds;
+        over_cap_holds.push(LegalHold {
+            hold_id: "hold-overflow".to_owned(),
+            ..hold_a
+        });
+        let mut over_cap_snap = at_cap_snap;
+        over_cap_snap.holds = over_cap_holds;
+        assert_eq!(
+            over_cap_snap.canonical_payload_digest(),
+            Err(PolicyError::BoundExceeded {
+                collection: "legal_holds",
+                max: MAX_LEGAL_HOLDS_PER_SNAPSHOT,
+                found: MAX_LEGAL_HOLDS_PER_SNAPSHOT + 1,
+            })
+        );
+
+        // Validity window boundaries: attested_at == 0, exp <= attested_at, over-TTL, pre-active,
+        // and expired snapshots fail closed both at verification and inside arbitration.
+        let zero_attested = make_signed(Vec::new(), 0, 60)?;
+        assert!(matches!(
+            verify_legal_hold_snapshot(&zero_attested, &verifier, 30),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let eq_expiry = make_signed(Vec::new(), TEST_NOW_EPOCH, TEST_NOW_EPOCH)?;
+        assert!(matches!(
+            verify_legal_hold_snapshot(&eq_expiry, &verifier, TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let over_ttl = make_signed(
+            Vec::new(),
+            TEST_NOW_EPOCH,
+            TEST_NOW_EPOCH + MAX_LEGAL_HOLD_SNAPSHOT_LIFETIME_SECS + 1,
+        )?;
+        assert!(matches!(
+            verify_legal_hold_snapshot(&over_ttl, &verifier, TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(matches!(
+            verify_legal_hold_snapshot(&snap_ab, &verifier, TEST_NOW_EPOCH - 1),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(matches!(
+            verify_legal_hold_snapshot(
+                &snap_ab,
+                &verifier,
+                TEST_NOW_EPOCH + MAX_LEGAL_HOLD_SNAPSHOT_LIFETIME_SECS,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Defense-in-depth on VerifiedLegalHoldSnapshot::verify_active_at and arbitration expiry.
+        let forged_zero = VerifiedLegalHoldSnapshot {
+            attested_at_epoch_seconds: 0,
+            ..verified.clone()
+        };
+        assert!(matches!(
+            forged_zero.verify_active_at(TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let forged_eq = VerifiedLegalHoldSnapshot {
+            expires_at_epoch_seconds: TEST_NOW_EPOCH,
+            ..verified.clone()
+        };
+        assert!(matches!(
+            forged_eq.verify_active_at(TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let forged_over_ttl = VerifiedLegalHoldSnapshot {
+            expires_at_epoch_seconds: TEST_NOW_EPOCH + MAX_LEGAL_HOLD_SNAPSHOT_LIFETIME_SECS + 1,
+            ..verified.clone()
+        };
+        assert!(matches!(
+            forged_over_ttl.verify_active_at(TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        let ctx = ErasureArbitrationContext {
+            tenant_id: tenant_a(),
+            subject_id: "dataset-audit-2026".to_owned(),
+            authorized_hold_issuers: BTreeSet::from([attester]),
+        };
+        let obligations = [RetentionObligation {
+            obligation_id: "short.mutable".to_owned(),
+            framework: "GDPR".to_owned(),
+            min_retention_days: 30,
+            audit_immutable: false,
+        }];
+        // Pre-active and expired snapshots fail closed at arbitration time.
+        assert!(matches!(
+            arbitrate_retention_and_erasure(&ctx, &obligations, &verified, 60, TEST_NOW_EPOCH - 1),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(matches!(
+            arbitrate_retention_and_erasure(
+                &ctx,
+                &obligations,
+                &verified,
+                60,
+                TEST_NOW_EPOCH + MAX_LEGAL_HOLD_SNAPSHOT_LIFETIME_SECS,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        // Exact start boundary (attested_at_epoch_seconds) and last active second enforce the hold.
+        assert_eq!(
+            arbitrate_retention_and_erasure(&ctx, &obligations, &verified, 60, TEST_NOW_EPOCH),
+            Ok(ErasureOutcome::BlockedByLegalHold {
+                hold_id: "hold-a".to_owned(),
+            })
+        );
+        assert_eq!(
+            arbitrate_retention_and_erasure(
+                &ctx,
+                &obligations,
+                &verified,
+                60,
+                TEST_NOW_EPOCH + MAX_LEGAL_HOLD_SNAPSHOT_LIFETIME_SECS - 1,
+            ),
+            Ok(ErasureOutcome::BlockedByLegalHold {
+                hold_id: "hold-a".to_owned(),
+            })
+        );
         Ok(())
     }
 }

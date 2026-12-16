@@ -1296,15 +1296,15 @@ pub trait OwnershipLedgerAnchorStore {
     /// Atomically advance the stored freshness anchor for `(tenant_id, target_scope_id, scope_family)`
     /// from `expected` to `next`.
     ///
-    /// Implementations must enforce exact equality on `expected` and strictly monotonic epoch
-    /// advancement (`next.min_epoch > expected.min_epoch`).
+    /// Implementations must enforce exact equality on `expected` and consecutive strictly
+    /// monotonic epoch advancement (`Some(next.min_epoch) == expected.min_epoch.checked_add(1)`).
     ///
     /// # Errors
     ///
     /// Returns [`PolicyError::InvalidIdentifier`] on invalid identifiers,
     /// [`PolicyError::PrunePreconditionUncertain`] if no anchor exists, or
     /// [`PolicyError::PruneApplyConflict`] if `expected` does not match the live anchor or `next`
-    /// does not strictly advance the epoch.
+    /// does not advance the epoch by exactly one without overflow.
     fn compare_and_swap_anchor(
         &mut self,
         tenant_id: &TenantId,
@@ -1542,9 +1542,9 @@ impl OwnershipLedgerAnchorStore for InMemoryLedgerAnchorStore {
                 expected.min_epoch
             )));
         }
-        if next.min_epoch <= expected.min_epoch {
+        if expected.min_epoch.checked_add(1) != Some(next.min_epoch) {
             return Err(PolicyError::PruneApplyConflict(
-                "ledger freshness anchor CAS requires strictly monotonic epoch advancement"
+                "ledger freshness anchor CAS requires consecutive monotonic epoch advancement (+1)"
                     .to_owned(),
             ));
         }
@@ -7327,8 +7327,22 @@ mod tests {
             ),
             Err(PolicyError::PruneApplyConflict(_))
         ));
+        // Skipping epochs (+2 or more) also fails closed to preserve consecutive provenance.
+        assert!(matches!(
+            store.compare_and_swap_anchor(
+                &tid,
+                "dev-01",
+                "linux.sysctl.dropin",
+                &a1,
+                &LedgerFreshnessConstraint {
+                    min_epoch: 4,
+                    expected_digest: d2,
+                }
+            ),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
 
-        // Strictly monotonic CAS succeeds and persists the new anchor.
+        // Consecutive strictly monotonic (+1) CAS succeeds and persists the new anchor.
         let a2 = LedgerFreshnessConstraint {
             min_epoch: 3,
             expected_digest: d2,

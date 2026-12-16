@@ -58,12 +58,12 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 
 ### Added
 - Pure `#![no_std]` GPO-class policy scope inheritance and merge algebra (`munio-kernel::merge`)
-  backed by twelve bounded Kani proof harnesses in `ci/gates.toml`
+  backed by thirteen bounded Kani proof harnesses in `ci/gates.toml`
   (`kani_merge_deny_overrides`, `kani_merge_device_restriction_dominance`,
   `kani_merge_first_root_exclusive`, `kani_merge_intersection`, `kani_merge_intersection_wrapper`,
-  `kani_merge_most_restrictive`, `kani_merge_ordered_last_writer`,
-  `kani_merge_ordered_last_writer_three_contributions`, `kani_merge_union`,
-  `kani_merge_union_cap`, `kani_merge_union_wrapper`, and
+  `kani_merge_most_restrictive`, `kani_merge_most_restrictive_three_active`,
+  `kani_merge_ordered_last_writer`, `kani_merge_ordered_last_writer_three_contributions`,
+  `kani_merge_union`, `kani_merge_union_cap`, `kani_merge_union_wrapper`, and
   `kani_partial_order_constructor_biconditional_three_elements`)
   verifying bounded permutation invariance, `block_inheritance` and shallowest-root `enforced`
   precedence across all six declared per-setting merge operators (`ordered-last-writer`,
@@ -88,25 +88,28 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `CompiledPlan` emission; fail-closed three-way prune over signer-bound complete desired scope `D`,
   cryptographically verified ownership ledger `L` (`VerifiedOwnershipLedger`) with mandatory
   `DurableFreshnessAuthority`-backed single-use `TrustedFreshnessBootstrap` across every seeding
-  path and `LedgerFreshnessConstraint` / `DesiredScopeAnchorStore` CAS enforcement (forbidding
-  same-revision content mutation), observed state `O` with unmanaged preexisting conflict
-  classification (`PruneAction::UnmanagedPreexistingConflict`), bounded-sample O(N * depth)
-  `ProtectedDescendantConflict` propagation, CAS apply validation, and atomic batch
-  `record_verified_deletions` over cryptographically verified `VerifiedDeletionReceipt`
-  tombstones; the fourteen-pack compliance catalog with bounded-lifetime distribution-rights
-  admission, `DistributionRightsRevocationChecker` withdrawal hooks, ID-only third-party prose
-  enforcement, strict ASCII/Latin-1 allowlisted claim-qualifier sanitization, tenant/subject- and
-  issuer-bound longest-wins retention/legal-hold arbitration, Evidence `0.2` projections with
-  domain-separated outer signing digests and strict RFC 3339 temporal-consistency / clock-skew
+  path and `LedgerFreshnessConstraint` / `DesiredScopeAnchorStore` consecutive `+1` epoch CAS
+  enforcement (forbidding same-revision content mutation and epoch skipping), observed state `O`
+  with unmanaged preexisting conflict classification (`PruneAction::UnmanagedPreexistingConflict`),
+  bounded-sample O(N * depth) `ProtectedDescendantConflict` propagation, CAS apply validation, and
+  atomic batch `record_verified_deletions` over cryptographically verified
+  `VerifiedDeletionReceipt` tombstones; the fourteen-pack compliance catalog with bounded-lifetime
+  distribution-rights admission, `DistributionRightsRevocationChecker` withdrawal enforcement on
+  admission and across every downstream claim/projection/export (including crosswalk target packs),
+  ID-only third-party prose enforcement, strict ASCII/Latin-1 allowlisted claim-qualifier
+  sanitization, cryptographically verified complete legal-hold snapshot arbitration
+  (`LegalHoldSnapshotVerifier`, `VerifiedLegalHoldSnapshot`) with tenant/subject- and issuer-bound
+  longest-wins retention/erasure evaluation, Evidence `0.2` projections with domain-separated outer
+  signing digests and nanosecond-normalized strict RFC 3339 temporal-consistency / clock-skew
   validation, and deterministic NIST OSCAL `1.2.0` `assessment-results` export using content-bound
   deterministic v5-shaped SHA-256-derived UUIDs (distinct from RFC 9562/4122 SHA-1 UUIDv5); plus
   the reference `munio-crypto` verifier adapter (`munio_policy::crypto_adapter::PolicyCryptoVerifier`)
-  wiring all five caller-supplied verifier ports onto policy-bound co-signature verification with
-  dedicated per-role `SignatureDomain` separation (`PolicyAutoCorrectAuthorization`,
-  `PolicyOwnershipLedger`, `PolicyDesiredScope`, `PolicyDeletionConfirmation`, and
-  `PolicyDistributionRights`, expanding `SignatureDomain::ALL` from 11 to 16), full standard-size
-  detached envelope framing (including `cnsa2-mldsa87-slh256s-01`), and explicit per-authority
-  grants.
+  wiring all six caller-supplied verifier ports onto canonical digest recomputation and
+  policy-bound co-signature verification with dedicated per-role `SignatureDomain` separation
+  (`PolicyAutoCorrectAuthorization`, `PolicyOwnershipLedger`, `PolicyDesiredScope`,
+  `PolicyDeletionConfirmation`, `PolicyDistributionRights`, and `PolicyLegalHoldSnapshot`,
+  expanding `SignatureDomain::ALL` from 11 to 17), full standard-size detached envelope framing
+  (including `cnsa2-mldsa87-slh256s-01`), and explicit per-authority grants.
 - `munio-crypto::registry::SignatureDomain::ExecutionException`,
   `SignatureDomain::HostIpcAuthorization`, and
   `SignatureDomain::IndependentVerifierAuthorization` (workspace-internal breaking update):

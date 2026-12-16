@@ -20,7 +20,7 @@
 //!   third-party prose guard, permitted claim templates, longest-wins retention/legal-hold
 //!   arbitration, Evidence `0.2` projections, and deterministic OSCAL `1.2.x` export.
 //! - [`crypto_adapter`]: Reference `munio-crypto` verifier adapter (`PolicyCryptoVerifier`)
-//!   implementing all five policy cryptographic verifier ports with strict role separation and
+//!   implementing all six policy cryptographic verifier ports with strict role separation and
 //!   per-authority grant authorization.
 //!
 //! # Example

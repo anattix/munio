@@ -544,7 +544,7 @@ impl fmt::Display for SignatureSuite {
     }
 }
 
-/// Closed set of sixteen cryptographic signature domains.
+/// Closed set of seventeen cryptographic signature domains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SignatureDomain {
     /// Control-plane delivery signature (`delivery`).
@@ -581,11 +581,13 @@ pub enum SignatureDomain {
     PolicyDeletionConfirmation,
     /// Governance-approved compliance pack distribution rights (`policy-distribution-rights`).
     PolicyDistributionRights,
+    /// Governance-attested complete legal-hold snapshot (`policy-legal-hold-snapshot`).
+    PolicyLegalHoldSnapshot,
 }
 
 impl SignatureDomain {
-    /// All sixteen registered signature domains in canonical order.
-    pub const ALL: [Self; 16] = [
+    /// All seventeen registered signature domains in canonical order.
+    pub const ALL: [Self; 17] = [
         Self::Delivery,
         Self::TenantAuthorization,
         Self::Evidence,
@@ -602,6 +604,7 @@ impl SignatureDomain {
         Self::PolicyDesiredScope,
         Self::PolicyDeletionConfirmation,
         Self::PolicyDistributionRights,
+        Self::PolicyLegalHoldSnapshot,
     ];
 
     /// Canonical wire string for this domain.
@@ -624,6 +627,7 @@ impl SignatureDomain {
             Self::PolicyDesiredScope => "policy-desired-scope",
             Self::PolicyDeletionConfirmation => "policy-deletion-confirmation",
             Self::PolicyDistributionRights => "policy-distribution-rights",
+            Self::PolicyLegalHoldSnapshot => "policy-legal-hold-snapshot",
         }
     }
 
@@ -647,6 +651,7 @@ impl SignatureDomain {
             "policy-desired-scope" => Some(Self::PolicyDesiredScope),
             "policy-deletion-confirmation" => Some(Self::PolicyDeletionConfirmation),
             "policy-distribution-rights" => Some(Self::PolicyDistributionRights),
+            "policy-legal-hold-snapshot" => Some(Self::PolicyLegalHoldSnapshot),
             _ => None,
         }
     }
@@ -671,14 +676,15 @@ impl SignatureDomain {
             Self::PolicyDesiredScope => "munio/01/policy-desired-scope",
             Self::PolicyDeletionConfirmation => "munio/01/policy-deletion-confirmation",
             Self::PolicyDistributionRights => "munio/01/policy-distribution-rights",
+            Self::PolicyLegalHoldSnapshot => "munio/01/policy-legal-hold-snapshot",
         }
     }
 
     /// Returns `true` iff this domain admits `cnsa2-mldsa87-slh256s-01`.
     ///
-    /// Includes [`Self::ExecutionException`], [`Self::CustodyAuthorityRegistration`], and the five
+    /// Includes [`Self::ExecutionException`], [`Self::CustodyAuthorityRegistration`], and the six
     /// dedicated policy governance/audit domains because transport/legacy-mechanism exceptions,
-    /// custody-authority registrations, and policy authorization/ledger/scope/deletion/rights
+    /// custody-authority registrations, and policy authorization/ledger/scope/deletion/rights/hold
     /// records must remain verifiable with hash-hedged signatures in long-horizon audit trails
     /// under `cnsa-2.0`.
     #[must_use]
@@ -694,6 +700,7 @@ impl SignatureDomain {
                 | Self::PolicyDesiredScope
                 | Self::PolicyDeletionConfirmation
                 | Self::PolicyDistributionRights
+                | Self::PolicyLegalHoldSnapshot
         )
     }
 
@@ -701,11 +708,12 @@ impl SignatureDomain {
     /// warning under `cnsa-2.0`.
     ///
     /// [`Self::ExecutionException`], [`Self::CustodyAuthorityRegistration`],
-    /// [`Self::IndependentVerifierAuthorization`], and the five dedicated policy domains are
+    /// [`Self::IndependentVerifierAuthorization`], and the six dedicated policy domains are
     /// intentionally classified here because waiving a default transport/mechanism floor,
     /// registering custody authorities, issuing out-of-band independent verifier authorizations,
-    /// or signing policy authorization/ledger/scope/deletion/rights records is a governance/audit
-    /// decision whose record must surface reduced family diversity under `cnsa-2.0`.
+    /// or signing policy authorization/ledger/scope/deletion/rights/legal-hold records is a
+    /// governance/audit decision whose record must surface reduced family diversity under
+    /// `cnsa-2.0`.
     #[must_use]
     pub const fn is_long_lived_governance_domain(self) -> bool {
         matches!(
@@ -721,6 +729,7 @@ impl SignatureDomain {
                 | Self::PolicyDesiredScope
                 | Self::PolicyDeletionConfirmation
                 | Self::PolicyDistributionRights
+                | Self::PolicyLegalHoldSnapshot
         )
     }
 }
@@ -732,7 +741,7 @@ impl fmt::Display for SignatureDomain {
 }
 
 const _: () = {
-    assert!(SignatureDomain::ALL.len() == 16);
+    assert!(SignatureDomain::ALL.len() == 17);
     assert!(SignatureDomain::Delivery.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES);
     assert!(
         SignatureDomain::TenantAuthorization.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES
@@ -790,6 +799,12 @@ const _: () = {
     );
     assert!(
         SignatureDomain::PolicyDistributionRights
+            .context_string()
+            .len()
+            <= MAX_SIGNATURE_CONTEXT_BYTES
+    );
+    assert!(
+        SignatureDomain::PolicyLegalHoldSnapshot
             .context_string()
             .len()
             <= MAX_SIGNATURE_CONTEXT_BYTES

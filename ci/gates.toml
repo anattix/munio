@@ -380,6 +380,7 @@ harnesses = [
     "munio_kernel::merge::kani_proofs::kani_merge_intersection",
     "munio_kernel::merge::kani_proofs::kani_merge_intersection_wrapper",
     "munio_kernel::merge::kani_proofs::kani_merge_most_restrictive",
+    "munio_kernel::merge::kani_proofs::kani_merge_most_restrictive_three_active",
     "munio_kernel::merge::kani_proofs::kani_merge_ordered_last_writer",
     "munio_kernel::merge::kani_proofs::kani_merge_ordered_last_writer_three_contributions",
     "munio_kernel::merge::kani_proofs::kani_merge_union",
