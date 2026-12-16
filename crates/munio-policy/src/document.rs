@@ -6,11 +6,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use munio_contracts::digest::{DOMAIN_POLICY_REVISION_CONTENT_SHA256_TAG, Sha256Digest};
+use munio_contracts::digest::{
+    DOMAIN_POLICY_PARTIAL_ORDER_SHA256_TAG, DOMAIN_POLICY_REVISION_CONTENT_SHA256_TAG, Sha256Digest,
+};
 use munio_contracts::ids::{PrincipalId, TenantId, is_canonical_identifier};
 use munio_contracts::mcj1::{self, JsonValue};
 use munio_crypto::digest::try_sha256_domain;
-use munio_kernel::merge::{EffectDecision, MAX_SET_ELEMENTS, MergeOperator, SettingContext};
+use munio_kernel::merge::{
+    EffectDecision, MAX_SET_ELEMENTS, MergeOperator, PartialOrder, SettingContext,
+};
 
 use crate::error::PolicyError;
 
@@ -281,6 +285,63 @@ pub struct PolicySecretRef {
     pub custody_domain: String,
 }
 
+/// Compute the domain-separated canonical MCJ-1 SHA-256 digest of a validated [`PartialOrder`]
+/// bound to `partial_order_id`.
+///
+/// Commits to `partial_order_id`, `domain_size`, and the complete sorted relation matrix
+/// `(a, b)` where `order.is_le(a, b)` holds under [`DOMAIN_POLICY_PARTIAL_ORDER_SHA256_TAG`].
+/// Embedding this digest into [`PolicyValue::OrderedRank`] binds authenticated policy revisions
+/// and `AutoCorrect` authorizations to exact `most-restrictive` ordering semantics so substituting
+/// a different partial-order matrix under the same identifier fails closed at compile time.
+///
+/// # Errors
+///
+/// Returns [`PolicyError::InvalidIdentifier`] if `partial_order_id` is not canonical,
+/// [`PolicyError::Mcj1`] if canonicalization fails, or [`PolicyError::Digest`] if hashing fails.
+pub fn compute_partial_order_digest(
+    partial_order_id: &str,
+    order: &PartialOrder,
+) -> Result<Sha256Digest, PolicyError> {
+    if !is_canonical_identifier(partial_order_id) {
+        return Err(PolicyError::InvalidIdentifier {
+            field: "partial_order_id",
+            value: partial_order_id.to_owned(),
+        });
+    }
+    let domain_size = order.domain_size();
+    let domain_size_u8 = u8::try_from(domain_size).map_err(|_| {
+        PolicyError::InvalidDocument(format!(
+            "partial order `{partial_order_id}` domain_size {domain_size} exceeds u8 range"
+        ))
+    })?;
+    let mut relations = Vec::new();
+    for a in 0..domain_size_u8 {
+        for b in 0..domain_size_u8 {
+            if order.is_le(a, b) {
+                relations.push(JsonValue::Array(vec![
+                    JsonValue::Int(i64::from(a)),
+                    JsonValue::Int(i64::from(b)),
+                ]));
+            }
+        }
+    }
+    let mut root = BTreeMap::new();
+    root.insert(
+        "partial_order_id".to_owned(),
+        JsonValue::String(partial_order_id.to_owned()),
+    );
+    root.insert(
+        "domain_size".to_owned(),
+        JsonValue::Int(i64::from(domain_size_u8)),
+    );
+    root.insert("relations".to_owned(), JsonValue::Array(relations));
+    let canonical = JsonValue::Object(root)
+        .to_canonical_string()
+        .map_err(PolicyError::Mcj1)?;
+    try_sha256_domain(DOMAIN_POLICY_PARTIAL_ORDER_SHA256_TAG, canonical.as_bytes())
+        .map_err(PolicyError::Digest)
+}
+
 /// Typed constrained data value carried by a [`PolicySetting`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -303,6 +364,10 @@ pub enum PolicyValue {
     OrderedRank {
         /// Identifier of the declared partial order catalog entry.
         partial_order_id: String,
+        /// Domain-separated SHA-256 digest of the exact partial-order relation matrix computed
+        /// via [`compute_partial_order_digest`], binding authenticated revisions to exact ordering
+        /// semantics.
+        partial_order_digest: Sha256Digest,
         /// Zero-based rank index within `0..domain_size`.
         rank: u8,
     },
@@ -349,6 +414,7 @@ impl PolicyValue {
             }
             Self::OrderedRank {
                 partial_order_id,
+                partial_order_digest,
                 rank,
             } => {
                 obj.insert(
@@ -358,6 +424,10 @@ impl PolicyValue {
                 obj.insert(
                     "partial_order_id".to_owned(),
                     JsonValue::String(partial_order_id.clone()),
+                );
+                obj.insert(
+                    "partial_order_digest".to_owned(),
+                    JsonValue::String(partial_order_digest.to_hex()),
                 );
                 obj.insert("rank".to_owned(), JsonValue::Int(i64::from(*rank)));
             }
@@ -476,7 +546,11 @@ impl PolicyValue {
                 Ok(Self::Effect(eff))
             }
             "ordered-rank" => {
-                reject_extra_keys(map, &["kind", "partial_order_id", "rank"], key)?;
+                reject_extra_keys(
+                    map,
+                    &["kind", "partial_order_id", "partial_order_digest", "rank"],
+                    key,
+                )?;
                 let po_id = require_string(map, "partial_order_id", key)?;
                 if !is_canonical_identifier(po_id) {
                     return Err(PolicyError::InvalidIdentifier {
@@ -484,6 +558,12 @@ impl PolicyValue {
                         value: po_id.to_owned(),
                     });
                 }
+                let raw_digest = require_string(map, "partial_order_digest", key)?;
+                let partial_order_digest = Sha256Digest::from_hex(raw_digest).map_err(|_| {
+                    PolicyError::InvalidDocument(format!(
+                        "setting `{key}` ordered-rank requires valid 64-hex partial_order_digest"
+                    ))
+                })?;
                 let Some(JsonValue::Int(raw_rank)) = map.get("rank") else {
                     return Err(PolicyError::InvalidDocument(format!(
                         "setting `{key}` ordered-rank requires integer rank"
@@ -496,6 +576,7 @@ impl PolicyValue {
                 })?;
                 Ok(Self::OrderedRank {
                     partial_order_id: po_id.to_owned(),
+                    partial_order_digest,
                     rank,
                 })
             }
@@ -1546,8 +1627,16 @@ impl TargetPredicate {
         }
 
         match self {
-            Self::Eq { attribute, .. } | Self::Ne { attribute, .. } => {
+            Self::Eq {
+                attribute,
+                expected,
+            }
+            | Self::Ne {
+                attribute,
+                expected,
+            } => {
                 validate_pinned_attribute(attribute, pinned_schema_attributes)?;
+                validate_predicate_attribute_value(attribute, expected)?;
             }
             Self::In {
                 attribute,
@@ -1559,6 +1648,9 @@ impl TargetPredicate {
                         "`in` list size {} outside 1..={MAX_PREDICATE_IN_LIST}",
                         candidates.len()
                     )));
+                }
+                for candidate in candidates {
+                    validate_predicate_attribute_value(attribute, candidate)?;
                 }
             }
             Self::And(children) | Self::Or(children) => {
@@ -1660,11 +1752,109 @@ fn validate_pinned_attribute(
     Ok(())
 }
 
+/// Sorted, non-overlapping Unicode code-point ranges that are non-canonical in NFC (combining
+/// marks that overlap `Other_Alphabetic`, Hangul Jamo decomposition characters, and NFC canonical
+/// singleton exclusions).
+const NON_CANONICAL_TEXT_RANGES: &[(u32, u32)] = &[
+    (0x0374, 0x0374),
+    (0x0958, 0x095F),
+    (0x09DC, 0x09DD),
+    (0x09DF, 0x09DF),
+    (0x0A33, 0x0A33),
+    (0x0A36, 0x0A36),
+    (0x0A59, 0x0A5B),
+    (0x0A5E, 0x0A5E),
+    (0x0B5C, 0x0B5D),
+    (0x1100, 0x11FF),
+    (0x1F71, 0x1F71),
+    (0x1F73, 0x1F73),
+    (0x1F75, 0x1F75),
+    (0x1F77, 0x1F77),
+    (0x1F79, 0x1F79),
+    (0x1F7B, 0x1F7B),
+    (0x1F7D, 0x1F7D),
+    (0x1FBB, 0x1FBB),
+    (0x1FBE, 0x1FBE),
+    (0x1FC9, 0x1FC9),
+    (0x1FCB, 0x1FCB),
+    (0x1FD3, 0x1FD3),
+    (0x1FDB, 0x1FDB),
+    (0x1FE3, 0x1FE3),
+    (0x1FEB, 0x1FEB),
+    (0x1FF9, 0x1FF9),
+    (0x1FFB, 0x1FFB),
+    (0x2126, 0x2126),
+    (0x212A, 0x212B),
+    (0xA960, 0xA97F),
+    (0xD7B0, 0xD7FF),
+    (0xF900, 0xFAFF),
+    (0xFB1D, 0xFB4E),
+    (0x2F800, 0x2FA1F),
+];
+
+fn is_non_canonical_unicode_scalar(ch: char) -> bool {
+    let cp = u32::from(ch);
+    NON_CANONICAL_TEXT_RANGES
+        .binary_search_by(|&(lo, hi)| {
+            if cp < lo {
+                std::cmp::Ordering::Greater
+            } else if cp > hi {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+/// Return `true` iff `raw` satisfies Munio's strict canonical target-text contract.
+///
+/// Target predicates compare text attributes by exact UTF-8 scalar equality without performing
+/// implicit Unicode normalization at evaluation time. To prevent composed vs. decomposed text
+/// (such as `"é"` vs. `"e"` + `U+0301`) or Unicode canonical singletons (such as `U+212B` vs.
+/// `U+00C5`) from silently disagreeing under `Eq`, `Ne`, or `In` predicates:
+/// - Printable ASCII (`0x20..=0x7E`) is always canonical.
+/// - Non-ASCII code points must be precomposed alphanumeric scalars (`char::is_alphanumeric`),
+///   excluding control/default-ignorable/format scalars, all combining marks, Hangul Jamo
+///   decomposition sequences, and NFC canonical singleton exclusions.
+///
+/// Predicate literals failing this contract are rejected by [`TargetPredicate::validate`], and
+/// observed inventory text facts failing this contract evaluate to [`TriBool::Unknown`] so
+/// negative exclusions (`Ne`) never silently authorize targeting on non-canonical text.
+#[must_use]
+pub fn is_canonical_target_text(raw: &str) -> bool {
+    raw.chars().all(|ch| {
+        if ch.is_ascii() {
+            matches!(ch, ' '..='~')
+        } else {
+            !ch.is_control()
+                && !is_disallowed_format_or_ignorable(ch as u32)
+                && ch.is_alphanumeric()
+                && !is_non_canonical_unicode_scalar(ch)
+        }
+    })
+}
+
+fn validate_predicate_attribute_value(
+    attribute: &str,
+    value: &AttributeValue,
+) -> Result<(), PolicyError> {
+    if let AttributeValue::Text(text) = value
+        && !is_canonical_target_text(text)
+    {
+        return Err(PolicyError::InvalidPredicate(format!(
+            "attribute `{attribute}` predicate text literal violates canonical NFC-safe text contract"
+        )));
+    }
+    Ok(())
+}
+
 fn eval_eq(observed: Option<&AttributeValue>, expected: &AttributeValue) -> TriBool {
     let Some(obs) = observed else {
         return TriBool::Unknown;
     };
-    // Any `AttributeValue::Null` operand or mismatched scalar kind falls into `_ => Unknown`.
+    // Any `AttributeValue::Null` operand, mismatched scalar kind, or non-canonical Unicode text
+    // evaluates to `TriBool::Unknown` so `Ne` exclusions never silently authorize targeting.
     match (obs, expected) {
         (AttributeValue::Bool(a), AttributeValue::Bool(b)) => {
             if a == b {
@@ -1681,6 +1871,9 @@ fn eval_eq(observed: Option<&AttributeValue>, expected: &AttributeValue) -> TriB
             }
         }
         (AttributeValue::Text(a), AttributeValue::Text(b)) => {
+            if !is_canonical_target_text(a) || !is_canonical_target_text(b) {
+                return TriBool::Unknown;
+            }
             if a == b {
                 TriBool::True
             } else {
@@ -1900,6 +2093,7 @@ mod tests {
             PolicyValue::Effect(EffectDecision::Deny),
             PolicyValue::OrderedRank {
                 partial_order_id: "tls-profile".to_owned(),
+                partial_order_digest: sha256(b"tls-profile-order-v1"),
                 rank: 1,
             },
             PolicyValue::SecretRef(PolicySecretRef {
@@ -2231,13 +2425,18 @@ mod tests {
             ),
             Err(PolicyError::InvalidDocument(_))
         ));
-        // OrderedRank invalid partial_order_id, non-int rank, out-of-u8 rank
+        // OrderedRank invalid partial_order_id, missing/bad digest, non-int rank, out-of-u8 rank
+        let valid_po_digest = sha256(b"po-1-digest").to_hex();
         assert!(matches!(
             PolicyValue::from_json_value(
                 "k",
                 &obj(&[
                     ("kind", JsonValue::String("ordered-rank".to_owned())),
                     ("partial_order_id", JsonValue::String("BAD PO".to_owned())),
+                    (
+                        "partial_order_digest",
+                        JsonValue::String(valid_po_digest.clone()),
+                    ),
                     ("rank", JsonValue::Int(0)),
                 ])
             ),
@@ -2252,6 +2451,25 @@ mod tests {
                 &obj(&[
                     ("kind", JsonValue::String("ordered-rank".to_owned())),
                     ("partial_order_id", JsonValue::String("po.1".to_owned())),
+                    (
+                        "partial_order_digest",
+                        JsonValue::String("not-hex".to_owned()),
+                    ),
+                    ("rank", JsonValue::Int(0)),
+                ])
+            ),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+        assert!(matches!(
+            PolicyValue::from_json_value(
+                "k",
+                &obj(&[
+                    ("kind", JsonValue::String("ordered-rank".to_owned())),
+                    ("partial_order_id", JsonValue::String("po.1".to_owned())),
+                    (
+                        "partial_order_digest",
+                        JsonValue::String(valid_po_digest.clone()),
+                    ),
                     ("rank", JsonValue::String("0".to_owned())),
                 ])
             ),
@@ -2263,6 +2481,7 @@ mod tests {
                 &obj(&[
                     ("kind", JsonValue::String("ordered-rank".to_owned())),
                     ("partial_order_id", JsonValue::String("po.1".to_owned())),
+                    ("partial_order_digest", JsonValue::String(valid_po_digest)),
                     ("rank", JsonValue::Int(300)),
                 ])
             ),
@@ -2530,6 +2749,7 @@ mod tests {
             s.merge_operator = MergeOperator::MostRestrictive;
             s.value = PolicyValue::OrderedRank {
                 partial_order_id: "BAD PO".to_owned(),
+                partial_order_digest: sha256(b"bad-po"),
                 rank: 0,
             };
         }
@@ -2554,6 +2774,7 @@ mod tests {
                 MergeOperator::FirstRootExclusive,
                 PolicyValue::OrderedRank {
                     partial_order_id: "po.1".to_owned(),
+                    partial_order_digest: sha256(b"po-1"),
                     rank: 0,
                 },
             ),
@@ -3392,6 +3613,123 @@ mod tests {
             PolicyValue::from_json_value("pkg.allowed", &JsonValue::Object(dup_map)),
             Err(PolicyError::InvalidDocument(ref msg)) if msg.contains("duplicate string-set")
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn compute_partial_order_digest_commits_to_id_and_relation_matrix()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let chain_a = PartialOrder::new(&[0b111, 0b110, 0b100])?;
+        let chain_b = PartialOrder::new(&[0b001, 0b011, 0b111])?;
+        let d_a1 = compute_partial_order_digest("tls.profile", &chain_a)?;
+        let d_a2 = compute_partial_order_digest("tls.profile", &chain_a)?;
+        let d_b = compute_partial_order_digest("tls.profile", &chain_b)?;
+        let d_other_id = compute_partial_order_digest("tls.profile.alt", &chain_a)?;
+        assert_eq!(d_a1, d_a2);
+        assert_ne!(d_a1, d_b);
+        assert_ne!(d_a1, d_other_id);
+        assert!(matches!(
+            compute_partial_order_digest("BAD PO", &chain_a),
+            Err(PolicyError::InvalidIdentifier {
+                field: "partial_order_id",
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn target_predicate_enforces_canonical_text_contract_and_prevents_ne_bypass()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Verify table invariants and boundary rejection.
+        for pair in NON_CANONICAL_TEXT_RANGES.windows(2) {
+            assert!(pair[0].0 <= pair[0].1);
+            assert!(pair[0].1 < pair[1].0);
+        }
+        for &(lo, hi) in NON_CANONICAL_TEXT_RANGES {
+            for cp in [lo, hi] {
+                let ch = char::from_u32(cp).ok_or("valid unicode scalar")?;
+                assert!(!is_canonical_target_text(&ch.to_string()));
+            }
+        }
+
+        // Precomposed NFC letters and printable ASCII are canonical.
+        assert!(is_canonical_target_text("host-01.prod"));
+        assert!(is_canonical_target_text("Montréal"));
+        assert!(is_canonical_target_text("München"));
+        assert!(is_canonical_target_text("Ångström"));
+        assert!(!is_canonical_target_text("bad\nline"));
+
+        // Decomposed "e" + COMBINING ACUTE ACCENT (U+0301) and Angstrom singleton (U+212B) are
+        // rejected as non-canonical.
+        let decomposed = format!("Montre{}al", char::from_u32(0x0301).ok_or("U+0301")?);
+        let angstrom_singleton = format!("{}ng", char::from_u32(0x212B).ok_or("U+212B")?);
+        assert!(!is_canonical_target_text(&decomposed));
+        assert!(!is_canonical_target_text(&angstrom_singleton));
+
+        let schema = BTreeSet::from(["site.city".to_owned()]);
+        // Non-canonical predicate literals fail validation in Eq, Ne, and In.
+        for bad_pred in [
+            TargetPredicate::Eq {
+                attribute: "site.city".to_owned(),
+                expected: AttributeValue::Text(decomposed.clone()),
+            },
+            TargetPredicate::Ne {
+                attribute: "site.city".to_owned(),
+                expected: AttributeValue::Text(angstrom_singleton.clone()),
+            },
+            TargetPredicate::In {
+                attribute: "site.city".to_owned(),
+                candidates: vec![
+                    AttributeValue::Text("Montréal".to_owned()),
+                    AttributeValue::Text(decomposed.clone()),
+                ],
+            },
+        ] {
+            assert!(matches!(
+                bad_pred.validate(&schema),
+                Err(PolicyError::InvalidPredicate(_))
+            ));
+        }
+
+        // Observed non-canonical fact ("Montre\u{0301}al") against canonical predicate ("Montréal")
+        // evaluates to TriBool::Unknown for Eq, Ne, and In so Ne exclusion NEVER authorizes
+        // targeting on a canonically equivalent decomposed string.
+        let mut decomposed_facts = BTreeMap::new();
+        decomposed_facts.insert("site.city".to_owned(), AttributeValue::Text(decomposed));
+        let eq_pred = TargetPredicate::Eq {
+            attribute: "site.city".to_owned(),
+            expected: AttributeValue::Text("Montréal".to_owned()),
+        };
+        let ne_pred = TargetPredicate::Ne {
+            attribute: "site.city".to_owned(),
+            expected: AttributeValue::Text("Montréal".to_owned()),
+        };
+        let in_pred = TargetPredicate::In {
+            attribute: "site.city".to_owned(),
+            candidates: vec![AttributeValue::Text("Montréal".to_owned())],
+        };
+        assert_eq!(
+            eq_pred.evaluate(&schema, &decomposed_facts)?,
+            TriBool::Unknown
+        );
+        let ne_outcome = ne_pred.evaluate(&schema, &decomposed_facts)?;
+        assert_eq!(ne_outcome, TriBool::Unknown);
+        assert!(!ne_outcome.authorizes_targeting());
+        assert_eq!(
+            in_pred.evaluate(&schema, &decomposed_facts)?,
+            TriBool::Unknown
+        );
+
+        // Matching canonical fact works normally.
+        let mut canonical_facts = BTreeMap::new();
+        canonical_facts.insert(
+            "site.city".to_owned(),
+            AttributeValue::Text("Montréal".to_owned()),
+        );
+        assert_eq!(eq_pred.evaluate(&schema, &canonical_facts)?, TriBool::True);
+        assert_eq!(ne_pred.evaluate(&schema, &canonical_facts)?, TriBool::False);
+        assert_eq!(in_pred.evaluate(&schema, &canonical_facts)?, TriBool::True);
         Ok(())
     }
 }

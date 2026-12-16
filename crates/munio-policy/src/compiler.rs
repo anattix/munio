@@ -29,6 +29,7 @@ use munio_kernel::planner::compile_plan;
 use crate::document::{
     AttributeValue, PolicyLifecycleMode, PolicyRevision, PolicySetting, PolicyValue,
     PredictionFidelity, ResourceMechanism, ResourceSchemaPin, UnassignBehavior,
+    compute_partial_order_digest,
 };
 use crate::error::PolicyError;
 use crate::prune::VerifiedOwnershipLedger;
@@ -551,6 +552,17 @@ pub struct PolicyCompileRequest<'a> {
     pub drift_schedule: DriftSchedule,
 }
 
+/// Authenticated provenance tuple for a policy revision that contributed a winning value.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct WinningPolicyRevision {
+    /// Canonical policy identifier.
+    pub policy_id: String,
+    /// Monotonic revision number.
+    pub policy_revision: u64,
+    /// Domain-separated SHA-256 content digest of the validated policy revision.
+    pub content_digest: Sha256Digest,
+}
+
 /// Full merge provenance and effective value for a single compiled policy setting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledSetting {
@@ -590,6 +602,8 @@ pub struct CompiledSetting {
     pub effective_value_digest: Sha256Digest,
     /// Precedence keys of winning active contributions.
     pub winning_keys: Vec<PrecedenceKey<String>>,
+    /// Distinct winning `(policy_id, policy_revision, content_digest)` tuples, sorted canonically.
+    pub winning_revisions: Vec<WinningPolicyRevision>,
     /// Eliminated contributions with exact reasons.
     pub eliminated: Vec<EliminatedContribution<String>>,
     /// Compliance control mappings aggregated from winning contributions.
@@ -991,14 +1005,10 @@ pub fn verify_no_unknown_restrictive_assignments(
                 skipped.assignment_id, assignment.policy_id, assignment.policy_revision
             )));
         }
-        let has_restrictive = rev.settings.values().any(|s| {
-            matches!(
-                s.merge_operator,
-                MergeOperator::DenyOverrides
-                    | MergeOperator::Intersection
-                    | MergeOperator::MostRestrictive
-            )
-        });
+        let has_restrictive = rev
+            .settings
+            .values()
+            .any(|s| s.merge_operator.is_restrictive());
         if has_restrictive {
             return Err(PolicyError::InvalidPredicate(format!(
                 "unknown target predicate skipped restrictive assignment `{}` (`{}@{}`)",
@@ -1214,12 +1224,7 @@ pub fn compile_policy_plan(
         for (setting_key, setting) in &revision.settings {
             uncertain_setting_keys.insert(setting_key.clone());
             if req.unknown_predicate_policy == UnknownPredicatePolicy::FailClosedRestrictive
-                && matches!(
-                    setting.merge_operator,
-                    MergeOperator::DenyOverrides
-                        | MergeOperator::Intersection
-                        | MergeOperator::MostRestrictive
-                )
+                && setting.merge_operator.is_restrictive()
             {
                 return Err(PolicyError::InvalidPredicate(format!(
                     "unknown target predicate skipped restrictive assignment `{}` (`{}@{}`)",
@@ -1738,6 +1743,46 @@ pub fn compile_policy_plan(
             "effective_value_digest".to_owned(),
             JsonValue::String(compiled.effective_value_digest.to_hex()),
         );
+        extra.insert(
+            "winning_revisions".to_owned(),
+            JsonValue::Array(
+                compiled
+                    .winning_revisions
+                    .iter()
+                    .map(|rev| {
+                        let mut obj = BTreeMap::new();
+                        obj.insert(
+                            "policy_id".to_owned(),
+                            JsonValue::String(rev.policy_id.clone()),
+                        );
+                        obj.insert(
+                            "policy_revision".to_owned(),
+                            JsonValue::String(rev.policy_revision.to_string()),
+                        );
+                        obj.insert(
+                            "content_digest".to_owned(),
+                            JsonValue::String(rev.content_digest.to_hex()),
+                        );
+                        JsonValue::Object(obj)
+                    })
+                    .collect(),
+            ),
+        );
+        if let PolicyValue::OrderedRank {
+            partial_order_id,
+            partial_order_digest,
+            ..
+        } = &compiled.effective_value
+        {
+            extra.insert(
+                "partial_order_id".to_owned(),
+                JsonValue::String(partial_order_id.clone()),
+            );
+            extra.insert(
+                "partial_order_digest".to_owned(),
+                JsonValue::String(partial_order_digest.to_hex()),
+            );
+        }
         actions.push(PlanAction {
             action_id: format!("setting.{setting_key}"),
             target: setting_key.clone(),
@@ -2470,7 +2515,9 @@ fn merge_setting_group(
             }
             MergeOperator::MostRestrictive => {
                 let PolicyValue::OrderedRank {
-                    partial_order_id, ..
+                    partial_order_id,
+                    partial_order_digest,
+                    ..
                 } = &first.setting.value
                 else {
                     return Err(PolicyError::InvalidDocument(format!(
@@ -2480,10 +2527,19 @@ fn merge_setting_group(
                 let order = partial_orders
                     .get(partial_order_id)
                     .ok_or_else(|| PolicyError::UnknownPartialOrder(partial_order_id.clone()))?;
+                let actual_digest = compute_partial_order_digest(partial_order_id, order)?;
+                if actual_digest != *partial_order_digest {
+                    return Err(PolicyError::UnknownPartialOrder(format!(
+                        "{partial_order_id} (digest mismatch: expected {}, got {})",
+                        partial_order_digest.to_hex(),
+                        actual_digest.to_hex()
+                    )));
+                }
                 let mut inputs = Vec::with_capacity(contribs.len());
                 for c in contribs {
                     let PolicyValue::OrderedRank {
                         partial_order_id: cid,
+                        partial_order_digest: cdigest,
                         rank,
                     } = &c.setting.value
                     else {
@@ -2491,11 +2547,13 @@ fn merge_setting_group(
                             "setting `{setting_key}` requires ordered-rank value"
                         )));
                     };
-                    if cid != partial_order_id {
+                    if cid != partial_order_id || cdigest != partial_order_digest {
                         return Err(PolicyError::MechanismOwnershipConflict {
                             setting_key: setting_key.to_owned(),
                             reason: format!(
-                                "conflicting partial orders `{partial_order_id}` and `{cid}`"
+                                "conflicting partial orders `{partial_order_id}@{}` and `{cid}@{}`",
+                                partial_order_digest.to_hex(),
+                                cdigest.to_hex()
                             ),
                         });
                     }
@@ -2514,6 +2572,7 @@ fn merge_setting_group(
                 (
                     PolicyValue::OrderedRank {
                         partial_order_id: partial_order_id.clone(),
+                        partial_order_digest: *partial_order_digest,
                         rank: outcome.effective,
                     },
                     outcome.winning_keys,
@@ -2528,6 +2587,7 @@ fn merge_setting_group(
         };
 
     let mut contributing_owners = BTreeSet::new();
+    let mut winning_revisions = BTreeSet::new();
     let mut effective_lifecycle_mode = requested_mode;
     let mut all_winners_authorized = !winning_keys.is_empty();
     for win_key in &winning_keys {
@@ -2538,6 +2598,11 @@ fn merge_setting_group(
             )));
         };
         contributing_owners.insert(found.setting.owner.clone());
+        winning_revisions.insert(WinningPolicyRevision {
+            policy_id: found.policy_id.to_owned(),
+            policy_revision: found.policy_revision,
+            content_digest: found.content_digest,
+        });
         effective_lifecycle_mode = effective_lifecycle_mode.most_restrictive(found.lifecycle_mode);
         if !verified_auth.is_some_and(|auth| {
             auth.covers_revision(
@@ -2589,6 +2654,7 @@ fn merge_setting_group(
         effective_value,
         effective_value_digest,
         winning_keys,
+        winning_revisions: winning_revisions.into_iter().collect(),
         eliminated,
         compliance_mappings,
     })))
@@ -2992,6 +3058,7 @@ mod tests {
         let tid = tenant_a();
         let tree = sample_tree()?;
         let tls_order = PartialOrder::new(&[0b111, 0b110, 0b100])?;
+        let tls_order_digest = compute_partial_order_digest("po.tls", &tls_order)?;
         let mut orders = BTreeMap::new();
         orders.insert("po.tls".to_owned(), tls_order);
 
@@ -3002,6 +3069,7 @@ mod tests {
                     key: "tls.min_version".to_owned(),
                     value: PolicyValue::OrderedRank {
                         partial_order_id: "po.tls".to_owned(),
+                        partial_order_digest: tls_order_digest,
                         rank: 1,
                     },
                     context: SettingContext::Device,
@@ -3035,6 +3103,7 @@ mod tests {
                     key: "tls.min_version".to_owned(),
                     value: PolicyValue::OrderedRank {
                         partial_order_id: "po.tls".to_owned(),
+                        partial_order_digest: tls_order_digest,
                         rank: 0,
                     },
                     context: SettingContext::Device,
@@ -3190,6 +3259,7 @@ mod tests {
                 .map(|s| &s.effective_value),
             Some(&PolicyValue::OrderedRank {
                 partial_order_id: "po.tls".to_owned(),
+                partial_order_digest: tls_order_digest,
                 rank: 0,
             })
         );
@@ -4463,10 +4533,13 @@ mod tests {
         }
 
         // MostRestrictive: unknown partial order, second non-rank, conflicting partial order IDs, incomparable rank merge error
+        let po_a_order = PartialOrder::new(&[0b01, 0b10])?;
+        let po_a_digest = compute_partial_order_digest("po.a", &po_a_order)?;
         let s_po1 = mk(
             "k",
             PolicyValue::OrderedRank {
                 partial_order_id: "po.a".to_owned(),
+                partial_order_digest: po_a_digest,
                 rank: 0,
             },
             ResourceMechanism::LinuxDropIn,
@@ -4498,7 +4571,7 @@ mod tests {
 
         let mut orders = BTreeMap::new();
         // Two incomparable elements (0 and 1)
-        orders.insert("po.a".to_owned(), PartialOrder::new(&[0b01, 0b10])?);
+        orders.insert("po.a".to_owned(), po_a_order);
 
         let s_non_rank = mk(
             "k",
@@ -4546,6 +4619,7 @@ mod tests {
             "k",
             PolicyValue::OrderedRank {
                 partial_order_id: "po.b".to_owned(),
+                partial_order_digest: po_a_digest,
                 rank: 0,
             },
             ResourceMechanism::LinuxDropIn,
@@ -4591,6 +4665,7 @@ mod tests {
             "k",
             PolicyValue::OrderedRank {
                 partial_order_id: "po.a".to_owned(),
+                partial_order_digest: po_a_digest,
                 rank: 1,
             },
             ResourceMechanism::LinuxDropIn,
@@ -6034,6 +6109,10 @@ mod tests {
             "setting.most",
             PolicyValue::OrderedRank {
                 partial_order_id: "po.tls".to_owned(),
+                partial_order_digest: compute_partial_order_digest(
+                    "po.tls",
+                    &PartialOrder::new(&[0b11, 0b10])?,
+                )?,
                 rank: 0,
             },
             MergeOperator::MostRestrictive,
@@ -10041,6 +10120,233 @@ mod tests {
             }),
             Err(PolicyError::PrunePreconditionUncertain(msg))
                 if msg.contains("sec-spoof") && msg.contains("k.active")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn partial_order_digest_substitution_fails_closed_and_plan_records_winning_revisions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let tree = sample_tree()?;
+        let original_order = PartialOrder::new(&[0b111, 0b110, 0b100])?;
+        let original_digest = compute_partial_order_digest("po.tls", &original_order)?;
+        let reversed_order = PartialOrder::new(&[0b001, 0b011, 0b111])?;
+        let reversed_digest = compute_partial_order_digest("po.tls", &reversed_order)?;
+        assert_ne!(original_digest, reversed_digest);
+
+        let mut rev_root = single_setting_rev(
+            "pol.tls.root",
+            1,
+            "tls.min_version",
+            PolicyValue::OrderedRank {
+                partial_order_id: "po.tls".to_owned(),
+                partial_order_digest: original_digest,
+                rank: 1,
+            },
+            MergeOperator::MostRestrictive,
+            ResourceMechanism::LinuxDropIn,
+            "sec-team",
+            "res.linux.tls",
+        )?;
+        rev_root.lifecycle_mode = PolicyLifecycleMode::AutoCorrect;
+        let mut rev_site = single_setting_rev(
+            "pol.tls.site",
+            2,
+            "tls.min_version",
+            PolicyValue::OrderedRank {
+                partial_order_id: "po.tls".to_owned(),
+                partial_order_digest: original_digest,
+                rank: 0,
+            },
+            MergeOperator::MostRestrictive,
+            ResourceMechanism::LinuxDropIn,
+            "site-team",
+            "res.linux.tls",
+        )?;
+        rev_site.lifecycle_mode = PolicyLifecycleMode::AutoCorrect;
+
+        let site_digest = rev_site.content_digest()?;
+        let mut revisions = BTreeMap::new();
+        revisions.insert(("pol.tls.root".to_owned(), 1), rev_root);
+        revisions.insert(("pol.tls.site".to_owned(), 2), rev_site);
+
+        let assignments = vec![
+            PolicyAssignment {
+                assignment_id: "asgn-root".to_owned(),
+                tenant_id: tid.clone(),
+                scope_id: "tenant-root".to_owned(),
+                policy_id: "pol.tls.root".to_owned(),
+                policy_revision: 1,
+                link_order: 1,
+                enforced: false,
+                target_predicate: None,
+            },
+            PolicyAssignment {
+                assignment_id: "asgn-site".to_owned(),
+                tenant_id: tid.clone(),
+                scope_id: "site-hospital".to_owned(),
+                policy_id: "pol.tls.site".to_owned(),
+                policy_revision: 2,
+                link_order: 1,
+                enforced: false,
+                target_predicate: None,
+            },
+        ];
+
+        let approved = approved_from_revisions(&revisions)?;
+        let auth = verify_auth_with(
+            "auth-po-01",
+            tid.clone(),
+            PrincipalId::parse("sec-approver")?,
+            "tenant-root",
+            PolicyLifecycleMode::AutoCorrect,
+            2_000,
+            1_000,
+            approved,
+        )?;
+        let schedule = DriftSchedule {
+            interval_seconds: 300,
+            jitter_bps: 500,
+        };
+
+        // 1. Valid compilation with matching partial-order matrix succeeds and records
+        //    winning_revisions, partial_order_id, and partial_order_digest in serialized actions.
+        let mut orders_ok = BTreeMap::new();
+        orders_ok.insert("po.tls".to_owned(), original_order);
+        let bundle = compile_policy_plan(&PolicyCompileRequest {
+            tenant_id: tid.clone(),
+            plan_id: "plan.po.ok".to_owned(),
+            target_scope_id: "dev-01".to_owned(),
+            requested_mode: PolicyLifecycleMode::AutoCorrect,
+            compile_time_unix: 1_000,
+            auto_correct_authorization: Some(&auth),
+            unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: None,
+            verified_ownership_ledger: None,
+            scope_tree: &tree,
+            assignments: &assignments,
+            revisions: &revisions,
+            pinned_schema_attributes: &BTreeSet::new(),
+            target_facts: &BTreeMap::new(),
+            partial_orders: &orders_ok,
+            prior_managed_settings: &[],
+            drift_schedule: schedule,
+        })?;
+
+        let compiled = bundle
+            .effective_settings()
+            .get("tls.min_version")
+            .ok_or("missing tls.min_version")?;
+        assert_eq!(
+            compiled.winning_revisions,
+            vec![WinningPolicyRevision {
+                policy_id: "pol.tls.site".to_owned(),
+                policy_revision: 2,
+                content_digest: site_digest,
+            }]
+        );
+        let action = bundle
+            .compiled_plan()
+            .snapshot()
+            .actions
+            .iter()
+            .find(|a| a.action_id == "setting.tls.min_version")
+            .ok_or("missing apply-setting action")?;
+        assert_eq!(
+            action.extra_fields.get("partial_order_id"),
+            Some(&JsonValue::String("po.tls".to_owned()))
+        );
+        assert_eq!(
+            action.extra_fields.get("partial_order_digest"),
+            Some(&JsonValue::String(original_digest.to_hex()))
+        );
+        let Some(JsonValue::Array(win_revs)) = action.extra_fields.get("winning_revisions") else {
+            return Err("missing winning_revisions array in apply-setting extra_fields".into());
+        };
+        assert_eq!(win_revs.len(), 1);
+        let Some(JsonValue::Object(rev_obj)) = win_revs.first() else {
+            return Err("winning_revisions entry must be a JSON object".into());
+        };
+        assert_eq!(
+            rev_obj.get("policy_id"),
+            Some(&JsonValue::String("pol.tls.site".to_owned()))
+        );
+        assert_eq!(
+            rev_obj.get("policy_revision"),
+            Some(&JsonValue::String("2".to_owned()))
+        );
+        assert_eq!(
+            rev_obj.get("content_digest"),
+            Some(&JsonValue::String(site_digest.to_hex()))
+        );
+
+        // 2. Substituting a reversed partial-order matrix under the same partial_order_id MUST
+        //    fail closed under the original AutoCorrectAuthorization.
+        let mut orders_tampered = BTreeMap::new();
+        orders_tampered.insert("po.tls".to_owned(), reversed_order);
+        assert!(matches!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid.clone(),
+                plan_id: "plan.po.tampered".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AutoCorrect,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: Some(&auth),
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: None,
+                verified_ownership_ledger: None,
+                scope_tree: &tree,
+                assignments: &assignments,
+                revisions: &revisions,
+                pinned_schema_attributes: &BTreeSet::new(),
+                target_facts: &BTreeMap::new(),
+                partial_orders: &orders_tampered,
+                prior_managed_settings: &[],
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::UnknownPartialOrder(msg)) if msg.contains("digest mismatch")
+        ));
+
+        // 3. Two contributions sharing `po.tls` but binding different partial_order_digest values
+        //    MUST fail closed with MechanismOwnershipConflict.
+        let rev_site_mismatch = single_setting_rev(
+            "pol.tls.site",
+            2,
+            "tls.min_version",
+            PolicyValue::OrderedRank {
+                partial_order_id: "po.tls".to_owned(),
+                partial_order_digest: reversed_digest,
+                rank: 0,
+            },
+            MergeOperator::MostRestrictive,
+            ResourceMechanism::LinuxDropIn,
+            "site-team",
+            "res.linux.tls",
+        )?;
+        let mut revisions_conflict = revisions;
+        revisions_conflict.insert(("pol.tls.site".to_owned(), 2), rev_site_mismatch);
+        assert!(matches!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid,
+                plan_id: "plan.po.conflict".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: None,
+                verified_ownership_ledger: None,
+                scope_tree: &tree,
+                assignments: &assignments,
+                revisions: &revisions_conflict,
+                pinned_schema_attributes: &BTreeSet::new(),
+                target_facts: &BTreeMap::new(),
+                partial_orders: &orders_ok,
+                prior_managed_settings: &[],
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::MechanismOwnershipConflict { .. })
         ));
         Ok(())
     }

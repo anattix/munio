@@ -5,9 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use munio_contracts::digest::{
-    DOMAIN_EVIDENCE_OUTER_SIGNING_V1, DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256_TAG,
-    DOMAIN_POLICY_COMPLIANCE_MANIFEST_SHA256_TAG, DOMAIN_POLICY_DISTRIBUTION_RIGHTS_SHA256_TAG,
-    DOMAIN_POLICY_OSCAL_UUID_SHA256_TAG, Sha256Digest,
+    DOMAIN_EVIDENCE_OUTER_SIGNING_V1, DOMAIN_POLICY_COMPLIANCE_ASSESSMENT_PLAN_SHA256_TAG,
+    DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256_TAG, DOMAIN_POLICY_COMPLIANCE_MANIFEST_SHA256_TAG,
+    DOMAIN_POLICY_DISTRIBUTION_RIGHTS_SHA256_TAG, DOMAIN_POLICY_OSCAL_UUID_SHA256_TAG,
+    Sha256Digest,
 };
 use munio_contracts::ids::{PrincipalId, TenantId, is_canonical_identifier};
 use munio_contracts::mcj1::JsonValue;
@@ -874,9 +875,6 @@ pub fn admit_compliance_pack(
     })
 }
 
-/// Maximum length in bytes admitted for a custom compliance claim qualifier.
-pub const MAX_CLAIM_QUALIFIER_LEN: usize = 160;
-
 /// Maximum number of compliance checks admitted in a single bounded OSCAL `1.2.0` export bundle.
 ///
 /// Sized to keep serialized exports safely within MCJ-1 canonicalization bounds (`65,536` nodes
@@ -898,10 +896,8 @@ pub enum PermittedClaimTemplate {
     AuditEvidenceSupport,
 }
 
-/// Controlled, zero-free-text scope qualifier vocabulary for compliance claim statements.
-///
-/// Callers requiring strict contractual wording guarantees should prefer
-/// [`render_controlled_claim`] over arbitrary free-text qualifiers.
+/// Controlled, zero-free-text scope qualifier vocabulary for compliance claim statements rendered
+/// by [`render_controlled_claim`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ControlledClaimScope {
@@ -932,61 +928,27 @@ impl ControlledClaimScope {
 }
 
 /// Render a vetted, regulator-safe compliance statement using a controlled scope vocabulary
-/// rather than arbitrary free-text input.
+/// backed by an active, admitted [`AdmittedCompliancePack`] token (zero free-text surface).
 ///
 /// # Errors
 ///
-/// Returns [`PolicyError::ComplianceAdmissionDenied`] if `pack_id` is unknown or
-/// `claims_software_certification` is `true` for a pack that forbids software certification claims.
+/// Returns [`PolicyError::ComplianceAdmissionDenied`] if `admitted_pack` is draft-blocked, not
+/// yet active, or expired at `now_epoch_seconds`, or if `claims_software_certification` is `true`
+/// for a pack that forbids software certification claims.
 pub fn render_controlled_claim(
-    pack_id: &str,
+    admitted_pack: &AdmittedCompliancePack,
     template: PermittedClaimTemplate,
     claims_software_certification: bool,
     scope: Option<ControlledClaimScope>,
+    now_epoch_seconds: u64,
 ) -> Result<String, PolicyError> {
-    render_permitted_claim(
-        pack_id,
-        template,
-        claims_software_certification,
-        scope.map(ControlledClaimScope::as_str),
-    )
-}
-
-/// Render a vetted, regulator-safe compliance statement and reject forbidden certification claims
-/// (including HDS software-certification claims).
-///
-/// Prefer [`render_controlled_claim`] whenever possible so callers emit strictly controlled-vocabulary
-/// scope labels without free-text qualifiers. The optional `custom_qualifier` here applies
-/// defense-in-depth screening (plain-text character allowlist rejecting HTML/Markdown markup,
-/// diacritic/leetspeak/confusable folding, and multilingual certification/conformity/endorsement
-/// stem and whole-token rejection) intended for short plain-text scope labels. Trailing periods on
-/// `custom_qualifier` are stripped before appending the final sentence terminator.
-///
-/// # Errors
-///
-/// Returns [`PolicyError::ComplianceAdmissionDenied`] if the pack is unknown,
-/// `claims_software_certification` is `true`, or `custom_qualifier` exceeds
-/// [`MAX_CLAIM_QUALIFIER_LEN`], contains control, markup, or disallowed non-Latin-1/homoglyph/combining
-/// characters, or matches screened certification/conformity/endorsement terms.
-pub fn render_permitted_claim(
-    pack_id: &str,
-    template: PermittedClaimTemplate,
-    claims_software_certification: bool,
-    custom_qualifier: Option<&str>,
-) -> Result<String, PolicyError> {
-    let Some(spec) = lookup_compliance_pack(pack_id) else {
-        return Err(PolicyError::ComplianceAdmissionDenied(format!(
-            "unknown compliance pack `{pack_id}`"
-        )));
-    };
+    admitted_pack.verify_active_at(now_epoch_seconds)?;
+    let spec = admitted_pack.spec();
     if claims_software_certification && spec.forbids_software_certification_claim {
         return Err(PolicyError::ComplianceAdmissionDenied(format!(
-            "software certification claim is forbidden for `{}` (`{pack_id}`)",
-            spec.framework
+            "software certification claim is forbidden for `{}` (`{}`)",
+            spec.framework, spec.pack_id
         )));
-    }
-    if let Some(qual) = custom_qualifier {
-        validate_claim_qualifier(pack_id, qual)?;
     }
 
     let base = match template {
@@ -999,169 +961,10 @@ pub fn render_permitted_claim(
             spec.framework, spec.framework_version
         ),
     };
-    Ok(match custom_qualifier {
-        Some(q) => {
-            let trimmed = q.trim().trim_end_matches('.').trim_end();
-            if trimmed.is_empty() {
-                base
-            } else {
-                format!("{base} Scope: {trimmed}.")
-            }
-        }
+    Ok(match scope {
+        Some(selected) => format!("{base} Scope: {}.", selected.as_str()),
         None => base,
     })
-}
-
-fn is_admitted_qualifier_char(ch: char) -> bool {
-    matches!(
-        ch,
-        'a'..='z'
-            | 'A'..='Z'
-            | '0'..='9'
-            | ' '
-            | '-'
-            | '_'
-            | '.'
-            | '/'
-            | ':'
-            | ','
-            | '+'
-            | 'À'..='Ö'
-            | 'Ø'..='ö'
-            | 'ø'..='ÿ'
-    )
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FoldedQualifier {
-    Ascii(char),
-    Str(&'static str),
-    Separator,
-}
-
-fn fold_qualifier_primary(ch: char) -> FoldedQualifier {
-    match ch {
-        'À'..='Å' | 'à'..='å' | '4' => FoldedQualifier::Ascii('a'),
-        'Æ' | 'æ' => FoldedQualifier::Str("ae"),
-        'Ç' | 'ç' => FoldedQualifier::Ascii('c'),
-        'Ð' | 'ð' => FoldedQualifier::Ascii('d'),
-        'È'..='Ë' | 'è'..='ë' | '3' => FoldedQualifier::Ascii('e'),
-        'Ì'..='Ï' | 'ì'..='ï' | '1' => FoldedQualifier::Ascii('i'),
-        'Ñ' | 'ñ' => FoldedQualifier::Ascii('n'),
-        'Ò'..='Ö' | 'Ø' | 'ò'..='ö' | 'ø' | '0' => FoldedQualifier::Ascii('o'),
-        'ß' => FoldedQualifier::Str("ss"),
-        'Þ' | 'þ' => FoldedQualifier::Str("th"),
-        'Ù'..='Ü' | 'ù'..='ü' => FoldedQualifier::Ascii('u'),
-        'Ý' | 'ý' | 'ÿ' => FoldedQualifier::Ascii('y'),
-        '5' => FoldedQualifier::Ascii('s'),
-        '7' => FoldedQualifier::Ascii('t'),
-        '8' => FoldedQualifier::Ascii('b'),
-        other if other.is_ascii_alphanumeric() => {
-            FoldedQualifier::Ascii(other.to_ascii_lowercase())
-        }
-        _ => FoldedQualifier::Separator,
-    }
-}
-
-fn fold_qualifier_visual(ch: char) -> FoldedQualifier {
-    match ch {
-        'Æ' | 'æ' => FoldedQualifier::Ascii('a'),
-        'Þ' | 'þ' => FoldedQualifier::Ascii('p'),
-        'ß' => FoldedQualifier::Ascii('b'),
-        other => fold_qualifier_primary(other),
-    }
-}
-
-fn push_folded_qualifier(folded: FoldedQualifier, tokenized: &mut String, collapsed: &mut String) {
-    match folded {
-        FoldedQualifier::Ascii(c) => {
-            tokenized.push(c);
-            collapsed.push(c);
-        }
-        FoldedQualifier::Str(s) => {
-            tokenized.push_str(s);
-            collapsed.push_str(s);
-        }
-        FoldedQualifier::Separator => {
-            tokenized.push(' ');
-        }
-    }
-}
-
-fn validate_claim_qualifier(pack_id: &str, raw: &str) -> Result<(), PolicyError> {
-    if raw.len() > MAX_CLAIM_QUALIFIER_LEN {
-        return Err(PolicyError::ComplianceAdmissionDenied(format!(
-            "qualifier for `{pack_id}` exceeds maximum length of {MAX_CLAIM_QUALIFIER_LEN} bytes"
-        )));
-    }
-    if !raw.chars().all(is_admitted_qualifier_char) {
-        return Err(PolicyError::ComplianceAdmissionDenied(format!(
-            "qualifier for `{pack_id}` contains disallowed control, markup, non-Latin-1, or obfuscation characters"
-        )));
-    }
-    if contains_forbidden_certification_wording(raw) {
-        return Err(PolicyError::ComplianceAdmissionDenied(format!(
-            "qualifier for `{pack_id}` contains forbidden certification wording"
-        )));
-    }
-    Ok(())
-}
-
-fn contains_forbidden_certification_wording(raw: &str) -> bool {
-    const FORBIDDEN_STEMS: [&str; 18] = [
-        "certif", "zertifiz", "zertifik", "gepruft", "complian", "conform", "konform", "validat",
-        "labelis", "labellis", "accredit", "akkredit", "homolog", "qualif", "agrem", "approv",
-        "endors", "attest",
-    ];
-    // Whole-token (and full collapsed separator-obfuscated) forbidden terms:
-    // - French "agréé(e)(s)" folds to "agree(e)(s)" without rejecting "service agreement";
-    // - "cert"/"certs" blocks "HDS cert." without rejecting benign words like "concert";
-    // - "audited"/"passed" (and French "audité(e)(s)") block audit-pass claims without
-    //   rejecting benign scope labels like "audit-log-scope" or "password-policy".
-    const FORBIDDEN_EXACT_TOKENS: [&str; 12] = [
-        "agree", "agreee", "agrees", "agreees", "cert", "certs", "audited", "passed", "audite",
-        "auditee", "audites", "auditees",
-    ];
-
-    let mut primary_tokenized = String::with_capacity(raw.len());
-    let mut primary_collapsed = String::with_capacity(raw.len());
-    let mut visual_tokenized = String::with_capacity(raw.len());
-    let mut visual_collapsed = String::with_capacity(raw.len());
-    let mut confusable_l_tokenized = String::with_capacity(raw.len());
-    let mut confusable_l_collapsed = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        let primary = fold_qualifier_primary(ch);
-        push_folded_qualifier(primary, &mut primary_tokenized, &mut primary_collapsed);
-        let visual = fold_qualifier_visual(ch);
-        push_folded_qualifier(visual, &mut visual_tokenized, &mut visual_collapsed);
-        let confusable_l = match visual {
-            FoldedQualifier::Ascii('l') => FoldedQualifier::Ascii('i'),
-            other => other,
-        };
-        push_folded_qualifier(
-            confusable_l,
-            &mut confusable_l_tokenized,
-            &mut confusable_l_collapsed,
-        );
-    }
-    for (tok_str, col_str) in [
-        (primary_tokenized.as_str(), primary_collapsed.as_str()),
-        (visual_tokenized.as_str(), visual_collapsed.as_str()),
-        (
-            confusable_l_tokenized.as_str(),
-            confusable_l_collapsed.as_str(),
-        ),
-    ] {
-        if tok_str.split_whitespace().any(|tok| {
-            FORBIDDEN_STEMS.iter().any(|stem| tok.contains(stem))
-                || FORBIDDEN_EXACT_TOKENS.contains(&tok)
-        }) || FORBIDDEN_STEMS.iter().any(|stem| col_str.contains(stem))
-            || FORBIDDEN_EXACT_TOKENS.contains(&col_str)
-        {
-            return true;
-        }
-    }
-    false
 }
 
 /// Legal or regulatory retention obligation on a compliance or audit dataset.
@@ -1717,6 +1520,46 @@ impl UnsignedComplianceAssessmentEvidence {
 /// by either `admitted_pack` or an active pack in `crosswalk_admitted_packs`.
 ///
 /// After signing [`UnsignedComplianceAssessmentEvidence::signing_payload`], callers invoke
+fn canonicalize_control_mappings<'a>(
+    mappings: &'a [ControlMapping],
+    record_id: &str,
+) -> Result<Vec<&'a ControlMapping>, PolicyError> {
+    let mut sorted: Vec<&ControlMapping> = mappings.iter().collect();
+    sorted.sort_by(|a, b| {
+        (
+            a.framework.as_str(),
+            a.framework_version.as_str(),
+            a.control_id.as_str(),
+            a.mapping_version.as_str(),
+        )
+            .cmp(&(
+                b.framework.as_str(),
+                b.framework_version.as_str(),
+                b.control_id.as_str(),
+                b.mapping_version.as_str(),
+            ))
+    });
+    for pair in sorted.windows(2) {
+        if pair[0] == pair[1] {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "duplicate control mapping `{} {} {} (v{})` on record `{record_id}`",
+                pair[0].framework,
+                pair[0].framework_version,
+                pair[0].control_id,
+                pair[0].mapping_version
+            )));
+        }
+    }
+    Ok(sorted)
+}
+
+/// Project a compliance check input into an unsigned Evidence `0.2` record (`compliance_assessment`
+/// profile) alongside the exact domain-separated signing payload.
+///
+/// Control mappings are canonically sorted by `(framework, framework_version, control_id,
+/// mapping_version)` and duplicate mappings fail closed so projections are permutation-invariant.
+///
+/// Callers pass `signing_payload` to their ML-DSA / Ed25519 signer and then invoke
 /// [`UnsignedComplianceAssessmentEvidence::attach_signature`] to bind `signature.digest`
 /// (`sha256:<hex(sha256(raw_signature_bytes))>`) and `signature.value` (Base64) before submitting
 /// the canonical JSON to `munio_evidence::verifier::verify_evidence_authenticated`.
@@ -1726,8 +1569,8 @@ impl UnsignedComplianceAssessmentEvidence {
 /// Returns [`PolicyError::InvalidIdentifier`], [`PolicyError::ComplianceAdmissionDenied`],
 /// [`PolicyError::BoundExceeded`], or [`PolicyError::Mcj1`] if identifiers or timestamps are
 /// malformed, any supplied admission token is expired at `now_epoch_seconds`, `admitted_pack` does
-/// not admit `(input.pack_id, input.pack_version)`, `mappings` is empty or exceeds
-/// [`MAX_MAPPINGS_PER_CHECK`], any mapping references an unadmitted framework or framework
+/// not admit `(input.pack_id, input.pack_version)`, `mappings` is empty, contains duplicates, or
+/// exceeds [`MAX_MAPPINGS_PER_CHECK`], any mapping references an unadmitted framework or framework
 /// version, or canonicalization fails.
 pub fn project_evidence_02_compliance_assessment(
     input: &ComplianceCheckInput,
@@ -1820,7 +1663,8 @@ pub fn project_evidence_02_compliance_assessment(
             found: input.mappings.len(),
         });
     }
-    for m in &input.mappings {
+    let sorted_mappings = canonicalize_control_mappings(&input.mappings, &input.record_id)?;
+    for m in &sorted_mappings {
         for (field, val) in [
             ("mappings.framework", m.framework.as_str()),
             ("mappings.framework_version", m.framework_version.as_str()),
@@ -1917,8 +1761,8 @@ pub fn project_evidence_02_compliance_assessment(
     );
     root.insert("check".to_owned(), JsonValue::Object(check));
 
-    let mut mappings_arr = Vec::with_capacity(input.mappings.len());
-    for m in &input.mappings {
+    let mut mappings_arr = Vec::with_capacity(sorted_mappings.len());
+    for m in sorted_mappings {
         let mut mo = BTreeMap::new();
         mo.insert(
             "framework".to_owned(),
@@ -1983,7 +1827,8 @@ pub fn project_evidence_02_compliance_assessment(
     })
 }
 
-/// Deterministic OSCAL `1.2.0` assessment-results export bundle.
+/// Deterministic OSCAL `1.2.0` assessment-results export bundle with its companion
+/// `assessment-plan` document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OscalExportBundle {
     /// Canonical MCJ-1 JSON representation of the OSCAL `assessment-results` document.
@@ -1991,33 +1836,44 @@ pub struct OscalExportBundle {
     /// Domain-separated SHA-256 digest of `canonical_json` under
     /// [`DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256_TAG`].
     pub digest: Sha256Digest,
+    /// Canonical MCJ-1 JSON representation of the companion OSCAL `assessment-plan` document
+    /// referenced by `assessment-results.import-ap` through `back-matter.resources`.
+    pub assessment_plan_canonical_json: String,
+    /// Domain-separated SHA-256 digest of `assessment_plan_canonical_json` under
+    /// [`DOMAIN_POLICY_COMPLIANCE_ASSESSMENT_PLAN_SHA256_TAG`].
+    pub assessment_plan_digest: Sha256Digest,
 }
 
-/// Export compliance check results into a deterministic NIST OSCAL `1.2.0` `assessment-results`
-/// canonical JSON document.
+/// Export compliance check results into a deterministic, schema-valid NIST OSCAL `1.2.0`
+/// `assessment-results` canonical JSON document paired with its companion `assessment-plan`
+/// document.
 ///
 /// Every referenced compliance pack and every control mapping `(framework, framework_version)`
 /// must be covered by an active (non-expired at `now_epoch_seconds`) sealed
 /// [`AdmittedCompliancePack`] token in `admitted_packs` with matching `pack_id` and catalog
-/// `framework_version`. Each export is bounded to at most [`MAX_OSCAL_EXPORT_CHECKS`] checks and
-/// [`MAX_MAPPINGS_PER_CHECK`] mappings per check to remain safely within MCJ-1 canonicalization
-/// limits. Every emitted UUID
-/// satisfies the NIST OSCAL `1.2.0` UUID pattern (`export_id` is validated directly and child
-/// UUIDs for results, observations, findings, and inventory subjects are deterministically derived
-/// via domain-separated SHA-256 with version nibble `0x50` and variant `0x80` rather than legacy
-/// SHA-1 RFC 9562 UUIDv5). Both `check_id` (`target-id`) and mapping `control_id` values must
-/// conform to the NIST OSCAL / Metaschema `token` lexical form (`^[A-Za-z_][A-Za-z0-9._-]*$`).
-/// Reviewed controls are grouped by `(framework, framework_version)` so equal control identifiers
-/// from distinct frameworks remain distinguishable. Finding statuses strictly use OSCAL's
-/// `"satisfied"` / `"not-satisfied"` enumeration: `NotApplicable` and `Unknown` map fail-closed to
-/// `"not-satisfied"` with `reason: "other"`, explanatory `remarks`, and the exact original status
-/// preserved in a namespaced `evaluation-status` property under [`MUNIO_OSCAL_NS`].
+/// `framework_version`. Duplicate control mappings within a check fail closed and mappings are
+/// canonically sorted so exports are permutation-invariant. Each export is bounded to at most
+/// [`MAX_OSCAL_EXPORT_CHECKS`] checks and [`MAX_MAPPINGS_PER_CHECK`] mappings per check to remain
+/// safely within MCJ-1 canonicalization limits.
+///
+/// Internal referential integrity is self-contained and schema-conformant against official NIST
+/// OSCAL `1.2.0` JSON schemas:
+/// - `assessment-results.import-ap.href` resolves to a `back-matter.resources` entry pointing to
+///   `assessment-plan.json` with a standard SHA-256 hash of `assessment_plan_canonical_json`,
+/// - every `finding.target.target-id` resolves to a unique `part.id` declared in
+///   `local-definitions.objectives-and-methods`,
+/// - every `observation.subjects[].subject-uuid` resolves to an entry declared in
+///   `result.local-definitions.inventory-items`, and
+/// - every `finding` links to its observation via `finding.links` (`rel = "related-observation"`,
+///   `href = "#<observation-uuid>"`) and a namespaced `related-observation-uuid` property rather
+///   than `finding.related-observations` (which is uninstantiable under the published NIST OSCAL
+///   `1.2.0` JSON schema due to an upstream missing-`properties` schema defect).
 ///
 /// # Errors
 ///
 /// Returns [`PolicyError`] if `export_id` is not a valid RFC 4122 v4/v5 UUID, `tenant_id` is nil,
 /// timestamps are not strict RFC 3339 (non-negative UTC epoch), `checks` is empty or exceeds
-/// [`MAX_OSCAL_EXPORT_CHECKS`], any check's `mappings` is empty or exceeds
+/// [`MAX_OSCAL_EXPORT_CHECKS`], any check's `mappings` is empty, contains duplicates, or exceeds
 /// [`MAX_MAPPINGS_PER_CHECK`], any pack token is expired at `now_epoch_seconds`, any check's pack,
 /// version, or mapping `(framework, framework_version)` is not admitted by `admitted_packs`, any
 /// `check_id` or `control_id` violates OSCAL token syntax, duplicate `record_id` values or
@@ -2082,6 +1938,9 @@ pub fn export_oscal_1_2_assessment_results(
     let mut seen_record_ids = BTreeSet::new();
     let mut reviewed_controls_by_framework: BTreeMap<(String, String), BTreeSet<String>> =
         BTreeMap::new();
+    let mut inventory_items_by_uuid: BTreeMap<String, String> = BTreeMap::new();
+    let mut objectives_by_check_id: BTreeMap<String, BTreeSet<(String, String, String)>> =
+        BTreeMap::new();
 
     for chk in sorted_checks {
         if chk.tenant_id != tenant_id {
@@ -2144,7 +2003,8 @@ pub fn export_oscal_1_2_assessment_results(
                 found: chk.mappings.len(),
             });
         }
-        for m in &chk.mappings {
+        let sorted_mappings = canonicalize_control_mappings(&chk.mappings, &chk.record_id)?;
+        for m in sorted_mappings {
             for (field, val) in [
                 ("mappings.framework", m.framework.as_str()),
                 ("mappings.framework_version", m.framework_version.as_str()),
@@ -2181,6 +2041,14 @@ pub fn export_oscal_1_2_assessment_results(
                 .entry((m.framework.clone(), m.framework_version.clone()))
                 .or_default()
                 .insert(m.control_id.clone());
+            objectives_by_check_id
+                .entry(chk.check_id.clone())
+                .or_default()
+                .insert((
+                    m.control_id.clone(),
+                    m.framework.clone(),
+                    m.framework_version.clone(),
+                ));
         }
         if !seen_record_ids.insert(chk.record_id.as_str()) {
             return Err(PolicyError::ComplianceAdmissionDenied(format!(
@@ -2195,6 +2063,9 @@ pub fn export_oscal_1_2_assessment_results(
         )?;
         let subject_uuid =
             derive_oscal_uuid("subject", &[tenant_id.as_str(), chk.asset_id.as_str()])?;
+        inventory_items_by_uuid
+            .entry(subject_uuid.clone())
+            .or_insert_with(|| chk.asset_id.clone());
         let finding_uuid = derive_oscal_uuid(
             "finding",
             &[export_id, tenant_id.as_str(), chk.record_id.as_str()],
@@ -2294,8 +2165,12 @@ pub fn export_oscal_1_2_assessment_results(
         );
         target.insert("status".to_owned(), JsonValue::Object(status_obj));
 
-        let mut rel_obs = BTreeMap::new();
-        rel_obs.insert("observation-uuid".to_owned(), JsonValue::String(obs_uuid));
+        let mut obs_link = BTreeMap::new();
+        obs_link.insert("href".to_owned(), JsonValue::String(format!("#{obs_uuid}")));
+        obs_link.insert(
+            "rel".to_owned(),
+            JsonValue::String("related-observation".to_owned()),
+        );
 
         let mut finding = BTreeMap::new();
         finding.insert("uuid".to_owned(), JsonValue::String(finding_uuid));
@@ -2315,8 +2190,8 @@ pub fn export_oscal_1_2_assessment_results(
         );
         finding.insert("target".to_owned(), JsonValue::Object(target));
         finding.insert(
-            "related-observations".to_owned(),
-            JsonValue::Array(vec![JsonValue::Object(rel_obs)]),
+            "links".to_owned(),
+            JsonValue::Array(vec![JsonValue::Object(obs_link)]),
         );
         finding.insert(
             "props".to_owned(),
@@ -2327,6 +2202,7 @@ pub fn export_oscal_1_2_assessment_results(
                     "evaluation-status",
                     chk.status.evaluation_detail().to_owned(),
                 ),
+                oscal_prop("related-observation-uuid", obs_uuid),
             ]),
         );
         findings.push(JsonValue::Object(finding));
@@ -2370,6 +2246,191 @@ pub fn export_oscal_1_2_assessment_results(
         JsonValue::Array(control_selections),
     );
 
+    let inventory_items: Vec<JsonValue> = inventory_items_by_uuid
+        .into_iter()
+        .map(|(subject_uuid, asset_id)| {
+            let mut item = BTreeMap::new();
+            item.insert("uuid".to_owned(), JsonValue::String(subject_uuid));
+            item.insert(
+                "description".to_owned(),
+                JsonValue::String(format!(
+                    "Managed asset {asset_id} evaluated under tenant {}.",
+                    tenant_id.as_str()
+                )),
+            );
+            item.insert(
+                "props".to_owned(),
+                JsonValue::Array(vec![
+                    oscal_prop("asset-id", asset_id),
+                    oscal_prop("tenant-id", tenant_id.as_str().to_owned()),
+                ]),
+            );
+            JsonValue::Object(item)
+        })
+        .collect();
+
+    let mut objectives_and_methods: Vec<JsonValue> =
+        Vec::with_capacity(objectives_by_check_id.len());
+    for (check_id, mapped_controls) in objectives_by_check_id {
+        let Some((primary_control_id, primary_framework, primary_framework_version)) =
+            mapped_controls.iter().next()
+        else {
+            continue;
+        };
+        let mut objective_part = BTreeMap::new();
+        objective_part.insert("id".to_owned(), JsonValue::String(check_id.clone()));
+        objective_part.insert(
+            "name".to_owned(),
+            JsonValue::String("assessment-objective".to_owned()),
+        );
+        objective_part.insert(
+            "prose".to_owned(),
+            JsonValue::String(format!(
+                "Local assessment objective for compliance check {check_id} mapped to {primary_framework} {primary_framework_version} {primary_control_id}."
+            )),
+        );
+
+        let mut local_objective = BTreeMap::new();
+        local_objective.insert(
+            "control-id".to_owned(),
+            JsonValue::String(primary_control_id.clone()),
+        );
+        local_objective.insert(
+            "description".to_owned(),
+            JsonValue::String(format!(
+                "Assessment objective definition for check {check_id}."
+            )),
+        );
+        local_objective.insert(
+            "props".to_owned(),
+            JsonValue::Array(vec![
+                oscal_prop("check-id", check_id),
+                oscal_prop("framework", primary_framework.clone()),
+                oscal_prop("framework-version", primary_framework_version.clone()),
+            ]),
+        );
+        local_objective.insert(
+            "parts".to_owned(),
+            JsonValue::Array(vec![JsonValue::Object(objective_part)]),
+        );
+        objectives_and_methods.push(JsonValue::Object(local_objective));
+    }
+
+    // Build companion NIST OSCAL 1.2.0 `assessment-plan` document referenced by `import-ap`.
+    let ap_uuid = derive_oscal_uuid("assessment-plan", &[export_id, tenant_id.as_str()])?;
+    let ssp_res_uuid = derive_oscal_uuid("ssp-resource", &[export_id, tenant_id.as_str()])?;
+    let mut ap_metadata = BTreeMap::new();
+    ap_metadata.insert(
+        "title".to_owned(),
+        JsonValue::String("Munio Compliance Assessment Plan".to_owned()),
+    );
+    ap_metadata.insert(
+        "last-modified".to_owned(),
+        JsonValue::String(generated_at_rfc3339.to_owned()),
+    );
+    ap_metadata.insert(
+        "version".to_owned(),
+        JsonValue::String(EVIDENCE_SCHEMA_VERSION.to_owned()),
+    );
+    ap_metadata.insert(
+        "oscal-version".to_owned(),
+        JsonValue::String(OSCAL_VERSION.to_owned()),
+    );
+    ap_metadata.insert(
+        "props".to_owned(),
+        JsonValue::Array(vec![
+            oscal_prop("tenant-id", tenant_id.as_str().to_owned()),
+            oscal_prop("assessment-results-uuid", export_id.to_owned()),
+        ]),
+    );
+
+    let mut import_ssp = BTreeMap::new();
+    import_ssp.insert(
+        "href".to_owned(),
+        JsonValue::String(format!("#{ssp_res_uuid}")),
+    );
+
+    let mut ap_local_defs = BTreeMap::new();
+    ap_local_defs.insert(
+        "inventory-items".to_owned(),
+        JsonValue::Array(inventory_items.clone()),
+    );
+    ap_local_defs.insert(
+        "objectives-and-methods".to_owned(),
+        JsonValue::Array(objectives_and_methods.clone()),
+    );
+
+    let mut ssp_rlink = BTreeMap::new();
+    ssp_rlink.insert(
+        "href".to_owned(),
+        JsonValue::String(format!(
+            "urn:munio:system-scope:{}:{export_id}",
+            tenant_id.as_str()
+        )),
+    );
+    ssp_rlink.insert(
+        "media-type".to_owned(),
+        JsonValue::String("application/oscal+json".to_owned()),
+    );
+    let mut ssp_resource = BTreeMap::new();
+    ssp_resource.insert("uuid".to_owned(), JsonValue::String(ssp_res_uuid));
+    ssp_resource.insert(
+        "title".to_owned(),
+        JsonValue::String("Munio Tenant System Scope Reference".to_owned()),
+    );
+    ssp_resource.insert(
+        "description".to_owned(),
+        JsonValue::String(format!(
+            "Logical system security plan scope reference for tenant {} ({export_id}).",
+            tenant_id.as_str()
+        )),
+    );
+    ssp_resource.insert(
+        "props".to_owned(),
+        JsonValue::Array(vec![
+            oscal_prop("tenant-id", tenant_id.as_str().to_owned()),
+            oscal_prop("assessment-results-uuid", export_id.to_owned()),
+        ]),
+    );
+    ssp_resource.insert(
+        "rlinks".to_owned(),
+        JsonValue::Array(vec![JsonValue::Object(ssp_rlink)]),
+    );
+    let mut ap_back_matter = BTreeMap::new();
+    ap_back_matter.insert(
+        "resources".to_owned(),
+        JsonValue::Array(vec![JsonValue::Object(ssp_resource)]),
+    );
+
+    let mut ap = BTreeMap::new();
+    ap.insert("uuid".to_owned(), JsonValue::String(ap_uuid.clone()));
+    ap.insert("metadata".to_owned(), JsonValue::Object(ap_metadata));
+    ap.insert("import-ssp".to_owned(), JsonValue::Object(import_ssp));
+    ap.insert(
+        "local-definitions".to_owned(),
+        JsonValue::Object(ap_local_defs),
+    );
+    ap.insert(
+        "reviewed-controls".to_owned(),
+        JsonValue::Object(reviewed_controls.clone()),
+    );
+    ap.insert("back-matter".to_owned(), JsonValue::Object(ap_back_matter));
+
+    let mut ap_root = BTreeMap::new();
+    ap_root.insert("assessment-plan".to_owned(), JsonValue::Object(ap));
+    let assessment_plan_canonical_json = JsonValue::Object(ap_root)
+        .to_canonical_string()
+        .map_err(PolicyError::Mcj1)?;
+    let assessment_plan_digest = try_sha256_domain(
+        DOMAIN_POLICY_COMPLIANCE_ASSESSMENT_PLAN_SHA256_TAG,
+        assessment_plan_canonical_json.as_bytes(),
+    )
+    .map_err(PolicyError::Digest)?;
+    let ap_raw_sha256_hex =
+        try_sha256(assessment_plan_canonical_json.as_bytes()).map_err(PolicyError::Digest)?;
+
+    // Build `assessment-results` referencing the companion `assessment-plan` via `back-matter`.
+    let ap_res_uuid = derive_oscal_uuid("ap-resource", &[export_id, tenant_id.as_str()])?;
     let mut metadata = BTreeMap::new();
     metadata.insert(
         "title".to_owned(),
@@ -2395,10 +2456,19 @@ pub fn export_oscal_1_2_assessment_results(
     let mut import_ap = BTreeMap::new();
     import_ap.insert(
         "href".to_owned(),
-        JsonValue::String(format!(
-            "urn:munio:assessment-plan:{}:{export_id}",
-            tenant_id.as_str()
-        )),
+        JsonValue::String(format!("#{ap_res_uuid}")),
+    );
+
+    let mut ar_local_defs = BTreeMap::new();
+    ar_local_defs.insert(
+        "objectives-and-methods".to_owned(),
+        JsonValue::Array(objectives_and_methods),
+    );
+
+    let mut result_local_defs = BTreeMap::new();
+    result_local_defs.insert(
+        "inventory-items".to_owned(),
+        JsonValue::Array(inventory_items),
     );
 
     let result_uuid = derive_oscal_uuid("result", &[export_id, tenant_id.as_str()])?;
@@ -2424,20 +2494,81 @@ pub fn export_oscal_1_2_assessment_results(
         JsonValue::Array(vec![oscal_prop("tenant-id", tenant_id.as_str().to_owned())]),
     );
     result_entry.insert(
+        "local-definitions".to_owned(),
+        JsonValue::Object(result_local_defs),
+    );
+    result_entry.insert(
         "reviewed-controls".to_owned(),
         JsonValue::Object(reviewed_controls),
     );
     result_entry.insert("observations".to_owned(), JsonValue::Array(observations));
     result_entry.insert("findings".to_owned(), JsonValue::Array(findings));
 
+    let mut ap_hash = BTreeMap::new();
+    ap_hash.insert(
+        "algorithm".to_owned(),
+        JsonValue::String("SHA-256".to_owned()),
+    );
+    ap_hash.insert(
+        "value".to_owned(),
+        JsonValue::String(ap_raw_sha256_hex.to_hex()),
+    );
+    let mut ap_rlink = BTreeMap::new();
+    ap_rlink.insert(
+        "href".to_owned(),
+        JsonValue::String("assessment-plan.json".to_owned()),
+    );
+    ap_rlink.insert(
+        "media-type".to_owned(),
+        JsonValue::String("application/oscal+json".to_owned()),
+    );
+    ap_rlink.insert(
+        "hashes".to_owned(),
+        JsonValue::Array(vec![JsonValue::Object(ap_hash)]),
+    );
+    let mut ap_resource = BTreeMap::new();
+    ap_resource.insert("uuid".to_owned(), JsonValue::String(ap_res_uuid));
+    ap_resource.insert(
+        "title".to_owned(),
+        JsonValue::String("Munio Compliance Assessment Plan".to_owned()),
+    );
+    ap_resource.insert(
+        "description".to_owned(),
+        JsonValue::String(format!(
+            "Companion NIST OSCAL 1.2.0 assessment-plan ({ap_uuid}) for tenant {} export {export_id}.",
+            tenant_id.as_str()
+        )),
+    );
+    ap_resource.insert(
+        "props".to_owned(),
+        JsonValue::Array(vec![
+            oscal_prop("assessment-plan-uuid", ap_uuid),
+            oscal_prop("tenant-id", tenant_id.as_str().to_owned()),
+        ]),
+    );
+    ap_resource.insert(
+        "rlinks".to_owned(),
+        JsonValue::Array(vec![JsonValue::Object(ap_rlink)]),
+    );
+    let mut ar_back_matter = BTreeMap::new();
+    ar_back_matter.insert(
+        "resources".to_owned(),
+        JsonValue::Array(vec![JsonValue::Object(ap_resource)]),
+    );
+
     let mut ar = BTreeMap::new();
     ar.insert("uuid".to_owned(), JsonValue::String(export_id.to_owned()));
     ar.insert("metadata".to_owned(), JsonValue::Object(metadata));
     ar.insert("import-ap".to_owned(), JsonValue::Object(import_ap));
     ar.insert(
+        "local-definitions".to_owned(),
+        JsonValue::Object(ar_local_defs),
+    );
+    ar.insert(
         "results".to_owned(),
         JsonValue::Array(vec![JsonValue::Object(result_entry)]),
     );
+    ar.insert("back-matter".to_owned(), JsonValue::Object(ar_back_matter));
 
     let mut root = BTreeMap::new();
     root.insert("assessment-results".to_owned(), JsonValue::Object(ar));
@@ -2453,6 +2584,8 @@ pub fn export_oscal_1_2_assessment_results(
     Ok(OscalExportBundle {
         canonical_json,
         digest,
+        assessment_plan_canonical_json,
+        assessment_plan_digest,
     })
 }
 
@@ -2741,15 +2874,14 @@ mod tests {
         Ok(by_name)
     }
 
-    /// Self-contained structural validator enforcing NIST OSCAL 1.2.0 `assessment-results`
-    /// top-level, metadata, import-ap, reviewed-controls, observations, findings, UUID, and
-    /// RFC 3339 schema constraints.
-    fn assert_valid_oscal_1_2_assessment_results(
-        canonical_json: &str,
+    /// Self-contained structural and referential-integrity validator enforcing NIST OSCAL 1.2.0
+    /// `assessment-results` and companion `assessment-plan` schema constraints.
+    fn assert_valid_oscal_1_2_bundle(
+        bundle: &OscalExportBundle,
         expected_export_id: &str,
         expected_check_count: usize,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let parsed = mcj1::parse(canonical_json)?;
+        let parsed = mcj1::parse(&bundle.canonical_json)?;
         let JsonValue::Object(root) = parsed else {
             return Err("OSCAL root must be a JSON object".into());
         };
@@ -2773,7 +2905,40 @@ mod tests {
         let _ = validate_oscal_props(require_json_arr(metadata, "props")?, &["tenant-id"])?;
 
         let import_ap = require_json_obj(ar, "import-ap")?;
-        assert!(require_json_str(import_ap, "href")?.starts_with("urn:munio:assessment-plan:"));
+        let import_ap_href = require_json_str(import_ap, "href")?;
+        let Some(ap_res_ref_uuid) = import_ap_href.strip_prefix('#') else {
+            return Err("import-ap.href must reference a back-matter resource fragment".into());
+        };
+        assert!(is_valid_oscal_uuid(ap_res_ref_uuid));
+
+        let ar_local_defs = require_json_obj(ar, "local-definitions")?;
+        let objectives = require_json_arr(ar_local_defs, "objectives-and-methods")?;
+        assert!(!objectives.is_empty());
+        let mut defined_objective_ids = BTreeSet::new();
+        for obj_item in objectives {
+            let JsonValue::Object(obj) = obj_item else {
+                return Err("objectives-and-methods entry must be an object".into());
+            };
+            assert!(is_oscal_token(require_json_str(obj, "control-id")?));
+            assert!(!require_json_str(obj, "description")?.is_empty());
+            let _ = validate_oscal_props(
+                require_json_arr(obj, "props")?,
+                &["check-id", "framework", "framework-version"],
+            )?;
+            let parts = require_json_arr(obj, "parts")?;
+            assert_eq!(parts.len(), 1);
+            let JsonValue::Object(part0) = &parts[0] else {
+                return Err("objective part must be an object".into());
+            };
+            let part_id = require_json_str(part0, "id")?;
+            assert!(is_oscal_token(part_id));
+            assert_eq!(require_json_str(part0, "name")?, "assessment-objective");
+            assert!(!require_json_str(part0, "prose")?.is_empty());
+            assert!(
+                defined_objective_ids.insert(part_id.to_owned()),
+                "objective part.id `{part_id}` must be unique"
+            );
+        }
 
         let results = require_json_arr(ar, "results")?;
         assert_eq!(results.len(), 1);
@@ -2786,6 +2951,22 @@ mod tests {
         assert!(!require_json_str(res, "description")?.is_empty());
         assert!(is_valid_rfc3339_timestamp(require_json_str(res, "start")?));
         let _ = validate_oscal_props(require_json_arr(res, "props")?, &["tenant-id"])?;
+
+        let res_local_defs = require_json_obj(res, "local-definitions")?;
+        let inv_items = require_json_arr(res_local_defs, "inventory-items")?;
+        assert!(!inv_items.is_empty());
+        let mut defined_inventory_uuids = BTreeSet::new();
+        for inv_item in inv_items {
+            let JsonValue::Object(inv) = inv_item else {
+                return Err("inventory-item entry must be an object".into());
+            };
+            let inv_uuid = require_json_str(inv, "uuid")?;
+            assert!(is_valid_oscal_uuid(inv_uuid));
+            assert!(defined_inventory_uuids.insert(inv_uuid.to_owned()));
+            assert!(!require_json_str(inv, "description")?.is_empty());
+            let _ =
+                validate_oscal_props(require_json_arr(inv, "props")?, &["asset-id", "tenant-id"])?;
+        }
 
         let reviewed = require_json_obj(res, "reviewed-controls")?;
         let selections = require_json_arr(reviewed, "control-selections")?;
@@ -2837,7 +3018,12 @@ mod tests {
             let JsonValue::Object(subj) = &subjects[0] else {
                 return Err("subject entry must be an object".into());
             };
-            assert!(is_valid_oscal_uuid(require_json_str(subj, "subject-uuid")?));
+            let subj_uuid = require_json_str(subj, "subject-uuid")?;
+            assert!(is_valid_oscal_uuid(subj_uuid));
+            assert!(
+                defined_inventory_uuids.contains(subj_uuid),
+                "subject-uuid `{subj_uuid}` must resolve to result.local-definitions.inventory-items"
+            );
             assert_eq!(require_json_str(subj, "type")?, "inventory-item");
             assert!(!require_json_str(subj, "title")?.is_empty());
             let _ = validate_oscal_props(
@@ -2860,6 +3046,10 @@ mod tests {
                 return Err("finding entry must be an object".into());
             };
             assert!(!finding.contains_key("pack-id"));
+            assert!(
+                !finding.contains_key("related-observations"),
+                "finding must omit broken NIST 1.2.0 related-observations field"
+            );
             assert!(is_valid_oscal_uuid(require_json_str(finding, "uuid")?));
             assert!(!require_json_str(finding, "title")?.is_empty());
             assert!(!require_json_str(finding, "description")?.is_empty());
@@ -2871,6 +3061,10 @@ mod tests {
                 is_oscal_token(target_id),
                 "target-id `{target_id}` must satisfy OSCAL token syntax"
             );
+            assert!(
+                defined_objective_ids.contains(target_id),
+                "finding target-id `{target_id}` must resolve to local-definitions.objectives-and-methods"
+            );
             let status = require_json_obj(target, "status")?;
             let state = require_json_str(status, "state")?;
             assert!(
@@ -2880,19 +3074,105 @@ mod tests {
             let reason = require_json_str(status, "reason")?;
             assert!(matches!(reason, "pass" | "fail" | "other"));
 
-            let rel_obs = require_json_arr(finding, "related-observations")?;
-            assert_eq!(rel_obs.len(), 1);
-            let JsonValue::Object(rel0) = &rel_obs[0] else {
-                return Err("related-observations entry must be an object".into());
+            let links = require_json_arr(finding, "links")?;
+            assert_eq!(links.len(), 1);
+            let JsonValue::Object(link0) = &links[0] else {
+                return Err("finding link entry must be an object".into());
             };
-            let linked_uuid = require_json_str(rel0, "observation-uuid")?;
+            assert_eq!(require_json_str(link0, "rel")?, "related-observation");
+            let link_href = require_json_str(link0, "href")?;
+            let Some(linked_uuid) = link_href.strip_prefix('#') else {
+                return Err("finding link href must reference an observation UUID fragment".into());
+            };
             assert!(obs_uuids.contains(linked_uuid));
 
-            let _ = validate_oscal_props(
+            let f_props = validate_oscal_props(
                 require_json_arr(finding, "props")?,
-                &["pack-id", "record-id", "evaluation-status"],
+                &[
+                    "pack-id",
+                    "record-id",
+                    "evaluation-status",
+                    "related-observation-uuid",
+                ],
             )?;
+            assert_eq!(
+                f_props.get("related-observation-uuid").map(String::as_str),
+                Some(linked_uuid)
+            );
         }
+
+        // Verify assessment-results back-matter resource resolves import-ap and pins the SHA-256
+        // digest of the companion assessment-plan JSON.
+        let ar_bm = require_json_obj(ar, "back-matter")?;
+        let ar_resources = require_json_arr(ar_bm, "resources")?;
+        assert_eq!(ar_resources.len(), 1);
+        let JsonValue::Object(ap_res) = &ar_resources[0] else {
+            return Err("back-matter resource must be an object".into());
+        };
+        assert_eq!(require_json_str(ap_res, "uuid")?, ap_res_ref_uuid);
+        let ap_res_props = validate_oscal_props(
+            require_json_arr(ap_res, "props")?,
+            &["assessment-plan-uuid", "tenant-id"],
+        )?;
+        let rlinks = require_json_arr(ap_res, "rlinks")?;
+        assert_eq!(rlinks.len(), 1);
+        let JsonValue::Object(rlink0) = &rlinks[0] else {
+            return Err("rlink entry must be an object".into());
+        };
+        assert_eq!(require_json_str(rlink0, "href")?, "assessment-plan.json");
+        assert_eq!(
+            require_json_str(rlink0, "media-type")?,
+            "application/oscal+json"
+        );
+        let hashes = require_json_arr(rlink0, "hashes")?;
+        assert_eq!(hashes.len(), 1);
+        let JsonValue::Object(hash0) = &hashes[0] else {
+            return Err("hash entry must be an object".into());
+        };
+        assert_eq!(require_json_str(hash0, "algorithm")?, "SHA-256");
+        let expected_ap_raw_hash =
+            sha256(bundle.assessment_plan_canonical_json.as_bytes()).to_hex();
+        assert_eq!(require_json_str(hash0, "value")?, expected_ap_raw_hash);
+
+        // Verify companion assessment-plan structure, domain-separated digest, and SSP resource.
+        let expected_ap_domain_digest = try_sha256_domain(
+            DOMAIN_POLICY_COMPLIANCE_ASSESSMENT_PLAN_SHA256_TAG,
+            bundle.assessment_plan_canonical_json.as_bytes(),
+        )?;
+        assert_eq!(bundle.assessment_plan_digest, expected_ap_domain_digest);
+        assert_ne!(
+            bundle.assessment_plan_digest,
+            sha256(bundle.assessment_plan_canonical_json.as_bytes())
+        );
+
+        let ap_parsed = mcj1::parse(&bundle.assessment_plan_canonical_json)?;
+        let JsonValue::Object(ap_root) = ap_parsed else {
+            return Err("OSCAL assessment-plan root must be a JSON object".into());
+        };
+        assert_eq!(ap_root.len(), 1);
+        let ap = require_json_obj(&ap_root, "assessment-plan")?;
+        let ap_uuid = require_json_str(ap, "uuid")?;
+        assert!(is_valid_oscal_uuid(ap_uuid));
+        assert_eq!(
+            ap_res_props.get("assessment-plan-uuid").map(String::as_str),
+            Some(ap_uuid)
+        );
+        let ap_meta = require_json_obj(ap, "metadata")?;
+        assert_eq!(require_json_str(ap_meta, "oscal-version")?, OSCAL_VERSION);
+        let import_ssp = require_json_obj(ap, "import-ssp")?;
+        let Some(ssp_res_ref_uuid) = require_json_str(import_ssp, "href")?.strip_prefix('#') else {
+            return Err("import-ssp.href must reference a back-matter resource fragment".into());
+        };
+        assert!(is_valid_oscal_uuid(ssp_res_ref_uuid));
+        let ap_bm = require_json_obj(ap, "back-matter")?;
+        let ap_resources = require_json_arr(ap_bm, "resources")?;
+        assert_eq!(ap_resources.len(), 1);
+        let JsonValue::Object(ssp_res) = &ap_resources[0] else {
+            return Err("assessment-plan back-matter resource must be an object".into());
+        };
+        assert_eq!(require_json_str(ssp_res, "uuid")?, ssp_res_ref_uuid);
+        let _ = require_json_obj(ap, "local-definitions")?;
+        let _ = require_json_obj(ap, "reviewed-controls")?;
         Ok(())
     }
 
@@ -3171,113 +3451,74 @@ mod tests {
     }
 
     #[test]
-    fn permitted_claim_templates_block_hds_software_certification() {
-        let ok_claim = render_permitted_claim(
-            "hds-referentiel",
+    fn controlled_claim_templates_require_active_admission_and_block_hds_software_certification()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let hds_token = admitted_pack("hds-referentiel", "rights-hds-claim")?;
+        let ok_claim = render_controlled_claim(
+            &hds_token,
             PermittedClaimTemplate::TechnicalControlAlignment,
             false,
-            Some("hospital-icu-fleet"),
-        );
-        assert!(ok_claim.is_ok());
+            Some(ControlledClaimScope::ClinicalEndpoints),
+            TEST_NOW_EPOCH,
+        )?;
+        assert!(ok_claim.contains("HDS 2.0"));
+        assert!(ok_claim.ends_with("Scope: clinical endpoint fleet."));
         assert!(matches!(
-            render_permitted_claim(
-                "hds-referentiel",
+            render_controlled_claim(
+                &hds_token,
                 PermittedClaimTemplate::AuditEvidenceSupport,
                 true,
                 None,
+                TEST_NOW_EPOCH,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
+        // Pre-issuance and expired admission timestamps fail closed.
         assert!(matches!(
-            render_permitted_claim(
-                "hds-referentiel",
-                PermittedClaimTemplate::AuditEvidenceSupport,
-                false,
-                Some("HDS Certified Platform"),
-            ),
-            Err(PolicyError::ComplianceAdmissionDenied(_))
-        ));
-        // Accented French certification wording is folded and rejected.
-        assert!(matches!(
-            render_permitted_claim(
-                "hds-referentiel",
-                PermittedClaimTemplate::AuditEvidenceSupport,
-                false,
-                Some("Logiciel agréé HDS"),
-            ),
-            Err(PolicyError::ComplianceAdmissionDenied(_))
-        ));
-        assert!(matches!(
-            render_permitted_claim(
-                "hds-referentiel",
-                PermittedClaimTemplate::AuditEvidenceSupport,
-                false,
-                Some("Plateforme homologuée santé"),
-            ),
-            Err(PolicyError::ComplianceAdmissionDenied(_))
-        ));
-        // Obfuscated separators, leetspeak, substrings, French agrément, control chars,
-        // non-Latin-1 homoglyphs/fullwidth/combining/zero-width, and oversized qualifiers
-        // are all rejected fail-closed.
-        let mut obfuscated_cases: Vec<String> = vec![
-            "c.e.r.t.i.f.i.e.d".to_owned(),
-            "c e r t i f i e d".to_owned(),
-            "hds-certified".to_owned(),
-            "c3rt1f13d".to_owned(),
-            "certlfied".to_owned(),
-            "zertifiziert".to_owned(),
-            "4ccr3d1t3d".to_owned(),
-            "akkreditiert".to_owned(),
-            "Agrément HDS".to_owned(),
-            "h0m0l0gu3".to_owned(),
-            "homologated".to_owned(),
-            "qualified".to_owned(),
-            "approved".to_owned(),
-            "endorsed".to_owned(),
-            "attested".to_owned(),
-            "scope\nnewline".to_owned(),
-            "scope\rreturn".to_owned(),
-            "scope\ttab".to_owned(),
-            "scope\0nul".to_owned(),
-            "a".repeat(MAX_CLAIM_QUALIFIER_LEN + 1),
-        ];
-        if let Some(cyrillic_e) = char::from_u32(0x0435) {
-            obfuscated_cases.push(format!("c{cyrillic_e}rtified"));
-        }
-        if let Some(fullwidth_c) = char::from_u32(0xFF43) {
-            obfuscated_cases.push(format!("{fullwidth_c}ertified"));
-        }
-        if let Some(zwsp) = char::from_u32(0x200B) {
-            obfuscated_cases.push(format!("certif{zwsp}ied"));
-        }
-        if let Some(combining_acute) = char::from_u32(0x0301) {
-            obfuscated_cases.push(format!("agre{combining_acute}e"));
-        }
-        for bad in &obfuscated_cases {
-            assert!(
-                matches!(
-                    render_permitted_claim(
-                        "hds-referentiel",
-                        PermittedClaimTemplate::AuditEvidenceSupport,
-                        false,
-                        Some(bad.as_str()),
-                    ),
-                    Err(PolicyError::ComplianceAdmissionDenied(_))
-                ),
-                "expected rejection for qualifier `{bad}`"
-            );
-        }
-        // Boundary length (exact MAX_CLAIM_QUALIFIER_LEN) of benign text is accepted.
-        let exact_max = "a".repeat(MAX_CLAIM_QUALIFIER_LEN);
-        assert!(
-            render_permitted_claim(
-                "hds-referentiel",
+            render_controlled_claim(
+                &hds_token,
                 PermittedClaimTemplate::TechnicalControlAlignment,
                 false,
-                Some(&exact_max),
-            )
-            .is_ok()
-        );
+                None,
+                hds_token.issued_at_epoch_seconds().saturating_sub(1),
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(matches!(
+            render_controlled_claim(
+                &hds_token,
+                PermittedClaimTemplate::TechnicalControlAlignment,
+                false,
+                None,
+                2_000_000_000,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        // Draft-blocked pack (bsi-grundschutz) can never be admitted or render claims.
+        let Some(bsi_spec) = lookup_compliance_pack("bsi-grundschutz") else {
+            return Err("bsi-grundschutz must exist in catalog".into());
+        };
+        let forged_draft = AdmittedCompliancePack {
+            spec: bsi_spec,
+            rights_record_id: "forged-bsi".to_owned(),
+            tenant_id: None,
+            issued_at_epoch_seconds: 1_600_000_000,
+            expires_at_epoch_seconds: Some(2_000_000_000),
+            third_party_prose_redistributable: false,
+            inspected_control_manifest_digest: Sha256Digest::from_bytes([0x11; 32]),
+            inspected_control_ids: BTreeSet::new(),
+        };
+        assert!(matches!(
+            render_controlled_claim(
+                &forged_draft,
+                PermittedClaimTemplate::TechnicalControlAlignment,
+                false,
+                None,
+                TEST_NOW_EPOCH,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        Ok(())
     }
 
     #[test]
@@ -3564,7 +3805,7 @@ mod tests {
             );
             assert_eq!(expected_digest.ok(), Some(bundle.digest));
             assert_ne!(bundle.digest, sha256(bundle.canonical_json.as_bytes()));
-            assert_valid_oscal_1_2_assessment_results(&bundle.canonical_json, EXPORT_UUID_1, 1)?;
+            assert_valid_oscal_1_2_bundle(&bundle, EXPORT_UUID_1, 1)?;
         }
 
         // Duplicate record_id rejected in OSCAL export.
@@ -3736,51 +3977,17 @@ mod tests {
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
 
-        // render_permitted_claim unknown pack, AuditEvidenceSupport ok, None/blank qualifier, diacritics
-        assert!(matches!(
-            render_permitted_claim(
-                "unknown-pack",
-                PermittedClaimTemplate::AuditEvidenceSupport,
-                false,
-                None
-            ),
-            Err(PolicyError::ComplianceAdmissionDenied(_))
-        ));
-        let audit_claim = render_permitted_claim(
-            "hds-referentiel",
+        // render_controlled_claim AuditEvidenceSupport without scope omits Scope suffix.
+        let hds_claim_token = admitted_pack("hds-referentiel", "rights-hds-claim-audit")?;
+        let audit_claim = render_controlled_claim(
+            &hds_claim_token,
             PermittedClaimTemplate::AuditEvidenceSupport,
             false,
             None,
+            TEST_NOW_EPOCH,
         )?;
         assert!(audit_claim.contains("Signed evidence export"));
         assert!(!audit_claim.contains("Scope:"));
-        let blank_qual = render_permitted_claim(
-            "hds-referentiel",
-            PermittedClaimTemplate::AuditEvidenceSupport,
-            false,
-            Some("   "),
-        )?;
-        assert_eq!(blank_qual, audit_claim);
-        // Exercise all diacritic folding arms + combining mark stripping
-        for bad_qual in [
-            "Accre\u{0301}dite",
-            "Àccredité",
-            "Çertifié",
-            "Èxpert homologué",
-            "certÌfied",
-            "hÒmologué",
-            "homologÙe",
-        ] {
-            assert!(matches!(
-                render_permitted_claim(
-                    "hds-referentiel",
-                    PermittedClaimTemplate::TechnicalControlAlignment,
-                    false,
-                    Some(bad_qual),
-                ),
-                Err(PolicyError::ComplianceAdmissionDenied(_))
-            ));
-        }
 
         // arbitrate_retention_and_erasure error paths & tie-breakers
         assert!(matches!(
@@ -4293,11 +4500,7 @@ mod tests {
             &multi_fw_checks,
             &[hds_token, anssi_token],
         )?;
-        assert_valid_oscal_1_2_assessment_results(
-            &multi_fw_bundle.canonical_json,
-            EXPORT_UUID_2,
-            2,
-        )?;
+        assert_valid_oscal_1_2_bundle(&multi_fw_bundle, EXPORT_UUID_2, 2)?;
         let parsed_multi = mcj1::parse(&multi_fw_bundle.canonical_json)?;
         let JsonValue::Object(multi_root) = parsed_multi else {
             return Err("OSCAL root must be object".into());
@@ -4345,7 +4548,7 @@ mod tests {
             &all_status_checks,
             &hds_only,
         )?;
-        assert_valid_oscal_1_2_assessment_results(&bundle.canonical_json, EXPORT_UUID_ALL, 4)?;
+        assert_valid_oscal_1_2_bundle(&bundle, EXPORT_UUID_ALL, 4)?;
         assert!(bundle.canonical_json.contains("\"state\":\"satisfied\""));
         assert!(
             bundle
@@ -4374,21 +4577,24 @@ mod tests {
             );
         }
 
-        // Non-empty qualifier renders explicit Scope suffix; blank qualifier omits it.
-        let with_scope = render_permitted_claim(
-            "hds-referentiel",
+        // Controlled claim scope renders explicit Scope suffix; None omits it.
+        let hds_scope_token = admitted_pack("hds-referentiel", "rights-hds-scope-check")?;
+        let with_scope = render_controlled_claim(
+            &hds_scope_token,
             PermittedClaimTemplate::TechnicalControlAlignment,
             false,
-            Some("  production fleet  "),
+            Some(ControlledClaimScope::ProductionTenant),
+            TEST_NOW_EPOCH,
         )?;
-        assert!(with_scope.ends_with("Scope: production fleet."));
-        let blank_scope = render_permitted_claim(
-            "hds-referentiel",
+        assert!(with_scope.ends_with("Scope: production tenant scope."));
+        let without_scope = render_controlled_claim(
+            &hds_scope_token,
             PermittedClaimTemplate::TechnicalControlAlignment,
             false,
-            Some("   "),
+            None,
+            TEST_NOW_EPOCH,
         )?;
-        assert!(!blank_scope.contains("Scope:"));
+        assert!(!without_scope.contains("Scope:"));
 
         // Tie-breaking on equal retention days picks lexicographically smallest obligation_id
         // regardless of input order, and exact boundary record_age_days == longest_days allows
@@ -4865,11 +5071,7 @@ mod tests {
             &max_checks,
             std::slice::from_ref(&hds_token),
         )?;
-        assert_valid_oscal_1_2_assessment_results(
-            &cap_bundle.canonical_json,
-            EXPORT_UUID_2,
-            MAX_OSCAL_EXPORT_CHECKS,
-        )?;
+        assert_valid_oscal_1_2_bundle(&cap_bundle, EXPORT_UUID_2, MAX_OSCAL_EXPORT_CHECKS)?;
         let mut over_checks = max_checks;
         over_checks.push(ComplianceCheckInput {
             record_id: "rec-cap-over".to_owned(),
@@ -4911,7 +5113,7 @@ mod tests {
         assert!(redist_token.third_party_prose_redistributable());
         assert!(!hds_token.third_party_prose_redistributable());
 
-        // Controlled claim vocabulary and tightened multilingual wording screens.
+        // Controlled claim vocabulary across all admitted scopes (zero free-text surface).
         for (scope, expected_label) in [
             (
                 ControlledClaimScope::FleetWide,
@@ -4933,89 +5135,24 @@ mod tests {
         ] {
             assert_eq!(scope.as_str(), expected_label);
             let rendered = render_controlled_claim(
-                "hds-referentiel",
+                &hds_token,
                 PermittedClaimTemplate::TechnicalControlAlignment,
                 false,
                 Some(scope),
+                TEST_NOW_EPOCH,
             )?;
             assert!(rendered.ends_with(&format!("Scope: {expected_label}.")));
         }
         assert!(
             render_controlled_claim(
-                "hds-referentiel",
+                &hds_token,
                 PermittedClaimTemplate::AuditEvidenceSupport,
                 false,
                 None,
+                TEST_NOW_EPOCH,
             )
             .is_ok()
         );
-        for forbidden in [
-            "Zertifikat HDS",
-            "TÜV-geprüft",
-            "HDS compliant",
-            "validated platform",
-            "labellisé santé",
-            "labelisé santé",
-            "agréée HDS",
-            "a.g.r.e.e",
-            "conforme HDS",
-            "HDS cert.",
-            "c.e.r.t",
-            "ISO 27001 conformant",
-            "BSI konform",
-            "SOC 2 audited and passed",
-            "audité HDS",
-            "<b>x</b>",
-            "[link](https://example.invalid)",
-            "`backtick`",
-        ] {
-            assert!(
-                matches!(
-                    render_permitted_claim(
-                        "hds-referentiel",
-                        PermittedClaimTemplate::AuditEvidenceSupport,
-                        false,
-                        Some(forbidden),
-                    ),
-                    Err(PolicyError::ComplianceAdmissionDenied(_))
-                ),
-                "expected forbidden wording rejection for `{forbidden}`"
-            );
-        }
-        for allowed in [
-            "service agreement",
-            "data processing agreement",
-            "password-policy",
-            "audit-log-scope",
-            "concert-venue-fleet",
-        ] {
-            assert!(
-                render_permitted_claim(
-                    "hds-referentiel",
-                    PermittedClaimTemplate::TechnicalControlAlignment,
-                    false,
-                    Some(allowed),
-                )
-                .is_ok(),
-                "expected benign wording `{allowed}` to pass"
-            );
-        }
-        // Trailing periods on benign qualifiers are stripped so rendering never produces `..`.
-        let with_dot = render_permitted_claim(
-            "hds-referentiel",
-            PermittedClaimTemplate::TechnicalControlAlignment,
-            false,
-            Some("hospital-icu-fleet."),
-        )?;
-        assert!(with_dot.ends_with("Scope: hospital-icu-fleet."));
-        assert!(!with_dot.ends_with(".."));
-        let dots_only = render_permitted_claim(
-            "hds-referentiel",
-            PermittedClaimTemplate::TechnicalControlAlignment,
-            false,
-            Some(" ... "),
-        )?;
-        assert!(!dots_only.contains("Scope:"));
         Ok(())
     }
 
@@ -5411,7 +5548,7 @@ mod tests {
     }
 
     #[test]
-    fn rights_tenant_scoping_manifest_binding_temporal_bounds_and_latin1_confusables()
+    fn rights_tenant_scoping_manifest_binding_temporal_bounds_and_mapping_canonicalization()
     -> Result<(), Box<dyn std::error::Error>> {
         let rev = reviewer()?;
         let verifier = KeyedRightsVerifier::new(rev.clone());
@@ -5782,63 +5919,92 @@ mod tests {
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
 
-        // Latin-1 letter confusables (Æ/æ, Ð/ð, Þ/þ, ß) and leetspeak digits (5/7/8) are folded
-        // without silently dropping to separators.
-        for bad in [
-            "HDS ACCREÐITED",
-            "hds accreðited",
-            "VALIÐATED",
-            "ENÐORSED",
-            "ÆCCREDITED",
-            "æccredited",
-            "PAßED",
-            "PA55ED",
-            "CER7IFIED",
-            "CERTIFÞ",
-            "certifþ",
-            "AÞÞROVED",
-            "LAßELISE",
-            "LA8ELISE",
-        ] {
-            assert!(
-                matches!(
-                    render_permitted_claim(
-                        "hds-referentiel",
-                        PermittedClaimTemplate::AuditEvidenceSupport,
-                        false,
-                        Some(bad),
-                    ),
-                    Err(PolicyError::ComplianceAdmissionDenied(_))
-                ),
-                "expected Latin-1 confusable qualifier `{bad}` to be rejected"
-            );
-        }
-        for ch in '\u{0080}'..='\u{017F}' {
-            if is_admitted_qualifier_char(ch) {
-                for folded in [fold_qualifier_primary(ch), fold_qualifier_visual(ch)] {
-                    match folded {
-                        FoldedQualifier::Ascii(c) => {
-                            assert!(
-                                c.is_ascii_lowercase(),
-                                "admitted Latin-1 char `{ch}` must fold to lowercase ASCII, got `{c}`"
-                            );
-                        }
-                        FoldedQualifier::Str(s) => {
-                            assert!(
-                                !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase()),
-                                "admitted Latin-1 char `{ch}` must fold to non-empty lowercase ASCII, got `{s}`"
-                            );
-                        }
-                        FoldedQualifier::Separator => {
-                            return Err(format!(
-                                "admitted Latin-1 char `{ch}` must never silently fold to a separator"
-                            )
-                            .into());
-                        }
-                    }
-                }
-            }
-        }
+        // Control mappings are canonically sorted (permutation-invariant) and duplicates fail
+        // closed in both Evidence 0.2 projection and OSCAL 1.2.0 export.
+        let hds_multi = admitted_pack("hds-referentiel", "rights-hds-perm")?;
+        let anssi_multi = admitted_pack("anssi-guides", "rights-anssi-perm")?;
+        let mapping_hds = ControlMapping {
+            framework: "HDS".to_owned(),
+            framework_version: "2.0".to_owned(),
+            control_id: "CTRL-01".to_owned(),
+            mapping_version: "1.0".to_owned(),
+        };
+        let mapping_anssi = ControlMapping {
+            framework: "ANSSI".to_owned(),
+            framework_version: "2024".to_owned(),
+            control_id: "ANSSI-TLS-01".to_owned(),
+            mapping_version: "1.0".to_owned(),
+        };
+        let check_order_a = ComplianceCheckInput {
+            record_id: "rec-perm-01".to_owned(),
+            tenant_id: tenant_a(),
+            asset_id: "host-perm-01".to_owned(),
+            check_id: "CHK-PERM-1".to_owned(),
+            pack_id: "hds-referentiel".to_owned(),
+            pack_version: "2.0".to_owned(),
+            policy_revision_digest: Sha256Digest::from_bytes([0x55; 32]),
+            collected_at_rfc3339: "2026-12-15T10:00:00Z".to_owned(),
+            status: ComplianceCheckStatus::Pass,
+            mappings: vec![mapping_hds.clone(), mapping_anssi.clone()],
+            signer: "signer-perm".to_owned(),
+            signature_algorithm: "ml-dsa-65".to_owned(),
+        };
+        let check_order_b = ComplianceCheckInput {
+            mappings: vec![mapping_anssi, mapping_hds.clone()],
+            ..check_order_a.clone()
+        };
+        let ev_a = project_evidence_02_compliance_assessment(
+            &check_order_a,
+            &hds_multi,
+            std::slice::from_ref(&anssi_multi),
+            TEST_NOW_EPOCH,
+        )?;
+        let ev_b = project_evidence_02_compliance_assessment(
+            &check_order_b,
+            &hds_multi,
+            std::slice::from_ref(&anssi_multi),
+            TEST_NOW_EPOCH,
+        )?;
+        assert_eq!(ev_a, ev_b);
+
+        let oscal_perm_a = export_oscal_1_2_assessment_results(
+            EXPORT_UUID_1,
+            tenant_a(),
+            "2026-12-15T10:05:00Z",
+            TEST_NOW_EPOCH,
+            std::slice::from_ref(&check_order_a),
+            &[hds_multi.clone(), anssi_multi.clone()],
+        )?;
+        let oscal_perm_b = export_oscal_1_2_assessment_results(
+            EXPORT_UUID_1,
+            tenant_a(),
+            "2026-12-15T10:05:00Z",
+            TEST_NOW_EPOCH,
+            std::slice::from_ref(&check_order_b),
+            &[hds_multi.clone(), anssi_multi.clone()],
+        )?;
+        assert_eq!(oscal_perm_a, oscal_perm_b);
+        assert_valid_oscal_1_2_bundle(&oscal_perm_a, EXPORT_UUID_1, 1)?;
+
+        let dup_check = ComplianceCheckInput {
+            mappings: vec![mapping_hds.clone(), mapping_hds],
+            ..check_order_a
+        };
+        assert!(matches!(
+            project_evidence_02_compliance_assessment(&dup_check, &hds_multi, &[], TEST_NOW_EPOCH,),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(matches!(
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_2,
+                tenant_a(),
+                "2026-12-15T10:05:00Z",
+                TEST_NOW_EPOCH,
+                &[dup_check],
+                &[hds_multi],
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
         Ok(())
     }
 }

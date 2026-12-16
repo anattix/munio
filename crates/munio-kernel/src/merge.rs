@@ -85,6 +85,19 @@ impl MergeOperator {
             _ => None,
         }
     }
+
+    /// Return `true` if this operator enforces a monotone security restriction whose silent
+    /// omission (for example due to an uncertain target predicate) could weaken effective posture.
+    ///
+    /// Exhaustively matches every variant without a wildcard arm so adding a new operator requires
+    /// explicit restrictiveness classification at compile time.
+    #[must_use]
+    pub const fn is_restrictive(self) -> bool {
+        match self {
+            Self::DenyOverrides | Self::Intersection | Self::MostRestrictive => true,
+            Self::OrderedLastWriter | Self::Union | Self::FirstRootExclusive => false,
+        }
+    }
 }
 
 /// Execution context bound into a setting's type.
@@ -3173,5 +3186,15 @@ mod tests {
             most_restrictive(&[ood_lo, ood_hi], SettingContext::Device, None, &order),
             expected_ood_err
         );
+    }
+
+    #[test]
+    fn merge_operator_is_restrictive_classifies_all_variants() {
+        assert!(MergeOperator::DenyOverrides.is_restrictive());
+        assert!(MergeOperator::Intersection.is_restrictive());
+        assert!(MergeOperator::MostRestrictive.is_restrictive());
+        assert!(!MergeOperator::OrderedLastWriter.is_restrictive());
+        assert!(!MergeOperator::Union.is_restrictive());
+        assert!(!MergeOperator::FirstRootExclusive.is_restrictive());
     }
 }
