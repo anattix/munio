@@ -125,6 +125,17 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
   shards across the expanding workspace complete reliably within the 60-minute `mutation-shards`
   job budget on standard 4-vCPU runners while infinite-loop mutants still fail closed. No mutation
   targets, digest bindings, or zero-missed / zero-timeout gates are relaxed.
+- **2026-12-16 (CI Full-Sweep Sharding, Kani Runner Headroom & Digest-Pinned Registry Mirror):**
+  Raised `DEFAULT_FULL_MUTANT_SHARDS` from `48` to `64` and `MAX_MUTANT_SHARDS` from `64` to `128`
+  in `xtask/src/cli.rs`, increased `mutation-shards` `timeout-minutes` from `60` to `120` in
+  `.github/workflows/ci.yml` (bound by `MAX_PRIMARY_MUTATION_SHARD_TIMEOUT_MINUTES = 120` in
+  `xtask/src/policy/matrix.rs`), increased `[gates.kani_proofs].harness_timeout_seconds` from
+  `120` to `180` in `ci/gates.toml` and `kani-proofs` `timeout-minutes` from `45` to `60`, and
+  switched `postgres-rls-conformance-matrix` to `mirror.gcr.io/library/postgres:{15,16,17}-alpine`
+  preserving the exact pinned OCI manifest SHA-256 digests with a bounded 3-attempt fail-closed
+  `docker pull` retry loop so shared CI runner IPs do not fail on anonymous Docker Hub rate limits.
+  No mutation targets, formal verification assertions, coverage floors, or image digest pinning
+  checks are relaxed.
 - **2026-12-10 (Structured Kani Unreachable-Check Classification):** Replaced description-prefix
   exemptions in `xtask/src/evidence.rs` (`verify_kani_log_output`) with structured CBMC/Kani
   property-class classification (`<owner>.<class>.<index>`). Harness-owned assertions

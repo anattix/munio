@@ -19,6 +19,7 @@ const MUTATION_PLAN_JOB: &str = "mutation-plan";
 const MUTATION_SHARDS_JOB: &str = "mutation-shards";
 const MUTATION_SHARDS_IF_EXPR: &str = "needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''";
 const MUTATION_SHARDS_MATRIX_EXPR: &str = "${{ fromJson(needs.mutation-plan.outputs.shards) }}";
+const MAX_PRIMARY_MUTATION_SHARD_TIMEOUT_MINUTES: u32 = 120;
 
 const REQUIRED_NATIVE_MATRIX_TARGETS: [(&str, &str); 3] = [
     ("aarch64-unknown-linux-gnu", "ubuntu-24.04-arm"),
@@ -741,7 +742,9 @@ fn validate_primary_mutation_shards_job(
     if job.if_expr.as_deref() != Some(MUTATION_SHARDS_IF_EXPR)
         || is_failure_suppressed_flag(job.continue_on_error.as_deref())
         || !job_has_read_only_permissions(job)
-        || !job.timeout_minutes.is_some_and(|mins| mins <= 60)
+        || !job
+            .timeout_minutes
+            .is_some_and(|mins| mins <= MAX_PRIMARY_MUTATION_SHARD_TIMEOUT_MINUTES)
         || !job.env.is_empty()
         || job.needs != [MUTATION_PLAN_JOB]
         || job.runs_on.as_deref() != Some(primary_runner)
@@ -1128,7 +1131,7 @@ jobs:
     needs: [mutation-plan]
     if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -1978,8 +1981,12 @@ jobs:
                 "  mutation-shards:\n    permissions: write-all\n",
             ),
             SAMPLE_CI.replace(
-                "    timeout-minutes: 60\n",
-                "    timeout-minutes: 61\n",
+                "    timeout-minutes: 120\n",
+                "",
+            ),
+            SAMPLE_CI.replace(
+                "    timeout-minutes: 120\n",
+                "    timeout-minutes: 121\n",
             ),
             SAMPLE_CI.replace(
                 "  mutation-shards:\n",

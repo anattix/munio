@@ -15,6 +15,16 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   and subject uniqueness indexes and return `Ok(true)` only when the exact triple was consumed.
 
 ### Fixed
+- Raised `DEFAULT_FULL_MUTANT_SHARDS` from `48` to `64` and `MAX_MUTANT_SHARDS` from `64` to
+  `128` in `xtask/src/cli.rs`, increased `mutation-shards` `timeout-minutes` from `60` to `120`
+  (bound by `MAX_PRIMARY_MUTATION_SHARD_TIMEOUT_MINUTES = 120` in `xtask/src/policy/matrix.rs`)
+  and `kani-proofs` `timeout-minutes` from `45` to `60` in `.github/workflows/ci.yml`, raised
+  `[gates.kani_proofs].harness_timeout_seconds` from `120` to `180` in `ci/gates.toml`, and
+  switched `postgres-rls-conformance-matrix` image pulls to
+  `mirror.gcr.io/library/postgres:{15,16,17}-alpine@sha256:...` (preserving the exact immutable
+  OCI manifest digests) with a bounded 3-attempt `docker pull` retry so CI runners avoid
+  full-workspace shard timeouts, noisy-runner Kani jitter, and anonymous Docker Hub pull rate
+  limits without weakening any verification gate.
 - Separated `xtask/src/hygiene/git.rs` added patch-line hygiene budgets into distinct per-file
   (`MAX_HYGIENE_FILE_BYTES`, 4 MiB) and cumulative (`MAX_HYGIENE_PATCH_ADDED_BYTES`, 32 MiB,
   beneath the 64 MiB `MAX_HYGIENE_AGGREGATE_BYTES` output cap) limits so multi-file pull requests

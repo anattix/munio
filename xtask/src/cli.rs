@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 /// Default round-robin shard count for diff-scoped pull request mutation runs.
 pub(crate) const DEFAULT_PR_MUTANT_SHARDS: u32 = 8;
 /// Default round-robin shard count for full-workspace mutation runs.
-pub(crate) const DEFAULT_FULL_MUTANT_SHARDS: u32 = 48;
+pub(crate) const DEFAULT_FULL_MUTANT_SHARDS: u32 = 64;
 /// Upper bound on round-robin mutation shards accepted by `xtask verify-mutants`.
-pub(crate) const MAX_MUTANT_SHARDS: u32 = 64;
+pub(crate) const MAX_MUTANT_SHARDS: u32 = 128;
 
 /// Parsed arguments for `xtask verify-mutants`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -781,7 +781,8 @@ mod tests {
         }
 
         assert_eq!(DEFAULT_PR_MUTANT_SHARDS, 8);
-        assert_eq!(DEFAULT_FULL_MUTANT_SHARDS, 48);
+        assert_eq!(DEFAULT_FULL_MUTANT_SHARDS, 64);
+        assert_eq!(MAX_MUTANT_SHARDS, 128);
         assert_eq!(
             parse_verify_mutants_args(&[], def),
             Ok(VerifyMutantsArgs {
@@ -792,7 +793,7 @@ mod tests {
                 plan_file: None,
                 expected_plan_digest: None,
                 pr_shards: 8,
-                full_shards: 48,
+                full_shards: 64,
             })
         );
         assert_eq!(
@@ -842,7 +843,7 @@ mod tests {
                     "--pr-shards",
                     "4",
                     "--full-shards",
-                    "64",
+                    "128",
                 ]),
                 def,
             ),
@@ -854,7 +855,7 @@ mod tests {
                 plan_file: None,
                 expected_plan_digest: None,
                 pr_shards: 4,
-                full_shards: 64,
+                full_shards: 128,
             })
         );
         assert_eq!(
@@ -1008,7 +1009,7 @@ mod tests {
                 "invalid-shard-count",
             ),
             (
-                vec_s(&["--plan", "--pr-shards", "65"]),
+                vec_s(&["--plan", "--pr-shards", "129"]),
                 "invalid-shard-count",
             ),
             (
@@ -1029,7 +1030,7 @@ mod tests {
                 "invalid-shard-count",
             ),
             (
-                vec_s(&["--plan", "--full-shards", "65"]),
+                vec_s(&["--plan", "--full-shards", "129"]),
                 "invalid-shard-count",
             ),
             (vec_s(&["--pr-shards", "4"]), "shard-count-requires-plan"),
