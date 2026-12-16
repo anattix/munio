@@ -845,6 +845,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "crates/munio-kernel/src/trust.rs",
         "crates/munio-policy/src/compiler.rs",
         "crates/munio-policy/src/compliance.rs",
+        "crates/munio-policy/src/crypto_adapter.rs",
         "crates/munio-policy/src/document.rs",
         "crates/munio-policy/src/error.rs",
         "crates/munio-policy/src/prune.rs",

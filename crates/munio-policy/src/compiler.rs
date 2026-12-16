@@ -281,14 +281,27 @@ impl AutoCorrectAuthorization {
 }
 
 /// Cryptographic verifier for signed [`AutoCorrectAuthorization`] records.
+///
+/// # Normative Authorization Contract
+///
+/// Production implementations MUST NOT merely accept any key in a global trusted-key set.
+/// Implementations MUST:
+/// 1. Authenticate `authorization.signature_bytes` cryptographically over `payload_digest`
+///    against the trusted public key(s) bound to `authorization.authorized_by`.
+/// 2. Verify that `authorization.authorized_by` is explicitly authorized to grant up to
+///    `authorization.max_mode` for `(authorization.tenant_id, authorization.scope_id)`.
+/// 3. Reject signatures minted for another role/domain, tenant, scope, or lower privilege tier.
+///
+/// See [`crate::crypto_adapter::PolicyCryptoVerifier`] for the reference `munio-crypto` adapter.
 pub trait AutoCorrectAuthorizationVerifier {
     /// Verify `authorization.signature_bytes` against `payload_digest` and the authorizing
-    /// principal's trusted signing key.
+    /// principal's trusted signing key and tenant/scope authorization grant.
     ///
     /// # Errors
     ///
     /// Returns [`PolicyError`] if signature verification fails or the authorizing principal is not
-    /// trusted to grant `AutoCorrect`.
+    /// authorized to grant `authorization.max_mode` for `(authorization.tenant_id,
+    /// authorization.scope_id)`.
     fn verify_authorization(
         &self,
         authorization: &AutoCorrectAuthorization,
@@ -2703,8 +2716,8 @@ mod tests {
     use super::*;
     use crate::document::{POLICY_CONTRACT_VERSION, PolicyLayer, ResourceSchemaPin};
     use crate::prune::{
-        InMemoryLedgerAnchorStore, LedgerFreshnessConstraint, OwnershipLedgerRecord,
-        OwnershipLedgerSnapshot, OwnershipLedgerVerifier,
+        InMemoryLedgerAnchorStore, OwnershipLedgerRecord, OwnershipLedgerSnapshot,
+        OwnershipLedgerVerifier,
     };
     use crate::scope::{ScopeKind, ScopeNode};
     use munio_crypto::digest::sha256;
@@ -2915,15 +2928,7 @@ mod tests {
         let payload_digest = snapshot.canonical_payload_digest()?;
         snapshot.signature_bytes = payload_digest.as_bytes().to_vec();
         let mut anchor_store = InMemoryLedgerAnchorStore::default();
-        anchor_store.register_anchor(
-            snapshot.tenant_id.clone(),
-            snapshot.target_scope_id.clone(),
-            snapshot.scope_family.clone(),
-            LedgerFreshnessConstraint {
-                min_epoch: 3,
-                expected_digest: payload_digest,
-            },
-        )?;
+        anchor_store.register_snapshot_anchor(&snapshot, &DigestLedgerVerifier)?;
         Ok(VerifiedOwnershipLedger::verify_against_store(
             &snapshot,
             &anchor_store,
@@ -3895,9 +3900,10 @@ mod tests {
                 .effective_settings
                 .get("audit.rules")
                 .map(|s| &s.effective_value),
+            // Ancestor enforced Union (tenant-root) is not widened by a deeper enforced
+            // descendant (site-hospital).
             Some(&PolicyValue::StringSet(BTreeSet::from([
-                "execve".to_owned(),
-                "openat".to_owned()
+                "execve".to_owned()
             ])))
         );
         assert_eq!(
@@ -4380,7 +4386,12 @@ mod tests {
             Err(PolicyError::MechanismOwnershipConflict { .. })
         ));
 
-        // OrderedLastWriter merge conflict (conflicting enforced values)
+        // OrderedLastWriter merge conflict (conflicting enforced values at the same shallowest depth)
+        let p0_peer = PrecedenceKey {
+            scope_depth: 0,
+            link_order: 2,
+            assignment_id: "a0-peer".to_owned(),
+        };
         let s_enf1 = mk(
             "k",
             PolicyValue::Int(1),
@@ -4409,7 +4420,7 @@ mod tests {
                 schema_pin: &pin_r1,
             },
             CollectedContribution {
-                precedence: p1.clone(),
+                precedence: p0_peer,
                 enforced: true,
                 policy_id: "pol.b",
                 policy_revision: 1,
@@ -6679,15 +6690,7 @@ mod tests {
         let snap_digest = snap.canonical_payload_digest()?;
         snap.signature_bytes = snap_digest.as_bytes().to_vec();
         let mut anchor_store = InMemoryLedgerAnchorStore::default();
-        anchor_store.register_anchor(
-            snap.tenant_id.clone(),
-            snap.target_scope_id.clone(),
-            snap.scope_family.clone(),
-            LedgerFreshnessConstraint {
-                min_epoch: 7,
-                expected_digest: snap_digest,
-            },
-        )?;
+        anchor_store.register_snapshot_anchor(&snap, &DigestLedgerVerifier)?;
         let verified_ledger = VerifiedOwnershipLedger::verify_against_store(
             &snap,
             &anchor_store,
@@ -10348,6 +10351,207 @@ mod tests {
             }),
             Err(PolicyError::MechanismOwnershipConflict { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn nested_enforced_assignments_honor_shallowest_authority_for_union_and_ordered_last_writer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let tree = sample_tree()?;
+        let schedule = DriftSchedule {
+            interval_seconds: 300,
+            jitter_bps: 500,
+        };
+
+        // Ancestor (depth 0, tenant-root) enforced Union allow-list MUST NOT be widened by a
+        // deeper enforced descendant (depth 2, site-1).
+        let rev_union_root = single_setting_rev(
+            "pol.allow.root",
+            1,
+            "allow.ports",
+            PolicyValue::StringSet(BTreeSet::from(["443".to_owned()])),
+            MergeOperator::Union,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "res.linux.fw",
+        )?;
+        let rev_union_site = single_setting_rev(
+            "pol.allow.site",
+            1,
+            "allow.ports",
+            PolicyValue::StringSet(BTreeSet::from(["22".to_owned(), "443".to_owned()])),
+            MergeOperator::Union,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "res.linux.fw",
+        )?;
+        // Ancestor enforced OrderedLastWriter wins over a deeper enforced descendant without
+        // causing a cross-depth conflict.
+        let rev_olw_root = single_setting_rev(
+            "pol.olw.root",
+            1,
+            "banner.text",
+            PolicyValue::Text("corp-enforced".to_owned()),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "res.linux.banner",
+        )?;
+        let rev_olw_site = single_setting_rev(
+            "pol.olw.site",
+            1,
+            "banner.text",
+            PolicyValue::Text("site-override-attempt".to_owned()),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "res.linux.banner",
+        )?;
+        // Restrictive operator (Intersection) preserves deeper enforced tightening.
+        let rev_inter_root = single_setting_rev(
+            "pol.inter.root",
+            1,
+            "ciphers.allowed",
+            PolicyValue::StringSet(BTreeSet::from([
+                "aes256-gcm".to_owned(),
+                "chacha20".to_owned(),
+            ])),
+            MergeOperator::Intersection,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "res.linux.ciphers",
+        )?;
+        let rev_inter_site = single_setting_rev(
+            "pol.inter.site",
+            1,
+            "ciphers.allowed",
+            PolicyValue::StringSet(BTreeSet::from(["aes256-gcm".to_owned()])),
+            MergeOperator::Intersection,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "res.linux.ciphers",
+        )?;
+
+        let mut revisions = BTreeMap::new();
+        for rev in [
+            rev_union_root,
+            rev_union_site,
+            rev_olw_root,
+            rev_olw_site,
+            rev_inter_root,
+            rev_inter_site,
+        ] {
+            revisions.insert((rev.policy_id.clone(), rev.revision), rev);
+        }
+
+        let assignments = vec![
+            PolicyAssignment {
+                assignment_id: "asgn.union.root".to_owned(),
+                tenant_id: tid.clone(),
+                scope_id: "tenant-root".to_owned(),
+                policy_id: "pol.allow.root".to_owned(),
+                policy_revision: 1,
+                link_order: 1,
+                enforced: true,
+                target_predicate: None,
+            },
+            PolicyAssignment {
+                assignment_id: "asgn.union.site".to_owned(),
+                tenant_id: tid.clone(),
+                scope_id: "site-hospital".to_owned(),
+                policy_id: "pol.allow.site".to_owned(),
+                policy_revision: 1,
+                link_order: 1,
+                enforced: true,
+                target_predicate: None,
+            },
+            PolicyAssignment {
+                assignment_id: "asgn.olw.root".to_owned(),
+                tenant_id: tid.clone(),
+                scope_id: "tenant-root".to_owned(),
+                policy_id: "pol.olw.root".to_owned(),
+                policy_revision: 1,
+                link_order: 2,
+                enforced: true,
+                target_predicate: None,
+            },
+            PolicyAssignment {
+                assignment_id: "asgn.olw.site".to_owned(),
+                tenant_id: tid.clone(),
+                scope_id: "site-hospital".to_owned(),
+                policy_id: "pol.olw.site".to_owned(),
+                policy_revision: 1,
+                link_order: 2,
+                enforced: true,
+                target_predicate: None,
+            },
+            PolicyAssignment {
+                assignment_id: "asgn.inter.root".to_owned(),
+                tenant_id: tid.clone(),
+                scope_id: "tenant-root".to_owned(),
+                policy_id: "pol.inter.root".to_owned(),
+                policy_revision: 1,
+                link_order: 3,
+                enforced: true,
+                target_predicate: None,
+            },
+            PolicyAssignment {
+                assignment_id: "asgn.inter.site".to_owned(),
+                tenant_id: tid.clone(),
+                scope_id: "site-hospital".to_owned(),
+                policy_id: "pol.inter.site".to_owned(),
+                policy_revision: 1,
+                link_order: 3,
+                enforced: true,
+                target_predicate: None,
+            },
+        ];
+
+        let compiled = compile_policy_plan(&PolicyCompileRequest {
+            tenant_id: tid,
+            plan_id: "plan.nested.enforced".to_owned(),
+            target_scope_id: "dev-01".to_owned(),
+            requested_mode: PolicyLifecycleMode::AuditStage,
+            compile_time_unix: 1_000,
+            auto_correct_authorization: None,
+            unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+            ownership_scope_family: None,
+            verified_ownership_ledger: None,
+            scope_tree: &tree,
+            assignments: &assignments,
+            revisions: &revisions,
+            pinned_schema_attributes: &BTreeSet::new(),
+            target_facts: &BTreeMap::new(),
+            partial_orders: &BTreeMap::new(),
+            prior_managed_settings: &[],
+            drift_schedule: schedule,
+        })?;
+
+        let union_res = compiled
+            .effective_settings()
+            .get("allow.ports")
+            .ok_or("missing allow.ports")?;
+        assert_eq!(
+            union_res.effective_value,
+            PolicyValue::StringSet(BTreeSet::from(["443".to_owned()]))
+        );
+        let olw_res = compiled
+            .effective_settings()
+            .get("banner.text")
+            .ok_or("missing banner.text")?;
+        assert_eq!(
+            olw_res.effective_value,
+            PolicyValue::Text("corp-enforced".to_owned())
+        );
+        let inter_res = compiled
+            .effective_settings()
+            .get("ciphers.allowed")
+            .ok_or("missing ciphers.allowed")?;
+        assert_eq!(
+            inter_res.effective_value,
+            PolicyValue::StringSet(BTreeSet::from(["aes256-gcm".to_owned()]))
+        );
         Ok(())
     }
 }

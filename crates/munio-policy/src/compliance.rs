@@ -227,9 +227,12 @@ pub struct DistributionRightsRecord {
     /// Issuance timestamp (Unix epoch seconds, must be `>= 1`) when this rights record takes
     /// effect.
     pub issued_at_epoch_seconds: u64,
-    /// Optional expiration timestamp (Unix epoch seconds, strictly greater than
-    /// `issued_at_epoch_seconds` when present; required for
-    /// [`DistributionMode::CustomerSuppliedAdapter`] packs).
+    /// Required finite expiration timestamp (Unix epoch seconds, strictly greater than
+    /// `issued_at_epoch_seconds` and within [`MAX_RIGHTS_TOKEN_LIFETIME_SECS`]).
+    ///
+    /// Every compliance pack (built-in and customer-supplied) requires a finite bounded lifetime
+    /// so admitted rights tokens cannot persist indefinitely without periodic re-review or
+    /// authoritative revocation checks via [`DistributionRightsRevocationChecker`].
     pub expires_at_epoch_seconds: Option<u64>,
     /// Whether verbatim third-party prose is legally redistributable under this record.
     pub third_party_prose_redistributable: bool,
@@ -316,19 +319,72 @@ impl DistributionRightsRecord {
     }
 }
 
+/// Maximum permitted lifetime (366 days in seconds) for any [`DistributionRightsRecord`] token.
+///
+/// Enforced for both built-in and customer-supplied compliance packs so admission tokens cannot
+/// remain valid indefinitely without re-review or revocation checks.
+pub const MAX_RIGHTS_TOKEN_LIFETIME_SECS: u64 = 366 * 86_400;
+
+/// Maximum permitted future clock skew (5 minutes in seconds) when validating evidence collection
+/// and OSCAL export generation timestamps against `now_epoch_seconds`.
+pub const MAX_EVIDENCE_CLOCK_SKEW_SECS: u64 = 300;
+
 /// Cryptographic verifier authenticating [`DistributionRightsRecord`] admission artifacts.
+///
+/// # Normative Authorization Contract
+///
+/// Production implementations MUST NOT merely accept any key in a global trusted-key set.
+/// Implementations MUST:
+/// 1. Authenticate `record.signature_bytes` cryptographically over `payload_digest` against the
+///    trusted public key(s) bound to `record.reviewed_by`.
+/// 2. Verify that `record.reviewed_by` is explicitly authorized to approve distribution rights
+///    for `(record.tenant_id, record.pack_id, record.framework_version, record.distribution_mode)`.
+///    In particular, a reviewer authorized only for a single tenant or built-in pack MUST NOT be
+///    accepted for another tenant or distribution mode.
+/// 3. Reject signatures minted for another role/domain, tenant, pack, or reviewer.
+///
+/// See [`crate::crypto_adapter::PolicyCryptoVerifier`] for the reference `munio-crypto` adapter.
 pub trait DistributionRightsVerifier {
-    /// Verify `signature_bytes` over `payload_digest` on behalf of `reviewed_by`.
+    /// Verify `record.signature_bytes` over `payload_digest` on behalf of `record.reviewed_by`
+    /// and enforce tenant/pack/mode reviewer authorization.
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError::ComplianceAdmissionDenied`] if the reviewer is unauthorized or the
-    /// cryptographic signature fails verification.
+    /// Returns [`PolicyError::ComplianceAdmissionDenied`] if the reviewer is unauthorized for
+    /// `(record.tenant_id, record.pack_id, record.framework_version, record.distribution_mode)`
+    /// or the cryptographic signature fails verification.
     fn verify_rights_signature(
         &self,
-        reviewed_by: &PrincipalId,
+        record: &DistributionRightsRecord,
         payload_digest: &Sha256Digest,
-        signature_bytes: &[u8],
+    ) -> Result<(), PolicyError>;
+}
+
+/// Authoritative revocation source consulted when admitting or using compliance pack rights
+/// tokens.
+///
+/// # Cache and Refresh Semantics
+///
+/// Production implementations MUST fail closed if the authoritative revocation source is
+/// unreachable or if a cached revocation list exceeds its configured freshness TTL. Withdrawals
+/// MUST take effect within the configured refresh interval (and immediately on synchronous
+/// checks), denying both revoked `rights_record_id` tokens and revoked `reviewed_by` principals
+/// for `(pack_id, tenant_id)`.
+pub trait DistributionRightsRevocationChecker {
+    /// Confirm that `rights_record_id` (approved by `reviewed_by` for `pack_id` and optional
+    /// `tenant_id`) has not been withdrawn as of `now_epoch_seconds`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::ComplianceAdmissionDenied`] if the rights record or reviewer has
+    /// been revoked, or if revocation freshness cannot be established (fail closed).
+    fn verify_not_revoked(
+        &self,
+        rights_record_id: &str,
+        pack_id: &str,
+        tenant_id: Option<&TenantId>,
+        reviewed_by: &PrincipalId,
+        now_epoch_seconds: u64,
     ) -> Result<(), PolicyError>;
 }
 
@@ -477,6 +533,7 @@ pub struct AdmittedCompliancePack {
     spec: &'static CompliancePackSpec,
     rights_record_id: String,
     tenant_id: Option<TenantId>,
+    reviewed_by: PrincipalId,
     issued_at_epoch_seconds: u64,
     expires_at_epoch_seconds: Option<u64>,
     third_party_prose_redistributable: bool,
@@ -527,6 +584,12 @@ impl AdmittedCompliancePack {
     #[must_use]
     pub const fn tenant_id(&self) -> Option<&TenantId> {
         self.tenant_id.as_ref()
+    }
+
+    /// Authenticated reviewing principal carried from the admitting [`DistributionRightsRecord`].
+    #[must_use]
+    pub const fn reviewed_by(&self) -> &PrincipalId {
+        &self.reviewed_by
     }
 
     /// Issuance timestamp (Unix epoch seconds) carried from the admitting
@@ -652,16 +715,18 @@ impl AdmittedCompliancePack {
         Ok(())
     }
 
-    /// Verify that this admission token remains active (admitted, not draft-blocked, not before
-    /// `issued_at_epoch_seconds`, and not expired) at `now_epoch_seconds`.
+    /// Verify that this admission token remains active (admitted, not draft-blocked, bounded
+    /// lifetime `<= MAX_RIGHTS_TOKEN_LIFETIME_SECS`, not before `issued_at_epoch_seconds`, and
+    /// not expired) at `now_epoch_seconds`.
     ///
     /// # Errors
     ///
     /// Returns [`PolicyError::ComplianceAdmissionDenied`] if the catalog status is not
     /// [`PackStatus::Admitted`], the distribution mode is
-    /// [`DistributionMode::DraftBlockedPendingRightsReview`], a customer-supplied pack lacks an
-    /// expiration timestamp, `issued_at_epoch_seconds == 0`, `now_epoch_seconds < issued_at`, or
-    /// `now_epoch_seconds >= exp` for a time-bounded rights record.
+    /// [`DistributionMode::DraftBlockedPendingRightsReview`], the token lacks a finite expiration
+    /// timestamp, `issued_at_epoch_seconds == 0`, `expires_at <= issued_at`, lifetime exceeds
+    /// [`MAX_RIGHTS_TOKEN_LIFETIME_SECS`], `now_epoch_seconds < issued_at`, or
+    /// `now_epoch_seconds >= exp`.
     pub fn verify_active_at(&self, now_epoch_seconds: u64) -> Result<(), PolicyError> {
         if !is_spec_admissible(self.spec) {
             return Err(PolicyError::ComplianceAdmissionDenied(format!(
@@ -675,12 +740,22 @@ impl AdmittedCompliancePack {
                 self.rights_record_id, self.spec.pack_id
             )));
         }
-        if self.spec.distribution_mode == DistributionMode::CustomerSuppliedAdapter
-            && self.expires_at_epoch_seconds.is_none()
-        {
+        let Some(exp) = self.expires_at_epoch_seconds else {
             return Err(PolicyError::ComplianceAdmissionDenied(format!(
-                "customer-supplied compliance pack `{}` requires a finite expiration timestamp",
+                "compliance pack `{}` requires a finite expiration timestamp",
                 self.spec.pack_id
+            )));
+        };
+        if exp <= self.issued_at_epoch_seconds {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "rights record `{}` for pack `{}` has expiration {exp} not after issuance {}",
+                self.rights_record_id, self.spec.pack_id, self.issued_at_epoch_seconds
+            )));
+        }
+        if exp - self.issued_at_epoch_seconds > MAX_RIGHTS_TOKEN_LIFETIME_SECS {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "rights record `{}` for pack `{}` exceeds maximum bounded lifetime of {} seconds",
+                self.rights_record_id, self.spec.pack_id, MAX_RIGHTS_TOKEN_LIFETIME_SECS
             )));
         }
         if now_epoch_seconds < self.issued_at_epoch_seconds {
@@ -689,21 +764,35 @@ impl AdmittedCompliancePack {
                 self.rights_record_id, self.spec.pack_id, self.issued_at_epoch_seconds
             )));
         }
-        if let Some(exp) = self.expires_at_epoch_seconds {
-            if exp <= self.issued_at_epoch_seconds {
-                return Err(PolicyError::ComplianceAdmissionDenied(format!(
-                    "rights record `{}` for pack `{}` has expiration {exp} not after issuance {}",
-                    self.rights_record_id, self.spec.pack_id, self.issued_at_epoch_seconds
-                )));
-            }
-            if now_epoch_seconds >= exp {
-                return Err(PolicyError::ComplianceAdmissionDenied(format!(
-                    "rights record `{}` for pack `{}` expired at epoch {exp}",
-                    self.rights_record_id, self.spec.pack_id
-                )));
-            }
+        if now_epoch_seconds >= exp {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "rights record `{}` for pack `{}` expired at epoch {exp}",
+                self.rights_record_id, self.spec.pack_id
+            )));
         }
         Ok(())
+    }
+
+    /// Verify that this admission token is both active at `now_epoch_seconds` and not withdrawn
+    /// according to an authoritative [`DistributionRightsRevocationChecker`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`Self::verify_active_at`] or
+    /// [`DistributionRightsRevocationChecker::verify_not_revoked`].
+    pub fn verify_active_with_revocation(
+        &self,
+        now_epoch_seconds: u64,
+        revocation_checker: &dyn DistributionRightsRevocationChecker,
+    ) -> Result<(), PolicyError> {
+        self.verify_active_at(now_epoch_seconds)?;
+        revocation_checker.verify_not_revoked(
+            &self.rights_record_id,
+            self.spec.pack_id,
+            self.tenant_id.as_ref(),
+            &self.reviewed_by,
+            now_epoch_seconds,
+        )
     }
 }
 
@@ -808,11 +897,21 @@ pub fn admit_compliance_pack(
             rights.record_id
         )));
     }
-    if spec.distribution_mode == DistributionMode::CustomerSuppliedAdapter
-        && rights.expires_at_epoch_seconds.is_none()
-    {
+    let Some(exp) = rights.expires_at_epoch_seconds else {
         return Err(PolicyError::ComplianceAdmissionDenied(format!(
-            "customer-supplied compliance pack `{pack_id}` requires an expiring rights record"
+            "compliance pack `{pack_id}` requires an expiring rights record"
+        )));
+    };
+    if exp <= rights.issued_at_epoch_seconds {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "rights record `{}` expiration {exp} must exceed issued_at_epoch_seconds {}",
+            rights.record_id, rights.issued_at_epoch_seconds
+        )));
+    }
+    if exp - rights.issued_at_epoch_seconds > MAX_RIGHTS_TOKEN_LIFETIME_SECS {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "rights record `{}` exceeds maximum bounded lifetime of {} seconds",
+            rights.record_id, MAX_RIGHTS_TOKEN_LIFETIME_SECS
         )));
     }
     if now_epoch_seconds < rights.issued_at_epoch_seconds {
@@ -821,27 +920,15 @@ pub fn admit_compliance_pack(
             rights.record_id, rights.issued_at_epoch_seconds
         )));
     }
-    if let Some(exp) = rights.expires_at_epoch_seconds {
-        if exp <= rights.issued_at_epoch_seconds {
-            return Err(PolicyError::ComplianceAdmissionDenied(format!(
-                "rights record `{}` expiration {exp} must exceed issued_at_epoch_seconds {}",
-                rights.record_id, rights.issued_at_epoch_seconds
-            )));
-        }
-        if now_epoch_seconds >= exp {
-            return Err(PolicyError::ComplianceAdmissionDenied(format!(
-                "rights record `{}` expired at epoch {exp}",
-                rights.record_id
-            )));
-        }
+    if now_epoch_seconds >= exp {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "rights record `{}` expired at epoch {exp}",
+            rights.record_id
+        )));
     }
 
     let payload_digest = rights.canonical_payload_digest()?;
-    rights_verifier.verify_rights_signature(
-        &rights.reviewed_by,
-        &payload_digest,
-        &rights.signature_bytes,
-    )?;
+    rights_verifier.verify_rights_signature(rights, &payload_digest)?;
 
     let (inspected_control_manifest_digest, inspected_control_ids, contains_third_party_prose) =
         compute_pack_control_manifest(pack_id, spec.framework_version, pack_controls)?;
@@ -867,12 +954,39 @@ pub fn admit_compliance_pack(
         spec,
         rights_record_id: rights.record_id.clone(),
         tenant_id: rights.tenant_id.clone(),
+        reviewed_by: rights.reviewed_by.clone(),
         issued_at_epoch_seconds: rights.issued_at_epoch_seconds,
         expires_at_epoch_seconds: rights.expires_at_epoch_seconds,
         third_party_prose_redistributable: rights.third_party_prose_redistributable,
         inspected_control_manifest_digest,
         inspected_control_ids,
     })
+}
+
+/// Admit a compliance pack and additionally confirm via `revocation_checker` that neither the
+/// rights record nor its reviewer has been withdrawn at `now_epoch_seconds`.
+///
+/// # Errors
+///
+/// Propagates errors from [`admit_compliance_pack`] and
+/// [`AdmittedCompliancePack::verify_active_with_revocation`].
+pub fn admit_compliance_pack_with_revocation(
+    pack_id: &str,
+    rights_record: Option<&DistributionRightsRecord>,
+    rights_verifier: &dyn DistributionRightsVerifier,
+    revocation_checker: &dyn DistributionRightsRevocationChecker,
+    now_epoch_seconds: u64,
+    pack_controls: &[PackControlContent<'_>],
+) -> Result<AdmittedCompliancePack, PolicyError> {
+    let admitted = admit_compliance_pack(
+        pack_id,
+        rights_record,
+        rights_verifier,
+        now_epoch_seconds,
+        pack_controls,
+    )?;
+    admitted.verify_active_with_revocation(now_epoch_seconds, revocation_checker)?;
+    Ok(admitted)
 }
 
 /// Maximum number of compliance checks admitted in a single bounded OSCAL `1.2.0` export bundle.
@@ -1275,34 +1389,25 @@ const fn days_in_month(year: u32, month: u32) -> u32 {
     }
 }
 
-/// Validate a strict canonical RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|±HH:MM)`),
-/// matching `munio-evidence`'s calendar and offset rules.
-fn is_valid_rfc3339_timestamp(raw: &str) -> bool {
+/// Parse a strict canonical RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|±HH:MM)`) into
+/// non-negative Unix UTC epoch seconds.
+///
+/// Rejects `-00:00` (RFC 3339 section 4.3 unknown local offset) because compliance evidence and
+/// OSCAL exports require a known UTC instant; `Z` and `+00:00` are accepted.
+fn parse_rfc3339_utc_seconds(raw: &str) -> Option<u64> {
     let b = raw.as_bytes();
     if b.len() < 20 {
-        return false;
+        return None;
     }
     if b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
-        return false;
+        return None;
     }
-    let Some(year) = parse_ascii_digits(&b[0..4]) else {
-        return false;
-    };
-    let Some(month) = parse_ascii_digits(&b[5..7]) else {
-        return false;
-    };
-    let Some(day) = parse_ascii_digits(&b[8..10]) else {
-        return false;
-    };
-    let Some(hour) = parse_ascii_digits(&b[11..13]) else {
-        return false;
-    };
-    let Some(minute) = parse_ascii_digits(&b[14..16]) else {
-        return false;
-    };
-    let Some(second) = parse_ascii_digits(&b[17..19]) else {
-        return false;
-    };
+    let year = parse_ascii_digits(&b[0..4])?;
+    let month = parse_ascii_digits(&b[5..7])?;
+    let day = parse_ascii_digits(&b[8..10])?;
+    let hour = parse_ascii_digits(&b[11..13])?;
+    let minute = parse_ascii_digits(&b[14..16])?;
+    let second = parse_ascii_digits(&b[17..19])?;
     if !(1970..=9999).contains(&year)
         || !(1..=12).contains(&month)
         || day == 0
@@ -1311,7 +1416,7 @@ fn is_valid_rfc3339_timestamp(raw: &str) -> bool {
         || minute > 59
         || second > 59
     {
-        return false;
+        return None;
     }
     let mut rest = &b[19..];
     if let Some(after_dot) = rest.strip_prefix(b".") {
@@ -1320,32 +1425,31 @@ fn is_valid_rfc3339_timestamp(raw: &str) -> bool {
             .take_while(|byte| byte.is_ascii_digit())
             .count();
         if frac_len == 0 || frac_len > 9 {
-            return false;
+            return None;
         }
         rest = &after_dot[frac_len..];
     }
     let offset_seconds: i64 = match rest {
         b"Z" => 0,
         [sign @ (b'+' | b'-'), h0, h1, b':', m0, m1] => {
-            let Some(off_h) = parse_ascii_digits(&[*h0, *h1]) else {
-                return false;
-            };
-            let Some(off_m) = parse_ascii_digits(&[*m0, *m1]) else {
-                return false;
-            };
+            let off_h = parse_ascii_digits(&[*h0, *h1])?;
+            let off_m = parse_ascii_digits(&[*m0, *m1])?;
             if off_h > 23 || off_m > 59 {
-                return false;
+                return None;
+            }
+            if *sign == b'-' && off_h == 0 && off_m == 0 {
+                return None;
             }
             let mag = i64::from(off_h) * 3_600 + i64::from(off_m) * 60;
             if *sign == b'+' { mag } else { -mag }
         }
-        _ => return false,
+        _ => return None,
     };
     let days = days_from_unix_epoch(i64::from(year), i64::from(month), i64::from(day));
     let local_secs =
         days * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second);
     let utc_secs = local_secs - offset_seconds;
-    utc_secs >= 0
+    u64::try_from(utc_secs).ok()
 }
 
 /// Validate a canonical lowercase RFC 4122 version 4 or version 5 UUID as required by NIST OSCAL
@@ -1650,11 +1754,17 @@ pub fn project_evidence_02_compliance_assessment(
             .or_default()
             .extend(cw.inspected_control_ids().iter().map(String::as_str));
     }
-    if !is_valid_rfc3339_timestamp(&input.collected_at_rfc3339) {
+    let Some(collected_epoch) = parse_rfc3339_utc_seconds(&input.collected_at_rfc3339) else {
         return Err(PolicyError::InvalidIdentifier {
             field: "collected_at_rfc3339",
             value: input.collected_at_rfc3339.clone(),
         });
+    };
+    if collected_epoch > now_epoch_seconds.saturating_add(MAX_EVIDENCE_CLOCK_SKEW_SECS) {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "compliance check `{}` collected_at_rfc3339 exceeds now_epoch_seconds + {}s skew",
+            input.record_id, MAX_EVIDENCE_CLOCK_SKEW_SECS
+        )));
     }
     if input.mappings.is_empty() {
         return Err(PolicyError::ComplianceAdmissionDenied(
@@ -1900,6 +2010,114 @@ fn canonicalize_oscal_document(doc: &JsonValue) -> Result<String, PolicyError> {
     doc.to_canonical_string().map_err(PolicyError::Mcj1)
 }
 
+fn compute_check_content_digest_hex(
+    chk: &ComplianceCheckInput,
+    sorted_mappings: &[&ControlMapping],
+) -> Result<String, PolicyError> {
+    let mapping_values: Vec<JsonValue> = sorted_mappings
+        .iter()
+        .map(|m| {
+            let mut obj = BTreeMap::new();
+            obj.insert(
+                "control_id".to_owned(),
+                JsonValue::String(m.control_id.clone()),
+            );
+            obj.insert(
+                "framework".to_owned(),
+                JsonValue::String(m.framework.clone()),
+            );
+            obj.insert(
+                "framework_version".to_owned(),
+                JsonValue::String(m.framework_version.clone()),
+            );
+            obj.insert(
+                "mapping_version".to_owned(),
+                JsonValue::String(m.mapping_version.clone()),
+            );
+            JsonValue::Object(obj)
+        })
+        .collect();
+    let mut obj = BTreeMap::new();
+    obj.insert(
+        "asset_id".to_owned(),
+        JsonValue::String(chk.asset_id.clone()),
+    );
+    obj.insert(
+        "check_id".to_owned(),
+        JsonValue::String(chk.check_id.clone()),
+    );
+    obj.insert(
+        "collected_at_rfc3339".to_owned(),
+        JsonValue::String(chk.collected_at_rfc3339.clone()),
+    );
+    obj.insert("mappings".to_owned(), JsonValue::Array(mapping_values));
+    obj.insert("pack_id".to_owned(), JsonValue::String(chk.pack_id.clone()));
+    obj.insert(
+        "pack_version".to_owned(),
+        JsonValue::String(chk.pack_version.clone()),
+    );
+    obj.insert(
+        "policy_revision_digest".to_owned(),
+        JsonValue::String(chk.policy_revision_digest.to_hex()),
+    );
+    obj.insert(
+        "record_id".to_owned(),
+        JsonValue::String(chk.record_id.clone()),
+    );
+    obj.insert(
+        "status".to_owned(),
+        JsonValue::String(chk.status.evaluation_detail().to_owned()),
+    );
+    obj.insert(
+        "tenant_id".to_owned(),
+        JsonValue::String(chk.tenant_id.as_str().to_owned()),
+    );
+    let canonical = JsonValue::Object(obj)
+        .to_canonical_string()
+        .map_err(PolicyError::Mcj1)?;
+    Ok(try_sha256_domain(
+        DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256_TAG,
+        canonical.as_bytes(),
+    )
+    .map_err(PolicyError::Digest)?
+    .to_hex())
+}
+
+fn compute_export_content_digest_hex(
+    tenant_id: &TenantId,
+    generated_at_rfc3339: &str,
+    check_content_digests: &[String],
+) -> Result<String, PolicyError> {
+    let mut obj = BTreeMap::new();
+    obj.insert(
+        "check_content_digests".to_owned(),
+        JsonValue::Array(
+            check_content_digests
+                .iter()
+                .cloned()
+                .map(JsonValue::String)
+                .collect(),
+        ),
+    );
+    obj.insert(
+        "generated_at_rfc3339".to_owned(),
+        JsonValue::String(generated_at_rfc3339.to_owned()),
+    );
+    obj.insert(
+        "tenant_id".to_owned(),
+        JsonValue::String(tenant_id.as_str().to_owned()),
+    );
+    let canonical = JsonValue::Object(obj)
+        .to_canonical_string()
+        .map_err(PolicyError::Mcj1)?;
+    Ok(try_sha256_domain(
+        DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256_TAG,
+        canonical.as_bytes(),
+    )
+    .map_err(PolicyError::Digest)?
+    .to_hex())
+}
+
 /// Export compliance check results into a deterministic, schema-valid NIST OSCAL `1.2.0`
 /// `assessment-results` canonical JSON document paired with its companion `assessment-plan`
 /// document.
@@ -1913,6 +2131,13 @@ fn canonicalize_oscal_document(doc: &JsonValue) -> Result<String, PolicyError> {
 /// [`MAX_MAPPINGS_PER_CHECK`] mappings per check, and aggregate MCJ-1 canonicalization budgets
 /// ([`MCJ1_MAX_NODES`] JSON nodes and [`MCJ1_MAX_STRING_BYTES`] cumulative UTF-8 string bytes,
 /// enforced up front via [`PolicyError::BoundExceeded`]).
+///
+/// Document, result, observation, finding, and back-matter resource UUIDs are deterministically
+/// derived via RFC 4122 v5 from `export_id`, `tenant_id`, and canonical content digests so
+/// identical inputs remain reproducible while any content mutation under a reused `export_id`
+/// yields fresh OSCAL UUIDs (preventing silent document identity aliasing). The caller-supplied
+/// `export_id` is preserved in `assessment-results.metadata.props["export-request-id"]`, while
+/// `inventory-items` subject UUIDs remain stable per `(tenant_id, asset_id)`.
 ///
 /// Internal referential integrity is self-contained and schema-conformant against official NIST
 /// OSCAL `1.2.0` JSON schemas:
@@ -1930,7 +2155,9 @@ fn canonicalize_oscal_document(doc: &JsonValue) -> Result<String, PolicyError> {
 /// # Errors
 ///
 /// Returns [`PolicyError`] if `export_id` is not a valid RFC 4122 v4/v5 UUID, `tenant_id` is nil,
-/// timestamps are not strict RFC 3339 (non-negative UTC epoch), `checks` is empty or exceeds
+/// timestamps are not strict RFC 3339 (non-negative UTC epoch, rejecting `-00:00`),
+/// `generated_at_rfc3339` exceeds `now_epoch_seconds + MAX_EVIDENCE_CLOCK_SKEW_SECS`, any check's
+/// `collected_at_rfc3339` is later than `generated_at_rfc3339`, `checks` is empty or exceeds
 /// [`MAX_OSCAL_EXPORT_CHECKS`], any check's `mappings` is empty, contains duplicates, or exceeds
 /// [`MAX_MAPPINGS_PER_CHECK`], any pack token is expired at `now_epoch_seconds`, any check's pack,
 /// version, or mapping `(framework, framework_version)` is not admitted by `admitted_packs`, any
@@ -1956,11 +2183,16 @@ pub fn export_oscal_1_2_assessment_results(
             value: tenant_id.as_str().to_owned(),
         });
     }
-    if !is_valid_rfc3339_timestamp(generated_at_rfc3339) {
+    let Some(generated_epoch) = parse_rfc3339_utc_seconds(generated_at_rfc3339) else {
         return Err(PolicyError::InvalidIdentifier {
             field: "generated_at_rfc3339",
             value: generated_at_rfc3339.to_owned(),
         });
+    };
+    if generated_epoch > now_epoch_seconds.saturating_add(MAX_EVIDENCE_CLOCK_SKEW_SECS) {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "OSCAL export generated_at_rfc3339 `{generated_at_rfc3339}` exceeds caller clock {now_epoch_seconds} by more than {MAX_EVIDENCE_CLOCK_SKEW_SECS}s"
+        )));
     }
     if checks.is_empty() {
         return Err(PolicyError::ComplianceAdmissionDenied(
@@ -1998,6 +2230,7 @@ pub fn export_oscal_1_2_assessment_results(
 
     let mut observations = Vec::with_capacity(sorted_checks.len());
     let mut findings = Vec::with_capacity(sorted_checks.len());
+    let mut check_content_digests = Vec::with_capacity(sorted_checks.len());
     let mut seen_record_ids = BTreeSet::new();
     let mut reviewed_controls_by_framework: BTreeMap<(String, String), BTreeSet<String>> =
         BTreeMap::new();
@@ -2047,11 +2280,17 @@ pub fn export_oscal_1_2_assessment_results(
                 admitted.framework_version()
             )));
         }
-        if !is_valid_rfc3339_timestamp(&chk.collected_at_rfc3339) {
+        let Some(collected_epoch) = parse_rfc3339_utc_seconds(&chk.collected_at_rfc3339) else {
             return Err(PolicyError::InvalidIdentifier {
                 field: "collected_at_rfc3339",
                 value: chk.collected_at_rfc3339.clone(),
             });
+        };
+        if collected_epoch > generated_epoch {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "compliance check `{}` collected_at_rfc3339 `{}` is later than export generated_at_rfc3339 `{generated_at_rfc3339}`",
+                chk.record_id, chk.collected_at_rfc3339
+            )));
         }
         if chk.mappings.is_empty() {
             return Err(PolicyError::ComplianceAdmissionDenied(format!(
@@ -2067,7 +2306,7 @@ pub fn export_oscal_1_2_assessment_results(
             });
         }
         let sorted_mappings = canonicalize_control_mappings(&chk.mappings, &chk.record_id)?;
-        for m in sorted_mappings {
+        for m in &sorted_mappings {
             for (field, val) in [
                 ("mappings.framework", m.framework.as_str()),
                 ("mappings.framework_version", m.framework_version.as_str()),
@@ -2120,9 +2359,15 @@ pub fn export_oscal_1_2_assessment_results(
             )));
         }
 
+        let check_content_digest_hex = compute_check_content_digest_hex(chk, &sorted_mappings)?;
         let obs_uuid = derive_oscal_uuid(
             "observation",
-            &[export_id, tenant_id.as_str(), chk.record_id.as_str()],
+            &[
+                export_id,
+                tenant_id.as_str(),
+                chk.record_id.as_str(),
+                &check_content_digest_hex,
+            ],
         )?;
         let subject_uuid =
             derive_oscal_uuid("subject", &[tenant_id.as_str(), chk.asset_id.as_str()])?;
@@ -2131,8 +2376,14 @@ pub fn export_oscal_1_2_assessment_results(
             .or_insert_with(|| chk.asset_id.clone());
         let finding_uuid = derive_oscal_uuid(
             "finding",
-            &[export_id, tenant_id.as_str(), chk.record_id.as_str()],
+            &[
+                export_id,
+                tenant_id.as_str(),
+                chk.record_id.as_str(),
+                &check_content_digest_hex,
+            ],
         )?;
+        check_content_digests.push(check_content_digest_hex);
 
         let mut subject = BTreeMap::new();
         subject.insert("subject-uuid".to_owned(), JsonValue::String(subject_uuid));
@@ -2379,9 +2630,28 @@ pub fn export_oscal_1_2_assessment_results(
         objectives_and_methods.push(JsonValue::Object(local_objective));
     }
 
+    // Bind all document-level OSCAL UUIDs to both caller export_id and canonical content digest
+    // so identical inputs stay deterministic while content mutations under a reused export_id
+    // never alias document, result, or back-matter identities.
+    let export_content_digest_hex = compute_export_content_digest_hex(
+        &tenant_id,
+        generated_at_rfc3339,
+        &check_content_digests,
+    )?;
+    let ar_uuid = derive_oscal_uuid(
+        "assessment-results",
+        &[export_id, tenant_id.as_str(), &export_content_digest_hex],
+    )?;
+
     // Build companion NIST OSCAL 1.2.0 `assessment-plan` document referenced by `import-ap`.
-    let ap_uuid = derive_oscal_uuid("assessment-plan", &[export_id, tenant_id.as_str()])?;
-    let ssp_res_uuid = derive_oscal_uuid("ssp-resource", &[export_id, tenant_id.as_str()])?;
+    let ap_uuid = derive_oscal_uuid(
+        "assessment-plan",
+        &[export_id, tenant_id.as_str(), &export_content_digest_hex],
+    )?;
+    let ssp_res_uuid = derive_oscal_uuid(
+        "ssp-resource",
+        &[export_id, tenant_id.as_str(), &export_content_digest_hex],
+    )?;
     let mut ap_metadata = BTreeMap::new();
     ap_metadata.insert(
         "title".to_owned(),
@@ -2403,7 +2673,7 @@ pub fn export_oscal_1_2_assessment_results(
         "props".to_owned(),
         JsonValue::Array(vec![
             oscal_prop("tenant-id", tenant_id.as_str().to_owned()),
-            oscal_prop("assessment-results-uuid", export_id.to_owned()),
+            oscal_prop("assessment-results-uuid", ar_uuid.clone()),
         ]),
     );
 
@@ -2427,7 +2697,7 @@ pub fn export_oscal_1_2_assessment_results(
     ssp_rlink.insert(
         "href".to_owned(),
         JsonValue::String(format!(
-            "urn:munio:system-scope:{}:{export_id}",
+            "urn:munio:system-scope:{}:{ar_uuid}",
             tenant_id.as_str()
         )),
     );
@@ -2444,7 +2714,7 @@ pub fn export_oscal_1_2_assessment_results(
     ssp_resource.insert(
         "description".to_owned(),
         JsonValue::String(format!(
-            "Logical system security plan scope reference for tenant {} ({export_id}).",
+            "Logical system security plan scope reference for tenant {} ({ar_uuid}).",
             tenant_id.as_str()
         )),
     );
@@ -2452,7 +2722,7 @@ pub fn export_oscal_1_2_assessment_results(
         "props".to_owned(),
         JsonValue::Array(vec![
             oscal_prop("tenant-id", tenant_id.as_str().to_owned()),
-            oscal_prop("assessment-results-uuid", export_id.to_owned()),
+            oscal_prop("assessment-results-uuid", ar_uuid.clone()),
         ]),
     );
     ssp_resource.insert(
@@ -2492,7 +2762,10 @@ pub fn export_oscal_1_2_assessment_results(
         try_sha256(assessment_plan_canonical_json.as_bytes()).map_err(PolicyError::Digest)?;
 
     // Build `assessment-results` referencing the companion `assessment-plan` via `back-matter`.
-    let ap_res_uuid = derive_oscal_uuid("ap-resource", &[export_id, tenant_id.as_str()])?;
+    let ap_res_uuid = derive_oscal_uuid(
+        "ap-resource",
+        &[export_id, tenant_id.as_str(), &export_content_digest_hex],
+    )?;
     let mut metadata = BTreeMap::new();
     metadata.insert(
         "title".to_owned(),
@@ -2512,7 +2785,10 @@ pub fn export_oscal_1_2_assessment_results(
     );
     metadata.insert(
         "props".to_owned(),
-        JsonValue::Array(vec![oscal_prop("tenant-id", tenant_id.as_str().to_owned())]),
+        JsonValue::Array(vec![
+            oscal_prop("tenant-id", tenant_id.as_str().to_owned()),
+            oscal_prop("export-request-id", export_id.to_owned()),
+        ]),
     );
 
     let mut import_ap = BTreeMap::new();
@@ -2533,7 +2809,10 @@ pub fn export_oscal_1_2_assessment_results(
         JsonValue::Array(inventory_items),
     );
 
-    let result_uuid = derive_oscal_uuid("result", &[export_id, tenant_id.as_str()])?;
+    let result_uuid = derive_oscal_uuid(
+        "result",
+        &[export_id, tenant_id.as_str(), &export_content_digest_hex],
+    )?;
     let mut result_entry = BTreeMap::new();
     result_entry.insert("uuid".to_owned(), JsonValue::String(result_uuid));
     result_entry.insert(
@@ -2619,7 +2898,7 @@ pub fn export_oscal_1_2_assessment_results(
     );
 
     let mut ar = BTreeMap::new();
-    ar.insert("uuid".to_owned(), JsonValue::String(export_id.to_owned()));
+    ar.insert("uuid".to_owned(), JsonValue::String(ar_uuid));
     ar.insert("metadata".to_owned(), JsonValue::Object(metadata));
     ar.insert("import-ap".to_owned(), JsonValue::Object(import_ap));
     ar.insert(
@@ -2691,23 +2970,25 @@ mod tests {
     impl DistributionRightsVerifier for KeyedRightsVerifier {
         fn verify_rights_signature(
             &self,
-            reviewed_by: &PrincipalId,
+            record: &DistributionRightsRecord,
             payload_digest: &Sha256Digest,
-            signature_bytes: &[u8],
         ) -> Result<(), PolicyError> {
-            if reviewed_by != &self.authorized_reviewer {
+            if record.reviewed_by != self.authorized_reviewer {
                 return Err(PolicyError::ComplianceAdmissionDenied(format!(
-                    "unauthorized rights reviewer `{reviewed_by}`"
+                    "unauthorized rights reviewer `{}`",
+                    record.reviewed_by
                 )));
             }
             let mut input = Vec::with_capacity(
-                self.secret.len() + reviewed_by.as_str().len() + payload_digest.as_bytes().len(),
+                self.secret.len()
+                    + record.reviewed_by.as_str().len()
+                    + payload_digest.as_bytes().len(),
             );
             input.extend_from_slice(self.secret);
-            input.extend_from_slice(reviewed_by.as_str().as_bytes());
+            input.extend_from_slice(record.reviewed_by.as_str().as_bytes());
             input.extend_from_slice(payload_digest.as_bytes());
             let expected = sha256(&input);
-            if signature_bytes != expected.as_bytes() {
+            if record.signature_bytes != expected.as_bytes() {
                 return Err(PolicyError::ComplianceAdmissionDenied(
                     "distribution rights record signature verification failed".to_owned(),
                 ));
@@ -2876,9 +3157,9 @@ mod tests {
     const EXPORT_UUID_2: &str = "bbbbbbbb-bbbb-4bbb-9bbb-bbbbbbbbbbbb";
     const EXPORT_UUID_3: &str = "cccccccc-cccc-5ccc-accc-cccccccccccc";
     const EXPORT_UUID_ALL: &str = "dddddddd-dddd-4ddd-bddd-dddddddddddd";
-    const TEST_ISSUED_EPOCH: u64 = 1_600_000_000;
-    const TEST_NOW_EPOCH: u64 = 1_750_000_000;
-    const TEST_EXPIRY_EPOCH: u64 = 2_000_000_000;
+    const TEST_ISSUED_EPOCH: u64 = 1_790_000_000;
+    const TEST_NOW_EPOCH: u64 = 1_797_400_000;
+    const TEST_EXPIRY_EPOCH: u64 = 1_820_000_000;
 
     fn require_json_obj<'a>(
         map: &'a BTreeMap<String, JsonValue>,
@@ -2949,21 +3230,24 @@ mod tests {
         assert_eq!(root.len(), 1);
         let ar = require_json_obj(&root, "assessment-results")?;
         let ar_uuid = require_json_str(ar, "uuid")?;
-        assert_eq!(ar_uuid, expected_export_id);
         assert!(is_valid_oscal_uuid(ar_uuid));
 
         let metadata = require_json_obj(ar, "metadata")?;
         assert!(!require_json_str(metadata, "title")?.is_empty());
-        assert!(is_valid_rfc3339_timestamp(require_json_str(
-            metadata,
-            "last-modified"
-        )?));
+        assert!(parse_rfc3339_utc_seconds(require_json_str(metadata, "last-modified")?).is_some());
         assert_eq!(
             require_json_str(metadata, "version")?,
             EVIDENCE_SCHEMA_VERSION
         );
         assert_eq!(require_json_str(metadata, "oscal-version")?, OSCAL_VERSION);
-        let _ = validate_oscal_props(require_json_arr(metadata, "props")?, &["tenant-id"])?;
+        let meta_props = validate_oscal_props(
+            require_json_arr(metadata, "props")?,
+            &["tenant-id", "export-request-id"],
+        )?;
+        assert_eq!(
+            meta_props.get("export-request-id").map(String::as_str),
+            Some(expected_export_id)
+        );
 
         let import_ap = require_json_obj(ar, "import-ap")?;
         let import_ap_href = require_json_str(import_ap, "href")?;
@@ -3010,7 +3294,7 @@ mod tests {
         assert!(is_valid_oscal_uuid(require_json_str(res, "uuid")?));
         assert!(!require_json_str(res, "title")?.is_empty());
         assert!(!require_json_str(res, "description")?.is_empty());
-        assert!(is_valid_rfc3339_timestamp(require_json_str(res, "start")?));
+        assert!(parse_rfc3339_utc_seconds(require_json_str(res, "start")?).is_some());
         let _ = validate_oscal_props(require_json_arr(res, "props")?, &["tenant-id"])?;
 
         let res_local_defs = require_json_obj(res, "local-definitions")?;
@@ -3068,10 +3352,7 @@ mod tests {
             assert!(obs_uuids.insert(obs_uuid.to_owned()));
             assert!(!require_json_str(obs, "title")?.is_empty());
             assert!(!require_json_str(obs, "description")?.is_empty());
-            assert!(is_valid_rfc3339_timestamp(require_json_str(
-                obs,
-                "collected"
-            )?));
+            assert!(parse_rfc3339_utc_seconds(require_json_str(obs, "collected")?).is_some());
             let methods = require_json_arr(obs, "methods")?;
             assert_eq!(methods, &[JsonValue::String("EXAMINE".to_owned())]);
             let subjects = require_json_arr(obs, "subjects")?;
@@ -3220,6 +3501,16 @@ mod tests {
         );
         let ap_meta = require_json_obj(ap, "metadata")?;
         assert_eq!(require_json_str(ap_meta, "oscal-version")?, OSCAL_VERSION);
+        let ap_meta_props = validate_oscal_props(
+            require_json_arr(ap_meta, "props")?,
+            &["tenant-id", "assessment-results-uuid"],
+        )?;
+        assert_eq!(
+            ap_meta_props
+                .get("assessment-results-uuid")
+                .map(String::as_str),
+            Some(ar_uuid)
+        );
         let import_ssp = require_json_obj(ap, "import-ssp")?;
         let Some(ssp_res_ref_uuid) = require_json_str(import_ssp, "href")?.strip_prefix('#') else {
             return Err("import-ssp.href must reference a back-matter resource fragment".into());
@@ -3232,6 +3523,14 @@ mod tests {
             return Err("assessment-plan back-matter resource must be an object".into());
         };
         assert_eq!(require_json_str(ssp_res, "uuid")?, ssp_res_ref_uuid);
+        let ssp_props = validate_oscal_props(
+            require_json_arr(ssp_res, "props")?,
+            &["tenant-id", "assessment-results-uuid"],
+        )?;
+        assert_eq!(
+            ssp_props.get("assessment-results-uuid").map(String::as_str),
+            Some(ar_uuid)
+        );
         let _ = require_json_obj(ap, "local-definitions")?;
         let _ = require_json_obj(ap, "reviewed-controls")?;
         Ok(())
@@ -3263,14 +3562,14 @@ mod tests {
             pack_id,
             "ID-only technical reference mapping",
             rev,
-            Some(2_000_000_000),
+            Some(TEST_EXPIRY_EPOCH),
             false,
         )?;
         Ok(admit_compliance_pack(
             pack_id,
             Some(&rights),
             &verifier,
-            1_700_000_000,
+            TEST_NOW_EPOCH,
             &ID_ONLY_CONTROLS,
         )?)
     }
@@ -3296,7 +3595,7 @@ mod tests {
             "hds-referentiel",
             "ID-only technical reference mapping",
             rev.clone(),
-            Some(2_000_000_000),
+            Some(TEST_EXPIRY_EPOCH),
             false,
         )?;
 
@@ -3305,22 +3604,23 @@ mod tests {
             "hds-referentiel",
             Some(&hds_rights),
             &verifier,
-            1_700_000_000,
+            TEST_NOW_EPOCH,
             &ID_ONLY_CONTROLS,
         )?;
         assert_eq!(admitted.pack_id(), "hds-referentiel");
         assert_eq!(admitted.framework(), "HDS");
         assert_eq!(admitted.framework_version(), "2.0");
         assert_eq!(admitted.rights_record_id(), "rights-hds-2026");
-        assert_eq!(admitted.expires_at_epoch_seconds(), Some(2_000_000_000));
+        assert_eq!(admitted.reviewed_by(), &rev);
+        assert_eq!(admitted.expires_at_epoch_seconds(), Some(TEST_EXPIRY_EPOCH));
         assert!(!admitted.third_party_prose_redistributable());
-        assert!(admitted.verify_active_at(1_999_999_999).is_ok());
+        assert!(admitted.verify_active_at(TEST_EXPIRY_EPOCH - 1).is_ok());
         assert!(matches!(
-            admitted.verify_active_at(2_000_000_000),
+            admitted.verify_active_at(TEST_EXPIRY_EPOCH),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
         assert!(matches!(
-            admitted.verify_active_at(2_000_000_001),
+            admitted.verify_active_at(TEST_EXPIRY_EPOCH + 1),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
         assert_eq!(admitted.spec().status, PackStatus::Admitted);
@@ -3336,7 +3636,7 @@ mod tests {
             "hds-referentiel",
             "ID-only technical reference mapping",
             rev.clone(),
-            Some(2_000_000_000),
+            Some(TEST_EXPIRY_EPOCH),
             false,
             &ws_base_controls,
         )?;
@@ -3349,7 +3649,7 @@ mod tests {
                 "hds-referentiel",
                 Some(&ws_rights),
                 &verifier,
-                1_700_000_000,
+                TEST_NOW_EPOCH,
                 &ws_only_controls,
             )
             .is_ok()
@@ -3365,7 +3665,7 @@ mod tests {
                 "hds-referentiel",
                 Some(&hds_rights),
                 &verifier,
-                1_700_000_000,
+                TEST_NOW_EPOCH,
                 &bad_ctrl,
             ),
             Err(PolicyError::InvalidIdentifier {
@@ -3382,7 +3682,7 @@ mod tests {
             "hds-referentiel",
             "ID-only technical reference mapping",
             rev.clone(),
-            Some(2_000_000_000),
+            Some(TEST_EXPIRY_EPOCH),
             false,
             &PROSE_CONTROLS,
         )?;
@@ -3391,7 +3691,7 @@ mod tests {
                 "hds-referentiel",
                 Some(&hds_prose_rights),
                 &verifier,
-                1_700_000_000,
+                TEST_NOW_EPOCH,
                 &PROSE_CONTROLS,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
@@ -3407,7 +3707,7 @@ mod tests {
                 "hds-referentiel",
                 Some(&unsigned_rights),
                 &verifier,
-                1_700_000_000,
+                TEST_NOW_EPOCH,
                 &ID_ONLY_CONTROLS,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
@@ -3421,7 +3721,7 @@ mod tests {
                 "hds-referentiel",
                 Some(&tampered_basis),
                 &verifier,
-                1_700_000_000,
+                TEST_NOW_EPOCH,
                 &ID_ONLY_CONTROLS,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
@@ -3435,7 +3735,7 @@ mod tests {
                 "hds-referentiel",
                 Some(&tampered_prose_flag),
                 &verifier,
-                1_700_000_000,
+                TEST_NOW_EPOCH,
                 &ID_ONLY_CONTROLS,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
@@ -3449,7 +3749,7 @@ mod tests {
                 "hds-referentiel",
                 Some(&tampered_expiry),
                 &verifier,
-                1_700_000_000,
+                TEST_NOW_EPOCH,
                 &ID_ONLY_CONTROLS,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
@@ -3462,7 +3762,7 @@ mod tests {
             "hds-referentiel",
             "ID-only technical reference mapping",
             other_reviewer,
-            Some(2_000_000_000),
+            Some(TEST_EXPIRY_EPOCH),
             false,
         )?;
         assert!(matches!(
@@ -3470,7 +3770,7 @@ mod tests {
                 "hds-referentiel",
                 Some(&untrusted_rights),
                 &verifier,
-                1_700_000_000,
+                TEST_NOW_EPOCH,
                 &ID_ONLY_CONTROLS,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
@@ -3482,7 +3782,7 @@ mod tests {
                 "hds-referentiel",
                 Some(&hds_rights),
                 &verifier,
-                2_000_000_000,
+                TEST_EXPIRY_EPOCH,
                 &ID_ONLY_CONTROLS,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
@@ -3495,7 +3795,7 @@ mod tests {
             "bsi-grundschutz",
             "pending",
             rev,
-            None,
+            Some(TEST_EXPIRY_EPOCH),
             false,
         )?;
         assert!(matches!(
@@ -3503,7 +3803,7 @@ mod tests {
                 "bsi-grundschutz",
                 Some(&bsi_rights),
                 &verifier,
-                1_700_000_000,
+                TEST_NOW_EPOCH,
                 &ID_ONLY_CONTROLS,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
@@ -3620,7 +3920,7 @@ mod tests {
                 PermittedClaimTemplate::TechnicalControlAlignment,
                 false,
                 None,
-                2_000_000_000,
+                TEST_EXPIRY_EPOCH,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
@@ -3631,9 +3931,10 @@ mod tests {
         let forged_draft = AdmittedCompliancePack {
             spec: bsi_spec,
             rights_record_id: "forged-bsi".to_owned(),
+            reviewed_by: reviewer()?,
             tenant_id: None,
-            issued_at_epoch_seconds: 1_600_000_000,
-            expires_at_epoch_seconds: Some(2_000_000_000),
+            issued_at_epoch_seconds: TEST_ISSUED_EPOCH,
+            expires_at_epoch_seconds: Some(TEST_EXPIRY_EPOCH),
             third_party_prose_redistributable: false,
             inspected_control_manifest_digest: Sha256Digest::from_bytes([0x11; 32]),
             inspected_control_ids: BTreeSet::new(),
@@ -4013,7 +4314,7 @@ mod tests {
             "nist-800-53",
             "Public domain NIST",
             rev.clone(),
-            None,
+            Some(TEST_EXPIRY_EPOCH),
             true,
         )?;
         assert!(matches!(
@@ -4035,7 +4336,7 @@ mod tests {
             "disa-stig",
             "Public domain NIST",
             rev.clone(),
-            None,
+            Some(TEST_EXPIRY_EPOCH),
             true,
         )?;
         assert!(matches!(
@@ -4054,7 +4355,7 @@ mod tests {
             "nist-800-53",
             "   ",
             rev.clone(),
-            None,
+            Some(TEST_EXPIRY_EPOCH),
             true,
         )?;
         assert!(matches!(
@@ -4073,7 +4374,7 @@ mod tests {
             "nist-800-53",
             "Public domain NIST",
             rev.clone(),
-            None,
+            Some(TEST_EXPIRY_EPOCH),
             true,
             &PROSE_CONTROLS,
         )?;
@@ -4093,7 +4394,7 @@ mod tests {
             "nist-800-53",
             "Public domain NIST",
             rev,
-            None,
+            Some(TEST_EXPIRY_EPOCH),
             false,
             &PROSE_CONTROLS,
         )?;
@@ -4840,13 +5141,15 @@ mod tests {
             "2000-02-29T00:00:00+00:00",
         ] {
             assert!(
-                is_valid_rfc3339_timestamp(valid),
+                parse_rfc3339_utc_seconds(valid).is_some(),
                 "expected valid RFC 3339 timestamp: {valid}"
             );
         }
 
-        // Reject each single-position separator, range, calendar, fractional, and offset violation.
+        // Reject each single-position separator, range, calendar, fractional, and offset violation
+        // (including RFC 3339 unknown-local-offset `-00:00`).
         for invalid in [
+            "2026-12-14T10:00:00-00:00",
             "1970-01-01T00:00:59+00:01",
             "1970-01-01T01:01:00+01:02",
             "1970-01-01T01:01:59+01:02",
@@ -4880,7 +5183,7 @@ mod tests {
             "2026-04-30T00:00:00+00:ab",
         ] {
             assert!(
-                !is_valid_rfc3339_timestamp(invalid),
+                parse_rfc3339_utc_seconds(invalid).is_none(),
                 "expected invalid RFC 3339 timestamp: {invalid}"
             );
         }
@@ -5234,7 +5537,7 @@ mod tests {
             "hds-referentiel",
             "Explicit redistribution authorization",
             rev,
-            None,
+            Some(TEST_EXPIRY_EPOCH),
             true,
         )?;
         let redist_token = admit_compliance_pack(
@@ -5629,9 +5932,10 @@ mod tests {
         let synthetic_token = AdmittedCompliancePack {
             spec: &SYNTHETIC_DRAFT_MODE_SPEC,
             rights_record_id: "rights-synthetic".to_owned(),
+            reviewed_by: reviewer()?,
             tenant_id: None,
             issued_at_epoch_seconds: TEST_ISSUED_EPOCH,
-            expires_at_epoch_seconds: None,
+            expires_at_epoch_seconds: Some(TEST_EXPIRY_EPOCH),
             third_party_prose_redistributable: false,
             inspected_control_manifest_digest: admitted_ab.inspected_control_manifest_digest(),
             inspected_control_ids: admitted_ab.inspected_control_ids().clone(),
@@ -6010,6 +6314,7 @@ mod tests {
         let bad_csa_no_tenant = AdmittedCompliancePack {
             spec: cis_spec,
             rights_record_id: "rights-bad-csa-1".to_owned(),
+            reviewed_by: rev,
             tenant_id: None,
             issued_at_epoch_seconds: TEST_ISSUED_EPOCH,
             expires_at_epoch_seconds: Some(TEST_EXPIRY_EPOCH),
@@ -6252,6 +6557,374 @@ mod tests {
                 ..
             })
         ));
+        Ok(())
+    }
+
+    struct DenyListRevocationChecker {
+        revoked_records: BTreeSet<String>,
+        revoked_reviewers: BTreeSet<String>,
+    }
+
+    impl DistributionRightsRevocationChecker for DenyListRevocationChecker {
+        fn verify_not_revoked(
+            &self,
+            rights_record_id: &str,
+            _pack_id: &str,
+            _tenant_id: Option<&TenantId>,
+            reviewed_by: &PrincipalId,
+            _now_epoch_seconds: u64,
+        ) -> Result<(), PolicyError> {
+            if self.revoked_records.contains(rights_record_id) {
+                return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                    "rights record `{rights_record_id}` has been revoked"
+                )));
+            }
+            if self.revoked_reviewers.contains(reviewed_by.as_str()) {
+                return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                    "rights reviewer `{reviewed_by}` has been revoked"
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn bounded_rights_lifetime_revocation_temporal_consistency_and_content_bound_oscal_uuids()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rev = reviewer()?;
+        let verifier = KeyedRightsVerifier::new(rev.clone());
+
+        // Built-in packs require finite expiry bounded to MAX_RIGHTS_TOKEN_LIFETIME_SECS.
+        let unbounded_builtin = signed_rights(
+            &verifier,
+            "rights-hds-unbounded",
+            "hds-referentiel",
+            "ID-only technical reference mapping",
+            rev.clone(),
+            None,
+            false,
+        )?;
+        assert!(matches!(
+            admit_compliance_pack(
+                "hds-referentiel",
+                Some(&unbounded_builtin),
+                &verifier,
+                TEST_NOW_EPOCH,
+                &ID_ONLY_CONTROLS,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        let exact_max_lifetime = signed_rights(
+            &verifier,
+            "rights-hds-max-ttl",
+            "hds-referentiel",
+            "ID-only technical reference mapping",
+            rev.clone(),
+            Some(TEST_ISSUED_EPOCH + MAX_RIGHTS_TOKEN_LIFETIME_SECS),
+            false,
+        )?;
+        let max_ttl_token = admit_compliance_pack(
+            "hds-referentiel",
+            Some(&exact_max_lifetime),
+            &verifier,
+            TEST_NOW_EPOCH,
+            &ID_ONLY_CONTROLS,
+        )?;
+        assert!(max_ttl_token.verify_active_at(TEST_NOW_EPOCH).is_ok());
+
+        let over_max_lifetime = signed_rights(
+            &verifier,
+            "rights-hds-over-ttl",
+            "hds-referentiel",
+            "ID-only technical reference mapping",
+            rev.clone(),
+            Some(TEST_ISSUED_EPOCH + MAX_RIGHTS_TOKEN_LIFETIME_SECS + 1),
+            false,
+        )?;
+        assert!(matches!(
+            admit_compliance_pack(
+                "hds-referentiel",
+                Some(&over_max_lifetime),
+                &verifier,
+                TEST_NOW_EPOCH,
+                &ID_ONLY_CONTROLS,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let forged_long_ttl = AdmittedCompliancePack {
+            expires_at_epoch_seconds: Some(TEST_ISSUED_EPOCH + MAX_RIGHTS_TOKEN_LIFETIME_SECS + 1),
+            ..max_ttl_token.clone()
+        };
+        assert!(matches!(
+            forged_long_ttl.verify_active_at(TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Revocation hook enforcement at both admission and re-use.
+        let clean_revocations = DenyListRevocationChecker {
+            revoked_records: BTreeSet::new(),
+            revoked_reviewers: BTreeSet::new(),
+        };
+        let admitted_rev = admit_compliance_pack_with_revocation(
+            "hds-referentiel",
+            Some(&exact_max_lifetime),
+            &verifier,
+            &clean_revocations,
+            TEST_NOW_EPOCH,
+            &ID_ONLY_CONTROLS,
+        )?;
+        assert!(
+            admitted_rev
+                .verify_active_with_revocation(TEST_NOW_EPOCH, &clean_revocations)
+                .is_ok()
+        );
+
+        let revoked_record_checker = DenyListRevocationChecker {
+            revoked_records: ["rights-hds-max-ttl".to_owned()].into_iter().collect(),
+            revoked_reviewers: BTreeSet::new(),
+        };
+        assert!(matches!(
+            admit_compliance_pack_with_revocation(
+                "hds-referentiel",
+                Some(&exact_max_lifetime),
+                &verifier,
+                &revoked_record_checker,
+                TEST_NOW_EPOCH,
+                &ID_ONLY_CONTROLS,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(matches!(
+            admitted_rev.verify_active_with_revocation(TEST_NOW_EPOCH, &revoked_record_checker),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        let revoked_reviewer_checker = DenyListRevocationChecker {
+            revoked_records: BTreeSet::new(),
+            revoked_reviewers: [rev.as_str().to_owned()].into_iter().collect(),
+        };
+        assert!(matches!(
+            admitted_rev.verify_active_with_revocation(TEST_NOW_EPOCH, &revoked_reviewer_checker),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Temporal consistency & clock-skew bounds in Evidence 0.2 and OSCAL 1.2.0 exports.
+        let Some(collected_epoch) = parse_rfc3339_utc_seconds("2026-12-14T10:00:00Z") else {
+            return Err("valid timestamp must parse".into());
+        };
+        let Some(generated_epoch) = parse_rfc3339_utc_seconds("2026-12-14T10:05:00Z") else {
+            return Err("valid timestamp must parse".into());
+        };
+        assert_eq!(generated_epoch - collected_epoch, 300);
+
+        let base_check = ComplianceCheckInput {
+            record_id: "rec-temporal-01".to_owned(),
+            tenant_id: tenant_a(),
+            asset_id: "asset-temporal-01".to_owned(),
+            policy_revision_digest: sha256(b"rev-temporal"),
+            pack_id: "hds-referentiel".to_owned(),
+            pack_version: "2.0".to_owned(),
+            check_id: "HDS-TEMP-01".to_owned(),
+            collected_at_rfc3339: "2026-12-14T10:00:00Z".to_owned(),
+            signer: "agent-01".to_owned(),
+            signature_algorithm: "ml-dsa-65".to_owned(),
+            mappings: vec![ControlMapping {
+                framework: "HDS".to_owned(),
+                framework_version: "2.0".to_owned(),
+                control_id: "HDS-2.0-ENC-01".to_owned(),
+                mapping_version: "1.0".to_owned(),
+            }],
+            status: ComplianceCheckStatus::Pass,
+        };
+        // Exact skew boundary succeeds; +1s beyond MAX_EVIDENCE_CLOCK_SKEW_SECS fails closed.
+        assert!(
+            project_evidence_02_compliance_assessment(
+                &base_check,
+                &admitted_rev,
+                &[],
+                collected_epoch - MAX_EVIDENCE_CLOCK_SKEW_SECS,
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            project_evidence_02_compliance_assessment(
+                &base_check,
+                &admitted_rev,
+                &[],
+                collected_epoch - MAX_EVIDENCE_CLOCK_SKEW_SECS - 1,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_1,
+                tenant_a(),
+                "2026-12-14T10:05:00Z",
+                generated_epoch - MAX_EVIDENCE_CLOCK_SKEW_SECS,
+                std::slice::from_ref(&base_check),
+                std::slice::from_ref(&admitted_rev),
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_1,
+                tenant_a(),
+                "2026-12-14T10:05:00Z",
+                generated_epoch - MAX_EVIDENCE_CLOCK_SKEW_SECS - 1,
+                std::slice::from_ref(&base_check),
+                std::slice::from_ref(&admitted_rev),
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        // collected == generated succeeds; collected > generated fails closed.
+        assert!(
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_1,
+                tenant_a(),
+                "2026-12-14T10:00:00Z",
+                TEST_NOW_EPOCH,
+                std::slice::from_ref(&base_check),
+                std::slice::from_ref(&admitted_rev),
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_1,
+                tenant_a(),
+                "2026-12-14T09:59:59Z",
+                TEST_NOW_EPOCH,
+                std::slice::from_ref(&base_check),
+                std::slice::from_ref(&admitted_rev),
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        // Unknown-local-offset `-00:00` rejected on both collected and generated timestamps.
+        let neg_zero_check = ComplianceCheckInput {
+            collected_at_rfc3339: "2026-12-14T10:00:00-00:00".to_owned(),
+            ..base_check.clone()
+        };
+        assert!(matches!(
+            project_evidence_02_compliance_assessment(
+                &neg_zero_check,
+                &admitted_rev,
+                &[],
+                TEST_NOW_EPOCH,
+            ),
+            Err(PolicyError::InvalidIdentifier {
+                field: "collected_at_rfc3339",
+                ..
+            })
+        ));
+        assert!(matches!(
+            export_oscal_1_2_assessment_results(
+                EXPORT_UUID_1,
+                tenant_a(),
+                "2026-12-14T10:05:00-00:00",
+                TEST_NOW_EPOCH,
+                std::slice::from_ref(&base_check),
+                std::slice::from_ref(&admitted_rev),
+            ),
+            Err(PolicyError::InvalidIdentifier {
+                field: "generated_at_rfc3339",
+                ..
+            })
+        ));
+
+        // Content-bound OSCAL UUID derivation prevents silent identity aliasing on reused export_id,
+        // while keeping inventory subject UUIDs stable across exports.
+        let bundle_pass = export_oscal_1_2_assessment_results(
+            EXPORT_UUID_1,
+            tenant_a(),
+            "2026-12-14T10:05:00Z",
+            TEST_NOW_EPOCH,
+            std::slice::from_ref(&base_check),
+            std::slice::from_ref(&admitted_rev),
+        )?;
+        let mutated_check = ComplianceCheckInput {
+            status: ComplianceCheckStatus::Fail,
+            ..base_check
+        };
+        let bundle_fail = export_oscal_1_2_assessment_results(
+            EXPORT_UUID_1,
+            tenant_a(),
+            "2026-12-14T10:05:00Z",
+            TEST_NOW_EPOCH,
+            std::slice::from_ref(&mutated_check),
+            std::slice::from_ref(&admitted_rev),
+        )?;
+        assert_valid_oscal_1_2_bundle(&bundle_pass, EXPORT_UUID_1, 1)?;
+        assert_valid_oscal_1_2_bundle(&bundle_fail, EXPORT_UUID_1, 1)?;
+
+        type ExtractedOscalUuids = [String; 8];
+        let extract_uuids = |bundle: &OscalExportBundle| -> Result<
+            ExtractedOscalUuids,
+            Box<dyn std::error::Error>,
+        > {
+            let JsonValue::Object(root) = mcj1::parse(&bundle.canonical_json)? else {
+                return Err("ar root object".into());
+            };
+            let ar = require_json_obj(&root, "assessment-results")?;
+            let ar_uuid = require_json_str(ar, "uuid")?.to_owned();
+            let JsonValue::Object(res) = &require_json_arr(ar, "results")?[0] else {
+                return Err("result object".into());
+            };
+            let result_uuid = require_json_str(res, "uuid")?.to_owned();
+            let JsonValue::Object(obs) = &require_json_arr(res, "observations")?[0] else {
+                return Err("obs object".into());
+            };
+            let obs_uuid = require_json_str(obs, "uuid")?.to_owned();
+            let JsonValue::Object(subj) = &require_json_arr(obs, "subjects")?[0] else {
+                return Err("subj object".into());
+            };
+            let subj_uuid = require_json_str(subj, "subject-uuid")?.to_owned();
+            let JsonValue::Object(finding) = &require_json_arr(res, "findings")?[0] else {
+                return Err("finding object".into());
+            };
+            let finding_uuid = require_json_str(finding, "uuid")?.to_owned();
+            let JsonValue::Object(ap_res) =
+                &require_json_arr(require_json_obj(ar, "back-matter")?, "resources")?[0]
+            else {
+                return Err("ap resource object".into());
+            };
+            let ap_res_uuid = require_json_str(ap_res, "uuid")?.to_owned();
+
+            let JsonValue::Object(ap_root) = mcj1::parse(&bundle.assessment_plan_canonical_json)?
+            else {
+                return Err("ap root object".into());
+            };
+            let ap = require_json_obj(&ap_root, "assessment-plan")?;
+            let ap_uuid = require_json_str(ap, "uuid")?.to_owned();
+            let JsonValue::Object(ssp_res) =
+                &require_json_arr(require_json_obj(ap, "back-matter")?, "resources")?[0]
+            else {
+                return Err("ssp resource object".into());
+            };
+            let ssp_res_uuid = require_json_str(ssp_res, "uuid")?.to_owned();
+            Ok([
+                ar_uuid,
+                ap_uuid,
+                ssp_res_uuid,
+                ap_res_uuid,
+                result_uuid,
+                obs_uuid,
+                finding_uuid,
+                subj_uuid,
+            ])
+        };
+
+        let [ar1, ap1, ssp1, apres1, res1, obs1, fnd1, subj1] = extract_uuids(&bundle_pass)?;
+        let [ar2, ap2, ssp2, apres2, res2, obs2, fnd2, subj2] = extract_uuids(&bundle_fail)?;
+        assert_ne!(ar1, ar2);
+        assert_ne!(ap1, ap2);
+        assert_ne!(ssp1, ssp2);
+        assert_ne!(apres1, apres2);
+        assert_ne!(res1, res2);
+        assert_ne!(obs1, obs2);
+        assert_ne!(fnd1, fnd2);
+        assert_eq!(subj1, subj2);
         Ok(())
     }
 }

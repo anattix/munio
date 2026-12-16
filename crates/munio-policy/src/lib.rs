@@ -19,6 +19,9 @@
 //! - [`compliance`]: Fourteen-pack compliance catalog, distribution-rights admission, ID-only
 //!   third-party prose guard, permitted claim templates, longest-wins retention/legal-hold
 //!   arbitration, Evidence `0.2` projections, and deterministic OSCAL `1.2.x` export.
+//! - [`crypto_adapter`]: Reference `munio-crypto` verifier adapter (`PolicyCryptoVerifier`)
+//!   implementing all five policy cryptographic verifier ports with strict role separation and
+//!   per-authority grant authorization.
 //!
 //! # Example
 //!
@@ -41,6 +44,7 @@
 
 pub mod compiler;
 pub mod compliance;
+pub mod crypto_adapter;
 pub mod document;
 pub mod error;
 pub mod prune;

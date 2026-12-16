@@ -36,13 +36,27 @@ pub const MAX_PRUNE_OBJECTS: usize = 2048;
 pub const MAX_ANCESTOR_GENERATIONS: usize = 64;
 
 /// Cryptographic verifier for authenticated ownership ledger snapshots.
+///
+/// # Normative Authorization Contract
+///
+/// Production implementations MUST NOT merely accept any key in a global trusted-key set.
+/// Implementations MUST:
+/// 1. Authenticate `ledger.signature_bytes` cryptographically over `canonical_payload_digest`
+///    against the trusted public key(s) bound to `ledger.signer`.
+/// 2. Verify that `ledger.signer` is explicitly authorized to attest ownership ledger snapshots
+///    for `(ledger.tenant_id, ledger.target_scope_id, ledger.scope_family)`.
+/// 3. Reject signatures minted for another role/domain, tenant, target scope, or scope family.
+///
+/// See [`crate::crypto_adapter::PolicyCryptoVerifier`] for the reference `munio-crypto` adapter.
 pub trait OwnershipLedgerVerifier {
-    /// Verify the authenticity and freshness of `ledger` over its canonical payload digest.
+    /// Verify the authenticity, authorization, and freshness of `ledger` over its canonical
+    /// payload digest.
     ///
     /// # Errors
     ///
     /// Returns [`PolicyError::PrunePreconditionUncertain`] if the signature is missing, invalid,
-    /// from an untrusted signer, or fails freshness verification.
+    /// from an untrusted or unauthorized signer for `(ledger.tenant_id, ledger.target_scope_id,
+    /// ledger.scope_family)`, or fails freshness verification.
     fn verify_ledger(
         &self,
         ledger: &OwnershipLedgerSnapshot,
@@ -61,6 +75,9 @@ pub struct CompleteScopeDeclaration {
     pub scope_family: String,
     /// Explicit owning authority / policy root identifier.
     pub owner: String,
+    /// Canonical signer identifier binding the declaration authenticity proof to an authorized
+    /// key for `(tenant_id, target_scope_id, scope_family, owner)`.
+    pub signer: String,
     /// Monotonic desired-scope generation (`>= 1`) pinned by [`DesiredScopeAnchorStore`].
     pub desired_generation: u64,
     /// Canonical policy identifier that produced this desired-state declaration.
@@ -82,11 +99,11 @@ impl CompleteScopeDeclaration {
     /// Compute the domain-separated canonical MCJ-1 SHA-256 digest of this desired-state
     /// declaration.
     ///
-    /// Commits to `tenant_id`, `target_scope_id`, `scope_family`, `owner`, `desired_generation`,
-    /// `policy_id`, `policy_revision`, `policy_content_digest`, `bound_ledger_epoch`, `complete`,
-    /// and the full sorted map of `desired_objects` so [`plan_three_way_prune`] and
-    /// [`PrunePlan::validate_apply_cas`] can fail closed whenever desired state has been
-    /// superseded or replayed from an older generation.
+    /// Commits to `tenant_id`, `target_scope_id`, `scope_family`, `owner`, `signer`,
+    /// `desired_generation`, `policy_id`, `policy_revision`, `policy_content_digest`,
+    /// `bound_ledger_epoch`, `complete`, and the full sorted map of `desired_objects` so
+    /// [`plan_three_way_prune`] and [`PrunePlan::validate_apply_cas`] can fail closed whenever
+    /// desired state has been superseded or replayed from an older generation.
     ///
     /// # Errors
     ///
@@ -117,6 +134,12 @@ impl CompleteScopeDeclaration {
             return Err(PolicyError::InvalidIdentifier {
                 field: "desired.owner",
                 value: self.owner.clone(),
+            });
+        }
+        if !is_canonical_identifier(&self.signer) {
+            return Err(PolicyError::InvalidIdentifier {
+                field: "desired.signer",
+                value: self.signer.clone(),
             });
         }
         if self.desired_generation == 0 {
@@ -166,6 +189,7 @@ impl CompleteScopeDeclaration {
             JsonValue::String(self.scope_family.clone()),
         );
         root.insert("owner".to_owned(), JsonValue::String(self.owner.clone()));
+        root.insert("signer".to_owned(), JsonValue::String(self.signer.clone()));
         root.insert(
             "desired_generation".to_owned(),
             JsonValue::String(self.desired_generation.to_string()),
@@ -197,14 +221,28 @@ impl CompleteScopeDeclaration {
 }
 
 /// Cryptographic verifier authenticating a complete desired-state declaration (`D`).
+///
+/// # Normative Authorization Contract
+///
+/// Production implementations MUST NOT merely accept any key in a global trusted-key set.
+/// Implementations MUST:
+/// 1. Authenticate `signature_bytes` cryptographically over `canonical_digest` against the
+///    trusted public key(s) bound to `desired.signer`.
+/// 2. Verify that `desired.signer` is explicitly authorized to declare complete desired state
+///    for `(desired.tenant_id, desired.target_scope_id, desired.scope_family, desired.owner)`.
+/// 3. Reject signatures minted for another role/domain, tenant, owner, target scope, or scope
+///    family.
+///
+/// See [`crate::crypto_adapter::PolicyCryptoVerifier`] for the reference `munio-crypto` adapter.
 pub trait DesiredScopeVerifier {
-    /// Verify the authenticity and completeness attestation of `desired` over its
-    /// domain-separated `canonical_digest`.
+    /// Verify the authenticity, owner/scope authorization, and completeness attestation of
+    /// `desired` over its domain-separated `canonical_digest`.
     ///
     /// # Errors
     ///
     /// Returns [`PolicyError::PrunePreconditionUncertain`] if the signature is missing, invalid,
-    /// or issued by an untrusted authority.
+    /// or issued by an untrusted or unauthorized authority for `(desired.tenant_id,
+    /// desired.target_scope_id, desired.scope_family, desired.owner)`.
     fn verify_desired_scope(
         &self,
         desired: &CompleteScopeDeclaration,
@@ -262,6 +300,12 @@ impl VerifiedScopeDeclaration {
     pub const fn canonical_digest(&self) -> Sha256Digest {
         self.canonical_digest
     }
+
+    /// Authenticated signer identifier bound inside [`Self::declaration`].
+    #[must_use]
+    pub fn signer(&self) -> &str {
+        &self.declaration.signer
+    }
 }
 
 /// Authoritative freshness anchor pinned by [`DesiredScopeAnchorStore`] to reject replayed or
@@ -288,6 +332,14 @@ pub struct DesiredScopeFreshnessAnchor {
 /// Keyed by `(tenant_id, target_scope_id, scope_family, owner)` so an older still-valid signed
 /// [`VerifiedScopeDeclaration`] can never be replayed after a newer desired generation has been
 /// committed.
+///
+/// # Durability and Trusted Freshness Bootstrap
+///
+/// Authenticating a signed [`CompleteScopeDeclaration`] alone cannot prove that an empty or
+/// freshly recreated store is not being replayed an older still-valid declaration after store
+/// replacement. Production deployments MUST back this trait with durable, rollback-resistant
+/// persistent storage (for example, replicated database or WAL-backed floor storage) and seed
+/// initial anchors exclusively through an audited trusted-bootstrap boundary.
 pub trait DesiredScopeAnchorStore {
     /// Load the current authoritative desired-scope freshness anchor for
     /// `(tenant_id, target_scope_id, scope_family, owner)`.
@@ -308,19 +360,25 @@ pub trait DesiredScopeAnchorStore {
     /// Atomically advance the stored desired-scope freshness anchor for
     /// `(tenant_id, target_scope_id, scope_family, owner)` from `expected` to `next`.
     ///
+    /// Callers SHOULD prefer [`Self::advance_verified_declaration`] so desired-anchor advances are
+    /// derived directly from an authenticated [`VerifiedScopeDeclaration`].
+    ///
     /// Implementations must enforce exact equality on `expected`, strictly monotonic
     /// `desired_generation` advancement (`next.desired_generation > expected.desired_generation`),
     /// non-decreasing `bound_ledger_epoch` (`next.bound_ledger_epoch >= expected.bound_ledger_epoch`),
     /// unchanged `policy_id` (`next.policy_id == expected.policy_id`; cross-policy migration requires
-    /// an explicit administrative transition outside routine CAS), and non-decreasing
-    /// `policy_revision` (`next.policy_revision >= expected.policy_revision`).
+    /// an explicit administrative transition outside routine CAS), non-decreasing `policy_revision`
+    /// (`next.policy_revision >= expected.policy_revision`), and immutable revision content
+    /// (`next.policy_revision == expected.policy_revision` implies
+    /// `next.policy_content_digest == expected.policy_content_digest`).
     ///
     /// # Errors
     ///
     /// Returns [`PolicyError::InvalidIdentifier`] on invalid identifiers,
     /// [`PolicyError::PrunePreconditionUncertain`] if no anchor exists or `next` has zero counters,
-    /// or [`PolicyError::PruneApplyConflict`] if `expected` disagrees with the live anchor or
-    /// monotonicity is violated.
+    /// or [`PolicyError::PruneApplyConflict`] if `expected` disagrees with the live anchor,
+    /// `policy_content_digest` changes without advancing `policy_revision`, or monotonicity is
+    /// violated.
     fn compare_and_swap_desired_anchor(
         &mut self,
         tenant_id: &TenantId,
@@ -330,6 +388,66 @@ pub trait DesiredScopeAnchorStore {
         expected: &DesiredScopeFreshnessAnchor,
         next: &DesiredScopeFreshnessAnchor,
     ) -> Result<(), PolicyError>;
+
+    /// Atomically advance the stored desired-scope freshness anchor from `expected` to the anchor
+    /// derived from an authenticated [`VerifiedScopeDeclaration`].
+    ///
+    /// Preferred over raw [`Self::compare_and_swap_desired_anchor`] so callers always supply an
+    /// authenticated declaration rather than hand-constructed anchor digests.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`Self::compare_and_swap_desired_anchor`].
+    fn advance_verified_declaration(
+        &mut self,
+        expected: &DesiredScopeFreshnessAnchor,
+        verified: &VerifiedScopeDeclaration,
+    ) -> Result<DesiredScopeFreshnessAnchor, PolicyError> {
+        let decl = verified.declaration();
+        let next = DesiredScopeFreshnessAnchor {
+            desired_generation: decl.desired_generation,
+            expected_digest: verified.canonical_digest(),
+            policy_id: decl.policy_id.clone(),
+            policy_revision: decl.policy_revision,
+            policy_content_digest: decl.policy_content_digest,
+            bound_ledger_epoch: decl.bound_ledger_epoch,
+        };
+        self.compare_and_swap_desired_anchor(
+            &decl.tenant_id,
+            &decl.target_scope_id,
+            &decl.scope_family,
+            &decl.owner,
+            expected,
+            &next,
+        )?;
+        Ok(next)
+    }
+}
+
+/// Explicit authority witness marking the trusted integration boundary authorized to seed an
+/// empty freshness anchor store from an authoritative durable source.
+///
+/// Authenticating a signed snapshot or declaration alone cannot prove that a newly initialized
+/// store is not being replayed an older valid snapshot after store loss or replacement.
+/// Production deployments MUST back [`OwnershipLedgerAnchorStore`] and
+/// [`DesiredScopeAnchorStore`] with durable, rollback-resistant persistent storage and construct
+/// [`TrustedFreshnessBootstrap`] strictly at the verified provisioning or durable-recovery
+/// boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrustedFreshnessBootstrap {
+    _private: (),
+}
+
+impl TrustedFreshnessBootstrap {
+    /// Assert trusted integration-boundary authority to seed an initial freshness anchor in an
+    /// empty anchor store.
+    ///
+    /// Callers MUST invoke this only from the authoritative provisioning or durable-recovery
+    /// boundary after confirming the initial anchor is current and not a rollback.
+    #[must_use]
+    pub const fn from_trusted_integration_boundary() -> Self {
+        Self { _private: () }
+    }
 }
 
 /// Reference in-memory implementation of [`DesiredScopeAnchorStore`] enforcing fail-closed
@@ -448,24 +566,7 @@ impl InMemoryDesiredScopeAnchorStore {
         expected: &DesiredScopeFreshnessAnchor,
         verified: &VerifiedScopeDeclaration,
     ) -> Result<DesiredScopeFreshnessAnchor, PolicyError> {
-        let decl = verified.declaration();
-        let next = DesiredScopeFreshnessAnchor {
-            desired_generation: decl.desired_generation,
-            expected_digest: verified.canonical_digest(),
-            policy_id: decl.policy_id.clone(),
-            policy_revision: decl.policy_revision,
-            policy_content_digest: decl.policy_content_digest,
-            bound_ledger_epoch: decl.bound_ledger_epoch,
-        };
-        self.compare_and_swap_desired_anchor(
-            &decl.tenant_id,
-            &decl.target_scope_id,
-            &decl.scope_family,
-            &decl.owner,
-            expected,
-            &next,
-        )?;
-        Ok(next)
+        <Self as DesiredScopeAnchorStore>::advance_verified_declaration(self, expected, verified)
     }
 
     /// Inspect the stored desired-scope freshness anchor, if registered.
@@ -555,6 +656,14 @@ impl DesiredScopeAnchorStore for InMemoryDesiredScopeAnchorStore {
         if next.policy_revision < expected.policy_revision {
             return Err(PolicyError::PruneApplyConflict(
                 "desired scope freshness anchor CAS forbids policy_revision rollback".to_owned(),
+            ));
+        }
+        if next.policy_revision == expected.policy_revision
+            && next.policy_content_digest != expected.policy_content_digest
+        {
+            return Err(PolicyError::PruneApplyConflict(
+                "desired scope freshness anchor CAS forbids changing policy_content_digest without advancing policy_revision"
+                    .to_owned(),
             ));
         }
         *current = next.clone();
@@ -860,6 +969,14 @@ pub struct LedgerFreshnessConstraint {
 /// Keying anchors by `(tenant_id, target_scope_id, scope_family)` prevents callers from echoing a
 /// snapshot's own epoch/digest as a freshness constraint and ensures concurrent ledger advances
 /// are observed live before deletion or tombstone recording.
+///
+/// # Durability and Trusted Freshness Bootstrap
+///
+/// Authenticating a signed [`OwnershipLedgerSnapshot`] alone cannot prove that an empty or
+/// freshly recreated store is not being replayed an older valid snapshot after store loss or
+/// replacement. Production deployments MUST back this trait with durable, rollback-resistant
+/// persistent storage and restrict initial anchor seeding to an audited trusted-bootstrap
+/// boundary.
 pub trait OwnershipLedgerAnchorStore {
     /// Load the current authoritative freshness anchor for `(tenant_id, target_scope_id, scope_family)`.
     ///
@@ -913,19 +1030,7 @@ impl InMemoryLedgerAnchorStore {
         }
     }
 
-    /// Register the initial freshness anchor for `(tenant_id, target_scope_id, scope_family)`.
-    ///
-    /// **Trust-bootstrap authority:** Intended strictly for trusted store initialization from an
-    /// already-authenticated bootstrap state. Fails closed if an anchor is already registered for
-    /// the scope so existing anchors can only advance monotonically through
-    /// [`OwnershipLedgerAnchorStore::compare_and_swap_anchor`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PolicyError::InvalidIdentifier`] on nil tenant or non-canonical identifiers,
-    /// [`PolicyError::PrunePreconditionUncertain`] if `anchor.min_epoch == 0`, or
-    /// [`PolicyError::PruneApplyConflict`] if an anchor is already registered for the scope.
-    pub fn register_anchor(
+    fn register_anchor_inner(
         &mut self,
         tenant_id: TenantId,
         target_scope_id: String,
@@ -949,11 +1054,39 @@ impl InMemoryLedgerAnchorStore {
         Ok(())
     }
 
+    /// Register the initial freshness anchor for `(tenant_id, target_scope_id, scope_family)`
+    /// using an explicit [`TrustedFreshnessBootstrap`] witness.
+    ///
+    /// **Trust-bootstrap authority:** Intended strictly for trusted integration-boundary
+    /// initialization from an authoritative durable source (for example, restoring persisted
+    /// anchors on process start). Fails closed if an anchor is already registered for the scope so
+    /// existing anchors can only advance monotonically through
+    /// [`OwnershipLedgerAnchorStore::compare_and_swap_anchor`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::InvalidIdentifier`] on nil tenant or non-canonical identifiers,
+    /// [`PolicyError::PrunePreconditionUncertain`] if `anchor.min_epoch == 0`, or
+    /// [`PolicyError::PruneApplyConflict`] if an anchor is already registered for the scope.
+    pub fn register_anchor(
+        &mut self,
+        tenant_id: TenantId,
+        target_scope_id: String,
+        scope_family: String,
+        anchor: LedgerFreshnessConstraint,
+        _authority: TrustedFreshnessBootstrap,
+    ) -> Result<(), PolicyError> {
+        self.register_anchor_inner(tenant_id, target_scope_id, scope_family, anchor)
+    }
+
     /// Authenticate `snapshot` with `verifier` and register the initial freshness anchor derived
     /// from its canonical payload digest.
     ///
     /// **Trust-bootstrap authority:** Rejects unsigned or unverified snapshots before registering
     /// any initial anchor so unauthenticated inputs can never seed the freshness anchor store.
+    /// Callers MUST invoke this only when bootstrapping a scope from a trusted authoritative
+    /// durable source, because snapshot signature verification alone cannot detect rollback of an
+    /// empty store.
     ///
     /// # Errors
     ///
@@ -976,7 +1109,7 @@ impl InMemoryLedgerAnchorStore {
             min_epoch: snapshot.epoch,
             expected_digest,
         };
-        self.register_anchor(
+        self.register_anchor_inner(
             snapshot.tenant_id.clone(),
             snapshot.target_scope_id.clone(),
             snapshot.scope_family.clone(),
@@ -987,6 +1120,9 @@ impl InMemoryLedgerAnchorStore {
 
     /// Register the initial freshness anchor derived from an already-authenticated
     /// [`VerifiedOwnershipLedger`].
+    ///
+    /// Callers MUST invoke this only at a trusted bootstrap boundary from a durable authoritative
+    /// source.
     ///
     /// # Errors
     ///
@@ -999,7 +1135,7 @@ impl InMemoryLedgerAnchorStore {
             min_epoch: verified.epoch(),
             expected_digest: verified.ledger_digest(),
         };
-        self.register_anchor(
+        self.register_anchor_inner(
             verified.tenant_id().clone(),
             verified.target_scope_id().to_owned(),
             verified.scope_family().to_owned(),
@@ -2300,13 +2436,28 @@ impl DeletionConfirmation {
 }
 
 /// Cryptographic verifier authenticating an executor's [`DeletionConfirmation`].
+///
+/// # Normative Authorization Contract
+///
+/// Production implementations MUST NOT merely accept any key in a global trusted-key set.
+/// Implementations MUST:
+/// 1. Authenticate `confirmation.signature_bytes` cryptographically over
+///    `canonical_payload_digest` against the trusted public key(s) bound to `confirmation.signer`.
+/// 2. Verify that `confirmation.signer` is an executor explicitly authorized to attest deletions
+///    for `(confirmation.tenant_id, confirmation.target_scope_id, confirmation.scope_family,
+///    confirmation.owner)`.
+/// 3. Reject signatures minted for another role/domain, tenant, owner, target scope, or scope
+///    family.
+///
+/// See [`crate::crypto_adapter::PolicyCryptoVerifier`] for the reference `munio-crypto` adapter.
 pub trait DeletionReceiptVerifier {
     /// Verify `confirmation` over its domain-separated `canonical_payload_digest`.
     ///
     /// # Errors
     ///
     /// Returns [`PolicyError::PruneApplyConflict`] if the signature is missing, invalid, or
-    /// issued by an untrusted executor signer.
+    /// issued by an untrusted or unauthorized executor signer for `(confirmation.tenant_id,
+    /// confirmation.target_scope_id, confirmation.scope_family, confirmation.owner)`.
     fn verify_deletion_confirmation(
         &self,
         confirmation: &DeletionConfirmation,
@@ -3296,6 +3447,7 @@ mod tests {
             target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             owner: "root-sec".to_owned(),
+            signer: "desired-signer-01".to_owned(),
             desired_generation: 1,
             policy_id: "pol-base".to_owned(),
             policy_revision: 1,
@@ -3697,6 +3849,7 @@ mod tests {
             target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             owner: "root-sec".to_owned(),
+            signer: "desired-signer-01".to_owned(),
             desired_generation: 1,
             policy_id: "pol-base".to_owned(),
             policy_revision: 1,
@@ -4169,6 +4322,7 @@ mod tests {
             target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             owner: "root-sec".to_owned(),
+            signer: "desired-signer-01".to_owned(),
             desired_generation: 1,
             policy_id: "pol-base".to_owned(),
             policy_revision: 1,
@@ -5042,6 +5196,7 @@ mod tests {
             target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.dropin".to_owned(),
             owner: "root-sec".to_owned(),
+            signer: "desired-signer-01".to_owned(),
             desired_generation: 1,
             policy_id: "pol-base".to_owned(),
             policy_revision: 1,
@@ -5096,6 +5251,7 @@ mod tests {
             target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.dropin".to_owned(),
             owner: "root-sec".to_owned(),
+            signer: "desired-signer-01".to_owned(),
             desired_generation: 1,
             policy_id: "pol-base".to_owned(),
             policy_revision: 1,
@@ -5178,6 +5334,7 @@ mod tests {
             target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             owner: "root-sec".to_owned(),
+            signer: "desired-signer-01".to_owned(),
             desired_generation: 1,
             policy_id: "pol-base".to_owned(),
             policy_revision: 1,
@@ -5525,6 +5682,7 @@ mod tests {
             target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             owner: "root-sec".to_owned(),
+            signer: "desired-signer-01".to_owned(),
             desired_generation: 1,
             policy_id: "pol-base".to_owned(),
             policy_revision: 1,
@@ -5587,6 +5745,7 @@ mod tests {
             target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             owner: "root-sec".to_owned(),
+            signer: "desired-signer-01".to_owned(),
             desired_generation: 1,
             policy_id: "pol-base".to_owned(),
             policy_revision: 1,
@@ -5765,6 +5924,7 @@ mod tests {
             target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             owner: "root-sec".to_owned(),
+            signer: "desired-signer-01".to_owned(),
             desired_generation: 1,
             policy_id: "pol-base".to_owned(),
             policy_revision: 1,
@@ -6247,6 +6407,7 @@ mod tests {
             target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             owner: "root-sec".to_owned(),
+            signer: "desired-signer-01".to_owned(),
             desired_generation: 1,
             policy_id: "pol-base".to_owned(),
             policy_revision: 1,
@@ -6576,13 +6737,15 @@ mod tests {
             expected_digest: d1,
         };
 
+        let bootstrap = TrustedFreshnessBootstrap::from_trusted_integration_boundary();
         // Invalid scope identifiers and zero epoch fail closed on registration, load, and CAS.
         assert!(matches!(
             store.register_anchor(
                 TenantId::nil(),
                 "dev-01".to_owned(),
                 "linux.sysctl.dropin".to_owned(),
-                a1.clone()
+                a1.clone(),
+                bootstrap,
             ),
             Err(PolicyError::InvalidIdentifier {
                 field: "anchor.tenant_id",
@@ -6594,7 +6757,8 @@ mod tests {
                 tid.clone(),
                 "BAD SCOPE".to_owned(),
                 "linux.sysctl.dropin".to_owned(),
-                a1.clone()
+                a1.clone(),
+                bootstrap,
             ),
             Err(PolicyError::InvalidIdentifier {
                 field: "anchor.target_scope_id",
@@ -6606,7 +6770,8 @@ mod tests {
                 tid.clone(),
                 "dev-01".to_owned(),
                 "BAD FAM".to_owned(),
-                a1.clone()
+                a1.clone(),
+                bootstrap,
             ),
             Err(PolicyError::InvalidIdentifier {
                 field: "anchor.scope_family",
@@ -6621,7 +6786,8 @@ mod tests {
                 LedgerFreshnessConstraint {
                     min_epoch: 0,
                     expected_digest: d1,
-                }
+                },
+                bootstrap,
             ),
             Err(PolicyError::PrunePreconditionUncertain(_))
         ));
@@ -6649,6 +6815,7 @@ mod tests {
             "dev-01".to_owned(),
             "linux.sysctl.dropin".to_owned(),
             a1.clone(),
+            bootstrap,
         )?;
         assert_eq!(store.get(&tid, "dev-01", "linux.sysctl.dropin"), Some(&a1));
         assert_eq!(
@@ -6663,7 +6830,8 @@ mod tests {
                 LedgerFreshnessConstraint {
                     min_epoch: 3,
                     expected_digest: d2,
-                }
+                },
+                bootstrap,
             ),
             Err(PolicyError::PruneApplyConflict(_))
         ));
@@ -6739,6 +6907,7 @@ mod tests {
             target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             owner: "root-sec".to_owned(),
+            signer: "desired-signer-01".to_owned(),
             desired_generation: 1,
             policy_id: "pol-base".to_owned(),
             policy_revision: 1,
@@ -6982,6 +7151,7 @@ mod tests {
             target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             owner: "root-sec".to_owned(),
+            signer: "desired-signer-01".to_owned(),
             desired_generation: 1,
             policy_id: "pol-base".to_owned(),
             policy_revision: 1,
@@ -7317,6 +7487,7 @@ mod tests {
             target_scope_id: "dev-01".to_owned(),
             scope_family: "windows.registry.tree".to_owned(),
             owner: "root-sec".to_owned(),
+            signer: "desired-signer-01".to_owned(),
             desired_generation: 1,
             policy_id: "pol-hier".to_owned(),
             policy_revision: 1,
@@ -7513,6 +7684,7 @@ mod tests {
             target_scope_id: "dev-01".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             owner: "root-sec".to_owned(),
+            signer: "desired-signer-01".to_owned(),
             desired_generation: 7,
             policy_id: "pol-custom".to_owned(),
             policy_revision: 9,
@@ -7671,6 +7843,7 @@ mod tests {
             target_scope_id: "dev-depth".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             owner: "root-sec".to_owned(),
+            signer: "desired-signer-01".to_owned(),
             desired_generation: 3,
             policy_id: "pol-depth".to_owned(),
             policy_revision: 4,
@@ -7771,6 +7944,7 @@ mod tests {
             target_scope_id: "dev-stale".to_owned(),
             scope_family: "linux.sysctl.dropin".to_owned(),
             owner: "root-sec".to_owned(),
+            signer: "desired-signer-01".to_owned(),
             desired_generation: 2,
             policy_id: "pol-stale".to_owned(),
             policy_revision: 2,
@@ -7818,6 +7992,87 @@ mod tests {
             ),
             Err(PolicyError::PruneApplyConflict(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn desired_declaration_binds_signer_and_cas_forbids_same_revision_content_mutation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let rev1_digest = policy_digest_of("pol-rev-bind", 1);
+        let rev1_forged_digest = policy_digest_of("pol-rev-bind-forged", 1);
+        let rev2_digest = policy_digest_of("pol-rev-bind", 2);
+
+        let base = CompleteScopeDeclaration {
+            tenant_id: tid.clone(),
+            target_scope_id: "dev-bind".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            owner: "root-sec".to_owned(),
+            signer: "desired-signer-a".to_owned(),
+            desired_generation: 1,
+            policy_id: "pol-rev-bind".to_owned(),
+            policy_revision: 1,
+            policy_content_digest: rev1_digest,
+            bound_ledger_epoch: 1,
+            complete: true,
+            desired_objects: BTreeMap::new(),
+        };
+
+        // Invalid desired.signer fails closed.
+        let mut bad_signer = base.clone();
+        bad_signer.signer = "BAD SIGNER".to_owned();
+        assert!(matches!(
+            bad_signer.canonical_digest(),
+            Err(PolicyError::InvalidIdentifier {
+                field: "desired.signer",
+                ..
+            })
+        ));
+
+        // Signer is committed into the canonical digest and exposed on VerifiedScopeDeclaration.
+        let mut alt_signer = base.clone();
+        alt_signer.signer = "desired-signer-b".to_owned();
+        assert_ne!(base.canonical_digest()?, alt_signer.canonical_digest()?);
+        let verified_gen1 = try_verify_desired(base.clone())?;
+        assert_eq!(verified_gen1.signer(), "desired-signer-a");
+
+        let mut dstore = InMemoryDesiredScopeAnchorStore::new();
+        let anchor_gen1 = dstore.register_verified_declaration(&verified_gen1)?;
+
+        // Same policy_revision with a different policy_content_digest MUST fail closed.
+        let mut same_rev_mutated_content = base.clone();
+        same_rev_mutated_content.desired_generation = 2;
+        same_rev_mutated_content.policy_content_digest = rev1_forged_digest;
+        let verified_mutated = try_verify_desired(same_rev_mutated_content)?;
+        let dyn_store: &mut dyn DesiredScopeAnchorStore = &mut dstore;
+        assert!(matches!(
+            dyn_store.advance_verified_declaration(&anchor_gen1, &verified_mutated),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+
+        // Same policy_revision with identical policy_content_digest and higher desired_generation
+        // succeeds through the trait's advance_verified_declaration helper.
+        let mut same_rev_same_content = base.clone();
+        same_rev_same_content.desired_generation = 2;
+        same_rev_same_content.bound_ledger_epoch = 2;
+        let verified_gen2 = try_verify_desired(same_rev_same_content)?;
+        let anchor_gen2 = dyn_store.advance_verified_declaration(&anchor_gen1, &verified_gen2)?;
+        assert_eq!(anchor_gen2.desired_generation, 2);
+        assert_eq!(anchor_gen2.policy_revision, 1);
+        assert_eq!(anchor_gen2.policy_content_digest, rev1_digest);
+
+        // Advancing policy_revision permits a new policy_content_digest.
+        let mut next_rev = base;
+        next_rev.desired_generation = 3;
+        next_rev.policy_revision = 2;
+        next_rev.policy_content_digest = rev2_digest;
+        next_rev.bound_ledger_epoch = 2;
+        let verified_gen3 = try_verify_desired(next_rev)?;
+        let anchor_gen3 = dyn_store.advance_verified_declaration(&anchor_gen2, &verified_gen3)?;
+        assert_eq!(anchor_gen3.desired_generation, 3);
+        assert_eq!(anchor_gen3.policy_revision, 2);
+        assert_eq!(anchor_gen3.policy_content_digest, rev2_digest);
+
         Ok(())
     }
 }

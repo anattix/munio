@@ -1760,8 +1760,11 @@ fn validate_pinned_attribute(
 /// scalar with `Canonical_Combining_Class != 0`, every Mark general category (`Mn`, `Mc`, `Me`,
 /// including combining marks that carry `Other_Alphabetic` such as `U+0345`, `U+09BE`, `U+0B3E`,
 /// and `U+0DCF`), every Hangul Jamo decomposition block (`U+1100..=U+11FF`, `U+A960..=U+A97F`,
-/// `U+D7B0..=U+D7FF`), and every scalar whose Unicode NFC form differs from itself (canonical
-/// singletons and decomposing code points).
+/// `U+D7B0..=U+D7FF`), every scalar whose Unicode NFC form differs from itself (canonical
+/// singletons and decomposing code points), and every non-mark letter participating in a
+/// multi-scalar canonical decomposition/composition (Kirat Rai vowel signs `U+16D63` and
+/// `U+16D67..=U+16D6A`, where `U+16D68`/`U+16D69`/`U+16D6A` canonically decompose to sequences
+/// of `U+16D63`/`U+16D67`).
 const NON_CANONICAL_TEXT_RANGES: &[(u32, u32)] = &[
     (0x0300, 0x036F),
     (0x0374, 0x0374),
@@ -2109,6 +2112,8 @@ const NON_CANONICAL_TEXT_RANGES: &[(u32, u32)] = &[
     (0x1611E, 0x1612F),
     (0x16AF0, 0x16AF4),
     (0x16B30, 0x16B36),
+    (0x16D63, 0x16D63),
+    (0x16D67, 0x16D6A),
     (0x16F4F, 0x16F4F),
     (0x16F51, 0x16F87),
     (0x16F8F, 0x16F92),
@@ -4153,6 +4158,46 @@ mod tests {
         assert_eq!(greek_ne_out, TriBool::Unknown);
         assert!(!greek_ne_out.authorizes_targeting());
         assert_eq!(greek_in.evaluate(&schema, &greek_facts)?, TriBool::Unknown);
+
+        // Regression coverage for Unicode 17.0.0 Kirat Rai vowel signs (Lo, CCC=0, NFC-stable
+        // individually, yet U+16D68 -> U+16D67 U+16D67, U+16D69 -> U+16D63 U+16D67, and
+        // U+16D6A -> U+16D63 U+16D67 U+16D67 canonically decompose to sequences of other letters).
+        let kr_e = char::from_u32(0x16D63).ok_or("U+16D63")?;
+        let kr_ai_part = char::from_u32(0x16D67).ok_or("U+16D67")?;
+        let kr_ai_composed = char::from_u32(0x16D68).ok_or("U+16D68")?.to_string();
+        let kr_ai_decomposed = format!("{kr_ai_part}{kr_ai_part}");
+        let kr_o_composed = char::from_u32(0x16D69).ok_or("U+16D69")?.to_string();
+        let kr_o_decomposed = format!("{kr_e}{kr_ai_part}");
+        let kr_au_composed = char::from_u32(0x16D6A).ok_or("U+16D6A")?.to_string();
+        let kr_au_decomposed = format!("{kr_e}{kr_ai_part}{kr_ai_part}");
+        for ambiguous in [
+            &kr_ai_composed,
+            &kr_ai_decomposed,
+            &kr_o_composed,
+            &kr_o_decomposed,
+            &kr_au_composed,
+            &kr_au_decomposed,
+        ] {
+            assert!(!is_canonical_target_text(ambiguous));
+            assert!(matches!(
+                TargetPredicate::Eq {
+                    attribute: "site.city".to_owned(),
+                    expected: AttributeValue::Text(ambiguous.clone()),
+                }
+                .validate(&schema),
+                Err(PolicyError::InvalidPredicate(_))
+            ));
+            let mut kr_facts = BTreeMap::new();
+            kr_facts.insert(
+                "site.city".to_owned(),
+                AttributeValue::Text(ambiguous.clone()),
+            );
+            assert_eq!(eq_pred.evaluate(&schema, &kr_facts)?, TriBool::Unknown);
+            let kr_ne = ne_pred.evaluate(&schema, &kr_facts)?;
+            assert_eq!(kr_ne, TriBool::Unknown);
+            assert!(!kr_ne.authorizes_targeting());
+            assert_eq!(in_pred.evaluate(&schema, &kr_facts)?, TriBool::Unknown);
+        }
 
         // Duplicate critical_extensions entries in JSON must fail closed rather than collapsing.
         let base_rev = sample_revision()?;

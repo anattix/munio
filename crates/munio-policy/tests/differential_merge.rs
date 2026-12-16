@@ -63,6 +63,7 @@ fn oracle_filter<K: Ord + Clone, V: Clone>(
     contributions: &[Contribution<K, V>],
     expected_context: SettingContext,
     block_depth: Option<u32>,
+    allow_deeper_enforced: bool,
 ) -> Result<Vec<Contribution<K, V>>, MergeError> {
     if contributions.is_empty() {
         return Err(MergeError::EmptyContributions);
@@ -97,7 +98,14 @@ fn oracle_filter<K: Ord + Clone, V: Clone>(
     let active: Vec<Contribution<K, V>> = match min_enforced_depth {
         Some(enforced_depth) => after_block
             .into_iter()
-            .filter(|c| c.enforced || c.key.scope_depth < enforced_depth)
+            .filter(|c| {
+                if allow_deeper_enforced {
+                    c.enforced || c.key.scope_depth < enforced_depth
+                } else {
+                    c.key.scope_depth < enforced_depth
+                        || (c.enforced && c.key.scope_depth == enforced_depth)
+                }
+            })
             .collect(),
         None => after_block,
     };
@@ -134,8 +142,8 @@ fn differential_ordered_last_writer_matches_oracle_and_is_permutation_invariant(
             d => Some(u32::try_from(d - 1)?),
         };
 
-        let expected =
-            oracle_filter(&contribs, SettingContext::Device, block_depth).and_then(|active| {
+        let expected = oracle_filter(&contribs, SettingContext::Device, block_depth, false)
+            .and_then(|active| {
                 let enforced: Vec<&Contribution<String, u16>> =
                     active.iter().filter(|c| c.enforced).collect();
                 if let Some((first, rest)) = enforced.split_first() {
@@ -205,7 +213,7 @@ fn differential_deny_overrides_monotone_and_device_dominates_user() -> TestResul
         };
 
         let oracle_eff =
-            oracle_filter(&contribs, SettingContext::User, block_depth).map(|active| {
+            oracle_filter(&contribs, SettingContext::User, block_depth, true).map(|active| {
                 if active.iter().any(|c| c.value == EffectDecision::Deny) {
                     EffectDecision::Deny
                 } else {
@@ -301,19 +309,22 @@ fn differential_intersection_and_union_match_set_algebra() -> TestResult {
             d => Some(u32::try_from(d - 1)?),
         };
 
-        let oracle_active = oracle_filter(&contribs, SettingContext::Device, block_depth);
+        let oracle_inter_active =
+            oracle_filter(&contribs, SettingContext::Device, block_depth, true);
+        let oracle_union_active =
+            oracle_filter(&contribs, SettingContext::Device, block_depth, false);
         let actual_inter = intersection(&contribs, SettingContext::Device, block_depth);
         let actual_union = union(&contribs, SettingContext::Device, block_depth);
 
-        match oracle_active {
-            Ok(active) => {
+        match (oracle_inter_active, oracle_union_active) {
+            (Ok(active_inter), Ok(active_union)) => {
                 let mut ref_inter = BTreeSet::new();
                 let mut ref_union = BTreeSet::new();
                 for elem in 0..8_u8 {
-                    if active.iter().all(|c| c.value.contains(&elem)) {
+                    if active_inter.iter().all(|c| c.value.contains(&elem)) {
                         ref_inter.insert(elem);
                     }
-                    if active.iter().any(|c| c.value.contains(&elem)) {
+                    if active_union.iter().any(|c| c.value.contains(&elem)) {
                         ref_union.insert(elem);
                     }
                 }
@@ -321,8 +332,10 @@ fn differential_intersection_and_union_match_set_algebra() -> TestResult {
                 let union_out = actual_union?;
                 assert_eq!(inter_out.effective, ref_inter);
                 assert_eq!(union_out.effective, ref_union);
-                for c in &active {
+                for c in &active_inter {
                     assert!(inter_out.effective.is_subset(&c.value));
+                }
+                for c in &active_union {
                     assert!(c.value.is_subset(&union_out.effective));
                 }
                 for perm in all_permutations(&contribs) {
@@ -336,10 +349,11 @@ fn differential_intersection_and_union_match_set_algebra() -> TestResult {
                     );
                 }
             }
-            Err(err) => {
-                assert_eq!(actual_inter, Err(err.clone()));
-                assert_eq!(actual_union, Err(err));
+            (Err(err_i), Err(err_u)) => {
+                assert_eq!(actual_inter, Err(err_i));
+                assert_eq!(actual_union, Err(err_u));
             }
+            _ => return Err("intersection and union filtering error states diverged".into()),
         }
     }
     Ok(())
@@ -381,8 +395,8 @@ fn differential_first_root_exclusive_matches_oracle_across_permutations() -> Tes
             d => Some(u32::try_from(d - 1)?),
         };
 
-        let expected =
-            oracle_filter(&wrapped, SettingContext::Device, block_depth).and_then(|active| {
+        let expected = oracle_filter(&wrapped, SettingContext::Device, block_depth, false)
+            .and_then(|active| {
                 let (ref first_root, first_val) = active[0].value;
                 for c in active.iter().skip(1) {
                     if &c.value.0 != first_root {
@@ -447,8 +461,8 @@ fn differential_most_restrictive_across_all_poset_shapes() -> TestResult {
                 d => Some(u32::try_from(d - 1)?),
             };
 
-            let expected =
-                oracle_filter(&contribs, SettingContext::Device, block_depth).and_then(|active| {
+            let expected = oracle_filter(&contribs, SettingContext::Device, block_depth, true)
+                .and_then(|active| {
                     let mut mins = BTreeSet::new();
                     for cand in &active {
                         if active
@@ -522,7 +536,7 @@ fn differential_duplicate_precedence_rejected_across_all_operators_and_permutati
     ];
     for perm in all_permutations(&olw_inputs) {
         assert_eq!(
-            oracle_filter(&perm, SettingContext::Device, None),
+            oracle_filter(&perm, SettingContext::Device, None, false),
             Err(MergeError::DuplicatePrecedence)
         );
         assert_eq!(
