@@ -462,6 +462,8 @@ pub struct EndpointExecutionLedger {
     pub(super) max_retired_campaigns_per_tenant: usize,
     pub(super) max_reclaimed_watermarks_global: usize,
     pub(super) max_reclaimed_watermarks_per_tenant: usize,
+    pub(super) deferred_watermark_observations: usize,
+    pub(super) last_watermark_persistence_outcome: super::archive::WatermarkPersistenceOutcome,
 }
 
 impl fmt::Debug for EndpointExecutionLedger {
@@ -518,6 +520,14 @@ impl fmt::Debug for EndpointExecutionLedger {
                 "max_reclaimed_watermarks_per_tenant",
                 &self.max_reclaimed_watermarks_per_tenant,
             )
+            .field(
+                "deferred_watermark_observations",
+                &self.deferred_watermark_observations,
+            )
+            .field(
+                "last_watermark_persistence_outcome",
+                &self.last_watermark_persistence_outcome,
+            )
             .finish()
     }
 }
@@ -564,6 +574,9 @@ impl Default for EndpointExecutionLedger {
             max_retired_campaigns_per_tenant: derived_retired_per_tenant,
             max_reclaimed_watermarks_global: DEFAULT_MAX_RETIRED_CAMPAIGNS_GLOBAL,
             max_reclaimed_watermarks_per_tenant: derived_retired_per_tenant,
+            deferred_watermark_observations: 0,
+            last_watermark_persistence_outcome:
+                super::archive::WatermarkPersistenceOutcome::NotApplicable,
         }
     }
 }
@@ -706,6 +719,9 @@ impl EndpointExecutionLedger {
             max_retired_campaigns_per_tenant: derived_retired_per_tenant,
             max_reclaimed_watermarks_global: DEFAULT_MAX_RETIRED_CAMPAIGNS_GLOBAL,
             max_reclaimed_watermarks_per_tenant: derived_retired_per_tenant,
+            deferred_watermark_observations: 0,
+            last_watermark_persistence_outcome:
+                super::archive::WatermarkPersistenceOutcome::NotApplicable,
         })
     }
 
@@ -1146,7 +1162,11 @@ impl EndpointExecutionLedger {
                 .entry(tenant_id.clone())
                 .or_insert(0) += 1;
         }
-        self.persist_reclaimed_watermark_if_room(&tenant_id, campaign.campaign_id(), observed_hwm);
+        let _ = self.persist_reclaimed_watermark_if_room(
+            &tenant_id,
+            campaign.campaign_id(),
+            observed_hwm,
+        );
     }
 
     /// Monotonically synchronize `campaign`'s authoritative epoch, progress generation, active
@@ -1608,6 +1628,12 @@ impl EndpointExecutionLedger {
     /// effective retired revision high-water mark (across in-memory markers and any configured
     /// [`RetiredCampaignArchive`]).
     ///
+    /// Whenever the effective high-water mark comes from an external [`RetiredCampaignArchive`],
+    /// this method persists that observed floor into `reclaimed_watermarks` (unless already
+    /// covered by a verified [`DurableRetiredFloorAnchor`]) **before** removing completion locks
+    /// and execution records, failing closed on floor-quota exhaustion without mutating ledger
+    /// state.
+    ///
     /// Useful when a retired high-water mark was recorded directly via
     /// [`Self::record_retired_revision_high_water_mark`] or restored via
     /// [`Self::restore_retired_markers`] while superseded revisions' entries remained in memory.
@@ -1616,15 +1642,20 @@ impl EndpointExecutionLedger {
     ///
     /// Returns [`PatchError::InvalidField`] if `campaign_id` is invalid,
     /// [`PatchError::RetiredCampaignArchiveFailed`] if archive or durable-anchor verification
-    /// fails, or [`PatchError::InvalidCampaignState`] if any non-terminal execution remains active
-    /// at or below the effective retired high-water mark.
+    /// fails, [`PatchError::InvalidCampaignState`] if any non-terminal execution remains active
+    /// at or below the effective retired high-water mark,
+    /// [`PatchError::TenantExecutionLedgerQuotaExceeded`] if retaining a newly observed archive
+    /// continuity floor would exceed the per-tenant reclaimed-watermark bound, or
+    /// [`PatchError::ExecutionLedgerCapacityExceeded`] if retaining a newly observed archive
+    /// continuity floor would exceed the global reclaimed-watermark bound.
     pub fn reclaim_covered_retired_revisions(
         &mut self,
         tenant_id: &TenantId,
         campaign_id: &str,
     ) -> Result<usize, PatchError> {
         validate_campaign_id(campaign_id)?;
-        let (effective, _) = self.read_effective_retired_high_water_mark(tenant_id, campaign_id)?;
+        let (effective, archived) =
+            self.read_effective_retired_high_water_mark(tenant_id, campaign_id)?;
         let Some(hwm) = effective else {
             return Ok(0);
         };
@@ -1632,6 +1663,9 @@ impl EndpointExecutionLedger {
             return Err(PatchError::InvalidCampaignState {
                 reason: "cannot reclaim retired campaign revisions while non-terminal endpoint executions remain active at or below the retired high-water mark",
             });
+        }
+        if let Some(observed_hwm) = archived {
+            self.persist_reclaimed_watermark_strict(tenant_id, campaign_id, observed_hwm)?;
         }
         Ok(self.reclaim_revisions_up_to(tenant_id, campaign_id, hwm))
     }

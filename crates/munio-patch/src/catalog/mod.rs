@@ -52,9 +52,10 @@ pub use self::snapshot::{
     MAX_CHANNEL_REVOKED_CONTENT_DIGESTS, MAX_DECISION_COMPENSATING_CONTROLS_BYTES,
     MAX_DECISION_JUSTIFICATION_BYTES, MAX_DECISION_NOT_TO_PATCH_TTL_SECS, MAX_DEPENDENCY_DEPTH,
     MAX_EMERGENCY_WAIVER_JUSTIFICATION_BYTES, MAX_EMERGENCY_WAIVER_TTL_SECS,
-    MAX_METADATA_SOURCE_BYTES, MAX_OS_FAMILY_BYTES, MAX_VERSION_CONTROL_REASON_BYTES,
-    REVOCATION_CAPACITY_WARNING_PERCENT, UpdateKind, UpdateSeverity, VerifiedCatalogSnapshot,
-    compute_catalog_snapshot_digest, encode_catalog_snapshot_payload,
+    MAX_METADATA_SOURCE_BYTES, MAX_OS_FAMILY_BYTES, MAX_PENDING_QUARANTINE_REVOCATIONS,
+    MAX_VERSION_CONTROL_REASON_BYTES, REVOCATION_CAPACITY_WARNING_PERCENT, UpdateKind,
+    UpdateSeverity, VerifiedCatalogSnapshot, compute_catalog_snapshot_digest,
+    encode_catalog_snapshot_payload,
 };
 pub use self::waiver::{
     EmergencyAgeWaiver, ReleaseAgeGateInput, VerifiedEmergencyAgeWaiver,
@@ -189,7 +190,12 @@ pub(crate) fn verify_signed_payload(
 }
 
 pub(super) fn is_valid_catalog_id(id: &str) -> bool {
-    !id.trim().is_empty() && id.trim() == id && id.len() <= MAX_CATALOG_ID_BYTES
+    !id.is_empty()
+        && id.len() <= MAX_CATALOG_ID_BYTES
+        && id.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'-' | b'_' | b'.' | b':' | b'/' | b'+' | b'@' | b'~')
+        })
 }
 
 pub(super) fn is_valid_bounded_text(text: &str, max_bytes: usize) -> bool {

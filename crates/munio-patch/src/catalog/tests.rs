@@ -731,6 +731,8 @@ fn channel_promotion_and_cascading_revocation_work_across_hierarchy() -> Result<
             parent_channel_id: Some(String::from("canary")),
             revoked_artifacts: BTreeSet::new(),
             revoked_content_digests: BTreeSet::new(),
+            pending_quarantined_artifacts: BTreeSet::new(),
+            pending_quarantined_digests: BTreeSet::new(),
             revocation_epoch: 0,
             revocation_quarantined: false,
         },
@@ -858,6 +860,8 @@ fn eligibility_enforces_pinned_snapshot_and_recursive_dependency_closure() -> Re
         parent_channel_id: None,
         revoked_artifacts: BTreeSet::new(),
         revoked_content_digests: BTreeSet::new(),
+        pending_quarantined_artifacts: BTreeSet::new(),
+        pending_quarantined_digests: BTreeSet::new(),
         revocation_epoch: 0,
         revocation_quarantined: false,
     };
@@ -1869,6 +1873,8 @@ fn anti_rollback_freshness_expiry_and_cross_schema_confusion_fail_closed() -> Re
         parent_channel_id: None,
         revoked_artifacts: BTreeSet::new(),
         revoked_content_digests: BTreeSet::new(),
+        pending_quarantined_artifacts: BTreeSet::new(),
+        pending_quarantined_digests: BTreeSet::new(),
         revocation_epoch: 0,
         revocation_quarantined: false,
     };
@@ -2626,6 +2632,8 @@ fn catalog_boundary_validation_version_rule_guards_and_sla_publication_edge()
         parent_channel_id: None,
         revoked_artifacts: BTreeSet::new(),
         revoked_content_digests: BTreeSet::new(),
+        pending_quarantined_artifacts: BTreeSet::new(),
+        pending_quarantined_digests: BTreeSet::new(),
         revocation_epoch: 0,
         revocation_quarantined: false,
     };
@@ -4238,6 +4246,8 @@ fn hierarchy_inheritance_tombstone_cascade_revoked_supersession_and_anchored_res
             parent_channel_id: Some(String::from("missing-parent")),
             revoked_artifacts: BTreeSet::new(),
             revoked_content_digests: BTreeSet::new(),
+            pending_quarantined_artifacts: BTreeSet::new(),
+            pending_quarantined_digests: BTreeSet::new(),
             revocation_epoch: 0,
             revocation_quarantined: false,
         },
@@ -5336,6 +5346,8 @@ fn channel_revocation_sets_enforce_bounds_and_id_syntax_atomically() -> Result<(
         parent_channel_id: None,
         revoked_artifacts: full_artifacts.clone(),
         revoked_content_digests: full_digests.clone(),
+        pending_quarantined_artifacts: BTreeSet::new(),
+        pending_quarantined_digests: BTreeSet::new(),
         revocation_epoch: 0,
         revocation_quarantined: false,
     };
@@ -5981,8 +5993,8 @@ fn emergency_revocation_quarantine_capacity_warnings_and_revocation_epoch_rotati
     let _ = snap1_raw;
 
     // 3. Rotation rejects reintroducing any previously revoked artifact or content digest,
-    //    and succeeds on a clean superseding snapshot, reclaiming capacity and lifting
-    //    quarantine while incrementing revocation_epoch monotonically.
+    //    refuses to drop any own or pending revocation, and succeeds only when every own and
+    //    pending revocation is preserved within capacity bounds while advancing revocation_epoch.
     let mut reintroduced = sample_artifact("pkg-reintro", "openssl", "3.4.2", 1_000);
     reintroduced.content_digest = emergency_digest;
     let (_, snap_reintro) = make_snap("snap-reintro", 2, vec![reintroduced])?;
@@ -6001,7 +6013,35 @@ fn emergency_revocation_quarantine_capacity_warnings_and_revocation_epoch_rotati
         })
     );
 
-    let retained_arts = BTreeSet::from([String::from("pkg-emergency-zero-day")]);
+    // Saturated `prod` holds MAX_CHANNEL_REVOKED_ARTIFACTS own revocations plus the pending
+    // quarantine revocation (`pkg-emergency-zero-day`), so rotating with empty retained sets
+    // fails closed instead of silently discarding prior revocations or clearing quarantine.
+    assert!(
+        channels["prod"]
+            .pending_quarantined_artifacts()
+            .contains("pkg-emergency-zero-day")
+    );
+    assert!(
+        channels["prod"]
+            .pending_quarantined_digests()
+            .contains(&emergency_digest)
+    );
+    assert!(matches!(
+        rotate_channel_revocation_epoch(
+            &mut channels,
+            "prod",
+            &snap2,
+            now,
+            &[],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        ),
+        Err(PatchError::ArtifactRevoked { .. })
+    ));
+    assert!(channels["prod"].is_revocation_quarantined());
+
+    // Rotating `canary` (below capacity) succeeds when every own revocation is preserved.
+    let canary_retained_arts = channels["canary"].revoked_artifacts().clone();
     let retained_digs = BTreeSet::from([emergency_digest]);
     let rotated_canary = rotate_channel_revocation_epoch(
         &mut channels,
@@ -6009,7 +6049,7 @@ fn emergency_revocation_quarantine_capacity_warnings_and_revocation_epoch_rotati
         &snap2,
         now,
         &[],
-        &retained_arts,
+        &canary_retained_arts,
         &retained_digs,
     )?;
     assert_eq!(
@@ -6017,30 +6057,87 @@ fn emergency_revocation_quarantine_capacity_warnings_and_revocation_epoch_rotati
         vec![String::from("canary"), String::from("prod")]
     );
     assert_eq!(channels["canary"].revocation_epoch(), 1);
-    assert_eq!(channels["canary"].revoked_artifacts().len(), 1);
+    assert_eq!(
+        channels["canary"].revoked_artifacts().len(),
+        canary_retained_arts.len()
+    );
     assert_eq!(channels["canary"].revoked_content_digests().len(), 1);
-    // Descendant pinned on older snapshot inherits floor/epoch=1 and stays quarantined until
-    // rotated itself.
+    // Descendant pinned on older snapshot inherits floor/epoch=1 and stays quarantined because
+    // its combined own + pending revocations exceed capacity.
     assert_eq!(channels["prod"].revocation_epoch(), 1);
     assert!(channels["prod"].is_revocation_quarantined());
 
-    let rotated_prod = rotate_channel_revocation_epoch(
-        &mut channels,
-        "prod",
+    // A quarantined channel whose combined own + pending revocations fit within capacity fails
+    // closed when a pending revocation is omitted, and clears quarantine + pending sets once
+    // every own and pending revocation is retained.
+    let q_state = ReleaseChannelState {
+        channel_id: String::from("quar-recoverable"),
+        tenant_id: t.clone(),
+        pinned_snapshot_id: snap1.snapshot().snapshot_id.clone(),
+        pinned_catalog_digest: Some(snap1.snapshot().catalog_digest),
+        pinned_catalog_sequence: 1,
+        inherited_sequence_floor: 0,
+        inherited_sequence_floor_digest: None,
+        min_release_age_secs: 0,
+        parent_channel_id: None,
+        revoked_artifacts: BTreeSet::from([String::from("pkg-own-rev")]),
+        revoked_content_digests: BTreeSet::new(),
+        pending_quarantined_artifacts: BTreeSet::from([String::from("pkg-emergency-zero-day")]),
+        pending_quarantined_digests: BTreeSet::from([emergency_digest]),
+        revocation_epoch: 1,
+        revocation_quarantined: true,
+    };
+    let mut q_map = BTreeMap::from([(
+        String::from("quar-recoverable"),
+        ReleaseChannel::restore(q_state, &t)?,
+    )]);
+    assert_eq!(
+        rotate_channel_revocation_epoch(
+            &mut q_map,
+            "quar-recoverable",
+            &snap2,
+            now,
+            &[],
+            &BTreeSet::from([String::from("pkg-own-rev")]),
+            &retained_digs,
+        ),
+        Err(PatchError::ArtifactRevoked {
+            artifact_id: String::from("pkg-emergency-zero-day"),
+        })
+    );
+    assert!(q_map["quar-recoverable"].is_revocation_quarantined());
+
+    let retained_arts = BTreeSet::from([
+        String::from("pkg-own-rev"),
+        String::from("pkg-emergency-zero-day"),
+    ]);
+    let rotated_q = rotate_channel_revocation_epoch(
+        &mut q_map,
+        "quar-recoverable",
         &snap2,
         now,
         &[],
         &retained_arts,
         &retained_digs,
     )?;
-    assert_eq!(rotated_prod, vec![String::from("prod")]);
-    assert!(!channels["prod"].is_revocation_quarantined());
-    assert_eq!(channels["prod"].revocation_epoch(), 2);
-    assert_eq!(channels["prod"].revoked_artifacts().len(), 1);
-    assert_eq!(channels["prod"].revoked_content_digests().len(), 1);
+    assert_eq!(rotated_q, vec![String::from("quar-recoverable")]);
+    assert!(!q_map["quar-recoverable"].is_revocation_quarantined());
+    assert!(
+        q_map["quar-recoverable"]
+            .pending_quarantined_artifacts()
+            .is_empty()
+    );
+    assert!(
+        q_map["quar-recoverable"]
+            .pending_quarantined_digests()
+            .is_empty()
+    );
+    assert_eq!(q_map["quar-recoverable"].revocation_epoch(), 2);
+    assert_eq!(q_map["quar-recoverable"].revoked_artifacts().len(), 2);
+    assert_eq!(q_map["quar-recoverable"].revoked_content_digests().len(), 1);
 
     // Anchored restore rejects rolling back revocation_epoch below the anchor minimum.
-    let mut rolled_epoch_state = channels["prod"].snapshot_state();
+    let mut rolled_epoch_state = q_map["quar-recoverable"].snapshot_state();
     rolled_epoch_state.revocation_epoch = 1;
     let epoch_anchor = ChannelMonotonicAnchor {
         min_sequence_floor: 2,
@@ -6054,8 +6151,12 @@ fn emergency_revocation_quarantine_capacity_warnings_and_revocation_epoch_rotati
         Err(PatchError::ChannelHierarchyInvalid { .. })
     ));
     assert!(
-        ReleaseChannel::restore_anchored(channels["prod"].snapshot_state(), &t, &epoch_anchor)
-            .is_ok()
+        ReleaseChannel::restore_anchored(
+            q_map["quar-recoverable"].snapshot_state(),
+            &t,
+            &epoch_anchor,
+        )
+        .is_ok()
     );
     Ok(())
 }
@@ -6425,6 +6526,8 @@ fn revocation_warning_flags_rotation_boundaries_waiver_start_and_offline_sequenc
             parent_channel_id: None,
             revoked_artifacts: BTreeSet::new(),
             revoked_content_digests: warn_digests,
+            pending_quarantined_artifacts: BTreeSet::new(),
+            pending_quarantined_digests: BTreeSet::new(),
             revocation_epoch: 0,
             revocation_quarantined: false,
         },
@@ -6443,6 +6546,8 @@ fn revocation_warning_flags_rotation_boundaries_waiver_start_and_offline_sequenc
             parent_channel_id: None,
             revoked_artifacts: BTreeSet::new(),
             revoked_content_digests: BTreeSet::new(),
+            pending_quarantined_artifacts: BTreeSet::new(),
+            pending_quarantined_digests: BTreeSet::new(),
             revocation_epoch: 0,
             revocation_quarantined: true,
         },
@@ -6600,6 +6705,8 @@ fn revocation_warning_flags_rotation_boundaries_waiver_start_and_offline_sequenc
             parent_channel_id: None,
             revoked_artifacts: BTreeSet::new(),
             revoked_content_digests: BTreeSet::new(),
+            pending_quarantined_artifacts: BTreeSet::new(),
+            pending_quarantined_digests: BTreeSet::new(),
             revocation_epoch: 1,
             revocation_quarantined: true,
         },
@@ -6782,66 +6889,105 @@ fn revocation_warning_flags_rotation_boundaries_waiver_start_and_offline_sequenc
         Err(PatchError::CatalogSequenceRollback { .. })
     ));
 
-    // Rotating again with snap_rev_ok (seq 7, revoked at `now` and `now - 1`) succeeds.
-    // Both descendants retain their pre-existing quarantine posture until rotated directly.
+    // Rotating again while omitting existing revocations fails closed (cannot silently drop
+    // `exact_max_arts`), leaving `child` and descendants unchanged.
+    assert!(matches!(
+        rotate_channel_revocation_epoch(
+            &mut tree,
+            "child",
+            &snap_rev_ok,
+            now,
+            &[],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        ),
+        Err(PatchError::ArtifactRevoked { .. })
+    ));
+
+    // A fresh child channel under `parent` rotates cleanly onto `snap_rev_ok` (recording
+    // tombstones published at `now` and `now - 1`).
+    let child2_ch = ReleaseChannel::new_child("child2", &tree["parent"], 0)?;
+    let desc2_unprom = ReleaseChannel::new_child("desc2-unprom", &child2_ch, 0)?;
+    let desc2_prom = ReleaseChannel::new_child("desc2-prom", &child2_ch, 0)?;
+    let mut tree2 = BTreeMap::from([
+        (String::from("parent"), tree["parent"].clone()),
+        (String::from("child2"), child2_ch),
+        (String::from("desc2-unprom"), desc2_unprom),
+        (String::from("desc2-prom"), desc2_prom),
+    ]);
+    promote_channel_pointer(&mut tree2, "desc2-prom", &snap_s6, now, &[])?;
+    let _ = emergency_cascade_artifact_revocation(&mut tree2, "desc2-unprom", "stale-unprom-art")?;
+    let _ = emergency_cascade_artifact_revocation(&mut tree2, "desc2-prom", "stale-prom-art")?;
     let _ = rotate_channel_revocation_epoch(
-        &mut tree,
-        "child",
+        &mut tree2,
+        "child2",
         &snap_rev_ok,
         now,
         &[],
         &BTreeSet::new(),
         &BTreeSet::new(),
     )?;
-    assert!(tree["child"].revoked_artifacts().contains("pkg-rev-now"));
-    assert!(tree["child"].revoked_artifacts().contains("pkg-rev-past"));
-    assert!(tree["desc-unprom"].is_revocation_quarantined());
-    assert!(tree["desc-prom"].is_revocation_quarantined());
+    assert!(tree2["child2"].revoked_artifacts().contains("pkg-rev-now"));
+    assert!(tree2["child2"].revoked_artifacts().contains("pkg-rev-past"));
 
-    // Direct rotation of each descendant onto clean post-rotation snapshots compacts their
-    // own sets and clears their quarantine.
+    // Direct rotation of each descendant onto clean post-rotation snapshots rejects omitting
+    // its own local revocation, and succeeds when preserving it.
     let (_, snap_s8) = make_verified_snap(
         "snap-s8",
         8,
         vec![sample_artifact("pkg-s8", "zlib", "1.3.4", now - 10_000)],
     )?;
+    assert_eq!(
+        rotate_channel_revocation_epoch(
+            &mut tree2,
+            "desc2-unprom",
+            &snap_s8,
+            now,
+            &[],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        ),
+        Err(PatchError::ArtifactRevoked {
+            artifact_id: String::from("stale-unprom-art"),
+        })
+    );
     let _ = rotate_channel_revocation_epoch(
-        &mut tree,
-        "desc-unprom",
+        &mut tree2,
+        "desc2-unprom",
         &snap_s8,
         now,
         &[],
-        &BTreeSet::new(),
+        &BTreeSet::from([String::from("stale-unprom-art")]),
         &BTreeSet::new(),
     )?;
     let _ = rotate_channel_revocation_epoch(
-        &mut tree,
-        "desc-prom",
+        &mut tree2,
+        "desc2-prom",
         &snap_s8,
         now,
         &[],
-        &BTreeSet::new(),
+        &BTreeSet::from([String::from("stale-prom-art")]),
         &BTreeSet::new(),
     )?;
-    assert!(!tree["desc-unprom"].is_revocation_quarantined());
-    assert!(!tree["desc-prom"].is_revocation_quarantined());
+    assert!(!tree2["desc2-unprom"].is_revocation_quarantined());
+    assert!(!tree2["desc2-prom"].is_revocation_quarantined());
     assert!(
-        !tree["desc-unprom"]
+        tree2["desc2-unprom"]
             .revoked_artifacts()
             .contains("stale-unprom-art")
     );
     assert!(
-        !tree["desc-prom"]
+        tree2["desc2-prom"]
             .revoked_artifacts()
             .contains("stale-prom-art")
     );
     assert!(
-        tree["desc-unprom"]
+        tree2["desc2-unprom"]
             .revoked_artifacts()
             .contains("pkg-rev-now")
     );
     assert!(
-        tree["desc-prom"]
+        tree2["desc2-prom"]
             .revoked_artifacts()
             .contains("pkg-rev-now")
     );
@@ -6918,6 +7064,8 @@ fn ancestor_rotation_preserves_descendant_revocations_and_quarantine_across_all_
             parent_channel_id: Some(String::from("root")),
             revoked_artifacts: BTreeSet::from([String::from("pkg-quar-local")]),
             revoked_content_digests: BTreeSet::new(),
+            pending_quarantined_artifacts: BTreeSet::new(),
+            pending_quarantined_digests: BTreeSet::new(),
             revocation_epoch: 0,
             revocation_quarantined: true,
         },
@@ -7018,23 +7166,52 @@ fn ancestor_rotation_preserves_descendant_revocations_and_quarantine_across_all_
         Err(PatchError::ArtifactRevoked { .. })
     ));
 
-    // Direct rotation of desc-ahead onto clean snap3 compacts its local revocations cleanly.
+    // Direct rotation of desc-ahead onto clean snap3 refuses to silently drop its own
+    // artifact-ID or digest revocations, and succeeds once both are preserved.
+    assert_eq!(
+        rotate_channel_revocation_epoch(
+            &mut channels,
+            "desc-ahead",
+            &snap3,
+            now,
+            &[],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        ),
+        Err(PatchError::ArtifactRevoked {
+            artifact_id: art_keep_id.artifact_id.clone(),
+        })
+    );
+    assert_eq!(
+        rotate_channel_revocation_epoch(
+            &mut channels,
+            "desc-ahead",
+            &snap3,
+            now,
+            &[],
+            &BTreeSet::from([art_keep_id.artifact_id.clone()]),
+            &BTreeSet::new(),
+        ),
+        Err(PatchError::RevokedContentDigestMissing {
+            content_digest: art_keep_dig.content_digest,
+        })
+    );
     let _ = rotate_channel_revocation_epoch(
         &mut channels,
         "desc-ahead",
         &snap3,
         now,
         &[],
-        &BTreeSet::new(),
-        &BTreeSet::new(),
+        &BTreeSet::from([art_keep_id.artifact_id.clone()]),
+        &BTreeSet::from([art_keep_dig.content_digest]),
     )?;
     assert!(
-        !channels["desc-ahead"]
+        channels["desc-ahead"]
             .revoked_artifacts()
             .contains(&art_keep_id.artifact_id)
     );
     assert!(
-        !channels["desc-ahead"]
+        channels["desc-ahead"]
             .revoked_content_digests()
             .contains(&art_keep_dig.content_digest)
     );
@@ -7336,6 +7513,8 @@ fn offline_bundle_context_debug_and_eligibility_edge_branches() -> Result<(), Pa
         revocation_epoch: 0,
         revoked_artifacts: BTreeSet::new(),
         revoked_content_digests: BTreeSet::new(),
+        pending_quarantined_artifacts: BTreeSet::new(),
+        pending_quarantined_digests: BTreeSet::new(),
         revocation_quarantined: false,
     };
     let mut channels = BTreeMap::from([(channel.channel_id.clone(), channel.clone())]);
@@ -7843,5 +8022,580 @@ fn decision_waiver_and_version_control_field_boundaries_are_enforced_individuall
             reason: "required waiver fields must be valid canonical identifiers and bounded non-empty text",
         })
     );
+    Ok(())
+}
+
+#[test]
+fn offline_bundle_outer_expiry_enforced_at_promote_and_eligibility_and_sig_precedes_equivocation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let t = tenant();
+    let import_time = 100_000i64;
+    let bundle_deadline = 100_001i64;
+    let snapshot_deadline = 2_592_000i64;
+
+    let art = sample_artifact("pkg-offline-exp", "openssl", "3.6.0", import_time - 3_600);
+    let mut snap = build_snapshot(vec![art])?;
+    snap.snapshot_id = String::from("snap-offline-exp-1");
+    snap.catalog_sequence = 1;
+    snap.created_at_secs = import_time - 3_600;
+    snap.expires_at_secs = snapshot_deadline;
+    snap.catalog_digest = compute_catalog_snapshot_digest(&snap)?;
+
+    let verifier = DeterministicPatchVerifier;
+    let ctx = test_crypto_context(&verifier);
+    let cat_keys = signer_keys("catalog-exp", 0xC1);
+    let bundle_keys = signer_keys("bundle-exp", 0xC2);
+    let bundle_signer = principal("exp-bundler")?;
+
+    let snap_env = sign_envelope(
+        SignatureDomain::ContentManifest,
+        encode_catalog_snapshot_payload(&snap)?,
+        &cat_keys,
+    );
+    let bundle_env = sign_envelope(
+        SignatureDomain::ContentManifest,
+        encode_offline_bundle_payload(
+            &t,
+            "prod",
+            &snap.snapshot_id,
+            snap.catalog_sequence,
+            bundle_deadline,
+            &snap.catalog_digest,
+            &bundle_signer,
+        )?,
+        &bundle_keys,
+    );
+    let bundle = OfflineCatalogBundle {
+        target_channel_id: String::from("prod"),
+        catalog_sequence: snap.catalog_sequence,
+        expires_at_secs: bundle_deadline,
+        declared_catalog_digest: snap.catalog_digest,
+        bundle_signer_id: bundle_signer.clone(),
+        bundle_envelope: bundle_env,
+        snapshot_envelope: snap_env.clone(),
+        snapshot: snap.clone(),
+    };
+    let auth_b = [AuthorizedSigner {
+        tenant_id: &t,
+        principal_id: &bundle_signer,
+        purpose: SignerPurpose::OfflineBundle,
+        trusted_keys: &bundle_keys,
+    }];
+    let auth_c = [AuthorizedSigner {
+        tenant_id: &t,
+        principal_id: &snap.signer_id,
+        purpose: SignerPurpose::CatalogSnapshot,
+        trusted_keys: &cat_keys,
+    }];
+
+    let mut channels = BTreeMap::from([(
+        String::from("prod"),
+        ReleaseChannel::new("prod", t.clone(), 0)?,
+    )]);
+    let imported = import_offline_catalog_bundle(
+        &t,
+        &channels,
+        "prod",
+        bundle,
+        &OfflineBundleImportContext {
+            authorized_bundle_signers: &auth_b,
+            authorized_catalog_signers: &auth_c,
+            crypto: &ctx,
+            now_secs: import_time,
+            waivers: &[],
+        },
+    )?;
+    assert_eq!(imported.bundle_expires_at_secs(), bundle_deadline);
+
+    // At bundle_deadline (==) and bundle_deadline + 1 (>), promotion fails closed without
+    // mutating any channel even though the inner snapshot expires far in the future.
+    for expired_now in [bundle_deadline, bundle_deadline + 1] {
+        assert_eq!(
+            promote_imported_offline_catalog(&mut channels, &imported, expired_now, &[]),
+            Err(PatchError::CatalogSnapshotExpired {
+                snapshot_id: String::from("snap-offline-exp-1"),
+            })
+        );
+        assert_eq!(channels["prod"].pinned_catalog_sequence(), 0);
+    }
+
+    // At bundle_deadline - 1, promotion and eligibility both succeed.
+    let updated = promote_imported_offline_catalog(&mut channels, &imported, import_time, &[])?;
+    assert_eq!(updated, vec![String::from("prod")]);
+    let ep = EndpointPatchProfile {
+        tenant_id: t.clone(),
+        target_scope: String::from("site:a"),
+        os_family: String::from("linux-debian"),
+        installed_artifacts: BTreeSet::new(),
+    };
+    let ok_report = evaluate_imported_offline_catalog_eligibility(
+        &imported,
+        &channels,
+        &ep,
+        "pkg-offline-exp",
+        &PatchEligibilityContext {
+            rules: &[],
+            decisions: &[],
+            waivers: &[],
+            now_secs: import_time,
+        },
+    )?;
+    assert_eq!(ok_report.installability, InstallabilityStatus::Installable);
+
+    // Once now_secs reaches bundle_deadline (== and >), eligibility also fails closed.
+    for expired_now in [bundle_deadline, bundle_deadline + 1] {
+        assert_eq!(
+            evaluate_imported_offline_catalog_eligibility(
+                &imported,
+                &channels,
+                &ep,
+                "pkg-offline-exp",
+                &PatchEligibilityContext {
+                    rules: &[],
+                    decisions: &[],
+                    waivers: &[],
+                    now_secs: expired_now,
+                },
+            ),
+            Err(PatchError::CatalogSnapshotExpired {
+                snapshot_id: String::from("snap-offline-exp-1"),
+            })
+        );
+    }
+
+    // Forged bundle targeting a sibling unpromoted channel at the same catalog_sequence (1) with
+    // a conflicting digest MUST fail with a signature/crypto error, never SequenceDigestEquivocation,
+    // whereas an authentically co-signed conflicting bundle DOES trigger SequenceDigestEquivocation.
+    channels.insert(
+        String::from("staging"),
+        ReleaseChannel::new("staging", t.clone(), 0)?,
+    );
+    let mut conflicting_snap = snap.clone();
+    conflicting_snap.snapshot_id = String::from("snap-offline-conflict");
+    conflicting_snap.metadata_source = String::from("forged-mirror");
+    conflicting_snap.catalog_digest = compute_catalog_snapshot_digest(&conflicting_snap)?;
+    let forged_keys = signer_keys("forged-bundle", 0xC3);
+    let forged_bundle_env = sign_envelope(
+        SignatureDomain::ContentManifest,
+        encode_offline_bundle_payload(
+            &t,
+            "staging",
+            &conflicting_snap.snapshot_id,
+            conflicting_snap.catalog_sequence,
+            bundle_deadline,
+            &conflicting_snap.catalog_digest,
+            &bundle_signer,
+        )?,
+        &forged_keys,
+    );
+    let forged_bundle = OfflineCatalogBundle {
+        target_channel_id: String::from("staging"),
+        catalog_sequence: conflicting_snap.catalog_sequence,
+        expires_at_secs: bundle_deadline,
+        declared_catalog_digest: conflicting_snap.catalog_digest,
+        bundle_signer_id: bundle_signer.clone(),
+        bundle_envelope: forged_bundle_env,
+        snapshot_envelope: snap_env,
+        snapshot: conflicting_snap.clone(),
+    };
+    let forged_err = import_offline_catalog_bundle(
+        &t,
+        &channels,
+        "staging",
+        forged_bundle,
+        &OfflineBundleImportContext {
+            authorized_bundle_signers: &auth_b,
+            authorized_catalog_signers: &auth_c,
+            crypto: &ctx,
+            now_secs: import_time,
+            waivers: &[],
+        },
+    );
+    assert!(matches!(forged_err, Err(PatchError::CryptoPolicy(_))));
+
+    let authentic_conflict_bundle_env = sign_envelope(
+        SignatureDomain::ContentManifest,
+        encode_offline_bundle_payload(
+            &t,
+            "staging",
+            &conflicting_snap.snapshot_id,
+            conflicting_snap.catalog_sequence,
+            bundle_deadline,
+            &conflicting_snap.catalog_digest,
+            &bundle_signer,
+        )?,
+        &bundle_keys,
+    );
+    let authentic_conflict_snap_env = sign_envelope(
+        SignatureDomain::ContentManifest,
+        encode_catalog_snapshot_payload(&conflicting_snap)?,
+        &cat_keys,
+    );
+    let authentic_conflict_bundle = OfflineCatalogBundle {
+        target_channel_id: String::from("staging"),
+        catalog_sequence: conflicting_snap.catalog_sequence,
+        expires_at_secs: bundle_deadline,
+        declared_catalog_digest: conflicting_snap.catalog_digest,
+        bundle_signer_id: bundle_signer.clone(),
+        bundle_envelope: authentic_conflict_bundle_env,
+        snapshot_envelope: authentic_conflict_snap_env,
+        snapshot: conflicting_snap,
+    };
+    assert_eq!(
+        import_offline_catalog_bundle(
+            &t,
+            &channels,
+            "staging",
+            authentic_conflict_bundle,
+            &OfflineBundleImportContext {
+                authorized_bundle_signers: &auth_b,
+                authorized_catalog_signers: &auth_c,
+                crypto: &ctx,
+                now_secs: import_time,
+                waivers: &[],
+            },
+        ),
+        Err(PatchError::SequenceDigestEquivocation)
+    );
+    Ok(())
+}
+
+#[test]
+fn revocation_rotation_preserves_absent_revocations_accepts_tombstones_and_bounds_pending_overflow()
+-> Result<(), Box<dyn std::error::Error>> {
+    let t = tenant();
+    let now = 50_000i64;
+    let verifier = DeterministicPatchVerifier;
+    let ctx = test_crypto_context(&verifier);
+    let cat_keys = signer_keys("cat-tomb", 0xD1);
+
+    let make_snap = |id: &str,
+                     seq: u64,
+                     artifacts: Vec<ArtifactEntry>|
+     -> Result<VerifiedCatalogSnapshot, Box<dyn std::error::Error>> {
+        let mut snap = CatalogSnapshot {
+            tenant_id: t.clone(),
+            snapshot_id: String::from(id),
+            catalog_sequence: seq,
+            created_at_secs: now - 100,
+            expires_at_secs: now + 86_400,
+            metadata_source: String::from("vendor-feed"),
+            signer_id: principal("catalog-signer")?,
+            artifacts: artifacts
+                .into_iter()
+                .map(|a| (a.artifact_id.clone(), a))
+                .collect(),
+            catalog_digest: Sha256Digest::from_bytes([0u8; 32]),
+        };
+        snap.catalog_digest = compute_catalog_snapshot_digest(&snap)?;
+        let env = sign_envelope(
+            SignatureDomain::ContentManifest,
+            encode_catalog_snapshot_payload(&snap)?,
+            &cat_keys,
+        );
+        let signer_id = snap.signer_id.clone();
+        let auth = [AuthorizedSigner {
+            tenant_id: &t,
+            principal_id: &signer_id,
+            purpose: SignerPurpose::CatalogSnapshot,
+            trusted_keys: &cat_keys,
+        }];
+        Ok(VerifiedCatalogSnapshot::verify(snap, &env, &auth, &ctx)?)
+    };
+
+    // 1. Locally revoked artifact absent from rotation snapshot S cannot be dropped by empty
+    //    retained sets, and once preserved still blocks a later snapshot S+1 reintroducing it.
+    let clean_art = sample_artifact("pkg-clean", "openssl", "3.0.0", now - 3_600);
+    let snap1 = make_snap("snap-tomb-1", 1, vec![clean_art.clone()])?;
+    let mut channels = BTreeMap::from([(
+        String::from("root"),
+        ReleaseChannel::new("root", t.clone(), 0)?,
+    )]);
+    let _ = promote_channel_pointer(&mut channels, "root", &snap1, now, &[])?;
+    let _ = cascade_revocation(&mut channels, "root", "pkg-absent-bad")?;
+
+    let snap2 = make_snap("snap-tomb-2", 2, vec![clean_art.clone()])?;
+    assert_eq!(
+        rotate_channel_revocation_epoch(
+            &mut channels,
+            "root",
+            &snap2,
+            now,
+            &[],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        ),
+        Err(PatchError::ArtifactRevoked {
+            artifact_id: String::from("pkg-absent-bad"),
+        })
+    );
+    let preserved = BTreeSet::from([String::from("pkg-absent-bad")]);
+    let _ = rotate_channel_revocation_epoch(
+        &mut channels,
+        "root",
+        &snap2,
+        now,
+        &[],
+        &preserved,
+        &BTreeSet::new(),
+    )?;
+    // Later snapshot S+1 trying to reintroduce `pkg-absent-bad` is still blocked!
+    let reintro_art = sample_artifact("pkg-absent-bad", "openssl", "3.0.1", now - 3_600);
+    let snap3 = make_snap("snap-tomb-3", 3, vec![clean_art.clone(), reintro_art])?;
+    assert_eq!(
+        promote_channel_pointer(&mut channels, "root", &snap3, now, &[]),
+        Err(PatchError::ArtifactRevoked {
+            artifact_id: String::from("pkg-absent-bad"),
+        })
+    );
+
+    // 2. Target snapshot carrying revoked tombstones supplies coverage for both own and pending
+    //    artifact and digest revocations without requiring them repeated in retained sets.
+    let pending_digest = Sha256Digest::from_bytes([0xEE; 32]);
+    let mut tomb_art = sample_artifact("pkg-tomb-art", "openssl", "3.0.2", now - 3_600);
+    tomb_art.revoked = true;
+    tomb_art.content_digest = pending_digest;
+    let snap_tomb = make_snap("snap-tomb-4", 4, vec![clean_art.clone(), tomb_art])?;
+    let tomb_state = ReleaseChannelState {
+        channel_id: String::from("tomb-ch"),
+        tenant_id: t.clone(),
+        pinned_snapshot_id: snap1.snapshot().snapshot_id.clone(),
+        pinned_catalog_digest: Some(snap1.snapshot().catalog_digest),
+        pinned_catalog_sequence: 1,
+        inherited_sequence_floor: 0,
+        inherited_sequence_floor_digest: None,
+        min_release_age_secs: 0,
+        parent_channel_id: None,
+        revoked_artifacts: BTreeSet::from([String::from("pkg-tomb-art")]),
+        revoked_content_digests: BTreeSet::new(),
+        pending_quarantined_artifacts: BTreeSet::from([String::from("pkg-tomb-art")]),
+        pending_quarantined_digests: BTreeSet::from([pending_digest]),
+        revocation_epoch: 0,
+        revocation_quarantined: true,
+    };
+    let mut tomb_map = BTreeMap::from([(
+        String::from("tomb-ch"),
+        ReleaseChannel::restore(tomb_state, &t)?,
+    )]);
+    let rotated = rotate_channel_revocation_epoch(
+        &mut tomb_map,
+        "tomb-ch",
+        &snap_tomb,
+        now,
+        &[],
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+    )?;
+    assert_eq!(rotated, vec![String::from("tomb-ch")]);
+    assert!(!tomb_map["tomb-ch"].is_revocation_quarantined());
+    assert!(
+        tomb_map["tomb-ch"]
+            .pending_quarantined_artifacts()
+            .is_empty()
+    );
+    assert!(tomb_map["tomb-ch"].pending_quarantined_digests().is_empty());
+    // Tombstones from the target snapshot remain recorded in the compacted revocation sets so a
+    // subsequent snapshot omitting the tombstone can never un-revoke them.
+    assert_eq!(
+        tomb_map["tomb-ch"].revoked_artifacts(),
+        &BTreeSet::from([String::from("pkg-tomb-art")])
+    );
+    assert_eq!(
+        tomb_map["tomb-ch"].revoked_content_digests(),
+        &BTreeSet::from([pending_digest])
+    );
+
+    // 3. Pending quarantine buffer overflow (> MAX_PENDING_QUARANTINE_REVOCATIONS) fails closed
+    //    without mutating any channel in the hierarchy (neither parent nor saturated child).
+    let full_arts: BTreeSet<String> = (0..MAX_CHANNEL_REVOKED_ARTIFACTS)
+        .map(|i| format!("pkg-full-{i:04}"))
+        .collect();
+    let full_pending_arts: BTreeSet<String> = (0..MAX_PENDING_QUARANTINE_REVOCATIONS)
+        .map(|i| format!("pkg-pend-{i:04}"))
+        .collect();
+    let full_digs: BTreeSet<Sha256Digest> = (0..MAX_CHANNEL_REVOKED_CONTENT_DIGESTS)
+        .map(|i| {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&(i as u32).to_be_bytes());
+            bytes[4] = 0xAA;
+            Sha256Digest::from_bytes(bytes)
+        })
+        .collect();
+    let full_pending_digs: BTreeSet<Sha256Digest> = (0..MAX_PENDING_QUARANTINE_REVOCATIONS)
+        .map(|i| {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&(i as u32).to_be_bytes());
+            bytes[4] = 0xBB;
+            Sha256Digest::from_bytes(bytes)
+        })
+        .collect();
+    let parent_ch = ReleaseChannel::new("parent", t.clone(), 0)?;
+    let child_state = ReleaseChannelState {
+        channel_id: String::from("child"),
+        tenant_id: t.clone(),
+        pinned_snapshot_id: String::new(),
+        pinned_catalog_digest: None,
+        pinned_catalog_sequence: 0,
+        inherited_sequence_floor: 0,
+        inherited_sequence_floor_digest: None,
+        min_release_age_secs: 0,
+        parent_channel_id: Some(String::from("parent")),
+        revoked_artifacts: full_arts,
+        revoked_content_digests: full_digs.clone(),
+        pending_quarantined_artifacts: full_pending_arts.clone(),
+        pending_quarantined_digests: full_pending_digs.clone(),
+        revocation_epoch: 0,
+        revocation_quarantined: true,
+    };
+    let mut overflow_map = BTreeMap::from([
+        (String::from("parent"), parent_ch),
+        (
+            String::from("child"),
+            ReleaseChannel::restore(child_state, &t)?,
+        ),
+    ]);
+    assert_eq!(
+        emergency_cascade_artifact_revocation(&mut overflow_map, "parent", "pkg-overflow-extra"),
+        Err(PatchError::InvalidField {
+            field: "pending_quarantined_artifacts",
+        })
+    );
+    assert!(
+        !overflow_map["parent"]
+            .revoked_artifacts()
+            .contains("pkg-overflow-extra")
+    );
+    // Idempotent re-revocation of an already-revoked primary artifact succeeds even when both
+    // primary and pending quarantine sets are full.
+    let idem_art_out =
+        emergency_cascade_artifact_revocation(&mut overflow_map, "parent", "pkg-full-0000")?;
+    assert_eq!(
+        idem_art_out.revoked_channels,
+        vec![String::from("child"), String::from("parent")]
+    );
+    assert!(idem_art_out.quarantined_channels.is_empty());
+
+    let extra_dig = Sha256Digest::from_bytes([0xCC; 32]);
+    assert_eq!(
+        emergency_cascade_content_digest_revocation(&mut overflow_map, "parent", extra_dig),
+        Err(PatchError::InvalidField {
+            field: "pending_quarantined_digests",
+        })
+    );
+    assert!(
+        !overflow_map["parent"]
+            .revoked_content_digests()
+            .contains(&extra_dig)
+    );
+    // Idempotent re-revocation of an already-revoked primary digest succeeds even when both
+    // primary and pending quarantine sets are full.
+    if let Some(&existing_dig) = full_digs.iter().next() {
+        let idem_dig_out =
+            emergency_cascade_content_digest_revocation(&mut overflow_map, "parent", existing_dig)?;
+        assert_eq!(
+            idem_dig_out.revoked_channels,
+            vec![String::from("child"), String::from("parent")]
+        );
+        assert!(idem_dig_out.quarantined_channels.is_empty());
+    }
+
+    // A quarantined channel whose pending buffer is full but primary set still has room accepts
+    // new emergency revocations directly into its primary sets.
+    let room_primary_state = ReleaseChannelState {
+        channel_id: String::from("room-primary"),
+        tenant_id: t.clone(),
+        pinned_snapshot_id: String::new(),
+        pinned_catalog_digest: None,
+        pinned_catalog_sequence: 0,
+        inherited_sequence_floor: 0,
+        inherited_sequence_floor_digest: None,
+        min_release_age_secs: 0,
+        parent_channel_id: None,
+        revoked_artifacts: BTreeSet::new(),
+        revoked_content_digests: BTreeSet::new(),
+        pending_quarantined_artifacts: full_pending_arts,
+        pending_quarantined_digests: full_pending_digs,
+        revocation_epoch: 0,
+        revocation_quarantined: true,
+    };
+    let mut room_primary_map = BTreeMap::from([(
+        String::from("room-primary"),
+        ReleaseChannel::restore(room_primary_state, &t)?,
+    )]);
+    let room_art_out = emergency_cascade_artifact_revocation(
+        &mut room_primary_map,
+        "room-primary",
+        "pkg-fits-primary",
+    )?;
+    assert_eq!(
+        room_art_out.revoked_channels,
+        vec![String::from("room-primary")]
+    );
+    assert!(
+        room_primary_map["room-primary"]
+            .revoked_artifacts()
+            .contains("pkg-fits-primary")
+    );
+    let room_dig_out = emergency_cascade_content_digest_revocation(
+        &mut room_primary_map,
+        "room-primary",
+        extra_dig,
+    )?;
+    assert_eq!(
+        room_dig_out.revoked_channels,
+        vec![String::from("room-primary")]
+    );
+    assert!(
+        room_primary_map["room-primary"]
+            .revoked_content_digests()
+            .contains(&extra_dig)
+    );
+    Ok(())
+}
+
+#[test]
+fn catalog_identifiers_reject_interior_whitespace_control_and_invisible_unicode()
+-> Result<(), Box<dyn std::error::Error>> {
+    let t = tenant();
+    let zwsp_id = String::from_utf8(vec![b'p', b'r', 0xE2, 0x80, 0x8B, b'o', b'd'])?;
+    for bad_id in ["a b", "a\tb", "a\nb", zwsp_id.as_str()] {
+        assert_eq!(
+            ReleaseChannel::new(bad_id, t.clone(), 0),
+            Err(PatchError::InvalidField {
+                field: "channel_id",
+            })
+        );
+        let bad_art = sample_artifact(bad_id, "openssl", "1.0.0", 1_000);
+        let bad_snap = build_snapshot(vec![bad_art])?;
+        assert_eq!(
+            bad_snap.validate_basic_bounds(),
+            Err(PatchError::InvalidField {
+                field: "artifact_entry",
+            })
+        );
+        let bad_state = ReleaseChannelState {
+            channel_id: String::from("valid-ch"),
+            tenant_id: t.clone(),
+            pinned_snapshot_id: String::new(),
+            pinned_catalog_digest: None,
+            pinned_catalog_sequence: 0,
+            inherited_sequence_floor: 0,
+            inherited_sequence_floor_digest: None,
+            min_release_age_secs: 0,
+            parent_channel_id: None,
+            revoked_artifacts: BTreeSet::new(),
+            revoked_content_digests: BTreeSet::new(),
+            pending_quarantined_artifacts: BTreeSet::from([String::from(bad_id)]),
+            pending_quarantined_digests: BTreeSet::new(),
+            revocation_epoch: 0,
+            revocation_quarantined: false,
+        };
+        assert_eq!(
+            ReleaseChannel::restore(bad_state, &t),
+            Err(PatchError::InvalidField {
+                field: "pending_quarantined_artifacts",
+            })
+        );
+    }
     Ok(())
 }

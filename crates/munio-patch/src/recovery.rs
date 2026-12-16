@@ -138,8 +138,10 @@ pub const MAX_RECOVERY_OPERATOR_INSTRUCTIONS_BYTES: usize = 4_096;
 fn is_valid_recovery_id(raw: &str, max_bytes: usize) -> bool {
     !raw.is_empty()
         && raw.len() <= max_bytes
-        && raw.trim() == raw
-        && !raw.chars().any(char::is_control)
+        && raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'-' | b'_' | b'.' | b':' | b'/' | b'+' | b'@' | b'~')
+        })
 }
 
 /// Signed passing reversal-fixture attestation payload required before a plan may claim
@@ -1306,11 +1308,17 @@ mod tests {
         // N+1, leading/trailing whitespace, and control characters on fixture_id and
         // support_profile_id rejected BEFORE copying/encoding in BOTH encode_reversal_fixture_payload
         // and VerifiedReversalFixture::verify.
+        let zero_width_id = String::from_utf8(vec![b'r', b'e', b'v', 0xE2, 0x80, 0x8B, b'1'])
+            .map_err(|_| PatchError::InvalidField {
+                field: "fixture_id",
+            })?;
         for bad_fixture_id in [
             "f".repeat(MAX_REVERSAL_FIXTURE_ID_BYTES + 1),
             String::from(" rev-001"),
             String::from("rev-001 "),
+            String::from("rev 001"),
             String::from("rev\t001"),
+            zero_width_id.clone(),
         ] {
             let att = ReversalFixtureAttestation {
                 tenant_id: t.clone(),
@@ -1336,7 +1344,9 @@ mod tests {
             "p".repeat(MAX_SUPPORT_PROFILE_ID_BYTES + 1),
             String::from(" linux-ostree"),
             String::from("linux-ostree "),
+            String::from("linux ostree"),
             String::from("linux\rostre"),
+            zero_width_id,
         ] {
             let att = ReversalFixtureAttestation {
                 tenant_id: t.clone(),

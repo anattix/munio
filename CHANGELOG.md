@@ -103,11 +103,14 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
       (`evaluate_sla_status_for_snapshot`), and target-channel-bound air-gapped offline bundle
       import (`import_offline_catalog_bundle`, `promote_imported_offline_catalog`,
       `evaluate_imported_offline_catalog_eligibility`).
-  - `munio-patch::recovery`: four-class explicit recovery taxonomy (`RollbackAutomatic`,
-    `UninstallWindowed`, `ManualRemediation`, `NonReversibleWithBackup`) with cryptographically
-    verified TTL-bounded reversal-fixture witnesses (`VerifiedReversalFixture`), bounded witness
-    metadata validation, plan-level `UninstallWindowed` expiry enforcement across all classes, and
-    refusal of silent reclassification.
+  - `munio-patch::recovery` (`crates/munio-patch/src/recovery.rs`): four-class explicit recovery
+    taxonomy (`RecoveryClass::{TestedReversal, Compensation, Restore, Irreversible}`) paired with
+    orthogonal mechanism guarantees (`MechanismGuarantee::{AtomicImage, PackageBestEffort,
+    UninstallWindowed, AvailabilityOnly, None}`), cryptographically verified TTL-bounded
+    reversal-fixture witnesses (`VerifiedReversalFixture`), bounded witness metadata validation,
+    mandatory plan-level `uninstall_window_expires_at_secs` with exclusive expiry enforcement
+    (`now_secs >= uninstall_window_expires_at_secs`) for `MechanismGuarantee::UninstallWindowed`
+    across all recovery classes, and refusal of silent reclassification.
   - `munio-patch::campaign` (`admission`, `pause`, `revision`, `archive`, `ledger`, `evidence`):
     - Multi-ring and sequential multi-wave campaigns (`CampaignRevision`) with canonical ASCII
       campaign IDs, disjoint pinned endpoint cohorts, value-copied ring templates, digest-pinned

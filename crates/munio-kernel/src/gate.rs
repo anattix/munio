@@ -398,6 +398,10 @@ const fn compute_soak_progress(
 
 /// Advance or reset a promotion soak clock over a slice of required predicate statuses.
 ///
+/// This is a low-level soak-clock primitive that does **not** enforce evaluation-gap expiry,
+/// cohort/content/policy binding, or timestamped post-start health-sample freshness. Production
+/// promotion callers should use [`evaluate_promotion_gate`] instead.
+///
 /// Rules:
 /// - Any [`HealthPredicateStatus::Fail`] resets `next_started_at_secs` to `None` and returns
 ///   [`SoakOutcome::Failed`].
@@ -890,7 +894,7 @@ pub fn evaluate_promotion_gate(
             if observation
                 .health_signals
                 .iter()
-                .any(|signal| signal.observed_at_secs < started_at_secs)
+                .any(|signal| signal.observed_at_secs <= started_at_secs)
             {
                 return Ok(GateEvaluation {
                     decision: GateDecision::Unknown,
@@ -1615,9 +1619,10 @@ mod kani_proofs {
                     };
                     let elapsed = now_secs.abs_diff(expected_start);
                     if elapsed >= required_soak_secs {
-                        if obs_at < expected_start {
+                        if obs_at <= expected_start {
                             assert_eq!(eval.decision, GateDecision::Unknown);
                             assert!(eval.next_soak.is_none());
+                            kani::cover!(obs_at == expected_start);
                         } else {
                             assert_eq!(
                                 eval.decision,
@@ -1626,6 +1631,7 @@ mod kani_proofs {
                                     elapsed_secs: elapsed,
                                 }
                             );
+                            kani::cover!(obs_at > expected_start);
                             assert_eq!(
                                 eval.next_soak,
                                 Some(SoakClock {
@@ -3758,9 +3764,9 @@ mod tests {
             ))
         );
 
-        // Exact boundary: every required signal observed at or after started_at_secs (2_000)
-        // permits promotion.
-        let exact_post_reset = [
+        // Exact boundary: a sample observed at the exact soak-start instant (2_000 ==
+        // started_at_secs) must NOT complete the soak without a strictly post-start sample.
+        let exact_start_sample = [
             HealthSignalObservation {
                 signal_id: "crash-rate",
                 status: Some(HealthPredicateStatus::Pass),
@@ -3772,6 +3778,35 @@ mod tests {
                 observed_at_secs: 2_000,
             },
         ];
+        let start_sample_blocked = evaluate_promotion_gate(
+            &policy,
+            &GateObservation {
+                now_secs: 2_300,
+                cohort_digest: cohort_d,
+                content_digest: content_v2,
+                counts: good_counts,
+                health_signals: &exact_start_sample,
+            },
+            v2_eval.next_soak.as_ref(),
+        );
+        assert_eq!(
+            start_sample_blocked.map(|e| (e.decision, e.next_soak)),
+            Ok((GateDecision::Unknown, None))
+        );
+
+        // Strictly post-start samples (2_001 > started_at_secs) permit promotion.
+        let strictly_post_start = [
+            HealthSignalObservation {
+                signal_id: "crash-rate",
+                status: Some(HealthPredicateStatus::Pass),
+                observed_at_secs: 2_001,
+            },
+            HealthSignalObservation {
+                signal_id: "agent-heartbeat",
+                status: Some(HealthPredicateStatus::Pass),
+                observed_at_secs: 2_001,
+            },
+        ];
         let promoted = evaluate_promotion_gate(
             &policy,
             &GateObservation {
@@ -3779,7 +3814,7 @@ mod tests {
                 cohort_digest: cohort_d,
                 content_digest: content_v2,
                 counts: good_counts,
-                health_signals: &exact_post_reset,
+                health_signals: &strictly_post_start,
             },
             v2_eval.next_soak.as_ref(),
         );
@@ -3790,6 +3825,74 @@ mod tests {
                 elapsed_secs: 300,
             })
         );
+
+        // Long-window regression: even when signal max-age (7d) and evaluation gap (2d) exceed
+        // the required soak (1d), reusing the soak-start sample one day later cannot complete
+        // the soak, whereas a fresh post-start sample succeeds.
+        let long_policy = GatePolicy {
+            required_soak_secs: 86_400,
+            max_evaluation_gap_secs: 2 * 86_400,
+            required_signals: alloc::vec![RequiredHealthSignal::new("crash-rate", 7 * 86_400)],
+            default_signal_max_age_secs: 7 * 86_400,
+            ..policy.clone()
+        };
+        let start_sig = [HealthSignalObservation {
+            signal_id: "crash-rate",
+            status: Some(HealthPredicateStatus::Pass),
+            observed_at_secs: 10_000,
+        }];
+        let long_start_res = evaluate_promotion_gate(
+            &long_policy,
+            &GateObservation {
+                now_secs: 10_000,
+                cohort_digest: cohort_d,
+                content_digest: content_v2,
+                counts: good_counts,
+                health_signals: &start_sig,
+            },
+            None,
+        );
+        assert!(long_start_res.is_ok(), "expected long-window soak start");
+        if let Ok(long_start) = long_start_res {
+            let reused_blocked = evaluate_promotion_gate(
+                &long_policy,
+                &GateObservation {
+                    now_secs: 10_000 + 86_400,
+                    cohort_digest: cohort_d,
+                    content_digest: content_v2,
+                    counts: good_counts,
+                    health_signals: &start_sig,
+                },
+                long_start.next_soak.as_ref(),
+            );
+            assert_eq!(
+                reused_blocked.map(|e| (e.decision, e.next_soak)),
+                Ok((GateDecision::Unknown, None))
+            );
+            let post_start_sig = [HealthSignalObservation {
+                signal_id: "crash-rate",
+                status: Some(HealthPredicateStatus::Pass),
+                observed_at_secs: 10_001,
+            }];
+            let post_start_promoted = evaluate_promotion_gate(
+                &long_policy,
+                &GateObservation {
+                    now_secs: 10_000 + 86_400,
+                    cohort_digest: cohort_d,
+                    content_digest: content_v2,
+                    counts: good_counts,
+                    health_signals: &post_start_sig,
+                },
+                long_start.next_soak.as_ref(),
+            );
+            assert_eq!(
+                post_start_promoted.map(|e| e.decision),
+                Ok(GateDecision::Promote {
+                    started_at_secs: 10_000,
+                    elapsed_secs: 86_400,
+                })
+            );
+        }
 
         // Zero min_success_rate without strict failure ceiling (< 1) is rejected.
         let mut zero_no_cap = policy.clone();
@@ -3825,7 +3928,7 @@ mod tests {
                     failed_terminal: 2,
                     ..CohortCounts::default()
                 },
-                health_signals: &exact_post_reset,
+                health_signals: &strictly_post_start,
             },
             None,
         );

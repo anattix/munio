@@ -1154,10 +1154,15 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
     assert!(matches!(eval_soak.decision, GateDecision::Soaking { .. }));
     assert_eq!(campaign.rings()[0].state(), RingState::Soaking);
 
+    let healthy_post_soak = [HealthSignalObservation {
+        signal_id: "canary-health",
+        status: Some(HealthPredicateStatus::Pass),
+        observed_at_secs: now_secs + 300,
+    }];
     let eval_promote = campaign.evaluate_active_ring_gate_from_ledger(
         &mut ledger,
         now_secs + 300,
-        &healthy,
+        &healthy_post_soak,
         &canary_connectivity,
         "b1c2d3e4f5061728394a5b6c7d8e9f01",
     )?;

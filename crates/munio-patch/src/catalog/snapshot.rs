@@ -119,6 +119,10 @@ pub const MAX_CHANNEL_REVOKED_ARTIFACTS: usize = MAX_CATALOG_ARTIFACTS;
 /// Maximum number of revoked payload content digests retained on a single [`super::ReleaseChannel`].
 pub const MAX_CHANNEL_REVOKED_CONTENT_DIGESTS: usize = MAX_CATALOG_ARTIFACTS;
 
+/// Maximum number of overflowing emergency revocations persisted in a channel's quarantine pending
+/// set per dimension (artifact IDs and payload content digests) before failing closed.
+pub const MAX_PENDING_QUARANTINE_REVOCATIONS: usize = 256;
+
 /// Percentage threshold (`0..=100`) of [`MAX_CHANNEL_REVOKED_ARTIFACTS`] or
 /// [`MAX_CHANNEL_REVOKED_CONTENT_DIGESTS`] at which [`super::ReleaseChannel::revocation_capacity_status`]
 /// raises an approaching-capacity warning.

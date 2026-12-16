@@ -39,8 +39,9 @@ pub use self::archive::{
 pub use self::archive::{
     DurableFloorAnchorCheckpoint, DurableRetiredFloorAnchor, ExportedTenantFloors,
     MAX_FLOOR_ANCHOR_ID_BYTES, MAX_FLOOR_ANCHOR_MIGRATION_BATCH, RetiredCampaignArchive,
-    RetiredCampaignMarker, RetiredMarkersSnapshot, compute_floor_anchor_history_digest,
-    compute_floor_anchor_state_digest, validate_floor_anchor_id,
+    RetiredCampaignMarker, RetiredMarkersSnapshot, WatermarkPersistenceOutcome,
+    compute_floor_anchor_history_digest, compute_floor_anchor_state_digest,
+    validate_floor_anchor_id,
 };
 pub use self::evidence::{
     ComplianceEvidenceMetadata, LedgerExecutionLookup,

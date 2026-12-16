@@ -132,15 +132,16 @@ pub struct OfflineCatalogBundle {
 }
 
 /// Verified result of importing an air-gapped [`OfflineCatalogBundle`], preserving the signed
-/// destination release channel binding, the embedded [`VerifiedCatalogSnapshot`], and the outer
-/// bundle's cryptographic [`PolicyDecision`].
+/// destination release channel binding, the signed outer bundle expiration timestamp, the embedded
+/// [`VerifiedCatalogSnapshot`], and the outer bundle's cryptographic [`PolicyDecision`].
 ///
-/// To promote the imported snapshot without losing its signed destination channel binding, pass
-/// this witness to [`promote_imported_offline_catalog`] (or use the atomic
+/// To promote the imported snapshot without losing its signed destination channel binding or outer
+/// bundle deadline, pass this witness to [`promote_imported_offline_catalog`] (or use the atomic
 /// [`import_and_promote_offline_catalog_bundle`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedOfflineCatalog {
     target_channel_id: String,
+    bundle_expires_at_secs: i64,
     snapshot: VerifiedCatalogSnapshot,
     bundle_policy_decision: PolicyDecision,
 }
@@ -150,6 +151,13 @@ impl ImportedOfflineCatalog {
     #[must_use]
     pub fn target_channel_id(&self) -> &str {
         &self.target_channel_id
+    }
+
+    /// Exclusive UTC expiration timestamp in seconds cryptographically bound by the signed outer
+    /// bundle.
+    #[must_use]
+    pub const fn bundle_expires_at_secs(&self) -> i64 {
+        self.bundle_expires_at_secs
     }
 
     /// Borrow the underlying [`CatalogSnapshot`] metadata for read-only inspection.
@@ -303,17 +311,6 @@ pub fn import_offline_catalog_bundle(
             candidate_sequence: bundle.catalog_sequence,
         });
     }
-    check_sequence_digest_binding(
-        &ancestry,
-        bundle.catalog_sequence,
-        bundle.declared_catalog_digest,
-    )?;
-    check_tenant_sequence_digest_consistency(
-        channels,
-        expected_tenant,
-        bundle.catalog_sequence,
-        bundle.declared_catalog_digest,
-    )?;
     if bundle.expires_at_secs <= bundle.snapshot.created_at_secs
         || bundle.expires_at_secs > bundle.snapshot.expires_at_secs
     {
@@ -355,6 +352,13 @@ pub fn import_offline_catalog_bundle(
     )?;
     let snap = verified_snapshot.snapshot();
     snap.validate_freshness(context.now_secs)?;
+    check_sequence_digest_binding(&ancestry, bundle.catalog_sequence, snap.catalog_digest)?;
+    check_tenant_sequence_digest_consistency(
+        channels,
+        expected_tenant,
+        bundle.catalog_sequence,
+        snap.catalog_digest,
+    )?;
     let waiver_index = index_verified_waivers(
         context.waivers,
         &channel.tenant_id,
@@ -401,6 +405,7 @@ pub fn import_offline_catalog_bundle(
 
     Ok(ImportedOfflineCatalog {
         target_channel_id: bundle.target_channel_id,
+        bundle_expires_at_secs: bundle.expires_at_secs,
         snapshot: verified_snapshot,
         bundle_policy_decision,
     })
@@ -410,18 +415,25 @@ pub fn import_offline_catalog_bundle(
 /// verified embedded snapshot, cascading revocations and monotonic sequence watermarks to all
 /// descendants.
 ///
-/// Preserves the signed offline bundle's destination channel binding so an imported witness cannot
-/// be replayed onto a different release channel.
+/// Preserves both the signed offline bundle's destination channel binding and its authenticated
+/// outer expiration deadline (`now_secs < imported.bundle_expires_at_secs()`) so an imported
+/// witness cannot be replayed onto a different channel or promoted after the outer bundle expires.
 ///
 /// # Errors
 ///
-/// Returns any error from [`promote_channel_pointer`] without mutating `channels` on failure.
+/// Returns [`PatchError::CatalogSnapshotExpired`] if `now_secs >= imported.bundle_expires_at_secs()`
+/// or any error from [`promote_channel_pointer`] without mutating `channels` on failure.
 pub fn promote_imported_offline_catalog(
     channels: &mut BTreeMap<String, ReleaseChannel>,
     imported: &ImportedOfflineCatalog,
     now_secs: i64,
     waivers: &[VerifiedEmergencyAgeWaiver],
 ) -> Result<Vec<String>, PatchError> {
+    if now_secs >= imported.bundle_expires_at_secs {
+        return Err(PatchError::CatalogSnapshotExpired {
+            snapshot_id: imported.snapshot_id().to_owned(),
+        });
+    }
     promote_channel_pointer(
         channels,
         &imported.target_channel_id,
@@ -432,11 +444,14 @@ pub fn promote_imported_offline_catalog(
 }
 
 /// Evaluate patch eligibility against the verified snapshot and destination release channel bound
-/// inside `imported`.
+/// inside `imported`, enforcing the signed outer bundle deadline
+/// (`context.now_secs < imported.bundle_expires_at_secs()`).
 ///
 /// # Errors
 ///
-/// Returns any error from [`evaluate_patch_eligibility`].
+/// Returns [`PatchError::CatalogSnapshotExpired`] if
+/// `context.now_secs >= imported.bundle_expires_at_secs()` or any error from
+/// [`evaluate_patch_eligibility`].
 pub fn evaluate_imported_offline_catalog_eligibility(
     imported: &ImportedOfflineCatalog,
     channels: &BTreeMap<String, ReleaseChannel>,
@@ -444,6 +459,11 @@ pub fn evaluate_imported_offline_catalog_eligibility(
     artifact_id: &str,
     context: &PatchEligibilityContext<'_>,
 ) -> Result<PatchEligibilityReport, PatchError> {
+    if context.now_secs >= imported.bundle_expires_at_secs {
+        return Err(PatchError::CatalogSnapshotExpired {
+            snapshot_id: imported.snapshot_id().to_owned(),
+        });
+    }
     evaluate_patch_eligibility(
         &imported.snapshot,
         channels,

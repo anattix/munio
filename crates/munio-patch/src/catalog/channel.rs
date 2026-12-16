@@ -11,7 +11,8 @@ use crate::error::PatchError;
 use super::is_valid_catalog_id;
 use super::snapshot::{
     CatalogSnapshot, MAX_CHANNEL_REVOKED_ARTIFACTS, MAX_CHANNEL_REVOKED_CONTENT_DIGESTS,
-    REVOCATION_CAPACITY_WARNING_PERCENT, VerifiedCatalogSnapshot,
+    MAX_PENDING_QUARANTINE_REVOCATIONS, REVOCATION_CAPACITY_WARNING_PERCENT,
+    VerifiedCatalogSnapshot,
 };
 use super::waiver::{
     ReleaseAgeGateInput, VerifiedEmergencyAgeWaiver, enforce_release_age_gate,
@@ -100,6 +101,13 @@ pub struct ReleaseChannelState {
     pub revocation_epoch: u64,
     /// Whether this channel is quarantined fail-closed after revocation set saturation.
     pub revocation_quarantined: bool,
+    /// Overflowing emergency artifact ID revocations persisted while this channel is quarantined so
+    /// [`rotate_channel_revocation_epoch`] cannot clear quarantine without preserving them.
+    pub pending_quarantined_artifacts: BTreeSet<String>,
+    /// Overflowing emergency payload content-digest revocations persisted while this channel is
+    /// quarantined so [`rotate_channel_revocation_epoch`] cannot clear quarantine without
+    /// preserving them.
+    pub pending_quarantined_digests: BTreeSet<Sha256Digest>,
 }
 
 /// Externally anchored monotonic watermark used by [`ReleaseChannel::restore_anchored`] to reject
@@ -150,11 +158,20 @@ pub struct ReleaseChannel {
     pub(super) revoked_content_digests: BTreeSet<Sha256Digest>,
     pub(super) revocation_epoch: u64,
     pub(super) revocation_quarantined: bool,
+    pub(super) pending_quarantined_artifacts: BTreeSet<String>,
+    pub(super) pending_quarantined_digests: BTreeSet<Sha256Digest>,
 }
 
 impl ReleaseChannel {
     /// Construct a new unpromoted root [`ReleaseChannel`] (with no parent channel) after
     /// validating `channel_id`.
+    ///
+    /// # Persistence Trust Boundary
+    ///
+    /// This constructor creates a fresh unpromoted root channel at sequence `0`. Do **not** call
+    /// `new` to reconstruct an existing persisted channel across restarts; load persisted channel
+    /// state from an atomic latest-state store via [`Self::restore_anchored`] (or [`Self::restore`]
+    /// when backed by a linearizable latest-state store).
     ///
     /// To create a descendant channel linked to an existing upstream channel, use
     /// [`Self::new_child`], which atomically inherits the parent's tenant, revocations, and
@@ -162,7 +179,7 @@ impl ReleaseChannel {
     ///
     /// # Errors
     ///
-    /// Returns [`PatchError::InvalidField`] if `channel_id` is empty, untrimmed, or exceeds
+    /// Returns [`PatchError::InvalidField`] if `channel_id` is invalid or exceeds
     /// [`super::MAX_CATALOG_ID_BYTES`].
     pub fn new(
         channel_id: impl Into<String>,
@@ -189,19 +206,21 @@ impl ReleaseChannel {
             revoked_content_digests: BTreeSet::new(),
             revocation_epoch: 0,
             revocation_quarantined: false,
+            pending_quarantined_artifacts: BTreeSet::new(),
+            pending_quarantined_digests: BTreeSet::new(),
         })
     }
 
     /// Construct a new unpromoted child [`ReleaseChannel`] linked to `parent`, immediately
-    /// inheriting `parent.tenant_id()`, all `parent.revoked_artifacts()` and
-    /// `parent.revoked_content_digests()`, revocation epoch and quarantine posture, and
-    /// `parent.effective_sequence_floor()` together with its bound catalog digest so newly created
-    /// child channels can never bypass prior parent revocations or equivocate at/behind the
-    /// parent's sequence watermark.
+    /// inheriting `parent.tenant_id()`, all `parent.revoked_artifacts()`,
+    /// `parent.revoked_content_digests()`, and pending quarantine revocations, revocation epoch
+    /// and quarantine posture, and `parent.effective_sequence_floor()` together with its bound
+    /// catalog digest so newly created child channels can never bypass prior parent revocations or
+    /// equivocate at/behind the parent's sequence watermark.
     ///
     /// # Errors
     ///
-    /// Returns [`PatchError::InvalidField`] if `channel_id` is empty, untrimmed, exceeds
+    /// Returns [`PatchError::InvalidField`] if `channel_id` is invalid, exceeds
     /// [`super::MAX_CATALOG_ID_BYTES`], or equals `parent.channel_id()`.
     pub fn new_child(
         channel_id: impl Into<String>,
@@ -228,6 +247,8 @@ impl ReleaseChannel {
             revoked_content_digests: parent.revoked_content_digests.clone(),
             revocation_epoch: parent.revocation_epoch,
             revocation_quarantined: parent.revocation_quarantined,
+            pending_quarantined_artifacts: parent.pending_quarantined_artifacts.clone(),
+            pending_quarantined_digests: parent.pending_quarantined_digests.clone(),
         })
     }
 
@@ -334,6 +355,18 @@ impl ReleaseChannel {
         self.revocation_quarantined
     }
 
+    /// Overflowing emergency artifact ID revocations recorded while quarantined.
+    #[must_use]
+    pub const fn pending_quarantined_artifacts(&self) -> &BTreeSet<String> {
+        &self.pending_quarantined_artifacts
+    }
+
+    /// Overflowing emergency payload content-digest revocations recorded while quarantined.
+    #[must_use]
+    pub const fn pending_quarantined_digests(&self) -> &BTreeSet<Sha256Digest> {
+        &self.pending_quarantined_digests
+    }
+
     /// Report current revocation-set utilization, approaching-capacity warning flags, and
     /// quarantine status for this channel.
     #[must_use]
@@ -376,6 +409,8 @@ impl ReleaseChannel {
             revoked_content_digests: self.revoked_content_digests.clone(),
             revocation_epoch: self.revocation_epoch,
             revocation_quarantined: self.revocation_quarantined,
+            pending_quarantined_artifacts: self.pending_quarantined_artifacts.clone(),
+            pending_quarantined_digests: self.pending_quarantined_digests.clone(),
         }
     }
 
@@ -456,6 +491,29 @@ impl ReleaseChannel {
                 field: "revoked_content_digests",
             });
         }
+        if state.pending_quarantined_artifacts.len() > MAX_PENDING_QUARANTINE_REVOCATIONS
+            || state
+                .pending_quarantined_artifacts
+                .iter()
+                .any(|artifact_id| !is_valid_catalog_id(artifact_id))
+        {
+            return Err(PatchError::InvalidField {
+                field: "pending_quarantined_artifacts",
+            });
+        }
+        if state.pending_quarantined_digests.len() > MAX_PENDING_QUARANTINE_REVOCATIONS {
+            return Err(PatchError::InvalidField {
+                field: "pending_quarantined_digests",
+            });
+        }
+        if (!state.pending_quarantined_artifacts.is_empty()
+            || !state.pending_quarantined_digests.is_empty())
+            && !state.revocation_quarantined
+        {
+            return Err(PatchError::InvalidField {
+                field: "revocation_quarantined",
+            });
+        }
         Ok(Self {
             channel_id: state.channel_id,
             tenant_id: state.tenant_id,
@@ -470,6 +528,8 @@ impl ReleaseChannel {
             revoked_content_digests: state.revoked_content_digests,
             revocation_epoch: state.revocation_epoch,
             revocation_quarantined: state.revocation_quarantined,
+            pending_quarantined_artifacts: state.pending_quarantined_artifacts,
+            pending_quarantined_digests: state.pending_quarantined_digests,
         })
     }
 
@@ -514,14 +574,22 @@ impl ReleaseChannel {
             });
         }
         for required_revoked in &anchor.required_revoked_artifacts {
-            if !restored.revoked_artifacts.contains(required_revoked) {
+            if !restored.revoked_artifacts.contains(required_revoked)
+                && !restored
+                    .pending_quarantined_artifacts
+                    .contains(required_revoked)
+            {
                 return Err(PatchError::ArtifactRevoked {
                     artifact_id: required_revoked.clone(),
                 });
             }
         }
         for required_digest in &anchor.required_revoked_content_digests {
-            if !restored.revoked_content_digests.contains(required_digest) {
+            if !restored.revoked_content_digests.contains(required_digest)
+                && !restored
+                    .pending_quarantined_digests
+                    .contains(required_digest)
+            {
                 return Err(PatchError::RevokedContentDigestMissing {
                     content_digest: *required_digest,
                 });
@@ -588,7 +656,9 @@ pub(super) fn resolve_channel_ancestry(
     };
 
     let mut effective_revoked = target.revoked_artifacts.clone();
+    effective_revoked.extend(target.pending_quarantined_artifacts.iter().cloned());
     let mut effective_revoked_digests = target.revoked_content_digests.clone();
+    effective_revoked_digests.extend(target.pending_quarantined_digests.iter().copied());
     let mut ancestor_revoked = BTreeSet::new();
     let mut ancestor_revoked_digests = BTreeSet::new();
     let mut ancestor_quarantined: Option<String> = None;
@@ -625,9 +695,13 @@ pub(super) fn resolve_channel_ancestry(
             }
         }
         ancestor_revoked.extend(parent.revoked_artifacts.iter().cloned());
+        ancestor_revoked.extend(parent.pending_quarantined_artifacts.iter().cloned());
         ancestor_revoked_digests.extend(parent.revoked_content_digests.iter().copied());
+        ancestor_revoked_digests.extend(parent.pending_quarantined_digests.iter().copied());
         effective_revoked.extend(parent.revoked_artifacts.iter().cloned());
+        effective_revoked.extend(parent.pending_quarantined_artifacts.iter().cloned());
         effective_revoked_digests.extend(parent.revoked_content_digests.iter().copied());
+        effective_revoked_digests.extend(parent.pending_quarantined_digests.iter().copied());
         record_sequence_digest(
             &mut ancestor_sequence_digests,
             parent.pinned_catalog_sequence,
@@ -1123,6 +1197,22 @@ pub fn emergency_cascade_artifact_revocation(
     validate_channel_map_keys(channels)?;
     let descendants = collect_descendants_fail_closed(channels, root_channel_id)?;
 
+    // Preflight pending-quarantine capacity before mutating any channel so an overflowed emergency
+    // revocation is never silently dropped.
+    for ch_id in core::iter::once(root_channel_id).chain(descendants.iter().map(String::as_str)) {
+        if let Some(ch) = channels.get(ch_id) {
+            let fits_primary = ch.revoked_artifacts.contains(artifact_id)
+                || ch.revoked_artifacts.len() < MAX_CHANNEL_REVOKED_ARTIFACTS;
+            let fits_pending = ch.pending_quarantined_artifacts.contains(artifact_id)
+                || ch.pending_quarantined_artifacts.len() < MAX_PENDING_QUARANTINE_REVOCATIONS;
+            if !fits_primary && !fits_pending {
+                return Err(PatchError::InvalidField {
+                    field: "pending_quarantined_artifacts",
+                });
+            }
+        }
+    }
+
     let mut revoked_channels = Vec::new();
     let mut quarantined_channels = Vec::new();
     for ch_id in core::iter::once(root_channel_id.to_owned()).chain(descendants) {
@@ -1133,6 +1223,8 @@ pub fn emergency_cascade_artifact_revocation(
                 ch.revoked_artifacts.insert(artifact_id.to_owned());
                 revoked_channels.push(ch_id);
             } else {
+                ch.pending_quarantined_artifacts
+                    .insert(artifact_id.to_owned());
                 ch.revocation_quarantined = true;
                 quarantined_channels.push(ch_id);
             }
@@ -1146,22 +1238,24 @@ pub fn emergency_cascade_artifact_revocation(
     })
 }
 
-/// Emergency payload content-digest revocation cascade that can never refuse to block a newly
-/// revoked payload digest due to revocation-set saturation.
+/// Emergency payload content-digest revocation cascade that persists overflowing revocations in
+/// bounded quarantine storage instead of silently dropping them.
 ///
 /// For `root_channel_id` and every descendant channel in the same tenant, records `content_digest`
 /// directly whenever capacity permits (or it is already present). Any channel whose
 /// `revoked_content_digests` set is already at [`MAX_CHANNEL_REVOKED_CONTENT_DIGESTS`] without
-/// containing `content_digest` is transitioned into fail-closed revocation quarantine
+/// containing `content_digest` persists `content_digest` in its bounded pending quarantine set
+/// (`pending_quarantined_digests`) and transitions into fail-closed revocation quarantine
 /// (`is_revocation_quarantined() == true`), blocking promotion, offline import, and eligibility
 /// evaluation on that channel and all of its descendants until [`rotate_channel_revocation_epoch`]
-/// advances onto a verified clean snapshot.
+/// proves every own and pending revocation is retained.
 ///
 /// # Errors
 ///
 /// Returns [`PatchError::ChannelMapInconsistent`], [`PatchError::ChannelNotFound`],
-/// [`PatchError::TenantMismatch`], or [`PatchError::ChannelHierarchyInvalid`] without mutating
-/// `channels` on failure.
+/// [`PatchError::TenantMismatch`], [`PatchError::ChannelHierarchyInvalid`], or
+/// [`PatchError::InvalidField`] (`field: "pending_quarantined_digests"`) if a saturated channel's
+/// pending quarantine buffer is also full, without mutating `channels` on failure.
 pub fn emergency_cascade_content_digest_revocation(
     channels: &mut BTreeMap<String, ReleaseChannel>,
     root_channel_id: &str,
@@ -1169,6 +1263,22 @@ pub fn emergency_cascade_content_digest_revocation(
 ) -> Result<EmergencyRevocationOutcome, PatchError> {
     validate_channel_map_keys(channels)?;
     let descendants = collect_descendants_fail_closed(channels, root_channel_id)?;
+
+    // Preflight pending-quarantine capacity before mutating any channel so an overflowed digest
+    // revocation is never silently dropped.
+    for ch_id in core::iter::once(root_channel_id).chain(descendants.iter().map(String::as_str)) {
+        if let Some(ch) = channels.get(ch_id) {
+            let fits_primary = ch.revoked_content_digests.contains(&content_digest)
+                || ch.revoked_content_digests.len() < MAX_CHANNEL_REVOKED_CONTENT_DIGESTS;
+            let fits_pending = ch.pending_quarantined_digests.contains(&content_digest)
+                || ch.pending_quarantined_digests.len() < MAX_PENDING_QUARANTINE_REVOCATIONS;
+            if !fits_primary && !fits_pending {
+                return Err(PatchError::InvalidField {
+                    field: "pending_quarantined_digests",
+                });
+            }
+        }
+    }
 
     let mut revoked_channels = Vec::new();
     let mut quarantined_channels = Vec::new();
@@ -1180,6 +1290,7 @@ pub fn emergency_cascade_content_digest_revocation(
                 ch.revoked_content_digests.insert(content_digest);
                 revoked_channels.push(ch_id);
             } else {
+                ch.pending_quarantined_digests.insert(content_digest);
                 ch.revocation_quarantined = true;
                 quarantined_channels.push(ch_id);
             }
@@ -1194,19 +1305,25 @@ pub fn emergency_cascade_content_digest_revocation(
 }
 
 /// Rotate the revocation epoch of `channel_id` onto a clean superseding `target_snapshot`,
-/// preserving revocation enforcement while reclaiming bounded revocation-set capacity and
-/// clearing revocation quarantine on `channel_id`.
+/// preserving revocation enforcement while advancing the monotonic epoch and clearing revocation
+/// quarantine on `channel_id` only once every own and pending revocation is retained.
 ///
 /// Soundness invariant:
 /// - `target_snapshot` must strictly advance past `channel_id`'s pinned catalog sequence (and meet
 ///   or exceed its ancestor sequence floor), so no pre-rotation snapshot can ever be re-promoted.
 /// - Every non-revoked artifact in `target_snapshot` is verified against the full union of prior
-///   revocations (`ancestry.effective_revoked` / `ancestry.effective_revoked_digests`) AND
-///   `retained_emergency_artifacts` / `retained_emergency_digests` AND `target_snapshot`'s own
-///   tombstones, rejecting any attempt to reintroduce a previously revoked artifact or digest.
-/// - `channel_id`'s revocation sets are then compacted to the union of unrotated ancestor
-///   revocations, `retained_emergency_*`, and `target_snapshot`'s own tombstones, `revocation_epoch`
-///   is incremented monotonically, and `revocation_quarantined` is cleared on `channel_id`.
+///   revocations (`ancestry.effective_revoked` / `ancestry.effective_revoked_digests`, which
+///   includes own and pending quarantine revocations) AND `retained_emergency_artifacts` /
+///   `retained_emergency_digests` AND `target_snapshot`'s own tombstones, rejecting any attempt to
+///   reintroduce a previously revoked artifact or digest.
+/// - The resulting compacted sets (unrotated ancestor revocations ∪ `retained_emergency_*` ∪
+///   `target_snapshot` tombstones) MUST cover every own revocation AND every
+///   `pending_quarantined_*` entry on `channel_id` while remaining within
+///   [`MAX_CHANNEL_REVOKED_ARTIFACTS`] / [`MAX_CHANNEL_REVOKED_CONTENT_DIGESTS`]. Omitting any own
+///   or pending revocation fails closed without mutating `channels` or clearing quarantine.
+/// - Once preservation is proven, `channel_id`'s revocation sets are updated, pending quarantine
+///   sets are cleared, `revocation_epoch` is incremented monotonically, and
+///   `revocation_quarantined` is cleared on `channel_id`.
 /// - Every descendant channel — whether unpromoted, lagging, or already at/ahead of
 ///   `target_snapshot.catalog_sequence` — strictly preserves all of its own existing revocation
 ///   entries and quarantine posture: ancestor rotation unions `channel_id`'s compacted sets into
@@ -1221,8 +1338,10 @@ pub fn emergency_cascade_content_digest_revocation(
 /// Returns [`PatchError`] atomically without mutating `channels` if hierarchy/tenant/freshness/
 /// sequence/equivocation/waiver/release-age checks fail, an upstream ancestor is still
 /// quarantined, `retained_emergency_artifacts` contains an invalid ID, any non-revoked artifact in
-/// `target_snapshot` matches a prior or retained revocation, the compacted revocation set still
-/// exceeds capacity bounds, or `revocation_epoch` would overflow `u64::MAX`.
+/// `target_snapshot` matches a prior or retained revocation, any own or pending revocation on
+/// `channel_id` is omitted from the compacted result (`PatchError::ArtifactRevoked` /
+/// `PatchError::RevokedContentDigestMissing`), the compacted revocation set still exceeds capacity
+/// bounds, or `revocation_epoch` would overflow `u64::MAX`.
 pub fn rotate_channel_revocation_epoch(
     channels: &mut BTreeMap<String, ReleaseChannel>,
     channel_id: &str,
@@ -1335,6 +1454,17 @@ pub fn rotate_channel_revocation_epoch(
     let mut compacted_artifacts = ancestry.ancestor_revoked;
     compacted_artifacts.extend(retained_emergency_artifacts.iter().cloned());
     compacted_artifacts.extend(newly_revoked);
+    for required_art in channel
+        .revoked_artifacts
+        .iter()
+        .chain(channel.pending_quarantined_artifacts.iter())
+    {
+        if !compacted_artifacts.contains(required_art) {
+            return Err(PatchError::ArtifactRevoked {
+                artifact_id: required_art.clone(),
+            });
+        }
+    }
     if compacted_artifacts.len() > MAX_CHANNEL_REVOKED_ARTIFACTS {
         return Err(PatchError::InvalidField {
             field: "revoked_artifacts",
@@ -1344,6 +1474,17 @@ pub fn rotate_channel_revocation_epoch(
     let mut compacted_digests = ancestry.ancestor_revoked_digests;
     compacted_digests.extend(retained_emergency_digests.iter().copied());
     compacted_digests.extend(newly_revoked_digests);
+    for required_dig in channel
+        .revoked_content_digests
+        .iter()
+        .chain(channel.pending_quarantined_digests.iter())
+    {
+        if !compacted_digests.contains(required_dig) {
+            return Err(PatchError::RevokedContentDigestMissing {
+                content_digest: *required_dig,
+            });
+        }
+    }
     if compacted_digests.len() > MAX_CHANNEL_REVOKED_CONTENT_DIGESTS {
         return Err(PatchError::InvalidField {
             field: "revoked_content_digests",
@@ -1359,6 +1500,8 @@ pub fn rotate_channel_revocation_epoch(
     if let Some(target_ch) = channels.get_mut(channel_id) {
         target_ch.revoked_artifacts = compacted_artifacts.clone();
         target_ch.revoked_content_digests = compacted_digests.clone();
+        target_ch.pending_quarantined_artifacts.clear();
+        target_ch.pending_quarantined_digests.clear();
         target_ch.revocation_epoch = next_epoch;
         target_ch.revocation_quarantined = false;
         target_ch.inherited_sequence_floor = ancestry.ancestor_sequence_floor;
