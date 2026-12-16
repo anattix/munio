@@ -58,8 +58,10 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 
 ### Added
 - Pure `#![no_std]` GPO-class policy scope inheritance and merge algebra (`munio-kernel::merge`)
-  backed by thirteen bounded Kani proof harnesses in `ci/gates.toml`
-  (`kani_merge_deny_overrides`, `kani_merge_device_restriction_dominance`,
+  backed by fourteen bounded Kani proof harnesses in `ci/gates.toml`
+  (`kani_merge_deny_overrides`,
+  `kani_merge_deny_overrides_same_depth_and_non_enforced_monotonicity`,
+  `kani_merge_device_restriction_dominance`,
   `kani_merge_first_root_exclusive`, `kani_merge_intersection`, `kani_merge_intersection_wrapper`,
   `kani_merge_most_restrictive`, `kani_merge_most_restrictive_three_active`,
   `kani_merge_ordered_last_writer`, `kani_merge_ordered_last_writer_three_contributions`,
@@ -68,47 +70,64 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   verifying bounded permutation invariance, `block_inheritance` and shallowest-root `enforced`
   precedence across all six declared per-setting merge operators (`ordered-last-writer`,
   `deny-overrides`, `intersection`, `union`, `first-root-exclusive`, and validated 3-element
-  partial-order `most-restrictive`), fail-closed enforced and incomparable conflict rejection,
-  bounded sorted-set intersection/union and cap enforcement, and device-over-user security
-  restriction dominance (supplemented by exhaustive randomized differential tests).
+  partial-order `most-restrictive`), same-depth enforced-vs-non-enforced peer dominance and
+  fixed-enforced-set added non-enforced `Deny` monotonicity, fail-closed enforced and incomparable
+  conflict rejection, bounded sorted-set intersection/union and cap enforcement, and
+  device-over-user security restriction dominance (supplemented by exhaustive randomized
+  differential tests).
 - Cross-OS GPO-class desired-state policy compiler, three-way prune, and compliance governance
   crate (`munio-policy`, `#![forbid(unsafe_code)]`) implementing typed `munio.policy/0.1` revision
   documents with MCJ-1 canonicalization, domain-separated SHA-256 digests, full
   `ResourceSchemaPin` binding verification (including `extract_action_resource_schema_pin` across
   apply and revert actions), executable-expression rejection, Unicode non-canonical text rejection
   (including Kirat Rai combining signs), and bounded Kleene three-valued target predicate
-  evaluation; single-tenant acyclic scope hierarchy resolution enforcing monotonic container-kind
-  rank ordering (`Tenant -> Organization -> Site -> Department -> Unit` with `Device`/`User`
-  leaves) and tracking unknown-predicate assignments; deterministic compiler front-end enforcing
-  OS mechanism ownership and coexistence, per-revision `PolicyLifecycleMode` restriction clamping,
-  cryptographically verified and expiry-checked `VerifiedAutoCorrectAuthorization`, default
-  fail-closed unknown predicate gating (`UnknownPredicatePolicy::FailClosedRestrictive`), bounded
-  distinct-revision validation and O(log N) assignment lookup, authenticated ledger-backed
-  unassignment (`VerifiedOwnershipLedger`) and inheritance-blocked setting provenance, and
-  `CompiledPlan` emission; fail-closed three-way prune over signer-bound complete desired scope `D`,
-  cryptographically verified ownership ledger `L` (`VerifiedOwnershipLedger`) with mandatory
-  `DurableFreshnessAuthority`-backed single-use `TrustedFreshnessBootstrap` across every seeding
-  path and `LedgerFreshnessConstraint` / `DesiredScopeAnchorStore` consecutive `+1` epoch CAS
-  enforcement (forbidding same-revision content mutation and epoch skipping), observed state `O`
-  with unmanaged preexisting conflict classification (`PruneAction::UnmanagedPreexistingConflict`),
-  bounded-sample O(N * depth) `ProtectedDescendantConflict` propagation, CAS apply validation, and
-  atomic batch `record_verified_deletions` over cryptographically verified
-  `VerifiedDeletionReceipt` tombstones; the fourteen-pack compliance catalog with bounded-lifetime
-  distribution-rights admission, `DistributionRightsRevocationChecker` withdrawal enforcement on
-  admission and across every downstream claim/projection/export (including crosswalk target packs),
-  ID-only third-party prose enforcement, strict ASCII/Latin-1 allowlisted claim-qualifier
-  sanitization, cryptographically verified complete legal-hold snapshot arbitration
-  (`LegalHoldSnapshotVerifier`, `VerifiedLegalHoldSnapshot`) with tenant/subject- and issuer-bound
-  longest-wins retention/erasure evaluation, Evidence `0.2` projections with domain-separated outer
-  signing digests and nanosecond-normalized strict RFC 3339 temporal-consistency / clock-skew
-  validation, and deterministic NIST OSCAL `1.2.0` `assessment-results` export using content-bound
-  deterministic v5-shaped SHA-256-derived UUIDs (distinct from RFC 9562/4122 SHA-1 UUIDv5); plus
-  the reference `munio-crypto` verifier adapter (`munio_policy::crypto_adapter::PolicyCryptoVerifier`)
-  wiring all six caller-supplied verifier ports onto canonical digest recomputation and
-  policy-bound co-signature verification with dedicated per-role `SignatureDomain` separation
-  (`PolicyAutoCorrectAuthorization`, `PolicyOwnershipLedger`, `PolicyDesiredScope`,
-  `PolicyDeletionConfirmation`, `PolicyDistributionRights`, and `PolicyLegalHoldSnapshot`,
-  expanding `SignatureDomain::ALL` from 11 to 17), full standard-size detached envelope framing
+  evaluation; single-tenant acyclic scope hierarchy resolution (`ScopeTree::canonical_digest`)
+  enforcing monotonic container-kind rank ordering (`Tenant -> Organization -> Site -> Department
+  -> Unit` with `Device`/`User` leaves) and tracking unknown-predicate assignments; deterministic
+  compiler front-end enforcing OS mechanism ownership and coexistence, per-revision
+  `PolicyLifecycleMode` restriction clamping, cryptographically verified, topology-bound
+  (`scope_tree_digest`), lifetime-bounded (`<= 7` days from `issued_at_unix`), and use-time
+  revocation-checked (`AutoCorrectAuthorizationRevocationChecker`)
+  `VerifiedAutoCorrectAuthorization` (requiring explicit signed consent to skip unknown restrictive
+  predicates under `AutoCorrect` and recording `scope_tree_digest` and `compile_time_unix` in plan
+  metadata), default fail-closed unknown predicate gating
+  (`UnknownPredicatePolicy::FailClosedRestrictive`, rejecting unknown-predicate enforced
+  assignments regardless of merge operator), bounded distinct-revision validation and O(log N)
+  assignment lookup, authenticated ledger-backed unassignment (`VerifiedOwnershipLedger`, binding
+  `unassign_behavior`) and inheritance-blocked setting provenance, and `CompiledPlan` emission;
+  fail-closed three-way prune over signer-bound complete desired scope `D` (carrying signed
+  `retained_persist_objects`), cryptographically verified ownership ledger `L`
+  (`VerifiedOwnershipLedger`, carrying signed `unassign_behavior`) with pinned
+  `DurableFreshnessAuthority`-backed anchor stores (`InMemoryDesiredScopeAnchorStore`,
+  `InMemoryLedgerAnchorStore`), sealed verified CAS advancement tokens
+  (`VerifiedDesiredAnchorAdvance`, `VerifiedLedgerAnchorAdvance`) enforcing consecutive `+1`
+  epoch CAS and predecessor-ancestor attestation (forbidding raw unverified anchor writes,
+  same-revision content mutation, and epoch skipping), cross-policy lineage conflict detection
+  (`PruneAction::PolicyLineageConflict`), persistent residue retention
+  (`PruneAction::RetainPersistentResidue`), observed state `O` with unmanaged preexisting conflict
+  classification (`PruneAction::UnmanagedPreexistingConflict`), bounded-sample O(N * depth)
+  `ProtectedDescendantConflict` propagation, CAS apply validation, and atomic batch
+  `record_verified_deletions` over cryptographically verified `VerifiedDeletionReceipt` tombstones;
+  the fourteen-pack compliance catalog with bounded-lifetime distribution-rights admission,
+  `DistributionRightsRevocationChecker` withdrawal enforcement on admission and across every
+  downstream claim/projection/export (including crosswalk target packs), ID-only third-party prose
+  enforcement, strict ASCII/Latin-1 allowlisted claim-qualifier sanitization, cryptographically
+  authenticated retention provenance (`RetentionProvenanceSnapshot`,
+  `RetentionProvenanceVerifier`, `VerifiedRetentionProvenance`), cryptographically verified
+  complete legal-hold snapshot arbitration (`LegalHoldSnapshotVerifier`,
+  `VerifiedLegalHoldSnapshot`) with signed monotonic `generation`, live
+  `LegalHoldCurrentnessAuthority` verification, 900-second erasure hold-age cap, and sealed
+  `ErasureExecutionFence` against concurrent hold publication, Evidence `0.2` projections with
+  distinct domain-separated SHA-256 tags across check content, export content, and OSCAL documents
+  plus nanosecond-normalized canonical UTC RFC 3339 timestamps, and deterministic NIST OSCAL
+  `1.2.0` `assessment-results` export using content-bound deterministic v5-shaped SHA-256-derived
+  UUIDs (distinct from RFC 9562/4122 SHA-1 UUIDv5); plus the reference `munio-crypto` verifier
+  adapter (`munio_policy::crypto_adapter::PolicyCryptoVerifier`) wiring all seven caller-supplied
+  verifier ports onto canonical digest recomputation and policy-bound co-signature verification
+  with dedicated per-role `SignatureDomain` separation (`PolicyAutoCorrectAuthorization`,
+  `PolicyOwnershipLedger`, `PolicyDesiredScope`, `PolicyDeletionConfirmation`,
+  `PolicyDistributionRights`, `PolicyLegalHoldSnapshot`, and `PolicyRetentionProvenance`,
+  expanding `SignatureDomain::ALL` from 11 to 18), full standard-size detached envelope framing
   (including `cnsa2-mldsa87-slh256s-01`), and explicit per-authority grants.
 - `munio-crypto::registry::SignatureDomain::ExecutionException`,
   `SignatureDomain::HostIpcAuthorization`, and

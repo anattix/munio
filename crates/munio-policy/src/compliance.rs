@@ -6,9 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use munio_contracts::digest::{
     DOMAIN_EVIDENCE_OUTER_SIGNING_V1, DOMAIN_POLICY_COMPLIANCE_ASSESSMENT_PLAN_SHA256_TAG,
-    DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256_TAG, DOMAIN_POLICY_COMPLIANCE_MANIFEST_SHA256_TAG,
-    DOMAIN_POLICY_DISTRIBUTION_RIGHTS_SHA256_TAG, DOMAIN_POLICY_LEGAL_HOLD_SNAPSHOT_SHA256_TAG,
-    DOMAIN_POLICY_OSCAL_UUID_SHA256_TAG, Sha256Digest,
+    DOMAIN_POLICY_COMPLIANCE_CHECK_CONTENT_SHA256_TAG,
+    DOMAIN_POLICY_COMPLIANCE_EXPORT_CONTENT_SHA256_TAG, DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256_TAG,
+    DOMAIN_POLICY_COMPLIANCE_MANIFEST_SHA256_TAG, DOMAIN_POLICY_DISTRIBUTION_RIGHTS_SHA256_TAG,
+    DOMAIN_POLICY_LEGAL_HOLD_SNAPSHOT_SHA256_TAG, DOMAIN_POLICY_OSCAL_UUID_SHA256_TAG,
+    DOMAIN_POLICY_RETENTION_PROVENANCE_SHA256_TAG, Sha256Digest,
 };
 use munio_contracts::ids::{PrincipalId, TenantId, is_canonical_identifier};
 use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_NODES, MCJ1_MAX_STRING_BYTES};
@@ -1137,18 +1139,32 @@ pub const MAX_LEGAL_HOLDS_PER_SNAPSHOT: usize = 256;
 
 /// Maximum permitted validity window (24 hours in seconds) for a signed [`LegalHoldSnapshot`].
 ///
-/// Bounding snapshot lifetime ensures erasure arbitration cannot rely on stale legal-hold state
-/// that predates newly issued holds.
+/// Snapshot lifetime is only a coarse upper bound on signature validity; destructive erasure
+/// additionally requires both a tighter attestation recency window
+/// ([`MAX_ERASURE_LEGAL_HOLD_AGE_SECS`]) and live authoritative currentness verification through
+/// [`LegalHoldCurrentnessAuthority`] and [`ErasureExecutionFence`].
 pub const MAX_LEGAL_HOLD_SNAPSHOT_LIFETIME_SECS: u64 = 86_400;
+
+/// Maximum permitted age (15 minutes in seconds) between a [`LegalHoldSnapshot`]'s
+/// `attested_at_epoch_seconds` and `now_epoch_seconds` when authorizing destructive erasure.
+pub const MAX_ERASURE_LEGAL_HOLD_AGE_SECS: u64 = 900;
+
+/// Maximum number of retention obligations admitted in a single [`RetentionProvenanceSnapshot`].
+pub const MAX_RETENTION_OBLIGATIONS_PER_SNAPSHOT: usize = 128;
+
+/// Maximum permitted validity window (24 hours in seconds) for a signed
+/// [`RetentionProvenanceSnapshot`].
+pub const MAX_RETENTION_PROVENANCE_LIFETIME_SECS: u64 = 86_400;
 
 /// Signed complete-set snapshot of all legal holds governing `(tenant_id, subject_id)`.
 ///
 /// Callers cannot pass an unauthenticated `&[LegalHold]` slice (or omit active holds by passing
 /// an empty slice) directly into [`arbitrate_retention_and_erasure`]. An authoritative legal-hold
 /// governance service must attest the complete hold set (which may be empty only when no holds
-/// apply) under a bounded validity window `[attested_at_epoch_seconds, expires_at_epoch_seconds)`
-/// and verify it via [`verify_legal_hold_snapshot`] to obtain a sealed
-/// [`VerifiedLegalHoldSnapshot`].
+/// apply) under a monotonic `generation` (`>= 1`) and a bounded validity window
+/// `[attested_at_epoch_seconds, expires_at_epoch_seconds)`, verify it via
+/// [`verify_legal_hold_snapshot`] to obtain a sealed [`VerifiedLegalHoldSnapshot`], and cross-check
+/// it against [`LegalHoldCurrentnessAuthority`] during arbitration and pre-erasure execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegalHoldSnapshot {
     /// Canonical snapshot identifier.
@@ -1157,6 +1173,9 @@ pub struct LegalHoldSnapshot {
     pub tenant_id: TenantId,
     /// Canonical dataset or subject identifier to which this snapshot applies.
     pub subject_id: String,
+    /// Monotonic legal-hold snapshot generation (`>= 1`) bound into authoritative currentness
+    /// checks so older unexpired snapshots cannot be replayed after a newer hold is committed.
+    pub generation: u64,
     /// Authoritative governance principal attesting the completeness of `holds`.
     pub attested_by: PrincipalId,
     /// Unix epoch timestamp (seconds, `>= 1`) when this snapshot was attested.
@@ -1175,15 +1194,15 @@ impl LegalHoldSnapshot {
     /// SHA-256 signing digest under [`DOMAIN_POLICY_LEGAL_HOLD_SNAPSHOT_SHA256_TAG`].
     ///
     /// Holds are canonically ordered by `hold_id` before hashing so equivalent complete hold sets
-    /// produce identical digests while duplicate `hold_id` entries, cross-tenant holds, or
-    /// mismatched-subject holds fail closed.
+    /// produce identical digests while duplicate `hold_id` entries, zero generations, cross-tenant
+    /// holds, or mismatched-subject holds fail closed.
     ///
     /// # Errors
     ///
     /// Returns [`PolicyError::InvalidIdentifier`], [`PolicyError::CrossTenantViolation`],
     /// [`PolicyError::ComplianceAdmissionDenied`], [`PolicyError::BoundExceeded`],
-    /// [`PolicyError::Mcj1`], or [`PolicyError::Digest`] on any invalid field, duplicate hold,
-    /// mismatched tenant/subject, or bound violation.
+    /// [`PolicyError::Mcj1`], or [`PolicyError::Digest`] on any invalid field, zero generation,
+    /// duplicate hold, mismatched tenant/subject, or bound violation.
     pub fn canonical_payload_digest(&self) -> Result<Sha256Digest, PolicyError> {
         let sorted_holds = self.validate_and_sort_holds()?;
         let mut holds_json = Vec::with_capacity(sorted_holds.len());
@@ -1221,6 +1240,10 @@ impl LegalHoldSnapshot {
         root.insert(
             "subject_id".to_owned(),
             JsonValue::String(self.subject_id.clone()),
+        );
+        root.insert(
+            "generation".to_owned(),
+            JsonValue::String(self.generation.to_string()),
         );
         root.insert(
             "attested_by".to_owned(),
@@ -1264,6 +1287,12 @@ impl LegalHoldSnapshot {
                 field: "subject_id",
                 value: self.subject_id.clone(),
             });
+        }
+        if self.generation == 0 {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "legal hold snapshot `{}` must declare generation >= 1",
+                self.snapshot_id
+            )));
         }
         if self.holds.len() > MAX_LEGAL_HOLDS_PER_SNAPSHOT {
             return Err(PolicyError::BoundExceeded {
@@ -1350,6 +1379,7 @@ pub struct VerifiedLegalHoldSnapshot {
     snapshot_id: String,
     tenant_id: TenantId,
     subject_id: String,
+    generation: u64,
     attested_by: PrincipalId,
     attested_at_epoch_seconds: u64,
     expires_at_epoch_seconds: u64,
@@ -1374,6 +1404,12 @@ impl VerifiedLegalHoldSnapshot {
     #[must_use]
     pub fn subject_id(&self) -> &str {
         &self.subject_id
+    }
+
+    /// Monotonic generation number authenticated for this snapshot (`>= 1`).
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Authoritative governance principal that attested this snapshot.
@@ -1415,6 +1451,12 @@ impl VerifiedLegalHoldSnapshot {
     /// over-TTL validity window, is not yet active (`now_epoch_seconds < attested_at_epoch_seconds`),
     /// or has expired (`now_epoch_seconds >= expires_at_epoch_seconds`).
     pub fn verify_active_at(&self, now_epoch_seconds: u64) -> Result<(), PolicyError> {
+        if self.generation == 0 {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "legal hold snapshot `{}` must declare generation >= 1",
+                self.snapshot_id
+            )));
+        }
         if self.attested_at_epoch_seconds == 0 {
             return Err(PolicyError::ComplianceAdmissionDenied(format!(
                 "legal hold snapshot `{}` must declare attested_at_epoch_seconds >= 1",
@@ -1459,10 +1501,10 @@ impl VerifiedLegalHoldSnapshot {
 ///
 /// Fails closed with [`PolicyError::InvalidIdentifier`], [`PolicyError::CrossTenantViolation`],
 /// [`PolicyError::BoundExceeded`], [`PolicyError::ComplianceAdmissionDenied`],
-/// [`PolicyError::Mcj1`], or [`PolicyError::Digest`] if any identifier is invalid, any hold
-/// belongs to another tenant/subject or duplicates a `hold_id`, `signature_bytes` is empty, the
-/// validity window is invalid/over-TTL/not-yet-active/expired at `now_epoch_seconds`, or
-/// `verifier` rejects the signature.
+/// [`PolicyError::Mcj1`], or [`PolicyError::Digest`] if any identifier is invalid, `generation == 0`,
+/// any hold belongs to another tenant/subject or duplicates a `hold_id`, `signature_bytes` is
+/// empty, the validity window is invalid/over-TTL/not-yet-active/expired at `now_epoch_seconds`,
+/// or `verifier` rejects the signature.
 pub fn verify_legal_hold_snapshot(
     snapshot: &LegalHoldSnapshot,
     verifier: &dyn LegalHoldSnapshotVerifier,
@@ -1521,10 +1563,672 @@ pub fn verify_legal_hold_snapshot(
         snapshot_id: snapshot.snapshot_id.clone(),
         tenant_id: snapshot.tenant_id.clone(),
         subject_id: snapshot.subject_id.clone(),
+        generation: snapshot.generation,
         attested_by: snapshot.attested_by.clone(),
         attested_at_epoch_seconds: snapshot.attested_at_epoch_seconds,
         expires_at_epoch_seconds: snapshot.expires_at_epoch_seconds,
         holds: sorted_holds,
+        payload_digest,
+    })
+}
+
+/// Authoritative current legal-hold snapshot anchor for `(tenant_id, subject_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegalHoldCurrentnessAnchor {
+    /// Owning tenant identifier.
+    pub tenant_id: TenantId,
+    /// Canonical dataset or subject identifier.
+    pub subject_id: String,
+    /// Current authoritative legal-hold snapshot identifier.
+    pub snapshot_id: String,
+    /// Current monotonic legal-hold snapshot generation (`>= 1`).
+    pub generation: u64,
+    /// Current authenticated snapshot payload digest.
+    pub payload_digest: Sha256Digest,
+}
+
+/// Sealed pre-erasure execution fence minted exclusively by [`arbitrate_retention_and_erasure`]
+/// when returning [`ErasureOutcome::PermittedErasure`].
+///
+/// Destructive storage executors MUST call [`Self::verify_before_erasure`] against the
+/// authoritative [`LegalHoldCurrentnessAuthority`] immediately before deleting data so any legal
+/// hold committed between arbitration and erasure aborts fail-closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErasureExecutionFence {
+    tenant_id: TenantId,
+    subject_id: String,
+    snapshot_id: String,
+    generation: u64,
+    snapshot_payload_digest: Sha256Digest,
+    arbitrated_at_epoch_seconds: u64,
+    valid_until_epoch_seconds: u64,
+}
+
+impl ErasureExecutionFence {
+    /// Owning tenant identifier bound to this erasure fence.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Canonical dataset or subject identifier bound to this erasure fence.
+    #[must_use]
+    pub fn subject_id(&self) -> &str {
+        &self.subject_id
+    }
+
+    /// Authoritative legal-hold snapshot identifier pinned by this fence.
+    #[must_use]
+    pub fn snapshot_id(&self) -> &str {
+        &self.snapshot_id
+    }
+
+    /// Authoritative legal-hold snapshot generation pinned by this fence.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Authoritative legal-hold snapshot payload digest pinned by this fence.
+    #[must_use]
+    pub const fn snapshot_payload_digest(&self) -> Sha256Digest {
+        self.snapshot_payload_digest
+    }
+
+    /// Unix epoch timestamp (seconds) when erasure arbitration minted this fence.
+    #[must_use]
+    pub const fn arbitrated_at_epoch_seconds(&self) -> u64 {
+        self.arbitrated_at_epoch_seconds
+    }
+
+    /// Strict Unix epoch deadline (seconds) after which this fence refuses erasure.
+    #[must_use]
+    pub const fn valid_until_epoch_seconds(&self) -> u64 {
+        self.valid_until_epoch_seconds
+    }
+
+    /// Re-verify this erasure execution fence against `authority` immediately prior to destructive
+    /// erasure at `now_epoch_seconds`.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed with [`PolicyError::ComplianceAdmissionDenied`] or
+    /// [`PolicyError::CrossTenantViolation`] if `now_epoch_seconds` precedes arbitration, reaches
+    /// or exceeds `valid_until_epoch_seconds`, or if `authority` reports that the legal-hold state
+    /// has been superseded or is unavailable.
+    pub fn verify_before_erasure(
+        &self,
+        authority: &dyn LegalHoldCurrentnessAuthority,
+        now_epoch_seconds: u64,
+    ) -> Result<(), PolicyError> {
+        if now_epoch_seconds < self.arbitrated_at_epoch_seconds {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "erasure execution fence for `{}` cannot execute before arbitration epoch {}",
+                self.subject_id, self.arbitrated_at_epoch_seconds
+            )));
+        }
+        if now_epoch_seconds >= self.valid_until_epoch_seconds {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "erasure execution fence for `{}` expired at epoch {}",
+                self.subject_id, self.valid_until_epoch_seconds
+            )));
+        }
+        authority.verify_erasure_fence(self, now_epoch_seconds)
+    }
+}
+
+/// Authoritative live legal-hold currentness service consulted during
+/// [`arbitrate_retention_and_erasure`] and pre-erasure [`ErasureExecutionFence::verify_before_erasure`].
+///
+/// Prevents replay of an older still-unexpired signed [`VerifiedLegalHoldSnapshot`] after a newer
+/// hold generation has been committed, and blocks destructive erasure fail-closed if the
+/// legal-hold authority is unreachable or if a hold is inserted between arbitration and execution.
+pub trait LegalHoldCurrentnessAuthority {
+    /// Load the latest authoritative [`LegalHoldCurrentnessAnchor`] for `(tenant_id, subject_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::ComplianceAdmissionDenied`] if no authoritative anchor exists or the
+    /// legal-hold service is unavailable.
+    fn load_current_legal_hold_anchor(
+        &self,
+        tenant_id: &TenantId,
+        subject_id: &str,
+    ) -> Result<LegalHoldCurrentnessAnchor, PolicyError>;
+
+    /// Verify that `fence` remains valid and unsuperseded at `now_epoch_seconds` immediately
+    /// before destructive erasure executes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::ComplianceAdmissionDenied`] or
+    /// [`PolicyError::CrossTenantViolation`] if `fence` is expired, mismatched, superseded by a
+    /// newer legal-hold generation, or the authority is unavailable.
+    fn verify_erasure_fence(
+        &self,
+        fence: &ErasureExecutionFence,
+        now_epoch_seconds: u64,
+    ) -> Result<(), PolicyError>;
+}
+
+/// Reference in-memory [`LegalHoldCurrentnessAuthority`] enforcing strictly monotonic legal-hold
+/// snapshot generations per `(tenant_id, subject_id)`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct InMemoryLegalHoldAuthority {
+    anchors: BTreeMap<(TenantId, String), LegalHoldCurrentnessAnchor>,
+}
+
+impl InMemoryLegalHoldAuthority {
+    /// Create an empty fail-closed legal-hold currentness authority.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            anchors: BTreeMap::new(),
+        }
+    }
+
+    /// Commit a cryptographically verified [`VerifiedLegalHoldSnapshot`] as the new authoritative
+    /// current state for `(tenant_id, subject_id)`, enforcing strictly monotonic generations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::ComplianceAdmissionDenied`] if `snapshot.generation() == 0` or does
+    /// not strictly exceed the previously committed generation for `(tenant_id, subject_id)`.
+    pub fn commit_verified_snapshot(
+        &mut self,
+        snapshot: &VerifiedLegalHoldSnapshot,
+    ) -> Result<(), PolicyError> {
+        if snapshot.generation() == 0 {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "legal hold snapshot `{}` must declare generation >= 1",
+                snapshot.snapshot_id()
+            )));
+        }
+        let key = (
+            snapshot.tenant_id().clone(),
+            snapshot.subject_id().to_owned(),
+        );
+        if let Some(existing) = self.anchors.get(&key)
+            && snapshot.generation() <= existing.generation
+        {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "legal hold snapshot `{}` generation {} does not strictly advance current generation {}",
+                snapshot.snapshot_id(),
+                snapshot.generation(),
+                existing.generation
+            )));
+        }
+        self.anchors.insert(
+            key,
+            LegalHoldCurrentnessAnchor {
+                tenant_id: snapshot.tenant_id().clone(),
+                subject_id: snapshot.subject_id().to_owned(),
+                snapshot_id: snapshot.snapshot_id().to_owned(),
+                generation: snapshot.generation(),
+                payload_digest: snapshot.payload_digest(),
+            },
+        );
+        Ok(())
+    }
+}
+
+impl LegalHoldCurrentnessAuthority for InMemoryLegalHoldAuthority {
+    fn load_current_legal_hold_anchor(
+        &self,
+        tenant_id: &TenantId,
+        subject_id: &str,
+    ) -> Result<LegalHoldCurrentnessAnchor, PolicyError> {
+        self.anchors
+            .get(&(tenant_id.clone(), subject_id.to_owned()))
+            .cloned()
+            .ok_or_else(|| {
+                PolicyError::ComplianceAdmissionDenied(format!(
+                    "no authoritative legal hold currentness anchor registered for subject `{subject_id}`"
+                ))
+            })
+    }
+
+    fn verify_erasure_fence(
+        &self,
+        fence: &ErasureExecutionFence,
+        now_epoch_seconds: u64,
+    ) -> Result<(), PolicyError> {
+        if now_epoch_seconds < fence.arbitrated_at_epoch_seconds()
+            || now_epoch_seconds >= fence.valid_until_epoch_seconds()
+        {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "erasure execution fence for `{}` is outside its valid execution window",
+                fence.subject_id()
+            )));
+        }
+        let current = self.load_current_legal_hold_anchor(fence.tenant_id(), fence.subject_id())?;
+        if current.tenant_id != *fence.tenant_id() {
+            return Err(PolicyError::CrossTenantViolation);
+        }
+        if current.subject_id != fence.subject_id()
+            || current.generation != fence.generation()
+            || current.snapshot_id != fence.snapshot_id()
+            || current.payload_digest != fence.snapshot_payload_digest()
+        {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "erasure execution fence for `{}` was superseded by legal hold snapshot `{}` generation {}",
+                fence.subject_id(),
+                current.snapshot_id,
+                current.generation
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Signed authoritative snapshot of retention obligations and record creation provenance governing
+/// `(tenant_id, subject_id)`.
+///
+/// Callers cannot pass unauthenticated `&[RetentionObligation]` slices or caller-supplied
+/// `record_age_days` directly into [`arbitrate_retention_and_erasure`]; both must be verified
+/// through [`verify_retention_provenance`] to obtain a sealed [`VerifiedRetentionProvenance`]
+/// token, from which record age is conservatively derived as
+/// `(now_epoch_seconds - record_created_at_epoch_seconds) / 86_400`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionProvenanceSnapshot {
+    /// Canonical provenance snapshot identifier.
+    pub snapshot_id: String,
+    /// Owning tenant identifier.
+    pub tenant_id: TenantId,
+    /// Canonical dataset or subject identifier.
+    pub subject_id: String,
+    /// Authoritative governance or storage principal attesting obligations and creation timestamp.
+    pub attested_by: PrincipalId,
+    /// Authoritative Unix epoch timestamp (seconds, `>= 1`) when the governed record was created.
+    pub record_created_at_epoch_seconds: u64,
+    /// Unix epoch timestamp (seconds, `>= 1`) when this provenance snapshot was attested.
+    pub attested_at_epoch_seconds: u64,
+    /// Strict expiration timestamp (Unix epoch seconds) of this provenance snapshot.
+    pub expires_at_epoch_seconds: u64,
+    /// Complete non-empty set of retention obligations governing `(tenant_id, subject_id)`.
+    pub obligations: Vec<RetentionObligation>,
+    /// Cryptographic signature bytes authenticated by a [`RetentionProvenanceVerifier`].
+    pub signature_bytes: Vec<u8>,
+}
+
+impl RetentionProvenanceSnapshot {
+    /// Validate provenance structural invariants and compute its deterministic domain-separated
+    /// SHA-256 signing digest under [`DOMAIN_POLICY_RETENTION_PROVENANCE_SHA256_TAG`].
+    ///
+    /// Obligations are canonically ordered by `obligation_id` before hashing while duplicate
+    /// `obligation_id` entries, empty obligation sets, zero retention days, or invalid creation
+    /// timestamps fail closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::InvalidIdentifier`], [`PolicyError::ComplianceAdmissionDenied`],
+    /// [`PolicyError::BoundExceeded`], [`PolicyError::Mcj1`], or [`PolicyError::Digest`] on any
+    /// invalid field, duplicate obligation, empty obligation set, or bound violation.
+    pub fn canonical_payload_digest(&self) -> Result<Sha256Digest, PolicyError> {
+        let sorted_obligations = self.validate_and_sort_obligations()?;
+        let mut obligations_json = Vec::with_capacity(sorted_obligations.len());
+        for ob in sorted_obligations {
+            let mut ob_obj = BTreeMap::new();
+            ob_obj.insert(
+                "obligation_id".to_owned(),
+                JsonValue::String(ob.obligation_id.clone()),
+            );
+            ob_obj.insert(
+                "framework".to_owned(),
+                JsonValue::String(ob.framework.clone()),
+            );
+            ob_obj.insert(
+                "min_retention_days".to_owned(),
+                JsonValue::String(ob.min_retention_days.to_string()),
+            );
+            ob_obj.insert(
+                "audit_immutable".to_owned(),
+                JsonValue::Bool(ob.audit_immutable),
+            );
+            obligations_json.push(JsonValue::Object(ob_obj));
+        }
+
+        let mut root = BTreeMap::new();
+        root.insert(
+            "snapshot_id".to_owned(),
+            JsonValue::String(self.snapshot_id.clone()),
+        );
+        root.insert(
+            "tenant_id".to_owned(),
+            JsonValue::String(self.tenant_id.as_str().to_owned()),
+        );
+        root.insert(
+            "subject_id".to_owned(),
+            JsonValue::String(self.subject_id.clone()),
+        );
+        root.insert(
+            "attested_by".to_owned(),
+            JsonValue::String(self.attested_by.as_str().to_owned()),
+        );
+        root.insert(
+            "record_created_at_epoch_seconds".to_owned(),
+            JsonValue::String(self.record_created_at_epoch_seconds.to_string()),
+        );
+        root.insert(
+            "attested_at_epoch_seconds".to_owned(),
+            JsonValue::String(self.attested_at_epoch_seconds.to_string()),
+        );
+        root.insert(
+            "expires_at_epoch_seconds".to_owned(),
+            JsonValue::String(self.expires_at_epoch_seconds.to_string()),
+        );
+        root.insert("obligations".to_owned(), JsonValue::Array(obligations_json));
+
+        let canonical = JsonValue::Object(root)
+            .to_canonical_string()
+            .map_err(PolicyError::Mcj1)?;
+        try_sha256_domain(
+            DOMAIN_POLICY_RETENTION_PROVENANCE_SHA256_TAG,
+            canonical.as_bytes(),
+        )
+        .map_err(PolicyError::Digest)
+    }
+
+    fn validate_and_sort_obligations(&self) -> Result<Vec<&RetentionObligation>, PolicyError> {
+        if !is_canonical_identifier(&self.snapshot_id) {
+            return Err(PolicyError::InvalidIdentifier {
+                field: "snapshot_id",
+                value: self.snapshot_id.clone(),
+            });
+        }
+        if self.tenant_id.is_nil() {
+            return Err(PolicyError::InvalidIdentifier {
+                field: "tenant_id",
+                value: self.tenant_id.as_str().to_owned(),
+            });
+        }
+        if !is_canonical_identifier(&self.subject_id) {
+            return Err(PolicyError::InvalidIdentifier {
+                field: "subject_id",
+                value: self.subject_id.clone(),
+            });
+        }
+        if self.record_created_at_epoch_seconds == 0 {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "retention provenance `{}` must declare record_created_at_epoch_seconds >= 1",
+                self.snapshot_id
+            )));
+        }
+        if self.attested_at_epoch_seconds == 0 {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "retention provenance `{}` must declare attested_at_epoch_seconds >= 1",
+                self.snapshot_id
+            )));
+        }
+        if self.record_created_at_epoch_seconds > self.attested_at_epoch_seconds {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "retention provenance `{}` record_created_at_epoch_seconds {} exceeds attested_at_epoch_seconds {}",
+                self.snapshot_id,
+                self.record_created_at_epoch_seconds,
+                self.attested_at_epoch_seconds
+            )));
+        }
+        if self.obligations.is_empty() {
+            return Err(PolicyError::ComplianceAdmissionDenied(
+                "at least one retention obligation must be supplied".to_owned(),
+            ));
+        }
+        if self.obligations.len() > MAX_RETENTION_OBLIGATIONS_PER_SNAPSHOT {
+            return Err(PolicyError::BoundExceeded {
+                collection: "retention_obligations",
+                max: MAX_RETENTION_OBLIGATIONS_PER_SNAPSHOT,
+                found: self.obligations.len(),
+            });
+        }
+        let mut by_id: BTreeMap<&str, &RetentionObligation> = BTreeMap::new();
+        for ob in &self.obligations {
+            if !is_canonical_identifier(&ob.obligation_id) {
+                return Err(PolicyError::InvalidIdentifier {
+                    field: "obligation_id",
+                    value: ob.obligation_id.clone(),
+                });
+            }
+            if !is_evidence_token(&ob.framework) {
+                return Err(PolicyError::InvalidIdentifier {
+                    field: "obligation.framework",
+                    value: ob.framework.clone(),
+                });
+            }
+            if ob.min_retention_days == 0 {
+                return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                    "retention obligation `{}` must declare min_retention_days >= 1",
+                    ob.obligation_id
+                )));
+            }
+            if by_id.insert(ob.obligation_id.as_str(), ob).is_some() {
+                return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                    "duplicate retention obligation `{}` in provenance snapshot `{}`",
+                    ob.obligation_id, self.snapshot_id
+                )));
+            }
+        }
+        Ok(by_id.into_values().collect())
+    }
+}
+
+/// Cryptographic verifier authenticating signed [`RetentionProvenanceSnapshot`] artifacts.
+///
+/// # Normative Authorization Contract
+///
+/// Production implementations MUST NOT accept any arbitrary key in a global trusted-key pool.
+/// Implementations MUST:
+/// 1. Recompute `snapshot.canonical_payload_digest()` internally and fail closed if it differs
+///    from `payload_digest`.
+/// 2. Authenticate `snapshot.signature_bytes` cryptographically over the canonical subject bound
+///    to `payload_digest` against the trusted public key(s) authorized for `snapshot.attested_by`.
+/// 3. Verify that `snapshot.attested_by` is explicitly authorized to attest retention obligations
+///    and record creation timestamps for `(snapshot.tenant_id, snapshot.subject_id)`.
+/// 4. Reject signatures minted for another role/domain, tenant, subject, or attester.
+///
+/// See [`crate::crypto_adapter::PolicyCryptoVerifier`] for the reference `munio-crypto` adapter.
+pub trait RetentionProvenanceVerifier {
+    /// Verify `snapshot.signature_bytes` over `payload_digest` on behalf of `snapshot.attested_by`
+    /// and enforce tenant/subject attester authorization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::ComplianceAdmissionDenied`] if `snapshot.attested_by` is
+    /// unauthorized for `(snapshot.tenant_id, snapshot.subject_id)` or the cryptographic
+    /// signature fails verification.
+    fn verify_retention_provenance(
+        &self,
+        snapshot: &RetentionProvenanceSnapshot,
+        payload_digest: &Sha256Digest,
+    ) -> Result<(), PolicyError>;
+}
+
+/// Sealed cryptographic token proving a [`RetentionProvenanceSnapshot`] was authenticated by a
+/// [`RetentionProvenanceVerifier`] for `(tenant_id, subject_id)` within a bounded validity window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedRetentionProvenance {
+    snapshot_id: String,
+    tenant_id: TenantId,
+    subject_id: String,
+    attested_by: PrincipalId,
+    record_created_at_epoch_seconds: u64,
+    attested_at_epoch_seconds: u64,
+    expires_at_epoch_seconds: u64,
+    obligations: Vec<RetentionObligation>,
+    payload_digest: Sha256Digest,
+}
+
+impl VerifiedRetentionProvenance {
+    /// Canonical provenance snapshot identifier.
+    #[must_use]
+    pub fn snapshot_id(&self) -> &str {
+        &self.snapshot_id
+    }
+
+    /// Owning tenant identifier bound to this provenance snapshot.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Canonical dataset or subject identifier bound to this provenance snapshot.
+    #[must_use]
+    pub fn subject_id(&self) -> &str {
+        &self.subject_id
+    }
+
+    /// Authoritative principal that attested this provenance snapshot.
+    #[must_use]
+    pub const fn attested_by(&self) -> &PrincipalId {
+        &self.attested_by
+    }
+
+    /// Authenticated Unix epoch creation timestamp (seconds) of the governed record.
+    #[must_use]
+    pub const fn record_created_at_epoch_seconds(&self) -> u64 {
+        self.record_created_at_epoch_seconds
+    }
+
+    /// Unix epoch timestamp (seconds) when this provenance snapshot was attested.
+    #[must_use]
+    pub const fn attested_at_epoch_seconds(&self) -> u64 {
+        self.attested_at_epoch_seconds
+    }
+
+    /// Strict expiration timestamp (Unix epoch seconds) of this provenance snapshot.
+    #[must_use]
+    pub const fn expires_at_epoch_seconds(&self) -> u64 {
+        self.expires_at_epoch_seconds
+    }
+
+    /// Complete, canonically `obligation_id`-sorted retention obligations attested for this
+    /// subject.
+    #[must_use]
+    pub fn obligations(&self) -> &[RetentionObligation] {
+        &self.obligations
+    }
+
+    /// Domain-separated SHA-256 digest authenticated for this provenance snapshot.
+    #[must_use]
+    pub const fn payload_digest(&self) -> Sha256Digest {
+        self.payload_digest
+    }
+
+    /// Verify that this retention provenance snapshot remains within its bounded validity window
+    /// at `now_epoch_seconds`.
+    ///
+    /// Structural invariants (non-zero timestamps, `record_created_at <= attested_at`, and bounded
+    /// lifetime `<= MAX_RETENTION_PROVENANCE_LIFETIME_SECS`) are enforced upon construction in
+    /// [`verify_retention_provenance`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::ComplianceAdmissionDenied`] if the provenance snapshot is not yet
+    /// active (`now_epoch_seconds < attested_at_epoch_seconds`) or has expired
+    /// (`now_epoch_seconds >= expires_at_epoch_seconds`).
+    pub fn verify_active_at(&self, now_epoch_seconds: u64) -> Result<(), PolicyError> {
+        if now_epoch_seconds < self.attested_at_epoch_seconds {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "retention provenance `{}` is not active before epoch {}",
+                self.snapshot_id, self.attested_at_epoch_seconds
+            )));
+        }
+        if now_epoch_seconds >= self.expires_at_epoch_seconds {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "retention provenance `{}` expired at epoch {}",
+                self.snapshot_id, self.expires_at_epoch_seconds
+            )));
+        }
+        Ok(())
+    }
+
+    /// Conservatively derive the elapsed whole-day age of the governed record at
+    /// `now_epoch_seconds` as `(now_epoch_seconds - record_created_at_epoch_seconds) / 86_400`.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed with [`PolicyError::ComplianceAdmissionDenied`] if `now_epoch_seconds` is
+    /// earlier than `record_created_at_epoch_seconds`.
+    pub fn derived_record_age_days(&self, now_epoch_seconds: u64) -> Result<u32, PolicyError> {
+        let Some(elapsed_secs) =
+            now_epoch_seconds.checked_sub(self.record_created_at_epoch_seconds)
+        else {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "retention provenance `{}` record_created_at_epoch_seconds {} is later than arbitration epoch {now_epoch_seconds}",
+                self.snapshot_id, self.record_created_at_epoch_seconds
+            )));
+        };
+        Ok(u32::try_from(elapsed_secs / 86_400).unwrap_or(u32::MAX))
+    }
+}
+
+/// Verify a signed [`RetentionProvenanceSnapshot`] against `verifier` at `now_epoch_seconds` and
+/// return a sealed [`VerifiedRetentionProvenance`] token required by
+/// [`arbitrate_retention_and_erasure`].
+///
+/// # Errors
+///
+/// Fails closed with [`PolicyError::InvalidIdentifier`], [`PolicyError::BoundExceeded`],
+/// [`PolicyError::ComplianceAdmissionDenied`], [`PolicyError::Mcj1`], or [`PolicyError::Digest`]
+/// if any identifier is invalid, `signature_bytes` is empty, `obligations` is empty/duplicate/
+/// over-bound, creation or validity timestamps are invalid/over-TTL/inactive/expired, or
+/// `verifier` rejects the signature.
+pub fn verify_retention_provenance(
+    snapshot: &RetentionProvenanceSnapshot,
+    verifier: &dyn RetentionProvenanceVerifier,
+    now_epoch_seconds: u64,
+) -> Result<VerifiedRetentionProvenance, PolicyError> {
+    if snapshot.signature_bytes.is_empty() {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "retention provenance `{}` is missing cryptographic signature bytes",
+            snapshot.snapshot_id
+        )));
+    }
+    let sorted_obligations: Vec<RetentionObligation> = snapshot
+        .validate_and_sort_obligations()?
+        .into_iter()
+        .cloned()
+        .collect();
+    if snapshot.expires_at_epoch_seconds <= snapshot.attested_at_epoch_seconds {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "retention provenance `{}` expiration {} must exceed attested_at_epoch_seconds {}",
+            snapshot.snapshot_id,
+            snapshot.expires_at_epoch_seconds,
+            snapshot.attested_at_epoch_seconds
+        )));
+    }
+    if snapshot.expires_at_epoch_seconds - snapshot.attested_at_epoch_seconds
+        > MAX_RETENTION_PROVENANCE_LIFETIME_SECS
+    {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "retention provenance `{}` exceeds maximum bounded lifetime of {} seconds",
+            snapshot.snapshot_id, MAX_RETENTION_PROVENANCE_LIFETIME_SECS
+        )));
+    }
+    if now_epoch_seconds < snapshot.attested_at_epoch_seconds {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "retention provenance `{}` is not active before epoch {}",
+            snapshot.snapshot_id, snapshot.attested_at_epoch_seconds
+        )));
+    }
+    if now_epoch_seconds >= snapshot.expires_at_epoch_seconds {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "retention provenance `{}` expired at epoch {}",
+            snapshot.snapshot_id, snapshot.expires_at_epoch_seconds
+        )));
+    }
+
+    let payload_digest = snapshot.canonical_payload_digest()?;
+    verifier.verify_retention_provenance(snapshot, &payload_digest)?;
+
+    Ok(VerifiedRetentionProvenance {
+        snapshot_id: snapshot.snapshot_id.clone(),
+        tenant_id: snapshot.tenant_id.clone(),
+        subject_id: snapshot.subject_id.clone(),
+        attested_by: snapshot.attested_by.clone(),
+        record_created_at_epoch_seconds: snapshot.record_created_at_epoch_seconds,
+        attested_at_epoch_seconds: snapshot.attested_at_epoch_seconds,
+        expires_at_epoch_seconds: snapshot.expires_at_epoch_seconds,
+        obligations: sorted_obligations,
         payload_digest,
     })
 }
@@ -1545,7 +2249,8 @@ pub struct ErasureArbitrationContext {
     pub authorized_hold_issuers: BTreeSet<PrincipalId>,
 }
 
-/// Outcome of GDPR erasure arbitration against active retention obligations and legal holds.
+/// Outcome of GDPR erasure arbitration against authenticated retention obligations, record
+/// creation provenance, and current legal holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ErasureOutcome {
@@ -1566,31 +2271,38 @@ pub enum ErasureOutcome {
         /// immutability provenance from longest-retention provenance.
         immutability_obligation_id: Option<String>,
     },
-    /// Retention period has elapsed with no legal hold and no immutability lock; full erasure allowed.
+    /// Retention period has elapsed with no legal hold and no immutability lock; full erasure
+    /// allowed only after re-verifying `execution_fence` immediately before destructive storage
+    /// execution.
     PermittedErasure {
         /// Effective longest retention period that elapsed.
         effective_retention_days: u32,
+        /// Sealed pre-erasure execution fence that MUST be verified against
+        /// [`LegalHoldCurrentnessAuthority`] immediately before destructive erasure.
+        execution_fence: ErasureExecutionFence,
     },
 }
 
-/// Resolve effective retention by **longest-wins** and arbitrate a GDPR erasure request against a
-/// cryptographically verified complete [`VerifiedLegalHoldSnapshot`] and immutable audit-log
-/// constraints.
+/// Resolve effective retention by **longest-wins** and arbitrate a GDPR erasure request against
+/// cryptographically verified [`VerifiedRetentionProvenance`], a verified complete
+/// [`VerifiedLegalHoldSnapshot`], and a live authoritative [`LegalHoldCurrentnessAuthority`].
 ///
 /// # Errors
 ///
 /// Returns [`PolicyError::InvalidIdentifier`] on nil tenant IDs or non-canonical identifiers,
-/// [`PolicyError::CrossTenantViolation`] if `legal_hold_snapshot` (or any hold inside it) belongs
-/// to a different tenant than `context.tenant_id`, or [`PolicyError::ComplianceAdmissionDenied`]
-/// if `obligations` is empty, any obligation declares `min_retention_days == 0`,
-/// `legal_hold_snapshot` is not active or expired at `now_epoch_seconds`, targets a different
-/// subject, or contains any [`LegalHold`] issued by a principal absent from
-/// `context.authorized_hold_issuers`.
+/// [`PolicyError::CrossTenantViolation`] if `retention_provenance`, `legal_hold_snapshot`, any
+/// hold inside it, or the live currentness anchor belongs to a different tenant than
+/// `context.tenant_id`, or [`PolicyError::ComplianceAdmissionDenied`] if either verified snapshot
+/// is inactive, expired, targets a different subject, has empty/invalid obligations, if
+/// `legal_hold_snapshot` is superseded by a newer generation or differs from the live
+/// `currentness_authority`, if any [`LegalHold`] was issued by a principal absent from
+/// `context.authorized_hold_issuers`, or if destructive erasure is attempted with a legal-hold
+/// snapshot attested more than [`MAX_ERASURE_LEGAL_HOLD_AGE_SECS`] before `now_epoch_seconds`.
 pub fn arbitrate_retention_and_erasure(
     context: &ErasureArbitrationContext,
-    obligations: &[RetentionObligation],
+    retention_provenance: &VerifiedRetentionProvenance,
     legal_hold_snapshot: &VerifiedLegalHoldSnapshot,
-    record_age_days: u32,
+    currentness_authority: &dyn LegalHoldCurrentnessAuthority,
     now_epoch_seconds: u64,
 ) -> Result<ErasureOutcome, PolicyError> {
     if context.tenant_id.is_nil() {
@@ -1605,6 +2317,21 @@ pub fn arbitrate_retention_and_erasure(
             value: context.subject_id.clone(),
         });
     }
+
+    retention_provenance.verify_active_at(now_epoch_seconds)?;
+    if retention_provenance.tenant_id() != &context.tenant_id {
+        return Err(PolicyError::CrossTenantViolation);
+    }
+    if retention_provenance.subject_id() != context.subject_id {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "retention provenance `{}` subject `{}` does not match target subject `{}`",
+            retention_provenance.snapshot_id(),
+            retention_provenance.subject_id(),
+            context.subject_id
+        )));
+    }
+    let record_age_days = retention_provenance.derived_record_age_days(now_epoch_seconds)?;
+    let obligations = retention_provenance.obligations();
     if obligations.is_empty() {
         return Err(PolicyError::ComplianceAdmissionDenied(
             "at least one retention obligation must be supplied".to_owned(),
@@ -1659,6 +2386,30 @@ pub fn arbitrate_retention_and_erasure(
             legal_hold_snapshot.snapshot_id(),
             legal_hold_snapshot.subject_id(),
             context.subject_id
+        )));
+    }
+
+    let current_anchor = currentness_authority
+        .load_current_legal_hold_anchor(&context.tenant_id, &context.subject_id)?;
+    if current_anchor.tenant_id != context.tenant_id {
+        return Err(PolicyError::CrossTenantViolation);
+    }
+    if current_anchor.subject_id != context.subject_id || current_anchor.generation == 0 {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "legal hold currentness anchor for `{}` is malformed or mismatched",
+            context.subject_id
+        )));
+    }
+    if legal_hold_snapshot.generation() != current_anchor.generation
+        || legal_hold_snapshot.snapshot_id() != current_anchor.snapshot_id
+        || legal_hold_snapshot.payload_digest() != current_anchor.payload_digest
+    {
+        return Err(PolicyError::ComplianceAdmissionDenied(format!(
+            "legal hold snapshot `{}` generation {} does not match authoritative current snapshot `{}` generation {}",
+            legal_hold_snapshot.snapshot_id(),
+            legal_hold_snapshot.generation(),
+            current_anchor.snapshot_id,
+            current_anchor.generation
         )));
     }
 
@@ -1718,8 +2469,30 @@ pub fn arbitrate_retention_and_erasure(
             immutability_obligation_id: immutability_obligation.map(str::to_owned),
         })
     } else {
+        let erasure_freshness_deadline = legal_hold_snapshot
+            .attested_at_epoch_seconds()
+            .saturating_add(MAX_ERASURE_LEGAL_HOLD_AGE_SECS);
+        let valid_until_epoch_seconds = legal_hold_snapshot
+            .expires_at_epoch_seconds()
+            .min(erasure_freshness_deadline);
+        if now_epoch_seconds >= valid_until_epoch_seconds {
+            return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                "legal hold snapshot `{}` exceeded maximum erasure freshness age of {} seconds",
+                legal_hold_snapshot.snapshot_id(),
+                MAX_ERASURE_LEGAL_HOLD_AGE_SECS
+            )));
+        }
         Ok(ErasureOutcome::PermittedErasure {
             effective_retention_days: longest_days,
+            execution_fence: ErasureExecutionFence {
+                tenant_id: context.tenant_id.clone(),
+                subject_id: context.subject_id.clone(),
+                snapshot_id: legal_hold_snapshot.snapshot_id().to_owned(),
+                generation: legal_hold_snapshot.generation(),
+                snapshot_payload_digest: legal_hold_snapshot.payload_digest(),
+                arbitrated_at_epoch_seconds: now_epoch_seconds,
+                valid_until_epoch_seconds,
+            },
         })
     }
 }
@@ -1950,7 +2723,61 @@ fn parse_rfc3339_utc_instant(raw: &str) -> Option<(u64, u32)> {
     let local_secs =
         days * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second);
     let utc_secs = u64::try_from(local_secs - offset_seconds).ok()?;
+    // Reject offsets whose converted UTC instant falls outside 1970..=9999.
+    let _ = civil_from_unix_days(i64::try_from(utc_secs / 86_400).ok()?)?;
     Some((utc_secs, nanos))
+}
+
+fn civil_from_unix_days(days_since_epoch: i64) -> Option<(u32, u32, u32)> {
+    let z = days_since_epoch.checked_add(719_468)?;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year_i64 = if m <= 2 { y + 1 } else { y };
+    let year = u32::try_from(year_i64).ok()?;
+    if !(1970..=9999).contains(&year) {
+        return None;
+    }
+    let month = u32::try_from(m).ok()?;
+    let day = u32::try_from(d).ok()?;
+    Some((year, month, day))
+}
+
+/// Format a non-negative Unix UTC instant `(utc_secs, nanos)` into its canonical RFC 3339 UTC
+/// representation (`YYYY-MM-DDTHH:MM:SSZ` when `nanos == 0`, or
+/// `YYYY-MM-DDTHH:MM:SS.<minimal-frac>Z` with trailing fractional zeroes stripped).
+fn format_canonical_rfc3339_utc(utc_secs: u64, nanos: u32) -> Option<String> {
+    if nanos >= 1_000_000_000 {
+        return None;
+    }
+    let days = i64::try_from(utc_secs / 86_400).ok()?;
+    let (year, month, day) = civil_from_unix_days(days)?;
+    let rem = u32::try_from(utc_secs % 86_400).ok()?;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    if nanos == 0 {
+        Some(format!(
+            "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
+        ))
+    } else {
+        let frac_padded = format!("{nanos:09}");
+        let frac = frac_padded.trim_end_matches('0');
+        Some(format!(
+            "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{frac}Z"
+        ))
+    }
+}
+
+fn parse_and_canonicalize_rfc3339_utc(raw: &str) -> Option<((u64, u32), String)> {
+    let instant = parse_rfc3339_utc_instant(raw)?;
+    let canonical = format_canonical_rfc3339_utc(instant.0, instant.1)?;
+    Some((instant, canonical))
 }
 
 /// Validate a canonical lowercase RFC 4122 version 4 or version 5 UUID as required by NIST OSCAL
@@ -2256,7 +3083,9 @@ pub fn project_evidence_02_compliance_assessment(
             .or_default()
             .extend(cw.inspected_control_ids().iter().map(String::as_str));
     }
-    let Some(collected_instant) = parse_rfc3339_utc_instant(&input.collected_at_rfc3339) else {
+    let Some((collected_instant, collected_at_canonical)) =
+        parse_and_canonicalize_rfc3339_utc(&input.collected_at_rfc3339)
+    else {
         return Err(PolicyError::InvalidIdentifier {
             field: "collected_at_rfc3339",
             value: input.collected_at_rfc3339.clone(),
@@ -2359,7 +3188,7 @@ pub fn project_evidence_02_compliance_assessment(
     observation.insert("method".to_owned(), JsonValue::String("agent".to_owned()));
     observation.insert(
         "collected_at".to_owned(),
-        JsonValue::String(input.collected_at_rfc3339.clone()),
+        JsonValue::String(collected_at_canonical),
     );
     root.insert("observation".to_owned(), JsonValue::Object(observation));
 
@@ -2519,6 +3348,7 @@ fn canonicalize_oscal_document(doc: &JsonValue) -> Result<String, PolicyError> {
 
 fn compute_check_content_digest_hex(
     chk: &ComplianceCheckInput,
+    collected_at_canonical: &str,
     sorted_mappings: &[&ControlMapping],
 ) -> Result<String, PolicyError> {
     let mapping_values: Vec<JsonValue> = sorted_mappings
@@ -2555,7 +3385,7 @@ fn compute_check_content_digest_hex(
     );
     obj.insert(
         "collected_at_rfc3339".to_owned(),
-        JsonValue::String(chk.collected_at_rfc3339.clone()),
+        JsonValue::String(collected_at_canonical.to_owned()),
     );
     obj.insert("mappings".to_owned(), JsonValue::Array(mapping_values));
     obj.insert("pack_id".to_owned(), JsonValue::String(chk.pack_id.clone()));
@@ -2583,7 +3413,7 @@ fn compute_check_content_digest_hex(
         .to_canonical_string()
         .map_err(PolicyError::Mcj1)?;
     Ok(try_sha256_domain(
-        DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256_TAG,
+        DOMAIN_POLICY_COMPLIANCE_CHECK_CONTENT_SHA256_TAG,
         canonical.as_bytes(),
     )
     .map_err(PolicyError::Digest)?
@@ -2592,7 +3422,7 @@ fn compute_check_content_digest_hex(
 
 fn compute_export_content_digest_hex(
     tenant_id: &TenantId,
-    generated_at_rfc3339: &str,
+    generated_at_canonical: &str,
     check_content_digests: &[String],
 ) -> Result<String, PolicyError> {
     let mut obj = BTreeMap::new();
@@ -2608,7 +3438,7 @@ fn compute_export_content_digest_hex(
     );
     obj.insert(
         "generated_at_rfc3339".to_owned(),
-        JsonValue::String(generated_at_rfc3339.to_owned()),
+        JsonValue::String(generated_at_canonical.to_owned()),
     );
     obj.insert(
         "tenant_id".to_owned(),
@@ -2618,7 +3448,7 @@ fn compute_export_content_digest_hex(
         .to_canonical_string()
         .map_err(PolicyError::Mcj1)?;
     Ok(try_sha256_domain(
-        DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256_TAG,
+        DOMAIN_POLICY_COMPLIANCE_EXPORT_CONTENT_SHA256_TAG,
         canonical.as_bytes(),
     )
     .map_err(PolicyError::Digest)?
@@ -2633,18 +3463,22 @@ fn compute_export_content_digest_hex(
 /// must be covered by an active (non-expired at `now_epoch_seconds`) sealed
 /// [`AdmittedCompliancePack`] token in `admitted_packs` with matching `pack_id` and catalog
 /// `framework_version`. Duplicate `pack_id` tokens in `admitted_packs` and duplicate control
-/// mappings within a check fail closed, and mappings are canonically sorted so exports are
-/// permutation-invariant. Each export is bounded to at most [`MAX_OSCAL_EXPORT_CHECKS`] checks,
-/// [`MAX_MAPPINGS_PER_CHECK`] mappings per check, and aggregate MCJ-1 canonicalization budgets
-/// ([`MCJ1_MAX_NODES`] JSON nodes and [`MCJ1_MAX_STRING_BYTES`] cumulative UTF-8 string bytes,
-/// enforced up front via [`PolicyError::BoundExceeded`]).
+/// mappings within a check fail closed, mappings are canonically sorted, and RFC 3339 timestamps
+/// are normalized to canonical UTC (`Z` with minimal fractional digits) so exports are both
+/// permutation-invariant and timezone-representation-invariant. Each export is bounded to at most
+/// [`MAX_OSCAL_EXPORT_CHECKS`] checks, [`MAX_MAPPINGS_PER_CHECK`] mappings per check, and
+/// aggregate MCJ-1 canonicalization budgets ([`MCJ1_MAX_NODES`] JSON nodes and
+/// [`MCJ1_MAX_STRING_BYTES`] cumulative UTF-8 string bytes, enforced up front via
+/// [`PolicyError::BoundExceeded`]).
 ///
 /// Document, result, observation, finding, and back-matter resource UUIDs are deterministically
-/// derived via RFC 4122 v5 from `export_id`, `tenant_id`, and canonical content digests so
-/// identical inputs remain reproducible while any content mutation under a reused `export_id`
-/// yields fresh OSCAL UUIDs (preventing silent document identity aliasing). The caller-supplied
-/// `export_id` is preserved in `assessment-results.metadata.props["export-request-id"]`, while
-/// `inventory-items` subject UUIDs remain stable per `(tenant_id, asset_id)`.
+/// derived from domain-separated SHA-256 (`DOMAIN_POLICY_OSCAL_UUID_SHA256`) with OSCAL `1.2.0`
+/// v5-shaped version/variant bits (not legacy RFC 4122 SHA-1 UUIDv5) over `export_id`,
+/// `tenant_id`, and canonical content digests so identical inputs remain reproducible while any
+/// content mutation under a reused `export_id` yields fresh OSCAL UUIDs (preventing silent
+/// document identity aliasing). The caller-supplied `export_id` is preserved in
+/// `assessment-results.metadata.props["export-request-id"]`, while `inventory-items` subject UUIDs
+/// remain stable per `(tenant_id, asset_id)`.
 ///
 /// Internal referential integrity is self-contained and schema-conformant against official NIST
 /// OSCAL `1.2.0` JSON schemas:
@@ -2692,7 +3526,9 @@ pub fn export_oscal_1_2_assessment_results(
             value: tenant_id.as_str().to_owned(),
         });
     }
-    let Some(generated_instant) = parse_rfc3339_utc_instant(generated_at_rfc3339) else {
+    let Some((generated_instant, generated_at_canonical)) =
+        parse_and_canonicalize_rfc3339_utc(generated_at_rfc3339)
+    else {
         return Err(PolicyError::InvalidIdentifier {
             field: "generated_at_rfc3339",
             value: generated_at_rfc3339.to_owned(),
@@ -2794,7 +3630,9 @@ pub fn export_oscal_1_2_assessment_results(
                 admitted.framework_version()
             )));
         }
-        let Some(collected_instant) = parse_rfc3339_utc_instant(&chk.collected_at_rfc3339) else {
+        let Some((collected_instant, collected_at_canonical)) =
+            parse_and_canonicalize_rfc3339_utc(&chk.collected_at_rfc3339)
+        else {
             return Err(PolicyError::InvalidIdentifier {
                 field: "collected_at_rfc3339",
                 value: chk.collected_at_rfc3339.clone(),
@@ -2873,7 +3711,8 @@ pub fn export_oscal_1_2_assessment_results(
             )));
         }
 
-        let check_content_digest_hex = compute_check_content_digest_hex(chk, &sorted_mappings)?;
+        let check_content_digest_hex =
+            compute_check_content_digest_hex(chk, &collected_at_canonical, &sorted_mappings)?;
         let obs_uuid = derive_oscal_uuid(
             "observation",
             &[
@@ -2932,7 +3771,7 @@ pub fn export_oscal_1_2_assessment_results(
         );
         obs.insert(
             "collected".to_owned(),
-            JsonValue::String(chk.collected_at_rfc3339.clone()),
+            JsonValue::String(collected_at_canonical),
         );
         obs.insert(
             "subjects".to_owned(),
@@ -3149,7 +3988,7 @@ pub fn export_oscal_1_2_assessment_results(
     // never alias document, result, or back-matter identities.
     let export_content_digest_hex = compute_export_content_digest_hex(
         &tenant_id,
-        generated_at_rfc3339,
+        &generated_at_canonical,
         &check_content_digests,
     )?;
     let ar_uuid = derive_oscal_uuid(
@@ -3173,7 +4012,7 @@ pub fn export_oscal_1_2_assessment_results(
     );
     ap_metadata.insert(
         "last-modified".to_owned(),
-        JsonValue::String(generated_at_rfc3339.to_owned()),
+        JsonValue::String(generated_at_canonical.clone()),
     );
     ap_metadata.insert(
         "version".to_owned(),
@@ -3287,7 +4126,7 @@ pub fn export_oscal_1_2_assessment_results(
     );
     metadata.insert(
         "last-modified".to_owned(),
-        JsonValue::String(generated_at_rfc3339.to_owned()),
+        JsonValue::String(generated_at_canonical.clone()),
     );
     metadata.insert(
         "version".to_owned(),
@@ -3342,7 +4181,7 @@ pub fn export_oscal_1_2_assessment_results(
     );
     result_entry.insert(
         "start".to_owned(),
-        JsonValue::String(generated_at_rfc3339.to_owned()),
+        JsonValue::String(generated_at_canonical),
     );
     result_entry.insert(
         "props".to_owned(),
@@ -3532,6 +4371,98 @@ mod tests {
         }
     }
 
+    struct KeyedRetentionProvenanceVerifier {
+        authorized_attester: PrincipalId,
+        secret: &'static [u8],
+    }
+
+    impl KeyedRetentionProvenanceVerifier {
+        fn new(authorized_attester: PrincipalId) -> Self {
+            Self {
+                authorized_attester,
+                secret: b"munio-policy-test-retention-provenance-key-v1",
+            }
+        }
+
+        fn sign(&self, snapshot: &RetentionProvenanceSnapshot) -> Result<Vec<u8>, PolicyError> {
+            let digest = snapshot.canonical_payload_digest()?;
+            let mut input = Vec::with_capacity(
+                self.secret.len() + snapshot.attested_by.as_str().len() + digest.as_bytes().len(),
+            );
+            input.extend_from_slice(self.secret);
+            input.extend_from_slice(snapshot.attested_by.as_str().as_bytes());
+            input.extend_from_slice(digest.as_bytes());
+            Ok(sha256(&input).as_bytes().to_vec())
+        }
+    }
+
+    impl RetentionProvenanceVerifier for KeyedRetentionProvenanceVerifier {
+        fn verify_retention_provenance(
+            &self,
+            snapshot: &RetentionProvenanceSnapshot,
+            payload_digest: &Sha256Digest,
+        ) -> Result<(), PolicyError> {
+            if snapshot.attested_by != self.authorized_attester {
+                return Err(PolicyError::ComplianceAdmissionDenied(format!(
+                    "unauthorized retention provenance attester `{}`",
+                    snapshot.attested_by
+                )));
+            }
+            let mut input = Vec::with_capacity(
+                self.secret.len()
+                    + snapshot.attested_by.as_str().len()
+                    + payload_digest.as_bytes().len(),
+            );
+            input.extend_from_slice(self.secret);
+            input.extend_from_slice(snapshot.attested_by.as_str().as_bytes());
+            input.extend_from_slice(payload_digest.as_bytes());
+            let expected = sha256(&input);
+            if snapshot.signature_bytes != expected.as_bytes() {
+                return Err(PolicyError::ComplianceAdmissionDenied(
+                    "retention provenance signature verification failed".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    fn verified_retention_provenance(
+        tenant_id: TenantId,
+        subject_id: &str,
+        obligations: Vec<RetentionObligation>,
+        record_age_days: u32,
+    ) -> Result<VerifiedRetentionProvenance, Box<dyn std::error::Error>> {
+        let attester = reviewer()?;
+        let verifier = KeyedRetentionProvenanceVerifier::new(attester.clone());
+        let age_secs = u64::from(record_age_days).saturating_mul(86_400);
+        let created_at = TEST_NOW_EPOCH.saturating_sub(age_secs).max(1);
+        let mut snapshot = RetentionProvenanceSnapshot {
+            snapshot_id: "rp-snap-test-01".to_owned(),
+            tenant_id,
+            subject_id: subject_id.to_owned(),
+            attested_by: attester,
+            record_created_at_epoch_seconds: created_at,
+            attested_at_epoch_seconds: TEST_NOW_EPOCH - 60,
+            expires_at_epoch_seconds: TEST_NOW_EPOCH + 3_600,
+            obligations,
+            signature_bytes: Vec::new(),
+        };
+        snapshot.signature_bytes = verifier.sign(&snapshot)?;
+        Ok(verify_retention_provenance(
+            &snapshot,
+            &verifier,
+            TEST_NOW_EPOCH,
+        )?)
+    }
+
+    fn authority_with_snapshot(
+        snapshot: &VerifiedLegalHoldSnapshot,
+    ) -> Result<InMemoryLegalHoldAuthority, Box<dyn std::error::Error>> {
+        let mut authority = InMemoryLegalHoldAuthority::new();
+        authority.commit_verified_snapshot(snapshot)?;
+        Ok(authority)
+    }
+
     fn verified_hold_snapshot(
         tenant_id: TenantId,
         subject_id: &str,
@@ -3543,6 +4474,7 @@ mod tests {
             snapshot_id: "lh-snap-test-01".to_owned(),
             tenant_id,
             subject_id: subject_id.to_owned(),
+            generation: 1,
             attested_by: attester,
             attested_at_epoch_seconds: TEST_NOW_EPOCH - 60,
             expires_at_epoch_seconds: TEST_NOW_EPOCH + 3_600,
@@ -4618,33 +5550,44 @@ mod tests {
 
         let active_snapshot =
             verified_hold_snapshot(tenant_a(), "dataset-audit-2026", active_holds)?;
+        let active_authority = authority_with_snapshot(&active_snapshot)?;
         let empty_snapshot = verified_hold_snapshot(tenant_a(), "dataset-audit-2026", Vec::new())?;
+        let empty_authority = authority_with_snapshot(&empty_snapshot)?;
 
+        let prov_2000 = verified_retention_provenance(
+            tenant_a(),
+            "dataset-audit-2026",
+            obligations.clone(),
+            2000,
+        )?;
         assert_eq!(
             arbitrate_retention_and_erasure(
                 &ctx,
-                &obligations,
+                &prov_2000,
                 &active_snapshot,
-                2000,
+                &active_authority,
                 TEST_NOW_EPOCH,
             ),
             Ok(ErasureOutcome::BlockedByLegalHold {
                 hold_id: "hold-litigation-01".to_owned(),
             })
         );
-        // Invalid obligation rejected even when an active legal hold is present.
-        let invalid_obligations = vec![RetentionObligation {
-            obligation_id: "BAD ID".to_owned(),
-            framework: "GDPR".to_owned(),
-            min_retention_days: 30,
-            audit_immutable: false,
-        }];
+        // Invalid obligation rejected even when an active legal hold is present (defense-in-depth).
+        let forged_invalid_obligations = VerifiedRetentionProvenance {
+            obligations: vec![RetentionObligation {
+                obligation_id: "BAD ID".to_owned(),
+                framework: "GDPR".to_owned(),
+                min_retention_days: 30,
+                audit_immutable: false,
+            }],
+            ..prov_2000.clone()
+        };
         assert!(matches!(
             arbitrate_retention_and_erasure(
                 &ctx,
-                &invalid_obligations,
+                &forged_invalid_obligations,
                 &active_snapshot,
-                100,
+                &active_authority,
                 TEST_NOW_EPOCH,
             ),
             Err(PolicyError::InvalidIdentifier {
@@ -4652,12 +5595,14 @@ mod tests {
                 ..
             })
         ));
+        let prov_500 =
+            verified_retention_provenance(tenant_a(), "dataset-audit-2026", obligations, 500)?;
         assert_eq!(
             arbitrate_retention_and_erasure(
                 &ctx,
-                &obligations,
+                &prov_500,
                 &empty_snapshot,
-                500,
+                &empty_authority,
                 TEST_NOW_EPOCH,
             ),
             Ok(ErasureOutcome::PseudonymizeOnly {
@@ -4673,30 +5618,44 @@ mod tests {
             min_retention_days: 30,
             audit_immutable: false,
         }];
-        assert_eq!(
-            arbitrate_retention_and_erasure(
-                &ctx,
-                &mutable_only,
-                &empty_snapshot,
-                31,
-                TEST_NOW_EPOCH,
-            ),
-            Ok(ErasureOutcome::PermittedErasure {
-                effective_retention_days: 30,
-            })
-        );
+        let prov_mutable_31 = verified_retention_provenance(
+            tenant_a(),
+            "dataset-audit-2026",
+            mutable_only.clone(),
+            31,
+        )?;
+        let permitted = arbitrate_retention_and_erasure(
+            &ctx,
+            &prov_mutable_31,
+            &empty_snapshot,
+            &empty_authority,
+            TEST_NOW_EPOCH,
+        )?;
+        match permitted {
+            ErasureOutcome::PermittedErasure {
+                effective_retention_days,
+                execution_fence,
+            } => {
+                assert_eq!(effective_retention_days, 30);
+                execution_fence.verify_before_erasure(&empty_authority, TEST_NOW_EPOCH)?;
+            }
+            other => {
+                return Err(format!("expected PermittedErasure, got {other:?}").into());
+            }
+        }
 
         // Legal hold snapshot & individual hold tenant/subject/issuer mismatch rejections (fail closed).
         let tenant_b = TenantId::parse("0196f800-0000-7000-8000-0000000000b2")?;
         let unauthorized_issuer = PrincipalId::parse("user:untrusted-caller@example.org")?;
         let cross_tenant_snapshot =
             verified_hold_snapshot(tenant_b.clone(), "dataset-audit-2026", Vec::new())?;
+        let cross_tenant_authority = authority_with_snapshot(&cross_tenant_snapshot)?;
         assert_eq!(
             arbitrate_retention_and_erasure(
                 &ctx,
-                &mutable_only,
+                &prov_mutable_31,
                 &cross_tenant_snapshot,
-                31,
+                &cross_tenant_authority,
                 TEST_NOW_EPOCH,
             ),
             Err(PolicyError::CrossTenantViolation)
@@ -4715,9 +5674,9 @@ mod tests {
         assert_eq!(
             arbitrate_retention_and_erasure(
                 &ctx,
-                &mutable_only,
+                &prov_mutable_31,
                 &forged_cross_tenant_hold,
-                31,
+                &empty_authority,
                 TEST_NOW_EPOCH,
             ),
             Err(PolicyError::CrossTenantViolation)
@@ -4735,9 +5694,9 @@ mod tests {
         assert!(matches!(
             arbitrate_retention_and_erasure(
                 &ctx,
-                &mutable_only,
+                &prov_mutable_31,
                 &forged_nil_tenant_hold,
-                31,
+                &empty_authority,
                 TEST_NOW_EPOCH,
             ),
             Err(PolicyError::InvalidIdentifier {
@@ -4758,9 +5717,9 @@ mod tests {
         assert!(matches!(
             arbitrate_retention_and_erasure(
                 &ctx,
-                &mutable_only,
+                &prov_mutable_31,
                 &forged_bad_subject_hold,
-                31,
+                &empty_authority,
                 TEST_NOW_EPOCH,
             ),
             Err(PolicyError::InvalidIdentifier {
@@ -4770,12 +5729,13 @@ mod tests {
         ));
         let wrong_subject_snapshot =
             verified_hold_snapshot(tenant_a(), "dataset-billing-2026", Vec::new())?;
+        let wrong_subject_authority = authority_with_snapshot(&wrong_subject_snapshot)?;
         assert!(matches!(
             arbitrate_retention_and_erasure(
                 &ctx,
-                &mutable_only,
+                &prov_mutable_31,
                 &wrong_subject_snapshot,
-                31,
+                &wrong_subject_authority,
                 TEST_NOW_EPOCH,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
@@ -4793,9 +5753,9 @@ mod tests {
         assert!(matches!(
             arbitrate_retention_and_erasure(
                 &ctx,
-                &mutable_only,
+                &prov_mutable_31,
                 &forged_wrong_subject_hold,
-                31,
+                &empty_authority,
                 TEST_NOW_EPOCH,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
@@ -4811,12 +5771,13 @@ mod tests {
                 active: true,
             }],
         )?;
+        let unauth_issuer_authority = authority_with_snapshot(&unauth_issuer_snapshot)?;
         assert!(matches!(
             arbitrate_retention_and_erasure(
                 &ctx,
-                &mutable_only,
+                &prov_mutable_31,
                 &unauth_issuer_snapshot,
-                31,
+                &unauth_issuer_authority,
                 TEST_NOW_EPOCH,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
@@ -4829,9 +5790,9 @@ mod tests {
         assert!(matches!(
             arbitrate_retention_and_erasure(
                 &empty_issuer_ctx,
-                &mutable_only,
+                &prov_mutable_31,
                 &active_snapshot,
-                31,
+                &active_authority,
                 TEST_NOW_EPOCH,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
@@ -4844,9 +5805,9 @@ mod tests {
         assert!(matches!(
             arbitrate_retention_and_erasure(
                 &nil_ctx,
-                &mutable_only,
+                &prov_mutable_31,
                 &empty_snapshot,
-                31,
+                &empty_authority,
                 TEST_NOW_EPOCH,
             ),
             Err(PolicyError::InvalidIdentifier {
@@ -4862,9 +5823,9 @@ mod tests {
         assert!(matches!(
             arbitrate_retention_and_erasure(
                 &bad_subj_ctx,
-                &mutable_only,
+                &prov_mutable_31,
                 &empty_snapshot,
-                31,
+                &empty_authority,
                 TEST_NOW_EPOCH,
             ),
             Err(PolicyError::InvalidIdentifier {
@@ -5292,28 +6253,47 @@ mod tests {
         };
         let empty_erasure_snap =
             verified_hold_snapshot(tenant_a(), "dataset-audit-2026", Vec::new())?;
+        let empty_erasure_auth = authority_with_snapshot(&empty_erasure_snap)?;
+        let base_prov = verified_retention_provenance(
+            tenant_a(),
+            "dataset-audit-2026",
+            vec![RetentionObligation {
+                obligation_id: "ob.base".to_owned(),
+                framework: "GDPR".to_owned(),
+                min_retention_days: 30,
+                audit_immutable: false,
+            }],
+            10,
+        )?;
+        let forged_empty_obs = VerifiedRetentionProvenance {
+            obligations: Vec::new(),
+            ..base_prov.clone()
+        };
         assert!(matches!(
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
-                &[],
+                &forged_empty_obs,
                 &empty_erasure_snap,
-                10,
+                &empty_erasure_auth,
                 TEST_NOW_EPOCH,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
-        let zero_ob = vec![RetentionObligation {
-            obligation_id: "ob.zero".to_owned(),
-            framework: "GDPR".to_owned(),
-            min_retention_days: 0,
-            audit_immutable: false,
-        }];
+        let forged_zero_ob = VerifiedRetentionProvenance {
+            obligations: vec![RetentionObligation {
+                obligation_id: "ob.zero".to_owned(),
+                framework: "GDPR".to_owned(),
+                min_retention_days: 0,
+                audit_immutable: false,
+            }],
+            ..base_prov
+        };
         assert!(matches!(
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
-                &zero_ob,
+                &forged_zero_ob,
                 &empty_erasure_snap,
-                10,
+                &empty_erasure_auth,
                 TEST_NOW_EPOCH,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
@@ -5333,12 +6313,14 @@ mod tests {
                 audit_immutable: false,
             },
         ];
+        let prov_tied_100 =
+            verified_retention_provenance(tenant_a(), "dataset-audit-2026", tied_obs.clone(), 100)?;
         assert_eq!(
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
-                &tied_obs,
+                &prov_tied_100,
                 &empty_erasure_snap,
-                100,
+                &empty_erasure_auth,
                 TEST_NOW_EPOCH,
             ),
             Ok(ErasureOutcome::PseudonymizeOnly {
@@ -5358,12 +6340,14 @@ mod tests {
             }],
             ..empty_erasure_snap.clone()
         };
+        let prov_tied_400 =
+            verified_retention_provenance(tenant_a(), "dataset-audit-2026", tied_obs, 400)?;
         assert!(matches!(
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
-                &tied_obs,
+                &prov_tied_400,
                 &forged_bad_hold_snap,
-                400,
+                &empty_erasure_auth,
                 TEST_NOW_EPOCH,
             ),
             Err(PolicyError::InvalidIdentifier {
@@ -5398,12 +6382,13 @@ mod tests {
                 },
             ],
         )?;
+        let ordered_holds_auth = authority_with_snapshot(&ordered_holds_snap)?;
         assert_eq!(
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
-                &tied_obs,
+                &prov_tied_400,
                 &ordered_holds_snap,
-                400,
+                &ordered_holds_auth,
                 TEST_NOW_EPOCH,
             ),
             Ok(ErasureOutcome::BlockedByLegalHold {
@@ -6022,12 +7007,19 @@ mod tests {
             authorized_hold_issuers: BTreeSet::new(),
         };
         let empty_snap = verified_hold_snapshot(tenant_a(), "dataset-audit-2026", Vec::new())?;
+        let empty_auth = authority_with_snapshot(&empty_snap)?;
+        let prov_ba = verified_retention_provenance(
+            tenant_a(),
+            "dataset-audit-2026",
+            vec![ob_b.clone(), ob_a.clone(), ob_short.clone()],
+            100,
+        )?;
         assert_eq!(
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
-                &[ob_b.clone(), ob_a.clone(), ob_short.clone()],
+                &prov_ba,
                 &empty_snap,
-                100,
+                &empty_auth,
                 TEST_NOW_EPOCH,
             )?,
             ErasureOutcome::PseudonymizeOnly {
@@ -6036,12 +7028,18 @@ mod tests {
                 immutability_obligation_id: None,
             }
         );
+        let prov_ab = verified_retention_provenance(
+            tenant_a(),
+            "dataset-audit-2026",
+            vec![ob_a, ob_b.clone(), ob_short],
+            100,
+        )?;
         assert_eq!(
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
-                &[ob_a, ob_b.clone(), ob_short],
+                &prov_ab,
                 &empty_snap,
-                100,
+                &empty_auth,
                 TEST_NOW_EPOCH,
             )?,
             ErasureOutcome::PseudonymizeOnly {
@@ -6050,18 +7048,21 @@ mod tests {
                 immutability_obligation_id: None,
             }
         );
-        assert_eq!(
+        let prov_elapsed =
+            verified_retention_provenance(tenant_a(), "dataset-audit-2026", vec![ob_b], 365)?;
+        assert!(matches!(
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
-                &[ob_b],
+                &prov_elapsed,
                 &empty_snap,
-                365,
+                &empty_auth,
                 TEST_NOW_EPOCH,
             )?,
             ErasureOutcome::PermittedErasure {
                 effective_retention_days: 365,
+                ..
             }
-        );
+        ));
 
         // When all retention periods have elapsed (`record_age_days >= longest_days`), a shorter
         // immutable obligation still forces PseudonymizeOnly while accurately distinguishing
@@ -6090,22 +7091,34 @@ mod tests {
             governing_obligation_id: "long.mutable".to_owned(),
             immutability_obligation_id: Some("a.immutable".to_owned()),
         };
+        let prov_immut_1 = verified_retention_provenance(
+            tenant_a(),
+            "dataset-audit-2026",
+            vec![long_mutable.clone(), immut_z.clone(), immut_a.clone()],
+            2000,
+        )?;
         assert_eq!(
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
-                &[long_mutable.clone(), immut_z.clone(), immut_a.clone()],
+                &prov_immut_1,
                 &empty_snap,
-                2000,
+                &empty_auth,
                 TEST_NOW_EPOCH,
             )?,
             expected_elapsed_immut
         );
+        let prov_immut_2 = verified_retention_provenance(
+            tenant_a(),
+            "dataset-audit-2026",
+            vec![immut_a, long_mutable, immut_z],
+            2000,
+        )?;
         assert_eq!(
             arbitrate_retention_and_erasure(
                 &erasure_ctx,
-                &[immut_a, long_mutable, immut_z],
+                &prov_immut_2,
                 &empty_snap,
-                2000,
+                &empty_auth,
                 TEST_NOW_EPOCH,
             )?,
             expected_elapsed_immut
@@ -8381,6 +9394,7 @@ mod tests {
                 snapshot_id: "lh-snap-01".to_owned(),
                 tenant_id: tenant_a(),
                 subject_id: "dataset-audit-2026".to_owned(),
+                generation: 1,
                 attested_by: attester.clone(),
                 attested_at_epoch_seconds: attested_at,
                 expires_at_epoch_seconds: expires_at,
@@ -8625,30 +9639,58 @@ mod tests {
             subject_id: "dataset-audit-2026".to_owned(),
             authorized_hold_issuers: BTreeSet::from([attester]),
         };
-        let obligations = [RetentionObligation {
+        let obligations = vec![RetentionObligation {
             obligation_id: "short.mutable".to_owned(),
             framework: "GDPR".to_owned(),
             min_retention_days: 30,
             audit_immutable: false,
         }];
+        let prov_verifier = KeyedRetentionProvenanceVerifier::new(reviewer()?);
+        let mut prov_snap = RetentionProvenanceSnapshot {
+            snapshot_id: "rp-snap-window".to_owned(),
+            tenant_id: tenant_a(),
+            subject_id: "dataset-audit-2026".to_owned(),
+            attested_by: reviewer()?,
+            record_created_at_epoch_seconds: TEST_NOW_EPOCH - 60 * 86_400,
+            attested_at_epoch_seconds: TEST_NOW_EPOCH,
+            expires_at_epoch_seconds: TEST_NOW_EPOCH + MAX_RETENTION_PROVENANCE_LIFETIME_SECS,
+            obligations,
+            signature_bytes: Vec::new(),
+        };
+        prov_snap.signature_bytes = prov_verifier.sign(&prov_snap)?;
+        let prov_verified =
+            verify_retention_provenance(&prov_snap, &prov_verifier, TEST_NOW_EPOCH)?;
+        let hold_auth = authority_with_snapshot(&verified)?;
         // Pre-active and expired snapshots fail closed at arbitration time.
         assert!(matches!(
-            arbitrate_retention_and_erasure(&ctx, &obligations, &verified, 60, TEST_NOW_EPOCH - 1),
+            arbitrate_retention_and_erasure(
+                &ctx,
+                &prov_verified,
+                &verified,
+                &hold_auth,
+                TEST_NOW_EPOCH - 1,
+            ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
         assert!(matches!(
             arbitrate_retention_and_erasure(
                 &ctx,
-                &obligations,
+                &prov_verified,
                 &verified,
-                60,
+                &hold_auth,
                 TEST_NOW_EPOCH + MAX_LEGAL_HOLD_SNAPSHOT_LIFETIME_SECS,
             ),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
         // Exact start boundary (attested_at_epoch_seconds) and last active second enforce the hold.
         assert_eq!(
-            arbitrate_retention_and_erasure(&ctx, &obligations, &verified, 60, TEST_NOW_EPOCH),
+            arbitrate_retention_and_erasure(
+                &ctx,
+                &prov_verified,
+                &verified,
+                &hold_auth,
+                TEST_NOW_EPOCH,
+            ),
             Ok(ErasureOutcome::BlockedByLegalHold {
                 hold_id: "hold-a".to_owned(),
             })
@@ -8656,15 +9698,828 @@ mod tests {
         assert_eq!(
             arbitrate_retention_and_erasure(
                 &ctx,
-                &obligations,
+                &prov_verified,
                 &verified,
-                60,
+                &hold_auth,
                 TEST_NOW_EPOCH + MAX_LEGAL_HOLD_SNAPSHOT_LIFETIME_SECS - 1,
             ),
             Ok(ErasureOutcome::BlockedByLegalHold {
                 hold_id: "hold-a".to_owned(),
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn legal_hold_currentness_supersession_authority_unavailability_and_erasure_fence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let attester = reviewer()?;
+        let hold_verifier = KeyedLegalHoldSnapshotVerifier::new(attester.clone());
+        let ctx = ErasureArbitrationContext {
+            tenant_id: tenant_a(),
+            subject_id: "dataset-audit-2026".to_owned(),
+            authorized_hold_issuers: BTreeSet::from([attester.clone()]),
+        };
+        let prov = verified_retention_provenance(
+            tenant_a(),
+            "dataset-audit-2026",
+            vec![RetentionObligation {
+                obligation_id: "short.mutable".to_owned(),
+                framework: "GDPR".to_owned(),
+                min_retention_days: 30,
+                audit_immutable: false,
+            }],
+            60,
+        )?;
+
+        // Generation 1: authentic, unexpired empty legal-hold snapshot.
+        let mut snap_gen1 = LegalHoldSnapshot {
+            snapshot_id: "lh-gen-1".to_owned(),
+            tenant_id: tenant_a(),
+            subject_id: "dataset-audit-2026".to_owned(),
+            generation: 1,
+            attested_by: attester.clone(),
+            attested_at_epoch_seconds: TEST_NOW_EPOCH - 60,
+            expires_at_epoch_seconds: TEST_NOW_EPOCH + 3_600,
+            holds: Vec::new(),
+            signature_bytes: Vec::new(),
+        };
+        snap_gen1.signature_bytes = hold_verifier.sign(&snap_gen1)?;
+        let verified_gen1 = verify_legal_hold_snapshot(&snap_gen1, &hold_verifier, TEST_NOW_EPOCH)?;
+
+        // Unavailable/unseeded currentness authority fails closed.
+        let empty_authority = InMemoryLegalHoldAuthority::new();
+        assert!(matches!(
+            arbitrate_retention_and_erasure(
+                &ctx,
+                &prov,
+                &verified_gen1,
+                &empty_authority,
+                TEST_NOW_EPOCH,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Seed generation 1: arbitration permits erasure and issues a bound ErasureExecutionFence.
+        let mut authority = InMemoryLegalHoldAuthority::new();
+        authority.commit_verified_snapshot(&verified_gen1)?;
+        let ErasureOutcome::PermittedErasure {
+            effective_retention_days,
+            execution_fence,
+        } = arbitrate_retention_and_erasure(
+            &ctx,
+            &prov,
+            &verified_gen1,
+            &authority,
+            TEST_NOW_EPOCH,
+        )?
+        else {
+            return Err("expected PermittedErasure on current gen 1".into());
+        };
+        assert_eq!(effective_retention_days, 30);
+        assert_eq!(execution_fence.generation(), 1);
+        assert_eq!(execution_fence.snapshot_id(), "lh-gen-1");
+        execution_fence.verify_before_erasure(&authority, TEST_NOW_EPOCH)?;
+
+        // Generation 2 published concurrently with a new active litigation hold.
+        let mut snap_gen2 = LegalHoldSnapshot {
+            snapshot_id: "lh-gen-2".to_owned(),
+            tenant_id: tenant_a(),
+            subject_id: "dataset-audit-2026".to_owned(),
+            generation: 2,
+            attested_by: attester.clone(),
+            attested_at_epoch_seconds: TEST_NOW_EPOCH,
+            expires_at_epoch_seconds: TEST_NOW_EPOCH + 3_600,
+            holds: vec![LegalHold {
+                hold_id: "hold-concurrent-02".to_owned(),
+                tenant_id: tenant_a(),
+                subject_id: "dataset-audit-2026".to_owned(),
+                issued_by: attester,
+                active: true,
+            }],
+            signature_bytes: Vec::new(),
+        };
+        snap_gen2.signature_bytes = hold_verifier.sign(&snap_gen2)?;
+        let verified_gen2 = verify_legal_hold_snapshot(&snap_gen2, &hold_verifier, TEST_NOW_EPOCH)?;
+        authority.commit_verified_snapshot(&verified_gen2)?;
+
+        // Regression: rollback/same-generation commit to authority fails closed.
+        assert!(matches!(
+            authority.commit_verified_snapshot(&verified_gen1),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Authentic unexpired gen 1 snapshot is now superseded and rejected at arbitration.
+        assert!(matches!(
+            arbitrate_retention_and_erasure(
+                &ctx,
+                &prov,
+                &verified_gen1,
+                &authority,
+                TEST_NOW_EPOCH,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        // Previously issued ErasureExecutionFence is immediately invalidated by concurrent gen 2!
+        assert!(matches!(
+            execution_fence.verify_before_erasure(&authority, TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        // Arbitrating with current gen 2 blocks erasure with the new hold.
+        assert_eq!(
+            arbitrate_retention_and_erasure(
+                &ctx,
+                &prov,
+                &verified_gen2,
+                &authority,
+                TEST_NOW_EPOCH,
+            ),
+            Ok(ErasureOutcome::BlockedByLegalHold {
+                hold_id: "hold-concurrent-02".to_owned(),
+            })
+        );
+
+        // Erasure-specific legal-hold freshness limit (MAX_ERASURE_LEGAL_HOLD_AGE_SECS = 900s,
+        // half-open [attested_at, attested_at + 900)): an empty snapshot attested 899s ago
+        // succeeds, while at +1s (900s elapsed) it fails closed even though inside its 24h TTL.
+        let mut stale_empty = LegalHoldSnapshot {
+            snapshot_id: "lh-gen-3".to_owned(),
+            tenant_id: tenant_a(),
+            subject_id: "dataset-audit-2026".to_owned(),
+            generation: 3,
+            attested_by: reviewer()?,
+            attested_at_epoch_seconds: TEST_NOW_EPOCH - (MAX_ERASURE_LEGAL_HOLD_AGE_SECS - 1),
+            expires_at_epoch_seconds: TEST_NOW_EPOCH + 3_600,
+            holds: Vec::new(),
+            signature_bytes: Vec::new(),
+        };
+        stale_empty.signature_bytes = hold_verifier.sign(&stale_empty)?;
+        let verified_gen3 =
+            verify_legal_hold_snapshot(&stale_empty, &hold_verifier, TEST_NOW_EPOCH)?;
+        authority.commit_verified_snapshot(&verified_gen3)?;
+        assert!(matches!(
+            arbitrate_retention_and_erasure(
+                &ctx,
+                &prov,
+                &verified_gen3,
+                &authority,
+                TEST_NOW_EPOCH,
+            ),
+            Ok(ErasureOutcome::PermittedErasure { .. })
+        ));
+        assert!(matches!(
+            arbitrate_retention_and_erasure(
+                &ctx,
+                &prov,
+                &verified_gen3,
+                &authority,
+                TEST_NOW_EPOCH + 1,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn retention_provenance_tampering_expiry_and_future_creation_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let attester = reviewer()?;
+        let verifier = KeyedRetentionProvenanceVerifier::new(attester.clone());
+        let ob = RetentionObligation {
+            obligation_id: "gdpr.standard".to_owned(),
+            framework: "GDPR".to_owned(),
+            min_retention_days: 30,
+            audit_immutable: false,
+        };
+        let mut snap = RetentionProvenanceSnapshot {
+            snapshot_id: "rp-snap-sec".to_owned(),
+            tenant_id: tenant_a(),
+            subject_id: "dataset-audit-2026".to_owned(),
+            attested_by: attester,
+            record_created_at_epoch_seconds: TEST_NOW_EPOCH - 40 * 86_400,
+            attested_at_epoch_seconds: TEST_NOW_EPOCH - 60,
+            expires_at_epoch_seconds: TEST_NOW_EPOCH + 3_600,
+            obligations: vec![ob.clone()],
+            signature_bytes: Vec::new(),
+        };
+        snap.signature_bytes = verifier.sign(&snap)?;
+        let verified = verify_retention_provenance(&snap, &verifier, TEST_NOW_EPOCH)?;
+        assert_eq!(verified.derived_record_age_days(TEST_NOW_EPOCH)?, 40);
+
+        // Tampered creation timestamp (forging older record age) fails signature verification.
+        let mut forged_age = snap.clone();
+        forged_age.record_created_at_epoch_seconds -= 86_400 * 100;
+        assert!(matches!(
+            verify_retention_provenance(&forged_age, &verifier, TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Record created after attestation epoch fails closed at both canonicalization and
+        // verification boundaries.
+        let mut future_created = snap.clone();
+        future_created.record_created_at_epoch_seconds =
+            future_created.attested_at_epoch_seconds + 1;
+        assert!(matches!(
+            future_created.canonical_payload_digest(),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(matches!(
+            verify_retention_provenance(&future_created, &verifier, TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Duplicate obligation_id and empty obligations fail closed.
+        let mut dup_obs = snap.clone();
+        dup_obs.obligations = vec![ob.clone(), ob];
+        assert!(matches!(
+            dup_obs.canonical_payload_digest(),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let mut empty_obs = snap.clone();
+        empty_obs.obligations.clear();
+        assert!(matches!(
+            empty_obs.canonical_payload_digest(),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Cross-tenant and wrong-subject provenance rejected at arbitration.
+        let ctx = ErasureArbitrationContext {
+            tenant_id: tenant_a(),
+            subject_id: "dataset-audit-2026".to_owned(),
+            authorized_hold_issuers: BTreeSet::from([reviewer()?]),
+        };
+        let hold_snap = verified_hold_snapshot(tenant_a(), "dataset-audit-2026", Vec::new())?;
+        let hold_auth = authority_with_snapshot(&hold_snap)?;
+        let tenant_b = TenantId::parse("0196f800-0000-7000-8000-0000000000b2")?;
+        let wrong_tenant_prov = verified_retention_provenance(
+            tenant_b,
+            "dataset-audit-2026",
+            snap.obligations.clone(),
+            40,
+        )?;
+        assert_eq!(
+            arbitrate_retention_and_erasure(
+                &ctx,
+                &wrong_tenant_prov,
+                &hold_snap,
+                &hold_auth,
+                TEST_NOW_EPOCH,
+            ),
+            Err(PolicyError::CrossTenantViolation)
+        );
+        let wrong_subj_prov =
+            verified_retention_provenance(tenant_a(), "dataset-other-2026", snap.obligations, 40)?;
+        assert!(matches!(
+            arbitrate_retention_and_erasure(
+                &ctx,
+                &wrong_subj_prov,
+                &hold_snap,
+                &hold_auth,
+                TEST_NOW_EPOCH,
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn compliance_timestamp_canonicalization_and_split_digest_domains()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let hds_token = admitted_pack("hds-referentiel", "rights-hds-canon")?;
+        let make_check = |ts: &str| ComplianceCheckInput {
+            record_id: "rec-canon-001".to_owned(),
+            tenant_id: tenant_a(),
+            asset_id: "asset-canon-01".to_owned(),
+            policy_revision_digest: sha256(b"policy-rev-canon"),
+            pack_id: "hds-referentiel".to_owned(),
+            pack_version: "2.0".to_owned(),
+            check_id: "HDS-ENC-01".to_owned(),
+            collected_at_rfc3339: ts.to_owned(),
+            signer: "agent-canon-01".to_owned(),
+            signature_algorithm: "ml-dsa-65".to_owned(),
+            mappings: vec![ControlMapping {
+                framework: "HDS".to_owned(),
+                framework_version: "2.0".to_owned(),
+                control_id: "HDS-2.0-ENC-01".to_owned(),
+                mapping_version: "1.0".to_owned(),
+            }],
+            status: ComplianceCheckStatus::Pass,
+        };
+
+        // `-00:00` ("unknown local offset" per RFC 3339 §4.3) is rejected fail-closed.
+        let neg_zero_check = make_check("2026-12-14T10:00:00-00:00");
+        assert!(matches!(
+            project_evidence_02_compliance_assessment(
+                &neg_zero_check,
+                &hds_token,
+                &[],
+                TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
+            ),
+            Err(PolicyError::InvalidIdentifier {
+                field: "collected_at_rfc3339",
+                ..
+            })
+        ));
+        assert!(matches!(
+            export_oscal_1_2_assessment_results(
+                "22222222-2222-4222-8222-222222222222",
+                tenant_a(),
+                "2026-12-14T10:00:00-00:00",
+                TEST_NOW_EPOCH,
+                &[make_check("2026-12-14T10:00:00Z")],
+                std::slice::from_ref(&hds_token),
+                &AllowAllRevocationChecker,
+            ),
+            Err(PolicyError::InvalidIdentifier {
+                field: "generated_at_rfc3339",
+                ..
+            })
+        ));
+
+        // Equivalent instant across Z, +00:00, +02:00, -05:00, and trailing zero fractional digits
+        // canonicalizes to byte-identical Evidence 0.2 and OSCAL 1.2 outputs and digests.
+        let spellings = [
+            "2026-12-14T10:00:00Z",
+            "2026-12-14T10:00:00+00:00",
+            "2026-12-14T12:00:00+02:00",
+            "2026-12-14T05:00:00-05:00",
+            "2026-12-14T10:00:00.000000000Z",
+        ];
+        let mut baseline_ev: Option<(String, Vec<u8>)> = None;
+        let mut baseline_oscal: Option<(String, Sha256Digest, String, Sha256Digest)> = None;
+        for ts in spellings {
+            let check = make_check(ts);
+            let ev = project_evidence_02_compliance_assessment(
+                &check,
+                &hds_token,
+                &[],
+                TEST_NOW_EPOCH,
+                &AllowAllRevocationChecker,
+            )?;
+            let ev_json = ev.unsigned_record().to_canonical_string()?;
+            assert!(ev_json.contains("\"2026-12-14T10:00:00Z\""));
+            let oscal = export_oscal_1_2_assessment_results(
+                "22222222-2222-4222-8222-222222222222",
+                tenant_a(),
+                ts,
+                TEST_NOW_EPOCH,
+                &[check],
+                std::slice::from_ref(&hds_token),
+                &AllowAllRevocationChecker,
+            )?;
+            assert!(oscal.canonical_json.contains("\"2026-12-14T10:00:00Z\""));
+            if let Some((ref b_json, ref b_payload)) = baseline_ev {
+                assert_eq!(&ev_json, b_json);
+                assert_eq!(ev.signing_payload(), b_payload.as_slice());
+            } else {
+                baseline_ev = Some((ev_json, ev.signing_payload().to_vec()));
+            }
+            if let Some((ref b_json, b_digest, ref b_plan_json, b_plan_digest)) = baseline_oscal {
+                assert_eq!(&oscal.canonical_json, b_json);
+                assert_eq!(oscal.digest, b_digest);
+                assert_eq!(&oscal.assessment_plan_canonical_json, b_plan_json);
+                assert_eq!(oscal.assessment_plan_digest, b_plan_digest);
+            } else {
+                baseline_oscal = Some((
+                    oscal.canonical_json,
+                    oscal.digest,
+                    oscal.assessment_plan_canonical_json,
+                    oscal.assessment_plan_digest,
+                ));
+            }
+        }
+
+        // Non-zero sub-second digits preserve minimal precision without trailing zeros.
+        let frac_check = make_check("2026-12-14T10:00:00.250000Z");
+        let frac_ev = project_evidence_02_compliance_assessment(
+            &frac_check,
+            &hds_token,
+            &[],
+            TEST_NOW_EPOCH,
+            &AllowAllRevocationChecker,
+        )?;
+        assert!(
+            frac_ev
+                .unsigned_record()
+                .to_canonical_string()?
+                .contains("\"2026-12-14T10:00:00.25Z\"")
+        );
+
+        // Verify the three compliance digest domain tags are pairwise distinct.
+        let tags = [
+            munio_contracts::digest::DOMAIN_POLICY_COMPLIANCE_CHECK_CONTENT_SHA256_TAG,
+            munio_contracts::digest::DOMAIN_POLICY_COMPLIANCE_EXPORT_CONTENT_SHA256_TAG,
+            munio_contracts::digest::DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256_TAG,
+        ];
+        assert_ne!(tags[0], tags[1]);
+        assert_ne!(tags[1], tags[2]);
+        assert_ne!(tags[0], tags[2]);
+        Ok(())
+    }
+
+    #[test]
+    fn retention_provenance_validation_accessors_and_erasure_fence_expiry_cover_all_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let attester = reviewer()?;
+        let verifier = KeyedRetentionProvenanceVerifier::new(attester.clone());
+        let ob = RetentionObligation {
+            obligation_id: "gdpr.retention".to_owned(),
+            framework: "GDPR".to_owned(),
+            min_retention_days: 30,
+            audit_immutable: false,
+        };
+        let mut valid = RetentionProvenanceSnapshot {
+            snapshot_id: "rp-bounds-01".to_owned(),
+            tenant_id: tenant_a(),
+            subject_id: "dataset-bounds-01".to_owned(),
+            record_created_at_epoch_seconds: TEST_NOW_EPOCH - 40 * 86_400,
+            obligations: vec![ob.clone()],
+            attested_by: attester.clone(),
+            attested_at_epoch_seconds: TEST_NOW_EPOCH - 10,
+            expires_at_epoch_seconds: TEST_NOW_EPOCH + 3_600,
+            signature_bytes: Vec::new(),
+        };
+        valid.signature_bytes = verifier.sign(&valid)?;
+        let expected_digest = valid.canonical_payload_digest()?;
+        let verified = verify_retention_provenance(&valid, &verifier, TEST_NOW_EPOCH)?;
+
+        // Exercise all VerifiedRetentionProvenance accessors.
+        assert_eq!(verified.snapshot_id(), "rp-bounds-01");
+        assert_eq!(verified.attested_by(), &attester);
+        assert_eq!(
+            verified.record_created_at_epoch_seconds(),
+            valid.record_created_at_epoch_seconds
+        );
+        assert_eq!(
+            verified.attested_at_epoch_seconds(),
+            valid.attested_at_epoch_seconds
+        );
+        assert_eq!(
+            verified.expires_at_epoch_seconds(),
+            valid.expires_at_epoch_seconds
+        );
+        assert_eq!(verified.payload_digest(), expected_digest);
+
+        // verify_active_at and derived_record_age_days fail closed outside valid window.
+        assert!(matches!(
+            verified.verify_active_at(valid.attested_at_epoch_seconds - 1),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(matches!(
+            verified.verify_active_at(valid.expires_at_epoch_seconds),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(matches!(
+            verified.derived_record_age_days(valid.record_created_at_epoch_seconds - 1),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Snapshot canonical validation rejects malformed identifiers, timestamps, bounds, and
+        // obligation invariants.
+        let mut bad_snap_id = valid.clone();
+        bad_snap_id.snapshot_id = "BAD SNAP".to_owned();
+        assert!(matches!(
+            bad_snap_id.canonical_payload_digest(),
+            Err(PolicyError::InvalidIdentifier {
+                field: "snapshot_id",
+                ..
+            })
+        ));
+        let mut nil_tenant = valid.clone();
+        nil_tenant.tenant_id = TenantId::nil();
+        assert!(matches!(
+            nil_tenant.canonical_payload_digest(),
+            Err(PolicyError::InvalidIdentifier {
+                field: "tenant_id",
+                ..
+            })
+        ));
+        let mut bad_subject = valid.clone();
+        bad_subject.subject_id = "BAD SUBJ".to_owned();
+        assert!(matches!(
+            bad_subject.canonical_payload_digest(),
+            Err(PolicyError::InvalidIdentifier {
+                field: "subject_id",
+                ..
+            })
+        ));
+        let mut zero_created = valid.clone();
+        zero_created.record_created_at_epoch_seconds = 0;
+        assert!(matches!(
+            zero_created.canonical_payload_digest(),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let mut zero_attested = valid.clone();
+        zero_attested.attested_at_epoch_seconds = 0;
+        assert!(matches!(
+            zero_attested.canonical_payload_digest(),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let mut inverted_ttl = valid.clone();
+        inverted_ttl.expires_at_epoch_seconds = inverted_ttl.attested_at_epoch_seconds;
+        inverted_ttl.signature_bytes = verifier.sign(&inverted_ttl)?;
+        assert!(matches!(
+            verify_retention_provenance(&inverted_ttl, &verifier, TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let mut too_many = valid.clone();
+        too_many.obligations = (0..=MAX_RETENTION_OBLIGATIONS_PER_SNAPSHOT)
+            .map(|i| RetentionObligation {
+                obligation_id: format!("ob-{i:04}"),
+                framework: "GDPR".to_owned(),
+                min_retention_days: 30,
+                audit_immutable: false,
+            })
+            .collect();
+        assert!(matches!(
+            too_many.canonical_payload_digest(),
+            Err(PolicyError::BoundExceeded { .. })
+        ));
+        let mut bad_ob_id = valid.clone();
+        bad_ob_id.obligations[0].obligation_id = "BAD OB".to_owned();
+        assert!(matches!(
+            bad_ob_id.canonical_payload_digest(),
+            Err(PolicyError::InvalidIdentifier {
+                field: "obligation_id",
+                ..
+            })
+        ));
+        let mut bad_fw = valid.clone();
+        bad_fw.obligations[0].framework = "BAD FW".to_owned();
+        assert!(matches!(
+            bad_fw.canonical_payload_digest(),
+            Err(PolicyError::InvalidIdentifier {
+                field: "obligation.framework",
+                ..
+            })
+        ));
+        let mut zero_days = valid.clone();
+        zero_days.obligations[0].min_retention_days = 0;
+        assert!(matches!(
+            zero_days.canonical_payload_digest(),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // verify_retention_provenance rejects unsigned, excessive TTL, pre-attestation, and expired.
+        let mut unsigned = valid.clone();
+        unsigned.signature_bytes.clear();
+        assert!(matches!(
+            verify_retention_provenance(&unsigned, &verifier, TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let mut over_ttl = valid.clone();
+        over_ttl.expires_at_epoch_seconds =
+            over_ttl.attested_at_epoch_seconds + MAX_RETENTION_PROVENANCE_LIFETIME_SECS + 1;
+        over_ttl.signature_bytes = verifier.sign(&over_ttl)?;
+        assert!(matches!(
+            verify_retention_provenance(&over_ttl, &verifier, TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(matches!(
+            verify_retention_provenance(&valid, &verifier, valid.attested_at_epoch_seconds - 1),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(matches!(
+            verify_retention_provenance(&valid, &verifier, valid.expires_at_epoch_seconds),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Exact boundary: record_created_at == attested_at and exact MAX_RETENTION_OBLIGATIONS_PER_SNAPSHOT succeed.
+        let mut created_eq_attested = valid.clone();
+        created_eq_attested.record_created_at_epoch_seconds =
+            created_eq_attested.attested_at_epoch_seconds;
+        created_eq_attested.signature_bytes = verifier.sign(&created_eq_attested)?;
+        let _ = created_eq_attested.canonical_payload_digest()?;
+        let _ = verify_retention_provenance(&created_eq_attested, &verifier, TEST_NOW_EPOCH)?;
+
+        let mut created_after_attested = valid.clone();
+        created_after_attested.record_created_at_epoch_seconds =
+            created_after_attested.attested_at_epoch_seconds + 2;
+        created_after_attested.signature_bytes = vec![1_u8];
+        assert!(matches!(
+            verify_retention_provenance(&created_after_attested, &verifier, TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        let mut zero_created_verify = valid.clone();
+        zero_created_verify.record_created_at_epoch_seconds = 0;
+        zero_created_verify.signature_bytes = vec![1_u8];
+        assert!(matches!(
+            verify_retention_provenance(&zero_created_verify, &verifier, TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let mut zero_attested_verify = valid.clone();
+        zero_attested_verify.attested_at_epoch_seconds = 0;
+        zero_attested_verify.signature_bytes = vec![1_u8];
+        assert!(matches!(
+            verify_retention_provenance(&zero_attested_verify, &verifier, TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        let mut exact_max_obligations = valid.clone();
+        exact_max_obligations.obligations = (0..MAX_RETENTION_OBLIGATIONS_PER_SNAPSHOT)
+            .map(|i| RetentionObligation {
+                obligation_id: format!("ob-{i:04}"),
+                framework: "GDPR".to_owned(),
+                min_retention_days: 30,
+                audit_immutable: false,
+            })
+            .collect();
+        let _ = exact_max_obligations.canonical_payload_digest()?;
+
+        // ErasureExecutionFence rejects clock outside [arbitrated_at, valid_until) and
+        // missing/mismatched authority records.
+        let hold_verifier = KeyedLegalHoldSnapshotVerifier::new(attester.clone());
+        let mut hold_snap = LegalHoldSnapshot {
+            snapshot_id: "lh-fence-exp".to_owned(),
+            tenant_id: tenant_a(),
+            subject_id: "dataset-bounds-01".to_owned(),
+            generation: 2,
+            attested_by: attester.clone(),
+            attested_at_epoch_seconds: TEST_NOW_EPOCH - 10,
+            expires_at_epoch_seconds: TEST_NOW_EPOCH + 3_600,
+            holds: Vec::new(),
+            signature_bytes: Vec::new(),
+        };
+        hold_snap.signature_bytes = hold_verifier.sign(&hold_snap)?;
+        let verified_hold = verify_legal_hold_snapshot(&hold_snap, &hold_verifier, TEST_NOW_EPOCH)?;
+        let mut authority = InMemoryLegalHoldAuthority::new();
+        authority.commit_verified_snapshot(&verified_hold)?;
+        let ctx = ErasureArbitrationContext {
+            tenant_id: tenant_a(),
+            subject_id: "dataset-bounds-01".to_owned(),
+            authorized_hold_issuers: BTreeSet::from([attester]),
+        };
+        let ErasureOutcome::PermittedErasure {
+            execution_fence, ..
+        } = arbitrate_retention_and_erasure(
+            &ctx,
+            &verified,
+            &verified_hold,
+            &authority,
+            TEST_NOW_EPOCH,
+        )?
+        else {
+            return Err("expected PermittedErasure".into());
+        };
+        assert_eq!(execution_fence.generation(), 2);
+        assert_eq!(
+            execution_fence.arbitrated_at_epoch_seconds(),
+            TEST_NOW_EPOCH
+        );
+        execution_fence.verify_before_erasure(&authority, TEST_NOW_EPOCH + 1)?;
+        assert!(matches!(
+            execution_fence.verify_before_erasure(&authority, TEST_NOW_EPOCH - 1),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(matches!(
+            execution_fence
+                .verify_before_erasure(&authority, execution_fence.valid_until_epoch_seconds()),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // Direct InMemoryLegalHoldAuthority::verify_erasure_fence boundary & per-field checks.
+        authority.verify_erasure_fence(&execution_fence, TEST_NOW_EPOCH + 1)?;
+        assert!(matches!(
+            authority.verify_erasure_fence(&execution_fence, TEST_NOW_EPOCH - 1),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        assert!(matches!(
+            authority.verify_erasure_fence(
+                &execution_fence,
+                execution_fence.valid_until_epoch_seconds(),
+            ),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        let key = (tenant_a(), "dataset-bounds-01".to_owned());
+        let base_anchor =
+            authority.load_current_legal_hold_anchor(&tenant_a(), "dataset-bounds-01")?;
+        for (mutated, expected_cross_tenant) in [
+            (
+                LegalHoldCurrentnessAnchor {
+                    tenant_id: TenantId::parse("22222222-2222-4222-8222-222222222222")?,
+                    ..base_anchor.clone()
+                },
+                true,
+            ),
+            (
+                LegalHoldCurrentnessAnchor {
+                    subject_id: "dataset-other".to_owned(),
+                    ..base_anchor.clone()
+                },
+                false,
+            ),
+            (
+                LegalHoldCurrentnessAnchor {
+                    generation: base_anchor.generation + 1,
+                    ..base_anchor.clone()
+                },
+                false,
+            ),
+            (
+                LegalHoldCurrentnessAnchor {
+                    snapshot_id: "lh-fence-other".to_owned(),
+                    ..base_anchor.clone()
+                },
+                false,
+            ),
+            (
+                LegalHoldCurrentnessAnchor {
+                    payload_digest: Sha256Digest::from_bytes([0xee; 32]),
+                    ..base_anchor.clone()
+                },
+                false,
+            ),
+        ] {
+            let mut tampered_authority = InMemoryLegalHoldAuthority::new();
+            tampered_authority.anchors.insert(key.clone(), mutated);
+            let res = tampered_authority.verify_erasure_fence(&execution_fence, TEST_NOW_EPOCH);
+            if expected_cross_tenant {
+                assert!(matches!(res, Err(PolicyError::CrossTenantViolation)));
+            } else {
+                assert!(matches!(
+                    res,
+                    Err(PolicyError::ComplianceAdmissionDenied(_))
+                ));
+            }
+        }
+
+        // Direct arbitrate_retention_and_erasure checks against a custom LegalHoldCurrentnessAuthority
+        // mutating one anchor field at a time.
+        struct FixedAnchorAuthority(LegalHoldCurrentnessAnchor);
+        impl LegalHoldCurrentnessAuthority for FixedAnchorAuthority {
+            fn load_current_legal_hold_anchor(
+                &self,
+                _tenant_id: &TenantId,
+                _subject_id: &str,
+            ) -> Result<LegalHoldCurrentnessAnchor, PolicyError> {
+                Ok(self.0.clone())
+            }
+            fn verify_erasure_fence(
+                &self,
+                _fence: &ErasureExecutionFence,
+                _now_epoch_seconds: u64,
+            ) -> Result<(), PolicyError> {
+                Ok(())
+            }
+        }
+        for bad_anchor in [
+            LegalHoldCurrentnessAnchor {
+                subject_id: "dataset-wrong".to_owned(),
+                ..base_anchor.clone()
+            },
+            LegalHoldCurrentnessAnchor {
+                generation: 0,
+                ..base_anchor.clone()
+            },
+            LegalHoldCurrentnessAnchor {
+                generation: base_anchor.generation + 1,
+                ..base_anchor.clone()
+            },
+            LegalHoldCurrentnessAnchor {
+                snapshot_id: "lh-wrong-id".to_owned(),
+                ..base_anchor.clone()
+            },
+            LegalHoldCurrentnessAnchor {
+                payload_digest: Sha256Digest::from_bytes([0xcc; 32]),
+                ..base_anchor
+            },
+        ] {
+            let mock_auth = FixedAnchorAuthority(bad_anchor);
+            assert!(matches!(
+                arbitrate_retention_and_erasure(
+                    &ctx,
+                    &verified,
+                    &verified_hold,
+                    &mock_auth,
+                    TEST_NOW_EPOCH,
+                ),
+                Err(PolicyError::ComplianceAdmissionDenied(_))
+            ));
+        }
+
+        let empty_authority = InMemoryLegalHoldAuthority::new();
+        assert!(matches!(
+            execution_fence.verify_before_erasure(&empty_authority, TEST_NOW_EPOCH),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // RFC 3339 civil-date and time-of-day boundary checks (era/century leap boundaries,
+        // February mp >= 10 branch, non-zero hour/minute/second, and post-9999 UTC offset rejection).
+        assert!(parse_rfc3339_utc_instant("9999-12-31T23:30:00-02:00").is_none());
+        for expected in [
+            "2000-02-29T00:00:00Z",
+            "2100-03-01T00:00:00Z",
+            "2200-03-01T00:00:00Z",
+            "2400-02-29T23:59:59Z",
+            "2026-02-15T13:45:07Z",
+        ] {
+            let Some((_, canonical)) = parse_and_canonicalize_rfc3339_utc(expected) else {
+                return Err(format!("expected valid RFC 3339 timestamp `{expected}`").into());
+            };
+            assert_eq!(canonical, expected);
+        }
         Ok(())
     }
 }

@@ -249,6 +249,53 @@ fn differential_deny_overrides_monotone_and_device_dominates_user() -> TestResul
         let deny_outcome = deny_overrides(&with_deny, SettingContext::User, block_depth)?;
         assert_eq!(deny_outcome.effective, EffectDecision::Deny);
 
+        // Monotonicity (fixed enforced set): adding a non-enforced Deny at any depth `0..=3`
+        // never downgrades Deny -> Allow; whenever the added non-enforced Deny is active (neither
+        // blocked by `block_depth` nor dominated by an enforced contribution at `<= added_depth`),
+        // it strictly yields `Deny`; otherwise it leaves the base effective decision unchanged.
+        let min_enforced_depth = contribs
+            .iter()
+            .filter(|c| c.enforced)
+            .map(|c| c.key.scope_depth)
+            .min();
+        for added_depth in 0..=3_u32 {
+            let mut with_non_enf_deny = contribs.clone();
+            with_non_enf_deny.push(Contribution {
+                key: PrecedenceKey {
+                    scope_depth: added_depth,
+                    link_order: 98,
+                    assignment_id: format!("non-enf-deny-{case}-{added_depth}"),
+                },
+                context: SettingContext::User,
+                enforced: false,
+                value: EffectDecision::Deny,
+            });
+            let after_non_enf =
+                deny_overrides(&with_non_enf_deny, SettingContext::User, block_depth);
+            let is_blocked = matches!(block_depth, Some(bd) if added_depth < bd);
+            let is_enforced_dominated = matches!(min_enforced_depth, Some(ed) if added_depth >= ed);
+            if !is_blocked && !is_enforced_dominated {
+                let outcome = after_non_enf.as_ref().map_err(|err| err.to_string())?;
+                assert_eq!(outcome.effective, EffectDecision::Deny);
+            } else {
+                assert_eq!(
+                    after_non_enf
+                        .as_ref()
+                        .map(|o| o.effective)
+                        .map_err(Clone::clone),
+                    actual.as_ref().map(|o| o.effective).map_err(Clone::clone),
+                    "inactive non-enforced Deny at depth {added_depth} altered effective decision"
+                );
+            }
+            if matches!(
+                actual.as_ref().map(|o| o.effective),
+                Ok(EffectDecision::Deny)
+            ) {
+                let outcome = after_non_enf?;
+                assert_eq!(outcome.effective, EffectDecision::Deny);
+            }
+        }
+
         // Device restriction dominance over user entitlements.
         let dev_denied = evaluate_entitlement_with_device_restriction(
             EffectDecision::Deny,
@@ -275,6 +322,106 @@ fn differential_deny_overrides_monotone_and_device_dominates_user() -> TestResul
             }
         }
     }
+    Ok(())
+}
+
+/// Independent expected-result checks (not routed through `oracle_filter`) pinning exact
+/// same-depth peer and cross-depth enforcement semantics for `deny_overrides`.
+#[test]
+fn deny_overrides_explicit_same_depth_enforced_allow_vs_non_enforced_deny() -> TestResult {
+    let same_depth_enforced_allow = Contribution {
+        key: PrecedenceKey {
+            scope_depth: 2,
+            link_order: 0,
+            assignment_id: "peer-enforced-allow".to_owned(),
+        },
+        context: SettingContext::User,
+        enforced: true,
+        value: EffectDecision::Allow,
+    };
+    let same_depth_non_enforced_deny = Contribution {
+        key: PrecedenceKey {
+            scope_depth: 2,
+            link_order: 1,
+            assignment_id: "peer-non-enforced-deny".to_owned(),
+        },
+        context: SettingContext::User,
+        enforced: false,
+        value: EffectDecision::Deny,
+    };
+    let same_depth_enforced_deny = Contribution {
+        key: PrecedenceKey {
+            scope_depth: 2,
+            link_order: 2,
+            assignment_id: "peer-enforced-deny".to_owned(),
+        },
+        context: SettingContext::User,
+        enforced: true,
+        value: EffectDecision::Deny,
+    };
+    let ancestor_non_enforced_deny = Contribution {
+        key: PrecedenceKey {
+            scope_depth: 1,
+            link_order: 0,
+            assignment_id: "ancestor-non-enforced-deny".to_owned(),
+        },
+        context: SettingContext::User,
+        enforced: false,
+        value: EffectDecision::Deny,
+    };
+
+    // Same-depth enforced Allow eliminates a same-depth non-enforced Deny in either order.
+    let pair = [
+        same_depth_enforced_allow.clone(),
+        same_depth_non_enforced_deny.clone(),
+    ];
+    for perm in all_permutations(&pair) {
+        let outcome = deny_overrides(&perm, SettingContext::User, None)?;
+        assert_eq!(outcome.effective, EffectDecision::Allow);
+        assert_eq!(
+            outcome.winning_keys,
+            vec![same_depth_enforced_allow.key.clone()]
+        );
+        assert_eq!(outcome.eliminated.len(), 1);
+    }
+
+    // Same-depth enforced Deny still overrides same-depth enforced Allow in either order.
+    let enforced_pair = [
+        same_depth_enforced_allow.clone(),
+        same_depth_enforced_deny.clone(),
+    ];
+    for perm in all_permutations(&enforced_pair) {
+        let outcome = deny_overrides(&perm, SettingContext::User, None)?;
+        assert_eq!(outcome.effective, EffectDecision::Deny);
+        assert_eq!(
+            outcome.winning_keys,
+            vec![same_depth_enforced_deny.key.clone()]
+        );
+    }
+
+    // Strict ancestor non-enforced Deny (depth 1 < min_enforced_depth 2) survives when unblocked
+    // and overrides the deeper enforced Allow.
+    let cross_depth = [
+        ancestor_non_enforced_deny.clone(),
+        same_depth_enforced_allow.clone(),
+    ];
+    for perm in all_permutations(&cross_depth) {
+        let unblocked = deny_overrides(&perm, SettingContext::User, None)?;
+        assert_eq!(unblocked.effective, EffectDecision::Deny);
+        assert_eq!(
+            unblocked.winning_keys,
+            vec![ancestor_non_enforced_deny.key.clone()]
+        );
+
+        // Blocking inheritance at depth 2 eliminates the depth-1 non-enforced Deny, leaving Allow.
+        let blocked = deny_overrides(&perm, SettingContext::User, Some(2))?;
+        assert_eq!(blocked.effective, EffectDecision::Allow);
+        assert_eq!(
+            blocked.winning_keys,
+            vec![same_depth_enforced_allow.key.clone()]
+        );
+    }
+
     Ok(())
 }
 

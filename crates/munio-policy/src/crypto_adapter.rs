@@ -1,12 +1,12 @@
-//! Reference `munio-crypto` verifier adapter for all six `munio-policy` cryptographic
+//! Reference `munio-crypto` verifier adapter for all seven `munio-policy` cryptographic
 //! verification ports.
 //!
 //! [`PolicyCryptoVerifier`] bridges [`AutoCorrectAuthorizationVerifier`],
 //! [`OwnershipLedgerVerifier`], [`DesiredScopeVerifier`], [`DeletionReceiptVerifier`],
-//! [`DistributionRightsVerifier`], and [`LegalHoldSnapshotVerifier`] onto
-//! [`verify_cosignature_envelope_with_policy`] with strict per-role domain separation, canonical
-//! MCJ-1 subject tagging, and explicit per-authority grant authorization (never accepting an
-//! arbitrary key from a global trusted-key pool).
+//! [`DistributionRightsVerifier`], [`LegalHoldSnapshotVerifier`], and
+//! [`RetentionProvenanceVerifier`] onto [`verify_cosignature_envelope_with_policy`] with strict
+//! per-role domain separation, canonical MCJ-1 subject tagging, and explicit per-authority grant
+//! authorization (never accepting an arbitrary key from a global trusted-key pool).
 
 use std::collections::BTreeMap;
 
@@ -26,7 +26,7 @@ use munio_crypto::verify::{
 use crate::compiler::{AutoCorrectAuthorization, AutoCorrectAuthorizationVerifier};
 use crate::compliance::{
     DistributionMode, DistributionRightsRecord, DistributionRightsVerifier, LegalHoldSnapshot,
-    LegalHoldSnapshotVerifier,
+    LegalHoldSnapshotVerifier, RetentionProvenanceSnapshot, RetentionProvenanceVerifier,
 };
 use crate::document::PolicyLifecycleMode;
 use crate::error::PolicyError;
@@ -86,6 +86,9 @@ pub const DISTRIBUTION_RIGHTS_SUBJECT_KIND: &str = "munio.policy.distribution-ri
 
 /// Canonical MCJ-1 subject kind tag for signed [`LegalHoldSnapshot`] records.
 pub const LEGAL_HOLD_SNAPSHOT_SUBJECT_KIND: &str = "munio.policy.legal-hold-snapshot.v1";
+
+/// Canonical MCJ-1 subject kind tag for signed [`RetentionProvenanceSnapshot`] records.
+pub const RETENTION_PROVENANCE_SUBJECT_KIND: &str = "munio.policy.retention-provenance.v1";
 
 /// Cryptographic policy context forwarded to [`verify_cosignature_envelope_with_policy`].
 #[derive(Debug, Clone, Copy)]
@@ -214,6 +217,20 @@ pub struct DistributionRightsAuthorityGrant {
 /// [`LegalHoldSnapshot`] artifacts for `(tenant_id, subject_id)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegalHoldSnapshotAuthorityGrant {
+    /// Authorized owning tenant identifier.
+    pub tenant_id: TenantId,
+    /// Authorized canonical dataset or subject identifier.
+    pub subject_id: String,
+    /// Authorized attesting governance principal identifier.
+    pub attested_by: PrincipalId,
+    /// Ordered trusted component keys bound strictly to this grant.
+    pub trusted_keys: Vec<TrustedComponentKey>,
+}
+
+/// Explicit per-authority grant authorizing `attested_by` to attest
+/// [`RetentionProvenanceSnapshot`] records for `(tenant_id, subject_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionProvenanceAuthorityGrant {
     /// Authorized owning tenant identifier.
     pub tenant_id: TenantId,
     /// Authorized canonical dataset or subject identifier.
@@ -530,8 +547,24 @@ pub fn autocorrect_authorization_subject(
         JsonValue::String(authorization.scope_id.clone()),
     );
     root.insert(
+        "scope_tree_digest".to_owned(),
+        JsonValue::String(authorization.scope_tree_digest.to_hex()),
+    );
+    root.insert(
         "max_mode".to_owned(),
         JsonValue::String(authorization.max_mode.as_str().to_owned()),
+    );
+    root.insert(
+        "issued_at_unix".to_owned(),
+        JsonValue::String(authorization.issued_at_unix.to_string()),
+    );
+    root.insert(
+        "expires_at_unix".to_owned(),
+        JsonValue::String(authorization.expires_at_unix.to_string()),
+    );
+    root.insert(
+        "allow_skip_restrictive_unknown_predicates".to_owned(),
+        JsonValue::Bool(authorization.allow_skip_restrictive_unknown_predicates),
     );
     root.insert(
         "payload_digest".to_owned(),
@@ -758,6 +791,10 @@ pub fn legal_hold_snapshot_subject(
         JsonValue::String(snapshot.subject_id.clone()),
     );
     root.insert(
+        "generation".to_owned(),
+        JsonValue::String(snapshot.generation.to_string()),
+    );
+    root.insert(
         "attested_by".to_owned(),
         JsonValue::String(snapshot.attested_by.as_str().to_owned()),
     );
@@ -779,7 +816,60 @@ pub fn legal_hold_snapshot_subject(
         .map_err(PolicyError::Mcj1)
 }
 
-/// Reference `munio-crypto` verifier implementing all six `munio-policy` cryptographic
+/// Build the canonical role-tagged MCJ-1 subject bytes signed for a
+/// [`RetentionProvenanceSnapshot`].
+///
+/// # Errors
+///
+/// Returns [`PolicyError::Mcj1`] if canonicalization fails.
+pub fn retention_provenance_subject(
+    snapshot: &RetentionProvenanceSnapshot,
+    payload_digest: &Sha256Digest,
+) -> Result<Vec<u8>, PolicyError> {
+    let mut root = BTreeMap::new();
+    root.insert(
+        "kind".to_owned(),
+        JsonValue::String(RETENTION_PROVENANCE_SUBJECT_KIND.to_owned()),
+    );
+    root.insert(
+        "snapshot_id".to_owned(),
+        JsonValue::String(snapshot.snapshot_id.clone()),
+    );
+    root.insert(
+        "tenant_id".to_owned(),
+        JsonValue::String(snapshot.tenant_id.as_str().to_owned()),
+    );
+    root.insert(
+        "subject_id".to_owned(),
+        JsonValue::String(snapshot.subject_id.clone()),
+    );
+    root.insert(
+        "record_created_at_epoch_seconds".to_owned(),
+        JsonValue::String(snapshot.record_created_at_epoch_seconds.to_string()),
+    );
+    root.insert(
+        "attested_at_epoch_seconds".to_owned(),
+        JsonValue::String(snapshot.attested_at_epoch_seconds.to_string()),
+    );
+    root.insert(
+        "expires_at_epoch_seconds".to_owned(),
+        JsonValue::String(snapshot.expires_at_epoch_seconds.to_string()),
+    );
+    root.insert(
+        "attested_by".to_owned(),
+        JsonValue::String(snapshot.attested_by.as_str().to_owned()),
+    );
+    root.insert(
+        "payload_digest".to_owned(),
+        JsonValue::String(payload_digest.to_hex()),
+    );
+    JsonValue::Object(root)
+        .to_canonical_string()
+        .map(String::into_bytes)
+        .map_err(PolicyError::Mcj1)
+}
+
+/// Reference `munio-crypto` verifier implementing all seven `munio-policy` cryptographic
 /// verification ports with strict role separation and per-authority authorization grants.
 pub struct PolicyCryptoVerifier<'a> {
     context: PolicyCryptoContext<'a>,
@@ -790,6 +880,7 @@ pub struct PolicyCryptoVerifier<'a> {
     deletion_receipt_grants: Vec<DeletionReceiptAuthorityGrant>,
     distribution_rights_grants: Vec<DistributionRightsAuthorityGrant>,
     legal_hold_snapshot_grants: Vec<LegalHoldSnapshotAuthorityGrant>,
+    retention_provenance_grants: Vec<RetentionProvenanceAuthorityGrant>,
 }
 
 impl<'a> PolicyCryptoVerifier<'a> {
@@ -808,6 +899,7 @@ impl<'a> PolicyCryptoVerifier<'a> {
             deletion_receipt_grants: Vec::new(),
             distribution_rights_grants: Vec::new(),
             legal_hold_snapshot_grants: Vec::new(),
+            retention_provenance_grants: Vec::new(),
         }
     }
 
@@ -856,6 +948,16 @@ impl<'a> PolicyCryptoVerifier<'a> {
         grant: LegalHoldSnapshotAuthorityGrant,
     ) -> Self {
         self.legal_hold_snapshot_grants.push(grant);
+        self
+    }
+
+    /// Register an explicit [`RetentionProvenanceAuthorityGrant`].
+    #[must_use]
+    pub fn with_retention_provenance_grant(
+        mut self,
+        grant: RetentionProvenanceAuthorityGrant,
+    ) -> Self {
+        self.retention_provenance_grants.push(grant);
         self
     }
 
@@ -1099,6 +1201,38 @@ impl LegalHoldSnapshotVerifier for PolicyCryptoVerifier<'_> {
     }
 }
 
+impl RetentionProvenanceVerifier for PolicyCryptoVerifier<'_> {
+    fn verify_retention_provenance(
+        &self,
+        snapshot: &RetentionProvenanceSnapshot,
+        payload_digest: &Sha256Digest,
+    ) -> Result<(), PolicyError> {
+        let computed_digest = snapshot.canonical_payload_digest()?;
+        if &computed_digest != payload_digest {
+            return Err(PolicyError::ComplianceAdmissionDenied(
+                "retention provenance canonical payload digest mismatch".to_owned(),
+            ));
+        }
+        let subject = retention_provenance_subject(snapshot, &computed_digest)?;
+        let matching_keys = self
+            .retention_provenance_grants
+            .iter()
+            .filter(|grant| {
+                grant.tenant_id == snapshot.tenant_id
+                    && grant.subject_id == snapshot.subject_id
+                    && grant.attested_by == snapshot.attested_by
+            })
+            .map(|grant| grant.trusted_keys.as_slice());
+        self.verify_against_key_sets(
+            SignatureDomain::PolicyRetentionProvenance,
+            &snapshot.signature_bytes,
+            subject,
+            matching_keys,
+        )
+        .map_err(PolicyError::ComplianceAdmissionDenied)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
@@ -1106,12 +1240,16 @@ mod tests {
     use munio_crypto::digest::{sha256, sha512};
     use munio_crypto::verify::{encode_signature_preimage, signature_context};
 
-    use crate::compiler::{ApprovedPolicyRevision, VerifiedAutoCorrectAuthorization};
-    use crate::compliance::{
-        DistributionRightsRevocationChecker, LegalHold, PackControlContent,
-        admit_compliance_pack_with_revocation, compute_pack_control_manifest_digest,
-        verify_legal_hold_snapshot,
+    use crate::compiler::{
+        ApprovedPolicyRevision, InMemoryAutoCorrectRevocationRegistry,
+        VerifiedAutoCorrectAuthorization,
     };
+    use crate::compliance::{
+        DistributionRightsRevocationChecker, LegalHold, PackControlContent, RetentionObligation,
+        admit_compliance_pack_with_revocation, compute_pack_control_manifest_digest,
+        verify_legal_hold_snapshot, verify_retention_provenance,
+    };
+    use crate::document::UnassignBehavior;
 
     struct TestAllowAllRevocationChecker;
 
@@ -1129,8 +1267,7 @@ mod tests {
     }
     use crate::prune::{
         DesiredScopeFreshnessAnchor, DurableFreshnessAuthority, LedgerFreshnessConstraint,
-        OwnershipLedgerRecord, TrustedFreshnessBootstrap, VerifiedOwnershipLedger,
-        VerifiedScopeDeclaration,
+        OwnershipLedgerRecord, VerifiedOwnershipLedger, VerifiedScopeDeclaration,
     };
 
     struct TestBootstrapAuthority;
@@ -1721,8 +1858,11 @@ mod tests {
             tenant_id: ta.clone(),
             authorized_by: auth_principal,
             scope_id: "org-prod".to_owned(),
+            scope_tree_digest: sha256(b"scope-tree-prod"),
             max_mode: PolicyLifecycleMode::AutoCorrect,
-            expires_at_unix: 2_000_000_000,
+            issued_at_unix: 1_899_900_000,
+            expires_at_unix: 1_900_200_000,
+            allow_skip_restrictive_unknown_predicates: false,
             approved_revisions: approved,
             signature_bytes: Vec::new(),
         };
@@ -1733,7 +1873,16 @@ mod tests {
             autocorrect_authorization_subject(&auth, &auth_digest)?,
             &k_auth,
         )?;
-        assert!(VerifiedAutoCorrectAuthorization::verify(&auth, 1_900_000_000, &verifier).is_ok());
+        let ac_revocations = InMemoryAutoCorrectRevocationRegistry::new();
+        assert!(
+            VerifiedAutoCorrectAuthorization::verify(
+                &auth,
+                1_900_000_000,
+                &verifier,
+                &ac_revocations,
+            )
+            .is_ok()
+        );
 
         // Exceeding grant max_mode (other_principal only has AuditStage) fails closed.
         let mut over_mode = auth.clone();
@@ -1830,6 +1979,7 @@ mod tests {
                 recorded_epoch: 1,
                 recorded_host_revision: 1,
                 expected_digest: sha256(b"val-1"),
+                unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                 deleted_tombstone: false,
             },
         );
@@ -1850,13 +2000,8 @@ mod tests {
             ownership_ledger_subject(&ledger, &ledger_digest)?,
             &k_ledger,
         )?;
-        let mut anchor_store = crate::prune::InMemoryLedgerAnchorStore::default();
-        let boot_auth = TestBootstrapAuthority;
-        anchor_store.register_snapshot_anchor(
-            &ledger,
-            &verifier,
-            TrustedFreshnessBootstrap::authorize_ledger_snapshot(&boot_auth, &ledger)?,
-        )?;
+        let mut anchor_store = crate::prune::InMemoryLedgerAnchorStore::new(TestBootstrapAuthority);
+        anchor_store.register_snapshot_anchor(&ledger, &verifier)?;
         assert!(
             VerifiedOwnershipLedger::verify_against_store(&ledger, &anchor_store, &verifier)
                 .is_ok()
@@ -1909,6 +2054,7 @@ mod tests {
             bound_ledger_epoch: 1,
             complete: true,
             desired_objects: BTreeMap::new(),
+            retained_persist_objects: BTreeSet::new(),
         };
         let desired_digest = desired.canonical_digest()?;
         let desired_sig = sign_detached(
@@ -2369,8 +2515,11 @@ mod tests {
             tenant_id: ta.clone(),
             authorized_by: principal_id.clone(),
             scope_id: "org-cnsa".to_owned(),
+            scope_tree_digest: sha256(b"scope-tree-cnsa"),
             max_mode: PolicyLifecycleMode::AutoCorrect,
+            issued_at_unix: 1_999_900_000,
             expires_at_unix: 2_000_000_000,
+            allow_skip_restrictive_unknown_predicates: false,
             approved_revisions: approved,
             signature_bytes: Vec::new(),
         };
@@ -2419,6 +2568,7 @@ mod tests {
             bound_ledger_epoch: 1,
             complete: true,
             desired_objects: BTreeMap::new(),
+            retained_persist_objects: BTreeSet::new(),
         };
         let desired_digest = desired.canonical_digest()?;
         let desired_env = sign_standard_sized_envelope(
@@ -2548,6 +2698,12 @@ mod tests {
                 subject_id: "dataset-iso".to_owned(),
                 attested_by: shared_principal.clone(),
                 trusted_keys: shared_keys.clone(),
+            })
+            .with_retention_provenance_grant(RetentionProvenanceAuthorityGrant {
+                tenant_id: ta.clone(),
+                subject_id: "dataset-iso".to_owned(),
+                attested_by: shared_principal.clone(),
+                trusted_keys: shared_keys.clone(),
             });
 
         // 1. AutoCorrect rejects broad TenantAuthorization and sibling policy domains.
@@ -2562,8 +2718,11 @@ mod tests {
             tenant_id: ta.clone(),
             authorized_by: shared_principal.clone(),
             scope_id: "org-iso".to_owned(),
+            scope_tree_digest: sha256(b"scope-tree-iso"),
             max_mode: PolicyLifecycleMode::AutoCorrect,
+            issued_at_unix: 1_999_900_000,
             expires_at_unix: 2_000_000_000,
+            allow_skip_restrictive_unknown_predicates: false,
             approved_revisions: approved,
             signature_bytes: Vec::new(),
         };
@@ -2630,6 +2789,7 @@ mod tests {
             bound_ledger_epoch: 1,
             complete: true,
             desired_objects: BTreeMap::new(),
+            retained_persist_objects: BTreeSet::new(),
         };
         let desired_digest = desired.canonical_digest()?;
         for wrong_domain in [
@@ -2730,9 +2890,10 @@ mod tests {
         // 6. LegalHoldSnapshot rejects broad TrustRootUpdate and sibling policy domains.
         let mut snapshot = LegalHoldSnapshot {
             snapshot_id: "lh-snap-iso".to_owned(),
-            tenant_id: ta,
+            tenant_id: ta.clone(),
             subject_id: "dataset-iso".to_owned(),
-            attested_by: shared_principal,
+            generation: 1,
+            attested_by: shared_principal.clone(),
             attested_at_epoch_seconds: 1_795_000_000,
             expires_at_epoch_seconds: 1_795_003_600,
             holds: Vec::new(),
@@ -2744,6 +2905,7 @@ mod tests {
             SignatureDomain::PolicyDistributionRights,
             SignatureDomain::PolicyAutoCorrectAuthorization,
             SignatureDomain::PolicyOwnershipLedger,
+            SignatureDomain::PolicyRetentionProvenance,
         ] {
             snapshot.signature_bytes = sign_detached(
                 wrong_domain,
@@ -2756,6 +2918,49 @@ mod tests {
                 Err(PolicyError::ComplianceAdmissionDenied(_))
             ));
         }
+
+        // 7. RetentionProvenance rejects broad TrustRootUpdate and sibling policy domains.
+        let mut prov = RetentionProvenanceSnapshot {
+            snapshot_id: "rp-snap-iso".to_owned(),
+            tenant_id: ta,
+            subject_id: "dataset-iso".to_owned(),
+            attested_by: shared_principal,
+            record_created_at_epoch_seconds: 1_700_000_000,
+            attested_at_epoch_seconds: 1_795_000_000,
+            expires_at_epoch_seconds: 1_795_003_600,
+            obligations: vec![RetentionObligation {
+                obligation_id: "ob-iso".to_owned(),
+                framework: "GDPR".to_owned(),
+                min_retention_days: 30,
+                audit_immutable: false,
+            }],
+            signature_bytes: Vec::new(),
+        };
+        let prov_digest = prov.canonical_payload_digest()?;
+        for wrong_domain in [
+            SignatureDomain::TrustRootUpdate,
+            SignatureDomain::PolicyLegalHoldSnapshot,
+            SignatureDomain::PolicyDistributionRights,
+            SignatureDomain::PolicyAutoCorrectAuthorization,
+        ] {
+            prov.signature_bytes = sign_detached(
+                wrong_domain,
+                SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+                retention_provenance_subject(&prov, &prov_digest)?,
+                &shared_keys,
+            )?;
+            assert!(matches!(
+                verifier.verify_retention_provenance(&prov, &prov_digest),
+                Err(PolicyError::ComplianceAdmissionDenied(_))
+            ));
+        }
+        prov.signature_bytes = sign_detached(
+            SignatureDomain::PolicyRetentionProvenance,
+            SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+            retention_provenance_subject(&prov, &prov_digest)?,
+            &shared_keys,
+        )?;
+        assert!(verify_retention_provenance(&prov, &verifier, 1_795_000_100).is_ok());
         Ok(())
     }
 
@@ -2789,6 +2994,7 @@ mod tests {
             snapshot_id: "lh-snap-01".to_owned(),
             tenant_id: ta.clone(),
             subject_id: "dataset-patient-01".to_owned(),
+            generation: 1,
             attested_by: attester.clone(),
             attested_at_epoch_seconds: 1_795_000_000,
             expires_at_epoch_seconds: 1_795_003_600,
@@ -2819,6 +3025,7 @@ mod tests {
             snapshot_id: "lh-snap-empty".to_owned(),
             tenant_id: ta,
             subject_id: "dataset-patient-01".to_owned(),
+            generation: 2,
             attested_by: attester,
             attested_at_epoch_seconds: 1_795_000_000,
             expires_at_epoch_seconds: 1_795_003_600,
@@ -2916,6 +3123,12 @@ mod tests {
                 subject_id: "dataset-dig".to_owned(),
                 attested_by: p.clone(),
                 trusted_keys: keys.clone(),
+            })
+            .with_retention_provenance_grant(RetentionProvenanceAuthorityGrant {
+                tenant_id: ta.clone(),
+                subject_id: "dataset-dig".to_owned(),
+                attested_by: p.clone(),
+                trusted_keys: keys.clone(),
             });
 
         // 1. AutoCorrectAuthorizationVerifier: even if signature matches bogus_digest, mismatch
@@ -2931,8 +3144,11 @@ mod tests {
             tenant_id: ta.clone(),
             authorized_by: p.clone(),
             scope_id: "org-dig".to_owned(),
+            scope_tree_digest: sha256(b"scope-tree-dig"),
             max_mode: PolicyLifecycleMode::AutoCorrect,
+            issued_at_unix: 1_999_900_000,
             expires_at_unix: 2_000_000_000,
+            allow_skip_restrictive_unknown_predicates: false,
             approved_revisions: approved,
             signature_bytes: Vec::new(),
         };
@@ -2983,6 +3199,7 @@ mod tests {
             bound_ledger_epoch: 1,
             complete: true,
             desired_objects: BTreeMap::new(),
+            retained_persist_objects: BTreeSet::new(),
         };
         let desired_sig = sign_detached(
             SignatureDomain::PolicyDesiredScope,
@@ -3061,9 +3278,10 @@ mod tests {
         // 6. LegalHoldSnapshotVerifier
         let mut snapshot = LegalHoldSnapshot {
             snapshot_id: "lh-snap-dig".to_owned(),
-            tenant_id: ta,
+            tenant_id: ta.clone(),
             subject_id: "dataset-dig".to_owned(),
-            attested_by: p,
+            generation: 1,
+            attested_by: p.clone(),
             attested_at_epoch_seconds: 1_795_000_000,
             expires_at_epoch_seconds: 1_795_003_600,
             holds: Vec::new(),
@@ -3077,6 +3295,108 @@ mod tests {
         )?;
         assert!(matches!(
             verifier.verify_legal_hold_snapshot(&snapshot, &bogus_digest),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        // 7. RetentionProvenanceVerifier
+        let mut prov = RetentionProvenanceSnapshot {
+            snapshot_id: "rp-snap-dig".to_owned(),
+            tenant_id: ta,
+            subject_id: "dataset-dig".to_owned(),
+            attested_by: p,
+            record_created_at_epoch_seconds: 1_700_000_000,
+            attested_at_epoch_seconds: 1_795_000_000,
+            expires_at_epoch_seconds: 1_795_003_600,
+            obligations: vec![RetentionObligation {
+                obligation_id: "ob-dig".to_owned(),
+                framework: "GDPR".to_owned(),
+                min_retention_days: 30,
+                audit_immutable: false,
+            }],
+            signature_bytes: Vec::new(),
+        };
+        prov.signature_bytes = sign_detached(
+            SignatureDomain::PolicyRetentionProvenance,
+            SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+            retention_provenance_subject(&prov, &bogus_digest)?,
+            &keys,
+        )?;
+        assert!(matches!(
+            verifier.verify_retention_provenance(&prov, &bogus_digest),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn retention_provenance_grant_enforces_tenant_subject_and_attester_conjunction()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ta = tenant_a()?;
+        let tb = tenant_b()?;
+        let p_ok = principal("svc:ret-ok")?;
+        let p_other = principal("svc:ret-other")?;
+        let keys = make_mns3_keys("ret-conj");
+        let det = DeterministicVerifier;
+
+        let verifier = PolicyCryptoVerifier::new(PolicyCryptoContext::hybrid_genesis(), &det)
+            .with_retention_provenance_grant(RetentionProvenanceAuthorityGrant {
+                tenant_id: ta.clone(),
+                subject_id: "dataset-ok".to_owned(),
+                attested_by: p_ok.clone(),
+                trusted_keys: keys.clone(),
+            });
+
+        let sign_snapshot = |tenant_id: TenantId,
+                             subject_id: &str,
+                             attested_by: PrincipalId|
+         -> Result<
+            (RetentionProvenanceSnapshot, Sha256Digest),
+            Box<dyn std::error::Error>,
+        > {
+            let mut snap = RetentionProvenanceSnapshot {
+                snapshot_id: "rp-conj".to_owned(),
+                tenant_id,
+                subject_id: subject_id.to_owned(),
+                attested_by,
+                record_created_at_epoch_seconds: 1_700_000_000,
+                attested_at_epoch_seconds: 1_795_000_000,
+                expires_at_epoch_seconds: 1_795_003_600,
+                obligations: vec![RetentionObligation {
+                    obligation_id: "ob-1".to_owned(),
+                    framework: "GDPR".to_owned(),
+                    min_retention_days: 30,
+                    audit_immutable: false,
+                }],
+                signature_bytes: Vec::new(),
+            };
+            let digest = snap.canonical_payload_digest()?;
+            snap.signature_bytes = sign_detached(
+                SignatureDomain::PolicyRetentionProvenance,
+                SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+                retention_provenance_subject(&snap, &digest)?,
+                &keys,
+            )?;
+            Ok((snap, digest))
+        };
+
+        let (ok_snap, ok_digest) = sign_snapshot(ta.clone(), "dataset-ok", p_ok.clone())?;
+        verifier.verify_retention_provenance(&ok_snap, &ok_digest)?;
+
+        let (wrong_tenant, wt_digest) = sign_snapshot(tb, "dataset-ok", p_ok.clone())?;
+        assert!(matches!(
+            verifier.verify_retention_provenance(&wrong_tenant, &wt_digest),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        let (wrong_subject, ws_digest) = sign_snapshot(ta.clone(), "dataset-other", p_ok)?;
+        assert!(matches!(
+            verifier.verify_retention_provenance(&wrong_subject, &ws_digest),
+            Err(PolicyError::ComplianceAdmissionDenied(_))
+        ));
+
+        let (wrong_attester, wa_digest) = sign_snapshot(ta, "dataset-ok", p_other)?;
+        assert!(matches!(
+            verifier.verify_retention_provenance(&wrong_attester, &wa_digest),
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
         Ok(())

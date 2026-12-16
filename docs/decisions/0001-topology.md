@@ -161,17 +161,19 @@ module in `munio-kernel`:
   the six declared per-setting merge operators (`ordered-last-writer`, `deny-overrides`,
   `intersection`, `union`, `first-root-exclusive`, and validated partial-order `most-restrictive`),
   implementing `block_inheritance` and `enforced` precedence, fail-closed conflict rejection,
-  bounded sorted-set caps, and device-over-user security restriction dominance, backed by twelve
+  bounded sorted-set caps, and device-over-user security restriction dominance, backed by fourteen
   bounded Kani proof harnesses in `ci/gates.toml`.
-- **Dedicated Policy Signature Domains (`munio-crypto::registry::SignatureDomain`):** Five
+- **Dedicated Policy Signature Domains (`munio-crypto::registry::SignatureDomain`):** Seven
   dedicated domains (`PolicyAutoCorrectAuthorization` -> `munio/01/policy-autocorrect-authorization`,
   `PolicyOwnershipLedger` -> `munio/01/policy-ownership-ledger`, `PolicyDesiredScope` ->
   `munio/01/policy-desired-scope`, `PolicyDeletionConfirmation` ->
-  `munio/01/policy-deletion-confirmation`, and `PolicyDistributionRights` ->
-  `munio/01/policy-distribution-rights`; all classified as long-lived governance domains admitting
-  hash-hedged `cnsa2-mldsa87-slh256s-01` under `cnsa-2.0`) isolate the five policy verifier ports
+  `munio/01/policy-deletion-confirmation`, `PolicyDistributionRights` ->
+  `munio/01/policy-distribution-rights`, `PolicyLegalHoldSnapshot` ->
+  `munio/01/policy-legal-hold-snapshot`, and `PolicyRetentionProvenance` ->
+  `munio/01/policy-retention-provenance`; all classified as long-lived governance domains admitting
+  hash-hedged `cnsa2-mldsa87-slh256s-01` under `cnsa-2.0`) isolate the seven policy verifier ports
   from broad `Delivery`, `TenantAuthorization`, `Evidence`, and `TrustRootUpdate` domains
-  (`SignatureDomain::ALL` expands from 11 to 16).
+  (`SignatureDomain::ALL` expands from 11 to 18).
 - **Layer & Dependency Discipline:** `munio-policy` sits strictly at `L3` and depends only downward
   on `L0` (`munio-contracts`), `L1` (`munio-evidence`, `munio-kernel`), and `L2` (`munio-crypto`).
   It carries zero inter-context `L3` edges, zero storage/network/runtime adapter dependencies
@@ -182,11 +184,17 @@ module in `munio-kernel`:
   `#![no_std]` scope merge and `CompiledPlan` normalization directly to `munio-kernel::merge` and
   `munio-kernel::planner`.
 - **Trusted Verifier-Port Composition Contract:** Cryptographic verification ports for
-  `VerifiedAutoCorrectAuthorization`, `VerifiedOwnershipLedger`, `VerifiedDeletionReceipt`, and
-  `DistributionRightsVerifier` enforce explicit domain-separated signature verification over
-  caller-supplied verifiers (`munio-crypto` / `munio-policy`) bound at `L6` startup; they MUST
-  NEVER be caller-selectable across untrusted API or network boundaries.
+  `VerifiedAutoCorrectAuthorization`, `AutoCorrectAuthorizationRevocationChecker`,
+  `VerifiedOwnershipLedger`, `VerifiedCompleteScopeDeclaration`, `VerifiedDeletionReceipt`,
+  `DistributionRightsVerifier`, `DistributionRightsRevocationChecker`,
+  `LegalHoldSnapshotVerifier`, `LegalHoldCurrentnessAuthority`, and `RetentionProvenanceVerifier`
+  (plus trusted-topology sourcing of `PolicyCompileRequest::scope_tree` and pinned
+  `DurableFreshnessAuthority` handles on anchor stores) enforce explicit domain-separated
+  verification over caller-supplied authorities (`munio-crypto` / `munio-policy`) bound at `L6`
+  startup; they MUST NEVER be caller-selectable across untrusted API or network boundaries.
 - **Compliance Distribution-Rights & Retention Boundary:** `munio-policy::compliance` catalogs
   fourteen compliance packs enforcing ID-only third-party reference rules (zero embedded
-  proprietary benchmark prose), distribution-rights admission, allowlisted claim qualifiers, and
-  longest-wins retention and legal-hold arbitration.
+  proprietary benchmark prose), distribution-rights admission, allowlisted claim qualifiers,
+  cryptographically authenticated retention provenance (`RetentionProvenanceSnapshot`), and
+  currentness-checked longest-wins retention and legal-hold arbitration with an
+  `ErasureExecutionFence` against concurrent hold publication.

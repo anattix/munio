@@ -6,7 +6,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use munio_contracts::digest::{DOMAIN_POLICY_SCOPE_TREE_SHA256_TAG, Sha256Digest};
 use munio_contracts::ids::{TenantId, is_canonical_identifier};
+use munio_contracts::mcj1::JsonValue;
+use munio_crypto::digest::try_sha256_domain;
 use munio_kernel::merge::PrecedenceKey;
 
 use crate::document::{AttributeValue, TargetPredicate, TriBool};
@@ -307,6 +310,59 @@ impl ScopeTree {
     #[must_use]
     pub fn depth_of(&self, scope_id: &str) -> Option<u32> {
         self.depths.get(scope_id).copied()
+    }
+
+    /// Compute the deterministic domain-separated SHA-256 digest of this validated [`ScopeTree`]
+    /// under [`DOMAIN_POLICY_SCOPE_TREE_SHA256_TAG`].
+    ///
+    /// Commits `tenant_id`, `root_id`, and every scope node (`scope_id`, `kind`, `parent_id`,
+    /// `block_inheritance`) in canonical `BTreeMap` order so signed authorizations can bind to an
+    /// exact immutable scope-tree topology.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::Mcj1`] or [`PolicyError::Digest`] if canonical encoding or hashing
+    /// fails.
+    pub fn canonical_digest(&self) -> Result<Sha256Digest, PolicyError> {
+        let mut nodes_json = Vec::with_capacity(self.nodes.len());
+        for node in self.nodes.values() {
+            let mut n_obj = BTreeMap::new();
+            n_obj.insert(
+                "scope_id".to_owned(),
+                JsonValue::String(node.scope_id.clone()),
+            );
+            n_obj.insert(
+                "kind".to_owned(),
+                JsonValue::String(node.kind.as_str().to_owned()),
+            );
+            n_obj.insert(
+                "parent_id".to_owned(),
+                match &node.parent_id {
+                    Some(parent) => JsonValue::String(parent.clone()),
+                    None => JsonValue::Null,
+                },
+            );
+            n_obj.insert(
+                "block_inheritance".to_owned(),
+                JsonValue::Bool(node.block_inheritance),
+            );
+            nodes_json.push(JsonValue::Object(n_obj));
+        }
+        let mut root = BTreeMap::new();
+        root.insert(
+            "tenant_id".to_owned(),
+            JsonValue::String(self.tenant_id.as_str().to_owned()),
+        );
+        root.insert(
+            "root_id".to_owned(),
+            JsonValue::String(self.root_id.clone()),
+        );
+        root.insert("nodes".to_owned(), JsonValue::Array(nodes_json));
+        let canonical = JsonValue::Object(root)
+            .to_canonical_string()
+            .map_err(PolicyError::Mcj1)?;
+        try_sha256_domain(DOMAIN_POLICY_SCOPE_TREE_SHA256_TAG, canonical.as_bytes())
+            .map_err(PolicyError::Digest)
     }
 
     /// Return the ancestor path from the tenant root (`depth == 0`) down to `target_scope_id`

@@ -1726,6 +1726,183 @@ mod kani_proofs {
         }
     }
 
+    /// Proves [`deny_overrides`] over symbolic depths (including same-depth peers) and proves
+    /// fixed-enforced-set monotonicity when adding a non-enforced `Deny` contribution:
+    ///
+    /// 1. Same-depth enforced `Allow` eliminates a same-depth non-enforced `Deny` (because
+    ///    enforced filtering at `min_enforced_depth` eliminates all non-enforced contributions at
+    ///    `scope_depth >= min_enforced_depth`), whereas a same-depth enforced `Deny` still wins
+    ///    over a same-depth enforced `Allow`.
+    /// 2. With a fixed enforced set, adding a non-enforced `Deny` at symbolic depth `d2` never
+    ///    weakens a `Deny` outcome into `Allow`, and whenever that added non-enforced `Deny` is
+    ///    active (not blocked by `block_opt` and strictly shallower than `min_enforced_depth`) the
+    ///    merged decision is strictly `Deny`.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn kani_merge_deny_overrides_same_depth_and_non_enforced_monotonicity() {
+        let ctx = arbitrary_context();
+        let d0_raw: u8 = kani::any();
+        let d1_raw: u8 = kani::any();
+        let d2_raw: u8 = kani::any();
+        kani::assume(d0_raw < 3 && d1_raw < 3 && d2_raw < 3);
+        let d0 = u32::from(d0_raw);
+        let d1 = u32::from(d1_raw);
+        let d2 = u32::from(d2_raw);
+
+        let e0 = arbitrary_effect();
+        let e1 = arbitrary_effect();
+        let enf0: bool = kani::any();
+        let enf1: bool = kani::any();
+        let block_opt = arbitrary_block_depth_2();
+        let reversed: bool = kani::any();
+
+        let c0 = Contribution {
+            key: PrecedenceKey {
+                scope_depth: d0,
+                link_order: 0,
+                assignment_id: 0_u8,
+            },
+            context: ctx,
+            enforced: enf0,
+            value: e0,
+        };
+        let c1 = Contribution {
+            key: PrecedenceKey {
+                scope_depth: d1,
+                link_order: 1,
+                assignment_id: 1_u8,
+            },
+            context: ctx,
+            enforced: enf1,
+            value: e1,
+        };
+        let c_added_non_enf_deny = Contribution {
+            key: PrecedenceKey {
+                scope_depth: d2,
+                link_order: 2,
+                assignment_id: 2_u8,
+            },
+            context: ctx,
+            enforced: false,
+            value: EffectDecision::Deny,
+        };
+
+        let base_input = if reversed {
+            [c1.clone(), c0.clone()]
+        } else {
+            [c0.clone(), c1.clone()]
+        };
+        let base_res = deny_overrides(&base_input, ctx, block_opt);
+
+        let with_added_input = if reversed {
+            [c_added_non_enf_deny, c1, c0]
+        } else {
+            [c0, c1, c_added_non_enf_deny]
+        };
+        let after_res = deny_overrides(&with_added_input, ctx, block_opt);
+
+        // Compute the minimum enforced depth of the fixed enforced set `{c0, c1}`.
+        let min_enf_depth: Option<u32> = match (enf0, enf1) {
+            (true, true) => Some(if d0 <= d1 { d0 } else { d1 }),
+            (true, false) => Some(d0),
+            (false, true) => Some(d1),
+            (false, false) => None,
+        };
+
+        let a0 = !matches!(block_opt, Some(bd) if !enf0 && d0 < bd)
+            && !matches!(min_enf_depth, Some(ed) if !enf0 && d0 >= ed);
+        let a1 = !matches!(block_opt, Some(bd) if !enf1 && d1 < bd)
+            && !matches!(min_enf_depth, Some(ed) if !enf1 && d1 >= ed);
+        let a2 = !matches!(block_opt, Some(bd) if d2 < bd)
+            && !matches!(min_enf_depth, Some(ed) if d2 >= ed);
+
+        // Part A: exact same-depth peer semantics on `base_res`.
+        if d0 == d1 && enf0 && e0 == EffectDecision::Allow && !enf1 && e1 == EffectDecision::Deny {
+            assert!(matches!(
+                base_res,
+                Ok(MergeOutcome {
+                    effective: EffectDecision::Allow,
+                    ..
+                })
+            ));
+            kani::cover!(
+                true,
+                "same_depth_enforced_allow_eliminates_non_enforced_deny"
+            );
+        }
+        if d0 == d1 && enf0 && e0 == EffectDecision::Allow && enf1 && e1 == EffectDecision::Deny {
+            assert!(matches!(
+                base_res,
+                Ok(MergeOutcome {
+                    effective: EffectDecision::Deny,
+                    ..
+                })
+            ));
+            kani::cover!(true, "same_depth_enforced_deny_overrides_enforced_allow");
+        }
+
+        // Part B: fixed-enforced-set monotonicity when adding non-enforced `Deny`.
+        if a2 {
+            assert!(matches!(
+                after_res,
+                Ok(MergeOutcome {
+                    effective: EffectDecision::Deny,
+                    ..
+                })
+            ));
+            kani::cover!(
+                matches!(
+                    base_res,
+                    Ok(MergeOutcome {
+                        effective: EffectDecision::Allow,
+                        ..
+                    })
+                ),
+                "added_active_non_enforced_deny_upgrades_allow_to_deny"
+            );
+            kani::cover!(
+                !a0 && !a1,
+                "added_active_non_enforced_deny_resolves_empty_base_to_deny"
+            );
+        } else {
+            // An inactive (blocked or enforced-dominated) non-enforced Deny cannot alter the
+            // effective decision of the fixed base set.
+            match (&base_res, &after_res) {
+                (Ok(b), Ok(a)) => assert_eq!(a.effective, b.effective),
+                (Err(MergeError::EmptyContributions), Err(MergeError::EmptyContributions)) => {}
+                _ => assert!(false),
+            }
+            kani::cover!(
+                matches!(
+                    base_res,
+                    Ok(MergeOutcome {
+                        effective: EffectDecision::Allow,
+                        ..
+                    })
+                ) && min_enf_depth.is_some(),
+                "dominated_non_enforced_deny_preserves_enforced_allow"
+            );
+        }
+
+        // Global monotonicity: adding a non-enforced Deny NEVER downgrades Deny -> Allow.
+        if matches!(
+            base_res,
+            Ok(MergeOutcome {
+                effective: EffectDecision::Deny,
+                ..
+            })
+        ) {
+            assert!(matches!(
+                after_res,
+                Ok(MergeOutcome {
+                    effective: EffectDecision::Deny,
+                    ..
+                })
+            ));
+            kani::cover!(true, "added_non_enforced_deny_never_downgrades_deny");
+        }
+    }
+
     #[kani::proof]
     #[kani::unwind(4)]
     fn kani_merge_intersection() {

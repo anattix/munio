@@ -61,6 +61,12 @@ pub const MAX_TOTAL_CONTRIBUTIONS: usize = 4_096;
 /// compilation or post-compile unknown-predicate gate verification.
 pub const MAX_VALIDATED_REVISIONS: usize = 256;
 
+/// Maximum permitted lifetime of a signed [`AutoCorrectAuthorization`] grant (7 days).
+///
+/// Bounding issuance-to-expiry lifetime prevents practically perpetual grants (such as
+/// `expires_at_unix = u64::MAX`) from bypassing periodic governance re-authorization.
+pub const MAX_AUTOCORRECT_AUTHORIZATION_LIFETIME_SECS: u64 = 604_800;
+
 /// Bounded drift detection schedule configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DriftSchedule {
@@ -149,7 +155,9 @@ pub struct ApprovedPolicyRevision {
 /// [`PolicyLifecycleMode::AutoCorrect`].
 ///
 /// Raw authorization records cannot be passed directly to [`compile_policy_plan`]; they must first
-/// be authenticated and freshness-checked through [`VerifiedAutoCorrectAuthorization::verify`].
+/// be authenticated, lifetime-checked, and revocation-checked through
+/// [`VerifiedAutoCorrectAuthorization::verify`], and re-checked for currentness and revocation at
+/// compilation time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoCorrectAuthorization {
     /// Canonical authorization record identifier.
@@ -160,10 +168,21 @@ pub struct AutoCorrectAuthorization {
     pub authorized_by: PrincipalId,
     /// Scope node for which auto-correction is authorized (must be an ancestor of or equal to target).
     pub scope_id: String,
+    /// Domain-separated SHA-256 digest of the authoritative [`ScopeTree`] topology
+    /// ([`ScopeTree::canonical_digest`]) under which `scope_id` ancestry is authorized.
+    pub scope_tree_digest: Sha256Digest,
     /// Highest lifecycle mode admitted by this authorization.
     pub max_mode: PolicyLifecycleMode,
-    /// Exclusive Unix timestamp (seconds) after which this authorization is expired.
+    /// Inclusive Unix timestamp (seconds) when this authorization was issued (`>= 1`).
+    pub issued_at_unix: u64,
+    /// Exclusive Unix timestamp (seconds) after which this authorization is expired
+    /// (`issued_at_unix < expires_at_unix` and
+    /// `expires_at_unix - issued_at_unix <= MAX_AUTOCORRECT_AUTHORIZATION_LIFETIME_SECS`).
     pub expires_at_unix: u64,
+    /// Explicit signed consent permitting [`UnknownPredicatePolicy::AllowSkipRestrictive`] under
+    /// [`PolicyLifecycleMode::AutoCorrect`]. Defaults to `false`; compiling `AutoCorrect` with
+    /// `AllowSkipRestrictive` fails closed unless this signed flag is `true`.
+    pub allow_skip_restrictive_unknown_predicates: bool,
     /// Exact policy revisions `(policy_id, revision, content_digest)` authorized for `AutoCorrect`
     /// mutation under this grant.
     ///
@@ -180,8 +199,10 @@ impl AutoCorrectAuthorization {
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError`] if identifiers are non-canonical, `expires_at_unix == 0`,
-    /// `approved_revisions` is empty/invalid/over-bound, or canonical serialization fails.
+    /// Returns [`PolicyError`] if identifiers are non-canonical, `issued_at_unix == 0`,
+    /// `expires_at_unix <= issued_at_unix`, the grant lifetime exceeds
+    /// [`MAX_AUTOCORRECT_AUTHORIZATION_LIFETIME_SECS`], `approved_revisions` is
+    /// empty/invalid/over-bound, or canonical serialization fails.
     pub fn canonical_payload_digest(&self) -> Result<Sha256Digest, PolicyError> {
         if self.tenant_id.is_nil() {
             return Err(PolicyError::InvalidIdentifier {
@@ -201,10 +222,22 @@ impl AutoCorrectAuthorization {
                 value: self.scope_id.clone(),
             });
         }
-        if self.expires_at_unix == 0 {
+        if self.issued_at_unix == 0 {
             return Err(PolicyError::InvalidDocument(
-                "auto_correct_authorization.expires_at_unix must be >= 1".to_owned(),
+                "auto_correct_authorization.issued_at_unix must be >= 1".to_owned(),
             ));
+        }
+        if self.expires_at_unix <= self.issued_at_unix {
+            return Err(PolicyError::InvalidDocument(
+                "auto_correct_authorization.expires_at_unix must be strictly greater than issued_at_unix"
+                    .to_owned(),
+            ));
+        }
+        let lifetime = self.expires_at_unix - self.issued_at_unix;
+        if lifetime > MAX_AUTOCORRECT_AUTHORIZATION_LIFETIME_SECS {
+            return Err(PolicyError::InvalidDocument(format!(
+                "auto_correct_authorization lifetime {lifetime}s exceeds maximum {MAX_AUTOCORRECT_AUTHORIZATION_LIFETIME_SECS}s"
+            )));
         }
         if self.approved_revisions.is_empty() {
             return Err(PolicyError::InvalidDocument(
@@ -265,12 +298,24 @@ impl AutoCorrectAuthorization {
             JsonValue::String(self.scope_id.clone()),
         );
         obj.insert(
+            "scope_tree_digest".to_owned(),
+            JsonValue::String(self.scope_tree_digest.to_hex()),
+        );
+        obj.insert(
             "max_mode".to_owned(),
             JsonValue::String(self.max_mode.as_str().to_owned()),
         );
         obj.insert(
+            "issued_at_unix".to_owned(),
+            JsonValue::String(self.issued_at_unix.to_string()),
+        );
+        obj.insert(
             "expires_at_unix".to_owned(),
             JsonValue::String(self.expires_at_unix.to_string()),
+        );
+        obj.insert(
+            "allow_skip_restrictive_unknown_predicates".to_owned(),
+            JsonValue::Bool(self.allow_skip_restrictive_unknown_predicates),
         );
         obj.insert("approved_revisions".to_owned(), JsonValue::Array(revs_json));
         let canonical = JsonValue::Object(obj)
@@ -281,6 +326,89 @@ impl AutoCorrectAuthorization {
             canonical.as_bytes(),
         )
         .map_err(PolicyError::Digest)
+    }
+}
+
+/// Authoritative per-authorization revocation and currentness oracle required at both
+/// [`VerifiedAutoCorrectAuthorization::verify`] and [`compile_policy_plan`] time.
+///
+/// # Normative Revocation Contract
+///
+/// Production implementations MUST consult an authoritative, tamper-evident revocation store (or
+/// signed revocation list refreshed against a trusted clock) and fail closed whenever revocation
+/// status cannot be confirmed or the authorization/principal has been withdrawn.
+pub trait AutoCorrectAuthorizationRevocationChecker {
+    /// Confirm that `authorization_id` granted by `authorized_by` for `(tenant_id, scope_id)` has
+    /// not been revoked as of `now_unix`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::AutoCorrectNotAuthorized`] (or a specific [`PolicyError`]) if the
+    /// grant or its authorizing principal has been revoked, or if the revocation authority is
+    /// unavailable.
+    fn verify_not_revoked(
+        &self,
+        authorization_id: &str,
+        tenant_id: &TenantId,
+        authorized_by: &PrincipalId,
+        scope_id: &str,
+        now_unix: u64,
+    ) -> Result<(), PolicyError>;
+}
+
+/// Reference in-memory [`AutoCorrectAuthorizationRevocationChecker`] supporting explicit
+/// per-authorization and per-principal withdrawal.
+#[derive(Debug, Clone, Default)]
+pub struct InMemoryAutoCorrectRevocationRegistry {
+    revoked_authorizations: BTreeSet<(TenantId, String)>,
+    revoked_principals: BTreeSet<(TenantId, PrincipalId)>,
+}
+
+impl InMemoryAutoCorrectRevocationRegistry {
+    /// Create an empty revocation registry with no withdrawn grants.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            revoked_authorizations: BTreeSet::new(),
+            revoked_principals: BTreeSet::new(),
+        }
+    }
+
+    /// Permanently withdraw a specific authorization identifier for `tenant_id`.
+    pub fn revoke_authorization(
+        &mut self,
+        tenant_id: TenantId,
+        authorization_id: impl Into<String>,
+    ) {
+        self.revoked_authorizations
+            .insert((tenant_id, authorization_id.into()));
+    }
+
+    /// Permanently withdraw all authorizations issued by `principal_id` for `tenant_id`.
+    pub fn revoke_principal(&mut self, tenant_id: TenantId, principal_id: PrincipalId) {
+        self.revoked_principals.insert((tenant_id, principal_id));
+    }
+}
+
+impl AutoCorrectAuthorizationRevocationChecker for InMemoryAutoCorrectRevocationRegistry {
+    fn verify_not_revoked(
+        &self,
+        authorization_id: &str,
+        tenant_id: &TenantId,
+        authorized_by: &PrincipalId,
+        _scope_id: &str,
+        _now_unix: u64,
+    ) -> Result<(), PolicyError> {
+        if self
+            .revoked_authorizations
+            .contains(&(tenant_id.clone(), authorization_id.to_owned()))
+            || self
+                .revoked_principals
+                .contains(&(tenant_id.clone(), authorized_by.clone()))
+        {
+            return Err(PolicyError::AutoCorrectNotAuthorized);
+        }
+        Ok(())
     }
 }
 
@@ -316,50 +444,93 @@ pub trait AutoCorrectAuthorizationVerifier {
 /// Sealed, cryptographically verified [`AutoCorrectAuthorization`].
 ///
 /// Can only be constructed through [`Self::verify`], ensuring [`compile_policy_plan`] never
-/// accepts an unauthenticated or expired `AutoCorrect` grant.
+/// accepts an unauthenticated, revoked, or out-of-window `AutoCorrect` grant. Cached instances
+/// MUST still be re-checked against an authoritative [`AutoCorrectAuthorizationRevocationChecker`]
+/// and trusted clock at compilation and execution time via [`Self::verify_current_at`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedAutoCorrectAuthorization {
     authorization_id: String,
     tenant_id: TenantId,
     authorized_by: PrincipalId,
     scope_id: String,
+    scope_tree_digest: Sha256Digest,
     max_mode: PolicyLifecycleMode,
+    issued_at_unix: u64,
     expires_at_unix: u64,
+    allow_skip_restrictive_unknown_predicates: bool,
     approved_revisions: BTreeSet<ApprovedPolicyRevision>,
     authorization_digest: Sha256Digest,
 }
 
 impl VerifiedAutoCorrectAuthorization {
-    /// Verify the signature, canonical payload integrity, and expiration window of an
-    /// [`AutoCorrectAuthorization`] record.
+    /// Verify the signature, canonical payload integrity, issuance/expiration window, and live
+    /// revocation status of an [`AutoCorrectAuthorization`] record against a trusted clock
+    /// (`now_unix`).
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError::AutoCorrectNotAuthorized`] if the signature is missing or expired
-    /// (`now_unix >= expires_at_unix`), or propagates canonicalization/verifier errors.
+    /// Returns [`PolicyError::AutoCorrectNotAuthorized`] if the signature is missing, `now_unix`
+    /// is outside `[issued_at_unix, expires_at_unix)`, or the grant has been revoked; propagates
+    /// canonicalization and verifier errors.
     pub fn verify(
         authorization: &AutoCorrectAuthorization,
         now_unix: u64,
         verifier: &dyn AutoCorrectAuthorizationVerifier,
+        revocation_checker: &dyn AutoCorrectAuthorizationRevocationChecker,
     ) -> Result<Self, PolicyError> {
         if authorization.signature_bytes.is_empty() {
             return Err(PolicyError::AutoCorrectNotAuthorized);
         }
         let authorization_digest = authorization.canonical_payload_digest()?;
-        if now_unix >= authorization.expires_at_unix {
+        if now_unix < authorization.issued_at_unix || now_unix >= authorization.expires_at_unix {
             return Err(PolicyError::AutoCorrectNotAuthorized);
         }
         verifier.verify_authorization(authorization, &authorization_digest)?;
+        revocation_checker.verify_not_revoked(
+            &authorization.authorization_id,
+            &authorization.tenant_id,
+            &authorization.authorized_by,
+            &authorization.scope_id,
+            now_unix,
+        )?;
         Ok(Self {
             authorization_id: authorization.authorization_id.clone(),
             tenant_id: authorization.tenant_id.clone(),
             authorized_by: authorization.authorized_by.clone(),
             scope_id: authorization.scope_id.clone(),
+            scope_tree_digest: authorization.scope_tree_digest,
             max_mode: authorization.max_mode,
+            issued_at_unix: authorization.issued_at_unix,
             expires_at_unix: authorization.expires_at_unix,
+            allow_skip_restrictive_unknown_predicates: authorization
+                .allow_skip_restrictive_unknown_predicates,
             approved_revisions: authorization.approved_revisions.clone(),
             authorization_digest,
         })
+    }
+
+    /// Re-verify that this sealed authorization remains within `[issued_at_unix, expires_at_unix)`
+    /// against trusted clock `now_unix` and has not been revoked by `revocation_checker`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::AutoCorrectNotAuthorized`] (or propagates the checker's error) if
+    /// `now_unix` is outside the validity window or the grant/principal has been revoked.
+    pub fn verify_current_at(
+        &self,
+        now_unix: u64,
+        revocation_checker: &dyn AutoCorrectAuthorizationRevocationChecker,
+    ) -> Result<(), PolicyError> {
+        if now_unix < self.issued_at_unix || now_unix >= self.expires_at_unix {
+            return Err(PolicyError::AutoCorrectNotAuthorized);
+        }
+        revocation_checker.verify_not_revoked(
+            &self.authorization_id,
+            &self.tenant_id,
+            &self.authorized_by,
+            &self.scope_id,
+            now_unix,
+        )
     }
 
     /// Canonical authorization identifier.
@@ -386,16 +557,35 @@ impl VerifiedAutoCorrectAuthorization {
         &self.scope_id
     }
 
+    /// Domain-separated SHA-256 digest of the [`ScopeTree`] topology bound by this grant.
+    #[must_use]
+    pub const fn scope_tree_digest(&self) -> Sha256Digest {
+        self.scope_tree_digest
+    }
+
     /// Highest admitted lifecycle mode.
     #[must_use]
     pub const fn max_mode(&self) -> PolicyLifecycleMode {
         self.max_mode
     }
 
+    /// Inclusive Unix issuance timestamp (seconds).
+    #[must_use]
+    pub const fn issued_at_unix(&self) -> u64 {
+        self.issued_at_unix
+    }
+
     /// Exclusive Unix expiry timestamp (seconds).
     #[must_use]
     pub const fn expires_at_unix(&self) -> u64 {
         self.expires_at_unix
+    }
+
+    /// Whether this grant explicitly authorizes [`UnknownPredicatePolicy::AllowSkipRestrictive`]
+    /// under [`PolicyLifecycleMode::AutoCorrect`].
+    #[must_use]
+    pub const fn allow_skip_restrictive_unknown_predicates(&self) -> bool {
+        self.allow_skip_restrictive_unknown_predicates
     }
 
     /// Exact policy revisions authorized by this grant.
@@ -431,14 +621,18 @@ impl VerifiedAutoCorrectAuthorization {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum UnknownPredicatePolicy {
-    /// Default fail-closed behavior: reject compilation when any unknown-predicate assignment
-    /// references a restrictive merge operator (`deny-overrides`, `intersection`, or
-    /// `most-restrictive`) or overlaps an active setting under [`PolicyLifecycleMode::AutoCorrect`];
-    /// always retain previously managed settings whose targeting is uncertain rather than reverting.
+    /// Default fail-closed behavior: reject compilation when any unknown-predicate assignment is
+    /// `enforced` (regardless of merge operator or lifecycle mode), references a restrictive merge
+    /// operator (`deny-overrides`, `intersection`, or `most-restrictive`), or overlaps an active
+    /// setting under [`PolicyLifecycleMode::AutoCorrect`]; always retain previously managed
+    /// settings whose targeting is uncertain rather than reverting.
     #[default]
     FailClosedRestrictive,
-    /// Explicit opt-out permitting unknown-predicate restrictive assignments to be skipped while
-    /// still validating referenced revisions and blocking destructive revert on uncertain settings.
+    /// Explicit opt-out permitting unknown-predicate enforced/restrictive assignments to be
+    /// skipped while still validating referenced revisions and blocking destructive revert on
+    /// uncertain settings. Under [`PolicyLifecycleMode::AutoCorrect`], this opt-out is rejected
+    /// unless [`AutoCorrectAuthorization::allow_skip_restrictive_unknown_predicates`] is
+    /// explicitly signed as `true`.
     AllowSkipRestrictive,
 }
 
@@ -516,7 +710,15 @@ pub enum UnassignDiagnostic {
 }
 
 /// Request envelope passed to [`compile_policy_plan`].
-#[derive(Debug, Clone)]
+///
+/// # Trusted Sourcing Contract
+///
+/// Callers invoking [`compile_policy_plan`] MUST source `compile_time_unix` from a trusted clock
+/// and `scope_tree` from an authoritative directory/topology service (never from untrusted client
+/// input). Under [`PolicyLifecycleMode::AutoCorrect`], the compiler cryptographically binds
+/// `scope_tree.canonical_digest()` against [`VerifiedAutoCorrectAuthorization::scope_tree_digest`]
+/// and re-checks live revocation through `auto_correct_revocation_checker`.
+#[derive(Clone)]
 pub struct PolicyCompileRequest<'a> {
     /// Owning tenant identifier.
     pub tenant_id: TenantId,
@@ -530,11 +732,15 @@ pub struct PolicyCompileRequest<'a> {
     /// and the compiler clamps each setting to the most restrictive mode across its winning
     /// revisions and `requested_mode`.
     pub requested_mode: PolicyLifecycleMode,
-    /// Compilation timestamp in Unix seconds used to verify `AutoCorrect` authorization freshness.
+    /// Trusted compilation timestamp in Unix seconds used to verify `AutoCorrect` authorization
+    /// issuance/expiry bounds and recorded in compiled plan metadata for execution-time audits.
     pub compile_time_unix: u64,
     /// Optional cryptographically verified authorization required when
     /// `requested_mode == AutoCorrect`.
     pub auto_correct_authorization: Option<&'a VerifiedAutoCorrectAuthorization>,
+    /// Authoritative revocation checker required whenever `requested_mode == AutoCorrect` so
+    /// withdrawn grants or principals cannot be reused from cached verified tokens.
+    pub auto_correct_revocation_checker: Option<&'a dyn AutoCorrectAuthorizationRevocationChecker>,
     /// Policy governing assignments whose target predicates evaluate to `TriBool::Unknown`.
     pub unknown_predicate_policy: UnknownPredicatePolicy,
     /// Optional canonical ownership scope family binding `verified_ownership_ledger`.
@@ -551,7 +757,10 @@ pub struct PolicyCompileRequest<'a> {
     /// [`crate::prune::OwnershipLedgerVerifier`] that enforces both signature authenticity and
     /// freshness.
     pub verified_ownership_ledger: Option<&'a VerifiedOwnershipLedger>,
-    /// Validated single-tenant scope tree.
+    /// Validated single-tenant scope tree sourced from the authoritative topology service.
+    ///
+    /// Under [`PolicyLifecycleMode::AutoCorrect`], [`ScopeTree::canonical_digest`] MUST equal
+    /// [`VerifiedAutoCorrectAuthorization::scope_tree_digest`].
     pub scope_tree: &'a ScopeTree,
     /// Policy assignments to evaluate against `scope_tree`.
     pub assignments: &'a [PolicyAssignment],
@@ -567,6 +776,33 @@ pub struct PolicyCompileRequest<'a> {
     pub prior_managed_settings: &'a [PriorManagedSetting],
     /// Drift detection schedule bounds.
     pub drift_schedule: DriftSchedule,
+}
+
+impl std::fmt::Debug for PolicyCompileRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PolicyCompileRequest")
+            .field("tenant_id", &self.tenant_id)
+            .field("plan_id", &self.plan_id)
+            .field("target_scope_id", &self.target_scope_id)
+            .field("requested_mode", &self.requested_mode)
+            .field("compile_time_unix", &self.compile_time_unix)
+            .field(
+                "auto_correct_authorization",
+                &self.auto_correct_authorization,
+            )
+            .field(
+                "auto_correct_revocation_checker",
+                &self.auto_correct_revocation_checker.is_some(),
+            )
+            .field("unknown_predicate_policy", &self.unknown_predicate_policy)
+            .field("ownership_scope_family", &self.ownership_scope_family)
+            .field("verified_ownership_ledger", &self.verified_ownership_ledger)
+            .field("scope_tree", &self.scope_tree)
+            .field("assignments_len", &self.assignments.len())
+            .field("revisions_len", &self.revisions.len())
+            .field("drift_schedule", &self.drift_schedule)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Authenticated provenance tuple for a policy revision that contributed a winning value.
@@ -847,6 +1083,12 @@ pub struct EliminatedSetting {
 ///
 /// All fields are sealed behind read-only accessors so downstream consumers cannot mutate
 /// compiled plan metadata out of sync with [`Self::compiled_plan`] or [`Self::plan_digest`].
+///
+/// # Execution-Time Currentness Contract
+///
+/// Downstream executors applying `ActionKind::Converge` actions from [`Self::compiled_plan`] MUST
+/// verify `authorization_expires_at_unix`, `authorization_id` live revocation status, and
+/// `compile_time_unix` against a trusted clock before mutating endpoint state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledPolicyBundle {
     tenant_id: TenantId,
@@ -1049,9 +1291,9 @@ pub fn verify_no_unknown_restrictive_assignments(
                     .values()
                     .any(|s| s.merge_operator.is_restrictive())
             });
-        if has_restrictive {
+        if assignment.enforced || has_restrictive {
             return Err(PolicyError::InvalidPredicate(format!(
-                "unknown target predicate skipped restrictive assignment `{}` (`{}@{}`)",
+                "unknown target predicate skipped enforced or restrictive assignment `{}` (`{}@{}`)",
                 skipped.assignment_id, assignment.policy_id, assignment.policy_revision
             )));
         }
@@ -1192,16 +1434,27 @@ pub fn compile_policy_plan(
         )));
     }
 
-    // Enforce cryptographically verified, non-expired AutoCorrect authorization before emitting
-    // any mutating actions.
+    let scope_tree_digest = req.scope_tree.canonical_digest()?;
+
+    // Enforce cryptographically verified, current, non-revoked, topology-bound AutoCorrect
+    // authorization before emitting any mutating actions.
     let verified_auth = if req.requested_mode == PolicyLifecycleMode::AutoCorrect {
         let Some(auth) = req.auto_correct_authorization else {
+            return Err(PolicyError::AutoCorrectNotAuthorized);
+        };
+        let Some(revocation_checker) = req.auto_correct_revocation_checker else {
             return Err(PolicyError::AutoCorrectNotAuthorized);
         };
         if auth.tenant_id() != &req.tenant_id {
             return Err(PolicyError::CrossTenantViolation);
         }
-        if req.compile_time_unix >= auth.expires_at_unix() {
+        auth.verify_current_at(req.compile_time_unix, revocation_checker)?;
+        if auth.scope_tree_digest() != scope_tree_digest {
+            return Err(PolicyError::AutoCorrectNotAuthorized);
+        }
+        if req.unknown_predicate_policy == UnknownPredicatePolicy::AllowSkipRestrictive
+            && !auth.allow_skip_restrictive_unknown_predicates()
+        {
             return Err(PolicyError::AutoCorrectNotAuthorized);
         }
         let scope_on_ancestor_path = scope_resolution
@@ -1266,6 +1519,14 @@ pub fn compile_policy_plan(
                 revision_digest,
             ),
         );
+        if req.unknown_predicate_policy == UnknownPredicatePolicy::FailClosedRestrictive
+            && assignment.enforced
+        {
+            return Err(PolicyError::InvalidPredicate(format!(
+                "unknown target predicate skipped enforced assignment `{}` (`{}@{}`)",
+                skipped.assignment_id, assignment.policy_id, assignment.policy_revision
+            )));
+        }
         if inspected_unknown_revisions.insert((revision.policy_id.as_str(), revision.revision)) {
             for (setting_key, setting) in &revision.settings {
                 inspected_unknown_settings = inspected_unknown_settings.saturating_add(1);
@@ -1869,6 +2130,14 @@ pub fn compile_policy_plan(
         JsonValue::String(req.target_scope_id.clone()),
     );
     plan_extra.insert(
+        "scope_tree_digest".to_owned(),
+        JsonValue::String(scope_tree_digest.to_hex()),
+    );
+    plan_extra.insert(
+        "compile_time_unix".to_owned(),
+        JsonValue::String(req.compile_time_unix.to_string()),
+    );
+    plan_extra.insert(
         "lifecycle_mode".to_owned(),
         JsonValue::String(req.requested_mode.as_str().to_owned()),
     );
@@ -1898,8 +2167,16 @@ pub fn compile_policy_plan(
             JsonValue::String(auth.scope_id().to_owned()),
         );
         plan_extra.insert(
+            "authorization_issued_at_unix".to_owned(),
+            JsonValue::String(auth.issued_at_unix().to_string()),
+        );
+        plan_extra.insert(
             "authorization_expires_at_unix".to_owned(),
             JsonValue::String(auth.expires_at_unix().to_string()),
+        );
+        plan_extra.insert(
+            "authorization_allows_skip_restrictive_unknown_predicates".to_owned(),
+            JsonValue::Bool(auth.allow_skip_restrictive_unknown_predicates()),
         );
         plan_extra.insert(
             "authorization_digest".to_owned(),
@@ -2025,6 +2302,13 @@ where
             "prior setting `{setting_key}` owner `{}` does not match ownership ledger owner `{}`",
             prior_setting.owner,
             rec.owner()
+        )));
+    }
+    if prior_setting.unassign_behavior != rec.unassign_behavior() {
+        return Err(PolicyError::PrunePreconditionUncertain(format!(
+            "prior setting `{setting_key}` unassign_behavior `{}` does not match ownership ledger unassign_behavior `{}`",
+            prior_setting.unassign_behavior.as_str(),
+            rec.unassign_behavior().as_str()
         )));
     }
     let Some(prior_pin) = prior_rev.resource_pins.get(&prior_setting.resource_id) else {
@@ -2775,7 +3059,7 @@ mod tests {
     use crate::document::{POLICY_CONTRACT_VERSION, PolicyLayer, ResourceSchemaPin};
     use crate::prune::{
         DurableFreshnessAuthority, InMemoryLedgerAnchorStore, OwnershipLedgerRecord,
-        OwnershipLedgerSnapshot, OwnershipLedgerVerifier, TrustedFreshnessBootstrap,
+        OwnershipLedgerSnapshot, OwnershipLedgerVerifier,
     };
     use crate::scope::{ScopeKind, ScopeNode};
     use munio_crypto::digest::sha256;
@@ -2804,6 +3088,21 @@ mod tests {
             _scope_family: &str,
             _owner: &str,
             _anchor: &crate::prune::DesiredScopeFreshnessAnchor,
+        ) -> Result<(), PolicyError> {
+            Ok(())
+        }
+    }
+
+    struct EmptyAutoCorrectRevocationChecker;
+
+    impl AutoCorrectAuthorizationRevocationChecker for EmptyAutoCorrectRevocationChecker {
+        fn verify_not_revoked(
+            &self,
+            _authorization_id: &str,
+            _tenant_id: &TenantId,
+            _authorized_by: &PrincipalId,
+            _scope_id: &str,
+            _now_unix: u64,
         ) -> Result<(), PolicyError> {
             Ok(())
         }
@@ -2910,6 +3209,45 @@ mod tests {
         clippy::too_many_arguments,
         reason = "test helper building verified auto-correct authorizations with explicit policy revisions"
     )]
+    fn verify_auth_with_options(
+        authorization_id: &str,
+        tenant_id: TenantId,
+        authorized_by: PrincipalId,
+        scope_id: &str,
+        scope_tree_digest: Sha256Digest,
+        max_mode: PolicyLifecycleMode,
+        issued_at_unix: u64,
+        expires_at_unix: u64,
+        allow_skip_restrictive_unknown_predicates: bool,
+        verify_at_unix: u64,
+        approved_revisions: BTreeSet<ApprovedPolicyRevision>,
+    ) -> Result<VerifiedAutoCorrectAuthorization, Box<dyn std::error::Error>> {
+        let mut raw = AutoCorrectAuthorization {
+            authorization_id: authorization_id.to_owned(),
+            tenant_id,
+            authorized_by,
+            scope_id: scope_id.to_owned(),
+            scope_tree_digest,
+            max_mode,
+            issued_at_unix,
+            expires_at_unix,
+            allow_skip_restrictive_unknown_predicates,
+            approved_revisions,
+            signature_bytes: Vec::new(),
+        };
+        raw.signature_bytes = raw.canonical_payload_digest()?.as_bytes().to_vec();
+        Ok(VerifiedAutoCorrectAuthorization::verify(
+            &raw,
+            verify_at_unix,
+            &DigestAuthVerifier,
+            &EmptyAutoCorrectRevocationChecker,
+        )?)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test helper building verified auto-correct authorizations with explicit policy revisions"
+    )]
     fn verify_auth_with(
         authorization_id: &str,
         tenant_id: TenantId,
@@ -2920,22 +3258,20 @@ mod tests {
         verify_at_unix: u64,
         approved_revisions: BTreeSet<ApprovedPolicyRevision>,
     ) -> Result<VerifiedAutoCorrectAuthorization, Box<dyn std::error::Error>> {
-        let mut raw = AutoCorrectAuthorization {
-            authorization_id: authorization_id.to_owned(),
+        let issued_at_unix = verify_at_unix.min(expires_at_unix.saturating_sub(1)).max(1);
+        verify_auth_with_options(
+            authorization_id,
             tenant_id,
             authorized_by,
-            scope_id: scope_id.to_owned(),
+            scope_id,
+            sample_tree()?.canonical_digest()?,
             max_mode,
+            issued_at_unix,
             expires_at_unix,
-            approved_revisions,
-            signature_bytes: Vec::new(),
-        };
-        raw.signature_bytes = raw.canonical_payload_digest()?.as_bytes().to_vec();
-        Ok(VerifiedAutoCorrectAuthorization::verify(
-            &raw,
+            false,
             verify_at_unix,
-            &DigestAuthVerifier,
-        )?)
+            approved_revisions,
+        )
     }
 
     fn make_verified_ledger(
@@ -2986,6 +3322,10 @@ mod tests {
                     Some(rev) => rev.content_digest()?,
                     None => sha256(format!("{policy_id}@{policy_revision}").as_bytes()),
                 };
+            let unassign_behavior = revisions
+                .get(&((*policy_id).to_owned(), *policy_revision))
+                .and_then(|rev| rev.settings.get(*obj_id))
+                .map_or(UnassignBehavior::RemoveOnUnassign, |s| s.unassign_behavior);
             records.insert(
                 (*obj_id).to_owned(),
                 OwnershipLedgerRecord {
@@ -2998,6 +3338,7 @@ mod tests {
                     expected_digest: sha256(obj_id.as_bytes()),
                     recorded_epoch: 1,
                     recorded_host_revision: 1,
+                    unassign_behavior,
                     deleted_tombstone: false,
                 },
             );
@@ -3014,15 +3355,8 @@ mod tests {
         };
         let payload_digest = snapshot.canonical_payload_digest()?;
         snapshot.signature_bytes = payload_digest.as_bytes().to_vec();
-        let mut anchor_store = InMemoryLedgerAnchorStore::default();
-        anchor_store.register_snapshot_anchor(
-            &snapshot,
-            &DigestLedgerVerifier,
-            TrustedFreshnessBootstrap::authorize_ledger_snapshot(
-                &TestFreshnessAuthority,
-                &snapshot,
-            )?,
-        )?;
+        let mut anchor_store = InMemoryLedgerAnchorStore::new(TestFreshnessAuthority);
+        anchor_store.register_snapshot_anchor(&snapshot, &DigestLedgerVerifier)?;
         Ok(VerifiedOwnershipLedger::verify_against_store(
             &snapshot,
             &anchor_store,
@@ -3310,6 +3644,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AutoCorrect,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: Some("policy-settings"),
             verified_ownership_ledger: Some(&ledger),
@@ -3340,6 +3675,7 @@ mod tests {
         )?;
         let req_auth = PolicyCompileRequest {
             auto_correct_authorization: Some(&auth),
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             ..req_unauth
         };
         let bundle = compile_policy_plan(&req_auth)?;
@@ -3456,6 +3792,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::MonitorOnly,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: None,
             verified_ownership_ledger: None,
@@ -3554,6 +3891,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::MonitorOnly,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: None,
             verified_ownership_ledger: None,
@@ -3637,6 +3975,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::MonitorOnly,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: None,
             verified_ownership_ledger: None,
@@ -3698,6 +4037,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::MonitorOnly,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: None,
             verified_ownership_ledger: None,
@@ -3743,6 +4083,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::MonitorOnly,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: None,
             verified_ownership_ledger: None,
@@ -3965,6 +4306,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AuditStage,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: Some("policy-settings"),
             verified_ownership_ledger: Some(&ledger),
@@ -4038,6 +4380,7 @@ mod tests {
         let auto_bundle = compile_policy_plan(&PolicyCompileRequest {
             requested_mode: PolicyLifecycleMode::AutoCorrect,
             auto_correct_authorization: Some(&auth_ok),
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             ..base_req.clone()
         })?;
         assert!(
@@ -4100,6 +4443,7 @@ mod tests {
             compile_policy_plan(&PolicyCompileRequest {
                 requested_mode: PolicyLifecycleMode::AutoCorrect,
                 auto_correct_authorization: Some(&auth_cross),
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 ..base_req.clone()
             }),
             Err(PolicyError::CrossTenantViolation)
@@ -4119,6 +4463,7 @@ mod tests {
             compile_policy_plan(&PolicyCompileRequest {
                 requested_mode: PolicyLifecycleMode::AutoCorrect,
                 auto_correct_authorization: Some(&auth_audit_max),
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 ..base_req.clone()
             }),
             Err(PolicyError::AutoCorrectNotAuthorized)
@@ -4128,6 +4473,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AutoCorrect,
                 compile_time_unix: 2_000,
                 auto_correct_authorization: Some(&auth_ok),
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 ..base_req.clone()
             }),
             Err(PolicyError::AutoCorrectNotAuthorized)
@@ -4929,13 +5275,16 @@ mod tests {
         let empty_schema = BTreeSet::new();
         let empty_facts = BTreeMap::new();
         let empty_orders = BTreeMap::new();
-        let on_path_auth = verify_auth_with(
+        let on_path_auth = verify_auth_with_options(
             "auth-root",
             tid.clone(),
             principal_admin()?,
             "tenant-root",
+            minimal_tree.canonical_digest()?,
             PolicyLifecycleMode::AutoCorrect,
+            500,
             2_000,
+            false,
             1_000,
             approved_from_revisions(&revisions)?,
         )?;
@@ -4946,6 +5295,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AutoCorrect,
             compile_time_unix: 1_000,
             auto_correct_authorization: Some(&on_path_auth),
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: Some("policy-settings"),
             verified_ownership_ledger: Some(&ledger),
@@ -4996,6 +5346,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AutoCorrect,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: Some(&off_path_auth),
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: None,
                 verified_ownership_ledger: None,
@@ -5141,6 +5492,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: None,
                 verified_ownership_ledger: None,
@@ -5369,6 +5721,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AuditStage,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: Some("policy-settings"),
             verified_ownership_ledger: Some(&ledger),
@@ -5424,6 +5777,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AuditStage,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: Some("policy-settings"),
             verified_ownership_ledger: Some(&ledger),
@@ -5527,6 +5881,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AuditStage,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: None,
             verified_ownership_ledger: None,
@@ -5574,6 +5929,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: None,
                 verified_ownership_ledger: None,
@@ -5600,6 +5956,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AuditStage,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::AllowSkipRestrictive,
             ownership_scope_family: None,
             verified_ownership_ledger: None,
@@ -5736,6 +6093,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AuditStage,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: None,
             verified_ownership_ledger: None,
@@ -6032,6 +6390,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AutoCorrect,
             compile_time_unix: 1_000,
             auto_correct_authorization: Some(&auth),
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: Some("policy-settings"),
             verified_ownership_ledger: Some(&ledger),
@@ -6143,6 +6502,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AutoCorrect,
             compile_time_unix: 1_000,
             auto_correct_authorization: Some(&auth),
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: Some("policy-settings"),
             verified_ownership_ledger: Some(&ledger),
@@ -6320,6 +6680,7 @@ mod tests {
                     } else {
                         None
                     },
+                    auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                     unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                     ownership_scope_family: None,
                     verified_ownership_ledger: None,
@@ -6368,6 +6729,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AutoCorrect,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: Some(&auth),
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: None,
                 verified_ownership_ledger: None,
@@ -6389,6 +6751,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AuditStage,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: None,
             verified_ownership_ledger: None,
@@ -6470,6 +6833,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AutoCorrect,
             compile_time_unix: 1_000,
             auto_correct_authorization: Some(&auth),
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: Some("policy-settings"),
             verified_ownership_ledger: Some(&ledger),
@@ -6496,13 +6860,53 @@ mod tests {
                 .any(|a| a.action_id.starts_with("revert."))
         );
 
+        // Without signed allow_skip_restrictive_unknown_predicates opt-in, AllowSkipRestrictive
+        // fails closed under AutoCorrect.
+        assert_eq!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid.clone(),
+                plan_id: "plan.unk.prior".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AutoCorrect,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: Some(&auth),
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
+                unknown_predicate_policy: UnknownPredicatePolicy::AllowSkipRestrictive,
+                ownership_scope_family: Some("policy-settings"),
+                verified_ownership_ledger: Some(&ledger),
+                scope_tree: &tree,
+                assignments: &asgs_prior,
+                revisions: &revisions,
+                pinned_schema_attributes: &schema_attrs,
+                target_facts: &null_facts,
+                partial_orders: &partial_orders,
+                prior_managed_settings: &prior_uncertain,
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::AutoCorrectNotAuthorized)
+        );
+
+        let auth_allow_skip = verify_auth_with_options(
+            "auth-unk",
+            tid.clone(),
+            principal_admin()?,
+            "tenant-root",
+            tree.canonical_digest()?,
+            PolicyLifecycleMode::AutoCorrect,
+            1_000,
+            2_000,
+            true,
+            1_000,
+            approved_from_revisions(&revisions)?,
+        )?;
         let b_allow_skip = compile_policy_plan(&PolicyCompileRequest {
             tenant_id: tid.clone(),
             plan_id: "plan.unk.prior".to_owned(),
             target_scope_id: "dev-01".to_owned(),
             requested_mode: PolicyLifecycleMode::AutoCorrect,
             compile_time_unix: 1_000,
-            auto_correct_authorization: Some(&auth),
+            auto_correct_authorization: Some(&auth_allow_skip),
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::AllowSkipRestrictive,
             ownership_scope_family: Some("policy-settings"),
             verified_ownership_ledger: Some(&ledger),
@@ -6554,6 +6958,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: None,
                 verified_ownership_ledger: None,
@@ -6603,6 +7008,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: None,
                 verified_ownership_ledger: None,
@@ -6738,6 +7144,7 @@ mod tests {
                 expected_digest: sha256(b"owned"),
                 recorded_epoch: 1,
                 recorded_host_revision: 1,
+                unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                 deleted_tombstone: false,
             },
         );
@@ -6753,6 +7160,7 @@ mod tests {
                 expected_digest: sha256(b"wrong-owner"),
                 recorded_epoch: 1,
                 recorded_host_revision: 1,
+                unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                 deleted_tombstone: false,
             },
         );
@@ -6768,6 +7176,7 @@ mod tests {
                 expected_digest: sha256(b"tombstoned"),
                 recorded_epoch: 1,
                 recorded_host_revision: 1,
+                unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                 deleted_tombstone: true,
             },
         );
@@ -6783,12 +7192,8 @@ mod tests {
         };
         let snap_digest = snap.canonical_payload_digest()?;
         snap.signature_bytes = snap_digest.as_bytes().to_vec();
-        let mut anchor_store = InMemoryLedgerAnchorStore::default();
-        anchor_store.register_snapshot_anchor(
-            &snap,
-            &DigestLedgerVerifier,
-            TrustedFreshnessBootstrap::authorize_ledger_snapshot(&TestFreshnessAuthority, &snap)?,
-        )?;
+        let mut anchor_store = InMemoryLedgerAnchorStore::new(TestFreshnessAuthority);
+        anchor_store.register_snapshot_anchor(&snap, &DigestLedgerVerifier)?;
         let verified_ledger = VerifiedOwnershipLedger::verify_against_store(
             &snap,
             &anchor_store,
@@ -6805,6 +7210,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: Some("policy-settings"),
                 verified_ownership_ledger: Some(&other_ledger),
@@ -6829,6 +7235,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: Some("bad family!"),
                 verified_ownership_ledger: Some(&verified_ledger),
@@ -6856,6 +7263,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: None,
                 verified_ownership_ledger: Some(&verified_ledger),
@@ -6887,6 +7295,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: Some("policy-settings"),
                 verified_ownership_ledger: Some(&wrong_family_ledger),
@@ -6918,6 +7327,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: Some("policy-settings"),
                 verified_ownership_ledger: Some(&wrong_target_ledger),
@@ -6941,6 +7351,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AuditStage,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: None,
             verified_ownership_ledger: None,
@@ -6971,6 +7382,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: Some("policy-settings"),
                 verified_ownership_ledger: Some(&verified_ledger),
@@ -7003,6 +7415,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AuditStage,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: Some("policy-settings"),
             verified_ownership_ledger: Some(&verified_ledger),
@@ -7121,6 +7534,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: Some("policy-settings"),
                 verified_ownership_ledger: Some(&verified_ledger),
@@ -7153,6 +7567,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: Some("policy-settings"),
                 verified_ownership_ledger: Some(&verified_ledger),
@@ -7201,8 +7616,11 @@ mod tests {
             tenant_id: tid.clone(),
             authorized_by: principal_admin()?,
             scope_id: "tenant-root".to_owned(),
+            scope_tree_digest: tree.canonical_digest()?,
             max_mode: PolicyLifecycleMode::AutoCorrect,
+            issued_at_unix: 1_000,
             expires_at_unix: 5_000,
+            allow_skip_restrictive_unknown_predicates: false,
             approved_revisions: approved.clone(),
             signature_bytes: Vec::new(),
         };
@@ -7275,26 +7693,50 @@ mod tests {
 
         // verify() rejects empty signature, tampered signature, and expired/boundary now_unix.
         assert_eq!(
-            VerifiedAutoCorrectAuthorization::verify(&raw, 1_000, &DigestAuthVerifier),
+            VerifiedAutoCorrectAuthorization::verify(
+                &raw,
+                1_000,
+                &DigestAuthVerifier,
+                &EmptyAutoCorrectRevocationChecker,
+            ),
             Err(PolicyError::AutoCorrectNotAuthorized)
         );
         raw.signature_bytes = vec![0xAA; 32];
         assert_eq!(
-            VerifiedAutoCorrectAuthorization::verify(&raw, 1_000, &DigestAuthVerifier),
+            VerifiedAutoCorrectAuthorization::verify(
+                &raw,
+                1_000,
+                &DigestAuthVerifier,
+                &EmptyAutoCorrectRevocationChecker,
+            ),
             Err(PolicyError::AutoCorrectNotAuthorized)
         );
         raw.signature_bytes = digest.as_bytes().to_vec();
         assert_eq!(
-            VerifiedAutoCorrectAuthorization::verify(&raw, 5_000, &DigestAuthVerifier),
+            VerifiedAutoCorrectAuthorization::verify(
+                &raw,
+                5_000,
+                &DigestAuthVerifier,
+                &EmptyAutoCorrectRevocationChecker,
+            ),
             Err(PolicyError::AutoCorrectNotAuthorized)
         );
         assert_eq!(
-            VerifiedAutoCorrectAuthorization::verify(&raw, 5_001, &DigestAuthVerifier),
+            VerifiedAutoCorrectAuthorization::verify(
+                &raw,
+                5_001,
+                &DigestAuthVerifier,
+                &EmptyAutoCorrectRevocationChecker,
+            ),
             Err(PolicyError::AutoCorrectNotAuthorized)
         );
 
-        let verified_a =
-            VerifiedAutoCorrectAuthorization::verify(&raw, 4_999, &DigestAuthVerifier)?;
+        let verified_a = VerifiedAutoCorrectAuthorization::verify(
+            &raw,
+            4_999,
+            &DigestAuthVerifier,
+            &EmptyAutoCorrectRevocationChecker,
+        )?;
         assert_eq!(verified_a.authorization_id(), "auth-sign-1");
         assert_eq!(verified_a.tenant_id(), &tid);
         assert_eq!(verified_a.authorized_by().as_str(), "sec-officer");
@@ -7338,6 +7780,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AutoCorrect,
             compile_time_unix: 1_000,
             auto_correct_authorization: Some(&verified_a),
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: None,
             verified_ownership_ledger: None,
@@ -7357,6 +7800,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AutoCorrect,
             compile_time_unix: 1_000,
             auto_correct_authorization: Some(&verified_b),
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: None,
             verified_ownership_ledger: None,
@@ -7562,6 +8006,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::AllowSkipRestrictive,
                 ownership_scope_family: None,
                 verified_ownership_ledger: None,
@@ -7599,6 +8044,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::AllowSkipRestrictive,
                 ownership_scope_family: None,
                 verified_ownership_ledger: None,
@@ -7739,6 +8185,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: None,
                 verified_ownership_ledger: None,
@@ -7798,6 +8245,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: None,
                 verified_ownership_ledger: None,
@@ -7888,6 +8336,7 @@ mod tests {
                     requested_mode: PolicyLifecycleMode::AuditStage,
                     compile_time_unix: 1_000,
                     auto_correct_authorization: None,
+                    auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                     unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                     ownership_scope_family: None,
                     verified_ownership_ledger: None,
@@ -7910,6 +8359,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AuditStage,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: None,
             verified_ownership_ledger: None,
@@ -8025,6 +8475,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AutoCorrect,
             compile_time_unix: 1_000,
             auto_correct_authorization: Some(&auth),
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: Some("policy-settings"),
             verified_ownership_ledger: Some(&ledger),
@@ -8127,6 +8578,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: Some("policy-settings"),
                 verified_ownership_ledger: Some(&ledger),
@@ -8158,6 +8610,7 @@ mod tests {
                     requested_mode: PolicyLifecycleMode::AuditStage,
                     compile_time_unix: 1_000,
                     auto_correct_authorization: None,
+                    auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                     unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                     ownership_scope_family: Some("policy-settings"),
                     verified_ownership_ledger: Some(&ledger),
@@ -8205,6 +8658,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: Some("policy-settings"),
                 verified_ownership_ledger: Some(&ledger),
@@ -8248,8 +8702,11 @@ mod tests {
             tenant_id: tid.clone(),
             authorized_by: principal_admin()?,
             scope_id: "tenant-root".to_owned(),
+            scope_tree_digest: sample_tree()?.canonical_digest()?,
             max_mode: PolicyLifecycleMode::AutoCorrect,
+            issued_at_unix: 1_000,
             expires_at_unix: 2_000,
+            allow_skip_restrictive_unknown_predicates: false,
             approved_revisions: exact_approved.clone(),
             signature_bytes: Vec::new(),
         };
@@ -8266,8 +8723,11 @@ mod tests {
             tenant_id: tid.clone(),
             authorized_by: principal_admin()?,
             scope_id: "tenant-root".to_owned(),
+            scope_tree_digest: sample_tree()?.canonical_digest()?,
             max_mode: PolicyLifecycleMode::AutoCorrect,
+            issued_at_unix: 1_000,
             expires_at_unix: 2_000,
+            allow_skip_restrictive_unknown_predicates: false,
             approved_revisions: over_approved,
             signature_bytes: Vec::new(),
         };
@@ -8366,6 +8826,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AuditStage,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: None,
             verified_ownership_ledger: None,
@@ -8455,6 +8916,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: Some("policy-settings"),
                 verified_ownership_ledger: Some(&ledger),
@@ -8495,6 +8957,7 @@ mod tests {
                     requested_mode: PolicyLifecycleMode::AuditStage,
                     compile_time_unix: 1_000,
                     auto_correct_authorization: None,
+                    auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                     unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                     ownership_scope_family: Some("policy-settings"),
                     verified_ownership_ledger: Some(&ledger),
@@ -8545,6 +9008,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: Some("policy-settings"),
                 verified_ownership_ledger: Some(&ledger_noset),
@@ -8594,6 +9058,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: Some("policy-settings"),
                 verified_ownership_ledger: Some(&ledger_own),
@@ -8643,6 +9108,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: Some("policy-settings"),
                 verified_ownership_ledger: Some(&ledger_authentic),
@@ -8697,6 +9163,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: None,
                 verified_ownership_ledger: None,
@@ -8726,6 +9193,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: None,
                 verified_ownership_ledger: None,
@@ -8790,6 +9258,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AuditStage,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: None,
             verified_ownership_ledger: None,
@@ -8817,6 +9286,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: None,
                 verified_ownership_ledger: None,
@@ -8974,6 +9444,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AuditStage,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: None,
             verified_ownership_ledger: None,
@@ -9113,6 +9584,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: ledger.map(|_| "policy-settings"),
                 verified_ownership_ledger: ledger,
@@ -9443,6 +9915,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: Some("policy-settings"),
                 verified_ownership_ledger: Some(&ledger_gp),
@@ -9489,6 +9962,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: Some("policy-settings"),
                 verified_ownership_ledger: Some(&ledger_gp),
@@ -9522,6 +9996,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AuditStage,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: Some("policy-settings"),
             verified_ownership_ledger: Some(&ledger_gp),
@@ -9628,6 +10103,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AuditStage,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: None,
             verified_ownership_ledger: None,
@@ -9696,6 +10172,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: None,
                 verified_ownership_ledger: None,
@@ -9739,6 +10216,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: None,
                 verified_ownership_ledger: None,
@@ -9952,6 +10430,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AuditStage,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: Some("policy-settings"),
             verified_ownership_ledger: Some(&persist_ledger),
@@ -10001,6 +10480,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: Some("policy-settings"),
                 verified_ownership_ledger: Some(&remove_ledger),
@@ -10166,6 +10646,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: Some("policy-settings"),
                 verified_ownership_ledger: Some(&ledger),
@@ -10207,6 +10688,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: Some("policy-settings"),
                 verified_ownership_ledger: Some(&ledger),
@@ -10322,6 +10804,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AutoCorrect,
             compile_time_unix: 1_000,
             auto_correct_authorization: Some(&auth),
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: None,
             verified_ownership_ledger: None,
@@ -10394,6 +10877,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AutoCorrect,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: Some(&auth),
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: None,
                 verified_ownership_ledger: None,
@@ -10435,6 +10919,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: None,
                 verified_ownership_ledger: None,
@@ -10613,6 +11098,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AuditStage,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: None,
             verified_ownership_ledger: None,
@@ -10862,6 +11348,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AuditStage,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: None,
             verified_ownership_ledger: None,
@@ -10952,6 +11439,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AuditStage,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: None,
             verified_ownership_ledger: None,
@@ -10975,6 +11463,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: None,
                 verified_ownership_ledger: None,
@@ -11087,6 +11576,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AuditStage,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: None,
             verified_ownership_ledger: None,
@@ -11126,6 +11616,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: None,
                 verified_ownership_ledger: None,
@@ -11171,6 +11662,7 @@ mod tests {
             requested_mode: PolicyLifecycleMode::AuditStage,
             compile_time_unix: 1_000,
             auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
             unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
             ownership_scope_family: None,
             verified_ownership_ledger: None,
@@ -11208,6 +11700,7 @@ mod tests {
                 requested_mode: PolicyLifecycleMode::AuditStage,
                 compile_time_unix: 1_000,
                 auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
                 unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
                 ownership_scope_family: None,
                 verified_ownership_ledger: None,
@@ -11226,6 +11719,435 @@ mod tests {
                 found: MAX_TOTAL_CONTRIBUTIONS + 1,
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn auto_correct_authorization_hardening_scope_tree_lifetime_revocation_and_plan_extra()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let tree = sample_tree()?;
+        let tree_digest = tree.canonical_digest()?;
+        let alt_tree = ScopeTree::new(
+            tid.clone(),
+            vec![
+                ScopeNode {
+                    scope_id: "tenant-root".to_owned(),
+                    tenant_id: tid.clone(),
+                    kind: ScopeKind::Tenant,
+                    parent_id: None,
+                    block_inheritance: false,
+                },
+                ScopeNode {
+                    scope_id: "site-hospital".to_owned(),
+                    tenant_id: tid.clone(),
+                    kind: ScopeKind::Site,
+                    parent_id: Some("tenant-root".to_owned()),
+                    block_inheritance: false,
+                },
+                ScopeNode {
+                    scope_id: "dev-01".to_owned(),
+                    tenant_id: tid.clone(),
+                    kind: ScopeKind::Device,
+                    parent_id: Some("site-hospital".to_owned()),
+                    block_inheritance: false,
+                },
+            ],
+        )?;
+        assert_ne!(tree_digest, alt_tree.canonical_digest()?);
+
+        let mut rev = single_setting_rev(
+            "pol.auto.harden",
+            1,
+            "setting.auto.harden",
+            PolicyValue::Bool(true),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "res.auto.harden",
+        )?;
+        rev.lifecycle_mode = PolicyLifecycleMode::AutoCorrect;
+        let mut revisions = BTreeMap::new();
+        revisions.insert(("pol.auto.harden".to_owned(), 1), rev);
+        let approved = approved_from_revisions(&revisions)?;
+        let assignments = vec![PolicyAssignment {
+            assignment_id: "asg.auto.harden".to_owned(),
+            tenant_id: tid.clone(),
+            scope_id: "site-hospital".to_owned(),
+            link_order: 1,
+            enforced: false,
+            policy_id: "pol.auto.harden".to_owned(),
+            policy_revision: 1,
+            target_predicate: None,
+        }];
+        let schedule = DriftSchedule {
+            interval_seconds: 600,
+            jitter_bps: 500,
+        };
+
+        // Lifetime bounds: issued_at == 0, expires_at <= issued_at, lifetime > 7 days fail closed.
+        let base_raw = AutoCorrectAuthorization {
+            authorization_id: "auth-harden-01".to_owned(),
+            tenant_id: tid.clone(),
+            authorized_by: principal_admin()?,
+            scope_id: "tenant-root".to_owned(),
+            scope_tree_digest: tree_digest,
+            max_mode: PolicyLifecycleMode::AutoCorrect,
+            issued_at_unix: 10_000,
+            expires_at_unix: 10_000 + MAX_AUTOCORRECT_AUTHORIZATION_LIFETIME_SECS,
+            allow_skip_restrictive_unknown_predicates: false,
+            approved_revisions: approved.clone(),
+            signature_bytes: Vec::new(),
+        };
+        assert!(base_raw.canonical_payload_digest().is_ok());
+
+        let mut zero_issued = base_raw.clone();
+        zero_issued.issued_at_unix = 0;
+        assert!(matches!(
+            zero_issued.canonical_payload_digest(),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+
+        let mut eq_window = base_raw.clone();
+        eq_window.expires_at_unix = eq_window.issued_at_unix;
+        assert!(matches!(
+            eq_window.canonical_payload_digest(),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+
+        let mut over_lifetime = base_raw.clone();
+        over_lifetime.expires_at_unix =
+            over_lifetime.issued_at_unix + MAX_AUTOCORRECT_AUTHORIZATION_LIFETIME_SECS + 1;
+        assert!(matches!(
+            over_lifetime.canonical_payload_digest(),
+            Err(PolicyError::InvalidDocument(_))
+        ));
+
+        // Not-yet-active and expired clocks rejected at verify() and compile_policy_plan().
+        let mut signed_raw = base_raw;
+        signed_raw.signature_bytes = signed_raw.canonical_payload_digest()?.as_bytes().to_vec();
+        let revocations = InMemoryAutoCorrectRevocationRegistry::new();
+        assert_eq!(
+            VerifiedAutoCorrectAuthorization::verify(
+                &signed_raw,
+                9_999,
+                &DigestAuthVerifier,
+                &revocations,
+            ),
+            Err(PolicyError::AutoCorrectNotAuthorized)
+        );
+        let verified = VerifiedAutoCorrectAuthorization::verify(
+            &signed_raw,
+            10_000,
+            &DigestAuthVerifier,
+            &revocations,
+        )?;
+        assert_eq!(verified.issued_at_unix(), 10_000);
+        assert_eq!(verified.scope_tree_digest(), tree_digest);
+        assert!(!verified.allow_skip_restrictive_unknown_predicates());
+
+        let empty_pinned = BTreeSet::new();
+        let empty_facts = BTreeMap::new();
+        let empty_orders = BTreeMap::new();
+        let compile_with =
+            |compile_time_unix: u64,
+             req_tree: &ScopeTree,
+             checker: Option<&dyn AutoCorrectAuthorizationRevocationChecker>| {
+                let req = PolicyCompileRequest {
+                    tenant_id: tid.clone(),
+                    plan_id: "plan.auto.harden".to_owned(),
+                    target_scope_id: "dev-01".to_owned(),
+                    requested_mode: PolicyLifecycleMode::AutoCorrect,
+                    compile_time_unix,
+                    auto_correct_authorization: Some(&verified),
+                    auto_correct_revocation_checker: checker,
+                    unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                    ownership_scope_family: None,
+                    verified_ownership_ledger: None,
+                    scope_tree: req_tree,
+                    assignments: &assignments,
+                    revisions: &revisions,
+                    pinned_schema_attributes: &empty_pinned,
+                    target_facts: &empty_facts,
+                    partial_orders: &empty_orders,
+                    prior_managed_settings: &[],
+                    drift_schedule: schedule,
+                };
+                compile_policy_plan(&req)
+            };
+
+        // Missing revocation checker fails closed.
+        assert_eq!(
+            compile_with(10_500, &tree, None),
+            Err(PolicyError::AutoCorrectNotAuthorized)
+        );
+        // Pre-issuance and post-expiry compile_time_unix fail closed.
+        assert_eq!(
+            compile_with(9_999, &tree, Some(&revocations)),
+            Err(PolicyError::AutoCorrectNotAuthorized)
+        );
+        assert_eq!(
+            compile_with(
+                10_000 + MAX_AUTOCORRECT_AUTHORIZATION_LIFETIME_SECS,
+                &tree,
+                Some(&revocations),
+            ),
+            Err(PolicyError::AutoCorrectNotAuthorized)
+        );
+        // Modified scope_tree topology (changed block_inheritance) fails closed.
+        assert_eq!(
+            compile_with(10_500, &alt_tree, Some(&revocations)),
+            Err(PolicyError::AutoCorrectNotAuthorized)
+        );
+
+        // Valid compilation succeeds and records audit metadata in CompiledPlan.extra_fields.
+        let bundle = compile_with(10_500, &tree, Some(&revocations))?;
+        let extra = &bundle.compiled_plan().snapshot().extra_fields;
+        assert_eq!(
+            extra.get("compile_time_unix"),
+            Some(&JsonValue::String("10500".to_owned()))
+        );
+        assert_eq!(
+            extra.get("scope_tree_digest"),
+            Some(&JsonValue::String(tree_digest.to_hex()))
+        );
+        assert_eq!(
+            extra.get("authorization_issued_at_unix"),
+            Some(&JsonValue::String("10000".to_owned()))
+        );
+        assert_eq!(
+            extra.get("authorization_allows_skip_restrictive_unknown_predicates"),
+            Some(&JsonValue::Bool(false))
+        );
+
+        // Post-verify revocation of authorization_id fails closed at compile_policy_plan().
+        let mut revoked_by_id = InMemoryAutoCorrectRevocationRegistry::new();
+        revoked_by_id.revoke_authorization(tid.clone(), "auth-harden-01");
+        assert_eq!(
+            compile_with(10_500, &tree, Some(&revoked_by_id)),
+            Err(PolicyError::AutoCorrectNotAuthorized)
+        );
+
+        // Post-verify revocation of principal fails closed at compile_policy_plan().
+        let mut revoked_by_principal = InMemoryAutoCorrectRevocationRegistry::new();
+        revoked_by_principal.revoke_principal(tid.clone(), principal_admin()?);
+        assert_eq!(
+            compile_with(10_500, &tree, Some(&revoked_by_principal)),
+            Err(PolicyError::AutoCorrectNotAuthorized)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_predicate_enforced_olw_and_ledger_unassign_behavior_mismatch_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let tree = sample_tree()?;
+        let schedule = DriftSchedule {
+            interval_seconds: 600,
+            jitter_bps: 500,
+        };
+        let rev_known = single_setting_rev(
+            "pol.olw.known",
+            1,
+            "setting.olw.known",
+            PolicyValue::Bool(true),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "res.olw.known",
+        )?;
+        let rev_olw = single_setting_rev(
+            "pol.olw.enf",
+            1,
+            "setting.olw.enf",
+            PolicyValue::Bool(true),
+            MergeOperator::OrderedLastWriter,
+            ResourceMechanism::LinuxDropIn,
+            "sec-root",
+            "res.olw.enf",
+        )?;
+        let mut revisions = BTreeMap::new();
+        revisions.insert(("pol.olw.known".to_owned(), 1), rev_known);
+        revisions.insert(("pol.olw.enf".to_owned(), 1), rev_olw);
+        let schema_attrs = BTreeSet::from(["env".to_owned()]);
+        let unknown_pred = Some(crate::document::TargetPredicate::Eq {
+            attribute: "env".to_owned(),
+            expected: crate::document::AttributeValue::Text("prod".to_owned()),
+        });
+        // Non-enforced assignment appears FIRST for the same revision, followed by an ENFORCED
+        // assignment for that revision: revision scan deduplication MUST NOT skip the enforced
+        // check on the second assignment! Include an unconditional baseline assignment so
+        // AllowSkipRestrictive produces a valid plan before verify_no_unknown_restrictive_assignments.
+        let assignments = vec![
+            PolicyAssignment {
+                assignment_id: "asg.olw.known".to_owned(),
+                tenant_id: tid.clone(),
+                scope_id: "site-hospital".to_owned(),
+                link_order: 0,
+                enforced: false,
+                policy_id: "pol.olw.known".to_owned(),
+                policy_revision: 1,
+                target_predicate: None,
+            },
+            PolicyAssignment {
+                assignment_id: "asg.olw.non_enforced".to_owned(),
+                tenant_id: tid.clone(),
+                scope_id: "site-hospital".to_owned(),
+                link_order: 1,
+                enforced: false,
+                policy_id: "pol.olw.enf".to_owned(),
+                policy_revision: 1,
+                target_predicate: unknown_pred.clone(),
+            },
+            PolicyAssignment {
+                assignment_id: "asg.olw.enforced".to_owned(),
+                tenant_id: tid.clone(),
+                scope_id: "site-hospital".to_owned(),
+                link_order: 2,
+                enforced: true,
+                policy_id: "pol.olw.enf".to_owned(),
+                policy_revision: 1,
+                target_predicate: unknown_pred,
+            },
+        ];
+
+        for mode in [
+            PolicyLifecycleMode::MonitorOnly,
+            PolicyLifecycleMode::AuditStage,
+        ] {
+            assert!(matches!(
+                compile_policy_plan(&PolicyCompileRequest {
+                    tenant_id: tid.clone(),
+                    plan_id: "plan.enf.unk".to_owned(),
+                    target_scope_id: "dev-01".to_owned(),
+                    requested_mode: mode,
+                    compile_time_unix: 1_000,
+                    auto_correct_authorization: None,
+                    auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
+                    unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                    ownership_scope_family: None,
+                    verified_ownership_ledger: None,
+                    scope_tree: &tree,
+                    assignments: &assignments,
+                    revisions: &revisions,
+                    pinned_schema_attributes: &schema_attrs,
+                    target_facts: &BTreeMap::new(),
+                    partial_orders: &BTreeMap::new(),
+                    prior_managed_settings: &[],
+                    drift_schedule: schedule,
+                }),
+                Err(PolicyError::InvalidPredicate(_))
+            ));
+        }
+
+        // Under AllowSkipRestrictive in AuditStage, compilation succeeds, and
+        // verify_no_unknown_restrictive_assignments still flags the enforced unknown assignment.
+        let allowed_bundle = compile_policy_plan(&PolicyCompileRequest {
+            tenant_id: tid.clone(),
+            plan_id: "plan.enf.unk.skip".to_owned(),
+            target_scope_id: "dev-01".to_owned(),
+            requested_mode: PolicyLifecycleMode::AuditStage,
+            compile_time_unix: 1_000,
+            auto_correct_authorization: None,
+            auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
+            unknown_predicate_policy: UnknownPredicatePolicy::AllowSkipRestrictive,
+            ownership_scope_family: None,
+            verified_ownership_ledger: None,
+            scope_tree: &tree,
+            assignments: &assignments,
+            revisions: &revisions,
+            pinned_schema_attributes: &schema_attrs,
+            target_facts: &BTreeMap::new(),
+            partial_orders: &BTreeMap::new(),
+            prior_managed_settings: &[],
+            drift_schedule: schedule,
+        })?;
+        assert!(matches!(
+            verify_no_unknown_restrictive_assignments(&allowed_bundle, &assignments, &revisions),
+            Err(PolicyError::InvalidPredicate(_))
+        ));
+
+        // Ledger record whose unassign_behavior disagrees with the authenticated prior revision
+        // fails closed during compilation.
+        let prior = vec![PriorManagedSetting {
+            setting_key: "prior.mismatch.unassign".to_owned(),
+            schema_pin: make_pin("res.prior.mismatch"),
+            owner: "sec-root".to_owned(),
+            unassign_behavior: UnassignBehavior::RemoveOnUnassign,
+            prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
+        }];
+        insert_prior_revision(
+            &mut revisions,
+            tid.clone(),
+            "pol.prior.unassign",
+            1,
+            PolicyLifecycleMode::AuditStage,
+            ResourceMechanism::LinuxDropIn,
+            &prior,
+        );
+        let prior_digest = revisions
+            .get(&("pol.prior.unassign".to_owned(), 1))
+            .ok_or("missing pol.prior.unassign@1")?
+            .content_digest()?;
+        let mut records = BTreeMap::new();
+        records.insert(
+            "prior.mismatch.unassign".to_owned(),
+            OwnershipLedgerRecord {
+                object_id: "prior.mismatch.unassign".to_owned(),
+                tenant_id: tid.clone(),
+                owner: "sec-root".to_owned(),
+                policy_id: "pol.prior.unassign".to_owned(),
+                policy_revision: 1,
+                policy_content_digest: prior_digest,
+                expected_digest: sha256(b"prior-mismatch"),
+                recorded_epoch: 1,
+                recorded_host_revision: 1,
+                unassign_behavior: UnassignBehavior::Persist,
+                deleted_tombstone: false,
+            },
+        );
+        let mut snap = OwnershipLedgerSnapshot {
+            tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
+            scope_family: "policy-settings".to_owned(),
+            epoch: 2,
+            signer: "ledger-signer-1".to_owned(),
+            ancestor_generations: BTreeMap::new(),
+            records,
+            signature_bytes: Vec::new(),
+        };
+        snap.signature_bytes = snap.canonical_payload_digest()?.as_bytes().to_vec();
+        let mut anchor_store = InMemoryLedgerAnchorStore::new(TestFreshnessAuthority);
+        anchor_store.register_snapshot_anchor(&snap, &DigestLedgerVerifier)?;
+        let ledger = VerifiedOwnershipLedger::verify_against_store(
+            &snap,
+            &anchor_store,
+            &DigestLedgerVerifier,
+        )?;
+        assert!(matches!(
+            compile_policy_plan(&PolicyCompileRequest {
+                tenant_id: tid,
+                plan_id: "plan.prior.mismatch".to_owned(),
+                target_scope_id: "dev-01".to_owned(),
+                requested_mode: PolicyLifecycleMode::AuditStage,
+                compile_time_unix: 1_000,
+                auto_correct_authorization: None,
+                auto_correct_revocation_checker: Some(&EmptyAutoCorrectRevocationChecker),
+                unknown_predicate_policy: UnknownPredicatePolicy::FailClosedRestrictive,
+                ownership_scope_family: Some("policy-settings"),
+                verified_ownership_ledger: Some(&ledger),
+                scope_tree: &tree,
+                assignments: &[],
+                revisions: &revisions,
+                pinned_schema_attributes: &BTreeSet::new(),
+                target_facts: &BTreeMap::new(),
+                partial_orders: &BTreeMap::new(),
+                prior_managed_settings: &prior,
+                drift_schedule: schedule,
+            }),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
         Ok(())
     }
 }

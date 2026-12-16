@@ -238,6 +238,43 @@ pub const POLICY_LEGAL_HOLD_SNAPSHOT_DIGEST_PROFILE: &str =
 pub const DOMAIN_POLICY_LEGAL_HOLD_SNAPSHOT_SHA256: &[u8] =
     b"munio:policy:legal-hold-snapshot:mcj1:sha256:v1\0";
 
+/// Canonical profile identifier for canonical MCJ-1 policy scope-tree SHA-256 digests (domain tag
+/// without trailing NUL).
+pub const POLICY_SCOPE_TREE_DIGEST_PROFILE: &str = "munio:policy:scope-tree:mcj1:sha256:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 policy scope-tree SHA-256 digests.
+pub const DOMAIN_POLICY_SCOPE_TREE_SHA256: &[u8] = b"munio:policy:scope-tree:mcj1:sha256:v1\0";
+
+/// Canonical profile identifier for canonical MCJ-1 authenticated retention-provenance snapshot
+/// SHA-256 digests (domain tag without trailing NUL).
+pub const POLICY_RETENTION_PROVENANCE_DIGEST_PROFILE: &str =
+    "munio:policy:retention-provenance:mcj1:sha256:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 authenticated retention-provenance snapshot
+/// SHA-256 digests.
+pub const DOMAIN_POLICY_RETENTION_PROVENANCE_SHA256: &[u8] =
+    b"munio:policy:retention-provenance:mcj1:sha256:v1\0";
+
+/// Canonical profile identifier for canonical MCJ-1 compliance check Evidence `0.2` content
+/// SHA-256 digests (domain tag without trailing NUL).
+pub const POLICY_COMPLIANCE_CHECK_CONTENT_DIGEST_PROFILE: &str =
+    "munio:policy:compliance-check-content:mcj1:sha256:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 compliance check Evidence `0.2` content SHA-256
+/// digests.
+pub const DOMAIN_POLICY_COMPLIANCE_CHECK_CONTENT_SHA256: &[u8] =
+    b"munio:policy:compliance-check-content:mcj1:sha256:v1\0";
+
+/// Canonical profile identifier for canonical MCJ-1 compliance export Evidence `0.2` content
+/// SHA-256 digests (domain tag without trailing NUL).
+pub const POLICY_COMPLIANCE_EXPORT_CONTENT_DIGEST_PROFILE: &str =
+    "munio:policy:compliance-export-content:mcj1:sha256:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 compliance export Evidence `0.2` content SHA-256
+/// digests.
+pub const DOMAIN_POLICY_COMPLIANCE_EXPORT_CONTENT_SHA256: &[u8] =
+    b"munio:policy:compliance-export-content:mcj1:sha256:v1\0";
+
 /// Error returned when constructing a [`DomainTag`] from invalid domain-separation bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -416,6 +453,25 @@ pub const DOMAIN_POLICY_COMPLIANCE_ASSESSMENT_PLAN_SHA256_TAG: DomainTag<'static
 /// Validated [`DomainTag`] for canonical MCJ-1 authenticated legal-hold snapshot SHA-256 digests.
 pub const DOMAIN_POLICY_LEGAL_HOLD_SNAPSHOT_SHA256_TAG: DomainTag<'static> =
     DomainTag(DOMAIN_POLICY_LEGAL_HOLD_SNAPSHOT_SHA256);
+
+/// Validated [`DomainTag`] for canonical MCJ-1 policy scope-tree SHA-256 digests.
+pub const DOMAIN_POLICY_SCOPE_TREE_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_POLICY_SCOPE_TREE_SHA256);
+
+/// Validated [`DomainTag`] for canonical MCJ-1 authenticated retention-provenance snapshot
+/// SHA-256 digests.
+pub const DOMAIN_POLICY_RETENTION_PROVENANCE_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_POLICY_RETENTION_PROVENANCE_SHA256);
+
+/// Validated [`DomainTag`] for canonical MCJ-1 compliance check Evidence `0.2` content SHA-256
+/// digests.
+pub const DOMAIN_POLICY_COMPLIANCE_CHECK_CONTENT_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_POLICY_COMPLIANCE_CHECK_CONTENT_SHA256);
+
+/// Validated [`DomainTag`] for canonical MCJ-1 compliance export Evidence `0.2` content SHA-256
+/// digests.
+pub const DOMAIN_POLICY_COMPLIANCE_EXPORT_CONTENT_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_POLICY_COMPLIANCE_EXPORT_CONTENT_SHA256);
 
 /// Error returned when parsing a hex-encoded digest string.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -972,6 +1028,38 @@ mod tests {
                 profile: POLICY_LEGAL_HOLD_SNAPSHOT_DIGEST_PROFILE,
                 prefix: DOMAIN_POLICY_LEGAL_HOLD_SNAPSHOT_SHA256,
                 tag: DOMAIN_POLICY_LEGAL_HOLD_SNAPSHOT_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "POLICY_SCOPE_TREE_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_POLICY_SCOPE_TREE_SHA256",
+                tag_name: "DOMAIN_POLICY_SCOPE_TREE_SHA256_TAG",
+                profile: POLICY_SCOPE_TREE_DIGEST_PROFILE,
+                prefix: DOMAIN_POLICY_SCOPE_TREE_SHA256,
+                tag: DOMAIN_POLICY_SCOPE_TREE_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "POLICY_RETENTION_PROVENANCE_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_POLICY_RETENTION_PROVENANCE_SHA256",
+                tag_name: "DOMAIN_POLICY_RETENTION_PROVENANCE_SHA256_TAG",
+                profile: POLICY_RETENTION_PROVENANCE_DIGEST_PROFILE,
+                prefix: DOMAIN_POLICY_RETENTION_PROVENANCE_SHA256,
+                tag: DOMAIN_POLICY_RETENTION_PROVENANCE_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "POLICY_COMPLIANCE_CHECK_CONTENT_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_POLICY_COMPLIANCE_CHECK_CONTENT_SHA256",
+                tag_name: "DOMAIN_POLICY_COMPLIANCE_CHECK_CONTENT_SHA256_TAG",
+                profile: POLICY_COMPLIANCE_CHECK_CONTENT_DIGEST_PROFILE,
+                prefix: DOMAIN_POLICY_COMPLIANCE_CHECK_CONTENT_SHA256,
+                tag: DOMAIN_POLICY_COMPLIANCE_CHECK_CONTENT_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "POLICY_COMPLIANCE_EXPORT_CONTENT_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_POLICY_COMPLIANCE_EXPORT_CONTENT_SHA256",
+                tag_name: "DOMAIN_POLICY_COMPLIANCE_EXPORT_CONTENT_SHA256_TAG",
+                profile: POLICY_COMPLIANCE_EXPORT_CONTENT_DIGEST_PROFILE,
+                prefix: DOMAIN_POLICY_COMPLIANCE_EXPORT_CONTENT_SHA256,
+                tag: DOMAIN_POLICY_COMPLIANCE_EXPORT_CONTENT_SHA256_TAG,
             },
         ];
 

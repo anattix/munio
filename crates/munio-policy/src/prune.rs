@@ -17,6 +17,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use munio_contracts::digest::{
     DOMAIN_POLICY_DELETION_RECEIPT_SHA256_TAG, DOMAIN_POLICY_DESIRED_SCOPE_SHA256_TAG,
@@ -26,6 +27,7 @@ use munio_contracts::ids::{TenantId, is_canonical_identifier};
 use munio_contracts::mcj1::JsonValue;
 use munio_crypto::digest::try_sha256_domain;
 
+use crate::document::UnassignBehavior;
 use crate::error::PolicyError;
 
 /// Maximum objects evaluated in a single three-way prune plan.
@@ -68,7 +70,16 @@ pub trait OwnershipLedgerVerifier {
     ) -> Result<(), PolicyError>;
 }
 
-/// Complete-scope desired-state declaration (`D`) for a single target, owner, and resource scope.
+/// Complete-scope desired-state declaration (`D`) for a single target, owner, policy lineage,
+/// and resource scope.
+///
+/// Declarations are **policy-local**: [`plan_three_way_prune`] strictly enforces that active
+/// ownership ledger records match both `owner` and `policy_id`, emitting
+/// [`PruneAction::PolicyLineageConflict`] rather than cross-policy overwriting or deleting
+/// objects owned by another policy lineage under the same owner. Objects intentionally retained
+/// on unassignment (`persist`) are carried explicitly in [`Self::retained_persist_objects`] (in
+/// addition to [`OwnershipLedgerRecord::unassign_behavior`]) and emitted as
+/// [`PruneAction::RetainPersistentResidue`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompleteScopeDeclaration {
     /// Owning tenant identifier.
@@ -97,6 +108,9 @@ pub struct CompleteScopeDeclaration {
     pub complete: bool,
     /// Desired objects keyed by canonical object identifier mapped to desired content digest.
     pub desired_objects: BTreeMap<String, Sha256Digest>,
+    /// Signed set of canonical object identifiers explicitly retained as persistent residue on
+    /// unassignment (`UnassignBehavior::Persist`), disjoint from `desired_objects`.
+    pub retained_persist_objects: BTreeSet<String>,
 }
 
 impl CompleteScopeDeclaration {
@@ -174,10 +188,27 @@ impl CompleteScopeDeclaration {
                 found: self.desired_objects.len(),
             });
         }
+        if self.retained_persist_objects.len() > MAX_PRUNE_OBJECTS {
+            return Err(PolicyError::BoundExceeded {
+                collection: "retained_persist_objects",
+                max: MAX_PRUNE_OBJECTS,
+                found: self.retained_persist_objects.len(),
+            });
+        }
         let mut objects = BTreeMap::new();
         for (obj_id, digest) in &self.desired_objects {
             validate_object_id(obj_id)?;
             objects.insert(obj_id.clone(), JsonValue::String(digest.to_hex()));
+        }
+        let mut retained_persist = Vec::with_capacity(self.retained_persist_objects.len());
+        for obj_id in &self.retained_persist_objects {
+            validate_object_id(obj_id)?;
+            if self.desired_objects.contains_key(obj_id) {
+                return Err(PolicyError::PrunePreconditionUncertain(format!(
+                    "desired scope object `{obj_id}` cannot appear in both desired_objects and retained_persist_objects"
+                )));
+            }
+            retained_persist.push(JsonValue::String(obj_id.clone()));
         }
         let mut root = BTreeMap::new();
         root.insert(
@@ -216,6 +247,10 @@ impl CompleteScopeDeclaration {
         );
         root.insert("complete".to_owned(), JsonValue::Bool(self.complete));
         root.insert("desired_objects".to_owned(), JsonValue::Object(objects));
+        root.insert(
+            "retained_persist_objects".to_owned(),
+            JsonValue::Array(retained_persist),
+        );
         let canonical = JsonValue::Object(root)
             .to_canonical_string()
             .map_err(PolicyError::Mcj1)?;
@@ -330,6 +365,99 @@ pub struct DesiredScopeFreshnessAnchor {
     pub bound_ledger_epoch: u64,
 }
 
+/// Sealed, verified compare-and-swap advance witness for [`DesiredScopeAnchorStore`].
+///
+/// Can only be constructed inside `munio_policy::prune` from an authenticated
+/// [`VerifiedScopeDeclaration`], confining raw anchor CAS behind cryptographic verification so
+/// holders of mutable store handles can never install arbitrary unverified digests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedDesiredAnchorAdvance {
+    tenant_id: TenantId,
+    target_scope_id: String,
+    scope_family: String,
+    owner: String,
+    expected: DesiredScopeFreshnessAnchor,
+    next: DesiredScopeFreshnessAnchor,
+}
+
+impl VerifiedDesiredAnchorAdvance {
+    /// Construct a sealed CAS advance witness from `expected` and an authenticated
+    /// [`VerifiedScopeDeclaration`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::InvalidIdentifier`], [`PolicyError::PrunePreconditionUncertain`], or
+    /// [`PolicyError::PruneApplyConflict`] if identifiers/counters are invalid or monotonicity
+    /// invariants are violated.
+    pub fn from_verified_declaration(
+        expected: &DesiredScopeFreshnessAnchor,
+        verified: &VerifiedScopeDeclaration,
+    ) -> Result<Self, PolicyError> {
+        let decl = verified.declaration();
+        validate_desired_anchor_scope(
+            &decl.tenant_id,
+            &decl.target_scope_id,
+            &decl.scope_family,
+            &decl.owner,
+        )?;
+        validate_desired_anchor_fields(expected)?;
+        let next = DesiredScopeFreshnessAnchor {
+            desired_generation: decl.desired_generation,
+            expected_digest: verified.canonical_digest(),
+            policy_id: decl.policy_id.clone(),
+            policy_revision: decl.policy_revision,
+            policy_content_digest: decl.policy_content_digest,
+            bound_ledger_epoch: decl.bound_ledger_epoch,
+        };
+        validate_desired_anchor_fields(&next)?;
+        validate_desired_anchor_transition(expected, &next)?;
+        Ok(Self {
+            tenant_id: decl.tenant_id.clone(),
+            target_scope_id: decl.target_scope_id.clone(),
+            scope_family: decl.scope_family.clone(),
+            owner: decl.owner.clone(),
+            expected: expected.clone(),
+            next,
+        })
+    }
+
+    /// Owning tenant identifier.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Target scope identifier.
+    #[must_use]
+    pub fn target_scope_id(&self) -> &str {
+        &self.target_scope_id
+    }
+
+    /// Scope family identifier.
+    #[must_use]
+    pub fn scope_family(&self) -> &str {
+        &self.scope_family
+    }
+
+    /// Declaring owner identifier.
+    #[must_use]
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    /// Expected live predecessor freshness anchor.
+    #[must_use]
+    pub const fn expected(&self) -> &DesiredScopeFreshnessAnchor {
+        &self.expected
+    }
+
+    /// Authenticated successor freshness anchor.
+    #[must_use]
+    pub const fn next(&self) -> &DesiredScopeFreshnessAnchor {
+        &self.next
+    }
+}
+
 /// Authoritative desired-scope freshness-anchor store backing rollback-resistant three-way prune
 /// planning and apply-time compare-and-swap validation.
 ///
@@ -361,70 +489,40 @@ pub trait DesiredScopeAnchorStore {
         owner: &str,
     ) -> Result<DesiredScopeFreshnessAnchor, PolicyError>;
 
-    /// Atomically advance the stored desired-scope freshness anchor for
-    /// `(tenant_id, target_scope_id, scope_family, owner)` from `expected` to `next`.
+    /// Atomically advance the stored desired-scope freshness anchor using a sealed
+    /// [`VerifiedDesiredAnchorAdvance`] derived from an authenticated
+    /// [`VerifiedScopeDeclaration`].
     ///
-    /// Callers SHOULD prefer [`Self::advance_verified_declaration`] so desired-anchor advances are
-    /// derived directly from an authenticated [`VerifiedScopeDeclaration`].
-    ///
-    /// Implementations must enforce exact equality on `expected`, strictly monotonic
-    /// `desired_generation` advancement (`next.desired_generation > expected.desired_generation`),
-    /// non-decreasing `bound_ledger_epoch` (`next.bound_ledger_epoch >= expected.bound_ledger_epoch`),
-    /// unchanged `policy_id` (`next.policy_id == expected.policy_id`; cross-policy migration requires
-    /// an explicit administrative transition outside routine CAS), non-decreasing `policy_revision`
-    /// (`next.policy_revision >= expected.policy_revision`), and immutable revision content
-    /// (`next.policy_revision == expected.policy_revision` implies
-    /// `next.policy_content_digest == expected.policy_content_digest`).
+    /// Requiring [`VerifiedDesiredAnchorAdvance`] prevents unverified or forged anchor digests
+    /// from being written through raw store CAS methods. Implementations must still verify exact
+    /// equality between the live anchor and `advance.expected()` atomically.
     ///
     /// # Errors
     ///
     /// Returns [`PolicyError::InvalidIdentifier`] on invalid identifiers,
-    /// [`PolicyError::PrunePreconditionUncertain`] if no anchor exists or `next` has zero counters,
-    /// or [`PolicyError::PruneApplyConflict`] if `expected` disagrees with the live anchor,
-    /// `policy_content_digest` changes without advancing `policy_revision`, or monotonicity is
-    /// violated.
+    /// [`PolicyError::PrunePreconditionUncertain`] if no anchor exists, or
+    /// [`PolicyError::PruneApplyConflict`] if `advance.expected()` disagrees with the live anchor
+    /// or monotonicity is violated.
     fn compare_and_swap_desired_anchor(
         &mut self,
-        tenant_id: &TenantId,
-        target_scope_id: &str,
-        scope_family: &str,
-        owner: &str,
-        expected: &DesiredScopeFreshnessAnchor,
-        next: &DesiredScopeFreshnessAnchor,
+        advance: &VerifiedDesiredAnchorAdvance,
     ) -> Result<(), PolicyError>;
 
     /// Atomically advance the stored desired-scope freshness anchor from `expected` to the anchor
     /// derived from an authenticated [`VerifiedScopeDeclaration`].
     ///
-    /// Preferred over raw [`Self::compare_and_swap_desired_anchor`] so callers always supply an
-    /// authenticated declaration rather than hand-constructed anchor digests.
-    ///
     /// # Errors
     ///
-    /// Propagates errors from [`Self::compare_and_swap_desired_anchor`].
+    /// Propagates errors from [`VerifiedDesiredAnchorAdvance::from_verified_declaration`] and
+    /// [`Self::compare_and_swap_desired_anchor`].
     fn advance_verified_declaration(
         &mut self,
         expected: &DesiredScopeFreshnessAnchor,
         verified: &VerifiedScopeDeclaration,
     ) -> Result<DesiredScopeFreshnessAnchor, PolicyError> {
-        let decl = verified.declaration();
-        let next = DesiredScopeFreshnessAnchor {
-            desired_generation: decl.desired_generation,
-            expected_digest: verified.canonical_digest(),
-            policy_id: decl.policy_id.clone(),
-            policy_revision: decl.policy_revision,
-            policy_content_digest: decl.policy_content_digest,
-            bound_ledger_epoch: decl.bound_ledger_epoch,
-        };
-        self.compare_and_swap_desired_anchor(
-            &decl.tenant_id,
-            &decl.target_scope_id,
-            &decl.scope_family,
-            &decl.owner,
-            expected,
-            &next,
-        )?;
-        Ok(next)
+        let advance = VerifiedDesiredAnchorAdvance::from_verified_declaration(expected, verified)?;
+        self.compare_and_swap_desired_anchor(&advance)?;
+        Ok(advance.next().clone())
     }
 }
 
@@ -470,6 +568,72 @@ pub trait DurableFreshnessAuthority {
         owner: &str,
         anchor: &DesiredScopeFreshnessAnchor,
     ) -> Result<(), PolicyError>;
+}
+
+impl<A: DurableFreshnessAuthority + ?Sized> DurableFreshnessAuthority for &A {
+    fn authority_id(&self) -> &str {
+        (**self).authority_id()
+    }
+
+    fn authorize_ledger_bootstrap(
+        &self,
+        tenant_id: &TenantId,
+        target_scope_id: &str,
+        scope_family: &str,
+        anchor: &LedgerFreshnessConstraint,
+    ) -> Result<(), PolicyError> {
+        (**self).authorize_ledger_bootstrap(tenant_id, target_scope_id, scope_family, anchor)
+    }
+
+    fn authorize_desired_bootstrap(
+        &self,
+        tenant_id: &TenantId,
+        target_scope_id: &str,
+        scope_family: &str,
+        owner: &str,
+        anchor: &DesiredScopeFreshnessAnchor,
+    ) -> Result<(), PolicyError> {
+        (**self).authorize_desired_bootstrap(
+            tenant_id,
+            target_scope_id,
+            scope_family,
+            owner,
+            anchor,
+        )
+    }
+}
+
+impl<A: DurableFreshnessAuthority + ?Sized> DurableFreshnessAuthority for Arc<A> {
+    fn authority_id(&self) -> &str {
+        (**self).authority_id()
+    }
+
+    fn authorize_ledger_bootstrap(
+        &self,
+        tenant_id: &TenantId,
+        target_scope_id: &str,
+        scope_family: &str,
+        anchor: &LedgerFreshnessConstraint,
+    ) -> Result<(), PolicyError> {
+        (**self).authorize_ledger_bootstrap(tenant_id, target_scope_id, scope_family, anchor)
+    }
+
+    fn authorize_desired_bootstrap(
+        &self,
+        tenant_id: &TenantId,
+        target_scope_id: &str,
+        scope_family: &str,
+        owner: &str,
+        anchor: &DesiredScopeFreshnessAnchor,
+    ) -> Result<(), PolicyError> {
+        (**self).authorize_desired_bootstrap(
+            tenant_id,
+            target_scope_id,
+            scope_family,
+            owner,
+            anchor,
+        )
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -741,11 +905,13 @@ impl TrustedFreshnessBootstrap {
     }
 }
 
-/// Reference in-memory implementation of [`DesiredScopeAnchorStore`] enforcing fail-closed
-/// bootstrap registration (no silent overwrites) and strictly monotonic compare-and-swap
+/// Reference in-memory implementation of [`DesiredScopeAnchorStore`] pinned at construction to a
+/// single [`DurableFreshnessAuthority`] handle `A`, enforcing fail-closed bootstrap registration
+/// (no authority substitution, no silent overwrites) and strictly monotonic verified CAS
 /// transitions.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct InMemoryDesiredScopeAnchorStore {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InMemoryDesiredScopeAnchorStore<A: DurableFreshnessAuthority> {
+    authority: A,
     anchors: BTreeMap<(TenantId, String, String, String), DesiredScopeFreshnessAnchor>,
 }
 
@@ -790,23 +956,74 @@ fn validate_desired_anchor_fields(anchor: &DesiredScopeFreshnessAnchor) -> Resul
     Ok(())
 }
 
-impl InMemoryDesiredScopeAnchorStore {
-    /// Construct an empty desired-scope anchor store.
+fn validate_desired_anchor_transition(
+    expected: &DesiredScopeFreshnessAnchor,
+    next: &DesiredScopeFreshnessAnchor,
+) -> Result<(), PolicyError> {
+    if next.desired_generation <= expected.desired_generation {
+        return Err(PolicyError::PruneApplyConflict(
+            "desired scope freshness anchor CAS requires strictly monotonic desired_generation advancement"
+                .to_owned(),
+        ));
+    }
+    if next.bound_ledger_epoch < expected.bound_ledger_epoch {
+        return Err(PolicyError::PruneApplyConflict(
+            "desired scope freshness anchor CAS forbids bound_ledger_epoch rollback".to_owned(),
+        ));
+    }
+    if next.policy_id != expected.policy_id {
+        return Err(PolicyError::PruneApplyConflict(
+            "desired scope freshness anchor CAS forbids policy_id substitution".to_owned(),
+        ));
+    }
+    if next.policy_revision < expected.policy_revision {
+        return Err(PolicyError::PruneApplyConflict(
+            "desired scope freshness anchor CAS forbids policy_revision rollback".to_owned(),
+        ));
+    }
+    if next.policy_revision == expected.policy_revision
+        && next.policy_content_digest != expected.policy_content_digest
+    {
+        return Err(PolicyError::PruneApplyConflict(
+            "desired scope freshness anchor CAS forbids changing policy_content_digest without advancing policy_revision"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+impl<A: DurableFreshnessAuthority> InMemoryDesiredScopeAnchorStore<A> {
+    /// Construct an empty desired-scope anchor store pinned permanently to trusted `authority`.
+    ///
+    /// All initial anchor registrations authorize exclusively through `authority`, preventing
+    /// callers from substituting a permissive authority implementation after store provisioning.
     #[must_use]
-    pub const fn new() -> Self {
+    pub const fn new(authority: A) -> Self {
         Self {
+            authority,
             anchors: BTreeMap::new(),
         }
     }
 
+    /// Borrow the pinned [`DurableFreshnessAuthority`] handle.
+    #[must_use]
+    pub const fn authority(&self) -> &A {
+        &self.authority
+    }
+
+    /// Canonical identifier of the pinned [`DurableFreshnessAuthority`].
+    #[must_use]
+    pub fn authority_id(&self) -> &str {
+        self.authority.authority_id()
+    }
+
     /// Register the initial desired-scope freshness anchor for a scope from an authenticated
-    /// [`VerifiedScopeDeclaration`] and a matching single-use [`TrustedFreshnessBootstrap`]
-    /// witness minted by a [`DurableFreshnessAuthority`].
+    /// [`VerifiedScopeDeclaration`], authorizing bootstrap exclusively through this store's
+    /// pinned [`DurableFreshnessAuthority`].
     ///
-    /// Intended for trust-bootstrap initialization only; fails closed if `bootstrap` does not
-    /// match the exact scope and anchor derived from `verified` or if an anchor already exists for
+    /// Fails closed if the pinned authority denies bootstrap or if an anchor already exists for
     /// `(tenant_id, target_scope_id, scope_family, owner)` so existing anchors can only advance
-    /// monotonically through [`DesiredScopeAnchorStore::compare_and_swap_desired_anchor`].
+    /// monotonically through [`DesiredScopeAnchorStore::advance_verified_declaration`].
     ///
     /// # Errors
     ///
@@ -815,7 +1032,6 @@ impl InMemoryDesiredScopeAnchorStore {
     pub fn register_verified_declaration(
         &mut self,
         verified: &VerifiedScopeDeclaration,
-        bootstrap: TrustedFreshnessBootstrap,
     ) -> Result<DesiredScopeFreshnessAnchor, PolicyError> {
         let decl = verified.declaration();
         validate_desired_anchor_scope(
@@ -833,6 +1049,8 @@ impl InMemoryDesiredScopeAnchorStore {
             bound_ledger_epoch: decl.bound_ledger_epoch,
         };
         validate_desired_anchor_fields(&anchor)?;
+        let bootstrap =
+            TrustedFreshnessBootstrap::authorize_verified_declaration(&self.authority, verified)?;
         bootstrap.verify_desired_binding(
             &decl.tenant_id,
             &decl.target_scope_id,
@@ -861,7 +1079,7 @@ impl InMemoryDesiredScopeAnchorStore {
     ///
     /// # Errors
     ///
-    /// Propagates errors from [`DesiredScopeAnchorStore::compare_and_swap_desired_anchor`].
+    /// Propagates errors from [`DesiredScopeAnchorStore::advance_verified_declaration`].
     pub fn advance_verified_declaration(
         &mut self,
         expected: &DesiredScopeFreshnessAnchor,
@@ -888,7 +1106,7 @@ impl InMemoryDesiredScopeAnchorStore {
     }
 }
 
-impl DesiredScopeAnchorStore for InMemoryDesiredScopeAnchorStore {
+impl<A: DurableFreshnessAuthority> DesiredScopeAnchorStore for InMemoryDesiredScopeAnchorStore<A> {
     fn load_desired_anchor(
         &self,
         tenant_id: &TenantId,
@@ -912,62 +1130,37 @@ impl DesiredScopeAnchorStore for InMemoryDesiredScopeAnchorStore {
 
     fn compare_and_swap_desired_anchor(
         &mut self,
-        tenant_id: &TenantId,
-        target_scope_id: &str,
-        scope_family: &str,
-        owner: &str,
-        expected: &DesiredScopeFreshnessAnchor,
-        next: &DesiredScopeFreshnessAnchor,
+        advance: &VerifiedDesiredAnchorAdvance,
     ) -> Result<(), PolicyError> {
-        validate_desired_anchor_scope(tenant_id, target_scope_id, scope_family, owner)?;
-        validate_desired_anchor_fields(next)?;
+        validate_desired_anchor_scope(
+            advance.tenant_id(),
+            advance.target_scope_id(),
+            advance.scope_family(),
+            advance.owner(),
+        )?;
+        validate_desired_anchor_fields(advance.next())?;
         let key = (
-            tenant_id.clone(),
-            target_scope_id.to_owned(),
-            scope_family.to_owned(),
-            owner.to_owned(),
+            advance.tenant_id().clone(),
+            advance.target_scope_id().to_owned(),
+            advance.scope_family().to_owned(),
+            advance.owner().to_owned(),
         );
         let Some(current) = self.anchors.get_mut(&key) else {
             return Err(PolicyError::PrunePreconditionUncertain(format!(
-                "no desired scope freshness anchor registered for `{target_scope_id}` / `{scope_family}` / `{owner}`"
+                "no desired scope freshness anchor registered for `{}` / `{}` / `{}`",
+                advance.target_scope_id(),
+                advance.scope_family(),
+                advance.owner()
             )));
         };
-        if current != expected {
+        if current != advance.expected() {
             return Err(PolicyError::PruneApplyConflict(format!(
                 "desired scope freshness anchor CAS conflict: expected generation {} with exact predecessor binding",
-                expected.desired_generation
+                advance.expected().desired_generation
             )));
         }
-        if next.desired_generation <= expected.desired_generation {
-            return Err(PolicyError::PruneApplyConflict(
-                "desired scope freshness anchor CAS requires strictly monotonic desired_generation advancement"
-                    .to_owned(),
-            ));
-        }
-        if next.bound_ledger_epoch < expected.bound_ledger_epoch {
-            return Err(PolicyError::PruneApplyConflict(
-                "desired scope freshness anchor CAS forbids bound_ledger_epoch rollback".to_owned(),
-            ));
-        }
-        if next.policy_id != expected.policy_id {
-            return Err(PolicyError::PruneApplyConflict(
-                "desired scope freshness anchor CAS forbids policy_id substitution".to_owned(),
-            ));
-        }
-        if next.policy_revision < expected.policy_revision {
-            return Err(PolicyError::PruneApplyConflict(
-                "desired scope freshness anchor CAS forbids policy_revision rollback".to_owned(),
-            ));
-        }
-        if next.policy_revision == expected.policy_revision
-            && next.policy_content_digest != expected.policy_content_digest
-        {
-            return Err(PolicyError::PruneApplyConflict(
-                "desired scope freshness anchor CAS forbids changing policy_content_digest without advancing policy_revision"
-                    .to_owned(),
-            ));
-        }
-        *current = next.clone();
+        validate_desired_anchor_transition(advance.expected(), advance.next())?;
+        *current = advance.next().clone();
         Ok(())
     }
 }
@@ -1038,6 +1231,12 @@ pub struct OwnershipLedgerRecord {
     pub recorded_host_revision: u64,
     /// Expected content digest of the last verified Munio write.
     pub expected_digest: Sha256Digest,
+    /// Unassignment retention behavior recorded when this object was managed.
+    ///
+    /// Objects recorded with [`UnassignBehavior::Persist`] are intentionally retained as residue
+    /// upon unassignment and must never be emitted as [`PruneAction::CandidateDelete`] or
+    /// tombstoned by prune reconciliation.
+    pub unassign_behavior: UnassignBehavior,
     /// Whether this object has already been deleted and tombstoned.
     pub deleted_tombstone: bool,
 }
@@ -1232,6 +1431,10 @@ impl OwnershipLedgerSnapshot {
                 JsonValue::String(rec.expected_digest.to_hex()),
             );
             ro.insert(
+                "unassign_behavior".to_owned(),
+                JsonValue::String(rec.unassign_behavior.as_str().to_owned()),
+            );
+            ro.insert(
                 "deleted_tombstone".to_owned(),
                 JsonValue::Bool(rec.deleted_tombstone),
             );
@@ -1264,6 +1467,111 @@ pub struct LedgerFreshnessConstraint {
     pub expected_digest: Sha256Digest,
 }
 
+/// Sealed witness proving that a successor [`OwnershipLedgerSnapshot`] was cryptographically
+/// verified against [`OwnershipLedgerVerifier`] and consecutively advances `expected` by exactly
+/// one epoch while committing to `expected` in its attested `ancestor_generations`.
+///
+/// Confining [`OwnershipLedgerAnchorStore::compare_and_swap_anchor`] to accept only a
+/// `VerifiedLedgerAnchorAdvance` prevents callers from advancing an anchor store to an unsigned
+/// or unverified digest even when holding `&mut dyn OwnershipLedgerAnchorStore`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedLedgerAnchorAdvance {
+    tenant_id: TenantId,
+    target_scope_id: String,
+    scope_family: String,
+    expected: LedgerFreshnessConstraint,
+    next: LedgerFreshnessConstraint,
+}
+
+impl VerifiedLedgerAnchorAdvance {
+    /// Cryptographically authenticate `signed_next_ledger` against `verifier`, validate that it
+    /// consecutively advances `expected` (`epoch == expected.min_epoch + 1`) and attests
+    /// `(expected.min_epoch, expected.expected_digest)` in `ancestor_generations`, and mint a
+    /// sealed [`VerifiedLedgerAnchorAdvance`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::PrunePreconditionUncertain`] if `expected.min_epoch == 0`,
+    /// `signed_next_ledger.signature_bytes` is empty, or `verifier` rejects `signed_next_ledger`;
+    /// [`PolicyError::PruneApplyConflict`] if `signed_next_ledger` does not consecutively advance
+    /// `expected` by one epoch or does not attest `expected` in `ancestor_generations`; or
+    /// propagates errors from [`OwnershipLedgerSnapshot::canonical_payload_digest`].
+    pub fn from_verified_successor(
+        expected: LedgerFreshnessConstraint,
+        signed_next_ledger: &OwnershipLedgerSnapshot,
+        verifier: &dyn OwnershipLedgerVerifier,
+    ) -> Result<Self, PolicyError> {
+        if expected.min_epoch == 0 {
+            return Err(PolicyError::PrunePreconditionUncertain(
+                "ledger freshness anchor expected min_epoch must be >= 1".to_owned(),
+            ));
+        }
+        if signed_next_ledger.signature_bytes.is_empty() {
+            return Err(PolicyError::PrunePreconditionUncertain(
+                "successor ownership ledger is missing signature bytes".to_owned(),
+            ));
+        }
+        if expected.min_epoch.checked_add(1) != Some(signed_next_ledger.epoch) {
+            return Err(PolicyError::PruneApplyConflict(
+                "ledger freshness anchor CAS requires consecutive monotonic epoch advancement (+1)"
+                    .to_owned(),
+            ));
+        }
+        let next_digest = signed_next_ledger.canonical_payload_digest()?;
+        if signed_next_ledger
+            .ancestor_generations
+            .get(&expected.min_epoch)
+            != Some(&expected.expected_digest)
+        {
+            return Err(PolicyError::PruneApplyConflict(
+                "successor ownership ledger does not attest the exact predecessor epoch and digest in ancestor_generations"
+                    .to_owned(),
+            ));
+        }
+        verifier.verify_ledger(signed_next_ledger, &next_digest)?;
+        Ok(Self {
+            tenant_id: signed_next_ledger.tenant_id.clone(),
+            target_scope_id: signed_next_ledger.target_scope_id.clone(),
+            scope_family: signed_next_ledger.scope_family.clone(),
+            expected,
+            next: LedgerFreshnessConstraint {
+                min_epoch: signed_next_ledger.epoch,
+                expected_digest: next_digest,
+            },
+        })
+    }
+
+    /// Owning tenant identifier.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Target leaf scope identifier.
+    #[must_use]
+    pub fn target_scope_id(&self) -> &str {
+        &self.target_scope_id
+    }
+
+    /// Scope family identifier.
+    #[must_use]
+    pub fn scope_family(&self) -> &str {
+        &self.scope_family
+    }
+
+    /// Expected predecessor ledger freshness anchor.
+    #[must_use]
+    pub const fn expected(&self) -> &LedgerFreshnessConstraint {
+        &self.expected
+    }
+
+    /// Cryptographically verified successor ledger freshness anchor.
+    #[must_use]
+    pub const fn next(&self) -> &LedgerFreshnessConstraint {
+        &self.next
+    }
+}
+
 /// Authoritative freshness-anchor store backing ownership-ledger verification, three-way prune
 /// planning, apply-time CAS validation, and atomic tombstone commits.
 ///
@@ -1276,8 +1584,7 @@ pub struct LedgerFreshnessConstraint {
 /// Authenticating a signed [`OwnershipLedgerSnapshot`] alone cannot prove that an empty or
 /// freshly recreated store is not being replayed an older valid snapshot after store loss or
 /// replacement. Production deployments MUST back this trait with durable, rollback-resistant
-/// persistent storage and restrict initial anchor seeding to an audited trusted-bootstrap
-/// boundary.
+/// persistent storage and pin initial anchor seeding to an audited [`DurableFreshnessAuthority`].
 pub trait OwnershipLedgerAnchorStore {
     /// Load the current authoritative freshness anchor for `(tenant_id, target_scope_id, scope_family)`.
     ///
@@ -1293,42 +1600,54 @@ pub trait OwnershipLedgerAnchorStore {
         scope_family: &str,
     ) -> Result<LedgerFreshnessConstraint, PolicyError>;
 
-    /// Atomically advance the stored freshness anchor for `(tenant_id, target_scope_id, scope_family)`
-    /// from `expected` to `next`.
+    /// Atomically advance the stored freshness anchor using a sealed
+    /// [`VerifiedLedgerAnchorAdvance`].
     ///
-    /// Implementations must enforce exact equality on `expected` and consecutive strictly
-    /// monotonic epoch advancement (`Some(next.min_epoch) == expected.min_epoch.checked_add(1)`).
+    /// Implementations must enforce exact equality on `advance.expected()` and consecutive
+    /// strictly monotonic epoch advancement
+    /// (`Some(advance.next().min_epoch) == advance.expected().min_epoch.checked_add(1)`).
     ///
     /// # Errors
     ///
     /// Returns [`PolicyError::InvalidIdentifier`] on invalid identifiers,
     /// [`PolicyError::PrunePreconditionUncertain`] if no anchor exists, or
-    /// [`PolicyError::PruneApplyConflict`] if `expected` does not match the live anchor or `next`
-    /// does not advance the epoch by exactly one without overflow.
+    /// [`PolicyError::PruneApplyConflict`] if `advance.expected()` does not match the live anchor
+    /// or `advance.next()` does not advance the epoch by exactly one without overflow.
     fn compare_and_swap_anchor(
         &mut self,
-        tenant_id: &TenantId,
-        target_scope_id: &str,
-        scope_family: &str,
-        expected: &LedgerFreshnessConstraint,
-        next: &LedgerFreshnessConstraint,
+        advance: &VerifiedLedgerAnchorAdvance,
     ) -> Result<(), PolicyError>;
 }
 
-/// Reference in-memory implementation of [`OwnershipLedgerAnchorStore`] enforcing fail-closed
-/// registration (no silent overwrites) and strictly monotonic compare-and-swap transitions.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct InMemoryLedgerAnchorStore {
+/// Reference in-memory implementation of [`OwnershipLedgerAnchorStore`] pinning a single
+/// [`DurableFreshnessAuthority`] at construction time, enforcing fail-closed registration (no
+/// silent overwrites), and allowing only cryptographically verified compare-and-swap transitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InMemoryLedgerAnchorStore<A: DurableFreshnessAuthority> {
+    authority: A,
     anchors: BTreeMap<(TenantId, String, String), LedgerFreshnessConstraint>,
 }
 
-impl InMemoryLedgerAnchorStore {
-    /// Construct an empty anchor store.
+impl<A: DurableFreshnessAuthority> InMemoryLedgerAnchorStore<A> {
+    /// Construct an empty anchor store pinned to `authority` for initial bootstrap authorization.
     #[must_use]
-    pub const fn new() -> Self {
+    pub const fn new(authority: A) -> Self {
         Self {
+            authority,
             anchors: BTreeMap::new(),
         }
+    }
+
+    /// Inspect the pinned [`DurableFreshnessAuthority`].
+    #[must_use]
+    pub const fn authority(&self) -> &A {
+        &self.authority
+    }
+
+    /// Return the identifier of the pinned [`DurableFreshnessAuthority`].
+    #[must_use]
+    pub fn authority_id(&self) -> &str {
+        self.authority.authority_id()
     }
 
     fn register_anchor_inner(
@@ -1337,7 +1656,6 @@ impl InMemoryLedgerAnchorStore {
         target_scope_id: String,
         scope_family: String,
         anchor: LedgerFreshnessConstraint,
-        bootstrap: TrustedFreshnessBootstrap,
     ) -> Result<(), PolicyError> {
         validate_anchor_scope(&tenant_id, &target_scope_id, &scope_family)?;
         if anchor.min_epoch == 0 {
@@ -1345,6 +1663,13 @@ impl InMemoryLedgerAnchorStore {
                 "ledger freshness anchor min_epoch must be >= 1".to_owned(),
             ));
         }
+        let bootstrap = TrustedFreshnessBootstrap::authorize_ledger(
+            &self.authority,
+            tenant_id.clone(),
+            target_scope_id.clone(),
+            scope_family.clone(),
+            anchor.clone(),
+        )?;
         bootstrap.verify_ledger_binding(&tenant_id, &target_scope_id, &scope_family, &anchor)?;
         let key = (tenant_id, target_scope_id, scope_family);
         if self.anchors.contains_key(&key) {
@@ -1358,53 +1683,43 @@ impl InMemoryLedgerAnchorStore {
     }
 
     /// Register the initial freshness anchor for `(tenant_id, target_scope_id, scope_family)`
-    /// using an explicit single-use [`TrustedFreshnessBootstrap`] witness minted by a
+    /// by requesting authorization directly from this store's pinned
     /// [`DurableFreshnessAuthority`].
     ///
-    /// **Trust-bootstrap authority:** Intended strictly for trusted integration-boundary
-    /// initialization from an authoritative durable source (for example, restoring persisted
-    /// anchors on process start). Fails closed if `bootstrap` does not match the exact target
-    /// scope and anchor or if an anchor is already registered for the scope so existing anchors
-    /// can only advance monotonically through
-    /// [`OwnershipLedgerAnchorStore::compare_and_swap_anchor`].
+    /// Fails closed if the pinned authority rejects `(tenant_id, target_scope_id, scope_family,
+    /// anchor)` or if an anchor is already registered for the scope so existing anchors can only
+    /// advance monotonically through [`OwnershipLedgerAnchorStore::compare_and_swap_anchor`].
     ///
     /// # Errors
     ///
     /// Returns [`PolicyError::InvalidIdentifier`] on nil tenant or non-canonical identifiers,
-    /// [`PolicyError::PrunePreconditionUncertain`] if `anchor.min_epoch == 0` or `bootstrap` does
-    /// not match `(tenant_id, target_scope_id, scope_family, anchor)`, or
-    /// [`PolicyError::PruneApplyConflict`] if an anchor is already registered for the scope.
+    /// [`PolicyError::PrunePreconditionUncertain`] if `anchor.min_epoch == 0` or the pinned
+    /// authority rejects the bootstrap, or [`PolicyError::PruneApplyConflict`] if an anchor is
+    /// already registered for the scope.
     pub fn register_anchor(
         &mut self,
         tenant_id: TenantId,
         target_scope_id: String,
         scope_family: String,
         anchor: LedgerFreshnessConstraint,
-        bootstrap: TrustedFreshnessBootstrap,
     ) -> Result<(), PolicyError> {
-        self.register_anchor_inner(tenant_id, target_scope_id, scope_family, anchor, bootstrap)
+        self.register_anchor_inner(tenant_id, target_scope_id, scope_family, anchor)
     }
 
     /// Authenticate `snapshot` with `verifier` and register the initial freshness anchor derived
-    /// from its canonical payload digest using a matching [`TrustedFreshnessBootstrap`] witness.
-    ///
-    /// **Trust-bootstrap authority:** Rejects unsigned or unverified snapshots AND requires an
-    /// explicit [`TrustedFreshnessBootstrap`] witness bound to `snapshot`'s scope, epoch, and
-    /// canonical digest from a [`DurableFreshnessAuthority`] before registering any initial
-    /// anchor, because snapshot signature verification alone cannot detect rollback of an empty
-    /// store.
+    /// from its canonical payload digest through this store's pinned
+    /// [`DurableFreshnessAuthority`].
     ///
     /// # Errors
     ///
     /// Returns [`PolicyError::PrunePreconditionUncertain`] if `snapshot.signature_bytes` is empty,
-    /// `verifier.verify_ledger` rejects `snapshot`, or `bootstrap` does not match `snapshot`, or
+    /// `verifier.verify_ledger` rejects `snapshot`, or the pinned authority rejects `snapshot`, or
     /// propagates validation errors from [`OwnershipLedgerSnapshot::canonical_payload_digest`] and
     /// [`Self::register_anchor`].
     pub fn register_snapshot_anchor(
         &mut self,
         snapshot: &OwnershipLedgerSnapshot,
         verifier: &dyn OwnershipLedgerVerifier,
-        bootstrap: TrustedFreshnessBootstrap,
     ) -> Result<LedgerFreshnessConstraint, PolicyError> {
         if snapshot.signature_bytes.is_empty() {
             return Err(PolicyError::PrunePreconditionUncertain(
@@ -1422,16 +1737,12 @@ impl InMemoryLedgerAnchorStore {
             snapshot.target_scope_id.clone(),
             snapshot.scope_family.clone(),
             anchor.clone(),
-            bootstrap,
         )?;
         Ok(anchor)
     }
 
     /// Register the initial freshness anchor derived from an already-authenticated
-    /// [`VerifiedOwnershipLedger`] using a matching [`TrustedFreshnessBootstrap`] witness.
-    ///
-    /// Callers MUST obtain `bootstrap` from a [`DurableFreshnessAuthority`] at a trusted
-    /// provisioning or durable-recovery boundary.
+    /// [`VerifiedOwnershipLedger`] through this store's pinned [`DurableFreshnessAuthority`].
     ///
     /// # Errors
     ///
@@ -1439,7 +1750,6 @@ impl InMemoryLedgerAnchorStore {
     pub fn register_verified_ledger_anchor(
         &mut self,
         verified: &VerifiedOwnershipLedger,
-        bootstrap: TrustedFreshnessBootstrap,
     ) -> Result<LedgerFreshnessConstraint, PolicyError> {
         let anchor = LedgerFreshnessConstraint {
             min_epoch: verified.epoch(),
@@ -1450,7 +1760,6 @@ impl InMemoryLedgerAnchorStore {
             verified.target_scope_id().to_owned(),
             verified.scope_family().to_owned(),
             anchor.clone(),
-            bootstrap,
         )?;
         Ok(anchor)
     }
@@ -1497,7 +1806,7 @@ fn validate_anchor_scope(
     Ok(())
 }
 
-impl OwnershipLedgerAnchorStore for InMemoryLedgerAnchorStore {
+impl<A: DurableFreshnessAuthority> OwnershipLedgerAnchorStore for InMemoryLedgerAnchorStore<A> {
     fn load_anchor(
         &self,
         tenant_id: &TenantId,
@@ -1519,36 +1828,38 @@ impl OwnershipLedgerAnchorStore for InMemoryLedgerAnchorStore {
 
     fn compare_and_swap_anchor(
         &mut self,
-        tenant_id: &TenantId,
-        target_scope_id: &str,
-        scope_family: &str,
-        expected: &LedgerFreshnessConstraint,
-        next: &LedgerFreshnessConstraint,
+        advance: &VerifiedLedgerAnchorAdvance,
     ) -> Result<(), PolicyError> {
-        validate_anchor_scope(tenant_id, target_scope_id, scope_family)?;
+        validate_anchor_scope(
+            advance.tenant_id(),
+            advance.target_scope_id(),
+            advance.scope_family(),
+        )?;
         let key = (
-            tenant_id.clone(),
-            target_scope_id.to_owned(),
-            scope_family.to_owned(),
+            advance.tenant_id().clone(),
+            advance.target_scope_id().to_owned(),
+            advance.scope_family().to_owned(),
         );
         let Some(current) = self.anchors.get_mut(&key) else {
             return Err(PolicyError::PrunePreconditionUncertain(format!(
-                "no ledger freshness anchor registered for `{target_scope_id}` / `{scope_family}`"
+                "no ledger freshness anchor registered for `{}` / `{}`",
+                advance.target_scope_id(),
+                advance.scope_family()
             )));
         };
-        if current != expected {
+        if current != advance.expected() {
             return Err(PolicyError::PruneApplyConflict(format!(
                 "ledger freshness anchor CAS conflict: expected epoch {} with exact predecessor digest",
-                expected.min_epoch
+                advance.expected().min_epoch
             )));
         }
-        if expected.min_epoch.checked_add(1) != Some(next.min_epoch) {
+        if advance.expected().min_epoch.checked_add(1) != Some(advance.next().min_epoch) {
             return Err(PolicyError::PruneApplyConflict(
                 "ledger freshness anchor CAS requires consecutive monotonic epoch advancement (+1)"
                     .to_owned(),
             ));
         }
-        *current = next.clone();
+        *current = advance.next().clone();
         Ok(())
     }
 }
@@ -1566,6 +1877,7 @@ pub struct VerifiedOwnershipRecord {
     recorded_epoch: u64,
     recorded_host_revision: u64,
     expected_digest: Sha256Digest,
+    unassign_behavior: UnassignBehavior,
 }
 
 impl VerifiedOwnershipRecord {
@@ -1609,6 +1921,12 @@ impl VerifiedOwnershipRecord {
     #[must_use]
     pub const fn expected_digest(&self) -> Sha256Digest {
         self.expected_digest
+    }
+
+    /// Authenticated unassignment retention behavior recorded for this object.
+    #[must_use]
+    pub const fn unassign_behavior(&self) -> UnassignBehavior {
+        self.unassign_behavior
     }
 }
 
@@ -1670,6 +1988,7 @@ impl VerifiedOwnershipLedger {
                         recorded_epoch: rec.recorded_epoch,
                         recorded_host_revision: rec.recorded_host_revision,
                         expected_digest: rec.expected_digest,
+                        unassign_behavior: rec.unassign_behavior,
                     },
                 );
             }
@@ -1895,6 +2214,26 @@ pub enum PruneAction {
         ledger_owner: String,
         /// Competing owner identifier.
         competing_owner: String,
+    },
+    /// Object is actively owned by the same owner root in `L` but recorded under a different
+    /// policy identifier than the declaring desired policy (`D.policy_id`); blocked from silent
+    /// overwrite or cross-policy deletion.
+    PolicyLineageConflict {
+        /// Canonical object identifier.
+        object_id: String,
+        /// Policy identifier recorded in the active ownership ledger entry.
+        ledger_policy_id: String,
+        /// Policy identifier declared by the incoming desired scope declaration.
+        desired_policy_id: String,
+    },
+    /// Object is absent from `D.desired_objects`, actively owned in `L`, and marked persistent
+    /// (`UnassignBehavior::Persist` on the ledger record or explicitly listed in
+    /// `D.retained_persist_objects`); retained intentionally without emitting a deletion candidate.
+    RetainPersistentResidue {
+        /// Canonical object identifier.
+        object_id: String,
+        /// Policy identifier recorded in the active ownership ledger entry.
+        policy_id: String,
     },
     /// Object is desired in `D` and already exists in `O`, but has no active ownership record in
     /// `L`; blocked from silent overwrite so any adoption remains explicit and authenticated.
@@ -2133,12 +2472,17 @@ impl PrunePlan {
                 desired_decl.owner, self.owner
             )));
         }
-        if let PruneAction::CandidateDelete { object_id, .. } = candidate
-            && desired_decl.desired_objects.contains_key(object_id)
-        {
-            return Err(PolicyError::PruneApplyConflict(format!(
-                "object `{object_id}` has been re-added to current desired state; prune plan superseded"
-            )));
+        if let PruneAction::CandidateDelete { object_id, .. } = candidate {
+            if desired_decl.desired_objects.contains_key(object_id) {
+                return Err(PolicyError::PruneApplyConflict(format!(
+                    "object `{object_id}` has been re-added to current desired state; prune plan superseded"
+                )));
+            }
+            if desired_decl.retained_persist_objects.contains(object_id) {
+                return Err(PolicyError::PruneApplyConflict(format!(
+                    "object `{object_id}` is marked as retained persistent residue in current desired state; refusing prune apply"
+                )));
+            }
         }
         if desired_decl.desired_generation != self.desired_generation {
             return Err(PolicyError::PruneApplyConflict(format!(
@@ -2355,6 +2699,12 @@ pub fn plan_three_way_prune(
                         ledger_owner: l_rec.owner.clone(),
                         competing_owner: desired_decl.owner.clone(),
                     })
+                } else if l_rec.policy_id != desired_decl.policy_id {
+                    Some(PruneAction::PolicyLineageConflict {
+                        object_id: object_id.clone(),
+                        ledger_policy_id: l_rec.policy_id.clone(),
+                        desired_policy_id: desired_decl.policy_id.clone(),
+                    })
                 } else if let Some(comp) = &o_rec.competing_owner
                     && comp != &desired_decl.owner
                 {
@@ -2380,6 +2730,12 @@ pub fn plan_three_way_prune(
                         object_id: object_id.clone(),
                         ledger_owner: l_rec.owner.clone(),
                         competing_owner: desired_decl.owner.clone(),
+                    })
+                } else if l_rec.policy_id != desired_decl.policy_id {
+                    Some(PruneAction::PolicyLineageConflict {
+                        object_id: object_id.clone(),
+                        ledger_policy_id: l_rec.policy_id.clone(),
+                        desired_policy_id: desired_decl.policy_id.clone(),
                     })
                 } else {
                     Some(PruneAction::ConvergeUpdate {
@@ -2416,6 +2772,12 @@ pub fn plan_three_way_prune(
                         ledger_owner: l_rec.owner.clone(),
                         competing_owner: desired_decl.owner.clone(),
                     })
+                } else if l_rec.policy_id != desired_decl.policy_id {
+                    Some(PruneAction::PolicyLineageConflict {
+                        object_id: object_id.clone(),
+                        ledger_policy_id: l_rec.policy_id.clone(),
+                        desired_policy_id: desired_decl.policy_id.clone(),
+                    })
                 } else if let Some(comp) = &o_rec.competing_owner
                     && comp != &desired_decl.owner
                 {
@@ -2423,6 +2785,13 @@ pub fn plan_three_way_prune(
                         object_id: object_id.clone(),
                         ledger_owner: l_rec.owner.clone(),
                         competing_owner: comp.clone(),
+                    })
+                } else if l_rec.unassign_behavior == UnassignBehavior::Persist
+                    || desired_decl.retained_persist_objects.contains(&object_id)
+                {
+                    Some(PruneAction::RetainPersistentResidue {
+                        object_id: object_id.clone(),
+                        policy_id: l_rec.policy_id.clone(),
                     })
                 } else if l_rec.recorded_epoch > desired_decl.bound_ledger_epoch {
                     Some(PruneAction::StaleDesiredBinding {
@@ -3143,18 +3512,29 @@ impl LedgerCasTransition {
                 "successor ledger digest does not match transition expected digest".to_owned(),
             ));
         }
-        verifier.verify_ledger(signed_next_ledger, &next_digest)?;
         let expected = LedgerFreshnessConstraint {
             min_epoch: self.predecessor_epoch,
             expected_digest: self.predecessor_digest,
         };
-        anchor_store.compare_and_swap_anchor(
-            &self.tenant_id,
-            &self.target_scope_id,
-            &self.scope_family,
-            &expected,
-            &self.next_freshness,
-        )
+        if signed_next_ledger
+            .ancestor_generations
+            .get(&self.predecessor_epoch)
+            != Some(&self.predecessor_digest)
+        {
+            return Err(PolicyError::PruneApplyConflict(
+                "successor ownership ledger does not attest transition predecessor in ancestor_generations"
+                    .to_owned(),
+            ));
+        }
+        verifier.verify_ledger(signed_next_ledger, &next_digest)?;
+        let advance = VerifiedLedgerAnchorAdvance {
+            tenant_id: self.tenant_id.clone(),
+            target_scope_id: self.target_scope_id.clone(),
+            scope_family: self.scope_family.clone(),
+            expected,
+            next: self.next_freshness.clone(),
+        };
+        anchor_store.compare_and_swap_anchor(&advance)
     }
 
     /// Test-only helper advancing a standalone `stored_anchor` when its `(min_epoch,
@@ -3350,6 +3730,12 @@ pub fn record_verified_deletions(
         if rec.deleted_tombstone {
             return Err(PolicyError::PruneApplyConflict(format!(
                 "object `{}` is already tombstoned",
+                receipt.object_id
+            )));
+        }
+        if rec.unassign_behavior == UnassignBehavior::Persist {
+            return Err(PolicyError::PruneApplyConflict(format!(
+                "object `{}` is marked UnassignBehavior::Persist and cannot be tombstoned by prune",
                 receipt.object_id
             )));
         }
@@ -3586,6 +3972,7 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
     struct TestDurableAuthority {
         id: &'static str,
         ledger_floors: BTreeMap<(TenantId, String, String), LedgerFreshnessConstraint>,
@@ -3679,29 +4066,19 @@ mod tests {
         }
     }
 
-    fn store_for(ledger: &OwnershipLedgerSnapshot) -> InMemoryLedgerAnchorStore {
-        let mut store = InMemoryLedgerAnchorStore::new();
-        let authority = TestDurableAuthority::allow_all();
-        if let Ok(bootstrap) =
-            TrustedFreshnessBootstrap::authorize_ledger_snapshot(&authority, ledger)
-        {
-            let _ = store.register_snapshot_anchor(
-                ledger,
-                &DigestMatchVerifier { accept: true },
-                bootstrap,
-            );
-        }
+    fn store_for(
+        ledger: &OwnershipLedgerSnapshot,
+    ) -> InMemoryLedgerAnchorStore<TestDurableAuthority> {
+        let mut store = InMemoryLedgerAnchorStore::new(TestDurableAuthority::allow_all());
+        let _ = store.register_snapshot_anchor(ledger, &DigestMatchVerifier { accept: true });
         store
     }
 
-    fn desired_store_for(verified: &VerifiedScopeDeclaration) -> InMemoryDesiredScopeAnchorStore {
-        let mut store = InMemoryDesiredScopeAnchorStore::new();
-        let authority = TestDurableAuthority::allow_all();
-        if let Ok(bootstrap) =
-            TrustedFreshnessBootstrap::authorize_verified_declaration(&authority, verified)
-        {
-            let _ = store.register_verified_declaration(verified, bootstrap);
-        }
+    fn desired_store_for(
+        verified: &VerifiedScopeDeclaration,
+    ) -> InMemoryDesiredScopeAnchorStore<TestDurableAuthority> {
+        let mut store = InMemoryDesiredScopeAnchorStore::new(TestDurableAuthority::allow_all());
+        let _ = store.register_verified_declaration(verified);
         store
     }
 
@@ -3719,11 +4096,7 @@ mod tests {
 
         fn compare_and_swap_anchor(
             &mut self,
-            _tenant_id: &TenantId,
-            _target_scope_id: &str,
-            _scope_family: &str,
-            _expected: &LedgerFreshnessConstraint,
-            _next: &LedgerFreshnessConstraint,
+            _advance: &VerifiedLedgerAnchorAdvance,
         ) -> Result<(), PolicyError> {
             Err(PolicyError::PruneApplyConflict(
                 "static test anchor store does not support mutation".to_owned(),
@@ -3812,6 +4185,7 @@ mod tests {
                 recorded_epoch: 1,
                 recorded_host_revision: 10,
                 expected_digest: digest_of(b"v1"),
+                unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                 deleted_tombstone: false,
             },
         );
@@ -3827,6 +4201,7 @@ mod tests {
                 recorded_epoch: 1,
                 recorded_host_revision: 11,
                 expected_digest: digest_of(b"old"),
+                unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                 deleted_tombstone: false,
             },
         );
@@ -3842,6 +4217,7 @@ mod tests {
                 recorded_epoch: 1,
                 recorded_host_revision: 12,
                 expected_digest: digest_of(b"orig"),
+                unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                 deleted_tombstone: false,
             },
         );
@@ -3857,6 +4233,7 @@ mod tests {
                 recorded_epoch: 1,
                 recorded_host_revision: 13,
                 expected_digest: digest_of(b"other"),
+                unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                 deleted_tombstone: false,
             },
         );
@@ -3892,6 +4269,7 @@ mod tests {
             bound_ledger_epoch: 1,
             complete: true,
             desired_objects,
+            retained_persist_objects: BTreeSet::new(),
         };
 
         let mut objects = BTreeMap::new();
@@ -4294,6 +4672,7 @@ mod tests {
             bound_ledger_epoch: 1,
             complete: false,
             desired_objects: BTreeMap::new(),
+            retained_persist_objects: BTreeSet::new(),
         };
         let observed = ObservedScopeSnapshot {
             tenant_id: tid.clone(),
@@ -4364,7 +4743,7 @@ mod tests {
 
         // Freshness checks fail closed on unregistered store, min_epoch == 0, stale epoch,
         // unanchored future epoch, and digest mismatch.
-        let empty_store = InMemoryLedgerAnchorStore::new();
+        let empty_store = InMemoryLedgerAnchorStore::new(TestDurableAuthority::allow_all());
         assert!(matches!(
             plan_three_way_prune(
                 &desired_complete,
@@ -4678,6 +5057,7 @@ mod tests {
                     recorded_epoch: 1,
                     recorded_host_revision: 1,
                     expected_digest: digest_of(b"x"),
+                    unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                     deleted_tombstone: false,
                 },
             );
@@ -4767,6 +5147,7 @@ mod tests {
             bound_ledger_epoch: 1,
             complete: true,
             desired_objects: BTreeMap::new(),
+            retained_persist_objects: BTreeSet::new(),
         };
         let base_desired = try_verify_desired(base_desired_raw.clone())?;
         let base_obs = ObservedScopeSnapshot {
@@ -5011,6 +5392,8 @@ mod tests {
 
         // Full (D, L, O) state matrix remaining branches
         let mut mat_d = base_desired_raw;
+        mat_d.policy_id = "pol-m".to_owned();
+        mat_d.policy_content_digest = policy_digest_of("pol-m", 1);
         mat_d
             .desired_objects
             .insert("dlo-other-owner".to_owned(), digest_of(b"a"));
@@ -5062,6 +5445,7 @@ mod tests {
                     recorded_epoch: 1,
                     recorded_host_revision: 5,
                     expected_digest: digest_of(expected),
+                    unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                     deleted_tombstone: tomb,
                 },
             );
@@ -5641,6 +6025,7 @@ mod tests {
             bound_ledger_epoch: 1,
             complete: true,
             desired_objects: dotdot_desired,
+            retained_persist_objects: BTreeSet::new(),
         };
         assert!(matches!(
             try_verify_desired(dotdot_decl),
@@ -5670,6 +6055,7 @@ mod tests {
                     recorded_epoch: 1,
                     recorded_host_revision: 1,
                     expected_digest: d,
+                    unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                     deleted_tombstone: false,
                 },
             );
@@ -5696,6 +6082,7 @@ mod tests {
             bound_ledger_epoch: 1,
             complete: true,
             desired_objects,
+            retained_persist_objects: BTreeSet::new(),
         })?;
         let max_ledger = OwnershipLedgerSnapshot {
             tenant_id: tid.clone(),
@@ -5751,6 +6138,7 @@ mod tests {
                     recorded_epoch: 2,
                     recorded_host_revision: host_rev,
                     expected_digest: digest_of(content),
+                    unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                     deleted_tombstone: false,
                 },
             );
@@ -5779,6 +6167,7 @@ mod tests {
             bound_ledger_epoch: 5,
             complete: true,
             desired_objects: BTreeMap::new(),
+            retained_persist_objects: BTreeSet::new(),
         })?;
         let mut obs_objects = BTreeMap::new();
         obs_objects.insert(
@@ -6055,16 +6444,16 @@ mod tests {
         assert!(!verified.has_active_ownership("obj-missing", "root-sec"));
 
         // Advancing the authoritative anchor store rejects the stale signed epoch-3 snapshot.
-        anchor_store.compare_and_swap_anchor(
-            &tid,
-            "dev-01",
-            "linux.sysctl.dropin",
-            &freshness_for(&ledger),
-            &LedgerFreshnessConstraint {
+        anchor_store.compare_and_swap_anchor(&VerifiedLedgerAnchorAdvance {
+            tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            expected: freshness_for(&ledger),
+            next: LedgerFreshnessConstraint {
                 min_epoch: 4,
                 expected_digest: digest_of(b"epoch-4-ledger"),
             },
-        )?;
+        })?;
         assert!(matches!(
             VerifiedOwnershipLedger::verify_against_store(&ledger, &anchor_store, &ok_verifier),
             Err(PolicyError::PrunePreconditionUncertain(_))
@@ -6092,6 +6481,7 @@ mod tests {
                 recorded_epoch: 1,
                 recorded_host_revision: 1,
                 expected_digest: digest_of(b"bad"),
+                unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                 deleted_tombstone: false,
             },
         );
@@ -6127,6 +6517,7 @@ mod tests {
             bound_ledger_epoch: 1,
             complete: true,
             desired_objects,
+            retained_persist_objects: BTreeSet::new(),
         })?;
         let mut objects = BTreeMap::new();
         objects.insert(
@@ -6190,6 +6581,7 @@ mod tests {
             bound_ledger_epoch: 1,
             complete: true,
             desired_objects: valid_desired,
+            retained_persist_objects: BTreeSet::new(),
         };
         let empty_ledger = OwnershipLedgerSnapshot {
             tenant_id: tid.clone(),
@@ -6279,6 +6671,7 @@ mod tests {
                     recorded_epoch: 1,
                     recorded_host_revision: 1,
                     expected_digest: digest_of(b"x"),
+                    unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                     deleted_tombstone: false,
                 },
             );
@@ -6342,6 +6735,7 @@ mod tests {
                     recorded_epoch: 2,
                     recorded_host_revision: host_rev,
                     expected_digest: digest_of(content),
+                    unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                     deleted_tombstone: false,
                 },
             );
@@ -6369,6 +6763,7 @@ mod tests {
             bound_ledger_epoch: 5,
             complete: true,
             desired_objects: BTreeMap::new(),
+            retained_persist_objects: BTreeSet::new(),
         })?;
         let mut obs_objects = BTreeMap::new();
         obs_objects.insert(
@@ -6852,6 +7247,7 @@ mod tests {
             bound_ledger_epoch: 1,
             complete: true,
             desired_objects: BTreeMap::new(),
+            retained_persist_objects: BTreeSet::new(),
         };
         let mut objects = BTreeMap::new();
         objects.insert(
@@ -7019,7 +7415,7 @@ mod tests {
         ));
 
         // Missing, stale, or mismatched ledger anchor fails closed.
-        let empty_store = InMemoryLedgerAnchorStore::new();
+        let empty_store = InMemoryLedgerAnchorStore::new(TestDurableAuthority::allow_all());
         assert!(matches!(
             plan.validate_apply_cas(
                 &delete_action,
@@ -7165,7 +7561,7 @@ mod tests {
     fn in_memory_anchor_store_enforces_registration_and_monotonic_cas()
     -> Result<(), Box<dyn std::error::Error>> {
         let tid = tenant_a();
-        let mut store = InMemoryLedgerAnchorStore::new();
+        let mut store = InMemoryLedgerAnchorStore::new(TestDurableAuthority::allow_all());
         let d1 = digest_of(b"epoch-1");
         let d2 = digest_of(b"epoch-2");
         let d3 = digest_of(b"epoch-3");
@@ -7173,26 +7569,23 @@ mod tests {
             min_epoch: 2,
             expected_digest: d1,
         };
-
-        let authority = TestDurableAuthority::allow_all();
-        let mk_bootstrap = |anchor: &LedgerFreshnessConstraint| {
-            TrustedFreshnessBootstrap::authorize_ledger(
-                &authority,
-                tid.clone(),
-                "dev-01".to_owned(),
-                "linux.sysctl.dropin".to_owned(),
-                anchor.clone(),
-            )
+        let mk_advance = |expected: &LedgerFreshnessConstraint, next: LedgerFreshnessConstraint| {
+            VerifiedLedgerAnchorAdvance {
+                tenant_id: tid.clone(),
+                target_scope_id: "dev-01".to_owned(),
+                scope_family: "linux.sysctl.dropin".to_owned(),
+                expected: expected.clone(),
+                next,
+            }
         };
-        // Invalid scope identifiers and zero epoch fail closed on both authority minting and
-        // registration, load, and CAS.
+
+        // Invalid scope identifiers and zero epoch fail closed on registration, load, and CAS.
         assert!(matches!(
             store.register_anchor(
                 TenantId::nil(),
                 "dev-01".to_owned(),
                 "linux.sysctl.dropin".to_owned(),
                 a1.clone(),
-                mk_bootstrap(&a1)?,
             ),
             Err(PolicyError::InvalidIdentifier {
                 field: "anchor.tenant_id",
@@ -7205,7 +7598,6 @@ mod tests {
                 "BAD SCOPE".to_owned(),
                 "linux.sysctl.dropin".to_owned(),
                 a1.clone(),
-                mk_bootstrap(&a1)?,
             ),
             Err(PolicyError::InvalidIdentifier {
                 field: "anchor.target_scope_id",
@@ -7218,7 +7610,6 @@ mod tests {
                 "dev-01".to_owned(),
                 "BAD FAM".to_owned(),
                 a1.clone(),
-                mk_bootstrap(&a1)?,
             ),
             Err(PolicyError::InvalidIdentifier {
                 field: "anchor.scope_family",
@@ -7234,7 +7625,6 @@ mod tests {
                     min_epoch: 0,
                     expected_digest: d1,
                 },
-                mk_bootstrap(&a1)?,
             ),
             Err(PolicyError::PrunePreconditionUncertain(_))
         ));
@@ -7243,16 +7633,13 @@ mod tests {
             Err(PolicyError::PrunePreconditionUncertain(_))
         ));
         assert!(matches!(
-            store.compare_and_swap_anchor(
-                &tid,
-                "dev-01",
-                "linux.sysctl.dropin",
+            store.compare_and_swap_anchor(&mk_advance(
                 &a1,
-                &LedgerFreshnessConstraint {
+                LedgerFreshnessConstraint {
                     min_epoch: 3,
                     expected_digest: d2,
-                }
-            ),
+                },
+            )),
             Err(PolicyError::PrunePreconditionUncertain(_))
         ));
 
@@ -7262,7 +7649,6 @@ mod tests {
             "dev-01".to_owned(),
             "linux.sysctl.dropin".to_owned(),
             a1.clone(),
-            mk_bootstrap(&a1)?,
         )?;
         assert_eq!(store.get(&tid, "dev-01", "linux.sysctl.dropin"), Some(&a1));
         assert_eq!(
@@ -7279,66 +7665,53 @@ mod tests {
                 "dev-01".to_owned(),
                 "linux.sysctl.dropin".to_owned(),
                 a2.clone(),
-                mk_bootstrap(&a2)?,
             ),
             Err(PolicyError::PruneApplyConflict(_))
         ));
 
         // CAS rejects wrong expected digest, wrong expected epoch, same-epoch fork, and rollback.
         assert!(matches!(
-            store.compare_and_swap_anchor(
-                &tid,
-                "dev-01",
-                "linux.sysctl.dropin",
+            store.compare_and_swap_anchor(&mk_advance(
                 &LedgerFreshnessConstraint {
                     min_epoch: 2,
                     expected_digest: d2,
                 },
-                &LedgerFreshnessConstraint {
+                LedgerFreshnessConstraint {
                     min_epoch: 3,
                     expected_digest: d3,
-                }
-            ),
+                },
+            )),
             Err(PolicyError::PruneApplyConflict(_))
         ));
         assert!(matches!(
-            store.compare_and_swap_anchor(
-                &tid,
-                "dev-01",
-                "linux.sysctl.dropin",
+            store.compare_and_swap_anchor(&mk_advance(
                 &a1,
-                &LedgerFreshnessConstraint {
+                LedgerFreshnessConstraint {
                     min_epoch: 2,
                     expected_digest: d2,
-                }
-            ),
+                },
+            )),
             Err(PolicyError::PruneApplyConflict(_))
         ));
         assert!(matches!(
-            store.compare_and_swap_anchor(
-                &tid,
-                "dev-01",
-                "linux.sysctl.dropin",
+            store.compare_and_swap_anchor(&mk_advance(
                 &a1,
-                &LedgerFreshnessConstraint {
+                LedgerFreshnessConstraint {
                     min_epoch: 1,
                     expected_digest: d2,
-                }
-            ),
+                },
+            )),
             Err(PolicyError::PruneApplyConflict(_))
         ));
         // Skipping epochs (+2 or more) also fails closed to preserve consecutive provenance.
         assert!(matches!(
-            store.compare_and_swap_anchor(
-                &tid,
-                "dev-01",
-                "linux.sysctl.dropin",
+            store.compare_and_swap_anchor(&mk_advance(
                 &a1,
-                &LedgerFreshnessConstraint {
+                LedgerFreshnessConstraint {
                     min_epoch: 4,
                     expected_digest: d2,
-                }
-            ),
+                },
+            )),
             Err(PolicyError::PruneApplyConflict(_))
         ));
 
@@ -7347,7 +7720,7 @@ mod tests {
             min_epoch: 3,
             expected_digest: d2,
         };
-        store.compare_and_swap_anchor(&tid, "dev-01", "linux.sysctl.dropin", &a1, &a2)?;
+        store.compare_and_swap_anchor(&mk_advance(&a1, a2.clone()))?;
         assert_eq!(
             store.load_anchor(&tid, "dev-01", "linux.sysctl.dropin"),
             Ok(a2)
@@ -7377,6 +7750,7 @@ mod tests {
             bound_ledger_epoch: 1,
             complete: true,
             desired_objects: BTreeMap::new(),
+            retained_persist_objects: BTreeSet::new(),
         };
 
         // VerifiedScopeDeclaration::verify rejects empty signature and rejecting verifier.
@@ -7621,6 +7995,7 @@ mod tests {
             bound_ledger_epoch: ledger.epoch,
             complete: true,
             desired_objects: BTreeMap::new(),
+            retained_persist_objects: BTreeSet::new(),
         };
         let mut zero_gen = base_decl.clone();
         zero_gen.desired_generation = 0;
@@ -7685,7 +8060,8 @@ mod tests {
 
         // Unregistered desired anchor store fails closed during planning.
         let verified_gen1 = try_verify_desired(base_decl.clone())?;
-        let empty_desired_store = InMemoryDesiredScopeAnchorStore::new();
+        let empty_desired_store =
+            InMemoryDesiredScopeAnchorStore::new(TestDurableAuthority::allow_all());
         assert!(matches!(
             plan_three_way_prune(
                 &verified_gen1,
@@ -7699,24 +8075,15 @@ mod tests {
         ));
 
         // Register gen-1 anchor, verify duplicate registration fails closed, and build plan.
-        let authority = TestDurableAuthority::allow_all();
-        let mut desired_store = InMemoryDesiredScopeAnchorStore::new();
-        let anchor_gen1 = desired_store.register_verified_declaration(
-            &verified_gen1,
-            TrustedFreshnessBootstrap::authorize_verified_declaration(&authority, &verified_gen1)?,
-        )?;
+        let mut desired_store =
+            InMemoryDesiredScopeAnchorStore::new(TestDurableAuthority::allow_all());
+        let anchor_gen1 = desired_store.register_verified_declaration(&verified_gen1)?;
         assert_eq!(
             desired_store.get(&tid, "dev-01", "linux.sysctl.dropin", "root-sec"),
             Some(&anchor_gen1)
         );
         assert!(matches!(
-            desired_store.register_verified_declaration(
-                &verified_gen1,
-                TrustedFreshnessBootstrap::authorize_verified_declaration(
-                    &authority,
-                    &verified_gen1
-                )?,
-            ),
+            desired_store.register_verified_declaration(&verified_gen1),
             Err(PolicyError::PruneApplyConflict(_))
         ));
 
@@ -7862,6 +8229,7 @@ mod tests {
             recorded_epoch: 1,
             recorded_host_revision: rev,
             expected_digest: digest_of(tag),
+            unassign_behavior: UnassignBehavior::RemoveOnUnassign,
             deleted_tombstone: false,
         };
         let make_obs = |id: &str, tag: &[u8], rev: u64| ObservedObject {
@@ -7967,6 +8335,7 @@ mod tests {
             bound_ledger_epoch: 2,
             complete: true,
             desired_objects,
+            retained_persist_objects: BTreeSet::new(),
         })?;
         let desired_store = desired_store_for(&desired);
         let ledger_store = store_for(&ledger);
@@ -8059,17 +8428,12 @@ mod tests {
         let ledger = base_ledger();
         let ok_verifier = DigestMatchVerifier { accept: true };
         let reject_verifier = DigestMatchVerifier { accept: false };
-        let authority = TestDurableAuthority::allow_all();
 
-        let mut store = InMemoryLedgerAnchorStore::new();
+        let mut store = InMemoryLedgerAnchorStore::new(TestDurableAuthority::allow_all());
         let mut unsigned = ledger.clone();
         unsigned.signature_bytes.clear();
         assert!(matches!(
-            store.register_snapshot_anchor(
-                &unsigned,
-                &ok_verifier,
-                TrustedFreshnessBootstrap::authorize_ledger_snapshot(&authority, &unsigned)?,
-            ),
+            store.register_snapshot_anchor(&unsigned, &ok_verifier),
             Err(PolicyError::PrunePreconditionUncertain(_))
         ));
         assert!(
@@ -8083,11 +8447,7 @@ mod tests {
         );
 
         assert!(matches!(
-            store.register_snapshot_anchor(
-                &ledger,
-                &reject_verifier,
-                TrustedFreshnessBootstrap::authorize_ledger_snapshot(&authority, &ledger)?,
-            ),
+            store.register_snapshot_anchor(&ledger, &reject_verifier),
             Err(PolicyError::PrunePreconditionUncertain(_))
         ));
         assert!(
@@ -8100,25 +8460,15 @@ mod tests {
                 .is_none()
         );
 
-        let anchor = store.register_snapshot_anchor(
-            &ledger,
-            &ok_verifier,
-            TrustedFreshnessBootstrap::authorize_ledger_snapshot(&authority, &ledger)?,
-        )?;
+        let anchor = store.register_snapshot_anchor(&ledger, &ok_verifier)?;
         let verified =
             VerifiedOwnershipLedger::verify_against_store(&ledger, &store, &ok_verifier)?;
 
-        let mut second_store = InMemoryLedgerAnchorStore::new();
-        let mirrored = second_store.register_verified_ledger_anchor(
-            &verified,
-            TrustedFreshnessBootstrap::authorize_verified_ledger(&authority, &verified)?,
-        )?;
+        let mut second_store = InMemoryLedgerAnchorStore::new(TestDurableAuthority::allow_all());
+        let mirrored = second_store.register_verified_ledger_anchor(&verified)?;
         assert_eq!(mirrored, anchor);
         assert!(matches!(
-            second_store.register_verified_ledger_anchor(
-                &verified,
-                TrustedFreshnessBootstrap::authorize_verified_ledger(&authority, &verified)?,
-            ),
+            second_store.register_verified_ledger_anchor(&verified),
             Err(PolicyError::PruneApplyConflict(_))
         ));
         Ok(())
@@ -8139,12 +8489,7 @@ mod tests {
 
         fn compare_and_swap_desired_anchor(
             &mut self,
-            _tenant_id: &TenantId,
-            _target_scope_id: &str,
-            _scope_family: &str,
-            _owner: &str,
-            _expected: &DesiredScopeFreshnessAnchor,
-            _next: &DesiredScopeFreshnessAnchor,
+            _advance: &VerifiedDesiredAnchorAdvance,
         ) -> Result<(), PolicyError> {
             Err(PolicyError::PruneApplyConflict(
                 "read-only fixture".to_owned(),
@@ -8156,7 +8501,11 @@ mod tests {
     fn desired_anchor_field_binding_plan_accessors_and_slash_depth_kill_edge_cases()
     -> Result<(), Box<dyn std::error::Error>> {
         let tid = tenant_a();
-        let ledger = base_ledger();
+        let mut ledger = base_ledger();
+        if let Some(rec) = ledger.records.get_mut("obj-prune-safe") {
+            rec.policy_id = "pol-custom".to_owned();
+            rec.policy_content_digest = policy_digest_of("pol-custom", 1);
+        }
         let obs = ObservedScopeSnapshot {
             tenant_id: tid.clone(),
             target_scope_id: "dev-01".to_owned(),
@@ -8173,13 +8522,8 @@ mod tests {
             )]),
         };
         let verifier = DigestMatchVerifier { accept: true };
-        let authority = TestDurableAuthority::allow_all();
-        let mut ledger_store = InMemoryLedgerAnchorStore::new();
-        ledger_store.register_snapshot_anchor(
-            &ledger,
-            &verifier,
-            TrustedFreshnessBootstrap::authorize_ledger_snapshot(&authority, &ledger)?,
-        )?;
+        let mut ledger_store = InMemoryLedgerAnchorStore::new(TestDurableAuthority::allow_all());
+        ledger_store.register_snapshot_anchor(&ledger, &verifier)?;
 
         let decl = CompleteScopeDeclaration {
             tenant_id: tid.clone(),
@@ -8194,14 +8538,13 @@ mod tests {
             bound_ledger_epoch: ledger.epoch,
             complete: true,
             desired_objects: BTreeMap::new(),
+            retained_persist_objects: BTreeSet::new(),
         };
         let verified = try_verify_desired(decl.clone())?;
 
-        let mut desired_store = InMemoryDesiredScopeAnchorStore::new();
-        let good_anchor = desired_store.register_verified_declaration(
-            &verified,
-            TrustedFreshnessBootstrap::authorize_verified_declaration(&authority, &verified)?,
-        )?;
+        let mut desired_store =
+            InMemoryDesiredScopeAnchorStore::new(TestDurableAuthority::allow_all());
+        let good_anchor = desired_store.register_verified_declaration(&verified)?;
 
         // Every single field mismatch in DesiredScopeFreshnessAnchor must fail closed independently.
         let mut bad_gen = good_anchor.clone();
@@ -8307,6 +8650,7 @@ mod tests {
             recorded_epoch: 1,
             recorded_host_revision: 1,
             expected_digest: digest_of(id.as_bytes()),
+            unassign_behavior: UnassignBehavior::RemoveOnUnassign,
             deleted_tombstone: false,
         };
         let make_obs = |id: &str| ObservedObject {
@@ -8356,18 +8700,13 @@ mod tests {
             bound_ledger_epoch: 1,
             complete: true,
             desired_objects: BTreeMap::new(),
+            retained_persist_objects: BTreeSet::new(),
         })?;
-        let mut depth_lstore = InMemoryLedgerAnchorStore::new();
-        depth_lstore.register_snapshot_anchor(
-            &depth_ledger,
-            &verifier,
-            TrustedFreshnessBootstrap::authorize_ledger_snapshot(&authority, &depth_ledger)?,
-        )?;
-        let mut depth_dstore = InMemoryDesiredScopeAnchorStore::new();
-        depth_dstore.register_verified_declaration(
-            &depth_decl,
-            TrustedFreshnessBootstrap::authorize_verified_declaration(&authority, &depth_decl)?,
-        )?;
+        let mut depth_lstore = InMemoryLedgerAnchorStore::new(TestDurableAuthority::allow_all());
+        depth_lstore.register_snapshot_anchor(&depth_ledger, &verifier)?;
+        let mut depth_dstore =
+            InMemoryDesiredScopeAnchorStore::new(TestDurableAuthority::allow_all());
+        depth_dstore.register_verified_declaration(&depth_decl)?;
         let depth_plan = plan_three_way_prune(
             &depth_decl,
             &depth_ledger,
@@ -8411,6 +8750,7 @@ mod tests {
             recorded_epoch,
             recorded_host_revision: 1,
             expected_digest: digest_of(id.as_bytes()),
+            unassign_behavior: UnassignBehavior::RemoveOnUnassign,
             deleted_tombstone: false,
         };
         let make_obs = |id: &str| ObservedObject {
@@ -8464,20 +8804,13 @@ mod tests {
             bound_ledger_epoch: 5,
             complete: true,
             desired_objects: BTreeMap::new(),
+            retained_persist_objects: BTreeSet::new(),
         })?;
 
-        let authority = TestDurableAuthority::allow_all();
-        let mut lstore = InMemoryLedgerAnchorStore::new();
-        lstore.register_snapshot_anchor(
-            &ledger,
-            &verifier,
-            TrustedFreshnessBootstrap::authorize_ledger_snapshot(&authority, &ledger)?,
-        )?;
-        let mut dstore = InMemoryDesiredScopeAnchorStore::new();
-        dstore.register_verified_declaration(
-            &decl,
-            TrustedFreshnessBootstrap::authorize_verified_declaration(&authority, &decl)?,
-        )?;
+        let mut lstore = InMemoryLedgerAnchorStore::new(TestDurableAuthority::allow_all());
+        lstore.register_snapshot_anchor(&ledger, &verifier)?;
+        let mut dstore = InMemoryDesiredScopeAnchorStore::new(TestDurableAuthority::allow_all());
+        dstore.register_verified_declaration(&decl)?;
 
         let plan = plan_three_way_prune(&decl, &ledger, &obs, &dstore, &lstore, &verifier)?;
         let stale_action = PruneAction::StaleDesiredBinding {
@@ -8537,6 +8870,7 @@ mod tests {
             bound_ledger_epoch: 1,
             complete: true,
             desired_objects: BTreeMap::new(),
+            retained_persist_objects: BTreeSet::new(),
         };
 
         // Invalid desired.signer fails closed.
@@ -8557,12 +8891,8 @@ mod tests {
         let verified_gen1 = try_verify_desired(base.clone())?;
         assert_eq!(verified_gen1.signer(), "desired-signer-a");
 
-        let authority = TestDurableAuthority::allow_all();
-        let mut dstore = InMemoryDesiredScopeAnchorStore::new();
-        let anchor_gen1 = dstore.register_verified_declaration(
-            &verified_gen1,
-            TrustedFreshnessBootstrap::authorize_verified_declaration(&authority, &verified_gen1)?,
-        )?;
+        let mut dstore = InMemoryDesiredScopeAnchorStore::new(TestDurableAuthority::allow_all());
+        let anchor_gen1 = dstore.register_verified_declaration(&verified_gen1)?;
 
         // Same policy_revision with a different policy_content_digest MUST fail closed.
         let mut same_rev_mutated_content = base.clone();
@@ -8632,6 +8962,7 @@ mod tests {
             bound_ledger_epoch: ledger_v1.epoch,
             complete: true,
             desired_objects: BTreeMap::new(),
+            retained_persist_objects: BTreeSet::new(),
         })?;
         let decl_v2 = try_verify_desired(CompleteScopeDeclaration {
             tenant_id: tid.clone(),
@@ -8646,6 +8977,7 @@ mod tests {
             bound_ledger_epoch: ledger_v2.epoch,
             complete: true,
             desired_objects: BTreeMap::new(),
+            retained_persist_objects: BTreeSet::new(),
         })?;
         let desired_anchor_v2 = DesiredScopeFreshnessAnchor {
             desired_generation: 2,
@@ -8759,19 +9091,36 @@ mod tests {
             TrustedFreshnessBootstrap::authorize_verified_declaration(&strict, &decl_v2)?;
         assert_eq!(v2_desired_witness.authority_id(), "durable-wal-floor-01");
 
-        // Cross-kind witnesses fail closed: desired witness cannot seed ledger store and vice versa.
-        let mut ledger_store = InMemoryLedgerAnchorStore::new();
+        // Cross-kind witnesses fail closed: desired witness cannot bind ledger scope and vice versa.
         assert!(matches!(
-            ledger_store.register_snapshot_anchor(&ledger_v2, &verifier, v2_desired_witness),
+            v2_desired_witness.verify_ledger_binding(
+                &tid,
+                "dev-01",
+                "linux.sysctl.dropin",
+                &anchor_v2
+            ),
             Err(PolicyError::PrunePreconditionUncertain(_))
         ));
-        let mut desired_store = InMemoryDesiredScopeAnchorStore::new();
+        let desired_anchor_v2_ref = DesiredScopeFreshnessAnchor {
+            desired_generation: 2,
+            expected_digest: decl_v2.canonical_digest(),
+            policy_id: "pol-boot".to_owned(),
+            policy_revision: 2,
+            policy_content_digest: policy_digest_of("pol-boot", 2),
+            bound_ledger_epoch: ledger_v2.epoch,
+        };
         assert!(matches!(
-            desired_store.register_verified_declaration(&decl_v2, v2_ledger_witness),
+            v2_ledger_witness.verify_desired_binding(
+                &tid,
+                "dev-01",
+                "linux.sysctl.dropin",
+                "root-sec",
+                &desired_anchor_v2_ref,
+            ),
             Err(PolicyError::PrunePreconditionUncertain(_))
         ));
 
-        // Mismatched tenant, scope, family, owner, or epoch/anchor fail closed on all seeding paths.
+        // Mismatched tenant, scope, family, owner, or epoch/anchor fail closed on binding checks.
         let wrong_tenant_witness = TrustedFreshnessBootstrap::authorize_ledger(
             &allow_all,
             tid_b.clone(),
@@ -8780,7 +9129,12 @@ mod tests {
             anchor_v2.clone(),
         )?;
         assert!(matches!(
-            ledger_store.register_snapshot_anchor(&ledger_v2, &verifier, wrong_tenant_witness),
+            wrong_tenant_witness.verify_ledger_binding(
+                &tid,
+                "dev-01",
+                "linux.sysctl.dropin",
+                &anchor_v2
+            ),
             Err(PolicyError::PrunePreconditionUncertain(_))
         ));
         let wrong_scope_witness = TrustedFreshnessBootstrap::authorize_ledger(
@@ -8791,7 +9145,12 @@ mod tests {
             anchor_v2.clone(),
         )?;
         assert!(matches!(
-            ledger_store.register_snapshot_anchor(&ledger_v2, &verifier, wrong_scope_witness),
+            wrong_scope_witness.verify_ledger_binding(
+                &tid,
+                "dev-01",
+                "linux.sysctl.dropin",
+                &anchor_v2
+            ),
             Err(PolicyError::PrunePreconditionUncertain(_))
         ));
         let wrong_family_witness = TrustedFreshnessBootstrap::authorize_ledger(
@@ -8802,7 +9161,12 @@ mod tests {
             anchor_v2.clone(),
         )?;
         assert!(matches!(
-            ledger_store.register_snapshot_anchor(&ledger_v2, &verifier, wrong_family_witness),
+            wrong_family_witness.verify_ledger_binding(
+                &tid,
+                "dev-01",
+                "linux.sysctl.dropin",
+                &anchor_v2
+            ),
             Err(PolicyError::PrunePreconditionUncertain(_))
         ));
         let wrong_epoch_witness = TrustedFreshnessBootstrap::authorize_ledger(
@@ -8813,7 +9177,12 @@ mod tests {
             anchor_v1,
         )?;
         assert!(matches!(
-            ledger_store.register_snapshot_anchor(&ledger_v2, &verifier, wrong_epoch_witness),
+            wrong_epoch_witness.verify_ledger_binding(
+                &tid,
+                "dev-01",
+                "linux.sysctl.dropin",
+                &anchor_v2
+            ),
             Err(PolicyError::PrunePreconditionUncertain(_))
         ));
 
@@ -8823,17 +9192,16 @@ mod tests {
             "dev-01".to_owned(),
             "linux.sysctl.dropin".to_owned(),
             "root-other".to_owned(),
-            DesiredScopeFreshnessAnchor {
-                desired_generation: 2,
-                expected_digest: decl_v2.canonical_digest(),
-                policy_id: "pol-boot".to_owned(),
-                policy_revision: 2,
-                policy_content_digest: policy_digest_of("pol-boot", 2),
-                bound_ledger_epoch: ledger_v2.epoch,
-            },
+            desired_anchor_v2_ref.clone(),
         )?;
         assert!(matches!(
-            desired_store.register_verified_declaration(&decl_v2, wrong_owner_desired),
+            wrong_owner_desired.verify_desired_binding(
+                &tid,
+                "dev-01",
+                "linux.sysctl.dropin",
+                "root-sec",
+                &desired_anchor_v2_ref,
+            ),
             Err(PolicyError::PrunePreconditionUncertain(_))
         ));
         let wrong_tenant_desired = TrustedFreshnessBootstrap::authorize_desired(
@@ -8842,17 +9210,16 @@ mod tests {
             "dev-01".to_owned(),
             "linux.sysctl.dropin".to_owned(),
             "root-sec".to_owned(),
-            DesiredScopeFreshnessAnchor {
-                desired_generation: 2,
-                expected_digest: decl_v2.canonical_digest(),
-                policy_id: "pol-boot".to_owned(),
-                policy_revision: 2,
-                policy_content_digest: policy_digest_of("pol-boot", 2),
-                bound_ledger_epoch: ledger_v2.epoch,
-            },
+            desired_anchor_v2_ref.clone(),
         )?;
         assert!(matches!(
-            desired_store.register_verified_declaration(&decl_v2, wrong_tenant_desired),
+            wrong_tenant_desired.verify_desired_binding(
+                &tid,
+                "dev-01",
+                "linux.sysctl.dropin",
+                "root-sec",
+                &desired_anchor_v2_ref,
+            ),
             Err(PolicyError::PrunePreconditionUncertain(_))
         ));
         let wrong_scope_desired = TrustedFreshnessBootstrap::authorize_desired(
@@ -8861,17 +9228,16 @@ mod tests {
             "dev-other".to_owned(),
             "linux.sysctl.dropin".to_owned(),
             "root-sec".to_owned(),
-            DesiredScopeFreshnessAnchor {
-                desired_generation: 2,
-                expected_digest: decl_v2.canonical_digest(),
-                policy_id: "pol-boot".to_owned(),
-                policy_revision: 2,
-                policy_content_digest: policy_digest_of("pol-boot", 2),
-                bound_ledger_epoch: ledger_v2.epoch,
-            },
+            desired_anchor_v2_ref.clone(),
         )?;
         assert!(matches!(
-            desired_store.register_verified_declaration(&decl_v2, wrong_scope_desired),
+            wrong_scope_desired.verify_desired_binding(
+                &tid,
+                "dev-01",
+                "linux.sysctl.dropin",
+                "root-sec",
+                &desired_anchor_v2_ref,
+            ),
             Err(PolicyError::PrunePreconditionUncertain(_))
         ));
         let wrong_family_desired = TrustedFreshnessBootstrap::authorize_desired(
@@ -8880,45 +9246,60 @@ mod tests {
             "dev-01".to_owned(),
             "other.family".to_owned(),
             "root-sec".to_owned(),
-            DesiredScopeFreshnessAnchor {
-                desired_generation: 2,
-                expected_digest: decl_v2.canonical_digest(),
-                policy_id: "pol-boot".to_owned(),
-                policy_revision: 2,
-                policy_content_digest: policy_digest_of("pol-boot", 2),
-                bound_ledger_epoch: ledger_v2.epoch,
-            },
+            desired_anchor_v2_ref.clone(),
         )?;
         assert!(matches!(
-            desired_store.register_verified_declaration(&decl_v2, wrong_family_desired),
+            wrong_family_desired.verify_desired_binding(
+                &tid,
+                "dev-01",
+                "linux.sysctl.dropin",
+                "root-sec",
+                &desired_anchor_v2_ref,
+            ),
             Err(PolicyError::PrunePreconditionUncertain(_))
         ));
         let stale_gen_desired =
             TrustedFreshnessBootstrap::authorize_verified_declaration(&allow_all, &decl_v1)?;
         assert!(matches!(
-            desired_store.register_verified_declaration(&decl_v2, stale_gen_desired),
+            stale_gen_desired.verify_desired_binding(
+                &tid,
+                "dev-01",
+                "linux.sysctl.dropin",
+                "root-sec",
+                &desired_anchor_v2_ref,
+            ),
             Err(PolicyError::PrunePreconditionUncertain(_))
         ));
 
-        // Exact matching witnesses succeed on cold-start recovery.
-        let seeded_ledger = ledger_store.register_snapshot_anchor(
-            &ledger_v2,
-            &verifier,
-            TrustedFreshnessBootstrap::authorize_ledger_snapshot(&strict, &ledger_v2)?,
-        )?;
+        // Pinned strict authority on stores rejects stale v1 cold-start registration and admits
+        // only exact v2 cold-start recovery.
+        let mut ledger_store = InMemoryLedgerAnchorStore::new(strict.clone());
+        assert_eq!(
+            ledger_store.authority().authority_id(),
+            "durable-wal-floor-01"
+        );
+        assert!(matches!(
+            ledger_store.register_snapshot_anchor(&ledger_v1, &verifier),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
+        let mut desired_store = InMemoryDesiredScopeAnchorStore::new(strict.clone());
+        assert_eq!(
+            desired_store.authority().authority_id(),
+            "durable-wal-floor-01"
+        );
+        assert!(matches!(
+            desired_store.register_verified_declaration(&decl_v1),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
+
+        let seeded_ledger = ledger_store.register_snapshot_anchor(&ledger_v2, &verifier)?;
         assert_eq!(seeded_ledger, anchor_v2);
         let verified_ledger =
             VerifiedOwnershipLedger::verify_against_store(&ledger_v2, &ledger_store, &verifier)?;
-        let mut recovered_store = InMemoryLedgerAnchorStore::new();
-        let mirrored = recovered_store.register_verified_ledger_anchor(
-            &verified_ledger,
-            TrustedFreshnessBootstrap::authorize_verified_ledger(&strict, &verified_ledger)?,
-        )?;
+        let mut recovered_store = InMemoryLedgerAnchorStore::new(strict);
+        let mirrored = recovered_store.register_verified_ledger_anchor(&verified_ledger)?;
         assert_eq!(mirrored, anchor_v2);
-        let seeded_desired = desired_store.register_verified_declaration(
-            &decl_v2,
-            TrustedFreshnessBootstrap::authorize_verified_declaration(&strict, &decl_v2)?,
-        )?;
+        let seeded_desired = desired_store.register_verified_declaration(&decl_v2)?;
         assert_eq!(seeded_desired.desired_generation, 2);
         Ok(())
     }
@@ -8938,6 +9319,7 @@ mod tests {
             recorded_epoch: 1,
             recorded_host_revision: 1,
             expected_digest: digest_of(id.as_bytes()),
+            unassign_behavior: UnassignBehavior::RemoveOnUnassign,
             deleted_tombstone: false,
         };
         let make_obs = |id: &str| ObservedObject {
@@ -9011,6 +9393,7 @@ mod tests {
             bound_ledger_epoch: 2,
             complete: true,
             desired_objects,
+            retained_persist_objects: BTreeSet::new(),
         })?;
 
         let desired_store = desired_store_for(&decl);
@@ -9069,6 +9452,594 @@ mod tests {
         let mut expected_root_sample = vec!["d0/a-early-0".to_owned()];
         expected_root_sample.extend(chain_paths[1..].iter().cloned());
         assert_eq!(root_conflict.1, expected_root_sample);
+        Ok(())
+    }
+
+    #[test]
+    fn cross_policy_lineage_conflict_blocks_prune_and_protects_ancestors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let verifier = DigestMatchVerifier { accept: true };
+        let make_rec = |id: &str, policy_id: &str| OwnershipLedgerRecord {
+            object_id: id.to_owned(),
+            tenant_id: tid.clone(),
+            owner: "root-sec".to_owned(),
+            policy_id: policy_id.to_owned(),
+            policy_revision: 1,
+            policy_content_digest: policy_digest_of(policy_id, 1),
+            recorded_epoch: 2,
+            recorded_host_revision: 1,
+            expected_digest: digest_of(id.as_bytes()),
+            unassign_behavior: UnassignBehavior::RemoveOnUnassign,
+            deleted_tombstone: false,
+        };
+        let make_obs = |id: &str| ObservedObject {
+            object_id: id.to_owned(),
+            observed_digest: digest_of(id.as_bytes()),
+            observed_revision: 1,
+            competing_owner: None,
+        };
+
+        let mut records = BTreeMap::new();
+        records.insert("dir".to_owned(), make_rec("dir", "pol-active"));
+        records.insert(
+            "dir/foreign-omit".to_owned(),
+            make_rec("dir/foreign-omit", "pol-foreign"),
+        );
+        records.insert(
+            "foreign-desired".to_owned(),
+            make_rec("foreign-desired", "pol-foreign"),
+        );
+        records.insert("safe-leaf".to_owned(), make_rec("safe-leaf", "pol-active"));
+
+        let mut objects = BTreeMap::new();
+        for id in ["dir", "dir/foreign-omit", "foreign-desired", "safe-leaf"] {
+            objects.insert(id.to_owned(), make_obs(id));
+        }
+
+        let ledger = OwnershipLedgerSnapshot {
+            tenant_id: tid.clone(),
+            target_scope_id: "dev-lineage".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            epoch: 3,
+            ancestor_generations: BTreeMap::new(),
+            signer: "signer-ledger-01".to_owned(),
+            records,
+            signature_bytes: vec![0xA5, 0x5A],
+        };
+        let obs = ObservedScopeSnapshot {
+            tenant_id: tid.clone(),
+            target_scope_id: "dev-lineage".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            complete: true,
+            objects,
+        };
+        let mut desired_objects = BTreeMap::new();
+        desired_objects.insert("foreign-desired".to_owned(), digest_of(b"foreign-desired"));
+        let decl = try_verify_desired(CompleteScopeDeclaration {
+            tenant_id: tid,
+            target_scope_id: "dev-lineage".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            owner: "root-sec".to_owned(),
+            signer: "desired-signer-01".to_owned(),
+            desired_generation: 4,
+            policy_id: "pol-active".to_owned(),
+            policy_revision: 2,
+            policy_content_digest: policy_digest_of("pol-active", 2),
+            bound_ledger_epoch: 3,
+            complete: true,
+            desired_objects,
+            retained_persist_objects: BTreeSet::new(),
+        })?;
+
+        let lstore = store_for(&ledger);
+        let dstore = desired_store_for(&decl);
+        let plan = plan_three_way_prune(&decl, &ledger, &obs, &dstore, &lstore, &verifier)?;
+
+        let omit_conflict = PruneAction::PolicyLineageConflict {
+            object_id: "dir/foreign-omit".to_owned(),
+            ledger_policy_id: "pol-foreign".to_owned(),
+            desired_policy_id: "pol-active".to_owned(),
+        };
+        let desired_conflict = PruneAction::PolicyLineageConflict {
+            object_id: "foreign-desired".to_owned(),
+            ledger_policy_id: "pol-foreign".to_owned(),
+            desired_policy_id: "pol-active".to_owned(),
+        };
+        assert!(plan.actions().contains(&omit_conflict));
+        assert!(plan.actions().contains(&desired_conflict));
+        assert!(
+            plan.actions()
+                .contains(&PruneAction::ProtectedDescendantConflict {
+                    object_id: "dir".to_owned(),
+                    protected_descendant_count: 1,
+                    protected_descendants: vec!["dir/foreign-omit".to_owned()],
+                })
+        );
+        assert_eq!(plan.candidate_delete_count(), 1);
+        assert!(plan.actions().iter().any(|act| matches!(
+            act,
+            PruneAction::CandidateDelete { object_id, .. } if object_id == "safe-leaf"
+        )));
+        assert!(matches!(
+            plan.validate_apply_cas(
+                &omit_conflict,
+                &obs.bind_object("dir/foreign-omit"),
+                &decl,
+                &dstore,
+                &lstore,
+            ),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn persist_unassign_behavior_retains_residue_protects_ancestors_and_blocks_apply_and_tombstone()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let verifier = DigestMatchVerifier { accept: true };
+        let make_rec = |id: &str, unassign_behavior: UnassignBehavior| OwnershipLedgerRecord {
+            object_id: id.to_owned(),
+            tenant_id: tid.clone(),
+            owner: "root-sec".to_owned(),
+            policy_id: "pol-persist".to_owned(),
+            policy_revision: 1,
+            policy_content_digest: policy_digest_of("pol-persist", 1),
+            recorded_epoch: 2,
+            recorded_host_revision: 1,
+            expected_digest: digest_of(id.as_bytes()),
+            unassign_behavior,
+            deleted_tombstone: false,
+        };
+        let make_obs = |id: &str| ObservedObject {
+            object_id: id.to_owned(),
+            observed_digest: digest_of(id.as_bytes()),
+            observed_revision: 1,
+            competing_owner: None,
+        };
+
+        let mut records = BTreeMap::new();
+        records.insert(
+            "dir-a".to_owned(),
+            make_rec("dir-a", UnassignBehavior::RemoveOnUnassign),
+        );
+        records.insert(
+            "dir-a/persist-ledger".to_owned(),
+            make_rec("dir-a/persist-ledger", UnassignBehavior::Persist),
+        );
+        records.insert(
+            "dir-b".to_owned(),
+            make_rec("dir-b", UnassignBehavior::RemoveOnUnassign),
+        );
+        records.insert(
+            "dir-b/persist-decl".to_owned(),
+            make_rec("dir-b/persist-decl", UnassignBehavior::RemoveOnUnassign),
+        );
+        records.insert(
+            "removable-leaf".to_owned(),
+            make_rec("removable-leaf", UnassignBehavior::RemoveOnUnassign),
+        );
+
+        let mut objects = BTreeMap::new();
+        for id in [
+            "dir-a",
+            "dir-a/persist-ledger",
+            "dir-b",
+            "dir-b/persist-decl",
+            "removable-leaf",
+        ] {
+            objects.insert(id.to_owned(), make_obs(id));
+        }
+
+        let ledger = OwnershipLedgerSnapshot {
+            tenant_id: tid.clone(),
+            target_scope_id: "dev-persist".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            epoch: 3,
+            ancestor_generations: BTreeMap::new(),
+            signer: "signer-ledger-01".to_owned(),
+            records,
+            signature_bytes: vec![0xA5, 0x5A],
+        };
+        let obs = ObservedScopeSnapshot {
+            tenant_id: tid.clone(),
+            target_scope_id: "dev-persist".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            complete: true,
+            objects,
+        };
+        let mut retained = BTreeSet::new();
+        retained.insert("dir-b/persist-decl".to_owned());
+
+        let base_decl = CompleteScopeDeclaration {
+            tenant_id: tid.clone(),
+            target_scope_id: "dev-persist".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            owner: "root-sec".to_owned(),
+            signer: "desired-signer-01".to_owned(),
+            desired_generation: 1,
+            policy_id: "pol-persist".to_owned(),
+            policy_revision: 2,
+            policy_content_digest: policy_digest_of("pol-persist", 2),
+            bound_ledger_epoch: 3,
+            complete: true,
+            desired_objects: BTreeMap::new(),
+            retained_persist_objects: retained,
+        };
+
+        // Validation: overlap between desired_objects and retained_persist_objects, invalid
+        // retained object id, and excessive count all fail closed.
+        let mut overlapping = base_decl.clone();
+        overlapping
+            .desired_objects
+            .insert("dir-b/persist-decl".to_owned(), digest_of(b"overlap"));
+        assert!(matches!(
+            overlapping.canonical_digest(),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
+        let mut bad_retained_id = base_decl.clone();
+        bad_retained_id
+            .retained_persist_objects
+            .insert("../escape".to_owned());
+        assert!(matches!(
+            bad_retained_id.canonical_digest(),
+            Err(PolicyError::InvalidIdentifier {
+                field: "object_id",
+                ..
+            })
+        ));
+        let mut over_bound = base_decl.clone();
+        for idx in 0..=MAX_PRUNE_OBJECTS {
+            over_bound
+                .retained_persist_objects
+                .insert(format!("persist-obj-{idx:05}"));
+        }
+        assert!(matches!(
+            over_bound.canonical_digest(),
+            Err(PolicyError::BoundExceeded { .. })
+        ));
+
+        let decl = try_verify_desired(base_decl.clone())?;
+        let lstore = store_for(&ledger);
+        let mut dstore = desired_store_for(&decl);
+        let plan = plan_three_way_prune(&decl, &ledger, &obs, &dstore, &lstore, &verifier)?;
+
+        let persist_ledger_action = PruneAction::RetainPersistentResidue {
+            object_id: "dir-a/persist-ledger".to_owned(),
+            policy_id: "pol-persist".to_owned(),
+        };
+        let persist_decl_action = PruneAction::RetainPersistentResidue {
+            object_id: "dir-b/persist-decl".to_owned(),
+            policy_id: "pol-persist".to_owned(),
+        };
+        assert!(plan.actions().contains(&persist_ledger_action));
+        assert!(plan.actions().contains(&persist_decl_action));
+        assert!(
+            plan.actions()
+                .contains(&PruneAction::ProtectedDescendantConflict {
+                    object_id: "dir-a".to_owned(),
+                    protected_descendant_count: 1,
+                    protected_descendants: vec!["dir-a/persist-ledger".to_owned()],
+                })
+        );
+        assert!(
+            plan.actions()
+                .contains(&PruneAction::ProtectedDescendantConflict {
+                    object_id: "dir-b".to_owned(),
+                    protected_descendant_count: 1,
+                    protected_descendants: vec!["dir-b/persist-decl".to_owned()],
+                })
+        );
+        assert_eq!(plan.candidate_delete_count(), 1);
+        let removable_action = plan
+            .actions()
+            .iter()
+            .find(|act| matches!(act, PruneAction::CandidateDelete { object_id, .. } if object_id == "removable-leaf"))
+            .ok_or("expected CandidateDelete for removable-leaf")?
+            .clone();
+
+        // Non-delete RetainPersistentResidue fails closed in validate_apply_cas.
+        assert!(matches!(
+            plan.validate_apply_cas(
+                &persist_ledger_action,
+                &obs.bind_object("dir-a/persist-ledger"),
+                &decl,
+                &dstore,
+                &lstore,
+            ),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+
+        // If a newer desired declaration marks `removable-leaf` in `retained_persist_objects`,
+        // apply-time CAS MUST reject the earlier CandidateDelete.
+        let mut next_decl = base_decl;
+        next_decl.desired_generation = 2;
+        next_decl
+            .retained_persist_objects
+            .insert("removable-leaf".to_owned());
+        let verified_next_decl = try_verify_desired(next_decl)?;
+        let expected_anchor =
+            dstore.load_desired_anchor(&tid, "dev-persist", "linux.sysctl.dropin", "root-sec")?;
+        let dyn_dstore: &mut dyn DesiredScopeAnchorStore = &mut dstore;
+        dyn_dstore.advance_verified_declaration(&expected_anchor, &verified_next_decl)?;
+        assert!(matches!(
+            plan.validate_apply_cas(
+                &removable_action,
+                &obs.bind_object("removable-leaf"),
+                &verified_next_decl,
+                &dstore,
+                &lstore,
+            ),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+
+        // Direct tombstone recording MUST refuse any active ledger record marked Persist.
+        let forged_persist_delete = PruneAction::CandidateDelete {
+            object_id: "dir-a/persist-ledger".to_owned(),
+            deletion_mode: DeletionMode::NonRecursiveLeafOnly,
+            expected_policy_id: "pol-persist".to_owned(),
+            expected_policy_revision: 1,
+            expected_policy_content_digest: policy_digest_of("pol-persist", 1),
+            expected_recorded_epoch: 2,
+            expected_observed_digest: digest_of(b"dir-a/persist-ledger"),
+            expected_observed_revision: 1,
+        };
+        let conf = confirmation_from(&plan, &forged_persist_delete);
+        let receipt = VerifiedDeletionReceipt {
+            tenant_id: tid,
+            target_scope_id: "dev-persist".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            object_id: "dir-a/persist-ledger".to_owned(),
+            owner: "root-sec".to_owned(),
+            policy_id: "pol-persist".to_owned(),
+            policy_revision: 1,
+            policy_content_digest: policy_digest_of("pol-persist", 1),
+            recorded_epoch: 2,
+            ledger_epoch: ledger.epoch,
+            ledger_digest: ledger.canonical_payload_digest()?,
+            deleted_digest: digest_of(b"dir-a/persist-ledger"),
+            deleted_revision: 1,
+            signer: conf.signer.clone(),
+            confirmation_digest: conf.canonical_payload_digest()?,
+        };
+        assert!(matches!(
+            record_verified_deletions(
+                &ledger,
+                &lstore,
+                &[(&forged_persist_delete, &receipt)],
+                &verifier,
+            ),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn sealed_cas_advance_requires_predecessor_ancestor_attestation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tid = tenant_a();
+        let verifier = DigestMatchVerifier { accept: true };
+        let ledger_v1 = base_ledger();
+        let v1_digest = ledger_v1.canonical_payload_digest()?;
+        let expected = LedgerFreshnessConstraint {
+            min_epoch: ledger_v1.epoch,
+            expected_digest: v1_digest,
+        };
+
+        // Signed successor missing predecessor in ancestor_generations fails closed.
+        let mut missing_ancestor = ledger_v1.clone();
+        missing_ancestor.epoch = ledger_v1.epoch + 1;
+        missing_ancestor.ancestor_generations.clear();
+        assert!(matches!(
+            VerifiedLedgerAnchorAdvance::from_verified_successor(
+                expected.clone(),
+                &missing_ancestor,
+                &verifier,
+            ),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+
+        // Signed successor attesting wrong predecessor digest fails closed.
+        let mut wrong_ancestor = missing_ancestor.clone();
+        wrong_ancestor
+            .ancestor_generations
+            .insert(ledger_v1.epoch, digest_of(b"wrong-prev-digest"));
+        assert!(matches!(
+            VerifiedLedgerAnchorAdvance::from_verified_successor(
+                expected.clone(),
+                &wrong_ancestor,
+                &verifier,
+            ),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+
+        // Signed successor attesting exact (prev_epoch, prev_digest) succeeds and commits via store.
+        let mut valid_next = missing_ancestor;
+        valid_next
+            .ancestor_generations
+            .insert(ledger_v1.epoch, v1_digest);
+        let mut lstore = store_for(&ledger_v1);
+        let advance =
+            VerifiedLedgerAnchorAdvance::from_verified_successor(expected, &valid_next, &verifier)?;
+        lstore.compare_and_swap_anchor(&advance)?;
+        assert_eq!(
+            lstore.load_anchor(&tid, "dev-01", "linux.sysctl.dropin")?,
+            LedgerFreshnessConstraint {
+                min_epoch: valid_next.epoch,
+                expected_digest: valid_next.canonical_payload_digest()?,
+            }
+        );
+
+        // Exercise remaining sealed advance, authority blanket impl (&A, Arc<A>), missing-key
+        // desired CAS, and (D, L, None) cross-policy lineage conflict branches.
+        assert!(matches!(
+            VerifiedLedgerAnchorAdvance::from_verified_successor(
+                LedgerFreshnessConstraint {
+                    min_epoch: 0,
+                    expected_digest: v1_digest,
+                },
+                &valid_next,
+                &verifier,
+            ),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
+        let mut unsigned_next = valid_next.clone();
+        unsigned_next.signature_bytes.clear();
+        assert!(matches!(
+            VerifiedLedgerAnchorAdvance::from_verified_successor(
+                LedgerFreshnessConstraint {
+                    min_epoch: ledger_v1.epoch,
+                    expected_digest: v1_digest,
+                },
+                &unsigned_next,
+                &verifier,
+            ),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
+        let mut skipped_epoch = valid_next.clone();
+        skipped_epoch.epoch = ledger_v1.epoch + 2;
+        assert!(matches!(
+            VerifiedLedgerAnchorAdvance::from_verified_successor(
+                LedgerFreshnessConstraint {
+                    min_epoch: ledger_v1.epoch,
+                    expected_digest: v1_digest,
+                },
+                &skipped_epoch,
+                &verifier,
+            ),
+            Err(PolicyError::PruneApplyConflict(_))
+        ));
+        let reject_verifier = DigestMatchVerifier { accept: false };
+        assert!(matches!(
+            VerifiedLedgerAnchorAdvance::from_verified_successor(
+                LedgerFreshnessConstraint {
+                    min_epoch: ledger_v1.epoch,
+                    expected_digest: v1_digest,
+                },
+                &valid_next,
+                &reject_verifier,
+            ),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
+
+        // Blanket DurableFreshnessAuthority impls for &A and Arc<A>, authority_id(), and
+        // authorize_verified_ledger.
+        let raw_auth = TestDurableAuthority::allow_all();
+        let ref_lstore = InMemoryLedgerAnchorStore::new(&raw_auth);
+        assert_eq!(ref_lstore.authority_id(), "test-durable-authority");
+        let arc_auth = std::sync::Arc::new(TestDurableAuthority::allow_all());
+        let mut arc_lstore = InMemoryLedgerAnchorStore::new(std::sync::Arc::clone(&arc_auth));
+        assert_eq!(arc_lstore.authority_id(), "test-durable-authority");
+        arc_lstore.register_snapshot_anchor(&ledger_v1, &verifier)?;
+        let verified_l1 =
+            VerifiedOwnershipLedger::verify_against_store(&ledger_v1, &arc_lstore, &verifier)?;
+        let boot_verified =
+            TrustedFreshnessBootstrap::authorize_verified_ledger(&raw_auth, &verified_l1)?;
+        assert_eq!(boot_verified.authority_id(), "test-durable-authority");
+
+        let mut ref_dstore = InMemoryDesiredScopeAnchorStore::new(&raw_auth);
+        assert_eq!(ref_dstore.authority_id(), "test-durable-authority");
+        let mut arc_dstore = InMemoryDesiredScopeAnchorStore::new(arc_auth);
+        assert_eq!(arc_dstore.authority_id(), "test-durable-authority");
+        let base_decl = CompleteScopeDeclaration {
+            tenant_id: tid.clone(),
+            target_scope_id: "dev-01".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            owner: "root-sec".to_owned(),
+            signer: "desired-signer-01".to_owned(),
+            desired_generation: 1,
+            policy_id: "pol-base".to_owned(),
+            policy_revision: 1,
+            policy_content_digest: policy_digest_of("pol-base", 1),
+            bound_ledger_epoch: ledger_v1.epoch,
+            complete: true,
+            desired_objects: BTreeMap::new(),
+            retained_persist_objects: BTreeSet::new(),
+        };
+        let decl_v1 = try_verify_desired(base_decl.clone())?;
+        let d_anchor_v1 = arc_dstore.register_verified_declaration(&decl_v1)?;
+        let mut decl_v2_raw = base_decl.clone();
+        decl_v2_raw.desired_generation = 2;
+        let decl_v2 = try_verify_desired(decl_v2_raw)?;
+        let d_advance =
+            VerifiedDesiredAnchorAdvance::from_verified_declaration(&d_anchor_v1, &decl_v2)?;
+        // Unregistered key in ref_dstore fails closed on compare_and_swap_desired_anchor.
+        assert!(matches!(
+            ref_dstore.compare_and_swap_desired_anchor(&d_advance),
+            Err(PolicyError::PrunePreconditionUncertain(_))
+        ));
+        ref_dstore.register_verified_declaration(&decl_v1)?;
+
+        // Desired + ledger + absent from observed ((D, L, None)) with mismatched policy_id emits
+        // PolicyLineageConflict.
+        let mut dl_none_decl_raw = base_decl;
+        dl_none_decl_raw.policy_id = "pol-active-only".to_owned();
+        dl_none_decl_raw.policy_content_digest = policy_digest_of("pol-active-only", 1);
+        dl_none_decl_raw
+            .desired_objects
+            .insert("obj-prune-safe".to_owned(), digest_of(b"desired-new"));
+        let dl_none_decl = try_verify_desired(dl_none_decl_raw)?;
+        let empty_obs = ObservedScopeSnapshot {
+            tenant_id: tid,
+            target_scope_id: "dev-01".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            complete: true,
+            objects: BTreeMap::new(),
+        };
+        let dl_none_plan = plan_three_way_prune(
+            &dl_none_decl,
+            &ledger_v1,
+            &empty_obs,
+            &desired_store_for(&dl_none_decl),
+            &arc_lstore,
+            &verifier,
+        )?;
+        assert!(
+            dl_none_plan
+                .actions()
+                .contains(&PruneAction::PolicyLineageConflict {
+                    object_id: "obj-prune-safe".to_owned(),
+                    ledger_policy_id: "pol-base".to_owned(),
+                    desired_policy_id: "pol-active-only".to_owned(),
+                })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn complete_scope_declaration_enforces_exact_retained_persist_bound() -> Result<(), PolicyError>
+    {
+        let mut retained: BTreeSet<String> = (0..MAX_PRUNE_OBJECTS)
+            .map(|idx| format!("obj-ret-{idx:05}"))
+            .collect();
+        let mut decl = CompleteScopeDeclaration {
+            tenant_id: tenant_a(),
+            target_scope_id: "dev-bound".to_owned(),
+            scope_family: "linux.sysctl.dropin".to_owned(),
+            owner: "root-sec".to_owned(),
+            signer: "desired-signer-01".to_owned(),
+            desired_generation: 1,
+            policy_id: "pol-bound".to_owned(),
+            policy_revision: 1,
+            policy_content_digest: policy_digest_of("pol-bound", 1),
+            bound_ledger_epoch: 1,
+            complete: true,
+            desired_objects: BTreeMap::new(),
+            retained_persist_objects: retained.clone(),
+        };
+        let _ = decl.canonical_digest()?;
+
+        retained.insert(format!("obj-ret-{MAX_PRUNE_OBJECTS:05}"));
+        decl.retained_persist_objects = retained;
+        assert!(matches!(
+            decl.canonical_digest(),
+            Err(PolicyError::BoundExceeded {
+                collection: "retained_persist_objects",
+                max,
+                found,
+            }) if max == MAX_PRUNE_OBJECTS && found == MAX_PRUNE_OBJECTS + 1
+        ));
         Ok(())
     }
 }
