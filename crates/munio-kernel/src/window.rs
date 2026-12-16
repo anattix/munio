@@ -526,19 +526,11 @@ pub const fn fit_checked(
     Ok(required_end <= window_end_utc)
 }
 
-/// Merge overlapping or contiguous intervals in place within a single policy/scope group,
+/// Merge overlapping or contiguous intervals already sorted by ascending `start_utc` in place,
 /// returning the number of canonical sorted disjoint intervals written to `intervals[..len]`.
-fn union_intervals_in_place(intervals: &mut [WindowInterval]) -> usize {
+fn merge_sorted_intervals_in_place(intervals: &mut [WindowInterval]) -> usize {
     if intervals.is_empty() {
         return 0;
-    }
-    for i in 1..intervals.len() {
-        for j in (1..=i).rev() {
-            match intervals[j - 1].start_utc.cmp(&intervals[j].start_utc) {
-                core::cmp::Ordering::Greater => intervals.swap(j - 1, j),
-                core::cmp::Ordering::Less | core::cmp::Ordering::Equal => break,
-            }
-        }
     }
     let mut write_idx = 0usize;
     for read_idx in 1..intervals.len() {
@@ -555,7 +547,8 @@ fn union_intervals_in_place(intervals: &mut [WindowInterval]) -> usize {
 
 /// Merge overlapping or contiguous intervals within a single policy/scope group.
 fn union_intervals(mut intervals: Vec<WindowInterval>) -> Vec<WindowInterval> {
-    let merged_len = union_intervals_in_place(&mut intervals);
+    intervals.sort_unstable_by_key(|iv| iv.start_utc);
+    let merged_len = merge_sorted_intervals_in_place(&mut intervals);
     intervals.truncate(merged_len);
     intervals
 }
@@ -1091,7 +1084,23 @@ mod kani_proofs {
         while g < MAX_GROUPS {
             let blen = bucket_lens[g];
             if blen > 0 {
-                let merged_len = union_intervals_in_place(&mut buckets[g][..blen]);
+                // Sort `buckets[g][..blen]` (blen <= 3) by `start_utc` via a 3-element
+                // compare-swap network matching the postcondition of `slice::sort_unstable_by_key`
+                // without pulling `core` `ipnsort` pointer loops into CBMC, then prove the exact
+                // production `merge_sorted_intervals_in_place` + `intersect_sorted_intervals_into`
+                // overlap algebra against the pointwise oracle.
+                if blen >= 2 && buckets[g][0].start_utc > buckets[g][1].start_utc {
+                    buckets[g].swap(0, 1);
+                }
+                if blen == 3 {
+                    if buckets[g][1].start_utc > buckets[g][2].start_utc {
+                        buckets[g].swap(1, 2);
+                    }
+                    if buckets[g][0].start_utc > buckets[g][1].start_utc {
+                        buckets[g].swap(0, 1);
+                    }
+                }
+                let merged_len = merge_sorted_intervals_in_place(&mut buckets[g][..blen]);
                 if !has_effective {
                     let mut idx = 0usize;
                     while idx < merged_len {
@@ -1868,8 +1877,8 @@ mod tests {
     }
 
     #[test]
-    fn interval_heapsort_union_intersection_and_target_scope_validation() {
-        let mut intervals = [
+    fn interval_sort_union_intersection_and_target_scope_validation() {
+        let intervals = vec![
             WindowInterval {
                 start_utc: 50,
                 end_utc: 60,
@@ -1907,10 +1916,10 @@ mod tests {
                 end_utc: 3,
             },
         ];
-        let merged_len = union_intervals_in_place(&mut intervals);
+        let merged = union_intervals(intervals);
         assert_eq!(
-            &intervals[..merged_len],
-            &[
+            merged,
+            vec![
                 WindowInterval {
                     start_utc: 0,
                     end_utc: 3,
@@ -1932,6 +1941,118 @@ mod tests {
 
         let empty_merged: Vec<WindowInterval> = union_intervals(Vec::new());
         assert!(empty_merged.is_empty());
+
+        // Reversed-order (2-element even and 5-element odd) and equal-start permutations must
+        // produce identical canonical unions.
+        let pair = union_intervals(vec![
+            WindowInterval {
+                start_utc: 20,
+                end_utc: 30,
+            },
+            WindowInterval {
+                start_utc: 10,
+                end_utc: 15,
+            },
+        ]);
+        assert_eq!(
+            pair,
+            vec![
+                WindowInterval {
+                    start_utc: 10,
+                    end_utc: 15,
+                },
+                WindowInterval {
+                    start_utc: 20,
+                    end_utc: 30,
+                },
+            ]
+        );
+
+        let reversed = union_intervals(vec![
+            WindowInterval {
+                start_utc: 80,
+                end_utc: 90,
+            },
+            WindowInterval {
+                start_utc: 60,
+                end_utc: 70,
+            },
+            WindowInterval {
+                start_utc: 40,
+                end_utc: 50,
+            },
+            WindowInterval {
+                start_utc: 20,
+                end_utc: 30,
+            },
+            WindowInterval {
+                start_utc: 0,
+                end_utc: 10,
+            },
+        ]);
+        assert_eq!(
+            reversed,
+            vec![
+                WindowInterval {
+                    start_utc: 0,
+                    end_utc: 10,
+                },
+                WindowInterval {
+                    start_utc: 20,
+                    end_utc: 30,
+                },
+                WindowInterval {
+                    start_utc: 40,
+                    end_utc: 50,
+                },
+                WindowInterval {
+                    start_utc: 60,
+                    end_utc: 70,
+                },
+                WindowInterval {
+                    start_utc: 80,
+                    end_utc: 90,
+                },
+            ]
+        );
+
+        let equal_start_a = union_intervals(vec![
+            WindowInterval {
+                start_utc: 10,
+                end_utc: 12,
+            },
+            WindowInterval {
+                start_utc: 10,
+                end_utc: 30,
+            },
+            WindowInterval {
+                start_utc: 10,
+                end_utc: 20,
+            },
+        ]);
+        let equal_start_b = union_intervals(vec![
+            WindowInterval {
+                start_utc: 10,
+                end_utc: 30,
+            },
+            WindowInterval {
+                start_utc: 10,
+                end_utc: 12,
+            },
+            WindowInterval {
+                start_utc: 10,
+                end_utc: 20,
+            },
+        ]);
+        assert_eq!(
+            equal_start_a,
+            vec![WindowInterval {
+                start_utc: 10,
+                end_utc: 30,
+            }]
+        );
+        assert_eq!(equal_start_a, equal_start_b);
+
         assert!(intersect_sorted_intervals(&[], &[]).is_empty());
         assert_eq!(combine_interval_groups(core::iter::empty()), Vec::new());
 

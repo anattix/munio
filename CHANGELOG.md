@@ -133,6 +133,9 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
       `test-support`-gated `InMemoryDurableRetiredFloorAnchor` test fixture.
     - Cryptographically verified Evidence `0.2` compliance plus OCSF `1.10.0` class `2003`
       projection (`emit_patch_compliance_evidence`, `emit_patch_compliance_evidence_from_ledger`).
+  - `xtask/src/policy/mod.rs`: registered `("munio-tenancy", "compile-fail-fingerprint")` in
+    `DEV_ONLY_CRATE_FEATURES` so `munio-patch` dev-only compile-fail tests can enable it while
+    keeping production feature builds locked down.
 - Pure `#![no_std]` GPO-class policy scope inheritance and merge algebra (`munio-kernel::merge`)
   backed by fourteen bounded Kani proof harnesses in `ci/gates.toml`
   (`kani_merge_deny_overrides`,
