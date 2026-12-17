@@ -636,7 +636,7 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
         verified_at_secs: now_secs - 1_000,
     };
     let fixture_env = sign_envelope(
-        SignatureDomain::Evidence,
+        SignatureDomain::PatchReversalFixture,
         encode_reversal_fixture_payload(&fixture_att)?,
         &fixture_keys,
     );
@@ -1239,7 +1239,7 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
         nonce: pause_nonce,
     };
     let receipt_env = sign_envelope(
-        SignatureDomain::Evidence,
+        SignatureDomain::PatchPauseReceipt,
         encode_pause_receipt_payload(&receipt_raw)?,
         &agent_keys,
     );
@@ -3176,7 +3176,7 @@ fn pause_receipt_endpoint_id_bounds_and_challenge_nonce_format_pinning() -> Resu
         signer_id: signer.clone(),
     };
     let payload_256 = encode_pause_receipt_payload(&receipt_256)?;
-    let env_256 = sign_envelope(SignatureDomain::Evidence, payload_256, &keys);
+    let env_256 = sign_envelope(SignatureDomain::PatchPauseReceipt, payload_256, &keys);
     let verified_256 = VerifiedPauseReceipt::verify(receipt_256, &env_256, &authorized, &crypto)?;
     assert_eq!(
         verified_256.receipt().endpoint_id.len(),
@@ -3198,7 +3198,7 @@ fn pause_receipt_endpoint_id_bounds_and_challenge_nonce_format_pinning() -> Resu
         signer_id: signer.clone(),
     };
     let payload_257 = encode_pause_receipt_payload(&receipt_257)?;
-    let env_257 = sign_envelope(SignatureDomain::Evidence, payload_257, &keys);
+    let env_257 = sign_envelope(SignatureDomain::PatchPauseReceipt, payload_257, &keys);
     assert!(matches!(
         VerifiedPauseReceipt::verify(receipt_257, &env_257, &authorized, &crypto),
         Err(PatchError::InvalidField {
@@ -3464,5 +3464,108 @@ fn property_prune_retired_campaign_leaves_unrelated_ledger_entries_unchanged()
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn public_test_support_durable_anchors_and_archives_compile_and_verify_under_default_tests()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+
+    use munio_patch::campaign::{
+        DurableRetiredFloorAnchor, InMemoryDurableRetiredFloorAnchor, RetiredCampaignArchive,
+    };
+    use munio_patch::catalog::{
+        DurableRevocationArchive, InMemoryDurableRevocationArchive,
+        rotate_channel_revocation_epoch_with_archive,
+    };
+
+    struct SimpleArchive(BTreeMap<(TenantId, String), u64>);
+    impl RetiredCampaignArchive for SimpleArchive {
+        fn archived_high_water_mark(
+            &self,
+            tenant_id: &TenantId,
+            campaign_id: &str,
+        ) -> Result<Option<u64>, PatchError> {
+            Ok(self
+                .0
+                .get(&(tenant_id.clone(), campaign_id.to_owned()))
+                .copied())
+        }
+    }
+
+    let tenant_id = TenantId::from_bytes([0xd4; 16]);
+
+    // 1. Public test-support InMemoryDurableRetiredFloorAnchor is directly usable from
+    //    integration tests without manually passing --all-features.
+    let anchor = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
+        "integration-floor-anchor",
+    )?);
+    let archive = Arc::new(SimpleArchive(BTreeMap::from([(
+        (tenant_id.clone(), String::from("camp-offload-it")),
+        3,
+    )])));
+    let mut ledger = EndpointExecutionLedger::new()
+        .with_retired_campaign_archive(archive)?
+        .with_durable_floor_anchor(Arc::clone(&anchor) as Arc<dyn DurableRetiredFloorAnchor>)?;
+    ledger.record_retired_revision_high_water_mark(tenant_id.clone(), "camp-offload-it", 3)?;
+    assert_eq!(
+        ledger.reclaim_archived_retired_markers(&[(
+            tenant_id.clone(),
+            String::from("camp-offload-it")
+        )])?,
+        1
+    );
+    assert_eq!(
+        ledger.offload_reclaimed_watermarks_to_durable_anchor(&[(
+            tenant_id.clone(),
+            String::from("camp-offload-it")
+        )])?,
+        1
+    );
+    assert_eq!(anchor.floor_count()?, 1);
+    assert_eq!(ledger.anchored_tenant_count(), 1);
+    assert_eq!(ledger.tracked_anchored_tenant_count(), 1);
+
+    // 2. Public test-support InMemoryDurableRevocationArchive is directly usable from
+    //    integration tests without manually passing --all-features.
+    let rev_archive = InMemoryDurableRevocationArchive::new("integration-rev-archive")?;
+    let cat_signer = principal("svc:integration-cat-signer")?;
+    let cat_keys = signer_keys("it-cat", 0x91);
+    let verifier = DeterministicSuiteVerifier;
+    let crypto = crypto_ctx(&verifier);
+    let auth_cat = [AuthorizedSigner {
+        tenant_id: &tenant_id,
+        principal_id: &cat_signer,
+        purpose: SignerPurpose::CatalogSnapshot,
+        trusted_keys: &cat_keys,
+    }];
+    let now_secs = 1_760_000_000i64;
+    let snap_raw = build_snapshot(&tenant_id, now_secs - 100_000, cat_signer.clone())?;
+    let snap_env = sign_envelope(
+        SignatureDomain::PatchCatalogSnapshot,
+        encode_catalog_snapshot_payload(&snap_raw)?,
+        &cat_keys,
+    );
+    let verified_snap = VerifiedCatalogSnapshot::verify(snap_raw, &snap_env, &auth_cat, &crypto)?;
+
+    let mut channels = BTreeMap::from([(
+        String::from("prod"),
+        ReleaseChannel::new("prod", tenant_id.clone(), 0)?,
+    )]);
+    let empty_arts = BTreeSet::new();
+    let empty_digs = BTreeSet::new();
+    let affected = rotate_channel_revocation_epoch_with_archive(
+        &mut channels,
+        "prod",
+        &verified_snap,
+        now_secs,
+        &[],
+        &empty_arts,
+        &empty_digs,
+        Some(&rev_archive),
+    )?;
+    assert_eq!(affected, vec![String::from("prod")]);
+    assert!(rev_archive.checkpoint(&tenant_id, "prod")?.is_some());
     Ok(())
 }

@@ -1474,28 +1474,42 @@ fn record_sequence_digest_sliding(
     Ok(())
 }
 
-fn check_observed_sequence_capacity(
-    channel: &ReleaseChannel,
+struct PreparedObservedSequenceDigests {
+    target: BTreeMap<u64, Sha256Digest>,
+    descendants: BTreeMap<String, BTreeMap<u64, Sha256Digest>>,
+}
+
+fn prepare_observed_sequence_digests(
+    channels: &BTreeMap<String, ReleaseChannel>,
+    target: &ReleaseChannel,
+    descendants: &[String],
+    ancestor_sequence_floor: u64,
     sequence: u64,
     digest: Sha256Digest,
-    next_floor: u64,
-) -> Result<(), PatchError> {
-    if let Some(&existing) = channel.observed_sequence_digests.get(&sequence) {
-        if existing != digest {
-            return Err(PatchError::SequenceDigestEquivocation);
+) -> Result<PreparedObservedSequenceDigests, PatchError> {
+    let target_next_floor = sequence.max(ancestor_sequence_floor);
+    let mut prepared_target = target.observed_sequence_digests.clone();
+    record_sequence_digest_sliding(
+        &mut prepared_target,
+        sequence,
+        Some(digest),
+        target_next_floor,
+    )?;
+
+    let mut prepared_descendants = BTreeMap::new();
+    for desc_id in descendants {
+        if let Some(desc_ch) = channels.get(desc_id) {
+            let desc_next_floor = desc_ch.effective_sequence_floor().max(sequence);
+            let mut desc_map = desc_ch.observed_sequence_digests.clone();
+            record_sequence_digest_sliding(&mut desc_map, sequence, Some(digest), desc_next_floor)?;
+            prepared_descendants.insert(desc_id.clone(), desc_map);
         }
-        return Ok(());
     }
-    let retained_at_or_above_floor = channel
-        .observed_sequence_digests
-        .range(next_floor..)
-        .count();
-    if retained_at_or_above_floor >= MAX_CHANNEL_OBSERVED_SEQUENCE_DIGESTS {
-        return Err(PatchError::InvalidField {
-            field: "observed_sequence_digests",
-        });
-    }
-    Ok(())
+
+    Ok(PreparedObservedSequenceDigests {
+        target: prepared_target,
+        descendants: prepared_descendants,
+    })
 }
 
 pub(super) fn resolve_channel_ancestry_with_archive(
@@ -1886,26 +1900,14 @@ pub fn promote_channel_pointer_with_archive(
         snap.catalog_sequence,
         snap.catalog_digest,
     )?;
-    let target_next_floor = snap.catalog_sequence.max(ancestry.ancestor_sequence_floor);
-    check_observed_sequence_capacity(
+    let mut prepared_observed = prepare_observed_sequence_digests(
+        channels,
         channel,
+        &descendants,
+        ancestry.ancestor_sequence_floor,
         snap.catalog_sequence,
         snap.catalog_digest,
-        target_next_floor,
     )?;
-    for desc_id in &descendants {
-        if let Some(desc_ch) = channels.get(desc_id) {
-            let desc_next_floor = desc_ch
-                .effective_sequence_floor()
-                .max(snap.catalog_sequence);
-            check_observed_sequence_capacity(
-                desc_ch,
-                snap.catalog_sequence,
-                snap.catalog_digest,
-                desc_next_floor,
-            )?;
-        }
-    }
     let waiver_index = index_verified_waivers(
         waivers,
         &channel.tenant_id,
@@ -1991,13 +1993,7 @@ pub fn promote_channel_pointer_with_archive(
         target_ch.pinned_snapshot_id = snap.snapshot_id.clone();
         target_ch.pinned_catalog_digest = Some(snap.catalog_digest);
         target_ch.pinned_catalog_sequence = snap.catalog_sequence;
-        let target_floor = target_ch.effective_sequence_floor();
-        let _ = record_sequence_digest_sliding(
-            &mut target_ch.observed_sequence_digests,
-            snap.catalog_sequence,
-            Some(snap.catalog_digest),
-            target_floor,
-        );
+        target_ch.observed_sequence_digests = prepared_observed.target;
     }
 
     let mut affected = Vec::with_capacity(1 + descendants.len());
@@ -2020,13 +2016,9 @@ pub fn promote_channel_pointer_with_archive(
             );
             desc_ch.inherited_sequence_floor = next_floor;
             desc_ch.inherited_sequence_floor_digest = next_digest;
-            let desc_floor = desc_ch.effective_sequence_floor();
-            let _ = record_sequence_digest_sliding(
-                &mut desc_ch.observed_sequence_digests,
-                snap.catalog_sequence,
-                Some(snap.catalog_digest),
-                desc_floor,
-            );
+            if let Some(next_observed) = prepared_observed.descendants.remove(&desc_id) {
+                desc_ch.observed_sequence_digests = next_observed;
+            }
             affected.push(desc_id);
         }
     }
@@ -2431,26 +2423,14 @@ pub fn rotate_channel_revocation_epoch_with_archive(
         snap.catalog_sequence,
         snap.catalog_digest,
     )?;
-    let target_next_floor = snap.catalog_sequence.max(ancestry.ancestor_sequence_floor);
-    check_observed_sequence_capacity(
+    let mut prepared_observed = prepare_observed_sequence_digests(
+        channels,
         channel,
+        &descendants,
+        ancestry.ancestor_sequence_floor,
         snap.catalog_sequence,
         snap.catalog_digest,
-        target_next_floor,
     )?;
-    for desc_id in &descendants {
-        if let Some(desc_ch) = channels.get(desc_id) {
-            let desc_next_floor = desc_ch
-                .effective_sequence_floor()
-                .max(snap.catalog_sequence);
-            check_observed_sequence_capacity(
-                desc_ch,
-                snap.catalog_sequence,
-                snap.catalog_digest,
-                desc_next_floor,
-            )?;
-        }
-    }
     let waiver_index = index_verified_waivers(
         waivers,
         &channel.tenant_id,
@@ -2669,13 +2649,7 @@ pub fn rotate_channel_revocation_epoch_with_archive(
         target_ch.pinned_snapshot_id = snap.snapshot_id.clone();
         target_ch.pinned_catalog_digest = Some(snap.catalog_digest);
         target_ch.pinned_catalog_sequence = snap.catalog_sequence;
-        let target_floor = target_ch.effective_sequence_floor();
-        let _ = record_sequence_digest_sliding(
-            &mut target_ch.observed_sequence_digests,
-            snap.catalog_sequence,
-            Some(snap.catalog_digest),
-            target_floor,
-        );
+        target_ch.observed_sequence_digests = prepared_observed.target;
     }
 
     let mut affected = Vec::with_capacity(1 + descendants.len());
@@ -2693,13 +2667,9 @@ pub fn rotate_channel_revocation_epoch_with_archive(
             desc_ch.inherited_sequence_floor = next_floor;
             desc_ch.inherited_sequence_floor_digest = next_digest;
             desc_ch.revocation_epoch = desc_ch.revocation_epoch.max(next_epoch);
-            let desc_floor = desc_ch.effective_sequence_floor();
-            let _ = record_sequence_digest_sliding(
-                &mut desc_ch.observed_sequence_digests,
-                snap.catalog_sequence,
-                Some(snap.catalog_digest),
-                desc_floor,
-            );
+            if let Some(next_observed) = prepared_observed.descendants.remove(&desc_id) {
+                desc_ch.observed_sequence_digests = next_observed;
+            }
 
             if check_revocation_union_bounds(
                 &desc_ch.revoked_artifacts,

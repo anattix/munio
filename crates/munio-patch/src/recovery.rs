@@ -248,7 +248,7 @@ pub fn encode_reversal_fixture_payload(
 ///
 /// Constructed exclusively via [`VerifiedReversalFixture::verify`] after structural validation,
 /// authorized-signer verification, and strict policy-bound co-signature verification in
-/// [`SignatureDomain::Evidence`].
+/// [`SignatureDomain::PatchReversalFixture`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedReversalFixture {
     attestation: ReversalFixtureAttestation,
@@ -257,7 +257,7 @@ pub struct VerifiedReversalFixture {
 
 impl VerifiedReversalFixture {
     /// Verify `attestation` structurally and cryptographically under `attestation.signer_id` in
-    /// [`SignatureDomain::Evidence`].
+    /// [`SignatureDomain::PatchReversalFixture`].
     ///
     /// # Errors
     ///
@@ -296,7 +296,7 @@ impl VerifiedReversalFixture {
             signer_id: &attestation.signer_id,
             expected_purpose: SignerPurpose::ReversalFixture,
             expected_payload: &payload,
-            expected_domain: SignatureDomain::Evidence,
+            expected_domain: SignatureDomain::PatchReversalFixture,
             envelope,
             authorized_signers,
             crypto,
@@ -611,7 +611,7 @@ mod tests {
             verified_at_secs,
         };
         let payload = encode_reversal_fixture_payload(&att)?;
-        let env = sign_envelope(SignatureDomain::Evidence, payload, &keys);
+        let env = sign_envelope(SignatureDomain::PatchReversalFixture, payload, &keys);
         VerifiedReversalFixture::verify(att, &env, &auth, &crypto)
     }
 
@@ -698,7 +698,11 @@ mod tests {
             verified_at_secs: 500,
         };
         let payload = encode_reversal_fixture_payload(&base)?;
-        let env = sign_envelope(SignatureDomain::Evidence, payload.clone(), &keys);
+        let env = sign_envelope(
+            SignatureDomain::PatchReversalFixture,
+            payload.clone(),
+            &keys,
+        );
 
         let verified = VerifiedReversalFixture::verify(base.clone(), &env, &auth, &crypto)?;
         assert_eq!(verified.attestation(), &base);
@@ -706,6 +710,20 @@ mod tests {
             verified.policy_decision().suite,
             munio_crypto::registry::SuiteId::Mns3Ed25519MlDsa65Slh192s
         );
+
+        // Cross-domain envelopes (including generic Evidence and PatchPauseReceipt) must be
+        // rejected even when signed by the same authorized reversal-fixture key over identical bytes.
+        for wrong_domain in [
+            SignatureDomain::Evidence,
+            SignatureDomain::PatchPauseReceipt,
+            SignatureDomain::PatchCatalogSnapshot,
+        ] {
+            let wrong_domain_env = sign_envelope(wrong_domain, payload.clone(), &keys);
+            assert!(matches!(
+                VerifiedReversalFixture::verify(base.clone(), &wrong_domain_env, &auth, &crypto),
+                Err(PatchError::CryptoPolicy(_))
+            ));
+        }
 
         // Same principal authorized only for another tenant is rejected.
         let other_tenant_auth = [AuthorizedSigner {
@@ -1248,7 +1266,7 @@ mod tests {
             purpose: SignerPurpose::ReversalFixture,
             trusted_keys: &keys,
         }];
-        let dummy_env = sign_envelope(SignatureDomain::Evidence, Vec::new(), &keys);
+        let dummy_env = sign_envelope(SignatureDomain::PatchReversalFixture, Vec::new(), &keys);
 
         let exact_fixture_id = "f".repeat(MAX_REVERSAL_FIXTURE_ID_BYTES);
         let exact_profile_id = "p".repeat(MAX_SUPPORT_PROFILE_ID_BYTES);

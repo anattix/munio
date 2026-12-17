@@ -288,9 +288,12 @@ pub fn import_offline_catalog_bundle(
 /// an archived revocation checkpoint.
 ///
 /// Cryptographic verification of the outer bundle co-signature and embedded snapshot co-signature
-/// runs strictly **before** channel-state-dependent existence, tenant, quarantine, target-channel,
-/// digest, sequence-rollback, revocation-archive, and expiration checks so forged bundles cannot
-/// probe channel state, tenant ownership, quarantine status, or sequence floors via state errors.
+/// runs strictly **before** target-channel matching and channel-state-dependent existence, tenant,
+/// quarantine, digest, sequence-rollback, revocation-archive, and expiration checks so forged
+/// bundles cannot probe channel state, tenant ownership, quarantine status, or sequence floors via
+/// state errors. Immediately after authentication succeeds, `bundle.target_channel_id` is checked
+/// against `channel_id` before any channel lookup or revocation-archive read so cross-channel
+/// bundle confusion fails closed immediately as [`PatchError::OfflineBundleChannelMismatch`].
 ///
 /// # Errors
 ///
@@ -344,6 +347,13 @@ pub fn import_offline_catalog_bundle_with_archive(
     )?;
     let snap = verified_snapshot.snapshot();
 
+    if bundle.target_channel_id != channel_id {
+        return Err(PatchError::OfflineBundleChannelMismatch {
+            bundle_channel_id: bundle.target_channel_id,
+            target_channel_id: channel_id.to_owned(),
+        });
+    }
+
     let ancestry = resolve_channel_ancestry_with_archive(channels, channel_id, revocation_archive)?;
     let Some(channel) = channels.get(channel_id) else {
         return Err(PatchError::ChannelNotFound {
@@ -359,12 +369,6 @@ pub fn import_offline_catalog_bundle_with_archive(
         });
     }
 
-    if bundle.target_channel_id != channel.channel_id {
-        return Err(PatchError::OfflineBundleChannelMismatch {
-            bundle_channel_id: bundle.target_channel_id,
-            target_channel_id: channel.channel_id.clone(),
-        });
-    }
     if bundle.declared_catalog_digest != snap.catalog_digest {
         return Err(PatchError::CatalogDigestMismatch);
     }

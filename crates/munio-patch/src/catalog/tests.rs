@@ -11934,3 +11934,283 @@ fn sliding_digest_window_preserves_floor_and_rotation_checks_digest_subset_indep
     );
     Ok(())
 }
+
+#[test]
+fn import_offline_catalog_bundle_rejects_channel_mismatch_before_channel_lookup_or_archive_reads()
+-> Result<(), PatchError> {
+    struct AlwaysFailingArchive;
+    impl DurableRevocationArchive for AlwaysFailingArchive {
+        fn archive_id(&self) -> &str {
+            "failing-archive"
+        }
+
+        fn checkpoint(
+            &self,
+            _tenant_id: &TenantId,
+            _channel_id: &str,
+        ) -> Result<Option<RevocationArchiveCheckpoint>, PatchError> {
+            Err(PatchError::RevocationArchiveFailed {
+                reason: "archive must not be consulted when bundle target channel mismatches",
+            })
+        }
+
+        fn export_revocations(
+            &self,
+            _tenant_id: &TenantId,
+            _channel_id: &str,
+        ) -> Result<Option<RevocationArchiveSnapshot>, PatchError> {
+            Err(PatchError::RevocationArchiveFailed {
+                reason: "archive must not be consulted when bundle target channel mismatches",
+            })
+        }
+
+        fn commit_revocations(
+            &self,
+            _tenant_id: &TenantId,
+            _channel_id: &str,
+            _expected_previous: Option<&RevocationArchiveCheckpoint>,
+            _revoked_artifacts: &BTreeSet<String>,
+            _revoked_content_digests: &BTreeSet<Sha256Digest>,
+        ) -> Result<RevocationArchiveCheckpoint, PatchError> {
+            Err(PatchError::RevocationArchiveFailed {
+                reason: "archive must not be consulted when bundle target channel mismatches",
+            })
+        }
+    }
+
+    let t = tenant();
+    let cat_signer = principal("svc:catalog-signer")?;
+    let bundle_signer = principal("svc:offline-bundle-signer")?;
+    let cat_keys = signer_keys("cat", 0x41);
+    let bundle_keys = signer_keys("bundle", 0x42);
+    let verifier = DeterministicPatchVerifier;
+    let crypto = test_crypto_context(&verifier);
+    let auth_cat = [AuthorizedSigner {
+        tenant_id: &t,
+        principal_id: &cat_signer,
+        purpose: SignerPurpose::CatalogSnapshot,
+        trusted_keys: &cat_keys,
+    }];
+    let auth_bundle = [AuthorizedSigner {
+        tenant_id: &t,
+        principal_id: &bundle_signer,
+        purpose: SignerPurpose::OfflineBundle,
+        trusted_keys: &bundle_keys,
+    }];
+
+    let mut snap = build_snapshot(vec![sample_artifact(
+        "pkg-off-prec",
+        "openssl",
+        "1.0.0",
+        5_000,
+    )])?;
+    snap.snapshot_id = String::from("snap-off-prec");
+    snap.catalog_sequence = 1;
+    snap.expires_at_secs = 20_000;
+    snap.signer_id = cat_signer.clone();
+    snap.catalog_digest = compute_catalog_snapshot_digest(&snap)?;
+    let snap_env = sign_envelope(
+        SignatureDomain::PatchCatalogSnapshot,
+        encode_catalog_snapshot_payload(&snap)?,
+        &cat_keys,
+    );
+    let bundle_env = sign_envelope(
+        SignatureDomain::PatchOfflineBundle,
+        encode_offline_bundle_payload(
+            &t,
+            "canary",
+            &snap.snapshot_id,
+            snap.catalog_sequence,
+            snap.expires_at_secs,
+            &snap.catalog_digest,
+            &bundle_signer,
+        )?,
+        &bundle_keys,
+    );
+    let canary_bundle = OfflineCatalogBundle {
+        target_channel_id: String::from("canary"),
+        catalog_sequence: snap.catalog_sequence,
+        expires_at_secs: snap.expires_at_secs,
+        declared_catalog_digest: snap.catalog_digest,
+        bundle_signer_id: bundle_signer.clone(),
+        bundle_envelope: bundle_env,
+        snapshot_envelope: snap_env,
+        snapshot: snap,
+    };
+
+    let ctx = OfflineBundleImportContext {
+        authorized_bundle_signers: &auth_bundle,
+        authorized_catalog_signers: &auth_cat,
+        crypto: &crypto,
+        now_secs: 10_000,
+        waivers: &[],
+    };
+
+    // 1. Missing target channel in map -> still reports OfflineBundleChannelMismatch.
+    let empty_channels = BTreeMap::new();
+    assert_eq!(
+        import_offline_catalog_bundle_with_archive(
+            &t,
+            &empty_channels,
+            "prod",
+            canary_bundle.clone(),
+            &ctx,
+            Some(&AlwaysFailingArchive),
+        ),
+        Err(PatchError::OfflineBundleChannelMismatch {
+            bundle_channel_id: String::from("canary"),
+            target_channel_id: String::from("prod"),
+        })
+    );
+
+    // 2. Quarantined target channel with failing durable archive -> still reports
+    //    OfflineBundleChannelMismatch without probing archive or exposing quarantine status.
+    let mut prod_ch = ReleaseChannel::new("prod", t.clone(), 0)?;
+    prod_ch.revocation_quarantined = true;
+    let prod_channels = BTreeMap::from([(String::from("prod"), prod_ch)]);
+    assert_eq!(
+        import_offline_catalog_bundle_with_archive(
+            &t,
+            &prod_channels,
+            "prod",
+            canary_bundle.clone(),
+            &ctx,
+            Some(&AlwaysFailingArchive),
+        ),
+        Err(PatchError::OfflineBundleChannelMismatch {
+            bundle_channel_id: String::from("canary"),
+            target_channel_id: String::from("prod"),
+        })
+    );
+
+    // 3. Forged bundle signature still fails authentication before channel mismatch is reported.
+    let mut forged = canary_bundle;
+    forged.bundle_envelope.components[0].signature[0] ^= 0xFF;
+    assert!(matches!(
+        import_offline_catalog_bundle_with_archive(
+            &t,
+            &empty_channels,
+            "prod",
+            forged,
+            &ctx,
+            Some(&AlwaysFailingArchive),
+        ),
+        Err(PatchError::CryptoPolicy(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn observed_sequence_digests_preparation_is_atomic_at_exact_window_capacity()
+-> Result<(), PatchError> {
+    let t = tenant();
+    let cat_signer = principal("svc:catalog-signer")?;
+    let cat_keys = signer_keys("cat", 0x61);
+    let verifier = DeterministicPatchVerifier;
+    let crypto = test_crypto_context(&verifier);
+    let auth_cat = [AuthorizedSigner {
+        tenant_id: &t,
+        principal_id: &cat_signer,
+        purpose: SignerPurpose::CatalogSnapshot,
+        trusted_keys: &cat_keys,
+    }];
+
+    // Build a parent -> child hierarchy where child already has MAX_CHANNEL_OBSERVED_SEQUENCE_DIGESTS
+    // distinct sequence entries all at or above the candidate promotion sequence (seq 2), so
+    // promoting parent to seq 2 must fail closed atomically without mutating parent or child.
+    let parent = ReleaseChannel::new("canary", t.clone(), 0)?;
+    let mut child = ReleaseChannel::new("prod", t.clone(), 0)?;
+    child.parent_channel_id = Some(String::from("canary"));
+    for offset in 0..MAX_CHANNEL_OBSERVED_SEQUENCE_DIGESTS {
+        let seq = 100 + u64::try_from(offset).unwrap_or(0);
+        let dig = munio_crypto::digest::sha256(&seq.to_be_bytes());
+        child.observed_sequence_digests.insert(seq, dig);
+    }
+    let mut channels = BTreeMap::from([
+        (String::from("canary"), parent),
+        (String::from("prod"), child),
+    ]);
+    let snapshot_before = channels.clone();
+
+    let mut snap_raw = build_snapshot(vec![sample_artifact(
+        "pkg-cap-2",
+        "openssl",
+        "1.0.0",
+        5_000,
+    )])?;
+    snap_raw.snapshot_id = String::from("snap-cap-2");
+    snap_raw.catalog_sequence = 2;
+    snap_raw.expires_at_secs = 20_000;
+    snap_raw.signer_id = cat_signer.clone();
+    snap_raw.catalog_digest = compute_catalog_snapshot_digest(&snap_raw)?;
+    let snap_env = sign_envelope(
+        SignatureDomain::PatchCatalogSnapshot,
+        encode_catalog_snapshot_payload(&snap_raw)?,
+        &cat_keys,
+    );
+    let verified_snap = VerifiedCatalogSnapshot::verify(snap_raw, &snap_env, &auth_cat, &crypto)?;
+
+    assert_eq!(
+        promote_channel_pointer_with_archive(
+            &mut channels,
+            "canary",
+            &verified_snap,
+            10_000,
+            &[],
+            None,
+        ),
+        Err(PatchError::InvalidField {
+            field: "observed_sequence_digests",
+        })
+    );
+    assert_eq!(channels, snapshot_before);
+
+    let empty_arts = BTreeSet::new();
+    let empty_digs = BTreeSet::new();
+    assert_eq!(
+        rotate_channel_revocation_epoch_with_archive(
+            &mut channels,
+            "canary",
+            &verified_snap,
+            10_000,
+            &[],
+            &empty_arts,
+            &empty_digs,
+            None,
+        ),
+        Err(PatchError::InvalidField {
+            field: "observed_sequence_digests",
+        })
+    );
+    assert_eq!(channels, snapshot_before);
+
+    // Replace the highest entry with an older entry strictly below seq 2 (seq 1): sliding eviction
+    // drops seq 1 and both parent and child commit seq 2 cleanly at exact capacity.
+    if let Some(child_ch) = channels.get_mut("prod") {
+        let _ = child_ch.observed_sequence_digests.pop_last();
+        child_ch
+            .observed_sequence_digests
+            .insert(1, munio_crypto::digest::sha256(b"older-seq-1"));
+    }
+    let affected = promote_channel_pointer_with_archive(
+        &mut channels,
+        "canary",
+        &verified_snap,
+        10_000,
+        &[],
+        None,
+    )?;
+    assert_eq!(affected, vec![String::from("canary"), String::from("prod")]);
+    if let Some(child_ch) = channels.get("prod") {
+        assert_eq!(
+            child_ch.observed_sequence_digests.len(),
+            MAX_CHANNEL_OBSERVED_SEQUENCE_DIGESTS
+        );
+        assert!(!child_ch.observed_sequence_digests.contains_key(&1));
+        assert_eq!(
+            child_ch.observed_sequence_digests.get(&2),
+            Some(&verified_snap.snapshot().catalog_digest)
+        );
+    }
+    Ok(())
+}

@@ -132,6 +132,7 @@ dependencies = [
  "munio-crypto",
  "munio-evidence",
  "munio-kernel",
+ "munio-patch",
 ]
 
 [[package]]

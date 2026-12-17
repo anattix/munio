@@ -938,20 +938,23 @@ impl EndpointExecutionLedger {
     }
 
     /// Configure an explicit positive maximum number of distinct tenants whose
-    /// [`DurableFloorAnchorCheckpoint`] entries may be pinned or restored in this ledger.
+    /// [`DurableFloorAnchorCheckpoint`] entries may be pinned, observed, or restored in this
+    /// ledger.
     ///
     /// # Errors
     ///
     /// Returns [`PatchError::InvalidField`] if `max_anchored_tenants == 0` or is smaller than the
-    /// number of tenant anchor checkpoints already recorded in this ledger.
+    /// unified number of distinct tenants tracked across pinned and read-observed anchor
+    /// checkpoints in this ledger, or [`PatchError::RetiredCampaignArchiveFailed`] if the anchor
+    /// cache lock is poisoned.
     pub fn with_max_anchored_tenants(
         mut self,
         max_anchored_tenants: usize,
     ) -> Result<Self, PatchError> {
-        if max_anchored_tenants == 0
-            || max_anchored_tenants < self.durable_floor_anchor_checkpoints.len()
-            || max_anchored_tenants < self.verified_anchor_floor_cache.observed_len()
-        {
+        let tracked = self
+            .verified_anchor_floor_cache
+            .tracked_tenant_count(&self.durable_floor_anchor_checkpoints)?;
+        if max_anchored_tenants == 0 || max_anchored_tenants < tracked {
             return Err(PatchError::InvalidField {
                 field: "max_anchored_tenants",
             });

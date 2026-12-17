@@ -120,7 +120,7 @@ fn valid_recovery_for_tenant_and_digest(
         verified_at_secs: 900,
     };
     let env = sign_envelope(
-        SignatureDomain::Evidence,
+        SignatureDomain::PatchReversalFixture,
         encode_reversal_fixture_payload(&att)?,
         &keys,
     );
@@ -290,7 +290,7 @@ fn verify_pause_receipt(receipt: PauseReceipt) -> Result<VerifiedPauseReceipt, P
         trusted_keys: &keys,
     }];
     let payload = encode_pause_receipt_payload(&receipt)?;
-    let env = sign_envelope(SignatureDomain::Evidence, payload, &keys);
+    let env = sign_envelope(SignatureDomain::PatchPauseReceipt, payload, &keys);
     VerifiedPauseReceipt::verify(receipt, &env, &authorized, &crypto)
 }
 
@@ -2645,8 +2645,9 @@ fn campaign_validation_and_pause_halt_error_branches_fail_closed() -> Result<(),
         Err(PatchError::WeakChallengeNonce)
     );
 
-    // Cross-schema signature confusion and signer-purpose isolation inside
-    // SignatureDomain::Evidence fail closed.
+    // Cross-domain signature confusion and signer-purpose isolation across dedicated
+    // SignatureDomain::PatchPauseReceipt, SignatureDomain::PatchReversalFixture, and
+    // SignatureDomain::Evidence domains fail closed.
     let verifier = DeterministicPatchVerifier;
     let crypto = test_crypto_context(&verifier);
     let t = tenant();
@@ -2674,11 +2675,23 @@ fn campaign_validation_and_pause_halt_error_branches_fail_closed() -> Result<(),
         issued_at_secs: 1_000,
         nonce: String::from(NONCE_A),
     };
+    let receipt_payload = encode_pause_receipt_payload(&receipt)?;
     let receipt_env = sign_envelope(
-        SignatureDomain::Evidence,
-        encode_pause_receipt_payload(&receipt)?,
+        SignatureDomain::PatchPauseReceipt,
+        receipt_payload.clone(),
         &shared_keys,
     );
+    let receipt_in_evidence =
+        sign_envelope(SignatureDomain::Evidence, receipt_payload, &shared_keys);
+    assert!(matches!(
+        VerifiedPauseReceipt::verify(
+            receipt.clone(),
+            &receipt_in_evidence,
+            &receipt_auth,
+            &crypto
+        ),
+        Err(PatchError::CryptoPolicy(_))
+    ));
     let fixture_att = ReversalFixtureAttestation {
         tenant_id: t.clone(),
         fixture_id: String::from("rev-cross"),
@@ -2689,15 +2702,27 @@ fn campaign_validation_and_pause_halt_error_branches_fail_closed() -> Result<(),
         signer_id: ep1_signer.clone(),
         verified_at_secs: 1_000,
     };
+    let fixture_payload = encode_reversal_fixture_payload(&fixture_att)?;
     assert_eq!(
         VerifiedReversalFixture::verify(fixture_att.clone(), &receipt_env, &fixture_auth, &crypto),
         Err(PatchError::UnverifiedCatalogSignature)
     );
     let fixture_env = sign_envelope(
-        SignatureDomain::Evidence,
-        encode_reversal_fixture_payload(&fixture_att)?,
+        SignatureDomain::PatchReversalFixture,
+        fixture_payload.clone(),
         &shared_keys,
     );
+    let fixture_in_evidence =
+        sign_envelope(SignatureDomain::Evidence, fixture_payload, &shared_keys);
+    assert!(matches!(
+        VerifiedReversalFixture::verify(
+            fixture_att.clone(),
+            &fixture_in_evidence,
+            &fixture_auth,
+            &crypto
+        ),
+        Err(PatchError::CryptoPolicy(_))
+    ));
     assert_eq!(
         VerifiedPauseReceipt::verify(receipt.clone(), &fixture_env, &receipt_auth, &crypto),
         Err(PatchError::UnverifiedCatalogSignature)
@@ -9203,7 +9228,7 @@ fn campaign_structural_digest_binds_rollout_and_rejects_conflicting_revisions()
             verified_at_secs: 900,
         };
         let payload = encode_reversal_fixture_payload(&att)?;
-        let env = sign_envelope(SignatureDomain::Evidence, payload, &keys);
+        let env = sign_envelope(SignatureDomain::PatchReversalFixture, payload, &keys);
         let verified = VerifiedReversalFixture::verify(att, &env, &authorized, &crypto)?;
         Ok(RecoveryPlan {
             class: RecoveryClass::TestedReversal,
@@ -13622,16 +13647,20 @@ fn anchor_coverage_pins_checkpoint_before_discarding_local_continuity() -> Resul
         Err(PatchError::CampaignRevisionRetired { .. })
     ));
 
-    // When max_anchored_tenants is saturated by another tenant, unrecorded coverage for `t`
-    // MUST NOT discard local continuity; it retains a local reclaimed_watermarks floor instead.
+    // When max_anchored_tenants is saturated by another tenant, observing an additional
+    // anchored tenant fails closed rather than silently dropping checkpoint continuity, while an
+    // unanchored tenant (no checkpoint in the anchor) still reclaims into local
+    // reclaimed_watermarks without consuming an anchored-tenant slot.
+    let t_unanchored = TenantId::from_bytes([0x33; 16]);
     let anchor_cap = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
         "anchor-cap",
     )?);
     let _ = anchor_cap.seal_reclaimed_floors(&t2, &[(String::from("camp-t2"), 2)])?;
-    let _ = anchor_cap.seal_reclaimed_floors(&t, &[(String::from("camp-unpinned"), 4)])?;
+    let _ = anchor_cap.seal_reclaimed_floors(&t, &[(String::from("camp-anchored-extra"), 4)])?;
     let archive_cap = Arc::new(TestRetiredArchive::new());
     archive_cap.insert(t2.clone(), "camp-t2", 2);
-    archive_cap.insert(t.clone(), "camp-unpinned", 4);
+    archive_cap.insert(t.clone(), "camp-anchored-extra", 4);
+    archive_cap.insert(t_unanchored.clone(), "camp-local", 6);
     let mut bounded = EndpointExecutionLedger::new()
         .with_max_anchored_tenants(1)?
         .with_retired_campaign_archive(Arc::clone(&archive_cap) as Arc<dyn RetiredCampaignArchive>)?
@@ -13642,19 +13671,40 @@ fn anchor_coverage_pins_checkpoint_before_discarding_local_continuity() -> Resul
         Some(2)
     );
     assert_eq!(bounded.anchored_tenant_count(), 1);
+    assert_eq!(bounded.tracked_anchored_tenant_count(), 1);
     assert_eq!(
         bounded.last_watermark_persistence_outcome(),
         WatermarkPersistenceOutcome::CoveredByDurableAnchor
     );
-    // Now reclaim for unrecorded tenant `t`: cannot pin checkpoint, so retains local floor!
-    bounded.record_retired_revision_high_water_mark(t.clone(), "camp-unpinned", 4)?;
+    // Reclaiming for a second anchored tenant `t` fails closed at max_anchored_tenants == 1
+    // without removing `t`'s in-memory retired marker.
+    bounded.record_retired_revision_high_water_mark(t.clone(), "camp-anchored-extra", 4)?;
     assert_eq!(
-        bounded.reclaim_archived_retired_markers(&[(t.clone(), String::from("camp-unpinned"))])?,
-        1
+        bounded
+            .reclaim_archived_retired_markers(&[(t.clone(), String::from("camp-anchored-extra"))]),
+        Err(PatchError::ExecutionLedgerCapacityExceeded { max_entries: 1 })
+    );
+    assert_eq!(
+        bounded.retired_revision_high_water_mark(&t, "camp-anchored-extra"),
+        Some(4)
     );
     assert_eq!(bounded.durable_floor_anchor_checkpoint(&t), None);
+    assert_eq!(bounded.tracked_anchored_tenant_count(), 1);
+
+    // An unanchored tenant (no checkpoint in anchor_cap) still reclaims cleanly into local
+    // reclaimed_watermarks without consuming an anchored-tenant slot.
+    bounded.record_retired_revision_high_water_mark(t_unanchored.clone(), "camp-local", 6)?;
+    assert_eq!(
+        bounded.reclaim_archived_retired_markers(&[(
+            t_unanchored.clone(),
+            String::from("camp-local")
+        )])?,
+        1
+    );
+    assert_eq!(bounded.durable_floor_anchor_checkpoint(&t_unanchored), None);
     assert_eq!(bounded.reclaimed_watermark_count(), 1);
-    assert_eq!(bounded.tenant_reclaimed_watermark_count(&t), 1);
+    assert_eq!(bounded.tenant_reclaimed_watermark_count(&t_unanchored), 1);
+    assert_eq!(bounded.tracked_anchored_tenant_count(), 1);
     Ok(())
 }
 
@@ -13981,14 +14031,27 @@ fn verified_anchor_floor_cache_and_exact_anchored_tenant_boundaries() -> Result<
     let cp_a3 = anchor_a.seal_reclaimed_floors(&t3, &[(String::from("c3"), 40)])?;
     let cp_b1 = anchor_b.seal_reclaimed_floors(&t1, &[(String::from("c1"), 5)])?;
 
-    // 1. Direct VerifiedAnchorFloorCache clear(), eviction, and anchor_id regression separation.
+    // 1. Direct VerifiedAnchorFloorCache clear(), fail-closed capacity, and anchor_id regression
+    //    separation.
+    let no_pinned = BTreeMap::new();
     let cache = VerifiedAnchorFloorCache::new();
+    assert_eq!(
+        cache.insert_verified(
+            &t1,
+            cp_a1_g2.clone(),
+            BTreeMap::from([(String::from("c1"), 20)]),
+            &no_pinned,
+            0,
+        ),
+        Err(PatchError::ExecutionLedgerCapacityExceeded { max_entries: 0 })
+    );
     cache.insert_verified(
         &t1,
         cp_a1_g2.clone(),
         BTreeMap::from([(String::from("c1"), 20)]),
+        &no_pinned,
         2,
-    );
+    )?;
     assert_eq!(
         cache.lookup_verified_floor(&t1, &cp_a1_g2, "c1")?,
         Some(Some(20))
@@ -14006,8 +14069,9 @@ fn verified_anchor_floor_cache_and_exact_anchored_tenant_boundaries() -> Result<
         &t1,
         cp_a1_g2.clone(),
         BTreeMap::from([(String::from("c1"), 21)]),
+        &no_pinned,
         2,
-    );
+    )?;
     assert_eq!(
         cache.lookup_verified_floor(&t1, &cp_a1_g2, "c1")?,
         Some(Some(21))
@@ -14017,13 +14081,34 @@ fn verified_anchor_floor_cache_and_exact_anchored_tenant_boundaries() -> Result<
         &t2,
         cp_a2.clone(),
         BTreeMap::from([(String::from("c2"), 30)]),
+        &no_pinned,
         2,
-    );
+    )?;
     cache.insert_verified(
         &t2,
         cp_a2.clone(),
         BTreeMap::from([(String::from("c2"), 31)]),
+        &no_pinned,
         2,
+    )?;
+    assert_eq!(
+        cache.lookup_verified_floor(&t1, &cp_a1_g2, "c1")?,
+        Some(Some(21))
+    );
+    assert_eq!(
+        cache.lookup_verified_floor(&t2, &cp_a2, "c2")?,
+        Some(Some(31))
+    );
+    // Inserting a 3rd distinct tenant at cap 2 fails closed without evicting t1 or t2.
+    assert_eq!(
+        cache.insert_verified(
+            &t3,
+            cp_a3.clone(),
+            BTreeMap::from([(String::from("c3"), 40)]),
+            &no_pinned,
+            2,
+        ),
+        Err(PatchError::ExecutionLedgerCapacityExceeded { max_entries: 2 })
     );
     assert_eq!(
         cache.lookup_verified_floor(&t1, &cp_a1_g2, "c1")?,
@@ -14033,27 +14118,13 @@ fn verified_anchor_floor_cache_and_exact_anchored_tenant_boundaries() -> Result<
         cache.lookup_verified_floor(&t2, &cp_a2, "c2")?,
         Some(Some(31))
     );
-    // Inserting a 3rd distinct tenant at cap 2 evicts the first (t1).
-    cache.insert_verified(
-        &t3,
-        cp_a3.clone(),
-        BTreeMap::from([(String::from("c3"), 40)]),
-        2,
-    );
-    assert_eq!(cache.lookup_verified_floor(&t1, &cp_a1_g2, "c1")?, None);
-    assert_eq!(
-        cache.lookup_verified_floor(&t2, &cp_a2, "c2")?,
-        Some(Some(31))
-    );
-    assert_eq!(
-        cache.lookup_verified_floor(&t3, &cp_a3, "c3")?,
-        Some(Some(40))
-    );
+    assert_eq!(cache.lookup_verified_floor(&t3, &cp_a3, "c3")?, None);
+    assert_eq!(cache.observed_checkpoint(&t3), None);
     // clear_floor_entries() removes cached floor maps while preserving observed checkpoints;
     // clear_all() removes both.
     cache.clear_floor_entries();
+    assert_eq!(cache.lookup_verified_floor(&t1, &cp_a1_g2, "c1")?, None);
     assert_eq!(cache.lookup_verified_floor(&t2, &cp_a2, "c2")?, None);
-    assert_eq!(cache.lookup_verified_floor(&t3, &cp_a3, "c3")?, None);
     assert_eq!(cache.observed_checkpoint(&t1), Some(cp_a1_g2.clone()));
     assert_eq!(cache.observed_checkpoint(&t2), Some(cp_a2.clone()));
     cache.clear_all();
@@ -14108,16 +14179,18 @@ fn verified_anchor_floor_cache_and_exact_anchored_tenant_boundaries() -> Result<
     assert_eq!(same_ledger.reclaimed_watermark_count(), 0);
 
     // 4. Preflight capacity at exact max_anchored_tenants boundary (1/1 pinned by t1):
-    //    unpinned t2 with a full reclaimed watermark slot cannot rely on anchor pinning
-    //    even when the anchor covers (t2, "c-target") >= observed_hwm.
+    //    (a) anchored tenant t2 fails closed with ExecutionLedgerCapacityExceeded rather than
+    //        silently exceeding the unified anchored-tenant cap;
+    //    (b) unanchored tenant t3 with a full reclaimed watermark slot hits its per-tenant quota.
     let anchor_preflight = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
         "anchor-preflight",
     )?);
     let cp_pf_t1 = anchor_preflight.seal_reclaimed_floors(&t1, &[(String::from("c1"), 2)])?;
     let _ = anchor_preflight.seal_reclaimed_floors(&t2, &[(String::from("c-target"), 5)])?;
     let archive_pf = Arc::new(TestRetiredArchive::new());
-    archive_pf.insert(t2.clone(), "c-other", 1);
     archive_pf.insert(t2.clone(), "c-target", 5);
+    archive_pf.insert(t3.clone(), "c-other", 1);
+    archive_pf.insert(t3.clone(), "c-local-target", 5);
 
     let mut pf_snap = RetiredMarkersSnapshot::default();
     pf_snap
@@ -14131,10 +14204,11 @@ fn verified_anchor_floor_cache_and_exact_anchored_tenant_boundaries() -> Result<
             Arc::clone(&anchor_preflight) as Arc<dyn DurableRetiredFloorAnchor>
         )?;
     let _ = pf_ledger.restore_retired_markers(&pf_snap)?;
-    // Fill t2's sole reclaimed watermark slot with c-other (not in anchor).
-    pf_ledger.record_retired_revision_high_water_mark(t2.clone(), "c-other", 1)?;
-    let _ = pf_ledger.reclaim_archived_retired_markers(&[(t2.clone(), String::from("c-other"))])?;
+    // Fill unanchored t3's sole reclaimed watermark slot with c-other (not in anchor).
+    pf_ledger.record_retired_revision_high_water_mark(t3.clone(), "c-other", 1)?;
+    let _ = pf_ledger.reclaim_archived_retired_markers(&[(t3.clone(), String::from("c-other"))])?;
     assert_eq!(pf_ledger.anchored_tenant_count(), 1);
+    assert_eq!(pf_ledger.tracked_anchored_tenant_count(), 1);
     assert_eq!(pf_ledger.reclaimed_watermark_count(), 1);
 
     let mut t2_camp = CampaignRevision::new(CampaignRevisionSpec {
@@ -14160,6 +14234,32 @@ fn verified_anchor_floor_cache_and_exact_anchored_tenant_boundaries() -> Result<
     t2_camp.activate()?;
     assert_eq!(
         pf_ledger.admit_campaign(&t2_camp, 1),
+        Err(PatchError::ExecutionLedgerCapacityExceeded { max_entries: 1 })
+    );
+
+    let mut t3_camp = CampaignRevision::new(CampaignRevisionSpec {
+        campaign_id: String::from("c-local-target"),
+        revision: 6,
+        tenant_id: t3.clone(),
+        catalog_snapshot_id: String::from("snap-1"),
+        artifact_ids: BTreeSet::from([String::from("pkg-1")]),
+        content_digest: default_content_digest(),
+        recovery_plan: valid_recovery_for_tenant_and_digest(t3, None, default_content_digest())?,
+        ring_specs: vec![RingBuildSpec {
+            template: RingTemplate {
+                name: String::from("r0"),
+                gate_policy: gate_policy(),
+                default_window_revision_id: String::from("w1"),
+                default_window_registry_digest: Sha256Digest::from_bytes([0xbb; 32]),
+            },
+            wave_cohorts: vec![cohort_with_digest(&["ep-1"])?],
+        }],
+        strict_stop: true,
+        now_secs: 1_000,
+    })?;
+    t3_camp.activate()?;
+    assert_eq!(
+        pf_ledger.admit_campaign(&t3_camp, 1),
         Err(PatchError::TenantExecutionLedgerQuotaExceeded {
             max_entries_per_tenant: 1,
         })
@@ -14537,8 +14637,8 @@ fn observed_anchor_checkpoints_survive_clone_and_floor_cache_eviction_on_read_on
         Err(PatchError::RetiredCampaignArchiveFailed { .. })
     ));
 
-    // Exercise floor cache eviction pressure (and a 3rd unpinned tenant beyond max_anchored_tenants)
-    // and confirm observed checkpoint continuity for t1 is never evicted and still catches rollback.
+    // A 3rd anchored tenant beyond max_anchored_tenants == 2 must fail closed rather than
+    // silently dropping its observed checkpoint or evicting t1/t2 continuity.
     if let Ok(mut guard) = anchor.forced_checkpoint.lock() {
         *guard = None;
     }
@@ -14549,7 +14649,11 @@ fn observed_anchor_checkpoints_survive_clone_and_floor_cache_eviction_on_read_on
     archive.insert(t3.clone(), "camp-t3", 1);
     let camp_t3 =
         build_active_campaign_with_params("camp-t3", 2, t3, default_content_digest(), &["ep-1"])?;
-    let _ = ledger.check_not_retired(&camp_t3)?;
+    assert_eq!(
+        ledger.check_not_retired(&camp_t3),
+        Err(PatchError::ExecutionLedgerCapacityExceeded { max_entries: 2 })
+    );
+    assert_eq!(ledger.tracked_anchored_tenant_count(), 2);
 
     for i in 0..80u32 {
         let cname = format!("camp-cycle-{i}");
@@ -14761,32 +14865,63 @@ fn anchor_checkpoint_merge_cache_export_migration_and_safety_stop_boundaries()
     );
 
     // 2. VerifiedAnchorFloorCache::observe_verified_checkpoint enforces anchor identity,
-    //    strictly increasing generation, and exact max_entries capacity.
+    //    monotonic generation, fail-closed errors, and unified pinned + observed capacity.
+    let no_pinned = BTreeMap::new();
     let cache = VerifiedAnchorFloorCache::new();
-    cache.observe_verified_checkpoint(&t1, cp_a2.clone(), 1);
+    cache.observe_verified_checkpoint(&t1, cp_a2.clone(), &no_pinned, 1)?;
     assert_eq!(cache.observed_len(), 1);
     assert_eq!(cache.observed_checkpoint(&t1), Some(cp_a2.clone()));
 
-    // At capacity (len == max_entries == 1), a distinct tenant must not be inserted.
-    cache.observe_verified_checkpoint(&t2, mk_cp("anchor-a", 1, 0x21, 0x22), 1);
+    // At capacity (len == max_entries == 1), a distinct tenant fails closed.
+    assert_eq!(
+        cache.observe_verified_checkpoint(&t2, mk_cp("anchor-a", 1, 0x21, 0x22), &no_pinned, 1),
+        Err(PatchError::ExecutionLedgerCapacityExceeded { max_entries: 1 })
+    );
     assert_eq!(cache.observed_len(), 1);
     assert_eq!(cache.observed_checkpoint(&t2), None);
 
-    // Different anchor_id with higher generation must not overwrite existing tenant checkpoint.
-    cache.observe_verified_checkpoint(&t1, mk_cp("anchor-b", 5, 0x41, 0x42), 1);
-    assert_eq!(cache.observed_checkpoint(&t1), Some(cp_a2.clone()));
-
-    // Same anchor_id with lower generation must not regress existing tenant checkpoint.
-    cache.observe_verified_checkpoint(&t1, mk_cp("anchor-a", 1, 0x01, 0x02), 1);
-    assert_eq!(cache.observed_checkpoint(&t1), Some(cp_a2.clone()));
-
-    // Same anchor_id and equal generation with different digest must not overwrite existing.
-    cache.observe_verified_checkpoint(&t1, cp_a2_diverged.clone(), 1);
-    assert_eq!(cache.observed_checkpoint(&t1), Some(cp_a2.clone()));
-
-    // Same anchor_id with strictly higher generation updates the observed checkpoint.
+    // Unified pinned + observed capacity: even with an empty observed map, a pinned tenant t1
+    // occupies the sole slot under max_entries == 1, so observing t2 fails closed.
+    let pinned_t1 = BTreeMap::from([(t1.clone(), cp_a2.clone())]);
+    let empty_cache = VerifiedAnchorFloorCache::new();
+    assert_eq!(
+        empty_cache.observe_verified_checkpoint(
+            &t2,
+            mk_cp("anchor-a", 1, 0x21, 0x22),
+            &pinned_t1,
+            1
+        ),
+        Err(PatchError::ExecutionLedgerCapacityExceeded { max_entries: 1 })
+    );
+    // Observing the already-pinned tenant t1 at higher generation succeeds within the same slot.
     let cp_a3 = mk_cp("anchor-a", 3, 0x51, 0x52);
-    cache.observe_verified_checkpoint(&t1, cp_a3.clone(), 1);
+    empty_cache.observe_verified_checkpoint(&t1, cp_a3.clone(), &pinned_t1, 1)?;
+    assert_eq!(empty_cache.tracked_tenant_count(&pinned_t1)?, 1);
+
+    // Different anchor_id with higher generation fails closed without overwriting.
+    assert!(matches!(
+        cache.observe_verified_checkpoint(&t1, mk_cp("anchor-b", 5, 0x41, 0x42), &no_pinned, 1),
+        Err(PatchError::RetiredCampaignArchiveFailed { .. })
+    ));
+    assert_eq!(cache.observed_checkpoint(&t1), Some(cp_a2.clone()));
+
+    // Same anchor_id with lower generation fails closed without regressing.
+    assert!(matches!(
+        cache.observe_verified_checkpoint(&t1, mk_cp("anchor-a", 1, 0x01, 0x02), &no_pinned, 1),
+        Err(PatchError::RetiredCampaignArchiveFailed { .. })
+    ));
+    assert_eq!(cache.observed_checkpoint(&t1), Some(cp_a2.clone()));
+
+    // Same anchor_id and equal generation with different digest fails closed without overwriting.
+    assert!(matches!(
+        cache.observe_verified_checkpoint(&t1, cp_a2_diverged, &no_pinned, 1),
+        Err(PatchError::RetiredCampaignArchiveFailed { .. })
+    ));
+    assert_eq!(cache.observed_checkpoint(&t1), Some(cp_a2.clone()));
+
+    // Identical checkpoint is an idempotent Ok(()), and strictly higher generation updates it.
+    cache.observe_verified_checkpoint(&t1, cp_a2, &no_pinned, 1)?;
+    cache.observe_verified_checkpoint(&t1, cp_a3.clone(), &no_pinned, 1)?;
     assert_eq!(cache.observed_checkpoint(&t1), Some(cp_a3));
 
     // 3. check_not_retired_for_safety_stop returns Verified when archived == required_floor
@@ -14824,8 +14959,8 @@ fn anchor_checkpoint_merge_cache_export_migration_and_safety_stop_boundaries()
         SafetyStopRetirementCheck::ArchiveRegressionObserved
     ));
 
-    // 4. export_retired_markers merges observed checkpoints with pinned checkpoints strictly
-    //    by matching anchor_id, strictly higher generation, and max_anchored_tenants bound.
+    // 4. export_retired_markers merges monotonic observed checkpoints with pinned checkpoints
+    //    while unified capacity prevents a 3rd tenant from ever entering observed_checkpoints.
     let mut ledger_exp = EndpointExecutionLedger::new().with_max_anchored_tenants(2)?;
     let _ = ledger_exp.restore_retired_markers(&RetiredMarkersSnapshot {
         retired_markers: Vec::new(),
@@ -14835,42 +14970,32 @@ fn anchor_checkpoint_merge_cache_export_migration_and_safety_stop_boundaries()
             (t2.clone(), mk_cp("anchor-a", 4, 0x31, 0x32)),
         ]),
     })?;
-    ledger_exp.verified_anchor_floor_cache.clear_all();
-    // Observed for t1 has same anchor, equal gen, different digest -> must NOT overwrite.
-    ledger_exp
-        .verified_anchor_floor_cache
-        .observe_verified_checkpoint(&t1, cp_a2_diverged, 4);
-    // Observed for t2 has different anchor, higher gen -> must NOT overwrite.
-    ledger_exp
-        .verified_anchor_floor_cache
-        .observe_verified_checkpoint(&t2, mk_cp("anchor-b", 9, 0x91, 0x92), 4);
-    // Observed for t3 is a new tenant when pinned is already at max_anchored_tenants (2) -> skipped.
-    ledger_exp
-        .verified_anchor_floor_cache
-        .observe_verified_checkpoint(&t3, mk_cp("anchor-a", 1, 0x71, 0x72), 4);
-    let exp1 = ledger_exp.export_retired_markers();
-    assert_eq!(exp1.durable_floor_anchor_checkpoints.len(), 2);
+    assert_eq!(ledger_exp.tracked_anchored_tenant_count(), 2);
+    // Attempting to observe a 3rd tenant while pinned holds 2/2 fails closed.
     assert_eq!(
-        exp1.durable_floor_anchor_checkpoints.get(&t1),
-        Some(&mk_cp("anchor-a", 2, 0x11, 0x22))
+        ledger_exp
+            .verified_anchor_floor_cache
+            .observe_verified_checkpoint(
+                &t3,
+                mk_cp("anchor-a", 1, 0x71, 0x72),
+                &ledger_exp.durable_floor_anchor_checkpoints,
+                2,
+            ),
+        Err(PatchError::ExecutionLedgerCapacityExceeded { max_entries: 2 })
     );
-    assert_eq!(
-        exp1.durable_floor_anchor_checkpoints.get(&t2),
-        Some(&mk_cp("anchor-a", 4, 0x31, 0x32))
-    );
-    assert!(!exp1.durable_floor_anchor_checkpoints.contains_key(&t3));
-
-    // Advance t1 observed checkpoint to gen 3 (same anchor) and lower t2 observed to gen 1:
-    // t1 updates in export; t2 stays at gen 4.
+    // Advance t1 observed checkpoint to gen 3 (same anchor): export includes gen 3 for t1 and
+    // preserves gen 4 for t2 without truncation.
     let cp_t1_gen3 = mk_cp("anchor-a", 3, 0x61, 0x62);
-    ledger_exp.verified_anchor_floor_cache.clear_all();
     ledger_exp
         .verified_anchor_floor_cache
-        .observe_verified_checkpoint(&t1, cp_t1_gen3.clone(), 4);
-    ledger_exp
-        .verified_anchor_floor_cache
-        .observe_verified_checkpoint(&t2, mk_cp("anchor-a", 1, 0x05, 0x06), 4);
+        .observe_verified_checkpoint(
+            &t1,
+            cp_t1_gen3.clone(),
+            &ledger_exp.durable_floor_anchor_checkpoints,
+            2,
+        )?;
     let exp2 = ledger_exp.export_retired_markers();
+    assert_eq!(exp2.durable_floor_anchor_checkpoints.len(), 2);
     assert_eq!(
         exp2.durable_floor_anchor_checkpoints.get(&t1),
         Some(&cp_t1_gen3)
@@ -14879,9 +15004,10 @@ fn anchor_checkpoint_merge_cache_export_migration_and_safety_stop_boundaries()
         exp2.durable_floor_anchor_checkpoints.get(&t2),
         Some(&mk_cp("anchor-a", 4, 0x31, 0x32))
     );
+    assert!(!exp2.durable_floor_anchor_checkpoints.contains_key(&t3));
 
-    // 5. migrate_durable_floor_anchor updates already-pinned tenants at capacity, pins
-    //    observed-only tenants when below capacity, and never exceeds max_anchored_tenants.
+    // 5. migrate_durable_floor_anchor preserves unified capacity and atomically migrates and pins
+    //    every tracked tenant (pinned + observed) within max_anchored_tenants.
     let src_anchor = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
         "anchor-mig-src",
     )?);
@@ -14891,7 +15017,8 @@ fn anchor_checkpoint_merge_cache_export_migration_and_safety_stop_boundaries()
     archive_mig.insert(t1.clone(), "camp-m1", 2);
     archive_mig.insert(t2.clone(), "camp-m2", 4);
 
-    // Case 5a: max_anchored_tenants = 1; t1 is pinned (at capacity) while t2 is only observed.
+    // Case 5a: max_anchored_tenants = 1; t1 is pinned (at capacity). Observing anchored tenant t2
+    // fails closed with ExecutionLedgerCapacityExceeded; migrating migrates t1 cleanly.
     let dst_anchor_a = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
         "anchor-mig-dst-a",
     )?);
@@ -14902,7 +15029,7 @@ fn anchor_checkpoint_merge_cache_export_migration_and_safety_stop_boundaries()
     let _ = ledger_mig_a.restore_retired_markers(&RetiredMarkersSnapshot {
         retired_markers: Vec::new(),
         reclaimed_watermarks: Vec::new(),
-        durable_floor_anchor_checkpoints: BTreeMap::from([(t1.clone(), src_cp_t1)]),
+        durable_floor_anchor_checkpoints: BTreeMap::from([(t1.clone(), src_cp_t1.clone())]),
     })?;
     let camp_m2 = build_active_campaign_with_params(
         "camp-m2",
@@ -14911,14 +15038,16 @@ fn anchor_checkpoint_merge_cache_export_migration_and_safety_stop_boundaries()
         default_content_digest(),
         &["ep-1"],
     )?;
-    // Clear cache so the read-only check observes t2 into observed_checkpoints (capacity 1)
-    // while durable_floor_anchor_checkpoints remains at capacity with t1.
     ledger_mig_a.verified_anchor_floor_cache.clear_all();
-    let _ = ledger_mig_a.check_not_retired(&camp_m2)?;
+    assert_eq!(
+        ledger_mig_a.check_not_retired(&camp_m2),
+        Err(PatchError::ExecutionLedgerCapacityExceeded { max_entries: 1 })
+    );
     ledger_mig_a.migrate_durable_floor_anchor(
         Arc::clone(&dst_anchor_a) as Arc<dyn DurableRetiredFloorAnchor>
     )?;
     assert_eq!(ledger_mig_a.anchored_tenant_count(), 1);
+    assert_eq!(ledger_mig_a.tracked_anchored_tenant_count(), 1);
     assert_eq!(
         ledger_mig_a
             .durable_floor_anchor_checkpoint(&t1)
@@ -14927,8 +15056,8 @@ fn anchor_checkpoint_merge_cache_export_migration_and_safety_stop_boundaries()
     );
     assert!(ledger_mig_a.durable_floor_anchor_checkpoint(&t2).is_none());
 
-    // Case 5b: max_anchored_tenants = 2; no tenant pinned yet, only t2 observed -> migration
-    // pins t2 into durable_floor_anchor_checkpoints because 0 < 2.
+    // Case 5b: max_anchored_tenants = 2; t1 is pinned and t2 is read-observed -> unified tracked
+    // count is 2 (shrinking to 1 fails closed), and migration atomically migrates and pins BOTH.
     let dst_anchor_b = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
         "anchor-mig-dst-b",
     )?);
@@ -14936,17 +15065,111 @@ fn anchor_checkpoint_merge_cache_export_migration_and_safety_stop_boundaries()
         .with_max_anchored_tenants(2)?
         .with_retired_campaign_archive(Arc::clone(&archive_mig) as Arc<dyn RetiredCampaignArchive>)?
         .with_durable_floor_anchor(Arc::clone(&src_anchor) as Arc<dyn DurableRetiredFloorAnchor>)?;
+    let _ = ledger_mig_b.restore_retired_markers(&RetiredMarkersSnapshot {
+        retired_markers: Vec::new(),
+        reclaimed_watermarks: Vec::new(),
+        durable_floor_anchor_checkpoints: BTreeMap::from([(t1.clone(), src_cp_t1)]),
+    })?;
     let _ = ledger_mig_b.check_not_retired(&camp_m2)?;
-    assert_eq!(ledger_mig_b.anchored_tenant_count(), 0);
+    assert_eq!(ledger_mig_b.anchored_tenant_count(), 1);
+    assert_eq!(ledger_mig_b.tracked_anchored_tenant_count(), 2);
+    assert!(matches!(
+        ledger_mig_b.clone().with_max_anchored_tenants(1),
+        Err(PatchError::InvalidField {
+            field: "max_anchored_tenants",
+        })
+    ));
     ledger_mig_b.migrate_durable_floor_anchor(
         Arc::clone(&dst_anchor_b) as Arc<dyn DurableRetiredFloorAnchor>
     )?;
-    assert_eq!(ledger_mig_b.anchored_tenant_count(), 1);
+    assert_eq!(ledger_mig_b.anchored_tenant_count(), 2);
+    assert_eq!(ledger_mig_b.tracked_anchored_tenant_count(), 2);
+    assert_eq!(
+        ledger_mig_b
+            .durable_floor_anchor_checkpoint(&t1)
+            .map(|cp| cp.anchor_id.as_str()),
+        Some("anchor-mig-dst-b")
+    );
     assert_eq!(
         ledger_mig_b
             .durable_floor_anchor_checkpoint(&t2)
             .map(|cp| cp.anchor_id.as_str()),
         Some("anchor-mig-dst-b")
     );
+    Ok(())
+}
+
+#[test]
+fn verified_anchor_floor_cache_batch_and_replace_enforce_capacity_and_monotonicity()
+-> Result<(), PatchError> {
+    let cache = super::archive::VerifiedAnchorFloorCache::new();
+    let t1 = TenantId::parse("00000000-0000-4000-8000-000000000001")
+        .map_err(|_| PatchError::InvalidField { field: "tenant_id" })?;
+    let t2 = TenantId::parse("00000000-0000-4000-8000-000000000002")
+        .map_err(|_| PatchError::InvalidField { field: "tenant_id" })?;
+    let cp_t1_g1 = DurableFloorAnchorCheckpoint {
+        anchor_id: String::from("anchor-cache"),
+        generation: 1,
+        floors_state_digest: Sha256Digest::from_bytes([0x11; 32]),
+        history_digest: Sha256Digest::from_bytes([0x21; 32]),
+    };
+    let cp_t1_g2 = DurableFloorAnchorCheckpoint {
+        anchor_id: String::from("anchor-cache"),
+        generation: 2,
+        floors_state_digest: Sha256Digest::from_bytes([0x12; 32]),
+        history_digest: Sha256Digest::from_bytes([0x22; 32]),
+    };
+    let cp_t2_g1 = DurableFloorAnchorCheckpoint {
+        anchor_id: String::from("anchor-cache"),
+        generation: 1,
+        floors_state_digest: Sha256Digest::from_bytes([0x31; 32]),
+        history_digest: Sha256Digest::from_bytes([0x41; 32]),
+    };
+
+    let empty = BTreeMap::new();
+    cache.observe_verified_checkpoint_batch(&empty, &empty, 0)?;
+    assert_eq!(cache.observed_len(), 0);
+
+    let batch_two = BTreeMap::from([
+        (t1.clone(), cp_t1_g1.clone()),
+        (t2.clone(), cp_t2_g1.clone()),
+    ]);
+    assert_eq!(
+        cache.observe_verified_checkpoint_batch(&batch_two, &empty, 1),
+        Err(PatchError::ExecutionLedgerCapacityExceeded { max_entries: 1 })
+    );
+    assert_eq!(cache.observed_len(), 0);
+
+    cache.observe_verified_checkpoint_batch(&batch_two, &empty, 2)?;
+    assert_eq!(cache.observed_len(), 2);
+
+    // Regression against observed checkpoint fails closed without mutating cache.
+    let regressed_t1 = DurableFloorAnchorCheckpoint {
+        anchor_id: String::from("anchor-cache"),
+        generation: 1,
+        floors_state_digest: Sha256Digest::from_bytes([0x99; 32]),
+        history_digest: Sha256Digest::from_bytes([0x21; 32]),
+    };
+    let bad_batch = BTreeMap::from([(t1.clone(), regressed_t1)]);
+    assert!(matches!(
+        cache.observe_verified_checkpoint_batch(&bad_batch, &empty, 2),
+        Err(PatchError::RetiredCampaignArchiveFailed { .. })
+    ));
+
+    // Monotonic upgrade succeeds in batch.
+    let upgrade_batch = BTreeMap::from([(t1.clone(), cp_t1_g2.clone())]);
+    cache.observe_verified_checkpoint_batch(&upgrade_batch, &empty, 2)?;
+    assert_eq!(cache.observed_checkpoint(&t1), Some(cp_t1_g2));
+
+    // Replace fails closed when exceeding capacity, succeeds when within capacity.
+    assert_eq!(
+        cache.replace_observed_checkpoints(&batch_two, 1),
+        Err(PatchError::ExecutionLedgerCapacityExceeded { max_entries: 1 })
+    );
+    let single = BTreeMap::from([(t2.clone(), cp_t2_g1.clone())]);
+    cache.replace_observed_checkpoints(&single, 1)?;
+    assert_eq!(cache.observed_len(), 1);
+    assert_eq!(cache.observed_checkpoint(&t2), Some(cp_t2_g1));
+    assert!(cache.observed_checkpoint(&t1).is_none());
     Ok(())
 }

@@ -216,15 +216,17 @@ paired with two pure `#![no_std]` modules in `munio-kernel`:
   failure-rate and success-rate thresholds with zero floating-point arithmetic), cohort accounting,
   monotonic soak clocks, and fail-closed health-signal halts, backed by bounded Kani proofs in
   `ci/gates.toml`.
-- **Dedicated Patch Signature Domains (`munio-crypto::registry::SignatureDomain`):** Four dedicated
+- **Dedicated Patch Signature Domains (`munio-crypto::registry::SignatureDomain`):** Six dedicated
   domains (`PatchCatalogSnapshot` -> `munio/01/patch-catalog-snapshot`, `PatchOfflineBundle` ->
   `munio/01/patch-offline-bundle`, `PatchDecisionNotToPatch` ->
-  `munio/01/patch-decision-not-to-patch`, and `PatchEmergencyAgeWaiver` ->
-  `munio/01/patch-emergency-age-waiver`; all classified as long-lived governance domains admitting
-  hash-hedged `cnsa2-mldsa87-slh256s-01` under `cnsa-2.0`) isolate signed patch catalogs,
-  air-gapped offline bundles, risk-acceptance decisions, and dual-approver release-age waivers from
-  broad `ContentManifest` and `TenantAuthorization` domains (`SignatureDomain::ALL` expands from 18
-  to 22).
+  `munio/01/patch-decision-not-to-patch`, `PatchEmergencyAgeWaiver` ->
+  `munio/01/patch-emergency-age-waiver`, `PatchPauseReceipt` -> `munio/01/patch-pause-receipt`,
+  and `PatchReversalFixture` -> `munio/01/patch-reversal-fixture`; all classified as long-lived
+  governance domains admitting hash-hedged `cnsa2-mldsa87-slh256s-01` under `cnsa-2.0`) isolate
+  signed patch catalogs, air-gapped offline bundles, risk-acceptance decisions, dual-approver
+  release-age waivers, disconnected pause receipts, and reversal-fixture witnesses from broad
+  `ContentManifest`, `TenantAuthorization`, and `Evidence` domains (`SignatureDomain::ALL` expands
+  from 18 to 24).
 - **Layer & Dependency Discipline:** `munio-patch` sits strictly at `L3` and depends only downward
   on `L0` (`munio-contracts`), `L1` (`munio-evidence`, `munio-kernel`), and `L2` (`munio-crypto`).
   It carries zero inter-context `L3` edges, zero storage/network/runtime adapter dependencies

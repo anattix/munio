@@ -101,7 +101,8 @@ pub struct VerifiedPauseReceipt {
 
 impl VerifiedPauseReceipt {
     /// Verify `receipt` structurally and cryptographically under `receipt.tenant_id` and
-    /// `receipt.signer_id` in [`SignatureDomain::Evidence`] with [`SignerPurpose::PauseReceipt`].
+    /// `receipt.signer_id` in [`SignatureDomain::PatchPauseReceipt`] with
+    /// [`SignerPurpose::PauseReceipt`].
     ///
     /// # Errors
     ///
@@ -131,7 +132,7 @@ impl VerifiedPauseReceipt {
             signer_id: &receipt.signer_id,
             expected_purpose: SignerPurpose::PauseReceipt,
             expected_payload: &payload,
-            expected_domain: SignatureDomain::Evidence,
+            expected_domain: SignatureDomain::PatchPauseReceipt,
             envelope,
             authorized_signers,
             crypto,

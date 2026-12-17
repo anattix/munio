@@ -12,8 +12,9 @@
 //!
 //! # Signed-Schema and Signer-Purpose Separation Invariant
 //!
-//! Each patch catalog, offline bundle, risk-decision, and release-age waiver payload binds its own
-//! dedicated [`munio_crypto::registry::SignatureDomain`] tag in addition to explicit
+//! Each patch catalog, offline bundle, risk-decision, release-age waiver, pause-receipt,
+//! reversal-fixture, and compliance-evidence payload binds its own dedicated
+//! [`munio_crypto::registry::SignatureDomain`] tag in addition to explicit
 //! [`catalog::SignerPurpose`] authorization binding on every [`catalog::AuthorizedSigner`] entry
 //! and exact MCJ-1 canonical subject matching paired with distinct signed `"schema"` (or Evidence
 //! `"schema_version"` + `"profile"`) discriminators:
@@ -29,11 +30,13 @@
 //! - [`munio_crypto::registry::SignatureDomain::PatchDecisionNotToPatch`]:
 //!   - [`catalog::SignerPurpose::DecisionNotToPatch`] -> `munio.patch.decision-not-to-patch.v1`
 //!     ([`catalog::VerifiedDecisionNotToPatch`])
-//! - [`munio_crypto::registry::SignatureDomain::Evidence`]:
+//! - [`munio_crypto::registry::SignatureDomain::PatchPauseReceipt`]:
 //!   - [`catalog::SignerPurpose::PauseReceipt`] -> `munio.patch.pause-receipt.v1`
 //!     ([`campaign::VerifiedPauseReceipt`])
+//! - [`munio_crypto::registry::SignatureDomain::PatchReversalFixture`]:
 //!   - [`catalog::SignerPurpose::ReversalFixture`] -> `munio.patch.reversal-fixture.v1`
 //!     ([`recovery::VerifiedReversalFixture`])
+//! - [`munio_crypto::registry::SignatureDomain::Evidence`]:
 //!   - [`catalog::SignerPurpose::ComplianceEvidence`] -> Evidence `0.2` `compliance-assessment`
 //!     ([`campaign::emit_patch_compliance_evidence`])
 //!

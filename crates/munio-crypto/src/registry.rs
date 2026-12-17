@@ -544,7 +544,7 @@ impl fmt::Display for SignatureSuite {
     }
 }
 
-/// Closed set of twenty-two cryptographic signature domains.
+/// Closed set of twenty-four cryptographic signature domains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SignatureDomain {
     /// Control-plane delivery signature (`delivery`).
@@ -594,11 +594,15 @@ pub enum SignatureDomain {
     PatchDecisionNotToPatch,
     /// Dual-approver emergency release-age waiver (`patch-emergency-age-waiver`).
     PatchEmergencyAgeWaiver,
+    /// Endpoint-signed disconnected campaign pause receipt (`patch-pause-receipt`).
+    PatchPauseReceipt,
+    /// Laboratory-signed reversal-fixture witness attestation (`patch-reversal-fixture`).
+    PatchReversalFixture,
 }
 
 impl SignatureDomain {
-    /// All twenty-two registered signature domains in canonical order.
-    pub const ALL: [Self; 22] = [
+    /// All twenty-four registered signature domains in canonical order.
+    pub const ALL: [Self; 24] = [
         Self::Delivery,
         Self::TenantAuthorization,
         Self::Evidence,
@@ -621,6 +625,8 @@ impl SignatureDomain {
         Self::PatchOfflineBundle,
         Self::PatchDecisionNotToPatch,
         Self::PatchEmergencyAgeWaiver,
+        Self::PatchPauseReceipt,
+        Self::PatchReversalFixture,
     ];
 
     /// Canonical wire string for this domain.
@@ -649,6 +655,8 @@ impl SignatureDomain {
             Self::PatchOfflineBundle => "patch-offline-bundle",
             Self::PatchDecisionNotToPatch => "patch-decision-not-to-patch",
             Self::PatchEmergencyAgeWaiver => "patch-emergency-age-waiver",
+            Self::PatchPauseReceipt => "patch-pause-receipt",
+            Self::PatchReversalFixture => "patch-reversal-fixture",
         }
     }
 
@@ -678,6 +686,8 @@ impl SignatureDomain {
             "patch-offline-bundle" => Some(Self::PatchOfflineBundle),
             "patch-decision-not-to-patch" => Some(Self::PatchDecisionNotToPatch),
             "patch-emergency-age-waiver" => Some(Self::PatchEmergencyAgeWaiver),
+            "patch-pause-receipt" => Some(Self::PatchPauseReceipt),
+            "patch-reversal-fixture" => Some(Self::PatchReversalFixture),
             _ => None,
         }
     }
@@ -708,16 +718,19 @@ impl SignatureDomain {
             Self::PatchOfflineBundle => "munio/01/patch-offline-bundle",
             Self::PatchDecisionNotToPatch => "munio/01/patch-decision-not-to-patch",
             Self::PatchEmergencyAgeWaiver => "munio/01/patch-emergency-age-waiver",
+            Self::PatchPauseReceipt => "munio/01/patch-pause-receipt",
+            Self::PatchReversalFixture => "munio/01/patch-reversal-fixture",
         }
     }
 
     /// Returns `true` iff this domain admits `cnsa2-mldsa87-slh256s-01`.
     ///
     /// Includes [`Self::ExecutionException`], [`Self::CustodyAuthorityRegistration`], the seven
-    /// dedicated policy governance/audit domains, and the four dedicated patch governance/catalog
+    /// dedicated policy governance/audit domains, and the six dedicated patch governance/audit
     /// domains because transport/legacy-mechanism exceptions, custody-authority registrations,
-    /// policy records, and signed patch catalogs/bundles/decisions/waivers must remain verifiable
-    /// with hash-hedged signatures in long-horizon audit trails under `cnsa-2.0`.
+    /// policy records, and signed patch catalogs, bundles, decisions, waivers, pause receipts, and
+    /// reversal fixtures must remain verifiable with hash-hedged signatures in long-horizon audit
+    /// trails under `cnsa-2.0`.
     #[must_use]
     pub const fn admits_cnsa_hash_hedged(self) -> bool {
         matches!(
@@ -737,6 +750,8 @@ impl SignatureDomain {
                 | Self::PatchOfflineBundle
                 | Self::PatchDecisionNotToPatch
                 | Self::PatchEmergencyAgeWaiver
+                | Self::PatchPauseReceipt
+                | Self::PatchReversalFixture
         )
     }
 
@@ -745,11 +760,12 @@ impl SignatureDomain {
     ///
     /// [`Self::ExecutionException`], [`Self::CustodyAuthorityRegistration`],
     /// [`Self::IndependentVerifierAuthorization`], the seven dedicated policy domains, and the
-    /// four dedicated patch domains are intentionally classified here because waiving a default
+    /// six dedicated patch domains are intentionally classified here because waiving a default
     /// transport/mechanism floor, registering custody authorities, issuing out-of-band independent
     /// verifier authorizations, signing policy governance records, or signing patch catalogs,
-    /// air-gapped bundles, risk decisions, and release-age waivers is a governance/audit decision
-    /// whose record must surface reduced family diversity under `cnsa-2.0`.
+    /// air-gapped bundles, risk decisions, release-age waivers, pause receipts, and reversal
+    /// fixtures is a governance/audit decision whose record must surface reduced family diversity
+    /// under `cnsa-2.0`.
     #[must_use]
     pub const fn is_long_lived_governance_domain(self) -> bool {
         matches!(
@@ -771,6 +787,8 @@ impl SignatureDomain {
                 | Self::PatchOfflineBundle
                 | Self::PatchDecisionNotToPatch
                 | Self::PatchEmergencyAgeWaiver
+                | Self::PatchPauseReceipt
+                | Self::PatchReversalFixture
         )
     }
 }
@@ -782,7 +800,7 @@ impl fmt::Display for SignatureDomain {
 }
 
 const _: () = {
-    assert!(SignatureDomain::ALL.len() == 22);
+    assert!(SignatureDomain::ALL.len() == 24);
     assert!(SignatureDomain::Delivery.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES);
     assert!(
         SignatureDomain::TenantAuthorization.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES
@@ -873,6 +891,12 @@ const _: () = {
             .context_string()
             .len()
             <= MAX_SIGNATURE_CONTEXT_BYTES
+    );
+    assert!(
+        SignatureDomain::PatchPauseReceipt.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES
+    );
+    assert!(
+        SignatureDomain::PatchReversalFixture.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES
     );
 };
 
@@ -2898,6 +2922,8 @@ mod tests {
             SignatureDomain::PatchOfflineBundle,
             SignatureDomain::PatchDecisionNotToPatch,
             SignatureDomain::PatchEmergencyAgeWaiver,
+            SignatureDomain::PatchPauseReceipt,
+            SignatureDomain::PatchReversalFixture,
         ] {
             let dec = validate_signature_policy(
                 CryptoProfile::Cnsa2_0,
@@ -2939,7 +2965,7 @@ mod tests {
         );
 
         // CNSA hash-hedged admitted ONLY in TrustRootUpdate, Evidence, ExecutionException,
-        // CustodyAuthorityRegistration, the seven dedicated policy domains, and the four
+        // CustodyAuthorityRegistration, the seven dedicated policy domains, and the six
         // dedicated patch domains.
         for domain in [
             SignatureDomain::TrustRootUpdate,
@@ -2957,6 +2983,8 @@ mod tests {
             SignatureDomain::PatchOfflineBundle,
             SignatureDomain::PatchDecisionNotToPatch,
             SignatureDomain::PatchEmergencyAgeWaiver,
+            SignatureDomain::PatchPauseReceipt,
+            SignatureDomain::PatchReversalFixture,
         ] {
             assert_eq!(
                 validate_signature_policy(
