@@ -15249,6 +15249,45 @@ fn anchor_checkpoint_merge_cache_export_migration_and_safety_stop_boundaries()
     );
     assert!(!exp2.durable_floor_anchor_checkpoints.contains_key(&t3));
 
+    // Export must never overwrite a pinned checkpoint with a different anchor (even at a higher
+    // generation) or with an equal-generation observed checkpoint on the same anchor.
+    let mut ledger_guard = EndpointExecutionLedger::new().with_max_anchored_tenants(4)?;
+    let pinned_t1 = mk_cp("anchor-a", 4, 0x11, 0x22);
+    let pinned_t2 = mk_cp("anchor-a", 4, 0x51, 0x52);
+    let pinned_t3 = mk_cp("anchor-a", 5, 0x61, 0x62);
+    let empty_pinned = BTreeMap::new();
+    ledger_guard
+        .verified_anchor_floor_cache
+        .observe_verified_checkpoint(&t1, mk_cp("anchor-b", 9, 0x33, 0x44), &empty_pinned, 4)?;
+    ledger_guard
+        .verified_anchor_floor_cache
+        .observe_verified_checkpoint(&t2, mk_cp("anchor-a", 4, 0x91, 0x92), &empty_pinned, 4)?;
+    ledger_guard
+        .verified_anchor_floor_cache
+        .observe_verified_checkpoint(&t3, mk_cp("anchor-a", 3, 0xA1, 0xA2), &empty_pinned, 4)?;
+    ledger_guard
+        .durable_floor_anchor_checkpoints
+        .insert(t1.clone(), pinned_t1.clone());
+    ledger_guard
+        .durable_floor_anchor_checkpoints
+        .insert(t2.clone(), pinned_t2.clone());
+    ledger_guard
+        .durable_floor_anchor_checkpoints
+        .insert(t3.clone(), pinned_t3.clone());
+    let exp_guard = ledger_guard.export_retired_markers()?;
+    assert_eq!(
+        exp_guard.durable_floor_anchor_checkpoints.get(&t1),
+        Some(&pinned_t1)
+    );
+    assert_eq!(
+        exp_guard.durable_floor_anchor_checkpoints.get(&t2),
+        Some(&pinned_t2)
+    );
+    assert_eq!(
+        exp_guard.durable_floor_anchor_checkpoints.get(&t3),
+        Some(&pinned_t3)
+    );
+
     // 5. migrate_durable_floor_anchor preserves unified capacity and atomically migrates and pins
     //    every tracked tenant (pinned + observed) within max_anchored_tenants.
     let src_anchor = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
@@ -19301,6 +19340,520 @@ fn poisoned_verified_anchor_floor_cache_locks_fail_closed_across_all_methods()
         Err(expected_err.clone())
     );
     assert_eq!(ledger3.try_clone_for_test().err(), Some(expected_err));
+
+    Ok(())
+}
+
+#[test]
+fn window_registry_and_endpoint_id_enforce_kernel_canonical_scope_and_249_byte_bound()
+-> Result<(), PatchError> {
+    assert_eq!(MAX_EXECUTION_ENDPOINT_ID_BYTES, 249);
+    let ep_249 = "e".repeat(249);
+    let ep_250 = "e".repeat(250);
+    let dev_scope_256 = format!("device:{ep_249}");
+    assert_eq!(dev_scope_256.len(), 256);
+
+    assert!(is_valid_campaign_endpoint_id("ep-1"));
+    assert!(is_valid_campaign_endpoint_id(&ep_249));
+    assert!(!is_valid_campaign_endpoint_id(""));
+    assert!(!is_valid_campaign_endpoint_id("   "));
+    assert!(!is_valid_campaign_endpoint_id("HOST-01"));
+    assert!(!is_valid_campaign_endpoint_id("ep bad"));
+    assert!(!is_valid_campaign_endpoint_id(&ep_250));
+
+    assert!(is_valid_window_target_scope("*"));
+    assert!(is_valid_window_target_scope(&dev_scope_256));
+    assert!(!is_valid_window_target_scope(""));
+    assert!(!is_valid_window_target_scope("  "));
+    assert!(!is_valid_window_target_scope("device:HOST-01"));
+    assert!(!is_valid_window_target_scope(&format!("device:{ep_250}")));
+
+    // Cohort validation rejects uppercase and >249-byte IDs, and accepts exact 249-byte IDs.
+    assert_eq!(
+        compute_cohort_digest(&BTreeSet::from([String::from("HOST-01")])),
+        Err(PatchError::InvalidField {
+            field: "pinned_cohort",
+        })
+    );
+    assert_eq!(
+        compute_cohort_digest(&BTreeSet::from([ep_250.clone()])),
+        Err(PatchError::InvalidField {
+            field: "pinned_cohort",
+        })
+    );
+    let cohort_249 = BTreeSet::from([ep_249.clone()]);
+    let cohort_249_digest = compute_cohort_digest(&cohort_249)?;
+
+    // Registry validation rejects uppercase window scopes, uppercase membership keys/scopes,
+    // and 250-byte membership keys, while accepting wildcard `*` and 256-byte `device:{ep_249}`.
+    let valid_device_window = ScopedWindow {
+        scope: WindowScopeKey {
+            tenant_id: tenant(),
+            target_scope: dev_scope_256.clone(),
+        },
+        gate_policy_digest: Sha256Digest::from_bytes([0x41; 32]),
+        interval: WindowInterval {
+            start_utc: 1_000,
+            end_utc: 2_000,
+        },
+    };
+    let wildcard_window = ScopedWindow {
+        scope: WindowScopeKey {
+            tenant_id: tenant(),
+            target_scope: String::from("*"),
+        },
+        gate_policy_digest: Sha256Digest::from_bytes([0x41; 32]),
+        interval: WindowInterval {
+            start_utc: 1_000,
+            end_utc: 2_000,
+        },
+    };
+    let registry_ok = MaintenanceWindowRegistry {
+        tenant_id: tenant(),
+        window_revision_id: String::from("win-canonical-249"),
+        windows: vec![valid_device_window.clone(), wildcard_window],
+        endpoint_scope_memberships: BTreeMap::from([(
+            ep_249.clone(),
+            BTreeSet::from([String::from("*"), String::from("site:ward-a")]),
+        )]),
+        pinned_timezone_digests: BTreeMap::new(),
+    };
+    let registry_digest = compute_window_registry_digest(&registry_ok)?;
+
+    let mut bad_upper_win = registry_ok.clone();
+    bad_upper_win.windows[0].scope.target_scope = String::from("device:HOST-01");
+    assert_eq!(
+        compute_window_registry_digest(&bad_upper_win),
+        Err(PatchError::WindowScopeMismatch)
+    );
+
+    let mut bad_upper_member_key = registry_ok.clone();
+    bad_upper_member_key.endpoint_scope_memberships.insert(
+        String::from("HOST-01"),
+        BTreeSet::from([String::from("site:ward-a")]),
+    );
+    assert_eq!(
+        compute_window_registry_digest(&bad_upper_member_key),
+        Err(PatchError::InvalidField {
+            field: "endpoint_scope_memberships",
+        })
+    );
+
+    let mut bad_len_member_key = registry_ok.clone();
+    bad_len_member_key.endpoint_scope_memberships.insert(
+        ep_250.clone(),
+        BTreeSet::from([String::from("site:ward-a")]),
+    );
+    assert_eq!(
+        compute_window_registry_digest(&bad_len_member_key),
+        Err(PatchError::InvalidField {
+            field: "endpoint_scope_memberships",
+        })
+    );
+
+    let mut bad_upper_member_scope = registry_ok.clone();
+    bad_upper_member_scope.endpoint_scope_memberships.insert(
+        ep_249.clone(),
+        BTreeSet::from([String::from("site:WARD-A")]),
+    );
+    assert_eq!(
+        compute_window_registry_digest(&bad_upper_member_scope),
+        Err(PatchError::InvalidField {
+            field: "endpoint_scope_memberships",
+        })
+    );
+
+    // Complete end-to-end admission path for the exact 249-byte endpoint ID with matching
+    // 256-byte `device:{ep_249}` window succeeds cleanly, while uppercase / 250-byte IDs fail.
+    let recovery = valid_recovery(Some(1_600))?;
+    let template = RingTemplate {
+        name: String::from("canary"),
+        gate_policy: gate_policy(),
+        default_window_revision_id: registry_ok.window_revision_id.clone(),
+        default_window_registry_digest: registry_digest,
+    };
+    let mut camp = CampaignRevision::new(CampaignRevisionSpec {
+        campaign_id: String::from("camp-canonical-249"),
+        revision: 1,
+        tenant_id: tenant(),
+        catalog_snapshot_id: String::from("snap-1"),
+        artifact_ids: BTreeSet::from([String::from("pkg-1")]),
+        content_digest: default_content_digest(),
+        recovery_plan: recovery.clone(),
+        ring_specs: vec![RingBuildSpec {
+            template,
+            wave_cohorts: vec![(cohort_249, cohort_249_digest)],
+        }],
+        strict_stop: true,
+        now_secs: 1_000,
+    })?;
+    camp.activate()?;
+
+    let scopes = BTreeSet::from([String::from("*"), String::from("site:ward-a")]);
+    let env = ExecutionEnvironment::PersistentHost;
+    let pw_policy = PowerWakePolicy {
+        allow_wake_on_lan: true,
+        require_ac_power: true,
+        min_battery_percent: 50,
+    };
+    let pw_state = EndpointPowerState {
+        is_awake: true,
+        on_ac_power: true,
+        battery_percent: None,
+    };
+    let safety_ok = SafetyEvaluationInput {
+        criticality: DeviceCriticality::Standard,
+        intrusion: ActionIntrusion::Intrusive,
+        target_selection: TargetSelection::NamedAsset,
+        vendor_action_supported: true,
+        override_present: false,
+        override_valid_and_in_scope: false,
+        active_use: SafetyValue::Safe,
+        patient_in_care: SafetyValue::Safe,
+        service_health: SafetyValue::Safe,
+        redundancy: SafetyValue::Safe,
+        redundancy_reservation_leaves_healthy_member: true,
+        additional_sources_verified: true,
+        execution_gates_satisfied: true,
+    };
+    let base_req = EndpointAdmissionRequest {
+        tenant_id: tenant(),
+        endpoint_id: &ep_249,
+        endpoint_scopes: &scopes,
+        lease_revision: camp.revision(),
+        lease_content_digest: camp.content_digest(),
+        lease_epoch: camp.epoch(),
+        endpoint_online: true,
+        now_secs: 1_100,
+        start_utc_secs: 1_100,
+        max_duration_secs: 100,
+        safe_stop_margin_secs: 50,
+        window_registry: &registry_ok,
+        candidate_recovery_plan: &recovery,
+        environment: &env,
+        power_policy: &pw_policy,
+        power_state: &pw_state,
+        safety_input: &safety_ok,
+    };
+
+    let admitted = camp.admit_endpoint_execution(&base_req)?;
+    assert_eq!(admitted, valid_device_window.interval);
+    assert_eq!(
+        camp.admit_endpoint_execution(&EndpointAdmissionRequest {
+            endpoint_id: "HOST-01",
+            ..base_req.clone()
+        }),
+        Err(PatchError::InvalidField {
+            field: "endpoint_id",
+        })
+    );
+    assert_eq!(
+        camp.admit_endpoint_execution(&EndpointAdmissionRequest {
+            endpoint_id: &ep_250,
+            ..base_req
+        }),
+        Err(PatchError::InvalidField {
+            field: "endpoint_id",
+        })
+    );
+
+    Ok(())
+}
+
+#[test]
+fn compliance_check_and_rollup_digests_use_registered_domain_tags_known_answer()
+-> Result<(), PatchError> {
+    use munio_contracts::digest::{
+        DOMAIN_PATCH_COMPLIANCE_CHECK_SHA256_TAG, DOMAIN_PATCH_COMPLIANCE_ROLLUP_SHA256_TAG,
+    };
+    use munio_crypto::digest::try_sha256_domain;
+
+    let t1 = tenant();
+    let digest = default_content_digest();
+    let policy_digest = Sha256Digest::from_bytes([0x55; 32]);
+    let verifier = DeterministicPatchVerifier;
+    let crypto = test_crypto_context(&verifier);
+    let signer_id = principal("svc:evidence-signer-kat")?;
+    let keys = signer_keys("evidence-signer-kat", 0x6C);
+    let auth = [AuthorizedSigner {
+        tenant_id: &t1,
+        principal_id: &signer_id,
+        purpose: SignerPurpose::ComplianceEvidence,
+        trusted_keys: &keys,
+    }];
+
+    let camp =
+        build_active_campaign_with_params("camp-domain-kat", 1, t1.clone(), digest, &["ep-1"])?;
+    let mut ledger = EndpointExecutionLedger::new();
+    let idemp = "kat-ep1-attempt-1";
+    for st in [
+        EndpointExecutionState::Queued,
+        EndpointExecutionState::Dispatched,
+        EndpointExecutionState::Applying,
+        EndpointExecutionState::VerifiedSucceeded,
+    ] {
+        let _ = ledger.record_delivery(&camp, "ep-1", idemp, camp.epoch(), st)?;
+    }
+    let Some(rec) = ledger.get(
+        &t1,
+        camp.campaign_id(),
+        camp.revision(),
+        digest,
+        "ep-1",
+        idemp,
+    ) else {
+        return Err(PatchError::InvalidField {
+            field: "ledger_record",
+        });
+    };
+
+    let meta_exec = ComplianceEvidenceMetadata {
+        record_id: "ev-kat-exec",
+        signer_id: &signer_id,
+        policy_revision_digest: &policy_digest,
+        collected_at_rfc3339: "2026-12-17T16:00:00Z",
+        framework: "CIS",
+        framework_version: "8.1",
+        control_id: "CIS-7.3",
+    };
+    let exec_payload =
+        build_patch_compliance_evidence_signing_payload(rec, crypto.expected_suite, &meta_exec)?;
+    let exec_env = sign_envelope(SignatureDomain::Evidence, exec_payload, &keys);
+    let emitted_exec = emit_patch_compliance_evidence_from_ledger(
+        &ledger,
+        &LedgerExecutionLookup {
+            tenant_id: &t1,
+            campaign_id: camp.campaign_id(),
+            campaign_revision: camp.revision(),
+            content_digest: digest,
+            endpoint_id: "ep-1",
+            idempotency_key: idemp,
+        },
+        &meta_exec,
+        &exec_env,
+        &auth,
+        &crypto,
+    )?;
+    let (ev_exec, _, _) = emitted_exec.into_parts();
+    let exec_json = ev_exec.record().to_canonical_string()?;
+
+    let mut exec_obj = BTreeMap::new();
+    exec_obj.insert(
+        String::from("schema"),
+        JsonValue::String(String::from("munio.patch.compliance-check.v1")),
+    );
+    exec_obj.insert(
+        String::from("campaign_id"),
+        JsonValue::String(camp.campaign_id().to_owned()),
+    );
+    exec_obj.insert(
+        String::from("content_digest"),
+        JsonValue::String(format!("sha256:{}", digest.to_hex())),
+    );
+    exec_obj.insert(
+        String::from("idempotency_key"),
+        JsonValue::String(String::from(idemp)),
+    );
+    let exec_canonical = JsonValue::Object(exec_obj).to_canonical_string()?;
+    let expected_exec_digest = try_sha256_domain(
+        DOMAIN_PATCH_COMPLIANCE_CHECK_SHA256_TAG,
+        exec_canonical.as_bytes(),
+    )?;
+    let plain_exec_digest = try_sha256(exec_canonical.as_bytes())?;
+    assert_ne!(expected_exec_digest, plain_exec_digest);
+    assert!(exec_json.contains(&format!(
+        "patch-campaign:rev-1:epoch-1:retry-1:attempt-4:exec-{}",
+        expected_exec_digest.to_hex()
+    )));
+    assert!(!exec_json.contains(&plain_exec_digest.to_hex()));
+
+    let meta_rollup = ComplianceEvidenceMetadata {
+        record_id: "ev-kat-rollup",
+        ..meta_exec
+    };
+    let lookup = LedgerEndpointRollupLookup {
+        tenant_id: &t1,
+        campaign_id: camp.campaign_id(),
+        campaign_revision: camp.revision(),
+        content_digest: digest,
+        endpoint_id: "ep-1",
+    };
+    let rollup_payload = build_patch_compliance_rollup_evidence_signing_payload(
+        &ledger,
+        &lookup,
+        crypto.expected_suite,
+        &meta_rollup,
+    )?;
+    let rollup_env = sign_envelope(SignatureDomain::Evidence, rollup_payload, &keys);
+    let emitted_rollup = emit_patch_compliance_rollup_evidence_from_ledger(
+        &ledger,
+        &lookup,
+        &meta_rollup,
+        &rollup_env,
+        &auth,
+        &crypto,
+    )?;
+    let (ev_rollup, _, _) = emitted_rollup.into_parts();
+    let rollup_json = ev_rollup.record().to_canonical_string()?;
+
+    let mut rollup_obj = BTreeMap::new();
+    rollup_obj.insert(
+        String::from("schema"),
+        JsonValue::String(String::from("munio.patch.compliance-rollup.v1")),
+    );
+    rollup_obj.insert(
+        String::from("campaign_id"),
+        JsonValue::String(camp.campaign_id().to_owned()),
+    );
+    rollup_obj.insert(
+        String::from("content_digest"),
+        JsonValue::String(format!("sha256:{}", digest.to_hex())),
+    );
+    let rollup_canonical = JsonValue::Object(rollup_obj).to_canonical_string()?;
+    let expected_rollup_digest = try_sha256_domain(
+        DOMAIN_PATCH_COMPLIANCE_ROLLUP_SHA256_TAG,
+        rollup_canonical.as_bytes(),
+    )?;
+    let plain_rollup_digest = try_sha256(rollup_canonical.as_bytes())?;
+    assert_ne!(expected_rollup_digest, plain_rollup_digest);
+    assert!(rollup_json.contains(&format!(
+        "patch-campaign-rollup:rev-1:epoch-1:executions-1:rollup-{}",
+        expected_rollup_digest.to_hex()
+    )));
+    assert!(!rollup_json.contains(&plain_rollup_digest.to_hex()));
+
+    Ok(())
+}
+
+#[test]
+fn existing_queued_execution_record_cannot_advance_after_promotion_outside_active_cohort()
+-> Result<(), PatchError> {
+    let policy = GatePolicy {
+        min_success_rate: RationalThreshold {
+            numerator: 50,
+            denominator: 100,
+        },
+        max_failure_rate: Some(RationalThreshold {
+            numerator: 0,
+            denominator: 100,
+        }),
+        minimum_sample: 1,
+        required_soak_secs: 60,
+        max_evaluation_gap_secs: 600,
+        default_signal_max_age_secs: 600,
+        required_signals: vec![RequiredHealthSignal {
+            signal_id: String::from("agent-health"),
+            max_age_secs: 600,
+        }],
+    };
+    let template = RingTemplate {
+        name: String::from("canary"),
+        gate_policy: policy,
+        default_window_revision_id: String::from("win-promo-guard"),
+        default_window_registry_digest: Sha256Digest::from_bytes([0x61; 32]),
+    };
+    let mut camp = CampaignRevision::new(CampaignRevisionSpec {
+        campaign_id: String::from("camp-promo-existing-record"),
+        revision: 1,
+        tenant_id: tenant(),
+        catalog_snapshot_id: String::from("snap-1"),
+        artifact_ids: BTreeSet::from([String::from("pkg-1")]),
+        content_digest: default_content_digest(),
+        recovery_plan: valid_recovery(Some(2_000))?,
+        ring_specs: vec![RingBuildSpec {
+            template,
+            wave_cohorts: vec![
+                cohort_with_digest(&["ep-w0-ok", "ep-w0-queued"])?,
+                cohort_with_digest(&["ep-w1"])?,
+            ],
+        }],
+        strict_stop: true,
+        now_secs: 1_000,
+    })?;
+    camp.activate()?;
+
+    let mut ledger = EndpointExecutionLedger::new();
+    // Leave `ep-w0-queued` in `Queued` while `ep-w0-ok` completes so the initial batch meets its gate.
+    let _ = ledger.record_delivery(
+        &camp,
+        "ep-w0-queued",
+        "key-w0-queued",
+        camp.epoch(),
+        EndpointExecutionState::Queued,
+    )?;
+    for st in [
+        EndpointExecutionState::Queued,
+        EndpointExecutionState::Dispatched,
+        EndpointExecutionState::Applying,
+        EndpointExecutionState::VerifiedSucceeded,
+    ] {
+        let _ = ledger.record_delivery(&camp, "ep-w0-ok", "key-w0-ok", camp.epoch(), st)?;
+    }
+
+    // Promote from the initial batch to the next batch; active cohort is now strictly `["ep-w1"]`.
+    let sigs_start = [HealthSignalObservation {
+        signal_id: "agent-health",
+        status: Some(HealthPredicateStatus::Pass),
+        observed_at_secs: 1_000,
+    }];
+    let eval_soak = camp.evaluate_active_ring_gate_from_ledger(
+        &mut ledger,
+        1_000,
+        &sigs_start,
+        &BTreeMap::new(),
+        NONCE_A,
+    )?;
+    assert!(matches!(eval_soak.decision, GateDecision::Soaking { .. }));
+
+    let sigs_done = [HealthSignalObservation {
+        signal_id: "agent-health",
+        status: Some(HealthPredicateStatus::Pass),
+        observed_at_secs: 1_100,
+    }];
+    let eval = camp.evaluate_active_ring_gate_from_ledger(
+        &mut ledger,
+        1_100,
+        &sigs_done,
+        &BTreeMap::new(),
+        NONCE_A,
+    )?;
+    assert!(matches!(eval.decision, GateDecision::Promote { .. }));
+    assert_eq!(camp.active_wave_index(), 1);
+
+    // An existing `Queued` record from the initial batch must NOT advance forward (`Dispatched`) now that
+    // `ep-w0-queued` is outside the active cohort.
+    assert_eq!(
+        ledger.record_delivery(
+            &camp,
+            "ep-w0-queued",
+            "key-w0-queued",
+            camp.epoch(),
+            EndpointExecutionState::Dispatched,
+        ),
+        Err(PatchError::EndpointNotInActiveCohort {
+            endpoint_id: String::from("ep-w0-queued"),
+        })
+    );
+
+    // Terminal failure reporting on the prior-wave record remains allowed (non-forward state),
+    // and the new active-cohort endpoint `ep-w1` advances normally.
+    assert_eq!(
+        ledger.record_delivery(
+            &camp,
+            "ep-w0-queued",
+            "key-w0-queued",
+            camp.epoch(),
+            EndpointExecutionState::FailedTerminal,
+        )?,
+        DeliveryOutcome::Transitioned
+    );
+    for st in [
+        EndpointExecutionState::Queued,
+        EndpointExecutionState::Dispatched,
+        EndpointExecutionState::Applying,
+    ] {
+        let _ = ledger.record_delivery(&camp, "ep-w1", "key-w1", camp.epoch(), st)?;
+    }
 
     Ok(())
 }

@@ -3121,4 +3121,50 @@ mod tests {
         assert_eq!(prepared.pending_digests.len(), 1);
         Ok(())
     }
+
+    #[test]
+    fn record_sequence_digest_sliding_never_evicts_entry_at_effective_floor()
+    -> Result<(), PatchError> {
+        let mut map = BTreeMap::new();
+        for seq in 1..=(MAX_CHANNEL_OBSERVED_SEQUENCE_DIGESTS as u64) {
+            let mut bytes = [0u8; 32];
+            bytes[0..8].copy_from_slice(&seq.to_be_bytes());
+            let _ = map.insert(seq, Sha256Digest::from_bytes(bytes));
+        }
+        let mut evicted_through = 0u64;
+        let next_seq = (MAX_CHANNEL_OBSERVED_SEQUENCE_DIGESTS as u64) + 1;
+        let next_digest = Sha256Digest::from_bytes([0xEE; 32]);
+
+        // When oldest_seq == effective_floor (1 == 1), eviction MUST NOT occur; the call must
+        // fail closed at capacity rather than evicting the active floor sequence.
+        assert_eq!(
+            record_sequence_digest_sliding(
+                &mut map,
+                &mut evicted_through,
+                next_seq,
+                Some(next_digest),
+                1
+            ),
+            Err(PatchError::InvalidField {
+                field: "observed_sequence_digests",
+            })
+        );
+        assert_eq!(evicted_through, 0);
+        assert!(map.contains_key(&1));
+        assert!(!map.contains_key(&next_seq));
+
+        // Once effective_floor strictly exceeds oldest_seq (1 < 2), sequence 1 is evicted and
+        // the new sequence is recorded cleanly.
+        record_sequence_digest_sliding(
+            &mut map,
+            &mut evicted_through,
+            next_seq,
+            Some(next_digest),
+            2,
+        )?;
+        assert_eq!(evicted_through, 1);
+        assert!(!map.contains_key(&1));
+        assert_eq!(map.get(&next_seq), Some(&next_digest));
+        Ok(())
+    }
 }

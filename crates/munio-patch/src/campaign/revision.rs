@@ -29,8 +29,8 @@ use super::ledger::{
 use super::pause::{AuthoritativePauseWindow, EffectivePauseStatus, PauseConfirmationInput};
 use super::{
     MAX_ADMISSION_START_BACKDATE_SKEW_SECS, MAX_CAMPAIGN_RINGS, MAX_ENDPOINTS_PER_CAMPAIGN,
-    MAX_EXECUTION_ENDPOINT_ID_BYTES, MAX_RETAINED_CHALLENGE_NONCES, MAX_TOTAL_CAMPAIGN_WAVES,
-    MAX_WAVES_PER_RING, compute_cohort_digest, compute_window_registry_digest,
+    MAX_RETAINED_CHALLENGE_NONCES, MAX_TOTAL_CAMPAIGN_WAVES, MAX_WAVES_PER_RING,
+    compute_cohort_digest, compute_window_registry_digest, is_valid_campaign_endpoint_id,
     update_len_prefixed_chunk, update_mcj1_chunk, validate_campaign_id, validate_challenge_nonce,
 };
 
@@ -1451,9 +1451,7 @@ impl CampaignRevision {
         if req.tenant_id != self.tenant_id {
             return Err(PatchError::TenantMismatch);
         }
-        if req.endpoint_id.trim().is_empty()
-            || req.endpoint_id.len() > MAX_EXECUTION_ENDPOINT_ID_BYTES
-        {
+        if !is_valid_campaign_endpoint_id(req.endpoint_id) {
             return Err(PatchError::InvalidField {
                 field: "endpoint_id",
             });

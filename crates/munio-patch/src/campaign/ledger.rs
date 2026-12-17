@@ -21,8 +21,8 @@ use super::{
     DEFAULT_MAX_ANCHORED_TENANTS, DEFAULT_MAX_CAMPAIGN_AUTHORITIES_GLOBAL,
     DEFAULT_MAX_CAMPAIGN_AUTHORITIES_PER_TENANT, DEFAULT_MAX_EXECUTION_LEDGER_ENTRIES,
     DEFAULT_MAX_EXECUTION_LEDGER_ENTRIES_PER_TENANT, DEFAULT_MAX_RETIRED_CAMPAIGNS_GLOBAL,
-    DEFAULT_MAX_RETIRED_CAMPAIGNS_PER_TENANT, MAX_EXECUTION_ENDPOINT_ID_BYTES,
-    MAX_EXECUTION_IDEMPOTENCY_KEY_BYTES, MAX_RETAINED_CHALLENGE_NONCES, validate_campaign_id,
+    DEFAULT_MAX_RETIRED_CAMPAIGNS_PER_TENANT, MAX_EXECUTION_IDEMPOTENCY_KEY_BYTES,
+    MAX_RETAINED_CHALLENGE_NONCES, is_valid_campaign_endpoint_id, validate_campaign_id,
 };
 
 /// Terminal or in-progress status of an endpoint patch execution.
@@ -2114,8 +2114,7 @@ impl EndpointExecutionLedger {
         presented_epoch: u64,
         next_state: EndpointExecutionState,
     ) -> Result<DeliveryOutcome, PatchError> {
-        if endpoint_id.trim().is_empty()
-            || endpoint_id.len() > MAX_EXECUTION_ENDPOINT_ID_BYTES
+        if !is_valid_campaign_endpoint_id(endpoint_id)
             || idempotency_key.trim().is_empty()
             || idempotency_key.len() > MAX_EXECUTION_IDEMPOTENCY_KEY_BYTES
         {
@@ -2258,6 +2257,14 @@ impl EndpointExecutionLedger {
                     stale_evaluation,
                 };
                 Self::check_forward_dispatch_authority(campaign, &dispatch_authority)?;
+                let in_active_cohort = campaign
+                    .active_wave()
+                    .is_some_and(|wave| wave.pinned_cohort.contains(endpoint_id));
+                if !in_active_cohort {
+                    return Err(PatchError::EndpointNotInActiveCohort {
+                        endpoint_id: endpoint_id.to_owned(),
+                    });
+                }
                 let preflight_state = ReclaimedWatermarkPreflightState {
                     reclaimed_watermarks: &self.reclaimed_watermarks,
                     reclaimed_tenant_counts: &self.reclaimed_tenant_counts,
@@ -2513,7 +2520,7 @@ impl EndpointExecutionLedger {
         presented_epoch: u64,
         lease_expires_at_secs: i64,
     ) -> Result<i64, PatchError> {
-        if endpoint_id.trim().is_empty() || endpoint_id.len() > MAX_EXECUTION_ENDPOINT_ID_BYTES {
+        if !is_valid_campaign_endpoint_id(endpoint_id) {
             return Err(PatchError::InvalidField {
                 field: "endpoint_id",
             });

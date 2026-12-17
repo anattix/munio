@@ -23,10 +23,13 @@
 
 use std::collections::BTreeMap;
 
-use munio_contracts::digest::Sha256Digest;
+use munio_contracts::digest::{
+    DOMAIN_PATCH_COMPLIANCE_CHECK_SHA256_TAG, DOMAIN_PATCH_COMPLIANCE_ROLLUP_SHA256_TAG,
+    Sha256Digest,
+};
 use munio_contracts::ids::{PrincipalId, TenantId};
 use munio_contracts::mcj1::JsonValue;
-use munio_crypto::digest::try_sha256;
+use munio_crypto::digest::{try_sha256, try_sha256_domain};
 use munio_crypto::registry::{PolicyDecision, SignatureDomain, SignatureSuite};
 use munio_crypto::verify::CoSignatureEnvelope;
 use munio_evidence::base64::encode_standard;
@@ -44,8 +47,8 @@ use crate::error::PatchError;
 
 use super::ledger::{EndpointExecutionLedger, EndpointExecutionRecord, EndpointExecutionState};
 use super::{
-    MAX_EXECUTION_ENDPOINT_ID_BYTES, MAX_EXECUTION_IDEMPOTENCY_KEY_BYTES,
-    encode_cosignature_artifact, validate_campaign_id,
+    MAX_EXECUTION_IDEMPOTENCY_KEY_BYTES, encode_cosignature_artifact,
+    is_valid_campaign_endpoint_id, validate_campaign_id,
 };
 
 /// Control-mapping and attribution metadata for emitting a patch compliance Evidence 0.2 record.
@@ -168,11 +171,14 @@ fn compute_execution_check_digest(
         JsonValue::String(idempotency_key.to_owned()),
     );
     let canonical = JsonValue::Object(obj).to_canonical_string()?;
-    Ok(try_sha256(canonical.as_bytes())?)
+    Ok(try_sha256_domain(
+        DOMAIN_PATCH_COMPLIANCE_CHECK_SHA256_TAG,
+        canonical.as_bytes(),
+    )?)
 }
 
-/// Compute the canonical SHA-256 digest binding `(campaign_id, content_digest)` for a
-/// per-endpoint fail-dominant rollup Evidence 0.2 `check_id`.
+/// Compute the domain-separated canonical SHA-256 digest binding `(campaign_id, content_digest)`
+/// for a per-endpoint fail-dominant rollup Evidence 0.2 `check_id`.
 fn compute_rollup_check_digest(
     campaign_id: &str,
     content_digest: Sha256Digest,
@@ -191,7 +197,10 @@ fn compute_rollup_check_digest(
         JsonValue::String(format!("sha256:{}", content_digest.to_hex())),
     );
     let canonical = JsonValue::Object(obj).to_canonical_string()?;
-    Ok(try_sha256(canonical.as_bytes())?)
+    Ok(try_sha256_domain(
+        DOMAIN_PATCH_COMPLIANCE_ROLLUP_SHA256_TAG,
+        canonical.as_bytes(),
+    )?)
 }
 
 /// Format the bounded deterministic `check_id` for a single execution record.
@@ -261,9 +270,7 @@ fn build_compliance_evidence_object_for_subject(
         digest: signature_digest,
         value_b64: signature_value_b64,
     } = *signature_fields;
-    if subject_info.endpoint_id.trim().is_empty()
-        || subject_info.endpoint_id.len() > MAX_EXECUTION_ENDPOINT_ID_BYTES
-    {
+    if !is_valid_campaign_endpoint_id(subject_info.endpoint_id) {
         return Err(PatchError::InvalidField {
             field: "endpoint_id",
         });

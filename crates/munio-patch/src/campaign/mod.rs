@@ -16,6 +16,7 @@ use munio_contracts::digest::{
     DOMAIN_PATCH_COHORT_SHA256_TAG, DOMAIN_PATCH_PINNED_TIMEZONE_RULES_SHA256_TAG,
     DOMAIN_PATCH_WINDOW_REGISTRY_SHA256_TAG, Sha256Digest,
 };
+use munio_contracts::ids::is_canonical_identifier;
 use munio_contracts::mcj1::JsonValue;
 use munio_crypto::digest::{Sha256DomainHasher, try_sha256_domain};
 use munio_crypto::verify::CoSignatureEnvelope;
@@ -117,8 +118,26 @@ pub fn validate_campaign_id(campaign_id: &str) -> Result<(), PatchError> {
     Ok(())
 }
 
-/// Maximum byte length permitted for endpoint identifiers in pinned cohorts and execution records.
-pub const MAX_EXECUTION_ENDPOINT_ID_BYTES: usize = 256;
+/// Maximum byte length permitted for endpoint identifiers in pinned cohorts, window registries,
+/// admission requests, pause receipts, execution records, and compliance evidence.
+///
+/// Bounded to `249` bytes so derived `device:{endpoint_id}` scopes (`7 + 249 = 256`) always
+/// satisfy the 256-byte canonical identifier contract enforced by the window kernel.
+pub const MAX_EXECUTION_ENDPOINT_ID_BYTES: usize = 249;
+
+/// Return `true` iff `endpoint_id` is a valid canonical campaign endpoint identifier
+/// (`1..=249` lowercase ASCII canonical identifier bytes).
+#[must_use]
+pub fn is_valid_campaign_endpoint_id(endpoint_id: &str) -> bool {
+    endpoint_id.len() <= MAX_EXECUTION_ENDPOINT_ID_BYTES && is_canonical_identifier(endpoint_id)
+}
+
+/// Return `true` iff `scope` satisfies the kernel maintenance-window target scope contract
+/// (`"*"` or a canonical lowercase ASCII identifier of at most 256 bytes).
+#[must_use]
+pub fn is_valid_window_target_scope(scope: &str) -> bool {
+    scope == "*" || is_canonical_identifier(scope)
+}
 
 /// Maximum byte length permitted for caller-supplied execution idempotency keys.
 pub const MAX_EXECUTION_IDEMPOTENCY_KEY_BYTES: usize = 256;
@@ -200,11 +219,7 @@ pub fn validate_challenge_nonce(nonce: &str) -> Result<(), PatchError> {
 /// Returns [`PatchError::InvalidField`] if the cohort is empty or contains any blank endpoint ID,
 /// or [`PatchError::Mcj1`] / [`PatchError::Digest`] if encoding or hashing fails.
 pub fn compute_cohort_digest(cohort: &BTreeSet<String>) -> Result<Sha256Digest, PatchError> {
-    if cohort.is_empty()
-        || cohort
-            .iter()
-            .any(|ep| ep.trim().is_empty() || ep.len() > MAX_EXECUTION_ENDPOINT_ID_BYTES)
-    {
+    if cohort.is_empty() || cohort.iter().any(|ep| !is_valid_campaign_endpoint_id(ep)) {
         return Err(PatchError::InvalidField {
             field: "pinned_cohort",
         });
@@ -335,7 +350,7 @@ pub fn compute_window_registry_digest(
         if win.scope.tenant_id != registry.tenant_id {
             return Err(PatchError::TenantMismatch);
         }
-        if win.scope.target_scope.trim().is_empty() {
+        if !is_valid_window_target_scope(&win.scope.target_scope) {
             return Err(PatchError::WindowScopeMismatch);
         }
         if win.interval.start_utc >= win.interval.end_utc {
@@ -376,10 +391,9 @@ pub fn compute_window_registry_digest(
 
     let mut memberships_json = BTreeMap::new();
     for (endpoint_id, scopes) in &registry.endpoint_scope_memberships {
-        if endpoint_id.trim().is_empty()
-            || endpoint_id.len() > MAX_EXECUTION_ENDPOINT_ID_BYTES
+        if !is_valid_campaign_endpoint_id(endpoint_id)
             || scopes.is_empty()
-            || scopes.iter().any(|s| s.trim().is_empty())
+            || scopes.iter().any(|s| !is_valid_window_target_scope(s))
         {
             return Err(PatchError::InvalidField {
                 field: "endpoint_scope_memberships",

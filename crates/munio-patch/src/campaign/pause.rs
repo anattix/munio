@@ -14,7 +14,7 @@ use crate::catalog::{
 };
 use crate::error::PatchError;
 
-use super::{MAX_EXECUTION_ENDPOINT_ID_BYTES, validate_campaign_id, validate_challenge_nonce};
+use super::{is_valid_campaign_endpoint_id, validate_campaign_id, validate_challenge_nonce};
 
 /// Signed pause acknowledgement payload emitted by an endpoint confirming that it has stopped work
 /// at an exact campaign revision, content digest, epoch, and pause challenge nonce.
@@ -117,8 +117,7 @@ impl VerifiedPauseReceipt {
     ) -> Result<Self, PatchError> {
         if validate_campaign_id(&receipt.campaign_id).is_err()
             || receipt.campaign_revision == 0
-            || receipt.endpoint_id.trim().is_empty()
-            || receipt.endpoint_id.len() > MAX_EXECUTION_ENDPOINT_ID_BYTES
+            || !is_valid_campaign_endpoint_id(&receipt.endpoint_id)
             || receipt.campaign_epoch == 0
         {
             return Err(PatchError::InvalidField {

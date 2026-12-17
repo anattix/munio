@@ -598,6 +598,29 @@ fn fold_group_into_effective(
     }
 }
 
+fn digest_to_u128_pair(d: &Sha256Digest) -> (u128, u128) {
+    let b = d.as_bytes();
+    let hi = u128::from_be_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+        b[14], b[15],
+    ]);
+    let lo = u128::from_be_bytes([
+        b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23], b[24], b[25], b[26], b[27], b[28],
+        b[29], b[30], b[31],
+    ]);
+    (hi, lo)
+}
+
+fn cmp_window_group_key(
+    a: (&WindowScopeKey, Sha256Digest),
+    b: (&WindowScopeKey, Sha256Digest),
+) -> core::cmp::Ordering {
+    u128::from_be_bytes(*a.0.tenant_id.as_bytes())
+        .cmp(&u128::from_be_bytes(*b.0.tenant_id.as_bytes()))
+        .then_with(|| a.0.target_scope.cmp(&b.0.target_scope))
+        .then_with(|| digest_to_u128_pair(&a.1).cmp(&digest_to_u128_pair(&b.1)))
+}
+
 /// Combine applicable maintenance windows using the normative overlap rule:
 ///
 /// - Windows with the **same** `(tenant_id, target_scope)` and **identical** `gate_policy_digest`
@@ -637,10 +660,19 @@ pub fn evaluate_overlapping_windows(
         items[idx] = ((&w.scope, w.gate_policy_digest), validated);
     }
 
-    items.sort_unstable_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.start_utc.cmp(&b.1.start_utc))
-    });
+    let cmp_item = |a: &((&WindowScopeKey, Sha256Digest), WindowInterval),
+                    b: &((&WindowScopeKey, Sha256Digest), WindowInterval)| {
+        cmp_window_group_key(a.0, b.0).then_with(|| a.1.start_utc.cmp(&b.1.start_utc))
+    };
+    match items.as_mut_slice() {
+        [] | [_] => {}
+        [a, b] => {
+            if cmp_item(a, b).is_gt() {
+                core::mem::swap(a, b);
+            }
+        }
+        slice => slice.sort_unstable_by(cmp_item),
+    }
 
     let mut group = alloc::vec![zero_iv; n];
     let mut effective = alloc::vec![zero_iv; n];
@@ -651,7 +683,7 @@ pub fn evaluate_overlapping_windows(
     let mut current_key = items[0].0;
     let mut group_len = push_sorted_interval(&mut group, 0, items[0].1);
     for item in items.iter().skip(1) {
-        if item.0 == current_key {
+        if cmp_window_group_key(item.0, current_key).is_eq() {
             group_len = push_sorted_interval(&mut group, group_len, item.1);
         } else {
             fold_group_into_effective(
@@ -1191,33 +1223,159 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(34)]
+    #[kani::unwind(18)]
     #[kani::solver(cadical)]
-    fn kani_window_evaluate_overlapping_windows_matches_oracle() {
-        let Ok(tenant_a) = TenantId::parse("11111111-1111-1111-1111-111111111111") else {
-            kani::assert(false, "valid static tenant UUID literal");
-            return;
-        };
-        let Ok(tenant_b) = TenantId::parse("22222222-2222-2222-2222-222222222222") else {
-            kani::assert(false, "valid static tenant UUID literal");
+    fn kani_window_evaluate_overlapping_windows_validation_errors() {
+        let tenant_a_res = TenantId::parse("11111111-1111-1111-1111-111111111111");
+        assert!(tenant_a_res.is_ok());
+        let Ok(tenant_a) = tenant_a_res else {
             return;
         };
         let policy_a = Sha256Digest::from_bytes([0x11u8; 32]);
-        let policy_b = Sha256Digest::from_bytes([0x22u8; 32]);
-
-        let count: usize = usize::from(kani::any::<u8>() % 3); // 0, 1, or 2 windows
+        let count: usize = 1 + usize::from(kani::any::<bool>()); // 1 or 2 windows
 
         let make_window = || {
-            let tenant_sel: bool = kani::any();
             let scope_sel: u8 = kani::any::<u8>() % 4;
-            let policy_sel: bool = kani::any();
-            let start = i64::from(kani::any::<u8>() % 4);
-            let end = i64::from(kani::any::<u8>() % 5);
+            let start = i64::from(kani::any::<u8>() % 3);
+            let end = i64::from(kani::any::<u8>() % 3);
             let target_scope = match scope_sel {
                 0 => String::from("*"),
                 1 => String::from("a"),
                 2 => String::new(),
                 _ => String::from("!"),
+            };
+            let w = ScopedWindow {
+                scope: WindowScopeKey {
+                    tenant_id: tenant_a.clone(),
+                    target_scope,
+                },
+                gate_policy_digest: policy_a,
+                interval: WindowInterval {
+                    start_utc: start,
+                    end_utc: end,
+                },
+            };
+            (w, scope_sel, start, end)
+        };
+
+        let (w0, s0, st0, en0) = make_window();
+        let (w1, s1, st1, en1) = make_window();
+
+        let check = |scope_sel: u8, st: i64, en: i64| -> Option<WindowError> {
+            if scope_sel == 2 {
+                Some(WindowError::EmptyTargetScope)
+            } else if scope_sel == 3 {
+                Some(WindowError::InvalidTargetScope)
+            } else if st >= en {
+                Some(WindowError::InvalidWindowInterval)
+            } else {
+                None
+            }
+        };
+        let expected_err = if count == 1 {
+            check(s0, st0, en0)
+        } else {
+            check(s0, st0, en0).or_else(|| check(s1, st1, en1))
+        };
+        let Some(err) = expected_err else {
+            return;
+        };
+
+        let res = if count == 1 {
+            evaluate_overlapping_windows(&[w0])
+        } else {
+            evaluate_overlapping_windows(&[w0, w1])
+        };
+        assert_eq!(res, Err(err));
+        kani::cover!(res == Err(WindowError::EmptyTargetScope));
+        kani::cover!(res == Err(WindowError::InvalidTargetScope));
+        kani::cover!(res == Err(WindowError::InvalidWindowInterval));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    #[kani::solver(cadical)]
+    fn kani_window_evaluate_overlapping_windows_empty_and_single() {
+        let tenant_a_res = TenantId::parse("11111111-1111-1111-1111-111111111111");
+        assert!(tenant_a_res.is_ok());
+        let Ok(tenant_a) = tenant_a_res else {
+            return;
+        };
+        let policy_a = Sha256Digest::from_bytes([0x11u8; 32]);
+        let is_empty: bool = kani::any();
+        let scope_sel: bool = kani::any();
+        let start = i64::from(kani::any::<u8>() % 4);
+        let len = i64::from(1 + (kani::any::<u8>() % 4));
+        let end = start + len;
+        let w0 = ScopedWindow {
+            scope: WindowScopeKey {
+                tenant_id: tenant_a,
+                target_scope: if scope_sel {
+                    String::from("*")
+                } else {
+                    String::from("a")
+                },
+            },
+            gate_policy_digest: policy_a,
+            interval: WindowInterval {
+                start_utc: start,
+                end_utc: end,
+            },
+        };
+
+        let res = if is_empty {
+            evaluate_overlapping_windows(&[])
+        } else {
+            evaluate_overlapping_windows(&[w0])
+        };
+        assert!(res.is_ok());
+        let Ok(effective) = res else {
+            return;
+        };
+        if is_empty {
+            assert!(effective.is_empty());
+        } else {
+            assert_eq!(effective.len(), 1);
+            assert_eq!(
+                effective[0],
+                WindowInterval {
+                    start_utc: start,
+                    end_utc: end,
+                }
+            );
+        }
+        kani::cover!(is_empty && effective.is_empty());
+        kani::cover!(!is_empty && effective.len() == 1);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    #[kani::solver(cadical)]
+    fn kani_window_evaluate_overlapping_windows_matches_oracle() {
+        let tenant_a_res = TenantId::parse("11111111-1111-1111-1111-111111111111");
+        assert!(tenant_a_res.is_ok());
+        let Ok(tenant_a) = tenant_a_res else {
+            return;
+        };
+        let tenant_b_res = TenantId::parse("22222222-2222-2222-2222-222222222222");
+        assert!(tenant_b_res.is_ok());
+        let Ok(tenant_b) = tenant_b_res else {
+            return;
+        };
+        let policy_a = Sha256Digest::from_bytes([0x11u8; 32]);
+        let policy_b = Sha256Digest::from_bytes([0x22u8; 32]);
+
+        let make_valid_window = || {
+            let tenant_sel: bool = kani::any();
+            let scope_sel: bool = kani::any();
+            let policy_sel: bool = kani::any();
+            let start = i64::from(kani::any::<u8>() % 4);
+            let len = i64::from(1 + (kani::any::<u8>() % 4));
+            let end = start + len;
+            let target_scope = if scope_sel {
+                String::from("*")
+            } else {
+                String::from("a")
             };
             let w = ScopedWindow {
                 scope: WindowScopeKey {
@@ -1237,90 +1395,44 @@ mod kani_proofs {
             (w, tenant_sel, scope_sel, policy_sel, start, end)
         };
 
-        let (w0, t0, s0, p0, st0, en0) = make_window();
-        let (w1, t1, s1, p1, st1, en1) = make_window();
+        let (w0, t0, s0, p0, st0, en0) = make_valid_window();
+        let (w1, t1, s1, p1, st1, en1) = make_valid_window();
 
-        // Dispatch on concrete slice lengths (0, 1, 2) so CBMC sees constant `n` and
-        // never symbolically enters the unreachable `n >= 3` `sort_unstable_by` arm.
-        let res = if count == 0 {
-            evaluate_overlapping_windows(&[])
-        } else if count == 1 {
-            evaluate_overlapping_windows(&[w0])
-        } else {
-            evaluate_overlapping_windows(&[w0, w1])
+        let res = evaluate_overlapping_windows(&[w0, w1]);
+        assert!(res.is_ok());
+        let Ok(effective) = res else {
+            return;
         };
 
-        // Independent validation oracle (matches exact first-error-wins scan order).
-        let expected_err = {
-            let check = |scope_sel: u8, st: i64, en: i64| -> Option<WindowError> {
-                if scope_sel == 2 {
-                    Some(WindowError::EmptyTargetScope)
-                } else if scope_sel == 3 {
-                    Some(WindowError::InvalidTargetScope)
-                } else if st >= en {
-                    Some(WindowError::InvalidWindowInterval)
-                } else {
-                    None
-                }
-            };
-            match count {
-                0 => None,
-                1 => check(s0, st0, en0),
-                _ => check(s0, st0, en0).or_else(|| check(s1, st1, en1)),
+        // Canonical strictly sorted, disjoint, non-contiguous intervals.
+        let mut prev_end: Option<i64> = None;
+        for iv in &effective {
+            assert!(iv.start_utc < iv.end_utc);
+            if let Some(pe) = prev_end {
+                assert!(pe < iv.start_utc);
             }
-        };
-
-        if let Some(err) = expected_err {
-            assert_eq!(res, Err(err));
-            kani::cover!(res == Err(WindowError::EmptyTargetScope));
-            kani::cover!(res == Err(WindowError::InvalidTargetScope));
-            kani::cover!(res == Err(WindowError::InvalidWindowInterval));
-        } else {
-            assert!(res.is_ok());
-            if let Ok(effective) = res {
-                // Canonical strictly sorted, disjoint, non-contiguous intervals.
-                let mut prev_end: Option<i64> = None;
-                for iv in &effective {
-                    assert!(iv.start_utc < iv.end_utc);
-                    if let Some(pe) = prev_end {
-                        assert!(pe < iv.start_utc);
-                    }
-                    prev_end = Some(iv.end_utc);
-                }
-
-                // Pointwise membership oracle over all t in [0, 5).
-                let t = i64::from(kani::any::<u8>() % 5);
-                let in_result = effective
-                    .iter()
-                    .any(|iv| iv.start_utc <= t && t < iv.end_utc);
-                let in_oracle = match count {
-                    0 => false,
-                    1 => st0 <= t && t < en0,
-                    _ => {
-                        let same_group = t0 == t1 && s0 == s1 && p0 == p1;
-                        let cov0 = st0 <= t && t < en0;
-                        let cov1 = st1 <= t && t < en1;
-                        if same_group {
-                            cov0 || cov1
-                        } else {
-                            cov0 && cov1
-                        }
-                    }
-                };
-                assert_eq!(in_result, in_oracle);
-
-                kani::cover!(count == 0 && effective.is_empty());
-                kani::cover!(
-                    count == 2 && t0 == t1 && s0 == s1 && p0 == p1 && effective.len() == 1
-                );
-                kani::cover!(
-                    count == 2 && (t0 != t1 || s0 != s1 || p0 != p1) && !effective.is_empty()
-                );
-                kani::cover!(
-                    count == 2 && (t0 != t1 || s0 != s1 || p0 != p1) && effective.is_empty()
-                );
-            }
+            prev_end = Some(iv.end_utc);
         }
+
+        // Pointwise membership oracle over all t in [0, 7).
+        let t = i64::from(kani::any::<u8>() % 7);
+        let in_result = effective
+            .iter()
+            .any(|iv| iv.start_utc <= t && t < iv.end_utc);
+        let same_group = t0 == t1 && s0 == s1 && p0 == p1;
+        let cov0 = st0 <= t && t < en0;
+        let cov1 = st1 <= t && t < en1;
+        let in_oracle = if same_group {
+            cov0 || cov1
+        } else {
+            cov0 && cov1
+        };
+        assert_eq!(in_result, in_oracle);
+
+        kani::cover!(same_group && effective.len() == 1);
+        kani::cover!(same_group && effective.len() == 2);
+        kani::cover!(!same_group && !effective.is_empty());
+        kani::cover!(!same_group && effective.is_empty());
     }
 }
 
