@@ -136,6 +136,13 @@ pub enum PatchError {
         /// Endpoint identifier that already succeeded.
         endpoint_id: String,
     },
+    /// Endpoint exceeded the per-endpoint execution attempt budget admitted for this campaign revision.
+    EndpointAttemptLimitExceeded {
+        /// Endpoint identifier that exhausted its admitted attempt budget.
+        endpoint_id: String,
+        /// Admitted maximum number of execution attempts permitted per endpoint.
+        max_attempts: usize,
+    },
     /// Endpoint appeared in more than one cohort across a campaign revision's rings and waves.
     DuplicateEndpointAcrossCohorts {
         /// Duplicated endpoint identifier.
@@ -499,6 +506,16 @@ impl fmt::Display for PatchError {
                     "patch: endpoint `{safe}` already completed verified execution for this revision"
                 )
             }
+            Self::EndpointAttemptLimitExceeded {
+                endpoint_id,
+                max_attempts,
+            } => {
+                let safe = format_escaped_bounded(endpoint_id, 64);
+                write!(
+                    f,
+                    "patch: endpoint `{safe}` reached its admitted attempt limit ({max_attempts})"
+                )
+            }
             Self::DuplicateEndpointAcrossCohorts { endpoint_id } => {
                 let safe = format_escaped_bounded(endpoint_id, 64);
                 write!(
@@ -717,6 +734,7 @@ impl std::error::Error for PatchError {
             | Self::TenantExecutionLedgerQuotaExceeded { .. }
             | Self::ConcurrentEndpointExecution { .. }
             | Self::EndpointExecutionAlreadyCompleted { .. }
+            | Self::EndpointAttemptLimitExceeded { .. }
             | Self::DuplicateEndpointAcrossCohorts { .. }
             | Self::WeakChallengeNonce
             | Self::ChallengeNonceReused
@@ -869,6 +887,13 @@ mod tests {
             (
                 PatchError::EndpointExecutionAlreadyCompleted {
                     endpoint_id: String::from("ep-done\r\n"),
+                },
+                false,
+            ),
+            (
+                PatchError::EndpointAttemptLimitExceeded {
+                    endpoint_id: String::from("ep-retry\x1b[31m"),
+                    max_attempts: 2,
                 },
                 false,
             ),

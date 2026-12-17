@@ -62,6 +62,16 @@ pub enum DependencyBlockKind {
         /// Required age in seconds.
         required_age_secs: u64,
     },
+    /// Prerequisite artifact failed the mandatory release-age gate because its presented emergency
+    /// waiver failed binding or validation.
+    BlockedByInvalidEmergencyWaiver {
+        /// Observed age in seconds.
+        observed_age_secs: u64,
+        /// Required age in seconds.
+        required_age_secs: u64,
+        /// Bounded static diagnostic reason describing why the presented emergency waiver failed.
+        reason: &'static str,
+    },
     /// Prerequisite artifact is missing one of its own required dependencies.
     BlockedByMissingDependency {
         /// Missing dependency artifact ID.
@@ -115,6 +125,16 @@ pub enum InstallabilityStatus {
         observed_age_secs: u64,
         /// Required age in seconds.
         required_age_secs: u64,
+    },
+    /// Artifact has not yet passed the mandatory release-age gate and its presented emergency
+    /// waiver failed binding or validation.
+    BlockedByInvalidEmergencyWaiver {
+        /// Observed age in seconds.
+        observed_age_secs: u64,
+        /// Required age in seconds.
+        required_age_secs: u64,
+        /// Bounded static diagnostic reason describing why the presented emergency waiver failed.
+        reason: &'static str,
     },
     /// One or more required prerequisite artifacts are neither installed nor present in the snapshot.
     BlockedByMissingDependency {
@@ -386,6 +406,15 @@ fn collapse_dependency_failure(
                     observed_age_secs,
                     required_age_secs,
                 },
+                InstallabilityStatus::BlockedByInvalidEmergencyWaiver {
+                    observed_age_secs,
+                    required_age_secs,
+                    reason,
+                } => DependencyBlockKind::BlockedByInvalidEmergencyWaiver {
+                    observed_age_secs,
+                    required_age_secs,
+                    reason,
+                },
                 InstallabilityStatus::BlockedByMissingDependency {
                     missing_dependency_id,
                 } => DependencyBlockKind::BlockedByMissingDependency {
@@ -459,16 +488,19 @@ fn evaluate_local_installability(
                 required_age_secs,
             }));
         }
-        Err(PatchError::InvalidEmergencyWaiver { .. } | PatchError::TenantMismatch) => {
+        Err(PatchError::InvalidEmergencyWaiver { reason }) => {
             let observed_age_secs = eval.context.now_secs.abs_diff(artifact.published_at_secs);
             let required_age_secs = eval
                 .channel
                 .min_release_age_secs
                 .max(artifact.release_age_policy_secs);
-            return Ok(Some(InstallabilityStatus::BlockedByReleaseAge {
-                observed_age_secs,
-                required_age_secs,
-            }));
+            return Ok(Some(
+                InstallabilityStatus::BlockedByInvalidEmergencyWaiver {
+                    observed_age_secs,
+                    required_age_secs,
+                    reason,
+                },
+            ));
         }
         Err(other) => return Err(other),
         Ok(()) => {}

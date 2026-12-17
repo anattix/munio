@@ -946,6 +946,34 @@ impl CampaignRevision {
             && ledger.check_campaign_authority_active(self).is_ok()
     }
 
+    /// Authoritatively issue or renew an execution lease for `endpoint_id` in `ledger`,
+    /// monotonically recording the maximum issued `lease_expires_at_secs` so subsequent
+    /// [`Self::effective_pause_status_in_ledger`] evaluations cannot be tricked by an understated
+    /// caller-supplied lease expiry.
+    ///
+    /// Enforces campaign retirement, revision-digest integrity, active ledger authority, exact
+    /// epoch equality (`presented_epoch == auth.max_epoch == self.epoch()`), active-cohort
+    /// membership, durable completion exclusion, and bounded per-tenant/global ledger capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError::InvalidField`], [`PatchError::StaleCampaignEpoch`],
+    /// [`PatchError::CampaignRevisionRetired`], [`PatchError::ConflictingCampaignRevisionDigest`],
+    /// [`PatchError::InvalidCampaignState`], [`PatchError::EndpointNotInActiveCohort`],
+    /// [`PatchError::EndpointExecutionAlreadyCompleted`],
+    /// [`PatchError::TenantExecutionLedgerQuotaExceeded`],
+    /// [`PatchError::ExecutionLedgerCapacityExceeded`], or
+    /// [`PatchError::RetiredCampaignArchiveFailed`].
+    pub fn issue_or_renew_lease_in_ledger(
+        &self,
+        ledger: &mut EndpointExecutionLedger,
+        endpoint_id: &str,
+        presented_epoch: u64,
+        lease_expires_at_secs: i64,
+    ) -> Result<i64, PatchError> {
+        ledger.record_issued_lease_expiry(self, endpoint_id, presented_epoch, lease_expires_at_secs)
+    }
+
     fn evaluate_pause_confirmation(
         &self,
         pause: AuthoritativePauseWindow<'_>,
@@ -1008,9 +1036,11 @@ impl CampaignRevision {
     /// Evaluate whether a ledger-authoritative pause or halt has provably taken effect on an
     /// endpoint, including disconnected endpoints.
     ///
-    /// Consults `ledger` for retirement, revision-digest integrity, and authoritative
-    /// paused/halted status, epoch, pause timestamp, and challenge nonce so stale pre-pause or
-    /// pre-resume clones cannot misreport pause status.
+    /// Consults `ledger` for retirement, revision-digest integrity, authoritative paused/halted
+    /// status, epoch, pause timestamp, challenge nonce, and the highest ledger-recorded execution
+    /// lease expiry for `input.endpoint_id` (taking
+    /// `max(tracked_lease_expiry, input.lease_expires_at_secs)`) so neither stale clones nor
+    /// understated caller-supplied lease timestamps can falsely report pause confirmation.
     ///
     /// # Errors
     ///
@@ -1024,6 +1054,15 @@ impl CampaignRevision {
     ) -> Result<EffectivePauseStatus, PatchError> {
         ledger.check_not_retired(self)?;
         ledger.check_revision_digest(self)?;
+        let effective_lease_expires_at_secs = ledger
+            .max_issued_lease_expiry_secs(self, input.endpoint_id)
+            .map_or(input.lease_expires_at_secs, |tracked| {
+                tracked.max(input.lease_expires_at_secs)
+            });
+        let effective_input = PauseConfirmationInput {
+            lease_expires_at_secs: effective_lease_expires_at_secs,
+            ..*input
+        };
         if let Some(auth) = ledger.campaign_authority_for(self) {
             if !(auth.paused || auth.halted) {
                 return Ok(EffectivePauseStatus::NotPaused);
@@ -1034,10 +1073,10 @@ impl CampaignRevision {
                     paused_at_secs: auth.paused_at_secs,
                     pause_challenge_nonce: auth.pause_challenge_nonce.as_deref(),
                 },
-                input,
+                &effective_input,
             );
         }
-        self.effective_pause_status(input)
+        self.effective_pause_status(&effective_input)
     }
 
     /// Internal promotion-gate evaluator invoked exclusively by

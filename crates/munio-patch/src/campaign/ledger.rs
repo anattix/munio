@@ -439,7 +439,16 @@ pub(super) fn cohort_counts_from_rollups(
 /// [`Self::prune_retired_campaign`] backed by a bounded retired-revision high-water-mark guard
 /// with fail-closed archival/reclamation/restoration via [`RetiredCampaignArchive`], and campaign
 /// lease-state binding on all forward dispatch transitions.
-#[derive(Clone)]
+///
+/// `EndpointExecutionLedger` intentionally does **not** implement [`Clone`] so callers cannot
+/// fork an authoritative ledger with divergent pause, lease, or verified anchor-checkpoint state:
+///
+/// ```compile_fail
+/// use munio_patch::campaign::EndpointExecutionLedger;
+///
+/// fn assert_clone<T: Clone>() {}
+/// assert_clone::<EndpointExecutionLedger>();
+/// ```
 pub struct EndpointExecutionLedger {
     pub(super) records: BTreeMap<ExecutionKey, EndpointExecutionRecord>,
     pub(super) terminal_tombstones: BTreeMap<ExecutionKey, TerminalTombstone>,
@@ -451,9 +460,12 @@ pub struct EndpointExecutionLedger {
     pub(super) authority_tenant_counts: BTreeMap<TenantId, usize>,
     pub(super) durable_succeeded: BTreeSet<EndpointTargetKey>,
     pub(super) endpoint_execution_ordinals: BTreeMap<EndpointTargetKey, u32>,
+    pub(super) endpoint_max_lease_expiry_secs: BTreeMap<EndpointTargetKey, i64>,
+    pub(super) lease_tenant_counts: BTreeMap<TenantId, usize>,
     pub(super) tenant_counts: BTreeMap<TenantId, usize>,
     pub(super) campaign_counts: BTreeMap<CampaignIdentityKey, usize>,
     pub(super) reserved_campaigns: BTreeMap<CampaignIdentityKey, usize>,
+    pub(super) admitted_max_attempts_per_endpoint: BTreeMap<CampaignIdentityKey, usize>,
     pub(super) unfilled_by_tenant: BTreeMap<TenantId, usize>,
     pub(super) unfilled_global: usize,
     pub(super) retired_high_water_marks: BTreeMap<(TenantId, String), u64>,
@@ -491,6 +503,14 @@ impl fmt::Debug for EndpointExecutionLedger {
             .field(
                 "deferred_retirement_authority_keys_len",
                 &self.deferred_retirement_authority_keys.len(),
+            )
+            .field(
+                "endpoint_max_lease_expiry_secs_len",
+                &self.endpoint_max_lease_expiry_secs.len(),
+            )
+            .field(
+                "admitted_max_attempts_per_endpoint_len",
+                &self.admitted_max_attempts_per_endpoint.len(),
             )
             .field(
                 "retired_campaigns_len",
@@ -572,9 +592,12 @@ impl Default for EndpointExecutionLedger {
             authority_tenant_counts: BTreeMap::new(),
             durable_succeeded: BTreeSet::new(),
             endpoint_execution_ordinals: BTreeMap::new(),
+            endpoint_max_lease_expiry_secs: BTreeMap::new(),
+            lease_tenant_counts: BTreeMap::new(),
             tenant_counts: BTreeMap::new(),
             campaign_counts: BTreeMap::new(),
             reserved_campaigns: BTreeMap::new(),
+            admitted_max_attempts_per_endpoint: BTreeMap::new(),
             unfilled_by_tenant: BTreeMap::new(),
             unfilled_global: 0,
             retired_high_water_marks: BTreeMap::new(),
@@ -602,6 +625,52 @@ impl Default for EndpointExecutionLedger {
 }
 
 impl EndpointExecutionLedger {
+    /// Snapshot this ledger in crate-internal unit tests, failing closed if the internal anchor
+    /// floor cache lock is poisoned. Public callers cannot clone [`EndpointExecutionLedger`]
+    /// because duplicating execution-ledger state would allow authority divergence across stale
+    /// copies.
+    #[cfg(test)]
+    pub(crate) fn try_clone_for_test(&self) -> Result<Self, PatchError> {
+        Ok(Self {
+            records: self.records.clone(),
+            terminal_tombstones: self.terminal_tombstones.clone(),
+            active_by_campaign_endpoint: self.active_by_campaign_endpoint.clone(),
+            revision_digests: self.revision_digests.clone(),
+            campaign_authority: self.campaign_authority.clone(),
+            deferred_retirement_authority_keys: self.deferred_retirement_authority_keys.clone(),
+            authority_tenant_counts: self.authority_tenant_counts.clone(),
+            durable_succeeded: self.durable_succeeded.clone(),
+            endpoint_execution_ordinals: self.endpoint_execution_ordinals.clone(),
+            endpoint_max_lease_expiry_secs: self.endpoint_max_lease_expiry_secs.clone(),
+            lease_tenant_counts: self.lease_tenant_counts.clone(),
+            tenant_counts: self.tenant_counts.clone(),
+            campaign_counts: self.campaign_counts.clone(),
+            reserved_campaigns: self.reserved_campaigns.clone(),
+            admitted_max_attempts_per_endpoint: self.admitted_max_attempts_per_endpoint.clone(),
+            unfilled_by_tenant: self.unfilled_by_tenant.clone(),
+            unfilled_global: self.unfilled_global,
+            retired_high_water_marks: self.retired_high_water_marks.clone(),
+            retired_tenant_counts: self.retired_tenant_counts.clone(),
+            reclaimed_watermarks: self.reclaimed_watermarks.clone(),
+            reclaimed_tenant_counts: self.reclaimed_tenant_counts.clone(),
+            retired_archive: self.retired_archive.clone(),
+            durable_floor_anchor: self.durable_floor_anchor.clone(),
+            durable_floor_anchor_checkpoints: self.durable_floor_anchor_checkpoints.clone(),
+            verified_anchor_floor_cache: self.verified_anchor_floor_cache.try_snapshot()?,
+            max_entries: self.max_entries,
+            max_entries_per_tenant: self.max_entries_per_tenant,
+            max_campaign_authorities_global: self.max_campaign_authorities_global,
+            max_campaign_authorities_per_tenant: self.max_campaign_authorities_per_tenant,
+            max_retired_campaigns_global: self.max_retired_campaigns_global,
+            max_retired_campaigns_per_tenant: self.max_retired_campaigns_per_tenant,
+            max_reclaimed_watermarks_global: self.max_reclaimed_watermarks_global,
+            max_reclaimed_watermarks_per_tenant: self.max_reclaimed_watermarks_per_tenant,
+            max_anchored_tenants: self.max_anchored_tenants,
+            deferred_watermark_observations: self.deferred_watermark_observations,
+            last_watermark_persistence_outcome: self.last_watermark_persistence_outcome,
+        })
+    }
+
     /// Construct an empty execution ledger bounded by [`DEFAULT_MAX_EXECUTION_LEDGER_ENTRIES`]
     /// and [`DEFAULT_MAX_EXECUTION_LEDGER_ENTRIES_PER_TENANT`].
     #[must_use]
@@ -721,9 +790,12 @@ impl EndpointExecutionLedger {
             authority_tenant_counts: BTreeMap::new(),
             durable_succeeded: BTreeSet::new(),
             endpoint_execution_ordinals: BTreeMap::new(),
+            endpoint_max_lease_expiry_secs: BTreeMap::new(),
+            lease_tenant_counts: BTreeMap::new(),
             tenant_counts: BTreeMap::new(),
             campaign_counts: BTreeMap::new(),
             reserved_campaigns: BTreeMap::new(),
+            admitted_max_attempts_per_endpoint: BTreeMap::new(),
             unfilled_by_tenant: BTreeMap::new(),
             unfilled_global: 0,
             retired_high_water_marks: BTreeMap::new(),
@@ -1553,7 +1625,16 @@ impl EndpointExecutionLedger {
         let delta = new_unfilled.saturating_sub(old_unfilled);
         let next_authority =
             self.prepare_campaign_authority(campaign, AuthorityTransition::Observe)?;
-        self.reserved_campaigns.insert(camp_key, new_reserved);
+        let new_max_attempts = self
+            .admitted_max_attempts_per_endpoint
+            .get(&camp_key)
+            .copied()
+            .unwrap_or(0)
+            .max(max_attempts_per_endpoint);
+        self.reserved_campaigns
+            .insert(camp_key.clone(), new_reserved);
+        self.admitted_max_attempts_per_endpoint
+            .insert(camp_key, new_max_attempts);
         self.commit_campaign_authority(campaign, next_authority, observed_hwm);
         if delta != 0 {
             *self
@@ -1746,7 +1827,7 @@ impl EndpointExecutionLedger {
         }
         let ordinal_keys: Vec<EndpointTargetKey> = self
             .endpoint_execution_ordinals
-            .range(target_start..)
+            .range(target_start.clone()..)
             .take_while(|(target, _)| {
                 target.tenant_id == *tenant_id
                     && target.campaign_id == campaign_id
@@ -1756,6 +1837,28 @@ impl EndpointExecutionLedger {
             .collect();
         for key in ordinal_keys {
             self.endpoint_execution_ordinals.remove(&key);
+        }
+        let lease_keys: Vec<EndpointTargetKey> = self
+            .endpoint_max_lease_expiry_secs
+            .range(target_start..)
+            .take_while(|(target, _)| {
+                target.tenant_id == *tenant_id
+                    && target.campaign_id == campaign_id
+                    && target.campaign_revision <= up_to_revision
+            })
+            .map(|(target, _)| target.clone())
+            .collect();
+        let removed_leases = lease_keys.len();
+        for key in lease_keys {
+            self.endpoint_max_lease_expiry_secs.remove(&key);
+        }
+        if removed_leases != 0
+            && let Some(count) = self.lease_tenant_counts.get_mut(tenant_id)
+        {
+            *count = count.saturating_sub(removed_leases);
+            if *count == 0 {
+                self.lease_tenant_counts.remove(tenant_id);
+            }
         }
 
         let camp_start = CampaignIdentityKey {
@@ -1776,6 +1879,12 @@ impl EndpointExecutionLedger {
             .map(|(key, _)| key.clone())
             .collect();
         camp_keys.extend(
+            self.admitted_max_attempts_per_endpoint
+                .range(camp_start.clone()..)
+                .take_while(|(key, _)| matches_camp(key))
+                .map(|(key, _)| key.clone()),
+        );
+        camp_keys.extend(
             self.campaign_counts
                 .range(camp_start..)
                 .take_while(|(key, _)| matches_camp(key))
@@ -1784,6 +1893,7 @@ impl EndpointExecutionLedger {
         for camp_key in camp_keys {
             let old_unfilled = self.unfilled_reservation_for_campaign(&camp_key);
             self.reserved_campaigns.remove(&camp_key);
+            self.admitted_max_attempts_per_endpoint.remove(&camp_key);
             self.campaign_counts.remove(&camp_key);
             self.decrease_unfilled_counters(tenant_id, old_unfilled);
         }
@@ -1993,6 +2103,7 @@ impl EndpointExecutionLedger {
     /// [`PatchError::ExecutionEpochRebind`], [`PatchError::InvalidCampaignState`],
     /// [`PatchError::EndpointNotInActiveCohort`], [`PatchError::ConcurrentEndpointExecution`],
     /// [`PatchError::EndpointExecutionAlreadyCompleted`],
+    /// [`PatchError::EndpointAttemptLimitExceeded`],
     /// [`PatchError::TenantExecutionLedgerQuotaExceeded`], or
     /// [`PatchError::ExecutionLedgerCapacityExceeded`].
     pub fn record_delivery(
@@ -2306,6 +2417,26 @@ impl EndpointExecutionLedger {
             campaign_revision,
             content_digest,
         };
+        let prior_attempts = self
+            .endpoint_execution_ordinals
+            .get(&target)
+            .copied()
+            .unwrap_or(0);
+        if let Some(&max_attempts) = self.admitted_max_attempts_per_endpoint.get(&camp_key)
+            && !usize::try_from(prior_attempts).is_ok_and(|n| n < max_attempts)
+        {
+            return Err(PatchError::EndpointAttemptLimitExceeded {
+                endpoint_id: endpoint_id.to_owned(),
+                max_attempts,
+            });
+        }
+        if let Some(&reserved) = self.reserved_campaigns.get(&camp_key)
+            && self.campaign_entry_count(&camp_key) >= reserved
+        {
+            return Err(PatchError::ExecutionLedgerCapacityExceeded {
+                max_entries: reserved,
+            });
+        }
         let had_unfilled = self.unfilled_reservation_for_campaign(&camp_key) > 0;
         if !had_unfilled {
             if self.committed_tenant_entries(&tenant_id) >= self.max_entries_per_tenant {
@@ -2323,12 +2454,7 @@ impl EndpointExecutionLedger {
         let next_authority =
             self.prepare_campaign_authority(campaign, AuthorityTransition::Observe)?;
         self.commit_campaign_authority(campaign, next_authority, observed_hwm);
-        let retry_ordinal = self
-            .endpoint_execution_ordinals
-            .get(&target)
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(1);
+        let retry_ordinal = prior_attempts.saturating_add(1);
         self.endpoint_execution_ordinals
             .insert(target, retry_ordinal);
         self.records.insert(
@@ -2360,6 +2486,126 @@ impl EndpointExecutionLedger {
             self.decrease_unfilled_counters(&tenant_id, 1);
         }
         Ok(DeliveryOutcome::AcceptedNew)
+    }
+
+    /// Return the highest execution-lease expiration timestamp (UTC seconds) authoritatively
+    /// recorded in this ledger for `(campaign, endpoint_id)`, if any lease was issued or renewed.
+    #[must_use]
+    pub fn max_issued_lease_expiry_secs(
+        &self,
+        campaign: &CampaignRevision,
+        endpoint_id: &str,
+    ) -> Option<i64> {
+        let target = EndpointTargetKey {
+            tenant_id: campaign.tenant_id().clone(),
+            campaign_id: campaign.campaign_id().to_owned(),
+            campaign_revision: campaign.revision(),
+            content_digest: campaign.content_digest(),
+            endpoint_id: endpoint_id.to_owned(),
+        };
+        self.endpoint_max_lease_expiry_secs.get(&target).copied()
+    }
+
+    pub(super) fn record_issued_lease_expiry(
+        &mut self,
+        campaign: &CampaignRevision,
+        endpoint_id: &str,
+        presented_epoch: u64,
+        lease_expires_at_secs: i64,
+    ) -> Result<i64, PatchError> {
+        if endpoint_id.trim().is_empty() || endpoint_id.len() > MAX_EXECUTION_ENDPOINT_ID_BYTES {
+            return Err(PatchError::InvalidField {
+                field: "endpoint_id",
+            });
+        }
+        let current_epoch = campaign.epoch();
+        if presented_epoch == 0 {
+            return Err(PatchError::StaleCampaignEpoch {
+                current_epoch,
+                presented_epoch,
+            });
+        }
+        let observed_hwm = self.check_not_retired(campaign)?;
+        self.preflight_reclaimed_watermark_capacity(
+            campaign.tenant_id(),
+            campaign.campaign_id(),
+            observed_hwm,
+        )?;
+        self.check_revision_digest(campaign)?;
+        self.check_campaign_authority_capacity(campaign)?;
+        let dispatch_authority = {
+            let authority = self.campaign_authority_for(campaign);
+            ForwardDispatchAuthoritySnapshot {
+                presented_epoch,
+                authoritative_epoch: authority.map_or(current_epoch, |auth| auth.max_epoch),
+                authoritative_halted: authority.is_some_and(|auth| auth.halted)
+                    || campaign.state() == CampaignState::Halted,
+                authoritative_completed: authority.is_some_and(|auth| auth.completed)
+                    || campaign.state() == CampaignState::Completed,
+                authoritative_paused: authority.is_some_and(|auth| auth.paused)
+                    || campaign.state() == CampaignState::Paused,
+                stale_progress: authority
+                    .is_some_and(|auth| campaign.progress_tuple() != auth.progress_tuple()),
+                stale_evaluation: authority
+                    .is_some_and(|auth| campaign.evaluation_version() != auth.evaluation_version),
+            }
+        };
+        Self::check_forward_dispatch_authority(campaign, &dispatch_authority)?;
+        let in_active_cohort = campaign
+            .active_wave()
+            .is_some_and(|wave| wave.pinned_cohort.contains(endpoint_id));
+        if !in_active_cohort {
+            return Err(PatchError::EndpointNotInActiveCohort {
+                endpoint_id: endpoint_id.to_owned(),
+            });
+        }
+        let tenant_id = campaign.tenant_id().clone();
+        let target = EndpointTargetKey {
+            tenant_id: tenant_id.clone(),
+            campaign_id: campaign.campaign_id().to_owned(),
+            campaign_revision: campaign.revision(),
+            content_digest: campaign.content_digest(),
+            endpoint_id: endpoint_id.to_owned(),
+        };
+        if self.durable_succeeded.contains(&target) {
+            return Err(PatchError::EndpointExecutionAlreadyCompleted {
+                endpoint_id: endpoint_id.to_owned(),
+            });
+        }
+        let is_new_target = !self.endpoint_max_lease_expiry_secs.contains_key(&target);
+        if is_new_target {
+            let tenant_leases = self
+                .lease_tenant_counts
+                .get(&tenant_id)
+                .copied()
+                .unwrap_or(0);
+            if tenant_leases >= self.max_entries_per_tenant {
+                return Err(PatchError::TenantExecutionLedgerQuotaExceeded {
+                    max_entries_per_tenant: self.max_entries_per_tenant,
+                });
+            }
+            if self.endpoint_max_lease_expiry_secs.len() >= self.max_entries {
+                return Err(PatchError::ExecutionLedgerCapacityExceeded {
+                    max_entries: self.max_entries,
+                });
+            }
+        }
+        let next_authority =
+            self.prepare_campaign_authority(campaign, AuthorityTransition::Observe)?;
+        self.commit_campaign_authority(campaign, next_authority, observed_hwm);
+        let effective_expiry = self
+            .endpoint_max_lease_expiry_secs
+            .get(&target)
+            .copied()
+            .map_or(lease_expires_at_secs, |prev| {
+                prev.max(lease_expires_at_secs)
+            });
+        self.endpoint_max_lease_expiry_secs
+            .insert(target, effective_expiry);
+        if is_new_target {
+            *self.lease_tenant_counts.entry(tenant_id).or_insert(0) += 1;
+        }
+        Ok(effective_expiry)
     }
 
     /// Look up a live recorded execution by composite key.

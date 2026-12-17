@@ -1400,17 +1400,40 @@ mod kani_proofs {
         let content_digest = Sha256Digest::from_bytes([0x33; 32]);
         let req_max_age_secs = 90u64;
         let default_max_age_secs = 30u64;
+
+        let min_success_den = u64::from(kani::any::<u8>() & 0x03) + 1;
+        let min_success_num = u64::from(kani::any::<u8>() & 0x07);
+        kani::assume(min_success_num <= min_success_den);
+
+        let has_max_failure: bool = kani::any();
+        let max_failure_rate = if has_max_failure {
+            let max_fail_den = u64::from(kani::any::<u8>() & 0x03) + 1;
+            let max_fail_num = u64::from(kani::any::<u8>() & 0x07);
+            kani::assume(max_fail_num <= max_fail_den);
+            Some(RationalThreshold {
+                numerator: max_fail_num,
+                denominator: max_fail_den,
+            })
+        } else {
+            None
+        };
+        if min_success_num == 0 {
+            kani::assume(matches!(
+                max_failure_rate,
+                Some(mf) if mf.numerator < mf.denominator
+            ));
+        }
+        let minimum_sample = u64::from(kani::any::<u8>() & 0x03) + 1;
+        let required_soak_secs = 60u64;
+
         let policy = GatePolicy {
             min_success_rate: RationalThreshold {
-                numerator: 3,
-                denominator: 4,
+                numerator: min_success_num,
+                denominator: min_success_den,
             },
-            max_failure_rate: Some(RationalThreshold {
-                numerator: 1,
-                denominator: 4,
-            }),
-            minimum_sample: 2,
-            required_soak_secs: 60,
+            max_failure_rate,
+            minimum_sample,
+            required_soak_secs,
             max_evaluation_gap_secs: 300,
             required_signals: alloc::vec![RequiredHealthSignal::new("a", req_max_age_secs)],
             default_signal_max_age_secs: default_max_age_secs,
@@ -1437,13 +1460,18 @@ mod kani_proofs {
             };
             evaluate_promotion_gate(&policy, &obs, None)
         };
-        let minimum_sample = 2u64;
-        let required_soak_secs = 60u64;
         let summary = denominator(&counts);
-        let cohort_fail_exceeded = summary.denominator > 0
-            && u128::from(summary.total_failures) * 4u128 > u128::from(summary.denominator);
-        let sample_fail_exceeded = summary.completed_sample >= minimum_sample
-            && u128::from(summary.total_failures) * 4u128 > u128::from(summary.completed_sample);
+        let (cohort_fail_exceeded, sample_fail_exceeded) = match max_failure_rate {
+            Some(mf) => (
+                summary.denominator > 0
+                    && u128::from(summary.total_failures) * u128::from(mf.denominator)
+                        > u128::from(mf.numerator) * u128::from(summary.denominator),
+                summary.completed_sample >= minimum_sample
+                    && u128::from(summary.total_failures) * u128::from(mf.denominator)
+                        > u128::from(mf.numerator) * u128::from(summary.completed_sample),
+            ),
+            None => (false, false),
+        };
         let fail_exceeded = cohort_fail_exceeded || sample_fail_exceeded;
         let expected_max_age = if id_matches_req {
             req_max_age_secs
@@ -1470,8 +1498,8 @@ mod kani_proofs {
             None
         };
         let missing_req = !(has_obs && id_matches_req);
-        let ratio_met =
-            u128::from(summary.numerator) * 4u128 >= 3u128 * u128::from(summary.denominator);
+        let ratio_met = u128::from(summary.numerator) * u128::from(min_success_den)
+            >= u128::from(min_success_num) * u128::from(summary.denominator);
 
         assert!(res.is_ok());
         if let Ok(eval) = res {
@@ -1583,6 +1611,12 @@ mod kani_proofs {
             ));
             kani::cover!(eval.decision == GateDecision::SuccessThresholdNotMet);
             kani::cover!(matches!(eval.decision, GateDecision::Soaking { .. }));
+            kani::cover!(
+                max_failure_rate.is_none() && matches!(eval.decision, GateDecision::Soaking { .. })
+            );
+            kani::cover!(
+                min_success_num == 0 && matches!(eval.decision, GateDecision::Soaking { .. })
+            );
         }
     }
 

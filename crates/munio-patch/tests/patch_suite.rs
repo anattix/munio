@@ -2591,7 +2591,7 @@ fn property_retired_watermark_monotonicity_across_archive_lifecycle() -> Result<
                 }
                 // Sync exported markers to archive and reclaim.
                 2 => {
-                    let exported = ledger.export_retired_markers();
+                    let exported = ledger.export_retired_markers()?;
                     let mut keys_to_reclaim = Vec::new();
                     for marker in exported.retired_markers {
                         let k = (marker.tenant_id.clone(), marker.campaign_id.clone());
@@ -2996,7 +2996,7 @@ fn archive_observation_advances_continuity_floor_and_enforces_quotas_export_rest
         ledger.effective_retired_revision_high_water_mark(&t1, "camp-cont")?,
         Some(10)
     );
-    let exported = ledger.export_retired_markers();
+    let exported = ledger.export_retired_markers()?;
     assert_eq!(exported.reclaimed_watermarks.len(), 1);
     assert_eq!(exported.reclaimed_watermarks[0].retired_high_water_mark, 10);
 
@@ -3567,7 +3567,7 @@ fn public_test_support_durable_anchors_and_archives_compile_and_verify_under_def
     );
     assert_eq!(anchor.floor_count()?, 1);
     assert_eq!(ledger.anchored_tenant_count(), 1);
-    assert_eq!(ledger.tracked_anchored_tenant_count(), 1);
+    assert_eq!(ledger.tracked_anchored_tenant_count()?, 1);
 
     // 2. Public test-support InMemoryDurableRevocationArchive is directly usable from
     //    integration tests without manually passing --all-features.

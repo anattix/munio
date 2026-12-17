@@ -4426,6 +4426,8 @@ fn hierarchy_inheritance_tombstone_cascade_revoked_supersession_and_anchored_res
         required_sequence_digests: BTreeMap::new(),
         trusted_evicted_below_sequence: None,
         min_revocation_archive_checkpoint: None,
+        expected_parent_channel_id: None,
+        require_revocation_quarantined: false,
     };
     assert!(ReleaseChannel::restore_anchored(saved_canary.clone(), &t, &anchor).is_ok());
 
@@ -5140,6 +5142,8 @@ fn equal_sequence_digest_equivocation_and_content_digest_revocation_fail_closed(
         required_sequence_digests: BTreeMap::new(),
         trusted_evicted_below_sequence: None,
         min_revocation_archive_checkpoint: None,
+        expected_parent_channel_id: None,
+        require_revocation_quarantined: false,
     };
     assert_eq!(
         ReleaseChannel::restore_anchored(
@@ -5174,6 +5178,8 @@ fn equal_sequence_digest_equivocation_and_content_digest_revocation_fail_closed(
         required_sequence_digests: BTreeMap::new(),
         trusted_evicted_below_sequence: None,
         min_revocation_archive_checkpoint: None,
+        expected_parent_channel_id: None,
+        require_revocation_quarantined: false,
     };
     let mut dropped_digest_state = channels["canary"].snapshot_state();
     dropped_digest_state.revoked_content_digests.clear();
@@ -6100,7 +6106,14 @@ fn emergency_revocation_quarantine_capacity_warnings_and_revocation_epoch_rotati
     promote_channel_pointer(&mut channels, "prod", &snap1, now, &[])?;
 
     if let Some(prod_mut) = channels.get_mut("prod") {
-        prod_mut.revoked_artifacts = full_artifacts;
+        // Keep inherited `canary` revocations so parent-child revocation invariants hold,
+        // and saturate the remaining primary slots up to MAX_CHANNEL_REVOKED_ARTIFACTS.
+        for artifact_id in full_artifacts {
+            if prod_mut.revoked_artifacts.len() >= MAX_CHANNEL_REVOKED_ARTIFACTS {
+                break;
+            }
+            prod_mut.revoked_artifacts.insert(artifact_id);
+        }
         prod_mut.revoked_content_digests = full_digests;
     }
     let warnings = check_revocation_capacity_warnings(&channels)?;
@@ -6414,6 +6427,8 @@ fn emergency_revocation_quarantine_capacity_warnings_and_revocation_epoch_rotati
         required_sequence_digests: BTreeMap::new(),
         trusted_evicted_below_sequence: None,
         min_revocation_archive_checkpoint: None,
+        expected_parent_channel_id: None,
+        require_revocation_quarantined: false,
     };
     assert!(matches!(
         ReleaseChannel::restore_anchored(rolled_epoch_state, &t, &epoch_anchor),
@@ -8036,7 +8051,8 @@ fn offline_bundle_context_debug_and_eligibility_edge_branches() -> Result<(), Pa
         }
     );
 
-    // Young artifact with mismatched waiver content_digest fails closed as BlockedByReleaseAge.
+    // Young artifact with mismatched waiver content_digest fails closed as
+    // BlockedByInvalidEmergencyWaiver (distinct from plain BlockedByReleaseAge).
     let r_young = evaluate_patch_eligibility(
         &verified_snap,
         &channels,
@@ -8047,9 +8063,10 @@ fn offline_bundle_context_debug_and_eligibility_edge_branches() -> Result<(), Pa
     )?;
     assert_eq!(
         r_young.installability,
-        InstallabilityStatus::BlockedByReleaseAge {
+        InstallabilityStatus::BlockedByInvalidEmergencyWaiver {
             observed_age_secs: 60,
             required_age_secs: 7_200,
+            reason: "waiver content digest does not match target artifact payload",
         }
     );
 
@@ -9509,6 +9526,8 @@ fn revocation_overflow_recovery_via_durable_archive_across_artifact_ids_and_cont
         required_sequence_digests: BTreeMap::from([(1, snap_clean_1.snapshot().catalog_digest)]),
         trusted_evicted_below_sequence: None,
         min_revocation_archive_checkpoint: Some(prod_cp_2.clone()),
+        expected_parent_channel_id: None,
+        require_revocation_quarantined: false,
     };
     assert!(
         ReleaseChannel::restore_anchored_with_archive(
@@ -9836,6 +9855,8 @@ fn historical_sequence_digest_equivocation_rejected_after_all_live_pins_advance(
         required_sequence_digests: BTreeMap::from([(1, snap1_legit.snapshot().catalog_digest)]),
         trusted_evicted_below_sequence: None,
         min_revocation_archive_checkpoint: None,
+        expected_parent_channel_id: None,
+        require_revocation_quarantined: false,
     };
     assert!(ReleaseChannel::restore_anchored(saved_a.clone(), &t, &seq_anchor).is_ok());
 
@@ -10282,6 +10303,8 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
         required_sequence_digests: BTreeMap::from([(0, dig1)]),
         trusted_evicted_below_sequence: None,
         min_revocation_archive_checkpoint: None,
+        expected_parent_channel_id: None,
+        require_revocation_quarantined: false,
     };
     assert_eq!(
         ReleaseChannel::restore_anchored(base_state.clone(), &t, &bad_seq_anchor),
@@ -10301,6 +10324,8 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
         required_sequence_digests: BTreeMap::new(),
         trusted_evicted_below_sequence: None,
         min_revocation_archive_checkpoint: Some(valid_cp.clone()),
+        expected_parent_channel_id: None,
+        require_revocation_quarantined: false,
     };
     assert!(matches!(
         ReleaseChannel::restore_anchored_with_archive(
@@ -11494,6 +11519,8 @@ fn observed_sequence_sliding_window_supports_unbounded_promotions_and_anchored_r
         required_sequence_digests: BTreeMap::from([(1, seq1_digest), (10, seq10_digest)]),
         trusted_evicted_below_sequence: None,
         min_revocation_archive_checkpoint: None,
+        expected_parent_channel_id: None,
+        require_revocation_quarantined: false,
     };
     assert_eq!(
         ReleaseChannel::restore_anchored(staging_state.clone(), &t, &anchor_without_eviction_bound),
@@ -12467,6 +12494,8 @@ fn anchored_restore_enforces_independent_child_own_pinned_catalog_monotonicity()
         required_sequence_digests: BTreeMap::new(),
         trusted_evicted_below_sequence: None,
         min_revocation_archive_checkpoint: None,
+        expected_parent_channel_id: None,
+        require_revocation_quarantined: false,
     };
 
     // Current state at own sequence 5 restores cleanly.
@@ -12941,8 +12970,10 @@ fn descendant_revocation_overflow_quarantines_child_without_blocking_parent_prom
     assert_eq!(channels["child"].pending_quarantined_artifacts().len(), 1);
     assert_eq!(channels["child"].pending_quarantined_digests().len(), 1);
 
-    // 2. Even when child's pending quarantine buffers are ALSO completely full, BOTH parent
-    //    promotion and parent revocation-epoch rotation MUST succeed without DoS-blocking parent.
+    // 2. When child's pending quarantine buffers are ALSO completely full, BOTH parent
+    //    promotion and parent revocation-epoch rotation MUST fail closed atomically before
+    //    mutating the parent, any descendant, or the durable revocation archive (no silent
+    //    revocation drops).
     let full_arts: BTreeSet<String> = (0..MAX_CHANNEL_REVOKED_ARTIFACTS)
         .map(|i| format!("full-art-{i:04}"))
         .collect();
@@ -12992,9 +13023,10 @@ fn descendant_revocation_overflow_quarantines_child_without_blocking_parent_prom
         ),
         (
             String::from("child"),
-            ReleaseChannel::restore(sat_child_state, &t)?,
+            ReleaseChannel::restore(sat_child_state.clone(), &t)?,
         ),
     ]);
+    let parent_before = sat_channels["parent"].snapshot_state();
 
     let mut snap_sat_1 = build_snapshot(vec![mk_revoked_art("parent-sat-1", 0xB1)])?;
     snap_sat_1.snapshot_id = String::from("snap-sat-1");
@@ -13002,53 +13034,98 @@ fn descendant_revocation_overflow_quarantines_child_without_blocking_parent_prom
     snap_sat_1.catalog_digest = compute_catalog_snapshot_digest(&snap_sat_1)?;
     let verified_sat_1 = verify_snapshot(snap_sat_1)?;
 
-    promote_channel_pointer(&mut sat_channels, "parent", &verified_sat_1, now, &[])?;
-    assert!(
-        sat_channels["parent"]
-            .revoked_artifacts()
-            .contains("parent-sat-1")
-    );
-    assert!(sat_channels["child"].is_revocation_quarantined());
     assert_eq!(
-        sat_channels["child"].pending_quarantined_artifacts().len(),
-        MAX_PENDING_QUARANTINE_REVOCATIONS
+        promote_channel_pointer(&mut sat_channels, "parent", &verified_sat_1, now, &[]),
+        Err(PatchError::InvalidField {
+            field: "pending_quarantined_artifacts",
+        })
     );
-    assert_eq!(
-        sat_channels["child"].pending_quarantined_digests().len(),
-        MAX_PENDING_QUARANTINE_REVOCATIONS
-    );
-
-    let mut snap_sat_2 = build_snapshot(vec![mk_revoked_art("parent-sat-2", 0xB2)])?;
-    snap_sat_2.snapshot_id = String::from("snap-sat-2");
-    snap_sat_2.catalog_sequence = 2;
-    snap_sat_2.catalog_digest = compute_catalog_snapshot_digest(&snap_sat_2)?;
-    let verified_sat_2 = verify_snapshot(snap_sat_2)?;
+    assert_eq!(sat_channels["parent"].snapshot_state(), parent_before);
+    assert_eq!(sat_channels["child"].snapshot_state(), sat_child_state);
 
     let archive = InMemoryDurableRevocationArchive::new("archive-sat")?;
-    rotate_channel_revocation_epoch_with_archive(
-        &mut sat_channels,
-        "parent",
-        &verified_sat_2,
-        now,
-        &[],
-        &BTreeSet::from([String::from("parent-sat-1")]),
-        &BTreeSet::from([Sha256Digest::from_bytes([0xB1; 32])]),
-        Some(&archive),
-    )?;
-    assert_eq!(sat_channels["parent"].revocation_epoch(), 1);
-    assert!(
-        sat_channels["parent"]
-            .revoked_artifacts()
-            .contains("parent-sat-2")
-    );
-    assert!(sat_channels["child"].is_revocation_quarantined());
     assert_eq!(
-        sat_channels["child"].pending_quarantined_artifacts().len(),
-        MAX_PENDING_QUARANTINE_REVOCATIONS
+        rotate_channel_revocation_epoch_with_archive(
+            &mut sat_channels,
+            "parent",
+            &verified_sat_1,
+            now,
+            &[],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            Some(&archive),
+        ),
+        Err(PatchError::InvalidField {
+            field: "pending_quarantined_artifacts",
+        })
     );
+    assert_eq!(sat_channels["parent"].snapshot_state(), parent_before);
+    assert_eq!(sat_channels["child"].snapshot_state(), sat_child_state);
+    assert_eq!(archive.checkpoint(&t, "parent")?, None);
+
+    // Also verify pending_quarantined_digests overflow fails closed atomically when
+    // pending_quarantined_artifacts has headroom.
+    let mut dig_only_child_state = sat_child_state;
+    dig_only_child_state.pending_quarantined_artifacts.clear();
+    let mut dig_channels = BTreeMap::from([
+        (
+            String::from("parent"),
+            ReleaseChannel::new("parent", t.clone(), 0)?,
+        ),
+        (
+            String::from("child"),
+            ReleaseChannel::restore(dig_only_child_state.clone(), &t)?,
+        ),
+    ]);
     assert_eq!(
-        sat_channels["child"].pending_quarantined_digests().len(),
-        MAX_PENDING_QUARANTINE_REVOCATIONS
+        promote_channel_pointer(&mut dig_channels, "parent", &verified_sat_1, now, &[]),
+        Err(PatchError::InvalidField {
+            field: "pending_quarantined_digests",
+        })
+    );
+    assert_eq!(dig_channels["parent"].snapshot_state(), parent_before);
+    assert_eq!(dig_channels["child"].snapshot_state(), dig_only_child_state);
+
+    // 3. Anchored restore enforces expected_parent_channel_id and require_revocation_quarantined.
+    let mut anchor = ChannelMonotonicAnchor {
+        min_sequence_floor: 0,
+        min_sequence_floor_digest: None,
+        min_own_catalog_sequence: 0,
+        min_own_catalog_digest: None,
+        min_revocation_epoch: 0,
+        required_revoked_artifacts: BTreeSet::new(),
+        required_revoked_content_digests: BTreeSet::new(),
+        required_sequence_digests: BTreeMap::new(),
+        trusted_evicted_below_sequence: None,
+        min_revocation_archive_checkpoint: None,
+        expected_parent_channel_id: Some(Some(String::from("parent"))),
+        require_revocation_quarantined: true,
+    };
+    assert!(ReleaseChannel::restore_anchored(dig_only_child_state.clone(), &t, &anchor).is_ok());
+
+    let mut reparented_state = dig_only_child_state.clone();
+    reparented_state.parent_channel_id = None;
+    assert_eq!(
+        ReleaseChannel::restore_anchored(reparented_state, &t, &anchor),
+        Err(PatchError::ChannelHierarchyInvalid {
+            reason: "restored channel parent linkage disagrees with monotonic anchor",
+        })
+    );
+    let mut unquarantined_state = dig_only_child_state;
+    unquarantined_state.pending_quarantined_digests.clear();
+    unquarantined_state.revocation_quarantined = false;
+    assert_eq!(
+        ReleaseChannel::restore_anchored(unquarantined_state, &t, &anchor),
+        Err(PatchError::ChannelHierarchyInvalid {
+            reason: "restored channel cleared required revocation quarantine",
+        })
+    );
+    anchor.expected_parent_channel_id = Some(Some(String::from("bad parent!")));
+    assert_eq!(
+        ReleaseChannel::restore_anchored(parent_before, &t, &anchor),
+        Err(PatchError::InvalidField {
+            field: "expected_parent_channel_id",
+        })
     );
     Ok(())
 }
@@ -13115,6 +13192,210 @@ fn emergency_waiver_invalid_signature_fails_before_shared_key_check() -> Result<
         Err(PatchError::InvalidEmergencyWaiver {
             reason: "dual approvers must not share cryptographic keys",
         })
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_emergency_waiver_surfaces_distinct_status_and_collapses_through_dependencies()
+-> Result<(), PatchError> {
+    let t = tenant();
+    let now = 20_000;
+    let dep = ArtifactEntry {
+        artifact_id: String::from("dep-young"),
+        name: String::from("dep-pkg"),
+        version: String::from("1.0.0"),
+        kind: UpdateKind::OsPackage,
+        severity: UpdateSeverity::Critical,
+        content_digest: Sha256Digest::from_bytes([0x41; 32]),
+        published_at_secs: now - 120,
+        release_age_policy_secs: 3_600,
+        requires_reboot: false,
+        applicable_os_families: BTreeSet::from([String::from("linux-debian")]),
+        dependencies: Vec::new(),
+        supersedes: Vec::new(),
+        revoked: false,
+    };
+    let app = ArtifactEntry {
+        artifact_id: String::from("app-main"),
+        name: String::from("app-pkg"),
+        version: String::from("2.0.0"),
+        kind: UpdateKind::OsPackage,
+        severity: UpdateSeverity::Important,
+        content_digest: Sha256Digest::from_bytes([0x42; 32]),
+        published_at_secs: now - 10_000,
+        release_age_policy_secs: 3_600,
+        requires_reboot: false,
+        applicable_os_families: BTreeSet::from([String::from("linux-debian")]),
+        dependencies: vec![String::from("dep-young")],
+        supersedes: Vec::new(),
+        revoked: false,
+    };
+
+    let cat_signer = principal("cat-signer-waiver-dep")?;
+    let cat_keys = signer_keys("cat-waiver-dep", 0x51);
+    let approver_a = principal("approver-waiver-a")?;
+    let approver_b = principal("approver-waiver-b")?;
+    let keys_a = signer_keys("waiver-dep-a", 0x52);
+    let keys_b = signer_keys("waiver-dep-b", 0x62);
+    let verifier = DeterministicPatchVerifier;
+    let crypto = test_crypto_context(&verifier);
+
+    let mut snap = CatalogSnapshot {
+        snapshot_id: String::from("snap-waiver-dep"),
+        tenant_id: t.clone(),
+        catalog_sequence: 1,
+        catalog_digest: Sha256Digest::from_bytes([0u8; 32]),
+        created_at_secs: now - 10,
+        expires_at_secs: now + 3_600,
+        signer_id: cat_signer.clone(),
+        metadata_source: String::from("signed-mirror"),
+        artifacts: BTreeMap::from([
+            (dep.artifact_id.clone(), dep.clone()),
+            (app.artifact_id.clone(), app.clone()),
+        ]),
+    };
+    snap.catalog_digest = compute_catalog_snapshot_digest(&snap)?;
+    let cat_env = sign_envelope(
+        SignatureDomain::PatchCatalogSnapshot,
+        encode_catalog_snapshot_payload(&snap)?,
+        &cat_keys,
+    );
+    let auth = [
+        AuthorizedSigner {
+            tenant_id: &t,
+            principal_id: &cat_signer,
+            purpose: SignerPurpose::CatalogSnapshot,
+            trusted_keys: &cat_keys,
+        },
+        AuthorizedSigner {
+            tenant_id: &t,
+            principal_id: &approver_a,
+            purpose: SignerPurpose::EmergencyAgeWaiver,
+            trusted_keys: &keys_a,
+        },
+        AuthorizedSigner {
+            tenant_id: &t,
+            principal_id: &approver_b,
+            purpose: SignerPurpose::EmergencyAgeWaiver,
+            trusted_keys: &keys_b,
+        },
+    ];
+    let verified_snap = VerifiedCatalogSnapshot::verify(snap, &cat_env, &auth, &crypto)?;
+
+    // Issue a dual-signed waiver for `dep-young` bound to the WRONG content digest.
+    let bad_waiver = EmergencyAgeWaiver {
+        tenant_id: t.clone(),
+        channel_id: String::from("prod"),
+        snapshot_id: String::from("snap-waiver-dep"),
+        catalog_digest: verified_snap.snapshot().catalog_digest,
+        artifact_id: String::from("dep-young"),
+        content_digest: Sha256Digest::from_bytes([0x99; 32]),
+        approver_a: approver_a.clone(),
+        approver_b: approver_b.clone(),
+        justification: String::from("mismatched digest waiver"),
+        issued_at_secs: now - 60,
+        expires_at_secs: now + 600,
+    };
+    let w_payload = encode_emergency_waiver_payload(&bad_waiver)?;
+    let w_env_a = sign_envelope(
+        SignatureDomain::PatchEmergencyAgeWaiver,
+        w_payload.clone(),
+        &keys_a,
+    );
+    let w_env_b = sign_envelope(SignatureDomain::PatchEmergencyAgeWaiver, w_payload, &keys_b);
+    let verified_bad_waiver =
+        VerifiedEmergencyAgeWaiver::verify(bad_waiver, &w_env_a, &w_env_b, &auth, &crypto)?;
+
+    // Also issue a valid waiver for promotion so the channel can pin `verified_snap`.
+    let good_waiver = EmergencyAgeWaiver {
+        tenant_id: t.clone(),
+        channel_id: String::from("prod"),
+        snapshot_id: String::from("snap-waiver-dep"),
+        catalog_digest: verified_snap.snapshot().catalog_digest,
+        artifact_id: String::from("dep-young"),
+        content_digest: dep.content_digest,
+        approver_a: approver_a.clone(),
+        approver_b: approver_b.clone(),
+        justification: String::from("valid promotion waiver"),
+        issued_at_secs: now - 60,
+        expires_at_secs: now + 600,
+    };
+    let gw_payload = encode_emergency_waiver_payload(&good_waiver)?;
+    let gw_env_a = sign_envelope(
+        SignatureDomain::PatchEmergencyAgeWaiver,
+        gw_payload.clone(),
+        &keys_a,
+    );
+    let gw_env_b = sign_envelope(
+        SignatureDomain::PatchEmergencyAgeWaiver,
+        gw_payload,
+        &keys_b,
+    );
+    let verified_good_waiver =
+        VerifiedEmergencyAgeWaiver::verify(good_waiver, &gw_env_a, &gw_env_b, &auth, &crypto)?;
+
+    let mut channels = BTreeMap::from([(
+        String::from("prod"),
+        ReleaseChannel::new("prod", t.clone(), 3_600)?,
+    )]);
+    promote_channel_pointer(
+        &mut channels,
+        "prod",
+        &verified_snap,
+        now,
+        &[verified_good_waiver],
+    )?;
+
+    let endpoint = EndpointPatchProfile {
+        tenant_id: t,
+        target_scope: String::from("prod-web"),
+        os_family: String::from("linux-debian"),
+        installed_artifacts: BTreeSet::new(),
+    };
+    let ctx = PatchEligibilityContext {
+        rules: &[],
+        decisions: &[],
+        waivers: &[verified_bad_waiver],
+        now_secs: now,
+    };
+
+    let dep_report = evaluate_patch_eligibility(
+        &verified_snap,
+        &channels,
+        "prod",
+        &endpoint,
+        "dep-young",
+        &ctx,
+    )?;
+    assert_eq!(
+        dep_report.installability,
+        InstallabilityStatus::BlockedByInvalidEmergencyWaiver {
+            observed_age_secs: 120,
+            required_age_secs: 3_600,
+            reason: "waiver content digest does not match target artifact payload",
+        }
+    );
+
+    let app_report = evaluate_patch_eligibility(
+        &verified_snap,
+        &channels,
+        "prod",
+        &endpoint,
+        "app-main",
+        &ctx,
+    )?;
+    assert_eq!(
+        app_report.installability,
+        InstallabilityStatus::BlockedByInadmissibleDependency {
+            dependency_id: String::from("dep-young"),
+            root_cause_artifact_id: String::from("dep-young"),
+            root_cause_kind: DependencyBlockKind::BlockedByInvalidEmergencyWaiver {
+                observed_age_secs: 120,
+                required_age_secs: 3_600,
+                reason: "waiver content digest does not match target artifact payload",
+            },
+        }
     );
     Ok(())
 }

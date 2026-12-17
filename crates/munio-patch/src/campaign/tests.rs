@@ -6054,27 +6054,40 @@ fn retired_campaign_limits_enforce_global_and_per_tenant_bounds() -> Result<(), 
     // Tightening limits below currently stored counts fails closed, while exact-fit and
     // equal global/per-tenant bounds succeed.
     assert_eq!(
-        ledger.clone().with_retired_campaign_limits(1, 1).err(),
+        ledger
+            .try_clone_for_test()?
+            .with_retired_campaign_limits(1, 1)
+            .err(),
         Some(PatchError::InvalidField {
             field: "max_retired_campaigns_global",
         })
     );
     assert_eq!(
-        ledger.clone().with_retired_campaign_limits(2, 2).err(),
+        ledger
+            .try_clone_for_test()?
+            .with_retired_campaign_limits(2, 2)
+            .err(),
         Some(PatchError::InvalidField {
             field: "max_retired_campaigns_global",
         })
     );
     assert_eq!(
-        ledger.clone().with_retired_campaign_limits(4, 1).err(),
+        ledger
+            .try_clone_for_test()?
+            .with_retired_campaign_limits(4, 1)
+            .err(),
         Some(PatchError::InvalidField {
             field: "max_retired_campaigns_per_tenant",
         })
     );
-    let exact_fit = ledger.clone().with_retired_campaign_limits(3, 2)?;
+    let exact_fit = ledger
+        .try_clone_for_test()?
+        .with_retired_campaign_limits(3, 2)?;
     assert_eq!(exact_fit.retired_campaign_limit(), 3);
     assert_eq!(exact_fit.per_tenant_retired_campaign_limit(), 2);
-    let equal_caps = ledger.clone().with_retired_campaign_limits(3, 3)?;
+    let equal_caps = ledger
+        .try_clone_for_test()?
+        .with_retired_campaign_limits(3, 3)?;
     assert_eq!(equal_caps.retired_campaign_limit(), 3);
     assert_eq!(equal_caps.per_tenant_retired_campaign_limit(), 3);
     let roomy_caps = ledger.with_retired_campaign_limits(5, 3)?;
@@ -6990,7 +7003,7 @@ fn retired_campaign_fair_share_archive_reclaim_and_atomic_restore() -> Result<()
     ledger.record_retired_revision_high_water_mark(t1.clone(), "camp-b", 5)?;
 
     // Export produces deterministic sorted markers.
-    let exported = ledger.export_retired_markers();
+    let exported = ledger.export_retired_markers()?;
     assert_eq!(
         exported,
         RetiredMarkersSnapshot {
@@ -7555,18 +7568,26 @@ fn retired_archive_reclaim_enforces_single_authority_continuity_and_bounded_wate
 
     // Lowering the reclaimed-watermark limit below current count fails; exact equality passes.
     assert_eq!(
-        ledger.clone().with_reclaimed_watermark_limits(1, 1).err(),
+        ledger
+            .try_clone_for_test()?
+            .with_reclaimed_watermark_limits(1, 1)
+            .err(),
         Some(PatchError::InvalidField {
             field: "max_reclaimed_watermarks_global",
         })
     );
     assert_eq!(
-        ledger.clone().with_reclaimed_watermark_limits(2, 1).err(),
+        ledger
+            .try_clone_for_test()?
+            .with_reclaimed_watermark_limits(2, 1)
+            .err(),
         Some(PatchError::InvalidField {
             field: "max_reclaimed_watermarks_per_tenant",
         })
     );
-    let exact_limit_ledger = ledger.clone().with_reclaimed_watermark_limits(2, 2)?;
+    let exact_limit_ledger = ledger
+        .try_clone_for_test()?
+        .with_reclaimed_watermark_limits(2, 2)?;
     assert_eq!(exact_limit_ledger.reclaimed_watermark_count(), 2);
 
     // Re-recording an existing reclaimed key with a lower in-memory revision (5 < floor 7)
@@ -7671,7 +7692,7 @@ fn retired_archive_reclaim_enforces_single_authority_continuity_and_bounded_wate
     regressed_replacement.insert(t1.clone(), "camp-b", 2); // below floor 3
     assert_eq!(
         ledger
-            .clone()
+            .try_clone_for_test()?
             .with_retired_campaign_archive(
                 Arc::clone(&regressed_replacement) as Arc<dyn RetiredCampaignArchive>,
             )
@@ -8367,7 +8388,7 @@ fn reclaimed_watermark_per_tenant_isolation_fair_share_and_restart_persistence()
 
     // 3. Export + restart restore preserves BOTH in-memory markers and reclaimed-watermark
     // continuity floors so archive regression is still caught after process restart.
-    let snapshot = ledger.export_retired_markers();
+    let snapshot = ledger.export_retired_markers()?;
     assert_eq!(snapshot.retired_markers.len(), 1);
     assert_eq!(snapshot.reclaimed_watermarks.len(), 4);
 
@@ -8758,7 +8779,10 @@ fn campaign_authority_capacity_enforced_atomically_across_all_entry_points()
     assert_eq!(ledger.tenant_campaign_authority_count(&t1), 1);
     // Shrinking below current counts fails closed.
     assert_eq!(
-        ledger.clone().with_campaign_authority_limits(2, 0).err(),
+        ledger
+            .try_clone_for_test()?
+            .with_campaign_authority_limits(2, 0)
+            .err(),
         Some(PatchError::InvalidField {
             field: "max_campaign_authorities_per_tenant",
         })
@@ -8823,13 +8847,21 @@ fn campaign_authority_capacity_enforced_atomically_across_all_entry_points()
     assert_eq!(ledger.campaign_authority_count(), 2);
     assert_eq!(ledger.tenant_campaign_authority_count(&t2), 1);
     assert_eq!(
-        ledger.clone().with_campaign_authority_limits(1, 1).err(),
+        ledger
+            .try_clone_for_test()?
+            .with_campaign_authority_limits(1, 1)
+            .err(),
         Some(PatchError::InvalidField {
             field: "max_campaign_authorities_global",
         })
     );
     // Setting limits equal to current counts succeeds at exact boundary.
-    assert!(ledger.clone().with_campaign_authority_limits(2, 1).is_ok());
+    assert!(
+        ledger
+            .try_clone_for_test()?
+            .with_campaign_authority_limits(2, 1)
+            .is_ok()
+    );
 
     // Tenant 3 has per-tenant headroom (0/1) but hits global authority cap (2/2) atomically.
     let expected_global_err = PatchError::ExecutionLedgerCapacityExceeded { max_entries: 2 };
@@ -8901,19 +8933,19 @@ fn campaign_authority_capacity_enforced_atomically_across_all_entry_points()
     assert_eq!(ledger_multi.tenant_campaign_authority_count(&t1), 2);
     assert!(
         ledger_multi
-            .clone()
+            .try_clone_for_test()?
             .with_campaign_authority_limits(4, 3)
             .is_ok()
     );
     assert!(
         ledger_multi
-            .clone()
+            .try_clone_for_test()?
             .with_campaign_authority_limits(4, 2)
             .is_ok()
     );
     assert_eq!(
         ledger_multi
-            .clone()
+            .try_clone_for_test()?
             .with_campaign_authority_limits(4, 1)
             .err(),
         Some(PatchError::InvalidField {
@@ -10909,7 +10941,7 @@ fn durable_floor_anchor_offload_supports_unbounded_lifecycles_and_detects_archiv
 
     // Snapshot export/restore preserves durable_floor_anchor_checkpoints and enforces
     // anchor presence, identity, digest, and continuity after restart.
-    let exported = ledger.export_retired_markers();
+    let exported = ledger.export_retired_markers()?;
     let exported_cp =
         exported
             .durable_floor_anchor_checkpoints
@@ -11916,6 +11948,17 @@ fn activate_in_ledger_rejects_halted_completed_stale_and_unpaused_clones() -> Re
             reason: "campaign revision is authoritatively completed in execution ledger",
         })
     );
+    assert_eq!(
+        stale_done_clone.issue_or_renew_lease_in_ledger(
+            &mut ledger,
+            "ep-1",
+            stale_done_clone.epoch(),
+            5_000,
+        ),
+        Err(PatchError::InvalidCampaignState {
+            reason: "campaign revision is authoritatively completed in execution ledger",
+        })
+    );
 
     // 3. Stale epoch, unpaused ledger, stale evaluation version, and stale progress checks.
     let mut camp_stale = make_draft("camp-act-stale")?;
@@ -12673,7 +12716,7 @@ fn durable_floor_anchor_fault_injection_and_boundary_coverage() -> Result<(), Pa
     // restore a fresh ledger holding `expected_cp` without an attached current anchor first to exercise
     // migrate without current anchor, then attach a clean source anchor.
     faulty.set_faults(AnchorFaults::default());
-    let snap = ledger.export_retired_markers();
+    let snap = ledger.export_retired_markers()?;
     let mut detached_ledger = EndpointExecutionLedger::new();
     detached_ledger.restore_retired_markers(&snap)?;
     let dst_anchor = Arc::new(FaultyDurableFloorAnchor::new("faulty-dst")?);
@@ -13554,7 +13597,7 @@ fn restore_retired_markers_monotonic_merge_and_fresh_ledger_stale_snapshot_bound
         1
     );
 
-    let older_snap = live.export_retired_markers();
+    let older_snap = live.export_retired_markers()?;
 
     // Advance live ledger with an additional marker and generation.
     live.record_retired_revision_high_water_mark(t.clone(), "camp-new", 4)?;
@@ -13814,7 +13857,7 @@ fn anchor_coverage_pins_checkpoint_before_discarding_local_continuity() -> Resul
         Some(2)
     );
     assert_eq!(bounded.anchored_tenant_count(), 1);
-    assert_eq!(bounded.tracked_anchored_tenant_count(), 1);
+    assert_eq!(bounded.tracked_anchored_tenant_count()?, 1);
     assert_eq!(
         bounded.last_watermark_persistence_outcome(),
         WatermarkPersistenceOutcome::CoveredByDurableAnchor
@@ -13832,7 +13875,7 @@ fn anchor_coverage_pins_checkpoint_before_discarding_local_continuity() -> Resul
         Some(4)
     );
     assert_eq!(bounded.durable_floor_anchor_checkpoint(&t), None);
-    assert_eq!(bounded.tracked_anchored_tenant_count(), 1);
+    assert_eq!(bounded.tracked_anchored_tenant_count()?, 1);
 
     // An unanchored tenant (no checkpoint in anchor_cap) still reclaims cleanly into local
     // reclaimed_watermarks without consuming an anchored-tenant slot.
@@ -13847,7 +13890,7 @@ fn anchor_coverage_pins_checkpoint_before_discarding_local_continuity() -> Resul
     assert_eq!(bounded.durable_floor_anchor_checkpoint(&t_unanchored), None);
     assert_eq!(bounded.reclaimed_watermark_count(), 1);
     assert_eq!(bounded.tenant_reclaimed_watermark_count(&t_unanchored), 1);
-    assert_eq!(bounded.tracked_anchored_tenant_count(), 1);
+    assert_eq!(bounded.tracked_anchored_tenant_count()?, 1);
     Ok(())
 }
 
@@ -14130,7 +14173,7 @@ fn anchored_tenant_checkpoint_count_bounded_across_restore_and_offload() -> Resu
     let _ = ledger.restore_retired_markers(&snap2)?;
     assert_eq!(ledger.anchored_tenant_count(), 2);
     assert!(matches!(
-        ledger.clone().with_max_anchored_tenants(1),
+        ledger.try_clone_for_test()?.with_max_anchored_tenants(1),
         Err(PatchError::InvalidField {
             field: "max_anchored_tenants",
         })
@@ -14291,17 +14334,17 @@ fn verified_anchor_floor_cache_and_exact_anchored_tenant_boundaries() -> Result<
         Some(Some(31))
     );
     assert_eq!(cache.lookup_verified_floor(&t3, &cp_a3, "c3")?, None);
-    assert_eq!(cache.observed_checkpoint(&t3), None);
+    assert_eq!(cache.observed_checkpoint(&t3)?, None);
     // clear_floor_entries() removes cached floor maps while preserving observed checkpoints;
     // clear_all() removes both.
-    cache.clear_floor_entries();
+    cache.clear_floor_entries()?;
     assert_eq!(cache.lookup_verified_floor(&t1, &cp_a1_g2, "c1")?, None);
     assert_eq!(cache.lookup_verified_floor(&t2, &cp_a2, "c2")?, None);
-    assert_eq!(cache.observed_checkpoint(&t1), Some(cp_a1_g2.clone()));
-    assert_eq!(cache.observed_checkpoint(&t2), Some(cp_a2.clone()));
-    cache.clear_all();
-    assert_eq!(cache.observed_checkpoint(&t1), None);
-    assert_eq!(cache.observed_checkpoint(&t2), None);
+    assert_eq!(cache.observed_checkpoint(&t1)?, Some(cp_a1_g2.clone()));
+    assert_eq!(cache.observed_checkpoint(&t2)?, Some(cp_a2.clone()));
+    cache.clear_all()?;
+    assert_eq!(cache.observed_checkpoint(&t1)?, None);
+    assert_eq!(cache.observed_checkpoint(&t2)?, None);
 
     // 2. Exact boundary on restore_retired_markers (snapshot.len() == max_anchored_tenants)
     //    and with_max_anchored_tenants (exact current anchored count succeeds).
@@ -14380,7 +14423,7 @@ fn verified_anchor_floor_cache_and_exact_anchored_tenant_boundaries() -> Result<
     pf_ledger.record_retired_revision_high_water_mark(t3.clone(), "c-other", 1)?;
     let _ = pf_ledger.reclaim_archived_retired_markers(&[(t3.clone(), String::from("c-other"))])?;
     assert_eq!(pf_ledger.anchored_tenant_count(), 1);
-    assert_eq!(pf_ledger.tracked_anchored_tenant_count(), 1);
+    assert_eq!(pf_ledger.tracked_anchored_tenant_count()?, 1);
     assert_eq!(pf_ledger.reclaimed_watermark_count(), 1);
 
     let mut t2_camp = CampaignRevision::new(CampaignRevisionSpec {
@@ -14817,7 +14860,7 @@ fn observed_anchor_checkpoints_survive_clone_and_floor_cache_eviction_on_read_on
     assert_eq!(ledger.anchored_tenant_count(), 0);
 
     // Clone the ledger before rolling back the anchor to generation 1.
-    let cloned_ledger = ledger.clone();
+    let cloned_ledger = ledger.try_clone_for_test()?;
 
     // Observe tenant t2 as well so max_anchored_tenants == 2 slots are filled.
     let camp_t2 =
@@ -14854,7 +14897,7 @@ fn observed_anchor_checkpoints_survive_clone_and_floor_cache_eviction_on_read_on
         ledger.check_not_retired(&camp_t3),
         Err(PatchError::ExecutionLedgerCapacityExceeded { max_entries: 2 })
     );
-    assert_eq!(ledger.tracked_anchored_tenant_count(), 2);
+    assert_eq!(ledger.tracked_anchored_tenant_count()?, 2);
 
     for i in 0..80u32 {
         let cname = format!("camp-cycle-{i}");
@@ -14877,7 +14920,7 @@ fn observed_anchor_checkpoints_survive_clone_and_floor_cache_eviction_on_read_on
     ));
 
     // Setting max_anchored_tenants below observed count must fail closed.
-    let ledger_for_shrink = ledger.clone();
+    let ledger_for_shrink = ledger.try_clone_for_test()?;
     assert!(matches!(
         ledger_for_shrink.with_max_anchored_tenants(1),
         Err(PatchError::InvalidField {
@@ -14888,7 +14931,7 @@ fn observed_anchor_checkpoints_survive_clone_and_floor_cache_eviction_on_read_on
     // Exported snapshot includes observed checkpoints so restoring against a rolled-back anchor
     // fails closed immediately, and restoring against an honest anchor then rolling back catches
     // the regression on read-only checks.
-    let exported = ledger.export_retired_markers();
+    let exported = ledger.export_retired_markers()?;
     assert!(exported.durable_floor_anchor_checkpoints.contains_key(&t1));
     let mut rollback_restore_ledger = EndpointExecutionLedger::new()
         .with_max_anchored_tenants(2)?
@@ -15069,16 +15112,16 @@ fn anchor_checkpoint_merge_cache_export_migration_and_safety_stop_boundaries()
     let no_pinned = BTreeMap::new();
     let cache = VerifiedAnchorFloorCache::new();
     cache.observe_verified_checkpoint(&t1, cp_a2.clone(), &no_pinned, 1)?;
-    assert_eq!(cache.observed_len(), 1);
-    assert_eq!(cache.observed_checkpoint(&t1), Some(cp_a2.clone()));
+    assert_eq!(cache.observed_len()?, 1);
+    assert_eq!(cache.observed_checkpoint(&t1)?, Some(cp_a2.clone()));
 
     // At capacity (len == max_entries == 1), a distinct tenant fails closed.
     assert_eq!(
         cache.observe_verified_checkpoint(&t2, mk_cp("anchor-a", 1, 0x21, 0x22), &no_pinned, 1),
         Err(PatchError::ExecutionLedgerCapacityExceeded { max_entries: 1 })
     );
-    assert_eq!(cache.observed_len(), 1);
-    assert_eq!(cache.observed_checkpoint(&t2), None);
+    assert_eq!(cache.observed_len()?, 1);
+    assert_eq!(cache.observed_checkpoint(&t2)?, None);
 
     // Unified pinned + observed capacity: even with an empty observed map, a pinned tenant t1
     // occupies the sole slot under max_entries == 1, so observing t2 fails closed.
@@ -15103,26 +15146,26 @@ fn anchor_checkpoint_merge_cache_export_migration_and_safety_stop_boundaries()
         cache.observe_verified_checkpoint(&t1, mk_cp("anchor-b", 5, 0x41, 0x42), &no_pinned, 1),
         Err(PatchError::RetiredCampaignArchiveFailed { .. })
     ));
-    assert_eq!(cache.observed_checkpoint(&t1), Some(cp_a2.clone()));
+    assert_eq!(cache.observed_checkpoint(&t1)?, Some(cp_a2.clone()));
 
     // Same anchor_id with lower generation fails closed without regressing.
     assert!(matches!(
         cache.observe_verified_checkpoint(&t1, mk_cp("anchor-a", 1, 0x01, 0x02), &no_pinned, 1),
         Err(PatchError::RetiredCampaignArchiveFailed { .. })
     ));
-    assert_eq!(cache.observed_checkpoint(&t1), Some(cp_a2.clone()));
+    assert_eq!(cache.observed_checkpoint(&t1)?, Some(cp_a2.clone()));
 
     // Same anchor_id and equal generation with different digest fails closed without overwriting.
     assert!(matches!(
         cache.observe_verified_checkpoint(&t1, cp_a2_diverged, &no_pinned, 1),
         Err(PatchError::RetiredCampaignArchiveFailed { .. })
     ));
-    assert_eq!(cache.observed_checkpoint(&t1), Some(cp_a2.clone()));
+    assert_eq!(cache.observed_checkpoint(&t1)?, Some(cp_a2.clone()));
 
     // Identical checkpoint is an idempotent Ok(()), and strictly higher generation updates it.
     cache.observe_verified_checkpoint(&t1, cp_a2, &no_pinned, 1)?;
     cache.observe_verified_checkpoint(&t1, cp_a3.clone(), &no_pinned, 1)?;
-    assert_eq!(cache.observed_checkpoint(&t1), Some(cp_a3));
+    assert_eq!(cache.observed_checkpoint(&t1)?, Some(cp_a3));
 
     // 3. check_not_retired_for_safety_stop returns Verified when archived == required_floor
     //    and campaign revision is strictly above the floor, and ArchiveRegressionObserved when
@@ -15170,7 +15213,7 @@ fn anchor_checkpoint_merge_cache_export_migration_and_safety_stop_boundaries()
             (t2.clone(), mk_cp("anchor-a", 4, 0x31, 0x32)),
         ]),
     })?;
-    assert_eq!(ledger_exp.tracked_anchored_tenant_count(), 2);
+    assert_eq!(ledger_exp.tracked_anchored_tenant_count()?, 2);
     // Attempting to observe a 3rd tenant while pinned holds 2/2 fails closed.
     assert_eq!(
         ledger_exp
@@ -15194,7 +15237,7 @@ fn anchor_checkpoint_merge_cache_export_migration_and_safety_stop_boundaries()
             &ledger_exp.durable_floor_anchor_checkpoints,
             2,
         )?;
-    let exp2 = ledger_exp.export_retired_markers();
+    let exp2 = ledger_exp.export_retired_markers()?;
     assert_eq!(exp2.durable_floor_anchor_checkpoints.len(), 2);
     assert_eq!(
         exp2.durable_floor_anchor_checkpoints.get(&t1),
@@ -15238,7 +15281,7 @@ fn anchor_checkpoint_merge_cache_export_migration_and_safety_stop_boundaries()
         default_content_digest(),
         &["ep-1"],
     )?;
-    ledger_mig_a.verified_anchor_floor_cache.clear_all();
+    ledger_mig_a.verified_anchor_floor_cache.clear_all()?;
     assert_eq!(
         ledger_mig_a.check_not_retired(&camp_m2),
         Err(PatchError::ExecutionLedgerCapacityExceeded { max_entries: 1 })
@@ -15247,7 +15290,7 @@ fn anchor_checkpoint_merge_cache_export_migration_and_safety_stop_boundaries()
         Arc::clone(&dst_anchor_a) as Arc<dyn DurableRetiredFloorAnchor>
     )?;
     assert_eq!(ledger_mig_a.anchored_tenant_count(), 1);
-    assert_eq!(ledger_mig_a.tracked_anchored_tenant_count(), 1);
+    assert_eq!(ledger_mig_a.tracked_anchored_tenant_count()?, 1);
     assert_eq!(
         ledger_mig_a
             .durable_floor_anchor_checkpoint(&t1)
@@ -15279,9 +15322,11 @@ fn anchor_checkpoint_merge_cache_export_migration_and_safety_stop_boundaries()
     })?;
     let _ = ledger_mig_b.check_not_retired(&camp_m2)?;
     assert_eq!(ledger_mig_b.anchored_tenant_count(), 1);
-    assert_eq!(ledger_mig_b.tracked_anchored_tenant_count(), 2);
+    assert_eq!(ledger_mig_b.tracked_anchored_tenant_count()?, 2);
     assert!(matches!(
-        ledger_mig_b.clone().with_max_anchored_tenants(1),
+        ledger_mig_b
+            .try_clone_for_test()?
+            .with_max_anchored_tenants(1),
         Err(PatchError::InvalidField {
             field: "max_anchored_tenants",
         })
@@ -15290,7 +15335,7 @@ fn anchor_checkpoint_merge_cache_export_migration_and_safety_stop_boundaries()
         Arc::clone(&dst_anchor_b) as Arc<dyn DurableRetiredFloorAnchor>
     )?;
     assert_eq!(ledger_mig_b.anchored_tenant_count(), 2);
-    assert_eq!(ledger_mig_b.tracked_anchored_tenant_count(), 2);
+    assert_eq!(ledger_mig_b.tracked_anchored_tenant_count()?, 2);
     assert_eq!(
         ledger_mig_b
             .durable_floor_anchor_checkpoint(&t1)
@@ -15335,7 +15380,7 @@ fn verified_anchor_floor_cache_batch_and_replace_enforce_capacity_and_monotonici
 
     let empty = BTreeMap::new();
     cache.observe_verified_checkpoint_batch(&empty, &empty, 0)?;
-    assert_eq!(cache.observed_len(), 0);
+    assert_eq!(cache.observed_len()?, 0);
 
     let batch_two = BTreeMap::from([
         (t1.clone(), cp_t1_g1.clone()),
@@ -15345,10 +15390,10 @@ fn verified_anchor_floor_cache_batch_and_replace_enforce_capacity_and_monotonici
         cache.observe_verified_checkpoint_batch(&batch_two, &empty, 1),
         Err(PatchError::ExecutionLedgerCapacityExceeded { max_entries: 1 })
     );
-    assert_eq!(cache.observed_len(), 0);
+    assert_eq!(cache.observed_len()?, 0);
 
     cache.observe_verified_checkpoint_batch(&batch_two, &empty, 2)?;
-    assert_eq!(cache.observed_len(), 2);
+    assert_eq!(cache.observed_len()?, 2);
 
     // Regression against observed checkpoint fails closed without mutating cache.
     let regressed_t1 = DurableFloorAnchorCheckpoint {
@@ -15366,7 +15411,7 @@ fn verified_anchor_floor_cache_batch_and_replace_enforce_capacity_and_monotonici
     // Monotonic upgrade succeeds in batch.
     let upgrade_batch = BTreeMap::from([(t1.clone(), cp_t1_g2.clone())]);
     cache.observe_verified_checkpoint_batch(&upgrade_batch, &empty, 2)?;
-    assert_eq!(cache.observed_checkpoint(&t1), Some(cp_t1_g2));
+    assert_eq!(cache.observed_checkpoint(&t1)?, Some(cp_t1_g2));
 
     // Replace fails closed when exceeding capacity, succeeds when within capacity.
     assert_eq!(
@@ -15375,9 +15420,9 @@ fn verified_anchor_floor_cache_batch_and_replace_enforce_capacity_and_monotonici
     );
     let single = BTreeMap::from([(t2.clone(), cp_t2_g1.clone())]);
     cache.replace_observed_checkpoints(&single, 1)?;
-    assert_eq!(cache.observed_len(), 1);
-    assert_eq!(cache.observed_checkpoint(&t2), Some(cp_t2_g1));
-    assert!(cache.observed_checkpoint(&t1).is_none());
+    assert_eq!(cache.observed_len()?, 1);
+    assert_eq!(cache.observed_checkpoint(&t2)?, Some(cp_t2_g1));
+    assert!(cache.observed_checkpoint(&t1)?.is_none());
     Ok(())
 }
 
@@ -17323,7 +17368,7 @@ fn migrate_durable_floor_anchor_fences_concurrent_writers_for_existing_and_new_t
     )])?;
 
     // Clone a sibling ledger still pointing at the shared source anchor before cutover.
-    let mut stale_sibling = primary.clone();
+    let mut stale_sibling = primary.try_clone_for_test()?;
 
     let dst = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
         "anchor-fenced-dst",
@@ -17460,7 +17505,7 @@ fn migrate_durable_floor_anchor_fences_concurrent_writers_for_existing_and_new_t
     )?);
     let mut empty_ledger = EndpointExecutionLedger::new()
         .with_durable_floor_anchor(Arc::clone(&empty_src) as Arc<dyn DurableRetiredFloorAnchor>)?;
-    let mut empty_stale = empty_ledger.clone();
+    let mut empty_stale = empty_ledger.try_clone_for_test()?;
     empty_ledger.migrate_durable_floor_anchor(
         Arc::clone(&empty_dst) as Arc<dyn DurableRetiredFloorAnchor>
     )?;
@@ -17900,7 +17945,7 @@ fn migration_fence_error_and_catchup_rejection_paths() -> Result<(), Box<dyn std
                     migration_epoch: 0,
                 }),
                 3 => {
-                    if call == 1 {
+                    if call != 2 {
                         self.inner.migration_fence_state()
                     } else {
                         Err(PatchError::RetiredCampaignArchiveFailed {
@@ -18093,6 +18138,17 @@ fn migration_fence_error_and_catchup_rejection_paths() -> Result<(), Box<dyn std
             reason: "source durable retired floor anchor failed to commit migration fence",
         })
     );
+    // Commit failure where abort_migration_fence succeeds but post-abort state verification fails
+    // MUST still report abort cleanup failure (both conditions must hold).
+    src.state_calls.store(0, Ordering::SeqCst);
+    src.state_mode.store(7, Ordering::SeqCst);
+    assert_eq!(
+        ledger.migrate_durable_floor_anchor(Arc::clone(&dst) as Arc<dyn DurableRetiredFloorAnchor>),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "source durable retired floor anchor failed to commit migration fence and abort cleanup failed",
+        })
+    );
+    src.state_mode.store(0, Ordering::SeqCst);
     src.fail_commit.store(false, Ordering::SeqCst);
 
     let src_post = make_faulty("anchor-fault-post", "anchor-fault-dst")?;
@@ -18156,6 +18212,1095 @@ fn migration_fence_error_and_catchup_rejection_paths() -> Result<(), Box<dyn std
             reason: "source durable retired floor anchor exited migrated state during catch-up",
         })
     );
+
+    Ok(())
+}
+
+#[test]
+fn verified_floor_baselines_reject_malicious_anchor_dropping_or_lowering_floors_across_generations()
+-> Result<(), PatchError> {
+    use std::sync::RwLock;
+
+    type TamperableAnchorState = (
+        BTreeMap<TenantId, BTreeMap<String, u64>>,
+        BTreeMap<TenantId, DurableFloorAnchorCheckpoint>,
+        BTreeMap<TenantId, Vec<DurableFloorAnchorCheckpoint>>,
+        FloorAnchorMigrationState,
+    );
+
+    struct TamperableAnchor {
+        anchor_id: String,
+        state: RwLock<TamperableAnchorState>,
+    }
+
+    impl TamperableAnchor {
+        fn new(anchor_id: &str) -> Self {
+            Self {
+                anchor_id: anchor_id.to_owned(),
+                state: RwLock::new((
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    FloorAnchorMigrationState::Active,
+                )),
+            }
+        }
+
+        fn advance_to_exact_floors(
+            &self,
+            tenant_id: &TenantId,
+            next_floors: BTreeMap<String, u64>,
+        ) -> Result<DurableFloorAnchorCheckpoint, PatchError> {
+            let mut guard =
+                self.state
+                    .write()
+                    .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                        reason: "tamperable anchor lock poisoned",
+                    })?;
+            let prev_cp = guard.1.get(tenant_id).cloned();
+            let next_gen = prev_cp.as_ref().map_or(1, |cp| cp.generation + 1);
+            let floors_state_digest = compute_floor_anchor_state_digest(tenant_id, &next_floors)?;
+            let history_digest = compute_floor_anchor_history_digest(
+                &self.anchor_id,
+                tenant_id,
+                next_gen,
+                prev_cp.as_ref().map(|cp| &cp.history_digest),
+                &floors_state_digest,
+            )?;
+            let next_cp = DurableFloorAnchorCheckpoint {
+                anchor_id: self.anchor_id.clone(),
+                generation: next_gen,
+                history_digest,
+                floors_state_digest,
+            };
+            guard.0.insert(tenant_id.clone(), next_floors);
+            guard.1.insert(tenant_id.clone(), next_cp.clone());
+            guard
+                .2
+                .entry(tenant_id.clone())
+                .or_default()
+                .push(next_cp.clone());
+            Ok(next_cp)
+        }
+    }
+
+    impl DurableRetiredFloorAnchor for TamperableAnchor {
+        fn anchor_id(&self) -> &str {
+            &self.anchor_id
+        }
+        fn anchor_checkpoint(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<DurableFloorAnchorCheckpoint>, PatchError> {
+            let guard =
+                self.state
+                    .read()
+                    .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                        reason: "tamperable anchor lock poisoned",
+                    })?;
+            Ok(guard.1.get(tenant_id).cloned())
+        }
+        fn verify_checkpoint_continuity(
+            &self,
+            tenant_id: &TenantId,
+            expected: &DurableFloorAnchorCheckpoint,
+        ) -> Result<bool, PatchError> {
+            let guard =
+                self.state
+                    .read()
+                    .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                        reason: "tamperable anchor lock poisoned",
+                    })?;
+            Ok(guard
+                .2
+                .get(tenant_id)
+                .is_some_and(|hist| hist.iter().any(|cp| cp == expected)))
+        }
+        fn anchored_floor(
+            &self,
+            tenant_id: &TenantId,
+            campaign_id: &str,
+        ) -> Result<Option<u64>, PatchError> {
+            let guard =
+                self.state
+                    .read()
+                    .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                        reason: "tamperable anchor lock poisoned",
+                    })?;
+            Ok(guard
+                .0
+                .get(tenant_id)
+                .and_then(|m| m.get(campaign_id).copied()))
+        }
+        fn export_tenant_floors(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<ExportedTenantFloors>, PatchError> {
+            let guard =
+                self.state
+                    .read()
+                    .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                        reason: "tamperable anchor lock poisoned",
+                    })?;
+            let Some(cp) = guard.1.get(tenant_id).cloned() else {
+                return Ok(None);
+            };
+            let floors = guard.0.get(tenant_id).cloned().unwrap_or_default();
+            Ok(Some((cp, floors)))
+        }
+        fn list_sealed_tenants(&self) -> Result<BTreeSet<TenantId>, PatchError> {
+            let guard =
+                self.state
+                    .read()
+                    .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                        reason: "tamperable anchor lock poisoned",
+                    })?;
+            Ok(guard.1.keys().cloned().collect())
+        }
+        fn seal_reclaimed_floors(
+            &self,
+            tenant_id: &TenantId,
+            entries: &[(String, u64)],
+        ) -> Result<DurableFloorAnchorCheckpoint, PatchError> {
+            let mut merged = {
+                let guard =
+                    self.state
+                        .read()
+                        .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                            reason: "tamperable anchor lock poisoned",
+                        })?;
+                guard.0.get(tenant_id).cloned().unwrap_or_default()
+            };
+            for (cid, floor) in entries {
+                merged
+                    .entry(cid.clone())
+                    .and_modify(|v| *v = (*v).max(*floor))
+                    .or_insert(*floor);
+            }
+            self.advance_to_exact_floors(tenant_id, merged)
+        }
+        fn migration_fence_state(&self) -> Result<FloorAnchorMigrationState, PatchError> {
+            let guard =
+                self.state
+                    .read()
+                    .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                        reason: "tamperable anchor lock poisoned",
+                    })?;
+            Ok(guard.3.clone())
+        }
+        fn begin_migration_fence(
+            &self,
+            destination_anchor_id: &str,
+        ) -> Result<FloorAnchorMigrationFence, PatchError> {
+            let mut guard =
+                self.state
+                    .write()
+                    .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                        reason: "tamperable anchor lock poisoned",
+                    })?;
+            guard.3 = FloorAnchorMigrationState::Migrating {
+                destination_anchor_id: destination_anchor_id.to_owned(),
+                migration_epoch: 1,
+            };
+            Ok(FloorAnchorMigrationFence {
+                source_anchor_id: self.anchor_id.clone(),
+                destination_anchor_id: destination_anchor_id.to_owned(),
+                migration_epoch: 1,
+            })
+        }
+        fn commit_migration_fence(
+            &self,
+            fence: &FloorAnchorMigrationFence,
+        ) -> Result<(), PatchError> {
+            let mut guard =
+                self.state
+                    .write()
+                    .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                        reason: "tamperable anchor lock poisoned",
+                    })?;
+            guard.3 = FloorAnchorMigrationState::Migrated {
+                destination_anchor_id: fence.destination_anchor_id.clone(),
+                migration_epoch: fence.migration_epoch,
+            };
+            Ok(())
+        }
+        fn abort_migration_fence(
+            &self,
+            _fence: &FloorAnchorMigrationFence,
+        ) -> Result<(), PatchError> {
+            let mut guard =
+                self.state
+                    .write()
+                    .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                        reason: "tamperable anchor lock poisoned",
+                    })?;
+            guard.3 = FloorAnchorMigrationState::Active;
+            Ok(())
+        }
+    }
+
+    let t = tenant();
+    let archive = Arc::new(TestRetiredArchive::new());
+    archive.insert(t.clone(), "camp-a", 5);
+    archive.insert(t.clone(), "camp-b", 2);
+
+    let anchor = Arc::new(TamperableAnchor::new("anchor-tamper"));
+    anchor.advance_to_exact_floors(
+        &t,
+        BTreeMap::from([(String::from("camp-a"), 5), (String::from("camp-b"), 2)]),
+    )?;
+
+    let mut ledger = EndpointExecutionLedger::new()
+        .with_retired_campaign_archive(Arc::clone(&archive) as Arc<dyn RetiredCampaignArchive>)?
+        .with_durable_floor_anchor(Arc::clone(&anchor) as Arc<dyn DurableRetiredFloorAnchor>)?;
+
+    // Observe generation 1 and populate verified baseline for camp-a=5, camp-b=2.
+    assert_eq!(
+        ledger.effective_retired_revision_high_water_mark(&t, "camp-a")?,
+        Some(5)
+    );
+
+    // Legitimate monotonic advancement to generation 2 (camp-a: 5 -> 7, camp-b: 2) succeeds.
+    archive.insert(t.clone(), "camp-a", 7);
+    anchor.advance_to_exact_floors(
+        &t,
+        BTreeMap::from([(String::from("camp-a"), 7), (String::from("camp-b"), 2)]),
+    )?;
+    assert_eq!(
+        ledger.effective_retired_revision_high_water_mark(&t, "camp-a")?,
+        Some(7)
+    );
+
+    // Malicious generation 3 lowers camp-a (7 -> 3) with a cryptographically valid chain.
+    anchor.advance_to_exact_floors(
+        &t,
+        BTreeMap::from([(String::from("camp-a"), 3), (String::from("camp-b"), 2)]),
+    )?;
+    let expected_baseline_err = PatchError::RetiredCampaignArchiveFailed {
+        reason: "durable retired floor anchor dropped or regressed a previously verified continuity floor across generations",
+    };
+    assert_eq!(
+        ledger.effective_retired_revision_high_water_mark(&t, "camp-a"),
+        Err(expected_baseline_err.clone())
+    );
+    // Clearing transient floor cache entries must NOT erase persistent verified baselines.
+    ledger.verified_anchor_floor_cache.clear_floor_entries()?;
+    assert_eq!(
+        ledger.effective_retired_revision_high_water_mark(&t, "camp-a"),
+        Err(expected_baseline_err.clone())
+    );
+    // Re-attaching or migrating from this regressed anchor also fails closed.
+    assert_eq!(
+        ledger.set_durable_floor_anchor(Arc::clone(&anchor) as Arc<dyn DurableRetiredFloorAnchor>),
+        Err(expected_baseline_err.clone())
+    );
+    let dst = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
+        "anchor-dst-baseline",
+    )?);
+    assert_eq!(
+        ledger.migrate_durable_floor_anchor(Arc::clone(&dst) as Arc<dyn DurableRetiredFloorAnchor>),
+        Err(expected_baseline_err.clone())
+    );
+
+    // Malicious generation 4 drops camp-b completely while restoring camp-a=7.
+    anchor.advance_to_exact_floors(&t, BTreeMap::from([(String::from("camp-a"), 7)]))?;
+    assert_eq!(
+        ledger.effective_retired_revision_high_water_mark(&t, "camp-a"),
+        Err(expected_baseline_err)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn admitted_campaign_enforces_per_endpoint_attempt_cap_and_reserved_slot_ceiling()
+-> Result<(), PatchError> {
+    let mk_camp = |id: &str, eps: &[&str]| -> Result<CampaignRevision, PatchError> {
+        let mut camp = CampaignRevision::new(CampaignRevisionSpec {
+            campaign_id: String::from(id),
+            revision: 1,
+            tenant_id: tenant(),
+            catalog_snapshot_id: String::from("snap-1"),
+            artifact_ids: BTreeSet::from([String::from("pkg-1")]),
+            content_digest: default_content_digest(),
+            recovery_plan: valid_recovery(None)?,
+            ring_specs: vec![RingBuildSpec {
+                template: RingTemplate {
+                    name: String::from("r0"),
+                    gate_policy: gate_policy(),
+                    default_window_revision_id: String::from("w1"),
+                    default_window_registry_digest: Sha256Digest::from_bytes([0xbb; 32]),
+                },
+                wave_cohorts: vec![cohort_with_digest(eps)?],
+            }],
+            strict_stop: true,
+            now_secs: 1_000,
+        })?;
+        camp.activate()?;
+        Ok(camp)
+    };
+
+    // 1. Per-endpoint attempt cap prevents one endpoint from consuming a sibling's reserved slot.
+    let mut ledger = EndpointExecutionLedger::with_capacity_limits(20, 10)?;
+    let mut camp1 = mk_camp("camp-attempt-cap", &["ep-1", "ep-2"])?;
+    ledger.admit_campaign(&camp1, 1)?;
+    ledger.record_delivery(&camp1, "ep-1", "k1", 1, EndpointExecutionState::Queued)?;
+    ledger.record_delivery(
+        &camp1,
+        "ep-1",
+        "k1",
+        1,
+        EndpointExecutionState::FailedTerminal,
+    )?;
+    assert_eq!(
+        ledger.record_delivery(&camp1, "ep-1", "k2", 1, EndpointExecutionState::Queued),
+        Err(PatchError::EndpointAttemptLimitExceeded {
+            endpoint_id: String::from("ep-1"),
+            max_attempts: 1,
+        })
+    );
+    // Sibling ep-2 still succeeds on its reserved attempt slot.
+    ledger.record_delivery(&camp1, "ep-2", "k3", 1, EndpointExecutionState::Queued)?;
+    ledger.record_delivery(&camp1, "ep-2", "k3", 1, EndpointExecutionState::Dispatched)?;
+    ledger.record_delivery(&camp1, "ep-2", "k3", 1, EndpointExecutionState::Applying)?;
+    ledger.record_delivery(
+        &camp1,
+        "ep-2",
+        "k3",
+        1,
+        EndpointExecutionState::VerifiedSucceeded,
+    )?;
+
+    // Reclaiming the retired revision removes its admitted_max_attempts_per_endpoint entry.
+    let key1 = CampaignIdentityKey {
+        tenant_id: tenant(),
+        campaign_id: String::from("camp-attempt-cap"),
+        campaign_revision: 1,
+        content_digest: default_content_digest(),
+    };
+    assert!(
+        ledger
+            .admitted_max_attempts_per_endpoint
+            .contains_key(&key1)
+    );
+    camp1.halt_in_ledger(&mut ledger, 2_000, String::from(NONCE_A))?;
+    assert_eq!(ledger.prune_retired_campaign(&camp1)?, 2);
+    assert!(
+        !ledger
+            .admitted_max_attempts_per_endpoint
+            .contains_key(&key1)
+    );
+
+    // 2. Reserved-slot ceiling blocks new entries once pre-admission deliveries already filled
+    // the admitted reservation budget, even when an endpoint has not yet exhausted its own cap.
+    let camp2 = mk_camp("camp-reserved-ceiling", &["ep-1", "ep-2"])?;
+    ledger.record_delivery(&camp2, "ep-1", "pre-1", 1, EndpointExecutionState::Queued)?;
+    ledger.record_delivery(
+        &camp2,
+        "ep-1",
+        "pre-1",
+        1,
+        EndpointExecutionState::FailedTerminal,
+    )?;
+    ledger.record_delivery(&camp2, "ep-1", "pre-2", 1, EndpointExecutionState::Queued)?;
+    ledger.record_delivery(
+        &camp2,
+        "ep-1",
+        "pre-2",
+        1,
+        EndpointExecutionState::FailedTerminal,
+    )?;
+    // Admitting with max_attempts = 1 reserves 2 * 1 = 2 total slots, which are already filled.
+    ledger.admit_campaign(&camp2, 1)?;
+    assert_eq!(
+        ledger.record_delivery(&camp2, "ep-2", "post-1", 1, EndpointExecutionState::Queued),
+        Err(PatchError::ExecutionLedgerCapacityExceeded { max_entries: 2 })
+    );
+
+    Ok(())
+}
+
+#[test]
+fn migration_fence_abort_error_propagation_and_interrupted_recovery_paths() -> Result<(), PatchError>
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct RecoverableFaultyAnchor {
+        inner: InMemoryDurableRetiredFloorAnchor,
+        fail_export: AtomicBool,
+        fail_abort: AtomicBool,
+        lie_abort_stays_migrating: AtomicBool,
+        fail_state_after_abort: AtomicBool,
+    }
+
+    impl RecoverableFaultyAnchor {
+        fn new(id: &str) -> Result<Self, PatchError> {
+            Ok(Self {
+                inner: InMemoryDurableRetiredFloorAnchor::with_anchor_id(id)?,
+                fail_export: AtomicBool::new(false),
+                fail_abort: AtomicBool::new(false),
+                lie_abort_stays_migrating: AtomicBool::new(false),
+                fail_state_after_abort: AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl DurableRetiredFloorAnchor for RecoverableFaultyAnchor {
+        fn anchor_id(&self) -> &str {
+            self.inner.anchor_id()
+        }
+        fn anchor_checkpoint(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<DurableFloorAnchorCheckpoint>, PatchError> {
+            self.inner.anchor_checkpoint(tenant_id)
+        }
+        fn verify_checkpoint_continuity(
+            &self,
+            tenant_id: &TenantId,
+            expected: &DurableFloorAnchorCheckpoint,
+        ) -> Result<bool, PatchError> {
+            self.inner.verify_checkpoint_continuity(tenant_id, expected)
+        }
+        fn anchored_floor(
+            &self,
+            tenant_id: &TenantId,
+            campaign_id: &str,
+        ) -> Result<Option<u64>, PatchError> {
+            self.inner.anchored_floor(tenant_id, campaign_id)
+        }
+        fn export_tenant_floors(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<ExportedTenantFloors>, PatchError> {
+            if self.fail_export.load(Ordering::SeqCst) {
+                return Err(PatchError::RetiredCampaignArchiveFailed {
+                    reason: "injected export failure",
+                });
+            }
+            self.inner.export_tenant_floors(tenant_id)
+        }
+        fn list_sealed_tenants(&self) -> Result<BTreeSet<TenantId>, PatchError> {
+            self.inner.list_sealed_tenants()
+        }
+        fn seal_reclaimed_floors(
+            &self,
+            tenant_id: &TenantId,
+            entries: &[(String, u64)],
+        ) -> Result<DurableFloorAnchorCheckpoint, PatchError> {
+            self.inner.seal_reclaimed_floors(tenant_id, entries)
+        }
+        fn migration_fence_state(&self) -> Result<FloorAnchorMigrationState, PatchError> {
+            if self.fail_state_after_abort.load(Ordering::SeqCst) {
+                return Err(PatchError::RetiredCampaignArchiveFailed {
+                    reason: "injected post-abort state lookup failure",
+                });
+            }
+            self.inner.migration_fence_state()
+        }
+        fn begin_migration_fence(
+            &self,
+            destination_anchor_id: &str,
+        ) -> Result<FloorAnchorMigrationFence, PatchError> {
+            self.inner.begin_migration_fence(destination_anchor_id)
+        }
+        fn commit_migration_fence(
+            &self,
+            fence: &FloorAnchorMigrationFence,
+        ) -> Result<(), PatchError> {
+            self.inner.commit_migration_fence(fence)
+        }
+        fn abort_migration_fence(
+            &self,
+            fence: &FloorAnchorMigrationFence,
+        ) -> Result<(), PatchError> {
+            if self.fail_abort.load(Ordering::SeqCst) {
+                return Err(PatchError::RetiredCampaignArchiveFailed {
+                    reason: "injected abort failure",
+                });
+            }
+            if self.lie_abort_stays_migrating.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            self.inner.abort_migration_fence(fence)
+        }
+    }
+
+    let t = tenant();
+    let src = Arc::new(RecoverableFaultyAnchor::new("anchor-rec-src")?);
+    src.inner
+        .seal_reclaimed_floors(&t, &[(String::from("camp-rec"), 4)])?;
+    let dst = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
+        "anchor-rec-dst",
+    )?);
+    let other_dst = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
+        "anchor-rec-other",
+    )?);
+
+    // Without an attached anchor, both recovery methods fail closed.
+    let mut empty_ledger = EndpointExecutionLedger::new();
+    assert_eq!(
+        empty_ledger.abort_interrupted_floor_anchor_migration(),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "no durable retired floor anchor configured",
+        })
+    );
+    assert_eq!(
+        empty_ledger.resume_durable_floor_anchor_migration(
+            Arc::clone(&dst) as Arc<dyn DurableRetiredFloorAnchor>,
+            0,
+        ),
+        Err(PatchError::InvalidField {
+            field: "migration_epoch",
+        })
+    );
+    assert_eq!(
+        empty_ledger.resume_durable_floor_anchor_migration(
+            Arc::clone(&dst) as Arc<dyn DurableRetiredFloorAnchor>,
+            1,
+        ),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "current durable retired floor anchor required before resuming migration",
+        })
+    );
+
+    let mut ledger = EndpointExecutionLedger::new()
+        .with_durable_floor_anchor(Arc::clone(&src) as Arc<dyn DurableRetiredFloorAnchor>)?;
+
+    // On an Active anchor: abort returns Ok(false); resume fails closed.
+    assert!(!ledger.abort_interrupted_floor_anchor_migration()?);
+    assert_eq!(
+        ledger.resume_durable_floor_anchor_migration(
+            Arc::clone(&dst) as Arc<dyn DurableRetiredFloorAnchor>,
+            1,
+        ),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "source durable retired floor anchor is not fenced for migration recovery",
+        })
+    );
+
+    // 1. Transfer fails AND abort fails -> explicit compound error surfaces instead of silent drop.
+    src.fail_export.store(true, Ordering::SeqCst);
+    src.fail_abort.store(true, Ordering::SeqCst);
+    assert_eq!(
+        ledger.migrate_durable_floor_anchor(Arc::clone(&dst) as Arc<dyn DurableRetiredFloorAnchor>),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor migration failed and aborting source migration fence also failed",
+        })
+    );
+    // Source remains fenced in Migrating (epoch 1 -> anchor-rec-dst).
+    assert_eq!(
+        src.migration_fence_state()?,
+        FloorAnchorMigrationState::Migrating {
+            destination_anchor_id: String::from("anchor-rec-dst"),
+            migration_epoch: 1,
+        }
+    );
+
+    // 2. Explicit abort_interrupted_floor_anchor_migration reports abort errors and lying-abort.
+    assert_eq!(
+        ledger.abort_interrupted_floor_anchor_migration(),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "source durable retired floor anchor failed to abort migration fence",
+        })
+    );
+    src.fail_abort.store(false, Ordering::SeqCst);
+    src.lie_abort_stays_migrating.store(true, Ordering::SeqCst);
+    assert_eq!(
+        ledger.abort_interrupted_floor_anchor_migration(),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "source durable retired floor anchor did not return to active state after migration abort",
+        })
+    );
+    src.lie_abort_stays_migrating.store(false, Ordering::SeqCst);
+    // Clean abort returns Ok(true) and restores Active state.
+    assert!(ledger.abort_interrupted_floor_anchor_migration()?);
+    assert_eq!(
+        src.migration_fence_state()?,
+        FloorAnchorMigrationState::Active
+    );
+
+    // 3. Leave source wedged in Migrating (epoch 2) and recover via resume_durable_floor_anchor_migration.
+    src.fail_abort.store(true, Ordering::SeqCst);
+    assert_eq!(
+        ledger.migrate_durable_floor_anchor(Arc::clone(&dst) as Arc<dyn DurableRetiredFloorAnchor>),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor migration failed and aborting source migration fence also failed",
+        })
+    );
+    src.fail_export.store(false, Ordering::SeqCst);
+    src.fail_abort.store(false, Ordering::SeqCst);
+
+    // Mismatched destination or epoch fails closed before touching destination.
+    assert_eq!(
+        ledger.resume_durable_floor_anchor_migration(
+            Arc::clone(&other_dst) as Arc<dyn DurableRetiredFloorAnchor>,
+            2,
+        ),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "source durable retired floor anchor migration fence does not match requested recovery destination or epoch",
+        })
+    );
+    assert_eq!(
+        ledger.resume_durable_floor_anchor_migration(
+            Arc::clone(&dst) as Arc<dyn DurableRetiredFloorAnchor>,
+            99,
+        ),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "source durable retired floor anchor migration fence does not match requested recovery destination or epoch",
+        })
+    );
+
+    // Exact matching destination + epoch completes migration cleanly.
+    ledger.resume_durable_floor_anchor_migration(
+        Arc::clone(&dst) as Arc<dyn DurableRetiredFloorAnchor>,
+        2,
+    )?;
+    assert_eq!(
+        src.migration_fence_state()?,
+        FloorAnchorMigrationState::Migrated {
+            destination_anchor_id: String::from("anchor-rec-dst"),
+            migration_epoch: 2,
+        }
+    );
+    assert_eq!(dst.anchored_floor(&t, "camp-rec")?, Some(4));
+
+    // Aborting an already-Migrated anchor fails closed.
+    let mut migrated_holder = EndpointExecutionLedger::new();
+    migrated_holder.durable_floor_anchor =
+        Some(Arc::clone(&src) as Arc<dyn DurableRetiredFloorAnchor>);
+    assert_eq!(
+        migrated_holder.abort_interrupted_floor_anchor_migration(),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "cannot abort already-committed durable retired floor anchor migration",
+        })
+    );
+
+    Ok(())
+}
+
+#[test]
+fn ledger_tracked_lease_expiry_prevents_understated_pause_confirmation_and_reclaims_cleanly()
+-> Result<(), PatchError> {
+    let mk_camp = |t_id: TenantId,
+                   id: &str,
+                   rev: u64,
+                   eps: &[&str]|
+     -> Result<CampaignRevision, PatchError> {
+        let mut camp = CampaignRevision::new(CampaignRevisionSpec {
+            campaign_id: String::from(id),
+            revision: rev,
+            tenant_id: t_id.clone(),
+            catalog_snapshot_id: String::from("snap-1"),
+            artifact_ids: BTreeSet::from([String::from("pkg-1")]),
+            content_digest: default_content_digest(),
+            recovery_plan: valid_recovery_for_tenant_and_digest(
+                t_id,
+                None,
+                default_content_digest(),
+            )?,
+            ring_specs: vec![RingBuildSpec {
+                template: RingTemplate {
+                    name: String::from("r0"),
+                    gate_policy: gate_policy(),
+                    default_window_revision_id: String::from("w1"),
+                    default_window_registry_digest: Sha256Digest::from_bytes([0xbb; 32]),
+                },
+                wave_cohorts: vec![cohort_with_digest(eps)?],
+            }],
+            strict_stop: true,
+            now_secs: 1_000,
+        })?;
+        camp.activate()?;
+        Ok(camp)
+    };
+
+    let t1 = tenant();
+    let t2 = TenantId::from_bytes([0x99; 16]);
+    let mut ledger = EndpointExecutionLedger::with_capacity_limits(3, 2)?;
+    let mut camp = mk_camp(t1.clone(), "camp-lease-track", 1, &["ep-1", "ep-2", "ep-3"])?;
+    let agent = principal("agent:ep-1")?;
+
+    // Validation guards: invalid endpoint ID, epoch 0, stale epoch, non-cohort endpoint.
+    assert_eq!(
+        camp.issue_or_renew_lease_in_ledger(&mut ledger, " ", 1, 5_000),
+        Err(PatchError::InvalidField {
+            field: "endpoint_id",
+        })
+    );
+    assert_eq!(
+        camp.issue_or_renew_lease_in_ledger(&mut ledger, "ep-1", 0, 5_000),
+        Err(PatchError::StaleCampaignEpoch {
+            current_epoch: 1,
+            presented_epoch: 0,
+        })
+    );
+    assert_eq!(
+        camp.issue_or_renew_lease_in_ledger(&mut ledger, "ep-1", 2, 5_000),
+        Err(PatchError::StaleCampaignEpoch {
+            current_epoch: 1,
+            presented_epoch: 2,
+        })
+    );
+    assert_eq!(
+        camp.issue_or_renew_lease_in_ledger(&mut ledger, "ep-outside", 1, 5_000),
+        Err(PatchError::EndpointNotInActiveCohort {
+            endpoint_id: String::from("ep-outside"),
+        })
+    );
+
+    // Monotonic lease tracking: 5_000 -> 6_000 -> 4_000 stays at 6_000.
+    assert_eq!(ledger.max_issued_lease_expiry_secs(&camp, "ep-1"), None);
+    assert_eq!(
+        camp.issue_or_renew_lease_in_ledger(&mut ledger, "ep-1", 1, 5_000)?,
+        5_000
+    );
+    assert_eq!(
+        camp.issue_or_renew_lease_in_ledger(&mut ledger, "ep-1", 1, 6_000)?,
+        6_000
+    );
+    assert_eq!(
+        camp.issue_or_renew_lease_in_ledger(&mut ledger, "ep-1", 1, 4_000)?,
+        6_000
+    );
+    assert_eq!(
+        ledger.max_issued_lease_expiry_secs(&camp, "ep-1"),
+        Some(6_000)
+    );
+
+    // Per-tenant quota = 2 (ep-1 and ep-2 fill t1; ep-3 hits per-tenant quota).
+    assert_eq!(
+        camp.issue_or_renew_lease_in_ledger(&mut ledger, "ep-2", 1, 5_500)?,
+        5_500
+    );
+    assert_eq!(
+        camp.issue_or_renew_lease_in_ledger(&mut ledger, "ep-3", 1, 5_500),
+        Err(PatchError::TenantExecutionLedgerQuotaExceeded {
+            max_entries_per_tenant: 2,
+        })
+    );
+    // Renewing an already-tracked endpoint succeeds even at per-tenant quota.
+    assert_eq!(
+        camp.issue_or_renew_lease_in_ledger(&mut ledger, "ep-2", 1, 5_800)?,
+        5_800
+    );
+
+    // Global quota = 3 (t2 takes slot 3; a 2nd t2 endpoint hits global cap).
+    let camp_t2 = mk_camp(t2, "camp-lease-t2", 1, &["ep-a", "ep-b"])?;
+    assert_eq!(
+        camp_t2.issue_or_renew_lease_in_ledger(&mut ledger, "ep-a", 1, 5_000)?,
+        5_000
+    );
+    assert_eq!(
+        camp_t2.issue_or_renew_lease_in_ledger(&mut ledger, "ep-b", 1, 5_000),
+        Err(PatchError::ExecutionLedgerCapacityExceeded { max_entries: 3 })
+    );
+
+    // Durably completed endpoint cannot obtain a new lease.
+    ledger.record_delivery(&camp, "ep-2", "k-done", 1, EndpointExecutionState::Queued)?;
+    ledger.record_delivery(
+        &camp,
+        "ep-2",
+        "k-done",
+        1,
+        EndpointExecutionState::Dispatched,
+    )?;
+    ledger.record_delivery(&camp, "ep-2", "k-done", 1, EndpointExecutionState::Applying)?;
+    ledger.record_delivery(
+        &camp,
+        "ep-2",
+        "k-done",
+        1,
+        EndpointExecutionState::VerifiedSucceeded,
+    )?;
+    assert_eq!(
+        camp.issue_or_renew_lease_in_ledger(&mut ledger, "ep-2", 1, 7_000),
+        Err(PatchError::EndpointExecutionAlreadyCompleted {
+            endpoint_id: String::from("ep-2"),
+        })
+    );
+
+    // Pause campaign and verify effective_pause_status_in_ledger enforces
+    // max(tracked_lease_expiry=6_000, caller_supplied).
+    let stale_running_clone = camp.clone();
+    camp.pause_in_ledger(&mut ledger, 2_000, String::from(NONCE_A))?;
+    assert_eq!(
+        camp.issue_or_renew_lease_in_ledger(&mut ledger, "ep-1", camp.epoch(), 7_000),
+        Err(PatchError::InvalidCampaignState {
+            reason: "campaign revision is authoritatively paused in execution ledger",
+        })
+    );
+    // Stale running clone has an older epoch than the paused ledger authority.
+    assert_eq!(
+        stale_running_clone.issue_or_renew_lease_in_ledger(
+            &mut ledger,
+            "ep-1",
+            camp.epoch(),
+            7_000,
+        ),
+        Err(PatchError::StaleCampaignEpoch {
+            current_epoch: camp.epoch(),
+            presented_epoch: stale_running_clone.epoch(),
+        })
+    );
+    // Fresh ledger with no prior authority still rejects a locally paused campaign as paused.
+    let mut fresh_state_ledger = EndpointExecutionLedger::new();
+    assert_eq!(
+        camp.issue_or_renew_lease_in_ledger(&mut fresh_state_ledger, "ep-1", camp.epoch(), 7_000),
+        Err(PatchError::InvalidCampaignState {
+            reason: "campaign revision is authoritatively paused in execution ledger",
+        })
+    );
+
+    // Understated caller lease_expires_at_secs = 2_000 cannot confirm pause before 6_000 + 60.
+    assert_eq!(
+        camp.effective_pause_status_in_ledger(
+            &ledger,
+            &PauseConfirmationInput {
+                endpoint_id: "ep-1",
+                expected_endpoint_signer: &agent,
+                receipt: None,
+                lease_expires_at_secs: 2_000,
+                clock_uncertainty_secs: 60,
+                now_secs: 6_059,
+            },
+        )?,
+        EffectivePauseStatus::PendingDisconnectConfirmation
+    );
+    assert_eq!(
+        camp.effective_pause_status_in_ledger(
+            &ledger,
+            &PauseConfirmationInput {
+                endpoint_id: "ep-1",
+                expected_endpoint_signer: &agent,
+                receipt: None,
+                lease_expires_at_secs: 2_000,
+                clock_uncertainty_secs: 60,
+                now_secs: 6_060,
+            },
+        )?,
+        EffectivePauseStatus::ConfirmedByLeaseExpiry
+    );
+    // Larger caller lease_expires_at_secs = 7_000 also takes max and stays Pending at 6_500.
+    assert_eq!(
+        camp.effective_pause_status_in_ledger(
+            &ledger,
+            &PauseConfirmationInput {
+                endpoint_id: "ep-1",
+                expected_endpoint_signer: &agent,
+                receipt: None,
+                lease_expires_at_secs: 7_000,
+                clock_uncertainty_secs: 60,
+                now_secs: 6_500,
+            },
+        )?,
+        EffectivePauseStatus::PendingDisconnectConfirmation
+    );
+
+    // Halt + reclaim clears retired revision's lease entries and frees per-tenant lease quota.
+    camp.halt_in_ledger(&mut ledger, 7_000, String::from(NONCE_B))?;
+    // Stale running clone still sees authoritative halt in ledger.
+    assert_eq!(
+        stale_running_clone.issue_or_renew_lease_in_ledger(
+            &mut ledger,
+            "ep-1",
+            camp.epoch(),
+            8_000,
+        ),
+        Err(PatchError::InvalidCampaignState {
+            reason: "campaign revision is authoritatively halted in execution ledger",
+        })
+    );
+    assert_eq!(ledger.prune_retired_campaign(&camp)?, 1);
+    assert_eq!(ledger.max_issued_lease_expiry_secs(&camp, "ep-1"), None);
+    assert_eq!(ledger.max_issued_lease_expiry_secs(&camp, "ep-2"), None);
+    // Tenant 2's lease entry must survive pruning of tenant 1's campaign.
+    assert_eq!(
+        ledger.max_issued_lease_expiry_secs(&camp_t2, "ep-a"),
+        Some(5_000)
+    );
+    let camp_rev2 = mk_camp(t1.clone(), "camp-lease-track", 2, &["ep-1", "ep-2"])?;
+    assert_eq!(
+        camp_rev2.issue_or_renew_lease_in_ledger(&mut ledger, "ep-1", 1, 9_000)?,
+        9_000
+    );
+
+    // Endpoint ID length boundary (exact MAX_EXECUTION_ENDPOINT_ID_BYTES succeeds; +1 fails)
+    // and scoped lease reclamation (same-tenant sibling campaign & higher revision survive,
+    // keeping non-zero lease_tenant_counts intact).
+    let max_ep = "e".repeat(MAX_EXECUTION_ENDPOINT_ID_BYTES);
+    let over_ep = "e".repeat(MAX_EXECUTION_ENDPOINT_ID_BYTES + 1);
+    let mut scoped_ledger = EndpointExecutionLedger::with_capacity_limits(8, 3)?;
+    let mut c_target_r1 = mk_camp(t1.clone(), "camp-scope-a", 1, &[max_ep.as_str()])?;
+    let c_target_r2 = mk_camp(t1.clone(), "camp-scope-a", 2, &["ep-r2"])?;
+    let c_sibling = mk_camp(t1, "camp-scope-b", 1, &["ep-sib", "ep-sib-2", "ep-sib-3"])?;
+    assert_eq!(
+        c_target_r1.issue_or_renew_lease_in_ledger(&mut scoped_ledger, &over_ep, 1, 5_000),
+        Err(PatchError::InvalidField {
+            field: "endpoint_id",
+        })
+    );
+    assert_eq!(
+        c_target_r1.issue_or_renew_lease_in_ledger(&mut scoped_ledger, &max_ep, 1, 5_000)?,
+        5_000
+    );
+    assert_eq!(
+        c_target_r2.issue_or_renew_lease_in_ledger(&mut scoped_ledger, "ep-r2", 1, 6_000)?,
+        6_000
+    );
+    assert_eq!(
+        c_sibling.issue_or_renew_lease_in_ledger(&mut scoped_ledger, "ep-sib", 1, 7_000)?,
+        7_000
+    );
+    // Pruning camp-scope-a rev 1 removes ONLY rev 1's lease, preserving rev 2, sibling camp-scope-b,
+    // and tenant t1's remaining count (= 2 of 3).
+    c_target_r1.halt_in_ledger(&mut scoped_ledger, 8_000, String::from(NONCE_C))?;
+    assert_eq!(scoped_ledger.prune_retired_campaign(&c_target_r1)?, 0);
+    assert_eq!(
+        scoped_ledger.max_issued_lease_expiry_secs(&c_target_r1, &max_ep),
+        None
+    );
+    assert_eq!(
+        scoped_ledger.max_issued_lease_expiry_secs(&c_target_r2, "ep-r2"),
+        Some(6_000)
+    );
+    assert_eq!(
+        scoped_ledger.max_issued_lease_expiry_secs(&c_sibling, "ep-sib"),
+        Some(7_000)
+    );
+    // With 2 active leases remaining for t1 (cap 3), one more succeeds and a 4th hits quota.
+    assert_eq!(
+        c_sibling.issue_or_renew_lease_in_ledger(&mut scoped_ledger, "ep-sib-2", 1, 7_100)?,
+        7_100
+    );
+    assert_eq!(
+        c_sibling.issue_or_renew_lease_in_ledger(&mut scoped_ledger, "ep-sib-3", 1, 7_200),
+        Err(PatchError::TenantExecutionLedgerQuotaExceeded {
+            max_entries_per_tenant: 3,
+        })
+    );
+
+    Ok(())
+}
+
+#[test]
+fn poisoned_verified_anchor_floor_cache_locks_fail_closed_across_all_methods()
+-> Result<(), PatchError> {
+    let t = tenant();
+    let expected_err = PatchError::RetiredCampaignArchiveFailed {
+        reason: "verified anchor floor cache lock poisoned",
+    };
+    let anchor = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
+        "anchor-poison-test",
+    )?);
+    let cp = anchor.seal_reclaimed_floors(&t, &[(String::from("camp-p"), 3)])?;
+
+    // Helper to poison one of the three internal mutexes using std::panic::resume_unwind.
+    let poison_observed = |ledger: &EndpointExecutionLedger| {
+        let _ = std::thread::scope(|s| {
+            s.spawn(|| {
+                if let Ok(_guard) = ledger
+                    .verified_anchor_floor_cache
+                    .observed_checkpoints_for_test()
+                    .lock()
+                {
+                    std::panic::resume_unwind(Box::new(()));
+                }
+            })
+            .join()
+        });
+    };
+    let poison_baselines = |ledger: &EndpointExecutionLedger| {
+        let _ = std::thread::scope(|s| {
+            s.spawn(|| {
+                if let Ok(_guard) = ledger
+                    .verified_anchor_floor_cache
+                    .verified_floor_baselines_for_test()
+                    .lock()
+                {
+                    std::panic::resume_unwind(Box::new(()));
+                }
+            })
+            .join()
+        });
+    };
+    let poison_entries = |ledger: &EndpointExecutionLedger| {
+        let _ = std::thread::scope(|s| {
+            s.spawn(|| {
+                if let Ok(_guard) = ledger.verified_anchor_floor_cache.entries_for_test().lock() {
+                    std::panic::resume_unwind(Box::new(()));
+                }
+            })
+            .join()
+        });
+    };
+
+    // 1. Poisoned observed_checkpoints mutex fails closed on all readers, writers, and test snapshot.
+    let ledger1 = EndpointExecutionLedger::new()
+        .with_durable_floor_anchor(Arc::clone(&anchor) as Arc<dyn DurableRetiredFloorAnchor>)?;
+    poison_observed(&ledger1);
+    assert_eq!(
+        ledger1.verified_anchor_floor_cache.observed_checkpoint(&t),
+        Err(expected_err.clone())
+    );
+    assert_eq!(
+        ledger1
+            .verified_anchor_floor_cache
+            .all_observed_checkpoints(),
+        Err(expected_err.clone())
+    );
+    assert_eq!(
+        ledger1.verified_anchor_floor_cache.observed_len(),
+        Err(expected_err.clone())
+    );
+    assert_eq!(
+        ledger1.tracked_anchored_tenant_count(),
+        Err(expected_err.clone())
+    );
+    assert_eq!(ledger1.export_retired_markers(), Err(expected_err.clone()));
+    assert_eq!(
+        ledger1.try_clone_for_test().err(),
+        Some(expected_err.clone())
+    );
+    assert_eq!(
+        ledger1.verified_anchor_floor_cache.clear_all(),
+        Err(expected_err.clone())
+    );
+
+    // 2. Poisoned verified_floor_baselines mutex fails closed on baseline verification and snapshot.
+    let ledger2 = EndpointExecutionLedger::new()
+        .with_durable_floor_anchor(Arc::clone(&anchor) as Arc<dyn DurableRetiredFloorAnchor>)?;
+    poison_baselines(&ledger2);
+    assert_eq!(
+        ledger2
+            .verified_anchor_floor_cache
+            .verify_floor_baselines(&t, &BTreeMap::new()),
+        Err(expected_err.clone())
+    );
+    assert_eq!(
+        ledger2.try_clone_for_test().err(),
+        Some(expected_err.clone())
+    );
+    assert_eq!(
+        ledger2.verified_anchor_floor_cache.clear_all(),
+        Err(expected_err.clone())
+    );
+
+    // 3. Poisoned entries mutex fails closed on lookup, clear_floor_entries, and snapshot.
+    let ledger3 = EndpointExecutionLedger::new()
+        .with_durable_floor_anchor(Arc::clone(&anchor) as Arc<dyn DurableRetiredFloorAnchor>)?;
+    poison_entries(&ledger3);
+    assert_eq!(
+        ledger3
+            .verified_anchor_floor_cache
+            .lookup_verified_floor(&t, &cp, "camp-p"),
+        Err(expected_err.clone())
+    );
+    assert_eq!(
+        ledger3.verified_anchor_floor_cache.clear_floor_entries(),
+        Err(expected_err.clone())
+    );
+    assert_eq!(ledger3.try_clone_for_test().err(), Some(expected_err));
 
     Ok(())
 }
