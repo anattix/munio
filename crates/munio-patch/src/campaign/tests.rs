@@ -18,7 +18,9 @@ use crate::catalog::{AuthorizedSigner, PatchCryptoContext, SignerPurpose};
 use crate::error::PatchError;
 use crate::recovery::RecoveryPlan;
 
-use super::archive::SafetyStopRetirementCheck;
+use super::archive::{
+    FloorAnchorMigrationFence, FloorAnchorMigrationState, SafetyStopRetirementCheck,
+};
 use super::evidence::{EvidenceSignatureFields, build_patch_compliance_evidence_object};
 use super::ledger::{CampaignAuthorityState, CampaignIdentityKey};
 use super::revision::{failure_threshold_breached, validate_health_signal_observations};
@@ -11250,6 +11252,27 @@ fn durable_anchor_generation_advance_partial_offload_and_floor_coverage_boundari
             }
             Ok(cp)
         }
+        fn migration_fence_state(&self) -> Result<FloorAnchorMigrationState, PatchError> {
+            self.inner.migration_fence_state()
+        }
+        fn begin_migration_fence(
+            &self,
+            destination_anchor_id: &str,
+        ) -> Result<FloorAnchorMigrationFence, PatchError> {
+            self.inner.begin_migration_fence(destination_anchor_id)
+        }
+        fn commit_migration_fence(
+            &self,
+            fence: &FloorAnchorMigrationFence,
+        ) -> Result<(), PatchError> {
+            self.inner.commit_migration_fence(fence)
+        }
+        fn abort_migration_fence(
+            &self,
+            fence: &FloorAnchorMigrationFence,
+        ) -> Result<(), PatchError> {
+            self.inner.abort_migration_fence(fence)
+        }
     }
 
     let t1 = tenant();
@@ -12160,6 +12183,25 @@ impl DurableRetiredFloorAnchor for FaultyDurableFloorAnchor {
         }
         Ok(cp)
     }
+
+    fn migration_fence_state(&self) -> Result<FloorAnchorMigrationState, PatchError> {
+        self.inner.migration_fence_state()
+    }
+
+    fn begin_migration_fence(
+        &self,
+        destination_anchor_id: &str,
+    ) -> Result<FloorAnchorMigrationFence, PatchError> {
+        self.inner.begin_migration_fence(destination_anchor_id)
+    }
+
+    fn commit_migration_fence(&self, fence: &FloorAnchorMigrationFence) -> Result<(), PatchError> {
+        self.inner.commit_migration_fence(fence)
+    }
+
+    fn abort_migration_fence(&self, fence: &FloorAnchorMigrationFence) -> Result<(), PatchError> {
+        self.inner.abort_migration_fence(fence)
+    }
 }
 
 #[test]
@@ -12843,6 +12885,27 @@ fn durable_floor_anchor_fault_injection_and_boundary_coverage() -> Result<(), Pa
         ) -> Result<DurableFloorAnchorCheckpoint, PatchError> {
             self.inner.seal_reclaimed_floors(tenant_id, entries)
         }
+        fn migration_fence_state(&self) -> Result<FloorAnchorMigrationState, PatchError> {
+            self.inner.migration_fence_state()
+        }
+        fn begin_migration_fence(
+            &self,
+            destination_anchor_id: &str,
+        ) -> Result<FloorAnchorMigrationFence, PatchError> {
+            self.inner.begin_migration_fence(destination_anchor_id)
+        }
+        fn commit_migration_fence(
+            &self,
+            fence: &FloorAnchorMigrationFence,
+        ) -> Result<(), PatchError> {
+            self.inner.commit_migration_fence(fence)
+        }
+        fn abort_migration_fence(
+            &self,
+            fence: &FloorAnchorMigrationFence,
+        ) -> Result<(), PatchError> {
+            self.inner.abort_migration_fence(fence)
+        }
     }
     let dropping_rep = Arc::new(DroppingReplacementAnchor {
         inner: Arc::clone(&faulty),
@@ -13156,6 +13219,27 @@ fn durable_anchor_rejects_forged_digests_dishonest_point_reads_and_accepts_multi
                 cp.history_digest = Sha256Digest::from_bytes([0xAD; 32]);
             }
             Ok(cp)
+        }
+        fn migration_fence_state(&self) -> Result<FloorAnchorMigrationState, PatchError> {
+            self.inner.migration_fence_state()
+        }
+        fn begin_migration_fence(
+            &self,
+            destination_anchor_id: &str,
+        ) -> Result<FloorAnchorMigrationFence, PatchError> {
+            self.inner.begin_migration_fence(destination_anchor_id)
+        }
+        fn commit_migration_fence(
+            &self,
+            fence: &FloorAnchorMigrationFence,
+        ) -> Result<(), PatchError> {
+            self.inner.commit_migration_fence(fence)
+        }
+        fn abort_migration_fence(
+            &self,
+            fence: &FloorAnchorMigrationFence,
+        ) -> Result<(), PatchError> {
+            self.inner.abort_migration_fence(fence)
         }
     }
 
@@ -13607,6 +13691,31 @@ fn anchor_coverage_pins_checkpoint_before_discarding_local_continuity() -> Resul
         ) -> Result<DurableFloorAnchorCheckpoint, PatchError> {
             self.inner.seal_reclaimed_floors(tenant_id, entries)
         }
+
+        fn migration_fence_state(&self) -> Result<FloorAnchorMigrationState, PatchError> {
+            self.inner.migration_fence_state()
+        }
+
+        fn begin_migration_fence(
+            &self,
+            destination_anchor_id: &str,
+        ) -> Result<FloorAnchorMigrationFence, PatchError> {
+            self.inner.begin_migration_fence(destination_anchor_id)
+        }
+
+        fn commit_migration_fence(
+            &self,
+            fence: &FloorAnchorMigrationFence,
+        ) -> Result<(), PatchError> {
+            self.inner.commit_migration_fence(fence)
+        }
+
+        fn abort_migration_fence(
+            &self,
+            fence: &FloorAnchorMigrationFence,
+        ) -> Result<(), PatchError> {
+            self.inner.abort_migration_fence(fence)
+        }
     }
 
     let t = TenantId::from_bytes([0x91; 16]);
@@ -13830,6 +13939,31 @@ fn verified_anchor_floor_cache_avoids_repeated_full_exports_while_catching_rollb
             entries: &[(String, u64)],
         ) -> Result<DurableFloorAnchorCheckpoint, PatchError> {
             self.inner.seal_reclaimed_floors(tenant_id, entries)
+        }
+
+        fn migration_fence_state(&self) -> Result<FloorAnchorMigrationState, PatchError> {
+            self.inner.migration_fence_state()
+        }
+
+        fn begin_migration_fence(
+            &self,
+            destination_anchor_id: &str,
+        ) -> Result<FloorAnchorMigrationFence, PatchError> {
+            self.inner.begin_migration_fence(destination_anchor_id)
+        }
+
+        fn commit_migration_fence(
+            &self,
+            fence: &FloorAnchorMigrationFence,
+        ) -> Result<(), PatchError> {
+            self.inner.commit_migration_fence(fence)
+        }
+
+        fn abort_migration_fence(
+            &self,
+            fence: &FloorAnchorMigrationFence,
+        ) -> Result<(), PatchError> {
+            self.inner.abort_migration_fence(fence)
         }
     }
 
@@ -14618,6 +14752,31 @@ fn observed_anchor_checkpoints_survive_clone_and_floor_cache_eviction_on_read_on
         ) -> Result<DurableFloorAnchorCheckpoint, PatchError> {
             self.inner.seal_reclaimed_floors(tenant_id, entries)
         }
+
+        fn migration_fence_state(&self) -> Result<FloorAnchorMigrationState, PatchError> {
+            self.inner.migration_fence_state()
+        }
+
+        fn begin_migration_fence(
+            &self,
+            destination_anchor_id: &str,
+        ) -> Result<FloorAnchorMigrationFence, PatchError> {
+            self.inner.begin_migration_fence(destination_anchor_id)
+        }
+
+        fn commit_migration_fence(
+            &self,
+            fence: &FloorAnchorMigrationFence,
+        ) -> Result<(), PatchError> {
+            self.inner.commit_migration_fence(fence)
+        }
+
+        fn abort_migration_fence(
+            &self,
+            fence: &FloorAnchorMigrationFence,
+        ) -> Result<(), PatchError> {
+            self.inner.abort_migration_fence(fence)
+        }
     }
 
     let t1 = tenant();
@@ -15099,17 +15258,24 @@ fn anchor_checkpoint_merge_cache_export_migration_and_safety_stop_boundaries()
 
     // Case 5b: max_anchored_tenants = 2; t1 is pinned and t2 is read-observed -> unified tracked
     // count is 2 (shrinking to 1 fails closed), and migration atomically migrates and pins BOTH.
+    let src_anchor_b = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
+        "anchor-mig-src-b",
+    )?);
+    let src_cp_b_t1 = src_anchor_b.seal_reclaimed_floors(&t1, &[(String::from("camp-m1"), 2)])?;
+    let _src_cp_b_t2 = src_anchor_b.seal_reclaimed_floors(&t2, &[(String::from("camp-m2"), 4)])?;
     let dst_anchor_b = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
         "anchor-mig-dst-b",
     )?);
     let mut ledger_mig_b = EndpointExecutionLedger::new()
         .with_max_anchored_tenants(2)?
         .with_retired_campaign_archive(Arc::clone(&archive_mig) as Arc<dyn RetiredCampaignArchive>)?
-        .with_durable_floor_anchor(Arc::clone(&src_anchor) as Arc<dyn DurableRetiredFloorAnchor>)?;
+        .with_durable_floor_anchor(
+            Arc::clone(&src_anchor_b) as Arc<dyn DurableRetiredFloorAnchor>
+        )?;
     let _ = ledger_mig_b.restore_retired_markers(&RetiredMarkersSnapshot {
         retired_markers: Vec::new(),
         reclaimed_watermarks: Vec::new(),
-        durable_floor_anchor_checkpoints: BTreeMap::from([(t1.clone(), src_cp_t1)]),
+        durable_floor_anchor_checkpoints: BTreeMap::from([(t1.clone(), src_cp_b_t1)]),
     })?;
     let _ = ledger_mig_b.check_not_retired(&camp_m2)?;
     assert_eq!(ledger_mig_b.anchored_tenant_count(), 1);
@@ -16125,6 +16291,27 @@ fn migrate_durable_floor_anchor_transfers_externally_sealed_tenants() -> Result<
         ) -> Result<DurableFloorAnchorCheckpoint, PatchError> {
             self.inner.seal_reclaimed_floors(tenant_id, entries)
         }
+        fn migration_fence_state(&self) -> Result<FloorAnchorMigrationState, PatchError> {
+            self.inner.migration_fence_state()
+        }
+        fn begin_migration_fence(
+            &self,
+            destination_anchor_id: &str,
+        ) -> Result<FloorAnchorMigrationFence, PatchError> {
+            self.inner.begin_migration_fence(destination_anchor_id)
+        }
+        fn commit_migration_fence(
+            &self,
+            fence: &FloorAnchorMigrationFence,
+        ) -> Result<(), PatchError> {
+            self.inner.commit_migration_fence(fence)
+        }
+        fn abort_migration_fence(
+            &self,
+            fence: &FloorAnchorMigrationFence,
+        ) -> Result<(), PatchError> {
+            self.inner.abort_migration_fence(fence)
+        }
     }
 
     let t_local = TenantId::from_bytes([0x61; 16]);
@@ -16967,5 +17154,1008 @@ fn observe_retirement_for_existing_terminal_delivery_detects_zero_and_floor_regr
             observed_hwm: Some(4),
         }
     );
+    Ok(())
+}
+
+#[test]
+fn migrate_durable_floor_anchor_fences_concurrent_writers_for_existing_and_new_tenants()
+-> Result<(), PatchError> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Deterministic hook anchor that simulates concurrent external writers (both on an existing
+    // tenant and on a newly introduced tenant, plus a competing migration) arriving mid-migration
+    // during both `list_sealed_tenants` and `export_tenant_floors`.
+    struct MidMigrationInterferenceAnchor {
+        inner: InMemoryDurableRetiredFloorAnchor,
+        existing_tenant: TenantId,
+        new_tenant: TenantId,
+        armed: AtomicBool,
+        attempted_during_list: AtomicBool,
+        attempted_during_export: AtomicBool,
+        existing_seal_err_on_list: std::sync::Mutex<Option<PatchError>>,
+        new_tenant_seal_err_on_list: std::sync::Mutex<Option<PatchError>>,
+        existing_seal_err_on_export: std::sync::Mutex<Option<PatchError>>,
+        new_tenant_seal_err_on_export: std::sync::Mutex<Option<PatchError>>,
+        competing_fence_err: std::sync::Mutex<Option<PatchError>>,
+    }
+
+    impl DurableRetiredFloorAnchor for MidMigrationInterferenceAnchor {
+        fn anchor_id(&self) -> &str {
+            self.inner.anchor_id()
+        }
+        fn anchor_checkpoint(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<DurableFloorAnchorCheckpoint>, PatchError> {
+            self.inner.anchor_checkpoint(tenant_id)
+        }
+        fn verify_checkpoint_continuity(
+            &self,
+            tenant_id: &TenantId,
+            expected: &DurableFloorAnchorCheckpoint,
+        ) -> Result<bool, PatchError> {
+            self.inner.verify_checkpoint_continuity(tenant_id, expected)
+        }
+        fn anchored_floor(
+            &self,
+            tenant_id: &TenantId,
+            campaign_id: &str,
+        ) -> Result<Option<u64>, PatchError> {
+            self.inner.anchored_floor(tenant_id, campaign_id)
+        }
+        fn export_tenant_floors(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<ExportedTenantFloors>, PatchError> {
+            let result = self.inner.export_tenant_floors(tenant_id)?;
+            if self.armed.load(Ordering::SeqCst)
+                && !self.attempted_during_export.swap(true, Ordering::SeqCst)
+            {
+                let err_existing = self
+                    .inner
+                    .seal_reclaimed_floors(
+                        &self.existing_tenant,
+                        &[(String::from("camp-race-ex"), 9)],
+                    )
+                    .err();
+                let err_new = self
+                    .inner
+                    .seal_reclaimed_floors(&self.new_tenant, &[(String::from("camp-race-new"), 11)])
+                    .err();
+                if let Ok(mut g) = self.existing_seal_err_on_export.lock() {
+                    *g = err_existing;
+                }
+                if let Ok(mut g) = self.new_tenant_seal_err_on_export.lock() {
+                    *g = err_new;
+                }
+            }
+            Ok(result)
+        }
+        fn list_sealed_tenants(&self) -> Result<BTreeSet<TenantId>, PatchError> {
+            let listed = self.inner.list_sealed_tenants()?;
+            if self.armed.load(Ordering::SeqCst)
+                && !self.attempted_during_list.swap(true, Ordering::SeqCst)
+            {
+                let err_existing = self
+                    .inner
+                    .seal_reclaimed_floors(
+                        &self.existing_tenant,
+                        &[(String::from("camp-list-ex"), 8)],
+                    )
+                    .err();
+                let err_new = self
+                    .inner
+                    .seal_reclaimed_floors(&self.new_tenant, &[(String::from("camp-list-new"), 10)])
+                    .err();
+                let err_fence = self.inner.begin_migration_fence("anchor-competing").err();
+                if let Ok(mut g) = self.existing_seal_err_on_list.lock() {
+                    *g = err_existing;
+                }
+                if let Ok(mut g) = self.new_tenant_seal_err_on_list.lock() {
+                    *g = err_new;
+                }
+                if let Ok(mut g) = self.competing_fence_err.lock() {
+                    *g = err_fence;
+                }
+            }
+            Ok(listed)
+        }
+        fn seal_reclaimed_floors(
+            &self,
+            tenant_id: &TenantId,
+            entries: &[(String, u64)],
+        ) -> Result<DurableFloorAnchorCheckpoint, PatchError> {
+            self.inner.seal_reclaimed_floors(tenant_id, entries)
+        }
+        fn migration_fence_state(&self) -> Result<FloorAnchorMigrationState, PatchError> {
+            self.inner.migration_fence_state()
+        }
+        fn begin_migration_fence(
+            &self,
+            destination_anchor_id: &str,
+        ) -> Result<FloorAnchorMigrationFence, PatchError> {
+            self.inner.begin_migration_fence(destination_anchor_id)
+        }
+        fn commit_migration_fence(
+            &self,
+            fence: &FloorAnchorMigrationFence,
+        ) -> Result<(), PatchError> {
+            self.inner.commit_migration_fence(fence)
+        }
+        fn abort_migration_fence(
+            &self,
+            fence: &FloorAnchorMigrationFence,
+        ) -> Result<(), PatchError> {
+            self.inner.abort_migration_fence(fence)
+        }
+    }
+
+    let t_existing = TenantId::from_bytes([0x81; 16]);
+    let t_new = TenantId::from_bytes([0x82; 16]);
+    let archive = Arc::new(TestRetiredArchive::new());
+    archive.insert(t_existing.clone(), "camp-orig", 4);
+    archive.insert(t_existing.clone(), "camp-stale", 6);
+    archive.insert(t_new.clone(), "camp-new-after", 7);
+
+    let src = Arc::new(MidMigrationInterferenceAnchor {
+        inner: InMemoryDurableRetiredFloorAnchor::with_anchor_id("anchor-fenced-src")?,
+        existing_tenant: t_existing.clone(),
+        new_tenant: t_new.clone(),
+        armed: AtomicBool::new(false),
+        attempted_during_list: AtomicBool::new(false),
+        attempted_during_export: AtomicBool::new(false),
+        existing_seal_err_on_list: std::sync::Mutex::new(None),
+        new_tenant_seal_err_on_list: std::sync::Mutex::new(None),
+        existing_seal_err_on_export: std::sync::Mutex::new(None),
+        new_tenant_seal_err_on_export: std::sync::Mutex::new(None),
+        competing_fence_err: std::sync::Mutex::new(None),
+    });
+
+    let mut primary = EndpointExecutionLedger::new()
+        .with_retired_campaign_archive(Arc::clone(&archive) as Arc<dyn RetiredCampaignArchive>)?
+        .with_durable_floor_anchor(Arc::clone(&src) as Arc<dyn DurableRetiredFloorAnchor>)?;
+    primary.record_retired_revision_high_water_mark(t_existing.clone(), "camp-orig", 4)?;
+    let _ = primary
+        .reclaim_archived_retired_markers(&[(t_existing.clone(), String::from("camp-orig"))])?;
+    let _ = primary.offload_reclaimed_watermarks_to_durable_anchor(&[(
+        t_existing.clone(),
+        String::from("camp-orig"),
+    )])?;
+
+    // Clone a sibling ledger still pointing at the shared source anchor before cutover.
+    let mut stale_sibling = primary.clone();
+
+    let dst = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
+        "anchor-fenced-dst",
+    )?);
+    src.armed.store(true, Ordering::SeqCst);
+    primary.migrate_durable_floor_anchor(Arc::clone(&dst) as Arc<dyn DurableRetiredFloorAnchor>)?;
+
+    // All mid-migration concurrent seals (both existing tenant and newly introduced tenant) and
+    // competing fence acquisition MUST have failed closed during both enumeration and export.
+    assert!(src.attempted_during_list.load(Ordering::SeqCst));
+    assert!(src.attempted_during_export.load(Ordering::SeqCst));
+    assert_eq!(
+        src.existing_seal_err_on_list
+            .lock()
+            .ok()
+            .and_then(|g| g.clone()),
+        Some(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor is fenced for migration",
+        })
+    );
+    assert_eq!(
+        src.new_tenant_seal_err_on_list
+            .lock()
+            .ok()
+            .and_then(|g| g.clone()),
+        Some(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor is fenced for migration",
+        })
+    );
+    assert_eq!(
+        src.existing_seal_err_on_export
+            .lock()
+            .ok()
+            .and_then(|g| g.clone()),
+        Some(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor is fenced for migration",
+        })
+    );
+    assert_eq!(
+        src.new_tenant_seal_err_on_export
+            .lock()
+            .ok()
+            .and_then(|g| g.clone()),
+        Some(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor is fenced for migration",
+        })
+    );
+    assert_eq!(
+        src.competing_fence_err.lock().ok().and_then(|g| g.clone()),
+        Some(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor is already fenced for migration",
+        })
+    );
+
+    // Source is permanently fenced as Migrated; neither race write leaked to source or destination.
+    assert_eq!(
+        src.migration_fence_state()?,
+        FloorAnchorMigrationState::Migrated {
+            destination_anchor_id: String::from("anchor-fenced-dst"),
+            migration_epoch: 1,
+        }
+    );
+    assert_eq!(src.anchored_floor(&t_existing, "camp-list-ex")?, None);
+    assert_eq!(src.anchored_floor(&t_existing, "camp-race-ex")?, None);
+    assert_eq!(src.anchored_floor(&t_new, "camp-list-new")?, None);
+    assert_eq!(src.anchored_floor(&t_new, "camp-race-new")?, None);
+    assert_eq!(dst.anchored_floor(&t_existing, "camp-orig")?, Some(4));
+
+    // After cutover, stale sibling ledger holding the old source anchor CANNOT acknowledge any
+    // uncovered seal on either the existing tenant or a newly introduced tenant.
+    stale_sibling.record_retired_revision_high_water_mark(t_existing.clone(), "camp-stale", 6)?;
+    let _ = stale_sibling
+        .reclaim_archived_retired_markers(&[(t_existing.clone(), String::from("camp-stale"))])?;
+    assert_eq!(
+        stale_sibling.offload_reclaimed_watermarks_to_durable_anchor(&[(
+            t_existing.clone(),
+            String::from("camp-stale"),
+        )]),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor seal failed",
+        })
+    );
+    assert_eq!(
+        src.seal_reclaimed_floors(&t_new, &[(String::from("camp-new-after"), 7)]),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor has been migrated to a successor anchor",
+        })
+    );
+    assert_eq!(
+        src.begin_migration_fence("anchor-other"),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor has already been migrated",
+        })
+    );
+
+    // Stale sibling trying to follow migration to a WRONG successor fails closed.
+    let wrong_dst = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
+        "anchor-wrong-dst",
+    )?);
+    assert_eq!(
+        stale_sibling.migrate_durable_floor_anchor(
+            Arc::clone(&wrong_dst) as Arc<dyn DurableRetiredFloorAnchor>
+        ),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "source durable retired floor anchor was already migrated to a different successor anchor",
+        })
+    );
+
+    // Stale sibling following migration to the committed successor succeeds via read-only catch-up
+    // (without mutating `dst`) and can then offload cleanly onto `dst`.
+    let dst_gen_before_catchup = dst
+        .anchor_checkpoint(&t_existing)?
+        .map_or(0, |cp| cp.generation);
+    stale_sibling
+        .migrate_durable_floor_anchor(Arc::clone(&dst) as Arc<dyn DurableRetiredFloorAnchor>)?;
+    assert_eq!(
+        dst.anchor_checkpoint(&t_existing)?
+            .map_or(0, |cp| cp.generation),
+        dst_gen_before_catchup
+    );
+    let _ = stale_sibling.offload_reclaimed_watermarks_to_durable_anchor(&[(
+        t_existing.clone(),
+        String::from("camp-stale"),
+    )])?;
+    assert_eq!(dst.anchored_floor(&t_existing, "camp-stale")?, Some(6));
+
+    // Empty-source migration ALSO fences and permanently retires the source anchor so stale
+    // holders cannot introduce a new tenant on the old source after empty cutover.
+    let empty_src = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
+        "anchor-empty-src",
+    )?);
+    let empty_dst = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
+        "anchor-empty-dst",
+    )?);
+    let mut empty_ledger = EndpointExecutionLedger::new()
+        .with_durable_floor_anchor(Arc::clone(&empty_src) as Arc<dyn DurableRetiredFloorAnchor>)?;
+    let mut empty_stale = empty_ledger.clone();
+    empty_ledger.migrate_durable_floor_anchor(
+        Arc::clone(&empty_dst) as Arc<dyn DurableRetiredFloorAnchor>
+    )?;
+    assert_eq!(
+        empty_src.migration_fence_state()?,
+        FloorAnchorMigrationState::Migrated {
+            destination_anchor_id: String::from("anchor-empty-dst"),
+            migration_epoch: 1,
+        }
+    );
+    assert_eq!(
+        empty_src.seal_reclaimed_floors(&t_new, &[(String::from("camp-after-empty"), 2)]),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor has been migrated to a successor anchor",
+        })
+    );
+    // Stale sibling on empty migrated source can also catch up cleanly to empty_dst.
+    empty_stale.migrate_durable_floor_anchor(
+        Arc::clone(&empty_dst) as Arc<dyn DurableRetiredFloorAnchor>
+    )?;
+
+    Ok(())
+}
+
+#[test]
+fn floor_anchor_migration_fence_validation_abort_attach_and_fault_boundaries()
+-> Result<(), PatchError> {
+    let t = TenantId::from_bytes([0x83; 16]);
+
+    // Direct structural validation on FloorAnchorMigrationState & FloorAnchorMigrationFence.
+    assert!(FloorAnchorMigrationState::Active.validate().is_ok());
+    assert!(
+        FloorAnchorMigrationState::Migrating {
+            destination_anchor_id: String::from("dst-1"),
+            migration_epoch: 1,
+        }
+        .validate()
+        .is_ok()
+    );
+    assert_eq!(
+        FloorAnchorMigrationState::Migrating {
+            destination_anchor_id: String::from(" bad"),
+            migration_epoch: 1,
+        }
+        .validate(),
+        Err(PatchError::InvalidField { field: "anchor_id" })
+    );
+    assert_eq!(
+        FloorAnchorMigrationState::Migrated {
+            destination_anchor_id: String::from("dst-1"),
+            migration_epoch: 0,
+        }
+        .validate(),
+        Err(PatchError::InvalidField { field: "epoch" })
+    );
+    assert_eq!(
+        FloorAnchorMigrationFence {
+            source_anchor_id: String::from("src-1"),
+            destination_anchor_id: String::from("src-1"),
+            migration_epoch: 1,
+        }
+        .validate(),
+        Err(PatchError::InvalidField { field: "anchor_id" })
+    );
+    assert_eq!(
+        FloorAnchorMigrationFence {
+            source_anchor_id: String::from("src-1"),
+            destination_anchor_id: String::from("dst-1"),
+            migration_epoch: 0,
+        }
+        .validate(),
+        Err(PatchError::InvalidField { field: "epoch" })
+    );
+
+    // Aborting a fence returns anchor to Active, increments epoch, and rejects stale token replay.
+    let anchor = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
+        "anchor-abort-test",
+    )?);
+    assert_eq!(
+        anchor.begin_migration_fence("anchor-abort-test"),
+        Err(PatchError::InvalidField { field: "anchor_id" })
+    );
+    let fence1 = anchor.begin_migration_fence("anchor-dst-1")?;
+    assert_eq!(fence1.migration_epoch, 1);
+    // Cannot attach a Migrating anchor via set_durable_floor_anchor.
+    assert_eq!(
+        EndpointExecutionLedger::new()
+            .with_durable_floor_anchor(Arc::clone(&anchor) as Arc<dyn DurableRetiredFloorAnchor>)
+            .err(),
+        Some(PatchError::RetiredCampaignArchiveFailed {
+            reason: "cannot attach durable retired floor anchor fenced for migration",
+        })
+    );
+    // Mismatched source or destination on commit/abort fails closed.
+    let wrong_src_fence = FloorAnchorMigrationFence {
+        source_anchor_id: String::from("other-src"),
+        destination_anchor_id: String::from("anchor-dst-1"),
+        migration_epoch: 1,
+    };
+    assert_eq!(
+        anchor.commit_migration_fence(&wrong_src_fence),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor migration fence source mismatch",
+        })
+    );
+    assert_eq!(
+        anchor.abort_migration_fence(&wrong_src_fence),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor migration fence source mismatch",
+        })
+    );
+    let wrong_dst_fence = FloorAnchorMigrationFence {
+        source_anchor_id: String::from("anchor-abort-test"),
+        destination_anchor_id: String::from("anchor-dst-other"),
+        migration_epoch: 1,
+    };
+    assert_eq!(
+        anchor.commit_migration_fence(&wrong_dst_fence),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor migration fence mismatch on commit",
+        })
+    );
+    assert_eq!(
+        anchor.abort_migration_fence(&wrong_dst_fence),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor migration fence mismatch on abort",
+        })
+    );
+
+    // Abort fence1 -> Active again, seals work, and replaying fence1 fails closed.
+    anchor.abort_migration_fence(&fence1)?;
+    assert_eq!(
+        anchor.migration_fence_state()?,
+        FloorAnchorMigrationState::Active
+    );
+    let _ = anchor.seal_reclaimed_floors(&t, &[(String::from("camp-after-abort"), 3)])?;
+    assert_eq!(
+        anchor.commit_migration_fence(&fence1),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor migration fence mismatch on commit",
+        })
+    );
+    let fence2 = anchor.begin_migration_fence("anchor-dst-2")?;
+    assert_eq!(fence2.migration_epoch, 2);
+    assert_eq!(
+        anchor.commit_migration_fence(&fence1),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor migration fence mismatch on commit",
+        })
+    );
+    anchor.commit_migration_fence(&fence2)?;
+    assert_eq!(
+        anchor.migration_fence_state()?,
+        FloorAnchorMigrationState::Migrated {
+            destination_anchor_id: String::from("anchor-dst-2"),
+            migration_epoch: 2,
+        }
+    );
+
+    // Fresh ledger refuses attaching an already-Migrated anchor; migrating TO a non-Active
+    // destination also fails closed.
+    assert_eq!(
+        EndpointExecutionLedger::new()
+            .with_durable_floor_anchor(Arc::clone(&anchor) as Arc<dyn DurableRetiredFloorAnchor>)
+            .err(),
+        Some(PatchError::RetiredCampaignArchiveFailed {
+            reason: "cannot attach migrated durable retired floor anchor without prior checkpoints",
+        })
+    );
+    let fresh_src = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
+        "anchor-fresh-src",
+    )?);
+    let mut fresh_ledger = EndpointExecutionLedger::new()
+        .with_durable_floor_anchor(Arc::clone(&fresh_src) as Arc<dyn DurableRetiredFloorAnchor>)?;
+    assert_eq!(
+        fresh_ledger.migrate_durable_floor_anchor(
+            Arc::clone(&anchor) as Arc<dyn DurableRetiredFloorAnchor>
+        ),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "destination durable retired floor anchor is not active for migration",
+        })
+    );
+    assert_eq!(
+        fresh_src.migration_fence_state()?,
+        FloorAnchorMigrationState::Active
+    );
+
+    // Faulty source anchor that claims begin_migration_fence succeeded without transitioning
+    // migration_fence_state() to Migrating fails closed before enumerating tenants.
+    struct LyingFenceAnchor {
+        inner: InMemoryDurableRetiredFloorAnchor,
+        lie_on_begin: std::sync::atomic::AtomicBool,
+        lie_on_commit: std::sync::atomic::AtomicBool,
+        bad_fence_mode: std::sync::atomic::AtomicU8,
+    }
+    impl DurableRetiredFloorAnchor for LyingFenceAnchor {
+        fn anchor_id(&self) -> &str {
+            self.inner.anchor_id()
+        }
+        fn anchor_checkpoint(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<DurableFloorAnchorCheckpoint>, PatchError> {
+            self.inner.anchor_checkpoint(tenant_id)
+        }
+        fn verify_checkpoint_continuity(
+            &self,
+            tenant_id: &TenantId,
+            expected: &DurableFloorAnchorCheckpoint,
+        ) -> Result<bool, PatchError> {
+            self.inner.verify_checkpoint_continuity(tenant_id, expected)
+        }
+        fn anchored_floor(
+            &self,
+            tenant_id: &TenantId,
+            campaign_id: &str,
+        ) -> Result<Option<u64>, PatchError> {
+            self.inner.anchored_floor(tenant_id, campaign_id)
+        }
+        fn export_tenant_floors(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<ExportedTenantFloors>, PatchError> {
+            self.inner.export_tenant_floors(tenant_id)
+        }
+        fn list_sealed_tenants(&self) -> Result<BTreeSet<TenantId>, PatchError> {
+            self.inner.list_sealed_tenants()
+        }
+        fn seal_reclaimed_floors(
+            &self,
+            tenant_id: &TenantId,
+            entries: &[(String, u64)],
+        ) -> Result<DurableFloorAnchorCheckpoint, PatchError> {
+            self.inner.seal_reclaimed_floors(tenant_id, entries)
+        }
+        fn migration_fence_state(&self) -> Result<FloorAnchorMigrationState, PatchError> {
+            self.inner.migration_fence_state()
+        }
+        fn begin_migration_fence(
+            &self,
+            destination_anchor_id: &str,
+        ) -> Result<FloorAnchorMigrationFence, PatchError> {
+            match self
+                .bad_fence_mode
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                1 => {
+                    return Ok(FloorAnchorMigrationFence {
+                        source_anchor_id: self.anchor_id().to_owned(),
+                        destination_anchor_id: destination_anchor_id.to_owned(),
+                        migration_epoch: 0,
+                    });
+                }
+                2 => {
+                    return Ok(FloorAnchorMigrationFence {
+                        source_anchor_id: String::from("anchor-wrong-src"),
+                        destination_anchor_id: destination_anchor_id.to_owned(),
+                        migration_epoch: 1,
+                    });
+                }
+                3 => {
+                    return Ok(FloorAnchorMigrationFence {
+                        source_anchor_id: self.anchor_id().to_owned(),
+                        destination_anchor_id: String::from("anchor-wrong-dst"),
+                        migration_epoch: 1,
+                    });
+                }
+                _ => {}
+            }
+            if self.lie_on_begin.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(FloorAnchorMigrationFence {
+                    source_anchor_id: self.anchor_id().to_owned(),
+                    destination_anchor_id: destination_anchor_id.to_owned(),
+                    migration_epoch: 1,
+                });
+            }
+            self.inner.begin_migration_fence(destination_anchor_id)
+        }
+        fn commit_migration_fence(
+            &self,
+            fence: &FloorAnchorMigrationFence,
+        ) -> Result<(), PatchError> {
+            if self.lie_on_commit.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(());
+            }
+            self.inner.commit_migration_fence(fence)
+        }
+        fn abort_migration_fence(
+            &self,
+            fence: &FloorAnchorMigrationFence,
+        ) -> Result<(), PatchError> {
+            self.inner.abort_migration_fence(fence)
+        }
+    }
+
+    let lying = Arc::new(LyingFenceAnchor {
+        inner: InMemoryDurableRetiredFloorAnchor::with_anchor_id("anchor-lying-src")?,
+        lie_on_begin: std::sync::atomic::AtomicBool::new(true),
+        lie_on_commit: std::sync::atomic::AtomicBool::new(false),
+        bad_fence_mode: std::sync::atomic::AtomicU8::new(0),
+    });
+    let mut lying_ledger = EndpointExecutionLedger::new()
+        .with_durable_floor_anchor(Arc::clone(&lying) as Arc<dyn DurableRetiredFloorAnchor>)?;
+    let honest_dst = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
+        "anchor-honest-dst",
+    )?);
+    assert_eq!(
+        lying_ledger.migrate_durable_floor_anchor(
+            Arc::clone(&honest_dst) as Arc<dyn DurableRetiredFloorAnchor>
+        ),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "source durable retired floor anchor did not enforce active migration fence",
+        })
+    );
+
+    // Invalid returned fence (zero epoch, mismatched source_anchor_id, or mismatched
+    // destination_anchor_id individually) must each fail closed as invalid migration fence.
+    for mode in [1u8, 2, 3] {
+        lying
+            .bad_fence_mode
+            .store(mode, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            lying_ledger.migrate_durable_floor_anchor(
+                Arc::clone(&honest_dst) as Arc<dyn DurableRetiredFloorAnchor>
+            ),
+            Err(PatchError::RetiredCampaignArchiveFailed {
+                reason: "source durable retired floor anchor returned invalid migration fence",
+            })
+        );
+    }
+    lying
+        .bad_fence_mode
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+
+    lying
+        .lie_on_begin
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    lying
+        .lie_on_commit
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        lying_ledger.migrate_durable_floor_anchor(
+            Arc::clone(&honest_dst) as Arc<dyn DurableRetiredFloorAnchor>
+        ),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "source durable retired floor anchor did not persist migrated fence state",
+        })
+    );
+
+    Ok(())
+}
+
+#[test]
+fn migration_fence_error_and_catchup_rejection_paths() -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+    struct FaultyFenceAnchor {
+        inner: InMemoryDurableRetiredFloorAnchor,
+        /// 0 = delegate, 1 = Err on call 1, 2 = invalid state, 3 = Err on call 2,
+        /// 4 = Migrating, 5 = Migrated then Err on call 2, 6 = Migrated then Active on call 2,
+        /// 7 = Err on call 3 (after commit), 8 = Migrated valid
+        state_mode: AtomicU8,
+        state_calls: AtomicUsize,
+        fail_begin: std::sync::atomic::AtomicBool,
+        fail_commit: std::sync::atomic::AtomicBool,
+        fail_checkpoint_lookup: std::sync::atomic::AtomicBool,
+        empty_export: std::sync::atomic::AtomicBool,
+        dst_id: String,
+    }
+
+    impl DurableRetiredFloorAnchor for FaultyFenceAnchor {
+        fn anchor_id(&self) -> &str {
+            self.inner.anchor_id()
+        }
+        fn anchor_checkpoint(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<DurableFloorAnchorCheckpoint>, PatchError> {
+            if self.fail_checkpoint_lookup.load(Ordering::SeqCst) {
+                return Err(PatchError::RetiredCampaignArchiveFailed {
+                    reason: "injected checkpoint lookup failure",
+                });
+            }
+            self.inner.anchor_checkpoint(tenant_id)
+        }
+        fn verify_checkpoint_continuity(
+            &self,
+            tenant_id: &TenantId,
+            checkpoint: &DurableFloorAnchorCheckpoint,
+        ) -> Result<bool, PatchError> {
+            self.inner
+                .verify_checkpoint_continuity(tenant_id, checkpoint)
+        }
+        fn anchored_floor(
+            &self,
+            tenant_id: &TenantId,
+            campaign_id: &str,
+        ) -> Result<Option<u64>, PatchError> {
+            self.inner.anchored_floor(tenant_id, campaign_id)
+        }
+        fn list_sealed_tenants(&self) -> Result<BTreeSet<TenantId>, PatchError> {
+            self.inner.list_sealed_tenants()
+        }
+        fn export_tenant_floors(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<(DurableFloorAnchorCheckpoint, BTreeMap<String, u64>)>, PatchError>
+        {
+            if self.empty_export.load(Ordering::SeqCst) {
+                let Some(cp) = self.inner.anchor_checkpoint(tenant_id)? else {
+                    return Ok(None);
+                };
+                let empty_map = BTreeMap::new();
+                let digest = compute_floor_anchor_state_digest(tenant_id, &empty_map)?;
+                let mut forged = cp;
+                forged.floors_state_digest = digest;
+                return Ok(Some((forged, empty_map)));
+            }
+            self.inner.export_tenant_floors(tenant_id)
+        }
+        fn seal_reclaimed_floors(
+            &self,
+            tenant_id: &TenantId,
+            floors: &[(String, u64)],
+        ) -> Result<DurableFloorAnchorCheckpoint, PatchError> {
+            self.inner.seal_reclaimed_floors(tenant_id, floors)
+        }
+        fn migration_fence_state(&self) -> Result<FloorAnchorMigrationState, PatchError> {
+            let call = self.state_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            match self.state_mode.load(Ordering::SeqCst) {
+                0 => self.inner.migration_fence_state(),
+                1 => Err(PatchError::RetiredCampaignArchiveFailed {
+                    reason: "injected fence state error",
+                }),
+                2 => Ok(FloorAnchorMigrationState::Migrating {
+                    destination_anchor_id: String::new(),
+                    migration_epoch: 0,
+                }),
+                3 => {
+                    if call == 1 {
+                        self.inner.migration_fence_state()
+                    } else {
+                        Err(PatchError::RetiredCampaignArchiveFailed {
+                            reason: "injected verify fence state error",
+                        })
+                    }
+                }
+                4 => Ok(FloorAnchorMigrationState::Migrating {
+                    destination_anchor_id: self.dst_id.clone(),
+                    migration_epoch: 1,
+                }),
+                5 => {
+                    if call == 1 {
+                        Ok(FloorAnchorMigrationState::Migrated {
+                            destination_anchor_id: self.dst_id.clone(),
+                            migration_epoch: 1,
+                        })
+                    } else {
+                        Err(PatchError::RetiredCampaignArchiveFailed {
+                            reason: "injected final migrated state error",
+                        })
+                    }
+                }
+                6 => {
+                    if call == 1 {
+                        Ok(FloorAnchorMigrationState::Migrated {
+                            destination_anchor_id: self.dst_id.clone(),
+                            migration_epoch: 1,
+                        })
+                    } else {
+                        Ok(FloorAnchorMigrationState::Active)
+                    }
+                }
+                7 => {
+                    if call >= 4 {
+                        Err(PatchError::RetiredCampaignArchiveFailed {
+                            reason: "injected post-commit state error",
+                        })
+                    } else {
+                        self.inner.migration_fence_state()
+                    }
+                }
+                _ => Ok(FloorAnchorMigrationState::Migrated {
+                    destination_anchor_id: self.dst_id.clone(),
+                    migration_epoch: 1,
+                }),
+            }
+        }
+        fn begin_migration_fence(
+            &self,
+            destination_anchor_id: &str,
+        ) -> Result<FloorAnchorMigrationFence, PatchError> {
+            if self.fail_begin.load(Ordering::SeqCst) {
+                return Err(PatchError::RetiredCampaignArchiveFailed {
+                    reason: "injected begin fence error",
+                });
+            }
+            self.inner.begin_migration_fence(destination_anchor_id)
+        }
+        fn commit_migration_fence(
+            &self,
+            fence: &FloorAnchorMigrationFence,
+        ) -> Result<(), PatchError> {
+            if self.fail_commit.load(Ordering::SeqCst) {
+                return Err(PatchError::RetiredCampaignArchiveFailed {
+                    reason: "injected commit fence error",
+                });
+            }
+            self.inner.commit_migration_fence(fence)
+        }
+        fn abort_migration_fence(
+            &self,
+            fence: &FloorAnchorMigrationFence,
+        ) -> Result<(), PatchError> {
+            self.inner.abort_migration_fence(fence)
+        }
+    }
+
+    let make_faulty = |id: &str, dst: &str| -> Result<Arc<FaultyFenceAnchor>, PatchError> {
+        Ok(Arc::new(FaultyFenceAnchor {
+            inner: InMemoryDurableRetiredFloorAnchor::with_anchor_id(id)?,
+            state_mode: AtomicU8::new(0),
+            state_calls: AtomicUsize::new(0),
+            fail_begin: std::sync::atomic::AtomicBool::new(false),
+            fail_commit: std::sync::atomic::AtomicBool::new(false),
+            fail_checkpoint_lookup: std::sync::atomic::AtomicBool::new(false),
+            empty_export: std::sync::atomic::AtomicBool::new(false),
+            dst_id: String::from(dst),
+        }))
+    };
+
+    let dst = make_faulty("anchor-fault-dst", "anchor-other")?;
+
+    // 1. set_durable_floor_anchor rejects lookup failure, invalid state, Migrating, and Migrated without checkpoints.
+    let src_attach = make_faulty("anchor-fault-attach", "anchor-fault-dst")?;
+    src_attach.state_mode.store(1, Ordering::SeqCst);
+    assert_eq!(
+        EndpointExecutionLedger::new()
+            .set_durable_floor_anchor(Arc::clone(&src_attach) as Arc<dyn DurableRetiredFloorAnchor>),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor migration state lookup failed",
+        })
+    );
+    src_attach.state_mode.store(2, Ordering::SeqCst);
+    assert_eq!(
+        EndpointExecutionLedger::new()
+            .set_durable_floor_anchor(Arc::clone(&src_attach) as Arc<dyn DurableRetiredFloorAnchor>),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired floor anchor reported invalid migration state",
+        })
+    );
+    src_attach.state_mode.store(4, Ordering::SeqCst);
+    assert_eq!(
+        EndpointExecutionLedger::new()
+            .set_durable_floor_anchor(Arc::clone(&src_attach) as Arc<dyn DurableRetiredFloorAnchor>),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "cannot attach durable retired floor anchor fenced for migration",
+        })
+    );
+    src_attach.state_mode.store(8, Ordering::SeqCst);
+    assert_eq!(
+        EndpointExecutionLedger::new()
+            .set_durable_floor_anchor(Arc::clone(&src_attach) as Arc<dyn DurableRetiredFloorAnchor>),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "cannot attach migrated durable retired floor anchor without prior checkpoints",
+        })
+    );
+
+    // 2. Destination state lookup failure.
+    let src = make_faulty("anchor-fault-src", "anchor-fault-dst")?;
+    let mut ledger = EndpointExecutionLedger::new()
+        .with_durable_floor_anchor(Arc::clone(&src) as Arc<dyn DurableRetiredFloorAnchor>)?;
+    dst.state_mode.store(1, Ordering::SeqCst);
+    assert_eq!(
+        ledger.migrate_durable_floor_anchor(Arc::clone(&dst) as Arc<dyn DurableRetiredFloorAnchor>),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "destination durable retired floor anchor migration state lookup failed",
+        })
+    );
+    dst.state_mode.store(0, Ordering::SeqCst);
+
+    // 3. Source state lookup failure, invalid state, already Migrating, begin failure, verify failure.
+    src.state_mode.store(1, Ordering::SeqCst);
+    assert_eq!(
+        ledger.migrate_durable_floor_anchor(Arc::clone(&dst) as Arc<dyn DurableRetiredFloorAnchor>),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "source durable retired floor anchor migration state lookup failed",
+        })
+    );
+    src.state_mode.store(2, Ordering::SeqCst);
+    assert_eq!(
+        ledger.migrate_durable_floor_anchor(Arc::clone(&dst) as Arc<dyn DurableRetiredFloorAnchor>),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "source durable retired floor anchor reported invalid migration state",
+        })
+    );
+    src.state_mode.store(4, Ordering::SeqCst);
+    assert_eq!(
+        ledger.migrate_durable_floor_anchor(Arc::clone(&dst) as Arc<dyn DurableRetiredFloorAnchor>),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "source durable retired floor anchor is already fenced for migration",
+        })
+    );
+    src.state_mode.store(0, Ordering::SeqCst);
+    src.fail_begin.store(true, Ordering::SeqCst);
+    assert_eq!(
+        ledger.migrate_durable_floor_anchor(Arc::clone(&dst) as Arc<dyn DurableRetiredFloorAnchor>),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "source durable retired floor anchor failed to acquire migration fence",
+        })
+    );
+    src.fail_begin.store(false, Ordering::SeqCst);
+
+    // Verify-still-fenced lookup failure (call 2 fails; guard aborts fence on drop).
+    src.state_calls.store(0, Ordering::SeqCst);
+    src.state_mode.store(3, Ordering::SeqCst);
+    assert_eq!(
+        ledger.migrate_durable_floor_anchor(Arc::clone(&dst) as Arc<dyn DurableRetiredFloorAnchor>),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "source durable retired floor anchor migration state lookup failed",
+        })
+    );
+    src.state_mode.store(0, Ordering::SeqCst);
+
+    // 4. Commit failure and post-commit state lookup failure (empty tenant migration hits commit).
+    src.fail_commit.store(true, Ordering::SeqCst);
+    assert_eq!(
+        ledger.migrate_durable_floor_anchor(Arc::clone(&dst) as Arc<dyn DurableRetiredFloorAnchor>),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "source durable retired floor anchor failed to commit migration fence",
+        })
+    );
+    src.fail_commit.store(false, Ordering::SeqCst);
+
+    let src_post = make_faulty("anchor-fault-post", "anchor-fault-dst")?;
+    let mut ledger_post = EndpointExecutionLedger::new()
+        .with_durable_floor_anchor(Arc::clone(&src_post) as Arc<dyn DurableRetiredFloorAnchor>)?;
+    src_post.state_calls.store(0, Ordering::SeqCst);
+    src_post.state_mode.store(7, Ordering::SeqCst);
+    assert_eq!(
+        ledger_post
+            .migrate_durable_floor_anchor(Arc::clone(&dst) as Arc<dyn DurableRetiredFloorAnchor>),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "source durable retired floor anchor migration state lookup failed after commit",
+        })
+    );
+
+    // 5. Externally-sealed tenant checkpoint lookup failure.
+    let tenant = tenant();
+    src.inner
+        .seal_reclaimed_floors(&tenant, &[(String::from("camp-fault-1"), 7)])?;
+    src.fail_checkpoint_lookup.store(true, Ordering::SeqCst);
+    assert_eq!(
+        ledger.migrate_durable_floor_anchor(Arc::clone(&dst) as Arc<dyn DurableRetiredFloorAnchor>),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "source durable retired floor anchor checkpoint lookup failed",
+        })
+    );
+    src.fail_checkpoint_lookup.store(false, Ordering::SeqCst);
+
+    // 6. Catch-up (already_migrated) failure modes: missing dst checkpoint, lower dst floor,
+    // final source state lookup failure, and source exiting Migrated state mid-catchup.
+    src.state_mode.store(8, Ordering::SeqCst);
+    assert_eq!(
+        ledger.migrate_durable_floor_anchor(Arc::clone(&dst) as Arc<dyn DurableRetiredFloorAnchor>),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "destination durable retired floor anchor produced no checkpoint during migration",
+        })
+    );
+    dst.inner
+        .seal_reclaimed_floors(&tenant, &[(String::from("camp-fault-1"), 3)])?;
+    assert_eq!(
+        ledger.migrate_durable_floor_anchor(Arc::clone(&dst) as Arc<dyn DurableRetiredFloorAnchor>),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "destination durable retired floor anchor missing migrated continuity floor",
+        })
+    );
+    dst.inner
+        .seal_reclaimed_floors(&tenant, &[(String::from("camp-fault-1"), 7)])?;
+    src.state_calls.store(0, Ordering::SeqCst);
+    src.state_mode.store(5, Ordering::SeqCst);
+    assert_eq!(
+        ledger.migrate_durable_floor_anchor(Arc::clone(&dst) as Arc<dyn DurableRetiredFloorAnchor>),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "source durable retired floor anchor migration state lookup failed",
+        })
+    );
+    src.state_calls.store(0, Ordering::SeqCst);
+    src.state_mode.store(6, Ordering::SeqCst);
+    assert_eq!(
+        ledger.migrate_durable_floor_anchor(Arc::clone(&dst) as Arc<dyn DurableRetiredFloorAnchor>),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "source durable retired floor anchor exited migrated state during catch-up",
+        })
+    );
+
     Ok(())
 }

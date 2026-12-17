@@ -273,6 +273,97 @@ pub trait RetiredCampaignArchive: Send + Sync {
 /// Exported durable retired-floor anchor checkpoint paired with its tenant floor map.
 pub type ExportedTenantFloors = (DurableFloorAnchorCheckpoint, BTreeMap<String, u64>);
 
+/// Source-wide migration fence state of a [`DurableRetiredFloorAnchor`].
+///
+/// During [`EndpointExecutionLedger::migrate_durable_floor_anchor`], the source anchor acquires
+/// an exclusive [`Self::Migrating`] fence before enumerating sealed tenants, rejecting all
+/// concurrent [`DurableRetiredFloorAnchor::seal_reclaimed_floors`] calls for both existing and
+/// newly introduced tenants until migration either aborts back to [`Self::Active`] or commits
+/// permanently to [`Self::Migrated`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FloorAnchorMigrationState {
+    /// Anchor accepts normal [`DurableRetiredFloorAnchor::seal_reclaimed_floors`] mutations and
+    /// may begin a migration fence.
+    Active,
+    /// Anchor is exclusively fenced for an in-flight migration to `destination_anchor_id`.
+    /// All [`DurableRetiredFloorAnchor::seal_reclaimed_floors`] and competing
+    /// [`DurableRetiredFloorAnchor::begin_migration_fence`] calls must fail closed.
+    Migrating {
+        /// Validated identity of the migration destination anchor.
+        destination_anchor_id: String,
+        /// Strictly positive monotonic epoch identifying this migration attempt.
+        migration_epoch: u64,
+    },
+    /// Anchor has been permanently cut over to `destination_anchor_id`.
+    /// All subsequent [`DurableRetiredFloorAnchor::seal_reclaimed_floors`] and
+    /// [`DurableRetiredFloorAnchor::begin_migration_fence`] calls must fail closed permanently.
+    Migrated {
+        /// Validated identity of the successor anchor.
+        destination_anchor_id: String,
+        /// Strictly positive monotonic epoch of the committed migration.
+        migration_epoch: u64,
+    },
+}
+
+impl FloorAnchorMigrationState {
+    /// Validate structural invariants of this migration fence state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError::InvalidField`] if a destination anchor identifier is invalid or a
+    /// non-active migration epoch is zero.
+    pub fn validate(&self) -> Result<(), PatchError> {
+        match self {
+            Self::Active => Ok(()),
+            Self::Migrating {
+                destination_anchor_id,
+                migration_epoch,
+            }
+            | Self::Migrated {
+                destination_anchor_id,
+                migration_epoch,
+            } => {
+                validate_floor_anchor_id(destination_anchor_id)?;
+                if *migration_epoch == 0 {
+                    return Err(PatchError::InvalidField { field: "epoch" });
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Exclusive migration fence token returned by [`DurableRetiredFloorAnchor::begin_migration_fence`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FloorAnchorMigrationFence {
+    /// Validated identity of the fenced source anchor.
+    pub source_anchor_id: String,
+    /// Validated identity of the migration destination anchor.
+    pub destination_anchor_id: String,
+    /// Strictly positive monotonic migration epoch identifying this fence.
+    pub migration_epoch: u64,
+}
+
+impl FloorAnchorMigrationFence {
+    /// Validate structural invariants of this migration fence token.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError::InvalidField`] if either anchor identifier is invalid, both
+    /// identifiers match, or `migration_epoch` is zero.
+    pub fn validate(&self) -> Result<(), PatchError> {
+        validate_floor_anchor_id(&self.source_anchor_id)?;
+        validate_floor_anchor_id(&self.destination_anchor_id)?;
+        if self.source_anchor_id == self.destination_anchor_id {
+            return Err(PatchError::InvalidField { field: "anchor_id" });
+        }
+        if self.migration_epoch == 0 {
+            return Err(PatchError::InvalidField { field: "epoch" });
+        }
+        Ok(())
+    }
+}
+
 /// External monotonic durable floor anchor storing confirmed reclaimed-watermark continuity
 /// floors offloaded from bounded in-memory [`EndpointExecutionLedger`] capacity so long-lived
 /// ledgers can process unbounded distinct campaign lifecycles without losing archive regression
@@ -363,15 +454,61 @@ pub trait DurableRetiredFloorAnchor: Send + Sync {
     /// `max(existing, floor)` per key) and return the strictly incremented, hash-chained
     /// [`DurableFloorAnchorCheckpoint`].
     ///
+    /// Implementations must reject all seals fail-closed whenever [`Self::migration_fence_state`]
+    /// is [`FloorAnchorMigrationState::Migrating`] or [`FloorAnchorMigrationState::Migrated`].
+    ///
     /// # Errors
     ///
-    /// Returns [`PatchError`] if validation fails, capacity or generation bounds are exceeded, or
-    /// durable persistence fails.
+    /// Returns [`PatchError`] if validation fails, capacity or generation bounds are exceeded,
+    /// the anchor is fenced or migrated, or durable persistence fails.
     fn seal_reclaimed_floors(
         &self,
         tenant_id: &TenantId,
         entries: &[(String, u64)],
     ) -> Result<DurableFloorAnchorCheckpoint, PatchError>;
+
+    /// Return the current durable source-wide [`FloorAnchorMigrationState`] of this anchor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError`] if the anchor cannot be queried; callers fail closed.
+    fn migration_fence_state(&self) -> Result<FloorAnchorMigrationState, PatchError>;
+
+    /// Atomically acquire an exclusive source-wide migration fence targeting
+    /// `destination_anchor_id`, blocking all concurrent [`Self::seal_reclaimed_floors`] mutations
+    /// across all tenants (existing and newly introduced) and any competing migration attempt.
+    ///
+    /// Implementations must persist this fence durably and advance `migration_epoch` monotonically
+    /// across attempts so aborted fence tokens cannot be replayed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError`] if `destination_anchor_id` is invalid or matches [`Self::anchor_id`],
+    /// the anchor is already fenced or migrated, the migration epoch is exhausted, or durable
+    /// persistence fails.
+    fn begin_migration_fence(
+        &self,
+        destination_anchor_id: &str,
+    ) -> Result<FloorAnchorMigrationFence, PatchError>;
+
+    /// Atomically commit an active migration fence matching `fence`, permanently transitioning
+    /// this anchor to [`FloorAnchorMigrationState::Migrated`] so stale holders can never
+    /// acknowledge uncovered writes after cutover.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError`] if `fence` is invalid, does not match the active migration fence,
+    /// or durable persistence fails.
+    fn commit_migration_fence(&self, fence: &FloorAnchorMigrationFence) -> Result<(), PatchError>;
+
+    /// Atomically release an uncommitted migration fence matching `fence`, returning this anchor
+    /// to [`FloorAnchorMigrationState::Active`] after a failed migration attempt before cutover.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError`] if `fence` is invalid, does not match an uncommitted active fence,
+    /// or durable persistence fails.
+    fn abort_migration_fence(&self, fence: &FloorAnchorMigrationFence) -> Result<(), PatchError>;
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -383,6 +520,8 @@ struct InMemoryFloorAnchorState {
     checkpoints: BTreeMap<TenantId, DurableFloorAnchorCheckpoint>,
     history: BTreeMap<TenantId, VecDeque<DurableFloorAnchorCheckpoint>>,
     floors: BTreeMap<(TenantId, String), u64>,
+    migration_state: FloorAnchorMigrationState,
+    next_migration_epoch: u64,
 }
 
 /// Non-durable, bounded in-memory test-support implementation of [`DurableRetiredFloorAnchor`].
@@ -421,6 +560,8 @@ impl InMemoryDurableRetiredFloorAnchor {
                 checkpoints: BTreeMap::new(),
                 history: BTreeMap::new(),
                 floors: BTreeMap::new(),
+                migration_state: FloorAnchorMigrationState::Active,
+                next_migration_epoch: 1,
             }),
         }
     }
@@ -465,6 +606,8 @@ impl InMemoryDurableRetiredFloorAnchor {
                 checkpoints: BTreeMap::new(),
                 history: BTreeMap::new(),
                 floors: BTreeMap::new(),
+                migration_state: FloorAnchorMigrationState::Active,
+                next_migration_epoch: 1,
             }),
         })
     }
@@ -602,6 +745,19 @@ impl DurableRetiredFloorAnchor for InMemoryDurableRetiredFloorAnchor {
                 .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
                     reason: "durable retired floor anchor lock poisoned",
                 })?;
+        match &guard.migration_state {
+            FloorAnchorMigrationState::Active => {}
+            FloorAnchorMigrationState::Migrating { .. } => {
+                return Err(PatchError::RetiredCampaignArchiveFailed {
+                    reason: "durable retired floor anchor is fenced for migration",
+                });
+            }
+            FloorAnchorMigrationState::Migrated { .. } => {
+                return Err(PatchError::RetiredCampaignArchiveFailed {
+                    reason: "durable retired floor anchor has been migrated to a successor anchor",
+                });
+            }
+        }
         let new_keys = coalesced
             .keys()
             .filter(|cid| {
@@ -669,6 +825,216 @@ impl DurableRetiredFloorAnchor for InMemoryDurableRetiredFloorAnchor {
         }
         hist.push_back(next_cp.clone());
         Ok(next_cp)
+    }
+
+    fn migration_fence_state(&self) -> Result<FloorAnchorMigrationState, PatchError> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                reason: "durable retired floor anchor lock poisoned",
+            })?;
+        Ok(guard.migration_state.clone())
+    }
+
+    fn begin_migration_fence(
+        &self,
+        destination_anchor_id: &str,
+    ) -> Result<FloorAnchorMigrationFence, PatchError> {
+        validate_floor_anchor_id(destination_anchor_id)?;
+        if destination_anchor_id == self.anchor_id {
+            return Err(PatchError::InvalidField { field: "anchor_id" });
+        }
+        let mut guard =
+            self.state
+                .write()
+                .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                    reason: "durable retired floor anchor lock poisoned",
+                })?;
+        match &guard.migration_state {
+            FloorAnchorMigrationState::Active => {}
+            FloorAnchorMigrationState::Migrating { .. } => {
+                return Err(PatchError::RetiredCampaignArchiveFailed {
+                    reason: "durable retired floor anchor is already fenced for migration",
+                });
+            }
+            FloorAnchorMigrationState::Migrated { .. } => {
+                return Err(PatchError::RetiredCampaignArchiveFailed {
+                    reason: "durable retired floor anchor has already been migrated",
+                });
+            }
+        }
+        let epoch = guard.next_migration_epoch;
+        guard.next_migration_epoch =
+            epoch
+                .checked_add(1)
+                .ok_or(PatchError::RetiredCampaignArchiveFailed {
+                    reason: "durable retired floor anchor migration epoch exhausted",
+                })?;
+        guard.migration_state = FloorAnchorMigrationState::Migrating {
+            destination_anchor_id: destination_anchor_id.to_owned(),
+            migration_epoch: epoch,
+        };
+        Ok(FloorAnchorMigrationFence {
+            source_anchor_id: guard.anchor_id.clone(),
+            destination_anchor_id: destination_anchor_id.to_owned(),
+            migration_epoch: epoch,
+        })
+    }
+
+    fn commit_migration_fence(&self, fence: &FloorAnchorMigrationFence) -> Result<(), PatchError> {
+        fence.validate()?;
+        let mut guard =
+            self.state
+                .write()
+                .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                    reason: "durable retired floor anchor lock poisoned",
+                })?;
+        if fence.source_anchor_id != guard.anchor_id {
+            return Err(PatchError::RetiredCampaignArchiveFailed {
+                reason: "durable retired floor anchor migration fence source mismatch",
+            });
+        }
+        match &guard.migration_state {
+            FloorAnchorMigrationState::Migrating {
+                destination_anchor_id,
+                migration_epoch,
+            } if *destination_anchor_id == fence.destination_anchor_id
+                && *migration_epoch == fence.migration_epoch =>
+            {
+                guard.migration_state = FloorAnchorMigrationState::Migrated {
+                    destination_anchor_id: fence.destination_anchor_id.clone(),
+                    migration_epoch: fence.migration_epoch,
+                };
+                Ok(())
+            }
+            _ => Err(PatchError::RetiredCampaignArchiveFailed {
+                reason: "durable retired floor anchor migration fence mismatch on commit",
+            }),
+        }
+    }
+
+    fn abort_migration_fence(&self, fence: &FloorAnchorMigrationFence) -> Result<(), PatchError> {
+        fence.validate()?;
+        let mut guard =
+            self.state
+                .write()
+                .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                    reason: "durable retired floor anchor lock poisoned",
+                })?;
+        if fence.source_anchor_id != guard.anchor_id {
+            return Err(PatchError::RetiredCampaignArchiveFailed {
+                reason: "durable retired floor anchor migration fence source mismatch",
+            });
+        }
+        match &guard.migration_state {
+            FloorAnchorMigrationState::Migrating {
+                destination_anchor_id,
+                migration_epoch,
+            } if *destination_anchor_id == fence.destination_anchor_id
+                && *migration_epoch == fence.migration_epoch =>
+            {
+                guard.migration_state = FloorAnchorMigrationState::Active;
+                Ok(())
+            }
+            _ => Err(PatchError::RetiredCampaignArchiveFailed {
+                reason: "durable retired floor anchor migration fence mismatch on abort",
+            }),
+        }
+    }
+}
+
+struct ActiveMigrationFenceGuard<'a> {
+    source_anchor: &'a dyn DurableRetiredFloorAnchor,
+    fence: Option<FloorAnchorMigrationFence>,
+}
+
+impl<'a> ActiveMigrationFenceGuard<'a> {
+    fn acquire(
+        source_anchor: &'a dyn DurableRetiredFloorAnchor,
+        destination_anchor_id: &str,
+    ) -> Result<Self, PatchError> {
+        let fence = source_anchor
+            .begin_migration_fence(destination_anchor_id)
+            .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                reason: "source durable retired floor anchor failed to acquire migration fence",
+            })?;
+        if fence.validate().is_err()
+            || fence.source_anchor_id != source_anchor.anchor_id()
+            || fence.destination_anchor_id != destination_anchor_id
+        {
+            let _ = source_anchor.abort_migration_fence(&fence);
+            return Err(PatchError::RetiredCampaignArchiveFailed {
+                reason: "source durable retired floor anchor returned invalid migration fence",
+            });
+        }
+        let guard = Self {
+            source_anchor,
+            fence: Some(fence),
+        };
+        guard.verify_still_fenced()?;
+        Ok(guard)
+    }
+
+    fn verify_still_fenced(&self) -> Result<(), PatchError> {
+        let Some(fence) = self.fence.as_ref() else {
+            return Err(PatchError::RetiredCampaignArchiveFailed {
+                reason: "source durable retired floor anchor migration fence already released",
+            });
+        };
+        let state = self.source_anchor.migration_fence_state().map_err(|_| {
+            PatchError::RetiredCampaignArchiveFailed {
+                reason: "source durable retired floor anchor migration state lookup failed",
+            }
+        })?;
+        let expected = FloorAnchorMigrationState::Migrating {
+            destination_anchor_id: fence.destination_anchor_id.clone(),
+            migration_epoch: fence.migration_epoch,
+        };
+        if state != expected {
+            return Err(PatchError::RetiredCampaignArchiveFailed {
+                reason: "source durable retired floor anchor did not enforce active migration fence",
+            });
+        }
+        Ok(())
+    }
+
+    fn commit(mut self) -> Result<(), PatchError> {
+        self.verify_still_fenced()?;
+        let Some(fence) = self.fence.take() else {
+            return Err(PatchError::RetiredCampaignArchiveFailed {
+                reason: "source durable retired floor anchor migration fence missing on commit",
+            });
+        };
+        if self.source_anchor.commit_migration_fence(&fence).is_err() {
+            let _ = self.source_anchor.abort_migration_fence(&fence);
+            return Err(PatchError::RetiredCampaignArchiveFailed {
+                reason: "source durable retired floor anchor failed to commit migration fence",
+            });
+        }
+        let committed_state = self.source_anchor.migration_fence_state().map_err(|_| {
+            PatchError::RetiredCampaignArchiveFailed {
+                reason: "source durable retired floor anchor migration state lookup failed after commit",
+            }
+        })?;
+        let expected = FloorAnchorMigrationState::Migrated {
+            destination_anchor_id: fence.destination_anchor_id,
+            migration_epoch: fence.migration_epoch,
+        };
+        if committed_state != expected {
+            return Err(PatchError::RetiredCampaignArchiveFailed {
+                reason: "source durable retired floor anchor did not persist migrated fence state",
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ActiveMigrationFenceGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(fence) = self.fence.take() {
+            let _ = self.source_anchor.abort_migration_fence(&fence);
+        }
     }
 }
 
@@ -1278,6 +1644,31 @@ impl EndpointExecutionLedger {
     ) -> Result<(), PatchError> {
         validate_floor_anchor_id(anchor.anchor_id())?;
         let effective_checkpoints = self.effective_anchor_checkpoints()?;
+        let fence_state = anchor.migration_fence_state().map_err(|_| {
+            PatchError::RetiredCampaignArchiveFailed {
+                reason: "durable retired floor anchor migration state lookup failed",
+            }
+        })?;
+        if fence_state.validate().is_err() {
+            return Err(PatchError::RetiredCampaignArchiveFailed {
+                reason: "durable retired floor anchor reported invalid migration state",
+            });
+        }
+        match fence_state {
+            FloorAnchorMigrationState::Active => {}
+            FloorAnchorMigrationState::Migrating { .. } => {
+                return Err(PatchError::RetiredCampaignArchiveFailed {
+                    reason: "cannot attach durable retired floor anchor fenced for migration",
+                });
+            }
+            FloorAnchorMigrationState::Migrated { .. } => {
+                if effective_checkpoints.is_empty() {
+                    return Err(PatchError::RetiredCampaignArchiveFailed {
+                        reason: "cannot attach migrated durable retired floor anchor without prior checkpoints",
+                    });
+                }
+            }
+        }
         let mut confirmed_checkpoints: BTreeMap<TenantId, DurableFloorAnchorCheckpoint> =
             BTreeMap::new();
         for (tenant_id, expected_cp) in &effective_checkpoints {
@@ -1324,24 +1715,48 @@ impl EndpointExecutionLedger {
     /// Explicitly migrate all sealed tenant continuity floors from the currently attached
     /// [`DurableRetiredFloorAnchor`] (including both locally tracked/observed tenants and every
     /// additional tenant reported by [`DurableRetiredFloorAnchor::list_sealed_tenants`]) to
-    /// `new_anchor` (which must carry a distinct `anchor_id`), exporting and verifying source floor
-    /// state digests, sealing them in bounded batches into `new_anchor`, verifying destination
-    /// state digests and per-key floor coverage, and only then switching the ledger atomically to
-    /// `new_anchor`.
+    /// `new_anchor` (which must carry a distinct `anchor_id`).
+    ///
+    /// Before enumerating source tenants, this protocol acquires an exclusive source-wide
+    /// migration fence ([`DurableRetiredFloorAnchor::begin_migration_fence`]) that rejects all
+    /// concurrent source seals (for both existing and newly introduced tenants) across every
+    /// handle sharing the source store. It exports and verifies source floor state digests, seals
+    /// them in bounded batches into `new_anchor`, verifies destination state digests and complete
+    /// per-key floor coverage, commits the source fence permanently to
+    /// [`FloorAnchorMigrationState::Migrated`] so stale source holders can never acknowledge
+    /// uncovered writes after publication, and only then switches this ledger atomically to
+    /// `new_anchor`. If any step fails prior to fence commit, the uncommitted fence is aborted
+    /// cleanly so the source remains usable.
+    ///
+    /// If the source anchor is already permanently [`FloorAnchorMigrationState::Migrated`] to
+    /// `new_anchor.anchor_id()`, a stale ledger catch-up verifies that `new_anchor` already covers
+    /// every frozen source floor before cutting over without modifying `new_anchor` or reopening
+    /// the retired source.
     ///
     /// # Errors
     ///
     /// Returns [`PatchError::InvalidField`] if `new_anchor.anchor_id()` is invalid or matches the
     /// current anchor's or an already-recorded checkpoint's `anchor_id`, or
-    /// [`PatchError::RetiredCampaignArchiveFailed`] without modifying this ledger if no source
-    /// anchor is attached for sealed tenants, source tenant enumeration or export/continuity
-    /// verification fails, sealing into `new_anchor` fails, or post-migration destination
-    /// verification fails.
+    /// [`PatchError::RetiredCampaignArchiveFailed`] without modifying this ledger if `new_anchor`
+    /// is not [`FloorAnchorMigrationState::Active`], no source anchor is attached for sealed
+    /// tenants, source fence acquisition/verification/commit fails, source tenant enumeration or
+    /// export/continuity verification fails, sealing into `new_anchor` fails, or post-migration
+    /// destination verification fails.
     pub fn migrate_durable_floor_anchor(
         &mut self,
         new_anchor: Arc<dyn DurableRetiredFloorAnchor>,
     ) -> Result<(), PatchError> {
         validate_floor_anchor_id(new_anchor.anchor_id())?;
+        let dst_fence_state = new_anchor.migration_fence_state().map_err(|_| {
+            PatchError::RetiredCampaignArchiveFailed {
+                reason: "destination durable retired floor anchor migration state lookup failed",
+            }
+        })?;
+        if dst_fence_state != FloorAnchorMigrationState::Active {
+            return Err(PatchError::RetiredCampaignArchiveFailed {
+                reason: "destination durable retired floor anchor is not active for migration",
+            });
+        }
         let effective_checkpoints = self.effective_anchor_checkpoints()?;
         if effective_checkpoints.len() > self.max_anchored_tenants {
             return Err(PatchError::ExecutionLedgerCapacityExceeded {
@@ -1362,6 +1777,45 @@ impl EndpointExecutionLedger {
         if new_anchor.anchor_id() == current_anchor.anchor_id() {
             return Err(PatchError::InvalidField { field: "anchor_id" });
         }
+
+        // Acquire an exclusive source-wide migration fence BEFORE enumerating tenants so no
+        // concurrent or stale writer can seal existing or new tenants during or after cutover.
+        let src_fence_state = current_anchor.migration_fence_state().map_err(|_| {
+            PatchError::RetiredCampaignArchiveFailed {
+                reason: "source durable retired floor anchor migration state lookup failed",
+            }
+        })?;
+        if src_fence_state.validate().is_err() {
+            return Err(PatchError::RetiredCampaignArchiveFailed {
+                reason: "source durable retired floor anchor reported invalid migration state",
+            });
+        }
+        let (fence_guard, already_migrated) = match src_fence_state {
+            FloorAnchorMigrationState::Active => (
+                Some(ActiveMigrationFenceGuard::acquire(
+                    current_anchor.as_ref(),
+                    new_anchor.anchor_id(),
+                )?),
+                false,
+            ),
+            FloorAnchorMigrationState::Migrating { .. } => {
+                return Err(PatchError::RetiredCampaignArchiveFailed {
+                    reason: "source durable retired floor anchor is already fenced for migration",
+                });
+            }
+            FloorAnchorMigrationState::Migrated {
+                destination_anchor_id,
+                ..
+            } => {
+                if destination_anchor_id != new_anchor.anchor_id() {
+                    return Err(PatchError::RetiredCampaignArchiveFailed {
+                        reason: "source durable retired floor anchor was already migrated to a different successor anchor",
+                    });
+                }
+                (None, true)
+            }
+        };
+
         let source_tenants = current_anchor.list_sealed_tenants().map_err(|_| {
             PatchError::RetiredCampaignArchiveFailed {
                 reason: "source durable retired floor anchor tenant listing failed",
@@ -1370,6 +1824,9 @@ impl EndpointExecutionLedger {
         let mut all_tenants: BTreeSet<TenantId> = effective_checkpoints.keys().cloned().collect();
         all_tenants.extend(source_tenants);
         if all_tenants.is_empty() {
+            if let Some(guard) = fence_guard {
+                guard.commit()?;
+            }
             self.verified_anchor_floor_cache
                 .replace_observed_checkpoints(&BTreeMap::new(), self.max_anchored_tenants)?;
             self.durable_floor_anchor = Some(new_anchor);
@@ -1384,7 +1841,7 @@ impl EndpointExecutionLedger {
         }
 
         // Export and verify every sealed tenant (locally tracked or externally sealed on the
-        // source anchor) without mutating this ledger.
+        // fenced source anchor) without mutating this ledger.
         let mut source_plan: Vec<TenantMigrationPlan> = Vec::with_capacity(all_tenants.len());
         for tenant_id in all_tenants {
             let (verified_src_cp, locally_tracked) = if let Some(expected_cp) =
@@ -1451,7 +1908,8 @@ impl EndpointExecutionLedger {
             });
         }
 
-        // Seal into destination in bounded chunks and verify complete post-seal state.
+        // Seal into destination in bounded chunks (or verify already-migrated destination coverage
+        // during stale-ledger catch-up) and verify complete post-seal state.
         let mut migrated_checkpoints: BTreeMap<TenantId, DurableFloorAnchorCheckpoint> =
             BTreeMap::new();
         for TenantMigrationPlan {
@@ -1461,45 +1919,47 @@ impl EndpointExecutionLedger {
             locally_tracked,
         } in source_plan
         {
-            let entries: Vec<(String, u64)> = src_floors
-                .iter()
-                .map(|(cid, &floor)| (cid.clone(), floor))
-                .collect();
-            for chunk in entries.chunks(MAX_FLOOR_ANCHOR_MIGRATION_BATCH) {
-                let prev_gen = running_cp.as_ref().map_or(0, |cp| cp.generation);
-                let min_next_gen =
-                    prev_gen
-                        .checked_add(1)
-                        .ok_or(PatchError::RetiredCampaignArchiveFailed {
-                            reason: "destination durable retired floor anchor generation exhausted during migration",
-                        })?;
-                let sealed_cp = new_anchor
-                    .seal_reclaimed_floors(&tenant_id, chunk)
-                    .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
-                        reason: "destination durable retired floor anchor seal failed during migration",
-                    })?;
-                if sealed_cp.validate().is_err()
-                    || sealed_cp.anchor_id != new_anchor.anchor_id()
-                    || sealed_cp.generation < min_next_gen
-                {
-                    return Err(PatchError::RetiredCampaignArchiveFailed {
-                        reason: "destination durable retired floor anchor failed to advance checkpoint monotonically",
-                    });
-                }
-                verify_checkpoint_step_digest(&tenant_id, running_cp.as_ref(), &sealed_cp)?;
-                if let Some(ref prev) = running_cp {
-                    let continuous = new_anchor
-                        .verify_checkpoint_continuity(&tenant_id, prev)
+            if !already_migrated {
+                let entries: Vec<(String, u64)> = src_floors
+                    .iter()
+                    .map(|(cid, &floor)| (cid.clone(), floor))
+                    .collect();
+                for chunk in entries.chunks(MAX_FLOOR_ANCHOR_MIGRATION_BATCH) {
+                    let prev_gen = running_cp.as_ref().map_or(0, |cp| cp.generation);
+                    let min_next_gen =
+                        prev_gen
+                            .checked_add(1)
+                            .ok_or(PatchError::RetiredCampaignArchiveFailed {
+                                reason: "destination durable retired floor anchor generation exhausted during migration",
+                            })?;
+                    let sealed_cp = new_anchor
+                        .seal_reclaimed_floors(&tenant_id, chunk)
                         .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
-                            reason: "destination durable retired floor anchor continuity check failed during migration",
+                            reason: "destination durable retired floor anchor seal failed during migration",
                         })?;
-                    if !continuous {
+                    if sealed_cp.validate().is_err()
+                        || sealed_cp.anchor_id != new_anchor.anchor_id()
+                        || sealed_cp.generation < min_next_gen
+                    {
                         return Err(PatchError::RetiredCampaignArchiveFailed {
-                            reason: "destination durable retired floor anchor broke checkpoint continuity during migration",
+                            reason: "destination durable retired floor anchor failed to advance checkpoint monotonically",
                         });
                     }
+                    verify_checkpoint_step_digest(&tenant_id, running_cp.as_ref(), &sealed_cp)?;
+                    if let Some(ref prev) = running_cp {
+                        let continuous = new_anchor
+                            .verify_checkpoint_continuity(&tenant_id, prev)
+                            .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                                reason: "destination durable retired floor anchor continuity check failed during migration",
+                            })?;
+                        if !continuous {
+                            return Err(PatchError::RetiredCampaignArchiveFailed {
+                                reason: "destination durable retired floor anchor broke checkpoint continuity during migration",
+                            });
+                        }
+                    }
+                    running_cp = Some(sealed_cp);
                 }
-                running_cp = Some(sealed_cp);
             }
             let Some(last_cp) = running_cp else {
                 return Err(PatchError::RetiredCampaignArchiveFailed {
@@ -1528,7 +1988,33 @@ impl EndpointExecutionLedger {
             }
         }
 
-        // Cut over ledger state atomically.
+        if migrated_checkpoints.len() > self.max_anchored_tenants {
+            return Err(PatchError::ExecutionLedgerCapacityExceeded {
+                max_entries: self.max_anchored_tenants,
+            });
+        }
+        if let Some(guard) = fence_guard {
+            guard.commit()?;
+        } else {
+            let final_src_state = current_anchor.migration_fence_state().map_err(|_| {
+                PatchError::RetiredCampaignArchiveFailed {
+                    reason: "source durable retired floor anchor migration state lookup failed",
+                }
+            })?;
+            match final_src_state {
+                FloorAnchorMigrationState::Migrated {
+                    destination_anchor_id,
+                    ..
+                } if destination_anchor_id == new_anchor.anchor_id() => {}
+                _ => {
+                    return Err(PatchError::RetiredCampaignArchiveFailed {
+                        reason: "source durable retired floor anchor exited migrated state during catch-up",
+                    });
+                }
+            }
+        }
+
+        // Cut over ledger state atomically after permanent source fence commit.
         self.verified_anchor_floor_cache
             .replace_observed_checkpoints(&migrated_checkpoints, self.max_anchored_tenants)?;
         self.durable_floor_anchor_checkpoints = migrated_checkpoints;

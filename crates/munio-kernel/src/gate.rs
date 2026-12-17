@@ -774,10 +774,13 @@ pub struct GateEvaluation {
 /// non-halting evaluation with an active soak clock encounters a timestamp regression
 /// ([`GateError::ClockRegression`]) or implausible forward jump ([`GateError::ClockForwardJump`]).
 ///
-/// Safety halts ([`GateDecision::Halted`]) are always evaluated before signal-list structural
-/// checks, persisted soak-clock validation, and clock-continuity checks so a malformed sibling
-/// health signal, corrupted soak clock, or clock skew can never suppress a failure-rate circuit
-/// breaker or well-formed health-predicate failure halt.
+/// On non-empty cohorts (`denominator > 0`), safety halts ([`GateDecision::Halted`]) are always
+/// evaluated before signal-list structural checks, persisted soak-clock validation, and
+/// clock-continuity checks so a malformed sibling health signal, corrupted soak clock, or clock
+/// skew can never suppress a failure-rate circuit breaker or well-formed health-predicate failure
+/// halt. Empty cohorts (`denominator == 0`) always return [`GateDecision::EmptyCohortBlocked`]
+/// after structural input validation (preceding [`GateDecision::Halted`]; promotion remains
+/// blocked in both cases).
 ///
 /// The failure-rate breaker evaluates `total_failures / denominator > max_failure_rate`
 /// unconditionally on non-empty cohorts, and additionally evaluates
@@ -1230,6 +1233,9 @@ mod kani_proofs {
         kani::cover!(counts.unknown > 0 && counts.pending > 0);
     }
 
+    /// Verifies reset/clock-regression invariants of the internal `advance_soak_unchecked` helper
+    /// across bounded predicate arrays; production `evaluate_promotion_gate` soak continuity and
+    /// promotion semantics are verified directly by `kani_gate_evaluate_soak_continuity_and_promotion`.
     #[kani::proof]
     #[kani::unwind(5)]
     #[kani::solver(cadical)]
