@@ -2206,6 +2206,59 @@ impl EndpointExecutionLedger {
         })
     }
 
+    /// Observe archive and durable-anchor retirement state while draining a terminal transition
+    /// or idempotent terminal replay for an execution key already tracked in `self.records` or
+    /// `self.terminal_tombstones`.
+    ///
+    /// Unlike [`Self::check_not_retired_for_safety_stop`], this never rejects an already-tracked
+    /// execution with [`PatchError::CampaignRevisionRetired`] when an external archive or floor
+    /// anchor overtakes `campaign.revision()`, ensuring in-flight endpoint executions can always
+    /// report their terminal state, release `active_by_campaign_endpoint`, and unblock
+    /// [`Self::reclaim_covered_retired_revisions`] and subsequent campaign revisions.
+    pub(super) fn observe_retirement_for_existing_terminal_delivery(
+        &self,
+        campaign: &super::revision::CampaignRevision,
+    ) -> SafetyStopRetirementCheck {
+        let tenant_id = campaign.tenant_id();
+        let campaign_id = campaign.campaign_id();
+        let key = (tenant_id.clone(), campaign_id.to_owned());
+        let reclaimed_floor = self.reclaimed_watermarks.get(&key).copied();
+        let (anchored_floor, anchor_failed) =
+            match self.read_durable_anchored_floor(tenant_id, campaign_id) {
+                Ok(floor) => (floor, false),
+                Err(_) => (None, true),
+            };
+        let required_floor = match (reclaimed_floor, anchored_floor) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let archived = if let Some(archive) = &self.retired_archive {
+            match archive.archived_high_water_mark(tenant_id, campaign_id) {
+                Ok(hwm) => hwm,
+                Err(_) => return SafetyStopRetirementCheck::ArchiveLookupFailed,
+            }
+        } else {
+            None
+        };
+        if archived == Some(0) {
+            return SafetyStopRetirementCheck::ArchiveRegressionObserved;
+        }
+        if let Some(floor) = required_floor
+            && !archived.is_some_and(|hwm| hwm >= floor)
+        {
+            return SafetyStopRetirementCheck::ArchiveRegressionObserved;
+        }
+        if anchor_failed {
+            return SafetyStopRetirementCheck::AnchorLookupFailed {
+                observed_hwm: archived,
+            };
+        }
+        SafetyStopRetirementCheck::Verified {
+            observed_hwm: archived,
+        }
+    }
+
     pub(super) fn read_effective_retired_high_water_mark(
         &self,
         tenant_id: &TenantId,

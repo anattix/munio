@@ -2019,7 +2019,29 @@ impl EndpointExecutionLedger {
                 presented_epoch,
             });
         }
-        let retirement_check = if next_state.is_terminal() {
+        let tenant_id = campaign.tenant_id().clone();
+        let campaign_id = campaign.campaign_id().to_owned();
+        let campaign_revision = campaign.revision();
+        let content_digest = campaign.content_digest();
+        let campaign_endpoint_key = (
+            tenant_id.clone(),
+            campaign_id.clone(),
+            endpoint_id.to_owned(),
+        );
+
+        let key = ExecutionKey {
+            tenant_id: tenant_id.clone(),
+            campaign_id: campaign_id.clone(),
+            campaign_revision,
+            content_digest,
+            endpoint_id: endpoint_id.to_owned(),
+            idempotency_key: idempotency_key.to_owned(),
+        };
+        let existing_known_execution =
+            self.records.contains_key(&key) || self.terminal_tombstones.contains_key(&key);
+        let retirement_check = if next_state.is_terminal() && existing_known_execution {
+            self.observe_retirement_for_existing_terminal_delivery(campaign)
+        } else if next_state.is_terminal() {
             self.check_not_retired_for_safety_stop(campaign)?
         } else {
             SafetyStopRetirementCheck::Verified {
@@ -2052,24 +2074,6 @@ impl EndpointExecutionLedger {
             )
         };
 
-        let tenant_id = campaign.tenant_id().clone();
-        let campaign_id = campaign.campaign_id().to_owned();
-        let campaign_revision = campaign.revision();
-        let content_digest = campaign.content_digest();
-        let campaign_endpoint_key = (
-            tenant_id.clone(),
-            campaign_id.clone(),
-            endpoint_id.to_owned(),
-        );
-
-        let key = ExecutionKey {
-            tenant_id: tenant_id.clone(),
-            campaign_id: campaign_id.clone(),
-            campaign_revision,
-            content_digest,
-            endpoint_id: endpoint_id.to_owned(),
-            idempotency_key: idempotency_key.to_owned(),
-        };
         let target = EndpointTargetKey {
             tenant_id: tenant_id.clone(),
             campaign_id: campaign_id.clone(),

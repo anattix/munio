@@ -27,7 +27,7 @@ use munio_contracts::digest::Sha256Digest;
 use munio_contracts::ids::{PrincipalId, TenantId};
 use munio_contracts::mcj1::JsonValue;
 use munio_crypto::digest::try_sha256;
-use munio_crypto::registry::{SignatureDomain, SignatureSuite};
+use munio_crypto::registry::{PolicyDecision, SignatureDomain, SignatureSuite};
 use munio_crypto::verify::CoSignatureEnvelope;
 use munio_evidence::base64::encode_standard;
 use munio_evidence::ocsf::{OcsfProjection, project_to_ocsf};
@@ -98,6 +98,42 @@ pub struct LedgerEndpointRollupLookup<'a> {
     pub content_digest: Sha256Digest,
     /// Endpoint identifier.
     pub endpoint_id: &'a str,
+}
+
+/// Schema-validated Evidence 0.2 compliance record, pinned OCSF 1.10.0 projection, and
+/// cryptographic policy decision returned by patch compliance-evidence emission APIs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmittedComplianceEvidence {
+    evidence: SchemaValidatedEvidence,
+    ocsf_projection: OcsfProjection,
+    policy_decision: PolicyDecision,
+}
+
+impl EmittedComplianceEvidence {
+    /// Borrow the schema-validated Evidence 0.2 record.
+    #[must_use]
+    pub const fn evidence(&self) -> &SchemaValidatedEvidence {
+        &self.evidence
+    }
+
+    /// Borrow the pinned OCSF 1.10.0 projection derived from the evidence record.
+    #[must_use]
+    pub const fn ocsf_projection(&self) -> &OcsfProjection {
+        &self.ocsf_projection
+    }
+
+    /// Cryptographic policy decision produced during outer co-signature verification
+    /// (propagating non-fatal warnings such as reduced family diversity).
+    #[must_use]
+    pub const fn policy_decision(&self) -> PolicyDecision {
+        self.policy_decision
+    }
+
+    /// Decompose this emission result into `(evidence, ocsf_projection, policy_decision)`.
+    #[must_use]
+    pub fn into_parts(self) -> (SchemaValidatedEvidence, OcsfProjection, PolicyDecision) {
+        (self.evidence, self.ocsf_projection, self.policy_decision)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -442,7 +478,7 @@ fn emit_verified_compliance_evidence_for_subject(
     envelope: &CoSignatureEnvelope,
     authorized_signers: &[AuthorizedSigner<'_>],
     crypto: &PatchCryptoContext<'_>,
-) -> Result<(SchemaValidatedEvidence, OcsfProjection), PatchError> {
+) -> Result<EmittedComplianceEvidence, PatchError> {
     let unsigned_root = build_compliance_evidence_object_for_subject(
         subject,
         metadata,
@@ -453,7 +489,7 @@ fn emit_verified_compliance_evidence_for_subject(
         },
     )?;
     let signing_payload = evidence_outer_signing_payload(&JsonValue::Object(unsigned_root))?;
-    let _decision = verify_signed_payload(SignedPayloadVerification {
+    let policy_decision = verify_signed_payload(SignedPayloadVerification {
         expected_tenant: subject.tenant_id,
         signer_id: metadata.signer_id,
         expected_purpose: SignerPurpose::ComplianceEvidence,
@@ -479,9 +515,13 @@ fn emit_verified_compliance_evidence_for_subject(
         },
     )?;
     let canonical = JsonValue::Object(root).to_canonical_string()?;
-    let validated = validate_evidence_schema_bytes(canonical.as_bytes())?;
-    let projection = project_to_ocsf(&validated);
-    Ok((validated, projection))
+    let evidence = validate_evidence_schema_bytes(canonical.as_bytes())?;
+    let ocsf_projection = project_to_ocsf(&evidence);
+    Ok(EmittedComplianceEvidence {
+        evidence,
+        ocsf_projection,
+        policy_decision,
+    })
 }
 
 /// Build the canonical Evidence 0.2 outer signing payload for a patch compliance-assessment
@@ -534,7 +574,7 @@ pub fn emit_patch_compliance_evidence(
     envelope: &CoSignatureEnvelope,
     authorized_signers: &[AuthorizedSigner<'_>],
     crypto: &PatchCryptoContext<'_>,
-) -> Result<(SchemaValidatedEvidence, OcsfProjection), PatchError> {
+) -> Result<EmittedComplianceEvidence, PatchError> {
     validate_execution_record_for_evidence(record)?;
     let check_id = format_execution_check_id(record)?;
     let subject = EvidenceSubject {
@@ -577,7 +617,7 @@ pub fn emit_patch_compliance_evidence_from_ledger(
     envelope: &CoSignatureEnvelope,
     authorized_signers: &[AuthorizedSigner<'_>],
     crypto: &PatchCryptoContext<'_>,
-) -> Result<(SchemaValidatedEvidence, OcsfProjection), PatchError> {
+) -> Result<EmittedComplianceEvidence, PatchError> {
     let (state, campaign_epoch, attempt, retry_ordinal) = ledger
         .get_evidence_outcome(
             lookup.tenant_id,
@@ -689,7 +729,7 @@ pub fn emit_patch_compliance_rollup_evidence_from_ledger(
     envelope: &CoSignatureEnvelope,
     authorized_signers: &[AuthorizedSigner<'_>],
     crypto: &PatchCryptoContext<'_>,
-) -> Result<(SchemaValidatedEvidence, OcsfProjection), PatchError> {
+) -> Result<EmittedComplianceEvidence, PatchError> {
     let subject = build_rollup_subject_from_ledger(ledger, lookup)?;
     emit_verified_compliance_evidence_for_subject(
         &subject,

@@ -1094,11 +1094,16 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
     )?;
     let ev_env = sign_envelope(SignatureDomain::Evidence, ev_signing_payload, &engine_keys);
 
-    let (evidence, ocsf) =
+    let emitted =
         emit_patch_compliance_evidence(&rec, &ev_metadata, &ev_env, &engine_auth, &crypto)?;
-    assert_eq!(evidence.record_id(), "ev-patch-canary-01");
-    assert_eq!(ocsf.manifest.class_uid, Some(2003));
-    assert!(ocsf.event.is_some());
+    assert_eq!(emitted.evidence().record_id(), "ev-patch-canary-01");
+    assert_eq!(emitted.ocsf_projection().manifest.class_uid, Some(2003));
+    assert!(emitted.ocsf_projection().event.is_some());
+    assert_eq!(emitted.policy_decision().warning(), None);
+    assert_eq!(
+        emitted.policy_decision().profile,
+        CryptoProfile::HybridDefenseInDepth
+    );
 
     // Ring promotion gate soak -> promote derives counts authoritatively from the ledger and
     // unlocks the broad ring once 19/20 canary endpoints succeed (with 1 offline).
@@ -1521,8 +1526,19 @@ fn catalog_canonical_fields_waiver_disjointness_and_eligibility_boundaries()
         issued_at_secs: now_immature - 60,
         expires_at_secs: now_immature + 3_600,
     };
+    let base_waiver_payload = encode_emergency_waiver_payload(&base_waiver)?;
+    let env_a = sign_envelope(
+        SignatureDomain::PatchEmergencyAgeWaiver,
+        base_waiver_payload.clone(),
+        &keys_a,
+    );
     let mut same_key_id_diff_pk = keys_b.clone();
     same_key_id_diff_pk[0].key_id = keys_a[0].key_id.clone();
+    let env_same_id = sign_envelope(
+        SignatureDomain::PatchEmergencyAgeWaiver,
+        base_waiver_payload.clone(),
+        &same_key_id_diff_pk,
+    );
     let auth_same_id = [
         AuthorizedSigner {
             tenant_id: &tenant_id,
@@ -1537,11 +1553,22 @@ fn catalog_canonical_fields_waiver_disjointness_and_eligibility_boundaries()
             trusted_keys: &same_key_id_diff_pk,
         },
     ];
-    assert!(matches!(
+    // Invalid envelopes must fail cryptographically before key-disjointness checks run.
+    assert_eq!(
         VerifiedEmergencyAgeWaiver::verify(
             base_waiver.clone(),
             &dummy_env,
             &dummy_env,
+            &auth_same_id,
+            &crypto,
+        ),
+        Err(PatchError::UnverifiedCatalogSignature)
+    );
+    assert!(matches!(
+        VerifiedEmergencyAgeWaiver::verify(
+            base_waiver.clone(),
+            &env_a,
+            &env_same_id,
             &auth_same_id,
             &crypto,
         ),
@@ -1550,6 +1577,11 @@ fn catalog_canonical_fields_waiver_disjointness_and_eligibility_boundaries()
 
     let mut diff_key_id_same_pk = keys_b.clone();
     diff_key_id_same_pk[0].public_key = keys_a[0].public_key.clone();
+    let env_same_pk = sign_envelope(
+        SignatureDomain::PatchEmergencyAgeWaiver,
+        base_waiver_payload,
+        &diff_key_id_same_pk,
+    );
     let auth_same_pk = [
         AuthorizedSigner {
             tenant_id: &tenant_id,
@@ -1564,11 +1596,21 @@ fn catalog_canonical_fields_waiver_disjointness_and_eligibility_boundaries()
             trusted_keys: &diff_key_id_same_pk,
         },
     ];
-    assert!(matches!(
+    assert_eq!(
         VerifiedEmergencyAgeWaiver::verify(
             base_waiver.clone(),
             &dummy_env,
             &dummy_env,
+            &auth_same_pk,
+            &crypto,
+        ),
+        Err(PatchError::UnverifiedCatalogSignature)
+    );
+    assert!(matches!(
+        VerifiedEmergencyAgeWaiver::verify(
+            base_waiver.clone(),
+            &env_a,
+            &env_same_pk,
             &auth_same_pk,
             &crypto,
         ),

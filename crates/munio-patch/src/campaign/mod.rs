@@ -44,8 +44,8 @@ pub use self::archive::{
     validate_floor_anchor_id,
 };
 pub use self::evidence::{
-    ComplianceEvidenceMetadata, LedgerEndpointRollupLookup, LedgerExecutionLookup,
-    build_patch_compliance_evidence_signing_payload,
+    ComplianceEvidenceMetadata, EmittedComplianceEvidence, LedgerEndpointRollupLookup,
+    LedgerExecutionLookup, build_patch_compliance_evidence_signing_payload,
     build_patch_compliance_rollup_evidence_signing_payload, emit_patch_compliance_evidence,
     emit_patch_compliance_evidence_from_ledger, emit_patch_compliance_rollup_evidence_from_ledger,
 };

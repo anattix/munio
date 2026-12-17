@@ -532,7 +532,18 @@ pub struct SoakClock {
 pub struct GatePolicy {
     /// Minimum required verified success ratio over the entire pinned cohort.
     pub min_success_rate: RationalThreshold,
-    /// Optional hard circuit-breaker ceiling on total failure ratio (`total_failures / total`).
+    /// Optional hard circuit-breaker ceiling on total failure ratio.
+    ///
+    /// Enforced against two denominators so large cohorts cannot hide early spikes while small
+    /// initial samples do not false-halt:
+    /// - Full-cohort ratio (`total_failures / denominator > max_failure_rate`) halts immediately
+    ///   regardless of [`Self::minimum_sample`].
+    /// - Completed-sample ratio (`total_failures / completed_sample > max_failure_rate`) activates
+    ///   once `completed_sample >= minimum_sample`.
+    ///
+    /// Callers requiring immediate halt on any single early failure before `minimum_sample`
+    /// terminal reports arrive should size `minimum_sample` accordingly (e.g. `1`) or rely on the
+    /// full-cohort ceiling.
     pub max_failure_rate: Option<RationalThreshold>,
     /// Minimum completed terminal sample (`verified_succeeded + total_failures`) required before
     /// soak can begin or promotion can pass.
@@ -763,15 +774,78 @@ pub struct GateEvaluation {
 /// non-halting evaluation with an active soak clock encounters a timestamp regression
 /// ([`GateError::ClockRegression`]) or implausible forward jump ([`GateError::ClockForwardJump`]).
 ///
-/// Safety halts ([`GateDecision::Halted`]) and [`GateDecision::EmptyCohortBlocked`] are always
-/// evaluated before soak-clock continuity checks so clock skew can never suppress a circuit-breaker
-/// or health-predicate halt.
+/// Safety halts ([`GateDecision::Halted`]) are always evaluated before signal-list structural
+/// checks, persisted soak-clock validation, and clock-continuity checks so a malformed sibling
+/// health signal, corrupted soak clock, or clock skew can never suppress a failure-rate circuit
+/// breaker or well-formed health-predicate failure halt.
+///
+/// The failure-rate breaker evaluates `total_failures / denominator > max_failure_rate`
+/// unconditionally on non-empty cohorts, and additionally evaluates
+/// `total_failures / completed_sample > max_failure_rate` once
+/// `completed_sample >= policy.minimum_sample`.
+///
+/// Once the required soak duration has elapsed (`SoakProgress::Satisfied`), promotion still
+/// requires every observed health signal to carry a fresh sample strictly after `started_at_secs`
+/// (`observed_at_secs > started_at_secs`); while all signals remain fresh and passing but at least
+/// one was last sampled at or before `started_at_secs`, the gate preserves the active soak clock
+/// and returns [`GateDecision::Soaking`] with `remaining_secs: 0` rather than discarding the soak.
 pub fn evaluate_promotion_gate(
     policy: &GatePolicy,
     observation: &GateObservation<'_>,
     previous_soak: Option<&SoakClock>,
 ) -> Result<GateEvaluation, GateError> {
     policy.validate()?;
+
+    let summary = denominator(&observation.counts);
+
+    if summary.denominator > MAX_COHORT_TOTAL {
+        return Err(GateError::InvalidCohortTotal);
+    }
+
+    let mut saw_unknown = false;
+    if summary.denominator > 0 {
+        if let Some(max_fail) = policy.max_failure_rate {
+            let full_cohort_breached =
+                rational_gt_validated(summary.total_failures, summary.denominator, max_fail);
+            let completed_sample_breached = summary.completed_sample >= policy.minimum_sample
+                && rational_gt_validated(
+                    summary.total_failures,
+                    summary.completed_sample,
+                    max_fail,
+                );
+            if full_cohort_breached || completed_sample_breached {
+                return Ok(GateEvaluation {
+                    decision: GateDecision::Halted {
+                        reason: GateHaltReason::FailureThresholdExceeded,
+                    },
+                    summary,
+                    next_soak: None,
+                });
+            }
+        }
+
+        for signal in observation.health_signals {
+            if !is_canonical_identifier(signal.signal_id) {
+                continue;
+            }
+            let max_age_secs = policy.signal_max_age_secs(signal.signal_id);
+            match signal.effective_status(observation.now_secs, max_age_secs) {
+                HealthPredicateStatus::Fail => {
+                    return Ok(GateEvaluation {
+                        decision: GateDecision::Halted {
+                            reason: GateHaltReason::HealthPredicateFailed,
+                        },
+                        summary,
+                        next_soak: None,
+                    });
+                }
+                HealthPredicateStatus::Unknown => {
+                    saw_unknown = true;
+                }
+                HealthPredicateStatus::Pass => {}
+            }
+        }
+    }
 
     if observation.health_signals.len() > MAX_HEALTH_SIGNALS {
         return Err(GateError::InvalidHealthSignals);
@@ -792,53 +866,12 @@ pub fn evaluate_promotion_gate(
         return Err(GateError::InvalidSoakClock);
     }
 
-    let summary = denominator(&observation.counts);
-
-    if summary.denominator > MAX_COHORT_TOTAL {
-        return Err(GateError::InvalidCohortTotal);
-    }
     if summary.denominator == 0 {
         return Ok(GateEvaluation {
             decision: GateDecision::EmptyCohortBlocked,
             summary,
             next_soak: None,
         });
-    }
-
-    if let Some(max_fail) = policy.max_failure_rate {
-        let full_cohort_breached =
-            rational_gt_validated(summary.total_failures, summary.denominator, max_fail);
-        let completed_sample_breached = summary.completed_sample >= policy.minimum_sample
-            && rational_gt_validated(summary.total_failures, summary.completed_sample, max_fail);
-        if full_cohort_breached || completed_sample_breached {
-            return Ok(GateEvaluation {
-                decision: GateDecision::Halted {
-                    reason: GateHaltReason::FailureThresholdExceeded,
-                },
-                summary,
-                next_soak: None,
-            });
-        }
-    }
-
-    let mut saw_unknown = false;
-    for signal in observation.health_signals {
-        let max_age_secs = policy.signal_max_age_secs(signal.signal_id);
-        match signal.effective_status(observation.now_secs, max_age_secs) {
-            HealthPredicateStatus::Fail => {
-                return Ok(GateEvaluation {
-                    decision: GateDecision::Halted {
-                        reason: GateHaltReason::HealthPredicateFailed,
-                    },
-                    summary,
-                    next_soak: None,
-                });
-            }
-            HealthPredicateStatus::Unknown => {
-                saw_unknown = true;
-            }
-            HealthPredicateStatus::Pass => {}
-        }
     }
 
     if let Some(prev) = previous_soak {
@@ -925,25 +958,35 @@ pub fn evaluate_promotion_gate(
                 .iter()
                 .any(|signal| signal.observed_at_secs <= started_at_secs)
             {
-                return Ok(GateEvaluation {
-                    decision: GateDecision::Unknown,
-                    summary,
-                    next_soak: None,
-                });
+                (
+                    GateDecision::Soaking {
+                        started_at_secs,
+                        elapsed_secs,
+                        remaining_secs: 0,
+                    },
+                    Some(SoakClock {
+                        started_at_secs,
+                        last_evaluated_at_secs: observation.now_secs,
+                        cohort_digest: observation.cohort_digest,
+                        content_digest: observation.content_digest,
+                        policy: policy.clone(),
+                    }),
+                )
+            } else {
+                (
+                    GateDecision::Promote {
+                        started_at_secs,
+                        elapsed_secs,
+                    },
+                    Some(SoakClock {
+                        started_at_secs,
+                        last_evaluated_at_secs: observation.now_secs,
+                        cohort_digest: observation.cohort_digest,
+                        content_digest: observation.content_digest,
+                        policy: policy.clone(),
+                    }),
+                )
             }
-            (
-                GateDecision::Promote {
-                    started_at_secs,
-                    elapsed_secs,
-                },
-                Some(SoakClock {
-                    started_at_secs,
-                    last_evaluated_at_secs: observation.now_secs,
-                    cohort_digest: observation.cohort_digest,
-                    content_digest: observation.content_digest,
-                    policy: policy.clone(),
-                }),
-            )
         }
         SoakProgress::Soaking {
             started_at_secs,
@@ -1650,8 +1693,24 @@ mod kani_proofs {
                     let elapsed = now_secs.abs_diff(expected_start);
                     if elapsed >= required_soak_secs {
                         if obs_at <= expected_start {
-                            assert_eq!(eval.decision, GateDecision::Unknown);
-                            assert!(eval.next_soak.is_none());
+                            assert_eq!(
+                                eval.decision,
+                                GateDecision::Soaking {
+                                    started_at_secs: expected_start,
+                                    elapsed_secs: elapsed,
+                                    remaining_secs: 0,
+                                }
+                            );
+                            assert_eq!(
+                                eval.next_soak,
+                                Some(SoakClock {
+                                    started_at_secs: expected_start,
+                                    last_evaluated_at_secs: now_secs,
+                                    cohort_digest,
+                                    content_digest,
+                                    policy: policy.clone(),
+                                })
+                            );
                             kani::cover!(obs_at == expected_start);
                         } else {
                             assert_eq!(
@@ -1696,8 +1755,13 @@ mod kani_proofs {
                 }
 
                 kani::cover!(
-                    eval.decision == GateDecision::Unknown
-                        && !obs_stale
+                    matches!(
+                        eval.decision,
+                        GateDecision::Soaking {
+                            remaining_secs: 0,
+                            ..
+                        }
+                    ) && !obs_stale
                         && !changed
                         && has_prev_soak
                         && now_secs >= prev_started_at
@@ -1914,24 +1978,44 @@ mod kani_proofs {
             Some(&prev_soak),
         );
 
-        if started_at > last_eval_at {
+        if obs_b_fail {
+            assert!(res.is_ok());
+            if let Ok(eval) = res {
+                assert_eq!(
+                    eval.decision,
+                    GateDecision::Halted {
+                        reason: GateHaltReason::HealthPredicateFailed,
+                    }
+                );
+                assert!(eval.next_soak.is_none());
+                kani::cover!(started_at > last_eval_at);
+                kani::cover!(started_at <= last_eval_at && obs_b_at < started_at);
+            }
+        } else if started_at > last_eval_at {
             assert_eq!(res, Err(GateError::InvalidSoakClock));
             kani::cover!(true);
         } else {
             assert!(res.is_ok());
             if let Ok(eval) = res {
-                if obs_b_fail {
+                if obs_a_at <= started_at || obs_b_at <= started_at {
                     assert_eq!(
                         eval.decision,
-                        GateDecision::Halted {
-                            reason: GateHaltReason::HealthPredicateFailed,
+                        GateDecision::Soaking {
+                            started_at_secs: started_at,
+                            elapsed_secs: 60,
+                            remaining_secs: 0,
                         }
                     );
-                    assert!(eval.next_soak.is_none());
-                    kani::cover!(obs_b_at < started_at);
-                } else if obs_a_at <= started_at || obs_b_at <= started_at {
-                    assert_eq!(eval.decision, GateDecision::Unknown);
-                    assert!(eval.next_soak.is_none());
+                    assert_eq!(
+                        eval.next_soak,
+                        Some(SoakClock {
+                            started_at_secs: started_at,
+                            last_evaluated_at_secs: now_secs,
+                            cohort_digest: cohort_d,
+                            content_digest: content_d,
+                            policy: policy.clone(),
+                        })
+                    );
                     kani::cover!(obs_a_at > started_at && obs_b_at < started_at);
                     kani::cover!(obs_a_at < started_at && obs_b_at > started_at);
                     kani::cover!(obs_a_at == started_at && obs_b_at == now_secs);
@@ -2310,8 +2394,13 @@ mod kani_proofs {
             default_signal_max_age_secs: 120,
         };
         let last_eval_secs: i64 = 10_000_000;
+        let inverted_soak_clock: bool = kani::any();
         let prev_soak = SoakClock {
-            started_at_secs: last_eval_secs - 30,
+            started_at_secs: if inverted_soak_clock {
+                last_eval_secs + 10
+            } else {
+                last_eval_secs - 30
+            },
             last_evaluated_at_secs: last_eval_secs,
             cohort_digest: cohort_d,
             content_digest: content_d,
@@ -2322,6 +2411,8 @@ mod kani_proofs {
         let obs_at: i64 = kani::any();
         let failure_breached: bool = kani::any();
         let health_failed: bool = kani::any();
+        let malformed_signal_case: u8 = kani::any();
+        kani::assume(malformed_signal_case < 3);
 
         let counts = if failure_breached {
             CohortCounts {
@@ -2346,7 +2437,7 @@ mod kani_proofs {
                 unknown: 0,
             }
         };
-        let signals = [HealthSignalObservation {
+        let primary_signal = HealthSignalObservation {
             signal_id: "a",
             status: Some(if health_failed {
                 HealthPredicateStatus::Fail
@@ -2354,19 +2445,62 @@ mod kani_proofs {
                 HealthPredicateStatus::Pass
             }),
             observed_at_secs: obs_at,
-        }];
-
-        let res = evaluate_promotion_gate(
-            &policy,
-            &GateObservation {
-                now_secs,
-                cohort_digest: cohort_d,
-                content_digest: content_d,
-                counts,
-                health_signals: &signals,
+        };
+        let signals_one = [primary_signal];
+        let signals_blank = [
+            primary_signal,
+            HealthSignalObservation {
+                signal_id: " ",
+                status: Some(HealthPredicateStatus::Pass),
+                observed_at_secs: now_secs,
             },
-            Some(&prev_soak),
-        );
+        ];
+        let signals_dup = [
+            primary_signal,
+            HealthSignalObservation {
+                signal_id: "a",
+                status: Some(HealthPredicateStatus::Pass),
+                observed_at_secs: now_secs,
+            },
+        ];
+
+        // Dispatch concrete signal slices so CBMC knows each slice length and signal identifier
+        // statically (avoiding symbolic fat-pointer unwinding across nested signal loops).
+        let res = match malformed_signal_case {
+            0 => evaluate_promotion_gate(
+                &policy,
+                &GateObservation {
+                    now_secs,
+                    cohort_digest: cohort_d,
+                    content_digest: content_d,
+                    counts,
+                    health_signals: &signals_one,
+                },
+                Some(&prev_soak),
+            ),
+            1 => evaluate_promotion_gate(
+                &policy,
+                &GateObservation {
+                    now_secs,
+                    cohort_digest: cohort_d,
+                    content_digest: content_d,
+                    counts,
+                    health_signals: &signals_blank,
+                },
+                Some(&prev_soak),
+            ),
+            _ => evaluate_promotion_gate(
+                &policy,
+                &GateObservation {
+                    now_secs,
+                    cohort_digest: cohort_d,
+                    content_digest: content_d,
+                    counts,
+                    health_signals: &signals_dup,
+                },
+                Some(&prev_soak),
+            ),
+        };
 
         let is_regression = now_secs < last_eval_secs;
         let is_forward_jump =
@@ -2385,6 +2519,9 @@ mod kani_proofs {
             ));
             kani::cover!(is_regression);
             kani::cover!(is_forward_jump);
+            kani::cover!(inverted_soak_clock);
+            kani::cover!(malformed_signal_case == 1);
+            kani::cover!(malformed_signal_case == 2);
         } else if health_failed {
             assert!(matches!(
                 res,
@@ -2398,6 +2535,16 @@ mod kani_proofs {
             ));
             kani::cover!(is_regression);
             kani::cover!(is_forward_jump);
+            kani::cover!(inverted_soak_clock);
+            kani::cover!(malformed_signal_case == 1);
+            kani::cover!(malformed_signal_case == 2);
+        } else if malformed_signal_case != 0 {
+            assert_eq!(res, Err(GateError::InvalidHealthSignals));
+            kani::cover!(malformed_signal_case == 1);
+            kani::cover!(malformed_signal_case == 2);
+        } else if inverted_soak_clock {
+            assert_eq!(res, Err(GateError::InvalidSoakClock));
+            kani::cover!(true);
         } else if is_regression {
             assert_eq!(res, Err(GateError::ClockRegression));
             kani::cover!(true);
@@ -3861,8 +4008,9 @@ mod tests {
         );
 
         // At t=2_300 (soak duration satisfied), if one required signal was refreshed at t=2_300
-        // but the other still has a pre-reset passing sample (t=1_999 < 2_000), promotion fails
-        // closed to Unknown and clears next_soak.
+        // but the other still has a fresh pre-reset passing sample (t=1_999 < 2_000), promotion
+        // fails closed into Soaking(remaining_secs: 0) while preserving the active soak clock so
+        // a later post-start refresh can promote without restarting the entire soak.
         let partial_post_reset = [
             HealthSignalObservation {
                 signal_id: "crash-rate",
@@ -3888,7 +4036,20 @@ mod tests {
         );
         assert_eq!(
             blocked.map(|e| (e.decision, e.next_soak)),
-            Ok((GateDecision::Unknown, None))
+            Ok((
+                GateDecision::Soaking {
+                    started_at_secs: 2_000,
+                    elapsed_secs: 300,
+                    remaining_secs: 0,
+                },
+                Some(SoakClock {
+                    started_at_secs: 2_000,
+                    last_evaluated_at_secs: 2_300,
+                    cohort_digest: cohort_d,
+                    content_digest: content_v2,
+                    policy: policy.clone(),
+                }),
+            ))
         );
 
         // Explicit Fail from before the soak reset still halts immediately.
@@ -3952,7 +4113,20 @@ mod tests {
         );
         assert_eq!(
             start_sample_blocked.map(|e| (e.decision, e.next_soak)),
-            Ok((GateDecision::Unknown, None))
+            Ok((
+                GateDecision::Soaking {
+                    started_at_secs: 2_000,
+                    elapsed_secs: 300,
+                    remaining_secs: 0,
+                },
+                Some(SoakClock {
+                    started_at_secs: 2_000,
+                    last_evaluated_at_secs: 2_300,
+                    cohort_digest: cohort_d,
+                    content_digest: content_v2,
+                    policy: policy.clone(),
+                }),
+            ))
         );
 
         // Strictly post-start samples (2_001 > started_at_secs) permit promotion.
@@ -4027,9 +4201,26 @@ mod tests {
                 long_start.next_soak.as_ref(),
             );
             assert_eq!(
-                reused_blocked.map(|e| (e.decision, e.next_soak)),
-                Ok((GateDecision::Unknown, None))
+                reused_blocked.as_ref().map(|e| &e.decision),
+                Ok(&GateDecision::Soaking {
+                    started_at_secs: 10_000,
+                    elapsed_secs: 86_400,
+                    remaining_secs: 0,
+                })
             );
+            let retained_soak = reused_blocked.ok().and_then(|e| e.next_soak);
+            assert_eq!(
+                retained_soak,
+                Some(SoakClock {
+                    started_at_secs: 10_000,
+                    last_evaluated_at_secs: 10_000 + 86_400,
+                    cohort_digest: cohort_d,
+                    content_digest: content_v2,
+                    policy: long_policy.clone(),
+                })
+            );
+            // Feeding the retained soak clock directly into the next evaluation once a strictly
+            // post-start sample arrives promotes immediately without restarting the 24h soak.
             let post_start_sig = [HealthSignalObservation {
                 signal_id: "crash-rate",
                 status: Some(HealthPredicateStatus::Pass),
@@ -4038,19 +4229,19 @@ mod tests {
             let post_start_promoted = evaluate_promotion_gate(
                 &long_policy,
                 &GateObservation {
-                    now_secs: 10_000 + 86_400,
+                    now_secs: 10_000 + 86_400 + 60,
                     cohort_digest: cohort_d,
                     content_digest: content_v2,
                     counts: good_counts,
                     health_signals: &post_start_sig,
                 },
-                long_start.next_soak.as_ref(),
+                retained_soak.as_ref(),
             );
             assert_eq!(
                 post_start_promoted.map(|e| e.decision),
                 Ok(GateDecision::Promote {
                     started_at_secs: 10_000,
-                    elapsed_secs: 86_400,
+                    elapsed_secs: 86_460,
                 })
             );
         }
@@ -4499,5 +4690,226 @@ mod tests {
                 })
             ));
         }
+    }
+
+    #[test]
+    fn safety_halts_override_oversized_malformed_signals_and_inverted_soak_clock() {
+        let cohort = Sha256Digest::from_bytes([0x41; 32]);
+        let content = Sha256Digest::from_bytes([0x42; 32]);
+        let policy = GatePolicy {
+            min_success_rate: RationalThreshold {
+                numerator: 9,
+                denominator: 10,
+            },
+            max_failure_rate: Some(RationalThreshold {
+                numerator: 1,
+                denominator: 20,
+            }),
+            minimum_sample: 10,
+            required_soak_secs: 60,
+            max_evaluation_gap_secs: 300,
+            required_signals: alloc::vec![RequiredHealthSignal::new("crash-rate", 120)],
+            default_signal_max_age_secs: 120,
+        };
+        let now_secs = 2_000_i64;
+        let inverted_soak = SoakClock {
+            started_at_secs: 1_950,
+            last_evaluated_at_secs: 1_900, // inverted: started_at > last_evaluated_at
+            cohort_digest: cohort,
+            content_digest: content,
+            policy: policy.clone(),
+        };
+        let good_counts = CohortCounts {
+            verified_succeeded: 20,
+            ..CohortCounts::default()
+        };
+        let breach_counts = CohortCounts {
+            verified_succeeded: 18,
+            failed_terminal: 2,
+            ..CohortCounts::default()
+        };
+
+        // 1. Oversized health_signals (> MAX_HEALTH_SIGNALS = 64) containing a canonical Fail
+        //    beyond index 64 MUST still halt on HealthPredicateFailed.
+        let mut oversized_with_fail = alloc::vec![
+            HealthSignalObservation {
+                signal_id: "crash-rate",
+                status: Some(HealthPredicateStatus::Pass),
+                observed_at_secs: now_secs,
+            };
+            MAX_HEALTH_SIGNALS + 1
+        ];
+        oversized_with_fail[MAX_HEALTH_SIGNALS] = HealthSignalObservation {
+            signal_id: "late-failure-signal",
+            status: Some(HealthPredicateStatus::Fail),
+            observed_at_secs: now_secs,
+        };
+        assert!(matches!(
+            evaluate_promotion_gate(
+                &policy,
+                &GateObservation {
+                    now_secs,
+                    cohort_digest: cohort,
+                    content_digest: content,
+                    counts: good_counts,
+                    health_signals: &oversized_with_fail,
+                },
+                Some(&inverted_soak),
+            ),
+            Ok(GateEvaluation {
+                decision: GateDecision::Halted {
+                    reason: GateHaltReason::HealthPredicateFailed,
+                },
+                next_soak: None,
+                ..
+            })
+        ));
+
+        // 2. Oversized + malformed signals with a failure-rate breach MUST halt on
+        //    FailureThresholdExceeded rather than returning InvalidHealthSignals/InvalidSoakClock.
+        let malformed_signals = [
+            HealthSignalObservation {
+                signal_id: "   ",
+                status: Some(HealthPredicateStatus::Pass),
+                observed_at_secs: now_secs,
+            },
+            HealthSignalObservation {
+                signal_id: "crash-rate",
+                status: Some(HealthPredicateStatus::Pass),
+                observed_at_secs: now_secs,
+            },
+            HealthSignalObservation {
+                signal_id: "crash-rate",
+                status: Some(HealthPredicateStatus::Pass),
+                observed_at_secs: now_secs,
+            },
+        ];
+        assert!(matches!(
+            evaluate_promotion_gate(
+                &policy,
+                &GateObservation {
+                    now_secs,
+                    cohort_digest: cohort,
+                    content_digest: content,
+                    counts: breach_counts,
+                    health_signals: &malformed_signals,
+                },
+                Some(&inverted_soak),
+            ),
+            Ok(GateEvaluation {
+                decision: GateDecision::Halted {
+                    reason: GateHaltReason::FailureThresholdExceeded,
+                },
+                next_soak: None,
+                ..
+            })
+        ));
+
+        // 3. Malformed/duplicate sibling alongside a canonical Fail signal still halts on
+        //    HealthPredicateFailed.
+        let malformed_with_fail = [
+            HealthSignalObservation {
+                signal_id: " bad-id ",
+                status: Some(HealthPredicateStatus::Pass),
+                observed_at_secs: now_secs,
+            },
+            HealthSignalObservation {
+                signal_id: "crash-rate",
+                status: Some(HealthPredicateStatus::Pass),
+                observed_at_secs: now_secs,
+            },
+            HealthSignalObservation {
+                signal_id: "crash-rate",
+                status: Some(HealthPredicateStatus::Fail),
+                observed_at_secs: now_secs,
+            },
+        ];
+        assert!(matches!(
+            evaluate_promotion_gate(
+                &policy,
+                &GateObservation {
+                    now_secs,
+                    cohort_digest: cohort,
+                    content_digest: content,
+                    counts: good_counts,
+                    health_signals: &malformed_with_fail,
+                },
+                Some(&inverted_soak),
+            ),
+            Ok(GateEvaluation {
+                decision: GateDecision::Halted {
+                    reason: GateHaltReason::HealthPredicateFailed,
+                },
+                next_soak: None,
+                ..
+            })
+        ));
+
+        // 4. Non-canonical Fail signal alone does NOT bypass InvalidHealthSignals.
+        let bad_id_fail = [HealthSignalObservation {
+            signal_id: " bad-id ",
+            status: Some(HealthPredicateStatus::Fail),
+            observed_at_secs: now_secs,
+        }];
+        assert_eq!(
+            evaluate_promotion_gate(
+                &policy,
+                &GateObservation {
+                    now_secs,
+                    cohort_digest: cohort,
+                    content_digest: content,
+                    counts: good_counts,
+                    health_signals: &bad_id_fail,
+                },
+                None,
+            ),
+            Err(GateError::InvalidHealthSignals)
+        );
+
+        // 5. Inverted soak clock with healthy signals and no failure breach still fails closed.
+        let healthy = [HealthSignalObservation {
+            signal_id: "crash-rate",
+            status: Some(HealthPredicateStatus::Pass),
+            observed_at_secs: now_secs,
+        }];
+        assert_eq!(
+            evaluate_promotion_gate(
+                &policy,
+                &GateObservation {
+                    now_secs,
+                    cohort_digest: cohort,
+                    content_digest: content,
+                    counts: good_counts,
+                    health_signals: &healthy,
+                },
+                Some(&inverted_soak),
+            ),
+            Err(GateError::InvalidSoakClock)
+        );
+
+        // 6. Empty cohort remains EmptyCohortBlocked even when a health signal reports Fail.
+        let fail_signal = [HealthSignalObservation {
+            signal_id: "crash-rate",
+            status: Some(HealthPredicateStatus::Fail),
+            observed_at_secs: now_secs,
+        }];
+        assert!(matches!(
+            evaluate_promotion_gate(
+                &policy,
+                &GateObservation {
+                    now_secs,
+                    cohort_digest: cohort,
+                    content_digest: content,
+                    counts: CohortCounts::default(),
+                    health_signals: &fail_signal,
+                },
+                None,
+            ),
+            Ok(GateEvaluation {
+                decision: GateDecision::EmptyCohortBlocked,
+                next_soak: None,
+                ..
+            })
+        ));
     }
 }

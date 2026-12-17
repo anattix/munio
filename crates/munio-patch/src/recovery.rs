@@ -521,8 +521,9 @@ impl RecoveryPlan {
 /// # Errors
 ///
 /// Returns [`PatchError::RecoveryReclassificationRequiresNewPlan`] if the recovery class,
-/// mechanism, support profile, `uninstall_window_expires_at_secs`, or verified reversal fixture
-/// witness changed, or if a previously valid uninstall window has expired (`now_secs >= expires`).
+/// mechanism, support profile, `max_fixture_age_secs`, `uninstall_window_expires_at_secs`,
+/// `operator_instructions`, or verified reversal fixture witness changed, or if a previously valid
+/// uninstall window has expired (`now_secs >= expires`).
 /// Returns [`PatchError::TenantMismatch`] or [`PatchError::InvalidRecoveryPlan`] if `current` is
 /// invalid for `expected_tenant` at `now_secs`.
 pub fn ensure_unchanged_recovery(
@@ -537,6 +538,7 @@ pub fn ensure_unchanged_recovery(
         || previous.support_profile_id != current.support_profile_id
         || previous.max_fixture_age_secs != current.max_fixture_age_secs
         || previous.uninstall_window_expires_at_secs != current.uninstall_window_expires_at_secs
+        || previous.operator_instructions != current.operator_instructions
     {
         return Err(PatchError::RecoveryReclassificationRequiresNewPlan);
     }
@@ -1125,6 +1127,15 @@ mod tests {
         window_extended.uninstall_window_expires_at_secs = Some(9_000);
         assert_eq!(
             ensure_unchanged_recovery(&t, &cd, &prev, &window_extended, 4_000),
+            Err(PatchError::RecoveryReclassificationRequiresNewPlan)
+        );
+
+        // Altering operator_instructions in place is also refused.
+        let mut instr_changed = prev.clone();
+        instr_changed.operator_instructions =
+            String::from("Run unapproved ad-hoc rollback command.");
+        assert_eq!(
+            ensure_unchanged_recovery(&t, &cd, &prev, &instr_changed, 4_000),
             Err(PatchError::RecoveryReclassificationRequiresNewPlan)
         );
 

@@ -9,10 +9,11 @@ use munio_contracts::mcj1::JsonValue;
 use munio_crypto::digest::Sha256DomainHasher;
 use munio_kernel::device_safety::{ActionIntrusion, SafetyDecision, evaluate_device_safety};
 use munio_kernel::gate::{
-    CohortCounts, CohortSummary, GateDecision, GateError, GateEvaluation, GateHaltReason,
-    GateObservation, GatePolicy, HealthSignalObservation, MAX_HEALTH_SIGNALS, SoakClock,
-    denominator, evaluate_promotion_gate,
+    CohortCounts, CohortSummary, GateDecision, GateEvaluation, GateHaltReason, GateObservation,
+    GatePolicy, HealthSignalObservation, SoakClock, denominator, evaluate_promotion_gate,
 };
+#[cfg(test)]
+use munio_kernel::gate::{GateError, MAX_HEALTH_SIGNALS};
 use munio_kernel::window::{
     WindowError, WindowInterval, evaluate_overlapping_windows, fit_checked,
 };
@@ -1227,7 +1228,6 @@ impl CampaignRevision {
                     reason: "active ring index out of bounds",
                 })?;
         active_ring.gate_policy.validate()?;
-        validate_health_signal_observations(health_signals)?;
         let active_wave_idx = active_ring.active_wave_index;
         let active_wave =
             active_ring
@@ -1816,6 +1816,7 @@ fn compute_campaign_structural_digest(
     Ok(hasher.try_finalize()?)
 }
 
+#[cfg(test)]
 pub(super) fn validate_health_signal_observations(
     health_signals: &[HealthSignalObservation<'_>],
 ) -> Result<(), PatchError> {
@@ -1832,6 +1833,9 @@ pub(super) fn validate_health_signal_observations(
     Ok(())
 }
 
+/// Evaluate whether `summary` breaches `policy.max_failure_rate` under either the full-cohort
+/// ratio (always active on non-empty cohorts) or the completed-sample ratio (active once
+/// `summary.completed_sample >= policy.minimum_sample`).
 pub(super) fn failure_threshold_breached(summary: CohortSummary, policy: &GatePolicy) -> bool {
     let Some(max_fail) = policy.max_failure_rate else {
         return false;

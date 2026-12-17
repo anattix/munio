@@ -169,28 +169,6 @@ impl VerifiedEmergencyAgeWaiver {
             });
         }
 
-        let keys_a = lookup_authorized_signer(
-            &waiver.tenant_id,
-            &waiver.approver_a,
-            SignerPurpose::EmergencyAgeWaiver,
-            authorized_approvers,
-        )?;
-        let keys_b = lookup_authorized_signer(
-            &waiver.tenant_id,
-            &waiver.approver_b,
-            SignerPurpose::EmergencyAgeWaiver,
-            authorized_approvers,
-        )?;
-        for ka in keys_a {
-            for kb in keys_b {
-                if ka.key_id == kb.key_id || ka.public_key == kb.public_key {
-                    return Err(PatchError::InvalidEmergencyWaiver {
-                        reason: "dual approvers must not share cryptographic keys",
-                    });
-                }
-            }
-        }
-
         let payload = encode_emergency_waiver_payload(&waiver)?;
         let decision_a = verify_signed_payload(SignedPayloadVerification {
             expected_tenant: &waiver.tenant_id,
@@ -212,6 +190,28 @@ impl VerifiedEmergencyAgeWaiver {
             authorized_signers: authorized_approvers,
             crypto,
         })?;
+
+        let keys_a = lookup_authorized_signer(
+            &waiver.tenant_id,
+            &waiver.approver_a,
+            SignerPurpose::EmergencyAgeWaiver,
+            authorized_approvers,
+        )?;
+        let keys_b = lookup_authorized_signer(
+            &waiver.tenant_id,
+            &waiver.approver_b,
+            SignerPurpose::EmergencyAgeWaiver,
+            authorized_approvers,
+        )?;
+        for ka in keys_a {
+            for kb in keys_b {
+                if ka.key_id == kb.key_id || ka.public_key == kb.public_key {
+                    return Err(PatchError::InvalidEmergencyWaiver {
+                        reason: "dual approvers must not share cryptographic keys",
+                    });
+                }
+            }
+        }
 
         Ok(Self {
             waiver,

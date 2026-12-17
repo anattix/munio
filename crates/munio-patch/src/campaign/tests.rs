@@ -5,7 +5,7 @@ use munio_contracts::digest::Sha256Digest;
 use munio_contracts::ids::{PrincipalId, TenantId};
 use munio_contracts::mcj1::JsonValue;
 use munio_crypto::digest::try_sha256;
-use munio_crypto::registry::{SignatureDomain, SignatureSuite};
+use munio_crypto::registry::{CryptoProfile, SignatureDomain, SignatureSuite};
 use munio_crypto::verify::CoSignatureEnvelope;
 use munio_evidence::verifier::MAX_SIGNATURE_VALUE_BYTES;
 use munio_kernel::device_safety::{SafetyDecision, SafetyEvaluationInput};
@@ -18,6 +18,7 @@ use crate::catalog::{AuthorizedSigner, PatchCryptoContext, SignerPurpose};
 use crate::error::PatchError;
 use crate::recovery::RecoveryPlan;
 
+use super::archive::SafetyStopRetirementCheck;
 use super::evidence::{EvidenceSignatureFields, build_patch_compliance_evidence_object};
 use super::ledger::{CampaignAuthorityState, CampaignIdentityKey};
 use super::revision::{failure_threshold_breached, validate_health_signal_observations};
@@ -2080,7 +2081,7 @@ fn execution_ledger_epoch_guards_and_verified_evidence_projection() -> Result<()
         ),
         Err(PatchError::UnauthorizedSigner)
     );
-    let (ev_pass, ocsf_pass) = emit_patch_compliance_evidence(
+    let (ev_pass, ocsf_pass, ev_pass_decision) = emit_patch_compliance_evidence(
         rec_pass,
         &ComplianceEvidenceMetadata {
             record_id: "ev-patch-001",
@@ -2094,7 +2095,13 @@ fn execution_ledger_epoch_guards_and_verified_evidence_projection() -> Result<()
         &pass_env,
         &authorized,
         &crypto,
-    )?;
+    )?
+    .into_parts();
+    assert_eq!(ev_pass_decision.warning(), None);
+    assert_eq!(
+        ev_pass_decision.profile,
+        CryptoProfile::HybridDefenseInDepth
+    );
     assert_eq!(ev_pass.record_id(), "ev-patch-001");
     assert_eq!(ocsf_pass.manifest.class_uid, Some(2003));
     assert!(ocsf_pass.event.is_some());
@@ -2140,7 +2147,7 @@ fn execution_ledger_epoch_guards_and_verified_evidence_projection() -> Result<()
     if let Some(first) = large_env.components.first_mut() {
         first.signature = vec![0xab; MAX_SIGNATURE_VALUE_BYTES];
     }
-    let (ev_detached, _) = emit_patch_compliance_evidence(
+    let ev_detached_out = emit_patch_compliance_evidence(
         rec_pass,
         &ComplianceEvidenceMetadata {
             record_id: "ev-patch-001",
@@ -2155,6 +2162,7 @@ fn execution_ledger_epoch_guards_and_verified_evidence_projection() -> Result<()
         &authorized,
         &large_crypto,
     )?;
+    let ev_detached = ev_detached_out.evidence();
     let detached_artifact = encode_cosignature_artifact(&large_env)?;
     let detached_canonical = ev_detached.record().to_canonical_string()?;
     let detached_rt = RoundTripEvidenceVerifier {
@@ -2234,7 +2242,7 @@ fn execution_ledger_epoch_guards_and_verified_evidence_projection() -> Result<()
         },
     )?;
     let fail_env = sign_envelope(SignatureDomain::Evidence, fail_payload, &ev_keys);
-    let (_ev_fail, ocsf_fail) = emit_patch_compliance_evidence(
+    let (_ev_fail, ocsf_fail, _fail_decision) = emit_patch_compliance_evidence(
         rec_fail,
         &ComplianceEvidenceMetadata {
             record_id: "ev-patch-002",
@@ -2248,7 +2256,8 @@ fn execution_ledger_epoch_guards_and_verified_evidence_projection() -> Result<()
         &fail_env,
         &authorized,
         &crypto,
-    )?;
+    )?
+    .into_parts();
     assert_eq!(ocsf_fail.manifest.class_uid, Some(2003));
     assert!(ocsf_fail.event.is_some());
     Ok(())
@@ -4178,7 +4187,7 @@ fn ledger_cohort_membership_key_bounds_ledger_backed_gate_and_evidence_check_id(
     let verifier = DeterministicPatchVerifier;
     let crypto = test_crypto_context(&verifier);
     let env = sign_envelope(SignatureDomain::Evidence, payload_a, &ev_keys);
-    let (emitted, _ocsf) = emit_patch_compliance_evidence(
+    let (emitted, _ocsf, _decision) = emit_patch_compliance_evidence(
         &rec_base,
         &ComplianceEvidenceMetadata {
             record_id: "ev-max-len",
@@ -4192,7 +4201,8 @@ fn ledger_cohort_membership_key_bounds_ledger_backed_gate_and_evidence_check_id(
         &env,
         &auth,
         &crypto,
-    )?;
+    )?
+    .into_parts();
     let expected_prefix = format!(
         "patch-campaign:rev-{}:epoch-{}:retry-{}:attempt-{}:exec-",
         rec_base.campaign_revision,
@@ -11152,7 +11162,7 @@ fn emit_patch_compliance_evidence_from_ledger_requires_recorded_execution() -> R
     ] {
         let _ = ledger.record_delivery(&camp, "ep-1", "idem-ev-1", 1, state)?;
     }
-    let (validated, ocsf) = emit_patch_compliance_evidence_from_ledger(
+    let (validated, ocsf, _decision) = emit_patch_compliance_evidence_from_ledger(
         &ledger,
         &LedgerExecutionLookup {
             tenant_id: &t1,
@@ -11174,7 +11184,8 @@ fn emit_patch_compliance_evidence_from_ledger_requires_recorded_execution() -> R
         &env,
         &auth,
         &crypto,
-    )?;
+    )?
+    .into_parts();
     assert_eq!(validated.record_id(), "ev-ledger-001");
     assert_eq!(ocsf.manifest.class_uid, Some(2003));
     Ok(())
@@ -14818,7 +14829,7 @@ fn compliance_evidence_projection_succeeds_from_compacted_terminal_tombstones()
     )?;
     let env = sign_envelope(SignatureDomain::Evidence, payload, &keys);
 
-    let (ev_before, ocsf_before) =
+    let emitted_before =
         emit_patch_compliance_evidence_from_ledger(&ledger, &lookup, &meta, &env, &auth, &crypto)?;
 
     // Compact terminal records for the tenant into tombstones.
@@ -14838,10 +14849,9 @@ fn compliance_evidence_projection_succeeds_from_compacted_terminal_tombstones()
     );
 
     // Compliance evidence projection must still succeed identically from the compacted tombstone.
-    let (ev_after, ocsf_after) =
+    let emitted_after =
         emit_patch_compliance_evidence_from_ledger(&ledger, &lookup, &meta, &env, &auth, &crypto)?;
-    assert_eq!(ev_after, ev_before);
-    assert_eq!(ocsf_after, ocsf_before);
+    assert_eq!(emitted_after, emitted_before);
 
     // An endpoint with no record and no tombstone still fails closed.
     let missing_lookup = LedgerExecutionLookup {
@@ -15683,7 +15693,7 @@ fn retry_evidence_identities_tombstone_attempts_and_fail_dominant_rollups()
         let payload =
             build_patch_compliance_evidence_signing_payload(rec, crypto.expected_suite, &meta)?;
         let env = sign_envelope(SignatureDomain::Evidence, payload, &keys);
-        let (validated, _ocsf) = emit_patch_compliance_evidence_from_ledger(
+        let emitted = emit_patch_compliance_evidence_from_ledger(
             ledger,
             &LedgerExecutionLookup {
                 tenant_id: &rec.tenant_id,
@@ -15698,7 +15708,7 @@ fn retry_evidence_identities_tombstone_attempts_and_fail_dominant_rollups()
             &auth,
             &crypto,
         )?;
-        Ok(validated.record().to_canonical_string()?)
+        Ok(emitted.evidence().record().to_canonical_string()?)
     };
 
     let live_fail_json = emit_exec(&ledger, &rec_fail, "ev-exec-fail-live")?;
@@ -15731,11 +15741,11 @@ fn retry_evidence_identities_tombstone_attempts_and_fail_dominant_rollups()
             &meta,
         )?;
         let env = sign_envelope(SignatureDomain::Evidence, payload, &keys);
-        let (validated, ocsf) = emit_patch_compliance_rollup_evidence_from_ledger(
+        let emitted = emit_patch_compliance_rollup_evidence_from_ledger(
             ledger, &lookup, &meta, &env, &auth, &crypto,
         )?;
-        assert_eq!(ocsf.manifest.class_uid, Some(2003));
-        Ok(validated.record().to_canonical_string()?)
+        assert_eq!(emitted.ocsf_projection().manifest.class_uid, Some(2003));
+        Ok(emitted.evidence().record().to_canonical_string()?)
     };
 
     let rollup_rec_live = emit_rollup(&ledger, "ep-recovered", "ev-rollup-rec-live")?;
@@ -16511,5 +16521,451 @@ fn reconcile_deferred_safety_stop_bindings_prunes_only_unreferenced_revision_dig
             "verified active revision_digests entry must be preserved"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn prior_and_cumulative_failure_breakers_override_malformed_health_signals_in_ledger_gate()
+-> Result<(), PatchError> {
+    let t1 = TenantId::from_bytes([0x71; 16]);
+    let digest = Sha256Digest::from_bytes([0x72; 32]);
+    let gate_policy = GatePolicy {
+        min_success_rate: RationalThreshold {
+            numerator: 3,
+            denominator: 4,
+        },
+        max_failure_rate: Some(RationalThreshold {
+            numerator: 1,
+            denominator: 10,
+        }),
+        minimum_sample: 2,
+        required_soak_secs: 60,
+        max_evaluation_gap_secs: 600,
+        default_signal_max_age_secs: 600,
+        required_signals: vec![RequiredHealthSignal {
+            signal_id: String::from("crash-rate"),
+            max_age_secs: 600,
+        }],
+    };
+    let tpl_canary = RingTemplate {
+        name: String::from("canary"),
+        gate_policy: gate_policy.clone(),
+        default_window_revision_id: String::from("win-rev-1"),
+        default_window_registry_digest: Sha256Digest::from_bytes([0xa1; 32]),
+    };
+    let tpl_broad = RingTemplate {
+        name: String::from("broad"),
+        gate_policy,
+        default_window_revision_id: String::from("win-rev-2"),
+        default_window_registry_digest: Sha256Digest::from_bytes([0xa2; 32]),
+    };
+    let recovery = valid_recovery_for_tenant_and_digest(t1.clone(), None, digest)?;
+    let mut campaign = CampaignRevision::new(CampaignRevisionSpec {
+        campaign_id: String::from("camp-breaker-over-signals"),
+        revision: 1,
+        tenant_id: t1,
+        catalog_snapshot_id: String::from("snap-1"),
+        artifact_ids: BTreeSet::from([String::from("pkg-1")]),
+        content_digest: digest,
+        recovery_plan: recovery,
+        ring_specs: vec![
+            RingBuildSpec {
+                template: tpl_canary,
+                wave_cohorts: vec![cohort_with_digest(&["ep-1", "ep-2", "ep-3", "ep-4"])?],
+            },
+            RingBuildSpec {
+                template: tpl_broad,
+                wave_cohorts: vec![cohort_with_digest(&["ep-5", "ep-6"])?],
+            },
+        ],
+        strict_stop: true,
+        now_secs: 1_000,
+    })?;
+    campaign.activate()?;
+
+    let mut ledger = EndpointExecutionLedger::new();
+    for ep in ["ep-1", "ep-2", "ep-3"] {
+        for state in [
+            EndpointExecutionState::Queued,
+            EndpointExecutionState::Dispatched,
+            EndpointExecutionState::Applying,
+            EndpointExecutionState::VerifiedSucceeded,
+        ] {
+            let _ = ledger.record_delivery(&campaign, ep, ep, campaign.epoch(), state)?;
+        }
+    }
+    for state in [
+        EndpointExecutionState::Queued,
+        EndpointExecutionState::Dispatched,
+        EndpointExecutionState::Applying,
+        EndpointExecutionState::RebootPending,
+    ] {
+        let _ = ledger.record_delivery(&campaign, "ep-4", "ep-4", campaign.epoch(), state)?;
+    }
+
+    let ok_sig_1 = [HealthSignalObservation {
+        signal_id: "crash-rate",
+        status: Some(HealthPredicateStatus::Pass),
+        observed_at_secs: 1_000,
+    }];
+    let soak = campaign.evaluate_active_ring_gate_from_ledger(
+        &mut ledger,
+        1_000,
+        &ok_sig_1,
+        &BTreeMap::new(),
+        "11112222333344445555666677778888",
+    )?;
+    assert!(matches!(soak.decision, GateDecision::Soaking { .. }));
+
+    let ok_sig_2 = [HealthSignalObservation {
+        signal_id: "crash-rate",
+        status: Some(HealthPredicateStatus::Pass),
+        observed_at_secs: 1_060,
+    }];
+    let promote = campaign.evaluate_active_ring_gate_from_ledger(
+        &mut ledger,
+        1_060,
+        &ok_sig_2,
+        &BTreeMap::new(),
+        "11112222333344445555666677778888",
+    )?;
+    assert!(matches!(promote.decision, GateDecision::Promote { .. }));
+    assert_eq!(campaign.active_ring_index(), 1);
+
+    // Late failure on ep-4 from the already-promoted wave trips the prior-wave failure breaker.
+    let _ = ledger.record_delivery(
+        &campaign,
+        "ep-4",
+        "ep-4",
+        campaign.epoch(),
+        EndpointExecutionState::FailedTerminal,
+    )?;
+
+    // Malformed health signal list (invalid signal_id) must NOT suppress the safety halt.
+    let malformed_signals = [HealthSignalObservation {
+        signal_id: "bad signal id!",
+        status: Some(HealthPredicateStatus::Pass),
+        observed_at_secs: 1_100,
+    }];
+    let halt_eval = campaign.evaluate_active_ring_gate_from_ledger(
+        &mut ledger,
+        1_100,
+        &malformed_signals,
+        &BTreeMap::new(),
+        "aaaa1111bbbb2222cccc3333dddd4444",
+    )?;
+    assert_eq!(
+        halt_eval.decision,
+        GateDecision::Halted {
+            reason: GateHaltReason::FailureThresholdExceeded,
+        }
+    );
+    assert_eq!(campaign.state(), CampaignState::Halted);
+    Ok(())
+}
+
+#[test]
+fn external_archive_retirement_allows_active_endpoints_to_drain_before_reclaim_and_next_revision()
+-> Result<(), PatchError> {
+    let t1 = TenantId::from_bytes([0x73; 16]);
+    let digest_r1 = Sha256Digest::from_bytes([0x74; 32]);
+    let digest_r2 = Sha256Digest::from_bytes([0x75; 32]);
+    let archive = Arc::new(TestRetiredArchive::new());
+    let mut ledger = EndpointExecutionLedger::new()
+        .with_retired_campaign_archive(Arc::clone(&archive) as Arc<dyn RetiredCampaignArchive>)?;
+
+    let rev1 = build_active_campaign_with_params(
+        "camp-drain",
+        1,
+        t1.clone(),
+        digest_r1,
+        &["ep-1", "ep-2"],
+    )?;
+    let _ = ledger.admit_campaign(&rev1, 2)?;
+    for (ep, idem) in [("ep-1", "k-ep1"), ("ep-2", "k-ep2")] {
+        for state in [
+            EndpointExecutionState::Queued,
+            EndpointExecutionState::Dispatched,
+            EndpointExecutionState::Applying,
+        ] {
+            let _ = ledger.record_delivery(&rev1, ep, idem, rev1.epoch(), state)?;
+        }
+    }
+
+    // External retired archive HWM overtakes active revision 1 while ep-1 and ep-2 are Applying.
+    archive.insert(t1.clone(), "camp-drain", 1);
+
+    // Non-terminal transition on an already-tracked execution MUST still fail closed as retired.
+    assert_eq!(
+        ledger.record_delivery(
+            &rev1,
+            "ep-1",
+            "k-ep1",
+            rev1.epoch(),
+            EndpointExecutionState::RebootPending,
+        ),
+        Err(PatchError::CampaignRevisionRetired {
+            campaign_id: String::from("camp-drain"),
+            presented_revision: 1,
+            retired_high_water_mark: 1,
+        })
+    );
+
+    // Unknown idempotency key (even terminal) on retired revision 1 MUST fail closed as retired.
+    assert_eq!(
+        ledger.record_delivery(
+            &rev1,
+            "ep-1",
+            "k-unknown",
+            rev1.epoch(),
+            EndpointExecutionState::FailedTerminal,
+        ),
+        Err(PatchError::CampaignRevisionRetired {
+            campaign_id: String::from("camp-drain"),
+            presented_revision: 1,
+            retired_high_water_mark: 1,
+        })
+    );
+
+    // Existing tracked active executions drain cleanly to terminal states, releasing endpoint locks.
+    assert_eq!(
+        ledger.record_delivery(
+            &rev1,
+            "ep-1",
+            "k-ep1",
+            rev1.epoch(),
+            EndpointExecutionState::VerifiedSucceeded,
+        )?,
+        DeliveryOutcome::Transitioned
+    );
+    assert_eq!(
+        ledger.record_delivery(
+            &rev1,
+            "ep-1",
+            "k-ep1",
+            rev1.epoch(),
+            EndpointExecutionState::VerifiedSucceeded,
+        )?,
+        DeliveryOutcome::Deduplicated
+    );
+    assert_eq!(
+        ledger.record_delivery(
+            &rev1,
+            "ep-2",
+            "k-ep2",
+            rev1.epoch(),
+            EndpointExecutionState::FailedTerminal,
+        )?,
+        DeliveryOutcome::Transitioned
+    );
+
+    // Reclaim covered retired revision 1 after all tracked executions drained to terminal states.
+    assert_eq!(
+        ledger.reclaim_covered_retired_revisions(&t1, "camp-drain")?,
+        2
+    );
+    assert_eq!(ledger.len(), 0);
+
+    // Revision 2 admits and dispatches both ep-1 and ep-2 cleanly without ConcurrentEndpointExecution.
+    let rev2 =
+        build_active_campaign_with_params("camp-drain", 2, t1, digest_r2, &["ep-1", "ep-2"])?;
+    let _ = ledger.admit_campaign(&rev2, 2)?;
+    assert_eq!(
+        ledger.record_delivery(
+            &rev2,
+            "ep-1",
+            "k-r2-ep1",
+            rev2.epoch(),
+            EndpointExecutionState::Queued,
+        )?,
+        DeliveryOutcome::AcceptedNew
+    );
+    assert_eq!(
+        ledger.record_delivery(
+            &rev2,
+            "ep-2",
+            "k-r2-ep2",
+            rev2.epoch(),
+            EndpointExecutionState::Queued,
+        )?,
+        DeliveryOutcome::AcceptedNew
+    );
+    Ok(())
+}
+
+#[test]
+fn compliance_evidence_emitters_return_verified_policy_decision_across_all_entry_points()
+-> Result<(), PatchError> {
+    let t1 = tenant();
+    let digest = default_content_digest();
+    let policy_digest = Sha256Digest::from_bytes([0x76; 32]);
+    let verifier = DeterministicPatchVerifier;
+    let crypto = test_crypto_context(&verifier);
+    let signer = principal("svc:policy-decision-emitter")?;
+    let keys = signer_keys("policy-decision-emitter", 0x97);
+    let auth = [AuthorizedSigner {
+        tenant_id: &t1,
+        principal_id: &signer,
+        purpose: SignerPurpose::ComplianceEvidence,
+        trusted_keys: &keys,
+    }];
+    let camp = build_active_campaign_with_params(
+        "camp-policy-decision",
+        1,
+        t1.clone(),
+        digest,
+        &["ep-1"],
+    )?;
+    let mut ledger = EndpointExecutionLedger::new();
+    for state in [
+        EndpointExecutionState::Queued,
+        EndpointExecutionState::Dispatched,
+        EndpointExecutionState::Applying,
+        EndpointExecutionState::VerifiedSucceeded,
+    ] {
+        let _ = ledger.record_delivery(&camp, "ep-1", "idem-pd-1", camp.epoch(), state)?;
+    }
+
+    let expected_decision = munio_crypto::registry::PolicyDecision {
+        profile: CryptoProfile::HybridDefenseInDepth,
+        suite: munio_crypto::registry::SuiteId::Mns3Ed25519MlDsa65Slh192s,
+        assurance_label: munio_crypto::registry::AssuranceLabel::FullDiversity,
+        crypto_reduced_family_diversity: false,
+    };
+
+    let Some(record) = ledger.get(&t1, "camp-policy-decision", 1, digest, "ep-1", "idem-pd-1")
+    else {
+        return Err(PatchError::InvalidCampaignState {
+            reason: "expected recorded execution",
+        });
+    };
+    let meta_direct = ComplianceEvidenceMetadata {
+        record_id: "ev-pd-direct",
+        signer_id: &signer,
+        policy_revision_digest: &policy_digest,
+        collected_at_rfc3339: "2026-12-17T06:00:00Z",
+        framework: "CIS",
+        framework_version: "8.1",
+        control_id: "CIS-7.3",
+    };
+    let direct_payload = build_patch_compliance_evidence_signing_payload(
+        record,
+        crypto.expected_suite,
+        &meta_direct,
+    )?;
+    let direct_env = sign_envelope(SignatureDomain::Evidence, direct_payload, &keys);
+    let emitted_direct =
+        emit_patch_compliance_evidence(record, &meta_direct, &direct_env, &auth, &crypto)?;
+    assert_eq!(emitted_direct.policy_decision(), expected_decision);
+    assert_eq!(emitted_direct.policy_decision().warning(), None);
+    let (ev1, ocsf1, dec1) = emitted_direct.into_parts();
+    assert_eq!(ev1.record_id(), "ev-pd-direct");
+    assert_eq!(ocsf1.manifest.class_uid, Some(2003));
+    assert_eq!(dec1, expected_decision);
+
+    let lookup = LedgerExecutionLookup {
+        tenant_id: &t1,
+        campaign_id: "camp-policy-decision",
+        campaign_revision: 1,
+        content_digest: digest,
+        endpoint_id: "ep-1",
+        idempotency_key: "idem-pd-1",
+    };
+    let emitted_ledger = emit_patch_compliance_evidence_from_ledger(
+        &ledger,
+        &lookup,
+        &meta_direct,
+        &direct_env,
+        &auth,
+        &crypto,
+    )?;
+    assert_eq!(emitted_ledger.policy_decision(), expected_decision);
+    assert_eq!(emitted_ledger.policy_decision().warning(), None);
+    let (ev2, ocsf2, dec2) = emitted_ledger.into_parts();
+    assert_eq!(ev2.record_id(), "ev-pd-direct");
+    assert_eq!(ocsf2.manifest.class_uid, Some(2003));
+    assert_eq!(dec2, expected_decision);
+
+    let rollup_lookup = LedgerEndpointRollupLookup {
+        tenant_id: &t1,
+        campaign_id: "camp-policy-decision",
+        campaign_revision: 1,
+        content_digest: digest,
+        endpoint_id: "ep-1",
+    };
+    let meta_rollup = ComplianceEvidenceMetadata {
+        record_id: "ev-pd-rollup",
+        signer_id: &signer,
+        policy_revision_digest: &policy_digest,
+        collected_at_rfc3339: "2026-12-17T06:00:00Z",
+        framework: "CIS",
+        framework_version: "8.1",
+        control_id: "CIS-7.3",
+    };
+    let rollup_payload = build_patch_compliance_rollup_evidence_signing_payload(
+        &ledger,
+        &rollup_lookup,
+        crypto.expected_suite,
+        &meta_rollup,
+    )?;
+    let rollup_env = sign_envelope(SignatureDomain::Evidence, rollup_payload, &keys);
+    let emitted_rollup = emit_patch_compliance_rollup_evidence_from_ledger(
+        &ledger,
+        &rollup_lookup,
+        &meta_rollup,
+        &rollup_env,
+        &auth,
+        &crypto,
+    )?;
+    assert_eq!(emitted_rollup.policy_decision(), expected_decision);
+    assert_eq!(emitted_rollup.policy_decision().warning(), None);
+    let (ev3, ocsf3, dec3) = emitted_rollup.into_parts();
+    assert_eq!(ev3.record_id(), "ev-pd-rollup");
+    assert_eq!(ocsf3.manifest.class_uid, Some(2003));
+    assert_eq!(dec3, expected_decision);
+
+    Ok(())
+}
+
+#[test]
+fn observe_retirement_for_existing_terminal_delivery_detects_zero_and_floor_regression()
+-> Result<(), PatchError> {
+    let t1 = TenantId::from_bytes([0x77; 16]);
+    let digest = Sha256Digest::from_bytes([0x78; 32]);
+    let archive = Arc::new(TestRetiredArchive::new());
+    let mut ledger = EndpointExecutionLedger::new()
+        .with_retired_campaign_archive(Arc::clone(&archive) as Arc<dyn RetiredCampaignArchive>)?;
+    let camp = build_active_campaign_with_params("camp-obs-ret", 3, t1.clone(), digest, &["ep-1"])?;
+
+    // Archive returning Some(0) is always flagged as archive regression even before any floor.
+    archive.insert(t1.clone(), "camp-obs-ret", 0);
+    assert_eq!(
+        ledger.observe_retirement_for_existing_terminal_delivery(&camp),
+        SafetyStopRetirementCheck::ArchiveRegressionObserved
+    );
+
+    // Record a reclaimed floor of 3 and test exact boundary (< 3 regressed, == 3 verified, > 3 verified).
+    ledger
+        .reclaimed_watermarks
+        .insert((t1.clone(), String::from("camp-obs-ret")), 3);
+    archive.insert(t1.clone(), "camp-obs-ret", 2);
+    assert_eq!(
+        ledger.observe_retirement_for_existing_terminal_delivery(&camp),
+        SafetyStopRetirementCheck::ArchiveRegressionObserved
+    );
+    archive.insert(t1.clone(), "camp-obs-ret", 3);
+    assert_eq!(
+        ledger.observe_retirement_for_existing_terminal_delivery(&camp),
+        SafetyStopRetirementCheck::Verified {
+            observed_hwm: Some(3),
+        }
+    );
+    archive.insert(t1, "camp-obs-ret", 4);
+    assert_eq!(
+        ledger.observe_retirement_for_existing_terminal_delivery(&camp),
+        SafetyStopRetirementCheck::Verified {
+            observed_hwm: Some(4),
+        }
+    );
     Ok(())
 }

@@ -1880,6 +1880,77 @@ pub fn check_revocation_capacity_warnings(
     Ok(warnings)
 }
 
+struct PreparedDescendantRevocations {
+    primary_artifacts: Vec<String>,
+    pending_artifacts: Vec<String>,
+    primary_digests: Vec<Sha256Digest>,
+    pending_digests: Vec<Sha256Digest>,
+    quarantined: bool,
+}
+
+fn prepare_descendant_revocation_update(
+    desc_ch: &ReleaseChannel,
+    extra_artifacts: &BTreeSet<String>,
+    extra_digests: &BTreeSet<Sha256Digest>,
+) -> PreparedDescendantRevocations {
+    let mut avail_art =
+        MAX_CHANNEL_REVOKED_ARTIFACTS.saturating_sub(desc_ch.revoked_artifacts.len());
+    let mut avail_pending_art = MAX_PENDING_QUARANTINE_REVOCATIONS
+        .saturating_sub(desc_ch.pending_quarantined_artifacts.len());
+    let mut primary_artifacts = Vec::new();
+    let mut pending_artifacts = Vec::new();
+    let mut overflowed = false;
+    for artifact_id in extra_artifacts {
+        if desc_ch.revoked_artifacts.contains(artifact_id.as_str()) {
+            continue;
+        }
+        if avail_art > 0 {
+            primary_artifacts.push(artifact_id.clone());
+            avail_art -= 1;
+        } else {
+            overflowed = true;
+            if !desc_ch
+                .pending_quarantined_artifacts
+                .contains(artifact_id.as_str())
+                && avail_pending_art > 0
+            {
+                pending_artifacts.push(artifact_id.clone());
+                avail_pending_art -= 1;
+            }
+        }
+    }
+
+    let mut avail_dig =
+        MAX_CHANNEL_REVOKED_CONTENT_DIGESTS.saturating_sub(desc_ch.revoked_content_digests.len());
+    let mut avail_pending_dig = MAX_PENDING_QUARANTINE_REVOCATIONS
+        .saturating_sub(desc_ch.pending_quarantined_digests.len());
+    let mut primary_digests = Vec::new();
+    let mut pending_digests = Vec::new();
+    for digest in extra_digests {
+        if desc_ch.revoked_content_digests.contains(digest) {
+            continue;
+        }
+        if avail_dig > 0 {
+            primary_digests.push(*digest);
+            avail_dig -= 1;
+        } else {
+            overflowed = true;
+            if !desc_ch.pending_quarantined_digests.contains(digest) && avail_pending_dig > 0 {
+                pending_digests.push(*digest);
+                avail_pending_dig -= 1;
+            }
+        }
+    }
+
+    PreparedDescendantRevocations {
+        primary_artifacts,
+        pending_artifacts,
+        primary_digests,
+        pending_digests,
+        quarantined: overflowed,
+    }
+}
+
 fn check_revocation_union_bounds(
     existing_artifacts: &BTreeSet<String>,
     extra_artifacts: &BTreeSet<String>,
@@ -2171,14 +2242,15 @@ pub fn promote_channel_pointer_with_archive(
         &channel.revoked_content_digests,
         &propagated_revoked_digests,
     )?;
+    let mut prepared_descendants: BTreeMap<String, PreparedDescendantRevocations> = BTreeMap::new();
     for desc_id in &descendants {
         if let Some(desc_ch) = channels.get(desc_id) {
-            check_revocation_union_bounds(
-                &desc_ch.revoked_artifacts,
+            let prepared = prepare_descendant_revocation_update(
+                desc_ch,
                 &propagated_revoked,
-                &desc_ch.revoked_content_digests,
                 &propagated_revoked_digests,
-            )?;
+            );
+            prepared_descendants.insert(desc_id.clone(), prepared);
         }
     }
     let promoted_floor = snap.catalog_sequence;
@@ -2203,12 +2275,21 @@ pub fn promote_channel_pointer_with_archive(
     affected.push(channel_id.to_owned());
     for desc_id in descendants {
         if let Some(desc_ch) = channels.get_mut(&desc_id) {
-            desc_ch
-                .revoked_artifacts
-                .extend(propagated_revoked.iter().cloned());
-            desc_ch
-                .revoked_content_digests
-                .extend(propagated_revoked_digests.iter().copied());
+            if let Some(prepared) = prepared_descendants.remove(&desc_id) {
+                desc_ch.revoked_artifacts.extend(prepared.primary_artifacts);
+                desc_ch
+                    .pending_quarantined_artifacts
+                    .extend(prepared.pending_artifacts);
+                desc_ch
+                    .revoked_content_digests
+                    .extend(prepared.primary_digests);
+                desc_ch
+                    .pending_quarantined_digests
+                    .extend(prepared.pending_digests);
+                if prepared.quarantined {
+                    desc_ch.revocation_quarantined = true;
+                }
+            }
             let (next_floor, next_digest) = core::cmp::max_by_key(
                 (
                     desc_ch.inherited_sequence_floor,
@@ -2881,21 +2962,22 @@ pub fn rotate_channel_revocation_epoch_with_archive(
                 desc_ch.observed_sequence_evicted_through = next_evicted_through;
             }
 
-            if check_revocation_union_bounds(
-                &desc_ch.revoked_artifacts,
+            let prepared = prepare_descendant_revocation_update(
+                desc_ch,
                 &compacted_artifacts,
-                &desc_ch.revoked_content_digests,
                 &compacted_digests,
-            )
-            .is_ok()
-            {
-                desc_ch
-                    .revoked_artifacts
-                    .extend(compacted_artifacts.iter().cloned());
-                desc_ch
-                    .revoked_content_digests
-                    .extend(compacted_digests.iter().copied());
-            } else {
+            );
+            desc_ch.revoked_artifacts.extend(prepared.primary_artifacts);
+            desc_ch
+                .pending_quarantined_artifacts
+                .extend(prepared.pending_artifacts);
+            desc_ch
+                .revoked_content_digests
+                .extend(prepared.primary_digests);
+            desc_ch
+                .pending_quarantined_digests
+                .extend(prepared.pending_digests);
+            if prepared.quarantined {
                 desc_ch.revocation_quarantined = true;
             }
             affected.push(desc_id);
@@ -2903,4 +2985,56 @@ pub fn rotate_channel_revocation_epoch_with_archive(
     }
     affected.sort();
     Ok(affected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_descendant_revocation_update_respects_pending_quarantine_remaining_budget()
+    -> Result<(), PatchError> {
+        let mut ch = ReleaseChannel::new("chan-desc-budget", TenantId::from_bytes([0x61; 16]), 0)?;
+        for idx in 0..MAX_CHANNEL_REVOKED_ARTIFACTS {
+            let _ = ch.revoked_artifacts.insert(format!("rev-art-{idx}"));
+        }
+        for idx in 0..(MAX_PENDING_QUARANTINE_REVOCATIONS - 1) {
+            let _ = ch
+                .pending_quarantined_artifacts
+                .insert(format!("pend-art-{idx}"));
+        }
+        for idx in 0..MAX_CHANNEL_REVOKED_CONTENT_DIGESTS {
+            let mut bytes = [0u8; 32];
+            bytes[0..8].copy_from_slice(&(idx as u64).to_be_bytes());
+            bytes[31] = 0x01;
+            let _ = ch
+                .revoked_content_digests
+                .insert(Sha256Digest::from_bytes(bytes));
+        }
+        for idx in 0..(MAX_PENDING_QUARANTINE_REVOCATIONS - 1) {
+            let mut bytes = [0u8; 32];
+            bytes[0..8].copy_from_slice(&(idx as u64).to_be_bytes());
+            bytes[31] = 0x02;
+            let _ = ch
+                .pending_quarantined_digests
+                .insert(Sha256Digest::from_bytes(bytes));
+        }
+
+        let extra_artifacts = BTreeSet::from([
+            String::from("overflow-art-1"),
+            String::from("overflow-art-2"),
+        ]);
+        let extra_digests = BTreeSet::from([
+            Sha256Digest::from_bytes([0xAA; 32]),
+            Sha256Digest::from_bytes([0xBB; 32]),
+        ]);
+
+        let prepared = prepare_descendant_revocation_update(&ch, &extra_artifacts, &extra_digests);
+        assert!(prepared.quarantined);
+        assert!(prepared.primary_artifacts.is_empty());
+        assert!(prepared.primary_digests.is_empty());
+        assert_eq!(prepared.pending_artifacts.len(), 1);
+        assert_eq!(prepared.pending_digests.len(), 1);
+        Ok(())
+    }
 }

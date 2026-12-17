@@ -5686,8 +5686,8 @@ fn channel_revocation_sets_enforce_bounds_and_id_syntax_atomically() -> Result<(
     let existing_digest = Sha256Digest::from_bytes([0u8; 32]);
     assert!(cascade_content_digest_revocation(&mut channels, "parent", existing_digest).is_ok());
 
-    // promote_channel_pointer rejects a snapshot carrying a new revoked artifact when a
-    // descendant channel would exceed MAX_CHANNEL_REVOKED_ARTIFACTS, leaving channels intact.
+    // promote_channel_pointer quarantines a saturated descendant channel rather than allowing
+    // descendant saturation to DoS-block parent promotion.
     let mut revoked_art = sample_artifact("brand-new-revoked-art", "openssl", "1.0.1", 1_000);
     revoked_art.revoked = true;
     revoked_art.content_digest = Sha256Digest::from_bytes([0xFD; 32]);
@@ -5698,23 +5698,45 @@ fn channel_revocation_sets_enforce_bounds_and_id_syntax_atomically() -> Result<(
     snap.catalog_digest = compute_catalog_snapshot_digest(&snap)?;
     let verified_snap = verify_snapshot(snap)?;
 
-    let before_promote = channels.clone();
+    let mut quarantine_channels = channels.clone();
     assert_eq!(
-        promote_channel_pointer(&mut channels, "parent", &verified_snap, 10_000, &[]),
-        Err(PatchError::InvalidField {
-            field: "revoked_artifacts"
-        })
+        promote_channel_pointer(
+            &mut quarantine_channels,
+            "parent",
+            &verified_snap,
+            10_000,
+            &[],
+        ),
+        Ok(vec![String::from("child"), String::from("parent")])
     );
-    assert_eq!(channels, before_promote);
+    assert!(
+        quarantine_channels["parent"]
+            .revoked_artifacts()
+            .contains("brand-new-revoked-art")
+    );
+    assert!(quarantine_channels["child"].is_revocation_quarantined());
+    assert!(
+        quarantine_channels["child"]
+            .pending_quarantined_artifacts()
+            .contains("brand-new-revoked-art")
+    );
 
-    // Root channel itself at exact cap allows idempotent re-revocation of already-present
-    // artifact IDs and content digests, and rejects brand-new ones.
+    // Root channel itself at exact cap rejects a snapshot carrying a brand-new revoked artifact
+    // atomically without mutating channels, while allowing idempotent re-revocations.
     let child_arts = channels["child"].revoked_artifacts.clone();
     let child_digs = channels["child"].revoked_content_digests.clone();
     if let Some(parent_ch) = channels.get_mut("parent") {
         parent_ch.revoked_artifacts = child_arts;
         parent_ch.revoked_content_digests = child_digs;
     }
+    let before_root_promote = channels.clone();
+    assert_eq!(
+        promote_channel_pointer(&mut channels, "parent", &verified_snap, 10_000, &[]),
+        Err(PatchError::InvalidField {
+            field: "revoked_artifacts"
+        })
+    );
+    assert_eq!(channels, before_root_promote);
     assert!(cascade_revocation(&mut channels, "parent", "rev-0000").is_ok());
     assert_eq!(
         cascade_revocation(&mut channels, "parent", "brand-new-root-rev"),
@@ -12817,6 +12839,281 @@ fn observed_sequence_eviction_watermark_blocks_evicted_sequence_equivocation()
         ReleaseChannel::restore(bad_zero_state, &t),
         Err(PatchError::InvalidField {
             field: "observed_sequence_evicted_through",
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn descendant_revocation_overflow_quarantines_child_without_blocking_parent_promotion_or_rotation()
+-> Result<(), PatchError> {
+    let t = tenant();
+    let now = 50_000_i64;
+    let mk_revoked_art = |id: &str, seed: u8| ArtifactEntry {
+        artifact_id: id.to_owned(),
+        name: String::from("openssl"),
+        version: String::from("1.0.0"),
+        kind: UpdateKind::OsPackage,
+        severity: UpdateSeverity::Critical,
+        content_digest: Sha256Digest::from_bytes([seed; 32]),
+        published_at_secs: 1_000,
+        release_age_policy_secs: 0,
+        requires_reboot: false,
+        applicable_os_families: BTreeSet::from([String::from("linux")]),
+        dependencies: Vec::new(),
+        supersedes: Vec::new(),
+        revoked: true,
+    };
+
+    // 1. Child has 1 slot left in both primary sets; parent promotes a snapshot with 2 new
+    //    revoked artifacts/digests -> 1 enters primary, 1 spills into pending quarantine, child is
+    //    quarantined, and parent promotion succeeds cleanly.
+    let near_full_arts: BTreeSet<String> = (0..(MAX_CHANNEL_REVOKED_ARTIFACTS - 1))
+        .map(|i| format!("child-art-{i:04}"))
+        .collect();
+    let near_full_digs: BTreeSet<Sha256Digest> = (0..(MAX_CHANNEL_REVOKED_CONTENT_DIGESTS - 1))
+        .map(|i| {
+            let mut b = [0u8; 32];
+            b[..4].copy_from_slice(&(i as u32).to_be_bytes());
+            b[4] = 0x51;
+            Sha256Digest::from_bytes(b)
+        })
+        .collect();
+    let parent_ch = ReleaseChannel::new("parent", t.clone(), 0)?;
+    let child_state = ReleaseChannelState {
+        channel_id: String::from("child"),
+        tenant_id: t.clone(),
+        pinned_snapshot_id: String::new(),
+        pinned_catalog_digest: None,
+        pinned_catalog_sequence: 0,
+        inherited_sequence_floor: 0,
+        inherited_sequence_floor_digest: None,
+        min_release_age_secs: 0,
+        parent_channel_id: Some(String::from("parent")),
+        revoked_artifacts: near_full_arts,
+        revoked_content_digests: near_full_digs,
+        pending_quarantined_artifacts: BTreeSet::new(),
+        pending_quarantined_digests: BTreeSet::new(),
+        revocation_epoch: 0,
+        revocation_quarantined: false,
+        observed_sequence_digests: BTreeMap::new(),
+        observed_sequence_evicted_through: 0,
+        revocation_archive_checkpoint: None,
+    };
+    let mut channels = BTreeMap::from([
+        (String::from("parent"), parent_ch),
+        (
+            String::from("child"),
+            ReleaseChannel::restore(child_state, &t)?,
+        ),
+    ]);
+
+    let mut snap1 = build_snapshot(vec![
+        mk_revoked_art("parent-rev-a", 0xA1),
+        mk_revoked_art("parent-rev-b", 0xA2),
+    ])?;
+    snap1.snapshot_id = String::from("snap-parent-1");
+    snap1.catalog_sequence = 1;
+    snap1.catalog_digest = compute_catalog_snapshot_digest(&snap1)?;
+    let verified1 = verify_snapshot(snap1)?;
+
+    let updated = promote_channel_pointer(&mut channels, "parent", &verified1, now, &[])?;
+    assert_eq!(updated, vec![String::from("child"), String::from("parent")]);
+    assert!(
+        channels["parent"]
+            .revoked_artifacts()
+            .contains("parent-rev-a")
+    );
+    assert!(
+        channels["parent"]
+            .revoked_artifacts()
+            .contains("parent-rev-b")
+    );
+    assert!(channels["child"].is_revocation_quarantined());
+    assert_eq!(
+        channels["child"].revoked_artifacts().len(),
+        MAX_CHANNEL_REVOKED_ARTIFACTS
+    );
+    assert_eq!(
+        channels["child"].revoked_content_digests().len(),
+        MAX_CHANNEL_REVOKED_CONTENT_DIGESTS
+    );
+    assert_eq!(channels["child"].pending_quarantined_artifacts().len(), 1);
+    assert_eq!(channels["child"].pending_quarantined_digests().len(), 1);
+
+    // 2. Even when child's pending quarantine buffers are ALSO completely full, BOTH parent
+    //    promotion and parent revocation-epoch rotation MUST succeed without DoS-blocking parent.
+    let full_arts: BTreeSet<String> = (0..MAX_CHANNEL_REVOKED_ARTIFACTS)
+        .map(|i| format!("full-art-{i:04}"))
+        .collect();
+    let full_pending_arts: BTreeSet<String> = (0..MAX_PENDING_QUARANTINE_REVOCATIONS)
+        .map(|i| format!("pend-art-{i:04}"))
+        .collect();
+    let full_digs: BTreeSet<Sha256Digest> = (0..MAX_CHANNEL_REVOKED_CONTENT_DIGESTS)
+        .map(|i| {
+            let mut b = [0u8; 32];
+            b[..4].copy_from_slice(&(i as u32).to_be_bytes());
+            b[4] = 0x61;
+            Sha256Digest::from_bytes(b)
+        })
+        .collect();
+    let full_pending_digs: BTreeSet<Sha256Digest> = (0..MAX_PENDING_QUARANTINE_REVOCATIONS)
+        .map(|i| {
+            let mut b = [0u8; 32];
+            b[..4].copy_from_slice(&(i as u32).to_be_bytes());
+            b[4] = 0x62;
+            Sha256Digest::from_bytes(b)
+        })
+        .collect();
+    let sat_child_state = ReleaseChannelState {
+        channel_id: String::from("child"),
+        tenant_id: t.clone(),
+        pinned_snapshot_id: String::new(),
+        pinned_catalog_digest: None,
+        pinned_catalog_sequence: 0,
+        inherited_sequence_floor: 0,
+        inherited_sequence_floor_digest: None,
+        min_release_age_secs: 0,
+        parent_channel_id: Some(String::from("parent")),
+        revoked_artifacts: full_arts,
+        revoked_content_digests: full_digs,
+        pending_quarantined_artifacts: full_pending_arts,
+        pending_quarantined_digests: full_pending_digs,
+        revocation_epoch: 0,
+        revocation_quarantined: true,
+        observed_sequence_digests: BTreeMap::new(),
+        observed_sequence_evicted_through: 0,
+        revocation_archive_checkpoint: None,
+    };
+    let mut sat_channels = BTreeMap::from([
+        (
+            String::from("parent"),
+            ReleaseChannel::new("parent", t.clone(), 0)?,
+        ),
+        (
+            String::from("child"),
+            ReleaseChannel::restore(sat_child_state, &t)?,
+        ),
+    ]);
+
+    let mut snap_sat_1 = build_snapshot(vec![mk_revoked_art("parent-sat-1", 0xB1)])?;
+    snap_sat_1.snapshot_id = String::from("snap-sat-1");
+    snap_sat_1.catalog_sequence = 1;
+    snap_sat_1.catalog_digest = compute_catalog_snapshot_digest(&snap_sat_1)?;
+    let verified_sat_1 = verify_snapshot(snap_sat_1)?;
+
+    promote_channel_pointer(&mut sat_channels, "parent", &verified_sat_1, now, &[])?;
+    assert!(
+        sat_channels["parent"]
+            .revoked_artifacts()
+            .contains("parent-sat-1")
+    );
+    assert!(sat_channels["child"].is_revocation_quarantined());
+    assert_eq!(
+        sat_channels["child"].pending_quarantined_artifacts().len(),
+        MAX_PENDING_QUARANTINE_REVOCATIONS
+    );
+    assert_eq!(
+        sat_channels["child"].pending_quarantined_digests().len(),
+        MAX_PENDING_QUARANTINE_REVOCATIONS
+    );
+
+    let mut snap_sat_2 = build_snapshot(vec![mk_revoked_art("parent-sat-2", 0xB2)])?;
+    snap_sat_2.snapshot_id = String::from("snap-sat-2");
+    snap_sat_2.catalog_sequence = 2;
+    snap_sat_2.catalog_digest = compute_catalog_snapshot_digest(&snap_sat_2)?;
+    let verified_sat_2 = verify_snapshot(snap_sat_2)?;
+
+    let archive = InMemoryDurableRevocationArchive::new("archive-sat")?;
+    rotate_channel_revocation_epoch_with_archive(
+        &mut sat_channels,
+        "parent",
+        &verified_sat_2,
+        now,
+        &[],
+        &BTreeSet::from([String::from("parent-sat-1")]),
+        &BTreeSet::from([Sha256Digest::from_bytes([0xB1; 32])]),
+        Some(&archive),
+    )?;
+    assert_eq!(sat_channels["parent"].revocation_epoch(), 1);
+    assert!(
+        sat_channels["parent"]
+            .revoked_artifacts()
+            .contains("parent-sat-2")
+    );
+    assert!(sat_channels["child"].is_revocation_quarantined());
+    assert_eq!(
+        sat_channels["child"].pending_quarantined_artifacts().len(),
+        MAX_PENDING_QUARANTINE_REVOCATIONS
+    );
+    assert_eq!(
+        sat_channels["child"].pending_quarantined_digests().len(),
+        MAX_PENDING_QUARANTINE_REVOCATIONS
+    );
+    Ok(())
+}
+
+#[test]
+fn emergency_waiver_invalid_signature_fails_before_shared_key_check() -> Result<(), PatchError> {
+    let t = tenant();
+    let approver_a = principal("sec-approver-a")?;
+    let approver_b = principal("sec-approver-b")?;
+    let shared_keys = signer_keys("shared-key", 0x91);
+    let waiver = EmergencyAgeWaiver {
+        tenant_id: t.clone(),
+        channel_id: String::from("prod"),
+        snapshot_id: String::from("snap-waiver-order"),
+        catalog_digest: Sha256Digest::from_bytes([0x21; 32]),
+        artifact_id: String::from("pkg-sec"),
+        content_digest: Sha256Digest::from_bytes([0x22; 32]),
+        approver_a: approver_a.clone(),
+        approver_b: approver_b.clone(),
+        justification: String::from("urgent zero-day patch"),
+        issued_at_secs: 1_000,
+        expires_at_secs: 5_000,
+    };
+    let payload = encode_emergency_waiver_payload(&waiver)?;
+    let valid_env = sign_envelope(
+        SignatureDomain::PatchEmergencyAgeWaiver,
+        payload,
+        &shared_keys,
+    );
+    let mut bad_env = valid_env.clone();
+    if let Some(comp) = bad_env.components.first_mut() {
+        comp.signature[0] ^= 0xff;
+    }
+    let auth = [
+        AuthorizedSigner {
+            tenant_id: &t,
+            principal_id: &approver_a,
+            purpose: SignerPurpose::EmergencyAgeWaiver,
+            trusted_keys: &shared_keys,
+        },
+        AuthorizedSigner {
+            tenant_id: &t,
+            principal_id: &approver_b,
+            purpose: SignerPurpose::EmergencyAgeWaiver,
+            trusted_keys: &shared_keys,
+        },
+    ];
+    let verifier = DeterministicPatchVerifier;
+    let crypto = test_crypto_context(&verifier);
+
+    // Invalid signature on approver A or approver B must fail cryptographically before leaking
+    // whether the two approvers happen to share a key in the roster.
+    assert!(matches!(
+        VerifiedEmergencyAgeWaiver::verify(waiver.clone(), &bad_env, &valid_env, &auth, &crypto),
+        Err(PatchError::CryptoPolicy(_))
+    ));
+    assert!(matches!(
+        VerifiedEmergencyAgeWaiver::verify(waiver.clone(), &valid_env, &bad_env, &auth, &crypto),
+        Err(PatchError::CryptoPolicy(_))
+    ));
+    // Once both signatures are cryptographically valid, shared keys are still rejected fail-closed.
+    assert_eq!(
+        VerifiedEmergencyAgeWaiver::verify(waiver, &valid_env, &valid_env, &auth, &crypto),
+        Err(PatchError::InvalidEmergencyWaiver {
+            reason: "dual approvers must not share cryptographic keys",
         })
     );
     Ok(())
