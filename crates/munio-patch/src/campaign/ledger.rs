@@ -447,6 +447,7 @@ pub struct EndpointExecutionLedger {
         BTreeMap<(TenantId, String, String), (u64, Sha256Digest, String)>,
     pub(super) revision_digests: BTreeMap<(TenantId, String, u64), (Sha256Digest, Sha256Digest)>,
     pub(super) campaign_authority: BTreeMap<(TenantId, String, u64), CampaignAuthorityState>,
+    pub(super) deferred_retirement_authority_keys: BTreeSet<(TenantId, String, u64)>,
     pub(super) authority_tenant_counts: BTreeMap<TenantId, usize>,
     pub(super) durable_succeeded: BTreeSet<EndpointTargetKey>,
     pub(super) endpoint_execution_ordinals: BTreeMap<EndpointTargetKey, u32>,
@@ -487,6 +488,10 @@ impl fmt::Debug for EndpointExecutionLedger {
             )
             .field("revision_digests_len", &self.revision_digests.len())
             .field("campaign_authority_len", &self.campaign_authority.len())
+            .field(
+                "deferred_retirement_authority_keys_len",
+                &self.deferred_retirement_authority_keys.len(),
+            )
             .field(
                 "retired_campaigns_len",
                 &self.retired_high_water_marks.len(),
@@ -563,6 +568,7 @@ impl Default for EndpointExecutionLedger {
             active_by_campaign_endpoint: BTreeMap::new(),
             revision_digests: BTreeMap::new(),
             campaign_authority: BTreeMap::new(),
+            deferred_retirement_authority_keys: BTreeSet::new(),
             authority_tenant_counts: BTreeMap::new(),
             durable_succeeded: BTreeSet::new(),
             endpoint_execution_ordinals: BTreeMap::new(),
@@ -711,6 +717,7 @@ impl EndpointExecutionLedger {
             active_by_campaign_endpoint: BTreeMap::new(),
             revision_digests: BTreeMap::new(),
             campaign_authority: BTreeMap::new(),
+            deferred_retirement_authority_keys: BTreeSet::new(),
             authority_tenant_counts: BTreeMap::new(),
             durable_succeeded: BTreeSet::new(),
             endpoint_execution_ordinals: BTreeMap::new(),
@@ -1208,11 +1215,11 @@ impl EndpointExecutionLedger {
         self.revision_digests
             .entry(key.clone())
             .or_insert((campaign.content_digest(), campaign.structural_digest()));
-        if self
+        let inserted_new = self
             .campaign_authority
-            .insert(key, next_authority)
-            .is_none()
-        {
+            .insert(key.clone(), next_authority)
+            .is_none();
+        if inserted_new {
             *self
                 .authority_tenant_counts
                 .entry(tenant_id.clone())
@@ -1220,6 +1227,7 @@ impl EndpointExecutionLedger {
         }
         match check {
             SafetyStopRetirementCheck::Verified { observed_hwm } => {
+                self.deferred_retirement_authority_keys.remove(&key);
                 let _ = self.persist_reclaimed_watermark_if_room(
                     &tenant_id,
                     campaign.campaign_id(),
@@ -1229,6 +1237,9 @@ impl EndpointExecutionLedger {
             SafetyStopRetirementCheck::AnchorLookupFailed {
                 observed_hwm: Some(hwm),
             } => {
+                if inserted_new {
+                    self.deferred_retirement_authority_keys.insert(key);
+                }
                 let outcome = self.persist_reclaimed_watermark_if_room(
                     &tenant_id,
                     campaign.campaign_id(),
@@ -1240,24 +1251,112 @@ impl EndpointExecutionLedger {
                 }
             }
             SafetyStopRetirementCheck::AnchorLookupFailed { observed_hwm: None } => {
+                if inserted_new {
+                    self.deferred_retirement_authority_keys.insert(key);
+                }
                 self.deferred_watermark_observations =
                     self.deferred_watermark_observations.saturating_add(1);
                 self.last_watermark_persistence_outcome =
                     WatermarkPersistenceOutcome::DeferredAnchorLookupFailed;
             }
             SafetyStopRetirementCheck::ArchiveLookupFailed => {
+                if inserted_new {
+                    self.deferred_retirement_authority_keys.insert(key);
+                }
                 self.deferred_watermark_observations =
                     self.deferred_watermark_observations.saturating_add(1);
                 self.last_watermark_persistence_outcome =
                     WatermarkPersistenceOutcome::DeferredArchiveLookupFailed;
             }
             SafetyStopRetirementCheck::ArchiveRegressionObserved => {
+                if inserted_new {
+                    self.deferred_retirement_authority_keys.insert(key);
+                }
                 self.deferred_watermark_observations =
                     self.deferred_watermark_observations.saturating_add(1);
                 self.last_watermark_persistence_outcome =
                     WatermarkPersistenceOutcome::DeferredArchiveRegressionObserved;
             }
         }
+    }
+
+    /// Number of campaign-authority bindings admitted during degraded archive or durable-anchor
+    /// safety-stop execution that are still awaiting post-recovery retirement reconciliation via
+    /// [`Self::reconcile_deferred_safety_stop_bindings`].
+    #[must_use]
+    pub fn deferred_safety_stop_binding_count(&self) -> usize {
+        self.deferred_retirement_authority_keys.len()
+    }
+
+    /// Reconcile campaign-authority bindings inserted while a safety-stop (`pause_in_ledger` or
+    /// `halt_in_ledger`) operated through a retired-campaign archive or durable-anchor outage.
+    ///
+    /// Queries the effective retired high-water mark (local markers, durable floor anchor, and
+    /// retired campaign archive) for every pending deferred binding before mutating any state.
+    /// Bindings whose revision is confirmed retired (`revision <= effective_hwm`) are evicted from
+    /// `campaign_authority` (restoring per-tenant authority quota and removing their
+    /// `revision_digests` entry), while bindings confirmed active (`revision > effective_hwm` or
+    /// no retirement recorded) remain enforced as safety-stop bindings and are cleared from the
+    /// deferred queue. Returns the number of retired bindings evicted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError::RetiredCampaignArchiveFailed`] without modifying any binding if the
+    /// retired-campaign archive or durable floor anchor still fails verification or reports a
+    /// regression.
+    pub fn reconcile_deferred_safety_stop_bindings(&mut self) -> Result<usize, PatchError> {
+        if self.deferred_retirement_authority_keys.is_empty() {
+            return Ok(0);
+        }
+        struct DeferredReconciliationDecision {
+            key: (TenantId, String, u64),
+            is_retired: bool,
+            archived_hwm: Option<u64>,
+        }
+
+        let mut decisions: Vec<DeferredReconciliationDecision> =
+            Vec::with_capacity(self.deferred_retirement_authority_keys.len());
+        for key in &self.deferred_retirement_authority_keys {
+            let (tenant_id, campaign_id, revision) = key;
+            let (effective_hwm, archived_hwm) =
+                self.read_effective_retired_high_water_mark(tenant_id, campaign_id)?;
+            let is_retired = effective_hwm.is_some_and(|hwm| *revision <= hwm);
+            decisions.push(DeferredReconciliationDecision {
+                key: key.clone(),
+                is_retired,
+                archived_hwm,
+            });
+        }
+
+        let mut evicted = 0usize;
+        for DeferredReconciliationDecision {
+            key,
+            is_retired,
+            archived_hwm,
+        } in decisions
+        {
+            let (tenant_id, campaign_id, _revision) = &key;
+            let _ = self.persist_reclaimed_watermark_if_room(tenant_id, campaign_id, archived_hwm);
+            self.deferred_retirement_authority_keys.remove(&key);
+            if is_retired {
+                if self.campaign_authority.remove(&key).is_some() {
+                    evicted = evicted.saturating_add(1);
+                    if let Some(count) = self.authority_tenant_counts.get_mut(tenant_id) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            self.authority_tenant_counts.remove(tenant_id);
+                        }
+                    }
+                }
+                // Keys only enter `deferred_retirement_authority_keys` when newly inserted into
+                // `campaign_authority` without prior records/reservations, and any subsequent
+                // verified delivery or admission clears the deferred flag. Therefore a confirmed
+                // retired deferred key cannot be referenced by execution records, tombstones, or
+                // campaign reservations, so its `revision_digests` entry is safe to evict directly.
+                self.revision_digests.remove(&key);
+            }
+        }
+        Ok(evicted)
     }
 
     /// Monotonically synchronize `campaign`'s authoritative epoch, progress generation, active
@@ -1566,12 +1665,20 @@ impl EndpointExecutionLedger {
 
         let auth_keys: Vec<(TenantId, String, u64)> = self
             .campaign_authority
-            .range(rev_start..=rev_end)
+            .range(rev_start.clone()..=rev_end.clone())
             .map(|(k, _)| k.clone())
             .collect();
         let removed_auth = auth_keys.len();
         for key in auth_keys {
             self.campaign_authority.remove(&key);
+        }
+        let deferred_keys: Vec<(TenantId, String, u64)> = self
+            .deferred_retirement_authority_keys
+            .range(rev_start..=rev_end)
+            .cloned()
+            .collect();
+        for key in deferred_keys {
+            self.deferred_retirement_authority_keys.remove(&key);
         }
         if removed_auth != 0
             && let Some(count) = self.authority_tenant_counts.get_mut(tenant_id)

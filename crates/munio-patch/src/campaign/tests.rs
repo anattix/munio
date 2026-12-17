@@ -11222,6 +11222,9 @@ fn durable_anchor_generation_advance_partial_offload_and_floor_coverage_boundari
         {
             self.inner.export_tenant_floors(tenant_id)
         }
+        fn list_sealed_tenants(&self) -> Result<BTreeSet<TenantId>, PatchError> {
+            self.inner.list_sealed_tenants()
+        }
         fn seal_reclaimed_floors(
             &self,
             tenant_id: &TenantId,
@@ -12119,6 +12122,10 @@ impl DurableRetiredFloorAnchor for FaultyDurableFloorAnchor {
         Ok(Some((cp, floors)))
     }
 
+    fn list_sealed_tenants(&self) -> Result<BTreeSet<TenantId>, PatchError> {
+        self.inner.list_sealed_tenants()
+    }
+
     fn seal_reclaimed_floors(
         &self,
         tenant_id: &TenantId,
@@ -12815,6 +12822,9 @@ fn durable_floor_anchor_fault_injection_and_boundary_coverage() -> Result<(), Pa
             )?;
             Ok(Some((cp, floors)))
         }
+        fn list_sealed_tenants(&self) -> Result<BTreeSet<TenantId>, PatchError> {
+            self.inner.list_sealed_tenants()
+        }
         fn seal_reclaimed_floors(
             &self,
             tenant_id: &TenantId,
@@ -13110,6 +13120,9 @@ fn durable_anchor_rejects_forged_digests_dishonest_point_reads_and_accepts_multi
                 cp.history_digest = Sha256Digest::from_bytes([0xAD; 32]);
             }
             Ok(Some((cp, floors)))
+        }
+        fn list_sealed_tenants(&self) -> Result<BTreeSet<TenantId>, PatchError> {
+            self.inner.list_sealed_tenants()
         }
         fn seal_reclaimed_floors(
             &self,
@@ -13572,6 +13585,10 @@ fn anchor_coverage_pins_checkpoint_before_discarding_local_continuity() -> Resul
             self.inner.export_tenant_floors(tenant_id)
         }
 
+        fn list_sealed_tenants(&self) -> Result<BTreeSet<TenantId>, PatchError> {
+            self.inner.list_sealed_tenants()
+        }
+
         fn seal_reclaimed_floors(
             &self,
             tenant_id: &TenantId,
@@ -13790,6 +13807,10 @@ fn verified_anchor_floor_cache_avoids_repeated_full_exports_while_catching_rollb
         ) -> Result<Option<ExportedTenantFloors>, PatchError> {
             self.export_calls.fetch_add(1, Ordering::SeqCst);
             self.inner.export_tenant_floors(tenant_id)
+        }
+
+        fn list_sealed_tenants(&self) -> Result<BTreeSet<TenantId>, PatchError> {
+            self.inner.list_sealed_tenants()
         }
 
         fn seal_reclaimed_floors(
@@ -14573,6 +14594,10 @@ fn observed_anchor_checkpoints_survive_clone_and_floor_cache_eviction_on_read_on
             tenant_id: &TenantId,
         ) -> Result<Option<ExportedTenantFloors>, PatchError> {
             self.inner.export_tenant_floors(tenant_id)
+        }
+
+        fn list_sealed_tenants(&self) -> Result<BTreeSet<TenantId>, PatchError> {
+            self.inner.list_sealed_tenants()
         }
 
         fn seal_reclaimed_floors(
@@ -16022,5 +16047,469 @@ fn reclaim_retired_campaign_cleans_only_matching_execution_ordinals()
             reason: "missing t_b camp-a retry",
         })?;
     assert_eq!(rec_tb1.retry_ordinal, 2);
+    Ok(())
+}
+
+#[test]
+fn migrate_durable_floor_anchor_transfers_externally_sealed_tenants() -> Result<(), PatchError> {
+    struct ListFaultAnchor {
+        inner: InMemoryDurableRetiredFloorAnchor,
+        fail_list: std::sync::atomic::AtomicBool,
+        extra_missing_tenant: std::sync::Mutex<Option<TenantId>>,
+        override_checkpoint: std::sync::Mutex<Option<(TenantId, DurableFloorAnchorCheckpoint)>>,
+    }
+    impl DurableRetiredFloorAnchor for ListFaultAnchor {
+        fn anchor_id(&self) -> &str {
+            self.inner.anchor_id()
+        }
+        fn anchor_checkpoint(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<DurableFloorAnchorCheckpoint>, PatchError> {
+            if let Ok(guard) = self.override_checkpoint.lock()
+                && let Some((ref target, ref cp)) = *guard
+                && target == tenant_id
+            {
+                return Ok(Some(cp.clone()));
+            }
+            self.inner.anchor_checkpoint(tenant_id)
+        }
+        fn verify_checkpoint_continuity(
+            &self,
+            tenant_id: &TenantId,
+            expected: &DurableFloorAnchorCheckpoint,
+        ) -> Result<bool, PatchError> {
+            self.inner.verify_checkpoint_continuity(tenant_id, expected)
+        }
+        fn anchored_floor(
+            &self,
+            tenant_id: &TenantId,
+            campaign_id: &str,
+        ) -> Result<Option<u64>, PatchError> {
+            self.inner.anchored_floor(tenant_id, campaign_id)
+        }
+        fn export_tenant_floors(
+            &self,
+            tenant_id: &TenantId,
+        ) -> Result<Option<ExportedTenantFloors>, PatchError> {
+            self.inner.export_tenant_floors(tenant_id)
+        }
+        fn list_sealed_tenants(&self) -> Result<BTreeSet<TenantId>, PatchError> {
+            if self.fail_list.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(PatchError::RetiredCampaignArchiveFailed {
+                    reason: "injected tenant listing error",
+                });
+            }
+            let mut tenants = self.inner.list_sealed_tenants()?;
+            if let Ok(guard) = self.extra_missing_tenant.lock()
+                && let Some(ref extra) = *guard
+            {
+                tenants.insert(extra.clone());
+            }
+            Ok(tenants)
+        }
+        fn seal_reclaimed_floors(
+            &self,
+            tenant_id: &TenantId,
+            entries: &[(String, u64)],
+        ) -> Result<DurableFloorAnchorCheckpoint, PatchError> {
+            self.inner.seal_reclaimed_floors(tenant_id, entries)
+        }
+    }
+
+    let t_local = TenantId::from_bytes([0x61; 16]);
+    let t_external = TenantId::from_bytes([0x62; 16]);
+    let t_ghost = TenantId::from_bytes([0x63; 16]);
+    let digest = default_content_digest();
+
+    // Case 1: Fresh ledger with zero locally tracked checkpoints migrates a shared anchor that
+    // already holds externally sealed floors for `t_external`.
+    let shared_src = Arc::new(ListFaultAnchor {
+        inner: InMemoryDurableRetiredFloorAnchor::with_anchor_id("anchor-shared-src")?,
+        fail_list: std::sync::atomic::AtomicBool::new(false),
+        extra_missing_tenant: std::sync::Mutex::new(None),
+        override_checkpoint: std::sync::Mutex::new(None),
+    });
+    let real_ext_cp = shared_src
+        .inner
+        .seal_reclaimed_floors(&t_external, &[(String::from("camp-ext"), 7)])?;
+    let archive = Arc::new(TestRetiredArchive::new());
+    archive.insert(t_external.clone(), "camp-ext", 7);
+
+    let mut fresh_ledger = EndpointExecutionLedger::new()
+        .with_retired_campaign_archive(Arc::clone(&archive) as Arc<dyn RetiredCampaignArchive>)?
+        .with_durable_floor_anchor(Arc::clone(&shared_src) as Arc<dyn DurableRetiredFloorAnchor>)?;
+
+    // Listing error fails closed without cutting over.
+    shared_src
+        .fail_list
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let dst_empty_mig = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
+        "anchor-shared-dst",
+    )?);
+    assert_eq!(
+        fresh_ledger.migrate_durable_floor_anchor(
+            Arc::clone(&dst_empty_mig) as Arc<dyn DurableRetiredFloorAnchor>
+        ),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "source durable retired floor anchor tenant listing failed",
+        })
+    );
+    shared_src
+        .fail_list
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // Listed tenant with missing checkpoint fails closed.
+    if let Ok(mut guard) = shared_src.extra_missing_tenant.lock() {
+        *guard = Some(t_ghost);
+    }
+    assert_eq!(
+        fresh_ledger.migrate_durable_floor_anchor(
+            Arc::clone(&dst_empty_mig) as Arc<dyn DurableRetiredFloorAnchor>
+        ),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "source durable retired floor anchor omitted checkpoint for listed sealed tenant",
+        })
+    );
+    if let Ok(mut guard) = shared_src.extra_missing_tenant.lock() {
+        *guard = None;
+    }
+
+    // Externally sealed tenant with valid checkpoint but mismatched anchor_id fails closed.
+    let mut wrong_id_cp = real_ext_cp.clone();
+    wrong_id_cp.anchor_id = String::from("wrong-anchor-id");
+    if let Ok(mut guard) = shared_src.override_checkpoint.lock() {
+        *guard = Some((t_external.clone(), wrong_id_cp));
+    }
+    assert_eq!(
+        fresh_ledger.migrate_durable_floor_anchor(
+            Arc::clone(&dst_empty_mig) as Arc<dyn DurableRetiredFloorAnchor>
+        ),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "source durable retired floor anchor reported invalid checkpoint",
+        })
+    );
+
+    // Externally sealed tenant with matching anchor_id but invalid checkpoint (generation == 0)
+    // also fails closed.
+    let mut invalid_gen_cp = real_ext_cp;
+    invalid_gen_cp.generation = 0;
+    if let Ok(mut guard) = shared_src.override_checkpoint.lock() {
+        *guard = Some((t_external.clone(), invalid_gen_cp));
+    }
+    assert_eq!(
+        fresh_ledger.migrate_durable_floor_anchor(
+            Arc::clone(&dst_empty_mig) as Arc<dyn DurableRetiredFloorAnchor>
+        ),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "source durable retired floor anchor reported invalid checkpoint",
+        })
+    );
+    if let Ok(mut guard) = shared_src.override_checkpoint.lock() {
+        *guard = None;
+    }
+
+    // Same anchor_id is rejected even when no local checkpoints are pinned.
+    assert_eq!(
+        fresh_ledger.migrate_durable_floor_anchor(
+            Arc::clone(&shared_src) as Arc<dyn DurableRetiredFloorAnchor>
+        ),
+        Err(PatchError::InvalidField { field: "anchor_id" })
+    );
+
+    // Clean migration copies `t_external` into `dst_empty_mig` and enforces it after cutover.
+    fresh_ledger.migrate_durable_floor_anchor(
+        Arc::clone(&dst_empty_mig) as Arc<dyn DurableRetiredFloorAnchor>
+    )?;
+    assert_eq!(
+        dst_empty_mig.anchored_floor(&t_external, "camp-ext")?,
+        Some(7)
+    );
+    assert!(
+        fresh_ledger
+            .durable_floor_anchor_checkpoint(&t_external)
+            .is_none()
+    );
+
+    // Archive regression for `t_external` is now caught against `dst_empty_mig` after cutover.
+    archive.insert(t_external.clone(), "camp-ext", 3);
+    let regressed_camp =
+        build_active_campaign_with_params("camp-ext", 5, t_external.clone(), digest, &["ep-1"])?;
+    assert_eq!(
+        fresh_ledger.validate_campaign_capacity(&regressed_camp, 1),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired campaign archive regressed below confirmed reclaimed high-water mark",
+        })
+    );
+    // Once the archive matches the migrated floor (7), presenting revision 5 is rejected as retired.
+    archive.insert(t_external.clone(), "camp-ext", 7);
+    assert_eq!(
+        fresh_ledger.validate_campaign_capacity(&regressed_camp, 1),
+        Err(PatchError::CampaignRevisionRetired {
+            campaign_id: String::from("camp-ext"),
+            presented_revision: 5,
+            retired_high_water_mark: 7,
+        })
+    );
+
+    // Case 2: Ledger with max_anchored_tenants == 1 and 1 locally pinned tenant (`t_local`)
+    // migrates BOTH `t_local` and externally sealed `t_external` without tripping local capacity.
+    let src2 = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
+        "anchor-mixed-src",
+    )?);
+    let _ = src2.seal_reclaimed_floors(&t_external, &[(String::from("camp-ext-2"), 4)])?;
+    let archive2 = Arc::new(TestRetiredArchive::new());
+    archive2.insert(t_local.clone(), "camp-loc", 2);
+    archive2.insert(t_external.clone(), "camp-ext-2", 4);
+    let mut mixed_ledger = EndpointExecutionLedger::new()
+        .with_max_anchored_tenants(1)?
+        .with_retired_campaign_archive(Arc::clone(&archive2) as Arc<dyn RetiredCampaignArchive>)?
+        .with_durable_floor_anchor(Arc::clone(&src2) as Arc<dyn DurableRetiredFloorAnchor>)?;
+    mixed_ledger.record_retired_revision_high_water_mark(t_local.clone(), "camp-loc", 2)?;
+    let _ = mixed_ledger
+        .reclaim_archived_retired_markers(&[(t_local.clone(), String::from("camp-loc"))])?;
+    let _ = mixed_ledger.offload_reclaimed_watermarks_to_durable_anchor(&[(
+        t_local.clone(),
+        String::from("camp-loc"),
+    )])?;
+
+    let dst2 = Arc::new(InMemoryDurableRetiredFloorAnchor::with_anchor_id(
+        "anchor-mixed-dst",
+    )?);
+    mixed_ledger
+        .migrate_durable_floor_anchor(Arc::clone(&dst2) as Arc<dyn DurableRetiredFloorAnchor>)?;
+    assert_eq!(dst2.anchored_floor(&t_local, "camp-loc")?, Some(2));
+    assert_eq!(dst2.anchored_floor(&t_external, "camp-ext-2")?, Some(4));
+    assert_eq!(mixed_ledger.anchored_tenant_count(), 1);
+    assert_eq!(
+        mixed_ledger
+            .durable_floor_anchor_checkpoint(&t_local)
+            .map(|cp| cp.anchor_id.as_str()),
+        Some("anchor-mixed-dst")
+    );
+    Ok(())
+}
+
+#[test]
+fn reconcile_deferred_safety_stop_bindings_evicts_retired_and_preserves_active()
+-> Result<(), PatchError> {
+    let t = TenantId::from_bytes([0x77; 16]);
+    let digest = default_content_digest();
+    let archive = Arc::new(TestRetiredArchive::new());
+    let anchor = Arc::new(FaultyDurableFloorAnchor::new("anchor-reconcile")?);
+
+    // Pre-retire `camp-old` rev 3 in archive (not in local ledger RAM) so a fresh ledger must
+    // consult the archive to know rev 3 is retired.
+    archive.insert(t.clone(), "camp-old", 3);
+    // Pre-retire `camp-anchored` rev 5 in both archive and durable anchor.
+    archive.insert(t.clone(), "camp-anchored", 5);
+    let _ = anchor
+        .inner
+        .seal_reclaimed_floors(&t, &[(String::from("camp-anchored"), 5)])?;
+
+    let mut ledger = EndpointExecutionLedger::new()
+        .with_campaign_authority_limits(4, 3)?
+        .with_retired_campaign_archive(Arc::clone(&archive) as Arc<dyn RetiredCampaignArchive>)?
+        .with_durable_floor_anchor(Arc::clone(&anchor) as Arc<dyn DurableRetiredFloorAnchor>)?;
+
+    // No-op when nothing is deferred.
+    assert_eq!(ledger.deferred_safety_stop_binding_count(), 0);
+    assert_eq!(ledger.reconcile_deferred_safety_stop_bindings()?, 0);
+
+    // Outage: archive fails lookups; safety stops succeed for both a retired revision (`camp-old`
+    // rev 3) and a genuinely active revision (`camp-live` rev 1), queuing both as deferred.
+    archive.set_fail(true);
+    let mut c_old = build_active_campaign_with_params("camp-old", 3, t.clone(), digest, &["ep-1"])?;
+    let mut c_live =
+        build_active_campaign_with_params("camp-live", 1, t.clone(), digest, &["ep-1"])?;
+    let _ = c_old.halt_in_ledger(&mut ledger, 1_500, NONCE_A.to_owned())?;
+    let _ = c_live.halt_in_ledger(&mut ledger, 1_501, NONCE_B.to_owned())?;
+    assert_eq!(ledger.deferred_safety_stop_binding_count(), 2);
+    assert_eq!(ledger.tenant_campaign_authority_count(&t), 2);
+
+    // Anchor outage while archive reads succeed also queues deferred binding when anchor lookup
+    // fails for `camp-anchored` rev 4 (archive temporarily regressed to rev 2 while anchor holds 5).
+    archive.set_fail(false);
+    archive.insert(t.clone(), "camp-anchored", 2);
+    anchor.set_faults(AnchorFaults {
+        fail_anchored_floor: true,
+        ..AnchorFaults::default()
+    });
+    let mut c_anchored =
+        build_active_campaign_with_params("camp-anchored", 4, t.clone(), digest, &["ep-1"])?;
+    let _ = c_anchored.pause_in_ledger(&mut ledger, 1_502, NONCE_C.to_owned())?;
+    assert_eq!(ledger.deferred_safety_stop_binding_count(), 3);
+    assert_eq!(ledger.tenant_campaign_authority_count(&t), 3);
+
+    // Reconciling while anchor is still broken fails closed without mutating any binding.
+    assert!(matches!(
+        ledger.reconcile_deferred_safety_stop_bindings(),
+        Err(PatchError::RetiredCampaignArchiveFailed { .. })
+    ));
+    assert_eq!(ledger.deferred_safety_stop_binding_count(), 3);
+    assert_eq!(ledger.tenant_campaign_authority_count(&t), 3);
+
+    // Reconciling while archive is still regressed below anchor (2 < 5) also fails closed.
+    anchor.set_faults(AnchorFaults::default());
+    assert_eq!(
+        ledger.reconcile_deferred_safety_stop_bindings(),
+        Err(PatchError::RetiredCampaignArchiveFailed {
+            reason: "durable retired campaign archive regressed below confirmed reclaimed high-water mark",
+        })
+    );
+    assert_eq!(ledger.deferred_safety_stop_binding_count(), 3);
+
+    // Once both archive and anchor recover cleanly, reconcile evicts the 2 retired bindings
+    // (`camp-old` rev 3 and `camp-anchored` rev 4), restores per-tenant authority quota, and
+    // preserves the confirmed-active safety-stop binding (`camp-live` rev 1).
+    archive.insert(t.clone(), "camp-anchored", 5);
+    let evicted = ledger.reconcile_deferred_safety_stop_bindings()?;
+    assert_eq!(evicted, 2);
+    assert_eq!(ledger.deferred_safety_stop_binding_count(), 0);
+    assert_eq!(ledger.tenant_campaign_authority_count(&t), 1);
+
+    // The active campaign's safety-stop halt remains enforced against stale pre-halt clones.
+    let stale_live =
+        build_active_campaign_with_params("camp-live", 1, t.clone(), digest, &["ep-1"])?;
+    assert!(matches!(
+        ledger.validate_campaign_capacity(&stale_live, 1),
+        Err(PatchError::StaleCampaignEpoch { .. } | PatchError::InvalidCampaignState { .. })
+    ));
+
+    // A fresh active campaign now fits comfortably inside the restored per-tenant authority quota.
+    let fresh_camp = build_active_campaign_with_params("camp-fresh", 1, t, digest, &["ep-1"])?;
+    assert_eq!(ledger.validate_campaign_capacity(&fresh_camp, 1)?, 1);
+    Ok(())
+}
+
+#[test]
+fn reconcile_deferred_safety_stop_bindings_prunes_only_unreferenced_revision_digests()
+-> Result<(), PatchError> {
+    let t1 = TenantId::from_bytes([0x11; 16]);
+    let t2 = TenantId::from_bytes([0x22; 16]);
+    let digest = default_content_digest();
+    let target_key = (t1.clone(), String::from("camp-a"), 1u64);
+
+    // Neighbor cases: an active execution record OR reservation for a different revision,
+    // different campaign, or different tenant must NOT prevent pruning `(t1, "camp-a", 1)` from
+    // `revision_digests` upon retirement reconciliation.
+    for use_reservation in [false, true] {
+        for (neighbor_tenant, neighbor_camp, neighbor_rev) in [
+            (t1.clone(), "camp-a", 2u64),
+            (t1.clone(), "camp-b", 1u64),
+            (t2.clone(), "camp-a", 1u64),
+        ] {
+            let archive = Arc::new(TestRetiredArchive::new());
+            let mut ledger = EndpointExecutionLedger::new().with_retired_campaign_archive(
+                Arc::clone(&archive) as Arc<dyn RetiredCampaignArchive>,
+            )?;
+            let neighbor = build_active_campaign_with_params(
+                neighbor_camp,
+                neighbor_rev,
+                neighbor_tenant,
+                digest,
+                &["ep-1"],
+            )?;
+            if use_reservation {
+                let _ = ledger.admit_campaign(&neighbor, 1)?;
+            } else {
+                let _ = ledger.record_delivery(
+                    &neighbor,
+                    "ep-1",
+                    "k-neighbor",
+                    neighbor.epoch(),
+                    EndpointExecutionState::Queued,
+                )?;
+            }
+
+            let neighbor_key = (
+                neighbor.tenant_id().clone(),
+                neighbor.campaign_id().to_owned(),
+                neighbor.revision(),
+            );
+            archive.insert(t1.clone(), "camp-a", 1);
+            archive.set_fail(true);
+            let mut retired_target =
+                build_active_campaign_with_params("camp-a", 1, t1.clone(), digest, &["ep-1"])?;
+            let _ = retired_target.halt_in_ledger(&mut ledger, 1_500, NONCE_A.to_owned())?;
+            assert!(ledger.revision_digests.contains_key(&target_key));
+
+            archive.set_fail(false);
+            assert_eq!(ledger.reconcile_deferred_safety_stop_bindings()?, 1);
+            assert!(
+                !ledger.revision_digests.contains_key(&target_key),
+                "unrelated neighbor should not keep retired target revision_digests entry alive"
+            );
+            assert!(
+                ledger.revision_digests.contains_key(&neighbor_key),
+                "reconciling retired target must preserve unrelated neighbor revision_digests"
+            );
+        }
+    }
+
+    // Verified-activation cases: once `(t1, "camp-a", 1)` is verified active and backed by a live
+    // execution record, compacted terminal tombstone, or campaign reservation, its deferred
+    // binding is cleared and its `revision_digests` entry remains intact across reconciliation.
+    #[derive(Clone, Copy)]
+    enum RetentionMode {
+        Record,
+        Tombstone,
+        Reservation,
+    }
+    for mode in [
+        RetentionMode::Record,
+        RetentionMode::Tombstone,
+        RetentionMode::Reservation,
+    ] {
+        let archive = Arc::new(TestRetiredArchive::new());
+        let mut ledger = EndpointExecutionLedger::new().with_retired_campaign_archive(
+            Arc::clone(&archive) as Arc<dyn RetiredCampaignArchive>,
+        )?;
+        archive.set_fail(true);
+        let mut target =
+            build_active_campaign_with_params("camp-a", 1, t1.clone(), digest, &["ep-1"])?;
+        let _ = target.pause_in_ledger(&mut ledger, 1_500, NONCE_A.to_owned())?;
+        assert_eq!(ledger.deferred_safety_stop_binding_count(), 1);
+
+        archive.set_fail(false);
+        target.activate_in_ledger(&mut ledger)?;
+        assert_eq!(ledger.deferred_safety_stop_binding_count(), 0);
+        match mode {
+            RetentionMode::Record => {
+                let _ = ledger.record_delivery(
+                    &target,
+                    "ep-1",
+                    "k-live",
+                    target.epoch(),
+                    EndpointExecutionState::Queued,
+                )?;
+            }
+            RetentionMode::Tombstone => {
+                for state in [
+                    EndpointExecutionState::Queued,
+                    EndpointExecutionState::Dispatched,
+                    EndpointExecutionState::Applying,
+                    EndpointExecutionState::VerifiedSucceeded,
+                ] {
+                    let _ =
+                        ledger.record_delivery(&target, "ep-1", "k-done", target.epoch(), state)?;
+                }
+                assert_eq!(ledger.compact_terminal_records_for_tenant(&t1), 1);
+                assert!(ledger.records.is_empty());
+                assert_eq!(ledger.tombstone_count(), 1);
+            }
+            RetentionMode::Reservation => {
+                let _ = ledger.admit_campaign(&target, 1)?;
+                assert!(ledger.records.is_empty());
+                assert_eq!(ledger.tombstone_count(), 0);
+            }
+        }
+
+        assert_eq!(ledger.reconcile_deferred_safety_stop_bindings()?, 0);
+        assert!(
+            ledger.revision_digests.contains_key(&target_key),
+            "verified active revision_digests entry must be preserved"
+        );
+    }
     Ok(())
 }

@@ -348,6 +348,17 @@ pub trait DurableRetiredFloorAnchor: Send + Sync {
         tenant_id: &TenantId,
     ) -> Result<Option<ExportedTenantFloors>, PatchError>;
 
+    /// Return the set of all tenants currently sealed in this durable floor anchor.
+    ///
+    /// Used during [`EndpointExecutionLedger::migrate_durable_floor_anchor`] so tenants sealed by
+    /// external instances or not yet observed locally are also exported, verified, and migrated
+    /// before cutover.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError`] if the anchor cannot be queried; callers fail closed.
+    fn list_sealed_tenants(&self) -> Result<BTreeSet<TenantId>, PatchError>;
+
     /// Atomically seal `(campaign_id, floor)` continuity floors for `tenant_id` (taking
     /// `max(existing, floor)` per key) and return the strictly incremented, hash-chained
     /// [`DurableFloorAnchorCheckpoint`].
@@ -547,6 +558,16 @@ impl DurableRetiredFloorAnchor for InMemoryDurableRetiredFloorAnchor {
             }
         }
         Ok(Some((cp, tenant_floors)))
+    }
+
+    fn list_sealed_tenants(&self) -> Result<BTreeSet<TenantId>, PatchError> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| PatchError::RetiredCampaignArchiveFailed {
+                reason: "durable retired floor anchor lock poisoned",
+            })?;
+        Ok(guard.checkpoints.keys().cloned().collect())
     }
 
     fn seal_reclaimed_floors(
@@ -1301,36 +1322,39 @@ impl EndpointExecutionLedger {
     }
 
     /// Explicitly migrate all sealed tenant continuity floors from the currently attached
-    /// [`DurableRetiredFloorAnchor`] to `new_anchor` (which must carry a distinct `anchor_id`),
-    /// exporting and verifying source floor state digests, sealing them in bounded batches into
-    /// `new_anchor`, verifying destination state digests and per-key floor coverage, and only then
-    /// switching the ledger atomically to `new_anchor`.
+    /// [`DurableRetiredFloorAnchor`] (including both locally tracked/observed tenants and every
+    /// additional tenant reported by [`DurableRetiredFloorAnchor::list_sealed_tenants`]) to
+    /// `new_anchor` (which must carry a distinct `anchor_id`), exporting and verifying source floor
+    /// state digests, sealing them in bounded batches into `new_anchor`, verifying destination
+    /// state digests and per-key floor coverage, and only then switching the ledger atomically to
+    /// `new_anchor`.
     ///
     /// # Errors
     ///
-    /// Returns [`PatchError::InvalidField`] if `new_anchor.anchor_id()` is invalid or matches an
-    /// already-recorded checkpoint's `anchor_id`, or
+    /// Returns [`PatchError::InvalidField`] if `new_anchor.anchor_id()` is invalid or matches the
+    /// current anchor's or an already-recorded checkpoint's `anchor_id`, or
     /// [`PatchError::RetiredCampaignArchiveFailed`] without modifying this ledger if no source
-    /// anchor is attached for sealed tenants, source export/continuity verification fails, sealing
-    /// into `new_anchor` fails, or post-migration destination verification fails.
+    /// anchor is attached for sealed tenants, source tenant enumeration or export/continuity
+    /// verification fails, sealing into `new_anchor` fails, or post-migration destination
+    /// verification fails.
     pub fn migrate_durable_floor_anchor(
         &mut self,
         new_anchor: Arc<dyn DurableRetiredFloorAnchor>,
     ) -> Result<(), PatchError> {
         validate_floor_anchor_id(new_anchor.anchor_id())?;
         let effective_checkpoints = self.effective_anchor_checkpoints()?;
-        if effective_checkpoints.is_empty() {
-            self.verified_anchor_floor_cache
-                .replace_observed_checkpoints(&BTreeMap::new(), self.max_anchored_tenants)?;
-            self.durable_floor_anchor = Some(new_anchor);
-            return Ok(());
-        }
         if effective_checkpoints.len() > self.max_anchored_tenants {
             return Err(PatchError::ExecutionLedgerCapacityExceeded {
                 max_entries: self.max_anchored_tenants,
             });
         }
         let Some(current_anchor) = self.durable_floor_anchor.as_ref().map(Arc::clone) else {
+            if effective_checkpoints.is_empty() {
+                self.verified_anchor_floor_cache
+                    .replace_observed_checkpoints(&BTreeMap::new(), self.max_anchored_tenants)?;
+                self.durable_floor_anchor = Some(new_anchor);
+                return Ok(());
+            }
             return Err(PatchError::RetiredCampaignArchiveFailed {
                 reason: "current durable retired floor anchor required before migration",
             });
@@ -1338,25 +1362,67 @@ impl EndpointExecutionLedger {
         if new_anchor.anchor_id() == current_anchor.anchor_id() {
             return Err(PatchError::InvalidField { field: "anchor_id" });
         }
-
-        // Export and verify every sealed or observed tenant from the source anchor without mutating.
-        let mut source_plan: Vec<(
-            TenantId,
-            BTreeMap<String, u64>,
-            Option<DurableFloorAnchorCheckpoint>,
-        )> = Vec::with_capacity(effective_checkpoints.len());
-        for (tenant_id, expected_cp) in &effective_checkpoints {
-            if new_anchor.anchor_id() == expected_cp.anchor_id {
-                return Err(PatchError::InvalidField { field: "anchor_id" });
+        let source_tenants = current_anchor.list_sealed_tenants().map_err(|_| {
+            PatchError::RetiredCampaignArchiveFailed {
+                reason: "source durable retired floor anchor tenant listing failed",
             }
-            let verified_src_cp = verify_anchor_against_expected_checkpoint(
-                current_anchor.as_ref(),
-                tenant_id,
-                expected_cp,
-            )?;
+        })?;
+        let mut all_tenants: BTreeSet<TenantId> = effective_checkpoints.keys().cloned().collect();
+        all_tenants.extend(source_tenants);
+        if all_tenants.is_empty() {
+            self.verified_anchor_floor_cache
+                .replace_observed_checkpoints(&BTreeMap::new(), self.max_anchored_tenants)?;
+            self.durable_floor_anchor = Some(new_anchor);
+            return Ok(());
+        }
+
+        struct TenantMigrationPlan {
+            tenant_id: TenantId,
+            src_floors: BTreeMap<String, u64>,
+            existing_dst_cp: Option<DurableFloorAnchorCheckpoint>,
+            locally_tracked: bool,
+        }
+
+        // Export and verify every sealed tenant (locally tracked or externally sealed on the
+        // source anchor) without mutating this ledger.
+        let mut source_plan: Vec<TenantMigrationPlan> = Vec::with_capacity(all_tenants.len());
+        for tenant_id in all_tenants {
+            let (verified_src_cp, locally_tracked) = if let Some(expected_cp) =
+                effective_checkpoints.get(&tenant_id)
+            {
+                if new_anchor.anchor_id() == expected_cp.anchor_id {
+                    return Err(PatchError::InvalidField { field: "anchor_id" });
+                }
+                let cp = verify_anchor_against_expected_checkpoint(
+                    current_anchor.as_ref(),
+                    &tenant_id,
+                    expected_cp,
+                )?;
+                (cp, true)
+            } else {
+                let actual_opt = current_anchor.anchor_checkpoint(&tenant_id).map_err(|_| {
+                    PatchError::RetiredCampaignArchiveFailed {
+                        reason: "source durable retired floor anchor checkpoint lookup failed",
+                    }
+                })?;
+                let Some(actual_cp) = actual_opt else {
+                    return Err(PatchError::RetiredCampaignArchiveFailed {
+                        reason: "source durable retired floor anchor omitted checkpoint for listed sealed tenant",
+                    });
+                };
+                if actual_cp.validate().is_err()
+                    || actual_cp.anchor_id != current_anchor.anchor_id()
+                {
+                    return Err(PatchError::RetiredCampaignArchiveFailed {
+                        reason: "source durable retired floor anchor reported invalid checkpoint",
+                    });
+                }
+                verify_checkpoint_step_digest(&tenant_id, None, &actual_cp)?;
+                (actual_cp, false)
+            };
             let (_, src_floors) = verify_exported_tenant_floors(
                 current_anchor.as_ref(),
-                tenant_id,
+                &tenant_id,
                 &verified_src_cp,
             )?;
             if src_floors.is_empty() {
@@ -1364,7 +1430,7 @@ impl EndpointExecutionLedger {
                     reason: "source durable retired floor anchor exported empty floor map for sealed tenant",
                 });
             }
-            let existing_dst_cp = new_anchor.anchor_checkpoint(tenant_id).map_err(|_| {
+            let existing_dst_cp = new_anchor.anchor_checkpoint(&tenant_id).map_err(|_| {
                 PatchError::RetiredCampaignArchiveFailed {
                     reason: "destination durable retired floor anchor checkpoint lookup failed",
                 }
@@ -1375,15 +1441,26 @@ impl EndpointExecutionLedger {
                         reason: "destination durable retired floor anchor reported invalid checkpoint",
                     });
                 }
-                verify_checkpoint_step_digest(tenant_id, None, dst_cp)?;
+                verify_checkpoint_step_digest(&tenant_id, None, dst_cp)?;
             }
-            source_plan.push((tenant_id.clone(), src_floors, existing_dst_cp));
+            source_plan.push(TenantMigrationPlan {
+                tenant_id,
+                src_floors,
+                existing_dst_cp,
+                locally_tracked,
+            });
         }
 
         // Seal into destination in bounded chunks and verify complete post-seal state.
         let mut migrated_checkpoints: BTreeMap<TenantId, DurableFloorAnchorCheckpoint> =
             BTreeMap::new();
-        for (tenant_id, src_floors, mut running_cp) in source_plan {
+        for TenantMigrationPlan {
+            tenant_id,
+            src_floors,
+            existing_dst_cp: mut running_cp,
+            locally_tracked,
+        } in source_plan
+        {
             let entries: Vec<(String, u64)> = src_floors
                 .iter()
                 .map(|(cid, &floor)| (cid.clone(), floor))
@@ -1446,7 +1523,9 @@ impl EndpointExecutionLedger {
                     });
                 }
             }
-            migrated_checkpoints.insert(tenant_id, exported_cp);
+            if locally_tracked {
+                migrated_checkpoints.insert(tenant_id, exported_cp);
+            }
         }
 
         // Cut over ledger state atomically.
@@ -1481,11 +1560,22 @@ impl EndpointExecutionLedger {
     /// the anchor confirms strict monotonic checkpoint advancement, cryptographic continuity, and
     /// readable floors `>= floor` for every sealed key.
     ///
+    /// Offloading commits tenant by tenant in deterministic [`TenantId`] order after pre-verifying
+    /// all involved tenants' existing checkpoints and capacity bounds. If an error occurs on a
+    /// subsequent tenant after an earlier tenant has already been sealed and post-verified on the
+    /// durable anchor, the earlier tenant's sealed checkpoint and reclaimed-watermark removals
+    /// remain durably committed while the failing tenant and all remaining tenants keep their
+    /// local `reclaimed_watermarks` entries untouched, making retries idempotent.
+    ///
     /// # Errors
     ///
-    /// Returns [`PatchError::RetiredCampaignArchiveFailed`] if no durable floor anchor is
-    /// configured, if anchor checkpoint verification fails, if sealing fails or does not strictly
-    /// advance checkpoint generation, or if post-seal verification fails.
+    /// Returns [`PatchError::ExecutionLedgerCapacityExceeded`] if tracking the involved tenants
+    /// would exceed [`Self::max_anchored_tenants`], or [`PatchError::RetiredCampaignArchiveFailed`]
+    /// if no durable floor anchor is configured, if anchor checkpoint verification fails, if
+    /// sealing fails or does not strictly advance checkpoint generation, or if post-seal
+    /// verification fails. On multi-tenant failures after one or more tenants have already
+    /// committed, callers can safely retry with the same `keys` (already-offloaded keys are skipped
+    /// as no-ops).
     pub fn offload_reclaimed_watermarks_to_durable_anchor(
         &mut self,
         keys: &[(TenantId, String)],

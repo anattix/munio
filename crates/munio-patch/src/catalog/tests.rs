@@ -736,6 +736,7 @@ fn channel_promotion_and_cascading_revocation_work_across_hierarchy() -> Result<
             revocation_epoch: 0,
             revocation_quarantined: false,
             observed_sequence_digests: BTreeMap::new(),
+            observed_sequence_evicted_through: 0,
             revocation_archive_checkpoint: None,
         },
     );
@@ -867,6 +868,7 @@ fn eligibility_enforces_pinned_snapshot_and_recursive_dependency_closure() -> Re
         revocation_epoch: 0,
         revocation_quarantined: false,
         observed_sequence_digests: BTreeMap::new(),
+        observed_sequence_evicted_through: 0,
         revocation_archive_checkpoint: None,
     };
     let mut ep = EndpointPatchProfile {
@@ -1936,6 +1938,7 @@ fn anti_rollback_freshness_expiry_and_cross_schema_confusion_fail_closed() -> Re
         revocation_epoch: 0,
         revocation_quarantined: false,
         observed_sequence_digests: BTreeMap::new(),
+        observed_sequence_evicted_through: 0,
         revocation_archive_checkpoint: None,
     };
     let mut ch_map = BTreeMap::from([(String::from("prod"), ch.clone())]);
@@ -2786,6 +2789,7 @@ fn catalog_boundary_validation_version_rule_guards_and_sla_publication_edge()
         revocation_epoch: 0,
         revocation_quarantined: false,
         observed_sequence_digests: BTreeMap::new(),
+        observed_sequence_evicted_through: 0,
         revocation_archive_checkpoint: None,
     };
     let ch_map = BTreeMap::from([(String::from("prod"), ch.clone())]);
@@ -4414,6 +4418,8 @@ fn hierarchy_inheritance_tombstone_cascade_revoked_supersession_and_anchored_res
     let anchor = ChannelMonotonicAnchor {
         min_sequence_floor: 2,
         min_sequence_floor_digest: Some(snap2_tombstone.snapshot().catalog_digest),
+        min_own_catalog_sequence: 0,
+        min_own_catalog_digest: None,
         min_revocation_epoch: 0,
         required_revoked_artifacts: BTreeSet::from([String::from("pkg-sup")]),
         required_revoked_content_digests: BTreeSet::from([art_sup.content_digest]),
@@ -4464,6 +4470,7 @@ fn hierarchy_inheritance_tombstone_cascade_revoked_supersession_and_anchored_res
             revocation_epoch: 0,
             revocation_quarantined: false,
             observed_sequence_digests: BTreeMap::new(),
+            observed_sequence_evicted_through: 0,
             revocation_archive_checkpoint: None,
         },
     )]);
@@ -5125,6 +5132,8 @@ fn equal_sequence_digest_equivocation_and_content_digest_revocation_fail_closed(
     let wrong_digest_anchor = ChannelMonotonicAnchor {
         min_sequence_floor: 2,
         min_sequence_floor_digest: Some(snap2_equiv_v.snapshot().catalog_digest),
+        min_own_catalog_sequence: 0,
+        min_own_catalog_digest: None,
         min_revocation_epoch: 0,
         required_revoked_artifacts: BTreeSet::new(),
         required_revoked_content_digests: BTreeSet::new(),
@@ -5157,6 +5166,8 @@ fn equal_sequence_digest_equivocation_and_content_digest_revocation_fail_closed(
     let digest_anchor = ChannelMonotonicAnchor {
         min_sequence_floor: 3,
         min_sequence_floor_digest: Some(snap3_tomb.snapshot().catalog_digest),
+        min_own_catalog_sequence: 0,
+        min_own_catalog_digest: None,
         min_revocation_epoch: 0,
         required_revoked_artifacts: BTreeSet::from([String::from("pkg-v2")]),
         required_revoked_content_digests: BTreeSet::from([a2.content_digest]),
@@ -5572,6 +5583,7 @@ fn channel_revocation_sets_enforce_bounds_and_id_syntax_atomically() -> Result<(
         revocation_epoch: 0,
         revocation_quarantined: false,
         observed_sequence_digests: BTreeMap::new(),
+        observed_sequence_evicted_through: 0,
         revocation_archive_checkpoint: None,
     };
     assert!(ReleaseChannel::restore(base_state.clone(), &t).is_ok());
@@ -6314,6 +6326,7 @@ fn emergency_revocation_quarantine_capacity_warnings_and_revocation_epoch_rotati
         revocation_epoch: 1,
         revocation_quarantined: true,
         observed_sequence_digests: BTreeMap::new(),
+        observed_sequence_evicted_through: 0,
         revocation_archive_checkpoint: None,
     };
     let mut q_map = BTreeMap::from([(
@@ -6371,6 +6384,8 @@ fn emergency_revocation_quarantine_capacity_warnings_and_revocation_epoch_rotati
     let epoch_anchor = ChannelMonotonicAnchor {
         min_sequence_floor: 2,
         min_sequence_floor_digest: Some(snap2.snapshot().catalog_digest),
+        min_own_catalog_sequence: 0,
+        min_own_catalog_digest: None,
         min_revocation_epoch: 2,
         required_revoked_artifacts: retained_arts,
         required_revoked_content_digests: retained_digs,
@@ -6763,6 +6778,7 @@ fn revocation_warning_flags_rotation_boundaries_waiver_start_and_offline_sequenc
             revocation_epoch: 0,
             revocation_quarantined: false,
             observed_sequence_digests: BTreeMap::new(),
+            observed_sequence_evicted_through: 0,
             revocation_archive_checkpoint: None,
         },
         &t,
@@ -6785,6 +6801,7 @@ fn revocation_warning_flags_rotation_boundaries_waiver_start_and_offline_sequenc
             revocation_epoch: 0,
             revocation_quarantined: true,
             observed_sequence_digests: BTreeMap::new(),
+            observed_sequence_evicted_through: 0,
             revocation_archive_checkpoint: None,
         },
         &t,
@@ -6950,6 +6967,7 @@ fn revocation_warning_flags_rotation_boundaries_waiver_start_and_offline_sequenc
             revocation_epoch: 1,
             revocation_quarantined: true,
             observed_sequence_digests: BTreeMap::new(),
+            observed_sequence_evicted_through: 0,
             revocation_archive_checkpoint: None,
         },
         &t,
@@ -7311,6 +7329,7 @@ fn ancestor_rotation_preserves_descendant_revocations_and_quarantine_across_all_
             revocation_epoch: 0,
             revocation_quarantined: true,
             observed_sequence_digests: BTreeMap::new(),
+            observed_sequence_evicted_through: 0,
             revocation_archive_checkpoint: None,
         },
         &t,
@@ -7765,6 +7784,7 @@ fn offline_bundle_context_debug_and_eligibility_edge_branches() -> Result<(), Pa
         pending_quarantined_digests: BTreeSet::new(),
         revocation_quarantined: false,
         observed_sequence_digests: BTreeMap::new(),
+        observed_sequence_evicted_through: 0,
         revocation_archive_checkpoint: None,
     };
     let mut channels = BTreeMap::from([(channel.channel_id.clone(), channel.clone())]);
@@ -8623,6 +8643,7 @@ fn revocation_rotation_preserves_absent_revocations_accepts_tombstones_and_bound
         revocation_epoch: 0,
         revocation_quarantined: true,
         observed_sequence_digests: BTreeMap::new(),
+        observed_sequence_evicted_through: 0,
         revocation_archive_checkpoint: None,
     };
     let mut tomb_map = BTreeMap::from([(
@@ -8699,6 +8720,7 @@ fn revocation_rotation_preserves_absent_revocations_accepts_tombstones_and_bound
         revocation_epoch: 0,
         revocation_quarantined: true,
         observed_sequence_digests: BTreeMap::new(),
+        observed_sequence_evicted_through: 0,
         revocation_archive_checkpoint: None,
     };
     let mut overflow_map = BTreeMap::from([
@@ -8772,6 +8794,7 @@ fn revocation_rotation_preserves_absent_revocations_accepts_tombstones_and_bound
         revocation_epoch: 0,
         revocation_quarantined: true,
         observed_sequence_digests: BTreeMap::new(),
+        observed_sequence_evicted_through: 0,
         revocation_archive_checkpoint: None,
     };
     let mut room_primary_map = BTreeMap::from([(
@@ -8846,6 +8869,7 @@ fn catalog_identifiers_reject_interior_whitespace_control_and_invisible_unicode(
             revocation_epoch: 0,
             revocation_quarantined: false,
             observed_sequence_digests: BTreeMap::new(),
+            observed_sequence_evicted_through: 0,
             revocation_archive_checkpoint: None,
         };
         assert_eq!(
@@ -8953,6 +8977,16 @@ fn revocation_overflow_recovery_via_durable_archive_across_artifact_ids_and_cont
             }
             Ok(snap)
         }
+
+        fn export_revocations_at_generation(
+            &self,
+            tenant_id: &TenantId,
+            channel_id: &str,
+            generation: u64,
+        ) -> Result<Option<RevocationArchiveSnapshot>, PatchError> {
+            self.inner
+                .export_revocations_at_generation(tenant_id, channel_id, generation)
+        }
     }
 
     let t = tenant();
@@ -8987,6 +9021,7 @@ fn revocation_overflow_recovery_via_durable_archive_across_artifact_ids_and_cont
         revocation_epoch: 0,
         revocation_quarantined: false,
         observed_sequence_digests: BTreeMap::new(),
+        observed_sequence_evicted_through: 0,
         revocation_archive_checkpoint: None,
     };
     let prod_ch = ReleaseChannel::restore(prod_state, &t)?;
@@ -9441,6 +9476,8 @@ fn revocation_overflow_recovery_via_durable_archive_across_artifact_ids_and_cont
     let restore_anchor = ChannelMonotonicAnchor {
         min_sequence_floor: 4,
         min_sequence_floor_digest: Some(snap_clean_4.snapshot().catalog_digest),
+        min_own_catalog_sequence: 0,
+        min_own_catalog_digest: None,
         min_revocation_epoch: 2,
         required_revoked_artifacts: BTreeSet::from([
             evicted_hist_art.clone(),
@@ -9769,6 +9806,8 @@ fn historical_sequence_digest_equivocation_rejected_after_all_live_pins_advance(
     let seq_anchor = ChannelMonotonicAnchor {
         min_sequence_floor: 2,
         min_sequence_floor_digest: Some(snap2.snapshot().catalog_digest),
+        min_own_catalog_sequence: 0,
+        min_own_catalog_digest: None,
         min_revocation_epoch: 0,
         required_revoked_artifacts: BTreeSet::new(),
         required_revoked_content_digests: BTreeSet::new(),
@@ -10150,9 +10189,11 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
             field: "observed_sequence_digests",
         })
     );
+    let mut evicted_through = 0u64;
     assert_eq!(
         super::channel::record_sequence_digest_sliding(
             &mut unprunable_map,
+            &mut evicted_through,
             5_000,
             Some(dig2),
             5_000
@@ -10211,6 +10252,8 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
     let bad_seq_anchor = ChannelMonotonicAnchor {
         min_sequence_floor: 0,
         min_sequence_floor_digest: None,
+        min_own_catalog_sequence: 0,
+        min_own_catalog_digest: None,
         min_revocation_epoch: 0,
         required_revoked_artifacts: BTreeSet::new(),
         required_revoked_content_digests: BTreeSet::new(),
@@ -10228,6 +10271,8 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
     let dropped_cp_anchor = ChannelMonotonicAnchor {
         min_sequence_floor: 0,
         min_sequence_floor_digest: None,
+        min_own_catalog_sequence: 0,
+        min_own_catalog_digest: None,
         min_revocation_epoch: 0,
         required_revoked_artifacts: BTreeSet::new(),
         required_revoked_content_digests: BTreeSet::new(),
@@ -10476,6 +10521,15 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
                 }
                 _ => self.inner.export_revocations(tenant_id, channel_id),
             }
+        }
+        fn export_revocations_at_generation(
+            &self,
+            tenant_id: &TenantId,
+            channel_id: &str,
+            generation: u64,
+        ) -> Result<Option<RevocationArchiveSnapshot>, PatchError> {
+            self.inner
+                .export_revocations_at_generation(tenant_id, channel_id, generation)
         }
     }
 
@@ -10930,6 +10984,15 @@ fn dishonest_archive_generation_bump_and_interrupted_rotation_reconciliation()
             }
             drop(guard);
             self.inner.export_revocations(tenant_id, channel_id)
+        }
+        fn export_revocations_at_generation(
+            &self,
+            tenant_id: &TenantId,
+            channel_id: &str,
+            generation: u64,
+        ) -> Result<Option<RevocationArchiveSnapshot>, PatchError> {
+            self.inner
+                .export_revocations_at_generation(tenant_id, channel_id, generation)
         }
         fn commit_revocations(
             &self,
@@ -11401,6 +11464,8 @@ fn observed_sequence_sliding_window_supports_unbounded_promotions_and_anchored_r
     let anchor_without_eviction_bound = ChannelMonotonicAnchor {
         min_sequence_floor: 4_100,
         min_sequence_floor_digest: Some(seq_last_digest),
+        min_own_catalog_sequence: 0,
+        min_own_catalog_digest: None,
         min_revocation_epoch: 0,
         required_revoked_artifacts: BTreeSet::new(),
         required_revoked_content_digests: BTreeSet::new(),
@@ -11481,17 +11546,33 @@ fn observed_sequence_sliding_window_supports_unbounded_promotions_and_anchored_r
         );
     }
 
-    // Deleting an interior retained entry (10) MUST still fail closed with equivocation.
+    // Deleting an interior retained entry (10) while retaining a non-zero eviction watermark fails
+    // structural restore, and clearing the eviction watermark still fails closed with equivocation.
     let mut hole_state = staging_state.clone();
     hole_state.observed_sequence_digests.remove(&10);
+    assert_eq!(
+        ReleaseChannel::restore_anchored(hole_state.clone(), &t, &anchor_with_evicted),
+        Err(PatchError::InvalidField {
+            field: "observed_sequence_evicted_through",
+        })
+    );
+    hole_state.observed_sequence_evicted_through = 0;
     assert_eq!(
         ReleaseChannel::restore_anchored(hole_state, &t, &anchor_with_evicted),
         Err(PatchError::SequenceDigestEquivocation)
     );
 
-    // Non-full map missing a required sequence < floor (seq 1) MUST still fail closed.
+    // Non-full map missing a required sequence < floor (seq 1) MUST still fail closed whether or
+    // not the eviction watermark is stripped.
     let mut non_full_state = staging_state;
     non_full_state.observed_sequence_digests.remove(&5);
+    assert_eq!(
+        ReleaseChannel::restore_anchored(non_full_state.clone(), &t, &anchor_with_evicted),
+        Err(PatchError::InvalidField {
+            field: "observed_sequence_evicted_through",
+        })
+    );
+    non_full_state.observed_sequence_evicted_through = 0;
     assert_eq!(
         ReleaseChannel::restore_anchored(non_full_state, &t, &anchor_with_evicted),
         Err(PatchError::SequenceDigestEquivocation)
@@ -11868,6 +11949,15 @@ fn sliding_digest_window_preserves_floor_and_rotation_checks_digest_subset_indep
                 return Ok(Some(snap.clone()));
             }
             self.inner.export_revocations(tenant_id, channel_id)
+        }
+        fn export_revocations_at_generation(
+            &self,
+            tenant_id: &TenantId,
+            channel_id: &str,
+            generation: u64,
+        ) -> Result<Option<RevocationArchiveSnapshot>, PatchError> {
+            self.inner
+                .export_revocations_at_generation(tenant_id, channel_id, generation)
         }
         fn commit_revocations(
             &self,
@@ -12296,6 +12386,438 @@ fn observed_sequence_digests_preparation_is_atomic_at_exact_window_capacity()
             child_ch.observed_sequence_digests.get(&2),
             Some(&verified_snap.snapshot().catalog_digest)
         );
+        assert_eq!(child_ch.observed_sequence_evicted_through, 1);
     }
+    Ok(())
+}
+
+#[test]
+fn anchored_restore_enforces_independent_child_own_pinned_catalog_monotonicity()
+-> Result<(), PatchError> {
+    let t = tenant();
+    let mk_verified = |id: &str, seq: u64| -> Result<VerifiedCatalogSnapshot, PatchError> {
+        let mut snap = build_snapshot(vec![sample_artifact(
+            &format!("pkg-{seq}"),
+            "openssl",
+            &format!("1.0.{seq}"),
+            1_000,
+        )])?;
+        snap.snapshot_id = String::from(id);
+        snap.catalog_sequence = seq;
+        snap.catalog_digest = compute_catalog_snapshot_digest(&snap)?;
+        verify_snapshot(snap)
+    };
+
+    let snap2 = mk_verified("snap-2", 2)?;
+    let snap5 = mk_verified("snap-5", 5)?;
+    let snap10 = mk_verified("snap-10", 10)?;
+
+    let canary = ReleaseChannel::new("canary", t.clone(), 0)?;
+    let prod = ReleaseChannel::new_child("prod", &canary, 0)?;
+    let mut channels = BTreeMap::from([
+        (String::from("canary"), canary),
+        (String::from("prod"), prod),
+    ]);
+
+    promote_channel_pointer(&mut channels, "canary", &snap2, 10_000, &[])?;
+    promote_channel_pointer(&mut channels, "prod", &snap2, 10_000, &[])?;
+    let mut channels_before_prod5 = channels.clone();
+    promote_channel_pointer(&mut channels_before_prod5, "canary", &snap10, 10_000, &[])?;
+    let prod_at_2 = channels_before_prod5["prod"].snapshot_state();
+    assert_eq!(prod_at_2.pinned_catalog_sequence, 2);
+    assert_eq!(prod_at_2.inherited_sequence_floor, 10);
+
+    promote_channel_pointer(&mut channels, "canary", &snap5, 10_000, &[])?;
+    promote_channel_pointer(&mut channels, "prod", &snap5, 10_000, &[])?;
+    promote_channel_pointer(&mut channels, "canary", &snap10, 10_000, &[])?;
+    let prod_at_5 = channels["prod"].snapshot_state();
+    assert_eq!(prod_at_5.pinned_catalog_sequence, 5);
+    assert_eq!(prod_at_5.inherited_sequence_floor, 10);
+
+    let anchor_at_5 = ChannelMonotonicAnchor {
+        min_sequence_floor: 10,
+        min_sequence_floor_digest: Some(snap10.snapshot().catalog_digest),
+        min_own_catalog_sequence: 5,
+        min_own_catalog_digest: Some(snap5.snapshot().catalog_digest),
+        min_revocation_epoch: 0,
+        required_revoked_artifacts: BTreeSet::new(),
+        required_revoked_content_digests: BTreeSet::new(),
+        required_sequence_digests: BTreeMap::new(),
+        trusted_evicted_below_sequence: None,
+        min_revocation_archive_checkpoint: None,
+    };
+
+    // Current state at own sequence 5 restores cleanly.
+    assert!(ReleaseChannel::restore_anchored(prod_at_5.clone(), &t, &anchor_at_5).is_ok());
+
+    // Replaying older child state (own sequence 2, inherited floor still 10) must fail closed!
+    assert_eq!(
+        ReleaseChannel::restore_anchored(prod_at_2, &t, &anchor_at_5),
+        Err(PatchError::CatalogSequenceRollback {
+            current_sequence: 5,
+            candidate_sequence: 2,
+        })
+    );
+
+    // Equivocating digest at own sequence 5 must fail closed!
+    let mut wrong_own_anchor = anchor_at_5.clone();
+    wrong_own_anchor.min_own_catalog_digest = Some(munio_crypto::digest::sha256(b"wrong-own-5"));
+    assert_eq!(
+        ReleaseChannel::restore_anchored(prod_at_5.clone(), &t, &wrong_own_anchor),
+        Err(PatchError::SequenceDigestEquivocation)
+    );
+
+    // Anchor with own sequence 0 + non-None digest fails closed with InvalidField; optional digest
+    // with non-zero own sequence succeeds; own sequence > min_sequence_floor fails closed.
+    let mut zero_with_digest = anchor_at_5.clone();
+    zero_with_digest.min_own_catalog_sequence = 0;
+    assert_eq!(
+        ReleaseChannel::restore_anchored(prod_at_5.clone(), &t, &zero_with_digest),
+        Err(PatchError::InvalidField {
+            field: "min_own_catalog_digest",
+        })
+    );
+    let mut optional_digest = anchor_at_5.clone();
+    optional_digest.min_own_catalog_digest = None;
+    assert!(ReleaseChannel::restore_anchored(prod_at_5.clone(), &t, &optional_digest).is_ok());
+    let mut exceeding_floor = anchor_at_5.clone();
+    exceeding_floor.min_own_catalog_sequence = 11;
+    exceeding_floor.min_own_catalog_digest = Some(munio_crypto::digest::sha256(b"seq-11"));
+    assert_eq!(
+        ReleaseChannel::restore_anchored(prod_at_5.clone(), &t, &exceeding_floor),
+        Err(PatchError::InvalidField {
+            field: "min_own_catalog_sequence",
+        })
+    );
+    let mut equal_floor_mismatch = anchor_at_5;
+    equal_floor_mismatch.min_own_catalog_sequence = 10;
+    equal_floor_mismatch.min_own_catalog_digest = Some(snap5.snapshot().catalog_digest);
+    assert_eq!(
+        ReleaseChannel::restore_anchored(prod_at_5, &t, &equal_floor_mismatch),
+        Err(PatchError::SequenceDigestEquivocation)
+    );
+    Ok(())
+}
+
+#[test]
+fn interrupted_rotation_reconciliation_rejects_omitted_archive_only_revocations()
+-> Result<(), PatchError> {
+    let t = tenant();
+    let mk_verified = |id: &str, seq: u64| -> Result<VerifiedCatalogSnapshot, PatchError> {
+        let mut snap = build_snapshot(vec![sample_artifact(
+            &format!("pkg-{seq}"),
+            "openssl",
+            &format!("1.0.{seq}"),
+            1_000,
+        )])?;
+        snap.snapshot_id = String::from(id);
+        snap.catalog_sequence = seq;
+        snap.catalog_digest = compute_catalog_snapshot_digest(&snap)?;
+        verify_snapshot(snap)
+    };
+
+    struct MutatedNextGenArchive {
+        archive_id: String,
+        inner: InMemoryDurableRevocationArchive,
+        override_latest: std::sync::Mutex<Option<RevocationArchiveSnapshot>>,
+        hide_history: std::sync::Mutex<bool>,
+    }
+    impl DurableRevocationArchive for MutatedNextGenArchive {
+        fn archive_id(&self) -> &str {
+            &self.archive_id
+        }
+        fn checkpoint(
+            &self,
+            tenant_id: &TenantId,
+            channel_id: &str,
+        ) -> Result<Option<RevocationArchiveCheckpoint>, PatchError> {
+            if let Ok(guard) = self.override_latest.lock()
+                && let Some(snap) = guard.as_ref()
+            {
+                return Ok(Some(snap.checkpoint.clone()));
+            }
+            self.inner.checkpoint(tenant_id, channel_id)
+        }
+        fn commit_revocations(
+            &self,
+            tenant_id: &TenantId,
+            channel_id: &str,
+            expected_previous: Option<&RevocationArchiveCheckpoint>,
+            artifacts: &BTreeSet<String>,
+            content_digests: &BTreeSet<Sha256Digest>,
+        ) -> Result<RevocationArchiveCheckpoint, PatchError> {
+            self.inner.commit_revocations(
+                tenant_id,
+                channel_id,
+                expected_previous,
+                artifacts,
+                content_digests,
+            )
+        }
+        fn export_revocations(
+            &self,
+            tenant_id: &TenantId,
+            channel_id: &str,
+        ) -> Result<Option<RevocationArchiveSnapshot>, PatchError> {
+            if let Ok(guard) = self.override_latest.lock()
+                && let Some(snap) = guard.as_ref()
+            {
+                return Ok(Some(snap.clone()));
+            }
+            self.inner.export_revocations(tenant_id, channel_id)
+        }
+        fn export_revocations_at_generation(
+            &self,
+            tenant_id: &TenantId,
+            channel_id: &str,
+            generation: u64,
+        ) -> Result<Option<RevocationArchiveSnapshot>, PatchError> {
+            if self.hide_history.lock().is_ok_and(|g| *g) {
+                return Ok(None);
+            }
+            self.inner
+                .export_revocations_at_generation(tenant_id, channel_id, generation)
+        }
+    }
+
+    let archive = MutatedNextGenArchive {
+        archive_id: String::from("rot-subset-arch"),
+        inner: InMemoryDurableRevocationArchive::new("rot-subset-arch")?,
+        override_latest: std::sync::Mutex::new(None),
+        hide_history: std::sync::Mutex::new(false),
+    };
+
+    let dig_hist = munio_crypto::digest::sha256(b"hist-only-revoked");
+    let dig_ret = munio_crypto::digest::sha256(b"retained-revoked");
+    let dig_decoy = munio_crypto::digest::sha256(b"decoy-substitution");
+
+    // Seed channel with both a historical-only revocation and a retained revocation, then rotate
+    // once so gen 1 in the archive holds BOTH while local channel only retains `art-retained`.
+    let mut ch = ReleaseChannel::new("prod", t.clone(), 0)?;
+    ch.revoked_artifacts.insert(String::from("art-hist-only"));
+    ch.revoked_artifacts.insert(String::from("art-retained"));
+    ch.revoked_content_digests.insert(dig_hist);
+    ch.revoked_content_digests.insert(dig_ret);
+    let mut channels = BTreeMap::from([(String::from("prod"), ch)]);
+
+    let snap1 = mk_verified("snap-1", 1)?;
+    let snap2 = mk_verified("snap-2", 2)?;
+    let retained_arts = BTreeSet::from([String::from("art-retained")]);
+    let retained_digs = BTreeSet::from([dig_ret]);
+
+    rotate_channel_revocation_epoch_with_archive(
+        &mut channels,
+        "prod",
+        &snap1,
+        10_000,
+        &[],
+        &retained_arts,
+        &retained_digs,
+        Some(&archive),
+    )?;
+    let cp_gen1 = channels["prod"]
+        .revocation_archive_checkpoint()
+        .cloned()
+        .ok_or(PatchError::RevocationArchiveFailed {
+            reason: "expected generation 1 checkpoint",
+        })?;
+    assert_eq!(cp_gen1.generation, 1);
+
+    // Simulate two separate dishonest/corrupted generation 2 commits that preserve counts (2
+    // artifacts, 2 digests) and retain local `art-retained`/`dig_ret`, omitting ONLY the
+    // archive-only artifact in the first case and ONLY the archive-only digest in the second.
+    let all_gen1_arts =
+        BTreeSet::from([String::from("art-hist-only"), String::from("art-retained")]);
+    let all_gen1_digs = BTreeSet::from([dig_hist, dig_ret]);
+    let forged_arts = BTreeSet::from([String::from("art-retained"), String::from("art-decoy")]);
+    let forged_digs = BTreeSet::from([dig_ret, dig_decoy]);
+    for (cand_arts, cand_digs) in [(forged_arts, all_gen1_digs), (all_gen1_arts, forged_digs)] {
+        let forged_state_digest =
+            compute_revocation_archive_state_digest(&t, "prod", &cand_arts, &cand_digs)?;
+        let forged_history_digest = compute_revocation_archive_history_digest(
+            "rot-subset-arch",
+            &t,
+            "prod",
+            2,
+            Some(cp_gen1.history_digest),
+            2,
+            2,
+            forged_state_digest,
+        )?;
+        let forged_gen2 = RevocationArchiveSnapshot {
+            checkpoint: RevocationArchiveCheckpoint {
+                archive_id: String::from("rot-subset-arch"),
+                tenant_id: t.clone(),
+                channel_id: String::from("prod"),
+                generation: 2,
+                artifact_count: 2,
+                digest_count: 2,
+                state_digest: forged_state_digest,
+                history_digest: forged_history_digest,
+            },
+            revoked_artifacts: cand_arts,
+            revoked_content_digests: cand_digs,
+        };
+        if let Ok(mut guard) = archive.override_latest.lock() {
+            *guard = Some(forged_gen2);
+        }
+
+        // Interrupted-rotation reconciliation must compare against generation 1 and reject any
+        // omitted archive-only artifact or digest fail-closed.
+        assert!(matches!(
+            rotate_channel_revocation_epoch_with_archive(
+                &mut channels,
+                "prod",
+                &snap2,
+                10_000,
+                &[],
+                &retained_arts,
+                &retained_digs,
+                Some(&archive),
+            ),
+            Err(PatchError::RevocationArchiveFailed { .. })
+        ));
+    }
+
+    // If the archive genuinely committed a valid gen-2 superset (including both `art-hist-only`
+    // and `art-retained`) before a local crash, hiding historical gen-1 fails closed while
+    // exposing gen-1 reconciles cleanly.
+    if let Ok(mut guard) = archive.override_latest.lock() {
+        *guard = None;
+    }
+    let valid_gen2_arts = BTreeSet::from([
+        String::from("art-hist-only"),
+        String::from("art-retained"),
+        String::from("art-extra"),
+    ]);
+    let valid_gen2_digs = BTreeSet::from([dig_hist, dig_ret]);
+    let _cp_gen2 = archive.inner.commit_revocations(
+        &t,
+        "prod",
+        Some(&cp_gen1),
+        &valid_gen2_arts,
+        &valid_gen2_digs,
+    )?;
+
+    if let Ok(mut guard) = archive.hide_history.lock() {
+        *guard = true;
+    }
+    assert!(matches!(
+        rotate_channel_revocation_epoch_with_archive(
+            &mut channels,
+            "prod",
+            &snap2,
+            10_000,
+            &[],
+            &retained_arts,
+            &retained_digs,
+            Some(&archive),
+        ),
+        Err(PatchError::RevocationArchiveFailed { .. })
+    ));
+
+    if let Ok(mut guard) = archive.hide_history.lock() {
+        *guard = false;
+    }
+    rotate_channel_revocation_epoch_with_archive(
+        &mut channels,
+        "prod",
+        &snap2,
+        10_000,
+        &[],
+        &retained_arts,
+        &retained_digs,
+        Some(&archive),
+    )?;
+    assert_eq!(
+        channels["prod"]
+            .revocation_archive_checkpoint()
+            .map(|cp| cp.generation),
+        Some(2)
+    );
+    Ok(())
+}
+
+#[test]
+fn observed_sequence_eviction_watermark_blocks_evicted_sequence_equivocation()
+-> Result<(), PatchError> {
+    let t = tenant();
+    let mk_verified =
+        |id: &str, seq: u64, ver: &str| -> Result<VerifiedCatalogSnapshot, PatchError> {
+            let mut snap = build_snapshot(vec![sample_artifact("pkg-a", "openssl", ver, 1_000)])?;
+            snap.snapshot_id = String::from(id);
+            snap.catalog_sequence = seq;
+            snap.catalog_digest = compute_catalog_snapshot_digest(&snap)?;
+            verify_snapshot(snap)
+        };
+
+    // Channel A has advanced past 4_096 observed sequences and evicted sequence 1..=10, while
+    // sibling channel B is fresh at sequence 0.
+    let mut ch_a = ReleaseChannel::new("root-a", t.clone(), 0)?;
+    for seq in 1..=4_096u64 {
+        let dig = munio_crypto::digest::sha256(format!("seq-{seq}").as_bytes());
+        ch_a.observed_sequence_digests.insert(seq, dig);
+    }
+    ch_a.pinned_snapshot_id = String::from("snap-4096");
+    ch_a.pinned_catalog_sequence = 4_096;
+    ch_a.pinned_catalog_digest = ch_a.observed_sequence_digests.get(&4_096).copied();
+
+    let ch_b = ReleaseChannel::new("root-b", t.clone(), 0)?;
+    let mut channels = BTreeMap::from([
+        (String::from("root-a"), ch_a),
+        (String::from("root-b"), ch_b),
+    ]);
+
+    // Fresh channel reports 0 evicted sequences prior to any bounded eviction.
+    assert_eq!(channels["root-b"].observed_sequence_evicted_through(), 0);
+
+    // Promoting root-a to sequence 4_097 evicts sequence 1 and advances its eviction watermark.
+    let snap4097 = mk_verified("snap-4097", 4_097, "1.0.4097")?;
+    promote_channel_pointer(&mut channels, "root-a", &snap4097, 10_000, &[])?;
+    assert_eq!(channels["root-a"].observed_sequence_evicted_through(), 1);
+    assert!(
+        !channels["root-a"]
+            .observed_sequence_digests()
+            .contains_key(&1)
+    );
+
+    // Attempting to promote sibling root-b to evicted sequence 1 (even with an equivocated
+    // digest) must fail closed because root-a already evicted sequence 1 from its bounded map.
+    let snap1_equiv = mk_verified("snap-1-equiv", 1, "9.9.9-equiv")?;
+    assert_eq!(
+        promote_channel_pointer(&mut channels, "root-b", &snap1_equiv, 10_000, &[]),
+        Err(PatchError::SequenceDigestEquivocation)
+    );
+
+    // Promoting root-b to a non-evicted sequence conflicting with root-a's observed digest fails.
+    let snap2_conflict = mk_verified("snap-2-conflict", 2, "2.0.0-bad")?;
+    assert_eq!(
+        promote_channel_pointer(&mut channels, "root-b", &snap2_conflict, 10_000, &[]),
+        Err(PatchError::SequenceDigestEquivocation)
+    );
+
+    // A second overflow promotion advances the eviction watermark to 2.
+    let snap4098 = mk_verified("snap-4098", 4_098, "1.0.4098")?;
+    promote_channel_pointer(&mut channels, "root-a", &snap4098, 10_000, &[])?;
+    assert_eq!(channels["root-a"].observed_sequence_evicted_through(), 2);
+
+    // Restore rejects forged observed_sequence_evicted_through >= minimum retained key or >=
+    // effective_sequence_floor.
+    let mut bad_wm_state = channels["root-a"].snapshot_state();
+    bad_wm_state.observed_sequence_evicted_through = 3;
+    assert_eq!(
+        ReleaseChannel::restore(bad_wm_state, &t),
+        Err(PatchError::InvalidField {
+            field: "observed_sequence_evicted_through",
+        })
+    );
+    let mut bad_zero_state = ReleaseChannel::new("fresh", t.clone(), 0)?.snapshot_state();
+    bad_zero_state.observed_sequence_evicted_through = 1;
+    assert_eq!(
+        ReleaseChannel::restore(bad_zero_state, &t),
+        Err(PatchError::InvalidField {
+            field: "observed_sequence_evicted_through",
+        })
+    );
     Ok(())
 }

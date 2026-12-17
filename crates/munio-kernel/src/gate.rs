@@ -328,9 +328,10 @@ impl HealthSignalObservation<'_> {
     }
 }
 
-/// Outcome of a single [`advance_soak_unchecked`] transition.
+/// Outcome of a single internal soak-clock transition.
+#[cfg(any(test, kani))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SoakOutcome {
+enum SoakOutcome {
     /// One or more required predicates failed; soak clock reset.
     Failed,
     /// One or more required predicates are missing, stale, or unknown; soak clock reset.
@@ -355,13 +356,14 @@ pub enum SoakOutcome {
     },
 }
 
-/// Deterministic result of [`advance_soak_unchecked`].
+/// Deterministic result of a single soak-clock transition.
+#[cfg(any(test, kani))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SoakStepDecision {
+struct SoakStepDecision {
     /// Evaluated soak outcome.
-    pub outcome: SoakOutcome,
+    outcome: SoakOutcome,
     /// Next persisted soak start timestamp (`None` whenever the soak clock was reset).
-    pub next_started_at_secs: Option<i64>,
+    next_started_at_secs: Option<i64>,
 }
 
 enum SoakProgress {
@@ -433,7 +435,8 @@ const fn compute_soak_progress(
 /// - Returns [`GateError::InvalidRequiredSignals`] if `predicates` is empty.
 /// - Returns [`GateError::ClockRegression`] if an active unbroken soak clock has
 ///   `previous_started_at_secs > now_secs`.
-pub fn advance_soak_unchecked(
+#[cfg(any(test, kani))]
+fn advance_soak_unchecked(
     now_secs: i64,
     required_soak_secs: u64,
     minimum_sample_met: bool,
