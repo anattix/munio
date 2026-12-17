@@ -1,5 +1,25 @@
 //! Evidence 0.2 compliance record generation and OCSF 1.10.0 projection for patch
 //! execution outcomes.
+//!
+//! # Reconciling Retries and Per-Endpoint Rollup Semantics
+//!
+//! Each per-execution record emitted by [`emit_patch_compliance_evidence`] or
+//! [`emit_patch_compliance_evidence_from_ledger`] identifies the exact execution attempt via a
+//! bounded, deterministic `check.check_id`:
+//! `patch-campaign:rev-<rev>:epoch-<epoch>:retry-<retry_ordinal>:attempt-<attempt>:exec-<sha256>`
+//! where `exec-<sha256>` commits canonically to `(campaign_id, content_digest, idempotency_key)`.
+//! When an endpoint fails an initial execution (`retry-1`) and later succeeds on an authorized
+//! retry (`retry-2`), both records carry distinct `check_id` values so downstream consumers never
+//! confuse a retry record with the original failure or overwrite failure history.
+//!
+//! Downstream consumers aggregating multiple per-execution records for the same
+//! `(tenant_id, campaign_id, campaign_revision, content_digest, endpoint_id)` MUST apply
+//! fail-dominant semantics matching [`EndpointExecutionLedger::derive_active_wave_cohort_counts`]:
+//! any historical failure (`status == "fail"` / `status_id == 3`) dominates subsequent retry
+//! passes (`recovered_after_failure` remains reported as non-compliant `"fail"`). Callers that
+//! need a single authoritative fail-dominant compliance assessment per endpoint across all
+//! attempts and compacted tombstones should emit directly via
+//! [`emit_patch_compliance_rollup_evidence_from_ledger`].
 
 use std::collections::BTreeMap;
 
@@ -23,7 +43,10 @@ use crate::catalog::{
 use crate::error::PatchError;
 
 use super::ledger::{EndpointExecutionLedger, EndpointExecutionRecord, EndpointExecutionState};
-use super::{encode_cosignature_artifact, validate_campaign_id};
+use super::{
+    MAX_EXECUTION_ENDPOINT_ID_BYTES, MAX_EXECUTION_IDEMPOTENCY_KEY_BYTES,
+    encode_cosignature_artifact, validate_campaign_id,
+};
 
 /// Control-mapping and attribution metadata for emitting a patch compliance Evidence 0.2 record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +84,22 @@ pub struct LedgerExecutionLookup<'a> {
     pub idempotency_key: &'a str,
 }
 
+/// Authoritative ledger lookup key identifying an endpoint's fail-dominant rollup across all
+/// live executions and compacted terminal tombstones in a single campaign revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LedgerEndpointRollupLookup<'a> {
+    /// Tenant owning the campaign execution.
+    pub tenant_id: &'a TenantId,
+    /// Campaign identifier.
+    pub campaign_id: &'a str,
+    /// Campaign revision (`>= 1`).
+    pub campaign_revision: u64,
+    /// Bound campaign content digest.
+    pub content_digest: Sha256Digest,
+    /// Endpoint identifier.
+    pub endpoint_id: &'a str,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct EvidenceSignatureFields<'a> {
     pub(super) suite: SignatureSuite,
@@ -68,8 +107,107 @@ pub(super) struct EvidenceSignatureFields<'a> {
     pub(super) value_b64: Option<&'a str>,
 }
 
-pub(super) fn build_patch_compliance_evidence_object(
-    record: &EndpointExecutionRecord,
+/// Compute the canonical SHA-256 digest binding `(campaign_id, content_digest, idempotency_key)`
+/// for a per-execution compliance Evidence 0.2 `check_id`.
+fn compute_execution_check_digest(
+    campaign_id: &str,
+    content_digest: Sha256Digest,
+    idempotency_key: &str,
+) -> Result<Sha256Digest, PatchError> {
+    let mut obj = BTreeMap::new();
+    obj.insert(
+        String::from("schema"),
+        JsonValue::String(String::from("munio.patch.compliance-check.v1")),
+    );
+    obj.insert(
+        String::from("campaign_id"),
+        JsonValue::String(campaign_id.to_owned()),
+    );
+    obj.insert(
+        String::from("content_digest"),
+        JsonValue::String(format!("sha256:{}", content_digest.to_hex())),
+    );
+    obj.insert(
+        String::from("idempotency_key"),
+        JsonValue::String(idempotency_key.to_owned()),
+    );
+    let canonical = JsonValue::Object(obj).to_canonical_string()?;
+    Ok(try_sha256(canonical.as_bytes())?)
+}
+
+/// Compute the canonical SHA-256 digest binding `(campaign_id, content_digest)` for a
+/// per-endpoint fail-dominant rollup Evidence 0.2 `check_id`.
+fn compute_rollup_check_digest(
+    campaign_id: &str,
+    content_digest: Sha256Digest,
+) -> Result<Sha256Digest, PatchError> {
+    let mut obj = BTreeMap::new();
+    obj.insert(
+        String::from("schema"),
+        JsonValue::String(String::from("munio.patch.compliance-rollup.v1")),
+    );
+    obj.insert(
+        String::from("campaign_id"),
+        JsonValue::String(campaign_id.to_owned()),
+    );
+    obj.insert(
+        String::from("content_digest"),
+        JsonValue::String(format!("sha256:{}", content_digest.to_hex())),
+    );
+    let canonical = JsonValue::Object(obj).to_canonical_string()?;
+    Ok(try_sha256(canonical.as_bytes())?)
+}
+
+/// Format the bounded deterministic `check_id` for a single execution record.
+///
+/// Maximum byte length is 172 bytes even at `u64::MAX` / `u32::MAX`, well within the 256-byte
+/// Evidence 0.2 token bound.
+fn format_execution_check_id(record: &EndpointExecutionRecord) -> Result<String, PatchError> {
+    let exec_digest = compute_execution_check_digest(
+        &record.campaign_id,
+        record.content_digest,
+        &record.idempotency_key,
+    )?;
+    Ok(format!(
+        "patch-campaign:rev-{}:epoch-{}:retry-{}:attempt-{}:exec-{}",
+        record.campaign_revision,
+        record.campaign_epoch,
+        record.retry_ordinal,
+        record.attempt,
+        exec_digest.to_hex(),
+    ))
+}
+
+/// Format the bounded deterministic `check_id` for an authoritative per-endpoint rollup.
+///
+/// Maximum byte length is 167 bytes even at `u64::MAX` / `u32::MAX`, well within the 256-byte
+/// Evidence 0.2 token bound.
+fn format_rollup_check_id(
+    campaign_id: &str,
+    campaign_revision: u64,
+    max_campaign_epoch: u64,
+    content_digest: Sha256Digest,
+    execution_count: u32,
+) -> Result<String, PatchError> {
+    let rollup_digest = compute_rollup_check_digest(campaign_id, content_digest)?;
+    Ok(format!(
+        "patch-campaign-rollup:rev-{}:epoch-{}:executions-{}:rollup-{}",
+        campaign_revision,
+        max_campaign_epoch,
+        execution_count,
+        rollup_digest.to_hex(),
+    ))
+}
+
+struct EvidenceSubject<'a> {
+    tenant_id: &'a TenantId,
+    endpoint_id: &'a str,
+    state: EndpointExecutionState,
+    check_id: String,
+}
+
+fn build_compliance_evidence_object_for_subject(
+    subject_info: &EvidenceSubject<'_>,
     metadata: &ComplianceEvidenceMetadata<'_>,
     signature_fields: &EvidenceSignatureFields<'_>,
 ) -> Result<BTreeMap<String, JsonValue>, PatchError> {
@@ -87,15 +225,11 @@ pub(super) fn build_patch_compliance_evidence_object(
         digest: signature_digest,
         value_b64: signature_value_b64,
     } = *signature_fields;
-    validate_campaign_id(&record.campaign_id)?;
-    if record.campaign_revision == 0 {
+    if subject_info.endpoint_id.trim().is_empty()
+        || subject_info.endpoint_id.len() > MAX_EXECUTION_ENDPOINT_ID_BYTES
+    {
         return Err(PatchError::InvalidField {
-            field: "campaign_revision",
-        });
-    }
-    if record.campaign_epoch == 0 {
-        return Err(PatchError::InvalidField {
-            field: "campaign_epoch",
+            field: "endpoint_id",
         });
     }
     if record_id.trim().is_empty()
@@ -109,7 +243,7 @@ pub(super) fn build_patch_compliance_evidence_object(
         });
     }
 
-    let (status_str, status_id) = match record.state {
+    let (status_str, status_id) = match subject_info.state {
         EndpointExecutionState::VerifiedSucceeded => ("pass", 1i64),
         EndpointExecutionState::FailedTerminal | EndpointExecutionState::RecoveredAfterFailure => {
             ("fail", 3i64)
@@ -164,7 +298,7 @@ pub(super) fn build_patch_compliance_evidence_object(
     );
     subject.insert(
         String::from("id"),
-        JsonValue::String(record.endpoint_id.clone()),
+        JsonValue::String(subject_info.endpoint_id.to_owned()),
     );
 
     let mut observation = BTreeMap::new();
@@ -180,13 +314,7 @@ pub(super) fn build_patch_compliance_evidence_object(
     let mut check = BTreeMap::new();
     check.insert(
         String::from("check_id"),
-        JsonValue::String(format!(
-            "patch-campaign:{}:rev-{}:epoch-{}:sha256:{}",
-            record.campaign_id,
-            record.campaign_revision,
-            record.campaign_epoch,
-            record.content_digest.to_hex()
-        )),
+        JsonValue::String(subject_info.check_id.clone()),
     );
     check.insert(
         String::from("pack_id"),
@@ -233,7 +361,7 @@ pub(super) fn build_patch_compliance_evidence_object(
     );
     root.insert(
         String::from("tenant_id"),
-        JsonValue::String(record.tenant_id.as_str().to_owned()),
+        JsonValue::String(subject_info.tenant_id.as_str().to_owned()),
     );
     root.insert(String::from("authority"), JsonValue::Object(authority));
     root.insert(
@@ -258,6 +386,102 @@ pub(super) fn build_patch_compliance_evidence_object(
     );
     root.insert(String::from("result"), JsonValue::Object(result_obj));
     Ok(root)
+}
+
+fn validate_execution_record_for_evidence(
+    record: &EndpointExecutionRecord,
+) -> Result<(), PatchError> {
+    validate_campaign_id(&record.campaign_id)?;
+    if record.campaign_revision == 0 {
+        return Err(PatchError::InvalidField {
+            field: "campaign_revision",
+        });
+    }
+    if record.campaign_epoch == 0 {
+        return Err(PatchError::InvalidField {
+            field: "campaign_epoch",
+        });
+    }
+    if record.retry_ordinal == 0 {
+        return Err(PatchError::InvalidField {
+            field: "retry_ordinal",
+        });
+    }
+    if record.attempt == 0 {
+        return Err(PatchError::InvalidField { field: "attempt" });
+    }
+    if record.idempotency_key.trim().is_empty()
+        || record.idempotency_key.len() > MAX_EXECUTION_IDEMPOTENCY_KEY_BYTES
+    {
+        return Err(PatchError::InvalidField {
+            field: "idempotency_key",
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn build_patch_compliance_evidence_object(
+    record: &EndpointExecutionRecord,
+    metadata: &ComplianceEvidenceMetadata<'_>,
+    signature_fields: &EvidenceSignatureFields<'_>,
+) -> Result<BTreeMap<String, JsonValue>, PatchError> {
+    validate_execution_record_for_evidence(record)?;
+    let check_id = format_execution_check_id(record)?;
+    let subject = EvidenceSubject {
+        tenant_id: &record.tenant_id,
+        endpoint_id: &record.endpoint_id,
+        state: record.state,
+        check_id,
+    };
+    build_compliance_evidence_object_for_subject(&subject, metadata, signature_fields)
+}
+
+fn emit_verified_compliance_evidence_for_subject(
+    subject: &EvidenceSubject<'_>,
+    metadata: &ComplianceEvidenceMetadata<'_>,
+    envelope: &CoSignatureEnvelope,
+    authorized_signers: &[AuthorizedSigner<'_>],
+    crypto: &PatchCryptoContext<'_>,
+) -> Result<(SchemaValidatedEvidence, OcsfProjection), PatchError> {
+    let unsigned_root = build_compliance_evidence_object_for_subject(
+        subject,
+        metadata,
+        &EvidenceSignatureFields {
+            suite: envelope.suite,
+            digest: None,
+            value_b64: None,
+        },
+    )?;
+    let signing_payload = evidence_outer_signing_payload(&JsonValue::Object(unsigned_root))?;
+    let _decision = verify_signed_payload(SignedPayloadVerification {
+        expected_tenant: subject.tenant_id,
+        signer_id: metadata.signer_id,
+        expected_purpose: SignerPurpose::ComplianceEvidence,
+        expected_payload: &signing_payload,
+        expected_domain: SignatureDomain::Evidence,
+        envelope,
+        authorized_signers,
+        crypto,
+    })?;
+
+    let artifact_bytes = encode_cosignature_artifact(envelope)?;
+    let artifact_digest = try_sha256(&artifact_bytes)?;
+    let encoded_b64 = encode_standard(&artifact_bytes);
+    let inline_b64 = (encoded_b64.len() <= MAX_SIGNATURE_VALUE_BYTES).then_some(encoded_b64);
+
+    let root = build_compliance_evidence_object_for_subject(
+        subject,
+        metadata,
+        &EvidenceSignatureFields {
+            suite: envelope.suite,
+            digest: Some(&artifact_digest),
+            value_b64: inline_b64.as_deref(),
+        },
+    )?;
+    let canonical = JsonValue::Object(root).to_canonical_string()?;
+    let validated = validate_evidence_schema_bytes(canonical.as_bytes())?;
+    let projection = project_to_ocsf(&validated);
+    Ok((validated, projection))
 }
 
 /// Build the canonical Evidence 0.2 outer signing payload for a patch compliance-assessment
@@ -311,37 +535,21 @@ pub fn emit_patch_compliance_evidence(
     authorized_signers: &[AuthorizedSigner<'_>],
     crypto: &PatchCryptoContext<'_>,
 ) -> Result<(SchemaValidatedEvidence, OcsfProjection), PatchError> {
-    let signing_payload =
-        build_patch_compliance_evidence_signing_payload(record, envelope.suite, metadata)?;
-    let _decision = verify_signed_payload(SignedPayloadVerification {
-        expected_tenant: &record.tenant_id,
-        signer_id: metadata.signer_id,
-        expected_purpose: SignerPurpose::ComplianceEvidence,
-        expected_payload: &signing_payload,
-        expected_domain: SignatureDomain::Evidence,
+    validate_execution_record_for_evidence(record)?;
+    let check_id = format_execution_check_id(record)?;
+    let subject = EvidenceSubject {
+        tenant_id: &record.tenant_id,
+        endpoint_id: &record.endpoint_id,
+        state: record.state,
+        check_id,
+    };
+    emit_verified_compliance_evidence_for_subject(
+        &subject,
+        metadata,
         envelope,
         authorized_signers,
         crypto,
-    })?;
-
-    let artifact_bytes = encode_cosignature_artifact(envelope)?;
-    let artifact_digest = try_sha256(&artifact_bytes)?;
-    let encoded_b64 = encode_standard(&artifact_bytes);
-    let inline_b64 = (encoded_b64.len() <= MAX_SIGNATURE_VALUE_BYTES).then_some(encoded_b64);
-
-    let root = build_patch_compliance_evidence_object(
-        record,
-        metadata,
-        &EvidenceSignatureFields {
-            suite: envelope.suite,
-            digest: Some(&artifact_digest),
-            value_b64: inline_b64.as_deref(),
-        },
-    )?;
-    let canonical = JsonValue::Object(root).to_canonical_string()?;
-    let validated = validate_evidence_schema_bytes(canonical.as_bytes())?;
-    let projection = project_to_ocsf(&validated);
-    Ok((validated, projection))
+    )
 }
 
 /// Look up an authoritative execution outcome (live [`EndpointExecutionRecord`] or compacted
@@ -350,8 +558,9 @@ pub fn emit_patch_compliance_evidence(
 /// `compliance-assessment` record and its pinned OCSF 1.10.0 (`2003`) projection.
 ///
 /// Remains available after [`EndpointExecutionLedger::compact_terminal_records_for_tenant`]
-/// because terminal tombstones preserve the execution key, final [`EndpointExecutionState`], and
-/// `campaign_epoch` needed to reconstruct the canonical evidence subject.
+/// because terminal tombstones preserve the execution key, final [`EndpointExecutionState`],
+/// `campaign_epoch`, `attempt`, and `retry_ordinal` needed to reconstruct the canonical evidence
+/// subject and bounded execution-scoped `check_id`.
 ///
 /// Fails closed with [`PatchError::InvalidCampaignState`] if no matching execution record or
 /// tombstone exists in `ledger`, preventing forged or unrecorded execution outcomes from entering
@@ -369,7 +578,7 @@ pub fn emit_patch_compliance_evidence_from_ledger(
     authorized_signers: &[AuthorizedSigner<'_>],
     crypto: &PatchCryptoContext<'_>,
 ) -> Result<(SchemaValidatedEvidence, OcsfProjection), PatchError> {
-    let (state, campaign_epoch) = ledger
+    let (state, campaign_epoch, attempt, retry_ordinal) = ledger
         .get_evidence_outcome(
             lookup.tenant_id,
             lookup.campaign_id,
@@ -389,8 +598,104 @@ pub fn emit_patch_compliance_evidence_from_ledger(
         endpoint_id: lookup.endpoint_id.to_owned(),
         idempotency_key: lookup.idempotency_key.to_owned(),
         campaign_epoch,
-        attempt: 1,
+        retry_ordinal,
+        attempt,
         state,
     };
     emit_patch_compliance_evidence(&record, metadata, envelope, authorized_signers, crypto)
+}
+
+fn build_rollup_subject_from_ledger<'a>(
+    ledger: &EndpointExecutionLedger,
+    lookup: &'a LedgerEndpointRollupLookup<'a>,
+) -> Result<EvidenceSubject<'a>, PatchError> {
+    validate_campaign_id(lookup.campaign_id)?;
+    if lookup.campaign_revision == 0 {
+        return Err(PatchError::InvalidField {
+            field: "campaign_revision",
+        });
+    }
+    let (effective_state, max_campaign_epoch, execution_count) = ledger
+        .get_endpoint_rollup_evidence_outcome(
+            lookup.tenant_id,
+            lookup.campaign_id,
+            lookup.campaign_revision,
+            lookup.content_digest,
+            lookup.endpoint_id,
+        )
+        .ok_or(PatchError::InvalidCampaignState {
+            reason: "no execution records found for endpoint rollup in ledger",
+        })?;
+    let check_id = format_rollup_check_id(
+        lookup.campaign_id,
+        lookup.campaign_revision,
+        max_campaign_epoch,
+        lookup.content_digest,
+        execution_count,
+    )?;
+    Ok(EvidenceSubject {
+        tenant_id: lookup.tenant_id,
+        endpoint_id: lookup.endpoint_id,
+        state: effective_state,
+        check_id,
+    })
+}
+
+/// Build the canonical Evidence 0.2 outer signing payload for an authoritative fail-dominant
+/// per-endpoint rollup derived directly from `ledger` (covering all live executions and
+/// compacted terminal tombstones for `(tenant_id, campaign_id, campaign_revision, content_digest,
+/// endpoint_id)`).
+///
+/// Any historical failure (`FailedTerminal` or `RecoveredAfterFailure`) dominates subsequent retry
+/// passes so recovered endpoints always sign `"fail"` (`status_id: 3`), matching promotion-gate
+/// `recovered_after_failure` accounting.
+///
+/// # Errors
+///
+/// Returns [`PatchError::InvalidField`], [`PatchError::InvalidCampaignState`] if the endpoint has
+/// no recorded execution in `ledger`, or [`PatchError::Evidence`].
+pub fn build_patch_compliance_rollup_evidence_signing_payload(
+    ledger: &EndpointExecutionLedger,
+    lookup: &LedgerEndpointRollupLookup<'_>,
+    suite: SignatureSuite,
+    metadata: &ComplianceEvidenceMetadata<'_>,
+) -> Result<Vec<u8>, PatchError> {
+    let subject = build_rollup_subject_from_ledger(ledger, lookup)?;
+    let root = build_compliance_evidence_object_for_subject(
+        &subject,
+        metadata,
+        &EvidenceSignatureFields {
+            suite,
+            digest: None,
+            value_b64: None,
+        },
+    )?;
+    Ok(evidence_outer_signing_payload(&JsonValue::Object(root))?)
+}
+
+/// Verify the outer co-signature envelope under `lookup.tenant_id` in [`SignatureDomain::Evidence`]
+/// and emit a single authoritative fail-dominant Evidence 0.2 `compliance-assessment` record and
+/// OCSF 1.10.0 (`2003`) projection summarizing all executions for `lookup.endpoint_id` in the
+/// specified campaign revision.
+///
+/// # Errors
+///
+/// Returns [`PatchError::InvalidCampaignState`] if no execution records or tombstones exist for
+/// the endpoint in `ledger`, or any verification/schema error from evidence emission.
+pub fn emit_patch_compliance_rollup_evidence_from_ledger(
+    ledger: &EndpointExecutionLedger,
+    lookup: &LedgerEndpointRollupLookup<'_>,
+    metadata: &ComplianceEvidenceMetadata<'_>,
+    envelope: &CoSignatureEnvelope,
+    authorized_signers: &[AuthorizedSigner<'_>],
+    crypto: &PatchCryptoContext<'_>,
+) -> Result<(SchemaValidatedEvidence, OcsfProjection), PatchError> {
+    let subject = build_rollup_subject_from_ledger(ledger, lookup)?;
+    emit_verified_compliance_evidence_for_subject(
+        &subject,
+        metadata,
+        envelope,
+        authorized_signers,
+        crypto,
+    )
 }

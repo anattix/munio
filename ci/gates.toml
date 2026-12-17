@@ -393,6 +393,7 @@ harnesses = [
     "munio_kernel::gate::kani_proofs::kani_gate_post_reset_health_and_clock_invariants",
     "munio_kernel::gate::kani_proofs::kani_gate_rational_compare",
     "munio_kernel::gate::kani_proofs::kani_gate_rational_extreme_bounds",
+    "munio_kernel::gate::kani_proofs::kani_gate_safety_halts_override_arbitrary_clock",
     "munio_kernel::gate::kani_proofs::kani_gate_soak_reset",
     "munio_kernel::gate::kani_proofs::kani_gate_two_signals_freshness_and_soak_gap",
     "munio_kernel::lease::kani_proofs::kani_lease_decimal_epoch_parse",

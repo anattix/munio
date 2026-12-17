@@ -39,6 +39,15 @@ pub const MAX_HEALTH_SIGNAL_AGE_SECS: u64 = 7 * 86_400;
 /// Maximum permitted evaluation gap in seconds between consecutive soak evaluations (7 days).
 pub const MAX_SOAK_EVALUATION_GAP_SECS: u64 = 7 * 86_400;
 
+/// Maximum plausible forward timestamp jump in seconds relative to an active soak clock's
+/// `last_evaluated_at_secs` (30 days).
+///
+/// Jumps strictly exceeding this ceiling while a soak clock is active are rejected with
+/// [`GateError::ClockForwardJump`] without poisoning persisted soak state, while safety halts
+/// (`FailureThresholdExceeded`, `HealthPredicateFailed`) and empty-cohort blocking still take
+/// precedence regardless of clock skew.
+pub const MAX_SOAK_FORWARD_JUMP_SECS: u64 = 30 * 86_400;
+
 /// Deterministic error returned by promotion-gate validation and evaluation functions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -66,6 +75,9 @@ pub enum GateError {
     /// Current observation timestamp regressed below the active soak start or last evaluation
     /// timestamp.
     ClockRegression,
+    /// Current observation timestamp jumped implausibly far ahead of the active soak clock's
+    /// last evaluation timestamp (exceeding [`MAX_SOAK_FORWARD_JUMP_SECS`]).
+    ClockForwardJump,
     /// Persisted soak clock violated timestamp ordering (`started_at_secs > last_evaluated_at_secs`).
     InvalidSoakClock,
 }
@@ -98,6 +110,9 @@ impl fmt::Display for GateError {
             }
             Self::ClockRegression => f.write_str(
                 "gate: observation timestamp regressed before active soak start or last evaluation",
+            ),
+            Self::ClockForwardJump => f.write_str(
+                "gate: observation timestamp jumped beyond MAX_SOAK_FORWARD_JUMP_SECS ahead of active soak evaluation",
             ),
             Self::InvalidSoakClock => f.write_str(
                 "gate: persisted soak clock has started_at_secs > last_evaluated_at_secs",
@@ -741,7 +756,13 @@ pub struct GateEvaluation {
 /// # Errors
 ///
 /// Returns [`GateError`] if the gate policy or observed signal identifiers are invalid, the cohort
-/// total exceeds [`MAX_COHORT_TOTAL`], or an active soak clock encounters a timestamp regression.
+/// total exceeds [`MAX_COHORT_TOTAL`], the persisted soak clock violates timestamp ordering, or a
+/// non-halting evaluation with an active soak clock encounters a timestamp regression
+/// ([`GateError::ClockRegression`]) or implausible forward jump ([`GateError::ClockForwardJump`]).
+///
+/// Safety halts ([`GateDecision::Halted`]) and [`GateDecision::EmptyCohortBlocked`] are always
+/// evaluated before soak-clock continuity checks so clock skew can never suppress a circuit-breaker
+/// or health-predicate halt.
 pub fn evaluate_promotion_gate(
     policy: &GatePolicy,
     observation: &GateObservation<'_>,
@@ -762,26 +783,23 @@ pub fn evaluate_promotion_gate(
         }
     }
 
-    if let Some(prev) = previous_soak {
-        if prev.started_at_secs > prev.last_evaluated_at_secs {
-            return Err(GateError::InvalidSoakClock);
-        }
-        if observation.now_secs < prev.last_evaluated_at_secs {
-            return Err(GateError::ClockRegression);
-        }
+    if let Some(prev) = previous_soak
+        && prev.started_at_secs > prev.last_evaluated_at_secs
+    {
+        return Err(GateError::InvalidSoakClock);
     }
 
     let summary = denominator(&observation.counts);
 
+    if summary.denominator > MAX_COHORT_TOTAL {
+        return Err(GateError::InvalidCohortTotal);
+    }
     if summary.denominator == 0 {
         return Ok(GateEvaluation {
             decision: GateDecision::EmptyCohortBlocked,
             summary,
             next_soak: None,
         });
-    }
-    if summary.denominator > MAX_COHORT_TOTAL {
-        return Err(GateError::InvalidCohortTotal);
     }
 
     if let Some(max_fail) = policy.max_failure_rate {
@@ -817,6 +835,15 @@ pub fn evaluate_promotion_gate(
                 saw_unknown = true;
             }
             HealthPredicateStatus::Pass => {}
+        }
+    }
+
+    if let Some(prev) = previous_soak {
+        if observation.now_secs < prev.last_evaluated_at_secs {
+            return Err(GateError::ClockRegression);
+        }
+        if observation.now_secs.abs_diff(prev.last_evaluated_at_secs) > MAX_SOAK_FORWARD_JUMP_SECS {
+            return Err(GateError::ClockForwardJump);
         }
     }
 
@@ -2193,15 +2220,7 @@ mod kani_proofs {
                 }
             }
         };
-        if soak_case == 3 {
-            assert_eq!(res, Err(GateError::ClockRegression));
-            kani::cover!(
-                eff1 == HealthPredicateStatus::Fail || eff2 == HealthPredicateStatus::Fail
-            );
-            kani::cover!(
-                eff1 == HealthPredicateStatus::Pass && eff2 == HealthPredicateStatus::Pass
-            );
-        } else if eff1 == HealthPredicateStatus::Fail || eff2 == HealthPredicateStatus::Fail {
+        if eff1 == HealthPredicateStatus::Fail || eff2 == HealthPredicateStatus::Fail {
             assert!(matches!(
                 res,
                 Ok(GateEvaluation {
@@ -2214,6 +2233,15 @@ mod kani_proofs {
             ));
             kani::cover!(
                 eff1 == HealthPredicateStatus::Pass && eff2 == HealthPredicateStatus::Fail
+            );
+            kani::cover!(soak_case == 3);
+        } else if soak_case == 3 {
+            assert_eq!(res, Err(GateError::ClockRegression));
+            kani::cover!(
+                eff1 == HealthPredicateStatus::Pass && eff2 == HealthPredicateStatus::Pass
+            );
+            kani::cover!(
+                eff1 == HealthPredicateStatus::Unknown || eff2 == HealthPredicateStatus::Unknown
             );
         } else if eff1 == HealthPredicateStatus::Unknown || eff2 == HealthPredicateStatus::Unknown {
             assert!(matches!(
@@ -2254,6 +2282,128 @@ mod kani_proofs {
                     kani::cover!(soak_case == 1 && max_eval_gap == 120);
                 }
             }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    #[kani::solver(cadical)]
+    fn kani_gate_safety_halts_override_arbitrary_clock() {
+        let cohort_d = Sha256Digest::from_bytes([0x11; 32]);
+        let content_d = Sha256Digest::from_bytes([0x22; 32]);
+        let policy = GatePolicy {
+            min_success_rate: RationalThreshold {
+                numerator: 3,
+                denominator: 4,
+            },
+            max_failure_rate: Some(RationalThreshold {
+                numerator: 1,
+                denominator: 4,
+            }),
+            minimum_sample: 2,
+            required_soak_secs: 60,
+            max_evaluation_gap_secs: 300,
+            required_signals: alloc::vec![RequiredHealthSignal::new("a", 120)],
+            default_signal_max_age_secs: 120,
+        };
+        let last_eval_secs: i64 = 10_000_000;
+        let prev_soak = SoakClock {
+            started_at_secs: last_eval_secs - 30,
+            last_evaluated_at_secs: last_eval_secs,
+            cohort_digest: cohort_d,
+            content_digest: content_d,
+            policy: policy.clone(),
+        };
+
+        let now_secs: i64 = kani::any();
+        let obs_at: i64 = kani::any();
+        let failure_breached: bool = kani::any();
+        let health_failed: bool = kani::any();
+
+        let counts = if failure_breached {
+            CohortCounts {
+                verified_succeeded: 2,
+                failed_terminal: 2,
+                recovered_after_failure: 0,
+                offline: 0,
+                skipped: 0,
+                pending: 0,
+                reboot_pending: 0,
+                unknown: 0,
+            }
+        } else {
+            CohortCounts {
+                verified_succeeded: 4,
+                failed_terminal: 0,
+                recovered_after_failure: 0,
+                offline: 0,
+                skipped: 0,
+                pending: 0,
+                reboot_pending: 0,
+                unknown: 0,
+            }
+        };
+        let signals = [HealthSignalObservation {
+            signal_id: "a",
+            status: Some(if health_failed {
+                HealthPredicateStatus::Fail
+            } else {
+                HealthPredicateStatus::Pass
+            }),
+            observed_at_secs: obs_at,
+        }];
+
+        let res = evaluate_promotion_gate(
+            &policy,
+            &GateObservation {
+                now_secs,
+                cohort_digest: cohort_d,
+                content_digest: content_d,
+                counts,
+                health_signals: &signals,
+            },
+            Some(&prev_soak),
+        );
+
+        let is_regression = now_secs < last_eval_secs;
+        let is_forward_jump =
+            !is_regression && now_secs.abs_diff(last_eval_secs) > MAX_SOAK_FORWARD_JUMP_SECS;
+
+        if failure_breached {
+            assert!(matches!(
+                res,
+                Ok(GateEvaluation {
+                    decision: GateDecision::Halted {
+                        reason: GateHaltReason::FailureThresholdExceeded,
+                    },
+                    next_soak: None,
+                    ..
+                })
+            ));
+            kani::cover!(is_regression);
+            kani::cover!(is_forward_jump);
+        } else if health_failed {
+            assert!(matches!(
+                res,
+                Ok(GateEvaluation {
+                    decision: GateDecision::Halted {
+                        reason: GateHaltReason::HealthPredicateFailed,
+                    },
+                    next_soak: None,
+                    ..
+                })
+            ));
+            kani::cover!(is_regression);
+            kani::cover!(is_forward_jump);
+        } else if is_regression {
+            assert_eq!(res, Err(GateError::ClockRegression));
+            kani::cover!(true);
+        } else if is_forward_jump {
+            assert_eq!(res, Err(GateError::ClockForwardJump));
+            kani::cover!(true);
+        } else {
+            assert!(res.is_ok());
+            kani::cover!(now_secs.abs_diff(last_eval_secs) == MAX_SOAK_FORWARD_JUMP_SECS);
         }
     }
 }
@@ -3254,6 +3404,7 @@ mod tests {
             GateError::InvalidSignalMaxAge,
             GateError::InvalidHealthSignals,
             GateError::ClockRegression,
+            GateError::ClockForwardJump,
             GateError::InvalidSoakClock,
         ];
         for err in errs {
@@ -3261,6 +3412,7 @@ mod tests {
             assert!(rendered.starts_with("gate:"));
         }
         assert!(format!("{}", GateError::InvalidCohortTotal).contains("2^32 - 1"));
+        assert!(format!("{}", GateError::ClockForwardJump).contains("MAX_SOAK_FORWARD_JUMP_SECS"));
     }
 
     #[test]
@@ -4074,8 +4226,8 @@ mod tests {
             ..CohortCounts::default()
         };
 
-        // 1. Empty cohort
-        assert_eq!(
+        // 1. Empty cohort stays fail-closed even under clock regression.
+        assert!(matches!(
             evaluate_promotion_gate(
                 &policy,
                 &GateObservation {
@@ -4087,10 +4239,14 @@ mod tests {
                 },
                 Some(&prev),
             ),
-            Err(GateError::ClockRegression)
-        );
-        // 2. Failure threshold exceeded
-        assert_eq!(
+            Ok(GateEvaluation {
+                decision: GateDecision::EmptyCohortBlocked,
+                next_soak: None,
+                ..
+            })
+        ));
+        // 2. Failure threshold exceeded halts immediately even under clock regression.
+        assert!(matches!(
             evaluate_promotion_gate(
                 &policy,
                 &GateObservation {
@@ -4106,10 +4262,16 @@ mod tests {
                 },
                 Some(&prev),
             ),
-            Err(GateError::ClockRegression)
-        );
-        // 3. Health predicate failed
-        assert_eq!(
+            Ok(GateEvaluation {
+                decision: GateDecision::Halted {
+                    reason: GateHaltReason::FailureThresholdExceeded,
+                },
+                next_soak: None,
+                ..
+            })
+        ));
+        // 3. Health predicate failed halts immediately even under clock regression.
+        assert!(matches!(
             evaluate_promotion_gate(
                 &policy,
                 &GateObservation {
@@ -4121,9 +4283,15 @@ mod tests {
                 },
                 Some(&prev),
             ),
-            Err(GateError::ClockRegression)
-        );
-        // 4. Health predicate unknown
+            Ok(GateEvaluation {
+                decision: GateDecision::Halted {
+                    reason: GateHaltReason::HealthPredicateFailed,
+                },
+                next_soak: None,
+                ..
+            })
+        ));
+        // 4. Health predicate unknown still reports clock regression.
         assert_eq!(
             evaluate_promotion_gate(
                 &policy,
@@ -4221,5 +4389,112 @@ mod tests {
             ),
             Err(GateError::ClockRegression)
         );
+
+        // 8. Implausible forward jump beyond MAX_SOAK_FORWARD_JUMP_SECS fails closed for
+        //    non-halting evaluations, permits exact boundary (resetting soak via gap), and
+        //    never suppresses safety halts.
+        assert_eq!(MAX_SOAK_FORWARD_JUMP_SECS, 2_592_000);
+        let exact_bound_now = prev
+            .last_evaluated_at_secs
+            .saturating_add(MAX_SOAK_FORWARD_JUMP_SECS as i64);
+        let exact_bound_pass = [HealthSignalObservation {
+            signal_id: "crash-rate",
+            status: Some(HealthPredicateStatus::Pass),
+            observed_at_secs: exact_bound_now,
+        }];
+        let exact_bound = evaluate_promotion_gate(
+            &policy,
+            &GateObservation {
+                now_secs: exact_bound_now,
+                cohort_digest: cohort_a,
+                content_digest: content_a,
+                counts: good_counts,
+                health_signals: &exact_bound_pass,
+            },
+            Some(&prev),
+        );
+        assert!(matches!(
+            exact_bound,
+            Ok(GateEvaluation {
+                decision: GateDecision::Soaking {
+                    started_at_secs,
+                    elapsed_secs: 0,
+                    ..
+                },
+                ..
+            }) if started_at_secs == exact_bound_now
+        ));
+
+        for jump_over in [1_i64, 100_i64] {
+            let jumped_now = exact_bound_now.saturating_add(jump_over);
+            let jumped_pass = [HealthSignalObservation {
+                signal_id: "crash-rate",
+                status: Some(HealthPredicateStatus::Pass),
+                observed_at_secs: jumped_now,
+            }];
+            let jumped_fail = [HealthSignalObservation {
+                signal_id: "crash-rate",
+                status: Some(HealthPredicateStatus::Fail),
+                observed_at_secs: jumped_now,
+            }];
+            assert_eq!(
+                evaluate_promotion_gate(
+                    &policy,
+                    &GateObservation {
+                        now_secs: jumped_now,
+                        cohort_digest: cohort_a,
+                        content_digest: content_a,
+                        counts: good_counts,
+                        health_signals: &jumped_pass,
+                    },
+                    Some(&prev),
+                ),
+                Err(GateError::ClockForwardJump)
+            );
+            assert!(matches!(
+                evaluate_promotion_gate(
+                    &policy,
+                    &GateObservation {
+                        now_secs: jumped_now,
+                        cohort_digest: cohort_a,
+                        content_digest: content_a,
+                        counts: CohortCounts {
+                            verified_succeeded: 10,
+                            failed_terminal: 10,
+                            ..CohortCounts::default()
+                        },
+                        health_signals: &jumped_pass,
+                    },
+                    Some(&prev),
+                ),
+                Ok(GateEvaluation {
+                    decision: GateDecision::Halted {
+                        reason: GateHaltReason::FailureThresholdExceeded,
+                    },
+                    next_soak: None,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                evaluate_promotion_gate(
+                    &policy,
+                    &GateObservation {
+                        now_secs: jumped_now,
+                        cohort_digest: cohort_a,
+                        content_digest: content_a,
+                        counts: good_counts,
+                        health_signals: &jumped_fail,
+                    },
+                    Some(&prev),
+                ),
+                Ok(GateEvaluation {
+                    decision: GateDecision::Halted {
+                        reason: GateHaltReason::HealthPredicateFailed,
+                    },
+                    next_soak: None,
+                    ..
+                })
+            ));
+        }
     }
 }

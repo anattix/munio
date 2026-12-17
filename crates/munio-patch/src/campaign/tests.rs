@@ -3406,6 +3406,7 @@ fn ledger_rejects_stale_or_future_epochs_and_evidence_handles_reboot_pending()
         endpoint_id: String::from("ep-1"),
         idempotency_key: String::from("idem-zero"),
         campaign_epoch: 1,
+        retry_ordinal: 1,
         state: EndpointExecutionState::RebootPending,
         attempt: 1,
     };
@@ -4115,6 +4116,7 @@ fn ledger_cohort_membership_key_bounds_ledger_backed_gate_and_evidence_check_id(
         endpoint_id: String::from("ep-1"),
         idempotency_key: String::from("idem-1"),
         campaign_epoch: u64::MAX,
+        retry_ordinal: 1,
         attempt: 4,
         state: EndpointExecutionState::VerifiedSucceeded,
     };
@@ -4191,16 +4193,18 @@ fn ledger_cohort_membership_key_bounds_ledger_backed_gate_and_evidence_check_id(
         &auth,
         &crypto,
     )?;
-    let expected_check_id = format!(
-        "patch-campaign:{}:rev-{}:epoch-{}:sha256:{}",
-        rec_base.campaign_id,
+    let expected_prefix = format!(
+        "patch-campaign:rev-{}:epoch-{}:retry-{}:attempt-{}:exec-",
         rec_base.campaign_revision,
         rec_base.campaign_epoch,
-        rec_base.content_digest.to_hex()
+        rec_base.retry_ordinal,
+        rec_base.attempt,
     );
-    assert!(expected_check_id.len() <= 256);
+    // Bounded deterministic check_id format stays well under the 256-byte Evidence 0.2 limit:
+    // prefix + 64 lowercase hex digest bytes.
+    assert!(expected_prefix.len() + 64 <= 256);
     let emitted_text = emitted.record().to_canonical_string()?;
-    assert!(emitted_text.contains(&expected_check_id));
+    assert!(emitted_text.contains(&expected_prefix));
 
     // Zero campaign_epoch or oversized campaign_id in a forged record fails closed.
     let mut zero_epoch = rec_base.clone();
@@ -5926,6 +5930,7 @@ fn canonical_campaign_id_grammar_enforced_across_entry_points() -> Result<(), Pa
         endpoint_id: String::from("ep-1"),
         idempotency_key: String::from("del-1"),
         campaign_epoch: 1,
+        retry_ordinal: 1,
         state: EndpointExecutionState::VerifiedSucceeded,
         attempt: 1,
     };
@@ -11091,6 +11096,7 @@ fn emit_patch_compliance_evidence_from_ledger_requires_recorded_execution() -> R
         content_digest: default_content_digest(),
         endpoint_id: String::from("ep-1"),
         idempotency_key: String::from("idem-ev-1"),
+        retry_ordinal: 1,
         state: EndpointExecutionState::VerifiedSucceeded,
         attempt: 4,
     };
@@ -15171,5 +15177,850 @@ fn verified_anchor_floor_cache_batch_and_replace_enforce_capacity_and_monotonici
     assert_eq!(cache.observed_len(), 1);
     assert_eq!(cache.observed_checkpoint(&t2), Some(cp_t2_g1));
     assert!(cache.observed_checkpoint(&t1).is_none());
+    Ok(())
+}
+
+#[test]
+fn clock_regression_and_forward_jump_preserve_campaign_safety_halts_and_soak_recovery()
+-> Result<(), Box<dyn std::error::Error>> {
+    use munio_kernel::gate::MAX_SOAK_FORWARD_JUMP_SECS;
+
+    let t = tenant();
+    let digest = default_content_digest();
+    let max_jump_i64 = i64::try_from(MAX_SOAK_FORWARD_JUMP_SECS)?;
+    let site_window = ScopedWindow {
+        scope: WindowScopeKey {
+            tenant_id: t.clone(),
+            target_scope: String::from("site:clock-lab"),
+        },
+        gate_policy_digest: Sha256Digest::from_bytes([0x11; 32]),
+        interval: WindowInterval {
+            start_utc: 0,
+            end_utc: 100_000_000,
+        },
+    };
+    let registry = MaintenanceWindowRegistry {
+        tenant_id: t.clone(),
+        window_revision_id: String::from("win-clock-1"),
+        windows: vec![site_window],
+        endpoint_scope_memberships: memberships(&[
+            ("ep-1", &["site:clock-lab"]),
+            ("ep-2", &["site:clock-lab"]),
+        ]),
+        pinned_timezone_digests: BTreeMap::new(),
+    };
+    let registry_digest = compute_window_registry_digest(&registry)?;
+    let recovery = valid_recovery_for_tenant_and_digest(t.clone(), None, digest)?;
+
+    let build_camp =
+        |id: &str, ledger: &mut EndpointExecutionLedger| -> Result<CampaignRevision, PatchError> {
+            let policy = GatePolicy {
+                min_success_rate: RationalThreshold {
+                    numerator: 50,
+                    denominator: 100,
+                },
+                max_failure_rate: Some(RationalThreshold {
+                    numerator: 20,
+                    denominator: 100,
+                }),
+                minimum_sample: 1,
+                required_soak_secs: 60,
+                max_evaluation_gap_secs: 600,
+                default_signal_max_age_secs: 600,
+                required_signals: vec![RequiredHealthSignal {
+                    signal_id: String::from("crash-rate"),
+                    max_age_secs: 600,
+                }],
+            };
+            let tpl_canary = RingTemplate {
+                name: String::from("canary"),
+                gate_policy: policy,
+                default_window_revision_id: String::from("win-clock-1"),
+                default_window_registry_digest: registry_digest,
+            };
+            let tpl_broad = RingTemplate {
+                name: String::from("broad"),
+                gate_policy: gate_policy(),
+                default_window_revision_id: String::from("win-clock-1"),
+                default_window_registry_digest: registry_digest,
+            };
+            let ring_specs = vec![
+                RingBuildSpec {
+                    template: tpl_canary,
+                    wave_cohorts: vec![cohort_with_digest(&["ep-1", "ep-2"])?],
+                },
+                RingBuildSpec {
+                    template: tpl_broad,
+                    wave_cohorts: vec![cohort_with_digest(&["ep-3"])?],
+                },
+            ];
+            let mut camp = CampaignRevision::new(CampaignRevisionSpec {
+                campaign_id: String::from(id),
+                revision: 1,
+                tenant_id: t.clone(),
+                catalog_snapshot_id: String::from("snap-clock"),
+                artifact_ids: BTreeSet::from([String::from("pkg-1")]),
+                content_digest: digest,
+                recovery_plan: recovery.clone(),
+                ring_specs,
+                strict_stop: true,
+                now_secs: 1_000,
+            })?;
+            camp.activate_in_ledger(ledger)?;
+            Ok(camp)
+        };
+
+    let scopes = BTreeSet::from([String::from("site:clock-lab")]);
+    let env = ExecutionEnvironment::PersistentHost;
+    let pw_policy = PowerWakePolicy {
+        allow_wake_on_lan: true,
+        require_ac_power: true,
+        min_battery_percent: 50,
+    };
+    let pw_state = EndpointPowerState {
+        is_awake: true,
+        on_ac_power: true,
+        battery_percent: None,
+    };
+    let safety_ok = SafetyEvaluationInput {
+        criticality: DeviceCriticality::Standard,
+        intrusion: ActionIntrusion::Intrusive,
+        target_selection: TargetSelection::NamedAsset,
+        vendor_action_supported: true,
+        override_present: false,
+        override_valid_and_in_scope: false,
+        active_use: SafetyValue::Safe,
+        patient_in_care: SafetyValue::Safe,
+        service_health: SafetyValue::Safe,
+        redundancy: SafetyValue::Safe,
+        redundancy_reservation_leaves_healthy_member: true,
+        additional_sources_verified: true,
+        execution_gates_satisfied: true,
+    };
+
+    // 1. Non-halting clock regression & implausible forward jump fail closed without poisoning
+    //    soak_clock, and pause + activate cleanly resets a skewed soak_clock.
+    let mut ledger = EndpointExecutionLedger::new();
+    let mut camp = build_camp("camp-clock-recovery", &mut ledger)?;
+    for state in [
+        EndpointExecutionState::Queued,
+        EndpointExecutionState::Dispatched,
+        EndpointExecutionState::Applying,
+        EndpointExecutionState::VerifiedSucceeded,
+    ] {
+        let _ = ledger.record_delivery(&camp, "ep-1", "idem-1", 1, state)?;
+    }
+    let unstarted = BTreeMap::from([(String::from("ep-2"), UnstartedEndpointStatus::Pending)]);
+    let pass_at = |ts: i64| {
+        [HealthSignalObservation {
+            signal_id: "crash-rate",
+            status: Some(HealthPredicateStatus::Pass),
+            observed_at_secs: ts,
+        }]
+    };
+
+    // Initial evaluation seeds soak_clock at 5_000.
+    let eval0 = camp.evaluate_active_ring_gate_from_ledger(
+        &mut ledger,
+        5_000,
+        &pass_at(5_000),
+        &unstarted,
+        "101112131415161718191a1b1c1d1e1f",
+    )?;
+    assert!(matches!(eval0.decision, GateDecision::Soaking { .. }));
+    assert!(camp.rings()[0].soak_clock().is_some());
+
+    // Regressed clock while healthy fails closed with ClockRegression and keeps soak_clock intact.
+    assert_eq!(
+        camp.evaluate_active_ring_gate_from_ledger(
+            &mut ledger,
+            4_999,
+            &pass_at(4_999),
+            &unstarted,
+            "202122232425262728292a2b2c2d2e2f",
+        ),
+        Err(PatchError::Gate(GateError::ClockRegression))
+    );
+    assert_eq!(
+        camp.rings()[0]
+            .soak_clock()
+            .map(|s| s.last_evaluated_at_secs),
+        Some(5_000)
+    );
+
+    // Implausible forward jump fails closed with ClockForwardJump without poisoning soak_clock.
+    let far_future = 5_000 + max_jump_i64 + 1;
+    assert_eq!(
+        camp.evaluate_active_ring_gate_from_ledger(
+            &mut ledger,
+            far_future,
+            &pass_at(far_future),
+            &unstarted,
+            "303132333435363738393a3b3c3d3e3f",
+        ),
+        Err(PatchError::Gate(GateError::ClockForwardJump))
+    );
+    assert_eq!(
+        camp.rings()[0]
+            .soak_clock()
+            .map(|s| s.last_evaluated_at_secs),
+        Some(5_000)
+    );
+
+    // Pause + activate resets soak_clock in both campaign and ledger authority, allowing recovery
+    // at an earlier corrected timestamp (e.g., 1_000 < 5_000).
+    let paused_epoch = camp.pause_in_ledger(
+        &mut ledger,
+        1_000,
+        String::from("404142434445464748494a4b4c4d4e4f"),
+    )?;
+    assert_eq!(paused_epoch, 2);
+    assert!(camp.rings()[0].soak_clock().is_none());
+    camp.activate_in_ledger(&mut ledger)?;
+    let recovered_eval = camp.evaluate_active_ring_gate_from_ledger(
+        &mut ledger,
+        1_000,
+        &pass_at(1_000),
+        &unstarted,
+        "505152535455565758595a5b5c5d5e5f",
+    )?;
+    assert!(matches!(
+        recovered_eval.decision,
+        GateDecision::Soaking { .. }
+    ));
+    assert_eq!(
+        camp.rings()[0]
+            .soak_clock()
+            .map(|s| s.last_evaluated_at_secs),
+        Some(1_000)
+    );
+
+    // 2. Under clock regression, explicit HealthPredicateFailed STILL halts, persists Halted in
+    //    ledger authority, and causes admit_endpoint_execution_in_ledger to fail closed.
+    let fail_regressed = [HealthSignalObservation {
+        signal_id: "crash-rate",
+        status: Some(HealthPredicateStatus::Fail),
+        observed_at_secs: 900,
+    }];
+    let health_halt = camp.evaluate_active_ring_gate_from_ledger(
+        &mut ledger,
+        900,
+        &fail_regressed,
+        &unstarted,
+        "606162636465666768696a6b6c6d6e6f",
+    )?;
+    assert!(matches!(
+        health_halt.decision,
+        GateDecision::Halted {
+            reason: GateHaltReason::HealthPredicateFailed,
+        }
+    ));
+    assert_eq!(camp.state(), CampaignState::Halted);
+    let admit_req = EndpointAdmissionRequest {
+        tenant_id: t.clone(),
+        endpoint_id: "ep-2",
+        endpoint_scopes: &scopes,
+        lease_revision: camp.revision(),
+        lease_content_digest: camp.content_digest(),
+        lease_epoch: camp.epoch(),
+        endpoint_online: true,
+        now_secs: 950,
+        start_utc_secs: 960,
+        max_duration_secs: 300,
+        safe_stop_margin_secs: 100,
+        window_registry: &registry,
+        candidate_recovery_plan: &recovery,
+        environment: &env,
+        power_policy: &pw_policy,
+        power_state: &pw_state,
+        safety_input: &safety_ok,
+    };
+    assert!(matches!(
+        camp.admit_endpoint_execution_in_ledger(&ledger, &admit_req),
+        Err(PatchError::InvalidCampaignState { .. })
+    ));
+
+    // 3. Under BOTH clock regression and implausible forward jump, FailureThresholdExceeded STILL
+    //    halts, persists Halted in ledger authority, and blocks admission.
+    for (camp_id, skewed_now) in [
+        ("camp-halt-regressed", 4_000_i64),
+        ("camp-halt-forward-jump", 5_000 + max_jump_i64 + 100),
+    ] {
+        let mut l = EndpointExecutionLedger::new();
+        let mut c = build_camp(camp_id, &mut l)?;
+        for state in [
+            EndpointExecutionState::Queued,
+            EndpointExecutionState::Dispatched,
+            EndpointExecutionState::Applying,
+            EndpointExecutionState::VerifiedSucceeded,
+        ] {
+            let _ = l.record_delivery(&c, "ep-1", "idem-ok", 1, state)?;
+        }
+        let _ = c.evaluate_active_ring_gate_from_ledger(
+            &mut l,
+            5_000,
+            &pass_at(5_000),
+            &unstarted,
+            "707172737475767778797a7b7c7d7e7f",
+        )?;
+        // Now ep-2 fails terminally -> failure rate 50% > 20%.
+        for state in [
+            EndpointExecutionState::Queued,
+            EndpointExecutionState::Dispatched,
+            EndpointExecutionState::Applying,
+            EndpointExecutionState::FailedTerminal,
+        ] {
+            let _ = l.record_delivery(&c, "ep-2", "idem-fail", 1, state)?;
+        }
+        let empty_unstarted = BTreeMap::new();
+        let halt_eval = c.evaluate_active_ring_gate_from_ledger(
+            &mut l,
+            skewed_now,
+            &pass_at(skewed_now),
+            &empty_unstarted,
+            "808182838485868788898a8b8c8d8e8f",
+        )?;
+        assert!(matches!(
+            halt_eval.decision,
+            GateDecision::Halted {
+                reason: GateHaltReason::FailureThresholdExceeded,
+            }
+        ));
+        assert_eq!(c.state(), CampaignState::Halted);
+        assert!(matches!(
+            c.admit_endpoint_execution_in_ledger(
+                &l,
+                &EndpointAdmissionRequest {
+                    tenant_id: t.clone(),
+                    endpoint_id: "ep-1",
+                    endpoint_scopes: &scopes,
+                    lease_revision: c.revision(),
+                    lease_content_digest: c.content_digest(),
+                    lease_epoch: c.epoch(),
+                    endpoint_online: true,
+                    now_secs: 5_100,
+                    start_utc_secs: 5_110,
+                    max_duration_secs: 300,
+                    safe_stop_margin_secs: 100,
+                    window_registry: &registry,
+                    candidate_recovery_plan: &recovery,
+                    environment: &env,
+                    power_policy: &pw_policy,
+                    power_state: &pw_state,
+                    safety_input: &safety_ok,
+                },
+            ),
+            Err(PatchError::InvalidCampaignState { .. })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn retry_evidence_identities_tombstone_attempts_and_fail_dominant_rollups()
+-> Result<(), Box<dyn std::error::Error>> {
+    let t1 = tenant();
+    let digest = default_content_digest();
+    let signer = principal("svc:patch-evidence-rollup")?;
+    let policy_digest = Sha256Digest::from_bytes([0x66; 32]);
+    let keys = signer_keys("ev-rollup", 0x67);
+    let auth = [AuthorizedSigner {
+        tenant_id: &t1,
+        principal_id: &signer,
+        purpose: SignerPurpose::ComplianceEvidence,
+        trusted_keys: &keys,
+    }];
+    let verifier = DeterministicPatchVerifier;
+    let crypto = test_crypto_context(&verifier);
+
+    let mut ledger = EndpointExecutionLedger::new();
+    let mut camp = build_active_campaign_with_params(
+        "camp-retry-rollup",
+        1,
+        t1.clone(),
+        digest,
+        &[
+            "ep-recovered",
+            "ep-clean",
+            "ep-reboot",
+            "ep-applying",
+            "ep-direct-rec",
+        ],
+    )?;
+
+    // ep-recovered: fails on idem-1 (retry_ordinal 1, attempt 4), then succeeds on idem-2
+    // (retry_ordinal 2, attempt 4).
+    for state in [
+        EndpointExecutionState::Queued,
+        EndpointExecutionState::Dispatched,
+        EndpointExecutionState::Applying,
+        EndpointExecutionState::FailedTerminal,
+    ] {
+        let _ = ledger.record_delivery(&camp, "ep-recovered", "idem-1", 1, state)?;
+    }
+    for state in [
+        EndpointExecutionState::Queued,
+        EndpointExecutionState::Dispatched,
+        EndpointExecutionState::Applying,
+        EndpointExecutionState::VerifiedSucceeded,
+    ] {
+        let _ = ledger.record_delivery(&camp, "ep-recovered", "idem-2", 1, state)?;
+    }
+
+    // ep-clean: single VerifiedSucceeded.
+    for state in [
+        EndpointExecutionState::Queued,
+        EndpointExecutionState::Dispatched,
+        EndpointExecutionState::Applying,
+        EndpointExecutionState::VerifiedSucceeded,
+    ] {
+        let _ = ledger.record_delivery(&camp, "ep-clean", "idem-clean", 1, state)?;
+    }
+
+    // ep-reboot: RebootPending (unknown).
+    for state in [
+        EndpointExecutionState::Queued,
+        EndpointExecutionState::Dispatched,
+        EndpointExecutionState::Applying,
+        EndpointExecutionState::RebootPending,
+    ] {
+        let _ = ledger.record_delivery(&camp, "ep-reboot", "idem-reboot", 1, state)?;
+    }
+
+    // ep-applying: in-progress Applying (unknown).
+    for state in [
+        EndpointExecutionState::Queued,
+        EndpointExecutionState::Dispatched,
+        EndpointExecutionState::Applying,
+    ] {
+        let _ = ledger.record_delivery(&camp, "ep-applying", "idem-applying", 1, state)?;
+    }
+
+    // ep-direct-rec: FailedTerminal before compaction, then RecoveredAfterFailure after compaction
+    // on the same idempotency_key to verify tombstone attempt preservation and increment.
+    for state in [
+        EndpointExecutionState::Queued,
+        EndpointExecutionState::Dispatched,
+        EndpointExecutionState::Applying,
+        EndpointExecutionState::FailedTerminal,
+    ] {
+        let _ = ledger.record_delivery(&camp, "ep-direct-rec", "idem-direct", 1, state)?;
+    }
+
+    let make_meta = |record_id: &'static str| ComplianceEvidenceMetadata {
+        record_id,
+        signer_id: &signer,
+        policy_revision_digest: &policy_digest,
+        collected_at_rfc3339: "2026-12-16T12:00:00Z",
+        framework: "CIS",
+        framework_version: "8.1",
+        control_id: "CIS-7.3",
+    };
+
+    // 1. Per-execution evidence for ep-recovered idem-1 vs idem-2 produces distinct check_ids
+    //    carrying retry-1 / retry-2 and attempt-4, with fail vs pass status respectively.
+    let rec_fail = ledger
+        .get(
+            &t1,
+            "camp-retry-rollup",
+            1,
+            digest,
+            "ep-recovered",
+            "idem-1",
+        )
+        .ok_or(PatchError::InvalidCampaignState {
+            reason: "missing idem-1",
+        })?
+        .clone();
+    let rec_retry = ledger
+        .get(
+            &t1,
+            "camp-retry-rollup",
+            1,
+            digest,
+            "ep-recovered",
+            "idem-2",
+        )
+        .ok_or(PatchError::InvalidCampaignState {
+            reason: "missing idem-2",
+        })?
+        .clone();
+    assert_eq!(rec_fail.retry_ordinal, 1);
+    assert_eq!(rec_fail.attempt, 4);
+    assert_eq!(rec_retry.retry_ordinal, 2);
+    assert_eq!(rec_retry.attempt, 4);
+
+    let emit_exec = |ledger: &EndpointExecutionLedger,
+                     rec: &EndpointExecutionRecord,
+                     record_id: &'static str|
+     -> Result<String, PatchError> {
+        let meta = make_meta(record_id);
+        let payload =
+            build_patch_compliance_evidence_signing_payload(rec, crypto.expected_suite, &meta)?;
+        let env = sign_envelope(SignatureDomain::Evidence, payload, &keys);
+        let (validated, _ocsf) = emit_patch_compliance_evidence_from_ledger(
+            ledger,
+            &LedgerExecutionLookup {
+                tenant_id: &rec.tenant_id,
+                campaign_id: &rec.campaign_id,
+                campaign_revision: rec.campaign_revision,
+                content_digest: rec.content_digest,
+                endpoint_id: &rec.endpoint_id,
+                idempotency_key: &rec.idempotency_key,
+            },
+            &meta,
+            &env,
+            &auth,
+            &crypto,
+        )?;
+        Ok(validated.record().to_canonical_string()?)
+    };
+
+    let live_fail_json = emit_exec(&ledger, &rec_fail, "ev-exec-fail-live")?;
+    let live_retry_json = emit_exec(&ledger, &rec_retry, "ev-exec-retry-live")?;
+    assert!(live_fail_json.contains("patch-campaign:rev-1:epoch-1:retry-1:attempt-4:exec-"));
+    assert!(live_fail_json.contains("\"status\":\"fail\""));
+    assert!(live_fail_json.contains("\"status_id\":3"));
+    assert!(live_retry_json.contains("patch-campaign:rev-1:epoch-1:retry-2:attempt-4:exec-"));
+    assert!(live_retry_json.contains("\"status\":\"pass\""));
+    assert!(live_retry_json.contains("\"status_id\":1"));
+    assert_ne!(live_fail_json, live_retry_json);
+
+    // 2. Per-endpoint fail-dominant rollup helper emits authoritative status across all states.
+    let emit_rollup = |ledger: &EndpointExecutionLedger,
+                       endpoint_id: &str,
+                       record_id: &'static str|
+     -> Result<String, PatchError> {
+        let lookup = LedgerEndpointRollupLookup {
+            tenant_id: &t1,
+            campaign_id: "camp-retry-rollup",
+            campaign_revision: 1,
+            content_digest: digest,
+            endpoint_id,
+        };
+        let meta = make_meta(record_id);
+        let payload = build_patch_compliance_rollup_evidence_signing_payload(
+            ledger,
+            &lookup,
+            crypto.expected_suite,
+            &meta,
+        )?;
+        let env = sign_envelope(SignatureDomain::Evidence, payload, &keys);
+        let (validated, ocsf) = emit_patch_compliance_rollup_evidence_from_ledger(
+            ledger, &lookup, &meta, &env, &auth, &crypto,
+        )?;
+        assert_eq!(ocsf.manifest.class_uid, Some(2003));
+        Ok(validated.record().to_canonical_string()?)
+    };
+
+    let rollup_rec_live = emit_rollup(&ledger, "ep-recovered", "ev-rollup-rec-live")?;
+    assert!(rollup_rec_live.contains("patch-campaign-rollup:rev-1:epoch-1:executions-2:rollup-"));
+    assert!(rollup_rec_live.contains("\"status\":\"fail\""));
+    assert!(rollup_rec_live.contains("\"status_id\":3"));
+
+    let rollup_clean_live = emit_rollup(&ledger, "ep-clean", "ev-rollup-clean-live")?;
+    assert!(rollup_clean_live.contains("patch-campaign-rollup:rev-1:epoch-1:executions-1:rollup-"));
+    assert!(rollup_clean_live.contains("\"status\":\"pass\""));
+    assert!(rollup_clean_live.contains("\"status_id\":1"));
+
+    let rollup_reboot_live = emit_rollup(&ledger, "ep-reboot", "ev-rollup-reboot-live")?;
+    assert!(rollup_reboot_live.contains("\"status\":\"unknown\""));
+    assert!(rollup_reboot_live.contains("\"status_id\":0"));
+
+    let rollup_applying_live = emit_rollup(&ledger, "ep-applying", "ev-rollup-applying-live")?;
+    assert!(rollup_applying_live.contains("\"status\":\"unknown\""));
+    assert!(rollup_applying_live.contains("\"status_id\":0"));
+
+    // 3. Compact terminal records and verify BOTH per-execution evidence (exact retry_ordinal and
+    //    attempt) AND per-endpoint rollups remain identical and authoritative!
+    assert_eq!(ledger.compact_terminal_records_for_tenant(&t1), 4);
+    let compacted_fail_json = emit_exec(&ledger, &rec_fail, "ev-exec-fail-compacted")?;
+    let compacted_retry_json = emit_exec(&ledger, &rec_retry, "ev-exec-retry-compacted")?;
+    assert!(compacted_fail_json.contains("patch-campaign:rev-1:epoch-1:retry-1:attempt-4:exec-"));
+    assert!(compacted_retry_json.contains("patch-campaign:rev-1:epoch-1:retry-2:attempt-4:exec-"));
+
+    let rollup_rec_compacted = emit_rollup(&ledger, "ep-recovered", "ev-rollup-rec-compacted")?;
+    assert!(
+        rollup_rec_compacted.contains("patch-campaign-rollup:rev-1:epoch-1:executions-2:rollup-")
+    );
+    assert!(rollup_rec_compacted.contains("\"status\":\"fail\""));
+    assert!(rollup_rec_compacted.contains("\"status_id\":3"));
+
+    let rollup_clean_compacted = emit_rollup(&ledger, "ep-clean", "ev-rollup-clean-compacted")?;
+    assert!(rollup_clean_compacted.contains("\"status\":\"pass\""));
+
+    // Transition compacted FailedTerminal tombstone on ep-direct-rec -> RecoveredAfterFailure:
+    // attempt MUST increment from 4 to 5, and both execution and rollup evidence MUST report fail.
+    assert_eq!(
+        ledger.record_delivery(
+            &camp,
+            "ep-direct-rec",
+            "idem-direct",
+            1,
+            EndpointExecutionState::RecoveredAfterFailure,
+        )?,
+        DeliveryOutcome::Transitioned
+    );
+    let rec_direct_after = EndpointExecutionRecord {
+        tenant_id: t1.clone(),
+        campaign_id: String::from("camp-retry-rollup"),
+        campaign_revision: 1,
+        content_digest: digest,
+        endpoint_id: String::from("ep-direct-rec"),
+        idempotency_key: String::from("idem-direct"),
+        campaign_epoch: 1,
+        retry_ordinal: 1,
+        attempt: 5,
+        state: EndpointExecutionState::RecoveredAfterFailure,
+    };
+    let direct_rec_json = emit_exec(&ledger, &rec_direct_after, "ev-exec-direct-rec")?;
+    assert!(direct_rec_json.contains("patch-campaign:rev-1:epoch-1:retry-1:attempt-5:exec-"));
+    assert!(direct_rec_json.contains("\"status\":\"fail\""));
+    assert!(direct_rec_json.contains("\"status_id\":3"));
+
+    let rollup_direct_rec = emit_rollup(&ledger, "ep-direct-rec", "ev-rollup-direct-rec")?;
+    assert!(rollup_direct_rec.contains("patch-campaign-rollup:rev-1:epoch-1:executions-1:rollup-"));
+    assert!(rollup_direct_rec.contains("\"status\":\"fail\""));
+    assert!(rollup_direct_rec.contains("\"status_id\":3"));
+
+    // 4. Negative validation on invalid per-execution & rollup fields fails closed.
+    let meta = make_meta("ev-invalid");
+    let mut bad_retry = rec_fail.clone();
+    bad_retry.retry_ordinal = 0;
+    assert_eq!(
+        build_patch_compliance_evidence_signing_payload(&bad_retry, crypto.expected_suite, &meta),
+        Err(PatchError::InvalidField {
+            field: "retry_ordinal",
+        })
+    );
+    let mut bad_attempt = rec_fail.clone();
+    bad_attempt.attempt = 0;
+    assert_eq!(
+        build_patch_compliance_evidence_signing_payload(&bad_attempt, crypto.expected_suite, &meta),
+        Err(PatchError::InvalidField { field: "attempt" })
+    );
+    let mut bad_idem_empty = rec_fail.clone();
+    bad_idem_empty.idempotency_key = String::from("   ");
+    assert_eq!(
+        build_patch_compliance_evidence_signing_payload(
+            &bad_idem_empty,
+            crypto.expected_suite,
+            &meta
+        ),
+        Err(PatchError::InvalidField {
+            field: "idempotency_key",
+        })
+    );
+    let mut exact_idem_max = rec_fail.clone();
+    exact_idem_max.idempotency_key = "k".repeat(MAX_EXECUTION_IDEMPOTENCY_KEY_BYTES);
+    assert!(
+        build_patch_compliance_evidence_signing_payload(
+            &exact_idem_max,
+            crypto.expected_suite,
+            &meta,
+        )
+        .is_ok()
+    );
+    let mut bad_idem_long = rec_fail.clone();
+    bad_idem_long.idempotency_key = "k".repeat(MAX_EXECUTION_IDEMPOTENCY_KEY_BYTES + 1);
+    assert_eq!(
+        build_patch_compliance_evidence_signing_payload(
+            &bad_idem_long,
+            crypto.expected_suite,
+            &meta
+        ),
+        Err(PatchError::InvalidField {
+            field: "idempotency_key",
+        })
+    );
+    let mut exact_ep_max = rec_fail.clone();
+    exact_ep_max.endpoint_id = "e".repeat(MAX_EXECUTION_ENDPOINT_ID_BYTES);
+    assert!(
+        build_patch_compliance_evidence_signing_payload(
+            &exact_ep_max,
+            crypto.expected_suite,
+            &meta
+        )
+        .is_ok()
+    );
+    let mut bad_ep = rec_fail.clone();
+    bad_ep.endpoint_id = "e".repeat(MAX_EXECUTION_ENDPOINT_ID_BYTES + 1);
+    assert_eq!(
+        build_patch_compliance_evidence_signing_payload(&bad_ep, crypto.expected_suite, &meta),
+        Err(PatchError::InvalidField {
+            field: "endpoint_id",
+        })
+    );
+
+    // Rollup rejects zero revision, invalid campaign_id, and missing endpoint.
+    assert_eq!(
+        build_patch_compliance_rollup_evidence_signing_payload(
+            &ledger,
+            &LedgerEndpointRollupLookup {
+                tenant_id: &t1,
+                campaign_id: "camp-retry-rollup",
+                campaign_revision: 0,
+                content_digest: digest,
+                endpoint_id: "ep-recovered",
+            },
+            crypto.expected_suite,
+            &meta,
+        ),
+        Err(PatchError::InvalidField {
+            field: "campaign_revision",
+        })
+    );
+    assert_eq!(
+        build_patch_compliance_rollup_evidence_signing_payload(
+            &ledger,
+            &LedgerEndpointRollupLookup {
+                tenant_id: &t1,
+                campaign_id: "camp-retry-rollup",
+                campaign_revision: 1,
+                content_digest: digest,
+                endpoint_id: "ep-missing",
+            },
+            crypto.expected_suite,
+            &meta,
+        ),
+        Err(PatchError::InvalidCampaignState {
+            reason: "no execution records found for endpoint rollup in ledger",
+        })
+    );
+
+    // 5. Complete remaining in-progress executions, then prune the retired campaign and confirm
+    //    endpoint_execution_ordinals and rollup data are cleaned up.
+    let _ = ledger.record_delivery(
+        &camp,
+        "ep-reboot",
+        "idem-reboot",
+        1,
+        EndpointExecutionState::VerifiedSucceeded,
+    )?;
+    let _ = ledger.record_delivery(
+        &camp,
+        "ep-applying",
+        "idem-applying",
+        1,
+        EndpointExecutionState::FailedTerminal,
+    )?;
+    let _ = camp.halt_in_ledger(
+        &mut ledger,
+        2_000,
+        String::from("909192939495969798999a9b9c9d9e9f"),
+    )?;
+    assert_eq!(ledger.prune_retired_campaign(&camp)?, 6);
+    assert_eq!(
+        build_patch_compliance_rollup_evidence_signing_payload(
+            &ledger,
+            &LedgerEndpointRollupLookup {
+                tenant_id: &t1,
+                campaign_id: "camp-retry-rollup",
+                campaign_revision: 1,
+                content_digest: digest,
+                endpoint_id: "ep-recovered",
+            },
+            crypto.expected_suite,
+            &meta,
+        ),
+        Err(PatchError::InvalidCampaignState {
+            reason: "no execution records found for endpoint rollup in ledger",
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn reclaim_retired_campaign_cleans_only_matching_execution_ordinals()
+-> Result<(), Box<dyn std::error::Error>> {
+    let t_a = TenantId::from_bytes([0x11; 16]);
+    let t_b = TenantId::from_bytes([0x33; 16]);
+    let digest = default_content_digest();
+
+    // Case 1: Pruning (t_a, "camp-a", rev 1) removes only its execution ordinal while retaining
+    // immediately adjacent (t_a, "camp-b", rev 1) and (t_b, "camp-a", rev 1).
+    let mut ledger = EndpointExecutionLedger::new();
+    let mut camp_a1 =
+        build_active_campaign_with_params("camp-a", 1, t_a.clone(), digest, &["ep-1"])?;
+    let camp_b1 = build_active_campaign_with_params("camp-b", 1, t_a.clone(), digest, &["ep-1"])?;
+    let camp_tb1 = build_active_campaign_with_params("camp-a", 1, t_b.clone(), digest, &["ep-1"])?;
+    for camp in [&camp_a1, &camp_b1, &camp_tb1] {
+        for state in [
+            EndpointExecutionState::Queued,
+            EndpointExecutionState::Dispatched,
+            EndpointExecutionState::Applying,
+            EndpointExecutionState::FailedTerminal,
+        ] {
+            let _ = ledger.record_delivery(camp, "ep-1", "idem-1", 1, state)?;
+        }
+    }
+    assert_eq!(ledger.retained_execution_ordinal_count(), 3);
+
+    let _ = camp_a1.halt_in_ledger(&mut ledger, 2_000, NONCE_A.to_owned())?;
+    let _ = ledger.prune_retired_campaign(&camp_a1)?;
+    assert_eq!(ledger.retained_execution_ordinal_count(), 2);
+
+    let _ = ledger.record_delivery(
+        &camp_b1,
+        "ep-1",
+        "idem-2",
+        1,
+        EndpointExecutionState::Queued,
+    )?;
+    let rec_b1 = ledger
+        .get(&t_a, "camp-b", 1, digest, "ep-1", "idem-2")
+        .ok_or(PatchError::InvalidCampaignState {
+            reason: "missing camp-b retry",
+        })?;
+    assert_eq!(rec_b1.retry_ordinal, 2);
+
+    // Case 2: Pruning (t_a, "camp-a", rev 1) retains newer rev 2 of the same campaign, and then
+    // pruning rev 2 removes only t_a's ordinal while retaining immediately adjacent t_b's ordinal.
+    let mut ledger2 = EndpointExecutionLedger::new();
+    let mut c_a1 = build_active_campaign_with_params("camp-a", 1, t_a.clone(), digest, &["ep-1"])?;
+    let mut c_a2 = build_active_campaign_with_params("camp-a", 2, t_a.clone(), digest, &["ep-1"])?;
+    let c_tb1 = build_active_campaign_with_params("camp-a", 1, t_b.clone(), digest, &["ep-1"])?;
+    for camp in [&c_a1, &c_a2, &c_tb1] {
+        for state in [
+            EndpointExecutionState::Queued,
+            EndpointExecutionState::Dispatched,
+            EndpointExecutionState::Applying,
+            EndpointExecutionState::FailedTerminal,
+        ] {
+            let _ = ledger2.record_delivery(camp, "ep-1", "idem-1", 1, state)?;
+        }
+    }
+    assert_eq!(ledger2.retained_execution_ordinal_count(), 3);
+
+    let _ = c_a1.halt_in_ledger(&mut ledger2, 2_000, NONCE_B.to_owned())?;
+    let _ = ledger2.prune_retired_campaign(&c_a1)?;
+    assert_eq!(ledger2.retained_execution_ordinal_count(), 2);
+
+    for state in [
+        EndpointExecutionState::Queued,
+        EndpointExecutionState::Dispatched,
+        EndpointExecutionState::Applying,
+        EndpointExecutionState::FailedTerminal,
+    ] {
+        let _ = ledger2.record_delivery(&c_a2, "ep-1", "idem-2", 1, state)?;
+    }
+    let rec_a2 = ledger2
+        .get(&t_a, "camp-a", 2, digest, "ep-1", "idem-2")
+        .ok_or(PatchError::InvalidCampaignState {
+            reason: "missing camp-a rev 2 retry",
+        })?;
+    assert_eq!(rec_a2.retry_ordinal, 2);
+
+    let _ = c_a2.halt_in_ledger(&mut ledger2, 2_001, NONCE_C.to_owned())?;
+    let _ = ledger2.prune_retired_campaign(&c_a2)?;
+    assert_eq!(ledger2.retained_execution_ordinal_count(), 1);
+
+    let _ = ledger2.record_delivery(&c_tb1, "ep-1", "idem-2", 1, EndpointExecutionState::Queued)?;
+    let rec_tb1 = ledger2
+        .get(&t_b, "camp-a", 1, digest, "ep-1", "idem-2")
+        .ok_or(PatchError::InvalidCampaignState {
+            reason: "missing t_b camp-a retry",
+        })?;
+    assert_eq!(rec_tb1.retry_ordinal, 2);
     Ok(())
 }

@@ -541,6 +541,16 @@ pub struct ChannelMonotonicAnchor {
     /// [`ReleaseChannel::observed_sequence_digests`] upon restoration so restarts cannot erase
     /// prior equivocation evidence.
     pub required_sequence_digests: BTreeMap<u64, Sha256Digest>,
+    /// Optional externally trusted exclusive lower bound (`>= 1`) for historical sequences that
+    /// have legitimately aged out of the bounded sliding window
+    /// (`MAX_CHANNEL_OBSERVED_SEQUENCE_DIGESTS`).
+    ///
+    /// When `None` (fail-closed default), every entry in `required_sequence_digests` must be
+    /// present with a matching digest in the restored history map. When `Some(evicted_below)`, a
+    /// missing required sequence `seq` is excused only when `seq < evicted_below`, the restored
+    /// window is full, `seq < restored.effective_sequence_floor()`, and `seq` is strictly below
+    /// the minimum retained sequence.
+    pub trusted_evicted_below_sequence: Option<u64>,
     /// Optional minimum [`RevocationArchiveCheckpoint`] that must be preserved upon restoration.
     pub min_revocation_archive_checkpoint: Option<RevocationArchiveCheckpoint>,
 }
@@ -949,8 +959,14 @@ impl ReleaseChannel {
                 field: "revocation_quarantined",
             });
         }
+        let effective_floor = state
+            .pinned_catalog_sequence
+            .max(state.inherited_sequence_floor);
         if state.observed_sequence_digests.len() > MAX_CHANNEL_OBSERVED_SEQUENCE_DIGESTS
-            || state.observed_sequence_digests.contains_key(&0)
+            || state
+                .observed_sequence_digests
+                .keys()
+                .any(|&seq| seq == 0 || seq > effective_floor)
         {
             return Err(PatchError::InvalidField {
                 field: "observed_sequence_digests",
@@ -960,9 +976,6 @@ impl ReleaseChannel {
             cp.validate(&state.tenant_id, &state.channel_id)?;
         }
         let mut observed_sequence_digests = state.observed_sequence_digests;
-        let effective_floor = state
-            .pinned_catalog_sequence
-            .max(state.inherited_sequence_floor);
         record_sequence_digest_sliding(
             &mut observed_sequence_digests,
             state.pinned_catalog_sequence,
@@ -1052,6 +1065,11 @@ impl ReleaseChannel {
         {
             return Err(PatchError::SequenceDigestEquivocation);
         }
+        if anchor.trusted_evicted_below_sequence == Some(0) {
+            return Err(PatchError::InvalidField {
+                field: "trusted_evicted_below_sequence",
+            });
+        }
         let min_retained_seq = restored.observed_sequence_digests.keys().next().copied();
         let window_full =
             restored.observed_sequence_digests.len() >= MAX_CHANNEL_OBSERVED_SEQUENCE_DIGESTS;
@@ -1069,10 +1087,12 @@ impl ReleaseChannel {
                 }
                 None => {
                     let evicted_below_window = window_full
-                        && matches!(seq.cmp(&restored_floor), core::cmp::Ordering::Less)
-                        && min_retained_seq.is_some_and(|min_s| {
-                            matches!(seq.cmp(&min_s), core::cmp::Ordering::Less)
-                        });
+                        && anchor
+                            .trusted_evicted_below_sequence
+                            .is_some_and(|evicted_below| {
+                                min_retained_seq.is_some_and(|min_s| evicted_below <= min_s)
+                                    && seq < evicted_below
+                            });
                     if !evicted_below_window {
                         return Err(PatchError::SequenceDigestEquivocation);
                     }
@@ -1437,7 +1457,7 @@ fn record_sequence_digest(
     Ok(())
 }
 
-fn record_sequence_digest_sliding(
+pub(super) fn record_sequence_digest_sliding(
     map: &mut BTreeMap<u64, Sha256Digest>,
     sequence: u64,
     digest: Option<Sha256Digest>,

@@ -1165,6 +1165,16 @@ impl CampaignRevision {
     /// waves up through the active wave against the active ring's `max_failure_rate`, halting
     /// immediately if either ceiling is exceeded.
     ///
+    /// Safety halts (`FailureThresholdExceeded` and `HealthPredicateFailed`) always take
+    /// precedence over clock regression (`GateError::ClockRegression`) and implausible forward
+    /// jumps (`GateError::ClockForwardJump`) so a skewed wall clock can never suppress halting or
+    /// persisting `CampaignState::Halted` in `ledger`. Non-halting evaluations exceeding
+    /// [`munio_kernel::gate::MAX_SOAK_FORWARD_JUMP_SECS`] fail closed with
+    /// [`munio_kernel::gate::GateError::ClockForwardJump`] without poisoning `soak_clock`. If an
+    /// initial soak timestamp was persisted from a skewed future clock, operators recover by
+    /// calling [`Self::pause_in_ledger`] followed by [`Self::activate_in_ledger`], which atomically
+    /// clears `soak_clock` on both the campaign and ledger authority.
+    ///
     /// # Errors
     ///
     /// Returns [`PatchError`] if `unstarted_dispositions` references an endpoint outside the

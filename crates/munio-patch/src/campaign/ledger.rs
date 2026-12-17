@@ -76,7 +76,11 @@ pub struct EndpointExecutionRecord {
     pub idempotency_key: String,
     /// Campaign epoch bound to this execution.
     pub campaign_epoch: u64,
-    /// Monotonic attempt counter (`>= 1`).
+    /// Monotonic per-endpoint execution ordinal (`>= 1`) assigned across distinct
+    /// `idempotency_key` deliveries for the same `(tenant_id, campaign_id, campaign_revision,
+    /// content_digest, endpoint_id)`.
+    pub retry_ordinal: u32,
+    /// Monotonic attempt counter (`>= 1`) incremented on state transitions within this execution.
     pub attempt: u32,
     /// Current execution state.
     pub state: EndpointExecutionState,
@@ -140,6 +144,8 @@ pub(super) struct CampaignIdentityKey {
 pub(super) struct TerminalTombstone {
     state: EndpointExecutionState,
     campaign_epoch: u64,
+    attempt: u32,
+    retry_ordinal: u32,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AuthorityTransition {
@@ -443,6 +449,7 @@ pub struct EndpointExecutionLedger {
     pub(super) campaign_authority: BTreeMap<(TenantId, String, u64), CampaignAuthorityState>,
     pub(super) authority_tenant_counts: BTreeMap<TenantId, usize>,
     pub(super) durable_succeeded: BTreeSet<EndpointTargetKey>,
+    pub(super) endpoint_execution_ordinals: BTreeMap<EndpointTargetKey, u32>,
     pub(super) tenant_counts: BTreeMap<TenantId, usize>,
     pub(super) campaign_counts: BTreeMap<CampaignIdentityKey, usize>,
     pub(super) reserved_campaigns: BTreeMap<CampaignIdentityKey, usize>,
@@ -558,6 +565,7 @@ impl Default for EndpointExecutionLedger {
             campaign_authority: BTreeMap::new(),
             authority_tenant_counts: BTreeMap::new(),
             durable_succeeded: BTreeSet::new(),
+            endpoint_execution_ordinals: BTreeMap::new(),
             tenant_counts: BTreeMap::new(),
             campaign_counts: BTreeMap::new(),
             reserved_campaigns: BTreeMap::new(),
@@ -705,6 +713,7 @@ impl EndpointExecutionLedger {
             campaign_authority: BTreeMap::new(),
             authority_tenant_counts: BTreeMap::new(),
             durable_succeeded: BTreeSet::new(),
+            endpoint_execution_ordinals: BTreeMap::new(),
             tenant_counts: BTreeMap::new(),
             campaign_counts: BTreeMap::new(),
             reserved_campaigns: BTreeMap::new(),
@@ -1478,6 +1487,12 @@ impl EndpointExecutionLedger {
         self.records.is_empty() && self.terminal_tombstones.is_empty()
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn retained_execution_ordinal_count(&self) -> usize {
+        self.endpoint_execution_ordinals.len()
+    }
+
     /// Configured maximum number of distinct execution entries retained by this ledger.
     #[must_use]
     pub const fn capacity_limit(&self) -> usize {
@@ -1522,6 +1537,8 @@ impl EndpointExecutionLedger {
                     TerminalTombstone {
                         state: rec.state,
                         campaign_epoch: rec.campaign_epoch,
+                        attempt: rec.attempt,
+                        retry_ordinal: rec.retry_ordinal,
                     },
                 );
             }
@@ -1609,7 +1626,7 @@ impl EndpointExecutionLedger {
         };
         let succeeded_keys: Vec<EndpointTargetKey> = self
             .durable_succeeded
-            .range(target_start..)
+            .range(target_start.clone()..)
             .take_while(|target| {
                 target.tenant_id == *tenant_id
                     && target.campaign_id == campaign_id
@@ -1619,6 +1636,19 @@ impl EndpointExecutionLedger {
             .collect();
         for key in succeeded_keys {
             self.durable_succeeded.remove(&key);
+        }
+        let ordinal_keys: Vec<EndpointTargetKey> = self
+            .endpoint_execution_ordinals
+            .range(target_start..)
+            .take_while(|(target, _)| {
+                target.tenant_id == *tenant_id
+                    && target.campaign_id == campaign_id
+                    && target.campaign_revision <= up_to_revision
+            })
+            .map(|(target, _)| target.clone())
+            .collect();
+        for key in ordinal_keys {
+            self.endpoint_execution_ordinals.remove(&key);
         }
 
         let camp_start = CampaignIdentityKey {
@@ -2111,6 +2141,7 @@ impl EndpointExecutionLedger {
             )?;
             tombstone.state = next_state;
             tombstone.campaign_epoch = presented_epoch;
+            tombstone.attempt = tombstone.attempt.saturating_add(1);
             self.commit_campaign_authority_with_retirement_check(
                 campaign,
                 next_authority,
@@ -2181,6 +2212,14 @@ impl EndpointExecutionLedger {
         let next_authority =
             self.prepare_campaign_authority(campaign, AuthorityTransition::Observe)?;
         self.commit_campaign_authority(campaign, next_authority, observed_hwm);
+        let retry_ordinal = self
+            .endpoint_execution_ordinals
+            .get(&target)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.endpoint_execution_ordinals
+            .insert(target, retry_ordinal);
         self.records.insert(
             key,
             EndpointExecutionRecord {
@@ -2191,6 +2230,7 @@ impl EndpointExecutionLedger {
                 endpoint_id: endpoint_id.to_owned(),
                 idempotency_key: idempotency_key.to_owned(),
                 campaign_epoch: presented_epoch,
+                retry_ordinal,
                 attempt: 1,
                 state: next_state,
             },
@@ -2248,7 +2288,7 @@ impl EndpointExecutionLedger {
         content_digest: Sha256Digest,
         endpoint_id: &str,
         idempotency_key: &str,
-    ) -> Option<(EndpointExecutionState, u64)> {
+    ) -> Option<(EndpointExecutionState, u64, u32, u32)> {
         let key = ExecutionKey {
             tenant_id: tenant_id.clone(),
             campaign_id: campaign_id.to_owned(),
@@ -2258,11 +2298,97 @@ impl EndpointExecutionLedger {
             idempotency_key: idempotency_key.to_owned(),
         };
         if let Some(rec) = self.records.get(&key) {
-            return Some((rec.state, rec.campaign_epoch));
+            return Some((
+                rec.state,
+                rec.campaign_epoch,
+                rec.attempt,
+                rec.retry_ordinal,
+            ));
         }
-        self.terminal_tombstones
-            .get(&key)
-            .map(|tomb| (tomb.state, tomb.campaign_epoch))
+        self.terminal_tombstones.get(&key).map(|tomb| {
+            (
+                tomb.state,
+                tomb.campaign_epoch,
+                tomb.attempt,
+                tomb.retry_ordinal,
+            )
+        })
+    }
+
+    pub(super) fn get_endpoint_rollup_evidence_outcome(
+        &self,
+        tenant_id: &TenantId,
+        campaign_id: &str,
+        campaign_revision: u64,
+        content_digest: Sha256Digest,
+        endpoint_id: &str,
+    ) -> Option<(EndpointExecutionState, u64, u32)> {
+        let prefix_start = ExecutionKey {
+            tenant_id: tenant_id.clone(),
+            campaign_id: campaign_id.to_owned(),
+            campaign_revision,
+            content_digest,
+            endpoint_id: endpoint_id.to_owned(),
+            idempotency_key: String::new(),
+        };
+        let matches_endpoint = |key: &ExecutionKey| {
+            key.tenant_id == *tenant_id
+                && key.campaign_id == campaign_id
+                && key.campaign_revision == campaign_revision
+                && key.content_digest == content_digest
+                && key.endpoint_id == endpoint_id
+        };
+
+        let mut rollup = EndpointRollup::default();
+        let mut max_epoch = 0u64;
+        let mut execution_count = 0u32;
+
+        for (state, epoch) in self
+            .records
+            .range(prefix_start.clone()..)
+            .take_while(|(k, _)| matches_endpoint(k))
+            .map(|(_, rec)| (rec.state, rec.campaign_epoch))
+            .chain(
+                self.terminal_tombstones
+                    .range(prefix_start..)
+                    .take_while(|(k, _)| matches_endpoint(k))
+                    .map(|(_, tomb)| (tomb.state, tomb.campaign_epoch)),
+            )
+        {
+            execution_count = execution_count.saturating_add(1);
+            max_epoch = max_epoch.max(epoch);
+            match state {
+                EndpointExecutionState::VerifiedSucceeded => rollup.has_verified_succeeded = true,
+                EndpointExecutionState::FailedTerminal => rollup.has_failed_terminal = true,
+                EndpointExecutionState::RecoveredAfterFailure => rollup.has_recovered = true,
+                EndpointExecutionState::RebootPending => rollup.has_reboot_pending = true,
+                EndpointExecutionState::Queued
+                | EndpointExecutionState::Dispatched
+                | EndpointExecutionState::Applying => rollup.has_in_progress = true,
+            }
+        }
+
+        if execution_count == 0 {
+            return None;
+        }
+
+        let effective_state = if rollup.has_failed_terminal {
+            if rollup.has_verified_succeeded {
+                EndpointExecutionState::RecoveredAfterFailure
+            } else {
+                EndpointExecutionState::FailedTerminal
+            }
+        } else if rollup.has_recovered {
+            EndpointExecutionState::RecoveredAfterFailure
+        } else if rollup.has_verified_succeeded {
+            EndpointExecutionState::VerifiedSucceeded
+        } else if rollup.has_reboot_pending {
+            EndpointExecutionState::RebootPending
+        } else {
+            EndpointExecutionState::Queued
+        };
+
+        Some((effective_state, max_epoch, execution_count))
     }
 }
 

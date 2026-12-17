@@ -5,10 +5,12 @@
 //! guarantee (`atomic-image`, `package-best-effort`, `uninstall-windowed`,
 //! `availability-only`, `none`). Claiming `tested_reversal` requires a cryptographically
 //! verified [`VerifiedReversalFixture`] witness bound to the exact tenant, mechanism, support
-//! profile, and fixture digest. Every `uninstall-windowed` plan regardless of recovery class
-//! must declare a plan-level exclusive UTC expiration (`uninstall_window_expires_at_secs`).
-//! Reclassifying a recovery plan or losing a time-bounded reversal window requires authoring a
-//! new plan.
+//! profile, and fixture digest. The `fixture_digest` field is cryptographically authenticated
+//! inside the signed witness payload; matching it against an organization's pre-approved
+//! fixture registry or allowlist is enforced by the caller. Every `uninstall-windowed` plan
+//! regardless of recovery class must declare a plan-level exclusive UTC expiration
+//! (`uninstall_window_expires_at_secs`). Reclassifying a recovery plan or losing a time-bounded
+//! reversal window requires authoring a new plan.
 
 use core::fmt;
 use std::collections::BTreeMap;

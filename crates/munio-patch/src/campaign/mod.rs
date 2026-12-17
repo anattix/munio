@@ -44,9 +44,10 @@ pub use self::archive::{
     validate_floor_anchor_id,
 };
 pub use self::evidence::{
-    ComplianceEvidenceMetadata, LedgerExecutionLookup,
-    build_patch_compliance_evidence_signing_payload, emit_patch_compliance_evidence,
-    emit_patch_compliance_evidence_from_ledger,
+    ComplianceEvidenceMetadata, LedgerEndpointRollupLookup, LedgerExecutionLookup,
+    build_patch_compliance_evidence_signing_payload,
+    build_patch_compliance_rollup_evidence_signing_payload, emit_patch_compliance_evidence,
+    emit_patch_compliance_evidence_from_ledger, emit_patch_compliance_rollup_evidence_from_ledger,
 };
 pub use self::ledger::{
     DeliveryOutcome, EndpointExecutionLedger, EndpointExecutionRecord, EndpointExecutionState,
@@ -89,9 +90,8 @@ pub const DEFAULT_MAX_CAMPAIGN_AUTHORITIES_GLOBAL: usize = 262_144;
 /// entries retained in [`EndpointExecutionLedger`].
 pub const DEFAULT_MAX_ANCHORED_TENANTS: usize = 65_536;
 
-/// Maximum byte length permitted for [`CampaignRevision::campaign_id`] so emitted Evidence 0.2
-/// `check_id` tokens (`patch-campaign:<id>:rev-<rev>:epoch-<epoch>:sha256:<digest>`) always remain
-/// within the 256-byte Evidence token limit even at `u64::MAX`.
+/// Maximum byte length permitted for [`CampaignRevision::campaign_id`] so campaign identifiers
+/// remain compact and canonical across execution records and Evidence 0.2 `check_id` digests.
 pub const MAX_CAMPAIGN_ID_BYTES: usize = 112;
 
 /// Validate that a campaign identifier is non-empty, within [`MAX_CAMPAIGN_ID_BYTES`], and

@@ -4418,6 +4418,7 @@ fn hierarchy_inheritance_tombstone_cascade_revoked_supersession_and_anchored_res
         required_revoked_artifacts: BTreeSet::from([String::from("pkg-sup")]),
         required_revoked_content_digests: BTreeSet::from([art_sup.content_digest]),
         required_sequence_digests: BTreeMap::new(),
+        trusted_evicted_below_sequence: None,
         min_revocation_archive_checkpoint: None,
     };
     assert!(ReleaseChannel::restore_anchored(saved_canary.clone(), &t, &anchor).is_ok());
@@ -5128,6 +5129,7 @@ fn equal_sequence_digest_equivocation_and_content_digest_revocation_fail_closed(
         required_revoked_artifacts: BTreeSet::new(),
         required_revoked_content_digests: BTreeSet::new(),
         required_sequence_digests: BTreeMap::new(),
+        trusted_evicted_below_sequence: None,
         min_revocation_archive_checkpoint: None,
     };
     assert_eq!(
@@ -5159,6 +5161,7 @@ fn equal_sequence_digest_equivocation_and_content_digest_revocation_fail_closed(
         required_revoked_artifacts: BTreeSet::from([String::from("pkg-v2")]),
         required_revoked_content_digests: BTreeSet::from([a2.content_digest]),
         required_sequence_digests: BTreeMap::new(),
+        trusted_evicted_below_sequence: None,
         min_revocation_archive_checkpoint: None,
     };
     let mut dropped_digest_state = channels["canary"].snapshot_state();
@@ -6372,6 +6375,7 @@ fn emergency_revocation_quarantine_capacity_warnings_and_revocation_epoch_rotati
         required_revoked_artifacts: retained_arts,
         required_revoked_content_digests: retained_digs,
         required_sequence_digests: BTreeMap::new(),
+        trusted_evicted_below_sequence: None,
         min_revocation_archive_checkpoint: None,
     };
     assert!(matches!(
@@ -9444,6 +9448,7 @@ fn revocation_overflow_recovery_via_durable_archive_across_artifact_ids_and_cont
         ]),
         required_revoked_content_digests: BTreeSet::from([evicted_hist_dig, overflow_dig]),
         required_sequence_digests: BTreeMap::from([(1, snap_clean_1.snapshot().catalog_digest)]),
+        trusted_evicted_below_sequence: None,
         min_revocation_archive_checkpoint: Some(prod_cp_2.clone()),
     };
     assert!(
@@ -9768,6 +9773,7 @@ fn historical_sequence_digest_equivocation_rejected_after_all_live_pins_advance(
         required_revoked_artifacts: BTreeSet::new(),
         required_revoked_content_digests: BTreeSet::new(),
         required_sequence_digests: BTreeMap::from([(1, snap1_legit.snapshot().catalog_digest)]),
+        trusted_evicted_below_sequence: None,
         min_revocation_archive_checkpoint: None,
     };
     assert!(ReleaseChannel::restore_anchored(saved_a.clone(), &t, &seq_anchor).is_ok());
@@ -10066,9 +10072,13 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
             field: "observed_sequence_digests",
         })
     );
-    // Full observed_sequence_digests map (4096 entries all below candidate floor 5_000)
-    // slides its window cleanly by evicting the oldest entry below the new floor.
+    // Full observed_sequence_digests map (4096 entries 1..=4096 at pinned floor 4096)
+    // slides its window cleanly by evicting the oldest entry below the new floor 5_000.
     let mut full_seq_state = ReleaseChannel::new("prod", t.clone(), 0)?.snapshot_state();
+    full_seq_state.pinned_snapshot_id = String::from("s-4096");
+    full_seq_state.pinned_catalog_sequence = 4_096;
+    full_seq_state.pinned_catalog_digest =
+        Some(munio_crypto::digest::sha256(&4_096u64.to_be_bytes()));
     full_seq_state.observed_sequence_digests = full_seq_map.clone();
     let full_seq_ch = ReleaseChannel::restore(full_seq_state.clone(), &t)?;
     let verifier = DeterministicPatchVerifier;
@@ -10126,23 +10136,26 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
         sliding_snap.observed_sequence_digests.get(&5_000),
         Some(&snap_overflow_seq.snapshot().catalog_digest)
     );
-    // When all 4096 observed entries are >= candidate floor (none evictable), promotion
-    // still fails closed with InvalidField("observed_sequence_digests").
+    // Stuffing future observed entries (> effective_sequence_floor) fails closed at restore time,
+    // and the defense-in-depth sliding helper also rejects an unprunable full map.
     let mut unprunable_map = BTreeMap::new();
     for seq in 10_000..=14_095u64 {
         unprunable_map.insert(seq, dig1);
     }
     let mut unprunable_state = ReleaseChannel::new("prod", t.clone(), 0)?.snapshot_state();
-    unprunable_state.observed_sequence_digests = unprunable_map;
-    let unprunable_ch = ReleaseChannel::restore(unprunable_state, &t)?;
-    let mut unprunable_channels = BTreeMap::from([(String::from("prod"), unprunable_ch)]);
+    unprunable_state.observed_sequence_digests = unprunable_map.clone();
     assert_eq!(
-        promote_channel_pointer(
-            &mut unprunable_channels,
-            "prod",
-            &snap_overflow_seq,
-            10_000,
-            &[]
+        ReleaseChannel::restore(unprunable_state, &t),
+        Err(PatchError::InvalidField {
+            field: "observed_sequence_digests",
+        })
+    );
+    assert_eq!(
+        super::channel::record_sequence_digest_sliding(
+            &mut unprunable_map,
+            5_000,
+            Some(dig2),
+            5_000
         ),
         Err(PatchError::InvalidField {
             field: "observed_sequence_digests",
@@ -10202,6 +10215,7 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
         required_revoked_artifacts: BTreeSet::new(),
         required_revoked_content_digests: BTreeSet::new(),
         required_sequence_digests: BTreeMap::from([(0, dig1)]),
+        trusted_evicted_below_sequence: None,
         min_revocation_archive_checkpoint: None,
     };
     assert_eq!(
@@ -10218,6 +10232,7 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
         required_revoked_artifacts: BTreeSet::new(),
         required_revoked_content_digests: BTreeSet::new(),
         required_sequence_digests: BTreeMap::new(),
+        trusted_evicted_below_sequence: None,
         min_revocation_archive_checkpoint: Some(valid_cp.clone()),
     };
     assert!(matches!(
@@ -11381,20 +11396,90 @@ fn observed_sequence_sliding_window_supports_unbounded_promotions_and_anchored_r
     assert_eq!(prod_state.inherited_sequence_floor, 4_100);
     assert_eq!(prod_state.observed_sequence_digests.len(), 4_096);
 
-    // Anchored restore accepts evicted historical sequences (< min_retained_seq = 5) when
-    // the sliding window is full and seq < restored_floor.
-    let anchor_with_evicted = ChannelMonotonicAnchor {
+    // Anchored restore fails closed on missing historical sequences unless the external anchor
+    // explicitly authorizes eviction via `trusted_evicted_below_sequence`.
+    let anchor_without_eviction_bound = ChannelMonotonicAnchor {
         min_sequence_floor: 4_100,
         min_sequence_floor_digest: Some(seq_last_digest),
         min_revocation_epoch: 0,
         required_revoked_artifacts: BTreeSet::new(),
         required_revoked_content_digests: BTreeSet::new(),
         required_sequence_digests: BTreeMap::from([(1, seq1_digest), (10, seq10_digest)]),
+        trusted_evicted_below_sequence: None,
         min_revocation_archive_checkpoint: None,
+    };
+    assert_eq!(
+        ReleaseChannel::restore_anchored(staging_state.clone(), &t, &anchor_without_eviction_bound),
+        Err(PatchError::SequenceDigestEquivocation)
+    );
+
+    // Zero trusted_evicted_below_sequence is structurally invalid.
+    let anchor_zero_eviction = ChannelMonotonicAnchor {
+        trusted_evicted_below_sequence: Some(0),
+        ..anchor_without_eviction_bound.clone()
+    };
+    assert_eq!(
+        ReleaseChannel::restore_anchored(staging_state.clone(), &t, &anchor_zero_eviction),
+        Err(PatchError::InvalidField {
+            field: "trusted_evicted_below_sequence",
+        })
+    );
+
+    // Exclusive boundary: trusted_evicted_below_sequence == Some(1) does NOT excuse seq 1.
+    let anchor_exact_boundary = ChannelMonotonicAnchor {
+        trusted_evicted_below_sequence: Some(1),
+        ..anchor_without_eviction_bound.clone()
+    };
+    assert_eq!(
+        ReleaseChannel::restore_anchored(staging_state.clone(), &t, &anchor_exact_boundary),
+        Err(PatchError::SequenceDigestEquivocation)
+    );
+
+    // Anchored restore accepts evicted historical sequences when trusted_evicted_below_sequence
+    // is at or below min_retained_seq (5), and rejects an eviction watermark that exceeds
+    // min_retained_seq (e.g. 6 > 5) so anchors cannot excuse interior gaps.
+    let anchor_below_min = ChannelMonotonicAnchor {
+        trusted_evicted_below_sequence: Some(4),
+        ..anchor_without_eviction_bound.clone()
+    };
+    assert_eq!(
+        ReleaseChannel::restore_anchored(staging_state.clone(), &t, &anchor_below_min)?
+            .pinned_catalog_sequence(),
+        4_100
+    );
+
+    let anchor_above_min = ChannelMonotonicAnchor {
+        trusted_evicted_below_sequence: Some(6),
+        ..anchor_without_eviction_bound.clone()
+    };
+    assert_eq!(
+        ReleaseChannel::restore_anchored(staging_state.clone(), &t, &anchor_above_min),
+        Err(PatchError::SequenceDigestEquivocation)
+    );
+
+    let anchor_with_evicted = ChannelMonotonicAnchor {
+        trusted_evicted_below_sequence: Some(5),
+        ..anchor_without_eviction_bound
     };
     let restored =
         ReleaseChannel::restore_anchored(staging_state.clone(), &t, &anchor_with_evicted)?;
     assert_eq!(restored.pinned_catalog_sequence(), 4_100);
+
+    // Stuffing observed_sequence_digests with fabricated future sequences (> effective_floor)
+    // is rejected unconditionally by ReleaseChannel::restore.
+    for future_seq in [4_101_u64, 4_102_u64] {
+        let mut future_stuffed = staging_state.clone();
+        future_stuffed.observed_sequence_digests.remove(&5);
+        future_stuffed
+            .observed_sequence_digests
+            .insert(future_seq, seq_last_digest);
+        assert_eq!(
+            ReleaseChannel::restore(future_stuffed, &t),
+            Err(PatchError::InvalidField {
+                field: "observed_sequence_digests",
+            })
+        );
+    }
 
     // Deleting an interior retained entry (10) MUST still fail closed with equivocation.
     let mut hole_state = staging_state.clone();
