@@ -34,9 +34,11 @@ pub(crate) use workflow::{
 };
 
 const DEV_ONLY_REFERENCE_CRATES: [&str; 1] = ["munio-authz-ref"];
-const DEV_ONLY_CRATE_FEATURES: [(&str, &str); 3] = [
+const DEV_ONLY_CRATE_FEATURES: [(&str, &str); 5] = [
     ("munio-custody", "scrub-observer"),
     ("munio-patch", "test-support"),
+    ("munio-selfservice", "compile-fail-fingerprint"),
+    ("munio-selfservice", "test-support"),
     ("munio-tenancy", "compile-fail-fingerprint"),
 ];
 const APPROVER_BOUNDARY_CRATE: &str = "munio-approver";
@@ -314,7 +316,9 @@ pub(crate) fn validate_dev_only_reference_crates(cargo_metadata_json: &str) -> R
 }
 
 /// Verify that test-only crate features (such as `munio-custody/scrub-observer`,
-/// `munio-patch/test-support`, and `munio-tenancy/compile-fail-fingerprint`) are never enabled
+/// `munio-patch/test-support`, `munio-selfservice/compile-fail-fingerprint`,
+/// `munio-selfservice/test-support`, and `munio-tenancy/compile-fail-fingerprint`) are never
+/// enabled
 /// through normal or build dependencies, never enabled by a crate's `default` feature, and never
 /// forwarded by another crate's `[features]` table across the Cargo metadata graph.
 pub(crate) fn validate_dev_only_crate_features(cargo_metadata_json: &str) -> Result<(), String> {
