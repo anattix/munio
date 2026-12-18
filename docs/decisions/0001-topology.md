@@ -243,3 +243,79 @@ paired with two pure `#![no_std]` modules in `munio-kernel`:
   authorization tables (`AuthorizedSigner`) and `PatchCryptoContext` policy bindings wired once at
   `L6` startup; signers and verifiers MUST NEVER be caller-selectable across untrusted API or
   network boundaries.
+
+### Self-Service Entitlements, Multi-Session Routing, and Portal Lifecycle (`munio-selfservice`)
+
+`munio-selfservice` enters the workspace as an `L3` bounded-context crate (`#![no_std]` with
+`alloc`, `#![forbid(unsafe_code)]`, zero external third-party crates) implementing user-targeted
+deployment entitlements, multi-session safety routing, cryptographically authenticated read-only
+offline catalog caching, and the 13-state Self-Service Portal request lifecycle:
+
+- **Layer & Dependency Discipline:** `munio-selfservice` sits strictly at `L3` and depends only
+  downward on `L0` (`munio-contracts`), `L1` (`munio-kernel`), and `L2` (`munio-crypto`). It
+  carries zero inter-context `L3` edges, zero storage/network/runtime adapter dependencies
+  (`L4`/`L5`/`L6`), zero external third-party crates, and zero custody or signing-ceremony
+  dependencies (`munio-custody`, `munio-approver`).
+- **Deterministic Entitlement & Multi-Session Safety (`entitlement`):** Resolves `user`, `device`,
+  `group`, and `dynamic` assignments (categorized via `TargetScope`) with strict intent precedence
+  (`prohibited` overrides all permissive intents; equal-precedence semantic conflicts fail closed),
+  enforces `CatalogItem::requires_directory_auth` against authenticated session directory state,
+  enforces no-local-admin execution routing (`user`-context unprivileged runner vs constrained
+  authenticated local IPC for `system`-context installs), and rejects user-targeted
+  `system`-context mutations on multi-session hosts and non-persistent VDI pools.
+- **Purpose-Scoped Cryptographic Verification & Caller Authentication Boundary (`crypto`):**
+  Enforces composite post-quantum signature verification via `munio-crypto` with explicit
+  `SelfServiceSignerPurpose` key separation (`IndependentTenantApprover`,
+  `ExecutionDispatchAuthority`, `CatalogCachePublisher`, `CacheCheckpointAuthority`,
+  `ExecutionCompletionReporter`) so keys enrolled for one purpose cannot verify envelopes for
+  another even within the same `SignatureDomain` (for example, `CatalogCachePublisher` cannot sign
+  anti-rollback floor checkpoints and `CacheCheckpointAuthority` cannot sign offline catalog
+  snapshots). Cryptographically verified signed artifacts (approvals, denials, completion evidence,
+  offline caches, floor checkpoints, and transport dispatch permits) are explicitly distinguished
+  from transport-authenticated, roster-authorized operational callers constructed exclusively via
+  a trusted adapter's `TransportAuthenticator` (`AuthenticatedCaller::authenticate`) at the
+  `L5`/`L6` service boundary (the marker carries the identity asserted by that trusted adapter,
+  combined with live roster authorization). Hardware-backed interactive approver
+  activation ceremonies remain in `munio-approver` / `munio-approver-verify` and are wired at
+  `L4`/`L6` composition.
+- **Authenticated Read-Only Offline Cache (`session_cache`):** Admits only cryptographically
+  authenticated publisher snapshots (`SignedOfflineCatalogCacheEnvelope` ->
+  `VerifiedOfflineCatalogCache::from_authenticated_snapshot`) per session with bounded TTL, zero
+  future capture-time skew (`captured_at_secs <= now_secs`), monotonic per-`(tenant, user, device)`
+  running-maximum generation floors maintained eagerly on every successful admission so cross-session
+  admission never changes across compaction, purges, or checkpoint hydration
+  (`CacheRollbackDetected`), and fail-closed restart durability hydration
+  (`SessionCacheStore::new()` / `Default` require hydration via `hydrate_floor_checkpoint` against
+  a `TrustedCheckpointAnchor` currentness policy and bounded checkpoint age
+  `MAX_CHECKPOINT_AGE_SECS` before admitting snapshots; ephemeral unhydrated construction
+  `new_ephemeral_unhydrated()` is gated behind the dev-only `test-support` feature registered in
+  `DEV_ONLY_CRATE_FEATURES`), bounded store-lifetime hydrated-tenant capacity
+  (`MAX_HYDRATED_TENANTS`, retained across device-floor expiry to preserve checkpoint replay
+  protection), bounded replay-horizon reclamation, domain-separated digests, and strict tenant/user
+  isolation that never permits offline installation starts.
+- **Quorum-Backed 13-State Portal Request Lifecycle (`request`, `repository`):** Enforces
+  transport-authenticated + roster-authorized callers (`AuthenticatedCaller`, `SessionContext`,
+  `RequestActionAuthority`, `ExecutionActionAuthority`) alongside cryptographically verified signed
+  artifacts (`VerifiedApprovalAttestation`, `VerifiedDenialAttestation`,
+  `VerifiedCompletionEvidence` with actor attribution derived from
+  `VerifiedCompletionEvidence::reporter()`); reserves the final transition slot exclusively for
+  terminal transitions, bounds `Unknown -> RestartRequired` reconciliation cycles
+  (`MAX_RESTART_UNKNOWN_CYCLES`) while requiring a consumed permit generation before
+  `Unknown -> RestartRequired`, and tracks in-place revoked-approval pruning via
+  `ApprovalPruningEvent` folded into `canonical_digest` without exhausting transition history;
+  enforces independent tenant approver quorum via `munio_kernel::quorum` over
+  `VerifiedApprovalAttestation` tokens bound to `PortalRequest::immutable_binding_digest()` with
+  strict self-approval prevention, management-UI-click rejection, revoked-approval pruning
+  (`prune_revoked_approvals`), and post-pruning replay protection (retaining consumed approval
+  digests up to `MAX_CONSUMED_APPROVAL_DIGESTS` and requiring fresh approvals after pruning);
+  performs live entitlement re-verification at submission, approval, and execution start; mints
+  opaque, short-lived (`<= 900s`), generation-bound, digest-pinned (`active_permit_digest`),
+  revocable `ExecutionDispatchPermit` tokens whose issuer is re-checked live in `begin_install`;
+  requires cryptographically verified `VerifiedCompletionEvidence` observed at or after the
+  relevant `Installing` (and `RestartRequired`, when applicable) transitions (including
+  `post_restart_verified` when a restart is required); and bounds per-user, per-tenant, and global
+  retained request storage with transactional ownership-preserving updates (`update_request` via
+  `PortalRequestTxn`), approver-gated minimal pending queue summaries (`PendingApprovalSummary`),
+  per-request failure-isolated batch recovery (`BatchRecoveryReport` from `expire_overdue` and
+  `reconcile_abandoned_execution`, validating staged commit invariants per request), and
+  `ExecutionDispatchAuthority`-authorized terminal record pruning (`prune_terminal_before`).

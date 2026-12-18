@@ -67,6 +67,71 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `docs/decisions/0006-quality-proofs.md`.
 
 ### Added
+- Pure-Rust `#![no_std]` (with `alloc`) self-service entitlements, multi-session safety routing,
+  authenticated read-only offline catalog caching, and 13-state portal request lifecycle crate
+  (`munio-selfservice`, `#![forbid(unsafe_code)]`, zero external third-party crates):
+  - Deterministic assignment targeting (`user`, `device`, `group`, `dynamic`, with `TargetScope`
+    grouping) and intent precedence (`prohibited` dominance with fail-closed equal-precedence
+    semantic conflict rejection), `requires_directory_auth` gating for AD/directory-scoped items,
+    and portal catalog projection (`evaluate_item_entitlement`,
+    `evaluate_self_service_entitlement`, `project_portal_catalog`).
+  - No-local-admin execution routing (`validate_host_execution_combination`) routing `user`-context
+    installs through an unprivileged user-context runner and `system`-context installs through
+    constrained authenticated local IPC while forbidding user-targeted `system`-context mutations
+    on multi-session hosts and non-persistent VDI pools.
+  - Session-isolated, cryptographically authenticated read-only offline catalog cache
+    (`SessionCacheStore`, `VerifiedOfflineCatalogCache::from_authenticated_snapshot`,
+    `SignedOfflineCatalogCacheEnvelope`) with bounded TTL, zero future capture-time skew
+    (`captured_at_secs <= now_secs`), eager per-`(tenant, user, device)` running-maximum publisher
+    generation anti-rollback floors (`CacheRollbackDetected`) consistent across compaction and
+    persistence, fail-closed default restart hydration (`SessionCacheStore::new()` / `Default`
+    require `hydrate_floor_checkpoint` anchored to a `TrustedCheckpointAnchor` policy and signed by
+    purpose-separated `CacheCheckpointAuthority` within `MAX_CHECKPOINT_AGE_SECS`; ephemeral
+    unhydrated construction via `new_ephemeral_unhydrated` gated behind dev-only `test-support`),
+    bounded store-lifetime hydrated-tenant capacity (`MAX_HYDRATED_TENANTS`), bounded
+    replay-horizon reclamation, domain-separated entry/cache digests, and session/tenant isolation
+    that never permits offline installation starts.
+  - 13-state `PortalRequest` lifecycle and bounded `PortalRequestRepository` (per-user, per-tenant,
+    and global retained-request caps, failure-isolated batch recovery `BatchRecoveryReport` for
+    `expire_overdue` and `reconcile_abandoned_execution` with staged commit-invariant validation,
+    and `ExecutionDispatchAuthority`-authorized terminal request pruning via
+    `prune_terminal_before`) backed by `munio_kernel::quorum` and composite post-quantum signature
+    verification (`munio-crypto`) across purpose-scoped `AuthorizedSelfServiceSigner` roles:
+    - explicit distinction between cryptographically verified signed artifacts
+      (`VerifiedApprovalAttestation`, `VerifiedDenialAttestation`, `VerifiedCompletionEvidence`,
+      `ExecutionDispatchPermit`) and trusted-adapter-authenticated + roster-authorized callers
+      (`TransportAuthenticator`, `AuthenticatedCaller::authenticate`, `RequestActionAuthority`,
+      `ExecutionActionAuthority`);
+    - reserved terminal transition slot preventing non-terminal churn from blocking terminal
+      closure, bounded `Unknown -> RestartRequired` cycles (`MAX_RESTART_UNKNOWN_CYCLES`) requiring
+      a consumed permit generation before `Unknown -> RestartRequired`, and in-place
+      revoked-approval pruning audited via `ApprovalPruningEvent` in `canonical_digest`;
+    - cryptographically verified independent tenant approver attestations
+      (`VerifiedApprovalAttestation`) bound to `PortalRequest::immutable_binding_digest()` with
+      self-approval and management-UI-click rejection, revoked-approval recovery
+      (`prune_revoked_approvals`), and post-pruning replay protection (bounded
+      `MAX_CONSUMED_APPROVAL_DIGESTS` tracking and pruning-timestamp floor requiring fresh
+      consent after re-enrollment);
+    - live entitlement re-verification at submission, approval, and execution start, plus live
+      dispatch-permit issuer authorization re-check in `begin_install`;
+    - opaque, short-lived (`<= 900s`), generation-bound, digest-pinned (`active_permit_digest`),
+      revocable `ExecutionDispatchPermit` minted at `begin_download`, envelope/digest/TTL-verified
+      over transport via `SignedDispatchPermitEnvelope` (`verify_from_transport`), and
+      revocation/digest/single-use enforced against authoritative `PortalRequest` state in
+      `verify_active_permit` and `begin_install`;
+    - cryptographically verified `VerifiedCompletionEvidence` enforcing observation timestamps at
+      or after the relevant `Installing` (and `RestartRequired`, when applicable) transitions plus
+      post-restart verification when `requires_restart` is true or transitioning from
+      `RestartRequired`;
+    - transactional `PortalRequestRepository::update_request` (`PortalRequestTxn`) enforcing
+      immutable `(tenant_id, request_id, user_id)` and monotonic commit invariants, plus
+      approver-authenticated `list_pending_approvals` returning minimal `PendingApprovalSummary`
+      projections;
+    - diagnostic-checked compile-fail verification (`tests/privacy_compile_fail.rs`) proving
+      private-field construction (`E0451`), field access (`E0616`), and whole-value replacement
+      (`E0308`) are rejected across all opaque verified, boundary, and transaction types, with
+      `("munio-selfservice", "compile-fail-fingerprint")` and `("munio-selfservice", "test-support")`
+      registered in `DEV_ONLY_CRATE_FEATURES`.
 - Maintenance-window and promotion-gate formal kernel engines in `munio-kernel` plus the
   patch-management and staged-rollout domain crate (`munio-patch`, `#![forbid(unsafe_code)]`):
   - `munio-kernel::window`: pinned IANA timezone transition rules, DST spring-forward gap skipping
