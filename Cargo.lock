@@ -105,6 +105,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "munio-host"
+version = "0.1.0"
+dependencies = [
+ "munio-approver-verify",
+ "munio-contracts",
+ "munio-crypto",
+ "munio-execution",
+ "munio-kernel",
+ "munio-support-profiles",
+]
+
+[[package]]
 name = "munio-inventory"
 version = "0.1.0"
 dependencies = [

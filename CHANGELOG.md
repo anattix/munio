@@ -67,6 +67,45 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `docs/decisions/0006-quality-proofs.md`.
 
 ### Added
+- OS-neutral privileged local host-adapter contract, independent work-item re-verification
+  boundary, and IPC server crate (`munio-host`, `#![forbid(unsafe_code)]`, zero external
+  third-party dependencies) implementing closed-schema shell-free typed host command parsing and
+  validation (`TypedHostCommand`, `HostFilePath`, `FileModeOctal`, `PolicySettingPolicy`,
+  `PolicySettingPrefix`, `is_protected_policy_setting_key`) across all seven `TypedHostAction`
+  variants; independent `WorkItem` re-verification (`WorkItemStepReverifier`,
+  `bind_verified_work_item`, `action_matches_plan_kind`) minting sealed `VerifiedHostStep`
+  capability tokens before any `HostStepBackend::execute_step` dispatch; peer-ACL-first
+  `HostAdapterServer` with bounded full-lifecycle concurrency, bounded saturation rejection
+  writes (`MAX_SATURATION_REJECTION_WRITE_DEADLINE_MICROS`), deterministic single-request
+  connection closure, monotonic per-request deadlines, domain-separated SHA-512 policy
+  `value_digest` (`munio:host:policy-value:mcj1:sha512:v1`) and refusal-evidence
+  (`munio:host:refusal-evidence:mcj1:sha512:v1`) commitments, uniform non-oracle wire-error
+  sanitization (`encode_wire_error_frame`, `decode_wire_error_frame`, `sanitize_wire_error`),
+  protected local audit emission (`HostAuditSink`, fail-closed pre-dispatch audit persistence via
+  `HostError::AuditFailure` / `DETAIL_CODE_AUDIT_RECORD_FAILED`, preserving backend-reported
+  evidence in `StepBackendOutputRejected` before `StepRefused` when output validation rejects a
+  backend result, and recording correlated `StepRefused` audit events before bounded delivery on
+  post-reverification dispatch deadline expiry without extending expired deadlines), caller-owned
+  runtime cancellation (`HostAdapterServer::handle_connection_with_cancel`), wall-clock
+  lease/authorization deadline clamping on cooperative backend execution contexts, explicit
+  control-plane `host_step_commitment` producer-boundary documentation (populated outside the
+  IO-free, hash-free `munio-kernel` before plan hashing and approver signing), expanded protected
+  system/executable/persistence/credential/trust-store path exclusions and protected policy-setting
+  key exclusions across Linux, macOS (`/private/*`, `/Library/*`), and Windows (`Program Files*`,
+  `ProgramData\{Microsoft,ssh}`, `Users\*\AppData`, `.ssh`/`.gnupg`) plus broad OS root exclusions,
+  and backend outcome invariant enforcement; backed by twelve bounded Kani proof harnesses in
+  `ci/gates.toml` (`kani_file_mode_octal_forbids_special_bits_and_roundtrips`,
+  `kani_host_file_path_rejects_traversal_unc_and_control_bytes`,
+  `kani_policy_prefix_boundary_and_protected_key_invariants`,
+  `kani_windows_short_name_tilde_rejected`,
+  `kani_windows_reserved_device_names_rejected`,
+  `kani_windows_reserved_space_padded_stem_rejected`,
+  `kani_policy_setting_key_rejects_traversal_and_bad_separators`,
+  `kani_registry_policy_key_rejects_traversal_and_bad_separators`,
+  `kani_postcondition_subject_rejects_traversal_and_bad_separators`,
+  `kani_policy_setting_postcondition_subject_rejects_bad_separators`,
+  `kani_wire_error_sanitization_collapses_auth_oracles`, and
+  `kani_action_matches_plan_kind_partition`).
 - Maintenance-window and promotion-gate formal kernel engines in `munio-kernel` plus the
   patch-management and staged-rollout domain crate (`munio-patch`, `#![forbid(unsafe_code)]`):
   - `munio-kernel::window`: pinned IANA timezone transition rules, DST spring-forward gap skipping

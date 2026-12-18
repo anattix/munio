@@ -1,0 +1,22 @@
+[package]
+name = "munio-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "OS-neutral typed plan-step contract, independent work-item re-verification boundary, and privileged local IPC server for Munio host adapters"
+
+[lints]
+workspace = true
+
+[dependencies]
+munio-contracts = { version = "0.1.0", path = "../munio-contracts" }
+munio-execution = { version = "0.1.0", path = "../munio-execution" }
+
+[dev-dependencies]
+munio-approver-verify = { version = "0.1.0", path = "../munio-approver-verify" }
+munio-crypto = { version = "0.1.0", path = "../munio-crypto" }
+munio-kernel = { version = "0.1.0", path = "../munio-kernel" }
+munio-support-profiles = { version = "0.1.0", path = "../munio-support-profiles" }
