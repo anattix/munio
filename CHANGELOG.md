@@ -67,6 +67,56 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `docs/decisions/0006-quality-proofs.md`.
 
 ### Added
+- Isolated freshness-anchor protocol crate (`munio-trust-anchor`, `#![forbid(unsafe_code)]`),
+  firewalled approver host CLI (`munio-approver-app`, binary `munio-approve`), dedicated
+  `munio-crypto::registry::SignatureDomain::FreshnessAnchor` (`munio/01/freshness-anchor`,
+  expanding `SignatureDomain::ALL` from 24 to 25 elements), and workspace Cargo dependency firewall
+  enforcement (`xtask/src/policy/dependency_firewalls.rs`):
+  - Domain-separated freshness-anchor models (`AnchoredFloorRecord`, `SignedCheckpointEntry`,
+    `SignedAnchorAck`, `SignedFreshHead`, `SignedRolloverMarker`, `HighWaterStoreId`,
+    `CheckpointTrustBinding`, `CheckpointTrustPolicy`, and `KeySetEpochPolicy` in
+    `munio-trust-anchor::model`, `munio-trust-anchor::codec`, `munio-trust-anchor::client`, and
+    `munio-trust-anchor::error`) with fail-closed strict pipe-delimited canonical ASCII
+    signing-subject and append-only log-frame codecs (binding `trust_root_id`, `role_id`, and
+    `latest_key_set_epoch` into fresh-head and rollover signatures, bounded line count and
+    hex-length caps) and 11 bounded Kani harnesses verifying hex, canonical `u64`, `AnchorNonce`,
+    strict LF log framing, ack round-trip, and decode-then-encode canonicality across checkpoint,
+    ack, fresh-head, and rollover subjects.
+  - Independent anchor authority (`munio-trust-anchor::authority`, `munio-trust-anchor::fs_guard`)
+    requiring an explicit pluggable `TenantHighWaterStore` — shipping durable out-of-domain
+    `FileTenantHighWaterStore` (`TrustedDirHandle`-confined with parent-directory rename/unlink
+    revalidation, owner-only `0o700`/`0o600`, fsync'd atomic writes, isolated `.munio-highwater-kind`
+    marker refusing overlap with anchor and management store directories, and 256-bit CSPRNG
+    `HighWaterStoreId` pairing via `.munio-highwater-id` / `.munio-anchor-hwm-id` with explicit
+    `create` vs `open_existing` and `reclaim_abandoned_high_water_reservations`) — authenticating
+    co-signed logs before chain/replay verification, enforcing governance-key separation by both
+    `key_id` and raw public-key bytes, surfacing rollback failures via
+    `TrustAnchorError::RollbackFailed`, enforcing confined owner-only Unix filesystem custody
+    (failing closed on non-Unix platforms), and mutual directory-marker exclusion with
+    `munio-store-local` via shared marker constants in `munio-contracts` (with Apple `O_EXEC`
+    search-only ancestor traversal in `munio-store-local::staging`).
+  - Isolated anchor client (`munio-trust-anchor::client`) enforcing independent signed receipt and
+    signed conflict verification, explicit `CheckpointTrustPolicy` and `KeySetEpochPolicy`
+    configuration, live nonce generation (`OsRngNonceProvider`) with bounded nonce tracking and
+    protocol-rejection `NonceQuotaExhausted` propagation, explicit floor-checkpoint monotonicity,
+    and distinguished missing vs. compacted restore replay evidence.
+  - Firewalled approver binary (`munio-approver-app`, `munio-approve`) providing `init`, `status`,
+    `inspect-log`, `verify-log` (failing closed until a cryptographic verifier backend is
+    configured, with optional `--high-water <path>` durable rollback checking via
+    `FileTenantHighWaterStore`, explicit `(no rollback check)` reporting when omitted, distinct
+    `ApproverError::InvalidTrustConfig` / `invalid_trust_config` diagnostics, and inline
+    `--flag=value` support for leading-dash values), and `serve` (failing closed until an isolated
+    external signing custody provider and durable out-of-domain high-water store are configured),
+    with strict principal separation, fail-closed non-empty excluded principals (unless explicitly
+    opted in), interrupted principal-staging recovery distinguishing owned temp aliases from
+    external hard links, domain-tagged bound anchor key and cryptographic policy pinning
+    (`munio-approver-principal-v1`, pinning non-empty `bound_anchor_keys`, `profile`, and `suite`,
+    verified in `ApproverAnchorHost::open` before any directory creation/mutation), and structured
+    MCJ-1 JSON error reporting.
+  - Workspace Cargo metadata dependency firewalls (`xtask::policy::dependency_firewalls`) failing
+    closed on incomplete resolve graphs, enforcing mutual isolation between `munio-trust-anchor`
+    and all `munio-store-*` management stores, strict runtime external dependency allowlisting for
+    `munio-approver-app`, and complete isolation between management surfaces and approver crates.
 - Maintenance-window and promotion-gate formal kernel engines in `munio-kernel` plus the
   patch-management and staged-rollout domain crate (`munio-patch`, `#![forbid(unsafe_code)]`):
   - `munio-kernel::window`: pinned IANA timezone transition rules, DST spring-forward gap skipping

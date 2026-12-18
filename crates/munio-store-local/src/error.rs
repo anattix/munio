@@ -50,6 +50,8 @@ pub enum LocalStoreError {
     Digest(DigestError),
     /// Underlying filesystem IO failure.
     Io(std::io::Error),
+    /// Filesystem permissions prevented verifying store boundary or ancestor invariants.
+    PermissionDenied(&'static str),
 }
 
 impl fmt::Display for LocalStoreError {
@@ -89,6 +91,7 @@ impl fmt::Display for LocalStoreError {
             }
             Self::Digest(err) => write!(f, "local store digest error: {err}"),
             Self::Io(err) => write!(f, "local store IO error: {err}"),
+            Self::PermissionDenied(msg) => write!(f, "local store permission denied: {msg}"),
         }
     }
 }
@@ -110,7 +113,8 @@ impl std::error::Error for LocalStoreError {
             | Self::CorruptedRecord(_)
             | Self::ConflictingReceipt
             | Self::LockContended
-            | Self::PoisonedState(_) => None,
+            | Self::PoisonedState(_)
+            | Self::PermissionDenied(_) => None,
         }
     }
 }

@@ -8,6 +8,7 @@ use crate::hygiene::{unquote_toml_string, validate_cooldown_projection};
 
 mod cargo_config;
 mod custody_seal;
+mod dependency_firewalls;
 mod io_boundary;
 mod matrix;
 mod rust_lexer;
@@ -24,6 +25,7 @@ pub(crate) use custody_seal::{
     validate_custody_protected_backend_seal, validate_custody_seal_gate_allowlist,
     validate_custody_seal_gate_allowlist_all_features, validate_custody_seal_source_usage,
 };
+pub(crate) use dependency_firewalls::validate_workspace_dependency_firewalls;
 pub(crate) use io_boundary::validate_workspace_io_free_boundary;
 pub(crate) use matrix::validate_ci_matrix_bindings;
 pub(crate) use unsafe_boundary::validate_workspace_unsafe_boundary;
@@ -1244,9 +1246,24 @@ struct GovernanceExceptionDraft {
     status: Option<String>,
     owner: Option<String>,
     scope: Option<Vec<String>>,
+    vet_exemptions: Option<Vec<String>>,
     risk: Option<String>,
     compensating_controls: Option<Vec<String>>,
     review_by: Option<String>,
+}
+
+fn parse_vet_exemption_spec(raw: &str) -> Result<(String, String), String> {
+    let Some((crate_name, version)) = raw.trim().split_once(' ') else {
+        return Err("malformed-governance-exception".to_owned());
+    };
+    if version.contains(char::is_whitespace)
+        || !crate_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("malformed-governance-exception".to_owned());
+    }
+    Ok((crate_name.to_owned(), version.to_owned()))
 }
 
 fn finalize_governance_exception(
@@ -1291,6 +1308,18 @@ fn finalize_governance_exception(
             && components.all(|c| matches!(c, std::path::Component::Normal(_)));
         if !is_valid_relative || !repo_root.join(path).exists() {
             return Err("missing-governance-exception-scope-path".to_owned());
+        }
+    }
+    if let Some(vet_items) = draft.vet_exemptions {
+        if vet_items.is_empty() {
+            return Err("empty-governance-exception-vet-exemptions".to_owned());
+        }
+        let mut seen_vet = BTreeSet::new();
+        for item in &vet_items {
+            let parsed = parse_vet_exemption_spec(item)?;
+            if !seen_vet.insert(parsed) {
+                return Err("duplicate-governance-exception-vet-exemption".to_owned());
+            }
         }
     }
     let _risk = draft
@@ -1349,6 +1378,7 @@ pub(crate) fn validate_governance_exceptions(
                 };
                 match arr_key.as_str() {
                     "scope" => draft.scope = Some(items),
+                    "vet_exemptions" => draft.vet_exemptions = Some(items),
                     "compensating_controls" => draft.compensating_controls = Some(items),
                     _ => return Err("malformed-governance-exception".to_owned()),
                 }
@@ -1406,12 +1436,13 @@ pub(crate) fn validate_governance_exceptions(
                 }
                 *slot = Some(unquoted.to_owned());
             }
-            "scope" | "compensating_controls" => {
+            "scope" | "vet_exemptions" | "compensating_controls" => {
                 if !val.starts_with('[') {
                     return Err("malformed-governance-exception".to_owned());
                 }
                 let already_set = match key {
                     "scope" => draft.scope.is_some(),
+                    "vet_exemptions" => draft.vet_exemptions.is_some(),
                     _ => draft.compensating_controls.is_some(),
                 };
                 if already_set {
@@ -1421,6 +1452,8 @@ pub(crate) fn validate_governance_exceptions(
                     let items = parse_string_list(val);
                     if key == "scope" {
                         draft.scope = Some(items);
+                    } else if key == "vet_exemptions" {
+                        draft.vet_exemptions = Some(items);
                     } else {
                         draft.compensating_controls = Some(items);
                     }
@@ -1444,6 +1477,206 @@ pub(crate) fn validate_governance_exceptions(
             &mut seen_ids,
             today_utc,
         )?;
+    }
+    Ok(())
+}
+
+/// Extract all `[[exemptions.<crate>]]` `(crate, version)` entries from `supply-chain/config.toml`.
+fn parse_supply_chain_vet_exemptions(
+    vet_config_toml: &str,
+) -> Result<BTreeSet<(String, String)>, String> {
+    let mut entries = BTreeSet::new();
+    let mut active_crate: Option<String> = None;
+    let mut active_version: Option<String> = None;
+
+    let flush = |crate_opt: &mut Option<String>,
+                 version_opt: &mut Option<String>,
+                 out: &mut BTreeSet<(String, String)>|
+     -> Result<(), String> {
+        if let Some(crate_name) = crate_opt.take() {
+            let Some(version) = version_opt.take() else {
+                return Err(format!(
+                    "malformed-supply-chain-vet-exemption: {crate_name}"
+                ));
+            };
+            if !out.insert((crate_name.clone(), version.clone())) {
+                return Err(format!(
+                    "duplicate-supply-chain-vet-exemption: {crate_name} {version}"
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    for raw_line in vet_config_toml.lines() {
+        let clean = strip_comment_outside_quotes(raw_line);
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(inner_raw) = trimmed
+            .strip_prefix("[[")
+            .and_then(|s| s.strip_suffix("]]"))
+        {
+            flush(&mut active_crate, &mut active_version, &mut entries)?;
+            let inner = inner_raw.trim();
+            if let Some(rest) = inner.strip_prefix("exemptions.") {
+                let crate_name = rest
+                    .trim()
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or_else(|| rest.trim());
+                if crate_name.is_empty()
+                    || !crate_name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    return Err("malformed-supply-chain-vet-exemption".to_owned());
+                }
+                active_crate = Some(crate_name.to_owned());
+            }
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            flush(&mut active_crate, &mut active_version, &mut entries)?;
+            continue;
+        }
+        if active_crate.is_some()
+            && let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == "version"
+        {
+            let Some(ver) = v.trim().strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+                return Err("malformed-supply-chain-vet-exemption".to_owned());
+            };
+            if ver.is_empty() || ver.contains(char::is_whitespace) || active_version.is_some() {
+                return Err("malformed-supply-chain-vet-exemption".to_owned());
+            }
+            active_version = Some(ver.to_owned());
+        }
+    }
+    flush(&mut active_crate, &mut active_version, &mut entries)?;
+    Ok(entries)
+}
+
+/// Extract all `(crate, version)` pairs declared in `vet_exemptions` of `accepted` exceptions in
+/// `governance/exceptions.toml` whose `scope` includes `"supply-chain/config.toml"`.
+fn collect_accepted_governance_vet_exemptions(
+    exceptions_toml: &str,
+) -> Result<BTreeSet<(String, String)>, String> {
+    let mut covered = BTreeSet::new();
+    let mut current: Option<GovernanceExceptionDraft> = None;
+    let mut active_array_key: Option<String> = None;
+    let mut active_array_buf = String::new();
+
+    let flush = |draft_opt: Option<GovernanceExceptionDraft>,
+                 out: &mut BTreeSet<(String, String)>|
+     -> Result<(), String> {
+        let Some(draft) = draft_opt else {
+            return Ok(());
+        };
+        let is_accepted = draft.status.as_deref() == Some("accepted");
+        let scopes_vet_config = draft
+            .scope
+            .as_ref()
+            .is_some_and(|s| s.iter().any(|p| p.trim() == "supply-chain/config.toml"));
+        if is_accepted
+            && scopes_vet_config
+            && let Some(items) = draft.vet_exemptions
+        {
+            for item in items {
+                let _ = out.insert(parse_vet_exemption_spec(&item)?);
+            }
+        }
+        Ok(())
+    };
+
+    for raw_line in exceptions_toml.lines() {
+        let clean = strip_comment_outside_quotes(raw_line);
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(arr_key) = active_array_key.clone() {
+            active_array_buf.push(' ');
+            active_array_buf.push_str(trimmed);
+            if trimmed.ends_with(']') {
+                let items = parse_string_list(&active_array_buf);
+                if let Some(draft) = current.as_mut() {
+                    match arr_key.as_str() {
+                        "scope" => draft.scope = Some(items),
+                        "vet_exemptions" => draft.vet_exemptions = Some(items),
+                        _ => {}
+                    }
+                }
+                active_array_key = None;
+                active_array_buf.clear();
+            }
+            continue;
+        }
+        if trimmed == "[[exceptions]]" {
+            flush(current.take(), &mut covered)?;
+            current = Some(GovernanceExceptionDraft::default());
+            continue;
+        }
+        if let Some(draft) = current.as_mut()
+            && let Some((k, v)) = trimmed.split_once('=')
+        {
+            let key = k.trim();
+            let val = v.trim();
+            match key {
+                "status" => {
+                    if let Some(unquoted) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                    {
+                        draft.status = Some(unquoted.to_owned());
+                    }
+                }
+                "scope" | "vet_exemptions" | "compensating_controls" => {
+                    if !val.starts_with('[') {
+                        continue;
+                    }
+                    if val.ends_with(']') {
+                        let items = parse_string_list(val);
+                        match key {
+                            "scope" => draft.scope = Some(items),
+                            "vet_exemptions" => draft.vet_exemptions = Some(items),
+                            _ => {}
+                        }
+                    } else {
+                        active_array_key = Some(key.to_owned());
+                        active_array_buf.clear();
+                        active_array_buf.push_str(val);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    flush(current, &mut covered)?;
+    Ok(covered)
+}
+
+/// Verify that every `[[exemptions.<crate>]]` entry in `supply-chain/config.toml` is referenced by
+/// an accepted exception in `governance/exceptions.toml` (with `supply-chain/config.toml` in its
+/// `scope`), and that no accepted `vet_exemptions` entry is stale.
+pub(crate) fn validate_supply_chain_vet_exemptions(
+    vet_config_toml: &str,
+    exceptions_toml: &str,
+) -> Result<(), String> {
+    let config_exemptions = parse_supply_chain_vet_exemptions(vet_config_toml)?;
+    let governed_exemptions = collect_accepted_governance_vet_exemptions(exceptions_toml)?;
+    for (crate_name, version) in &config_exemptions {
+        if !governed_exemptions.contains(&(crate_name.clone(), version.clone())) {
+            return Err(format!(
+                "uncovered-supply-chain-vet-exemption: {crate_name} {version}"
+            ));
+        }
+    }
+    for (crate_name, version) in &governed_exemptions {
+        if !config_exemptions.contains(&(crate_name.clone(), version.clone())) {
+            return Err(format!(
+                "stale-governance-vet-exemption: {crate_name} {version}"
+            ));
+        }
     }
     Ok(())
 }
@@ -1500,6 +1733,7 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     let identities_toml = read_text(repo_root, "governance/identities.toml")?;
     let gatekeeper_toml = read_text(repo_root, "governance/gatekeeper.toml")?;
     let exceptions_toml = read_text(repo_root, "governance/exceptions.toml")?;
+    let vet_config_toml = read_text(repo_root, "supply-chain/config.toml")?;
     let ruleset_json = read_text(repo_root, ".github/rulesets/branches.json")?;
     let ci_yml = read_text(repo_root, ".github/workflows/ci.yml")?;
     let pr_metadata_yml = read_text(repo_root, ".github/workflows/pr-metadata.yml")?;
@@ -1564,6 +1798,8 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     validate_approver_boundary(&gates_toml, &cargo_metadata_json)?;
     validate_approver_boundary(&gates_toml, &cargo_metadata_all_features_json)?;
     validate_custody_protected_backend_seal(&cargo_metadata_json)?;
+    validate_workspace_dependency_firewalls(&cargo_metadata_json)?;
+    validate_workspace_dependency_firewalls(&cargo_metadata_all_features_json)?;
     validate_workspace_unsafe_boundary(
         &root_cargo_toml,
         &ownership_toml,
@@ -1572,6 +1808,7 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     )?;
     validate_workspace_io_free_boundary(&ownership_toml, &cargo_metadata_json)?;
     validate_governance_exceptions(repo_root, &exceptions_toml, &identities_toml, today_utc)?;
+    validate_supply_chain_vet_exemptions(&vet_config_toml, &exceptions_toml)?;
     validate_adr_presence(repo_root)?;
     Ok(())
 }
@@ -2328,15 +2565,48 @@ review_by = "2026-12-20"
             Err("empty-governance-exception-scope".to_owned())
         );
 
-        // Multi-line scope array is supported.
+        // Multi-line scope and vet_exemptions arrays are supported, and vet_exemptions
+        // validation enforces non-empty, unique, well-formed `<crate> <version>` entries.
         let multiline_scope = valid.replace(
             r#"scope = [".github/workflows/ci.yml"]"#,
-            "scope = [\n  \".github/workflows/ci.yml\"\n]",
+            "scope = [\n  \".github/workflows/ci.yml\"\n]\nvet_exemptions = [\n  \"foo-bar 1.0.0\",\n  \"foo_baz 2.0.0\"\n]",
         );
         assert_eq!(
             validate_governance_exceptions(&root, &multiline_scope, identities, (2026, 12, 7)),
             Ok(())
         );
+        let dup_vet_item = valid.replace(
+            r#"scope = [".github/workflows/ci.yml"]"#,
+            "scope = [\".github/workflows/ci.yml\"]\nvet_exemptions = [\"foo-bar 1.0.0\", \"foo-bar 1.0.0\"]",
+        );
+        assert_eq!(
+            validate_governance_exceptions(&root, &dup_vet_item, identities, (2026, 12, 7)),
+            Err("duplicate-governance-exception-vet-exemption".to_owned())
+        );
+        let empty_vet = valid.replace(
+            r#"scope = [".github/workflows/ci.yml"]"#,
+            "scope = [\".github/workflows/ci.yml\"]\nvet_exemptions = []",
+        );
+        assert_eq!(
+            validate_governance_exceptions(&root, &empty_vet, identities, (2026, 12, 7)),
+            Err("empty-governance-exception-vet-exemptions".to_owned())
+        );
+        for bad_vet in [
+            "vet_exemptions = [\"foo\"]",
+            "vet_exemptions = [\"foo 1.0 2.0\"]",
+            "vet_exemptions = [\"foo! 1.0\"]",
+            "vet_exemptions = [\"foo 1.0\"]\nvet_exemptions = [\"bar 2.0\"]",
+        ] {
+            let candidate = valid.replace(
+                r#"scope = [".github/workflows/ci.yml"]"#,
+                &format!("scope = [\".github/workflows/ci.yml\"]\n{bad_vet}"),
+            );
+            assert_eq!(
+                validate_governance_exceptions(&root, &candidate, identities, (2026, 12, 7)),
+                Err("malformed-governance-exception".to_owned()),
+                "expected malformed-governance-exception for {bad_vet}"
+            );
+        }
 
         // Malformed schema variants all fail closed.
         for bad in [
@@ -2368,6 +2638,123 @@ review_by = "2026-12-20"
         assert!((1..=12).contains(&utc_m));
         assert!((1..=31).contains(&utc_d));
         Ok(())
+    }
+
+    #[test]
+    fn supply_chain_vet_exemptions_require_accepted_governance_coverage() {
+        let vet_cfg = "\
+[cargo-vet]\n\
+version = \"0.10\"\n\
+\n\
+[[exemptions.getrandom]]\n\
+version = \"0.4.4\"\n\
+criteria = \"safe-to-deploy\"\n\
+\n\
+[[exemptions.rustix]]\n\
+version = \"1.1.6\"\n\
+criteria = \"safe-to-deploy\"\n";
+
+        let covered_exc = "\
+schema_version = 1\n\
+[[exceptions]]\n\
+id = \"vet-1\"\n\
+status = \"accepted\"\n\
+owner = \"supply-chain\"\n\
+scope = [\"supply-chain/config.toml\"]\n\
+vet_exemptions = [\n\
+  \"getrandom 0.4.4\",\n\
+  \"rustix 1.1.6\",\n\
+]\n\
+risk = \"Tracked.\"\n\
+compensating_controls = [\"Ctrl\"]\n\
+review_by = \"2027-03-07\"\n";
+        assert_eq!(
+            validate_supply_chain_vet_exemptions(vet_cfg, covered_exc),
+            Ok(())
+        );
+
+        let missing_one = covered_exc.replace("\"getrandom 0.4.4\",\n", "");
+        assert_eq!(
+            validate_supply_chain_vet_exemptions(vet_cfg, &missing_one),
+            Err("uncovered-supply-chain-vet-exemption: getrandom 0.4.4".to_owned())
+        );
+
+        let closed_exc = covered_exc.replace("status = \"accepted\"", "status = \"closed\"");
+        assert_eq!(
+            validate_supply_chain_vet_exemptions(vet_cfg, &closed_exc),
+            Err("uncovered-supply-chain-vet-exemption: getrandom 0.4.4".to_owned())
+        );
+
+        let wrong_scope =
+            covered_exc.replace("supply-chain/config.toml", ".github/workflows/ci.yml");
+        assert_eq!(
+            validate_supply_chain_vet_exemptions(vet_cfg, &wrong_scope),
+            Err("uncovered-supply-chain-vet-exemption: getrandom 0.4.4".to_owned())
+        );
+
+        let stale_entry = covered_exc.replace(
+            "\"rustix 1.1.6\",\n",
+            "\"rustix 1.1.6\",\n\"r-efi 7.2.0\",\n",
+        );
+        assert_eq!(
+            validate_supply_chain_vet_exemptions(vet_cfg, &stale_entry),
+            Err("stale-governance-vet-exemption: r-efi 7.2.0".to_owned())
+        );
+
+        // Single-line vet_exemptions, multiline scope, hyphenated and underscored crate names.
+        let hyphen_underscore_vet = "\
+[cargo-vet]\n\
+version = \"0.10\"\n\
+\n\
+[[exemptions.foo-bar]]\n\
+version = \"1.2.3\"\n\
+\n\
+[[exemptions.foo_baz]]\n\
+version = \"4.5.6\"\n";
+        let single_line_vet_exc = "\
+schema_version = 1\n\
+[[exceptions]]\n\
+id = \"vet-2\"\n\
+status = \"accepted\"\n\
+owner = \"supply-chain\"\n\
+scope = [\n\
+  \"supply-chain/config.toml\",\n\
+]\n\
+vet_exemptions = [\"foo-bar 1.2.3\", \"foo_baz 4.5.6\"]\n\
+risk = \"Tracked.\"\n\
+compensating_controls = [\"Ctrl\"]\n\
+review_by = \"2027-03-07\"\n";
+        assert_eq!(
+            validate_supply_chain_vet_exemptions(hyphen_underscore_vet, single_line_vet_exc),
+            Ok(())
+        );
+
+        // Non-array scope line is ignored by collector so exemptions remain uncovered.
+        let non_array_scope = single_line_vet_exc.replace(
+            "scope = [\n\"supply-chain/config.toml\",\n]",
+            "scope = \"supply-chain/config.toml\"",
+        );
+        assert_ne!(non_array_scope, single_line_vet_exc);
+        assert_eq!(
+            validate_supply_chain_vet_exemptions(hyphen_underscore_vet, &non_array_scope),
+            Err("uncovered-supply-chain-vet-exemption: foo-bar 1.2.3".to_owned())
+        );
+
+        // Malformed supply-chain/config.toml exemption entries fail closed.
+        for bad_vet_cfg in [
+            "[[exemptions.]]\nversion = \"1.0.0\"\n",
+            "[[exemptions.\"bad!crate\"]]\nversion = \"1.0.0\"\n",
+            "[[exemptions.foo]]\nversion = \"\"\n",
+            "[[exemptions.foo]]\nversion = \"1.0 2.0\"\n",
+            "[[exemptions.foo]]\nversion = \"1.0\"\nversion = \"1.0\"\n",
+            "[[exemptions.foo]]\nversion = 1.0\n",
+        ] {
+            assert_eq!(
+                validate_supply_chain_vet_exemptions(bad_vet_cfg, single_line_vet_exc),
+                Err("malformed-supply-chain-vet-exemption".to_owned()),
+                "expected malformed-supply-chain-vet-exemption for {bad_vet_cfg:?}"
+            );
+        }
     }
 
     #[test]

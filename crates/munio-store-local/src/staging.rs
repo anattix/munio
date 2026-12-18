@@ -16,9 +16,10 @@
 //!   / `sync_dir_identity`) and Unix `(dev, ino)` pinning are no-ops without `unsafe` OS FFI, so
 //!   directory-flush rename power-loss durability is not guaranteed on Windows and requires a
 //!   reviewed OS-specific implementation and native crash testing.
-//! - Under `#![forbid(unsafe_code)]` with zero OS-FFI crates, directory confinement relies on
-//!   locked pre/post `(dev, ino)` verification with pinned Unix directory handles rather than
-//!   kernel `openat2(RESOLVE_BENEATH)` / `unlinkat` syscalls.
+//! - Under `#![forbid(unsafe_code)]`, directory confinement relies on locked pre/post `(dev, ino)`
+//!   verification with pinned Unix directory handles, and Unix ancestor trust-anchor marker checks
+//!   walk kernel parent inodes via `rustix::fs::openat("..")` and `statat` rather than re-resolving
+//!   lexical paths or invoking `canonicalize`.
 //! - Unsupported targets fail to compile rather than silently dropping no-follow or non-blocking
 //!   open semantics.
 
@@ -33,6 +34,8 @@ use munio_contracts::digest::{
     DOMAIN_JOURNAL_CHUNK_FINGERPRINT_SHA256_TAG, DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256,
     DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG, Sha256Digest,
 };
+pub(crate) use munio_contracts::ids::MANAGEMENT_STORE_KIND_FILE as STORE_KIND_FILE;
+use munio_contracts::ids::TRUST_ANCHOR_KIND_FILE;
 use munio_crypto::digest::{DigestError, Sha256DomainHasher, try_sha256_domain};
 
 use crate::LocalStoreError;
@@ -46,7 +49,6 @@ pub const MAX_STAGED_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_JOURNAL_FILE_BYTES: u64 =
     (u64::MAX / 8) - (DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256.len() as u64);
 
-pub(crate) const STORE_KIND_FILE: &str = ".munio-store-kind";
 pub(crate) const STAGING_STORE_KIND: &str = "munio-staging-store-v1";
 pub(crate) const FLOOR_STORE_KIND: &str = "munio-floor-store-v1";
 pub(crate) const RECEIPT_STORE_KIND: &str = "munio-receipt-journal-v1";
@@ -1659,6 +1661,401 @@ pub(crate) fn verify_existing_plain_dir_with_identity(
     Ok(meta)
 }
 
+#[cfg(unix)]
+const MAX_ANCESTOR_WALK_DEPTH: usize = 4096;
+
+#[cfg(unix)]
+fn classify_ancestor_probe_errno(
+    errno: rustix::io::Errno,
+    context: &'static str,
+) -> Option<LocalStoreError> {
+    if matches!(errno, rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) {
+        None
+    } else if matches!(errno, rustix::io::Errno::ACCESS | rustix::io::Errno::PERM) {
+        Some(LocalStoreError::PermissionDenied(context))
+    } else {
+        Some(LocalStoreError::Io(std::io::Error::from_raw_os_error(
+            errno.raw_os_error(),
+        )))
+    }
+}
+
+#[cfg(unix)]
+fn classify_ancestor_open_errno(
+    errno: rustix::io::Errno,
+    context: &'static str,
+) -> LocalStoreError {
+    if matches!(errno, rustix::io::Errno::ACCESS | rustix::io::Errno::PERM) {
+        LocalStoreError::PermissionDenied(context)
+    } else {
+        LocalStoreError::Io(std::io::Error::from_raw_os_error(errno.raw_os_error()))
+    }
+}
+
+/// Darwin `O_EXEC` bit (`0x4000_0000` in `<sys/fcntl.h>`). Combined with `O_DIRECTORY` this forms
+/// POSIX `O_SEARCH`, allowing `openat` + `fstat` + `statat` on search-only (`--x`) ancestor
+/// directories without requiring read permission.
+#[cfg(target_vendor = "apple")]
+const APPLE_O_EXEC_FLAG: u32 = 0x4000_0000;
+
+#[cfg(unix)]
+fn ancestor_search_base_flags() -> rustix::fs::OFlags {
+    use rustix::fs::OFlags;
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "emscripten",
+        target_os = "fuchsia",
+        target_os = "redox"
+    ))]
+    {
+        OFlags::PATH
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        OFlags::from_bits_retain(APPLE_O_EXEC_FLAG)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "emscripten",
+        target_os = "fuchsia",
+        target_os = "redox",
+        target_vendor = "apple"
+    )))]
+    {
+        OFlags::RDONLY
+    }
+}
+
+#[cfg(unix)]
+fn ancestor_walk_open_flags() -> rustix::fs::OFlags {
+    use rustix::fs::OFlags;
+    ancestor_search_base_flags()
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::CLOEXEC)
+}
+
+#[cfg(unix)]
+fn ancestor_preflight_open_flags() -> rustix::fs::OFlags {
+    use rustix::fs::OFlags;
+    ancestor_search_base_flags()
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::CLOEXEC)
+}
+
+#[cfg(unix)]
+fn widen_to_u32<T: Into<u32>>(value: T) -> u32 {
+    value.into()
+}
+
+#[cfg(unix)]
+fn widen_to_u64<T: Into<u64>>(value: T) -> u64 {
+    value.into()
+}
+
+#[cfg(unix)]
+fn unix_stat_mode_u32(st: &rustix::fs::Stat) -> u32 {
+    widen_to_u32(st.st_mode)
+}
+
+#[cfg(unix)]
+fn unix_stat_nlink_u64(st: &rustix::fs::Stat) -> u64 {
+    widen_to_u64(st.st_nlink)
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+struct UnixAncestorMarkerMeta {
+    marker_is_regular: bool,
+    marker_mode: u32,
+    marker_uid: u32,
+    marker_nlink: u64,
+    ancestor_mode: u32,
+    ancestor_uid: u32,
+    effective_uid: u32,
+    ancestor_depth: usize,
+}
+
+#[cfg(unix)]
+fn classify_unix_trust_anchor_marker(
+    meta: UnixAncestorMarkerMeta,
+    expected_kind: &'static str,
+) -> Option<LocalStoreError> {
+    const GROUP_OTHER_MASK: u32 = 0o077;
+    const STICKY_OR_WORLD_WRITABLE_MASK: u32 = 0o1002;
+    if meta.marker_is_regular
+        && meta.marker_uid == meta.effective_uid
+        && (meta.marker_mode & GROUP_OTHER_MASK) == 0
+        && meta.marker_nlink == 1
+        && meta.ancestor_uid == meta.effective_uid
+        && (meta.ancestor_mode & GROUP_OTHER_MASK) == 0
+    {
+        return Some(LocalStoreError::StoreKindMismatch {
+            expected: expected_kind,
+            found: format!("overlapping trust-anchor directory marker `{TRUST_ANCHOR_KIND_FILE}`"),
+        });
+    }
+    // A valid freshness-anchor root is always owner-only (`0o700`, non-sticky, non-world-writable).
+    // Ignore unrelated or attacker-planted marker files in shared sticky/world-writable strict
+    // ancestors (such as `/tmp` or `/var/tmp` at `0o1777`, `ancestor_depth > 0`) so another local
+    // principal cannot deny store initialization beneath a shared temporary root.
+    if meta.ancestor_depth > 0 && (meta.ancestor_mode & STICKY_OR_WORLD_WRITABLE_MASK) != 0 {
+        return None;
+    }
+    Some(LocalStoreError::PermissionDenied(
+        "untrusted ancestor contains unvalidated trust-anchor marker",
+    ))
+}
+
+#[cfg(unix)]
+fn ensure_no_trust_anchor_marker_from_fd<Fd: rustix::fd::AsFd>(
+    start_dir: Fd,
+    expected_kind: &'static str,
+    initial_depth: usize,
+) -> Result<(), LocalStoreError> {
+    ensure_no_trust_anchor_marker_from_fd_bounded(
+        start_dir,
+        expected_kind,
+        initial_depth,
+        MAX_ANCESTOR_WALK_DEPTH,
+    )
+}
+
+#[cfg(unix)]
+fn ensure_no_trust_anchor_marker_from_fd_bounded<Fd: rustix::fd::AsFd>(
+    start_dir: Fd,
+    expected_kind: &'static str,
+    initial_depth: usize,
+    max_depth: usize,
+) -> Result<(), LocalStoreError> {
+    use rustix::fd::{AsFd, OwnedFd};
+    use rustix::fs::{AtFlags, FileType, Mode, fstat, openat, statat};
+
+    let euid = rustix::process::geteuid().as_raw();
+    let mut owned_cur: Option<OwnedFd> = None;
+    for step in 0..max_depth {
+        let cur_fd = owned_cur
+            .as_ref()
+            .map_or_else(|| start_dir.as_fd(), AsFd::as_fd);
+        let cur_stat = fstat(cur_fd).map_err(|errno| {
+            LocalStoreError::Io(std::io::Error::from_raw_os_error(errno.raw_os_error()))
+        })?;
+        match statat(cur_fd, TRUST_ANCHOR_KIND_FILE, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(marker_stat) => {
+                let marker_is_regular =
+                    FileType::from_raw_mode(marker_stat.st_mode) == FileType::RegularFile;
+                let marker_mode = unix_stat_mode_u32(&marker_stat) & 0o7777;
+                let ancestor_mode = unix_stat_mode_u32(&cur_stat) & 0o7777;
+                let marker_nlink = unix_stat_nlink_u64(&marker_stat);
+                if let Some(err) = classify_unix_trust_anchor_marker(
+                    UnixAncestorMarkerMeta {
+                        marker_is_regular,
+                        marker_mode,
+                        marker_uid: marker_stat.st_uid,
+                        marker_nlink,
+                        ancestor_mode,
+                        ancestor_uid: cur_stat.st_uid,
+                        effective_uid: euid,
+                        ancestor_depth: initial_depth.saturating_add(step),
+                    },
+                    expected_kind,
+                ) {
+                    return Err(err);
+                }
+            }
+            Err(errno) => {
+                if let Some(err) = classify_ancestor_probe_errno(
+                    errno,
+                    "unable to inspect ancestor directory for trust-anchor marker",
+                ) {
+                    return Err(err);
+                }
+            }
+        }
+        let parent_fd =
+            openat(cur_fd, "..", ancestor_walk_open_flags(), Mode::empty()).map_err(|errno| {
+                classify_ancestor_open_errno(
+                    errno,
+                    "unable to traverse ancestor directory for trust-anchor marker",
+                )
+            })?;
+        let parent_stat = fstat(&parent_fd).map_err(|errno| {
+            LocalStoreError::Io(std::io::Error::from_raw_os_error(errno.raw_os_error()))
+        })?;
+        if (parent_stat.st_dev, parent_stat.st_ino) == (cur_stat.st_dev, cur_stat.st_ino) {
+            return Ok(());
+        }
+        owned_cur = Some(parent_fd);
+    }
+    Err(LocalStoreError::InvalidInput(
+        "ancestor directory depth exceeds safety bound",
+    ))
+}
+
+fn classify_ancestor_io_error(err: std::io::Error) -> Option<LocalStoreError> {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    ) {
+        None
+    } else if err.kind() == std::io::ErrorKind::PermissionDenied {
+        Some(LocalStoreError::PermissionDenied(
+            "unable to inspect ancestor directory for trust-anchor marker",
+        ))
+    } else {
+        Some(LocalStoreError::Io(err))
+    }
+}
+
+fn check_ancestors_for_trust_anchor_marker(
+    path: &Path,
+    expected_kind: &'static str,
+) -> Result<(), LocalStoreError> {
+    #[cfg(unix)]
+    let euid = rustix::process::geteuid().as_raw();
+    for (depth, anc) in path.ancestors().enumerate() {
+        if anc.as_os_str().is_empty() {
+            continue;
+        }
+        let marker = anc.join(TRUST_ANCHOR_KIND_FILE);
+        match fs::symlink_metadata(&marker) {
+            Ok(marker_meta) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    let anc_meta = fs::symlink_metadata(anc).map_err(|err| {
+                        classify_ancestor_io_error(err).unwrap_or(
+                            LocalStoreError::PermissionDenied(
+                                "unable to inspect ancestor directory for trust-anchor marker",
+                            ),
+                        )
+                    })?;
+                    if let Some(err) = classify_unix_trust_anchor_marker(
+                        UnixAncestorMarkerMeta {
+                            marker_is_regular: marker_meta.file_type().is_file(),
+                            marker_mode: marker_meta.mode() & 0o7777,
+                            marker_uid: marker_meta.uid(),
+                            marker_nlink: marker_meta.nlink(),
+                            ancestor_mode: anc_meta.mode() & 0o7777,
+                            ancestor_uid: anc_meta.uid(),
+                            effective_uid: euid,
+                            ancestor_depth: depth,
+                        },
+                        expected_kind,
+                    ) {
+                        return Err(err);
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = depth;
+                    if marker_meta.file_type().is_file() {
+                        return Err(LocalStoreError::StoreKindMismatch {
+                            expected: expected_kind,
+                            found: format!(
+                                "overlapping trust-anchor directory marker `{TRUST_ANCHOR_KIND_FILE}`"
+                            ),
+                        });
+                    }
+                    return Err(LocalStoreError::PermissionDenied(
+                        "untrusted ancestor contains unvalidated trust-anchor marker",
+                    ));
+                }
+            }
+            Err(err) => {
+                if let Some(mapped) = classify_ancestor_io_error(err) {
+                    return Err(mapped);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fail closed before creating missing store directories if `dir` or any ancestor contains the
+/// isolated freshness-anchor marker (`.munio-anchor-kind`).
+///
+/// On Unix, resolves the nearest existing ancestor directory into a kernel file descriptor and
+/// walks parent inodes via `openat("..")` + `statat` rather than calling `canonicalize`, so
+/// symlinked ancestor chains pointing into a trust-anchor tree are rejected before any directory is
+/// created.
+fn ensure_no_trust_anchor_marker_before_create(
+    dir: &Path,
+    expected_kind: &'static str,
+) -> Result<(), LocalStoreError> {
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(dir)
+    };
+    check_ancestors_for_trust_anchor_marker(&abs, expected_kind)?;
+    #[cfg(unix)]
+    {
+        use rustix::fs::{CWD, Mode, openat};
+        for (anc_depth, anc) in abs.ancestors().enumerate() {
+            if anc.as_os_str().is_empty() {
+                continue;
+            }
+            match openat(CWD, anc, ancestor_preflight_open_flags(), Mode::empty()) {
+                Ok(fd) => {
+                    ensure_no_trust_anchor_marker_from_fd(&fd, expected_kind, anc_depth)?;
+                    break;
+                }
+                Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => {}
+                Err(errno) => {
+                    return Err(classify_ancestor_open_errno(
+                        errno,
+                        "unable to inspect ancestor directory for trust-anchor marker",
+                    ));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        for anc in abs.ancestors() {
+            if anc.as_os_str().is_empty() {
+                continue;
+            }
+            match fs::canonicalize(anc) {
+                Ok(canon) => {
+                    check_ancestors_for_trust_anchor_marker(&canon, expected_kind)?;
+                    break;
+                }
+                Err(err) => {
+                    if let Some(mapped) = classify_ancestor_io_error(err) {
+                        return Err(mapped);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fail closed using a pinned store-root directory handle if `dir` or any of its real ancestor
+/// directories contains the isolated freshness-anchor marker (`.munio-anchor-kind`).
+fn ensure_no_trust_anchor_marker_pinned(
+    dir: &Path,
+    root_id: &DirIdentity,
+    expected_kind: &'static str,
+) -> Result<(), LocalStoreError> {
+    #[cfg(unix)]
+    {
+        let _ = dir;
+        ensure_no_trust_anchor_marker_from_fd(&*root_id.pin, expected_kind, 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root_id;
+        ensure_no_trust_anchor_marker_before_create(dir, expected_kind)
+    }
+}
+
 fn preflight_existing_store_root(
     dir: &Path,
     expected_root_id: Option<&DirIdentity>,
@@ -1677,9 +2074,10 @@ fn preflight_existing_store_root(
 fn verify_locked_store_root(
     dir: &Path,
     expected_kind: &'static str,
-    expected_root_id: Option<&DirIdentity>,
+    expected_root_id: &DirIdentity,
 ) -> Result<(), LocalStoreError> {
-    let _ = verify_existing_plain_dir_with_identity(dir, expected_root_id)?;
+    ensure_no_trust_anchor_marker_pinned(dir, expected_root_id, expected_kind)?;
+    let _ = verify_existing_plain_dir_with_identity(dir, Some(expected_root_id))?;
     let marker_path = dir.join(STORE_KIND_FILE);
     let Some(raw) = read_regular_utf8_bounded(&marker_path, 128)? else {
         return Err(LocalStoreError::StoreNotFound);
@@ -1697,7 +2095,7 @@ pub(crate) fn lock_existing_store_exclusive(
 ) -> Result<ExclusiveDirLock, LocalStoreError> {
     preflight_existing_store_root(dir, Some(expected_root_id))?;
     let lock = ExclusiveDirLock::acquire_in_existing_dir(dir, expected_root_id)?;
-    verify_locked_store_root(dir, expected_kind, Some(expected_root_id))?;
+    verify_locked_store_root(dir, expected_kind, expected_root_id)?;
     Ok(lock)
 }
 
@@ -1711,7 +2109,7 @@ pub(crate) fn lock_existing_store_shared(
 ) -> Result<SharedDirLock, LocalStoreError> {
     preflight_existing_store_root(dir, Some(expected_root_id))?;
     let lock = SharedDirLock::acquire_in_existing_dir(dir, expected_root_id)?;
-    verify_locked_store_root(dir, expected_kind, Some(expected_root_id))?;
+    verify_locked_store_root(dir, expected_kind, expected_root_id)?;
     Ok(lock)
 }
 
@@ -1770,12 +2168,14 @@ pub(crate) fn open_and_initialize_store_root(
     forbidden_existing_entries: &[&str],
 ) -> Result<(DirIdentity, ExclusiveDirLock), LocalStoreError> {
     ensure_store_root_not_symlink(dir)?;
+    ensure_no_trust_anchor_marker_before_create(dir, expected_kind)?;
     ensure_dir_durable(dir)?;
     let root_id = capture_dir_identity(dir)?;
     preflight_uninitialized_dir_before_lock(dir, expected_kind, forbidden_existing_entries)?;
     let _ = verify_existing_plain_dir_with_identity(dir, Some(&root_id))?;
     let lock = ExclusiveDirLock::acquire_in_existing_dir(dir, &root_id)?;
     let _ = verify_existing_plain_dir_with_identity(dir, Some(&root_id))?;
+    ensure_no_trust_anchor_marker_pinned(dir, &root_id, expected_kind)?;
     prepare_locked_store_root(dir, &root_id)?;
     ensure_store_kind(dir, &root_id, expected_kind, forbidden_existing_entries)?;
     let _ = verify_existing_plain_dir_with_identity(dir, Some(&root_id))?;
@@ -1793,9 +2193,9 @@ pub(crate) fn prepare_existing_store_for_repair(
     preflight_existing_store_root(dir, None)?;
     let root_id = capture_dir_identity(dir)?;
     let lock = ExclusiveDirLock::acquire_in_existing_dir(dir, &root_id)?;
-    let _ = verify_existing_plain_dir_with_identity(dir, Some(&root_id))?;
+    verify_locked_store_root(dir, expected_kind, &root_id)?;
     prepare_locked_store_root(dir, &root_id)?;
-    verify_locked_store_root(dir, expected_kind, Some(&root_id))?;
+    let _ = verify_existing_plain_dir_with_identity(dir, Some(&root_id))?;
     Ok((root_id, lock))
 }
 
@@ -4346,6 +4746,559 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&work);
+        Ok(())
+    }
+
+    fn write_restricted_test_file(path: &Path, bytes: &[u8]) -> Result<(), LocalStoreError> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        let mut file = apply_owner_only_file_mode(&mut opts).open(path)?;
+        file.write_all(bytes)?;
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_management_store_inside_or_nested_under_trust_anchor_directory()
+    -> Result<(), LocalStoreError> {
+        let base_root = std::env::var_os("MUNIO_TEST_TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let base = base_root.join(format!(
+            "munio-anchor-isolation-{}-{}",
+            std::process::id(),
+            TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        create_dir_all_owner_only(&base)?;
+        let anchor_root = base.join("anchor");
+        create_dir_all_owner_only(&anchor_root)?;
+        write_restricted_test_file(
+            &anchor_root.join(TRUST_ANCHOR_KIND_FILE),
+            b"munio-freshness-anchor-v1\n",
+        )?;
+
+        // Direct overlap with an isolated trust-anchor root fails closed without creating lock or
+        // store-kind markers.
+        assert!(matches!(
+            open_and_initialize_store_root(&anchor_root, FLOOR_STORE_KIND, &[]),
+            Err(LocalStoreError::StoreKindMismatch {
+                expected,
+                ref found,
+            }) if expected == FLOOR_STORE_KIND && found.contains(TRUST_ANCHOR_KIND_FILE)
+        ));
+        assert!(!anchor_root.join(".munio.lock").exists());
+        assert!(!anchor_root.join(STORE_KIND_FILE).exists());
+
+        // Nested subdirectory (non-existent and existing) beneath an isolated trust-anchor root
+        // also fails closed without creating the nested directory.
+        let nested_new = anchor_root.join("nested").join("floors");
+        assert!(matches!(
+            open_and_initialize_store_root(&nested_new, FLOOR_STORE_KIND, &[]),
+            Err(LocalStoreError::StoreKindMismatch { .. })
+        ));
+        assert!(!anchor_root.join("nested").exists());
+
+        let nested_existing = anchor_root.join("existing-sub");
+        fs::create_dir(&nested_existing)?;
+        assert!(matches!(
+            open_and_initialize_store_root(&nested_existing, STAGING_STORE_KIND, &[]),
+            Err(LocalStoreError::StoreKindMismatch { .. })
+        ));
+        assert!(!nested_existing.join(".munio.lock").exists());
+        assert!(!nested_existing.join(STORE_KIND_FILE).exists());
+
+        // A non-existent directory path routed through a symlink aliasing a subdirectory of a
+        // trust-anchor root must fail closed BEFORE creating any intermediate directories inside
+        // the trust-anchor tree.
+        #[cfg(unix)]
+        {
+            let aliased_sub = base.join("aliased-anchor-sub");
+            std::os::unix::fs::symlink(&nested_existing, &aliased_sub)?;
+            let escaped_new = aliased_sub.join("created-before-check").join("floors");
+            assert!(matches!(
+                open_and_initialize_store_root(&escaped_new, FLOOR_STORE_KIND, &[]),
+                Err(LocalStoreError::StoreKindMismatch { .. })
+            ));
+            assert!(!nested_existing.join("created-before-check").exists());
+        }
+
+        // Even an already-initialized local store refuses locked access or repair if a trust
+        // anchor marker appears in an ancestor directory.
+        let isolated_parent = base.join("later-overlapped");
+        create_dir_all_owner_only(&isolated_parent)?;
+        let existing_store = isolated_parent.join("store");
+        let (root_id, lock) =
+            open_and_initialize_store_root(&existing_store, FLOOR_STORE_KIND, &[])?;
+        drop(lock);
+        write_restricted_test_file(
+            &isolated_parent.join(TRUST_ANCHOR_KIND_FILE),
+            b"munio-freshness-anchor-v1\n",
+        )?;
+        assert!(matches!(
+            lock_existing_store_shared(&existing_store, FLOOR_STORE_KIND, &root_id),
+            Err(LocalStoreError::StoreKindMismatch { .. })
+        ));
+        assert!(matches!(
+            lock_existing_store_exclusive(&existing_store, FLOOR_STORE_KIND, &root_id),
+            Err(LocalStoreError::StoreKindMismatch { .. })
+        ));
+        assert!(matches!(
+            prepare_existing_store_for_repair(&existing_store, FLOOR_STORE_KIND),
+            Err(LocalStoreError::StoreKindMismatch { .. })
+        ));
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn ancestor_marker_error_classification_and_fd_walk_fail_closed() -> Result<(), LocalStoreError>
+    {
+        use std::error::Error as _;
+
+        // PermissionDenied error display & source contract.
+        let perm_err = LocalStoreError::PermissionDenied("ancestor blocked");
+        assert!(perm_err.to_string().contains("ancestor blocked"));
+        assert!(perm_err.source().is_none());
+
+        // Cross-platform IO error classification distinguishes absence, permission denial, and
+        // generic IO failures.
+        assert!(
+            classify_ancestor_io_error(std::io::Error::from(std::io::ErrorKind::NotFound))
+                .is_none()
+        );
+        assert!(
+            classify_ancestor_io_error(std::io::Error::from(std::io::ErrorKind::NotADirectory))
+                .is_none()
+        );
+        assert!(matches!(
+            classify_ancestor_io_error(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            Some(LocalStoreError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            classify_ancestor_io_error(std::io::Error::from(std::io::ErrorKind::Other)),
+            Some(LocalStoreError::Io(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            let walk_flags = ancestor_walk_open_flags();
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            assert_eq!(
+                walk_flags,
+                rustix::fs::OFlags::PATH
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC
+            );
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos",
+                target_os = "watchos",
+                target_os = "visionos"
+            ))]
+            assert_eq!(
+                walk_flags,
+                rustix::fs::OFlags::from_bits_retain(APPLE_O_EXEC_FLAG)
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC
+            );
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos",
+                target_os = "watchos",
+                target_os = "visionos"
+            )))]
+            assert_eq!(
+                walk_flags,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC
+            );
+            let preflight_flags = ancestor_preflight_open_flags();
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            assert_eq!(
+                preflight_flags,
+                rustix::fs::OFlags::PATH
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::CLOEXEC
+            );
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos",
+                target_os = "watchos",
+                target_os = "visionos"
+            ))]
+            assert_eq!(
+                preflight_flags,
+                rustix::fs::OFlags::from_bits_retain(APPLE_O_EXEC_FLAG)
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::CLOEXEC
+            );
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos",
+                target_os = "watchos",
+                target_os = "visionos"
+            )))]
+            assert_eq!(
+                preflight_flags,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::CLOEXEC
+            );
+            assert!(!preflight_flags.contains(rustix::fs::OFlags::NOFOLLOW));
+
+            // Marker classification distinguishes validated owner-only trust-anchor markers from
+            // untrusted / planted / symlink / group-or-world-accessible markers, while ignoring
+            // unrelated decoy markers in shared sticky or world-writable strict ancestors (such as
+            // `/tmp` at `0o1777`).
+            let valid_meta = UnixAncestorMarkerMeta {
+                marker_is_regular: true,
+                marker_mode: 0o600,
+                marker_uid: 1000,
+                marker_nlink: 1,
+                ancestor_mode: 0o700,
+                ancestor_uid: 1000,
+                effective_uid: 1000,
+                ancestor_depth: 1,
+            };
+            assert!(matches!(
+                classify_unix_trust_anchor_marker(valid_meta, FLOOR_STORE_KIND),
+                Some(LocalStoreError::StoreKindMismatch {
+                    expected,
+                    ref found,
+                }) if expected == FLOOR_STORE_KIND && found.contains(TRUST_ANCHOR_KIND_FILE)
+            ));
+            for untrusted in [
+                classify_unix_trust_anchor_marker(
+                    UnixAncestorMarkerMeta {
+                        marker_is_regular: false,
+                        ..valid_meta
+                    },
+                    FLOOR_STORE_KIND,
+                ),
+                classify_unix_trust_anchor_marker(
+                    UnixAncestorMarkerMeta {
+                        marker_mode: 0o644,
+                        ..valid_meta
+                    },
+                    FLOOR_STORE_KIND,
+                ),
+                classify_unix_trust_anchor_marker(
+                    UnixAncestorMarkerMeta {
+                        marker_uid: 2000,
+                        ..valid_meta
+                    },
+                    FLOOR_STORE_KIND,
+                ),
+                classify_unix_trust_anchor_marker(
+                    UnixAncestorMarkerMeta {
+                        marker_nlink: 2,
+                        ..valid_meta
+                    },
+                    FLOOR_STORE_KIND,
+                ),
+                classify_unix_trust_anchor_marker(
+                    UnixAncestorMarkerMeta {
+                        ancestor_mode: 0o755,
+                        ..valid_meta
+                    },
+                    FLOOR_STORE_KIND,
+                ),
+                classify_unix_trust_anchor_marker(
+                    UnixAncestorMarkerMeta {
+                        ancestor_uid: 2000,
+                        ..valid_meta
+                    },
+                    FLOOR_STORE_KIND,
+                ),
+                // A marker directly in the target store root itself (`ancestor_depth = 0`)
+                // MUST still fail closed even if the directory is sticky or world-writable.
+                classify_unix_trust_anchor_marker(
+                    UnixAncestorMarkerMeta {
+                        ancestor_mode: 0o1777,
+                        ancestor_uid: 0,
+                        marker_uid: 2000,
+                        ancestor_depth: 0,
+                        ..valid_meta
+                    },
+                    FLOOR_STORE_KIND,
+                ),
+            ] {
+                assert!(matches!(
+                    untrusted,
+                    Some(LocalStoreError::PermissionDenied(
+                        "untrusted ancestor contains unvalidated trust-anchor marker"
+                    ))
+                ));
+            }
+            // Shared sticky / world-writable strict ancestors (e.g., root-owned `/tmp` at 0o1777,
+            // sticky group-shared 0o1770, or world-writable 0o777, at depth >= 1) cannot host a
+            // valid owner-only anchor directory, so decoy markers planted there by another
+            // principal are ignored.
+            for shared_ancestor in [
+                UnixAncestorMarkerMeta {
+                    ancestor_mode: 0o1777,
+                    ancestor_uid: 0,
+                    marker_uid: 2000,
+                    marker_mode: 0o644,
+                    ancestor_depth: 1,
+                    ..valid_meta
+                },
+                UnixAncestorMarkerMeta {
+                    ancestor_mode: 0o1770,
+                    ancestor_uid: 0,
+                    marker_uid: 2000,
+                    ancestor_depth: 2,
+                    ..valid_meta
+                },
+                UnixAncestorMarkerMeta {
+                    ancestor_mode: 0o777,
+                    ancestor_uid: 0,
+                    marker_uid: 2000,
+                    ancestor_depth: 3,
+                    ..valid_meta
+                },
+            ] {
+                assert!(
+                    classify_unix_trust_anchor_marker(shared_ancestor, FLOOR_STORE_KIND).is_none()
+                );
+            }
+
+            assert!(classify_ancestor_probe_errno(rustix::io::Errno::NOENT, "ctx").is_none());
+            assert!(classify_ancestor_probe_errno(rustix::io::Errno::NOTDIR, "ctx").is_none());
+            assert!(matches!(
+                classify_ancestor_probe_errno(rustix::io::Errno::ACCESS, "ctx"),
+                Some(LocalStoreError::PermissionDenied("ctx"))
+            ));
+            assert!(matches!(
+                classify_ancestor_probe_errno(rustix::io::Errno::PERM, "ctx"),
+                Some(LocalStoreError::PermissionDenied("ctx"))
+            ));
+            assert!(matches!(
+                classify_ancestor_probe_errno(rustix::io::Errno::IO, "ctx"),
+                Some(LocalStoreError::Io(_))
+            ));
+
+            assert!(matches!(
+                classify_ancestor_open_errno(rustix::io::Errno::ACCESS, "open-ctx"),
+                LocalStoreError::PermissionDenied("open-ctx")
+            ));
+            assert!(matches!(
+                classify_ancestor_open_errno(rustix::io::Errno::PERM, "open-ctx"),
+                LocalStoreError::PermissionDenied("open-ctx")
+            ));
+            assert!(matches!(
+                classify_ancestor_open_errno(rustix::io::Errno::IO, "open-ctx"),
+                LocalStoreError::Io(_)
+            ));
+
+            // Descriptor-anchored walk enforces safety depth bound and distinguishes validated
+            // owner-only anchor markers from untrusted planted markers directly from a pinned fd.
+            let work = staging_test_dir("fd-ancestor-walk");
+            let restricted_anchor = work.join("restricted-anchor");
+            let nested = restricted_anchor.join("a").join("b");
+            create_dir_all_owner_only(&nested)?;
+            let dir_id = capture_dir_identity(&nested)?;
+            ensure_no_trust_anchor_marker_from_fd(&*dir_id.pin, FLOOR_STORE_KIND, 0)?;
+            assert!(matches!(
+                ensure_no_trust_anchor_marker_from_fd_bounded(&*dir_id.pin, FLOOR_STORE_KIND, 0, 1,),
+                Err(LocalStoreError::InvalidInput(
+                    "ancestor directory depth exceeds safety bound"
+                ))
+            ));
+
+            write_restricted_test_file(
+                &restricted_anchor.join(TRUST_ANCHOR_KIND_FILE),
+                b"munio-freshness-anchor-v1\n",
+            )?;
+            assert!(matches!(
+                ensure_no_trust_anchor_marker_from_fd(&*dir_id.pin, FLOOR_STORE_KIND, 0),
+                Err(LocalStoreError::StoreKindMismatch {
+                    expected,
+                    ref found,
+                }) if expected == FLOOR_STORE_KIND && found.contains(TRUST_ANCHOR_KIND_FILE)
+            ));
+
+            // A planted symlinked marker (under any umask) or a group/other-readable marker
+            // (under non-0077 umask) in an ancestor fails closed distinctly with
+            // `PermissionDenied` rather than `StoreKindMismatch`.
+            {
+                use std::os::unix::fs::{MetadataExt as _, symlink};
+                let symlink_root = work.join("untrusted-symlink-root");
+                let symlink_nested = symlink_root.join("child");
+                create_dir_all_owner_only(&symlink_nested)?;
+                let symlink_id = capture_dir_identity(&symlink_nested)?;
+                symlink(
+                    restricted_anchor.join(TRUST_ANCHOR_KIND_FILE),
+                    symlink_root.join(TRUST_ANCHOR_KIND_FILE),
+                )?;
+                assert!(matches!(
+                    ensure_no_trust_anchor_marker_from_fd(&*symlink_id.pin, FLOOR_STORE_KIND, 0),
+                    Err(LocalStoreError::PermissionDenied(
+                        "untrusted ancestor contains unvalidated trust-anchor marker"
+                    ))
+                ));
+                assert!(matches!(
+                    ensure_no_trust_anchor_marker_before_create(
+                        &symlink_nested.join("new-store"),
+                        FLOOR_STORE_KIND
+                    ),
+                    Err(LocalStoreError::PermissionDenied(
+                        "untrusted ancestor contains unvalidated trust-anchor marker"
+                    ))
+                ));
+
+                let untrusted_root = work.join("untrusted-root");
+                let untrusted_nested = untrusted_root.join("child");
+                fs::create_dir_all(&untrusted_nested)?;
+                let untrusted_id = capture_dir_identity(&untrusted_nested)?;
+                let planted_marker = untrusted_root.join(TRUST_ANCHOR_KIND_FILE);
+                fs::write(&planted_marker, b"munio-freshness-anchor-v1\n")?;
+                let untrusted_dir_mode = fs::symlink_metadata(&untrusted_root)?.mode();
+                let planted_marker_mode = fs::symlink_metadata(&planted_marker)?.mode();
+                if (untrusted_dir_mode & 0o077) != 0 || (planted_marker_mode & 0o077) != 0 {
+                    assert!(matches!(
+                        ensure_no_trust_anchor_marker_from_fd(
+                            &*untrusted_id.pin,
+                            FLOOR_STORE_KIND,
+                            0,
+                        ),
+                        Err(LocalStoreError::PermissionDenied(
+                            "untrusted ancestor contains unvalidated trust-anchor marker"
+                        ))
+                    ));
+                    assert!(matches!(
+                        ensure_no_trust_anchor_marker_before_create(
+                            &untrusted_nested.join("new-store"),
+                            FLOOR_STORE_KIND
+                        ),
+                        Err(LocalStoreError::PermissionDenied(
+                            "untrusted ancestor contains unvalidated trust-anchor marker"
+                        ))
+                    ));
+                }
+            }
+
+            // Verify exact Unix open flags used for ancestor traversal and preflight.
+            {
+                use rustix::fs::OFlags;
+                let walk_flags = ancestor_walk_open_flags();
+                assert!(walk_flags.contains(OFlags::DIRECTORY));
+                assert!(walk_flags.contains(OFlags::NOFOLLOW));
+                assert!(walk_flags.contains(OFlags::CLOEXEC));
+                let preflight_flags = ancestor_preflight_open_flags();
+                assert!(preflight_flags.contains(OFlags::DIRECTORY));
+                assert!(preflight_flags.contains(OFlags::CLOEXEC));
+                assert!(!preflight_flags.contains(OFlags::NOFOLLOW));
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "freebsd",
+                    target_os = "emscripten",
+                    target_os = "fuchsia",
+                    target_os = "redox"
+                ))]
+                {
+                    assert!(walk_flags.contains(OFlags::PATH));
+                    assert!(preflight_flags.contains(OFlags::PATH));
+                }
+                #[cfg(target_vendor = "apple")]
+                {
+                    let o_exec = OFlags::from_bits_retain(APPLE_O_EXEC_FLAG);
+                    assert!(walk_flags.contains(o_exec));
+                    assert!(preflight_flags.contains(o_exec));
+                }
+            }
+
+            // Search-only (`0o711` and owner-search-only `0o300`) ancestor regression checks:
+            // created via `DirBuilderExt::mode` with zero `chmod` calls.
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                let mode_711_parent = work.join("anc-711");
+                fs::DirBuilder::new().mode(0o711).create(&mode_711_parent)?;
+                let store_under_711 = mode_711_parent.join("store");
+                let (id_711, lock_711) =
+                    open_and_initialize_store_root(&store_under_711, FLOOR_STORE_KIND, &[])?;
+                drop(lock_711);
+                let _ = lock_existing_store_shared(&store_under_711, FLOOR_STORE_KIND, &id_711)?;
+                let _ = lock_existing_store_exclusive(&store_under_711, FLOOR_STORE_KIND, &id_711)?;
+                let _ = prepare_existing_store_for_repair(&store_under_711, FLOOR_STORE_KIND)?;
+
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "freebsd",
+                    target_vendor = "apple"
+                ))]
+                {
+                    // Mode `0o300` (`-wx------`) denies read permission even to the effective UID,
+                    // proving search-only (`O_PATH` / Apple `O_SEARCH`) ancestor traversal succeeds
+                    // where `O_RDONLY` returns `EACCES`, while still detecting a trust-anchor
+                    // marker inside the search-only ancestor.
+                    let mode_300_parent = work.join("anc-300");
+                    fs::DirBuilder::new().mode(0o300).create(&mode_300_parent)?;
+                    let child_under_300 = mode_300_parent.join("child");
+                    create_dir_all_owner_only(&child_under_300)?;
+                    let child_id_300 = capture_dir_identity(&child_under_300)?;
+                    ensure_no_trust_anchor_marker_from_fd(&*child_id_300.pin, FLOOR_STORE_KIND, 0)?;
+                    ensure_no_trust_anchor_marker_before_create(
+                        &child_under_300.join("pending-store"),
+                        FLOOR_STORE_KIND,
+                    )?;
+
+                    // Marker confinement must hold across search-only ancestors.
+                    let marker_in_300 = mode_300_parent.join(TRUST_ANCHOR_KIND_FILE);
+                    {
+                        use std::io::Write as _;
+                        use std::os::unix::fs::OpenOptionsExt as _;
+                        let mut f = fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o600)
+                            .open(&marker_in_300)?;
+                        f.write_all(b"munio-freshness-anchor-v1\n")?;
+                    }
+                    assert!(matches!(
+                        ensure_no_trust_anchor_marker_from_fd(
+                            &*child_id_300.pin,
+                            FLOOR_STORE_KIND,
+                            0
+                        ),
+                        Err(LocalStoreError::StoreKindMismatch {
+                            expected,
+                            ref found,
+                        }) if expected == FLOOR_STORE_KIND && found.contains(TRUST_ANCHOR_KIND_FILE)
+                    ));
+                    assert!(matches!(
+                        ensure_no_trust_anchor_marker_before_create(
+                            &child_under_300.join("pending-store"),
+                            FLOOR_STORE_KIND,
+                        ),
+                        Err(LocalStoreError::StoreKindMismatch {
+                            expected,
+                            ref found,
+                        }) if expected == FLOOR_STORE_KIND && found.contains(TRUST_ANCHOR_KIND_FILE)
+                    ));
+                    let _ = fs::remove_file(&marker_in_300);
+                    let _ = fs::remove_dir_all(&child_under_300);
+                    let _ = fs::remove_dir(&mode_300_parent);
+                }
+            }
+            let _ = fs::remove_dir_all(&work);
+        }
+
         Ok(())
     }
 }

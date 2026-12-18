@@ -243,3 +243,30 @@ paired with two pure `#![no_std]` modules in `munio-kernel`:
   authorization tables (`AuthorizedSigner`) and `PatchCryptoContext` policy bindings wired once at
   `L6` startup; signers and verifiers MUST NEVER be caller-selectable across untrusted API or
   network boundaries.
+
+### Isolated Freshness Anchor (`munio-trust-anchor`) and Firewalled Approver Host (`munio-approver-app`)
+
+Independent freshness anchoring and the separately installed approver host binary enter the
+workspace with mechanically enforced Cargo dependency firewalls:
+
+- `munio-trust-anchor` (`std`, `#![forbid(unsafe_code)]`) implements the domain-separated
+  freshness-anchor protocol (`SignatureDomain::FreshnessAnchor` -> `munio/01/freshness-anchor`,
+  classified as a long-lived governance/anchor domain admitting hash-hedged
+  `cnsa2-mldsa87-slh256s-01` under `cnsa-2.0`, expanding `SignatureDomain::ALL` from 24 to 25),
+  append-only co-signed anchor log framing binding `trust_root_id`, `role_id`, and
+  `latest_key_set_epoch` into fresh-head and rollover signatures, explicit client
+  `CheckpointTrustPolicy` and `KeySetEpochPolicy` verification, eleven bounded Kani harnesses in
+  `ci/gates.toml`, confined owner-only Unix filesystem custody (`fs_guard` via typed `rustix`
+  syscalls without `unsafe`, including parent-directory rename/unlink verification), pluggable
+  out-of-domain `TenantHighWaterStore` rollback resistance with 256-bit `HighWaterStoreId`
+  pairing (where per-record integrity of plaintext `FileTenantHighWaterStore` files relies on
+  isolated `0o700`/`0o600` directory custody under a dedicated authority OS principal), and mutual
+  directory-marker exclusion with `munio-store-local`.
+- `munio-approver-app` (binary `munio-approve`, `#![forbid(unsafe_code)]`) provides the isolated
+  approver and freshness-anchor host CLI (`init`, `status`, `inspect-log`, `verify-log`, and
+  fail-closed `serve`) firewalled to approved foundation, approver, and anchor crates only.
+- `cargo xtask policy-check` enforces `xtask::policy::dependency_firewalls` across default and
+  `--all-features` resolved Cargo metadata graphs: mutual isolation between `munio-trust-anchor`
+  and every `munio-store-*` crate, strict workspace and external dependency allowlisting for
+  `munio-approver-app`, and complete isolation between management-plane surfaces and approver
+  crates.

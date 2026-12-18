@@ -84,7 +84,7 @@ pub(super) struct MetadataResolveNode<'a> {
 pub(super) struct CargoMetadataGraph<'a> {
     pub(super) workspace_root: &'a str,
     pub(super) target_directory: Option<std::path::PathBuf>,
-    workspace_members: BTreeSet<&'a str>,
+    pub(super) workspace_members: BTreeSet<&'a str>,
     pub(super) packages: Vec<MetadataPackage<'a>>,
     pub(super) resolve_nodes: BTreeMap<&'a str, MetadataResolveNode<'a>>,
 }
