@@ -22,10 +22,10 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 
 use munio_approver_verify::subject::checked_mcj1_u64;
-use munio_contracts::digest::{Sha256Digest, Sha512Digest};
+use munio_contracts::digest::{DOMAIN_HOST_STEP_COMMITMENT_SHA512_TAG, Sha256Digest, Sha512Digest};
 use munio_contracts::ids::{TenantId, is_canonical_identifier};
 use munio_contracts::mcj1::{JsonValue, parse as parse_mcj1};
-use munio_crypto::digest::{try_sha256, try_sha512};
+use munio_crypto::digest::{try_sha256, try_sha512, try_sha512_domain};
 use munio_crypto::registry::{
     AssuranceLabel, CryptoProfile, GovernanceTrustRootBinding, PolicyDecision, SignatureDomain,
     SignatureSuite, VerifiedProfileException, VerifiedProfileSelection,
@@ -85,9 +85,9 @@ pub enum TypedHostAction {
     ManagePackage,
     /// Manage a declarative OS service state (start/stop/restart/enable/disable).
     ManageService,
-    /// Write or verify a managed configuration file with pinned content digest.
+    /// Write or remove a managed configuration file with pinned content digest.
     ManageFile,
-    /// Apply or verify a declarative OS policy setting (registry / sysctl / defaults / PAM).
+    /// Apply or remove a declarative OS policy setting (registry / sysctl / defaults / PAM).
     ApplyPolicySetting,
     /// Initiate a coordinated OS reboot checkpoint.
     ScheduleReboot,
@@ -143,6 +143,77 @@ impl TypedHostAction {
             _ => None,
         }
     }
+}
+
+/// Encode the canonical MCJ-1 payload committed into a signed compiled plan action's
+/// `host_step_commitment` metadata for a specific `(action, params)` pair.
+///
+/// # Errors
+///
+/// Returns [`ExecutionError::Validation`] if `params` exceeds [`MAX_HOST_ACTION_PARAMS`] or
+/// contains a non-canonicalizable value.
+pub fn encode_host_step_commitment_payload(
+    action: TypedHostAction,
+    params: &BTreeMap<String, JsonValue>,
+) -> Result<String, ExecutionError> {
+    if params.len() > MAX_HOST_ACTION_PARAMS {
+        return Err(ExecutionError::Validation(
+            "host step commitment params exceeds MAX_HOST_ACTION_PARAMS",
+        ));
+    }
+    let mut root = BTreeMap::new();
+    root.insert(
+        String::from("version"),
+        JsonValue::Int(HOST_IPC_PROTOCOL_VERSION),
+    );
+    root.insert(
+        String::from("action"),
+        JsonValue::String(action.as_str().to_owned()),
+    );
+    root.insert(String::from("params"), JsonValue::Object(params.clone()));
+    JsonValue::Object(root)
+        .to_canonical_string()
+        .map_err(|_| ExecutionError::Validation("failed to canonicalize host step commitment"))
+}
+
+/// Compute the domain-separated SHA-512 commitment binding a specific [`TypedHostAction`] and its
+/// canonical MCJ-1 `params` map into an authenticated [`munio_contracts::plan::PlanAction`].
+///
+/// # Producer Boundary
+///
+/// `munio-kernel` is pure `#![no_std]`, IO-free, and hash-free, so it intentionally does not
+/// compute cryptographic digests. The control-plane plan producer / compiler composition layer
+/// that assembles host-targeted [`munio_contracts::plan::CompiledPlan`] actions MUST invoke this
+/// helper outside `munio-kernel`, format the digest via [`format_host_step_commitment_metadata`],
+/// and insert it into `PlanAction.extra_fields` under
+/// [`crate::work_item::HOST_STEP_COMMITMENT_KEY`] before plan hashing and approver signing.
+/// Privileged host-adapter re-verification (`munio-host`) refuses any host action lacking a
+/// matching signed commitment fail-closed.
+///
+/// # Errors
+///
+/// Returns [`ExecutionError::Validation`] if `params` cannot be canonicalized or
+/// [`ExecutionError::CryptoProfileUnavailable`] if domain hashing fails.
+pub fn compute_host_step_commitment(
+    action: TypedHostAction,
+    params: &BTreeMap<String, JsonValue>,
+) -> Result<Sha512Digest, ExecutionError> {
+    let payload = encode_host_step_commitment_payload(action, params)?;
+    try_sha512_domain(DOMAIN_HOST_STEP_COMMITMENT_SHA512_TAG, payload.as_bytes()).map_err(|_| {
+        ExecutionError::CryptoProfileUnavailable {
+            limit_id: None,
+            reason: "host step commitment SHA-512 hashing failed",
+        }
+    })
+}
+
+/// Format a [`Sha512Digest`] host step commitment as the canonical `PlanAction.extra_fields`
+/// metadata value (`"sha512:<128-char lowercase hex>"`) stored under
+/// [`crate::work_item::HOST_STEP_COMMITMENT_KEY`] by the control-plane plan producer before plan
+/// hashing and approver signing.
+#[must_use]
+pub fn format_host_step_commitment_metadata(digest: Sha512Digest) -> JsonValue {
+    JsonValue::String(format!("sha512:{}", digest.to_hex()))
 }
 
 /// Validated canonical Windows Security Identifier (`S-1-...`).

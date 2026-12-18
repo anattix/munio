@@ -12,6 +12,7 @@ members = [
     "crates/munio-custody",
     "crates/munio-evidence",
     "crates/munio-execution",
+    "crates/munio-host",
     "crates/munio-inventory",
     "crates/munio-kernel",
     "crates/munio-patch",
