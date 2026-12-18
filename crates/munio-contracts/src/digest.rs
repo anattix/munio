@@ -292,6 +292,120 @@ pub const POLICY_PRUNE_APPLY_TOKEN_DIGEST_PROFILE: &str =
 pub const DOMAIN_POLICY_PRUNE_APPLY_TOKEN_SHA256: &[u8] =
     b"munio:policy:prune-apply-token:mcj1:sha256:v1\0";
 
+/// Canonical profile identifier for patch catalog artifact-root SHA-256 commitments
+/// (domain tag without trailing NUL).
+pub const PATCH_CATALOG_ARTIFACTS_ROOT_DIGEST_PROFILE: &str =
+    "munio:patch:catalog-artifacts-root:sha256:v1";
+
+/// Domain-separation prefix for patch catalog artifact-root SHA-256 commitments.
+pub const DOMAIN_PATCH_CATALOG_ARTIFACTS_ROOT_SHA256: &[u8] =
+    b"munio:patch:catalog-artifacts-root:sha256:v1\0";
+
+/// Canonical profile identifier for canonical MCJ-1 patch catalog artifact-entry SHA-256 digests
+/// (domain tag without trailing NUL).
+pub const PATCH_CATALOG_ARTIFACT_ENTRY_DIGEST_PROFILE: &str =
+    "munio:patch:catalog-artifact-entry:mcj1:sha256:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 patch catalog artifact-entry SHA-256 digests.
+pub const DOMAIN_PATCH_CATALOG_ARTIFACT_ENTRY_SHA256: &[u8] =
+    b"munio:patch:catalog-artifact-entry:mcj1:sha256:v1\0";
+
+/// Canonical profile identifier for canonical MCJ-1 patch catalog snapshot-content SHA-256 digests
+/// (domain tag without trailing NUL).
+pub const PATCH_CATALOG_SNAPSHOT_CONTENT_DIGEST_PROFILE: &str =
+    "munio:patch:catalog-snapshot-content:mcj1:sha256:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 patch catalog snapshot-content SHA-256 digests.
+pub const DOMAIN_PATCH_CATALOG_SNAPSHOT_CONTENT_SHA256: &[u8] =
+    b"munio:patch:catalog-snapshot-content:mcj1:sha256:v1\0";
+
+/// Canonical profile identifier for canonical MCJ-1 patch campaign cohort SHA-256 digests
+/// (domain tag without trailing NUL).
+pub const PATCH_COHORT_DIGEST_PROFILE: &str = "munio:patch:cohort:mcj1:sha256:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 patch campaign cohort SHA-256 digests.
+pub const DOMAIN_PATCH_COHORT_SHA256: &[u8] = b"munio:patch:cohort:mcj1:sha256:v1\0";
+
+/// Canonical profile identifier for canonical MCJ-1 pinned timezone-rules SHA-256 digests
+/// (domain tag without trailing NUL).
+pub const PATCH_PINNED_TIMEZONE_RULES_DIGEST_PROFILE: &str =
+    "munio:patch:pinned-timezone-rules:mcj1:sha256:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 pinned timezone-rules SHA-256 digests.
+pub const DOMAIN_PATCH_PINNED_TIMEZONE_RULES_SHA256: &[u8] =
+    b"munio:patch:pinned-timezone-rules:mcj1:sha256:v1\0";
+
+/// Canonical profile identifier for canonical MCJ-1 maintenance window-registry SHA-256 digests
+/// (domain tag without trailing NUL).
+pub const PATCH_WINDOW_REGISTRY_DIGEST_PROFILE: &str = "munio:patch:window-registry:mcj1:sha256:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 maintenance window-registry SHA-256 digests.
+pub const DOMAIN_PATCH_WINDOW_REGISTRY_SHA256: &[u8] =
+    b"munio:patch:window-registry:mcj1:sha256:v1\0";
+
+/// Canonical profile identifier for canonical MCJ-1 patch campaign-structure SHA-256 digests
+/// (domain tag without trailing NUL).
+pub const PATCH_CAMPAIGN_STRUCTURE_DIGEST_PROFILE: &str =
+    "munio:patch:campaign-structure:mcj1:sha256:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 patch campaign-structure SHA-256 digests.
+pub const DOMAIN_PATCH_CAMPAIGN_STRUCTURE_SHA256: &[u8] =
+    b"munio:patch:campaign-structure:mcj1:sha256:v1\0";
+
+/// Canonical profile identifier for durable retired-campaign floor anchor state SHA-256 digests
+/// (domain tag without trailing NUL).
+pub const PATCH_FLOOR_ANCHOR_STATE_DIGEST_PROFILE: &str =
+    "munio:patch:floor-anchor-state:sha256:v1";
+
+/// Domain-separation prefix for durable retired-campaign floor anchor state SHA-256 digests.
+pub const DOMAIN_PATCH_FLOOR_ANCHOR_STATE_SHA256: &[u8] =
+    b"munio:patch:floor-anchor-state:sha256:v1\0";
+
+/// Canonical profile identifier for durable retired-campaign floor anchor history-chain SHA-256
+/// digests (domain tag without trailing NUL).
+pub const PATCH_FLOOR_ANCHOR_HISTORY_DIGEST_PROFILE: &str =
+    "munio:patch:floor-anchor-history:sha256:v1";
+
+/// Domain-separation prefix for durable retired-campaign floor anchor history-chain SHA-256
+/// digests.
+pub const DOMAIN_PATCH_FLOOR_ANCHOR_HISTORY_SHA256: &[u8] =
+    b"munio:patch:floor-anchor-history:sha256:v1\0";
+
+/// Canonical profile identifier for durable revocation archive state SHA-256 digests
+/// (domain tag without trailing NUL).
+pub const PATCH_REVOCATION_ARCHIVE_STATE_DIGEST_PROFILE: &str =
+    "munio:patch:revocation-archive-state:sha256:v1";
+
+/// Domain-separation prefix for durable revocation archive state SHA-256 digests.
+pub const DOMAIN_PATCH_REVOCATION_ARCHIVE_STATE_SHA256: &[u8] =
+    b"munio:patch:revocation-archive-state:sha256:v1\0";
+
+/// Canonical profile identifier for durable revocation archive history-chain SHA-256 digests
+/// (domain tag without trailing NUL).
+pub const PATCH_REVOCATION_ARCHIVE_HISTORY_DIGEST_PROFILE: &str =
+    "munio:patch:revocation-archive-history:sha256:v1";
+
+/// Domain-separation prefix for durable revocation archive history-chain SHA-256 digests.
+pub const DOMAIN_PATCH_REVOCATION_ARCHIVE_HISTORY_SHA256: &[u8] =
+    b"munio:patch:revocation-archive-history:sha256:v1\0";
+
+/// Canonical profile identifier for canonical MCJ-1 patch execution compliance-check SHA-256
+/// digests (domain tag without trailing NUL).
+pub const PATCH_COMPLIANCE_CHECK_DIGEST_PROFILE: &str =
+    "munio:patch:compliance-check:mcj1:sha256:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 patch execution compliance-check SHA-256 digests.
+pub const DOMAIN_PATCH_COMPLIANCE_CHECK_SHA256: &[u8] =
+    b"munio:patch:compliance-check:mcj1:sha256:v1\0";
+
+/// Canonical profile identifier for canonical MCJ-1 patch compliance-rollup SHA-256 digests
+/// (domain tag without trailing NUL).
+pub const PATCH_COMPLIANCE_ROLLUP_DIGEST_PROFILE: &str =
+    "munio:patch:compliance-rollup:mcj1:sha256:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 patch compliance-rollup SHA-256 digests.
+pub const DOMAIN_PATCH_COMPLIANCE_ROLLUP_SHA256: &[u8] =
+    b"munio:patch:compliance-rollup:mcj1:sha256:v1\0";
 /// Error returned when constructing a [`DomainTag`] from invalid domain-separation bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -500,6 +614,58 @@ pub const DOMAIN_POLICY_ASSIGNMENT_SET_SHA256_TAG: DomainTag<'static> =
 pub const DOMAIN_POLICY_PRUNE_APPLY_TOKEN_SHA256_TAG: DomainTag<'static> =
     DomainTag(DOMAIN_POLICY_PRUNE_APPLY_TOKEN_SHA256);
 
+/// Validated [`DomainTag`] for patch catalog artifact-root SHA-256 commitments.
+pub const DOMAIN_PATCH_CATALOG_ARTIFACTS_ROOT_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_PATCH_CATALOG_ARTIFACTS_ROOT_SHA256);
+
+/// Validated [`DomainTag`] for canonical MCJ-1 patch catalog artifact-entry SHA-256 digests.
+pub const DOMAIN_PATCH_CATALOG_ARTIFACT_ENTRY_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_PATCH_CATALOG_ARTIFACT_ENTRY_SHA256);
+
+/// Validated [`DomainTag`] for canonical MCJ-1 patch catalog snapshot-content SHA-256 digests.
+pub const DOMAIN_PATCH_CATALOG_SNAPSHOT_CONTENT_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_PATCH_CATALOG_SNAPSHOT_CONTENT_SHA256);
+
+/// Validated [`DomainTag`] for canonical MCJ-1 patch campaign cohort SHA-256 digests.
+pub const DOMAIN_PATCH_COHORT_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_PATCH_COHORT_SHA256);
+
+/// Validated [`DomainTag`] for canonical MCJ-1 pinned timezone-rules SHA-256 digests.
+pub const DOMAIN_PATCH_PINNED_TIMEZONE_RULES_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_PATCH_PINNED_TIMEZONE_RULES_SHA256);
+
+/// Validated [`DomainTag`] for canonical MCJ-1 maintenance window-registry SHA-256 digests.
+pub const DOMAIN_PATCH_WINDOW_REGISTRY_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_PATCH_WINDOW_REGISTRY_SHA256);
+
+/// Validated [`DomainTag`] for canonical MCJ-1 patch campaign-structure SHA-256 digests.
+pub const DOMAIN_PATCH_CAMPAIGN_STRUCTURE_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_PATCH_CAMPAIGN_STRUCTURE_SHA256);
+
+/// Validated [`DomainTag`] for durable retired-campaign floor anchor state SHA-256 digests.
+pub const DOMAIN_PATCH_FLOOR_ANCHOR_STATE_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_PATCH_FLOOR_ANCHOR_STATE_SHA256);
+
+/// Validated [`DomainTag`] for durable retired-campaign floor anchor history-chain SHA-256 digests.
+pub const DOMAIN_PATCH_FLOOR_ANCHOR_HISTORY_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_PATCH_FLOOR_ANCHOR_HISTORY_SHA256);
+
+/// Validated [`DomainTag`] for durable revocation archive state SHA-256 digests.
+pub const DOMAIN_PATCH_REVOCATION_ARCHIVE_STATE_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_PATCH_REVOCATION_ARCHIVE_STATE_SHA256);
+
+/// Validated [`DomainTag`] for durable revocation archive history-chain SHA-256 digests.
+pub const DOMAIN_PATCH_REVOCATION_ARCHIVE_HISTORY_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_PATCH_REVOCATION_ARCHIVE_HISTORY_SHA256);
+
+/// Validated [`DomainTag`] for canonical MCJ-1 patch execution compliance-check SHA-256 digests.
+pub const DOMAIN_PATCH_COMPLIANCE_CHECK_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_PATCH_COMPLIANCE_CHECK_SHA256);
+
+/// Validated [`DomainTag`] for canonical MCJ-1 patch compliance-rollup SHA-256 digests.
+pub const DOMAIN_PATCH_COMPLIANCE_ROLLUP_SHA256_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_PATCH_COMPLIANCE_ROLLUP_SHA256);
+
 const BUILTIN_DOMAIN_TAGS: &[DomainTag<'static>] = &[
     DOMAIN_PLAN_CANONICAL_SHA512_TAG,
     DOMAIN_CAS_OBJECT_SHA256_TAG,
@@ -533,6 +699,19 @@ const BUILTIN_DOMAIN_TAGS: &[DomainTag<'static>] = &[
     DOMAIN_POLICY_COMPLIANCE_EXPORT_CONTENT_SHA256_TAG,
     DOMAIN_POLICY_ASSIGNMENT_SET_SHA256_TAG,
     DOMAIN_POLICY_PRUNE_APPLY_TOKEN_SHA256_TAG,
+    DOMAIN_PATCH_CATALOG_ARTIFACTS_ROOT_SHA256_TAG,
+    DOMAIN_PATCH_CATALOG_ARTIFACT_ENTRY_SHA256_TAG,
+    DOMAIN_PATCH_CATALOG_SNAPSHOT_CONTENT_SHA256_TAG,
+    DOMAIN_PATCH_COHORT_SHA256_TAG,
+    DOMAIN_PATCH_PINNED_TIMEZONE_RULES_SHA256_TAG,
+    DOMAIN_PATCH_WINDOW_REGISTRY_SHA256_TAG,
+    DOMAIN_PATCH_CAMPAIGN_STRUCTURE_SHA256_TAG,
+    DOMAIN_PATCH_FLOOR_ANCHOR_STATE_SHA256_TAG,
+    DOMAIN_PATCH_FLOOR_ANCHOR_HISTORY_SHA256_TAG,
+    DOMAIN_PATCH_REVOCATION_ARCHIVE_STATE_SHA256_TAG,
+    DOMAIN_PATCH_REVOCATION_ARCHIVE_HISTORY_SHA256_TAG,
+    DOMAIN_PATCH_COMPLIANCE_CHECK_SHA256_TAG,
+    DOMAIN_PATCH_COMPLIANCE_ROLLUP_SHA256_TAG,
 ];
 
 const fn const_bytes_eq(a: &[u8], b: &[u8]) -> bool {
@@ -570,7 +749,6 @@ const fn domain_tags_valid_and_distinct(tags: &[DomainTag<'_>]) -> bool {
 // Compile-time proof that every built-in `DomainTag` satisfies `DomainTag::new` (non-empty prefix,
 // single trailing NUL, no interior NULs) and that all built-in domain tags are pairwise distinct.
 const _: [(); 1] = [(); domain_tags_valid_and_distinct(BUILTIN_DOMAIN_TAGS) as usize];
-
 /// Error returned when parsing a hex-encoded digest string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1174,6 +1352,110 @@ mod tests {
                 profile: POLICY_PRUNE_APPLY_TOKEN_DIGEST_PROFILE,
                 prefix: DOMAIN_POLICY_PRUNE_APPLY_TOKEN_SHA256,
                 tag: DOMAIN_POLICY_PRUNE_APPLY_TOKEN_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "PATCH_CATALOG_ARTIFACTS_ROOT_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_PATCH_CATALOG_ARTIFACTS_ROOT_SHA256",
+                tag_name: "DOMAIN_PATCH_CATALOG_ARTIFACTS_ROOT_SHA256_TAG",
+                profile: PATCH_CATALOG_ARTIFACTS_ROOT_DIGEST_PROFILE,
+                prefix: DOMAIN_PATCH_CATALOG_ARTIFACTS_ROOT_SHA256,
+                tag: DOMAIN_PATCH_CATALOG_ARTIFACTS_ROOT_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "PATCH_CATALOG_ARTIFACT_ENTRY_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_PATCH_CATALOG_ARTIFACT_ENTRY_SHA256",
+                tag_name: "DOMAIN_PATCH_CATALOG_ARTIFACT_ENTRY_SHA256_TAG",
+                profile: PATCH_CATALOG_ARTIFACT_ENTRY_DIGEST_PROFILE,
+                prefix: DOMAIN_PATCH_CATALOG_ARTIFACT_ENTRY_SHA256,
+                tag: DOMAIN_PATCH_CATALOG_ARTIFACT_ENTRY_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "PATCH_CATALOG_SNAPSHOT_CONTENT_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_PATCH_CATALOG_SNAPSHOT_CONTENT_SHA256",
+                tag_name: "DOMAIN_PATCH_CATALOG_SNAPSHOT_CONTENT_SHA256_TAG",
+                profile: PATCH_CATALOG_SNAPSHOT_CONTENT_DIGEST_PROFILE,
+                prefix: DOMAIN_PATCH_CATALOG_SNAPSHOT_CONTENT_SHA256,
+                tag: DOMAIN_PATCH_CATALOG_SNAPSHOT_CONTENT_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "PATCH_COHORT_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_PATCH_COHORT_SHA256",
+                tag_name: "DOMAIN_PATCH_COHORT_SHA256_TAG",
+                profile: PATCH_COHORT_DIGEST_PROFILE,
+                prefix: DOMAIN_PATCH_COHORT_SHA256,
+                tag: DOMAIN_PATCH_COHORT_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "PATCH_PINNED_TIMEZONE_RULES_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_PATCH_PINNED_TIMEZONE_RULES_SHA256",
+                tag_name: "DOMAIN_PATCH_PINNED_TIMEZONE_RULES_SHA256_TAG",
+                profile: PATCH_PINNED_TIMEZONE_RULES_DIGEST_PROFILE,
+                prefix: DOMAIN_PATCH_PINNED_TIMEZONE_RULES_SHA256,
+                tag: DOMAIN_PATCH_PINNED_TIMEZONE_RULES_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "PATCH_WINDOW_REGISTRY_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_PATCH_WINDOW_REGISTRY_SHA256",
+                tag_name: "DOMAIN_PATCH_WINDOW_REGISTRY_SHA256_TAG",
+                profile: PATCH_WINDOW_REGISTRY_DIGEST_PROFILE,
+                prefix: DOMAIN_PATCH_WINDOW_REGISTRY_SHA256,
+                tag: DOMAIN_PATCH_WINDOW_REGISTRY_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "PATCH_CAMPAIGN_STRUCTURE_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_PATCH_CAMPAIGN_STRUCTURE_SHA256",
+                tag_name: "DOMAIN_PATCH_CAMPAIGN_STRUCTURE_SHA256_TAG",
+                profile: PATCH_CAMPAIGN_STRUCTURE_DIGEST_PROFILE,
+                prefix: DOMAIN_PATCH_CAMPAIGN_STRUCTURE_SHA256,
+                tag: DOMAIN_PATCH_CAMPAIGN_STRUCTURE_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "PATCH_FLOOR_ANCHOR_STATE_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_PATCH_FLOOR_ANCHOR_STATE_SHA256",
+                tag_name: "DOMAIN_PATCH_FLOOR_ANCHOR_STATE_SHA256_TAG",
+                profile: PATCH_FLOOR_ANCHOR_STATE_DIGEST_PROFILE,
+                prefix: DOMAIN_PATCH_FLOOR_ANCHOR_STATE_SHA256,
+                tag: DOMAIN_PATCH_FLOOR_ANCHOR_STATE_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "PATCH_FLOOR_ANCHOR_HISTORY_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_PATCH_FLOOR_ANCHOR_HISTORY_SHA256",
+                tag_name: "DOMAIN_PATCH_FLOOR_ANCHOR_HISTORY_SHA256_TAG",
+                profile: PATCH_FLOOR_ANCHOR_HISTORY_DIGEST_PROFILE,
+                prefix: DOMAIN_PATCH_FLOOR_ANCHOR_HISTORY_SHA256,
+                tag: DOMAIN_PATCH_FLOOR_ANCHOR_HISTORY_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "PATCH_REVOCATION_ARCHIVE_STATE_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_PATCH_REVOCATION_ARCHIVE_STATE_SHA256",
+                tag_name: "DOMAIN_PATCH_REVOCATION_ARCHIVE_STATE_SHA256_TAG",
+                profile: PATCH_REVOCATION_ARCHIVE_STATE_DIGEST_PROFILE,
+                prefix: DOMAIN_PATCH_REVOCATION_ARCHIVE_STATE_SHA256,
+                tag: DOMAIN_PATCH_REVOCATION_ARCHIVE_STATE_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "PATCH_REVOCATION_ARCHIVE_HISTORY_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_PATCH_REVOCATION_ARCHIVE_HISTORY_SHA256",
+                tag_name: "DOMAIN_PATCH_REVOCATION_ARCHIVE_HISTORY_SHA256_TAG",
+                profile: PATCH_REVOCATION_ARCHIVE_HISTORY_DIGEST_PROFILE,
+                prefix: DOMAIN_PATCH_REVOCATION_ARCHIVE_HISTORY_SHA256,
+                tag: DOMAIN_PATCH_REVOCATION_ARCHIVE_HISTORY_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "PATCH_COMPLIANCE_CHECK_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_PATCH_COMPLIANCE_CHECK_SHA256",
+                tag_name: "DOMAIN_PATCH_COMPLIANCE_CHECK_SHA256_TAG",
+                profile: PATCH_COMPLIANCE_CHECK_DIGEST_PROFILE,
+                prefix: DOMAIN_PATCH_COMPLIANCE_CHECK_SHA256,
+                tag: DOMAIN_PATCH_COMPLIANCE_CHECK_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "PATCH_COMPLIANCE_ROLLUP_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_PATCH_COMPLIANCE_ROLLUP_SHA256",
+                tag_name: "DOMAIN_PATCH_COMPLIANCE_ROLLUP_SHA256_TAG",
+                profile: PATCH_COMPLIANCE_ROLLUP_DIGEST_PROFILE,
+                prefix: DOMAIN_PATCH_COMPLIANCE_ROLLUP_SHA256,
+                tag: DOMAIN_PATCH_COMPLIANCE_ROLLUP_SHA256_TAG,
             },
         ];
 

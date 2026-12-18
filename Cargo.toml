@@ -14,6 +14,7 @@ members = [
     "crates/munio-execution",
     "crates/munio-inventory",
     "crates/munio-kernel",
+    "crates/munio-patch",
     "crates/munio-policy",
     "crates/munio-secrets",
     "crates/munio-store-local",

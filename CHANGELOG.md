@@ -67,6 +67,80 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `docs/decisions/0006-quality-proofs.md`.
 
 ### Added
+- Maintenance-window and promotion-gate formal kernel engines in `munio-kernel` plus the
+  patch-management and staged-rollout domain crate (`munio-patch`, `#![forbid(unsafe_code)]`):
+  - `munio-kernel::window`: pinned IANA timezone transition rules, DST spring-forward gap skipping
+    and fall-back fold earlier-offset selection, overflow-checked execution-fit bounds
+    (`start + max_duration + safe_stop_margin <= window_end`), and same-scope/same-policy union
+    versus distinct-scope/distinct-policy intersection overlap evaluation with Kani proofs.
+  - `munio-kernel::gate`: exact integer cross-multiplied rational threshold comparisons with
+    vacuous zero-success/100%-failure threshold rejection, denominator preservation for
+    offline/pending/reboot-pending/recovered/unknown endpoints, named required health-signal
+    completeness with bounded uniqueness validation (`MAX_HEALTH_SIGNALS`), fail-closed `Fail`
+    preservation across stale observations, strict post-soak-start health-signal freshness gating
+    at soak completion, early-sample failure-rate circuit breaking, cohort/content-bound soak timers
+    with bounded soak duration, positive-duration / non-empty-predicate `advance_soak` guards,
+    reversed soak-clock rejection (`GateError::InvalidSoakClock`), and maximum evaluation-gap
+    staleness guards, backed by bounded Kani proofs covering `evaluate_promotion_gate` directly.
+  - `munio-patch::catalog` (`snapshot`, `waiver`, `channel`, `decision`, `eligibility`, `bundle`):
+    - Signature-first immutable catalog snapshots (`VerifiedCatalogSnapshot`) with per-record
+      `SignerPurpose` allowlisting, bounded snapshot TTL (`<= 30` days), domain-separated streaming
+      digests over up to `MAX_CATALOG_ARTIFACTS` artifacts, and pre-encoding field validation.
+    - Encapsulated `ReleaseChannel` pointers with monotonic catalog sequence anchoring,
+      equal-sequence digest equivocation detection across channel ancestry, proactive revocation
+      capacity warnings (`check_revocation_capacity_warnings`), fail-closed emergency channel
+      quarantine on revocation overflow (`emergency_cascade_artifact_revocation`,
+      `emergency_cascade_content_digest_revocation`), and monotonic revocation-epoch rotation
+      (`rotate_channel_revocation_epoch`) that clears only the rotated channel while preserving
+      descendant-channel revocations and quarantines.
+    - Minimum release-age gating with per-artifact isolated invalid-waiver handling and
+      cryptographically verified dual-approver emergency waivers (`VerifiedEmergencyAgeWaiver`),
+      tenant-scoped version exclusions/blocklists/pins (`VersionControlRule`), and owner-signed
+      expiring decisions-not-to-patch (`VerifiedDecisionNotToPatch`).
+    - Separated applicability versus installability evaluation (`evaluate_patch_eligibility`) with
+      canonical OS-family validation, bounded iterative `O(V + E)` dependency closure and flat
+      `DependencyBlockKind` root-cause reporting, tenant/scope-bound SLA tracking
+      (`evaluate_sla_status_for_snapshot`), and target-channel-bound air-gapped offline bundle
+      import (`import_offline_catalog_bundle`, `promote_imported_offline_catalog`,
+      `evaluate_imported_offline_catalog_eligibility`).
+  - `munio-patch::recovery` (`crates/munio-patch/src/recovery.rs`): four-class explicit recovery
+    taxonomy (`RecoveryClass::{TestedReversal, Compensation, Restore, Irreversible}`) paired with
+    orthogonal mechanism guarantees (`MechanismGuarantee::{AtomicImage, PackageBestEffort,
+    UninstallWindowed, AvailabilityOnly, None}`), cryptographically verified TTL-bounded
+    reversal-fixture witnesses (`VerifiedReversalFixture`), bounded witness metadata validation,
+    mandatory plan-level `uninstall_window_expires_at_secs` with exclusive expiry enforcement
+    (`now_secs >= uninstall_window_expires_at_secs`) for `MechanismGuarantee::UninstallWindowed`
+    across all recovery classes, and refusal of silent reclassification.
+  - `munio-patch::campaign` (`admission`, `pause`, `revision`, `archive`, `ledger`, `evidence`):
+    - Multi-ring and sequential multi-wave campaigns (`CampaignRevision`) with canonical ASCII
+      campaign IDs, disjoint pinned endpoint cohorts, value-copied ring templates, digest-pinned
+      window registries with half-open `[start, end)` admission, bounded clock-skew backdating
+      (`<= 300s`), workload/power/reboot-deadline guards, and mandatory intrusive clinical/OT
+      device-safety evaluation.
+    - Structurally validated, bounded-history anti-reuse pause/halt challenge nonces paired with
+      monotonic epoch advancement, endpoint-bound exact-epoch disconnected pause-receipt
+      verification (`VerifiedPauseReceipt`), and fail-closed circuit-breaker halt on epoch
+      exhaustion.
+    - Bounded campaign-authoritative endpoint execution deduplication (`EndpointExecutionLedger`)
+      with O(1) capacity/reservation accounting, fair-share global and per-tenant authority,
+      retired-campaign, and reclaimed-watermark quotas, active cross-revision retirement guards,
+      and durable completion tracking across terminal eviction.
+    - Monotonic durable retired-floor anchor offloading (`DurableRetiredFloorAnchor`) with
+      explicit anchor identity binding, hash-chained checkpoint continuity
+      (`compute_floor_anchor_state_digest`, `compute_floor_anchor_history_digest`), verified
+      cross-anchor migration (`migrate_durable_floor_anchor`), restart-persistent
+      `RetiredMarkersSnapshot` export/restore continuity checks, and an opt-in
+      `test-support`-gated `InMemoryDurableRetiredFloorAnchor` test fixture.
+    - Cryptographically verified Evidence `0.2` compliance plus OCSF `1.10.0` class `2003`
+      projection (`emit_patch_compliance_evidence`, `emit_patch_compliance_evidence_from_ledger`),
+      paired with six dedicated `munio-crypto::registry::SignatureDomain` variants
+      (`PatchCatalogSnapshot`, `PatchOfflineBundle`, `PatchDecisionNotToPatch`,
+      `PatchEmergencyAgeWaiver`, `PatchPauseReceipt`, and `PatchReversalFixture`, expanding
+      `SignatureDomain::ALL` from 18 to 24).
+  - `xtask/src/policy/mod.rs`: registered `("munio-tenancy", "compile-fail-fingerprint")` (used by
+    `munio-tenancy` compile-fail `[dev-dependencies]`) and `("munio-patch", "test-support")` (used
+    by `munio-patch` integration-test `[dev-dependencies]`) in `DEV_ONLY_CRATE_FEATURES` so
+    dev-only test helpers stay locked out of production feature builds.
 - Pure `#![no_std]` GPO-class policy scope inheritance and merge algebra (`munio-kernel::merge`)
   backed by fourteen bounded Kani proof harnesses in `ci/gates.toml`
   (`kani_merge_deny_overrides`,

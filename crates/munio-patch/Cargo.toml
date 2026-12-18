@@ -1,0 +1,29 @@
+[package]
+name = "munio-patch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Patch catalog snapshots, release-age gates, recovery taxonomy, ring campaigns, and endpoint execution evidence for Munio"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Exposes non-durable in-memory test-support helpers (such as
+# `InMemoryDurableRetiredFloorAnchor` and `InMemoryDurableRevocationArchive`)
+# strictly for `[dev-dependencies]` integration tests. Enforced by
+# `cargo xtask policy-check` (`validate_dev_only_crate_features`).
+test-support = []
+
+[dependencies]
+munio-contracts = { version = "0.1.0", path = "../munio-contracts" }
+munio-crypto = { version = "0.1.0", path = "../munio-crypto" }
+munio-evidence = { version = "0.1.0", path = "../munio-evidence" }
+munio-kernel = { version = "0.1.0", path = "../munio-kernel" }
+
+[dev-dependencies]
+munio-patch = { version = "0.1.0", path = ".", features = ["test-support"] }
