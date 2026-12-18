@@ -10,6 +10,7 @@ paths = [
     "xtask/src/policy/workflow.rs",
     "xtask/src/policy/rust_lexer.rs",
     "xtask/src/policy/custody_seal.rs",
+    "xtask/src/policy/dependency_firewalls.rs",
     "xtask/src/policy/cargo_config.rs",
     "xtask/src/policy/io_boundary.rs",
     "xtask/src/policy/unsafe_boundary.rs",
@@ -112,6 +113,7 @@ missing_input_result = "blocked"
 owner = "lead"
 decision = "ADR-0006"
 paths = [
+    "crates/munio-approver-app/src/lib.rs",
     "crates/munio-approver-verify/src/activation.rs",
     "crates/munio-approver-verify/src/enrollment.rs",
     "crates/munio-approver-verify/src/error.rs",
@@ -226,6 +228,12 @@ paths = [
     "crates/munio-tenancy/src/hierarchy.rs",
     "crates/munio-tenancy/src/identity.rs",
     "crates/munio-tenancy/src/tenant.rs",
+    "crates/munio-trust-anchor/src/authority.rs",
+    "crates/munio-trust-anchor/src/client.rs",
+    "crates/munio-trust-anchor/src/codec.rs",
+    "crates/munio-trust-anchor/src/error.rs",
+    "crates/munio-trust-anchor/src/fs_guard.rs",
+    "crates/munio-trust-anchor/src/model.rs",
 ]
 minimum_line_percent_per_file = 95
 maximum_surviving_viable_non_equivalent_mutants_per_file = 0
@@ -450,6 +458,17 @@ harnesses = [
     "munio_tenancy::break_glass::kani_proofs::kani_component_decision_fold_order_independent",
     "munio_tenancy::break_glass::kani_proofs::kani_review_decision_merge_semilattice",
     "munio_tenancy::hierarchy::kani_proofs::kani_ip_prefix_mapped_v4_equivalence",
+    "munio_trust_anchor::codec::kani_proofs::kani_ack_subject_decode_then_encode_canonical",
+    "munio_trust_anchor::codec::kani_proofs::kani_ack_subject_encode_decode_roundtrip",
+    "munio_trust_anchor::codec::kani_proofs::kani_anchor_nonce_rejects_all_zero_and_roundtrips_bytes",
+    "munio_trust_anchor::codec::kani_proofs::kani_checkpoint_subject_decode_then_encode_canonical",
+    "munio_trust_anchor::codec::kani_proofs::kani_decode_hex_fixed_accepts_only_lowercase_and_roundtrips",
+    "munio_trust_anchor::codec::kani_proofs::kani_decode_hex_vec_bounds_and_roundtrip",
+    "munio_trust_anchor::codec::kani_proofs::kani_fresh_head_subject_decode_then_encode_canonical",
+    "munio_trust_anchor::codec::kani_proofs::kani_parse_canonical_u64_strict_grammar",
+    "munio_trust_anchor::codec::kani_proofs::kani_parse_canonical_u64_twenty_digit_and_overflow_bounds",
+    "munio_trust_anchor::codec::kani_proofs::kani_rollover_subject_decode_then_encode_canonical",
+    "munio_trust_anchor::codec::kani_proofs::kani_split_strict_lf_lines_enforces_framing_and_bounds",
 ]
 cover_exempt_max_count = 0
 cover_exempt_harnesses = []

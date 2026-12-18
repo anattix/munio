@@ -13,6 +13,9 @@ munio-contracts = { path = "../munio-contracts", version = "=0.1.0" }
 munio-crypto = { path = "../munio-crypto", version = "=0.1.0" }
 munio-kernel = { path = "../munio-kernel", version = "=0.1.0" }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["fs", "process", "std", "use-libc"] }
+
 [dev-dependencies]
 munio-test-support = { version = "=0.1.0", path = "../munio-test-support" }
 

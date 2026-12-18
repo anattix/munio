@@ -31,3 +31,31 @@ compensating_controls = [
   "Tracked on a quarterly risk-review cadence until an audited isolated OS-FFI crate or standard-library Windows file-identity and directory-flush API is introduced."
 ]
 review_by = "2027-03-07"
+
+[[exceptions]]
+id = "trust-anchor-unix-dirfd-os-ffi-exemptions"
+status = "accepted"
+owner = "supply-chain"
+scope = ["supply-chain/config.toml", "Cargo.lock", "crates/munio-trust-anchor/Cargo.toml"]
+vet_exemptions = [
+  "bitflags 2.13.2",
+  "cfg-if 1.0.5",
+  "errno 0.3.15",
+  "getrandom 0.4.4",
+  "libc 0.2.191",
+  "linux-raw-sys 0.12.1",
+  "r-efi 7.2.0",
+  "rustix 1.1.6",
+  "windows-link 0.2.1",
+  "windows-sys 0.61.2",
+]
+risk = "munio-trust-anchor introduces rustix 1.1.6 (with default-features = false and minimal fs, process, std, and use-libc features) to perform descriptor-anchored Unix filesystem isolation (openat, mkdirat, statat, renameat, linkat, unlinkat, fstat, fsync, geteuid) and getrandom 0.4.4 as the production OS CSPRNG entropy source for OsRngNonceProvider without mutable /dev/urandom path lookups, while preserving #![forbid(unsafe_code)] across all Munio crates. Until full line-by-line independent audits or vetted upstream criteria imports are recorded, all ten exact-version crates in Cargo.lock (bitflags 2.13.2, cfg-if 1.0.5, errno 0.3.15, getrandom 0.4.4, libc 0.2.191, linux-raw-sys 0.12.1, r-efi 7.2.0, rustix 1.1.6, windows-link 0.2.1, and windows-sys 0.61.2) rely on bounded safe-to-deploy exemptions in supply-chain/config.toml."
+compensating_controls = [
+  "Every admitted version is pinned to an exact checksum in Cargo.lock and scoped to an exact-version exemption entry in supply-chain/config.toml with no wildcard or blanket auto-exemption, and xtask policy-check mechanically verifies that every [[exemptions.*]] entry in supply-chain/config.toml is declared in vet_exemptions of an accepted governance exception.",
+  "cargo deny --locked --offline --all-features check enforces the Apache-2.0-only license allowlist (admitting dual-licensed crates via their Apache-2.0 alternative), RustSec advisories, multiple-versions = deny, and banned C -sys crates.",
+  "munio-trust-anchor enables only the minimal rustix feature set (fs, process, std, use-libc) with default-features = false and default getrandom OS-syscall bindings, while xtask policy-check dependency firewalls confine munio-trust-anchor and munio-approver-app away from management-plane crates and enforce strict runtime external dependency allowlists.",
+  "For the getrandom 0.4.4 entropy path, OsRngNonceProvider fails closed on any OS CSPRNG error without fallback to deterministic or userspace PRNGs, enforces non-zero 256-bit challenge nonces checked against NonceTracker duplicate rejection, and binds every fresh-head signature to the caller-issued nonce; cfg-if 1.0.5 is a macro-only cfg branching helper.",
+  "r-efi 7.2.0, windows-sys 0.61.2, and windows-link 0.2.1 are target-gated metadata entries pulled by getrandom and rustix and are never linked on Unix anchor hosts; non-Unix hosts fail closed with UnsupportedPlatform.",
+  "Tracked on a quarterly risk-review cadence to replace all ten exemptions with independent cargo-vet audits or vetted upstream audit imports before the review deadline."
+]
+review_by = "2027-03-07"

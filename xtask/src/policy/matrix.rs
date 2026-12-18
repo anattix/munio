@@ -493,6 +493,7 @@ fn step_runs_native_nextest_suite(step: &WorkflowStep) -> bool {
     lines
         == [
             "set -euo pipefail",
+            "cargo fetch --locked",
             "cargo nextest run --workspace --locked --profile ci",
             "cargo nextest run --workspace --all-features --locked --profile ci",
         ]
@@ -562,7 +563,12 @@ fn step_runs_primary_coverage_gate(step: &WorkflowStep) -> bool {
     let Some(lines) = step_clean_shell_lines(step, false) else {
         return false;
     };
-    lines == ["cargo xtask verify-coverage"]
+    lines
+        == [
+            "set -euo pipefail",
+            "cargo fetch --locked",
+            "cargo xtask verify-coverage",
+        ]
 }
 
 fn step_installs_pinned_mutants(step: &WorkflowStep, mutants_version: &str) -> bool {
@@ -599,9 +605,49 @@ fn step_runs_primary_mutation_shard(step: &WorkflowStep) -> bool {
     lines
         == [
             "set -euo pipefail",
+            "cargo fetch --locked",
             "plan_file=\"${RUNNER_TEMP}/mutation-plan.json\"",
             "printf '%s\\n' \"${PLAN_JSON}\" > \"${plan_file}\"",
             "cargo xtask verify-mutants --plan-file \"${plan_file}\" --expected-plan-digest \"${PLAN_DIGEST}\" --shard \"${MUTANT_SHARD}\"",
+        ]
+}
+
+fn step_fetches_all_locked_dependencies(step: &WorkflowStep) -> bool {
+    if !step.env.is_empty() {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    lines == ["cargo fetch --locked"]
+}
+
+fn step_runs_umask_nextest_suite(step: &WorkflowStep) -> bool {
+    if !step.env.is_empty() {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    lines
+        == [
+            "umask 0002",
+            "cargo nextest run --workspace --locked --profile ci",
+        ]
+}
+
+fn step_runs_unix_cross_target_check(step: &WorkflowStep) -> bool {
+    if step.env.len() != 1 || step.env.get("RUSTFLAGS").map(String::as_str) != Some("-D warnings") {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    lines
+        == [
+            "rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd",
+            "cargo check -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu",
+            "cargo check -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd",
         ]
 }
 
@@ -689,20 +735,38 @@ fn validate_primary_linux_executor_job(
         return false;
     }
     let mut saw_install = false;
+    let mut fetch_count: usize = 0;
+    let mut saw_fetch_before_nextest = false;
+    let mut unix_cross_check_count: usize = 0;
     let mut saw_nextest = false;
+    let mut umask_nextest_count: usize = 0;
     let mut saw_doctest = false;
     for step in remaining {
         if step_installs_pinned_nextest(step, nextest_version, false) {
             saw_install = true;
+        } else if step_fetches_all_locked_dependencies(step) {
+            fetch_count = fetch_count.saturating_add(1);
+            if !saw_nextest {
+                saw_fetch_before_nextest = true;
+            }
+        } else if step_runs_unix_cross_target_check(step) {
+            unix_cross_check_count = unix_cross_check_count.saturating_add(1);
         } else if saw_install && step_runs_primary_nextest_suite(step) {
             saw_nextest = true;
+        } else if saw_install && step_runs_umask_nextest_suite(step) {
+            umask_nextest_count = umask_nextest_count.saturating_add(1);
         } else if step_runs_primary_doctests(step) {
             saw_doctest = true;
         } else if !step_is_allowed_primary_linux_auxiliary_step(step, contract) {
             return false;
         }
     }
-    saw_nextest && saw_doctest
+    saw_nextest
+        && saw_doctest
+        && fetch_count == 1
+        && saw_fetch_before_nextest
+        && unix_cross_check_count == 1
+        && umask_nextest_count == 1
 }
 
 fn validate_primary_coverage_job(
@@ -1102,10 +1166,23 @@ jobs:
         uses: ./.github/actions/verify-cargo-config
       - name: Install pinned cargo-nextest
         run: cargo install --locked cargo-nextest@0.9.152
+      - name: Fetch locked dependencies for all targets
+        run: cargo fetch --locked
+      - name: Unix cross-target check
+        env:
+          RUSTFLAGS: \"-D warnings\"
+        run: |
+          rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd
+          cargo check -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu
+          cargo check -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd
       - name: Nextest suite (CI profile)
         run: |
           cargo nextest run --workspace --locked --profile ci
           cargo nextest run --workspace --all-features --locked --profile ci
+      - name: Nextest suite under umask 0002 (CI profile)
+        run: |
+          umask 0002
+          cargo nextest run --workspace --locked --profile ci
       - name: Doc tests
         run: |
           cargo test --workspace --doc --locked
@@ -1126,7 +1203,10 @@ jobs:
           rustup component add llvm-tools-preview
           cargo install --locked cargo-llvm-cov@0.9.2
       - name: Enforce per-file coverage floors
-        run: cargo xtask verify-coverage
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          cargo xtask verify-coverage
   mutation-shards:
     needs: [mutation-plan]
     if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''
@@ -1154,6 +1234,7 @@ jobs:
           PLAN_JSON: ${{ needs.mutation-plan.outputs.plan_json }}
         run: |
           set -euo pipefail
+          cargo fetch --locked
           plan_file=\"${RUNNER_TEMP}/mutation-plan.json\"
           printf '%s\\n' \"${PLAN_JSON}\" > \"${plan_file}\"
           cargo xtask verify-mutants \\
@@ -1207,6 +1288,7 @@ jobs:
           MUNIO_REQUIRE_WINDOWS_SYMLINK_PROBE: \"1\"
         run: |
           set -euo pipefail
+          cargo fetch --locked
           cargo nextest run --workspace --locked --profile ci
           cargo nextest run --workspace --all-features --locked --profile ci
       - name: Doc tests
@@ -1856,11 +1938,17 @@ jobs:
                 "      - name: Install pinned cargo-nextest\n        shell: sh\n        run: cargo install --locked cargo-nextest@0.9.152\n",
                 1,
             ),
-            SAMPLE_CI.replacen(
-                "      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n",
-                "      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n",
-                1,
-            ),
+            SAMPLE_CI
+                .replacen(
+                    "      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n",
+                    "",
+                    1,
+                )
+                .replacen(
+                    "      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n",
+                    "      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n",
+                    1,
+                ),
             SAMPLE_CI.replacen(
                 "          cargo nextest run --workspace --locked --profile ci\n",
                 "          cargo nextest run --workspace --locked --profile ci || true\n",
@@ -1891,11 +1979,17 @@ jobs:
                 "      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n",
                 1,
             ),
-            SAMPLE_CI.replacen(
-                "      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n",
-                "      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n",
-                1,
-            ),
+            SAMPLE_CI
+                .replacen(
+                    "      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n",
+                    "",
+                    1,
+                )
+                .replacen(
+                    "      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n",
+                    "      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n",
+                    1,
+                ),
             SAMPLE_CI.replacen(
                 "      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n",
                 "",
@@ -1944,15 +2038,15 @@ jobs:
                 "      - name: Install LLVM tools and pinned coverage runner\n        env:\n          EXTRA: \"1\"\n        run: |\n",
             ),
             SAMPLE_CI.replace(
-                "        run: cargo xtask verify-coverage\n",
-                "        run: cargo xtask verify-coverage || true\n",
+                "          cargo xtask verify-coverage\n",
+                "          cargo xtask verify-coverage || true\n",
             ),
             SAMPLE_CI.replace(
-                "      - name: Enforce per-file coverage floors\n        run: cargo xtask verify-coverage\n",
-                "      - name: Enforce per-file coverage floors\n        env:\n          EXTRA: \"1\"\n        run: cargo xtask verify-coverage\n",
+                "      - name: Enforce per-file coverage floors\n        run: |\n",
+                "      - name: Enforce per-file coverage floors\n        env:\n          EXTRA: \"1\"\n        run: |\n",
             ),
             SAMPLE_CI.replace(
-                "      - name: Enforce per-file coverage floors\n        run: cargo xtask verify-coverage\n",
+                "      - name: Enforce per-file coverage floors\n        run: |\n          set -euo pipefail\n          cargo fetch --locked\n          cargo xtask verify-coverage\n",
                 "",
             ),
             SAMPLE_CI.replace(
@@ -2178,6 +2272,10 @@ jobs:
                 "",
             ),
         ] {
+            assert_ne!(
+                bad_ci, SAMPLE_CI,
+                "negative CI fixture mutation unexpectedly matched SAMPLE_CI unchanged"
+            );
             assert_eq!(
                 validate_ci_matrix_bindings(
                     SAMPLE_GATES,
@@ -2370,6 +2468,7 @@ jobs:
             )]),
             run: Some(
                 "set -euo pipefail\n\
+                 cargo fetch --locked\n\
                  cargo nextest run --workspace --locked --profile ci\n\
                  cargo nextest run --workspace --all-features --locked --profile ci\n"
                     .to_owned(),
@@ -2638,8 +2737,113 @@ jobs:
                 ));
             }
 
+            // Required dedicated primary-Linux steps (all-target locked fetch, umask 0002 nextest,
+            // and aarch64/FreeBSD cross-target checks) match their dedicated validators exactly.
+            assert!(step_fetches_all_locked_dependencies(&make_shell_step(
+                "cargo fetch --locked",
+                &[]
+            )));
+            assert!(!step_fetches_all_locked_dependencies(&make_shell_step(
+                "cargo fetch --locked --target x86_64-unknown-linux-gnu",
+                &[]
+            )));
+            assert!(!step_fetches_all_locked_dependencies(&make_shell_step(
+                "cargo fetch --locked",
+                &[("EXTRA", "1")]
+            )));
+            assert!(step_runs_umask_nextest_suite(&make_shell_step(
+                "umask 0002\n\
+                 cargo nextest run --workspace --locked --profile ci",
+                &[]
+            )));
+            assert!(!step_runs_umask_nextest_suite(&make_shell_step(
+                "umask 0022\n\
+                 cargo nextest run --workspace --locked --profile ci",
+                &[]
+            )));
+            assert!(!step_runs_umask_nextest_suite(&make_shell_step(
+                "umask 0002\n\
+                 cargo nextest run --workspace --locked --profile ci",
+                &[("EXTRA", "1")]
+            )));
+            assert!(step_runs_unix_cross_target_check(&make_shell_step(
+                "rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n\
+                 cargo check -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu\n\
+                 cargo check -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd",
+                &[("RUSTFLAGS", "-D warnings")]
+            )));
+            assert!(!step_runs_unix_cross_target_check(&make_shell_step(
+                "rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n\
+                 cargo check -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu",
+                &[("RUSTFLAGS", "-D warnings")]
+            )));
+            assert!(!step_runs_unix_cross_target_check(&make_shell_step(
+                "rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n\
+                 cargo check -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu\n\
+                 cargo check -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd",
+                &[]
+            )));
+            assert!(!step_runs_unix_cross_target_check(&make_shell_step(
+                "rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n\
+                 cargo check -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu\n\
+                 cargo check -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd",
+                &[("RUSTFLAGS", "-D warnings"), ("EXTRA", "1")]
+            )));
+            assert!(!step_runs_unix_cross_target_check(&make_shell_step(
+                "rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n\
+                 cargo check -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu\n\
+                 cargo check -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd",
+                &[("RUSTFLAGS", "-A warnings")]
+            )));
+
+            // Dropping, duplicating, or reordering required primary-Linux steps fails closed.
+            for drifted_ci in [
+                SAMPLE_CI.replace(
+                    "      - name: Fetch locked dependencies for all targets\n        run: cargo fetch --locked\n",
+                    "",
+                ),
+                SAMPLE_CI.replace(
+                    "      - name: Fetch locked dependencies for all targets\n        run: cargo fetch --locked\n",
+                    "      - name: Fetch locked dependencies for all targets\n        run: cargo fetch --locked\n      - name: Fetch duplicate\n        run: cargo fetch --locked\n",
+                ),
+                SAMPLE_CI
+                    .replace(
+                        "      - name: Fetch locked dependencies for all targets\n        run: cargo fetch --locked\n",
+                        "",
+                    )
+                    .replace(
+                        "      - name: Doc tests\n",
+                        "      - name: Fetch late\n        run: cargo fetch --locked\n      - name: Doc tests\n",
+                    ),
+                SAMPLE_CI.replace(
+                    "      - name: Unix cross-target check\n        env:\n          RUSTFLAGS: \"-D warnings\"\n        run: |\n          rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n          cargo check -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu\n          cargo check -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd\n",
+                    "",
+                ),
+                SAMPLE_CI.replace(
+                    "      - name: Nextest suite under umask 0002 (CI profile)\n        run: |\n          umask 0002\n          cargo nextest run --workspace --locked --profile ci\n",
+                    "",
+                ),
+            ] {
+                assert_ne!(drifted_ci, SAMPLE_CI);
+                assert_eq!(
+                    validate_ci_matrix_bindings(
+                        SAMPLE_GATES,
+                        SAMPLE_MATRIX,
+                        SAMPLE_TOOLS_LOCK,
+                        &drifted_ci,
+                        "1.100.1",
+                    ),
+                    Err("ci-matrix-job-drift".to_owned())
+                );
+            }
+
             for invalid_aux in [
                 make_shell_step("echo ok", &[]),
+                make_shell_step(
+                    "umask 0022\n\
+                     cargo nextest run --workspace --locked --profile ci",
+                    &[],
+                ),
                 make_shell_step("cargo fmt --all -- --check", &[("EXTRA", "1")]),
                 make_shell_step(
                     "cargo doc --workspace --no-deps --locked\n\

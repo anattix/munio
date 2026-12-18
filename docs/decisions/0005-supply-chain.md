@@ -48,6 +48,20 @@ All Munio crates are licensed `Apache-2.0`. Supply-chain admission enforces:
      register copies (including by-value secret returns such as `SecretBytes<N>`). This
      interim limitation is explicitly accepted until the **2027-06-01** `RFC-0002` review /
      migration to an audited zeroization crate or hardware-backed custody module.
+5. **Bounded OS-FFI and OS-CSPRNG admission (`trust-anchor-unix-dirfd-os-ffi-exemptions`):** to
+   enforce descriptor-anchored Unix custody (`openat`, `mkdirat`, `statat`, `renameat`, `linkat`,
+   `unlinkat`, `fstat`, `fsync`, `geteuid`) and OS CSPRNG freshness nonces without mutable
+   `/dev/urandom` path lookups inside `munio-trust-anchor` while keeping `#![forbid(unsafe_code)]`
+   across every Munio crate, `rustix 1.1.6` (`default-features = false`, features `fs`, `process`,
+   `std`, `use-libc`), `getrandom 0.4.4`, and their eight exact-version transitive entries in
+   `Cargo.lock` (`bitflags 2.13.2`, `cfg-if 1.0.5`, `errno 0.3.15`, `libc 0.2.191`,
+   `linux-raw-sys 0.12.1`, `r-efi 7.2.0`, `windows-link 0.2.1`, `windows-sys 0.61.2`) are
+   admitted under bounded `safe-to-deploy` `cargo-vet` exemptions in `supply-chain/config.toml`
+   and tracked in `governance/exceptions.toml` under `trust-anchor-unix-dirfd-os-ffi-exemptions`
+   (owner: `supply-chain`, review deadline: **2027-03-07**). All ten crates remain subject to
+   `cargo deny --locked --offline --all-features check`, `Cargo.lock` hash pinning,
+   `xtask policy-check` `vet_exemptions` reconciliation, and `xtask` dependency firewalls until
+   replaced by independent audits or vetted upstream audit imports.
 
 ## Alternatives Considered
 

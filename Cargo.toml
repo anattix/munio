@@ -2,6 +2,7 @@
 members = [
     "crates/munio",
     "crates/munio-approver",
+    "crates/munio-approver-app",
     "crates/munio-approver-verify",
     "crates/munio-authz",
     "crates/munio-authz-ref",
@@ -21,6 +22,7 @@ members = [
     "crates/munio-support-profiles",
     "crates/munio-tenancy",
     "crates/munio-test-support",
+    "crates/munio-trust-anchor",
     "xtask",
 ]
 resolver = "3"

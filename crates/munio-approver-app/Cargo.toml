@@ -1,0 +1,26 @@
+[package]
+name = "munio-approver-app"
+description = "Isolated approver and independent freshness-anchor host binary for Munio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "munio-approve"
+path = "src/main.rs"
+
+[dependencies]
+munio-contracts = { version = "0.1.0", path = "../munio-contracts" }
+munio-crypto = { version = "0.1.0", path = "../munio-crypto" }
+munio-custody = { version = "0.1.0", path = "../munio-custody" }
+munio-kernel = { version = "0.1.0", path = "../munio-kernel" }
+munio-trust-anchor = { version = "0.1.0", path = "../munio-trust-anchor" }
+
+[dev-dependencies]
+munio-test-support = { version = "0.1.0", path = "../munio-test-support" }
+
+[lints]
+workspace = true
