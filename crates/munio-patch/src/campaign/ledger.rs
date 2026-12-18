@@ -18,11 +18,12 @@ use super::archive::{
 };
 use super::revision::{CampaignRevision, CampaignState};
 use super::{
-    DEFAULT_MAX_ANCHORED_TENANTS, DEFAULT_MAX_CAMPAIGN_AUTHORITIES_GLOBAL,
-    DEFAULT_MAX_CAMPAIGN_AUTHORITIES_PER_TENANT, DEFAULT_MAX_EXECUTION_LEDGER_ENTRIES,
-    DEFAULT_MAX_EXECUTION_LEDGER_ENTRIES_PER_TENANT, DEFAULT_MAX_RETIRED_CAMPAIGNS_GLOBAL,
-    DEFAULT_MAX_RETIRED_CAMPAIGNS_PER_TENANT, MAX_EXECUTION_IDEMPOTENCY_KEY_BYTES,
-    MAX_RETAINED_CHALLENGE_NONCES, is_valid_campaign_endpoint_id, validate_campaign_id,
+    DEFAULT_MAX_ANCHOR_FLOORS_PER_TENANT, DEFAULT_MAX_ANCHORED_TENANTS,
+    DEFAULT_MAX_CAMPAIGN_AUTHORITIES_GLOBAL, DEFAULT_MAX_CAMPAIGN_AUTHORITIES_PER_TENANT,
+    DEFAULT_MAX_EXECUTION_LEDGER_ENTRIES, DEFAULT_MAX_EXECUTION_LEDGER_ENTRIES_PER_TENANT,
+    DEFAULT_MAX_RETIRED_CAMPAIGNS_GLOBAL, DEFAULT_MAX_RETIRED_CAMPAIGNS_PER_TENANT,
+    MAX_EXECUTION_IDEMPOTENCY_KEY_BYTES, MAX_RETAINED_CHALLENGE_NONCES,
+    is_valid_campaign_endpoint_id, validate_campaign_id,
 };
 
 /// Terminal or in-progress status of an endpoint patch execution.
@@ -485,6 +486,7 @@ pub struct EndpointExecutionLedger {
     pub(super) max_reclaimed_watermarks_global: usize,
     pub(super) max_reclaimed_watermarks_per_tenant: usize,
     pub(super) max_anchored_tenants: usize,
+    pub(super) max_anchor_floors_per_tenant: usize,
     pub(super) deferred_watermark_observations: usize,
     pub(super) last_watermark_persistence_outcome: super::archive::WatermarkPersistenceOutcome,
 }
@@ -557,6 +559,10 @@ impl fmt::Debug for EndpointExecutionLedger {
             )
             .field("max_anchored_tenants", &self.max_anchored_tenants)
             .field(
+                "max_anchor_floors_per_tenant",
+                &self.max_anchor_floors_per_tenant,
+            )
+            .field(
                 "deferred_watermark_observations",
                 &self.deferred_watermark_observations,
             )
@@ -617,6 +623,7 @@ impl Default for EndpointExecutionLedger {
             max_reclaimed_watermarks_global: DEFAULT_MAX_RETIRED_CAMPAIGNS_GLOBAL,
             max_reclaimed_watermarks_per_tenant: derived_retired_per_tenant,
             max_anchored_tenants: DEFAULT_MAX_ANCHORED_TENANTS,
+            max_anchor_floors_per_tenant: DEFAULT_MAX_ANCHOR_FLOORS_PER_TENANT,
             deferred_watermark_observations: 0,
             last_watermark_persistence_outcome:
                 super::archive::WatermarkPersistenceOutcome::NotApplicable,
@@ -666,6 +673,7 @@ impl EndpointExecutionLedger {
             max_reclaimed_watermarks_global: self.max_reclaimed_watermarks_global,
             max_reclaimed_watermarks_per_tenant: self.max_reclaimed_watermarks_per_tenant,
             max_anchored_tenants: self.max_anchored_tenants,
+            max_anchor_floors_per_tenant: self.max_anchor_floors_per_tenant,
             deferred_watermark_observations: self.deferred_watermark_observations,
             last_watermark_persistence_outcome: self.last_watermark_persistence_outcome,
         })
@@ -815,6 +823,7 @@ impl EndpointExecutionLedger {
             max_reclaimed_watermarks_global: DEFAULT_MAX_RETIRED_CAMPAIGNS_GLOBAL,
             max_reclaimed_watermarks_per_tenant: derived_retired_per_tenant,
             max_anchored_tenants: DEFAULT_MAX_ANCHORED_TENANTS,
+            max_anchor_floors_per_tenant: DEFAULT_MAX_ANCHOR_FLOORS_PER_TENANT,
             deferred_watermark_observations: 0,
             last_watermark_persistence_outcome:
                 super::archive::WatermarkPersistenceOutcome::NotApplicable,
@@ -1048,6 +1057,31 @@ impl EndpointExecutionLedger {
             });
         }
         self.max_anchored_tenants = max_anchored_tenants;
+        Ok(self)
+    }
+
+    /// Configure an explicit positive maximum number of distinct verified campaign continuity
+    /// floors retained per tenant inside this ledger's durable-anchor verification cache and
+    /// floor baselines.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError::InvalidField`] if `max_anchor_floors_per_tenant == 0` or is smaller
+    /// than the maximum number of verified floors already tracked for any tenant in this ledger,
+    /// or [`PatchError::RetiredCampaignArchiveFailed`] if the anchor cache lock is poisoned.
+    pub fn with_max_anchor_floors_per_tenant(
+        mut self,
+        max_anchor_floors_per_tenant: usize,
+    ) -> Result<Self, PatchError> {
+        let tracked = self
+            .verified_anchor_floor_cache
+            .max_tracked_floors_per_tenant()?;
+        if max_anchor_floors_per_tenant == 0 || max_anchor_floors_per_tenant < tracked {
+            return Err(PatchError::InvalidField {
+                field: "max_anchor_floors_per_tenant",
+            });
+        }
+        self.max_anchor_floors_per_tenant = max_anchor_floors_per_tenant;
         Ok(self)
     }
 
@@ -2218,6 +2252,7 @@ impl EndpointExecutionLedger {
                         durable_floor_anchor_checkpoints: &self.durable_floor_anchor_checkpoints,
                         verified_anchor_floor_cache: &self.verified_anchor_floor_cache,
                         max_anchored_tenants: self.max_anchored_tenants,
+                        max_anchor_floors_per_tenant: self.max_anchor_floors_per_tenant,
                         max_reclaimed_watermarks_global: self.max_reclaimed_watermarks_global,
                         max_reclaimed_watermarks_per_tenant: self
                             .max_reclaimed_watermarks_per_tenant,
@@ -2272,6 +2307,7 @@ impl EndpointExecutionLedger {
                     durable_floor_anchor_checkpoints: &self.durable_floor_anchor_checkpoints,
                     verified_anchor_floor_cache: &self.verified_anchor_floor_cache,
                     max_anchored_tenants: self.max_anchored_tenants,
+                    max_anchor_floors_per_tenant: self.max_anchor_floors_per_tenant,
                     max_reclaimed_watermarks_global: self.max_reclaimed_watermarks_global,
                     max_reclaimed_watermarks_per_tenant: self.max_reclaimed_watermarks_per_tenant,
                 };

@@ -42,10 +42,23 @@ pub const MAX_SOAK_EVALUATION_GAP_SECS: u64 = 7 * 86_400;
 /// Maximum plausible forward timestamp jump in seconds relative to an active soak clock's
 /// `last_evaluated_at_secs` (30 days).
 ///
-/// Jumps strictly exceeding this ceiling while a soak clock is active are rejected with
-/// [`GateError::ClockForwardJump`] without poisoning persisted soak state, while safety halts
-/// (`FailureThresholdExceeded`, `HealthPredicateFailed`) and empty-cohort blocking still take
-/// precedence regardless of clock skew.
+/// Clock-skew and expired-soak recovery policy:
+/// - **Within `policy.max_evaluation_gap_secs`**: soak continuity is preserved and
+///   `last_evaluated_at_secs` advances to `now_secs`.
+/// - **Strictly above `policy.max_evaluation_gap_secs` and at most
+///   `MAX_SOAK_FORWARD_JUMP_SECS`**: the stale soak expires (`GateDecision::Soaking` with
+///   `elapsed_secs: 0`) and `next_soak` is returned as `None` **without** persisting the suspect
+///   forward timestamp. If the jump came from transient forward clock skew, correcting the wall
+///   clock lets the next evaluation begin a clean soak without hitting
+///   [`GateError::ClockRegression`]; if the gap came from legitimate inactivity, the subsequent
+///   healthy evaluation starts a fresh soak from the confirmed wall clock.
+/// - **Strictly above `MAX_SOAK_FORWARD_JUMP_SECS`**: non-halting evaluations fail closed with
+///   [`GateError::ClockForwardJump`] without altering persisted soak state. Operators recover
+///   after verifying a trusted wall clock by explicitly clearing persisted `previous_soak` to
+///   `None` (for example via campaign pause/reactivation).
+///
+/// Safety halts (`FailureThresholdExceeded`, `HealthPredicateFailed`) and empty-cohort blocking
+/// always take precedence regardless of clock skew.
 pub const MAX_SOAK_FORWARD_JUMP_SECS: u64 = 30 * 86_400;
 
 /// Deterministic error returned by promotion-gate validation and evaluation functions.
@@ -548,10 +561,22 @@ pub struct GatePolicy {
     /// Minimum completed terminal sample (`verified_succeeded + total_failures`) required before
     /// soak can begin or promotion can pass.
     pub minimum_sample: u64,
-    /// Required uninterrupted soak duration in seconds once all predicates and sample size hold.
+    /// Required soak duration in seconds across discrete passing gate evaluations once all
+    /// predicates and sample size hold.
+    ///
+    /// Health predicates are sampled at discrete evaluation instants bounded by
+    /// [`Self::max_evaluation_gap_secs`]; transient failures that occur and recover strictly
+    /// between evaluations are not observed by point-in-time sampling. Callers requiring denser
+    /// sampling cadence should configure `max_evaluation_gap_secs < required_soak_secs`.
     pub required_soak_secs: u64,
     /// Maximum permitted gap in seconds between consecutive passing gate evaluations before an
-    /// active soak clock resets (`1..=MAX_SOAK_EVALUATION_GAP_SECS`).
+    /// active soak clock expires (`1..=MAX_SOAK_EVALUATION_GAP_SECS`).
+    ///
+    /// Validation intentionally permits `max_evaluation_gap_secs >= required_soak_secs` (in which
+    /// case two passing evaluations separated by `required_soak_secs` with fresh post-start
+    /// signals satisfy the sampled soak contract). When an evaluation arrives strictly after
+    /// `max_evaluation_gap_secs` (and within [`MAX_SOAK_FORWARD_JUMP_SECS`]), the expired soak is
+    /// cleared (`next_soak: None`) rather than persisting the unverified forward timestamp.
     pub max_evaluation_gap_secs: u64,
     /// Required health signals and their policy-pinned freshness ceilings that must each be
     /// present and fresh in every [`GateObservation`]; the list must be non-empty, and omitting
@@ -787,11 +812,26 @@ pub struct GateEvaluation {
 /// `total_failures / completed_sample > max_failure_rate` once
 /// `completed_sample >= policy.minimum_sample`.
 ///
+/// Health predicates are sampled at discrete evaluation instants rather than continuously
+/// monitored between calls; any failure that occurs and recovers strictly between evaluations is
+/// not observed. Setting `policy.max_evaluation_gap_secs < policy.required_soak_secs` enforces
+/// denser sampling across the soak window, while `max_evaluation_gap_secs >= required_soak_secs`
+/// permits promotion after two passing evaluations at `T` and `T + required_soak_secs` with fresh
+/// post-start health signals.
+///
 /// Once the required soak duration has elapsed (`SoakProgress::Satisfied`), promotion still
 /// requires every observed health signal to carry a fresh sample strictly after `started_at_secs`
 /// (`observed_at_secs > started_at_secs`); while all signals remain fresh and passing but at least
 /// one was last sampled at or before `started_at_secs`, the gate preserves the active soak clock
 /// and returns [`GateDecision::Soaking`] with `remaining_secs: 0` rather than discarding the soak.
+///
+/// When an active soak clock's evaluation gap exceeds `policy.max_evaluation_gap_secs` (while
+/// remaining `<= MAX_SOAK_FORWARD_JUMP_SECS`), the gate expires the soak and returns
+/// `next_soak: None` without persisting the suspect timestamp so transient forward skew cannot
+/// poison subsequent evaluations with [`GateError::ClockRegression`] after the clock is corrected.
+/// Jumps strictly exceeding [`MAX_SOAK_FORWARD_JUMP_SECS`] return [`GateError::ClockForwardJump`]
+/// until an operator verifies the trusted time source and explicitly clears `previous_soak` to
+/// `None`.
 pub fn evaluate_promotion_gate(
     policy: &GatePolicy,
     observation: &GateObservation<'_>,
@@ -929,20 +969,22 @@ pub fn evaluate_promotion_gate(
         });
     }
 
-    let (reset_soak, prev_start) = match previous_soak {
+    let (gap_exceeded, reset_soak, prev_start) = match previous_soak {
         Some(prev) => {
             if prev.cohort_digest != observation.cohort_digest
                 || prev.content_digest != observation.content_digest
                 || prev.policy != *policy
-                || observation.now_secs.abs_diff(prev.last_evaluated_at_secs)
-                    > policy.max_evaluation_gap_secs
             {
-                (true, None)
+                (false, true, None)
+            } else if observation.now_secs.abs_diff(prev.last_evaluated_at_secs)
+                > policy.max_evaluation_gap_secs
+            {
+                (true, true, None)
             } else {
-                (false, Some(prev.started_at_secs))
+                (false, false, Some(prev.started_at_secs))
             }
         }
-        None => (false, None),
+        None => (false, false, None),
     };
     let progress = compute_soak_progress(
         observation.now_secs,
@@ -1001,13 +1043,17 @@ pub fn evaluate_promotion_gate(
                 elapsed_secs,
                 remaining_secs,
             },
-            Some(SoakClock {
-                started_at_secs,
-                last_evaluated_at_secs: observation.now_secs,
-                cohort_digest: observation.cohort_digest,
-                content_digest: observation.content_digest,
-                policy: policy.clone(),
-            }),
+            if gap_exceeded {
+                None
+            } else {
+                Some(SoakClock {
+                    started_at_secs,
+                    last_evaluated_at_secs: observation.now_secs,
+                    cohort_digest: observation.cohort_digest,
+                    content_digest: observation.content_digest,
+                    policy: policy.clone(),
+                })
+            },
         ),
     };
 
@@ -2387,6 +2433,11 @@ mod kani_proofs {
         } else {
             assert!(res.is_ok());
             if let Ok(eval) = res {
+                let expected_gap_exceeded = match soak_case {
+                    1 => 120 > max_eval_gap,
+                    2 => 121 > max_eval_gap,
+                    _ => false,
+                };
                 let expected_reset = match soak_case {
                     0 => true,
                     1 => 120 > max_eval_gap,
@@ -2402,10 +2453,16 @@ mod kani_proofs {
                             remaining_secs: 60,
                         }
                     );
+                    if expected_gap_exceeded {
+                        assert!(eval.next_soak.is_none());
+                    } else {
+                        assert!(eval.next_soak.is_some());
+                    }
                     kani::cover!(soak_case == 2 && max_eval_gap == 120);
                     kani::cover!(soak_case == 4);
                 } else {
                     assert!(matches!(eval.decision, GateDecision::Promote { .. }));
+                    assert!(eval.next_soak.is_some());
                     kani::cover!(soak_case == 1 && max_eval_gap == 120);
                 }
             }
@@ -3829,7 +3886,8 @@ mod tests {
             })
         ));
 
-        // Gap of 301s (> 300s) from mid_eval resets soak clock to now_secs (1_601).
+        // Gap of 301s (> 300s) from mid_eval expires the active soak without persisting the
+        // suspect forward timestamp (`next_soak: None`).
         let obs_t601 = [HealthSignalObservation {
             signal_id: "crash-rate",
             status: Some(HealthPredicateStatus::Pass),
@@ -3846,14 +3904,18 @@ mod tests {
             },
             mid_eval.next_soak.as_ref(),
         );
-        assert_eq!(
-            gap_reset.map(|e| e.decision),
-            Ok(GateDecision::Soaking {
-                started_at_secs: 1_601,
-                elapsed_secs: 0,
-                remaining_secs: 600,
+        assert!(matches!(
+            gap_reset,
+            Ok(GateEvaluation {
+                decision: GateDecision::Soaking {
+                    started_at_secs: 1_601,
+                    elapsed_secs: 0,
+                    remaining_secs: 600,
+                },
+                next_soak: None,
+                ..
             })
-        );
+        ));
 
         // Changing policy resets soak clock even with matching cohort/content and zero gap.
         let mut altered_policy = tight_policy.clone();
@@ -4625,8 +4687,8 @@ mod tests {
         );
 
         // 8. Implausible forward jump beyond MAX_SOAK_FORWARD_JUMP_SECS fails closed for
-        //    non-halting evaluations, permits exact boundary (resetting soak via gap), and
-        //    never suppresses safety halts.
+        //    non-halting evaluations, permits exact 30-day boundary (expiring soak without
+        //    persisting the suspect timestamp), and never suppresses safety halts.
         assert_eq!(MAX_SOAK_FORWARD_JUMP_SECS, 2_592_000);
         let exact_bound_now = prev
             .last_evaluated_at_secs
@@ -4655,6 +4717,7 @@ mod tests {
                     elapsed_secs: 0,
                     ..
                 },
+                next_soak: None,
                 ..
             }) if started_at_secs == exact_bound_now
         ));
@@ -4950,6 +5013,203 @@ mod tests {
                 next_soak: None,
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn forward_skew_recovery_and_sampled_equal_gap_soak_contract() {
+        let cohort = Sha256Digest::from_bytes([0x41; 32]);
+        let content = Sha256Digest::from_bytes([0x42; 32]);
+        let good_counts = CohortCounts {
+            verified_succeeded: 20,
+            ..CohortCounts::default()
+        };
+
+        // 1. Sampled health contract: max_evaluation_gap_secs == required_soak_secs is valid and
+        //    promotes after two passing evaluations at T and T + required_soak_secs with a fresh
+        //    post-start health signal.
+        let mut equal_gap_policy = test_policy();
+        equal_gap_policy.required_soak_secs = 600;
+        equal_gap_policy.max_evaluation_gap_secs = 600;
+        assert_eq!(equal_gap_policy.validate(), Ok(()));
+
+        let sig_t0 = [HealthSignalObservation {
+            signal_id: "crash-rate",
+            status: Some(HealthPredicateStatus::Pass),
+            observed_at_secs: 10_000,
+        }];
+        let first = evaluate_promotion_gate(
+            &equal_gap_policy,
+            &GateObservation {
+                now_secs: 10_000,
+                cohort_digest: cohort,
+                content_digest: content,
+                counts: good_counts,
+                health_signals: &sig_t0,
+            },
+            None,
+        );
+        assert!(first.is_ok());
+        let Ok(first_eval) = first else {
+            return;
+        };
+        assert!(first_eval.next_soak.is_some());
+
+        let sig_t600 = [HealthSignalObservation {
+            signal_id: "crash-rate",
+            status: Some(HealthPredicateStatus::Pass),
+            observed_at_secs: 10_600,
+        }];
+        let second = evaluate_promotion_gate(
+            &equal_gap_policy,
+            &GateObservation {
+                now_secs: 10_600,
+                cohort_digest: cohort,
+                content_digest: content,
+                counts: good_counts,
+                health_signals: &sig_t600,
+            },
+            first_eval.next_soak.as_ref(),
+        );
+        assert!(matches!(
+            second,
+            Ok(GateEvaluation {
+                decision: GateDecision::Promote {
+                    started_at_secs: 10_000,
+                    elapsed_secs: 600,
+                },
+                next_soak: Some(SoakClock {
+                    started_at_secs: 10_000,
+                    last_evaluated_at_secs: 10_600,
+                    ..
+                }),
+                ..
+            })
+        ));
+
+        // 2. Forward clock skew strictly above max_evaluation_gap_secs (601s..=30d) expires the
+        //    soak with next_soak = None without persisting the skewed timestamp, so correcting the
+        //    clock back to 10_050 immediately starts a clean soak without ClockRegression.
+        for skew_secs in [601_i64, 3_600_i64, MAX_SOAK_FORWARD_JUMP_SECS as i64] {
+            let skewed_now = 10_000 + skew_secs;
+            let skewed_sig = [HealthSignalObservation {
+                signal_id: "crash-rate",
+                status: Some(HealthPredicateStatus::Pass),
+                observed_at_secs: skewed_now,
+            }];
+            let skewed = evaluate_promotion_gate(
+                &equal_gap_policy,
+                &GateObservation {
+                    now_secs: skewed_now,
+                    cohort_digest: cohort,
+                    content_digest: content,
+                    counts: good_counts,
+                    health_signals: &skewed_sig,
+                },
+                first_eval.next_soak.as_ref(),
+            );
+            assert!(matches!(
+                skewed,
+                Ok(GateEvaluation {
+                    decision: GateDecision::Soaking {
+                        started_at_secs,
+                        elapsed_secs: 0,
+                        remaining_secs: 600,
+                    },
+                    next_soak: None,
+                    ..
+                }) if started_at_secs == skewed_now
+            ));
+            let Ok(skewed_eval) = skewed else {
+                return;
+            };
+            // After wall clock is corrected back to 10_050, passing skewed_eval.next_soak (None)
+            // starts a clean soak with no ClockRegression poisoning.
+            let corrected_sig = [HealthSignalObservation {
+                signal_id: "crash-rate",
+                status: Some(HealthPredicateStatus::Pass),
+                observed_at_secs: 10_050,
+            }];
+            let recovered = evaluate_promotion_gate(
+                &equal_gap_policy,
+                &GateObservation {
+                    now_secs: 10_050,
+                    cohort_digest: cohort,
+                    content_digest: content,
+                    counts: good_counts,
+                    health_signals: &corrected_sig,
+                },
+                skewed_eval.next_soak.as_ref(),
+            );
+            assert!(matches!(
+                recovered,
+                Ok(GateEvaluation {
+                    decision: GateDecision::Soaking {
+                        started_at_secs: 10_050,
+                        elapsed_secs: 0,
+                        remaining_secs: 600,
+                    },
+                    next_soak: Some(SoakClock {
+                        started_at_secs: 10_050,
+                        last_evaluated_at_secs: 10_050,
+                        ..
+                    }),
+                    ..
+                })
+            ));
+        }
+
+        // 3. Forward jump strictly beyond MAX_SOAK_FORWARD_JUMP_SECS fails closed with
+        //    ClockForwardJump; explicit recovery after verifying the trusted clock clears
+        //    previous_soak to None and succeeds.
+        let over_30d_now = 10_000 + (MAX_SOAK_FORWARD_JUMP_SECS as i64) + 1;
+        let over_30d_sig = [HealthSignalObservation {
+            signal_id: "crash-rate",
+            status: Some(HealthPredicateStatus::Pass),
+            observed_at_secs: over_30d_now,
+        }];
+        assert_eq!(
+            evaluate_promotion_gate(
+                &equal_gap_policy,
+                &GateObservation {
+                    now_secs: over_30d_now,
+                    cohort_digest: cohort,
+                    content_digest: content,
+                    counts: good_counts,
+                    health_signals: &over_30d_sig,
+                },
+                first_eval.next_soak.as_ref(),
+            ),
+            Err(GateError::ClockForwardJump)
+        );
+        let explicit_recovery = evaluate_promotion_gate(
+            &equal_gap_policy,
+            &GateObservation {
+                now_secs: over_30d_now,
+                cohort_digest: cohort,
+                content_digest: content,
+                counts: good_counts,
+                health_signals: &over_30d_sig,
+            },
+            None,
+        );
+        assert!(matches!(
+            explicit_recovery,
+            Ok(GateEvaluation {
+                decision: GateDecision::Soaking {
+                    started_at_secs,
+                    elapsed_secs: 0,
+                    remaining_secs: 600,
+                },
+                next_soak: Some(SoakClock {
+                    started_at_secs: clock_start,
+                    last_evaluated_at_secs: clock_eval,
+                    ..
+                }),
+                ..
+            }) if started_at_secs == over_30d_now
+                && clock_start == over_30d_now
+                && clock_eval == over_30d_now
         ));
     }
 }

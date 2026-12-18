@@ -270,13 +270,16 @@ impl VerifiedDecisionNotToPatch {
         )
     }
 
-    /// Verify `decision` with an explicit policy lifetime ceiling `max_ttl_secs` (clamped to
-    /// `1..=MAX_DECISION_NOT_TO_PATCH_TTL_SECS`).
+    /// Verify `decision` with an explicit policy lifetime ceiling `max_ttl_secs`, which must lie
+    /// within the inclusive range `1..=MAX_DECISION_NOT_TO_PATCH_TTL_SECS`.
     ///
     /// # Errors
     ///
-    /// Returns [`PatchError::InvalidDecisionNotToPatch`], [`PatchError::UnauthorizedSigner`],
-    /// [`PatchError::UnverifiedCatalogSignature`], or [`PatchError::CryptoPolicy`].
+    /// Returns [`PatchError::InvalidDecisionNotToPatch`] if `max_ttl_secs` is `0` or exceeds
+    /// [`MAX_DECISION_NOT_TO_PATCH_TTL_SECS`], if any decision field is invalid, or if the
+    /// decision expiration is not strictly after issuance or exceeds `max_ttl_secs`; returns
+    /// [`PatchError::UnauthorizedSigner`], [`PatchError::UnverifiedCatalogSignature`], or
+    /// [`PatchError::CryptoPolicy`] if signature verification fails.
     pub fn verify_with_max_ttl(
         decision: DecisionNotToPatch,
         envelope: &CoSignatureEnvelope,

@@ -2050,7 +2050,10 @@ pub(super) fn check_tenant_sequence_digest_consistency(
         return Ok(());
     }
     if candidate_sequence <= tenant_evicted_through {
-        return Err(PatchError::SequenceDigestEquivocation);
+        return Err(PatchError::SequenceHistoryEvicted {
+            candidate_sequence,
+            evicted_through: tenant_evicted_through,
+        });
     }
     Ok(())
 }

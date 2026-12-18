@@ -12802,11 +12802,16 @@ fn observed_sequence_eviction_watermark_blocks_evicted_sequence_equivocation()
             verify_snapshot(snap)
         };
 
-    // Channel A has advanced past 4_096 observed sequences and evicted sequence 1..=10, while
-    // sibling channel B is fresh at sequence 0.
+    // Channel A has advanced past 4_096 observed sequences, retaining a real verified binding at
+    // sequence 2 so sibling matching-digest vs conflict checks use exact verified digests.
+    let snap2_matching = mk_verified("snap-2", 2, "1.0.2")?;
     let mut ch_a = ReleaseChannel::new("root-a", t.clone(), 0)?;
     for seq in 1..=4_096u64 {
-        let dig = munio_crypto::digest::sha256(format!("seq-{seq}").as_bytes());
+        let dig = if seq == 2 {
+            snap2_matching.snapshot().catalog_digest
+        } else {
+            munio_crypto::digest::sha256(format!("seq-{seq}").as_bytes())
+        };
         ch_a.observed_sequence_digests.insert(seq, dig);
     }
     ch_a.pinned_snapshot_id = String::from("snap-4096");
@@ -12832,25 +12837,50 @@ fn observed_sequence_eviction_watermark_blocks_evicted_sequence_equivocation()
             .contains_key(&1)
     );
 
-    // Attempting to promote sibling root-b to evicted sequence 1 (even with an equivocated
-    // digest) must fail closed because root-a already evicted sequence 1 from its bounded map.
+    // Attempting to promote sibling root-b to evicted sequence 1 (no channel retains a binding
+    // for sequence 1 and root-a already evicted sequence 1 from its bounded map) must fail closed
+    // with SequenceHistoryEvicted rather than conflating history expiry with proven equivocation.
     let snap1_equiv = mk_verified("snap-1-equiv", 1, "9.9.9-equiv")?;
     assert_eq!(
         promote_channel_pointer(&mut channels, "root-b", &snap1_equiv, 10_000, &[]),
-        Err(PatchError::SequenceDigestEquivocation)
+        Err(PatchError::SequenceHistoryEvicted {
+            candidate_sequence: 1,
+            evicted_through: 1,
+        })
     );
 
-    // Promoting root-b to a non-evicted sequence conflicting with root-a's observed digest fails.
+    // Promoting root-b to a non-evicted sequence conflicting with root-a's observed digest fails
+    // with SequenceDigestEquivocation.
     let snap2_conflict = mk_verified("snap-2-conflict", 2, "2.0.0-bad")?;
     assert_eq!(
         promote_channel_pointer(&mut channels, "root-b", &snap2_conflict, 10_000, &[]),
         Err(PatchError::SequenceDigestEquivocation)
     );
 
-    // A second overflow promotion advances the eviction watermark to 2.
+    // A matching digest still retained by another channel in the tenant (even at a sequence <=
+    // another channel's eviction watermark once sequence 2 is evicted from root-a) must still be
+    // accepted, while a conflicting digest against that retained binding reports equivocation.
+    promote_channel_pointer(&mut channels, "root-b", &snap2_matching, 10_000, &[])?;
+
+    // A second overflow promotion advances root-a's eviction watermark to 2, while root-b still
+    // retains the verified binding for sequence 2.
     let snap4098 = mk_verified("snap-4098", 4_098, "1.0.4098")?;
     promote_channel_pointer(&mut channels, "root-a", &snap4098, 10_000, &[])?;
     assert_eq!(channels["root-a"].observed_sequence_evicted_through(), 2);
+
+    channels.insert(
+        String::from("root-c"),
+        ReleaseChannel::new("root-c", t.clone(), 0)?,
+    );
+    // Conflicting digest at sequence 2 (still retained by root-b) reports SequenceDigestEquivocation.
+    assert_eq!(
+        promote_channel_pointer(&mut channels, "root-c", &snap2_conflict, 10_000, &[]),
+        Err(PatchError::SequenceDigestEquivocation)
+    );
+    // Matching digest at sequence 2 (still retained by root-b despite root-a's eviction watermark 2)
+    // succeeds cleanly.
+    promote_channel_pointer(&mut channels, "root-c", &snap2_matching, 10_000, &[])?;
+    assert_eq!(channels["root-c"].pinned_catalog_sequence(), 2);
 
     // Restore rejects forged observed_sequence_evicted_through >= minimum retained key or >=
     // effective_sequence_floor.

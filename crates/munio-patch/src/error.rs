@@ -181,6 +181,15 @@ pub enum PatchError {
     CatalogDigestMismatch,
     /// Conflicting catalog digests were observed for the same catalog sequence number.
     SequenceDigestEquivocation,
+    /// Candidate catalog sequence could not be verified against tenant history because no sibling
+    /// channel retains a binding for it and the sequence is at or below the tenant eviction
+    /// watermark.
+    SequenceHistoryEvicted {
+        /// Sequence number of the candidate catalog snapshot that could not be verified.
+        candidate_sequence: u64,
+        /// Highest sequence number evicted from bounded per-channel history in the tenant.
+        evicted_through: u64,
+    },
     /// Catalog snapshot's declared `catalog_digest` did not match its recomputed canonical digest.
     CatalogSnapshotDigestMismatch,
     /// Offline catalog bundle's declared sequence was zero or disagreed with its embedded snapshot.
@@ -561,6 +570,13 @@ impl fmt::Display for PatchError {
             Self::SequenceDigestEquivocation => f.write_str(
                 "patch: conflicting catalog digest observed for the same catalog sequence number",
             ),
+            Self::SequenceHistoryEvicted {
+                candidate_sequence,
+                evicted_through,
+            } => write!(
+                f,
+                "patch: catalog sequence {candidate_sequence} cannot be verified because tenant sequence history through {evicted_through} was evicted"
+            ),
             Self::CatalogSnapshotDigestMismatch => {
                 f.write_str("patch: catalog snapshot digest does not match recomputed canonical content")
             }
@@ -747,6 +763,7 @@ impl std::error::Error for PatchError {
             | Self::WindowScopeMismatch
             | Self::CatalogDigestMismatch
             | Self::SequenceDigestEquivocation
+            | Self::SequenceHistoryEvicted { .. }
             | Self::CatalogSnapshotDigestMismatch
             | Self::OfflineBundleSequenceMismatch { .. }
             | Self::CatalogSequenceRollback { .. }
@@ -926,6 +943,13 @@ mod tests {
             (PatchError::WindowScopeMismatch, false),
             (PatchError::CatalogDigestMismatch, false),
             (PatchError::SequenceDigestEquivocation, false),
+            (
+                PatchError::SequenceHistoryEvicted {
+                    candidate_sequence: 1,
+                    evicted_through: 2,
+                },
+                false,
+            ),
             (PatchError::CatalogSnapshotDigestMismatch, false),
             (
                 PatchError::OfflineBundleSequenceMismatch {

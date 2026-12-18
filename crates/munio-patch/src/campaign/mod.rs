@@ -91,6 +91,10 @@ pub const DEFAULT_MAX_CAMPAIGN_AUTHORITIES_GLOBAL: usize = 262_144;
 /// entries retained in [`EndpointExecutionLedger`].
 pub const DEFAULT_MAX_ANCHORED_TENANTS: usize = 65_536;
 
+/// Default maximum number of distinct verified campaign continuity floors cached per tenant
+/// across [`EndpointExecutionLedger`] durable-anchor baselines and verified snapshots.
+pub const DEFAULT_MAX_ANCHOR_FLOORS_PER_TENANT: usize = DEFAULT_MAX_RETIRED_CAMPAIGNS_PER_TENANT;
+
 /// Maximum byte length permitted for [`CampaignRevision::campaign_id`] so campaign identifiers
 /// remain compact and canonical across execution records and Evidence 0.2 `check_id` digests.
 pub const MAX_CAMPAIGN_ID_BYTES: usize = 112;
