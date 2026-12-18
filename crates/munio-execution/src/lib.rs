@@ -72,8 +72,10 @@ pub use host_ipc::{
     MAX_HOST_IPC_AUTH_LIFETIME_SECS, MAX_HOST_IPC_FRAME_BYTES, MAX_HOST_IPC_REPLAY_ENTRIES,
     MAX_HOST_IPC_REPLAY_ENTRIES_PER_LEASE, MAX_HOST_IPC_REPLAY_ENTRIES_PER_TENANT,
     MAX_WINDOWS_SID_SUB_AUTHORITIES, PeerIdentity, TypedHostAction, WindowsSid,
-    accept_and_authorize_request, authorize_and_decode_request, decode_frame, encode_frame,
-    encode_host_ipc_authorization_subject, read_bounded_frame_port, sanitize_host_ipc_wire_error,
+    accept_and_authorize_request, authorize_and_decode_request, compute_host_step_commitment,
+    decode_frame, encode_frame, encode_host_ipc_authorization_subject,
+    encode_host_step_commitment_payload, format_host_step_commitment_metadata,
+    read_bounded_frame_port, sanitize_host_ipc_wire_error,
 };
 pub use runtime::{
     ExecutionReceipt, ExecutionRuntime, ExecutionRuntimeSnapshot, MAX_TRANSITION_HISTORY_LEN,
@@ -84,9 +86,9 @@ pub use runtime::{
 };
 pub use work_item::{
     CONNECTOR_TARGET_BINDING_KEY, DELIVERY_BINDING_SCHEMA_VERSION, DELIVERY_BINDING_SUBJECT_TYPE,
-    DeliverySealedPayloadRefs, MAX_SEALED_PAYLOADS, QuorumAuthorizationBundle, SafetyGateVerdict,
-    SignedAuthorizationBounds, VerifiedConnectorTargetBinding, VerifiedPlanAction,
-    VerifiedSealedEnvelopeRefs, VerifiedWorkItem, WorkItem, WorkItemOrigin, WorkItemPayload,
-    WorkItemVerificationContext, ZeroizingSealedPlan, encode_delivery_binding_subject,
-    verify_work_item,
+    DeliverySealedPayloadRefs, HOST_STEP_COMMITMENT_KEY, MAX_SEALED_PAYLOADS,
+    QuorumAuthorizationBundle, SafetyGateVerdict, SignedAuthorizationBounds,
+    VerifiedConnectorTargetBinding, VerifiedPlanAction, VerifiedSealedEnvelopeRefs,
+    VerifiedWorkItem, WorkItem, WorkItemOrigin, WorkItemPayload, WorkItemVerificationContext,
+    ZeroizingSealedPlan, encode_delivery_binding_subject, verify_work_item,
 };
