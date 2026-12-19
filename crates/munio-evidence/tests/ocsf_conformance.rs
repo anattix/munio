@@ -573,61 +573,26 @@ fn projected_compliance_inventory_and_vulnerability_events_conform_to_ocsf_1_10_
         None
     );
 
-    // Legacy 0.1 compliance record also projects to a conformant OCSF 2003 event with disjoint manifest.
-    let legacy_01 = format!(
-        r#"{{"tenant_id":"t1","asset":{{"asset_id":"a1","aliases":[]}},"policy_revision_digest":"{DIG_B}","check":{{"check_id":"c1","pack_id":"pk","pack_version":"0.1"}},"mappings":[],"observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z","value":"ok"}},"result":{{"ocsf_class_uid":2003,"status_id":1}},"signature":{{"signer":"s","algorithm":"ml-dsa-65","digest":"{DIG_A}"}}}}"#
+    // Authenticated imported 0.2 compliance records preserve `munio_verification_state`
+    // identically through both `project_authenticated_to_ocsf` and `project_to_ocsf(auth.evidence())`.
+    let imported_02 = format!(
+        r#"{{"schema_version":"0.2","record_id":"rec-imp-ocsf","tenant_id":"t1","authority":{{"source":"server","executed_via":"server-connector","origin":"imported","import_ref":"import-ref-ocsf"}},"critical_extensions":[],"signature":{{"signer":"importer-01","algorithm":"ml-dsa-65","digest":"{DIG_C}"}},"subject":{{"kind":"asset","id":"a1"}},"profile":"compliance-assessment","observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z","value":"ok"}},"policy_revision_digest":"{DIG_B}","check":{{"check_id":"c1","pack_id":"pk","pack_version":"1.0"}},"mappings":[],"result":{{"status":"pass","status_id":1}},"import_provenance":{{"imported_at":"2026-12-01T01:00:00Z","importer":"server-connector:evidence-import","source_contract_version":"0.2","original_signature_check":"unverifiable"}}}}"#
     );
-    let leg_ev = validate_evidence_schema_bytes(legacy_01.as_bytes())?;
-    let leg_proj = project_to_ocsf(&leg_ev);
-    assert_eq!(leg_ev.ocsf_class_uid(), Some(2003));
-    assert_eq!(leg_proj.manifest.class_uid, Some(2003));
-    assert_manifest_partition(leg_ev.record(), &leg_proj.manifest)?;
-    let leg_event = leg_proj.event.as_ref().ok_or("missing legacy event")?;
-    validate_ocsf_event(leg_event, "compliance_finding", 2003, 2)?;
+    let auth_imp = verify_evidence_authenticated(imported_02.as_bytes(), &AcceptAllVerifier)?;
+    let proj_auth = project_authenticated_to_ocsf(&auth_imp);
+    let proj_plain = project_to_ocsf(auth_imp.evidence());
+    assert_eq!(proj_auth, proj_plain);
+    assert_manifest_partition(auth_imp.evidence().record(), &proj_auth.manifest)?;
+    let ev_imp = proj_auth.event.as_ref().ok_or("missing imported event")?;
+    validate_ocsf_event(ev_imp, "compliance_finding", 2003, 2)?;
     assert_eq!(
-        unmapped_string(leg_event, "munio_verification_state"),
-        Some("unverified_schema_only")
+        unmapped_string(ev_imp, "munio_verification_state"),
+        Some("authenticated")
     );
-
-    // Authenticated adapted legacy records preserve `munio_original_signature_status` identically
-    // through both `project_authenticated_to_ocsf` and `project_to_ocsf(auth.evidence())`.
-    let accept_orig = AcceptAllVerifier;
-    let verifier_cases: [(Option<&dyn EvidenceSignatureVerifier>, &str); 2] =
-        [(Some(&accept_orig), "verified"), (None, "unverifiable")];
-    for (orig_verifier, expected_status_str) in verifier_cases {
-        let import_ctx = munio_evidence::verifier::LegacyImportContext {
-            authority_source: munio_evidence::verifier::AuthoritySource::Server,
-            executed_via: "server-connector".to_owned(),
-            import_ref: "import-ref-ocsf".to_owned(),
-            imported_at: "2026-12-01T01:00:00Z".to_owned(),
-            importer: "server-connector:evidence-import".to_owned(),
-            import_signer: "importer-01".to_owned(),
-            import_algorithm: "ml-dsa-65".to_owned(),
-            import_digest: DIG_C.to_owned(),
-            import_signature_value: None,
-        };
-        let adapted = munio_evidence::verifier::adapt_legacy_01_to_02(
-            legacy_01.as_bytes(),
-            &import_ctx,
-            orig_verifier,
-        )?;
-        let encoded = adapted.to_canonical_string()?;
-        let auth_imp = verify_evidence_authenticated(encoded.as_bytes(), &AcceptAllVerifier)?;
-        let proj_auth = project_authenticated_to_ocsf(&auth_imp);
-        let proj_plain = project_to_ocsf(auth_imp.evidence());
-        assert_eq!(proj_auth, proj_plain);
-        assert_manifest_partition(auth_imp.evidence().record(), &proj_auth.manifest)?;
-        let ev_imp = proj_auth.event.as_ref().ok_or("missing adapted event")?;
-        validate_ocsf_event(ev_imp, "compliance_finding", 2003, 2)?;
-        assert_eq!(
-            unmapped_string(ev_imp, "munio_verification_state"),
-            Some("authenticated")
-        );
-        assert_eq!(
-            unmapped_string(ev_imp, "munio_original_signature_status"),
-            Some(expected_status_str)
-        );
-    }
+    assert_eq!(
+        unmapped_string(ev_imp, "munio_original_signature_status"),
+        None
+    );
 
     Ok(())
 }

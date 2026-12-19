@@ -19,8 +19,7 @@ use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_DEPTH, MCJ1_MAX_NODES, MCJ1_MAX_
 
 use crate::OCSF_SCHEMA_VERSION;
 use crate::verifier::{
-    AuthenticatedEvidence, EvidenceProfile, OriginalSignatureCheck, SchemaValidatedEvidence,
-    parse_rfc3339_epoch_millis,
+    AuthenticatedEvidence, EvidenceProfile, SchemaValidatedEvidence, parse_rfc3339_epoch_millis,
 };
 
 /// OCSF category UID for Findings (`2002`, `2003`).
@@ -344,8 +343,8 @@ impl OcsfProjection {
     ///
     /// Preserved optional entries under `event.unmapped` are replaced with a compact truncation
     /// sentinel (largest savings first, deterministic key tie-break) and recorded in
-    /// `manifest.truncated_unmapped_fields`, without ever dropping `munio_verification_state` or
-    /// `munio_original_signature_status`. If the projection still exceeds the budget after all
+    /// `manifest.truncated_unmapped_fields`, without ever dropping `munio_verification_state`.
+    /// If the projection still exceeds the budget after all
     /// optional `unmapped` entries are truncated, tail entries of `unprojected_native_fields` are
     /// first omitted (linearly, preserving the projected event whenever doing so fits the budget).
     /// Only if the event still exceeds the budget does the projection degrade cleanly to a bounded
@@ -580,22 +579,18 @@ pub fn project_to_ocsf(evidence: &SchemaValidatedEvidence) -> OcsfProjection {
 
 /// Project a [`SchemaValidatedEvidence`] record into pinned OCSF 1.10.0 with caller-supplied
 /// product metadata and a deterministic coverage/loss manifest.
-///
-/// Preserves [`SchemaValidatedEvidence::original_signature_status`] identically to
-/// [`project_authenticated_to_ocsf_with_product`] whenever the record was authenticated.
 #[must_use]
 pub fn project_to_ocsf_with_product(
     evidence: &SchemaValidatedEvidence,
     product: &OcsfProductMetadata,
 ) -> OcsfProjection {
-    project_inner(evidence, evidence.original_signature_status(), product)
+    project_inner(evidence, product)
 }
 
 /// Project a cryptographically [`AuthenticatedEvidence`] record into pinned OCSF 1.10.0 with
 /// default product metadata.
 ///
-/// Emits `unmapped.munio_verification_state = "authenticated"` and, when an embedded legacy
-/// original was checked, `unmapped.munio_original_signature_status`.
+/// Emits `unmapped.munio_verification_state = "authenticated"`.
 #[must_use]
 pub fn project_authenticated_to_ocsf(evidence: &AuthenticatedEvidence) -> OcsfProjection {
     project_authenticated_to_ocsf_with_product(evidence, &OcsfProductMetadata::default())
@@ -608,16 +603,11 @@ pub fn project_authenticated_to_ocsf_with_product(
     evidence: &AuthenticatedEvidence,
     product: &OcsfProductMetadata,
 ) -> OcsfProjection {
-    project_inner(
-        evidence.evidence(),
-        evidence.original_signature_status(),
-        product,
-    )
+    project_inner(evidence.evidence(), product)
 }
 
 fn project_inner(
     evidence: &SchemaValidatedEvidence,
-    original_sig_status: Option<OriginalSignatureCheck>,
     product: &OcsfProductMetadata,
 ) -> OcsfProjection {
     let top_keys: Vec<String> = match evidence.record() {
@@ -626,14 +616,10 @@ fn project_inner(
     };
 
     let mut proj = match evidence.profile() {
-        EvidenceProfile::ComplianceAssessment => {
-            project_compliance(evidence, original_sig_status, &top_keys, product)
-        }
-        EvidenceProfile::InventoryObservation => {
-            project_inventory(evidence, original_sig_status, &top_keys, product)
-        }
+        EvidenceProfile::ComplianceAssessment => project_compliance(evidence, &top_keys, product),
+        EvidenceProfile::InventoryObservation => project_inventory(evidence, &top_keys, product),
         EvidenceProfile::VulnerabilityFinding => {
-            project_vulnerability(evidence, original_sig_status, &top_keys, product)
+            project_vulnerability(evidence, &top_keys, product)
         }
         EvidenceProfile::ExecutionReceipt => native_only(
             evidence.profile(),
@@ -807,18 +793,11 @@ fn build_manifest_partition(
 fn insert_verification_metadata(
     unmapped: &mut BTreeMap<String, JsonValue>,
     evidence: &SchemaValidatedEvidence,
-    original_sig_status: Option<OriginalSignatureCheck>,
 ) {
     unmapped.insert(
         "munio_verification_state".to_string(),
         JsonValue::String(evidence.signature_verification().as_str().to_string()),
     );
-    if let Some(status) = original_sig_status {
-        unmapped.insert(
-            "munio_original_signature_status".to_string(),
-            JsonValue::String(status.as_str().to_string()),
-        );
-    }
 }
 
 fn extract_observation_time(map: &BTreeMap<String, JsonValue>) -> Option<(i64, &str)> {
@@ -928,7 +907,6 @@ fn build_finding_info(record_id: &str, title: &str, created_time_ms: i64) -> Jso
 
 fn project_compliance(
     evidence: &SchemaValidatedEvidence,
-    original_sig_status: Option<OriginalSignatureCheck>,
     top_keys: &[String],
     product: &OcsfProductMetadata,
 ) -> OcsfProjection {
@@ -1121,16 +1099,7 @@ fn project_compliance(
             subject,
         );
     }
-    if let Some(asset) = map.get("asset") {
-        preserve_in_unmapped(
-            &mut unmapped,
-            &mut unmapped_keys,
-            &mut truncated_fields,
-            "asset",
-            asset,
-        );
-    }
-    insert_verification_metadata(&mut unmapped, evidence, original_sig_status);
+    insert_verification_metadata(&mut unmapped, evidence);
 
     event.insert(
         "finding_info".to_string(),
@@ -1161,7 +1130,6 @@ fn project_compliance(
 
 fn project_inventory(
     evidence: &SchemaValidatedEvidence,
-    original_sig_status: Option<OriginalSignatureCheck>,
     top_keys: &[String],
     product: &OcsfProductMetadata,
 ) -> OcsfProjection {
@@ -1266,7 +1234,7 @@ fn project_inventory(
             inv_ver,
         );
     }
-    insert_verification_metadata(&mut unmapped, evidence, original_sig_status);
+    insert_verification_metadata(&mut unmapped, evidence);
     event.insert("unmapped".to_string(), JsonValue::Object(unmapped));
 
     let (projected, projected_and_preserved, unmapped_preserved, unprojected) =
@@ -1325,7 +1293,6 @@ fn vulnerability_entry_from_alias(alias: &str) -> JsonValue {
 
 fn project_vulnerability(
     evidence: &SchemaValidatedEvidence,
-    original_sig_status: Option<OriginalSignatureCheck>,
     top_keys: &[String],
     product: &OcsfProductMetadata,
 ) -> OcsfProjection {
@@ -1445,7 +1412,7 @@ fn project_vulnerability(
             subject,
         );
     }
-    insert_verification_metadata(&mut unmapped, evidence, original_sig_status);
+    insert_verification_metadata(&mut unmapped, evidence);
     event.insert("unmapped".to_string(), JsonValue::Object(unmapped));
 
     let (projected, projected_and_preserved, unmapped_preserved, unprojected) =
@@ -2088,15 +2055,16 @@ mod tests {
 
     #[test]
     fn fit_within_budget_truncates_unmapped_and_degrades_deterministically() {
-        // Build a compliance record with two large preserved unmapped fields (`subject` and `asset`).
+        // Build a compliance record with two large preserved unmapped fields
+        // (`subject` and `policy_revision_digest`).
         let mut res = BTreeMap::new();
         res.insert("status_id".to_string(), JsonValue::Int(3));
         let mut subj = BTreeMap::new();
         subj.insert("kind".to_string(), JsonValue::String("asset".to_string()));
         subj.insert("id".to_string(), JsonValue::String("a-1".to_string()));
         subj.insert("blob".to_string(), JsonValue::String("x".repeat(400)));
-        let mut asset = BTreeMap::new();
-        asset.insert(
+        let mut policy_rev = BTreeMap::new();
+        policy_rev.insert(
             "items".to_string(),
             JsonValue::Array((0..60).map(JsonValue::Int).collect()),
         );
@@ -2112,7 +2080,10 @@ mod tests {
         rec.insert("observation".to_string(), valid_obs());
         rec.insert("result".to_string(), JsonValue::Object(res));
         rec.insert("subject".to_string(), JsonValue::Object(subj));
-        rec.insert("asset".to_string(), JsonValue::Object(asset));
+        rec.insert(
+            "policy_revision_digest".to_string(),
+            JsonValue::Object(policy_rev),
+        );
         let ev = make_validated(
             EvidenceProfile::ComplianceAssessment,
             JsonValue::Object(rec),
@@ -2138,10 +2109,14 @@ mod tests {
         {
             assert!(unm.contains_key("munio_verification_state"));
             assert!(unm.get("subject").is_some_and(is_truncation_sentinel));
-            assert!(!unm.get("asset").is_some_and(is_truncation_sentinel));
+            assert!(
+                !unm.get("policy_revision_digest")
+                    .is_some_and(is_truncation_sentinel)
+            );
         }
 
-        // 2. Tight node budget truncates `asset` (60-element array) while keeping `subject` intact.
+        // 2. Tight node budget truncates `policy_revision_digest` (60-element array) while keeping
+        //    `subject` intact.
         let mut proj_nodes = project_to_ocsf(&ev);
         let target_nodes = full_usage.nodes - 30;
         assert!(
@@ -2150,11 +2125,15 @@ mod tests {
                 .is_ok()
         );
         assert!(proj_nodes.event.is_some());
-        assert_eq!(proj_nodes.manifest.truncated_unmapped_fields, vec!["asset"]);
+        assert_eq!(
+            proj_nodes.manifest.truncated_unmapped_fields,
+            vec!["policy_revision_digest"]
+        );
         let post_nodes = measure_json_budget(&proj_nodes.to_json_object());
         assert!(post_nodes.fits(target_nodes, full_usage.string_bytes + 1000));
 
-        // 3. Equal-savings tie-break picks lexicographically smaller key (`asset` before `subject`).
+        // 3. Equal-savings tie-break picks lexicographically smaller key
+        //    (`policy_revision_digest` before `subject`).
         let mut tie_rec = BTreeMap::new();
         tie_rec.insert(
             "record_id".to_string(),
@@ -2166,7 +2145,10 @@ mod tests {
         );
         tie_rec.insert("observation".to_string(), valid_obs());
         tie_rec.insert("subject".to_string(), JsonValue::String("s".repeat(300)));
-        tie_rec.insert("asset".to_string(), JsonValue::String("a".repeat(300)));
+        tie_rec.insert(
+            "policy_revision_digest".to_string(),
+            JsonValue::String("a".repeat(300)),
+        );
         let tie_ev = make_validated(
             EvidenceProfile::ComplianceAssessment,
             JsonValue::Object(tie_rec),
@@ -2178,7 +2160,10 @@ mod tests {
                 .fit_within_budget(tie_usage.nodes + 100, tie_usage.string_bytes - 100)
                 .is_ok()
         );
-        assert_eq!(proj_tie.manifest.truncated_unmapped_fields, vec!["asset"]);
+        assert_eq!(
+            proj_tie.manifest.truncated_unmapped_fields,
+            vec!["policy_revision_digest"]
+        );
 
         // 4. Budget smaller than base OCSF event degrades cleanly to native_only with full key set.
         let mut proj_degrade = project_to_ocsf(&ev);
@@ -2317,8 +2302,8 @@ mod tests {
         assert!(proj_exact.manifest.truncated_unmapped_fields.is_empty());
 
         //    (b) When `nodes == max_nodes` and only `string_bytes` exceeds budget, a node-only
-        //        candidate (`asset`: 60 ints, saves_bytes == 0) is NOT eligible; if no byte-saving
-        //        candidate exists, projection degrades cleanly to `native_only`.
+        //        candidate (`policy_revision_digest`: 60 ints, saves_bytes == 0) is NOT eligible;
+        //        if no byte-saving candidate exists, projection degrades cleanly to `native_only`.
         let mut nodes_only_rec = BTreeMap::new();
         nodes_only_rec.insert(
             "record_id".to_string(),
@@ -2330,7 +2315,7 @@ mod tests {
         );
         nodes_only_rec.insert("observation".to_string(), valid_obs());
         nodes_only_rec.insert(
-            "asset".to_string(),
+            "policy_revision_digest".to_string(),
             JsonValue::Array((0..60).map(JsonValue::Int).collect()),
         );
         nodes_only_rec.insert("authority".to_string(), JsonValue::Int(1));
