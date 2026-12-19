@@ -318,9 +318,8 @@ pub(crate) fn validate_dev_only_reference_crates(cargo_metadata_json: &str) -> R
 /// Verify that test-only crate features (such as `munio-custody/scrub-observer`,
 /// `munio-patch/test-support`, `munio-selfservice/compile-fail-fingerprint`,
 /// `munio-selfservice/test-support`, and `munio-tenancy/compile-fail-fingerprint`) are never
-/// enabled
-/// through normal or build dependencies, never enabled by a crate's `default` feature, and never
-/// forwarded by another crate's `[features]` table across the Cargo metadata graph.
+/// enabled through normal or build dependencies, never enabled by a crate's `default` feature,
+/// and never forwarded by another crate's `[features]` table across the Cargo metadata graph.
 pub(crate) fn validate_dev_only_crate_features(cargo_metadata_json: &str) -> Result<(), String> {
     use crate::evidence::JsonValue;
 

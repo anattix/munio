@@ -104,10 +104,6 @@ impl TrustedCheckpointAnchor {
 /// Maximum number of concurrent session caches stored in [`SessionCacheStore`].
 pub const MAX_CACHED_SESSIONS: usize = 1_024;
 
-/// Maximum number of per-session generation high-water marks retained before inactive session
-/// watermarks are compacted into per-device anti-rollback floors.
-pub const MAX_GENERATION_WATERMARKS: usize = 4_096;
-
 /// Maximum number of `(tenant_id, user_id, device_id)` anti-rollback generation floors retained
 /// in [`SessionCacheStore`].
 pub const MAX_DEVICE_GENERATION_FLOORS: usize = 4_096;
@@ -1051,15 +1047,12 @@ impl GenerationWatermark {
 /// - [`SelfServiceSignerPurpose::CatalogCachePublisher`] instances must issue strictly monotonic
 ///   snapshot generations per `(tenant_id, user_id, device_id)` with non-decreasing capture times
 ///   across session rotations and purges. Every successful [`SessionCacheStore::put`] enforces
-///   strict monotonicity against both the session watermark and the running per-device maximum
+///   strict monotonicity against the running per-device maximum
 ///   (`device_generation_floors`, bounded by [`MAX_DEVICE_GENERATION_FLOORS`]), so out-of-order
 ///   snapshots across sibling sessions fail closed consistently with
-///   [`SelfServiceError::CacheRollbackDetected`] regardless of compaction, purges, or checkpoint
-///   persistence.
-/// - In-memory per-session watermarks (`highest_generations`, bounded by
-///   [`MAX_GENERATION_WATERMARKS`]) and per-device running-maximum floors
-///   (`device_generation_floors`, bounded by [`MAX_DEVICE_GENERATION_FLOORS`]) hold live memory
-///   state within a process lifetime.
+///   [`SelfServiceError::CacheRollbackDetected`] regardless of purges or checkpoint persistence.
+/// - In-memory per-device running-maximum floors (`device_generation_floors`, bounded by
+///   [`MAX_DEVICE_GENERATION_FLOORS`]) hold live anti-rollback state within a process lifetime.
 /// - To survive process restarts without rollback, [`SessionCacheStore::new`] and
 ///   [`Default::default`] fail closed until each tenant hydrates an authenticated
 ///   [`VerifiedCacheFloorCheckpoint`] (signed by a control-plane
@@ -1069,7 +1062,7 @@ impl GenerationWatermark {
 /// - Non-restart-safe ephemeral test construction (`SessionCacheStore::new_ephemeral_unhydrated`)
 ///   is gated behind the dev-only `test-support` feature (enforced by workspace policy so
 ///   production builds cannot enable it).
-/// - Each watermark and per-device floor tracks a conservative replay-expiry horizon
+/// - Each per-device floor tracks a conservative replay-expiry horizon
 ///   (`captured_at_secs + MAX_OFFLINE_CACHE_TTL_SECS`); entries whose horizon has elapsed at
 ///   `now_secs` (and whose device has no active cache) cannot cover any unexpired snapshot and are
 ///   safely reclaimed by [`SessionCacheStore::purge_expired`] and during capacity reclamation so
@@ -1080,7 +1073,6 @@ impl GenerationWatermark {
 #[derive(Debug, Clone)]
 pub struct SessionCacheStore {
     caches: BTreeMap<SessionCacheKey, VerifiedOfflineCatalogCache>,
-    highest_generations: BTreeMap<SessionCacheKey, GenerationWatermark>,
     device_generation_floors: BTreeMap<DeviceCacheKey, GenerationWatermark>,
     hydrated_checkpoint_generations: BTreeMap<TenantId, u64>,
     require_floor_hydration: bool,
@@ -1102,7 +1094,6 @@ impl SessionCacheStore {
     pub const fn new() -> Self {
         Self {
             caches: BTreeMap::new(),
-            highest_generations: BTreeMap::new(),
             device_generation_floors: BTreeMap::new(),
             hydrated_checkpoint_generations: BTreeMap::new(),
             require_floor_hydration: true,
@@ -1122,7 +1113,6 @@ impl SessionCacheStore {
     pub const fn new_ephemeral_unhydrated() -> Self {
         Self {
             caches: BTreeMap::new(),
-            highest_generations: BTreeMap::new(),
             device_generation_floors: BTreeMap::new(),
             hydrated_checkpoint_generations: BTreeMap::new(),
             require_floor_hydration: false,
@@ -1168,12 +1158,6 @@ impl SessionCacheStore {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.caches.is_empty()
-    }
-
-    /// Return the number of tracked per-session generation watermarks.
-    #[must_use]
-    pub fn watermark_len(&self) -> usize {
-        self.highest_generations.len()
     }
 
     /// Return the number of tracked non-zero per-device anti-rollback generation floors.
@@ -1372,8 +1356,6 @@ impl SessionCacheStore {
         for expired_key in expired_floors {
             let _ = self.device_generation_floors.remove(&expired_key);
         }
-        self.highest_generations
-            .retain(|key, wm| self.caches.contains_key(key) || wm.replay_horizon_secs > now_secs);
         for record in checkpoint.floors() {
             if record.replay_horizon_secs <= now_secs {
                 continue;
@@ -1408,16 +1390,14 @@ impl SessionCacheStore {
     ///    (`"offline_cache.captured_at_secs"`) matching checkpoint hydration and cache inspection.
     /// 3. Freshness (`now_secs < cache.expires_at_secs()`), rejecting expired snapshots with
     ///    [`SelfServiceError::DeadlinePassed`].
-    /// 4. Strict generation monotonicity (`cache.generation() > effective_floor`) against both the
-    ///    per-session watermark and the authoritative per-`(tenant_id, user_id, device_id)`
-    ///    running-maximum floor (`device_generation_floors`), updated on every successful
-    ///    admission so cross-session ordering is identical before and after compaction, purges, or
-    ///    checkpoint persistence.
-    /// 5. Atomic capacity bounds ([`MAX_CACHED_SESSIONS`], [`MAX_GENERATION_WATERMARKS`], and
+    /// 4. Strict generation monotonicity (`cache.generation() > effective_floor`) against the
+    ///    authoritative per-`(tenant_id, user_id, device_id)` running-maximum floor
+    ///    (`device_generation_floors`), updated on every successful admission so cross-session
+    ///    ordering is identical before and after purges or checkpoint persistence.
+    /// 5. Atomic capacity bounds ([`MAX_CACHED_SESSIONS`] and
     ///    [`MAX_DEVICE_GENERATION_FLOORS`]), reclaiming elapsed replay horizons
-    ///    (`replay_horizon_secs <= now_secs`) and compacting inactive session watermarks only
-    ///    after confirming the resulting live device count fits within
-    ///    [`MAX_DEVICE_GENERATION_FLOORS`].
+    ///    (`replay_horizon_secs <= now_secs`) only after confirming the resulting live device
+    ///    count fits within [`MAX_DEVICE_GENERATION_FLOORS`].
     ///
     /// # Errors
     ///
@@ -1425,7 +1405,7 @@ impl SessionCacheStore {
     /// `cache.captured_at_secs() > now_secs`, [`SelfServiceError::DeadlinePassed`] if `cache` is
     /// already expired at `now_secs`, [`SelfServiceError::CacheRollbackDetected`] if floor
     /// hydration is required and missing for the tenant or `cache.generation()` does not strictly
-    /// exceed the effective per-session/per-device anti-rollback floor, or
+    /// exceed the effective per-device anti-rollback floor, or
     /// [`SelfServiceError::CapacityExceeded`] if admitting the cache would exceed
     /// [`MAX_CACHED_SESSIONS`] or [`MAX_DEVICE_GENERATION_FLOORS`].
     pub fn put(
@@ -1465,12 +1445,10 @@ impl SessionCacheStore {
             });
         }
 
-        let needs_watermark_compaction = !self.highest_generations.contains_key(&key)
-            && self.highest_generations.len() >= MAX_GENERATION_WATERMARKS;
         let needs_device_floor_slot = !self.device_generation_floors.contains_key(&device_key)
             && self.device_generation_floors.len() >= MAX_DEVICE_GENERATION_FLOORS;
 
-        if needs_watermark_compaction || needs_device_floor_slot {
+        if needs_device_floor_slot {
             let expired_floors = self.expired_reclaimable_device_floors(now_secs);
             let expired_floor_set: BTreeSet<&DeviceCacheKey> = expired_floors.iter().collect();
 
@@ -1491,21 +1469,9 @@ impl SessionCacheStore {
             for expired_key in expired_floors {
                 let _ = self.device_generation_floors.remove(&expired_key);
             }
-            if needs_watermark_compaction {
-                self.highest_generations
-                    .retain(|existing_key, _| self.caches.contains_key(existing_key));
-            } else {
-                self.highest_generations.retain(|existing_key, wm| {
-                    self.caches.contains_key(existing_key) || wm.replay_horizon_secs > now_secs
-                });
-            }
         }
 
-        let _ = self.caches.insert(key.clone(), cache);
-        self.highest_generations
-            .entry(key)
-            .and_modify(|existing| existing.merge(incoming_wm))
-            .or_insert(incoming_wm);
+        let _ = self.caches.insert(key, cache);
         self.device_generation_floors
             .entry(device_key)
             .and_modify(|floor| floor.merge(incoming_wm))
@@ -1531,8 +1497,8 @@ impl SessionCacheStore {
     }
 
     /// Purge the cached catalog for a single session (for example on user logoff or forced cache
-    /// refresh) while retaining its anti-rollback generation watermark so older unexpired
-    /// snapshots for that session cannot be replayed.
+    /// refresh) while retaining its per-device anti-rollback generation floor so older unexpired
+    /// snapshots for that device cannot be replayed.
     ///
     /// Returns `true` if a cache entry was removed.
     pub fn purge_session(&mut self, session: &SessionContext) -> bool {
@@ -1541,8 +1507,8 @@ impl SessionCacheStore {
     }
 
     /// Purge all cached catalogs belonging to `(tenant_id, user_id)` across all devices/sessions
-    /// at `now_secs`, folding unexpired per-session watermarks into non-zero per-device
-    /// anti-rollback floors while reclaiming already-expired watermarks and floors.
+    /// at `now_secs`, retaining unexpired per-device anti-rollback floors while reclaiming
+    /// already-expired floors whose replay horizon has elapsed.
     ///
     /// Returns the number of removed session caches.
     pub fn purge_user_sessions(
@@ -1559,14 +1525,12 @@ impl SessionCacheStore {
             let _ = self.device_generation_floors.remove(&expired_key);
         }
 
-        self.highest_generations
-            .retain(|key, _| &key.tenant_id != tenant_id || &key.user_id != user_id);
         before.saturating_sub(self.caches.len())
     }
 
-    /// Purge all expired caches at `now_secs` and safely reclaim any inactive per-session
-    /// watermarks and per-device floors whose replay-expiry horizon (`replay_horizon_secs <=
-    /// now_secs`) has elapsed so no covered snapshot can still be valid or replayed.
+    /// Purge all expired caches at `now_secs` and safely reclaim any inactive per-device floors
+    /// whose replay-expiry horizon (`replay_horizon_secs <= now_secs`) has elapsed so no covered
+    /// snapshot can still be valid or replayed.
     ///
     /// Active unexpired replay horizons are preserved so older unexpired snapshots cannot be
     /// replayed after cache expiration cleanup.
@@ -1576,8 +1540,6 @@ impl SessionCacheStore {
         let before = self.caches.len();
         self.caches
             .retain(|_, cache| now_secs < cache.expires_at_secs());
-        self.highest_generations
-            .retain(|key, wm| self.caches.contains_key(key) || wm.replay_horizon_secs > now_secs);
         for expired_key in self.expired_reclaimable_device_floors(now_secs) {
             let _ = self.device_generation_floors.remove(&expired_key);
         }

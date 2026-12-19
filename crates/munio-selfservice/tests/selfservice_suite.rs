@@ -22,14 +22,14 @@ use munio_selfservice::{
     ExecutionDispatchPermit, ExecutionRunnerRoute, HostClass, MAX_APPROVAL_PRUNING_EVENTS,
     MAX_APPROVAL_THRESHOLD, MAX_ASSIGNMENTS_PER_EVALUATION, MAX_CACHED_SESSIONS,
     MAX_CATALOG_ITEMS_PER_PROJECTION, MAX_CHECKPOINT_AGE_SECS, MAX_DEVICE_GENERATION_FLOORS,
-    MAX_DISPATCH_PERMIT_TTL_SECS, MAX_DYNAMIC_TAGS_PER_SESSION, MAX_GENERATION_WATERMARKS,
-    MAX_GROUPS_PER_SESSION, MAX_HYDRATED_TENANTS, MAX_IDENTIFIER_BYTES, MAX_OFFLINE_CACHE_TTL_SECS,
-    MAX_REQUEST_TTL_SECS, MAX_REQUESTS_PER_TENANT, MAX_REQUESTS_PER_USER,
-    MAX_RESTART_UNKNOWN_CYCLES, MAX_TEXT_BYTES, MAX_TOTAL_REQUESTS, OfflineCatalogCache,
-    PermittedNextAction, PortalRequest, PortalRequestRepository, PortalRequestState, RecoveryClass,
-    RepositoryLimits, RequestActionAuthority, ScheduleWindow, SelfServiceCryptoContext,
-    SelfServiceDenialCode, SelfServiceError, SelfServiceSignerPurpose, SessionCacheStore,
-    SessionContext, SignedCacheFloorCheckpointEnvelope, SignedDispatchPermitEnvelope,
+    MAX_DISPATCH_PERMIT_TTL_SECS, MAX_DYNAMIC_TAGS_PER_SESSION, MAX_GROUPS_PER_SESSION,
+    MAX_HYDRATED_TENANTS, MAX_IDENTIFIER_BYTES, MAX_OFFLINE_CACHE_TTL_SECS, MAX_REQUEST_TTL_SECS,
+    MAX_REQUESTS_PER_TENANT, MAX_REQUESTS_PER_USER, MAX_RESTART_UNKNOWN_CYCLES, MAX_TEXT_BYTES,
+    MAX_TOTAL_REQUESTS, OfflineCatalogCache, PermittedNextAction, PortalRequest,
+    PortalRequestRepository, PortalRequestState, RecoveryClass, RepositoryLimits,
+    RequestActionAuthority, ScheduleWindow, SelfServiceCryptoContext, SelfServiceDenialCode,
+    SelfServiceError, SelfServiceSignerPurpose, SessionCacheStore, SessionContext,
+    SignedCacheFloorCheckpointEnvelope, SignedDispatchPermitEnvelope,
     SignedOfflineCatalogCacheEnvelope, TargetKind, TargetScope, TransportAuthenticator,
     TrustedCheckpointAnchor, VerifiedApprovalAttestation, VerifiedCacheFloorCheckpoint,
     VerifiedCompletionEvidence, VerifiedDenialAttestation, VerifiedOfflineCatalogCache,
@@ -2237,13 +2237,13 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
         })
     );
 
-    // Watermark compaction check: after MAX_GENERATION_WATERMARKS inactive sessions, admitting a
-    // new session compacts inactive watermarks into per-device anti-rollback floors rather than
-    // permanently locking out new sessions, while rejecting gen <= floor and admitting gen > floor.
-    assert_eq!(MAX_GENERATION_WATERMARKS, 4_096);
+    // Per-device floor churn check: after repeated purged sessions on a single device,
+    // SessionCacheStore retains a single per-device anti-rollback floor rather than growing
+    // unboundedly per session, rejecting gen <= floor and admitting gen > floor.
     assert_eq!(MAX_DEVICE_GENERATION_FLOORS, 4_096);
     let mut wm_store = SessionCacheStore::new_ephemeral_unhydrated();
-    for idx in 0..MAX_GENERATION_WATERMARKS {
+    let churn_sessions: usize = 64;
+    for idx in 0..churn_sessions {
         let s = sample_session(
             "tenant-a",
             "alice",
@@ -2265,14 +2265,15 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
         )?;
         assert!(wm_store.purge_session(&s));
     }
+    assert_eq!(wm_store.device_floor_len(), 1);
     let wm_next = sample_session(
         "tenant-a",
         "alice",
         "dev-wm",
-        "wm-after-compaction",
+        "wm-after-churn",
         HostClass::SingleUserWorkstation,
     )?;
-    let wm_floor = MAX_GENERATION_WATERMARKS as u64;
+    let wm_floor = churn_sessions as u64;
     let wm_replay_gen1 = OfflineCatalogCache::from_projection(
         &wm_next,
         publisher.clone(),
@@ -6988,8 +6989,8 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
         trusted_keys: &pub_keys,
     }];
 
-    // 1. Keep one active session on dev-1 (gen 1) plus 4095 inactive sessions on dev-1 (gen 7)
-    //    so highest_generations reaches MAX_GENERATION_WATERMARKS.
+    // 1. Keep one active session on dev-1 (gen 1) plus repeated purged sessions on dev-1 so
+    //    dev-1's per-device floor advances while device_floor_len stays 1.
     let mut store = SessionCacheStore::new_ephemeral_unhydrated();
     let active_s = sample_session(
         "tenant-a",
@@ -7011,7 +7012,8 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
         1_000,
     )?;
 
-    for idx in 0..(MAX_GENERATION_WATERMARKS - 1) {
+    let dev1_churn: usize = 64;
+    for idx in 0..(dev1_churn - 1) {
         let s = sample_session(
             "tenant-a",
             "alice",
@@ -7034,8 +7036,9 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
         assert!(store.purge_session(&s));
     }
 
-    let dev1_floor = MAX_GENERATION_WATERMARKS as u64;
-    // Rejected put (gen == dev1_floor <= inactive floor) must fail closed without polluting other devices.
+    let dev1_floor = dev1_churn as u64;
+    assert_eq!(store.device_floor_len(), 1);
+    // Rejected put (gen == dev1_floor <= device floor) must fail closed without polluting other devices.
     let next_dev1 = sample_session(
         "tenant-a",
         "alice",
@@ -7059,8 +7062,7 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
         Err(SelfServiceError::CacheRollbackDetected)
     );
 
-    // A different device (dev-2) is NOT affected by dev-1's floor: gen 1 triggers compaction
-    // of dev-1's inactive watermarks into dev-1's floor and admits dev-2 gen 1 cleanly!
+    // A different device (dev-2) is NOT affected by dev-1's floor and admits dev-2 gen 1 cleanly.
     let dev2_sess = sample_session(
         "tenant-a",
         "alice",
@@ -7243,7 +7245,7 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
         HostClass::SingleUserWorkstation,
     )?;
     assert_eq!(iso_store.len(), 2);
-    assert_eq!(iso_store.watermark_len(), 2);
+    assert_eq!(iso_store.device_floor_len(), 3);
     assert_eq!(iso_store.highest_generation(&bob_a_s2), Some(4));
     assert_eq!(iso_store.highest_generation(&alice_b_s2), Some(5));
     let bob_a_c2 =
@@ -8646,7 +8648,6 @@ fn offline_cache_floor_checkpoints_survive_restarts_and_reclaim_expired_floors()
         Err(SelfServiceError::DeadlinePassed)
     );
     live_store.put(v_gen5.clone(), 1_000)?;
-    assert_eq!(live_store.watermark_len(), 1);
     assert_eq!(live_store.device_floor_len(), 1);
 
     // 3. Export signed floor checkpoint and verify all getters + restart hydration.
@@ -8789,10 +8790,9 @@ fn offline_cache_floor_checkpoints_survive_restarts_and_reclaim_expired_floors()
         restarted.purge_expired(1_100 + MAX_OFFLINE_CACHE_TTL_SECS),
         1
     );
-    assert_eq!(restarted.watermark_len(), 0);
     assert_eq!(restarted.device_floor_len(), 0);
 
-    // 4. Expired watermark and device-floor reclamation prevents permanent multi-day DoS across
+    // 4. Expired device-floor reclamation prevents permanent multi-day DoS across
     //    > 4,096 distinct (tenant, user, device) tuples once replay horizons elapse!
     let mut churn_store = SessionCacheStore::new_ephemeral_unhydrated();
     for idx in 0..MAX_DEVICE_GENERATION_FLOORS {
@@ -8813,15 +8813,13 @@ fn offline_cache_floor_checkpoints_survive_restarts_and_reclaim_expired_floors()
         }
     }
     assert_eq!(churn_store.len(), MAX_CACHED_SESSIONS);
-    assert_eq!(churn_store.watermark_len(), MAX_DEVICE_GENERATION_FLOORS);
     assert_eq!(churn_store.device_floor_len(), MAX_DEVICE_GENERATION_FLOORS);
 
-    // Fold all 4,096 distinct unexpired device watermarks into per-device anti-rollback floors.
+    // Purge active user caches while preserving all 4,096 unexpired per-device anti-rollback floors.
     assert_eq!(
         churn_store.purge_user_sessions(&tenant_a, &alice_s1.user_id, 1_050),
         MAX_CACHED_SESSIONS
     );
-    assert_eq!(churn_store.watermark_len(), 0);
     assert_eq!(churn_store.device_floor_len(), MAX_DEVICE_GENERATION_FLOORS);
 
     // Before the replay horizon elapses, unexpired device floors are retained.
@@ -8832,7 +8830,6 @@ fn offline_cache_floor_checkpoints_survive_restarts_and_reclaim_expired_floors()
     // snapshots are guaranteed expired so purge_expired safely reclaims all 4,096 expired floors.
     let after_horizon = 1_000 + MAX_OFFLINE_CACHE_TTL_SECS;
     assert_eq!(churn_store.purge_expired(after_horizon), 0);
-    assert_eq!(churn_store.watermark_len(), 0);
     assert_eq!(churn_store.device_floor_len(), 0);
 
     // Admitting fresh distinct devices after the replay horizon succeeds cleanly (no permanent cap).
@@ -9083,8 +9080,8 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
             .collect()
     };
 
-    // 1. Export filters strictly by tenant_id AND replay_horizon_secs > now_secs across both
-    //    device_generation_floors and highest_generations, and reports non-1 checkpoint_generation.
+    // 1. Export filters strictly by tenant_id AND replay_horizon_secs > now_secs across
+    //    device_generation_floors (both hydrated and admitted via put), and reports non-1 checkpoint_generation.
     let mut mixed_store = SessionCacheStore::new_ephemeral_unhydrated();
     let cp_a = build_verified_cp(
         &tenant_a,
@@ -9135,7 +9132,7 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
     )?;
     mixed_store.hydrate_floor_checkpoint(&cp_b, &exact_anchor(&cp_b), 1_500)?;
 
-    // Add three watermarks in highest_generations:
+    // Admit three device floors via put:
     // - tenant-a with replay_horizon == 2_000 (expired at now = 2_000)
     // - tenant-a with replay_horizon == 2_001 (live at now = 2_000)
     // - tenant-b with replay_horizon == 2_500 (other tenant, live)
@@ -9288,9 +9285,9 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
     cap_store.hydrate_floor_checkpoint(&full_cp_2, &exact_anchor(&full_cp_2), 2_000)?;
     assert_eq!(cap_store.device_floor_len(), MAX_DEVICE_GENERATION_FLOORS);
 
-    // 3. Hydrate and put exact boundary checks on active vs inactive highest_generations entries.
+    // 3. Hydrate and put exact boundary checks on active vs inactive device_generation_floors entries.
     // 3a. Active cached session whose replay_horizon <= now is still counted against cap and
-    //     retained in highest_generations during hydration.
+    //     retained in device_generation_floors during hydration.
     let mut active_store = SessionCacheStore::new_ephemeral_unhydrated();
     let act_sess = sample_session(
         "tenant-a",
@@ -9344,11 +9341,12 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
         &exact_anchor(&cp_one_past),
         past_act_horizon,
     )?;
-    assert_eq!(active_store.watermark_len(), 1);
+    assert_eq!(active_store.device_floor_len(), 2);
+    assert_eq!(active_store.highest_generation(&act_sess), Some(1));
 
-    // 3b. Inactive watermark: at now == horizon - 1 it counts against cap (4,096 + 1 fails);
+    // 3b. Inactive device floor: at now == horizon - 1 it counts against cap (4,096 + 1 fails);
     //     at now == horizon it is reclaimed cleanly so hydrating 4,096 new floors succeeds and
-    //     watermark_len drops to 0.
+    //     the expired device floor is dropped.
     let mut inactive_store = SessionCacheStore::new_ephemeral_unhydrated();
     let inact_sess = sample_session(
         "tenant-a",
@@ -9416,10 +9414,14 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
         &exact_anchor(&cp_4095_live),
         inact_horizon - 1,
     )?;
-    assert_eq!(keep_inact_store.watermark_len(), 1);
+    assert_eq!(
+        keep_inact_store.device_floor_len(),
+        MAX_DEVICE_GENERATION_FLOORS
+    );
+    assert_eq!(keep_inact_store.highest_generation(&inact_sess), Some(1));
 
     // At exact now == inact_horizon, put sees 4,095 live floors + 1 boundary-expired inactive
-    // watermark (total 4,096 -> at_device_bound == true), reclaims the expired watermark, and
+    // device floor (total 4,096 -> at_device_bound == true), reclaims the expired floor, and
     // admits the 4,096th distinct live device cleanly!
     let dev_4096 = sample_session(
         "tenant-a",
@@ -9440,17 +9442,21 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
         verify_cache_for_store(&c_4096, &keys_a, &crypto, &signers)?,
         inact_horizon,
     )?;
-    assert_eq!(keep_inact_store.watermark_len(), 1);
+    assert_eq!(
+        keep_inact_store.device_floor_len(),
+        MAX_DEVICE_GENERATION_FLOORS
+    );
+    assert_eq!(keep_inact_store.highest_generation(&inact_sess), None);
     assert_eq!(keep_inact_store.len(), 1);
 
-    // At exact now == inact_horizon, hydrate reclaims the expired inactive watermark and admits
+    // At exact now == inact_horizon, hydrate reclaims the expired inactive device floor and admits
     // 4,096 new live floors.
     inactive_store.hydrate_floor_checkpoint(
         &cp_4096_live,
         &exact_anchor(&cp_4096_live),
         inact_horizon,
     )?;
-    assert_eq!(inactive_store.watermark_len(), 0);
+    assert_eq!(inactive_store.highest_generation(&inact_sess), None);
     assert_eq!(
         inactive_store.device_floor_len(),
         MAX_DEVICE_GENERATION_FLOORS
@@ -10995,7 +11001,6 @@ fn cache_store_enforces_eager_per_device_floor_and_rejects_future_capture_skew()
         })
     );
     assert_eq!(store.len(), 0);
-    assert_eq!(store.watermark_len(), 0);
     assert_eq!(store.device_floor_len(), 0);
 
     // Exact boundary (captured_at_secs == now_secs) succeeds and eagerly records per-device floor 5.
@@ -11752,13 +11757,13 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
         },
     ];
 
-    // 1. Updating an already-tracked session at MAX_GENERATION_WATERMARKS must NOT trigger
-    //    unnecessary watermark compaction.
-    let mut wm_cap_store = SessionCacheStore::new_ephemeral_unhydrated();
+    // 1. Updating an already-tracked device at MAX_DEVICE_GENERATION_FLOORS must NOT trigger
+    //    unnecessary reclamation of unrelated expired device floors (kills `!contains_key` mutant).
+    let mut cap_update_store = SessionCacheStore::new_ephemeral_unhydrated();
     let active_sess = sample_session(
         "tenant-a",
         "alice",
-        "dev-wm-cap",
+        "dev-cap-active",
         "sess-active",
         HostClass::SingleUserWorkstation,
     )?;
@@ -11770,46 +11775,46 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
         1_000,
         3_600,
     )?;
-    wm_cap_store.put(
+    cap_update_store.put(
         verify_cache_for_store(&c0, &pub_keys, &crypto, &signers)?,
         1_000,
     )?;
-    for idx in 1..MAX_GENERATION_WATERMARKS {
+    for idx in 1..MAX_DEVICE_GENERATION_FLOORS {
         let s = sample_session(
             "tenant-a",
             "alice",
-            "dev-wm-cap",
-            &format!("sess-inact-{idx}"),
+            &format!("dev-cap-inact-{idx}"),
+            "sess-1",
             HostClass::SingleUserWorkstation,
         )?;
-        let c = OfflineCatalogCache::from_projection(
-            &s,
-            publisher.clone(),
-            (idx as u64) + 1,
-            vec![],
-            1_000,
-            3_600,
-        )?;
-        wm_cap_store.put(
+        let c = OfflineCatalogCache::from_projection(&s, publisher.clone(), 1, vec![], 1_000, 10)?;
+        cap_update_store.put(
             verify_cache_for_store(&c, &pub_keys, &crypto, &signers)?,
             1_000,
         )?;
-        assert!(wm_cap_store.purge_session(&s));
+        assert!(cap_update_store.purge_session(&s));
     }
-    assert_eq!(wm_cap_store.watermark_len(), MAX_GENERATION_WATERMARKS);
+    assert_eq!(
+        cap_update_store.device_floor_len(),
+        MAX_DEVICE_GENERATION_FLOORS
+    );
+    let after_cap_horizon = 1_000 + MAX_OFFLINE_CACHE_TTL_SECS + 10;
     let c_update = OfflineCatalogCache::from_projection(
         &active_sess,
         publisher.clone(),
-        (MAX_GENERATION_WATERMARKS as u64) + 1,
+        2,
         vec![],
-        1_010,
+        after_cap_horizon,
         3_600,
     )?;
-    wm_cap_store.put(
+    cap_update_store.put(
         verify_cache_for_store(&c_update, &pub_keys, &crypto, &signers)?,
-        1_010,
+        after_cap_horizon,
     )?;
-    assert_eq!(wm_cap_store.watermark_len(), MAX_GENERATION_WATERMARKS);
+    assert_eq!(
+        cap_update_store.device_floor_len(),
+        MAX_DEVICE_GENERATION_FLOORS
+    );
 
     // 2. Below MAX_DEVICE_GENERATION_FLOORS, admitting a new device does NOT eagerly reclaim
     //    unrelated expired device floors (reclamation runs only on capacity pressure or explicit purge).
@@ -11849,11 +11854,10 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
         after_exp_horizon,
     )?;
     assert_eq!(lazy_store.device_floor_len(), 2);
-    assert_eq!(lazy_store.watermark_len(), 2);
 
-    // 3. When device_generation_floors is full (needs_device_floor_slot && !needs_watermark_compaction),
-    //    reclamation retains active caches (even if elapsed) and unexpired inactive watermarks,
-    //    while dropping inactive watermarks whose replay_horizon_secs <= now_secs.
+    // 3. When device_generation_floors is full (needs_device_floor_slot), reclamation retains
+    //    active caches (even if elapsed) and unexpired inactive device floors, while dropping
+    //    inactive device floors whose replay_horizon_secs <= now_secs.
     let mut seed_store = SessionCacheStore::new_ephemeral_unhydrated();
     for idx in 0..(MAX_DEVICE_GENERATION_FLOORS - 3) {
         let s = sample_session(
@@ -11960,12 +11964,11 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
         pressure_store.device_floor_len(),
         MAX_DEVICE_GENERATION_FLOORS
     );
-    assert_eq!(pressure_store.watermark_len(), 3);
 
     // At boundary_now = 1_050 + MAX_OFFLINE_CACHE_TTL_SECS:
     // - hydrated floors (horizon 1_000 + MAX <= boundary_now) and s_inact_boundary (horizon == boundary_now) are reclaimed,
     // - s_active_old (still in self.caches, horizon 1_000 + MAX <= boundary_now) and s_inact_unexp (horizon 1_500 + MAX > boundary_now) are retained,
-    // - s_new is admitted -> watermark_len == 3, device_floor_len == 3.
+    // - s_new is admitted -> device_floor_len == 3.
     let boundary_now = 1_050 + MAX_OFFLINE_CACHE_TTL_SECS;
     let s_new = sample_session(
         "tenant-a",
@@ -11990,7 +11993,10 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
         )?,
         boundary_now,
     )?;
-    assert_eq!(pressure_store.watermark_len(), 3);
     assert_eq!(pressure_store.device_floor_len(), 3);
+    assert_eq!(pressure_store.highest_generation(&s_active_old), Some(1));
+    assert_eq!(pressure_store.highest_generation(&s_inact_unexp), Some(1));
+    assert_eq!(pressure_store.highest_generation(&s_inact_boundary), None);
+    assert_eq!(pressure_store.highest_generation(&s_new), Some(1));
     Ok(())
 }

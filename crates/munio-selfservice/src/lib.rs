@@ -72,11 +72,11 @@ pub use request::{
 };
 pub use session_cache::{
     CacheFloorCheckpoint, CacheFloorRecord, MAX_CACHED_SESSIONS, MAX_CHECKPOINT_AGE_SECS,
-    MAX_DEVICE_GENERATION_FLOORS, MAX_GENERATION_WATERMARKS, MAX_HYDRATED_TENANTS,
-    MAX_OFFLINE_CACHE_TTL_SECS, OfflineCatalogCache, SessionCacheStore,
-    SignedCacheFloorCheckpointEnvelope, SignedOfflineCatalogCacheEnvelope, TrustedCheckpointAnchor,
-    VerifiedCacheFloorCheckpoint, VerifiedOfflineCatalogCache,
-    encode_cache_floor_checkpoint_payload, encode_offline_cache_payload,
+    MAX_DEVICE_GENERATION_FLOORS, MAX_HYDRATED_TENANTS, MAX_OFFLINE_CACHE_TTL_SECS,
+    OfflineCatalogCache, SessionCacheStore, SignedCacheFloorCheckpointEnvelope,
+    SignedOfflineCatalogCacheEnvelope, TrustedCheckpointAnchor, VerifiedCacheFloorCheckpoint,
+    VerifiedOfflineCatalogCache, encode_cache_floor_checkpoint_payload,
+    encode_offline_cache_payload,
 };
 
 /// Fast deterministic chunked non-cryptographic mixer used solely to fold crate sources into the

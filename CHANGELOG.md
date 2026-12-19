@@ -83,7 +83,7 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     (`SessionCacheStore`, `VerifiedOfflineCatalogCache::from_authenticated_snapshot`,
     `SignedOfflineCatalogCacheEnvelope`) with bounded TTL, zero future capture-time skew
     (`captured_at_secs <= now_secs`), eager per-`(tenant, user, device)` running-maximum publisher
-    generation anti-rollback floors (`CacheRollbackDetected`) consistent across compaction and
+    generation anti-rollback floors (`CacheRollbackDetected`) consistent across purges and
     persistence, fail-closed default restart hydration (`SessionCacheStore::new()` / `Default`
     require `hydrate_floor_checkpoint` anchored to a `TrustedCheckpointAnchor` policy and signed by
     purpose-separated `CacheCheckpointAuthority` within `MAX_CHECKPOINT_AGE_SECS`; ephemeral
