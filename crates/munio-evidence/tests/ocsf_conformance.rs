@@ -430,6 +430,16 @@ fn unmapped_string<'a>(event: &'a JsonValue, key: &str) -> Option<&'a str> {
     }
 }
 
+fn unmapped_keys(event: &JsonValue) -> Result<BTreeSet<&str>, &'static str> {
+    let JsonValue::Object(ev) = event else {
+        return Err("projected OCSF event must be a JSON object");
+    };
+    let Some(JsonValue::Object(unmapped)) = ev.get("unmapped") else {
+        return Err("projected OCSF event missing unmapped JSON object");
+    };
+    Ok(unmapped.keys().map(String::as_str).collect())
+}
+
 struct AcceptAllVerifier;
 
 impl EvidenceSignatureVerifier for AcceptAllVerifier {
@@ -590,8 +600,16 @@ fn projected_compliance_inventory_and_vulnerability_events_conform_to_ocsf_1_10_
         Some("authenticated")
     );
     assert_eq!(
-        unmapped_string(ev_imp, "munio_original_signature_status"),
-        None
+        unmapped_keys(ev_imp)?,
+        BTreeSet::from([
+            "check",
+            "mappings",
+            "munio_verification_state",
+            "observation",
+            "policy_revision_digest",
+            "result",
+            "subject",
+        ])
     );
 
     Ok(())
