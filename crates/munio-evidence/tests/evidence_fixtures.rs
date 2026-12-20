@@ -157,18 +157,6 @@ const FIXTURES: &[FixtureCase] = &[
         expected_code: Some("unsupported_version"),
         payload: "{\"schema_version\":\"\",\"record_id\":\"rec-fixture-inv\",\"tenant_id\":\"tenant-fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-agent\",\"origin\":\"native\",\"import_ref\":null,\"recovery_generation\":3},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-agent-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:4444444444444444444444444444444444444444444444444444444444444444\"},\"subject\":{\"kind\":\"asset\",\"id\":\"asset-fixture-01\"},\"profile\":\"inventory-observation\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-12-01T00:00:00Z\"},\"inventory_schema_version\":\"0.2\",\"snapshot_digest\":\"sha256:6666666666666666666666666666666666666666666666666666666666666666\",\"result\":{\"status\":\"collected\"}}",
     },
-    FixtureCase {
-        name: "reject_legacy_source_object",
-        expect_accept: false,
-        expected_code: Some("schema_violation"),
-        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"rec-imported-02\",\"tenant_id\":\"tenant-fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-connector\",\"origin\":\"imported\",\"import_ref\":\"import-receipt-02\"},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-importer-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},\"subject\":{\"kind\":\"asset\",\"id\":\"asset-fixture-01\"},\"profile\":\"compliance-assessment\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-12-01T00:00:00Z\"},\"result\":{\"status\":\"pass\",\"status_id\":1},\"policy_revision_digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"check\":{\"check_id\":\"chk-fixture\",\"pack_id\":\"fixture-pack\",\"pack_version\":\"0.2.0\"},\"mappings\":[],\"import_provenance\":{\"imported_at\":\"2026-12-01T01:00:00Z\",\"importer\":\"server-connector:evidence-import\",\"source_contract_version\":\"0.2\",\"original_signature_check\":\"unverifiable\"},\"legacy_source\":{\"contract_version\":\"0.1\"}}",
-    },
-    FixtureCase {
-        name: "reject_legacy_record_id_prefix",
-        expect_accept: false,
-        expected_code: Some("schema_violation"),
-        payload: "{\"schema_version\":\"0.2\",\"record_id\":\"legacy-sha256:eed725601dbaccc7827fdb9e640939178ef94f1ab5040adc7bd9f2f436b687c9\",\"tenant_id\":\"tenant-fixture\",\"authority\":{\"source\":\"server\",\"executed_via\":\"server-agent\",\"origin\":\"native\",\"import_ref\":null},\"critical_extensions\":[],\"signature\":{\"signer\":\"fixture-agent-01\",\"algorithm\":\"fixture-alg\",\"digest\":\"sha256:4444444444444444444444444444444444444444444444444444444444444444\"},\"subject\":{\"kind\":\"asset\",\"id\":\"asset-fixture-01\"},\"profile\":\"inventory-observation\",\"observation\":{\"method\":\"agent\",\"collected_at\":\"2026-12-01T00:00:00Z\"},\"inventory_schema_version\":\"0.2\",\"snapshot_digest\":\"sha256:6666666666666666666666666666666666666666666666666666666666666666\",\"result\":{\"status\":\"collected\"}}",
-    },
 ];
 
 fn fixture_by_name(name: &str) -> Result<&'static FixtureCase, Box<dyn std::error::Error>> {
@@ -569,7 +557,7 @@ fn dispatch_execution_boundary_and_imported_rules_fail_closed()
         }),
         Err(EvidenceError::SchemaViolation {
             field: "import_provenance.original_signature_check",
-            detail: "cannot claim verified original signature without embedded original bytes",
+            detail: "verified original signatures are not supported for imported 0.2 records",
         })
     );
     assert_eq!(
@@ -1347,11 +1335,8 @@ impl KeyedTestBackend {
 }
 
 impl SignatureVerificationBackend for KeyedTestBackend {
-    fn canonical_key_identity<'a>(
-        &self,
-        key: &'a PinnedSignerKey,
-    ) -> Result<std::borrow::Cow<'a, [u8]>, SignaturePolicyError> {
-        Ok(std::borrow::Cow::Borrowed(key.public_key()))
+    fn validate_public_key(&self, _key: &PinnedSignerKey) -> Result<(), SignaturePolicyError> {
+        Ok(())
     }
 
     fn verify(
@@ -1474,17 +1459,14 @@ fn pinned_signature_policy_config_validation_and_error_display()
         })
     );
 
-    // Backend canonical_key_identity validation: empty or invalid canonical identities fail closed.
+    // Backend validate_public_key enforcement: empty or invalid key encodings fail closed.
     struct StrictKeyBackend;
     impl SignatureVerificationBackend for StrictKeyBackend {
-        fn canonical_key_identity<'a>(
-            &self,
-            key: &'a PinnedSignerKey,
-        ) -> Result<std::borrow::Cow<'a, [u8]>, SignaturePolicyError> {
+        fn validate_public_key(&self, key: &PinnedSignerKey) -> Result<(), SignaturePolicyError> {
             match key.public_key() {
-                [0x00, rest @ ..] => Ok(std::borrow::Cow::Borrowed(rest)),
+                [0x00] => Err(SignaturePolicyError::EmptyPublicKey),
                 [0xFF, ..] => Err(SignaturePolicyError::InvalidPublicKey),
-                _ => Ok(std::borrow::Cow::Borrowed(key.public_key())),
+                _ => Ok(()),
             }
         }
 

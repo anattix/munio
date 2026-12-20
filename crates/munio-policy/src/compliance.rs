@@ -4605,7 +4605,6 @@ mod tests {
         evidence_outer_signing_payload, status_from_status_id, validate_evidence_schema_bytes,
         verify_evidence_authenticated,
     };
-    use std::borrow::Cow;
 
     struct AllowAllRevocationChecker;
 
@@ -4877,11 +4876,8 @@ mod tests {
     }
 
     impl SignatureVerificationBackend for KeyedEvidenceBackend {
-        fn canonical_key_identity<'a>(
-            &self,
-            key: &'a PinnedSignerKey,
-        ) -> Result<Cow<'a, [u8]>, SignaturePolicyError> {
-            Ok(Cow::Borrowed(key.public_key()))
+        fn validate_public_key(&self, _key: &PinnedSignerKey) -> Result<(), SignaturePolicyError> {
+            Ok(())
         }
 
         fn verify(

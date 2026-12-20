@@ -2055,38 +2055,124 @@ mod tests {
 
     #[test]
     fn fit_within_budget_truncates_unmapped_and_degrades_deterministically() {
-        // Build a compliance record with two large preserved unmapped fields
-        // (`subject` and `policy_revision_digest`).
-        let mut res = BTreeMap::new();
-        res.insert("status_id".to_string(), JsonValue::Int(3));
-        let mut subj = BTreeMap::new();
-        subj.insert("kind".to_string(), JsonValue::String("asset".to_string()));
-        subj.insert("id".to_string(), JsonValue::String("a-1".to_string()));
-        subj.insert("blob".to_string(), JsonValue::String("x".repeat(400)));
-        let mut policy_rev = BTreeMap::new();
-        policy_rev.insert(
-            "items".to_string(),
-            JsonValue::Array((0..60).map(JsonValue::Int).collect()),
-        );
-        let mut rec = BTreeMap::new();
-        rec.insert(
-            "record_id".to_string(),
-            JsonValue::String("rec-b".to_string()),
-        );
-        rec.insert(
-            "tenant_id".to_string(),
-            JsonValue::String("ten-b".to_string()),
-        );
-        rec.insert("observation".to_string(), valid_obs());
-        rec.insert("result".to_string(), JsonValue::Object(res));
-        rec.insert("subject".to_string(), JsonValue::Object(subj));
-        rec.insert(
-            "policy_revision_digest".to_string(),
-            JsonValue::Object(policy_rev),
-        );
-        let ev = make_validated(
-            EvidenceProfile::ComplianceAssessment,
-            JsonValue::Object(rec),
+        let make_valid_compliance_record = |record_id: &str,
+                                            tenant_id: &str,
+                                            subject_extras: Vec<(&str, JsonValue)>,
+                                            check_extras: Vec<(&str, JsonValue)>|
+         -> SchemaValidatedEvidence {
+            let mut authority = BTreeMap::new();
+            authority.insert(
+                "source".to_string(),
+                JsonValue::String("server".to_string()),
+            );
+            authority.insert(
+                "executed_via".to_string(),
+                JsonValue::String("server-agent".to_string()),
+            );
+            authority.insert(
+                "origin".to_string(),
+                JsonValue::String("native".to_string()),
+            );
+            authority.insert("import_ref".to_string(), JsonValue::Null);
+
+            let mut sig = BTreeMap::new();
+            sig.insert(
+                "signer".to_string(),
+                JsonValue::String("agent-01".to_string()),
+            );
+            sig.insert(
+                "algorithm".to_string(),
+                JsonValue::String("ml-dsa-65".to_string()),
+            );
+            sig.insert(
+                "digest".to_string(),
+                JsonValue::String(
+                    "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                        .to_string(),
+                ),
+            );
+
+            let mut subj = BTreeMap::new();
+            subj.insert("kind".to_string(), JsonValue::String("asset".to_string()));
+            subj.insert("id".to_string(), JsonValue::String("a-1".to_string()));
+            for (k, v) in subject_extras {
+                subj.insert(k.to_string(), v);
+            }
+
+            let mut res = BTreeMap::new();
+            res.insert("status".to_string(), JsonValue::String("fail".to_string()));
+            res.insert("status_id".to_string(), JsonValue::Int(3));
+
+            let mut chk = BTreeMap::new();
+            chk.insert(
+                "check_id".to_string(),
+                JsonValue::String("chk-1".to_string()),
+            );
+            chk.insert(
+                "pack_id".to_string(),
+                JsonValue::String("pack-1".to_string()),
+            );
+            chk.insert(
+                "pack_version".to_string(),
+                JsonValue::String("0.2.0".to_string()),
+            );
+            for (k, v) in check_extras {
+                chk.insert(k.to_string(), v);
+            }
+
+            let mut rec = BTreeMap::new();
+            rec.insert(
+                "schema_version".to_string(),
+                JsonValue::String("0.2".to_string()),
+            );
+            rec.insert(
+                "record_id".to_string(),
+                JsonValue::String(record_id.to_string()),
+            );
+            rec.insert(
+                "tenant_id".to_string(),
+                JsonValue::String(tenant_id.to_string()),
+            );
+            rec.insert("authority".to_string(), JsonValue::Object(authority));
+            rec.insert("critical_extensions".to_string(), JsonValue::Array(vec![]));
+            rec.insert("signature".to_string(), JsonValue::Object(sig));
+            rec.insert("subject".to_string(), JsonValue::Object(subj));
+            rec.insert(
+                "profile".to_string(),
+                JsonValue::String("compliance-assessment".to_string()),
+            );
+            rec.insert("observation".to_string(), valid_obs());
+            rec.insert("result".to_string(), JsonValue::Object(res));
+            rec.insert(
+                "policy_revision_digest".to_string(),
+                JsonValue::String(
+                    "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+                        .to_string(),
+                ),
+            );
+            rec.insert("check".to_string(), JsonValue::Object(chk));
+            rec.insert("mappings".to_string(), JsonValue::Array(vec![]));
+
+            let raw_ok = JsonValue::Object(rec).to_canonical_string();
+            assert!(raw_ok.is_ok());
+            let raw = raw_ok.unwrap_or_default();
+            let validated = crate::verifier::validate_evidence_schema_bytes(raw.as_bytes());
+            assert!(validated.is_ok());
+            validated.unwrap_or_else(|_| {
+                make_validated(EvidenceProfile::ComplianceAssessment, JsonValue::Null)
+            })
+        };
+
+        // Build a schema-valid canonical 0.2 compliance record with two large preserved unmapped
+        // fields (`subject` with a 400-byte extra member and `check` with a 60-element array).
+        let ev = make_valid_compliance_record(
+            "rec-b",
+            "ten-b",
+            vec![("blob", JsonValue::String("x".repeat(400)))],
+            vec![(
+                "items",
+                JsonValue::Array((0..60).map(JsonValue::Int).collect()),
+            )],
         );
 
         // 1. Tight string-byte budget truncates `subject` (400-byte blob) while keeping event intact.
@@ -2109,14 +2195,10 @@ mod tests {
         {
             assert!(unm.contains_key("munio_verification_state"));
             assert!(unm.get("subject").is_some_and(is_truncation_sentinel));
-            assert!(
-                !unm.get("policy_revision_digest")
-                    .is_some_and(is_truncation_sentinel)
-            );
+            assert!(!unm.get("check").is_some_and(is_truncation_sentinel));
         }
 
-        // 2. Tight node budget truncates `policy_revision_digest` (60-element array) while keeping
-        //    `subject` intact.
+        // 2. Tight node budget truncates `check` (60-element array) while keeping `subject` intact.
         let mut proj_nodes = project_to_ocsf(&ev);
         let target_nodes = full_usage.nodes - 30;
         assert!(
@@ -2125,49 +2207,54 @@ mod tests {
                 .is_ok()
         );
         assert!(proj_nodes.event.is_some());
-        assert_eq!(
-            proj_nodes.manifest.truncated_unmapped_fields,
-            vec!["policy_revision_digest"]
-        );
+        assert_eq!(proj_nodes.manifest.truncated_unmapped_fields, vec!["check"]);
         let post_nodes = measure_json_budget(&proj_nodes.to_json_object());
         assert!(post_nodes.fits(target_nodes, full_usage.string_bytes + 1000));
+        if let Some(JsonValue::Object(ev_obj)) = &proj_nodes.event
+            && let Some(JsonValue::Object(unm)) = ev_obj.get("unmapped")
+        {
+            assert!(unm.get("check").is_some_and(is_truncation_sentinel));
+            assert!(!unm.get("subject").is_some_and(is_truncation_sentinel));
+        }
 
         // 3. Equal-savings tie-break picks lexicographically smaller key
-        //    (`policy_revision_digest` before `subject`).
-        let mut tie_rec = BTreeMap::new();
-        tie_rec.insert(
-            "record_id".to_string(),
-            JsonValue::String("rec-tie".to_string()),
-        );
-        tie_rec.insert(
-            "tenant_id".to_string(),
-            JsonValue::String("ten-tie".to_string()),
-        );
-        tie_rec.insert("observation".to_string(), valid_obs());
-        tie_rec.insert("subject".to_string(), JsonValue::String("s".repeat(300)));
-        tie_rec.insert(
-            "policy_revision_digest".to_string(),
-            JsonValue::String("a".repeat(300)),
-        );
-        let tie_ev = make_validated(
-            EvidenceProfile::ComplianceAssessment,
-            JsonValue::Object(tie_rec),
+        //    (`check` before `subject`) when both preserved unmapped entries have identical
+        //    `(nodes, string_bytes)` budgets on a schema-valid canonical 0.2 record.
+        //    Base budgets:
+        //      check:   4 nodes (object + 3 strings), 43 string bytes
+        //      subject: 3 nodes (object + 2 strings), 14 string bytes
+        //    Adding 1 extra member (`p`, 300B -> +1 node, +301B) to `check` yields 5 nodes, 344B.
+        //    Adding 2 extra members (`p1`, 0B -> +1 node, +2B; `p2`, 326B -> +1 node, +328B) to
+        //    `subject` yields 5 nodes, 344B.
+        let tie_ev = make_valid_compliance_record(
+            "rec-tie",
+            "ten-tie",
+            vec![
+                ("p1", JsonValue::String(String::new())),
+                ("p2", JsonValue::String("b".repeat(326))),
+            ],
+            vec![("p", JsonValue::String("a".repeat(300)))],
         );
         let mut proj_tie = project_to_ocsf(&tie_ev);
+        if let Some(JsonValue::Object(ev_obj)) = &proj_tie.event
+            && let Some(JsonValue::Object(unm)) = ev_obj.get("unmapped")
+        {
+            let chk_u = unm.get("check").map(measure_json_budget);
+            let sub_u = unm.get("subject").map(measure_json_budget);
+            assert!(chk_u.is_some());
+            assert_eq!(chk_u, sub_u);
+        }
         let tie_usage = measure_json_budget(&proj_tie.to_json_object());
         assert!(
             proj_tie
                 .fit_within_budget(tie_usage.nodes + 100, tie_usage.string_bytes - 100)
                 .is_ok()
         );
-        assert_eq!(
-            proj_tie.manifest.truncated_unmapped_fields,
-            vec!["policy_revision_digest"]
-        );
+        assert_eq!(proj_tie.manifest.truncated_unmapped_fields, vec!["check"]);
 
         // 4. Budget smaller than base OCSF event degrades cleanly to native_only with full key set.
         let mut proj_degrade = project_to_ocsf(&ev);
-        assert!(proj_degrade.fit_within_budget(30, 500).is_ok());
+        assert!(proj_degrade.fit_within_budget(40, 600).is_ok());
         assert!(proj_degrade.event.is_none());
         assert_eq!(proj_degrade.manifest.class_uid, None);
         assert!(proj_degrade.manifest.native_only_reason.is_some());
@@ -2175,7 +2262,7 @@ mod tests {
         assert_eq!(proj_degrade.manifest.unprojected_native_fields_omitted, 0);
         assert_disjoint_complete_partition(ev.record(), &proj_degrade.manifest);
         let degraded_json = proj_degrade.to_json_object();
-        assert!(measure_json_budget(&degraded_json).fits(30, 500));
+        assert!(measure_json_budget(&degraded_json).fits(40, 600));
         if let JsonValue::Object(ref map) = degraded_json {
             assert!(!map.contains_key("unprojected_native_fields_truncated"));
             assert!(!map.contains_key("unprojected_native_fields_omitted"));

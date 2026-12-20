@@ -5,16 +5,6 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 
 ## [Unreleased]
 
-### Removed
-- **Pre-release `0.1` evidence compatibility layer (`munio-contracts`, `munio-evidence`, `munio-cli`):**
-  Removed the unused pre-release `0.1` compliance evidence parser, `legacy_source` adaptation
-  pipeline, `LEGACY_RECORD_ID_DIGEST_PROFILE` / `DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256*`
-  domain constants, historical `SignatureContext` / `SignatureKeyNamespace` variants, OCSF
-  `munio_original_signature_status` / top-level `asset` preservation, and CLI `branch` /
-  `raw_sha256` / `unmapped_legacy_fields` fields. Evidence verification and OCSF projection now
-  accept canonical Evidence `0.2` records exclusively and fail closed on unversioned payloads,
-  non-`0.2` versions, `legacy_source` members, and `legacy-sha256:` identifiers.
-
 ### Changed
 - **Breaking trait addition (`munio-approver-verify`):** Added required method
   `ReplayStore::is_exact_pair_consumed(&self, key: &ReplayKey) -> Result<bool, ApproverError>` so
@@ -950,6 +940,16 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `[coverage.core_decisions]` targets in `ci/gates.toml`.
 
 ### Removed
+- **Breaking removal (`munio-contracts`, `munio-evidence`, `munio-cli`):** Removed the unused
+  pre-release `0.1` compliance evidence parser and adaptation pipeline, including
+  `LEGACY_RECORD_ID_DIGEST_PROFILE` and `DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256*` in
+  `munio-contracts`, `LEGACY_SCHEMA_VERSION`, historical `SignatureContext` /
+  `SignatureKeyNamespace` / `SignaturePolicyError` variants, `SchemaValidatedEvidence` legacy
+  accessors, `SignatureVerificationBackend::canonical_key_identity` (replaced by
+  `SignatureVerificationBackend::validate_public_key`), OCSF `munio_original_signature_status`
+  and top-level `asset` preservation, and CLI `branch` / `raw_sha256` / `unmapped_legacy_fields`
+  fields. Evidence verification and OCSF projection now accept canonical Evidence `0.2` records
+  exclusively and fail closed on unversioned payloads and non-`0.2` schema versions.
 - Removed reviewer-specific identifiers and numeric score fields from the public gatekeeper
   evidence schema (`ADR-0002-A1`).
 - Removed `PayloadClass`, `ClearZeroize`, `Clear`, `PayloadClassification`, `Sealed`,

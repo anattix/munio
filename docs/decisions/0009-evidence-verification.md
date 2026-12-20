@@ -56,13 +56,18 @@ munio self evidence verify [--schema-only] [--ocsf] [--] <path|->
   allowed algorithm and public key.
 - Domain-tag framing is enforced directly on `signing_payload`: `SignatureContext::OuterRecord`
   requires a non-empty body prefixed by `DOMAIN_EVIDENCE_OUTER_SIGNING_V1`.
-- `SignatureVerificationBackend::canonical_key_identity` is a required trait method with no default
-  implementation so every backend explicitly validates or normalizes public key encodings at
-  registration time (rejecting malformed, non-canonical, or empty keys with
+- `SignatureVerificationBackend::validate_public_key` is a required trait method with no default
+  implementation so every backend explicitly validates public key encodings at registration time
+  (rejecting malformed, non-canonical, or empty keys with
   `SignaturePolicyError::InvalidPublicKey` or `SignaturePolicyError::EmptyPublicKey`).
 - Duplicate `(context, signer)` registrations fail closed with
   `SignaturePolicyError::DuplicateBinding`, and algorithm relabelling fails closed with
   `EvidenceError::SignatureVerificationFailed`.
+- For imported canonical `0.2` records (`authority.origin == "imported"`),
+  `import_provenance.source_contract_version` must be `"0.2"` and
+  `import_provenance.original_signature_check` accepts `"unverifiable"` only; `"failed"` fails
+  closed with `EvidenceError::OriginalSignatureFailed`, while `"verified"` and any other value
+  fail closed with `EvidenceError::SchemaViolation`.
 
 ### 3. Diagnostic-Code Naming Convention
 

@@ -1,6 +1,5 @@
 //! Canonical Evidence 0.2 five-profile schema validator and authenticated signature verifier.
 
-use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -222,7 +221,7 @@ pub enum SignaturePolicyError {
     InvalidSigner,
     /// Algorithm identifier is empty or malformed.
     InvalidAlgorithm,
-    /// Public key byte slice is empty, or the backend returned an empty canonical key identity.
+    /// Public key byte slice is empty.
     EmptyPublicKey,
     /// Backend rejected the public key encoding as invalid or non-canonical.
     InvalidPublicKey,
@@ -262,29 +261,23 @@ impl core::error::Error for SignaturePolicyError {}
 /// resolving a `(SignatureContext, signer)` policy binding and enforcing algorithm pinning and
 /// inline signature digest consistency.
 ///
-/// Every backend **must** explicitly define both [`canonical_key_identity`](Self::canonical_key_identity)
-/// and [`verify`](Self::verify); there is no default key-identity implementation, so a backend
-/// cannot silently inherit byte-exact comparison when its verifier accepts alternate encodings of
-/// the same cryptographic key.
+/// Every backend **must** explicitly define both [`validate_public_key`](Self::validate_public_key)
+/// and [`verify`](Self::verify); there is no default key-validation implementation, so a backend
+/// cannot silently skip validating public key material at registration time.
 ///
 /// Implementing both methods compiles cleanly:
 ///
 /// ```
-/// use std::borrow::Cow;
-///
 /// use munio_evidence::verifier::{
 ///     EvidenceError, PinnedSignerKey, SignatureContext, SignatureEnvelope, SignaturePolicyError,
 ///     SignatureVerificationBackend,
 /// };
 ///
-/// struct ExplicitIdentityContract;
+/// struct ExplicitValidationContract;
 ///
-/// impl SignatureVerificationBackend for ExplicitIdentityContract {
-///     fn canonical_key_identity<'a>(
-///         &self,
-///         key: &'a PinnedSignerKey,
-///     ) -> Result<Cow<'a, [u8]>, SignaturePolicyError> {
-///         Ok(Cow::Borrowed(key.public_key()))
+/// impl SignatureVerificationBackend for ExplicitValidationContract {
+///     fn validate_public_key(&self, _key: &PinnedSignerKey) -> Result<(), SignaturePolicyError> {
+///         Ok(())
 ///     }
 ///
 ///     fn verify(
@@ -299,10 +292,10 @@ impl core::error::Error for SignaturePolicyError {}
 ///     }
 /// }
 ///
-/// let _ = ExplicitIdentityContract;
+/// let _ = ExplicitValidationContract;
 /// ```
 ///
-/// Omitting [`canonical_key_identity`](Self::canonical_key_identity) fails to compile (`E0046`):
+/// Omitting [`validate_public_key`](Self::validate_public_key) fails to compile (`E0046`):
 ///
 /// ```compile_fail,E0046
 /// use munio_evidence::verifier::{
@@ -310,9 +303,9 @@ impl core::error::Error for SignaturePolicyError {}
 ///     SignatureVerificationBackend,
 /// };
 ///
-/// struct MissingIdentityContract;
+/// struct MissingValidationContract;
 ///
-/// impl SignatureVerificationBackend for MissingIdentityContract {
+/// impl SignatureVerificationBackend for MissingValidationContract {
 ///     fn verify(
 ///         &self,
 ///         context: SignatureContext,
@@ -326,33 +319,21 @@ impl core::error::Error for SignaturePolicyError {}
 /// }
 /// ```
 pub trait SignatureVerificationBackend {
-    /// Return a canonical non-empty byte identity for `key`, validating the key encoding at
-    /// registration time inside [`PinnedSignaturePolicy`].
+    /// Validate `key`'s algorithm/public-key wire encoding at registration time inside
+    /// [`PinnedSignaturePolicy`].
     ///
-    /// This method is required so every backend makes an explicit key-validation decision:
-    /// - Backends whose verifier accepts only a single canonical wire encoding per public key may
-    ///   validate the encoding (rejecting malformed or non-canonical keys with
-    ///   [`SignaturePolicyError::InvalidPublicKey`]) and return `Ok(Cow::Borrowed(key.public_key()))`.
-    /// - Backends whose cryptographic verifier accepts multiple byte encodings for the same key
-    ///   (for example compressed versus uncompressed points or alternate DER/raw forms) must
-    ///   normalize equivalent encodings to a single canonical byte sequence, or reject
-    ///   non-canonical encodings with [`SignaturePolicyError::InvalidPublicKey`].
+    /// This method is required so every backend makes an explicit key-validation decision and
+    /// rejects malformed, unsupported, or non-canonical public key encodings with
+    /// [`SignaturePolicyError::InvalidPublicKey`] before registration succeeds.
     ///
     /// # Errors
     ///
     /// Return [`SignaturePolicyError`] (such as [`SignaturePolicyError::InvalidPublicKey`] or
-    /// [`SignaturePolicyError::EmptyPublicKey`]) when a canonical identity cannot be derived.
-    fn canonical_key_identity<'a>(
-        &self,
-        key: &'a PinnedSignerKey,
-    ) -> Result<Cow<'a, [u8]>, SignaturePolicyError>;
+    /// [`SignaturePolicyError::EmptyPublicKey`]) when `key` is invalid for this backend.
+    fn validate_public_key(&self, key: &PinnedSignerKey) -> Result<(), SignaturePolicyError>;
 
     /// Verify `signature` over `signing_payload` using the policy-pinned `pinned` algorithm and
     /// public key.
-    ///
-    /// `verify` must remain consistent with [`canonical_key_identity`](Self::canonical_key_identity):
-    /// two keys that verify the same signatures under this backend must map to the same canonical
-    /// identity (or the non-canonical encoding must be rejected at registration time).
     ///
     /// When `signature.value` is present, [`PinnedSignaturePolicy`] decodes and digest-checks it
     /// beforehand and passes the raw bytes in `inline_signature_bytes`. Detached signatures pass
@@ -382,7 +363,7 @@ pub trait SignatureVerificationBackend {
 /// - Domain-tag framing is enforced directly on `signing_payload`: [`SignatureContext::OuterRecord`]
 ///   requires a non-empty body prefixed by [`DOMAIN_EVIDENCE_OUTER_SIGNING_V1`].
 /// - Key encoding validation runs at registration time through
-///   [`SignatureVerificationBackend::canonical_key_identity`], rejecting malformed or empty public
+///   [`SignatureVerificationBackend::validate_public_key`], rejecting malformed or empty public
 ///   key material before any verification attempt.
 /// - `signature.algorithm` must exactly match the pinned algorithm for `(context, signer)`,
 ///   rejecting algorithm relabelling with [`EvidenceError::SignatureVerificationFailed`].
@@ -415,14 +396,14 @@ impl<B: SignatureVerificationBackend> PinnedSignaturePolicy<B> {
     /// Register a pinned `(algorithm, public_key)` binding for `(context, signer)`.
     ///
     /// Public key material is validated through
-    /// [`SignatureVerificationBackend::canonical_key_identity`] before registration.
+    /// [`SignatureVerificationBackend::validate_public_key`] before registration.
     ///
     /// # Errors
     ///
     /// Returns [`SignaturePolicyError::InvalidSigner`] for invalid signer tokens,
     /// [`SignaturePolicyError::InvalidPublicKey`] or [`SignaturePolicyError::EmptyPublicKey`] if
-    /// the backend rejects the key or returns an empty canonical identity, or
-    /// [`SignaturePolicyError::DuplicateBinding`] if `(context, signer)` is already registered.
+    /// the backend rejects the key, or [`SignaturePolicyError::DuplicateBinding`] if
+    /// `(context, signer)` is already registered.
     pub fn register(
         &mut self,
         context: SignatureContext,
@@ -433,10 +414,7 @@ impl<B: SignatureVerificationBackend> PinnedSignaturePolicy<B> {
         validate_token_value(&signer, "signature.signer")
             .map_err(|_| SignaturePolicyError::InvalidSigner)?;
 
-        let canonical_key_id = self.backend.canonical_key_identity(&key)?;
-        if canonical_key_id.is_empty() {
-            return Err(SignaturePolicyError::EmptyPublicKey);
-        }
+        self.backend.validate_public_key(&key)?;
 
         if self
             .bindings
@@ -1043,15 +1021,7 @@ pub fn verify_evidence_authenticated(
         return Err(EvidenceError::NotAnObject);
     };
 
-    let outer_sig = extract_signature_envelope(
-        obj,
-        "signature",
-        "signature",
-        "signature.signer",
-        "signature.algorithm",
-        "signature.digest",
-        "signature.value",
-    )?;
+    let outer_sig = extract_signature_envelope(obj)?;
     let outer_payload = evidence_outer_signing_payload(&validated.record)?;
     verifier
         .verify_signature(SignatureContext::OuterRecord, &outer_payload, &outer_sig)
@@ -1173,31 +1143,18 @@ fn canonical_v02_outer_signing_payload(
 
 fn extract_signature_envelope(
     parent: &BTreeMap<String, JsonValue>,
-    key: &'static str,
-    sig_path: &'static str,
-    signer_path: &'static str,
-    alg_path: &'static str,
-    digest_path: &'static str,
-    value_path: &'static str,
 ) -> Result<SignatureEnvelope, EvidenceError> {
-    let sig = require_obj(parent, key)?;
-    validate_signature_obj(
-        sig,
-        sig_path,
-        signer_path,
-        alg_path,
-        digest_path,
-        value_path,
-    )?;
-    let signer = require_token(sig, signer_path, "signer")?.to_string();
-    let algorithm = require_token(sig, alg_path, "algorithm")?.to_string();
-    let digest = require_digest_token(sig, digest_path, "digest")?.to_string();
+    let sig = require_obj(parent, "signature")?;
+    validate_signature_obj(sig)?;
+    let signer = require_token(sig, "signature.signer", "signer")?.to_string();
+    let algorithm = require_token(sig, "signature.algorithm", "algorithm")?.to_string();
+    let digest = require_digest_token(sig, "signature.digest", "digest")?.to_string();
     let value = match sig.get("value") {
         None => None,
         Some(JsonValue::String(raw)) => Some(raw.clone()),
         Some(_) => {
             return Err(EvidenceError::SchemaViolation {
-                field: value_path,
+                field: "signature.value",
                 detail: "expected standard Base64 JSON string",
             });
         }
@@ -1484,34 +1441,27 @@ fn require_array<'a>(
     }
 }
 
-fn validate_signature_obj(
-    sig: &BTreeMap<String, JsonValue>,
-    sig_path: &'static str,
-    signer_path: &'static str,
-    alg_path: &'static str,
-    digest_path: &'static str,
-    value_path: &'static str,
-) -> Result<(), EvidenceError> {
+fn validate_signature_obj(sig: &BTreeMap<String, JsonValue>) -> Result<(), EvidenceError> {
     for key in sig.keys() {
         if !ALLOWED_SIGNATURE_KEYS.contains(&key.as_str()) {
             return Err(EvidenceError::SchemaViolation {
-                field: sig_path,
+                field: "signature",
                 detail: "signature object contains unknown member",
             });
         }
     }
-    let _ = require_token(sig, signer_path, "signer")?;
-    let _ = require_token(sig, alg_path, "algorithm")?;
-    let digest = require_digest_token(sig, digest_path, "digest")?;
+    let _ = require_token(sig, "signature.signer", "signer")?;
+    let _ = require_token(sig, "signature.algorithm", "algorithm")?;
+    let digest = require_digest_token(sig, "signature.digest", "digest")?;
     if let Some(val) = sig.get("value") {
         let JsonValue::String(s) = val else {
             return Err(EvidenceError::SchemaViolation {
-                field: value_path,
+                field: "signature.value",
                 detail: "expected standard Base64 JSON string",
             });
         };
-        let decoded = validate_signature_value(s, value_path)?;
-        validate_inline_signature_digest(digest, &decoded, digest_path)?;
+        let decoded = validate_signature_value(s, "signature.value")?;
+        validate_inline_signature_digest(digest, &decoded, "signature.digest")?;
     }
     Ok(())
 }
@@ -1543,19 +1493,7 @@ fn verify_v02(
     obj: &BTreeMap<String, JsonValue>,
     full_value: &JsonValue,
 ) -> Result<SchemaValidatedEvidence, EvidenceError> {
-    if obj.contains_key("legacy_source") {
-        return Err(EvidenceError::SchemaViolation {
-            field: "legacy_source",
-            detail: "legacy_source is not supported in canonical 0.2 records",
-        });
-    }
     let record_id = require_token(obj, "record_id", "record_id")?;
-    if record_id.starts_with("legacy-sha256:") {
-        return Err(EvidenceError::SchemaViolation {
-            field: "record_id",
-            detail: "legacy-sha256: record_id prefix is forbidden",
-        });
-    }
     let tenant_id = require_token(obj, "tenant_id", "tenant_id")?;
 
     // Validate authority block
@@ -1595,14 +1533,7 @@ fn verify_v02(
 
     // Validate signature and subject
     let sig = require_obj(obj, "signature")?;
-    validate_signature_obj(
-        sig,
-        "signature",
-        "signature.signer",
-        "signature.algorithm",
-        "signature.digest",
-        "signature.value",
-    )?;
+    validate_signature_obj(sig)?;
     let subject = require_obj(obj, "subject")?;
     let _ = require_token(subject, "subject.kind", "kind")?;
     let _ = require_token(subject, "subject.id", "id")?;
@@ -1677,7 +1608,7 @@ fn verify_v02(
             "verified" => {
                 return Err(EvidenceError::SchemaViolation {
                     field: "import_provenance.original_signature_check",
-                    detail: "cannot claim verified original signature without embedded original bytes",
+                    detail: "verified original signatures are not supported for imported 0.2 records",
                 });
             }
             _ => {
