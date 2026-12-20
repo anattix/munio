@@ -339,7 +339,8 @@ impl PortalRequestTxn<'_> {
         self.staged.mark_restart_required(authority, now_secs)
     }
 
-    /// Complete installation after verified post-install/post-restart inspection evidence.
+    /// Complete installation after verified post-install/post-restart inspection evidence,
+    /// re-checking live `ExecutionCompletionReporter` enrolment against `authorized_signers`.
     ///
     /// Delegates to [`PortalRequest::complete`].
     ///
@@ -350,8 +351,9 @@ impl PortalRequestTxn<'_> {
         &mut self,
         evidence: &VerifiedCompletionEvidence,
         now_secs: i64,
+        authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
     ) -> Result<(), SelfServiceError> {
-        self.staged.complete(evidence, now_secs)
+        self.staged.complete(evidence, now_secs, authorized_signers)
     }
 
     /// Mark an in-flight or uncertain execution as `Failed`.

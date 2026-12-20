@@ -746,6 +746,47 @@ pub fn replace_whole(t: &mut PortalRequestTxn<'_>, replacement: PortalRequest) {
 }
 "#,
         ),
+        (
+            "pending_cache_admission_ctor",
+            "PendingCacheAdmission",
+            "E0451",
+            r#"
+use munio_selfservice::PendingCacheAdmission;
+
+pub fn forge() -> PendingCacheAdmission {
+    PendingCacheAdmission {
+        store_instance_id: 1,
+        expected_prior_checkpoint_generation: 1,
+        cache: loop {},
+        checkpoint: loop {},
+    }
+}
+"#,
+        ),
+        (
+            "pending_cache_admission_field",
+            "PendingCacheAdmission",
+            "E0616",
+            r#"
+use munio_selfservice::PendingCacheAdmission;
+
+pub fn read_private(p: PendingCacheAdmission) -> u64 {
+    p.store_instance_id
+}
+"#,
+        ),
+        (
+            "session_cache_store_no_unpersisted_put",
+            "SessionCacheStore",
+            "E0599",
+            r#"
+use munio_selfservice::{SessionCacheStore, VerifiedOfflineCatalogCache};
+
+pub fn bypass_durable_commit(store: &mut SessionCacheStore, cache: VerifiedOfflineCatalogCache) {
+    let _ = store.put(cache, 1_000);
+}
+"#,
+        ),
     ];
 
     for (rlib_idx, rlib) in matched_rlibs.iter().enumerate() {

@@ -2731,14 +2731,17 @@ impl PortalRequest {
     ///
     /// Returns [`SelfServiceError::InvalidStateTransition`] if completion is not permitted from
     /// the current state, [`SelfServiceError::TenantMismatch`],
-    /// [`SelfServiceError::SessionMismatch`], or [`SelfServiceError::StaleRevision`] if `evidence`
-    /// does not match this request or its consumed dispatch permit generation, or
+    /// [`SelfServiceError::SessionMismatch`], [`SelfServiceError::UnauthorizedSigner`] if
+    /// `evidence.reporter()` is no longer enrolled for this tenant and device in
+    /// `authorized_signers`, [`SelfServiceError::StaleRevision`] if `evidence` does not match this
+    /// request or its consumed dispatch permit generation, or
     /// [`SelfServiceError::PostRestartEvidenceRequired`] if post-restart verification is required
     /// but absent.
     pub fn complete(
         &mut self,
         evidence: &VerifiedCompletionEvidence,
         now_secs: i64,
+        authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
     ) -> Result<(), SelfServiceError> {
         let allowed = match self.state {
             PortalRequestState::Installing => !self.restart_required_effective,
@@ -2758,6 +2761,12 @@ impl PortalRequest {
         if evidence.device_id() != self.device_id || evidence.session_id() != self.session_id {
             return Err(SelfServiceError::SessionMismatch);
         }
+        let _ = lookup_authorized_device_signer(
+            &self.tenant_id,
+            evidence.reporter(),
+            &self.device_id,
+            authorized_signers,
+        )?;
         let expected_binding = self.immutable_binding_digest()?;
         if evidence.request_id() != self.request_id
             || evidence.item_id() != self.item_id

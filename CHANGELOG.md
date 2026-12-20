@@ -80,17 +80,20 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     constrained authenticated local IPC while forbidding user-targeted `system`-context mutations
     on multi-session hosts and non-persistent VDI pools.
   - Session-isolated, cryptographically authenticated read-only offline catalog cache
-    (`SessionCacheStore`, `VerifiedOfflineCatalogCache::from_authenticated_snapshot`,
+    (`SessionCacheStore`, `PendingCacheAdmission`, `VerifiedOfflineCatalogCache::from_authenticated_snapshot`,
     `SignedOfflineCatalogCacheEnvelope`) with bounded TTL, zero future capture-time skew
     (`captured_at_secs <= now_secs`), eager per-`(tenant, user, device)` running-maximum publisher
     generation anti-rollback floors (`CacheRollbackDetected`) consistent across purges and
-    persistence, fail-closed default restart hydration (`SessionCacheStore::new()` / `Default`
+    restarts, fail-closed default restart hydration (`SessionCacheStore::new()` / `Default`
     require `hydrate_floor_checkpoint` anchored to a `TrustedCheckpointAnchor` policy and signed by
-    purpose-separated `CacheCheckpointAuthority` within `MAX_CHECKPOINT_AGE_SECS`; ephemeral
-    unhydrated construction via `new_ephemeral_unhydrated` gated behind dev-only `test-support`),
-    bounded store-lifetime hydrated-tenant capacity (`MAX_HYDRATED_TENANTS`), bounded
-    replay-horizon reclamation, domain-separated entry/cache digests, and session/tenant isolation
-    that never permits offline installation starts.
+    purpose-separated `CacheCheckpointAuthority` within `MAX_CHECKPOINT_AGE_SECS`), two-phase
+    durable floor-commit admission (`prepare_put` -> control-plane checkpoint signing & durable
+    `TrustedCheckpointAnchor::ExactCheckpoint` persistence -> `commit_put`, preventing unpersisted
+    floor advances from replaying across restarts; ephemeral helpers `new_ephemeral_unhydrated` and
+    `put_ephemeral` gated behind dev-only `test-support`, with `put_ephemeral` failing closed on
+    restart-safe stores), bounded store-lifetime hydrated-tenant capacity (`MAX_HYDRATED_TENANTS`),
+    bounded replay-horizon reclamation, domain-separated entry/cache digests, and session/tenant
+    isolation that never permits offline installation starts.
   - 13-state `PortalRequest` lifecycle and bounded `PortalRequestRepository` (per-user, per-tenant,
     and global retained-request caps, failure-isolated batch recovery `BatchRecoveryReport` for
     `expire_overdue` and `reconcile_abandoned_execution` with staged commit-invariant validation,
@@ -119,8 +122,10 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
       over transport via `SignedDispatchPermitEnvelope` (`verify_from_transport`), and
       revocation/digest/single-use enforced against authoritative `PortalRequest` state in
       `verify_active_permit` and `begin_install`;
-    - cryptographically verified `VerifiedCompletionEvidence` enforcing observation timestamps at
-      or after the relevant `Installing` (and `RestartRequired`, when applicable) transitions plus
+    - cryptographically verified `VerifiedCompletionEvidence` enforcing live
+      `ExecutionCompletionReporter` enrolment re-verification against `authorized_signers` in
+      `PortalRequest::complete` / `PortalRequestTxn::complete`, observation timestamps at or after
+      the relevant `Installing` (and `RestartRequired`, when applicable) transitions, and
       post-restart verification when `requires_restart` is true or transitioning from
       `RestartRequired`;
     - transactional `PortalRequestRepository::update_request` (`PortalRequestTxn`) enforcing

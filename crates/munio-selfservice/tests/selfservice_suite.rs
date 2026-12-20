@@ -25,8 +25,8 @@ use munio_selfservice::{
     MAX_DISPATCH_PERMIT_TTL_SECS, MAX_DYNAMIC_TAGS_PER_SESSION, MAX_GROUPS_PER_SESSION,
     MAX_HYDRATED_TENANTS, MAX_IDENTIFIER_BYTES, MAX_OFFLINE_CACHE_TTL_SECS, MAX_REQUEST_TTL_SECS,
     MAX_REQUESTS_PER_TENANT, MAX_REQUESTS_PER_USER, MAX_RESTART_UNKNOWN_CYCLES, MAX_TEXT_BYTES,
-    MAX_TOTAL_REQUESTS, OfflineCatalogCache, PermittedNextAction, PortalRequest,
-    PortalRequestRepository, PortalRequestState, RecoveryClass, RepositoryLimits,
+    MAX_TOTAL_REQUESTS, OfflineCatalogCache, PendingCacheAdmission, PermittedNextAction,
+    PortalRequest, PortalRequestRepository, PortalRequestState, RecoveryClass, RepositoryLimits,
     RequestActionAuthority, ScheduleWindow, SelfServiceCryptoContext, SelfServiceDenialCode,
     SelfServiceError, SelfServiceSignerPurpose, SessionCacheStore, SessionContext,
     SignedCacheFloorCheckpointEnvelope, SignedDispatchPermitEnvelope,
@@ -335,6 +335,32 @@ fn sign_floor_checkpoint_envelope(
         checkpoint_digest: checkpoint.checkpoint_digest(),
         signature_envelope,
     })
+}
+
+fn durable_commit_put(
+    store: &mut SessionCacheStore,
+    cache: VerifiedOfflineCatalogCache,
+    cp_authority: &PrincipalId,
+    cp_keys: &[TrustedComponentKey],
+    crypto: &SelfServiceCryptoContext<'_>,
+    signers: &[AuthorizedSelfServiceSigner<'_>],
+    now_secs: i64,
+) -> Result<(VerifiedCacheFloorCheckpoint, TrustedCheckpointAnchor), SelfServiceError> {
+    let pending = store.prepare_put(cache, cp_authority.clone(), now_secs)?;
+    let env = sign_floor_checkpoint_envelope(pending.checkpoint(), cp_keys).map_err(|_| {
+        SelfServiceError::InvalidField {
+            field: "test.sign_checkpoint",
+        }
+    })?;
+    let verified_cp =
+        VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(env, crypto, signers)?;
+    let anchor = TrustedCheckpointAnchor::ExactCheckpoint {
+        tenant_id: verified_cp.tenant_id().clone(),
+        expected_generation: verified_cp.checkpoint_generation(),
+        expected_digest: verified_cp.checkpoint_digest(),
+    };
+    store.commit_put(pending, &verified_cp, &anchor, now_secs)?;
+    Ok((verified_cp, anchor))
 }
 
 fn tenant(raw: &str) -> Result<TenantId, Box<dyn std::error::Error>> {
@@ -2017,7 +2043,7 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
     let mut store = SessionCacheStore::new_ephemeral_unhydrated();
     assert!(store.is_empty());
     assert_eq!(store.len(), 0);
-    store.put(rehydrated.clone(), 1_000)?;
+    store.put_ephemeral(rehydrated.clone(), 1_000)?;
     assert!(!store.is_empty());
     assert_eq!(store.len(), 1);
     assert_eq!(store.inspect(&alice_s1, 2_000)?.len(), 1);
@@ -2028,7 +2054,7 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
 
     // Replaying same generation (1 <= 1) fails closed with CacheRollbackDetected.
     assert_eq!(
-        store.put(rehydrated.clone(), 1_000),
+        store.put_ephemeral(rehydrated.clone(), 1_000),
         Err(SelfServiceError::CacheRollbackDetected)
     );
 
@@ -2041,12 +2067,12 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
         1_100,
         3_600,
     )?;
-    store.put(
+    store.put_ephemeral(
         verify_cache_for_store(&cache_gen2, &publisher_keys, &crypto, &signers)?,
         1_100,
     )?;
     assert_eq!(
-        store.put(rehydrated.clone(), 1_100),
+        store.put_ephemeral(rehydrated.clone(), 1_100),
         Err(SelfServiceError::CacheRollbackDetected)
     );
 
@@ -2059,7 +2085,7 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
         Err(SelfServiceError::NotFound)
     );
     assert_eq!(
-        store.put(rehydrated, 1_100),
+        store.put_ephemeral(rehydrated, 1_100),
         Err(SelfServiceError::CacheRollbackDetected)
     );
 
@@ -2083,19 +2109,19 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
         1_000,
         500,
     )?;
-    store.put(
+    store.put_ephemeral(
         verify_cache_for_store(&cache_gen3, &publisher_keys, &crypto, &signers)?,
         1_000,
     )?;
-    store.put(
+    store.put_ephemeral(
         verify_cache_for_store(&cache_s2, &publisher_keys, &crypto, &signers)?,
         1_000,
     )?;
-    store.put(
+    store.put_ephemeral(
         verify_cache_for_store(&cache_bob, &publisher_keys, &crypto, &signers)?,
         1_000,
     )?;
-    store.put(
+    store.put_ephemeral(
         verify_cache_for_store(&cache_other_tenant, &publisher_keys, &crypto, &signers)?,
         1_000,
     )?;
@@ -2106,7 +2132,7 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
     let replayed_s2 =
         OfflineCatalogCache::from_projection(&alice_s2, publisher.clone(), 5, vec![], 1_200, 100)?;
     assert_eq!(
-        store.put(
+        store.put_ephemeral(
             verify_cache_for_store(&replayed_s2, &publisher_keys, &crypto, &signers)?,
             1_200,
         ),
@@ -2135,7 +2161,7 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
     // Replaying alice's purged gen-3 or gen-5 snapshot fails closed with CacheRollbackDetected,
     // while a fresh gen-6 snapshot is accepted.
     assert_eq!(
-        store.put(
+        store.put_ephemeral(
             verify_cache_for_store(&cache_gen3, &publisher_keys, &crypto, &signers)?,
             1_200,
         ),
@@ -2149,7 +2175,7 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
         1_250,
         3_600,
     )?;
-    store.put(
+    store.put_ephemeral(
         verify_cache_for_store(&cache_gen6, &publisher_keys, &crypto, &signers)?,
         1_250,
     )?;
@@ -2187,7 +2213,7 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
             1_000,
             600,
         )?;
-        cap_store.put(
+        cap_store.put_ephemeral(
             verify_cache_for_store(&c, &publisher_keys, &crypto, &signers)?,
             1_000,
         )?;
@@ -2207,7 +2233,7 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
         1_010,
         600,
     )?;
-    cap_store.put(
+    cap_store.put_ephemeral(
         verify_cache_for_store(&existing_gen2, &publisher_keys, &crypto, &signers)?,
         1_010,
     )?;
@@ -2227,7 +2253,7 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
         600,
     )?;
     assert_eq!(
-        cap_store.put(
+        cap_store.put_ephemeral(
             verify_cache_for_store(&overflow_cache, &publisher_keys, &crypto, &signers)?,
             1_010,
         ),
@@ -2259,7 +2285,7 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
             1_000,
             10,
         )?;
-        wm_store.put(
+        wm_store.put_ephemeral(
             verify_cache_for_store(&c, &publisher_keys, &crypto, &signers)?,
             1_000,
         )?;
@@ -2283,7 +2309,7 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
         10,
     )?;
     assert_eq!(
-        wm_store.put(
+        wm_store.put_ephemeral(
             verify_cache_for_store(&wm_replay_gen1, &publisher_keys, &crypto, &signers)?,
             1_000,
         ),
@@ -2297,7 +2323,7 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
         1_000,
         10,
     )?;
-    wm_store.put(
+    wm_store.put_ephemeral(
         verify_cache_for_store(&wm_fresh_gen2, &publisher_keys, &crypto, &signers)?,
         1_000,
     )?;
@@ -3325,7 +3351,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
         &signers,
     )?;
     assert!(matches!(
-        req.complete(&pre_restart_ev, 2_020),
+        req.complete(&pre_restart_ev, 2_020, &signers),
         Err(SelfServiceError::InvalidStateTransition { .. })
     ));
 
@@ -3339,7 +3365,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
 
     // Completing from Unknown when requires_restart == true without post_restart_verified fails closed!
     assert_eq!(
-        req.complete(&pre_restart_ev, 2_025),
+        req.complete(&pre_restart_ev, 2_025, &signers),
         Err(SelfServiceError::PostRestartEvidenceRequired)
     );
 
@@ -3358,7 +3384,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
 
     // Pre-restart evidence captured before RestartRequired transition fails freshness check.
     assert_eq!(
-        req.complete(&pre_restart_ev, 2_035),
+        req.complete(&pre_restart_ev, 2_035, &signers),
         Err(SelfServiceError::InvalidField {
             field: "completion_evidence.observed_at_secs",
         })
@@ -3376,7 +3402,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
         &signers,
     )?;
     assert_eq!(
-        req.complete(&unverified_after_restart_ev, 2_035),
+        req.complete(&unverified_after_restart_ev, 2_035, &signers),
         Err(SelfServiceError::PostRestartEvidenceRequired)
     );
 
@@ -3393,13 +3419,13 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
 
     // Monotonic timestamp check rejects regression.
     assert_eq!(
-        req.complete(&post_restart_ev, 2_029),
+        req.complete(&post_restart_ev, 2_029, &signers),
         Err(SelfServiceError::InvalidField {
             field: "request.timestamp_secs"
         })
     );
 
-    req.complete(&post_restart_ev, 2_040)?;
+    req.complete(&post_restart_ev, 2_040, &signers)?;
     assert_eq!(req.state(), PortalRequestState::Completed);
     assert_eq!(req.transitions().len(), 8);
     assert_eq!(req.transitions()[0].sequence, 1);
@@ -3502,7 +3528,7 @@ fn portal_request_auto_approved_cancel_deny_fail_expire_and_history_cap() -> Tes
         &crypto,
         &signers,
     )?;
-    r_ok.complete(&ev_ok, 1_004)?;
+    r_ok.complete(&ev_ok, 1_004, &signers)?;
     assert_eq!(r_ok.state(), PortalRequestState::Completed);
 
     // Safe cancel during Downloading revokes the active dispatch permit immediately.
@@ -3717,7 +3743,7 @@ fn portal_request_auto_approved_cancel_deny_fail_expire_and_history_cap() -> Tes
         &crypto,
         &signers,
     )?;
-    r_cap.complete(&ev_cap, ts)?;
+    r_cap.complete(&ev_cap, ts, &signers)?;
     assert_eq!(r_cap.state(), PortalRequestState::Completed);
 
     Ok(())
@@ -4345,7 +4371,7 @@ fn portal_request_invalid_transitions_digest_fields_and_checkpoint_edges() -> Te
         })
     );
     assert_eq!(
-        req.complete(&helper_ev, 1_001),
+        req.complete(&helper_ev, 1_001, &signers),
         Err(SelfServiceError::InvalidStateTransition {
             from: "requested",
             to: "completed",
@@ -5616,7 +5642,7 @@ fn completion_evidence_verification_and_restart_gating() -> TestResult {
         &signers,
     )?;
     assert_eq!(
-        req.complete(&ev_b, 1_010),
+        req.complete(&ev_b, 1_010, &signers),
         Err(SelfServiceError::TenantMismatch)
     );
 
@@ -5667,7 +5693,7 @@ fn completion_evidence_verification_and_restart_gating() -> TestResult {
             &signers,
         )?;
         assert_eq!(
-            req.complete(&ev, 1_010),
+            req.complete(&ev, 1_010, &signers),
             Err(SelfServiceError::StaleRevision)
         );
     }
@@ -5688,7 +5714,7 @@ fn completion_evidence_verification_and_restart_gating() -> TestResult {
     assert!(valid_ev.post_restart_verified());
     assert_eq!(valid_ev.evidence_digest(), digest(b"post-reboot-ok")?);
 
-    req.complete(&valid_ev, 1_010)?;
+    req.complete(&valid_ev, 1_010, &signers)?;
     assert_eq!(req.state(), PortalRequestState::Completed);
 
     Ok(())
@@ -5962,7 +5988,7 @@ fn mutation_boundary_and_field_isolation_checks() -> TestResult {
         &signers,
     )?;
     assert_eq!(
-        req.complete(&ev_too_early, 2_020),
+        req.complete(&ev_too_early, 2_020, &signers),
         Err(SelfServiceError::InvalidField {
             field: "completion_evidence.observed_at_secs",
         })
@@ -5978,7 +6004,7 @@ fn mutation_boundary_and_field_isolation_checks() -> TestResult {
         &signers,
     )?;
     assert_eq!(
-        req.complete(&ev_future, 2_020),
+        req.complete(&ev_future, 2_020, &signers),
         Err(SelfServiceError::InvalidField {
             field: "completion_evidence.observed_at_secs",
         })
@@ -5993,7 +6019,7 @@ fn mutation_boundary_and_field_isolation_checks() -> TestResult {
         &crypto,
         &signers,
     )?;
-    req.complete(&ev_at_install, 2_020)?;
+    req.complete(&ev_at_install, 2_020, &signers)?;
     assert_eq!(req.state(), PortalRequestState::Completed);
 
     Ok(())
@@ -6106,7 +6132,7 @@ fn runtime_restart_latch_survives_unknown_and_enforces_post_restart_evidence() -
         &signers,
     )?;
     assert_eq!(
-        req.complete(&pre_restart, 1_006),
+        req.complete(&pre_restart, 1_006, &signers),
         Err(SelfServiceError::PostRestartEvidenceRequired)
     );
 
@@ -6120,7 +6146,7 @@ fn runtime_restart_latch_survives_unknown_and_enforces_post_restart_evidence() -
         &crypto,
         &signers,
     )?;
-    req.complete(&post_restart, 1_007)?;
+    req.complete(&post_restart, 1_007, &signers)?;
     assert_eq!(req.state(), PortalRequestState::Completed);
     Ok(())
 }
@@ -6514,7 +6540,7 @@ fn completion_evidence_device_session_binding_and_permit_generation_enforcement(
         &signers,
     )?;
     assert_eq!(
-        unstarted_req.complete(&unstarted_ev, 1_004),
+        unstarted_req.complete(&unstarted_ev, 1_004, &signers),
         Err(SelfServiceError::StaleRevision)
     );
 
@@ -6632,7 +6658,7 @@ fn completion_evidence_device_session_binding_and_permit_generation_enforcement(
         &signers,
     )?;
     assert_eq!(
-        req.complete(&wrong_dev_ev, 1_005),
+        req.complete(&wrong_dev_ev, 1_005, &signers),
         Err(SelfServiceError::SessionMismatch)
     );
 
@@ -6677,7 +6703,7 @@ fn completion_evidence_device_session_binding_and_permit_generation_enforcement(
         &signers,
     )?;
     assert_eq!(
-        req.complete(&wrong_sess_ev, 1_005),
+        req.complete(&wrong_sess_ev, 1_005, &signers),
         Err(SelfServiceError::SessionMismatch)
     );
 
@@ -6723,7 +6749,7 @@ fn completion_evidence_device_session_binding_and_permit_generation_enforcement(
             &signers,
         )?;
         assert_eq!(
-            req.complete(&ev, 1_005),
+            req.complete(&ev, 1_005, &signers),
             Err(SelfServiceError::StaleRevision)
         );
     }
@@ -6739,7 +6765,7 @@ fn completion_evidence_device_session_binding_and_permit_generation_enforcement(
         &crypto,
         &signers,
     )?;
-    req.complete(&ok_ev, 1_006)?;
+    req.complete(&ok_ev, 1_006, &signers)?;
     assert_eq!(req.state(), PortalRequestState::Completed);
     Ok(())
 }
@@ -7007,7 +7033,7 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
         1_000,
         3_600,
     )?;
-    store.put(
+    store.put_ephemeral(
         verify_cache_for_store(&active_c, &pub_keys, &crypto, &signers)?,
         1_000,
     )?;
@@ -7029,7 +7055,7 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
             1_000,
             10,
         )?;
-        store.put(
+        store.put_ephemeral(
             verify_cache_for_store(&c, &pub_keys, &crypto, &signers)?,
             1_000,
         )?;
@@ -7055,7 +7081,7 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
         600,
     )?;
     assert_eq!(
-        store.put(
+        store.put_ephemeral(
             verify_cache_for_store(&replay_dev1, &pub_keys, &crypto, &signers)?,
             1_000,
         ),
@@ -7072,7 +7098,7 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
     )?;
     let dev2_c =
         OfflineCatalogCache::from_projection(&dev2_sess, publisher.clone(), 1, vec![], 1_000, 600)?;
-    store.put(
+    store.put_ephemeral(
         verify_cache_for_store(&dev2_c, &pub_keys, &crypto, &signers)?,
         1_000,
     )?;
@@ -7089,7 +7115,7 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
         1_000,
         600,
     )?;
-    store.put(
+    store.put_ephemeral(
         verify_cache_for_store(&fresh_dev1, &pub_keys, &crypto, &signers)?,
         1_000,
     )?;
@@ -7106,7 +7132,7 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
             HostClass::SingleUserWorkstation,
         )?;
         let c = OfflineCatalogCache::from_projection(&s, publisher.clone(), 1, vec![], 1_000, 600)?;
-        floor_store.put(
+        floor_store.put_ephemeral(
             verify_cache_for_store(&c, &pub_keys, &crypto, &signers)?,
             1_000,
         )?;
@@ -7129,7 +7155,7 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
         600,
     )?;
     assert_eq!(
-        floor_store.put(
+        floor_store.put_ephemeral(
             verify_cache_for_store(&overflow_c, &pub_keys, &crypto, &signers)?,
             1_000,
         ),
@@ -7199,15 +7225,15 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
         1_000,
         600,
     )?;
-    iso_store.put(
+    iso_store.put_ephemeral(
         verify_cache_for_store(&alice_a_c1, &pub_keys, &crypto, &signers_multi)?,
         1_000,
     )?;
-    iso_store.put(
+    iso_store.put_ephemeral(
         verify_cache_for_store(&bob_a_c1, &pub_keys, &crypto, &signers_multi)?,
         1_000,
     )?;
-    iso_store.put(
+    iso_store.put_ephemeral(
         verify_cache_for_store(&alice_b_c1, &pub_keys_b, &crypto, &signers_multi)?,
         1_000,
     )?;
@@ -7258,11 +7284,11 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
         1_000,
         600,
     )?;
-    iso_store.put(
+    iso_store.put_ephemeral(
         verify_cache_for_store(&bob_a_c2, &pub_keys, &crypto, &signers_multi)?,
         1_000,
     )?;
-    iso_store.put(
+    iso_store.put_ephemeral(
         verify_cache_for_store(&alice_b_c2, &pub_keys_b, &crypto, &signers_multi)?,
         1_000,
     )?;
@@ -8637,17 +8663,21 @@ fn offline_cache_floor_checkpoints_survive_restarts_and_reclaim_expired_floors()
     )?;
     let v_gen5 = verify_cache_for_store(&c_gen5, &pub_keys, &crypto, &signers)?;
     assert_eq!(
-        unhydrated.put(v_gen5.clone(), 1_000),
+        unhydrated.prepare_put(v_gen5.clone(), cp_authority.clone(), 1_000),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+    assert_eq!(
+        unhydrated.put_ephemeral(v_gen5.clone(), 1_000),
         Err(SelfServiceError::CacheRollbackDetected)
     );
 
     // 2. Rejects already-expired snapshots on put (now_secs >= expires_at_secs).
     let mut live_store = SessionCacheStore::new_ephemeral_unhydrated();
     assert_eq!(
-        live_store.put(v_gen5.clone(), 4_600),
+        live_store.put_ephemeral(v_gen5.clone(), 4_600),
         Err(SelfServiceError::DeadlinePassed)
     );
-    live_store.put(v_gen5.clone(), 1_000)?;
+    live_store.put_ephemeral(v_gen5.clone(), 1_000)?;
     assert_eq!(live_store.device_floor_len(), 1);
 
     // 3. Export signed floor checkpoint and verify all getters + restart hydration.
@@ -8770,7 +8800,11 @@ fn offline_cache_floor_checkpoints_survive_restarts_and_reclaim_expired_floors()
         Err(SelfServiceError::CacheRollbackDetected)
     );
     assert_eq!(
-        restarted.put(v_gen5, 1_100),
+        restarted.prepare_put(v_gen5.clone(), cp_authority.clone(), 1_100),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+    assert_eq!(
+        restarted.put_ephemeral(v_gen5, 1_100),
         Err(SelfServiceError::CacheRollbackDetected)
     );
     let c_gen6 = OfflineCatalogCache::from_projection(
@@ -8781,8 +8815,13 @@ fn offline_cache_floor_checkpoints_survive_restarts_and_reclaim_expired_floors()
         1_100,
         3_600,
     )?;
-    restarted.put(
+    let _ = durable_commit_put(
+        &mut restarted,
         verify_cache_for_store(&c_gen6, &pub_keys, &crypto, &signers)?,
+        &cp_authority,
+        &cp_keys,
+        &crypto,
+        &signers,
         1_100,
     )?;
     assert_eq!(restarted.highest_generation(&alice_s2), Some(6));
@@ -8804,7 +8843,7 @@ fn offline_cache_floor_checkpoints_survive_restarts_and_reclaim_expired_floors()
             HostClass::SingleUserWorkstation,
         )?;
         let c = OfflineCatalogCache::from_projection(&s, publisher.clone(), 1, vec![], 1_000, 600)?;
-        churn_store.put(
+        churn_store.put_ephemeral(
             verify_cache_for_store(&c, &pub_keys, &crypto, &signers)?,
             1_000,
         )?;
@@ -8848,7 +8887,7 @@ fn offline_cache_floor_checkpoints_survive_restarts_and_reclaim_expired_floors()
         after_horizon,
         600,
     )?;
-    churn_store.put(
+    churn_store.put_ephemeral(
         verify_cache_for_store(&fresh_c, &pub_keys, &crypto, &signers)?,
         after_horizon,
     )?;
@@ -9146,7 +9185,7 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
     )?;
     let c_a_eq =
         OfflineCatalogCache::from_projection(&s_a_eq, pub_a.clone(), 2, vec![], base_eq, 600)?;
-    mixed_store.put(
+    mixed_store.put_ephemeral(
         verify_cache_for_store(&c_a_eq, &keys_a, &crypto, &signers)?,
         base_eq,
     )?;
@@ -9166,7 +9205,7 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
         base_eq + 1,
         600,
     )?;
-    mixed_store.put(
+    mixed_store.put_ephemeral(
         verify_cache_for_store(&c_a_live, &keys_a, &crypto, &signers)?,
         base_eq + 1,
     )?;
@@ -9186,7 +9225,7 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
         base_eq + 500,
         600,
     )?;
-    mixed_store.put(
+    mixed_store.put_ephemeral(
         verify_cache_for_store(&c_b_live, &keys_b, &crypto, &signers)?,
         base_eq + 500,
     )?;
@@ -9253,20 +9292,25 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
         OfflineCatalogCache::from_projection(&extra_dev, pub_a.clone(), 1, vec![], 1_500, 600)?;
     let extra_verified = verify_cache_for_store(&extra_cache, &keys_a, &crypto, &signers)?;
     assert_eq!(
-        cap_store.put(extra_verified.clone(), 1_500),
+        cap_store.prepare_put(extra_verified.clone(), cp_a_auth.clone(), 1_500),
         Err(SelfServiceError::CapacityExceeded {
             resource: "session_cache_store.device_floors",
             limit: MAX_DEVICE_GENERATION_FLOORS,
         })
     );
 
-    // Once all 4,096 floors expire at now == 2_000, put reclaims them and admits a new device.
+    // Once all 4,096 floors expire at now == 2_000, prepare_put + commit_put reclaims them and admits a new device.
     let mut put_reclaim_store =
         SessionCacheStore::from_hydrated_checkpoint(&full_cp_1, &exact_anchor(&full_cp_1), 1_500)?;
     let fresh_at_2000 =
         OfflineCatalogCache::from_projection(&extra_dev, pub_a.clone(), 1, vec![], 2_000, 600)?;
-    put_reclaim_store.put(
+    let _ = durable_commit_put(
+        &mut put_reclaim_store,
         verify_cache_for_store(&fresh_at_2000, &keys_a, &crypto, &signers)?,
+        &cp_a_auth,
+        &cp_keys_a,
+        &crypto,
+        &signers,
         2_000,
     )?;
     assert_eq!(put_reclaim_store.device_floor_len(), 1);
@@ -9298,7 +9342,7 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
     )?;
     let act_cache =
         OfflineCatalogCache::from_projection(&act_sess, pub_a.clone(), 1, vec![], 1_000, 600)?;
-    active_store.put(
+    active_store.put_ephemeral(
         verify_cache_for_store(&act_cache, &keys_a, &crypto, &signers)?,
         1_000,
     )?;
@@ -9357,7 +9401,7 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
     )?;
     let inact_cache =
         OfflineCatalogCache::from_projection(&inact_sess, pub_a.clone(), 1, vec![], 1_000, 600)?;
-    inactive_store.put(
+    inactive_store.put_ephemeral(
         verify_cache_for_store(&inact_cache, &keys_a, &crypto, &signers)?,
         1_000,
     )?;
@@ -9404,7 +9448,7 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
     )?;
     // Hydrating 4,095 floors at horizon - 1 succeeds and keeps the unexpired inactive watermark.
     let mut keep_inact_store = SessionCacheStore::new_ephemeral_unhydrated();
-    keep_inact_store.put(
+    keep_inact_store.put_ephemeral(
         verify_cache_for_store(&inact_cache, &keys_a, &crypto, &signers)?,
         1_000,
     )?;
@@ -9438,7 +9482,7 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
         inact_horizon,
         600,
     )?;
-    keep_inact_store.put(
+    keep_inact_store.put_ephemeral(
         verify_cache_for_store(&c_4096, &keys_a, &crypto, &signers)?,
         inact_horizon,
     )?;
@@ -9898,7 +9942,11 @@ fn checkpoint_anchor_freshness_and_cross_purpose_isolation() -> TestResult {
     let mut default_store = SessionCacheStore::default();
     assert!(!default_store.is_tenant_hydrated(&tenant_a));
     assert_eq!(
-        default_store.put(v1.clone(), 1_000),
+        default_store.prepare_put(v1.clone(), cp_auth.clone(), 1_000),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+    assert_eq!(
+        default_store.put_ephemeral(v1.clone(), 1_000),
         Err(SelfServiceError::CacheRollbackDetected)
     );
 
@@ -9906,7 +9954,7 @@ fn checkpoint_anchor_freshness_and_cross_purpose_isolation() -> TestResult {
     //    - CatalogCachePublisher cannot sign a CacheFloorCheckpoint.
     //    - CacheCheckpointAuthority cannot sign an OfflineCatalogCache.
     let mut tmp = SessionCacheStore::new_ephemeral_unhydrated();
-    tmp.put(v1.clone(), 1_000)?;
+    tmp.put_ephemeral(v1.clone(), 1_000)?;
     let cp_from_cache_pub = tmp.export_floor_checkpoint(&tenant_a, cache_pub.clone(), 1, 1_050)?;
     let bad_cp_env = sign_floor_checkpoint_envelope(&cp_from_cache_pub, &cache_keys)?;
     assert_eq!(
@@ -10457,7 +10505,7 @@ fn portal_request_txn_forwards_every_authorized_lifecycle_transition() -> TestRe
         &signers,
     )?;
     repo.update_request(&tenant_a, "req-txn-complete", |txn| {
-        txn.complete(&verified_comp, 1_045)
+        txn.complete(&verified_comp, 1_045, &signers)
     })?;
     assert_eq!(
         repo.get(&tenant_a, "req-txn-complete")?.state(),
@@ -10676,12 +10724,14 @@ fn restart_hydration_rejects_replayed_older_authentic_checkpoint_and_stale_cache
         &crypto,
         &signers,
     )?;
-    live_store.put(snap1.clone(), 1_010)?;
-    let cp1_raw = live_store.export_floor_checkpoint(&tenant_a, cp_auth.clone(), 2, 1_020)?;
-    let cp1 = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
-        sign_floor_checkpoint_envelope(&cp1_raw, &cp_keys)?,
+    let (cp1, _) = durable_commit_put(
+        &mut live_store,
+        snap1.clone(),
+        &cp_auth,
+        &cp_keys,
         &crypto,
         &signers,
+        1_010,
     )?;
 
     let snap2_raw = OfflineCatalogCache::from_projection(
@@ -10697,12 +10747,14 @@ fn restart_hydration_rejects_replayed_older_authentic_checkpoint_and_stale_cache
         &crypto,
         &signers,
     )?;
-    live_store.put(snap2.clone(), 1_050)?;
-    let cp2_raw = live_store.export_floor_checkpoint(&tenant_a, cp_auth.clone(), 3, 1_100)?;
-    let cp2 = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
-        sign_floor_checkpoint_envelope(&cp2_raw, &cp_keys)?,
+    let (cp2, _) = durable_commit_put(
+        &mut live_store,
+        snap2.clone(),
+        &cp_auth,
+        &cp_keys,
         &crypto,
         &signers,
+        1_050,
     )?;
 
     // 3. Simulated restart: fresh store rejects replayed authentic cp1 against both
@@ -10729,15 +10781,15 @@ fn restart_hydration_rejects_replayed_older_authentic_checkpoint_and_stale_cache
     assert!(!restarted.is_tenant_hydrated(&tenant_a));
 
     // 4. Hydrating cp2 succeeds, and replaying still-unexpired stale cache snapshots (gen 1 & 2)
-    //    fails closed while gen 3 is admitted.
+    //    fails closed while gen 3 is admitted via two-phase durable commit.
     restarted.hydrate_floor_checkpoint(&cp2, &exact_cp2_anchor, 1_200)?;
     assert!(restarted.is_tenant_hydrated(&tenant_a));
     assert_eq!(
-        restarted.put(snap1, 1_200),
+        restarted.prepare_put(snap1, cp_auth.clone(), 1_200),
         Err(SelfServiceError::CacheRollbackDetected)
     );
     assert_eq!(
-        restarted.put(snap2, 1_200),
+        restarted.prepare_put(snap2, cp_auth.clone(), 1_200),
         Err(SelfServiceError::CacheRollbackDetected)
     );
 
@@ -10754,7 +10806,15 @@ fn restart_hydration_rejects_replayed_older_authentic_checkpoint_and_stale_cache
         &crypto,
         &signers,
     )?;
-    restarted.put(snap3, 1_200)?;
+    let _ = durable_commit_put(
+        &mut restarted,
+        snap3,
+        &cp_auth,
+        &cp_keys,
+        &crypto,
+        &signers,
+        1_200,
+    )?;
     assert!(restarted.inspect(&alice, 1_200)?.is_empty());
     Ok(())
 }
@@ -10995,7 +11055,7 @@ fn cache_store_enforces_eager_per_device_floor_and_rejects_future_capture_skew()
         OfflineCatalogCache::from_projection(&s1, publisher.clone(), 5, vec![], 1_001, 600)?;
     let future_verified = verify_cache_for_store(&future_cache, &pub_keys, &crypto, &signers)?;
     assert_eq!(
-        store.put(future_verified.clone(), 1_000),
+        store.put_ephemeral(future_verified.clone(), 1_000),
         Err(SelfServiceError::InvalidField {
             field: "offline_cache.captured_at_secs"
         })
@@ -11004,7 +11064,7 @@ fn cache_store_enforces_eager_per_device_floor_and_rejects_future_capture_skew()
     assert_eq!(store.device_floor_len(), 0);
 
     // Exact boundary (captured_at_secs == now_secs) succeeds and eagerly records per-device floor 5.
-    store.put(future_verified, 1_001)?;
+    store.put_ephemeral(future_verified, 1_001)?;
     assert_eq!(store.len(), 1);
     assert_eq!(store.device_floor_len(), 1);
 
@@ -11013,7 +11073,7 @@ fn cache_store_enforces_eager_per_device_floor_and_rejects_future_capture_skew()
     let stale_sibling =
         OfflineCatalogCache::from_projection(&s2, publisher.clone(), 4, vec![], 1_010, 600)?;
     assert_eq!(
-        store.put(
+        store.put_ephemeral(
             verify_cache_for_store(&stale_sibling, &pub_keys, &crypto, &signers)?,
             1_010
         ),
@@ -11027,7 +11087,7 @@ fn cache_store_enforces_eager_per_device_floor_and_rejects_future_capture_skew()
     let equal_sibling =
         OfflineCatalogCache::from_projection(&s2, publisher.clone(), 5, vec![], 1_015, 600)?;
     assert_eq!(
-        store.put(
+        store.put_ephemeral(
             verify_cache_for_store(&equal_sibling, &pub_keys, &crypto, &signers)?,
             1_015,
         ),
@@ -11037,7 +11097,7 @@ fn cache_store_enforces_eager_per_device_floor_and_rejects_future_capture_skew()
 
     let strict_sibling =
         OfflineCatalogCache::from_projection(&s2, publisher.clone(), 6, vec![], 1_015, 600)?;
-    store.put(
+    store.put_ephemeral(
         verify_cache_for_store(&strict_sibling, &pub_keys, &crypto, &signers)?,
         1_015,
     )?;
@@ -11048,7 +11108,7 @@ fn cache_store_enforces_eager_per_device_floor_and_rejects_future_capture_skew()
     // consistent strict anti-rollback behavior across restart.
     let advanced_sibling =
         OfflineCatalogCache::from_projection(&s2, publisher.clone(), 7, vec![], 1_020, 600)?;
-    store.put(
+    store.put_ephemeral(
         verify_cache_for_store(&advanced_sibling, &pub_keys, &crypto, &signers)?,
         1_020,
     )?;
@@ -11057,7 +11117,7 @@ fn cache_store_enforces_eager_per_device_floor_and_rejects_future_capture_skew()
     let regressed_s1 =
         OfflineCatalogCache::from_projection(&s1, publisher.clone(), 6, vec![], 1_025, 600)?;
     assert_eq!(
-        store.put(
+        store.put_ephemeral(
             verify_cache_for_store(&regressed_s1, &pub_keys, &crypto, &signers)?,
             1_025
         ),
@@ -11082,25 +11142,32 @@ fn cache_store_enforces_eager_per_device_floor_and_rejects_future_capture_skew()
         1_030,
     )?;
     assert_eq!(
-        restarted.put(
+        restarted.prepare_put(
             verify_cache_for_store(&regressed_s1, &pub_keys, &crypto, &signers)?,
-            1_030
+            cp_auth.clone(),
+            1_030,
         ),
         Err(SelfServiceError::CacheRollbackDetected)
     );
     let replay_s1 =
         OfflineCatalogCache::from_projection(&s1, publisher.clone(), 7, vec![], 1_035, 600)?;
     assert_eq!(
-        restarted.put(
+        restarted.prepare_put(
             verify_cache_for_store(&replay_s1, &pub_keys, &crypto, &signers)?,
-            1_035
+            cp_auth.clone(),
+            1_035,
         ),
         Err(SelfServiceError::CacheRollbackDetected)
     );
     let fresh_s1 =
         OfflineCatalogCache::from_projection(&s1, publisher.clone(), 8, vec![], 1_035, 600)?;
-    restarted.put(
+    let _ = durable_commit_put(
+        &mut restarted,
         verify_cache_for_store(&fresh_s1, &pub_keys, &crypto, &signers)?,
+        &cp_auth,
+        &cp_keys,
+        &crypto,
+        &signers,
         1_035,
     )?;
     assert_eq!(restarted.len(), 1);
@@ -11644,7 +11711,7 @@ fn unknown_from_downloading_forbids_restart_and_completion_evidence_requires_fre
         &signers,
     )?;
     assert_eq!(
-        req_no_restart.complete(&pre_install_ev, 1_060),
+        req_no_restart.complete(&pre_install_ev, 1_060, &signers),
         Err(SelfServiceError::InvalidField {
             field: "completion_evidence.observed_at_secs"
         })
@@ -11660,7 +11727,7 @@ fn unknown_from_downloading_forbids_restart_and_completion_evidence_requires_fre
         &crypto,
         &signers,
     )?;
-    req_no_restart.complete(&boundary_install_ev, 1_060)?;
+    req_no_restart.complete(&boundary_install_ev, 1_060, &signers)?;
     assert_eq!(req_no_restart.state(), PortalRequestState::Completed);
 
     // Part 3: Restart-required item rejects evidence observed before the latest RestartRequired
@@ -11711,7 +11778,7 @@ fn unknown_from_downloading_forbids_restart_and_completion_evidence_requires_fre
         &signers,
     )?;
     assert_eq!(
-        req_restart.complete(&pre_restart_ts_ev, 1_090),
+        req_restart.complete(&pre_restart_ts_ev, 1_090, &signers),
         Err(SelfServiceError::InvalidField {
             field: "completion_evidence.observed_at_secs"
         })
@@ -11726,7 +11793,7 @@ fn unknown_from_downloading_forbids_restart_and_completion_evidence_requires_fre
         &crypto,
         &signers,
     )?;
-    req_restart.complete(&boundary_restart_ev, 1_090)?;
+    req_restart.complete(&boundary_restart_ev, 1_090, &signers)?;
     assert_eq!(req_restart.state(), PortalRequestState::Completed);
     Ok(())
 }
@@ -11775,7 +11842,7 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
         1_000,
         3_600,
     )?;
-    cap_update_store.put(
+    cap_update_store.put_ephemeral(
         verify_cache_for_store(&c0, &pub_keys, &crypto, &signers)?,
         1_000,
     )?;
@@ -11788,7 +11855,7 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
             HostClass::SingleUserWorkstation,
         )?;
         let c = OfflineCatalogCache::from_projection(&s, publisher.clone(), 1, vec![], 1_000, 10)?;
-        cap_update_store.put(
+        cap_update_store.put_ephemeral(
             verify_cache_for_store(&c, &pub_keys, &crypto, &signers)?,
             1_000,
         )?;
@@ -11807,7 +11874,7 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
         after_cap_horizon,
         3_600,
     )?;
-    cap_update_store.put(
+    cap_update_store.put_ephemeral(
         verify_cache_for_store(&c_update, &pub_keys, &crypto, &signers)?,
         after_cap_horizon,
     )?;
@@ -11828,7 +11895,7 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
     )?;
     let exp_c =
         OfflineCatalogCache::from_projection(&exp_sess, publisher.clone(), 1, vec![], 1_000, 10)?;
-    lazy_store.put(
+    lazy_store.put_ephemeral(
         verify_cache_for_store(&exp_c, &pub_keys, &crypto, &signers)?,
         1_000,
     )?;
@@ -11849,7 +11916,7 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
         after_exp_horizon,
         600,
     )?;
-    lazy_store.put(
+    lazy_store.put_ephemeral(
         verify_cache_for_store(&other_c, &pub_keys, &crypto, &signers)?,
         after_exp_horizon,
     )?;
@@ -11868,7 +11935,7 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
             HostClass::SingleUserWorkstation,
         )?;
         let c = OfflineCatalogCache::from_projection(&s, publisher.clone(), 1, vec![], 1_000, 50)?;
-        seed_store.put(
+        seed_store.put_ephemeral(
             verify_cache_for_store(&c, &pub_keys, &crypto, &signers)?,
             1_000,
         )?;
@@ -11910,7 +11977,8 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
         "sess-1",
         HostClass::SingleUserWorkstation,
     )?;
-    pressure_store.put(
+    let _ = durable_commit_put(
+        &mut pressure_store,
         verify_cache_for_store(
             &OfflineCatalogCache::from_projection(
                 &s_active_old,
@@ -11924,9 +11992,14 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
             &crypto,
             &signers,
         )?,
+        &cp_auth,
+        &cp_keys,
+        &crypto,
+        &signers,
         1_000,
     )?;
-    pressure_store.put(
+    let _ = durable_commit_put(
+        &mut pressure_store,
         verify_cache_for_store(
             &OfflineCatalogCache::from_projection(
                 &s_inact_unexp,
@@ -11940,10 +12013,15 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
             &crypto,
             &signers,
         )?,
+        &cp_auth,
+        &cp_keys,
+        &crypto,
+        &signers,
         1_500,
     )?;
     assert!(pressure_store.purge_session(&s_inact_unexp));
-    pressure_store.put(
+    let _ = durable_commit_put(
+        &mut pressure_store,
         verify_cache_for_store(
             &OfflineCatalogCache::from_projection(
                 &s_inact_boundary,
@@ -11957,6 +12035,10 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
             &crypto,
             &signers,
         )?,
+        &cp_auth,
+        &cp_keys,
+        &crypto,
+        &signers,
         1_050,
     )?;
     assert!(pressure_store.purge_session(&s_inact_boundary));
@@ -11977,7 +12059,8 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
         "sess-1",
         HostClass::SingleUserWorkstation,
     )?;
-    pressure_store.put(
+    let _ = durable_commit_put(
+        &mut pressure_store,
         verify_cache_for_store(
             &OfflineCatalogCache::from_projection(
                 &s_new,
@@ -11991,6 +12074,10 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
             &crypto,
             &signers,
         )?,
+        &cp_auth,
+        &cp_keys,
+        &crypto,
+        &signers,
         boundary_now,
     )?;
     assert_eq!(pressure_store.device_floor_len(), 3);
@@ -11998,5 +12085,698 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
     assert_eq!(pressure_store.highest_generation(&s_inact_unexp), Some(1));
     assert_eq!(pressure_store.highest_generation(&s_inact_boundary), None);
     assert_eq!(pressure_store.highest_generation(&s_new), Some(1));
+    Ok(())
+}
+
+#[test]
+fn session_cache_two_phase_durable_commit_blocks_restart_replay_and_interleaved_clobbering()
+-> TestResult {
+    let verifier = DeterministicSelfServiceVerifier;
+    let crypto = test_crypto_context(&verifier);
+    let tenant_a = tenant("tenant-a")?;
+    let tenant_b = tenant("tenant-b")?;
+    let cache_pub = principal("svc:cache-pub-2pc")?;
+    let cp_auth = principal("svc:cp-auth-2pc")?;
+    let cp_auth_alt = principal("svc:cp-auth-2pc-alt")?;
+    let cache_keys = signer_keys("cache-pub-2pc", 0x91);
+    let cp_keys = signer_keys("cp-auth-2pc", 0x92);
+    let cp_alt_keys = signer_keys("cp-auth-2pc-alt", 0x93);
+
+    let signers = [
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &cache_pub,
+            purpose: SelfServiceSignerPurpose::CatalogCachePublisher,
+            trusted_keys: &cache_keys,
+            device_id: None,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &cp_auth,
+            purpose: SelfServiceSignerPurpose::CacheCheckpointAuthority,
+            trusted_keys: &cp_keys,
+            device_id: None,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &cp_auth_alt,
+            purpose: SelfServiceSignerPurpose::CacheCheckpointAuthority,
+            trusted_keys: &cp_alt_keys,
+            device_id: None,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_b,
+            principal_id: &cp_auth,
+            purpose: SelfServiceSignerPurpose::CacheCheckpointAuthority,
+            trusted_keys: &cp_keys,
+            device_id: None,
+        },
+    ];
+
+    let alice = sample_session(
+        "tenant-a",
+        "alice",
+        "dev-2pc",
+        "sess-1",
+        HostClass::SingleUserWorkstation,
+    )?;
+
+    let make_snap = |generation: u64,
+                     captured_at: i64,
+                     ttl: i64|
+     -> Result<VerifiedOfflineCatalogCache, Box<dyn std::error::Error>> {
+        let raw = OfflineCatalogCache::from_projection(
+            &alice,
+            cache_pub.clone(),
+            generation,
+            Vec::new(),
+            captured_at,
+            ttl,
+        )?;
+        verify_cache_for_store(&raw, &cache_keys, &crypto, &signers)
+    };
+
+    let sign_cp = |raw: &CacheFloorCheckpoint,
+                   keys: &[TrustedComponentKey]|
+     -> Result<VerifiedCacheFloorCheckpoint, Box<dyn std::error::Error>> {
+        Ok(VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
+            sign_floor_checkpoint_envelope(raw, keys)?,
+            &crypto,
+            &signers,
+        )?)
+    };
+
+    // 1. Bootstrap genesis checkpoint (gen 1, empty floors) and hydrate store.
+    let mut store = SessionCacheStore::new();
+    let cp1_raw = store.export_floor_checkpoint(&tenant_a, cp_auth.clone(), 1, 1_000)?;
+    let cp1 = sign_cp(&cp1_raw, &cp_keys)?;
+    let cp1_anchor = TrustedCheckpointAnchor::ExactCheckpoint {
+        tenant_id: tenant_a.clone(),
+        expected_generation: 1,
+        expected_digest: cp1.checkpoint_digest(),
+    };
+    store.hydrate_floor_checkpoint(&cp1, &cp1_anchor, 1_000)?;
+
+    // 2. Admit snap gen 5 through prepare_put -> sign/persist -> commit_put and inspect accessors.
+    let snap5 = make_snap(5, 1_010, 3_600)?;
+    let pending5: PendingCacheAdmission =
+        store.prepare_put(snap5.clone(), cp_auth.clone(), 1_010)?;
+    assert_eq!(pending5.cache().generation(), 5);
+    assert_eq!(pending5.expected_prior_checkpoint_generation(), 1);
+    assert_eq!(pending5.prepared_at_secs(), 1_010);
+    assert_eq!(pending5.checkpoint().checkpoint_generation(), 2);
+    assert_eq!(pending5.checkpoint().floors().len(), 1);
+    assert_eq!(pending5.checkpoint().floors()[0].min_generation, 5);
+    // Before commit_put, memory is untouched (crash before persistence leaves zero unpersisted advance).
+    assert_eq!(store.highest_generation(&alice), None);
+    assert_eq!(store.len(), 0);
+
+    let cp2 = sign_cp(pending5.checkpoint(), &cp_keys)?;
+    let cp2_anchor = TrustedCheckpointAnchor::ExactCheckpoint {
+        tenant_id: tenant_a.clone(),
+        expected_generation: cp2.checkpoint_generation(),
+        expected_digest: cp2.checkpoint_digest(),
+    };
+    store.commit_put(pending5, &cp2, &cp2_anchor, 1_010)?;
+    assert_eq!(store.highest_generation(&alice), Some(5));
+    assert_eq!(store.len(), 1);
+
+    // 3. Crash BEFORE durable persistence on gen 6: dropping PendingCacheAdmission leaves floor at 5.
+    let snap6 = make_snap(6, 1_020, 3_600)?;
+    let dropped_pending6 = store.prepare_put(snap6.clone(), cp_auth.clone(), 1_020)?;
+    drop(dropped_pending6);
+    assert_eq!(store.highest_generation(&alice), Some(5));
+    assert_eq!(store.len(), 1);
+
+    // 4. Crash AFTER durable persistence of cp3 (gen 3, floor=6) and BEFORE commit_put:
+    //    restarted process hydrates cp3 + exact anchor, blocking replay of both gen 5 and gen 6.
+    let pending6 = store.prepare_put(snap6.clone(), cp_auth.clone(), 1_020)?;
+    let cp3 = sign_cp(pending6.checkpoint(), &cp_keys)?;
+    let cp3_anchor = TrustedCheckpointAnchor::ExactCheckpoint {
+        tenant_id: tenant_a.clone(),
+        expected_generation: cp3.checkpoint_generation(),
+        expected_digest: cp3.checkpoint_digest(),
+    };
+    drop(pending6);
+
+    let mut restarted = SessionCacheStore::from_hydrated_checkpoint(&cp3, &cp3_anchor, 1_030)?;
+    assert_eq!(restarted.highest_generation(&alice), Some(6));
+    assert_eq!(
+        restarted.prepare_put(snap5, cp_auth.clone(), 1_030),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+    assert_eq!(
+        restarted.prepare_put(snap6, cp_auth.clone(), 1_030),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+    assert_eq!(
+        restarted.put_ephemeral(make_snap(7, 1_030, 3_600)?, 1_030),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+
+    // 5. Reject cross-store commit, cross-tenant checkpoint/anchor, MinimumGeneration anchor,
+    //    wrong exact-anchor gen/digest, mismatched checkpoint, clock skew, expired checkpoint,
+    //    and snapshot expired before commit.
+    let snap7 = make_snap(7, 1_030, 600)?;
+    let other_store_pending = SessionCacheStore::from_hydrated_checkpoint(
+        &cp3,
+        &cp3_anchor,
+        1_030,
+    )?
+    .prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
+    let cp4_other = sign_cp(other_store_pending.checkpoint(), &cp_keys)?;
+    let cp4_other_anchor = TrustedCheckpointAnchor::ExactCheckpoint {
+        tenant_id: tenant_a.clone(),
+        expected_generation: cp4_other.checkpoint_generation(),
+        expected_digest: cp4_other.checkpoint_digest(),
+    };
+    assert_eq!(
+        restarted.commit_put(other_store_pending, &cp4_other, &cp4_other_anchor, 1_030),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+
+    let cp_b = sign_cp(
+        &SessionCacheStore::new().export_floor_checkpoint(&tenant_b, cp_auth.clone(), 4, 1_030)?,
+        &cp_keys,
+    )?;
+    let anchor_b = TrustedCheckpointAnchor::ExactCheckpoint {
+        tenant_id: tenant_b.clone(),
+        expected_generation: 4,
+        expected_digest: cp_b.checkpoint_digest(),
+    };
+
+    let p_bad_cp_tenant = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
+    let cp4 = sign_cp(p_bad_cp_tenant.checkpoint(), &cp_keys)?;
+    let cp4_anchor = TrustedCheckpointAnchor::ExactCheckpoint {
+        tenant_id: tenant_a.clone(),
+        expected_generation: cp4.checkpoint_generation(),
+        expected_digest: cp4.checkpoint_digest(),
+    };
+    assert_eq!(
+        restarted.commit_put(p_bad_cp_tenant, &cp_b, &cp4_anchor, 1_030),
+        Err(SelfServiceError::TenantMismatch)
+    );
+
+    let p_bad_anchor_tenant = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
+    assert_eq!(
+        restarted.commit_put(p_bad_anchor_tenant, &cp4, &anchor_b, 1_030),
+        Err(SelfServiceError::TenantMismatch)
+    );
+
+    let p_min_gen = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
+    assert_eq!(
+        restarted.commit_put(
+            p_min_gen,
+            &cp4,
+            &TrustedCheckpointAnchor::MinimumGeneration {
+                tenant_id: tenant_a.clone(),
+                min_generation: 4,
+            },
+            1_030,
+        ),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+
+    let p_wrong_gen = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
+    assert_eq!(
+        restarted.commit_put(
+            p_wrong_gen,
+            &cp4,
+            &TrustedCheckpointAnchor::ExactCheckpoint {
+                tenant_id: tenant_a.clone(),
+                expected_generation: 99,
+                expected_digest: cp4.checkpoint_digest(),
+            },
+            1_030,
+        ),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+
+    let p_wrong_digest = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
+    assert_eq!(
+        restarted.commit_put(
+            p_wrong_digest,
+            &cp4,
+            &TrustedCheckpointAnchor::ExactCheckpoint {
+                tenant_id: tenant_a.clone(),
+                expected_generation: 4,
+                expected_digest: digest(b"wrong-anchor-digest")?,
+            },
+            1_030,
+        ),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+
+    let p_alt_cp = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
+    let cp4_alt = sign_cp(
+        restarted
+            .prepare_put(snap7.clone(), cp_auth_alt.clone(), 1_030)?
+            .checkpoint(),
+        &cp_alt_keys,
+    )?;
+    assert_eq!(
+        restarted.commit_put(p_alt_cp, &cp4_alt, &cp4_anchor, 1_030),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+
+    let p_clock_skew = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
+    assert_eq!(
+        restarted.commit_put(p_clock_skew, &cp4, &cp4_anchor, 1_029),
+        Err(SelfServiceError::InvalidField {
+            field: "cache_floor_checkpoint.captured_at_secs",
+        })
+    );
+
+    let p_expired_cp = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
+    assert_eq!(
+        restarted.commit_put(
+            p_expired_cp,
+            &cp4,
+            &cp4_anchor,
+            1_030 + MAX_CHECKPOINT_AGE_SECS + 1,
+        ),
+        Err(SelfServiceError::DeadlinePassed)
+    );
+
+    let p_expired_snap = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
+    assert_eq!(
+        restarted.commit_put(p_expired_snap, &cp4, &cp4_anchor, 1_630),
+        Err(SelfServiceError::DeadlinePassed)
+    );
+
+    // 6. Concurrent prepare_put clobbering rejection: two staged admissions against gen 3;
+    //    committing the first advances gen to 4, so the second fails closed with CacheRollbackDetected.
+    let p_first = restarted.prepare_put(snap7, cp_auth.clone(), 1_030)?;
+    let p_second = restarted.prepare_put(make_snap(8, 1_030, 600)?, cp_auth.clone(), 1_030)?;
+    let cp4_second = sign_cp(p_second.checkpoint(), &cp_keys)?;
+    let cp4_second_anchor = TrustedCheckpointAnchor::ExactCheckpoint {
+        tenant_id: tenant_a.clone(),
+        expected_generation: cp4_second.checkpoint_generation(),
+        expected_digest: cp4_second.checkpoint_digest(),
+    };
+    restarted.commit_put(p_first, &cp4, &cp4_anchor, 1_030)?;
+    assert_eq!(restarted.highest_generation(&alice), Some(7));
+    assert_eq!(
+        restarted.commit_put(p_second, &cp4_second, &cp4_second_anchor, 1_030),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+    assert_eq!(restarted.highest_generation(&alice), Some(7));
+
+    // 7. u64::MAX checkpoint generation overflow fails closed on prepare_put.
+    let cp_max_raw = SessionCacheStore::new().export_floor_checkpoint(
+        &tenant_a,
+        cp_auth.clone(),
+        u64::MAX,
+        1_030,
+    )?;
+    let cp_max = sign_cp(&cp_max_raw, &cp_keys)?;
+    let max_store = SessionCacheStore::from_hydrated_checkpoint(
+        &cp_max,
+        &TrustedCheckpointAnchor::ExactCheckpoint {
+            tenant_id: tenant_a.clone(),
+            expected_generation: u64::MAX,
+            expected_digest: cp_max.checkpoint_digest(),
+        },
+        1_030,
+    )?;
+    assert_eq!(
+        max_store.prepare_put(make_snap(9, 1_030, 600)?, cp_auth, 1_030),
+        Err(SelfServiceError::InvalidField {
+            field: "cache_floor_checkpoint.checkpoint_generation",
+        })
+    );
+
+    Ok(())
+}
+
+#[test]
+fn portal_request_complete_rechecks_live_execution_reporter_enrolment() -> TestResult {
+    let verifier = DeterministicSelfServiceVerifier;
+    let crypto = test_crypto_context(&verifier);
+    let tenant_a = tenant("tenant-a")?;
+    let dispatch_id = principal("svc-dispatch-revoke")?;
+    let reporter_id = principal("agent-revoke-dev")?;
+    let keys_dispatch = signer_keys("svc-dispatch-revoke", 0x94);
+    let keys_reporter = signer_keys("agent-revoke-dev", 0x95);
+
+    let full_signers = [
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &dispatch_id,
+            purpose: SelfServiceSignerPurpose::ExecutionDispatchAuthority,
+            trusted_keys: &keys_dispatch,
+            device_id: None,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &reporter_id,
+            purpose: SelfServiceSignerPurpose::ExecutionCompletionReporter,
+            trusted_keys: &keys_reporter,
+            device_id: Some("dev-revoke"),
+        },
+    ];
+    let revoked_signers = [full_signers[0]];
+
+    let session = sample_session(
+        "tenant-a",
+        "alice",
+        "dev-revoke",
+        "sess-revoke",
+        HostClass::SingleUserWorkstation,
+    )?;
+    let item = sample_item("tenant-a", "app-revoke")?;
+    let assignment = sample_assignment(
+        "asgn-revoke",
+        "tenant-a",
+        "app-revoke",
+        TargetKind::User(principal("alice")?),
+        AssignmentIntent::Available,
+        ExecutionContext::User,
+    )?;
+
+    let mut repo = PortalRequestRepository::new();
+    let mut req = PortalRequest::submit(
+        "req-revoke-complete".to_owned(),
+        &session,
+        &item,
+        std::slice::from_ref(&assignment),
+        1_000,
+        3_600,
+    )?;
+    assert_eq!(
+        req.route_approval(auth_caller(&dispatch_id)?, 1_001, &full_signers)?,
+        PortalRequestState::Approved
+    );
+    let permit = req.begin_download(
+        auth_caller(&dispatch_id)?,
+        &session,
+        &item,
+        &[assignment],
+        1_002,
+        300,
+        &crypto,
+        &full_signers,
+    )?;
+    req.begin_install(
+        auth_caller(&reporter_id)?,
+        &permit,
+        item.content_digest,
+        1_003,
+        &full_signers,
+    )?;
+    repo.insert(req)?;
+
+    let binding = repo
+        .get(&tenant_a, "req-revoke-complete")?
+        .immutable_binding_digest()?;
+    let ev_digest = digest(b"revoked-reporter-complete-ev")?;
+    let payload = encode_completion_evidence_payload(
+        &tenant_a,
+        "req-revoke-complete",
+        &session.device_id,
+        &session.session_id,
+        "app-revoke",
+        item.revision,
+        item.content_digest,
+        binding,
+        permit.permit_generation(),
+        &reporter_id,
+        1_005,
+        false,
+        ev_digest,
+    )?;
+    let verified_ev = VerifiedCompletionEvidence::verify(
+        CompletionEvidenceSubmission {
+            tenant_id: tenant_a.clone(),
+            request_id: "req-revoke-complete".to_owned(),
+            item_id: "app-revoke".to_owned(),
+            item_revision: item.revision,
+            content_digest: item.content_digest,
+            request_binding_digest: binding,
+            device_id: session.device_id.clone(),
+            session_id: session.session_id.clone(),
+            permit_generation: permit.permit_generation(),
+            reporter: reporter_id.clone(),
+            observed_at_secs: 1_005,
+            post_restart_verified: false,
+            evidence_digest: ev_digest,
+            signature_envelope: sign_envelope(
+                SelfServiceSignerPurpose::ExecutionCompletionReporter.signature_domain(),
+                payload,
+                &keys_reporter,
+            ),
+        },
+        &crypto,
+        &full_signers,
+    )?;
+
+    // Revoking the reporter AFTER evidence verification fails closed on both
+    // PortalRequest::complete and PortalRequestTxn::complete.
+    let mut direct_req = repo.get(&tenant_a, "req-revoke-complete")?.clone();
+    assert_eq!(
+        direct_req.complete(&verified_ev, 1_006, &revoked_signers),
+        Err(SelfServiceError::UnauthorizedSigner)
+    );
+    assert_eq!(direct_req.state(), PortalRequestState::Installing);
+
+    assert_eq!(
+        repo.update_request(&tenant_a, "req-revoke-complete", |txn| {
+            txn.complete(&verified_ev, 1_006, &revoked_signers)
+        }),
+        Err(SelfServiceError::UnauthorizedSigner)
+    );
+    assert_eq!(
+        repo.get(&tenant_a, "req-revoke-complete")?.state(),
+        PortalRequestState::Installing
+    );
+
+    // With the reporter still enrolled, both direct and transactional completion succeed.
+    direct_req.complete(&verified_ev, 1_006, &full_signers)?;
+    assert_eq!(direct_req.state(), PortalRequestState::Completed);
+
+    repo.update_request(&tenant_a, "req-revoke-complete", |txn| {
+        txn.complete(&verified_ev, 1_006, &full_signers)
+    })?;
+    assert_eq!(
+        repo.get(&tenant_a, "req-revoke-complete")?.state(),
+        PortalRequestState::Completed
+    );
+    Ok(())
+}
+
+#[test]
+fn session_cache_two_phase_capacity_projection_and_prior_generation_invariants() -> TestResult {
+    let verifier = DeterministicSelfServiceVerifier;
+    let crypto = test_crypto_context(&verifier);
+    let tenant_a = tenant("tenant-a")?;
+    let tenant_b = tenant("tenant-b")?;
+    let publisher = principal("svc-cache-2pc")?;
+    let ckpt_pub = principal("svc-ckpt-2pc")?;
+    let pub_keys = signer_keys("svc-cache-2pc", 0xA1);
+    let ckpt_keys = signer_keys("svc-ckpt-2pc", 0xA2);
+    let mut store = SessionCacheStore::new_ephemeral_unhydrated();
+
+    let sign_and_verify_cache =
+        |tenant_str: &str,
+         user_str: &str,
+         dev: &str,
+         sess: &str,
+         generation: u64,
+         captured_at: i64,
+         ttl: i64|
+         -> Result<VerifiedOfflineCatalogCache, Box<dyn std::error::Error>> {
+            let t = tenant(tenant_str)?;
+            let signers = [AuthorizedSelfServiceSigner {
+                tenant_id: &t,
+                principal_id: &publisher,
+                purpose: SelfServiceSignerPurpose::CatalogCachePublisher,
+                device_id: None,
+                trusted_keys: &pub_keys,
+            }];
+            let session = sample_session(
+                tenant_str,
+                user_str,
+                dev,
+                sess,
+                HostClass::SingleUserWorkstation,
+            )?;
+            let cache = OfflineCatalogCache::from_projection(
+                &session,
+                publisher.clone(),
+                generation,
+                vec![],
+                captured_at,
+                ttl,
+            )?;
+            verify_cache_for_store(&cache, &pub_keys, &crypto, &signers)
+        };
+
+    let sign_pending_checkpoint = |pending: &PendingCacheAdmission| -> Result<
+        (VerifiedCacheFloorCheckpoint, TrustedCheckpointAnchor),
+        Box<dyn std::error::Error>,
+    > {
+        let ckpt = pending.checkpoint();
+        let signers = [AuthorizedSelfServiceSigner {
+            tenant_id: ckpt.tenant_id(),
+            principal_id: &ckpt_pub,
+            purpose: SelfServiceSignerPurpose::CacheCheckpointAuthority,
+            device_id: None,
+            trusted_keys: &ckpt_keys,
+        }];
+        let verified = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
+            sign_floor_checkpoint_envelope(ckpt, &ckpt_keys)?,
+            &crypto,
+            &signers,
+        )?;
+        let anchor = TrustedCheckpointAnchor::ExactCheckpoint {
+            tenant_id: ckpt.tenant_id().clone(),
+            expected_generation: ckpt.checkpoint_generation(),
+            expected_digest: ckpt.checkpoint_digest(),
+        };
+        Ok((verified, anchor))
+    };
+
+    // 1. Fresh tenant prepare observes expected_prior_checkpoint_generation == 0; subsequent
+    //    prepares observe 1 and 2, verifying exact prior generation tracking.
+    let cache_a_expired =
+        sign_and_verify_cache("tenant-a", "alice", "dev-expired", "sess-e", 1, 1_000, 60)?;
+    let pending_a1 = store.prepare_put(cache_a_expired, ckpt_pub.clone(), 1_000)?;
+    assert_eq!(pending_a1.expected_prior_checkpoint_generation(), 0);
+    let (v_a1, a_a1) = sign_pending_checkpoint(&pending_a1)?;
+    store.commit_put(pending_a1, &v_a1, &a_a1, 1_000)?;
+
+    let live_t = 1_000 + MAX_OFFLINE_CACHE_TTL_SECS - 10;
+    let cache_a_live =
+        sign_and_verify_cache("tenant-a", "alice", "dev-live", "sess-l", 1, live_t, 3_600)?;
+    let pending_a2 = store.prepare_put(cache_a_live, ckpt_pub.clone(), live_t)?;
+    assert_eq!(pending_a2.expected_prior_checkpoint_generation(), 1);
+    let (v_a2, a_a2) = sign_pending_checkpoint(&pending_a2)?;
+    store.commit_put(pending_a2, &v_a2, &a_a2, live_t)?;
+
+    // Also admit a live floor for tenant_b so cross-tenant isolation in prepare_put is exercised.
+    let cache_b_live =
+        sign_and_verify_cache("tenant-b", "bob", "dev-b1", "sess-b", 1, live_t, 3_600)?;
+    let pending_b1 = store.prepare_put(cache_b_live, ckpt_pub.clone(), live_t)?;
+    assert_eq!(pending_b1.expected_prior_checkpoint_generation(), 0);
+    let (v_b1, a_b1) = sign_pending_checkpoint(&pending_b1)?;
+    store.commit_put(pending_b1, &v_b1, &a_b1, live_t)?;
+    assert_ne!(tenant_a, tenant_b);
+
+    // 2. After dev-expired's replay horizon (1_000 + MAX_OFFLINE_CACHE_TTL_SECS) has elapsed,
+    //    dev-expired must be omitted from tenant_a's projected checkpoint, dev-live must be kept,
+    //    and tenant_b's live floor must never leak into tenant_a's checkpoint.
+    let after_horizon = 1_000 + MAX_OFFLINE_CACHE_TTL_SECS + 10;
+    let cache_a_new = sign_and_verify_cache(
+        "tenant-a",
+        "alice",
+        "dev-new",
+        "sess-n",
+        1,
+        after_horizon,
+        3_600,
+    )?;
+    let pending_a3 = store.prepare_put(cache_a_new, ckpt_pub.clone(), after_horizon)?;
+    assert_eq!(pending_a3.expected_prior_checkpoint_generation(), 2);
+    let projected_devices: Vec<&str> = pending_a3
+        .checkpoint()
+        .floors()
+        .iter()
+        .map(|f| {
+            assert_eq!(&f.tenant_id, &tenant_a);
+            f.device_id.as_str()
+        })
+        .collect();
+    assert_eq!(projected_devices, vec!["dev-live", "dev-new"]);
+    let (v_a3, a_a3) = sign_pending_checkpoint(&pending_a3)?;
+    store.commit_put(pending_a3, &v_a3, &a_a3, after_horizon)?;
+
+    // 3. Exact MAX_HYDRATED_TENANTS capacity enforcement on BOTH prepare_put and commit_put.
+    let mut cap_store = SessionCacheStore::new_ephemeral_unhydrated();
+    for idx in 1..MAX_HYDRATED_TENANTS {
+        let t_name = format!("01960000-0000-7000-8000-{idx:012x}");
+        let c = sign_and_verify_cache(&t_name, "alice", "dev-cap", "sess-cap", 1, 2_000, 3_600)?;
+        let p = cap_store.prepare_put(c, ckpt_pub.clone(), 2_000)?;
+        let (v, a) = sign_pending_checkpoint(&p)?;
+        cap_store.commit_put(p, &v, &a, 2_000)?;
+    }
+
+    // Stage a pending admission for a brand-new tenant while 1 slot remains free.
+    let t_staged_name = format!("01960000-0000-7000-8000-{:012x}", MAX_HYDRATED_TENANTS + 1);
+    let c_staged_overflow = sign_and_verify_cache(
+        &t_staged_name,
+        "alice",
+        "dev-cap",
+        "sess-cap",
+        1,
+        2_000,
+        3_600,
+    )?;
+    let pending_staged_overflow =
+        cap_store.prepare_put(c_staged_overflow, ckpt_pub.clone(), 2_000)?;
+    let (v_staged_overflow, a_staged_overflow) = sign_pending_checkpoint(&pending_staged_overflow)?;
+
+    // Now consume the final tenant slot with t_last (reaching exact MAX_HYDRATED_TENANTS).
+    let t_last_name = format!("01960000-0000-7000-8000-{MAX_HYDRATED_TENANTS:012x}");
+    let c_last = sign_and_verify_cache(
+        &t_last_name,
+        "alice",
+        "dev-cap",
+        "sess-cap",
+        1,
+        2_000,
+        3_600,
+    )?;
+    let p_last = cap_store.prepare_put(c_last, ckpt_pub.clone(), 2_000)?;
+    let (v_last, a_last) = sign_pending_checkpoint(&p_last)?;
+    cap_store.commit_put(p_last, &v_last, &a_last, 2_000)?;
+
+    // Brand-new tenant prepare_put fails with CapacityExceeded at MAX_HYDRATED_TENANTS.
+    let t_extra_name = format!("01960000-0000-7000-8000-{:012x}", MAX_HYDRATED_TENANTS + 2);
+    let c_extra = sign_and_verify_cache(
+        &t_extra_name,
+        "alice",
+        "dev-cap",
+        "sess-cap",
+        1,
+        2_000,
+        3_600,
+    )?;
+    assert_eq!(
+        cap_store.prepare_put(c_extra, ckpt_pub.clone(), 2_000),
+        Err(SelfServiceError::CapacityExceeded {
+            resource: "session_cache_store.hydrated_tenants",
+            limit: MAX_HYDRATED_TENANTS,
+        })
+    );
+
+    // Committing the previously staged unhydrated tenant now fails commit_put with CapacityExceeded.
+    assert_eq!(
+        cap_store.commit_put(
+            pending_staged_overflow,
+            &v_staged_overflow,
+            &a_staged_overflow,
+            2_000
+        ),
+        Err(SelfServiceError::CapacityExceeded {
+            resource: "session_cache_store.hydrated_tenants",
+            limit: MAX_HYDRATED_TENANTS,
+        })
+    );
+
+    // Existing hydrated tenant t_last STILL succeeds both prepare_put and commit_put at full capacity.
+    let c_last_v2 = sign_and_verify_cache(
+        &t_last_name,
+        "alice",
+        "dev-cap",
+        "sess-cap",
+        2,
+        2_010,
+        3_600,
+    )?;
+    let p_last_v2 = cap_store.prepare_put(c_last_v2, ckpt_pub.clone(), 2_010)?;
+    assert_eq!(p_last_v2.expected_prior_checkpoint_generation(), 1);
+    let (v_last_v2, a_last_v2) = sign_pending_checkpoint(&p_last_v2)?;
+    cap_store.commit_put(p_last_v2, &v_last_v2, &a_last_v2, 2_010)?;
+
     Ok(())
 }
