@@ -38,13 +38,16 @@ use crate::model::{
 /// Maximum permitted offline catalog cache TTL in seconds (7 days).
 pub const MAX_OFFLINE_CACHE_TTL_SECS: i64 = 7 * 86_400;
 
-/// Maximum permitted age of a persisted anti-rollback floor checkpoint at hydration time in
-/// seconds (7 days, matching [`MAX_OFFLINE_CACHE_TTL_SECS`]).
+/// Maximum permitted age of a persisted anti-rollback floor checkpoint at hydration time when
+/// hydrated under [`TrustedCheckpointAnchor::MinimumGeneration`] (7 days, matching
+/// [`MAX_OFFLINE_CACHE_TTL_SECS`]).
 ///
-/// Checkpoints older than this ceiling fail closed with [`SelfServiceError::DeadlinePassed`], and
-/// future-dated checkpoints (`captured_at_secs > now_secs`) fail closed with
-/// [`SelfServiceError::InvalidField`]. Freshness validation supplements — and never replaces — the
-/// trusted rollback-protected [`TrustedCheckpointAnchor`].
+/// Checkpoints hydrated under [`TrustedCheckpointAnchor::MinimumGeneration`] that are older than
+/// this ceiling fail closed with [`SelfServiceError::DeadlinePassed`]. Checkpoints pinned by
+/// [`TrustedCheckpointAnchor::ExactCheckpoint`] (whose rollback protection is guaranteed by the
+/// exact generation + digest pin) may recover across idle-tenant restarts older than seven days
+/// while skipping already-expired per-device floors. In all cases, future-dated checkpoints
+/// (`captured_at_secs > now_secs`) fail closed with [`SelfServiceError::InvalidField`].
 pub const MAX_CHECKPOINT_AGE_SECS: i64 = MAX_OFFLINE_CACHE_TTL_SECS;
 
 /// Trusted rollback-protected currentness anchor injected through the persistence or control-plane
@@ -105,28 +108,47 @@ impl TrustedCheckpointAnchor {
     }
 }
 
-/// Maximum number of concurrent session caches stored in [`SessionCacheStore`].
-pub const MAX_CACHED_SESSIONS: usize = 1_024;
+/// Maximum number of distinct hydrated tenants tracked simultaneously inside a single
+/// [`SessionCacheStore`].
+///
+/// Each admitted tenant reserves its full per-tenant session cache budget
+/// (`max_cached_sessions_per_tenant`) and per-device anti-rollback floor budget
+/// (`max_device_generation_floors_per_tenant`) inside the store-wide ceilings so activity in one
+/// tenant can never starve another admitted tenant. Idle tenants whose caches and device replay
+/// horizons have all elapsed may be explicitly retired via [`SessionCacheStore::retire_idle_tenant`].
+pub const MAX_HYDRATED_TENANTS: usize = 64;
 
 /// Maximum number of concurrent session caches permitted for any single tenant inside a shared
 /// [`SessionCacheStore`].
-pub const MAX_CACHED_SESSIONS_PER_TENANT: usize = 256;
+pub const MAX_CACHED_SESSIONS_PER_TENANT: usize = 64;
 
-/// Maximum number of `(tenant_id, user_id, device_id)` anti-rollback generation floors retained
-/// in [`SessionCacheStore`].
-pub const MAX_DEVICE_GENERATION_FLOORS: usize = 4_096;
+/// Maximum number of concurrent session caches stored across all tenants in [`SessionCacheStore`]
+/// (`MAX_HYDRATED_TENANTS * MAX_CACHED_SESSIONS_PER_TENANT`).
+pub const MAX_CACHED_SESSIONS: usize = MAX_HYDRATED_TENANTS * MAX_CACHED_SESSIONS_PER_TENANT;
 
 /// Maximum number of `(tenant_id, user_id, device_id)` anti-rollback generation floors permitted
 /// for any single tenant inside a shared [`SessionCacheStore`].
-pub const MAX_DEVICE_GENERATION_FLOORS_PER_TENANT: usize = 1_024;
+pub const MAX_DEVICE_GENERATION_FLOORS_PER_TENANT: usize = 256;
+
+/// Maximum number of `(tenant_id, user_id, device_id)` anti-rollback generation floors retained
+/// across all tenants in [`SessionCacheStore`]
+/// (`MAX_HYDRATED_TENANTS * MAX_DEVICE_GENERATION_FLOORS_PER_TENANT`).
+pub const MAX_DEVICE_GENERATION_FLOORS: usize =
+    MAX_HYDRATED_TENANTS * MAX_DEVICE_GENERATION_FLOORS_PER_TENANT;
 
 /// Configurable store-wide and per-tenant isolation bounds for [`SessionCacheStore`].
+///
+/// Enforces reserved per-tenant headroom:
+/// `max_hydrated_tenants * max_cached_sessions_per_tenant <= max_cached_sessions` and
+/// `max_hydrated_tenants * max_device_generation_floors_per_tenant <= max_device_generation_floors`
+/// so no set of sibling tenants can exhaust global session or device-floor capacity for another
+/// admitted tenant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionCacheLimits {
     /// Maximum total concurrent session caches across all tenants (`1..=MAX_CACHED_SESSIONS`).
     pub max_cached_sessions: usize,
     /// Maximum concurrent session caches permitted for any single tenant
-    /// (`1..=max_cached_sessions`).
+    /// (`1..=MAX_CACHED_SESSIONS_PER_TENANT.min(max_cached_sessions)`).
     pub max_cached_sessions_per_tenant: usize,
     /// Maximum total per-device anti-rollback generation floors across all tenants
     /// (`1..=MAX_DEVICE_GENERATION_FLOORS`).
@@ -134,7 +156,7 @@ pub struct SessionCacheLimits {
     /// Maximum per-device anti-rollback generation floors permitted for any single tenant
     /// (`1..=MAX_DEVICE_GENERATION_FLOORS_PER_TENANT.min(max_device_generation_floors)`).
     pub max_device_generation_floors_per_tenant: usize,
-    /// Maximum distinct hydrated tenants tracked over the lifetime of the store
+    /// Maximum distinct active/hydrated tenants tracked simultaneously in the store
     /// (`1..=MAX_HYDRATED_TENANTS`).
     pub max_hydrated_tenants: usize,
 }
@@ -152,11 +174,14 @@ impl Default for SessionCacheLimits {
 }
 
 impl SessionCacheLimits {
-    /// Validate that all configured limits are positive and within hard compile-time ceilings.
+    /// Validate that all configured limits are positive, within hard compile-time ceilings, and
+    /// reserve each admitted tenant's full session and device-floor headroom inside store-wide
+    /// capacity ceilings.
     ///
     /// # Errors
     ///
-    /// Returns [`SelfServiceError::InvalidField`] if any bound is zero or exceeds its ceiling.
+    /// Returns [`SelfServiceError::InvalidField`] if any bound is zero, exceeds its ceiling, or
+    /// under-provisions global capacity relative to `max_hydrated_tenants`.
     pub fn validate(self) -> Result<(), SelfServiceError> {
         if self.max_cached_sessions == 0 || self.max_cached_sessions > MAX_CACHED_SESSIONS {
             return Err(SelfServiceError::InvalidField {
@@ -164,6 +189,7 @@ impl SessionCacheLimits {
             });
         }
         if self.max_cached_sessions_per_tenant == 0
+            || self.max_cached_sessions_per_tenant > MAX_CACHED_SESSIONS_PER_TENANT
             || self.max_cached_sessions_per_tenant > self.max_cached_sessions
         {
             return Err(SelfServiceError::InvalidField {
@@ -191,29 +217,35 @@ impl SessionCacheLimits {
                 field: "session_cache_limits.max_hydrated_tenants",
             });
         }
+        let Some(reserved_sessions) = self
+            .max_hydrated_tenants
+            .checked_mul(self.max_cached_sessions_per_tenant)
+        else {
+            return Err(SelfServiceError::InvalidField {
+                field: "session_cache_limits.max_cached_sessions",
+            });
+        };
+        if reserved_sessions > self.max_cached_sessions {
+            return Err(SelfServiceError::InvalidField {
+                field: "session_cache_limits.max_cached_sessions",
+            });
+        }
+        let Some(reserved_floors) = self
+            .max_hydrated_tenants
+            .checked_mul(self.max_device_generation_floors_per_tenant)
+        else {
+            return Err(SelfServiceError::InvalidField {
+                field: "session_cache_limits.max_device_generation_floors",
+            });
+        };
+        if reserved_floors > self.max_device_generation_floors {
+            return Err(SelfServiceError::InvalidField {
+                field: "session_cache_limits.max_device_generation_floors",
+            });
+        }
         Ok(())
     }
 }
-
-/// Maximum number of distinct hydrated tenants tracked over the lifetime of a
-/// [`SessionCacheStore`].
-///
-/// Prevents unbounded memory growth in per-tenant checkpoint-generation tracking when empty-floor
-/// checkpoints are hydrated across many tenants. Because forgetting a tenant's last hydrated
-/// checkpoint generation when its individual device floors expire would weaken checkpoint replay
-/// protection (allowing replay of an older authentic checkpoint), hydrated tenant entries are not
-/// automatically evicted; this constant therefore bounds distinct hydrated tenants over the
-/// store's lifetime (already-hydrated tenants may continue hydrating higher checkpoint
-/// generations at capacity).
-///
-/// # Deployment sharding guidance
-///
-/// Deployments serving more than `MAX_HYDRATED_TENANTS` distinct tenants over a single process
-/// lifetime MUST partition tenants across sharded [`SessionCacheStore`] instances (for example by
-/// consistent tenant-ID shard ring) or rotate process instances with fresh rollback-protected
-/// [`TrustedCheckpointAnchor`] pins rather than attempting to evict hydrated tenant watermarks in
-/// place.
-pub const MAX_HYDRATED_TENANTS: usize = 1_024;
 
 /// Exact durably acknowledged tenant checkpoint coordinate used as the compare-and-swap
 /// precondition for [`CheckpointAnchorStore::compare_and_swap_checkpoint`].
@@ -851,15 +883,9 @@ impl OfflineCatalogCache {
 
     /// Inspect cached catalog entries in read-only mode for `active_session` at `now_secs`.
     ///
-    /// Strictly enforces tenant match, `(user_id, device_id, session_id)` match, and snapshot
-    /// temporal validity.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SelfServiceError::TenantMismatch`], [`SelfServiceError::SessionMismatch`],
-    /// [`SelfServiceError::WindowClosed`] (if `now_secs < captured_at_secs`), or
-    /// [`SelfServiceError::DeadlinePassed`] (if `now_secs >= expires_at_secs`).
-    pub fn inspect(
+    /// Crate-private so external callers MUST read snapshots through [`SessionCacheStore::inspect`]
+    /// with a monotonic [`TrustedNow`] sample and per-device anti-rollback floor enforcement.
+    pub(crate) fn inspect(
         &self,
         active_session: &SessionContext,
         now_secs: i64,
@@ -883,16 +909,10 @@ impl OfflineCatalogCache {
         Ok(&self.entries)
     }
 
-    /// Attempt to start an installation directly from the offline cache.
-    ///
-    /// Offline caches are strictly read-only: after validating session ownership and freshness,
-    /// this method unconditionally fails closed with [`SelfServiceError::OfflineCacheReadOnly`].
-    ///
-    /// # Errors
-    ///
-    /// Always returns an error: session/freshness errors if invalid, or
-    /// [`SelfServiceError::OfflineCacheReadOnly`] for any valid session.
-    pub fn attempt_offline_install(
+    /// Attempt to start an installation directly from the offline cache; crate-private so external
+    /// callers MUST invoke [`SessionCacheStore::attempt_offline_install`].
+    #[cfg(test)]
+    pub(crate) fn attempt_offline_install(
         &self,
         active_session: &SessionContext,
         now_secs: i64,
@@ -1077,11 +1097,9 @@ impl VerifiedOfflineCatalogCache {
 
     /// Inspect cached catalog entries in read-only mode for `active_session` at `now_secs`.
     ///
-    /// # Errors
-    ///
-    /// Returns the same validation, isolation, and freshness errors as
-    /// [`OfflineCatalogCache::inspect`].
-    pub fn inspect(
+    /// Crate-private so external callers MUST read snapshots through [`SessionCacheStore::inspect`]
+    /// with monotonic [`TrustedNow`] and per-device anti-rollback floor enforcement.
+    pub(crate) fn inspect(
         &self,
         active_session: &SessionContext,
         now_secs: i64,
@@ -1089,13 +1107,10 @@ impl VerifiedOfflineCatalogCache {
         self.inner.inspect(active_session, now_secs)
     }
 
-    /// Attempt to start an installation directly from the offline cache; unconditionally fails
-    /// closed with [`SelfServiceError::OfflineCacheReadOnly`] for valid sessions.
-    ///
-    /// # Errors
-    ///
-    /// Always returns an error (`OfflineCacheReadOnly` or session/freshness failure).
-    pub fn attempt_offline_install(
+    /// Attempt to start an installation directly from the offline cache; crate-private so external
+    /// callers MUST invoke [`SessionCacheStore::attempt_offline_install`].
+    #[cfg(test)]
+    pub(crate) fn attempt_offline_install(
         &self,
         active_session: &SessionContext,
         now_secs: i64,
@@ -1215,6 +1230,7 @@ fn next_store_instance_id() -> u64 {
 #[derive(Debug, PartialEq, Eq)]
 pub struct PendingCacheAdmission {
     store_instance_id: u64,
+    reservation_nonce: u64,
     expected_prior_checkpoint_generation: u64,
     expected_prior_checkpoint_digest: Option<Sha256Digest>,
     cache: VerifiedOfflineCatalogCache,
@@ -1305,9 +1321,17 @@ impl core::error::Error for PendingCacheAdmissionError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingAdmissionReservation {
+    reservation_nonce: u64,
     expected_prior_checkpoint_generation: u64,
     expected_prior_checkpoint_digest: Option<Sha256Digest>,
     staged_checkpoint_digest: Sha256Digest,
+    staged_cache_snapshot_digest: Sha256Digest,
+}
+
+#[derive(Debug, Default)]
+struct ReclaimPlan {
+    expired_caches: Vec<SessionCacheKey>,
+    expired_floors: Vec<DeviceCacheKey>,
 }
 
 /// Bounded in-memory store holding cryptographically authenticated, isolated per-session offline
@@ -1364,6 +1388,7 @@ struct PendingAdmissionReservation {
 #[derive(Debug)]
 pub struct SessionCacheStore {
     store_instance_id: u64,
+    next_reservation_nonce: u64,
     limits: SessionCacheLimits,
     caches: BTreeMap<SessionCacheKey, VerifiedOfflineCatalogCache>,
     device_generation_floors: BTreeMap<DeviceCacheKey, GenerationWatermark>,
@@ -1391,6 +1416,7 @@ impl SessionCacheStore {
     pub fn new() -> Self {
         Self {
             store_instance_id: next_store_instance_id(),
+            next_reservation_nonce: 1,
             limits: SessionCacheLimits::default(),
             caches: BTreeMap::new(),
             device_generation_floors: BTreeMap::new(),
@@ -1412,6 +1438,7 @@ impl SessionCacheStore {
         limits.validate()?;
         Ok(Self {
             store_instance_id: next_store_instance_id(),
+            next_reservation_nonce: 1,
             limits,
             caches: BTreeMap::new(),
             device_generation_floors: BTreeMap::new(),
@@ -1438,6 +1465,7 @@ impl SessionCacheStore {
     pub fn new_ephemeral_unhydrated() -> Self {
         Self {
             store_instance_id: next_store_instance_id(),
+            next_reservation_nonce: 1,
             limits: SessionCacheLimits::default(),
             caches: BTreeMap::new(),
             device_generation_floors: BTreeMap::new(),
@@ -1462,6 +1490,7 @@ impl SessionCacheStore {
         limits.validate()?;
         Ok(Self {
             store_instance_id: next_store_instance_id(),
+            next_reservation_nonce: 1,
             limits,
             caches: BTreeMap::new(),
             device_generation_floors: BTreeMap::new(),
@@ -1607,14 +1636,15 @@ impl SessionCacheStore {
     /// Export a canonical, tenant-scoped [`CacheFloorCheckpoint`] capturing all unexpired
     /// per-device anti-rollback generation floors for durable signed persistence across restarts.
     ///
-    /// Rejects wall-clock regression (`now.secs() < last_trusted_now_secs`) before filtering floors.
+    /// Rejects wall-clock regression (`now.secs() < last_trusted_now_secs`) before filtering floors
+    /// and advances the store's trusted monotonic clock high-water mark to `now.secs()`.
     ///
     /// # Errors
     ///
     /// Returns [`SelfServiceError::InvalidField`] if `now` regresses behind the store's trusted
     /// clock high-water mark or `checkpoint_generation == 0`, or canonical encoding/digest errors.
     pub fn export_floor_checkpoint(
-        &self,
+        &mut self,
         tenant_id: &TenantId,
         publisher: PrincipalId,
         checkpoint_generation: u64,
@@ -1651,6 +1681,7 @@ impl SessionCacheStore {
             &floors,
         )?;
         let checkpoint_digest = try_sha256(&payload)?;
+        self.advance_trusted_now(now_secs);
         Ok(CacheFloorCheckpoint {
             tenant_id: tenant_id.clone(),
             publisher,
@@ -1673,22 +1704,28 @@ impl SessionCacheStore {
     ///    hardcoded floor across restarts) so replaying an older authentic checkpoint after
     ///    restart fails closed with [`SelfServiceError::CacheRollbackDetected`].
     /// 3. Strictly monotonic in-process `checkpoint_generation` per tenant.
-    /// 4. Checkpoint timestamp freshness (`captured_at_secs <= now_secs` and
-    ///    `now_secs - captured_at_secs <= MAX_CHECKPOINT_AGE_SECS`).
-    /// 5. Bounded store-lifetime distinct hydrated tenants ([`MAX_HYDRATED_TENANTS`]) checked
-    ///    atomically before any floor reclamation or state mutation; entries are intentionally
-    ///    retained across device-floor expiry so checkpoint replay protection is never weakened,
-    ///    and already-hydrated tenants may continue hydrating higher generations at capacity.
+    /// 4. Checkpoint timestamp checks (`captured_at_secs <= now_secs`, plus
+    ///    `now_secs - captured_at_secs <= MAX_CHECKPOINT_AGE_SECS` when `anchor` is
+    ///    [`TrustedCheckpointAnchor::MinimumGeneration`]; exact pins via
+    ///    [`TrustedCheckpointAnchor::ExactCheckpoint`] recover cleanly across idle periods longer
+    ///    than seven days while skipping already-expired device floors).
+    /// 5. Bounded distinct hydrated tenants ([`MAX_HYDRATED_TENANTS`]) checked atomically before
+    ///    any floor reclamation or state mutation; entries are retained across device-floor expiry
+    ///    until explicitly retired via [`SessionCacheStore::retire_idle_tenant`], and
+    ///    already-hydrated tenants may continue hydrating higher generations at capacity.
     ///
-    /// Floors are merged monotonically (never lowered) and already-expired floors
-    /// (`replay_horizon_secs <= now_secs`) are skipped without consuming floor capacity.
+    /// Floors are merged monotonically (never lowered), already-expired floors
+    /// (`replay_horizon_secs <= now_secs`) are skipped without consuming floor capacity, and any
+    /// stored session cache superseded by a hydrated device floor (`cache.generation() < floor`)
+    /// is evicted.
     ///
     /// # Errors
     ///
     /// Returns [`SelfServiceError::TenantMismatch`] if `checkpoint` and `anchor` refer to
     /// different tenants, [`SelfServiceError::InvalidField`] if the anchor contains a zero
     /// generation or `checkpoint.captured_at_secs() > now_secs`,
-    /// [`SelfServiceError::DeadlinePassed`] if the checkpoint exceeds [`MAX_CHECKPOINT_AGE_SECS`],
+    /// [`SelfServiceError::DeadlinePassed`] if a [`TrustedCheckpointAnchor::MinimumGeneration`]
+    /// checkpoint exceeds [`MAX_CHECKPOINT_AGE_SECS`],
     /// [`SelfServiceError::CacheRollbackDetected`] if `checkpoint` fails the anchor currentness
     /// check or does not strictly exceed the last hydrated checkpoint generation for the tenant,
     /// or [`SelfServiceError::CapacityExceeded`] if admitting an unseen tenant would exceed
@@ -1753,6 +1790,8 @@ impl SessionCacheStore {
                 }
             }
         }
+        let enforce_age_ceiling =
+            matches!(anchor, TrustedCheckpointAnchor::MinimumGeneration { .. });
         if checkpoint.checkpoint_generation() <= prev_gen {
             return Err(SelfServiceError::CacheRollbackDetected);
         }
@@ -1761,11 +1800,13 @@ impl SessionCacheStore {
                 field: "cache_floor_checkpoint.captured_at_secs",
             });
         }
-        let checkpoint_age = now_secs
-            .checked_sub(checkpoint.captured_at_secs())
-            .ok_or(SelfServiceError::DeadlinePassed)?;
-        if checkpoint_age > MAX_CHECKPOINT_AGE_SECS {
-            return Err(SelfServiceError::DeadlinePassed);
+        if enforce_age_ceiling {
+            let checkpoint_age = now_secs
+                .checked_sub(checkpoint.captured_at_secs())
+                .ok_or(SelfServiceError::DeadlinePassed)?;
+            if checkpoint_age > MAX_CHECKPOINT_AGE_SECS {
+                return Err(SelfServiceError::DeadlinePassed);
+            }
         }
         if !self.hydrated_checkpoint_generations.contains_key(tenant_id)
             && self.hydrated_checkpoint_generations.len() >= self.limits.max_hydrated_tenants
@@ -1833,6 +1874,16 @@ impl SessionCacheStore {
                 .and_modify(|existing| existing.merge(incoming))
                 .or_insert(incoming);
         }
+        // Evict any cached snapshots for `tenant_id` superseded by newly hydrated device floors.
+        let device_floors = &self.device_generation_floors;
+        self.caches.retain(|session_key, cached| {
+            if &session_key.tenant_id != tenant_id {
+                return true;
+            }
+            let dev_key = DeviceCacheKey::from_session_key(session_key);
+            let floor = device_floors.get(&dev_key).map_or(0, |wm| wm.generation);
+            cached.generation() >= floor
+        });
         let _ = self
             .hydrated_checkpoint_generations
             .insert(tenant_id.clone(), checkpoint.checkpoint_generation());
@@ -1961,18 +2012,30 @@ impl SessionCacheStore {
             checkpoint_digest,
         };
 
+        let reservation_nonce = self.next_reservation_nonce;
+        let next_reservation_nonce =
+            reservation_nonce
+                .checked_add(1)
+                .ok_or(SelfServiceError::InvalidField {
+                    field: "session_cache_store.reservation_nonce",
+                })?;
+
         let _ = self.pending_admissions.insert(
             tenant_id.clone(),
             PendingAdmissionReservation {
+                reservation_nonce,
                 expected_prior_checkpoint_generation: prev_gen,
                 expected_prior_checkpoint_digest: prev_digest,
                 staged_checkpoint_digest: checkpoint_digest,
+                staged_cache_snapshot_digest: cache.snapshot_digest(),
             },
         );
+        self.next_reservation_nonce = next_reservation_nonce;
         self.advance_trusted_now(now_secs);
 
         Ok(PendingCacheAdmission {
             store_instance_id: self.store_instance_id,
+            reservation_nonce,
             expected_prior_checkpoint_generation: prev_gen,
             expected_prior_checkpoint_digest: prev_digest,
             cache,
@@ -2064,9 +2127,9 @@ impl SessionCacheStore {
             Ok(ts) => ts,
             Err(error) => return Err(PendingCacheAdmissionError::new(error, pending)),
         };
-        let expired_floors =
+        let reclaim =
             match self.validate_staged_admission_before_persist(&pending, checkpoint, now_secs) {
-                Ok(expired) => expired,
+                Ok(plan) => plan,
                 Err(error) => return Err(PendingCacheAdmissionError::new(error, pending)),
             };
         if anchor.tenant_id() != pending.cache.tenant_id() {
@@ -2097,15 +2160,14 @@ impl SessionCacheStore {
                 ));
             }
         }
-        for expired_key in expired_floors {
-            let _ = self.device_generation_floors.remove(&expired_key);
-        }
+        self.apply_reclaim_plan(reclaim);
 
         let tenant_id = pending.cache.tenant_id().clone();
         let key = SessionCacheKey::from_cache(pending.cache.as_cache());
         let device_key = DeviceCacheKey::from_cache(pending.cache.as_cache());
         let incoming_wm = GenerationWatermark::from_cache(pending.cache.as_cache());
         let _ = self.pending_admissions.remove(&tenant_id);
+        self.evict_superseded_device_caches(&device_key, incoming_wm.generation);
         let _ = self.caches.insert(key, pending.cache);
         self.device_generation_floors
             .entry(device_key)
@@ -2169,7 +2231,10 @@ impl SessionCacheStore {
                 pending,
             ));
         };
-        if reservation.staged_checkpoint_digest != pending.checkpoint.checkpoint_digest() {
+        if reservation.reservation_nonce != pending.reservation_nonce
+            || reservation.staged_checkpoint_digest != pending.checkpoint.checkpoint_digest()
+            || reservation.staged_cache_snapshot_digest != pending.cache.snapshot_digest()
+        {
             return Err(PendingCacheAdmissionError::new(
                 SelfServiceError::CacheRollbackDetected,
                 pending,
@@ -2209,14 +2274,14 @@ impl SessionCacheStore {
     ///    [`MAX_CHECKPOINT_AGE_SECS`] freshness (even if the long-lived prior checkpoint is older
     ///    than seven days).
     /// 2. **Advanced durable checkpoint:** `durable_checkpoint` and `durable_anchor`
-    ///    (`ExactCheckpoint`) prove a strictly newer, fresh (`<= MAX_CHECKPOINT_AGE_SECS`)
-    ///    durable checkpoint (such as a winning sibling admission); monotonically merges its
-    ///    floors, advances the tenant's hydrated generation and digest, and releases the
-    ///    reservation.
+    ///    (`ExactCheckpoint`) prove a strictly newer durable checkpoint (such as a winning
+    ///    sibling admission) with `captured_at_secs <= now.secs()`; monotonically merges its
+    ///    unexpired floors, evicts any superseded device caches, advances the tenant's hydrated
+    ///    generation and digest, and releases the reservation.
     ///
     /// Any other anchor variant ([`TrustedCheckpointAnchor::MinimumGeneration`]), clock
-    /// regression, future checkpoint, stale advanced checkpoint, or generation/digest regression
-    /// fails closed and leaves the reservation locked.
+    /// regression, future checkpoint, or generation/digest regression fails closed and leaves the
+    /// reservation locked.
     ///
     /// # Errors
     ///
@@ -2224,12 +2289,10 @@ impl SessionCacheStore {
     /// belongs to another tenant, [`SelfServiceError::InvalidField`] if `now` regresses behind
     /// the store clock, the anchor generation is zero, or
     /// `durable_checkpoint.captured_at_secs() > now.secs()`,
-    /// [`SelfServiceError::DeadlinePassed`] if an advanced durable checkpoint exceeds
-    /// [`MAX_CHECKPOINT_AGE_SECS`], [`SelfServiceError::CacheRollbackDetected`] if no reservation
-    /// is active for `tenant_id`, `durable_anchor` is not an exact match for `durable_checkpoint`,
-    /// or `durable_checkpoint` regresses behind the expected prior state, or
-    /// [`SelfServiceError::CapacityExceeded`] if hydrating an advanced checkpoint would exceed
-    /// store capacity bounds.
+    /// [`SelfServiceError::CacheRollbackDetected`] if no reservation is active for `tenant_id`,
+    /// `durable_anchor` is not an exact match for `durable_checkpoint`, or `durable_checkpoint`
+    /// regresses behind the expected prior state, or [`SelfServiceError::CapacityExceeded`] if
+    /// hydrating an advanced checkpoint would exceed store capacity bounds.
     pub fn recover_pending_put(
         &mut self,
         tenant_id: &TenantId,
@@ -2289,7 +2352,7 @@ impl SessionCacheStore {
         pending: &PendingCacheAdmission,
         checkpoint: &VerifiedCacheFloorCheckpoint,
         now_secs: i64,
-    ) -> Result<Vec<DeviceCacheKey>, SelfServiceError> {
+    ) -> Result<ReclaimPlan, SelfServiceError> {
         if pending.store_instance_id != self.store_instance_id {
             return Err(SelfServiceError::CacheRollbackDetected);
         }
@@ -2300,7 +2363,10 @@ impl SessionCacheStore {
         let Some(reservation) = self.pending_admissions.get(tenant_id) else {
             return Err(SelfServiceError::CacheRollbackDetected);
         };
-        if reservation.staged_checkpoint_digest != pending.checkpoint.checkpoint_digest() {
+        if reservation.reservation_nonce != pending.reservation_nonce
+            || reservation.staged_checkpoint_digest != pending.checkpoint.checkpoint_digest()
+            || reservation.staged_cache_snapshot_digest != pending.cache.snapshot_digest()
+        {
             return Err(SelfServiceError::CacheRollbackDetected);
         }
         if !self.hydrated_checkpoint_generations.contains_key(tenant_id)
@@ -2338,7 +2404,7 @@ impl SessionCacheStore {
     /// [`SelfServiceError::InvalidField`] if `cache.captured_at_secs() > now_secs`,
     /// [`SelfServiceError::DeadlinePassed`] if `cache` is already expired at `now_secs`, or
     /// [`SelfServiceError::CapacityExceeded`] if admitting the cache would exceed
-    /// [`MAX_CACHED_SESSIONS`] or [`MAX_DEVICE_GENERATION_FLOORS`].
+    /// [`MAX_HYDRATED_TENANTS`], [`MAX_CACHED_SESSIONS`], or [`MAX_DEVICE_GENERATION_FLOORS`].
     #[cfg(any(test, feature = "test-support"))]
     pub fn put_ephemeral(
         &mut self,
@@ -2349,14 +2415,13 @@ impl SessionCacheStore {
         if self.require_floor_hydration {
             return Err(SelfServiceError::CacheRollbackDetected);
         }
-        let expired_floors = self.validate_admission_preconditions(&cache, now_secs)?;
-        for expired_key in expired_floors {
-            let _ = self.device_generation_floors.remove(&expired_key);
-        }
+        let reclaim = self.validate_admission_preconditions(&cache, now_secs)?;
+        self.apply_reclaim_plan(reclaim);
 
         let key = SessionCacheKey::from_cache(cache.as_cache());
         let device_key = DeviceCacheKey::from_cache(cache.as_cache());
         let incoming_wm = GenerationWatermark::from_cache(cache.as_cache());
+        self.evict_superseded_device_caches(&device_key, incoming_wm.generation);
         let _ = self.caches.insert(key, cache);
         self.device_generation_floors
             .entry(device_key)
@@ -2366,11 +2431,29 @@ impl SessionCacheStore {
         Ok(())
     }
 
+    fn apply_reclaim_plan(&mut self, plan: ReclaimPlan) {
+        for expired_cache in plan.expired_caches {
+            let _ = self.caches.remove(&expired_cache);
+        }
+        for expired_floor in plan.expired_floors {
+            let _ = self.device_generation_floors.remove(&expired_floor);
+        }
+    }
+
+    fn evict_superseded_device_caches(&mut self, device_key: &DeviceCacheKey, min_generation: u64) {
+        self.caches.retain(|session_key, cached| {
+            session_key.tenant_id != device_key.tenant_id
+                || session_key.user_id != device_key.user_id
+                || session_key.device_id != device_key.device_id
+                || cached.generation() >= min_generation
+        });
+    }
+
     fn validate_admission_preconditions(
         &self,
         cache: &VerifiedOfflineCatalogCache,
         now_secs: i64,
-    ) -> Result<Vec<DeviceCacheKey>, SelfServiceError> {
+    ) -> Result<ReclaimPlan, SelfServiceError> {
         if cache.captured_at_secs() > now_secs {
             return Err(SelfServiceError::InvalidField {
                 field: "offline_cache.captured_at_secs",
@@ -2386,16 +2469,52 @@ impl SessionCacheStore {
         if cache.generation() <= effective_floor {
             return Err(SelfServiceError::CacheRollbackDetected);
         }
-        if !self.caches.contains_key(&key) {
-            if self.tenant_cached_session_len(&key.tenant_id)
-                >= self.limits.max_cached_sessions_per_tenant
-            {
+
+        let expired_caches: Vec<SessionCacheKey> = self
+            .caches
+            .iter()
+            .filter(|(_, existing)| now_secs >= existing.expires_at_secs())
+            .map(|(existing_key, _)| existing_key.clone())
+            .collect();
+        let expired_cache_set: BTreeSet<&SessionCacheKey> = expired_caches.iter().collect();
+
+        let mut surviving_total_sessions: usize = 0;
+        let mut surviving_tenant_sessions: usize = 0;
+        let mut surviving_contains_key = false;
+        let mut live_tenants: BTreeSet<TenantId> = self
+            .hydrated_checkpoint_generations
+            .keys()
+            .cloned()
+            .collect();
+        for existing_key in self.caches.keys() {
+            if expired_cache_set.contains(existing_key) {
+                continue;
+            }
+            let same_device = existing_key.tenant_id == device_key.tenant_id
+                && existing_key.user_id == device_key.user_id
+                && existing_key.device_id == device_key.device_id;
+            if same_device && existing_key != &key {
+                // Any surviving sibling session on the same device has generation <=
+                // effective_floor < cache.generation() and is evicted upon commit.
+                continue;
+            }
+            let _ = live_tenants.insert(existing_key.tenant_id.clone());
+            if existing_key == &key {
+                surviving_contains_key = true;
+            }
+            surviving_total_sessions = surviving_total_sessions.saturating_add(1);
+            if existing_key.tenant_id == key.tenant_id {
+                surviving_tenant_sessions = surviving_tenant_sessions.saturating_add(1);
+            }
+        }
+        if !surviving_contains_key {
+            if surviving_tenant_sessions >= self.limits.max_cached_sessions_per_tenant {
                 return Err(SelfServiceError::CapacityExceeded {
                     resource: "session_cache_store.tenant_sessions",
                     limit: self.limits.max_cached_sessions_per_tenant,
                 });
             }
-            if self.caches.len() >= self.limits.max_cached_sessions {
+            if surviving_total_sessions >= self.limits.max_cached_sessions {
                 return Err(SelfServiceError::CapacityExceeded {
                     resource: "session_cache_store",
                     limit: self.limits.max_cached_sessions,
@@ -2403,66 +2522,163 @@ impl SessionCacheStore {
             }
         }
 
-        let existing_device = self.device_generation_floors.contains_key(&device_key);
-        let needs_tenant_floor_check = !existing_device
-            && self.tenant_device_floor_len(&device_key.tenant_id)
-                >= self.limits.max_device_generation_floors_per_tenant;
-        let needs_global_floor_check = !existing_device
-            && self.device_generation_floors.len() >= self.limits.max_device_generation_floors;
-        if needs_tenant_floor_check || needs_global_floor_check {
-            let expired_floors = self.expired_reclaimable_device_floors(now_secs);
-            let expired_floor_set: BTreeSet<&DeviceCacheKey> = expired_floors.iter().collect();
-
-            let mut live_devices: BTreeSet<DeviceCacheKey> = self
-                .device_generation_floors
-                .keys()
-                .filter(|k| !expired_floor_set.contains(*k))
-                .cloned()
-                .collect();
-            let tenant_id = device_key.tenant_id.clone();
-            let _ = live_devices.insert(device_key);
-            let live_tenant_count = live_devices
-                .iter()
-                .filter(|k| k.tenant_id == tenant_id)
-                .count();
-            if live_tenant_count > self.limits.max_device_generation_floors_per_tenant {
-                return Err(SelfServiceError::CapacityExceeded {
-                    resource: "session_cache_store.tenant_device_floors",
-                    limit: self.limits.max_device_generation_floors_per_tenant,
-                });
-            }
-            if live_devices.len() > self.limits.max_device_generation_floors {
-                return Err(SelfServiceError::CapacityExceeded {
-                    resource: "session_cache_store.device_floors",
-                    limit: self.limits.max_device_generation_floors,
-                });
-            }
-            Ok(expired_floors)
-        } else {
-            Ok(Vec::new())
+        let expired_floors = self.expired_reclaimable_device_floors(now_secs);
+        let expired_floor_set: BTreeSet<&DeviceCacheKey> = expired_floors.iter().collect();
+        let mut live_devices: BTreeSet<DeviceCacheKey> = self
+            .device_generation_floors
+            .keys()
+            .filter(|k| !expired_floor_set.contains(*k))
+            .cloned()
+            .collect();
+        for existing_device in &live_devices {
+            let _ = live_tenants.insert(existing_device.tenant_id.clone());
         }
+        let tenant_id = device_key.tenant_id.clone();
+        let _ = live_tenants.insert(tenant_id.clone());
+        if live_tenants.len() > self.limits.max_hydrated_tenants {
+            return Err(SelfServiceError::CapacityExceeded {
+                resource: "session_cache_store.hydrated_tenants",
+                limit: self.limits.max_hydrated_tenants,
+            });
+        }
+        let _ = live_devices.insert(device_key);
+        let live_tenant_count = live_devices
+            .iter()
+            .filter(|k| k.tenant_id == tenant_id)
+            .count();
+        if live_tenant_count > self.limits.max_device_generation_floors_per_tenant {
+            return Err(SelfServiceError::CapacityExceeded {
+                resource: "session_cache_store.tenant_device_floors",
+                limit: self.limits.max_device_generation_floors_per_tenant,
+            });
+        }
+        if live_devices.len() > self.limits.max_device_generation_floors {
+            return Err(SelfServiceError::CapacityExceeded {
+                resource: "session_cache_store.device_floors",
+                limit: self.limits.max_device_generation_floors,
+            });
+        }
+
+        Ok(ReclaimPlan {
+            expired_caches,
+            expired_floors,
+        })
     }
 
     /// Inspect the cached portal catalog for `active_session` at `now`.
     ///
-    /// Rejects wall-clock regression (`now.secs() < last_trusted_now_secs`) before inspecting
-    /// cached entries.
+    /// Rejects wall-clock regression (`now.secs() < last_trusted_now_secs`), advances the store's
+    /// trusted monotonic clock high-water mark to `now.secs()` (so subsequent inspections can
+    /// never rewind behind an observed trusted timestamp even after a cache expiry or rollback
+    /// error), enforces that the cached snapshot has not been superseded by a newer per-device
+    /// anti-rollback floor (`cache.generation() >= effective_floor`), and verifies session
+    /// ownership and temporal freshness.
     ///
     /// # Errors
     ///
     /// Returns [`SelfServiceError::InvalidField`] if `now` regresses behind the store's trusted
-    /// clock high-water mark, [`SelfServiceError::NotFound`] if no cache exists for
-    /// `active_session`, or any validation/freshness error from [`OfflineCatalogCache::inspect`].
+    /// clock high-water mark or `active_session` is invalid, [`SelfServiceError::NotFound`] if no
+    /// cache exists for `active_session`, [`SelfServiceError::CacheRollbackDetected`] if the
+    /// stored session cache is older than the active per-device anti-rollback floor, or
+    /// [`SelfServiceError::WindowClosed`] / [`SelfServiceError::DeadlinePassed`] if `now` falls
+    /// outside the snapshot validity window.
     pub fn inspect(
-        &self,
+        &mut self,
         active_session: &SessionContext,
         now: TrustedNow,
     ) -> Result<&[PortalCatalogEntry], SelfServiceError> {
         let now_secs = self.check_trusted_now_not_rolled_back(now)?;
         active_session.validate()?;
+        self.advance_trusted_now(now_secs);
         let key = SessionCacheKey::from_session(active_session);
+        let device_key = DeviceCacheKey::from_session(active_session);
+        let floor = self.effective_floor(&device_key);
         let cache = self.caches.get(&key).ok_or(SelfServiceError::NotFound)?;
+        if cache.generation() < floor {
+            return Err(SelfServiceError::CacheRollbackDetected);
+        }
         cache.inspect(active_session, now_secs)
+    }
+
+    /// Attempt to start an installation directly from the offline cache for `active_session` at
+    /// `now`.
+    ///
+    /// Offline caches are strictly read-only: validates monotonic trusted time, session ownership,
+    /// anti-rollback floor, and snapshot freshness via [`Self::inspect`], then unconditionally
+    /// fails closed with [`SelfServiceError::OfflineCacheReadOnly`].
+    ///
+    /// # Errors
+    ///
+    /// Always returns an error: validation/rollback/freshness errors from [`Self::inspect`], or
+    /// [`SelfServiceError::OfflineCacheReadOnly`] for any live valid cached session.
+    pub fn attempt_offline_install(
+        &mut self,
+        active_session: &SessionContext,
+        now: TrustedNow,
+    ) -> Result<(), SelfServiceError> {
+        let _ = self.inspect(active_session, now)?;
+        Err(SelfServiceError::OfflineCacheReadOnly)
+    }
+
+    /// Retire an idle tenant from this [`SessionCacheStore`] once every cached snapshot and
+    /// per-device anti-rollback replay horizon for `tenant_id` has elapsed at trusted wall clock
+    /// `now`, freeing its hydrated-tenant slot so long-lived multi-tenant processes can cleanly
+    /// rotate tenants without weakening replay protection.
+    ///
+    /// Fails closed with [`SelfServiceError::CacheRollbackDetected`] without mutating state if
+    /// `tenant_id` has an uncommitted pending admission, any unexpired cached snapshot
+    /// (`now.secs() < expires_at_secs`), or any unexpired per-device anti-rollback floor
+    /// (`replay_horizon_secs > now.secs()`). Once retired, re-admitting `tenant_id` on a
+    /// restart-safe store requires re-hydrating against its rollback-protected
+    /// [`TrustedCheckpointAnchor`].
+    ///
+    /// Returns `Ok(true)` if `tenant_id` had tracked state that was retired, or `Ok(false)` if
+    /// `tenant_id` was not tracked.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SelfServiceError::InvalidField`] if `now` regresses behind the store's trusted
+    /// clock high-water mark, or [`SelfServiceError::CacheRollbackDetected`] if `tenant_id` still
+    /// holds an active admission, unexpired cache, or unexpired anti-rollback floor.
+    pub fn retire_idle_tenant(
+        &mut self,
+        tenant_id: &TenantId,
+        now: TrustedNow,
+    ) -> Result<bool, SelfServiceError> {
+        let now_secs = self.check_trusted_now_not_rolled_back(now)?;
+        if self.pending_admissions.contains_key(tenant_id) {
+            return Err(SelfServiceError::CacheRollbackDetected);
+        }
+        if self
+            .caches
+            .iter()
+            .any(|(k, c)| &k.tenant_id == tenant_id && now_secs < c.expires_at_secs())
+        {
+            return Err(SelfServiceError::CacheRollbackDetected);
+        }
+        if self
+            .device_generation_floors
+            .iter()
+            .any(|(k, wm)| &k.tenant_id == tenant_id && wm.replay_horizon_secs > now_secs)
+        {
+            return Err(SelfServiceError::CacheRollbackDetected);
+        }
+
+        let had_hydrated = self
+            .hydrated_checkpoint_generations
+            .remove(tenant_id)
+            .is_some();
+        let _ = self.hydrated_checkpoint_digests.remove(tenant_id);
+        let before_caches = self.caches.len();
+        self.caches.retain(|k, _| &k.tenant_id != tenant_id);
+        let before_floors = self.device_generation_floors.len();
+        self.device_generation_floors
+            .retain(|k, _| &k.tenant_id != tenant_id);
+        self.advance_trusted_now(now_secs);
+
+        Ok(had_hydrated
+            || self.caches.len() != before_caches
+            || self.device_generation_floors.len() != before_floors)
     }
 
     /// Purge the cached catalog for a single session (for example on user logoff or forced cache
@@ -2533,8 +2749,9 @@ impl SessionCacheStore {
     fn expired_reclaimable_device_floors(&self, now_secs: i64) -> Vec<DeviceCacheKey> {
         let active_devices: BTreeSet<DeviceCacheKey> = self
             .caches
-            .keys()
-            .map(DeviceCacheKey::from_session_key)
+            .iter()
+            .filter(|(_, cache)| now_secs < cache.expires_at_secs())
+            .map(|(session_key, _)| DeviceCacheKey::from_session_key(session_key))
             .collect();
         self.device_generation_floors
             .iter()
@@ -2686,4 +2903,803 @@ fn compute_entry_digest(entry: &PortalCatalogEntry) -> Result<Sha256Digest, Self
     );
     let encoded = JsonValue::Object(obj).to_canonical_string()?;
     Ok(try_sha256(encoded.as_bytes())?)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::borrow::ToOwned;
+    use alloc::boxed::Box;
+    use alloc::collections::BTreeSet;
+    use alloc::format;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use munio_contracts::ids::{PrincipalId, TenantId};
+    use munio_crypto::digest::{try_sha256, try_sha512};
+    use munio_crypto::registry::{CryptoProfile, SignatureSuite};
+    use munio_crypto::roles::SignatureVerifier;
+    use munio_crypto::verify::{CoSignatureEnvelope, ComponentSignature, TrustedComponentKey};
+
+    use super::{
+        DeviceCacheKey, GenerationWatermark, OfflineCatalogCache, SessionCacheKey,
+        SessionCacheLimits, SessionCacheStore, SignedOfflineCatalogCacheEnvelope,
+        TrustedCheckpointAnchor, VerifiedCacheFloorCheckpoint, VerifiedOfflineCatalogCache,
+    };
+    use crate::crypto::{
+        AuthorizedSelfServiceSigner, SelfServiceCryptoContext, SelfServiceSignerPurpose,
+        TrustedNow, TrustedTimeSource,
+    };
+    use crate::error::SelfServiceError;
+    use crate::model::{HostClass, SessionContext};
+
+    struct FixedUnitClock(i64);
+    impl TrustedTimeSource for FixedUnitClock {
+        fn now_secs(&self) -> Result<i64, SelfServiceError> {
+            Ok(self.0)
+        }
+    }
+
+    fn unit_now(secs: i64) -> Result<TrustedNow, SelfServiceError> {
+        TrustedNow::sample(&FixedUnitClock(secs))
+    }
+
+    struct AcceptAllVerifier;
+    impl SignatureVerifier for AcceptAllVerifier {
+        fn verify_component(
+            &self,
+            _algorithm: &str,
+            _public_key: &[u8],
+            _message: &[u8],
+            _context: Option<&[u8]>,
+            _signature: &[u8],
+        ) -> bool {
+            true
+        }
+    }
+
+    fn make_session(
+        tenant_id: &TenantId,
+        user_id: &PrincipalId,
+        device_id: &str,
+        session_id: &str,
+    ) -> SessionContext {
+        SessionContext {
+            tenant_id: tenant_id.clone(),
+            user_id: user_id.clone(),
+            device_id: device_id.to_owned(),
+            session_id: session_id.to_owned(),
+            host_class: HostClass::SingleUserWorkstation,
+            user_groups: BTreeSet::new(),
+            dynamic_tags: BTreeSet::new(),
+            directory_authenticated: true,
+            claims_directory_local_admin: false,
+        }
+    }
+
+    fn make_verified_cache(
+        session: &SessionContext,
+        publisher: &PrincipalId,
+        generation: u64,
+        (captured_at_secs, ttl_secs): (i64, i64),
+        keys: &[TrustedComponentKey],
+        crypto: &SelfServiceCryptoContext<'_>,
+        signers: &[AuthorizedSelfServiceSigner<'_>],
+    ) -> Result<VerifiedOfflineCatalogCache, Box<dyn core::error::Error>> {
+        let raw = OfflineCatalogCache::from_projection(
+            session,
+            publisher.clone(),
+            generation,
+            Vec::new(),
+            captured_at_secs,
+            ttl_secs,
+        )?;
+        let payload = raw.canonical_payload()?;
+        let env = CoSignatureEnvelope {
+            domain: SelfServiceSignerPurpose::CatalogCachePublisher.signature_domain(),
+            suite: crypto.expected_suite,
+            subject_sha256: try_sha256(&payload)?,
+            subject_sha512: try_sha512(&payload)?,
+            canonical_subject: payload,
+            components: keys
+                .iter()
+                .map(|k| ComponentSignature {
+                    algorithm: k.algorithm.clone(),
+                    key_id: k.key_id.clone(),
+                    signature: vec![0x55; 32],
+                })
+                .collect(),
+        };
+        let wire = SignedOfflineCatalogCacheEnvelope {
+            tenant_id: raw.tenant_id().clone(),
+            user_id: raw.user_id().clone(),
+            device_id: raw.device_id().to_owned(),
+            session_id: raw.session_id().to_owned(),
+            publisher: raw.publisher().clone(),
+            generation: raw.generation(),
+            captured_at_secs: raw.captured_at_secs(),
+            expires_at_secs: raw.expires_at_secs(),
+            entries: Vec::new(),
+            snapshot_digest: raw.snapshot_digest(),
+            signature_envelope: env,
+        };
+        Ok(VerifiedOfflineCatalogCache::from_authenticated_snapshot(
+            wire, crypto, signers,
+        )?)
+    }
+
+    #[test]
+    fn internal_cache_inspection_and_defense_in_depth_store_bounds()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let tenant_a = TenantId::from_bytes([0x41; 16]);
+        let tenant_b = TenantId::from_bytes([0x42; 16]);
+        let alice = PrincipalId::parse("alice")?;
+        let bob = PrincipalId::parse("bob")?;
+        let publisher = PrincipalId::parse("svc-pub")?;
+        let cp_auth = PrincipalId::parse("svc-cp")?;
+        let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+        let keys: Vec<TrustedComponentKey> = suite
+            .component_algorithms()
+            .iter()
+            .enumerate()
+            .map(|(idx, alg)| TrustedComponentKey {
+                algorithm: (*alg).to_owned(),
+                key_id: format!("sc-k-{idx}"),
+                public_key: vec![0x77_u8.wrapping_add(u8::try_from(idx).unwrap_or(0)); 32],
+            })
+            .collect();
+        let signers = [
+            AuthorizedSelfServiceSigner {
+                tenant_id: &tenant_a,
+                principal_id: &publisher,
+                purpose: SelfServiceSignerPurpose::CatalogCachePublisher,
+                device_id: None,
+                trusted_keys: &keys,
+            },
+            AuthorizedSelfServiceSigner {
+                tenant_id: &tenant_b,
+                principal_id: &publisher,
+                purpose: SelfServiceSignerPurpose::CatalogCachePublisher,
+                device_id: None,
+                trusted_keys: &keys,
+            },
+            AuthorizedSelfServiceSigner {
+                tenant_id: &tenant_a,
+                principal_id: &cp_auth,
+                purpose: SelfServiceSignerPurpose::CacheCheckpointAuthority,
+                device_id: None,
+                trusted_keys: &keys,
+            },
+        ];
+        let verifier = AcceptAllVerifier;
+        let crypto = SelfServiceCryptoContext {
+            profile: CryptoProfile::HybridDefenseInDepth,
+            expected_suite: suite,
+            profile_epoch: 0,
+            selection: None,
+            exception: None,
+            expected_trust_root: None,
+            observed_assurance_label: None,
+            verifier: &verifier,
+        };
+
+        let s_a1 = make_session(&tenant_a, &alice, "dev-1", "sess-1");
+        let s_a2 = make_session(&tenant_a, &alice, "dev-1", "sess-2");
+        let s_a_dev2 = make_session(&tenant_a, &alice, "dev-2", "sess-1");
+        let s_bob = make_session(&tenant_a, &bob, "dev-1", "sess-1");
+        let s_b1 = make_session(&tenant_b, &alice, "dev-1", "sess-1");
+
+        // Direct crate-internal OfflineCatalogCache and VerifiedOfflineCatalogCache checks.
+        let v1 = make_verified_cache(&s_a1, &publisher, 1, (1_000, 600), &keys, &crypto, &signers)?;
+        assert!(v1.as_cache().inspect(&s_a1, 1_000)?.is_empty());
+        assert!(v1.inspect(&s_a1, 1_599)?.is_empty());
+        assert_eq!(
+            v1.as_cache().inspect(&s_a1, 999),
+            Err(SelfServiceError::WindowClosed)
+        );
+        assert_eq!(
+            v1.as_cache().inspect(&s_a1, 1_600),
+            Err(SelfServiceError::DeadlinePassed)
+        );
+        assert_eq!(
+            v1.as_cache().inspect(&s_a2, 1_100),
+            Err(SelfServiceError::SessionMismatch)
+        );
+        assert_eq!(
+            v1.as_cache().inspect(&s_a_dev2, 1_100),
+            Err(SelfServiceError::SessionMismatch)
+        );
+        assert_eq!(
+            v1.as_cache().inspect(&s_bob, 1_100),
+            Err(SelfServiceError::SessionMismatch)
+        );
+        assert_eq!(
+            v1.as_cache().inspect(&s_b1, 1_100),
+            Err(SelfServiceError::TenantMismatch)
+        );
+        assert_eq!(
+            v1.as_cache().attempt_offline_install(&s_a1, 1_100),
+            Err(SelfServiceError::OfflineCacheReadOnly)
+        );
+        assert_eq!(
+            v1.attempt_offline_install(&s_a1, 1_100),
+            Err(SelfServiceError::OfflineCacheReadOnly)
+        );
+
+        // Defense-in-depth store inspect check: if a stored cache ever lags behind effective_floor,
+        // inspect fails closed with CacheRollbackDetected while advancing the monotonic clock.
+        let mut stale_store = SessionCacheStore::new_ephemeral_unhydrated();
+        stale_store.put_ephemeral(v1.clone(), unit_now(1_000)?)?;
+        let dev1_key = DeviceCacheKey::from_session(&s_a1);
+        let _ = stale_store.device_generation_floors.insert(
+            dev1_key,
+            GenerationWatermark {
+                generation: 2,
+                replay_horizon_secs: 1_000 + super::MAX_OFFLINE_CACHE_TTL_SECS,
+            },
+        );
+        assert_eq!(
+            stale_store.inspect(&s_a1, unit_now(1_050)?),
+            Err(SelfServiceError::CacheRollbackDetected)
+        );
+        assert_eq!(stale_store.last_trusted_now_secs(), Some(1_050));
+
+        // Defense-in-depth global session and device-floor ceilings when limits are artificially
+        // tightened below max_hydrated_tenants * per_tenant.
+        let mut tight =
+            SessionCacheStore::new_ephemeral_unhydrated_with_limits(SessionCacheLimits {
+                max_cached_sessions: 4,
+                max_cached_sessions_per_tenant: 2,
+                max_device_generation_floors: 4,
+                max_device_generation_floors_per_tenant: 2,
+                max_hydrated_tenants: 2,
+            })?;
+        tight.limits.max_cached_sessions = 1;
+        tight.limits.max_device_generation_floors = 2;
+        let _ = tight
+            .caches
+            .insert(SessionCacheKey::from_session(&s_a1), v1);
+        let v_b1 =
+            make_verified_cache(&s_b1, &publisher, 1, (1_000, 600), &keys, &crypto, &signers)?;
+        assert_eq!(
+            tight.put_ephemeral(v_b1.clone(), unit_now(1_000)?),
+            Err(SelfServiceError::CapacityExceeded {
+                resource: "session_cache_store",
+                limit: 1,
+            })
+        );
+
+        tight.limits.max_cached_sessions = 4;
+        tight.limits.max_device_generation_floors = 1;
+        let _ = tight.device_generation_floors.insert(
+            DeviceCacheKey::from_session(&s_a1),
+            GenerationWatermark {
+                generation: 1,
+                replay_horizon_secs: 1_000 + super::MAX_OFFLINE_CACHE_TTL_SECS,
+            },
+        );
+        assert_eq!(
+            tight.put_ephemeral(v_b1, unit_now(1_000)?),
+            Err(SelfServiceError::CapacityExceeded {
+                resource: "session_cache_store.device_floors",
+                limit: 1,
+            })
+        );
+
+        // Defense-in-depth global device floor ceiling inside hydrate_floor_checkpoint.
+        let mut exporter = SessionCacheStore::new_ephemeral_unhydrated();
+        let v_a_dev2 = make_verified_cache(
+            &s_a_dev2,
+            &publisher,
+            1,
+            (1_000, 600),
+            &keys,
+            &crypto,
+            &signers,
+        )?;
+        exporter.put_ephemeral(v_a_dev2, unit_now(1_000)?)?;
+        let raw_cp =
+            exporter.export_floor_checkpoint(&tenant_a, cp_auth.clone(), 1, unit_now(1_000)?)?;
+        let payload = raw_cp.canonical_payload()?;
+        let cp_env = CoSignatureEnvelope {
+            domain: SelfServiceSignerPurpose::CacheCheckpointAuthority.signature_domain(),
+            suite,
+            subject_sha256: try_sha256(&payload)?,
+            subject_sha512: try_sha512(&payload)?,
+            canonical_subject: payload,
+            components: keys
+                .iter()
+                .map(|k| ComponentSignature {
+                    algorithm: k.algorithm.clone(),
+                    key_id: k.key_id.clone(),
+                    signature: vec![0x66; 32],
+                })
+                .collect(),
+        };
+        let verified_cp = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
+            super::SignedCacheFloorCheckpointEnvelope {
+                tenant_id: raw_cp.tenant_id().clone(),
+                publisher: raw_cp.publisher().clone(),
+                checkpoint_generation: raw_cp.checkpoint_generation(),
+                captured_at_secs: raw_cp.captured_at_secs(),
+                floors: raw_cp.floors().to_vec(),
+                checkpoint_digest: raw_cp.checkpoint_digest(),
+                signature_envelope: cp_env,
+            },
+            &crypto,
+            &signers,
+        )?;
+        let anchor = TrustedCheckpointAnchor::ExactCheckpoint {
+            tenant_id: tenant_a,
+            expected_generation: verified_cp.checkpoint_generation(),
+            expected_digest: verified_cp.checkpoint_digest(),
+        };
+        assert_eq!(
+            tight.hydrate_floor_checkpoint(&verified_cp, &anchor, unit_now(1_000)?),
+            Err(SelfServiceError::CapacityExceeded {
+                resource: "session_cache_store.device_floors",
+                limit: 1,
+            })
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_eviction_reservation_matching_and_retire_boundaries()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let tenant_a = TenantId::from_bytes([0x51; 16]);
+        let tenant_b = TenantId::from_bytes([0x52; 16]);
+        let alice = PrincipalId::parse("alice")?;
+        let publisher = PrincipalId::parse("svc-pub")?;
+        let cp_auth = PrincipalId::parse("svc-cp")?;
+        let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+        let keys: Vec<TrustedComponentKey> = suite
+            .component_algorithms()
+            .iter()
+            .enumerate()
+            .map(|(idx, alg)| TrustedComponentKey {
+                algorithm: (*alg).to_owned(),
+                key_id: format!("sc-b-{idx}"),
+                public_key: vec![0x88_u8.wrapping_add(u8::try_from(idx).unwrap_or(0)); 32],
+            })
+            .collect();
+        let signers = [
+            AuthorizedSelfServiceSigner {
+                tenant_id: &tenant_a,
+                principal_id: &publisher,
+                purpose: SelfServiceSignerPurpose::CatalogCachePublisher,
+                device_id: None,
+                trusted_keys: &keys,
+            },
+            AuthorizedSelfServiceSigner {
+                tenant_id: &tenant_b,
+                principal_id: &publisher,
+                purpose: SelfServiceSignerPurpose::CatalogCachePublisher,
+                device_id: None,
+                trusted_keys: &keys,
+            },
+            AuthorizedSelfServiceSigner {
+                tenant_id: &tenant_a,
+                principal_id: &cp_auth,
+                purpose: SelfServiceSignerPurpose::CacheCheckpointAuthority,
+                device_id: None,
+                trusted_keys: &keys,
+            },
+            AuthorizedSelfServiceSigner {
+                tenant_id: &tenant_b,
+                principal_id: &cp_auth,
+                purpose: SelfServiceSignerPurpose::CacheCheckpointAuthority,
+                device_id: None,
+                trusted_keys: &keys,
+            },
+        ];
+        let verifier = AcceptAllVerifier;
+        let crypto = SelfServiceCryptoContext {
+            profile: CryptoProfile::HybridDefenseInDepth,
+            expected_suite: suite,
+            profile_epoch: 0,
+            selection: None,
+            exception: None,
+            expected_trust_root: None,
+            observed_assurance_label: None,
+            verifier: &verifier,
+        };
+        let sign_checkpoint = |raw: &super::CacheFloorCheckpoint| -> Result<
+            VerifiedCacheFloorCheckpoint,
+            Box<dyn core::error::Error>,
+        > {
+            let payload = raw.canonical_payload()?;
+            let cp_env = CoSignatureEnvelope {
+                domain: SelfServiceSignerPurpose::CacheCheckpointAuthority.signature_domain(),
+                suite,
+                subject_sha256: try_sha256(&payload)?,
+                subject_sha512: try_sha512(&payload)?,
+                canonical_subject: payload,
+                components: keys
+                    .iter()
+                    .map(|k| ComponentSignature {
+                        algorithm: k.algorithm.clone(),
+                        key_id: k.key_id.clone(),
+                        signature: vec![0x66; 32],
+                    })
+                    .collect(),
+            };
+            Ok(VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
+                super::SignedCacheFloorCheckpointEnvelope {
+                    tenant_id: raw.tenant_id().clone(),
+                    publisher: raw.publisher().clone(),
+                    checkpoint_generation: raw.checkpoint_generation(),
+                    captured_at_secs: raw.captured_at_secs(),
+                    floors: raw.floors().to_vec(),
+                    checkpoint_digest: raw.checkpoint_digest(),
+                    signature_envelope: cp_env,
+                },
+                &crypto,
+                &signers,
+            )?)
+        };
+
+        let s_a_d1_1 = make_session(&tenant_a, &alice, "dev-1", "sess-1");
+        let s_a_d1_2 = make_session(&tenant_a, &alice, "dev-1", "sess-2");
+        let s_a_d2_1 = make_session(&tenant_a, &alice, "dev-2", "sess-1");
+        let s_b_d1_1 = make_session(&tenant_b, &alice, "dev-1", "sess-1");
+
+        // 1. apply_verified_floor_checkpoint evicts superseded tenant caches (< floor) while
+        // preserving same-tenant caches at >= floor and all other-tenant caches.
+        let mut store = SessionCacheStore::new_ephemeral_unhydrated();
+        let v_a_d1_g1 = make_verified_cache(
+            &s_a_d1_1,
+            &publisher,
+            1,
+            (1_000, 600),
+            &keys,
+            &crypto,
+            &signers,
+        )?;
+        let v_a_d2_g3 = make_verified_cache(
+            &s_a_d2_1,
+            &publisher,
+            3,
+            (1_000, 600),
+            &keys,
+            &crypto,
+            &signers,
+        )?;
+        let v_b_d1_g1 = make_verified_cache(
+            &s_b_d1_1,
+            &publisher,
+            1,
+            (1_000, 600),
+            &keys,
+            &crypto,
+            &signers,
+        )?;
+        store.put_ephemeral(v_a_d1_g1, unit_now(1_000)?)?;
+        store.put_ephemeral(v_a_d2_g3, unit_now(1_000)?)?;
+        store.put_ephemeral(v_b_d1_g1, unit_now(1_000)?)?;
+
+        let mut cp_exporter = SessionCacheStore::new_ephemeral_unhydrated();
+        let v_a_d1_g2 = make_verified_cache(
+            &s_a_d1_1,
+            &publisher,
+            2,
+            (1_000, 600),
+            &keys,
+            &crypto,
+            &signers,
+        )?;
+        let v_a_d2_g3_cp = make_verified_cache(
+            &s_a_d2_1,
+            &publisher,
+            3,
+            (1_000, 600),
+            &keys,
+            &crypto,
+            &signers,
+        )?;
+        cp_exporter.put_ephemeral(v_a_d1_g2, unit_now(1_000)?)?;
+        cp_exporter.put_ephemeral(v_a_d2_g3_cp, unit_now(1_000)?)?;
+        let raw_cp =
+            cp_exporter.export_floor_checkpoint(&tenant_a, cp_auth.clone(), 2, unit_now(1_050)?)?;
+        let verified_cp = sign_checkpoint(&raw_cp)?;
+        let cp_anchor = TrustedCheckpointAnchor::ExactCheckpoint {
+            tenant_id: tenant_a.clone(),
+            expected_generation: verified_cp.checkpoint_generation(),
+            expected_digest: verified_cp.checkpoint_digest(),
+        };
+        store.hydrate_floor_checkpoint(&verified_cp, &cp_anchor, unit_now(1_050)?)?;
+        assert_eq!(
+            store.inspect(&s_a_d1_1, unit_now(1_050)?),
+            Err(SelfServiceError::NotFound)
+        );
+        assert!(store.inspect(&s_a_d2_1, unit_now(1_050)?)?.is_empty());
+        assert!(store.inspect(&s_b_d1_1, unit_now(1_050)?)?.is_empty());
+
+        // 2. Isolated single-field reservation mismatches fail closed in both
+        // validate_staged_admission_before_persist (commit_put) and abandon_pending_put.
+        let mut durable = SessionCacheStore::new();
+        let mut init_exporter = SessionCacheStore::new_ephemeral_unhydrated();
+        let init_raw_cp = init_exporter.export_floor_checkpoint(
+            &tenant_a,
+            cp_auth.clone(),
+            1,
+            unit_now(1_000)?,
+        )?;
+        let init_verified_cp = sign_checkpoint(&init_raw_cp)?;
+        let init_anchor = TrustedCheckpointAnchor::ExactCheckpoint {
+            tenant_id: tenant_a.clone(),
+            expected_generation: init_verified_cp.checkpoint_generation(),
+            expected_digest: init_verified_cp.checkpoint_digest(),
+        };
+        durable.hydrate_floor_checkpoint(&init_verified_cp, &init_anchor, unit_now(1_000)?)?;
+        let v_init = make_verified_cache(
+            &s_a_d1_1,
+            &publisher,
+            1,
+            (1_000, 600),
+            &keys,
+            &crypto,
+            &signers,
+        )?;
+        let mut pending = durable.prepare_put(v_init, cp_auth.clone(), unit_now(1_000)?)?;
+        let verified_pending_cp = sign_checkpoint(pending.checkpoint())?;
+        let pending_anchor = TrustedCheckpointAnchor::ExactCheckpoint {
+            tenant_id: tenant_a.clone(),
+            expected_generation: verified_pending_cp.checkpoint_generation(),
+            expected_digest: verified_pending_cp.checkpoint_digest(),
+        };
+        let orig_res = durable
+            .pending_admissions
+            .get(&tenant_a)
+            .cloned()
+            .ok_or("missing pending reservation")?;
+
+        // 2a. Nonce mismatch only.
+        if let Some(res) = durable.pending_admissions.get_mut(&tenant_a) {
+            res.reservation_nonce = orig_res.reservation_nonce.wrapping_add(1);
+        }
+        let (err, returned) = match durable.commit_put(
+            pending,
+            &verified_pending_cp,
+            &pending_anchor,
+            unit_now(1_000)?,
+        ) {
+            Ok(()) => return Err("nonce mismatch commit must fail".into()),
+            Err(e) => e.into_parts(),
+        };
+        assert_eq!(err, SelfServiceError::CacheRollbackDetected);
+        pending = returned;
+        let (err, returned) = match durable.abandon_pending_put(pending, Some(&init_anchor)) {
+            Ok(()) => return Err("nonce mismatch abandon must fail".into()),
+            Err(e) => e.into_parts(),
+        };
+        assert_eq!(err, SelfServiceError::CacheRollbackDetected);
+        pending = returned;
+        if let Some(res) = durable.pending_admissions.get_mut(&tenant_a) {
+            *res = orig_res.clone();
+        }
+
+        // 2b. Staged checkpoint digest mismatch only.
+        if let Some(res) = durable.pending_admissions.get_mut(&tenant_a) {
+            res.staged_checkpoint_digest = super::Sha256Digest::from_bytes([0xAA; 32]);
+        }
+        let (err, returned) = match durable.commit_put(
+            pending,
+            &verified_pending_cp,
+            &pending_anchor,
+            unit_now(1_000)?,
+        ) {
+            Ok(()) => return Err("checkpoint digest mismatch commit must fail".into()),
+            Err(e) => e.into_parts(),
+        };
+        assert_eq!(err, SelfServiceError::CacheRollbackDetected);
+        pending = returned;
+        let (err, returned) = match durable.abandon_pending_put(pending, Some(&init_anchor)) {
+            Ok(()) => return Err("checkpoint digest mismatch abandon must fail".into()),
+            Err(e) => e.into_parts(),
+        };
+        assert_eq!(err, SelfServiceError::CacheRollbackDetected);
+        pending = returned;
+        if let Some(res) = durable.pending_admissions.get_mut(&tenant_a) {
+            *res = orig_res.clone();
+        }
+
+        // 2c. Staged cache snapshot digest mismatch only.
+        if let Some(res) = durable.pending_admissions.get_mut(&tenant_a) {
+            res.staged_cache_snapshot_digest = super::Sha256Digest::from_bytes([0xBB; 32]);
+        }
+        let (err, returned) = match durable.commit_put(
+            pending,
+            &verified_pending_cp,
+            &pending_anchor,
+            unit_now(1_000)?,
+        ) {
+            Ok(()) => return Err("snapshot digest mismatch commit must fail".into()),
+            Err(e) => e.into_parts(),
+        };
+        assert_eq!(err, SelfServiceError::CacheRollbackDetected);
+        pending = returned;
+        let (err, returned) = match durable.abandon_pending_put(pending, Some(&init_anchor)) {
+            Ok(()) => return Err("snapshot digest mismatch abandon must fail".into()),
+            Err(e) => e.into_parts(),
+        };
+        assert_eq!(err, SelfServiceError::CacheRollbackDetected);
+        pending = returned;
+        if let Some(res) = durable.pending_admissions.get_mut(&tenant_a) {
+            *res = orig_res;
+        }
+        durable
+            .abandon_pending_put(pending, Some(&init_anchor))
+            .map_err(|e| e.error)?;
+
+        // 3. Sibling-session eviction headroom vs distinct-device ceiling in
+        // validate_admission_preconditions.
+        let mut one_slot =
+            SessionCacheStore::new_ephemeral_unhydrated_with_limits(SessionCacheLimits {
+                max_cached_sessions: 2,
+                max_cached_sessions_per_tenant: 1,
+                max_device_generation_floors: 4,
+                max_device_generation_floors_per_tenant: 2,
+                max_hydrated_tenants: 2,
+            })?;
+        let v_slot_1 = make_verified_cache(
+            &s_a_d1_1,
+            &publisher,
+            1,
+            (1_000, 600),
+            &keys,
+            &crypto,
+            &signers,
+        )?;
+        let v_other_dev = make_verified_cache(
+            &s_a_d2_1,
+            &publisher,
+            1,
+            (1_000, 600),
+            &keys,
+            &crypto,
+            &signers,
+        )?;
+        let v_same_dev_sibling = make_verified_cache(
+            &s_a_d1_2,
+            &publisher,
+            2,
+            (1_000, 600),
+            &keys,
+            &crypto,
+            &signers,
+        )?;
+        one_slot.put_ephemeral(v_slot_1, unit_now(1_000)?)?;
+        assert_eq!(
+            one_slot.put_ephemeral(v_other_dev, unit_now(1_000)?),
+            Err(SelfServiceError::CapacityExceeded {
+                resource: "session_cache_store.tenant_sessions",
+                limit: 1,
+            })
+        );
+        one_slot.put_ephemeral(v_same_dev_sibling, unit_now(1_000)?)?;
+        assert!(one_slot.inspect(&s_a_d1_2, unit_now(1_000)?)?.is_empty());
+
+        // 4. expired_reclaimable_device_floors reclaims an unpurged device floor at the exact
+        // expiration boundary (`now_secs == expires_at_secs == replay_horizon_secs`).
+        let max_ttl = super::MAX_OFFLINE_CACHE_TTL_SECS;
+        let boundary = 1_000 + max_ttl;
+        let mut one_floor =
+            SessionCacheStore::new_ephemeral_unhydrated_with_limits(SessionCacheLimits {
+                max_cached_sessions: 4,
+                max_cached_sessions_per_tenant: 2,
+                max_device_generation_floors: 2,
+                max_device_generation_floors_per_tenant: 1,
+                max_hydrated_tenants: 2,
+            })?;
+        let v_exp = make_verified_cache(
+            &s_a_d1_1,
+            &publisher,
+            1,
+            (1_000, max_ttl),
+            &keys,
+            &crypto,
+            &signers,
+        )?;
+        let v_new_dev = make_verified_cache(
+            &s_a_d2_1,
+            &publisher,
+            1,
+            (boundary, 600),
+            &keys,
+            &crypto,
+            &signers,
+        )?;
+        one_floor.put_ephemeral(v_exp, unit_now(1_000)?)?;
+        one_floor.put_ephemeral(v_new_dev, unit_now(boundary)?)?;
+        assert!(
+            one_floor
+                .inspect(&s_a_d2_1, unit_now(boundary)?)?
+                .is_empty()
+        );
+
+        // 5. retire_idle_tenant exact boundary (`now == expires_at`, `now > expires_at`) with
+        // unpurged expired caches, plus each tracked-state disjunct in isolation.
+        let mut retire_at_eq = SessionCacheStore::new_ephemeral_unhydrated();
+        let v_eq = make_verified_cache(
+            &s_a_d1_1,
+            &publisher,
+            1,
+            (1_000, max_ttl),
+            &keys,
+            &crypto,
+            &signers,
+        )?;
+        retire_at_eq.put_ephemeral(v_eq, unit_now(1_000)?)?;
+        assert!(retire_at_eq.retire_idle_tenant(&tenant_a, unit_now(boundary)?)?);
+        assert!(!retire_at_eq.retire_idle_tenant(&tenant_a, unit_now(boundary)?)?);
+
+        let mut retire_after = SessionCacheStore::new_ephemeral_unhydrated();
+        let v_after = make_verified_cache(
+            &s_a_d1_1,
+            &publisher,
+            1,
+            (1_000, max_ttl),
+            &keys,
+            &crypto,
+            &signers,
+        )?;
+        retire_after.put_ephemeral(v_after, unit_now(1_000)?)?;
+        assert!(retire_after.retire_idle_tenant(&tenant_a, unit_now(boundary + 1)?)?);
+
+        // 5a. Hydrated-only tenant (0 caches, 0 floors).
+        let mut empty_exporter = SessionCacheStore::new_ephemeral_unhydrated();
+        let empty_raw_cp = empty_exporter.export_floor_checkpoint(
+            &tenant_a,
+            cp_auth.clone(),
+            1,
+            unit_now(1_000)?,
+        )?;
+        let empty_verified_cp = sign_checkpoint(&empty_raw_cp)?;
+        let empty_anchor = TrustedCheckpointAnchor::ExactCheckpoint {
+            tenant_id: tenant_a.clone(),
+            expected_generation: empty_verified_cp.checkpoint_generation(),
+            expected_digest: empty_verified_cp.checkpoint_digest(),
+        };
+        let mut hydrated_only = SessionCacheStore::new();
+        hydrated_only.hydrate_floor_checkpoint(
+            &empty_verified_cp,
+            &empty_anchor,
+            unit_now(1_000)?,
+        )?;
+        assert!(hydrated_only.retire_idle_tenant(&tenant_a, unit_now(1_000)?)?);
+
+        // 5b. Floor-only tenant (not hydrated, cache purged).
+        let mut floor_only = SessionCacheStore::new_ephemeral_unhydrated();
+        let v_floor = make_verified_cache(
+            &s_a_d1_1,
+            &publisher,
+            1,
+            (1_000, max_ttl),
+            &keys,
+            &crypto,
+            &signers,
+        )?;
+        floor_only.put_ephemeral(v_floor, unit_now(1_000)?)?;
+        assert!(floor_only.purge_session(&s_a_d1_1));
+        assert!(floor_only.retire_idle_tenant(&tenant_a, unit_now(boundary)?)?);
+
+        // 5c. Cache-only tenant (not hydrated, expired cache without floor).
+        let mut cache_only = SessionCacheStore::new_ephemeral_unhydrated();
+        let v_cache_only = make_verified_cache(
+            &s_a_d1_1,
+            &publisher,
+            1,
+            (1_000, 600),
+            &keys,
+            &crypto,
+            &signers,
+        )?;
+        let _ = cache_only
+            .caches
+            .insert(SessionCacheKey::from_session(&s_a_d1_1), v_cache_only);
+        assert!(cache_only.retire_idle_tenant(&tenant_a, unit_now(1_600)?)?);
+
+        Ok(())
+    }
 }

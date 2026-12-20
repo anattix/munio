@@ -61,10 +61,10 @@ pub use model::{
 };
 pub use repository::{
     BatchRecoveryFailure, BatchRecoveryReport, MAX_REQUESTS_PER_TENANT, MAX_REQUESTS_PER_USER,
-    MAX_RETIRED_REQUEST_IDS_PER_TENANT, MAX_TOTAL_REQUESTS, MAX_TOTAL_RETIRED_REQUEST_IDS,
-    MAX_TRACKED_TENANTS, PendingApprovalSummary, PortalRequestRepository, PortalRequestTxn,
-    PrunedRequestReceipt, ReclaimedTombstonesReport, RepositoryLimits,
-    TombstoneReclamationAuthority,
+    MAX_RETIRED_REQUEST_IDS_PER_TENANT, MAX_RETIRED_REQUEST_IDS_PER_USER, MAX_TOTAL_REQUESTS,
+    MAX_TOTAL_RETIRED_REQUEST_IDS, MAX_TRACKED_TENANTS, PendingApprovalSummary,
+    PortalRequestRepository, PortalRequestTxn, PrunedRequestReceipt, ReclaimedTombstonesReport,
+    RepositoryLimits, TombstoneReclamationAuthority,
 };
 pub use request::{
     ApprovalAuthority, ApprovalPruningEvent, ApprovalSubmission, CompletionEvidenceSubmission,
@@ -72,8 +72,8 @@ pub use request::{
     MAX_APPROVAL_PRUNING_EVENTS, MAX_CONSUMED_APPROVAL_DIGESTS, MAX_DISPATCH_PERMIT_TTL_SECS,
     MAX_REQUEST_TTL_SECS, MAX_RESTART_UNKNOWN_CYCLES, MAX_TRANSITION_HISTORY, PortalRequest,
     PortalRequestTransition, PortalRequestView, RequestActionAuthority,
-    SignedDispatchPermitEnvelope, VerifiedApprovalAttestation, VerifiedCompletionEvidence,
-    VerifiedDenialAttestation, encode_approval_attestation_payload,
+    SignedDispatchPermitEnvelope, TransitionEvidence, VerifiedApprovalAttestation,
+    VerifiedCompletionEvidence, VerifiedDenialAttestation, encode_approval_attestation_payload,
     encode_completion_evidence_payload, encode_denial_attestation_payload,
     encode_dispatch_permit_payload,
 };

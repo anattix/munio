@@ -10,8 +10,8 @@
 //!    `munio_selfservice::__MUNIO_SELFSERVICE_SOURCE_FINGERPRINT` at compile time (never using
 //!    file modification times).
 //! 3. Compile positive control snippets alongside negative controls for every opaque verified and
-//!    boundary type, asserting exact `rustc` error codes (`E0451` for private-field construction
-//!    and `E0616` for private-field access).
+//!    boundary type, asserting exact `rustc` error codes (`E0451` for private-field construction,
+//!    `E0616` for private-field access, and `E0624` for crate-private method calls).
 
 use std::collections::BTreeSet;
 use std::collections::hash_map::RandomState;
@@ -571,6 +571,7 @@ pub fn forge() -> VerifiedCompletionEvidence {
         observed_at_secs: 0,
         post_restart_verified: true,
         evidence_digest: loop {},
+        signature_envelope: loop {},
         policy_decision: loop {},
     }
 }
@@ -770,6 +771,7 @@ use munio_selfservice::PendingCacheAdmission;
 pub fn forge() -> PendingCacheAdmission {
     PendingCacheAdmission {
         store_instance_id: 1,
+        reservation_nonce: 1,
         expected_prior_checkpoint_generation: 1,
         expected_prior_checkpoint_digest: None,
         cache: loop {},
@@ -835,6 +837,54 @@ use munio_selfservice::AuthenticatedMaintenanceCaller;
 
 pub fn forge<'a>() -> AuthenticatedMaintenanceCaller<'a> {
     AuthenticatedMaintenanceCaller { principal: loop {} }
+}
+"#,
+        ),
+        (
+            "verified_offline_cache_no_direct_inspect",
+            "inspect",
+            "E0624",
+            r#"
+use munio_selfservice::{SessionContext, VerifiedOfflineCatalogCache};
+
+pub fn bypass_store_inspect(cache: &VerifiedOfflineCatalogCache, session: &SessionContext) {
+    let _ = cache.inspect(session, 1_000);
+}
+"#,
+        ),
+        (
+            "offline_cache_no_direct_inspect",
+            "inspect",
+            "E0624",
+            r#"
+use munio_selfservice::{OfflineCatalogCache, SessionContext};
+
+pub fn bypass_store_inspect(cache: &OfflineCatalogCache, session: &SessionContext) {
+    let _ = cache.inspect(session, 1_000);
+}
+"#,
+        ),
+        (
+            "verified_offline_cache_no_direct_offline_install",
+            "attempt_offline_install",
+            "E0599",
+            r#"
+use munio_selfservice::{SessionContext, VerifiedOfflineCatalogCache};
+
+pub fn bypass_store_install(cache: &VerifiedOfflineCatalogCache, session: &SessionContext) {
+    let _ = cache.attempt_offline_install(session, 1_000);
+}
+"#,
+        ),
+        (
+            "offline_cache_no_direct_offline_install",
+            "attempt_offline_install",
+            "E0599",
+            r#"
+use munio_selfservice::{OfflineCatalogCache, SessionContext};
+
+pub fn bypass_store_install(cache: &OfflineCatalogCache, session: &SessionContext) {
+    let _ = cache.attempt_offline_install(session, 1_000);
 }
 "#,
         ),

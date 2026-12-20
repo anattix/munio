@@ -903,6 +903,7 @@ pub struct VerifiedCompletionEvidence {
     observed_at_secs: i64,
     post_restart_verified: bool,
     evidence_digest: Sha256Digest,
+    signature_envelope: CoSignatureEnvelope,
     policy_decision: PolicyDecision,
 }
 
@@ -992,8 +993,55 @@ impl VerifiedCompletionEvidence {
             observed_at_secs: submission.observed_at_secs,
             post_restart_verified: submission.post_restart_verified,
             evidence_digest: submission.evidence_digest,
+            signature_envelope: submission.signature_envelope,
             policy_decision,
         })
+    }
+
+    /// Re-verify this completion evidence's composite co-signature envelope against the current
+    /// active cryptographic policy `crypto` and current `authorized_signers` roster (bound to the
+    /// exact `(tenant_id, reporter, ExecutionCompletionReporter, device_id)`).
+    ///
+    /// Prevents stale completion evidence signed by a rotated or revoked reporter key from
+    /// completing a request even when the reporter principal identifier remains enrolled with new
+    /// keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SelfServiceError`] if canonical encoding fails, the reporter is no longer
+    /// uniquely enrolled for [`SelfServiceSignerPurpose::ExecutionCompletionReporter`] on
+    /// `self.device_id`, or composite co-signature verification fails against the current keys
+    /// or cryptographic policy.
+    pub fn revalidate(
+        &self,
+        crypto: &SelfServiceCryptoContext<'_>,
+        authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
+    ) -> Result<PolicyDecision, SelfServiceError> {
+        let payload = encode_completion_evidence_payload(
+            &self.tenant_id,
+            &self.request_id,
+            &self.device_id,
+            &self.session_id,
+            &self.item_id,
+            self.item_revision,
+            self.content_digest,
+            self.request_binding_digest,
+            self.permit_generation,
+            &self.reporter,
+            self.observed_at_secs,
+            self.post_restart_verified,
+            self.evidence_digest,
+        )?;
+        verify_selfservice_envelope(
+            &self.tenant_id,
+            &self.reporter,
+            SelfServiceSignerPurpose::ExecutionCompletionReporter,
+            Some(self.device_id.as_str()),
+            &payload,
+            &self.signature_envelope,
+            crypto,
+            authorized_signers,
+        )
     }
 
     /// Return the owning tenant identifier.
@@ -1082,6 +1130,66 @@ impl VerifiedCompletionEvidence {
     }
 }
 
+/// Typed provenance-distinguishing evidence digest attached to a [`PortalRequestTransition`].
+///
+/// Explicitly separates cryptographically verified signed attestation or completion evidence from
+/// dispatch permits, verified downloaded content digests, and caller-reported failure digests so
+/// audit consumers can never confuse unverified or non-co-signed digests with cryptographically
+/// verified co-signature proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitionEvidence {
+    /// Digest extracted from a cryptographically verified independent approval or denial
+    /// attestation envelope.
+    VerifiedAttestation(Sha256Digest),
+    /// Digest extracted from a cryptographically verified device completion evidence envelope.
+    VerifiedCompletion(Sha256Digest),
+    /// Canonical SHA-256 digest of a minted execution dispatch permit recorded on
+    /// [`PortalRequest::begin_download`].
+    DispatchPermit(Sha256Digest),
+    /// Verified downloaded artifact SHA-256 digest matching `content_digest` recorded on
+    /// [`PortalRequest::begin_install`].
+    DownloadedContent(Sha256Digest),
+    /// Digest reported by an authorized execution actor on [`PortalRequest::fail`] without a
+    /// cryptographically verified evidence envelope.
+    AuthorizedFailureReport(Sha256Digest),
+}
+
+impl TransitionEvidence {
+    /// Return the canonical lowercase provenance classification tag.
+    #[must_use]
+    pub const fn kind_str(self) -> &'static str {
+        match self {
+            Self::VerifiedAttestation(_) => "verified-attestation",
+            Self::VerifiedCompletion(_) => "verified-completion",
+            Self::DispatchPermit(_) => "dispatch-permit",
+            Self::DownloadedContent(_) => "downloaded-content",
+            Self::AuthorizedFailureReport(_) => "authorized-failure-report",
+        }
+    }
+
+    /// Return the underlying SHA-256 digest.
+    #[must_use]
+    pub const fn digest(self) -> Sha256Digest {
+        match self {
+            Self::VerifiedAttestation(digest)
+            | Self::VerifiedCompletion(digest)
+            | Self::DispatchPermit(digest)
+            | Self::DownloadedContent(digest)
+            | Self::AuthorizedFailureReport(digest) => digest,
+        }
+    }
+
+    /// Return `true` only when this digest was extracted from a cryptographically verified
+    /// co-signature envelope.
+    #[must_use]
+    pub const fn is_cryptographically_verified(self) -> bool {
+        matches!(
+            self,
+            Self::VerifiedAttestation(_) | Self::VerifiedCompletion(_)
+        )
+    }
+}
+
 /// Immutable state-transition audit record appended to a [`PortalRequest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortalRequestTransition {
@@ -1097,8 +1205,9 @@ pub struct PortalRequestTransition {
     pub timestamp_secs: i64,
     /// Optional structured denial reason code attached to the transition.
     pub denial_code: Option<SelfServiceDenialCode>,
-    /// Optional SHA-256 digest of execution or verification evidence.
-    pub evidence_digest: Option<Sha256Digest>,
+    /// Optional provenance-tagged SHA-256 digest of verified attestation/completion evidence or an
+    /// authorized failure report.
+    pub evidence: Option<TransitionEvidence>,
     /// Cryptographic policy decision (profile, suite, assurance label, and reduced-family-diversity
     /// warning flag) observed when this transition verified signed attestations or completion
     /// evidence, if applicable.
@@ -2236,9 +2345,16 @@ impl PortalRequest {
                 },
             );
             let _ = obj.insert(
+                "evidence_kind".to_owned(),
+                match transition.evidence {
+                    Some(evidence) => JsonValue::String(evidence.kind_str().to_owned()),
+                    None => JsonValue::Null,
+                },
+            );
+            let _ = obj.insert(
                 "evidence_digest".to_owned(),
-                match transition.evidence_digest {
-                    Some(digest) => JsonValue::String(digest.to_hex()),
+                match transition.evidence {
+                    Some(evidence) => JsonValue::String(evidence.digest().to_hex()),
                     None => JsonValue::Null,
                 },
             );
@@ -2358,12 +2474,18 @@ impl PortalRequest {
         let mut retained = Vec::with_capacity(self.approvals.len());
         let mut pruned = Vec::new();
         for approval in &self.approvals {
-            if let Ok(decision) = approval.revalidate(crypto, authorized_signers) {
-                let mut refreshed = approval.clone();
-                refreshed.policy_decision = decision;
-                retained.push(refreshed);
-            } else {
-                pruned.push(approval.approver.clone());
+            match approval.revalidate(crypto, authorized_signers) {
+                Ok(decision) => {
+                    let mut refreshed = approval.clone();
+                    refreshed.policy_decision = decision;
+                    retained.push(refreshed);
+                }
+                Err(
+                    SelfServiceError::UnauthorizedSigner | SelfServiceError::SignatureVerify(_),
+                ) => {
+                    pruned.push(approval.approver.clone());
+                }
+                Err(other) => return Err(other),
             }
         }
         if pruned.is_empty() {
@@ -2566,7 +2688,7 @@ impl PortalRequest {
                     actor,
                     now_secs,
                     None,
-                    Some(evidence),
+                    Some(TransitionEvidence::VerifiedAttestation(evidence)),
                     Some(approval_policy_decision),
                 )?;
                 for (existing, decision) in self.approvals.iter_mut().zip(refreshed_decisions) {
@@ -2753,7 +2875,7 @@ impl PortalRequest {
             actor.clone(),
             now_secs,
             None,
-            Some(permit_digest),
+            Some(TransitionEvidence::DispatchPermit(permit_digest)),
             quorum_policy_decision,
         )?;
         for (existing, decision) in self.approvals.iter_mut().zip(refreshed_decisions) {
@@ -2903,7 +3025,7 @@ impl PortalRequest {
             runner.principal().clone(),
             now_secs,
             None,
-            Some(downloaded_digest),
+            Some(TransitionEvidence::DownloadedContent(downloaded_digest)),
             permit.policy_decision,
         )?;
         self.consumed_permit_generation = Some(permit.permit_generation);
@@ -2988,20 +3110,28 @@ impl PortalRequest {
     /// completion evidence carrying `post_restart_verified == true`, even after reconciling
     /// through [`PortalRequestState::Unknown`].
     ///
+    /// Re-verifies `evidence`'s composite co-signature envelope against the active cryptographic
+    /// policy `crypto` and current `authorized_signers` roster so completion evidence signed by a
+    /// rotated or revoked reporter key fails closed even when the reporter principal remains
+    /// enrolled under newer keys.
+    ///
     /// # Errors
     ///
     /// Returns [`SelfServiceError::InvalidStateTransition`] if completion is not permitted from
     /// the current state, [`SelfServiceError::TenantMismatch`],
     /// [`SelfServiceError::SessionMismatch`], [`SelfServiceError::UnauthorizedSigner`] if
     /// `evidence.reporter()` is no longer enrolled for this tenant and device in
-    /// `authorized_signers`, [`SelfServiceError::StaleRevision`] if `evidence` does not match this
-    /// request or its consumed dispatch permit generation, or
+    /// `authorized_signers`, [`SelfServiceError::SignatureVerify`] or
+    /// [`SelfServiceError::CryptoPolicy`] if re-verification against current signer keys or
+    /// cryptographic policy fails, [`SelfServiceError::StaleRevision`] if `evidence` does not
+    /// match this request or its consumed dispatch permit generation, or
     /// [`SelfServiceError::PostRestartEvidenceRequired`] if post-restart verification is required
     /// but absent.
     pub fn complete(
         &mut self,
         evidence: &VerifiedCompletionEvidence,
         now: TrustedNow,
+        crypto: &SelfServiceCryptoContext<'_>,
         authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
     ) -> Result<(), SelfServiceError> {
         let now_secs = now.secs();
@@ -3023,12 +3153,7 @@ impl PortalRequest {
         if evidence.device_id() != self.device_id || evidence.session_id() != self.session_id {
             return Err(SelfServiceError::SessionMismatch);
         }
-        let _ = lookup_authorized_device_signer(
-            &self.tenant_id,
-            evidence.reporter(),
-            &self.device_id,
-            authorized_signers,
-        )?;
+        let verified_policy_decision = evidence.revalidate(crypto, authorized_signers)?;
         let expected_binding = self.immutable_binding_digest()?;
         if evidence.request_id() != self.request_id
             || evidence.item_id() != self.item_id
@@ -3064,8 +3189,10 @@ impl PortalRequest {
             evidence.reporter().clone(),
             now_secs,
             None,
-            Some(evidence.evidence_digest()),
-            Some(evidence.policy_decision()),
+            Some(TransitionEvidence::VerifiedCompletion(
+                evidence.evidence_digest(),
+            )),
+            Some(verified_policy_decision),
         )?;
         self.denial_code = None;
         self.clear_active_permit();
@@ -3076,7 +3203,10 @@ impl PortalRequest {
     ///
     /// Invalidates any active dispatch permit. Authorizes the caller via
     /// [`ExecutionActionAuthority`] (either the device-scoped endpoint reporter or an enrolled
-    /// [`SelfServiceSignerPurpose::ExecutionDispatchAuthority`]).
+    /// [`SelfServiceSignerPurpose::ExecutionDispatchAuthority`]). Any supplied
+    /// `reported_failure_digest` is recorded explicitly as
+    /// [`TransitionEvidence::AuthorizedFailureReport`] (with `policy_decision: None`) rather than
+    /// cryptographically verified completion evidence.
     ///
     /// # Errors
     ///
@@ -3086,7 +3216,7 @@ impl PortalRequest {
     pub fn fail(
         &mut self,
         authority: ExecutionActionAuthority<'_>,
-        evidence_digest: Option<Sha256Digest>,
+        reported_failure_digest: Option<Sha256Digest>,
         now: TrustedNow,
     ) -> Result<(), SelfServiceError> {
         let now_secs = now.secs();
@@ -3109,7 +3239,7 @@ impl PortalRequest {
             actor,
             now_secs,
             Some(SelfServiceDenialCode::ExecutionFailed),
-            evidence_digest,
+            reported_failure_digest.map(TransitionEvidence::AuthorizedFailureReport),
             None,
         )?;
         self.clear_active_permit();
@@ -3168,11 +3298,16 @@ impl PortalRequest {
     /// terminal state is reached. Any active execution dispatch permit is revoked immediately.
     /// Authorizes the caller via [`RequestActionAuthority`].
     ///
+    /// Expiration takes precedence over cancellation: once `now.secs() >= expires_at_secs`, this
+    /// method fails closed with [`SelfServiceError::DeadlinePassed`] so overdue requests
+    /// transition via [`PortalRequest::expire`].
+    ///
     /// # Errors
     ///
     /// Returns [`SelfServiceError::TenantMismatch`], [`SelfServiceError::SessionMismatch`], or
-    /// [`SelfServiceError::UnauthorizedSigner`] if caller authorization fails, or
-    /// [`SelfServiceError::InvalidStateTransition`] if cancellation is not safe in the current
+    /// [`SelfServiceError::UnauthorizedSigner`] if caller authorization fails,
+    /// [`SelfServiceError::DeadlinePassed`] if the request has already reached `expires_at_secs`,
+    /// or [`SelfServiceError::InvalidStateTransition`] if cancellation is not safe in the current
     /// state.
     pub fn cancel(
         &mut self,
@@ -3194,7 +3329,7 @@ impl PortalRequest {
                 to: PortalRequestState::Canceled.as_str(),
             });
         }
-        self.check_monotonic_timestamp(now_secs)?;
+        self.check_monotonic_and_unexpired(now_secs)?;
         self.record_transition(
             PortalRequestState::Canceled,
             actor,
@@ -3277,7 +3412,9 @@ impl PortalRequest {
             attestation.denier,
             now_secs,
             Some(attestation.denial_code),
-            Some(attestation.evidence_digest),
+            Some(TransitionEvidence::VerifiedAttestation(
+                attestation.evidence_digest,
+            )),
             Some(attestation.policy_decision),
         )?;
         self.clear_active_permit();
@@ -3579,7 +3716,7 @@ impl PortalRequest {
         actor: PrincipalId,
         timestamp_secs: i64,
         denial_code: Option<SelfServiceDenialCode>,
-        evidence_digest: Option<Sha256Digest>,
+        evidence: Option<TransitionEvidence>,
         policy_decision: Option<PolicyDecision>,
     ) -> Result<(), SelfServiceError> {
         let max_allowed = if to.is_terminal() {
@@ -3609,7 +3746,7 @@ impl PortalRequest {
             actor,
             timestamp_secs,
             denial_code,
-            evidence_digest,
+            evidence,
             policy_decision,
         });
         self.state = to;
@@ -4537,7 +4674,7 @@ mod tests {
             to: PortalRequestState::Approved,
             actor: user,
             timestamp_secs: 1_000,
-            evidence_digest: None,
+            evidence: None,
             denial_code: None,
             policy_decision: None,
         });
