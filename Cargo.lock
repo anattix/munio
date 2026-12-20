@@ -167,6 +167,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "munio-selfservice"
+version = "0.1.0"
+dependencies = [
+ "munio-contracts",
+ "munio-crypto",
+ "munio-kernel",
+ "munio-selfservice",
+]
+
+[[package]]
 name = "munio-store-local"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,32 @@
+[package]
+name = "munio-selfservice"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Deterministic self-service entitlements, multi-session targeting, and portal request lifecycle for Munio."
+
+[features]
+default = []
+# Non-default, test-only internal feature enabling compile-time source fingerprinting for
+# integration compile-fail tests so ordinary library builds avoid embedding crate source bytes.
+# Unsupported in production builds and not part of the SemVer-stable public API.
+compile-fail-fingerprint = []
+# Non-default, dev-only feature exposing non-restart-safe ephemeral cache helpers
+# (`SessionCacheStore::new_ephemeral_unhydrated` and `SessionCacheStore::put_ephemeral`) strictly
+# for `[dev-dependencies]` tests.
+# Enforced by `cargo xtask policy-check` (`validate_dev_only_crate_features`).
+test-support = []
+
+[dependencies]
+munio-contracts = { version = "0.1.0", path = "../munio-contracts" }
+munio-crypto = { version = "0.1.0", path = "../munio-crypto" }
+munio-kernel = { version = "0.1.0", path = "../munio-kernel" }
+
+[dev-dependencies]
+munio-selfservice = { version = "0.1.0", path = ".", features = ["compile-fail-fingerprint", "test-support"] }
+
+[lints]
+workspace = true
