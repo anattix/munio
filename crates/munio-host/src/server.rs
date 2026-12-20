@@ -38,10 +38,10 @@ use munio_execution::host_ipc::{
 use crate::command::{HostCommandPolicy, PolicySettingOperation, TypedHostCommand};
 use crate::error::{
     DETAIL_CODE_AUDIT_RECORD_FAILED, DETAIL_CODE_BACKEND_EXECUTION_FAILED,
-    DETAIL_CODE_DISPATCH_DEADLINE_EXPIRED, DETAIL_CODE_EVIDENCE_HASH_FAILED,
-    DETAIL_CODE_INVALID_BACKEND_OUTCOME, DETAIL_CODE_INVALID_COMMAND_PARAMS,
-    DETAIL_CODE_REVERIFICATION_DENIED, HostError, WIRE_ERROR_MALFORMED_FRAME,
-    WIRE_ERROR_REQUEST_DENIED,
+    DETAIL_CODE_DISPATCH_CANCELLED, DETAIL_CODE_DISPATCH_DEADLINE_EXPIRED,
+    DETAIL_CODE_EVIDENCE_HASH_FAILED, DETAIL_CODE_INVALID_BACKEND_OUTCOME,
+    DETAIL_CODE_INVALID_COMMAND_PARAMS, DETAIL_CODE_REVERIFICATION_DENIED, HostError,
+    WIRE_ERROR_MALFORMED_FRAME, WIRE_ERROR_REQUEST_DENIED,
 };
 use crate::reverify::{
     HostStepReverifier, MintedHostStep, VerifiedHostStep, reverify_and_mint_step,
@@ -1282,8 +1282,8 @@ impl HostAdapterServer {
                 deadline_monotonic_micros,
                 os_client_peer,
                 req,
-                HostStepOutcome::Failed,
-                DETAIL_CODE_BACKEND_EXECUTION_FAILED,
+                HostStepOutcome::Refused,
+                DETAIL_CODE_DISPATCH_CANCELLED,
                 String::from("host step execution cancelled before backend dispatch"),
                 evidence_hasher,
                 audit,
@@ -1333,8 +1333,8 @@ impl HostAdapterServer {
                 deadline_monotonic_micros,
                 os_client_peer,
                 req,
-                HostStepOutcome::Failed,
-                DETAIL_CODE_BACKEND_EXECUTION_FAILED,
+                HostStepOutcome::Refused,
+                DETAIL_CODE_DISPATCH_CANCELLED,
                 String::from(
                     "host step execution cancelled during dispatch intent audit before backend dispatch",
                 ),

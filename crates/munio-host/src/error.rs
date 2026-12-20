@@ -36,6 +36,10 @@ pub const DETAIL_CODE_INVALID_BACKEND_OUTCOME: &str = "invalid-backend-outcome";
 /// before OS backend dispatch.
 pub const DETAIL_CODE_DISPATCH_DEADLINE_EXPIRED: &str = "dispatch-deadline-expired";
 
+/// Uniform canonical `detail_code` returned when the caller-owned runtime cancellation signal is
+/// observed after independent re-verification and strictly before OS backend dispatch.
+pub const DETAIL_CODE_DISPATCH_CANCELLED: &str = "dispatch-cancelled";
+
 /// Uniform canonical `detail_code` returned in a [`munio_execution::host_ipc::HostStepResponse`]
 /// when internal domain-separated evidence hashing fails before backend dispatch (for example,
 /// while verifying a policy setting `value_digest`).

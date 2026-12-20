@@ -60,6 +60,11 @@ pub const CONNECTOR_TARGET_BINDING_KEY: &str = "connector_target_binding";
 /// Plan action metadata key carrying an authenticated SHA-512 commitment (`"sha512:<hex>"`) over
 /// the exact host-adapter [`crate::host_ipc::TypedHostAction`] and canonical MCJ-1 `params`
 /// authorized for this plan step.
+///
+/// Populated and pre-signing validated by control-plane plan-composition producers (planned for
+/// `munio-app` / `munio-server` outside `#![no_std]` `munio-kernel`) via
+/// [`crate::host_ipc::attach_host_step_commitment_metadata`] and
+/// [`crate::host_ipc::require_host_step_commitment_metadata`].
 pub const HOST_STEP_COMMITMENT_KEY: &str = "host_step_commitment";
 
 /// Maximum number of sealed payload references admitted in a single sealed [`WorkItem`].
@@ -2118,20 +2123,10 @@ fn parse_optional_connector_target_binding(
 fn parse_optional_host_step_commitment(
     extra: &BTreeMap<String, JsonValue>,
 ) -> Result<Option<Sha512Digest>, ExecutionError> {
-    let Some(raw) = extra.get(HOST_STEP_COMMITMENT_KEY) else {
+    if !extra.contains_key(HOST_STEP_COMMITMENT_KEY) {
         return Ok(None);
-    };
-    let JsonValue::String(s) = raw else {
-        return Err(ExecutionError::Validation(
-            "host_step_commitment must be a string",
-        ));
-    };
-    let hex = s.strip_prefix("sha512:").ok_or(ExecutionError::Validation(
-        "host_step_commitment must be prefixed with sha512:",
-    ))?;
-    let digest = Sha512Digest::from_hex(hex)
-        .map_err(|_| ExecutionError::Validation("host_step_commitment has invalid SHA-512 hex"))?;
-    Ok(Some(digest))
+    }
+    crate::host_ipc::require_host_step_commitment_metadata(extra).map(Some)
 }
 
 fn parse_optional_impact_metadata(

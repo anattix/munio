@@ -2,8 +2,10 @@
 //! privileged local host-adapter IPC server over [`munio_execution::host_ipc`].
 //!
 //! This crate sits in the adapter layer, forbids `unsafe` code, carries zero external third-party
-//! dependencies, and defines the privilege-separation boundary served by `muniod host-adapter`
-//! across Linux, Windows, and macOS backends.
+//! dependencies, and defines the privilege-separation boundary for the planned future
+//! `muniod host-adapter` daemon entry point (not yet shipped in this workspace; currently only
+//! the `munio` CLI binary and `xtask` development tool are shipped) across Linux, Windows, and
+//! macOS backends.
 //!
 //! # Examples
 //!
@@ -68,10 +70,10 @@ pub use command::{
 };
 pub use error::{
     DETAIL_CODE_AUDIT_RECORD_FAILED, DETAIL_CODE_BACKEND_EXECUTION_FAILED,
-    DETAIL_CODE_DISPATCH_DEADLINE_EXPIRED, DETAIL_CODE_EVIDENCE_HASH_FAILED,
-    DETAIL_CODE_INVALID_BACKEND_OUTCOME, DETAIL_CODE_INVALID_COMMAND_PARAMS,
-    DETAIL_CODE_REVERIFICATION_DENIED, HostError, WIRE_ERROR_MALFORMED_FRAME,
-    WIRE_ERROR_REQUEST_DENIED, sanitize_wire_error,
+    DETAIL_CODE_DISPATCH_CANCELLED, DETAIL_CODE_DISPATCH_DEADLINE_EXPIRED,
+    DETAIL_CODE_EVIDENCE_HASH_FAILED, DETAIL_CODE_INVALID_BACKEND_OUTCOME,
+    DETAIL_CODE_INVALID_COMMAND_PARAMS, DETAIL_CODE_REVERIFICATION_DENIED, HostError,
+    WIRE_ERROR_MALFORMED_FRAME, WIRE_ERROR_REQUEST_DENIED, sanitize_wire_error,
 };
 pub use munio_contracts::digest::{
     DOMAIN_HOST_POLICY_VALUE_SHA512_TAG, DOMAIN_HOST_REFUSAL_EVIDENCE_SHA512_TAG,

@@ -1,8 +1,10 @@
 //! Length-prefixed canonical MCJ-1 IPC codec, cryptographic request authorization, replay guard,
 //! and client for the privileged local host adapter.
 //!
-//! Used by `munio-cli` (`self` mode) and `muniod worker` to dispatch strictly typed, non-shell
-//! host actions to `muniod host-adapter` (served by `munio-host`):
+//! Designed for `munio-cli` (`self` mode) and the planned future `muniod worker` daemon entry
+//! point to dispatch strictly typed, non-shell host actions to the planned future
+//! `muniod host-adapter` daemon entry point (served by `munio-host`; neither `muniod` entry point
+//! is shipped in this workspace yet, which currently ships the `munio` CLI binary and `xtask`):
 //! - framing: `u32be` payload length + canonical MCJ-1 JSON payload, capped at
 //!   [`MAX_HOST_IPC_FRAME_BYTES`] (`1 MiB`);
 //! - peer ACL: enforces explicit OS peer identity (Unix UID / Windows SID) before decoding;
@@ -183,12 +185,13 @@ pub fn encode_host_step_commitment_payload(
 ///
 /// `munio-kernel` is pure `#![no_std]`, IO-free, and hash-free, so it intentionally does not
 /// compute cryptographic digests. The control-plane plan producer / compiler composition layer
-/// that assembles host-targeted [`munio_contracts::plan::CompiledPlan`] actions MUST invoke this
-/// helper outside `munio-kernel`, format the digest via [`format_host_step_commitment_metadata`],
-/// and insert it into `PlanAction.extra_fields` under
-/// [`crate::work_item::HOST_STEP_COMMITMENT_KEY`] before plan hashing and approver signing.
-/// Privileged host-adapter re-verification (`munio-host`) refuses any host action lacking a
-/// matching signed commitment fail-closed.
+/// (planned for subsequent `munio-app` / `munio-server` crates, not yet wired in this workspace)
+/// that assembles host-targeted [`munio_contracts::plan::CompiledPlan`] actions MUST invoke
+/// [`attach_host_step_commitment_metadata`] (which calls this helper and
+/// [`format_host_step_commitment_metadata`]) outside `munio-kernel`, and validate every
+/// host-targeted action with [`require_host_step_commitment_metadata`] before plan hashing and
+/// approver signing. Privileged host-adapter re-verification (`munio-host`) refuses any host
+/// action lacking a matching signed commitment fail-closed.
 ///
 /// # Errors
 ///
@@ -214,6 +217,64 @@ pub fn compute_host_step_commitment(
 #[must_use]
 pub fn format_host_step_commitment_metadata(digest: Sha512Digest) -> JsonValue {
     JsonValue::String(format!("sha512:{}", digest.to_hex()))
+}
+
+/// Compute and attach the canonical `host_step_commitment` metadata entry
+/// (`"sha512:<128-char lowercase hex>"`) into a `PlanAction.extra_fields` map for a host-targeted
+/// `(action, params)` pair.
+///
+/// Intended for control-plane plan-composition producers (planned for `munio-app` / `munio-server`
+/// outside `#![no_std]` `munio-kernel`) to populate `PlanAction.extra_fields` before plan hashing
+/// and approver signing.
+///
+/// # Errors
+///
+/// Returns [`ExecutionError::Validation`] if `params` cannot be canonicalized or
+/// [`ExecutionError::CryptoProfileUnavailable`] if domain hashing fails.
+pub fn attach_host_step_commitment_metadata(
+    extra_fields: &mut BTreeMap<String, JsonValue>,
+    action: TypedHostAction,
+    params: &BTreeMap<String, JsonValue>,
+) -> Result<Sha512Digest, ExecutionError> {
+    let digest = compute_host_step_commitment(action, params)?;
+    extra_fields.insert(
+        crate::work_item::HOST_STEP_COMMITMENT_KEY.to_owned(),
+        format_host_step_commitment_metadata(digest),
+    );
+    Ok(digest)
+}
+
+/// Pre-signing validation gate requiring a syntactically valid `host_step_commitment` metadata
+/// entry (`"sha512:<128-char lowercase hex>"`) inside `PlanAction.extra_fields`.
+///
+/// Control-plane plan-composition producers (`munio-app` / `munio-server`) MUST invoke this gate
+/// on every host-targeted plan action prior to plan hashing and approver signing so missing or
+/// malformed commitments are rejected before signature minting rather than failing only at
+/// host-adapter re-verification time.
+///
+/// # Errors
+///
+/// Returns [`ExecutionError::Validation`] if [`crate::work_item::HOST_STEP_COMMITMENT_KEY`] is
+/// missing, non-string, lacks the `"sha512:"` prefix, or does not contain 128 lowercase hex
+/// characters.
+pub fn require_host_step_commitment_metadata(
+    extra_fields: &BTreeMap<String, JsonValue>,
+) -> Result<Sha512Digest, ExecutionError> {
+    let Some(raw) = extra_fields.get(crate::work_item::HOST_STEP_COMMITMENT_KEY) else {
+        return Err(ExecutionError::Validation(
+            "host_step_commitment metadata is required on host-targeted plan actions",
+        ));
+    };
+    let JsonValue::String(s) = raw else {
+        return Err(ExecutionError::Validation(
+            "host_step_commitment must be a string",
+        ));
+    };
+    let hex = s.strip_prefix("sha512:").ok_or(ExecutionError::Validation(
+        "host_step_commitment must be prefixed with sha512:",
+    ))?;
+    Sha512Digest::from_hex(hex)
+        .map_err(|_| ExecutionError::Validation("host_step_commitment has invalid SHA-512 hex"))
 }
 
 /// Validated canonical Windows Security Identifier (`S-1-...`).
@@ -1929,7 +1990,8 @@ impl HostStepRequest {
     }
 }
 
-/// Outcome reported by `muniod host-adapter` in a [`HostStepResponse`].
+/// Outcome reported by the privileged local host adapter (planned for the future
+/// `muniod host-adapter` daemon entry point) in a [`HostStepResponse`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HostStepOutcome {
     /// Action executed and awaits or passed verification.
@@ -3144,6 +3206,80 @@ mod tests {
         assert!(guard.consumed_mutating_actions.is_empty());
         assert!(!guard.mutating_actions_by_lease.contains_key(&lease_key));
         assert!(!guard.lease_retention_floors.contains_key(&lease_key));
+        Ok(())
+    }
+
+    #[test]
+    fn host_step_commitment_metadata_attach_and_require_gate_roundtrip_and_rejects_invalid()
+    -> Result<(), ExecutionError> {
+        let mut params = BTreeMap::new();
+        params.insert(
+            String::from("scope"),
+            JsonValue::String(String::from("system-summary")),
+        );
+        let mut extra = BTreeMap::new();
+        assert!(matches!(
+            require_host_step_commitment_metadata(&extra),
+            Err(ExecutionError::Validation(_))
+        ));
+
+        let attached = attach_host_step_commitment_metadata(
+            &mut extra,
+            TypedHostAction::InspectFacts,
+            &params,
+        )?;
+        let expected = compute_host_step_commitment(TypedHostAction::InspectFacts, &params)?;
+        assert_eq!(attached, expected);
+        assert_eq!(
+            extra.get(crate::work_item::HOST_STEP_COMMITMENT_KEY),
+            Some(&format_host_step_commitment_metadata(expected))
+        );
+        assert_eq!(require_host_step_commitment_metadata(&extra)?, expected);
+
+        // Non-string metadata is rejected.
+        let mut bad_type = BTreeMap::new();
+        bad_type.insert(
+            crate::work_item::HOST_STEP_COMMITMENT_KEY.to_owned(),
+            JsonValue::Int(42),
+        );
+        assert!(matches!(
+            require_host_step_commitment_metadata(&bad_type),
+            Err(ExecutionError::Validation(_))
+        ));
+
+        // Missing sha512: prefix is rejected.
+        let mut bad_prefix = BTreeMap::new();
+        bad_prefix.insert(
+            crate::work_item::HOST_STEP_COMMITMENT_KEY.to_owned(),
+            JsonValue::String(expected.to_hex()),
+        );
+        assert!(matches!(
+            require_host_step_commitment_metadata(&bad_prefix),
+            Err(ExecutionError::Validation(_))
+        ));
+
+        // Uppercase hex is rejected (canonical lowercase sha512 hex only).
+        let mut bad_case = BTreeMap::new();
+        bad_case.insert(
+            crate::work_item::HOST_STEP_COMMITMENT_KEY.to_owned(),
+            JsonValue::String(format!("sha512:{}", expected.to_hex().to_ascii_uppercase())),
+        );
+        assert!(matches!(
+            require_host_step_commitment_metadata(&bad_case),
+            Err(ExecutionError::Validation(_))
+        ));
+
+        // Truncated hex is rejected.
+        let mut bad_len = BTreeMap::new();
+        bad_len.insert(
+            crate::work_item::HOST_STEP_COMMITMENT_KEY.to_owned(),
+            JsonValue::String(String::from("sha512:abcd")),
+        );
+        assert!(matches!(
+            require_host_step_commitment_metadata(&bad_len),
+            Err(ExecutionError::Validation(_))
+        ));
+
         Ok(())
     }
 }

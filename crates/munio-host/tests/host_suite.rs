@@ -68,18 +68,19 @@ use munio_host::{
     ApplyPolicySettingCommand, DEFAULT_IN_MEMORY_AUDIT_SINK_CAPACITY,
     DEFAULT_MAX_PEER_REJECTION_AUDITS_PER_WINDOW, DEFAULT_PEER_REJECTION_AUDIT_WINDOW_MICROS,
     DETAIL_CODE_AUDIT_RECORD_FAILED, DETAIL_CODE_BACKEND_EXECUTION_FAILED,
-    DETAIL_CODE_DISPATCH_DEADLINE_EXPIRED, DETAIL_CODE_EVIDENCE_HASH_FAILED,
-    DETAIL_CODE_INVALID_BACKEND_OUTCOME, DETAIL_CODE_INVALID_COMMAND_PARAMS,
-    DETAIL_CODE_REVERIFICATION_DENIED, DOMAIN_HOST_POLICY_VALUE_SHA512_TAG,
-    DOMAIN_HOST_REFUSAL_EVIDENCE_SHA512_TAG, DOMAIN_HOST_STEP_COMMITMENT_SHA512_TAG, FactScope,
-    FileModeOctal, FileOperation, FileTargetPolicy, HostAdapterServer, HostAdapterServerConfig,
-    HostAuditEvent, HostAuditSink, HostCommandPolicy, HostConnectionOutcome, HostError,
-    HostEvidenceHasher, HostFilePath, HostIpcServerConnection, HostManagedRoot, HostPathKind,
-    HostSecondaryFailureStats, HostStepBackend, HostStepExecutionContext, HostStepExecutionOutput,
-    HostStepReverifier, InMemoryHostAuditSink, IndependentWorkItemVerifier, InspectFactsCommand,
-    MAX_FACT_INCLUDE_KEYS, MAX_FILE_TARGET_POLICY_IDENTITIES, MAX_FILE_TARGET_POLICY_ROOTS,
-    MAX_HOST_FILE_PATH_LEN, MAX_HOST_SERVER_CONCURRENCY, MAX_IN_MEMORY_AUDIT_SINK_CAPACITY,
-    MAX_OWNER_GROUP_LEN, MAX_PACKAGE_TARGET_POLICY_ENTRIES, MAX_PACKAGE_TOKEN_LEN,
+    DETAIL_CODE_DISPATCH_CANCELLED, DETAIL_CODE_DISPATCH_DEADLINE_EXPIRED,
+    DETAIL_CODE_EVIDENCE_HASH_FAILED, DETAIL_CODE_INVALID_BACKEND_OUTCOME,
+    DETAIL_CODE_INVALID_COMMAND_PARAMS, DETAIL_CODE_REVERIFICATION_DENIED,
+    DOMAIN_HOST_POLICY_VALUE_SHA512_TAG, DOMAIN_HOST_REFUSAL_EVIDENCE_SHA512_TAG,
+    DOMAIN_HOST_STEP_COMMITMENT_SHA512_TAG, FactScope, FileModeOctal, FileOperation,
+    FileTargetPolicy, HostAdapterServer, HostAdapterServerConfig, HostAuditEvent, HostAuditSink,
+    HostCommandPolicy, HostConnectionOutcome, HostError, HostEvidenceHasher, HostFilePath,
+    HostIpcServerConnection, HostManagedRoot, HostPathKind, HostSecondaryFailureStats,
+    HostStepBackend, HostStepExecutionContext, HostStepExecutionOutput, HostStepReverifier,
+    InMemoryHostAuditSink, IndependentWorkItemVerifier, InspectFactsCommand, MAX_FACT_INCLUDE_KEYS,
+    MAX_FILE_TARGET_POLICY_IDENTITIES, MAX_FILE_TARGET_POLICY_ROOTS, MAX_HOST_FILE_PATH_LEN,
+    MAX_HOST_SERVER_CONCURRENCY, MAX_IN_MEMORY_AUDIT_SINK_CAPACITY, MAX_OWNER_GROUP_LEN,
+    MAX_PACKAGE_TARGET_POLICY_ENTRIES, MAX_PACKAGE_TOKEN_LEN,
     MAX_PEER_REJECTION_AUDIT_WINDOW_MICROS, MAX_PEER_REJECTION_AUDITS_PER_WINDOW,
     MAX_POLICY_SETTING_KEY_LEN, MAX_POLICY_SETTING_POLICY_PREFIXES, MAX_POLICY_STRING_LEN,
     MAX_POLICY_VALUE_DEPTH, MAX_POLICY_VALUE_NODES, MAX_POSTCONDITION_SUBJECT_LEN,
@@ -8146,10 +8147,10 @@ fn server_runtime_cancellation_prevents_dispatch_and_propagates_to_in_flight_bac
         pre_outcome,
         HostConnectionOutcome::RefusedOrFailed(HostStepResponse {
             ref request_id,
-            outcome: HostStepOutcome::Failed,
+            outcome: HostStepOutcome::Refused,
             detail_code: Some(ref code),
             ..
-        }) if request_id == "req-pre-cancel" && code == DETAIL_CODE_BACKEND_EXECUTION_FAILED
+        }) if request_id == "req-pre-cancel" && code == DETAIL_CODE_DISPATCH_CANCELLED
     ));
     assert!(matches!(
         pre_audit.events(),
@@ -8158,7 +8159,7 @@ fn server_runtime_cancellation_prevents_dispatch_and_propagates_to_in_flight_bac
             detail_code,
             ..
         }] if request_id == "req-pre-cancel"
-            && *detail_code == DETAIL_CODE_BACKEND_EXECUTION_FAILED
+            && *detail_code == DETAIL_CODE_DISPATCH_CANCELLED
     ));
 
     // Part 2: External caller thread cancels an in-flight backend execution via the shared
@@ -11527,10 +11528,10 @@ fn server_rechecks_cancellation_and_deadline_after_dispatch_intent_audit() -> Te
     assert!(matches!(
         outcome_a,
         HostConnectionOutcome::RefusedOrFailed(HostStepResponse {
-            outcome: HostStepOutcome::Failed,
+            outcome: HostStepOutcome::Refused,
             detail_code: Some(ref code),
             ..
-        }) if code == DETAIL_CODE_BACKEND_EXECUTION_FAILED
+        }) if code == DETAIL_CODE_DISPATCH_CANCELLED
     ));
     assert_eq!(audit_a.events.len(), 2);
     assert!(matches!(
@@ -11543,7 +11544,7 @@ fn server_rechecks_cancellation_and_deadline_after_dispatch_intent_audit() -> Te
             request_id,
             detail_code,
             ..
-        } if request_id == "req-cancel-during-audit" && *detail_code == DETAIL_CODE_BACKEND_EXECUTION_FAILED
+        } if request_id == "req-cancel-during-audit" && *detail_code == DETAIL_CODE_DISPATCH_CANCELLED
     ));
 
     // Case B: Monotonic deadline expires while StepDispatchIntended audit persistence blocks.
@@ -12712,6 +12713,111 @@ fn secondary_audit_and_response_write_failures_increment_server_counters() -> Te
             secondary_response_write_failures: 2,
         }
     );
+
+    Ok(())
+}
+
+#[test]
+fn protected_paths_cover_usr_share_container_runtime_k8s_and_chocolatey_subtrees() -> TestResult {
+    let digest = sha512_of(b"protected-subtree-regression")?;
+    let empty_policy = FileTargetPolicy::default();
+
+    for protected in [
+        "/usr/share/polkit-1",
+        "/usr/share/polkit-1/rules.d/50-default.rules",
+        "/usr/share/dbus-1",
+        "/usr/share/dbus-1/system-services/org.example.service",
+        "/usr/local/share/polkit-1",
+        "/usr/local/share/polkit-1/actions/custom.policy",
+        "/usr/local/share/dbus-1",
+        "/usr/local/share/dbus-1/system-services/custom.service",
+        "/etc/bash_completion.d",
+        "/etc/bash_completion.d/munio",
+        "/etc/containerd",
+        "/etc/containerd/config.toml",
+        "/etc/kubernetes",
+        "/etc/kubernetes/admin.conf",
+        "/etc/cni",
+        "/etc/cni/net.d/10-flannel.conflist",
+        "/etc/crio",
+        "/etc/crio/crio.conf",
+        "/private/etc/bash_completion.d/munio",
+        "/private/etc/kubernetes/admin.conf",
+        "/var/lib/docker",
+        "/var/lib/docker/containers/id/config.v2.json",
+        "/var/lib/containerd",
+        "/var/lib/containerd/io.containerd.metadata.v1.bolt/meta.db",
+        "/var/lib/kubelet",
+        "/var/lib/kubelet/config.yaml",
+        "/private/var/lib/docker/volumes/v1",
+        "/run/docker.sock",
+        "/run/containerd",
+        "/run/containerd/containerd.sock",
+        "/var/run/docker.sock",
+        "/var/run/containerd",
+        "/var/run/containerd/containerd.sock",
+        "/private/var/run/docker.sock",
+        r"C:\ProgramData\chocolatey",
+        r"C:\ProgramData\chocolatey\bin\tool.exe",
+        r"C:\ProgramData\Chocolatey\lib\pkg\tools\install.ps1",
+    ] {
+        let parsed = HostFilePath::parse(protected)?;
+        assert!(
+            parsed.is_protected_system_path(),
+            "expected {protected:?} to be classified as protected"
+        );
+        assert!(
+            matches!(
+                HostManagedRoot::parse(protected),
+                Err(HostError::InvalidServerConfig(_))
+            ),
+            "expected HostManagedRoot::parse({protected:?}) to fail"
+        );
+        assert!(
+            matches!(
+                empty_policy.validate_manage_file(&ManageFileCommand {
+                    path: parsed,
+                    operation: FileOperation::EnsurePresent,
+                    content_sha512: Some(digest),
+                    mode_octal: None,
+                    owner_id: None,
+                    group_id: None,
+                }),
+                Err(HostError::InvalidCommandParams(_))
+            ),
+            "expected ManageFile target {protected:?} to be refused"
+        );
+    }
+
+    // Scoped application-owned sibling directories remain admissible.
+    for benign_root in [
+        "/usr/share/myapp",
+        "/usr/local/share/myapp",
+        "/var/lib/myapp",
+        "/run/myapp",
+        r"C:\ProgramData\MyApp",
+    ] {
+        let parsed = HostFilePath::parse(benign_root)?;
+        assert!(
+            !parsed.is_protected_system_path(),
+            "expected benign app root {benign_root:?} not to be protected"
+        );
+        let root = HostManagedRoot::parse(benign_root)?;
+        let policy = FileTargetPolicy::new(vec![root]);
+        policy.validate()?;
+        let child = match parsed.kind() {
+            HostPathKind::PosixAbsolute => format!("{benign_root}/config.toml"),
+            HostPathKind::WindowsDriveAbsolute => format!(r"{benign_root}\config.toml"),
+        };
+        policy.validate_manage_file(&ManageFileCommand {
+            path: HostFilePath::parse(&child)?,
+            operation: FileOperation::EnsurePresent,
+            content_sha512: Some(digest),
+            mode_octal: None,
+            owner_id: None,
+            group_id: None,
+        })?;
+    }
 
     Ok(())
 }

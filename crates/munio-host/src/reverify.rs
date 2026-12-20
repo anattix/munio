@@ -1,8 +1,9 @@
 //! Independent work-item re-verification boundary and sealed [`VerifiedHostStep`] capability
 //! token.
 //!
-//! The privileged `muniod host-adapter` process NEVER trusts the unprivileged worker's claim that
-//! a `WorkItem` was verified. Before any OS backend step executes, [`WorkItemStepReverifier`]
+//! The privileged host-adapter boundary (planned for the future `muniod host-adapter` daemon
+//! entry point, not yet shipped in this workspace) NEVER trusts the unprivileged worker's claim
+//! that a `WorkItem` was verified. Before any OS backend step executes, [`WorkItemStepReverifier`]
 //! independently obtains an unforgeable [`VerifiedWorkItem`] (constructible only by
 //! [`munio_execution::work_item::verify_work_item`]), verifies every tenant, operation, step,
 //! target, plan-digest, lease, executor, and [`ActionKind`]-to-[`TypedHostAction`] binding,

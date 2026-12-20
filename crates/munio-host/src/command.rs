@@ -384,12 +384,20 @@ pub enum HostPathKind {
 /// - **POSIX:** walk components relative to an opened root directory descriptor using
 ///   `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` (or component-wise `openat` with
 ///   `O_NOFOLLOW | O_CLOEXEC`), verify `fstat` indicates a regular file (`S_ISREG`, refusing
-///   FIFOs, sockets, device nodes, and directories) before reading or hashing, and honor
+///   FIFOs, sockets, device nodes, and directories) with link count `st_nlink == 1` before reading,
+///   hashing, or mutating existing files, perform updates via temporary file creation plus atomic
+///   directory-relative rename inside the opened root (`renameat`/`renameat2`), verify that the
+///   managed root and ancestor directories are not writable by unprivileged principals so
+///   link-count checks cannot be raced, and honor
 ///   [`crate::server::HostStepExecutionContext`] deadlines on every syscall.
 /// - **Windows:** open handles with `FILE_FLAG_OPEN_REPARSE_POINT`, reject reparse points,
-///   junctions, symlinks, and non-regular files (directories/devices/named pipes), and verify the
+///   junctions, symlinks, and non-regular files (directories/devices/named pipes), verify the
 ///   canonical resolved path returned by `GetFinalPathNameByHandleW` against both the approved
-///   managed root and protected system-path exclusions before reading, hashing, or mutating.
+///   managed root and protected system-path exclusions, verify `GetFileInformationByHandle` /
+///   `FileStandardInfo` reports `NumberOfLinks == 1` before reading, hashing, or mutating existing
+///   files, perform replacements via temporary file creation plus handle-based atomic rename
+///   (`SetFileInformationByHandle` / `FileRenameInfoEx`) inside the opened root, and enforce
+///   ACLs preventing unprivileged modification of the managed root and ancestor directories.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HostFilePath {
     raw: String,
@@ -426,16 +434,19 @@ impl HostFilePath {
     /// Return `true` if this path targets a protected OS kernel, device, boot, system binary/lib,
     /// persistence/system-configuration, or credential-store path (`/proc`, `/sys`, `/dev`,
     /// `/boot`, `/System`, `/bin`, `/sbin`, `/lib`, `/lib32`, `/lib64`, `/usr/bin`, `/usr/sbin`,
-    /// `/usr/lib`, `/usr/lib32`, `/usr/lib64`, `/usr/libexec`, sensitive `/etc/*` and
-    /// `/private/etc/*` subtrees such as `shadow*`, `gshadow*`, `master.passwd`, `sudoers*`,
-    /// `sudo.conf`, `doas.conf`, `doas.d`, `pam.*`, `ssh`, `cron.*`, `systemd`, `logrotate.*`,
-    /// `update-motd.d`, `NetworkManager`, `xdg`, `X11`, `kernel`, `initramfs-tools`,
-    /// `dracut.conf*`, `default`, `docker`, `containers`, `exports`, `fail2ban`, POSIX user-home
-    /// shell startup / autostart / macOS user `Library` persistence and keychain paths under
-    /// `/home/<user>` and `/Users/<user>` on POSIX; `<Drive>:\Windows`,
-    /// `<Drive>:\System Volume Information`, `<Drive>:\$Recycle.Bin`, `<Drive>:\Recovery`,
-    /// `<Drive>:\Boot`, and
-    /// `<Drive>:\ProgramData\Microsoft\{Crypto,Protect,Vault,Credentials}` on Windows).
+    /// `/usr/lib`, `/usr/lib32`, `/usr/lib64`, `/usr/libexec`, `/usr/share/{polkit-1,dbus-1}`,
+    /// `/usr/local/share/{polkit-1,dbus-1}`, sensitive `/etc/*` and `/private/etc/*` subtrees
+    /// such as `shadow*`, `gshadow*`, `master.passwd`, `sudoers*`, `sudo.conf`, `doas.conf`,
+    /// `doas.d`, `pam.*`, `ssh`, `cron.*`, `systemd`, `logrotate.*`, `update-motd.d`,
+    /// `NetworkManager`, `xdg`, `X11`, `kernel`, `initramfs-tools`, `dracut.conf*`, `default`,
+    /// `bash_completion.d`, `docker`, `containers`, `containerd`, `kubernetes`, `cni`, `crio`,
+    /// `exports`, `fail2ban`, `/var/lib/{...,docker,containerd,kubelet}`,
+    /// `/run/{systemd,dbus,docker.sock,containerd}`,
+    /// `/var/run/{systemd,dbus,docker.sock,containerd}`, POSIX user-home shell startup /
+    /// autostart / macOS user `Library` persistence and keychain paths under `/home/<user>` and
+    /// `/Users/<user>` on POSIX; `<Drive>:\Windows`, `<Drive>:\System Volume Information`,
+    /// `<Drive>:\$Recycle.Bin`, `<Drive>:\Recovery`, `<Drive>:\Boot`, and
+    /// `<Drive>:\ProgramData\{Microsoft,ssh,Package Cache,chocolatey}` on Windows).
     #[must_use]
     pub fn is_protected_system_path(&self) -> bool {
         is_protected_system_path_str(&self.raw, self.kind)
@@ -507,26 +518,33 @@ impl HostManagedRoot {
     /// protected OS executable, persistence, credential, trust-store, and system-configuration
     /// subtrees and platform aliases (including `/proc`, `/sys`, `/dev`, `/boot`, `/System`,
     /// `/Applications`, `/root`, `/bin`, `/sbin`, `/lib*`, `/usr/{bin,sbin,lib*,libexec,include}`,
-    /// `/usr/local/{bin,sbin,lib*,libexec,include}`, sensitive `/etc/*` and `/private/etc/*`
-    /// subtrees such as `ssh`, `cron.*`, `systemd`, `init.d`, `ld.so.*`, `sudoers*`, `sudo.conf`,
+    /// `/usr/local/{bin,sbin,lib*,libexec,include}`, `/usr/share/{polkit-1,dbus-1}`,
+    /// `/usr/local/share/{polkit-1,dbus-1}`, sensitive `/etc/*` and `/private/etc/*` subtrees
+    /// such as `ssh`, `cron.*`, `systemd`, `init.d`, `ld.so.*`, `sudoers*`, `sudo.conf`,
     /// `doas.conf`, `doas.d`, `pam.*`, `shadow*`, `ssl`, `pki`, `logrotate.*`, `update-motd.d`,
     /// `NetworkManager`, `xdg`, `X11`, `kernel`, `initramfs-tools`, `dracut.conf*`, `default`,
-    /// `docker`, `containers`, `exports`, `fail2ban`, POSIX user-home shell rc/profile files,
+    /// `bash_completion.d`, `docker`, `containers`, `containerd`, `kubernetes`, `cni`, `crio`,
+    /// `exports`, `fail2ban`, POSIX user-home shell rc/profile files,
     /// `.config/{autostart,systemd,environment.d,fish}`, and
     /// `Library/{LaunchAgents,LaunchDaemons,Keychains,StartupItems}` under `/home/<user>` and
     /// `/Users/<user>`, `/var/spool/{cron,at,anacron,cups}`, `/var/db`, `/var/root`,
-    /// `/private/var/{db,root,spool/...}`, `/Library/{LaunchDaemons,LaunchAgents,Security,...}`,
-    /// `<Drive>:\Windows`, `<Drive>:\Program Files`, `<Drive>:\Program Files (x86)`,
-    /// `<Drive>:\Documents and Settings`, `<Drive>:\ProgramData\{Microsoft,ssh,Package Cache}`,
+    /// `/var/lib/{...,docker,containerd,kubelet}`, `/run/{systemd,dbus,docker.sock,containerd}`,
+    /// `/var/run/{systemd,dbus,docker.sock,containerd}`, `/private/var/{db,root,spool/...,lib/...,run/...}`,
+    /// `/Library/{LaunchDaemons,LaunchAgents,Security,...}`, `<Drive>:\Windows`,
+    /// `<Drive>:\Program Files`, `<Drive>:\Program Files (x86)`,
+    /// `<Drive>:\Documents and Settings`,
+    /// `<Drive>:\ProgramData\{Microsoft,ssh,Package Cache,chocolatey}`,
     /// `<Drive>:\Users\{Administrator,Default,Default User,All Users,Public}`,
     /// `<Drive>:\Users\*\AppData`, and any `.ssh` or `.gnupg` path segment).
     ///
     /// Static path exclusion is a defense-in-depth configuration backstop rather than an
     /// exhaustive catalog of every distribution-specific or custom-mounted sensitive path.
-    /// Operators MUST configure least-privilege application-owned roots, and concrete OS execution
-    /// backends MUST additionally enforce kernel/filesystem confinement (symlink/reparse-point
-    /// resolution, `O_NOFOLLOW`/`openat2(RESOLVE_BENEATH)`, and handle-relative open checks) when
-    /// accessing targets.
+    /// Operators MUST configure least-privilege application-owned roots whose permissions and
+    /// ancestor directories prevent unprivileged modification, and concrete OS execution backends
+    /// MUST additionally enforce kernel/filesystem confinement (symlink/reparse-point resolution,
+    /// `O_NOFOLLOW`/`openat2(RESOLVE_BENEATH)`, handle-based hard-link checks `st_nlink == 1` /
+    /// `NumberOfLinks == 1`, and atomic temporary-file + directory-relative rename replacement)
+    /// when accessing targets.
     ///
     /// # Errors
     ///
@@ -596,9 +614,11 @@ impl fmt::Display for HostManagedRoot {
 /// This policy enforces deterministic syntactic path-prefix allowlisting and protected-path
 /// exclusions at the OS-neutral host-adapter boundary (including rejecting non-ASCII spellings
 /// and Windows 8.3 short-name `~` aliases). Concrete OS execution backends MUST still enforce
-/// handle-based live filesystem confinement relative to the approved root
-/// (`openat2`/`O_NOFOLLOW` + regular-file `fstat` checks on POSIX;
-/// `FILE_FLAG_OPEN_REPARSE_POINT` + `GetFinalPathNameByHandleW` verification on Windows).
+/// handle-based live filesystem confinement relative to the approved root (`openat2`/`O_NOFOLLOW`,
+/// regular-file `fstat` and `st_nlink == 1` hard-link checks, and atomic temp-file `renameat`/
+/// `renameat2` on POSIX; `FILE_FLAG_OPEN_REPARSE_POINT`, `GetFinalPathNameByHandleW`,
+/// `NumberOfLinks == 1` hard-link checks, and handle-based `FileRenameInfoEx` atomic replacement
+/// on Windows) under managed roots and ancestor directories protected against unprivileged writes.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FileTargetPolicy {
     /// Non-root managed directory prefixes under which mutating `ManageFile` operations
@@ -3490,6 +3510,8 @@ const PROTECTED_USR_SUBTREES: &[&str] = &[
     "bin", "sbin", "lib", "lib32", "lib64", "libx32", "libexec", "include",
 ];
 
+const PROTECTED_USR_SHARE_SUBTREES: &[&str] = &["polkit-1", "dbus-1"];
+
 const PROTECTED_ETC_SUBTREES: &[&str] = &[
     // Credentials, authentication, and privilege escalation.
     "shadow",
@@ -3583,8 +3605,13 @@ const PROTECTED_ETC_SUBTREES: &[&str] = &[
     "dracut.conf",
     "dracut.conf.d",
     "default",
+    "bash_completion.d",
     "docker",
     "containers",
+    "containerd",
+    "kubernetes",
+    "cni",
+    "crio",
     "exports",
     "fail2ban",
     // OS package manager configuration and repository trust.
@@ -3605,11 +3632,28 @@ const PROTECTED_VAR_TOP_SUBTREES: &[&str] = &["db", "root"];
 const PROTECTED_VAR_SPOOL_SUBTREES: &[&str] = &["cron", "at", "anacron", "cups"];
 
 const PROTECTED_VAR_LIB_SUBTREES: &[&str] = &[
-    "dpkg", "rpm", "apt", "dnf", "yum", "pacman", "systemd", "polkit-1", "sudo", "dbus", "pam",
-    "selinux", "apparmor", "ssh", "audit",
+    "dpkg",
+    "rpm",
+    "apt",
+    "dnf",
+    "yum",
+    "pacman",
+    "systemd",
+    "polkit-1",
+    "sudo",
+    "dbus",
+    "pam",
+    "selinux",
+    "apparmor",
+    "ssh",
+    "audit",
+    "docker",
+    "containerd",
+    "kubelet",
 ];
 
-const PROTECTED_RUNTIME_DAEMON_SUBTREES: &[&str] = &["systemd", "dbus"];
+const PROTECTED_RUNTIME_DAEMON_SUBTREES: &[&str] =
+    &["systemd", "dbus", "docker.sock", "containerd"];
 
 const PROTECTED_POSIX_USER_FILES: &[&str] = &[
     ".profile",
@@ -3829,7 +3873,8 @@ const PROTECTED_WINDOWS_TOP_LEVEL: &[&str] = &[
     "Documents and Settings",
 ];
 
-const PROTECTED_WINDOWS_PROGRAMDATA_SUBTREES: &[&str] = &["Microsoft", "ssh", "Package Cache"];
+const PROTECTED_WINDOWS_PROGRAMDATA_SUBTREES: &[&str] =
+    &["Microsoft", "ssh", "Package Cache", "chocolatey"];
 
 const PROTECTED_WINDOWS_BUILTIN_USERS: &[&str] = &[
     "Administrator",
@@ -3917,9 +3962,20 @@ fn is_protected_system_path_str(raw: &str, kind: HostPathKind) -> bool {
             };
             let seg2 = segments.next();
             if seg0.eq_ignore_ascii_case("usr") {
+                let seg3 = segments.next();
                 return matches_any_ascii_ci(seg1, PROTECTED_USR_SUBTREES)
+                    || (seg1.eq_ignore_ascii_case("share")
+                        && seg2.is_some_and(|s| {
+                            matches_any_ascii_ci(s, PROTECTED_USR_SHARE_SUBTREES)
+                        }))
                     || (seg1.eq_ignore_ascii_case("local")
-                        && seg2.is_some_and(|s| matches_any_ascii_ci(s, PROTECTED_USR_SUBTREES)));
+                        && seg2.is_some_and(|s| {
+                            matches_any_ascii_ci(s, PROTECTED_USR_SUBTREES)
+                                || (s.eq_ignore_ascii_case("share")
+                                    && seg3.is_some_and(|t| {
+                                        matches_any_ascii_ci(t, PROTECTED_USR_SHARE_SUBTREES)
+                                    }))
+                        }));
             }
             if seg0.eq_ignore_ascii_case("etc") {
                 return is_protected_etc_entry(seg1);
