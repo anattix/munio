@@ -1,6 +1,6 @@
 //! Comprehensive adversarial and lifecycle integration tests for `munio-selfservice`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error as StdError;
 
 use munio_contracts::digest::Sha256Digest;
@@ -18,12 +18,13 @@ use munio_selfservice::{
     ApprovalAuthority, ApprovalPolicy, ApprovalPruningEvent, ApprovalSubmission, Assignment,
     AssignmentIntent, AuthenticatedCaller, AuthorizedSelfServiceSigner, BatchRecoveryFailure,
     BatchRecoveryReport, CacheFloorCheckpoint, CacheFloorRecord, CatalogItem,
-    CompletionEvidenceSubmission, DenialSubmission, ExecutionActionAuthority, ExecutionContext,
-    ExecutionDispatchPermit, ExecutionRunnerRoute, HostClass, MAX_APPROVAL_PRUNING_EVENTS,
-    MAX_APPROVAL_THRESHOLD, MAX_ASSIGNMENTS_PER_EVALUATION, MAX_CACHED_SESSIONS,
-    MAX_CATALOG_ITEMS_PER_PROJECTION, MAX_CHECKPOINT_AGE_SECS, MAX_DEVICE_GENERATION_FLOORS,
-    MAX_DISPATCH_PERMIT_TTL_SECS, MAX_DYNAMIC_TAGS_PER_SESSION, MAX_GROUPS_PER_SESSION,
-    MAX_HYDRATED_TENANTS, MAX_IDENTIFIER_BYTES, MAX_OFFLINE_CACHE_TTL_SECS, MAX_REQUEST_TTL_SECS,
+    CheckpointAnchorCoordinate, CheckpointAnchorStore, CompletionEvidenceSubmission,
+    DenialSubmission, ExecutionActionAuthority, ExecutionContext, ExecutionDispatchPermit,
+    ExecutionRunnerRoute, HostClass, MAX_APPROVAL_PRUNING_EVENTS, MAX_APPROVAL_THRESHOLD,
+    MAX_ASSIGNMENTS_PER_EVALUATION, MAX_CACHED_SESSIONS, MAX_CATALOG_ITEMS_PER_PROJECTION,
+    MAX_CHECKPOINT_AGE_SECS, MAX_DEVICE_GENERATION_FLOORS, MAX_DISPATCH_PERMIT_TTL_SECS,
+    MAX_DYNAMIC_TAGS_PER_SESSION, MAX_GROUPS_PER_SESSION, MAX_HYDRATED_TENANTS,
+    MAX_IDENTIFIER_BYTES, MAX_OFFLINE_CACHE_TTL_SECS, MAX_REQUEST_TTL_SECS,
     MAX_REQUESTS_PER_TENANT, MAX_REQUESTS_PER_USER, MAX_RESTART_UNKNOWN_CYCLES, MAX_TEXT_BYTES,
     MAX_TOTAL_REQUESTS, OfflineCatalogCache, PendingCacheAdmission, PermittedNextAction,
     PortalRequest, PortalRequestRepository, PortalRequestState, RecoveryClass, RepositoryLimits,
@@ -12201,10 +12202,31 @@ fn session_cache_two_phase_durable_commit_blocks_restart_replay_and_interleaved_
     assert_eq!(store.highest_generation(&alice), Some(5));
     assert_eq!(store.len(), 1);
 
-    // 3. Crash BEFORE durable persistence on gen 6: dropping PendingCacheAdmission leaves floor at 5.
+    // 3. Explicit abandonment and crash BEFORE durable persistence on gen 6:
+    //    - Abandoning with exact prior durable anchor releases the reservation cleanly.
+    //    - Dropping PendingCacheAdmission keeps the reservation locked (rejecting sibling
+    //      prepare_put and hydrate_floor_checkpoint) until recover_pending_put reconciles it.
     let snap6 = make_snap(6, 1_020, 3_600)?;
+    let abandoned_pending6 = store.prepare_put(snap6.clone(), cp_auth.clone(), 1_020)?;
+    assert!(store.has_pending_put(&tenant_a));
+    store.abandon_pending_put(abandoned_pending6, Some(&cp2_anchor))?;
+    assert!(!store.has_pending_put(&tenant_a));
+    assert_eq!(store.highest_generation(&alice), Some(5));
+    assert_eq!(store.len(), 1);
+
     let dropped_pending6 = store.prepare_put(snap6.clone(), cp_auth.clone(), 1_020)?;
     drop(dropped_pending6);
+    assert!(store.has_pending_put(&tenant_a));
+    assert_eq!(
+        store.prepare_put(snap6.clone(), cp_auth.clone(), 1_020),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+    assert_eq!(
+        store.hydrate_floor_checkpoint(&cp2, &cp2_anchor, 1_020),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+    store.recover_pending_put(&tenant_a, &cp2, &cp2_anchor, 1_020)?;
+    assert!(!store.has_pending_put(&tenant_a));
     assert_eq!(store.highest_generation(&alice), Some(5));
     assert_eq!(store.len(), 1);
 
@@ -12236,14 +12258,10 @@ fn session_cache_two_phase_durable_commit_blocks_restart_replay_and_interleaved_
 
     // 5. Reject cross-store commit, cross-tenant checkpoint/anchor, MinimumGeneration anchor,
     //    wrong exact-anchor gen/digest, mismatched checkpoint, clock skew, expired checkpoint,
-    //    and snapshot expired before commit.
+    //    and snapshot expired before commit (reservation stays locked on error until recovered).
     let snap7 = make_snap(7, 1_030, 600)?;
-    let other_store_pending = SessionCacheStore::from_hydrated_checkpoint(
-        &cp3,
-        &cp3_anchor,
-        1_030,
-    )?
-    .prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
+    let mut other_store = SessionCacheStore::from_hydrated_checkpoint(&cp3, &cp3_anchor, 1_030)?;
+    let other_store_pending = other_store.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
     let cp4_other = sign_cp(other_store_pending.checkpoint(), &cp_keys)?;
     let cp4_other_anchor = TrustedCheckpointAnchor::ExactCheckpoint {
         tenant_id: tenant_a.clone(),
@@ -12276,12 +12294,14 @@ fn session_cache_two_phase_durable_commit_blocks_restart_replay_and_interleaved_
         restarted.commit_put(p_bad_cp_tenant, &cp_b, &cp4_anchor, 1_030),
         Err(SelfServiceError::TenantMismatch)
     );
+    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, 1_030)?;
 
     let p_bad_anchor_tenant = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
     assert_eq!(
         restarted.commit_put(p_bad_anchor_tenant, &cp4, &anchor_b, 1_030),
         Err(SelfServiceError::TenantMismatch)
     );
+    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, 1_030)?;
 
     let p_min_gen = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
     assert_eq!(
@@ -12296,6 +12316,7 @@ fn session_cache_two_phase_durable_commit_blocks_restart_replay_and_interleaved_
         ),
         Err(SelfServiceError::CacheRollbackDetected)
     );
+    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, 1_030)?;
 
     let p_wrong_gen = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
     assert_eq!(
@@ -12311,6 +12332,7 @@ fn session_cache_two_phase_durable_commit_blocks_restart_replay_and_interleaved_
         ),
         Err(SelfServiceError::CacheRollbackDetected)
     );
+    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, 1_030)?;
 
     let p_wrong_digest = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
     assert_eq!(
@@ -12326,10 +12348,12 @@ fn session_cache_two_phase_durable_commit_blocks_restart_replay_and_interleaved_
         ),
         Err(SelfServiceError::CacheRollbackDetected)
     );
+    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, 1_030)?;
 
     let p_alt_cp = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
+    let mut alt_store = SessionCacheStore::from_hydrated_checkpoint(&cp3, &cp3_anchor, 1_030)?;
     let cp4_alt = sign_cp(
-        restarted
+        alt_store
             .prepare_put(snap7.clone(), cp_auth_alt.clone(), 1_030)?
             .checkpoint(),
         &cp_alt_keys,
@@ -12338,6 +12362,7 @@ fn session_cache_two_phase_durable_commit_blocks_restart_replay_and_interleaved_
         restarted.commit_put(p_alt_cp, &cp4_alt, &cp4_anchor, 1_030),
         Err(SelfServiceError::CacheRollbackDetected)
     );
+    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, 1_030)?;
 
     let p_clock_skew = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
     assert_eq!(
@@ -12346,6 +12371,7 @@ fn session_cache_two_phase_durable_commit_blocks_restart_replay_and_interleaved_
             field: "cache_floor_checkpoint.captured_at_secs",
         })
     );
+    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, 1_030)?;
 
     let p_expired_cp = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
     assert_eq!(
@@ -12357,30 +12383,48 @@ fn session_cache_two_phase_durable_commit_blocks_restart_replay_and_interleaved_
         ),
         Err(SelfServiceError::DeadlinePassed)
     );
+    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, 1_030)?;
 
     let p_expired_snap = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
     assert_eq!(
         restarted.commit_put(p_expired_snap, &cp4, &cp4_anchor, 1_630),
         Err(SelfServiceError::DeadlinePassed)
     );
+    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, 1_030)?;
 
-    // 6. Concurrent prepare_put clobbering rejection: two staged admissions against gen 3;
-    //    committing the first advances gen to 4, so the second fails closed with CacheRollbackDetected.
-    let p_first = restarted.prepare_put(snap7, cp_auth.clone(), 1_030)?;
-    let p_second = restarted.prepare_put(make_snap(8, 1_030, 600)?, cp_auth.clone(), 1_030)?;
-    let cp4_second = sign_cp(p_second.checkpoint(), &cp_keys)?;
+    // 6. Single-in-flight reservation enforcement and stale-handle rejection:
+    //    - A second prepare_put while p_first is in flight fails immediately with CacheRollbackDetected.
+    //    - A stale handle kept across recover_pending_put fails commit_put both when no reservation
+    //      is active and when a newer admission has replaced the reservation.
+    let p_stale_no_res = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
+    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, 1_030)?;
+    assert_eq!(
+        restarted.commit_put(p_stale_no_res, &cp4, &cp4_anchor, 1_030),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+
+    let p_stale_superseded =
+        restarted.prepare_put(make_snap(8, 1_030, 600)?, cp_auth.clone(), 1_030)?;
+    let cp4_second = sign_cp(p_stale_superseded.checkpoint(), &cp_keys)?;
     let cp4_second_anchor = TrustedCheckpointAnchor::ExactCheckpoint {
         tenant_id: tenant_a.clone(),
         expected_generation: cp4_second.checkpoint_generation(),
         expected_digest: cp4_second.checkpoint_digest(),
     };
-    restarted.commit_put(p_first, &cp4, &cp4_anchor, 1_030)?;
-    assert_eq!(restarted.highest_generation(&alice), Some(7));
+    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, 1_030)?;
+
+    let p_first = restarted.prepare_put(snap7, cp_auth.clone(), 1_030)?;
     assert_eq!(
-        restarted.commit_put(p_second, &cp4_second, &cp4_second_anchor, 1_030),
+        restarted.prepare_put(make_snap(8, 1_030, 600)?, cp_auth.clone(), 1_030),
         Err(SelfServiceError::CacheRollbackDetected)
     );
+    assert_eq!(
+        restarted.commit_put(p_stale_superseded, &cp4_second, &cp4_second_anchor, 1_030),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+    restarted.commit_put(p_first, &cp4, &cp4_anchor, 1_030)?;
     assert_eq!(restarted.highest_generation(&alice), Some(7));
+    assert!(!restarted.has_pending_put(&tenant_a));
 
     // 7. u64::MAX checkpoint generation overflow fails closed on prepare_put.
     let cp_max_raw = SessionCacheStore::new().export_floor_checkpoint(
@@ -12390,7 +12434,7 @@ fn session_cache_two_phase_durable_commit_blocks_restart_replay_and_interleaved_
         1_030,
     )?;
     let cp_max = sign_cp(&cp_max_raw, &cp_keys)?;
-    let max_store = SessionCacheStore::from_hydrated_checkpoint(
+    let mut max_store = SessionCacheStore::from_hydrated_checkpoint(
         &cp_max,
         &TrustedCheckpointAnchor::ExactCheckpoint {
             tenant_id: tenant_a.clone(),
@@ -12777,6 +12821,740 @@ fn session_cache_two_phase_capacity_projection_and_prior_generation_invariants()
     assert_eq!(p_last_v2.expected_prior_checkpoint_generation(), 1);
     let (v_last_v2, a_last_v2) = sign_pending_checkpoint(&p_last_v2)?;
     cap_store.commit_put(p_last_v2, &v_last_v2, &a_last_v2, 2_010)?;
+
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct InMemoryCasCheckpointStore {
+    entries: BTreeMap<TenantId, (VerifiedCacheFloorCheckpoint, TrustedCheckpointAnchor)>,
+    cas_calls: usize,
+}
+
+impl InMemoryCasCheckpointStore {
+    fn seed_genesis(
+        &mut self,
+        checkpoint: VerifiedCacheFloorCheckpoint,
+    ) -> TrustedCheckpointAnchor {
+        let anchor = TrustedCheckpointAnchor::ExactCheckpoint {
+            tenant_id: checkpoint.tenant_id().clone(),
+            expected_generation: checkpoint.checkpoint_generation(),
+            expected_digest: checkpoint.checkpoint_digest(),
+        };
+        let _ = self
+            .entries
+            .insert(checkpoint.tenant_id().clone(), (checkpoint, anchor.clone()));
+        anchor
+    }
+
+    fn current(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Option<&(VerifiedCacheFloorCheckpoint, TrustedCheckpointAnchor)> {
+        self.entries.get(tenant_id)
+    }
+}
+
+impl CheckpointAnchorStore for InMemoryCasCheckpointStore {
+    fn compare_and_swap_checkpoint(
+        &mut self,
+        expected_prior: Option<CheckpointAnchorCoordinate>,
+        checkpoint: &VerifiedCacheFloorCheckpoint,
+    ) -> Result<TrustedCheckpointAnchor, SelfServiceError> {
+        self.cas_calls = self.cas_calls.saturating_add(1);
+        let tenant_id = checkpoint.tenant_id();
+        match (self.entries.get(tenant_id), expected_prior) {
+            (Some((existing, _)), Some(prior))
+                if existing.checkpoint_generation() == prior.checkpoint_generation
+                    && existing.checkpoint_digest() == prior.checkpoint_digest
+                    && checkpoint.checkpoint_generation()
+                        == prior.checkpoint_generation.saturating_add(1) => {}
+            (None, None) if checkpoint.checkpoint_generation() == 1 => {}
+            _ => return Err(SelfServiceError::CacheRollbackDetected),
+        }
+        let anchor = TrustedCheckpointAnchor::ExactCheckpoint {
+            tenant_id: tenant_id.clone(),
+            expected_generation: checkpoint.checkpoint_generation(),
+            expected_digest: checkpoint.checkpoint_digest(),
+        };
+        let _ = self
+            .entries
+            .insert(tenant_id.clone(), (checkpoint.clone(), anchor.clone()));
+        Ok(anchor)
+    }
+}
+
+#[derive(Debug)]
+struct BuggyAnchorStore {
+    returned_anchor: TrustedCheckpointAnchor,
+}
+
+impl CheckpointAnchorStore for BuggyAnchorStore {
+    fn compare_and_swap_checkpoint(
+        &mut self,
+        _expected_prior: Option<CheckpointAnchorCoordinate>,
+        _checkpoint: &VerifiedCacheFloorCheckpoint,
+    ) -> Result<TrustedCheckpointAnchor, SelfServiceError> {
+        Ok(self.returned_anchor.clone())
+    }
+}
+
+#[test]
+fn session_cache_cas_prevents_losing_sibling_floor_regression_across_restart() -> TestResult {
+    let verifier = DeterministicSelfServiceVerifier;
+    let crypto = test_crypto_context(&verifier);
+    let tenant_a = tenant("tenant-a")?;
+    let tenant_b = tenant("tenant-b")?;
+    let alice = sample_session(
+        "tenant-a",
+        "alice",
+        "dev-1",
+        "sess-1",
+        HostClass::SingleUserWorkstation,
+    )?;
+    let cache_pub = principal("svc-cache-pub-cas")?;
+    let cp_auth = principal("svc-cp-auth-cas")?;
+    let cache_keys = signer_keys("svc-cache-pub-cas", 0xB1);
+    let cp_keys = signer_keys("svc-cp-auth-cas", 0xB2);
+    let signers = [
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &cache_pub,
+            purpose: SelfServiceSignerPurpose::CatalogCachePublisher,
+            device_id: None,
+            trusted_keys: &cache_keys,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &cp_auth,
+            purpose: SelfServiceSignerPurpose::CacheCheckpointAuthority,
+            device_id: None,
+            trusted_keys: &cp_keys,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_b,
+            principal_id: &cp_auth,
+            purpose: SelfServiceSignerPurpose::CacheCheckpointAuthority,
+            device_id: None,
+            trusted_keys: &cp_keys,
+        },
+    ];
+
+    let make_snap = |generation: u64,
+                     captured_at: i64|
+     -> Result<VerifiedOfflineCatalogCache, Box<dyn std::error::Error>> {
+        let raw = OfflineCatalogCache::from_projection(
+            &alice,
+            cache_pub.clone(),
+            generation,
+            Vec::new(),
+            captured_at,
+            3_600,
+        )?;
+        verify_cache_for_store(&raw, &cache_keys, &crypto, &signers)
+    };
+    let sign_cp = |raw: &CacheFloorCheckpoint| -> Result<VerifiedCacheFloorCheckpoint, Box<dyn std::error::Error>> {
+        Ok(VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
+            sign_floor_checkpoint_envelope(raw, &cp_keys)?,
+            &crypto,
+            &signers,
+        )?)
+    };
+
+    // 1. Persist genesis checkpoint (gen 1, floor = 0) in durable CAS store and hydrate two replicas.
+    let mut cas_store = InMemoryCasCheckpointStore::default();
+    let cp1 = sign_cp(&SessionCacheStore::new().export_floor_checkpoint(
+        &tenant_a,
+        cp_auth.clone(),
+        1,
+        1_000,
+    )?)?;
+    let anchor1 = cas_store.seed_genesis(cp1.clone());
+    let coord1 = CheckpointAnchorCoordinate {
+        checkpoint_generation: 1,
+        checkpoint_digest: cp1.checkpoint_digest(),
+    };
+
+    let mut replica_a = SessionCacheStore::from_hydrated_checkpoint(&cp1, &anchor1, 1_000)?;
+    let mut replica_b = SessionCacheStore::from_hydrated_checkpoint(&cp1, &anchor1, 1_000)?;
+    assert_eq!(
+        replica_a.current_checkpoint_anchor(&tenant_a),
+        Some(coord1.clone())
+    );
+    assert_eq!(replica_a.current_checkpoint_anchor(&tenant_b), None);
+
+    // 2. Both replicas stage competing admissions against gen 1:
+    //    - Replica A stages snapshot gen 8 (higher device floor).
+    //    - Replica B stages snapshot gen 6 (lower device floor).
+    let snap8 = make_snap(8, 1_010)?;
+    let snap6 = make_snap(6, 1_010)?;
+    let snap7 = make_snap(7, 1_020)?;
+    let snap9 = make_snap(9, 1_030)?;
+
+    let pending_a = replica_a.prepare_put(snap8, cp_auth.clone(), 1_010)?;
+    assert_eq!(
+        pending_a.expected_prior_checkpoint_coordinate(),
+        Some(coord1.clone())
+    );
+    assert!(replica_a.has_pending_put(&tenant_a));
+    // Single-store sibling prepare_put is immediately blocked while pending_a is in flight.
+    assert_eq!(
+        replica_a.prepare_put(snap6.clone(), cp_auth.clone(), 1_010),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+
+    let pending_b = replica_b.prepare_put(snap6, cp_auth.clone(), 1_010)?;
+    assert_eq!(
+        pending_b.expected_prior_checkpoint_coordinate(),
+        Some(coord1)
+    );
+    assert!(replica_b.has_pending_put(&tenant_a));
+
+    let cp2_a = sign_cp(pending_a.checkpoint())?;
+    let cp2_b = sign_cp(pending_b.checkpoint())?;
+
+    // 3. Replica A wins atomic CAS persistence and commits floor 8.
+    let anchor2_a = replica_a.persist_and_commit_put(pending_a, &cp2_a, &mut cas_store, 1_010)?;
+    assert_eq!(replica_a.highest_generation(&alice), Some(8));
+    assert!(!replica_a.has_pending_put(&tenant_a));
+    assert_eq!(
+        replica_a.current_checkpoint_anchor(&tenant_a),
+        Some(CheckpointAnchorCoordinate {
+            checkpoint_generation: 2,
+            checkpoint_digest: cp2_a.checkpoint_digest(),
+        })
+    );
+
+    // 4. Losing sibling Replica B attempts CAS persistence with stale prior coordinate (gen 1):
+    //    MUST fail closed without overwriting the winning checkpoint/anchor (floor 8).
+    assert_eq!(
+        replica_b.persist_and_commit_put(pending_b, &cp2_b, &mut cas_store, 1_015),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+    assert!(replica_b.has_pending_put(&tenant_a));
+    let Some((durable_cp, durable_anchor)) = cas_store.current(&tenant_a).cloned() else {
+        return Err("missing winning checkpoint in durable CAS store".into());
+    };
+    assert_eq!(durable_cp, cp2_a);
+    assert_eq!(durable_anchor, anchor2_a);
+
+    // 5. After process restart, hydrating from durable CAS storage restores floor 8 and rejects
+    //    snapshot gen 7 (preventing the losing sibling from lowering the admitted floor).
+    let mut restarted =
+        SessionCacheStore::from_hydrated_checkpoint(&durable_cp, &durable_anchor, 1_020)?;
+    assert_eq!(restarted.highest_generation(&alice), Some(8));
+    assert_eq!(
+        restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_020),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+
+    // 6. Replica B reconciles its locked reservation against the durable winner (cp2_a) via
+    //    recover_pending_put, monotonically raising its floor to 8 and unlocking admissions.
+    replica_b.recover_pending_put(&tenant_a, &durable_cp, &durable_anchor, 1_020)?;
+    assert!(!replica_b.has_pending_put(&tenant_a));
+    assert_eq!(replica_b.highest_generation(&alice), Some(8));
+    assert_eq!(
+        replica_b.current_checkpoint_anchor(&tenant_a),
+        Some(CheckpointAnchorCoordinate {
+            checkpoint_generation: 2,
+            checkpoint_digest: cp2_a.checkpoint_digest(),
+        })
+    );
+    assert_eq!(
+        replica_b.prepare_put(snap7, cp_auth.clone(), 1_020),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+
+    let pending_b_next = replica_b.prepare_put(snap9, cp_auth.clone(), 1_030)?;
+    let cp3_b = sign_cp(pending_b_next.checkpoint())?;
+    let _anchor3_b =
+        replica_b.persist_and_commit_put(pending_b_next, &cp3_b, &mut cas_store, 1_030)?;
+    assert_eq!(replica_b.highest_generation(&alice), Some(9));
+    assert_eq!(
+        replica_b.current_checkpoint_anchor(&tenant_a),
+        Some(CheckpointAnchorCoordinate {
+            checkpoint_generation: 3,
+            checkpoint_digest: cp3_b.checkpoint_digest(),
+        })
+    );
+
+    // 7. Negative controls on persist_and_commit_put, abandon_pending_put, and recover_pending_put:
+    //    - persist_and_commit_put validates preconditions BEFORE mutating anchor_store.
+    let cas_calls_before = cas_store.cas_calls;
+    let snap10 = make_snap(10, 1_040)?;
+    let p_precheck_fail = replica_b.prepare_put(snap10.clone(), cp_auth.clone(), 1_040)?;
+    let cp4_b = sign_cp(p_precheck_fail.checkpoint())?;
+    assert_eq!(
+        replica_b.persist_and_commit_put(p_precheck_fail, &cp4_b, &mut cas_store, 1_039),
+        Err(SelfServiceError::InvalidField {
+            field: "cache_floor_checkpoint.captured_at_secs",
+        })
+    );
+    assert_eq!(cas_store.cas_calls, cas_calls_before);
+
+    //    - recover_pending_put negative controls (tenant mismatch, MinimumGeneration, zero gen,
+    //      wrong gen/digest, future timestamp, expired age, regressed checkpoint).
+    let cp_b_other = sign_cp(&SessionCacheStore::new().export_floor_checkpoint(
+        &tenant_b,
+        cp_auth.clone(),
+        3,
+        1_040,
+    )?)?;
+    let anchor_b_other = TrustedCheckpointAnchor::ExactCheckpoint {
+        tenant_id: tenant_b.clone(),
+        expected_generation: 3,
+        expected_digest: cp_b_other.checkpoint_digest(),
+    };
+    let anchor3_b = TrustedCheckpointAnchor::ExactCheckpoint {
+        tenant_id: tenant_a.clone(),
+        expected_generation: 3,
+        expected_digest: cp3_b.checkpoint_digest(),
+    };
+    assert_eq!(
+        replica_b.recover_pending_put(&tenant_a, &cp_b_other, &anchor3_b, 1_040),
+        Err(SelfServiceError::TenantMismatch)
+    );
+    assert_eq!(
+        replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor_b_other, 1_040),
+        Err(SelfServiceError::TenantMismatch)
+    );
+    assert_eq!(
+        replica_b.recover_pending_put(
+            &tenant_a,
+            &cp3_b,
+            &TrustedCheckpointAnchor::MinimumGeneration {
+                tenant_id: tenant_a.clone(),
+                min_generation: 3,
+            },
+            1_040,
+        ),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+    assert_eq!(
+        replica_b.recover_pending_put(
+            &tenant_a,
+            &cp3_b,
+            &TrustedCheckpointAnchor::ExactCheckpoint {
+                tenant_id: tenant_a.clone(),
+                expected_generation: 0,
+                expected_digest: cp3_b.checkpoint_digest(),
+            },
+            1_040,
+        ),
+        Err(SelfServiceError::InvalidField {
+            field: "trusted_checkpoint_anchor.expected_generation",
+        })
+    );
+    assert_eq!(
+        replica_b.recover_pending_put(
+            &tenant_a,
+            &cp3_b,
+            &TrustedCheckpointAnchor::ExactCheckpoint {
+                tenant_id: tenant_a.clone(),
+                expected_generation: 99,
+                expected_digest: cp3_b.checkpoint_digest(),
+            },
+            1_040,
+        ),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+    assert_eq!(
+        replica_b.recover_pending_put(
+            &tenant_a,
+            &cp3_b,
+            &TrustedCheckpointAnchor::ExactCheckpoint {
+                tenant_id: tenant_a.clone(),
+                expected_generation: 3,
+                expected_digest: digest(b"wrong-recover-digest")?,
+            },
+            1_040,
+        ),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+    assert_eq!(
+        replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, 1_029),
+        Err(SelfServiceError::InvalidField {
+            field: "cache_floor_checkpoint.captured_at_secs",
+        })
+    );
+    assert_eq!(
+        replica_b.recover_pending_put(
+            &tenant_a,
+            &cp3_b,
+            &anchor3_b,
+            1_030 + MAX_CHECKPOINT_AGE_SECS + 1,
+        ),
+        Err(SelfServiceError::DeadlinePassed)
+    );
+    assert_eq!(
+        replica_b.recover_pending_put(&tenant_a, &cp2_a, &anchor2_a, 1_040),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+    assert!(replica_b.has_pending_put(&tenant_a));
+    // Reconcile cleanly at unchanged prior durable checkpoint cp3_b.
+    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, 1_040)?;
+    assert!(!replica_b.has_pending_put(&tenant_a));
+    // Calling recover_pending_put when no reservation is active fails closed.
+    assert_eq!(
+        replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, 1_040),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+
+    //    - Buggy CheckpointAnchorStore returning MinimumGeneration is rejected fail-closed.
+    let p_buggy = replica_b.prepare_put(snap10.clone(), cp_auth.clone(), 1_040)?;
+    let mut buggy_store = BuggyAnchorStore {
+        returned_anchor: TrustedCheckpointAnchor::MinimumGeneration {
+            tenant_id: tenant_a.clone(),
+            min_generation: 4,
+        },
+    };
+    assert_eq!(
+        replica_b.persist_and_commit_put(p_buggy, &cp4_b, &mut buggy_store, 1_040),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, 1_040)?;
+
+    //    - abandon_pending_put negative controls: cross-store, wrong tenant anchor, missing
+    //      reservation, superseded staged digest, None anchor on hydrated store, MinimumGeneration,
+    //      wrong generation, wrong digest, and ephemeral store None vs Some.
+    let p_other_store = restarted.prepare_put(make_snap(11, 1_040)?, cp_auth.clone(), 1_040)?;
+    assert_eq!(
+        replica_b.abandon_pending_put(p_other_store, Some(&anchor3_b)),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+
+    let p_ab_tenant = replica_b.prepare_put(snap10.clone(), cp_auth.clone(), 1_040)?;
+    assert_eq!(
+        replica_b.abandon_pending_put(p_ab_tenant, Some(&anchor_b_other)),
+        Err(SelfServiceError::TenantMismatch)
+    );
+    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, 1_040)?;
+
+    let p_ab_no_res = replica_b.prepare_put(snap10.clone(), cp_auth.clone(), 1_040)?;
+    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, 1_040)?;
+    assert_eq!(
+        replica_b.abandon_pending_put(p_ab_no_res, Some(&anchor3_b)),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+
+    let p_ab_stale = replica_b.prepare_put(make_snap(12, 1_040)?, cp_auth.clone(), 1_040)?;
+    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, 1_040)?;
+    let p_ab_live = replica_b.prepare_put(snap10.clone(), cp_auth.clone(), 1_040)?;
+    assert_eq!(
+        replica_b.abandon_pending_put(p_ab_stale, Some(&anchor3_b)),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+    assert_eq!(
+        replica_b.abandon_pending_put(p_ab_live, None),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, 1_040)?;
+
+    let p_ab_min = replica_b.prepare_put(snap10.clone(), cp_auth.clone(), 1_040)?;
+    assert_eq!(
+        replica_b.abandon_pending_put(
+            p_ab_min,
+            Some(&TrustedCheckpointAnchor::MinimumGeneration {
+                tenant_id: tenant_a.clone(),
+                min_generation: 3,
+            }),
+        ),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, 1_040)?;
+
+    let p_ab_wgen = replica_b.prepare_put(snap10.clone(), cp_auth.clone(), 1_040)?;
+    assert_eq!(
+        replica_b.abandon_pending_put(
+            p_ab_wgen,
+            Some(&TrustedCheckpointAnchor::ExactCheckpoint {
+                tenant_id: tenant_a.clone(),
+                expected_generation: 2,
+                expected_digest: cp3_b.checkpoint_digest(),
+            }),
+        ),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, 1_040)?;
+
+    let p_ab_wdig = replica_b.prepare_put(snap10.clone(), cp_auth.clone(), 1_040)?;
+    assert_eq!(
+        replica_b.abandon_pending_put(
+            p_ab_wdig,
+            Some(&TrustedCheckpointAnchor::ExactCheckpoint {
+                tenant_id: tenant_a.clone(),
+                expected_generation: 3,
+                expected_digest: digest(b"wrong-abandon-digest")?,
+            }),
+        ),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, 1_040)?;
+
+    // Ephemeral store with no prior checkpoint: abandon_pending_put(None) succeeds; Some fails closed.
+    let mut eph = SessionCacheStore::new_ephemeral_unhydrated();
+    let p_eph_bad = eph.prepare_put(snap10.clone(), cp_auth.clone(), 1_040)?;
+    assert_eq!(
+        eph.abandon_pending_put(p_eph_bad, Some(&anchor3_b)),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+    // Ephemeral store with prior None can be abandoned directly when passing None; re-create fresh
+    // ephemeral store to test the clean None path.
+    let mut eph_clean = SessionCacheStore::new_ephemeral_unhydrated();
+    let p_eph_ok = eph_clean.prepare_put(snap10, cp_auth, 1_040)?;
+    assert_eq!(p_eph_ok.expected_prior_checkpoint_coordinate(), None);
+    eph_clean.abandon_pending_put(p_eph_ok, None)?;
+    assert!(!eph_clean.has_pending_put(&tenant_a));
+
+    Ok(())
+}
+
+#[test]
+fn session_cache_restart_safe_max_hydrated_tenants_capacity_and_continuation() -> TestResult {
+    let verifier = DeterministicSelfServiceVerifier;
+    let crypto = test_crypto_context(&verifier);
+    let cache_pub = principal("svc-cache-cap-rs")?;
+    let cp_auth = principal("svc-cp-cap-rs")?;
+    let cache_keys = signer_keys("svc-cache-cap-rs", 0xC1);
+    let cp_keys = signer_keys("svc-cp-cap-rs", 0xC2);
+
+    let mut store = SessionCacheStore::new();
+    let mut last_tenant_str = String::new();
+    for idx in 1..=MAX_HYDRATED_TENANTS {
+        let t_str = format!("01960000-0000-7000-8001-{idx:012x}");
+        let tid = tenant(&t_str)?;
+        let signers = [AuthorizedSelfServiceSigner {
+            tenant_id: &tid,
+            principal_id: &cp_auth,
+            purpose: SelfServiceSignerPurpose::CacheCheckpointAuthority,
+            device_id: None,
+            trusted_keys: &cp_keys,
+        }];
+        let raw_cp = store.export_floor_checkpoint(&tid, cp_auth.clone(), 1, 2_000)?;
+        let verified_cp = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
+            sign_floor_checkpoint_envelope(&raw_cp, &cp_keys)?,
+            &crypto,
+            &signers,
+        )?;
+        let anchor = TrustedCheckpointAnchor::ExactCheckpoint {
+            tenant_id: tid.clone(),
+            expected_generation: 1,
+            expected_digest: verified_cp.checkpoint_digest(),
+        };
+        store.hydrate_floor_checkpoint(&verified_cp, &anchor, 2_000)?;
+        if idx == MAX_HYDRATED_TENANTS {
+            last_tenant_str = t_str;
+        }
+    }
+    assert_eq!(store.hydrated_tenant_len(), MAX_HYDRATED_TENANTS);
+
+    // 1,025th distinct tenant fails hydrate_floor_checkpoint with CapacityExceeded.
+    let overflow_str = format!("01960000-0000-7000-8001-{:012x}", MAX_HYDRATED_TENANTS + 1);
+    let overflow_tid = tenant(&overflow_str)?;
+    let overflow_signers = [
+        AuthorizedSelfServiceSigner {
+            tenant_id: &overflow_tid,
+            principal_id: &cache_pub,
+            purpose: SelfServiceSignerPurpose::CatalogCachePublisher,
+            device_id: None,
+            trusted_keys: &cache_keys,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &overflow_tid,
+            principal_id: &cp_auth,
+            purpose: SelfServiceSignerPurpose::CacheCheckpointAuthority,
+            device_id: None,
+            trusted_keys: &cp_keys,
+        },
+    ];
+    let overflow_raw_cp =
+        store.export_floor_checkpoint(&overflow_tid, cp_auth.clone(), 1, 2_000)?;
+    let overflow_verified_cp = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
+        sign_floor_checkpoint_envelope(&overflow_raw_cp, &cp_keys)?,
+        &crypto,
+        &overflow_signers,
+    )?;
+    let overflow_anchor = TrustedCheckpointAnchor::ExactCheckpoint {
+        tenant_id: overflow_tid.clone(),
+        expected_generation: 1,
+        expected_digest: overflow_verified_cp.checkpoint_digest(),
+    };
+    assert_eq!(
+        store.hydrate_floor_checkpoint(&overflow_verified_cp, &overflow_anchor, 2_000),
+        Err(SelfServiceError::CapacityExceeded {
+            resource: "session_cache_store.hydrated_tenants",
+            limit: MAX_HYDRATED_TENANTS,
+        })
+    );
+
+    // Unhydrated 1,025th tenant also fails prepare_put closed with CacheRollbackDetected.
+    let overflow_sess = sample_session(
+        &overflow_str,
+        "alice",
+        "dev-ovf",
+        "sess-ovf",
+        HostClass::SingleUserWorkstation,
+    )?;
+    let overflow_cache_raw = OfflineCatalogCache::from_projection(
+        &overflow_sess,
+        cache_pub.clone(),
+        1,
+        Vec::new(),
+        2_000,
+        3_600,
+    )?;
+    let overflow_cache =
+        verify_cache_for_store(&overflow_cache_raw, &cache_keys, &crypto, &overflow_signers)?;
+    assert_eq!(
+        store.prepare_put(overflow_cache, cp_auth.clone(), 2_000),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+
+    // Already-hydrated tenant continues two-phase admission cleanly at MAX_HYDRATED_TENANTS.
+    let last_tid = tenant(&last_tenant_str)?;
+    let last_signers = [
+        AuthorizedSelfServiceSigner {
+            tenant_id: &last_tid,
+            principal_id: &cache_pub,
+            purpose: SelfServiceSignerPurpose::CatalogCachePublisher,
+            device_id: None,
+            trusted_keys: &cache_keys,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &last_tid,
+            principal_id: &cp_auth,
+            purpose: SelfServiceSignerPurpose::CacheCheckpointAuthority,
+            device_id: None,
+            trusted_keys: &cp_keys,
+        },
+    ];
+    let last_sess = sample_session(
+        &last_tenant_str,
+        "alice",
+        "dev-last",
+        "sess-last",
+        HostClass::SingleUserWorkstation,
+    )?;
+    let last_cache_raw = OfflineCatalogCache::from_projection(
+        &last_sess,
+        cache_pub.clone(),
+        1,
+        Vec::new(),
+        2_010,
+        3_600,
+    )?;
+    let last_cache = verify_cache_for_store(&last_cache_raw, &cache_keys, &crypto, &last_signers)?;
+    let pending_last = store.prepare_put(last_cache, cp_auth.clone(), 2_010)?;
+    let cp2_last = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
+        sign_floor_checkpoint_envelope(pending_last.checkpoint(), &cp_keys)?,
+        &crypto,
+        &last_signers,
+    )?;
+    let anchor2_last = TrustedCheckpointAnchor::ExactCheckpoint {
+        tenant_id: last_tid,
+        expected_generation: cp2_last.checkpoint_generation(),
+        expected_digest: cp2_last.checkpoint_digest(),
+    };
+    store.commit_put(pending_last, &cp2_last, &anchor2_last, 2_010)?;
+    assert_eq!(store.highest_generation(&last_sess), Some(1));
+
+    Ok(())
+}
+
+#[test]
+fn session_cache_recover_pending_put_exact_time_boundaries_and_same_generation_fork_rejection()
+-> TestResult {
+    let verifier = DeterministicSelfServiceVerifier;
+    let crypto = test_crypto_context(&verifier);
+    let tenant_id = tenant("tenant-a")?;
+    let alice = sample_session(
+        "tenant-a",
+        "alice",
+        "dev-bounds",
+        "sess-bounds",
+        HostClass::SingleUserWorkstation,
+    )?;
+    let cache_pub = principal("svc-cache-pub-bounds")?;
+    let cp_auth = principal("svc-cp-auth-bounds")?;
+    let cache_keys = signer_keys("svc-cache-pub-bounds", 0xC1);
+    let cp_keys = signer_keys("svc-cp-auth-bounds", 0xC2);
+    let signers = [
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_id,
+            principal_id: &cache_pub,
+            purpose: SelfServiceSignerPurpose::CatalogCachePublisher,
+            device_id: None,
+            trusted_keys: &cache_keys,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_id,
+            principal_id: &cp_auth,
+            purpose: SelfServiceSignerPurpose::CacheCheckpointAuthority,
+            device_id: None,
+            trusted_keys: &cp_keys,
+        },
+    ];
+
+    // Hydrate genesis checkpoint (generation 1 at captured_at_secs == 2_000).
+    let raw_cp1 =
+        SessionCacheStore::new().export_floor_checkpoint(&tenant_id, cp_auth.clone(), 1, 2_000)?;
+    let cp1 = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
+        sign_floor_checkpoint_envelope(&raw_cp1, &cp_keys)?,
+        &crypto,
+        &signers,
+    )?;
+    let anchor1 = TrustedCheckpointAnchor::ExactCheckpoint {
+        tenant_id: tenant_id.clone(),
+        expected_generation: cp1.checkpoint_generation(),
+        expected_digest: cp1.checkpoint_digest(),
+    };
+    let mut store = SessionCacheStore::from_hydrated_checkpoint(&cp1, &anchor1, 2_000)?;
+
+    // Build a forked checkpoint with the SAME generation (1) but a DIFFERENT digest.
+    let raw_fork_cp1 =
+        SessionCacheStore::new().export_floor_checkpoint(&tenant_id, cp_auth.clone(), 1, 2_001)?;
+    let forked_cp1 = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
+        sign_floor_checkpoint_envelope(&raw_fork_cp1, &cp_keys)?,
+        &crypto,
+        &signers,
+    )?;
+    assert_eq!(
+        forked_cp1.checkpoint_generation(),
+        cp1.checkpoint_generation()
+    );
+    assert_ne!(forked_cp1.checkpoint_digest(), cp1.checkpoint_digest());
+    let forked_anchor1 = TrustedCheckpointAnchor::ExactCheckpoint {
+        tenant_id: tenant_id.clone(),
+        expected_generation: forked_cp1.checkpoint_generation(),
+        expected_digest: forked_cp1.checkpoint_digest(),
+    };
+
+    // Stage generation 2 so a pending reservation expects prior cp1 (gen 1, cp1 digest).
+    let cache2_raw = OfflineCatalogCache::from_projection(
+        &alice,
+        cache_pub.clone(),
+        2,
+        Vec::new(),
+        2_010,
+        3_600,
+    )?;
+    let cache2 = verify_cache_for_store(&cache2_raw, &cache_keys, &crypto, &signers)?;
+    let pending2 = store.prepare_put(cache2.clone(), cp_auth.clone(), 2_010)?;
+    drop(pending2);
+
+    // 1. Same-generation forked checkpoint (digest mismatch) MUST be rejected and keep reservation.
+    assert_eq!(
+        store.recover_pending_put(&tenant_id, &forked_cp1, &forked_anchor1, 2_010),
+        Err(SelfServiceError::CacheRollbackDetected)
+    );
+
+    // 2. Exact zero-age boundary (now_secs == captured_at_secs == 2_000) MUST succeed.
+    store.recover_pending_put(&tenant_id, &cp1, &anchor1, 2_000)?;
+
+    // 3. Re-stage and verify exact MAX_CHECKPOINT_AGE_SECS boundary succeeds.
+    let pending2_retry = store.prepare_put(cache2, cp_auth, 2_010)?;
+    drop(pending2_retry);
+    store.recover_pending_put(&tenant_id, &cp1, &anchor1, 2_000 + MAX_CHECKPOINT_AGE_SECS)?;
 
     Ok(())
 }

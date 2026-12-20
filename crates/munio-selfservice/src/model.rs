@@ -453,6 +453,15 @@ impl ScheduleWindow {
 /// Directory authentication never confers local administrator rights;
 /// `claims_directory_local_admin` exists solely to fail closed if an upstream adapter erroneously
 /// claims directory-derived administrator privilege.
+///
+/// # Trusted composition boundary
+///
+/// `SessionContext` is a public data carrier for this `#![no_std]` pure domain crate. Rust
+/// visibility rules do not prevent untrusted in-process code from constructing a
+/// `SessionContext`; production compositions MUST construct `SessionContext` exclusively inside
+/// audited `L5`/`L6` transport/session adapters after authenticating the requester's session
+/// credential and device binding. Within this crate, `SessionContext` is validated for structural
+/// invariants and enforced for exact request/cache session binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionContext {
     /// Verified tenant identifier.

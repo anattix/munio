@@ -118,10 +118,58 @@ pub const MAX_DEVICE_GENERATION_FLOORS: usize = 4_096;
 /// protection (allowing replay of an older authentic checkpoint), hydrated tenant entries are not
 /// automatically evicted; this constant therefore bounds distinct hydrated tenants over the
 /// store's lifetime (already-hydrated tenants may continue hydrating higher checkpoint
-/// generations at capacity). Deployments hosting more distinct tenants than this ceiling over a
-/// single process lifetime must shard stores across tenants or rotate process instances with
-/// fresh trusted checkpoint anchors.
+/// generations at capacity).
+///
+/// # Deployment sharding guidance
+///
+/// Deployments serving more than `MAX_HYDRATED_TENANTS` distinct tenants over a single process
+/// lifetime MUST partition tenants across sharded [`SessionCacheStore`] instances (for example by
+/// consistent tenant-ID shard ring) or rotate process instances with fresh rollback-protected
+/// [`TrustedCheckpointAnchor`] pins rather than attempting to evict hydrated tenant watermarks in
+/// place.
 pub const MAX_HYDRATED_TENANTS: usize = 1_024;
+
+/// Exact durably acknowledged tenant checkpoint coordinate used as the compare-and-swap
+/// precondition for [`CheckpointAnchorStore::compare_and_swap_checkpoint`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointAnchorCoordinate {
+    /// Exact durably acknowledged checkpoint generation (`>= 1`).
+    pub checkpoint_generation: u64,
+    /// Exact canonical SHA-256 digest of the durably acknowledged checkpoint.
+    pub checkpoint_digest: Sha256Digest,
+}
+
+/// Durable compare-and-swap persistence boundary for tenant anti-rollback floor checkpoints and
+/// their rollback-protected [`TrustedCheckpointAnchor::ExactCheckpoint`] pins.
+///
+/// Implementations MUST atomically persist `checkpoint` and advance the tenant's durable
+/// checkpoint anchor **if and only if** the tenant's currently persisted checkpoint coordinate
+/// matches `expected_prior`:
+/// - `Some(prior)`: the persisted checkpoint for `checkpoint.tenant_id()` has exact generation
+///   `prior.checkpoint_generation` and exact digest `prior.checkpoint_digest`, and
+///   `checkpoint.checkpoint_generation() == prior.checkpoint_generation + 1`.
+/// - `None`: no checkpoint has ever been persisted for `checkpoint.tenant_id()`, and
+///   `checkpoint.checkpoint_generation() == 1`.
+///
+/// If a concurrent writer or sibling replica has already persisted a different successor at the
+/// same generation (for example a winning admission carrying a higher per-device floor), the
+/// store MUST leave the winning checkpoint and anchor untouched and fail closed with
+/// [`SelfServiceError::CacheRollbackDetected`].
+pub trait CheckpointAnchorStore {
+    /// Atomically compare-and-swap the tenant's durable anti-rollback floor checkpoint and return
+    /// the newly persisted [`TrustedCheckpointAnchor::ExactCheckpoint`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SelfServiceError::CacheRollbackDetected`] if `expected_prior` does not match the
+    /// currently persisted coordinate or a sibling writer already committed a conflicting
+    /// successor, or another [`SelfServiceError`] if durable persistence fails.
+    fn compare_and_swap_checkpoint(
+        &mut self,
+        expected_prior: Option<CheckpointAnchorCoordinate>,
+        checkpoint: &VerifiedCacheFloorCheckpoint,
+    ) -> Result<TrustedCheckpointAnchor, SelfServiceError>;
+}
 
 /// Domain separation tag for canonical offline catalog cache entry digests.
 const OFFLINE_CACHE_ENTRY_DIGEST_DOMAIN: &str = "munio.selfservice.offline-catalog-entry.v1";
@@ -1063,6 +1111,7 @@ fn next_store_instance_id() -> u64 {
 pub struct PendingCacheAdmission {
     store_instance_id: u64,
     expected_prior_checkpoint_generation: u64,
+    expected_prior_checkpoint_digest: Option<Sha256Digest>,
     cache: VerifiedOfflineCatalogCache,
     checkpoint: CacheFloorCheckpoint,
 }
@@ -1076,8 +1125,9 @@ impl PendingCacheAdmission {
 
     /// Return the unsigned [`CacheFloorCheckpoint`] capturing the post-admission tenant
     /// anti-rollback floors that must be signed by a
-    /// [`SelfServiceSignerPurpose::CacheCheckpointAuthority`] and durably persisted before calling
-    /// [`SessionCacheStore::commit_put`].
+    /// [`SelfServiceSignerPurpose::CacheCheckpointAuthority`] and durably persisted via atomic
+    /// compare-and-swap before calling [`SessionCacheStore::commit_put`] (or atomically via
+    /// [`SessionCacheStore::persist_and_commit_put`]).
     #[must_use]
     pub const fn checkpoint(&self) -> &CacheFloorCheckpoint {
         &self.checkpoint
@@ -1089,11 +1139,30 @@ impl PendingCacheAdmission {
         self.expected_prior_checkpoint_generation
     }
 
+    /// Return the exact prior tenant checkpoint coordinate observed when this admission was
+    /// prepared, for use as the compare-and-swap precondition when persisting the successor
+    /// checkpoint.
+    #[must_use]
+    pub fn expected_prior_checkpoint_coordinate(&self) -> Option<CheckpointAnchorCoordinate> {
+        self.expected_prior_checkpoint_digest
+            .map(|checkpoint_digest| CheckpointAnchorCoordinate {
+                checkpoint_generation: self.expected_prior_checkpoint_generation,
+                checkpoint_digest,
+            })
+    }
+
     /// Return the UTC timestamp in seconds at which this admission was prepared.
     #[must_use]
     pub const fn prepared_at_secs(&self) -> i64 {
         self.checkpoint.captured_at_secs()
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingAdmissionReservation {
+    expected_prior_checkpoint_generation: u64,
+    expected_prior_checkpoint_digest: Option<Sha256Digest>,
+    staged_checkpoint_digest: Sha256Digest,
 }
 
 /// Bounded in-memory store holding cryptographically authenticated, isolated per-session offline
@@ -1113,14 +1182,21 @@ impl PendingCacheAdmission {
 ///   [`MAX_DEVICE_GENERATION_FLOORS`]), so out-of-order snapshots across sibling sessions fail
 ///   closed consistently with [`SelfServiceError::CacheRollbackDetected`] regardless of purges or
 ///   restarts.
-/// - [`SessionCacheStore::prepare_put`] validates all admission preconditions without mutating
-///   store state and returns an opaque [`PendingCacheAdmission`] carrying the next monotonic
-///   [`CacheFloorCheckpoint`]. Callers must have a control-plane
+/// - [`SessionCacheStore::prepare_put`] validates all admission preconditions, reserves an
+///   exclusive per-tenant in-flight admission slot (rejecting sibling [`SessionCacheStore::prepare_put`]
+///   or [`SessionCacheStore::hydrate_floor_checkpoint`] calls for the same tenant until the
+///   reservation is committed, abandoned, or recovered), and returns an opaque
+///   [`PendingCacheAdmission`] carrying the next monotonic [`CacheFloorCheckpoint`] and its exact
+///   prior [`CheckpointAnchorCoordinate`]. Callers must have a control-plane
 ///   [`SelfServiceSignerPurpose::CacheCheckpointAuthority`] sign that exact checkpoint, durably
-///   persist it alongside its rollback-protected [`TrustedCheckpointAnchor::ExactCheckpoint`], and
-///   present both to [`SessionCacheStore::commit_put`] before the snapshot or advanced floor
-///   becomes visible in memory. A crash before persistence leaves no unpersisted floor advance,
-///   and a crash after persistence hydrates at the newly persisted floor on restart.
+///   persist it via an atomic compare-and-swap ([`CheckpointAnchorStore::compare_and_swap_checkpoint`]
+///   or [`SessionCacheStore::persist_and_commit_put`]) conditioned on the exact prior generation
+///   and digest so a losing sibling can never overwrite a winning checkpoint with a lower device
+///   floor, and then commit the admission. If persistence fails or is aborted before advancing the
+///   durable anchor, callers release the reservation via [`SessionCacheStore::abandon_pending_put`]
+///   (proving the prior durable anchor is unchanged) or reconcile via
+///   [`SessionCacheStore::recover_pending_put`] against the authoritative durable checkpoint and
+///   anchor.
 /// - To survive process restarts without rollback, [`SessionCacheStore::new`] and
 ///   [`Default::default`] fail closed until each tenant hydrates an authenticated
 ///   [`VerifiedCacheFloorCheckpoint`] (signed by a control-plane
@@ -1146,6 +1222,8 @@ pub struct SessionCacheStore {
     caches: BTreeMap<SessionCacheKey, VerifiedOfflineCatalogCache>,
     device_generation_floors: BTreeMap<DeviceCacheKey, GenerationWatermark>,
     hydrated_checkpoint_generations: BTreeMap<TenantId, u64>,
+    hydrated_checkpoint_digests: BTreeMap<TenantId, Sha256Digest>,
+    pending_admissions: BTreeMap<TenantId, PendingAdmissionReservation>,
     require_floor_hydration: bool,
 }
 
@@ -1168,6 +1246,8 @@ impl SessionCacheStore {
             caches: BTreeMap::new(),
             device_generation_floors: BTreeMap::new(),
             hydrated_checkpoint_generations: BTreeMap::new(),
+            hydrated_checkpoint_digests: BTreeMap::new(),
+            pending_admissions: BTreeMap::new(),
             require_floor_hydration: true,
         }
     }
@@ -1179,7 +1259,8 @@ impl SessionCacheStore {
     /// production services cannot accidentally bypass cross-restart floor hydration or durable
     /// two-phase checkpoint commits. Production services MUST use [`SessionCacheStore::new`] or
     /// [`SessionCacheStore::from_hydrated_checkpoint`] paired with
-    /// [`SessionCacheStore::prepare_put`] and [`SessionCacheStore::commit_put`] backed by a
+    /// [`SessionCacheStore::prepare_put`] and [`SessionCacheStore::persist_and_commit_put`] (or
+    /// [`SessionCacheStore::commit_put`] after compare-and-swap persistence) backed by a
     /// rollback-protected [`TrustedCheckpointAnchor`].
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
@@ -1189,6 +1270,8 @@ impl SessionCacheStore {
             caches: BTreeMap::new(),
             device_generation_floors: BTreeMap::new(),
             hydrated_checkpoint_generations: BTreeMap::new(),
+            hydrated_checkpoint_digests: BTreeMap::new(),
+            pending_admissions: BTreeMap::new(),
             require_floor_hydration: false,
         }
     }
@@ -1213,6 +1296,31 @@ impl SessionCacheStore {
     #[must_use]
     pub fn is_tenant_hydrated(&self, tenant_id: &TenantId) -> bool {
         self.hydrated_checkpoint_generations.contains_key(tenant_id)
+    }
+
+    /// Return whether `tenant_id` currently holds an uncommitted in-flight
+    /// [`PendingCacheAdmission`] reservation.
+    #[must_use]
+    pub fn has_pending_put(&self, tenant_id: &TenantId) -> bool {
+        self.pending_admissions.contains_key(tenant_id)
+    }
+
+    /// Return the exact currently hydrated or committed checkpoint coordinate for `tenant_id`, if
+    /// any.
+    #[must_use]
+    pub fn current_checkpoint_anchor(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Option<CheckpointAnchorCoordinate> {
+        let checkpoint_generation = self
+            .hydrated_checkpoint_generations
+            .get(tenant_id)
+            .copied()?;
+        let checkpoint_digest = self.hydrated_checkpoint_digests.get(tenant_id).copied()?;
+        Some(CheckpointAnchorCoordinate {
+            checkpoint_generation,
+            checkpoint_digest,
+        })
     }
 
     /// Return the number of distinct tenants currently tracked as hydrated (bounded by
@@ -1345,6 +1453,19 @@ impl SessionCacheStore {
         if tenant_id != anchor.tenant_id() {
             return Err(SelfServiceError::TenantMismatch);
         }
+        if self.pending_admissions.contains_key(tenant_id) {
+            return Err(SelfServiceError::CacheRollbackDetected);
+        }
+        self.apply_verified_floor_checkpoint(checkpoint, anchor, now_secs)
+    }
+
+    fn apply_verified_floor_checkpoint(
+        &mut self,
+        checkpoint: &VerifiedCacheFloorCheckpoint,
+        anchor: &TrustedCheckpointAnchor,
+        now_secs: i64,
+    ) -> Result<(), SelfServiceError> {
+        let tenant_id = checkpoint.tenant_id();
         let prev_gen = self
             .hydrated_checkpoint_generations
             .get(tenant_id)
@@ -1451,40 +1572,51 @@ impl SessionCacheStore {
         let _ = self
             .hydrated_checkpoint_generations
             .insert(tenant_id.clone(), checkpoint.checkpoint_generation());
+        let _ = self
+            .hydrated_checkpoint_digests
+            .insert(tenant_id.clone(), checkpoint.checkpoint_digest());
         Ok(())
     }
 
     /// Stage a cryptographically authenticated session-bound offline catalog cache for two-phase
-    /// durable floor-commit admission at `now_secs`, without mutating any store state.
+    /// durable floor-commit admission at `now_secs` and reserve an exclusive per-tenant in-flight
+    /// admission slot without mutating cached snapshots or anti-rollback floors.
     ///
     /// Validates every admission invariant up front:
     /// 1. Floor hydration for the snapshot's tenant when enabled, plus [`MAX_HYDRATED_TENANTS`].
-    /// 2. Zero future capture skew (`cache.captured_at_secs() <= now_secs`).
-    /// 3. Freshness (`now_secs < cache.expires_at_secs()`).
-    /// 4. Strict generation monotonicity (`cache.generation() > effective_floor`) against the
+    /// 2. Single in-flight admission per tenant (rejecting sibling calls while an earlier
+    ///    [`PendingCacheAdmission`] for the same tenant remains uncommitted).
+    /// 3. Zero future capture skew (`cache.captured_at_secs() <= now_secs`).
+    /// 4. Freshness (`now_secs < cache.expires_at_secs()`).
+    /// 5. Strict generation monotonicity (`cache.generation() > effective_floor`) against the
     ///    authoritative per-`(tenant_id, user_id, device_id)` running-maximum floor.
-    /// 5. Atomic capacity bounds ([`MAX_CACHED_SESSIONS`] and [`MAX_DEVICE_GENERATION_FLOORS`]),
+    /// 6. Atomic capacity bounds ([`MAX_CACHED_SESSIONS`] and [`MAX_DEVICE_GENERATION_FLOORS`]),
     ///    accounting for elapsed replay horizons reclaimable at `now_secs`.
     ///
     /// Returns an opaque [`PendingCacheAdmission`] carrying the exact next monotonic
-    /// [`CacheFloorCheckpoint`] (`prior_checkpoint_generation + 1`) including the incoming
-    /// device's advanced floor. Callers must sign that checkpoint with an authorized
-    /// [`SelfServiceSignerPurpose::CacheCheckpointAuthority`], durably persist both the signed
-    /// checkpoint and its [`TrustedCheckpointAnchor::ExactCheckpoint`], and then call
-    /// [`SessionCacheStore::commit_put`] to make the cache and floor live in memory.
+    /// [`CacheFloorCheckpoint`] (`prior_checkpoint_generation + 1`) and the prior
+    /// [`CheckpointAnchorCoordinate`]. Callers must obtain an authenticated
+    /// [`VerifiedCacheFloorCheckpoint`] from a
+    /// [`SelfServiceSignerPurpose::CacheCheckpointAuthority`] and atomically compare-and-swap it
+    /// into durable persistence via [`SessionCacheStore::persist_and_commit_put`] (or via an
+    /// external compare-and-swap store followed by [`SessionCacheStore::commit_put`]). If
+    /// persistence fails or is aborted, release the reservation with
+    /// [`SessionCacheStore::abandon_pending_put`] (when the prior durable anchor is unchanged) or
+    /// reconcile against the authoritative durable checkpoint via
+    /// [`SessionCacheStore::recover_pending_put`].
     ///
     /// # Errors
     ///
     /// Returns [`SelfServiceError::InvalidField`] if `cache.captured_at_secs() > now_secs` or the
     /// tenant's checkpoint generation would overflow `u64`, [`SelfServiceError::DeadlinePassed`]
     /// if `cache` is already expired at `now_secs`, [`SelfServiceError::CacheRollbackDetected`] if
-    /// floor hydration is required and missing for the tenant or `cache.generation()` does not
-    /// strictly exceed the effective per-device anti-rollback floor,
-    /// [`SelfServiceError::CapacityExceeded`] if admitting the cache would exceed
-    /// [`MAX_HYDRATED_TENANTS`], [`MAX_CACHED_SESSIONS`], or [`MAX_DEVICE_GENERATION_FLOORS`], or
-    /// canonical encoding/digest errors.
+    /// floor hydration is required and missing for the tenant, another admission for the tenant is
+    /// already in flight, or `cache.generation()` does not strictly exceed the effective
+    /// per-device anti-rollback floor, [`SelfServiceError::CapacityExceeded`] if admitting the
+    /// cache would exceed [`MAX_HYDRATED_TENANTS`], [`MAX_CACHED_SESSIONS`], or
+    /// [`MAX_DEVICE_GENERATION_FLOORS`], or canonical encoding/digest errors.
     pub fn prepare_put(
-        &self,
+        &mut self,
         cache: VerifiedOfflineCatalogCache,
         checkpoint_publisher: PrincipalId,
         now_secs: i64,
@@ -1493,6 +1625,9 @@ impl SessionCacheStore {
         if self.require_floor_hydration
             && !self.hydrated_checkpoint_generations.contains_key(tenant_id)
         {
+            return Err(SelfServiceError::CacheRollbackDetected);
+        }
+        if self.pending_admissions.contains_key(tenant_id) {
             return Err(SelfServiceError::CacheRollbackDetected);
         }
         if !self.hydrated_checkpoint_generations.contains_key(tenant_id)
@@ -1510,6 +1645,7 @@ impl SessionCacheStore {
             .get(tenant_id)
             .copied()
             .unwrap_or(0);
+        let prev_digest = self.hydrated_checkpoint_digests.get(tenant_id).copied();
         let next_gen = prev_gen
             .checked_add(1)
             .ok_or(SelfServiceError::InvalidField {
@@ -1560,34 +1696,77 @@ impl SessionCacheStore {
             checkpoint_digest,
         };
 
+        let _ = self.pending_admissions.insert(
+            tenant_id.clone(),
+            PendingAdmissionReservation {
+                expected_prior_checkpoint_generation: prev_gen,
+                expected_prior_checkpoint_digest: prev_digest,
+                staged_checkpoint_digest: checkpoint_digest,
+            },
+        );
+
         Ok(PendingCacheAdmission {
             store_instance_id: self.store_instance_id,
             expected_prior_checkpoint_generation: prev_gen,
+            expected_prior_checkpoint_digest: prev_digest,
             cache,
             checkpoint,
         })
     }
 
+    /// Atomically compare-and-swap a signed successor checkpoint into `anchor_store` and commit
+    /// `pending` into this store on success.
+    ///
+    /// Validates all store-side commit preconditions before invoking
+    /// [`CheckpointAnchorStore::compare_and_swap_checkpoint`] so invalid or stale admissions never
+    /// mutate durable state. If `anchor_store` rejects the compare-and-swap (for example because a
+    /// sibling replica committed a conflicting successor at the same checkpoint generation), the
+    /// tenant's in-flight reservation remains locked until reconciled via
+    /// [`SessionCacheStore::recover_pending_put`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SelfServiceError`] if store-side preconditions fail, `anchor_store` rejects the
+    /// compare-and-swap, or the returned anchor does not prove exact durable persistence of
+    /// `pending.checkpoint`.
+    pub fn persist_and_commit_put<S: CheckpointAnchorStore + ?Sized>(
+        &mut self,
+        pending: PendingCacheAdmission,
+        checkpoint: &VerifiedCacheFloorCheckpoint,
+        anchor_store: &mut S,
+        now_secs: i64,
+    ) -> Result<TrustedCheckpointAnchor, SelfServiceError> {
+        let _ = self.validate_staged_admission_before_persist(&pending, checkpoint, now_secs)?;
+        let anchor = anchor_store.compare_and_swap_checkpoint(
+            pending.expected_prior_checkpoint_coordinate(),
+            checkpoint,
+        )?;
+        self.commit_put(pending, checkpoint, &anchor, now_secs)?;
+        Ok(anchor)
+    }
+
     /// Atomically commit a staged [`PendingCacheAdmission`] after its corresponding
     /// [`VerifiedCacheFloorCheckpoint`] has been signed by a control-plane
-    /// [`SelfServiceSignerPurpose::CacheCheckpointAuthority`] and durably persisted alongside a
-    /// matching [`TrustedCheckpointAnchor::ExactCheckpoint`].
+    /// [`SelfServiceSignerPurpose::CacheCheckpointAuthority`] and durably persisted via atomic
+    /// compare-and-swap alongside a matching [`TrustedCheckpointAnchor::ExactCheckpoint`].
     ///
     /// Enforces (before mutating any store state):
-    /// 1. `pending` was prepared on this exact [`SessionCacheStore`] instance.
+    /// 1. `pending` was prepared on this exact [`SessionCacheStore`] instance and matches the
+    ///    tenant's active in-flight reservation.
     /// 2. Exact tenant binding across `pending`, `checkpoint`, and `anchor`.
-    /// 3. No interleaved tenant checkpoint advancement occurred since `prepare_put`
-    ///    (`current_checkpoint_generation == pending.expected_prior_checkpoint_generation`).
-    /// 4. `checkpoint` exactly matches `pending.checkpoint` (generation, publisher, timestamp,
+    /// 3. `checkpoint` exactly matches `pending.checkpoint` (generation, publisher, timestamp,
     ///    canonical floor set, and MCJ-1 digest).
-    /// 5. `anchor` is [`TrustedCheckpointAnchor::ExactCheckpoint`] matching the exact generation
+    /// 4. `anchor` is [`TrustedCheckpointAnchor::ExactCheckpoint`] matching the exact generation
     ///    and digest of `pending.checkpoint` ([`TrustedCheckpointAnchor::MinimumGeneration`] is
     ///    rejected fail-closed so only exact durable persistence proofs can commit an admission).
-    /// 6. Checkpoint and snapshot freshness at `now_secs` (`checkpoint.captured_at_secs() <= now_secs`,
+    /// 5. Checkpoint and snapshot freshness at `now_secs` (`checkpoint.captured_at_secs() <= now_secs`,
     ///    checkpoint age `<= MAX_CHECKPOINT_AGE_SECS`, `cache.captured_at_secs() <= now_secs`, and
     ///    `now_secs < cache.expires_at_secs()`).
-    /// 7. Re-verified strict per-device generation monotonicity and atomic capacity bounds
+    /// 6. Re-verified strict per-device generation monotonicity and atomic capacity bounds
     ///    ([`MAX_HYDRATED_TENANTS`], [`MAX_CACHED_SESSIONS`], [`MAX_DEVICE_GENERATION_FLOORS`]).
+    ///
+    /// On error, the tenant's in-flight reservation stays locked until explicitly reconciled via
+    /// [`SessionCacheStore::recover_pending_put`].
     ///
     /// # Errors
     ///
@@ -1596,10 +1775,10 @@ impl SessionCacheStore {
     /// or snapshot capture timestamp, [`SelfServiceError::DeadlinePassed`] if the checkpoint age
     /// exceeds [`MAX_CHECKPOINT_AGE_SECS`] or the snapshot has expired at `now_secs`,
     /// [`SelfServiceError::CacheRollbackDetected`] if `pending` belongs to another store instance,
-    /// hydration is missing, an interleaved checkpoint advanced the tenant, `checkpoint` or
-    /// `anchor` does not exactly prove durable persistence of `pending.checkpoint`, or the
-    /// snapshot generation no longer strictly exceeds the effective floor, or
-    /// [`SelfServiceError::CapacityExceeded`] if capacity bounds would be exceeded.
+    /// does not match the active reservation, `checkpoint` or `anchor` does not exactly prove
+    /// durable persistence of `pending.checkpoint`, or the snapshot generation no longer strictly
+    /// exceeds the effective floor, or [`SelfServiceError::CapacityExceeded`] if capacity bounds
+    /// would be exceeded.
     pub fn commit_put(
         &mut self,
         pending: PendingCacheAdmission,
@@ -1614,30 +1793,8 @@ impl SessionCacheStore {
         if checkpoint.tenant_id() != tenant_id || anchor.tenant_id() != tenant_id {
             return Err(SelfServiceError::TenantMismatch);
         }
-        if self.require_floor_hydration
-            && !self.hydrated_checkpoint_generations.contains_key(tenant_id)
-        {
-            return Err(SelfServiceError::CacheRollbackDetected);
-        }
-        if !self.hydrated_checkpoint_generations.contains_key(tenant_id)
-            && self.hydrated_checkpoint_generations.len() >= MAX_HYDRATED_TENANTS
-        {
-            return Err(SelfServiceError::CapacityExceeded {
-                resource: "session_cache_store.hydrated_tenants",
-                limit: MAX_HYDRATED_TENANTS,
-            });
-        }
-        let current_gen = self
-            .hydrated_checkpoint_generations
-            .get(tenant_id)
-            .copied()
-            .unwrap_or(0);
-        if current_gen != pending.expected_prior_checkpoint_generation {
-            return Err(SelfServiceError::CacheRollbackDetected);
-        }
-        if checkpoint.as_checkpoint() != &pending.checkpoint {
-            return Err(SelfServiceError::CacheRollbackDetected);
-        }
+        let expired_floors =
+            self.validate_staged_admission_before_persist(&pending, checkpoint, now_secs)?;
         match anchor {
             TrustedCheckpointAnchor::ExactCheckpoint {
                 expected_generation,
@@ -1654,6 +1811,199 @@ impl SessionCacheStore {
                 return Err(SelfServiceError::CacheRollbackDetected);
             }
         }
+        for expired_key in expired_floors {
+            let _ = self.device_generation_floors.remove(&expired_key);
+        }
+
+        let tenant_id = pending.cache.tenant_id().clone();
+        let key = SessionCacheKey::from_cache(pending.cache.as_cache());
+        let device_key = DeviceCacheKey::from_cache(pending.cache.as_cache());
+        let incoming_wm = GenerationWatermark::from_cache(pending.cache.as_cache());
+        let _ = self.pending_admissions.remove(&tenant_id);
+        let _ = self.caches.insert(key, pending.cache);
+        self.device_generation_floors
+            .entry(device_key)
+            .and_modify(|floor| floor.merge(incoming_wm))
+            .or_insert(incoming_wm);
+        let _ = self
+            .hydrated_checkpoint_generations
+            .insert(tenant_id.clone(), checkpoint.checkpoint_generation());
+        let _ = self
+            .hydrated_checkpoint_digests
+            .insert(tenant_id, checkpoint.checkpoint_digest());
+        Ok(())
+    }
+
+    /// Explicitly abandon an uncommitted [`PendingCacheAdmission`] and release its per-tenant
+    /// reservation after proving that durable persistence still stands at the exact prior
+    /// checkpoint observed during [`SessionCacheStore::prepare_put`].
+    ///
+    /// For hydrated tenants, `durable_anchor` MUST be
+    /// `Some(TrustedCheckpointAnchor::ExactCheckpoint)` matching the exact prior generation and
+    /// digest (`MinimumGeneration` or `None` fails closed with
+    /// [`SelfServiceError::CacheRollbackDetected`]). For an unhydrated ephemeral store with no
+    /// prior checkpoint, `durable_anchor` MUST be `None`. If durable persistence already advanced
+    /// (for example because a sibling replica won the compare-and-swap), use
+    /// [`SessionCacheStore::recover_pending_put`] instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SelfServiceError::TenantMismatch`] if `durable_anchor` refers to a different
+    /// tenant, or [`SelfServiceError::CacheRollbackDetected`] if `pending` does not belong to this
+    /// store or active reservation, or if `durable_anchor` does not prove the prior durable state
+    /// is unchanged.
+    pub fn abandon_pending_put(
+        &mut self,
+        pending: PendingCacheAdmission,
+        durable_anchor: Option<&TrustedCheckpointAnchor>,
+    ) -> Result<(), SelfServiceError> {
+        if pending.store_instance_id != self.store_instance_id {
+            return Err(SelfServiceError::CacheRollbackDetected);
+        }
+        let tenant_id = pending.cache.tenant_id();
+        if let Some(anchor) = durable_anchor
+            && anchor.tenant_id() != tenant_id
+        {
+            return Err(SelfServiceError::TenantMismatch);
+        }
+        let Some(reservation) = self.pending_admissions.get(tenant_id) else {
+            return Err(SelfServiceError::CacheRollbackDetected);
+        };
+        if reservation.staged_checkpoint_digest != pending.checkpoint.checkpoint_digest() {
+            return Err(SelfServiceError::CacheRollbackDetected);
+        }
+        match (pending.expected_prior_checkpoint_digest, durable_anchor) {
+            (
+                Some(expected_prior_digest),
+                Some(TrustedCheckpointAnchor::ExactCheckpoint {
+                    expected_generation,
+                    expected_digest,
+                    ..
+                }),
+            ) if *expected_generation == pending.expected_prior_checkpoint_generation
+                && *expected_digest == expected_prior_digest => {}
+            (None, None) => {}
+            _ => return Err(SelfServiceError::CacheRollbackDetected),
+        }
+        let _ = self.pending_admissions.remove(tenant_id);
+        Ok(())
+    }
+
+    /// Reconcile a tenant whose in-flight [`PendingCacheAdmission`] reservation is locked (for
+    /// example after a compare-and-swap conflict or a failed/uncertain persistence attempt)
+    /// against the authoritative durable checkpoint and its exact rollback-protected anchor at
+    /// `now_secs`.
+    ///
+    /// Accepts two durable outcomes:
+    /// 1. **Unchanged prior durable checkpoint:** `durable_checkpoint` and `durable_anchor`
+    ///    (`ExactCheckpoint`) match the exact prior generation and digest recorded when the
+    ///    admission was prepared; releases the reservation without mutating floors.
+    /// 2. **Advanced durable checkpoint:** `durable_checkpoint` and `durable_anchor`
+    ///    (`ExactCheckpoint`) prove a strictly newer durable checkpoint (such as a winning sibling
+    ///    admission); monotonically merges its floors, advances the tenant's hydrated generation
+    ///    and digest, and releases the reservation.
+    ///
+    /// Any other anchor variant ([`TrustedCheckpointAnchor::MinimumGeneration`]), stale/future
+    /// checkpoint, or generation/digest regression fails closed and leaves the reservation locked.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SelfServiceError::TenantMismatch`] if `durable_checkpoint` or `durable_anchor`
+    /// belongs to another tenant, [`SelfServiceError::InvalidField`] if the anchor generation is
+    /// zero or `durable_checkpoint.captured_at_secs() > now_secs`,
+    /// [`SelfServiceError::DeadlinePassed`] if the durable checkpoint exceeds
+    /// [`MAX_CHECKPOINT_AGE_SECS`], [`SelfServiceError::CacheRollbackDetected`] if no reservation
+    /// is active for `tenant_id`, `durable_anchor` is not an exact match for `durable_checkpoint`,
+    /// or `durable_checkpoint` regresses behind the expected prior state, or
+    /// [`SelfServiceError::CapacityExceeded`] if hydrating an advanced checkpoint would exceed
+    /// store capacity bounds.
+    pub fn recover_pending_put(
+        &mut self,
+        tenant_id: &TenantId,
+        durable_checkpoint: &VerifiedCacheFloorCheckpoint,
+        durable_anchor: &TrustedCheckpointAnchor,
+        now_secs: i64,
+    ) -> Result<(), SelfServiceError> {
+        if durable_checkpoint.tenant_id() != tenant_id || durable_anchor.tenant_id() != tenant_id {
+            return Err(SelfServiceError::TenantMismatch);
+        }
+        let Some(reservation) = self.pending_admissions.get(tenant_id).cloned() else {
+            return Err(SelfServiceError::CacheRollbackDetected);
+        };
+        let TrustedCheckpointAnchor::ExactCheckpoint {
+            expected_generation,
+            expected_digest,
+            ..
+        } = durable_anchor
+        else {
+            return Err(SelfServiceError::CacheRollbackDetected);
+        };
+        if *expected_generation == 0 {
+            return Err(SelfServiceError::InvalidField {
+                field: "trusted_checkpoint_anchor.expected_generation",
+            });
+        }
+        if durable_checkpoint.checkpoint_generation() != *expected_generation
+            || durable_checkpoint.checkpoint_digest() != *expected_digest
+        {
+            return Err(SelfServiceError::CacheRollbackDetected);
+        }
+        if durable_checkpoint.captured_at_secs() > now_secs {
+            return Err(SelfServiceError::InvalidField {
+                field: "cache_floor_checkpoint.captured_at_secs",
+            });
+        }
+        let checkpoint_age = now_secs
+            .checked_sub(durable_checkpoint.captured_at_secs())
+            .ok_or(SelfServiceError::DeadlinePassed)?;
+        if checkpoint_age > MAX_CHECKPOINT_AGE_SECS {
+            return Err(SelfServiceError::DeadlinePassed);
+        }
+
+        if reservation.expected_prior_checkpoint_digest
+            == Some(durable_checkpoint.checkpoint_digest())
+            && durable_checkpoint.checkpoint_generation()
+                == reservation.expected_prior_checkpoint_generation
+        {
+            let _ = self.pending_admissions.remove(tenant_id);
+            return Ok(());
+        }
+
+        self.apply_verified_floor_checkpoint(durable_checkpoint, durable_anchor, now_secs)?;
+        let _ = self.pending_admissions.remove(tenant_id);
+        Ok(())
+    }
+
+    fn validate_staged_admission_before_persist(
+        &self,
+        pending: &PendingCacheAdmission,
+        checkpoint: &VerifiedCacheFloorCheckpoint,
+        now_secs: i64,
+    ) -> Result<Vec<DeviceCacheKey>, SelfServiceError> {
+        if pending.store_instance_id != self.store_instance_id {
+            return Err(SelfServiceError::CacheRollbackDetected);
+        }
+        let tenant_id = pending.cache.tenant_id();
+        if checkpoint.tenant_id() != tenant_id {
+            return Err(SelfServiceError::TenantMismatch);
+        }
+        let Some(reservation) = self.pending_admissions.get(tenant_id) else {
+            return Err(SelfServiceError::CacheRollbackDetected);
+        };
+        if reservation.staged_checkpoint_digest != pending.checkpoint.checkpoint_digest() {
+            return Err(SelfServiceError::CacheRollbackDetected);
+        }
+        if !self.hydrated_checkpoint_generations.contains_key(tenant_id)
+            && self.hydrated_checkpoint_generations.len() >= MAX_HYDRATED_TENANTS
+        {
+            return Err(SelfServiceError::CapacityExceeded {
+                resource: "session_cache_store.hydrated_tenants",
+                limit: MAX_HYDRATED_TENANTS,
+            });
+        }
+        if checkpoint.as_checkpoint() != &pending.checkpoint {
+            return Err(SelfServiceError::CacheRollbackDetected);
+        }
         if checkpoint.captured_at_secs() > now_secs {
             return Err(SelfServiceError::InvalidField {
                 field: "cache_floor_checkpoint.captured_at_secs",
@@ -1664,24 +2014,7 @@ impl SessionCacheStore {
         // `now_secs < cache.expires_at_secs()` check inside `validate_admission_preconditions`
         // strictly enforces `now_secs - checkpoint.captured_at_secs() < MAX_CHECKPOINT_AGE_SECS`
         // and rejects any stale checkpoint/snapshot with `SelfServiceError::DeadlinePassed`.
-        let expired_floors = self.validate_admission_preconditions(&pending.cache, now_secs)?;
-        for expired_key in expired_floors {
-            let _ = self.device_generation_floors.remove(&expired_key);
-        }
-
-        let tenant_id = pending.cache.tenant_id().clone();
-        let key = SessionCacheKey::from_cache(pending.cache.as_cache());
-        let device_key = DeviceCacheKey::from_cache(pending.cache.as_cache());
-        let incoming_wm = GenerationWatermark::from_cache(pending.cache.as_cache());
-        let _ = self.caches.insert(key, pending.cache);
-        self.device_generation_floors
-            .entry(device_key)
-            .and_modify(|floor| floor.merge(incoming_wm))
-            .or_insert(incoming_wm);
-        let _ = self
-            .hydrated_checkpoint_generations
-            .insert(tenant_id, checkpoint.checkpoint_generation());
-        Ok(())
+        self.validate_admission_preconditions(&pending.cache, now_secs)
     }
 
     /// Ephemeral test-only admission helper bypassing two-phase durable checkpoint persistence.

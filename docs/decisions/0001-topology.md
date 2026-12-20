@@ -272,27 +272,34 @@ offline catalog caching, and the 13-state Self-Service Portal request lifecycle:
   anti-rollback floor checkpoints and `CacheCheckpointAuthority` cannot sign offline catalog
   snapshots). Cryptographically verified signed artifacts (approvals, denials, completion evidence,
   offline caches, floor checkpoints, and transport dispatch permits) are explicitly distinguished
-  from transport-authenticated, roster-authorized operational callers constructed exclusively via
-  a trusted adapter's `TransportAuthenticator` (`AuthenticatedCaller::authenticate`) at the
-  `L5`/`L6` service boundary (the marker carries the identity asserted by that trusted adapter,
-  combined with live roster authorization). Hardware-backed interactive approver
-  activation ceremonies remain in `munio-approver` / `munio-approver-verify` and are wired at
-  `L4`/`L6` composition.
+  from transport-authenticated operational identities established at the trusted `L5`/`L6` service
+  composition boundary: authenticated requester sessions (`SessionContext`) and roster-authorized
+  operational callers (`AuthenticatedCaller::authenticate` via a trusted adapter's
+  `TransportAuthenticator`) both rely on trusted `L5`/`L6` wiring to assert verified transport
+  identity rather than claiming type-level isolation against arbitrary untrusted in-process code.
+  Hardware-backed interactive approver activation ceremonies remain in `munio-approver` /
+  `munio-approver-verify` and are wired at `L4`/`L6` composition.
 - **Authenticated Read-Only Offline Cache (`session_cache`):** Admits only cryptographically
   authenticated publisher snapshots (`SignedOfflineCatalogCacheEnvelope` ->
   `VerifiedOfflineCatalogCache::from_authenticated_snapshot`) per session with bounded TTL, zero
   future capture-time skew (`captured_at_secs <= now_secs`), monotonic per-`(tenant, user, device)`
   running-maximum generation floors maintained eagerly on every successful admission so cross-session
   admission never changes across compaction, purges, or checkpoint hydration
-  (`CacheRollbackDetected`), and fail-closed restart durability hydration
+  (`CacheRollbackDetected`), fail-closed two-phase durable checkpoint admission with single
+  in-flight per-tenant reservation (`prepare_put` / `persist_and_commit_put` / `commit_put` /
+  `abandon_pending_put` / `recover_pending_put`) and atomic compare-and-swap successor persistence
+  (`CheckpointAnchorStore::compare_and_swap_checkpoint` conditioned on the exact prior
+  `CheckpointAnchorCoordinate`) so losing sibling admissions can never overwrite a winning higher
+  device floor before a restart, fail-closed restart durability hydration
   (`SessionCacheStore::new()` / `Default` require hydration via `hydrate_floor_checkpoint` against
   a `TrustedCheckpointAnchor` currentness policy and bounded checkpoint age
   `MAX_CHECKPOINT_AGE_SECS` before admitting snapshots; ephemeral unhydrated construction
   `new_ephemeral_unhydrated()` is gated behind the dev-only `test-support` feature registered in
   `DEV_ONLY_CRATE_FEATURES`), bounded store-lifetime hydrated-tenant capacity
   (`MAX_HYDRATED_TENANTS`, retained across device-floor expiry to preserve checkpoint replay
-  protection), bounded replay-horizon reclamation, domain-separated digests, and strict tenant/user
-  isolation that never permits offline installation starts.
+  protection; deployments exceeding this ceiling shard stores by tenant or rotate instances with
+  fresh trusted anchors), bounded replay-horizon reclamation, domain-separated digests, and strict
+  tenant/user isolation that never permits offline installation starts.
 - **Quorum-Backed 13-State Portal Request Lifecycle (`request`, `repository`):** Enforces
   transport-authenticated + roster-authorized callers (`AuthenticatedCaller`, `SessionContext`,
   `RequestActionAuthority`, `ExecutionActionAuthority`) alongside cryptographically verified signed

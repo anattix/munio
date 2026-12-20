@@ -757,6 +757,7 @@ pub fn forge() -> PendingCacheAdmission {
     PendingCacheAdmission {
         store_instance_id: 1,
         expected_prior_checkpoint_generation: 1,
+        expected_prior_checkpoint_digest: None,
         cache: loop {},
         checkpoint: loop {},
     }

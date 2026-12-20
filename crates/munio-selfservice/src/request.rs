@@ -660,10 +660,19 @@ impl VerifiedDenialAttestation {
 /// Transport-authenticated and roster-authorized caller admitted to schedule or cancel a
 /// [`PortalRequest`].
 ///
-/// Callers at the transport/service boundary MUST authenticate session claims or workload identity
-/// before constructing [`SessionContext`] or [`AuthenticatedCaller`]; `munio-selfservice` enforces
-/// exact request session binding and tenant signer-roster authorization rather than re-validating
-/// transport credentials inside pure domain methods.
+/// # Trusted composition boundary
+///
+/// Both variants rely on audited `L5`/`L6` transport/service composition code to authenticate the
+/// peer before constructing the boundary inputs:
+/// - [`Self::RequesterSession`] carries a publicly constructible [`SessionContext`] that must be
+///   assembled only by trusted session-authentication adapters; this crate enforces exact
+///   `(tenant_id, user_id, device_id, session_id)` binding against the target request.
+/// - [`Self::DispatchAuthority`] carries an [`AuthenticatedCaller`] produced through an external
+///   [`crate::crypto::TransportAuthenticator`] implementation trusted by the composition root; this crate
+///   enforces tenant signer-roster membership for
+///   [`SelfServiceSignerPurpose::ExecutionDispatchAuthority`].
+///
+/// Neither type independently authenticates an identity asserted by untrusted in-process code.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub enum RequestActionAuthority<'a> {

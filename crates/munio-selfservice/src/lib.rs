@@ -22,7 +22,10 @@
 //!   and live entitlement re-verification at submission, approval, and execution start.
 //! - Clear distinction between cryptographically verified signed artifacts (approvals, denials,
 //!   completion evidence, offline caches, floor checkpoints, transport dispatch permits) and
-//!   transport-authenticated, roster-authorized operational callers ([`AuthenticatedCaller`]).
+//!   transport-authenticated operational identities established at the trusted `L5`/`L6` service
+//!   composition boundary ([`SessionContext`] for authenticated requester sessions and
+//!   [`AuthenticatedCaller`] via [`TransportAuthenticator`] for roster-authorized operational
+//!   callers).
 
 extern crate alloc;
 #[cfg(test)]
@@ -71,11 +74,11 @@ pub use request::{
     encode_dispatch_permit_payload,
 };
 pub use session_cache::{
-    CacheFloorCheckpoint, CacheFloorRecord, MAX_CACHED_SESSIONS, MAX_CHECKPOINT_AGE_SECS,
-    MAX_DEVICE_GENERATION_FLOORS, MAX_HYDRATED_TENANTS, MAX_OFFLINE_CACHE_TTL_SECS,
-    OfflineCatalogCache, PendingCacheAdmission, SessionCacheStore,
-    SignedCacheFloorCheckpointEnvelope, SignedOfflineCatalogCacheEnvelope, TrustedCheckpointAnchor,
-    VerifiedCacheFloorCheckpoint, VerifiedOfflineCatalogCache,
+    CacheFloorCheckpoint, CacheFloorRecord, CheckpointAnchorCoordinate, CheckpointAnchorStore,
+    MAX_CACHED_SESSIONS, MAX_CHECKPOINT_AGE_SECS, MAX_DEVICE_GENERATION_FLOORS,
+    MAX_HYDRATED_TENANTS, MAX_OFFLINE_CACHE_TTL_SECS, OfflineCatalogCache, PendingCacheAdmission,
+    SessionCacheStore, SignedCacheFloorCheckpointEnvelope, SignedOfflineCatalogCacheEnvelope,
+    TrustedCheckpointAnchor, VerifiedCacheFloorCheckpoint, VerifiedOfflineCatalogCache,
     encode_cache_floor_checkpoint_payload, encode_offline_cache_payload,
 };
 
