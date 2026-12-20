@@ -569,22 +569,18 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   total authorization gate (`munio-kernel::authz_gate`), payload protection policy
   (`munio-kernel::protection`), and anchor-first floor commit, reconciliation, and epoch-fenced
   restore admission (`munio-kernel::trust`) backed by bounded Kani proofs.
-- Evidence contract crate (`munio-evidence`) implementing the five-profile `0.2` schema validator,
-  closed-schema signature validation with inline `sha256:` digest consistency enforcement,
-  cryptographic signature verification hook (`verify_evidence_authenticated`) separating
-  authenticated content from unbound outer signature envelope metadata across distinct
-  `SignatureContext` domains (`OuterRecord`, `LegacyOuterRecord`, `EmbeddedLegacyOriginal`),
-  lossless legacy `0.1` read-only adapter with domain-separated unsigned-content canonical record
-  IDs (`legacy-sha256:`), closed `legacy_source` member and `unmapped_fields` consistency checks,
-  and separate raw-byte digests (`raw_sha256`), pinned OCSF `1.10.0` event projections validated
-  against the vendored Apache-2.0 OCSF `1.10.0` schema subset and provenance manifest, and the
-  fail-closed `munio self evidence verify [--schema-only] [--ocsf]` CLI command (`ADR-0009`).
+- Evidence contract crate (`munio-evidence`) implementing the five-profile canonical `0.2` schema
+  validator (failing closed on unversioned payloads and non-`0.2` schema versions), closed-schema
+  signature validation with inline `sha256:` digest consistency enforcement, cryptographic
+  signature verification hook (`verify_evidence_authenticated`) separating authenticated content
+  from unbound outer signature envelope metadata under `SignatureContext::OuterRecord`, pinned
+  OCSF `1.10.0` event projections validated against the vendored Apache-2.0 OCSF `1.10.0` schema
+  subset and provenance manifest, and the fail-closed `munio self evidence verify [--schema-only]
+  [--ocsf]` CLI command (`ADR-0009`).
 - Executable reference signature policy in `munio-evidence::verifier`: `PinnedSignaturePolicy`,
-  `#[non_exhaustive] SignatureKeyNamespace`, `PinnedSignerKey`, `SignaturePolicyError`,
-  `SignatureVerificationBackend` (with required `canonical_key_identity` and `verify` contract),
-  and `SignatureContext::key_namespace`, enforcing zero-allocation per-context lookups,
-  cross-namespace (`0.2` vs `0.1`) key isolation, and historical `0.1` signer-key uniqueness across
-  both legacy contexts.
+  `PinnedSignerKey`, `SignaturePolicyError`, and `SignatureVerificationBackend` (with required
+  `validate_public_key` and `verify` contract), enforcing zero-allocation signer lookups,
+  duplicate-binding rejection, and algorithm pinning.
 - Support-profile register and total capability resolver (`munio-support-profiles`) covering all
   257 catalog capabilities, 13 named support profiles, fail-closed MDM prerequisite evaluation, and
   the `munio self capability resolve` CLI command (`ADR-0008`).
@@ -692,10 +688,9 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `MUNIO_FUZZ_ITERATIONS` validation, `0x`/`0X` hex seed parsing, documented iteration ceilings,
   and per-target seed/budget logging) across `munio-contracts` (`MCJ-1` canonicalization
   idempotence and `MNB-1` header/full-range path admission), `munio-evidence` (`0.2` schema
-  admission and lossless legacy `0.1` read-only adaptation with byte-for-byte original and
-  signing-payload verification), and `munio-store-local` (persisted floor, receipt-journal, and
-  staging record decoders with structured malformed-input rejection), exercised on a bounded
-  varying-seed schedule in `.github/workflows/scheduled.yml`.
+  admission and signing-payload verification), and `munio-store-local` (persisted floor,
+  receipt-journal, and staging record decoders with structured malformed-input rejection), exercised
+  on a bounded varying-seed schedule in `.github/workflows/scheduled.yml`.
 
 ### Changed
 - Public-neutrality word-boundary detection, module split, and work-budget enforcement
@@ -793,12 +788,9 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   updates on `ChunkedPrefixDigest` errors while preserving bounded streaming prefix verification,
   the `4096`-byte unchanged-read rolling check, persisted `rotation.wal` commitments, and non-Unix
   invalidation.
-- **Breaking (`munio-contracts::digest`):** Renamed `LEGACY_RECORD_ID_DOMAIN` and
-  `LEGACY_RECORD_ID_DOMAIN_TAG` to `DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256` and
-  `DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256_TAG` with unchanged domain bytes, and enforced
-  exhaustive `DOMAIN_` / `*_PROFILE` naming, registration, and initializer-value parity across the
-  digest registry test (including fixed-size byte-array references and fail-closed rejection of
-  unrecognized constant types or swapped entries).
+- Hardened `munio-contracts::digest` registry validation tests to enforce exhaustive `DOMAIN_` /
+  `*_PROFILE` naming, registration, and initializer-value parity (including fixed-size byte-array
+  references and fail-closed rejection of unrecognized constant types or swapped entries).
 - **Breaking (`munio-evidence::verifier`):** Hardened `reject_execution_authority_from_evidence` to
   execute full `validate_evidence_schema_bytes` validation before accepting native `0.2` records as
   negative exclusion results.

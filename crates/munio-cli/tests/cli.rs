@@ -710,7 +710,7 @@ fn fifo_input_is_rejected_without_blocking() -> Result<(), Box<dyn std::error::E
 }
 
 #[test]
-fn self_evidence_verify_accepts_v02_and_legacy_01_and_rejects_invalid() {
+fn self_evidence_verify_accepts_v02_and_rejects_unversioned_or_invalid() {
     let dig1 = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let dig2 = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
 
@@ -763,7 +763,7 @@ fn self_evidence_verify_accepts_v02_and_legacy_01_and_rejects_invalid() {
     assert!(out.contains("\"status\":\"schema_valid_unauthenticated\""));
     assert!(out.contains("\"authenticated\":false"));
     assert!(out.contains("\"signature_verification\":\"unverified_schema_only\""));
-    assert!(out.contains("\"branch\":\"0.2\""));
+    assert!(out.contains("\"schema_version\":\"0.2\""));
     assert!(out.contains("\"profile\":\"compliance-assessment\""));
     assert!(out.contains("\"ocsf_version\":\"1.10.0\""));
     assert!(out.contains("\"class_uid\":2003"));
@@ -804,17 +804,25 @@ fn self_evidence_verify_accepts_v02_and_legacy_01_and_rejects_invalid() {
     assert!(out.contains("\"ocsf_class_uid\":null"));
     assert!(out.contains("\"native_only_reason\""));
 
-    let legacy_01 = format!(
+    let unversioned = format!(
         r#"{{"tenant_id":"t1","asset":{{"asset_id":"a1","aliases":[]}},"policy_revision_digest":"{dig2}","check":{{"check_id":"c1","pack_id":"pk","pack_version":"0.1"}},"mappings":[],"observation":{{"method":"agent","collected_at":"2026-12-01T00:00:00Z","value":"ok"}},"result":{{"ocsf_class_uid":2003,"status_id":1}},"signature":{{"signer":"s","algorithm":"ml-dsa-65","digest":"{dig1}"}}}}"#
     );
-    let (code, out, err) = invoke(
+    let (code, _out, err) = invoke(
         &["self", "evidence", "verify", "--schema-only", "-"],
-        legacy_01.as_bytes(),
+        unversioned.as_bytes(),
         &[],
     );
-    assert_eq!(code, MunioExitCode::Ok, "stderr: {err}");
-    assert!(out.contains("\"branch\":\"0.1\""));
-    assert!(out.contains("\"raw_sha256\":\""));
+    assert_eq!(code, MunioExitCode::ValidationError, "stderr: {err}");
+    assert!(err.contains("unsupported_version"), "stderr: {err}");
+
+    let pre_release_01 = r#"{"schema_version":"0.1","record_id":"r"}"#;
+    let (code, _out, err) = invoke(
+        &["self", "evidence", "verify", "--schema-only", "-"],
+        pre_release_01.as_bytes(),
+        &[],
+    );
+    assert_eq!(code, MunioExitCode::ValidationError, "stderr: {err}");
+    assert!(err.contains("unsupported_version"), "stderr: {err}");
 
     let unsupported = r#"{"schema_version":"0.3","record_id":"r"}"#;
     let (code, _out, err) = invoke(
@@ -1806,104 +1814,6 @@ fn self_evidence_verify_ocsf_respects_mcj1_node_and_string_byte_budgets() {
         out.contains(r#""native_only_reason":"OCSF projection exceeded MCJ-1 response budget; native evidence remains authoritative""#),
         "expected explicit budget degradation reason: {out}"
     );
-
-    // 4. Legacy 0.1 record carrying unknown top-level keys whose total string bytes hit the
-    //    exact MCJ-1 1 MiB ceiling: both plain `verify` and `verify --ocsf` compact
-    //    `unmapped_legacy_fields` with explicit omission metadata and emit bounded MCJ-1 JSON.
-    let base_legacy_prefix = concat!(
-        r#"{"tenant_id":"a","asset":{"asset_id":"a","aliases":[]},"#,
-        r#""policy_revision_digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111","#,
-        r#""check":{"check_id":"a","pack_id":"a","pack_version":"1"},"#,
-        r#""mappings":[],"observation":{"method":"a","collected_at":"2026-12-01T00:00:00Z","value":"a"},"#,
-        r#""result":{"ocsf_class_uid":2003,"status_id":1},"#,
-        r#""signature":{"signer":"a","algorithm":"a","digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222"},"#,
-        r#""x_a":1,""#
-    );
-    let base_legacy_parsed = munio_contracts::mcj1::parse(&format!("{base_legacy_prefix}\":1}}"));
-    assert!(
-        base_legacy_parsed.is_ok(),
-        "base legacy template must parse"
-    );
-    let base_legacy_bytes = base_legacy_parsed
-        .map(|v| munio_evidence::ocsf::measure_json_budget(&v).string_bytes)
-        .unwrap_or(0);
-
-    // Exact MCJ1_MAX_STRING_BYTES (1_048_576 bytes): `x_a` fits, huge second key is omitted.
-    let huge_key_len = munio_contracts::mcj1::MCJ1_MAX_STRING_BYTES - base_legacy_bytes;
-    let huge_key = format!("x_{}", "k".repeat(huge_key_len - 2));
-    let exact_limit_legacy = format!("{base_legacy_prefix}{huge_key}\":1}}");
-
-    let (code_plain, out_plain, err_plain) = invoke(
-        &["self", "evidence", "verify", "--schema-only", "-"],
-        exact_limit_legacy.as_bytes(),
-        &[],
-    );
-    assert_eq!(code_plain, MunioExitCode::Ok, "stderr: {err_plain}");
-    assert!(
-        munio_contracts::mcj1::parse(out_plain.trim()).is_ok(),
-        "plain verify output must remain valid MCJ-1"
-    );
-    assert!(
-        out_plain.contains(r#""unmapped_legacy_fields":["x_a"]"#),
-        "expected fitting prefix preserved: {out_plain}"
-    );
-    assert!(
-        out_plain.contains(r#""unmapped_legacy_fields_omitted":1"#),
-        "expected omission count in plain output: {out_plain}"
-    );
-
-    let (code_ocsf, out_ocsf, err_ocsf) = invoke(
-        &["self", "evidence", "verify", "--schema-only", "--ocsf", "-"],
-        exact_limit_legacy.as_bytes(),
-        &[],
-    );
-    assert_eq!(code_ocsf, MunioExitCode::Ok, "stderr: {err_ocsf}");
-    assert!(
-        munio_contracts::mcj1::parse(out_ocsf.trim()).is_ok(),
-        "verify --ocsf output must remain valid MCJ-1"
-    );
-    assert!(
-        out_ocsf.contains(r#""unmapped_legacy_fields":["x_a"]"#),
-        "expected fitting prefix preserved with --ocsf: {out_ocsf}"
-    );
-    assert!(
-        out_ocsf.contains(r#""unmapped_legacy_fields_omitted":1"#),
-        "expected omission count with --ocsf: {out_ocsf}"
-    );
-    assert!(
-        out_ocsf.contains(r#""unprojected_native_fields_truncated":true"#),
-        "expected OCSF manifest truncation marker: {out_ocsf}"
-    );
-    assert!(
-        out_ocsf.contains(r#""unprojected_native_fields_omitted":"#),
-        "expected OCSF manifest omission count: {out_ocsf}"
-    );
-
-    // Control case: 1,024 bytes below the MCJ-1 ceiling fits intact without omitting
-    // `unmapped_legacy_fields` in both plain and `--ocsf` modes.
-    let safe_key_len = huge_key_len - 1_024;
-    let safe_key = format!("x_{}", "s".repeat(safe_key_len - 2));
-    let safe_legacy = format!("{base_legacy_prefix}{safe_key}\":1}}");
-
-    for args in [
-        &["self", "evidence", "verify", "--schema-only", "-"][..],
-        &["self", "evidence", "verify", "--schema-only", "--ocsf", "-"][..],
-    ] {
-        let (code_safe, out_safe, err_safe) = invoke(args, safe_legacy.as_bytes(), &[]);
-        assert_eq!(
-            code_safe,
-            MunioExitCode::Ok,
-            "args={args:?}, stderr={err_safe}"
-        );
-        assert!(
-            munio_contracts::mcj1::parse(out_safe.trim()).is_ok(),
-            "control output must remain valid MCJ-1 for args={args:?}"
-        );
-        assert!(
-            !out_safe.contains("unmapped_legacy_fields_omitted"),
-            "control case must keep all unmapped_legacy_fields intact for args={args:?}"
-        );
-    }
 }
 
 #[test]

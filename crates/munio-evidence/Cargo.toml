@@ -1,6 +1,6 @@
 [package]
 name = "munio-evidence"
-description = "Evidence 0.2 five-profile verifier, lossless legacy 0.1 adapter, and pinned OCSF 1.10.0 projections for Munio"
+description = "Canonical Evidence 0.2 five-profile verifier and pinned OCSF 1.10.0 projections for Munio"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

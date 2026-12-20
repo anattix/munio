@@ -16,20 +16,6 @@ pub const CAS_OBJECT_DIGEST_PROFILE: &str = "munio:cas:object:sha256:v1";
 /// Domain-separation prefix for content-addressed storage SHA-256 object digests.
 pub const DOMAIN_CAS_OBJECT_SHA256: &[u8] = b"munio:cas:object:sha256:v1\0";
 
-/// Canonical profile identifier for legacy 0.1 evidence logical `record_id` derivation
-/// (domain tag without trailing NUL).
-pub const LEGACY_RECORD_ID_DIGEST_PROFILE: &str = "munio:evidence:legacy01:record-id:sha256:v1";
-
-/// Domain-separation prefix for canonical logical `record_id` derivation of legacy 0.1 records.
-///
-/// The derived `legacy-sha256:<hex>` logical identifier hashes
-/// [`DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256`] concatenated with the canonical MCJ-1 JSON of
-/// the legacy 0.1 signed content (with the unsigned `"signature"` object removed), so admitted
-/// representations of the same signed legacy content share a stable logical ID while raw input
-/// bytes remain tracked separately via `raw_sha256` / `legacy_source.original_sha256`.
-pub const DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256: &[u8] =
-    b"munio:evidence:legacy01:record-id:sha256:v1\0";
-
 /// Canonical profile identifier for outer cryptographic signing payloads of Evidence 0.2 records
 /// (domain tag without trailing NUL).
 pub const EVIDENCE_OUTER_SIGNING_V1_PROFILE: &str = "munio:evidence:mcj1:outer:v1";
@@ -484,10 +470,6 @@ pub const DOMAIN_PLAN_CANONICAL_SHA512_TAG: DomainTag<'static> =
 /// Validated [`DomainTag`] for content-addressed storage SHA-256 object digests.
 pub const DOMAIN_CAS_OBJECT_SHA256_TAG: DomainTag<'static> = DomainTag(DOMAIN_CAS_OBJECT_SHA256);
 
-/// Validated [`DomainTag`] for canonical logical `record_id` derivation of legacy 0.1 records.
-pub const DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256_TAG: DomainTag<'static> =
-    DomainTag(DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256);
-
 /// Validated [`DomainTag`] for outer cryptographic signing payloads of Evidence 0.2 records.
 pub const DOMAIN_EVIDENCE_OUTER_SIGNING_V1_TAG: DomainTag<'static> =
     DomainTag(DOMAIN_EVIDENCE_OUTER_SIGNING_V1);
@@ -669,7 +651,6 @@ pub const DOMAIN_PATCH_COMPLIANCE_ROLLUP_SHA256_TAG: DomainTag<'static> =
 const BUILTIN_DOMAIN_TAGS: &[DomainTag<'static>] = &[
     DOMAIN_PLAN_CANONICAL_SHA512_TAG,
     DOMAIN_CAS_OBJECT_SHA256_TAG,
-    DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256_TAG,
     DOMAIN_EVIDENCE_OUTER_SIGNING_V1_TAG,
     DOMAIN_ROTATION_WAL_ACTIVE_SHA256_TAG,
     DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256_TAG,
@@ -1112,14 +1093,6 @@ mod tests {
                 profile: CAS_OBJECT_DIGEST_PROFILE,
                 prefix: DOMAIN_CAS_OBJECT_SHA256,
                 tag: DOMAIN_CAS_OBJECT_SHA256_TAG,
-            },
-            RegisteredDomain {
-                profile_name: "LEGACY_RECORD_ID_DIGEST_PROFILE",
-                prefix_name: "DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256",
-                tag_name: "DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256_TAG",
-                profile: LEGACY_RECORD_ID_DIGEST_PROFILE,
-                prefix: DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256,
-                tag: DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256_TAG,
             },
             RegisteredDomain {
                 profile_name: "EVIDENCE_OUTER_SIGNING_V1_PROFILE",
