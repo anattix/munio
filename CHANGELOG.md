@@ -141,6 +141,66 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
       (`E0308`) are rejected across all opaque verified, boundary, and transaction types, with
       `("munio-selfservice", "compile-fail-fingerprint")` and `("munio-selfservice", "test-support")`
       registered in `DEV_ONLY_CRATE_FEATURES`.
+- OS-neutral privileged local host-adapter contract, independent work-item re-verification
+  boundary, and IPC server crate (`munio-host`, `#![forbid(unsafe_code)]`, zero external
+  third-party dependencies) implementing closed-schema shell-free typed host command parsing and
+  validation (`TypedHostCommand`, `HostCommandPolicy` with backend-scoped allowlist case
+  sensitivity — byte-exact by default and for POSIX/Linux/macOS service, package, and policy
+  backends, restricting ASCII case folding to explicitly configured Windows backends
+  `ServiceManagerKind::WindowsScm`, `PackageManagerKind::{Winget, Msi}`, and
+  `PolicyBackendKind::Registry` while keeping fail-closed ASCII case-insensitive protected
+  denylists — plus fail-closed local `RebootPolicy` enforcing `allow_schedule_reboot` and
+  `max_delay_secs` on `ScheduleReboot`, `HostFilePath` strict ASCII-only paths,
+  `FileModeOctal` with `is_group_writable` / `is_world_writable` enforcement, `FileTargetPolicy`
+  with managed roots, group-/world-writable exception roots, and fail-closed `allowed_owners` /
+  `allowed_groups` allowlists, `ServiceTargetPolicy` and `PackageTargetPolicy` fail-closed target
+  allowlists and protected-target exclusions, `PolicySettingPolicy`, `PolicySettingPrefix`, and
+  `is_protected_policy_setting_key` covering Windows ControlSets/`WOW6432Node`/`HKU` subtrees,
+  systemd unit-type suffixes and directive allowlists with scalar values, PAM service names, and
+  dotted firewall/audit/PAM policy keys) across all seven `TypedHostAction` variants; independent
+  `WorkItem` re-verification (`WorkItemStepReverifier`, `bind_verified_work_item`,
+  `action_matches_plan_kind`) minting sealed `VerifiedHostStep` capability tokens before any
+  `HostStepBackend::execute_step` dispatch; peer-ACL-first `HostAdapterServer` with bounded
+  full-lifecycle concurrency, bounded saturation rejection writes
+  (`MAX_SATURATION_REJECTION_WRITE_DEADLINE_MICROS`), deterministic single-request connection
+  closure, monotonic per-request deadlines, post-`StepDispatchIntended` cancellation and deadline
+  re-checking before backend invocation, domain-separated SHA-512 policy `value_digest`
+  (`munio:host:policy-value:mcj1:sha512:v1`) and refusal-evidence
+  (`munio:host:refusal-evidence:mcj1:sha512:v1`) commitments, uniform non-oracle wire-error
+  sanitization (`encode_wire_error_frame`, `decode_wire_error_frame`, `sanitize_wire_error`),
+  protected local audit emission (`HostAuditSink`, bounded `InMemoryHostAuditSink` with
+  `DEFAULT_IN_MEMORY_AUDIT_SINK_CAPACITY` / `MAX_IN_MEMORY_AUDIT_SINK_CAPACITY`, fixed-window
+  `PeerRejectionAuditPolicy` rate limiting with `PeerRejectionsCoalesced` summary emission,
+  fail-closed pre-dispatch audit persistence via `HostError::AuditFailure` /
+  `DETAIL_CODE_AUDIT_RECORD_FAILED`, preserving backend-reported evidence in
+  `StepBackendOutputRejected` before `StepRefused` when output validation rejects a backend result,
+  and recording correlated `StepRefused` audit events before bounded delivery on
+  post-reverification dispatch deadline expiry without extending expired deadlines, and
+  monotonic secondary-failure observability counters via `HostAdapterServer::secondary_failure_stats`
+  / `HostSecondaryFailureStats` for secondary audit-sink and best-effort refusal response-write
+  failures), caller-owned
+  runtime cancellation (`HostAdapterServer::handle_connection_with_cancel`), wall-clock
+  lease/authorization deadline clamping on cooperative backend execution contexts, explicit
+  control-plane `host_step_commitment` producer-boundary documentation (populated outside the
+  IO-free, hash-free `munio-kernel` before plan hashing and approver signing), expanded protected
+  system/executable/persistence/credential/trust-store/user-home path exclusions and protected
+  policy-setting key exclusions across Linux, macOS (`/private/*`, `/Library/*`, user home
+  `Library/{Preferences,Scripts,Application Support/com.apple.TCC}`), and Windows (`Program Files*`,
+  `ProgramData\{Microsoft,ssh}`, `Users\*\AppData`, `NTUSER.DAT*`, `UsrClass.dat*`, Startup,
+  PowerShell profiles, `.ssh`/`.gnupg`/`.aws`/`.kube`) plus broad OS root exclusions, and backend
+  outcome invariant enforcement; backed by twelve bounded Kani proof harnesses in `ci/gates.toml`
+  (`kani_file_mode_octal_forbids_special_bits_and_roundtrips`,
+  `kani_host_file_path_rejects_traversal_unc_and_control_bytes`,
+  `kani_policy_prefix_boundary_and_protected_key_invariants`,
+  `kani_windows_short_name_tilde_rejected`,
+  `kani_windows_reserved_device_names_rejected`,
+  `kani_windows_reserved_space_padded_stem_rejected`,
+  `kani_policy_setting_key_rejects_traversal_and_bad_separators`,
+  `kani_registry_policy_key_rejects_traversal_and_bad_separators`,
+  `kani_postcondition_subject_rejects_traversal_and_bad_separators`,
+  `kani_policy_setting_postcondition_subject_rejects_bad_separators`,
+  `kani_wire_error_sanitization_collapses_auth_oracles`, and
+  `kani_action_matches_plan_kind_partition`).
 - Maintenance-window and promotion-gate formal kernel engines in `munio-kernel` plus the
   patch-management and staged-rollout domain crate (`munio-patch`, `#![forbid(unsafe_code)]`):
   - `munio-kernel::window`: pinned IANA timezone transition rules, DST spring-forward gap skipping
@@ -643,22 +703,18 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   total authorization gate (`munio-kernel::authz_gate`), payload protection policy
   (`munio-kernel::protection`), and anchor-first floor commit, reconciliation, and epoch-fenced
   restore admission (`munio-kernel::trust`) backed by bounded Kani proofs.
-- Evidence contract crate (`munio-evidence`) implementing the five-profile `0.2` schema validator,
-  closed-schema signature validation with inline `sha256:` digest consistency enforcement,
-  cryptographic signature verification hook (`verify_evidence_authenticated`) separating
-  authenticated content from unbound outer signature envelope metadata across distinct
-  `SignatureContext` domains (`OuterRecord`, `LegacyOuterRecord`, `EmbeddedLegacyOriginal`),
-  lossless legacy `0.1` read-only adapter with domain-separated unsigned-content canonical record
-  IDs (`legacy-sha256:`), closed `legacy_source` member and `unmapped_fields` consistency checks,
-  and separate raw-byte digests (`raw_sha256`), pinned OCSF `1.10.0` event projections validated
-  against the vendored Apache-2.0 OCSF `1.10.0` schema subset and provenance manifest, and the
-  fail-closed `munio self evidence verify [--schema-only] [--ocsf]` CLI command (`ADR-0009`).
+- Evidence contract crate (`munio-evidence`) implementing the five-profile canonical `0.2` schema
+  validator (failing closed on unversioned payloads and non-`0.2` schema versions), closed-schema
+  signature validation with inline `sha256:` digest consistency enforcement, cryptographic
+  signature verification hook (`verify_evidence_authenticated`) separating authenticated content
+  from unbound outer signature envelope metadata under `SignatureContext::OuterRecord`, pinned
+  OCSF `1.10.0` event projections validated against the vendored Apache-2.0 OCSF `1.10.0` schema
+  subset and provenance manifest, and the fail-closed `munio self evidence verify [--schema-only]
+  [--ocsf]` CLI command (`ADR-0009`).
 - Executable reference signature policy in `munio-evidence::verifier`: `PinnedSignaturePolicy`,
-  `#[non_exhaustive] SignatureKeyNamespace`, `PinnedSignerKey`, `SignaturePolicyError`,
-  `SignatureVerificationBackend` (with required `canonical_key_identity` and `verify` contract),
-  and `SignatureContext::key_namespace`, enforcing zero-allocation per-context lookups,
-  cross-namespace (`0.2` vs `0.1`) key isolation, and historical `0.1` signer-key uniqueness across
-  both legacy contexts.
+  `PinnedSignerKey`, `SignaturePolicyError`, and `SignatureVerificationBackend` (with required
+  `validate_public_key` and `verify` contract), enforcing zero-allocation signer lookups,
+  duplicate-binding rejection, and algorithm pinning.
 - Support-profile register and total capability resolver (`munio-support-profiles`) covering all
   257 catalog capabilities, 13 named support profiles, fail-closed MDM prerequisite evaluation, and
   the `munio self capability resolve` CLI command (`ADR-0008`).
@@ -766,10 +822,9 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `MUNIO_FUZZ_ITERATIONS` validation, `0x`/`0X` hex seed parsing, documented iteration ceilings,
   and per-target seed/budget logging) across `munio-contracts` (`MCJ-1` canonicalization
   idempotence and `MNB-1` header/full-range path admission), `munio-evidence` (`0.2` schema
-  admission and lossless legacy `0.1` read-only adaptation with byte-for-byte original and
-  signing-payload verification), and `munio-store-local` (persisted floor, receipt-journal, and
-  staging record decoders with structured malformed-input rejection), exercised on a bounded
-  varying-seed schedule in `.github/workflows/scheduled.yml`.
+  admission and signing-payload verification), and `munio-store-local` (persisted floor,
+  receipt-journal, and staging record decoders with structured malformed-input rejection), exercised
+  on a bounded varying-seed schedule in `.github/workflows/scheduled.yml`.
 
 ### Changed
 - Public-neutrality word-boundary detection, module split, and work-budget enforcement
@@ -867,12 +922,9 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   updates on `ChunkedPrefixDigest` errors while preserving bounded streaming prefix verification,
   the `4096`-byte unchanged-read rolling check, persisted `rotation.wal` commitments, and non-Unix
   invalidation.
-- **Breaking (`munio-contracts::digest`):** Renamed `LEGACY_RECORD_ID_DOMAIN` and
-  `LEGACY_RECORD_ID_DOMAIN_TAG` to `DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256` and
-  `DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256_TAG` with unchanged domain bytes, and enforced
-  exhaustive `DOMAIN_` / `*_PROFILE` naming, registration, and initializer-value parity across the
-  digest registry test (including fixed-size byte-array references and fail-closed rejection of
-  unrecognized constant types or swapped entries).
+- Hardened `munio-contracts::digest` registry validation tests to enforce exhaustive `DOMAIN_` /
+  `*_PROFILE` naming, registration, and initializer-value parity (including fixed-size byte-array
+  references and fail-closed rejection of unrecognized constant types or swapped entries).
 - **Breaking (`munio-evidence::verifier`):** Hardened `reject_execution_authority_from_evidence` to
   execute full `validate_evidence_schema_bytes` validation before accepting native `0.2` records as
   negative exclusion results.

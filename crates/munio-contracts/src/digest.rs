@@ -16,20 +16,6 @@ pub const CAS_OBJECT_DIGEST_PROFILE: &str = "munio:cas:object:sha256:v1";
 /// Domain-separation prefix for content-addressed storage SHA-256 object digests.
 pub const DOMAIN_CAS_OBJECT_SHA256: &[u8] = b"munio:cas:object:sha256:v1\0";
 
-/// Canonical profile identifier for legacy 0.1 evidence logical `record_id` derivation
-/// (domain tag without trailing NUL).
-pub const LEGACY_RECORD_ID_DIGEST_PROFILE: &str = "munio:evidence:legacy01:record-id:sha256:v1";
-
-/// Domain-separation prefix for canonical logical `record_id` derivation of legacy 0.1 records.
-///
-/// The derived `legacy-sha256:<hex>` logical identifier hashes
-/// [`DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256`] concatenated with the canonical MCJ-1 JSON of
-/// the legacy 0.1 signed content (with the unsigned `"signature"` object removed), so admitted
-/// representations of the same signed legacy content share a stable logical ID while raw input
-/// bytes remain tracked separately via `raw_sha256` / `legacy_source.original_sha256`.
-pub const DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256: &[u8] =
-    b"munio:evidence:legacy01:record-id:sha256:v1\0";
-
 /// Canonical profile identifier for outer cryptographic signing payloads of Evidence 0.2 records
 /// (domain tag without trailing NUL).
 pub const EVIDENCE_OUTER_SIGNING_V1_PROFILE: &str = "munio:evidence:mcj1:outer:v1";
@@ -406,6 +392,30 @@ pub const PATCH_COMPLIANCE_ROLLUP_DIGEST_PROFILE: &str =
 /// Domain-separation prefix for canonical MCJ-1 patch compliance-rollup SHA-256 digests.
 pub const DOMAIN_PATCH_COMPLIANCE_ROLLUP_SHA256: &[u8] =
     b"munio:patch:compliance-rollup:mcj1:sha256:v1\0";
+
+/// Canonical profile identifier for canonical MCJ-1 host policy-setting value SHA-512 digests
+/// (domain tag without trailing NUL).
+pub const HOST_POLICY_VALUE_DIGEST_PROFILE: &str = "munio:host:policy-value:mcj1:sha512:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 host policy-setting value SHA-512 digests.
+pub const DOMAIN_HOST_POLICY_VALUE_SHA512: &[u8] = b"munio:host:policy-value:mcj1:sha512:v1\0";
+
+/// Canonical profile identifier for canonical MCJ-1 host refusal/failure evidence SHA-512 digests
+/// (domain tag without trailing NUL).
+pub const HOST_REFUSAL_EVIDENCE_DIGEST_PROFILE: &str = "munio:host:refusal-evidence:mcj1:sha512:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 host refusal/failure evidence SHA-512 digests.
+pub const DOMAIN_HOST_REFUSAL_EVIDENCE_SHA512: &[u8] =
+    b"munio:host:refusal-evidence:mcj1:sha512:v1\0";
+
+/// Canonical profile identifier for canonical MCJ-1 host step action/parameter commitment SHA-512
+/// digests (domain tag without trailing NUL).
+pub const HOST_STEP_COMMITMENT_DIGEST_PROFILE: &str = "munio:host:step-commitment:mcj1:sha512:v1";
+
+/// Domain-separation prefix for canonical MCJ-1 host step action/parameter commitment SHA-512
+/// digests.
+pub const DOMAIN_HOST_STEP_COMMITMENT_SHA512: &[u8] =
+    b"munio:host:step-commitment:mcj1:sha512:v1\0";
 /// Error returned when constructing a [`DomainTag`] from invalid domain-separation bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -483,10 +493,6 @@ pub const DOMAIN_PLAN_CANONICAL_SHA512_TAG: DomainTag<'static> =
 
 /// Validated [`DomainTag`] for content-addressed storage SHA-256 object digests.
 pub const DOMAIN_CAS_OBJECT_SHA256_TAG: DomainTag<'static> = DomainTag(DOMAIN_CAS_OBJECT_SHA256);
-
-/// Validated [`DomainTag`] for canonical logical `record_id` derivation of legacy 0.1 records.
-pub const DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256_TAG: DomainTag<'static> =
-    DomainTag(DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256);
 
 /// Validated [`DomainTag`] for outer cryptographic signing payloads of Evidence 0.2 records.
 pub const DOMAIN_EVIDENCE_OUTER_SIGNING_V1_TAG: DomainTag<'static> =
@@ -666,10 +672,21 @@ pub const DOMAIN_PATCH_COMPLIANCE_CHECK_SHA256_TAG: DomainTag<'static> =
 pub const DOMAIN_PATCH_COMPLIANCE_ROLLUP_SHA256_TAG: DomainTag<'static> =
     DomainTag(DOMAIN_PATCH_COMPLIANCE_ROLLUP_SHA256);
 
+/// Validated [`DomainTag`] for canonical MCJ-1 host policy-setting value SHA-512 digests.
+pub const DOMAIN_HOST_POLICY_VALUE_SHA512_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_HOST_POLICY_VALUE_SHA512);
+
+/// Validated [`DomainTag`] for canonical MCJ-1 host refusal/failure evidence SHA-512 digests.
+pub const DOMAIN_HOST_REFUSAL_EVIDENCE_SHA512_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_HOST_REFUSAL_EVIDENCE_SHA512);
+
+/// Validated [`DomainTag`] for canonical MCJ-1 host step action/parameter commitment SHA-512
+/// digests.
+pub const DOMAIN_HOST_STEP_COMMITMENT_SHA512_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_HOST_STEP_COMMITMENT_SHA512);
 const BUILTIN_DOMAIN_TAGS: &[DomainTag<'static>] = &[
     DOMAIN_PLAN_CANONICAL_SHA512_TAG,
     DOMAIN_CAS_OBJECT_SHA256_TAG,
-    DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256_TAG,
     DOMAIN_EVIDENCE_OUTER_SIGNING_V1_TAG,
     DOMAIN_ROTATION_WAL_ACTIVE_SHA256_TAG,
     DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256_TAG,
@@ -712,6 +729,9 @@ const BUILTIN_DOMAIN_TAGS: &[DomainTag<'static>] = &[
     DOMAIN_PATCH_REVOCATION_ARCHIVE_HISTORY_SHA256_TAG,
     DOMAIN_PATCH_COMPLIANCE_CHECK_SHA256_TAG,
     DOMAIN_PATCH_COMPLIANCE_ROLLUP_SHA256_TAG,
+    DOMAIN_HOST_POLICY_VALUE_SHA512_TAG,
+    DOMAIN_HOST_REFUSAL_EVIDENCE_SHA512_TAG,
+    DOMAIN_HOST_STEP_COMMITMENT_SHA512_TAG,
 ];
 
 const fn const_bytes_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1114,14 +1134,6 @@ mod tests {
                 tag: DOMAIN_CAS_OBJECT_SHA256_TAG,
             },
             RegisteredDomain {
-                profile_name: "LEGACY_RECORD_ID_DIGEST_PROFILE",
-                prefix_name: "DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256",
-                tag_name: "DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256_TAG",
-                profile: LEGACY_RECORD_ID_DIGEST_PROFILE,
-                prefix: DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256,
-                tag: DOMAIN_EVIDENCE_LEGACY01_RECORD_ID_SHA256_TAG,
-            },
-            RegisteredDomain {
                 profile_name: "EVIDENCE_OUTER_SIGNING_V1_PROFILE",
                 prefix_name: "DOMAIN_EVIDENCE_OUTER_SIGNING_V1",
                 tag_name: "DOMAIN_EVIDENCE_OUTER_SIGNING_V1_TAG",
@@ -1456,6 +1468,30 @@ mod tests {
                 profile: PATCH_COMPLIANCE_ROLLUP_DIGEST_PROFILE,
                 prefix: DOMAIN_PATCH_COMPLIANCE_ROLLUP_SHA256,
                 tag: DOMAIN_PATCH_COMPLIANCE_ROLLUP_SHA256_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "HOST_POLICY_VALUE_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_HOST_POLICY_VALUE_SHA512",
+                tag_name: "DOMAIN_HOST_POLICY_VALUE_SHA512_TAG",
+                profile: HOST_POLICY_VALUE_DIGEST_PROFILE,
+                prefix: DOMAIN_HOST_POLICY_VALUE_SHA512,
+                tag: DOMAIN_HOST_POLICY_VALUE_SHA512_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "HOST_REFUSAL_EVIDENCE_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_HOST_REFUSAL_EVIDENCE_SHA512",
+                tag_name: "DOMAIN_HOST_REFUSAL_EVIDENCE_SHA512_TAG",
+                profile: HOST_REFUSAL_EVIDENCE_DIGEST_PROFILE,
+                prefix: DOMAIN_HOST_REFUSAL_EVIDENCE_SHA512,
+                tag: DOMAIN_HOST_REFUSAL_EVIDENCE_SHA512_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "HOST_STEP_COMMITMENT_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_HOST_STEP_COMMITMENT_SHA512",
+                tag_name: "DOMAIN_HOST_STEP_COMMITMENT_SHA512_TAG",
+                profile: HOST_STEP_COMMITMENT_DIGEST_PROFILE,
+                prefix: DOMAIN_HOST_STEP_COMMITMENT_SHA512,
+                tag: DOMAIN_HOST_STEP_COMMITMENT_SHA512_TAG,
             },
         ];
 

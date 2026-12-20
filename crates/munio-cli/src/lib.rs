@@ -36,7 +36,7 @@ use munio_crypto::registry::{
     validate_envelope_policy, validate_signature_policy,
 };
 use munio_crypto::roles::{ArtifactCryptoProfile, CryptoRole};
-use munio_evidence::ocsf::{JsonBudgetUsage, measure_object_budget, project_to_ocsf};
+use munio_evidence::ocsf::{measure_object_budget, project_to_ocsf};
 use munio_evidence::verifier::validate_evidence_schema_bytes;
 use munio_kernel::authz_gate::decide_record;
 use munio_kernel::planner::validate_plan_bytes;
@@ -1087,10 +1087,6 @@ fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode 
         JsonValue::String(verified.signature_verification().as_str().to_owned()),
     );
     obj.insert(
-        "branch".to_owned(),
-        JsonValue::String(verified.branch().as_str().to_owned()),
-    );
-    obj.insert(
         "schema_version".to_owned(),
         JsonValue::String(verified.schema_version().to_owned()),
     );
@@ -1102,12 +1098,6 @@ fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode 
         "record_id".to_owned(),
         JsonValue::String(verified.record_id().to_owned()),
     );
-    if let Some(raw_sha256) = verified.raw_sha256() {
-        obj.insert(
-            "raw_sha256".to_owned(),
-            JsonValue::String(raw_sha256.to_owned()),
-        );
-    }
     obj.insert(
         "tenant_id".to_owned(),
         JsonValue::String(verified.tenant_id().to_owned()),
@@ -1123,38 +1113,14 @@ fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode 
             None => JsonValue::Null,
         },
     );
-    let ocsf_proj = include_ocsf.then(|| project_to_ocsf(&verified));
-    let reserved_ocsf = ocsf_proj.as_ref().map_or(
-        JsonBudgetUsage {
-            nodes: 0,
-            string_bytes: 0,
-        },
-        |proj| {
-            let min = proj.minimal_native_only_budget();
-            JsonBudgetUsage {
-                nodes: min.nodes,
-                string_bytes: min.string_bytes.saturating_add("ocsf_projection".len()),
-            }
-        },
-    );
-    let max_wrapper_nodes = MCJ1_MAX_NODES.saturating_sub(reserved_ocsf.nodes);
-    let max_wrapper_bytes = MCJ1_MAX_STRING_BYTES.saturating_sub(reserved_ocsf.string_bytes);
-    if !insert_bounded_unmapped_legacy_fields(
-        &mut obj,
-        verified.unmapped_legacy_fields(),
-        max_wrapper_nodes,
-        max_wrapper_bytes,
-    ) {
-        let _ = writeln!(
-            io.stderr,
-            "error: evidence verification response exceeds MCJ-1 budget"
-        );
-        return MunioExitCode::ValidationError;
-    }
 
-    if let Some(proj) = ocsf_proj
-        && let Err(err) =
-            attach_ocsf_projection(&mut obj, proj, MCJ1_MAX_NODES, MCJ1_MAX_STRING_BYTES)
+    if include_ocsf
+        && let Err(err) = attach_ocsf_projection(
+            &mut obj,
+            project_to_ocsf(&verified),
+            MCJ1_MAX_NODES,
+            MCJ1_MAX_STRING_BYTES,
+        )
     {
         let _ = writeln!(io.stderr, "error: {err}");
         return MunioExitCode::ValidationError;
@@ -1188,65 +1154,6 @@ fn attach_ocsf_projection(
     );
     obj.insert("ocsf_projection".to_owned(), proj.to_json_object());
     Ok(())
-}
-
-fn insert_bounded_unmapped_legacy_fields(
-    obj: &mut BTreeMap<String, JsonValue>,
-    unmapped: &[String],
-    max_nodes: usize,
-    max_string_bytes: usize,
-) -> bool {
-    let base_usage = measure_object_budget(obj);
-    let full_nodes = base_usage
-        .nodes
-        .saturating_add(1)
-        .saturating_add(unmapped.len());
-    let full_items_bytes: usize = unmapped
-        .iter()
-        .fold(0usize, |acc, s| acc.saturating_add(s.len()));
-    let full_bytes = base_usage
-        .string_bytes
-        .saturating_add("unmapped_legacy_fields".len())
-        .saturating_add(full_items_bytes);
-
-    if full_nodes <= max_nodes && full_bytes <= max_string_bytes {
-        obj.insert(
-            "unmapped_legacy_fields".to_owned(),
-            JsonValue::Array(unmapped.iter().cloned().map(JsonValue::String).collect()),
-        );
-        return true;
-    }
-
-    let overhead_nodes = base_usage.nodes.saturating_add(2);
-    let overhead_bytes = base_usage
-        .string_bytes
-        .saturating_add("unmapped_legacy_fields".len())
-        .saturating_add("unmapped_legacy_fields_omitted".len());
-    if overhead_nodes > max_nodes || overhead_bytes > max_string_bytes {
-        return false;
-    }
-
-    let mut used_nodes = overhead_nodes;
-    let mut used_bytes = overhead_bytes;
-    let mut kept = Vec::new();
-    for field in unmapped {
-        let next_nodes = used_nodes.saturating_add(1);
-        let next_bytes = used_bytes.saturating_add(field.len());
-        if next_nodes <= max_nodes && next_bytes <= max_string_bytes {
-            kept.push(JsonValue::String(field.clone()));
-            used_nodes = next_nodes;
-            used_bytes = next_bytes;
-        } else {
-            break;
-        }
-    }
-    let omitted = unmapped.len().saturating_sub(kept.len());
-    obj.insert("unmapped_legacy_fields".to_owned(), JsonValue::Array(kept));
-    obj.insert(
-        "unmapped_legacy_fields_omitted".to_owned(),
-        JsonValue::Int(i64::try_from(omitted).unwrap_or(i64::MAX)),
-    );
-    true
 }
 
 #[derive(Clone, Copy)]
@@ -2170,94 +2077,6 @@ fn write_json_line_with_max_string_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn insert_bounded_unmapped_legacy_fields_enforces_exact_node_and_byte_bounds() {
-        let long_gamma = "g".repeat(40);
-        let fields = vec!["alpha".to_owned(), "beta".to_owned(), long_gamma.clone()];
-
-        // Exact full fit emits array without omission field.
-        let mut obj_exact = BTreeMap::new();
-        let exact_nodes = 1 + 1 + fields.len();
-        let exact_bytes = "unmapped_legacy_fields".len() + 5 + 4 + long_gamma.len();
-        assert!(insert_bounded_unmapped_legacy_fields(
-            &mut obj_exact,
-            &fields,
-            exact_nodes,
-            exact_bytes,
-        ));
-        assert!(!obj_exact.contains_key("unmapped_legacy_fields_omitted"));
-        assert_eq!(
-            obj_exact.get("unmapped_legacy_fields"),
-            Some(&JsonValue::Array(vec![
-                JsonValue::String("alpha".to_owned()),
-                JsonValue::String("beta".to_owned()),
-                JsonValue::String(long_gamma),
-            ]))
-        );
-
-        // 1 node below full fit triggers compaction; with exact space for 1 item + overhead,
-        // keeps `["alpha"]` and reports `omitted = 2`.
-        let overhead_nodes = 1 + 2;
-        let overhead_bytes =
-            "unmapped_legacy_fields".len() + "unmapped_legacy_fields_omitted".len();
-        let mut obj_node_cap = BTreeMap::new();
-        assert!(insert_bounded_unmapped_legacy_fields(
-            &mut obj_node_cap,
-            &fields,
-            overhead_nodes + 1,
-            overhead_bytes + 100,
-        ));
-        assert_eq!(
-            obj_node_cap.get("unmapped_legacy_fields"),
-            Some(&JsonValue::Array(vec![JsonValue::String(
-                "alpha".to_owned()
-            )]))
-        );
-        assert_eq!(
-            obj_node_cap.get("unmapped_legacy_fields_omitted"),
-            Some(&JsonValue::Int(2))
-        );
-
-        // Tight byte budget keeps only items fitting byte ceiling (`alpha` + `beta`, omits `gamma`).
-        let mut obj_byte_cap = BTreeMap::new();
-        assert!(insert_bounded_unmapped_legacy_fields(
-            &mut obj_byte_cap,
-            &fields,
-            100,
-            overhead_bytes + 5 + 4,
-        ));
-        assert_eq!(
-            obj_byte_cap.get("unmapped_legacy_fields"),
-            Some(&JsonValue::Array(vec![
-                JsonValue::String("alpha".to_owned()),
-                JsonValue::String("beta".to_owned()),
-            ]))
-        );
-        assert_eq!(
-            obj_byte_cap.get("unmapped_legacy_fields_omitted"),
-            Some(&JsonValue::Int(1))
-        );
-
-        // Budgets smaller than overhead fail closed (`false`), for both nodes and bytes.
-        let mut obj_fail_nodes = BTreeMap::new();
-        assert!(!insert_bounded_unmapped_legacy_fields(
-            &mut obj_fail_nodes,
-            &fields,
-            overhead_nodes - 1,
-            overhead_bytes + 100,
-        ));
-        assert!(obj_fail_nodes.is_empty());
-
-        let mut obj_fail_bytes = BTreeMap::new();
-        assert!(!insert_bounded_unmapped_legacy_fields(
-            &mut obj_fail_bytes,
-            &fields,
-            100,
-            overhead_bytes - 1,
-        ));
-        assert!(obj_fail_bytes.is_empty());
-    }
 
     #[test]
     fn exit_code_for_target_error_maps_all_variants_explicitly() {
