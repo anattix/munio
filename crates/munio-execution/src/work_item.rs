@@ -57,6 +57,16 @@ pub const DELIVERY_BINDING_SCHEMA_VERSION: &str = "0.2";
 /// Plan action metadata key carrying an authenticated [`VerifiedConnectorTargetBinding`].
 pub const CONNECTOR_TARGET_BINDING_KEY: &str = "connector_target_binding";
 
+/// Plan action metadata key carrying an authenticated SHA-512 commitment (`"sha512:<hex>"`) over
+/// the exact host-adapter [`crate::host_ipc::TypedHostAction`] and canonical MCJ-1 `params`
+/// authorized for this plan step.
+///
+/// Populated and pre-signing validated by control-plane plan-composition producers (planned for
+/// `munio-app` / `munio-server` outside `#![no_std]` `munio-kernel`) via
+/// [`crate::host_ipc::attach_host_step_commitment_metadata`] and
+/// [`crate::host_ipc::require_host_step_commitment_metadata`].
+pub const HOST_STEP_COMMITMENT_KEY: &str = "host_step_commitment";
+
 /// Maximum number of sealed payload references admitted in a single sealed [`WorkItem`].
 pub const MAX_SEALED_PAYLOADS: usize = 64;
 
@@ -1526,6 +1536,7 @@ pub struct VerifiedPlanAction {
     impact_class: ImpactClass,
     step_kind: OperationStepKind,
     connector_target_binding: Option<VerifiedConnectorTargetBinding>,
+    host_step_commitment: Option<Sha512Digest>,
 }
 
 impl fmt::Debug for VerifiedPlanAction {
@@ -1537,6 +1548,10 @@ impl fmt::Debug for VerifiedPlanAction {
             .field("impact_class", &self.impact_class)
             .field("step_kind", &self.step_kind)
             .field("connector_target_binding", &self.connector_target_binding)
+            .field(
+                "host_step_commitment",
+                &self.host_step_commitment.map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -1579,6 +1594,13 @@ impl VerifiedPlanAction {
         self.connector_target_binding.as_ref()
     }
 
+    /// Authenticated domain-separated SHA-512 host step commitment projected from this plan
+    /// action, when present (mandatory for privileged local host-adapter dispatch).
+    #[must_use]
+    pub const fn host_step_commitment(&self) -> Option<Sha512Digest> {
+        self.host_step_commitment
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(
         action_id: String,
@@ -1594,6 +1616,7 @@ impl VerifiedPlanAction {
             impact_class,
             step_kind,
             connector_target_binding: None,
+            host_step_commitment: None,
         }
     }
 }
@@ -2097,6 +2120,15 @@ fn parse_optional_connector_target_binding(
     Ok(Some(binding))
 }
 
+fn parse_optional_host_step_commitment(
+    extra: &BTreeMap<String, JsonValue>,
+) -> Result<Option<Sha512Digest>, ExecutionError> {
+    if !extra.contains_key(HOST_STEP_COMMITMENT_KEY) {
+        return Ok(None);
+    }
+    crate::host_ipc::require_host_step_commitment_metadata(extra).map(Some)
+}
+
 fn parse_optional_impact_metadata(
     extra: &BTreeMap<String, JsonValue>,
 ) -> Result<Option<ImpactClass>, ExecutionError> {
@@ -2153,6 +2185,7 @@ fn project_verified_plan_actions(
         let step_kind = derive_step_kind(action.kind, action_impact);
         let connector_target_binding =
             parse_optional_connector_target_binding(&action.extra_fields)?;
+        let host_step_commitment = parse_optional_host_step_commitment(&action.extra_fields)?;
         let projected = VerifiedPlanAction {
             action_id: action.action_id.clone(),
             target: action.target.clone(),
@@ -2160,6 +2193,7 @@ fn project_verified_plan_actions(
             impact_class: action_impact,
             step_kind,
             connector_target_binding,
+            host_step_commitment,
         };
         if approved_actions
             .insert(action.action_id.clone(), projected)

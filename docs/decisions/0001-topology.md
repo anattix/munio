@@ -243,3 +243,119 @@ paired with two pure `#![no_std]` modules in `munio-kernel`:
   authorization tables (`AuthorizedSigner`) and `PatchCryptoContext` policy bindings wired once at
   `L6` startup; signers and verifiers MUST NEVER be caller-selectable across untrusted API or
   network boundaries.
+
+### Privileged Local Host-Adapter Contract and IPC Server (`munio-host`)
+
+`munio-host` enters the workspace as an OS-neutral `L5` adapter library crate (`std`,
+`#![forbid(unsafe_code)]`, zero external third-party dependencies) defining the typed host-adapter
+contract and privilege-separation server boundary for the planned future `muniod host-adapter`
+daemon entry point (not yet shipped in this workspace; currently only the `munio` CLI binary and
+`xtask` development tool are shipped):
+
+- **Layer & Dependency Discipline:** `munio-host` sits at `L5` and depends exclusively downward on
+  `L0` (`munio-contracts`) and `L3` (`munio-execution`). This crate ships the OS-neutral host
+  contract only and carries zero OS FFI (`unsafe` forbidden), zero external third-party crate
+  dependencies, and zero `munio-custody` or `munio-approver` dependencies. Concrete OS-specific
+  execution bindings (`munio-host-linux`, `munio-host-ffi-windows`, and `munio-host-ffi-macos`)
+  are planned future crates not yet present in the workspace; their FFI isolation, audit, and
+  admission requirements are governed by `docs/decisions/0004-rust.md`.
+- **Closed Shell-Free Command Surface & File-Target Policy (`command`):** Strictly parses every
+  `TypedHostAction` parameter map into strongly typed commands (`InspectFacts`, `ManagePackage`,
+  `ManageService`, `ManageFile`, `ApplyPolicySetting`, `ScheduleReboot`, `VerifyPostcondition`),
+  enforcing syntactically validated absolute POSIX/Windows local paths (`HostFilePath`, rejecting
+  traversal, UNC paths, mixed separators, control bytes, Windows 8.3 short-name `~` aliases, and
+  Windows reserved device names including space-padded stems and superscript variants),
+  server-configured `FileTargetPolicy` managed-root allowlists (`HostManagedRoot`, fail-closed when
+  empty for mutating `ManageFile` operations, acting as a static configuration backstop rejecting
+  broad OS system directories such as `/etc`, `/usr`, `/var`, `/private/{etc,var,tmp}`,
+  `/var/{lib,log,tmp,run,cache,spool}`, `/private/var/{lib,log,tmp,run,cache,spool}`,
+  `/usr/local/{etc,var,share}`, `/Library/Application Support`, `<Drive>:\ProgramData`, and
+  `<Drive>:\Users`) and protected OS executable, persistence, credential, trust-store, and
+  system-configuration subtrees and platform aliases (`/proc`, `/sys`, `/dev`, `/boot`, `/System`,
+  `/Applications`, `/root`, `/bin`, `/sbin`, `/lib*`, `/usr/{bin,sbin,lib*,libexec,include}`,
+  `/usr/local/{bin,sbin,lib*,libexec,include}`, `/usr/share/{polkit-1,dbus-1}`,
+  `/usr/local/share/{polkit-1,dbus-1}`, sensitive `/etc/*` and `/private/etc/*` subtrees
+  including `shadow*`, `gshadow*`, `passwd*`, `group*`, `master.passwd`, `sudoers*`, `pam.*`,
+  `ssh`, `ssl`, `pki`, `ca-certificates*`, `cron.*`, `crontab`, `systemd`, `init.d`, `rc*`,
+  `ld.so.*`, `profile*`, `bash_completion.d`, `modprobe.d`, `sysctl*`, `udev`, `dbus-1`,
+  `docker`, `containers`, `containerd`, `kubernetes`, `cni`, `crio`, `audit`, `selinux`,
+  `apparmor*`, and OS package manager dirs, `/var/spool/{cron,at,anacron,cups}`, `/var/{db,root}`,
+  `/var/lib/<os-subsystem>` (including `docker`, `containerd`, `kubelet`), `/private/var/...`
+  aliases, `/run/{systemd,dbus,docker.sock,containerd}` and
+  `/var/run/{systemd,dbus,docker.sock,containerd}`, macOS
+  `/Library/{LaunchDaemons,LaunchAgents,StartupItems,PrivilegedHelperTools,Extensions,Security,Keychains,...}`
+  and `/Library/Application Support/com.apple.TCC`, Windows `<Drive>:\Windows`,
+  `<Drive>:\Program Files`, `<Drive>:\Program Files (x86)`, `<Drive>:\Documents and Settings`,
+  `<Drive>:\System Volume Information`, `<Drive>:\$Recycle.Bin`, `<Drive>:\Recovery`,
+  `<Drive>:\Boot`, `<Drive>:\EFI`,
+  `<Drive>:\ProgramData\{Microsoft,ssh,Package Cache,chocolatey}`,
+  `<Drive>:\Users\{Administrator,Default,Default User,All Users,Public}`,
+  `<Drive>:\Users\*\AppData`, and any `.ssh` or `.gnupg` segment), non-SUID/SGID/sticky
+  octal modes (`FileModeOctal`) that reject world-writable modes (`bits & 0o002 != 0`) by default
+  unless explicitly authorized under `FileTargetPolicy::world_writable_exception_roots`, pinned
+  SHA-512 artifact/content/value digests, bounded policy JSON values, CLI flag-injection
+  resistance, backend-specific `setting_key` grammars (`sysctl`: `>= 2` dot-separated segments;
+  `registry`: canonical Windows hive + `>= 2` backslash-separated non-traversal segments;
+  `defaults`: `<reverse-dns-domain>:<key>`; `pam`: `<service>:<setting>`; `systemd-unit`:
+  `<unit>:<setting>`; `firewall-rule` and `audit-rule`: `<rule>` or `<scope>:<rule>`), and
+  check-kind-specific `subject_id` grammars (`file-digest`: `HostFilePath`; `package-version`:
+  safe package token; `service-state`: safe service name; `policy-setting`:
+  `<backend_kind>:<setting_key>` validated under the target backend grammar; `boot-generation` and
+  `fact-assertion`: dot-separated identifier segments). Syntactic path validation and
+  `FileTargetPolicy` are OS-neutral pre-dispatch defense-in-depth boundaries (not an exhaustive OS
+  path catalog); operators MUST configure least-privilege application-owned roots whose permissions
+  and ancestor directories prevent unprivileged modification, and concrete OS backends MUST
+  additionally enforce symlink, junction, hard-link, and TOCTOU confinement at open time
+  (`openat2`/`O_NOFOLLOW`, `fstat` regular-file and `st_nlink == 1` checks, and atomic temporary
+  file + directory-relative `renameat`/`renameat2` replacement on POSIX;
+  `FILE_FLAG_OPEN_REPARSE_POINT`, `GetFinalPathNameByHandleW`, `GetFileInformationByHandle` /
+  `FileStandardInfo` `NumberOfLinks == 1` checks, and handle-based `SetFileInformationByHandle` /
+  `FileRenameInfoEx` atomic replacement on Windows).
+- **Independent Work-Item Re-Verification & Commitment Producer Boundary (`reverify`):** Before any
+  OS backend step executes, `WorkItemStepReverifier` independently obtains an unforgeable
+  `munio_execution::VerifiedWorkItem`, enforces exact tenant/operation/step/target/plan-digest/
+  lease/executor binding, verifies the strict `ActionKind`-to-`TypedHostAction` partition
+  (`Observe -> InspectFacts`, `Verify -> VerifyPostcondition`, `Converge -> mutating actions`),
+  authenticates the exact `(action, params)` pair against the plan-bound `host_step_commitment`
+  SHA-512 digest (`munio:host:step-commitment:mcj1:sha512:v1`) carried inside the signed `WorkItem`
+  plan action, checks fresh authoritative clock bounds under symmetric uncertainty, and mints a
+  non-`Clone` sealed `VerifiedHostStep` capability token required by
+  `HostStepBackend::execute_step` (with server-side defense-in-depth re-validation of the tightened
+  validity window and step commitment prior to dispatch). Because `munio-kernel` is strictly
+  `#![no_std]`, IO-free, and hash-free, the control-plane plan producer / compiler composition
+  layer outside `munio-kernel` (planned for subsequent `munio-app` / `munio-server` crates, not
+  yet wired in this workspace) owns computing, attaching, and pre-signing-validating
+  `host_step_commitment` inside `PlanAction.extra_fields` (via
+  `munio_execution::host_ipc::attach_host_step_commitment_metadata`,
+  `require_host_step_commitment_metadata`, `compute_host_step_commitment`,
+  `format_host_step_commitment_metadata`, and `munio_execution::work_item::HOST_STEP_COMMITMENT_KEY`)
+  before plan hashing and approver signing; `munio-host` refuses any host action missing a matching
+  signed commitment fail-closed.
+- **Peer-ACL-First Privileged Local IPC Server (`server`):** `HostAdapterServer` enforces OS
+  peer-identity ACL checks strictly before acquiring concurrency permits, reading any bytes, or
+  writing any response; holds bounded full-lifecycle concurrency permits (with startup-constructed
+  accept and lifecycle limiters and post-ACL saturation rejection writes bounded to at most
+  `MAX_SATURATION_REJECTION_WRITE_DEADLINE_MICROS`); closes every single-request connection
+  unconditionally upon completion or error; runs
+  `munio_execution::host_ipc::accept_and_authorize_request` with uniform non-oracle wire error
+  sanitization (`WIRE_ERROR_MALFORMED_FRAME` / `WIRE_ERROR_REQUEST_DENIED`) while logging detailed
+  diagnostics exclusively to `HostAuditSink`; verifies domain-separated SHA-512 policy
+  `value_digest` commitments (`munio:host:policy-value:mcj1:sha512:v1`) and computes
+  domain-separated SHA-512 refusal-evidence digests
+  (`munio:host:refusal-evidence:mcj1:sha512:v1`); enforces monotonic per-request deadlines prior to
+  OS dispatch and response writes — preserving correlated `StepRefused` audit records (and bounded
+  refusal delivery strictly within the existing request deadline, without extending expired
+  deadlines) if the monotonic deadline or tightened wall-clock authorization/lease window expires
+  after independent re-verification — while passing a cooperative `HostStepExecutionContext`
+  deadline (clamped to the earlier of the per-request monotonic deadline and the tightened
+  wall-clock authorization/lease validity remainder) and a caller-owned runtime cancellation signal
+  (`HostAdapterServer::handle_connection_with_cancel`) into `HostStepBackend::execute_step`
+  (refusing dispatch with `HostStepOutcome::Refused` / `DETAIL_CODE_DISPATCH_CANCELLED` if
+  cancelled before backend execution while classifying in-flight backend cancellation as
+  `HostStepOutcome::Failed` / `DETAIL_CODE_BACKEND_EXECUTION_FAILED`, preserving `StepExecuted`
+  audit records before `ResponseDeliveryFailed` if a slow side effect completes after deadline
+  expiry, and recording `StepBackendOutputRejected` with backend-reported outcome and evidence
+  digest strictly before `StepRefused` when backend output validation rejects a result, and failing
+  closed via `HostError::AuditFailure` / `DETAIL_CODE_AUDIT_RECORD_FAILED` when pre-dispatch audit
+  persistence fails); and validates backend outcome invariants (forbidding `RebootRequired` on
+  read-only actions). Backed by twelve Kani proof harnesses in `ci/gates.toml`.

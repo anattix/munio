@@ -92,8 +92,10 @@ use munio_execution::host_ipc::{
     HostStepResponse, InMemoryHostIpcLeaseLookup, MAX_HOST_ACTION_PARAMS,
     MAX_HOST_IPC_AUTH_LIFETIME_SECS, MAX_HOST_IPC_FRAME_BYTES, MAX_PEER_ID_LEN,
     MAX_WINDOWS_SID_SUB_AUTHORITIES, PeerIdentity, TypedHostAction, WindowsSid,
-    accept_and_authorize_request, authorize_and_decode_request, decode_frame, encode_frame,
-    encode_host_ipc_authorization_subject, read_bounded_frame_port, sanitize_host_ipc_wire_error,
+    accept_and_authorize_request, authorize_and_decode_request, compute_host_step_commitment,
+    decode_frame, encode_frame, encode_host_ipc_authorization_subject,
+    encode_host_step_commitment_payload, format_host_step_commitment_metadata,
+    read_bounded_frame_port, sanitize_host_ipc_wire_error,
 };
 use munio_execution::runtime::{
     ExecutionReceipt, ExecutionRuntime, ExecutionRuntimeSnapshot, MAX_TRANSITION_HISTORY_LEN,
@@ -103,10 +105,11 @@ use munio_execution::runtime::{
 };
 use munio_execution::work_item::{
     CONNECTOR_TARGET_BINDING_KEY, DELIVERY_BINDING_SCHEMA_VERSION, DELIVERY_BINDING_SUBJECT_TYPE,
-    DeliverySealedPayloadRefs, MAX_SEALED_PAYLOADS, QuorumAuthorizationBundle, SafetyGateVerdict,
-    VerifiedConnectorTargetBinding, VerifiedSealedEnvelopeRefs, VerifiedWorkItem, WorkItem,
-    WorkItemOrigin, WorkItemPayload, WorkItemVerificationContext, ZeroizingSealedPlan,
-    encode_delivery_binding_subject, verify_work_item,
+    DeliverySealedPayloadRefs, HOST_STEP_COMMITMENT_KEY, MAX_SEALED_PAYLOADS,
+    QuorumAuthorizationBundle, SafetyGateVerdict, VerifiedConnectorTargetBinding,
+    VerifiedSealedEnvelopeRefs, VerifiedWorkItem, WorkItem, WorkItemOrigin, WorkItemPayload,
+    WorkItemVerificationContext, ZeroizingSealedPlan, encode_delivery_binding_subject,
+    verify_work_item,
 };
 use munio_kernel::KernelError;
 use munio_kernel::exec_state::{
@@ -40202,6 +40205,163 @@ fn security_hardening_regression_invariants() -> TestResult {
         ),
         Err(ExecutionError::Conflict(_))
     ));
+
+    Ok(())
+}
+
+#[test]
+fn host_step_commitment_canonical_computation_and_work_item_projection() -> TestResult {
+    let mut params_a = BTreeMap::new();
+    params_a.insert(
+        String::from("scope"),
+        JsonValue::String(String::from("system-summary")),
+    );
+    let mut params_b = BTreeMap::new();
+    params_b.insert(
+        String::from("scope"),
+        JsonValue::String(String::from("all")),
+    );
+
+    let payload_a = encode_host_step_commitment_payload(TypedHostAction::InspectFacts, &params_a)?;
+    let commit_a = compute_host_step_commitment(TypedHostAction::InspectFacts, &params_a)?;
+    let commit_b = compute_host_step_commitment(TypedHostAction::InspectFacts, &params_b)?;
+    let commit_other_action =
+        compute_host_step_commitment(TypedHostAction::VerifyPostcondition, &params_a)?;
+
+    // Domain-separated SHA-512 must differ from raw SHA-512 of the exact same payload bytes,
+    // and must change when either action or params change.
+    assert_ne!(commit_a, try_sha512(payload_a.as_bytes())?);
+    assert_ne!(commit_a, commit_b);
+    assert_ne!(commit_a, commit_other_action);
+
+    let meta_val = format_host_step_commitment_metadata(commit_a);
+    assert_eq!(
+        meta_val,
+        JsonValue::String(format!("sha512:{}", commit_a.to_hex()))
+    );
+
+    // Exact MAX_HOST_ACTION_PARAMS succeeds; MAX_HOST_ACTION_PARAMS + 1 fails closed.
+    let mut exact_cap = BTreeMap::new();
+    for idx in 0..MAX_HOST_ACTION_PARAMS {
+        exact_cap.insert(format!("k{idx:03}"), JsonValue::Int(i64::try_from(idx)?));
+    }
+    assert!(compute_host_step_commitment(TypedHostAction::InspectFacts, &exact_cap).is_ok());
+
+    let mut oversized = exact_cap;
+    oversized.insert(
+        format!("k{MAX_HOST_ACTION_PARAMS:03}"),
+        JsonValue::Int(i64::try_from(MAX_HOST_ACTION_PARAMS)?),
+    );
+    assert!(matches!(
+        compute_host_step_commitment(TypedHostAction::InspectFacts, &oversized),
+        Err(ExecutionError::Validation(_))
+    ));
+
+    // Work-item projection: valid commitment projects to Some(commit_a), absent projects to None,
+    // and malformed commitments fail closed during verify_work_item.
+    let t = tenant_a()?;
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let (deliv_trusted, deliv_signing) = make_delivery_keys(suite);
+    let caps = cap_set(&["host.ipc"]);
+    let now = 1_700_000_500u64;
+
+    let run_verify =
+        |commitment_field: Option<JsonValue>| -> Result<VerifiedWorkItem, ExecutionError> {
+            let mut action_extra = BTreeMap::new();
+            if let Some(v) = commitment_field {
+                action_extra.insert(String::from(HOST_STEP_COMMITMENT_KEY), v);
+            }
+            let plan = CompiledPlan::from_snapshot(PlanSnapshot {
+                schema_version: PLAN_SCHEMA_VERSION,
+                tenant_id: t.clone(),
+                plan_id: String::from("plan-commit-01"),
+                actions: vec![PlanAction {
+                    action_id: String::from("step-commit-01"),
+                    target: String::from("host-commit-01"),
+                    kind: ActionKind::Observe,
+                    priority: 1,
+                    extra_fields: action_extra,
+                }],
+                extra_fields: BTreeMap::new(),
+            })
+            .map_err(|_| ExecutionError::Validation("plan fixture failed"))?;
+            let plan_d = try_sha512(plan.canonical_bytes())
+                .map_err(|_| ExecutionError::Validation("plan hash failed"))?;
+            let lease = sample_lease(&t, "op-commit-01", "step-commit-01", false)
+                .map_err(|_| ExecutionError::Validation("lease fixture failed"))?;
+            let deliv = sign_delivery_for_work_item(
+                "host-commit-01",
+                ImpactClass::Observe,
+                plan_d,
+                &lease,
+                &caps,
+                None,
+                suite,
+                &deliv_signing,
+            )
+            .map_err(|_| ExecutionError::Validation("delivery fixture failed"))?;
+            let wi = WorkItem {
+                tenant_id: t.clone(),
+                operation_id: String::from("op-commit-01"),
+                step_id: String::from("step-commit-01"),
+                target_id: String::from("host-commit-01"),
+                impact_class: ImpactClass::Observe,
+                origin: WorkItemOrigin::Current,
+                payload: WorkItemPayload::Clear {
+                    compiled_plan: plan,
+                },
+                lease,
+                required_capabilities: caps.clone(),
+                delivery_envelope: deliv,
+            };
+            let ctx = WorkItemVerificationContext {
+                local_executor_id: "agent-01",
+                available_capabilities: &caps,
+                impact_classifier: &ConservativeImpactClassifier,
+                crypto_profile: CryptoProfile::HybridDefenseInDepth,
+                expected_delivery_suite: suite,
+                profile_epoch: 0,
+                profile_selection: None,
+                profile_exception: None,
+                expected_trust_root: None,
+                observed_assurance_label: None,
+                delivery_trusted_keys: &deliv_trusted,
+                signature_verifier: &TestVerifier,
+                now_unix: now,
+                clock_uncertainty_secs: 5,
+                offline: false,
+                offline_elapsed_secs: 0,
+                external_horizon_unix: None,
+                min_campaign_epoch: 1,
+                min_recovery_generation: 0,
+                max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+                safety_verdict: SafetyGateVerdict::Allow,
+                quorum_bundle: None,
+            };
+            verify_work_item(&wi, &ctx)
+        };
+
+    let v_present = run_verify(Some(meta_val))?;
+    assert_eq!(
+        v_present.verified_action().host_step_commitment(),
+        Some(commit_a)
+    );
+
+    let v_absent = run_verify(None)?;
+    assert_eq!(v_absent.verified_action().host_step_commitment(), None);
+
+    for bad in [
+        JsonValue::Int(42),
+        JsonValue::String(commit_a.to_hex()),
+        JsonValue::String(format!("sha256:{}", commit_a.to_hex())),
+        JsonValue::String(format!("sha512:{}", commit_a.to_hex().to_uppercase())),
+        JsonValue::String(String::from("sha512:deadbeef")),
+    ] {
+        assert!(
+            matches!(run_verify(Some(bad)), Err(ExecutionError::Validation(_))),
+            "malformed host_step_commitment must fail closed with Validation"
+        );
+    }
 
     Ok(())
 }
