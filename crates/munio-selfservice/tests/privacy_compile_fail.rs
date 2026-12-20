@@ -798,6 +798,54 @@ pub fn bypass_durable_commit(store: &mut SessionCacheStore, cache: VerifiedOffli
 }
 "#,
         ),
+        (
+            "trusted_now_ctor",
+            "TrustedNow",
+            "E0451",
+            r#"
+use munio_selfservice::TrustedNow;
+
+pub fn forge() -> TrustedNow {
+    TrustedNow { secs: i64::MAX }
+}
+"#,
+        ),
+        (
+            "trusted_now_field",
+            "TrustedNow",
+            "E0616",
+            r#"
+use munio_selfservice::TrustedNow;
+
+pub fn read_private(now: TrustedNow) -> i64 {
+    now.secs
+}
+"#,
+        ),
+        (
+            "authenticated_maintenance_caller_ctor",
+            "AuthenticatedMaintenanceCaller",
+            "E0451",
+            r#"
+use munio_selfservice::AuthenticatedMaintenanceCaller;
+
+pub fn forge<'a>() -> AuthenticatedMaintenanceCaller<'a> {
+    AuthenticatedMaintenanceCaller { principal: loop {} }
+}
+"#,
+        ),
+        (
+            "authenticated_maintenance_caller_field",
+            "AuthenticatedMaintenanceCaller",
+            "E0616",
+            r#"
+use munio_selfservice::AuthenticatedMaintenanceCaller;
+
+pub fn read_private(c: AuthenticatedMaintenanceCaller<'_>) {
+    let _ = c.principal;
+}
+"#,
+        ),
     ];
 
     for (rlib_idx, rlib) in matched_rlibs.iter().enumerate() {

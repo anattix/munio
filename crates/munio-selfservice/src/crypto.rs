@@ -150,6 +150,119 @@ impl<'a> AuthenticatedCaller<'a> {
     }
 }
 
+/// Adapter-implemented trusted wall-clock boundary used to mint a [`TrustedNow`] sample for
+/// repository pruning and tombstone expiry reclamation.
+///
+/// Because `munio-selfservice` is a `#![no_std]` domain crate without direct OS clock access,
+/// trusted control-plane adapters implement this trait to supply verified UTC wall-clock
+/// timestamps rather than exposing raw caller-controlled clock arguments. Production compositions
+/// MUST restrict [`TrustedTimeSource`] implementations exclusively to audited host/service clock
+/// adapters backed by authenticated monotonic time sources.
+pub trait TrustedTimeSource {
+    /// Return the current trusted UTC timestamp in seconds.
+    ///
+    /// # Errors
+    ///
+    /// Implementations must fail closed if the clock source is unavailable, uninitialized, or
+    /// untrusted.
+    fn now_secs(&self) -> Result<i64, SelfServiceError>;
+}
+
+/// Opaque trusted wall-clock sample minted through a [`TrustedTimeSource`] adapter.
+///
+/// Separates trusted current time from caller-controlled pruning cutoffs so callers cannot pass
+/// far-future timestamps to prematurely reclaim unexpired request-identifier tombstones. The
+/// private field prevents struct-literal forgery; opacity is verified by diagnostic-checked
+/// compile-fail tests in `tests/privacy_compile_fail.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TrustedNow {
+    secs: i64,
+}
+
+impl TrustedNow {
+    /// Sample the current trusted UTC timestamp from `source`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by [`TrustedTimeSource::now_secs`], or returns
+    /// [`SelfServiceError::InvalidField`] (`trusted_now.secs`) if the sampled timestamp is
+    /// negative.
+    pub fn sample<T: TrustedTimeSource + ?Sized>(source: &T) -> Result<Self, SelfServiceError> {
+        let secs = source.now_secs()?;
+        if secs < 0 {
+            return Err(SelfServiceError::InvalidField {
+                field: "trusted_now.secs",
+            });
+        }
+        Ok(Self { secs })
+    }
+
+    /// Return the sampled trusted UTC timestamp in seconds.
+    #[must_use]
+    pub const fn secs(self) -> i64 {
+        self.secs
+    }
+}
+
+/// Adapter-implemented repository-wide maintenance authentication boundary used to mint an
+/// [`AuthenticatedMaintenanceCaller`] token for cross-tenant expired tombstone reclamation.
+///
+/// Intentionally distinct from [`TransportAuthenticator`] so a tenant-scoped
+/// [`AuthenticatedCaller`] cannot be passed where repository-wide maintenance authority is
+/// required. Production compositions MUST restrict [`RepositoryMaintenanceAuthenticator`]
+/// implementations exclusively to audited control-plane maintenance service identities.
+pub trait RepositoryMaintenanceAuthenticator {
+    /// Adapter-specific maintenance authentication proof carrying the verified service identity.
+    type Proof: ?Sized;
+
+    /// Verify `proof` at the control-plane maintenance boundary and return the authenticated
+    /// repository maintenance [`PrincipalId`].
+    ///
+    /// # Errors
+    ///
+    /// Implementations must fail closed and return [`SelfServiceError::UnauthorizedSigner`]
+    /// whenever `proof` does not establish repository-wide maintenance authority.
+    fn authenticate_maintenance<'a>(
+        &self,
+        proof: &'a Self::Proof,
+    ) -> Result<&'a PrincipalId, SelfServiceError>;
+}
+
+/// Opaque boundary marker carrying a repository-wide maintenance [`PrincipalId`] minted by an
+/// audited [`RepositoryMaintenanceAuthenticator`].
+///
+/// Grants authority exclusively to reclaim already-expired request-identifier tombstones across
+/// tenants (never to read or mutate active requests and never to remove unexpired tombstones). The
+/// private field prevents struct-literal forgery; opacity is verified by diagnostic-checked
+/// compile-fail tests in `tests/privacy_compile_fail.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthenticatedMaintenanceCaller<'a> {
+    principal: &'a PrincipalId,
+}
+
+impl<'a> AuthenticatedMaintenanceCaller<'a> {
+    /// Authenticate `proof` using the trusted `authenticator` adapter and mint an
+    /// [`AuthenticatedMaintenanceCaller`] boundary marker.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by
+    /// [`RepositoryMaintenanceAuthenticator::authenticate_maintenance`] without minting a token.
+    pub fn authenticate<A: RepositoryMaintenanceAuthenticator + ?Sized>(
+        authenticator: &A,
+        proof: &'a A::Proof,
+    ) -> Result<Self, SelfServiceError> {
+        let principal = authenticator.authenticate_maintenance(proof)?;
+        Ok(Self { principal })
+    }
+
+    /// Return the authenticated repository maintenance principal identifier.
+    #[must_use]
+    pub const fn principal(self) -> &'a PrincipalId {
+        self.principal
+    }
+}
+
 /// Authorized cryptographic signer entry binding a `(TenantId, PrincipalId, SelfServiceSignerPurpose)`
 /// triple (and, for endpoint completion reporters, an exact managed `device_id`) to its pinned
 /// composite component public keys.
@@ -542,6 +655,70 @@ mod tests {
 
         assert_eq!(
             AuthenticatedCaller::authenticate(&auth, &invalid_proof),
+            Err(SelfServiceError::UnauthorizedSigner)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn trusted_now_and_maintenance_caller_fail_closed_at_adapter_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct FixedClock(Result<i64, SelfServiceError>);
+        impl TrustedTimeSource for FixedClock {
+            fn now_secs(&self) -> Result<i64, SelfServiceError> {
+                self.0.clone()
+            }
+        }
+
+        assert_eq!(TrustedNow::sample(&FixedClock(Ok(0)))?.secs(), 0);
+        assert_eq!(
+            TrustedNow::sample(&FixedClock(Ok(1_700_000_000)))?.secs(),
+            1_700_000_000
+        );
+        assert_eq!(
+            TrustedNow::sample(&FixedClock(Ok(-1))),
+            Err(SelfServiceError::InvalidField {
+                field: "trusted_now.secs",
+            })
+        );
+        assert_eq!(
+            TrustedNow::sample(&FixedClock(Err(SelfServiceError::UnauthorizedSigner))),
+            Err(SelfServiceError::UnauthorizedSigner)
+        );
+
+        struct MaintProof {
+            principal: PrincipalId,
+            valid: bool,
+        }
+        struct CheckedMaintAuth;
+        impl RepositoryMaintenanceAuthenticator for CheckedMaintAuth {
+            type Proof = MaintProof;
+
+            fn authenticate_maintenance<'a>(
+                &self,
+                proof: &'a Self::Proof,
+            ) -> Result<&'a PrincipalId, SelfServiceError> {
+                if proof.valid {
+                    Ok(&proof.principal)
+                } else {
+                    Err(SelfServiceError::UnauthorizedSigner)
+                }
+            }
+        }
+
+        let svc = PrincipalId::parse("service:selfservice-janitor")?;
+        let ok_proof = MaintProof {
+            principal: svc.clone(),
+            valid: true,
+        };
+        let bad_proof = MaintProof {
+            principal: svc.clone(),
+            valid: false,
+        };
+        let caller = AuthenticatedMaintenanceCaller::authenticate(&CheckedMaintAuth, &ok_proof)?;
+        assert_eq!(caller.principal(), &svc);
+        assert_eq!(
+            AuthenticatedMaintenanceCaller::authenticate(&CheckedMaintAuth, &bad_proof),
             Err(SelfServiceError::UnauthorizedSigner)
         );
         Ok(())

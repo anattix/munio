@@ -40,8 +40,9 @@ pub mod request;
 pub mod session_cache;
 
 pub use crypto::{
-    AuthenticatedCaller, AuthorizedSelfServiceSigner, SelfServiceCryptoContext,
-    SelfServiceSignerPurpose, TransportAuthenticator, is_authorized_tenant_approver,
+    AuthenticatedCaller, AuthenticatedMaintenanceCaller, AuthorizedSelfServiceSigner,
+    RepositoryMaintenanceAuthenticator, SelfServiceCryptoContext, SelfServiceSignerPurpose,
+    TransportAuthenticator, TrustedNow, TrustedTimeSource, is_authorized_tenant_approver,
     lookup_authorized_device_signer, lookup_authorized_signer,
 };
 pub use entitlement::{
@@ -60,8 +61,10 @@ pub use model::{
 };
 pub use repository::{
     BatchRecoveryFailure, BatchRecoveryReport, MAX_REQUESTS_PER_TENANT, MAX_REQUESTS_PER_USER,
-    MAX_RETIRED_REQUEST_IDS_PER_TENANT, MAX_TOTAL_REQUESTS, PendingApprovalSummary,
-    PortalRequestRepository, PortalRequestTxn, PrunedRequestReceipt, RepositoryLimits,
+    MAX_RETIRED_REQUEST_IDS_PER_TENANT, MAX_TOTAL_REQUESTS, MAX_TOTAL_RETIRED_REQUEST_IDS,
+    MAX_TRACKED_TENANTS, PendingApprovalSummary, PortalRequestRepository, PortalRequestTxn,
+    PrunedRequestReceipt, ReclaimedTombstonesReport, RepositoryLimits,
+    TombstoneReclamationAuthority,
 };
 pub use request::{
     ApprovalAuthority, ApprovalPruningEvent, ApprovalSubmission, CompletionEvidenceSubmission,

@@ -19,25 +19,27 @@ use munio_crypto::verify::{
 use munio_kernel::KernelError;
 use munio_selfservice::{
     ApprovalAuthority, ApprovalPolicy, ApprovalPruningEvent, ApprovalSubmission, Assignment,
-    AssignmentIntent, AuthenticatedCaller, AuthorizedSelfServiceSigner, BatchRecoveryFailure,
-    BatchRecoveryReport, CacheFloorCheckpoint, CacheFloorRecord, CatalogItem,
-    CheckpointAnchorCoordinate, CheckpointAnchorStore, CompletionEvidenceSubmission,
-    DenialSubmission, ExecutionActionAuthority, ExecutionContext, ExecutionDispatchPermit,
-    ExecutionRunnerRoute, HostClass, MAX_APPROVAL_PRUNING_EVENTS, MAX_APPROVAL_THRESHOLD,
-    MAX_ASSIGNMENTS_PER_EVALUATION, MAX_CACHED_SESSIONS, MAX_CACHED_SESSIONS_PER_TENANT,
-    MAX_CATALOG_ITEMS_PER_PROJECTION, MAX_CHECKPOINT_AGE_SECS, MAX_DEVICE_GENERATION_FLOORS,
-    MAX_DEVICE_GENERATION_FLOORS_PER_TENANT, MAX_DISPATCH_PERMIT_TTL_SECS,
-    MAX_DYNAMIC_TAGS_PER_SESSION, MAX_GROUPS_PER_SESSION, MAX_HYDRATED_TENANTS,
-    MAX_IDENTIFIER_BYTES, MAX_OFFLINE_CACHE_TTL_SECS, MAX_REQUEST_TTL_SECS,
+    AssignmentIntent, AuthenticatedCaller, AuthenticatedMaintenanceCaller,
+    AuthorizedSelfServiceSigner, BatchRecoveryFailure, BatchRecoveryReport, CacheFloorCheckpoint,
+    CacheFloorRecord, CatalogItem, CheckpointAnchorCoordinate, CheckpointAnchorStore,
+    CompletionEvidenceSubmission, DenialSubmission, ExecutionActionAuthority, ExecutionContext,
+    ExecutionDispatchPermit, ExecutionRunnerRoute, HostClass, MAX_APPROVAL_PRUNING_EVENTS,
+    MAX_APPROVAL_THRESHOLD, MAX_ASSIGNMENTS_PER_EVALUATION, MAX_CACHED_SESSIONS,
+    MAX_CACHED_SESSIONS_PER_TENANT, MAX_CATALOG_ITEMS_PER_PROJECTION, MAX_CHECKPOINT_AGE_SECS,
+    MAX_DEVICE_GENERATION_FLOORS, MAX_DEVICE_GENERATION_FLOORS_PER_TENANT,
+    MAX_DISPATCH_PERMIT_TTL_SECS, MAX_DYNAMIC_TAGS_PER_SESSION, MAX_GROUPS_PER_SESSION,
+    MAX_HYDRATED_TENANTS, MAX_IDENTIFIER_BYTES, MAX_OFFLINE_CACHE_TTL_SECS, MAX_REQUEST_TTL_SECS,
     MAX_REQUESTS_PER_TENANT, MAX_REQUESTS_PER_USER, MAX_RESTART_UNKNOWN_CYCLES,
-    MAX_RETIRED_REQUEST_IDS_PER_TENANT, MAX_TEXT_BYTES, MAX_TOTAL_REQUESTS, OfflineCatalogCache,
-    PendingCacheAdmission, PermittedNextAction, PortalCatalogDiagnostic, PortalCatalogProjection,
-    PortalRequest, PortalRequestRepository, PortalRequestState, RecoveryClass, RepositoryLimits,
-    RequestActionAuthority, ScheduleWindow, SelfServiceCryptoContext, SelfServiceDenialCode,
-    SelfServiceError, SelfServiceSignerPurpose, SessionCacheLimits, SessionCacheStore,
-    SessionContext, SignedCacheFloorCheckpointEnvelope, SignedDispatchPermitEnvelope,
-    SignedOfflineCatalogCacheEnvelope, TargetKind, TargetScope, TransportAuthenticator,
-    TrustedCheckpointAnchor, VerifiedApprovalAttestation, VerifiedCacheFloorCheckpoint,
+    MAX_RETIRED_REQUEST_IDS_PER_TENANT, MAX_TEXT_BYTES, MAX_TOTAL_REQUESTS,
+    MAX_TOTAL_RETIRED_REQUEST_IDS, MAX_TRACKED_TENANTS, OfflineCatalogCache, PendingCacheAdmission,
+    PermittedNextAction, PortalCatalogDiagnostic, PortalCatalogProjection, PortalRequest,
+    PortalRequestRepository, PortalRequestState, ReclaimedTombstonesReport, RecoveryClass,
+    RepositoryLimits, RepositoryMaintenanceAuthenticator, RequestActionAuthority, ScheduleWindow,
+    SelfServiceCryptoContext, SelfServiceDenialCode, SelfServiceError, SelfServiceSignerPurpose,
+    SessionCacheLimits, SessionCacheStore, SessionContext, SignedCacheFloorCheckpointEnvelope,
+    SignedDispatchPermitEnvelope, SignedOfflineCatalogCacheEnvelope, TargetKind, TargetScope,
+    TombstoneReclamationAuthority, TransportAuthenticator, TrustedCheckpointAnchor, TrustedNow,
+    TrustedTimeSource, VerifiedApprovalAttestation, VerifiedCacheFloorCheckpoint,
     VerifiedCompletionEvidence, VerifiedDenialAttestation, VerifiedOfflineCatalogCache,
     encode_approval_attestation_payload, encode_cache_floor_checkpoint_payload,
     encode_completion_evidence_payload, encode_denial_attestation_payload,
@@ -65,6 +67,39 @@ impl TransportAuthenticator for TestTransportAuthenticator {
 
 fn auth_caller(principal: &PrincipalId) -> Result<AuthenticatedCaller<'_>, SelfServiceError> {
     AuthenticatedCaller::authenticate(&TestTransportAuthenticator, principal)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FixedTrustedClock(i64);
+
+impl TrustedTimeSource for FixedTrustedClock {
+    fn now_secs(&self) -> Result<i64, SelfServiceError> {
+        Ok(self.0)
+    }
+}
+
+fn trusted_now(secs: i64) -> Result<TrustedNow, SelfServiceError> {
+    TrustedNow::sample(&FixedTrustedClock(secs))
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct TestMaintenanceAuthenticator;
+
+impl RepositoryMaintenanceAuthenticator for TestMaintenanceAuthenticator {
+    type Proof = PrincipalId;
+
+    fn authenticate_maintenance<'a>(
+        &self,
+        proof: &'a Self::Proof,
+    ) -> Result<&'a PrincipalId, SelfServiceError> {
+        Ok(proof)
+    }
+}
+
+fn maint_caller(
+    principal: &PrincipalId,
+) -> Result<AuthenticatedMaintenanceCaller<'_>, SelfServiceError> {
+    AuthenticatedMaintenanceCaller::authenticate(&TestMaintenanceAuthenticator, principal)
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -373,6 +408,7 @@ fn tenant(raw: &str) -> Result<TenantId, Box<dyn std::error::Error>> {
     let canonical = match raw {
         "tenant-a" => "01960000-0000-7000-8000-000000000001",
         "tenant-b" => "01960000-0000-7000-8000-000000000002",
+        "tenant-c" => "01960000-0000-7000-8000-000000000003",
         "tenant-unknown" => "01960000-0000-7000-8000-000000000099",
         other => other,
     };
@@ -4120,7 +4156,13 @@ fn portal_request_repository_enforces_tenant_isolation_and_queues() -> TestResul
     // for terminal requests <= cutoff while leaving non-terminal requests untouched and returning
     // immutable audit receipts.
     assert_eq!(
-        repo.prune_terminal_before(&alice_a.tenant_id, auth_caller(&outsider)?, 2_000, &signers),
+        repo.prune_terminal_before(
+            &alice_a.tenant_id,
+            auth_caller(&outsider)?,
+            2_000,
+            trusted_now(2_000)?,
+            &signers
+        ),
         Err(SelfServiceError::UnauthorizedSigner)
     );
     assert_eq!(
@@ -4128,6 +4170,7 @@ fn portal_request_repository_enforces_tenant_isolation_and_queues() -> TestResul
             &alice_a.tenant_id,
             auth_caller(&charlie_approver)?,
             2_000,
+            trusted_now(2_000)?,
             &signers
         ),
         Err(SelfServiceError::UnauthorizedSigner)
@@ -4137,20 +4180,28 @@ fn portal_request_repository_enforces_tenant_isolation_and_queues() -> TestResul
             &tenant("01960000-0000-7000-8000-000000000098")?,
             auth_caller(&dispatch_id)?,
             2_000,
+            trusted_now(2_000)?,
             &signers
         ),
         Err(SelfServiceError::UnauthorizedSigner)
     );
     assert_eq!(repo.tenant_len(&alice_a.tenant_id), 2);
     assert!(
-        repo.prune_terminal_before(&tenant_unknown, auth_caller(&dispatch_id)?, 2_000, &signers)?
-            .is_empty()
+        repo.prune_terminal_before(
+            &tenant_unknown,
+            auth_caller(&dispatch_id)?,
+            2_000,
+            trusted_now(2_000)?,
+            &signers
+        )?
+        .is_empty()
     );
     assert!(
         repo.prune_terminal_before(
             &alice_a.tenant_id,
             auth_caller(&dispatch_id)?,
             1_599,
+            trusted_now(2_000)?,
             &signers
         )?
         .is_empty()
@@ -4162,6 +4213,7 @@ fn portal_request_repository_enforces_tenant_isolation_and_queues() -> TestResul
         &alice_a.tenant_id,
         auth_caller(&dispatch_id)?,
         1_600,
+        trusted_now(2_000)?,
         &signers,
     )?;
     assert_eq!(receipts.len(), 1);
@@ -4191,6 +4243,7 @@ fn portal_request_repository_enforces_tenant_isolation_and_queues() -> TestResul
         &alice_b.tenant_id,
         auth_caller(&dispatch_id)?,
         1_600,
+        trusted_now(2_000)?,
         &signers,
     )?;
     assert_eq!(b_receipts.len(), 1);
@@ -4527,6 +4580,7 @@ fn portal_request_repository_sorting_and_capacity_bounds() -> TestResult {
             max_requests_per_user: 0,
             max_requests_per_tenant: 10,
             max_total_requests: 20,
+            ..RepositoryLimits::default()
         })
         .err(),
         Some(SelfServiceError::InvalidField {
@@ -4538,6 +4592,7 @@ fn portal_request_repository_sorting_and_capacity_bounds() -> TestResult {
             max_requests_per_user: 11,
             max_requests_per_tenant: 10,
             max_total_requests: 20,
+            ..RepositoryLimits::default()
         })
         .err(),
         Some(SelfServiceError::InvalidField {
@@ -4549,6 +4604,7 @@ fn portal_request_repository_sorting_and_capacity_bounds() -> TestResult {
             max_requests_per_user: 5,
             max_requests_per_tenant: 21,
             max_total_requests: 20,
+            ..RepositoryLimits::default()
         })
         .err(),
         Some(SelfServiceError::InvalidField {
@@ -4560,10 +4616,83 @@ fn portal_request_repository_sorting_and_capacity_bounds() -> TestResult {
             max_requests_per_user: 5,
             max_requests_per_tenant: 10,
             max_total_requests: MAX_TOTAL_REQUESTS + 1,
+            ..RepositoryLimits::default()
         })
         .err(),
         Some(SelfServiceError::InvalidField {
             field: "repository_limits.max_total_requests"
+        })
+    );
+    assert_eq!(
+        PortalRequestRepository::with_limits(RepositoryLimits {
+            max_tracked_tenants: 0,
+            ..RepositoryLimits::default()
+        })
+        .err(),
+        Some(SelfServiceError::InvalidField {
+            field: "repository_limits.max_tracked_tenants"
+        })
+    );
+    assert_eq!(
+        PortalRequestRepository::with_limits(RepositoryLimits {
+            max_tracked_tenants: MAX_TRACKED_TENANTS + 1,
+            ..RepositoryLimits::default()
+        })
+        .err(),
+        Some(SelfServiceError::InvalidField {
+            field: "repository_limits.max_tracked_tenants"
+        })
+    );
+    assert_eq!(
+        PortalRequestRepository::with_limits(RepositoryLimits {
+            max_retired_per_tenant: 0,
+            ..RepositoryLimits::default()
+        })
+        .err(),
+        Some(SelfServiceError::InvalidField {
+            field: "repository_limits.max_retired_per_tenant"
+        })
+    );
+    assert_eq!(
+        PortalRequestRepository::with_limits(RepositoryLimits {
+            max_retired_per_tenant: MAX_RETIRED_REQUEST_IDS_PER_TENANT + 1,
+            ..RepositoryLimits::default()
+        })
+        .err(),
+        Some(SelfServiceError::InvalidField {
+            field: "repository_limits.max_retired_per_tenant"
+        })
+    );
+    assert_eq!(
+        PortalRequestRepository::with_limits(RepositoryLimits {
+            max_total_retired_request_ids: 0,
+            ..RepositoryLimits::default()
+        })
+        .err(),
+        Some(SelfServiceError::InvalidField {
+            field: "repository_limits.max_total_retired_request_ids"
+        })
+    );
+    assert_eq!(
+        PortalRequestRepository::with_limits(RepositoryLimits {
+            max_total_retired_request_ids: MAX_TOTAL_RETIRED_REQUEST_IDS + 1,
+            ..RepositoryLimits::default()
+        })
+        .err(),
+        Some(SelfServiceError::InvalidField {
+            field: "repository_limits.max_total_retired_request_ids"
+        })
+    );
+    assert_eq!(
+        PortalRequestRepository::with_limits(RepositoryLimits {
+            max_tracked_tenants: 3,
+            max_retired_per_tenant: 4,
+            max_total_retired_request_ids: 11,
+            ..RepositoryLimits::default()
+        })
+        .err(),
+        Some(SelfServiceError::InvalidField {
+            field: "repository_limits.max_total_retired_request_ids"
         })
     );
 
@@ -4571,12 +4700,27 @@ fn portal_request_repository_sorting_and_capacity_bounds() -> TestResult {
         max_requests_per_user: 2,
         max_requests_per_tenant: 3,
         max_total_requests: 4,
+        max_tracked_tenants: 3,
+        max_retired_per_tenant: 4,
+        max_total_retired_request_ids: 12,
     };
     let custom_repo = PortalRequestRepository::with_limits(custom_limits)?;
     assert_eq!(custom_repo.limits(), custom_limits);
     assert_eq!(
         RepositoryLimits::default().max_requests_per_user,
         MAX_REQUESTS_PER_USER
+    );
+    assert_eq!(
+        RepositoryLimits::default().max_tracked_tenants,
+        MAX_TRACKED_TENANTS
+    );
+    assert_eq!(
+        RepositoryLimits::default().max_retired_per_tenant,
+        MAX_RETIRED_REQUEST_IDS_PER_TENANT
+    );
+    assert_eq!(
+        RepositoryLimits::default().max_total_retired_request_ids,
+        MAX_TOTAL_RETIRED_REQUEST_IDS
     );
 
     let mut repo = PortalRequestRepository::new();
@@ -5817,12 +5961,18 @@ fn mutation_boundary_and_field_isolation_checks() -> TestResult {
         max_requests_per_user: 4,
         max_requests_per_tenant: 4,
         max_total_requests: 4,
+        max_tracked_tenants: 1,
+        max_retired_per_tenant: 1,
+        max_total_retired_request_ids: 1,
     };
     equal_limits.validate()?;
     let max_limits = RepositoryLimits {
         max_requests_per_user: MAX_REQUESTS_PER_USER,
         max_requests_per_tenant: MAX_REQUESTS_PER_TENANT,
         max_total_requests: MAX_TOTAL_REQUESTS,
+        max_tracked_tenants: MAX_TRACKED_TENANTS,
+        max_retired_per_tenant: MAX_RETIRED_REQUEST_IDS_PER_TENANT,
+        max_total_retired_request_ids: MAX_TOTAL_RETIRED_REQUEST_IDS,
     };
     max_limits.validate()?;
 
@@ -8688,11 +8838,22 @@ fn reconcile_abandoned_execution_transitions_stale_in_flight_requests_and_enable
 
     // Terminal requests reconciled above are now reclaimable via prune_terminal_before.
     assert_eq!(
-        repo.prune_terminal_before(&tenant_a, auth_caller(&outsider)?, 2_000, &signers),
+        repo.prune_terminal_before(
+            &tenant_a,
+            auth_caller(&outsider)?,
+            2_000,
+            trusted_now(2_000)?,
+            &signers
+        ),
         Err(SelfServiceError::UnauthorizedSigner)
     );
-    let receipts =
-        repo.prune_terminal_before(&tenant_a, auth_caller(&dispatch_id)?, 2_000, &signers)?;
+    let receipts = repo.prune_terminal_before(
+        &tenant_a,
+        auth_caller(&dispatch_id)?,
+        2_000,
+        trusted_now(2_000)?,
+        &signers,
+    )?;
     assert_eq!(receipts.len(), 4);
     assert_eq!(repo.tenant_len(&tenant_a), 2);
     Ok(())
@@ -13856,8 +14017,13 @@ fn repository_insert_enforces_fresh_submission_and_retired_id_tombstones_block_p
         txn.complete(&completion, 1_005, &signers)
     })?;
 
-    let receipts =
-        repo.prune_terminal_before(&tenant_a, auth_caller(&dispatch_id)?, 1_005, &signers)?;
+    let receipts = repo.prune_terminal_before(
+        &tenant_a,
+        auth_caller(&dispatch_id)?,
+        1_005,
+        trusted_now(1_005)?,
+        &signers,
+    )?;
     assert_eq!(receipts.len(), 1);
     assert_eq!(repo.total_len(), 0);
     assert_eq!(repo.tenant_len(&tenant_a), 0);
@@ -13902,20 +14068,25 @@ fn repository_insert_enforces_fresh_submission_and_retired_id_tombstones_block_p
     assert_eq!(repo.tenant_len(&tenant_b), 1);
     assert_eq!(repo.tenant_retired_len(&tenant_b), 0);
 
-    // 4. with_max_retired_per_tenant validates bounds, enforces per-tenant isolation, reclaims
-    //    expired tombstones automatically, and prunes deterministically up to remaining capacity.
+    // 4. RepositoryLimits validates retired-tombstone bounds, enforces per-tenant isolation,
+    //    reclaims expired tombstones at trusted wall-clock time, and prunes deterministically up
+    //    to remaining capacity.
     assert_eq!(
-        PortalRequestRepository::new()
-            .with_max_retired_per_tenant(0)
-            .err(),
+        PortalRequestRepository::with_limits(RepositoryLimits {
+            max_retired_per_tenant: 0,
+            ..RepositoryLimits::default()
+        })
+        .err(),
         Some(SelfServiceError::InvalidField {
             field: "repository_limits.max_retired_per_tenant"
         })
     );
     assert_eq!(
-        PortalRequestRepository::new()
-            .with_max_retired_per_tenant(MAX_RETIRED_REQUEST_IDS_PER_TENANT + 1)
-            .err(),
+        PortalRequestRepository::with_limits(RepositoryLimits {
+            max_retired_per_tenant: MAX_RETIRED_REQUEST_IDS_PER_TENANT + 1,
+            ..RepositoryLimits::default()
+        })
+        .err(),
         Some(SelfServiceError::InvalidField {
             field: "repository_limits.max_retired_per_tenant"
         })
@@ -13925,8 +14096,13 @@ fn repository_insert_enforces_fresh_submission_and_retired_id_tombstones_block_p
     // pruning at cutoff 1_020 (both eligible) prunes deterministically 1 request ("req-cap-a1")
     // up to remaining capacity and leaves "req-cap-a2" intact; a subsequent prune with 0 slots
     // remaining fails closed atomically without dropping "req-cap-a2".
-    let mut cap_repo = PortalRequestRepository::new().with_max_retired_per_tenant(1)?;
-    assert_eq!(cap_repo.max_retired_per_tenant(), 1);
+    let mut cap_repo = PortalRequestRepository::with_limits(RepositoryLimits {
+        max_tracked_tenants: 2,
+        max_retired_per_tenant: 1,
+        max_total_retired_request_ids: 2,
+        ..RepositoryLimits::default()
+    })?;
+    assert_eq!(cap_repo.limits().max_retired_per_tenant, 1);
     for id in ["req-cap-a1", "req-cap-a2"] {
         let r = PortalRequest::submit(
             id.to_owned(),
@@ -13947,24 +14123,30 @@ fn repository_insert_enforces_fresh_submission_and_retired_id_tombstones_block_p
             )
         })?;
     }
-    let pruned_first =
-        cap_repo.prune_terminal_before(&tenant_a, auth_caller(&dispatch_id)?, 1_020, &signers)?;
+    let pruned_first = cap_repo.prune_terminal_before(
+        &tenant_a,
+        auth_caller(&dispatch_id)?,
+        1_020,
+        trusted_now(1_020)?,
+        &signers,
+    )?;
     assert_eq!(pruned_first.len(), 1);
     assert_eq!(pruned_first[0].request_id, "req-cap-a1");
     assert_eq!(cap_repo.tenant_retired_len(&tenant_a), 1);
     assert_eq!(cap_repo.total_retired_len(), 1);
     assert_eq!(cap_repo.tenant_len(&tenant_a), 1);
-    // Attempting to lower retired ceiling below current retained count fails closed.
-    assert_eq!(
-        cap_repo.clone().with_max_retired_per_tenant(0).err(),
-        Some(SelfServiceError::InvalidField {
-            field: "repository_limits.max_retired_per_tenant"
-        })
-    );
+    assert_eq!(cap_repo.tracked_tenant_len(), 1);
+    assert_eq!(cap_repo.reserved_retired_capacity(), 1);
     // Pruning the 2nd terminal record in tenant_a while the 1st tombstone is still unexpired
     // (1_020 < expires_at_secs 4_600) fails closed with CapacityExceeded atomically.
     assert_eq!(
-        cap_repo.prune_terminal_before(&tenant_a, auth_caller(&dispatch_id)?, 1_020, &signers),
+        cap_repo.prune_terminal_before(
+            &tenant_a,
+            auth_caller(&dispatch_id)?,
+            1_020,
+            trusted_now(1_020)?,
+            &signers
+        ),
         Err(SelfServiceError::CapacityExceeded {
             resource: "repository.tenant_retired_request_ids",
             limit: 1,
@@ -13994,16 +14176,26 @@ fn repository_insert_enforces_fresh_submission_and_retired_id_tombstones_block_p
             1_010,
         )
     })?;
-    let pruned_b =
-        cap_repo.prune_terminal_before(&tenant_b, auth_caller(&dispatch_id)?, 1_010, &signers)?;
+    let pruned_b = cap_repo.prune_terminal_before(
+        &tenant_b,
+        auth_caller(&dispatch_id)?,
+        1_010,
+        trusted_now(1_020)?,
+        &signers,
+    )?;
     assert_eq!(pruned_b.len(), 1);
     assert_eq!(cap_repo.tenant_retired_len(&tenant_b), 1);
     assert_eq!(cap_repo.total_retired_len(), 2);
 
-    // Once cutoff reaches req-cap-a1's retirement horizon (expires_at_secs = 4_600), pruning
+    // Once trusted time reaches req-cap-a1's retirement horizon (expires_at_secs = 4_600), pruning
     // tenant_a automatically reclaims the expired tombstone and prunes req-cap-a2 cleanly!
-    let pruned_after_expiry =
-        cap_repo.prune_terminal_before(&tenant_a, auth_caller(&dispatch_id)?, 4_600, &signers)?;
+    let pruned_after_expiry = cap_repo.prune_terminal_before(
+        &tenant_a,
+        auth_caller(&dispatch_id)?,
+        4_600,
+        trusted_now(4_600)?,
+        &signers,
+    )?;
     assert_eq!(pruned_after_expiry.len(), 1);
     assert_eq!(pruned_after_expiry[0].request_id, "req-cap-a2");
     assert_eq!(cap_repo.tenant_len(&tenant_a), 0);
@@ -15379,7 +15571,12 @@ fn repository_retired_tombstones_enforce_expiry_boundaries_and_partial_pruning()
         ExecutionContext::User,
     )?;
 
-    let mut repo = PortalRequestRepository::new().with_max_retired_per_tenant(2)?;
+    let mut repo = PortalRequestRepository::with_limits(RepositoryLimits {
+        max_tracked_tenants: 2,
+        max_retired_per_tenant: 2,
+        max_total_retired_request_ids: 4,
+        ..RepositoryLimits::default()
+    })?;
     // Insert 3 requests with staggered expiries: 1_100, 1_200, 1_300.
     for (id, ttl) in [("req-e1", 100), ("req-e2", 200), ("req-e3", 300)] {
         let r = PortalRequest::submit(
@@ -15403,21 +15600,18 @@ fn repository_retired_tombstones_enforce_expiry_boundaries_and_partial_pruning()
     }
 
     // Partial prune up to capacity 2 deterministically prunes req-e1 and req-e2, leaving req-e3.
-    let first_batch =
-        repo.prune_terminal_before(&tenant_a, auth_caller(&dispatch_id)?, 1_010, &signers)?;
+    let first_batch = repo.prune_terminal_before(
+        &tenant_a,
+        auth_caller(&dispatch_id)?,
+        1_010,
+        trusted_now(1_010)?,
+        &signers,
+    )?;
     assert_eq!(first_batch.len(), 2);
     assert_eq!(first_batch[0].request_id, "req-e1");
     assert_eq!(first_batch[1].request_id, "req-e2");
     assert_eq!(repo.tenant_retired_len(&tenant_a), 2);
     assert_eq!(repo.tenant_len(&tenant_a), 1);
-
-    // Lowering max_retired_per_tenant below currently retained count (2 -> 1) fails closed.
-    assert_eq!(
-        repo.clone().with_max_retired_per_tenant(1).err(),
-        Some(SelfServiceError::InvalidField {
-            field: "repository_limits.max_retired_per_tenant"
-        })
-    );
 
     // At 1_099 (1 second before req-e1's retire_until_secs == 1_100), req-e1 is still retired:
     // insert fails with DuplicateRequestId and prune fails with CapacityExceeded.
@@ -15436,7 +15630,13 @@ fn repository_retired_tombstones_enforce_expiry_boundaries_and_partial_pruning()
         })
     );
     assert_eq!(
-        repo.prune_terminal_before(&tenant_a, auth_caller(&dispatch_id)?, 1_099, &signers),
+        repo.prune_terminal_before(
+            &tenant_a,
+            auth_caller(&dispatch_id)?,
+            1_099,
+            trusted_now(1_099)?,
+            &signers
+        ),
         Err(SelfServiceError::CapacityExceeded {
             resource: "repository.tenant_retired_request_ids",
             limit: 2,
@@ -15445,15 +15645,52 @@ fn repository_retired_tombstones_enforce_expiry_boundaries_and_partial_pruning()
 
     // At exact 1_100 (req-e1.retire_until_secs == 1_100), prune reclaims req-e1 (keeping req-e2
     // whose horizon is 1_200) and prunes req-e3 cleanly!
-    let second_batch =
-        repo.prune_terminal_before(&tenant_a, auth_caller(&dispatch_id)?, 1_100, &signers)?;
+    let second_batch = repo.prune_terminal_before(
+        &tenant_a,
+        auth_caller(&dispatch_id)?,
+        1_100,
+        trusted_now(1_100)?,
+        &signers,
+    )?;
     assert_eq!(second_batch.len(), 1);
     assert_eq!(second_batch[0].request_id, "req-e3");
     assert_eq!(repo.tenant_len(&tenant_a), 0);
     assert_eq!(repo.tenant_retired_len(&tenant_a), 2);
+    assert_eq!(repo.last_trusted_now_secs(), Some(1_100));
 
-    // At exact 1_200, inserting a fresh request with req-e2 reclaims req-e2 (and retains req-e3
-    // whose horizon is 1_300).
+    // While the repository's trusted clock is still 1_100 (< 1_200), a caller cannot bypass
+    // req-e2's unexpired tombstone by supplying a future-dated created_at_secs = 1_200.
+    let future_forged_e2 = PortalRequest::submit(
+        "req-e2".to_owned(),
+        &session_a,
+        &item_a,
+        std::slice::from_ref(&asgn_a),
+        1_200,
+        100,
+    )?;
+    assert_eq!(
+        repo.insert(future_forged_e2),
+        Err(SelfServiceError::DuplicateRequestId {
+            request_id: "req-e2".to_owned()
+        })
+    );
+    assert_eq!(repo.tenant_retired_len(&tenant_a), 2);
+
+    // Once trusted wall-clock time reaches exact 1_200, reclaiming expired tombstones frees req-e2
+    // while retaining req-e3 (horizon 1_300), and inserting fresh req-e2 succeeds.
+    let maint_id = principal("svc-maintenance")?;
+    let reclaimed = repo.reclaim_expired_tombstones(
+        TombstoneReclamationAuthority::RepositoryMaintenance(maint_caller(&maint_id)?),
+        trusted_now(1_200)?,
+    )?;
+    assert_eq!(
+        reclaimed,
+        ReclaimedTombstonesReport {
+            reclaimed_tombstones: 1,
+            reclaimed_retired_partitions: 0,
+        }
+    );
+    assert_eq!(repo.tenant_retired_len(&tenant_a), 1);
     let fresh_e2 = PortalRequest::submit(
         "req-e2".to_owned(),
         &session_a,
@@ -15465,5 +15702,404 @@ fn repository_retired_tombstones_enforce_expiry_boundaries_and_partial_pruning()
     repo.insert(fresh_e2)?;
     assert_eq!(repo.tenant_retired_len(&tenant_a), 1);
     assert_eq!(repo.tenant_len(&tenant_a), 1);
+    Ok(())
+}
+
+#[test]
+fn repository_bounds_cross_tenant_tombstones_reserves_budgets_and_separates_trusted_now()
+-> TestResult {
+    let tenant_a = tenant("tenant-a")?;
+    let tenant_b = tenant("tenant-b")?;
+    let tenant_c = tenant("tenant-c")?;
+    let alice = principal("alice-cap")?;
+    let bob = principal("bob-cap")?;
+    let carol = principal("carol-cap")?;
+    let dispatch_id = principal("dispatch-cap")?;
+    let outsider = principal("outsider-cap")?;
+    let maint_id = principal("svc-repo-maint")?;
+    let dispatch_keys = signer_keys("cap-dispatch", 0x71);
+
+    let signers = [
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &dispatch_id,
+            purpose: SelfServiceSignerPurpose::ExecutionDispatchAuthority,
+            device_id: None,
+            trusted_keys: &dispatch_keys,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_b,
+            principal_id: &dispatch_id,
+            purpose: SelfServiceSignerPurpose::ExecutionDispatchAuthority,
+            device_id: None,
+            trusted_keys: &dispatch_keys,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_c,
+            principal_id: &dispatch_id,
+            purpose: SelfServiceSignerPurpose::ExecutionDispatchAuthority,
+            device_id: None,
+            trusted_keys: &dispatch_keys,
+        },
+    ];
+    let signers_only_a = &signers[..1];
+
+    let session_a = sample_session(
+        "tenant-a",
+        "alice-cap",
+        "dev-cap-a",
+        "sess-cap-a",
+        HostClass::SingleUserWorkstation,
+    )?;
+    let session_b = sample_session(
+        "tenant-b",
+        "bob-cap",
+        "dev-cap-b",
+        "sess-cap-b",
+        HostClass::SingleUserWorkstation,
+    )?;
+    let session_c = sample_session(
+        "tenant-c",
+        "carol-cap",
+        "dev-cap-c",
+        "sess-cap-c",
+        HostClass::SingleUserWorkstation,
+    )?;
+    let item_a = sample_item("tenant-a", "app-cap-a")?;
+    let item_b = sample_item("tenant-b", "app-cap-b")?;
+    let item_c = sample_item("tenant-c", "app-cap-c")?;
+    let asgn_a = sample_assignment(
+        "asgn-cap-a",
+        "tenant-a",
+        "app-cap-a",
+        TargetKind::User(alice),
+        AssignmentIntent::Available,
+        ExecutionContext::User,
+    )?;
+    let asgn_b = sample_assignment(
+        "asgn-cap-b",
+        "tenant-b",
+        "app-cap-b",
+        TargetKind::User(bob),
+        AssignmentIntent::Available,
+        ExecutionContext::User,
+    )?;
+    let asgn_c = sample_assignment(
+        "asgn-cap-c",
+        "tenant-c",
+        "app-cap-c",
+        TargetKind::User(carol),
+        AssignmentIntent::Available,
+        ExecutionContext::User,
+    )?;
+
+    // Configure exact multi-tenant tombstone reservation:
+    // 2 tracked tenants * 2 retired per tenant = 4 total retired tombstones.
+    let limits = RepositoryLimits {
+        max_requests_per_user: 8,
+        max_requests_per_tenant: 8,
+        max_total_requests: 16,
+        max_tracked_tenants: 2,
+        max_retired_per_tenant: 2,
+        max_total_retired_request_ids: 4,
+    };
+    let mut repo = PortalRequestRepository::with_limits(limits)?;
+
+    // 1. Admit Tenant A and Tenant B (exact max_tracked_tenants = 2 ceiling).
+    for (id, ttl) in [("req-a1", 200), ("req-a2", 300), ("req-a3", 400)] {
+        let r = PortalRequest::submit(
+            id.to_owned(),
+            &session_a,
+            &item_a,
+            std::slice::from_ref(&asgn_a),
+            1_000,
+            ttl,
+        )?;
+        repo.insert(r)?;
+        repo.update_request(&tenant_a, id, |txn| {
+            txn.cancel(
+                RequestActionAuthority::DispatchAuthority {
+                    caller: auth_caller(&dispatch_id)?,
+                    authorized_signers: &signers,
+                },
+                1_010,
+            )
+        })?;
+    }
+    for (id, ttl) in [("req-b1", 500), ("req-b2", 600)] {
+        let r = PortalRequest::submit(
+            id.to_owned(),
+            &session_b,
+            &item_b,
+            std::slice::from_ref(&asgn_b),
+            1_000,
+            ttl,
+        )?;
+        repo.insert(r)?;
+        repo.update_request(&tenant_b, id, |txn| {
+            txn.cancel(
+                RequestActionAuthority::DispatchAuthority {
+                    caller: auth_caller(&dispatch_id)?,
+                    authorized_signers: &signers,
+                },
+                1_010,
+            )
+        })?;
+    }
+    assert_eq!(repo.tracked_tenant_len(), 2);
+    assert_eq!(repo.reserved_retired_capacity(), 4);
+
+    // 2. Ceiling + 1 on tracked tenants: Tenant C is rejected atomically without mutating state.
+    let req_c1 = PortalRequest::submit(
+        "req-c1".to_owned(),
+        &session_c,
+        &item_c,
+        std::slice::from_ref(&asgn_c),
+        1_000,
+        200,
+    )?;
+    assert_eq!(
+        repo.insert(req_c1.clone()),
+        Err(SelfServiceError::CapacityExceeded {
+            resource: "repository.tracked_tenants",
+            limit: 2,
+        })
+    );
+    assert_eq!(repo.tracked_tenant_len(), 2);
+    assert_eq!(repo.total_len(), 5);
+    assert_eq!(repo.tenant_len(&tenant_c), 0);
+
+    // 3. Far-future cutoff rejection: cutoff = i64::MAX or now + 1 fails closed without advancing
+    //    the trusted clock, pruning requests, or reclaiming tombstones.
+    assert_eq!(
+        repo.prune_terminal_before(
+            &tenant_a,
+            auth_caller(&dispatch_id)?,
+            i64::MAX,
+            trusted_now(1_050)?,
+            &signers,
+        ),
+        Err(SelfServiceError::InvalidField {
+            field: "repository.prune_cutoff_in_future",
+        })
+    );
+    assert_eq!(
+        repo.prune_terminal_before(
+            &tenant_a,
+            auth_caller(&dispatch_id)?,
+            1_051,
+            trusted_now(1_050)?,
+            &signers,
+        ),
+        Err(SelfServiceError::InvalidField {
+            field: "repository.prune_cutoff_in_future",
+        })
+    );
+    assert_eq!(repo.last_trusted_now_secs(), None);
+    assert_eq!(repo.total_len(), 5);
+    assert_eq!(repo.total_retired_len(), 0);
+
+    // 4. Tenant A churns to 100% of its reserved per-tenant tombstone budget (2/2), hitting
+    //    CapacityExceeded on its 3rd terminal request.
+    let pruned_a = repo.prune_terminal_before(
+        &tenant_a,
+        auth_caller(&dispatch_id)?,
+        1_010,
+        trusted_now(1_050)?,
+        &signers,
+    )?;
+    assert_eq!(pruned_a.len(), 2);
+    assert_eq!(repo.tenant_retired_len(&tenant_a), 2);
+    assert_eq!(repo.total_retired_len(), 2);
+    assert_eq!(repo.last_trusted_now_secs(), Some(1_050));
+
+    assert_eq!(
+        repo.prune_terminal_before(
+            &tenant_a,
+            auth_caller(&dispatch_id)?,
+            1_010,
+            trusted_now(1_060)?,
+            &signers,
+        ),
+        Err(SelfServiceError::CapacityExceeded {
+            resource: "repository.tenant_retired_request_ids",
+            limit: 2,
+        })
+    );
+    // Atomic failure left last_trusted_now_secs and active/retired counts completely untouched.
+    assert_eq!(repo.last_trusted_now_secs(), Some(1_050));
+    assert_eq!(repo.tenant_len(&tenant_a), 1);
+
+    // 5. Far-future cutoff on Tenant A after tombstones exist STILL rejects and keeps tombstones
+    //    intact, blocking ID reuse of req-a1.
+    assert_eq!(
+        repo.prune_terminal_before(
+            &tenant_a,
+            auth_caller(&dispatch_id)?,
+            i64::MAX,
+            trusted_now(1_060)?,
+            &signers,
+        ),
+        Err(SelfServiceError::InvalidField {
+            field: "repository.prune_cutoff_in_future",
+        })
+    );
+    let replay_a1 = PortalRequest::submit(
+        "req-a1".to_owned(),
+        &session_a,
+        &item_a,
+        std::slice::from_ref(&asgn_a),
+        1_060,
+        200,
+    )?;
+    assert_eq!(
+        repo.insert(replay_a1),
+        Err(SelfServiceError::DuplicateRequestId {
+            request_id: "req-a1".to_owned(),
+        })
+    );
+
+    // 6. Reserved per-tenant budget guarantee: Tenant A saturating its budget (2/2) NEVER blocks
+    //    admitted Tenant B from pruning its full reserved budget (2/2), reaching exact global
+    //    ceiling 4/4!
+    let pruned_b = repo.prune_terminal_before(
+        &tenant_b,
+        auth_caller(&dispatch_id)?,
+        1_010,
+        trusted_now(1_060)?,
+        &signers,
+    )?;
+    assert_eq!(pruned_b.len(), 2);
+    assert_eq!(repo.tenant_len(&tenant_b), 0);
+    assert_eq!(repo.tenant_retired_len(&tenant_b), 2);
+    assert_eq!(repo.total_retired_len(), 4);
+    assert_eq!(repo.tracked_tenant_len(), 2);
+
+    // Even with 0 active requests in Tenant B, Tenant B is still tracked because of its 2
+    // unexpired tombstones, so cross-tenant churn into Tenant C remains bounded and rejected!
+    assert_eq!(
+        repo.insert(req_c1.clone()),
+        Err(SelfServiceError::CapacityExceeded {
+            resource: "repository.tracked_tenants",
+            limit: 2,
+        })
+    );
+
+    // 7. Clock rollback protection: both prune_terminal_before and reclaim_expired_tombstones
+    //    reject now < last_trusted_now_secs (1_059 < 1_060) atomically.
+    assert_eq!(
+        repo.prune_terminal_before(
+            &tenant_a,
+            auth_caller(&dispatch_id)?,
+            1_059,
+            trusted_now(1_059)?,
+            &signers,
+        ),
+        Err(SelfServiceError::InvalidField {
+            field: "repository.clock_rollback",
+        })
+    );
+    assert_eq!(
+        repo.reclaim_expired_tombstones(
+            TombstoneReclamationAuthority::RepositoryMaintenance(maint_caller(&maint_id)?),
+            trusted_now(1_059)?,
+        ),
+        Err(SelfServiceError::InvalidField {
+            field: "repository.clock_rollback",
+        })
+    );
+    assert_eq!(repo.last_trusted_now_secs(), Some(1_060));
+    assert_eq!(repo.total_retired_len(), 4);
+
+    // 8. Independent per-tenant TenantDispatch reclamation validation:
+    //    - empty tenants list rejected
+    //    - partial authorization (authorized for tenant_a, unauthorized for tenant_b) fails
+    //      atomically with zero tombstones reclaimed even at now = 1_300 (past tenant_a expiry!)
+    //    - unauthorized caller rejected
+    assert_eq!(
+        repo.reclaim_expired_tombstones(
+            TombstoneReclamationAuthority::TenantDispatch {
+                caller: auth_caller(&dispatch_id)?,
+                tenants: &[],
+                authorized_signers: &signers,
+            },
+            trusted_now(1_300)?,
+        ),
+        Err(SelfServiceError::InvalidField {
+            field: "reclaim.tenants",
+        })
+    );
+    assert_eq!(
+        repo.reclaim_expired_tombstones(
+            TombstoneReclamationAuthority::TenantDispatch {
+                caller: auth_caller(&dispatch_id)?,
+                tenants: &[tenant_a.clone(), tenant_b.clone()],
+                authorized_signers: signers_only_a,
+            },
+            trusted_now(1_300)?,
+        ),
+        Err(SelfServiceError::UnauthorizedSigner)
+    );
+    assert_eq!(
+        repo.reclaim_expired_tombstones(
+            TombstoneReclamationAuthority::TenantDispatch {
+                caller: auth_caller(&outsider)?,
+                tenants: std::slice::from_ref(&tenant_a),
+                authorized_signers: &signers,
+            },
+            trusted_now(1_300)?,
+        ),
+        Err(SelfServiceError::UnauthorizedSigner)
+    );
+    assert_eq!(repo.total_retired_len(), 4);
+    assert_eq!(repo.last_trusted_now_secs(), Some(1_060));
+
+    // 9. Authorized TenantDispatch reclamation at trusted now = 1_200 reclaims ONLY req-a1
+    //    (retire_until 1_200 <= 1_200), keeping req-a2 (1_300) and Tenant B's tombstones
+    //    (1_500, 1_600) completely intact! Duplicate tenant IDs in `tenants` are deduplicated.
+    let partial_reclaim = repo.reclaim_expired_tombstones(
+        TombstoneReclamationAuthority::TenantDispatch {
+            caller: auth_caller(&dispatch_id)?,
+            tenants: &[tenant_a.clone(), tenant_a.clone(), tenant_b.clone()],
+            authorized_signers: &signers,
+        },
+        trusted_now(1_200)?,
+    )?;
+    assert_eq!(
+        partial_reclaim,
+        ReclaimedTombstonesReport {
+            reclaimed_tombstones: 1,
+            reclaimed_retired_partitions: 0,
+        }
+    );
+    assert_eq!(repo.tenant_retired_len(&tenant_a), 1);
+    assert_eq!(repo.tenant_retired_len(&tenant_b), 2);
+    assert_eq!(repo.total_retired_len(), 3);
+    assert_eq!(repo.tracked_tenant_len(), 2);
+
+    // 10. RepositoryMaintenance reclamation at trusted now = 1_600 sweeps all expired tombstones
+    //     across Tenant A (req-a2 @ 1_300) and Tenant B (req-b1 @ 1_500, req-b2 @ 1_600),
+    //     vacates both retired partitions, leaves Tenant A's active request req-a3 untouched,
+    //     frees Tenant B's tracked-tenant slot, and admits Tenant C cleanly!
+    let full_reclaim = repo.reclaim_expired_tombstones(
+        TombstoneReclamationAuthority::RepositoryMaintenance(maint_caller(&maint_id)?),
+        trusted_now(1_600)?,
+    )?;
+    assert_eq!(
+        full_reclaim,
+        ReclaimedTombstonesReport {
+            reclaimed_tombstones: 3,
+            reclaimed_retired_partitions: 2,
+        }
+    );
+    assert_eq!(repo.total_retired_len(), 0);
+    assert_eq!(repo.tenant_len(&tenant_a), 1);
+    assert_eq!(repo.tenant_len(&tenant_b), 0);
+    assert_eq!(repo.tracked_tenant_len(), 1);
+
+    // Tenant C can now be admitted into the freed tracked-tenant slot!
+    repo.insert(req_c1)?;
+    assert_eq!(repo.tracked_tenant_len(), 2);
+    assert_eq!(repo.tenant_len(&tenant_c), 1);
     Ok(())
 }

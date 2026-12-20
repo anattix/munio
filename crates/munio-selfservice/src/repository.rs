@@ -1,7 +1,7 @@
 //! Tenant-isolated, per-user-bounded in-memory repository for Self-Service Portal requests.
 
 use alloc::borrow::ToOwned;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -9,8 +9,8 @@ use munio_contracts::digest::Sha256Digest;
 use munio_contracts::ids::{PrincipalId, TenantId};
 
 use crate::crypto::{
-    AuthenticatedCaller, AuthorizedSelfServiceSigner, SelfServiceCryptoContext,
-    SelfServiceSignerPurpose, lookup_authorized_signer,
+    AuthenticatedCaller, AuthenticatedMaintenanceCaller, AuthorizedSelfServiceSigner,
+    SelfServiceCryptoContext, SelfServiceSignerPurpose, TrustedNow, lookup_authorized_signer,
 };
 use crate::error::SelfServiceError;
 use crate::model::{
@@ -32,14 +32,24 @@ pub const MAX_REQUESTS_PER_TENANT: usize = 4_096;
 /// [`PortalRequestRepository`].
 pub const MAX_TOTAL_REQUESTS: usize = 16_384;
 
-/// Default maximum number of active (unexpired) pruned terminal request-identifier tombstones
-/// retained per tenant in [`PortalRequestRepository`] to prevent post-prune re-insertion or
-/// replay while the original request's replay window remains open.
+/// Default and maximum number of distinct tenants simultaneously tracked (holding active requests
+/// and/or retained retired-request tombstones) in [`PortalRequestRepository`].
+pub const MAX_TRACKED_TENANTS: usize = 64;
+
+/// Default and maximum number of active (unexpired) pruned terminal request-identifier tombstones
+/// reserved per tracked tenant in [`PortalRequestRepository`] to prevent post-prune re-insertion
+/// or replay while the original request's replay window remains open.
 ///
-/// Tombstones are strictly time-bounded (`max(request.expires_at_secs(), request.updated_at_secs())`)
-/// and partitioned strictly per tenant so churn in one tenant can never starve or block pruning in
-/// another tenant.
-pub const MAX_RETIRED_REQUEST_IDS_PER_TENANT: usize = 65_536;
+/// Each admitted tenant reserves its full `max_retired_per_tenant` budget within
+/// `max_total_retired_request_ids` so churn in one tenant can never prevent another admitted
+/// tenant from pruning.
+pub const MAX_RETIRED_REQUEST_IDS_PER_TENANT: usize = 4_096;
+
+/// Default and maximum total number of retired terminal request-identifier tombstones retained
+/// across all tracked tenants in [`PortalRequestRepository`]
+/// (`MAX_TRACKED_TENANTS * MAX_RETIRED_REQUEST_IDS_PER_TENANT`).
+pub const MAX_TOTAL_RETIRED_REQUEST_IDS: usize =
+    MAX_TRACKED_TENANTS * MAX_RETIRED_REQUEST_IDS_PER_TENANT;
 
 /// Configurable capacity limits enforced by [`PortalRequestRepository`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +60,15 @@ pub struct RepositoryLimits {
     pub max_requests_per_tenant: usize,
     /// Maximum total active and retained requests across all tenants.
     pub max_total_requests: usize,
+    /// Maximum distinct tenants simultaneously tracked (active requests and/or retained
+    /// retired-request tombstones) across the repository.
+    pub max_tracked_tenants: usize,
+    /// Reserved per-tenant ceiling for retained retired-request tombstones.
+    pub max_retired_per_tenant: usize,
+    /// Repository-wide ceiling for retained retired-request tombstones across all tracked
+    /// tenants. Must be at least `max_tracked_tenants * max_retired_per_tenant` so every admitted
+    /// tenant retains its full reserved per-tenant pruning budget.
+    pub max_total_retired_request_ids: usize,
 }
 
 impl Default for RepositoryLimits {
@@ -58,17 +77,22 @@ impl Default for RepositoryLimits {
             max_requests_per_user: MAX_REQUESTS_PER_USER,
             max_requests_per_tenant: MAX_REQUESTS_PER_TENANT,
             max_total_requests: MAX_TOTAL_REQUESTS,
+            max_tracked_tenants: MAX_TRACKED_TENANTS,
+            max_retired_per_tenant: MAX_RETIRED_REQUEST_IDS_PER_TENANT,
+            max_total_retired_request_ids: MAX_TOTAL_RETIRED_REQUEST_IDS,
         }
     }
 }
 
 impl RepositoryLimits {
-    /// Validate that all repository capacity ceilings are positive, ordered, and within global
-    /// upper bounds.
+    /// Validate that all repository capacity ceilings are positive, ordered, within global upper
+    /// bounds, and reserve each admitted tenant's full per-tenant tombstone budget within
+    /// `max_total_retired_request_ids`.
     ///
     /// # Errors
     ///
-    /// Returns [`SelfServiceError::InvalidField`] if any limit is zero or inconsistent.
+    /// Returns [`SelfServiceError::InvalidField`] if any limit is zero, exceeds its global upper
+    /// bound, or fails cross-field reservation invariants.
     pub const fn validate(self) -> Result<(), SelfServiceError> {
         if self.max_requests_per_user == 0
             || self.max_requests_per_user > self.max_requests_per_tenant
@@ -87,8 +111,73 @@ impl RepositoryLimits {
                 field: "repository_limits.max_total_requests",
             });
         }
+        if self.max_tracked_tenants == 0 || self.max_tracked_tenants > MAX_TRACKED_TENANTS {
+            return Err(SelfServiceError::InvalidField {
+                field: "repository_limits.max_tracked_tenants",
+            });
+        }
+        if self.max_retired_per_tenant == 0
+            || self.max_retired_per_tenant > MAX_RETIRED_REQUEST_IDS_PER_TENANT
+        {
+            return Err(SelfServiceError::InvalidField {
+                field: "repository_limits.max_retired_per_tenant",
+            });
+        }
+        if self.max_total_retired_request_ids == 0
+            || self.max_total_retired_request_ids > MAX_TOTAL_RETIRED_REQUEST_IDS
+        {
+            return Err(SelfServiceError::InvalidField {
+                field: "repository_limits.max_total_retired_request_ids",
+            });
+        }
+        let Some(reserved_total) = self
+            .max_tracked_tenants
+            .checked_mul(self.max_retired_per_tenant)
+        else {
+            return Err(SelfServiceError::InvalidField {
+                field: "repository_limits.max_total_retired_request_ids",
+            });
+        };
+        if reserved_total > self.max_total_retired_request_ids {
+            return Err(SelfServiceError::InvalidField {
+                field: "repository_limits.max_total_retired_request_ids",
+            });
+        }
         Ok(())
     }
+}
+
+/// Authority scope authorizing trusted-time reclamation of expired retired-request tombstones via
+/// [`PortalRequestRepository::reclaim_expired_tombstones`].
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub enum TombstoneReclamationAuthority<'a> {
+    /// Repository-wide maintenance identity authenticated through a trusted
+    /// [`crate::crypto::RepositoryMaintenanceAuthenticator`]. Reclaims expired tombstones across
+    /// all tracked tenants while leaving active requests and unexpired tombstones untouched.
+    RepositoryMaintenance(AuthenticatedMaintenanceCaller<'a>),
+    /// Independent per-tenant authorization: `caller` must be uniquely enrolled as
+    /// [`SelfServiceSignerPurpose::ExecutionDispatchAuthority`] in `authorized_signers` for every
+    /// tenant listed in `tenants`. Authorization is verified atomically across all listed tenants
+    /// before any reclamation or clock-floor update occurs.
+    TenantDispatch {
+        /// Authenticated caller principal.
+        caller: AuthenticatedCaller<'a>,
+        /// Non-empty list of tenants whose expired tombstones are targeted for reclamation.
+        tenants: &'a [TenantId],
+        /// Authorized signer roster covering every tenant in `tenants`.
+        authorized_signers: &'a [AuthorizedSelfServiceSigner<'a>],
+    },
+}
+
+/// Summary of expired tombstones and vacated tenant tombstone partitions reclaimed by
+/// [`PortalRequestRepository::reclaim_expired_tombstones`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReclaimedTombstonesReport {
+    /// Number of expired retired-request tombstones removed.
+    pub reclaimed_tombstones: usize,
+    /// Number of tenant retired-tombstone partitions that became empty and were removed.
+    pub reclaimed_retired_partitions: usize,
 }
 
 /// Minimal pending-approval summary surfaced to an authorized independent tenant approver.
@@ -505,7 +594,7 @@ pub struct PortalRequestRepository {
     total_count: usize,
     retired_by_tenant: BTreeMap<TenantId, BTreeMap<String, i64>>,
     total_retired_count: usize,
-    max_retired_per_tenant: usize,
+    last_trusted_now_secs: Option<i64>,
     limits: RepositoryLimits,
 }
 
@@ -524,11 +613,14 @@ impl PortalRequestRepository {
             total_count: 0,
             retired_by_tenant: BTreeMap::new(),
             total_retired_count: 0,
-            max_retired_per_tenant: MAX_RETIRED_REQUEST_IDS_PER_TENANT,
+            last_trusted_now_secs: None,
             limits: RepositoryLimits {
                 max_requests_per_user: MAX_REQUESTS_PER_USER,
                 max_requests_per_tenant: MAX_REQUESTS_PER_TENANT,
                 max_total_requests: MAX_TOTAL_REQUESTS,
+                max_tracked_tenants: MAX_TRACKED_TENANTS,
+                max_retired_per_tenant: MAX_RETIRED_REQUEST_IDS_PER_TENANT,
+                max_total_retired_request_ids: MAX_TOTAL_RETIRED_REQUEST_IDS,
             },
         }
     }
@@ -537,7 +629,8 @@ impl PortalRequestRepository {
     ///
     /// # Errors
     ///
-    /// Returns [`SelfServiceError::InvalidField`] if `limits` are zero or inconsistent.
+    /// Returns [`SelfServiceError::InvalidField`] if `limits` are zero, exceed upper bounds, or
+    /// fail cross-field reservation invariants.
     pub fn with_limits(limits: RepositoryLimits) -> Result<Self, SelfServiceError> {
         limits.validate()?;
         Ok(Self {
@@ -545,49 +638,9 @@ impl PortalRequestRepository {
             total_count: 0,
             retired_by_tenant: BTreeMap::new(),
             total_retired_count: 0,
-            max_retired_per_tenant: MAX_RETIRED_REQUEST_IDS_PER_TENANT,
+            last_trusted_now_secs: None,
             limits,
         })
-    }
-
-    /// Override the per-tenant ceiling for active (unexpired) retired-request tombstones.
-    ///
-    /// Tombstone budgets are strictly per-tenant (no shared cross-tenant global tombstone cap) so
-    /// churn in one tenant can never block pruning in another tenant.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SelfServiceError::InvalidField`] if `max_retired_per_tenant` is zero, exceeds
-    /// [`MAX_RETIRED_REQUEST_IDS_PER_TENANT`], or falls below any tenant's currently retained
-    /// retired-ID count.
-    pub fn with_max_retired_per_tenant(
-        mut self,
-        max_retired_per_tenant: usize,
-    ) -> Result<Self, SelfServiceError> {
-        if max_retired_per_tenant == 0
-            || max_retired_per_tenant > MAX_RETIRED_REQUEST_IDS_PER_TENANT
-        {
-            return Err(SelfServiceError::InvalidField {
-                field: "repository_limits.max_retired_per_tenant",
-            });
-        }
-        if self
-            .retired_by_tenant
-            .values()
-            .any(|retired| retired.len() > max_retired_per_tenant)
-        {
-            return Err(SelfServiceError::InvalidField {
-                field: "repository_limits.max_retired_per_tenant",
-            });
-        }
-        self.max_retired_per_tenant = max_retired_per_tenant;
-        Ok(self)
-    }
-
-    /// Return the configured per-tenant retired-request tombstone ceiling.
-    #[must_use]
-    pub const fn max_retired_per_tenant(&self) -> usize {
-        self.max_retired_per_tenant
     }
 
     /// Return the configured capacity limits.
@@ -607,6 +660,34 @@ impl PortalRequestRepository {
     #[must_use]
     pub const fn total_retired_len(&self) -> usize {
         self.total_retired_count
+    }
+
+    /// Return the number of distinct tenants currently tracked by the repository (holding at least
+    /// one active request or retained retired-request tombstone).
+    #[must_use]
+    pub fn tracked_tenant_len(&self) -> usize {
+        let mut count = self.by_tenant.len();
+        for tenant_id in self.retired_by_tenant.keys() {
+            if !self.by_tenant.contains_key(tenant_id) {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+
+    /// Return the total retired-request tombstone slots currently reserved across all tracked
+    /// tenants (`tracked_tenant_len() * limits().max_retired_per_tenant`).
+    #[must_use]
+    pub fn reserved_retired_capacity(&self) -> usize {
+        self.tracked_tenant_len()
+            .saturating_mul(self.limits.max_retired_per_tenant)
+    }
+
+    /// Return the highest trusted wall-clock timestamp observed by repository pruning or
+    /// tombstone reclamation operations.
+    #[must_use]
+    pub const fn last_trusted_now_secs(&self) -> Option<i64> {
+        self.last_trusted_now_secs
     }
 
     /// Return the number of pruned request-identifier tombstones retained within `tenant_id`.
@@ -634,19 +715,51 @@ impl PortalRequestRepository {
         })
     }
 
+    fn check_trusted_now_not_rolled_back(&self, now: TrustedNow) -> Result<i64, SelfServiceError> {
+        let now_secs = now.secs();
+        if self
+            .last_trusted_now_secs
+            .is_some_and(|prev| now_secs < prev)
+        {
+            return Err(SelfServiceError::InvalidField {
+                field: "repository.clock_rollback",
+            });
+        }
+        Ok(now_secs)
+    }
+
+    fn reclaim_expired_for_tenant(&mut self, tenant_id: &TenantId, now_secs: i64) -> (usize, bool) {
+        let Some(retired) = self.retired_by_tenant.get_mut(tenant_id) else {
+            return (0, false);
+        };
+        let before = retired.len();
+        retired.retain(|_, retire_until_secs| *retire_until_secs > now_secs);
+        let reclaimed = before.saturating_sub(retired.len());
+        self.total_retired_count = self.total_retired_count.saturating_sub(reclaimed);
+        if retired.is_empty() {
+            let _ = self.retired_by_tenant.remove(tenant_id);
+            (reclaimed, true)
+        } else {
+            (reclaimed, false)
+        }
+    }
+
     /// Insert a freshly submitted [`PortalRequest`] into its owning tenant partition.
     ///
     /// Enforces fresh initial submission invariants (blocking insertion of mutated, in-flight, or
-    /// cloned requests), rejects active and previously pruned request identifiers, and enforces
-    /// global, per-tenant, and per-user capacity limits with checked arithmetic.
+    /// cloned requests), rejects active and unexpired retired request identifiers, enforces
+    /// tracked-tenant admission bounds (reserving each admitted tenant's per-tenant tombstone
+    /// budget within `max_total_retired_request_ids`), and enforces global, per-tenant, and
+    /// per-user request capacity limits atomically before any mutation.
     ///
     /// # Errors
     ///
     /// Returns [`SelfServiceError::InvalidField`] (`repository.request_not_fresh`) if `request`
     /// is not in the untouched initial state produced by [`PortalRequest::submit`],
-    /// [`SelfServiceError::DuplicateRequestId`] if `request_id` already exists or was previously
-    /// pruned in the same tenant, or [`SelfServiceError::CapacityExceeded`] if per-user,
-    /// per-tenant, or global capacity limits would be exceeded.
+    /// [`SelfServiceError::DuplicateRequestId`] if `request_id` already exists or is covered by a
+    /// retained tombstone that has not yet expired under the repository's trusted clock, or
+    /// [`SelfServiceError::CapacityExceeded`] if tracked-tenant, per-user, per-tenant, or global
+    /// capacity limits would be exceeded.
     pub fn insert(&mut self, request: PortalRequest) -> Result<(), SelfServiceError> {
         if !request.is_fresh_submission() {
             return Err(SelfServiceError::InvalidField {
@@ -661,10 +774,21 @@ impl PortalRequestRepository {
             .get(&tenant_id)
             .and_then(|retired| retired.get(&request_id))
         {
-            if request.created_at_secs() < retire_until_secs {
+            let expired_by_trusted_clock = self
+                .last_trusted_now_secs
+                .is_some_and(|trusted_now| retire_until_secs <= trusted_now);
+            if !expired_by_trusted_clock || request.created_at_secs() < retire_until_secs {
                 return Err(SelfServiceError::DuplicateRequestId { request_id });
             }
             reclaim_expired_tombstone = true;
+        }
+        let tenant_is_tracked = self.by_tenant.contains_key(&tenant_id)
+            || self.retired_by_tenant.contains_key(&tenant_id);
+        if !tenant_is_tracked && self.tracked_tenant_len() >= self.limits.max_tracked_tenants {
+            return Err(SelfServiceError::CapacityExceeded {
+                resource: "repository.tracked_tenants",
+                limit: self.limits.max_tracked_tenants,
+            });
         }
         if self.total_count >= self.limits.max_total_requests {
             return Err(SelfServiceError::CapacityExceeded {
@@ -1052,15 +1176,20 @@ impl PortalRequestRepository {
     }
 
     /// Prune terminal requests in `tenant_id` whose final update occurred at or before
-    /// `updated_before_secs`, reclaiming per-user, per-tenant, and global request capacity while
-    /// returning immutable [`PrunedRequestReceipt`] audit records.
+    /// `updated_before_secs`, evaluated against trusted current wall-clock time `now`, reclaiming
+    /// per-user, per-tenant, and global request capacity while returning immutable
+    /// [`PrunedRequestReceipt`] audit records.
     ///
-    /// Reclaims any expired per-tenant tombstones (`retire_until_secs <= updated_before_secs`)
-    /// first. When more eligible terminal requests exist than the tenant's remaining tombstone
-    /// budget (`max_retired_per_tenant`), prunes deterministically in `(updated_at_secs,
-    /// request_id)` order up to the remaining capacity rather than failing all-or-nothing. Returns
-    /// [`SelfServiceError::CapacityExceeded`] only when eligible terminal requests exist and zero
-    /// unexpired tombstone slots remain for `tenant_id`.
+    /// Separates the caller-supplied pruning cutoff (`updated_before_secs`) from trusted current
+    /// time (`now`): rejects clock rollback (`now.secs() < last_trusted_now_secs`) and future
+    /// cutoffs (`updated_before_secs > now.secs()`), and reclaims expired per-tenant tombstones
+    /// strictly when `retire_until_secs <= now.secs()` using the shared trusted-time expiry logic.
+    ///
+    /// Capacity ceilings (`max_retired_per_tenant` and `max_total_retired_request_ids`) and
+    /// ownership invariants are validated atomically before any mutation: on error, active
+    /// requests, retained tombstones, and the trusted clock floor remain unchanged. When more
+    /// eligible terminal requests exist than the tenant's remaining tombstone budget, prunes
+    /// deterministically in `(updated_at_secs, request_id)` order up to remaining capacity.
     ///
     /// Verifies that `dispatch_authority` is uniquely enrolled in `authorized_signers` for
     /// [`SelfServiceSignerPurpose::ExecutionDispatchAuthority`] within `tenant_id` before
@@ -1070,16 +1199,19 @@ impl PortalRequestRepository {
     /// # Errors
     ///
     /// Returns [`SelfServiceError::UnauthorizedSigner`] if `dispatch_authority` is unauthorized,
+    /// [`SelfServiceError::InvalidField`] if `now` rolls back below the last observed trusted
+    /// timestamp or `updated_before_secs > now.secs()`,
     /// [`SelfServiceError::OwnershipInvariantViolation`] if partition ownership invariants fail,
     /// [`SelfServiceError::CapacityExceeded`] if eligible terminal requests exist while
-    /// `tenant_id` has zero remaining unexpired tombstone slots, or [`SelfServiceError`] if
-    /// canonical digest calculation fails for any selected record; on error, no active requests
-    /// are removed.
+    /// `tenant_id` (or repository-wide retired capacity) has zero remaining unexpired tombstone
+    /// slots, or [`SelfServiceError`] if canonical digest calculation fails for any selected
+    /// record; on error, repository state is completely unchanged.
     pub fn prune_terminal_before(
         &mut self,
         tenant_id: &TenantId,
         dispatch_authority: AuthenticatedCaller<'_>,
         updated_before_secs: i64,
+        now: TrustedNow,
         authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
     ) -> Result<Vec<PrunedRequestReceipt>, SelfServiceError> {
         let _ = lookup_authorized_signer(
@@ -1088,6 +1220,12 @@ impl PortalRequestRepository {
             SelfServiceSignerPurpose::ExecutionDispatchAuthority,
             authorized_signers,
         )?;
+        let now_secs = self.check_trusted_now_not_rolled_back(now)?;
+        if updated_before_secs > now_secs {
+            return Err(SelfServiceError::InvalidField {
+                field: "repository.prune_cutoff_in_future",
+            });
+        }
 
         if let Some(partition) = self.by_tenant.get(tenant_id) {
             for (request_id, request) in partition {
@@ -1097,53 +1235,66 @@ impl PortalRequestRepository {
             }
         }
 
-        // Reclaim expired tombstones for `tenant_id` whose replay horizon has elapsed.
-        if let Some(retired) = self.retired_by_tenant.get_mut(tenant_id) {
-            let before = retired.len();
-            retired.retain(|_, retire_until_secs| *retire_until_secs > updated_before_secs);
-            let reclaimed = before.saturating_sub(retired.len());
-            self.total_retired_count = self.total_retired_count.saturating_sub(reclaimed);
-            if retired.is_empty() {
-                let _ = self.retired_by_tenant.remove(tenant_id);
-            }
-        }
-
-        let Some(partition) = self.by_tenant.get(tenant_id) else {
-            return Ok(Vec::new());
-        };
+        let (existing_tenant_retired, expired_tenant_retired) =
+            self.retired_by_tenant.get(tenant_id).map_or((0, 0), |map| {
+                let expired = map
+                    .values()
+                    .filter(|&&retire_until_secs| retire_until_secs <= now_secs)
+                    .count();
+                (map.len(), expired)
+            });
+        let surviving_tenant_retired =
+            existing_tenant_retired.saturating_sub(expired_tenant_retired);
 
         let mut candidates: Vec<(i64, String, i64)> = Vec::new();
-        for (request_id, request) in partition {
-            if request.state().is_terminal() && request.updated_at_secs() <= updated_before_secs {
-                let retire_until_secs = request.expires_at_secs().max(request.updated_at_secs());
-                candidates.push((
-                    request.updated_at_secs(),
-                    request_id.clone(),
-                    retire_until_secs,
-                ));
+        if let Some(partition) = self.by_tenant.get(tenant_id) {
+            for (request_id, request) in partition {
+                if request.state().is_terminal() && request.updated_at_secs() <= updated_before_secs
+                {
+                    let retire_until_secs =
+                        request.expires_at_secs().max(request.updated_at_secs());
+                    candidates.push((
+                        request.updated_at_secs(),
+                        request_id.clone(),
+                        retire_until_secs,
+                    ));
+                }
             }
         }
 
         if candidates.is_empty() {
+            let _ = self.reclaim_expired_for_tenant(tenant_id, now_secs);
+            self.last_trusted_now_secs = Some(now_secs);
             return Ok(Vec::new());
         }
 
         candidates.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
 
-        let existing_tenant_retired = self
-            .retired_by_tenant
-            .get(tenant_id)
-            .map_or(0, BTreeMap::len);
-        let remaining_capacity = self
+        let remaining_tenant_capacity = self
+            .limits
             .max_retired_per_tenant
-            .saturating_sub(existing_tenant_retired);
-        if remaining_capacity == 0 {
+            .saturating_sub(surviving_tenant_retired);
+        if remaining_tenant_capacity == 0 {
             return Err(SelfServiceError::CapacityExceeded {
                 resource: "repository.tenant_retired_request_ids",
-                limit: self.max_retired_per_tenant,
+                limit: self.limits.max_retired_per_tenant,
             });
         }
-        candidates.truncate(remaining_capacity);
+
+        let total_retired_after_reclaim = self
+            .total_retired_count
+            .saturating_sub(expired_tenant_retired);
+        let remaining_global_capacity = self
+            .limits
+            .max_total_retired_request_ids
+            .saturating_sub(total_retired_after_reclaim);
+        if remaining_global_capacity == 0 {
+            return Err(SelfServiceError::CapacityExceeded {
+                resource: "repository.total_retired_request_ids",
+                limit: self.limits.max_total_retired_request_ids,
+            });
+        }
+        candidates.truncate(remaining_tenant_capacity.min(remaining_global_capacity));
 
         if self
             .retired_by_tenant
@@ -1157,6 +1308,9 @@ impl PortalRequestRepository {
             return Err(SelfServiceError::OwnershipInvariantViolation);
         }
 
+        let Some(partition) = self.by_tenant.get(tenant_id) else {
+            return Err(SelfServiceError::OwnershipInvariantViolation);
+        };
         let mut receipts = Vec::with_capacity(candidates.len());
         for (_, request_id, _) in &candidates {
             let request = partition
@@ -1179,13 +1333,14 @@ impl PortalRequestRepository {
             .total_count
             .checked_sub(pruned_count)
             .ok_or(SelfServiceError::OwnershipInvariantViolation)?;
-        let next_total_retired = self.total_retired_count.checked_add(pruned_count).ok_or(
-            SelfServiceError::CapacityExceeded {
-                resource: "repository.tenant_retired_request_ids",
-                limit: self.max_retired_per_tenant,
-            },
-        )?;
+        let next_total_retired = total_retired_after_reclaim
+            .checked_add(pruned_count)
+            .ok_or(SelfServiceError::CapacityExceeded {
+                resource: "repository.total_retired_request_ids",
+                limit: self.limits.max_total_retired_request_ids,
+            })?;
 
+        let _ = self.reclaim_expired_for_tenant(tenant_id, now_secs);
         if let Some(partition_mut) = self.by_tenant.get_mut(tenant_id) {
             for (_, request_id, _) in &candidates {
                 let _ = partition_mut.remove(request_id);
@@ -1200,8 +1355,73 @@ impl PortalRequestRepository {
         }
         self.total_count = next_total;
         self.total_retired_count = next_total_retired;
+        self.last_trusted_now_secs = Some(now_secs);
 
         Ok(receipts)
+    }
+
+    /// Reclaim expired retired-request tombstones (`retire_until_secs <= now.secs()`) across one
+    /// or more tenants using trusted monotonic wall-clock time `now`.
+    ///
+    /// Shares the exact expiry predicate with [`Self::prune_terminal_before`], keeps all unexpired
+    /// tombstones and all active requests completely intact, removes vacated tenant tombstone
+    /// partitions to free tracked-tenant capacity, and rejects clock rollback atomically before
+    /// any state mutation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SelfServiceError::UnauthorizedSigner`] if per-tenant dispatch authorization fails
+    /// for any requested tenant, [`SelfServiceError::InvalidField`] if `tenants` is empty or `now`
+    /// rolls back below the last observed trusted timestamp; on error, repository state is
+    /// completely unchanged.
+    pub fn reclaim_expired_tombstones(
+        &mut self,
+        authority: TombstoneReclamationAuthority<'_>,
+        now: TrustedNow,
+    ) -> Result<ReclaimedTombstonesReport, SelfServiceError> {
+        let target_tenants: Vec<TenantId> = match authority {
+            TombstoneReclamationAuthority::RepositoryMaintenance(_caller) => {
+                self.retired_by_tenant.keys().cloned().collect()
+            }
+            TombstoneReclamationAuthority::TenantDispatch {
+                caller,
+                tenants,
+                authorized_signers,
+            } => {
+                if tenants.is_empty() {
+                    return Err(SelfServiceError::InvalidField {
+                        field: "reclaim.tenants",
+                    });
+                }
+                let mut unique = BTreeSet::new();
+                for tenant_id in tenants {
+                    let _ = lookup_authorized_signer(
+                        tenant_id,
+                        caller.principal(),
+                        SelfServiceSignerPurpose::ExecutionDispatchAuthority,
+                        authorized_signers,
+                    )?;
+                    let _ = unique.insert(tenant_id.clone());
+                }
+                unique.into_iter().collect()
+            }
+        };
+
+        let now_secs = self.check_trusted_now_not_rolled_back(now)?;
+        let mut reclaimed_tombstones: usize = 0;
+        let mut reclaimed_retired_partitions: usize = 0;
+        for tenant_id in &target_tenants {
+            let (removed, partition_vacated) = self.reclaim_expired_for_tenant(tenant_id, now_secs);
+            reclaimed_tombstones = reclaimed_tombstones.saturating_add(removed);
+            if partition_vacated {
+                reclaimed_retired_partitions = reclaimed_retired_partitions.saturating_add(1);
+            }
+        }
+        self.last_trusted_now_secs = Some(now_secs);
+        Ok(ReclaimedTombstonesReport {
+            reclaimed_tombstones,
+            reclaimed_retired_partitions,
+        })
     }
 }
 
@@ -1369,8 +1589,21 @@ mod tests {
             ),
             Err(SelfServiceError::OwnershipInvariantViolation)
         );
+        struct UnitClock(i64);
+        impl crate::crypto::TrustedTimeSource for UnitClock {
+            fn now_secs(&self) -> Result<i64, SelfServiceError> {
+                Ok(self.0)
+            }
+        }
+        let now_2000 = TrustedNow::sample(&UnitClock(2_000))?;
         assert_eq!(
-            repo_bad_tenant.prune_terminal_before(&tenant_a, dispatcher_caller, 2_000, &signers),
+            repo_bad_tenant.prune_terminal_before(
+                &tenant_a,
+                dispatcher_caller,
+                2_000,
+                now_2000,
+                &signers,
+            ),
             Err(SelfServiceError::OwnershipInvariantViolation)
         );
 
@@ -1410,7 +1643,13 @@ mod tests {
             Err(SelfServiceError::OwnershipInvariantViolation)
         );
         assert_eq!(
-            repo_bad_id.prune_terminal_before(&tenant_a, dispatcher_caller, 2_000, &signers),
+            repo_bad_id.prune_terminal_before(
+                &tenant_a,
+                dispatcher_caller,
+                2_000,
+                now_2000,
+                &signers,
+            ),
             Err(SelfServiceError::OwnershipInvariantViolation)
         );
 
@@ -1931,37 +2170,108 @@ mod tests {
                 Ok(proof)
             }
         }
+        struct UnitClock(i64);
+        impl crate::crypto::TrustedTimeSource for UnitClock {
+            fn now_secs(&self) -> Result<i64, SelfServiceError> {
+                Ok(self.0)
+            }
+        }
         let dispatch_caller = AuthenticatedCaller::authenticate(&UnitTransportAuth, &dispatcher)?;
 
-        // Invalid retired-limit configurations fail closed.
+        // Invalid tracked-tenant and retired-limit configurations fail closed.
+        let base = RepositoryLimits::default();
         assert_eq!(
-            PortalRequestRepository::new()
-                .with_max_retired_per_tenant(0)
-                .err(),
+            PortalRequestRepository::with_limits(RepositoryLimits {
+                max_tracked_tenants: 0,
+                ..base
+            })
+            .err(),
+            Some(SelfServiceError::InvalidField {
+                field: "repository_limits.max_tracked_tenants",
+            })
+        );
+        assert_eq!(
+            PortalRequestRepository::with_limits(RepositoryLimits {
+                max_tracked_tenants: MAX_TRACKED_TENANTS + 1,
+                ..base
+            })
+            .err(),
+            Some(SelfServiceError::InvalidField {
+                field: "repository_limits.max_tracked_tenants",
+            })
+        );
+        assert_eq!(
+            PortalRequestRepository::with_limits(RepositoryLimits {
+                max_retired_per_tenant: 0,
+                ..base
+            })
+            .err(),
             Some(SelfServiceError::InvalidField {
                 field: "repository_limits.max_retired_per_tenant",
             })
         );
         assert_eq!(
-            PortalRequestRepository::new()
-                .with_max_retired_per_tenant(MAX_RETIRED_REQUEST_IDS_PER_TENANT + 1)
-                .err(),
+            PortalRequestRepository::with_limits(RepositoryLimits {
+                max_retired_per_tenant: MAX_RETIRED_REQUEST_IDS_PER_TENANT + 1,
+                ..base
+            })
+            .err(),
             Some(SelfServiceError::InvalidField {
                 field: "repository_limits.max_retired_per_tenant",
             })
         );
-        let max_repo = PortalRequestRepository::new()
-            .with_max_retired_per_tenant(MAX_RETIRED_REQUEST_IDS_PER_TENANT)?;
         assert_eq!(
-            max_repo.max_retired_per_tenant(),
-            MAX_RETIRED_REQUEST_IDS_PER_TENANT
+            PortalRequestRepository::with_limits(RepositoryLimits {
+                max_total_retired_request_ids: 0,
+                ..base
+            })
+            .err(),
+            Some(SelfServiceError::InvalidField {
+                field: "repository_limits.max_total_retired_request_ids",
+            })
         );
+        assert_eq!(
+            PortalRequestRepository::with_limits(RepositoryLimits {
+                max_total_retired_request_ids: MAX_TOTAL_RETIRED_REQUEST_IDS + 1,
+                ..base
+            })
+            .err(),
+            Some(SelfServiceError::InvalidField {
+                field: "repository_limits.max_total_retired_request_ids",
+            })
+        );
+        // Under-provisioned global ceiling relative to max_tracked_tenants * max_retired_per_tenant
+        // fails closed so admitted tenants never compete for reserved pruning budgets.
+        assert_eq!(
+            PortalRequestRepository::with_limits(RepositoryLimits {
+                max_tracked_tenants: 3,
+                max_retired_per_tenant: 2,
+                max_total_retired_request_ids: 5,
+                ..base
+            })
+            .err(),
+            Some(SelfServiceError::InvalidField {
+                field: "repository_limits.max_total_retired_request_ids",
+            })
+        );
+        let max_repo = PortalRequestRepository::with_limits(base)?;
+        assert_eq!(max_repo.limits(), base);
         assert_eq!(max_repo.total_retired_len(), 0);
         assert_eq!(max_repo.tenant_retired_len(&tenant_a), 0);
+        assert_eq!(max_repo.tracked_tenant_len(), 0);
+        assert_eq!(max_repo.reserved_retired_capacity(), 0);
+        assert_eq!(max_repo.last_trusted_now_secs(), None);
 
-        // Populate 2 retired IDs in tenant_a and 1 in tenant_b (total = 3), then verify
-        // shrinking limits below current retained counts fails while exact equality succeeds.
-        let mut repo = PortalRequestRepository::new();
+        // Populate 2 retired IDs in tenant_a and 1 in tenant_b (total = 3), plus an active
+        // request in tenant_a, verifying tracked_tenant_len counts the union without double-counting.
+        let mut repo = PortalRequestRepository::with_limits(RepositoryLimits {
+            max_requests_per_user: 4,
+            max_requests_per_tenant: 4,
+            max_total_requests: 8,
+            max_tracked_tenants: 2,
+            max_retired_per_tenant: 3,
+            max_total_retired_request_ids: 6,
+        })?;
         for (tenant, req_id) in [
             (&tenant_a, "req-ret-a1"),
             (&tenant_a, "req-ret-a2"),
@@ -1979,27 +2289,90 @@ mod tests {
                 )
             })?;
         }
-        let pruned_a = repo.prune_terminal_before(&tenant_a, dispatch_caller, 1_010, &signers)?;
+        assert_eq!(repo.tracked_tenant_len(), 2);
+        assert_eq!(repo.reserved_retired_capacity(), 6);
+        let now_1010 = TrustedNow::sample(&UnitClock(1_010))?;
+        let pruned_a =
+            repo.prune_terminal_before(&tenant_a, dispatch_caller, 1_010, now_1010, &signers)?;
         assert_eq!(pruned_a.len(), 2);
-        let pruned_b = repo.prune_terminal_before(&tenant_b, dispatch_caller, 1_010, &signers)?;
+        let pruned_b =
+            repo.prune_terminal_before(&tenant_b, dispatch_caller, 1_010, now_1010, &signers)?;
         assert_eq!(pruned_b.len(), 1);
         assert_eq!(repo.total_retired_len(), 3);
         assert_eq!(repo.tenant_retired_len(&tenant_a), 2);
         assert_eq!(repo.tenant_retired_len(&tenant_b), 1);
+        assert_eq!(repo.tracked_tenant_len(), 2);
+        assert_eq!(repo.reserved_retired_capacity(), 6);
+        assert_eq!(repo.last_trusted_now_secs(), Some(1_010));
 
+        // Active request in already-tracked tenant_a keeps tracked_tenant_len at 2 (union, no
+        // double-counting).
+        let active_a = build_request(tenant_a.clone(), alice.clone(), "req-ret-a3")?;
+        repo.insert(active_a)?;
+        assert_eq!(repo.tracked_tenant_len(), 2);
+
+        // Corrupted global retired count reaching max_total_retired_request_ids fails closed
+        // atomically on prune, and remaining_global_capacity < remaining_tenant_capacity truncates
+        // deterministically without exceeding the global ceiling.
+        let mut global_cap_zero = repo.clone();
+        global_cap_zero.update_request(&tenant_a, "req-ret-a3", |txn| {
+            txn.cancel(
+                RequestActionAuthority::DispatchAuthority {
+                    caller: dispatch_caller,
+                    authorized_signers: &signers,
+                },
+                1_020,
+            )
+        })?;
+        global_cap_zero.total_retired_count = global_cap_zero.limits.max_total_retired_request_ids;
+        let now_1020 = TrustedNow::sample(&UnitClock(1_020))?;
         assert_eq!(
-            repo.clone().with_max_retired_per_tenant(1).err(),
-            Some(SelfServiceError::InvalidField {
-                field: "repository_limits.max_retired_per_tenant",
+            global_cap_zero.prune_terminal_before(
+                &tenant_a,
+                dispatch_caller,
+                1_020,
+                now_1020,
+                &signers,
+            ),
+            Err(SelfServiceError::CapacityExceeded {
+                resource: "repository.total_retired_request_ids",
+                limit: 6,
             })
         );
-        let tight_repo = repo.clone().with_max_retired_per_tenant(2)?;
-        assert_eq!(tight_repo.max_retired_per_tenant(), 2);
-        assert_eq!(tight_repo.total_retired_len(), 3);
-        assert_eq!(tight_repo.tenant_retired_len(&tenant_a), 2);
+        assert_eq!(global_cap_zero.total_len(), 1);
+        assert_eq!(global_cap_zero.last_trusted_now_secs(), Some(1_010));
+
+        let mut global_cap_trunc = repo.clone();
+        let active_a4 = build_request(tenant_a.clone(), alice.clone(), "req-ret-a4")?;
+        global_cap_trunc.insert(active_a4)?;
+        global_cap_trunc.limits.max_retired_per_tenant = 4;
+        for id in ["req-ret-a3", "req-ret-a4"] {
+            global_cap_trunc.update_request(&tenant_a, id, |txn| {
+                txn.cancel(
+                    RequestActionAuthority::DispatchAuthority {
+                        caller: dispatch_caller,
+                        authorized_signers: &signers,
+                    },
+                    1_020,
+                )
+            })?;
+        }
+        // tenant has 2 retired (remaining_tenant = 2), global has 5 retired (remaining_global = 1)
+        global_cap_trunc.total_retired_count = 5;
+        let pruned_trunc = global_cap_trunc.prune_terminal_before(
+            &tenant_a,
+            dispatch_caller,
+            1_020,
+            now_1020,
+            &signers,
+        )?;
+        assert_eq!(pruned_trunc.len(), 1);
+        assert_eq!(pruned_trunc[0].request_id, "req-ret-a3");
+        assert_eq!(global_cap_trunc.total_retired_len(), 6);
+        assert_eq!(global_cap_trunc.total_len(), 1);
 
         // Corrupted overlap between active partition and retired_by_tenant fails closed on prune
-        // without mutating active or retired counts.
+        // without mutating active or retired counts or clock floor.
         let mut corrupted = repo;
         let overlap_req = build_request(tenant_a.clone(), alice, "req-ret-a1")?;
         let _ = corrupted
@@ -2007,7 +2380,7 @@ mod tests {
             .entry(tenant_a.clone())
             .or_default()
             .insert("req-ret-a1".to_owned(), overlap_req);
-        corrupted.total_count = 1;
+        corrupted.total_count = 2;
         corrupted.update_request(&tenant_a, "req-ret-a1", |txn| {
             txn.cancel(
                 RequestActionAuthority::DispatchAuthority {
@@ -2018,11 +2391,12 @@ mod tests {
             )
         })?;
         assert_eq!(
-            corrupted.prune_terminal_before(&tenant_a, dispatch_caller, 1_020, &signers),
+            corrupted.prune_terminal_before(&tenant_a, dispatch_caller, 1_020, now_1020, &signers,),
             Err(SelfServiceError::OwnershipInvariantViolation)
         );
-        assert_eq!(corrupted.total_len(), 1);
+        assert_eq!(corrupted.total_len(), 2);
         assert_eq!(corrupted.total_retired_len(), 3);
+        assert_eq!(corrupted.last_trusted_now_secs(), Some(1_010));
 
         Ok(())
     }
