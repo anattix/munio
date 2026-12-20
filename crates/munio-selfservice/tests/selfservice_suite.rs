@@ -32,21 +32,22 @@ use munio_selfservice::{
     MAX_REQUESTS_PER_TENANT, MAX_REQUESTS_PER_USER, MAX_RESTART_UNKNOWN_CYCLES,
     MAX_RETIRED_REQUEST_IDS_PER_TENANT, MAX_TEXT_BYTES, MAX_TOTAL_REQUESTS,
     MAX_TOTAL_RETIRED_REQUEST_IDS, MAX_TRACKED_TENANTS, OfflineCatalogCache, PendingCacheAdmission,
-    PermittedNextAction, PortalCatalogDiagnostic, PortalCatalogProjection, PortalRequest,
-    PortalRequestRepository, PortalRequestState, ReclaimedTombstonesReport, RecoveryClass,
-    RepositoryLimits, RepositoryMaintenanceAuthenticator, RequestActionAuthority, ScheduleWindow,
-    SelfServiceCryptoContext, SelfServiceDenialCode, SelfServiceError, SelfServiceSignerPurpose,
-    SessionCacheLimits, SessionCacheStore, SessionContext, SignedCacheFloorCheckpointEnvelope,
-    SignedDispatchPermitEnvelope, SignedOfflineCatalogCacheEnvelope, TargetKind, TargetScope,
-    TombstoneReclamationAuthority, TransportAuthenticator, TrustedCheckpointAnchor, TrustedNow,
-    TrustedTimeSource, VerifiedApprovalAttestation, VerifiedCacheFloorCheckpoint,
-    VerifiedCompletionEvidence, VerifiedDenialAttestation, VerifiedOfflineCatalogCache,
-    encode_approval_attestation_payload, encode_cache_floor_checkpoint_payload,
-    encode_completion_evidence_payload, encode_denial_attestation_payload,
-    encode_dispatch_permit_payload, encode_offline_cache_payload, evaluate_item_entitlement,
-    evaluate_self_service_entitlement, is_authorized_tenant_approver, is_valid_bounded_text,
-    is_valid_selfservice_id, lookup_authorized_device_signer, lookup_authorized_signer,
-    project_portal_catalog, validate_host_execution_combination,
+    PendingCacheAdmissionError, PermittedNextAction, PortalCatalogDiagnostic,
+    PortalCatalogProjection, PortalRequest, PortalRequestRepository, PortalRequestState,
+    ReclaimedTombstonesReport, RecoveryClass, RepositoryLimits, RepositoryMaintenanceAuthenticator,
+    RequestActionAuthority, ScheduleWindow, SelfServiceCryptoContext, SelfServiceDenialCode,
+    SelfServiceError, SelfServiceSignerPurpose, SessionCacheLimits, SessionCacheStore,
+    SessionContext, SignedCacheFloorCheckpointEnvelope, SignedDispatchPermitEnvelope,
+    SignedOfflineCatalogCacheEnvelope, TargetKind, TargetScope, TombstoneReclamationAuthority,
+    TransportAuthenticator, TrustedCheckpointAnchor, TrustedNow, TrustedTimeSource,
+    VerifiedApprovalAttestation, VerifiedCacheFloorCheckpoint, VerifiedCompletionEvidence,
+    VerifiedDenialAttestation, VerifiedOfflineCatalogCache, encode_approval_attestation_payload,
+    encode_cache_floor_checkpoint_payload, encode_completion_evidence_payload,
+    encode_denial_attestation_payload, encode_dispatch_permit_payload,
+    encode_offline_cache_payload, evaluate_item_entitlement, evaluate_self_service_entitlement,
+    is_authorized_tenant_approver, is_valid_bounded_text, is_valid_selfservice_id,
+    lookup_authorized_device_signer, lookup_authorized_signer, project_portal_catalog,
+    validate_host_execution_combination,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -387,7 +388,7 @@ fn durable_commit_put(
     signers: &[AuthorizedSelfServiceSigner<'_>],
     now_secs: i64,
 ) -> Result<(VerifiedCacheFloorCheckpoint, TrustedCheckpointAnchor), SelfServiceError> {
-    let pending = store.prepare_put(cache, cp_authority.clone(), now_secs)?;
+    let pending = store.prepare_put(cache, cp_authority.clone(), trusted_now(now_secs)?)?;
     let env = sign_floor_checkpoint_envelope(pending.checkpoint(), cp_keys).map_err(|_| {
         SelfServiceError::InvalidField {
             field: "test.sign_checkpoint",
@@ -400,7 +401,9 @@ fn durable_commit_put(
         expected_generation: verified_cp.checkpoint_generation(),
         expected_digest: verified_cp.checkpoint_digest(),
     };
-    store.commit_put(pending, &verified_cp, &anchor, now_secs)?;
+    store
+        .commit_put(pending, &verified_cp, &anchor, trusted_now(now_secs)?)
+        .map_err(|err| err.error)?;
     Ok((verified_cp, anchor))
 }
 
@@ -2092,18 +2095,18 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
     let mut store = SessionCacheStore::new_ephemeral_unhydrated();
     assert!(store.is_empty());
     assert_eq!(store.len(), 0);
-    store.put_ephemeral(rehydrated.clone(), 1_000)?;
+    store.put_ephemeral(rehydrated.clone(), trusted_now(1_000)?)?;
     assert!(!store.is_empty());
     assert_eq!(store.len(), 1);
-    assert_eq!(store.inspect(&alice_s1, 2_000)?.len(), 1);
+    assert_eq!(store.inspect(&alice_s1, trusted_now(1_000)?)?.len(), 1);
     assert_eq!(
-        store.inspect(&alice_s2, 2_000),
+        store.inspect(&alice_s2, trusted_now(1_000)?),
         Err(SelfServiceError::NotFound)
     );
 
     // Replaying same generation (1 <= 1) fails closed with CacheRollbackDetected.
     assert_eq!(
-        store.put_ephemeral(rehydrated.clone(), 1_000),
+        store.put_ephemeral(rehydrated.clone(), trusted_now(1_000)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
 
@@ -2118,10 +2121,10 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
     )?;
     store.put_ephemeral(
         verify_cache_for_store(&cache_gen2, &publisher_keys, &crypto, &signers)?,
-        1_100,
+        trusted_now(1_100)?,
     )?;
     assert_eq!(
-        store.put_ephemeral(rehydrated.clone(), 1_100),
+        store.put_ephemeral(rehydrated.clone(), trusted_now(1_100)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
 
@@ -2130,11 +2133,11 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
     assert!(!store.purge_session(&alice_s1));
     assert_eq!(store.highest_generation(&alice_s1), Some(2));
     assert_eq!(
-        store.inspect(&alice_s1, 2_000),
+        store.inspect(&alice_s1, trusted_now(1_100)?),
         Err(SelfServiceError::NotFound)
     );
     assert_eq!(
-        store.put_ephemeral(rehydrated, 1_100),
+        store.put_ephemeral(rehydrated, trusted_now(1_100)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
 
@@ -2143,60 +2146,60 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
         publisher.clone(),
         3,
         projected.clone(),
-        1_000,
+        1_100,
         3_600,
     )?;
     let cache_s2 =
-        OfflineCatalogCache::from_projection(&alice_s2, publisher.clone(), 5, vec![], 1_000, 100)?;
+        OfflineCatalogCache::from_projection(&alice_s2, publisher.clone(), 5, vec![], 1_100, 50)?;
     let cache_bob =
-        OfflineCatalogCache::from_projection(&bob_s1, publisher.clone(), 1, vec![], 1_000, 500)?;
+        OfflineCatalogCache::from_projection(&bob_s1, publisher.clone(), 1, vec![], 1_100, 500)?;
     let cache_other_tenant = OfflineCatalogCache::from_projection(
         &other_tenant,
         publisher.clone(),
         1,
         vec![],
-        1_000,
+        1_100,
         500,
     )?;
     store.put_ephemeral(
         verify_cache_for_store(&cache_gen3, &publisher_keys, &crypto, &signers)?,
-        1_000,
+        trusted_now(1_100)?,
     )?;
     store.put_ephemeral(
         verify_cache_for_store(&cache_s2, &publisher_keys, &crypto, &signers)?,
-        1_000,
+        trusted_now(1_100)?,
     )?;
     store.put_ephemeral(
         verify_cache_for_store(&cache_bob, &publisher_keys, &crypto, &signers)?,
-        1_000,
+        trusted_now(1_100)?,
     )?;
     store.put_ephemeral(
         verify_cache_for_store(&cache_other_tenant, &publisher_keys, &crypto, &signers)?,
-        1_000,
+        trusted_now(1_100)?,
     )?;
 
-    // At 1_100, cache_s2 (expires 1_100, gen 5) is expired, while its generation watermark remains!
-    assert_eq!(store.purge_expired(1_100), 1);
+    // At 1_150, cache_s2 (expires 1_150, gen 5) is expired, while its generation watermark remains!
+    assert_eq!(store.purge_expired(trusted_now(1_150)?)?, 1);
     assert_eq!(store.len(), 3);
     let replayed_s2 =
         OfflineCatalogCache::from_projection(&alice_s2, publisher.clone(), 5, vec![], 1_200, 100)?;
     assert_eq!(
         store.put_ephemeral(
             verify_cache_for_store(&replayed_s2, &publisher_keys, &crypto, &signers)?,
-            1_200,
+            trusted_now(1_200)?,
         ),
         Err(SelfServiceError::CacheRollbackDetected)
     );
 
     // At 1_200, none of the remaining 3 caches are expired.
-    assert_eq!(store.purge_expired(1_200), 0);
+    assert_eq!(store.purge_expired(trusted_now(1_200)?)?, 0);
     assert_eq!(store.len(), 3);
 
     // Purging (tenant-a, alice) removes ONLY alice's active caches in tenant-a while folding her
     // per-session watermarks (gen 3 & gen 5 on rds-01) into a persistent per-device anti-rollback
     // floor (5), leaving bob (tenant-a) and alice (tenant-b) intact.
     assert_eq!(
-        store.purge_user_sessions(&alice_s1.tenant_id, &alice_s1.user_id, 1_200),
+        store.purge_user_sessions(&alice_s1.tenant_id, &alice_s1.user_id, trusted_now(1_200)?)?,
         1
     );
     assert_eq!(store.highest_generation(&alice_s1), Some(5));
@@ -2204,15 +2207,15 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
     assert_eq!(store.highest_generation(&alice_dev2), None);
     assert_eq!(store.highest_generation(&bob_s1), Some(1));
     assert_eq!(store.len(), 2);
-    assert!(store.inspect(&bob_s1, 1_200).is_ok());
-    assert!(store.inspect(&other_tenant, 1_200).is_ok());
+    assert!(store.inspect(&bob_s1, trusted_now(1_200)?).is_ok());
+    assert!(store.inspect(&other_tenant, trusted_now(1_200)?).is_ok());
 
     // Replaying alice's purged gen-3 or gen-5 snapshot fails closed with CacheRollbackDetected,
     // while a fresh gen-6 snapshot is accepted.
     assert_eq!(
         store.put_ephemeral(
             verify_cache_for_store(&cache_gen3, &publisher_keys, &crypto, &signers)?,
-            1_200,
+            trusted_now(1_200)?,
         ),
         Err(SelfServiceError::CacheRollbackDetected)
     );
@@ -2226,20 +2229,24 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
     )?;
     store.put_ephemeral(
         verify_cache_for_store(&cache_gen6, &publisher_keys, &crypto, &signers)?,
-        1_250,
+        trusted_now(1_250)?,
     )?;
     assert_eq!(
-        store.purge_user_sessions(&alice_s1.tenant_id, &alice_s1.user_id, 1_250),
+        store.purge_user_sessions(&alice_s1.tenant_id, &alice_s1.user_id, trusted_now(1_250)?)?,
         1
     );
     assert_eq!(store.highest_generation(&alice_s1), Some(6));
     assert_eq!(
-        store.purge_user_sessions(&bob_s1.tenant_id, &bob_s1.user_id, 1_250),
+        store.purge_user_sessions(&bob_s1.tenant_id, &bob_s1.user_id, trusted_now(1_250)?)?,
         1
     );
     assert_eq!(store.highest_generation(&bob_s1), Some(1));
     assert_eq!(
-        store.purge_user_sessions(&other_tenant.tenant_id, &other_tenant.user_id, 1_250),
+        store.purge_user_sessions(
+            &other_tenant.tenant_id,
+            &other_tenant.user_id,
+            trusted_now(1_250)?
+        )?,
         1
     );
     assert!(store.is_empty());
@@ -2265,7 +2272,7 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
         )?;
         cap_store.put_ephemeral(
             verify_cache_for_store(&c, &publisher_keys, &crypto, &signers)?,
-            1_000,
+            trusted_now(1_000)?,
         )?;
     }
     assert_eq!(
@@ -2289,7 +2296,7 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
     )?;
     cap_store.put_ephemeral(
         verify_cache_for_store(&existing_gen2, &publisher_keys, &crypto, &signers)?,
-        1_010,
+        trusted_now(1_010)?,
     )?;
     let overflow = sample_session(
         "tenant-a",
@@ -2309,7 +2316,7 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
     assert_eq!(
         cap_store.put_ephemeral(
             verify_cache_for_store(&overflow_cache, &publisher_keys, &crypto, &signers)?,
-            1_010,
+            trusted_now(1_010)?,
         ),
         Err(SelfServiceError::CapacityExceeded {
             resource: "session_cache_store.tenant_sessions",
@@ -2327,7 +2334,7 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
     )?;
     cap_store.put_ephemeral(
         verify_cache_for_store(&tenant_b_ok_cache, &publisher_keys, &crypto, &signers)?,
-        1_010,
+        trusted_now(1_010)?,
     )?;
     assert_eq!(cap_store.tenant_cached_session_len(&tenant_b), 1);
 
@@ -2355,7 +2362,7 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
         )?;
         wm_store.put_ephemeral(
             verify_cache_for_store(&c, &publisher_keys, &crypto, &signers)?,
-            1_000,
+            trusted_now(1_000)?,
         )?;
         assert!(wm_store.purge_session(&s));
     }
@@ -2379,7 +2386,7 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
     assert_eq!(
         wm_store.put_ephemeral(
             verify_cache_for_store(&wm_replay_gen1, &publisher_keys, &crypto, &signers)?,
-            1_000,
+            trusted_now(1_000)?,
         ),
         Err(SelfServiceError::CacheRollbackDetected)
     );
@@ -2393,7 +2400,7 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
     )?;
     wm_store.put_ephemeral(
         verify_cache_for_store(&wm_fresh_gen2, &publisher_keys, &crypto, &signers)?,
-        1_000,
+        trusted_now(1_000)?,
     )?;
     assert_eq!(wm_store.len(), 1);
     assert_eq!(wm_store.highest_generation(&wm_next), Some(wm_floor + 1));
@@ -2438,7 +2445,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         MAX_REQUEST_TTL_SECS,
     )?;
     assert_eq!(max_ttl_req.expires_at_secs(), 4_500);
@@ -2455,7 +2462,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
         &session,
         &item,
         std::slice::from_ref(&asgn_not_after),
-        1_000,
+        trusted_now(1_000)?,
         10_000,
     )?;
     assert_eq!(req_na.expires_at_secs(), 2_500);
@@ -2464,7 +2471,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
         &session,
         &item,
         std::slice::from_ref(&asgn_not_after),
-        1_000,
+        trusted_now(1_000)?,
         500,
     )?;
     assert_eq!(req_ttl.expires_at_secs(), 1_500);
@@ -2475,7 +2482,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_000,
+            trusted_now(1_000)?,
             3_600
         )
         .is_err()
@@ -2486,7 +2493,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_000,
+            trusted_now(1_000)?,
             0
         )
         .is_err()
@@ -2497,7 +2504,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_000,
+            trusted_now(1_000)?,
             MAX_REQUEST_TTL_SECS + 1
         )
         .is_err()
@@ -2508,7 +2515,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         10_000,
     )?;
     assert_eq!(req.state(), PortalRequestState::Requested);
@@ -2579,14 +2586,14 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
 
     // Route Requested -> AwaitingApproval.
     assert_eq!(
-        req.route_approval(auth_caller(&dispatch_id)?, 1_010, &signers)?,
+        req.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_010)?, &signers)?,
         PortalRequestState::AwaitingApproval
     );
     assert_ne!(req.canonical_digest()?, d0);
 
     // Routing again from AwaitingApproval fails.
     assert!(
-        req.route_approval(auth_caller(&dispatch_id)?, 1_015, &signers)
+        req.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_015)?, &signers)
             .is_err()
     );
 
@@ -2656,7 +2663,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_020,
+            trusted_now(1_020)?,
             &crypto,
             &signers,
         ),
@@ -2681,7 +2688,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_020,
+            trusted_now(1_020)?,
             &crypto,
             &signers,
         ),
@@ -2707,7 +2714,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_020,
+            trusted_now(1_020)?,
             &crypto,
             &signers,
         ),
@@ -2734,7 +2741,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_020,
+            trusted_now(1_020)?,
             &crypto,
             &signers,
         ),
@@ -2759,7 +2766,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_020,
+            trusted_now(1_020)?,
             &crypto,
             &signers,
         ),
@@ -2782,7 +2789,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_020,
+            trusted_now(1_020)?,
             &crypto,
             &signers,
         ),
@@ -2807,7 +2814,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_020,
+            trusted_now(1_020)?,
             &crypto,
             &signers,
         ),
@@ -2830,7 +2837,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_020,
+            trusted_now(1_020)?,
             &crypto,
             &signers,
         ),
@@ -2853,7 +2860,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_020,
+            trusted_now(1_020)?,
             &crypto,
             &signers,
         ),
@@ -2880,7 +2887,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &item,
             &[],
-            1_020,
+            trusted_now(1_020)?,
             &crypto,
             &signers,
         ),
@@ -2983,7 +2990,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_020,
+            trusted_now(1_020)?,
             &crypto,
             &signers,
         ),
@@ -3025,7 +3032,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_020,
+            trusted_now(1_020)?,
             &crypto,
             &signers,
         )?,
@@ -3067,7 +3074,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_025,
+            trusted_now(1_025)?,
             &crypto,
             &signers,
         ),
@@ -3083,7 +3090,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_030,
+            trusted_now(1_030)?,
             &crypto,
             &signers,
         )?,
@@ -3096,7 +3103,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
     req_immediate.schedule(
         RequestActionAuthority::RequesterSession(&session),
         1_030,
-        1_030,
+        trusted_now(1_030)?,
     )?;
     assert_eq!(req_immediate.state(), PortalRequestState::Scheduled);
 
@@ -3105,7 +3112,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
         req.schedule(
             RequestActionAuthority::RequesterSession(&session),
             1_029,
-            1_030
+            trusted_now(1_030)?
         )
         .is_err()
     );
@@ -3113,14 +3120,14 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
         req.schedule(
             RequestActionAuthority::RequesterSession(&session),
             4_500,
-            1_030
+            trusted_now(1_030)?
         )
         .is_err()
     );
     req.schedule(
         RequestActionAuthority::RequesterSession(&session),
         2_000,
-        1_030,
+        trusted_now(1_030)?,
     )?;
     assert_eq!(req.state(), PortalRequestState::Scheduled);
     assert_eq!(req.view().scheduled_for_secs, Some(2_000));
@@ -3132,7 +3139,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            2_000,
+            trusted_now(2_000)?,
             0,
             &crypto,
             &signers,
@@ -3147,7 +3154,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            2_000,
+            trusted_now(2_000)?,
             MAX_DISPATCH_PERMIT_TTL_SECS + 1,
             &crypto,
             &signers,
@@ -3164,7 +3171,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_999,
+            trusted_now(1_999)?,
             300,
             &crypto,
             &signers,
@@ -3181,7 +3188,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &drifted_item_rev,
             std::slice::from_ref(&asgn),
-            2_000,
+            trusted_now(2_000)?,
             300,
             &crypto,
             &signers,
@@ -3197,7 +3204,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &drifted_digest,
             std::slice::from_ref(&asgn),
-            2_000,
+            trusted_now(2_000)?,
             300,
             &crypto,
             &signers,
@@ -3215,7 +3222,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &drifted_other_item,
             std::slice::from_ref(&drifted_other_asgn),
-            2_000,
+            trusted_now(2_000)?,
             300,
             &crypto,
             &signers,
@@ -3231,7 +3238,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &item,
             std::slice::from_ref(&drifted_asgn_id),
-            2_000,
+            trusted_now(2_000)?,
             300,
             &crypto,
             &signers,
@@ -3247,7 +3254,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &item,
             std::slice::from_ref(&drifted_erev),
-            2_000,
+            trusted_now(2_000)?,
             300,
             &crypto,
             &signers,
@@ -3263,7 +3270,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &item,
             std::slice::from_ref(&drifted_ctx),
-            2_000,
+            trusted_now(2_000)?,
             300,
             &crypto,
             &signers,
@@ -3279,7 +3286,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             &session,
             &item,
             std::slice::from_ref(&drifted_policy),
-            2_000,
+            trusted_now(2_000)?,
             300,
             &crypto,
             &signers,
@@ -3316,7 +3323,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
                 mismatched,
                 &item,
                 std::slice::from_ref(&asgn),
-                2_000,
+                trusted_now(2_000)?,
                 300,
                 &crypto,
                 &signers,
@@ -3331,7 +3338,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        2_000,
+        trusted_now(2_000)?,
         300,
         &crypto,
         &signers,
@@ -3356,11 +3363,11 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
     assert_eq!(permit.issued_at_secs(), 2_000);
     assert_eq!(permit.expires_at_secs(), 2_300);
     assert_eq!(permit.content_digest(), item.content_digest);
-    req.verify_active_permit(&permit, 2_010)?;
+    req.verify_active_permit(&permit, trusted_now(2_010)?)?;
 
     // Expired permit fails closed at exact expiry boundary.
     assert_eq!(
-        req.verify_active_permit(&permit, 2_300),
+        req.verify_active_permit(&permit, trusted_now(2_300)?),
         Err(SelfServiceError::PermitExpired)
     );
     assert_eq!(
@@ -3368,7 +3375,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             auth_caller(&reporter_id)?,
             &permit,
             item.content_digest,
-            2_300,
+            trusted_now(2_300)?,
             &signers
         ),
         Err(SelfServiceError::PermitExpired)
@@ -3380,7 +3387,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             auth_caller(&reporter_id)?,
             &permit,
             digest(b"tampered")?,
-            2_010,
+            trusted_now(2_010)?,
             &signers
         ),
         Err(SelfServiceError::StaleRevision)
@@ -3391,19 +3398,22 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
         auth_caller(&reporter_id)?,
         &permit,
         item.content_digest,
-        2_010,
+        trusted_now(2_010)?,
         &signers,
     )?;
     assert_eq!(req.state(), PortalRequestState::Installing);
     assert_eq!(req.active_permit_generation(), None);
     assert_eq!(
-        req.verify_active_permit(&permit, 2_011),
+        req.verify_active_permit(&permit, trusted_now(2_011)?),
         Err(SelfServiceError::PermitRevoked)
     );
 
     // Cannot cancel once Installing.
     assert!(matches!(
-        req.cancel(RequestActionAuthority::RequesterSession(&session), 2_015),
+        req.cancel(
+            RequestActionAuthority::RequesterSession(&session),
+            trusted_now(2_015)?
+        ),
         Err(SelfServiceError::InvalidStateTransition { .. })
     ));
 
@@ -3419,12 +3429,12 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
         &signers,
     )?;
     assert!(matches!(
-        req.complete(&pre_restart_ev, 2_020, &signers),
+        req.complete(&pre_restart_ev, trusted_now(2_020)?, &signers),
         Err(SelfServiceError::InvalidStateTransition { .. })
     ));
 
     // Installing -> Unknown -> RestartRequired -> Completed.
-    req.mark_unknown(auth_caller(&dispatch_id)?, 2_020, &signers)?;
+    req.mark_unknown(auth_caller(&dispatch_id)?, trusted_now(2_020)?, &signers)?;
     assert_eq!(req.state(), PortalRequestState::Unknown);
     assert_eq!(
         req.view().permitted_next_action,
@@ -3433,7 +3443,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
 
     // Completing from Unknown when requires_restart == true without post_restart_verified fails closed!
     assert_eq!(
-        req.complete(&pre_restart_ev, 2_025, &signers),
+        req.complete(&pre_restart_ev, trusted_now(2_025)?, &signers),
         Err(SelfServiceError::PostRestartEvidenceRequired)
     );
 
@@ -3442,7 +3452,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             caller: auth_caller(&reporter_id)?,
             authorized_signers: &signers,
         },
-        2_030,
+        trusted_now(2_030)?,
     )?;
     assert_eq!(req.state(), PortalRequestState::RestartRequired);
     assert_eq!(
@@ -3452,7 +3462,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
 
     // Pre-restart evidence captured before RestartRequired transition fails freshness check.
     assert_eq!(
-        req.complete(&pre_restart_ev, 2_035, &signers),
+        req.complete(&pre_restart_ev, trusted_now(2_035)?, &signers),
         Err(SelfServiceError::InvalidField {
             field: "completion_evidence.observed_at_secs",
         })
@@ -3470,7 +3480,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
         &signers,
     )?;
     assert_eq!(
-        req.complete(&unverified_after_restart_ev, 2_035, &signers),
+        req.complete(&unverified_after_restart_ev, trusted_now(2_035)?, &signers),
         Err(SelfServiceError::PostRestartEvidenceRequired)
     );
 
@@ -3487,13 +3497,13 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
 
     // Monotonic timestamp check rejects regression.
     assert_eq!(
-        req.complete(&post_restart_ev, 2_029, &signers),
+        req.complete(&post_restart_ev, trusted_now(2_029)?, &signers),
         Err(SelfServiceError::InvalidField {
             field: "request.timestamp_secs"
         })
     );
 
-    req.complete(&post_restart_ev, 2_040, &signers)?;
+    req.complete(&post_restart_ev, trusted_now(2_040)?, &signers)?;
     assert_eq!(req.state(), PortalRequestState::Completed);
     assert_eq!(req.transitions().len(), 8);
     assert_eq!(req.transitions()[0].sequence, 1);
@@ -3562,11 +3572,11 @@ fn portal_request_auto_approved_cancel_deny_fail_expire_and_history_cap() -> Tes
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
     assert_eq!(
-        r_ok.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?,
+        r_ok.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_001)?, &signers)?,
         PortalRequestState::Approved
     );
     let permit_ok = r_ok.begin_download(
@@ -3574,7 +3584,7 @@ fn portal_request_auto_approved_cancel_deny_fail_expire_and_history_cap() -> Tes
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_002,
+        trusted_now(1_002)?,
         300,
         &crypto,
         &signers,
@@ -3583,7 +3593,7 @@ fn portal_request_auto_approved_cancel_deny_fail_expire_and_history_cap() -> Tes
         auth_caller(&reporter_id)?,
         &permit_ok,
         item.content_digest,
-        1_003,
+        trusted_now(1_003)?,
         &signers,
     )?;
     let ev_ok = sign_completion_evidence(
@@ -3596,7 +3606,7 @@ fn portal_request_auto_approved_cancel_deny_fail_expire_and_history_cap() -> Tes
         &crypto,
         &signers,
     )?;
-    r_ok.complete(&ev_ok, 1_004, &signers)?;
+    r_ok.complete(&ev_ok, trusted_now(1_004)?, &signers)?;
     assert_eq!(r_ok.state(), PortalRequestState::Completed);
 
     // Safe cancel during Downloading revokes the active dispatch permit immediately.
@@ -3605,25 +3615,28 @@ fn portal_request_auto_approved_cancel_deny_fail_expire_and_history_cap() -> Tes
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
-    let _ = r_cancel.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
+    let _ = r_cancel.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_001)?, &signers)?;
     let permit_cancel = r_cancel.begin_download(
         auth_caller(&dispatch_id)?,
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_002,
+        trusted_now(1_002)?,
         300,
         &crypto,
         &signers,
     )?;
-    r_cancel.cancel(RequestActionAuthority::RequesterSession(&session), 1_003)?;
+    r_cancel.cancel(
+        RequestActionAuthority::RequesterSession(&session),
+        trusted_now(1_003)?,
+    )?;
     assert_eq!(r_cancel.state(), PortalRequestState::Canceled);
     assert_eq!(r_cancel.active_permit_generation(), None);
     assert_eq!(
-        r_cancel.verify_active_permit(&permit_cancel, 1_004),
+        r_cancel.verify_active_permit(&permit_cancel, trusted_now(1_004)?),
         Err(SelfServiceError::PermitRevoked)
     );
     assert_eq!(
@@ -3631,7 +3644,7 @@ fn portal_request_auto_approved_cancel_deny_fail_expire_and_history_cap() -> Tes
             auth_caller(&reporter_id)?,
             &permit_cancel,
             item.content_digest,
-            1_004,
+            trusted_now(1_004)?,
             &signers
         ),
         Err(SelfServiceError::PermitRevoked)
@@ -3643,7 +3656,7 @@ fn portal_request_auto_approved_cancel_deny_fail_expire_and_history_cap() -> Tes
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
     let deny_sub = sign_denial_submission(
@@ -3654,7 +3667,7 @@ fn portal_request_auto_approved_cancel_deny_fail_expire_and_history_cap() -> Tes
         digest(b"deny-evidence")?,
         &keys_approver,
     )?;
-    r_deny.deny(deny_sub, 1_005, &crypto, &signers)?;
+    r_deny.deny(deny_sub, trusted_now(1_005)?, &crypto, &signers)?;
     assert_eq!(r_deny.state(), PortalRequestState::Denied);
     assert_eq!(
         r_deny.view().denial_code,
@@ -3672,7 +3685,11 @@ fn portal_request_auto_approved_cancel_deny_fail_expire_and_history_cap() -> Tes
         digest(b"deny-evidence-2")?,
         &keys_approver,
     )?;
-    assert!(r_deny.deny(deny_again, 1_006, &crypto, &signers).is_err());
+    assert!(
+        r_deny
+            .deny(deny_again, trusted_now(1_006)?, &crypto, &signers)
+            .is_err()
+    );
 
     // Fail during Downloading revokes active dispatch permit.
     let mut r_fail = PortalRequest::submit(
@@ -3680,16 +3697,16 @@ fn portal_request_auto_approved_cancel_deny_fail_expire_and_history_cap() -> Tes
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
-    let _ = r_fail.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
+    let _ = r_fail.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_001)?, &signers)?;
     let permit_fail = r_fail.begin_download(
         auth_caller(&dispatch_id)?,
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_002,
+        trusted_now(1_002)?,
         300,
         &crypto,
         &signers,
@@ -3700,12 +3717,12 @@ fn portal_request_auto_approved_cancel_deny_fail_expire_and_history_cap() -> Tes
             authorized_signers: &signers,
         },
         Some(digest(b"err-log")?),
-        1_003,
+        trusted_now(1_003)?,
     )?;
     assert_eq!(r_fail.state(), PortalRequestState::Failed);
     assert_eq!(r_fail.active_permit_generation(), None);
     assert_eq!(
-        r_fail.verify_active_permit(&permit_fail, 1_004),
+        r_fail.verify_active_permit(&permit_fail, trusted_now(1_004)?),
         Err(SelfServiceError::PermitRevoked)
     );
     assert_eq!(
@@ -3719,14 +3736,14 @@ fn portal_request_auto_approved_cancel_deny_fail_expire_and_history_cap() -> Tes
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         500,
     )?;
     assert_eq!(
-        r_exp.expire(auth_caller(&dispatch_id)?, 1_499, &signers),
+        r_exp.expire(auth_caller(&dispatch_id)?, trusted_now(1_499)?, &signers),
         Err(SelfServiceError::WindowClosed)
     );
-    r_exp.expire(auth_caller(&dispatch_id)?, 1_500, &signers)?;
+    r_exp.expire(auth_caller(&dispatch_id)?, trusted_now(1_500)?, &signers)?;
     assert_eq!(r_exp.state(), PortalRequestState::Expired);
     assert_eq!(
         r_exp.view().denial_code,
@@ -3739,16 +3756,16 @@ fn portal_request_auto_approved_cancel_deny_fail_expire_and_history_cap() -> Tes
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
-    let _ = r_cap.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?; // 1
+    let _ = r_cap.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_001)?, &signers)?; // 1
     let permit_cap = r_cap.begin_download(
         auth_caller(&dispatch_id)?,
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_002,
+        trusted_now(1_002)?,
         300,
         &crypto,
         &signers,
@@ -3757,7 +3774,7 @@ fn portal_request_auto_approved_cancel_deny_fail_expire_and_history_cap() -> Tes
         auth_caller(&reporter_id)?,
         &permit_cap,
         item.content_digest,
-        1_003,
+        trusted_now(1_003)?,
         &signers,
     )?; // 3
     r_cap.mark_restart_required(
@@ -3765,27 +3782,27 @@ fn portal_request_auto_approved_cancel_deny_fail_expire_and_history_cap() -> Tes
             caller: auth_caller(&reporter_id)?,
             authorized_signers: &signers,
         },
-        1_004,
+        trusted_now(1_004)?,
     )?; // 4
     // RestartRequired <-> Unknown oscillation is strictly bounded by MAX_RESTART_UNKNOWN_CYCLES
     // so repeated churn cannot exhaust transition history or prevent terminal closure.
     assert_eq!(r_cap.restart_unknown_cycles(), 0);
     let mut ts = 1_005;
     for cycle in 0..MAX_RESTART_UNKNOWN_CYCLES {
-        r_cap.mark_unknown(auth_caller(&dispatch_id)?, ts, &signers)?;
+        r_cap.mark_unknown(auth_caller(&dispatch_id)?, trusted_now(ts)?, &signers)?;
         ts += 1;
         r_cap.mark_restart_required(
             ExecutionActionAuthority::EndpointReporter {
                 caller: auth_caller(&reporter_id)?,
                 authorized_signers: &signers,
             },
-            ts,
+            trusted_now(ts)?,
         )?;
         assert_eq!(r_cap.restart_unknown_cycles(), cycle + 1);
         ts += 1;
     }
     assert_eq!(r_cap.restart_unknown_cycles(), MAX_RESTART_UNKNOWN_CYCLES);
-    r_cap.mark_unknown(auth_caller(&dispatch_id)?, ts, &signers)?;
+    r_cap.mark_unknown(auth_caller(&dispatch_id)?, trusted_now(ts)?, &signers)?;
     ts += 1;
     assert_eq!(
         r_cap.mark_restart_required(
@@ -3793,7 +3810,7 @@ fn portal_request_auto_approved_cancel_deny_fail_expire_and_history_cap() -> Tes
                 caller: auth_caller(&reporter_id)?,
                 authorized_signers: &signers,
             },
-            ts,
+            trusted_now(ts)?,
         ),
         Err(SelfServiceError::CapacityExceeded {
             resource: "request.restart_unknown_cycles",
@@ -3811,7 +3828,7 @@ fn portal_request_auto_approved_cancel_deny_fail_expire_and_history_cap() -> Tes
         &crypto,
         &signers,
     )?;
-    r_cap.complete(&ev_cap, ts, &signers)?;
+    r_cap.complete(&ev_cap, trusted_now(ts)?, &signers)?;
     assert_eq!(r_cap.state(), PortalRequestState::Completed);
 
     Ok(())
@@ -3931,7 +3948,7 @@ fn portal_request_repository_enforces_tenant_isolation_and_queues() -> TestResul
         &alice_a,
         &item_a,
         std::slice::from_ref(&asgn_alice_a),
-        1_000,
+        trusted_now(1_000)?,
         500,
     )?;
 
@@ -3940,7 +3957,7 @@ fn portal_request_repository_enforces_tenant_isolation_and_queues() -> TestResul
         &bob_a,
         &item_a,
         std::slice::from_ref(&asgn_bob_a),
-        1_005,
+        trusted_now(1_005)?,
         2_000,
     )?;
 
@@ -3950,14 +3967,14 @@ fn portal_request_repository_enforces_tenant_isolation_and_queues() -> TestResul
         &alice_b,
         &item_b,
         std::slice::from_ref(&asgn_alice_b),
-        1_000,
+        trusted_now(1_000)?,
         500,
     )?;
 
     let mut repo = PortalRequestRepository::new();
     repo.insert(req_a1)?;
     let _ = repo.update_request(&alice_a.tenant_id, "req-shared-id", |txn| {
-        txn.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)
+        txn.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_001)?, &signers)
     })?;
     repo.insert(req_a2.clone())?;
     repo.insert(req_b1.clone())?;
@@ -3978,7 +3995,7 @@ fn portal_request_repository_enforces_tenant_isolation_and_queues() -> TestResul
         &alice_a,
         &item_a,
         std::slice::from_ref(&asgn_alice_a),
-        1_010,
+        trusted_now(1_010)?,
         500,
     )?;
     assert_eq!(
@@ -4099,7 +4116,7 @@ fn portal_request_repository_enforces_tenant_isolation_and_queues() -> TestResul
             &alice_a,
             &item_a,
             std::slice::from_ref(&asgn_alice_a),
-            1_020,
+            trusted_now(1_020)?,
             &crypto,
             &signers,
         )
@@ -4121,17 +4138,26 @@ fn portal_request_repository_enforces_tenant_isolation_and_queues() -> TestResul
     // expire_overdue requires authorized ExecutionDispatchAuthority and only expires overdue
     // pre-execution requests in tenant-a.
     assert_eq!(
-        repo.expire_overdue(&alice_a.tenant_id, auth_caller(&outsider)?, 1_600, &signers),
+        repo.expire_overdue(
+            &alice_a.tenant_id,
+            auth_caller(&outsider)?,
+            trusted_now(1_600)?,
+            &signers
+        ),
         Err(SelfServiceError::UnauthorizedSigner)
     );
-    let empty_expire =
-        repo.expire_overdue(&tenant_unknown, auth_caller(&dispatch_id)?, 1_600, &signers)?;
+    let empty_expire = repo.expire_overdue(
+        &tenant_unknown,
+        auth_caller(&dispatch_id)?,
+        trusted_now(1_600)?,
+        &signers,
+    )?;
     assert!(empty_expire.transitioned_request_ids.is_empty());
     assert!(empty_expire.failures.is_empty());
     let tenant_a_expire = repo.expire_overdue(
         &alice_a.tenant_id,
         auth_caller(&dispatch_id)?,
-        1_600,
+        trusted_now(1_600)?,
         &signers,
     )?;
     assert_eq!(
@@ -4236,13 +4262,13 @@ fn portal_request_repository_enforces_tenant_isolation_and_queues() -> TestResul
     let _ = repo.expire_overdue(
         &alice_b.tenant_id,
         auth_caller(&dispatch_id)?,
-        1_600,
+        trusted_now(2_000)?,
         &signers,
     )?;
     let b_receipts = repo.prune_terminal_before(
         &alice_b.tenant_id,
         auth_caller(&dispatch_id)?,
-        1_600,
+        2_000,
         trusted_now(2_000)?,
         &signers,
     )?;
@@ -4322,7 +4348,7 @@ fn portal_request_invalid_transitions_digest_fields_and_checkpoint_edges() -> Te
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         500,
     )?;
 
@@ -4333,16 +4359,16 @@ fn portal_request_invalid_transitions_digest_fields_and_checkpoint_edges() -> Te
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         500,
     )?;
-    let _ = helper_req.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
+    let _ = helper_req.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_001)?, &signers)?;
     let helper_permit = helper_req.begin_download(
         auth_caller(&dispatch_id)?,
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_002,
+        trusted_now(1_002)?,
         300,
         &crypto,
         &signers,
@@ -4395,7 +4421,7 @@ fn portal_request_invalid_transitions_digest_fields_and_checkpoint_edges() -> Te
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_001,
+            trusted_now(1_001)?,
             &crypto,
             &signers,
         ),
@@ -4408,7 +4434,7 @@ fn portal_request_invalid_transitions_digest_fields_and_checkpoint_edges() -> Te
         req.schedule(
             RequestActionAuthority::RequesterSession(&session),
             1_100,
-            1_001
+            trusted_now(1_001)?
         ),
         Err(SelfServiceError::InvalidStateTransition {
             from: "requested",
@@ -4421,7 +4447,7 @@ fn portal_request_invalid_transitions_digest_fields_and_checkpoint_edges() -> Te
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_001,
+            trusted_now(1_001)?,
             300,
             &crypto,
             &signers,
@@ -4436,7 +4462,7 @@ fn portal_request_invalid_transitions_digest_fields_and_checkpoint_edges() -> Te
             auth_caller(&reporter_id)?,
             &helper_permit,
             item.content_digest,
-            1_001,
+            trusted_now(1_001)?,
             &signers
         ),
         Err(SelfServiceError::InvalidStateTransition {
@@ -4450,7 +4476,7 @@ fn portal_request_invalid_transitions_digest_fields_and_checkpoint_edges() -> Te
                 caller: auth_caller(&reporter_id)?,
                 authorized_signers: &signers,
             },
-            1_001,
+            trusted_now(1_001)?,
         ),
         Err(SelfServiceError::InvalidStateTransition {
             from: "requested",
@@ -4458,7 +4484,7 @@ fn portal_request_invalid_transitions_digest_fields_and_checkpoint_edges() -> Te
         })
     );
     assert_eq!(
-        req.complete(&helper_ev, 1_001, &signers),
+        req.complete(&helper_ev, trusted_now(1_001)?, &signers),
         Err(SelfServiceError::InvalidStateTransition {
             from: "requested",
             to: "completed",
@@ -4471,7 +4497,7 @@ fn portal_request_invalid_transitions_digest_fields_and_checkpoint_edges() -> Te
                 authorized_signers: &signers,
             },
             None,
-            1_001,
+            trusted_now(1_001)?,
         ),
         Err(SelfServiceError::InvalidStateTransition {
             from: "requested",
@@ -4479,7 +4505,7 @@ fn portal_request_invalid_transitions_digest_fields_and_checkpoint_edges() -> Te
         })
     );
     assert_eq!(
-        req.mark_unknown(auth_caller(&dispatch_id)?, 1_001, &signers),
+        req.mark_unknown(auth_caller(&dispatch_id)?, trusted_now(1_001)?, &signers),
         Err(SelfServiceError::InvalidStateTransition {
             from: "requested",
             to: "unknown",
@@ -4488,13 +4514,13 @@ fn portal_request_invalid_transitions_digest_fields_and_checkpoint_edges() -> Te
 
     // Advance to Approved -> Scheduled so canonical_digest covers Some(scheduled_for_secs).
     assert_eq!(
-        req.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?,
+        req.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_001)?, &signers)?,
         PortalRequestState::Approved
     );
     req.schedule(
         RequestActionAuthority::RequesterSession(&session),
         1_100,
-        1_002,
+        trusted_now(1_002)?,
     )?;
     let scheduled_digest = req.canonical_digest()?;
 
@@ -4505,7 +4531,7 @@ fn portal_request_invalid_transitions_digest_fields_and_checkpoint_edges() -> Te
             &other_tenant_session,
             &item,
             std::slice::from_ref(&asgn),
-            1_100,
+            trusted_now(1_100)?,
             300,
             &crypto,
             &signers,
@@ -4526,7 +4552,7 @@ fn portal_request_invalid_transitions_digest_fields_and_checkpoint_edges() -> Te
             &session,
             &item,
             std::slice::from_ref(&closed_asgn),
-            1_100,
+            trusted_now(1_100)?,
             300,
             &crypto,
             &signers,
@@ -4541,7 +4567,7 @@ fn portal_request_invalid_transitions_digest_fields_and_checkpoint_edges() -> Te
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_500,
+            trusted_now(1_500)?,
             300,
             &crypto,
             &signers,
@@ -4558,11 +4584,11 @@ fn portal_request_invalid_transitions_digest_fields_and_checkpoint_edges() -> Te
         digest(b"edge-deny")?,
         &keys_approver,
     )?;
-    req.deny(edge_deny_sub, 1_150, &crypto, &signers)?;
+    req.deny(edge_deny_sub, trusted_now(1_150)?, &crypto, &signers)?;
     let denied_digest = req.canonical_digest()?;
     assert_ne!(scheduled_digest, denied_digest);
     assert_eq!(
-        req.expire(auth_caller(&dispatch_id)?, 1_600, &signers),
+        req.expire(auth_caller(&dispatch_id)?, trusted_now(1_600)?, &signers),
         Err(SelfServiceError::InvalidStateTransition {
             from: "denied",
             to: "expired",
@@ -4773,12 +4799,12 @@ fn portal_request_repository_sorting_and_capacity_bounds() -> TestResult {
             &alice,
             &item,
             std::slice::from_ref(&asgn),
-            created_at,
+            trusted_now(created_at)?,
             500,
         )?;
         repo.insert(r)?;
         let _ = repo.update_request(&alice.tenant_id, req_id, |txn| {
-            txn.route_approval(auth_caller(&dispatch_id)?, created_at + 1, &signers)
+            txn.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_020)?, &signers)
         })?;
     }
     let user_ids: Vec<String> = repo
@@ -4832,7 +4858,7 @@ fn portal_request_repository_sorting_and_capacity_bounds() -> TestResult {
                     &sess,
                     &t_item,
                     std::slice::from_ref(&t_asgn),
-                    1_000,
+                    trusted_now(1_000)?,
                     500,
                 )?;
                 cap_repo.insert(r)?;
@@ -4843,7 +4869,7 @@ fn portal_request_repository_sorting_and_capacity_bounds() -> TestResult {
                     &sess,
                     &t_item,
                     std::slice::from_ref(&t_asgn),
-                    1_000,
+                    trusted_now(1_000)?,
                     500,
                 )?;
                 assert_eq!(
@@ -4876,7 +4902,7 @@ fn portal_request_repository_sorting_and_capacity_bounds() -> TestResult {
                 &overflow_sess,
                 &t_item,
                 std::slice::from_ref(&overflow_asgn),
-                1_000,
+                trusted_now(1_000)?,
                 500,
             )?;
             assert_eq!(
@@ -4911,7 +4937,7 @@ fn portal_request_repository_sorting_and_capacity_bounds() -> TestResult {
         &sess5,
         &item5,
         std::slice::from_ref(&asgn5),
-        1_000,
+        trusted_now(1_000)?,
         500,
     )?;
     assert_eq!(
@@ -5182,16 +5208,16 @@ fn dispatch_permit_transport_verification_revocation_and_expiry() -> TestResult 
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
-    let _ = req.route_approval(auth_caller(&authority)?, 1_001, &signers)?;
+    let _ = req.route_approval(auth_caller(&authority)?, trusted_now(1_001)?, &signers)?;
     let minted = req.begin_download(
         auth_caller(&authority)?,
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_010,
+        trusted_now(1_010)?,
         300,
         &crypto,
         &signers,
@@ -5240,8 +5266,12 @@ fn dispatch_permit_transport_verification_revocation_and_expiry() -> TestResult 
         ),
     };
 
-    let transport_permit =
-        ExecutionDispatchPermit::verify_from_transport(wire.clone(), 1_020, &crypto, &signers)?;
+    let transport_permit = ExecutionDispatchPermit::verify_from_transport(
+        wire.clone(),
+        trusted_now(1_020)?,
+        &crypto,
+        &signers,
+    )?;
     assert_eq!(minted.policy_decision(), None);
     assert_eq!(
         transport_permit.policy_decision(),
@@ -5278,13 +5308,18 @@ fn dispatch_permit_transport_verification_revocation_and_expiry() -> TestResult 
         transport_permit.canonical_payload()?,
         minted.canonical_payload()?
     );
-    req.verify_active_permit(&transport_permit, 1_020)?;
+    req.verify_active_permit(&transport_permit, trusted_now(1_020)?)?;
 
     // Field validation, TTL ceiling, time window, wrong purpose, and tampered permit_digest.
     let mut bad_req = wire.clone();
     bad_req.request_id = String::new();
     assert_eq!(
-        ExecutionDispatchPermit::verify_from_transport(bad_req, 1_020, &crypto, &signers),
+        ExecutionDispatchPermit::verify_from_transport(
+            bad_req,
+            trusted_now(1_020)?,
+            &crypto,
+            &signers
+        ),
         Err(SelfServiceError::InvalidField {
             field: "dispatch_permit.request_id"
         })
@@ -5292,7 +5327,12 @@ fn dispatch_permit_transport_verification_revocation_and_expiry() -> TestResult 
     let mut bad_dev = wire.clone();
     bad_dev.device_id = String::new();
     assert_eq!(
-        ExecutionDispatchPermit::verify_from_transport(bad_dev, 1_020, &crypto, &signers),
+        ExecutionDispatchPermit::verify_from_transport(
+            bad_dev,
+            trusted_now(1_020)?,
+            &crypto,
+            &signers
+        ),
         Err(SelfServiceError::InvalidField {
             field: "dispatch_permit.device_id"
         })
@@ -5300,7 +5340,12 @@ fn dispatch_permit_transport_verification_revocation_and_expiry() -> TestResult 
     let mut bad_sess = wire.clone();
     bad_sess.session_id = String::new();
     assert_eq!(
-        ExecutionDispatchPermit::verify_from_transport(bad_sess, 1_020, &crypto, &signers),
+        ExecutionDispatchPermit::verify_from_transport(
+            bad_sess,
+            trusted_now(1_020)?,
+            &crypto,
+            &signers
+        ),
         Err(SelfServiceError::InvalidField {
             field: "dispatch_permit.session_id"
         })
@@ -5308,7 +5353,12 @@ fn dispatch_permit_transport_verification_revocation_and_expiry() -> TestResult 
     let mut bad_item = wire.clone();
     bad_item.item_id = String::new();
     assert_eq!(
-        ExecutionDispatchPermit::verify_from_transport(bad_item, 1_020, &crypto, &signers),
+        ExecutionDispatchPermit::verify_from_transport(
+            bad_item,
+            trusted_now(1_020)?,
+            &crypto,
+            &signers
+        ),
         Err(SelfServiceError::InvalidField {
             field: "dispatch_permit.item_id"
         })
@@ -5316,7 +5366,12 @@ fn dispatch_permit_transport_verification_revocation_and_expiry() -> TestResult 
     let mut bad_irev = wire.clone();
     bad_irev.item_revision = 0;
     assert_eq!(
-        ExecutionDispatchPermit::verify_from_transport(bad_irev, 1_020, &crypto, &signers),
+        ExecutionDispatchPermit::verify_from_transport(
+            bad_irev,
+            trusted_now(1_020)?,
+            &crypto,
+            &signers
+        ),
         Err(SelfServiceError::InvalidField {
             field: "dispatch_permit.item_revision"
         })
@@ -5324,7 +5379,12 @@ fn dispatch_permit_transport_verification_revocation_and_expiry() -> TestResult 
     let mut bad_erev = wire.clone();
     bad_erev.entitlement_revision = 0;
     assert_eq!(
-        ExecutionDispatchPermit::verify_from_transport(bad_erev, 1_020, &crypto, &signers),
+        ExecutionDispatchPermit::verify_from_transport(
+            bad_erev,
+            trusted_now(1_020)?,
+            &crypto,
+            &signers
+        ),
         Err(SelfServiceError::InvalidField {
             field: "dispatch_permit.entitlement_revision"
         })
@@ -5332,7 +5392,12 @@ fn dispatch_permit_transport_verification_revocation_and_expiry() -> TestResult 
     let mut bad_gen = wire.clone();
     bad_gen.permit_generation = 0;
     assert_eq!(
-        ExecutionDispatchPermit::verify_from_transport(bad_gen, 1_020, &crypto, &signers),
+        ExecutionDispatchPermit::verify_from_transport(
+            bad_gen,
+            trusted_now(1_020)?,
+            &crypto,
+            &signers
+        ),
         Err(SelfServiceError::InvalidField {
             field: "dispatch_permit.permit_generation"
         })
@@ -5340,7 +5405,12 @@ fn dispatch_permit_transport_verification_revocation_and_expiry() -> TestResult 
     let mut bad_route = wire.clone();
     bad_route.runner_route = ExecutionRunnerRoute::UserContextRunner;
     assert_eq!(
-        ExecutionDispatchPermit::verify_from_transport(bad_route, 1_020, &crypto, &signers),
+        ExecutionDispatchPermit::verify_from_transport(
+            bad_route,
+            trusted_now(1_020)?,
+            &crypto,
+            &signers
+        ),
         Err(SelfServiceError::InvalidField {
             field: "dispatch_permit.runner_route"
         })
@@ -5348,7 +5418,12 @@ fn dispatch_permit_transport_verification_revocation_and_expiry() -> TestResult 
     let mut bad_ttl_zero = wire.clone();
     bad_ttl_zero.expires_at_secs = bad_ttl_zero.issued_at_secs;
     assert_eq!(
-        ExecutionDispatchPermit::verify_from_transport(bad_ttl_zero, 1_020, &crypto, &signers),
+        ExecutionDispatchPermit::verify_from_transport(
+            bad_ttl_zero,
+            trusted_now(1_020)?,
+            &crypto,
+            &signers
+        ),
         Err(SelfServiceError::InvalidField {
             field: "dispatch_permit.ttl_secs"
         })
@@ -5356,29 +5431,54 @@ fn dispatch_permit_transport_verification_revocation_and_expiry() -> TestResult 
     let mut bad_ttl_hi = wire.clone();
     bad_ttl_hi.expires_at_secs = bad_ttl_hi.issued_at_secs + MAX_DISPATCH_PERMIT_TTL_SECS + 1;
     assert_eq!(
-        ExecutionDispatchPermit::verify_from_transport(bad_ttl_hi, 1_020, &crypto, &signers),
+        ExecutionDispatchPermit::verify_from_transport(
+            bad_ttl_hi,
+            trusted_now(1_020)?,
+            &crypto,
+            &signers
+        ),
         Err(SelfServiceError::InvalidField {
             field: "dispatch_permit.ttl_secs"
         })
     );
     assert_eq!(
-        ExecutionDispatchPermit::verify_from_transport(wire.clone(), 1_009, &crypto, &signers),
+        ExecutionDispatchPermit::verify_from_transport(
+            wire.clone(),
+            trusted_now(1_009)?,
+            &crypto,
+            &signers
+        ),
         Err(SelfServiceError::WindowClosed)
     );
     assert_eq!(
-        ExecutionDispatchPermit::verify_from_transport(wire.clone(), 1_310, &crypto, &signers),
+        ExecutionDispatchPermit::verify_from_transport(
+            wire.clone(),
+            trusted_now(1_310)?,
+            &crypto,
+            &signers
+        ),
         Err(SelfServiceError::PermitExpired)
     );
     let mut wrong_auth = wire.clone();
     wrong_auth.authority = principal("cache-pub")?;
     assert_eq!(
-        ExecutionDispatchPermit::verify_from_transport(wrong_auth, 1_020, &crypto, &signers),
+        ExecutionDispatchPermit::verify_from_transport(
+            wrong_auth,
+            trusted_now(1_020)?,
+            &crypto,
+            &signers
+        ),
         Err(SelfServiceError::UnauthorizedSigner)
     );
     let mut bad_digest = wire.clone();
     bad_digest.permit_digest = digest(b"forged-permit-digest")?;
     assert_eq!(
-        ExecutionDispatchPermit::verify_from_transport(bad_digest, 1_020, &crypto, &signers),
+        ExecutionDispatchPermit::verify_from_transport(
+            bad_digest,
+            trusted_now(1_020)?,
+            &crypto,
+            &signers
+        ),
         Err(SelfServiceError::InvalidField {
             field: "dispatch_permit.permit_digest"
         })
@@ -5390,22 +5490,22 @@ fn dispatch_permit_transport_verification_revocation_and_expiry() -> TestResult 
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
-    let _ = other_req.route_approval(auth_caller(&authority)?, 1_001, &signers)?;
+    let _ = other_req.route_approval(auth_caller(&authority)?, trusted_now(1_001)?, &signers)?;
     let other_permit = other_req.begin_download(
         auth_caller(&authority)?,
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_010,
+        trusted_now(1_010)?,
         300,
         &crypto,
         &signers,
     )?;
     assert_eq!(
-        req.verify_active_permit(&other_permit, 1_020),
+        req.verify_active_permit(&other_permit, trusted_now(1_020)?),
         Err(SelfServiceError::StaleRevision)
     );
     assert_eq!(
@@ -5413,7 +5513,7 @@ fn dispatch_permit_transport_verification_revocation_and_expiry() -> TestResult 
             auth_caller(&reporter_id)?,
             &other_permit,
             item.content_digest,
-            1_020,
+            trusted_now(1_020)?,
             &signers
         ),
         Err(SelfServiceError::StaleRevision)
@@ -5421,10 +5521,13 @@ fn dispatch_permit_transport_verification_revocation_and_expiry() -> TestResult 
 
     // Canceling a downloading request revokes the active permit and rejects future verification
     // and begin_install calls with PermitRevoked.
-    req.cancel(RequestActionAuthority::RequesterSession(&session), 1_025)?;
+    req.cancel(
+        RequestActionAuthority::RequesterSession(&session),
+        trusted_now(1_025)?,
+    )?;
     assert_eq!(req.active_permit_generation(), None);
     assert_eq!(
-        req.verify_active_permit(&transport_permit, 1_025),
+        req.verify_active_permit(&transport_permit, trusted_now(1_025)?),
         Err(SelfServiceError::PermitRevoked)
     );
     assert_eq!(
@@ -5432,7 +5535,7 @@ fn dispatch_permit_transport_verification_revocation_and_expiry() -> TestResult 
             auth_caller(&reporter_id)?,
             &transport_permit,
             item.content_digest,
-            1_025,
+            trusted_now(1_025)?,
             &signers
         ),
         Err(SelfServiceError::PermitRevoked)
@@ -5492,7 +5595,7 @@ fn canonical_digest_known_answer_and_per_field_sensitivity() -> TestResult {
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
     let base_digest = base.canonical_digest()?;
@@ -5505,7 +5608,7 @@ fn canonical_digest_known_answer_and_per_field_sensitivity() -> TestResult {
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
     assert_ne!(diff_req_id.immutable_binding_digest()?, base_binding);
@@ -5523,7 +5626,7 @@ fn canonical_digest_known_answer_and_per_field_sensitivity() -> TestResult {
         &other_dev_session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
     assert_ne!(diff_dev.immutable_binding_digest()?, base_binding);
@@ -5541,7 +5644,7 @@ fn canonical_digest_known_answer_and_per_field_sensitivity() -> TestResult {
         &other_sess,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
     assert_ne!(diff_sess.immutable_binding_digest()?, base_binding);
@@ -5554,7 +5657,7 @@ fn canonical_digest_known_answer_and_per_field_sensitivity() -> TestResult {
         &session,
         &item_rev2,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
     assert_ne!(diff_item_rev.immutable_binding_digest()?, base_binding);
@@ -5566,14 +5669,15 @@ fn canonical_digest_known_answer_and_per_field_sensitivity() -> TestResult {
         &session,
         &item,
         std::slice::from_ref(&asgn_user),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
     assert_ne!(diff_ctx.immutable_binding_digest()?, base_binding);
 
     // State, approval, and transition mutations alter canonical_digest while keeping
     // immutable_binding_digest strictly stable.
-    let _ = diff_req_id.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
+    let _ =
+        diff_req_id.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_001)?, &signers)?;
     let d_awaiting = diff_req_id.canonical_digest()?;
     let diff_req_binding = diff_req_id.immutable_binding_digest()?;
     let payload = encode_approval_attestation_payload(
@@ -5609,7 +5713,7 @@ fn canonical_digest_known_answer_and_per_field_sensitivity() -> TestResult {
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_002,
+        trusted_now(1_002)?,
         &crypto,
         &signers,
     )?;
@@ -5702,16 +5806,16 @@ fn completion_evidence_verification_and_restart_gating() -> TestResult {
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
-    let _ = req.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
+    let _ = req.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_001)?, &signers)?;
     let permit = req.begin_download(
         auth_caller(&dispatch_id)?,
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_002,
+        trusted_now(1_002)?,
         300,
         &crypto,
         &signers,
@@ -5720,7 +5824,7 @@ fn completion_evidence_verification_and_restart_gating() -> TestResult {
         auth_caller(&reporter_id)?,
         &permit,
         item.content_digest,
-        1_003,
+        trusted_now(1_003)?,
         &signers,
     )?;
     req.mark_restart_required(
@@ -5728,7 +5832,7 @@ fn completion_evidence_verification_and_restart_gating() -> TestResult {
             caller: auth_caller(&reporter_id)?,
             authorized_signers: &signers,
         },
-        1_004,
+        trusted_now(1_004)?,
     )?;
 
     let req_binding_digest = req.immutable_binding_digest()?;
@@ -5858,7 +5962,7 @@ fn completion_evidence_verification_and_restart_gating() -> TestResult {
         &signers,
     )?;
     assert_eq!(
-        req.complete(&ev_b, 1_010, &signers),
+        req.complete(&ev_b, trusted_now(1_010)?, &signers),
         Err(SelfServiceError::TenantMismatch)
     );
 
@@ -5909,7 +6013,7 @@ fn completion_evidence_verification_and_restart_gating() -> TestResult {
             &signers,
         )?;
         assert_eq!(
-            req.complete(&ev, 1_010, &signers),
+            req.complete(&ev, trusted_now(1_010)?, &signers),
             Err(SelfServiceError::StaleRevision)
         );
     }
@@ -5930,7 +6034,7 @@ fn completion_evidence_verification_and_restart_gating() -> TestResult {
     assert!(valid_ev.post_restart_verified());
     assert_eq!(valid_ev.evidence_digest(), digest(b"post-reboot-ok")?);
 
-    req.complete(&valid_ev, 1_010, &signers)?;
+    req.complete(&valid_ev, trusted_now(1_010)?, &signers)?;
     assert_eq!(req.state(), PortalRequestState::Completed);
 
     Ok(())
@@ -6040,7 +6144,7 @@ fn mutation_boundary_and_field_isolation_checks() -> TestResult {
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        2_000,
+        trusted_now(2_000)?,
         3_600,
     )?;
     assert_eq!(req.item_revision(), 3);
@@ -6055,12 +6159,12 @@ fn mutation_boundary_and_field_isolation_checks() -> TestResult {
         &session,
         &restart_item,
         std::slice::from_ref(&asgn),
-        2_000,
+        trusted_now(2_000)?,
         3_600,
     )?;
     assert!(pre_cancel_req.requires_restart());
 
-    let _ = req.route_approval(auth_caller(&dispatch_auth)?, 2_001, &signers)?;
+    let _ = req.route_approval(auth_caller(&dispatch_auth)?, trusted_now(2_001)?, &signers)?;
     let binding = req.immutable_binding_digest()?;
     let att_payload = encode_approval_attestation_payload(
         &tenant_a,
@@ -6095,7 +6199,7 @@ fn mutation_boundary_and_field_isolation_checks() -> TestResult {
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        2_002,
+        trusted_now(2_002)?,
         &crypto,
         &signers,
     )?;
@@ -6108,7 +6212,7 @@ fn mutation_boundary_and_field_isolation_checks() -> TestResult {
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        2_010,
+        trusted_now(2_010)?,
         MAX_DISPATCH_PERMIT_TTL_SECS,
         &crypto,
         &signers,
@@ -6162,7 +6266,7 @@ fn mutation_boundary_and_field_isolation_checks() -> TestResult {
                 &keys_dispatch,
             ),
         },
-        2_010,
+        trusted_now(2_010)?,
         &crypto,
         &signers,
     )?;
@@ -6173,13 +6277,16 @@ fn mutation_boundary_and_field_isolation_checks() -> TestResult {
 
     // Canceling BEFORE begin_download (permit_generation == 0) must return InvalidStateTransition
     // on begin_install, not PermitRevoked.
-    pre_cancel_req.cancel(RequestActionAuthority::RequesterSession(&session), 2_005)?;
+    pre_cancel_req.cancel(
+        RequestActionAuthority::RequesterSession(&session),
+        trusted_now(2_005)?,
+    )?;
     assert_eq!(
         pre_cancel_req.begin_install(
             auth_caller(&reporter_id)?,
             &permit,
             item.content_digest,
-            2_011,
+            trusted_now(2_011)?,
             &signers
         ),
         Err(SelfServiceError::InvalidStateTransition {
@@ -6196,7 +6303,7 @@ fn mutation_boundary_and_field_isolation_checks() -> TestResult {
         auth_caller(&reporter_id)?,
         &permit,
         item.content_digest,
-        2_011,
+        trusted_now(2_011)?,
         &signers,
     )?;
     let ev_too_early = sign_completion_evidence(
@@ -6210,7 +6317,7 @@ fn mutation_boundary_and_field_isolation_checks() -> TestResult {
         &signers,
     )?;
     assert_eq!(
-        req.complete(&ev_too_early, 2_020, &signers),
+        req.complete(&ev_too_early, trusted_now(2_020)?, &signers),
         Err(SelfServiceError::InvalidField {
             field: "completion_evidence.observed_at_secs",
         })
@@ -6226,7 +6333,7 @@ fn mutation_boundary_and_field_isolation_checks() -> TestResult {
         &signers,
     )?;
     assert_eq!(
-        req.complete(&ev_future, 2_020, &signers),
+        req.complete(&ev_future, trusted_now(2_020)?, &signers),
         Err(SelfServiceError::InvalidField {
             field: "completion_evidence.observed_at_secs",
         })
@@ -6241,7 +6348,7 @@ fn mutation_boundary_and_field_isolation_checks() -> TestResult {
         &crypto,
         &signers,
     )?;
-    req.complete(&ev_at_install, 2_020, &signers)?;
+    req.complete(&ev_at_install, trusted_now(2_020)?, &signers)?;
     assert_eq!(req.state(), PortalRequestState::Completed);
 
     Ok(())
@@ -6296,20 +6403,20 @@ fn runtime_restart_latch_survives_unknown_and_enforces_post_restart_evidence() -
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
     assert!(!req.requires_restart());
     assert!(!req.restart_required_effective());
     assert!(!req.view().restart_required_effective);
 
-    let _ = req.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
+    let _ = req.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_001)?, &signers)?;
     let permit = req.begin_download(
         auth_caller(&dispatch_id)?,
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_002,
+        trusted_now(1_002)?,
         300,
         &crypto,
         &signers,
@@ -6319,7 +6426,7 @@ fn runtime_restart_latch_survives_unknown_and_enforces_post_restart_evidence() -
         auth_caller(&reporter_id)?,
         &permit,
         item.content_digest,
-        1_003,
+        trusted_now(1_003)?,
         &signers,
     )?;
     assert_eq!(req.consumed_permit_generation(), Some(1));
@@ -6330,7 +6437,7 @@ fn runtime_restart_latch_survives_unknown_and_enforces_post_restart_evidence() -
             caller: auth_caller(&reporter_id)?,
             authorized_signers: &signers,
         },
-        1_004,
+        trusted_now(1_004)?,
     )?;
     assert!(!req.requires_restart());
     assert!(req.restart_required_effective());
@@ -6339,7 +6446,7 @@ fn runtime_restart_latch_survives_unknown_and_enforces_post_restart_evidence() -
     assert_ne!(digest_before_latch, digest_after_latch);
 
     // Transition RestartRequired -> Unknown must NOT clear the latched restart requirement.
-    req.mark_unknown(auth_caller(&dispatch_id)?, 1_005, &signers)?;
+    req.mark_unknown(auth_caller(&dispatch_id)?, trusted_now(1_005)?, &signers)?;
     assert!(req.restart_required_effective());
     assert!(req.view().restart_required_effective);
 
@@ -6354,7 +6461,7 @@ fn runtime_restart_latch_survives_unknown_and_enforces_post_restart_evidence() -
         &signers,
     )?;
     assert_eq!(
-        req.complete(&pre_restart, 1_006, &signers),
+        req.complete(&pre_restart, trusted_now(1_006)?, &signers),
         Err(SelfServiceError::PostRestartEvidenceRequired)
     );
 
@@ -6368,7 +6475,7 @@ fn runtime_restart_latch_survives_unknown_and_enforces_post_restart_evidence() -
         &crypto,
         &signers,
     )?;
-    req.complete(&post_restart, 1_007, &signers)?;
+    req.complete(&post_restart, trusted_now(1_007)?, &signers)?;
     assert_eq!(req.state(), PortalRequestState::Completed);
     Ok(())
 }
@@ -6429,10 +6536,10 @@ fn bound_schedule_restart_and_recovery_drift_fail_closed_and_clamp_permit_expiry
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
-    let _ = req.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
+    let _ = req.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_001)?, &signers)?;
     let binding = req.immutable_binding_digest()?;
     let make_approval = || -> Result<ApprovalSubmission, Box<dyn std::error::Error>> {
         let payload = encode_approval_attestation_payload(
@@ -6476,7 +6583,7 @@ fn bound_schedule_restart_and_recovery_drift_fail_closed_and_clamp_permit_expiry
             &session,
             &item,
             std::slice::from_ref(&widened_asgn),
-            1_002,
+            trusted_now(1_002)?,
             &crypto,
             &signers,
         ),
@@ -6490,7 +6597,7 @@ fn bound_schedule_restart_and_recovery_drift_fail_closed_and_clamp_permit_expiry
             &session,
             &item,
             std::slice::from_ref(&narrowed_asgn),
-            1_002,
+            trusted_now(1_002)?,
             &crypto,
             &signers,
         ),
@@ -6504,7 +6611,7 @@ fn bound_schedule_restart_and_recovery_drift_fail_closed_and_clamp_permit_expiry
             &session,
             &restart_drifted_item,
             std::slice::from_ref(&asgn),
-            1_002,
+            trusted_now(1_002)?,
             &crypto,
             &signers,
         ),
@@ -6518,7 +6625,7 @@ fn bound_schedule_restart_and_recovery_drift_fail_closed_and_clamp_permit_expiry
             &session,
             &recovery_drifted_item,
             std::slice::from_ref(&asgn),
-            1_002,
+            trusted_now(1_002)?,
             &crypto,
             &signers,
         ),
@@ -6531,7 +6638,7 @@ fn bound_schedule_restart_and_recovery_drift_fail_closed_and_clamp_permit_expiry
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_002,
+        trusted_now(1_002)?,
         &crypto,
         &signers,
     )?;
@@ -6544,7 +6651,7 @@ fn bound_schedule_restart_and_recovery_drift_fail_closed_and_clamp_permit_expiry
             &session,
             &item,
             std::slice::from_ref(&widened_asgn),
-            1_100,
+            trusted_now(1_100)?,
             600,
             &crypto,
             &signers,
@@ -6557,7 +6664,7 @@ fn bound_schedule_restart_and_recovery_drift_fail_closed_and_clamp_permit_expiry
             &session,
             &restart_drifted_item,
             std::slice::from_ref(&asgn),
-            1_100,
+            trusted_now(1_100)?,
             600,
             &crypto,
             &signers,
@@ -6570,7 +6677,7 @@ fn bound_schedule_restart_and_recovery_drift_fail_closed_and_clamp_permit_expiry
             &session,
             &recovery_drifted_item,
             std::slice::from_ref(&asgn),
-            1_100,
+            trusted_now(1_100)?,
             600,
             &crypto,
             &signers,
@@ -6584,14 +6691,14 @@ fn bound_schedule_restart_and_recovery_drift_fail_closed_and_clamp_permit_expiry
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_100,
+        trusted_now(1_100)?,
         600,
         &crypto,
         &signers,
     )?;
     assert_eq!(permit.expires_at_secs(), 1_200);
     assert_eq!(
-        req.verify_active_permit(&permit, 1_200),
+        req.verify_active_permit(&permit, trusted_now(1_200)?),
         Err(SelfServiceError::PermitExpired)
     );
     Ok(())
@@ -6735,21 +6842,22 @@ fn completion_evidence_device_session_binding_and_permit_generation_enforcement(
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
-    let _ = unstarted_req.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
+    let _ =
+        unstarted_req.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_001)?, &signers)?;
     let _ = unstarted_req.begin_download(
         auth_caller(&dispatch_id)?,
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_002,
+        trusted_now(1_002)?,
         300,
         &crypto,
         &signers,
     )?;
-    unstarted_req.mark_unknown(auth_caller(&dispatch_id)?, 1_003, &signers)?;
+    unstarted_req.mark_unknown(auth_caller(&dispatch_id)?, trusted_now(1_003)?, &signers)?;
     assert_eq!(unstarted_req.consumed_permit_generation(), None);
     let unstarted_ev = sign_completion_evidence(
         &unstarted_req,
@@ -6762,7 +6870,7 @@ fn completion_evidence_device_session_binding_and_permit_generation_enforcement(
         &signers,
     )?;
     assert_eq!(
-        unstarted_req.complete(&unstarted_ev, 1_004, &signers),
+        unstarted_req.complete(&unstarted_ev, trusted_now(1_004)?, &signers),
         Err(SelfServiceError::StaleRevision)
     );
 
@@ -6772,16 +6880,16 @@ fn completion_evidence_device_session_binding_and_permit_generation_enforcement(
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
-    let _ = req.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
+    let _ = req.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_001)?, &signers)?;
     let permit = req.begin_download(
         auth_caller(&dispatch_id)?,
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_002,
+        trusted_now(1_002)?,
         300,
         &crypto,
         &signers,
@@ -6790,7 +6898,7 @@ fn completion_evidence_device_session_binding_and_permit_generation_enforcement(
         auth_caller(&reporter_a)?,
         &permit,
         item.content_digest,
-        1_003,
+        trusted_now(1_003)?,
         &signers,
     )?;
     let binding = req.immutable_binding_digest()?;
@@ -6880,7 +6988,7 @@ fn completion_evidence_device_session_binding_and_permit_generation_enforcement(
         &signers,
     )?;
     assert_eq!(
-        req.complete(&wrong_dev_ev, 1_005, &signers),
+        req.complete(&wrong_dev_ev, trusted_now(1_005)?, &signers),
         Err(SelfServiceError::SessionMismatch)
     );
 
@@ -6925,7 +7033,7 @@ fn completion_evidence_device_session_binding_and_permit_generation_enforcement(
         &signers,
     )?;
     assert_eq!(
-        req.complete(&wrong_sess_ev, 1_005, &signers),
+        req.complete(&wrong_sess_ev, trusted_now(1_005)?, &signers),
         Err(SelfServiceError::SessionMismatch)
     );
 
@@ -6971,7 +7079,7 @@ fn completion_evidence_device_session_binding_and_permit_generation_enforcement(
             &signers,
         )?;
         assert_eq!(
-            req.complete(&ev, 1_005, &signers),
+            req.complete(&ev, trusted_now(1_005)?, &signers),
             Err(SelfServiceError::StaleRevision)
         );
     }
@@ -6987,7 +7095,7 @@ fn completion_evidence_device_session_binding_and_permit_generation_enforcement(
         &crypto,
         &signers,
     )?;
-    req.complete(&ok_ev, 1_006, &signers)?;
+    req.complete(&ok_ev, trusted_now(1_006)?, &signers)?;
     assert_eq!(req.state(), PortalRequestState::Completed);
     Ok(())
 }
@@ -7093,10 +7201,14 @@ fn approver_revocation_revalidation_during_quorum_and_begin_download() -> TestRe
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
-    let _ = req.route_approval(auth_caller(&dispatch_id)?, 1_001, &full_signers)?;
+    let _ = req.route_approval(
+        auth_caller(&dispatch_id)?,
+        trusted_now(1_001)?,
+        &full_signers,
+    )?;
     let binding = req.immutable_binding_digest()?;
     let make_att = |approver: &PrincipalId,
                     keys: &[TrustedComponentKey],
@@ -7140,7 +7252,7 @@ fn approver_revocation_revalidation_during_quorum_and_begin_download() -> TestRe
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_002,
+            trusted_now(1_002)?,
             &crypto,
             &full_signers,
         )?,
@@ -7154,7 +7266,7 @@ fn approver_revocation_revalidation_during_quorum_and_begin_download() -> TestRe
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_003,
+            trusted_now(1_003)?,
             &crypto,
             &revoked_app1_signers,
         ),
@@ -7170,7 +7282,7 @@ fn approver_revocation_revalidation_during_quorum_and_begin_download() -> TestRe
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_004,
+            trusted_now(1_004)?,
             &crypto,
             &full_signers,
         )?,
@@ -7184,7 +7296,7 @@ fn approver_revocation_revalidation_during_quorum_and_begin_download() -> TestRe
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_005,
+            trusted_now(1_005)?,
             300,
             &crypto,
             &revoked_app1_signers,
@@ -7197,7 +7309,7 @@ fn approver_revocation_revalidation_during_quorum_and_begin_download() -> TestRe
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_005,
+            trusted_now(1_005)?,
             300,
             &crypto,
             &rotated_app1_signers,
@@ -7212,7 +7324,7 @@ fn approver_revocation_revalidation_during_quorum_and_begin_download() -> TestRe
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_005,
+        trusted_now(1_005)?,
         300,
         &crypto,
         &full_signers,
@@ -7257,7 +7369,7 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
     )?;
     store.put_ephemeral(
         verify_cache_for_store(&active_c, &pub_keys, &crypto, &signers)?,
-        1_000,
+        trusted_now(1_000)?,
     )?;
 
     let dev1_churn: usize = 64;
@@ -7279,7 +7391,7 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
         )?;
         store.put_ephemeral(
             verify_cache_for_store(&c, &pub_keys, &crypto, &signers)?,
-            1_000,
+            trusted_now(1_000)?,
         )?;
         assert!(store.purge_session(&s));
     }
@@ -7305,7 +7417,7 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
     assert_eq!(
         store.put_ephemeral(
             verify_cache_for_store(&replay_dev1, &pub_keys, &crypto, &signers)?,
-            1_000,
+            trusted_now(1_000)?,
         ),
         Err(SelfServiceError::CacheRollbackDetected)
     );
@@ -7322,7 +7434,7 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
         OfflineCatalogCache::from_projection(&dev2_sess, publisher.clone(), 1, vec![], 1_000, 600)?;
     store.put_ephemeral(
         verify_cache_for_store(&dev2_c, &pub_keys, &crypto, &signers)?,
-        1_000,
+        trusted_now(1_000)?,
     )?;
     assert_eq!(store.highest_generation(&dev2_sess), Some(1));
     assert_eq!(store.highest_generation(&active_s), Some(dev1_floor));
@@ -7339,7 +7451,7 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
     )?;
     store.put_ephemeral(
         verify_cache_for_store(&fresh_dev1, &pub_keys, &crypto, &signers)?,
-        1_000,
+        trusted_now(1_000)?,
     )?;
     assert_eq!(store.highest_generation(&next_dev1), Some(dev1_floor + 1));
 
@@ -7357,7 +7469,7 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
         let c = OfflineCatalogCache::from_projection(&s, publisher.clone(), 1, vec![], 1_000, 600)?;
         floor_store.put_ephemeral(
             verify_cache_for_store(&c, &pub_keys, &crypto, &signers)?,
-            1_000,
+            trusted_now(1_000)?,
         )?;
         assert!(floor_store.purge_session(&s));
     }
@@ -7387,7 +7499,7 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
     assert_eq!(
         floor_store.put_ephemeral(
             verify_cache_for_store(&overflow_c, &pub_keys, &crypto, &signers)?,
-            1_000,
+            trusted_now(1_000)?,
         ),
         Err(SelfServiceError::CapacityExceeded {
             resource: "session_cache_store.tenant_device_floors",
@@ -7457,19 +7569,19 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
     )?;
     iso_store.put_ephemeral(
         verify_cache_for_store(&alice_a_c1, &pub_keys, &crypto, &signers_multi)?,
-        1_000,
+        trusted_now(1_000)?,
     )?;
     iso_store.put_ephemeral(
         verify_cache_for_store(&bob_a_c1, &pub_keys, &crypto, &signers_multi)?,
-        1_000,
+        trusted_now(1_000)?,
     )?;
     iso_store.put_ephemeral(
         verify_cache_for_store(&alice_b_c1, &pub_keys_b, &crypto, &signers_multi)?,
-        1_000,
+        trusted_now(1_000)?,
     )?;
 
     assert_eq!(
-        iso_store.purge_user_sessions(&tenant_a, &principal("alice")?, 1_000),
+        iso_store.purge_user_sessions(&tenant_a, &principal("alice")?, trusted_now(1_000)?)?,
         1
     );
 
@@ -7516,11 +7628,11 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
     )?;
     iso_store.put_ephemeral(
         verify_cache_for_store(&bob_a_c2, &pub_keys, &crypto, &signers_multi)?,
-        1_000,
+        trusted_now(1_000)?,
     )?;
     iso_store.put_ephemeral(
         verify_cache_for_store(&alice_b_c2, &pub_keys_b, &crypto, &signers_multi)?,
-        1_000,
+        trusted_now(1_000)?,
     )?;
     Ok(())
 }
@@ -7556,7 +7668,7 @@ fn canonical_payloads_match_independent_known_answer_vectors() -> TestResult {
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
 
@@ -7570,7 +7682,7 @@ fn canonical_payloads_match_independent_known_answer_vectors() -> TestResult {
     // 2. canonical_digest (initial Requested state)
     assert_eq!(
         req.canonical_digest()?.to_hex(),
-        "5f09f127ea1335dddf456f920dff27dc743a9594a37b20231c45437390f4227d"
+        "8c8f1ded8806972b036e1d651cb8dd7ef44cfa3a373d4e7b2108a1af705bdd18"
     );
 
     // 3. encode_approval_attestation_payload
@@ -7808,21 +7920,21 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
 
     // route_approval rejects unauthorized callers (outsider or wrong purpose).
     assert_eq!(
-        req.route_approval(auth_caller(&outsider)?, 1_001, &signers),
+        req.route_approval(auth_caller(&outsider)?, trusted_now(1_001)?, &signers),
         Err(SelfServiceError::UnauthorizedSigner)
     );
     assert_eq!(
-        req.route_approval(auth_caller(&reporter_1)?, 1_001, &signers),
+        req.route_approval(auth_caller(&reporter_1)?, trusted_now(1_001)?, &signers),
         Err(SelfServiceError::UnauthorizedSigner)
     );
     assert_eq!(
-        req.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?,
+        req.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_001)?, &signers)?,
         PortalRequestState::Approved
     );
 
@@ -7832,7 +7944,7 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
         req.schedule(
             RequestActionAuthority::RequesterSession(&wrong_tenant_session),
             1_050,
-            1_002
+            trusted_now(1_002)?
         ),
         Err(SelfServiceError::TenantMismatch)
     );
@@ -7840,7 +7952,7 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
         req.schedule(
             RequestActionAuthority::RequesterSession(&wrong_user_session),
             1_050,
-            1_002
+            trusted_now(1_002)?
         ),
         Err(SelfServiceError::SessionMismatch)
     );
@@ -7851,7 +7963,7 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
                 authorized_signers: &signers,
             },
             1_050,
-            1_002,
+            trusted_now(1_002)?,
         ),
         Err(SelfServiceError::UnauthorizedSigner)
     );
@@ -7861,7 +7973,7 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
             authorized_signers: &signers,
         },
         1_050,
-        1_002,
+        trusted_now(1_002)?,
     )?;
     assert_eq!(req.state(), PortalRequestState::Scheduled);
 
@@ -7872,7 +7984,7 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_050,
+            trusted_now(1_050)?,
             300,
             &crypto,
             &signers,
@@ -7884,7 +7996,7 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_050,
+        trusted_now(1_050)?,
         300,
         &crypto,
         &signers,
@@ -7897,7 +8009,7 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
             auth_caller(&outsider)?,
             &permit,
             item.content_digest,
-            1_055,
+            trusted_now(1_055)?,
             &signers
         ),
         Err(SelfServiceError::UnauthorizedSigner)
@@ -7907,7 +8019,7 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
             auth_caller(&dispatch_id)?,
             &permit,
             item.content_digest,
-            1_055,
+            trusted_now(1_055)?,
             &signers
         ),
         Err(SelfServiceError::UnauthorizedSigner)
@@ -7917,7 +8029,7 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
             auth_caller(&reporter_other)?,
             &permit,
             item.content_digest,
-            1_055,
+            trusted_now(1_055)?,
             &signers
         ),
         Err(SelfServiceError::UnauthorizedSigner)
@@ -7926,7 +8038,7 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
         auth_caller(&reporter_1)?,
         &permit,
         item.content_digest,
-        1_055,
+        trusted_now(1_055)?,
         &signers,
     )?;
 
@@ -7938,7 +8050,7 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
                 caller: auth_caller(&reporter_other)?,
                 authorized_signers: &signers,
             },
-            1_056,
+            trusted_now(1_056)?,
         ),
         Err(SelfServiceError::UnauthorizedSigner)
     );
@@ -7948,7 +8060,7 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
                 caller: auth_caller(&outsider)?,
                 authorized_signers: &signers,
             },
-            1_056,
+            trusted_now(1_056)?,
         ),
         Err(SelfServiceError::UnauthorizedSigner)
     );
@@ -7957,13 +8069,13 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
             caller: auth_caller(&dispatch_id)?,
             authorized_signers: &signers,
         },
-        1_056,
+        trusted_now(1_056)?,
     )?;
     assert_eq!(
-        req.mark_unknown(auth_caller(&outsider)?, 1_057, &signers),
+        req.mark_unknown(auth_caller(&outsider)?, trusted_now(1_057)?, &signers),
         Err(SelfServiceError::UnauthorizedSigner)
     );
-    req.mark_unknown(auth_caller(&dispatch_id)?, 1_057, &signers)?;
+    req.mark_unknown(auth_caller(&dispatch_id)?, trusted_now(1_057)?, &signers)?;
     assert_eq!(
         req.fail(
             ExecutionActionAuthority::EndpointReporter {
@@ -7971,7 +8083,7 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
                 authorized_signers: &signers,
             },
             None,
-            1_058,
+            trusted_now(1_058)?,
         ),
         Err(SelfServiceError::UnauthorizedSigner)
     );
@@ -7981,7 +8093,7 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
             authorized_signers: &signers,
         },
         Some(digest(b"dispatch-fail")?),
-        1_058,
+        trusted_now(1_058)?,
     )?;
     assert_eq!(req.state(), PortalRequestState::Failed);
 
@@ -7992,13 +8104,13 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
     assert_eq!(
         r_cancel.cancel(
             RequestActionAuthority::RequesterSession(&wrong_user_session),
-            1_001
+            trusted_now(1_001)?
         ),
         Err(SelfServiceError::SessionMismatch)
     );
@@ -8008,7 +8120,7 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
                 caller: auth_caller(&outsider)?,
                 authorized_signers: &signers,
             },
-            1_001,
+            trusted_now(1_001)?,
         ),
         Err(SelfServiceError::UnauthorizedSigner)
     );
@@ -8017,7 +8129,7 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
             caller: auth_caller(&dispatch_id)?,
             authorized_signers: &signers,
         },
-        1_001,
+        trusted_now(1_001)?,
     )?;
     assert_eq!(r_cancel.state(), PortalRequestState::Canceled);
 
@@ -8027,14 +8139,14 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         100,
     )?;
     assert_eq!(
-        r_exp.expire(auth_caller(&outsider)?, 1_200, &signers),
+        r_exp.expire(auth_caller(&outsider)?, trusted_now(1_200)?, &signers),
         Err(SelfServiceError::UnauthorizedSigner)
     );
-    r_exp.expire(auth_caller(&dispatch_id)?, 1_200, &signers)?;
+    r_exp.expire(auth_caller(&dispatch_id)?, trusted_now(1_200)?, &signers)?;
     assert_eq!(r_exp.state(), PortalRequestState::Expired);
 
     // VerifiedDenialAttestation::verify structural/auth/crypto validation and getters, plus
@@ -8044,7 +8156,7 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
     let valid_deny_sub = sign_denial_submission(
@@ -8113,19 +8225,19 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
     let mut ui_click_deny = valid_deny_sub.clone();
     ui_click_deny.authority = ApprovalAuthority::ManagementUiClickOnly;
     assert_eq!(
-        r_deny.deny(ui_click_deny, 1_010, &crypto, &signers),
+        r_deny.deny(ui_click_deny, trusted_now(1_010)?, &crypto, &signers),
         Err(SelfServiceError::ApprovalNotIndependent)
     );
     let mut tampered_deny = valid_deny_sub.clone();
     tampered_deny.denied_at_secs = 1_011;
     assert!(matches!(
-        r_deny.deny(tampered_deny, 1_015, &crypto, &signers),
+        r_deny.deny(tampered_deny, trusted_now(1_015)?, &crypto, &signers),
         Err(SelfServiceError::SignatureVerify(_))
     ));
     let mut unauthorized_deny = valid_deny_sub.clone();
     unauthorized_deny.denier = outsider;
     assert_eq!(
-        r_deny.deny(unauthorized_deny, 1_010, &crypto, &signers),
+        r_deny.deny(unauthorized_deny, trusted_now(1_010)?, &crypto, &signers),
         Err(SelfServiceError::UnauthorizedSigner)
     );
 
@@ -8162,7 +8274,7 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
         ),
     };
     assert_eq!(
-        r_deny.deny(cross_tenant_deny, 1_010, &crypto, &signers),
+        r_deny.deny(cross_tenant_deny, trusted_now(1_010)?, &crypto, &signers),
         Err(SelfServiceError::TenantMismatch)
     );
 
@@ -8247,7 +8359,7 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
             ),
         };
         assert_eq!(
-            r_deny.deny(stale_sub, 1_010, &crypto, &signers),
+            r_deny.deny(stale_sub, trusted_now(1_010)?, &crypto, &signers),
             Err(expected_err)
         );
     }
@@ -8262,7 +8374,7 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
         &keys_app1,
     )?;
     assert_eq!(
-        r_deny.deny(early_deny, 1_010, &crypto, &signers),
+        r_deny.deny(early_deny, trusted_now(1_010)?, &crypto, &signers),
         Err(SelfServiceError::InvalidField {
             field: "denial.denied_at_secs"
         })
@@ -8276,14 +8388,14 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
         &keys_app1,
     )?;
     assert_eq!(
-        r_deny.deny(future_deny, 1_010, &crypto, &signers),
+        r_deny.deny(future_deny, trusted_now(1_010)?, &crypto, &signers),
         Err(SelfServiceError::InvalidField {
             field: "denial.denied_at_secs"
         })
     );
 
     // Valid signed denial succeeds and attributes the transition actor to the verified denier.
-    r_deny.deny(valid_deny_sub, 1_010, &crypto, &signers)?;
+    r_deny.deny(valid_deny_sub, trusted_now(1_010)?, &crypto, &signers)?;
     assert_eq!(r_deny.state(), PortalRequestState::Denied);
     assert_eq!(
         r_deny.transitions().last().map(|t| &t.actor),
@@ -8417,18 +8529,27 @@ fn revoked_approver_pruning_allows_quorum_recovery_and_resets_scheduled_state() 
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
     // Pruning in Requested state fails with InvalidStateTransition.
     assert_eq!(
-        req.prune_revoked_approvals(auth_caller(&dispatch_id)?, 1_001, &crypto, &initial_signers),
+        req.prune_revoked_approvals(
+            auth_caller(&dispatch_id)?,
+            trusted_now(1_001)?,
+            &crypto,
+            &initial_signers
+        ),
         Err(SelfServiceError::InvalidStateTransition {
             from: "requested",
             to: "awaiting-approval",
         })
     );
-    let _ = req.route_approval(auth_caller(&dispatch_id)?, 1_001, &initial_signers)?;
+    let _ = req.route_approval(
+        auth_caller(&dispatch_id)?,
+        trusted_now(1_001)?,
+        &initial_signers,
+    )?;
     let binding = req.immutable_binding_digest()?;
     let make_att = |approver: &PrincipalId,
                     keys: &[TrustedComponentKey],
@@ -8472,7 +8593,7 @@ fn revoked_approver_pruning_allows_quorum_recovery_and_resets_scheduled_state() 
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_002,
+        trusted_now(1_002)?,
         &crypto,
         &initial_signers,
     )?;
@@ -8480,7 +8601,7 @@ fn revoked_approver_pruning_allows_quorum_recovery_and_resets_scheduled_state() 
     assert_eq!(
         req.prune_revoked_approvals(
             auth_caller(&outsider)?,
-            1_003,
+            trusted_now(1_003)?,
             &crypto,
             &app1_revoked_signers
         ),
@@ -8488,13 +8609,18 @@ fn revoked_approver_pruning_allows_quorum_recovery_and_resets_scheduled_state() 
     );
     // No-op when all recorded approvals remain valid.
     assert!(
-        req.prune_revoked_approvals(auth_caller(&dispatch_id)?, 1_003, &crypto, &initial_signers)?
-            .is_empty()
+        req.prune_revoked_approvals(
+            auth_caller(&dispatch_id)?,
+            trusted_now(1_003)?,
+            &crypto,
+            &initial_signers
+        )?
+        .is_empty()
     );
     // Pruning under app1_revoked_signers removes app_1 and unblocks quorum completion with app_2 + app_3.
     let pruned = req.prune_revoked_approvals(
         auth_caller(&dispatch_id)?,
-        1_004,
+        trusted_now(1_004)?,
         &crypto,
         &app1_revoked_signers,
     )?;
@@ -8507,7 +8633,7 @@ fn revoked_approver_pruning_allows_quorum_recovery_and_resets_scheduled_state() 
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_005,
+        trusted_now(1_005)?,
         &crypto,
         &initial_signers,
     )?;
@@ -8517,7 +8643,7 @@ fn revoked_approver_pruning_allows_quorum_recovery_and_resets_scheduled_state() 
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_006,
+            trusted_now(1_006)?,
             &crypto,
             &initial_signers,
         )?,
@@ -8526,7 +8652,7 @@ fn revoked_approver_pruning_allows_quorum_recovery_and_resets_scheduled_state() 
     req.schedule(
         RequestActionAuthority::RequesterSession(&session),
         1_100,
-        1_007,
+        trusted_now(1_007)?,
     )?;
     assert_eq!(req.state(), PortalRequestState::Scheduled);
     assert_eq!(req.view().scheduled_for_secs, Some(1_100));
@@ -8535,7 +8661,7 @@ fn revoked_approver_pruning_allows_quorum_recovery_and_resets_scheduled_state() 
     // AwaitingApproval, clears scheduled_for_secs, and retains valid app_2 approval!
     let pruned_sched = req.prune_revoked_approvals(
         auth_caller(&dispatch_id)?,
-        1_008,
+        trusted_now(1_008)?,
         &crypto,
         &app1_rotated_signers,
     )?;
@@ -8552,7 +8678,7 @@ fn revoked_approver_pruning_allows_quorum_recovery_and_resets_scheduled_state() 
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_009,
+            trusted_now(1_009)?,
             &crypto,
             &app1_rotated_signers,
         )?,
@@ -8563,7 +8689,7 @@ fn revoked_approver_pruning_allows_quorum_recovery_and_resets_scheduled_state() 
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_010,
+        trusted_now(1_010)?,
         300,
         &crypto,
         &app1_rotated_signers,
@@ -8626,42 +8752,42 @@ fn reconcile_abandoned_execution_transitions_stale_in_flight_requests_and_enable
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
     repo.insert(r_dl)?;
     let dl_permit = repo.update_request(&tenant_a, "req-stale-dl", |txn| {
-        let _ = txn.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
+        let _ = txn.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_001)?, &signers)?;
         txn.begin_download(
             auth_caller(&dispatch_id)?,
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_002,
+            trusted_now(1_002)?,
             300,
             &crypto,
             &signers,
         )
     })?;
 
-    // 2. Stale Installing (updated at 1_003) -> should be reconciled to Failed.
+    // 2. Stale Installing (updated at 1_013) -> should be reconciled to Failed.
     let r_inst = PortalRequest::submit(
         "req-stale-inst".to_owned(),
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_010)?,
         3_600,
     )?;
     repo.insert(r_inst)?;
     repo.update_request(&tenant_a, "req-stale-inst", |txn| {
-        let _ = txn.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
+        let _ = txn.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_011)?, &signers)?;
         let inst_permit = txn.begin_download(
             auth_caller(&dispatch_id)?,
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_002,
+            trusted_now(1_012)?,
             300,
             &crypto,
             &signers,
@@ -8670,29 +8796,29 @@ fn reconcile_abandoned_execution_transitions_stale_in_flight_requests_and_enable
             auth_caller(&reporter_id)?,
             &inst_permit,
             item.content_digest,
-            1_003,
+            trusted_now(1_013)?,
             &signers,
         )
     })?;
 
-    // 3. Stale RestartRequired (updated at 1_004) -> should be reconciled to Failed.
+    // 3. Stale RestartRequired (updated at 1_024) -> should be reconciled to Failed.
     let r_restart = PortalRequest::submit(
         "req-stale-restart".to_owned(),
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_020)?,
         3_600,
     )?;
     repo.insert(r_restart)?;
     repo.update_request(&tenant_a, "req-stale-restart", |txn| {
-        let _ = txn.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
+        let _ = txn.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_021)?, &signers)?;
         let restart_permit = txn.begin_download(
             auth_caller(&dispatch_id)?,
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_002,
+            trusted_now(1_022)?,
             300,
             &crypto,
             &signers,
@@ -8701,7 +8827,7 @@ fn reconcile_abandoned_execution_transitions_stale_in_flight_requests_and_enable
             auth_caller(&reporter_id)?,
             &restart_permit,
             item.content_digest,
-            1_003,
+            trusted_now(1_023)?,
             &signers,
         )?;
         txn.mark_restart_required(
@@ -8709,33 +8835,33 @@ fn reconcile_abandoned_execution_transitions_stale_in_flight_requests_and_enable
                 caller: auth_caller(&reporter_id)?,
                 authorized_signers: &signers,
             },
-            1_004,
+            trusted_now(1_024)?,
         )
     })?;
 
-    // 4. Stale Unknown (updated at 1_005) -> should be reconciled to Failed.
+    // 4. Stale Unknown (updated at 1_035) -> should be reconciled to Failed.
     let r_unk = PortalRequest::submit(
         "req-stale-unk".to_owned(),
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_030)?,
         3_600,
     )?;
     repo.insert(r_unk)?;
     repo.update_request(&tenant_a, "req-stale-unk", |txn| {
-        let _ = txn.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
+        let _ = txn.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_031)?, &signers)?;
         let _ = txn.begin_download(
             auth_caller(&dispatch_id)?,
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_002,
+            trusted_now(1_032)?,
             300,
             &crypto,
             &signers,
         )?;
-        txn.mark_unknown(auth_caller(&dispatch_id)?, 1_005, &signers)
+        txn.mark_unknown(auth_caller(&dispatch_id)?, trusted_now(1_035)?, &signers)
     })?;
 
     // 5. Fresh Downloading (updated at 1_500 > cutoff 1_100) -> untouched.
@@ -8744,18 +8870,18 @@ fn reconcile_abandoned_execution_transitions_stale_in_flight_requests_and_enable
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_490,
+        trusted_now(1_490)?,
         3_600,
     )?;
     repo.insert(r_fresh)?;
     let _ = repo.update_request(&tenant_a, "req-fresh-dl", |txn| {
-        let _ = txn.route_approval(auth_caller(&dispatch_id)?, 1_495, &signers)?;
+        let _ = txn.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_495)?, &signers)?;
         txn.begin_download(
             auth_caller(&dispatch_id)?,
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_500,
+            trusted_now(1_500)?,
             300,
             &crypto,
             &signers,
@@ -8768,7 +8894,7 @@ fn reconcile_abandoned_execution_transitions_stale_in_flight_requests_and_enable
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
     repo.insert(r_pre)?;
@@ -8779,7 +8905,7 @@ fn reconcile_abandoned_execution_transitions_stale_in_flight_requests_and_enable
             &tenant_a,
             auth_caller(&outsider)?,
             1_100,
-            2_000,
+            trusted_now(2_000)?,
             &signers
         ),
         Err(SelfServiceError::UnauthorizedSigner)
@@ -8789,7 +8915,7 @@ fn reconcile_abandoned_execution_transitions_stale_in_flight_requests_and_enable
             &tenant_a,
             auth_caller(&dispatch_id)?,
             2_001,
-            2_000,
+            trusted_now(2_000)?,
             &signers
         ),
         Err(SelfServiceError::InvalidField {
@@ -8801,7 +8927,7 @@ fn reconcile_abandoned_execution_transitions_stale_in_flight_requests_and_enable
         &tenant_a,
         auth_caller(&dispatch_id)?,
         1_100,
-        2_000,
+        trusted_now(2_000)?,
         &signers,
     )?;
     assert!(reconciled.failures.is_empty());
@@ -8824,7 +8950,7 @@ fn reconcile_abandoned_execution_transitions_stale_in_flight_requests_and_enable
     }
     assert_eq!(
         repo.get(&tenant_a, "req-stale-dl")?
-            .verify_active_permit(&dl_permit, 2_000),
+            .verify_active_permit(&dl_permit, trusted_now(2_000)?),
         Err(SelfServiceError::PermitRevoked)
     );
     assert_eq!(
@@ -8915,32 +9041,36 @@ fn offline_cache_floor_checkpoints_survive_restarts_and_reclaim_expired_floors()
     )?;
     let v_gen5 = verify_cache_for_store(&c_gen5, &pub_keys, &crypto, &signers)?;
     assert_eq!(
-        unhydrated.prepare_put(v_gen5.clone(), cp_authority.clone(), 1_000),
+        unhydrated.prepare_put(v_gen5.clone(), cp_authority.clone(), trusted_now(1_000)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
     assert_eq!(
-        unhydrated.put_ephemeral(v_gen5.clone(), 1_000),
+        unhydrated.put_ephemeral(v_gen5.clone(), trusted_now(1_000)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
 
     // 2. Rejects already-expired snapshots on put (now_secs >= expires_at_secs).
     let mut live_store = SessionCacheStore::new_ephemeral_unhydrated();
     assert_eq!(
-        live_store.put_ephemeral(v_gen5.clone(), 4_600),
+        live_store.put_ephemeral(v_gen5.clone(), trusted_now(4_600)?),
         Err(SelfServiceError::DeadlinePassed)
     );
-    live_store.put_ephemeral(v_gen5.clone(), 1_000)?;
+    live_store.put_ephemeral(v_gen5.clone(), trusted_now(1_000)?)?;
     assert_eq!(live_store.device_floor_len(), 1);
 
     // 3. Export signed floor checkpoint and verify all getters + restart hydration.
     assert_eq!(
-        live_store.export_floor_checkpoint(&tenant_a, cp_authority.clone(), 0, 1_050),
+        live_store.export_floor_checkpoint(&tenant_a, cp_authority.clone(), 0, trusted_now(1_050)?),
         Err(SelfServiceError::InvalidField {
             field: "cache_floor_checkpoint.checkpoint_generation"
         })
     );
-    let checkpoint =
-        live_store.export_floor_checkpoint(&tenant_a, cp_authority.clone(), 1, 1_050)?;
+    let checkpoint = live_store.export_floor_checkpoint(
+        &tenant_a,
+        cp_authority.clone(),
+        1,
+        trusted_now(1_050)?,
+    )?;
     assert_eq!(checkpoint.tenant_id(), &tenant_a);
     assert_eq!(checkpoint.publisher(), &cp_authority);
     assert_eq!(checkpoint.checkpoint_generation(), 1);
@@ -9043,20 +9173,20 @@ fn offline_cache_floor_checkpoints_survive_restarts_and_reclaim_expired_floors()
         expected_digest: verified_cp.checkpoint_digest(),
     };
     let mut restarted =
-        SessionCacheStore::from_hydrated_checkpoint(&verified_cp, &cp_anchor, 1_100)?;
+        SessionCacheStore::from_hydrated_checkpoint(&verified_cp, &cp_anchor, trusted_now(1_100)?)?;
     assert!(restarted.is_tenant_hydrated(&tenant_a));
     assert_eq!(restarted.highest_generation(&alice_s1), Some(5));
     assert_eq!(restarted.highest_generation(&alice_s2), Some(5));
     assert_eq!(
-        restarted.hydrate_floor_checkpoint(&verified_cp, &cp_anchor, 1_100),
+        restarted.hydrate_floor_checkpoint(&verified_cp, &cp_anchor, trusted_now(1_100)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
     assert_eq!(
-        restarted.prepare_put(v_gen5.clone(), cp_authority.clone(), 1_100),
+        restarted.prepare_put(v_gen5.clone(), cp_authority.clone(), trusted_now(1_100)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
     assert_eq!(
-        restarted.put_ephemeral(v_gen5, 1_100),
+        restarted.put_ephemeral(v_gen5, trusted_now(1_100)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
     let c_gen6 = OfflineCatalogCache::from_projection(
@@ -9078,7 +9208,7 @@ fn offline_cache_floor_checkpoints_survive_restarts_and_reclaim_expired_floors()
     )?;
     assert_eq!(restarted.highest_generation(&alice_s2), Some(6));
     assert_eq!(
-        restarted.purge_expired(1_100 + MAX_OFFLINE_CACHE_TTL_SECS),
+        restarted.purge_expired(trusted_now(1_100 + MAX_OFFLINE_CACHE_TTL_SECS)?)?,
         1
     );
     assert_eq!(restarted.device_floor_len(), 0);
@@ -9097,7 +9227,7 @@ fn offline_cache_floor_checkpoints_survive_restarts_and_reclaim_expired_floors()
         let c = OfflineCatalogCache::from_projection(&s, publisher.clone(), 1, vec![], 1_000, 600)?;
         churn_store.put_ephemeral(
             verify_cache_for_store(&c, &pub_keys, &crypto, &signers)?,
-            1_000,
+            trusted_now(1_000)?,
         )?;
         if idx < MAX_DEVICE_GENERATION_FLOORS_PER_TENANT - MAX_CACHED_SESSIONS_PER_TENANT {
             assert!(churn_store.purge_session(&s));
@@ -9111,7 +9241,7 @@ fn offline_cache_floor_checkpoints_survive_restarts_and_reclaim_expired_floors()
 
     // Purge active user caches while preserving all unexpired per-device anti-rollback floors.
     assert_eq!(
-        churn_store.purge_user_sessions(&tenant_a, &alice_s1.user_id, 1_050),
+        churn_store.purge_user_sessions(&tenant_a, &alice_s1.user_id, trusted_now(1_050)?)?,
         MAX_CACHED_SESSIONS_PER_TENANT
     );
     assert_eq!(
@@ -9120,7 +9250,7 @@ fn offline_cache_floor_checkpoints_survive_restarts_and_reclaim_expired_floors()
     );
 
     // Before the replay horizon elapses, unexpired device floors are retained.
-    assert_eq!(churn_store.purge_expired(1_600), 0);
+    assert_eq!(churn_store.purge_expired(trusted_now(1_600)?)?, 0);
     assert_eq!(
         churn_store.device_floor_len(),
         MAX_DEVICE_GENERATION_FLOORS_PER_TENANT
@@ -9129,7 +9259,7 @@ fn offline_cache_floor_checkpoints_survive_restarts_and_reclaim_expired_floors()
     // Once now_secs reaches replay_horizon_secs (1_000 + MAX_OFFLINE_CACHE_TTL_SECS), all prior
     // snapshots are guaranteed expired so purge_expired safely reclaims all 4,096 expired floors.
     let after_horizon = 1_000 + MAX_OFFLINE_CACHE_TTL_SECS;
-    assert_eq!(churn_store.purge_expired(after_horizon), 0);
+    assert_eq!(churn_store.purge_expired(trusted_now(after_horizon)?)?, 0);
     assert_eq!(churn_store.device_floor_len(), 0);
 
     // Admitting fresh distinct devices after the replay horizon succeeds cleanly (no permanent cap).
@@ -9150,7 +9280,7 @@ fn offline_cache_floor_checkpoints_survive_restarts_and_reclaim_expired_floors()
     )?;
     churn_store.put_ephemeral(
         verify_cache_for_store(&fresh_c, &pub_keys, &crypto, &signers)?,
-        after_horizon,
+        trusted_now(after_horizon)?,
     )?;
     assert_eq!(churn_store.len(), 1);
     Ok(())
@@ -9210,10 +9340,10 @@ fn reconcile_abandoned_execution_boundary_and_denial_revision_getters() -> TestR
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
-    let _ = denied_req.route_approval(auth_caller(&dispatch_id)?, 1_000, &signers)?;
+    let _ = denied_req.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_000)?, &signers)?;
     let denial_sub = sign_denial_submission(
         &denied_req,
         approver_id.clone(),
@@ -9225,7 +9355,7 @@ fn reconcile_abandoned_execution_boundary_and_denial_revision_getters() -> TestR
     let verified_denial = VerifiedDenialAttestation::verify(denial_sub.clone(), &crypto, &signers)?;
     assert_eq!(verified_denial.item_revision(), 2);
     assert_eq!(verified_denial.entitlement_revision(), 3);
-    denied_req.deny(denial_sub, 1_000, &crypto, &signers)?;
+    denied_req.deny(denial_sub, trusted_now(1_000)?, &crypto, &signers)?;
     assert_eq!(denied_req.state(), PortalRequestState::Denied);
 
     // 2. reconcile_abandoned_execution accepts stale_before_secs == now_secs boundary.
@@ -9243,19 +9373,19 @@ fn reconcile_abandoned_execution_boundary_and_denial_revision_getters() -> TestR
         &session,
         &auto_item,
         std::slice::from_ref(&auto_asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
     let mut repo = PortalRequestRepository::new();
     repo.insert(req_dl)?;
     let _ = repo.update_request(&tenant_a, "req-dl-bnd", |txn| {
-        let _ = txn.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
+        let _ = txn.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_001)?, &signers)?;
         txn.begin_download(
             auth_caller(&dispatch_id)?,
             &session,
             &auto_item,
             std::slice::from_ref(&auto_asgn),
-            1_002,
+            trusted_now(1_002)?,
             300,
             &crypto,
             &signers,
@@ -9265,7 +9395,7 @@ fn reconcile_abandoned_execution_boundary_and_denial_revision_getters() -> TestR
         &tenant_a,
         auth_caller(&dispatch_id)?,
         1_002,
-        1_002,
+        trusted_now(1_002)?,
         &signers,
     )?;
     assert!(reconciled.failures.is_empty());
@@ -9384,61 +9514,16 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
 
     // 1. Export filters strictly by tenant_id AND replay_horizon_secs > now_secs across
     //    device_generation_floors (both hydrated and admitted via put), and reports non-1 checkpoint_generation.
+    //    Use an epoch > MAX_OFFLINE_CACHE_TTL_SECS so base_eq is strictly positive under TrustedNow,
+    //    and advance the store clock monotonically from base_eq through checkpoint hydration to export.
+    let t_export = 1_002_000;
+    let base_eq = t_export - MAX_OFFLINE_CACHE_TTL_SECS;
     let mut mixed_store = SessionCacheStore::new_ephemeral_unhydrated();
-    let cp_a = build_verified_cp(
-        &tenant_a,
-        &cp_a_auth,
-        &cp_keys_a,
-        2,
-        1_000,
-        vec![
-            CacheFloorRecord {
-                tenant_id: tenant_a.clone(),
-                user_id: user_a.clone(),
-                device_id: "floor-live".to_owned(),
-                min_generation: 4,
-                replay_horizon_secs: 2_001,
-            },
-            CacheFloorRecord {
-                tenant_id: tenant_a.clone(),
-                user_id: user_a.clone(),
-                device_id: "floor-eq".to_owned(),
-                min_generation: 4,
-                replay_horizon_secs: 2_000,
-            },
-            CacheFloorRecord {
-                tenant_id: tenant_a.clone(),
-                user_id: user_a.clone(),
-                device_id: "floor-past".to_owned(),
-                min_generation: 4,
-                replay_horizon_secs: 1_999,
-            },
-        ],
-    )?;
-    assert_eq!(cp_a.checkpoint_generation(), 2);
-    mixed_store.hydrate_floor_checkpoint(&cp_a, &exact_anchor(&cp_a), 1_500)?;
-
-    let cp_b = build_verified_cp(
-        &tenant_b,
-        &cp_b_auth,
-        &cp_keys_b,
-        1,
-        1_000,
-        vec![CacheFloorRecord {
-            tenant_id: tenant_b.clone(),
-            user_id: user_a.clone(),
-            device_id: "floor-other-tenant".to_owned(),
-            min_generation: 7,
-            replay_horizon_secs: 5_000,
-        }],
-    )?;
-    mixed_store.hydrate_floor_checkpoint(&cp_b, &exact_anchor(&cp_b), 1_500)?;
 
     // Admit three device floors via put:
-    // - tenant-a with replay_horizon == 2_000 (expired at now = 2_000)
-    // - tenant-a with replay_horizon == 2_001 (live at now = 2_000)
-    // - tenant-b with replay_horizon == 2_500 (other tenant, live)
-    let base_eq = 2_000 - MAX_OFFLINE_CACHE_TTL_SECS;
+    // - tenant-a with replay_horizon == t_export (expired at now = t_export)
+    // - tenant-a with replay_horizon == t_export + 1 (live at now = t_export)
+    // - tenant-b with replay_horizon == t_export + 500 (other tenant, live)
     let s_a_eq = sample_session(
         "tenant-a",
         "alice",
@@ -9450,7 +9535,7 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
         OfflineCatalogCache::from_projection(&s_a_eq, pub_a.clone(), 2, vec![], base_eq, 600)?;
     mixed_store.put_ephemeral(
         verify_cache_for_store(&c_a_eq, &keys_a, &crypto, &signers)?,
-        base_eq,
+        trusted_now(base_eq)?,
     )?;
 
     let s_a_live = sample_session(
@@ -9470,7 +9555,7 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
     )?;
     mixed_store.put_ephemeral(
         verify_cache_for_store(&c_a_live, &keys_a, &crypto, &signers)?,
-        base_eq + 1,
+        trusted_now(base_eq + 1)?,
     )?;
 
     let s_b_live = sample_session(
@@ -9490,10 +9575,64 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
     )?;
     mixed_store.put_ephemeral(
         verify_cache_for_store(&c_b_live, &keys_b, &crypto, &signers)?,
-        base_eq + 500,
+        trusted_now(base_eq + 500)?,
     )?;
 
-    let exported = mixed_store.export_floor_checkpoint(&tenant_a, cp_a_auth.clone(), 2, 2_000)?;
+    let cp_a = build_verified_cp(
+        &tenant_a,
+        &cp_a_auth,
+        &cp_keys_a,
+        2,
+        1_001_000,
+        vec![
+            CacheFloorRecord {
+                tenant_id: tenant_a.clone(),
+                user_id: user_a.clone(),
+                device_id: "floor-live".to_owned(),
+                min_generation: 4,
+                replay_horizon_secs: t_export + 1,
+            },
+            CacheFloorRecord {
+                tenant_id: tenant_a.clone(),
+                user_id: user_a.clone(),
+                device_id: "floor-eq".to_owned(),
+                min_generation: 4,
+                replay_horizon_secs: t_export,
+            },
+            CacheFloorRecord {
+                tenant_id: tenant_a.clone(),
+                user_id: user_a.clone(),
+                device_id: "floor-past".to_owned(),
+                min_generation: 4,
+                replay_horizon_secs: t_export - 1,
+            },
+        ],
+    )?;
+    assert_eq!(cp_a.checkpoint_generation(), 2);
+    mixed_store.hydrate_floor_checkpoint(&cp_a, &exact_anchor(&cp_a), trusted_now(1_001_500)?)?;
+
+    let cp_b = build_verified_cp(
+        &tenant_b,
+        &cp_b_auth,
+        &cp_keys_b,
+        1,
+        1_001_000,
+        vec![CacheFloorRecord {
+            tenant_id: tenant_b.clone(),
+            user_id: user_a.clone(),
+            device_id: "floor-other-tenant".to_owned(),
+            min_generation: 7,
+            replay_horizon_secs: t_export + 3_000,
+        }],
+    )?;
+    mixed_store.hydrate_floor_checkpoint(&cp_b, &exact_anchor(&cp_b), trusted_now(1_001_500)?)?;
+
+    let exported = mixed_store.export_floor_checkpoint(
+        &tenant_a,
+        cp_a_auth.clone(),
+        2,
+        trusted_now(t_export)?,
+    )?;
     assert_eq!(exported.checkpoint_generation(), 2);
     let exported_devices: Vec<&str> = exported
         .floors()
@@ -9518,15 +9657,19 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
             2_000,
         ),
     )?;
-    let mut cap_store =
-        SessionCacheStore::from_hydrated_checkpoint(&full_cp_1, &exact_anchor(&full_cp_1), 1_500)?;
+    let mut cap_store = SessionCacheStore::from_hydrated_checkpoint(
+        &full_cp_1,
+        &exact_anchor(&full_cp_1),
+        trusted_now(1_500)?,
+    )?;
     assert_eq!(
         cap_store.device_floor_len(),
         MAX_DEVICE_GENERATION_FLOORS_PER_TENANT
     );
 
     // Exporting at exact MAX_DEVICE_GENERATION_FLOORS_PER_TENANT succeeds.
-    let full_export = cap_store.export_floor_checkpoint(&tenant_a, cp_a_auth.clone(), 2, 1_500)?;
+    let full_export =
+        cap_store.export_floor_checkpoint(&tenant_a, cp_a_auth.clone(), 2, trusted_now(1_500)?)?;
     assert_eq!(
         full_export.floors().len(),
         MAX_DEVICE_GENERATION_FLOORS_PER_TENANT
@@ -9551,7 +9694,7 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
     cap_store.hydrate_floor_checkpoint(
         &expired_incoming_cp,
         &exact_anchor(&expired_incoming_cp),
-        1_500,
+        trusted_now(1_500)?,
     )?;
     assert_eq!(
         cap_store.device_floor_len(),
@@ -9570,7 +9713,11 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
         OfflineCatalogCache::from_projection(&extra_dev, pub_a.clone(), 1, vec![], 1_500, 600)?;
     let extra_verified = verify_cache_for_store(&extra_cache, &keys_a, &crypto, &signers)?;
     assert_eq!(
-        cap_store.prepare_put(extra_verified.clone(), cp_a_auth.clone(), 1_500),
+        cap_store.prepare_put(
+            extra_verified.clone(),
+            cp_a_auth.clone(),
+            trusted_now(1_500)?
+        ),
         Err(SelfServiceError::CapacityExceeded {
             resource: "session_cache_store.tenant_device_floors",
             limit: MAX_DEVICE_GENERATION_FLOORS_PER_TENANT,
@@ -9578,8 +9725,11 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
     );
 
     // Once all tenant_a floors expire at now == 2_000, prepare_put + commit_put reclaims them and admits a new device.
-    let mut put_reclaim_store =
-        SessionCacheStore::from_hydrated_checkpoint(&full_cp_1, &exact_anchor(&full_cp_1), 1_500)?;
+    let mut put_reclaim_store = SessionCacheStore::from_hydrated_checkpoint(
+        &full_cp_1,
+        &exact_anchor(&full_cp_1),
+        trusted_now(1_500)?,
+    )?;
     let fresh_at_2000 =
         OfflineCatalogCache::from_projection(&extra_dev, pub_a.clone(), 1, vec![], 2_000, 600)?;
     let _ = durable_commit_put(
@@ -9610,7 +9760,11 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
             5_000,
         ),
     )?;
-    cap_store.hydrate_floor_checkpoint(&full_cp_2, &exact_anchor(&full_cp_2), 2_000)?;
+    cap_store.hydrate_floor_checkpoint(
+        &full_cp_2,
+        &exact_anchor(&full_cp_2),
+        trusted_now(2_000)?,
+    )?;
     assert_eq!(
         cap_store.device_floor_len(),
         MAX_DEVICE_GENERATION_FLOORS_PER_TENANT
@@ -9631,7 +9785,7 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
         OfflineCatalogCache::from_projection(&act_sess, pub_a.clone(), 1, vec![], 1_000, 600)?;
     active_store.put_ephemeral(
         verify_cache_for_store(&act_cache, &keys_a, &crypto, &signers)?,
-        1_000,
+        trusted_now(1_000)?,
     )?;
     let past_act_horizon = 1_000 + MAX_OFFLINE_CACHE_TTL_SECS + 10;
     let cp_full_past = build_verified_cp(
@@ -9652,7 +9806,7 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
         active_store.hydrate_floor_checkpoint(
             &cp_full_past,
             &exact_anchor(&cp_full_past),
-            past_act_horizon
+            trusted_now(past_act_horizon)?
         ),
         Err(SelfServiceError::CapacityExceeded {
             resource: "session_cache_store.tenant_device_floors",
@@ -9670,7 +9824,7 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
     active_store.hydrate_floor_checkpoint(
         &cp_one_past,
         &exact_anchor(&cp_one_past),
-        past_act_horizon,
+        trusted_now(past_act_horizon)?,
     )?;
     assert_eq!(active_store.device_floor_len(), 2);
     assert_eq!(active_store.highest_generation(&act_sess), Some(1));
@@ -9690,7 +9844,7 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
         OfflineCatalogCache::from_projection(&inact_sess, pub_a.clone(), 1, vec![], 1_000, 600)?;
     inactive_store.put_ephemeral(
         verify_cache_for_store(&inact_cache, &keys_a, &crypto, &signers)?,
-        1_000,
+        trusted_now(1_000)?,
     )?;
     assert!(inactive_store.purge_session(&inact_sess));
     let inact_horizon = 1_000 + MAX_OFFLINE_CACHE_TTL_SECS;
@@ -9712,7 +9866,7 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
         inactive_store.hydrate_floor_checkpoint(
             &cp_tenant_cap_live,
             &exact_anchor(&cp_tenant_cap_live),
-            inact_horizon - 1
+            trusted_now(inact_horizon - 1)?
         ),
         Err(SelfServiceError::CapacityExceeded {
             resource: "session_cache_store.tenant_device_floors",
@@ -9737,13 +9891,13 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
     let mut keep_inact_store = SessionCacheStore::new_ephemeral_unhydrated();
     keep_inact_store.put_ephemeral(
         verify_cache_for_store(&inact_cache, &keys_a, &crypto, &signers)?,
-        1_000,
+        trusted_now(1_000)?,
     )?;
     assert!(keep_inact_store.purge_session(&inact_sess));
     keep_inact_store.hydrate_floor_checkpoint(
         &cp_tenant_cap_minus_one_live,
         &exact_anchor(&cp_tenant_cap_minus_one_live),
-        inact_horizon - 1,
+        trusted_now(inact_horizon - 1)?,
     )?;
     assert_eq!(
         keep_inact_store.device_floor_len(),
@@ -9771,7 +9925,7 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
     )?;
     keep_inact_store.put_ephemeral(
         verify_cache_for_store(&c_cap, &keys_a, &crypto, &signers)?,
-        inact_horizon,
+        trusted_now(inact_horizon)?,
     )?;
     assert_eq!(
         keep_inact_store.device_floor_len(),
@@ -9785,7 +9939,7 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
     inactive_store.hydrate_floor_checkpoint(
         &cp_tenant_cap_live,
         &exact_anchor(&cp_tenant_cap_live),
-        inact_horizon,
+        trusted_now(inact_horizon)?,
     )?;
     assert_eq!(inactive_store.highest_generation(&inact_sess), None);
     assert_eq!(
@@ -9828,7 +9982,7 @@ fn in_place_approval_pruning_preserves_transition_slots_and_digest_audit() -> Te
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
     let dispatch_only = [AuthorizedSelfServiceSigner {
@@ -9839,7 +9993,11 @@ fn in_place_approval_pruning_preserves_transition_slots_and_digest_audit() -> Te
         trusted_keys: &dispatch_keys,
     }];
     assert_eq!(
-        req.route_approval(auth_caller(&dispatch_id)?, 1_001, &dispatch_only)?,
+        req.route_approval(
+            auth_caller(&dispatch_id)?,
+            trusted_now(1_001)?,
+            &dispatch_only
+        )?,
         PortalRequestState::AwaitingApproval
     );
     let initial_transitions = req.transitions().len();
@@ -9848,8 +10006,13 @@ fn in_place_approval_pruning_preserves_transition_slots_and_digest_audit() -> Te
     // Pruning when no stored approval is revoked is a no-op (does not mutate audit logs or digest).
     let digest_before_noop = req.canonical_digest()?;
     assert!(
-        req.prune_revoked_approvals(auth_caller(&dispatch_id)?, 1_002, &crypto, &dispatch_only)?
-            .is_empty()
+        req.prune_revoked_approvals(
+            auth_caller(&dispatch_id)?,
+            trusted_now(1_002)?,
+            &crypto,
+            &dispatch_only
+        )?
+        .is_empty()
     );
     assert!(req.approval_pruning_events().is_empty());
     assert_eq!(req.transitions().len(), initial_transitions);
@@ -9918,7 +10081,7 @@ fn in_place_approval_pruning_preserves_transition_slots_and_digest_audit() -> Te
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            ts,
+            trusted_now(ts)?,
             &crypto,
             &signers_with_approver,
         )?;
@@ -9927,7 +10090,7 @@ fn in_place_approval_pruning_preserves_transition_slots_and_digest_audit() -> Te
         // Revoke the temporary approver and prune in place.
         let pruned = req.prune_revoked_approvals(
             auth_caller(&dispatch_id)?,
-            ts + 1,
+            trusted_now(ts + 1)?,
             &crypto,
             &dispatch_only,
         )?;
@@ -10003,25 +10166,38 @@ fn in_place_approval_pruning_preserves_transition_slots_and_digest_audit() -> Te
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        ts_extra,
+        trusted_now(ts_extra)?,
         &crypto,
         &signers_extra,
     )?;
+    // Beyond MAX_APPROVAL_PRUNING_EVENTS (32), revoking a compromised approver MUST STILL SUCCEED
+    // by folding the 33rd event into the bounded overflow hash-chain rather than stranding the
+    // compromised approval in place.
+    let overflow_pruned = req.prune_revoked_approvals(
+        auth_caller(&dispatch_id)?,
+        trusted_now(ts_extra + 1)?,
+        &crypto,
+        &dispatch_only,
+    )?;
+    assert_eq!(overflow_pruned, vec![extra_approver]);
+    assert!(req.approvals().is_empty());
     assert_eq!(
-        req.prune_revoked_approvals(
-            auth_caller(&dispatch_id)?,
-            ts_extra + 1,
-            &crypto,
-            &dispatch_only
-        ),
-        Err(SelfServiceError::CapacityExceeded {
-            resource: "request.approval_pruning_events",
-            limit: MAX_APPROVAL_PRUNING_EVENTS,
-        })
+        req.approval_pruning_events().len(),
+        MAX_APPROVAL_PRUNING_EVENTS
     );
+    assert_eq!(
+        req.approval_pruning_seq(),
+        (MAX_APPROVAL_PRUNING_EVENTS as u64) + 1
+    );
+    assert_eq!(req.approval_pruning_overflow_count(), 1);
+    assert_eq!(
+        req.approval_pruning_overflow_latest_secs(),
+        Some(ts_extra + 1)
+    );
+    assert!(req.approval_pruning_overflow_digest().is_some());
     req.cancel(
         RequestActionAuthority::RequesterSession(&session),
-        ts_extra + 2,
+        trusted_now(ts_extra + 2)?,
     )?;
     assert_eq!(req.state(), PortalRequestState::Canceled);
     Ok(())
@@ -10079,12 +10255,12 @@ fn batch_recovery_isolates_malformed_requests_without_blocking_siblings() -> Tes
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         500,
     )?;
     repo.insert(req_ok_expire)?;
     let _ = repo.update_request(&tenant_a, "req-exp-ok", |txn| {
-        txn.route_approval(auth_caller(&dispatch_id)?, 1_010, &signers)
+        txn.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_010)?, &signers)
     })?;
 
     let req_live_expire = PortalRequest::submit(
@@ -10092,16 +10268,20 @@ fn batch_recovery_isolates_malformed_requests_without_blocking_siblings() -> Tes
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         2_000,
     )?;
     repo.insert(req_live_expire)?;
     let _ = repo.update_request(&tenant_a, "req-exp-live", |txn| {
-        txn.route_approval(auth_caller(&dispatch_id)?, 1_010, &signers)
+        txn.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_010)?, &signers)
     })?;
 
-    let exp_report: BatchRecoveryReport =
-        repo.expire_overdue(&tenant_a, auth_caller(&dispatch_id)?, 1_500, &signers)?;
+    let exp_report: BatchRecoveryReport = repo.expire_overdue(
+        &tenant_a,
+        auth_caller(&dispatch_id)?,
+        trusted_now(1_500)?,
+        &signers,
+    )?;
     assert_eq!(
         exp_report.transitioned_request_ids,
         vec!["req-exp-ok".to_owned()]
@@ -10123,18 +10303,18 @@ fn batch_recovery_isolates_malformed_requests_without_blocking_siblings() -> Tes
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(2_000)?,
         3_600,
     )?;
     repo.insert(req_stale)?;
     let _ = repo.update_request(&tenant_a, "req-dl-stale", |txn| {
-        let _ = txn.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
+        let _ = txn.route_approval(auth_caller(&dispatch_id)?, trusted_now(2_001)?, &signers)?;
         txn.begin_download(
             auth_caller(&dispatch_id)?,
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_005,
+            trusted_now(2_005)?,
             300,
             &crypto,
             &signers,
@@ -10146,18 +10326,18 @@ fn batch_recovery_isolates_malformed_requests_without_blocking_siblings() -> Tes
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(2_000)?,
         3_600,
     )?;
     repo.insert(req_fresh)?;
     let _ = repo.update_request(&tenant_a, "req-dl-fresh", |txn| {
-        let _ = txn.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
+        let _ = txn.route_approval(auth_caller(&dispatch_id)?, trusted_now(2_010)?, &signers)?;
         txn.begin_download(
             auth_caller(&dispatch_id)?,
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_200,
+            trusted_now(2_200)?,
             300,
             &crypto,
             &signers,
@@ -10167,8 +10347,8 @@ fn batch_recovery_isolates_malformed_requests_without_blocking_siblings() -> Tes
     let rec_report = repo.reconcile_abandoned_execution(
         &tenant_a,
         auth_caller(&dispatch_id)?,
-        1_100,
-        1_500,
+        2_100,
+        trusted_now(2_500)?,
         &signers,
     )?;
     assert_eq!(
@@ -10237,11 +10417,11 @@ fn checkpoint_anchor_freshness_and_cross_purpose_isolation() -> TestResult {
     let mut default_store = SessionCacheStore::default();
     assert!(!default_store.is_tenant_hydrated(&tenant_a));
     assert_eq!(
-        default_store.prepare_put(v1.clone(), cp_auth.clone(), 1_000),
+        default_store.prepare_put(v1.clone(), cp_auth.clone(), trusted_now(1_000)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
     assert_eq!(
-        default_store.put_ephemeral(v1.clone(), 1_000),
+        default_store.put_ephemeral(v1.clone(), trusted_now(1_000)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
 
@@ -10249,8 +10429,9 @@ fn checkpoint_anchor_freshness_and_cross_purpose_isolation() -> TestResult {
     //    - CatalogCachePublisher cannot sign a CacheFloorCheckpoint.
     //    - CacheCheckpointAuthority cannot sign an OfflineCatalogCache.
     let mut tmp = SessionCacheStore::new_ephemeral_unhydrated();
-    tmp.put_ephemeral(v1.clone(), 1_000)?;
-    let cp_from_cache_pub = tmp.export_floor_checkpoint(&tenant_a, cache_pub.clone(), 1, 1_050)?;
+    tmp.put_ephemeral(v1.clone(), trusted_now(1_000)?)?;
+    let cp_from_cache_pub =
+        tmp.export_floor_checkpoint(&tenant_a, cache_pub.clone(), 1, trusted_now(1_050)?)?;
     let bad_cp_env = sign_floor_checkpoint_envelope(&cp_from_cache_pub, &cache_keys)?;
     assert_eq!(
         VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(bad_cp_env, &crypto, &signers),
@@ -10265,13 +10446,15 @@ fn checkpoint_anchor_freshness_and_cross_purpose_isolation() -> TestResult {
     );
 
     // Build two valid checkpoints: gen 1 (captured at 1_050) and gen 3 (captured at 1_100).
-    let cp1_raw = tmp.export_floor_checkpoint(&tenant_a, cp_auth.clone(), 1, 1_050)?;
+    let cp1_raw =
+        tmp.export_floor_checkpoint(&tenant_a, cp_auth.clone(), 1, trusted_now(1_050)?)?;
     let cp1 = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
         sign_floor_checkpoint_envelope(&cp1_raw, &cp_keys)?,
         &crypto,
         &signers,
     )?;
-    let cp3_raw = tmp.export_floor_checkpoint(&tenant_a, cp_auth.clone(), 3, 1_100)?;
+    let cp3_raw =
+        tmp.export_floor_checkpoint(&tenant_a, cp_auth.clone(), 3, trusted_now(1_100)?)?;
     let cp3 = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
         sign_floor_checkpoint_envelope(&cp3_raw, &cp_keys)?,
         &crypto,
@@ -10288,7 +10471,7 @@ fn checkpoint_anchor_freshness_and_cross_purpose_isolation() -> TestResult {
                 expected_generation: 1,
                 expected_digest: cp1.checkpoint_digest(),
             },
-            1_050
+            trusted_now(1_050)?
         )
         .err(),
         Some(SelfServiceError::TenantMismatch)
@@ -10301,7 +10484,7 @@ fn checkpoint_anchor_freshness_and_cross_purpose_isolation() -> TestResult {
                 expected_generation: 0,
                 expected_digest: cp1.checkpoint_digest(),
             },
-            1_050
+            trusted_now(1_050)?
         )
         .err(),
         Some(SelfServiceError::InvalidField {
@@ -10315,7 +10498,7 @@ fn checkpoint_anchor_freshness_and_cross_purpose_isolation() -> TestResult {
                 tenant_id: tenant_a.clone(),
                 min_generation: 0,
             },
-            1_050
+            trusted_now(1_050)?
         )
         .err(),
         Some(SelfServiceError::InvalidField {
@@ -10330,7 +10513,7 @@ fn checkpoint_anchor_freshness_and_cross_purpose_isolation() -> TestResult {
                 expected_generation: 2,
                 expected_digest: cp1.checkpoint_digest(),
             },
-            1_050
+            trusted_now(1_050)?
         )
         .err(),
         Some(SelfServiceError::CacheRollbackDetected)
@@ -10343,7 +10526,7 @@ fn checkpoint_anchor_freshness_and_cross_purpose_isolation() -> TestResult {
                 expected_generation: 1,
                 expected_digest: digest(b"wrong-cp-digest")?,
             },
-            1_050
+            trusted_now(1_050)?
         )
         .err(),
         Some(SelfServiceError::CacheRollbackDetected)
@@ -10355,7 +10538,7 @@ fn checkpoint_anchor_freshness_and_cross_purpose_isolation() -> TestResult {
                 tenant_id: tenant_a.clone(),
                 min_generation: 2,
             },
-            1_050
+            trusted_now(1_050)?
         )
         .err(),
         Some(SelfServiceError::CacheRollbackDetected)
@@ -10369,7 +10552,8 @@ fn checkpoint_anchor_freshness_and_cross_purpose_isolation() -> TestResult {
         expected_digest: cp1.checkpoint_digest(),
     };
     assert_eq!(
-        SessionCacheStore::from_hydrated_checkpoint(&cp1, &exact_cp1_anchor, 1_049).err(),
+        SessionCacheStore::from_hydrated_checkpoint(&cp1, &exact_cp1_anchor, trusted_now(1_049)?)
+            .err(),
         Some(SelfServiceError::InvalidField {
             field: "cache_floor_checkpoint.captured_at_secs"
         })
@@ -10378,22 +10562,25 @@ fn checkpoint_anchor_freshness_and_cross_purpose_isolation() -> TestResult {
         SessionCacheStore::from_hydrated_checkpoint(
             &cp1,
             &exact_cp1_anchor,
-            1_050 + MAX_CHECKPOINT_AGE_SECS + 1
+            trusted_now(1_050 + MAX_CHECKPOINT_AGE_SECS + 1)?
         )
         .err(),
         Some(SelfServiceError::DeadlinePassed)
     );
-    let mut store = SessionCacheStore::from_hydrated_checkpoint(
+    let store = SessionCacheStore::from_hydrated_checkpoint(
         &cp1,
         &exact_cp1_anchor,
-        1_050 + MAX_CHECKPOINT_AGE_SECS,
+        trusted_now(1_050 + MAX_CHECKPOINT_AGE_SECS)?,
     )?;
     assert!(store.is_tenant_hydrated(&tenant_a));
     assert_eq!(store.hydrated_tenant_len(), 1);
 
-    // Replaying the same checkpoint generation after hydration fails closed.
+    // Replaying the same checkpoint generation after hydration fails closed (tested on a store
+    // hydrated at 1_050 so trusted time advances monotonically to 1_100).
+    let mut store_replay =
+        SessionCacheStore::from_hydrated_checkpoint(&cp1, &exact_cp1_anchor, trusted_now(1_050)?)?;
     assert_eq!(
-        store.hydrate_floor_checkpoint(&cp1, &exact_cp1_anchor, 1_100),
+        store_replay.hydrate_floor_checkpoint(&cp1, &exact_cp1_anchor, trusted_now(1_100)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
 
@@ -10402,10 +10589,10 @@ fn checkpoint_anchor_freshness_and_cross_purpose_isolation() -> TestResult {
         tenant_id: tenant_a.clone(),
         min_generation: 3,
     };
-    store.hydrate_floor_checkpoint(&cp3, &min_gen_anchor, 1_100)?;
-    assert_eq!(store.highest_generation(&alice), Some(1));
+    store_replay.hydrate_floor_checkpoint(&cp3, &min_gen_anchor, trusted_now(1_100)?)?;
+    assert_eq!(store_replay.highest_generation(&alice), Some(1));
     assert_eq!(
-        store.hydrate_floor_checkpoint(&cp3, &min_gen_anchor, 1_100),
+        store_replay.hydrate_floor_checkpoint(&cp3, &min_gen_anchor, trusted_now(1_100)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
     Ok(())
@@ -10467,16 +10654,20 @@ fn begin_install_fails_closed_when_permit_issuer_revoked_after_download() -> Tes
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
-    let _ = req.route_approval(auth_caller(&dispatch_id)?, 1_001, &full_signers)?;
+    let _ = req.route_approval(
+        auth_caller(&dispatch_id)?,
+        trusted_now(1_001)?,
+        &full_signers,
+    )?;
     let permit = req.begin_download(
         auth_caller(&dispatch_id)?,
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_002,
+        trusted_now(1_002)?,
         300,
         &crypto,
         &full_signers,
@@ -10488,7 +10679,7 @@ fn begin_install_fails_closed_when_permit_issuer_revoked_after_download() -> Tes
             auth_caller(&runner_id)?,
             &permit,
             item.content_digest,
-            1_010,
+            trusted_now(1_010)?,
             &runner_only_signers
         ),
         Err(SelfServiceError::UnauthorizedSigner)
@@ -10500,7 +10691,7 @@ fn begin_install_fails_closed_when_permit_issuer_revoked_after_download() -> Tes
         auth_caller(&runner_id)?,
         &permit,
         item.content_digest,
-        1_011,
+        trusted_now(1_011)?,
         &full_signers,
     )?;
     assert_eq!(req.state(), PortalRequestState::Installing);
@@ -10591,12 +10782,12 @@ fn portal_request_txn_forwards_every_authorized_lifecycle_transition() -> TestRe
         &session,
         &item,
         std::slice::from_ref(&asgn_quorum),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
     repo.insert(req1)?;
     let state = repo.update_request(&tenant_a, "req-txn-complete", |txn| {
-        txn.route_approval(auth_caller(&dispatch_id)?, 1_005, &signers)
+        txn.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_005)?, &signers)
     })?;
     assert_eq!(state, PortalRequestState::AwaitingApproval);
 
@@ -10638,7 +10829,7 @@ fn portal_request_txn_forwards_every_authorized_lifecycle_transition() -> TestRe
             &session,
             &item,
             std::slice::from_ref(&asgn_quorum),
-            1_010,
+            trusted_now(1_010)?,
             &crypto,
             &signers,
         )
@@ -10648,7 +10839,7 @@ fn portal_request_txn_forwards_every_authorized_lifecycle_transition() -> TestRe
     let pruned = repo.update_request(&tenant_a, "req-txn-complete", |txn| {
         txn.prune_revoked_approvals(
             auth_caller(&dispatch_id)?,
-            1_012,
+            trusted_now(1_012)?,
             &crypto,
             &signers_without_approver1,
         )
@@ -10694,7 +10885,7 @@ fn portal_request_txn_forwards_every_authorized_lifecycle_transition() -> TestRe
             &session,
             &item,
             std::slice::from_ref(&asgn_quorum),
-            1_015,
+            trusted_now(1_015)?,
             &crypto,
             &signers,
         )
@@ -10708,7 +10899,7 @@ fn portal_request_txn_forwards_every_authorized_lifecycle_transition() -> TestRe
                 authorized_signers: &signers,
             },
             1_020,
-            1_016,
+            trusted_now(1_016)?,
         )
     })?;
     assert_eq!(
@@ -10722,7 +10913,7 @@ fn portal_request_txn_forwards_every_authorized_lifecycle_transition() -> TestRe
             &session,
             &item,
             std::slice::from_ref(&asgn_quorum),
-            1_020,
+            trusted_now(1_020)?,
             300,
             &crypto,
             &signers,
@@ -10738,7 +10929,7 @@ fn portal_request_txn_forwards_every_authorized_lifecycle_transition() -> TestRe
             auth_caller(&runner_id)?,
             &permit,
             item.content_digest,
-            1_025,
+            trusted_now(1_025)?,
             &signers,
         )
     })?;
@@ -10748,11 +10939,11 @@ fn portal_request_txn_forwards_every_authorized_lifecycle_transition() -> TestRe
                 caller: auth_caller(&dispatch_id)?,
                 authorized_signers: &signers,
             },
-            1_030,
+            trusted_now(1_030)?,
         )
     })?;
     repo.update_request(&tenant_a, "req-txn-complete", |txn| {
-        txn.mark_unknown(auth_caller(&dispatch_id)?, 1_035, &signers)
+        txn.mark_unknown(auth_caller(&dispatch_id)?, trusted_now(1_035)?, &signers)
     })?;
     assert_eq!(
         repo.get(&tenant_a, "req-txn-complete")?.state(),
@@ -10800,7 +10991,7 @@ fn portal_request_txn_forwards_every_authorized_lifecycle_transition() -> TestRe
         &signers,
     )?;
     repo.update_request(&tenant_a, "req-txn-complete", |txn| {
-        txn.complete(&verified_comp, 1_045, &signers)
+        txn.complete(&verified_comp, trusted_now(1_045)?, &signers)
     })?;
     assert_eq!(
         repo.get(&tenant_a, "req-txn-complete")?.state(),
@@ -10813,12 +11004,12 @@ fn portal_request_txn_forwards_every_authorized_lifecycle_transition() -> TestRe
         &session,
         &item,
         std::slice::from_ref(&asgn_auto),
-        1_000,
+        trusted_now(1_045)?,
         3_600,
     )?;
     repo.insert(req2)?;
     let _ = repo.update_request(&tenant_a, "req-txn-fail", |txn| {
-        txn.route_approval(auth_caller(&dispatch_id)?, 1_005, &signers)
+        txn.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_050)?, &signers)
     })?;
     let _ = repo.update_request(&tenant_a, "req-txn-fail", |txn| {
         txn.begin_download(
@@ -10826,7 +11017,7 @@ fn portal_request_txn_forwards_every_authorized_lifecycle_transition() -> TestRe
             &session,
             &item,
             std::slice::from_ref(&asgn_auto),
-            1_010,
+            trusted_now(1_055)?,
             300,
             &crypto,
             &signers,
@@ -10839,7 +11030,7 @@ fn portal_request_txn_forwards_every_authorized_lifecycle_transition() -> TestRe
                 authorized_signers: &signers,
             },
             None,
-            1_020,
+            trusted_now(1_060)?,
         )
     })?;
     assert_eq!(
@@ -10853,7 +11044,7 @@ fn portal_request_txn_forwards_every_authorized_lifecycle_transition() -> TestRe
         &session,
         &item,
         std::slice::from_ref(&asgn_auto),
-        1_000,
+        trusted_now(1_060)?,
         3_600,
     )?;
     repo.insert(req3)?;
@@ -10863,7 +11054,7 @@ fn portal_request_txn_forwards_every_authorized_lifecycle_transition() -> TestRe
                 caller: auth_caller(&dispatch_id)?,
                 authorized_signers: &signers,
             },
-            1_010,
+            trusted_now(1_065)?,
         )
     })?;
     assert_eq!(
@@ -10877,12 +11068,12 @@ fn portal_request_txn_forwards_every_authorized_lifecycle_transition() -> TestRe
         &session,
         &item,
         std::slice::from_ref(&asgn_quorum),
-        1_000,
+        trusted_now(1_065)?,
         3_600,
     )?;
     repo.insert(req4)?;
     let _ = repo.update_request(&tenant_a, "req-txn-deny", |txn| {
-        txn.route_approval(auth_caller(&dispatch_id)?, 1_005, &signers)
+        txn.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_070)?, &signers)
     })?;
     let binding4 = repo
         .get(&tenant_a, "req-txn-deny")?
@@ -10898,7 +11089,7 @@ fn portal_request_txn_forwards_every_authorized_lifecycle_transition() -> TestRe
         &approver2,
         ApprovalAuthority::IndependentTenantApprover,
         SelfServiceDenialCode::ProhibitedByPolicy,
-        1_015,
+        1_075,
         deny_ev,
     )?;
     repo.update_request(&tenant_a, "req-txn-deny", |txn| {
@@ -10913,7 +11104,7 @@ fn portal_request_txn_forwards_every_authorized_lifecycle_transition() -> TestRe
                 denier: approver2.clone(),
                 authority: ApprovalAuthority::IndependentTenantApprover,
                 denial_code: SelfServiceDenialCode::ProhibitedByPolicy,
-                denied_at_secs: 1_015,
+                denied_at_secs: 1_075,
                 evidence_digest: deny_ev,
                 signature_envelope: sign_envelope(
                     SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
@@ -10921,7 +11112,7 @@ fn portal_request_txn_forwards_every_authorized_lifecycle_transition() -> TestRe
                     &approver2_keys,
                 ),
             },
-            1_015,
+            trusted_now(1_075)?,
             &crypto,
             &signers,
         )
@@ -10937,12 +11128,12 @@ fn portal_request_txn_forwards_every_authorized_lifecycle_transition() -> TestRe
         &session,
         &item,
         std::slice::from_ref(&asgn_auto),
-        1_000,
+        trusted_now(1_000)?,
         600,
     )?;
     repo.insert(req5)?;
     repo.update_request(&tenant_a, "req-txn-expire", |txn| {
-        txn.expire(auth_caller(&dispatch_id)?, 1_600, &signers)
+        txn.expire(auth_caller(&dispatch_id)?, trusted_now(1_600)?, &signers)
     })?;
     assert_eq!(
         repo.get(&tenant_a, "req-txn-expire")?.state(),
@@ -10988,7 +11179,7 @@ fn restart_hydration_rejects_replayed_older_authentic_checkpoint_and_stale_cache
     // 1. Provision genesis checkpoint (gen 1, empty floors) and hydrate pinned via ExactCheckpoint.
     let mut live_store = SessionCacheStore::new();
     let cp_genesis_raw =
-        live_store.export_floor_checkpoint(&tenant_a, cp_auth.clone(), 1, 1_000)?;
+        live_store.export_floor_checkpoint(&tenant_a, cp_auth.clone(), 1, trusted_now(1_000)?)?;
     let cp_genesis = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
         sign_floor_checkpoint_envelope(&cp_genesis_raw, &cp_keys)?,
         &crypto,
@@ -11001,7 +11192,7 @@ fn restart_hydration_rejects_replayed_older_authentic_checkpoint_and_stale_cache
             expected_generation: 1,
             expected_digest: cp_genesis.checkpoint_digest(),
         },
-        1_000,
+        trusted_now(1_000)?,
     )?;
 
     // 2. Admit signed cache snapshot gen 1 (still unexpired at t=1_200), export authentic cp1
@@ -11065,26 +11256,26 @@ fn restart_hydration_rejects_replayed_older_authentic_checkpoint_and_stale_cache
         min_generation: 3,
     };
     assert_eq!(
-        restarted.hydrate_floor_checkpoint(&cp1, &exact_cp2_anchor, 1_200),
+        restarted.hydrate_floor_checkpoint(&cp1, &exact_cp2_anchor, trusted_now(1_200)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
     assert!(!restarted.is_tenant_hydrated(&tenant_a));
     assert_eq!(
-        restarted.hydrate_floor_checkpoint(&cp1, &min_gen3_anchor, 1_200),
+        restarted.hydrate_floor_checkpoint(&cp1, &min_gen3_anchor, trusted_now(1_200)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
     assert!(!restarted.is_tenant_hydrated(&tenant_a));
 
     // 4. Hydrating cp2 succeeds, and replaying still-unexpired stale cache snapshots (gen 1 & 2)
     //    fails closed while gen 3 is admitted via two-phase durable commit.
-    restarted.hydrate_floor_checkpoint(&cp2, &exact_cp2_anchor, 1_200)?;
+    restarted.hydrate_floor_checkpoint(&cp2, &exact_cp2_anchor, trusted_now(1_200)?)?;
     assert!(restarted.is_tenant_hydrated(&tenant_a));
     assert_eq!(
-        restarted.prepare_put(snap1, cp_auth.clone(), 1_200),
+        restarted.prepare_put(snap1, cp_auth.clone(), trusted_now(1_200)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
     assert_eq!(
-        restarted.prepare_put(snap2, cp_auth.clone(), 1_200),
+        restarted.prepare_put(snap2, cp_auth.clone(), trusted_now(1_200)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
 
@@ -11110,7 +11301,7 @@ fn restart_hydration_rejects_replayed_older_authentic_checkpoint_and_stale_cache
         &signers,
         1_200,
     )?;
-    assert!(restarted.inspect(&alice, 1_200)?.is_empty());
+    assert!(restarted.inspect(&alice, trusted_now(1_200)?)?.is_empty());
     Ok(())
 }
 
@@ -11172,7 +11363,7 @@ fn hydrate_floor_checkpoint_enforces_max_hydrated_tenants_atomically() -> TestRe
             expected_generation: 1,
             expected_digest: cp0.checkpoint_digest(),
         },
-        1_000,
+        trusted_now(1_000)?,
     )?;
     assert_eq!(store.device_floor_len(), 1);
 
@@ -11211,7 +11402,7 @@ fn hydrate_floor_checkpoint_enforces_max_hydrated_tenants_atomically() -> TestRe
                 expected_generation: 1,
                 expected_digest: cp.checkpoint_digest(),
             },
-            1_500,
+            trusted_now(1_500)?,
         )?;
     }
     assert_eq!(store.hydrated_tenant_len(), MAX_HYDRATED_TENANTS);
@@ -11253,7 +11444,7 @@ fn hydrate_floor_checkpoint_enforces_max_hydrated_tenants_atomically() -> TestRe
                 expected_generation: 1,
                 expected_digest: overflow_cp.checkpoint_digest(),
             },
-            2_500,
+            trusted_now(2_500)?,
         ),
         Err(SelfServiceError::CapacityExceeded {
             resource: "session_cache_store.hydrated_tenants",
@@ -11289,14 +11480,14 @@ fn hydrate_floor_checkpoint_enforces_max_hydrated_tenants_atomically() -> TestRe
             tenant_id: tenant0.clone(),
             min_generation: 2,
         },
-        2_500,
+        trusted_now(2_500)?,
     )?;
     assert_eq!(store.hydrated_tenant_len(), MAX_HYDRATED_TENANTS);
     assert_eq!(store.device_floor_len(), 0);
 
     // Purges never evict hydrated tenant markers.
-    let _ = store.purge_expired(100_000);
-    let _ = store.purge_user_sessions(&tenant0, &alice_id, 100_000);
+    let _ = store.purge_expired(trusted_now(100_000)?);
+    let _ = store.purge_user_sessions(&tenant0, &alice_id, trusted_now(100_000)?);
     assert_eq!(store.hydrated_tenant_len(), MAX_HYDRATED_TENANTS);
     assert!(store.is_tenant_hydrated(&tenant0));
     Ok(())
@@ -11350,7 +11541,7 @@ fn cache_store_enforces_eager_per_device_floor_and_rejects_future_capture_skew()
         OfflineCatalogCache::from_projection(&s1, publisher.clone(), 5, vec![], 1_001, 600)?;
     let future_verified = verify_cache_for_store(&future_cache, &pub_keys, &crypto, &signers)?;
     assert_eq!(
-        store.put_ephemeral(future_verified.clone(), 1_000),
+        store.put_ephemeral(future_verified.clone(), trusted_now(1_000)?),
         Err(SelfServiceError::InvalidField {
             field: "offline_cache.captured_at_secs"
         })
@@ -11359,7 +11550,7 @@ fn cache_store_enforces_eager_per_device_floor_and_rejects_future_capture_skew()
     assert_eq!(store.device_floor_len(), 0);
 
     // Exact boundary (captured_at_secs == now_secs) succeeds and eagerly records per-device floor 5.
-    store.put_ephemeral(future_verified, 1_001)?;
+    store.put_ephemeral(future_verified, trusted_now(1_001)?)?;
     assert_eq!(store.len(), 1);
     assert_eq!(store.device_floor_len(), 1);
 
@@ -11370,7 +11561,7 @@ fn cache_store_enforces_eager_per_device_floor_and_rejects_future_capture_skew()
     assert_eq!(
         store.put_ephemeral(
             verify_cache_for_store(&stale_sibling, &pub_keys, &crypto, &signers)?,
-            1_010
+            trusted_now(1_010)?
         ),
         Err(SelfServiceError::CacheRollbackDetected)
     );
@@ -11384,7 +11575,7 @@ fn cache_store_enforces_eager_per_device_floor_and_rejects_future_capture_skew()
     assert_eq!(
         store.put_ephemeral(
             verify_cache_for_store(&equal_sibling, &pub_keys, &crypto, &signers)?,
-            1_015,
+            trusted_now(1_015)?,
         ),
         Err(SelfServiceError::CacheRollbackDetected)
     );
@@ -11394,7 +11585,7 @@ fn cache_store_enforces_eager_per_device_floor_and_rejects_future_capture_skew()
         OfflineCatalogCache::from_projection(&s2, publisher.clone(), 6, vec![], 1_015, 600)?;
     store.put_ephemeral(
         verify_cache_for_store(&strict_sibling, &pub_keys, &crypto, &signers)?,
-        1_015,
+        trusted_now(1_015)?,
     )?;
     assert_eq!(store.len(), 2);
     assert_eq!(store.device_floor_len(), 1);
@@ -11405,7 +11596,7 @@ fn cache_store_enforces_eager_per_device_floor_and_rejects_future_capture_skew()
         OfflineCatalogCache::from_projection(&s2, publisher.clone(), 7, vec![], 1_020, 600)?;
     store.put_ephemeral(
         verify_cache_for_store(&advanced_sibling, &pub_keys, &crypto, &signers)?,
-        1_020,
+        trusted_now(1_020)?,
     )?;
 
     // Session s1 cannot advance to generation 6 because the eager device floor is already 7.
@@ -11414,12 +11605,13 @@ fn cache_store_enforces_eager_per_device_floor_and_rejects_future_capture_skew()
     assert_eq!(
         store.put_ephemeral(
             verify_cache_for_store(&regressed_s1, &pub_keys, &crypto, &signers)?,
-            1_025
+            trusted_now(1_025)?
         ),
         Err(SelfServiceError::CacheRollbackDetected)
     );
 
-    let exported = store.export_floor_checkpoint(&tenant_a, cp_auth.clone(), 1, 1_030)?;
+    let exported =
+        store.export_floor_checkpoint(&tenant_a, cp_auth.clone(), 1, trusted_now(1_030)?)?;
     assert_eq!(exported.floors().len(), 1);
     assert_eq!(exported.floors()[0].min_generation, 7);
     let verified_cp = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
@@ -11434,13 +11626,13 @@ fn cache_store_enforces_eager_per_device_floor_and_rejects_future_capture_skew()
             expected_generation: 1,
             expected_digest: verified_cp.checkpoint_digest(),
         },
-        1_030,
+        trusted_now(1_030)?,
     )?;
     assert_eq!(
         restarted.prepare_put(
             verify_cache_for_store(&regressed_s1, &pub_keys, &crypto, &signers)?,
             cp_auth.clone(),
-            1_030,
+            trusted_now(1_030)?,
         ),
         Err(SelfServiceError::CacheRollbackDetected)
     );
@@ -11450,7 +11642,7 @@ fn cache_store_enforces_eager_per_device_floor_and_rejects_future_capture_skew()
         restarted.prepare_put(
             verify_cache_for_store(&replay_s1, &pub_keys, &crypto, &signers)?,
             cp_auth.clone(),
-            1_035,
+            trusted_now(1_035)?,
         ),
         Err(SelfServiceError::CacheRollbackDetected)
     );
@@ -11531,10 +11723,14 @@ fn pruned_approvals_cannot_be_replayed_after_approver_reenrollment() -> TestResu
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         10_000,
     )?;
-    let _ = req.route_approval(auth_caller(&dispatch_id)?, 1_010, &full_signers)?;
+    let _ = req.route_approval(
+        auth_caller(&dispatch_id)?,
+        trusted_now(1_010)?,
+        &full_signers,
+    )?;
     let binding = req.immutable_binding_digest()?;
 
     let build_approval = |approver: &PrincipalId,
@@ -11581,7 +11777,7 @@ fn pruned_approvals_cannot_be_replayed_after_approver_reenrollment() -> TestResu
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_020,
+            trusted_now(1_020)?,
             &crypto,
             &full_signers,
         )?,
@@ -11591,7 +11787,7 @@ fn pruned_approvals_cannot_be_replayed_after_approver_reenrollment() -> TestResu
     // Revoke approver-1 at t = 1_050; prune drops approver-1's approval and records pruning timestamp.
     let pruned = req.prune_revoked_approvals(
         auth_caller(&dispatch_id)?,
-        1_050,
+        trusted_now(1_050)?,
         &crypto,
         &revoked_a1_signers,
     )?;
@@ -11607,7 +11803,7 @@ fn pruned_approvals_cannot_be_replayed_after_approver_reenrollment() -> TestResu
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_060,
+            trusted_now(1_060)?,
             &crypto,
             &full_signers,
         ),
@@ -11626,7 +11822,7 @@ fn pruned_approvals_cannot_be_replayed_after_approver_reenrollment() -> TestResu
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_060,
+            trusted_now(1_060)?,
             &crypto,
             &full_signers,
         )?,
@@ -11641,7 +11837,7 @@ fn pruned_approvals_cannot_be_replayed_after_approver_reenrollment() -> TestResu
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_060,
+            trusted_now(1_060)?,
             &crypto,
             &full_signers,
         ),
@@ -11656,7 +11852,7 @@ fn pruned_approvals_cannot_be_replayed_after_approver_reenrollment() -> TestResu
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_060,
+            trusted_now(1_060)?,
             &crypto,
             &full_signers,
         ),
@@ -11674,7 +11870,7 @@ fn pruned_approvals_cannot_be_replayed_after_approver_reenrollment() -> TestResu
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_060,
+            trusted_now(1_060)?,
             &crypto,
             &full_signers,
         )?,
@@ -11687,7 +11883,7 @@ fn pruned_approvals_cannot_be_replayed_after_approver_reenrollment() -> TestResu
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_060,
+            trusted_now(1_060)?,
             &crypto,
             &full_signers,
         )?,
@@ -11744,25 +11940,25 @@ fn active_permit_digest_pins_exact_issued_permit_and_clears_on_state_exit() -> T
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         10_000,
     )?;
     assert_eq!(req.active_permit_digest(), None);
 
-    let _ = req.route_approval(auth_caller(&dispatch_id)?, 1_010, &signers)?;
+    let _ = req.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_010)?, &signers)?;
     let permit = req.begin_download(
         auth_caller(&dispatch_id)?,
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_020,
+        trusted_now(1_020)?,
         300,
         &crypto,
         &signers,
     )?;
     let expected_digest = permit.permit_digest();
     assert_eq!(req.active_permit_digest(), Some(expected_digest));
-    req.verify_active_permit(&permit, 1_025)?;
+    req.verify_active_permit(&permit, trusted_now(1_025)?)?;
 
     // Construct a distinct signed permit sharing the same generation (1) and expiry (1_320), but
     // a shifted issued_at_secs (1_021), verified through the public signed envelope verifier.
@@ -11807,7 +12003,7 @@ fn active_permit_digest_pins_exact_issued_permit_and_clears_on_state_exit() -> T
                 &keys_dispatch,
             ),
         },
-        1_025,
+        trusted_now(1_025)?,
         &crypto,
         &signers,
     )?;
@@ -11815,7 +12011,7 @@ fn active_permit_digest_pins_exact_issued_permit_and_clears_on_state_exit() -> T
 
     // Distinct permit sharing generation and expiry fails closed with PermitRevoked.
     assert_eq!(
-        req.verify_active_permit(&alt_permit, 1_025),
+        req.verify_active_permit(&alt_permit, trusted_now(1_025)?),
         Err(SelfServiceError::PermitRevoked)
     );
     assert_eq!(
@@ -11823,7 +12019,7 @@ fn active_permit_digest_pins_exact_issued_permit_and_clears_on_state_exit() -> T
             auth_caller(&reporter_id)?,
             &alt_permit,
             item.content_digest,
-            1_025,
+            trusted_now(1_025)?,
             &signers,
         ),
         Err(SelfServiceError::PermitRevoked)
@@ -11833,18 +12029,22 @@ fn active_permit_digest_pins_exact_issued_permit_and_clears_on_state_exit() -> T
 
     // Verify all Downloading-exit transitions clear active_permit_digest().
     let mut cancelled = req.clone();
-    cancelled.cancel(RequestActionAuthority::RequesterSession(&session), 1_030)?;
+    cancelled.cancel(
+        RequestActionAuthority::RequesterSession(&session),
+        trusted_now(1_030)?,
+    )?;
     assert_eq!(cancelled.active_permit_digest(), None);
 
     let mut expired = req.clone();
+    expired.expire(auth_caller(&dispatch_id)?, trusted_now(11_000)?, &signers)?;
+    assert_eq!(expired.state(), PortalRequestState::Expired);
     assert_eq!(
-        expired.expire(auth_caller(&dispatch_id)?, 11_000, &signers),
-        Err(SelfServiceError::InvalidStateTransition {
-            from: "downloading",
-            to: "expired",
-        })
+        expired.view().denial_code,
+        Some(SelfServiceDenialCode::DeadlinePassed)
     );
-    assert_eq!(expired.active_permit_digest(), Some(expected_digest));
+    assert_eq!(expired.active_permit_digest(), None);
+    assert_eq!(expired.active_permit_generation(), None);
+    assert_eq!(expired.active_permit_expires_at_secs(), None);
 
     let mut failed = req.clone();
     failed.fail(
@@ -11853,12 +12053,12 @@ fn active_permit_digest_pins_exact_issued_permit_and_clears_on_state_exit() -> T
             authorized_signers: &signers,
         },
         None,
-        1_030,
+        trusted_now(1_030)?,
     )?;
     assert_eq!(failed.active_permit_digest(), None);
 
     let mut unknown = req.clone();
-    unknown.mark_unknown(auth_caller(&dispatch_id)?, 1_030, &signers)?;
+    unknown.mark_unknown(auth_caller(&dispatch_id)?, trusted_now(1_030)?, &signers)?;
     assert_eq!(unknown.active_permit_digest(), None);
 
     // Exact issued permit transitions to Installing and clears active_permit_digest().
@@ -11866,7 +12066,7 @@ fn active_permit_digest_pins_exact_issued_permit_and_clears_on_state_exit() -> T
         auth_caller(&reporter_id)?,
         &permit,
         item.content_digest,
-        1_030,
+        trusted_now(1_030)?,
         &signers,
     )?;
     assert_eq!(req.state(), PortalRequestState::Installing);
@@ -11926,21 +12126,21 @@ fn unknown_from_downloading_forbids_restart_and_completion_evidence_requires_fre
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         10_000,
     )?;
-    let _ = dl_unknown.route_approval(auth_caller(&dispatch_id)?, 1_010, &signers)?;
+    let _ = dl_unknown.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_010)?, &signers)?;
     let _permit = dl_unknown.begin_download(
         auth_caller(&dispatch_id)?,
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_020,
+        trusted_now(1_020)?,
         300,
         &crypto,
         &signers,
     )?;
-    dl_unknown.mark_unknown(auth_caller(&dispatch_id)?, 1_030, &signers)?;
+    dl_unknown.mark_unknown(auth_caller(&dispatch_id)?, trusted_now(1_030)?, &signers)?;
     assert_eq!(dl_unknown.consumed_permit_generation(), None);
     assert_eq!(
         dl_unknown.mark_restart_required(
@@ -11948,7 +12148,7 @@ fn unknown_from_downloading_forbids_restart_and_completion_evidence_requires_fre
                 caller: auth_caller(&reporter_id)?,
                 authorized_signers: &signers,
             },
-            1_040,
+            trusted_now(1_040)?,
         ),
         Err(SelfServiceError::InvalidStateTransition {
             from: PortalRequestState::Unknown.as_str(),
@@ -11961,7 +12161,7 @@ fn unknown_from_downloading_forbids_restart_and_completion_evidence_requires_fre
             authorized_signers: &signers,
         },
         None,
-        1_050,
+        trusted_now(1_050)?,
     )?;
     assert_eq!(dl_unknown.state(), PortalRequestState::Failed);
 
@@ -11973,16 +12173,17 @@ fn unknown_from_downloading_forbids_restart_and_completion_evidence_requires_fre
         &session,
         &simple_item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         10_000,
     )?;
-    let _ = req_no_restart.route_approval(auth_caller(&dispatch_id)?, 1_010, &signers)?;
+    let _ =
+        req_no_restart.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_010)?, &signers)?;
     let p_simple = req_no_restart.begin_download(
         auth_caller(&dispatch_id)?,
         &session,
         &simple_item,
         std::slice::from_ref(&asgn),
-        1_020,
+        trusted_now(1_020)?,
         300,
         &crypto,
         &signers,
@@ -11991,7 +12192,7 @@ fn unknown_from_downloading_forbids_restart_and_completion_evidence_requires_fre
         auth_caller(&reporter_id)?,
         &p_simple,
         simple_item.content_digest,
-        1_050,
+        trusted_now(1_050)?,
         &signers,
     )?;
     let pre_install_ev = sign_completion_evidence(
@@ -12005,7 +12206,7 @@ fn unknown_from_downloading_forbids_restart_and_completion_evidence_requires_fre
         &signers,
     )?;
     assert_eq!(
-        req_no_restart.complete(&pre_install_ev, 1_060, &signers),
+        req_no_restart.complete(&pre_install_ev, trusted_now(1_060)?, &signers),
         Err(SelfServiceError::InvalidField {
             field: "completion_evidence.observed_at_secs"
         })
@@ -12021,7 +12222,7 @@ fn unknown_from_downloading_forbids_restart_and_completion_evidence_requires_fre
         &crypto,
         &signers,
     )?;
-    req_no_restart.complete(&boundary_install_ev, 1_060, &signers)?;
+    req_no_restart.complete(&boundary_install_ev, trusted_now(1_060)?, &signers)?;
     assert_eq!(req_no_restart.state(), PortalRequestState::Completed);
 
     // Part 3: Restart-required item rejects evidence observed before the latest RestartRequired
@@ -12031,16 +12232,17 @@ fn unknown_from_downloading_forbids_restart_and_completion_evidence_requires_fre
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         10_000,
     )?;
-    let _ = req_restart.route_approval(auth_caller(&dispatch_id)?, 1_010, &signers)?;
+    let _ =
+        req_restart.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_010)?, &signers)?;
     let p_restart = req_restart.begin_download(
         auth_caller(&dispatch_id)?,
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_020,
+        trusted_now(1_020)?,
         300,
         &crypto,
         &signers,
@@ -12049,17 +12251,17 @@ fn unknown_from_downloading_forbids_restart_and_completion_evidence_requires_fre
         auth_caller(&reporter_id)?,
         &p_restart,
         item.content_digest,
-        1_050,
+        trusted_now(1_050)?,
         &signers,
     )?;
-    req_restart.mark_unknown(auth_caller(&dispatch_id)?, 1_060, &signers)?;
+    req_restart.mark_unknown(auth_caller(&dispatch_id)?, trusted_now(1_060)?, &signers)?;
     // Installing -> Unknown -> RestartRequired is allowed because a permit was consumed.
     req_restart.mark_restart_required(
         ExecutionActionAuthority::EndpointReporter {
             caller: auth_caller(&reporter_id)?,
             authorized_signers: &signers,
         },
-        1_080,
+        trusted_now(1_080)?,
     )?;
     let pre_restart_ts_ev = sign_completion_evidence(
         &req_restart,
@@ -12072,7 +12274,7 @@ fn unknown_from_downloading_forbids_restart_and_completion_evidence_requires_fre
         &signers,
     )?;
     assert_eq!(
-        req_restart.complete(&pre_restart_ts_ev, 1_090, &signers),
+        req_restart.complete(&pre_restart_ts_ev, trusted_now(1_090)?, &signers),
         Err(SelfServiceError::InvalidField {
             field: "completion_evidence.observed_at_secs"
         })
@@ -12087,7 +12289,7 @@ fn unknown_from_downloading_forbids_restart_and_completion_evidence_requires_fre
         &crypto,
         &signers,
     )?;
-    req_restart.complete(&boundary_restart_ev, 1_090, &signers)?;
+    req_restart.complete(&boundary_restart_ev, trusted_now(1_090)?, &signers)?;
     assert_eq!(req_restart.state(), PortalRequestState::Completed);
     Ok(())
 }
@@ -12138,7 +12340,7 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
     )?;
     cap_update_store.put_ephemeral(
         verify_cache_for_store(&c0, &pub_keys, &crypto, &signers)?,
-        1_000,
+        trusted_now(1_000)?,
     )?;
     for idx in 1..MAX_DEVICE_GENERATION_FLOORS_PER_TENANT {
         let s = sample_session(
@@ -12151,7 +12353,7 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
         let c = OfflineCatalogCache::from_projection(&s, publisher.clone(), 1, vec![], 1_000, 10)?;
         cap_update_store.put_ephemeral(
             verify_cache_for_store(&c, &pub_keys, &crypto, &signers)?,
-            1_000,
+            trusted_now(1_000)?,
         )?;
         assert!(cap_update_store.purge_session(&s));
     }
@@ -12170,7 +12372,7 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
     )?;
     cap_update_store.put_ephemeral(
         verify_cache_for_store(&c_update, &pub_keys, &crypto, &signers)?,
-        after_cap_horizon,
+        trusted_now(after_cap_horizon)?,
     )?;
     assert_eq!(
         cap_update_store.device_floor_len(),
@@ -12191,7 +12393,7 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
         OfflineCatalogCache::from_projection(&exp_sess, publisher.clone(), 1, vec![], 1_000, 10)?;
     lazy_store.put_ephemeral(
         verify_cache_for_store(&exp_c, &pub_keys, &crypto, &signers)?,
-        1_000,
+        trusted_now(1_000)?,
     )?;
     assert!(lazy_store.purge_session(&exp_sess));
     let after_exp_horizon = 1_000 + MAX_OFFLINE_CACHE_TTL_SECS + 10;
@@ -12212,7 +12414,7 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
     )?;
     lazy_store.put_ephemeral(
         verify_cache_for_store(&other_c, &pub_keys, &crypto, &signers)?,
-        after_exp_horizon,
+        trusted_now(after_exp_horizon)?,
     )?;
     assert_eq!(lazy_store.device_floor_len(), 2);
 
@@ -12231,11 +12433,12 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
         let c = OfflineCatalogCache::from_projection(&s, publisher.clone(), 1, vec![], 1_000, 50)?;
         seed_store.put_ephemeral(
             verify_cache_for_store(&c, &pub_keys, &crypto, &signers)?,
-            1_000,
+            trusted_now(1_000)?,
         )?;
         assert!(seed_store.purge_session(&s));
     }
-    let cp = seed_store.export_floor_checkpoint(&tenant_a, cp_auth.clone(), 1, 1_000)?;
+    let cp =
+        seed_store.export_floor_checkpoint(&tenant_a, cp_auth.clone(), 1, trusted_now(1_000)?)?;
     let verified_cp = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
         sign_floor_checkpoint_envelope(&cp, &cp_keys)?,
         &crypto,
@@ -12248,7 +12451,7 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
             expected_generation: 1,
             expected_digest: verified_cp.checkpoint_digest(),
         },
-        1_000,
+        trusted_now(1_000)?,
     )?;
     let s_active_old = sample_session(
         "tenant-a",
@@ -12296,28 +12499,6 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
         &mut pressure_store,
         verify_cache_for_store(
             &OfflineCatalogCache::from_projection(
-                &s_inact_unexp,
-                publisher.clone(),
-                1,
-                vec![],
-                1_500,
-                600,
-            )?,
-            &pub_keys,
-            &crypto,
-            &signers,
-        )?,
-        &cp_auth,
-        &cp_keys,
-        &crypto,
-        &signers,
-        1_500,
-    )?;
-    assert!(pressure_store.purge_session(&s_inact_unexp));
-    let _ = durable_commit_put(
-        &mut pressure_store,
-        verify_cache_for_store(
-            &OfflineCatalogCache::from_projection(
                 &s_inact_boundary,
                 publisher.clone(),
                 1,
@@ -12336,6 +12517,28 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
         1_050,
     )?;
     assert!(pressure_store.purge_session(&s_inact_boundary));
+    let _ = durable_commit_put(
+        &mut pressure_store,
+        verify_cache_for_store(
+            &OfflineCatalogCache::from_projection(
+                &s_inact_unexp,
+                publisher.clone(),
+                1,
+                vec![],
+                1_500,
+                600,
+            )?,
+            &pub_keys,
+            &crypto,
+            &signers,
+        )?,
+        &cp_auth,
+        &cp_keys,
+        &crypto,
+        &signers,
+        1_500,
+    )?;
+    assert!(pressure_store.purge_session(&s_inact_unexp));
     assert_eq!(
         pressure_store.device_floor_len(),
         MAX_DEVICE_GENERATION_FLOORS_PER_TENANT
@@ -12462,19 +12665,20 @@ fn session_cache_two_phase_durable_commit_blocks_restart_replay_and_interleaved_
 
     // 1. Bootstrap genesis checkpoint (gen 1, empty floors) and hydrate store.
     let mut store = SessionCacheStore::new();
-    let cp1_raw = store.export_floor_checkpoint(&tenant_a, cp_auth.clone(), 1, 1_000)?;
+    let cp1_raw =
+        store.export_floor_checkpoint(&tenant_a, cp_auth.clone(), 1, trusted_now(1_000)?)?;
     let cp1 = sign_cp(&cp1_raw, &cp_keys)?;
     let cp1_anchor = TrustedCheckpointAnchor::ExactCheckpoint {
         tenant_id: tenant_a.clone(),
         expected_generation: 1,
         expected_digest: cp1.checkpoint_digest(),
     };
-    store.hydrate_floor_checkpoint(&cp1, &cp1_anchor, 1_000)?;
+    store.hydrate_floor_checkpoint(&cp1, &cp1_anchor, trusted_now(1_000)?)?;
 
     // 2. Admit snap gen 5 through prepare_put -> sign/persist -> commit_put and inspect accessors.
     let snap5 = make_snap(5, 1_010, 3_600)?;
     let pending5: PendingCacheAdmission =
-        store.prepare_put(snap5.clone(), cp_auth.clone(), 1_010)?;
+        store.prepare_put(snap5.clone(), cp_auth.clone(), trusted_now(1_010)?)?;
     assert_eq!(pending5.cache().generation(), 5);
     assert_eq!(pending5.expected_prior_checkpoint_generation(), 1);
     assert_eq!(pending5.prepared_at_secs(), 1_010);
@@ -12491,7 +12695,7 @@ fn session_cache_two_phase_durable_commit_blocks_restart_replay_and_interleaved_
         expected_generation: cp2.checkpoint_generation(),
         expected_digest: cp2.checkpoint_digest(),
     };
-    store.commit_put(pending5, &cp2, &cp2_anchor, 1_010)?;
+    store.commit_put(pending5, &cp2, &cp2_anchor, trusted_now(1_010)?)?;
     assert_eq!(store.highest_generation(&alice), Some(5));
     assert_eq!(store.len(), 1);
 
@@ -12500,32 +12704,34 @@ fn session_cache_two_phase_durable_commit_blocks_restart_replay_and_interleaved_
     //    - Dropping PendingCacheAdmission keeps the reservation locked (rejecting sibling
     //      prepare_put and hydrate_floor_checkpoint) until recover_pending_put reconciles it.
     let snap6 = make_snap(6, 1_020, 3_600)?;
-    let abandoned_pending6 = store.prepare_put(snap6.clone(), cp_auth.clone(), 1_020)?;
+    let abandoned_pending6 =
+        store.prepare_put(snap6.clone(), cp_auth.clone(), trusted_now(1_020)?)?;
     assert!(store.has_pending_put(&tenant_a));
     store.abandon_pending_put(abandoned_pending6, Some(&cp2_anchor))?;
     assert!(!store.has_pending_put(&tenant_a));
     assert_eq!(store.highest_generation(&alice), Some(5));
     assert_eq!(store.len(), 1);
 
-    let dropped_pending6 = store.prepare_put(snap6.clone(), cp_auth.clone(), 1_020)?;
+    let dropped_pending6 =
+        store.prepare_put(snap6.clone(), cp_auth.clone(), trusted_now(1_020)?)?;
     drop(dropped_pending6);
     assert!(store.has_pending_put(&tenant_a));
     assert_eq!(
-        store.prepare_put(snap6.clone(), cp_auth.clone(), 1_020),
+        store.prepare_put(snap6.clone(), cp_auth.clone(), trusted_now(1_020)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
     assert_eq!(
-        store.hydrate_floor_checkpoint(&cp2, &cp2_anchor, 1_020),
+        store.hydrate_floor_checkpoint(&cp2, &cp2_anchor, trusted_now(1_020)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
-    store.recover_pending_put(&tenant_a, &cp2, &cp2_anchor, 1_020)?;
+    store.recover_pending_put(&tenant_a, &cp2, &cp2_anchor, trusted_now(1_020)?)?;
     assert!(!store.has_pending_put(&tenant_a));
     assert_eq!(store.highest_generation(&alice), Some(5));
     assert_eq!(store.len(), 1);
 
     // 4. Crash AFTER durable persistence of cp3 (gen 3, floor=6) and BEFORE commit_put:
     //    restarted process hydrates cp3 + exact anchor, blocking replay of both gen 5 and gen 6.
-    let pending6 = store.prepare_put(snap6.clone(), cp_auth.clone(), 1_020)?;
+    let pending6 = store.prepare_put(snap6.clone(), cp_auth.clone(), trusted_now(1_020)?)?;
     let cp3 = sign_cp(pending6.checkpoint(), &cp_keys)?;
     let cp3_anchor = TrustedCheckpointAnchor::ExactCheckpoint {
         tenant_id: tenant_a.clone(),
@@ -12534,18 +12740,19 @@ fn session_cache_two_phase_durable_commit_blocks_restart_replay_and_interleaved_
     };
     drop(pending6);
 
-    let mut restarted = SessionCacheStore::from_hydrated_checkpoint(&cp3, &cp3_anchor, 1_030)?;
+    let mut restarted =
+        SessionCacheStore::from_hydrated_checkpoint(&cp3, &cp3_anchor, trusted_now(1_030)?)?;
     assert_eq!(restarted.highest_generation(&alice), Some(6));
     assert_eq!(
-        restarted.prepare_put(snap5, cp_auth.clone(), 1_030),
+        restarted.prepare_put(snap5, cp_auth.clone(), trusted_now(1_030)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
     assert_eq!(
-        restarted.prepare_put(snap6, cp_auth.clone(), 1_030),
+        restarted.prepare_put(snap6, cp_auth.clone(), trusted_now(1_030)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
     assert_eq!(
-        restarted.put_ephemeral(make_snap(7, 1_030, 3_600)?, 1_030),
+        restarted.put_ephemeral(make_snap(7, 1_030, 3_600)?, trusted_now(1_030)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
 
@@ -12553,8 +12760,10 @@ fn session_cache_two_phase_durable_commit_blocks_restart_replay_and_interleaved_
     //    wrong exact-anchor gen/digest, mismatched checkpoint, clock skew, expired checkpoint,
     //    and snapshot expired before commit (reservation stays locked on error until recovered).
     let snap7 = make_snap(7, 1_030, 600)?;
-    let mut other_store = SessionCacheStore::from_hydrated_checkpoint(&cp3, &cp3_anchor, 1_030)?;
-    let other_store_pending = other_store.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
+    let mut other_store =
+        SessionCacheStore::from_hydrated_checkpoint(&cp3, &cp3_anchor, trusted_now(1_030)?)?;
+    let other_store_pending =
+        other_store.prepare_put(snap7.clone(), cp_auth.clone(), trusted_now(1_030)?)?;
     let cp4_other = sign_cp(other_store_pending.checkpoint(), &cp_keys)?;
     let cp4_other_anchor = TrustedCheckpointAnchor::ExactCheckpoint {
         tenant_id: tenant_a.clone(),
@@ -12562,12 +12771,25 @@ fn session_cache_two_phase_durable_commit_blocks_restart_replay_and_interleaved_
         expected_digest: cp4_other.checkpoint_digest(),
     };
     assert_eq!(
-        restarted.commit_put(other_store_pending, &cp4_other, &cp4_other_anchor, 1_030),
-        Err(SelfServiceError::CacheRollbackDetected)
+        restarted
+            .commit_put(
+                other_store_pending,
+                &cp4_other,
+                &cp4_other_anchor,
+                trusted_now(1_030)?,
+            )
+            .err()
+            .map(|err| err.error),
+        Some(SelfServiceError::CacheRollbackDetected)
     );
 
     let cp_b = sign_cp(
-        &SessionCacheStore::new().export_floor_checkpoint(&tenant_b, cp_auth.clone(), 4, 1_030)?,
+        &SessionCacheStore::new().export_floor_checkpoint(
+            &tenant_b,
+            cp_auth.clone(),
+            4,
+            trusted_now(1_030)?,
+        )?,
         &cp_keys,
     )?;
     let anchor_b = TrustedCheckpointAnchor::ExactCheckpoint {
@@ -12576,7 +12798,8 @@ fn session_cache_two_phase_durable_commit_blocks_restart_replay_and_interleaved_
         expected_digest: cp_b.checkpoint_digest(),
     };
 
-    let p_bad_cp_tenant = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
+    let p_bad_cp_tenant =
+        restarted.prepare_put(snap7.clone(), cp_auth.clone(), trusted_now(1_030)?)?;
     let cp4 = sign_cp(p_bad_cp_tenant.checkpoint(), &cp_keys)?;
     let cp4_anchor = TrustedCheckpointAnchor::ExactCheckpoint {
         tenant_id: tenant_a.clone(),
@@ -12584,138 +12807,190 @@ fn session_cache_two_phase_durable_commit_blocks_restart_replay_and_interleaved_
         expected_digest: cp4.checkpoint_digest(),
     };
     assert_eq!(
-        restarted.commit_put(p_bad_cp_tenant, &cp_b, &cp4_anchor, 1_030),
-        Err(SelfServiceError::TenantMismatch)
+        restarted
+            .commit_put(p_bad_cp_tenant, &cp_b, &cp4_anchor, trusted_now(1_030)?)
+            .err()
+            .map(|err| err.error),
+        Some(SelfServiceError::TenantMismatch)
     );
-    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, 1_030)?;
+    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, trusted_now(1_030)?)?;
 
-    let p_bad_anchor_tenant = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
+    let p_bad_anchor_tenant =
+        restarted.prepare_put(snap7.clone(), cp_auth.clone(), trusted_now(1_030)?)?;
     assert_eq!(
-        restarted.commit_put(p_bad_anchor_tenant, &cp4, &anchor_b, 1_030),
-        Err(SelfServiceError::TenantMismatch)
+        restarted
+            .commit_put(p_bad_anchor_tenant, &cp4, &anchor_b, trusted_now(1_030)?)
+            .err()
+            .map(|err| err.error),
+        Some(SelfServiceError::TenantMismatch)
     );
-    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, 1_030)?;
+    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, trusted_now(1_030)?)?;
 
-    let p_min_gen = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
+    let p_min_gen = restarted.prepare_put(snap7.clone(), cp_auth.clone(), trusted_now(1_030)?)?;
     assert_eq!(
-        restarted.commit_put(
-            p_min_gen,
-            &cp4,
-            &TrustedCheckpointAnchor::MinimumGeneration {
-                tenant_id: tenant_a.clone(),
-                min_generation: 4,
-            },
-            1_030,
-        ),
-        Err(SelfServiceError::CacheRollbackDetected)
+        restarted
+            .commit_put(
+                p_min_gen,
+                &cp4,
+                &TrustedCheckpointAnchor::MinimumGeneration {
+                    tenant_id: tenant_a.clone(),
+                    min_generation: 4,
+                },
+                trusted_now(1_030)?,
+            )
+            .err()
+            .map(|err| err.error),
+        Some(SelfServiceError::CacheRollbackDetected)
     );
-    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, 1_030)?;
+    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, trusted_now(1_030)?)?;
 
-    let p_wrong_gen = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
+    let p_wrong_gen = restarted.prepare_put(snap7.clone(), cp_auth.clone(), trusted_now(1_030)?)?;
     assert_eq!(
-        restarted.commit_put(
-            p_wrong_gen,
-            &cp4,
-            &TrustedCheckpointAnchor::ExactCheckpoint {
-                tenant_id: tenant_a.clone(),
-                expected_generation: 99,
-                expected_digest: cp4.checkpoint_digest(),
-            },
-            1_030,
-        ),
-        Err(SelfServiceError::CacheRollbackDetected)
+        restarted
+            .commit_put(
+                p_wrong_gen,
+                &cp4,
+                &TrustedCheckpointAnchor::ExactCheckpoint {
+                    tenant_id: tenant_a.clone(),
+                    expected_generation: 99,
+                    expected_digest: cp4.checkpoint_digest(),
+                },
+                trusted_now(1_030)?,
+            )
+            .err()
+            .map(|err| err.error),
+        Some(SelfServiceError::CacheRollbackDetected)
     );
-    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, 1_030)?;
+    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, trusted_now(1_030)?)?;
 
-    let p_wrong_digest = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
+    let p_wrong_digest =
+        restarted.prepare_put(snap7.clone(), cp_auth.clone(), trusted_now(1_030)?)?;
     assert_eq!(
-        restarted.commit_put(
-            p_wrong_digest,
-            &cp4,
-            &TrustedCheckpointAnchor::ExactCheckpoint {
-                tenant_id: tenant_a.clone(),
-                expected_generation: 4,
-                expected_digest: digest(b"wrong-anchor-digest")?,
-            },
-            1_030,
-        ),
-        Err(SelfServiceError::CacheRollbackDetected)
+        restarted
+            .commit_put(
+                p_wrong_digest,
+                &cp4,
+                &TrustedCheckpointAnchor::ExactCheckpoint {
+                    tenant_id: tenant_a.clone(),
+                    expected_generation: 4,
+                    expected_digest: digest(b"wrong-anchor-digest")?,
+                },
+                trusted_now(1_030)?,
+            )
+            .err()
+            .map(|err| err.error),
+        Some(SelfServiceError::CacheRollbackDetected)
     );
-    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, 1_030)?;
+    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, trusted_now(1_030)?)?;
 
-    let p_alt_cp = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
-    let mut alt_store = SessionCacheStore::from_hydrated_checkpoint(&cp3, &cp3_anchor, 1_030)?;
+    let p_alt_cp = restarted.prepare_put(snap7.clone(), cp_auth.clone(), trusted_now(1_030)?)?;
+    let mut alt_store =
+        SessionCacheStore::from_hydrated_checkpoint(&cp3, &cp3_anchor, trusted_now(1_030)?)?;
     let cp4_alt = sign_cp(
         alt_store
-            .prepare_put(snap7.clone(), cp_auth_alt.clone(), 1_030)?
+            .prepare_put(snap7.clone(), cp_auth_alt.clone(), trusted_now(1_030)?)?
             .checkpoint(),
         &cp_alt_keys,
     )?;
     assert_eq!(
-        restarted.commit_put(p_alt_cp, &cp4_alt, &cp4_anchor, 1_030),
-        Err(SelfServiceError::CacheRollbackDetected)
+        restarted
+            .commit_put(p_alt_cp, &cp4_alt, &cp4_anchor, trusted_now(1_030)?)
+            .err()
+            .map(|err| err.error),
+        Some(SelfServiceError::CacheRollbackDetected)
     );
-    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, 1_030)?;
+    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, trusted_now(1_030)?)?;
 
-    let p_clock_skew = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
+    let p_clock_skew =
+        restarted.prepare_put(snap7.clone(), cp_auth.clone(), trusted_now(1_030)?)?;
     assert_eq!(
-        restarted.commit_put(p_clock_skew, &cp4, &cp4_anchor, 1_029),
-        Err(SelfServiceError::InvalidField {
-            field: "cache_floor_checkpoint.captured_at_secs",
+        restarted
+            .commit_put(p_clock_skew, &cp4, &cp4_anchor, trusted_now(1_029)?)
+            .err()
+            .map(|err| err.error),
+        Some(SelfServiceError::InvalidField {
+            field: "session_cache_store.clock_rollback",
         })
     );
-    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, 1_030)?;
+    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, trusted_now(1_030)?)?;
 
-    let p_expired_cp = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
+    let p_expired_cp =
+        restarted.prepare_put(snap7.clone(), cp_auth.clone(), trusted_now(1_030)?)?;
     assert_eq!(
-        restarted.commit_put(
-            p_expired_cp,
-            &cp4,
-            &cp4_anchor,
-            1_030 + MAX_CHECKPOINT_AGE_SECS + 1,
-        ),
-        Err(SelfServiceError::DeadlinePassed)
+        restarted
+            .commit_put(
+                p_expired_cp,
+                &cp4,
+                &cp4_anchor,
+                trusted_now(1_030 + MAX_CHECKPOINT_AGE_SECS + 1)?,
+            )
+            .err()
+            .map(|err| err.error),
+        Some(SelfServiceError::DeadlinePassed)
     );
-    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, 1_030)?;
+    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, trusted_now(1_030)?)?;
 
-    let p_expired_snap = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
+    let p_expired_snap =
+        restarted.prepare_put(snap7.clone(), cp_auth.clone(), trusted_now(1_030)?)?;
     assert_eq!(
-        restarted.commit_put(p_expired_snap, &cp4, &cp4_anchor, 1_630),
-        Err(SelfServiceError::DeadlinePassed)
+        restarted
+            .commit_put(p_expired_snap, &cp4, &cp4_anchor, trusted_now(1_630)?)
+            .err()
+            .map(|err| err.error),
+        Some(SelfServiceError::DeadlinePassed)
     );
-    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, 1_030)?;
+    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, trusted_now(1_030)?)?;
 
     // 6. Single-in-flight reservation enforcement and stale-handle rejection:
     //    - A second prepare_put while p_first is in flight fails immediately with CacheRollbackDetected.
     //    - A stale handle kept across recover_pending_put fails commit_put both when no reservation
     //      is active and when a newer admission has replaced the reservation.
-    let p_stale_no_res = restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_030)?;
-    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, 1_030)?;
+    let p_stale_no_res =
+        restarted.prepare_put(snap7.clone(), cp_auth.clone(), trusted_now(1_030)?)?;
+    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, trusted_now(1_030)?)?;
     assert_eq!(
-        restarted.commit_put(p_stale_no_res, &cp4, &cp4_anchor, 1_030),
-        Err(SelfServiceError::CacheRollbackDetected)
+        restarted
+            .commit_put(p_stale_no_res, &cp4, &cp4_anchor, trusted_now(1_030)?)
+            .err()
+            .map(|err| err.error),
+        Some(SelfServiceError::CacheRollbackDetected)
     );
 
-    let p_stale_superseded =
-        restarted.prepare_put(make_snap(8, 1_030, 600)?, cp_auth.clone(), 1_030)?;
+    let p_stale_superseded = restarted.prepare_put(
+        make_snap(8, 1_030, 600)?,
+        cp_auth.clone(),
+        trusted_now(1_030)?,
+    )?;
     let cp4_second = sign_cp(p_stale_superseded.checkpoint(), &cp_keys)?;
     let cp4_second_anchor = TrustedCheckpointAnchor::ExactCheckpoint {
         tenant_id: tenant_a.clone(),
         expected_generation: cp4_second.checkpoint_generation(),
         expected_digest: cp4_second.checkpoint_digest(),
     };
-    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, 1_030)?;
+    restarted.recover_pending_put(&tenant_a, &cp3, &cp3_anchor, trusted_now(1_030)?)?;
 
-    let p_first = restarted.prepare_put(snap7, cp_auth.clone(), 1_030)?;
+    let p_first = restarted.prepare_put(snap7, cp_auth.clone(), trusted_now(1_030)?)?;
     assert_eq!(
-        restarted.prepare_put(make_snap(8, 1_030, 600)?, cp_auth.clone(), 1_030),
+        restarted.prepare_put(
+            make_snap(8, 1_030, 600)?,
+            cp_auth.clone(),
+            trusted_now(1_030)?
+        ),
         Err(SelfServiceError::CacheRollbackDetected)
     );
     assert_eq!(
-        restarted.commit_put(p_stale_superseded, &cp4_second, &cp4_second_anchor, 1_030),
-        Err(SelfServiceError::CacheRollbackDetected)
+        restarted
+            .commit_put(
+                p_stale_superseded,
+                &cp4_second,
+                &cp4_second_anchor,
+                trusted_now(1_030)?,
+            )
+            .err()
+            .map(|err| err.error),
+        Some(SelfServiceError::CacheRollbackDetected)
     );
-    restarted.commit_put(p_first, &cp4, &cp4_anchor, 1_030)?;
+    restarted.commit_put(p_first, &cp4, &cp4_anchor, trusted_now(1_030)?)?;
     assert_eq!(restarted.highest_generation(&alice), Some(7));
     assert!(!restarted.has_pending_put(&tenant_a));
 
@@ -12724,7 +12999,7 @@ fn session_cache_two_phase_durable_commit_blocks_restart_replay_and_interleaved_
         &tenant_a,
         cp_auth.clone(),
         u64::MAX,
-        1_030,
+        trusted_now(1_030)?,
     )?;
     let cp_max = sign_cp(&cp_max_raw, &cp_keys)?;
     let mut max_store = SessionCacheStore::from_hydrated_checkpoint(
@@ -12734,10 +13009,10 @@ fn session_cache_two_phase_durable_commit_blocks_restart_replay_and_interleaved_
             expected_generation: u64::MAX,
             expected_digest: cp_max.checkpoint_digest(),
         },
-        1_030,
+        trusted_now(1_030)?,
     )?;
     assert_eq!(
-        max_store.prepare_put(make_snap(9, 1_030, 600)?, cp_auth, 1_030),
+        max_store.prepare_put(make_snap(9, 1_030, 600)?, cp_auth, trusted_now(1_030)?),
         Err(SelfServiceError::InvalidField {
             field: "cache_floor_checkpoint.checkpoint_generation",
         })
@@ -12797,13 +13072,17 @@ fn portal_request_complete_rechecks_live_execution_reporter_enrolment() -> TestR
         &session,
         &item,
         std::slice::from_ref(&assignment),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
     repo.insert(req)?;
     let permit = repo.update_request(&tenant_a, "req-revoke-complete", |txn| {
         assert_eq!(
-            txn.route_approval(auth_caller(&dispatch_id)?, 1_001, &full_signers)?,
+            txn.route_approval(
+                auth_caller(&dispatch_id)?,
+                trusted_now(1_001)?,
+                &full_signers
+            )?,
             PortalRequestState::Approved
         );
         let permit = txn.begin_download(
@@ -12811,7 +13090,7 @@ fn portal_request_complete_rechecks_live_execution_reporter_enrolment() -> TestR
             &session,
             &item,
             std::slice::from_ref(&assignment),
-            1_002,
+            trusted_now(1_002)?,
             300,
             &crypto,
             &full_signers,
@@ -12820,7 +13099,7 @@ fn portal_request_complete_rechecks_live_execution_reporter_enrolment() -> TestR
             auth_caller(&reporter_id)?,
             &permit,
             item.content_digest,
-            1_003,
+            trusted_now(1_003)?,
             &full_signers,
         )?;
         Ok(permit)
@@ -12874,14 +13153,14 @@ fn portal_request_complete_rechecks_live_execution_reporter_enrolment() -> TestR
     // PortalRequest::complete and PortalRequestTxn::complete.
     let mut direct_req = repo.get(&tenant_a, "req-revoke-complete")?.clone();
     assert_eq!(
-        direct_req.complete(&verified_ev, 1_006, &revoked_signers),
+        direct_req.complete(&verified_ev, trusted_now(1_006)?, &revoked_signers),
         Err(SelfServiceError::UnauthorizedSigner)
     );
     assert_eq!(direct_req.state(), PortalRequestState::Installing);
 
     assert_eq!(
         repo.update_request(&tenant_a, "req-revoke-complete", |txn| {
-            txn.complete(&verified_ev, 1_006, &revoked_signers)
+            txn.complete(&verified_ev, trusted_now(1_006)?, &revoked_signers)
         }),
         Err(SelfServiceError::UnauthorizedSigner)
     );
@@ -12891,11 +13170,11 @@ fn portal_request_complete_rechecks_live_execution_reporter_enrolment() -> TestR
     );
 
     // With the reporter still enrolled, both direct and transactional completion succeed.
-    direct_req.complete(&verified_ev, 1_006, &full_signers)?;
+    direct_req.complete(&verified_ev, trusted_now(1_006)?, &full_signers)?;
     assert_eq!(direct_req.state(), PortalRequestState::Completed);
 
     repo.update_request(&tenant_a, "req-revoke-complete", |txn| {
-        txn.complete(&verified_ev, 1_006, &full_signers)
+        txn.complete(&verified_ev, trusted_now(1_006)?, &full_signers)
     })?;
     assert_eq!(
         repo.get(&tenant_a, "req-revoke-complete")?.state(),
@@ -12980,26 +13259,26 @@ fn session_cache_two_phase_capacity_projection_and_prior_generation_invariants()
     //    prepares observe 1 and 2, verifying exact prior generation tracking.
     let cache_a_expired =
         sign_and_verify_cache("tenant-a", "alice", "dev-expired", "sess-e", 1, 1_000, 60)?;
-    let pending_a1 = store.prepare_put(cache_a_expired, ckpt_pub.clone(), 1_000)?;
+    let pending_a1 = store.prepare_put(cache_a_expired, ckpt_pub.clone(), trusted_now(1_000)?)?;
     assert_eq!(pending_a1.expected_prior_checkpoint_generation(), 0);
     let (v_a1, a_a1) = sign_pending_checkpoint(&pending_a1)?;
-    store.commit_put(pending_a1, &v_a1, &a_a1, 1_000)?;
+    store.commit_put(pending_a1, &v_a1, &a_a1, trusted_now(1_000)?)?;
 
     let live_t = 1_000 + MAX_OFFLINE_CACHE_TTL_SECS - 10;
     let cache_a_live =
         sign_and_verify_cache("tenant-a", "alice", "dev-live", "sess-l", 1, live_t, 3_600)?;
-    let pending_a2 = store.prepare_put(cache_a_live, ckpt_pub.clone(), live_t)?;
+    let pending_a2 = store.prepare_put(cache_a_live, ckpt_pub.clone(), trusted_now(live_t)?)?;
     assert_eq!(pending_a2.expected_prior_checkpoint_generation(), 1);
     let (v_a2, a_a2) = sign_pending_checkpoint(&pending_a2)?;
-    store.commit_put(pending_a2, &v_a2, &a_a2, live_t)?;
+    store.commit_put(pending_a2, &v_a2, &a_a2, trusted_now(live_t)?)?;
 
     // Also admit a live floor for tenant_b so cross-tenant isolation in prepare_put is exercised.
     let cache_b_live =
         sign_and_verify_cache("tenant-b", "bob", "dev-b1", "sess-b", 1, live_t, 3_600)?;
-    let pending_b1 = store.prepare_put(cache_b_live, ckpt_pub.clone(), live_t)?;
+    let pending_b1 = store.prepare_put(cache_b_live, ckpt_pub.clone(), trusted_now(live_t)?)?;
     assert_eq!(pending_b1.expected_prior_checkpoint_generation(), 0);
     let (v_b1, a_b1) = sign_pending_checkpoint(&pending_b1)?;
-    store.commit_put(pending_b1, &v_b1, &a_b1, live_t)?;
+    store.commit_put(pending_b1, &v_b1, &a_b1, trusted_now(live_t)?)?;
     assert_ne!(tenant_a, tenant_b);
 
     // 2. After dev-expired's replay horizon (1_000 + MAX_OFFLINE_CACHE_TTL_SECS) has elapsed,
@@ -13015,7 +13294,8 @@ fn session_cache_two_phase_capacity_projection_and_prior_generation_invariants()
         after_horizon,
         3_600,
     )?;
-    let pending_a3 = store.prepare_put(cache_a_new, ckpt_pub.clone(), after_horizon)?;
+    let pending_a3 =
+        store.prepare_put(cache_a_new, ckpt_pub.clone(), trusted_now(after_horizon)?)?;
     assert_eq!(pending_a3.expected_prior_checkpoint_generation(), 2);
     let projected_devices: Vec<&str> = pending_a3
         .checkpoint()
@@ -13028,16 +13308,16 @@ fn session_cache_two_phase_capacity_projection_and_prior_generation_invariants()
         .collect();
     assert_eq!(projected_devices, vec!["dev-live", "dev-new"]);
     let (v_a3, a_a3) = sign_pending_checkpoint(&pending_a3)?;
-    store.commit_put(pending_a3, &v_a3, &a_a3, after_horizon)?;
+    store.commit_put(pending_a3, &v_a3, &a_a3, trusted_now(after_horizon)?)?;
 
     // 3. Exact MAX_HYDRATED_TENANTS capacity enforcement on BOTH prepare_put and commit_put.
     let mut cap_store = SessionCacheStore::new_ephemeral_unhydrated();
     for idx in 1..MAX_HYDRATED_TENANTS {
         let t_name = format!("01960000-0000-7000-8000-{idx:012x}");
         let c = sign_and_verify_cache(&t_name, "alice", "dev-cap", "sess-cap", 1, 2_000, 3_600)?;
-        let p = cap_store.prepare_put(c, ckpt_pub.clone(), 2_000)?;
+        let p = cap_store.prepare_put(c, ckpt_pub.clone(), trusted_now(2_000)?)?;
         let (v, a) = sign_pending_checkpoint(&p)?;
-        cap_store.commit_put(p, &v, &a, 2_000)?;
+        cap_store.commit_put(p, &v, &a, trusted_now(2_000)?)?;
     }
 
     // Stage a pending admission for a brand-new tenant while 1 slot remains free.
@@ -13052,7 +13332,7 @@ fn session_cache_two_phase_capacity_projection_and_prior_generation_invariants()
         3_600,
     )?;
     let pending_staged_overflow =
-        cap_store.prepare_put(c_staged_overflow, ckpt_pub.clone(), 2_000)?;
+        cap_store.prepare_put(c_staged_overflow, ckpt_pub.clone(), trusted_now(2_000)?)?;
     let (v_staged_overflow, a_staged_overflow) = sign_pending_checkpoint(&pending_staged_overflow)?;
 
     // Now consume the final tenant slot with t_last (reaching exact MAX_HYDRATED_TENANTS).
@@ -13066,9 +13346,9 @@ fn session_cache_two_phase_capacity_projection_and_prior_generation_invariants()
         2_000,
         3_600,
     )?;
-    let p_last = cap_store.prepare_put(c_last, ckpt_pub.clone(), 2_000)?;
+    let p_last = cap_store.prepare_put(c_last, ckpt_pub.clone(), trusted_now(2_000)?)?;
     let (v_last, a_last) = sign_pending_checkpoint(&p_last)?;
-    cap_store.commit_put(p_last, &v_last, &a_last, 2_000)?;
+    cap_store.commit_put(p_last, &v_last, &a_last, trusted_now(2_000)?)?;
 
     // Brand-new tenant prepare_put fails with CapacityExceeded at MAX_HYDRATED_TENANTS.
     let t_extra_name = format!("01960000-0000-7000-8000-{:012x}", MAX_HYDRATED_TENANTS + 2);
@@ -13082,7 +13362,7 @@ fn session_cache_two_phase_capacity_projection_and_prior_generation_invariants()
         3_600,
     )?;
     assert_eq!(
-        cap_store.prepare_put(c_extra, ckpt_pub.clone(), 2_000),
+        cap_store.prepare_put(c_extra, ckpt_pub.clone(), trusted_now(2_000)?),
         Err(SelfServiceError::CapacityExceeded {
             resource: "session_cache_store.hydrated_tenants",
             limit: MAX_HYDRATED_TENANTS,
@@ -13091,13 +13371,16 @@ fn session_cache_two_phase_capacity_projection_and_prior_generation_invariants()
 
     // Committing the previously staged unhydrated tenant now fails commit_put with CapacityExceeded.
     assert_eq!(
-        cap_store.commit_put(
-            pending_staged_overflow,
-            &v_staged_overflow,
-            &a_staged_overflow,
-            2_000
-        ),
-        Err(SelfServiceError::CapacityExceeded {
+        cap_store
+            .commit_put(
+                pending_staged_overflow,
+                &v_staged_overflow,
+                &a_staged_overflow,
+                trusted_now(2_000)?,
+            )
+            .err()
+            .map(|err| err.error),
+        Some(SelfServiceError::CapacityExceeded {
             resource: "session_cache_store.hydrated_tenants",
             limit: MAX_HYDRATED_TENANTS,
         })
@@ -13113,10 +13396,10 @@ fn session_cache_two_phase_capacity_projection_and_prior_generation_invariants()
         2_010,
         3_600,
     )?;
-    let p_last_v2 = cap_store.prepare_put(c_last_v2, ckpt_pub.clone(), 2_010)?;
+    let p_last_v2 = cap_store.prepare_put(c_last_v2, ckpt_pub.clone(), trusted_now(2_010)?)?;
     assert_eq!(p_last_v2.expected_prior_checkpoint_generation(), 1);
     let (v_last_v2, a_last_v2) = sign_pending_checkpoint(&p_last_v2)?;
-    cap_store.commit_put(p_last_v2, &v_last_v2, &a_last_v2, 2_010)?;
+    cap_store.commit_put(p_last_v2, &v_last_v2, &a_last_v2, trusted_now(2_010)?)?;
 
     Ok(())
 }
@@ -13263,7 +13546,7 @@ fn session_cache_cas_prevents_losing_sibling_floor_regression_across_restart() -
         &tenant_a,
         cp_auth.clone(),
         1,
-        1_000,
+        trusted_now(1_000)?,
     )?)?;
     let anchor1 = cas_store.seed_genesis(cp1.clone());
     let coord1 = CheckpointAnchorCoordinate {
@@ -13271,8 +13554,10 @@ fn session_cache_cas_prevents_losing_sibling_floor_regression_across_restart() -
         checkpoint_digest: cp1.checkpoint_digest(),
     };
 
-    let mut replica_a = SessionCacheStore::from_hydrated_checkpoint(&cp1, &anchor1, 1_000)?;
-    let mut replica_b = SessionCacheStore::from_hydrated_checkpoint(&cp1, &anchor1, 1_000)?;
+    let mut replica_a =
+        SessionCacheStore::from_hydrated_checkpoint(&cp1, &anchor1, trusted_now(1_000)?)?;
+    let mut replica_b =
+        SessionCacheStore::from_hydrated_checkpoint(&cp1, &anchor1, trusted_now(1_000)?)?;
     assert_eq!(
         replica_a.current_checkpoint_anchor(&tenant_a),
         Some(coord1.clone())
@@ -13287,7 +13572,7 @@ fn session_cache_cas_prevents_losing_sibling_floor_regression_across_restart() -
     let snap7 = make_snap(7, 1_020)?;
     let snap9 = make_snap(9, 1_030)?;
 
-    let pending_a = replica_a.prepare_put(snap8, cp_auth.clone(), 1_010)?;
+    let pending_a = replica_a.prepare_put(snap8, cp_auth.clone(), trusted_now(1_010)?)?;
     assert_eq!(
         pending_a.expected_prior_checkpoint_coordinate(),
         Some(coord1.clone())
@@ -13295,11 +13580,11 @@ fn session_cache_cas_prevents_losing_sibling_floor_regression_across_restart() -
     assert!(replica_a.has_pending_put(&tenant_a));
     // Single-store sibling prepare_put is immediately blocked while pending_a is in flight.
     assert_eq!(
-        replica_a.prepare_put(snap6.clone(), cp_auth.clone(), 1_010),
+        replica_a.prepare_put(snap6.clone(), cp_auth.clone(), trusted_now(1_010)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
 
-    let pending_b = replica_b.prepare_put(snap6, cp_auth.clone(), 1_010)?;
+    let pending_b = replica_b.prepare_put(snap6, cp_auth.clone(), trusted_now(1_010)?)?;
     assert_eq!(
         pending_b.expected_prior_checkpoint_coordinate(),
         Some(coord1)
@@ -13310,7 +13595,8 @@ fn session_cache_cas_prevents_losing_sibling_floor_regression_across_restart() -
     let cp2_b = sign_cp(pending_b.checkpoint())?;
 
     // 3. Replica A wins atomic CAS persistence and commits floor 8.
-    let anchor2_a = replica_a.persist_and_commit_put(pending_a, &cp2_a, &mut cas_store, 1_010)?;
+    let anchor2_a =
+        replica_a.persist_and_commit_put(pending_a, &cp2_a, &mut cas_store, trusted_now(1_010)?)?;
     assert_eq!(replica_a.highest_generation(&alice), Some(8));
     assert!(!replica_a.has_pending_put(&tenant_a));
     assert_eq!(
@@ -13324,8 +13610,11 @@ fn session_cache_cas_prevents_losing_sibling_floor_regression_across_restart() -
     // 4. Losing sibling Replica B attempts CAS persistence with stale prior coordinate (gen 1):
     //    MUST fail closed without overwriting the winning checkpoint/anchor (floor 8).
     assert_eq!(
-        replica_b.persist_and_commit_put(pending_b, &cp2_b, &mut cas_store, 1_015),
-        Err(SelfServiceError::CacheRollbackDetected)
+        replica_b
+            .persist_and_commit_put(pending_b, &cp2_b, &mut cas_store, trusted_now(1_015)?)
+            .err()
+            .map(|err| err.error),
+        Some(SelfServiceError::CacheRollbackDetected)
     );
     assert!(replica_b.has_pending_put(&tenant_a));
     let Some((durable_cp, durable_anchor)) = cas_store.current(&tenant_a).cloned() else {
@@ -13336,17 +13625,20 @@ fn session_cache_cas_prevents_losing_sibling_floor_regression_across_restart() -
 
     // 5. After process restart, hydrating from durable CAS storage restores floor 8 and rejects
     //    snapshot gen 7 (preventing the losing sibling from lowering the admitted floor).
-    let mut restarted =
-        SessionCacheStore::from_hydrated_checkpoint(&durable_cp, &durable_anchor, 1_020)?;
+    let mut restarted = SessionCacheStore::from_hydrated_checkpoint(
+        &durable_cp,
+        &durable_anchor,
+        trusted_now(1_020)?,
+    )?;
     assert_eq!(restarted.highest_generation(&alice), Some(8));
     assert_eq!(
-        restarted.prepare_put(snap7.clone(), cp_auth.clone(), 1_020),
+        restarted.prepare_put(snap7.clone(), cp_auth.clone(), trusted_now(1_020)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
 
     // 6. Replica B reconciles its locked reservation against the durable winner (cp2_a) via
     //    recover_pending_put, monotonically raising its floor to 8 and unlocking admissions.
-    replica_b.recover_pending_put(&tenant_a, &durable_cp, &durable_anchor, 1_020)?;
+    replica_b.recover_pending_put(&tenant_a, &durable_cp, &durable_anchor, trusted_now(1_020)?)?;
     assert!(!replica_b.has_pending_put(&tenant_a));
     assert_eq!(replica_b.highest_generation(&alice), Some(8));
     assert_eq!(
@@ -13357,14 +13649,18 @@ fn session_cache_cas_prevents_losing_sibling_floor_regression_across_restart() -
         })
     );
     assert_eq!(
-        replica_b.prepare_put(snap7, cp_auth.clone(), 1_020),
+        replica_b.prepare_put(snap7, cp_auth.clone(), trusted_now(1_020)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
 
-    let pending_b_next = replica_b.prepare_put(snap9, cp_auth.clone(), 1_030)?;
+    let pending_b_next = replica_b.prepare_put(snap9, cp_auth.clone(), trusted_now(1_030)?)?;
     let cp3_b = sign_cp(pending_b_next.checkpoint())?;
-    let _anchor3_b =
-        replica_b.persist_and_commit_put(pending_b_next, &cp3_b, &mut cas_store, 1_030)?;
+    let _anchor3_b = replica_b.persist_and_commit_put(
+        pending_b_next,
+        &cp3_b,
+        &mut cas_store,
+        trusted_now(1_030)?,
+    )?;
     assert_eq!(replica_b.highest_generation(&alice), Some(9));
     assert_eq!(
         replica_b.current_checkpoint_anchor(&tenant_a),
@@ -13378,23 +13674,28 @@ fn session_cache_cas_prevents_losing_sibling_floor_regression_across_restart() -
     //    - persist_and_commit_put validates preconditions BEFORE mutating anchor_store.
     let cas_calls_before = cas_store.cas_calls;
     let snap10 = make_snap(10, 1_040)?;
-    let p_precheck_fail = replica_b.prepare_put(snap10.clone(), cp_auth.clone(), 1_040)?;
+    let p_precheck_fail =
+        replica_b.prepare_put(snap10.clone(), cp_auth.clone(), trusted_now(1_040)?)?;
     let cp4_b = sign_cp(p_precheck_fail.checkpoint())?;
     assert_eq!(
-        replica_b.persist_and_commit_put(p_precheck_fail, &cp4_b, &mut cas_store, 1_039),
-        Err(SelfServiceError::InvalidField {
-            field: "cache_floor_checkpoint.captured_at_secs",
+        replica_b
+            .persist_and_commit_put(p_precheck_fail, &cp4_b, &mut cas_store, trusted_now(1_039)?)
+            .err()
+            .map(|err| err.error),
+        Some(SelfServiceError::InvalidField {
+            field: "session_cache_store.clock_rollback",
         })
     );
     assert_eq!(cas_store.cas_calls, cas_calls_before);
 
     //    - recover_pending_put negative controls (tenant mismatch, MinimumGeneration, zero gen,
-    //      wrong gen/digest, future timestamp, expired age, regressed checkpoint).
+    //      wrong gen/digest, clock rollback, future timestamp, stale advanced checkpoint,
+    //      regressed checkpoint), plus unchanged long-lived prior checkpoint recovery.
     let cp_b_other = sign_cp(&SessionCacheStore::new().export_floor_checkpoint(
         &tenant_b,
         cp_auth.clone(),
         3,
-        1_040,
+        trusted_now(1_040)?,
     )?)?;
     let anchor_b_other = TrustedCheckpointAnchor::ExactCheckpoint {
         tenant_id: tenant_b.clone(),
@@ -13407,11 +13708,11 @@ fn session_cache_cas_prevents_losing_sibling_floor_regression_across_restart() -
         expected_digest: cp3_b.checkpoint_digest(),
     };
     assert_eq!(
-        replica_b.recover_pending_put(&tenant_a, &cp_b_other, &anchor3_b, 1_040),
+        replica_b.recover_pending_put(&tenant_a, &cp_b_other, &anchor3_b, trusted_now(1_040)?),
         Err(SelfServiceError::TenantMismatch)
     );
     assert_eq!(
-        replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor_b_other, 1_040),
+        replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor_b_other, trusted_now(1_040)?),
         Err(SelfServiceError::TenantMismatch)
     );
     assert_eq!(
@@ -13422,7 +13723,7 @@ fn session_cache_cas_prevents_losing_sibling_floor_regression_across_restart() -
                 tenant_id: tenant_a.clone(),
                 min_generation: 3,
             },
-            1_040,
+            trusted_now(1_040)?,
         ),
         Err(SelfServiceError::CacheRollbackDetected)
     );
@@ -13435,7 +13736,7 @@ fn session_cache_cas_prevents_losing_sibling_floor_regression_across_restart() -
                 expected_generation: 0,
                 expected_digest: cp3_b.checkpoint_digest(),
             },
-            1_040,
+            trusted_now(1_040)?,
         ),
         Err(SelfServiceError::InvalidField {
             field: "trusted_checkpoint_anchor.expected_generation",
@@ -13450,7 +13751,7 @@ fn session_cache_cas_prevents_losing_sibling_floor_regression_across_restart() -
                 expected_generation: 99,
                 expected_digest: cp3_b.checkpoint_digest(),
             },
-            1_040,
+            trusted_now(1_040)?,
         ),
         Err(SelfServiceError::CacheRollbackDetected)
     );
@@ -13463,41 +13764,79 @@ fn session_cache_cas_prevents_losing_sibling_floor_regression_across_restart() -
                 expected_generation: 3,
                 expected_digest: digest(b"wrong-recover-digest")?,
             },
-            1_040,
+            trusted_now(1_040)?,
         ),
         Err(SelfServiceError::CacheRollbackDetected)
     );
     assert_eq!(
-        replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, 1_029),
+        replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, trusted_now(1_029)?),
+        Err(SelfServiceError::InvalidField {
+            field: "session_cache_store.clock_rollback",
+        })
+    );
+    let cp4_future = sign_cp(&SessionCacheStore::new().export_floor_checkpoint(
+        &tenant_a,
+        cp_auth.clone(),
+        4,
+        trusted_now(1_050)?,
+    )?)?;
+    let anchor4_future = TrustedCheckpointAnchor::ExactCheckpoint {
+        tenant_id: tenant_a.clone(),
+        expected_generation: 4,
+        expected_digest: cp4_future.checkpoint_digest(),
+    };
+    assert_eq!(
+        replica_b.recover_pending_put(&tenant_a, &cp4_future, &anchor4_future, trusted_now(1_040)?),
         Err(SelfServiceError::InvalidField {
             field: "cache_floor_checkpoint.captured_at_secs",
         })
     );
+    // On an independent replica past MAX_CHECKPOINT_AGE_SECS: an ADVANCED stale checkpoint is
+    // still rejected with DeadlinePassed, while the UNCHANGED prior durable checkpoint releases
+    // the reservation cleanly instead of deadlocking a quiet tenant.
+    let anchor4_b = TrustedCheckpointAnchor::ExactCheckpoint {
+        tenant_id: tenant_a.clone(),
+        expected_generation: cp4_b.checkpoint_generation(),
+        expected_digest: cp4_b.checkpoint_digest(),
+    };
+    let mut stale_replica =
+        SessionCacheStore::from_hydrated_checkpoint(&cp3_b, &anchor3_b, trusted_now(1_040)?)?;
+    let _p_stale =
+        stale_replica.prepare_put(snap10.clone(), cp_auth.clone(), trusted_now(1_040)?)?;
     assert_eq!(
-        replica_b.recover_pending_put(
+        stale_replica.recover_pending_put(
             &tenant_a,
-            &cp3_b,
-            &anchor3_b,
-            1_030 + MAX_CHECKPOINT_AGE_SECS + 1,
+            &cp4_b,
+            &anchor4_b,
+            trusted_now(1_040 + MAX_CHECKPOINT_AGE_SECS + 1)?,
         ),
         Err(SelfServiceError::DeadlinePassed)
     );
+    assert!(stale_replica.has_pending_put(&tenant_a));
+    stale_replica.recover_pending_put(
+        &tenant_a,
+        &cp3_b,
+        &anchor3_b,
+        trusted_now(1_040 + MAX_CHECKPOINT_AGE_SECS + 1)?,
+    )?;
+    assert!(!stale_replica.has_pending_put(&tenant_a));
+
     assert_eq!(
-        replica_b.recover_pending_put(&tenant_a, &cp2_a, &anchor2_a, 1_040),
+        replica_b.recover_pending_put(&tenant_a, &cp2_a, &anchor2_a, trusted_now(1_040)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
     assert!(replica_b.has_pending_put(&tenant_a));
     // Reconcile cleanly at unchanged prior durable checkpoint cp3_b.
-    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, 1_040)?;
+    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, trusted_now(1_040)?)?;
     assert!(!replica_b.has_pending_put(&tenant_a));
     // Calling recover_pending_put when no reservation is active fails closed.
     assert_eq!(
-        replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, 1_040),
+        replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, trusted_now(1_040)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
 
     //    - Buggy CheckpointAnchorStore returning MinimumGeneration is rejected fail-closed.
-    let p_buggy = replica_b.prepare_put(snap10.clone(), cp_auth.clone(), 1_040)?;
+    let p_buggy = replica_b.prepare_put(snap10.clone(), cp_auth.clone(), trusted_now(1_040)?)?;
     let mut buggy_store = BuggyAnchorStore {
         returned_anchor: TrustedCheckpointAnchor::MinimumGeneration {
             tenant_id: tenant_a.clone(),
@@ -13505,102 +13844,134 @@ fn session_cache_cas_prevents_losing_sibling_floor_regression_across_restart() -
         },
     };
     assert_eq!(
-        replica_b.persist_and_commit_put(p_buggy, &cp4_b, &mut buggy_store, 1_040),
-        Err(SelfServiceError::CacheRollbackDetected)
+        replica_b
+            .persist_and_commit_put(p_buggy, &cp4_b, &mut buggy_store, trusted_now(1_040)?)
+            .err()
+            .map(|err| err.error),
+        Some(SelfServiceError::CacheRollbackDetected)
     );
-    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, 1_040)?;
+    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, trusted_now(1_040)?)?;
 
     //    - abandon_pending_put negative controls: cross-store, wrong tenant anchor, missing
     //      reservation, superseded staged digest, None anchor on hydrated store, MinimumGeneration,
     //      wrong generation, wrong digest, and ephemeral store None vs Some.
-    let p_other_store = restarted.prepare_put(make_snap(11, 1_040)?, cp_auth.clone(), 1_040)?;
+    let p_other_store =
+        restarted.prepare_put(make_snap(11, 1_040)?, cp_auth.clone(), trusted_now(1_040)?)?;
     assert_eq!(
-        replica_b.abandon_pending_put(p_other_store, Some(&anchor3_b)),
-        Err(SelfServiceError::CacheRollbackDetected)
+        replica_b
+            .abandon_pending_put(p_other_store, Some(&anchor3_b))
+            .err()
+            .map(|err| err.error),
+        Some(SelfServiceError::CacheRollbackDetected)
     );
 
-    let p_ab_tenant = replica_b.prepare_put(snap10.clone(), cp_auth.clone(), 1_040)?;
+    let p_ab_tenant =
+        replica_b.prepare_put(snap10.clone(), cp_auth.clone(), trusted_now(1_040)?)?;
     assert_eq!(
-        replica_b.abandon_pending_put(p_ab_tenant, Some(&anchor_b_other)),
-        Err(SelfServiceError::TenantMismatch)
+        replica_b
+            .abandon_pending_put(p_ab_tenant, Some(&anchor_b_other))
+            .err()
+            .map(|err| err.error),
+        Some(SelfServiceError::TenantMismatch)
     );
-    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, 1_040)?;
+    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, trusted_now(1_040)?)?;
 
-    let p_ab_no_res = replica_b.prepare_put(snap10.clone(), cp_auth.clone(), 1_040)?;
-    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, 1_040)?;
+    let p_ab_no_res =
+        replica_b.prepare_put(snap10.clone(), cp_auth.clone(), trusted_now(1_040)?)?;
+    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, trusted_now(1_040)?)?;
     assert_eq!(
-        replica_b.abandon_pending_put(p_ab_no_res, Some(&anchor3_b)),
-        Err(SelfServiceError::CacheRollbackDetected)
+        replica_b
+            .abandon_pending_put(p_ab_no_res, Some(&anchor3_b))
+            .err()
+            .map(|err| err.error),
+        Some(SelfServiceError::CacheRollbackDetected)
     );
 
-    let p_ab_stale = replica_b.prepare_put(make_snap(12, 1_040)?, cp_auth.clone(), 1_040)?;
-    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, 1_040)?;
-    let p_ab_live = replica_b.prepare_put(snap10.clone(), cp_auth.clone(), 1_040)?;
+    let p_ab_stale =
+        replica_b.prepare_put(make_snap(12, 1_040)?, cp_auth.clone(), trusted_now(1_040)?)?;
+    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, trusted_now(1_040)?)?;
+    let p_ab_live = replica_b.prepare_put(snap10.clone(), cp_auth.clone(), trusted_now(1_040)?)?;
     assert_eq!(
-        replica_b.abandon_pending_put(p_ab_stale, Some(&anchor3_b)),
-        Err(SelfServiceError::CacheRollbackDetected)
+        replica_b
+            .abandon_pending_put(p_ab_stale, Some(&anchor3_b))
+            .err()
+            .map(|err| err.error),
+        Some(SelfServiceError::CacheRollbackDetected)
     );
     assert_eq!(
-        replica_b.abandon_pending_put(p_ab_live, None),
-        Err(SelfServiceError::CacheRollbackDetected)
+        replica_b
+            .abandon_pending_put(p_ab_live, None)
+            .err()
+            .map(|err| err.error),
+        Some(SelfServiceError::CacheRollbackDetected)
     );
-    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, 1_040)?;
+    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, trusted_now(1_040)?)?;
 
-    let p_ab_min = replica_b.prepare_put(snap10.clone(), cp_auth.clone(), 1_040)?;
+    let p_ab_min = replica_b.prepare_put(snap10.clone(), cp_auth.clone(), trusted_now(1_040)?)?;
     assert_eq!(
-        replica_b.abandon_pending_put(
-            p_ab_min,
-            Some(&TrustedCheckpointAnchor::MinimumGeneration {
-                tenant_id: tenant_a.clone(),
-                min_generation: 3,
-            }),
-        ),
-        Err(SelfServiceError::CacheRollbackDetected)
+        replica_b
+            .abandon_pending_put(
+                p_ab_min,
+                Some(&TrustedCheckpointAnchor::MinimumGeneration {
+                    tenant_id: tenant_a.clone(),
+                    min_generation: 3,
+                }),
+            )
+            .err()
+            .map(|err| err.error),
+        Some(SelfServiceError::CacheRollbackDetected)
     );
-    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, 1_040)?;
+    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, trusted_now(1_040)?)?;
 
-    let p_ab_wgen = replica_b.prepare_put(snap10.clone(), cp_auth.clone(), 1_040)?;
+    let p_ab_wgen = replica_b.prepare_put(snap10.clone(), cp_auth.clone(), trusted_now(1_040)?)?;
     assert_eq!(
-        replica_b.abandon_pending_put(
-            p_ab_wgen,
-            Some(&TrustedCheckpointAnchor::ExactCheckpoint {
-                tenant_id: tenant_a.clone(),
-                expected_generation: 2,
-                expected_digest: cp3_b.checkpoint_digest(),
-            }),
-        ),
-        Err(SelfServiceError::CacheRollbackDetected)
+        replica_b
+            .abandon_pending_put(
+                p_ab_wgen,
+                Some(&TrustedCheckpointAnchor::ExactCheckpoint {
+                    tenant_id: tenant_a.clone(),
+                    expected_generation: 2,
+                    expected_digest: cp3_b.checkpoint_digest(),
+                }),
+            )
+            .err()
+            .map(|err| err.error),
+        Some(SelfServiceError::CacheRollbackDetected)
     );
-    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, 1_040)?;
+    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, trusted_now(1_040)?)?;
 
-    let p_ab_wdig = replica_b.prepare_put(snap10.clone(), cp_auth.clone(), 1_040)?;
+    let p_ab_wdig = replica_b.prepare_put(snap10.clone(), cp_auth.clone(), trusted_now(1_040)?)?;
     assert_eq!(
-        replica_b.abandon_pending_put(
-            p_ab_wdig,
-            Some(&TrustedCheckpointAnchor::ExactCheckpoint {
-                tenant_id: tenant_a.clone(),
-                expected_generation: 3,
-                expected_digest: digest(b"wrong-abandon-digest")?,
-            }),
-        ),
-        Err(SelfServiceError::CacheRollbackDetected)
+        replica_b
+            .abandon_pending_put(
+                p_ab_wdig,
+                Some(&TrustedCheckpointAnchor::ExactCheckpoint {
+                    tenant_id: tenant_a.clone(),
+                    expected_generation: 3,
+                    expected_digest: digest(b"wrong-abandon-digest")?,
+                }),
+            )
+            .err()
+            .map(|err| err.error),
+        Some(SelfServiceError::CacheRollbackDetected)
     );
-    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, 1_040)?;
+    replica_b.recover_pending_put(&tenant_a, &cp3_b, &anchor3_b, trusted_now(1_040)?)?;
 
-    // Ephemeral store with no prior checkpoint: abandon_pending_put(None) succeeds; Some fails closed.
+    // Ephemeral store with no prior checkpoint: abandon_pending_put(None) succeeds; Some fails closed
+    // and returns the unconsumed pending token so the caller can immediately retry abandon(None).
     let mut eph = SessionCacheStore::new_ephemeral_unhydrated();
-    let p_eph_bad = eph.prepare_put(snap10.clone(), cp_auth.clone(), 1_040)?;
-    assert_eq!(
-        eph.abandon_pending_put(p_eph_bad, Some(&anchor3_b)),
-        Err(SelfServiceError::CacheRollbackDetected)
-    );
-    // Ephemeral store with prior None can be abandoned directly when passing None; re-create fresh
-    // ephemeral store to test the clean None path.
-    let mut eph_clean = SessionCacheStore::new_ephemeral_unhydrated();
-    let p_eph_ok = eph_clean.prepare_put(snap10, cp_auth, 1_040)?;
-    assert_eq!(p_eph_ok.expected_prior_checkpoint_coordinate(), None);
-    eph_clean.abandon_pending_put(p_eph_ok, None)?;
-    assert!(!eph_clean.has_pending_put(&tenant_a));
+    let p_eph_bad = eph.prepare_put(snap10, cp_auth, trusted_now(1_040)?)?;
+    assert_eq!(p_eph_bad.expected_prior_checkpoint_coordinate(), None);
+    let Err(eph_pending_err) = eph.abandon_pending_put(p_eph_bad, Some(&anchor3_b)) else {
+        return Err(
+            "expected abandon_pending_put with Some anchor to fail on ephemeral store".into(),
+        );
+    };
+    let (eph_err, p_eph_recovered) = eph_pending_err.into_parts();
+    assert_eq!(eph_err, SelfServiceError::CacheRollbackDetected);
+    assert!(eph.has_pending_put(&tenant_a));
+    eph.abandon_pending_put(p_eph_recovered, None)?;
+    assert!(!eph.has_pending_put(&tenant_a));
 
     Ok(())
 }
@@ -13626,7 +13997,8 @@ fn session_cache_restart_safe_max_hydrated_tenants_capacity_and_continuation() -
             device_id: None,
             trusted_keys: &cp_keys,
         }];
-        let raw_cp = store.export_floor_checkpoint(&tid, cp_auth.clone(), 1, 2_000)?;
+        let raw_cp =
+            store.export_floor_checkpoint(&tid, cp_auth.clone(), 1, trusted_now(2_000)?)?;
         let verified_cp = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
             sign_floor_checkpoint_envelope(&raw_cp, &cp_keys)?,
             &crypto,
@@ -13637,7 +14009,7 @@ fn session_cache_restart_safe_max_hydrated_tenants_capacity_and_continuation() -
             expected_generation: 1,
             expected_digest: verified_cp.checkpoint_digest(),
         };
-        store.hydrate_floor_checkpoint(&verified_cp, &anchor, 2_000)?;
+        store.hydrate_floor_checkpoint(&verified_cp, &anchor, trusted_now(2_000)?)?;
         if idx == MAX_HYDRATED_TENANTS {
             last_tenant_str = t_str;
         }
@@ -13664,7 +14036,7 @@ fn session_cache_restart_safe_max_hydrated_tenants_capacity_and_continuation() -
         },
     ];
     let overflow_raw_cp =
-        store.export_floor_checkpoint(&overflow_tid, cp_auth.clone(), 1, 2_000)?;
+        store.export_floor_checkpoint(&overflow_tid, cp_auth.clone(), 1, trusted_now(2_000)?)?;
     let overflow_verified_cp = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
         sign_floor_checkpoint_envelope(&overflow_raw_cp, &cp_keys)?,
         &crypto,
@@ -13676,7 +14048,11 @@ fn session_cache_restart_safe_max_hydrated_tenants_capacity_and_continuation() -
         expected_digest: overflow_verified_cp.checkpoint_digest(),
     };
     assert_eq!(
-        store.hydrate_floor_checkpoint(&overflow_verified_cp, &overflow_anchor, 2_000),
+        store.hydrate_floor_checkpoint(
+            &overflow_verified_cp,
+            &overflow_anchor,
+            trusted_now(2_000)?
+        ),
         Err(SelfServiceError::CapacityExceeded {
             resource: "session_cache_store.hydrated_tenants",
             limit: MAX_HYDRATED_TENANTS,
@@ -13702,7 +14078,7 @@ fn session_cache_restart_safe_max_hydrated_tenants_capacity_and_continuation() -
     let overflow_cache =
         verify_cache_for_store(&overflow_cache_raw, &cache_keys, &crypto, &overflow_signers)?;
     assert_eq!(
-        store.prepare_put(overflow_cache, cp_auth.clone(), 2_000),
+        store.prepare_put(overflow_cache, cp_auth.clone(), trusted_now(2_000)?),
         Err(SelfServiceError::CacheRollbackDetected)
     );
 
@@ -13740,7 +14116,7 @@ fn session_cache_restart_safe_max_hydrated_tenants_capacity_and_continuation() -
         3_600,
     )?;
     let last_cache = verify_cache_for_store(&last_cache_raw, &cache_keys, &crypto, &last_signers)?;
-    let pending_last = store.prepare_put(last_cache, cp_auth.clone(), 2_010)?;
+    let pending_last = store.prepare_put(last_cache, cp_auth.clone(), trusted_now(2_010)?)?;
     let cp2_last = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
         sign_floor_checkpoint_envelope(pending_last.checkpoint(), &cp_keys)?,
         &crypto,
@@ -13751,7 +14127,7 @@ fn session_cache_restart_safe_max_hydrated_tenants_capacity_and_continuation() -
         expected_generation: cp2_last.checkpoint_generation(),
         expected_digest: cp2_last.checkpoint_digest(),
     };
-    store.commit_put(pending_last, &cp2_last, &anchor2_last, 2_010)?;
+    store.commit_put(pending_last, &cp2_last, &anchor2_last, trusted_now(2_010)?)?;
     assert_eq!(store.highest_generation(&last_sess), Some(1));
 
     Ok(())
@@ -13792,8 +14168,12 @@ fn session_cache_recover_pending_put_exact_time_boundaries_and_same_generation_f
     ];
 
     // Hydrate genesis checkpoint (generation 1 at captured_at_secs == 2_000).
-    let raw_cp1 =
-        SessionCacheStore::new().export_floor_checkpoint(&tenant_id, cp_auth.clone(), 1, 2_000)?;
+    let raw_cp1 = SessionCacheStore::new().export_floor_checkpoint(
+        &tenant_id,
+        cp_auth.clone(),
+        1,
+        trusted_now(2_000)?,
+    )?;
     let cp1 = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
         sign_floor_checkpoint_envelope(&raw_cp1, &cp_keys)?,
         &crypto,
@@ -13804,11 +14184,16 @@ fn session_cache_recover_pending_put_exact_time_boundaries_and_same_generation_f
         expected_generation: cp1.checkpoint_generation(),
         expected_digest: cp1.checkpoint_digest(),
     };
-    let mut store = SessionCacheStore::from_hydrated_checkpoint(&cp1, &anchor1, 2_000)?;
+    let mut store =
+        SessionCacheStore::from_hydrated_checkpoint(&cp1, &anchor1, trusted_now(2_000)?)?;
 
     // Build a forked checkpoint with the SAME generation (1) but a DIFFERENT digest.
-    let raw_fork_cp1 =
-        SessionCacheStore::new().export_floor_checkpoint(&tenant_id, cp_auth.clone(), 1, 2_001)?;
+    let raw_fork_cp1 = SessionCacheStore::new().export_floor_checkpoint(
+        &tenant_id,
+        cp_auth.clone(),
+        1,
+        trusted_now(2_001)?,
+    )?;
     let forked_cp1 = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
         sign_floor_checkpoint_envelope(&raw_fork_cp1, &cp_keys)?,
         &crypto,
@@ -13825,7 +14210,25 @@ fn session_cache_recover_pending_put_exact_time_boundaries_and_same_generation_f
         expected_digest: forked_cp1.checkpoint_digest(),
     };
 
-    // Stage generation 2 so a pending reservation expects prior cp1 (gen 1, cp1 digest).
+    // Stage generation 2 at 2_000 so a pending reservation expects prior cp1 (gen 1, cp1 digest)
+    // and trusted time remains at 2_000 for the exact zero-age boundary check.
+    let cache2_zero_raw = OfflineCatalogCache::from_projection(
+        &alice,
+        cache_pub.clone(),
+        2,
+        Vec::new(),
+        2_000,
+        3_600,
+    )?;
+    let cache2_zero = verify_cache_for_store(&cache2_zero_raw, &cache_keys, &crypto, &signers)?;
+    let pending2 = store.prepare_put(cache2_zero, cp_auth.clone(), trusted_now(2_000)?)?;
+    drop(pending2);
+
+    // 1. Exact zero-age boundary (now_secs == captured_at_secs == 2_000) MUST succeed.
+    store.recover_pending_put(&tenant_id, &cp1, &anchor1, trusted_now(2_000)?)?;
+
+    // 2. Re-stage at 2_010: same-generation forked checkpoint (digest mismatch) MUST be rejected
+    //    and keep the reservation intact.
     let cache2_raw = OfflineCatalogCache::from_projection(
         &alice,
         cache_pub.clone(),
@@ -13835,22 +14238,25 @@ fn session_cache_recover_pending_put_exact_time_boundaries_and_same_generation_f
         3_600,
     )?;
     let cache2 = verify_cache_for_store(&cache2_raw, &cache_keys, &crypto, &signers)?;
-    let pending2 = store.prepare_put(cache2.clone(), cp_auth.clone(), 2_010)?;
-    drop(pending2);
-
-    // 1. Same-generation forked checkpoint (digest mismatch) MUST be rejected and keep reservation.
+    let pending2_retry = store.prepare_put(cache2, cp_auth, trusted_now(2_010)?)?;
+    drop(pending2_retry);
     assert_eq!(
-        store.recover_pending_put(&tenant_id, &forked_cp1, &forked_anchor1, 2_010),
+        store.recover_pending_put(
+            &tenant_id,
+            &forked_cp1,
+            &forked_anchor1,
+            trusted_now(2_010)?
+        ),
         Err(SelfServiceError::CacheRollbackDetected)
     );
 
-    // 2. Exact zero-age boundary (now_secs == captured_at_secs == 2_000) MUST succeed.
-    store.recover_pending_put(&tenant_id, &cp1, &anchor1, 2_000)?;
-
-    // 3. Re-stage and verify exact MAX_CHECKPOINT_AGE_SECS boundary succeeds.
-    let pending2_retry = store.prepare_put(cache2, cp_auth, 2_010)?;
-    drop(pending2_retry);
-    store.recover_pending_put(&tenant_id, &cp1, &anchor1, 2_000 + MAX_CHECKPOINT_AGE_SECS)?;
+    // 3. Exact MAX_CHECKPOINT_AGE_SECS boundary on the unchanged prior checkpoint succeeds.
+    store.recover_pending_put(
+        &tenant_id,
+        &cp1,
+        &anchor1,
+        trusted_now(2_000 + MAX_CHECKPOINT_AGE_SECS)?,
+    )?;
 
     Ok(())
 }
@@ -13930,7 +14336,7 @@ fn repository_insert_enforces_fresh_submission_and_retired_id_tombstones_block_p
         &session_a,
         &item_a,
         std::slice::from_ref(&asgn_a),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
     repo.insert(req)?;
@@ -13938,13 +14344,13 @@ fn repository_insert_enforces_fresh_submission_and_retired_id_tombstones_block_p
     // Advance into Downloading inside the repository and capture a cloned Downloading snapshot
     // together with the issued single-use ExecutionDispatchPermit.
     let permit = repo.update_request(&tenant_a, "req-replay-target", |txn| {
-        let _ = txn.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
+        let _ = txn.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_001)?, &signers)?;
         txn.begin_download(
             auth_caller(&dispatch_id)?,
             &session_a,
             &item_a,
             std::slice::from_ref(&asgn_a),
-            1_002,
+            trusted_now(1_002)?,
             300,
             &crypto,
             &signers,
@@ -14011,10 +14417,10 @@ fn repository_insert_enforces_fresh_submission_and_retired_id_tombstones_block_p
             auth_caller(&reporter_id)?,
             &permit,
             item_a.content_digest,
-            1_003,
+            trusted_now(1_003)?,
             &signers,
         )?;
-        txn.complete(&completion, 1_005, &signers)
+        txn.complete(&completion, trusted_now(1_005)?, &signers)
     })?;
 
     let receipts = repo.prune_terminal_before(
@@ -14045,7 +14451,7 @@ fn repository_insert_enforces_fresh_submission_and_retired_id_tombstones_block_p
         &session_a,
         &item_a,
         std::slice::from_ref(&asgn_a),
-        1_100,
+        trusted_now(1_100)?,
         3_600,
     )?;
     assert_eq!(
@@ -14061,7 +14467,7 @@ fn repository_insert_enforces_fresh_submission_and_retired_id_tombstones_block_p
         &session_b,
         &item_b,
         std::slice::from_ref(&asgn_b),
-        1_100,
+        trusted_now(1_100)?,
         3_600,
     )?;
     repo.insert(tenant_b_same_id)?;
@@ -14109,7 +14515,7 @@ fn repository_insert_enforces_fresh_submission_and_retired_id_tombstones_block_p
             &session_a,
             &item_a,
             std::slice::from_ref(&asgn_a),
-            1_000,
+            trusted_now(1_000)?,
             3_600,
         )?;
         cap_repo.insert(r)?;
@@ -14119,7 +14525,11 @@ fn repository_insert_enforces_fresh_submission_and_retired_id_tombstones_block_p
                     caller: auth_caller(&dispatch_id)?,
                     authorized_signers: &signers,
                 },
-                if id == "req-cap-a1" { 1_010 } else { 1_020 },
+                if id == "req-cap-a1" {
+                    trusted_now(1_010)?
+                } else {
+                    trusted_now(1_020)?
+                },
             )
         })?;
     }
@@ -14163,7 +14573,7 @@ fn repository_insert_enforces_fresh_submission_and_retired_id_tombstones_block_p
         &session_b,
         &item_b,
         std::slice::from_ref(&asgn_b),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
     cap_repo.insert(r_b)?;
@@ -14173,13 +14583,13 @@ fn repository_insert_enforces_fresh_submission_and_retired_id_tombstones_block_p
                 caller: auth_caller(&dispatch_id)?,
                 authorized_signers: &signers,
             },
-            1_010,
+            trusted_now(1_020)?,
         )
     })?;
     let pruned_b = cap_repo.prune_terminal_before(
         &tenant_b,
         auth_caller(&dispatch_id)?,
-        1_010,
+        1_020,
         trusted_now(1_020)?,
         &signers,
     )?;
@@ -14208,7 +14618,7 @@ fn repository_insert_enforces_fresh_submission_and_retired_id_tombstones_block_p
         &session_a,
         &item_a,
         std::slice::from_ref(&asgn_a),
-        4_599,
+        trusted_now(4_599)?,
         3_600,
     )?;
     assert_eq!(
@@ -14225,7 +14635,7 @@ fn repository_insert_enforces_fresh_submission_and_retired_id_tombstones_block_p
         &session_a,
         &item_a,
         std::slice::from_ref(&asgn_a),
-        4_600,
+        trusted_now(4_600)?,
         3_600,
     )?;
     cap_repo.insert(reused_after_horizon)?;
@@ -14239,7 +14649,7 @@ fn repository_insert_enforces_fresh_submission_and_retired_id_tombstones_block_p
         &session_a,
         &item_a,
         std::slice::from_ref(&asgn_a),
-        4_600,
+        trusted_now(4_600)?,
         3_600,
     )?;
     cap_repo.insert(reused_a2_after_horizon)?;
@@ -14311,11 +14721,15 @@ fn approval_replay_dedup_keys_canonical_attestation_digest_without_cross_approve
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
     assert_eq!(
-        req.route_approval(auth_caller(&dispatch_id)?, 1_005, &full_signers)?,
+        req.route_approval(
+            auth_caller(&dispatch_id)?,
+            trusted_now(1_005)?,
+            &full_signers
+        )?,
         PortalRequestState::AwaitingApproval
     );
     let binding = req.immutable_binding_digest()?;
@@ -14374,7 +14788,7 @@ fn approval_replay_dedup_keys_canonical_attestation_digest_without_cross_approve
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_015,
+            trusted_now(1_015)?,
             &crypto,
             &full_signers,
         )?,
@@ -14386,7 +14800,7 @@ fn approval_replay_dedup_keys_canonical_attestation_digest_without_cross_approve
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_016,
+            trusted_now(1_016)?,
             &crypto,
             &full_signers,
         )?,
@@ -14668,11 +15082,11 @@ fn policy_decision_is_retained_and_bound_across_all_cryptographic_verification_b
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
     assert_eq!(
-        req.route_approval(auth_caller(&dispatch_id)?, 1_005, &signers)?,
+        req.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_005)?, &signers)?,
         PortalRequestState::AwaitingApproval
     );
     let binding = req.immutable_binding_digest()?;
@@ -14720,7 +15134,7 @@ fn policy_decision_is_retained_and_bound_across_all_cryptographic_verification_b
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_012,
+            trusted_now(1_012)?,
             &crypto,
             &signers,
         )?,
@@ -14734,8 +15148,13 @@ fn policy_decision_is_retained_and_bound_across_all_cryptographic_verification_b
 
     // prune_revoked_approvals keeps retained approval's policy_decision refreshed.
     assert!(
-        req.prune_revoked_approvals(auth_caller(&dispatch_id)?, 1_015, &crypto, &signers)?
-            .is_empty()
+        req.prune_revoked_approvals(
+            auth_caller(&dispatch_id)?,
+            trusted_now(1_015)?,
+            &crypto,
+            &signers
+        )?
+        .is_empty()
     );
     assert_eq!(req.approvals()[0].policy_decision(), expected_decision);
 
@@ -14746,7 +15165,7 @@ fn policy_decision_is_retained_and_bound_across_all_cryptographic_verification_b
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_020,
+        trusted_now(1_020)?,
         300,
         &crypto,
         &signers,
@@ -14765,7 +15184,7 @@ fn policy_decision_is_retained_and_bound_across_all_cryptographic_verification_b
         auth_caller(&reporter_id)?,
         &issued_permit,
         item.content_digest,
-        1_025,
+        trusted_now(1_025)?,
         &signers,
     )?;
     assert_eq!(
@@ -14820,7 +15239,7 @@ fn policy_decision_is_retained_and_bound_across_all_cryptographic_verification_b
     };
     let verified_permit = ExecutionDispatchPermit::verify_from_transport(
         permit_env.clone(),
-        1_025,
+        trusted_now(1_025)?,
         &crypto,
         &signers,
     )?;
@@ -14829,7 +15248,7 @@ fn policy_decision_is_retained_and_bound_across_all_cryptographic_verification_b
         auth_caller(&reporter_id)?,
         &verified_permit,
         item.content_digest,
-        1_025,
+        trusted_now(1_025)?,
         &signers,
     )?;
     assert_eq!(
@@ -14881,7 +15300,7 @@ fn policy_decision_is_retained_and_bound_across_all_cryptographic_verification_b
     };
     let verified_comp = VerifiedCompletionEvidence::verify(comp_sub.clone(), &crypto, &signers)?;
     assert_eq!(verified_comp.policy_decision(), expected_decision);
-    req.complete(&verified_comp, 1_030, &signers)?;
+    req.complete(&verified_comp, trusted_now(1_030)?, &signers)?;
     assert_eq!(
         req.transitions().last().and_then(|t| t.policy_decision),
         Some(expected_decision)
@@ -14893,7 +15312,7 @@ fn policy_decision_is_retained_and_bound_across_all_cryptographic_verification_b
         &session,
         &item,
         std::slice::from_ref(&asgn),
-        1_000,
+        trusted_now(1_000)?,
         3_600,
     )?;
     let deny_binding = deny_req.immutable_binding_digest()?;
@@ -14932,7 +15351,7 @@ fn policy_decision_is_retained_and_bound_across_all_cryptographic_verification_b
     };
     let verified_denial = VerifiedDenialAttestation::verify(deny_sub.clone(), &crypto, &signers)?;
     assert_eq!(verified_denial.policy_decision(), expected_decision);
-    deny_req.deny(deny_sub.clone(), 1_012, &crypto, &signers)?;
+    deny_req.deny(deny_sub.clone(), trusted_now(1_012)?, &crypto, &signers)?;
     assert_eq!(
         deny_req
             .transitions()
@@ -14977,8 +15396,9 @@ fn policy_decision_is_retained_and_bound_across_all_cryptographic_verification_b
     assert_eq!(verified_cache.policy_decision(), expected_decision);
 
     let mut cp_exporter = SessionCacheStore::new_ephemeral_unhydrated();
-    cp_exporter.put_ephemeral(verified_cache, 1_000)?;
-    let cp = cp_exporter.export_floor_checkpoint(&tenant_a, cp_id.clone(), 1, 1_000)?;
+    cp_exporter.put_ephemeral(verified_cache, trusted_now(1_000)?)?;
+    let cp =
+        cp_exporter.export_floor_checkpoint(&tenant_a, cp_id.clone(), 1, trusted_now(1_000)?)?;
     let cp_payload = cp.canonical_payload()?;
     let cp_env = SignedCacheFloorCheckpointEnvelope {
         tenant_id: cp.tenant_id().clone(),
@@ -15030,7 +15450,7 @@ fn policy_decision_is_retained_and_bound_across_all_cryptographic_verification_b
     assert_eq!(
         ExecutionDispatchPermit::verify_from_transport(
             permit_env.clone(),
-            1_025,
+            trusted_now(1_025)?,
             &cnsa_without_selection,
             &signers,
         ),
@@ -15075,7 +15495,12 @@ fn policy_decision_is_retained_and_bound_across_all_cryptographic_verification_b
         Err(expected_assurance_err.clone())
     );
     assert_eq!(
-        ExecutionDispatchPermit::verify_from_transport(permit_env, 1_025, &bad_assurance, &signers),
+        ExecutionDispatchPermit::verify_from_transport(
+            permit_env,
+            trusted_now(1_025)?,
+            &bad_assurance,
+            &signers
+        ),
         Err(expected_assurance_err.clone())
     );
     assert_eq!(
@@ -15327,7 +15752,8 @@ fn session_cache_store_enforces_per_tenant_subquotas_and_global_ceilings_indepen
         (&tenant_b, &cp_keys_b),
         (&tenant_c, &cp_keys_c),
     ] {
-        let empty_cp = empty_exporter.export_floor_checkpoint(tid, cp_auth.clone(), 1, 1_000)?;
+        let empty_cp =
+            empty_exporter.export_floor_checkpoint(tid, cp_auth.clone(), 1, trusted_now(1_000)?)?;
         let verified_empty = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
             sign_floor_checkpoint_envelope(&empty_cp, cp_keys)?,
             &crypto,
@@ -15340,7 +15766,7 @@ fn session_cache_store_enforces_per_tenant_subquotas_and_global_ceilings_indepen
                 expected_generation: 1,
                 expected_digest: verified_empty.checkpoint_digest(),
             },
-            1_000,
+            trusted_now(1_000)?,
         )?;
     }
 
@@ -15387,7 +15813,7 @@ fn session_cache_store_enforces_per_tenant_subquotas_and_global_ceilings_indepen
         store.prepare_put(
             verify_cache_for_store(&a3_c, &pub_keys_a, &crypto, &signers)?,
             cp_auth.clone(),
-            1_100
+            trusted_now(1_100)?
         ),
         Err(SelfServiceError::CapacityExceeded {
             resource: "session_cache_store.tenant_sessions",
@@ -15417,7 +15843,7 @@ fn session_cache_store_enforces_per_tenant_subquotas_and_global_ceilings_indepen
         store.prepare_put(
             verify_cache_for_store(&c1_c, &pub_keys_c, &crypto, &signers)?,
             cp_auth.clone(),
-            1_100
+            trusted_now(1_100)?
         ),
         Err(SelfServiceError::CapacityExceeded {
             resource: "session_cache_store",
@@ -15438,7 +15864,7 @@ fn session_cache_store_enforces_per_tenant_subquotas_and_global_ceilings_indepen
         store.prepare_put(
             verify_cache_for_store(&c1_c, &pub_keys_c, &crypto, &signers)?,
             cp_auth.clone(),
-            1_150
+            trusted_now(1_150)?
         ),
         Err(SelfServiceError::CapacityExceeded {
             resource: "session_cache_store.device_floors",
@@ -15449,7 +15875,7 @@ fn session_cache_store_enforces_per_tenant_subquotas_and_global_ceilings_indepen
         store.prepare_put(
             verify_cache_for_store(&a3_c, &pub_keys_a, &crypto, &signers)?,
             cp_auth.clone(),
-            1_150
+            trusted_now(1_150)?
         ),
         Err(SelfServiceError::CapacityExceeded {
             resource: "session_cache_store.tenant_device_floors",
@@ -15493,7 +15919,7 @@ fn session_cache_store_enforces_per_tenant_subquotas_and_global_ceilings_indepen
             OfflineCatalogCache::from_projection(s, pub_id.clone(), 1, vec![], captured_at, 600)?;
         hyd_store.put_ephemeral(
             verify_cache_for_store(&c, keys, &crypto, &signers)?,
-            captured_at,
+            trusted_now(captured_at)?,
         )?;
         assert!(hyd_store.purge_session(s));
     }
@@ -15510,10 +15936,14 @@ fn session_cache_store_enforces_per_tenant_subquotas_and_global_ceilings_indepen
     )?;
     c_exporter.put_ephemeral(
         verify_cache_for_store(&h_c1_cache, &pub_keys_c, &crypto, &signers)?,
-        after_horizon - 1,
+        trusted_now(after_horizon - 1)?,
     )?;
-    let c_floor_cp =
-        c_exporter.export_floor_checkpoint(&tenant_c, cp_auth.clone(), 1, after_horizon - 1)?;
+    let c_floor_cp = c_exporter.export_floor_checkpoint(
+        &tenant_c,
+        cp_auth.clone(),
+        1,
+        trusted_now(after_horizon - 1)?,
+    )?;
     let verified_c_cp = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
         sign_floor_checkpoint_envelope(&c_floor_cp, &cp_keys_c)?,
         &crypto,
@@ -15525,7 +15955,11 @@ fn session_cache_store_enforces_per_tenant_subquotas_and_global_ceilings_indepen
         expected_digest: verified_c_cp.checkpoint_digest(),
     };
     assert_eq!(
-        hyd_store.hydrate_floor_checkpoint(&verified_c_cp, &c_anchor, after_horizon - 1),
+        hyd_store.hydrate_floor_checkpoint(
+            &verified_c_cp,
+            &c_anchor,
+            trusted_now(after_horizon - 1)?
+        ),
         Err(SelfServiceError::CapacityExceeded {
             resource: "session_cache_store.device_floors",
             limit: 3,
@@ -15533,7 +15967,7 @@ fn session_cache_store_enforces_per_tenant_subquotas_and_global_ceilings_indepen
     );
     // At exact after_horizon, h_a1 is reclaimed while h_a2 + h_b1 stay live, so hydrating h_c1
     // lands on exact global ceiling `3 == max_device_generation_floors` and succeeds cleanly.
-    hyd_store.hydrate_floor_checkpoint(&verified_c_cp, &c_anchor, after_horizon)?;
+    hyd_store.hydrate_floor_checkpoint(&verified_c_cp, &c_anchor, trusted_now(after_horizon)?)?;
     assert_eq!(hyd_store.device_floor_len(), 3);
     assert_eq!(hyd_store.tenant_device_floor_len(&tenant_a), 1);
     assert_eq!(hyd_store.tenant_device_floor_len(&tenant_b), 1);
@@ -15584,7 +16018,7 @@ fn repository_retired_tombstones_enforce_expiry_boundaries_and_partial_pruning()
             &session_a,
             &item_a,
             std::slice::from_ref(&asgn_a),
-            1_000,
+            trusted_now(1_000)?,
             ttl,
         )?;
         repo.insert(r)?;
@@ -15594,7 +16028,7 @@ fn repository_retired_tombstones_enforce_expiry_boundaries_and_partial_pruning()
                     caller: auth_caller(&dispatch_id)?,
                     authorized_signers: &signers,
                 },
-                1_010,
+                trusted_now(1_010)?,
             )
         })?;
     }
@@ -15620,7 +16054,7 @@ fn repository_retired_tombstones_enforce_expiry_boundaries_and_partial_pruning()
         &session_a,
         &item_a,
         std::slice::from_ref(&asgn_a),
-        1_099,
+        trusted_now(1_099)?,
         100,
     )?;
     assert_eq!(
@@ -15665,7 +16099,7 @@ fn repository_retired_tombstones_enforce_expiry_boundaries_and_partial_pruning()
         &session_a,
         &item_a,
         std::slice::from_ref(&asgn_a),
-        1_200,
+        trusted_now(1_200)?,
         100,
     )?;
     assert_eq!(
@@ -15696,7 +16130,7 @@ fn repository_retired_tombstones_enforce_expiry_boundaries_and_partial_pruning()
         &session_a,
         &item_a,
         std::slice::from_ref(&asgn_a),
-        1_200,
+        trusted_now(1_200)?,
         100,
     )?;
     repo.insert(fresh_e2)?;
@@ -15812,7 +16246,7 @@ fn repository_bounds_cross_tenant_tombstones_reserves_budgets_and_separates_trus
             &session_a,
             &item_a,
             std::slice::from_ref(&asgn_a),
-            1_000,
+            trusted_now(1_000)?,
             ttl,
         )?;
         repo.insert(r)?;
@@ -15822,7 +16256,7 @@ fn repository_bounds_cross_tenant_tombstones_reserves_budgets_and_separates_trus
                     caller: auth_caller(&dispatch_id)?,
                     authorized_signers: &signers,
                 },
-                1_010,
+                trusted_now(1_010)?,
             )
         })?;
     }
@@ -15832,7 +16266,7 @@ fn repository_bounds_cross_tenant_tombstones_reserves_budgets_and_separates_trus
             &session_b,
             &item_b,
             std::slice::from_ref(&asgn_b),
-            1_000,
+            trusted_now(1_000)?,
             ttl,
         )?;
         repo.insert(r)?;
@@ -15842,7 +16276,7 @@ fn repository_bounds_cross_tenant_tombstones_reserves_budgets_and_separates_trus
                     caller: auth_caller(&dispatch_id)?,
                     authorized_signers: &signers,
                 },
-                1_010,
+                trusted_now(1_010)?,
             )
         })?;
     }
@@ -15855,7 +16289,7 @@ fn repository_bounds_cross_tenant_tombstones_reserves_budgets_and_separates_trus
         &session_c,
         &item_c,
         std::slice::from_ref(&asgn_c),
-        1_000,
+        trusted_now(1_000)?,
         200,
     )?;
     assert_eq!(
@@ -15895,7 +16329,9 @@ fn repository_bounds_cross_tenant_tombstones_reserves_budgets_and_separates_trus
             field: "repository.prune_cutoff_in_future",
         })
     );
-    assert_eq!(repo.last_trusted_now_secs(), None);
+    // Rejected far-future cutoffs MUST NOT advance last_trusted_now_secs beyond the prior
+    // update_request cancel timestamp (1_010).
+    assert_eq!(repo.last_trusted_now_secs(), Some(1_010));
     assert_eq!(repo.total_len(), 5);
     assert_eq!(repo.total_retired_len(), 0);
 
@@ -15949,7 +16385,7 @@ fn repository_bounds_cross_tenant_tombstones_reserves_budgets_and_separates_trus
         &session_a,
         &item_a,
         std::slice::from_ref(&asgn_a),
-        1_060,
+        trusted_now(1_060)?,
         200,
     )?;
     assert_eq!(
@@ -16101,5 +16537,1413 @@ fn repository_bounds_cross_tenant_tombstones_reserves_budgets_and_separates_trus
     repo.insert(req_c1)?;
     assert_eq!(repo.tracked_tenant_len(), 2);
     assert_eq!(repo.tenant_len(&tenant_c), 1);
+    Ok(())
+}
+
+#[test]
+fn session_cache_store_enforces_monotonic_trusted_clock_across_every_operation() -> TestResult {
+    let verifier = DeterministicSelfServiceVerifier;
+    let crypto = test_crypto_context(&verifier);
+    let tenant_a = tenant("tenant-a")?;
+    let pub_id = principal("svc:clock-pub")?;
+    let cp_auth = principal("svc:clock-cp")?;
+    let pub_keys = signer_keys("clock-pub", 0x91);
+    let cp_keys = signer_keys("clock-cp", 0x92);
+    let signers = [
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &pub_id,
+            purpose: SelfServiceSignerPurpose::CatalogCachePublisher,
+            device_id: None,
+            trusted_keys: &pub_keys,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &cp_auth,
+            purpose: SelfServiceSignerPurpose::CacheCheckpointAuthority,
+            device_id: None,
+            trusted_keys: &cp_keys,
+        },
+    ];
+    let alice = sample_session(
+        "tenant-a",
+        "alice",
+        "dev-clock-1",
+        "sess-clock-1",
+        HostClass::SingleUserWorkstation,
+    )?;
+
+    let empty = SessionCacheStore::new();
+    assert_eq!(empty.last_trusted_now_secs(), None);
+
+    let raw_cp1 = SessionCacheStore::new().export_floor_checkpoint(
+        &tenant_a,
+        cp_auth.clone(),
+        1,
+        trusted_now(1_000)?,
+    )?;
+    let cp1 = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
+        sign_floor_checkpoint_envelope(&raw_cp1, &cp_keys)?,
+        &crypto,
+        &signers,
+    )?;
+    let anchor1 = TrustedCheckpointAnchor::ExactCheckpoint {
+        tenant_id: tenant_a.clone(),
+        expected_generation: cp1.checkpoint_generation(),
+        expected_digest: cp1.checkpoint_digest(),
+    };
+
+    let mut store =
+        SessionCacheStore::from_hydrated_checkpoint(&cp1, &anchor1, trusted_now(1_050)?)?;
+    assert_eq!(store.last_trusted_now_secs(), Some(1_050));
+
+    // Rollback (1_049 < 1_050) MUST fail closed across every time-sensitive operation.
+    assert_eq!(
+        store.hydrate_floor_checkpoint(&cp1, &anchor1, trusted_now(1_049)?),
+        Err(SelfServiceError::InvalidField {
+            field: "session_cache_store.clock_rollback",
+        })
+    );
+    assert_eq!(
+        store.export_floor_checkpoint(&tenant_a, cp_auth.clone(), 2, trusted_now(1_049)?),
+        Err(SelfServiceError::InvalidField {
+            field: "session_cache_store.clock_rollback",
+        })
+    );
+    let c1_raw =
+        OfflineCatalogCache::from_projection(&alice, pub_id.clone(), 1, vec![], 1_049, 600)?;
+    let c1_early = verify_cache_for_store(&c1_raw, &pub_keys, &crypto, &signers)?;
+    assert_eq!(
+        store
+            .prepare_put(c1_early, cp_auth.clone(), trusted_now(1_049)?)
+            .err(),
+        Some(SelfServiceError::InvalidField {
+            field: "session_cache_store.clock_rollback",
+        })
+    );
+    assert_eq!(
+        store.inspect(&alice, trusted_now(1_049)?),
+        Err(SelfServiceError::InvalidField {
+            field: "session_cache_store.clock_rollback",
+        })
+    );
+    assert_eq!(
+        store.purge_user_sessions(&tenant_a, &alice.user_id, trusted_now(1_049)?),
+        Err(SelfServiceError::InvalidField {
+            field: "session_cache_store.clock_rollback",
+        })
+    );
+    assert_eq!(
+        store.purge_expired(trusted_now(1_049)?),
+        Err(SelfServiceError::InvalidField {
+            field: "session_cache_store.clock_rollback",
+        })
+    );
+    assert_eq!(store.last_trusted_now_secs(), Some(1_050));
+
+    // Stage generation 1 at 1_060, then verify commit_put and persist_and_commit_put reject
+    // rollback (1_059) while returning the unconsumed PendingCacheAdmission token.
+    let c1_ok_raw =
+        OfflineCatalogCache::from_projection(&alice, pub_id.clone(), 1, vec![], 1_060, 600)?;
+    let c1_ok = verify_cache_for_store(&c1_ok_raw, &pub_keys, &crypto, &signers)?;
+    let pending = store.prepare_put(c1_ok, cp_auth.clone(), trusted_now(1_060)?)?;
+    assert_eq!(store.last_trusted_now_secs(), Some(1_060));
+
+    let signed_cp2 = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
+        sign_floor_checkpoint_envelope(pending.checkpoint(), &cp_keys)?,
+        &crypto,
+        &signers,
+    )?;
+    let anchor2 = TrustedCheckpointAnchor::ExactCheckpoint {
+        tenant_id: tenant_a.clone(),
+        expected_generation: signed_cp2.checkpoint_generation(),
+        expected_digest: signed_cp2.checkpoint_digest(),
+    };
+    let err_commit = match store.commit_put(pending, &signed_cp2, &anchor2, trusted_now(1_059)?) {
+        Ok(()) => return Err("commit_put with rolled-back clock must fail".into()),
+        Err(err) => err,
+    };
+    assert_eq!(
+        err_commit.error,
+        SelfServiceError::InvalidField {
+            field: "session_cache_store.clock_rollback",
+        }
+    );
+    assert_eq!(store.last_trusted_now_secs(), Some(1_060));
+
+    let mut cas_store = InMemoryCasCheckpointStore::default();
+    let _ = cas_store.seed_genesis(cp1);
+    let err_persist = match store.persist_and_commit_put(
+        *err_commit.pending,
+        &signed_cp2,
+        &mut cas_store,
+        trusted_now(1_059)?,
+    ) {
+        Ok(_) => return Err("persist_and_commit_put with rolled-back clock must fail".into()),
+        Err(err) => err,
+    };
+    assert_eq!(cas_store.cas_calls, 0);
+    assert_eq!(
+        err_persist.error,
+        SelfServiceError::InvalidField {
+            field: "session_cache_store.clock_rollback",
+        }
+    );
+
+    // Commit cleanly at 1_070; inspect is read-only (&self) so it validates monotonic time
+    // without mutating last_trusted_now_secs, while purge_expired / purge_user_sessions / export
+    // advance last_trusted_now_secs monotonically.
+    store.commit_put(
+        *err_persist.pending,
+        &signed_cp2,
+        &anchor2,
+        trusted_now(1_070)?,
+    )?;
+    assert_eq!(store.last_trusted_now_secs(), Some(1_070));
+    assert_eq!(store.inspect(&alice, trusted_now(1_080)?)?.len(), 0);
+    assert_eq!(store.last_trusted_now_secs(), Some(1_070));
+    assert_eq!(store.purge_expired(trusted_now(1_090)?)?, 0);
+    assert_eq!(store.last_trusted_now_secs(), Some(1_090));
+    assert_eq!(
+        store.purge_user_sessions(&tenant_a, &alice.user_id, trusted_now(1_100)?)?,
+        1
+    );
+    assert_eq!(store.last_trusted_now_secs(), Some(1_100));
+    let _ = store.export_floor_checkpoint(&tenant_a, cp_auth.clone(), 3, trusted_now(1_110)?)?;
+    assert_eq!(store.last_trusted_now_secs(), Some(1_100));
+
+    // Dropped pending reservation rejects recover_pending_put with rolled-back clock (1_119 < 1_120)
+    // and succeeds once trusted_now >= 1_120.
+    let c2_raw =
+        OfflineCatalogCache::from_projection(&alice, pub_id.clone(), 2, vec![], 1_120, 600)?;
+    let c2 = verify_cache_for_store(&c2_raw, &pub_keys, &crypto, &signers)?;
+    let pending2 = store.prepare_put(c2, cp_auth.clone(), trusted_now(1_120)?)?;
+    drop(pending2);
+    assert_eq!(
+        store.recover_pending_put(&tenant_a, &signed_cp2, &anchor2, trusted_now(1_119)?),
+        Err(SelfServiceError::InvalidField {
+            field: "session_cache_store.clock_rollback",
+        })
+    );
+    store.recover_pending_put(&tenant_a, &signed_cp2, &anchor2, trusted_now(1_125)?)?;
+    assert_eq!(store.last_trusted_now_secs(), Some(1_125));
+
+    // Ephemeral store also enforces monotonic clock on put_ephemeral.
+    let mut eph = SessionCacheStore::new_ephemeral_unhydrated();
+    let eph_c1_raw = OfflineCatalogCache::from_projection(
+        &alice,
+        principal("svc:clock-pub")?,
+        1,
+        vec![],
+        1_000,
+        600,
+    )?;
+    eph.put_ephemeral(
+        verify_cache_for_store(&eph_c1_raw, &pub_keys, &crypto, &signers)?,
+        trusted_now(1_000)?,
+    )?;
+    assert_eq!(eph.purge_expired(trusted_now(1_050)?)?, 0);
+    let eph_c2_raw = OfflineCatalogCache::from_projection(
+        &alice,
+        principal("svc:clock-pub")?,
+        2,
+        vec![],
+        1_049,
+        600,
+    )?;
+    assert_eq!(
+        eph.put_ephemeral(
+            verify_cache_for_store(&eph_c2_raw, &pub_keys, &crypto, &signers)?,
+            trusted_now(1_049)?,
+        ),
+        Err(SelfServiceError::InvalidField {
+            field: "session_cache_store.clock_rollback",
+        })
+    );
+    assert_eq!(eph.last_trusted_now_secs(), Some(1_050));
+    Ok(())
+}
+
+#[test]
+fn session_cache_pending_admission_error_recovers_token_and_quiet_tenant_recovery_survives_staleness()
+-> TestResult {
+    let verifier = DeterministicSelfServiceVerifier;
+    let crypto = test_crypto_context(&verifier);
+    let tenant_a = tenant("tenant-a")?;
+    let pub_id = principal("svc:pend-pub")?;
+    let cp_auth = principal("svc:pend-cp")?;
+    let pub_keys = signer_keys("pend-pub", 0x93);
+    let cp_keys = signer_keys("pend-cp", 0x94);
+    let signers = [
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &pub_id,
+            purpose: SelfServiceSignerPurpose::CatalogCachePublisher,
+            device_id: None,
+            trusted_keys: &pub_keys,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &cp_auth,
+            purpose: SelfServiceSignerPurpose::CacheCheckpointAuthority,
+            device_id: None,
+            trusted_keys: &cp_keys,
+        },
+    ];
+    let alice = sample_session(
+        "tenant-a",
+        "alice",
+        "dev-pend-1",
+        "sess-pend-1",
+        HostClass::SingleUserWorkstation,
+    )?;
+
+    let raw_cp1 = SessionCacheStore::new().export_floor_checkpoint(
+        &tenant_a,
+        cp_auth.clone(),
+        1,
+        trusted_now(1_000)?,
+    )?;
+    let cp1 = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
+        sign_floor_checkpoint_envelope(&raw_cp1, &cp_keys)?,
+        &crypto,
+        &signers,
+    )?;
+    let anchor1 = TrustedCheckpointAnchor::ExactCheckpoint {
+        tenant_id: tenant_a.clone(),
+        expected_generation: cp1.checkpoint_generation(),
+        expected_digest: cp1.checkpoint_digest(),
+    };
+    let mut store =
+        SessionCacheStore::from_hydrated_checkpoint(&cp1, &anchor1, trusted_now(1_000)?)?;
+
+    // 1. Stage gen 1; fail persist_and_commit_put (CAS mismatch on unseeded store); recover
+    //    PendingCacheAdmission via PendingCacheAdmissionError; verify Display and Error::source().
+    let c1_raw =
+        OfflineCatalogCache::from_projection(&alice, pub_id.clone(), 1, vec![], 1_010, 600)?;
+    let c1 = verify_cache_for_store(&c1_raw, &pub_keys, &crypto, &signers)?;
+    let pending = store.prepare_put(c1.clone(), cp_auth.clone(), trusted_now(1_010)?)?;
+    let staged_cp2 = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
+        sign_floor_checkpoint_envelope(pending.checkpoint(), &cp_keys)?,
+        &crypto,
+        &signers,
+    )?;
+
+    let mut empty_cas = InMemoryCasCheckpointStore::default();
+    let err_persist: PendingCacheAdmissionError = match store.persist_and_commit_put(
+        pending,
+        &staged_cp2,
+        &mut empty_cas,
+        trusted_now(1_010)?,
+    ) {
+        Ok(_) => {
+            return Err("failed CAS persistence must return PendingCacheAdmissionError".into());
+        }
+        Err(err) => err,
+    };
+    assert_eq!(err_persist.error, SelfServiceError::CacheRollbackDetected);
+    assert_eq!(
+        err_persist.to_string(),
+        SelfServiceError::CacheRollbackDetected.to_string()
+    );
+    let Some(source_err) = StdError::source(&err_persist) else {
+        return Err("PendingCacheAdmissionError::source() must return Some".into());
+    };
+    assert_eq!(source_err.to_string(), err_persist.error.to_string());
+
+    // Reservation is still held while token is unconsumed.
+    assert_eq!(
+        store
+            .prepare_put(c1.clone(), cp_auth.clone(), trusted_now(1_010)?)
+            .err(),
+        Some(SelfServiceError::CacheRollbackDetected)
+    );
+
+    // 2. Failing commit_put with wrong checkpoint returns token back cleanly.
+    let err_commit =
+        match store.commit_put(*err_persist.pending, &cp1, &anchor1, trusted_now(1_010)?) {
+            Ok(()) => return Err("commit_put with prior checkpoint must fail".into()),
+            Err(err) => err,
+        };
+    assert_eq!(err_commit.error, SelfServiceError::CacheRollbackDetected);
+
+    // 3. Failing abandon_pending_put with an ALREADY-ADVANCED checkpoint returns token back
+    //    without clearing the reservation.
+    let anchor2 = TrustedCheckpointAnchor::ExactCheckpoint {
+        tenant_id: tenant_a.clone(),
+        expected_generation: staged_cp2.checkpoint_generation(),
+        expected_digest: staged_cp2.checkpoint_digest(),
+    };
+    let err_abandon = match store.abandon_pending_put(*err_commit.pending, Some(&anchor2)) {
+        Ok(()) => return Err("abandon_pending_put with advanced checkpoint must fail".into()),
+        Err(err) => err,
+    };
+    let (abandon_err, abandon_pending) = err_abandon.into_parts();
+    assert_eq!(abandon_err, SelfServiceError::CacheRollbackDetected);
+
+    // 4. Explicit abandon_pending_put with the unchanged prior anchor succeeds and frees
+    //    the reservation cleanly.
+    store.abandon_pending_put(abandon_pending, Some(&anchor1))?;
+
+    // 5. Re-stage and commit via persist_and_commit_put happy path.
+    let mut cas_store = InMemoryCasCheckpointStore::default();
+    let _ = cas_store.seed_genesis(cp1);
+    let pending_ok = store.prepare_put(c1, cp_auth.clone(), trusted_now(1_020)?)?;
+    let committed_cp2 = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
+        sign_floor_checkpoint_envelope(pending_ok.checkpoint(), &cp_keys)?,
+        &crypto,
+        &signers,
+    )?;
+    let committed_anchor2 = store.persist_and_commit_put(
+        pending_ok,
+        &committed_cp2,
+        &mut cas_store,
+        trusted_now(1_025)?,
+    )?;
+    assert_eq!(committed_cp2.checkpoint_generation(), 2);
+    assert_eq!(store.last_trusted_now_secs(), Some(1_025));
+
+    // 6. Quiet-tenant recovery past MAX_CHECKPOINT_AGE_SECS:
+    //    committed_cp2 was captured at 1_020. After the tenant sits quiet past
+    //    1_020 + MAX_CHECKPOINT_AGE_SECS + 500, a crashed pending write MUST still recover cleanly
+    //    when durable storage proves the unchanged prior checkpoint (committed_cp2), whereas a
+    //    stale ADVANCED checkpoint (captured at 1_021) MUST still fail closed with DeadlinePassed!
+    let quiet_now = 1_020 + MAX_CHECKPOINT_AGE_SECS + 500;
+    let c2_raw =
+        OfflineCatalogCache::from_projection(&alice, pub_id.clone(), 2, vec![], quiet_now, 600)?;
+    let c2 = verify_cache_for_store(&c2_raw, &pub_keys, &crypto, &signers)?;
+    let pending_quiet = store.prepare_put(c2, cp_auth.clone(), trusted_now(quiet_now)?)?;
+    drop(pending_quiet);
+
+    let stale_adv_raw = SessionCacheStore::new().export_floor_checkpoint(
+        &tenant_a,
+        cp_auth.clone(),
+        3,
+        trusted_now(1_021)?,
+    )?;
+    let stale_adv_cp = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
+        sign_floor_checkpoint_envelope(&stale_adv_raw, &cp_keys)?,
+        &crypto,
+        &signers,
+    )?;
+    let stale_adv_anchor = TrustedCheckpointAnchor::ExactCheckpoint {
+        tenant_id: tenant_a.clone(),
+        expected_generation: stale_adv_cp.checkpoint_generation(),
+        expected_digest: stale_adv_cp.checkpoint_digest(),
+    };
+    assert_eq!(
+        store.recover_pending_put(
+            &tenant_a,
+            &stale_adv_cp,
+            &stale_adv_anchor,
+            trusted_now(quiet_now + 10)?,
+        ),
+        Err(SelfServiceError::DeadlinePassed)
+    );
+
+    store.recover_pending_put(
+        &tenant_a,
+        &committed_cp2,
+        &committed_anchor2,
+        trusted_now(quiet_now + 20)?,
+    )?;
+    assert_eq!(store.last_trusted_now_secs(), Some(quiet_now + 20));
+    Ok(())
+}
+
+#[test]
+fn session_cache_limits_enforces_hard_per_tenant_device_floor_ceiling() -> TestResult {
+    let verifier = DeterministicSelfServiceVerifier;
+    let crypto = test_crypto_context(&verifier);
+    let tenant_a = tenant("tenant-a")?;
+    let user_a = principal("alice")?;
+    let cp_auth = principal("svc:lim-cp")?;
+    let cp_keys = signer_keys("lim-cp", 0x95);
+    let signers = [AuthorizedSelfServiceSigner {
+        tenant_id: &tenant_a,
+        principal_id: &cp_auth,
+        purpose: SelfServiceSignerPurpose::CacheCheckpointAuthority,
+        device_id: None,
+        trusted_keys: &cp_keys,
+    }];
+
+    // Exact ceiling (1_024) validates cleanly.
+    let at_cap = SessionCacheLimits {
+        max_device_generation_floors: MAX_DEVICE_GENERATION_FLOORS,
+        max_device_generation_floors_per_tenant: MAX_DEVICE_GENERATION_FLOORS_PER_TENANT,
+        ..SessionCacheLimits::default()
+    };
+    at_cap.validate()?;
+    let _ = SessionCacheStore::with_limits(at_cap)?;
+
+    // Zero or 1_025 MUST fail closed with session_cache_limits.max_device_generation_floors_per_tenant.
+    let zero_lim = SessionCacheLimits {
+        max_device_generation_floors_per_tenant: 0,
+        ..SessionCacheLimits::default()
+    };
+    assert_eq!(
+        zero_lim.validate(),
+        Err(SelfServiceError::InvalidField {
+            field: "session_cache_limits.max_device_generation_floors_per_tenant",
+        })
+    );
+    let over_cap = SessionCacheLimits {
+        max_device_generation_floors: MAX_DEVICE_GENERATION_FLOORS,
+        max_device_generation_floors_per_tenant: MAX_DEVICE_GENERATION_FLOORS_PER_TENANT + 1,
+        ..SessionCacheLimits::default()
+    };
+    assert_eq!(
+        over_cap.validate(),
+        Err(SelfServiceError::InvalidField {
+            field: "session_cache_limits.max_device_generation_floors_per_tenant",
+        })
+    );
+    assert_eq!(
+        SessionCacheStore::with_limits(over_cap).err(),
+        Some(SelfServiceError::InvalidField {
+            field: "session_cache_limits.max_device_generation_floors_per_tenant",
+        })
+    );
+
+    // Merged union across two valid checkpoints that exceeds per-tenant cap fails closed cleanly
+    // without mutating existing store floors.
+    let small_limits = SessionCacheLimits {
+        max_device_generation_floors: 10,
+        max_device_generation_floors_per_tenant: 2,
+        ..SessionCacheLimits::default()
+    };
+    let mut store = SessionCacheStore::with_limits(small_limits)?;
+    let build_cp = |gen_num: u64,
+                    captured_at: i64,
+                    floors: Vec<CacheFloorRecord>|
+     -> Result<VerifiedCacheFloorCheckpoint, Box<dyn std::error::Error>> {
+        let payload = encode_cache_floor_checkpoint_payload(
+            &tenant_a,
+            &cp_auth,
+            gen_num,
+            captured_at,
+            &floors,
+        )?;
+        let cp_digest = try_sha256(&payload)?;
+        let wire = SignedCacheFloorCheckpointEnvelope {
+            tenant_id: tenant_a.clone(),
+            publisher: cp_auth.clone(),
+            checkpoint_generation: gen_num,
+            captured_at_secs: captured_at,
+            floors,
+            checkpoint_digest: cp_digest,
+            signature_envelope: sign_envelope(
+                SelfServiceSignerPurpose::CacheCheckpointAuthority.signature_domain(),
+                payload,
+                &cp_keys,
+            ),
+        };
+        Ok(VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
+            wire, &crypto, &signers,
+        )?)
+    };
+    let cp1 = build_cp(
+        1,
+        1_000,
+        vec![
+            CacheFloorRecord {
+                tenant_id: tenant_a.clone(),
+                user_id: user_a.clone(),
+                device_id: "dev-1".to_owned(),
+                min_generation: 1,
+                replay_horizon_secs: 5_000,
+            },
+            CacheFloorRecord {
+                tenant_id: tenant_a.clone(),
+                user_id: user_a.clone(),
+                device_id: "dev-2".to_owned(),
+                min_generation: 1,
+                replay_horizon_secs: 5_000,
+            },
+        ],
+    )?;
+    let anchor1 = TrustedCheckpointAnchor::ExactCheckpoint {
+        tenant_id: tenant_a.clone(),
+        expected_generation: 1,
+        expected_digest: cp1.checkpoint_digest(),
+    };
+    store.hydrate_floor_checkpoint(&cp1, &anchor1, trusted_now(1_000)?)?;
+    assert_eq!(store.device_floor_len(), 2);
+
+    let cp2 = build_cp(
+        2,
+        1_010,
+        vec![CacheFloorRecord {
+            tenant_id: tenant_a.clone(),
+            user_id: user_a,
+            device_id: "dev-3".to_owned(),
+            min_generation: 1,
+            replay_horizon_secs: 5_000,
+        }],
+    )?;
+    let anchor2 = TrustedCheckpointAnchor::ExactCheckpoint {
+        tenant_id: tenant_a,
+        expected_generation: 2,
+        expected_digest: cp2.checkpoint_digest(),
+    };
+    assert_eq!(
+        store.hydrate_floor_checkpoint(&cp2, &anchor2, trusted_now(1_010)?),
+        Err(SelfServiceError::CapacityExceeded {
+            resource: "session_cache_store.tenant_device_floors",
+            limit: 2,
+        })
+    );
+    assert_eq!(store.device_floor_len(), 2);
+    Ok(())
+}
+
+#[test]
+fn portal_request_approval_pruning_overflow_chain_preserves_anti_replay_and_commits_via_repository()
+-> TestResult {
+    let verifier = DeterministicSelfServiceVerifier;
+    let crypto = test_crypto_context(&verifier);
+    let tenant_a = tenant("tenant-a")?;
+    let dispatch_id = principal("svc:ovf-dispatch")?;
+    let dispatch_keys = signer_keys("ovf-dispatch", 0x96);
+    let dispatch_only = [AuthorizedSelfServiceSigner {
+        tenant_id: &tenant_a,
+        principal_id: &dispatch_id,
+        purpose: SelfServiceSignerPurpose::ExecutionDispatchAuthority,
+        device_id: None,
+        trusted_keys: &dispatch_keys,
+    }];
+    let session = sample_session(
+        "tenant-a",
+        "alice",
+        "dev-ovf",
+        "sess-ovf",
+        HostClass::SingleUserWorkstation,
+    )?;
+    let item = sample_item("tenant-a", "app-ovf")?;
+    let mut asgn = sample_assignment(
+        "asgn-ovf",
+        "tenant-a",
+        "app-ovf",
+        TargetKind::User(principal("alice")?),
+        AssignmentIntent::Available,
+        ExecutionContext::System,
+    )?;
+    asgn.approval_policy = ApprovalPolicy::IndependentQuorum {
+        required_approvers: 2,
+    };
+
+    let mut repo = PortalRequestRepository::new();
+    let req = PortalRequest::submit(
+        "req-ovf-chain".to_owned(),
+        &session,
+        &item,
+        std::slice::from_ref(&asgn),
+        trusted_now(1_000)?,
+        7_200,
+    )?;
+    repo.insert(req)?;
+    let _ = repo.update_request(&tenant_a, "req-ovf-chain", |txn| {
+        txn.route_approval(
+            auth_caller(&dispatch_id)?,
+            trusted_now(1_001)?,
+            &dispatch_only,
+        )
+    })?;
+    let binding_digest = repo
+        .get(&tenant_a, "req-ovf-chain")?
+        .immutable_binding_digest()?;
+
+    let mut ts = 1_010_i64;
+    let mut overflow_digests = Vec::new();
+    let total_rounds = MAX_APPROVAL_PRUNING_EVENTS + 3;
+    for round in 0..total_rounds {
+        let approver = principal(&format!("approver-ovf-{round:02}"))?;
+        let keys = signer_keys(
+            &format!("ovf-ap-{round:02}"),
+            u8::try_from(0x20 + (round % 200))?,
+        );
+        let signers_with_approver = [
+            AuthorizedSelfServiceSigner {
+                tenant_id: &tenant_a,
+                principal_id: &dispatch_id,
+                purpose: SelfServiceSignerPurpose::ExecutionDispatchAuthority,
+                device_id: None,
+                trusted_keys: &dispatch_keys,
+            },
+            AuthorizedSelfServiceSigner {
+                tenant_id: &tenant_a,
+                principal_id: &approver,
+                purpose: SelfServiceSignerPurpose::IndependentTenantApprover,
+                device_id: None,
+                trusted_keys: &keys,
+            },
+        ];
+        let ev = digest(format!("ovf-ev-{round}").as_bytes())?;
+        let payload = encode_approval_attestation_payload(
+            &tenant_a,
+            "req-ovf-chain",
+            "app-ovf",
+            1,
+            1,
+            binding_digest,
+            &approver,
+            ApprovalAuthority::IndependentTenantApprover,
+            ts,
+            ev,
+        )?;
+        let sig = sign_envelope(
+            SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
+            payload,
+            &keys,
+        );
+        let _ = repo.update_request(&tenant_a, "req-ovf-chain", |txn| {
+            txn.record_approval(
+                ApprovalSubmission {
+                    tenant_id: tenant_a.clone(),
+                    request_id: "req-ovf-chain".to_owned(),
+                    item_id: "app-ovf".to_owned(),
+                    item_revision: 1,
+                    entitlement_revision: 1,
+                    request_binding_digest: binding_digest,
+                    approver: approver.clone(),
+                    authority: ApprovalAuthority::IndependentTenantApprover,
+                    approved_at_secs: ts,
+                    evidence_digest: ev,
+                    signature_envelope: sig,
+                },
+                &session,
+                &item,
+                std::slice::from_ref(&asgn),
+                trusted_now(ts)?,
+                &crypto,
+                &signers_with_approver,
+            )
+        })?;
+
+        // No-op prune while the approver is still authorized MUST NOT mutate canonical_digest,
+        // updated_at_secs, approvals, or pruning counters — even when re-verified under a distinct
+        // CryptoProfile that yields a different PolicyDecision.
+        let before_noop = repo.get(&tenant_a, "req-ovf-chain")?;
+        let before_digest = before_noop.canonical_digest()?;
+        let before_updated = before_noop.updated_at_secs();
+        let before_seq = before_noop.approval_pruning_seq();
+        let before_ovf = before_noop.approval_pruning_overflow_count();
+        let alt_crypto = SelfServiceCryptoContext {
+            profile: CryptoProfile::HybridDefenseInDepth,
+            expected_suite: SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+            profile_epoch: 0,
+            selection: None,
+            exception: None,
+            expected_trust_root: None,
+            observed_assurance_label: Some(AssuranceLabel::FullDiversity),
+            verifier: &verifier,
+        };
+        let noop_removed = repo.update_request(&tenant_a, "req-ovf-chain", |txn| {
+            txn.prune_revoked_approvals(
+                auth_caller(&dispatch_id)?,
+                trusted_now(ts + 1)?,
+                &alt_crypto,
+                &signers_with_approver,
+            )
+        })?;
+        assert!(noop_removed.is_empty());
+        let after_noop = repo.get(&tenant_a, "req-ovf-chain")?;
+        assert_eq!(after_noop.canonical_digest()?, before_digest);
+        assert_eq!(after_noop.updated_at_secs(), before_updated);
+        assert_eq!(after_noop.approval_pruning_seq(), before_seq);
+        assert_eq!(after_noop.approval_pruning_overflow_count(), before_ovf);
+
+        // Now revoke the approver and prune via PortalRequestRepository::update_request.
+        let prune_ts = ts + 2;
+        let pre_prune_digest = repo.get(&tenant_a, "req-ovf-chain")?.canonical_digest()?;
+        let removed = repo.update_request(&tenant_a, "req-ovf-chain", |txn| {
+            txn.prune_revoked_approvals(
+                auth_caller(&dispatch_id)?,
+                trusted_now(prune_ts)?,
+                &crypto,
+                &dispatch_only,
+            )
+        })?;
+        assert_eq!(removed, vec![approver]);
+        let current = repo.get(&tenant_a, "req-ovf-chain")?;
+        assert_ne!(current.canonical_digest()?, pre_prune_digest);
+        assert_eq!(current.approval_pruning_seq(), (round as u64) + 1);
+        if round < MAX_APPROVAL_PRUNING_EVENTS {
+            assert_eq!(current.approval_pruning_events().len(), round + 1);
+            assert_eq!(current.approval_pruning_overflow_count(), 0);
+            assert_eq!(current.approval_pruning_overflow_latest_secs(), None);
+            assert_eq!(current.approval_pruning_overflow_digest(), None);
+        } else {
+            let expected_ovf = (round - MAX_APPROVAL_PRUNING_EVENTS + 1) as u64;
+            assert_eq!(
+                current.approval_pruning_events().len(),
+                MAX_APPROVAL_PRUNING_EVENTS
+            );
+            assert_eq!(current.approval_pruning_overflow_count(), expected_ovf);
+            assert_eq!(
+                current.approval_pruning_overflow_latest_secs(),
+                Some(prune_ts)
+            );
+            let Some(ovf_digest) = current.approval_pruning_overflow_digest() else {
+                return Err("overflow digest must be populated after overflow prune".into());
+            };
+            overflow_digests.push(ovf_digest);
+        }
+        ts += 5;
+    }
+
+    assert_eq!(overflow_digests.len(), 3);
+    assert_ne!(overflow_digests[0], overflow_digests[1]);
+    assert_ne!(overflow_digests[1], overflow_digests[2]);
+    assert_ne!(overflow_digests[0], overflow_digests[2]);
+
+    // Anti-replay against approval_pruning_overflow_latest_secs:
+    // Both approved_at_secs < latest AND approved_at_secs == latest MUST fail closed with
+    // ApprovalReplayDetected, while approved_at_secs == latest + 1 succeeds!
+    let latest_ovf = repo
+        .get(&tenant_a, "req-ovf-chain")?
+        .approval_pruning_overflow_latest_secs()
+        .ok_or("missing overflow latest timestamp")?;
+    let fresh_approver = principal("approver-fresh-post-ovf")?;
+    let fresh_keys = signer_keys("ovf-fresh", 0x97);
+    let fresh_signers = [
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &dispatch_id,
+            purpose: SelfServiceSignerPurpose::ExecutionDispatchAuthority,
+            device_id: None,
+            trusted_keys: &dispatch_keys,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &fresh_approver,
+            purpose: SelfServiceSignerPurpose::IndependentTenantApprover,
+            device_id: None,
+            trusted_keys: &fresh_keys,
+        },
+    ];
+    for stale_approved_at in [latest_ovf - 1, latest_ovf] {
+        let ev = digest(format!("stale-{stale_approved_at}").as_bytes())?;
+        let payload = encode_approval_attestation_payload(
+            &tenant_a,
+            "req-ovf-chain",
+            "app-ovf",
+            1,
+            1,
+            binding_digest,
+            &fresh_approver,
+            ApprovalAuthority::IndependentTenantApprover,
+            stale_approved_at,
+            ev,
+        )?;
+        let res = repo.update_request(&tenant_a, "req-ovf-chain", |txn| {
+            txn.record_approval(
+                ApprovalSubmission {
+                    tenant_id: tenant_a.clone(),
+                    request_id: "req-ovf-chain".to_owned(),
+                    item_id: "app-ovf".to_owned(),
+                    item_revision: 1,
+                    entitlement_revision: 1,
+                    request_binding_digest: binding_digest,
+                    approver: fresh_approver.clone(),
+                    authority: ApprovalAuthority::IndependentTenantApprover,
+                    approved_at_secs: stale_approved_at,
+                    evidence_digest: ev,
+                    signature_envelope: sign_envelope(
+                        SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
+                        payload,
+                        &fresh_keys,
+                    ),
+                },
+                &session,
+                &item,
+                std::slice::from_ref(&asgn),
+                trusted_now(latest_ovf + 1)?,
+                &crypto,
+                &fresh_signers,
+            )
+        });
+        assert_eq!(
+            res,
+            Err(SelfServiceError::InvalidField {
+                field: "approval.approved_at_secs",
+            })
+        );
+    }
+
+    let ok_approved_at = latest_ovf + 1;
+    let ok_ev = digest(b"fresh-after-ovf")?;
+    let ok_payload = encode_approval_attestation_payload(
+        &tenant_a,
+        "req-ovf-chain",
+        "app-ovf",
+        1,
+        1,
+        binding_digest,
+        &fresh_approver,
+        ApprovalAuthority::IndependentTenantApprover,
+        ok_approved_at,
+        ok_ev,
+    )?;
+    let state_after = repo.update_request(&tenant_a, "req-ovf-chain", |txn| {
+        txn.record_approval(
+            ApprovalSubmission {
+                tenant_id: tenant_a.clone(),
+                request_id: "req-ovf-chain".to_owned(),
+                item_id: "app-ovf".to_owned(),
+                item_revision: 1,
+                entitlement_revision: 1,
+                request_binding_digest: binding_digest,
+                approver: fresh_approver.clone(),
+                authority: ApprovalAuthority::IndependentTenantApprover,
+                approved_at_secs: ok_approved_at,
+                evidence_digest: ok_ev,
+                signature_envelope: sign_envelope(
+                    SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
+                    ok_payload,
+                    &fresh_keys,
+                ),
+            },
+            &session,
+            &item,
+            std::slice::from_ref(&asgn),
+            trusted_now(ok_approved_at)?,
+            &crypto,
+            &fresh_signers,
+        )
+    })?;
+    assert_eq!(state_after, PortalRequestState::AwaitingApproval);
+    assert_eq!(repo.get(&tenant_a, "req-ovf-chain")?.approvals().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn portal_request_downloading_expiry_and_denial_deadline_precedence() -> TestResult {
+    let verifier = DeterministicSelfServiceVerifier;
+    let crypto = test_crypto_context(&verifier);
+    let tenant_a = tenant("tenant-a")?;
+    let dispatch_id = principal("svc:dl-exp-dispatch")?;
+    let reporter_id = principal("svc:dl-exp-reporter")?;
+    let approver_id = principal("approver-dl-exp")?;
+    let dispatch_keys = signer_keys("dl-exp-dispatch", 0x98);
+    let reporter_keys = signer_keys("dl-exp-reporter", 0x99);
+    let approver_keys = signer_keys("dl-exp-approver", 0x9a);
+    let signers = [
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &dispatch_id,
+            purpose: SelfServiceSignerPurpose::ExecutionDispatchAuthority,
+            device_id: None,
+            trusted_keys: &dispatch_keys,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &reporter_id,
+            purpose: SelfServiceSignerPurpose::ExecutionCompletionReporter,
+            device_id: Some("dev-dl-exp"),
+            trusted_keys: &reporter_keys,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &approver_id,
+            purpose: SelfServiceSignerPurpose::IndependentTenantApprover,
+            device_id: None,
+            trusted_keys: &approver_keys,
+        },
+    ];
+    let session = sample_session(
+        "tenant-a",
+        "alice",
+        "dev-dl-exp",
+        "sess-dl-exp",
+        HostClass::SingleUserWorkstation,
+    )?;
+    let item = sample_item("tenant-a", "app-dl-exp")?;
+    let asgn_auto = sample_assignment(
+        "asgn-dl-auto",
+        "tenant-a",
+        "app-dl-exp",
+        TargetKind::User(principal("alice")?),
+        AssignmentIntent::Available,
+        ExecutionContext::System,
+    )?;
+    let mut asgn_quorum = asgn_auto.clone();
+    asgn_quorum.approval_policy = ApprovalPolicy::IndependentQuorum {
+        required_approvers: 1,
+    };
+
+    // Case A: Permit expires (1_310) BEFORE request deadline (5_000).
+    let mut req_permit_first = PortalRequest::submit(
+        "req-dl-permit-first".to_owned(),
+        &session,
+        &item,
+        std::slice::from_ref(&asgn_auto),
+        trusted_now(1_000)?,
+        4_000,
+    )?;
+    let _ = req_permit_first.route_approval(
+        auth_caller(&dispatch_id)?,
+        trusted_now(1_005)?,
+        &signers,
+    )?;
+    let permit_a = req_permit_first.begin_download(
+        auth_caller(&dispatch_id)?,
+        &session,
+        &item,
+        std::slice::from_ref(&asgn_auto),
+        trusted_now(1_010)?,
+        300,
+        &crypto,
+        &signers,
+    )?;
+    assert_eq!(
+        req_permit_first.active_permit_expires_at_secs(),
+        Some(1_310)
+    );
+    assert_eq!(
+        req_permit_first.expire(auth_caller(&dispatch_id)?, trusted_now(1_309)?, &signers),
+        Err(SelfServiceError::WindowClosed)
+    );
+    assert_eq!(req_permit_first.state(), PortalRequestState::Downloading);
+    assert_eq!(
+        req_permit_first.active_permit_expires_at_secs(),
+        Some(1_310)
+    );
+
+    // Sibling clone enters Installing/RestartRequired/Unknown: none of those may expire().
+    let mut req_installing = req_permit_first.clone();
+    req_installing.begin_install(
+        auth_caller(&reporter_id)?,
+        &permit_a,
+        item.content_digest,
+        trusted_now(1_050)?,
+        &signers,
+    )?;
+    assert_eq!(req_installing.active_permit_expires_at_secs(), None);
+    assert_eq!(
+        req_installing.expire(auth_caller(&dispatch_id)?, trusted_now(9_000)?, &signers),
+        Err(SelfServiceError::InvalidStateTransition {
+            from: "installing",
+            to: "expired",
+        })
+    );
+    let mut req_restart = req_installing.clone();
+    req_restart.mark_restart_required(
+        ExecutionActionAuthority::EndpointReporter {
+            caller: auth_caller(&reporter_id)?,
+            authorized_signers: &signers,
+        },
+        trusted_now(1_060)?,
+    )?;
+    assert_eq!(
+        req_restart.expire(auth_caller(&dispatch_id)?, trusted_now(9_000)?, &signers),
+        Err(SelfServiceError::InvalidStateTransition {
+            from: "restart-required",
+            to: "expired",
+        })
+    );
+    let mut req_unknown = req_permit_first.clone();
+    req_unknown.mark_unknown(auth_caller(&dispatch_id)?, trusted_now(1_060)?, &signers)?;
+    assert_eq!(req_unknown.active_permit_expires_at_secs(), None);
+    assert_eq!(
+        req_unknown.expire(auth_caller(&dispatch_id)?, trusted_now(9_000)?, &signers),
+        Err(SelfServiceError::InvalidStateTransition {
+            from: "unknown",
+            to: "expired",
+        })
+    );
+
+    // Exact permit deadline (1_310) transitions Downloading -> Expired and clears active permit.
+    req_permit_first.expire(auth_caller(&dispatch_id)?, trusted_now(1_310)?, &signers)?;
+    assert_eq!(req_permit_first.state(), PortalRequestState::Expired);
+    assert_eq!(
+        req_permit_first.view().denial_code,
+        Some(SelfServiceDenialCode::DeadlinePassed)
+    );
+    assert_eq!(req_permit_first.active_permit_generation(), None);
+    assert_eq!(req_permit_first.active_permit_expires_at_secs(), None);
+    assert_eq!(req_permit_first.active_permit_digest(), None);
+
+    // Case B: Request expires (1_200) BEFORE permit deadline (1_310).
+    let mut req_deadline_first = PortalRequest::submit(
+        "req-dl-deadline-first".to_owned(),
+        &session,
+        &item,
+        std::slice::from_ref(&asgn_auto),
+        trusted_now(1_000)?,
+        200,
+    )?;
+    let _ = req_deadline_first.route_approval(
+        auth_caller(&dispatch_id)?,
+        trusted_now(1_005)?,
+        &signers,
+    )?;
+    let _ = req_deadline_first.begin_download(
+        auth_caller(&dispatch_id)?,
+        &session,
+        &item,
+        std::slice::from_ref(&asgn_auto),
+        trusted_now(1_010)?,
+        300,
+        &crypto,
+        &signers,
+    )?;
+    assert_eq!(
+        req_deadline_first.expire(auth_caller(&dispatch_id)?, trusted_now(1_199)?, &signers),
+        Err(SelfServiceError::WindowClosed)
+    );
+    req_deadline_first.expire(auth_caller(&dispatch_id)?, trusted_now(1_200)?, &signers)?;
+    assert_eq!(req_deadline_first.state(), PortalRequestState::Expired);
+    assert_eq!(req_deadline_first.active_permit_expires_at_secs(), None);
+
+    // Case C: Repository::expire_overdue expires overdue Downloading request while leaving
+    //         non-overdue Downloading sibling untouched.
+    let mut repo = PortalRequestRepository::new();
+    let r_due = PortalRequest::submit(
+        "req-repo-dl-due".to_owned(),
+        &session,
+        &item,
+        std::slice::from_ref(&asgn_auto),
+        trusted_now(1_000)?,
+        4_000,
+    )?;
+    let r_live = PortalRequest::submit(
+        "req-repo-dl-live".to_owned(),
+        &session,
+        &item,
+        std::slice::from_ref(&asgn_auto),
+        trusted_now(1_000)?,
+        4_000,
+    )?;
+    repo.insert(r_due)?;
+    repo.insert(r_live)?;
+    let _ = repo.update_request(&tenant_a, "req-repo-dl-due", |txn| {
+        let _ = txn.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_005)?, &signers)?;
+        txn.begin_download(
+            auth_caller(&dispatch_id)?,
+            &session,
+            &item,
+            std::slice::from_ref(&asgn_auto),
+            trusted_now(1_010)?,
+            300,
+            &crypto,
+            &signers,
+        )
+    })?;
+    let _ = repo.update_request(&tenant_a, "req-repo-dl-live", |txn| {
+        let _ = txn.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_015)?, &signers)?;
+        txn.begin_download(
+            auth_caller(&dispatch_id)?,
+            &session,
+            &item,
+            std::slice::from_ref(&asgn_auto),
+            trusted_now(1_020)?,
+            600,
+            &crypto,
+            &signers,
+        )
+    })?;
+    let report = repo.expire_overdue(
+        &tenant_a,
+        auth_caller(&dispatch_id)?,
+        trusted_now(1_310)?,
+        &signers,
+    )?;
+    assert_eq!(
+        report.transitioned_request_ids,
+        vec!["req-repo-dl-due".to_owned()]
+    );
+    assert!(report.failures.is_empty());
+    assert_eq!(
+        repo.get(&tenant_a, "req-repo-dl-due")?.state(),
+        PortalRequestState::Expired
+    );
+    assert_eq!(
+        repo.get(&tenant_a, "req-repo-dl-live")?.state(),
+        PortalRequestState::Downloading
+    );
+
+    // Case D: PortalRequest::deny() enforces expiry precedence (DeadlinePassed at >= expires_at_secs,
+    //         Denied at expires_at_secs - 1).
+    let mut req_deny = PortalRequest::submit(
+        "req-deny-deadline".to_owned(),
+        &session,
+        &item,
+        std::slice::from_ref(&asgn_quorum),
+        trusted_now(1_000)?,
+        500,
+    )?;
+    let _ = req_deny.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_005)?, &signers)?;
+    let deny_binding = req_deny.immutable_binding_digest()?;
+    let before_deny_digest = req_deny.canonical_digest()?;
+    let build_denial = |ts: i64| -> Result<DenialSubmission, Box<dyn std::error::Error>> {
+        let ev = digest(format!("deny-ev-{ts}").as_bytes())?;
+        let payload = encode_denial_attestation_payload(
+            &tenant_a,
+            "req-deny-deadline",
+            "app-dl-exp",
+            1,
+            1,
+            deny_binding,
+            &approver_id,
+            ApprovalAuthority::IndependentTenantApprover,
+            SelfServiceDenialCode::ProhibitedByPolicy,
+            ts,
+            ev,
+        )?;
+        Ok(DenialSubmission {
+            tenant_id: tenant_a.clone(),
+            request_id: "req-deny-deadline".to_owned(),
+            item_id: "app-dl-exp".to_owned(),
+            item_revision: 1,
+            entitlement_revision: 1,
+            request_binding_digest: deny_binding,
+            denier: approver_id.clone(),
+            authority: ApprovalAuthority::IndependentTenantApprover,
+            denial_code: SelfServiceDenialCode::ProhibitedByPolicy,
+            denied_at_secs: ts,
+            evidence_digest: ev,
+            signature_envelope: sign_envelope(
+                SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
+                payload,
+                &approver_keys,
+            ),
+        })
+    };
+    assert_eq!(
+        req_deny.deny(build_denial(1_500)?, trusted_now(1_500)?, &crypto, &signers),
+        Err(SelfServiceError::DeadlinePassed)
+    );
+    assert_eq!(
+        req_deny.deny(build_denial(1_510)?, trusted_now(1_510)?, &crypto, &signers),
+        Err(SelfServiceError::DeadlinePassed)
+    );
+    assert_eq!(req_deny.state(), PortalRequestState::AwaitingApproval);
+    assert_eq!(req_deny.canonical_digest()?, before_deny_digest);
+
+    req_deny.deny(build_denial(1_499)?, trusted_now(1_499)?, &crypto, &signers)?;
+    assert_eq!(req_deny.state(), PortalRequestState::Denied);
+    Ok(())
+}
+
+#[test]
+fn portal_request_repository_enforces_monotonic_trusted_clock_and_dispatch_permit_trusted_now()
+-> TestResult {
+    let verifier = DeterministicSelfServiceVerifier;
+    let crypto = test_crypto_context(&verifier);
+    let tenant_a = tenant("tenant-a")?;
+    let dispatch_id = principal("svc:repo-clk-dispatch")?;
+    let dispatch_keys = signer_keys("repo-clk-dispatch", 0x9b);
+    let signers = [AuthorizedSelfServiceSigner {
+        tenant_id: &tenant_a,
+        principal_id: &dispatch_id,
+        purpose: SelfServiceSignerPurpose::ExecutionDispatchAuthority,
+        device_id: None,
+        trusted_keys: &dispatch_keys,
+    }];
+    let session = sample_session(
+        "tenant-a",
+        "alice",
+        "dev-repo-clk",
+        "sess-repo-clk",
+        HostClass::SingleUserWorkstation,
+    )?;
+    let item = sample_item("tenant-a", "app-repo-clk")?;
+    let asgn = sample_assignment(
+        "asgn-repo-clk",
+        "tenant-a",
+        "app-repo-clk",
+        TargetKind::User(principal("alice")?),
+        AssignmentIntent::Available,
+        ExecutionContext::System,
+    )?;
+
+    let mut repo = PortalRequestRepository::new();
+    assert_eq!(repo.last_trusted_now_secs(), None);
+
+    // Even on an empty tenant partition, expire_overdue and reconcile_abandoned_execution advance
+    // last_trusted_now_secs and reject subsequent clock rollbacks.
+    let empty_exp = repo.expire_overdue(
+        &tenant_a,
+        auth_caller(&dispatch_id)?,
+        trusted_now(1_000)?,
+        &signers,
+    )?;
+    assert!(empty_exp.transitioned_request_ids.is_empty());
+    assert_eq!(repo.last_trusted_now_secs(), Some(1_000));
+
+    assert_eq!(
+        repo.expire_overdue(
+            &tenant_a,
+            auth_caller(&dispatch_id)?,
+            trusted_now(999)?,
+            &signers
+        ),
+        Err(SelfServiceError::InvalidField {
+            field: "repository.clock_rollback",
+        })
+    );
+    let empty_rec = repo.reconcile_abandoned_execution(
+        &tenant_a,
+        auth_caller(&dispatch_id)?,
+        900,
+        trusted_now(1_010)?,
+        &signers,
+    )?;
+    assert!(empty_rec.transitioned_request_ids.is_empty());
+    assert_eq!(repo.last_trusted_now_secs(), Some(1_010));
+    assert_eq!(
+        repo.reconcile_abandoned_execution(
+            &tenant_a,
+            auth_caller(&dispatch_id)?,
+            900,
+            trusted_now(1_009)?,
+            &signers,
+        ),
+        Err(SelfServiceError::InvalidField {
+            field: "repository.clock_rollback",
+        })
+    );
+
+    // Insert a request and verify update_request rejects rollback against repository clock AND
+    // rejects in-transaction rollback between consecutive PortalRequestTxn operations, leaving
+    // both request state and repository clock completely unmutated.
+    let req = PortalRequest::submit(
+        "req-repo-clk".to_owned(),
+        &session,
+        &item,
+        std::slice::from_ref(&asgn),
+        trusted_now(1_000)?,
+        3_600,
+    )?;
+    repo.insert(req)?;
+    assert_eq!(
+        repo.update_request(&tenant_a, "req-repo-clk", |txn| {
+            txn.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_009)?, &signers)
+        }),
+        Err(SelfServiceError::InvalidField {
+            field: "repository.clock_rollback",
+        })
+    );
+    assert_eq!(
+        repo.get(&tenant_a, "req-repo-clk")?.state(),
+        PortalRequestState::Requested
+    );
+    assert_eq!(repo.last_trusted_now_secs(), Some(1_010));
+
+    let in_txn_rollback = repo.update_request(&tenant_a, "req-repo-clk", |txn| {
+        let _ = txn.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_020)?, &signers)?;
+        txn.begin_download(
+            auth_caller(&dispatch_id)?,
+            &session,
+            &item,
+            std::slice::from_ref(&asgn),
+            trusted_now(1_019)?,
+            300,
+            &crypto,
+            &signers,
+        )
+    });
+    assert_eq!(
+        in_txn_rollback,
+        Err(SelfServiceError::InvalidField {
+            field: "repository.clock_rollback",
+        })
+    );
+    assert_eq!(
+        repo.get(&tenant_a, "req-repo-clk")?.state(),
+        PortalRequestState::Requested
+    );
+    assert_eq!(repo.last_trusted_now_secs(), Some(1_010));
+
+    // Valid monotonic update commits and advances repository clock to 1_030.
+    let permit = repo.update_request(&tenant_a, "req-repo-clk", |txn| {
+        let _ = txn.route_approval(auth_caller(&dispatch_id)?, trusted_now(1_020)?, &signers)?;
+        txn.begin_download(
+            auth_caller(&dispatch_id)?,
+            &session,
+            &item,
+            std::slice::from_ref(&asgn),
+            trusted_now(1_030)?,
+            300,
+            &crypto,
+            &signers,
+        )
+    })?;
+    assert_eq!(repo.last_trusted_now_secs(), Some(1_030));
+
+    // Verify ExecutionDispatchPermit::verify_from_transport boundary checks under TrustedNow.
+    let permit_payload = encode_dispatch_permit_payload(
+        permit.request_id(),
+        permit.tenant_id(),
+        permit.user_id(),
+        permit.device_id(),
+        permit.session_id(),
+        permit.item_id(),
+        permit.item_revision(),
+        permit.content_digest(),
+        permit.context(),
+        permit.runner_route(),
+        permit.entitlement_revision(),
+        permit.permit_generation(),
+        permit.issued_at_secs(),
+        permit.expires_at_secs(),
+        permit.authority(),
+    )?;
+    let wire = SignedDispatchPermitEnvelope {
+        request_id: permit.request_id().to_owned(),
+        tenant_id: permit.tenant_id().clone(),
+        user_id: permit.user_id().clone(),
+        device_id: permit.device_id().to_owned(),
+        session_id: permit.session_id().to_owned(),
+        item_id: permit.item_id().to_owned(),
+        item_revision: permit.item_revision(),
+        content_digest: permit.content_digest(),
+        context: permit.context(),
+        runner_route: permit.runner_route(),
+        entitlement_revision: permit.entitlement_revision(),
+        permit_generation: permit.permit_generation(),
+        issued_at_secs: permit.issued_at_secs(),
+        expires_at_secs: permit.expires_at_secs(),
+        authority: permit.authority().clone(),
+        permit_digest: permit.permit_digest(),
+        signature_envelope: sign_envelope(
+            SelfServiceSignerPurpose::ExecutionDispatchAuthority.signature_domain(),
+            permit_payload,
+            &dispatch_keys,
+        ),
+    };
+    assert_eq!(
+        ExecutionDispatchPermit::verify_from_transport(
+            wire.clone(),
+            trusted_now(permit.issued_at_secs() - 1)?,
+            &crypto,
+            &signers,
+        ),
+        Err(SelfServiceError::WindowClosed)
+    );
+    let verified_start = ExecutionDispatchPermit::verify_from_transport(
+        wire.clone(),
+        trusted_now(permit.issued_at_secs())?,
+        &crypto,
+        &signers,
+    )?;
+    assert_eq!(verified_start.permit_digest(), permit.permit_digest());
+    let verified_end = ExecutionDispatchPermit::verify_from_transport(
+        wire.clone(),
+        trusted_now(permit.expires_at_secs() - 1)?,
+        &crypto,
+        &signers,
+    )?;
+    assert_eq!(verified_end.permit_digest(), permit.permit_digest());
+    assert_eq!(
+        ExecutionDispatchPermit::verify_from_transport(
+            wire,
+            trusted_now(permit.expires_at_secs())?,
+            &crypto,
+            &signers,
+        ),
+        Err(SelfServiceError::PermitExpired)
+    );
     Ok(())
 }

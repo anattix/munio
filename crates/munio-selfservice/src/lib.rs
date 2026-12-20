@@ -81,9 +81,10 @@ pub use session_cache::{
     CacheFloorCheckpoint, CacheFloorRecord, CheckpointAnchorCoordinate, CheckpointAnchorStore,
     MAX_CACHED_SESSIONS, MAX_CACHED_SESSIONS_PER_TENANT, MAX_CHECKPOINT_AGE_SECS,
     MAX_DEVICE_GENERATION_FLOORS, MAX_DEVICE_GENERATION_FLOORS_PER_TENANT, MAX_HYDRATED_TENANTS,
-    MAX_OFFLINE_CACHE_TTL_SECS, OfflineCatalogCache, PendingCacheAdmission, SessionCacheLimits,
-    SessionCacheStore, SignedCacheFloorCheckpointEnvelope, SignedOfflineCatalogCacheEnvelope,
-    TrustedCheckpointAnchor, VerifiedCacheFloorCheckpoint, VerifiedOfflineCatalogCache,
+    MAX_OFFLINE_CACHE_TTL_SECS, OfflineCatalogCache, PendingCacheAdmission,
+    PendingCacheAdmissionError, SessionCacheLimits, SessionCacheStore,
+    SignedCacheFloorCheckpointEnvelope, SignedOfflineCatalogCacheEnvelope, TrustedCheckpointAnchor,
+    VerifiedCacheFloorCheckpoint, VerifiedOfflineCatalogCache,
     encode_cache_floor_checkpoint_payload, encode_offline_cache_payload,
 };
 

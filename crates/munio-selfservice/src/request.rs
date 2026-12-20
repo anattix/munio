@@ -18,8 +18,8 @@ use munio_kernel::quorum::evaluate_quorum;
 
 use crate::crypto::{
     AuthenticatedCaller, AuthorizedSelfServiceSigner, SelfServiceCryptoContext,
-    SelfServiceSignerPurpose, lookup_authorized_device_signer, lookup_authorized_signer,
-    verify_selfservice_envelope,
+    SelfServiceSignerPurpose, TrustedNow, lookup_authorized_device_signer,
+    lookup_authorized_signer, verify_selfservice_envelope,
 };
 use crate::entitlement::{ResolvedEntitlement, evaluate_self_service_entitlement};
 use crate::error::{SelfServiceDenialCode, SelfServiceError};
@@ -70,6 +70,10 @@ const DISPATCH_PERMIT_DOMAIN: &str = "munio.selfservice.dispatch-permit.v1";
 
 /// Domain separation tag for canonical execution completion evidence payloads.
 const COMPLETION_EVIDENCE_DOMAIN: &str = "munio.selfservice.completion-evidence.v1";
+
+/// Domain separation tag for hash-chained approval-pruning overflow rollup digests once
+/// [`MAX_APPROVAL_PRUNING_EVENTS`] detailed events have been recorded.
+const APPROVAL_PRUNING_OVERFLOW_DOMAIN: &str = "munio.selfservice.approval-pruning-overflow.v1";
 
 /// Authority source behind an approval decision.
 ///
@@ -1347,10 +1351,11 @@ impl ExecutionDispatchPermit {
     /// fails, or `permit_digest` does not match the canonical payload hash.
     pub fn verify_from_transport(
         wire: SignedDispatchPermitEnvelope,
-        now_secs: i64,
+        now: TrustedNow,
         crypto: &SelfServiceCryptoContext<'_>,
         authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
     ) -> Result<Self, SelfServiceError> {
+        let now_secs = now.secs();
         if !is_valid_selfservice_id(&wire.request_id) {
             return Err(SelfServiceError::InvalidField {
                 field: "dispatch_permit.request_id",
@@ -1625,6 +1630,9 @@ pub struct PortalRequest {
     consumed_approval_digests: BTreeSet<Sha256Digest>,
     approval_pruning_events: Vec<ApprovalPruningEvent>,
     approval_pruning_seq: u64,
+    approval_pruning_overflow_count: u64,
+    approval_pruning_overflow_latest_secs: Option<i64>,
+    approval_pruning_overflow_digest: Option<Sha256Digest>,
     transitions: Vec<PortalRequestTransition>,
     transition_seq: u64,
     restart_unknown_cycles: usize,
@@ -1640,7 +1648,7 @@ pub struct PortalRequest {
 
 impl PortalRequest {
     /// Submit a new Self-Service Portal request in [`PortalRequestState::Requested`] after
-    /// verifying live `available` entitlement at `now_secs`.
+    /// verifying live `available` entitlement at `now`.
     ///
     /// # Errors
     ///
@@ -1651,9 +1659,10 @@ impl PortalRequest {
         session: &SessionContext,
         item: &CatalogItem,
         assignments: &[Assignment],
-        now_secs: i64,
+        now: TrustedNow,
         request_ttl_secs: i64,
     ) -> Result<Self, SelfServiceError> {
+        let now_secs = now.secs();
         if !is_valid_selfservice_id(&request_id) {
             return Err(SelfServiceError::InvalidField {
                 field: "request.request_id",
@@ -1699,6 +1708,9 @@ impl PortalRequest {
             consumed_approval_digests: BTreeSet::new(),
             approval_pruning_events: Vec::new(),
             approval_pruning_seq: 0,
+            approval_pruning_overflow_count: 0,
+            approval_pruning_overflow_latest_secs: None,
+            approval_pruning_overflow_digest: None,
             transitions: Vec::new(),
             transition_seq: 0,
             restart_unknown_cycles: 0,
@@ -1724,6 +1736,9 @@ impl PortalRequest {
             && self.consumed_approval_digests.is_empty()
             && self.approval_pruning_events.is_empty()
             && self.approval_pruning_seq == 0
+            && self.approval_pruning_overflow_count == 0
+            && self.approval_pruning_overflow_latest_secs.is_none()
+            && self.approval_pruning_overflow_digest.is_none()
             && self.transitions.is_empty()
             && self.transition_seq == 0
             && self.restart_unknown_cycles == 0
@@ -1840,10 +1855,39 @@ impl PortalRequest {
         &self.approvals
     }
 
-    /// Return the append-only audit log of revoked-approver pruning events.
+    /// Return the append-only audit log of revoked-approver pruning events (bounded at
+    /// [`MAX_APPROVAL_PRUNING_EVENTS`] detailed records; subsequent prunes fold into
+    /// [`Self::approval_pruning_overflow_digest`]).
     #[must_use]
     pub fn approval_pruning_events(&self) -> &[ApprovalPruningEvent] {
         &self.approval_pruning_events
+    }
+
+    /// Return the monotonic sequence counter across all revoked-approver pruning events
+    /// (detailed plus overflow).
+    #[must_use]
+    pub const fn approval_pruning_seq(&self) -> u64 {
+        self.approval_pruning_seq
+    }
+
+    /// Return the number of revoked-approver pruning events folded into the bounded overflow
+    /// rollup after [`MAX_APPROVAL_PRUNING_EVENTS`] detailed entries were recorded.
+    #[must_use]
+    pub const fn approval_pruning_overflow_count(&self) -> u64 {
+        self.approval_pruning_overflow_count
+    }
+
+    /// Return the latest timestamp recorded by an overflow revoked-approver pruning event, if any.
+    #[must_use]
+    pub const fn approval_pruning_overflow_latest_secs(&self) -> Option<i64> {
+        self.approval_pruning_overflow_latest_secs
+    }
+
+    /// Return the hash-chained canonical SHA-256 rollup digest covering all overflow
+    /// revoked-approver pruning events, if any.
+    #[must_use]
+    pub const fn approval_pruning_overflow_digest(&self) -> Option<Sha256Digest> {
+        self.approval_pruning_overflow_digest
     }
 
     /// Return the append-only state-transition audit log.
@@ -1886,6 +1930,28 @@ impl PortalRequest {
     #[must_use]
     pub const fn active_permit_generation(&self) -> Option<u64> {
         self.active_permit_generation
+    }
+
+    /// Return the exclusive UTC expiration timestamp in seconds of the currently active execution
+    /// dispatch permit, if any.
+    #[must_use]
+    pub const fn active_permit_expires_at_secs(&self) -> Option<i64> {
+        self.active_permit_expires_at_secs
+    }
+
+    /// Return the effective expiry timestamp in seconds at which [`PortalRequest::expire`]
+    /// becomes eligible for the current state (`min(active_permit_expires_at_secs, expires_at_secs)`
+    /// while `Downloading`, or `expires_at_secs` in pre-execution states).
+    #[must_use]
+    pub(crate) fn effective_expire_at_secs(&self) -> i64 {
+        if self.state == PortalRequestState::Downloading {
+            self.active_permit_expires_at_secs
+                .map_or(self.expires_at_secs, |permit_exp| {
+                    permit_exp.min(self.expires_at_secs)
+                })
+        } else {
+            self.expires_at_secs
+        }
     }
 
     /// Return the canonical SHA-256 digest of the currently active execution dispatch permit, if
@@ -2120,6 +2186,24 @@ impl PortalRequest {
             "approval_pruning_events".to_owned(),
             JsonValue::Array(pruning_entries),
         );
+        let _ = root.insert(
+            "approval_pruning_overflow_count".to_owned(),
+            JsonValue::String(self.approval_pruning_overflow_count.to_string()),
+        );
+        let _ = root.insert(
+            "approval_pruning_overflow_latest_secs".to_owned(),
+            match self.approval_pruning_overflow_latest_secs {
+                Some(ts) => JsonValue::String(ts.to_string()),
+                None => JsonValue::Null,
+            },
+        );
+        let _ = root.insert(
+            "approval_pruning_overflow_digest".to_owned(),
+            match self.approval_pruning_overflow_digest {
+                Some(digest) => JsonValue::String(digest.to_hex()),
+                None => JsonValue::Null,
+            },
+        );
 
         let mut transition_entries = Vec::with_capacity(self.transitions.len());
         for transition in &self.transitions {
@@ -2190,9 +2274,10 @@ impl PortalRequest {
     pub fn route_approval(
         &mut self,
         dispatch_authority: AuthenticatedCaller<'_>,
-        now_secs: i64,
+        now: TrustedNow,
         authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
     ) -> Result<PortalRequestState, SelfServiceError> {
+        let now_secs = now.secs();
         let actor = self.verify_dispatch_authority(dispatch_authority, authorized_signers)?;
         let target = match self.approval_policy {
             ApprovalPolicy::AutoApproved => PortalRequestState::Approved,
@@ -2219,14 +2304,21 @@ impl PortalRequest {
     /// transition log is modified).
     ///
     /// When at least one revoked approval is pruned:
-    /// - An [`ApprovalPruningEvent`] is always appended to [`Self::approval_pruning_events`] (up
-    ///   to [`MAX_APPROVAL_PRUNING_EVENTS`]) and folded into [`Self::canonical_digest`].
+    /// - Up to [`MAX_APPROVAL_PRUNING_EVENTS`] detailed [`ApprovalPruningEvent`] records are
+    ///   appended to [`Self::approval_pruning_events`]; once that cap is reached, subsequent
+    ///   pruning events still remove revoked approvals and fold monotonically into a bounded
+    ///   hash-chained rollup ([`Self::approval_pruning_overflow_count`],
+    ///   [`Self::approval_pruning_overflow_latest_secs`], and
+    ///   [`Self::approval_pruning_overflow_digest`]), all included in [`Self::canonical_digest`].
     /// - If the request was in [`PortalRequestState::Approved`] or
     ///   [`PortalRequestState::Scheduled`], it transitions back to
     ///   [`PortalRequestState::AwaitingApproval`] and clears `scheduled_for_secs`.
     /// - If the request was already in [`PortalRequestState::AwaitingApproval`], no redundant
     ///   self-transition is appended to [`Self::transitions`], avoiding transition-history
     ///   exhaustion while preserving full pruning auditability.
+    ///
+    /// When no stored approval is revoked (`Ok(vec![])`), this method returns without mutating
+    /// stored approvals, timestamps, or [`Self::canonical_digest`].
     ///
     /// # Errors
     ///
@@ -2238,10 +2330,11 @@ impl PortalRequest {
     pub fn prune_revoked_approvals(
         &mut self,
         dispatch_authority: AuthenticatedCaller<'_>,
-        now_secs: i64,
+        now: TrustedNow,
         crypto: &SelfServiceCryptoContext<'_>,
         authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
     ) -> Result<Vec<PrincipalId>, SelfServiceError> {
+        let now_secs = now.secs();
         let actor = self.verify_dispatch_authority(dispatch_authority, authorized_signers)?;
         let ApprovalPolicy::IndependentQuorum { .. } = self.approval_policy else {
             return Err(SelfServiceError::InvalidStateTransition {
@@ -2274,14 +2367,7 @@ impl PortalRequest {
             }
         }
         if pruned.is_empty() {
-            self.approvals = retained;
             return Ok(pruned);
-        }
-        if self.approval_pruning_events.len() >= MAX_APPROVAL_PRUNING_EVENTS {
-            return Err(SelfServiceError::CapacityExceeded {
-                resource: "request.approval_pruning_events",
-                limit: MAX_APPROVAL_PRUNING_EVENTS,
-            });
         }
         let next_pruning_seq =
             self.approval_pruning_seq
@@ -2291,10 +2377,29 @@ impl PortalRequest {
                     limit: MAX_APPROVAL_PRUNING_EVENTS,
                 })?;
         pruned.sort();
+        let overflow_update = if self.approval_pruning_events.len() >= MAX_APPROVAL_PRUNING_EVENTS {
+            let next_overflow_count = self.approval_pruning_overflow_count.checked_add(1).ok_or(
+                SelfServiceError::CapacityExceeded {
+                    resource: "request.approval_pruning_overflow_count",
+                    limit: MAX_APPROVAL_PRUNING_EVENTS,
+                },
+            )?;
+            let next_overflow_digest = compute_pruning_overflow_digest(
+                self.approval_pruning_overflow_digest,
+                next_pruning_seq,
+                &actor,
+                now_secs,
+                &pruned,
+            )?;
+            Some((next_overflow_count, next_overflow_digest))
+        } else {
+            None
+        };
 
         // Only record a state transition when actually demoting from Approved/Scheduled back to
         // AwaitingApproval; in-place pruning while already in AwaitingApproval is recorded in
-        // `approval_pruning_events` without consuming transition history slots.
+        // `approval_pruning_events` (or the hash-chained overflow rollup once full) without
+        // consuming transition history slots.
         if self.state != PortalRequestState::AwaitingApproval {
             self.record_transition(
                 PortalRequestState::AwaitingApproval,
@@ -2308,12 +2413,18 @@ impl PortalRequest {
             self.updated_at_secs = now_secs;
         }
         self.approval_pruning_seq = next_pruning_seq;
-        self.approval_pruning_events.push(ApprovalPruningEvent {
-            sequence: next_pruning_seq,
-            actor,
-            timestamp_secs: now_secs,
-            pruned_approvers: pruned.clone(),
-        });
+        if let Some((next_overflow_count, next_overflow_digest)) = overflow_update {
+            self.approval_pruning_overflow_count = next_overflow_count;
+            self.approval_pruning_overflow_latest_secs = Some(now_secs);
+            self.approval_pruning_overflow_digest = Some(next_overflow_digest);
+        } else {
+            self.approval_pruning_events.push(ApprovalPruningEvent {
+                sequence: next_pruning_seq,
+                actor,
+                timestamp_secs: now_secs,
+                pruned_approvers: pruned.clone(),
+            });
+        }
         self.approvals = retained;
         self.scheduled_for_secs = None;
         Ok(pruned)
@@ -2345,10 +2456,11 @@ impl PortalRequest {
         session: &SessionContext,
         item: &CatalogItem,
         assignments: &[Assignment],
-        now_secs: i64,
+        now: TrustedNow,
         crypto: &SelfServiceCryptoContext<'_>,
         authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
     ) -> Result<PortalRequestState, SelfServiceError> {
+        let now_secs = now.secs();
         let (
             PortalRequestState::AwaitingApproval,
             ApprovalPolicy::IndependentQuorum { required_approvers },
@@ -2411,12 +2523,16 @@ impl PortalRequest {
                 field: "approval.replayed_evidence",
             });
         }
-        if let Some(latest_pruned_at_secs) = self
+        let latest_pruned_at_secs = self
             .approval_pruning_events
             .iter()
             .filter(|event| event.pruned_approvers.contains(&attestation.approver))
             .map(|event| event.timestamp_secs)
             .max()
+            .into_iter()
+            .chain(self.approval_pruning_overflow_latest_secs)
+            .max();
+        if let Some(latest_pruned_at_secs) = latest_pruned_at_secs
             && attestation.approved_at_secs <= latest_pruned_at_secs
         {
             return Err(SelfServiceError::InvalidField {
@@ -2490,8 +2606,9 @@ impl PortalRequest {
         &mut self,
         authority: RequestActionAuthority<'_>,
         scheduled_for_secs: i64,
-        now_secs: i64,
+        now: TrustedNow,
     ) -> Result<(), SelfServiceError> {
+        let now_secs = now.secs();
         let actor = self.resolve_request_action_actor(authority)?;
         if self.state != PortalRequestState::Approved {
             return Err(SelfServiceError::InvalidStateTransition {
@@ -2552,11 +2669,12 @@ impl PortalRequest {
         session: &SessionContext,
         item: &CatalogItem,
         assignments: &[Assignment],
-        now_secs: i64,
+        now: TrustedNow,
         permit_ttl_secs: i64,
         crypto: &SelfServiceCryptoContext<'_>,
         authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
     ) -> Result<ExecutionDispatchPermit, SelfServiceError> {
+        let now_secs = now.secs();
         let actor = self.verify_dispatch_authority(dispatch_authority, authorized_signers)?;
         if !matches!(
             self.state,
@@ -2679,8 +2797,9 @@ impl PortalRequest {
     pub fn verify_active_permit(
         &self,
         permit: &ExecutionDispatchPermit,
-        now_secs: i64,
+        now: TrustedNow,
     ) -> Result<(), SelfServiceError> {
+        let now_secs = now.secs();
         if permit.tenant_id != self.tenant_id {
             return Err(SelfServiceError::TenantMismatch);
         }
@@ -2749,9 +2868,10 @@ impl PortalRequest {
         runner: AuthenticatedCaller<'_>,
         permit: &ExecutionDispatchPermit,
         downloaded_digest: Sha256Digest,
-        now_secs: i64,
+        now: TrustedNow,
         authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
     ) -> Result<(), SelfServiceError> {
+        let now_secs = now.secs();
         let _ = lookup_authorized_device_signer(
             &self.tenant_id,
             runner.principal(),
@@ -2768,7 +2888,7 @@ impl PortalRequest {
             });
         }
         self.check_monotonic_timestamp(now_secs)?;
-        self.verify_active_permit(permit, now_secs)?;
+        self.verify_active_permit(permit, now)?;
         let _ = lookup_authorized_signer(
             &self.tenant_id,
             &permit.authority,
@@ -2810,8 +2930,9 @@ impl PortalRequest {
     pub fn mark_restart_required(
         &mut self,
         authority: ExecutionActionAuthority<'_>,
-        now_secs: i64,
+        now: TrustedNow,
     ) -> Result<(), SelfServiceError> {
+        let now_secs = now.secs();
         let actor = self.resolve_execution_action_actor(authority)?;
         if !matches!(
             self.state,
@@ -2880,9 +3001,10 @@ impl PortalRequest {
     pub fn complete(
         &mut self,
         evidence: &VerifiedCompletionEvidence,
-        now_secs: i64,
+        now: TrustedNow,
         authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
     ) -> Result<(), SelfServiceError> {
+        let now_secs = now.secs();
         let allowed = match self.state {
             PortalRequestState::Installing => !self.restart_required_effective,
             PortalRequestState::RestartRequired | PortalRequestState::Unknown => true,
@@ -2965,8 +3087,9 @@ impl PortalRequest {
         &mut self,
         authority: ExecutionActionAuthority<'_>,
         evidence_digest: Option<Sha256Digest>,
-        now_secs: i64,
+        now: TrustedNow,
     ) -> Result<(), SelfServiceError> {
+        let now_secs = now.secs();
         let actor = self.resolve_execution_action_actor(authority)?;
         if !matches!(
             self.state,
@@ -3009,9 +3132,10 @@ impl PortalRequest {
     pub fn mark_unknown(
         &mut self,
         dispatch_authority: AuthenticatedCaller<'_>,
-        now_secs: i64,
+        now: TrustedNow,
         authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
     ) -> Result<(), SelfServiceError> {
+        let now_secs = now.secs();
         let actor = self.verify_dispatch_authority(dispatch_authority, authorized_signers)?;
         if !matches!(
             self.state,
@@ -3053,8 +3177,9 @@ impl PortalRequest {
     pub fn cancel(
         &mut self,
         authority: RequestActionAuthority<'_>,
-        now_secs: i64,
+        now: TrustedNow,
     ) -> Result<(), SelfServiceError> {
+        let now_secs = now.secs();
         let actor = self.resolve_request_action_actor(authority)?;
         if !matches!(
             self.state,
@@ -3087,20 +3212,26 @@ impl PortalRequest {
     /// [`SelfServiceSignerPurpose::IndependentTenantApprover`].
     ///
     /// The transition audit-log actor is derived directly from the verified `denier` principal.
+    /// Expiration takes precedence over denial: once `now.secs() >= expires_at_secs`, this method
+    /// fails closed with [`SelfServiceError::DeadlinePassed`] so overdue requests transition via
+    /// [`PortalRequest::expire`].
     ///
     /// # Errors
     ///
     /// Returns [`SelfServiceError`] if the submission crosses tenants, uses
     /// [`ApprovalAuthority::ManagementUiClickOnly`], fails cryptographic signature or signer-roster
     /// verification, targets another request/revision/binding digest, carries an out-of-range
-    /// timestamp, or if execution has already started or the request is already terminal.
+    /// timestamp, if the request has already reached `expires_at_secs`
+    /// ([`SelfServiceError::DeadlinePassed`]), or if execution has already started or the request
+    /// is already terminal.
     pub fn deny(
         &mut self,
         submission: DenialSubmission,
-        now_secs: i64,
+        now: TrustedNow,
         crypto: &SelfServiceCryptoContext<'_>,
         authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
     ) -> Result<(), SelfServiceError> {
+        let now_secs = now.secs();
         if submission.tenant_id != self.tenant_id {
             return Err(SelfServiceError::TenantMismatch);
         }
@@ -3140,7 +3271,7 @@ impl PortalRequest {
                 field: "denial.denied_at_secs",
             });
         }
-        self.check_monotonic_timestamp(now_secs)?;
+        self.check_monotonic_and_unexpired(now_secs)?;
         self.record_transition(
             PortalRequestState::Denied,
             attestation.denier,
@@ -3154,7 +3285,15 @@ impl PortalRequest {
         Ok(())
     }
 
-    /// Expire a pre-execution request once `now_secs >= expires_at_secs`.
+    /// Expire an overdue pre-execution or `Downloading` request once its deadline elapses
+    /// (`now.secs() >= expires_at_secs` for pre-execution states, or
+    /// `now.secs() >= min(active_permit_expires_at_secs, expires_at_secs)` while `Downloading`),
+    /// revoking any active dispatch permit.
+    ///
+    /// Preserves the distinction from execution already underway on the endpoint: `Installing`,
+    /// `RestartRequired`, `Unknown`, and terminal states fail closed with
+    /// [`SelfServiceError::InvalidStateTransition`] and are reconciled through completion,
+    /// failure, or abandoned-execution recovery.
     ///
     /// Verifies that `dispatch_authority` is uniquely enrolled for
     /// [`SelfServiceSignerPurpose::ExecutionDispatchAuthority`] in `self.tenant_id`.
@@ -3162,14 +3301,15 @@ impl PortalRequest {
     /// # Errors
     ///
     /// Returns [`SelfServiceError::UnauthorizedSigner`] if `dispatch_authority` is unauthorized,
-    /// [`SelfServiceError::InvalidStateTransition`] if not in a pre-execution state, or
-    /// [`SelfServiceError::WindowClosed`] if the request has not yet reached `expires_at_secs`.
+    /// [`SelfServiceError::InvalidStateTransition`] if not in a pre-execution or `Downloading`
+    /// state, or [`SelfServiceError::WindowClosed`] if the effective deadline has not yet elapsed.
     pub fn expire(
         &mut self,
         dispatch_authority: AuthenticatedCaller<'_>,
-        now_secs: i64,
+        now: TrustedNow,
         authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
     ) -> Result<(), SelfServiceError> {
+        let now_secs = now.secs();
         let actor = self.verify_dispatch_authority(dispatch_authority, authorized_signers)?;
         if !matches!(
             self.state,
@@ -3177,6 +3317,7 @@ impl PortalRequest {
                 | PortalRequestState::AwaitingApproval
                 | PortalRequestState::Approved
                 | PortalRequestState::Scheduled
+                | PortalRequestState::Downloading
         ) {
             return Err(SelfServiceError::InvalidStateTransition {
                 from: self.state.as_str(),
@@ -3184,7 +3325,7 @@ impl PortalRequest {
             });
         }
         self.check_monotonic_timestamp(now_secs)?;
-        if now_secs < self.expires_at_secs {
+        if now_secs < self.effective_expire_at_secs() {
             return Err(SelfServiceError::WindowClosed);
         }
         self.record_transition(
@@ -3477,6 +3618,46 @@ impl PortalRequest {
     }
 }
 
+fn compute_pruning_overflow_digest(
+    previous_digest: Option<Sha256Digest>,
+    sequence: u64,
+    actor: &PrincipalId,
+    timestamp_secs: i64,
+    pruned_approvers: &[PrincipalId],
+) -> Result<Sha256Digest, SelfServiceError> {
+    let mut root = BTreeMap::new();
+    let _ = root.insert(
+        "domain".to_owned(),
+        JsonValue::String(APPROVAL_PRUNING_OVERFLOW_DOMAIN.to_owned()),
+    );
+    let _ = root.insert(
+        "previous_digest".to_owned(),
+        match previous_digest {
+            Some(digest) => JsonValue::String(digest.to_hex()),
+            None => JsonValue::Null,
+        },
+    );
+    let _ = root.insert(
+        "sequence".to_owned(),
+        JsonValue::String(sequence.to_string()),
+    );
+    let _ = root.insert(
+        "actor".to_owned(),
+        JsonValue::String(actor.as_str().to_owned()),
+    );
+    let _ = root.insert(
+        "timestamp_secs".to_owned(),
+        JsonValue::String(timestamp_secs.to_string()),
+    );
+    let pruned_ids = pruned_approvers
+        .iter()
+        .map(|id| JsonValue::String(id.as_str().to_owned()))
+        .collect();
+    let _ = root.insert("pruned_approvers".to_owned(), JsonValue::Array(pruned_ids));
+    let encoded = JsonValue::Object(root).to_canonical_string()?;
+    Ok(try_sha256(encoded.as_bytes())?)
+}
+
 fn policy_decision_json(decision: Option<PolicyDecision>) -> JsonValue {
     let Some(decision) = decision else {
         return JsonValue::Null;
@@ -3544,6 +3725,14 @@ impl PortalRequest {
     pub(crate) fn test_set_consumed_permit_generation(&mut self, value: Option<u64>) {
         self.consumed_permit_generation = value;
     }
+
+    pub(crate) fn test_set_approval_pruning_seq(&mut self, value: u64) {
+        self.approval_pruning_seq = value;
+    }
+
+    pub(crate) fn test_set_approval_pruning_overflow_count(&mut self, value: u64) {
+        self.approval_pruning_overflow_count = value;
+    }
 }
 
 #[cfg(test)]
@@ -3560,6 +3749,18 @@ mod tests {
 
     use super::*;
     use crate::model::{AssignmentIntent, HostClass, TargetKind};
+
+    struct UnitClock(i64);
+
+    impl crate::crypto::TrustedTimeSource for UnitClock {
+        fn now_secs(&self) -> Result<i64, SelfServiceError> {
+            Ok(self.0)
+        }
+    }
+
+    fn unit_now(secs: i64) -> Result<TrustedNow, SelfServiceError> {
+        TrustedNow::sample(&UnitClock(secs))
+    }
 
     struct UnusedVerifier;
 
@@ -3660,7 +3861,7 @@ mod tests {
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            2_000,
+            unit_now(2_000)?,
             3_600,
         )?;
         struct UnitTransportAuth;
@@ -3674,23 +3875,25 @@ mod tests {
             }
         }
         let dispatch_caller = AuthenticatedCaller::authenticate(&UnitTransportAuth, &dispatch_id)?;
-        let _ = req.route_approval(dispatch_caller, 2_001, &signers)?;
+        let _ = req.route_approval(dispatch_caller, unit_now(2_001)?, &signers)?;
         let permit = req.begin_download(
             dispatch_caller,
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            2_010,
+            unit_now(2_010)?,
             300,
             &crypto,
             &signers,
         )?;
         assert_eq!(permit.authority(), &dispatch_id);
+        assert_eq!(req.active_permit_expires_at_secs(), Some(2_310));
+        assert_eq!(req.effective_expire_at_secs(), 2_310);
 
         // Exact issued_at_secs boundary succeeds (kills `<` -> `<=`); strictly earlier fails.
-        req.verify_active_permit(&permit, 2_010)?;
+        req.verify_active_permit(&permit, unit_now(2_010)?)?;
         assert_eq!(
-            req.verify_active_permit(&permit, 2_008),
+            req.verify_active_permit(&permit, unit_now(2_008)?),
             Err(SelfServiceError::WindowClosed)
         );
 
@@ -3698,19 +3901,19 @@ mod tests {
         let mut bad_user = permit.clone();
         bad_user.user_id = PrincipalId::parse("bob")?;
         assert_eq!(
-            req.verify_active_permit(&bad_user, 2_020),
+            req.verify_active_permit(&bad_user, unit_now(2_020)?),
             Err(SelfServiceError::SessionMismatch)
         );
         let mut bad_dev = permit.clone();
         bad_dev.device_id = "dev-2".to_owned();
         assert_eq!(
-            req.verify_active_permit(&bad_dev, 2_020),
+            req.verify_active_permit(&bad_dev, unit_now(2_020)?),
             Err(SelfServiceError::SessionMismatch)
         );
         let mut bad_sess = permit.clone();
         bad_sess.session_id = "sess-2".to_owned();
         assert_eq!(
-            req.verify_active_permit(&bad_sess, 2_020),
+            req.verify_active_permit(&bad_sess, unit_now(2_020)?),
             Err(SelfServiceError::SessionMismatch)
         );
 
@@ -3718,37 +3921,37 @@ mod tests {
         let mut bad_item_id = permit.clone();
         bad_item_id.item_id = "app-other".to_owned();
         assert_eq!(
-            req.verify_active_permit(&bad_item_id, 2_020),
+            req.verify_active_permit(&bad_item_id, unit_now(2_020)?),
             Err(SelfServiceError::StaleRevision)
         );
         let mut bad_item_rev = permit.clone();
         bad_item_rev.item_revision = 99;
         assert_eq!(
-            req.verify_active_permit(&bad_item_rev, 2_020),
+            req.verify_active_permit(&bad_item_rev, unit_now(2_020)?),
             Err(SelfServiceError::StaleRevision)
         );
         let mut bad_digest = permit.clone();
         bad_digest.content_digest = try_sha256(b"other-bin")?;
         assert_eq!(
-            req.verify_active_permit(&bad_digest, 2_020),
+            req.verify_active_permit(&bad_digest, unit_now(2_020)?),
             Err(SelfServiceError::StaleRevision)
         );
         let mut bad_ctx = permit.clone();
         bad_ctx.context = ExecutionContext::User;
         assert_eq!(
-            req.verify_active_permit(&bad_ctx, 2_020),
+            req.verify_active_permit(&bad_ctx, unit_now(2_020)?),
             Err(SelfServiceError::StaleRevision)
         );
         let mut bad_route = permit.clone();
         bad_route.runner_route = ExecutionRunnerRoute::UserContextRunner;
         assert_eq!(
-            req.verify_active_permit(&bad_route, 2_020),
+            req.verify_active_permit(&bad_route, unit_now(2_020)?),
             Err(SelfServiceError::StaleRevision)
         );
         let mut bad_erev = permit.clone();
         bad_erev.entitlement_revision = 99;
         assert_eq!(
-            req.verify_active_permit(&bad_erev, 2_020),
+            req.verify_active_permit(&bad_erev, unit_now(2_020)?),
             Err(SelfServiceError::StaleRevision)
         );
 
@@ -3756,19 +3959,19 @@ mod tests {
         let mut bad_gen = permit.clone();
         bad_gen.permit_generation = 2;
         assert_eq!(
-            req.verify_active_permit(&bad_gen, 2_020),
+            req.verify_active_permit(&bad_gen, unit_now(2_020)?),
             Err(SelfServiceError::PermitRevoked)
         );
         let mut bad_exp = permit.clone();
         bad_exp.expires_at_secs += 1;
         assert_eq!(
-            req.verify_active_permit(&bad_exp, 2_020),
+            req.verify_active_permit(&bad_exp, unit_now(2_020)?),
             Err(SelfServiceError::PermitRevoked)
         );
         let mut bad_authority = permit;
         bad_authority.authority = PrincipalId::parse("svc-rogue")?;
         assert_eq!(
-            req.verify_active_permit(&bad_authority, 2_020),
+            req.verify_active_permit(&bad_authority, unit_now(2_020)?),
             Err(SelfServiceError::InvalidField {
                 field: "dispatch_permit.permit_digest",
             })
@@ -3919,7 +4122,7 @@ mod tests {
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            2_000,
+            unit_now(2_000)?,
             10_000,
         )?;
         struct UnitTransportAuth;
@@ -3933,7 +4136,7 @@ mod tests {
             }
         }
         let dispatch_caller = AuthenticatedCaller::authenticate(&UnitTransportAuth, &dispatch_id)?;
-        let _ = req.route_approval(dispatch_caller, 2_001, &signers)?;
+        let _ = req.route_approval(dispatch_caller, unit_now(2_001)?, &signers)?;
 
         let non_terminal_cap = MAX_TRANSITION_HISTORY - 1;
         while req.transitions.len() < non_terminal_cap {
@@ -3957,7 +4160,7 @@ mod tests {
                     authorized_signers: &signers,
                 },
                 5_000,
-                2_100,
+                unit_now(2_100)?,
             ),
             Err(SelfServiceError::CapacityExceeded {
                 resource: "request.transitions",
@@ -3973,13 +4176,13 @@ mod tests {
                 caller: dispatch_caller,
                 authorized_signers: &signers,
             },
-            2_101,
+            unit_now(2_101)?,
         )?;
         assert_eq!(req_cancel.state(), PortalRequestState::Canceled);
         assert_eq!(req_cancel.transitions().len(), MAX_TRANSITION_HISTORY);
 
         let mut req_expire = req;
-        req_expire.expire(dispatch_caller, 12_000, &signers)?;
+        req_expire.expire(dispatch_caller, unit_now(12_000)?, &signers)?;
         assert_eq!(req_expire.state(), PortalRequestState::Expired);
         assert_eq!(req_expire.transitions().len(), MAX_TRANSITION_HISTORY);
 
@@ -4095,7 +4298,7 @@ mod tests {
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            2_000,
+            unit_now(2_000)?,
             10_000,
         )?;
         struct UnitAuth;
@@ -4109,7 +4312,7 @@ mod tests {
             }
         }
         let dispatch_caller = AuthenticatedCaller::authenticate(&UnitAuth, &dispatch_id)?;
-        let _ = req.route_approval(dispatch_caller, 2_001, &signers)?;
+        let _ = req.route_approval(dispatch_caller, unit_now(2_001)?, &signers)?;
 
         let before_digest = req.canonical_digest()?;
         for idx in 0..MAX_CONSUMED_APPROVAL_DIGESTS {
@@ -4179,7 +4382,7 @@ mod tests {
                 &session,
                 &item,
                 std::slice::from_ref(&asgn),
-                2_010,
+                unit_now(2_010)?,
                 &crypto,
                 &signers,
             ),
@@ -4252,7 +4455,7 @@ mod tests {
             &session,
             &item,
             std::slice::from_ref(&asgn),
-            1_000,
+            unit_now(1_000)?,
             600,
         )?;
         assert!(base.is_fresh_submission());
@@ -4313,6 +4516,18 @@ mod tests {
 
         let mut mutated = base.clone();
         mutated.approval_pruning_seq = 1;
+        assert!(!mutated.is_fresh_submission());
+
+        let mut mutated = base.clone();
+        mutated.approval_pruning_overflow_count = 1;
+        assert!(!mutated.is_fresh_submission());
+
+        let mut mutated = base.clone();
+        mutated.approval_pruning_overflow_latest_secs = Some(1_000);
+        assert!(!mutated.is_fresh_submission());
+
+        let mut mutated = base.clone();
+        mutated.approval_pruning_overflow_digest = Some(digest);
         assert!(!mutated.is_fresh_submission());
 
         let mut mutated = base.clone();

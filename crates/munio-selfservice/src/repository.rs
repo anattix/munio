@@ -267,9 +267,28 @@ pub struct BatchRecoveryReport {
 #[derive(Debug)]
 pub struct PortalRequestTxn<'a> {
     staged: &'a mut PortalRequest,
+    clock_floor_secs: Option<i64>,
+    max_observed_now_secs: Option<i64>,
 }
 
 impl PortalRequestTxn<'_> {
+    fn check_trusted_now(&self, now: TrustedNow) -> Result<(), SelfServiceError> {
+        let floor = self.max_observed_now_secs.or(self.clock_floor_secs);
+        if floor.is_some_and(|prev| now.secs() < prev) {
+            return Err(SelfServiceError::InvalidField {
+                field: "repository.clock_rollback",
+            });
+        }
+        Ok(())
+    }
+
+    fn record_trusted_now(&mut self, now: TrustedNow) {
+        self.max_observed_now_secs = Some(
+            self.max_observed_now_secs
+                .map_or(now.secs(), |prev| prev.max(now.secs())),
+        );
+    }
+
     /// Borrow the staged [`PortalRequest`] read-only.
     #[must_use]
     pub const fn request(&self) -> &PortalRequest {
@@ -282,15 +301,21 @@ impl PortalRequestTxn<'_> {
     ///
     /// # Errors
     ///
-    /// Returns any error produced by [`PortalRequest::route_approval`].
+    /// Returns [`SelfServiceError::InvalidField`] (`repository.clock_rollback`) if `now` rolls
+    /// back below the repository's trusted monotonic clock floor, or any error produced by
+    /// [`PortalRequest::route_approval`].
     pub fn route_approval(
         &mut self,
         dispatch_authority: AuthenticatedCaller<'_>,
-        now_secs: i64,
+        now: TrustedNow,
         authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
     ) -> Result<PortalRequestState, SelfServiceError> {
-        self.staged
-            .route_approval(dispatch_authority, now_secs, authorized_signers)
+        self.check_trusted_now(now)?;
+        let state = self
+            .staged
+            .route_approval(dispatch_authority, now, authorized_signers)?;
+        self.record_trusted_now(now);
+        Ok(state)
     }
 
     /// Re-verify recorded independent approvals and prune any revoked approvers.
@@ -299,20 +324,25 @@ impl PortalRequestTxn<'_> {
     ///
     /// # Errors
     ///
-    /// Returns any error produced by [`PortalRequest::prune_revoked_approvals`].
+    /// Returns [`SelfServiceError::InvalidField`] (`repository.clock_rollback`) if `now` rolls
+    /// back below the repository's trusted monotonic clock floor, or any error produced by
+    /// [`PortalRequest::prune_revoked_approvals`].
     pub fn prune_revoked_approvals(
         &mut self,
         dispatch_authority: AuthenticatedCaller<'_>,
-        now_secs: i64,
+        now: TrustedNow,
         crypto: &SelfServiceCryptoContext<'_>,
         authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
     ) -> Result<Vec<PrincipalId>, SelfServiceError> {
-        self.staged.prune_revoked_approvals(
+        self.check_trusted_now(now)?;
+        let pruned = self.staged.prune_revoked_approvals(
             dispatch_authority,
-            now_secs,
+            now,
             crypto,
             authorized_signers,
-        )
+        )?;
+        self.record_trusted_now(now);
+        Ok(pruned)
     }
 
     /// Verify and record an independent tenant approval attestation.
@@ -321,7 +351,9 @@ impl PortalRequestTxn<'_> {
     ///
     /// # Errors
     ///
-    /// Returns any error produced by [`PortalRequest::record_approval`].
+    /// Returns [`SelfServiceError::InvalidField`] (`repository.clock_rollback`) if `now` rolls
+    /// back below the repository's trusted monotonic clock floor, or any error produced by
+    /// [`PortalRequest::record_approval`].
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors PortalRequest::record_approval explicit verification inputs"
@@ -332,19 +364,22 @@ impl PortalRequestTxn<'_> {
         session: &SessionContext,
         item: &CatalogItem,
         assignments: &[Assignment],
-        now_secs: i64,
+        now: TrustedNow,
         crypto: &SelfServiceCryptoContext<'_>,
         authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
     ) -> Result<PortalRequestState, SelfServiceError> {
-        self.staged.record_approval(
+        self.check_trusted_now(now)?;
+        let state = self.staged.record_approval(
             submission,
             session,
             item,
             assignments,
-            now_secs,
+            now,
             crypto,
             authorized_signers,
-        )
+        )?;
+        self.record_trusted_now(now);
+        Ok(state)
     }
 
     /// Schedule an approved request for deferred execution.
@@ -353,15 +388,19 @@ impl PortalRequestTxn<'_> {
     ///
     /// # Errors
     ///
-    /// Returns any error produced by [`PortalRequest::schedule`].
+    /// Returns [`SelfServiceError::InvalidField`] (`repository.clock_rollback`) if `now` rolls
+    /// back below the repository's trusted monotonic clock floor, or any error produced by
+    /// [`PortalRequest::schedule`].
     pub fn schedule(
         &mut self,
         authority: RequestActionAuthority<'_>,
         scheduled_for_secs: i64,
-        now_secs: i64,
+        now: TrustedNow,
     ) -> Result<(), SelfServiceError> {
-        self.staged
-            .schedule(authority, scheduled_for_secs, now_secs)
+        self.check_trusted_now(now)?;
+        self.staged.schedule(authority, scheduled_for_secs, now)?;
+        self.record_trusted_now(now);
+        Ok(())
     }
 
     /// Re-verify live entitlement and approvals, enter `Downloading`, and issue a dispatch permit.
@@ -370,7 +409,9 @@ impl PortalRequestTxn<'_> {
     ///
     /// # Errors
     ///
-    /// Returns any error produced by [`PortalRequest::begin_download`].
+    /// Returns [`SelfServiceError::InvalidField`] (`repository.clock_rollback`) if `now` rolls
+    /// back below the repository's trusted monotonic clock floor, or any error produced by
+    /// [`PortalRequest::begin_download`].
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors PortalRequest::begin_download explicit verification inputs"
@@ -381,21 +422,24 @@ impl PortalRequestTxn<'_> {
         session: &SessionContext,
         item: &CatalogItem,
         assignments: &[Assignment],
-        now_secs: i64,
+        now: TrustedNow,
         permit_ttl_secs: i64,
         crypto: &SelfServiceCryptoContext<'_>,
         authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
     ) -> Result<ExecutionDispatchPermit, SelfServiceError> {
-        self.staged.begin_download(
+        self.check_trusted_now(now)?;
+        let permit = self.staged.begin_download(
             dispatch_authority,
             session,
             item,
             assignments,
-            now_secs,
+            now,
             permit_ttl_secs,
             crypto,
             authorized_signers,
-        )
+        )?;
+        self.record_trusted_now(now);
+        Ok(permit)
     }
 
     /// Verify and consume an active dispatch permit and enter `Installing`.
@@ -404,22 +448,22 @@ impl PortalRequestTxn<'_> {
     ///
     /// # Errors
     ///
-    /// Returns any error produced by [`PortalRequest::begin_install`].
+    /// Returns [`SelfServiceError::InvalidField`] (`repository.clock_rollback`) if `now` rolls
+    /// back below the repository's trusted monotonic clock floor, or any error produced by
+    /// [`PortalRequest::begin_install`].
     pub fn begin_install(
         &mut self,
         runner: AuthenticatedCaller<'_>,
         permit: &ExecutionDispatchPermit,
         downloaded_digest: Sha256Digest,
-        now_secs: i64,
+        now: TrustedNow,
         authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
     ) -> Result<(), SelfServiceError> {
-        self.staged.begin_install(
-            runner,
-            permit,
-            downloaded_digest,
-            now_secs,
-            authorized_signers,
-        )
+        self.check_trusted_now(now)?;
+        self.staged
+            .begin_install(runner, permit, downloaded_digest, now, authorized_signers)?;
+        self.record_trusted_now(now);
+        Ok(())
     }
 
     /// Transition an installing or uncertain request into `RestartRequired`.
@@ -428,13 +472,18 @@ impl PortalRequestTxn<'_> {
     ///
     /// # Errors
     ///
-    /// Returns any error produced by [`PortalRequest::mark_restart_required`].
+    /// Returns [`SelfServiceError::InvalidField`] (`repository.clock_rollback`) if `now` rolls
+    /// back below the repository's trusted monotonic clock floor, or any error produced by
+    /// [`PortalRequest::mark_restart_required`].
     pub fn mark_restart_required(
         &mut self,
         authority: ExecutionActionAuthority<'_>,
-        now_secs: i64,
+        now: TrustedNow,
     ) -> Result<(), SelfServiceError> {
-        self.staged.mark_restart_required(authority, now_secs)
+        self.check_trusted_now(now)?;
+        self.staged.mark_restart_required(authority, now)?;
+        self.record_trusted_now(now);
+        Ok(())
     }
 
     /// Complete installation after verified post-install/post-restart inspection evidence,
@@ -444,14 +493,19 @@ impl PortalRequestTxn<'_> {
     ///
     /// # Errors
     ///
-    /// Returns any error produced by [`PortalRequest::complete`].
+    /// Returns [`SelfServiceError::InvalidField`] (`repository.clock_rollback`) if `now` rolls
+    /// back below the repository's trusted monotonic clock floor, or any error produced by
+    /// [`PortalRequest::complete`].
     pub fn complete(
         &mut self,
         evidence: &VerifiedCompletionEvidence,
-        now_secs: i64,
+        now: TrustedNow,
         authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
     ) -> Result<(), SelfServiceError> {
-        self.staged.complete(evidence, now_secs, authorized_signers)
+        self.check_trusted_now(now)?;
+        self.staged.complete(evidence, now, authorized_signers)?;
+        self.record_trusted_now(now);
+        Ok(())
     }
 
     /// Mark an in-flight or uncertain execution as `Failed`.
@@ -460,14 +514,19 @@ impl PortalRequestTxn<'_> {
     ///
     /// # Errors
     ///
-    /// Returns any error produced by [`PortalRequest::fail`].
+    /// Returns [`SelfServiceError::InvalidField`] (`repository.clock_rollback`) if `now` rolls
+    /// back below the repository's trusted monotonic clock floor, or any error produced by
+    /// [`PortalRequest::fail`].
     pub fn fail(
         &mut self,
         authority: ExecutionActionAuthority<'_>,
         evidence_digest: Option<Sha256Digest>,
-        now_secs: i64,
+        now: TrustedNow,
     ) -> Result<(), SelfServiceError> {
-        self.staged.fail(authority, evidence_digest, now_secs)
+        self.check_trusted_now(now)?;
+        self.staged.fail(authority, evidence_digest, now)?;
+        self.record_trusted_now(now);
+        Ok(())
     }
 
     /// Transition an in-flight execution to `Unknown` when endpoint reporting is interrupted.
@@ -476,15 +535,20 @@ impl PortalRequestTxn<'_> {
     ///
     /// # Errors
     ///
-    /// Returns any error produced by [`PortalRequest::mark_unknown`].
+    /// Returns [`SelfServiceError::InvalidField`] (`repository.clock_rollback`) if `now` rolls
+    /// back below the repository's trusted monotonic clock floor, or any error produced by
+    /// [`PortalRequest::mark_unknown`].
     pub fn mark_unknown(
         &mut self,
         dispatch_authority: AuthenticatedCaller<'_>,
-        now_secs: i64,
+        now: TrustedNow,
         authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
     ) -> Result<(), SelfServiceError> {
+        self.check_trusted_now(now)?;
         self.staged
-            .mark_unknown(dispatch_authority, now_secs, authorized_signers)
+            .mark_unknown(dispatch_authority, now, authorized_signers)?;
+        self.record_trusted_now(now);
+        Ok(())
     }
 
     /// Cancel a pre-install request and revoke any active dispatch permit.
@@ -493,13 +557,18 @@ impl PortalRequestTxn<'_> {
     ///
     /// # Errors
     ///
-    /// Returns any error produced by [`PortalRequest::cancel`].
+    /// Returns [`SelfServiceError::InvalidField`] (`repository.clock_rollback`) if `now` rolls
+    /// back below the repository's trusted monotonic clock floor, or any error produced by
+    /// [`PortalRequest::cancel`].
     pub fn cancel(
         &mut self,
         authority: RequestActionAuthority<'_>,
-        now_secs: i64,
+        now: TrustedNow,
     ) -> Result<(), SelfServiceError> {
-        self.staged.cancel(authority, now_secs)
+        self.check_trusted_now(now)?;
+        self.staged.cancel(authority, now)?;
+        self.record_trusted_now(now);
+        Ok(())
     }
 
     /// Deny a pre-execution request with a cryptographically verified independent denial.
@@ -508,33 +577,43 @@ impl PortalRequestTxn<'_> {
     ///
     /// # Errors
     ///
-    /// Returns any error produced by [`PortalRequest::deny`].
+    /// Returns [`SelfServiceError::InvalidField`] (`repository.clock_rollback`) if `now` rolls
+    /// back below the repository's trusted monotonic clock floor, or any error produced by
+    /// [`PortalRequest::deny`].
     pub fn deny(
         &mut self,
         submission: DenialSubmission,
-        now_secs: i64,
+        now: TrustedNow,
         crypto: &SelfServiceCryptoContext<'_>,
         authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
     ) -> Result<(), SelfServiceError> {
+        self.check_trusted_now(now)?;
         self.staged
-            .deny(submission, now_secs, crypto, authorized_signers)
+            .deny(submission, now, crypto, authorized_signers)?;
+        self.record_trusted_now(now);
+        Ok(())
     }
 
-    /// Expire an overdue pre-execution request.
+    /// Expire an overdue pre-execution or `Downloading` request.
     ///
     /// Delegates to [`PortalRequest::expire`].
     ///
     /// # Errors
     ///
-    /// Returns any error produced by [`PortalRequest::expire`].
+    /// Returns [`SelfServiceError::InvalidField`] (`repository.clock_rollback`) if `now` rolls
+    /// back below the repository's trusted monotonic clock floor, or any error produced by
+    /// [`PortalRequest::expire`].
     pub fn expire(
         &mut self,
         dispatch_authority: AuthenticatedCaller<'_>,
-        now_secs: i64,
+        now: TrustedNow,
         authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
     ) -> Result<(), SelfServiceError> {
+        self.check_trusted_now(now)?;
         self.staged
-            .expire(dispatch_authority, now_secs, authorized_signers)
+            .expire(dispatch_authority, now, authorized_signers)?;
+        self.record_trusted_now(now);
+        Ok(())
     }
 }
 
@@ -563,7 +642,9 @@ fn validate_staged_commit(
         || !staged
             .approval_pruning_events()
             .starts_with(existing.approval_pruning_events())
-        || (staged.approval_pruning_events().len() == existing.approval_pruning_events().len()
+        || staged.approval_pruning_seq() < existing.approval_pruning_seq()
+        || staged.approval_pruning_overflow_count() < existing.approval_pruning_overflow_count()
+        || (staged.approval_pruning_seq() == existing.approval_pruning_seq()
             && !staged.approvals().starts_with(existing.approvals()))
         || (existing.restart_required_effective() && !staged.restart_required_effective())
         || staged.restart_unknown_cycles() < existing.restart_unknown_cycles()
@@ -683,8 +764,8 @@ impl PortalRequestRepository {
             .saturating_mul(self.limits.max_retired_per_tenant)
     }
 
-    /// Return the highest trusted wall-clock timestamp observed by repository pruning or
-    /// tombstone reclamation operations.
+    /// Return the highest trusted wall-clock timestamp observed by repository lifecycle, pruning,
+    /// or tombstone reclamation operations.
     #[must_use]
     pub const fn last_trusted_now_secs(&self) -> Option<i64> {
         self.last_trusted_now_secs
@@ -891,11 +972,14 @@ impl PortalRequestRepository {
         let existing = self.get(tenant_id, request_id)?;
         let mut staged = existing.clone();
 
-        let output = {
+        let (output, observed_now_secs) = {
             let mut txn = PortalRequestTxn {
                 staged: &mut staged,
+                clock_floor_secs: self.last_trusted_now_secs,
+                max_observed_now_secs: None,
             };
-            update(&mut txn)?
+            let output = update(&mut txn)?;
+            (output, txn.max_observed_now_secs)
         };
 
         validate_staged_commit(existing, &staged, tenant_id, request_id)?;
@@ -906,6 +990,12 @@ impl PortalRequestRepository {
             .and_then(|partition| partition.get_mut(request_id))
             .ok_or(SelfServiceError::NotFound)?;
         *slot = staged;
+        if let Some(observed_now) = observed_now_secs {
+            self.last_trusted_now_secs = Some(
+                self.last_trusted_now_secs
+                    .map_or(observed_now, |prev| prev.max(observed_now)),
+            );
+        }
         Ok(output)
     }
 
@@ -1015,12 +1105,19 @@ impl PortalRequestRepository {
         Ok(summaries)
     }
 
-    /// Expire all overdue pre-execution requests in `tenant_id` at `now_secs`.
+    /// Expire all overdue pre-execution and `Downloading` requests in `tenant_id` at trusted wall
+    /// clock `now`.
+    ///
+    /// A request is eligible for expiration when in `Requested`, `AwaitingApproval`, `Approved`,
+    /// or `Scheduled` with `now.secs() >= expires_at_secs`, or when in `Downloading` with
+    /// `now.secs() >= min(active_permit_expires_at_secs, expires_at_secs)`. Requests already in
+    /// `Installing`, `RestartRequired`, or `Unknown` are left untouched for completion or
+    /// [`Self::reconcile_abandoned_execution`].
     ///
     /// Verifies that `dispatch_authority` is uniquely enrolled in `authorized_signers` for
-    /// [`SelfServiceSignerPurpose::ExecutionDispatchAuthority`] within `tenant_id` and checks
-    /// partition ownership invariants across the entire tenant partition fail-closed before
-    /// committing any transition.
+    /// [`SelfServiceSignerPurpose::ExecutionDispatchAuthority`] within `tenant_id`, rejects
+    /// trusted-clock rollback before any mutation, and checks partition ownership invariants
+    /// across the entire tenant partition fail-closed before committing any transition.
     ///
     /// Per-request transition errors (such as a timestamp regression on an individual record) are
     /// isolated in [`BatchRecoveryReport::failures`] so one non-recoverable request cannot block
@@ -1029,13 +1126,14 @@ impl PortalRequestRepository {
     /// # Errors
     ///
     /// Returns [`SelfServiceError::UnauthorizedSigner`] if `dispatch_authority` is unauthorized,
-    /// or [`SelfServiceError::OwnershipInvariantViolation`] if partition ownership invariants
-    /// fail.
+    /// [`SelfServiceError::InvalidField`] (`repository.clock_rollback`) if `now` rolls back below
+    /// the last observed trusted timestamp, or [`SelfServiceError::OwnershipInvariantViolation`]
+    /// if partition ownership invariants fail.
     pub fn expire_overdue(
         &mut self,
         tenant_id: &TenantId,
         dispatch_authority: AuthenticatedCaller<'_>,
-        now_secs: i64,
+        now: TrustedNow,
         authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
     ) -> Result<BatchRecoveryReport, SelfServiceError> {
         let _ = lookup_authorized_signer(
@@ -1044,7 +1142,9 @@ impl PortalRequestRepository {
             SelfServiceSignerPurpose::ExecutionDispatchAuthority,
             authorized_signers,
         )?;
+        let now_secs = self.check_trusted_now_not_rolled_back(now)?;
         let Some(partition) = self.by_tenant.get(tenant_id) else {
+            self.last_trusted_now_secs = Some(now_secs);
             return Ok(BatchRecoveryReport::default());
         };
         for (stored_id, request) in partition {
@@ -1055,17 +1155,18 @@ impl PortalRequestRepository {
         let mut staged_updates = Vec::new();
         let mut failures = Vec::new();
         for (stored_id, request) in partition {
-            let pre_execution = matches!(
+            let expirable = matches!(
                 request.state(),
                 PortalRequestState::Requested
                     | PortalRequestState::AwaitingApproval
                     | PortalRequestState::Approved
                     | PortalRequestState::Scheduled
+                    | PortalRequestState::Downloading
             );
-            if pre_execution && now_secs >= request.expires_at_secs() {
+            if expirable && now_secs >= request.effective_expire_at_secs() {
                 let mut staged = request.clone();
                 match staged
-                    .expire(dispatch_authority, now_secs, authorized_signers)
+                    .expire(dispatch_authority, now, authorized_signers)
                     .and_then(|()| validate_staged_commit(request, &staged, tenant_id, stored_id))
                 {
                     Ok(()) => staged_updates.push((stored_id.clone(), staged)),
@@ -1083,6 +1184,7 @@ impl PortalRequestRepository {
                 let _ = partition_mut.insert(request_id, staged);
             }
         }
+        self.last_trusted_now_secs = Some(now_secs);
         Ok(BatchRecoveryReport {
             transitioned_request_ids,
             failures,
@@ -1091,28 +1193,29 @@ impl PortalRequestRepository {
 
     /// Reconcile stale in-flight or uncertain execution requests in `tenant_id` (`Downloading`,
     /// `Installing`, `RestartRequired`, or `Unknown` with `updated_at_secs <= stale_before_secs`)
-    /// into [`PortalRequestState::Failed`] so abandoned executions cannot permanently pin
-    /// per-user, per-tenant, or global retained-request quotas and can subsequently be reclaimed
-    /// via [`PortalRequestRepository::prune_terminal_before`].
+    /// into [`PortalRequestState::Failed`] at trusted wall clock `now` so abandoned executions
+    /// cannot permanently pin per-user, per-tenant, or global retained-request quotas and can
+    /// subsequently be reclaimed via [`PortalRequestRepository::prune_terminal_before`].
     ///
     /// Verifies that `dispatch_authority` is uniquely enrolled in `authorized_signers` for
-    /// [`SelfServiceSignerPurpose::ExecutionDispatchAuthority`] within `tenant_id` and checks
-    /// partition ownership invariants across the entire tenant partition fail-closed before
-    /// committing any transition. Per-request transition errors are isolated in
-    /// [`BatchRecoveryReport::failures`] so one non-recoverable request cannot block recovery of
-    /// healthy stale requests in the same tenant.
+    /// [`SelfServiceSignerPurpose::ExecutionDispatchAuthority`] within `tenant_id`, rejects
+    /// trusted-clock rollback before any mutation, and checks partition ownership invariants
+    /// across the entire tenant partition fail-closed before committing any transition.
+    /// Per-request transition errors are isolated in [`BatchRecoveryReport::failures`] so one
+    /// non-recoverable request cannot block recovery of healthy stale requests in the same tenant.
     ///
     /// # Errors
     ///
     /// Returns [`SelfServiceError::UnauthorizedSigner`] if `dispatch_authority` is unauthorized,
-    /// [`SelfServiceError::InvalidField`] if `stale_before_secs > now_secs`, or
+    /// [`SelfServiceError::InvalidField`] if `now` rolls back below the last observed trusted
+    /// timestamp or `stale_before_secs > now.secs()`, or
     /// [`SelfServiceError::OwnershipInvariantViolation`] if partition ownership invariants fail.
     pub fn reconcile_abandoned_execution(
         &mut self,
         tenant_id: &TenantId,
         dispatch_authority: AuthenticatedCaller<'_>,
         stale_before_secs: i64,
-        now_secs: i64,
+        now: TrustedNow,
         authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
     ) -> Result<BatchRecoveryReport, SelfServiceError> {
         let _ = lookup_authorized_signer(
@@ -1121,12 +1224,14 @@ impl PortalRequestRepository {
             SelfServiceSignerPurpose::ExecutionDispatchAuthority,
             authorized_signers,
         )?;
+        let now_secs = self.check_trusted_now_not_rolled_back(now)?;
         if stale_before_secs > now_secs {
             return Err(SelfServiceError::InvalidField {
                 field: "repository.stale_before_secs",
             });
         }
         let Some(partition) = self.by_tenant.get(tenant_id) else {
+            self.last_trusted_now_secs = Some(now_secs);
             return Ok(BatchRecoveryReport::default());
         };
         for (stored_id, request) in partition {
@@ -1151,7 +1256,7 @@ impl PortalRequestRepository {
             if in_flight && request.updated_at_secs() <= stale_before_secs {
                 let mut staged = request.clone();
                 match staged
-                    .fail(authority, None, now_secs)
+                    .fail(authority, None, now)
                     .and_then(|()| validate_staged_commit(request, &staged, tenant_id, stored_id))
                 {
                     Ok(()) => staged_updates.push((stored_id.clone(), staged)),
@@ -1169,6 +1274,7 @@ impl PortalRequestRepository {
                 let _ = partition_mut.insert(request_id, staged);
             }
         }
+        self.last_trusted_now_secs = Some(now_secs);
         Ok(BatchRecoveryReport {
             transitioned_request_ids,
             failures,
@@ -1444,6 +1550,18 @@ mod tests {
 
     type UnitResult = Result<(), Box<dyn std::error::Error>>;
 
+    struct RepoUnitClock(i64);
+
+    impl crate::crypto::TrustedTimeSource for RepoUnitClock {
+        fn now_secs(&self) -> Result<i64, SelfServiceError> {
+            Ok(self.0)
+        }
+    }
+
+    fn repo_now(secs: i64) -> Result<TrustedNow, SelfServiceError> {
+        TrustedNow::sample(&RepoUnitClock(secs))
+    }
+
     fn build_request(
         tenant_id: TenantId,
         user_id: PrincipalId,
@@ -1497,7 +1615,7 @@ mod tests {
             &session,
             &item,
             &[asgn],
-            1_000,
+            repo_now(1_000)?,
             600,
         )?)
     }
@@ -1571,12 +1689,13 @@ mod tests {
         }
         let approver_caller = AuthenticatedCaller::authenticate(&UnitTransportAuth, &approver)?;
         let dispatcher_caller = AuthenticatedCaller::authenticate(&UnitTransportAuth, &dispatcher)?;
+        let now_2000 = repo_now(2_000)?;
         assert_eq!(
             repo_bad_tenant.list_pending_approvals(&tenant_a, approver_caller, &signers),
             Err(SelfServiceError::OwnershipInvariantViolation)
         );
         assert_eq!(
-            repo_bad_tenant.expire_overdue(&tenant_a, dispatcher_caller, 2_000, &signers),
+            repo_bad_tenant.expire_overdue(&tenant_a, dispatcher_caller, now_2000, &signers),
             Err(SelfServiceError::OwnershipInvariantViolation)
         );
         assert_eq!(
@@ -1584,18 +1703,11 @@ mod tests {
                 &tenant_a,
                 dispatcher_caller,
                 1_500,
-                2_000,
+                now_2000,
                 &signers,
             ),
             Err(SelfServiceError::OwnershipInvariantViolation)
         );
-        struct UnitClock(i64);
-        impl crate::crypto::TrustedTimeSource for UnitClock {
-            fn now_secs(&self) -> Result<i64, SelfServiceError> {
-                Ok(self.0)
-            }
-        }
-        let now_2000 = TrustedNow::sample(&UnitClock(2_000))?;
         assert_eq!(
             repo_bad_tenant.prune_terminal_before(
                 &tenant_a,
@@ -1629,7 +1741,7 @@ mod tests {
             Err(SelfServiceError::OwnershipInvariantViolation)
         );
         assert_eq!(
-            repo_bad_id.expire_overdue(&tenant_a, dispatcher_caller, 2_000, &signers),
+            repo_bad_id.expire_overdue(&tenant_a, dispatcher_caller, now_2000, &signers),
             Err(SelfServiceError::OwnershipInvariantViolation)
         );
         assert_eq!(
@@ -1637,7 +1749,7 @@ mod tests {
                 &tenant_a,
                 dispatcher_caller,
                 1_500,
-                2_000,
+                now_2000,
                 &signers,
             ),
             Err(SelfServiceError::OwnershipInvariantViolation)
@@ -1816,7 +1928,7 @@ mod tests {
             &sess_a,
             &item_a,
             std::slice::from_ref(&asgn_a),
-            1_000,
+            repo_now(1_000)?,
             600,
         )?;
         // No-op commit succeeds.
@@ -1848,7 +1960,7 @@ mod tests {
             &rebound_dev_session,
             &item_a,
             std::slice::from_ref(&asgn_a),
-            1_000,
+            repo_now(1_000)?,
             600,
         )?;
         assert_eq!(
@@ -1863,7 +1975,7 @@ mod tests {
             &sess_a,
             &rebound_item,
             std::slice::from_ref(&rebound_asgn),
-            1_000,
+            repo_now(1_000)?,
             600,
         )?;
         assert_eq!(
@@ -1887,7 +1999,7 @@ mod tests {
         let runner_caller = AuthenticatedCaller::authenticate(&UnitTransportAuth, &runner)?;
 
         let mut awaiting = base.clone();
-        let _ = awaiting.route_approval(dispatch_caller, 1_010, &signers)?;
+        let _ = awaiting.route_approval(dispatch_caller, repo_now(1_010)?, &signers)?;
         // Rolling back awaiting -> base regresses updated_at_secs and transitions prefix.
         assert_eq!(
             validate_staged_commit(&awaiting, &base, &tenant_a, "req-1"),
@@ -1930,7 +2042,7 @@ mod tests {
             &sess_a,
             &item_a,
             std::slice::from_ref(&asgn_a),
-            1_010,
+            repo_now(1_010)?,
             &crypto,
             &signers,
         )?;
@@ -1945,7 +2057,7 @@ mod tests {
         let mut after_prune = with_one_approval.clone();
         let pruned = after_prune.prune_revoked_approvals(
             dispatch_caller,
-            1_010,
+            repo_now(1_010)?,
             &crypto,
             signers_without_approver1,
         )?;
@@ -1953,6 +2065,21 @@ mod tests {
         validate_staged_commit(&with_one_approval, &after_prune, &tenant_a, "req-1")?;
         assert_eq!(
             validate_staged_commit(&after_prune, &with_one_approval, &tenant_a, "req-1"),
+            Err(SelfServiceError::OwnershipInvariantViolation)
+        );
+        // Isolated approval_pruning_seq and approval_pruning_overflow_count regression checks.
+        let mut seq_advanced = after_prune.clone();
+        seq_advanced.test_set_approval_pruning_seq(2);
+        validate_staged_commit(&after_prune, &seq_advanced, &tenant_a, "req-1")?;
+        assert_eq!(
+            validate_staged_commit(&seq_advanced, &after_prune, &tenant_a, "req-1"),
+            Err(SelfServiceError::OwnershipInvariantViolation)
+        );
+        let mut overflow_advanced = after_prune.clone();
+        overflow_advanced.test_set_approval_pruning_overflow_count(1);
+        validate_staged_commit(&after_prune, &overflow_advanced, &tenant_a, "req-1")?;
+        assert_eq!(
+            validate_staged_commit(&overflow_advanced, &after_prune, &tenant_a, "req-1"),
             Err(SelfServiceError::OwnershipInvariantViolation)
         );
 
@@ -1963,10 +2090,10 @@ mod tests {
                 caller: dispatch_caller,
                 authorized_signers: &signers,
             },
-            1_020,
+            repo_now(1_020)?,
         )?;
         let mut expired = awaiting.clone();
-        expired.expire(dispatch_caller, 1_600, &signers)?;
+        expired.expire(dispatch_caller, repo_now(1_600)?, &signers)?;
         assert_eq!(
             validate_staged_commit(&canceled, &expired, &tenant_a, "req-1"),
             Err(SelfServiceError::OwnershipInvariantViolation)
@@ -2009,7 +2136,7 @@ mod tests {
             &sess_a,
             &item_a,
             std::slice::from_ref(&asgn_a),
-            1_015,
+            repo_now(1_015)?,
             &crypto,
             &signers,
         )?;
@@ -2019,7 +2146,7 @@ mod tests {
             &sess_a,
             &item_a,
             std::slice::from_ref(&asgn_a),
-            1_020,
+            repo_now(1_020)?,
             120,
             &crypto,
             &signers,
@@ -2029,7 +2156,7 @@ mod tests {
             runner_caller,
             &permit,
             item_a.content_digest,
-            1_025,
+            repo_now(1_025)?,
             &signers,
         )?;
         // Rolling back Installing -> Downloading fails (consumed permit / active permit / transitions).
@@ -2043,7 +2170,7 @@ mod tests {
                 caller: dispatch_caller,
                 authorized_signers: &signers,
             },
-            1_030,
+            repo_now(1_030)?,
         )?;
         // Rolling back RestartRequired -> Installing fails (restart latch + transitions).
         assert_eq!(
@@ -2078,13 +2205,13 @@ mod tests {
         // Monotonic restart_unknown_cycles: advancing 0 -> 1 via Unknown -> RestartRequired
         // succeeds, while regressing 1 -> 0 alone fails.
         let mut cycled_restart = restart_req.clone();
-        cycled_restart.mark_unknown(dispatch_caller, 1_035, &signers)?;
+        cycled_restart.mark_unknown(dispatch_caller, repo_now(1_035)?, &signers)?;
         cycled_restart.mark_restart_required(
             ExecutionActionAuthority::DispatchAuthority {
                 caller: dispatch_caller,
                 authorized_signers: &signers,
             },
-            1_040,
+            repo_now(1_040)?,
         )?;
         assert_eq!(restart_req.restart_unknown_cycles(), 0);
         assert_eq!(cycled_restart.restart_unknown_cycles(), 1);
@@ -2168,12 +2295,6 @@ mod tests {
                 proof: &'a Self::Proof,
             ) -> Result<&'a PrincipalId, SelfServiceError> {
                 Ok(proof)
-            }
-        }
-        struct UnitClock(i64);
-        impl crate::crypto::TrustedTimeSource for UnitClock {
-            fn now_secs(&self) -> Result<i64, SelfServiceError> {
-                Ok(self.0)
             }
         }
         let dispatch_caller = AuthenticatedCaller::authenticate(&UnitTransportAuth, &dispatcher)?;
@@ -2272,6 +2393,7 @@ mod tests {
             max_retired_per_tenant: 3,
             max_total_retired_request_ids: 6,
         })?;
+        let now_1010 = repo_now(1_010)?;
         for (tenant, req_id) in [
             (&tenant_a, "req-ret-a1"),
             (&tenant_a, "req-ret-a2"),
@@ -2285,13 +2407,12 @@ mod tests {
                         caller: dispatch_caller,
                         authorized_signers: &signers,
                     },
-                    1_010,
+                    now_1010,
                 )
             })?;
         }
         assert_eq!(repo.tracked_tenant_len(), 2);
         assert_eq!(repo.reserved_retired_capacity(), 6);
-        let now_1010 = TrustedNow::sample(&UnitClock(1_010))?;
         let pruned_a =
             repo.prune_terminal_before(&tenant_a, dispatch_caller, 1_010, now_1010, &signers)?;
         assert_eq!(pruned_a.len(), 2);
@@ -2314,6 +2435,7 @@ mod tests {
         // Corrupted global retired count reaching max_total_retired_request_ids fails closed
         // atomically on prune, and remaining_global_capacity < remaining_tenant_capacity truncates
         // deterministically without exceeding the global ceiling.
+        let now_1020 = repo_now(1_020)?;
         let mut global_cap_zero = repo.clone();
         global_cap_zero.update_request(&tenant_a, "req-ret-a3", |txn| {
             txn.cancel(
@@ -2321,11 +2443,10 @@ mod tests {
                     caller: dispatch_caller,
                     authorized_signers: &signers,
                 },
-                1_020,
+                now_1020,
             )
         })?;
         global_cap_zero.total_retired_count = global_cap_zero.limits.max_total_retired_request_ids;
-        let now_1020 = TrustedNow::sample(&UnitClock(1_020))?;
         assert_eq!(
             global_cap_zero.prune_terminal_before(
                 &tenant_a,
@@ -2340,7 +2461,7 @@ mod tests {
             })
         );
         assert_eq!(global_cap_zero.total_len(), 1);
-        assert_eq!(global_cap_zero.last_trusted_now_secs(), Some(1_010));
+        assert_eq!(global_cap_zero.last_trusted_now_secs(), Some(1_020));
 
         let mut global_cap_trunc = repo.clone();
         let active_a4 = build_request(tenant_a.clone(), alice.clone(), "req-ret-a4")?;
@@ -2353,7 +2474,7 @@ mod tests {
                         caller: dispatch_caller,
                         authorized_signers: &signers,
                     },
-                    1_020,
+                    now_1020,
                 )
             })?;
         }
@@ -2387,7 +2508,7 @@ mod tests {
                     caller: dispatch_caller,
                     authorized_signers: &signers,
                 },
-                1_020,
+                now_1020,
             )
         })?;
         assert_eq!(
@@ -2396,7 +2517,7 @@ mod tests {
         );
         assert_eq!(corrupted.total_len(), 2);
         assert_eq!(corrupted.total_retired_len(), 3);
-        assert_eq!(corrupted.last_trusted_now_secs(), Some(1_010));
+        assert_eq!(corrupted.last_trusted_now_secs(), Some(1_020));
 
         Ok(())
     }

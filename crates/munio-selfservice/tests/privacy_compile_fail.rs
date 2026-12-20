@@ -728,7 +728,11 @@ pub fn forge<'a>() -> AuthenticatedCaller<'a> {
 use munio_selfservice::PortalRequestTxn;
 
 pub fn forge<'a>() -> PortalRequestTxn<'a> {
-    PortalRequestTxn { staged: loop {} }
+    PortalRequestTxn {
+        staged: loop {},
+        clock_floor_secs: None,
+        max_observed_now_secs: None,
+    }
 }
 "#,
         ),

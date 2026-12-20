@@ -10,10 +10,12 @@
 //! anti-rollback generations per session, and unconditionally refuse initiating new installations.
 
 use alloc::borrow::ToOwned;
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use munio_contracts::digest::Sha256Digest;
@@ -24,7 +26,7 @@ use munio_crypto::registry::PolicyDecision;
 use munio_crypto::verify::CoSignatureEnvelope;
 
 use crate::crypto::{
-    AuthorizedSelfServiceSigner, SelfServiceCryptoContext, SelfServiceSignerPurpose,
+    AuthorizedSelfServiceSigner, SelfServiceCryptoContext, SelfServiceSignerPurpose, TrustedNow,
     verify_selfservice_envelope,
 };
 use crate::entitlement::PortalCatalogEntry;
@@ -130,7 +132,7 @@ pub struct SessionCacheLimits {
     /// (`1..=MAX_DEVICE_GENERATION_FLOORS`).
     pub max_device_generation_floors: usize,
     /// Maximum per-device anti-rollback generation floors permitted for any single tenant
-    /// (`1..=max_device_generation_floors`).
+    /// (`1..=MAX_DEVICE_GENERATION_FLOORS_PER_TENANT.min(max_device_generation_floors)`).
     pub max_device_generation_floors_per_tenant: usize,
     /// Maximum distinct hydrated tenants tracked over the lifetime of the store
     /// (`1..=MAX_HYDRATED_TENANTS`).
@@ -176,6 +178,8 @@ impl SessionCacheLimits {
             });
         }
         if self.max_device_generation_floors_per_tenant == 0
+            || self.max_device_generation_floors_per_tenant
+                > MAX_DEVICE_GENERATION_FLOORS_PER_TENANT
             || self.max_device_generation_floors_per_tenant > self.max_device_generation_floors
         {
             return Err(SelfServiceError::InvalidField {
@@ -1259,6 +1263,46 @@ impl PendingCacheAdmission {
     }
 }
 
+/// Error returned when committing, persisting, or abandoning a [`PendingCacheAdmission`] fails
+/// without consuming the tenant's in-flight reservation, returning the unconsumed token so the
+/// caller can explicitly abandon or inspect it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PendingCacheAdmissionError {
+    /// Underlying validation, compare-and-swap, or persistence error.
+    pub error: SelfServiceError,
+    /// Unconsumed [`PendingCacheAdmission`] token returned to the caller (boxed to keep `Result`
+    /// error frames compact).
+    pub pending: Box<PendingCacheAdmission>,
+}
+
+impl PendingCacheAdmissionError {
+    fn new(error: SelfServiceError, pending: PendingCacheAdmission) -> Self {
+        Self {
+            error,
+            pending: Box::new(pending),
+        }
+    }
+
+    /// Consume this error and return the underlying [`SelfServiceError`] alongside the unboxed
+    /// [`PendingCacheAdmission`] token.
+    #[must_use]
+    pub fn into_parts(self) -> (SelfServiceError, PendingCacheAdmission) {
+        (self.error, *self.pending)
+    }
+}
+
+impl fmt::Display for PendingCacheAdmissionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl core::error::Error for PendingCacheAdmissionError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingAdmissionReservation {
     expected_prior_checkpoint_generation: u64,
@@ -1326,6 +1370,7 @@ pub struct SessionCacheStore {
     hydrated_checkpoint_generations: BTreeMap<TenantId, u64>,
     hydrated_checkpoint_digests: BTreeMap<TenantId, Sha256Digest>,
     pending_admissions: BTreeMap<TenantId, PendingAdmissionReservation>,
+    last_trusted_now_secs: Option<i64>,
     require_floor_hydration: bool,
 }
 
@@ -1352,6 +1397,7 @@ impl SessionCacheStore {
             hydrated_checkpoint_generations: BTreeMap::new(),
             hydrated_checkpoint_digests: BTreeMap::new(),
             pending_admissions: BTreeMap::new(),
+            last_trusted_now_secs: None,
             require_floor_hydration: true,
         }
     }
@@ -1372,6 +1418,7 @@ impl SessionCacheStore {
             hydrated_checkpoint_generations: BTreeMap::new(),
             hydrated_checkpoint_digests: BTreeMap::new(),
             pending_admissions: BTreeMap::new(),
+            last_trusted_now_secs: None,
             require_floor_hydration: true,
         })
     }
@@ -1397,6 +1444,7 @@ impl SessionCacheStore {
             hydrated_checkpoint_generations: BTreeMap::new(),
             hydrated_checkpoint_digests: BTreeMap::new(),
             pending_admissions: BTreeMap::new(),
+            last_trusted_now_secs: None,
             require_floor_hydration: false,
         }
     }
@@ -1420,12 +1468,13 @@ impl SessionCacheStore {
             hydrated_checkpoint_generations: BTreeMap::new(),
             hydrated_checkpoint_digests: BTreeMap::new(),
             pending_admissions: BTreeMap::new(),
+            last_trusted_now_secs: None,
             require_floor_hydration: false,
         })
     }
 
     /// Create a restart-safe session cache store (enforcing floor hydration) pre-hydrated with
-    /// `checkpoint` verified against `anchor` at `now_secs`.
+    /// `checkpoint` verified against `anchor` at `now`.
     ///
     /// # Errors
     ///
@@ -1433,11 +1482,37 @@ impl SessionCacheStore {
     pub fn from_hydrated_checkpoint(
         checkpoint: &VerifiedCacheFloorCheckpoint,
         anchor: &TrustedCheckpointAnchor,
-        now_secs: i64,
+        now: TrustedNow,
     ) -> Result<Self, SelfServiceError> {
         let mut store = Self::new();
-        store.hydrate_floor_checkpoint(checkpoint, anchor, now_secs)?;
+        store.hydrate_floor_checkpoint(checkpoint, anchor, now)?;
         Ok(store)
+    }
+
+    /// Return the highest trusted wall-clock timestamp observed by this store, if any.
+    #[must_use]
+    pub const fn last_trusted_now_secs(&self) -> Option<i64> {
+        self.last_trusted_now_secs
+    }
+
+    fn check_trusted_now_not_rolled_back(&self, now: TrustedNow) -> Result<i64, SelfServiceError> {
+        let now_secs = now.secs();
+        if self
+            .last_trusted_now_secs
+            .is_some_and(|prev| now_secs < prev)
+        {
+            return Err(SelfServiceError::InvalidField {
+                field: "session_cache_store.clock_rollback",
+            });
+        }
+        Ok(now_secs)
+    }
+
+    fn advance_trusted_now(&mut self, now_secs: i64) {
+        self.last_trusted_now_secs = Some(
+            self.last_trusted_now_secs
+                .map_or(now_secs, |prev| prev.max(now_secs)),
+        );
     }
 
     /// Return whether `tenant_id` has hydrated at least one authenticated floor checkpoint.
@@ -1532,17 +1607,20 @@ impl SessionCacheStore {
     /// Export a canonical, tenant-scoped [`CacheFloorCheckpoint`] capturing all unexpired
     /// per-device anti-rollback generation floors for durable signed persistence across restarts.
     ///
+    /// Rejects wall-clock regression (`now.secs() < last_trusted_now_secs`) before filtering floors.
+    ///
     /// # Errors
     ///
-    /// Returns [`SelfServiceError::InvalidField`] if `checkpoint_generation == 0` or canonical
-    /// encoding/digest errors.
+    /// Returns [`SelfServiceError::InvalidField`] if `now` regresses behind the store's trusted
+    /// clock high-water mark or `checkpoint_generation == 0`, or canonical encoding/digest errors.
     pub fn export_floor_checkpoint(
         &self,
         tenant_id: &TenantId,
         publisher: PrincipalId,
         checkpoint_generation: u64,
-        now_secs: i64,
+        now: TrustedNow,
     ) -> Result<CacheFloorCheckpoint, SelfServiceError> {
+        let now_secs = self.check_trusted_now_not_rolled_back(now)?;
         if checkpoint_generation == 0 {
             return Err(SelfServiceError::InvalidField {
                 field: "cache_floor_checkpoint.checkpoint_generation",
@@ -1620,8 +1698,9 @@ impl SessionCacheStore {
         &mut self,
         checkpoint: &VerifiedCacheFloorCheckpoint,
         anchor: &TrustedCheckpointAnchor,
-        now_secs: i64,
+        now: TrustedNow,
     ) -> Result<(), SelfServiceError> {
+        let now_secs = self.check_trusted_now_not_rolled_back(now)?;
         let tenant_id = checkpoint.tenant_id();
         if tenant_id != anchor.tenant_id() {
             return Err(SelfServiceError::TenantMismatch);
@@ -1629,7 +1708,9 @@ impl SessionCacheStore {
         if self.pending_admissions.contains_key(tenant_id) {
             return Err(SelfServiceError::CacheRollbackDetected);
         }
-        self.apply_verified_floor_checkpoint(checkpoint, anchor, now_secs)
+        self.apply_verified_floor_checkpoint(checkpoint, anchor, now_secs)?;
+        self.advance_trusted_now(now_secs);
+        Ok(())
     }
 
     fn apply_verified_floor_checkpoint(
@@ -1802,8 +1883,9 @@ impl SessionCacheStore {
         &mut self,
         cache: VerifiedOfflineCatalogCache,
         checkpoint_publisher: PrincipalId,
-        now_secs: i64,
+        now: TrustedNow,
     ) -> Result<PendingCacheAdmission, SelfServiceError> {
+        let now_secs = self.check_trusted_now_not_rolled_back(now)?;
         let tenant_id = cache.tenant_id();
         if self.require_floor_hydration
             && !self.hydrated_checkpoint_generations.contains_key(tenant_id)
@@ -1887,6 +1969,7 @@ impl SessionCacheStore {
                 staged_checkpoint_digest: checkpoint_digest,
             },
         );
+        self.advance_trusted_now(now_secs);
 
         Ok(PendingCacheAdmission {
             store_instance_id: self.store_instance_id,
@@ -1900,31 +1983,42 @@ impl SessionCacheStore {
     /// Atomically compare-and-swap a signed successor checkpoint into `anchor_store` and commit
     /// `pending` into this store on success.
     ///
-    /// Validates all store-side commit preconditions before invoking
-    /// [`CheckpointAnchorStore::compare_and_swap_checkpoint`] so invalid or stale admissions never
-    /// mutate durable state. If `anchor_store` rejects the compare-and-swap (for example because a
-    /// sibling replica committed a conflicting successor at the same checkpoint generation), the
-    /// tenant's in-flight reservation remains locked until reconciled via
-    /// [`SessionCacheStore::recover_pending_put`].
+    /// Validates all store-side commit preconditions (including monotonic trusted clock guard)
+    /// before invoking [`CheckpointAnchorStore::compare_and_swap_checkpoint`] so invalid or stale
+    /// admissions never mutate durable state. On any error, the tenant's in-flight reservation
+    /// remains locked and the unconsumed [`PendingCacheAdmission`] token is returned inside
+    /// [`PendingCacheAdmissionError`] so callers can explicitly abandon (after proving the prior
+    /// durable anchor is unchanged) or reconcile via [`SessionCacheStore::recover_pending_put`].
     ///
     /// # Errors
     ///
-    /// Returns [`SelfServiceError`] if store-side preconditions fail, `anchor_store` rejects the
-    /// compare-and-swap, or the returned anchor does not prove exact durable persistence of
-    /// `pending.checkpoint`.
+    /// Returns [`PendingCacheAdmissionError`] carrying the underlying [`SelfServiceError`] and
+    /// unconsumed `pending` token if clock rollback or store-side preconditions fail,
+    /// `anchor_store` rejects the compare-and-swap, or the returned anchor does not prove exact
+    /// durable persistence of `pending.checkpoint`.
     pub fn persist_and_commit_put<S: CheckpointAnchorStore + ?Sized>(
         &mut self,
         pending: PendingCacheAdmission,
         checkpoint: &VerifiedCacheFloorCheckpoint,
         anchor_store: &mut S,
-        now_secs: i64,
-    ) -> Result<TrustedCheckpointAnchor, SelfServiceError> {
-        let _ = self.validate_staged_admission_before_persist(&pending, checkpoint, now_secs)?;
-        let anchor = anchor_store.compare_and_swap_checkpoint(
-            pending.expected_prior_checkpoint_coordinate(),
-            checkpoint,
-        )?;
-        self.commit_put(pending, checkpoint, &anchor, now_secs)?;
+        now: TrustedNow,
+    ) -> Result<TrustedCheckpointAnchor, PendingCacheAdmissionError> {
+        let now_secs = match self.check_trusted_now_not_rolled_back(now) {
+            Ok(ts) => ts,
+            Err(error) => return Err(PendingCacheAdmissionError::new(error, pending)),
+        };
+        if let Err(error) =
+            self.validate_staged_admission_before_persist(&pending, checkpoint, now_secs)
+        {
+            return Err(PendingCacheAdmissionError::new(error, pending));
+        }
+        let anchor = match anchor_store
+            .compare_and_swap_checkpoint(pending.expected_prior_checkpoint_coordinate(), checkpoint)
+        {
+            Ok(anchor) => anchor,
+            Err(error) => return Err(PendingCacheAdmissionError::new(error, pending)),
+        };
+        self.commit_put(pending, checkpoint, &anchor, now)?;
         Ok(anchor)
     }
 
@@ -1934,50 +2028,53 @@ impl SessionCacheStore {
     /// compare-and-swap alongside a matching [`TrustedCheckpointAnchor::ExactCheckpoint`].
     ///
     /// Enforces (before mutating any store state):
-    /// 1. `pending` was prepared on this exact [`SessionCacheStore`] instance and matches the
+    /// 1. Non-regressing trusted wall-clock sample (`now.secs() >= last_trusted_now_secs`).
+    /// 2. `pending` was prepared on this exact [`SessionCacheStore`] instance and matches the
     ///    tenant's active in-flight reservation.
-    /// 2. Exact tenant binding across `pending`, `checkpoint`, and `anchor`.
-    /// 3. `checkpoint` exactly matches `pending.checkpoint` (generation, publisher, timestamp,
+    /// 3. Exact tenant binding across `pending`, `checkpoint`, and `anchor`.
+    /// 4. `checkpoint` exactly matches `pending.checkpoint` (generation, publisher, timestamp,
     ///    canonical floor set, and MCJ-1 digest).
-    /// 4. `anchor` is [`TrustedCheckpointAnchor::ExactCheckpoint`] matching the exact generation
+    /// 5. `anchor` is [`TrustedCheckpointAnchor::ExactCheckpoint`] matching the exact generation
     ///    and digest of `pending.checkpoint` ([`TrustedCheckpointAnchor::MinimumGeneration`] is
     ///    rejected fail-closed so only exact durable persistence proofs can commit an admission).
-    /// 5. Checkpoint and snapshot freshness at `now_secs` (`checkpoint.captured_at_secs() <= now_secs`,
-    ///    checkpoint age `<= MAX_CHECKPOINT_AGE_SECS`, `cache.captured_at_secs() <= now_secs`, and
-    ///    `now_secs < cache.expires_at_secs()`).
-    /// 6. Re-verified strict per-device generation monotonicity and atomic capacity bounds
+    /// 6. Checkpoint and snapshot freshness at `now` (`checkpoint.captured_at_secs() <= now.secs()`,
+    ///    checkpoint age `<= MAX_CHECKPOINT_AGE_SECS`, `cache.captured_at_secs() <= now.secs()`,
+    ///    and `now.secs() < cache.expires_at_secs()`).
+    /// 7. Re-verified strict per-device generation monotonicity and atomic capacity bounds
     ///    ([`MAX_HYDRATED_TENANTS`], [`MAX_CACHED_SESSIONS`], [`MAX_DEVICE_GENERATION_FLOORS`]).
     ///
-    /// On error, the tenant's in-flight reservation stays locked until explicitly reconciled via
+    /// On error, the tenant's in-flight reservation stays locked and the unconsumed `pending`
+    /// token is returned in [`PendingCacheAdmissionError`] so callers can abandon (if the prior
+    /// durable anchor is proven unchanged) or reconcile via
     /// [`SessionCacheStore::recover_pending_put`].
     ///
     /// # Errors
     ///
-    /// Returns [`SelfServiceError::TenantMismatch`] if `checkpoint` or `anchor` belongs to a
-    /// different tenant, [`SelfServiceError::InvalidField`] if `now_secs` precedes the checkpoint
-    /// or snapshot capture timestamp, [`SelfServiceError::DeadlinePassed`] if the checkpoint age
-    /// exceeds [`MAX_CHECKPOINT_AGE_SECS`] or the snapshot has expired at `now_secs`,
-    /// [`SelfServiceError::CacheRollbackDetected`] if `pending` belongs to another store instance,
-    /// does not match the active reservation, `checkpoint` or `anchor` does not exactly prove
-    /// durable persistence of `pending.checkpoint`, or the snapshot generation no longer strictly
-    /// exceeds the effective floor, or [`SelfServiceError::CapacityExceeded`] if capacity bounds
-    /// would be exceeded.
+    /// Returns [`PendingCacheAdmissionError`] with the underlying [`SelfServiceError`] and
+    /// unconsumed `pending` token if validation, clock monotonicity, freshness, anchor matching,
+    /// or capacity bounds fail.
     pub fn commit_put(
         &mut self,
         pending: PendingCacheAdmission,
         checkpoint: &VerifiedCacheFloorCheckpoint,
         anchor: &TrustedCheckpointAnchor,
-        now_secs: i64,
-    ) -> Result<(), SelfServiceError> {
-        if pending.store_instance_id != self.store_instance_id {
-            return Err(SelfServiceError::CacheRollbackDetected);
-        }
-        let tenant_id = pending.cache.tenant_id();
-        if checkpoint.tenant_id() != tenant_id || anchor.tenant_id() != tenant_id {
-            return Err(SelfServiceError::TenantMismatch);
-        }
+        now: TrustedNow,
+    ) -> Result<(), PendingCacheAdmissionError> {
+        let now_secs = match self.check_trusted_now_not_rolled_back(now) {
+            Ok(ts) => ts,
+            Err(error) => return Err(PendingCacheAdmissionError::new(error, pending)),
+        };
         let expired_floors =
-            self.validate_staged_admission_before_persist(&pending, checkpoint, now_secs)?;
+            match self.validate_staged_admission_before_persist(&pending, checkpoint, now_secs) {
+                Ok(expired) => expired,
+                Err(error) => return Err(PendingCacheAdmissionError::new(error, pending)),
+            };
+        if anchor.tenant_id() != pending.cache.tenant_id() {
+            return Err(PendingCacheAdmissionError::new(
+                SelfServiceError::TenantMismatch,
+                pending,
+            ));
+        }
         match anchor {
             TrustedCheckpointAnchor::ExactCheckpoint {
                 expected_generation,
@@ -1987,11 +2084,17 @@ impl SessionCacheStore {
                 if *expected_generation != pending.checkpoint.checkpoint_generation()
                     || *expected_digest != pending.checkpoint.checkpoint_digest()
                 {
-                    return Err(SelfServiceError::CacheRollbackDetected);
+                    return Err(PendingCacheAdmissionError::new(
+                        SelfServiceError::CacheRollbackDetected,
+                        pending,
+                    ));
                 }
             }
             TrustedCheckpointAnchor::MinimumGeneration { .. } => {
-                return Err(SelfServiceError::CacheRollbackDetected);
+                return Err(PendingCacheAdmissionError::new(
+                    SelfServiceError::CacheRollbackDetected,
+                    pending,
+                ));
             }
         }
         for expired_key in expired_floors {
@@ -2014,6 +2117,7 @@ impl SessionCacheStore {
         let _ = self
             .hydrated_checkpoint_digests
             .insert(tenant_id, checkpoint.checkpoint_digest());
+        self.advance_trusted_now(now_secs);
         Ok(())
     }
 
@@ -2029,31 +2133,47 @@ impl SessionCacheStore {
     /// (for example because a sibling replica won the compare-and-swap), use
     /// [`SessionCacheStore::recover_pending_put`] instead.
     ///
+    /// On error, the unconsumed `pending` token is returned inside
+    /// [`PendingCacheAdmissionError`].
+    ///
     /// # Errors
     ///
-    /// Returns [`SelfServiceError::TenantMismatch`] if `durable_anchor` refers to a different
-    /// tenant, or [`SelfServiceError::CacheRollbackDetected`] if `pending` does not belong to this
-    /// store or active reservation, or if `durable_anchor` does not prove the prior durable state
-    /// is unchanged.
+    /// Returns [`PendingCacheAdmissionError`] with [`SelfServiceError::TenantMismatch`] if
+    /// `durable_anchor` refers to a different tenant, or
+    /// [`SelfServiceError::CacheRollbackDetected`] if `pending` does not belong to this store or
+    /// active reservation, or if `durable_anchor` does not prove the prior durable state is
+    /// unchanged.
     pub fn abandon_pending_put(
         &mut self,
         pending: PendingCacheAdmission,
         durable_anchor: Option<&TrustedCheckpointAnchor>,
-    ) -> Result<(), SelfServiceError> {
+    ) -> Result<(), PendingCacheAdmissionError> {
         if pending.store_instance_id != self.store_instance_id {
-            return Err(SelfServiceError::CacheRollbackDetected);
+            return Err(PendingCacheAdmissionError::new(
+                SelfServiceError::CacheRollbackDetected,
+                pending,
+            ));
         }
         let tenant_id = pending.cache.tenant_id();
         if let Some(anchor) = durable_anchor
             && anchor.tenant_id() != tenant_id
         {
-            return Err(SelfServiceError::TenantMismatch);
+            return Err(PendingCacheAdmissionError::new(
+                SelfServiceError::TenantMismatch,
+                pending,
+            ));
         }
         let Some(reservation) = self.pending_admissions.get(tenant_id) else {
-            return Err(SelfServiceError::CacheRollbackDetected);
+            return Err(PendingCacheAdmissionError::new(
+                SelfServiceError::CacheRollbackDetected,
+                pending,
+            ));
         };
         if reservation.staged_checkpoint_digest != pending.checkpoint.checkpoint_digest() {
-            return Err(SelfServiceError::CacheRollbackDetected);
+            return Err(PendingCacheAdmissionError::new(
+                SelfServiceError::CacheRollbackDetected,
+                pending,
+            ));
         }
         match (pending.expected_prior_checkpoint_digest, durable_anchor) {
             (
@@ -2066,7 +2186,12 @@ impl SessionCacheStore {
             ) if *expected_generation == pending.expected_prior_checkpoint_generation
                 && *expected_digest == expected_prior_digest => {}
             (None, None) => {}
-            _ => return Err(SelfServiceError::CacheRollbackDetected),
+            _ => {
+                return Err(PendingCacheAdmissionError::new(
+                    SelfServiceError::CacheRollbackDetected,
+                    pending,
+                ));
+            }
         }
         let _ = self.pending_admissions.remove(tenant_id);
         Ok(())
@@ -2075,26 +2200,31 @@ impl SessionCacheStore {
     /// Reconcile a tenant whose in-flight [`PendingCacheAdmission`] reservation is locked (for
     /// example after a compare-and-swap conflict or a failed/uncertain persistence attempt)
     /// against the authoritative durable checkpoint and its exact rollback-protected anchor at
-    /// `now_secs`.
+    /// `now`.
     ///
     /// Accepts two durable outcomes:
     /// 1. **Unchanged prior durable checkpoint:** `durable_checkpoint` and `durable_anchor`
     ///    (`ExactCheckpoint`) match the exact prior generation and digest recorded when the
-    ///    admission was prepared; releases the reservation without mutating floors.
+    ///    admission was prepared; releases the reservation without mutating floors or requiring
+    ///    [`MAX_CHECKPOINT_AGE_SECS`] freshness (even if the long-lived prior checkpoint is older
+    ///    than seven days).
     /// 2. **Advanced durable checkpoint:** `durable_checkpoint` and `durable_anchor`
-    ///    (`ExactCheckpoint`) prove a strictly newer durable checkpoint (such as a winning sibling
-    ///    admission); monotonically merges its floors, advances the tenant's hydrated generation
-    ///    and digest, and releases the reservation.
+    ///    (`ExactCheckpoint`) prove a strictly newer, fresh (`<= MAX_CHECKPOINT_AGE_SECS`)
+    ///    durable checkpoint (such as a winning sibling admission); monotonically merges its
+    ///    floors, advances the tenant's hydrated generation and digest, and releases the
+    ///    reservation.
     ///
-    /// Any other anchor variant ([`TrustedCheckpointAnchor::MinimumGeneration`]), stale/future
-    /// checkpoint, or generation/digest regression fails closed and leaves the reservation locked.
+    /// Any other anchor variant ([`TrustedCheckpointAnchor::MinimumGeneration`]), clock
+    /// regression, future checkpoint, stale advanced checkpoint, or generation/digest regression
+    /// fails closed and leaves the reservation locked.
     ///
     /// # Errors
     ///
     /// Returns [`SelfServiceError::TenantMismatch`] if `durable_checkpoint` or `durable_anchor`
-    /// belongs to another tenant, [`SelfServiceError::InvalidField`] if the anchor generation is
-    /// zero or `durable_checkpoint.captured_at_secs() > now_secs`,
-    /// [`SelfServiceError::DeadlinePassed`] if the durable checkpoint exceeds
+    /// belongs to another tenant, [`SelfServiceError::InvalidField`] if `now` regresses behind
+    /// the store clock, the anchor generation is zero, or
+    /// `durable_checkpoint.captured_at_secs() > now.secs()`,
+    /// [`SelfServiceError::DeadlinePassed`] if an advanced durable checkpoint exceeds
     /// [`MAX_CHECKPOINT_AGE_SECS`], [`SelfServiceError::CacheRollbackDetected`] if no reservation
     /// is active for `tenant_id`, `durable_anchor` is not an exact match for `durable_checkpoint`,
     /// or `durable_checkpoint` regresses behind the expected prior state, or
@@ -2105,8 +2235,9 @@ impl SessionCacheStore {
         tenant_id: &TenantId,
         durable_checkpoint: &VerifiedCacheFloorCheckpoint,
         durable_anchor: &TrustedCheckpointAnchor,
-        now_secs: i64,
+        now: TrustedNow,
     ) -> Result<(), SelfServiceError> {
+        let now_secs = self.check_trusted_now_not_rolled_back(now)?;
         if durable_checkpoint.tenant_id() != tenant_id || durable_anchor.tenant_id() != tenant_id {
             return Err(SelfServiceError::TenantMismatch);
         }
@@ -2136,12 +2267,6 @@ impl SessionCacheStore {
                 field: "cache_floor_checkpoint.captured_at_secs",
             });
         }
-        let checkpoint_age = now_secs
-            .checked_sub(durable_checkpoint.captured_at_secs())
-            .ok_or(SelfServiceError::DeadlinePassed)?;
-        if checkpoint_age > MAX_CHECKPOINT_AGE_SECS {
-            return Err(SelfServiceError::DeadlinePassed);
-        }
 
         if reservation.expected_prior_checkpoint_digest
             == Some(durable_checkpoint.checkpoint_digest())
@@ -2149,11 +2274,13 @@ impl SessionCacheStore {
                 == reservation.expected_prior_checkpoint_generation
         {
             let _ = self.pending_admissions.remove(tenant_id);
+            self.advance_trusted_now(now_secs);
             return Ok(());
         }
 
         self.apply_verified_floor_checkpoint(durable_checkpoint, durable_anchor, now_secs)?;
         let _ = self.pending_admissions.remove(tenant_id);
+        self.advance_trusted_now(now_secs);
         Ok(())
     }
 
@@ -2187,13 +2314,11 @@ impl SessionCacheStore {
         if checkpoint.as_checkpoint() != &pending.checkpoint {
             return Err(SelfServiceError::CacheRollbackDetected);
         }
-        if checkpoint.captured_at_secs() > now_secs {
-            return Err(SelfServiceError::InvalidField {
-                field: "cache_floor_checkpoint.captured_at_secs",
-            });
-        }
-        // Because `prepare_put` required `cache.captured_at_secs() <= checkpoint.captured_at_secs()`
-        // and `cache.ttl_secs() <= MAX_OFFLINE_CACHE_TTL_SECS == MAX_CHECKPOINT_AGE_SECS`, the
+        // `prepare_put` stamped `pending.checkpoint.captured_at_secs` with its own trusted clock
+        // sample and advanced `self.last_trusted_now_secs`, so `check_trusted_now_not_rolled_back`
+        // guarantees `checkpoint.captured_at_secs() <= now_secs`. Likewise, because `prepare_put`
+        // required `cache.captured_at_secs() <= checkpoint.captured_at_secs()` and
+        // `cache.ttl_secs() <= MAX_OFFLINE_CACHE_TTL_SECS == MAX_CHECKPOINT_AGE_SECS`, the
         // `now_secs < cache.expires_at_secs()` check inside `validate_admission_preconditions`
         // strictly enforces `now_secs - checkpoint.captured_at_secs() < MAX_CHECKPOINT_AGE_SECS`
         // and rejects any stale checkpoint/snapshot with `SelfServiceError::DeadlinePassed`.
@@ -2218,8 +2343,9 @@ impl SessionCacheStore {
     pub fn put_ephemeral(
         &mut self,
         cache: VerifiedOfflineCatalogCache,
-        now_secs: i64,
+        now: TrustedNow,
     ) -> Result<(), SelfServiceError> {
+        let now_secs = self.check_trusted_now_not_rolled_back(now)?;
         if self.require_floor_hydration {
             return Err(SelfServiceError::CacheRollbackDetected);
         }
@@ -2236,6 +2362,7 @@ impl SessionCacheStore {
             .entry(device_key)
             .and_modify(|floor| floor.merge(incoming_wm))
             .or_insert(incoming_wm);
+        self.advance_trusted_now(now_secs);
         Ok(())
     }
 
@@ -2316,17 +2443,22 @@ impl SessionCacheStore {
         }
     }
 
-    /// Inspect the cached portal catalog for `active_session` at `now_secs`.
+    /// Inspect the cached portal catalog for `active_session` at `now`.
+    ///
+    /// Rejects wall-clock regression (`now.secs() < last_trusted_now_secs`) before inspecting
+    /// cached entries.
     ///
     /// # Errors
     ///
-    /// Returns [`SelfServiceError::NotFound`] if no cache exists for `active_session`, or any
-    /// validation/freshness error from [`OfflineCatalogCache::inspect`].
+    /// Returns [`SelfServiceError::InvalidField`] if `now` regresses behind the store's trusted
+    /// clock high-water mark, [`SelfServiceError::NotFound`] if no cache exists for
+    /// `active_session`, or any validation/freshness error from [`OfflineCatalogCache::inspect`].
     pub fn inspect(
         &self,
         active_session: &SessionContext,
-        now_secs: i64,
+        now: TrustedNow,
     ) -> Result<&[PortalCatalogEntry], SelfServiceError> {
+        let now_secs = self.check_trusted_now_not_rolled_back(now)?;
         active_session.validate()?;
         let key = SessionCacheKey::from_session(active_session);
         let cache = self.caches.get(&key).ok_or(SelfServiceError::NotFound)?;
@@ -2344,16 +2476,24 @@ impl SessionCacheStore {
     }
 
     /// Purge all cached catalogs belonging to `(tenant_id, user_id)` across all devices/sessions
-    /// at `now_secs`, retaining unexpired per-device anti-rollback floors while reclaiming
+    /// at `now`, retaining unexpired per-device anti-rollback floors while reclaiming
     /// already-expired floors whose replay horizon has elapsed.
     ///
-    /// Returns the number of removed session caches.
+    /// Enforces a monotonic trusted clock high-water mark before any mutation so a forward-skewed
+    /// purge followed by an earlier timestamp cannot replay older snapshots after floor
+    /// reclamation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SelfServiceError::InvalidField`] (`session_cache_store.clock_rollback`) if
+    /// `now` regresses behind the store's highest observed trusted timestamp.
     pub fn purge_user_sessions(
         &mut self,
         tenant_id: &TenantId,
         user_id: &PrincipalId,
-        now_secs: i64,
-    ) -> usize {
+        now: TrustedNow,
+    ) -> Result<usize, SelfServiceError> {
+        let now_secs = self.check_trusted_now_not_rolled_back(now)?;
         let before = self.caches.len();
         self.caches
             .retain(|key, _| &key.tenant_id != tenant_id || &key.user_id != user_id);
@@ -2361,26 +2501,33 @@ impl SessionCacheStore {
         for expired_key in self.expired_reclaimable_device_floors(now_secs) {
             let _ = self.device_generation_floors.remove(&expired_key);
         }
+        self.advance_trusted_now(now_secs);
 
-        before.saturating_sub(self.caches.len())
+        Ok(before.saturating_sub(self.caches.len()))
     }
 
-    /// Purge all expired caches at `now_secs` and safely reclaim any inactive per-device floors
-    /// whose replay-expiry horizon (`replay_horizon_secs <= now_secs`) has elapsed so no covered
-    /// snapshot can still be valid or replayed.
+    /// Purge all expired caches at `now` and safely reclaim any inactive per-device floors
+    /// whose replay-expiry horizon (`replay_horizon_secs <= now.secs()`) has elapsed so no
+    /// covered snapshot can still be valid or replayed.
     ///
     /// Active unexpired replay horizons are preserved so older unexpired snapshots cannot be
-    /// replayed after cache expiration cleanup.
+    /// replayed after cache expiration cleanup. Enforces a monotonic trusted clock high-water
+    /// mark before any mutation so subsequent calls at an earlier timestamp fail closed.
     ///
-    /// Returns the number of removed session caches.
-    pub fn purge_expired(&mut self, now_secs: i64) -> usize {
+    /// # Errors
+    ///
+    /// Returns [`SelfServiceError::InvalidField`] (`session_cache_store.clock_rollback`) if
+    /// `now` regresses behind the store's highest observed trusted timestamp.
+    pub fn purge_expired(&mut self, now: TrustedNow) -> Result<usize, SelfServiceError> {
+        let now_secs = self.check_trusted_now_not_rolled_back(now)?;
         let before = self.caches.len();
         self.caches
             .retain(|_, cache| now_secs < cache.expires_at_secs());
         for expired_key in self.expired_reclaimable_device_floors(now_secs) {
             let _ = self.device_generation_floors.remove(&expired_key);
         }
-        before.saturating_sub(self.caches.len())
+        self.advance_trusted_now(now_secs);
+        Ok(before.saturating_sub(self.caches.len()))
     }
 
     fn expired_reclaimable_device_floors(&self, now_secs: i64) -> Vec<DeviceCacheKey> {
