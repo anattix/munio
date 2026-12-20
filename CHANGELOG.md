@@ -70,7 +70,13 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 - OS-neutral privileged local host-adapter contract, independent work-item re-verification
   boundary, and IPC server crate (`munio-host`, `#![forbid(unsafe_code)]`, zero external
   third-party dependencies) implementing closed-schema shell-free typed host command parsing and
-  validation (`TypedHostCommand`, `HostCommandPolicy`, `HostFilePath` strict ASCII-only paths,
+  validation (`TypedHostCommand`, `HostCommandPolicy` with backend-scoped allowlist case
+  sensitivity — byte-exact by default and for POSIX/Linux/macOS service, package, and policy
+  backends, restricting ASCII case folding to explicitly configured Windows backends
+  `ServiceManagerKind::WindowsScm`, `PackageManagerKind::{Winget, Msi}`, and
+  `PolicyBackendKind::Registry` while keeping fail-closed ASCII case-insensitive protected
+  denylists — plus fail-closed local `RebootPolicy` enforcing `allow_schedule_reboot` and
+  `max_delay_secs` on `ScheduleReboot`, `HostFilePath` strict ASCII-only paths,
   `FileModeOctal` with `is_group_writable` / `is_world_writable` enforcement, `FileTargetPolicy`
   with managed roots, group-/world-writable exception roots, and fail-closed `allowed_owners` /
   `allowed_groups` allowlists, `ServiceTargetPolicy` and `PackageTargetPolicy` fail-closed target
@@ -95,7 +101,10 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `DETAIL_CODE_AUDIT_RECORD_FAILED`, preserving backend-reported evidence in
   `StepBackendOutputRejected` before `StepRefused` when output validation rejects a backend result,
   and recording correlated `StepRefused` audit events before bounded delivery on
-  post-reverification dispatch deadline expiry without extending expired deadlines), caller-owned
+  post-reverification dispatch deadline expiry without extending expired deadlines, and
+  monotonic secondary-failure observability counters via `HostAdapterServer::secondary_failure_stats`
+  / `HostSecondaryFailureStats` for secondary audit-sink and best-effort refusal response-write
+  failures), caller-owned
   runtime cancellation (`HostAdapterServer::handle_connection_with_cancel`), wall-clock
   lease/authorization deadline clamping on cooperative backend execution contexts, explicit
   control-plane `host_step_commitment` producer-boundary documentation (populated outside the

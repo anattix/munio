@@ -75,11 +75,11 @@ use munio_host::{
     FileModeOctal, FileOperation, FileTargetPolicy, HostAdapterServer, HostAdapterServerConfig,
     HostAuditEvent, HostAuditSink, HostCommandPolicy, HostConnectionOutcome, HostError,
     HostEvidenceHasher, HostFilePath, HostIpcServerConnection, HostManagedRoot, HostPathKind,
-    HostStepBackend, HostStepExecutionContext, HostStepExecutionOutput, HostStepReverifier,
-    InMemoryHostAuditSink, IndependentWorkItemVerifier, InspectFactsCommand, MAX_FACT_INCLUDE_KEYS,
-    MAX_FILE_TARGET_POLICY_IDENTITIES, MAX_FILE_TARGET_POLICY_ROOTS, MAX_HOST_FILE_PATH_LEN,
-    MAX_HOST_SERVER_CONCURRENCY, MAX_IN_MEMORY_AUDIT_SINK_CAPACITY, MAX_OWNER_GROUP_LEN,
-    MAX_PACKAGE_TARGET_POLICY_ENTRIES, MAX_PACKAGE_TOKEN_LEN,
+    HostSecondaryFailureStats, HostStepBackend, HostStepExecutionContext, HostStepExecutionOutput,
+    HostStepReverifier, InMemoryHostAuditSink, IndependentWorkItemVerifier, InspectFactsCommand,
+    MAX_FACT_INCLUDE_KEYS, MAX_FILE_TARGET_POLICY_IDENTITIES, MAX_FILE_TARGET_POLICY_ROOTS,
+    MAX_HOST_FILE_PATH_LEN, MAX_HOST_SERVER_CONCURRENCY, MAX_IN_MEMORY_AUDIT_SINK_CAPACITY,
+    MAX_OWNER_GROUP_LEN, MAX_PACKAGE_TARGET_POLICY_ENTRIES, MAX_PACKAGE_TOKEN_LEN,
     MAX_PEER_REJECTION_AUDIT_WINDOW_MICROS, MAX_PEER_REJECTION_AUDITS_PER_WINDOW,
     MAX_POLICY_SETTING_KEY_LEN, MAX_POLICY_SETTING_POLICY_PREFIXES, MAX_POLICY_STRING_LEN,
     MAX_POLICY_VALUE_DEPTH, MAX_POLICY_VALUE_NODES, MAX_POSTCONDITION_SUBJECT_LEN,
@@ -88,13 +88,13 @@ use munio_host::{
     MAX_SERVICE_TARGET_POLICY_ENTRIES, ManageFileCommand, ManagePackageCommand,
     ManageServiceCommand, PackageManagerKind, PackageOperation, PackageTargetName,
     PackageTargetPolicy, PeerRejectionAuditPolicy, PolicyBackendKind, PolicySettingOperation,
-    PolicySettingPolicy, PolicySettingPrefix, PostconditionCheckKind, ScheduleRebootCommand,
-    ServiceDesiredState, ServiceTargetName, ServiceTargetPolicy, TypedHostCommand,
-    VerifiedHostStep, VerifiedWorkItemBinding, VerifyPostconditionCommand,
-    WIRE_ERROR_MALFORMED_FRAME, WIRE_ERROR_REQUEST_DENIED, WorkItemStepReverifier,
-    action_matches_plan_kind, bind_verified_work_item, decode_wire_error_frame,
-    encode_wire_error_frame, is_protected_package_name, is_protected_policy_setting_key,
-    is_protected_service_name, sanitize_wire_error,
+    PolicySettingPolicy, PolicySettingPrefix, PostconditionCheckKind, RebootPolicy,
+    ScheduleRebootCommand, ServiceDesiredState, ServiceManagerKind, ServiceTargetName,
+    ServiceTargetPolicy, TypedHostCommand, VerifiedHostStep, VerifiedWorkItemBinding,
+    VerifyPostconditionCommand, WIRE_ERROR_MALFORMED_FRAME, WIRE_ERROR_REQUEST_DENIED,
+    WorkItemStepReverifier, action_matches_plan_kind, bind_verified_work_item,
+    decode_wire_error_frame, encode_wire_error_frame, is_protected_package_name,
+    is_protected_policy_setting_key, is_protected_service_name, sanitize_wire_error,
 };
 use munio_kernel::lease::{LeaseEpochState, LeaseWindow};
 
@@ -1566,6 +1566,7 @@ fn typed_host_command_parses_all_seven_actions_and_rejects_defects() -> TestResu
         policy_setting: policy_setting_policy,
         service: service_policy,
         package: package_policy,
+        reboot: RebootPolicy::allow_up_to(MAX_REBOOT_DELAY_SECS)?,
     };
     let parse_cmd = |action: TypedHostAction, params: &BTreeMap<String, JsonValue>| {
         TypedHostCommand::parse(action, params, &command_policy)
@@ -1855,7 +1856,45 @@ fn typed_host_command_parses_all_seven_actions_and_rejects_defects() -> TestResu
         TypedHostCommand::ManageService(ManageServiceCommand {
             service_name: String::from("myapp@main.service_1:a-b"),
             desired_state: ServiceDesiredState::Restarted,
+            manager: ServiceManagerKind::Default,
         })
+    );
+    for (mgr_str, expected_mgr) in [
+        ("default", ServiceManagerKind::Default),
+        ("systemd", ServiceManagerKind::Systemd),
+        ("launchd", ServiceManagerKind::Launchd),
+        ("windows-scm", ServiceManagerKind::WindowsScm),
+        ("openrc", ServiceManagerKind::OpenRc),
+    ] {
+        assert_eq!(expected_mgr.as_str(), mgr_str);
+        assert_eq!(ServiceManagerKind::parse(mgr_str), Some(expected_mgr));
+        let parsed = parse_cmd(
+            TypedHostAction::ManageService,
+            &params_from(&[
+                ("service_name", JsonValue::String(String::from("myapp"))),
+                ("desired_state", JsonValue::String(String::from("started"))),
+                ("manager", JsonValue::String(String::from(mgr_str))),
+            ]),
+        )?;
+        assert_eq!(
+            parsed,
+            TypedHostCommand::ManageService(ManageServiceCommand {
+                service_name: String::from("myapp"),
+                desired_state: ServiceDesiredState::Started,
+                manager: expected_mgr,
+            })
+        );
+    }
+    assert!(
+        parse_cmd(
+            TypedHostAction::ManageService,
+            &params_from(&[
+                ("service_name", JsonValue::String(String::from("myapp"))),
+                ("desired_state", JsonValue::String(String::from("started"))),
+                ("manager", JsonValue::String(String::from("invalid-mgr"))),
+            ]),
+        )
+        .is_err()
     );
     assert!(
         parse_cmd(
@@ -1923,7 +1962,7 @@ fn typed_host_command_parses_all_seven_actions_and_rejects_defects() -> TestResu
             content_sha512: Some(digest),
             mode_octal: Some(FileModeOctal::parse("0640")?),
             owner_id: Some(String::from("root.adm_1-a")),
-            group_id: Some(max_owner),
+            group_id: Some(max_owner.clone()),
         })
     );
     // Read-only file digest checks must use VerifyPostcondition(FileDigest), not ManageFile.
@@ -1973,7 +2012,8 @@ fn typed_host_command_parses_all_seven_actions_and_rejects_defects() -> TestResu
             ),
             ("content_sha512", JsonValue::String(digest_hex.clone())),
         ]),
-        // content_sha512 or metadata forbidden on ensure-absent (each field individually)
+        // content_sha512 or metadata forbidden on ensure-absent (each field individually, using
+        // otherwise policy-allowlisted owner_id / group_id so parse_manage_file itself must reject)
         params_from(&[
             ("path", JsonValue::String(String::from("/etc/munio/a"))),
             (
@@ -1996,7 +2036,7 @@ fn typed_host_command_parses_all_seven_actions_and_rejects_defects() -> TestResu
                 "operation",
                 JsonValue::String(String::from("ensure-absent")),
             ),
-            ("owner_id", JsonValue::String(String::from("root"))),
+            ("owner_id", JsonValue::String(String::from("root.adm_1-a"))),
         ]),
         params_from(&[
             ("path", JsonValue::String(String::from("/etc/munio/a"))),
@@ -2004,7 +2044,7 @@ fn typed_host_command_parses_all_seven_actions_and_rejects_defects() -> TestResu
                 "operation",
                 JsonValue::String(String::from("ensure-absent")),
             ),
-            ("group_id", JsonValue::String(String::from("wheel"))),
+            ("group_id", JsonValue::String(max_owner)),
         ]),
         // bad owner_id / group_id / operation
         params_from(&[
@@ -3064,10 +3104,12 @@ fn bind_verified_work_item_enforces_every_field_and_time_boundary() -> TestResul
         suite,
         &ipc_trusted,
     )?;
+    let reboot_allowed_policy =
+        HostCommandPolicy::default().with_reboot(RebootPolicy::allow_up_to(MAX_REBOOT_DELAY_SECS)?);
     let cmd_converge = TypedHostCommand::parse(
         TypedHostAction::ScheduleReboot,
         &reboot_params,
-        &HostCommandPolicy::default(),
+        &reboot_allowed_policy,
     )?;
     let quorum_binding = bind_verified_work_item(
         &auth_converge,
@@ -3093,7 +3135,7 @@ fn bind_verified_work_item_enforces_every_field_and_time_boundary() -> TestResul
             ("delay_secs", JsonValue::Int(0)),
             ("reason_code", JsonValue::String(String::from("patch"))),
         ]),
-        &HostCommandPolicy::default(),
+        &reboot_allowed_policy,
     )?;
     assert!(matches!(
         bind_verified_work_item(
@@ -3974,12 +4016,12 @@ fn server_enforces_permits_deadlines_sanitization_digests_and_backend_outcomes()
             max_concurrent_connections: 1,
             request_deadline_micros: 100,
             send_error_frame_on_post_acl_denial: send_err,
-            command_policy: HostCommandPolicy::default().with_policy_setting(
-                PolicySettingPolicy::new(vec![PolicySettingPrefix::parse(
+            command_policy: HostCommandPolicy::default()
+                .with_policy_setting(PolicySettingPolicy::new(vec![PolicySettingPrefix::parse(
                     PolicyBackendKind::Sysctl,
                     "net.ipv4",
-                )?]),
-            ),
+                )?]))
+                .with_reboot(RebootPolicy::allow_up_to(MAX_REBOOT_DELAY_SECS)?),
             peer_rejection_audit: PeerRejectionAuditPolicy::default(),
         })?)
     };
@@ -5050,10 +5092,12 @@ fn server_rejects_mismatched_binding_from_custom_reverifier_for_every_field() ->
         base_spec.lease_window,
     )?);
     let wall_clock = FixedHostIpcClock::new(BASE_NOW_UNIX, 5);
+    let target_id = base_spec.target_id.clone();
+    let executor_id = base_spec.executor_id.clone();
     let auth_ctx = HostIpcAuthContext {
-        local_target_id: &base_spec.target_id,
+        local_target_id: &target_id,
         local_adapter_host_id: "adapter-01",
-        expected_executor_id: &base_spec.executor_id,
+        expected_executor_id: &executor_id,
         lease_lookup: &lease_lookup,
         clock_provider: &wall_clock,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
@@ -5848,11 +5892,12 @@ fn host_step_commitment_prevents_action_and_parameter_substitution_end_to_end() 
         gid: 3200,
     };
     let acl = HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?;
-    let commit_cmd_policy =
-        HostCommandPolicy::default().with_service(ServiceTargetPolicy::new(vec![
+    let commit_cmd_policy = HostCommandPolicy::default()
+        .with_service(ServiceTargetPolicy::new(vec![
             ServiceTargetName::parse("nginx")?,
             ServiceTargetName::parse("redis")?,
-        ]));
+        ]))
+        .with_reboot(RebootPolicy::allow_up_to(MAX_REBOOT_DELAY_SECS)?);
     let server = HostAdapterServer::new(HostAdapterServerConfig {
         client_acl: acl,
         max_concurrent_connections: 2,
@@ -5986,7 +6031,7 @@ fn host_step_commitment_prevents_action_and_parameter_substitution_end_to_end() 
     let cmd_reboot = TypedHostCommand::parse(
         TypedHostAction::ScheduleReboot,
         &rogue_reboot_params,
-        &HostCommandPolicy::default(),
+        &commit_cmd_policy,
     )?;
     assert!(matches!(
         bind_verified_work_item(
@@ -9020,6 +9065,19 @@ fn policy_digest_hasher_failure_reports_failed_evidence_hash_failed_distinct_fro
 #[test]
 fn policy_setting_policy_allowlist_and_protected_key_enforcement()
 -> Result<(), Box<dyn std::error::Error>> {
+    // 0. Backend-scoped case-sensitivity matrix for policy setting identities.
+    assert!(PolicyBackendKind::Registry.uses_case_insensitive_identity());
+    for byte_exact_backend in [
+        PolicyBackendKind::Sysctl,
+        PolicyBackendKind::Defaults,
+        PolicyBackendKind::Pam,
+        PolicyBackendKind::SystemdUnit,
+        PolicyBackendKind::FirewallRule,
+        PolicyBackendKind::AuditRule,
+    ] {
+        assert!(!byte_exact_backend.uses_case_insensitive_identity());
+    }
+
     // 1. Valid prefixes across all 7 PolicyBackendKind variants, getters, Display, and matches_key.
     let valid_prefixes = [
         (
@@ -9061,8 +9119,8 @@ fn policy_setting_policy_allowlist_and_protected_key_enforcement()
             PolicyBackendKind::Defaults,
             "com.example.app",
             "defaults:com.example.app",
+            "com.example.app:Theme",
             "COM.EXAMPLE.APP:Theme",
-            "com.example.app2:Theme",
         ),
         (
             PolicyBackendKind::Defaults,
@@ -9286,26 +9344,38 @@ fn policy_setting_policy_allowlist_and_protected_key_enforcement()
         Err(HostError::InvalidServerConfig(_))
     ));
 
-    let dup_reg_a =
-        PolicySettingPrefix::parse(PolicyBackendKind::Registry, r"HKLM\SOFTWARE\Munio")?;
-    let dup_reg_b = PolicySettingPrefix::parse(
-        PolicyBackendKind::Registry,
-        r"HKEY_LOCAL_MACHINE\software\munio",
-    )?;
-    assert!(matches!(
-        PolicySettingPolicy::new(vec![dup_reg_a.clone(), dup_reg_b.clone()]).validate(),
-        Err(HostError::InvalidServerConfig(_))
-    ));
-    assert!(matches!(
-        PolicySettingPolicy::default()
-            .with_allowed_read_prefixes(vec![dup_reg_a, dup_reg_b])
-            .validate(),
-        Err(HostError::InvalidServerConfig(_))
-    ));
+    for (short_hive, long_hive) in [
+        (r"HKLM\SOFTWARE\Munio", r"HKEY_LOCAL_MACHINE\software\munio"),
+        (r"HKCU\SOFTWARE\Munio", r"HKEY_CURRENT_USER\software\munio"),
+        (
+            r"HKU\S-1-5-18\Software\Munio",
+            r"HKEY_USERS\s-1-5-18\software\munio",
+        ),
+        (
+            r"HKCC\System\CurrentControlSet\Munio",
+            r"HKEY_CURRENT_CONFIG\system\currentcontrolset\munio",
+        ),
+    ] {
+        let dup_reg_a = PolicySettingPrefix::parse(PolicyBackendKind::Registry, short_hive)?;
+        let dup_reg_b = PolicySettingPrefix::parse(PolicyBackendKind::Registry, long_hive)?;
+        assert!(matches!(
+            PolicySettingPolicy::new(vec![dup_reg_a.clone(), dup_reg_b.clone()]).validate(),
+            Err(HostError::InvalidServerConfig(_))
+        ));
+        assert!(matches!(
+            PolicySettingPolicy::default()
+                .with_allowed_read_prefixes(vec![dup_reg_a, dup_reg_b])
+                .validate(),
+            Err(HostError::InvalidServerConfig(_))
+        ));
+    }
 
-    let dup_sysctl_a = PolicySettingPrefix::parse(PolicyBackendKind::Sysctl, "net.ipv4")?;
-    let dup_sysctl_b = PolicySettingPrefix::parse(PolicyBackendKind::Sysctl, "NET.IPV4")?;
-    let invalid_policy = PolicySettingPolicy::new(vec![dup_sysctl_a, dup_sysctl_b]);
+    // POSIX backends (e.g. Sysctl) use byte-exact prefix matching and deduplication, so
+    // case-distinct prefixes are distinct while exact duplicates fail validation and startup.
+    let sysctl_lower = PolicySettingPrefix::parse(PolicyBackendKind::Sysctl, "net.ipv4")?;
+    let sysctl_upper = PolicySettingPrefix::parse(PolicyBackendKind::Sysctl, "NET.IPV4")?;
+    PolicySettingPolicy::new(vec![sysctl_lower.clone(), sysctl_upper]).validate()?;
+    let invalid_policy = PolicySettingPolicy::new(vec![sysctl_lower.clone(), sysctl_lower]);
     let bad_server = HostAdapterServer::new(HostAdapterServerConfig {
         client_acl: HostIpcAclPolicy::new(BTreeSet::from([PeerIdentity::Unix {
             uid: 1000,
@@ -9318,6 +9388,136 @@ fn policy_setting_policy_allowlist_and_protected_key_enforcement()
         peer_rejection_audit: PeerRejectionAuditPolicy::default(),
     });
     assert!(matches!(bad_server, Err(HostError::InvalidServerConfig(_))));
+
+    // Backend-scoped case sensitivity: Sysctl and SystemdUnit are byte-exact on both mutation and
+    // postcondition-read paths, whereas Windows Registry remains ASCII case- and hive-alias-insensitive.
+    let case_policy =
+        HostCommandPolicy::default().with_policy_setting(PolicySettingPolicy::new(vec![
+            PolicySettingPrefix::parse(PolicyBackendKind::Sysctl, "net.ipv4")?,
+            PolicySettingPrefix::parse(PolicyBackendKind::SystemdUnit, "myapp.service")?,
+            PolicySettingPrefix::parse(PolicyBackendKind::Registry, r"HKLM\SOFTWARE\Munio")?,
+        ]));
+    let case_val = JsonValue::Int(1);
+    let case_digest = try_sha512_domain(
+        DOMAIN_HOST_POLICY_VALUE_SHA512_TAG,
+        case_val.to_canonical_string()?.as_bytes(),
+    )?;
+    for (backend_str, exact_key, wrong_case_key, exact_subject, wrong_case_subject) in [
+        (
+            "sysctl",
+            "net.ipv4.ip_forward",
+            "NET.IPV4.ip_forward",
+            "sysctl:net.ipv4.ip_forward",
+            "sysctl:NET.IPV4.ip_forward",
+        ),
+        (
+            "systemd-unit",
+            "myapp.service:Restart",
+            "MYAPP.SERVICE:Restart",
+            "systemd-unit:myapp.service:Restart",
+            "systemd-unit:MYAPP.SERVICE:Restart",
+        ),
+    ] {
+        let ok_apply = params_from(&[
+            ("backend_kind", JsonValue::String(String::from(backend_str))),
+            ("operation", JsonValue::String(String::from("set"))),
+            ("setting_key", JsonValue::String(String::from(exact_key))),
+            ("desired_value", case_val.clone()),
+            ("value_digest", JsonValue::String(case_digest.to_hex())),
+        ]);
+        let bad_apply = params_from(&[
+            ("backend_kind", JsonValue::String(String::from(backend_str))),
+            ("operation", JsonValue::String(String::from("set"))),
+            (
+                "setting_key",
+                JsonValue::String(String::from(wrong_case_key)),
+            ),
+            ("desired_value", case_val.clone()),
+            ("value_digest", JsonValue::String(case_digest.to_hex())),
+        ]);
+        let ok_read = params_from(&[
+            (
+                "check_kind",
+                JsonValue::String(String::from("policy-setting")),
+            ),
+            ("subject_id", JsonValue::String(String::from(exact_subject))),
+            ("expected_value", JsonValue::String(String::from("1"))),
+        ]);
+        let bad_read = params_from(&[
+            (
+                "check_kind",
+                JsonValue::String(String::from("policy-setting")),
+            ),
+            (
+                "subject_id",
+                JsonValue::String(String::from(wrong_case_subject)),
+            ),
+            ("expected_value", JsonValue::String(String::from("1"))),
+        ]);
+        assert!(
+            TypedHostCommand::parse(TypedHostAction::ApplyPolicySetting, &ok_apply, &case_policy)
+                .is_ok()
+        );
+        assert!(matches!(
+            TypedHostCommand::parse(
+                TypedHostAction::ApplyPolicySetting,
+                &bad_apply,
+                &case_policy
+            ),
+            Err(HostError::InvalidCommandParams(_))
+        ));
+        assert!(
+            TypedHostCommand::parse(TypedHostAction::VerifyPostcondition, &ok_read, &case_policy)
+                .is_ok()
+        );
+        assert!(matches!(
+            TypedHostCommand::parse(
+                TypedHostAction::VerifyPostcondition,
+                &bad_read,
+                &case_policy
+            ),
+            Err(HostError::InvalidCommandParams(_))
+        ));
+    }
+    let reg_alias_apply = params_from(&[
+        ("backend_kind", JsonValue::String(String::from("registry"))),
+        ("operation", JsonValue::String(String::from("set"))),
+        (
+            "setting_key",
+            JsonValue::String(String::from(r"HKEY_LOCAL_MACHINE\software\munio\Setting")),
+        ),
+        ("desired_value", case_val),
+        ("value_digest", JsonValue::String(case_digest.to_hex())),
+    ]);
+    let reg_alias_read = params_from(&[
+        (
+            "check_kind",
+            JsonValue::String(String::from("policy-setting")),
+        ),
+        (
+            "subject_id",
+            JsonValue::String(String::from(
+                r"registry:HKEY_LOCAL_MACHINE\software\munio\Setting",
+            )),
+        ),
+        ("expected_value", JsonValue::String(String::from("1"))),
+    ]);
+    assert!(
+        TypedHostCommand::parse(
+            TypedHostAction::ApplyPolicySetting,
+            &reg_alias_apply,
+            &case_policy
+        )
+        .is_ok()
+    );
+    assert!(
+        TypedHostCommand::parse(
+            TypedHostAction::VerifyPostcondition,
+            &reg_alias_read,
+            &case_policy
+        )
+        .is_ok()
+    );
 
     // 5. TypedHostCommand::parse enforces PolicySettingPolicy fail-closed for both ApplyPolicySetting
     //    and VerifyPostcondition(PolicySetting), plus read-only prefix isolation and protected-key
@@ -10373,16 +10573,28 @@ fn service_and_package_target_policies_enforce_fail_closed_allowlists_and_protec
     let svc_nginx = ServiceTargetName::parse("nginx")?;
     assert_eq!(svc_nginx.as_str(), "nginx");
     assert_eq!(svc_nginx.to_string(), "nginx");
-    assert!(svc_nginx.matches("NGINX"));
+    assert!(svc_nginx.matches("nginx"));
+    assert!(!svc_nginx.matches("NGINX"));
     assert!(!svc_nginx.matches("redis"));
+    assert!(svc_nginx.matches_for_manager(ServiceManagerKind::WindowsScm, "NGINX"));
+    assert!(!svc_nginx.matches_for_manager(ServiceManagerKind::Systemd, "NGINX"));
+    assert!(!svc_nginx.matches_for_manager(ServiceManagerKind::Launchd, "NGINX"));
+    assert!(!svc_nginx.matches_for_manager(ServiceManagerKind::OpenRc, "NGINX"));
+    assert!(!svc_nginx.matches_for_manager(ServiceManagerKind::Default, "NGINX"));
 
     let pkg_curl = PackageTargetName::parse("curl")?;
     assert_eq!(pkg_curl.as_str(), "curl");
     assert_eq!(pkg_curl.to_string(), "curl");
-    assert!(pkg_curl.matches("CURL"));
+    assert!(pkg_curl.matches("curl"));
+    assert!(!pkg_curl.matches("CURL"));
     assert!(!pkg_curl.matches("jq"));
+    assert!(pkg_curl.matches_for_manager(PackageManagerKind::Winget, "CURL"));
+    assert!(pkg_curl.matches_for_manager(PackageManagerKind::Msi, "CURL"));
+    assert!(!pkg_curl.matches_for_manager(PackageManagerKind::Rpm, "CURL"));
+    assert!(!pkg_curl.matches_for_manager(PackageManagerKind::Apt, "CURL"));
+    assert!(!pkg_curl.matches_for_manager(PackageManagerKind::Default, "CURL"));
 
-    // 2. ServiceTargetPolicy & PackageTargetPolicy validation (bounds + case-insensitive dedup).
+    // 2. ServiceTargetPolicy & PackageTargetPolicy validation (bounds + backend-scoped dedup).
     let mut exact_svcs = Vec::with_capacity(MAX_SERVICE_TARGET_POLICY_ENTRIES);
     for i in 0..MAX_SERVICE_TARGET_POLICY_ENTRIES {
         exact_svcs.push(ServiceTargetName::parse(&format!("app-svc-{i}"))?);
@@ -10402,16 +10614,34 @@ fn service_and_package_target_policies_enforce_fail_closed_allowlists_and_protec
             .validate(),
         Err(HostError::InvalidServerConfig(_))
     ));
-    let dup_svc_policy = ServiceTargetPolicy::new(vec![
+    // Default / POSIX service policies treat case-distinct entries as distinct, rejecting exact
+    // duplicates; WindowsScm folds ASCII case and rejects case-folded duplicates.
+    ServiceTargetPolicy::new(vec![
         ServiceTargetName::parse("nginx")?,
         ServiceTargetName::parse("NGINX")?,
+    ])
+    .with_manager(ServiceManagerKind::Systemd)
+    .validate()?;
+    let dup_svc_exact = ServiceTargetPolicy::new(vec![
+        ServiceTargetName::parse("nginx")?,
+        ServiceTargetName::parse("nginx")?,
     ]);
     assert!(matches!(
-        dup_svc_policy.validate(),
+        dup_svc_exact.validate(),
+        Err(HostError::InvalidServerConfig(_))
+    ));
+    let dup_svc_win_ci = ServiceTargetPolicy::new(vec![
+        ServiceTargetName::parse("nginx")?,
+        ServiceTargetName::parse("NGINX")?,
+    ])
+    .with_manager(ServiceManagerKind::WindowsScm);
+    assert!(matches!(
+        dup_svc_win_ci.validate(),
         Err(HostError::InvalidServerConfig(_))
     ));
     assert!(matches!(
         ServiceTargetPolicy::default()
+            .with_manager(ServiceManagerKind::WindowsScm)
             .with_allowed_read_services(vec![
                 ServiceTargetName::parse("redis")?,
                 ServiceTargetName::parse("REDIS")?,
@@ -10439,16 +10669,34 @@ fn service_and_package_target_policies_enforce_fail_closed_allowlists_and_protec
             .validate(),
         Err(HostError::InvalidServerConfig(_))
     ));
-    let dup_pkg_policy = PackageTargetPolicy::new(vec![
+    // Default / POSIX package policies treat case-distinct entries as distinct, rejecting exact
+    // duplicates; Windows Winget / Msi fold ASCII case and reject case-folded duplicates.
+    PackageTargetPolicy::new(vec![
         PackageTargetName::parse("curl")?,
         PackageTargetName::parse("CURL")?,
+    ])
+    .with_manager(PackageManagerKind::Rpm)
+    .validate()?;
+    let dup_pkg_exact = PackageTargetPolicy::new(vec![
+        PackageTargetName::parse("curl")?,
+        PackageTargetName::parse("curl")?,
     ]);
     assert!(matches!(
-        dup_pkg_policy.validate(),
+        dup_pkg_exact.validate(),
+        Err(HostError::InvalidServerConfig(_))
+    ));
+    let dup_pkg_win_ci = PackageTargetPolicy::new(vec![
+        PackageTargetName::parse("curl")?,
+        PackageTargetName::parse("CURL")?,
+    ])
+    .with_manager(PackageManagerKind::Winget);
+    assert!(matches!(
+        dup_pkg_win_ci.validate(),
         Err(HostError::InvalidServerConfig(_))
     ));
     assert!(matches!(
         PackageTargetPolicy::default()
+            .with_manager(PackageManagerKind::Msi)
             .with_allowed_read_packages(vec![
                 PackageTargetName::parse("jq")?,
                 PackageTargetName::parse("JQ")?,
@@ -10468,7 +10716,7 @@ fn service_and_package_target_policies_enforce_fail_closed_allowlists_and_protec
             max_concurrent_connections: 1,
             request_deadline_micros: 1_000_000,
             send_error_frame_on_post_acl_denial: true,
-            command_policy: HostCommandPolicy::default().with_service(dup_svc_policy),
+            command_policy: HostCommandPolicy::default().with_service(dup_svc_win_ci),
             peer_rejection_audit: PeerRejectionAuditPolicy::default(),
         }),
         Err(HostError::InvalidServerConfig(_))
@@ -10479,7 +10727,7 @@ fn service_and_package_target_policies_enforce_fail_closed_allowlists_and_protec
             max_concurrent_connections: 1,
             request_deadline_micros: 1_000_000,
             send_error_frame_on_post_acl_denial: true,
-            command_policy: HostCommandPolicy::default().with_package(dup_pkg_policy),
+            command_policy: HostCommandPolicy::default().with_package(dup_pkg_win_ci),
             peer_rejection_audit: PeerRejectionAuditPolicy::default(),
         }),
         Err(HostError::InvalidServerConfig(_))
@@ -10570,8 +10818,8 @@ fn service_and_package_target_policies_enforce_fail_closed_allowlists_and_protec
 
     // Mutation allowlists permit both Manage* and VerifyPostcondition.
     let rw_policy = HostCommandPolicy::default()
-        .with_service(ServiceTargetPolicy::new(vec![svc_nginx]))
-        .with_package(PackageTargetPolicy::new(vec![pkg_curl]));
+        .with_service(ServiceTargetPolicy::new(vec![svc_nginx.clone()]))
+        .with_package(PackageTargetPolicy::new(vec![pkg_curl.clone()]));
     assert!(
         TypedHostCommand::parse(TypedHostAction::ManageService, &mutate_svc, &rw_policy).is_ok()
     );
@@ -10586,6 +10834,225 @@ fn service_and_package_target_policies_enforce_fail_closed_allowlists_and_protec
         TypedHostCommand::parse(TypedHostAction::VerifyPostcondition, &read_pkg, &rw_policy)
             .is_ok()
     );
+
+    // Backend-scoped allowlist case sensitivity for services & packages:
+    // Default and POSIX managers (Systemd, Rpm) reject case-distinct targets on BOTH mutation and
+    // postcondition-read paths, even if a request asks for a Windows manager.
+    let pkg_digest_ci = sha512_hex(b"curl-pkg-artifact-ci")?;
+    let mutate_svc_upper = params_from(&[
+        ("service_name", JsonValue::String(String::from("NGINX"))),
+        (
+            "desired_state",
+            JsonValue::String(String::from("restarted")),
+        ),
+    ]);
+    let mutate_svc_upper_win = params_from(&[
+        ("service_name", JsonValue::String(String::from("NGINX"))),
+        (
+            "desired_state",
+            JsonValue::String(String::from("restarted")),
+        ),
+        ("manager", JsonValue::String(String::from("windows-scm"))),
+    ]);
+    let read_svc_upper = params_from(&[
+        (
+            "check_kind",
+            JsonValue::String(String::from("service-state")),
+        ),
+        ("subject_id", JsonValue::String(String::from("NGINX"))),
+        ("expected_value", JsonValue::String(String::from("active"))),
+    ]);
+    let mutate_pkg_upper = params_from(&[
+        ("package_name", JsonValue::String(String::from("CURL"))),
+        ("version", JsonValue::String(String::from("8.7.1"))),
+        ("operation", JsonValue::String(String::from("install"))),
+        ("artifact_sha512", JsonValue::String(pkg_digest_ci.clone())),
+    ]);
+    let mutate_pkg_upper_winget = params_from(&[
+        ("package_name", JsonValue::String(String::from("CURL"))),
+        ("version", JsonValue::String(String::from("8.7.1"))),
+        ("operation", JsonValue::String(String::from("install"))),
+        ("manager", JsonValue::String(String::from("winget"))),
+        ("artifact_sha512", JsonValue::String(pkg_digest_ci.clone())),
+    ]);
+    let mutate_pkg_upper_msi = params_from(&[
+        ("package_name", JsonValue::String(String::from("CURL"))),
+        ("version", JsonValue::String(String::from("8.7.1"))),
+        ("operation", JsonValue::String(String::from("install"))),
+        ("manager", JsonValue::String(String::from("msi"))),
+        ("artifact_sha512", JsonValue::String(pkg_digest_ci)),
+    ]);
+    let read_pkg_upper = params_from(&[
+        (
+            "check_kind",
+            JsonValue::String(String::from("package-version")),
+        ),
+        ("subject_id", JsonValue::String(String::from("CURL"))),
+        ("expected_value", JsonValue::String(String::from("8.7.1"))),
+    ]);
+
+    let posix_policy = HostCommandPolicy::default()
+        .with_service(
+            ServiceTargetPolicy::new(vec![svc_nginx.clone()])
+                .with_manager(ServiceManagerKind::Systemd),
+        )
+        .with_package(
+            PackageTargetPolicy::new(vec![pkg_curl.clone()]).with_manager(PackageManagerKind::Rpm),
+        );
+    for strict_policy in [&rw_policy, &posix_policy] {
+        assert!(matches!(
+            TypedHostCommand::parse(
+                TypedHostAction::ManageService,
+                &mutate_svc_upper,
+                strict_policy
+            ),
+            Err(HostError::InvalidCommandParams(_))
+        ));
+        assert!(matches!(
+            TypedHostCommand::parse(
+                TypedHostAction::ManageService,
+                &mutate_svc_upper_win,
+                strict_policy
+            ),
+            Err(HostError::InvalidCommandParams(_))
+        ));
+        assert!(matches!(
+            TypedHostCommand::parse(
+                TypedHostAction::VerifyPostcondition,
+                &read_svc_upper,
+                strict_policy
+            ),
+            Err(HostError::InvalidCommandParams(_))
+        ));
+        assert!(matches!(
+            TypedHostCommand::parse(
+                TypedHostAction::ManagePackage,
+                &mutate_pkg_upper,
+                strict_policy
+            ),
+            Err(HostError::InvalidCommandParams(_))
+        ));
+        assert!(matches!(
+            TypedHostCommand::parse(
+                TypedHostAction::ManagePackage,
+                &mutate_pkg_upper_winget,
+                strict_policy
+            ),
+            Err(HostError::InvalidCommandParams(_))
+        ));
+        assert!(matches!(
+            TypedHostCommand::parse(
+                TypedHostAction::VerifyPostcondition,
+                &read_pkg_upper,
+                strict_policy
+            ),
+            Err(HostError::InvalidCommandParams(_))
+        ));
+    }
+
+    // Explicit Windows backends accept ASCII case-folded service/package identities on both
+    // mutation and postcondition-read paths, while rejecting mismatched request managers.
+    let windows_winget_policy = HostCommandPolicy::default()
+        .with_service(
+            ServiceTargetPolicy::new(vec![svc_nginx.clone()])
+                .with_manager(ServiceManagerKind::WindowsScm),
+        )
+        .with_package(
+            PackageTargetPolicy::new(vec![pkg_curl.clone()])
+                .with_manager(PackageManagerKind::Winget),
+        );
+    let windows_msi_policy = HostCommandPolicy::default().with_package(
+        PackageTargetPolicy::new(vec![pkg_curl]).with_manager(PackageManagerKind::Msi),
+    );
+    assert!(
+        TypedHostCommand::parse(
+            TypedHostAction::ManageService,
+            &mutate_svc_upper,
+            &windows_winget_policy
+        )
+        .is_ok()
+    );
+    assert!(
+        TypedHostCommand::parse(
+            TypedHostAction::ManageService,
+            &mutate_svc_upper_win,
+            &windows_winget_policy
+        )
+        .is_ok()
+    );
+    assert!(
+        TypedHostCommand::parse(
+            TypedHostAction::VerifyPostcondition,
+            &read_svc_upper,
+            &windows_winget_policy
+        )
+        .is_ok()
+    );
+    assert!(
+        TypedHostCommand::parse(
+            TypedHostAction::ManagePackage,
+            &mutate_pkg_upper,
+            &windows_winget_policy
+        )
+        .is_ok()
+    );
+    assert!(
+        TypedHostCommand::parse(
+            TypedHostAction::ManagePackage,
+            &mutate_pkg_upper_winget,
+            &windows_winget_policy
+        )
+        .is_ok()
+    );
+    assert!(
+        TypedHostCommand::parse(
+            TypedHostAction::VerifyPostcondition,
+            &read_pkg_upper,
+            &windows_winget_policy
+        )
+        .is_ok()
+    );
+    assert!(
+        TypedHostCommand::parse(
+            TypedHostAction::ManagePackage,
+            &mutate_pkg_upper_msi,
+            &windows_msi_policy
+        )
+        .is_ok()
+    );
+    assert!(
+        TypedHostCommand::parse(
+            TypedHostAction::VerifyPostcondition,
+            &read_pkg_upper,
+            &windows_msi_policy
+        )
+        .is_ok()
+    );
+    // Manager mismatch on Windows policies is rejected fail-closed.
+    let mismatch_svc = params_from(&[
+        ("service_name", JsonValue::String(String::from("nginx"))),
+        (
+            "desired_state",
+            JsonValue::String(String::from("restarted")),
+        ),
+        ("manager", JsonValue::String(String::from("systemd"))),
+    ]);
+    assert!(matches!(
+        TypedHostCommand::parse(
+            TypedHostAction::ManageService,
+            &mismatch_svc,
+            &windows_winget_policy
+        ),
+        Err(HostError::InvalidCommandParams(_))
+    ));
+    assert!(matches!(
+        TypedHostCommand::parse(
+            TypedHostAction::ManagePackage,
+            &mutate_pkg_upper_msi,
+            &windows_winget_policy
+        ),
+        Err(HostError::InvalidCommandParams(_))
+    ));
 
     // Non-service / non-package postconditions (for example FactAssertion) are not blocked by
     // service or package protected-name tables when their subject_id shares a protected token.
@@ -11705,6 +12172,544 @@ fn server_bounds_in_memory_audit_sink_and_rate_limits_peer_rejection_audits() ->
             suppressed_count: 1,
             window_start_micros: 20_000,
             flushed_at_micros: 19_000,
+        }
+    );
+
+    Ok(())
+}
+
+#[test]
+fn reboot_policy_fails_closed_by_default_and_enforces_delay_bounds() -> TestResult {
+    let default_policy = HostCommandPolicy::default();
+    assert!(!default_policy.reboot.allow_schedule_reboot);
+    assert_eq!(default_policy.reboot.max_delay_secs, 0);
+    default_policy.validate()?;
+
+    let reboot_zero = params_from(&[
+        ("checkpoint_id", JsonValue::String(String::from("chk-0"))),
+        ("delay_secs", JsonValue::Int(0)),
+        ("reason_code", JsonValue::String(String::from("patch"))),
+    ]);
+    let reboot_60 = params_from(&[
+        ("checkpoint_id", JsonValue::String(String::from("chk-60"))),
+        ("delay_secs", JsonValue::Int(60)),
+        ("reason_code", JsonValue::String(String::from("patch"))),
+    ]);
+    let reboot_61 = params_from(&[
+        ("checkpoint_id", JsonValue::String(String::from("chk-61"))),
+        ("delay_secs", JsonValue::Int(61)),
+        ("reason_code", JsonValue::String(String::from("patch"))),
+    ]);
+
+    // Default HostCommandPolicy fails closed for ScheduleReboot even with delay_secs == 0.
+    assert!(matches!(
+        TypedHostCommand::parse(
+            TypedHostAction::ScheduleReboot,
+            &reboot_zero,
+            &default_policy
+        ),
+        Err(HostError::InvalidCommandParams(_))
+    ));
+
+    // Constructor and manual-struct validation reject out-of-range or inconsistent policies.
+    assert!(matches!(
+        RebootPolicy::allow_up_to(MAX_REBOOT_DELAY_SECS + 1),
+        Err(HostError::InvalidServerConfig(_))
+    ));
+    let invalid_disabled_with_delay = RebootPolicy {
+        allow_schedule_reboot: false,
+        max_delay_secs: 10,
+    };
+    assert!(matches!(
+        invalid_disabled_with_delay.validate(),
+        Err(HostError::InvalidServerConfig(_))
+    ));
+    let invalid_over_max = RebootPolicy {
+        allow_schedule_reboot: true,
+        max_delay_secs: MAX_REBOOT_DELAY_SECS + 1,
+    };
+    assert!(matches!(
+        invalid_over_max.validate(),
+        Err(HostError::InvalidServerConfig(_))
+    ));
+
+    // HostAdapterServer::new enforces invalid RebootPolicy fail-closed at startup.
+    let peer = PeerIdentity::Unix {
+        uid: 4200,
+        gid: 4200,
+    };
+    let acl = HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?;
+    for bad_reboot_policy in [invalid_disabled_with_delay, invalid_over_max] {
+        assert!(matches!(
+            HostAdapterServer::new(HostAdapterServerConfig {
+                client_acl: acl.clone(),
+                max_concurrent_connections: 1,
+                request_deadline_micros: 1_000_000,
+                send_error_frame_on_post_acl_denial: true,
+                command_policy: HostCommandPolicy::default().with_reboot(bad_reboot_policy),
+                peer_rejection_audit: PeerRejectionAuditPolicy::default(),
+            }),
+            Err(HostError::InvalidServerConfig(_))
+        ));
+    }
+
+    // Explicit RebootPolicy::allow_up_to(60) admits delay_secs <= 60 and rejects delay_secs > 60.
+    let bounded_policy = HostCommandPolicy::default().with_reboot(RebootPolicy::allow_up_to(60)?);
+    assert!(
+        TypedHostCommand::parse(
+            TypedHostAction::ScheduleReboot,
+            &reboot_zero,
+            &bounded_policy
+        )
+        .is_ok()
+    );
+    assert!(
+        TypedHostCommand::parse(TypedHostAction::ScheduleReboot, &reboot_60, &bounded_policy)
+            .is_ok()
+    );
+    assert!(matches!(
+        TypedHostCommand::parse(TypedHostAction::ScheduleReboot, &reboot_61, &bounded_policy),
+        Err(HostError::InvalidCommandParams(_))
+    ));
+
+    // End-to-end through HostAdapterServer: default policy denies ScheduleReboot before backend
+    // execution, whereas explicit RebootPolicy::allow_up_to(60) executes delay_secs == 60 and
+    // denies delay_secs == 61.
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let (ipc_trusted, ipc_signing) = make_keys("ipc-reboot-policy", suite);
+    let mut base_spec = TestWorkItemSpec::observe_default()?;
+    base_spec.action_kind = ActionKind::Converge;
+    let wall_clock = FixedHostIpcClock::new(BASE_NOW_UNIX, 5);
+    let lease_lookup = InMemoryHostIpcLeaseLookup::single(HostIpcLeaseBinding::new(
+        base_spec.lease_id.clone(),
+        base_spec.tenant_id.clone(),
+        base_spec.operation_id.clone(),
+        base_spec.step_id.clone(),
+        base_spec.target_id.clone(),
+        base_spec.executor_id.clone(),
+        base_spec.lease_window,
+    )?);
+    let target_id = base_spec.target_id.clone();
+    let executor_id = base_spec.executor_id.clone();
+    let auth_ctx = HostIpcAuthContext {
+        local_target_id: &target_id,
+        local_adapter_host_id: "adapter-01",
+        expected_executor_id: &executor_id,
+        lease_lookup: &lease_lookup,
+        clock_provider: &wall_clock,
+        trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+        crypto_profile: CryptoProfile::HybridDefenseInDepth,
+        expected_suite: suite,
+        profile_epoch: 0,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: None,
+        observed_assurance_label: None,
+        trusted_keys: &ipc_trusted,
+        signature_verifier: &TestVerifier,
+    };
+
+    let srv_default = HostAdapterServer::new(HostAdapterServerConfig {
+        client_acl: acl.clone(),
+        max_concurrent_connections: 2,
+        request_deadline_micros: 5_000_000,
+        send_error_frame_on_post_acl_denial: true,
+        command_policy: HostCommandPolicy::default(),
+        peer_rejection_audit: PeerRejectionAuditPolicy::default(),
+    })?;
+    let srv_bounded = HostAdapterServer::new(HostAdapterServerConfig {
+        client_acl: acl,
+        max_concurrent_connections: 2,
+        request_deadline_micros: 5_000_000,
+        send_error_frame_on_post_acl_denial: true,
+        command_policy: bounded_policy,
+        peer_rejection_audit: PeerRejectionAuditPolicy::default(),
+    })?;
+
+    let spec_60 = base_spec
+        .clone()
+        .with_step_commitment(TypedHostAction::ScheduleReboot, &reboot_60)?;
+    let (_, pd_60) = build_verified_work_item(&spec_60, BASE_NOW_UNIX)?;
+    let verifier_60 = StubWorkItemVerifier {
+        spec: spec_60.clone(),
+        verify_now_unix: BASE_NOW_UNIX,
+        fail: false,
+    };
+    let rev_60 = WorkItemStepReverifier::new(&verifier_60, &wall_clock);
+    let req_60_denied = make_signed_request(
+        "req-reboot-default-deny",
+        &spec_60.tenant_id,
+        &spec_60.operation_id,
+        &spec_60.step_id,
+        &spec_60.target_id,
+        "adapter-01",
+        &spec_60.executor_id,
+        &spec_60.lease_id,
+        pd_60,
+        TypedHostAction::ScheduleReboot,
+        reboot_60.clone(),
+        BASE_NOW_UNIX - 20,
+        BASE_NOW_UNIX + 200,
+        suite,
+        &ipc_signing,
+    )?;
+    let mut conn_deny =
+        MockServerConnection::new(peer.clone(), encode_frame(&req_60_denied.to_json()?)?);
+    let mut replay = HostIpcReplayGuard::new();
+    let mut backend_deny = RecordingBackend::ok(
+        HostStepOutcome::RebootRequired,
+        sha512_of(b"reboot-ev")?,
+        None,
+    );
+    let mut audit = InMemoryHostAuditSink::new();
+    let deny_outcome = srv_default.handle_connection(
+        &mut conn_deny,
+        &FixedMonoClock(1_000),
+        &auth_ctx,
+        &mut replay,
+        &rev_60,
+        &mut backend_deny,
+        &CryptoEvidenceHasher,
+        &mut audit,
+    )?;
+    assert!(matches!(
+        deny_outcome,
+        HostConnectionOutcome::RefusedOrFailed(ref resp)
+            if resp.outcome == HostStepOutcome::Refused
+                && resp.detail_code.as_deref() == Some(DETAIL_CODE_INVALID_COMMAND_PARAMS)
+    ));
+    assert_eq!(backend_deny.calls, 0);
+
+    let req_60_ok = make_signed_request(
+        "req-reboot-bounded-ok",
+        &spec_60.tenant_id,
+        &spec_60.operation_id,
+        &spec_60.step_id,
+        &spec_60.target_id,
+        "adapter-01",
+        &spec_60.executor_id,
+        &spec_60.lease_id,
+        pd_60,
+        TypedHostAction::ScheduleReboot,
+        reboot_60,
+        BASE_NOW_UNIX - 20,
+        BASE_NOW_UNIX + 200,
+        suite,
+        &ipc_signing,
+    )?;
+    let mut conn_ok = MockServerConnection::new(peer.clone(), encode_frame(&req_60_ok.to_json()?)?);
+    let mut replay_ok = HostIpcReplayGuard::new();
+    let mut backend_ok = RecordingBackend::ok(
+        HostStepOutcome::RebootRequired,
+        sha512_of(b"reboot-ok-ev")?,
+        None,
+    );
+    assert!(matches!(
+        srv_bounded.handle_connection(
+            &mut conn_ok,
+            &FixedMonoClock(1_000),
+            &auth_ctx,
+            &mut replay_ok,
+            &rev_60,
+            &mut backend_ok,
+            &CryptoEvidenceHasher,
+            &mut audit,
+        )?,
+        HostConnectionOutcome::Executed(HostStepResponse {
+            outcome: HostStepOutcome::RebootRequired,
+            ..
+        })
+    ));
+    assert_eq!(backend_ok.calls, 1);
+
+    let spec_61 = base_spec.with_step_commitment(TypedHostAction::ScheduleReboot, &reboot_61)?;
+    let (_, pd_61) = build_verified_work_item(&spec_61, BASE_NOW_UNIX)?;
+    let verifier_61 = StubWorkItemVerifier {
+        spec: spec_61.clone(),
+        verify_now_unix: BASE_NOW_UNIX,
+        fail: false,
+    };
+    let rev_61 = WorkItemStepReverifier::new(&verifier_61, &wall_clock);
+    let req_61 = make_signed_request(
+        "req-reboot-bounded-exceed",
+        &spec_61.tenant_id,
+        &spec_61.operation_id,
+        &spec_61.step_id,
+        &spec_61.target_id,
+        "adapter-01",
+        &spec_61.executor_id,
+        &spec_61.lease_id,
+        pd_61,
+        TypedHostAction::ScheduleReboot,
+        reboot_61,
+        BASE_NOW_UNIX - 20,
+        BASE_NOW_UNIX + 200,
+        suite,
+        &ipc_signing,
+    )?;
+    let mut conn_61 = MockServerConnection::new(peer, encode_frame(&req_61.to_json()?)?);
+    let mut replay_61 = HostIpcReplayGuard::new();
+    let mut backend_61 = RecordingBackend::ok(
+        HostStepOutcome::RebootRequired,
+        sha512_of(b"reboot-61-ev")?,
+        None,
+    );
+    let exceed_outcome = srv_bounded.handle_connection(
+        &mut conn_61,
+        &FixedMonoClock(1_000),
+        &auth_ctx,
+        &mut replay_61,
+        &rev_61,
+        &mut backend_61,
+        &CryptoEvidenceHasher,
+        &mut audit,
+    )?;
+    assert!(matches!(
+        exceed_outcome,
+        HostConnectionOutcome::RefusedOrFailed(ref resp)
+            if resp.outcome == HostStepOutcome::Refused
+                && resp.detail_code.as_deref() == Some(DETAIL_CODE_INVALID_COMMAND_PARAMS)
+    ));
+    assert_eq!(backend_61.calls, 0);
+
+    Ok(())
+}
+
+#[test]
+fn secondary_audit_and_response_write_failures_increment_server_counters() -> TestResult {
+    struct SelectiveFailingSink {
+        fail_on: fn(&HostAuditEvent) -> bool,
+    }
+    impl HostAuditSink for SelectiveFailingSink {
+        fn record(&mut self, event: HostAuditEvent) -> Result<(), HostError> {
+            if (self.fail_on)(&event) {
+                Err(HostError::AuditFailure("injected secondary sink failure"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let (ipc_trusted, ipc_signing) = make_keys("ipc-secondary-stats", suite);
+    let peer = PeerIdentity::Unix {
+        uid: 4300,
+        gid: 4300,
+    };
+    let server = HostAdapterServer::new(HostAdapterServerConfig {
+        client_acl: HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?,
+        max_concurrent_connections: 2,
+        request_deadline_micros: 5_000_000,
+        send_error_frame_on_post_acl_denial: true,
+        command_policy: HostCommandPolicy::default(),
+        peer_rejection_audit: PeerRejectionAuditPolicy::default(),
+    })?;
+    assert_eq!(
+        server.secondary_failure_stats(),
+        HostSecondaryFailureStats {
+            secondary_audit_failures: 0,
+            secondary_response_write_failures: 0,
+        }
+    );
+
+    let obs_params = params_from(&[("scope", JsonValue::String(String::from("system-summary")))]);
+    let spec = TestWorkItemSpec::observe_default()?
+        .with_step_commitment(TypedHostAction::InspectFacts, &obs_params)?;
+    let (_, plan_digest) = build_verified_work_item(&spec, BASE_NOW_UNIX)?;
+    let lease_lookup = InMemoryHostIpcLeaseLookup::single(HostIpcLeaseBinding::new(
+        spec.lease_id.clone(),
+        spec.tenant_id.clone(),
+        spec.operation_id.clone(),
+        spec.step_id.clone(),
+        spec.target_id.clone(),
+        spec.executor_id.clone(),
+        spec.lease_window,
+    )?);
+    let wall_clock = FixedHostIpcClock::new(BASE_NOW_UNIX, 5);
+    let auth_ctx = HostIpcAuthContext {
+        local_target_id: &spec.target_id,
+        local_adapter_host_id: "adapter-01",
+        expected_executor_id: &spec.executor_id,
+        lease_lookup: &lease_lookup,
+        clock_provider: &wall_clock,
+        trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+        crypto_profile: CryptoProfile::HybridDefenseInDepth,
+        expected_suite: suite,
+        profile_epoch: 0,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: None,
+        observed_assurance_label: None,
+        trusted_keys: &ipc_trusted,
+        signature_verifier: &TestVerifier,
+    };
+    let verifier_ok = StubWorkItemVerifier {
+        spec: spec.clone(),
+        verify_now_unix: BASE_NOW_UNIX,
+        fail: false,
+    };
+    let rev_ok = WorkItemStepReverifier::new(&verifier_ok, &wall_clock);
+    let verifier_fail = StubWorkItemVerifier {
+        spec: spec.clone(),
+        verify_now_unix: BASE_NOW_UNIX,
+        fail: true,
+    };
+    let rev_fail = WorkItemStepReverifier::new(&verifier_fail, &wall_clock);
+
+    let make_req_frame = |req_id: &str| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let req = make_signed_request(
+            req_id,
+            &spec.tenant_id,
+            &spec.operation_id,
+            &spec.step_id,
+            &spec.target_id,
+            "adapter-01",
+            &spec.executor_id,
+            &spec.lease_id,
+            plan_digest,
+            TypedHostAction::InspectFacts,
+            obs_params.clone(),
+            BASE_NOW_UNIX - 20,
+            BASE_NOW_UNIX + 200,
+            suite,
+            &ipc_signing,
+        )?;
+        Ok(encode_frame(&req.to_json()?)?)
+    };
+
+    // 1. Failing StepDispatchIntended audit + failing best-effort refusal frame write
+    //    increments secondary_response_write_failures while preserving primary AuditFailure.
+    let mut conn1 = MockServerConnection::new(peer.clone(), make_req_frame("req-sec-1")?);
+    conn1.fail_write = true;
+    let mut replay = HostIpcReplayGuard::new();
+    let mut backend = RecordingBackend::ok(
+        HostStepOutcome::Applied,
+        Sha512Digest::from_bytes([0x11; 64]),
+        None,
+    );
+    let mut sink_fail_disp = SelectiveFailingSink {
+        fail_on: |e| matches!(e, HostAuditEvent::StepDispatchIntended { .. }),
+    };
+    assert!(matches!(
+        server.handle_connection(
+            &mut conn1,
+            &FixedMonoClock(1_000),
+            &auth_ctx,
+            &mut replay,
+            &rev_ok,
+            &mut backend,
+            &CryptoEvidenceHasher,
+            &mut sink_fail_disp,
+        ),
+        Err(HostError::AuditFailure(_))
+    ));
+    assert_eq!(backend.calls, 0);
+    assert_eq!(
+        server.secondary_failure_stats(),
+        HostSecondaryFailureStats {
+            secondary_audit_failures: 0,
+            secondary_response_write_failures: 1,
+        }
+    );
+
+    // 2. Failing StepDispatchIntended audit + failing refusal response synthesis also
+    //    increments secondary_response_write_failures while preserving primary AuditFailure.
+    let mut conn2 = MockServerConnection::new(peer.clone(), make_req_frame("req-sec-2")?);
+    assert!(matches!(
+        server.handle_connection(
+            &mut conn2,
+            &FixedMonoClock(1_000),
+            &auth_ctx,
+            &mut replay,
+            &rev_ok,
+            &mut backend,
+            &FailingEvidenceHasher,
+            &mut sink_fail_disp,
+        ),
+        Err(HostError::AuditFailure(_))
+    ));
+    assert_eq!(
+        server.secondary_failure_stats(),
+        HostSecondaryFailureStats {
+            secondary_audit_failures: 0,
+            secondary_response_write_failures: 2,
+        }
+    );
+
+    // 3. Failing response write after StepExecuted + failing ResponseDeliveryFailed audit
+    //    increments secondary_audit_failures while preserving primary Transport error.
+    let mut conn3 = MockServerConnection::new(peer.clone(), make_req_frame("req-sec-3")?);
+    conn3.fail_write = true;
+    let mut sink_fail_delivery = SelectiveFailingSink {
+        fail_on: |e| matches!(e, HostAuditEvent::ResponseDeliveryFailed { .. }),
+    };
+    assert!(matches!(
+        server.handle_connection(
+            &mut conn3,
+            &FixedMonoClock(1_000),
+            &auth_ctx,
+            &mut replay,
+            &rev_ok,
+            &mut backend,
+            &CryptoEvidenceHasher,
+            &mut sink_fail_delivery,
+        ),
+        Err(HostError::Transport(_))
+    ));
+    assert_eq!(
+        server.secondary_failure_stats(),
+        HostSecondaryFailureStats {
+            secondary_audit_failures: 1,
+            secondary_response_write_failures: 2,
+        }
+    );
+
+    // 4. Failing response write inside emit_synthesized_response + failing ResponseDeliveryFailed
+    //    audit increments secondary_audit_failures while preserving primary Transport error.
+    let mut conn4 = MockServerConnection::new(peer.clone(), make_req_frame("req-sec-4")?);
+    conn4.fail_write = true;
+    assert!(matches!(
+        server.handle_connection(
+            &mut conn4,
+            &FixedMonoClock(1_000),
+            &auth_ctx,
+            &mut replay,
+            &rev_fail,
+            &mut backend,
+            &CryptoEvidenceHasher,
+            &mut sink_fail_delivery,
+        ),
+        Err(HostError::Transport(_))
+    ));
+    assert_eq!(
+        server.secondary_failure_stats(),
+        HostSecondaryFailureStats {
+            secondary_audit_failures: 2,
+            secondary_response_write_failures: 2,
+        }
+    );
+
+    // 5. Failing evidence hashing inside emit_synthesized_response + failing ResponseDeliveryFailed
+    //    audit increments secondary_audit_failures while preserving primary hasher error.
+    let mut conn5 = MockServerConnection::new(peer, make_req_frame("req-sec-5")?);
+    assert!(matches!(
+        server.handle_connection(
+            &mut conn5,
+            &FixedMonoClock(1_000),
+            &auth_ctx,
+            &mut replay,
+            &rev_fail,
+            &mut backend,
+            &FailingEvidenceHasher,
+            &mut sink_fail_delivery,
+        ),
+        Err(HostError::Transport(_))
+    ));
+    assert_eq!(
+        server.secondary_failure_stats(),
+        HostSecondaryFailureStats {
+            secondary_audit_failures: 3,
+            secondary_response_write_failures: 2,
         }
     );
 

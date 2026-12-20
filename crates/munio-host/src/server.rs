@@ -18,7 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -727,6 +727,25 @@ pub enum HostConnectionOutcome {
     RefusedOrFailed(HostStepResponse),
 }
 
+/// Monotonic observability counters tracking secondary audit-sink and best-effort response-write
+/// failures that occur while handling an already-failed primary operation in
+/// [`HostAdapterServer`].
+///
+/// Primary failures (such as pre-dispatch audit persistence errors, evidence hashing errors, or
+/// response delivery transport errors) are always returned directly to the caller; these counters
+/// ensure secondary sink or response-write errors on those failure paths remain observable rather
+/// than silently discarded.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HostSecondaryFailureStats {
+    /// Number of [`HostAuditEvent::ResponseDeliveryFailed`] audit records rejected by the local
+    /// audit sink after a response synthesis or transport write failure.
+    pub secondary_audit_failures: u64,
+    /// Number of best-effort `DETAIL_CODE_AUDIT_RECORD_FAILED` synthesized response writes (or
+    /// synthesis attempts) that failed after pre-dispatch [`HostAuditEvent::StepDispatchIntended`]
+    /// audit persistence failed.
+    pub secondary_response_write_failures: u64,
+}
+
 #[derive(Debug, Default)]
 struct PeerRejectionAuditState {
     window_start_micros: Option<u64>,
@@ -745,6 +764,8 @@ pub struct HostAdapterServer {
     connection_limiter: HostIpcConnectionLimiter,
     accept_limiter: HostIpcConnectionLimiter,
     peer_rejection_state: Mutex<PeerRejectionAuditState>,
+    secondary_audit_failures: AtomicU64,
+    secondary_response_write_failures: AtomicU64,
 }
 
 impl HostAdapterServer {
@@ -762,6 +783,8 @@ impl HostAdapterServer {
             connection_limiter,
             accept_limiter,
             peer_rejection_state: Mutex::new(PeerRejectionAuditState::default()),
+            secondary_audit_failures: AtomicU64::new(0),
+            secondary_response_write_failures: AtomicU64::new(0),
         })
     }
 
@@ -769,6 +792,18 @@ impl HostAdapterServer {
     #[must_use]
     pub const fn config(&self) -> &HostAdapterServerConfig {
         &self.config
+    }
+
+    /// Snapshot monotonic counters of secondary audit-sink and best-effort response-write failures
+    /// observed on error-handling paths.
+    #[must_use]
+    pub fn secondary_failure_stats(&self) -> HostSecondaryFailureStats {
+        HostSecondaryFailureStats {
+            secondary_audit_failures: self.secondary_audit_failures.load(Ordering::Relaxed),
+            secondary_response_write_failures: self
+                .secondary_response_write_failures
+                .load(Ordering::Relaxed),
+        }
     }
 
     /// Current number of active in-flight connections holding server permits.
@@ -1047,6 +1082,8 @@ impl HostAdapterServer {
                         .request_deadline_micros
                         .min(MAX_SATURATION_REJECTION_WRITE_DEADLINE_MICROS),
                 );
+                // Best-effort denial notification to a saturated peer: transport failure here is
+                // intentionally non-fatal so it never masks `audit_res` or `ConcurrencyLimitExceeded`.
                 let _ = conn.write_response_frame(&frame, rejection_timeout);
             }
             conn.close_connection();
@@ -1089,6 +1126,9 @@ impl HostAdapterServer {
                             remaining_deadline(mono_clock, deadline_monotonic_micros)
                         && let Ok(frame) = encode_wire_error_frame(wire_reason)
                     {
+                        // Best-effort denial notification to an already-rejected peer: transport
+                        // write failure here is intentionally non-fatal so it never obscures
+                        // `audit_res` or the authoritative authorization error `exec_err`.
                         let _ = conn.write_response_frame(&frame, remaining);
                     }
                     conn.close_connection();
@@ -1119,6 +1159,7 @@ impl HostAdapterServer {
                         param_err.to_string(),
                         evidence_hasher,
                         audit,
+                        &self.secondary_audit_failures,
                     );
                 }
                 Err(hash_err) => {
@@ -1133,6 +1174,7 @@ impl HostAdapterServer {
                         hash_err.to_string(),
                         evidence_hasher,
                         audit,
+                        &self.secondary_audit_failures,
                     );
                 }
             },
@@ -1148,6 +1190,7 @@ impl HostAdapterServer {
                     param_err.to_string(),
                     evidence_hasher,
                     audit,
+                    &self.secondary_audit_failures,
                 );
             }
         };
@@ -1179,6 +1222,7 @@ impl HostAdapterServer {
                     reverify_err.to_string(),
                     evidence_hasher,
                     audit,
+                    &self.secondary_audit_failures,
                 );
             }
         };
@@ -1208,6 +1252,7 @@ impl HostAdapterServer {
                 ),
                 evidence_hasher,
                 audit,
+                &self.secondary_audit_failures,
             );
         };
         if remaining_deadline(mono_clock, exec_deadline_monotonic_micros).is_err() {
@@ -1222,6 +1267,7 @@ impl HostAdapterServer {
                 String::from("host IPC request deadline expired before backend dispatch"),
                 evidence_hasher,
                 audit,
+                &self.secondary_audit_failures,
             );
         }
 
@@ -1241,6 +1287,7 @@ impl HostAdapterServer {
                 String::from("host step execution cancelled before backend dispatch"),
                 evidence_hasher,
                 audit,
+                &self.secondary_audit_failures,
             );
         }
         if let Err(audit_err) = audit.record(HostAuditEvent::StepDispatchIntended {
@@ -1250,20 +1297,32 @@ impl HostAdapterServer {
             action: req.action,
             command_commitment: verified_step.binding().host_step_commitment(),
         }) {
-            if let Ok(response) = build_synthesized_response(
+            match build_synthesized_response(
                 req,
                 HostStepOutcome::Refused,
                 DETAIL_CODE_AUDIT_RECORD_FAILED,
                 evidence_hasher,
             ) {
-                let _ = write_correlated_response(
-                    conn,
-                    mono_clock,
-                    deadline_monotonic_micros,
-                    &response,
-                );
-            } else {
-                conn.close_connection();
+                Ok(response) => {
+                    if write_correlated_response(
+                        conn,
+                        mono_clock,
+                        deadline_monotonic_micros,
+                        &response,
+                    )
+                    .is_err()
+                    {
+                        let _ = self
+                            .secondary_response_write_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Err(_) => {
+                    let _ = self
+                        .secondary_response_write_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    conn.close_connection();
+                }
             }
             return Err(audit_err);
         }
@@ -1281,6 +1340,7 @@ impl HostAdapterServer {
                 ),
                 evidence_hasher,
                 audit,
+                &self.secondary_audit_failures,
             );
         }
         let Ok(dispatch_remaining) = remaining_deadline(mono_clock, exec_deadline_monotonic_micros)
@@ -1298,6 +1358,7 @@ impl HostAdapterServer {
                 ),
                 evidence_hasher,
                 audit,
+                &self.secondary_audit_failures,
             );
         };
         let exec_ctx = HostStepExecutionContext::new(
@@ -1338,6 +1399,7 @@ impl HostAdapterServer {
                         String::from(invalid_reason),
                         evidence_hasher,
                         audit,
+                        &self.secondary_audit_failures,
                     );
                 }
 
@@ -1376,13 +1438,20 @@ impl HostAdapterServer {
                     deadline_monotonic_micros,
                     &response,
                 ) {
-                    let _ = audit.record(HostAuditEvent::ResponseDeliveryFailed {
-                        peer: os_client_peer,
-                        request_id: response.request_id.clone(),
-                        tenant_id: response.tenant_id.clone(),
-                        action: response.action,
-                        internal_error: delivery_err.to_string(),
-                    });
+                    if audit
+                        .record(HostAuditEvent::ResponseDeliveryFailed {
+                            peer: os_client_peer,
+                            request_id: response.request_id.clone(),
+                            tenant_id: response.tenant_id.clone(),
+                            action: response.action,
+                            internal_error: delivery_err.to_string(),
+                        })
+                        .is_err()
+                    {
+                        let _ = self
+                            .secondary_audit_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     return Err(delivery_err);
                 }
                 Ok(HostConnectionOutcome::Executed(response))
@@ -1398,6 +1467,7 @@ impl HostAdapterServer {
                 backend_err.to_string(),
                 evidence_hasher,
                 audit,
+                &self.secondary_audit_failures,
             ),
         }
     }
@@ -1498,7 +1568,7 @@ fn remaining_deadline(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Internal synthesized refusal/failure helper takes explicit connection, clock, deadline, peer, request, outcome, detail code, audit reason, hasher, and audit sink"
+    reason = "Internal synthesized refusal/failure helper takes explicit connection, clock, deadline, peer, request, outcome, detail code, audit reason, hasher, audit sink, and secondary failure counter"
 )]
 fn emit_synthesized_response(
     conn: &mut dyn HostIpcServerConnection,
@@ -1511,6 +1581,7 @@ fn emit_synthesized_response(
     internal_reason: String,
     evidence_hasher: &dyn HostEvidenceHasher,
     audit: &mut dyn HostAuditSink,
+    secondary_audit_failures: &AtomicU64,
 ) -> Result<HostConnectionOutcome, HostError> {
     // Record the authoritative refusal or backend-failure diagnostic strictly BEFORE hashing or
     // writing the synthesized response so evidence-hashing or delivery failures never suppress the
@@ -1529,13 +1600,18 @@ fn emit_synthesized_response(
     let response = match build_synthesized_response(req, outcome, detail_code, evidence_hasher) {
         Ok(resp) => resp,
         Err(err) => {
-            let _ = audit.record(HostAuditEvent::ResponseDeliveryFailed {
-                peer,
-                request_id: req.request_id.clone(),
-                tenant_id: req.tenant_id.clone(),
-                action: req.action,
-                internal_error: err.to_string(),
-            });
+            if audit
+                .record(HostAuditEvent::ResponseDeliveryFailed {
+                    peer,
+                    request_id: req.request_id.clone(),
+                    tenant_id: req.tenant_id.clone(),
+                    action: req.action,
+                    internal_error: err.to_string(),
+                })
+                .is_err()
+            {
+                let _ = secondary_audit_failures.fetch_add(1, Ordering::Relaxed);
+            }
             conn.close_connection();
             return Err(err);
         }
@@ -1543,13 +1619,18 @@ fn emit_synthesized_response(
     if let Err(delivery_err) =
         write_correlated_response(conn, mono_clock, deadline_monotonic_micros, &response)
     {
-        let _ = audit.record(HostAuditEvent::ResponseDeliveryFailed {
-            peer,
-            request_id: req.request_id.clone(),
-            tenant_id: req.tenant_id.clone(),
-            action: req.action,
-            internal_error: delivery_err.to_string(),
-        });
+        if audit
+            .record(HostAuditEvent::ResponseDeliveryFailed {
+                peer,
+                request_id: req.request_id.clone(),
+                tenant_id: req.tenant_id.clone(),
+                action: req.action,
+                internal_error: delivery_err.to_string(),
+            })
+            .is_err()
+        {
+            let _ = secondary_audit_failures.fetch_add(1, Ordering::Relaxed);
+        }
         return Err(delivery_err);
     }
     Ok(HostConnectionOutcome::RefusedOrFailed(response))

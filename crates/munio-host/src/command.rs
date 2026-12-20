@@ -225,6 +225,16 @@ impl PackageManagerKind {
             _ => None,
         }
     }
+
+    /// Return `true` only for Windows package-manager backends with documented ASCII
+    /// case-insensitive package identifier semantics (`winget`, `msi`).
+    ///
+    /// All POSIX/Linux/macOS package managers and [`Self::Default`] use byte-exact identity
+    /// matching and deduplication.
+    #[must_use]
+    pub const fn uses_case_insensitive_identity(self) -> bool {
+        matches!(self, Self::Winget | Self::Msi)
+    }
 }
 
 /// Validated parameters for [`TypedHostAction::ManagePackage`].
@@ -288,6 +298,56 @@ impl ServiceDesiredState {
     }
 }
 
+/// Closed enumeration of supported OS service manager backends.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ServiceManagerKind {
+    /// Platform default service manager (byte-exact identity matching).
+    #[default]
+    Default,
+    /// Linux `systemd` service manager (byte-exact unit identity).
+    Systemd,
+    /// macOS `launchd` service manager (byte-exact label identity).
+    Launchd,
+    /// Windows Service Control Manager (documented ASCII case-insensitive service names).
+    WindowsScm,
+    /// Alpine/Gentoo OpenRC service manager (byte-exact service identity).
+    OpenRc,
+}
+
+impl ServiceManagerKind {
+    /// Canonical lowercase wire string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Systemd => "systemd",
+            Self::Launchd => "launchd",
+            Self::WindowsScm => "windows-scm",
+            Self::OpenRc => "openrc",
+        }
+    }
+
+    /// Parse canonical lowercase wire string.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "default" => Some(Self::Default),
+            "systemd" => Some(Self::Systemd),
+            "launchd" => Some(Self::Launchd),
+            "windows-scm" => Some(Self::WindowsScm),
+            "openrc" => Some(Self::OpenRc),
+            _ => None,
+        }
+    }
+
+    /// Return `true` only for service manager backends with documented ASCII case-insensitive
+    /// service identity semantics ([`Self::WindowsScm`]).
+    #[must_use]
+    pub const fn uses_case_insensitive_identity(self) -> bool {
+        matches!(self, Self::WindowsScm)
+    }
+}
+
 /// Validated parameters for [`TypedHostAction::ManageService`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManageServiceCommand {
@@ -295,6 +355,8 @@ pub struct ManageServiceCommand {
     pub service_name: String,
     /// Target service state.
     pub desired_state: ServiceDesiredState,
+    /// Target service manager backend (defaults to [`ServiceManagerKind::Default`]).
+    pub manager: ServiceManagerKind,
 }
 
 /// Path syntax classification for a validated [`HostFilePath`].
@@ -1030,6 +1092,13 @@ impl PolicyBackendKind {
             _ => None,
         }
     }
+
+    /// Return `true` only for policy backends with documented ASCII case-insensitive key
+    /// semantics ([`Self::Registry`]).
+    #[must_use]
+    pub const fn uses_case_insensitive_identity(self) -> bool {
+        matches!(self, Self::Registry)
+    }
 }
 
 /// Validated, non-protected policy setting key or namespace prefix admitted into a
@@ -1088,7 +1157,11 @@ impl PolicySettingPrefix {
     }
 
     /// Return `true` if `key` for `backend_kind` equals or falls under this prefix on a clean
-    /// backend segment boundary (case-insensitively on ASCII).
+    /// backend segment boundary.
+    ///
+    /// Matching is byte-exact for all non-Windows backends (`sysctl`, `defaults`, `pam`,
+    /// `systemd-unit`, `firewall-rule`, `audit-rule`) and ASCII case-insensitive only for
+    /// [`PolicyBackendKind::Registry`].
     #[must_use]
     pub fn matches_key(&self, backend_kind: PolicyBackendKind, key: &str) -> bool {
         if self.backend_kind != backend_kind {
@@ -1148,7 +1221,10 @@ impl PolicySettingPolicy {
         self
     }
 
-    /// Validate policy bounds and case-insensitive prefix deduplication at server startup.
+    /// Validate policy bounds and backend-aware prefix deduplication at server startup.
+    ///
+    /// Deduplication is byte-exact for all non-Windows backends and ASCII case-insensitive (with
+    /// canonical hive normalization) only for [`PolicyBackendKind::Registry`].
     ///
     /// # Errors
     ///
@@ -1286,10 +1362,22 @@ impl ServiceTargetName {
         &self.0
     }
 
-    /// Return `true` if `candidate` matches this allowlist entry (ASCII case-insensitively).
+    /// Return `true` if `candidate` matches this allowlist entry byte-for-byte.
     #[must_use]
     pub fn matches(&self, candidate: &str) -> bool {
-        self.0.eq_ignore_ascii_case(candidate)
+        self.0 == candidate
+    }
+
+    /// Return `true` if `candidate` matches this allowlist entry under `manager`'s identity
+    /// semantics (ASCII case-insensitive only for [`ServiceManagerKind::WindowsScm`]; byte-exact
+    /// for all other service managers and [`ServiceManagerKind::Default`]).
+    #[must_use]
+    pub fn matches_for_manager(&self, manager: ServiceManagerKind, candidate: &str) -> bool {
+        if manager.uses_case_insensitive_identity() {
+            self.0.eq_ignore_ascii_case(candidate)
+        } else {
+            self.0 == candidate
+        }
     }
 }
 
@@ -1303,13 +1391,17 @@ impl fmt::Display for ServiceTargetName {
 /// [`TypedHostAction::ManageService`] mutations and `VerifyPostcondition(ServiceState)` read
 /// checks.
 ///
-/// Defaults to fail-closed:
+/// Defaults to fail-closed with byte-exact identity matching:
 /// - an empty [`Self::allowed_mutation_services`] rejects every `ManageService` request;
 /// - when both [`Self::allowed_mutation_services`] and [`Self::allowed_read_services`] are empty,
-///   every `VerifyPostcondition(ServiceState)` check is rejected; and
+///   every `VerifyPostcondition(ServiceState)` check is rejected;
+/// - identity matching and deduplication are byte-exact unless [`Self::manager`] is explicitly
+///   configured to a case-insensitive backend ([`ServiceManagerKind::WindowsScm`]); and
 /// - protected security, auth, firewall, audit, init, and agent services are ALWAYS rejected.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ServiceTargetPolicy {
+    /// Explicit service manager backend governing identity matching and deduplication semantics.
+    pub manager: ServiceManagerKind,
     /// Non-protected service names permitted for `ManageService` mutations and
     /// `VerifyPostcondition(ServiceState)` reads.
     pub allowed_mutation_services: Vec<ServiceTargetName>,
@@ -1321,13 +1413,22 @@ pub struct ServiceTargetPolicy {
 impl ServiceTargetPolicy {
     /// Construct a policy permitting `ManageService` mutations (and matching `ServiceState`
     /// postcondition reads) only for `allowed_mutation_services`, with zero additional read-only
-    /// services.
+    /// services and byte-exact [`ServiceManagerKind::Default`] identity matching.
     #[must_use]
     pub const fn new(allowed_mutation_services: Vec<ServiceTargetName>) -> Self {
         Self {
+            manager: ServiceManagerKind::Default,
             allowed_mutation_services,
             allowed_read_services: Vec::new(),
         }
+    }
+
+    /// Select the explicit [`ServiceManagerKind`] governing this policy's backend compatibility,
+    /// identity matching, and deduplication semantics.
+    #[must_use]
+    pub const fn with_manager(mut self, manager: ServiceManagerKind) -> Self {
+        self.manager = manager;
+        self
     }
 
     /// Attach additional read-only service names permitted for
@@ -1341,7 +1442,10 @@ impl ServiceTargetPolicy {
         self
     }
 
-    /// Validate policy bounds and case-insensitive deduplication at server startup.
+    /// Validate policy bounds and backend-aware deduplication at server startup.
+    ///
+    /// Deduplication is byte-exact by default and ASCII case-insensitive only when
+    /// [`Self::manager`] is [`ServiceManagerKind::WindowsScm`].
     ///
     /// # Errors
     ///
@@ -1358,9 +1462,15 @@ impl ServiceTargetPolicy {
                 "service_target_policy allowed_read_services exceeds maximum entry count",
             ));
         }
+        let fold_case = self.manager.uses_case_insensitive_identity();
         let mut seen_mutation = BTreeSet::new();
         for svc in &self.allowed_mutation_services {
-            if !seen_mutation.insert(svc.as_str().to_ascii_lowercase()) {
+            let key = if fold_case {
+                svc.as_str().to_ascii_lowercase()
+            } else {
+                svc.as_str().to_owned()
+            };
+            if !seen_mutation.insert(key) {
                 return Err(HostError::InvalidServerConfig(
                     "service_target_policy allowed_mutation_services contains duplicate entries",
                 ));
@@ -1368,7 +1478,12 @@ impl ServiceTargetPolicy {
         }
         let mut seen_read = BTreeSet::new();
         for svc in &self.allowed_read_services {
-            if !seen_read.insert(svc.as_str().to_ascii_lowercase()) {
+            let key = if fold_case {
+                svc.as_str().to_ascii_lowercase()
+            } else {
+                svc.as_str().to_owned()
+            };
+            if !seen_read.insert(key) {
                 return Err(HostError::InvalidServerConfig(
                     "service_target_policy allowed_read_services contains duplicate entries",
                 ));
@@ -1377,23 +1492,31 @@ impl ServiceTargetPolicy {
         Ok(())
     }
 
-    /// Enforce protected-service exclusions and mutation allowlisting against a parsed
-    /// [`ManageServiceCommand`].
+    /// Enforce protected-service exclusions, backend compatibility, and mutation allowlisting
+    /// against a parsed [`ManageServiceCommand`].
     ///
     /// # Errors
     ///
-    /// Returns [`HostError::InvalidCommandParams`] if the service is protected or falls outside
-    /// [`Self::allowed_mutation_services`].
+    /// Returns [`HostError::InvalidCommandParams`] if the service is protected, targets an
+    /// incompatible service manager backend, or falls outside [`Self::allowed_mutation_services`].
     pub fn validate_manage_service(&self, cmd: &ManageServiceCommand) -> Result<(), HostError> {
         if is_protected_service_name(&cmd.service_name) {
             return Err(HostError::InvalidCommandParams(
                 "manage-service service_name targets a protected system or security service",
             ));
         }
+        if self.manager != ServiceManagerKind::Default
+            && cmd.manager != ServiceManagerKind::Default
+            && cmd.manager != self.manager
+        {
+            return Err(HostError::InvalidCommandParams(
+                "manage-service manager does not match configured service_target_policy manager",
+            ));
+        }
         let allowed = self
             .allowed_mutation_services
             .iter()
-            .any(|svc| svc.matches(&cmd.service_name));
+            .any(|svc| svc.matches_for_manager(self.manager, &cmd.service_name));
         if !allowed {
             return Err(HostError::InvalidCommandParams(
                 "manage-service service_name is outside configured allowed_mutation_services",
@@ -1423,7 +1546,7 @@ impl ServiceTargetPolicy {
                 .allowed_mutation_services
                 .iter()
                 .chain(self.allowed_read_services.iter())
-                .any(|svc| svc.matches(&cmd.subject_id));
+                .any(|svc| svc.matches_for_manager(self.manager, &cmd.subject_id));
             if !allowed {
                 return Err(HostError::InvalidCommandParams(
                     "verify-postcondition service-state subject_id is outside configured allowed_mutation_services and allowed_read_services",
@@ -1465,10 +1588,23 @@ impl PackageTargetName {
         &self.0
     }
 
-    /// Return `true` if `candidate` matches this allowlist entry (ASCII case-insensitively).
+    /// Return `true` if `candidate` matches this allowlist entry byte-for-byte.
     #[must_use]
     pub fn matches(&self, candidate: &str) -> bool {
-        self.0.eq_ignore_ascii_case(candidate)
+        self.0 == candidate
+    }
+
+    /// Return `true` if `candidate` matches this allowlist entry under `manager`'s identity
+    /// semantics (ASCII case-insensitive only for Windows package managers
+    /// [`PackageManagerKind::Winget`] and [`PackageManagerKind::Msi`]; byte-exact for all other
+    /// package managers and [`PackageManagerKind::Default`]).
+    #[must_use]
+    pub fn matches_for_manager(&self, manager: PackageManagerKind, candidate: &str) -> bool {
+        if manager.uses_case_insensitive_identity() {
+            self.0.eq_ignore_ascii_case(candidate)
+        } else {
+            self.0 == candidate
+        }
     }
 }
 
@@ -1482,13 +1618,18 @@ impl fmt::Display for PackageTargetName {
 /// [`TypedHostAction::ManagePackage`] mutations and `VerifyPostcondition(PackageVersion)` read
 /// checks.
 ///
-/// Defaults to fail-closed:
+/// Defaults to fail-closed with byte-exact identity matching:
 /// - an empty [`Self::allowed_mutation_packages`] rejects every `ManagePackage` request;
 /// - when both [`Self::allowed_mutation_packages`] and [`Self::allowed_read_packages`] are empty,
-///   every `VerifyPostcondition(PackageVersion)` check is rejected; and
+///   every `VerifyPostcondition(PackageVersion)` check is rejected;
+/// - identity matching and deduplication are byte-exact unless [`Self::manager`] is explicitly
+///   configured to a case-insensitive Windows package manager ([`PackageManagerKind::Winget`] or
+///   [`PackageManagerKind::Msi`]); and
 /// - protected core OS, kernel, auth, package-manager, and agent packages are ALWAYS rejected.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageTargetPolicy {
+    /// Explicit package manager backend governing identity matching and deduplication semantics.
+    pub manager: PackageManagerKind,
     /// Non-protected package names permitted for `ManagePackage` mutations and
     /// `VerifyPostcondition(PackageVersion)` reads.
     pub allowed_mutation_packages: Vec<PackageTargetName>,
@@ -1497,16 +1638,35 @@ pub struct PackageTargetPolicy {
     pub allowed_read_packages: Vec<PackageTargetName>,
 }
 
+impl Default for PackageTargetPolicy {
+    fn default() -> Self {
+        Self {
+            manager: PackageManagerKind::Default,
+            allowed_mutation_packages: Vec::new(),
+            allowed_read_packages: Vec::new(),
+        }
+    }
+}
+
 impl PackageTargetPolicy {
     /// Construct a policy permitting `ManagePackage` mutations (and matching `PackageVersion`
     /// postcondition reads) only for `allowed_mutation_packages`, with zero additional read-only
-    /// packages.
+    /// packages and byte-exact [`PackageManagerKind::Default`] identity matching.
     #[must_use]
     pub const fn new(allowed_mutation_packages: Vec<PackageTargetName>) -> Self {
         Self {
+            manager: PackageManagerKind::Default,
             allowed_mutation_packages,
             allowed_read_packages: Vec::new(),
         }
+    }
+
+    /// Select the explicit [`PackageManagerKind`] governing this policy's backend compatibility,
+    /// identity matching, and deduplication semantics.
+    #[must_use]
+    pub const fn with_manager(mut self, manager: PackageManagerKind) -> Self {
+        self.manager = manager;
+        self
     }
 
     /// Attach additional read-only package names permitted for
@@ -1520,7 +1680,11 @@ impl PackageTargetPolicy {
         self
     }
 
-    /// Validate policy bounds and case-insensitive deduplication at server startup.
+    /// Validate policy bounds and backend-aware deduplication at server startup.
+    ///
+    /// Deduplication is byte-exact by default and ASCII case-insensitive only when
+    /// [`Self::manager`] is a case-insensitive Windows package manager
+    /// ([`PackageManagerKind::Winget`] or [`PackageManagerKind::Msi`]).
     ///
     /// # Errors
     ///
@@ -1537,9 +1701,15 @@ impl PackageTargetPolicy {
                 "package_target_policy allowed_read_packages exceeds maximum entry count",
             ));
         }
+        let fold_case = self.manager.uses_case_insensitive_identity();
         let mut seen_mutation = BTreeSet::new();
         for pkg in &self.allowed_mutation_packages {
-            if !seen_mutation.insert(pkg.as_str().to_ascii_lowercase()) {
+            let key = if fold_case {
+                pkg.as_str().to_ascii_lowercase()
+            } else {
+                pkg.as_str().to_owned()
+            };
+            if !seen_mutation.insert(key) {
                 return Err(HostError::InvalidServerConfig(
                     "package_target_policy allowed_mutation_packages contains duplicate entries",
                 ));
@@ -1547,7 +1717,12 @@ impl PackageTargetPolicy {
         }
         let mut seen_read = BTreeSet::new();
         for pkg in &self.allowed_read_packages {
-            if !seen_read.insert(pkg.as_str().to_ascii_lowercase()) {
+            let key = if fold_case {
+                pkg.as_str().to_ascii_lowercase()
+            } else {
+                pkg.as_str().to_owned()
+            };
+            if !seen_read.insert(key) {
                 return Err(HostError::InvalidServerConfig(
                     "package_target_policy allowed_read_packages contains duplicate entries",
                 ));
@@ -1556,23 +1731,31 @@ impl PackageTargetPolicy {
         Ok(())
     }
 
-    /// Enforce protected-package exclusions and mutation allowlisting against a parsed
-    /// [`ManagePackageCommand`].
+    /// Enforce protected-package exclusions, backend compatibility, and mutation allowlisting
+    /// against a parsed [`ManagePackageCommand`].
     ///
     /// # Errors
     ///
-    /// Returns [`HostError::InvalidCommandParams`] if the package is protected or falls outside
-    /// [`Self::allowed_mutation_packages`].
+    /// Returns [`HostError::InvalidCommandParams`] if the package is protected, targets an
+    /// incompatible package manager backend, or falls outside [`Self::allowed_mutation_packages`].
     pub fn validate_manage_package(&self, cmd: &ManagePackageCommand) -> Result<(), HostError> {
         if is_protected_package_name(&cmd.package_name) {
             return Err(HostError::InvalidCommandParams(
                 "manage-package package_name targets a protected core OS or security package",
             ));
         }
+        if self.manager != PackageManagerKind::Default
+            && cmd.manager != PackageManagerKind::Default
+            && cmd.manager != self.manager
+        {
+            return Err(HostError::InvalidCommandParams(
+                "manage-package manager does not match configured package_target_policy manager",
+            ));
+        }
         let allowed = self
             .allowed_mutation_packages
             .iter()
-            .any(|pkg| pkg.matches(&cmd.package_name));
+            .any(|pkg| pkg.matches_for_manager(self.manager, &cmd.package_name));
         if !allowed {
             return Err(HostError::InvalidCommandParams(
                 "manage-package package_name is outside configured allowed_mutation_packages",
@@ -1602,7 +1785,7 @@ impl PackageTargetPolicy {
                 .allowed_mutation_packages
                 .iter()
                 .chain(self.allowed_read_packages.iter())
-                .any(|pkg| pkg.matches(&cmd.subject_id));
+                .any(|pkg| pkg.matches_for_manager(self.manager, &cmd.subject_id));
             if !allowed {
                 return Err(HostError::InvalidCommandParams(
                     "verify-postcondition package-version subject_id is outside configured allowed_mutation_packages and allowed_read_packages",
@@ -1613,11 +1796,83 @@ impl PackageTargetPolicy {
     }
 }
 
+/// Server-configured local policy governing [`TypedHostAction::ScheduleReboot`].
+///
+/// Defaults to fail-closed (`allow_schedule_reboot: false`, `max_delay_secs: 0`) so a host
+/// adapter never admits reboot scheduling unless explicitly enabled by local server policy.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RebootPolicy {
+    /// Whether [`TypedHostAction::ScheduleReboot`] is permitted on this host adapter.
+    pub allow_schedule_reboot: bool,
+    /// Maximum permitted reboot delay in seconds when scheduling is enabled
+    /// (must not exceed [`MAX_REBOOT_DELAY_SECS`]).
+    pub max_delay_secs: u64,
+}
+
+impl RebootPolicy {
+    /// Construct a policy permitting [`TypedHostAction::ScheduleReboot`] up to `max_delay_secs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError::InvalidServerConfig`] if `max_delay_secs` exceeds
+    /// [`MAX_REBOOT_DELAY_SECS`].
+    pub fn allow_up_to(max_delay_secs: u64) -> Result<Self, HostError> {
+        let policy = Self {
+            allow_schedule_reboot: true,
+            max_delay_secs,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// Validate reboot policy bounds at server startup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError::InvalidServerConfig`] if [`Self::max_delay_secs`] exceeds
+    /// [`MAX_REBOOT_DELAY_SECS`] or is non-zero while [`Self::allow_schedule_reboot`] is `false`.
+    pub fn validate(&self) -> Result<(), HostError> {
+        if !self.allow_schedule_reboot && self.max_delay_secs > 0 {
+            return Err(HostError::InvalidServerConfig(
+                "reboot_policy max_delay_secs must be 0 when allow_schedule_reboot is false",
+            ));
+        }
+        if self.max_delay_secs > MAX_REBOOT_DELAY_SECS {
+            return Err(HostError::InvalidServerConfig(
+                "reboot_policy max_delay_secs exceeds MAX_REBOOT_DELAY_SECS",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Enforce local reboot authorization and delay ceiling against a parsed
+    /// [`ScheduleRebootCommand`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError::InvalidCommandParams`] if reboot scheduling is disabled or if
+    /// `cmd.delay_secs` exceeds the configured policy ceiling.
+    pub fn validate_schedule_reboot(&self, cmd: &ScheduleRebootCommand) -> Result<(), HostError> {
+        if !self.allow_schedule_reboot {
+            return Err(HostError::InvalidCommandParams(
+                "schedule-reboot is disabled by configured reboot_policy",
+            ));
+        }
+        let effective_max = self.max_delay_secs.min(MAX_REBOOT_DELAY_SECS);
+        if cmd.delay_secs > effective_max {
+            return Err(HostError::InvalidCommandParams(
+                "schedule-reboot delay_secs exceeds configured reboot_policy max_delay_secs",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Aggregated fail-closed target policies enforced by [`TypedHostCommand::parse`] and
 /// [`crate::server::HostAdapterServer`].
 ///
 /// Defaults to fail-closed across every managed target category (`file`, `policy_setting`,
-/// `service`, and `package`).
+/// `service`, `package`, and `reboot`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct HostCommandPolicy {
     /// Managed file roots, ownership allowlists, and writable-mode exceptions.
@@ -1628,6 +1883,8 @@ pub struct HostCommandPolicy {
     pub service: ServiceTargetPolicy,
     /// Managed OS package allowlists.
     pub package: PackageTargetPolicy,
+    /// Local reboot scheduling policy.
+    pub reboot: RebootPolicy,
 }
 
 impl HostCommandPolicy {
@@ -1659,6 +1916,13 @@ impl HostCommandPolicy {
         self
     }
 
+    /// Attach a [`RebootPolicy`].
+    #[must_use]
+    pub fn with_reboot(mut self, reboot: RebootPolicy) -> Self {
+        self.reboot = reboot;
+        self
+    }
+
     /// Validate every sub-policy at server startup.
     ///
     /// # Errors
@@ -1670,6 +1934,7 @@ impl HostCommandPolicy {
         self.policy_setting.validate()?;
         self.service.validate()?;
         self.package.validate()?;
+        self.reboot.validate()?;
         Ok(())
     }
 }
@@ -1832,18 +2097,18 @@ impl TypedHostCommand {
     /// Parse and strictly validate `params` against the closed schema of `action`, enforcing
     /// `policy` fail-closed across files (`ManageFile`, `VerifyPostcondition::FileDigest`),
     /// policy settings (`ApplyPolicySetting`, `VerifyPostcondition::PolicySetting`), services
-    /// (`ManageService`, `VerifyPostcondition::ServiceState`), and packages (`ManagePackage`,
-    /// `VerifyPostcondition::PackageVersion`).
+    /// (`ManageService`, `VerifyPostcondition::ServiceState`), packages (`ManagePackage`,
+    /// `VerifyPostcondition::PackageVersion`), and reboots (`ScheduleReboot`).
     ///
-    /// `HostCommandPolicy::default()` is fail-closed across all four target categories, ensuring
+    /// `HostCommandPolicy::default()` is fail-closed across all five target categories, ensuring
     /// no public caller can parse an unconfined mutating or target-probing host command.
     ///
     /// # Errors
     ///
     /// Returns [`HostError::InvalidCommandParams`] on any missing required field, unknown field,
     /// wrong JSON type, unsafe identifier/path/mode/key, protected system path/policy/service/
-    /// package target, allowlist violation, writable-mode or ownership violation, or missing
-    /// pinned digest.
+    /// package target, allowlist violation, disabled or over-bound reboot scheduling,
+    /// writable-mode or ownership violation, or missing pinned digest.
     pub fn parse(
         action: TypedHostAction,
         params: &BTreeMap<String, JsonValue>,
@@ -1872,7 +2137,9 @@ impl TypedHostCommand {
                 Ok(Self::ApplyPolicySetting(cmd))
             }
             TypedHostAction::ScheduleReboot => {
-                parse_schedule_reboot(params).map(Self::ScheduleReboot)
+                let cmd = parse_schedule_reboot(params)?;
+                policy.reboot.validate_schedule_reboot(&cmd)?;
+                Ok(Self::ScheduleReboot(cmd))
             }
             TypedHostAction::VerifyPostcondition => {
                 let cmd = parse_verify_postcondition(params)?;
@@ -2172,6 +2439,13 @@ fn starts_with_delimited_ci(haystack: &[u8], prefix: &[u8], sep: u8) -> bool {
     haystack.len() == prefix.len() || haystack[prefix.len()] == sep
 }
 
+fn starts_with_delimited_exact(haystack: &[u8], prefix: &[u8], sep: u8) -> bool {
+    if !haystack.starts_with(prefix) {
+        return false;
+    }
+    haystack.len() == prefix.len() || haystack[prefix.len()] == sep
+}
+
 fn starts_with_package_stem_ci(pkg: &[u8], stem: &[u8]) -> bool {
     if !starts_with_ignore_ascii_case_bytes(pkg, stem) {
         return false;
@@ -2387,6 +2661,10 @@ pub fn is_protected_package_name(package_name: &str) -> bool {
     is_protected_package_name_bytes(package_name.as_bytes())
 }
 
+/// Return the canonical hive tag for non-protected Windows Registry hives.
+///
+/// `HKCR`/`HKEY_CLASSES_ROOT` and unknown hives intentionally return `None` so every caller
+/// (protection checks, prefix matching, and deduplication) fails closed without dead branches.
 fn canonical_registry_hive_tag(hive: &[u8]) -> Option<&'static [u8]> {
     if eq_ignore_ascii_case_bytes(hive, b"HKLM")
         || eq_ignore_ascii_case_bytes(hive, b"HKEY_LOCAL_MACHINE")
@@ -2396,10 +2674,6 @@ fn canonical_registry_hive_tag(hive: &[u8]) -> Option<&'static [u8]> {
         || eq_ignore_ascii_case_bytes(hive, b"HKEY_CURRENT_USER")
     {
         Some(b"hkcu")
-    } else if eq_ignore_ascii_case_bytes(hive, b"HKCR")
-        || eq_ignore_ascii_case_bytes(hive, b"HKEY_CLASSES_ROOT")
-    {
-        Some(b"hkcr")
     } else if eq_ignore_ascii_case_bytes(hive, b"HKU")
         || eq_ignore_ascii_case_bytes(hive, b"HKEY_USERS")
     {
@@ -2845,9 +3119,6 @@ fn is_protected_policy_setting_key_bytes(backend: PolicyBackendKind, bytes: &[u8
             let Some(hive_tag) = canonical_registry_hive_tag(hive) else {
                 return true;
             };
-            if hive_tag == b"hkcr" {
-                return true;
-            }
             if hive_tag == b"hku" {
                 let (sid_seg, rest_opt) = match find_byte(subkey, b'\\') {
                     Some(pos) => (&subkey[..pos], Some(&subkey[pos + 1..])),
@@ -2983,7 +3254,7 @@ fn is_protected_policy_setting_prefix_bytes(backend: PolicyBackendKind, bytes: &
 
 fn policy_prefix_matches_key_bytes(backend: PolicyBackendKind, prefix: &[u8], key: &[u8]) -> bool {
     match backend {
-        PolicyBackendKind::Sysctl => starts_with_delimited_ci(key, prefix, b'.'),
+        PolicyBackendKind::Sysctl => starts_with_delimited_exact(key, prefix, b'.'),
         PolicyBackendKind::Registry => {
             let (Some(p_sep), Some(k_sep)) = (find_byte(prefix, b'\\'), find_byte(key, b'\\'))
             else {
@@ -3004,9 +3275,9 @@ fn policy_prefix_matches_key_bytes(backend: PolicyBackendKind, prefix: &[u8], ke
         | PolicyBackendKind::FirewallRule
         | PolicyBackendKind::AuditRule => {
             if has_byte(prefix, b':') {
-                starts_with_delimited_ci(key, prefix, b'.')
+                starts_with_delimited_exact(key, prefix, b'.')
             } else {
-                starts_with_delimited_ci(key, prefix, b':')
+                starts_with_delimited_exact(key, prefix, b':')
             }
         }
     }
@@ -3021,7 +3292,7 @@ fn normalized_policy_prefix_dedup_key(prefix: &PolicySettingPrefix) -> (PolicyBa
         out.push_str(&prefix.raw[sep..].to_ascii_lowercase());
         out
     } else {
-        prefix.raw.to_ascii_lowercase()
+        prefix.raw.clone()
     };
     (prefix.backend_kind, normalized)
 }
@@ -3995,7 +4266,7 @@ fn parse_manage_package(
 fn parse_manage_service(
     params: &BTreeMap<String, JsonValue>,
 ) -> Result<ManageServiceCommand, HostError> {
-    ensure_allowed_keys(params, &["service_name", "desired_state"])?;
+    ensure_allowed_keys(params, &["service_name", "desired_state", "manager"])?;
     let service_name = require_string(
         params,
         "service_name",
@@ -4019,9 +4290,17 @@ fn parse_manage_service(
     let desired_state = ServiceDesiredState::parse(state_raw).ok_or(
         HostError::InvalidCommandParams("manage-service desired_state is unrecognized"),
     )?;
+    let manager =
+        match optional_string(params, "manager", "manage-service manager must be a string")? {
+            None => ServiceManagerKind::Default,
+            Some(raw) => ServiceManagerKind::parse(raw).ok_or(HostError::InvalidCommandParams(
+                "manage-service manager is unrecognized",
+            ))?,
+        };
     Ok(ManageServiceCommand {
         service_name: service_name.to_owned(),
         desired_state,
+        manager,
     })
 }
 
@@ -4463,6 +4742,31 @@ mod path_boundary_tests {
             JsonValue::String("0".to_owned()),
         );
         assert!(parse_verify_postcondition(&allowed_params).is_ok());
+    }
+
+    #[test]
+    fn windows_reserved_device_name_handles_superscript_com_lpt_variants() {
+        for reserved in [
+            "COM\u{00B9}",
+            "com\u{00B2}",
+            "Com\u{00B3}",
+            "LPT\u{00B9}",
+            "lpt\u{00B2}",
+            "Lpt\u{00B3}",
+            "COM\u{00B9}.txt",
+            "LPT\u{00B2} .log",
+        ] {
+            assert!(
+                is_windows_reserved_device_name(reserved.as_bytes()),
+                "expected reserved superscript Windows device name for {reserved:?}"
+            );
+        }
+        for safe in ["FOO\u{00B9}", "COM\u{00B4}", "LPT10", "COM0x"] {
+            assert!(
+                !is_windows_reserved_device_name(safe.as_bytes()),
+                "expected non-reserved 5-byte token for {safe:?}"
+            );
+        }
     }
 }
 
