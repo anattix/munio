@@ -20,6 +20,7 @@ use munio_contracts::digest::Sha256Digest;
 use munio_contracts::ids::{PrincipalId, TenantId};
 use munio_contracts::mcj1::JsonValue;
 use munio_crypto::digest::try_sha256;
+use munio_crypto::registry::PolicyDecision;
 use munio_crypto::verify::CoSignatureEnvelope;
 
 use crate::crypto::{
@@ -105,9 +106,90 @@ impl TrustedCheckpointAnchor {
 /// Maximum number of concurrent session caches stored in [`SessionCacheStore`].
 pub const MAX_CACHED_SESSIONS: usize = 1_024;
 
+/// Maximum number of concurrent session caches permitted for any single tenant inside a shared
+/// [`SessionCacheStore`].
+pub const MAX_CACHED_SESSIONS_PER_TENANT: usize = 256;
+
 /// Maximum number of `(tenant_id, user_id, device_id)` anti-rollback generation floors retained
 /// in [`SessionCacheStore`].
 pub const MAX_DEVICE_GENERATION_FLOORS: usize = 4_096;
+
+/// Maximum number of `(tenant_id, user_id, device_id)` anti-rollback generation floors permitted
+/// for any single tenant inside a shared [`SessionCacheStore`].
+pub const MAX_DEVICE_GENERATION_FLOORS_PER_TENANT: usize = 1_024;
+
+/// Configurable store-wide and per-tenant isolation bounds for [`SessionCacheStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionCacheLimits {
+    /// Maximum total concurrent session caches across all tenants (`1..=MAX_CACHED_SESSIONS`).
+    pub max_cached_sessions: usize,
+    /// Maximum concurrent session caches permitted for any single tenant
+    /// (`1..=max_cached_sessions`).
+    pub max_cached_sessions_per_tenant: usize,
+    /// Maximum total per-device anti-rollback generation floors across all tenants
+    /// (`1..=MAX_DEVICE_GENERATION_FLOORS`).
+    pub max_device_generation_floors: usize,
+    /// Maximum per-device anti-rollback generation floors permitted for any single tenant
+    /// (`1..=max_device_generation_floors`).
+    pub max_device_generation_floors_per_tenant: usize,
+    /// Maximum distinct hydrated tenants tracked over the lifetime of the store
+    /// (`1..=MAX_HYDRATED_TENANTS`).
+    pub max_hydrated_tenants: usize,
+}
+
+impl Default for SessionCacheLimits {
+    fn default() -> Self {
+        Self {
+            max_cached_sessions: MAX_CACHED_SESSIONS,
+            max_cached_sessions_per_tenant: MAX_CACHED_SESSIONS_PER_TENANT,
+            max_device_generation_floors: MAX_DEVICE_GENERATION_FLOORS,
+            max_device_generation_floors_per_tenant: MAX_DEVICE_GENERATION_FLOORS_PER_TENANT,
+            max_hydrated_tenants: MAX_HYDRATED_TENANTS,
+        }
+    }
+}
+
+impl SessionCacheLimits {
+    /// Validate that all configured limits are positive and within hard compile-time ceilings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SelfServiceError::InvalidField`] if any bound is zero or exceeds its ceiling.
+    pub fn validate(self) -> Result<(), SelfServiceError> {
+        if self.max_cached_sessions == 0 || self.max_cached_sessions > MAX_CACHED_SESSIONS {
+            return Err(SelfServiceError::InvalidField {
+                field: "session_cache_limits.max_cached_sessions",
+            });
+        }
+        if self.max_cached_sessions_per_tenant == 0
+            || self.max_cached_sessions_per_tenant > self.max_cached_sessions
+        {
+            return Err(SelfServiceError::InvalidField {
+                field: "session_cache_limits.max_cached_sessions_per_tenant",
+            });
+        }
+        if self.max_device_generation_floors == 0
+            || self.max_device_generation_floors > MAX_DEVICE_GENERATION_FLOORS
+        {
+            return Err(SelfServiceError::InvalidField {
+                field: "session_cache_limits.max_device_generation_floors",
+            });
+        }
+        if self.max_device_generation_floors_per_tenant == 0
+            || self.max_device_generation_floors_per_tenant > self.max_device_generation_floors
+        {
+            return Err(SelfServiceError::InvalidField {
+                field: "session_cache_limits.max_device_generation_floors_per_tenant",
+            });
+        }
+        if self.max_hydrated_tenants == 0 || self.max_hydrated_tenants > MAX_HYDRATED_TENANTS {
+            return Err(SelfServiceError::InvalidField {
+                field: "session_cache_limits.max_hydrated_tenants",
+            });
+        }
+        Ok(())
+    }
+}
 
 /// Maximum number of distinct hydrated tenants tracked over the lifetime of a
 /// [`SessionCacheStore`].
@@ -388,6 +470,7 @@ impl CacheFloorCheckpoint {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedCacheFloorCheckpoint {
     inner: CacheFloorCheckpoint,
+    policy_decision: PolicyDecision,
 }
 
 impl VerifiedCacheFloorCheckpoint {
@@ -398,8 +481,9 @@ impl VerifiedCacheFloorCheckpoint {
     /// # Errors
     ///
     /// Returns [`SelfServiceError`] if `checkpoint_generation == 0`, floor count exceeds
-    /// [`MAX_DEVICE_GENERATION_FLOORS`], any floor record is invalid, duplicated, or crosses a
-    /// tenant boundary, signer/signature verification fails, or `checkpoint_digest` mismatches.
+    /// [`MAX_DEVICE_GENERATION_FLOORS_PER_TENANT`], any floor record is invalid, duplicated, or
+    /// crosses a tenant boundary, signer/signature verification fails, or `checkpoint_digest`
+    /// mismatches.
     pub fn from_authenticated_checkpoint(
         mut envelope: SignedCacheFloorCheckpointEnvelope,
         crypto: &SelfServiceCryptoContext<'_>,
@@ -420,7 +504,7 @@ impl VerifiedCacheFloorCheckpoint {
             envelope.captured_at_secs,
             &envelope.floors,
         )?;
-        let _ = verify_selfservice_envelope(
+        let policy_decision = verify_selfservice_envelope(
             &envelope.tenant_id,
             &envelope.publisher,
             SelfServiceSignerPurpose::CacheCheckpointAuthority,
@@ -447,6 +531,7 @@ impl VerifiedCacheFloorCheckpoint {
                 floors: envelope.floors,
                 checkpoint_digest: recomputed,
             },
+            policy_decision,
         })
     }
 
@@ -492,6 +577,13 @@ impl VerifiedCacheFloorCheckpoint {
     #[must_use]
     pub const fn checkpoint_digest(&self) -> Sha256Digest {
         self.inner.checkpoint_digest()
+    }
+
+    /// Return the validated cryptographic [`PolicyDecision`] produced when this checkpoint
+    /// envelope was authenticated.
+    #[must_use]
+    pub const fn policy_decision(&self) -> PolicyDecision {
+        self.policy_decision
     }
 }
 
@@ -817,6 +909,7 @@ impl OfflineCatalogCache {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedOfflineCatalogCache {
     inner: OfflineCatalogCache,
+    policy_decision: PolicyDecision,
 }
 
 impl VerifiedOfflineCatalogCache {
@@ -876,7 +969,7 @@ impl VerifiedOfflineCatalogCache {
             envelope.expires_at_secs,
             &envelope.entries,
         )?;
-        let _ = verify_selfservice_envelope(
+        let policy_decision = verify_selfservice_envelope(
             &envelope.tenant_id,
             &envelope.publisher,
             SelfServiceSignerPurpose::CatalogCachePublisher,
@@ -907,6 +1000,7 @@ impl VerifiedOfflineCatalogCache {
                 entries: envelope.entries,
                 snapshot_digest: recomputed,
             },
+            policy_decision,
         })
     }
 
@@ -968,6 +1062,13 @@ impl VerifiedOfflineCatalogCache {
     #[must_use]
     pub const fn snapshot_digest(&self) -> Sha256Digest {
         self.inner.snapshot_digest()
+    }
+
+    /// Return the validated cryptographic [`PolicyDecision`] produced when this offline catalog
+    /// snapshot was authenticated.
+    #[must_use]
+    pub const fn policy_decision(&self) -> PolicyDecision {
+        self.policy_decision
     }
 
     /// Inspect cached catalog entries in read-only mode for `active_session` at `now_secs`.
@@ -1219,6 +1320,7 @@ struct PendingAdmissionReservation {
 #[derive(Debug)]
 pub struct SessionCacheStore {
     store_instance_id: u64,
+    limits: SessionCacheLimits,
     caches: BTreeMap<SessionCacheKey, VerifiedOfflineCatalogCache>,
     device_generation_floors: BTreeMap<DeviceCacheKey, GenerationWatermark>,
     hydrated_checkpoint_generations: BTreeMap<TenantId, u64>,
@@ -1234,15 +1336,17 @@ impl Default for SessionCacheStore {
 }
 
 impl SessionCacheStore {
-    /// Create an empty restart-safe session cache store that fails closed with
-    /// [`SelfServiceError::CacheRollbackDetected`] on [`SessionCacheStore::prepare_put`] and
-    /// [`SessionCacheStore::commit_put`] for any tenant until an authenticated
-    /// [`VerifiedCacheFloorCheckpoint`] verified against a [`TrustedCheckpointAnchor`] has been
-    /// hydrated via [`SessionCacheStore::hydrate_floor_checkpoint`].
+    /// Create an empty restart-safe session cache store with default [`SessionCacheLimits`] that
+    /// fails closed with [`SelfServiceError::CacheRollbackDetected`] on
+    /// [`SessionCacheStore::prepare_put`] and [`SessionCacheStore::commit_put`] for any tenant
+    /// until an authenticated [`VerifiedCacheFloorCheckpoint`] verified against a
+    /// [`TrustedCheckpointAnchor`] has been hydrated via
+    /// [`SessionCacheStore::hydrate_floor_checkpoint`].
     #[must_use]
     pub fn new() -> Self {
         Self {
             store_instance_id: next_store_instance_id(),
+            limits: SessionCacheLimits::default(),
             caches: BTreeMap::new(),
             device_generation_floors: BTreeMap::new(),
             hydrated_checkpoint_generations: BTreeMap::new(),
@@ -1250,6 +1354,26 @@ impl SessionCacheStore {
             pending_admissions: BTreeMap::new(),
             require_floor_hydration: true,
         }
+    }
+
+    /// Create an empty restart-safe session cache store configured with explicit store-wide and
+    /// per-tenant isolation [`SessionCacheLimits`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SelfServiceError::InvalidField`] if `limits` fails validation.
+    pub fn with_limits(limits: SessionCacheLimits) -> Result<Self, SelfServiceError> {
+        limits.validate()?;
+        Ok(Self {
+            store_instance_id: next_store_instance_id(),
+            limits,
+            caches: BTreeMap::new(),
+            device_generation_floors: BTreeMap::new(),
+            hydrated_checkpoint_generations: BTreeMap::new(),
+            hydrated_checkpoint_digests: BTreeMap::new(),
+            pending_admissions: BTreeMap::new(),
+            require_floor_hydration: true,
+        })
     }
 
     /// Create an explicitly ephemeral in-memory session cache store that does not require
@@ -1267,6 +1391,7 @@ impl SessionCacheStore {
     pub fn new_ephemeral_unhydrated() -> Self {
         Self {
             store_instance_id: next_store_instance_id(),
+            limits: SessionCacheLimits::default(),
             caches: BTreeMap::new(),
             device_generation_floors: BTreeMap::new(),
             hydrated_checkpoint_generations: BTreeMap::new(),
@@ -1274,6 +1399,29 @@ impl SessionCacheStore {
             pending_admissions: BTreeMap::new(),
             require_floor_hydration: false,
         }
+    }
+
+    /// Create an explicitly ephemeral in-memory session cache store configured with custom
+    /// [`SessionCacheLimits`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SelfServiceError::InvalidField`] if `limits` fails validation.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_ephemeral_unhydrated_with_limits(
+        limits: SessionCacheLimits,
+    ) -> Result<Self, SelfServiceError> {
+        limits.validate()?;
+        Ok(Self {
+            store_instance_id: next_store_instance_id(),
+            limits,
+            caches: BTreeMap::new(),
+            device_generation_floors: BTreeMap::new(),
+            hydrated_checkpoint_generations: BTreeMap::new(),
+            hydrated_checkpoint_digests: BTreeMap::new(),
+            pending_admissions: BTreeMap::new(),
+            require_floor_hydration: false,
+        })
     }
 
     /// Create a restart-safe session cache store (enforcing floor hydration) pre-hydrated with
@@ -1340,6 +1488,31 @@ impl SessionCacheStore {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.caches.is_empty()
+    }
+
+    /// Return the configured store-wide and per-tenant isolation limits.
+    #[must_use]
+    pub const fn limits(&self) -> SessionCacheLimits {
+        self.limits
+    }
+
+    /// Return the number of currently stored session caches belonging to `tenant_id`.
+    #[must_use]
+    pub fn tenant_cached_session_len(&self, tenant_id: &TenantId) -> usize {
+        self.caches
+            .keys()
+            .filter(|key| &key.tenant_id == tenant_id)
+            .count()
+    }
+
+    /// Return the number of tracked per-device anti-rollback generation floors belonging to
+    /// `tenant_id`.
+    #[must_use]
+    pub fn tenant_device_floor_len(&self, tenant_id: &TenantId) -> usize {
+        self.device_generation_floors
+            .keys()
+            .filter(|key| &key.tenant_id == tenant_id)
+            .count()
     }
 
     /// Return the number of tracked non-zero per-device anti-rollback generation floors.
@@ -1514,11 +1687,11 @@ impl SessionCacheStore {
             return Err(SelfServiceError::DeadlinePassed);
         }
         if !self.hydrated_checkpoint_generations.contains_key(tenant_id)
-            && self.hydrated_checkpoint_generations.len() >= MAX_HYDRATED_TENANTS
+            && self.hydrated_checkpoint_generations.len() >= self.limits.max_hydrated_tenants
         {
             return Err(SelfServiceError::CapacityExceeded {
                 resource: "session_cache_store.hydrated_tenants",
-                limit: MAX_HYDRATED_TENANTS,
+                limit: self.limits.max_hydrated_tenants,
             });
         }
 
@@ -1541,10 +1714,20 @@ impl SessionCacheStore {
                 device_id: record.device_id.clone(),
             });
         }
-        if live_devices.len() > MAX_DEVICE_GENERATION_FLOORS {
+        let live_tenant_count = live_devices
+            .iter()
+            .filter(|k| &k.tenant_id == tenant_id)
+            .count();
+        if live_tenant_count > self.limits.max_device_generation_floors_per_tenant {
+            return Err(SelfServiceError::CapacityExceeded {
+                resource: "session_cache_store.tenant_device_floors",
+                limit: self.limits.max_device_generation_floors_per_tenant,
+            });
+        }
+        if live_devices.len() > self.limits.max_device_generation_floors {
             return Err(SelfServiceError::CapacityExceeded {
                 resource: "session_cache_store.device_floors",
-                limit: MAX_DEVICE_GENERATION_FLOORS,
+                limit: self.limits.max_device_generation_floors,
             });
         }
 
@@ -1631,11 +1814,11 @@ impl SessionCacheStore {
             return Err(SelfServiceError::CacheRollbackDetected);
         }
         if !self.hydrated_checkpoint_generations.contains_key(tenant_id)
-            && self.hydrated_checkpoint_generations.len() >= MAX_HYDRATED_TENANTS
+            && self.hydrated_checkpoint_generations.len() >= self.limits.max_hydrated_tenants
         {
             return Err(SelfServiceError::CapacityExceeded {
                 resource: "session_cache_store.hydrated_tenants",
-                limit: MAX_HYDRATED_TENANTS,
+                limit: self.limits.max_hydrated_tenants,
             });
         }
         let _ = self.validate_admission_preconditions(&cache, now_secs)?;
@@ -1994,11 +2177,11 @@ impl SessionCacheStore {
             return Err(SelfServiceError::CacheRollbackDetected);
         }
         if !self.hydrated_checkpoint_generations.contains_key(tenant_id)
-            && self.hydrated_checkpoint_generations.len() >= MAX_HYDRATED_TENANTS
+            && self.hydrated_checkpoint_generations.len() >= self.limits.max_hydrated_tenants
         {
             return Err(SelfServiceError::CapacityExceeded {
                 resource: "session_cache_store.hydrated_tenants",
-                limit: MAX_HYDRATED_TENANTS,
+                limit: self.limits.max_hydrated_tenants,
             });
         }
         if checkpoint.as_checkpoint() != &pending.checkpoint {
@@ -2076,16 +2259,30 @@ impl SessionCacheStore {
         if cache.generation() <= effective_floor {
             return Err(SelfServiceError::CacheRollbackDetected);
         }
-        if !self.caches.contains_key(&key) && self.caches.len() >= MAX_CACHED_SESSIONS {
-            return Err(SelfServiceError::CapacityExceeded {
-                resource: "session_cache_store",
-                limit: MAX_CACHED_SESSIONS,
-            });
+        if !self.caches.contains_key(&key) {
+            if self.tenant_cached_session_len(&key.tenant_id)
+                >= self.limits.max_cached_sessions_per_tenant
+            {
+                return Err(SelfServiceError::CapacityExceeded {
+                    resource: "session_cache_store.tenant_sessions",
+                    limit: self.limits.max_cached_sessions_per_tenant,
+                });
+            }
+            if self.caches.len() >= self.limits.max_cached_sessions {
+                return Err(SelfServiceError::CapacityExceeded {
+                    resource: "session_cache_store",
+                    limit: self.limits.max_cached_sessions,
+                });
+            }
         }
 
-        let needs_device_floor_slot = !self.device_generation_floors.contains_key(&device_key)
-            && self.device_generation_floors.len() >= MAX_DEVICE_GENERATION_FLOORS;
-        if needs_device_floor_slot {
+        let existing_device = self.device_generation_floors.contains_key(&device_key);
+        let needs_tenant_floor_check = !existing_device
+            && self.tenant_device_floor_len(&device_key.tenant_id)
+                >= self.limits.max_device_generation_floors_per_tenant;
+        let needs_global_floor_check = !existing_device
+            && self.device_generation_floors.len() >= self.limits.max_device_generation_floors;
+        if needs_tenant_floor_check || needs_global_floor_check {
             let expired_floors = self.expired_reclaimable_device_floors(now_secs);
             let expired_floor_set: BTreeSet<&DeviceCacheKey> = expired_floors.iter().collect();
 
@@ -2095,11 +2292,22 @@ impl SessionCacheStore {
                 .filter(|k| !expired_floor_set.contains(*k))
                 .cloned()
                 .collect();
+            let tenant_id = device_key.tenant_id.clone();
             let _ = live_devices.insert(device_key);
-            if live_devices.len() > MAX_DEVICE_GENERATION_FLOORS {
+            let live_tenant_count = live_devices
+                .iter()
+                .filter(|k| k.tenant_id == tenant_id)
+                .count();
+            if live_tenant_count > self.limits.max_device_generation_floors_per_tenant {
+                return Err(SelfServiceError::CapacityExceeded {
+                    resource: "session_cache_store.tenant_device_floors",
+                    limit: self.limits.max_device_generation_floors_per_tenant,
+                });
+            }
+            if live_devices.len() > self.limits.max_device_generation_floors {
                 return Err(SelfServiceError::CapacityExceeded {
                     resource: "session_cache_store.device_floors",
-                    limit: MAX_DEVICE_GENERATION_FLOORS,
+                    limit: self.limits.max_device_generation_floors,
                 });
             }
             Ok(expired_floors)
@@ -2201,10 +2409,10 @@ fn validate_floor_records(
     tenant_id: &TenantId,
     floors: &[CacheFloorRecord],
 ) -> Result<(), SelfServiceError> {
-    if floors.len() > MAX_DEVICE_GENERATION_FLOORS {
+    if floors.len() > MAX_DEVICE_GENERATION_FLOORS_PER_TENANT {
         return Err(SelfServiceError::CapacityExceeded {
             resource: "cache_floor_checkpoint.floors",
-            limit: MAX_DEVICE_GENERATION_FLOORS,
+            limit: MAX_DEVICE_GENERATION_FLOORS_PER_TENANT,
         });
     }
     let mut seen: BTreeSet<(&PrincipalId, &str)> = BTreeSet::new();

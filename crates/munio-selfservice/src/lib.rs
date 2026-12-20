@@ -45,8 +45,9 @@ pub use crypto::{
     lookup_authorized_device_signer, lookup_authorized_signer,
 };
 pub use entitlement::{
-    PortalCatalogEntry, ResolvedEntitlement, evaluate_item_entitlement,
-    evaluate_self_service_entitlement, project_portal_catalog, validate_host_execution_combination,
+    PortalCatalogDiagnostic, PortalCatalogEntry, PortalCatalogProjection, ResolvedEntitlement,
+    evaluate_item_entitlement, evaluate_self_service_entitlement, project_portal_catalog,
+    validate_host_execution_combination,
 };
 pub use error::{SelfServiceDenialCode, SelfServiceError};
 pub use model::{
@@ -59,9 +60,8 @@ pub use model::{
 };
 pub use repository::{
     BatchRecoveryFailure, BatchRecoveryReport, MAX_REQUESTS_PER_TENANT, MAX_REQUESTS_PER_USER,
-    MAX_RETIRED_REQUEST_IDS_PER_TENANT, MAX_TOTAL_REQUESTS, MAX_TOTAL_RETIRED_REQUEST_IDS,
-    PendingApprovalSummary, PortalRequestRepository, PortalRequestTxn, PrunedRequestReceipt,
-    RepositoryLimits,
+    MAX_RETIRED_REQUEST_IDS_PER_TENANT, MAX_TOTAL_REQUESTS, PendingApprovalSummary,
+    PortalRequestRepository, PortalRequestTxn, PrunedRequestReceipt, RepositoryLimits,
 };
 pub use request::{
     ApprovalAuthority, ApprovalPruningEvent, ApprovalSubmission, CompletionEvidenceSubmission,
@@ -76,8 +76,9 @@ pub use request::{
 };
 pub use session_cache::{
     CacheFloorCheckpoint, CacheFloorRecord, CheckpointAnchorCoordinate, CheckpointAnchorStore,
-    MAX_CACHED_SESSIONS, MAX_CHECKPOINT_AGE_SECS, MAX_DEVICE_GENERATION_FLOORS,
-    MAX_HYDRATED_TENANTS, MAX_OFFLINE_CACHE_TTL_SECS, OfflineCatalogCache, PendingCacheAdmission,
+    MAX_CACHED_SESSIONS, MAX_CACHED_SESSIONS_PER_TENANT, MAX_CHECKPOINT_AGE_SECS,
+    MAX_DEVICE_GENERATION_FLOORS, MAX_DEVICE_GENERATION_FLOORS_PER_TENANT, MAX_HYDRATED_TENANTS,
+    MAX_OFFLINE_CACHE_TTL_SECS, OfflineCatalogCache, PendingCacheAdmission, SessionCacheLimits,
     SessionCacheStore, SignedCacheFloorCheckpointEnvelope, SignedOfflineCatalogCacheEnvelope,
     TrustedCheckpointAnchor, VerifiedCacheFloorCheckpoint, VerifiedOfflineCatalogCache,
     encode_cache_floor_checkpoint_payload, encode_offline_cache_payload,

@@ -12,6 +12,7 @@ use munio_contracts::digest::Sha256Digest;
 use munio_contracts::ids::{PrincipalId, TenantId};
 use munio_contracts::mcj1::JsonValue;
 use munio_crypto::digest::try_sha256;
+use munio_crypto::registry::PolicyDecision;
 use munio_crypto::verify::CoSignatureEnvelope;
 use munio_kernel::quorum::evaluate_quorum;
 
@@ -207,6 +208,7 @@ pub struct VerifiedApprovalAttestation {
     approved_at_secs: i64,
     evidence_digest: Sha256Digest,
     signature_envelope: CoSignatureEnvelope,
+    policy_decision: PolicyDecision,
 }
 
 impl VerifiedApprovalAttestation {
@@ -260,7 +262,7 @@ impl VerifiedApprovalAttestation {
             submission.approved_at_secs,
             submission.evidence_digest,
         )?;
-        let _ = verify_selfservice_envelope(
+        let policy_decision = verify_selfservice_envelope(
             &submission.tenant_id,
             &submission.approver,
             SelfServiceSignerPurpose::IndependentTenantApprover,
@@ -283,11 +285,12 @@ impl VerifiedApprovalAttestation {
             approved_at_secs: submission.approved_at_secs,
             evidence_digest: submission.evidence_digest,
             signature_envelope: submission.signature_envelope,
+            policy_decision,
         })
     }
 
     /// Re-verify this stored approval attestation against the current `authorized_signers` roster
-    /// and active cryptographic policy `crypto`.
+    /// and active cryptographic policy `crypto`, returning the fresh [`PolicyDecision`].
     ///
     /// Fails closed if the approving principal was revoked from `authorized_signers`, their
     /// trusted keys rotated away, or cryptographic policy tightened after initial approval.
@@ -300,7 +303,7 @@ impl VerifiedApprovalAttestation {
         &self,
         crypto: &SelfServiceCryptoContext<'_>,
         authorized_signers: &[AuthorizedSelfServiceSigner<'_>],
-    ) -> Result<(), SelfServiceError> {
+    ) -> Result<PolicyDecision, SelfServiceError> {
         let payload = encode_approval_attestation_payload(
             &self.tenant_id,
             &self.request_id,
@@ -313,7 +316,7 @@ impl VerifiedApprovalAttestation {
             self.approved_at_secs,
             self.evidence_digest,
         )?;
-        let _ = verify_selfservice_envelope(
+        verify_selfservice_envelope(
             &self.tenant_id,
             &self.approver,
             SelfServiceSignerPurpose::IndependentTenantApprover,
@@ -322,8 +325,7 @@ impl VerifiedApprovalAttestation {
             &self.signature_envelope,
             crypto,
             authorized_signers,
-        )?;
-        Ok(())
+        )
     }
 
     /// Compute the deterministic SHA-256 digest of this attestation's canonical signed preimage
@@ -412,6 +414,13 @@ impl VerifiedApprovalAttestation {
     #[must_use]
     pub const fn evidence_digest(&self) -> Sha256Digest {
         self.evidence_digest
+    }
+
+    /// Return the validated cryptographic [`PolicyDecision`] (including assurance label and any
+    /// reduced-family-diversity warning) produced when this approval attestation was verified.
+    #[must_use]
+    pub const fn policy_decision(&self) -> PolicyDecision {
+        self.policy_decision
     }
 }
 
@@ -537,6 +546,7 @@ pub struct VerifiedDenialAttestation {
     denied_at_secs: i64,
     evidence_digest: Sha256Digest,
     signature_envelope: CoSignatureEnvelope,
+    policy_decision: PolicyDecision,
 }
 
 impl VerifiedDenialAttestation {
@@ -591,7 +601,7 @@ impl VerifiedDenialAttestation {
             submission.denied_at_secs,
             submission.evidence_digest,
         )?;
-        let _ = verify_selfservice_envelope(
+        let policy_decision = verify_selfservice_envelope(
             &submission.tenant_id,
             &submission.denier,
             SelfServiceSignerPurpose::IndependentTenantApprover,
@@ -615,6 +625,7 @@ impl VerifiedDenialAttestation {
             denied_at_secs: submission.denied_at_secs,
             evidence_digest: submission.evidence_digest,
             signature_envelope: submission.signature_envelope,
+            policy_decision,
         })
     }
 
@@ -682,6 +693,13 @@ impl VerifiedDenialAttestation {
     #[must_use]
     pub const fn evidence_digest(&self) -> Sha256Digest {
         self.evidence_digest
+    }
+
+    /// Return the validated cryptographic [`PolicyDecision`] produced when this denial attestation
+    /// was verified.
+    #[must_use]
+    pub const fn policy_decision(&self) -> PolicyDecision {
+        self.policy_decision
     }
 }
 
@@ -881,6 +899,7 @@ pub struct VerifiedCompletionEvidence {
     observed_at_secs: i64,
     post_restart_verified: bool,
     evidence_digest: Sha256Digest,
+    policy_decision: PolicyDecision,
 }
 
 impl VerifiedCompletionEvidence {
@@ -944,7 +963,7 @@ impl VerifiedCompletionEvidence {
             submission.post_restart_verified,
             submission.evidence_digest,
         )?;
-        let _ = verify_selfservice_envelope(
+        let policy_decision = verify_selfservice_envelope(
             &submission.tenant_id,
             &submission.reporter,
             SelfServiceSignerPurpose::ExecutionCompletionReporter,
@@ -969,6 +988,7 @@ impl VerifiedCompletionEvidence {
             observed_at_secs: submission.observed_at_secs,
             post_restart_verified: submission.post_restart_verified,
             evidence_digest: submission.evidence_digest,
+            policy_decision,
         })
     }
 
@@ -1049,6 +1069,13 @@ impl VerifiedCompletionEvidence {
     pub const fn evidence_digest(&self) -> Sha256Digest {
         self.evidence_digest
     }
+
+    /// Return the validated cryptographic [`PolicyDecision`] produced when this completion
+    /// evidence was verified.
+    #[must_use]
+    pub const fn policy_decision(&self) -> PolicyDecision {
+        self.policy_decision
+    }
 }
 
 /// Immutable state-transition audit record appended to a [`PortalRequest`].
@@ -1068,6 +1095,10 @@ pub struct PortalRequestTransition {
     pub denial_code: Option<SelfServiceDenialCode>,
     /// Optional SHA-256 digest of execution or verification evidence.
     pub evidence_digest: Option<Sha256Digest>,
+    /// Cryptographic policy decision (profile, suite, assurance label, and reduced-family-diversity
+    /// warning flag) observed when this transition verified signed attestations or completion
+    /// evidence, if applicable.
+    pub policy_decision: Option<PolicyDecision>,
 }
 
 /// Immutable audit record appended to a [`PortalRequest`] whenever revoked or invalidated
@@ -1292,6 +1323,7 @@ pub struct ExecutionDispatchPermit {
     expires_at_secs: i64,
     authority: PrincipalId,
     permit_digest: Sha256Digest,
+    policy_decision: Option<PolicyDecision>,
 }
 
 impl ExecutionDispatchPermit {
@@ -1394,7 +1426,7 @@ impl ExecutionDispatchPermit {
             wire.expires_at_secs,
             &wire.authority,
         )?;
-        let _ = verify_selfservice_envelope(
+        let policy_decision = verify_selfservice_envelope(
             &wire.tenant_id,
             &wire.authority,
             SelfServiceSignerPurpose::ExecutionDispatchAuthority,
@@ -1429,6 +1461,7 @@ impl ExecutionDispatchPermit {
             expires_at_secs: wire.expires_at_secs,
             authority: wire.authority,
             permit_digest: recomputed_digest,
+            policy_decision: Some(policy_decision),
         })
     }
 
@@ -1526,6 +1559,14 @@ impl ExecutionDispatchPermit {
     #[must_use]
     pub const fn permit_digest(&self) -> Sha256Digest {
         self.permit_digest
+    }
+
+    /// Return the validated cryptographic [`PolicyDecision`] when this permit was verified from a
+    /// signed transport envelope via [`Self::verify_from_transport`], or `None` when minted
+    /// directly in memory by [`PortalRequest::begin_download`].
+    #[must_use]
+    pub const fn policy_decision(&self) -> Option<PolicyDecision> {
+        self.policy_decision
     }
 
     /// Serialize the canonical MCJ-1 payload bytes of this permit for signing by a control-plane
@@ -2034,6 +2075,10 @@ impl PortalRequest {
                 "evidence_digest".to_owned(),
                 JsonValue::String(approval.evidence_digest.to_hex()),
             );
+            let _ = obj.insert(
+                "policy_decision".to_owned(),
+                policy_decision_json(Some(approval.policy_decision)),
+            );
             approval_entries.push(JsonValue::Object(obj));
         }
         let _ = root.insert("approvals".to_owned(), JsonValue::Array(approval_entries));
@@ -2113,6 +2158,10 @@ impl PortalRequest {
                     None => JsonValue::Null,
                 },
             );
+            let _ = obj.insert(
+                "policy_decision".to_owned(),
+                policy_decision_json(transition.policy_decision),
+            );
             transition_entries.push(JsonValue::Object(obj));
         }
         let _ = root.insert(
@@ -2156,7 +2205,7 @@ impl PortalRequest {
             });
         }
         self.check_monotonic_and_unexpired(now_secs)?;
-        self.record_transition(target, actor, now_secs, None, None)?;
+        self.record_transition(target, actor, now_secs, None, None, None)?;
         Ok(self.state)
     }
 
@@ -2216,13 +2265,16 @@ impl PortalRequest {
         let mut retained = Vec::with_capacity(self.approvals.len());
         let mut pruned = Vec::new();
         for approval in &self.approvals {
-            if approval.revalidate(crypto, authorized_signers).is_ok() {
-                retained.push(approval.clone());
+            if let Ok(decision) = approval.revalidate(crypto, authorized_signers) {
+                let mut refreshed = approval.clone();
+                refreshed.policy_decision = decision;
+                retained.push(refreshed);
             } else {
                 pruned.push(approval.approver.clone());
             }
         }
         if pruned.is_empty() {
+            self.approvals = retained;
             return Ok(pruned);
         }
         if self.approval_pruning_events.len() >= MAX_APPROVAL_PRUNING_EVENTS {
@@ -2248,6 +2300,7 @@ impl PortalRequest {
                 PortalRequestState::AwaitingApproval,
                 actor.clone(),
                 now_secs,
+                None,
                 None,
                 None,
             )?;
@@ -2379,10 +2432,13 @@ impl PortalRequest {
 
         let actor = attestation.approver.clone();
         let evidence = attestation.evidence_digest;
+        let approval_policy_decision = attestation.policy_decision;
 
         let mut approver_ids = Vec::with_capacity(self.approvals.len().saturating_add(1));
+        let mut refreshed_decisions = Vec::with_capacity(self.approvals.len());
         for existing in &self.approvals {
-            existing.revalidate(crypto, authorized_signers)?;
+            let decision = existing.revalidate(crypto, authorized_signers)?;
+            refreshed_decisions.push(decision);
             approver_ids.push(existing.approver.clone());
         }
         approver_ids.push(actor.clone());
@@ -2395,12 +2451,19 @@ impl PortalRequest {
                     now_secs,
                     None,
                     Some(evidence),
+                    Some(approval_policy_decision),
                 )?;
+                for (existing, decision) in self.approvals.iter_mut().zip(refreshed_decisions) {
+                    existing.policy_decision = decision;
+                }
                 let _ = self.consumed_approval_digests.insert(attestation_digest);
                 self.approvals.push(attestation);
                 Ok(self.state)
             }
             Err(munio_kernel::KernelError::QuorumNotMet { .. }) => {
+                for (existing, decision) in self.approvals.iter_mut().zip(refreshed_decisions) {
+                    existing.policy_decision = decision;
+                }
                 let _ = self.consumed_approval_digests.insert(attestation_digest);
                 self.approvals.push(attestation);
                 self.updated_at_secs = now_secs;
@@ -2443,7 +2506,14 @@ impl PortalRequest {
             });
         }
         self.schedule.check_open_at(scheduled_for_secs)?;
-        self.record_transition(PortalRequestState::Scheduled, actor, now_secs, None, None)?;
+        self.record_transition(
+            PortalRequestState::Scheduled,
+            actor,
+            now_secs,
+            None,
+            None,
+            None,
+        )?;
         self.scheduled_for_secs = Some(scheduled_for_secs);
         Ok(())
     }
@@ -2512,10 +2582,15 @@ impl PortalRequest {
         self.verify_session_binding(session)?;
         self.reverify_entitlement_checkpoint(session, item, assignments, now_secs)?;
 
+        let mut refreshed_decisions = Vec::new();
+        let mut quorum_policy_decision = None;
         if let ApprovalPolicy::IndependentQuorum { required_approvers } = self.approval_policy {
             let mut valid_approvers = Vec::with_capacity(self.approvals.len());
+            refreshed_decisions.reserve(self.approvals.len());
             for entry in &self.approvals {
-                entry.revalidate(crypto, authorized_signers)?;
+                let decision = entry.revalidate(crypto, authorized_signers)?;
+                quorum_policy_decision = Some(decision);
+                refreshed_decisions.push(decision);
                 valid_approvers.push(entry.approver.clone());
             }
             let _ = evaluate_quorum(required_approvers, &valid_approvers)?;
@@ -2561,7 +2636,11 @@ impl PortalRequest {
             now_secs,
             None,
             Some(permit_digest),
+            quorum_policy_decision,
         )?;
+        for (existing, decision) in self.approvals.iter_mut().zip(refreshed_decisions) {
+            existing.policy_decision = decision;
+        }
         self.permit_generation = next_generation;
         self.active_permit_generation = Some(next_generation);
         self.active_permit_expires_at_secs = Some(permit_expires_at_secs);
@@ -2584,6 +2663,7 @@ impl PortalRequest {
             expires_at_secs: permit_expires_at_secs,
             authority: actor,
             permit_digest,
+            policy_decision: None,
         })
     }
 
@@ -2704,6 +2784,7 @@ impl PortalRequest {
             now_secs,
             None,
             Some(downloaded_digest),
+            permit.policy_decision,
         )?;
         self.consumed_permit_generation = Some(permit.permit_generation);
         self.clear_active_permit();
@@ -2765,6 +2846,7 @@ impl PortalRequest {
             PortalRequestState::RestartRequired,
             actor,
             now_secs,
+            None,
             None,
             None,
         )?;
@@ -2861,6 +2943,7 @@ impl PortalRequest {
             now_secs,
             None,
             Some(evidence.evidence_digest()),
+            Some(evidence.policy_decision()),
         )?;
         self.denial_code = None;
         self.clear_active_permit();
@@ -2904,6 +2987,7 @@ impl PortalRequest {
             now_secs,
             Some(SelfServiceDenialCode::ExecutionFailed),
             evidence_digest,
+            None,
         )?;
         self.clear_active_permit();
         self.denial_code = Some(SelfServiceDenialCode::ExecutionFailed);
@@ -2941,7 +3025,14 @@ impl PortalRequest {
             });
         }
         self.check_monotonic_timestamp(now_secs)?;
-        self.record_transition(PortalRequestState::Unknown, actor, now_secs, None, None)?;
+        self.record_transition(
+            PortalRequestState::Unknown,
+            actor,
+            now_secs,
+            None,
+            None,
+            None,
+        )?;
         self.clear_active_permit();
         Ok(())
     }
@@ -2979,7 +3070,14 @@ impl PortalRequest {
             });
         }
         self.check_monotonic_timestamp(now_secs)?;
-        self.record_transition(PortalRequestState::Canceled, actor, now_secs, None, None)?;
+        self.record_transition(
+            PortalRequestState::Canceled,
+            actor,
+            now_secs,
+            None,
+            None,
+            None,
+        )?;
         self.clear_active_permit();
         Ok(())
     }
@@ -3049,6 +3147,7 @@ impl PortalRequest {
             now_secs,
             Some(attestation.denial_code),
             Some(attestation.evidence_digest),
+            Some(attestation.policy_decision),
         )?;
         self.clear_active_permit();
         self.denial_code = Some(attestation.denial_code);
@@ -3093,6 +3192,7 @@ impl PortalRequest {
             actor,
             now_secs,
             Some(SelfServiceDenialCode::DeadlinePassed),
+            None,
             None,
         )?;
         self.clear_active_permit();
@@ -3339,6 +3439,7 @@ impl PortalRequest {
         timestamp_secs: i64,
         denial_code: Option<SelfServiceDenialCode>,
         evidence_digest: Option<Sha256Digest>,
+        policy_decision: Option<PolicyDecision>,
     ) -> Result<(), SelfServiceError> {
         let max_allowed = if to.is_terminal() {
             MAX_TRANSITION_HISTORY
@@ -3368,11 +3469,43 @@ impl PortalRequest {
             timestamp_secs,
             denial_code,
             evidence_digest,
+            policy_decision,
         });
         self.state = to;
         self.updated_at_secs = timestamp_secs;
         Ok(())
     }
+}
+
+fn policy_decision_json(decision: Option<PolicyDecision>) -> JsonValue {
+    let Some(decision) = decision else {
+        return JsonValue::Null;
+    };
+    let mut obj = BTreeMap::new();
+    let _ = obj.insert(
+        "profile".to_owned(),
+        JsonValue::String(decision.profile.as_str().to_owned()),
+    );
+    let _ = obj.insert(
+        "suite".to_owned(),
+        JsonValue::String(decision.suite.as_str().to_owned()),
+    );
+    let _ = obj.insert(
+        "assurance_label".to_owned(),
+        JsonValue::String(decision.assurance_label.as_str().to_owned()),
+    );
+    let _ = obj.insert(
+        "crypto_reduced_family_diversity".to_owned(),
+        JsonValue::Bool(decision.crypto_reduced_family_diversity),
+    );
+    let _ = obj.insert(
+        "warning".to_owned(),
+        match decision.warning() {
+            Some(warning) => JsonValue::String(warning.to_owned()),
+            None => JsonValue::Null,
+        },
+    );
+    JsonValue::Object(obj)
 }
 
 fn effective_expiry(ttl_expiry: i64, schedule: ScheduleWindow) -> i64 {
@@ -3811,6 +3944,7 @@ mod tests {
                 ts,
                 None,
                 None,
+                None,
             )?;
         }
         assert_eq!(req.transitions.len(), non_terminal_cap);
@@ -4155,6 +4289,12 @@ mod tests {
                 canonical_subject: Vec::new(),
                 components: Vec::new(),
             },
+            policy_decision: PolicyDecision {
+                profile: munio_crypto::registry::CryptoProfile::HybridDefenseInDepth,
+                suite: munio_crypto::registry::SuiteId::Mns3Ed25519MlDsa65Slh192s,
+                assurance_label: munio_crypto::registry::AssuranceLabel::FullDiversity,
+                crypto_reduced_family_diversity: false,
+            },
         });
         assert!(!mutated.is_fresh_submission());
 
@@ -4184,6 +4324,7 @@ mod tests {
             timestamp_secs: 1_000,
             evidence_digest: None,
             denial_code: None,
+            policy_decision: None,
         });
         assert!(!mutated.is_fresh_submission());
 
@@ -4223,6 +4364,37 @@ mod tests {
         mutated.updated_at_secs = mutated.created_at_secs + 1;
         assert!(!mutated.is_fresh_submission());
 
+        Ok(())
+    }
+
+    #[test]
+    fn policy_decision_json_encodes_none_full_and_reduced_diversity_warning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(policy_decision_json(None), JsonValue::Null);
+
+        let full = PolicyDecision {
+            profile: munio_crypto::registry::CryptoProfile::HybridDefenseInDepth,
+            suite: munio_crypto::registry::SuiteId::Mns3Ed25519MlDsa65Slh192s,
+            assurance_label: munio_crypto::registry::AssuranceLabel::FullDiversity,
+            crypto_reduced_family_diversity: false,
+        };
+        let full_json = policy_decision_json(Some(full)).to_canonical_string()?;
+        assert_eq!(
+            full_json,
+            r#"{"assurance_label":"full-diversity","crypto_reduced_family_diversity":false,"profile":"hybrid-defense-in-depth","suite":"mns3-ed25519-mldsa65-slh192s-01","warning":null}"#
+        );
+
+        let reduced = PolicyDecision {
+            profile: munio_crypto::registry::CryptoProfile::HybridDefenseInDepth,
+            suite: munio_crypto::registry::SuiteId::Mns2Ed25519MlDsa65,
+            assurance_label: munio_crypto::registry::AssuranceLabel::ReducedDiversity,
+            crypto_reduced_family_diversity: true,
+        };
+        let reduced_json = policy_decision_json(Some(reduced)).to_canonical_string()?;
+        assert_eq!(
+            reduced_json,
+            r#"{"assurance_label":"reduced-diversity","crypto_reduced_family_diversity":true,"profile":"hybrid-defense-in-depth","suite":"mns2-ed25519-mldsa65-01","warning":"reduced-family-diversity"}"#
+        );
         Ok(())
     }
 }

@@ -494,6 +494,7 @@ pub fn forge() -> VerifiedApprovalAttestation {
         approved_at_secs: 0,
         evidence_digest: loop {},
         signature_envelope: loop {},
+        policy_decision: loop {},
     }
 }
 "#,
@@ -531,6 +532,7 @@ pub fn forge() -> VerifiedDenialAttestation {
         denied_at_secs: 0,
         evidence_digest: loop {},
         signature_envelope: loop {},
+        policy_decision: loop {},
     }
 }
 "#,
@@ -569,6 +571,7 @@ pub fn forge() -> VerifiedCompletionEvidence {
         observed_at_secs: 0,
         post_restart_verified: true,
         evidence_digest: loop {},
+        policy_decision: loop {},
     }
 }
 "#,
@@ -610,6 +613,7 @@ pub fn forge() -> ExecutionDispatchPermit {
         expires_at_secs: 1,
         authority: loop {},
         permit_digest: loop {},
+        policy_decision: loop {},
     }
 }
 "#,
@@ -634,7 +638,10 @@ pub fn read_private(v: ExecutionDispatchPermit) {
 use munio_selfservice::VerifiedCacheFloorCheckpoint;
 
 pub fn forge() -> VerifiedCacheFloorCheckpoint {
-    VerifiedCacheFloorCheckpoint { inner: loop {} }
+    VerifiedCacheFloorCheckpoint {
+        inner: loop {},
+        policy_decision: loop {},
+    }
 }
 "#,
         ),
@@ -658,7 +665,10 @@ pub fn read_private(v: VerifiedCacheFloorCheckpoint) {
 use munio_selfservice::VerifiedOfflineCatalogCache;
 
 pub fn forge() -> VerifiedOfflineCatalogCache {
-    VerifiedOfflineCatalogCache { inner: loop {} }
+    VerifiedOfflineCatalogCache {
+        inner: loop {},
+        policy_decision: loop {},
+    }
 }
 "#,
         ),

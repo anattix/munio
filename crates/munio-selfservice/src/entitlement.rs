@@ -47,6 +47,32 @@ pub struct ResolvedEntitlement {
     pub recovery_class: RecoveryClass,
 }
 
+/// Per-item fail-closed diagnostic emitted by [`project_portal_catalog`] when an individual
+/// catalog item is omitted because equal-precedence assignments conflict semantically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortalCatalogDiagnostic {
+    /// Owning tenant identifier.
+    pub tenant_id: TenantId,
+    /// Catalog item identifier omitted fail-closed from [`PortalCatalogProjection::entries`].
+    pub item_id: String,
+    /// First conflicting equal-precedence assignment identifier.
+    pub first_assignment_id: String,
+    /// Second conflicting equal-precedence assignment identifier.
+    pub second_assignment_id: String,
+}
+
+/// Deterministic output of [`project_portal_catalog`], pairing admissible portal entries with
+/// per-item fail-closed conflict diagnostics so one conflicted item cannot hide unrelated valid
+/// catalog entries.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PortalCatalogProjection {
+    /// Deterministically sorted (`item_id`) admissible Self-Service Portal catalog entries.
+    pub entries: Vec<PortalCatalogEntry>,
+    /// Deterministically sorted (`item_id`) per-item conflict diagnostics for items omitted
+    /// fail-closed due to equal-precedence assignment conflicts.
+    pub diagnostics: Vec<PortalCatalogDiagnostic>,
+}
+
 /// Read-only Self-Service Portal catalog entry projected for a verified user session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortalCatalogEntry {
@@ -357,21 +383,24 @@ pub fn evaluate_self_service_entitlement(
 
 /// Project the deterministic Self-Service Portal catalog for `session` at `now_secs`.
 ///
-/// Only items with an active, compatible [`AssignmentIntent::Available`] entitlement are included.
-/// Prohibited, non-entitled, required-only, uninstall-only, and host-incompatible items are
-/// omitted from the portal catalog view, while structural errors, tenant mismatches, capacity
-/// overflows, and equal-precedence assignment conflicts fail closed.
+/// Only items with an active, compatible [`AssignmentIntent::Available`] entitlement are included
+/// in [`PortalCatalogProjection::entries`]. Prohibited, non-entitled, required-only,
+/// uninstall-only, and host-incompatible items are omitted from the portal catalog view. Items
+/// with equal-precedence semantic assignment conflicts are omitted fail-closed per item and
+/// surfaced in [`PortalCatalogProjection::diagnostics`] so one misconfigured item cannot hide
+/// unrelated valid catalog items. Structural errors, tenant mismatches, duplicate item
+/// identifiers, and capacity overflows still fail closed.
 ///
 /// # Errors
 ///
 /// Returns [`SelfServiceError`] if `session`, any catalog item, or any assignment violates
-/// validation, tenant isolation, cardinality ceilings, or assignment conflict checks.
+/// validation, tenant isolation, duplicate-item, or cardinality ceiling checks.
 pub fn project_portal_catalog(
     session: &SessionContext,
     items: &[CatalogItem],
     assignments: &[Assignment],
     now_secs: i64,
-) -> Result<Vec<PortalCatalogEntry>, SelfServiceError> {
+) -> Result<PortalCatalogProjection, SelfServiceError> {
     session.validate()?;
     if items.len() > MAX_CATALOG_ITEMS_PER_PROJECTION {
         return Err(SelfServiceError::CapacityExceeded {
@@ -395,6 +424,7 @@ pub fn project_portal_catalog(
     }
 
     let mut entries = Vec::new();
+    let mut diagnostics = Vec::new();
     for item in items {
         let resolved = match resolve_winning_assignment(session, item, assignments) {
             Ok(Some((winner, runner_route))) => (winner, runner_route),
@@ -404,6 +434,18 @@ pub fn project_portal_catalog(
                 | SelfServiceError::UnsupportedHostCombination { .. }
                 | SelfServiceError::DirectoryAuthRequired,
             ) => continue,
+            Err(SelfServiceError::AssignmentConflict {
+                first_assignment_id,
+                second_assignment_id,
+            }) => {
+                diagnostics.push(PortalCatalogDiagnostic {
+                    tenant_id: session.tenant_id.clone(),
+                    item_id: item.item_id.clone(),
+                    first_assignment_id,
+                    second_assignment_id,
+                });
+                continue;
+            }
             Err(err) => return Err(err),
         };
         let (winner, runner_route) = resolved;
@@ -436,5 +478,9 @@ pub fn project_portal_catalog(
     }
 
     entries.sort_by(|left, right| left.item_id.cmp(&right.item_id));
-    Ok(entries)
+    diagnostics.sort_by(|left, right| left.item_id.cmp(&right.item_id));
+    Ok(PortalCatalogProjection {
+        entries,
+        diagnostics,
+    })
 }

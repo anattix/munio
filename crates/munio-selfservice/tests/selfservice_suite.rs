@@ -7,7 +7,10 @@ use munio_contracts::digest::Sha256Digest;
 use munio_contracts::ids::{MunioExitCode, PrincipalId, TenantId};
 use munio_contracts::mcj1::Mcj1Error;
 use munio_crypto::digest::{DigestError, sha256, sha512, try_sha256};
-use munio_crypto::registry::{CryptoProfile, SignatureDomain, SignatureSuite};
+use munio_crypto::registry::{
+    AssuranceLabel, CryptoPolicyError, CryptoProfile, PolicyDecision, SignatureDomain,
+    SignatureSuite, SuiteId,
+};
 use munio_crypto::roles::SignatureVerifier;
 use munio_crypto::verify::{
     CoSignatureEnvelope, ComponentSignature, TrustedComponentKey, encode_signature_preimage,
@@ -21,16 +24,18 @@ use munio_selfservice::{
     CheckpointAnchorCoordinate, CheckpointAnchorStore, CompletionEvidenceSubmission,
     DenialSubmission, ExecutionActionAuthority, ExecutionContext, ExecutionDispatchPermit,
     ExecutionRunnerRoute, HostClass, MAX_APPROVAL_PRUNING_EVENTS, MAX_APPROVAL_THRESHOLD,
-    MAX_ASSIGNMENTS_PER_EVALUATION, MAX_CACHED_SESSIONS, MAX_CATALOG_ITEMS_PER_PROJECTION,
-    MAX_CHECKPOINT_AGE_SECS, MAX_DEVICE_GENERATION_FLOORS, MAX_DISPATCH_PERMIT_TTL_SECS,
+    MAX_ASSIGNMENTS_PER_EVALUATION, MAX_CACHED_SESSIONS, MAX_CACHED_SESSIONS_PER_TENANT,
+    MAX_CATALOG_ITEMS_PER_PROJECTION, MAX_CHECKPOINT_AGE_SECS, MAX_DEVICE_GENERATION_FLOORS,
+    MAX_DEVICE_GENERATION_FLOORS_PER_TENANT, MAX_DISPATCH_PERMIT_TTL_SECS,
     MAX_DYNAMIC_TAGS_PER_SESSION, MAX_GROUPS_PER_SESSION, MAX_HYDRATED_TENANTS,
     MAX_IDENTIFIER_BYTES, MAX_OFFLINE_CACHE_TTL_SECS, MAX_REQUEST_TTL_SECS,
-    MAX_REQUESTS_PER_TENANT, MAX_REQUESTS_PER_USER, MAX_RESTART_UNKNOWN_CYCLES, MAX_TEXT_BYTES,
-    MAX_TOTAL_REQUESTS, OfflineCatalogCache, PendingCacheAdmission, PermittedNextAction,
+    MAX_REQUESTS_PER_TENANT, MAX_REQUESTS_PER_USER, MAX_RESTART_UNKNOWN_CYCLES,
+    MAX_RETIRED_REQUEST_IDS_PER_TENANT, MAX_TEXT_BYTES, MAX_TOTAL_REQUESTS, OfflineCatalogCache,
+    PendingCacheAdmission, PermittedNextAction, PortalCatalogDiagnostic, PortalCatalogProjection,
     PortalRequest, PortalRequestRepository, PortalRequestState, RecoveryClass, RepositoryLimits,
     RequestActionAuthority, ScheduleWindow, SelfServiceCryptoContext, SelfServiceDenialCode,
-    SelfServiceError, SelfServiceSignerPurpose, SessionCacheStore, SessionContext,
-    SignedCacheFloorCheckpointEnvelope, SignedDispatchPermitEnvelope,
+    SelfServiceError, SelfServiceSignerPurpose, SessionCacheLimits, SessionCacheStore,
+    SessionContext, SignedCacheFloorCheckpointEnvelope, SignedDispatchPermitEnvelope,
     SignedOfflineCatalogCacheEnvelope, TargetKind, TargetScope, TransportAuthenticator,
     TrustedCheckpointAnchor, VerifiedApprovalAttestation, VerifiedCacheFloorCheckpoint,
     VerifiedCompletionEvidence, VerifiedDenialAttestation, VerifiedOfflineCatalogCache,
@@ -1446,8 +1451,9 @@ fn entitlement_precedence_prohibited_dominance_and_conflicts() -> TestResult {
         &[high_avail, plain_asgn],
         1_000,
     )?;
-    assert_eq!(unauth_projected.len(), 1);
-    assert_eq!(unauth_projected[0].item_id, "app-plain");
+    assert!(unauth_projected.diagnostics.is_empty());
+    assert_eq!(unauth_projected.entries.len(), 1);
+    assert_eq!(unauth_projected.entries[0].item_id, "app-plain");
 
     Ok(())
 }
@@ -1526,7 +1532,7 @@ fn portal_catalog_projection_filters_sorts_and_respects_bounds() -> TestResult {
         )?,
     ];
 
-    let entries = project_portal_catalog(
+    let projection = project_portal_catalog(
         &session,
         &[
             app_b.clone(),
@@ -1538,6 +1544,8 @@ fn portal_catalog_projection_filters_sorts_and_respects_bounds() -> TestResult {
         &assignments,
         1_500,
     )?;
+    assert!(projection.diagnostics.is_empty());
+    let entries = projection.entries;
 
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].item_id, "app-alpha");
@@ -1569,7 +1577,9 @@ fn portal_catalog_projection_filters_sorts_and_respects_bounds() -> TestResult {
     let mut items_at_cap: Vec<CatalogItem> = (0..MAX_CATALOG_ITEMS_PER_PROJECTION)
         .map(|i| sample_item("tenant-a", &format!("item-{i}")))
         .collect::<Result<_, _>>()?;
-    assert!(project_portal_catalog(&session, &items_at_cap, &[], 1_500)?.is_empty());
+    let empty_cap = project_portal_catalog(&session, &items_at_cap, &[], 1_500)?;
+    assert!(empty_cap.entries.is_empty());
+    assert!(empty_cap.diagnostics.is_empty());
     items_at_cap.push(sample_item("tenant-a", "item-overflow")?);
     assert_eq!(
         project_portal_catalog(&session, &items_at_cap, &[], 1_500),
@@ -1591,7 +1601,9 @@ fn portal_catalog_projection_filters_sorts_and_respects_bounds() -> TestResult {
             )
         })
         .collect::<Result<_, _>>()?;
-    assert!(project_portal_catalog(&session, &[], &assignments_at_cap, 1_500)?.is_empty());
+    let empty_asgn_cap = project_portal_catalog(&session, &[], &assignments_at_cap, 1_500)?;
+    assert!(empty_asgn_cap.entries.is_empty());
+    assert!(empty_asgn_cap.diagnostics.is_empty());
     assignments_at_cap.push(sample_assignment(
         "asgn-overflow",
         "tenant-a",
@@ -1689,7 +1701,7 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
         AssignmentIntent::Available,
         ExecutionContext::User,
     )?;
-    let projected = project_portal_catalog(&alice_s1, &[item], &[asgn], 1_000)?;
+    let projected = project_portal_catalog(&alice_s1, &[item], &[asgn], 1_000)?.entries;
 
     // Invalid generation and TTL bounds.
     assert_eq!(MAX_OFFLINE_CACHE_TTL_SECS, 604_800);
@@ -2196,9 +2208,10 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
     );
     assert!(store.is_empty());
 
-    // Store capacity bound + in-place update allowed at ceiling (strictly higher generation).
+    // Per-tenant session store capacity bound + in-place update allowed at ceiling (strictly higher generation).
+    assert_eq!(MAX_CACHED_SESSIONS_PER_TENANT, 256);
     let mut cap_store = SessionCacheStore::new_ephemeral_unhydrated();
-    for idx in 0..MAX_CACHED_SESSIONS {
+    for idx in 0..MAX_CACHED_SESSIONS_PER_TENANT {
         let s = sample_session(
             "tenant-a",
             "alice",
@@ -2219,6 +2232,10 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
             1_000,
         )?;
     }
+    assert_eq!(
+        cap_store.tenant_cached_session_len(&tenant_a),
+        MAX_CACHED_SESSIONS_PER_TENANT
+    );
     let existing = sample_session(
         "tenant-a",
         "alice",
@@ -2229,7 +2246,7 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
     let existing_gen2 = OfflineCatalogCache::from_projection(
         &existing,
         publisher.clone(),
-        (MAX_CACHED_SESSIONS as u64) + 1,
+        (MAX_CACHED_SESSIONS_PER_TENANT as u64) + 1,
         vec![],
         1_010,
         600,
@@ -2248,7 +2265,7 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
     let overflow_cache = OfflineCatalogCache::from_projection(
         &overflow,
         publisher.clone(),
-        (MAX_CACHED_SESSIONS as u64) + 2,
+        (MAX_CACHED_SESSIONS_PER_TENANT as u64) + 2,
         vec![],
         1_000,
         600,
@@ -2259,10 +2276,24 @@ fn offline_catalog_cache_is_session_isolated_read_only_and_tamper_evident() -> T
             1_010,
         ),
         Err(SelfServiceError::CapacityExceeded {
-            resource: "session_cache_store",
-            limit: MAX_CACHED_SESSIONS,
+            resource: "session_cache_store.tenant_sessions",
+            limit: MAX_CACHED_SESSIONS_PER_TENANT,
         })
     );
+    // Tenant B remains unaffected when tenant A fills its per-tenant session quota.
+    let tenant_b_ok_cache = OfflineCatalogCache::from_projection(
+        &other_tenant,
+        publisher.clone(),
+        1,
+        vec![],
+        1_010,
+        600,
+    )?;
+    cap_store.put_ephemeral(
+        verify_cache_for_store(&tenant_b_ok_cache, &publisher_keys, &crypto, &signers)?,
+        1_010,
+    )?;
+    assert_eq!(cap_store.tenant_cached_session_len(&tenant_b), 1);
 
     // Per-device floor churn check: after repeated purged sessions on a single device,
     // SessionCacheStore retains a single per-device anti-rollback floor rather than growing
@@ -5067,7 +5098,42 @@ fn dispatch_permit_transport_verification_revocation_and_expiry() -> TestResult 
 
     let transport_permit =
         ExecutionDispatchPermit::verify_from_transport(wire.clone(), 1_020, &crypto, &signers)?;
-    assert_eq!(transport_permit, minted);
+    assert_eq!(minted.policy_decision(), None);
+    assert_eq!(
+        transport_permit.policy_decision(),
+        Some(PolicyDecision {
+            profile: CryptoProfile::HybridDefenseInDepth,
+            suite: SuiteId::Mns3Ed25519MlDsa65Slh192s,
+            assurance_label: AssuranceLabel::FullDiversity,
+            crypto_reduced_family_diversity: false,
+        })
+    );
+    assert_eq!(transport_permit.request_id(), minted.request_id());
+    assert_eq!(transport_permit.tenant_id(), minted.tenant_id());
+    assert_eq!(transport_permit.user_id(), minted.user_id());
+    assert_eq!(transport_permit.device_id(), minted.device_id());
+    assert_eq!(transport_permit.session_id(), minted.session_id());
+    assert_eq!(transport_permit.item_id(), minted.item_id());
+    assert_eq!(transport_permit.item_revision(), minted.item_revision());
+    assert_eq!(transport_permit.content_digest(), minted.content_digest());
+    assert_eq!(transport_permit.context(), minted.context());
+    assert_eq!(transport_permit.runner_route(), minted.runner_route());
+    assert_eq!(
+        transport_permit.entitlement_revision(),
+        minted.entitlement_revision()
+    );
+    assert_eq!(
+        transport_permit.permit_generation(),
+        minted.permit_generation()
+    );
+    assert_eq!(transport_permit.issued_at_secs(), minted.issued_at_secs());
+    assert_eq!(transport_permit.expires_at_secs(), minted.expires_at_secs());
+    assert_eq!(transport_permit.authority(), minted.authority());
+    assert_eq!(transport_permit.permit_digest(), minted.permit_digest());
+    assert_eq!(
+        transport_permit.canonical_payload()?,
+        minted.canonical_payload()?
+    );
     req.verify_active_permit(&transport_permit, 1_020)?;
 
     // Field validation, TTL ceiling, time window, wrong purpose, and tampered permit_digest.
@@ -5407,7 +5473,8 @@ fn canonical_digest_known_answer_and_per_field_sensitivity() -> TestResult {
     assert_ne!(d_awaiting, d_approved);
 
     // Verify canonical payload bytes of OfflineCatalogCache match encode_offline_cache_payload.
-    let entries = project_portal_catalog(&session, std::slice::from_ref(&item), &[asgn], 1_000)?;
+    let entries =
+        project_portal_catalog(&session, std::slice::from_ref(&item), &[asgn], 1_000)?.entries;
     let cache = OfflineCatalogCache::from_projection(
         &session,
         principal("pub-kat")?,
@@ -7126,9 +7193,10 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
     )?;
     assert_eq!(store.highest_generation(&next_dev1), Some(dev1_floor + 1));
 
-    // 2. Device floor table capacity enforcement (MAX_DEVICE_GENERATION_FLOORS).
+    // 2. Per-tenant device floor table capacity enforcement (MAX_DEVICE_GENERATION_FLOORS_PER_TENANT).
+    assert_eq!(MAX_DEVICE_GENERATION_FLOORS_PER_TENANT, 1_024);
     let mut floor_store = SessionCacheStore::new_ephemeral_unhydrated();
-    for idx in 0..MAX_DEVICE_GENERATION_FLOORS {
+    for idx in 0..MAX_DEVICE_GENERATION_FLOORS_PER_TENANT {
         let s = sample_session(
             "tenant-a",
             "alice",
@@ -7143,7 +7211,14 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
         )?;
         assert!(floor_store.purge_session(&s));
     }
-    assert_eq!(floor_store.device_floor_len(), MAX_DEVICE_GENERATION_FLOORS);
+    assert_eq!(
+        floor_store.device_floor_len(),
+        MAX_DEVICE_GENERATION_FLOORS_PER_TENANT
+    );
+    assert_eq!(
+        floor_store.tenant_device_floor_len(&tenant_a),
+        MAX_DEVICE_GENERATION_FLOORS_PER_TENANT
+    );
     let overflow_dev = sample_session(
         "tenant-a",
         "alice",
@@ -7165,8 +7240,8 @@ fn offline_cache_compaction_isolation_and_device_floor_capacity() -> TestResult 
             1_000,
         ),
         Err(SelfServiceError::CapacityExceeded {
-            resource: "session_cache_store.device_floors",
-            limit: MAX_DEVICE_GENERATION_FLOORS,
+            resource: "session_cache_store.tenant_device_floors",
+            limit: MAX_DEVICE_GENERATION_FLOORS_PER_TENANT,
         })
     );
 
@@ -7417,7 +7492,8 @@ fn canonical_payloads_match_independent_known_answer_vectors() -> TestResult {
     );
 
     // 6. encode_offline_cache_payload and OfflineCatalogCache::snapshot_digest
-    let entries = project_portal_catalog(&session, std::slice::from_ref(&item), &[asgn], 1_000)?;
+    let entries =
+        project_portal_catalog(&session, std::slice::from_ref(&item), &[asgn], 1_000)?.entries;
     let cache = OfflineCatalogCache::from_projection(
         &session,
         principal("pub-kat")?,
@@ -8847,9 +8923,9 @@ fn offline_cache_floor_checkpoints_survive_restarts_and_reclaim_expired_floors()
     assert_eq!(restarted.device_floor_len(), 0);
 
     // 4. Expired device-floor reclamation prevents permanent multi-day DoS across
-    //    > 4,096 distinct (tenant, user, device) tuples once replay horizons elapse!
+    //    > MAX_DEVICE_GENERATION_FLOORS_PER_TENANT distinct (tenant, user, device) tuples once replay horizons elapse!
     let mut churn_store = SessionCacheStore::new_ephemeral_unhydrated();
-    for idx in 0..MAX_DEVICE_GENERATION_FLOORS {
+    for idx in 0..MAX_DEVICE_GENERATION_FLOORS_PER_TENANT {
         let s = sample_session(
             "tenant-a",
             "alice",
@@ -8862,23 +8938,32 @@ fn offline_cache_floor_checkpoints_survive_restarts_and_reclaim_expired_floors()
             verify_cache_for_store(&c, &pub_keys, &crypto, &signers)?,
             1_000,
         )?;
-        if idx < MAX_DEVICE_GENERATION_FLOORS - MAX_CACHED_SESSIONS {
+        if idx < MAX_DEVICE_GENERATION_FLOORS_PER_TENANT - MAX_CACHED_SESSIONS_PER_TENANT {
             assert!(churn_store.purge_session(&s));
         }
     }
-    assert_eq!(churn_store.len(), MAX_CACHED_SESSIONS);
-    assert_eq!(churn_store.device_floor_len(), MAX_DEVICE_GENERATION_FLOORS);
+    assert_eq!(churn_store.len(), MAX_CACHED_SESSIONS_PER_TENANT);
+    assert_eq!(
+        churn_store.device_floor_len(),
+        MAX_DEVICE_GENERATION_FLOORS_PER_TENANT
+    );
 
-    // Purge active user caches while preserving all 4,096 unexpired per-device anti-rollback floors.
+    // Purge active user caches while preserving all unexpired per-device anti-rollback floors.
     assert_eq!(
         churn_store.purge_user_sessions(&tenant_a, &alice_s1.user_id, 1_050),
-        MAX_CACHED_SESSIONS
+        MAX_CACHED_SESSIONS_PER_TENANT
     );
-    assert_eq!(churn_store.device_floor_len(), MAX_DEVICE_GENERATION_FLOORS);
+    assert_eq!(
+        churn_store.device_floor_len(),
+        MAX_DEVICE_GENERATION_FLOORS_PER_TENANT
+    );
 
     // Before the replay horizon elapses, unexpired device floors are retained.
     assert_eq!(churn_store.purge_expired(1_600), 0);
-    assert_eq!(churn_store.device_floor_len(), MAX_DEVICE_GENERATION_FLOORS);
+    assert_eq!(
+        churn_store.device_floor_len(),
+        MAX_DEVICE_GENERATION_FLOORS_PER_TENANT
+    );
 
     // Once now_secs reaches replay_horizon_secs (1_000 + MAX_OFFLINE_CACHE_TTL_SECS), all prior
     // snapshots are guaranteed expired so purge_expired safely reclaims all 4,096 expired floors.
@@ -9256,23 +9341,35 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
         .collect();
     assert_eq!(exported_devices, vec!["floor-live", "wm-live"]);
 
-    // 2. Exact MAX_DEVICE_GENERATION_FLOORS validation, hydration, export, and expired-floor
-    //    reclamation during hydration and put.
+    // 2. Exact MAX_DEVICE_GENERATION_FLOORS_PER_TENANT validation, hydration, export, and
+    //    expired-floor reclamation during hydration and put.
     let full_cp_1 = build_verified_cp(
         &tenant_a,
         &cp_a_auth,
         &cp_keys_a,
         1,
         1_000,
-        make_floors(&tenant_a, "cap-a", MAX_DEVICE_GENERATION_FLOORS, 1, 2_000),
+        make_floors(
+            &tenant_a,
+            "cap-a",
+            MAX_DEVICE_GENERATION_FLOORS_PER_TENANT,
+            1,
+            2_000,
+        ),
     )?;
     let mut cap_store =
         SessionCacheStore::from_hydrated_checkpoint(&full_cp_1, &exact_anchor(&full_cp_1), 1_500)?;
-    assert_eq!(cap_store.device_floor_len(), MAX_DEVICE_GENERATION_FLOORS);
+    assert_eq!(
+        cap_store.device_floor_len(),
+        MAX_DEVICE_GENERATION_FLOORS_PER_TENANT
+    );
 
-    // Exporting at exact MAX_DEVICE_GENERATION_FLOORS succeeds.
+    // Exporting at exact MAX_DEVICE_GENERATION_FLOORS_PER_TENANT succeeds.
     let full_export = cap_store.export_floor_checkpoint(&tenant_a, cp_a_auth.clone(), 2, 1_500)?;
-    assert_eq!(full_export.floors().len(), MAX_DEVICE_GENERATION_FLOORS);
+    assert_eq!(
+        full_export.floors().len(),
+        MAX_DEVICE_GENERATION_FLOORS_PER_TENANT
+    );
 
     // Hydrating an already-expired incoming record (replay_horizon == now) while at exact cap
     // skips the expired record cleanly instead of returning CapacityExceeded.
@@ -9295,9 +9392,12 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
         &exact_anchor(&expired_incoming_cp),
         1_500,
     )?;
-    assert_eq!(cap_store.device_floor_len(), MAX_DEVICE_GENERATION_FLOORS);
+    assert_eq!(
+        cap_store.device_floor_len(),
+        MAX_DEVICE_GENERATION_FLOORS_PER_TENANT
+    );
 
-    // Admitting a 4,097th live device via put fails closed with CapacityExceeded.
+    // Admitting a 1,025th live device for tenant_a via put fails closed with CapacityExceeded.
     let extra_dev = sample_session(
         "tenant-a",
         "alice",
@@ -9311,12 +9411,12 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
     assert_eq!(
         cap_store.prepare_put(extra_verified.clone(), cp_a_auth.clone(), 1_500),
         Err(SelfServiceError::CapacityExceeded {
-            resource: "session_cache_store.device_floors",
-            limit: MAX_DEVICE_GENERATION_FLOORS,
+            resource: "session_cache_store.tenant_device_floors",
+            limit: MAX_DEVICE_GENERATION_FLOORS_PER_TENANT,
         })
     );
 
-    // Once all 4,096 floors expire at now == 2_000, prepare_put + commit_put reclaims them and admits a new device.
+    // Once all tenant_a floors expire at now == 2_000, prepare_put + commit_put reclaims them and admits a new device.
     let mut put_reclaim_store =
         SessionCacheStore::from_hydrated_checkpoint(&full_cp_1, &exact_anchor(&full_cp_1), 1_500)?;
     let fresh_at_2000 =
@@ -9333,7 +9433,7 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
     assert_eq!(put_reclaim_store.device_floor_len(), 1);
     assert_eq!(put_reclaim_store.len(), 1);
 
-    // Once all 4,096 floors expire at now == 2_000, hydrating 4,096 new live floors reclaims all
+    // Once all tenant_a floors expire at now == 2_000, hydrating 1,024 new live floors reclaims all
     // expired floors and succeeds cleanly.
     let full_cp_2 = build_verified_cp(
         &tenant_a,
@@ -9341,10 +9441,19 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
         &cp_keys_a,
         3,
         2_000,
-        make_floors(&tenant_a, "cap-b", MAX_DEVICE_GENERATION_FLOORS, 1, 5_000),
+        make_floors(
+            &tenant_a,
+            "cap-b",
+            MAX_DEVICE_GENERATION_FLOORS_PER_TENANT,
+            1,
+            5_000,
+        ),
     )?;
     cap_store.hydrate_floor_checkpoint(&full_cp_2, &exact_anchor(&full_cp_2), 2_000)?;
-    assert_eq!(cap_store.device_floor_len(), MAX_DEVICE_GENERATION_FLOORS);
+    assert_eq!(
+        cap_store.device_floor_len(),
+        MAX_DEVICE_GENERATION_FLOORS_PER_TENANT
+    );
 
     // 3. Hydrate and put exact boundary checks on active vs inactive device_generation_floors entries.
     // 3a. Active cached session whose replay_horizon <= now is still counted against cap and
@@ -9373,7 +9482,7 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
         make_floors(
             &tenant_a,
             "act-other",
-            MAX_DEVICE_GENERATION_FLOORS,
+            MAX_DEVICE_GENERATION_FLOORS_PER_TENANT,
             1,
             past_act_horizon + 500,
         ),
@@ -9385,8 +9494,8 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
             past_act_horizon
         ),
         Err(SelfServiceError::CapacityExceeded {
-            resource: "session_cache_store.device_floors",
-            limit: MAX_DEVICE_GENERATION_FLOORS,
+            resource: "session_cache_store.tenant_device_floors",
+            limit: MAX_DEVICE_GENERATION_FLOORS_PER_TENANT,
         })
     );
     let cp_one_past = build_verified_cp(
@@ -9405,8 +9514,8 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
     assert_eq!(active_store.device_floor_len(), 2);
     assert_eq!(active_store.highest_generation(&act_sess), Some(1));
 
-    // 3b. Inactive device floor: at now == horizon - 1 it counts against cap (4,096 + 1 fails);
-    //     at now == horizon it is reclaimed cleanly so hydrating 4,096 new floors succeeds and
+    // 3b. Inactive device floor: at now == horizon - 1 it counts against per-tenant cap (1,024 + 1 fails);
+    //     at now == horizon it is reclaimed cleanly so hydrating 1,024 new floors succeeds and
     //     the expired device floor is dropped.
     let mut inactive_store = SessionCacheStore::new_ephemeral_unhydrated();
     let inact_sess = sample_session(
@@ -9424,7 +9533,7 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
     )?;
     assert!(inactive_store.purge_session(&inact_sess));
     let inact_horizon = 1_000 + MAX_OFFLINE_CACHE_TTL_SECS;
-    let cp_4096_live = build_verified_cp(
+    let cp_tenant_cap_live = build_verified_cp(
         &tenant_a,
         &cp_a_auth,
         &cp_keys_a,
@@ -9433,23 +9542,23 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
         make_floors(
             &tenant_a,
             "inact-other",
-            MAX_DEVICE_GENERATION_FLOORS,
+            MAX_DEVICE_GENERATION_FLOORS_PER_TENANT,
             1,
             inact_horizon + 500,
         ),
     )?;
     assert_eq!(
         inactive_store.hydrate_floor_checkpoint(
-            &cp_4096_live,
-            &exact_anchor(&cp_4096_live),
+            &cp_tenant_cap_live,
+            &exact_anchor(&cp_tenant_cap_live),
             inact_horizon - 1
         ),
         Err(SelfServiceError::CapacityExceeded {
-            resource: "session_cache_store.device_floors",
-            limit: MAX_DEVICE_GENERATION_FLOORS,
+            resource: "session_cache_store.tenant_device_floors",
+            limit: MAX_DEVICE_GENERATION_FLOORS_PER_TENANT,
         })
     );
-    let cp_4095_live = build_verified_cp(
+    let cp_tenant_cap_minus_one_live = build_verified_cp(
         &tenant_a,
         &cp_a_auth,
         &cp_keys_a,
@@ -9458,12 +9567,12 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
         make_floors(
             &tenant_a,
             "inact-keep",
-            MAX_DEVICE_GENERATION_FLOORS - 1,
+            MAX_DEVICE_GENERATION_FLOORS_PER_TENANT - 1,
             1,
             inact_horizon + 500,
         ),
     )?;
-    // Hydrating 4,095 floors at horizon - 1 succeeds and keeps the unexpired inactive watermark.
+    // Hydrating 1,023 floors at horizon - 1 succeeds and keeps the unexpired inactive watermark.
     let mut keep_inact_store = SessionCacheStore::new_ephemeral_unhydrated();
     keep_inact_store.put_ephemeral(
         verify_cache_for_store(&inact_cache, &keys_a, &crypto, &signers)?,
@@ -9471,28 +9580,28 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
     )?;
     assert!(keep_inact_store.purge_session(&inact_sess));
     keep_inact_store.hydrate_floor_checkpoint(
-        &cp_4095_live,
-        &exact_anchor(&cp_4095_live),
+        &cp_tenant_cap_minus_one_live,
+        &exact_anchor(&cp_tenant_cap_minus_one_live),
         inact_horizon - 1,
     )?;
     assert_eq!(
         keep_inact_store.device_floor_len(),
-        MAX_DEVICE_GENERATION_FLOORS
+        MAX_DEVICE_GENERATION_FLOORS_PER_TENANT
     );
     assert_eq!(keep_inact_store.highest_generation(&inact_sess), Some(1));
 
-    // At exact now == inact_horizon, put sees 4,095 live floors + 1 boundary-expired inactive
-    // device floor (total 4,096 -> at_device_bound == true), reclaims the expired floor, and
-    // admits the 4,096th distinct live device cleanly!
-    let dev_4096 = sample_session(
+    // At exact now == inact_horizon, put sees 1,023 live floors + 1 boundary-expired inactive
+    // device floor (total 1,024 -> at_tenant_device_bound == true), reclaims the expired floor, and
+    // admits the 1,024th distinct live device cleanly!
+    let dev_cap = sample_session(
         "tenant-a",
         "alice",
-        "dev-exact-4096",
+        "dev-exact-tenant-cap",
         "sess-1",
         HostClass::SingleUserWorkstation,
     )?;
-    let c_4096 = OfflineCatalogCache::from_projection(
-        &dev_4096,
+    let c_cap = OfflineCatalogCache::from_projection(
+        &dev_cap,
         pub_a.clone(),
         1,
         vec![],
@@ -9500,27 +9609,27 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
         600,
     )?;
     keep_inact_store.put_ephemeral(
-        verify_cache_for_store(&c_4096, &keys_a, &crypto, &signers)?,
+        verify_cache_for_store(&c_cap, &keys_a, &crypto, &signers)?,
         inact_horizon,
     )?;
     assert_eq!(
         keep_inact_store.device_floor_len(),
-        MAX_DEVICE_GENERATION_FLOORS
+        MAX_DEVICE_GENERATION_FLOORS_PER_TENANT
     );
     assert_eq!(keep_inact_store.highest_generation(&inact_sess), None);
     assert_eq!(keep_inact_store.len(), 1);
 
     // At exact now == inact_horizon, hydrate reclaims the expired inactive device floor and admits
-    // 4,096 new live floors.
+    // 1,024 new live floors.
     inactive_store.hydrate_floor_checkpoint(
-        &cp_4096_live,
-        &exact_anchor(&cp_4096_live),
+        &cp_tenant_cap_live,
+        &exact_anchor(&cp_tenant_cap_live),
         inact_horizon,
     )?;
     assert_eq!(inactive_store.highest_generation(&inact_sess), None);
     assert_eq!(
         inactive_store.device_floor_len(),
-        MAX_DEVICE_GENERATION_FLOORS
+        MAX_DEVICE_GENERATION_FLOORS_PER_TENANT
     );
     Ok(())
 }
@@ -11848,7 +11957,7 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
         },
     ];
 
-    // 1. Updating an already-tracked device at MAX_DEVICE_GENERATION_FLOORS must NOT trigger
+    // 1. Updating an already-tracked device at MAX_DEVICE_GENERATION_FLOORS_PER_TENANT must NOT trigger
     //    unnecessary reclamation of unrelated expired device floors (kills `!contains_key` mutant).
     let mut cap_update_store = SessionCacheStore::new_ephemeral_unhydrated();
     let active_sess = sample_session(
@@ -11870,7 +11979,7 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
         verify_cache_for_store(&c0, &pub_keys, &crypto, &signers)?,
         1_000,
     )?;
-    for idx in 1..MAX_DEVICE_GENERATION_FLOORS {
+    for idx in 1..MAX_DEVICE_GENERATION_FLOORS_PER_TENANT {
         let s = sample_session(
             "tenant-a",
             "alice",
@@ -11887,7 +11996,7 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
     }
     assert_eq!(
         cap_update_store.device_floor_len(),
-        MAX_DEVICE_GENERATION_FLOORS
+        MAX_DEVICE_GENERATION_FLOORS_PER_TENANT
     );
     let after_cap_horizon = 1_000 + MAX_OFFLINE_CACHE_TTL_SECS + 10;
     let c_update = OfflineCatalogCache::from_projection(
@@ -11904,10 +12013,10 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
     )?;
     assert_eq!(
         cap_update_store.device_floor_len(),
-        MAX_DEVICE_GENERATION_FLOORS
+        MAX_DEVICE_GENERATION_FLOORS_PER_TENANT
     );
 
-    // 2. Below MAX_DEVICE_GENERATION_FLOORS, admitting a new device does NOT eagerly reclaim
+    // 2. Below MAX_DEVICE_GENERATION_FLOORS_PER_TENANT, admitting a new device does NOT eagerly reclaim
     //    unrelated expired device floors (reclamation runs only on capacity pressure or explicit purge).
     let mut lazy_store = SessionCacheStore::new_ephemeral_unhydrated();
     let exp_sess = sample_session(
@@ -11946,11 +12055,11 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
     )?;
     assert_eq!(lazy_store.device_floor_len(), 2);
 
-    // 3. When device_generation_floors is full (needs_device_floor_slot), reclamation retains
-    //    active caches (even if elapsed) and unexpired inactive device floors, while dropping
-    //    inactive device floors whose replay_horizon_secs <= now_secs.
+    // 3. When per-tenant device_generation_floors is full (needs_device_floor_slot), reclamation
+    //    retains active caches (even if elapsed) and unexpired inactive device floors, while
+    //    dropping inactive device floors whose replay_horizon_secs <= now_secs.
     let mut seed_store = SessionCacheStore::new_ephemeral_unhydrated();
-    for idx in 0..(MAX_DEVICE_GENERATION_FLOORS - 3) {
+    for idx in 0..(MAX_DEVICE_GENERATION_FLOORS_PER_TENANT - 3) {
         let s = sample_session(
             "tenant-a",
             "alice",
@@ -12068,7 +12177,7 @@ fn session_cache_put_watermark_compaction_and_reclamation_boundaries() -> TestRe
     assert!(pressure_store.purge_session(&s_inact_boundary));
     assert_eq!(
         pressure_store.device_floor_len(),
-        MAX_DEVICE_GENERATION_FLOORS
+        MAX_DEVICE_GENERATION_FLOORS_PER_TENANT
     );
 
     // At boundary_now = 1_050 + MAX_OFFLINE_CACHE_TTL_SECS:
@@ -13793,11 +13902,11 @@ fn repository_insert_enforces_fresh_submission_and_retired_id_tombstones_block_p
     assert_eq!(repo.tenant_len(&tenant_b), 1);
     assert_eq!(repo.tenant_retired_len(&tenant_b), 0);
 
-    // 4. with_retired_limits validates bounds and fails closed atomically on capacity ceilings
-    //    without removing active terminal records when tombstone capacity would be exceeded.
+    // 4. with_max_retired_per_tenant validates bounds, enforces per-tenant isolation, reclaims
+    //    expired tombstones automatically, and prunes deterministically up to remaining capacity.
     assert_eq!(
         PortalRequestRepository::new()
-            .with_retired_limits(0, 1)
+            .with_max_retired_per_tenant(0)
             .err(),
         Some(SelfServiceError::InvalidField {
             field: "repository_limits.max_retired_per_tenant"
@@ -13805,23 +13914,19 @@ fn repository_insert_enforces_fresh_submission_and_retired_id_tombstones_block_p
     );
     assert_eq!(
         PortalRequestRepository::new()
-            .with_retired_limits(3, 2)
+            .with_max_retired_per_tenant(MAX_RETIRED_REQUEST_IDS_PER_TENANT + 1)
             .err(),
         Some(SelfServiceError::InvalidField {
             field: "repository_limits.max_retired_per_tenant"
-        })
-    );
-    assert_eq!(
-        PortalRequestRepository::new()
-            .with_retired_limits(1, munio_selfservice::MAX_TOTAL_RETIRED_REQUEST_IDS + 1)
-            .err(),
-        Some(SelfServiceError::InvalidField {
-            field: "repository_limits.max_total_retired"
         })
     );
 
-    // Per-tenant tombstone ceiling = 1, global ceiling = 2.
-    let mut cap_repo = PortalRequestRepository::new().with_retired_limits(1, 2)?;
+    // Per-tenant tombstone ceiling = 1 with two terminal requests in tenant_a:
+    // pruning at cutoff 1_020 (both eligible) prunes deterministically 1 request ("req-cap-a1")
+    // up to remaining capacity and leaves "req-cap-a2" intact; a subsequent prune with 0 slots
+    // remaining fails closed atomically without dropping "req-cap-a2".
+    let mut cap_repo = PortalRequestRepository::new().with_max_retired_per_tenant(1)?;
+    assert_eq!(cap_repo.max_retired_per_tenant(), 1);
     for id in ["req-cap-a1", "req-cap-a2"] {
         let r = PortalRequest::submit(
             id.to_owned(),
@@ -13843,18 +13948,21 @@ fn repository_insert_enforces_fresh_submission_and_retired_id_tombstones_block_p
         })?;
     }
     let pruned_first =
-        cap_repo.prune_terminal_before(&tenant_a, auth_caller(&dispatch_id)?, 1_010, &signers)?;
+        cap_repo.prune_terminal_before(&tenant_a, auth_caller(&dispatch_id)?, 1_020, &signers)?;
     assert_eq!(pruned_first.len(), 1);
+    assert_eq!(pruned_first[0].request_id, "req-cap-a1");
     assert_eq!(cap_repo.tenant_retired_len(&tenant_a), 1);
     assert_eq!(cap_repo.total_retired_len(), 1);
+    assert_eq!(cap_repo.tenant_len(&tenant_a), 1);
     // Attempting to lower retired ceiling below current retained count fails closed.
     assert_eq!(
-        cap_repo.clone().with_retired_limits(1, 0).err(),
+        cap_repo.clone().with_max_retired_per_tenant(0).err(),
         Some(SelfServiceError::InvalidField {
             field: "repository_limits.max_retired_per_tenant"
         })
     );
-    // Pruning the 2nd terminal record in tenant_a exceeds per-tenant retired ceiling (1) atomically.
+    // Pruning the 2nd terminal record in tenant_a while the 1st tombstone is still unexpired
+    // (1_020 < expires_at_secs 4_600) fails closed with CapacityExceeded atomically.
     assert_eq!(
         cap_repo.prune_terminal_before(&tenant_a, auth_caller(&dispatch_id)?, 1_020, &signers),
         Err(SelfServiceError::CapacityExceeded {
@@ -13866,51 +13974,85 @@ fn repository_insert_enforces_fresh_submission_and_retired_id_tombstones_block_p
     assert_eq!(cap_repo.total_len(), 1);
     assert_eq!(cap_repo.tenant_retired_len(&tenant_a), 1);
 
-    // Global tombstone ceiling = 1 with per-tenant = 1 blocks pruning in tenant_b once tenant_a used 1.
-    let mut global_cap_repo = PortalRequestRepository::new().with_retired_limits(1, 1)?;
-    for (tid, sess, item, asgn, id) in [
-        (&tenant_a, &session_a, &item_a, &asgn_a, "req-gcap-a"),
-        (&tenant_b, &session_b, &item_b, &asgn_b, "req-gcap-b"),
-    ] {
-        let r = PortalRequest::submit(
-            id.to_owned(),
-            sess,
-            item,
-            std::slice::from_ref(asgn),
-            1_000,
-            3_600,
-        )?;
-        global_cap_repo.insert(r)?;
-        global_cap_repo.update_request(tid, id, |txn| {
-            txn.cancel(
-                RequestActionAuthority::DispatchAuthority {
-                    caller: auth_caller(&dispatch_id)?,
-                    authorized_signers: &signers,
-                },
-                1_010,
-            )
-        })?;
-    }
-    assert_eq!(
-        global_cap_repo
-            .prune_terminal_before(&tenant_a, auth_caller(&dispatch_id)?, 1_010, &signers)?
-            .len(),
-        1
-    );
-    assert_eq!(
-        global_cap_repo.prune_terminal_before(
-            &tenant_b,
-            auth_caller(&dispatch_id)?,
+    // Tenant B is completely isolated from Tenant A's retired tombstone ceiling: Tenant B can
+    // prune cleanly even when Tenant A is at its per-tenant retired capacity (1/1).
+    let r_b = PortalRequest::submit(
+        "req-iso-b".to_owned(),
+        &session_b,
+        &item_b,
+        std::slice::from_ref(&asgn_b),
+        1_000,
+        3_600,
+    )?;
+    cap_repo.insert(r_b)?;
+    cap_repo.update_request(&tenant_b, "req-iso-b", |txn| {
+        txn.cancel(
+            RequestActionAuthority::DispatchAuthority {
+                caller: auth_caller(&dispatch_id)?,
+                authorized_signers: &signers,
+            },
             1_010,
-            &signers
-        ),
-        Err(SelfServiceError::CapacityExceeded {
-            resource: "repository.total_retired_request_ids",
-            limit: 1,
+        )
+    })?;
+    let pruned_b =
+        cap_repo.prune_terminal_before(&tenant_b, auth_caller(&dispatch_id)?, 1_010, &signers)?;
+    assert_eq!(pruned_b.len(), 1);
+    assert_eq!(cap_repo.tenant_retired_len(&tenant_b), 1);
+    assert_eq!(cap_repo.total_retired_len(), 2);
+
+    // Once cutoff reaches req-cap-a1's retirement horizon (expires_at_secs = 4_600), pruning
+    // tenant_a automatically reclaims the expired tombstone and prunes req-cap-a2 cleanly!
+    let pruned_after_expiry =
+        cap_repo.prune_terminal_before(&tenant_a, auth_caller(&dispatch_id)?, 4_600, &signers)?;
+    assert_eq!(pruned_after_expiry.len(), 1);
+    assert_eq!(pruned_after_expiry[0].request_id, "req-cap-a2");
+    assert_eq!(cap_repo.tenant_len(&tenant_a), 0);
+    assert_eq!(cap_repo.tenant_retired_len(&tenant_a), 1);
+
+    // Backdated re-insertion of req-cap-a2 before its retirement horizon (4_599 < 4_600) is
+    // still rejected by req-cap-a2's tombstone.
+    let backdated_a2 = PortalRequest::submit(
+        "req-cap-a2".to_owned(),
+        &session_a,
+        &item_a,
+        std::slice::from_ref(&asgn_a),
+        4_599,
+        3_600,
+    )?;
+    assert_eq!(
+        cap_repo.insert(backdated_a2),
+        Err(SelfServiceError::DuplicateRequestId {
+            request_id: "req-cap-a2".to_owned()
         })
     );
-    assert_eq!(global_cap_repo.tenant_len(&tenant_b), 1);
-    assert_eq!(global_cap_repo.total_retired_len(), 1);
+
+    // Re-inserting a fresh request with req-cap-a1 at created_at_secs = 4_600 succeeds (already
+    // reclaimed by prune at 4_600) without sweeping unrelated req-cap-a2's tombstone.
+    let reused_after_horizon = PortalRequest::submit(
+        "req-cap-a1".to_owned(),
+        &session_a,
+        &item_a,
+        std::slice::from_ref(&asgn_a),
+        4_600,
+        3_600,
+    )?;
+    cap_repo.insert(reused_after_horizon)?;
+    assert_eq!(cap_repo.tenant_len(&tenant_a), 1);
+    assert_eq!(cap_repo.tenant_retired_len(&tenant_a), 1);
+
+    // Re-inserting req-cap-a2 at exact created_at_secs = 4_600 reclaims req-cap-a2's own
+    // expired tombstone cleanly.
+    let reused_a2_after_horizon = PortalRequest::submit(
+        "req-cap-a2".to_owned(),
+        &session_a,
+        &item_a,
+        std::slice::from_ref(&asgn_a),
+        4_600,
+        3_600,
+    )?;
+    cap_repo.insert(reused_a2_after_horizon)?;
+    assert_eq!(cap_repo.tenant_len(&tenant_a), 2);
+    assert_eq!(cap_repo.tenant_retired_len(&tenant_a), 0);
     Ok(())
 }
 
@@ -14058,5 +14200,1270 @@ fn approval_replay_dedup_keys_canonical_attestation_digest_without_cross_approve
         )?,
         PortalRequestState::Approved
     );
+    Ok(())
+}
+
+#[test]
+fn portal_catalog_projection_isolates_per_item_assignment_conflicts_into_sorted_diagnostics()
+-> TestResult {
+    let session = sample_session(
+        "tenant-a",
+        "alice",
+        "dev-iso",
+        "sess-iso",
+        HostClass::SingleUserWorkstation,
+    )?;
+
+    let app_charlie = sample_item("tenant-a", "app-charlie")?;
+    let app_conflict_b = sample_item("tenant-a", "app-conflict-b")?;
+    let app_alpha = sample_item("tenant-a", "app-alpha")?;
+    let app_conflict_a = sample_item("tenant-a", "app-conflict-a")?;
+
+    let assignments = vec![
+        sample_assignment(
+            "asgn-alpha",
+            "tenant-a",
+            "app-alpha",
+            TargetKind::User(principal("alice")?),
+            AssignmentIntent::Available,
+            ExecutionContext::User,
+        )?,
+        sample_assignment(
+            "asgn-charlie",
+            "tenant-a",
+            "app-charlie",
+            TargetKind::User(principal("alice")?),
+            AssignmentIntent::Available,
+            ExecutionContext::System,
+        )?,
+        // Two equal-precedence conflicting assignments on app-conflict-b.
+        sample_assignment(
+            "asgn-cb-user",
+            "tenant-a",
+            "app-conflict-b",
+            TargetKind::User(principal("alice")?),
+            AssignmentIntent::Available,
+            ExecutionContext::User,
+        )?,
+        sample_assignment(
+            "asgn-cb-sys",
+            "tenant-a",
+            "app-conflict-b",
+            TargetKind::User(principal("alice")?),
+            AssignmentIntent::Available,
+            ExecutionContext::System,
+        )?,
+        // Two equal-precedence conflicting assignments on app-conflict-a.
+        sample_assignment(
+            "asgn-ca-1",
+            "tenant-a",
+            "app-conflict-a",
+            TargetKind::User(principal("alice")?),
+            AssignmentIntent::Available,
+            ExecutionContext::User,
+        )?,
+        sample_assignment(
+            "asgn-ca-2",
+            "tenant-a",
+            "app-conflict-a",
+            TargetKind::User(principal("alice")?),
+            AssignmentIntent::Available,
+            ExecutionContext::System,
+        )?,
+    ];
+
+    let projection: PortalCatalogProjection = project_portal_catalog(
+        &session,
+        &[
+            app_charlie.clone(),
+            app_conflict_b.clone(),
+            app_alpha.clone(),
+            app_conflict_a.clone(),
+        ],
+        &assignments,
+        1_000,
+    )?;
+
+    let entry_ids: Vec<&str> = projection
+        .entries
+        .iter()
+        .map(|entry| entry.item_id.as_str())
+        .collect();
+    assert_eq!(entry_ids, vec!["app-alpha", "app-charlie"]);
+
+    assert_eq!(
+        projection.diagnostics,
+        vec![
+            PortalCatalogDiagnostic {
+                tenant_id: tenant("tenant-a")?,
+                item_id: "app-conflict-a".to_owned(),
+                first_assignment_id: "asgn-ca-1".to_owned(),
+                second_assignment_id: "asgn-ca-2".to_owned(),
+            },
+            PortalCatalogDiagnostic {
+                tenant_id: tenant("tenant-a")?,
+                item_id: "app-conflict-b".to_owned(),
+                first_assignment_id: "asgn-cb-sys".to_owned(),
+                second_assignment_id: "asgn-cb-user".to_owned(),
+            },
+        ]
+    );
+
+    // Structural errors (cross-tenant item, duplicate item_id, invalid item) still fail closed
+    // rather than being downgraded to diagnostics.
+    let mut invalid_item = app_alpha.clone();
+    invalid_item.title.clear();
+    assert_eq!(
+        project_portal_catalog(
+            &session,
+            &[app_conflict_a, invalid_item],
+            &assignments,
+            1_000
+        ),
+        Err(SelfServiceError::InvalidField {
+            field: "catalog_item.title"
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn policy_decision_is_retained_and_bound_across_all_cryptographic_verification_boundaries()
+-> TestResult {
+    fn keys_for_suite(suite: SignatureSuite, label: &str, seed: u8) -> Vec<TrustedComponentKey> {
+        suite
+            .component_algorithms()
+            .iter()
+            .enumerate()
+            .map(|(idx, alg)| TrustedComponentKey {
+                algorithm: (*alg).to_owned(),
+                key_id: format!("{label}-{alg}-k{idx}"),
+                public_key: vec![seed.wrapping_add(u8::try_from(idx).unwrap_or(0)); 32],
+            })
+            .collect()
+    }
+
+    fn sign_for_suite(
+        suite: SignatureSuite,
+        domain: SignatureDomain,
+        payload: Vec<u8>,
+        keys: &[TrustedComponentKey],
+    ) -> CoSignatureEnvelope {
+        let components = keys
+            .iter()
+            .map(|key| {
+                let preimage = encode_signature_preimage(domain, suite, &key.algorithm, &payload)
+                    .unwrap_or_default();
+                let ctx = signature_context(domain, &key.algorithm).ok().flatten();
+                let sig = DeterministicSelfServiceVerifier::sign_component(
+                    &key.algorithm,
+                    &key.public_key,
+                    &preimage,
+                    ctx,
+                );
+                ComponentSignature {
+                    algorithm: key.algorithm.clone(),
+                    key_id: key.key_id.clone(),
+                    signature: sig,
+                }
+            })
+            .collect();
+        CoSignatureEnvelope {
+            domain,
+            suite,
+            subject_sha256: sha256(&payload),
+            subject_sha512: sha512(&payload),
+            canonical_subject: payload,
+            components,
+        }
+    }
+
+    let verifier = DeterministicSelfServiceVerifier;
+    let tenant_a = tenant("tenant-a")?;
+    let alice = principal("alice")?;
+    let dispatch_id = principal("svc:dispatch-pd")?;
+    let approver_id = principal("approver-pd")?;
+    let reporter_id = principal("device-reporter-pd")?;
+    let publisher_id = principal("svc:cache-pub-pd")?;
+    let cp_id = principal("svc:cp-auth-pd")?;
+
+    let session = sample_session(
+        "tenant-a",
+        "alice",
+        "dev-pd-01",
+        "sess-pd-01",
+        HostClass::SingleUserWorkstation,
+    )?;
+    let item = sample_item("tenant-a", "app-pd")?;
+    let mut asgn = sample_assignment(
+        "asgn-pd",
+        "tenant-a",
+        "app-pd",
+        TargetKind::User(alice),
+        AssignmentIntent::Available,
+        ExecutionContext::System,
+    )?;
+    asgn.approval_policy = ApprovalPolicy::IndependentQuorum {
+        required_approvers: 1,
+    };
+
+    let profile = CryptoProfile::HybridDefenseInDepth;
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let expected_decision = PolicyDecision {
+        profile,
+        suite: SuiteId::Mns3Ed25519MlDsa65Slh192s,
+        assurance_label: AssuranceLabel::FullDiversity,
+        crypto_reduced_family_diversity: false,
+    };
+    let crypto = SelfServiceCryptoContext {
+        profile,
+        expected_suite: suite,
+        profile_epoch: 0,
+        selection: None,
+        exception: None,
+        expected_trust_root: None,
+        observed_assurance_label: None,
+        verifier: &verifier,
+    };
+
+    let dispatch_keys = keys_for_suite(suite, "disp", 0x10);
+    let approver_keys = keys_for_suite(suite, "appr", 0x14);
+    let reporter_keys = keys_for_suite(suite, "rep", 0x18);
+    let publisher_keys = keys_for_suite(suite, "pub", 0x1C);
+    let cp_keys = keys_for_suite(suite, "cp", 0x20);
+
+    let signers = [
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &dispatch_id,
+            purpose: SelfServiceSignerPurpose::ExecutionDispatchAuthority,
+            device_id: None,
+            trusted_keys: &dispatch_keys,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &approver_id,
+            purpose: SelfServiceSignerPurpose::IndependentTenantApprover,
+            device_id: None,
+            trusted_keys: &approver_keys,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &reporter_id,
+            purpose: SelfServiceSignerPurpose::ExecutionCompletionReporter,
+            device_id: Some(&session.device_id),
+            trusted_keys: &reporter_keys,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &publisher_id,
+            purpose: SelfServiceSignerPurpose::CatalogCachePublisher,
+            device_id: None,
+            trusted_keys: &publisher_keys,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &cp_id,
+            purpose: SelfServiceSignerPurpose::CacheCheckpointAuthority,
+            device_id: None,
+            trusted_keys: &cp_keys,
+        },
+    ];
+
+    // 1. Approval attestation verify + revalidate + record_approval + begin_download + transport permit + completion.
+    let mut req = PortalRequest::submit(
+        "req-pd-flow".to_owned(),
+        &session,
+        &item,
+        std::slice::from_ref(&asgn),
+        1_000,
+        3_600,
+    )?;
+    assert_eq!(
+        req.route_approval(auth_caller(&dispatch_id)?, 1_005, &signers)?,
+        PortalRequestState::AwaitingApproval
+    );
+    let binding = req.immutable_binding_digest()?;
+    let att_ev = digest(b"pd-approval-ev")?;
+    let att_payload = encode_approval_attestation_payload(
+        &tenant_a,
+        "req-pd-flow",
+        "app-pd",
+        item.revision,
+        asgn.entitlement_revision,
+        binding,
+        &approver_id,
+        ApprovalAuthority::IndependentTenantApprover,
+        1_010,
+        att_ev,
+    )?;
+    let att_sub = ApprovalSubmission {
+        tenant_id: tenant_a.clone(),
+        request_id: "req-pd-flow".to_owned(),
+        item_id: "app-pd".to_owned(),
+        item_revision: item.revision,
+        entitlement_revision: asgn.entitlement_revision,
+        request_binding_digest: binding,
+        approver: approver_id.clone(),
+        authority: ApprovalAuthority::IndependentTenantApprover,
+        approved_at_secs: 1_010,
+        evidence_digest: att_ev,
+        signature_envelope: sign_for_suite(
+            suite,
+            SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
+            att_payload,
+            &approver_keys,
+        ),
+    };
+    let verified_att = VerifiedApprovalAttestation::verify(att_sub.clone(), &crypto, &signers)?;
+    assert_eq!(verified_att.policy_decision(), expected_decision);
+    assert_eq!(
+        verified_att.revalidate(&crypto, &signers)?,
+        expected_decision
+    );
+
+    assert_eq!(
+        req.record_approval(
+            att_sub.clone(),
+            &session,
+            &item,
+            std::slice::from_ref(&asgn),
+            1_012,
+            &crypto,
+            &signers,
+        )?,
+        PortalRequestState::Approved
+    );
+    assert_eq!(req.approvals()[0].policy_decision(), expected_decision);
+    assert_eq!(
+        req.transitions().last().and_then(|t| t.policy_decision),
+        Some(expected_decision)
+    );
+
+    // prune_revoked_approvals keeps retained approval's policy_decision refreshed.
+    assert!(
+        req.prune_revoked_approvals(auth_caller(&dispatch_id)?, 1_015, &crypto, &signers)?
+            .is_empty()
+    );
+    assert_eq!(req.approvals()[0].policy_decision(), expected_decision);
+
+    // begin_download records quorum revalidation PolicyDecision on the Downloading transition,
+    // while the in-memory issued permit has policy_decision() == None.
+    let issued_permit = req.begin_download(
+        auth_caller(&dispatch_id)?,
+        &session,
+        &item,
+        std::slice::from_ref(&asgn),
+        1_020,
+        300,
+        &crypto,
+        &signers,
+    )?;
+    assert_eq!(issued_permit.policy_decision(), None);
+    assert_eq!(
+        req.transitions().last().and_then(|t| t.policy_decision),
+        Some(expected_decision)
+    );
+
+    // Fork an identical Downloading snapshot to compare canonical_digest() when Installing uses
+    // an in-memory permit (policy_decision = None) vs a transport-verified permit
+    // (policy_decision = Some(expected_decision)): both are canonically bound in the digest.
+    let mut req_in_memory_install = req.clone();
+    req_in_memory_install.begin_install(
+        auth_caller(&reporter_id)?,
+        &issued_permit,
+        item.content_digest,
+        1_025,
+        &signers,
+    )?;
+    assert_eq!(
+        req_in_memory_install
+            .transitions()
+            .last()
+            .and_then(|t| t.policy_decision),
+        None
+    );
+
+    // Transport-verified dispatch permit retains PolicyDecision and propagates it into Installing.
+    let permit_payload = encode_dispatch_permit_payload(
+        issued_permit.request_id(),
+        issued_permit.tenant_id(),
+        issued_permit.user_id(),
+        issued_permit.device_id(),
+        issued_permit.session_id(),
+        issued_permit.item_id(),
+        issued_permit.item_revision(),
+        issued_permit.content_digest(),
+        issued_permit.context(),
+        issued_permit.runner_route(),
+        issued_permit.entitlement_revision(),
+        issued_permit.permit_generation(),
+        issued_permit.issued_at_secs(),
+        issued_permit.expires_at_secs(),
+        issued_permit.authority(),
+    )?;
+    let permit_env = SignedDispatchPermitEnvelope {
+        request_id: issued_permit.request_id().to_owned(),
+        tenant_id: issued_permit.tenant_id().clone(),
+        user_id: issued_permit.user_id().clone(),
+        device_id: issued_permit.device_id().to_owned(),
+        session_id: issued_permit.session_id().to_owned(),
+        item_id: issued_permit.item_id().to_owned(),
+        item_revision: issued_permit.item_revision(),
+        content_digest: issued_permit.content_digest(),
+        context: issued_permit.context(),
+        runner_route: issued_permit.runner_route(),
+        entitlement_revision: issued_permit.entitlement_revision(),
+        permit_generation: issued_permit.permit_generation(),
+        issued_at_secs: issued_permit.issued_at_secs(),
+        expires_at_secs: issued_permit.expires_at_secs(),
+        authority: issued_permit.authority().clone(),
+        permit_digest: issued_permit.permit_digest(),
+        signature_envelope: sign_for_suite(
+            suite,
+            SelfServiceSignerPurpose::ExecutionDispatchAuthority.signature_domain(),
+            permit_payload,
+            &dispatch_keys,
+        ),
+    };
+    let verified_permit = ExecutionDispatchPermit::verify_from_transport(
+        permit_env.clone(),
+        1_025,
+        &crypto,
+        &signers,
+    )?;
+    assert_eq!(verified_permit.policy_decision(), Some(expected_decision));
+    req.begin_install(
+        auth_caller(&reporter_id)?,
+        &verified_permit,
+        item.content_digest,
+        1_025,
+        &signers,
+    )?;
+    assert_eq!(
+        req.transitions().last().and_then(|t| t.policy_decision),
+        Some(expected_decision)
+    );
+    assert_ne!(
+        req.canonical_digest()?,
+        req_in_memory_install.canonical_digest()?
+    );
+
+    // VerifiedCompletionEvidence retains PolicyDecision and propagates it into Completed.
+    let comp_ev = digest(b"pd-comp-ev")?;
+    let comp_payload = encode_completion_evidence_payload(
+        &tenant_a,
+        "req-pd-flow",
+        &session.device_id,
+        &session.session_id,
+        "app-pd",
+        item.revision,
+        item.content_digest,
+        binding,
+        verified_permit.permit_generation(),
+        &reporter_id,
+        1_030,
+        false,
+        comp_ev,
+    )?;
+    let comp_sub = CompletionEvidenceSubmission {
+        tenant_id: tenant_a.clone(),
+        request_id: "req-pd-flow".to_owned(),
+        device_id: session.device_id.clone(),
+        session_id: session.session_id.clone(),
+        item_id: "app-pd".to_owned(),
+        item_revision: item.revision,
+        content_digest: item.content_digest,
+        request_binding_digest: binding,
+        permit_generation: verified_permit.permit_generation(),
+        reporter: reporter_id.clone(),
+        observed_at_secs: 1_030,
+        post_restart_verified: false,
+        evidence_digest: comp_ev,
+        signature_envelope: sign_for_suite(
+            suite,
+            SelfServiceSignerPurpose::ExecutionCompletionReporter.signature_domain(),
+            comp_payload,
+            &reporter_keys,
+        ),
+    };
+    let verified_comp = VerifiedCompletionEvidence::verify(comp_sub.clone(), &crypto, &signers)?;
+    assert_eq!(verified_comp.policy_decision(), expected_decision);
+    req.complete(&verified_comp, 1_030, &signers)?;
+    assert_eq!(
+        req.transitions().last().and_then(|t| t.policy_decision),
+        Some(expected_decision)
+    );
+
+    // 2. VerifiedDenialAttestation retains PolicyDecision and propagates it into Denied.
+    let mut deny_req = PortalRequest::submit(
+        "req-pd-deny".to_owned(),
+        &session,
+        &item,
+        std::slice::from_ref(&asgn),
+        1_000,
+        3_600,
+    )?;
+    let deny_binding = deny_req.immutable_binding_digest()?;
+    let deny_ev = digest(b"pd-deny-ev")?;
+    let deny_payload = encode_denial_attestation_payload(
+        &tenant_a,
+        "req-pd-deny",
+        "app-pd",
+        item.revision,
+        asgn.entitlement_revision,
+        deny_binding,
+        &approver_id,
+        ApprovalAuthority::IndependentTenantApprover,
+        SelfServiceDenialCode::ProhibitedByPolicy,
+        1_010,
+        deny_ev,
+    )?;
+    let deny_sub = DenialSubmission {
+        tenant_id: tenant_a.clone(),
+        request_id: "req-pd-deny".to_owned(),
+        item_id: "app-pd".to_owned(),
+        item_revision: item.revision,
+        entitlement_revision: asgn.entitlement_revision,
+        request_binding_digest: deny_binding,
+        denier: approver_id.clone(),
+        authority: ApprovalAuthority::IndependentTenantApprover,
+        denial_code: SelfServiceDenialCode::ProhibitedByPolicy,
+        denied_at_secs: 1_010,
+        evidence_digest: deny_ev,
+        signature_envelope: sign_for_suite(
+            suite,
+            SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
+            deny_payload,
+            &approver_keys,
+        ),
+    };
+    let verified_denial = VerifiedDenialAttestation::verify(deny_sub.clone(), &crypto, &signers)?;
+    assert_eq!(verified_denial.policy_decision(), expected_decision);
+    deny_req.deny(deny_sub.clone(), 1_012, &crypto, &signers)?;
+    assert_eq!(
+        deny_req
+            .transitions()
+            .last()
+            .and_then(|t| t.policy_decision),
+        Some(expected_decision)
+    );
+
+    // 3. VerifiedOfflineCatalogCache and VerifiedCacheFloorCheckpoint retain PolicyDecision.
+    let cache = OfflineCatalogCache::from_projection(
+        &session,
+        publisher_id.clone(),
+        1,
+        vec![],
+        1_000,
+        600,
+    )?;
+    let cache_payload = cache.canonical_payload()?;
+    let cache_env = SignedOfflineCatalogCacheEnvelope {
+        tenant_id: cache.tenant_id().clone(),
+        user_id: cache.user_id().clone(),
+        device_id: cache.device_id().to_owned(),
+        session_id: cache.session_id().to_owned(),
+        publisher: cache.publisher().clone(),
+        generation: cache.generation(),
+        captured_at_secs: cache.captured_at_secs(),
+        expires_at_secs: cache.expires_at_secs(),
+        entries: vec![],
+        snapshot_digest: cache.snapshot_digest(),
+        signature_envelope: sign_for_suite(
+            suite,
+            SelfServiceSignerPurpose::CatalogCachePublisher.signature_domain(),
+            cache_payload,
+            &publisher_keys,
+        ),
+    };
+    let verified_cache = VerifiedOfflineCatalogCache::from_authenticated_snapshot(
+        cache_env.clone(),
+        &crypto,
+        &signers,
+    )?;
+    assert_eq!(verified_cache.policy_decision(), expected_decision);
+
+    let mut cp_exporter = SessionCacheStore::new_ephemeral_unhydrated();
+    cp_exporter.put_ephemeral(verified_cache, 1_000)?;
+    let cp = cp_exporter.export_floor_checkpoint(&tenant_a, cp_id.clone(), 1, 1_000)?;
+    let cp_payload = cp.canonical_payload()?;
+    let cp_env = SignedCacheFloorCheckpointEnvelope {
+        tenant_id: cp.tenant_id().clone(),
+        publisher: cp.publisher().clone(),
+        checkpoint_generation: cp.checkpoint_generation(),
+        captured_at_secs: cp.captured_at_secs(),
+        floors: cp.floors().to_vec(),
+        checkpoint_digest: cp.checkpoint_digest(),
+        signature_envelope: sign_for_suite(
+            suite,
+            SelfServiceSignerPurpose::CacheCheckpointAuthority.signature_domain(),
+            cp_payload,
+            &cp_keys,
+        ),
+    };
+    let verified_cp = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
+        cp_env.clone(),
+        &crypto,
+        &signers,
+    )?;
+    assert_eq!(verified_cp.policy_decision(), expected_decision);
+
+    // 4. Cryptographic policy gates fail closed across every boundary:
+    //    - Cnsa2_0 without VerifiedProfileSelection fails with SelectionRefRequired;
+    //    - mismatched observed_assurance_label fails with AssuranceLabelMismatch.
+    let cnsa_without_selection = SelfServiceCryptoContext {
+        profile: CryptoProfile::Cnsa2_0,
+        expected_suite: SignatureSuite::Cnsa2MlDsa87,
+        profile_epoch: 0,
+        selection: None,
+        exception: None,
+        expected_trust_root: None,
+        observed_assurance_label: None,
+        verifier: &verifier,
+    };
+    let expected_selection_err =
+        SelfServiceError::CryptoPolicy(CryptoPolicyError::SelectionRefRequired {
+            profile: CryptoProfile::Cnsa2_0,
+            profile_epoch: 0,
+        });
+    assert_eq!(
+        VerifiedApprovalAttestation::verify(att_sub.clone(), &cnsa_without_selection, &signers),
+        Err(expected_selection_err.clone())
+    );
+    assert_eq!(
+        VerifiedDenialAttestation::verify(deny_sub.clone(), &cnsa_without_selection, &signers),
+        Err(expected_selection_err.clone())
+    );
+    assert_eq!(
+        ExecutionDispatchPermit::verify_from_transport(
+            permit_env.clone(),
+            1_025,
+            &cnsa_without_selection,
+            &signers,
+        ),
+        Err(expected_selection_err.clone())
+    );
+    assert_eq!(
+        VerifiedCompletionEvidence::verify(comp_sub.clone(), &cnsa_without_selection, &signers),
+        Err(expected_selection_err.clone())
+    );
+    assert_eq!(
+        VerifiedOfflineCatalogCache::from_authenticated_snapshot(
+            cache_env.clone(),
+            &cnsa_without_selection,
+            &signers,
+        ),
+        Err(expected_selection_err.clone())
+    );
+    assert_eq!(
+        VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
+            cp_env.clone(),
+            &cnsa_without_selection,
+            &signers,
+        ),
+        Err(expected_selection_err)
+    );
+
+    let bad_assurance = SelfServiceCryptoContext {
+        observed_assurance_label: Some(AssuranceLabel::CnsaSingleFamily),
+        ..crypto
+    };
+    let expected_assurance_err =
+        SelfServiceError::CryptoPolicy(CryptoPolicyError::AssuranceLabelMismatch {
+            expected: AssuranceLabel::FullDiversity,
+            observed: AssuranceLabel::CnsaSingleFamily,
+        });
+    assert_eq!(
+        VerifiedApprovalAttestation::verify(att_sub, &bad_assurance, &signers),
+        Err(expected_assurance_err.clone())
+    );
+    assert_eq!(
+        VerifiedDenialAttestation::verify(deny_sub, &bad_assurance, &signers),
+        Err(expected_assurance_err.clone())
+    );
+    assert_eq!(
+        ExecutionDispatchPermit::verify_from_transport(permit_env, 1_025, &bad_assurance, &signers),
+        Err(expected_assurance_err.clone())
+    );
+    assert_eq!(
+        VerifiedCompletionEvidence::verify(comp_sub, &bad_assurance, &signers),
+        Err(expected_assurance_err.clone())
+    );
+    assert_eq!(
+        VerifiedOfflineCatalogCache::from_authenticated_snapshot(
+            cache_env,
+            &bad_assurance,
+            &signers,
+        ),
+        Err(expected_assurance_err.clone())
+    );
+    assert_eq!(
+        VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
+            cp_env,
+            &bad_assurance,
+            &signers,
+        ),
+        Err(expected_assurance_err)
+    );
+    Ok(())
+}
+
+#[test]
+fn session_cache_store_enforces_per_tenant_subquotas_and_global_ceilings_independently()
+-> TestResult {
+    // 1. SessionCacheLimits validation rejects zero, overflow, and per-tenant > global bounds.
+    let defaults = SessionCacheLimits::default();
+    defaults.validate()?;
+    SessionCacheLimits {
+        max_cached_sessions: 4,
+        max_cached_sessions_per_tenant: 4,
+        max_device_generation_floors: 4,
+        max_device_generation_floors_per_tenant: 4,
+        max_hydrated_tenants: MAX_HYDRATED_TENANTS,
+    }
+    .validate()?;
+    assert_eq!(defaults.max_cached_sessions, MAX_CACHED_SESSIONS);
+    assert_eq!(
+        defaults.max_cached_sessions_per_tenant,
+        MAX_CACHED_SESSIONS_PER_TENANT
+    );
+    assert_eq!(
+        defaults.max_device_generation_floors,
+        MAX_DEVICE_GENERATION_FLOORS
+    );
+    assert_eq!(
+        defaults.max_device_generation_floors_per_tenant,
+        MAX_DEVICE_GENERATION_FLOORS_PER_TENANT
+    );
+
+    for (bad, expected_field) in [
+        (
+            SessionCacheLimits {
+                max_cached_sessions: 0,
+                ..defaults
+            },
+            "session_cache_limits.max_cached_sessions",
+        ),
+        (
+            SessionCacheLimits {
+                max_cached_sessions: MAX_CACHED_SESSIONS + 1,
+                ..defaults
+            },
+            "session_cache_limits.max_cached_sessions",
+        ),
+        (
+            SessionCacheLimits {
+                max_cached_sessions_per_tenant: 0,
+                ..defaults
+            },
+            "session_cache_limits.max_cached_sessions_per_tenant",
+        ),
+        (
+            SessionCacheLimits {
+                max_cached_sessions: 4,
+                max_cached_sessions_per_tenant: 5,
+                ..defaults
+            },
+            "session_cache_limits.max_cached_sessions_per_tenant",
+        ),
+        (
+            SessionCacheLimits {
+                max_device_generation_floors: 0,
+                ..defaults
+            },
+            "session_cache_limits.max_device_generation_floors",
+        ),
+        (
+            SessionCacheLimits {
+                max_device_generation_floors: MAX_DEVICE_GENERATION_FLOORS + 1,
+                ..defaults
+            },
+            "session_cache_limits.max_device_generation_floors",
+        ),
+        (
+            SessionCacheLimits {
+                max_device_generation_floors_per_tenant: 0,
+                ..defaults
+            },
+            "session_cache_limits.max_device_generation_floors_per_tenant",
+        ),
+        (
+            SessionCacheLimits {
+                max_device_generation_floors: 4,
+                max_device_generation_floors_per_tenant: 5,
+                ..defaults
+            },
+            "session_cache_limits.max_device_generation_floors_per_tenant",
+        ),
+        (
+            SessionCacheLimits {
+                max_hydrated_tenants: 0,
+                ..defaults
+            },
+            "session_cache_limits.max_hydrated_tenants",
+        ),
+        (
+            SessionCacheLimits {
+                max_hydrated_tenants: MAX_HYDRATED_TENANTS + 1,
+                ..defaults
+            },
+            "session_cache_limits.max_hydrated_tenants",
+        ),
+    ] {
+        assert_eq!(
+            bad.validate(),
+            Err(SelfServiceError::InvalidField {
+                field: expected_field
+            })
+        );
+        assert_eq!(
+            SessionCacheStore::with_limits(bad).err(),
+            Some(SelfServiceError::InvalidField {
+                field: expected_field
+            })
+        );
+    }
+
+    // 2. Single-tenant checkpoint validation enforces MAX_DEVICE_GENERATION_FLOORS_PER_TENANT.
+    let tenant_a = tenant("tenant-a")?;
+    let tenant_b = tenant("tenant-b")?;
+    let tenant_c = TenantId::parse("01960000-0000-7000-8000-000000000003")?;
+    let cp_auth = principal("svc:cp-quota")?;
+    let pub_id = principal("svc:pub-quota")?;
+    let alice = principal("alice")?;
+
+    let verifier = DeterministicSelfServiceVerifier;
+    let crypto = test_crypto_context(&verifier);
+    let pub_keys_a = signer_keys("quota-pub-a", 0x21);
+    let pub_keys_b = signer_keys("quota-pub-b", 0x31);
+    let pub_keys_c = signer_keys("quota-pub-c", 0x41);
+    let cp_keys_a = signer_keys("quota-cp-a", 0x51);
+    let cp_keys_b = signer_keys("quota-cp-b", 0x61);
+    let cp_keys_c = signer_keys("quota-cp-c", 0x71);
+    let signers = [
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &pub_id,
+            purpose: SelfServiceSignerPurpose::CatalogCachePublisher,
+            device_id: None,
+            trusted_keys: &pub_keys_a,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_b,
+            principal_id: &pub_id,
+            purpose: SelfServiceSignerPurpose::CatalogCachePublisher,
+            device_id: None,
+            trusted_keys: &pub_keys_b,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_c,
+            principal_id: &pub_id,
+            purpose: SelfServiceSignerPurpose::CatalogCachePublisher,
+            device_id: None,
+            trusted_keys: &pub_keys_c,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &cp_auth,
+            purpose: SelfServiceSignerPurpose::CacheCheckpointAuthority,
+            device_id: None,
+            trusted_keys: &cp_keys_a,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_b,
+            principal_id: &cp_auth,
+            purpose: SelfServiceSignerPurpose::CacheCheckpointAuthority,
+            device_id: None,
+            trusted_keys: &cp_keys_b,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_c,
+            principal_id: &cp_auth,
+            purpose: SelfServiceSignerPurpose::CacheCheckpointAuthority,
+            device_id: None,
+            trusted_keys: &cp_keys_c,
+        },
+    ];
+
+    let over_tenant_floors: Vec<CacheFloorRecord> = (0..=MAX_DEVICE_GENERATION_FLOORS_PER_TENANT)
+        .map(|idx| CacheFloorRecord {
+            tenant_id: tenant_a.clone(),
+            user_id: alice.clone(),
+            device_id: format!("over-dev-{idx}"),
+            min_generation: 1,
+            replay_horizon_secs: 2_000,
+        })
+        .collect();
+    let over_env = SignedCacheFloorCheckpointEnvelope {
+        tenant_id: tenant_a.clone(),
+        publisher: cp_auth.clone(),
+        checkpoint_generation: 1,
+        captured_at_secs: 1_000,
+        floors: over_tenant_floors,
+        checkpoint_digest: digest(b"over-tenant-floors")?,
+        signature_envelope: sign_envelope(
+            SelfServiceSignerPurpose::CacheCheckpointAuthority.signature_domain(),
+            b"over".to_vec(),
+            &cp_keys_a,
+        ),
+    };
+    assert_eq!(
+        VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(over_env, &crypto, &signers),
+        Err(SelfServiceError::CapacityExceeded {
+            resource: "cache_floor_checkpoint.floors",
+            limit: MAX_DEVICE_GENERATION_FLOORS_PER_TENANT,
+        })
+    );
+
+    // 3. Multi-tenant per-tenant sub-quotas + global ceilings + expired reclamation under global pressure.
+    let tight = SessionCacheLimits {
+        max_cached_sessions: 3,
+        max_cached_sessions_per_tenant: 2,
+        max_device_generation_floors: 3,
+        max_device_generation_floors_per_tenant: 2,
+        max_hydrated_tenants: 4,
+    };
+    let mut store = SessionCacheStore::with_limits(tight)?;
+    assert_eq!(store.limits(), tight);
+
+    // Hydrate empty checkpoints for tenant_a, tenant_b, tenant_c so durable prepare_put/commit_put
+    // works across all three tenants.
+    let empty_exporter = SessionCacheStore::new();
+    for (tid, cp_keys) in [
+        (&tenant_a, &cp_keys_a),
+        (&tenant_b, &cp_keys_b),
+        (&tenant_c, &cp_keys_c),
+    ] {
+        let empty_cp = empty_exporter.export_floor_checkpoint(tid, cp_auth.clone(), 1, 1_000)?;
+        let verified_empty = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
+            sign_floor_checkpoint_envelope(&empty_cp, cp_keys)?,
+            &crypto,
+            &signers,
+        )?;
+        store.hydrate_floor_checkpoint(
+            &verified_empty,
+            &TrustedCheckpointAnchor::ExactCheckpoint {
+                tenant_id: tid.clone(),
+                expected_generation: 1,
+                expected_digest: verified_empty.checkpoint_digest(),
+            },
+            1_000,
+        )?;
+    }
+
+    let make_sess = |tid: &TenantId,
+                     dev: &str,
+                     sess: &str|
+     -> Result<SessionContext, Box<dyn std::error::Error>> {
+        let mut s = sample_session(
+            "tenant-a",
+            "alice",
+            dev,
+            sess,
+            HostClass::SingleUserWorkstation,
+        )?;
+        s.tenant_id = tid.clone();
+        Ok(s)
+    };
+
+    // Tenant A admits 2 sessions on 2 devices at staggered times (1_000 and 1_100) -> hits
+    // per-tenant limit (2/2), so at `1_000 + MAX_OFFLINE_CACHE_TTL_SECS` exactly 1 floor expires
+    // while 2 live floors remain (testing exact-equality global floor boundary `3 == 3`).
+    let a1 = make_sess(&tenant_a, "a-dev-1", "s1")?;
+    let a2 = make_sess(&tenant_a, "a-dev-2", "s1")?;
+    let a3 = make_sess(&tenant_a, "a-dev-3", "s1")?;
+    for (s, captured_at) in [(&a1, 1_000), (&a2, 1_100)] {
+        let c =
+            OfflineCatalogCache::from_projection(s, pub_id.clone(), 1, vec![], captured_at, 600)?;
+        let _ = durable_commit_put(
+            &mut store,
+            verify_cache_for_store(&c, &pub_keys_a, &crypto, &signers)?,
+            &cp_auth,
+            &cp_keys_a,
+            &crypto,
+            &signers,
+            captured_at,
+        )?;
+    }
+    assert_eq!(store.tenant_cached_session_len(&tenant_a), 2);
+    assert_eq!(store.tenant_device_floor_len(&tenant_a), 2);
+
+    // 3rd session for tenant A fails closed on per-tenant session quota (2).
+    let a3_c = OfflineCatalogCache::from_projection(&a3, pub_id.clone(), 1, vec![], 1_100, 600)?;
+    assert_eq!(
+        store.prepare_put(
+            verify_cache_for_store(&a3_c, &pub_keys_a, &crypto, &signers)?,
+            cp_auth.clone(),
+            1_100
+        ),
+        Err(SelfServiceError::CapacityExceeded {
+            resource: "session_cache_store.tenant_sessions",
+            limit: 2,
+        })
+    );
+
+    // Tenant B can still admit a session cleanly (global 3/3, tenant B 1/2).
+    let b1 = make_sess(&tenant_b, "b-dev-1", "s1")?;
+    let b1_c = OfflineCatalogCache::from_projection(&b1, pub_id.clone(), 1, vec![], 1_100, 600)?;
+    let _ = durable_commit_put(
+        &mut store,
+        verify_cache_for_store(&b1_c, &pub_keys_b, &crypto, &signers)?,
+        &cp_auth,
+        &cp_keys_b,
+        &crypto,
+        &signers,
+        1_100,
+    )?;
+    assert_eq!(store.len(), 3);
+    assert_eq!(store.tenant_cached_session_len(&tenant_b), 1);
+
+    // Tenant C hits the global session ceiling (3/3).
+    let c1 = make_sess(&tenant_c, "c-dev-1", "s1")?;
+    let c1_c = OfflineCatalogCache::from_projection(&c1, pub_id.clone(), 1, vec![], 1_100, 600)?;
+    assert_eq!(
+        store.prepare_put(
+            verify_cache_for_store(&c1_c, &pub_keys_c, &crypto, &signers)?,
+            cp_auth.clone(),
+            1_100
+        ),
+        Err(SelfServiceError::CapacityExceeded {
+            resource: "session_cache_store",
+            limit: 3,
+        })
+    );
+
+    // Purge Tenant A's active sessions (retaining its 2 floors) so global sessions = 1/3 but
+    // global device floors = 3/3.
+    assert!(store.purge_session(&a1));
+    assert!(store.purge_session(&a2));
+    assert_eq!(store.len(), 1);
+    assert_eq!(store.device_floor_len(), 3);
+
+    // Before Tenant A's first floor replay horizon, Tenant C fails closed on global device floor
+    // cap (3/3), and Tenant A fails closed on per-tenant device floor cap (2/2).
+    assert_eq!(
+        store.prepare_put(
+            verify_cache_for_store(&c1_c, &pub_keys_c, &crypto, &signers)?,
+            cp_auth.clone(),
+            1_150
+        ),
+        Err(SelfServiceError::CapacityExceeded {
+            resource: "session_cache_store.device_floors",
+            limit: 3,
+        })
+    );
+    assert_eq!(
+        store.prepare_put(
+            verify_cache_for_store(&a3_c, &pub_keys_a, &crypto, &signers)?,
+            cp_auth.clone(),
+            1_150
+        ),
+        Err(SelfServiceError::CapacityExceeded {
+            resource: "session_cache_store.tenant_device_floors",
+            limit: 2,
+        })
+    );
+
+    // Once a1's inactive floor reaches its replay horizon (1_000 + MAX_OFFLINE_CACHE_TTL_SECS),
+    // Tenant C's prepare_put + commit_put reclaims a1 (leaving live a2 + b1 + new c1 == exact
+    // global limit 3/3) and admits c1 cleanly!
+    let after_horizon = 1_000 + MAX_OFFLINE_CACHE_TTL_SECS;
+    let c1_after =
+        OfflineCatalogCache::from_projection(&c1, pub_id.clone(), 1, vec![], after_horizon, 600)?;
+    let _ = durable_commit_put(
+        &mut store,
+        verify_cache_for_store(&c1_after, &pub_keys_c, &crypto, &signers)?,
+        &cp_auth,
+        &cp_keys_c,
+        &crypto,
+        &signers,
+        after_horizon,
+    )?;
+    assert_eq!(store.tenant_device_floor_len(&tenant_a), 1);
+    assert_eq!(store.tenant_device_floor_len(&tenant_b), 1);
+    assert_eq!(store.tenant_device_floor_len(&tenant_c), 1);
+    assert_eq!(store.device_floor_len(), 3);
+
+    // Also test global device-floor pressure reclamation at exact global ceiling (3/3) during
+    // hydrate_floor_checkpoint: h_a1 expires at `after_horizon`, while h_a2 and h_b1 stay live
+    // until `after_horizon + 100`.
+    let mut hyd_store = SessionCacheStore::new_ephemeral_unhydrated_with_limits(tight)?;
+    let h_a1 = make_sess(&tenant_a, "h-a-1", "s1")?;
+    let h_a2 = make_sess(&tenant_a, "h-a-2", "s1")?;
+    let h_b1 = make_sess(&tenant_b, "h-b-1", "s1")?;
+    for (s, keys, captured_at) in [
+        (&h_a1, &pub_keys_a, 1_000),
+        (&h_a2, &pub_keys_a, 1_100),
+        (&h_b1, &pub_keys_b, 1_100),
+    ] {
+        let c =
+            OfflineCatalogCache::from_projection(s, pub_id.clone(), 1, vec![], captured_at, 600)?;
+        hyd_store.put_ephemeral(
+            verify_cache_for_store(&c, keys, &crypto, &signers)?,
+            captured_at,
+        )?;
+        assert!(hyd_store.purge_session(s));
+    }
+    assert_eq!(hyd_store.device_floor_len(), 3);
+    let h_c1 = make_sess(&tenant_c, "h-c-1", "s1")?;
+    let mut c_exporter = SessionCacheStore::new_ephemeral_unhydrated();
+    let h_c1_cache = OfflineCatalogCache::from_projection(
+        &h_c1,
+        pub_id.clone(),
+        1,
+        vec![],
+        after_horizon - 1,
+        500,
+    )?;
+    c_exporter.put_ephemeral(
+        verify_cache_for_store(&h_c1_cache, &pub_keys_c, &crypto, &signers)?,
+        after_horizon - 1,
+    )?;
+    let c_floor_cp =
+        c_exporter.export_floor_checkpoint(&tenant_c, cp_auth.clone(), 1, after_horizon - 1)?;
+    let verified_c_cp = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
+        sign_floor_checkpoint_envelope(&c_floor_cp, &cp_keys_c)?,
+        &crypto,
+        &signers,
+    )?;
+    let c_anchor = TrustedCheckpointAnchor::ExactCheckpoint {
+        tenant_id: tenant_c.clone(),
+        expected_generation: 1,
+        expected_digest: verified_c_cp.checkpoint_digest(),
+    };
+    assert_eq!(
+        hyd_store.hydrate_floor_checkpoint(&verified_c_cp, &c_anchor, after_horizon - 1),
+        Err(SelfServiceError::CapacityExceeded {
+            resource: "session_cache_store.device_floors",
+            limit: 3,
+        })
+    );
+    // At exact after_horizon, h_a1 is reclaimed while h_a2 + h_b1 stay live, so hydrating h_c1
+    // lands on exact global ceiling `3 == max_device_generation_floors` and succeeds cleanly.
+    hyd_store.hydrate_floor_checkpoint(&verified_c_cp, &c_anchor, after_horizon)?;
+    assert_eq!(hyd_store.device_floor_len(), 3);
+    assert_eq!(hyd_store.tenant_device_floor_len(&tenant_a), 1);
+    assert_eq!(hyd_store.tenant_device_floor_len(&tenant_b), 1);
+    assert_eq!(hyd_store.tenant_device_floor_len(&tenant_c), 1);
+    Ok(())
+}
+
+#[test]
+fn repository_retired_tombstones_enforce_expiry_boundaries_and_partial_pruning() -> TestResult {
+    let tenant_a = tenant("tenant-a")?;
+    let alice = principal("alice")?;
+    let dispatch_id = principal("dispatch-tomb-edge")?;
+    let dispatch_keys = signer_keys("tomb-edge-disp", 0x81);
+    let signers = [AuthorizedSelfServiceSigner {
+        tenant_id: &tenant_a,
+        principal_id: &dispatch_id,
+        purpose: SelfServiceSignerPurpose::ExecutionDispatchAuthority,
+        device_id: None,
+        trusted_keys: &dispatch_keys,
+    }];
+    let session_a = sample_session(
+        "tenant-a",
+        "alice",
+        "dev-tomb-edge",
+        "sess-tomb-edge",
+        HostClass::SingleUserWorkstation,
+    )?;
+    let item_a = sample_item("tenant-a", "app-tomb-edge")?;
+    let asgn_a = sample_assignment(
+        "asgn-tomb-edge",
+        "tenant-a",
+        "app-tomb-edge",
+        TargetKind::User(alice),
+        AssignmentIntent::Available,
+        ExecutionContext::User,
+    )?;
+
+    let mut repo = PortalRequestRepository::new().with_max_retired_per_tenant(2)?;
+    // Insert 3 requests with staggered expiries: 1_100, 1_200, 1_300.
+    for (id, ttl) in [("req-e1", 100), ("req-e2", 200), ("req-e3", 300)] {
+        let r = PortalRequest::submit(
+            id.to_owned(),
+            &session_a,
+            &item_a,
+            std::slice::from_ref(&asgn_a),
+            1_000,
+            ttl,
+        )?;
+        repo.insert(r)?;
+        repo.update_request(&tenant_a, id, |txn| {
+            txn.cancel(
+                RequestActionAuthority::DispatchAuthority {
+                    caller: auth_caller(&dispatch_id)?,
+                    authorized_signers: &signers,
+                },
+                1_010,
+            )
+        })?;
+    }
+
+    // Partial prune up to capacity 2 deterministically prunes req-e1 and req-e2, leaving req-e3.
+    let first_batch =
+        repo.prune_terminal_before(&tenant_a, auth_caller(&dispatch_id)?, 1_010, &signers)?;
+    assert_eq!(first_batch.len(), 2);
+    assert_eq!(first_batch[0].request_id, "req-e1");
+    assert_eq!(first_batch[1].request_id, "req-e2");
+    assert_eq!(repo.tenant_retired_len(&tenant_a), 2);
+    assert_eq!(repo.tenant_len(&tenant_a), 1);
+
+    // Lowering max_retired_per_tenant below currently retained count (2 -> 1) fails closed.
+    assert_eq!(
+        repo.clone().with_max_retired_per_tenant(1).err(),
+        Some(SelfServiceError::InvalidField {
+            field: "repository_limits.max_retired_per_tenant"
+        })
+    );
+
+    // At 1_099 (1 second before req-e1's retire_until_secs == 1_100), req-e1 is still retired:
+    // insert fails with DuplicateRequestId and prune fails with CapacityExceeded.
+    let replay_early = PortalRequest::submit(
+        "req-e1".to_owned(),
+        &session_a,
+        &item_a,
+        std::slice::from_ref(&asgn_a),
+        1_099,
+        100,
+    )?;
+    assert_eq!(
+        repo.insert(replay_early),
+        Err(SelfServiceError::DuplicateRequestId {
+            request_id: "req-e1".to_owned()
+        })
+    );
+    assert_eq!(
+        repo.prune_terminal_before(&tenant_a, auth_caller(&dispatch_id)?, 1_099, &signers),
+        Err(SelfServiceError::CapacityExceeded {
+            resource: "repository.tenant_retired_request_ids",
+            limit: 2,
+        })
+    );
+
+    // At exact 1_100 (req-e1.retire_until_secs == 1_100), prune reclaims req-e1 (keeping req-e2
+    // whose horizon is 1_200) and prunes req-e3 cleanly!
+    let second_batch =
+        repo.prune_terminal_before(&tenant_a, auth_caller(&dispatch_id)?, 1_100, &signers)?;
+    assert_eq!(second_batch.len(), 1);
+    assert_eq!(second_batch[0].request_id, "req-e3");
+    assert_eq!(repo.tenant_len(&tenant_a), 0);
+    assert_eq!(repo.tenant_retired_len(&tenant_a), 2);
+
+    // At exact 1_200, inserting a fresh request with req-e2 reclaims req-e2 (and retains req-e3
+    // whose horizon is 1_300).
+    let fresh_e2 = PortalRequest::submit(
+        "req-e2".to_owned(),
+        &session_a,
+        &item_a,
+        std::slice::from_ref(&asgn_a),
+        1_200,
+        100,
+    )?;
+    repo.insert(fresh_e2)?;
+    assert_eq!(repo.tenant_retired_len(&tenant_a), 1);
+    assert_eq!(repo.tenant_len(&tenant_a), 1);
     Ok(())
 }
