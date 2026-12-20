@@ -2154,10 +2154,10 @@ mod tests {
             rec.insert("mappings".to_string(), JsonValue::Array(vec![]));
 
             let raw_ok = JsonValue::Object(rec).to_canonical_string();
-            assert!(raw_ok.is_ok());
+            assert_eq!(raw_ok.as_ref().err(), None);
             let raw = raw_ok.unwrap_or_default();
             let validated = crate::verifier::validate_evidence_schema_bytes(raw.as_bytes());
-            assert!(validated.is_ok());
+            assert_eq!(validated.as_ref().err(), None);
             validated.unwrap_or_else(|_| {
                 make_validated(EvidenceProfile::ComplianceAssessment, JsonValue::Null)
             })
@@ -2388,62 +2388,121 @@ mod tests {
         assert!(proj_exact.event.is_some());
         assert!(proj_exact.manifest.truncated_unmapped_fields.is_empty());
 
-        //    (b) When `nodes == max_nodes` and only `string_bytes` exceeds budget, a node-only
-        //        candidate (`policy_revision_digest`: 60 ints, saves_bytes == 0) is NOT eligible;
-        //        if no byte-saving candidate exists, projection degrades cleanly to `native_only`.
-        let mut nodes_only_rec = BTreeMap::new();
-        nodes_only_rec.insert(
-            "record_id".to_string(),
-            JsonValue::String("rec-no".to_string()),
-        );
-        nodes_only_rec.insert(
-            "tenant_id".to_string(),
-            JsonValue::String("ten-no".to_string()),
-        );
-        nodes_only_rec.insert("observation".to_string(), valid_obs());
-        nodes_only_rec.insert(
-            "policy_revision_digest".to_string(),
-            JsonValue::Array((0..60).map(JsonValue::Int).collect()),
-        );
-        nodes_only_rec.insert("authority".to_string(), JsonValue::Int(1));
-        let nodes_only_ev = make_validated(
-            EvidenceProfile::ComplianceAssessment,
-            JsonValue::Object(nodes_only_rec),
+        //    (b) When `nodes <= max_nodes` and only `string_bytes` exceeds budget, a node-only
+        //        candidate (`check` with short valid metadata + 60-int `items` array: 65 nodes,
+        //        35 string bytes <= 39-byte sentinel, so `saves_bytes == 0`) is NOT eligible;
+        //        once byte-saving candidates are exhausted, projection degrades cleanly to
+        //        `native_only`.
+        let sentinel_usage = measure_json_budget(&budget_truncation_sentinel());
+        let nodes_only_ev = make_valid_compliance_record(
+            "rec-no",
+            "ten-no",
+            vec![],
+            vec![
+                ("check_id", JsonValue::String("c".to_string())),
+                ("pack_id", JsonValue::String("p".to_string())),
+                ("pack_version", JsonValue::String("1".to_string())),
+                (
+                    "items",
+                    JsonValue::Array((0..60).map(JsonValue::Int).collect()),
+                ),
+            ],
         );
         let mut proj_no = project_to_ocsf(&nodes_only_ev);
+        let mut checked_chk = false;
+        if let Some(JsonValue::Object(ev_obj)) = proj_no.event.as_ref()
+            && let Some(JsonValue::Object(unmapped)) = ev_obj.get("unmapped")
+            && let Some(chk_val) = unmapped.get("check")
+        {
+            let chk_usage = measure_json_budget(chk_val);
+            assert!(chk_usage.nodes > sentinel_usage.nodes);
+            assert!(chk_usage.string_bytes <= sentinel_usage.string_bytes);
+            checked_chk = true;
+        }
+        assert!(
+            checked_chk,
+            "expected projected compliance event with unmapped.check"
+        );
         let no_usage = measure_json_budget(&proj_no.to_json_object());
+        // With only `policy_revision_digest` (71B -> 39B, saves 32B) and `observation` (43B -> 39B,
+        // saves 4B) able to save string bytes, check that `check` is never selected when only
+        // string bytes exceed the budget, and that a budget exceeding those byte savings plus
+        // unprojected-field trimming degrades cleanly to `native_only`.
+        let mut proj_no_probe = proj_no.clone();
+        if let Some(JsonValue::Object(ev_obj)) = proj_no_probe.event.as_mut()
+            && let Some(JsonValue::Object(unmapped)) = ev_obj.get_mut("unmapped")
+        {
+            unmapped.insert(
+                "policy_revision_digest".to_string(),
+                budget_truncation_sentinel(),
+            );
+            unmapped.insert("observation".to_string(), budget_truncation_sentinel());
+        }
+        assert_eq!(
+            proj_no_probe.select_largest_unmapped_candidate(sentinel_usage, false),
+            None
+        );
+        assert_eq!(
+            proj_no_probe.select_largest_unmapped_candidate(sentinel_usage, true),
+            Some("check")
+        );
+        let no_min = proj_no.minimal_native_only_budget();
+        let no_target_bytes = no_usage.string_bytes - 150;
+        assert!(no_target_bytes >= no_min.string_bytes);
         assert!(
             proj_no
-                .fit_within_budget(no_usage.nodes, no_usage.string_bytes - 10)
+                .fit_within_budget(no_usage.nodes, no_target_bytes)
                 .is_ok()
         );
         assert!(proj_no.event.is_none());
         assert!(proj_no.manifest.truncated_unmapped_fields.is_empty());
 
-        //    (c) When `string_bytes == max_string_bytes` and only `nodes` exceeds budget, a
-        //        byte-only candidate (`subject`: 1-node 400-byte string, saves_nodes == 0) is NOT
-        //        eligible; projection degrades cleanly to `native_only`.
-        let mut bytes_only_rec = BTreeMap::new();
-        bytes_only_rec.insert(
-            "record_id".to_string(),
-            JsonValue::String("rec-bo".to_string()),
-        );
-        bytes_only_rec.insert(
-            "tenant_id".to_string(),
-            JsonValue::String("ten-bo".to_string()),
-        );
-        bytes_only_rec.insert("observation".to_string(), valid_obs());
-        bytes_only_rec.insert("subject".to_string(), JsonValue::String("z".repeat(400)));
-        bytes_only_rec.insert("authority".to_string(), JsonValue::Int(1));
-        let bytes_only_ev = make_validated(
-            EvidenceProfile::ComplianceAssessment,
-            JsonValue::Object(bytes_only_rec),
+        //    (c) When `string_bytes <= max_string_bytes` and only `nodes` exceeds budget, a
+        //        byte-only candidate (`subject`: 3-node object with a 200-byte valid `id`,
+        //        `saves_nodes == 0`, `saves_bytes > 0`) is NOT eligible; once node-saving
+        //        candidates are exhausted, projection degrades cleanly to `native_only`.
+        let bytes_only_ev = make_valid_compliance_record(
+            "rec-bo",
+            "ten-bo",
+            vec![("id", JsonValue::String("z".repeat(200)))],
+            vec![],
         );
         let mut proj_bo = project_to_ocsf(&bytes_only_ev);
+        let mut checked_subj = false;
+        if let Some(JsonValue::Object(ev_obj)) = proj_bo.event.as_ref()
+            && let Some(JsonValue::Object(unmapped)) = ev_obj.get("unmapped")
+            && let Some(subj_val) = unmapped.get("subject")
+        {
+            let subj_usage = measure_json_budget(subj_val);
+            assert!(subj_usage.nodes <= sentinel_usage.nodes);
+            assert!(subj_usage.string_bytes > sentinel_usage.string_bytes);
+            checked_subj = true;
+        }
+        assert!(
+            checked_subj,
+            "expected projected compliance event with unmapped.subject"
+        );
+        let mut proj_bo_probe = proj_bo.clone();
+        if let Some(JsonValue::Object(ev_obj)) = proj_bo_probe.event.as_mut()
+            && let Some(JsonValue::Object(unmapped)) = ev_obj.get_mut("unmapped")
+        {
+            unmapped.insert("check".to_string(), budget_truncation_sentinel());
+        }
+        assert_eq!(
+            proj_bo_probe.select_largest_unmapped_candidate(sentinel_usage, true),
+            None
+        );
+        assert_eq!(
+            proj_bo_probe.select_largest_unmapped_candidate(sentinel_usage, false),
+            Some("subject")
+        );
         let bo_usage = measure_json_budget(&proj_bo.to_json_object());
+        let bo_min = proj_bo.minimal_native_only_budget();
+        let bo_target_nodes = bo_usage.nodes - 10;
+        assert!(bo_target_nodes >= bo_min.nodes);
         assert!(
             proj_bo
-                .fit_within_budget(bo_usage.nodes - 1, bo_usage.string_bytes)
+                .fit_within_budget(bo_target_nodes, bo_usage.string_bytes)
                 .is_ok()
         );
         assert!(proj_bo.event.is_none());
