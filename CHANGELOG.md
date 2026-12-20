@@ -87,19 +87,22 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     restarts, fail-closed default restart hydration (`SessionCacheStore::new()` / `Default`
     require `hydrate_floor_checkpoint` anchored to a `TrustedCheckpointAnchor` policy and signed by
     purpose-separated `CacheCheckpointAuthority` within `MAX_CHECKPOINT_AGE_SECS`), two-phase
-    durable floor-commit admission (`prepare_put` -> control-plane checkpoint signing & durable
-    `TrustedCheckpointAnchor::ExactCheckpoint` persistence -> `commit_put`, preventing unpersisted
+    durable floor-commit admission (`prepare_put` -> control-plane checkpoint signing & atomic CAS
+    persistence via `CheckpointAnchorStore` -> `persist_and_commit_put`, with explicit
+    `abandon_pending_put` and `recover_pending_put` crash-recovery paths preventing unpersisted
     floor advances from replaying across restarts; ephemeral helpers `new_ephemeral_unhydrated` and
     `put_ephemeral` gated behind dev-only `test-support`, with `put_ephemeral` failing closed on
     restart-safe stores), bounded store-lifetime hydrated-tenant capacity (`MAX_HYDRATED_TENANTS`),
     bounded replay-horizon reclamation, domain-separated entry/cache digests, and session/tenant
     isolation that never permits offline installation starts.
-  - 13-state `PortalRequest` lifecycle and bounded `PortalRequestRepository` (per-user, per-tenant,
-    and global retained-request caps, failure-isolated batch recovery `BatchRecoveryReport` for
-    `expire_overdue` and `reconcile_abandoned_execution` with staged commit-invariant validation,
-    and `ExecutionDispatchAuthority`-authorized terminal request pruning via
-    `prune_terminal_before`) backed by `munio_kernel::quorum` and composite post-quantum signature
-    verification (`munio-crypto`) across purpose-scoped `AuthorizedSelfServiceSigner` roles:
+  - 13-state `PortalRequest` lifecycle and bounded `PortalRequestRepository` (fresh-submission
+    admission gating on `insert`, per-user/per-tenant/global retained-request caps, failure-isolated
+    batch recovery `BatchRecoveryReport` for `expire_overdue` and `reconcile_abandoned_execution`
+    with staged commit-invariant validation, and `ExecutionDispatchAuthority`-authorized terminal
+    request pruning via `prune_terminal_before` retaining bounded per-tenant retired-ID tombstones
+    to prevent post-prune replay) backed by `munio_kernel::quorum` and composite post-quantum
+    signature verification (`munio-crypto`) across purpose-scoped `AuthorizedSelfServiceSigner`
+    roles:
     - explicit distinction between cryptographically verified signed artifacts
       (`VerifiedApprovalAttestation`, `VerifiedDenialAttestation`, `VerifiedCompletionEvidence`,
       `ExecutionDispatchPermit`) and trusted-adapter-authenticated + roster-authorized callers
@@ -113,8 +116,9 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
       (`VerifiedApprovalAttestation`) bound to `PortalRequest::immutable_binding_digest()` with
       self-approval and management-UI-click rejection, revoked-approval recovery
       (`prune_revoked_approvals`), and post-pruning replay protection (bounded
-      `MAX_CONSUMED_APPROVAL_DIGESTS` tracking and pruning-timestamp floor requiring fresh
-      consent after re-enrollment);
+      `MAX_CONSUMED_APPROVAL_DIGESTS` tracking keyed on each attestation's canonical signed
+      preimage digest `canonical_attestation_digest()` plus pruning-timestamp floor requiring fresh
+      consent after re-enrollment without cross-approver `evidence_digest` collisions);
     - live entitlement re-verification at submission, approval, and execution start, plus live
       dispatch-permit issuer authorization re-check in `begin_install`;
     - opaque, short-lived (`<= 900s`), generation-bound, digest-pinned (`active_permit_digest`),

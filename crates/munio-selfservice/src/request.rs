@@ -48,8 +48,8 @@ pub const MAX_RESTART_UNKNOWN_CYCLES: usize = 8;
 /// Maximum number of revoked-approver pruning audit events stored on a single portal request.
 pub const MAX_APPROVAL_PRUNING_EVENTS: usize = 32;
 
-/// Maximum number of consumed approval evidence digests retained on a single portal request to
-/// prevent replay of previously pruned approvals after same-key re-enrollment.
+/// Maximum number of consumed canonical approval attestation digests retained on a single portal
+/// request to prevent replay of previously pruned approvals after same-key re-enrollment.
 pub const MAX_CONSUMED_APPROVAL_DIGESTS: usize = 256;
 
 /// Domain separation tag for canonical full portal request state digests.
@@ -324,6 +324,34 @@ impl VerifiedApprovalAttestation {
             authorized_signers,
         )?;
         Ok(())
+    }
+
+    /// Compute the deterministic SHA-256 digest of this attestation's canonical signed preimage
+    /// ([`encode_approval_attestation_payload`]).
+    ///
+    /// Because this digest binds tenant, request, immutable request parameters, approver
+    /// principal, authority, approval timestamp, and evidence digest, keying replay detection on
+    /// this digest blocks exact attestation replays while preventing one approver's chosen
+    /// `evidence_digest` from colliding with or blocking another distinct approver.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SelfServiceError::Mcj1`] or [`SelfServiceError::Digest`] if canonical encoding or
+    /// SHA-256 hashing fails.
+    pub fn canonical_attestation_digest(&self) -> Result<Sha256Digest, SelfServiceError> {
+        let payload = encode_approval_attestation_payload(
+            &self.tenant_id,
+            &self.request_id,
+            &self.item_id,
+            self.item_revision,
+            self.entitlement_revision,
+            self.request_binding_digest,
+            &self.approver,
+            self.authority,
+            self.approved_at_secs,
+            self.evidence_digest,
+        )?;
+        Ok(try_sha256(&payload)?)
     }
 
     /// Return the owning tenant identifier.
@@ -1644,6 +1672,29 @@ impl PortalRequest {
         })
     }
 
+    /// Return whether this request matches the untouched initial state produced by
+    /// [`PortalRequest::submit`] with no transitions, approvals, permits, or timestamp advances.
+    #[must_use]
+    pub(crate) fn is_fresh_submission(&self) -> bool {
+        self.state == PortalRequestState::Requested
+            && self.denial_code.is_none()
+            && self.scheduled_for_secs.is_none()
+            && self.approvals.is_empty()
+            && self.consumed_approval_digests.is_empty()
+            && self.approval_pruning_events.is_empty()
+            && self.approval_pruning_seq == 0
+            && self.transitions.is_empty()
+            && self.transition_seq == 0
+            && self.restart_unknown_cycles == 0
+            && self.permit_generation == 0
+            && self.active_permit_generation.is_none()
+            && self.active_permit_expires_at_secs.is_none()
+            && self.active_permit_digest.is_none()
+            && self.consumed_permit_generation.is_none()
+            && self.restart_required_effective == self.requires_restart
+            && self.created_at_secs == self.updated_at_secs
+    }
+
     /// Return the stable request identifier.
     #[must_use]
     pub fn request_id(&self) -> &str {
@@ -2301,10 +2352,8 @@ impl PortalRequest {
                 field: "approval.duplicate_approver",
             });
         }
-        if self
-            .consumed_approval_digests
-            .contains(&attestation.evidence_digest)
-        {
+        let attestation_digest = attestation.canonical_attestation_digest()?;
+        if self.consumed_approval_digests.contains(&attestation_digest) {
             return Err(SelfServiceError::InvalidField {
                 field: "approval.replayed_evidence",
             });
@@ -2347,12 +2396,12 @@ impl PortalRequest {
                     None,
                     Some(evidence),
                 )?;
-                let _ = self.consumed_approval_digests.insert(evidence);
+                let _ = self.consumed_approval_digests.insert(attestation_digest);
                 self.approvals.push(attestation);
                 Ok(self.state)
             }
             Err(munio_kernel::KernelError::QuorumNotMet { .. }) => {
-                let _ = self.consumed_approval_digests.insert(evidence);
+                let _ = self.consumed_approval_digests.insert(attestation_digest);
                 self.approvals.push(attestation);
                 self.updated_at_secs = now_secs;
                 Ok(self.state)
@@ -4011,6 +4060,169 @@ mod tests {
             MAX_CONSUMED_APPROVAL_DIGESTS
         );
         assert_eq!(req.canonical_digest()?, filled_digest);
+        Ok(())
+    }
+
+    #[test]
+    fn is_fresh_submission_rejects_every_non_initial_field_mutation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tenant = TenantId::parse("01960000-0000-7000-8000-000000000003")?;
+        let user = PrincipalId::parse("alice")?;
+        let approver = PrincipalId::parse("bob-approver")?;
+        let digest = try_sha256(b"app-bin-fresh")?;
+
+        let session = SessionContext {
+            tenant_id: tenant.clone(),
+            user_id: user.clone(),
+            device_id: "dev-fresh".to_owned(),
+            session_id: "sess-fresh".to_owned(),
+            host_class: HostClass::SingleUserWorkstation,
+            user_groups: BTreeSet::new(),
+            dynamic_tags: BTreeSet::new(),
+            directory_authenticated: true,
+            claims_directory_local_admin: false,
+        };
+        let mut supported_contexts = BTreeSet::new();
+        let _ = supported_contexts.insert(ExecutionContext::User);
+        let mut supported_host_classes = BTreeSet::new();
+        let _ = supported_host_classes.insert(HostClass::SingleUserWorkstation);
+        let item = CatalogItem {
+            tenant_id: tenant.clone(),
+            item_id: "app-fresh".to_owned(),
+            revision: 1,
+            title: "Fresh App".to_owned(),
+            content_digest: digest,
+            supported_contexts,
+            supported_host_classes,
+            requires_restart: false,
+            requires_directory_auth: false,
+            recovery_class: RecoveryClass::TestedReversal,
+            active: true,
+        };
+        let asgn = Assignment {
+            assignment_id: "asgn-fresh".to_owned(),
+            tenant_id: tenant.clone(),
+            item_id: "app-fresh".to_owned(),
+            target: TargetKind::User(user.clone()),
+            intent: AssignmentIntent::Available,
+            context: ExecutionContext::User,
+            approval_policy: ApprovalPolicy::AutoApproved,
+            schedule: ScheduleWindow::default(),
+            precedence: 10,
+            entitlement_revision: 1,
+            active: true,
+        };
+
+        let base = PortalRequest::submit(
+            "req-fresh".to_owned(),
+            &session,
+            &item,
+            std::slice::from_ref(&asgn),
+            1_000,
+            600,
+        )?;
+        assert!(base.is_fresh_submission());
+
+        let mut mutated = base.clone();
+        mutated.state = PortalRequestState::Approved;
+        assert!(!mutated.is_fresh_submission());
+
+        let mut mutated = base.clone();
+        mutated.denial_code = Some(SelfServiceDenialCode::ProhibitedByPolicy);
+        assert!(!mutated.is_fresh_submission());
+
+        let mut mutated = base.clone();
+        mutated.scheduled_for_secs = Some(1_100);
+        assert!(!mutated.is_fresh_submission());
+
+        let mut mutated = base.clone();
+        mutated.approvals.push(VerifiedApprovalAttestation {
+            tenant_id: tenant,
+            request_id: "req-fresh".to_owned(),
+            item_id: "app-fresh".to_owned(),
+            item_revision: 1,
+            entitlement_revision: 1,
+            request_binding_digest: base.immutable_binding_digest()?,
+            approver: approver.clone(),
+            authority: ApprovalAuthority::IndependentTenantApprover,
+            approved_at_secs: 1_000,
+            evidence_digest: digest,
+            signature_envelope: munio_crypto::verify::CoSignatureEnvelope {
+                domain: SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
+                suite: munio_crypto::registry::SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+                subject_sha256: digest,
+                subject_sha512: munio_crypto::digest::try_sha512(b"fresh")?,
+                canonical_subject: Vec::new(),
+                components: Vec::new(),
+            },
+        });
+        assert!(!mutated.is_fresh_submission());
+
+        let mut mutated = base.clone();
+        let _ = mutated.consumed_approval_digests.insert(digest);
+        assert!(!mutated.is_fresh_submission());
+
+        let mut mutated = base.clone();
+        mutated.approval_pruning_events.push(ApprovalPruningEvent {
+            sequence: 1,
+            actor: user.clone(),
+            timestamp_secs: 1_000,
+            pruned_approvers: vec![approver],
+        });
+        assert!(!mutated.is_fresh_submission());
+
+        let mut mutated = base.clone();
+        mutated.approval_pruning_seq = 1;
+        assert!(!mutated.is_fresh_submission());
+
+        let mut mutated = base.clone();
+        mutated.transitions.push(PortalRequestTransition {
+            sequence: 1,
+            from: PortalRequestState::Requested,
+            to: PortalRequestState::Approved,
+            actor: user,
+            timestamp_secs: 1_000,
+            evidence_digest: None,
+            denial_code: None,
+        });
+        assert!(!mutated.is_fresh_submission());
+
+        let mut mutated = base.clone();
+        mutated.transition_seq = 1;
+        assert!(!mutated.is_fresh_submission());
+
+        let mut mutated = base.clone();
+        mutated.restart_unknown_cycles = 1;
+        assert!(!mutated.is_fresh_submission());
+
+        let mut mutated = base.clone();
+        mutated.permit_generation = 1;
+        assert!(!mutated.is_fresh_submission());
+
+        let mut mutated = base.clone();
+        mutated.active_permit_generation = Some(1);
+        assert!(!mutated.is_fresh_submission());
+
+        let mut mutated = base.clone();
+        mutated.active_permit_expires_at_secs = Some(1_100);
+        assert!(!mutated.is_fresh_submission());
+
+        let mut mutated = base.clone();
+        mutated.active_permit_digest = Some(digest);
+        assert!(!mutated.is_fresh_submission());
+
+        let mut mutated = base.clone();
+        mutated.consumed_permit_generation = Some(1);
+        assert!(!mutated.is_fresh_submission());
+
+        let mut mutated = base.clone();
+        mutated.restart_required_effective = !mutated.requires_restart;
+        assert!(!mutated.is_fresh_submission());
+
+        let mut mutated = base;
+        mutated.updated_at_secs = mutated.created_at_secs + 1;
+        assert!(!mutated.is_fresh_submission());
+
         Ok(())
     }
 }

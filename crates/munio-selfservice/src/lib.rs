@@ -59,8 +59,9 @@ pub use model::{
 };
 pub use repository::{
     BatchRecoveryFailure, BatchRecoveryReport, MAX_REQUESTS_PER_TENANT, MAX_REQUESTS_PER_USER,
-    MAX_TOTAL_REQUESTS, PendingApprovalSummary, PortalRequestRepository, PortalRequestTxn,
-    PrunedRequestReceipt, RepositoryLimits,
+    MAX_RETIRED_REQUEST_IDS_PER_TENANT, MAX_TOTAL_REQUESTS, MAX_TOTAL_RETIRED_REQUEST_IDS,
+    PendingApprovalSummary, PortalRequestRepository, PortalRequestTxn, PrunedRequestReceipt,
+    RepositoryLimits,
 };
 pub use request::{
     ApprovalAuthority, ApprovalPruningEvent, ApprovalSubmission, CompletionEvidenceSubmission,

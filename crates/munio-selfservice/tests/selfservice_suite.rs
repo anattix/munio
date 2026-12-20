@@ -3859,7 +3859,7 @@ fn portal_request_repository_enforces_tenant_isolation_and_queues() -> TestResul
         ExecutionContext::User,
     )?;
 
-    let mut req_a1 = PortalRequest::submit(
+    let req_a1 = PortalRequest::submit(
         "req-shared-id".to_owned(),
         &alice_a,
         &item_a,
@@ -3867,7 +3867,6 @@ fn portal_request_repository_enforces_tenant_isolation_and_queues() -> TestResul
         1_000,
         500,
     )?;
-    let _ = req_a1.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
 
     let req_a2 = PortalRequest::submit(
         "req-bob-1".to_owned(),
@@ -3890,6 +3889,9 @@ fn portal_request_repository_enforces_tenant_isolation_and_queues() -> TestResul
 
     let mut repo = PortalRequestRepository::new();
     repo.insert(req_a1)?;
+    let _ = repo.update_request(&alice_a.tenant_id, "req-shared-id", |txn| {
+        txn.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)
+    })?;
     repo.insert(req_a2.clone())?;
     repo.insert(req_b1.clone())?;
 
@@ -4591,7 +4593,7 @@ fn portal_request_repository_sorting_and_capacity_bounds() -> TestResult {
     };
 
     for (req_id, created_at) in [("req-z", 1_010), ("req-b", 1_000), ("req-a", 1_000)] {
-        let mut r = PortalRequest::submit(
+        let r = PortalRequest::submit(
             req_id.to_owned(),
             &alice,
             &item,
@@ -4599,8 +4601,10 @@ fn portal_request_repository_sorting_and_capacity_bounds() -> TestResult {
             created_at,
             500,
         )?;
-        let _ = r.route_approval(auth_caller(&dispatch_id)?, created_at + 1, &signers)?;
         repo.insert(r)?;
+        let _ = repo.update_request(&alice.tenant_id, req_id, |txn| {
+            txn.route_approval(auth_caller(&dispatch_id)?, created_at + 1, &signers)
+        })?;
     }
     let user_ids: Vec<String> = repo
         .list_for_user(&alice)?
@@ -8391,7 +8395,7 @@ fn reconcile_abandoned_execution_transitions_stale_in_flight_requests_and_enable
     let mut repo = PortalRequestRepository::new();
 
     // 1. Stale Downloading (updated at 1_002) -> should be reconciled to Failed and permit revoked.
-    let mut r_dl = PortalRequest::submit(
+    let r_dl = PortalRequest::submit(
         "req-stale-dl".to_owned(),
         &session,
         &item,
@@ -8399,21 +8403,23 @@ fn reconcile_abandoned_execution_transitions_stale_in_flight_requests_and_enable
         1_000,
         3_600,
     )?;
-    let _ = r_dl.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
-    let dl_permit = r_dl.begin_download(
-        auth_caller(&dispatch_id)?,
-        &session,
-        &item,
-        std::slice::from_ref(&asgn),
-        1_002,
-        300,
-        &crypto,
-        &signers,
-    )?;
     repo.insert(r_dl)?;
+    let dl_permit = repo.update_request(&tenant_a, "req-stale-dl", |txn| {
+        let _ = txn.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
+        txn.begin_download(
+            auth_caller(&dispatch_id)?,
+            &session,
+            &item,
+            std::slice::from_ref(&asgn),
+            1_002,
+            300,
+            &crypto,
+            &signers,
+        )
+    })?;
 
     // 2. Stale Installing (updated at 1_003) -> should be reconciled to Failed.
-    let mut r_inst = PortalRequest::submit(
+    let r_inst = PortalRequest::submit(
         "req-stale-inst".to_owned(),
         &session,
         &item,
@@ -8421,28 +8427,30 @@ fn reconcile_abandoned_execution_transitions_stale_in_flight_requests_and_enable
         1_000,
         3_600,
     )?;
-    let _ = r_inst.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
-    let inst_permit = r_inst.begin_download(
-        auth_caller(&dispatch_id)?,
-        &session,
-        &item,
-        std::slice::from_ref(&asgn),
-        1_002,
-        300,
-        &crypto,
-        &signers,
-    )?;
-    r_inst.begin_install(
-        auth_caller(&reporter_id)?,
-        &inst_permit,
-        item.content_digest,
-        1_003,
-        &signers,
-    )?;
     repo.insert(r_inst)?;
+    repo.update_request(&tenant_a, "req-stale-inst", |txn| {
+        let _ = txn.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
+        let inst_permit = txn.begin_download(
+            auth_caller(&dispatch_id)?,
+            &session,
+            &item,
+            std::slice::from_ref(&asgn),
+            1_002,
+            300,
+            &crypto,
+            &signers,
+        )?;
+        txn.begin_install(
+            auth_caller(&reporter_id)?,
+            &inst_permit,
+            item.content_digest,
+            1_003,
+            &signers,
+        )
+    })?;
 
     // 3. Stale RestartRequired (updated at 1_004) -> should be reconciled to Failed.
-    let mut r_restart = PortalRequest::submit(
+    let r_restart = PortalRequest::submit(
         "req-stale-restart".to_owned(),
         &session,
         &item,
@@ -8450,35 +8458,37 @@ fn reconcile_abandoned_execution_transitions_stale_in_flight_requests_and_enable
         1_000,
         3_600,
     )?;
-    let _ = r_restart.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
-    let restart_permit = r_restart.begin_download(
-        auth_caller(&dispatch_id)?,
-        &session,
-        &item,
-        std::slice::from_ref(&asgn),
-        1_002,
-        300,
-        &crypto,
-        &signers,
-    )?;
-    r_restart.begin_install(
-        auth_caller(&reporter_id)?,
-        &restart_permit,
-        item.content_digest,
-        1_003,
-        &signers,
-    )?;
-    r_restart.mark_restart_required(
-        ExecutionActionAuthority::EndpointReporter {
-            caller: auth_caller(&reporter_id)?,
-            authorized_signers: &signers,
-        },
-        1_004,
-    )?;
     repo.insert(r_restart)?;
+    repo.update_request(&tenant_a, "req-stale-restart", |txn| {
+        let _ = txn.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
+        let restart_permit = txn.begin_download(
+            auth_caller(&dispatch_id)?,
+            &session,
+            &item,
+            std::slice::from_ref(&asgn),
+            1_002,
+            300,
+            &crypto,
+            &signers,
+        )?;
+        txn.begin_install(
+            auth_caller(&reporter_id)?,
+            &restart_permit,
+            item.content_digest,
+            1_003,
+            &signers,
+        )?;
+        txn.mark_restart_required(
+            ExecutionActionAuthority::EndpointReporter {
+                caller: auth_caller(&reporter_id)?,
+                authorized_signers: &signers,
+            },
+            1_004,
+        )
+    })?;
 
     // 4. Stale Unknown (updated at 1_005) -> should be reconciled to Failed.
-    let mut r_unk = PortalRequest::submit(
+    let r_unk = PortalRequest::submit(
         "req-stale-unk".to_owned(),
         &session,
         &item,
@@ -8486,22 +8496,24 @@ fn reconcile_abandoned_execution_transitions_stale_in_flight_requests_and_enable
         1_000,
         3_600,
     )?;
-    let _ = r_unk.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
-    let _ = r_unk.begin_download(
-        auth_caller(&dispatch_id)?,
-        &session,
-        &item,
-        std::slice::from_ref(&asgn),
-        1_002,
-        300,
-        &crypto,
-        &signers,
-    )?;
-    r_unk.mark_unknown(auth_caller(&dispatch_id)?, 1_005, &signers)?;
     repo.insert(r_unk)?;
+    repo.update_request(&tenant_a, "req-stale-unk", |txn| {
+        let _ = txn.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
+        let _ = txn.begin_download(
+            auth_caller(&dispatch_id)?,
+            &session,
+            &item,
+            std::slice::from_ref(&asgn),
+            1_002,
+            300,
+            &crypto,
+            &signers,
+        )?;
+        txn.mark_unknown(auth_caller(&dispatch_id)?, 1_005, &signers)
+    })?;
 
     // 5. Fresh Downloading (updated at 1_500 > cutoff 1_100) -> untouched.
-    let mut r_fresh = PortalRequest::submit(
+    let r_fresh = PortalRequest::submit(
         "req-fresh-dl".to_owned(),
         &session,
         &item,
@@ -8509,18 +8521,20 @@ fn reconcile_abandoned_execution_transitions_stale_in_flight_requests_and_enable
         1_490,
         3_600,
     )?;
-    let _ = r_fresh.route_approval(auth_caller(&dispatch_id)?, 1_495, &signers)?;
-    let _ = r_fresh.begin_download(
-        auth_caller(&dispatch_id)?,
-        &session,
-        &item,
-        std::slice::from_ref(&asgn),
-        1_500,
-        300,
-        &crypto,
-        &signers,
-    )?;
     repo.insert(r_fresh)?;
+    let _ = repo.update_request(&tenant_a, "req-fresh-dl", |txn| {
+        let _ = txn.route_approval(auth_caller(&dispatch_id)?, 1_495, &signers)?;
+        txn.begin_download(
+            auth_caller(&dispatch_id)?,
+            &session,
+            &item,
+            std::slice::from_ref(&asgn),
+            1_500,
+            300,
+            &crypto,
+            &signers,
+        )
+    })?;
 
     // 6. Pre-execution Requested (updated at 1_000 <= cutoff) -> untouched (use expire_overdue).
     let r_pre = PortalRequest::submit(
@@ -8978,7 +8992,7 @@ fn reconcile_abandoned_execution_boundary_and_denial_revision_getters() -> TestR
         AssignmentIntent::Available,
         ExecutionContext::System,
     )?;
-    let mut req_dl = PortalRequest::submit(
+    let req_dl = PortalRequest::submit(
         "req-dl-bnd".to_owned(),
         &session,
         &auto_item,
@@ -8986,19 +9000,21 @@ fn reconcile_abandoned_execution_boundary_and_denial_revision_getters() -> TestR
         1_000,
         3_600,
     )?;
-    let _ = req_dl.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
-    let _ = req_dl.begin_download(
-        auth_caller(&dispatch_id)?,
-        &session,
-        &auto_item,
-        std::slice::from_ref(&auto_asgn),
-        1_002,
-        300,
-        &crypto,
-        &signers,
-    )?;
     let mut repo = PortalRequestRepository::new();
     repo.insert(req_dl)?;
+    let _ = repo.update_request(&tenant_a, "req-dl-bnd", |txn| {
+        let _ = txn.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
+        txn.begin_download(
+            auth_caller(&dispatch_id)?,
+            &session,
+            &auto_item,
+            std::slice::from_ref(&auto_asgn),
+            1_002,
+            300,
+            &crypto,
+            &signers,
+        )
+    })?;
     let reconciled = repo.reconcile_abandoned_execution(
         &tenant_a,
         auth_caller(&dispatch_id)?,
@@ -9788,7 +9804,7 @@ fn batch_recovery_isolates_malformed_requests_without_blocking_siblings() -> Tes
     //    Let's test healthy isolation + exact BatchRecoveryReport structure on both sweeps!
     let mut repo = PortalRequestRepository::new();
 
-    let mut req_ok_expire = PortalRequest::submit(
+    let req_ok_expire = PortalRequest::submit(
         "req-exp-ok".to_owned(),
         &session,
         &item,
@@ -9796,10 +9812,12 @@ fn batch_recovery_isolates_malformed_requests_without_blocking_siblings() -> Tes
         1_000,
         500,
     )?;
-    let _ = req_ok_expire.route_approval(auth_caller(&dispatch_id)?, 1_010, &signers)?;
     repo.insert(req_ok_expire)?;
+    let _ = repo.update_request(&tenant_a, "req-exp-ok", |txn| {
+        txn.route_approval(auth_caller(&dispatch_id)?, 1_010, &signers)
+    })?;
 
-    let mut req_live_expire = PortalRequest::submit(
+    let req_live_expire = PortalRequest::submit(
         "req-exp-live".to_owned(),
         &session,
         &item,
@@ -9807,8 +9825,10 @@ fn batch_recovery_isolates_malformed_requests_without_blocking_siblings() -> Tes
         1_000,
         2_000,
     )?;
-    let _ = req_live_expire.route_approval(auth_caller(&dispatch_id)?, 1_010, &signers)?;
     repo.insert(req_live_expire)?;
+    let _ = repo.update_request(&tenant_a, "req-exp-live", |txn| {
+        txn.route_approval(auth_caller(&dispatch_id)?, 1_010, &signers)
+    })?;
 
     let exp_report: BatchRecoveryReport =
         repo.expire_overdue(&tenant_a, auth_caller(&dispatch_id)?, 1_500, &signers)?;
@@ -9828,7 +9848,7 @@ fn batch_recovery_isolates_malformed_requests_without_blocking_siblings() -> Tes
 
     // 2. reconcile_abandoned_execution transitions stale Downloading request cleanly while leaving
     //    fresh Downloading sibling untouched, and returns a structured BatchRecoveryReport.
-    let mut req_stale = PortalRequest::submit(
+    let req_stale = PortalRequest::submit(
         "req-dl-stale".to_owned(),
         &session,
         &item,
@@ -9836,20 +9856,22 @@ fn batch_recovery_isolates_malformed_requests_without_blocking_siblings() -> Tes
         1_000,
         3_600,
     )?;
-    let _ = req_stale.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
-    let _ = req_stale.begin_download(
-        auth_caller(&dispatch_id)?,
-        &session,
-        &item,
-        std::slice::from_ref(&asgn),
-        1_005,
-        300,
-        &crypto,
-        &signers,
-    )?;
     repo.insert(req_stale)?;
+    let _ = repo.update_request(&tenant_a, "req-dl-stale", |txn| {
+        let _ = txn.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
+        txn.begin_download(
+            auth_caller(&dispatch_id)?,
+            &session,
+            &item,
+            std::slice::from_ref(&asgn),
+            1_005,
+            300,
+            &crypto,
+            &signers,
+        )
+    })?;
 
-    let mut req_fresh = PortalRequest::submit(
+    let req_fresh = PortalRequest::submit(
         "req-dl-fresh".to_owned(),
         &session,
         &item,
@@ -9857,18 +9879,20 @@ fn batch_recovery_isolates_malformed_requests_without_blocking_siblings() -> Tes
         1_000,
         3_600,
     )?;
-    let _ = req_fresh.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
-    let _ = req_fresh.begin_download(
-        auth_caller(&dispatch_id)?,
-        &session,
-        &item,
-        std::slice::from_ref(&asgn),
-        1_200,
-        300,
-        &crypto,
-        &signers,
-    )?;
     repo.insert(req_fresh)?;
+    let _ = repo.update_request(&tenant_a, "req-dl-fresh", |txn| {
+        let _ = txn.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
+        txn.begin_download(
+            auth_caller(&dispatch_id)?,
+            &session,
+            &item,
+            std::slice::from_ref(&asgn),
+            1_200,
+            300,
+            &crypto,
+            &signers,
+        )
+    })?;
 
     let rec_report = repo.reconcile_abandoned_execution(
         &tenant_a,
@@ -11322,22 +11346,21 @@ fn pruned_approvals_cannot_be_replayed_after_approver_reenrollment() -> TestResu
         })
     );
 
-    // A different evidence digest reusing the original evidence digest at a newer timestamp is ALSO
-    // rejected as replayed evidence.
-    let recycled_digest = build_approval(&approver_1, &keys_a1, 1_055, b"a1-original")?;
+    // A fresh attestation signed by a distinct approver referencing the same external evidence
+    // digest MUST NOT collide with approver-1's consumed canonical attestation digest.
+    let mut shared_evidence_req = req.clone();
+    let shared_evidence_a2 = build_approval(&approver_2, &keys_a2, 1_055, b"a1-original")?;
     assert_eq!(
-        req.record_approval(
-            recycled_digest,
+        shared_evidence_req.record_approval(
+            shared_evidence_a2,
             &session,
             &item,
             std::slice::from_ref(&asgn),
             1_060,
             &crypto,
             &full_signers,
-        ),
-        Err(SelfServiceError::InvalidField {
-            field: "approval.replayed_evidence"
-        })
+        )?,
+        PortalRequestState::AwaitingApproval
     );
 
     // A fresh evidence digest backdated to or before the pruning timestamp (<= 1_050) fails closed.
@@ -12499,7 +12522,7 @@ fn portal_request_complete_rechecks_live_execution_reporter_enrolment() -> TestR
     )?;
 
     let mut repo = PortalRequestRepository::new();
-    let mut req = PortalRequest::submit(
+    let req = PortalRequest::submit(
         "req-revoke-complete".to_owned(),
         &session,
         &item,
@@ -12507,28 +12530,31 @@ fn portal_request_complete_rechecks_live_execution_reporter_enrolment() -> TestR
         1_000,
         3_600,
     )?;
-    assert_eq!(
-        req.route_approval(auth_caller(&dispatch_id)?, 1_001, &full_signers)?,
-        PortalRequestState::Approved
-    );
-    let permit = req.begin_download(
-        auth_caller(&dispatch_id)?,
-        &session,
-        &item,
-        &[assignment],
-        1_002,
-        300,
-        &crypto,
-        &full_signers,
-    )?;
-    req.begin_install(
-        auth_caller(&reporter_id)?,
-        &permit,
-        item.content_digest,
-        1_003,
-        &full_signers,
-    )?;
     repo.insert(req)?;
+    let permit = repo.update_request(&tenant_a, "req-revoke-complete", |txn| {
+        assert_eq!(
+            txn.route_approval(auth_caller(&dispatch_id)?, 1_001, &full_signers)?,
+            PortalRequestState::Approved
+        );
+        let permit = txn.begin_download(
+            auth_caller(&dispatch_id)?,
+            &session,
+            &item,
+            std::slice::from_ref(&assignment),
+            1_002,
+            300,
+            &crypto,
+            &full_signers,
+        )?;
+        txn.begin_install(
+            auth_caller(&reporter_id)?,
+            &permit,
+            item.content_digest,
+            1_003,
+            &full_signers,
+        )?;
+        Ok(permit)
+    })?;
 
     let binding = repo
         .get(&tenant_a, "req-revoke-complete")?
@@ -13556,5 +13582,481 @@ fn session_cache_recover_pending_put_exact_time_boundaries_and_same_generation_f
     drop(pending2_retry);
     store.recover_pending_put(&tenant_id, &cp1, &anchor1, 2_000 + MAX_CHECKPOINT_AGE_SECS)?;
 
+    Ok(())
+}
+
+#[test]
+fn repository_insert_enforces_fresh_submission_and_retired_id_tombstones_block_post_prune_replay()
+-> TestResult {
+    let verifier = DeterministicSelfServiceVerifier;
+    let crypto = test_crypto_context(&verifier);
+    let tenant_a = tenant("tenant-a")?;
+    let tenant_b = tenant("tenant-b")?;
+    let alice = principal("alice")?;
+    let dispatch_id = principal("dispatch-authority")?;
+    let reporter_id = principal("endpoint-reporter")?;
+    let dispatch_keys = signer_keys("tomb-dispatch", 0x31);
+    let reporter_keys = signer_keys("tomb-reporter", 0x32);
+    let signers = [
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &dispatch_id,
+            purpose: SelfServiceSignerPurpose::ExecutionDispatchAuthority,
+            device_id: None,
+            trusted_keys: &dispatch_keys,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &reporter_id,
+            purpose: SelfServiceSignerPurpose::ExecutionCompletionReporter,
+            device_id: Some("dev-alice-01"),
+            trusted_keys: &reporter_keys,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_b,
+            principal_id: &dispatch_id,
+            purpose: SelfServiceSignerPurpose::ExecutionDispatchAuthority,
+            device_id: None,
+            trusted_keys: &dispatch_keys,
+        },
+    ];
+
+    let session_a = sample_session(
+        "tenant-a",
+        "alice",
+        "dev-alice-01",
+        "sess-alice-01",
+        HostClass::SingleUserWorkstation,
+    )?;
+    let session_b = sample_session(
+        "tenant-b",
+        "alice",
+        "dev-alice-02",
+        "sess-alice-02",
+        HostClass::SingleUserWorkstation,
+    )?;
+    let item_a = sample_item("tenant-a", "app-tomb")?;
+    let item_b = sample_item("tenant-b", "app-tomb")?;
+    let asgn_a = sample_assignment(
+        "asgn-tomb-a",
+        "tenant-a",
+        "app-tomb",
+        TargetKind::User(alice.clone()),
+        AssignmentIntent::Available,
+        ExecutionContext::User,
+    )?;
+    let asgn_b = sample_assignment(
+        "asgn-tomb-b",
+        "tenant-b",
+        "app-tomb",
+        TargetKind::User(alice),
+        AssignmentIntent::Available,
+        ExecutionContext::User,
+    )?;
+
+    let mut repo = PortalRequestRepository::new();
+    let req = PortalRequest::submit(
+        "req-replay-target".to_owned(),
+        &session_a,
+        &item_a,
+        std::slice::from_ref(&asgn_a),
+        1_000,
+        3_600,
+    )?;
+    repo.insert(req)?;
+
+    // Advance into Downloading inside the repository and capture a cloned Downloading snapshot
+    // together with the issued single-use ExecutionDispatchPermit.
+    let permit = repo.update_request(&tenant_a, "req-replay-target", |txn| {
+        let _ = txn.route_approval(auth_caller(&dispatch_id)?, 1_001, &signers)?;
+        txn.begin_download(
+            auth_caller(&dispatch_id)?,
+            &session_a,
+            &item_a,
+            std::slice::from_ref(&asgn_a),
+            1_002,
+            300,
+            &crypto,
+            &signers,
+        )
+    })?;
+    let stale_downloading_clone = repo.get(&tenant_a, "req-replay-target")?.clone();
+
+    // Non-fresh cloned requests are rejected even under a brand-new unused repository.
+    let mut fresh_repo = PortalRequestRepository::new();
+    assert_eq!(
+        fresh_repo.insert(stale_downloading_clone.clone()),
+        Err(SelfServiceError::InvalidField {
+            field: "repository.request_not_fresh"
+        })
+    );
+    assert_eq!(fresh_repo.total_len(), 0);
+
+    // Complete and prune the request in `repo`.
+    let binding = repo
+        .get(&tenant_a, "req-replay-target")?
+        .immutable_binding_digest()?;
+    let ev_digest = digest(b"tomb-complete-ev")?;
+    let payload = encode_completion_evidence_payload(
+        &tenant_a,
+        "req-replay-target",
+        &session_a.device_id,
+        &session_a.session_id,
+        "app-tomb",
+        item_a.revision,
+        item_a.content_digest,
+        binding,
+        permit.permit_generation(),
+        &reporter_id,
+        1_005,
+        false,
+        ev_digest,
+    )?;
+    let completion = VerifiedCompletionEvidence::verify(
+        CompletionEvidenceSubmission {
+            tenant_id: tenant_a.clone(),
+            request_id: "req-replay-target".to_owned(),
+            device_id: session_a.device_id.clone(),
+            session_id: session_a.session_id.clone(),
+            item_id: "app-tomb".to_owned(),
+            item_revision: item_a.revision,
+            content_digest: item_a.content_digest,
+            request_binding_digest: binding,
+            permit_generation: permit.permit_generation(),
+            reporter: reporter_id.clone(),
+            observed_at_secs: 1_005,
+            post_restart_verified: false,
+            evidence_digest: ev_digest,
+            signature_envelope: sign_envelope(
+                SelfServiceSignerPurpose::ExecutionCompletionReporter.signature_domain(),
+                payload,
+                &reporter_keys,
+            ),
+        },
+        &crypto,
+        &signers,
+    )?;
+    repo.update_request(&tenant_a, "req-replay-target", |txn| {
+        txn.begin_install(
+            auth_caller(&reporter_id)?,
+            &permit,
+            item_a.content_digest,
+            1_003,
+            &signers,
+        )?;
+        txn.complete(&completion, 1_005, &signers)
+    })?;
+
+    let receipts =
+        repo.prune_terminal_before(&tenant_a, auth_caller(&dispatch_id)?, 1_005, &signers)?;
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(repo.total_len(), 0);
+    assert_eq!(repo.tenant_len(&tenant_a), 0);
+    assert_eq!(repo.tenant_retired_len(&tenant_a), 1);
+    assert_eq!(repo.total_retired_len(), 1);
+
+    // 1. Re-inserting the stale Downloading clone fails closed (blocking single-use permit replay).
+    assert_eq!(
+        repo.insert(stale_downloading_clone),
+        Err(SelfServiceError::InvalidField {
+            field: "repository.request_not_fresh"
+        })
+    );
+
+    // 2. Re-inserting even a freshly submitted request with the pruned request_id fails closed
+    //    with DuplicateRequestId (even though the tenant active partition was removed when empty).
+    let fresh_same_id = PortalRequest::submit(
+        "req-replay-target".to_owned(),
+        &session_a,
+        &item_a,
+        std::slice::from_ref(&asgn_a),
+        1_100,
+        3_600,
+    )?;
+    assert_eq!(
+        repo.insert(fresh_same_id),
+        Err(SelfServiceError::DuplicateRequestId {
+            request_id: "req-replay-target".to_owned()
+        })
+    );
+
+    // 3. Retired tombstones are strictly tenant-scoped: tenant_b can still insert the same ID.
+    let tenant_b_same_id = PortalRequest::submit(
+        "req-replay-target".to_owned(),
+        &session_b,
+        &item_b,
+        std::slice::from_ref(&asgn_b),
+        1_100,
+        3_600,
+    )?;
+    repo.insert(tenant_b_same_id)?;
+    assert_eq!(repo.tenant_len(&tenant_b), 1);
+    assert_eq!(repo.tenant_retired_len(&tenant_b), 0);
+
+    // 4. with_retired_limits validates bounds and fails closed atomically on capacity ceilings
+    //    without removing active terminal records when tombstone capacity would be exceeded.
+    assert_eq!(
+        PortalRequestRepository::new()
+            .with_retired_limits(0, 1)
+            .err(),
+        Some(SelfServiceError::InvalidField {
+            field: "repository_limits.max_retired_per_tenant"
+        })
+    );
+    assert_eq!(
+        PortalRequestRepository::new()
+            .with_retired_limits(3, 2)
+            .err(),
+        Some(SelfServiceError::InvalidField {
+            field: "repository_limits.max_retired_per_tenant"
+        })
+    );
+    assert_eq!(
+        PortalRequestRepository::new()
+            .with_retired_limits(1, munio_selfservice::MAX_TOTAL_RETIRED_REQUEST_IDS + 1)
+            .err(),
+        Some(SelfServiceError::InvalidField {
+            field: "repository_limits.max_total_retired"
+        })
+    );
+
+    // Per-tenant tombstone ceiling = 1, global ceiling = 2.
+    let mut cap_repo = PortalRequestRepository::new().with_retired_limits(1, 2)?;
+    for id in ["req-cap-a1", "req-cap-a2"] {
+        let r = PortalRequest::submit(
+            id.to_owned(),
+            &session_a,
+            &item_a,
+            std::slice::from_ref(&asgn_a),
+            1_000,
+            3_600,
+        )?;
+        cap_repo.insert(r)?;
+        cap_repo.update_request(&tenant_a, id, |txn| {
+            txn.cancel(
+                RequestActionAuthority::DispatchAuthority {
+                    caller: auth_caller(&dispatch_id)?,
+                    authorized_signers: &signers,
+                },
+                if id == "req-cap-a1" { 1_010 } else { 1_020 },
+            )
+        })?;
+    }
+    let pruned_first =
+        cap_repo.prune_terminal_before(&tenant_a, auth_caller(&dispatch_id)?, 1_010, &signers)?;
+    assert_eq!(pruned_first.len(), 1);
+    assert_eq!(cap_repo.tenant_retired_len(&tenant_a), 1);
+    assert_eq!(cap_repo.total_retired_len(), 1);
+    // Attempting to lower retired ceiling below current retained count fails closed.
+    assert_eq!(
+        cap_repo.clone().with_retired_limits(1, 0).err(),
+        Some(SelfServiceError::InvalidField {
+            field: "repository_limits.max_retired_per_tenant"
+        })
+    );
+    // Pruning the 2nd terminal record in tenant_a exceeds per-tenant retired ceiling (1) atomically.
+    assert_eq!(
+        cap_repo.prune_terminal_before(&tenant_a, auth_caller(&dispatch_id)?, 1_020, &signers),
+        Err(SelfServiceError::CapacityExceeded {
+            resource: "repository.tenant_retired_request_ids",
+            limit: 1,
+        })
+    );
+    assert_eq!(cap_repo.tenant_len(&tenant_a), 1);
+    assert_eq!(cap_repo.total_len(), 1);
+    assert_eq!(cap_repo.tenant_retired_len(&tenant_a), 1);
+
+    // Global tombstone ceiling = 1 with per-tenant = 1 blocks pruning in tenant_b once tenant_a used 1.
+    let mut global_cap_repo = PortalRequestRepository::new().with_retired_limits(1, 1)?;
+    for (tid, sess, item, asgn, id) in [
+        (&tenant_a, &session_a, &item_a, &asgn_a, "req-gcap-a"),
+        (&tenant_b, &session_b, &item_b, &asgn_b, "req-gcap-b"),
+    ] {
+        let r = PortalRequest::submit(
+            id.to_owned(),
+            sess,
+            item,
+            std::slice::from_ref(asgn),
+            1_000,
+            3_600,
+        )?;
+        global_cap_repo.insert(r)?;
+        global_cap_repo.update_request(tid, id, |txn| {
+            txn.cancel(
+                RequestActionAuthority::DispatchAuthority {
+                    caller: auth_caller(&dispatch_id)?,
+                    authorized_signers: &signers,
+                },
+                1_010,
+            )
+        })?;
+    }
+    assert_eq!(
+        global_cap_repo
+            .prune_terminal_before(&tenant_a, auth_caller(&dispatch_id)?, 1_010, &signers)?
+            .len(),
+        1
+    );
+    assert_eq!(
+        global_cap_repo.prune_terminal_before(
+            &tenant_b,
+            auth_caller(&dispatch_id)?,
+            1_010,
+            &signers
+        ),
+        Err(SelfServiceError::CapacityExceeded {
+            resource: "repository.total_retired_request_ids",
+            limit: 1,
+        })
+    );
+    assert_eq!(global_cap_repo.tenant_len(&tenant_b), 1);
+    assert_eq!(global_cap_repo.total_retired_len(), 1);
+    Ok(())
+}
+
+#[test]
+fn approval_replay_dedup_keys_canonical_attestation_digest_without_cross_approver_collision()
+-> TestResult {
+    let verifier = DeterministicSelfServiceVerifier;
+    let crypto = test_crypto_context(&verifier);
+    let tenant_a = tenant("tenant-a")?;
+    let alice = principal("alice")?;
+    let dispatch_id = principal("dispatch-authority")?;
+    let approver_1 = principal("approver-shared-1")?;
+    let approver_2 = principal("approver-shared-2")?;
+    let dispatch_keys = signer_keys("shared-ev-dispatch", 0x41);
+    let keys_a1 = signer_keys("shared-ev-a1", 0x42);
+    let keys_a2 = signer_keys("shared-ev-a2", 0x43);
+
+    let full_signers = [
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &dispatch_id,
+            purpose: SelfServiceSignerPurpose::ExecutionDispatchAuthority,
+            device_id: None,
+            trusted_keys: &dispatch_keys,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &approver_1,
+            purpose: SelfServiceSignerPurpose::IndependentTenantApprover,
+            device_id: None,
+            trusted_keys: &keys_a1,
+        },
+        AuthorizedSelfServiceSigner {
+            tenant_id: &tenant_a,
+            principal_id: &approver_2,
+            purpose: SelfServiceSignerPurpose::IndependentTenantApprover,
+            device_id: None,
+            trusted_keys: &keys_a2,
+        },
+    ];
+
+    let session = sample_session(
+        "tenant-a",
+        "alice",
+        "dev-alice-01",
+        "sess-alice-01",
+        HostClass::SingleUserWorkstation,
+    )?;
+    let item = sample_item("tenant-a", "app-shared-ev")?;
+    let mut asgn = sample_assignment(
+        "asgn-shared-ev",
+        "tenant-a",
+        "app-shared-ev",
+        TargetKind::User(alice),
+        AssignmentIntent::Available,
+        ExecutionContext::User,
+    )?;
+    asgn.approval_policy = ApprovalPolicy::IndependentQuorum {
+        required_approvers: 2,
+    };
+
+    let mut req = PortalRequest::submit(
+        "req-shared-ev".to_owned(),
+        &session,
+        &item,
+        std::slice::from_ref(&asgn),
+        1_000,
+        3_600,
+    )?;
+    assert_eq!(
+        req.route_approval(auth_caller(&dispatch_id)?, 1_005, &full_signers)?,
+        PortalRequestState::AwaitingApproval
+    );
+    let binding = req.immutable_binding_digest()?;
+    let shared_ticket_digest = digest(b"itsm-change-ticket-42")?;
+
+    let build_att = |approver: &PrincipalId,
+                     keys: &[TrustedComponentKey],
+                     ts: i64|
+     -> Result<ApprovalSubmission, Box<dyn std::error::Error>> {
+        let payload = encode_approval_attestation_payload(
+            &tenant_a,
+            "req-shared-ev",
+            "app-shared-ev",
+            item.revision,
+            asgn.entitlement_revision,
+            binding,
+            approver,
+            ApprovalAuthority::IndependentTenantApprover,
+            ts,
+            shared_ticket_digest,
+        )?;
+        Ok(ApprovalSubmission {
+            tenant_id: tenant_a.clone(),
+            request_id: "req-shared-ev".to_owned(),
+            item_id: "app-shared-ev".to_owned(),
+            item_revision: item.revision,
+            entitlement_revision: asgn.entitlement_revision,
+            request_binding_digest: binding,
+            approver: approver.clone(),
+            authority: ApprovalAuthority::IndependentTenantApprover,
+            approved_at_secs: ts,
+            evidence_digest: shared_ticket_digest,
+            signature_envelope: sign_envelope(
+                SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
+                payload,
+                keys,
+            ),
+        })
+    };
+
+    // Two distinct approvers referencing the EXACT SAME external evidence_digest (even at the exact
+    // same timestamp) produce distinct canonical_attestation_digest values and cleanly reach 2-of-2
+    // quorum without colliding.
+    let sub1 = build_att(&approver_1, &keys_a1, 1_010)?;
+    let sub2 = build_att(&approver_2, &keys_a2, 1_010)?;
+    let ver1 = VerifiedApprovalAttestation::verify(sub1.clone(), &crypto, &full_signers)?;
+    let ver2 = VerifiedApprovalAttestation::verify(sub2.clone(), &crypto, &full_signers)?;
+    assert_ne!(
+        ver1.canonical_attestation_digest()?,
+        ver2.canonical_attestation_digest()?
+    );
+
+    assert_eq!(
+        req.record_approval(
+            sub1,
+            &session,
+            &item,
+            std::slice::from_ref(&asgn),
+            1_015,
+            &crypto,
+            &full_signers,
+        )?,
+        PortalRequestState::AwaitingApproval
+    );
+    assert_eq!(
+        req.record_approval(
+            sub2,
+            &session,
+            &item,
+            std::slice::from_ref(&asgn),
+            1_016,
+            &crypto,
+            &full_signers,
+        )?,
+        PortalRequestState::Approved
+    );
     Ok(())
 }
