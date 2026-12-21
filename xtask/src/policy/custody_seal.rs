@@ -44,11 +44,11 @@ fn parse_custody_seal_gate_allowlist(gates_toml: &str) -> Result<BTreeSet<String
 
 pub(super) struct MetadataDependency<'a> {
     pub(super) name: &'a str,
-    rename: Option<&'a str>,
+    pub(super) rename: Option<&'a str>,
     pub(super) kind: Option<&'a str>,
     pub(super) source: Option<&'a str>,
-    features: Vec<&'a str>,
-    uses_default_features: bool,
+    pub(super) features: Vec<&'a str>,
+    pub(super) uses_default_features: bool,
     optional: bool,
     path: Option<&'a str>,
 }
@@ -65,7 +65,7 @@ pub(super) struct MetadataPackage<'a> {
     pub(super) source: Option<&'a str>,
     pub(super) manifest_path: Option<&'a str>,
     edition: Option<&'a str>,
-    features: BTreeMap<&'a str, Vec<&'a str>>,
+    pub(super) features: BTreeMap<&'a str, Vec<&'a str>>,
     pub(super) dependencies: Vec<MetadataDependency<'a>>,
     pub(super) targets: Option<Vec<MetadataTarget<'a>>>,
 }
@@ -78,13 +78,13 @@ pub(super) struct MetadataResolveDep<'a> {
 pub(super) struct MetadataResolveNode<'a> {
     pub(super) dependencies: Vec<&'a str>,
     pub(super) deps: Option<Vec<MetadataResolveDep<'a>>>,
-    features: Vec<&'a str>,
+    pub(super) features: Vec<&'a str>,
 }
 
 pub(super) struct CargoMetadataGraph<'a> {
     pub(super) workspace_root: &'a str,
     pub(super) target_directory: Option<std::path::PathBuf>,
-    workspace_members: BTreeSet<&'a str>,
+    pub(super) workspace_members: BTreeSet<&'a str>,
     pub(super) packages: Vec<MetadataPackage<'a>>,
     pub(super) resolve_nodes: BTreeMap<&'a str, MetadataResolveNode<'a>>,
 }

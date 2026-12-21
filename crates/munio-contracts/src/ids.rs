@@ -12,23 +12,31 @@ pub const MAX_CANONICAL_IDENTIFIER_LEN: usize = 256;
 /// Canonical directory marker file identifying a local management-plane store root.
 ///
 /// Both local management-plane stores (`munio-store-local`) and isolated freshness-anchor
-/// authority directories reference this shared constant so neither store can ever initialize
-/// inside or overlap with the other's storage hierarchy.
+/// directories (`munio-trust-anchor`) reference this shared constant so neither store can ever
+/// initialize inside or overlap with the other's storage hierarchy.
 pub const MANAGEMENT_STORE_KIND_FILE: &str = ".munio-store-kind";
 
 /// Canonical directory marker file identifying an isolated freshness-anchor authority root.
 ///
 /// Both local management-plane stores (`munio-store-local`) and isolated freshness-anchor
-/// authority directories reference this shared constant so neither store can ever initialize
-/// inside or overlap with the other's storage hierarchy.
+/// directories (`munio-trust-anchor`) reference this shared constant so neither store can ever
+/// initialize inside or overlap with the other's storage hierarchy.
 pub const TRUST_ANCHOR_KIND_FILE: &str = ".munio-anchor-kind";
+
+/// Canonical contents of [`TRUST_ANCHOR_KIND_FILE`] identifying an isolated freshness-anchor
+/// authority root.
+pub const TRUST_ANCHOR_KIND_VALUE: &str = "munio-freshness-anchor-v1\n";
 
 /// Canonical directory marker file identifying an isolated out-of-domain high-water store root.
 ///
 /// Both local management-plane stores (`munio-store-local`) and isolated high-water rollback
-/// stores reference this shared constant so neither store can ever initialize inside or overlap
-/// with the other's storage hierarchy.
+/// stores (`munio-trust-anchor`) reference this shared constant so neither store can ever
+/// initialize inside or overlap with the other's storage hierarchy.
 pub const HIGH_WATER_KIND_FILE: &str = ".munio-highwater-kind";
+
+/// Canonical contents of [`HIGH_WATER_KIND_FILE`] identifying an isolated out-of-domain
+/// high-water rollback store root.
+pub const HIGH_WATER_KIND_VALUE: &str = "munio-highwater-store-v1\n";
 
 /// Canonical lowercase UUID tenant identifier (`8-4-4-4-12`).
 ///

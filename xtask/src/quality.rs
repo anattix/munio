@@ -23,8 +23,10 @@ use crate::evidence::{
 };
 use crate::hygiene::run_hygiene;
 use crate::mutants::{
-    GitRunner, build_cargo_mutants_args, parse_and_verify_worker_plan,
-    parse_workspace_package_roots, plan_mutations, render_mutation_plan_json,
+    GitRunner, MutantOutcomeSummary, build_cargo_mutants_args,
+    build_feature_gated_cargo_mutants_args, count_nonempty_outcome_lines,
+    feature_gated_mutation_runs, parse_and_verify_worker_plan, parse_workspace_package_roots,
+    plan_mutations, render_mutation_plan_json, verify_feature_gated_mutant_summary,
 };
 use crate::policy::{
     resolve_ambient_cargo_home_abs, resolve_cargo_executable, run_policy_check,
@@ -889,7 +891,72 @@ fn execute_cargo_mutants(
     let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
     let mutants_res = run_step(repo_root, &cargo, &arg_refs);
     let _ = fs::remove_dir_all(&mutants_out);
-    mutants_res
+    mutants_res?;
+
+    for (group, matched_targets) in feature_gated_mutation_runs(shard, mutation_targets) {
+        let fg_out = create_exclusive_temp_dir("munio-xtask-mutants-fg")?;
+        let fg_out_str = fg_out
+            .to_str()
+            .ok_or_else(|| "non-utf8 mutants output directory".to_owned())?;
+        let fg_args = build_feature_gated_cargo_mutants_args(fg_out_str, group, &matched_targets);
+        let fg_refs: Vec<&str> = fg_args.iter().map(String::as_str).collect();
+        let fg_res = run_step(repo_root, &cargo, &fg_refs);
+        let verify_res = fg_res.and_then(|()| {
+            let group_label = format!(
+                "{} --features {} (re={})",
+                group.package, group.features, group.include_re
+            );
+            let summary = read_feature_gated_mutant_summary(&fg_out)?;
+            verify_feature_gated_mutant_summary(&group_label, summary)
+        });
+        if let Err(err) = &verify_res {
+            eprintln!(
+                "feature-gated mutation verification failed (diagnostics retained at {}): {err}",
+                fg_out.display()
+            );
+            return verify_res;
+        }
+        let _ = fs::remove_dir_all(&fg_out);
+    }
+    Ok(())
+}
+
+fn read_outcome_line_count(path: &Path) -> Result<usize, String> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    let text = fs::read_to_string(path)
+        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    Ok(count_nonempty_outcome_lines(&text))
+}
+
+fn resolve_mutants_out_dir(out_root: &Path) -> Result<PathBuf, String> {
+    let nested = out_root.join("mutants.out");
+    if nested.is_dir() {
+        return Ok(nested);
+    }
+    if out_root.join("caught.txt").exists()
+        || out_root.join("missed.txt").exists()
+        || out_root.join("timeout.txt").exists()
+        || out_root.join("unviable.txt").exists()
+        || out_root.join("outcomes.json").exists()
+    {
+        return Ok(out_root.to_path_buf());
+    }
+    Err(format!(
+        "cargo mutants output directory {} missing outcome summary files",
+        out_root.display()
+    ))
+}
+
+fn read_feature_gated_mutant_summary(out_root: &Path) -> Result<MutantOutcomeSummary, String> {
+    let dir = resolve_mutants_out_dir(out_root)?;
+    Ok(MutantOutcomeSummary {
+        caught: read_outcome_line_count(&dir.join("caught.txt"))?,
+        missed: read_outcome_line_count(&dir.join("missed.txt"))?,
+        timeout: read_outcome_line_count(&dir.join("timeout.txt"))?,
+        unviable: read_outcome_line_count(&dir.join("unviable.txt"))?,
+    })
 }
 
 /// Compute and print the deterministic digest-bound mutation execution plan JSON to stdout.
@@ -1932,6 +1999,53 @@ mod tests {
             !dir.exists(),
             "TempDirGuard::drop must remove temporary directory {}",
             dir.display()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_feature_gated_mutant_summary_supports_nested_and_flat_layouts() -> Result<(), String> {
+        let dir = create_exclusive_temp_dir_with_override(
+            "munio-xtask-fg-mutants-test",
+            test_temp_dir_override(),
+        )?;
+        let _guard = TempDirGuard(dir.clone());
+
+        let missing_err = read_feature_gated_mutant_summary(&dir)
+            .err()
+            .ok_or_else(|| "missing outcome files must fail closed".to_owned())?;
+        assert!(missing_err.contains("missing outcome summary files"));
+
+        let nested = dir.join("mutants.out");
+        fs::create_dir_all(&nested).map_err(|e| format!("create mutants.out: {e}"))?;
+        fs::write(nested.join("unviable.txt"), "m1\nm2\n")
+            .map_err(|e| format!("write unviable: {e}"))?;
+        fs::write(nested.join("caught.txt"), "m3\n").map_err(|e| format!("write caught: {e}"))?;
+        assert_eq!(
+            read_feature_gated_mutant_summary(&dir)?,
+            MutantOutcomeSummary {
+                caught: 1,
+                missed: 0,
+                timeout: 0,
+                unviable: 2,
+            }
+        );
+
+        let flat = create_exclusive_temp_dir_with_override(
+            "munio-xtask-fg-mutants-flat-test",
+            test_temp_dir_override(),
+        )?;
+        let _flat_guard = TempDirGuard(flat.clone());
+        fs::write(flat.join("caught.txt"), "m_flat\n")
+            .map_err(|e| format!("write flat caught: {e}"))?;
+        assert_eq!(
+            read_feature_gated_mutant_summary(&flat)?,
+            MutantOutcomeSummary {
+                caught: 1,
+                missed: 0,
+                timeout: 0,
+                unviable: 0,
+            }
         );
         Ok(())
     }

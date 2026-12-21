@@ -55,7 +55,7 @@ crates to separate executor-side verification from human approver ceremony signi
 
 To preserve strict custody separation between the management plane and tenant human approvers:
 - `munio-approver` is designated to be linked exclusively into the separately installed tenant
-  approver artifact (`munio-approve`, an `L6` binary crate not yet implemented in this workspace)
+  approver artifact (`crates/munio-approver-app`, binary `munio-approve`)
   and never into management-plane, server, CLI, or endpoint agent binaries.
 - `cargo xtask policy-check` mechanically enforces both sides of this dependency boundary across
   default and `--all-features` Cargo metadata graphs via `[gates.approver_boundary]` in
@@ -243,6 +243,68 @@ paired with two pure `#![no_std]` modules in `munio-kernel`:
   authorization tables (`AuthorizedSigner`) and `PatchCryptoContext` policy bindings wired once at
   `L6` startup; signers and verifiers MUST NEVER be caller-selectable across untrusted API or
   network boundaries.
+### Isolated Freshness Anchor (`munio-trust-anchor`) and Firewalled Approver Host (`munio-approver-app`)
+
+Independent freshness anchoring and the separately installed approver host binary enter the
+workspace with mechanically enforced Cargo dependency firewalls:
+
+- `munio-trust-anchor` (`std`, `#![forbid(unsafe_code)]`) implements the domain-separated
+  freshness-anchor protocol (`SignatureDomain::FreshnessAnchor` -> `munio/01/freshness-anchor`,
+  classified as a long-lived governance/anchor domain admitting hash-hedged
+  `cnsa2-mldsa87-slh256s-01` under `cnsa-2.0`, expanding `SignatureDomain::ALL` from 24 to 25),
+  append-only co-signed anchor log framing, strict pipe-delimited canonical ASCII signing
+  subjects, explicit client `CheckpointTrustPolicy` / `KeySetEpochPolicy` /
+  `AnchorCryptoPolicy::min_signing_key_set_epoch` verification, thirteen bounded Kani harnesses in
+  `ci/gates.toml`, confined owner-only Unix filesystem custody (`fs_guard` via typed `rustix`
+  syscalls without `unsafe`, including parent-directory rename/unlink verification), pluggable
+  out-of-domain `TenantHighWaterStore` rollback resistance with 256-bit `HighWaterStoreId`
+  pairing (where per-record integrity of plaintext `FileTenantHighWaterStore` files relies on
+  isolated `0o700`/`0o600` directory custody under a dedicated authority OS principal), and mutual
+  directory-marker exclusion with `munio-store-local`:
+  - **Canonical signing subjects (exact field order):**
+    - Checkpoint signing subject: `munio-anchor-checkpoint-v1|<anchor_id_hex>|<tenant_id>|<trust_root_id>|<role_id>|<sequence>|<trust_floor>|<revocation_epoch>|<profile_epoch>|<recovery_generation>|<key_set_epoch>|<state_digest_hex>|<prev_checkpoint_digest_hex>`
+    - Checkpoint record preimage (hashed into `checkpoint_digest`): `munio-anchor-checkpoint-record-v1|<tenant_id>|<trust_root_id>|<role_id>|<sequence>|<trust_floor>|<revocation_epoch>|<profile_epoch>|<recovery_generation>|<key_set_epoch>|<state_digest_hex>|<prev_checkpoint_digest_hex>`
+    - Acknowledgement subject: `munio-anchor-ack-v1|<anchor_id_hex>|<tenant_id>|<trust_root_id>|<role_id>|<sequence>|<key_set_epoch>|<signing_key_set_epoch>|<checkpoint_digest_hex>`
+    - Empty fresh-head subject: `munio-anchor-head-empty-v1|<anchor_id_hex>|<tenant_id>|<nonce_hex>|<signing_key_set_epoch>`
+    - Anchored fresh-head subject: `munio-anchor-head-anchored-v1|<anchor_id_hex>|<tenant_id>|<nonce_hex>|<signing_key_set_epoch>|<trust_root_id>|<role_id>|<latest_sequence>|<latest_checkpoint_digest_hex>|<trust_floor>|<revocation_epoch>|<profile_epoch>|<recovery_generation>|<latest_key_set_epoch>|<latest_state_digest_hex>|<earliest_retained_sequence>|<earliest_retained_checkpoint_digest_hex>|<retired_head_digest_hex>`
+    - Compaction rollover subject: `munio-anchor-rollover-v1|<anchor_id_hex>|<tenant_id>|<signing_key_set_epoch>|<retired_head_trust_root_id>|<retired_head_role_id>|<first_retained_sequence>|<retired_head_digest_hex>|<trust_floor>|<revocation_epoch>|<profile_epoch>|<recovery_generation>|<retired_head_key_set_epoch>`
+  - **Key-selection rules, epoch monotonicity, and freshness-signing retirement:** Historical
+    checkpoint entries verify against the anchor key set bound to `key_set_epoch` (governed by
+    `KeySetEpochPolicy`), whereas fresh acknowledgements, empty and anchored fresh heads, and
+    compaction rollover markers verify against the anchor key set bound to
+    `signing_key_set_epoch`. Verification enforces `signing_key_set_epoch >= key_set_epoch` on
+    acknowledgements, `signing_key_set_epoch >= latest_key_set_epoch` on anchored fresh heads,
+    and `signing_key_set_epoch >= retired_head_key_set_epoch` on compaction rollover markers.
+    `AnchorCryptoPolicy::min_signing_key_set_epoch` (configured via
+    `with_min_signing_key_set_epoch` and provisioned outside local-store rollback domains)
+    independently retires compromised or rotated anchor key epochs for fresh signing while
+    retaining historical epochs in `KeySetEpochPolicy` so retained checkpoint chains remain
+    verifiable. `AnchorFirstCoordinator` also persists and ratchets the highest accepted
+    `signing_key_set_epoch` per tenant through `LocalFloorIntentStore` across live advances,
+    restarts, protocol-rejection head reads, conflict verification, and compaction rollovers, and
+    requires every retained conflict, rejection, recovery, or finalization checkpoint record to
+    hash-chain to a freshly authenticated head (`AnchorVerifier::with_max_replay_entries` bounded
+    by `MAX_REPLAY_ENTRIES_CEILING`).
+  - **Read-only high-water verification visibility:** `TenantLogSummary` surfaces both
+    `high_water_sequence: Option<u64>` and `latest_beyond_high_water: bool` so read-only
+    authenticated log verification distinguishes verified checkpoints at or below the persisted
+    high-water mark from uncommitted-mark suffixes ahead of the mark without ever mutating the
+    external `TenantHighWaterStore`.
+- `munio-approver-app` (binary `munio-approve`, `#![forbid(unsafe_code)]`) provides the isolated
+  approver and freshness-anchor host CLI firewalled to approved foundation, approver, and anchor
+  crates only: the standalone binary exposes only fully backed commands (`help`, `version`,
+  `anchor init`, `anchor status`, and `anchor inspect-log`, with both `anchor status` and
+  `anchor inspect-log` explicitly labeling output `authenticated=false` and
+  `verification_mode=structural_only`), while cryptographically authenticated `anchor verify-log`
+  and `anchor reconcile-pending-highwater` are exposed exclusively through the library verifier
+  entry points (`run_os_with_verifier` and `run_os_with_context` with an attached
+  `AnchorVerificationContext`, surfacing `high_water_sequence` and `latest_beyond_high_water`
+  whenever `--high-water` is supplied).
+- `cargo xtask policy-check` enforces `xtask::policy::dependency_firewalls` across default and
+  `--all-features` resolved Cargo metadata graphs: mutual isolation between `munio-trust-anchor`
+  and every `munio-store-*` crate, strict workspace and external dependency allowlisting for
+  `munio-approver-app`, and complete isolation between management-plane surfaces and approver
+  crates.
 
 ### Self-Service Entitlements, Multi-Session Routing, and Portal Lifecycle (`munio-selfservice`)
 
@@ -332,8 +394,8 @@ offline catalog caching, and the 13-state Self-Service Portal request lifecycle:
 `munio-host` enters the workspace as an OS-neutral `L5` adapter library crate (`std`,
 `#![forbid(unsafe_code)]`, zero external third-party dependencies) defining the typed host-adapter
 contract and privilege-separation server boundary for the planned future `muniod host-adapter`
-daemon entry point (not yet shipped in this workspace; currently only the `munio` CLI binary and
-`xtask` development tool are shipped):
+daemon entry point (not yet shipped in this workspace; currently only the `munio` and
+`munio-approve` CLI binaries and `xtask` development tool are shipped):
 
 - **Layer & Dependency Discipline:** `munio-host` sits at `L5` and depends exclusively downward on
   `L0` (`munio-contracts`) and `L3` (`munio-execution`). This crate ships the OS-neutral host

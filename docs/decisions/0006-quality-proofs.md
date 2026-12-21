@@ -142,6 +142,13 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
   expanding sequential workspace harness suite (measured at `67m51s` on `ubuntu-24.04`) completes
   reliably with headroom. No per-harness timeout, memory ceiling, solver, or proof assertion is
   relaxed.
+- **2026-12-23 (Trust-Anchor Kani Harnesses & All-Features Unix Cross-Target Checks):** Added
+  thirteen `munio-trust-anchor` codec Kani harnesses under the existing 120-minute bounded
+  `kani-proofs` workflow budget and extended the dedicated Unix cross-target checks in
+  `.github/workflows/ci.yml` and `xtask/src/policy/matrix.rs` to verify both default and
+  `--all-features` builds for `munio-store-local`, `munio-trust-anchor`, and
+  `munio-approver-app` on `aarch64-unknown-linux-gnu` and `x86_64-unknown-freebsd`. No per-harness
+  timeout, memory ceiling, solver, or proof assertion is relaxed.
 - **2026-12-10 (Structured Kani Unreachable-Check Classification):** Replaced description-prefix
   exemptions in `xtask/src/evidence.rs` (`verify_kani_log_output`) with structured CBMC/Kani
   property-class classification (`<owner>.<class>.<index>`). Harness-owned assertions

@@ -255,6 +255,19 @@ fn try_sha512_domain_with_max_bytes(
     hasher.try_finalize().map(Sha512Digest::from_bytes)
 }
 
+fn try_sha512_domain_parts_with_max_bytes(
+    domain: DomainTag<'_>,
+    parts: &[&[u8]],
+    max_bytes: u128,
+) -> Result<Sha512Digest, DigestError> {
+    let mut hasher = Sha512Hasher::with_max_bytes(max_bytes);
+    hasher.try_update(domain.as_bytes())?;
+    for part in parts {
+        hasher.try_update(part)?;
+    }
+    hasher.try_finalize().map(Sha512Digest::from_bytes)
+}
+
 /// Compute the SHA-256 digest of `bytes` (FIPS 180-4 algorithm; not CMVP-validated), returning
 /// an error instead of a sentinel digest if `bytes` exceeds the FIPS 180-4 length bound.
 ///
@@ -422,6 +435,28 @@ pub fn try_sha384_parts(parts: &[&[u8]]) -> Result<Sha384Digest, DigestError> {
 /// `(2^128 - 1) / 8` bytes.
 pub fn try_sha512_domain(domain: DomainTag<'_>, bytes: &[u8]) -> Result<Sha512Digest, DigestError> {
     try_sha512_domain_with_max_bytes(domain, bytes, MAX_SHA512_BYTES)
+}
+
+/// Compute a streaming domain-separated SHA-512 digest over a validated NUL-terminated
+/// [`DomainTag`] followed by `parts`, without allocating a combined buffer, counting the
+/// domain-prefix bytes and every part toward the FIPS 180-4 128-bit bit-length bound.
+///
+/// # Framing contract
+///
+/// `parts` are fed consecutively into the hasher with **no automatic delimiters or length
+/// prefixes** inserted between elements. For structured inputs with variable-length fields,
+/// callers must supply unambiguous framing (for example, explicit length prefixes or fixed-size
+/// encodings) so distinct field tuples cannot collide on identical concatenated bytes.
+///
+/// # Errors
+///
+/// Returns [`DigestError::InputTooLong`] if `domain.as_bytes().len()` plus the cumulative length
+/// of `parts` exceeds `(2^128 - 1) / 8` bytes.
+pub fn try_sha512_domain_parts(
+    domain: DomainTag<'_>,
+    parts: &[&[u8]],
+) -> Result<Sha512Digest, DigestError> {
+    try_sha512_domain_parts_with_max_bytes(domain, parts, MAX_SHA512_BYTES)
 }
 
 /// Compute the domain-separated SHA-512 digest of canonical MCJ-1 plan bytes, preserving
@@ -1627,6 +1662,34 @@ mod tests {
             seed = md[2];
             assert_eq!(seed.to_hex(), expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sha512_domain_parts_matches_unwrapped_parts_and_enforces_length_bounds()
+    -> Result<(), DigestError> {
+        let tag = DOMAIN_PLAN_CANONICAL_SHA512_TAG;
+        let parts: [&[u8]; 4] = [b"alpha", b"", b"beta-gamma", b"delta"];
+        let expected = try_sha512_parts(&[tag.as_bytes(), parts[0], parts[1], parts[2], parts[3]])?;
+        assert_eq!(try_sha512_domain_parts(tag, &parts)?, expected);
+        assert_eq!(
+            try_sha512_domain_parts(tag, &[])?,
+            try_sha512_domain(tag, b"")?
+        );
+
+        let tag_len = tag.as_bytes().len() as u128;
+        assert_eq!(
+            try_sha512_domain_parts_with_max_bytes(tag, &[], tag_len - 1),
+            Err(DigestError::InputTooLong)
+        );
+        assert_eq!(
+            try_sha512_domain_parts_with_max_bytes(tag, &[b"ab", b"cd"], tag_len + 3),
+            Err(DigestError::InputTooLong)
+        );
+        assert_eq!(
+            try_sha512_domain_parts_with_max_bytes(tag, &[b"ab", b"cd"], tag_len + 4)?,
+            try_sha512_parts(&[tag.as_bytes(), b"ab", b"cd"])?
+        );
         Ok(())
     }
 }

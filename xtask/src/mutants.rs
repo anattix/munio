@@ -675,7 +675,35 @@ pub(crate) fn parse_and_verify_worker_plan(
     })
 }
 
+/// A mutation group whose items are compiled exclusively under an opt-in Cargo feature.
+///
+/// The default-feature workspace `cargo mutants` pass still parses AST items inside
+/// `#[cfg(feature = "...")]`, so without moving them to a dedicated feature-enabled pass,
+/// `cargo-mutants` skips compiling the mutated body and falsely reports `MISSED`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FeatureGatedMutationGroup {
+    pub(crate) package: &'static str,
+    pub(crate) features: &'static str,
+    pub(crate) include_re: &'static str,
+    pub(crate) files: &'static [&'static str],
+}
+
+pub(crate) const FEATURE_GATED_MUTATION_GROUPS: &[FeatureGatedMutationGroup] =
+    &[FeatureGatedMutationGroup {
+        package: "munio-trust-anchor",
+        features: "bootstrap-first-use-discovery",
+        include_re: "first_use_discovery",
+        files: &[
+            "crates/munio-trust-anchor/src/client/coordinator.rs",
+            "crates/munio-trust-anchor/src/client/transport_client.rs",
+            "crates/munio-trust-anchor/src/client/verify.rs",
+        ],
+    }];
+
 /// Build the `cargo mutants` argument vector for full-workspace or target-file-scoped execution.
+///
+/// Items belonging to [`FEATURE_GATED_MUTATION_GROUPS`] are excluded from the default-feature pass
+/// and executed in dedicated feature-enabled invocations via [`feature_gated_mutation_runs`].
 pub(crate) fn build_cargo_mutants_args(
     mutants_out_str: &str,
     shard: Option<&str>,
@@ -695,11 +723,118 @@ pub(crate) fn build_cargo_mutants_args(
         args.push("--sharding".to_owned());
         args.push("round-robin".to_owned());
     }
+    for group in FEATURE_GATED_MUTATION_GROUPS {
+        args.push("--exclude-re".to_owned());
+        args.push(group.include_re.to_owned());
+    }
     for path in mutation_targets {
         args.push("-f".to_owned());
         args.push(path.clone());
     }
     args
+}
+
+/// Select the feature-gated mutation passes that should run for `shard` and `mutation_targets`.
+///
+/// When sharded, each pass runs exclusively on shard `0/N` so the group is verified once per
+/// matrix without duplicating work across shards.
+pub(crate) fn feature_gated_mutation_runs(
+    shard: Option<&str>,
+    mutation_targets: &[String],
+) -> Vec<(&'static FeatureGatedMutationGroup, Vec<&'static str>)> {
+    let run_on_this_shard = shard.is_none_or(|s| s.starts_with("0/"));
+    if !run_on_this_shard {
+        return Vec::new();
+    }
+    let mut runs = Vec::new();
+    for group in FEATURE_GATED_MUTATION_GROUPS {
+        let matched: Vec<&'static str> = group
+            .files
+            .iter()
+            .copied()
+            .filter(|f| mutation_targets.iter().any(|t| t == *f))
+            .collect();
+        if !matched.is_empty() {
+            runs.push((group, matched));
+        }
+    }
+    runs
+}
+
+/// Build the `cargo mutants` argument vector for a dedicated feature-gated mutation pass.
+pub(crate) fn build_feature_gated_cargo_mutants_args(
+    mutants_out_str: &str,
+    group: &FeatureGatedMutationGroup,
+    matched_targets: &[&str],
+) -> Vec<String> {
+    // Enable `--cap-lints true` solely for `cargo-mutants` scratch builds so workspace
+    // `-D unused-variables` does not turn mutated helper bodies into unviable compile failures
+    // instead of executing them against the test suite.
+    let mut args = vec![
+        "mutants".to_owned(),
+        "--cap-lints".to_owned(),
+        "true".to_owned(),
+        "--no-times".to_owned(),
+        "--timeout".to_owned(),
+        DEFAULT_MUTANTS_TIMEOUT_SECONDS.to_string(),
+        "-o".to_owned(),
+        mutants_out_str.to_owned(),
+        "--package".to_owned(),
+        group.package.to_owned(),
+        "--features".to_owned(),
+        group.features.to_owned(),
+        "--re".to_owned(),
+        group.include_re.to_owned(),
+    ];
+    for path in matched_targets {
+        args.push("-f".to_owned());
+        args.push((*path).to_owned());
+    }
+    args
+}
+
+/// Summary counts parsed from a `cargo mutants` outcome directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MutantOutcomeSummary {
+    pub(crate) caught: usize,
+    pub(crate) missed: usize,
+    pub(crate) timeout: usize,
+    pub(crate) unviable: usize,
+}
+
+impl MutantOutcomeSummary {
+    /// Total number of viable mutants evaluated (`caught + missed + timeout`).
+    pub(crate) fn viable(self) -> usize {
+        self.caught
+            .saturating_add(self.missed)
+            .saturating_add(self.timeout)
+    }
+}
+
+/// Count non-empty, non-whitespace lines in a `cargo mutants` outcome text file.
+pub(crate) fn count_nonempty_outcome_lines(text: &str) -> usize {
+    text.lines().filter(|line| !line.trim().is_empty()).count()
+}
+
+/// Verify that a feature-gated `cargo mutants` outcome summary produced at least one viable
+/// mutant with zero missed or timed-out mutants.
+pub(crate) fn verify_feature_gated_mutant_summary(
+    group_label: &str,
+    summary: MutantOutcomeSummary,
+) -> Result<(), String> {
+    if summary.missed > 0 || summary.timeout > 0 {
+        return Err(format!(
+            "feature-gated mutation group [{group_label}] failed: caught={}, missed={}, timeout={}, unviable={}",
+            summary.caught, summary.missed, summary.timeout, summary.unviable
+        ));
+    }
+    if summary.viable() == 0 {
+        return Err(format!(
+            "feature-gated mutation group [{group_label}] produced zero viable mutants: caught={}, missed={}, timeout={}, unviable={}",
+            summary.caught, summary.missed, summary.timeout, summary.unviable
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1744,6 +1879,8 @@ members = [
                 "300",
                 "-o",
                 "/tmp/out",
+                "--exclude-re",
+                "first_use_discovery",
                 "-f",
                 "crates/munio-kernel/src/trust.rs",
             ])
@@ -1761,9 +1898,116 @@ members = [
                 "1/4",
                 "--sharding",
                 "round-robin",
+                "--exclude-re",
+                "first_use_discovery",
                 "-f",
                 "crates/munio-kernel/src/trust.rs",
             ])
         );
+    }
+
+    #[test]
+    fn feature_gated_mutation_runs_select_matching_targets_only_on_shard_zero_or_unsharded() {
+        let trust_targets = vec_s(&[
+            "crates/munio-kernel/src/trust.rs",
+            "crates/munio-trust-anchor/src/client/verify.rs",
+        ]);
+        let unrelated_targets = vec_s(&["crates/munio-kernel/src/trust.rs"]);
+
+        let unsharded = feature_gated_mutation_runs(None, &trust_targets);
+        assert_eq!(unsharded.len(), 1);
+        assert_eq!(unsharded[0].0.package, "munio-trust-anchor");
+        assert_eq!(unsharded[0].0.features, "bootstrap-first-use-discovery");
+        assert_eq!(
+            unsharded[0].1,
+            vec!["crates/munio-trust-anchor/src/client/verify.rs"]
+        );
+
+        assert_eq!(
+            feature_gated_mutation_runs(Some("0/4"), &trust_targets),
+            unsharded
+        );
+        assert!(feature_gated_mutation_runs(Some("1/4"), &trust_targets).is_empty());
+        assert!(feature_gated_mutation_runs(None, &unrelated_targets).is_empty());
+
+        let (group, matched) = &unsharded[0];
+        assert_eq!(
+            build_feature_gated_cargo_mutants_args("/tmp/fg", group, matched),
+            vec_s(&[
+                "mutants",
+                "--cap-lints",
+                "true",
+                "--no-times",
+                "--timeout",
+                "300",
+                "-o",
+                "/tmp/fg",
+                "--package",
+                "munio-trust-anchor",
+                "--features",
+                "bootstrap-first-use-discovery",
+                "--re",
+                "first_use_discovery",
+                "-f",
+                "crates/munio-trust-anchor/src/client/verify.rs",
+            ])
+        );
+    }
+
+    #[test]
+    fn feature_gated_mutant_summary_enforces_viable_and_zero_missed() -> Result<(), String> {
+        assert_eq!(count_nonempty_outcome_lines(""), 0);
+        assert_eq!(count_nonempty_outcome_lines("m1\n  \nm2\n"), 2);
+
+        let zero_viable = verify_feature_gated_mutant_summary(
+            "demo-fg",
+            MutantOutcomeSummary {
+                caught: 0,
+                missed: 0,
+                timeout: 0,
+                unviable: 2,
+            },
+        )
+        .err()
+        .ok_or_else(|| "zero viable mutants must fail closed".to_owned())?;
+        assert!(zero_viable.contains("produced zero viable mutants"));
+        assert!(zero_viable.contains("unviable=2"));
+
+        verify_feature_gated_mutant_summary(
+            "demo-fg",
+            MutantOutcomeSummary {
+                caught: 1,
+                missed: 0,
+                timeout: 0,
+                unviable: 2,
+            },
+        )?;
+
+        let missed_err = verify_feature_gated_mutant_summary(
+            "demo-fg",
+            MutantOutcomeSummary {
+                caught: 1,
+                missed: 1,
+                timeout: 0,
+                unviable: 0,
+            },
+        )
+        .err()
+        .ok_or_else(|| "missed mutant must fail closed".to_owned())?;
+        assert!(missed_err.contains("missed=1"));
+
+        let timeout_err = verify_feature_gated_mutant_summary(
+            "demo-fg",
+            MutantOutcomeSummary {
+                caught: 1,
+                missed: 0,
+                timeout: 1,
+                unviable: 0,
+            },
+        )
+        .err()
+        .ok_or_else(|| "timeout mutant must fail closed".to_owned())?;
+        assert!(timeout_err.contains("timeout=1"));
+        Ok(())
     }
 }

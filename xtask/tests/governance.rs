@@ -168,6 +168,7 @@ fn copy_seed_files(src_root: &Path, dst_root: &Path) -> Result<(), String> {
         "supply-chain/config.toml",
         "supply-chain/audits.toml",
         "supply-chain/imports.lock",
+        "crates/munio-trust-anchor/Cargo.toml",
         "crates/munio-store-local/Cargo.toml",
         "docs/decisions/0001-topology.md",
         "docs/decisions/0002-gatekeeper.md",
@@ -750,7 +751,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         json_escape_path(&root.join("crates/munio-execution/src/lib.rs")),
     );
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -n \"$SLEEP_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$SLEEP_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  wait\nfi\nif [ -n \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  exit 42\nfi\nif [ -n \"$FAIL_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_ON_SUBCOMMAND\" ]; then\n  exit 42\nfi\nif [ \"$1\" = \"metadata\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nif [ \"$1\" = \"llvm-cov\" ] && [ -n \"$FAKE_LLVM_COV_JSON\" ]; then\n  cat \"$FAKE_LLVM_COV_JSON\"\nfi\nif [ \"$1\" = \"kani\" ]; then\n  shift\n  KANI_LOG=\"\"\n  KANI_HARNESS=\"fake\"\n  while [ \"$#\" -gt 0 ]; do\n    if [ \"$1\" = \"--log-file\" ] && [ \"$#\" -ge 2 ]; then\n      KANI_LOG=\"$2\"\n      shift 2\n      continue\n    fi\n    if [ \"$1\" = \"--harness\" ] && [ \"$#\" -ge 2 ]; then\n      KANI_HARNESS=\"$2\"\n      shift 2\n      continue\n    fi\n    shift\n  done\n  if [ -n \"$KANI_LOG\" ]; then\n    case \"${{FAKE_KANI_LOG_MODE:-pass}}\" in\n      missing_log)\n        ;;\n      failed)\n        printf 'SUMMARY:\\n ** 1 of 1 failed\\nVERIFICATION:- FAILED\\n' > \"$KANI_LOG\"\n        ;;\n      unsat_cover)\n        printf 'Check 1: %s.cover.1\\n\\t - Status: UNSATISFIABLE\\nSUMMARY:\\n ** 0 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_prefixed_assertion)\n        printf 'Check 1: %s.assertion.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to spoof compiler check\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_exact_compiler_text_assertion)\n        printf 'Check 1: %s.assertion.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to add with overflow\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_unclassified_class)\n        printf 'Check 1: %s.unsupported_construct.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to add with overflow\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_structured_compiler_check)\n        printf 'Check 1: %s.array_bounds.1\\n\\t - Status: UNREACHABLE\\nCheck 2: %s.arithmetic_overflow.1\\n\\t - Status: UNREACHABLE\\nCheck 3: core::num::<impl usize>::abs_diff.assertion.1\\n\\t - Status: UNREACHABLE\\nCheck 4: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 3 failed (3 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      *)\n        printf 'Check 1: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n    esac\n  fi\nfi\nexit 0\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ -n \"$SLEEP_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$SLEEP_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  wait\nfi\nif [ -n \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_WITH_DESCENDANT_ON_SUBCOMMAND\" ]; then\n  sleep 30 &\n  printf '%s' \"$!\" > '{}'\n  exit 42\nfi\nif [ -n \"$FAIL_ON_SUBCOMMAND\" ] && [ \"$1\" = \"$FAIL_ON_SUBCOMMAND\" ]; then\n  exit 42\nfi\nif [ \"$1\" = \"metadata\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nif [ \"$1\" = \"mutants\" ]; then\n  shift\n  MUTANTS_OUT=\"\"\n  while [ \"$#\" -gt 0 ]; do\n    if [ \"$1\" = \"-o\" ] && [ \"$#\" -ge 2 ]; then\n      MUTANTS_OUT=\"$2\"\n      shift 2\n      continue\n    fi\n    shift\n  done\n  if [ -n \"$MUTANTS_OUT\" ]; then\n    mkdir -p \"$MUTANTS_OUT/mutants.out\"\n    printf 'fake_caught_mutant\\n' > \"$MUTANTS_OUT/mutants.out/caught.txt\"\n  fi\nfi\nif [ \"$1\" = \"llvm-cov\" ] && [ -n \"$FAKE_LLVM_COV_JSON\" ]; then\n  cat \"$FAKE_LLVM_COV_JSON\"\nfi\nif [ \"$1\" = \"kani\" ]; then\n  shift\n  KANI_LOG=\"\"\n  KANI_HARNESS=\"fake\"\n  while [ \"$#\" -gt 0 ]; do\n    if [ \"$1\" = \"--log-file\" ] && [ \"$#\" -ge 2 ]; then\n      KANI_LOG=\"$2\"\n      shift 2\n      continue\n    fi\n    if [ \"$1\" = \"--harness\" ] && [ \"$#\" -ge 2 ]; then\n      KANI_HARNESS=\"$2\"\n      shift 2\n      continue\n    fi\n    shift\n  done\n  if [ -n \"$KANI_LOG\" ]; then\n    case \"${{FAKE_KANI_LOG_MODE:-pass}}\" in\n      missing_log)\n        ;;\n      failed)\n        printf 'SUMMARY:\\n ** 1 of 1 failed\\nVERIFICATION:- FAILED\\n' > \"$KANI_LOG\"\n        ;;\n      unsat_cover)\n        printf 'Check 1: %s.cover.1\\n\\t - Status: UNSATISFIABLE\\nSUMMARY:\\n ** 0 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_prefixed_assertion)\n        printf 'Check 1: %s.assertion.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to spoof compiler check\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_exact_compiler_text_assertion)\n        printf 'Check 1: %s.assertion.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to add with overflow\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_unclassified_class)\n        printf 'Check 1: %s.unsupported_construct.1\\n\\t - Status: UNREACHABLE\\n\\t - Description: \"attempt to add with overflow\"\\nCheck 2: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed (1 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      unreachable_structured_compiler_check)\n        printf 'Check 1: %s.array_bounds.1\\n\\t - Status: UNREACHABLE\\nCheck 2: %s.arithmetic_overflow.1\\n\\t - Status: UNREACHABLE\\nCheck 3: core::num::<impl usize>::abs_diff.assertion.1\\n\\t - Status: UNREACHABLE\\nCheck 4: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 3 failed (3 unreachable)\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" \"$KANI_HARNESS\" \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n      *)\n        printf 'Check 1: %s.cover.1\\n\\t - Status: SATISFIED\\nSUMMARY:\\n ** 0 of 1 failed\\n ** 1 of 1 cover property satisfied\\nVERIFICATION:- SUCCESSFUL\\n' \"$KANI_HARNESS\" > \"$KANI_LOG\"\n        ;;\n    esac\n  fi\nfi\nexit 0\n",
         log_path.display(),
         descendant_pid_path.display(),
         descendant_pid_path.display(),
@@ -790,7 +791,13 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "xtask/src/hygiene/git.rs",
         "xtask/src/evidence.rs",
         "xtask/src/mutants.rs",
+        "xtask/src/policy/dependency_firewalls.rs",
         "xtask/src/supervisor.rs",
+        "crates/munio-approver-app/src/args.rs",
+        "crates/munio-approver-app/src/commands.rs",
+        "crates/munio-approver-app/src/lib.rs",
+        "crates/munio-approver-app/src/output.rs",
+        "crates/munio-approver-app/src/principal.rs",
         "crates/munio-approver-verify/src/activation.rs",
         "crates/munio-approver-verify/src/enrollment.rs",
         "crates/munio-approver-verify/src/error.rs",
@@ -918,6 +925,18 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "crates/munio-tenancy/src/hierarchy.rs",
         "crates/munio-tenancy/src/identity.rs",
         "crates/munio-tenancy/src/tenant.rs",
+        "crates/munio-trust-anchor/src/authority/custody.rs",
+        "crates/munio-trust-anchor/src/authority/high_water.rs",
+        "crates/munio-trust-anchor/src/authority/mod.rs",
+        "crates/munio-trust-anchor/src/client/coordinator.rs",
+        "crates/munio-trust-anchor/src/client/mod.rs",
+        "crates/munio-trust-anchor/src/client/nonce.rs",
+        "crates/munio-trust-anchor/src/client/transport_client.rs",
+        "crates/munio-trust-anchor/src/client/verify.rs",
+        "crates/munio-trust-anchor/src/codec.rs",
+        "crates/munio-trust-anchor/src/error.rs",
+        "crates/munio-trust-anchor/src/fs_guard.rs",
+        "crates/munio-trust-anchor/src/model.rs",
     ];
     let make_segments = |count: u64, covered: u64| -> String {
         let mut segs = Vec::with_capacity((count as usize) * 2);
@@ -1002,6 +1021,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "supply-chain/config.toml",
         "supply-chain/audits.toml",
         "supply-chain/imports.lock",
+        "crates/munio-trust-anchor/Cargo.toml",
         "crates/munio-store-local/Cargo.toml",
     ] {
         let dst = fixture_root.join(rel);
@@ -7124,13 +7144,15 @@ fn policy_check_rejects_native_ci_matrix_and_aggregate_drift() -> Result<(), Str
     );
 
     // 6b. Dropping required primary-Linux steps (all-target `cargo fetch --locked`,
-    //     aarch64/FreeBSD cross-target check, or `umask 0002` nextest) fails closed.
+    //     aarch64/FreeBSD cross-target check, `umask 0002` nextest, or approver release feature
+    //     provenance check) fails closed.
     for dropped_block in [
         "      - name: Fetch locked dependencies for all targets\n        run: cargo fetch --locked\n",
-        "      - name: Unix cross-target check\n        env:\n          RUSTFLAGS: \"-D warnings\"\n        run: |\n          rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n          cargo check -p munio-store-local --all-targets --locked --target aarch64-unknown-linux-gnu\n          cargo check -p munio-store-local --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n          cargo check -p munio-store-local --all-targets --locked --target x86_64-unknown-freebsd\n          cargo check -p munio-store-local --all-targets --all-features --locked --target x86_64-unknown-freebsd\n",
-        "          cargo check -p munio-store-local --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n",
-        "          cargo check -p munio-store-local --all-targets --all-features --locked --target x86_64-unknown-freebsd\n",
+        "      - name: Unix cross-target check\n        env:\n          RUSTFLAGS: \"-D warnings\"\n        run: |\n          rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target x86_64-unknown-freebsd\n",
+        "          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n",
+        "          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target x86_64-unknown-freebsd\n",
         "      - name: Nextest suite under umask 0002 (CI profile)\n        run: |\n          umask 0002\n          cargo nextest run --workspace --locked --profile ci\n",
+        "      - name: Approver release feature provenance check\n        run: |\n          set -euo pipefail\n          approver_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-approver-release.XXXXXX\")\"\n          trap 'rm -rf \"${approver_target_dir}\"' EXIT\n          cargo build --locked --profile release --target-dir \"${approver_target_dir}\" --package munio-approver-app --bin munio-approve\n          approver_bin=\"$(realpath \"${approver_target_dir}/release/munio-approve\")\"\n          version_text=\"$(\"${approver_bin}\" version)\"\n          printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.[0-9]+([+-][0-9A-Za-z.-]+)? features=none$'\n          \"${approver_bin}\" version -o json | jq -e '.binary == \"munio-approve\" and (.version | type == \"string\" and length > 0) and (.compiled_features | type == \"array\" and length == 0)' >/dev/null\n",
     ] {
         let drifted_ci = orig_ci.replace(dropped_block, "");
         assert_ne!(drifted_ci, orig_ci);
@@ -7141,6 +7163,17 @@ fn policy_check_rejects_native_ci_matrix_and_aggregate_drift() -> Result<(), Str
             Err("ci-matrix-job-drift".to_owned())
         );
     }
+    let tampered_provenance_ci = orig_ci.replace(
+        "--package munio-approver-app --bin munio-approve",
+        "--package munio-approver-app --all-features --bin munio-approve",
+    );
+    assert_ne!(tampered_provenance_ci, orig_ci);
+    fs::write(&ci_path, &tampered_provenance_ci)
+        .map_err(|e| format!("write tampered-provenance ci.yml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("ci-matrix-job-drift".to_owned())
+    );
     fs::write(&ci_path, &orig_ci).map_err(|e| format!("restore ci.yml: {e}"))?;
 
     // 7. Drifting `[toolchain].channel` in `ci/tools.lock.toml` away from `rust-toolchain.toml`

@@ -672,10 +672,30 @@ fn step_runs_unix_cross_target_check(step: &WorkflowStep) -> bool {
     lines
         == [
             "rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd",
-            "cargo check -p munio-store-local --all-targets --locked --target aarch64-unknown-linux-gnu",
-            "cargo check -p munio-store-local --all-targets --all-features --locked --target aarch64-unknown-linux-gnu",
-            "cargo check -p munio-store-local --all-targets --locked --target x86_64-unknown-freebsd",
-            "cargo check -p munio-store-local --all-targets --all-features --locked --target x86_64-unknown-freebsd",
+            "cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu",
+            "cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target aarch64-unknown-linux-gnu",
+            "cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd",
+            "cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target x86_64-unknown-freebsd",
+        ]
+}
+
+fn step_verifies_approver_release_feature_provenance(step: &WorkflowStep) -> bool {
+    if !step.env.is_empty() {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    lines
+        == [
+            "set -euo pipefail",
+            "approver_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-approver-release.XXXXXX\")\"",
+            "trap 'rm -rf \"${approver_target_dir}\"' EXIT",
+            "cargo build --locked --profile release --target-dir \"${approver_target_dir}\" --package munio-approver-app --bin munio-approve",
+            "approver_bin=\"$(realpath \"${approver_target_dir}/release/munio-approve\")\"",
+            "version_text=\"$(\"${approver_bin}\" version)\"",
+            "printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.[0-9]+([+-][0-9A-Za-z.-]+)? features=none$'",
+            "\"${approver_bin}\" version -o json | jq -e '.binary == \"munio-approve\" and (.version | type == \"string\" and length > 0) and (.compiled_features | type == \"array\" and length == 0)' >/dev/null",
         ]
 }
 
@@ -769,6 +789,7 @@ fn validate_primary_linux_executor_job(
     let mut saw_nextest = false;
     let mut umask_nextest_count: usize = 0;
     let mut saw_doctest = false;
+    let mut approver_release_provenance_count: usize = 0;
     for step in remaining {
         if step_installs_pinned_nextest(step, nextest_version, false) {
             saw_install = true;
@@ -785,6 +806,8 @@ fn validate_primary_linux_executor_job(
             umask_nextest_count = umask_nextest_count.saturating_add(1);
         } else if step_runs_primary_doctests(step) {
             saw_doctest = true;
+        } else if step_verifies_approver_release_feature_provenance(step) {
+            approver_release_provenance_count = approver_release_provenance_count.saturating_add(1);
         } else if !step_is_allowed_primary_linux_auxiliary_step(step, contract) {
             return false;
         }
@@ -795,6 +818,7 @@ fn validate_primary_linux_executor_job(
         && saw_fetch_before_nextest
         && unix_cross_check_count == 1
         && umask_nextest_count == 1
+        && approver_release_provenance_count == 1
 }
 
 fn validate_primary_coverage_job(
@@ -1252,10 +1276,10 @@ jobs:
           RUSTFLAGS: \"-D warnings\"
         run: |
           rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd
-          cargo check -p munio-store-local --all-targets --locked --target aarch64-unknown-linux-gnu
-          cargo check -p munio-store-local --all-targets --all-features --locked --target aarch64-unknown-linux-gnu
-          cargo check -p munio-store-local --all-targets --locked --target x86_64-unknown-freebsd
-          cargo check -p munio-store-local --all-targets --all-features --locked --target x86_64-unknown-freebsd
+          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu
+          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target aarch64-unknown-linux-gnu
+          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd
+          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target x86_64-unknown-freebsd
       - name: Nextest suite (CI profile)
         run: |
           cargo nextest run --workspace --locked --profile ci
@@ -1268,6 +1292,16 @@ jobs:
         run: |
           cargo test --workspace --doc --locked
           cargo test --workspace --doc --locked --all-features
+      - name: Approver release feature provenance check
+        run: |
+          set -euo pipefail
+          approver_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-approver-release.XXXXXX\")\"
+          trap 'rm -rf \"${approver_target_dir}\"' EXIT
+          cargo build --locked --profile release --target-dir \"${approver_target_dir}\" --package munio-approver-app --bin munio-approve
+          approver_bin=\"$(realpath \"${approver_target_dir}/release/munio-approve\")\"
+          version_text=\"$(\"${approver_bin}\" version)\"
+          printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.[0-9]+([+-][0-9A-Za-z.-]+)? features=none$'
+          \"${approver_bin}\" version -o json | jq -e '.binary == \"munio-approve\" and (.version | type == \"string\" and length > 0) and (.compiled_features | type == \"array\" and length == 0)' >/dev/null
   coverage-check:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -2950,42 +2984,82 @@ jobs:
             )));
             assert!(step_runs_unix_cross_target_check(&make_shell_step(
                 "rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n\
-                 cargo check -p munio-store-local --all-targets --locked --target aarch64-unknown-linux-gnu\n\
-                 cargo check -p munio-store-local --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n\
-                 cargo check -p munio-store-local --all-targets --locked --target x86_64-unknown-freebsd\n\
-                 cargo check -p munio-store-local --all-targets --all-features --locked --target x86_64-unknown-freebsd",
+                 cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu\n\
+                 cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n\
+                 cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd\n\
+                 cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target x86_64-unknown-freebsd",
                 &[("RUSTFLAGS", "-D warnings")]
             )));
             assert!(!step_runs_unix_cross_target_check(&make_shell_step(
                 "rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n\
-                 cargo check -p munio-store-local --all-targets --locked --target aarch64-unknown-linux-gnu\n\
-                 cargo check -p munio-store-local --all-targets --locked --target x86_64-unknown-freebsd",
+                 cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu\n\
+                 cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd",
                 &[("RUSTFLAGS", "-D warnings")]
             )));
             assert!(!step_runs_unix_cross_target_check(&make_shell_step(
                 "rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n\
-                 cargo check -p munio-store-local --all-targets --locked --target aarch64-unknown-linux-gnu\n\
-                 cargo check -p munio-store-local --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n\
-                 cargo check -p munio-store-local --all-targets --locked --target x86_64-unknown-freebsd\n\
-                 cargo check -p munio-store-local --all-targets --all-features --locked --target x86_64-unknown-freebsd",
+                 cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu\n\
+                 cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n\
+                 cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd\n\
+                 cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target x86_64-unknown-freebsd",
                 &[]
             )));
             assert!(!step_runs_unix_cross_target_check(&make_shell_step(
                 "rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n\
-                 cargo check -p munio-store-local --all-targets --locked --target aarch64-unknown-linux-gnu\n\
-                 cargo check -p munio-store-local --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n\
-                 cargo check -p munio-store-local --all-targets --locked --target x86_64-unknown-freebsd\n\
-                 cargo check -p munio-store-local --all-targets --all-features --locked --target x86_64-unknown-freebsd",
+                 cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu\n\
+                 cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n\
+                 cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd\n\
+                 cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target x86_64-unknown-freebsd",
                 &[("RUSTFLAGS", "-D warnings"), ("EXTRA", "1")]
             )));
             assert!(!step_runs_unix_cross_target_check(&make_shell_step(
                 "rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n\
-                 cargo check -p munio-store-local --all-targets --locked --target aarch64-unknown-linux-gnu\n\
-                 cargo check -p munio-store-local --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n\
-                 cargo check -p munio-store-local --all-targets --locked --target x86_64-unknown-freebsd\n\
-                 cargo check -p munio-store-local --all-targets --all-features --locked --target x86_64-unknown-freebsd",
+                 cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu\n\
+                 cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n\
+                 cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd\n\
+                 cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target x86_64-unknown-freebsd",
                 &[("RUSTFLAGS", "-A warnings")]
             )));
+            let valid_provenance_script = "\
+set -euo pipefail\n\
+approver_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-approver-release.XXXXXX\")\"\n\
+trap 'rm -rf \"${approver_target_dir}\"' EXIT\n\
+cargo build --locked --profile release --target-dir \"${approver_target_dir}\" --package munio-approver-app --bin munio-approve\n\
+approver_bin=\"$(realpath \"${approver_target_dir}/release/munio-approve\")\"\n\
+version_text=\"$(\"${approver_bin}\" version)\"\n\
+printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.[0-9]+([+-][0-9A-Za-z.-]+)? features=none$'\n\
+\"${approver_bin}\" version -o json | jq -e '.binary == \"munio-approve\" and (.version | type == \"string\" and length > 0) and (.compiled_features | type == \"array\" and length == 0)' >/dev/null";
+            assert!(step_verifies_approver_release_feature_provenance(
+                &make_shell_step(valid_provenance_script, &[])
+            ));
+            assert!(!step_verifies_approver_release_feature_provenance(
+                &make_shell_step(valid_provenance_script, &[("EXTRA", "1")])
+            ));
+            assert!(!step_verifies_approver_release_feature_provenance(
+                &make_shell_step(
+                    &valid_provenance_script
+                        .replace("--bin munio-approve", "--all-features --bin munio-approve"),
+                    &[]
+                )
+            ));
+            assert!(!step_verifies_approver_release_feature_provenance(
+                &make_shell_step(
+                    &valid_provenance_script.replace("features=none", "features="),
+                    &[]
+                )
+            ));
+            assert!(!step_verifies_approver_release_feature_provenance(
+                &make_shell_step(
+                    &valid_provenance_script.replace("length == 0", "length >= 0"),
+                    &[]
+                )
+            ));
+            assert!(!step_verifies_approver_release_feature_provenance(
+                &WorkflowStep {
+                    continue_on_error: Some("true".to_owned()),
+                    ..make_shell_step(valid_provenance_script, &[])
+                }
+            ));
 
             // Dropping, duplicating, or reordering required primary-Linux steps fails closed.
             for drifted_ci in [
@@ -3007,12 +3081,20 @@ jobs:
                         "      - name: Fetch late\n        run: cargo fetch --locked\n      - name: Doc tests\n",
                     ),
                 SAMPLE_CI.replace(
-                    "      - name: Unix cross-target check\n        env:\n          RUSTFLAGS: \"-D warnings\"\n        run: |\n          rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n          cargo check -p munio-store-local --all-targets --locked --target aarch64-unknown-linux-gnu\n          cargo check -p munio-store-local --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n          cargo check -p munio-store-local --all-targets --locked --target x86_64-unknown-freebsd\n          cargo check -p munio-store-local --all-targets --all-features --locked --target x86_64-unknown-freebsd\n",
+                    "      - name: Unix cross-target check\n        env:\n          RUSTFLAGS: \"-D warnings\"\n        run: |\n          rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target x86_64-unknown-freebsd\n",
                     "",
                 ),
                 SAMPLE_CI.replace(
                     "      - name: Nextest suite under umask 0002 (CI profile)\n        run: |\n          umask 0002\n          cargo nextest run --workspace --locked --profile ci\n",
                     "",
+                ),
+                SAMPLE_CI.replace(
+                    "      - name: Approver release feature provenance check\n        run: |\n          set -euo pipefail\n          approver_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-approver-release.XXXXXX\")\"\n          trap 'rm -rf \"${approver_target_dir}\"' EXIT\n          cargo build --locked --profile release --target-dir \"${approver_target_dir}\" --package munio-approver-app --bin munio-approve\n          approver_bin=\"$(realpath \"${approver_target_dir}/release/munio-approve\")\"\n          version_text=\"$(\"${approver_bin}\" version)\"\n          printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.[0-9]+([+-][0-9A-Za-z.-]+)? features=none$'\n          \"${approver_bin}\" version -o json | jq -e '.binary == \"munio-approve\" and (.version | type == \"string\" and length > 0) and (.compiled_features | type == \"array\" and length == 0)' >/dev/null\n",
+                    "",
+                ),
+                SAMPLE_CI.replace(
+                    "--package munio-approver-app --bin munio-approve",
+                    "--package munio-approver-app --all-features --bin munio-approve",
                 ),
             ] {
                 assert_ne!(drifted_ci, SAMPLE_CI);
