@@ -97,6 +97,7 @@ pub(crate) mod fault_injection {
         #[cfg(not(unix))]
         path_dir_sync_successes: usize,
         pinned_dir_sync_successes: usize,
+        reclaim_passes: usize,
         synced_dirs: Vec<PathBuf>,
         #[cfg(unix)]
         after_lock_acquired: Option<AfterLockHook>,
@@ -218,6 +219,7 @@ pub(crate) mod fault_injection {
                 st.path_dir_sync_successes = 0;
             }
             st.pinned_dir_sync_successes = 0;
+            st.reclaim_passes = 0;
             st.synced_dirs.clear();
         });
     }
@@ -237,6 +239,16 @@ pub(crate) mod fault_injection {
 
     pub(crate) fn pinned_dir_sync_successes() -> usize {
         STATE.with(|cell| cell.borrow().pinned_dir_sync_successes)
+    }
+
+    pub(crate) fn reclaim_passes() -> usize {
+        STATE.with(|cell| cell.borrow().reclaim_passes)
+    }
+
+    pub(crate) fn record_reclaim_pass() {
+        STATE.with(|cell| {
+            cell.borrow_mut().reclaim_passes += 1;
+        });
     }
 
     pub(crate) fn synced_dirs() -> Vec<PathBuf> {
@@ -524,14 +536,16 @@ pub(crate) use crate::windows_probe::verify_nofollow_runtime_capability;
 
 #[cfg(not(unix))]
 pub(crate) use crate::staging_portable::{
-    apply_owner_only_file_mode, ensure_confined_subdir_portable, is_windows_reparse_point_attr,
-    open_append_file_portable, open_regular_file_read, read_dir_entry_names_portable_bounded,
+    apply_owner_only_file_mode, ensure_confined_subdir_portable, for_each_dir_entry_name_portable,
+    is_windows_reparse_point_attr, open_append_file_portable, open_regular_file_read,
     read_regular_file_bounded, read_regular_utf8_bounded, stat_entry_exists_nofollow_portable,
     stat_regular_entry_nofollow_portable, try_create_new_file_portable,
     verify_optional_plain_subdir,
 };
 #[cfg(all(not(unix), test))]
-pub(crate) use crate::staging_portable::{ensure_dir_durable, has_non_directory_ancestor};
+pub(crate) use crate::staging_portable::{
+    ensure_dir_durable, has_non_directory_ancestor, read_dir_entry_names_portable_bounded,
+};
 
 /// Verify runtime no-follow capability and reclaim any orphaned initialization-probe or
 /// store-kind staging residue inside a locked store root before store-kind validation.
@@ -1340,19 +1354,28 @@ fn read_regular_utf8_at_dir_fd<Fd: rustix::fd::AsFd>(
 /// unbounded memory allocation or lock-contention amplification on cluttered store directories.
 pub(crate) const MAX_DIRECTORY_ENTRIES: usize = 32_768;
 
-/// Enumerate directory entry names inside `dir` relative to the pinned `expected_dir_id`
-/// descriptor on Unix (omitting `.` and `..`), enforcing a hard cap of `max_entries` entries and
-/// re-verifying directory identity before and after enumeration so path replacement cannot
-/// redirect listing to an unrelated directory.
-fn read_dir_entry_names_verified_bounded(
+/// Maximum number of removable orphaned entries buffered per streaming directory-reclamation
+/// pass so opening a heavily populated store stays bounded in memory while guaranteeing forward
+/// progress across arbitrarily large directories without mutating entries during `readdir`.
+pub(crate) const RECLAIM_BATCH_SIZE: usize = 1_024;
+
+/// Stream directory entry names inside `dir` relative to the pinned `expected_dir_id` descriptor
+/// on Unix (omitting `.` and `..`), re-verifying directory identity before and after enumeration
+/// so path replacement cannot redirect listing to an unrelated directory.
+///
+/// The visitor returns `Ok(true)` to continue streaming or `Ok(false)` to stop early.
+pub(crate) fn for_each_dir_entry_name_verified<F>(
     dir: &Path,
     expected_dir_id: &DirIdentity,
-    max_entries: usize,
-) -> Result<Vec<OsString>, LocalStoreError> {
+    mut visit: F,
+) -> Result<(), LocalStoreError>
+where
+    F: FnMut(&std::ffi::OsStr) -> Result<bool, LocalStoreError>,
+{
     let _ = verify_existing_plain_dir_with_identity(dir, Some(expected_dir_id))?;
     #[cfg(unix)]
-    let names = {
-        use std::os::unix::ffi::OsStringExt;
+    {
+        use std::os::unix::ffi::OsStrExt;
 
         use rustix::fs::{Dir, Mode, OFlags, openat};
         let dir_fd = openat(
@@ -1366,7 +1389,6 @@ fn read_dir_entry_names_verified_bounded(
         .map_err(|errno| LocalStoreError::Io(std::io::Error::from(errno)))?;
         let mut reader = Dir::read_from(dir_fd)
             .map_err(|errno| LocalStoreError::Io(std::io::Error::from(errno)))?;
-        let mut out = Vec::new();
         for entry_res in &mut reader {
             let entry =
                 entry_res.map_err(|errno| LocalStoreError::Io(std::io::Error::from(errno)))?;
@@ -1374,19 +1396,37 @@ fn read_dir_entry_names_verified_bounded(
             if raw == b"." || raw == b".." {
                 continue;
             }
-            if out.len() >= max_entries {
-                return Err(LocalStoreError::CapacityExceeded(
-                    "local store directory entry limit exceeded",
-                ));
+            if !visit(std::ffi::OsStr::from_bytes(raw))? {
+                break;
             }
-            out.push(OsString::from_vec(raw.to_vec()));
         }
-        out
-    };
+    }
     #[cfg(not(unix))]
-    let names = read_dir_entry_names_portable_bounded(dir, max_entries)?;
+    for_each_dir_entry_name_portable(dir, &mut visit)?;
     let _ = verify_existing_plain_dir_with_identity(dir, Some(expected_dir_id))?;
-    Ok(names)
+    Ok(())
+}
+
+/// Enumerate directory entry names inside `dir` relative to the pinned `expected_dir_id`
+/// descriptor on Unix (omitting `.` and `..`), enforcing a hard cap of `max_entries` entries and
+/// re-verifying directory identity before and after enumeration so path replacement cannot
+/// redirect listing to an unrelated directory.
+fn read_dir_entry_names_verified_bounded(
+    dir: &Path,
+    expected_dir_id: &DirIdentity,
+    max_entries: usize,
+) -> Result<Vec<OsString>, LocalStoreError> {
+    let mut out = Vec::new();
+    for_each_dir_entry_name_verified(dir, expected_dir_id, |name| {
+        if out.len() >= max_entries {
+            return Err(LocalStoreError::CapacityExceeded(
+                "local store directory entry limit exceeded",
+            ));
+        }
+        out.push(name.to_os_string());
+        Ok(true)
+    })?;
+    Ok(out)
 }
 
 /// Enumerate directory entry names inside `dir` relative to the pinned `expected_dir_id`
@@ -1665,51 +1705,97 @@ pub(crate) fn append_line_and_sync(path: &Path, line: &str) -> Result<(), LocalS
 /// - `.tmp..munio-store-kind.<u32 pid>.<u64 seq>` when it is a plain regular file.
 ///
 /// Unrelated files, unrelated symlinks, mismatched file types, and directories are never modified.
+fn is_removable_orphan_entry(
+    dir: &Path,
+    expected_dir_id: &DirIdentity,
+    name: &std::ffi::OsStr,
+    expect_symlink: bool,
+) -> Result<bool, LocalStoreError> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, FileType, statat};
+        let st = statat(&*expected_dir_id.pin, name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|errno| LocalStoreError::Io(std::io::Error::from(errno)))?;
+        let ft = FileType::from_raw_mode(st.st_mode);
+        let _ = dir;
+        Ok(if expect_symlink {
+            ft == FileType::Symlink
+        } else {
+            ft == FileType::RegularFile && st.st_nlink == 1
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = expected_dir_id;
+        let path = dir.join(name);
+        let lmeta = fs::symlink_metadata(&path)?;
+        Ok(if expect_symlink {
+            lmeta.file_type().is_symlink()
+        } else {
+            check_plain_regular_file(&lmeta).is_ok()
+        })
+    }
+}
+
+fn reclaim_orphan_entries_batched<F>(
+    dir: &Path,
+    expected_dir_id: &DirIdentity,
+    classify: F,
+) -> Result<usize, LocalStoreError>
+where
+    F: Fn(&std::ffi::OsStr) -> Option<bool>,
+{
+    let mut reclaimed = 0usize;
+    loop {
+        #[cfg(test)]
+        fault_injection::record_reclaim_pass();
+        let mut batch: Vec<(OsString, bool)> = Vec::new();
+        let mut truncated = false;
+        for_each_dir_entry_name_verified(dir, expected_dir_id, |name| {
+            let Some(expect_symlink) = classify(name) else {
+                return Ok(true);
+            };
+            if is_removable_orphan_entry(dir, expected_dir_id, name, expect_symlink)? {
+                batch.push((name.to_os_string(), expect_symlink));
+                if batch.len() >= RECLAIM_BATCH_SIZE {
+                    truncated = true;
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?;
+
+        let mut batch_removed = 0usize;
+        for (name, expect_symlink) in batch {
+            let _ = verify_existing_plain_dir_with_identity(dir, Some(expected_dir_id))?;
+            if is_removable_orphan_entry(dir, expected_dir_id, &name, expect_symlink)? {
+                #[cfg(unix)]
+                {
+                    use rustix::fs::{AtFlags, unlinkat};
+                    unlinkat(&*expected_dir_id.pin, &name, AtFlags::empty())
+                        .map_err(|errno| LocalStoreError::Io(std::io::Error::from(errno)))?;
+                }
+                #[cfg(not(unix))]
+                fs::remove_file(dir.join(&name))?;
+                batch_removed = batch_removed.saturating_add(1);
+            }
+        }
+        reclaimed = reclaimed.saturating_add(batch_removed);
+        if !truncated || batch_removed == 0 {
+            break;
+        }
+    }
+    Ok(reclaimed)
+}
+
 pub(crate) fn reclaim_orphan_init_artifacts_verified(
     dir: &Path,
     expected_dir_id: &DirIdentity,
 ) -> Result<usize, LocalStoreError> {
-    let entries = read_dir_entry_names_verified(dir, expected_dir_id)?;
-    let mut reclaimed = 0usize;
-    for name in entries {
-        let Some(kind) = classify_orphan_init_artifact_bytes(name.as_encoded_bytes()) else {
-            continue;
-        };
-        let _ = verify_existing_plain_dir_with_identity(dir, Some(expected_dir_id))?;
-        #[cfg(unix)]
-        {
-            use rustix::fs::{AtFlags, FileType, statat, unlinkat};
-            let st = statat(&*expected_dir_id.pin, &name, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|errno| LocalStoreError::Io(std::io::Error::from(errno)))?;
-            let ft = FileType::from_raw_mode(st.st_mode);
-            let should_remove = match kind {
-                OrphanInitArtifactKind::ProbeTarget | OrphanInitArtifactKind::StoreKindTemp => {
-                    ft == FileType::RegularFile && st.st_nlink == 1
-                }
-                OrphanInitArtifactKind::ProbeLink => ft == FileType::Symlink,
-            };
-            if should_remove {
-                unlinkat(&*expected_dir_id.pin, &name, AtFlags::empty())
-                    .map_err(|errno| LocalStoreError::Io(std::io::Error::from(errno)))?;
-                reclaimed = reclaimed.saturating_add(1);
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let path = dir.join(&name);
-            let lmeta = fs::symlink_metadata(&path)?;
-            let should_remove = match kind {
-                OrphanInitArtifactKind::ProbeTarget | OrphanInitArtifactKind::StoreKindTemp => {
-                    check_plain_regular_file(&lmeta).is_ok()
-                }
-                OrphanInitArtifactKind::ProbeLink => lmeta.file_type().is_symlink(),
-            };
-            if should_remove {
-                fs::remove_file(&path)?;
-                reclaimed = reclaimed.saturating_add(1);
-            }
-        }
-    }
+    let reclaimed = reclaim_orphan_entries_batched(dir, expected_dir_id, |name| {
+        classify_orphan_init_artifact_bytes(name.as_encoded_bytes())
+            .map(|kind| matches!(kind, OrphanInitArtifactKind::ProbeLink))
+    })?;
     if reclaimed > 0 {
         sync_dir_identity(dir, expected_dir_id)?;
     }
@@ -1737,37 +1823,11 @@ pub(crate) fn reclaim_orphan_temp_files_verified(
     dir: &Path,
     expected_dir_id: &DirIdentity,
 ) -> Result<usize, LocalStoreError> {
-    let entries = read_dir_entry_names_verified(dir, expected_dir_id)?;
-    let mut reclaimed = 0usize;
-    for name in entries {
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if !is_munio_orphan_temp_name(name_str) {
-            continue;
-        }
-        let _ = verify_existing_plain_dir_with_identity(dir, Some(expected_dir_id))?;
-        #[cfg(unix)]
-        {
-            use rustix::fs::{AtFlags, FileType, statat, unlinkat};
-            let st = statat(&*expected_dir_id.pin, name_str, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|errno| LocalStoreError::Io(std::io::Error::from(errno)))?;
-            if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile && st.st_nlink == 1 {
-                unlinkat(&*expected_dir_id.pin, name_str, AtFlags::empty())
-                    .map_err(|errno| LocalStoreError::Io(std::io::Error::from(errno)))?;
-                reclaimed = reclaimed.saturating_add(1);
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let path = dir.join(&name);
-            let lmeta = fs::symlink_metadata(&path)?;
-            if check_plain_regular_file(&lmeta).is_ok() {
-                fs::remove_file(&path)?;
-                reclaimed = reclaimed.saturating_add(1);
-            }
-        }
-    }
+    let reclaimed = reclaim_orphan_entries_batched(dir, expected_dir_id, |name| {
+        name.to_str()
+            .filter(|name_str| is_munio_orphan_temp_name(name_str))
+            .map(|_| false)
+    })?;
     sync_dir_identity(dir, expected_dir_id)?;
     Ok(reclaimed)
 }
@@ -1795,8 +1855,8 @@ pub(crate) use custody::{
 };
 #[cfg(not(unix))]
 pub(crate) use custody::{
-    check_ancestors_for_trust_anchor_marker, classify_ancestor_io_error,
-    reject_parent_dir_components, verify_existing_plain_dir, verify_plain_dir_metadata,
+    ISOLATED_CUSTODY_MARKERS, classify_ancestor_io_error, reject_parent_dir_components,
+    verify_existing_plain_dir, verify_plain_dir_metadata,
 };
 #[cfg(unix)]
 use custody::{pin_dir_identity_from_owned_fd, try_widen_to_u64};

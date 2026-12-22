@@ -3,8 +3,12 @@ use std::io::{Seek, SeekFrom};
 
 use munio_contracts::digest::DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG;
 #[cfg(unix)]
-use munio_contracts::ids::{HIGH_WATER_KIND_FILE, HIGH_WATER_KIND_VALUE};
-use munio_contracts::ids::{TRUST_ANCHOR_KIND_FILE, TRUST_ANCHOR_KIND_VALUE};
+use munio_contracts::ids::HIGH_WATER_KIND_FILE;
+use munio_contracts::ids::TRUST_ANCHOR_KIND_FILE;
+
+#[cfg(unix)]
+const TEST_HIGH_WATER_KIND_VALUE: &str = "munio-highwater-store-v1\n";
+const TEST_TRUST_ANCHOR_KIND_VALUE: &str = "munio-freshness-anchor-v1\n";
 use munio_crypto::digest::{DigestError, try_sha256_domain};
 
 #[cfg(target_vendor = "apple")]
@@ -12,8 +16,8 @@ use super::custody::APPLE_O_EXEC_FLAG;
 #[cfg(unix)]
 use super::custody::{
     UnixAncestorMarkerMeta, ancestor_preflight_open_flags, ancestor_walk_open_flags,
-    check_ancestors_for_trust_anchor_marker, classify_ancestor_io_error,
-    classify_ancestor_open_errno, classify_ancestor_probe_errno, classify_unix_isolated_marker,
+    classify_ancestor_io_error, classify_ancestor_open_errno, classify_ancestor_probe_errno,
+    classify_store_root_reopen_errno, classify_unix_isolated_marker,
     classify_unix_trust_anchor_marker, create_and_pin_store_root_durable,
     create_and_pin_store_root_durable_with_hook, ensure_no_trust_anchor_marker_from_fd,
     ensure_no_trust_anchor_marker_from_fd_bounded, map_pinned_child_open_errno,
@@ -1700,7 +1704,7 @@ fn refuses_management_store_inside_or_nested_under_trust_anchor_directory()
     test_create_dir_all_owner_only(&anchor_root)?;
     write_restricted_test_file(
         &anchor_root.join(TRUST_ANCHOR_KIND_FILE),
-        TRUST_ANCHOR_KIND_VALUE.as_bytes(),
+        TEST_TRUST_ANCHOR_KIND_VALUE.as_bytes(),
     )?;
 
     // Direct overlap with an isolated trust-anchor root fails closed without creating lock or
@@ -1757,7 +1761,7 @@ fn refuses_management_store_inside_or_nested_under_trust_anchor_directory()
     drop(lock);
     write_restricted_test_file(
         &isolated_parent.join(TRUST_ANCHOR_KIND_FILE),
-        TRUST_ANCHOR_KIND_VALUE.as_bytes(),
+        TEST_TRUST_ANCHOR_KIND_VALUE.as_bytes(),
     )?;
     assert!(matches!(
         lock_existing_store_shared(&existing_store, FLOOR_STORE_KIND, &root_id),
@@ -2161,7 +2165,7 @@ fn ancestor_marker_error_classification_and_fd_walk_fail_closed() -> Result<(), 
 
         write_restricted_test_file(
             &restricted_anchor.join(TRUST_ANCHOR_KIND_FILE),
-            TRUST_ANCHOR_KIND_VALUE.as_bytes(),
+            TEST_TRUST_ANCHOR_KIND_VALUE.as_bytes(),
         )?;
         assert!(matches!(
             ensure_no_trust_anchor_marker_from_fd(&*dir_id.pin, FLOOR_STORE_KIND, 0),
@@ -2206,7 +2210,7 @@ fn ancestor_marker_error_classification_and_fd_walk_fail_closed() -> Result<(), 
             test_create_dir_all_owner_only(&untrusted_nested)?;
             let untrusted_id = capture_dir_identity(&untrusted_nested)?;
             let planted_marker = untrusted_root.join(TRUST_ANCHOR_KIND_FILE);
-            fs::write(&planted_marker, TRUST_ANCHOR_KIND_VALUE.as_bytes())?;
+            fs::write(&planted_marker, TEST_TRUST_ANCHOR_KIND_VALUE.as_bytes())?;
             let untrusted_dir_mode = fs::symlink_metadata(&untrusted_root)?.mode();
             let planted_marker_mode = fs::symlink_metadata(&planted_marker)?.mode();
             if (untrusted_dir_mode & 0o077) != 0 || (planted_marker_mode & 0o077) != 0 {
@@ -2237,11 +2241,11 @@ fn ancestor_marker_error_classification_and_fd_walk_fail_closed() -> Result<(), 
                 .create(&shared_2775_root)?;
             fs::write(
                 shared_2775_root.join(TRUST_ANCHOR_KIND_FILE),
-                TRUST_ANCHOR_KIND_VALUE.as_bytes(),
+                TEST_TRUST_ANCHOR_KIND_VALUE.as_bytes(),
             )?;
             fs::write(
                 shared_2775_root.join(HIGH_WATER_KIND_FILE),
-                HIGH_WATER_KIND_VALUE.as_bytes(),
+                TEST_HIGH_WATER_KIND_VALUE.as_bytes(),
             )?;
             let shared_mode = fs::symlink_metadata(&shared_2775_root)?.mode();
             if (shared_mode & 0o020) != 0 {
@@ -2414,7 +2418,7 @@ fn ancestor_marker_error_classification_and_fd_walk_fail_closed() -> Result<(), 
                         .create_new(true)
                         .mode(0o600)
                         .open(&marker_in_300)?;
-                    f.write_all(TRUST_ANCHOR_KIND_VALUE.as_bytes())?;
+                    f.write_all(TEST_TRUST_ANCHOR_KIND_VALUE.as_bytes())?;
                 }
                 assert!(matches!(
                     ensure_no_trust_anchor_marker_from_fd(
@@ -2457,7 +2461,7 @@ fn ancestor_marker_error_classification_and_fd_walk_fail_closed() -> Result<(), 
                     .create_new(true)
                     .mode(0o600)
                     .open(anchor_with_marker.join(TRUST_ANCHOR_KIND_FILE))?;
-                f.write_all(TRUST_ANCHOR_KIND_VALUE.as_bytes())?;
+                f.write_all(TEST_TRUST_ANCHOR_KIND_VALUE.as_bytes())?;
             }
             let parent_dir_escape = anchor_with_marker.join("..").join("sibling-store");
             assert!(matches!(
@@ -2478,7 +2482,7 @@ fn ancestor_marker_error_classification_and_fd_walk_fail_closed() -> Result<(), 
         test_create_dir_all_owner_only(&high_water_nested)?;
         write_restricted_test_file(
             &high_water_root.join(HIGH_WATER_KIND_FILE),
-            HIGH_WATER_KIND_VALUE.as_bytes(),
+            TEST_HIGH_WATER_KIND_VALUE.as_bytes(),
         )?;
         let high_water_nested_id = capture_dir_identity(&high_water_nested)?;
         assert!(matches!(
@@ -2567,7 +2571,7 @@ fn ancestor_marker_error_classification_and_fd_walk_fail_closed() -> Result<(), 
                         test_create_dir_all_owner_only(&dir)?;
                         write_restricted_test_file(
                             &dir.join(TRUST_ANCHOR_KIND_FILE),
-                            TRUST_ANCHOR_KIND_VALUE.as_bytes(),
+                            TEST_TRUST_ANCHOR_KIND_VALUE.as_bytes(),
                         )?;
                     }
                     Ok(())
@@ -2988,7 +2992,7 @@ fn fd_relative_dir_file_and_lock_guards_fail_closed() -> Result<(), LocalStoreEr
                     opts.write(true).create_new(true);
                     test_apply_owner_only_file_mode(&mut opts)
                         .open(raced.join(TRUST_ANCHOR_KIND_FILE))?
-                        .write_all(TRUST_ANCHOR_KIND_VALUE.as_bytes())?;
+                        .write_all(TEST_TRUST_ANCHOR_KIND_VALUE.as_bytes())?;
                 }
                 Ok(())
             },
@@ -4108,13 +4112,7 @@ fn unix_custody_directory_pinning_sync_and_fail_closed_edges()
         ))
     ));
 
-    // 2. Relative paths skip the empty terminal ancestor cleanly during lexical marker scan.
-    check_ancestors_for_trust_anchor_marker(
-        Path::new("munio-nonexistent-relative-store-root/child"),
-        "floor",
-    )?;
-
-    // 3. Ancestor marker walk enforces the safety depth bound.
+    // 2. Ancestor marker walk enforces the safety depth bound.
     let pinned_base = capture_dir_identity(&base)?;
     assert!(matches!(
         ensure_no_trust_anchor_marker_from_fd_bounded(&*pinned_base.pin, "floor", 0, 0),
@@ -4251,8 +4249,8 @@ fn unix_custody_directory_pinning_sync_and_fail_closed_edges()
         Err(LocalStoreError::Io(_))
     ));
 
-    // 8. Dangling symlink reaches `openat(O_NOFOLLOW)` (`ELOOP`) and fails closed with
-    // `InvalidInput`, while a self-referential symlink loop fails closed during ancestor scan.
+    // 8. Dangling symlink and self-referential symlink loop both reach `openat(O_NOFOLLOW)`
+    // (`ELOOP`) and fail closed with `InvalidInput`.
     let dangling_link = base.join("dangling-root-link");
     std::os::unix::fs::symlink(base.join("missing-target"), &dangling_link)?;
     assert!(matches!(
@@ -4265,11 +4263,13 @@ fn unix_custody_directory_pinning_sync_and_fail_closed_edges()
     std::os::unix::fs::symlink(&loop_link, &loop_link)?;
     assert!(matches!(
         create_and_pin_store_root_durable(&loop_link, "floor"),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::InvalidInput(
+            "store root must be an existing directory"
+        ))
     ));
 
     // 9. Unsearchable (`0o000`) directory surfaces EACCES fail-closed in `verify_existing_plain_dir`
-    // and ancestor marker scans without requiring `chmod(2)`.
+    // without requiring `chmod(2)`.
     if rustix::process::geteuid().as_raw() != 0 {
         let noaccess = base.join("noaccess-dir");
         let mut builder = fs::DirBuilder::new();
@@ -4278,10 +4278,6 @@ fn unix_custody_directory_pinning_sync_and_fail_closed_edges()
         assert!(matches!(
             verify_existing_plain_dir(&noaccess.join("child")),
             Err(LocalStoreError::Io(_))
-        ));
-        assert!(matches!(
-            check_ancestors_for_trust_anchor_marker(&noaccess.join("child"), "floor"),
-            Err(LocalStoreError::PermissionDenied(_))
         ));
         let _ = fs::remove_dir(&noaccess);
     }
@@ -4485,6 +4481,144 @@ fn staging_mod_boundary_and_grammar_contracts() -> Result<(), Box<dyn std::error
         );
         assert!(!orphan_single.exists());
         assert!(!real_probe_link.exists());
+    }
+
+    let _ = fs::remove_dir_all(&base);
+    Ok(())
+}
+
+#[test]
+fn staging_store_reopens_past_directory_entry_cap_and_reclaims_batches()
+-> Result<(), Box<dyn std::error::Error>> {
+    let base = staging_test_dir("reopen-past-dir-cap");
+    let store = LocalStagingStore::open(&base)?;
+    store.write_atomic("keep.bin", b"ok")?;
+    drop(store);
+
+    // Populate beyond MAX_DIRECTORY_ENTRIES with 1-byte regular files so reopen proves
+    // streaming reclamation never hits the bounded collection cap.
+    for idx in 0..=MAX_DIRECTORY_ENTRIES {
+        fs::write(base.join(format!("e-{idx:05}.bin")), b"x")?;
+    }
+
+    // Add more than one full batch of orphaned temp files and a non-removable orphan-shaped
+    // directory that must remain untouched without causing an infinite loop.
+    let pid = std::process::id();
+    for idx in 0..(RECLAIM_BATCH_SIZE + 5) {
+        fs::write(base.join(format!(".tmp.batch.{pid}.{idx}")), b"stale")?;
+    }
+    let keep_dir = base.join(format!(".tmp.keepdir.{pid}.1"));
+    #[cfg(unix)]
+    test_create_dir_owner_only(&keep_dir)?;
+    #[cfg(not(unix))]
+    fs::create_dir(&keep_dir)?;
+
+    let _guard = fault_injection::arm();
+    fault_injection::reset_counts();
+    let reopened = LocalStagingStore::open(&base)?;
+    // 1 empty init-artifact pass + 2 batched temp-file passes (`RECLAIM_BATCH_SIZE` then 5).
+    assert_eq!(fault_injection::reclaim_passes(), 3);
+    assert_eq!(reopened.read("keep.bin")?, Some(b"ok".to_vec()));
+    assert!(!base.join(format!(".tmp.batch.{pid}.0")).exists());
+    assert!(
+        !base
+            .join(format!(".tmp.batch.{pid}.{}", RECLAIM_BATCH_SIZE + 4))
+            .exists()
+    );
+    assert!(keep_dir.is_dir());
+
+    // Also prove init-artifact reclamation advances across multiple batches.
+    let dir_id = capture_dir_identity(&base)?;
+    for idx in 0..(RECLAIM_BATCH_SIZE + 3) {
+        fs::write(
+            base.join(format!(".tmp..munio-store-kind.{pid}.{idx}")),
+            b"init",
+        )?;
+    }
+    fault_injection::reset_counts();
+    assert_eq!(
+        reclaim_orphan_init_artifacts_verified(&base, &dir_id)?,
+        RECLAIM_BATCH_SIZE + 3
+    );
+    assert_eq!(fault_injection::reclaim_passes(), 2);
+
+    let _ = fs::remove_dir_all(&base);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_symlink_ancestor_marker_and_reopen_errno_classification()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    // 1. Reopen errno classification preserves distinct failure causes.
+    assert!(matches!(
+        classify_store_root_reopen_errno(rustix::io::Errno::NOENT),
+        LocalStoreError::StoreNotFound
+    ));
+    assert!(matches!(
+        classify_store_root_reopen_errno(rustix::io::Errno::NOTDIR),
+        LocalStoreError::StoreNotFound
+    ));
+    assert!(matches!(
+        classify_store_root_reopen_errno(rustix::io::Errno::LOOP),
+        LocalStoreError::InvalidInput("store root must be an existing directory")
+    ));
+    assert!(matches!(
+        classify_store_root_reopen_errno(rustix::io::Errno::MLINK),
+        LocalStoreError::InvalidInput("store root must be an existing directory")
+    ));
+    assert!(matches!(
+        classify_store_root_reopen_errno(rustix::io::Errno::ACCESS),
+        LocalStoreError::PermissionDenied("unable to reopen store root")
+    ));
+    assert!(matches!(
+        classify_store_root_reopen_errno(rustix::io::Errno::PERM),
+        LocalStoreError::PermissionDenied("unable to reopen store root")
+    ));
+    assert!(matches!(
+        classify_store_root_reopen_errno(rustix::io::Errno::MFILE),
+        LocalStoreError::Io(err) if err.raw_os_error() == Some(rustix::io::Errno::MFILE.raw_os_error())
+    ));
+
+    // 2. Unix store creation follows descriptor-relative real ancestors rather than rejecting
+    //    a marker sitting only under the symlink's lexical parent.
+    let base = staging_test_dir("symlink-ancestor-and-reopen-eacces");
+    let fake_parent = base.join("fake-parent");
+    let real_parent = base.join("real-parent");
+    test_create_dir_all_owner_only(&fake_parent)?;
+    test_create_dir_all_owner_only(&real_parent)?;
+    fs::write(
+        fake_parent.join(TRUST_ANCHOR_KIND_FILE),
+        TEST_TRUST_ANCHOR_KIND_VALUE.as_bytes(),
+    )?;
+    let link_to_real = fake_parent.join("link-to-real");
+    std::os::unix::fs::symlink(&real_parent, &link_to_real)?;
+    let via_symlink = link_to_real.join("store");
+    let pinned = create_and_pin_store_root_durable(&via_symlink, "floor")?;
+    assert!(real_parent.join("store").is_dir());
+
+    // 3. Unsearchable (0o000) parent directory surfaces PermissionDenied on reopen rather than
+    //    collapsing EACCES into StoreNotFound.
+    if rustix::process::geteuid().as_raw() != 0 {
+        let locked_parent = base.join("locked-parent");
+        let child = locked_parent.join("store");
+        test_create_dir_owner_only(&locked_parent)?;
+        let child_id = create_and_pin_store_root_durable(&child, "floor")?;
+        drop(pinned);
+        let locked_parent_000 = base.join("locked-parent-000");
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o000);
+        builder.create(&locked_parent_000)?;
+        let unreachable_child = locked_parent_000.join("store");
+        assert!(matches!(
+            sync_pinned_store_root_and_ancestors_bounded(&unreachable_child, &child_id, None, 64),
+            Err(LocalStoreError::PermissionDenied(
+                "unable to reopen store root"
+            ))
+        ));
+        let _ = fs::remove_dir(&locked_parent_000);
     }
 
     let _ = fs::remove_dir_all(&base);

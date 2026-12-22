@@ -4,6 +4,7 @@
 //! verify exclusively the descriptor-relative Unix implementation, while Windows native CI builds
 //! and tests this portable fallback end to end.
 
+#[cfg(test)]
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{Seek, SeekFrom};
@@ -13,9 +14,9 @@ use crate::LocalStoreError;
 #[cfg(test)]
 use crate::staging::fault_injection;
 use crate::staging::{
-    DirIdentity, STORE_KIND_FILE, VerifiedEntryMeta, apply_safe_open_flags, capture_dir_identity,
-    check_ancestors_for_trust_anchor_marker, check_plain_regular_file, classify_ancestor_io_error,
-    ensure_append_within_limit, map_open_error, read_bounded_from_file,
+    DirIdentity, ISOLATED_CUSTODY_MARKERS, STORE_KIND_FILE, VerifiedEntryMeta,
+    apply_safe_open_flags, capture_dir_identity, check_plain_regular_file,
+    classify_ancestor_io_error, ensure_append_within_limit, map_open_error, read_bounded_from_file,
     reject_parent_dir_components, verify_existing_plain_dir, verify_plain_dir_metadata,
 };
 #[cfg(windows)]
@@ -261,20 +262,37 @@ pub(crate) fn stat_entry_exists_nofollow_portable(path: &Path) -> Result<bool, L
     }
 }
 
+pub(crate) fn for_each_dir_entry_name_portable<F>(
+    dir: &Path,
+    mut visit: F,
+) -> Result<(), LocalStoreError>
+where
+    F: FnMut(&std::ffi::OsStr) -> Result<bool, LocalStoreError>,
+{
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        if !visit(&name)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn read_dir_entry_names_portable_bounded(
     dir: &Path,
     max_entries: usize,
 ) -> Result<Vec<OsString>, LocalStoreError> {
     let mut out = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let name = entry?.file_name();
+    for_each_dir_entry_name_portable(dir, |name| {
         if out.len() >= max_entries {
             return Err(LocalStoreError::CapacityExceeded(
                 "local store directory entry limit exceeded",
             ));
         }
-        out.push(name);
-    }
+        out.push(name.to_os_string());
+        Ok(true)
+    })?;
     Ok(out)
 }
 
@@ -372,6 +390,39 @@ pub(crate) fn open_append_file_portable(
         let file = open_append_handle(&path, true, true)?;
         Ok((file, 0))
     }
+}
+
+fn check_ancestors_for_trust_anchor_marker(
+    path: &Path,
+    expected_kind: &'static str,
+) -> Result<(), LocalStoreError> {
+    for anc in path.ancestors() {
+        if anc.as_os_str().is_empty() {
+            continue;
+        }
+        for (marker_file, marker_label, untrusted_msg) in ISOLATED_CUSTODY_MARKERS {
+            let marker = anc.join(marker_file);
+            match fs::symlink_metadata(&marker) {
+                Ok(marker_meta) => {
+                    if marker_meta.file_type().is_file() {
+                        return Err(LocalStoreError::StoreKindMismatch {
+                            expected: expected_kind,
+                            found: format!(
+                                "overlapping {marker_label} directory marker `{marker_file}`"
+                            ),
+                        });
+                    }
+                    return Err(LocalStoreError::PermissionDenied(untrusted_msg));
+                }
+                Err(err) => {
+                    if let Some(mapped) = classify_ancestor_io_error(err) {
+                        return Err(mapped);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Fail closed before creating missing store directories if `dir` or any ancestor contains the

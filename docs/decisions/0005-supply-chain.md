@@ -49,7 +49,7 @@ All Munio crates are licensed `Apache-2.0`. Supply-chain admission enforces:
      interim limitation is explicitly accepted until the **2027-06-01** `RFC-0002` review /
      migration to an audited zeroization crate or hardware-backed custody module.
 5. **Bounded OS-FFI admission (`unix-dirfd-os-ffi-exemptions`):** to enforce descriptor-anchored
-   Unix custody (`openat`, `mkdirat`, `statat`, `renameat`, `linkat`, `unlinkat`, `fstat`,
+   Unix custody (`openat`, `mkdirat`, `statat`, `renameat`, `symlinkat`, `unlinkat`, `fstat`,
    `fsync`, `geteuid`, and parent-dirfd traversal for ancestor-marker isolation) in
    `munio-store-local` while keeping `#![forbid(unsafe_code)]` across every Munio crate,
    `rustix 1.1.6` (`default-features = false`, features `fs`, `process`, `std`, `use-libc`) and
@@ -65,7 +65,18 @@ All Munio crates are licensed `Apache-2.0`. Supply-chain admission enforces:
      seven crates remain subject to `cargo deny --locked --offline --all-features check`,
      `Cargo.lock` hash pinning, and `xtask policy-check` `vet_exemptions` reconciliation until
      the remaining four exemptions are replaced by independent audits or governed exact-version
-     upstream coverage.
+     upstream coverage. Because `xtask policy-check` intentionally disallows `[imports.*]` in
+     `supply-chain/config.toml` and unreviewed self-certified `safe-to-deploy` audits are
+     rejected, the four remaining OS-ABI crates stay documented as time-bounded exemptions until
+     independently audited.
+   - **Strict `supply-chain/config.toml` subset (`xtask` zero-dependency policy parser):**
+     because `xtask/Cargo.toml` carries zero third-party dependencies, `xtask policy-check`
+     enforces a strict single-line TOML subset on `supply-chain/config.toml`. Only `[cargo-vet]`
+     (`version = "..."`) and `[[exemptions.<crate>]]` blocks containing bare single-line keys
+     (`version`, `criteria = "safe-to-deploy"`, optional `notes`, optional `suggest`) with
+     exact double-quoted version/criteria strings are accepted. Triple-quoted multiline strings
+     (`"""` / `'''`), inline tables, dotted or quoted keys, `[imports.*]`, `[policy.*]`,
+     `[trusted.*]`, and `[wildcard-audits.*]` are rejected fail-closed.
 
 ## Alternatives Considered
 

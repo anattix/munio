@@ -1687,24 +1687,199 @@ fn strip_cfg_attr_inner(attr: &str) -> Option<&str> {
     args.strip_prefix('(')?.strip_suffix(')')
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TriBool {
+    True,
+    False,
+    Unknown,
+}
+
+enum CfgExpr {
+    All(Vec<CfgExpr>),
+    Any(Vec<CfgExpr>),
+    Not(Box<CfgExpr>),
+    Atom { key: String, value: Option<String> },
+}
+
+impl CfgExpr {
+    fn eval(&self, env: &dyn Fn(&str, Option<&str>) -> TriBool) -> TriBool {
+        match self {
+            Self::All(items) => {
+                let mut saw_unknown = false;
+                for item in items {
+                    match item.eval(env) {
+                        TriBool::False => return TriBool::False,
+                        TriBool::Unknown => saw_unknown = true,
+                        TriBool::True => {}
+                    }
+                }
+                if saw_unknown {
+                    TriBool::Unknown
+                } else {
+                    TriBool::True
+                }
+            }
+            Self::Any(items) => {
+                let mut saw_unknown = false;
+                for item in items {
+                    match item.eval(env) {
+                        TriBool::True => return TriBool::True,
+                        TriBool::Unknown => saw_unknown = true,
+                        TriBool::False => {}
+                    }
+                }
+                if saw_unknown {
+                    TriBool::Unknown
+                } else {
+                    TriBool::False
+                }
+            }
+            Self::Not(inner) => match inner.eval(env) {
+                TriBool::True => TriBool::False,
+                TriBool::False => TriBool::True,
+                TriBool::Unknown => TriBool::Unknown,
+            },
+            Self::Atom { key, value } => env(key, value.as_deref()),
+        }
+    }
+
+    fn mentions_windows_or_not_unix(&self) -> bool {
+        match self {
+            Self::All(items) | Self::Any(items) => {
+                items.iter().any(Self::mentions_windows_or_not_unix)
+            }
+            Self::Not(inner) => match inner.as_ref() {
+                Self::Atom { key, value: None } if key == "unix" => true,
+                _ => inner.mentions_windows_or_not_unix(),
+            },
+            Self::Atom { key, value } => {
+                (key == "windows" && value.is_none())
+                    || (key == "target_os" && value.as_deref() == Some("windows"))
+            }
+        }
+    }
+}
+
+struct CfgParser<'a> {
+    rest: &'a str,
+}
+
+impl<'a> CfgParser<'a> {
+    fn skip_ws(&mut self) {
+        self.rest = self.rest.trim_start();
+    }
+
+    fn parse_ident(&mut self) -> Option<&'a str> {
+        self.skip_ws();
+        let end = self
+            .rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(self.rest.len());
+        if end == 0 {
+            return None;
+        }
+        let ident = &self.rest[..end];
+        self.rest = &self.rest[end..];
+        Some(ident)
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        self.skip_ws();
+        let after_q = self.rest.strip_prefix('"')?;
+        let (val, tail) = after_q.split_once('"')?;
+        self.rest = tail;
+        Some(val.to_owned())
+    }
+
+    fn parse_list(&mut self) -> Option<Vec<CfgExpr>> {
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws();
+            if let Some(tail) = self.rest.strip_prefix(')') {
+                self.rest = tail;
+                return Some(items);
+            }
+            items.push(self.parse_expr()?);
+            self.skip_ws();
+            if let Some(tail) = self.rest.strip_prefix(',') {
+                self.rest = tail;
+            } else {
+                let tail = self.rest.strip_prefix(')')?;
+                self.rest = tail;
+                return Some(items);
+            }
+        }
+    }
+
+    fn parse_expr(&mut self) -> Option<CfgExpr> {
+        let ident = self.parse_ident()?;
+        self.skip_ws();
+        if let Some(tail) = self.rest.strip_prefix('(') {
+            self.rest = tail;
+            return match ident {
+                "all" => Some(CfgExpr::All(self.parse_list()?)),
+                "any" => Some(CfgExpr::Any(self.parse_list()?)),
+                "not" => {
+                    let inner = self.parse_expr()?;
+                    self.skip_ws();
+                    self.rest = self.rest.strip_prefix(')')?;
+                    Some(CfgExpr::Not(Box::new(inner)))
+                }
+                _ => None,
+            };
+        }
+        let value = if let Some(tail) = self.rest.strip_prefix('=') {
+            self.rest = tail;
+            Some(self.parse_string()?)
+        } else {
+            None
+        };
+        Some(CfgExpr::Atom {
+            key: ident.to_owned(),
+            value,
+        })
+    }
+}
+
+fn parse_cfg_expr(input: &str) -> Option<CfgExpr> {
+    let mut parser = CfgParser { rest: input };
+    let expr = parser.parse_expr()?;
+    parser.skip_ws();
+    parser.rest.is_empty().then_some(expr)
+}
+
 fn cfg_attr_is_test_only(attr: &str) -> bool {
-    let Some(expr) = strip_cfg_attr_inner(attr) else {
+    let Some(raw) = strip_cfg_attr_inner(attr) else {
         return false;
     };
-    expr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .any(|tok| tok == "test")
+    let Some(expr) = parse_cfg_expr(raw) else {
+        return false;
+    };
+    expr.eval(&|key, value| {
+        if key == "test" && value.is_none() {
+            TriBool::False
+        } else {
+            TriBool::Unknown
+        }
+    }) == TriBool::False
 }
 
 fn cfg_attr_targets_windows_or_non_unix(attr: &str) -> bool {
-    let Some(expr) = strip_cfg_attr_inner(attr) else {
+    let Some(raw) = strip_cfg_attr_inner(attr) else {
         return false;
     };
-    let compact: String = expr.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    if compact.contains("not(unix)") {
-        return true;
+    let Some(expr) = parse_cfg_expr(raw) else {
+        return false;
+    };
+    if !expr.mentions_windows_or_not_unix() {
+        return false;
     }
-    expr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .any(|tok| tok == "windows")
+    expr.eval(&|key, value| match (key, value) {
+        ("test", None) | ("unix", None) => TriBool::False,
+        ("windows", None) | ("target_os", Some("windows")) => TriBool::True,
+        ("target_os", Some(_)) => TriBool::False,
+        _ => TriBool::Unknown,
+    }) != TriBool::False
 }
 
 fn parse_path_attr(attr: &str) -> Option<String> {
@@ -3647,16 +3822,93 @@ review_by = \"2027-03-07\"\n";
         assert_eq!(parse_external_mod_declaration("mod ;"), None);
         assert_eq!(parse_external_mod_declaration("pub(crate) fn f();"), None);
 
+        assert!(cfg_attr_is_test_only("#[cfg(test)]"));
         assert!(cfg_attr_is_test_only("#[cfg(all(test, windows))]"));
+        assert!(cfg_attr_is_test_only("#[cfg(not(not(test)))]"));
+        assert!(!cfg_attr_is_test_only("#[cfg(not(test))]"));
+        assert!(!cfg_attr_is_test_only("#[cfg(all(windows, not(test)))]"));
+        assert!(!cfg_attr_is_test_only("#[cfg(any(windows, test))]"));
         assert!(!cfg_attr_is_test_only("#[cfg(not_test)]"));
         assert!(!cfg_attr_is_test_only("#[cfg(windows)]"));
+        assert!(!cfg_attr_is_test_only("#[cfg(all(windows)]"));
         assert!(!cfg_attr_is_test_only("#[allow(dead_code)]"));
         assert!(cfg_attr_targets_windows_or_non_unix("#[cfg(not(unix))]"));
         assert!(cfg_attr_targets_windows_or_non_unix("#[cfg(not( unix ))]"));
         assert!(cfg_attr_targets_windows_or_non_unix("#[cfg(windows)]"));
+        assert!(cfg_attr_targets_windows_or_non_unix(
+            "#[cfg(target_os = \"windows\")]"
+        ));
+        assert!(cfg_attr_targets_windows_or_non_unix(
+            "#[cfg(all(windows, not(test)))]"
+        ));
+        assert!(cfg_attr_targets_windows_or_non_unix(
+            "#[cfg(any(windows, test))]"
+        ));
+        assert!(cfg_attr_targets_windows_or_non_unix(
+            "#[cfg(any(unix, windows))]"
+        ));
+        assert!(cfg_attr_targets_windows_or_non_unix(
+            "#[cfg(all(windows, feature = \"extra\",))]"
+        ));
+        assert!(cfg_attr_targets_windows_or_non_unix(
+            "#[cfg(all(not(unix), feature = \"extra\"))]"
+        ));
+        assert!(!cfg_attr_targets_windows_or_non_unix(
+            "#[cfg(not(windows))]"
+        ));
+        assert!(!cfg_attr_targets_windows_or_non_unix(
+            "#[cfg(all(unix, windows))]"
+        ));
+        assert!(!cfg_attr_targets_windows_or_non_unix(
+            "#[cfg(all(target_os = \"linux\", windows))]"
+        ));
+        assert!(!cfg_attr_targets_windows_or_non_unix(
+            "#[cfg(target_os = \"linux\")]"
+        ));
+        assert!(!cfg_attr_targets_windows_or_non_unix(
+            "#[cfg(any(target_os = \"linux\", feature = \"extra\"))]"
+        ));
+        assert!(!cfg_attr_targets_windows_or_non_unix("#[cfg(not(foo))]"));
         assert!(!cfg_attr_targets_windows_or_non_unix("#[cfg(not_windows)]"));
         assert!(!cfg_attr_targets_windows_or_non_unix("#[cfg(unix)]"));
+        assert!(!cfg_attr_targets_windows_or_non_unix("#[cfg(all(windows)]"));
+        assert!(!cfg_attr_targets_windows_or_non_unix(
+            "#[cfg(unknown_op(windows))]"
+        ));
+        assert!(!cfg_attr_targets_windows_or_non_unix(
+            "#[cfg(all(windows test))]"
+        ));
+        assert!(!cfg_attr_targets_windows_or_non_unix("#[cfg(all())]"));
+        assert!(!cfg_attr_targets_windows_or_non_unix("#[cfg(any())]"));
+        assert!(!cfg_attr_targets_windows_or_non_unix(
+            "#[cfg(target_os = \"windows\" extra)]"
+        ));
         assert!(!cfg_attr_targets_windows_or_non_unix("#[allow(dead_code)]"));
+        let scanned_mods = collect_cfg_windows_or_non_unix_external_modules(
+            Path::new("/repo/crates/munio-store-local/src/lib.rs"),
+            r#"
+#[cfg(windows)]
+#[cfg(test)]
+mod skipped_stacked;
+#[cfg(all(windows, test))]
+mod skipped_all_test;
+#[cfg(all(windows, not(test)))]
+mod kept_not_test;
+#[cfg(any(windows, test))]
+mod kept_any_test;
+#[cfg(windows)]
+#[cfg(not(test))]
+mod kept_stacked;
+"#,
+        );
+        let kept_names: Vec<&str> = scanned_mods
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
+            .collect();
+        assert_eq!(
+            kept_names,
+            vec!["kept_not_test.rs", "kept_any_test.rs", "kept_stacked.rs"]
+        );
 
         assert_eq!(
             parse_path_attr("#[path = \"alt/impl.rs\"]"),
@@ -4780,6 +5032,31 @@ notes = "audited"
         assert_eq!(
             parsed,
             Ok(BTreeSet::from([("rustix".to_owned(), "1.1.6".to_owned())]))
+        );
+
+        let cargo_vet_formatted = r#"
+# cargo-vet config file
+
+[cargo-vet]
+version = "0.10"
+
+[[exemptions.libc]]
+version = "0.2.191"
+criteria = "safe-to-deploy"
+suggest = false
+notes = "tracked exception"
+
+[[exemptions.rustix]]
+version = "1.1.6"
+criteria = "safe-to-deploy"
+notes = "tracked exception"
+"#;
+        assert_eq!(
+            parse_supply_chain_vet_exemptions(cargo_vet_formatted),
+            Ok(BTreeSet::from([
+                ("libc".to_owned(), "0.2.191".to_owned()),
+                ("rustix".to_owned(), "1.1.6".to_owned()),
+            ]))
         );
 
         for smuggled in [

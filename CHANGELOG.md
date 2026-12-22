@@ -8,11 +8,10 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 ### Added
 - **Descriptor-pinned Unix directory custody (`munio-store-local`, `munio-contracts`):**
   - Added canonical cross-domain directory marker constants in `munio-contracts::ids`
-    (`MANAGEMENT_STORE_KIND_FILE`, `TRUST_ANCHOR_KIND_FILE`, `TRUST_ANCHOR_KIND_VALUE`,
-    `HIGH_WATER_KIND_FILE`, `HIGH_WATER_KIND_VALUE`).
+    (`MANAGEMENT_STORE_KIND_FILE`, `TRUST_ANCHOR_KIND_FILE`, `HIGH_WATER_KIND_FILE`).
   - Hardened `munio-store-local` on Unix targets with `rustix` (`fs`, `process`, `std`,
     `use-libc`; `default-features = false`) descriptor-relative child operations (`openat`,
-    `mkdirat`, `statat`, `renameat`, `linkat`, `unlinkat`, `fstat`, `fsync`), owner/mode
+    `mkdirat`, `statat`, `renameat`, `symlinkat`, `unlinkat`, `fstat`, `fsync`), owner/mode
     verification, parent-`dirfd` ancestor-chain marker isolation, and modularized
     `crates/munio-store-local/src/staging/` submodules (`mod.rs`, `custody.rs`, `lock.rs`,
     `tests.rs`) plus explicit portable Windows modules (`staging_portable.rs`,

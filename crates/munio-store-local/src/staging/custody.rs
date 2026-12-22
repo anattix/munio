@@ -215,6 +215,17 @@ pub(super) fn classify_ancestor_open_errno(
     }
 }
 
+#[cfg(unix)]
+pub(super) fn classify_store_root_reopen_errno(errno: rustix::io::Errno) -> LocalStoreError {
+    if matches!(errno, rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) {
+        LocalStoreError::StoreNotFound
+    } else if matches!(errno, rustix::io::Errno::LOOP | rustix::io::Errno::MLINK) {
+        LocalStoreError::InvalidInput("store root must be an existing directory")
+    } else {
+        classify_ancestor_open_errno(errno, "unable to reopen store root")
+    }
+}
+
 /// Darwin `O_EXEC` bit (`0x4000_0000` in `<sys/fcntl.h>`). Combined with `O_DIRECTORY` this forms
 /// POSIX `O_SEARCH`, allowing `openat` + `fstat` + `statat` on search-only (`--x`) ancestor
 /// directories without requiring read permission.
@@ -323,7 +334,7 @@ pub(super) struct UnixAncestorMarkerMeta {
     pub(super) ancestor_depth: usize,
 }
 
-const ISOLATED_CUSTODY_MARKERS: [(&str, &str, &str); 2] = [
+pub(crate) const ISOLATED_CUSTODY_MARKERS: [(&str, &str, &str); 2] = [
     (
         TRUST_ANCHOR_KIND_FILE,
         "trust-anchor",
@@ -480,6 +491,7 @@ pub(super) fn ensure_no_trust_anchor_marker_from_fd_bounded<Fd: rustix::fd::AsFd
     ))
 }
 
+#[cfg(any(not(unix), test))]
 pub(crate) fn classify_ancestor_io_error(err: std::io::Error) -> Option<LocalStoreError> {
     if matches!(
         err.kind(),
@@ -493,74 +505,6 @@ pub(crate) fn classify_ancestor_io_error(err: std::io::Error) -> Option<LocalSto
     } else {
         Some(LocalStoreError::Io(err))
     }
-}
-
-pub(crate) fn check_ancestors_for_trust_anchor_marker(
-    path: &Path,
-    expected_kind: &'static str,
-) -> Result<(), LocalStoreError> {
-    #[cfg(unix)]
-    let euid = rustix::process::geteuid().as_raw();
-    for (depth, anc) in path.ancestors().enumerate() {
-        if anc.as_os_str().is_empty() {
-            continue;
-        }
-        for (marker_file, marker_label, untrusted_msg) in ISOLATED_CUSTODY_MARKERS {
-            let marker = anc.join(marker_file);
-            match fs::symlink_metadata(&marker) {
-                Ok(marker_meta) => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::MetadataExt as _;
-                        let anc_meta = fs::metadata(anc).map_err(|err| {
-                            classify_ancestor_io_error(err).unwrap_or(
-                                LocalStoreError::PermissionDenied(
-                                    "unable to inspect ancestor directory for trust-anchor marker",
-                                ),
-                            )
-                        })?;
-                        if let Some(err) = classify_unix_isolated_marker(
-                            UnixAncestorMarkerMeta {
-                                marker_is_regular: marker_meta.file_type().is_file(),
-                                marker_mode: marker_meta.mode() & 0o7777,
-                                marker_uid: marker_meta.uid(),
-                                marker_nlink: marker_meta.nlink(),
-                                ancestor_mode: anc_meta.mode() & 0o7777,
-                                ancestor_uid: anc_meta.uid(),
-                                effective_uid: euid,
-                                ancestor_depth: depth,
-                            },
-                            expected_kind,
-                            marker_file,
-                            marker_label,
-                            untrusted_msg,
-                        ) {
-                            return Err(err);
-                        }
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        let _ = depth;
-                        if marker_meta.file_type().is_file() {
-                            return Err(LocalStoreError::StoreKindMismatch {
-                                expected: expected_kind,
-                                found: format!(
-                                    "overlapping {marker_label} directory marker `{marker_file}`"
-                                ),
-                            });
-                        }
-                        return Err(LocalStoreError::PermissionDenied(untrusted_msg));
-                    }
-                }
-                Err(err) => {
-                    if let Some(mapped) = classify_ancestor_io_error(err) {
-                        return Err(mapped);
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Reject any path containing a parent-directory traversal component (`..`) before lexical
@@ -702,7 +646,7 @@ pub(super) fn sync_pinned_store_root_and_ancestors_bounded(
         .union(OFlags::CLOEXEC);
     let path_stat = {
         let path_fd = openat(CWD, abs, rdonly_flags, Mode::empty())
-            .map_err(|_| LocalStoreError::StoreNotFound)?;
+            .map_err(classify_store_root_reopen_errno)?;
         fstat(&path_fd).map_err(std::io::Error::from)?
     };
     let path_dev = try_widen_to_u64(path_stat.st_dev, "negative path device id")?;
@@ -867,7 +811,6 @@ where
     } else {
         std::env::current_dir()?.join(dir)
     };
-    check_ancestors_for_trust_anchor_marker(&abs, expected_kind)?;
 
     let leaf_open_flags = OFlags::RDONLY
         .union(OFlags::DIRECTORY)
