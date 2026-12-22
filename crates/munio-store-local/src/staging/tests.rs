@@ -4546,6 +4546,71 @@ fn staging_store_reopens_past_directory_entry_cap_and_reclaims_batches()
     Ok(())
 }
 
+#[test]
+fn staging_store_initializes_markerless_dir_past_entry_cap_and_refuses_unrelated()
+-> Result<(), Box<dyn std::error::Error>> {
+    let base = staging_test_dir("init-markerless-past-cap");
+    #[cfg(unix)]
+    test_create_dir_owner_only(&base)?;
+    #[cfg(not(unix))]
+    fs::create_dir(&base)?;
+
+    let pid = std::process::id();
+    for idx in 0..=MAX_DIRECTORY_ENTRIES {
+        fs::write(
+            base.join(format!(".tmp..munio-store-kind.{pid}.{idx}")),
+            b"init",
+        )?;
+    }
+    let unrelated = base.join("unrelated.bin");
+    fs::write(&unrelated, b"keep")?;
+
+    // Unrelated entry must be rejected before lock acquisition or reclamation without deleting
+    // any pre-existing initialization artifacts.
+    assert!(matches!(
+        LocalStagingStore::open(&base),
+        Err(LocalStoreError::InvalidInput(
+            "cannot initialize store in a non-empty directory"
+        ))
+    ));
+    assert!(unrelated.exists());
+    assert!(!base.join(".munio.lock").exists());
+    assert!(!base.join(STORE_KIND_FILE).exists());
+    assert!(
+        base.join(format!(".tmp..munio-store-kind.{pid}.0"))
+            .exists()
+    );
+    assert!(
+        base.join(format!(
+            ".tmp..munio-store-kind.{pid}.{MAX_DIRECTORY_ENTRIES}"
+        ))
+        .exists()
+    );
+
+    // Once the unrelated entry is removed, first-time initialization past MAX_DIRECTORY_ENTRIES
+    // streams preflight, creates the store-kind marker, and reclaims all init artifacts.
+    fs::remove_file(&unrelated)?;
+    let store = LocalStagingStore::open(&base)?;
+    assert!(base.join(STORE_KIND_FILE).is_file());
+    assert!(
+        !base
+            .join(format!(".tmp..munio-store-kind.{pid}.0"))
+            .exists()
+    );
+    assert!(
+        !base
+            .join(format!(
+                ".tmp..munio-store-kind.{pid}.{MAX_DIRECTORY_ENTRIES}"
+            ))
+            .exists()
+    );
+    store.write_atomic("ok.bin", b"ready")?;
+    assert_eq!(store.read("ok.bin")?, Some(b"ready".to_vec()));
+
+    let _ = fs::remove_dir_all(&base);
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn unix_symlink_ancestor_marker_and_reopen_errno_classification()

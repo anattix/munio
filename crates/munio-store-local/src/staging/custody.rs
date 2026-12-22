@@ -17,8 +17,8 @@ use super::is_unix_symlink_open_errno;
 use super::is_windows_reparse_point_attr;
 use super::{
     ExclusiveDirLock, STORE_KIND_FILE, SharedDirLock, atomic_write_raw_in_verified_dir,
-    classify_orphan_init_artifact_bytes, prepare_locked_store_root, read_dir_entry_names_verified,
-    read_regular_utf8_in_verified_dir,
+    classify_orphan_init_artifact_bytes, for_each_dir_entry_name_verified,
+    prepare_locked_store_root, read_regular_utf8_in_verified_dir,
 };
 #[cfg(unix)]
 use super::{apply_safe_open_flags, read_regular_utf8_at_dir_fd, sync_dir_identity};
@@ -1049,15 +1049,16 @@ fn preflight_uninitialized_dir_before_lock(
         check_forbidden_entry_absent_portable(dir, expected_kind, entry)?;
     }
 
-    for name in read_dir_entry_names_verified(dir, expected_dir_id)? {
-        if name.as_os_str() != ".munio.lock"
+    for_each_dir_entry_name_verified(dir, expected_dir_id, |name| {
+        if name != ".munio.lock"
             && classify_orphan_init_artifact_bytes(name.as_encoded_bytes()).is_none()
         {
             return Err(LocalStoreError::InvalidInput(
                 "cannot initialize store in a non-empty directory",
             ));
         }
-    }
+        Ok(true)
+    })?;
     Ok(())
 }
 
@@ -1153,13 +1154,14 @@ pub(crate) fn ensure_store_kind(
         check_forbidden_entry_absent_portable(dir, expected_kind, entry)?;
     }
 
-    for name in read_dir_entry_names_verified(dir, expected_dir_id)? {
-        if name.as_os_str() != ".munio.lock" {
+    for_each_dir_entry_name_verified(dir, expected_dir_id, |name| {
+        if name != ".munio.lock" {
             return Err(LocalStoreError::InvalidInput(
                 "cannot initialize store in a non-empty directory",
             ));
         }
-    }
+        Ok(true)
+    })?;
 
     let marker_body = format!("{expected_kind}\n");
     let _ = atomic_write_raw_in_verified_dir(

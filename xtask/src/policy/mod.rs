@@ -1530,7 +1530,7 @@ pub(crate) fn validate_windows_local_store_exception_scope(
         }
         let source = fs::read_to_string(file_path)
             .map_err(|_| "unreadable-local-store-src-dir".to_owned())?;
-        for resolved in collect_cfg_windows_or_non_unix_external_modules(file_path, &source) {
+        for resolved in collect_cfg_windows_or_non_unix_external_modules(file_path, &source)? {
             let resolved_rel = repo_relative_slash_path(repo_root, &resolved)
                 .ok_or_else(|| "unreadable-local-store-src-dir".to_owned())?;
             windows_modules.insert(resolved_rel);
@@ -1593,7 +1593,7 @@ fn is_windows_or_portable_filename(name: &str) -> bool {
 fn collect_cfg_windows_or_non_unix_external_modules(
     declaring_file: &Path,
     source: &str,
-) -> Vec<PathBuf> {
+) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
     let mut pending_attrs: Vec<String> = Vec::new();
     let mut active_attr: Option<String> = None;
@@ -1628,20 +1628,25 @@ fn collect_cfg_windows_or_non_unix_external_modules(
         if let Some(mod_ident) = parse_external_mod_declaration(code)
             && mod_ident != "tests"
             && !pending_attrs.iter().any(|attr| cfg_attr_is_test_only(attr))
-            && pending_attrs
-                .iter()
-                .any(|attr| cfg_attr_targets_windows_or_non_unix(attr))
         {
-            let explicit_path = pending_attrs.iter().find_map(|attr| parse_path_attr(attr));
-            out.push(resolve_external_mod_file(
-                declaring_file,
-                mod_ident,
-                explicit_path.as_deref(),
-            ));
+            let mut targets_windows_or_non_unix = false;
+            for attr in &pending_attrs {
+                if cfg_attr_targets_windows_or_non_unix(attr)? {
+                    targets_windows_or_non_unix = true;
+                }
+            }
+            if targets_windows_or_non_unix {
+                let explicit_path = pending_attrs.iter().find_map(|attr| parse_path_attr(attr));
+                out.push(resolve_external_mod_file(
+                    declaring_file,
+                    mod_ident,
+                    explicit_path.as_deref(),
+                ));
+            }
         }
         pending_attrs.clear();
     }
-    out
+    Ok(out)
 }
 
 fn update_bracket_depth(mut depth: usize, fragment: &str) -> usize {
@@ -1750,11 +1755,17 @@ impl CfgExpr {
             }
             Self::Not(inner) => match inner.as_ref() {
                 Self::Atom { key, value: None } if key == "unix" => true,
+                Self::Atom { key, value }
+                    if key == "target_family" && value.as_deref() == Some("unix") =>
+                {
+                    true
+                }
                 _ => inner.mentions_windows_or_not_unix(),
             },
             Self::Atom { key, value } => {
                 (key == "windows" && value.is_none())
                     || (key == "target_os" && value.as_deref() == Some("windows"))
+                    || (key == "target_family" && value.as_deref() == Some("windows"))
             }
         }
     }
@@ -1864,22 +1875,24 @@ fn cfg_attr_is_test_only(attr: &str) -> bool {
     }) == TriBool::False
 }
 
-fn cfg_attr_targets_windows_or_non_unix(attr: &str) -> bool {
+fn cfg_attr_targets_windows_or_non_unix(attr: &str) -> Result<bool, String> {
     let Some(raw) = strip_cfg_attr_inner(attr) else {
-        return false;
+        return Ok(false);
     };
     let Some(expr) = parse_cfg_expr(raw) else {
-        return false;
+        return Err("unparseable-cfg-attribute".to_owned());
     };
     if !expr.mentions_windows_or_not_unix() {
-        return false;
+        return Ok(false);
     }
-    expr.eval(&|key, value| match (key, value) {
-        ("test", None) | ("unix", None) => TriBool::False,
-        ("windows", None) | ("target_os", Some("windows")) => TriBool::True,
-        ("target_os", Some(_)) => TriBool::False,
+    Ok(expr.eval(&|key, value| match (key, value) {
+        ("test", None) | ("unix", None) | ("target_family", Some("unix")) => TriBool::False,
+        ("windows", None) | ("target_os", Some("windows")) | ("target_family", Some("windows")) => {
+            TriBool::True
+        }
+        ("target_os", Some(_)) | ("target_family", Some(_)) => TriBool::False,
         _ => TriBool::Unknown,
-    }) != TriBool::False
+    }) != TriBool::False)
 }
 
 fn parse_path_attr(attr: &str) -> Option<String> {
@@ -3832,58 +3845,144 @@ review_by = \"2027-03-07\"\n";
         assert!(!cfg_attr_is_test_only("#[cfg(windows)]"));
         assert!(!cfg_attr_is_test_only("#[cfg(all(windows)]"));
         assert!(!cfg_attr_is_test_only("#[allow(dead_code)]"));
-        assert!(cfg_attr_targets_windows_or_non_unix("#[cfg(not(unix))]"));
-        assert!(cfg_attr_targets_windows_or_non_unix("#[cfg(not( unix ))]"));
-        assert!(cfg_attr_targets_windows_or_non_unix("#[cfg(windows)]"));
-        assert!(cfg_attr_targets_windows_or_non_unix(
-            "#[cfg(target_os = \"windows\")]"
-        ));
-        assert!(cfg_attr_targets_windows_or_non_unix(
-            "#[cfg(all(windows, not(test)))]"
-        ));
-        assert!(cfg_attr_targets_windows_or_non_unix(
-            "#[cfg(any(windows, test))]"
-        ));
-        assert!(cfg_attr_targets_windows_or_non_unix(
-            "#[cfg(any(unix, windows))]"
-        ));
-        assert!(cfg_attr_targets_windows_or_non_unix(
-            "#[cfg(all(windows, feature = \"extra\",))]"
-        ));
-        assert!(cfg_attr_targets_windows_or_non_unix(
-            "#[cfg(all(not(unix), feature = \"extra\"))]"
-        ));
-        assert!(!cfg_attr_targets_windows_or_non_unix(
-            "#[cfg(not(windows))]"
-        ));
-        assert!(!cfg_attr_targets_windows_or_non_unix(
-            "#[cfg(all(unix, windows))]"
-        ));
-        assert!(!cfg_attr_targets_windows_or_non_unix(
-            "#[cfg(all(target_os = \"linux\", windows))]"
-        ));
-        assert!(!cfg_attr_targets_windows_or_non_unix(
-            "#[cfg(target_os = \"linux\")]"
-        ));
-        assert!(!cfg_attr_targets_windows_or_non_unix(
-            "#[cfg(any(target_os = \"linux\", feature = \"extra\"))]"
-        ));
-        assert!(!cfg_attr_targets_windows_or_non_unix("#[cfg(not(foo))]"));
-        assert!(!cfg_attr_targets_windows_or_non_unix("#[cfg(not_windows)]"));
-        assert!(!cfg_attr_targets_windows_or_non_unix("#[cfg(unix)]"));
-        assert!(!cfg_attr_targets_windows_or_non_unix("#[cfg(all(windows)]"));
-        assert!(!cfg_attr_targets_windows_or_non_unix(
-            "#[cfg(unknown_op(windows))]"
-        ));
-        assert!(!cfg_attr_targets_windows_or_non_unix(
-            "#[cfg(all(windows test))]"
-        ));
-        assert!(!cfg_attr_targets_windows_or_non_unix("#[cfg(all())]"));
-        assert!(!cfg_attr_targets_windows_or_non_unix("#[cfg(any())]"));
-        assert!(!cfg_attr_targets_windows_or_non_unix(
-            "#[cfg(target_os = \"windows\" extra)]"
-        ));
-        assert!(!cfg_attr_targets_windows_or_non_unix("#[allow(dead_code)]"));
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(not(unix))]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(not( unix ))]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(windows)]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(target_os = \"windows\")]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(target_family = \"windows\")]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(not(target_family = \"unix\"))]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(all(windows, not(test)))]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(any(windows, test))]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(any(unix, windows))]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(all(windows, feature = \"extra\",))]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(all(not(unix), feature = \"extra\"))]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(not(windows))]"),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(not(target_family = \"windows\"))]"),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(not(target_family = \"wasm\"))]"),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(feature = \"windows\")]"),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(all(unix, windows))]"),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(all(target_family = \"unix\", windows))]"),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(all(target_os = \"linux\", windows))]"),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix(
+                "#[cfg(all(target_family = \"wasm\", target_family = \"windows\"))]"
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(target_os = \"linux\")]"),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(target_family = \"unix\")]"),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix(
+                "#[cfg(all(target_family = \"unix\", feature = \"x\"))]"
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix(
+                "#[cfg(any(target_os = \"linux\", feature = \"extra\"))]"
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(not(foo))]"),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(not_windows)]"),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(unix)]"),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(all(windows)]"),
+            Err("unparseable-cfg-attribute".to_owned())
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(unknown_op(windows))]"),
+            Err("unparseable-cfg-attribute".to_owned())
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(all(windows test))]"),
+            Err("unparseable-cfg-attribute".to_owned())
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(all())]"),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(any())]"),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(target_os = \"windows\" extra)]"),
+            Err("unparseable-cfg-attribute".to_owned())
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[allow(dead_code)]"),
+            Ok(false)
+        );
         let scanned_mods = collect_cfg_windows_or_non_unix_external_modules(
             Path::new("/repo/crates/munio-store-local/src/lib.rs"),
             r#"
@@ -3899,15 +3998,39 @@ mod kept_any_test;
 #[cfg(windows)]
 #[cfg(not(test))]
 mod kept_stacked;
+#[cfg(target_family = "windows")]
+mod kept_family_windows;
+#[cfg(not(target_family = "unix"))]
+mod kept_not_family_unix;
+#[allow(dead_code)]
+#[cfg(target_family = "unix")]
+mod skipped_family_unix;
 "#,
-        );
+        )?;
         let kept_names: Vec<&str> = scanned_mods
             .iter()
             .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
             .collect();
         assert_eq!(
             kept_names,
-            vec!["kept_not_test.rs", "kept_any_test.rs", "kept_stacked.rs"]
+            vec![
+                "kept_not_test.rs",
+                "kept_any_test.rs",
+                "kept_stacked.rs",
+                "kept_family_windows.rs",
+                "kept_not_family_unix.rs",
+            ]
+        );
+        assert_eq!(
+            collect_cfg_windows_or_non_unix_external_modules(
+                Path::new("/repo/crates/munio-store-local/src/lib.rs"),
+                r#"
+#[cfg(windows)]
+#[cfg(all(windows)]
+mod broken_cfg;
+"#,
+            ),
+            Err("unparseable-cfg-attribute".to_owned())
         );
 
         assert_eq!(

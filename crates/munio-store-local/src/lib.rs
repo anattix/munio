@@ -32,14 +32,15 @@
 //! - **Unix (`cfg(unix)`):** crash-durability guarantees with directory-flush barriers apply on
 //!   Unix (subject to underlying filesystem and storage-device flush semantics). Store opens
 //!   verify once per process that `O_NOFOLLOW | O_NONBLOCK` rejects a temporary symlink with
-//!   `ELOOP`, walk and flush the canonicalized same-filesystem ancestor chain bottom-up via
-//!   `File::sync_all` (stopping at mount boundaries), and pin the store root (and `floors/`
-//!   subdirectory for floor stores) via open `O_NOFOLLOW | O_NONBLOCK` directory descriptors.
+//!   `ELOOP`, walk and flush the same-filesystem ancestor chain bottom-up via descriptor-relative
+//!   `openat("..")` and `File::sync_all` (stopping at mount boundaries), and pin the store root (and
+//!   `floors/` subdirectory for floor stores) via open `O_NOFOLLOW | O_NONBLOCK` directory descriptors.
 //!   Every pinned store directory—whether newly created or pre-existing—is validated to be owned
 //!   by the effective user with owner-only permissions (`(mode & 0o077) == 0`). Once a directory
 //!   identity is pinned, steady-state and initialization directory flushes (`sync_dir_identity`
 //!   and descriptor-relative `openat("..")` ancestor walks), directory enumeration
-//!   (`read_dir_entry_names_verified`), and child-entry operations (staging reads and writes,
+//!   (`for_each_dir_entry_name_verified` / `read_dir_entry_names_verified`), and child-entry
+//!   operations (staging reads and writes,
 //!   renames, unlinks, subdirectory creation, lock files, marker writes, and orphan reclamation)
 //!   execute relative to pinned directory descriptors (`openat`, `renameat`, `unlinkat`, `mkdirat`,
 //!   `statat`, `Dir::read_from`) rather than reopening by path. Newly
@@ -79,15 +80,18 @@
 //! # Deployment Prerequisites and Trust Boundary
 //!
 //! - Because Unix store initialization (`LocalFloorStore::open`, `DurableReceiptJournal::open`,
-//!   `LocalStagingStore::open`) canonicalizes the store root and flushes every same-filesystem
-//!   ancestor directory bottom-up to preserve crash-recovery durability across process restarts,
-//!   the process must hold directory read/open permission on ancestor directories up to the store's
-//!   filesystem mount point (or mount the store directory on a dedicated filesystem whose mount
-//!   root the process can open).
-//! - Store directories and their parent directories must **not** be writable by untrusted
-//!   principals; pinned directory handles harden identity continuity after pinning and do not
-//!   defend against arbitrary hostile ancestor replacement. Open handles pin the store root's
-//!   directory identity immediately after creation
+//!   `LocalStagingStore::open`) walks descriptor-relative parent inodes (`openat("..")`) and flushes
+//!   every same-filesystem ancestor directory bottom-up to preserve crash-recovery durability across
+//!   process restarts, the process must hold directory read/open permission on ancestor directories
+//!   up to the store's filesystem mount point (or mount the store directory on a dedicated
+//!   filesystem whose mount root the process can open).
+//! - Pre-existing store ancestors are assumed to be trusted: store directories and their
+//!   pre-existing ancestor directories must not be writable by untrusted principals (or, where an
+//!   ancestor is shared, must rely on trusted ownership and OS restrictions such as the sticky bit
+//!   so untrusted principals cannot rename or replace an ancestor). Pinned directory handles protect
+//!   directory identity continuity within the lifetime of an open handle and do not prevent
+//!   ancestor replacement across reopens by a principal with permission to modify an ancestor.
+//!   Open handles pin the store root's directory identity immediately after creation
 //!   and re-verify it across locking and initialization; `rotation.wal` state transitions as well
 //!   as cached journal whole-prefix and `4 KiB` rolling-chunk fingerprints use domain-separated
 //!   SHA-256 digests (`munio-crypto`) for defense in depth against same-length rewrites. Even with

@@ -454,22 +454,8 @@ pub struct ExclusiveDirLock {
 }
 
 impl ExclusiveDirLock {
-    /// Acquire a non-blocking exclusive OS lock on `dir/.munio.lock`.
-    ///
-    /// On Unix, any missing directory components along `dir` are created recursively with
-    /// owner-only mode `0o700` and a newly created `.munio.lock` file receives mode `0o600`.
-    /// Pre-existing directories and files retain their existing permissions; operators who want
-    /// shared parent directories should pre-create them before calling `acquire`.
-    ///
-    /// Rejects non-regular lock targets (such as symlinks or directories) and maps OS lock
-    /// contention directly to [`LocalStoreError::LockContended`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LocalStoreError::LockContended`] if another handle or process holds the lock,
-    /// [`LocalStoreError::InvalidInput`] if `.munio.lock` is not a regular file,
-    /// [`LocalStoreError::PermissionDenied`] if `.munio.lock` fails owner-only custody validation,
-    /// or [`LocalStoreError::Io`] on other filesystem failures.
+    /// Test helper: recursively create `dir` (mode `0o700` on Unix), pin its identity, and
+    /// acquire a non-blocking exclusive OS lock on `dir/.munio.lock`.
     #[cfg(test)]
     pub(crate) fn acquire(dir: &Path) -> Result<Self, LocalStoreError> {
         test_create_dir_all_owner_only(dir)?;
@@ -477,6 +463,27 @@ impl ExclusiveDirLock {
         Self::acquire_in_existing_dir(dir, &dir_id)
     }
 
+    /// Acquire a non-blocking exclusive OS lock on `.munio.lock` inside an existing directory
+    /// pinned by `dir_id`.
+    ///
+    /// On Unix, `.munio.lock` is created (`0o600`) or opened relative to the pinned directory
+    /// descriptor with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, validated as a single-link regular
+    /// file owned by the effective user with owner-only permissions (`(mode & 0o077) == 0`), and
+    /// re-verified after locking to match the directory entry's `(dev, ino)`. If `.munio.lock`
+    /// is replaced concurrently during acquisition, acquisition unlocks and retries a bounded
+    /// number of times before returning [`LocalStoreError::LockContended`].
+    ///
+    /// Pre-existing ancestor directories are assumed to be trusted; pinning protects identity
+    /// continuity within this handle's lifetime rather than preventing ancestor replacement across
+    /// reopens by a principal with permission to modify an ancestor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalStoreError::LockContended`] if another handle or process holds the lock or
+    /// if `.munio.lock` is repeatedly replaced during acquisition,
+    /// [`LocalStoreError::InvalidInput`] if `.munio.lock` is not a single-link regular file,
+    /// [`LocalStoreError::PermissionDenied`] if `.munio.lock` fails owner-only custody validation,
+    /// or [`LocalStoreError::Io`] on other filesystem failures.
     pub(crate) fn acquire_in_existing_dir(
         dir: &Path,
         dir_id: &DirIdentity,
@@ -507,22 +514,8 @@ pub struct SharedDirLock {
 }
 
 impl SharedDirLock {
-    /// Acquire a non-blocking shared OS lock on `dir/.munio.lock`.
-    ///
-    /// On Unix, any missing directory components along `dir` are created recursively with
-    /// owner-only mode `0o700` and a newly created `.munio.lock` file receives mode `0o600`.
-    /// Pre-existing directories and files retain their existing permissions; operators who want
-    /// shared parent directories should pre-create them before calling `acquire`.
-    ///
-    /// Rejects non-regular lock targets (such as symlinks, FIFOs, or directories) and maps OS lock
-    /// contention directly to [`LocalStoreError::LockContended`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LocalStoreError::LockContended`] if an exclusive writer holds the lock,
-    /// [`LocalStoreError::InvalidInput`] if `.munio.lock` is not a regular file,
-    /// [`LocalStoreError::PermissionDenied`] if `.munio.lock` fails owner-only custody validation,
-    /// or [`LocalStoreError::Io`] on other filesystem failures.
+    /// Test helper: recursively create `dir` (mode `0o700` on Unix), pin its identity, and
+    /// acquire a non-blocking shared OS lock on `dir/.munio.lock`.
     #[cfg(test)]
     pub(crate) fn acquire(dir: &Path) -> Result<Self, LocalStoreError> {
         test_create_dir_all_owner_only(dir)?;
@@ -530,6 +523,27 @@ impl SharedDirLock {
         Self::acquire_in_existing_dir(dir, &dir_id)
     }
 
+    /// Acquire a non-blocking shared OS lock on `.munio.lock` inside an existing directory
+    /// pinned by `dir_id`.
+    ///
+    /// On Unix, `.munio.lock` is created (`0o600`) or opened relative to the pinned directory
+    /// descriptor with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, validated as a single-link regular
+    /// file owned by the effective user with owner-only permissions (`(mode & 0o077) == 0`), and
+    /// re-verified after locking to match the directory entry's `(dev, ino)`. If `.munio.lock`
+    /// is replaced concurrently during acquisition, acquisition unlocks and retries a bounded
+    /// number of times before returning [`LocalStoreError::LockContended`].
+    ///
+    /// Pre-existing ancestor directories are assumed to be trusted; pinning protects identity
+    /// continuity within this handle's lifetime rather than preventing ancestor replacement across
+    /// reopens by a principal with permission to modify an ancestor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalStoreError::LockContended`] if an exclusive writer holds the lock or if
+    /// `.munio.lock` is repeatedly replaced during acquisition,
+    /// [`LocalStoreError::InvalidInput`] if `.munio.lock` is not a single-link regular file,
+    /// [`LocalStoreError::PermissionDenied`] if `.munio.lock` fails owner-only custody validation,
+    /// or [`LocalStoreError::Io`] on other filesystem failures.
     pub(crate) fn acquire_in_existing_dir(
         dir: &Path,
         dir_id: &DirIdentity,
