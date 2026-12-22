@@ -50,13 +50,14 @@
 //! - `repair`: torn-tail repair, corrupt rotation-WAL quarantine, and policy-controlled sealed
 //!   index rebuild from archived generations.
 
+#[cfg(not(unix))]
+mod portable_state;
 mod repair;
 mod state;
 mod wal;
 mod witness;
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -69,15 +70,15 @@ use munio_contracts::ports::{DurableReceiptStore, ReceiptId, ReceiptRecord};
 use munio_crypto::digest::try_sha256_domain;
 
 use crate::LocalStoreError;
-#[cfg(unix)]
-use crate::staging::FileStamp;
 pub use crate::staging::MAX_JOURNAL_FILE_BYTES;
 use crate::staging::{
-    ChunkedPrefixDigest, DirIdentity, MAX_STAGED_FILE_BYTES, RECEIPT_STORE_KIND,
+    ChunkedPrefixDigest, DirIdentity, MAX_STAGED_FILE_BYTES, RECEIPT_STORE_KIND, VerifiedEntryMeta,
     append_line_and_sync_in_verified_dir, atomic_write_raw_in_verified_dir,
-    lock_existing_store_exclusive, lock_existing_store_shared, next_generation_file_name,
-    open_and_initialize_store_root, open_regular_file_read, preflight_append_target,
-    read_bounded_from_file, read_regular_file_bounded, reclaim_orphan_temp_files_verified,
+    lock_existing_store_exclusive, lock_existing_store_shared, next_generation_file_name_verified,
+    open_and_initialize_store_root, open_regular_file_read_in_verified_dir,
+    preflight_append_target_in_verified_dir, read_bounded_from_file,
+    read_regular_file_in_verified_dir, reclaim_orphan_temp_files_verified,
+    stat_entry_exists_nofollow_in_verified_dir, stat_regular_entry_nofollow_in_verified_dir,
 };
 
 #[cfg(test)]
@@ -181,12 +182,12 @@ pub struct ReceiptJournalRotation {
 ///
 /// # Platform Durability Qualification
 ///
-/// Directory-flush crash durability (`write -> sync_all -> rename -> sync_dir`) applies on Unix
-/// (`cfg(unix)`), subject to underlying filesystem and storage-device flush semantics. On Windows
-/// (`cfg(windows)`), file payloads are flushed via `File::sync_all()` and replaced via
-/// `fs::rename`, while directory-handle `fsync` (`sync_dir` / `sync_dir_identity`) and Unix
-/// `(dev, ino)` pinning are no-ops in safe Rust stdlib; stronger Windows crash-durability
-/// guarantees require a reviewed OS-specific implementation and native crash testing.
+/// Directory-flush crash durability (`write -> sync_all -> rename -> sync_dir_identity`) applies on
+/// Unix (`cfg(unix)`), subject to underlying filesystem and storage-device flush semantics. On
+/// Windows (`cfg(windows)`), file payloads are flushed via `File::sync_all()` and replaced via
+/// `fs::rename`, while directory-handle `fsync` (`sync_dir_identity`) and Unix `(dev, ino)` pinning
+/// are no-ops in safe Rust stdlib; stronger Windows crash-durability guarantees require a reviewed
+/// OS-specific implementation and native crash testing.
 ///
 /// # Cache Invalidation and Integrity Contract
 ///
@@ -501,16 +502,21 @@ impl DurableReceiptJournal {
         &self,
         state: &mut JournalState,
     ) -> Result<(), LocalStoreError> {
-        let sealed_path = self.root.join(RECEIPTS_SEALED_INDEX_FILE);
-        if state.is_sealed_durable_at(&sealed_path)? {
+        if state.is_sealed_durable_in_dir(&self.root, &self.root_id)? {
             return Ok(());
         }
         state.invalidate_sealed_durability();
-        let Some((file, fmeta)) = open_regular_file_read(&sealed_path)? else {
+        let Some((file, fmeta)) = open_regular_file_read_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            RECEIPTS_SEALED_INDEX_FILE,
+        )?
+        else {
             return Err(LocalStoreError::CorruptedRecord(
                 "sealed receipt index disappeared during locked sync",
             ));
         };
+        let fmeta_entry = VerifiedEntryMeta::from_metadata(&fmeta);
         let raw_bytes =
             read_bounded_from_file(file, self.max_sealed_bytes).map_err(|err| match err {
                 LocalStoreError::InvalidInput(_) => LocalStoreError::CapacityExceeded(
@@ -523,17 +529,17 @@ impl DurableReceiptJournal {
             &self.root_id,
             &self.root,
             JournalFileKind::SealedIndex,
-            &fmeta,
+            fmeta_entry,
             digest.try_full_hash()?,
         )? {
-            state.sealed_synced_len = fmeta.len();
+            state.sealed_synced_len = fmeta_entry.len();
             state.sealed_digest = digest;
-            state.mark_sealed_durable(&fmeta);
-            #[cfg(any(not(unix), test))]
+            state.mark_sealed_durable(fmeta_entry);
+            #[cfg(not(unix))]
             state.set_sealed_durable_fingerprint(&raw_bytes)?;
             #[cfg(unix)]
             {
-                state.sealed_synced_stamp = Some(FileStamp::from_meta(&fmeta));
+                state.sealed_synced_stamp = Some(fmeta_entry.stamp());
             }
             return Ok(());
         }
@@ -548,21 +554,28 @@ impl DurableReceiptJournal {
             &raw_bytes,
             self.max_sealed_bytes,
         )?;
-        let sealed_meta = fs::symlink_metadata(&sealed_path)?;
+        let sealed_meta = stat_regular_entry_nofollow_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            RECEIPTS_SEALED_INDEX_FILE,
+        )?
+        .ok_or(LocalStoreError::CorruptedRecord(
+            "sealed receipt index disappeared after durable write",
+        ))?;
         state.sealed_synced_len = sealed_meta.len();
         state.sealed_digest = digest;
-        state.mark_sealed_durable(&sealed_meta);
-        #[cfg(any(not(unix), test))]
+        state.mark_sealed_durable(sealed_meta);
+        #[cfg(not(unix))]
         state.set_sealed_durable_fingerprint(&raw_bytes)?;
         #[cfg(unix)]
         {
-            state.sealed_synced_stamp = Some(FileStamp::from_meta(&sealed_meta));
+            state.sealed_synced_stamp = Some(sealed_meta.stamp());
         }
         record_shared_witness(
             &self.root_id,
             &self.root,
             JournalFileKind::SealedIndex,
-            &sealed_meta,
+            sealed_meta,
             state.sealed_digest.try_full_hash()?,
         )?;
         Ok(())
@@ -572,16 +585,21 @@ impl DurableReceiptJournal {
         &self,
         state: &mut JournalState,
     ) -> Result<(), LocalStoreError> {
-        let path = self.journal_path();
-        if state.is_active_durable_at(&path)? {
+        if state.is_active_durable_in_dir(&self.root, &self.root_id)? {
             return Ok(());
         }
         state.invalidate_active_durability();
-        let Some((file, fmeta)) = open_regular_file_read(&path)? else {
+        let Some((file, fmeta)) = open_regular_file_read_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            RECEIPTS_JOURNAL_FILE,
+        )?
+        else {
             return Err(LocalStoreError::CorruptedRecord(
                 "active receipt journal disappeared during locked sync",
             ));
         };
+        let fmeta_entry = VerifiedEntryMeta::from_metadata(&fmeta);
         let raw_bytes = read_bounded_from_file(file, self.max_bytes).map_err(|err| match err {
             LocalStoreError::InvalidInput(_) => LocalStoreError::CapacityExceeded(
                 "active receipt journal exceeds configured capacity bound",
@@ -593,17 +611,17 @@ impl DurableReceiptJournal {
             &self.root_id,
             &self.root,
             JournalFileKind::ActiveJournal,
-            &fmeta,
+            fmeta_entry,
             digest.try_full_hash()?,
         )? {
-            state.active_synced_offset = fmeta.len();
+            state.active_synced_offset = fmeta_entry.len();
             state.active_digest = digest;
-            state.mark_active_durable(&fmeta);
-            #[cfg(any(not(unix), test))]
-            state.set_active_durable_fingerprint(fmeta.len())?;
+            state.mark_active_durable(fmeta_entry);
+            #[cfg(not(unix))]
+            state.set_active_durable_fingerprint(fmeta_entry.len())?;
             #[cfg(unix)]
             {
-                state.active_synced_stamp = Some(FileStamp::from_meta(&fmeta));
+                state.active_synced_stamp = Some(fmeta_entry.stamp());
             }
             return Ok(());
         }
@@ -619,21 +637,28 @@ impl DurableReceiptJournal {
             &raw_bytes,
             self.max_bytes,
         )?;
-        let meta = fs::symlink_metadata(&path)?;
+        let meta = stat_regular_entry_nofollow_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            RECEIPTS_JOURNAL_FILE,
+        )?
+        .ok_or(LocalStoreError::CorruptedRecord(
+            "active receipt journal disappeared after durable write",
+        ))?;
         state.active_synced_offset = meta.len();
         state.active_digest = digest;
-        state.mark_active_durable(&meta);
-        #[cfg(any(not(unix), test))]
+        state.mark_active_durable(meta);
+        #[cfg(not(unix))]
         state.set_active_durable_fingerprint(meta.len())?;
         #[cfg(unix)]
         {
-            state.active_synced_stamp = Some(FileStamp::from_meta(&meta));
+            state.active_synced_stamp = Some(meta.stamp());
         }
         record_shared_witness(
             &self.root_id,
             &self.root,
             JournalFileKind::ActiveJournal,
-            &meta,
+            meta,
             state.active_digest.try_full_hash()?,
         )?;
         Ok(())
@@ -643,17 +668,19 @@ impl DurableReceiptJournal {
         &self,
         state: &mut JournalState,
     ) -> Result<(), LocalStoreError> {
-        let sealed_path = self.root.join(RECEIPTS_SEALED_INDEX_FILE);
-        match fs::symlink_metadata(&sealed_path) {
-            Ok(_) => self.ensure_sealed_durable_locked(state)?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(LocalStoreError::Io(err)),
+        if stat_entry_exists_nofollow_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            RECEIPTS_SEALED_INDEX_FILE,
+        )? {
+            self.ensure_sealed_durable_locked(state)?;
         }
-        let active_path = self.journal_path();
-        match fs::symlink_metadata(&active_path) {
-            Ok(_) => self.ensure_active_durable_locked(state)?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(LocalStoreError::Io(err)),
+        if stat_entry_exists_nofollow_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            RECEIPTS_JOURNAL_FILE,
+        )? {
+            self.ensure_active_durable_locked(state)?;
         }
         Ok(())
     }
@@ -680,8 +707,22 @@ impl DurableReceiptJournal {
         combined_sealed: Vec<ReceiptRecord>,
         sealed_bytes: &[u8],
     ) -> Result<(), LocalStoreError> {
-        let sealed_meta = fs::symlink_metadata(self.root.join(RECEIPTS_SEALED_INDEX_FILE))?;
-        let active_meta = fs::symlink_metadata(self.journal_path())?;
+        let sealed_meta = stat_regular_entry_nofollow_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            RECEIPTS_SEALED_INDEX_FILE,
+        )?
+        .ok_or(LocalStoreError::CorruptedRecord(
+            "sealed receipt index disappeared after rotation",
+        ))?;
+        let active_meta = stat_regular_entry_nofollow_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            RECEIPTS_JOURNAL_FILE,
+        )?
+        .ok_or(LocalStoreError::CorruptedRecord(
+            "active receipt journal disappeared after rotation",
+        ))?;
 
         let mut new_sealed_index = BTreeMap::new();
         let mut new_sealed_tenant_counts: BTreeMap<TenantId, usize> = BTreeMap::new();
@@ -696,21 +737,21 @@ impl DurableReceiptJournal {
         state.sealed_tenant_counts = new_sealed_tenant_counts;
         state.sealed_synced_len = sealed_meta.len();
         state.sealed_digest = ChunkedPrefixDigest::try_from_bytes(sealed_bytes)?;
-        state.mark_sealed_durable(&sealed_meta);
-        #[cfg(any(not(unix), test))]
+        state.mark_sealed_durable(sealed_meta);
+        #[cfg(not(unix))]
         state.set_sealed_durable_fingerprint(sealed_bytes)?;
         #[cfg(unix)]
         {
-            state.sealed_synced_stamp = Some(FileStamp::from_meta(&sealed_meta));
+            state.sealed_synced_stamp = Some(sealed_meta.stamp());
         }
 
         state.clear_active();
-        state.mark_active_durable(&active_meta);
-        #[cfg(any(not(unix), test))]
+        state.mark_active_durable(active_meta);
+        #[cfg(not(unix))]
         state.set_active_durable_fingerprint(active_meta.len())?;
         #[cfg(unix)]
         {
-            state.active_synced_stamp = Some(FileStamp::from_meta(&active_meta));
+            state.active_synced_stamp = Some(active_meta.stamp());
         }
         Ok(())
     }
@@ -761,9 +802,13 @@ impl DurableReceiptJournal {
             self.max_sealed_bytes,
         )?;
 
-        let active_path = self.journal_path();
-        let raw_active =
-            read_regular_file_bounded(&active_path, self.max_bytes)?.unwrap_or_default();
+        let raw_active = read_regular_file_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            RECEIPTS_JOURNAL_FILE,
+            self.max_bytes,
+        )?
+        .unwrap_or_default();
         if raw_active.is_empty() {
             return Ok(ReceiptJournalRotation {
                 archived_generation: None,
@@ -784,8 +829,10 @@ impl DurableReceiptJournal {
             ));
         }
 
-        let sealed_prev = read_regular_file_bounded(
-            &self.root.join(RECEIPTS_SEALED_INDEX_FILE),
+        let sealed_prev = read_regular_file_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            RECEIPTS_SEALED_INDEX_FILE,
             self.max_sealed_bytes,
         )?;
         let sealed_prev_bytes = sealed_prev.as_deref().unwrap_or(&[]);
@@ -794,7 +841,8 @@ impl DurableReceiptJournal {
             DOMAIN_ROTATION_WAL_SEALED_PREV_SHA256_TAG,
             sealed_prev_bytes,
         )?;
-        let generation = next_generation_file_name(&self.root, RECEIPTS_JOURNAL_FILE)?;
+        let generation =
+            next_generation_file_name_verified(&self.root, &self.root_id, RECEIPTS_JOURNAL_FILE)?;
         let generation_number = parse_rotation_generation_number(&generation)?;
         let wal = RotationWalEntry {
             generation,
@@ -870,10 +918,6 @@ impl DurableReceiptJournal {
         state.sealed_entries.is_empty() && state.active_entries.is_empty()
     }
 
-    fn journal_path(&self) -> PathBuf {
-        self.root.join(RECEIPTS_JOURNAL_FILE)
-    }
-
     fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, JournalState>, LocalStoreError> {
         self.state
             .lock()
@@ -896,7 +940,6 @@ impl DurableReceiptStore for DurableReceiptJournal {
 
     fn append_idempotent(&mut self, receipt: ReceiptRecord) -> Result<bool, Self::Error> {
         let _lock = lock_existing_store_exclusive(&self.root, RECEIPT_STORE_KIND, &self.root_id)?;
-        let path = self.journal_path();
         let mut state = self.lock_state()?;
         let _ = recover_rotation_wal_locked(
             &self.root_id,
@@ -966,10 +1009,16 @@ impl DurableReceiptStore for DurableReceiptJournal {
         let line = encode_receipt(&receipt);
         let line_len = line.len() as u64;
 
-        let was_verified = state.is_active_durable_at(&path)?;
+        let was_verified = state.is_active_durable_in_dir(&self.root, &self.root_id)?;
         state.invalidate_active_durability();
         invalidate_shared_witness(&self.root_id, &self.root, JournalFileKind::ActiveJournal)?;
-        let existing_lmeta = preflight_append_target(&path, line_len, self.max_bytes)?;
+        let existing_lmeta = preflight_append_target_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            RECEIPTS_JOURNAL_FILE,
+            line_len,
+            self.max_bytes,
+        )?;
         if existing_lmeta.is_none() || was_verified {
             append_line_and_sync_in_verified_dir(
                 &self.root,
@@ -979,8 +1028,13 @@ impl DurableReceiptStore for DurableReceiptJournal {
                 self.max_bytes,
             )?;
         } else {
-            let mut combined =
-                read_regular_file_bounded(&path, self.max_bytes)?.unwrap_or_default();
+            let mut combined = read_regular_file_in_verified_dir(
+                &self.root,
+                &self.root_id,
+                RECEIPTS_JOURNAL_FILE,
+                self.max_bytes,
+            )?
+            .unwrap_or_default();
             combined.extend_from_slice(line.as_bytes());
             let _ = atomic_write_raw_in_verified_dir(
                 &self.root,
@@ -991,21 +1045,28 @@ impl DurableReceiptStore for DurableReceiptJournal {
             )?;
         }
 
-        let meta = fs::symlink_metadata(&path)?;
+        let meta = stat_regular_entry_nofollow_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            RECEIPTS_JOURNAL_FILE,
+        )?
+        .ok_or(LocalStoreError::CorruptedRecord(
+            "active receipt journal disappeared after append",
+        ))?;
         state.active_digest.try_update(line.as_bytes())?;
         state.active_synced_offset = meta.len();
-        state.mark_active_durable(&meta);
-        #[cfg(any(not(unix), test))]
+        state.mark_active_durable(meta);
+        #[cfg(not(unix))]
         state.set_active_durable_fingerprint(meta.len())?;
         #[cfg(unix)]
         {
-            state.active_synced_stamp = Some(FileStamp::from_meta(&meta));
+            state.active_synced_stamp = Some(meta.stamp());
         }
         record_shared_witness(
             &self.root_id,
             &self.root,
             JournalFileKind::ActiveJournal,
-            &meta,
+            meta,
             state.active_digest.try_full_hash()?,
         )?;
         let idx = state.active_entries.len();
@@ -1020,14 +1081,12 @@ impl DurableReceiptStore for DurableReceiptJournal {
 
     fn contains(&self, tenant_id: &TenantId, receipt_id: &ReceiptId) -> Result<bool, Self::Error> {
         let key = (tenant_id.clone(), receipt_id.clone());
-        let sealed_path = self.root.join(RECEIPTS_SEALED_INDEX_FILE);
-        let active_path = self.journal_path();
         {
             let _shared =
                 lock_existing_store_shared(&self.root, RECEIPT_STORE_KIND, &self.root_id)?;
             let mut state = self.lock_state()?;
-            if !has_pending_rotation_wal(&self.root)?
-                && state.can_serve_read_shared(&sealed_path, &active_path)?
+            if !has_pending_rotation_wal(&self.root, &self.root_id)?
+                && state.can_serve_read_shared(&self.root, &self.root_id)?
             {
                 state.sync_from_root(
                     &self.root_id,
@@ -1035,7 +1094,7 @@ impl DurableReceiptStore for DurableReceiptJournal {
                     self.max_bytes,
                     self.max_sealed_bytes,
                 )?;
-                if state.can_serve_read_shared(&sealed_path, &active_path)? {
+                if state.can_serve_read_shared(&self.root, &self.root_id)? {
                     return Ok(state.sealed_index.contains_key(&key)
                         || state.active_index.contains_key(&key));
                 }
@@ -1061,14 +1120,12 @@ impl DurableReceiptStore for DurableReceiptJournal {
     }
 
     fn list_receipts(&self, tenant_id: &TenantId) -> Result<Vec<ReceiptRecord>, Self::Error> {
-        let sealed_path = self.root.join(RECEIPTS_SEALED_INDEX_FILE);
-        let active_path = self.journal_path();
         {
             let _shared =
                 lock_existing_store_shared(&self.root, RECEIPT_STORE_KIND, &self.root_id)?;
             let mut state = self.lock_state()?;
-            if !has_pending_rotation_wal(&self.root)?
-                && state.can_serve_read_shared(&sealed_path, &active_path)?
+            if !has_pending_rotation_wal(&self.root, &self.root_id)?
+                && state.can_serve_read_shared(&self.root, &self.root_id)?
             {
                 state.sync_from_root(
                     &self.root_id,
@@ -1076,7 +1133,7 @@ impl DurableReceiptStore for DurableReceiptJournal {
                     self.max_bytes,
                     self.max_sealed_bytes,
                 )?;
-                if state.can_serve_read_shared(&sealed_path, &active_path)? {
+                if state.can_serve_read_shared(&self.root, &self.root_id)? {
                     return Ok(state
                         .sealed_entries
                         .iter()

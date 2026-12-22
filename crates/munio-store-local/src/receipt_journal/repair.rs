@@ -10,7 +10,6 @@
 //!   metadata would be lost.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 
 use munio_contracts::ids::TenantId;
@@ -21,7 +20,8 @@ use crate::staging::{
     ChunkedPrefixDigest, DirIdentity, MAX_STAGED_FILE_BYTES, RECEIPT_STORE_KIND,
     atomic_write_raw_in_verified_dir, prepare_existing_store_for_repair,
     quarantine_corrupt_wal_bytes_in_verified_dir, quarantine_torn_tail_bytes_in_verified_dir,
-    read_regular_file_bounded, sync_dir_identity, verify_existing_plain_dir_with_identity,
+    read_regular_file_in_verified_dir, remove_file_in_verified_dir,
+    stat_regular_entry_nofollow_in_verified_dir, sync_dir_identity,
 };
 
 use super::state::{JournalState, decode_receipt, encode_receipt_list, parse_receipt_chunk_into};
@@ -60,8 +60,13 @@ impl DurableReceiptJournal {
         let mut probe = JournalState::default();
         let _ = probe.sync_sealed_from_root(&root_id, &root, max_active_bytes, max_sealed_bytes)?;
 
-        let path = root.join(RECEIPTS_JOURNAL_FILE);
-        let Some(bytes) = read_regular_file_bounded(&path, max_active_bytes)? else {
+        let Some(bytes) = read_regular_file_in_verified_dir(
+            &root,
+            &root_id,
+            RECEIPTS_JOURNAL_FILE,
+            max_active_bytes,
+        )?
+        else {
             return Ok(None);
         };
         if bytes.is_empty() || bytes.ends_with(b"\n") {
@@ -90,12 +95,16 @@ impl DurableReceiptJournal {
             tail,
             max_active_bytes,
         )?;
-        let active_meta = fs::symlink_metadata(&path)?;
+        let active_meta =
+            stat_regular_entry_nofollow_in_verified_dir(&root, &root_id, RECEIPTS_JOURNAL_FILE)?
+                .ok_or(LocalStoreError::CorruptedRecord(
+                    "active receipt journal disappeared after torn-tail repair",
+                ))?;
         record_shared_witness(
             &root_id,
             &root,
             JournalFileKind::ActiveJournal,
-            &active_meta,
+            active_meta,
             ChunkedPrefixDigest::try_from_bytes(prefix)?.try_full_hash()?,
         )?;
         Ok(Some(quarantined))
@@ -153,10 +162,11 @@ impl DurableReceiptJournal {
         validate_journal_byte_bounds(max_active_bytes, max_sealed_bytes)?;
         let root = root.as_ref().to_path_buf();
         let (root_id, _lock) = prepare_existing_store_for_repair(&root, RECEIPT_STORE_KIND)?;
-        let wal_path = root.join(ROTATION_WAL_FILE);
         let max_wal_read = max_active_bytes.max(MAX_ROTATION_WAL_BYTES);
         let Some(raw) = read_bounded_or_capacity(
-            &wal_path,
+            &root,
+            &root_id,
+            ROTATION_WAL_FILE,
             max_wal_read,
             "rotation WAL exceeds configured capacity bound",
         )?
@@ -167,7 +177,13 @@ impl DurableReceiptJournal {
             && let Ok(text) = std::str::from_utf8(&raw)
             && let Ok(wal) = decode_rotation_wal(text)
         {
-            match validate_rotation_wal_locked(&root, &wal, max_active_bytes, max_sealed_bytes) {
+            match validate_rotation_wal_locked(
+                &root,
+                &root_id,
+                &wal,
+                max_active_bytes,
+                max_sealed_bytes,
+            ) {
                 Ok(_) => {
                     return Err(LocalStoreError::InvalidInput(
                         "rotation WAL is valid and replayable; reopen or rotate_journal to recover it",
@@ -187,8 +203,7 @@ impl DurableReceiptJournal {
             &raw,
             max_wal_read,
         )?;
-        let _ = verify_existing_plain_dir_with_identity(&root, Some(&root_id))?;
-        fs::remove_file(&wal_path)?;
+        remove_file_in_verified_dir(&root, &root_id, ROTATION_WAL_FILE)?;
         sync_dir_identity(&root, &root_id)?;
         Ok(Some(raw))
     }
@@ -215,13 +230,15 @@ impl DurableReceiptJournal {
 
     fn verify_existing_sealed_index_preserved(
         root: &Path,
+        root_id: &DirIdentity,
         max_sealed_bytes: u64,
         archive_entries: &[ReceiptRecord],
         archive_index: &BTreeMap<(TenantId, ReceiptId), usize>,
     ) -> Result<(), LocalStoreError> {
-        let sealed_path = root.join(RECEIPTS_SEALED_INDEX_FILE);
         let Some(existing_bytes) = read_bounded_or_capacity(
-            &sealed_path,
+            root,
+            root_id,
+            RECEIPTS_SEALED_INDEX_FILE,
             max_sealed_bytes,
             "sealed receipt index exceeds configured capacity bound",
         )?
@@ -269,6 +286,7 @@ impl DurableReceiptJournal {
 
     fn validate_and_encode_rebuilt_sealed_index(
         root: &Path,
+        root_id: &DirIdentity,
         max_active_bytes: u64,
         max_sealed_bytes: u64,
         policy: SealedIndexRebuildPolicy,
@@ -276,6 +294,7 @@ impl DurableReceiptJournal {
         let strict_meta = policy == SealedIndexRebuildPolicy::PreserveExisting;
         let Some((archive_entries, archive_index, highest_gen)) = load_archived_generation_records(
             root,
+            root_id,
             max_active_bytes.max(max_sealed_bytes),
             strict_meta,
         )?
@@ -287,6 +306,7 @@ impl DurableReceiptJournal {
         if strict_meta {
             Self::verify_existing_sealed_index_preserved(
                 root,
+                root_id,
                 max_sealed_bytes,
                 &archive_entries,
                 &archive_index,
@@ -298,9 +318,10 @@ impl DurableReceiptJournal {
                 "rebuilt sealed receipt index exceeds configured capacity bound",
             ));
         }
-        let active_path = root.join(RECEIPTS_JOURNAL_FILE);
         if let Some(active_bytes) = read_bounded_or_capacity(
-            &active_path,
+            root,
+            root_id,
+            RECEIPTS_JOURNAL_FILE,
             max_active_bytes,
             "active receipt journal exceeds configured capacity bound",
         )? {
@@ -324,9 +345,10 @@ impl DurableReceiptJournal {
         highest_gen: u64,
         max_sealed_bytes: u64,
     ) -> Result<(), LocalStoreError> {
-        let sealed_path = root.join(RECEIPTS_SEALED_INDEX_FILE);
         if let Some(existing_bytes) = read_bounded_or_capacity(
-            &sealed_path,
+            root,
+            root_id,
+            RECEIPTS_SEALED_INDEX_FILE,
             max_sealed_bytes,
             "sealed receipt index exceeds configured capacity bound",
         )? && existing_bytes != encoded.as_bytes()
@@ -339,11 +361,12 @@ impl DurableReceiptJournal {
                 max_sealed_bytes,
             )?;
         }
-        let meta_path = root.join(RECEIPTS_GENERATIONS_META_FILE);
         let expected_meta = encode_generations_meta(highest_gen);
         let max_meta_read = max_sealed_bytes.max(MAX_GENERATIONS_META_BYTES);
         let existing_meta = read_bounded_or_capacity(
-            &meta_path,
+            root,
+            root_id,
+            RECEIPTS_GENERATIONS_META_FILE,
             max_meta_read,
             "generations metadata exceeds configured capacity bound",
         )?;
@@ -376,12 +399,16 @@ impl DurableReceiptJournal {
                 MAX_GENERATIONS_META_BYTES,
             )?;
         }
-        let sealed_meta = fs::symlink_metadata(&sealed_path)?;
+        let sealed_meta =
+            stat_regular_entry_nofollow_in_verified_dir(root, root_id, RECEIPTS_SEALED_INDEX_FILE)?
+                .ok_or(LocalStoreError::CorruptedRecord(
+                    "sealed receipt index disappeared after rebuild",
+                ))?;
         record_shared_witness(
             root_id,
             root,
             JournalFileKind::SealedIndex,
-            &sealed_meta,
+            sealed_meta,
             ChunkedPrefixDigest::try_from_bytes(encoded.as_bytes())?.try_full_hash()?,
         )?;
         Ok(())
@@ -415,10 +442,11 @@ impl DurableReceiptJournal {
         validate_journal_byte_bounds(max_active_bytes, max_sealed_bytes)?;
         let root = root.as_ref().to_path_buf();
         let (root_id, _lock) = prepare_existing_store_for_repair(&root, RECEIPT_STORE_KIND)?;
-        let wal_path = root.join(ROTATION_WAL_FILE);
         let max_wal_read = max_active_bytes.max(MAX_ROTATION_WAL_BYTES);
         let Some(raw_wal) = read_bounded_or_capacity(
-            &wal_path,
+            &root,
+            &root_id,
+            ROTATION_WAL_FILE,
             max_wal_read,
             "rotation WAL exceeds configured capacity bound",
         )?
@@ -431,7 +459,13 @@ impl DurableReceiptJournal {
             && let Ok(text) = std::str::from_utf8(&raw_wal)
             && let Ok(wal) = decode_rotation_wal(text)
         {
-            match validate_rotation_wal_locked(&root, &wal, max_active_bytes, max_sealed_bytes) {
+            match validate_rotation_wal_locked(
+                &root,
+                &root_id,
+                &wal,
+                max_active_bytes,
+                max_sealed_bytes,
+            ) {
                 Ok(_) => {
                     return Err(LocalStoreError::InvalidInput(
                         "rotation WAL is valid and replayable; reopen or rotate_journal to recover it",
@@ -443,6 +477,7 @@ impl DurableReceiptJournal {
         }
         let (encoded, rebuilt_count, highest_gen) = Self::validate_and_encode_rebuilt_sealed_index(
             &root,
+            &root_id,
             max_active_bytes,
             max_sealed_bytes,
             policy,
@@ -461,8 +496,7 @@ impl DurableReceiptJournal {
             highest_gen,
             max_sealed_bytes,
         )?;
-        let _ = verify_existing_plain_dir_with_identity(&root, Some(&root_id))?;
-        fs::remove_file(&wal_path)?;
+        remove_file_in_verified_dir(&root, &root_id, ROTATION_WAL_FILE)?;
         sync_dir_identity(&root, &root_id)?;
         Ok((raw_wal, rebuilt_count))
     }
@@ -542,13 +576,14 @@ impl DurableReceiptJournal {
         validate_journal_byte_bounds(max_active_bytes, max_sealed_bytes)?;
         let root = root.as_ref().to_path_buf();
         let (root_id, _lock) = prepare_existing_store_for_repair(&root, RECEIPT_STORE_KIND)?;
-        if has_pending_rotation_wal(&root)? {
+        if has_pending_rotation_wal(&root, &root_id)? {
             return Err(LocalStoreError::CorruptedRecord(
                 "cannot rebuild sealed receipt index while rotation WAL is present",
             ));
         }
         let (encoded, rebuilt_count, highest_gen) = Self::validate_and_encode_rebuilt_sealed_index(
             &root,
+            &root_id,
             max_active_bytes,
             max_sealed_bytes,
             policy,

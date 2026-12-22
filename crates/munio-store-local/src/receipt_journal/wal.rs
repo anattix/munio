@@ -10,7 +10,6 @@
 //!   `receipts.journal` idempotently across all intermediate crash points.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 
 use munio_contracts::digest::{
@@ -24,10 +23,11 @@ use munio_crypto::digest::try_sha256_domain;
 
 use crate::LocalStoreError;
 use crate::staging::{
-    DirIdentity, atomic_write_raw_in_verified_dir, list_contiguous_generation_files,
-    open_regular_file_read, parse_canonical_u64, parse_generation_suffix, read_bounded_from_file,
-    read_regular_file_bounded, read_regular_utf8_bounded, split_lf_lines, sync_dir_identity,
-    verify_existing_plain_dir_with_identity,
+    DirIdentity, atomic_write_raw_in_verified_dir, list_contiguous_generation_files_verified,
+    open_regular_file_read_in_verified_dir, parse_canonical_u64, parse_generation_suffix,
+    read_bounded_from_file, read_regular_utf8_in_verified_dir, remove_file_in_verified_dir,
+    split_lf_lines, stat_entry_exists_nofollow_in_verified_dir,
+    stat_regular_entry_nofollow_in_verified_dir, sync_dir_identity,
 };
 
 use super::state::{encode_receipt_list, parse_receipt_chunk_into};
@@ -113,14 +113,23 @@ pub(super) fn decode_generations_meta(raw: &str) -> Result<u64, LocalStoreError>
     Ok(highest_gen)
 }
 
-pub(super) fn has_generations_meta(root: &Path) -> Result<bool, LocalStoreError> {
-    let meta_path = root.join(RECEIPTS_GENERATIONS_META_FILE);
-    Ok(open_regular_file_read(&meta_path)?.is_some())
+pub(super) fn has_generations_meta(
+    root: &Path,
+    root_id: &DirIdentity,
+) -> Result<bool, LocalStoreError> {
+    Ok(
+        open_regular_file_read_in_verified_dir(root, root_id, RECEIPTS_GENERATIONS_META_FILE)?
+            .is_some(),
+    )
 }
 
-pub(super) fn read_generations_meta_strict(root: &Path) -> Result<Option<u64>, LocalStoreError> {
-    let meta_path = root.join(RECEIPTS_GENERATIONS_META_FILE);
-    let Some((file, _fmeta)) = open_regular_file_read(&meta_path)? else {
+pub(super) fn read_generations_meta_strict(
+    root: &Path,
+    root_id: &DirIdentity,
+) -> Result<Option<u64>, LocalStoreError> {
+    let Some((file, _fmeta)) =
+        open_regular_file_read_in_verified_dir(root, root_id, RECEIPTS_GENERATIONS_META_FILE)?
+    else {
         return Ok(None);
     };
     let bytes =
@@ -242,23 +251,30 @@ pub(super) fn decode_rotation_wal(raw: &str) -> Result<RotationWalEntry, LocalSt
     })
 }
 
-pub(super) fn has_pending_rotation_wal(root: &Path) -> Result<bool, LocalStoreError> {
-    match fs::symlink_metadata(root.join(ROTATION_WAL_FILE)) {
-        Ok(_) => Ok(true),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(LocalStoreError::Io(err)),
-    }
+pub(super) fn has_pending_rotation_wal(
+    root: &Path,
+    root_id: &DirIdentity,
+) -> Result<bool, LocalStoreError> {
+    stat_entry_exists_nofollow_in_verified_dir(root, root_id, ROTATION_WAL_FILE)
 }
 
 pub(super) fn read_bounded_or_capacity(
-    path: &Path,
+    root: &Path,
+    root_id: &DirIdentity,
+    file_name: &str,
     max_bytes: u64,
     capacity_msg: &'static str,
 ) -> Result<Option<Vec<u8>>, LocalStoreError> {
-    read_regular_file_bounded(path, max_bytes).map_err(|err| match err {
-        LocalStoreError::InvalidInput(_) => LocalStoreError::CapacityExceeded(capacity_msg),
-        other => other,
-    })
+    let Some((file, _fmeta)) = open_regular_file_read_in_verified_dir(root, root_id, file_name)?
+    else {
+        return Ok(None);
+    };
+    read_bounded_from_file(file, max_bytes)
+        .map(Some)
+        .map_err(|err| match err {
+            LocalStoreError::InvalidInput(_) => LocalStoreError::CapacityExceeded(capacity_msg),
+            other => other,
+        })
 }
 
 pub(super) struct AppliedRotation {
@@ -275,6 +291,7 @@ pub(super) struct ValidatedRotationWal {
 
 pub(super) fn validate_rotation_wal_locked(
     root: &Path,
+    root_id: &DirIdentity,
     wal: &RotationWalEntry,
     max_active_bytes: u64,
     max_sealed_bytes: u64,
@@ -290,17 +307,17 @@ pub(super) fn validate_rotation_wal_locked(
         ));
     }
 
-    let gen_path = root.join(&wal.generation);
-    let active_path = root.join(RECEIPTS_JOURNAL_FILE);
-    let sealed_path = root.join(RECEIPTS_SEALED_INDEX_FILE);
-
     let gen_bytes = read_bounded_or_capacity(
-        &gen_path,
+        root,
+        root_id,
+        &wal.generation,
         max_active_bytes,
         "active receipt journal exceeds configured capacity bound",
     )?;
     let active_bytes = read_bounded_or_capacity(
-        &active_path,
+        root,
+        root_id,
+        RECEIPTS_JOURNAL_FILE,
         max_active_bytes,
         "active receipt journal exceeds configured capacity bound",
     )?;
@@ -338,7 +355,9 @@ pub(super) fn validate_rotation_wal_locked(
         .map_err(|_| LocalStoreError::CorruptedRecord("stored file is not valid utf-8"))?;
 
     let cur_sealed = read_bounded_or_capacity(
-        &sealed_path,
+        root,
+        root_id,
+        RECEIPTS_SEALED_INDEX_FILE,
         max_sealed_bytes,
         "sealed receipt index exceeds configured capacity bound",
     )?;
@@ -459,9 +478,7 @@ pub(super) fn apply_rotation_wal_locked(
         raw_active,
         combined_sealed,
         sealed_next_bytes,
-    } = validate_rotation_wal_locked(root, wal, max_active_bytes, max_sealed_bytes)?;
-    let active_path = root.join(RECEIPTS_JOURNAL_FILE);
-    let sealed_path = root.join(RECEIPTS_SEALED_INDEX_FILE);
+    } = validate_rotation_wal_locked(root, root_id, wal, max_active_bytes, max_sealed_bytes)?;
 
     invalidate_shared_witness(root_id, root, JournalFileKind::SealedIndex)?;
     invalidate_shared_witness(root_id, root, JournalFileKind::ActiveJournal)?;
@@ -494,16 +511,22 @@ pub(super) fn apply_rotation_wal_locked(
         gen_meta_body.as_bytes(),
         MAX_GENERATIONS_META_BYTES,
     )?;
-    let _ = verify_existing_plain_dir_with_identity(root, Some(root_id))?;
-    fs::remove_file(root.join(ROTATION_WAL_FILE))?;
+    remove_file_in_verified_dir(root, root_id, ROTATION_WAL_FILE)?;
     sync_dir_identity(root, root_id)?;
-    let sealed_meta = fs::symlink_metadata(&sealed_path)?;
-    let active_meta = fs::symlink_metadata(&active_path)?;
+    let sealed_meta =
+        stat_regular_entry_nofollow_in_verified_dir(root, root_id, RECEIPTS_SEALED_INDEX_FILE)?
+            .ok_or(LocalStoreError::CorruptedRecord(
+                "sealed receipt index disappeared after rotation",
+            ))?;
+    let active_meta =
+        stat_regular_entry_nofollow_in_verified_dir(root, root_id, RECEIPTS_JOURNAL_FILE)?.ok_or(
+            LocalStoreError::CorruptedRecord("active receipt journal disappeared after rotation"),
+        )?;
     record_shared_witness(
         root_id,
         root,
         JournalFileKind::SealedIndex,
-        &sealed_meta,
+        sealed_meta,
         try_sha256_domain(
             DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG,
             &sealed_next_bytes,
@@ -513,7 +536,7 @@ pub(super) fn apply_rotation_wal_locked(
         root_id,
         root,
         JournalFileKind::ActiveJournal,
-        &active_meta,
+        active_meta,
         try_sha256_domain(DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG, b"")?,
     )?;
 
@@ -536,12 +559,14 @@ type IndexedReceipts = (
 
 pub(super) fn load_archived_generation_records(
     root: &Path,
+    root_id: &DirIdentity,
     max_archive_bytes: u64,
     strict_meta: bool,
 ) -> Result<Option<IndexedReceipts>, LocalStoreError> {
-    let generations = list_contiguous_generation_files(root, RECEIPTS_JOURNAL_FILE)?;
+    let generations =
+        list_contiguous_generation_files_verified(root, root_id, RECEIPTS_JOURNAL_FILE)?;
     if strict_meta {
-        let recorded_highest = read_generations_meta_strict(root)?;
+        let recorded_highest = read_generations_meta_strict(root, root_id)?;
         if generations.is_empty() {
             if recorded_highest.is_some() {
                 return Err(LocalStoreError::CorruptedRecord(
@@ -561,8 +586,8 @@ pub(super) fn load_archived_generation_records(
             ));
         }
     } else {
-        let meta_path = root.join(RECEIPTS_GENERATIONS_META_FILE);
-        let _ = open_regular_file_read(&meta_path)?;
+        let _ =
+            open_regular_file_read_in_verified_dir(root, root_id, RECEIPTS_GENERATIONS_META_FILE)?;
         if generations.is_empty() {
             return Ok(None);
         }
@@ -573,9 +598,10 @@ pub(super) fn load_archived_generation_records(
     let mut entries: Vec<ReceiptRecord> = Vec::new();
     let mut index: BTreeMap<(TenantId, ReceiptId), usize> = BTreeMap::new();
     for gen_name in generations {
-        let gen_path = root.join(&gen_name);
         let bytes = read_bounded_or_capacity(
-            &gen_path,
+            root,
+            root_id,
+            &gen_name,
             max_archive_bytes,
             "archived receipt generation exceeds configured capacity bound",
         )?
@@ -602,8 +628,13 @@ pub(super) fn recover_rotation_wal_locked(
     max_active_bytes: u64,
     max_sealed_bytes: u64,
 ) -> Result<Option<AppliedRotation>, LocalStoreError> {
-    let wal_path = root.join(ROTATION_WAL_FILE);
-    let Some(raw) = read_regular_utf8_bounded(&wal_path, MAX_ROTATION_WAL_BYTES)? else {
+    let Some(raw) = read_regular_utf8_in_verified_dir(
+        root,
+        root_id,
+        ROTATION_WAL_FILE,
+        MAX_ROTATION_WAL_BYTES,
+    )?
+    else {
         return Ok(None);
     };
     let wal = decode_rotation_wal(&raw)?;

@@ -3,17 +3,49 @@
 //! Isolated in a `#[cfg(windows)]` module so Windows targets compile and test the full
 //! reparse-point probe while Unix mutation-testing hosts only mutate Unix-reachable code paths.
 
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::os::windows::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
 use crate::LocalStoreError;
 use crate::staging::{
-    ProbeCleanup, TMP_FILE_SEQ, apply_safe_open_flags, check_plain_regular_file,
+    DirIdentity, TMP_FILE_SEQ, apply_safe_open_flags, check_plain_regular_file,
     is_windows_reparse_point_attr, open_regular_file_read,
 };
+
+struct ProbeCleanup {
+    link: PathBuf,
+    target: PathBuf,
+    active: bool,
+}
+
+impl ProbeCleanup {
+    fn cleanup(mut self) -> Result<(), LocalStoreError> {
+        self.active = false;
+        let link_res = match fs::remove_file(&self.link) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(LocalStoreError::Io(err)),
+        };
+        let target_res = match fs::remove_file(&self.target) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(LocalStoreError::Io(err)),
+        };
+        link_res.and(target_res)
+    }
+}
+
+impl Drop for ProbeCleanup {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.link);
+            let _ = fs::remove_file(&self.target);
+        }
+    }
+}
 
 static WINDOWS_REPARSE_VERIFIED: OnceLock<()> = OnceLock::new();
 
@@ -36,42 +68,52 @@ pub(crate) fn probe_nofollow_runtime_capability(
     let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let target = dir.join(format!(".tmp.nofollow-probe-target.{pid}.{seq}"));
     let link = dir.join(format!(".tmp.nofollow-probe-link.{pid}.{seq}"));
-    let _cleanup = ProbeCleanup {
+    let cleanup = ProbeCleanup {
         link: link.clone(),
         target: target.clone(),
+        active: true,
     };
 
-    let target_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&target)?;
-    let target_meta = target_file.metadata()?;
-    check_plain_regular_file(&target_meta)?;
-    drop(target_file);
+    let probe_res = (|| -> Result<WindowsReparseProbeOutcome, LocalStoreError> {
+        let target_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)?;
+        let target_meta = target_file.metadata()?;
+        check_plain_regular_file(&target_meta)?;
+        drop(target_file);
 
-    const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
-    match std::os::windows::fs::symlink_file(&target, &link) {
-        Ok(()) => {
-            let mut opts = OpenOptions::new();
-            opts.read(true);
-            let link_file = apply_safe_open_flags(&mut opts).open(&link)?;
-            let link_meta = link_file.metadata()?;
-            if !is_windows_reparse_point_attr(link_meta.file_attributes()) {
-                return Err(LocalStoreError::InvalidInput(
-                    "platform reparse-point open capability check failed",
-                ));
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+        match std::os::windows::fs::symlink_file(&target, &link) {
+            Ok(()) => {
+                let mut opts = OpenOptions::new();
+                opts.read(true);
+                let link_file = apply_safe_open_flags(&mut opts).open(&link)?;
+                let link_meta = link_file.metadata()?;
+                if !is_windows_reparse_point_attr(link_meta.file_attributes()) {
+                    return Err(LocalStoreError::InvalidInput(
+                        "platform reparse-point open capability check failed",
+                    ));
+                }
+                if open_regular_file_read(&link).is_ok() {
+                    return Err(LocalStoreError::InvalidInput(
+                        "platform reparse-point rejection check failed",
+                    ));
+                }
+                Ok(WindowsReparseProbeOutcome::VerifiedSymlinkRejection)
             }
-            if open_regular_file_read(&link).is_ok() {
-                return Err(LocalStoreError::InvalidInput(
-                    "platform reparse-point rejection check failed",
-                ));
+            Err(err) if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
+                Ok(WindowsReparseProbeOutcome::PrivilegeNotHeld)
             }
-            Ok(WindowsReparseProbeOutcome::VerifiedSymlinkRejection)
+            Err(err) => Err(LocalStoreError::Io(err)),
         }
-        Err(err) if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
-            Ok(WindowsReparseProbeOutcome::PrivilegeNotHeld)
-        }
-        Err(err) => Err(LocalStoreError::Io(err)),
+    })();
+
+    let cleanup_res = cleanup.cleanup();
+    match (probe_res, cleanup_res) {
+        (Ok(outcome), Ok(())) => Ok(outcome),
+        (Err(err), _) => Err(err),
+        (Ok(_), Err(err)) => Err(err),
     }
 }
 
@@ -84,7 +126,10 @@ pub(crate) fn probe_nofollow_runtime_capability(
 /// `FILE_ATTRIBUTE_REPARSE_POINT` detects it, failing closed on any mismatch. When symlink
 /// creation is denied (`ERROR_PRIVILEGE_NOT_HELD`), verifies that plain regular files are not
 /// misclassified as reparse points.
-pub(crate) fn verify_nofollow_runtime_capability(dir: &Path) -> Result<(), LocalStoreError> {
+pub(crate) fn verify_nofollow_runtime_capability(
+    dir: &Path,
+    _expected_dir_id: &DirIdentity,
+) -> Result<(), LocalStoreError> {
     if WINDOWS_REPARSE_VERIFIED.get().is_some() {
         return Ok(());
     }
@@ -126,7 +171,8 @@ mod tests {
                 "CI runner with MUNIO_REQUIRE_WINDOWS_SYMLINK_PROBE=1 must verify live Windows file-symlink rejection"
             );
         }
-        verify_nofollow_runtime_capability(&dir)?;
+        let dir_id = crate::staging::capture_dir_identity(&dir)?;
+        verify_nofollow_runtime_capability(&dir, &dir_id)?;
 
         // Confirm `apply_safe_open_flags` opens regular files and classifies their attributes as
         // non-reparse, while `is_windows_reparse_point_attr` flags the reparse bit.

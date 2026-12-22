@@ -23,7 +23,6 @@ mod repair;
 mod wal;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -42,10 +41,10 @@ use crate::staging::{
     ChunkedPrefixDigest, DirIdentity, ExclusiveDirLock, FLOOR_STORE_KIND, MAX_STAGED_FILE_BYTES,
     SharedDirLock, atomic_write_raw_in_verified_dir, ensure_confined_subdir_durable,
     hash_file_prefix, is_munio_orphan_temp_name, lock_existing_store_exclusive,
-    lock_existing_store_shared, open_and_initialize_store_root, open_regular_file_read,
-    preflight_append_target, read_bounded_from_file, read_regular_utf8_bounded,
-    read_regular_utf8_in_verified_dir, reclaim_orphan_temp_files_verified, split_lf_lines,
-    verify_existing_plain_dir_with_identity,
+    lock_existing_store_shared, open_and_initialize_store_root,
+    open_regular_file_read_in_verified_dir, preflight_append_target_in_verified_dir,
+    read_bounded_from_file, read_dir_entry_names_verified, read_regular_utf8_in_verified_dir,
+    reclaim_orphan_temp_files_verified, split_lf_lines, verify_existing_plain_dir_with_identity,
 };
 
 use compaction::read_floor_generations_meta;
@@ -452,7 +451,7 @@ fn derive_max_floor_tenants(
 /// lock contention as absence of a persisted floor checkpoint.
 ///
 /// Directory-flush crash durability applies on Unix (subject to underlying filesystem flush
-/// guarantees); on Windows, directory-handle flushes (`sync_dir`) are no-ops and stronger
+/// guarantees); on Windows, directory-handle flushes (`sync_dir_identity`) are no-ops and stronger
 /// power-loss rename guarantees require a reviewed OS-specific implementation and native crash
 /// testing.
 ///
@@ -522,8 +521,13 @@ impl LocalFloorStore {
             floor_cache: Mutex::new(FloorJournalCache::default()),
         };
         store.recover_wal_locked()?;
-        let _ = read_floor_generations_meta(&store.root, FLOORS_GENERATIONS_META_FILE)?;
-        let _ = read_floor_generations_meta(&store.root, PENDING_GENERATIONS_META_FILE)?;
+        let _ =
+            read_floor_generations_meta(&store.root, &store.root_id, FLOORS_GENERATIONS_META_FILE)?;
+        let _ = read_floor_generations_meta(
+            &store.root,
+            &store.root_id,
+            PENDING_GENERATIONS_META_FILE,
+        )?;
         let journal = store.read_journal_unlocked()?;
         let active_floors = store.read_all_active_floors_unlocked()?;
         verify_floors_and_journal_consistent(&active_floors, &journal)?;
@@ -740,18 +744,6 @@ impl LocalFloorStore {
         Ok(lock)
     }
 
-    fn journal_path(&self) -> PathBuf {
-        self.root.join(FLOORS_JOURNAL_FILE)
-    }
-
-    fn pending_journal_path(&self) -> PathBuf {
-        self.root.join(PENDING_JOURNAL_FILE)
-    }
-
-    fn wal_path(&self) -> PathBuf {
-        self.root.join(COMMIT_WAL_FILE)
-    }
-
     fn lock_pending_durability(
         &self,
     ) -> Result<std::sync::MutexGuard<'_, PendingDurability>, LocalStoreError> {
@@ -793,7 +785,9 @@ impl LocalFloorStore {
         cache.clear();
         #[cfg(test)]
         crate::staging::fault_injection::maybe_fail_floor_cache_refresh()?;
-        let Some((file, fmeta)) = open_regular_file_read(&self.journal_path())? else {
+        let Some((file, fmeta)) =
+            open_regular_file_read_in_verified_dir(&self.root, &self.root_id, FLOORS_JOURNAL_FILE)?
+        else {
             return Ok(());
         };
         let file_len = fmeta.len();
@@ -827,7 +821,9 @@ impl LocalFloorStore {
         {
             cache.last_sync_bytes_read = 0;
         }
-        let Some((mut file, fmeta)) = open_regular_file_read(&self.journal_path())? else {
+        let Some((mut file, fmeta)) =
+            open_regular_file_read_in_verified_dir(&self.root, &self.root_id, FLOORS_JOURNAL_FILE)?
+        else {
             cache.clear();
             return Ok(None);
         };
@@ -1033,11 +1029,9 @@ impl LocalFloorStore {
     ) -> Result<BTreeMap<TenantId, FloorCheckpoint>, LocalStoreError> {
         let floors_dir = self.floors_dir();
         self.verify_floors_dir_locked()?;
-        let entries = fs::read_dir(&floors_dir)?;
+        let entries = read_dir_entry_names_verified(&floors_dir, &self.floors_id)?;
         let mut active = BTreeMap::new();
-        for entry in entries {
-            let entry = entry?;
-            let name = entry.file_name();
+        for name in entries {
             let Some(name_str) = name.to_str() else {
                 return Err(LocalStoreError::CorruptedRecord(
                     "non-utf8 entry in floors directory",
@@ -1066,7 +1060,13 @@ impl LocalFloorStore {
     }
 
     fn read_journal_unlocked(&self) -> Result<Vec<FloorCheckpoint>, LocalStoreError> {
-        let Some(raw) = read_regular_utf8_bounded(&self.journal_path(), self.max_bytes)? else {
+        let Some(raw) = read_regular_utf8_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            FLOORS_JOURNAL_FILE,
+            self.max_bytes,
+        )?
+        else {
             return Ok(Vec::new());
         };
         parse_floor_journal_lines(&raw)
@@ -1153,15 +1153,21 @@ impl LocalFloorStore {
         self.ensure_pending_durable_locked(&pending_entries)?;
 
         let encoded = encode_checkpoint(&next);
-        if let Err(err) =
-            preflight_append_target(&self.journal_path(), encoded.len() as u64, self.max_bytes)
-        {
+        if let Err(err) = preflight_append_target_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            FLOORS_JOURNAL_FILE,
+            encoded.len() as u64,
+            self.max_bytes,
+        ) {
             if matches!(err, LocalStoreError::CapacityExceeded(_)) {
                 let status = self.compute_journal_status_locked()?;
                 if status.reclaimable_bytes > 0 {
                     let _ = self.compact_floor_journal_locked(true)?;
-                    let _ = preflight_append_target(
-                        &self.journal_path(),
+                    let _ = preflight_append_target_in_verified_dir(
+                        &self.root,
+                        &self.root_id,
+                        FLOORS_JOURNAL_FILE,
                         encoded.len() as u64,
                         self.max_bytes,
                     )?;

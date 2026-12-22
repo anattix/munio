@@ -23,7 +23,7 @@
 //!   combined corrupt-WAL-plus-rebuild, and policy-controlled sealed-index rebuild repair APIs
 //!   ([`receipt_journal::SealedIndexRebuildPolicy`]).
 //! - [`staging::LocalStagingStore`]: confined atomic staged file store (`write -> sync_all ->
-//!   rename -> sync_dir`) with pinned root directory identity and store-kind re-validation and
+//!   rename -> sync_dir_identity`) with pinned root directory identity and store-kind re-validation and
 //!   OS-backed shared (`File::try_lock_shared`) and exclusive (`File::try_lock`) directory locks
 //!   that automatically release on abrupt process termination.
 //!
@@ -35,13 +35,17 @@
 //!   `ELOOP`, walk and flush the canonicalized same-filesystem ancestor chain bottom-up via
 //!   `File::sync_all` (stopping at mount boundaries), and pin the store root (and `floors/`
 //!   subdirectory for floor stores) via open `O_NOFOLLOW | O_NONBLOCK` directory descriptors.
-//!   Once a directory identity is pinned, all steady-state and initialization-in-root directory
-//!   flushes (`sync_dir_identity`) sync that pinned descriptor directly rather than reopening the
-//!   path; only pre-pinning initialization ancestor flushes (`sync_dir`) open directories by path
-//!   with `O_NOFOLLOW | O_NONBLOCK` and directory-type validation. Newly created Unix store
-//!   directories are created with mode `0o700` and newly created mutable, temporary, marker, lock,
-//!   journal, archive, and quarantine files are created with mode `0o600` (masked by process
-//!   umask); file opens use `O_NOFOLLOW | O_NONBLOCK`; file-identity checks
+//!   Every pinned store directory—whether newly created or pre-existing—is validated to be owned
+//!   by the effective user with owner-only permissions (`(mode & 0o077) == 0`). Once a directory
+//!   identity is pinned, steady-state and initialization directory flushes (`sync_dir_identity`
+//!   and descriptor-relative `openat("..")` ancestor walks), directory enumeration
+//!   (`read_dir_entry_names_verified`), and child-entry operations (staging reads and writes,
+//!   renames, unlinks, subdirectory creation, lock files, marker writes, and orphan reclamation)
+//!   execute relative to pinned directory descriptors (`openat`, `renameat`, `unlinkat`, `mkdirat`,
+//!   `statat`, `Dir::read_from`) rather than reopening by path. Newly
+//!   created Unix store directories are created with mode `0o700` and newly created mutable,
+//!   temporary, marker, lock, journal, archive, and quarantine files are created with mode `0o600`
+//!   (masked by process umask); file opens use `O_NOFOLLOW | O_NONBLOCK`; file-identity checks
 //!   verify `(dev, ino)` equality between `symlink_metadata` and open file descriptors (as well as
 //!   active journal prefix continuity); verified in-process handles share content-bound durability
 //!   witnesses keyed by directory identity so peer handles reuse verified files without inode
@@ -62,12 +66,13 @@
 //!   content change invalidates the witness; cross-handle peer growth falls back to a full
 //!   verified reload rather than Unix incremental tail sync). Write-and-seek append handles open
 //!   with `FILE_SHARE_READ` to block concurrent writers and delete/rename replacement while active.
-//!   However, directory-handle `fsync` (`sync_dir` / `sync_dir_identity`) and Unix `(dev, ino)`
-//!   inode identity checks are no-ops in `#![forbid(unsafe_code)]` Rust stdlib, so directory-flush
-//!   rename power-loss durability is **not** guaranteed on Windows and stronger Windows durability
-//!   requires a reviewed OS-specific implementation and native crash testing. This accepted
-//!   platform boundary is explicitly tracked under
-//!   `windows-pure-std-local-store-durability-and-identity` in `governance/exceptions.toml`.
+//!   However, directory-handle `fsync` (`sync_dir_identity`), Unix `(dev, ino)`
+//!   inode identity checks, descriptor-relative child operations, and owner-only ACL enforcement
+//!   are unavailable in `#![forbid(unsafe_code)]` Rust stdlib on Windows, so directory-flush
+//!   rename power-loss durability and descriptor-relative custody confinement are **not**
+//!   guaranteed on Windows and require a reviewed OS-specific implementation and native crash
+//!   testing. This accepted platform boundary is explicitly tracked
+//!   under `windows-pure-std-local-store-durability-and-identity` in `governance/exceptions.toml`.
 //! - **Other targets:** unsupported targets fail to compile rather than silently dropping
 //!   no-follow or non-blocking open semantics.
 //!
@@ -95,8 +100,10 @@
 //!   staging files, journals, sealed indexes, generation archives, WAL files, and quarantine
 //!   artifacts) with Unix mode `0o600`. Munio intentionally never calls `chmod` on pre-existing
 //!   directories or unrelated ancestor paths; when an operator pre-provisions an existing store
-//!   root directory before opening a store, the operator is responsible for provisioning it with
-//!   owner-only `0o700` permissions and restricting access to its parent directories.
+//!   root directory before opening a store, Munio enforces at pin time that the root is owned by
+//!   the effective user with owner-only permissions (`(mode & 0o077) == 0`) and fails closed
+//!   with `LocalStoreError::PermissionDenied` otherwise. The operator remains responsible for
+//!   restricting access to parent directories.
 //!
 //! # CI Platform Verification Scope
 //!
@@ -124,6 +131,8 @@ pub mod error;
 pub mod floor_store;
 pub mod receipt_journal;
 pub mod staging;
+#[cfg(not(unix))]
+mod staging_portable;
 #[cfg(windows)]
 mod windows_probe;
 

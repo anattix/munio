@@ -15,6 +15,8 @@ use crate::hygiene::unquote_toml_string;
 const PRIMARY_LINUX_TARGET: &str = "x86_64-unknown-linux-gnu";
 const PRIMARY_LINUX_RUNNER: &str = "ubuntu-24.04";
 const COVERAGE_CHECK_JOB: &str = "coverage-check";
+const KANI_PROOFS_JOB: &str = "kani-proofs";
+const MAX_KANI_PROOFS_TIMEOUT_MINUTES: u32 = 120;
 const MUTATION_PLAN_JOB: &str = "mutation-plan";
 const MUTATION_SHARDS_JOB: &str = "mutation-shards";
 const MUTATION_SHARDS_IF_EXPR: &str = "needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''";
@@ -493,6 +495,7 @@ fn step_runs_native_nextest_suite(step: &WorkflowStep) -> bool {
     lines
         == [
             "set -euo pipefail",
+            "cargo fetch --locked",
             "cargo nextest run --workspace --locked --profile ci",
             "cargo nextest run --workspace --all-features --locked --profile ci",
         ]
@@ -555,6 +558,30 @@ fn step_installs_pinned_llvm_cov(step: &WorkflowStep, llvm_cov_version: &str) ->
         ]
 }
 
+fn step_installs_pinned_kani(step: &WorkflowStep, kani_version: &str) -> bool {
+    if !step.env.is_empty() {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    lines
+        == [
+            format!("cargo install --locked kani-verifier@{kani_version}"),
+            "cargo kani setup".to_owned(),
+        ]
+}
+
+fn step_runs_primary_kani_gate(step: &WorkflowStep) -> bool {
+    if !step.env.is_empty() {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    lines == ["cargo xtask verify-kani"]
+}
+
 fn step_runs_primary_coverage_gate(step: &WorkflowStep) -> bool {
     if !step.env.is_empty() {
         return false;
@@ -562,7 +589,12 @@ fn step_runs_primary_coverage_gate(step: &WorkflowStep) -> bool {
     let Some(lines) = step_clean_shell_lines(step, false) else {
         return false;
     };
-    lines == ["cargo xtask verify-coverage"]
+    lines
+        == [
+            "set -euo pipefail",
+            "cargo fetch --locked",
+            "cargo xtask verify-coverage",
+        ]
 }
 
 fn step_installs_pinned_mutants(step: &WorkflowStep, mutants_version: &str) -> bool {
@@ -599,9 +631,51 @@ fn step_runs_primary_mutation_shard(step: &WorkflowStep) -> bool {
     lines
         == [
             "set -euo pipefail",
+            "cargo fetch --locked",
             "plan_file=\"${RUNNER_TEMP}/mutation-plan.json\"",
             "printf '%s\\n' \"${PLAN_JSON}\" > \"${plan_file}\"",
             "cargo xtask verify-mutants --plan-file \"${plan_file}\" --expected-plan-digest \"${PLAN_DIGEST}\" --shard \"${MUTANT_SHARD}\"",
+        ]
+}
+
+fn step_fetches_all_locked_dependencies(step: &WorkflowStep) -> bool {
+    if !step.env.is_empty() {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    lines == ["cargo fetch --locked"]
+}
+
+fn step_runs_umask_nextest_suite(step: &WorkflowStep) -> bool {
+    if !step.env.is_empty() {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    lines
+        == [
+            "umask 0002",
+            "cargo nextest run --workspace --locked --profile ci",
+        ]
+}
+
+fn step_runs_unix_cross_target_check(step: &WorkflowStep) -> bool {
+    if step.env.len() != 1 || step.env.get("RUSTFLAGS").map(String::as_str) != Some("-D warnings") {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    lines
+        == [
+            "rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd",
+            "cargo check -p munio-store-local --all-targets --locked --target aarch64-unknown-linux-gnu",
+            "cargo check -p munio-store-local --all-targets --all-features --locked --target aarch64-unknown-linux-gnu",
+            "cargo check -p munio-store-local --all-targets --locked --target x86_64-unknown-freebsd",
+            "cargo check -p munio-store-local --all-targets --all-features --locked --target x86_64-unknown-freebsd",
         ]
 }
 
@@ -689,20 +763,38 @@ fn validate_primary_linux_executor_job(
         return false;
     }
     let mut saw_install = false;
+    let mut fetch_count: usize = 0;
+    let mut saw_fetch_before_nextest = false;
+    let mut unix_cross_check_count: usize = 0;
     let mut saw_nextest = false;
+    let mut umask_nextest_count: usize = 0;
     let mut saw_doctest = false;
     for step in remaining {
         if step_installs_pinned_nextest(step, nextest_version, false) {
             saw_install = true;
+        } else if step_fetches_all_locked_dependencies(step) {
+            fetch_count = fetch_count.saturating_add(1);
+            if !saw_nextest {
+                saw_fetch_before_nextest = true;
+            }
+        } else if step_runs_unix_cross_target_check(step) {
+            unix_cross_check_count = unix_cross_check_count.saturating_add(1);
         } else if saw_install && step_runs_primary_nextest_suite(step) {
             saw_nextest = true;
+        } else if saw_install && step_runs_umask_nextest_suite(step) {
+            umask_nextest_count = umask_nextest_count.saturating_add(1);
         } else if step_runs_primary_doctests(step) {
             saw_doctest = true;
         } else if !step_is_allowed_primary_linux_auxiliary_step(step, contract) {
             return false;
         }
     }
-    saw_nextest && saw_doctest
+    saw_nextest
+        && saw_doctest
+        && fetch_count == 1
+        && saw_fetch_before_nextest
+        && unix_cross_check_count == 1
+        && umask_nextest_count == 1
 }
 
 fn validate_primary_coverage_job(
@@ -731,6 +823,36 @@ fn validate_primary_coverage_job(
         && step_is_exact_pre_cargo_action(pre_cargo, pre_cargo_action)
         && step_installs_pinned_llvm_cov(install_cov, llvm_cov_version)
         && step_runs_primary_coverage_gate(run_cov)
+}
+
+fn validate_primary_kani_proofs_job(
+    job: &WorkflowJob,
+    primary_runner: &str,
+    pre_cargo_action: &str,
+    kani_version: &str,
+) -> bool {
+    if job.if_expr.is_some()
+        || is_failure_suppressed_flag(job.continue_on_error.as_deref())
+        || !job_has_read_only_permissions(job)
+        || !job
+            .timeout_minutes
+            .is_some_and(|mins| mins <= MAX_KANI_PROOFS_TIMEOUT_MINUTES)
+        || !job.env.is_empty()
+        || !job.needs.is_empty()
+        || job.strategy_fail_fast.is_some()
+        || job.has_matrix_include
+        || !job.matrix_axes.is_empty()
+        || job.runs_on.as_deref() != Some(primary_runner)
+    {
+        return false;
+    }
+    let [checkout, pre_cargo, install_kani, run_kani] = job.steps.as_slice() else {
+        return false;
+    };
+    step_is_pinned_checkout(checkout, None)
+        && step_is_exact_pre_cargo_action(pre_cargo, pre_cargo_action)
+        && step_installs_pinned_kani(install_kani, kani_version)
+        && step_runs_primary_kani_gate(run_kani)
 }
 
 fn validate_primary_mutation_shards_job(
@@ -822,7 +944,7 @@ fn validate_native_matrix_job(
 /// Bind `ci/matrix.toml` active native targets, metadata semantics (`feature_profile` and
 /// `activation_consumer`), `rust-toolchain.toml`, and `ci/tools.lock.toml` pins to
 /// `.github/workflows/ci.yml` (`rust-governance-linux`, `coverage-check`, `mutation-shards`,
-/// `native-platform-tests`, and the `Governance & Rust Checks` aggregate job).
+/// `kani-proofs`, `native-platform-tests`, and the `Governance & Rust Checks` aggregate job).
 pub(crate) fn validate_ci_matrix_bindings(
     gates_toml: &str,
     matrix_toml: &str,
@@ -841,6 +963,7 @@ pub(crate) fn validate_ci_matrix_bindings(
         extract_pinned_active_tool_version(tools_lock_toml, "tools.cargo-llvm-cov")?;
     let mutants_version =
         extract_pinned_active_tool_version(tools_lock_toml, "tools.cargo-mutants")?;
+    let kani_version = extract_pinned_active_tool_version(tools_lock_toml, "tools.kani-verifier")?;
     let targets = parse_ci_matrix(matrix_toml)?;
     let governed_packages = collect_governed_packages(gates_toml);
 
@@ -891,6 +1014,7 @@ pub(crate) fn validate_ci_matrix_bindings(
     let mut aggregate_job: Option<WorkflowJob> = None;
     let mut coverage_job: Option<WorkflowJob> = None;
     let mut mutation_shards_job: Option<WorkflowJob> = None;
+    let mut kani_proofs_job: Option<WorkflowJob> = None;
     for (job_id, job, job_err) in parse_workflow_jobs_raw(ci_yml, JobParseMode::AllJobsEnvAudit)? {
         if job_id == contract.executor_job {
             if let Some(err) = job_err {
@@ -917,6 +1041,11 @@ pub(crate) fn validate_ci_matrix_bindings(
                 return Err(err);
             }
             mutation_shards_job = Some(job);
+        } else if job_id == KANI_PROOFS_JOB {
+            if let Some(err) = job_err {
+                return Err(err);
+            }
+            kani_proofs_job = Some(job);
         }
     }
 
@@ -950,6 +1079,16 @@ pub(crate) fn validate_ci_matrix_bindings(
         &primary.host_runner,
         &contract.pre_cargo_action,
         &mutants_version,
+    ) {
+        return Err("ci-matrix-job-drift".to_owned());
+    }
+    let kani_proofs_job =
+        kani_proofs_job.ok_or_else(|| "missing-ci-matrix-primary-tool-job".to_owned())?;
+    if !validate_primary_kani_proofs_job(
+        &kani_proofs_job,
+        &primary.host_runner,
+        &contract.pre_cargo_action,
+        &kani_version,
     ) {
         return Err("ci-matrix-job-drift".to_owned());
     }
@@ -1018,6 +1157,10 @@ active = true
 
 [tools.cargo-mutants]
 version = \"27.1.0\"
+active = true
+
+[tools.kani-verifier]
+version = \"0.68.0\"
 active = true
 ";
 
@@ -1102,10 +1245,25 @@ jobs:
         uses: ./.github/actions/verify-cargo-config
       - name: Install pinned cargo-nextest
         run: cargo install --locked cargo-nextest@0.9.152
+      - name: Fetch locked dependencies for all targets
+        run: cargo fetch --locked
+      - name: Unix cross-target check
+        env:
+          RUSTFLAGS: \"-D warnings\"
+        run: |
+          rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd
+          cargo check -p munio-store-local --all-targets --locked --target aarch64-unknown-linux-gnu
+          cargo check -p munio-store-local --all-targets --all-features --locked --target aarch64-unknown-linux-gnu
+          cargo check -p munio-store-local --all-targets --locked --target x86_64-unknown-freebsd
+          cargo check -p munio-store-local --all-targets --all-features --locked --target x86_64-unknown-freebsd
       - name: Nextest suite (CI profile)
         run: |
           cargo nextest run --workspace --locked --profile ci
           cargo nextest run --workspace --all-features --locked --profile ci
+      - name: Nextest suite under umask 0002 (CI profile)
+        run: |
+          umask 0002
+          cargo nextest run --workspace --locked --profile ci
       - name: Doc tests
         run: |
           cargo test --workspace --doc --locked
@@ -1126,7 +1284,10 @@ jobs:
           rustup component add llvm-tools-preview
           cargo install --locked cargo-llvm-cov@0.9.2
       - name: Enforce per-file coverage floors
-        run: cargo xtask verify-coverage
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          cargo xtask verify-coverage
   mutation-shards:
     needs: [mutation-plan]
     if: needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''
@@ -1154,12 +1315,31 @@ jobs:
           PLAN_JSON: ${{ needs.mutation-plan.outputs.plan_json }}
         run: |
           set -euo pipefail
+          cargo fetch --locked
           plan_file=\"${RUNNER_TEMP}/mutation-plan.json\"
           printf '%s\\n' \"${PLAN_JSON}\" > \"${plan_file}\"
           cargo xtask verify-mutants \\
             --plan-file \"${plan_file}\" \\
             --expected-plan-digest \"${PLAN_DIGEST}\" \\
             --shard \"${MUTANT_SHARD}\"
+  kani-proofs:
+    name: Bounded Kani Formal Verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout immutable revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Validate repository Cargo configuration before invoking Cargo
+        uses: ./.github/actions/verify-cargo-config
+      - name: Install and initialize pinned kani-verifier
+        run: |
+          cargo install --locked kani-verifier@0.68.0
+          cargo kani setup
+      - name: Execute bounded Kani proof harnesses
+        run: cargo xtask verify-kani
   native-platform-tests:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
@@ -1207,6 +1387,7 @@ jobs:
           MUNIO_REQUIRE_WINDOWS_SYMLINK_PROBE: \"1\"
         run: |
           set -euo pipefail
+          cargo fetch --locked
           cargo nextest run --workspace --locked --profile ci
           cargo nextest run --workspace --all-features --locked --profile ci
       - name: Doc tests
@@ -1740,6 +1921,16 @@ jobs:
                 SAMPLE_GATES,
                 SAMPLE_MATRIX,
                 SAMPLE_TOOLS_LOCK,
+                &SAMPLE_CI.replace("  kani-proofs:\n", "  other-kani:\n"),
+                "1.100.1",
+            ),
+            Err("missing-ci-matrix-primary-tool-job".to_owned())
+        );
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                SAMPLE_GATES,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
                 &SAMPLE_CI.replace("  native-platform-tests:\n", "  other-matrix:\n"),
                 "1.100.1",
             ),
@@ -1764,6 +1955,11 @@ jobs:
             SAMPLE_CI.replacen(
                 "  mutation-shards:\n    needs: [mutation-plan]\n",
                 "  mutation-shards:\n    needs: [mutation-plan]\n    bogus: 1\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n",
+                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n    bogus: 1\n",
                 1,
             ),
             SAMPLE_CI.replace(
@@ -1856,11 +2052,17 @@ jobs:
                 "      - name: Install pinned cargo-nextest\n        shell: sh\n        run: cargo install --locked cargo-nextest@0.9.152\n",
                 1,
             ),
-            SAMPLE_CI.replacen(
-                "      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n",
-                "      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n",
-                1,
-            ),
+            SAMPLE_CI
+                .replacen(
+                    "      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n",
+                    "",
+                    1,
+                )
+                .replacen(
+                    "      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n",
+                    "      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n",
+                    1,
+                ),
             SAMPLE_CI.replacen(
                 "          cargo nextest run --workspace --locked --profile ci\n",
                 "          cargo nextest run --workspace --locked --profile ci || true\n",
@@ -1891,11 +2093,17 @@ jobs:
                 "      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n",
                 1,
             ),
-            SAMPLE_CI.replacen(
-                "      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n",
-                "      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n",
-                1,
-            ),
+            SAMPLE_CI
+                .replacen(
+                    "      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n",
+                    "",
+                    1,
+                )
+                .replacen(
+                    "      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n",
+                    "      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n",
+                    1,
+                ),
             SAMPLE_CI.replacen(
                 "      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n",
                 "",
@@ -1944,15 +2152,15 @@ jobs:
                 "      - name: Install LLVM tools and pinned coverage runner\n        env:\n          EXTRA: \"1\"\n        run: |\n",
             ),
             SAMPLE_CI.replace(
-                "        run: cargo xtask verify-coverage\n",
-                "        run: cargo xtask verify-coverage || true\n",
+                "          cargo xtask verify-coverage\n",
+                "          cargo xtask verify-coverage || true\n",
             ),
             SAMPLE_CI.replace(
-                "      - name: Enforce per-file coverage floors\n        run: cargo xtask verify-coverage\n",
-                "      - name: Enforce per-file coverage floors\n        env:\n          EXTRA: \"1\"\n        run: cargo xtask verify-coverage\n",
+                "      - name: Enforce per-file coverage floors\n        run: |\n",
+                "      - name: Enforce per-file coverage floors\n        env:\n          EXTRA: \"1\"\n        run: |\n",
             ),
             SAMPLE_CI.replace(
-                "      - name: Enforce per-file coverage floors\n        run: cargo xtask verify-coverage\n",
+                "      - name: Enforce per-file coverage floors\n        run: |\n          set -euo pipefail\n          cargo fetch --locked\n          cargo xtask verify-coverage\n",
                 "",
             ),
             SAMPLE_CI.replace(
@@ -1980,13 +2188,15 @@ jobs:
                 "  mutation-shards:\n",
                 "  mutation-shards:\n    permissions: write-all\n",
             ),
-            SAMPLE_CI.replace(
+            SAMPLE_CI.replacen(
                 "    timeout-minutes: 120\n",
                 "",
+                1,
             ),
-            SAMPLE_CI.replace(
+            SAMPLE_CI.replacen(
                 "    timeout-minutes: 120\n",
                 "    timeout-minutes: 121\n",
+                1,
             ),
             SAMPLE_CI.replace(
                 "  mutation-shards:\n",
@@ -2054,6 +2264,72 @@ jobs:
             ),
             SAMPLE_CI.replace(
                 "      - name: Install pinned mutation runner\n        run: cargo install --locked cargo-mutants@27.1.0\n",
+                "",
+            ),
+            // Primary `kani-proofs` job & step drift.
+            SAMPLE_CI.replace(
+                "  kani-proofs:\n",
+                "  kani-proofs:\n    if: false\n",
+            ),
+            SAMPLE_CI.replace(
+                "  kani-proofs:\n",
+                "  kani-proofs:\n    continue-on-error: true\n",
+            ),
+            SAMPLE_CI.replace(
+                "  kani-proofs:\n",
+                "  kani-proofs:\n    permissions: write-all\n",
+            ),
+            SAMPLE_CI.replace(
+                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n    runs-on: ubuntu-24.04\n    timeout-minutes: 120\n",
+                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n    runs-on: ubuntu-24.04\n",
+            ),
+            SAMPLE_CI.replace(
+                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n    runs-on: ubuntu-24.04\n    timeout-minutes: 120\n",
+                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n    runs-on: ubuntu-24.04\n    timeout-minutes: 121\n",
+            ),
+            SAMPLE_CI.replace(
+                "  kani-proofs:\n",
+                "  kani-proofs:\n    env:\n      EXTRA: \"1\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "  kani-proofs:\n",
+                "  kani-proofs:\n    needs: [rust-governance-linux]\n",
+            ),
+            SAMPLE_CI.replace(
+                "  kani-proofs:\n",
+                "  kani-proofs:\n    strategy:\n      fail-fast: false\n",
+            ),
+            SAMPLE_CI.replace(
+                "  kani-proofs:\n",
+                "  kani-proofs:\n    strategy:\n      matrix:\n        include:\n          - target: a\n",
+            ),
+            SAMPLE_CI.replace(
+                "  kani-proofs:\n",
+                "  kani-proofs:\n    strategy:\n      matrix:\n        os: [ubuntu-24.04]\n",
+            ),
+            SAMPLE_CI.replace(
+                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n    runs-on: ubuntu-24.04\n",
+                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n    runs-on: ubuntu-22.04\n",
+            ),
+            SAMPLE_CI.replace("kani-verifier@0.68.0", "kani-verifier@0.99.0"),
+            SAMPLE_CI.replace(
+                "          cargo install --locked kani-verifier@0.68.0\n          cargo kani setup\n",
+                "          cargo install --locked kani-verifier@0.68.0\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Install and initialize pinned kani-verifier\n        run: |\n",
+                "      - name: Install and initialize pinned kani-verifier\n        env:\n          EXTRA: \"1\"\n        run: |\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Execute bounded Kani proof harnesses\n        run: cargo xtask verify-kani\n",
+                "      - name: Execute bounded Kani proof harnesses\n        run: cargo xtask verify-kani || true\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Execute bounded Kani proof harnesses\n        run: cargo xtask verify-kani\n",
+                "      - name: Execute bounded Kani proof harnesses\n        env:\n          EXTRA: \"1\"\n        run: cargo xtask verify-kani\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Execute bounded Kani proof harnesses\n        run: cargo xtask verify-kani\n",
                 "",
             ),
             // Native matrix job & step drift.
@@ -2178,6 +2454,10 @@ jobs:
                 "",
             ),
         ] {
+            assert_ne!(
+                bad_ci, SAMPLE_CI,
+                "negative CI fixture mutation unexpectedly matched SAMPLE_CI unchanged"
+            );
             assert_eq!(
                 validate_ci_matrix_bindings(
                     SAMPLE_GATES,
@@ -2370,6 +2650,7 @@ jobs:
             )]),
             run: Some(
                 "set -euo pipefail\n\
+                 cargo fetch --locked\n\
                  cargo nextest run --workspace --locked --profile ci\n\
                  cargo nextest run --workspace --all-features --locked --profile ci\n"
                     .to_owned(),
@@ -2638,8 +2919,122 @@ jobs:
                 ));
             }
 
+            // Required dedicated primary-Linux steps (all-target locked fetch, umask 0002 nextest,
+            // and aarch64/FreeBSD cross-target checks) match their dedicated validators exactly.
+            assert!(step_fetches_all_locked_dependencies(&make_shell_step(
+                "cargo fetch --locked",
+                &[]
+            )));
+            assert!(!step_fetches_all_locked_dependencies(&make_shell_step(
+                "cargo fetch --locked --target x86_64-unknown-linux-gnu",
+                &[]
+            )));
+            assert!(!step_fetches_all_locked_dependencies(&make_shell_step(
+                "cargo fetch --locked",
+                &[("EXTRA", "1")]
+            )));
+            assert!(step_runs_umask_nextest_suite(&make_shell_step(
+                "umask 0002\n\
+                 cargo nextest run --workspace --locked --profile ci",
+                &[]
+            )));
+            assert!(!step_runs_umask_nextest_suite(&make_shell_step(
+                "umask 0022\n\
+                 cargo nextest run --workspace --locked --profile ci",
+                &[]
+            )));
+            assert!(!step_runs_umask_nextest_suite(&make_shell_step(
+                "umask 0002\n\
+                 cargo nextest run --workspace --locked --profile ci",
+                &[("EXTRA", "1")]
+            )));
+            assert!(step_runs_unix_cross_target_check(&make_shell_step(
+                "rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n\
+                 cargo check -p munio-store-local --all-targets --locked --target aarch64-unknown-linux-gnu\n\
+                 cargo check -p munio-store-local --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n\
+                 cargo check -p munio-store-local --all-targets --locked --target x86_64-unknown-freebsd\n\
+                 cargo check -p munio-store-local --all-targets --all-features --locked --target x86_64-unknown-freebsd",
+                &[("RUSTFLAGS", "-D warnings")]
+            )));
+            assert!(!step_runs_unix_cross_target_check(&make_shell_step(
+                "rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n\
+                 cargo check -p munio-store-local --all-targets --locked --target aarch64-unknown-linux-gnu\n\
+                 cargo check -p munio-store-local --all-targets --locked --target x86_64-unknown-freebsd",
+                &[("RUSTFLAGS", "-D warnings")]
+            )));
+            assert!(!step_runs_unix_cross_target_check(&make_shell_step(
+                "rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n\
+                 cargo check -p munio-store-local --all-targets --locked --target aarch64-unknown-linux-gnu\n\
+                 cargo check -p munio-store-local --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n\
+                 cargo check -p munio-store-local --all-targets --locked --target x86_64-unknown-freebsd\n\
+                 cargo check -p munio-store-local --all-targets --all-features --locked --target x86_64-unknown-freebsd",
+                &[]
+            )));
+            assert!(!step_runs_unix_cross_target_check(&make_shell_step(
+                "rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n\
+                 cargo check -p munio-store-local --all-targets --locked --target aarch64-unknown-linux-gnu\n\
+                 cargo check -p munio-store-local --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n\
+                 cargo check -p munio-store-local --all-targets --locked --target x86_64-unknown-freebsd\n\
+                 cargo check -p munio-store-local --all-targets --all-features --locked --target x86_64-unknown-freebsd",
+                &[("RUSTFLAGS", "-D warnings"), ("EXTRA", "1")]
+            )));
+            assert!(!step_runs_unix_cross_target_check(&make_shell_step(
+                "rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n\
+                 cargo check -p munio-store-local --all-targets --locked --target aarch64-unknown-linux-gnu\n\
+                 cargo check -p munio-store-local --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n\
+                 cargo check -p munio-store-local --all-targets --locked --target x86_64-unknown-freebsd\n\
+                 cargo check -p munio-store-local --all-targets --all-features --locked --target x86_64-unknown-freebsd",
+                &[("RUSTFLAGS", "-A warnings")]
+            )));
+
+            // Dropping, duplicating, or reordering required primary-Linux steps fails closed.
+            for drifted_ci in [
+                SAMPLE_CI.replace(
+                    "      - name: Fetch locked dependencies for all targets\n        run: cargo fetch --locked\n",
+                    "",
+                ),
+                SAMPLE_CI.replace(
+                    "      - name: Fetch locked dependencies for all targets\n        run: cargo fetch --locked\n",
+                    "      - name: Fetch locked dependencies for all targets\n        run: cargo fetch --locked\n      - name: Fetch duplicate\n        run: cargo fetch --locked\n",
+                ),
+                SAMPLE_CI
+                    .replace(
+                        "      - name: Fetch locked dependencies for all targets\n        run: cargo fetch --locked\n",
+                        "",
+                    )
+                    .replace(
+                        "      - name: Doc tests\n",
+                        "      - name: Fetch late\n        run: cargo fetch --locked\n      - name: Doc tests\n",
+                    ),
+                SAMPLE_CI.replace(
+                    "      - name: Unix cross-target check\n        env:\n          RUSTFLAGS: \"-D warnings\"\n        run: |\n          rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n          cargo check -p munio-store-local --all-targets --locked --target aarch64-unknown-linux-gnu\n          cargo check -p munio-store-local --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n          cargo check -p munio-store-local --all-targets --locked --target x86_64-unknown-freebsd\n          cargo check -p munio-store-local --all-targets --all-features --locked --target x86_64-unknown-freebsd\n",
+                    "",
+                ),
+                SAMPLE_CI.replace(
+                    "      - name: Nextest suite under umask 0002 (CI profile)\n        run: |\n          umask 0002\n          cargo nextest run --workspace --locked --profile ci\n",
+                    "",
+                ),
+            ] {
+                assert_ne!(drifted_ci, SAMPLE_CI);
+                assert_eq!(
+                    validate_ci_matrix_bindings(
+                        SAMPLE_GATES,
+                        SAMPLE_MATRIX,
+                        SAMPLE_TOOLS_LOCK,
+                        &drifted_ci,
+                        "1.100.1",
+                    ),
+                    Err("ci-matrix-job-drift".to_owned())
+                );
+            }
+
             for invalid_aux in [
                 make_shell_step("echo ok", &[]),
+                make_shell_step(
+                    "umask 0022\n\
+                     cargo nextest run --workspace --locked --profile ci",
+                    &[],
+                ),
                 make_shell_step("cargo fmt --all -- --check", &[("EXTRA", "1")]),
                 make_shell_step(
                     "cargo doc --workspace --no-deps --locked\n\

@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::fs;
 use std::io::{Seek, SeekFrom, Write};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,6 +12,8 @@ use munio_kernel::KernelError;
 use munio_kernel::trust::AdvanceOutcome;
 
 use super::*;
+#[cfg(unix)]
+use crate::staging::FileStamp;
 use crate::staging::{fault_injection, hash_file_prefix};
 use crate::{ExclusiveDirLock, LocalFloorStore, LocalStagingStore, SharedDirLock};
 
@@ -472,26 +475,26 @@ fn staging_store_and_error_display_cover_all_variants() -> Result<(), LocalStore
     let m_snap = fs::symlink_metadata(dir.join("snapshot_01.bin"))?;
     let m_bounded = fs::symlink_metadata(&bounded_log)?;
     let m_subdir = fs::symlink_metadata(dir.join("subdir"))?;
-    crate::staging::verify_same_regular_file(&m_snap, &m_snap)?;
-    assert!(matches!(
-        crate::staging::verify_same_regular_file(&m_snap, &m_subdir),
-        Err(LocalStoreError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        crate::staging::verify_same_regular_file(&m_subdir, &m_snap),
-        Err(LocalStoreError::InvalidInput(_))
-    ));
-    assert!(!crate::staging::is_windows_reparse_point_attr(0));
-    assert!(!crate::staging::is_windows_reparse_point_attr(0x0080));
-    assert!(crate::staging::is_windows_reparse_point_attr(0x0400));
-    assert!(crate::staging::is_windows_reparse_point_attr(0x0420));
-    #[cfg(unix)]
-    assert!(matches!(
-        crate::staging::verify_same_regular_file(&m_snap, &m_bounded),
-        Err(LocalStoreError::InvalidInput(_))
-    ));
     #[cfg(not(unix))]
-    let _ = m_bounded;
+    {
+        crate::staging_portable::verify_same_regular_file(&m_snap, &m_snap)?;
+        assert!(matches!(
+            crate::staging_portable::verify_same_regular_file(&m_snap, &m_subdir),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            crate::staging_portable::verify_same_regular_file(&m_subdir, &m_snap),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+    }
+    #[cfg(windows)]
+    {
+        assert!(!crate::staging::is_windows_reparse_point_attr(0));
+        assert!(!crate::staging::is_windows_reparse_point_attr(0x0080));
+        assert!(crate::staging::is_windows_reparse_point_attr(0x0400));
+        assert!(crate::staging::is_windows_reparse_point_attr(0x0420));
+    }
+    let _ = (&m_snap, &m_bounded, &m_subdir);
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(dir.join("snapshot_01.bin"), dir.join("link.bin"))?;
@@ -505,17 +508,28 @@ fn staging_store_and_error_display_cover_all_variants() -> Result<(), LocalStore
         ));
     }
     assert_eq!(crate::staging::MAX_STAGED_FILE_BYTES, 16_777_216);
+    let dir_id = crate::staging::capture_dir_identity(&dir)?;
     let payload_len = b"payload-bytes".len() as u64;
     assert_eq!(
-        crate::staging::read_regular_file_bounded(&dir.join("snapshot_01.bin"), payload_len)?,
+        crate::staging::read_regular_file_in_verified_dir(
+            &dir,
+            &dir_id,
+            "snapshot_01.bin",
+            payload_len
+        )?,
         Some(b"payload-bytes".to_vec())
     );
     assert!(matches!(
-        crate::staging::read_regular_file_bounded(&dir.join("snapshot_01.bin"), payload_len - 1),
+        crate::staging::read_regular_file_in_verified_dir(
+            &dir,
+            &dir_id,
+            "snapshot_01.bin",
+            payload_len - 1
+        ),
         Err(LocalStoreError::InvalidInput(_))
     ));
     assert!(matches!(
-        crate::staging::read_regular_file_bounded(&dir.join("snapshot_01.bin"), 4),
+        crate::staging::read_regular_file_in_verified_dir(&dir, &dir_id, "snapshot_01.bin", 4),
         Err(LocalStoreError::InvalidInput(_))
     ));
 
@@ -532,10 +546,10 @@ fn staging_store_and_error_display_cover_all_variants() -> Result<(), LocalStore
         );
     }
 
-    // `read_regular_utf8_bounded` rejects invalid UTF-8 bytes fail-closed.
+    // `read_regular_utf8_in_verified_dir` rejects invalid UTF-8 bytes fail-closed.
     fs::write(dir.join("invalid-utf8.bin"), [0xff, 0xfe])?;
     assert!(matches!(
-        crate::staging::read_regular_utf8_bounded(&dir.join("invalid-utf8.bin"), 64),
+        crate::staging::read_regular_utf8_in_verified_dir(&dir, &dir_id, "invalid-utf8.bin", 64),
         Err(LocalStoreError::CorruptedRecord(_))
     ));
 
@@ -554,7 +568,7 @@ fn staging_store_and_error_display_cover_all_variants() -> Result<(), LocalStore
 
     // Legacy directory without `.munio-store-kind` containing conflicting layout entry fails closed.
     let legacy_dir = temp_dir("legacy-conflict");
-    fs::create_dir_all(&legacy_dir)?;
+    crate::staging::test_create_dir_all_owner_only(&legacy_dir)?;
     fs::write(legacy_dir.join("receipts.journal"), b"")?;
     assert!(matches!(
         LocalStagingStore::open(&legacy_dir),
@@ -567,6 +581,7 @@ fn staging_store_and_error_display_cover_all_variants() -> Result<(), LocalStore
 
     // `ExclusiveDirLock::acquire` rejects non-regular `.munio.lock` (directory or symlink).
     let bad_lock_dir = temp_dir("bad-lock");
+    crate::staging::test_create_dir_all_owner_only(&bad_lock_dir)?;
     fs::create_dir_all(bad_lock_dir.join(".munio.lock"))?;
     assert!(matches!(
         ExclusiveDirLock::acquire(&bad_lock_dir),
@@ -626,49 +641,16 @@ fn staging_store_and_error_display_cover_all_variants() -> Result<(), LocalStore
         assert!(!format!("{err}").is_empty());
     }
 
-    // `plan_dirs_to_sync` and `create_dir_all_synced` handle empty, relative, existing, and
-    // nested directories and fail on regular files colliding with directory paths.
-    assert!(crate::staging::plan_dirs_to_sync(Path::new(""), |_| false).is_empty());
-    assert!(crate::staging::plan_dirs_to_sync(Path::new("existing/dir"), |_| true).is_empty());
-    assert_eq!(
-        crate::staging::plan_dirs_to_sync(Path::new("root/a/b"), |p| p == Path::new("root")),
-        vec![
-            PathBuf::from("root/a/b"),
-            PathBuf::from("root/a"),
-            PathBuf::from("root"),
-        ]
-    );
-    assert_eq!(
-        crate::staging::plan_dirs_to_sync(Path::new("rel/child"), |_| false),
-        vec![
-            PathBuf::from("rel/child"),
-            PathBuf::from("rel"),
-            PathBuf::from("."),
-        ]
-    );
-    assert_eq!(
-        crate::staging::plan_dirs_to_sync(Path::new("relative-store"), |_| false),
-        vec![PathBuf::from("relative-store"), PathBuf::from(".")]
-    );
     assert_eq!(
         crate::staging::parent_dir_for_sync(Path::new("bare.journal")),
         Some(Path::new("."))
     );
-    crate::staging::create_dir_all_synced(Path::new(""))?;
-    let nested_dir = dir.join("nested").join("leaf");
-    crate::staging::create_dir_all_synced(&nested_dir)?;
-    assert!(nested_dir.is_dir());
-    crate::staging::create_dir_all_synced(&nested_dir)?;
-    assert!(matches!(
-        crate::staging::create_dir_all_synced(&dir.join("snapshot_01.bin")),
-        Err(LocalStoreError::Io(_))
-    ));
 
     // Torn-tail quarantine never overwrites pre-existing quarantine artifacts (even across
     // PID/sequence reuse) and leaves the journal untouched if allocation is exhausted.
     let q_dir = temp_dir("quarantine-collision");
     let q_journal = q_dir.join("receipts.journal");
-    fs::create_dir_all(&q_dir)?;
+    crate::staging::test_create_dir_all_owner_only(&q_dir)?;
     fs::write(&q_journal, b"ok-prefix\ntorn-bytes")?;
     let existing_q = q_dir.join(format!("receipts.journal.torn.{}.0", std::process::id()));
     fs::write(&existing_q, b"prior-evidence-do-not-overwrite")?;
@@ -749,7 +731,10 @@ fn fault_injection_durability_barriers_for_receipt_idempotent_retry_and_reopen()
     fault_injection::fail_next_file_syncs(1);
     assert!(matches!(
         journal.append_idempotent(r1.clone()),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::AppendSyncUncertain {
+            stage: "file_sync",
+            ..
+        })
     ));
     assert!(dir.join(RECEIPTS_JOURNAL_FILE).exists());
 
@@ -757,7 +742,7 @@ fn fault_injection_durability_barriers_for_receipt_idempotent_retry_and_reopen()
     fault_injection::fail_next_dir_syncs(1);
     assert!(matches!(
         journal.append_idempotent(r1.clone()),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::PostRenameSyncUncertain { .. })
     ));
 
     // Same-handle retry once I/O succeeds performs a validated atomic rewrite + file & dir sync.
@@ -772,7 +757,10 @@ fn fault_injection_durability_barriers_for_receipt_idempotent_retry_and_reopen()
     fault_injection::fail_next_file_syncs(1);
     assert!(matches!(
         journal.append_idempotent(r2.clone()),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::AppendSyncUncertain {
+            stage: "file_sync",
+            ..
+        })
     ));
     // `contains` and `list_receipts` on the same handle must NOT claim `r2` is durably stored
     // while file or directory syncs are still failing.
@@ -784,7 +772,7 @@ fn fault_injection_durability_barriers_for_receipt_idempotent_retry_and_reopen()
     fault_injection::fail_next_dir_syncs(1);
     assert!(matches!(
         journal.list_receipts(&t),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::PostRenameSyncUncertain { .. })
     ));
     // Fresh handle after failed sync also enforces durability on `contains`, `list_receipts`,
     // and `append_idempotent`.
@@ -812,7 +800,7 @@ fn fault_injection_durability_barriers_for_receipt_idempotent_retry_and_reopen()
     fault_injection::fail_next_dir_syncs(1);
     assert!(matches!(
         reopened_for_list.list_receipts(&t),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::PostRenameSyncUncertain { .. })
     ));
     fault_injection::reset_counts();
     assert_eq!(reopened_for_list.list_receipts(&t)?.len(), 2);
@@ -918,7 +906,10 @@ fn fault_injection_durability_barriers_for_receipt_idempotent_retry_and_reopen()
     fault_injection::fail_next_file_syncs(1);
     assert!(matches!(
         reopened.append_idempotent(r4_fail),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::AppendSyncUncertain {
+            stage: "file_sync",
+            ..
+        })
     ));
     fault_injection::reset_counts();
     assert!(!reopened.append_idempotent(r1.clone())?);
@@ -933,7 +924,7 @@ fn fault_injection_durability_barriers_for_receipt_idempotent_retry_and_reopen()
     fault_injection::fail_next_dir_syncs(1);
     assert!(matches!(
         reopened_sealed_read.contains(&t, &rid("rcpt-eio-1")),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::PostRenameSyncUncertain { .. })
     ));
     fault_injection::reset_counts();
     assert!(reopened_sealed_read.contains(&t, &rid("rcpt-eio-1"))?);
@@ -959,7 +950,7 @@ fn fault_injection_durability_barriers_for_receipt_idempotent_retry_and_reopen()
     fault_injection::fail_next_dir_syncs(1);
     assert!(matches!(
         reopened_sealed.append_idempotent(r1.clone()),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::PostRenameSyncUncertain { .. })
     ));
     fault_injection::reset_counts();
     assert!(!reopened_sealed.append_idempotent(r1)?);
@@ -1526,21 +1517,22 @@ fn windows_open_flags_reject_reparse_points() -> Result<(), LocalStoreError> {
 #[test]
 fn unix_open_flags_reject_symlinks_and_fifos_without_blocking() -> Result<(), LocalStoreError> {
     let dir = temp_dir("unix-open-flags");
-    fs::create_dir_all(&dir)?;
+    crate::staging::test_create_dir_all_owner_only(&dir)?;
 
     // Symlink planted at `.munio.lock` pointing at a regular file is rejected.
     let target = dir.join("target.txt");
     fs::write(&target, b"ok")?;
     let sym_lock_dir = dir.join("sym-lock");
-    fs::create_dir_all(&sym_lock_dir)?;
+    crate::staging::test_create_dir_all_owner_only(&sym_lock_dir)?;
     std::os::unix::fs::symlink(&target, sym_lock_dir.join(".munio.lock"))?;
     assert!(matches!(
         ExclusiveDirLock::acquire(&sym_lock_dir),
         Err(LocalStoreError::InvalidInput(_))
     ));
 
-    // Direct `apply_safe_open_flags` + `open_regular_file_read` reject symlinks via kernel
-    // `O_NOFOLLOW` (`UNIX_ELOOP_ERRNO` -> `InvalidInput`) and map missing paths to `Io`.
+    // Direct `apply_safe_open_flags` + `open_regular_file_read_in_verified_dir` reject symlinks
+    // via kernel `O_NOFOLLOW` (`UNIX_ELOOP_ERRNO` -> `InvalidInput`) and map missing paths cleanly.
+    let dir_id = crate::staging::capture_dir_identity(&dir)?;
     let sym_file = dir.join("sym-file.txt");
     std::os::unix::fs::symlink(&target, &sym_file)?;
     let mut raw_opts = fs::OpenOptions::new();
@@ -1551,12 +1543,19 @@ fn unix_open_flags_reject_symlinks_and_fifos_without_blocking() -> Result<(), Lo
         Err(ref err) if err.raw_os_error() == Some(crate::staging::UNIX_ELOOP_ERRNO)
     ));
     assert!(matches!(
-        crate::staging::open_regular_file_read(&sym_file),
+        crate::staging::open_regular_file_read_in_verified_dir(&dir, &dir_id, "sym-file.txt"),
         Err(LocalStoreError::InvalidInput(_))
     ));
-    assert!(crate::staging::open_regular_file_read(&dir.join("missing.txt"))?.is_none());
+    assert!(
+        crate::staging::open_regular_file_read_in_verified_dir(&dir, &dir_id, "missing.txt")?
+            .is_none()
+    );
     assert!(matches!(
-        crate::staging::open_regular_file_read(&target.join("not-a-dir")),
+        crate::staging::open_regular_file_read_in_verified_dir(
+            &dir,
+            &dir_id,
+            "target.txt/not-a-dir"
+        ),
         Err(LocalStoreError::Io(_))
     ));
 
@@ -1598,23 +1597,35 @@ fn unix_open_flags_reject_symlinks_and_fifos_without_blocking() -> Result<(), Lo
     let mkfifo_status = Command::new("mkfifo").arg(&fifo_path).status()?;
     assert!(mkfifo_status.success(), "mkfifo must succeed on Unix");
 
-    let fifo_for_open = fifo_path.clone();
+    let dir_for_open = dir.clone();
+    let dir_id_for_open = dir_id.clone();
     assert!(matches!(
         run_bounded_fifo_check(move || {
-            crate::staging::open_regular_file_read(&fifo_for_open).map(|opt| opt.is_some())
+            crate::staging::open_regular_file_read_in_verified_dir(
+                &dir_for_open,
+                &dir_id_for_open,
+                "pipe.fifo",
+            )
+            .map(|opt| opt.is_some())
         }),
         Err(LocalStoreError::InvalidInput(_))
     ));
-    let fifo_for_read = fifo_path.clone();
+    let dir_for_read = dir.clone();
+    let dir_id_for_read = dir_id;
     assert!(matches!(
         run_bounded_fifo_check(move || {
-            crate::staging::read_regular_file_bounded(&fifo_for_read, 1024)
+            crate::staging::read_regular_file_in_verified_dir(
+                &dir_for_read,
+                &dir_id_for_read,
+                "pipe.fifo",
+                1024,
+            )
         }),
         Err(LocalStoreError::InvalidInput(_))
     ));
 
     let fifo_lock_dir = dir.join("fifo-lock");
-    fs::create_dir_all(&fifo_lock_dir)?;
+    crate::staging::test_create_dir_all_owner_only(&fifo_lock_dir)?;
     let fifo_lock = fifo_lock_dir.join(".munio.lock");
     let mkfifo_lock_status = Command::new("mkfifo").arg(&fifo_lock).status()?;
     assert!(
@@ -1837,7 +1848,62 @@ fn nested_store_root_retries_directory_sync_after_process_restart() -> Result<()
     let t = tenant("d3")?;
     assert!(reopened.contains(&t, &rid("rcpt-retry-dir"))?);
 
-    // Same-process `ensure_dir_durable` deterministically syncs canonical ancestors bottom-up.
+    // Same-process ancestor sync deterministically flushes canonical ancestors bottom-up.
+    #[cfg(unix)]
+    {
+        let _guard = fault_injection::arm();
+        fault_injection::reset_counts();
+        let _reopened_for_sync = DurableReceiptJournal::open(&nested_root)?;
+        let synced = fault_injection::synced_dirs();
+        let expected_prefix = [
+            fs::canonicalize(&nested_root)?,
+            fs::canonicalize(&nested_b)?,
+            fs::canonicalize(&nested_a)?,
+            fs::canonicalize(&base)?,
+        ];
+        assert!(synced.starts_with(&expected_prefix));
+
+        let root_id = crate::staging::capture_dir_identity(&nested_root)?;
+        let probe_file = nested_root.join("preflight.txt");
+        assert!(
+            crate::staging::open_regular_file_read_in_verified_dir(
+                &nested_root,
+                &root_id,
+                "preflight.txt",
+            )?
+            .is_none()
+        );
+        fs::write(&probe_file, b"ok\n")?;
+        assert!(
+            crate::staging::open_regular_file_read_in_verified_dir(
+                &nested_root,
+                &root_id,
+                "preflight.txt",
+            )?
+            .is_some()
+        );
+        assert!(matches!(
+            crate::staging::open_regular_file_read_in_verified_dir(
+                &nested_root,
+                &root_id,
+                "preflight.txt/not-a-dir",
+            ),
+            Err(LocalStoreError::Io(_))
+        ));
+        fs::create_dir(nested_root.join("probe-subdir"))?;
+        assert!(matches!(
+            crate::staging::open_regular_file_read_in_verified_dir(
+                &nested_root,
+                &root_id,
+                "probe-subdir",
+            ),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        fs::remove_dir(nested_root.join("probe-subdir"))?;
+        fs::remove_file(&probe_file)?;
+    }
+
+    #[cfg(not(unix))]
     {
         let _guard = fault_injection::arm();
         fault_injection::reset_counts();
@@ -1850,26 +1916,28 @@ fn nested_store_root_retries_directory_sync_after_process_restart() -> Result<()
             fs::canonicalize(&base)?,
         ];
         assert!(synced.starts_with(&expected_prefix));
+
+        // Verify `preflight_open_regular_file_read` handles absent files, regular files,
+        // non-`NotFound` OS errors (`ENOTDIR`), and non-regular entries fail-closed.
+        let probe_file = nested_root.join("preflight.txt");
+        assert!(crate::staging_portable::preflight_open_regular_file_read(&probe_file)?.is_none());
+        fs::write(&probe_file, b"ok\n")?;
+        assert!(crate::staging_portable::preflight_open_regular_file_read(&probe_file)?.is_some());
+        assert!(matches!(
+            crate::staging_portable::preflight_open_regular_file_read(
+                &probe_file.join("not-a-dir")
+            ),
+            Err(LocalStoreError::Io(_))
+        ));
+        assert!(matches!(
+            crate::staging_portable::preflight_open_regular_file_read(&nested_root),
+            Err(LocalStoreError::InvalidInput(_))
+        ));
+        fs::remove_file(&probe_file)?;
+
+        // Empty path is a safe no-op for `ensure_dir_durable`.
+        crate::staging::ensure_dir_durable(Path::new(""))?;
     }
-
-    // Verify `preflight_open_regular_file_read` handles absent files, regular files,
-    // non-`NotFound` OS errors (`ENOTDIR`), and non-regular entries fail-closed.
-    let probe_file = nested_root.join("preflight.txt");
-    assert!(crate::staging::preflight_open_regular_file_read(&probe_file)?.is_none());
-    fs::write(&probe_file, b"ok\n")?;
-    assert!(crate::staging::preflight_open_regular_file_read(&probe_file)?.is_some());
-    assert!(matches!(
-        crate::staging::preflight_open_regular_file_read(&probe_file.join("not-a-dir")),
-        Err(LocalStoreError::Io(_))
-    ));
-    assert!(matches!(
-        crate::staging::preflight_open_regular_file_read(&nested_root),
-        Err(LocalStoreError::InvalidInput(_))
-    ));
-    fs::remove_file(&probe_file)?;
-
-    // Empty path is a safe no-op for `ensure_dir_durable`.
-    crate::staging::ensure_dir_durable(Path::new(""))?;
 
     let _ = fs::remove_dir_all(&base);
     Ok(())
@@ -2166,7 +2234,10 @@ fn failed_append_recovery_survives_intervening_successful_append_and_preserves_r
     fault_injection::fail_next_file_syncs(1);
     assert!(matches!(
         journal.append_idempotent(r_a.clone()),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::AppendSyncUncertain {
+            stage: "file_sync",
+            ..
+        })
     ));
 
     // 2. Intervening successful append B MUST rewrite the validated raw prefix (including
@@ -2212,7 +2283,10 @@ fn failed_append_recovery_survives_intervening_successful_append_and_preserves_r
     fault_injection::fail_next_file_syncs(2);
     assert!(matches!(
         journal.append_idempotent(r_d.clone()),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::AppendSyncUncertain {
+            stage: "file_sync",
+            ..
+        })
     ));
     assert!(matches!(
         journal.append_idempotent(r_e.clone()),
@@ -2246,6 +2320,7 @@ fn receipt_sync_failure_recovery_enforces_fresh_inode_across_reopen_and_second_h
     let r5 = sample_receipt_for(&t, "rcpt-5", 6, 0x60);
 
     let active_path = dir.join(RECEIPTS_JOURNAL_FILE);
+    #[cfg(unix)]
     let sealed_path = dir.join(RECEIPTS_SEALED_INDEX_FILE);
     let mut h1 = DurableReceiptJournal::open(&dir)?;
     let seed_raw = format!("{}{}", encode_receipt(&r0), encode_receipt(&r0));
@@ -2266,7 +2341,10 @@ fn receipt_sync_failure_recovery_enforces_fresh_inode_across_reopen_and_second_h
     fault_injection::fail_next_file_syncs(1);
     assert!(matches!(
         h1.append_idempotent(r1.clone()),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::AppendSyncUncertain {
+            stage: "file_sync",
+            ..
+        })
     ));
     let expected1 = format!("{seed_raw}{}", encode_receipt(&r1));
     drop(h1);
@@ -2287,7 +2365,10 @@ fn receipt_sync_failure_recovery_enforces_fresh_inode_across_reopen_and_second_h
     fault_injection::fail_next_file_syncs(1);
     assert!(matches!(
         h_reopen.append_idempotent(r2.clone()),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::AppendSyncUncertain {
+            stage: "file_sync",
+            ..
+        })
     ));
     let expected2 = format!("{expected1}{}", encode_receipt(&r2));
     assert_eq!(h_second.list_receipts(&t)?.len(), 3);
@@ -2350,12 +2431,16 @@ fn receipt_sync_failure_recovery_enforces_fresh_inode_across_reopen_and_second_h
     assert!(h_sealed_reopen.contains(&t, &rid("rcpt-5"))?);
     {
         let mut st = h_sealed_reopen.lock_state_for_test();
-        assert!(st.is_sealed_durable_at(&sealed_path)?);
-        assert!(st.is_active_durable_at(&active_path)?);
-        assert!(!st.is_sealed_durable_at(&dir.join("missing.sealed.index"))?);
-        assert!(!st.is_active_durable_at(&dir.join("missing.active.journal"))?);
+        assert!(st.is_sealed_durable_in_dir(&dir, &h_sealed_reopen.root_id)?);
+        assert!(st.is_active_durable_in_dir(&dir, &h_sealed_reopen.root_id)?);
+        let empty_dir = temp_dir("receipt-durability-empty");
+        crate::staging::test_create_dir_all_owner_only(&empty_dir)?;
+        let empty_id = crate::staging::capture_dir_identity(&empty_dir)?;
+        assert!(!st.is_sealed_durable_in_dir(&empty_dir, &empty_id)?);
+        assert!(!st.is_active_durable_in_dir(&empty_dir, &empty_id)?);
+        let _ = fs::remove_dir_all(&empty_dir);
         st.invalidate_sealed_durability();
-        assert!(!st.is_sealed_durable_at(&sealed_path)?);
+        assert!(!st.is_sealed_durable_in_dir(&dir, &h_sealed_reopen.root_id)?);
     }
 
     let _ = fs::remove_dir_all(&dir);
@@ -2434,7 +2519,7 @@ fn non_empty_directory_init_rejection_and_strict_orphan_temp_reclamation()
         let floor_dir = temp_dir(&format!("non-empty-floor-{label}"));
         let receipt_dir = temp_dir(&format!("non-empty-receipt-{label}"));
         for d in [&staging_dir, &floor_dir, &receipt_dir] {
-            fs::create_dir_all(d)?;
+            crate::staging::test_create_dir_all_owner_only(d)?;
             if plant_dir {
                 fs::create_dir_all(d.join("user-data"))?;
             } else {
@@ -2461,10 +2546,19 @@ fn non_empty_directory_init_rejection_and_strict_orphan_temp_reclamation()
         }
     }
 
-    // 2. A directory containing ONLY `.munio.lock` initializes cleanly.
+    // 2. A directory containing ONLY a valid owner-only `.munio.lock` initializes cleanly.
     let lock_only_dir = temp_dir("lock-only-init");
-    fs::create_dir_all(&lock_only_dir)?;
-    fs::write(lock_only_dir.join(".munio.lock"), b"")?;
+    crate::staging::test_create_dir_all_owner_only(&lock_only_dir)?;
+    {
+        let mut lock_opts = fs::OpenOptions::new();
+        lock_opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            lock_opts.mode(0o600);
+        }
+        let _lock_file = lock_opts.open(lock_only_dir.join(".munio.lock"))?;
+    }
     let _store = LocalStagingStore::open(&lock_only_dir)?;
     assert!(lock_only_dir.join(crate::staging::STORE_KIND_FILE).exists());
 
@@ -2530,16 +2624,18 @@ fn unix_nofollow_runtime_capability_self_check_fails_closed_and_cleans_up()
 -> Result<(), LocalStoreError> {
     let dir = temp_dir("unix-nofollow-probe");
     let _store = LocalStagingStore::open(&dir)?;
+    let dir_id = crate::staging::capture_dir_identity(&dir)?;
 
     // Once verified, the `OnceLock` cache short-circuits without touching the filesystem.
-    crate::staging::verify_nofollow_runtime_capability(&dir.join("nonexistent-subdir"))?;
+    crate::staging::verify_nofollow_runtime_capability(&dir.join("nonexistent-subdir"), &dir_id)?;
 
     // Direct self-check helper succeeds with the platform constants and removes both probe
     // artifacts on exit.
     let probe_dir = temp_dir("unix-nofollow-direct");
-    fs::create_dir_all(&probe_dir)?;
+    crate::staging::test_create_dir_all_owner_only(&probe_dir)?;
+    let probe_dir_id = crate::staging::capture_dir_identity(&probe_dir)?;
     crate::staging::verify_unix_nofollow_with(
-        &probe_dir,
+        &probe_dir_id,
         crate::staging::UNIX_SAFE_OPEN_FLAGS,
         crate::staging::UNIX_ELOOP_ERRNO,
     )?;
@@ -2548,14 +2644,18 @@ fn unix_nofollow_runtime_capability_self_check_fails_closed_and_cleans_up()
     // Wrong open flags (`0` follows the symlink -> `Ok(_)`) and wrong expected `ELOOP` errno
     // both fail closed with `InvalidInput` AND clean up probe artifacts via `ProbeCleanup`.
     assert!(matches!(
-        crate::staging::verify_unix_nofollow_with(&probe_dir, 0, crate::staging::UNIX_ELOOP_ERRNO),
+        crate::staging::verify_unix_nofollow_with(
+            &probe_dir_id,
+            0,
+            crate::staging::UNIX_ELOOP_ERRNO
+        ),
         Err(LocalStoreError::InvalidInput(_))
     ));
     assert_eq!(fs::read_dir(&probe_dir)?.count(), 0);
 
     assert!(matches!(
         crate::staging::verify_unix_nofollow_with(
-            &probe_dir,
+            &probe_dir_id,
             crate::staging::UNIX_SAFE_OPEN_FLAGS,
             crate::staging::UNIX_ELOOP_ERRNO + 1
         ),
@@ -2563,6 +2663,21 @@ fn unix_nofollow_runtime_capability_self_check_fails_closed_and_cleans_up()
     ));
     assert_eq!(fs::read_dir(&probe_dir)?.count(), 0);
 
+    // Even if `probe_dir` is renamed away and replaced with a decoy directory at the original
+    // path, the descriptor-relative probe stays strictly pinned to the original inode and never
+    // touches the decoy directory.
+    let moved_probe_dir = temp_dir("unix-nofollow-moved");
+    fs::rename(&probe_dir, &moved_probe_dir)?;
+    fs::create_dir_all(&probe_dir)?;
+    crate::staging::verify_unix_nofollow_with(
+        &probe_dir_id,
+        crate::staging::UNIX_SAFE_OPEN_FLAGS,
+        crate::staging::UNIX_ELOOP_ERRNO,
+    )?;
+    assert_eq!(fs::read_dir(&probe_dir)?.count(), 0);
+    assert_eq!(fs::read_dir(&moved_probe_dir)?.count(), 0);
+
+    let _ = fs::remove_dir_all(&moved_probe_dir);
     let _ = fs::remove_dir_all(&probe_dir);
     let _ = fs::remove_dir_all(&dir);
     Ok(())
@@ -2877,7 +2992,7 @@ fn generation_suffix_strict_validation_and_exhaustion() -> Result<(), LocalStore
         "test.journal.gen.00000000",
     ] {
         let bad_dir = temp_dir("gen-malformed");
-        fs::create_dir_all(&bad_dir)?;
+        crate::staging::test_create_dir_all_owner_only(&bad_dir)?;
         fs::write(bad_dir.join(bad_name), b"corrupt")?;
         assert!(matches!(
             crate::staging::write_next_generation_file(&bad_dir, "test.journal", b"ok\n", 1024),
@@ -2889,7 +3004,7 @@ fn generation_suffix_strict_validation_and_exhaustion() -> Result<(), LocalStore
 
     // Valid 8-digit rollover into 9-digit canonical generation number (`99999999 -> 100000000`).
     let rollover_dir = temp_dir("gen-rollover");
-    fs::create_dir_all(&rollover_dir)?;
+    crate::staging::test_create_dir_all_owner_only(&rollover_dir)?;
     fs::write(rollover_dir.join("test.journal.gen.99999999"), b"prev\n")?;
     let next =
         crate::staging::write_next_generation_file(&rollover_dir, "test.journal", b"next\n", 1024)?;
@@ -2899,7 +3014,7 @@ fn generation_suffix_strict_validation_and_exhaustion() -> Result<(), LocalStore
 
     // Sequence exhaustion at `u64::MAX` returns `CapacityExceeded` rather than saturating.
     let max_dir = temp_dir("gen-exhausted");
-    fs::create_dir_all(&max_dir)?;
+    crate::staging::test_create_dir_all_owner_only(&max_dir)?;
     fs::write(
         max_dir.join(format!("test.journal.gen.{}", u64::MAX)),
         b"max\n",
@@ -2955,7 +3070,7 @@ fn orphan_probe_and_init_residue_reclaimed_before_first_open_across_all_stores()
 
     // Clean empty directory does not trigger an extra `sync_dir`.
     let empty_dir = temp_dir("orphan-init-empty");
-    fs::create_dir_all(&empty_dir)?;
+    crate::staging::test_create_dir_all_owner_only(&empty_dir)?;
     let _guard = fault_injection::arm();
     fault_injection::reset_counts();
     assert_eq!(reclaim_orphan_init_artifacts(&empty_dir)?, 0);
@@ -3000,7 +3115,7 @@ fn orphan_probe_and_init_residue_reclaimed_before_first_open_across_all_stores()
     // End-to-end first-time open recovery across LocalStagingStore, LocalFloorStore, and
     // DurableReceiptJournal when orphaned probe/init residue sits in an unmarked directory.
     let seed_orphan_init = |dir: &Path| -> Result<(), LocalStoreError> {
-        fs::create_dir_all(dir)?;
+        crate::staging::test_create_dir_all_owner_only(dir)?;
         let target = dir.join(".tmp.nofollow-probe-target.7777.0");
         fs::write(&target, b"")?;
         fs::write(dir.join(".tmp..munio-store-kind.7777.1"), b"stale")?;
@@ -3040,7 +3155,7 @@ fn orphan_probe_and_init_residue_reclaimed_before_first_open_across_all_stores()
 
     // Unrelated symlink or mismatched-type probe name still fails first initialization closed.
     let rejected_dir = temp_dir("orphan-probe-reject-mismatched");
-    fs::create_dir_all(&rejected_dir)?;
+    crate::staging::test_create_dir_all_owner_only(&rejected_dir)?;
     fs::write(
         rejected_dir.join(".tmp.nofollow-probe-link.8888.0"),
         b"regular-file-not-symlink",
@@ -3113,7 +3228,10 @@ fn partial_journal_append_rolls_back_and_preserves_complete_write_on_sync_error(
         .append_idempotent(r3.clone())
         .err()
         .ok_or(LocalStoreError::InvalidInput("expected rollback io error"))?;
-    assert!(matches!(rollback_err, LocalStoreError::Io(_)));
+    assert!(matches!(
+        rollback_err,
+        LocalStoreError::RollbackFailed { .. }
+    ));
     let rollback_msg = rollback_err.to_string();
     assert!(
         rollback_msg.contains("rollback also failed"),
@@ -3135,7 +3253,10 @@ fn partial_journal_append_rolls_back_and_preserves_complete_write_on_sync_error(
     fault_injection::fail_next_file_syncs(1);
     assert!(matches!(
         repaired.append_idempotent(r3.clone()),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::AppendSyncUncertain {
+            stage: "file_sync",
+            ..
+        })
     ));
     let len_after_r3_sync_err = fs::metadata(fresh_dir.join(RECEIPTS_JOURNAL_FILE))?.len();
     assert!(len_after_r3_sync_err > len_before_r3);
@@ -3157,7 +3278,7 @@ fn repair_requires_existing_receipt_store_and_escapes_untrusted_kind_marker()
     assert!(!missing.exists());
 
     let empty = temp_dir("receipt-repair-empty");
-    fs::create_dir_all(&empty)?;
+    crate::staging::test_create_dir_all_owner_only(&empty)?;
     assert!(matches!(
         DurableReceiptJournal::repair_torn_journal_tail(&empty),
         Err(LocalStoreError::StoreNotFound)
@@ -3167,7 +3288,7 @@ fn repair_requires_existing_receipt_store_and_escapes_untrusted_kind_marker()
 
     // Untrusted `.munio-store-kind` text with ANSI escapes and newlines is escaped in Display.
     let spoof_dir = temp_dir("receipt-kind-escape");
-    fs::create_dir_all(&spoof_dir)?;
+    crate::staging::test_create_dir_all_owner_only(&spoof_dir)?;
     fs::write(
         spoof_dir.join(crate::staging::STORE_KIND_FILE),
         "\x1b[31mforged\nsecond-line\r\n",
@@ -3198,6 +3319,7 @@ fn repair_requires_existing_receipt_store_and_escapes_untrusted_kind_marker()
     Ok(())
 }
 
+#[cfg(not(unix))]
 #[test]
 fn content_fingerprint_retains_verified_durability_and_invalidates_on_change_or_failed_sync()
 -> Result<(), LocalStoreError> {
@@ -3231,7 +3353,10 @@ fn content_fingerprint_retains_verified_durability_and_invalidates_on_change_or_
     fault_injection::fail_next_file_syncs(1);
     assert!(matches!(
         journal.append_idempotent(r2.clone()),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::AppendSyncUncertain {
+            stage: "file_sync",
+            ..
+        })
     ));
     let raw_after_failed_r2 = fs::read(dir.join(RECEIPTS_JOURNAL_FILE))?;
     let h2 = try_sha256_domain(
@@ -3288,7 +3413,27 @@ fn content_fingerprint_retains_verified_durability_and_invalidates_on_change_or_
         assert!(state.matches_durable_sealed_content(&raw_sealed)?);
     }
 
-    // Failed `sync_file` during receipt rotation archival leaves no truncated `.gen.00000002`.
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn receipt_rotation_failed_file_sync_leaves_no_partial_generation() -> Result<(), LocalStoreError> {
+    let _guard = fault_injection::arm();
+    let dir = temp_dir("receipt-rotation-failed-sync");
+    let t = tenant("fb")?;
+    let r1 = sample_receipt_for(&t, "rcpt-rot-fail-1", 1, 0x11);
+    let r2 = sample_receipt_for(&t, "rcpt-rot-fail-2", 2, 0x22);
+
+    let mut journal = DurableReceiptJournal::open(&dir)?;
+    assert!(journal.append_idempotent(r1)?);
+    let rot = journal.rotate_journal()?;
+    assert_eq!(
+        rot.archived_generation.as_deref(),
+        Some("receipts.journal.gen.00000001")
+    );
+    assert!(journal.append_idempotent(r2)?);
+
     fault_injection::fail_next_file_syncs(1);
     assert!(matches!(
         journal.rotate_journal(),
@@ -3355,8 +3500,11 @@ fn unchanged_receipt_reads_use_shared_lock_and_bounded_io() -> Result<(), LocalS
     let target_offset = 12 * 4096 + 10;
     raw[target_offset] = b'!';
     fs::write(dir.join(RECEIPTS_JOURNAL_FILE), &raw)?;
+    #[cfg(unix)]
     let chunks =
         usize::try_from(file_len.div_ceil(crate::staging::VERIFICATION_CHUNK_BYTES)).unwrap_or(32);
+    #[cfg(not(unix))]
+    let chunks = 1usize;
     let mut detected = false;
     for _ in 0..=chunks {
         if matches!(
@@ -3738,7 +3886,7 @@ fn open_receipt_and_staging_handles_fail_closed_when_root_disappears_or_is_swapp
     assert!(!dir.exists());
 
     // Replace root with empty dir -> StoreNotFound without dropping `.munio.lock`.
-    fs::create_dir_all(&dir)?;
+    crate::staging::test_create_dir_all_owner_only(&dir)?;
     assert!(matches!(
         journal.contains(&t, &rid("rcpt-1")),
         Err(LocalStoreError::StoreNotFound)
@@ -3798,7 +3946,7 @@ fn open_receipt_and_staging_handles_fail_closed_when_root_disappears_or_is_swapp
     ));
     assert!(!sdir.exists());
 
-    fs::create_dir_all(&sdir)?;
+    crate::staging::test_create_dir_all_owner_only(&sdir)?;
     assert!(matches!(
         staging.read("payload.bin"),
         Err(LocalStoreError::StoreNotFound)
@@ -3876,7 +4024,7 @@ fn sealed_index_rolling_chunk_verification_is_bounded_and_detects_in_place_corru
         let meta = fs::symlink_metadata(&sealed_path)?;
         let mut st = journal.lock_state_for_test();
         st.sealed_synced_stamp = Some(FileStamp::from_meta(&meta));
-        st.mark_sealed_durable(&meta);
+        st.mark_sealed_durable(VerifiedEntryMeta::from_metadata(&meta));
     }
 
     let max_rounds = usize::try_from(sealed_len.div_ceil(4096)).unwrap_or(8);
@@ -3956,8 +4104,12 @@ fn transactional_rotation_wal_recovers_every_first_and_subsequent_crash_boundary
                     }
                     let err = journal.rotate_journal();
                     assert!(
-                        matches!(err, Err(LocalStoreError::Io(_))),
-                        "expected injected Io error at second={second_rotation} {kind} skip={skip}: {err:?}"
+                        matches!(
+                            err,
+                            Err(LocalStoreError::Io(_)
+                                | LocalStoreError::PostRenameSyncUncertain { .. })
+                        ),
+                        "expected injected Io or PostRenameSyncUncertain error at second={second_rotation} {kind} skip={skip}: {err:?}"
                     );
                     // Clear any unconsumed fault state before recovery.
                     fault_injection::fail_next_file_syncs(0);
@@ -4157,7 +4309,7 @@ fn rotation_wal_decoder_and_recovery_fail_closed_on_corruption_and_tampering()
 
     // 2. Store-kind isolation: LocalFloorStore and LocalStagingStore reject `rotation.wal`.
     let dir_floor = temp_dir("rwal-forbid-floor");
-    fs::create_dir_all(&dir_floor)?;
+    crate::staging::test_create_dir_all_owner_only(&dir_floor)?;
     fs::write(dir_floor.join(ROTATION_WAL_FILE), &encoded)?;
     assert!(matches!(
         LocalFloorStore::open(&dir_floor),
@@ -4347,7 +4499,7 @@ fn rotation_wal_decoder_and_recovery_fail_closed_on_corruption_and_tampering()
     fault_injection::fail_dir_sync_after(1);
     assert!(matches!(
         recovered.rotate_journal(),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::PostRenameSyncUncertain { .. })
     ));
     let rot_dup = recovered.rotate_journal()?;
     assert_eq!(
@@ -4578,7 +4730,7 @@ fn sealed_index_truncation_and_replacement_fail_closed_and_rebuild_from_archives
 
     // Opening on a populated foreign directory or wrong-kind store leaves no `.munio.lock` behind.
     let foreign_dir = temp_dir("receipt-foreign-no-lock");
-    fs::create_dir_all(&foreign_dir)?;
+    crate::staging::test_create_dir_all_owner_only(&foreign_dir)?;
     fs::write(foreign_dir.join("notes.txt"), b"foreign")?;
     assert!(matches!(
         DurableReceiptJournal::open(&foreign_dir),
@@ -4587,7 +4739,7 @@ fn sealed_index_truncation_and_replacement_fail_closed_and_rebuild_from_archives
     assert!(!foreign_dir.join(".munio.lock").exists());
 
     let wrong_kind_dir = temp_dir("receipt-wrong-kind-no-lock");
-    fs::create_dir_all(&wrong_kind_dir)?;
+    crate::staging::test_create_dir_all_owner_only(&wrong_kind_dir)?;
     fs::write(wrong_kind_dir.join(".munio-store-kind"), b"floor-store\n")?;
     assert!(matches!(
         DurableReceiptJournal::open(&wrong_kind_dir),
@@ -4780,7 +4932,10 @@ fn alternating_handles_share_durability_witness_with_stable_inodes_and_bounded_r
     fault_injection::fail_next_file_syncs(1);
     assert!(matches!(
         h_a.append_idempotent(r_fail),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::AppendSyncUncertain {
+            stage: "file_sync",
+            ..
+        })
     ));
     fault_injection::reset_counts();
     assert!(h_b.contains(&t, &rid("rcpt-sw-fail"))?);
@@ -4961,7 +5116,7 @@ fn shared_witness_evicts_when_last_handle_drops_and_reestablishes_durability_on_
     // Removing and recreating the directory with identical file bytes (even if the filesystem
     // reuses the directory or file inode) MUST re-establish durability on fresh open.
     fs::remove_dir_all(&dir)?;
-    fs::create_dir_all(&dir)?;
+    crate::staging::test_create_dir_all_owner_only(&dir)?;
     fs::write(dir.join(".munio-store-kind"), &saved_kind)?;
     fs::write(dir.join(RECEIPTS_JOURNAL_FILE), &saved_active)?;
 
@@ -6110,7 +6265,7 @@ fn shared_witness_absent_returns_false_and_poisoned_dir_mutex_fails_closed()
     use crate::staging::capture_dir_identity;
 
     let dir = temp_dir("witness-unit");
-    fs::create_dir_all(&dir)?;
+    crate::staging::test_create_dir_all_owner_only(&dir)?;
     let file = dir.join("probe.journal");
     fs::write(&file, b"probe\n")?;
     let dir_id = capture_dir_identity(&dir)?;
@@ -6122,7 +6277,7 @@ fn shared_witness_absent_returns_false_and_poisoned_dir_mutex_fails_closed()
         &dir_id,
         &dir,
         JournalFileKind::ActiveJournal,
-        &meta,
+        VerifiedEntryMeta::from_metadata(&meta),
         digest,
     )?);
 
@@ -6171,9 +6326,15 @@ fn multi_handle_alternating_append_reload_cost_matches_platform_contract()
     // First observation from `handle_b` performs one full reload of the seeded journal.
     assert!(handle_b.contains(&tenant_id, &rid("rc-seed-28"))?);
     let seeded_len = fs::symlink_metadata(dir.join(RECEIPTS_JOURNAL_FILE))?.len();
+    #[cfg(unix)]
     assert!(
         seeded_len > crate::staging::VERIFICATION_CHUNK_BYTES,
         "seeded journal must exceed one verification chunk ({seeded_len} bytes)"
+    );
+    #[cfg(not(unix))]
+    assert!(
+        seeded_len > 4096,
+        "seeded journal must exceed 4096 bytes ({seeded_len} bytes)"
     );
     assert_eq!(handle_b.lock_state_for_test().active_full_reloads, 1);
     assert_eq!(handle_b.lock_state_for_test().active_incremental_syncs, 0);

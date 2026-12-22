@@ -11,7 +11,6 @@
 //!   atomically re-established onto a fresh synced inode before acknowledging writes or recovery.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 
 use munio_contracts::ids::TenantId;
 use munio_kernel::KernelError;
@@ -19,9 +18,11 @@ use munio_kernel::trust::PendingAdvance;
 
 use crate::LocalStoreError;
 use crate::staging::{
-    append_line_and_sync_in_verified_dir, atomic_write_raw_in_verified_dir, list_generation_files,
-    max_generation_number, open_regular_file_read, preflight_append_target, read_bounded_from_file,
-    read_regular_file_bounded, read_regular_utf8_bounded,
+    append_line_and_sync_in_verified_dir, atomic_write_raw_in_verified_dir,
+    list_generation_files_verified, max_generation_number_verified,
+    open_regular_file_read_in_verified_dir, preflight_append_target_in_verified_dir,
+    read_bounded_from_file, read_regular_file_in_verified_dir, read_regular_utf8_in_verified_dir,
+    stat_regular_entry_nofollow_in_verified_dir,
     write_next_generation_file_with_floor_in_verified_dir,
 };
 
@@ -51,13 +52,19 @@ impl LocalFloorStore {
     }
 
     pub(super) fn mark_pending_durable(&self) -> Result<(), LocalStoreError> {
-        let meta = fs::symlink_metadata(self.pending_journal_path())?;
+        let meta = stat_regular_entry_nofollow_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            PENDING_JOURNAL_FILE,
+        )?
+        .ok_or(LocalStoreError::CorruptedRecord(
+            "pending journal disappeared after durable write",
+        ))?;
         let mut dur = self.lock_pending_durability()?;
         dur.len = Some(meta.len());
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
-            dur.file_id = Some((meta.dev(), meta.ino()));
+            dur.file_id = Some(meta.file_id());
         }
         Ok(())
     }
@@ -67,15 +74,17 @@ impl LocalFloorStore {
         let Some(expected_len) = dur.len else {
             return Ok(false);
         };
-        let meta = match fs::symlink_metadata(self.pending_journal_path()) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(err) => return Err(LocalStoreError::Io(err)),
+        let Some(meta) = stat_regular_entry_nofollow_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            PENDING_JOURNAL_FILE,
+        )?
+        else {
+            return Ok(false);
         };
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
-            if dur.file_id != Some((meta.dev(), meta.ino())) {
+            if dur.file_id != Some(meta.file_id()) {
                 return Ok(false);
             }
         }
@@ -90,8 +99,12 @@ impl LocalFloorStore {
             return Ok(());
         }
         self.invalidate_pending_durability()?;
-        let pending_path = self.pending_journal_path();
-        let Some((file, _fmeta)) = open_regular_file_read(&pending_path)? else {
+        let Some((file, _fmeta)) = open_regular_file_read_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            PENDING_JOURNAL_FILE,
+        )?
+        else {
             return Err(LocalStoreError::CorruptedRecord(
                 "pending journal disappeared during locked sync",
             ));
@@ -118,7 +131,12 @@ impl LocalFloorStore {
     }
 
     pub(super) fn read_pending_unlocked(&self) -> Result<Vec<PendingAdvance>, LocalStoreError> {
-        let Some(raw) = read_regular_utf8_bounded(&self.pending_journal_path(), self.max_bytes)?
+        let Some(raw) = read_regular_utf8_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            PENDING_JOURNAL_FILE,
+            self.max_bytes,
+        )?
         else {
             return Ok(Vec::new());
         };
@@ -245,8 +263,10 @@ impl LocalFloorStore {
                 "tenant exceeded reserved pending journal byte capacity",
             ));
         }
-        let existing_lmeta = preflight_append_target(
-            &self.pending_journal_path(),
+        let existing_lmeta = preflight_append_target_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            PENDING_JOURNAL_FILE,
             line.len() as u64,
             self.max_bytes,
         )?;
@@ -259,9 +279,13 @@ impl LocalFloorStore {
                 self.max_bytes,
             )?;
         } else {
-            let mut combined =
-                read_regular_file_bounded(&self.pending_journal_path(), self.max_bytes)?
-                    .unwrap_or_default();
+            let mut combined = read_regular_file_in_verified_dir(
+                &self.root,
+                &self.root_id,
+                PENDING_JOURNAL_FILE,
+                self.max_bytes,
+            )?
+            .unwrap_or_default();
             combined.extend_from_slice(line.as_bytes());
             let _ = atomic_write_raw_in_verified_dir(
                 &self.root,
@@ -297,8 +321,12 @@ impl LocalFloorStore {
     ) -> Result<PendingIntentWithdrawal, LocalStoreError> {
         let _lock = self.lock_exclusive_verified()?;
         self.recover_wal_locked()?;
-        let Some(existing_raw) =
-            read_regular_utf8_bounded(&self.pending_journal_path(), self.max_bytes)?
+        let Some(existing_raw) = read_regular_utf8_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            PENDING_JOURNAL_FILE,
+            self.max_bytes,
+        )?
         else {
             return Ok(PendingIntentWithdrawal {
                 archived_generation: None,
@@ -323,10 +351,16 @@ impl LocalFloorStore {
                 remaining_entries: remaining.len(),
             });
         }
-        let existing_archives = list_generation_files(&self.root, PENDING_JOURNAL_FILE)?;
-        let pending_gen = max_generation_number(&self.root, PENDING_JOURNAL_FILE)?.max(
-            read_floor_generations_meta(&self.root, PENDING_GENERATIONS_META_FILE)?,
-        );
+        let existing_archives =
+            list_generation_files_verified(&self.root, &self.root_id, PENDING_JOURNAL_FILE)?;
+        let pending_gen =
+            max_generation_number_verified(&self.root, &self.root_id, PENDING_JOURNAL_FILE)?.max(
+                read_floor_generations_meta(
+                    &self.root,
+                    &self.root_id,
+                    PENDING_GENERATIONS_META_FILE,
+                )?,
+            );
         if existing_archives.len() >= self.max_pending_generation_archives {
             let _ = self.prune_generation_archives_locked(
                 PENDING_JOURNAL_FILE,

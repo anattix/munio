@@ -20,6 +20,8 @@ jobs:
           persist-credentials: false
       - name: Validate repository Cargo configuration before invoking Cargo
         uses: ./.github/actions/verify-cargo-config
+      - name: Fetch locked workspace dependencies
+        run: cargo fetch --locked
       - name: Policy and hygiene gates
         run: |
           set -euo pipefail

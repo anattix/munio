@@ -5,6 +5,27 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 
 ## [Unreleased]
 
+### Added
+- **Descriptor-pinned Unix directory custody (`munio-store-local`, `munio-contracts`):**
+  - Added canonical cross-domain directory marker constants in `munio-contracts::ids`
+    (`MANAGEMENT_STORE_KIND_FILE`, `TRUST_ANCHOR_KIND_FILE`, `TRUST_ANCHOR_KIND_VALUE`,
+    `HIGH_WATER_KIND_FILE`, `HIGH_WATER_KIND_VALUE`).
+  - Hardened `munio-store-local` on Unix targets with `rustix` (`fs`, `process`, `std`,
+    `use-libc`; `default-features = false`) descriptor-relative child operations (`openat`,
+    `mkdirat`, `statat`, `renameat`, `linkat`, `unlinkat`, `fstat`, `fsync`), owner/mode
+    verification, parent-`dirfd` ancestor-chain marker isolation, and modularized
+    `crates/munio-store-local/src/staging/` submodules (`mod.rs`, `custody.rs`, `lock.rs`,
+    `tests.rs`) plus explicit portable Windows modules (`staging_portable.rs`,
+    `receipt_journal/portable_state.rs`, `windows_probe.rs`).
+- **Supply-chain & exception scope governance (`xtask`, `supply-chain/`, `governance/`):**
+  - Added `cargo-vet` exact-version audits (`bitflags 2.13.2`, `errno 0.3.15`,
+    `windows-link 0.2.1`) and governed time-bounded exemptions (`libc 0.2.191`,
+    `linux-raw-sys 0.12.1`, `rustix 1.1.6`, `windows-sys 0.61.2`, tracked under
+    `unix-dirfd-os-ffi-exemptions` with `review_by = 2027-03-07`).
+  - Enforced `supply-chain/config.toml` / `supply-chain/audits.toml` / `supply-chain/imports.lock`
+    reconciliation against `governance/exceptions.toml` and complete Windows local-store
+    exception scope coverage in `cargo xtask policy-check`.
+
 ### Changed
 - **Breaking trait addition (`munio-approver-verify`):** Added required method
   `ReplayStore::is_exact_pair_consumed(&self, key: &ReplayKey) -> Result<bool, ApproverError>` so
