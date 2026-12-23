@@ -4991,3 +4991,178 @@ fn read_journal_recovers_pending_wal_and_rejects_malformed_floor_filename()
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn floor_store_reopen_bounds_active_floor_scan_at_max_tenants() -> Result<(), LocalStoreError> {
+    let dir = temp_dir("floor-active-scan-bound");
+    let t1 = sample_tenant("ec")?;
+    let t2 = sample_tenant("ed")?;
+    let mut store = LocalFloorStore::open(&dir)?;
+
+    for (tenant, byte) in [(&t1, 0x41), (&t2, 0x42)] {
+        let (p, ack, cp) = make_pending_and_ack(tenant, 1, byte);
+        store.record_pending_intent(&p)?;
+        store.commit_anchored_advance(&p, &ack, cp.clone(), Some(&asserted_anchor(&cp)?))?;
+    }
+    drop(store);
+
+    // Two active floor files: `max_tenants == 2` succeeds, `max_tenants == 1` fails closed during
+    // the streaming floor scan before accumulating a second entry.
+    let ok = LocalFloorStore::open_with_tenant_limits(&dir, MAX_FLOOR_RECORD_BYTES * 3, 1, 2)?;
+    assert_eq!(ok.max_tenants(), 2);
+    drop(ok);
+
+    assert!(matches!(
+        LocalFloorStore::open_with_tenant_limits(&dir, MAX_FLOOR_RECORD_BYTES * 3, 1, 1),
+        Err(LocalStoreError::CapacityExceeded(
+            "existing admitted tenants exceed configured max_tenants limit"
+        ))
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn floor_quarantine_enforces_candidate_cap() -> Result<(), LocalStoreError> {
+    let dir = temp_dir("floor-quarantine-candidate-cap");
+    let t = sample_tenant("ee")?;
+    let mut store = LocalFloorStore::open(&dir)?;
+    let (p, ack, cp) = make_pending_and_ack(&t, 1, 0x55);
+    store.record_pending_intent(&p)?;
+    store.commit_anchored_advance(&p, &ack, cp.clone(), Some(&asserted_anchor(&cp)?))?;
+    drop(store);
+
+    let floors_dir = dir.join("floors");
+    fs::write(floors_dir.join(".ds-a"), b"a")?;
+    fs::write(floors_dir.join(".ds-b"), b"b")?;
+
+    // Valid active `.floor` files do not consume the candidate cap, while unrelated dot entries do.
+    assert!(matches!(
+        LocalFloorStore::quarantine_unrelated_floor_entries_with_candidate_cap(
+            &dir,
+            MAX_FLOOR_RECORD_BYTES * 3,
+            1,
+            2,
+            1,
+        ),
+        Err(LocalStoreError::CapacityExceeded(
+            "local store directory entry limit exceeded"
+        ))
+    ));
+    assert!(floors_dir.join(".ds-a").exists());
+    assert!(floors_dir.join(".ds-b").exists());
+
+    let quarantined = LocalFloorStore::quarantine_unrelated_floor_entries_with_candidate_cap(
+        &dir,
+        MAX_FLOOR_RECORD_BYTES * 3,
+        1,
+        2,
+        2,
+    )?;
+    assert_eq!(
+        quarantined.quarantined_names,
+        vec![".ds-a".to_owned(), ".ds-b".to_owned()]
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn floor_store_supports_configured_max_tenants_past_directory_entry_cap()
+-> Result<(), LocalStoreError> {
+    const MAX_BYTES: u64 = 16_777_216;
+    const SEEDED_TENANTS: usize = 32_768;
+    const MAX_TENANTS: usize = 32_769;
+
+    let dir = temp_dir("floor-past-entry-cap");
+    let store = LocalFloorStore::open_with_tenant_limits(&dir, MAX_BYTES, 1, MAX_TENANTS)?;
+    drop(store);
+
+    let floors_dir = dir.join("floors");
+    fs::create_dir_all(&floors_dir)?;
+    let mut journal_bytes = String::with_capacity(SEEDED_TENANTS * 176);
+    let mut first_tenant = None;
+    for idx in 0..SEEDED_TENANTS {
+        let tenant = TenantId::parse(&format!("00000000-0000-4000-8000-{idx:012x}"))
+            .map_err(|_| LocalStoreError::InvalidInput("seeded tenant"))?;
+        if first_tenant.is_none() {
+            first_tenant = Some(tenant.clone());
+        }
+        let cp = FloorCheckpoint {
+            tenant_id: tenant,
+            epoch: 1,
+            state_digest: digest(0x11),
+        };
+        let encoded = encode_checkpoint(&cp);
+        fs::write(floors_dir.join(floor_file_name(&cp.tenant_id)), &encoded)?;
+        journal_bytes.push_str(&encoded);
+    }
+    fs::write(dir.join(FLOORS_JOURNAL_FILE), journal_bytes.as_bytes())?;
+    let pid = std::process::id();
+    fs::write(
+        floors_dir.join(format!(".tmp.orphan.{pid}.1")),
+        b"orphan-temp",
+    )?;
+    fs::write(
+        floors_dir.join(format!(".tmp.orphan.{pid}.2")),
+        b"orphan-temp",
+    )?;
+
+    let mut store = LocalFloorStore::open_with_tenant_limits(&dir, MAX_BYTES, 1, MAX_TENANTS)?;
+    let tenant_new = TenantId::parse(&format!("00000000-0000-4000-8000-{SEEDED_TENANTS:012x}"))
+        .map_err(|_| LocalStoreError::InvalidInput("new tenant"))?;
+    let (p_new, ack_new, cp_new) = make_pending_and_ack(&tenant_new, 1, 0x22);
+    store.record_pending_intent(&p_new)?;
+    store.commit_anchored_advance(
+        &p_new,
+        &ack_new,
+        cp_new.clone(),
+        Some(&asserted_anchor(&cp_new)?),
+    )?;
+
+    // All store operations must keep working past the 32,768 directory entry cap.
+    let journal = store.read_journal()?;
+    assert_eq!(journal.len(), MAX_TENANTS);
+
+    let existing = first_tenant.ok_or(LocalStoreError::InvalidInput("missing first tenant"))?;
+    let (p_existing, ack_existing, cp_existing) = make_pending_and_ack(&existing, 2, 0x33);
+    store.record_pending_intent(&p_existing)?;
+    store.commit_anchored_advance(
+        &p_existing,
+        &ack_existing,
+        cp_existing.clone(),
+        Some(&asserted_anchor(&cp_existing)?),
+    )?;
+
+    let compacted = store.compact_floor_journal()?;
+    assert_eq!(compacted.retained_entries, MAX_TENANTS);
+    drop(store);
+
+    let mut reopened = LocalFloorStore::open_with_tenant_limits(&dir, MAX_BYTES, 1, MAX_TENANTS)?;
+    assert_eq!(reopened.read_journal()?.len(), MAX_TENANTS);
+
+    let tenant_over = TenantId::parse(&format!("00000000-0000-4000-8000-{MAX_TENANTS:012x}"))
+        .map_err(|_| LocalStoreError::InvalidInput("overflow tenant"))?;
+    let (p_over, _, _) = make_pending_and_ack(&tenant_over, 1, 0x44);
+    assert!(matches!(
+        reopened.record_pending_intent(&p_over),
+        Err(LocalStoreError::CapacityExceeded(
+            "maximum admitted tenant capacity reached"
+        ))
+    ));
+    drop(reopened);
+
+    fs::write(floors_dir.join(".ds-noise"), b"noise")?;
+    let quarantined = LocalFloorStore::quarantine_unrelated_floor_entries_with_limits(
+        &dir,
+        MAX_BYTES,
+        1,
+        MAX_TENANTS,
+    )?;
+    assert_eq!(quarantined.quarantined_names, vec![".ds-noise".to_owned()]);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

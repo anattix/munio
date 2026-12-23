@@ -40,11 +40,11 @@ use crate::staging::FileStamp;
 use crate::staging::{
     ChunkedPrefixDigest, DirIdentity, ExclusiveDirLock, FLOOR_STORE_KIND, MAX_STAGED_FILE_BYTES,
     SharedDirLock, atomic_write_raw_in_verified_dir, ensure_confined_subdir_durable,
-    hash_file_prefix, is_munio_orphan_temp_name, lock_existing_store_exclusive,
-    lock_existing_store_shared, open_and_initialize_store_root,
+    for_each_dir_entry_name_verified, hash_file_prefix, is_munio_orphan_temp_name,
+    lock_existing_store_exclusive, lock_existing_store_shared, open_and_initialize_store_root,
     open_regular_file_read_in_verified_dir, preflight_append_target_in_verified_dir,
-    read_bounded_from_file, read_dir_entry_names_verified, read_regular_utf8_in_verified_dir,
-    reclaim_orphan_temp_files_verified, split_lf_lines, verify_existing_plain_dir_with_identity,
+    read_bounded_from_file, read_regular_utf8_in_verified_dir, reclaim_orphan_temp_files_verified,
+    split_lf_lines, verify_existing_plain_dir_with_identity,
 };
 
 use compaction::read_floor_generations_meta;
@@ -1029,16 +1029,15 @@ impl LocalFloorStore {
     ) -> Result<BTreeMap<TenantId, FloorCheckpoint>, LocalStoreError> {
         let floors_dir = self.floors_dir();
         self.verify_floors_dir_locked()?;
-        let entries = read_dir_entry_names_verified(&floors_dir, &self.floors_id)?;
         let mut active = BTreeMap::new();
-        for name in entries {
+        for_each_dir_entry_name_verified(&floors_dir, &self.floors_id, |name| {
             let Some(name_str) = name.to_str() else {
                 return Err(LocalStoreError::CorruptedRecord(
                     "non-utf8 entry in floors directory",
                 ));
             };
             if is_munio_orphan_temp_name(name_str) {
-                continue;
+                return Ok(true);
             }
             let Some(stem) = name_str.strip_suffix(".floor") else {
                 return Err(LocalStoreError::CorruptedRecord(
@@ -1048,13 +1047,19 @@ impl LocalFloorStore {
             let tenant_id = TenantId::parse(stem).map_err(|_| {
                 LocalStoreError::CorruptedRecord("invalid tenant_id in floor filename")
             })?;
+            if active.len() >= self.max_tenants {
+                return Err(LocalStoreError::CapacityExceeded(
+                    "existing admitted tenants exceed configured max_tenants limit",
+                ));
+            }
             let Some(checkpoint) = self.read_floor_unlocked(&tenant_id)? else {
                 return Err(LocalStoreError::CorruptedRecord(
                     "active floor file disappeared during locked scan",
                 ));
             };
             let _ = active.insert(tenant_id, checkpoint);
-        }
+            Ok(true)
+        })?;
         self.verify_floors_dir_locked()?;
         Ok(active)
     }

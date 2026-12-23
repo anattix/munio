@@ -19,11 +19,11 @@ use munio_kernel::trust::PendingAdvance;
 
 use crate::LocalStoreError;
 use crate::staging::{
-    DirIdentity, FLOOR_STORE_KIND, MAX_STAGED_FILE_BYTES, atomic_write_raw_in_verified_dir,
-    check_plain_regular_entry_in_verified_dir, ensure_confined_subdir_durable,
-    is_munio_orphan_temp_name, prepare_existing_store_for_repair,
-    quarantine_corrupt_wal_bytes_in_verified_dir, quarantine_torn_tail_bytes_in_verified_dir,
-    quarantine_unrelated_floor_bytes_in_verified_dir, read_dir_entry_names_verified,
+    DirIdentity, FLOOR_STORE_KIND, MAX_DIRECTORY_ENTRIES, MAX_STAGED_FILE_BYTES,
+    atomic_write_raw_in_verified_dir, check_plain_regular_entry_in_verified_dir,
+    ensure_confined_subdir_durable, for_each_dir_entry_name_verified, is_munio_orphan_temp_name,
+    prepare_existing_store_for_repair, quarantine_corrupt_wal_bytes_in_verified_dir,
+    quarantine_torn_tail_bytes_in_verified_dir, quarantine_unrelated_floor_bytes_in_verified_dir,
     read_regular_file_in_verified_dir, read_regular_utf8_in_verified_dir,
     remove_file_in_verified_dir, stat_entry_exists_nofollow_in_verified_dir, sync_dir_identity,
     verify_optional_plain_subdir_in_verified_dir,
@@ -388,16 +388,33 @@ impl LocalFloorStore {
     /// # Errors
     ///
     /// Returns [`LocalStoreError::StoreNotFound`], [`LocalStoreError::StoreKindMismatch`],
-    /// [`LocalStoreError::CorruptedRecord`], [`LocalStoreError::LockContended`],
-    /// [`LocalStoreError::InvalidInput`], or [`LocalStoreError::Io`].
+    /// [`LocalStoreError::CorruptedRecord`], [`LocalStoreError::CapacityExceeded`],
+    /// [`LocalStoreError::LockContended`], [`LocalStoreError::InvalidInput`], or
+    /// [`LocalStoreError::Io`].
     pub fn quarantine_unrelated_floor_entries_with_limits(
         root: impl AsRef<Path>,
         max_bytes: u64,
         max_pending_intents_per_tenant: usize,
         max_tenants: usize,
     ) -> Result<FloorDirQuarantine, LocalStoreError> {
+        Self::quarantine_unrelated_floor_entries_with_candidate_cap(
+            root.as_ref(),
+            max_bytes,
+            max_pending_intents_per_tenant,
+            max_tenants,
+            MAX_DIRECTORY_ENTRIES,
+        )
+    }
+
+    pub(super) fn quarantine_unrelated_floor_entries_with_candidate_cap(
+        root: &Path,
+        max_bytes: u64,
+        max_pending_intents_per_tenant: usize,
+        max_tenants: usize,
+        max_candidates: usize,
+    ) -> Result<FloorDirQuarantine, LocalStoreError> {
         validate_floor_tenant_limits(max_bytes, max_pending_intents_per_tenant, max_tenants)?;
-        let root = root.as_ref().to_path_buf();
+        let root = root.to_path_buf();
         let (root_id, _lock) = prepare_existing_store_for_repair(&root, FLOOR_STORE_KIND)?;
         let floors_dir = root.join("floors");
         let Some(floors_id) =
@@ -407,22 +424,21 @@ impl LocalFloorStore {
                 quarantined_names: Vec::new(),
             });
         };
-        let entries = read_dir_entry_names_verified(&floors_dir, &floors_id)?;
 
         let mut candidates: Vec<String> = Vec::new();
-        for name in entries {
+        for_each_dir_entry_name_verified(&floors_dir, &floors_id, |name| {
             let Some(name_str) = name.to_str() else {
                 return Err(LocalStoreError::CorruptedRecord(
                     "non-utf8 entry in floors directory",
                 ));
             };
             if is_munio_orphan_temp_name(name_str) {
-                continue;
+                return Ok(true);
             }
             if let Some(stem) = name_str.strip_suffix(".floor")
                 && TenantId::parse(stem).is_ok()
             {
-                continue;
+                return Ok(true);
             }
             if !is_quarantinable_unrelated_dot_entry(name_str) {
                 return Err(LocalStoreError::CorruptedRecord(
@@ -435,8 +451,14 @@ impl LocalFloorStore {
                     "non-regular unexpected entry in floors directory",
                 ));
             }
+            if candidates.len() >= max_candidates {
+                return Err(LocalStoreError::CapacityExceeded(
+                    "local store directory entry limit exceeded",
+                ));
+            }
             candidates.push(String::from(name_str));
-        }
+            Ok(true)
+        })?;
 
         if candidates.is_empty() {
             return Ok(FloorDirQuarantine {

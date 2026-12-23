@@ -1747,29 +1747,18 @@ impl CfgExpr {
             Self::Atom { key, value } => env(key, value.as_deref()),
         }
     }
-
-    fn mentions_windows_or_not_unix(&self) -> bool {
-        match self {
-            Self::All(items) | Self::Any(items) => {
-                items.iter().any(Self::mentions_windows_or_not_unix)
-            }
-            Self::Not(inner) => match inner.as_ref() {
-                Self::Atom { key, value: None } if key == "unix" => true,
-                Self::Atom { key, value }
-                    if key == "target_family" && value.as_deref() == Some("unix") =>
-                {
-                    true
-                }
-                _ => inner.mentions_windows_or_not_unix(),
-            },
-            Self::Atom { key, value } => {
-                (key == "windows" && value.is_none())
-                    || (key == "target_os" && value.as_deref() == Some("windows"))
-                    || (key == "target_family" && value.as_deref() == Some("windows"))
-            }
-        }
-    }
 }
+
+/// Supported Windows `(target_env, target_vendor)` configurations evaluated when checking whether
+/// an external `#[cfg(...)]` module declaration may compile on Windows.
+const SUPPORTED_WINDOWS_TARGETS: &[(&str, &str)] = &[
+    ("msvc", "pc"),
+    ("msvc", "uwp"),
+    ("gnu", "pc"),
+    ("gnu", "uwp"),
+    ("gnullvm", "pc"),
+    ("gnullvm", "uwp"),
+];
 
 struct CfgParser<'a> {
     rest: &'a str,
@@ -1882,17 +1871,32 @@ fn cfg_attr_targets_windows_or_non_unix(attr: &str) -> Result<bool, String> {
     let Some(expr) = parse_cfg_expr(raw) else {
         return Err("unparseable-cfg-attribute".to_owned());
     };
-    if !expr.mentions_windows_or_not_unix() {
-        return Ok(false);
-    }
-    Ok(expr.eval(&|key, value| match (key, value) {
-        ("test", None) | ("unix", None) | ("target_family", Some("unix")) => TriBool::False,
-        ("windows", None) | ("target_os", Some("windows")) | ("target_family", Some("windows")) => {
-            TriBool::True
-        }
-        ("target_os", Some(_)) | ("target_family", Some(_)) => TriBool::False,
-        _ => TriBool::Unknown,
-    }) != TriBool::False)
+    Ok(SUPPORTED_WINDOWS_TARGETS.iter().any(|&(env, vendor)| {
+        expr.eval(&|key, value| match (key, value) {
+            ("windows", None)
+            | ("target_os", Some("windows"))
+            | ("target_family", Some("windows")) => TriBool::True,
+            ("unix", None)
+            | ("test", None)
+            | ("target_os", Some(_))
+            | ("target_family", Some(_)) => TriBool::False,
+            ("target_env", Some(v)) => {
+                if v == env {
+                    TriBool::True
+                } else {
+                    TriBool::False
+                }
+            }
+            ("target_vendor", Some(v)) => {
+                if v == vendor {
+                    TriBool::True
+                } else {
+                    TriBool::False
+                }
+            }
+            _ => TriBool::Unknown,
+        }) != TriBool::False
+    }))
 }
 
 fn parse_path_attr(attr: &str) -> Option<String> {
@@ -3899,11 +3903,11 @@ review_by = \"2027-03-07\"\n";
         );
         assert_eq!(
             cfg_attr_targets_windows_or_non_unix("#[cfg(not(target_family = \"wasm\"))]"),
-            Ok(false)
+            Ok(true)
         );
         assert_eq!(
             cfg_attr_targets_windows_or_non_unix("#[cfg(feature = \"windows\")]"),
-            Ok(false)
+            Ok(true)
         );
         assert_eq!(
             cfg_attr_targets_windows_or_non_unix("#[cfg(all(unix, windows))]"),
@@ -3928,6 +3932,50 @@ review_by = \"2027-03-07\"\n";
             Ok(false)
         );
         assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(not(target_os = \"linux\"))]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(target_env = \"msvc\")]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(not(target_env = \"msvc\"))]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix(
+                "#[cfg(all(target_env = \"msvc\", target_env = \"gnu\"))]"
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(not(target_vendor = \"apple\"))]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(target_vendor = \"apple\")]"),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix(
+                "#[cfg(all(target_vendor = \"pc\", target_vendor = \"uwp\"))]"
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix(
+                "#[cfg(all(target_env = \"msvc\", not(target_vendor = \"pc\"), not(target_vendor = \"uwp\")))]"
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix(
+                "#[cfg(all(target_os = \"windows\", target_env = \"gnu\", target_vendor = \"pc\"))]"
+            ),
+            Ok(true)
+        );
+        assert_eq!(
             cfg_attr_targets_windows_or_non_unix("#[cfg(target_family = \"unix\")]"),
             Ok(false)
         );
@@ -3941,15 +3989,15 @@ review_by = \"2027-03-07\"\n";
             cfg_attr_targets_windows_or_non_unix(
                 "#[cfg(any(target_os = \"linux\", feature = \"extra\"))]"
             ),
-            Ok(false)
+            Ok(true)
         );
         assert_eq!(
             cfg_attr_targets_windows_or_non_unix("#[cfg(not(foo))]"),
-            Ok(false)
+            Ok(true)
         );
         assert_eq!(
             cfg_attr_targets_windows_or_non_unix("#[cfg(not_windows)]"),
-            Ok(false)
+            Ok(true)
         );
         assert_eq!(
             cfg_attr_targets_windows_or_non_unix("#[cfg(unix)]"),
@@ -3969,7 +4017,7 @@ review_by = \"2027-03-07\"\n";
         );
         assert_eq!(
             cfg_attr_targets_windows_or_non_unix("#[cfg(all())]"),
-            Ok(false)
+            Ok(true)
         );
         assert_eq!(
             cfg_attr_targets_windows_or_non_unix("#[cfg(any())]"),
