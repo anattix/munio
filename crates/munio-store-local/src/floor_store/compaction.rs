@@ -10,17 +10,17 @@
 //!   compaction during anchored commits rotates the oldest archives under the exclusive lock so
 //!   one active tenant cannot stall sibling tenants.
 
-use std::fs;
 use std::path::Path;
 
 use munio_contracts::ports::FloorCheckpoint;
 
 use crate::LocalStoreError;
 use crate::staging::{
-    atomic_write_raw_in_verified_dir, check_plain_regular_file, list_generation_files,
-    max_generation_number, open_regular_file_read, parse_canonical_u64, read_bounded_from_file,
-    read_regular_utf8_bounded, split_lf_lines, sync_dir_identity,
-    verify_existing_plain_dir_with_identity, write_next_generation_file_with_floor_in_verified_dir,
+    DirIdentity, atomic_write_raw_in_verified_dir, check_plain_regular_entry_in_verified_dir,
+    list_generation_files_verified, max_generation_number_verified,
+    open_regular_file_read_in_verified_dir, parse_canonical_u64, read_bounded_from_file,
+    read_regular_utf8_in_verified_dir, remove_file_in_verified_dir, split_lf_lines,
+    sync_dir_identity, write_next_generation_file_with_floor_in_verified_dir,
 };
 
 use super::repair::verify_floors_and_journal_consistent;
@@ -65,10 +65,11 @@ pub(super) fn decode_floor_generations_meta(raw: &str) -> Result<u64, LocalStore
 
 pub(super) fn read_floor_generations_meta(
     root: &Path,
+    root_id: &DirIdentity,
     meta_file: &str,
 ) -> Result<u64, LocalStoreError> {
-    let path = root.join(meta_file);
-    let Some((file, _fmeta)) = open_regular_file_read(&path)? else {
+    let Some((file, _fmeta)) = open_regular_file_read_in_verified_dir(root, root_id, meta_file)?
+    else {
         return Ok(0);
     };
     let bytes =
@@ -89,8 +90,13 @@ impl LocalFloorStore {
     pub(super) fn compute_journal_status_locked(
         &self,
     ) -> Result<FloorJournalStatus, LocalStoreError> {
-        let existing_raw =
-            read_regular_utf8_bounded(&self.journal_path(), self.max_bytes)?.unwrap_or_default();
+        let existing_raw = read_regular_utf8_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            FLOORS_JOURNAL_FILE,
+            self.max_bytes,
+        )?
+        .unwrap_or_default();
         let existing_journal = parse_floor_journal_lines(&existing_raw)?;
         let active_floors = self.read_all_active_floors_unlocked()?;
         verify_floors_and_journal_consistent(&active_floors, &existing_journal)?;
@@ -106,11 +112,13 @@ impl LocalFloorStore {
         let high_water_bytes = high_water_bytes.max(1);
         let retained_exceeds_high_water = retained_bytes >= high_water_bytes;
         let compaction_recommended = active_bytes >= high_water_bytes && reclaimable_bytes > 0;
-        let floor_archive_count = list_generation_files(&self.root, FLOORS_JOURNAL_FILE)?.len();
+        let floor_archive_count =
+            list_generation_files_verified(&self.root, &self.root_id, FLOORS_JOURNAL_FILE)?.len();
         let floor_archive_headroom = self
             .max_floor_generation_archives
             .saturating_sub(floor_archive_count);
-        let pending_archive_count = list_generation_files(&self.root, PENDING_JOURNAL_FILE)?.len();
+        let pending_archive_count =
+            list_generation_files_verified(&self.root, &self.root_id, PENDING_JOURNAL_FILE)?.len();
         let pending_archive_headroom = self
             .max_pending_generation_archives
             .saturating_sub(pending_archive_count);
@@ -158,8 +166,13 @@ impl LocalFloorStore {
         &self,
         auto_prune_oldest: bool,
     ) -> Result<FloorJournalCompaction, LocalStoreError> {
-        let existing_raw =
-            read_regular_utf8_bounded(&self.journal_path(), self.max_bytes)?.unwrap_or_default();
+        let existing_raw = read_regular_utf8_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            FLOORS_JOURNAL_FILE,
+            self.max_bytes,
+        )?
+        .unwrap_or_default();
         let existing_journal = parse_floor_journal_lines(&existing_raw)?;
         let active_floors = self.read_all_active_floors_unlocked()?;
         verify_floors_and_journal_consistent(&active_floors, &existing_journal)?;
@@ -191,10 +204,16 @@ impl LocalFloorStore {
                 retained_entries,
             });
         }
-        let existing_archives = list_generation_files(&self.root, FLOORS_JOURNAL_FILE)?;
-        let floor_gen = max_generation_number(&self.root, FLOORS_JOURNAL_FILE)?.max(
-            read_floor_generations_meta(&self.root, FLOORS_GENERATIONS_META_FILE)?,
-        );
+        let existing_archives =
+            list_generation_files_verified(&self.root, &self.root_id, FLOORS_JOURNAL_FILE)?;
+        let floor_gen =
+            max_generation_number_verified(&self.root, &self.root_id, FLOORS_JOURNAL_FILE)?.max(
+                read_floor_generations_meta(
+                    &self.root,
+                    &self.root_id,
+                    FLOORS_GENERATIONS_META_FILE,
+                )?,
+            );
         if existing_archives.len() >= self.max_floor_generation_archives {
             if auto_prune_oldest {
                 let _ = self.prune_generation_archives_locked(
@@ -257,21 +276,18 @@ impl LocalFloorStore {
         meta_file: &str,
         retain_latest: usize,
     ) -> Result<usize, LocalStoreError> {
-        let archives = list_generation_files(&self.root, base_name)?;
+        let archives = list_generation_files_verified(&self.root, &self.root_id, base_name)?;
         let remove_count = archives.len().saturating_sub(retain_latest);
         if remove_count == 0 {
             return Ok(0);
         }
-        let on_disk_max = max_generation_number(&self.root, base_name)?;
-        let meta_max = read_floor_generations_meta(&self.root, meta_file)?;
+        let on_disk_max = max_generation_number_verified(&self.root, &self.root_id, base_name)?;
+        let meta_max = read_floor_generations_meta(&self.root, &self.root_id, meta_file)?;
         let highest_gen = on_disk_max.max(meta_max);
         self.write_floor_generations_meta_locked(meta_file, highest_gen)?;
         for name in archives.iter().take(remove_count) {
-            let _ = verify_existing_plain_dir_with_identity(&self.root, Some(&self.root_id))?;
-            let path = self.root.join(name);
-            let lmeta = fs::symlink_metadata(&path)?;
-            check_plain_regular_file(&lmeta)?;
-            fs::remove_file(&path)?;
+            check_plain_regular_entry_in_verified_dir(&self.root, &self.root_id, name)?;
+            remove_file_in_verified_dir(&self.root, &self.root_id, name)?;
         }
         sync_dir_identity(&self.root, &self.root_id)?;
         Ok(remove_count)

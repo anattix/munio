@@ -870,7 +870,7 @@ fn os_lock_holder_helper_for_subprocess_crash_recovery() -> Result<(), LocalStor
 fn os_exclusive_lock_releases_automatically_after_abrupt_process_termination()
 -> Result<(), LocalStoreError> {
     let dir = temp_dir("lock-crash-recovery");
-    fs::create_dir_all(&dir)?;
+    crate::staging::test_create_dir_all_owner_only(&dir)?;
 
     let exe = std::env::current_exe()?;
     let mut child = Command::new(exe)
@@ -983,7 +983,10 @@ fn fault_injection_durability_barriers_for_pending_intents_and_wal_recovery()
     fault_injection::fail_next_file_syncs(1);
     assert!(matches!(
         store.record_pending_intent(&p1),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::AppendSyncUncertain {
+            stage: "file_sync",
+            ..
+        })
     ));
     assert!(dir.join(PENDING_JOURNAL_FILE).exists());
 
@@ -991,7 +994,7 @@ fn fault_injection_durability_barriers_for_pending_intents_and_wal_recovery()
     fault_injection::fail_next_dir_syncs(1);
     assert!(matches!(
         store.record_pending_intent(&p1),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::PostRenameSyncUncertain { .. })
     ));
 
     // Same-handle retry once I/O recovers performs a validated atomic rewrite + file & dir sync.
@@ -1005,7 +1008,10 @@ fn fault_injection_durability_barriers_for_pending_intents_and_wal_recovery()
     fault_injection::fail_next_file_syncs(1);
     assert!(matches!(
         store.record_pending_intent(&p2),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::AppendSyncUncertain {
+            stage: "file_sync",
+            ..
+        })
     ));
     let mut reopened = LocalFloorStore::open(&dir)?;
     fault_injection::fail_next_file_syncs(1);
@@ -1059,7 +1065,10 @@ fn fault_injection_durability_barriers_for_pending_intents_and_wal_recovery()
     fault_injection::fail_next_file_syncs(1);
     assert!(matches!(
         reopened.record_pending_intent(&p4_fail),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::AppendSyncUncertain {
+            stage: "file_sync",
+            ..
+        })
     ));
     fault_injection::fail_next_file_syncs(1);
     assert!(matches!(
@@ -1069,7 +1078,7 @@ fn fault_injection_durability_barriers_for_pending_intents_and_wal_recovery()
     fault_injection::fail_next_dir_syncs(1);
     assert!(matches!(
         reopened.recover_pending(),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::PostRenameSyncUncertain { .. })
     ));
     fault_injection::reset_counts();
     let recovered_intents = reopened.recover_pending()?;
@@ -1087,7 +1096,10 @@ fn fault_injection_durability_barriers_for_pending_intents_and_wal_recovery()
     fault_injection::fail_next_file_syncs(1);
     assert!(matches!(
         reopened.record_pending_intent(&p5_fail),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::AppendSyncUncertain {
+            stage: "file_sync",
+            ..
+        })
     ));
     fault_injection::reset_counts();
     reopened.record_pending_intent(&p2)?;
@@ -1690,7 +1702,7 @@ fn floor_and_journal_cross_check_blocks_rollback_deletion_and_tampering()
         crate::staging::fault_injection::fail_next_dir_syncs(1);
         assert!(matches!(
             bounded.recover_pending(),
-            Err(LocalStoreError::Io(_))
+            Err(LocalStoreError::PostRenameSyncUncertain { .. })
         ));
     }
     assert_eq!(bounded.recover_pending()?, vec![pb1]);
@@ -1945,7 +1957,10 @@ fn failed_pending_append_recovery_survives_intervening_successful_append_and_pre
     fault_injection::fail_next_file_syncs(1);
     assert!(matches!(
         store.record_pending_intent(&p_a),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::AppendSyncUncertain {
+            stage: "file_sync",
+            ..
+        })
     ));
 
     // 2. Intervening successful append B MUST rewrite the validated raw prefix (including
@@ -1989,7 +2004,10 @@ fn failed_pending_append_recovery_survives_intervening_successful_append_and_pre
     fault_injection::fail_next_file_syncs(2);
     assert!(matches!(
         store.record_pending_intent(&p_d),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::AppendSyncUncertain {
+            stage: "file_sync",
+            ..
+        })
     ));
     assert!(matches!(
         store.record_pending_intent(&p_e),
@@ -2148,7 +2166,10 @@ fn pending_sync_failure_recovery_enforces_fresh_inode_across_reopen_clone_and_se
     fault_injection::fail_next_file_syncs(1);
     assert!(matches!(
         primary.record_pending_intent(&p1),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::AppendSyncUncertain {
+            stage: "file_sync",
+            ..
+        })
     ));
     let expected1 = format!("{seed_raw}{}", encode_pending(&p1));
     drop(primary);
@@ -2169,7 +2190,10 @@ fn pending_sync_failure_recovery_enforces_fresh_inode_across_reopen_clone_and_se
     fault_injection::fail_next_file_syncs(1);
     assert!(matches!(
         reopened.record_pending_intent(&p2),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::AppendSyncUncertain {
+            stage: "file_sync",
+            ..
+        })
     ));
     let expected2 = format!("{expected1}{}", encode_pending(&p2));
     let mut clone_after = reopened.clone();
@@ -2185,7 +2209,10 @@ fn pending_sync_failure_recovery_enforces_fresh_inode_across_reopen_clone_and_se
     fault_injection::fail_next_file_syncs(1);
     assert!(matches!(
         clone_before.record_pending_intent(&p3),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::AppendSyncUncertain {
+            stage: "file_sync",
+            ..
+        })
     ));
     let expected3 = format!("{expected2}{}{}", encode_pending(&p3), encode_pending(&p4));
     clone_after.record_pending_intent(&p4)?;
@@ -2206,7 +2233,10 @@ fn pending_sync_failure_recovery_enforces_fresh_inode_across_reopen_clone_and_se
     fault_injection::fail_next_file_syncs(1);
     assert!(matches!(
         h_writer.record_pending_intent(&p6),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::AppendSyncUncertain {
+            stage: "file_sync",
+            ..
+        })
     ));
     let expected_dir2 = format!("{}{}", encode_pending(&p5), encode_pending(&p6));
     assert_eq!(h_reader_unverified.recover_pending()?.len(), 2);
@@ -2275,7 +2305,7 @@ fn repair_requires_existing_initialized_floor_store_and_atomic_generation_archiv
     // Existing empty directory must fail closed with StoreNotFound without creating `.munio.lock`
     // or `.munio-store-kind`.
     let empty = temp_dir("repair-empty-root");
-    fs::create_dir_all(&empty)?;
+    crate::staging::test_create_dir_all_owner_only(&empty)?;
     assert!(matches!(
         LocalFloorStore::repair_torn_journal_tail(&empty),
         Err(LocalStoreError::StoreNotFound)
@@ -2368,7 +2398,10 @@ fn unchanged_floor_reads_use_shared_lock_and_bounded_io() -> Result<(), LocalSto
         latest = Some(cp);
     }
     let journal_len = fs::metadata(dir.join(FLOORS_JOURNAL_FILE))?.len();
+    #[cfg(unix)]
     assert!(journal_len > crate::staging::VERIFICATION_CHUNK_BYTES);
+    #[cfg(not(unix))]
+    assert!(journal_len > 4096);
 
     // Concurrent reader lock (`SharedDirLock`) does NOT block `current_floor`, `read_journal`,
     // or `journal_status` when no `commit.wal` is pending.
@@ -2401,8 +2434,11 @@ fn unchanged_floor_reads_use_shared_lock_and_bounded_io() -> Result<(), LocalSto
     let mut raw = fs::read(dir.join(FLOORS_JOURNAL_FILE))?;
     raw[5000] = b'!';
     fs::write(dir.join(FLOORS_JOURNAL_FILE), &raw)?;
+    #[cfg(unix)]
     let chunks = usize::try_from(journal_len.div_ceil(crate::staging::VERIFICATION_CHUNK_BYTES))
         .unwrap_or(8);
+    #[cfg(not(unix))]
+    let chunks = 1usize;
     let mut detected = false;
     for _ in 0..=chunks {
         if matches!(
@@ -3199,7 +3235,7 @@ fn open_floor_store_handle_fails_closed_when_root_disappears_or_is_swapped()
     assert!(!dir.exists());
 
     // Replace with empty dir -> StoreNotFound without dropping `.munio.lock`.
-    fs::create_dir_all(&dir)?;
+    crate::staging::test_create_dir_all_owner_only(&dir)?;
     assert!(matches!(
         store.current_floor(&t),
         Err(LocalStoreError::StoreNotFound)
@@ -3414,7 +3450,7 @@ fn floors_subdir_confinement_rejects_symlinks_and_protects_outside_files()
     // 2. Pre-existing `root/floors -> external` fails closed on `open` BEFORE any orphan
     //    reclamation or floor writes, leaving every outside file untouched.
     let dir_pre = temp_dir("floors-symlink-pre-open");
-    fs::create_dir_all(&dir_pre)?;
+    crate::staging::test_create_dir_all_owner_only(&dir_pre)?;
     symlink(&external, dir_pre.join("floors"))?;
     assert!(matches!(
         LocalFloorStore::open(&dir_pre),
@@ -3538,7 +3574,7 @@ fn floor_repair_with_limits_recovers_oversized_journals_and_rejects_invalid_boun
 
     // Failed open on a populated foreign directory leaves NO `.munio.lock` behind.
     let foreign = temp_dir("floor-foreign-no-lock");
-    fs::create_dir_all(&foreign)?;
+    crate::staging::test_create_dir_all_owner_only(&foreign)?;
     fs::write(foreign.join("existing.txt"), b"hello")?;
     assert!(matches!(
         LocalFloorStore::open(&foreign),
@@ -4597,7 +4633,10 @@ fn commit_anchored_advance_reestablishes_unverified_pending_before_publishing_wa
     fault_injection::fail_next_file_syncs(1);
     assert!(matches!(
         handle_a.record_pending_intent(&p1),
-        Err(LocalStoreError::Io(_))
+        Err(LocalStoreError::AppendSyncUncertain {
+            stage: "file_sync",
+            ..
+        })
     ));
     assert!(dir.join(PENDING_JOURNAL_FILE).exists());
     drop(handle_a);
@@ -4758,7 +4797,7 @@ fn floor_and_pending_generation_numbers_remain_monotonic_across_cap_one_and_full
     // `pending.generations.meta` cannot be opened as a receipt journal or staging store.
     for meta_name in [FLOORS_GENERATIONS_META_FILE, PENDING_GENERATIONS_META_FILE] {
         let foreign_dir = temp_dir("foreign-gen-meta");
-        fs::create_dir_all(&foreign_dir)?;
+        crate::staging::test_create_dir_all_owner_only(&foreign_dir)?;
         fs::write(foreign_dir.join(meta_name), "gen-meta-v1|1\n")?;
         assert!(matches!(
             DurableReceiptJournal::open(&foreign_dir),
@@ -4948,6 +4987,181 @@ fn read_journal_recovers_pending_wal_and_rejects_malformed_floor_filename()
         store.read_journal(),
         Err(LocalStoreError::CorruptedRecord(_))
     ));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn floor_store_reopen_bounds_active_floor_scan_at_max_tenants() -> Result<(), LocalStoreError> {
+    let dir = temp_dir("floor-active-scan-bound");
+    let t1 = sample_tenant("ec")?;
+    let t2 = sample_tenant("ed")?;
+    let mut store = LocalFloorStore::open(&dir)?;
+
+    for (tenant, byte) in [(&t1, 0x41), (&t2, 0x42)] {
+        let (p, ack, cp) = make_pending_and_ack(tenant, 1, byte);
+        store.record_pending_intent(&p)?;
+        store.commit_anchored_advance(&p, &ack, cp.clone(), Some(&asserted_anchor(&cp)?))?;
+    }
+    drop(store);
+
+    // Two active floor files: `max_tenants == 2` succeeds, `max_tenants == 1` fails closed during
+    // the streaming floor scan before accumulating a second entry.
+    let ok = LocalFloorStore::open_with_tenant_limits(&dir, MAX_FLOOR_RECORD_BYTES * 3, 1, 2)?;
+    assert_eq!(ok.max_tenants(), 2);
+    drop(ok);
+
+    assert!(matches!(
+        LocalFloorStore::open_with_tenant_limits(&dir, MAX_FLOOR_RECORD_BYTES * 3, 1, 1),
+        Err(LocalStoreError::CapacityExceeded(
+            "existing admitted tenants exceed configured max_tenants limit"
+        ))
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn floor_quarantine_enforces_candidate_cap() -> Result<(), LocalStoreError> {
+    let dir = temp_dir("floor-quarantine-candidate-cap");
+    let t = sample_tenant("ee")?;
+    let mut store = LocalFloorStore::open(&dir)?;
+    let (p, ack, cp) = make_pending_and_ack(&t, 1, 0x55);
+    store.record_pending_intent(&p)?;
+    store.commit_anchored_advance(&p, &ack, cp.clone(), Some(&asserted_anchor(&cp)?))?;
+    drop(store);
+
+    let floors_dir = dir.join("floors");
+    fs::write(floors_dir.join(".ds-a"), b"a")?;
+    fs::write(floors_dir.join(".ds-b"), b"b")?;
+
+    // Valid active `.floor` files do not consume the candidate cap, while unrelated dot entries do.
+    assert!(matches!(
+        LocalFloorStore::quarantine_unrelated_floor_entries_with_candidate_cap(
+            &dir,
+            MAX_FLOOR_RECORD_BYTES * 3,
+            1,
+            2,
+            1,
+        ),
+        Err(LocalStoreError::CapacityExceeded(
+            "local store directory entry limit exceeded"
+        ))
+    ));
+    assert!(floors_dir.join(".ds-a").exists());
+    assert!(floors_dir.join(".ds-b").exists());
+
+    let quarantined = LocalFloorStore::quarantine_unrelated_floor_entries_with_candidate_cap(
+        &dir,
+        MAX_FLOOR_RECORD_BYTES * 3,
+        1,
+        2,
+        2,
+    )?;
+    assert_eq!(
+        quarantined.quarantined_names,
+        vec![".ds-a".to_owned(), ".ds-b".to_owned()]
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn floor_store_supports_configured_max_tenants_past_directory_entry_cap()
+-> Result<(), LocalStoreError> {
+    const MAX_BYTES: u64 = 16_777_216;
+    const SEEDED_TENANTS: usize = 32_768;
+    const MAX_TENANTS: usize = 32_769;
+
+    let dir = temp_dir("floor-past-entry-cap");
+    let store = LocalFloorStore::open_with_tenant_limits(&dir, MAX_BYTES, 1, MAX_TENANTS)?;
+    drop(store);
+
+    let floors_dir = dir.join("floors");
+    fs::create_dir_all(&floors_dir)?;
+    let mut journal_bytes = String::with_capacity(SEEDED_TENANTS * 176);
+    let mut first_tenant = None;
+    for idx in 0..SEEDED_TENANTS {
+        let tenant = TenantId::parse(&format!("00000000-0000-4000-8000-{idx:012x}"))
+            .map_err(|_| LocalStoreError::InvalidInput("seeded tenant"))?;
+        if first_tenant.is_none() {
+            first_tenant = Some(tenant.clone());
+        }
+        let cp = FloorCheckpoint {
+            tenant_id: tenant,
+            epoch: 1,
+            state_digest: digest(0x11),
+        };
+        let encoded = encode_checkpoint(&cp);
+        fs::write(floors_dir.join(floor_file_name(&cp.tenant_id)), &encoded)?;
+        journal_bytes.push_str(&encoded);
+    }
+    fs::write(dir.join(FLOORS_JOURNAL_FILE), journal_bytes.as_bytes())?;
+    let pid = std::process::id();
+    fs::write(
+        floors_dir.join(format!(".tmp.orphan.{pid}.1")),
+        b"orphan-temp",
+    )?;
+    fs::write(
+        floors_dir.join(format!(".tmp.orphan.{pid}.2")),
+        b"orphan-temp",
+    )?;
+
+    let mut store = LocalFloorStore::open_with_tenant_limits(&dir, MAX_BYTES, 1, MAX_TENANTS)?;
+    let tenant_new = TenantId::parse(&format!("00000000-0000-4000-8000-{SEEDED_TENANTS:012x}"))
+        .map_err(|_| LocalStoreError::InvalidInput("new tenant"))?;
+    let (p_new, ack_new, cp_new) = make_pending_and_ack(&tenant_new, 1, 0x22);
+    store.record_pending_intent(&p_new)?;
+    store.commit_anchored_advance(
+        &p_new,
+        &ack_new,
+        cp_new.clone(),
+        Some(&asserted_anchor(&cp_new)?),
+    )?;
+
+    // All store operations must keep working past the 32,768 directory entry cap.
+    let journal = store.read_journal()?;
+    assert_eq!(journal.len(), MAX_TENANTS);
+
+    let existing = first_tenant.ok_or(LocalStoreError::InvalidInput("missing first tenant"))?;
+    let (p_existing, ack_existing, cp_existing) = make_pending_and_ack(&existing, 2, 0x33);
+    store.record_pending_intent(&p_existing)?;
+    store.commit_anchored_advance(
+        &p_existing,
+        &ack_existing,
+        cp_existing.clone(),
+        Some(&asserted_anchor(&cp_existing)?),
+    )?;
+
+    let compacted = store.compact_floor_journal()?;
+    assert_eq!(compacted.retained_entries, MAX_TENANTS);
+    drop(store);
+
+    let mut reopened = LocalFloorStore::open_with_tenant_limits(&dir, MAX_BYTES, 1, MAX_TENANTS)?;
+    assert_eq!(reopened.read_journal()?.len(), MAX_TENANTS);
+
+    let tenant_over = TenantId::parse(&format!("00000000-0000-4000-8000-{MAX_TENANTS:012x}"))
+        .map_err(|_| LocalStoreError::InvalidInput("overflow tenant"))?;
+    let (p_over, _, _) = make_pending_and_ack(&tenant_over, 1, 0x44);
+    assert!(matches!(
+        reopened.record_pending_intent(&p_over),
+        Err(LocalStoreError::CapacityExceeded(
+            "maximum admitted tenant capacity reached"
+        ))
+    ));
+    drop(reopened);
+
+    fs::write(floors_dir.join(".ds-noise"), b"noise")?;
+    let quarantined = LocalFloorStore::quarantine_unrelated_floor_entries_with_limits(
+        &dir,
+        MAX_BYTES,
+        1,
+        MAX_TENANTS,
+    )?;
+    assert_eq!(quarantined.quarantined_names, vec![".ds-noise".to_owned()]);
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

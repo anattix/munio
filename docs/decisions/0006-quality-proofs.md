@@ -136,6 +136,12 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
   `docker pull` retry loop so shared CI runner IPs do not fail on anonymous Docker Hub rate limits.
   No mutation targets, formal verification assertions, coverage floors, or image digest pinning
   checks are relaxed.
+- **2026-12-22 (Bounded Kani Workflow Time Budget):** Introduced
+  `MAX_KANI_PROOFS_TIMEOUT_MINUTES = 120` in `xtask/src/policy/matrix.rs` and raised the
+  `kani-proofs` job `timeout-minutes` in `.github/workflows/ci.yml` from `60` to `120` so the
+  expanding sequential workspace harness suite (measured at `67m51s` on `ubuntu-24.04`) completes
+  reliably with headroom. No per-harness timeout, memory ceiling, solver, or proof assertion is
+  relaxed.
 - **2026-12-10 (Structured Kani Unreachable-Check Classification):** Replaced description-prefix
   exemptions in `xtask/src/evidence.rs` (`verify_kani_log_output`) with structured CBMC/Kani
   property-class classification (`<owner>.<class>.<index>`). Harness-owned assertions

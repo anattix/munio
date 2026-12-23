@@ -50,6 +50,34 @@ pub enum LocalStoreError {
     Digest(DigestError),
     /// Underlying filesystem IO failure.
     Io(std::io::Error),
+    /// Append bytes were written to the target file, but the subsequent file or directory
+    /// durability sync failed. Those bytes may remain visible on disk and later become durable, so
+    /// callers must reconcile state (for example via fresh-inode verification or rewrite) before
+    /// retrying the append.
+    AppendSyncUncertain {
+        /// Durability barrier stage that failed (`"file_sync"` or `"dir_sync"`).
+        stage: &'static str,
+        /// Underlying OS I/O error returned by the failed sync barrier.
+        source: std::io::Error,
+    },
+    /// Atomic file replacement succeeded at the filesystem rename boundary, but the subsequent
+    /// directory durability sync failed. The replaced target file is already visible on disk and
+    /// may become durable across a crash, so callers must reconcile state or idempotently retry
+    /// rather than assuming the replacement did not commit.
+    PostRenameSyncUncertain {
+        /// Underlying OS I/O error returned by the failed post-rename directory sync barrier.
+        source: std::io::Error,
+    },
+    /// A write or partial append failed AND the subsequent best-effort rollback or temporary-file
+    /// cleanup also failed, leaving on-disk state requiring explicit reconciliation before retry.
+    RollbackFailed {
+        /// Diagnostic from the primary write failure.
+        primary: String,
+        /// Diagnostic from the failed rollback or cleanup attempt.
+        rollback: String,
+    },
+    /// Filesystem permissions prevented verifying store boundary or ancestor invariants.
+    PermissionDenied(&'static str),
 }
 
 impl fmt::Display for LocalStoreError {
@@ -89,6 +117,19 @@ impl fmt::Display for LocalStoreError {
             }
             Self::Digest(err) => write!(f, "local store digest error: {err}"),
             Self::Io(err) => write!(f, "local store IO error: {err}"),
+            Self::AppendSyncUncertain { stage, source } => write!(
+                f,
+                "local store append durability uncertain after write ({stage} failed; reconciliation required before retry): {source}"
+            ),
+            Self::PostRenameSyncUncertain { source } => write!(
+                f,
+                "local store post-rename directory durability uncertain (reconciliation required before retry): {source}"
+            ),
+            Self::RollbackFailed { primary, rollback } => write!(
+                f,
+                "local store operation failed ({primary}) and rollback also failed ({rollback})"
+            ),
+            Self::PermissionDenied(msg) => write!(f, "local store permission denied: {msg}"),
         }
     }
 }
@@ -99,6 +140,9 @@ impl std::error::Error for LocalStoreError {
             Self::Kernel(err) => Some(err),
             Self::Digest(err) => Some(err),
             Self::Io(err) => Some(err),
+            Self::AppendSyncUncertain { source, .. } | Self::PostRenameSyncUncertain { source } => {
+                Some(source)
+            }
             Self::AnchorNotCommitted(_)
             | Self::UnsupportedOperation(_)
             | Self::PendingIntentRequired
@@ -110,7 +154,9 @@ impl std::error::Error for LocalStoreError {
             | Self::CorruptedRecord(_)
             | Self::ConflictingReceipt
             | Self::LockContended
-            | Self::PoisonedState(_) => None,
+            | Self::PoisonedState(_)
+            | Self::RollbackFailed { .. }
+            | Self::PermissionDenied(_) => None,
         }
     }
 }

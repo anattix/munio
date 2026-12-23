@@ -1679,7 +1679,7 @@ mod tests {
             );
         }
         let balanced_ok = tokenize_rust_source(
-            "#![no_std]\nfn f(a: [u8; 1]) { let _ = (a,); }\n#[cfg(test)]\nextern crate std;\n",
+            "#![no_std]\nfn include() {}\nfn f(a: [u8; 1]) { let _ = (a,); }\npub(crate) fn helper() {}\nextern \"C\" { fn c_sym(); }\n#[cfg(test)]\nextern crate std;\n",
         )?;
         validate_transitive_no_std_tokens(&balanced_ok)?;
 

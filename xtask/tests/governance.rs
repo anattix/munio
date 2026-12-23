@@ -156,9 +156,19 @@ fn copy_seed_files(src_root: &Path, dst_root: &Path) -> Result<(), String> {
         "xtask/src/lib.rs",
         "crates/munio-contracts/src/protection.rs",
         "crates/munio-store-local/src/lib.rs",
-        "crates/munio-store-local/src/staging.rs",
+        "crates/munio-store-local/src/staging/mod.rs",
+        "crates/munio-store-local/src/staging/custody.rs",
+        "crates/munio-store-local/src/staging/lock.rs",
+        "crates/munio-store-local/src/staging_portable.rs",
+        "crates/munio-store-local/src/windows_probe.rs",
         "crates/munio-store-local/src/receipt_journal/state.rs",
+        "crates/munio-store-local/src/receipt_journal/portable_state.rs",
         "crates/munio-store-local/src/floor_store/mod.rs",
+        "Cargo.lock",
+        "supply-chain/config.toml",
+        "supply-chain/audits.toml",
+        "supply-chain/imports.lock",
+        "crates/munio-store-local/Cargo.toml",
         "docs/decisions/0001-topology.md",
         "docs/decisions/0002-gatekeeper.md",
         "docs/decisions/0003-compatibility.md",
@@ -898,7 +908,9 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "crates/munio-store-local/src/receipt_journal/state.rs",
         "crates/munio-store-local/src/receipt_journal/wal.rs",
         "crates/munio-store-local/src/receipt_journal/witness.rs",
-        "crates/munio-store-local/src/staging.rs",
+        "crates/munio-store-local/src/staging/custody.rs",
+        "crates/munio-store-local/src/staging/lock.rs",
+        "crates/munio-store-local/src/staging/mod.rs",
         "crates/munio-support-profiles/src/register.rs",
         "crates/munio-support-profiles/src/resolver.rs",
         "crates/munio-tenancy/src/break_glass.rs",
@@ -978,9 +990,19 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "xtask/src/lib.rs",
         "crates/munio-contracts/src/protection.rs",
         "crates/munio-store-local/src/lib.rs",
-        "crates/munio-store-local/src/staging.rs",
+        "crates/munio-store-local/src/staging/mod.rs",
+        "crates/munio-store-local/src/staging/custody.rs",
+        "crates/munio-store-local/src/staging/lock.rs",
+        "crates/munio-store-local/src/staging_portable.rs",
+        "crates/munio-store-local/src/windows_probe.rs",
         "crates/munio-store-local/src/receipt_journal/state.rs",
+        "crates/munio-store-local/src/receipt_journal/portable_state.rs",
         "crates/munio-store-local/src/floor_store/mod.rs",
+        "Cargo.lock",
+        "supply-chain/config.toml",
+        "supply-chain/audits.toml",
+        "supply-chain/imports.lock",
+        "crates/munio-store-local/Cargo.toml",
     ] {
         let dst = fixture_root.join(rel);
         if let Some(parent) = dst.parent() {
@@ -2702,8 +2724,13 @@ fn governance_cases_hygiene_regression_fixture_matches_expected_outcomes() -> Re
         "xtask/src/lib.rs",
         "crates/munio-contracts/src/protection.rs",
         "crates/munio-store-local/src/lib.rs",
-        "crates/munio-store-local/src/staging.rs",
+        "crates/munio-store-local/src/staging/mod.rs",
+        "crates/munio-store-local/src/staging/custody.rs",
+        "crates/munio-store-local/src/staging/lock.rs",
+        "crates/munio-store-local/src/staging_portable.rs",
+        "crates/munio-store-local/src/windows_probe.rs",
         "crates/munio-store-local/src/receipt_journal/state.rs",
+        "crates/munio-store-local/src/receipt_journal/portable_state.rs",
         "crates/munio-store-local/src/floor_store/mod.rs",
     ] {
         let dst = walker_root.join(rel);
@@ -7095,6 +7122,25 @@ fn policy_check_rejects_native_ci_matrix_and_aggregate_drift() -> Result<(), Str
         run_policy_check_clean_env(seed_str),
         Err("ci-custody-seal-job-drift".to_owned())
     );
+
+    // 6b. Dropping required primary-Linux steps (all-target `cargo fetch --locked`,
+    //     aarch64/FreeBSD cross-target check, or `umask 0002` nextest) fails closed.
+    for dropped_block in [
+        "      - name: Fetch locked dependencies for all targets\n        run: cargo fetch --locked\n",
+        "      - name: Unix cross-target check\n        env:\n          RUSTFLAGS: \"-D warnings\"\n        run: |\n          rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n          cargo check -p munio-store-local --all-targets --locked --target aarch64-unknown-linux-gnu\n          cargo check -p munio-store-local --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n          cargo check -p munio-store-local --all-targets --locked --target x86_64-unknown-freebsd\n          cargo check -p munio-store-local --all-targets --all-features --locked --target x86_64-unknown-freebsd\n",
+        "          cargo check -p munio-store-local --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n",
+        "          cargo check -p munio-store-local --all-targets --all-features --locked --target x86_64-unknown-freebsd\n",
+        "      - name: Nextest suite under umask 0002 (CI profile)\n        run: |\n          umask 0002\n          cargo nextest run --workspace --locked --profile ci\n",
+    ] {
+        let drifted_ci = orig_ci.replace(dropped_block, "");
+        assert_ne!(drifted_ci, orig_ci);
+        fs::write(&ci_path, &drifted_ci)
+            .map_err(|e| format!("write dropped-primary-step ci.yml: {e}"))?;
+        assert_eq!(
+            run_policy_check_clean_env(seed_str),
+            Err("ci-matrix-job-drift".to_owned())
+        );
+    }
     fs::write(&ci_path, &orig_ci).map_err(|e| format!("restore ci.yml: {e}"))?;
 
     // 7. Drifting `[toolchain].channel` in `ci/tools.lock.toml` away from `rust-toolchain.toml`

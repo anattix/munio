@@ -3,3 +3,23 @@
 
 [cargo-vet]
 version = "0.10"
+
+[[exemptions.libc]]
+version = "0.2.191"
+criteria = "safe-to-deploy"
+notes = "Governed by governance/exceptions.toml#unix-dirfd-os-ffi-exemptions (owner = supply-chain, review_by = 2027-03-07): platform C ABI bindings, helper routines, and target-detection build script pulled by rustix 1.1.6 on Unix."
+
+[[exemptions.linux-raw-sys]]
+version = "0.12.1"
+criteria = "safe-to-deploy"
+notes = "Governed by governance/exceptions.toml#unix-dirfd-os-ffi-exemptions (owner = supply-chain, review_by = 2027-03-07): generated Linux ABI type and constant definitions compiled by rustix 1.1.6 on Linux targets alongside use-libc (syscall dispatch uses libc rather than raw syscalls; not compiled on macOS, BSD, or Windows)."
+
+[[exemptions.rustix]]
+version = "1.1.6"
+criteria = "safe-to-deploy"
+notes = "Governed by governance/exceptions.toml#unix-dirfd-os-ffi-exemptions (owner = supply-chain, review_by = 2027-03-07): typed Unix syscall wrappers (fs, process, std, use-libc) used by munio-store-local for dirfd-relative custody operations while preserving #![forbid(unsafe_code)]."
+
+[[exemptions.windows-sys]]
+version = "0.61.2"
+criteria = "safe-to-deploy"
+notes = "Governed by governance/exceptions.toml#unix-dirfd-os-ffi-exemptions (owner = supply-chain, review_by = 2027-03-07): target-gated generated Windows FFI bindings present in Cargo.lock via rustix and errno metadata (never compiled or linked on Unix or Windows builds of munio-store-local)."

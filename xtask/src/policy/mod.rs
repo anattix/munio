@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::hygiene::{unquote_toml_string, validate_cooldown_projection};
 
@@ -318,8 +318,9 @@ pub(crate) fn validate_dev_only_reference_crates(cargo_metadata_json: &str) -> R
 /// Verify that test-only crate features (such as `munio-custody/scrub-observer`,
 /// `munio-patch/test-support`, `munio-selfservice/compile-fail-fingerprint`,
 /// `munio-selfservice/test-support`, and `munio-tenancy/compile-fail-fingerprint`) are never
-/// enabled through normal or build dependencies, never enabled by a crate's `default` feature,
-/// and never forwarded by another crate's `[features]` table across the Cargo metadata graph.
+/// enabled through normal or build dependencies, never enabled by a crate's `default` or other
+/// features, and never forwarded by another crate's `[features]` table across the Cargo metadata
+/// graph.
 pub(crate) fn validate_dev_only_crate_features(cargo_metadata_json: &str) -> Result<(), String> {
     use crate::evidence::JsonValue;
 
@@ -360,10 +361,12 @@ pub(crate) fn validate_dev_only_crate_features(cargo_metadata_json: &str) -> Res
             let Some(JsonValue::Array(dep_features)) = dep.get("features") else {
                 return Err("invalid-cargo-metadata-json".to_owned());
             };
-            let is_dev = matches!(
-                dep.get("kind"),
-                Some(JsonValue::String(kind)) if kind == "dev"
-            );
+            let is_dev = match dep.get("kind") {
+                Some(JsonValue::String(kind)) if kind == "dev" => true,
+                Some(JsonValue::String(kind)) if kind == "build" => false,
+                Some(JsonValue::Null) | None => false,
+                _ => return Err("invalid-cargo-metadata-json".to_owned()),
+            };
             for raw_feat in dep_features {
                 let JsonValue::String(feat_name) = raw_feat else {
                     return Err("invalid-cargo-metadata-json".to_owned());
@@ -1247,9 +1250,34 @@ struct GovernanceExceptionDraft {
     status: Option<String>,
     owner: Option<String>,
     scope: Option<Vec<String>>,
+    vet_exemptions: Option<Vec<String>>,
     risk: Option<String>,
     compensating_controls: Option<Vec<String>>,
     review_by: Option<String>,
+}
+
+/// Validated governance exception record parsed once by [`validate_governance_exceptions`] and
+/// reused directly by downstream checks such as [`validate_supply_chain_vet_exemptions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ValidatedGovernanceException {
+    pub(crate) id: String,
+    pub(crate) status: String,
+    pub(crate) scope: Vec<String>,
+    pub(crate) vet_exemptions: Vec<(String, String)>,
+}
+
+fn parse_vet_exemption_spec(raw: &str) -> Result<(String, String), String> {
+    let Some((crate_name, version)) = raw.trim().split_once(' ') else {
+        return Err("malformed-governance-exception".to_owned());
+    };
+    if version.contains(char::is_whitespace)
+        || !crate_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("malformed-governance-exception".to_owned());
+    }
+    Ok((crate_name.to_owned(), version.to_owned()))
 }
 
 fn finalize_governance_exception(
@@ -1258,12 +1286,12 @@ fn finalize_governance_exception(
     registered_roles: &BTreeSet<String>,
     seen_ids: &mut BTreeSet<String>,
     today_utc: (u32, u32, u32),
-) -> Result<(), String> {
+) -> Result<ValidatedGovernanceException, String> {
     let id = draft
         .id
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "malformed-governance-exception".to_owned())?;
-    if !seen_ids.insert(id) {
+    if !seen_ids.insert(id.clone()) {
         return Err("duplicate-governance-exception-id".to_owned());
     }
     let status = draft
@@ -1296,6 +1324,20 @@ fn finalize_governance_exception(
             return Err("missing-governance-exception-scope-path".to_owned());
         }
     }
+    let mut parsed_vet_exemptions = Vec::new();
+    if let Some(vet_items) = draft.vet_exemptions {
+        if vet_items.is_empty() {
+            return Err("empty-governance-exception-vet-exemptions".to_owned());
+        }
+        let mut seen_vet = BTreeSet::new();
+        for item in &vet_items {
+            let parsed = parse_vet_exemption_spec(item)?;
+            if !seen_vet.insert(parsed.clone()) {
+                return Err("duplicate-governance-exception-vet-exemption".to_owned());
+            }
+            parsed_vet_exemptions.push(parsed);
+        }
+    }
     let _risk = draft
         .risk
         .filter(|s| !s.trim().is_empty())
@@ -1313,17 +1355,23 @@ fn finalize_governance_exception(
     if status != "closed" && review_by < today_utc {
         return Err("overdue-governance-exception".to_owned());
     }
-    Ok(())
+    Ok(ValidatedGovernanceException {
+        id,
+        status,
+        scope,
+        vet_exemptions: parsed_vet_exemptions,
+    })
 }
 
 /// Validate `governance/exceptions.toml` schema, unique IDs, recognized status, registered
-/// owner role, existing scope paths, non-empty compensating controls, and non-overdue review dates.
+/// owner role, existing scope paths, non-empty compensating controls, and non-overdue review dates,
+/// returning the typed validated exception records.
 pub(crate) fn validate_governance_exceptions(
     repo_root: &Path,
     exceptions_toml: &str,
     identities_toml: &str,
     today_utc: (u32, u32, u32),
-) -> Result<(), String> {
+) -> Result<Vec<ValidatedGovernanceException>, String> {
     let registered_roles: BTreeSet<String> =
         extract_toml_array(identities_toml, "roles", "registered")
             .map(|arr| parse_string_list(&arr))
@@ -1333,6 +1381,7 @@ pub(crate) fn validate_governance_exceptions(
     let mut schema_version_ok = false;
     let mut current: Option<GovernanceExceptionDraft> = None;
     let mut seen_ids = BTreeSet::new();
+    let mut validated = Vec::new();
     let mut active_array_key: Option<String> = None;
     let mut active_array_buf = String::new();
 
@@ -1352,6 +1401,7 @@ pub(crate) fn validate_governance_exceptions(
                 };
                 match arr_key.as_str() {
                     "scope" => draft.scope = Some(items),
+                    "vet_exemptions" => draft.vet_exemptions = Some(items),
                     "compensating_controls" => draft.compensating_controls = Some(items),
                     _ => return Err("malformed-governance-exception".to_owned()),
                 }
@@ -1362,13 +1412,13 @@ pub(crate) fn validate_governance_exceptions(
         }
         if trimmed == "[[exceptions]]" {
             if let Some(prev) = current.take() {
-                finalize_governance_exception(
+                validated.push(finalize_governance_exception(
                     prev,
                     repo_root,
                     &registered_roles,
                     &mut seen_ids,
                     today_utc,
-                )?;
+                )?);
             }
             current = Some(GovernanceExceptionDraft::default());
             continue;
@@ -1409,12 +1459,13 @@ pub(crate) fn validate_governance_exceptions(
                 }
                 *slot = Some(unquoted.to_owned());
             }
-            "scope" | "compensating_controls" => {
+            "scope" | "vet_exemptions" | "compensating_controls" => {
                 if !val.starts_with('[') {
                     return Err("malformed-governance-exception".to_owned());
                 }
                 let already_set = match key {
                     "scope" => draft.scope.is_some(),
+                    "vet_exemptions" => draft.vet_exemptions.is_some(),
                     _ => draft.compensating_controls.is_some(),
                 };
                 if already_set {
@@ -1424,6 +1475,8 @@ pub(crate) fn validate_governance_exceptions(
                     let items = parse_string_list(val);
                     if key == "scope" {
                         draft.scope = Some(items);
+                    } else if key == "vet_exemptions" {
+                        draft.vet_exemptions = Some(items);
                     } else {
                         draft.compensating_controls = Some(items);
                     }
@@ -1440,13 +1493,1062 @@ pub(crate) fn validate_governance_exceptions(
         return Err("malformed-governance-exception".to_owned());
     }
     if let Some(last) = current {
-        finalize_governance_exception(
+        validated.push(finalize_governance_exception(
             last,
             repo_root,
             &registered_roles,
             &mut seen_ids,
             today_utc,
-        )?;
+        )?);
+    }
+    Ok(validated)
+}
+
+/// Verify that every Windows or non-Unix portable source module under
+/// `crates/munio-store-local/src/` (whether matched by filename convention `windows_*.rs`,
+/// `portable_*.rs`, `*_portable.rs`, or declared as a non-test external module under
+/// `#[cfg(...)]` referencing `windows` or `not(unix)`) is explicitly listed in the `scope` of the
+/// accepted `windows-pure-std-local-store-durability-and-identity` governance exception.
+pub(crate) fn validate_windows_local_store_exception_scope(
+    repo_root: &Path,
+    exceptions: &[ValidatedGovernanceException],
+) -> Result<(), String> {
+    let store_src = repo_root.join("crates/munio-store-local/src");
+    if !store_src.is_dir() {
+        return Ok(());
+    }
+    let mut rs_files = BTreeSet::new();
+    collect_rs_files_recursively(&store_src, &mut rs_files)?;
+    let mut windows_modules = BTreeSet::new();
+    for file_path in &rs_files {
+        let rel = repo_relative_slash_path(repo_root, file_path)
+            .ok_or_else(|| "unreadable-local-store-src-dir".to_owned())?;
+        if let Some(name_str) = file_path.file_name().and_then(|n| n.to_str())
+            && is_windows_or_portable_filename(name_str)
+        {
+            windows_modules.insert(rel);
+        }
+        let source = fs::read_to_string(file_path)
+            .map_err(|_| "unreadable-local-store-src-dir".to_owned())?;
+        for resolved in collect_cfg_windows_or_non_unix_external_modules(file_path, &source)? {
+            let resolved_rel = repo_relative_slash_path(repo_root, &resolved)
+                .ok_or_else(|| "unreadable-local-store-src-dir".to_owned())?;
+            windows_modules.insert(resolved_rel);
+        }
+    }
+    if windows_modules.is_empty() {
+        return Ok(());
+    }
+    let Some(exception) = exceptions.iter().find(|exc| {
+        exc.id == "windows-pure-std-local-store-durability-and-identity" && exc.status == "accepted"
+    }) else {
+        return Err("missing-windows-local-store-exception-scope".to_owned());
+    };
+    let declared_scope: BTreeSet<&str> = exception.scope.iter().map(String::as_str).collect();
+    for rel_path in &windows_modules {
+        if !declared_scope.contains(rel_path.as_str()) {
+            return Err("missing-windows-local-store-exception-scope".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn collect_rs_files_recursively(dir: &Path, out: &mut BTreeSet<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|_| "unreadable-local-store-src-dir".to_owned())?;
+    for entry in entries {
+        let entry = entry.map_err(|_| "unreadable-local-store-src-dir".to_owned())?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_files_recursively(&path, out)?;
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.insert(path);
+        }
+    }
+    Ok(())
+}
+
+fn repo_relative_slash_path(repo_root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(repo_root).ok()?;
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        match component {
+            std::path::Component::Normal(seg) => parts.push(seg.to_str()?.to_owned()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop()?;
+            }
+            _ => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn is_windows_or_portable_filename(name: &str) -> bool {
+    name.ends_with(".rs")
+        && (name.starts_with("windows_")
+            || name.starts_with("portable_")
+            || name.ends_with("_portable.rs"))
+}
+
+fn collect_cfg_windows_or_non_unix_external_modules(
+    declaring_file: &Path,
+    source: &str,
+) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    let mut pending_attrs: Vec<String> = Vec::new();
+    let mut active_attr: Option<String> = None;
+    let mut bracket_depth: usize = 0;
+
+    for raw_line in source.lines() {
+        let code = raw_line.split("//").next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        if let Some(mut buf) = active_attr.take() {
+            buf.push(' ');
+            buf.push_str(code);
+            bracket_depth = update_bracket_depth(bracket_depth, code);
+            if bracket_depth == 0 {
+                pending_attrs.push(buf);
+            } else {
+                active_attr = Some(buf);
+            }
+            continue;
+        }
+        if code.starts_with("#[") {
+            let depth = update_bracket_depth(0, code);
+            if depth == 0 {
+                pending_attrs.push(code.to_owned());
+            } else {
+                bracket_depth = depth;
+                active_attr = Some(code.to_owned());
+            }
+            continue;
+        }
+        if let Some(mod_ident) = parse_external_mod_declaration(code)
+            && mod_ident != "tests"
+            && !pending_attrs.iter().any(|attr| cfg_attr_is_test_only(attr))
+        {
+            let mut targets_windows_or_non_unix = false;
+            for attr in &pending_attrs {
+                if cfg_attr_targets_windows_or_non_unix(attr)? {
+                    targets_windows_or_non_unix = true;
+                }
+            }
+            if targets_windows_or_non_unix {
+                let explicit_path = pending_attrs.iter().find_map(|attr| parse_path_attr(attr));
+                out.push(resolve_external_mod_file(
+                    declaring_file,
+                    mod_ident,
+                    explicit_path.as_deref(),
+                ));
+            }
+        }
+        pending_attrs.clear();
+    }
+    Ok(out)
+}
+
+fn update_bracket_depth(mut depth: usize, fragment: &str) -> usize {
+    for ch in fragment.chars() {
+        match ch {
+            '[' => depth = depth.saturating_add(1),
+            ']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    depth
+}
+
+fn parse_external_mod_declaration(line: &str) -> Option<&str> {
+    let without_semi = line.strip_suffix(';')?.trim_end();
+    let rest = if let Some(after_pub) = without_semi.strip_prefix("pub") {
+        let trimmed = after_pub.trim_start();
+        if let Some(after_lparen) = trimmed.strip_prefix('(') {
+            let (_, after_rparen) = after_lparen.split_once(')')?;
+            after_rparen.trim_start()
+        } else if after_pub.starts_with(|c: char| c.is_ascii_whitespace()) {
+            trimmed
+        } else {
+            return None;
+        }
+    } else {
+        without_semi
+    };
+    let ident = rest.strip_prefix("mod")?.trim_start();
+    if ident.is_empty()
+        || !ident
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    Some(ident)
+}
+
+fn strip_cfg_attr_inner(attr: &str) -> Option<&str> {
+    let inner = attr.trim().strip_prefix("#[")?.strip_suffix(']')?.trim();
+    let args = inner.strip_prefix("cfg")?.trim();
+    args.strip_prefix('(')?.strip_suffix(')')
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TriBool {
+    True,
+    False,
+    Unknown,
+}
+
+enum CfgExpr {
+    All(Vec<CfgExpr>),
+    Any(Vec<CfgExpr>),
+    Not(Box<CfgExpr>),
+    Atom { key: String, value: Option<String> },
+}
+
+impl CfgExpr {
+    fn eval(&self, env: &dyn Fn(&str, Option<&str>) -> TriBool) -> TriBool {
+        match self {
+            Self::All(items) => {
+                let mut saw_unknown = false;
+                for item in items {
+                    match item.eval(env) {
+                        TriBool::False => return TriBool::False,
+                        TriBool::Unknown => saw_unknown = true,
+                        TriBool::True => {}
+                    }
+                }
+                if saw_unknown {
+                    TriBool::Unknown
+                } else {
+                    TriBool::True
+                }
+            }
+            Self::Any(items) => {
+                let mut saw_unknown = false;
+                for item in items {
+                    match item.eval(env) {
+                        TriBool::True => return TriBool::True,
+                        TriBool::Unknown => saw_unknown = true,
+                        TriBool::False => {}
+                    }
+                }
+                if saw_unknown {
+                    TriBool::Unknown
+                } else {
+                    TriBool::False
+                }
+            }
+            Self::Not(inner) => match inner.eval(env) {
+                TriBool::True => TriBool::False,
+                TriBool::False => TriBool::True,
+                TriBool::Unknown => TriBool::Unknown,
+            },
+            Self::Atom { key, value } => env(key, value.as_deref()),
+        }
+    }
+}
+
+/// Supported Windows `(target_env, target_vendor)` configurations evaluated when checking whether
+/// an external `#[cfg(...)]` module declaration may compile on Windows.
+const SUPPORTED_WINDOWS_TARGETS: &[(&str, &str)] = &[
+    ("msvc", "pc"),
+    ("msvc", "uwp"),
+    ("gnu", "pc"),
+    ("gnu", "uwp"),
+    ("gnullvm", "pc"),
+    ("gnullvm", "uwp"),
+];
+
+struct CfgParser<'a> {
+    rest: &'a str,
+}
+
+impl<'a> CfgParser<'a> {
+    fn skip_ws(&mut self) {
+        self.rest = self.rest.trim_start();
+    }
+
+    fn parse_ident(&mut self) -> Option<&'a str> {
+        self.skip_ws();
+        let end = self
+            .rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(self.rest.len());
+        if end == 0 {
+            return None;
+        }
+        let ident = &self.rest[..end];
+        self.rest = &self.rest[end..];
+        Some(ident)
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        self.skip_ws();
+        let after_q = self.rest.strip_prefix('"')?;
+        let (val, tail) = after_q.split_once('"')?;
+        self.rest = tail;
+        Some(val.to_owned())
+    }
+
+    fn parse_list(&mut self) -> Option<Vec<CfgExpr>> {
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws();
+            if let Some(tail) = self.rest.strip_prefix(')') {
+                self.rest = tail;
+                return Some(items);
+            }
+            items.push(self.parse_expr()?);
+            self.skip_ws();
+            if let Some(tail) = self.rest.strip_prefix(',') {
+                self.rest = tail;
+            } else {
+                let tail = self.rest.strip_prefix(')')?;
+                self.rest = tail;
+                return Some(items);
+            }
+        }
+    }
+
+    fn parse_expr(&mut self) -> Option<CfgExpr> {
+        let ident = self.parse_ident()?;
+        self.skip_ws();
+        if let Some(tail) = self.rest.strip_prefix('(') {
+            self.rest = tail;
+            return match ident {
+                "all" => Some(CfgExpr::All(self.parse_list()?)),
+                "any" => Some(CfgExpr::Any(self.parse_list()?)),
+                "not" => {
+                    let inner = self.parse_expr()?;
+                    self.skip_ws();
+                    self.rest = self.rest.strip_prefix(')')?;
+                    Some(CfgExpr::Not(Box::new(inner)))
+                }
+                _ => None,
+            };
+        }
+        let value = if let Some(tail) = self.rest.strip_prefix('=') {
+            self.rest = tail;
+            Some(self.parse_string()?)
+        } else {
+            None
+        };
+        Some(CfgExpr::Atom {
+            key: ident.to_owned(),
+            value,
+        })
+    }
+}
+
+fn parse_cfg_expr(input: &str) -> Option<CfgExpr> {
+    let mut parser = CfgParser { rest: input };
+    let expr = parser.parse_expr()?;
+    parser.skip_ws();
+    parser.rest.is_empty().then_some(expr)
+}
+
+fn cfg_attr_is_test_only(attr: &str) -> bool {
+    let Some(raw) = strip_cfg_attr_inner(attr) else {
+        return false;
+    };
+    let Some(expr) = parse_cfg_expr(raw) else {
+        return false;
+    };
+    expr.eval(&|key, value| {
+        if key == "test" && value.is_none() {
+            TriBool::False
+        } else {
+            TriBool::Unknown
+        }
+    }) == TriBool::False
+}
+
+fn cfg_attr_targets_windows_or_non_unix(attr: &str) -> Result<bool, String> {
+    let Some(raw) = strip_cfg_attr_inner(attr) else {
+        return Ok(false);
+    };
+    let Some(expr) = parse_cfg_expr(raw) else {
+        return Err("unparseable-cfg-attribute".to_owned());
+    };
+    Ok(SUPPORTED_WINDOWS_TARGETS.iter().any(|&(env, vendor)| {
+        expr.eval(&|key, value| match (key, value) {
+            ("windows", None)
+            | ("target_os", Some("windows"))
+            | ("target_family", Some("windows")) => TriBool::True,
+            ("unix", None)
+            | ("test", None)
+            | ("target_os", Some(_))
+            | ("target_family", Some(_)) => TriBool::False,
+            ("target_env", Some(v)) => {
+                if v == env {
+                    TriBool::True
+                } else {
+                    TriBool::False
+                }
+            }
+            ("target_vendor", Some(v)) => {
+                if v == vendor {
+                    TriBool::True
+                } else {
+                    TriBool::False
+                }
+            }
+            _ => TriBool::Unknown,
+        }) != TriBool::False
+    }))
+}
+
+fn parse_path_attr(attr: &str) -> Option<String> {
+    let inner = attr.trim().strip_prefix("#[")?.strip_suffix(']')?.trim();
+    let rhs = inner.strip_prefix("path")?.trim().strip_prefix('=')?.trim();
+    let quoted = rhs.strip_prefix('"')?.strip_suffix('"')?;
+    Some(quoted.to_owned())
+}
+
+fn resolve_external_mod_file(
+    declaring_file: &Path,
+    mod_ident: &str,
+    explicit_path: Option<&str>,
+) -> PathBuf {
+    let parent = declaring_file.parent().unwrap_or_else(|| Path::new(""));
+    let stem = declaring_file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let mod_base = if matches!(stem, "lib" | "main" | "mod") {
+        parent.to_path_buf()
+    } else {
+        parent.join(stem)
+    };
+    if let Some(rel_path) = explicit_path {
+        let candidate = mod_base.join(rel_path);
+        if candidate.is_file() {
+            return candidate;
+        }
+        let parent_candidate = parent.join(rel_path);
+        if parent_candidate.is_file() {
+            return parent_candidate;
+        }
+        return candidate;
+    }
+    let file_candidate = mod_base.join(format!("{mod_ident}.rs"));
+    if file_candidate.is_file() {
+        return file_candidate;
+    }
+    let dir_candidate = mod_base.join(mod_ident).join("mod.rs");
+    if dir_candidate.is_file() {
+        return dir_candidate;
+    }
+    file_candidate
+}
+
+fn split_toml_key_segments(raw: &str) -> Result<Vec<(String, bool)>, String> {
+    let err = || "malformed-supply-chain-vet-exemption".to_owned();
+    let mut rest = raw.trim_matches([' ', '\t']);
+    if rest.is_empty() {
+        return Err(err());
+    }
+    let mut out = Vec::new();
+    loop {
+        let (seg, quoted, after) = if let Some(after_q) = rest.strip_prefix('"') {
+            let (inner, after) = after_q.split_once('"').ok_or_else(err)?;
+            if inner.contains('\\') {
+                return Err(err());
+            }
+            (inner.to_owned(), true, after)
+        } else if let Some(after_q) = rest.strip_prefix('\'') {
+            let (inner, after) = after_q.split_once('\'').ok_or_else(err)?;
+            (inner.to_owned(), true, after)
+        } else {
+            let end = rest.find(['.', ' ', '\t']).unwrap_or(rest.len());
+            let bare = &rest[..end];
+            if bare.is_empty()
+                || !bare
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return Err(err());
+            }
+            (bare.to_owned(), false, &rest[end..])
+        };
+        out.push((seg, quoted));
+        let next = after.trim_start_matches([' ', '\t']);
+        if next.is_empty() {
+            return Ok(out);
+        }
+        let Some(after_dot) = next.strip_prefix('.') else {
+            return Err(err());
+        };
+        rest = after_dot.trim_start_matches([' ', '\t']);
+        if rest.is_empty() {
+            return Err(err());
+        }
+    }
+}
+
+fn has_balanced_toml_delimiters_outside_quotes(line: &str) -> bool {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut square_depth: i32 = 0;
+    let mut brace_depth: i32 = 0;
+    for ch in line.chars() {
+        if in_double {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '[' => square_depth += 1,
+            ']' => {
+                square_depth -= 1;
+                if square_depth < 0 {
+                    return false;
+                }
+            }
+            '{' => brace_depth += 1,
+            '}' => {
+                brace_depth -= 1;
+                if brace_depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    !in_double && !in_single && square_depth == 0 && brace_depth == 0
+}
+
+fn split_toml_key_value(line: &str) -> Option<(&str, &str)> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '=' => return Some((&line[..idx], &line[idx + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_valid_supply_chain_crate_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn parse_supply_chain_exact_version_token(raw_val: &str) -> Option<&str> {
+    let ver = raw_val.trim().strip_prefix('"')?.strip_suffix('"')?;
+    if ver.is_empty()
+        || ver.contains(char::is_whitespace)
+        || ver.contains('"')
+        || ver.contains('\\')
+        || ver.contains('*')
+    {
+        return None;
+    }
+    Some(ver)
+}
+
+fn parse_supply_chain_non_empty_toml_string(raw_val: &str) -> Option<&str> {
+    let inner = raw_val.trim().strip_prefix('"')?.strip_suffix('"')?;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return None;
+        }
+    }
+    if escaped || inner.trim().is_empty() {
+        return None;
+    }
+    Some(inner)
+}
+
+fn parse_supply_chain_exact_delta(raw_val: &str) -> Option<(&str, &str)> {
+    let inner = raw_val.trim().strip_prefix('"')?.strip_suffix('"')?;
+    if inner.contains('"') || inner.contains('\\') || inner.contains('*') {
+        return None;
+    }
+    let (from_raw, to_raw) = inner.split_once("->")?;
+    let from = from_raw.trim();
+    let to = to_raw.trim();
+    if from.is_empty()
+        || to.is_empty()
+        || from.contains(char::is_whitespace)
+        || to.contains(char::is_whitespace)
+        || to.contains("->")
+    {
+        return None;
+    }
+    Some((from, to))
+}
+
+/// Extract all `[[exemptions.<crate>]]` `(crate, version)` entries from `supply-chain/config.toml`
+/// while enforcing a strict allowlist over the entire file.
+///
+/// Fails closed on any alternative TOML encoding of `exemptions` (`[exemptions]`,
+/// `[exemptions.<crate>]`, dotted/quoted keys, inline tables, multiline strings, or unrecognized
+/// keys inside an exemption block, including `dependency-criteria`), requires an explicit
+/// `criteria = "safe-to-deploy"` on every exemption block, AND rejects any ungoverned top-level
+/// sections or keys (such as `[imports.*]`, `[policy.*]`, `[[policy.*]]`, `[trusted.*]`,
+/// `[[trusted.*]]`, `[wildcard-audits.*]`, or bare top-level keys outside `[cargo-vet]` /
+/// `[[exemptions.<crate>]]`).
+fn parse_supply_chain_vet_exemptions(
+    vet_config_toml: &str,
+) -> Result<BTreeSet<(String, String)>, String> {
+    const ALLOWED_EXEMPTION_KEYS: [&str; 4] = ["version", "criteria", "notes", "suggest"];
+    const REQUIRED_EXEMPTION_CRITERIA: &str = "safe-to-deploy";
+
+    enum ConfigSection {
+        Root,
+        CargoVet,
+        Exemption(String),
+    }
+
+    let mut entries = BTreeSet::new();
+    let mut section = ConfigSection::Root;
+    let mut active_version: Option<String> = None;
+    let mut active_criteria: Option<String> = None;
+    let mut seen_cargo_vet = false;
+    let mut seen_cargo_vet_version = false;
+
+    let flush = |sec: &mut ConfigSection,
+                 version_opt: &mut Option<String>,
+                 criteria_opt: &mut Option<String>,
+                 out: &mut BTreeSet<(String, String)>|
+     -> Result<(), String> {
+        let prev = std::mem::replace(sec, ConfigSection::Root);
+        if let ConfigSection::Exemption(crate_name) = prev {
+            let Some(version) = version_opt.take() else {
+                return Err(format!(
+                    "malformed-supply-chain-vet-exemption: {crate_name}"
+                ));
+            };
+            let Some(criteria) = criteria_opt.take() else {
+                return Err(format!(
+                    "missing-supply-chain-vet-exemption-criteria: {crate_name}"
+                ));
+            };
+            if criteria != REQUIRED_EXEMPTION_CRITERIA {
+                return Err(format!(
+                    "unsupported-supply-chain-vet-exemption-criteria: {crate_name} {criteria}"
+                ));
+            }
+            if !out.insert((crate_name.clone(), version.clone())) {
+                return Err(format!(
+                    "duplicate-supply-chain-vet-exemption: {crate_name} {version}"
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    for raw_line in vet_config_toml.lines() {
+        let clean = strip_comment_outside_quotes(raw_line);
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains("\"\"\"") || trimmed.contains("'''") {
+            return Err("malformed-supply-chain-vet-exemption".to_owned());
+        }
+        if !has_balanced_toml_delimiters_outside_quotes(trimmed) {
+            return Err("malformed-supply-chain-vet-exemption".to_owned());
+        }
+        if let Some(inner_raw) = trimmed
+            .strip_prefix("[[")
+            .and_then(|s| s.strip_suffix("]]"))
+        {
+            flush(
+                &mut section,
+                &mut active_version,
+                &mut active_criteria,
+                &mut entries,
+            )?;
+            let segments = split_toml_key_segments(inner_raw.trim())?;
+            if segments[0].0 == "exemptions" {
+                if segments.len() != 2 || segments[0].1 {
+                    return Err("malformed-supply-chain-vet-exemption".to_owned());
+                }
+                let crate_name = &segments[1].0;
+                if !is_valid_supply_chain_crate_name(crate_name) {
+                    return Err("malformed-supply-chain-vet-exemption".to_owned());
+                }
+                section = ConfigSection::Exemption(crate_name.clone());
+                continue;
+            }
+            return Err(format!(
+                "unsupported-supply-chain-vet-config: {}",
+                segments[0].0
+            ));
+        }
+        if let Some(inner_raw) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            flush(
+                &mut section,
+                &mut active_version,
+                &mut active_criteria,
+                &mut entries,
+            )?;
+            let segments = split_toml_key_segments(inner_raw.trim())?;
+            if segments[0].0 == "exemptions" {
+                return Err("malformed-supply-chain-vet-exemption".to_owned());
+            }
+            if segments.len() == 1 && !segments[0].1 && segments[0].0 == "cargo-vet" {
+                if seen_cargo_vet {
+                    return Err("malformed-supply-chain-vet-exemption".to_owned());
+                }
+                seen_cargo_vet = true;
+                section = ConfigSection::CargoVet;
+                continue;
+            }
+            return Err(format!(
+                "unsupported-supply-chain-vet-config: {}",
+                segments[0].0
+            ));
+        }
+        if trimmed.starts_with('[') {
+            return Err("malformed-supply-chain-vet-exemption".to_owned());
+        }
+        let Some((raw_key, raw_val)) = split_toml_key_value(trimmed) else {
+            return Err("malformed-supply-chain-vet-exemption".to_owned());
+        };
+        let key_segments = split_toml_key_segments(raw_key.trim())?;
+        match &section {
+            ConfigSection::Exemption(crate_name) => {
+                if key_segments.len() != 1 || key_segments[0].1 {
+                    return Err("malformed-supply-chain-vet-exemption".to_owned());
+                }
+                let key = key_segments[0].0.as_str();
+                if !ALLOWED_EXEMPTION_KEYS.contains(&key) {
+                    return Err("malformed-supply-chain-vet-exemption".to_owned());
+                }
+                if key == "version" {
+                    let Some(ver) = parse_supply_chain_exact_version_token(raw_val) else {
+                        return Err("malformed-supply-chain-vet-exemption".to_owned());
+                    };
+                    if active_version.is_some() {
+                        return Err("malformed-supply-chain-vet-exemption".to_owned());
+                    }
+                    active_version = Some(ver.to_owned());
+                } else if key == "criteria" {
+                    let Some(crit) = parse_supply_chain_exact_version_token(raw_val) else {
+                        return Err("malformed-supply-chain-vet-exemption".to_owned());
+                    };
+                    if active_criteria.is_some() {
+                        return Err("malformed-supply-chain-vet-exemption".to_owned());
+                    }
+                    if crit != REQUIRED_EXEMPTION_CRITERIA {
+                        return Err(format!(
+                            "unsupported-supply-chain-vet-exemption-criteria: {crate_name} {crit}"
+                        ));
+                    }
+                    active_criteria = Some(crit.to_owned());
+                }
+            }
+            ConfigSection::CargoVet => {
+                if key_segments.len() != 1 || key_segments[0].1 {
+                    return Err("malformed-supply-chain-vet-exemption".to_owned());
+                }
+                let key = key_segments[0].0.as_str();
+                if key != "version" {
+                    return Err(format!(
+                        "unsupported-supply-chain-vet-config: cargo-vet.{key}"
+                    ));
+                }
+                if seen_cargo_vet_version
+                    || parse_supply_chain_exact_version_token(raw_val).is_none()
+                {
+                    return Err("malformed-supply-chain-vet-exemption".to_owned());
+                }
+                seen_cargo_vet_version = true;
+            }
+            ConfigSection::Root => {
+                if key_segments[0].0 == "exemptions" {
+                    return Err("malformed-supply-chain-vet-exemption".to_owned());
+                }
+                return Err(format!(
+                    "unsupported-supply-chain-vet-config: {}",
+                    key_segments[0].0
+                ));
+            }
+        }
+    }
+    flush(
+        &mut section,
+        &mut active_version,
+        &mut active_criteria,
+        &mut entries,
+    )?;
+    Ok(entries)
+}
+
+/// Validate `supply-chain/audits.toml` so only empty `[audits]` or exact-version/exact-delta
+/// `[[audits.<crate>]]` audit records with explicit `criteria = "safe-to-deploy"`, non-empty
+/// `who`, and non-empty `notes` are accepted, failing closed on wildcard audits
+/// (`[[wildcard-audits.*]]`), publisher trust (`[[trusted.*]]`), custom criteria,
+/// `dependency-criteria` overrides, `aggregated-from`, `violation`, or smuggled inline TOML
+/// tables.
+pub(crate) fn validate_supply_chain_vet_audits(audits_toml: &str) -> Result<(), String> {
+    const ALLOWED_AUDIT_KEYS: [&str; 5] = ["who", "criteria", "version", "delta", "notes"];
+    const REQUIRED_AUDIT_CRITERIA: &str = "safe-to-deploy";
+
+    enum AuditsSection {
+        Root,
+        AuditsTable,
+        AuditCrate(String),
+    }
+
+    #[derive(Default)]
+    struct AuditBlockState {
+        has_exact_target: bool,
+        has_criteria: bool,
+        has_who: bool,
+        has_notes: bool,
+    }
+
+    let mut section = AuditsSection::Root;
+    let mut block_state = AuditBlockState::default();
+
+    let flush = |sec: &mut AuditsSection, state: &mut AuditBlockState| -> Result<(), String> {
+        let prev = std::mem::replace(sec, AuditsSection::Root);
+        if let AuditsSection::AuditCrate(crate_name) = prev {
+            if !state.has_exact_target || !state.has_who || !state.has_notes {
+                return Err(format!("malformed-supply-chain-vet-audit: {crate_name}"));
+            }
+            if !state.has_criteria {
+                return Err(format!(
+                    "missing-supply-chain-vet-audit-criteria: {crate_name}"
+                ));
+            }
+            *state = AuditBlockState::default();
+        }
+        Ok(())
+    };
+
+    for raw_line in audits_toml.lines() {
+        let clean = strip_comment_outside_quotes(raw_line);
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !has_balanced_toml_delimiters_outside_quotes(trimmed) {
+            return Err("malformed-supply-chain-vet-audits".to_owned());
+        }
+        if let Some(inner_raw) = trimmed
+            .strip_prefix("[[")
+            .and_then(|s| s.strip_suffix("]]"))
+        {
+            flush(&mut section, &mut block_state)?;
+            let segments = split_toml_key_segments(inner_raw.trim())
+                .map_err(|_| "malformed-supply-chain-vet-audits".to_owned())?;
+            if segments[0].0 == "audits" {
+                if segments.len() != 2
+                    || segments[0].1
+                    || !is_valid_supply_chain_crate_name(&segments[1].0)
+                {
+                    return Err("malformed-supply-chain-vet-audits".to_owned());
+                }
+                section = AuditsSection::AuditCrate(segments[1].0.clone());
+                continue;
+            }
+            return Err(format!(
+                "unsupported-supply-chain-vet-audits: {}",
+                segments[0].0
+            ));
+        }
+        if let Some(inner_raw) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            flush(&mut section, &mut block_state)?;
+            let segments = split_toml_key_segments(inner_raw.trim())
+                .map_err(|_| "malformed-supply-chain-vet-audits".to_owned())?;
+            if segments.len() == 1 && !segments[0].1 && segments[0].0 == "audits" {
+                section = AuditsSection::AuditsTable;
+                continue;
+            }
+            return Err(format!(
+                "unsupported-supply-chain-vet-audits: {}",
+                segments[0].0
+            ));
+        }
+        if trimmed.starts_with('[') {
+            return Err("malformed-supply-chain-vet-audits".to_owned());
+        }
+        let Some((raw_key, raw_val)) = split_toml_key_value(trimmed) else {
+            return Err("malformed-supply-chain-vet-audits".to_owned());
+        };
+        let key_segments = split_toml_key_segments(raw_key.trim())
+            .map_err(|_| "malformed-supply-chain-vet-audits".to_owned())?;
+        match &section {
+            AuditsSection::AuditCrate(crate_name) => {
+                if key_segments.len() != 1 || key_segments[0].1 {
+                    return Err("malformed-supply-chain-vet-audits".to_owned());
+                }
+                let key = key_segments[0].0.as_str();
+                if !ALLOWED_AUDIT_KEYS.contains(&key) {
+                    return Err(format!("unsupported-supply-chain-vet-audits: audits.{key}"));
+                }
+                match key {
+                    "version" => {
+                        if block_state.has_exact_target
+                            || parse_supply_chain_exact_version_token(raw_val).is_none()
+                        {
+                            return Err("malformed-supply-chain-vet-audits".to_owned());
+                        }
+                        block_state.has_exact_target = true;
+                    }
+                    "delta" => {
+                        if block_state.has_exact_target
+                            || parse_supply_chain_exact_delta(raw_val).is_none()
+                        {
+                            return Err("malformed-supply-chain-vet-audits".to_owned());
+                        }
+                        block_state.has_exact_target = true;
+                    }
+                    "criteria" => {
+                        let Some(crit) = parse_supply_chain_exact_version_token(raw_val) else {
+                            return Err("malformed-supply-chain-vet-audits".to_owned());
+                        };
+                        if block_state.has_criteria {
+                            return Err("malformed-supply-chain-vet-audits".to_owned());
+                        }
+                        if crit != REQUIRED_AUDIT_CRITERIA {
+                            return Err(format!(
+                                "unsupported-supply-chain-vet-audit-criteria: {crate_name} {crit}"
+                            ));
+                        }
+                        block_state.has_criteria = true;
+                    }
+                    "who" => {
+                        if block_state.has_who
+                            || parse_supply_chain_non_empty_toml_string(raw_val).is_none()
+                        {
+                            return Err("malformed-supply-chain-vet-audits".to_owned());
+                        }
+                        block_state.has_who = true;
+                    }
+                    "notes" => {
+                        if block_state.has_notes
+                            || parse_supply_chain_non_empty_toml_string(raw_val).is_none()
+                        {
+                            return Err("malformed-supply-chain-vet-audits".to_owned());
+                        }
+                        block_state.has_notes = true;
+                    }
+                    _ => {}
+                }
+            }
+            AuditsSection::Root | AuditsSection::AuditsTable => {
+                return Err(format!(
+                    "unsupported-supply-chain-vet-audits: {}",
+                    key_segments[0].0
+                ));
+            }
+        }
+    }
+    flush(&mut section, &mut block_state)?;
+    Ok(())
+}
+
+/// Validate `supply-chain/imports.lock` stays empty (comments and whitespace only) while
+/// `[imports.*]` is not admitted in `supply-chain/config.toml`.
+pub(crate) fn validate_supply_chain_vet_imports_lock(
+    imports_lock_toml: &str,
+) -> Result<(), String> {
+    for raw_line in imports_lock_toml.lines() {
+        let clean = strip_comment_outside_quotes(raw_line);
+        if !clean.trim().is_empty() {
+            return Err("unsupported-supply-chain-vet-imports-lock".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Derive all `(crate, version)` pairs declared in `vet_exemptions` of `accepted` validated
+/// exceptions whose `scope` includes `"supply-chain/config.toml"`.
+fn collect_accepted_governance_vet_exemptions(
+    exceptions: &[ValidatedGovernanceException],
+) -> BTreeSet<(String, String)> {
+    let mut covered = BTreeSet::new();
+    for exc in exceptions {
+        let is_accepted = exc.status == "accepted";
+        let scopes_vet_config = exc
+            .scope
+            .iter()
+            .any(|p| p.trim() == "supply-chain/config.toml");
+        if is_accepted && scopes_vet_config {
+            for pair in &exc.vet_exemptions {
+                let _ = covered.insert(pair.clone());
+            }
+        }
+    }
+    covered
+}
+
+/// Verify that every `[[exemptions.<crate>]]` entry in `supply-chain/config.toml` is referenced by
+/// an accepted validated exception (with `supply-chain/config.toml` in its `scope`), and that no
+/// accepted `vet_exemptions` entry is stale.
+pub(crate) fn validate_supply_chain_vet_exemptions(
+    vet_config_toml: &str,
+    validated_exceptions: &[ValidatedGovernanceException],
+) -> Result<(), String> {
+    let config_exemptions = parse_supply_chain_vet_exemptions(vet_config_toml)?;
+    let governed_exemptions = collect_accepted_governance_vet_exemptions(validated_exceptions);
+    for (crate_name, version) in &config_exemptions {
+        if !governed_exemptions.contains(&(crate_name.clone(), version.clone())) {
+            return Err(format!(
+                "uncovered-supply-chain-vet-exemption: {crate_name} {version}"
+            ));
+        }
+    }
+    for (crate_name, version) in &governed_exemptions {
+        if !config_exemptions.contains(&(crate_name.clone(), version.clone())) {
+            return Err(format!(
+                "stale-governance-vet-exemption: {crate_name} {version}"
+            ));
+        }
     }
     Ok(())
 }
@@ -1503,6 +2605,9 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     let identities_toml = read_text(repo_root, "governance/identities.toml")?;
     let gatekeeper_toml = read_text(repo_root, "governance/gatekeeper.toml")?;
     let exceptions_toml = read_text(repo_root, "governance/exceptions.toml")?;
+    let vet_config_toml = read_text(repo_root, "supply-chain/config.toml")?;
+    let vet_audits_toml = read_text(repo_root, "supply-chain/audits.toml")?;
+    let vet_imports_lock_toml = read_text(repo_root, "supply-chain/imports.lock")?;
     let ruleset_json = read_text(repo_root, ".github/rulesets/branches.json")?;
     let ci_yml = read_text(repo_root, ".github/workflows/ci.yml")?;
     let pr_metadata_yml = read_text(repo_root, ".github/workflows/pr-metadata.yml")?;
@@ -1574,7 +2679,12 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
         &cargo_metadata_json,
     )?;
     validate_workspace_io_free_boundary(&ownership_toml, &cargo_metadata_json)?;
-    validate_governance_exceptions(repo_root, &exceptions_toml, &identities_toml, today_utc)?;
+    let validated_exceptions =
+        validate_governance_exceptions(repo_root, &exceptions_toml, &identities_toml, today_utc)?;
+    validate_windows_local_store_exception_scope(repo_root, &validated_exceptions)?;
+    validate_supply_chain_vet_exemptions(&vet_config_toml, &validated_exceptions)?;
+    validate_supply_chain_vet_audits(&vet_audits_toml)?;
+    validate_supply_chain_vet_imports_lock(&vet_imports_lock_toml)?;
     validate_adr_presence(repo_root)?;
     Ok(())
 }
@@ -2209,25 +3319,16 @@ compensating_controls = [
 ]
 review_by = "2026-12-20"
 "#;
-        assert_eq!(
-            validate_governance_exceptions(&root, valid, identities, (2026, 12, 7)),
-            Ok(())
-        );
+        assert!(validate_governance_exceptions(&root, valid, identities, (2026, 12, 7)).is_ok());
         // On exact review_by date is still allowed; one day past fails closed.
-        assert_eq!(
-            validate_governance_exceptions(&root, valid, identities, (2026, 12, 20)),
-            Ok(())
-        );
+        assert!(validate_governance_exceptions(&root, valid, identities, (2026, 12, 20)).is_ok());
         assert_eq!(
             validate_governance_exceptions(&root, valid, identities, (2026, 12, 21)),
             Err("overdue-governance-exception".to_owned())
         );
         // Closed exceptions may have historical review_by dates.
         let closed = valid.replace(r#"status = "accepted""#, r#"status = "closed""#);
-        assert_eq!(
-            validate_governance_exceptions(&root, &closed, identities, (2027, 1, 1)),
-            Ok(())
-        );
+        assert!(validate_governance_exceptions(&root, &closed, identities, (2027, 1, 1)).is_ok());
         // Bad date, leap-year check, invalid status, unregistered owner, missing scope, traversal,
         // empty controls, duplicate id.
         assert_eq!(parse_iso_date_ymd("2020-01-01"), Ok((2020, 1, 1)));
@@ -2331,15 +3432,54 @@ review_by = "2026-12-20"
             Err("empty-governance-exception-scope".to_owned())
         );
 
-        // Multi-line scope array is supported.
+        // Multi-line scope and vet_exemptions arrays are supported, and vet_exemptions
+        // validation enforces non-empty, unique, well-formed `<crate> <version>` entries.
         let multiline_scope = valid.replace(
             r#"scope = [".github/workflows/ci.yml"]"#,
-            "scope = [\n  \".github/workflows/ci.yml\"\n]",
+            "scope = [\n  \".github/workflows/ci.yml\"\n]\nvet_exemptions = [\n  \"foo-bar 1.0.0\",\n  \"foo_baz 2.0.0\"\n]",
+        );
+        let parsed_multiline =
+            validate_governance_exceptions(&root, &multiline_scope, identities, (2026, 12, 7))?;
+        assert_eq!(parsed_multiline.len(), 1);
+        assert_eq!(
+            parsed_multiline[0].vet_exemptions,
+            vec![
+                ("foo-bar".to_owned(), "1.0.0".to_owned()),
+                ("foo_baz".to_owned(), "2.0.0".to_owned()),
+            ]
+        );
+        let dup_vet_item = valid.replace(
+            r#"scope = [".github/workflows/ci.yml"]"#,
+            "scope = [\".github/workflows/ci.yml\"]\nvet_exemptions = [\"foo-bar 1.0.0\", \"foo-bar 1.0.0\"]",
         );
         assert_eq!(
-            validate_governance_exceptions(&root, &multiline_scope, identities, (2026, 12, 7)),
-            Ok(())
+            validate_governance_exceptions(&root, &dup_vet_item, identities, (2026, 12, 7)),
+            Err("duplicate-governance-exception-vet-exemption".to_owned())
         );
+        let empty_vet = valid.replace(
+            r#"scope = [".github/workflows/ci.yml"]"#,
+            "scope = [\".github/workflows/ci.yml\"]\nvet_exemptions = []",
+        );
+        assert_eq!(
+            validate_governance_exceptions(&root, &empty_vet, identities, (2026, 12, 7)),
+            Err("empty-governance-exception-vet-exemptions".to_owned())
+        );
+        for bad_vet in [
+            "vet_exemptions = [\"foo\"]",
+            "vet_exemptions = [\"foo 1.0 2.0\"]",
+            "vet_exemptions = [\"foo! 1.0\"]",
+            "vet_exemptions = [\"foo 1.0\"]\nvet_exemptions = [\"bar 2.0\"]",
+        ] {
+            let candidate = valid.replace(
+                r#"scope = [".github/workflows/ci.yml"]"#,
+                &format!("scope = [\".github/workflows/ci.yml\"]\n{bad_vet}"),
+            );
+            assert_eq!(
+                validate_governance_exceptions(&root, &candidate, identities, (2026, 12, 7)),
+                Err("malformed-governance-exception".to_owned()),
+                "expected malformed-governance-exception for {bad_vet}"
+            );
+        }
 
         // Malformed schema variants all fail closed.
         for bad in [
@@ -2370,6 +3510,667 @@ review_by = "2026-12-20"
         assert!((2026..=2100).contains(&utc_y));
         assert!((1..=12).contains(&utc_m));
         assert!((1..=31).contains(&utc_d));
+        Ok(())
+    }
+
+    #[test]
+    fn supply_chain_vet_exemptions_require_accepted_governance_coverage() -> Result<(), String> {
+        let dir = super::test_support::create_private_temp_dir("supply-chain-vet-exc")?;
+        let root = dir.path().to_path_buf();
+        let sc_dir = root.join("supply-chain");
+        let gh_dir = root.join(".github").join("workflows");
+        fs::create_dir_all(&sc_dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&gh_dir).map_err(|e| e.to_string())?;
+        fs::write(sc_dir.join("config.toml"), "").map_err(|e| e.to_string())?;
+        fs::write(gh_dir.join("ci.yml"), "").map_err(|e| e.to_string())?;
+        let identities = "[roles]\nregistered = [\"supply-chain\"]\n";
+
+        let vet_cfg = "\
+[cargo-vet]\n\
+version = \"0.10\"\n\
+\n\
+[[exemptions.getrandom]]\n\
+version = \"0.4.4\"\n\
+criteria = \"safe-to-deploy\"\n\
+\n\
+[[exemptions.rustix]]\n\
+version = \"1.1.6\"\n\
+criteria = \"safe-to-deploy\"\n";
+
+        let covered_exc = "\
+schema_version = 1\n\
+[[exceptions]]\n\
+id = \"vet-1\"\n\
+status = \"accepted\"\n\
+owner = \"supply-chain\"\n\
+scope = [\"supply-chain/config.toml\"]\n\
+vet_exemptions = [\n\
+  \"getrandom 0.4.4\",\n\
+  \"rustix 1.1.6\",\n\
+]\n\
+risk = \"Tracked.\"\n\
+compensating_controls = [\"Ctrl\"]\n\
+review_by = \"2027-03-07\"\n";
+        let covered =
+            validate_governance_exceptions(&root, covered_exc, identities, (2026, 12, 7))?;
+        assert_eq!(
+            validate_supply_chain_vet_exemptions(vet_cfg, &covered),
+            Ok(())
+        );
+
+        let missing_one_toml = covered_exc.replace("\"getrandom 0.4.4\",\n", "");
+        let missing_one =
+            validate_governance_exceptions(&root, &missing_one_toml, identities, (2026, 12, 7))?;
+        assert_eq!(
+            validate_supply_chain_vet_exemptions(vet_cfg, &missing_one),
+            Err("uncovered-supply-chain-vet-exemption: getrandom 0.4.4".to_owned())
+        );
+
+        let closed_exc_toml = covered_exc.replace("status = \"accepted\"", "status = \"closed\"");
+        let closed_exc =
+            validate_governance_exceptions(&root, &closed_exc_toml, identities, (2026, 12, 7))?;
+        assert_eq!(
+            validate_supply_chain_vet_exemptions(vet_cfg, &closed_exc),
+            Err("uncovered-supply-chain-vet-exemption: getrandom 0.4.4".to_owned())
+        );
+
+        let wrong_scope_toml =
+            covered_exc.replace("supply-chain/config.toml", ".github/workflows/ci.yml");
+        let wrong_scope =
+            validate_governance_exceptions(&root, &wrong_scope_toml, identities, (2026, 12, 7))?;
+        assert_eq!(
+            validate_supply_chain_vet_exemptions(vet_cfg, &wrong_scope),
+            Err("uncovered-supply-chain-vet-exemption: getrandom 0.4.4".to_owned())
+        );
+
+        let stale_entry_toml = covered_exc.replace(
+            "\"rustix 1.1.6\",\n",
+            "\"rustix 1.1.6\",\n\"r-efi 7.2.0\",\n",
+        );
+        let stale_entry =
+            validate_governance_exceptions(&root, &stale_entry_toml, identities, (2026, 12, 7))?;
+        assert_eq!(
+            validate_supply_chain_vet_exemptions(vet_cfg, &stale_entry),
+            Err("stale-governance-vet-exemption: r-efi 7.2.0".to_owned())
+        );
+
+        // Single-line vet_exemptions, multiline scope, hyphenated and underscored crate names.
+        let hyphen_underscore_vet = "\
+[cargo-vet]\n\
+version = \"0.10\"\n\
+\n\
+[[exemptions.foo-bar]]\n\
+version = \"1.2.3\"\n\
+criteria = \"safe-to-deploy\"\n\
+\n\
+[[exemptions.foo_baz]]\n\
+version = \"4.5.6\"\n\
+criteria = \"safe-to-deploy\"\n";
+        let single_line_vet_exc_toml = "\
+schema_version = 1\n\
+[[exceptions]]\n\
+id = \"vet-2\"\n\
+status = \"accepted\"\n\
+owner = \"supply-chain\"\n\
+scope = [\n\
+  \"supply-chain/config.toml\",\n\
+]\n\
+vet_exemptions = [\"foo-bar 1.2.3\", \"foo_baz 4.5.6\"]\n\
+risk = \"Tracked.\"\n\
+compensating_controls = [\"Ctrl\"]\n\
+review_by = \"2027-03-07\"\n";
+        let single_line_vet_exc = validate_governance_exceptions(
+            &root,
+            single_line_vet_exc_toml,
+            identities,
+            (2026, 12, 7),
+        )?;
+        assert_eq!(
+            validate_supply_chain_vet_exemptions(hyphen_underscore_vet, &single_line_vet_exc),
+            Ok(())
+        );
+
+        // Non-array scope line is rejected upstream by `validate_governance_exceptions`.
+        let non_array_scope = single_line_vet_exc_toml.replace(
+            "scope = [\n\"supply-chain/config.toml\",\n]",
+            "scope = \"supply-chain/config.toml\"",
+        );
+        assert_ne!(non_array_scope, single_line_vet_exc_toml);
+        assert_eq!(
+            validate_governance_exceptions(&root, &non_array_scope, identities, (2026, 12, 7)),
+            Err("malformed-governance-exception".to_owned())
+        );
+
+        // Windows and non-Unix portable local-store modules (`windows_*.rs`, `*_portable.rs`,
+        // nested `portable_*.rs`, and non-test external modules gated by `#[cfg(windows)]` or
+        // `#[cfg(not(unix))]`) must all be declared in the accepted
+        // `windows-pure-std-local-store-durability-and-identity` governance exception scope.
+        fs::create_dir_all(root.join("crates/munio-store-local/src/receipt_journal"))
+            .map_err(|err| err.to_string())?;
+        fs::write(
+            root.join("crates/munio-store-local/src/lib.rs"),
+            "#[cfg(not(unix))]\nmod staging_portable;\n#[cfg(windows)]\nmod windows_probe;\n#[cfg(not(unix))]\nmod fallback_ops;\n#[cfg(all(test, windows))]\nmod win_test_only;\n#[cfg(test)]\nmod tests;\n",
+        )
+        .map_err(|err| err.to_string())?;
+        fs::write(
+            root.join("crates/munio-store-local/src/windows_probe.rs"),
+            "// probe\n",
+        )
+        .map_err(|err| err.to_string())?;
+        fs::write(
+            root.join("crates/munio-store-local/src/staging_portable.rs"),
+            "// portable staging\n",
+        )
+        .map_err(|err| err.to_string())?;
+        fs::write(
+            root.join("crates/munio-store-local/src/fallback_ops.rs"),
+            "// cfg(not(unix)) fallback\n",
+        )
+        .map_err(|err| err.to_string())?;
+        fs::write(
+            root.join("crates/munio-store-local/src/win_test_only.rs"),
+            "// test-only module must not require governance exception scope\n",
+        )
+        .map_err(|err| err.to_string())?;
+        fs::write(
+            root.join("crates/munio-store-local/src/tests.rs"),
+            "// tests\n",
+        )
+        .map_err(|err| err.to_string())?;
+        fs::write(
+            root.join("crates/munio-store-local/src/receipt_journal/mod.rs"),
+            "#[cfg(not(unix))]\nmod portable_state;\n",
+        )
+        .map_err(|err| err.to_string())?;
+        fs::write(
+            root.join("crates/munio-store-local/src/receipt_journal/portable_state.rs"),
+            "// nested portable state\n",
+        )
+        .map_err(|err| err.to_string())?;
+        let win_exc_ok = "\
+schema_version = 1\n\
+[[exceptions]]\n\
+id = \"windows-pure-std-local-store-durability-and-identity\"\n\
+status = \"accepted\"\n\
+owner = \"supply-chain\"\n\
+scope = [\n\
+  \"crates/munio-store-local/src/windows_probe.rs\",\n\
+  \"crates/munio-store-local/src/staging_portable.rs\",\n\
+  \"crates/munio-store-local/src/fallback_ops.rs\",\n\
+  \"crates/munio-store-local/src/receipt_journal/portable_state.rs\",\n\
+]\n\
+risk = \"Tracked.\"\n\
+compensating_controls = [\"Ctrl\"]\n\
+review_by = \"2027-03-07\"\n";
+        let win_validated =
+            validate_governance_exceptions(&root, win_exc_ok, identities, (2026, 12, 7))?;
+        assert_eq!(
+            validate_windows_local_store_exception_scope(&root, &win_validated),
+            Ok(())
+        );
+        for omitted in [
+            "crates/munio-store-local/src/windows_probe.rs",
+            "crates/munio-store-local/src/staging_portable.rs",
+            "crates/munio-store-local/src/fallback_ops.rs",
+            "crates/munio-store-local/src/receipt_journal/portable_state.rs",
+        ] {
+            let win_exc_missing = win_exc_ok.replace(omitted, "supply-chain/config.toml");
+            let win_missing_validated =
+                validate_governance_exceptions(&root, &win_exc_missing, identities, (2026, 12, 7))?;
+            assert_eq!(
+                validate_windows_local_store_exception_scope(&root, &win_missing_validated),
+                Err("missing-windows-local-store-exception-scope".to_owned()),
+                "omitting {omitted} must fail closed"
+            );
+        }
+        assert_eq!(
+            validate_windows_local_store_exception_scope(&root, &[]),
+            Err("missing-windows-local-store-exception-scope".to_owned())
+        );
+
+        // Multi-line cfg attributes, `pub(crate) mod`, directory modules (`<ident>/mod.rs`),
+        // `#[path = "..."]` redirections, and undeclared filename matches are all enforced.
+        fs::create_dir_all(root.join("crates/munio-store-local/src/win_dir_mod"))
+            .map_err(|err| err.to_string())?;
+        fs::write(
+            root.join("crates/munio-store-local/src/win_dir_mod/mod.rs"),
+            "// directory-backed windows module\n",
+        )
+        .map_err(|err| err.to_string())?;
+        fs::write(
+            root.join("crates/munio-store-local/src/custom_non_unix_impl.rs"),
+            "// redirected non-unix module\n",
+        )
+        .map_err(|err| err.to_string())?;
+        fs::write(
+            root.join("crates/munio-store-local/src/win_multiline.rs"),
+            "// neutral-named module declared behind multi-line cfg\n",
+        )
+        .map_err(|err| err.to_string())?;
+        fs::write(
+            root.join("crates/munio-store-local/src/windows_orphan.rs"),
+            "// undeclared windows_* file caught by filename scan\n",
+        )
+        .map_err(|err| err.to_string())?;
+        fs::write(
+            root.join("crates/munio-store-local/src/windows_notes.txt"),
+            "non-rust file ignored\n",
+        )
+        .map_err(|err| err.to_string())?;
+        fs::write(
+            root.join("crates/munio-store-local/src/unix_only.rs"),
+            "// not windows-gated\n",
+        )
+        .map_err(|err| err.to_string())?;
+        fs::write(
+            root.join("crates/munio-store-local/src/lib.rs"),
+            "#[cfg(not(unix))]\nmod staging_portable;\n#[cfg(\n    all(\n        windows\n    )\n)]\npub(crate) mod win_multiline;\n#[cfg(windows)]\npub(crate) mod windows_probe;\n#[cfg(not(unix))]\npub mod fallback_ops;\n#[cfg(windows)]\nmod win_dir_mod;\n#[cfg(not(unix))]\n#[path = \"custom_non_unix_impl.rs\"]\nmod redirected_ops;\n#[cfg(windows)]\nfn helper_clears_attrs() {}\nmod unix_only;\n// #[cfg(windows)]\nmod commented_out;\n#[cfg(all(test, windows))]\nmod win_test_only;\n#[cfg(windows)]\nmod tests;\n",
+        )
+        .map_err(|err| err.to_string())?;
+        assert_eq!(
+            validate_windows_local_store_exception_scope(&root, &win_validated),
+            Err("missing-windows-local-store-exception-scope".to_owned())
+        );
+        let win_exc_extended = "\
+schema_version = 1\n\
+[[exceptions]]\n\
+id = \"windows-pure-std-local-store-durability-and-identity\"\n\
+status = \"accepted\"\n\
+owner = \"supply-chain\"\n\
+scope = [\n\
+  \"crates/munio-store-local/src/windows_probe.rs\",\n\
+  \"crates/munio-store-local/src/staging_portable.rs\",\n\
+  \"crates/munio-store-local/src/fallback_ops.rs\",\n\
+  \"crates/munio-store-local/src/receipt_journal/portable_state.rs\",\n\
+  \"crates/munio-store-local/src/win_dir_mod/mod.rs\",\n\
+  \"crates/munio-store-local/src/custom_non_unix_impl.rs\",\n\
+  \"crates/munio-store-local/src/win_multiline.rs\",\n\
+  \"crates/munio-store-local/src/windows_orphan.rs\",\n\
+]\n\
+risk = \"Tracked.\"\n\
+compensating_controls = [\"Ctrl\"]\n\
+review_by = \"2027-03-07\"\n";
+        let win_ext_validated =
+            validate_governance_exceptions(&root, win_exc_extended, identities, (2026, 12, 7))?;
+        assert_eq!(
+            validate_windows_local_store_exception_scope(&root, &win_ext_validated),
+            Ok(())
+        );
+        for required_ext in [
+            "crates/munio-store-local/src/win_dir_mod/mod.rs",
+            "crates/munio-store-local/src/custom_non_unix_impl.rs",
+            "crates/munio-store-local/src/win_multiline.rs",
+            "crates/munio-store-local/src/windows_orphan.rs",
+        ] {
+            let trimmed = win_exc_extended.replace(required_ext, "supply-chain/config.toml");
+            let trimmed_validated =
+                validate_governance_exceptions(&root, &trimmed, identities, (2026, 12, 7))?;
+            assert_eq!(
+                validate_windows_local_store_exception_scope(&root, &trimmed_validated),
+                Err("missing-windows-local-store-exception-scope".to_owned()),
+                "omitting {required_ext} must fail closed"
+            );
+        }
+
+        // Direct unit coverage for helper predicates and path resolution.
+        assert!(is_windows_or_portable_filename("windows_probe.rs"));
+        assert!(is_windows_or_portable_filename("portable_state.rs"));
+        assert!(is_windows_or_portable_filename("staging_portable.rs"));
+        assert!(!is_windows_or_portable_filename("windows_probe.txt"));
+        assert!(!is_windows_or_portable_filename("portable_state.txt"));
+        assert!(!is_windows_or_portable_filename("staging_portable.txt"));
+        assert!(!is_windows_or_portable_filename("regular.rs"));
+
+        assert_eq!(update_bracket_depth(0, "#[cfg("), 1);
+        assert_eq!(update_bracket_depth(1, "windows)]"), 0);
+        assert_eq!(update_bracket_depth(0, "#[cfg(windows)]"), 0);
+        assert_eq!(update_bracket_depth(1, "[nested]]"), 0);
+        assert_eq!(update_bracket_depth(0, "]"), 0);
+
+        assert_eq!(
+            parse_external_mod_declaration("pub(crate) mod foo_1;"),
+            Some("foo_1")
+        );
+        assert_eq!(parse_external_mod_declaration("pub mod bar;"), Some("bar"));
+        assert_eq!(parse_external_mod_declaration("mod plain;"), Some("plain"));
+        assert_eq!(parse_external_mod_declaration("pubmod baz;"), None);
+        assert_eq!(parse_external_mod_declaration("mod inline {}"), None);
+        assert_eq!(parse_external_mod_declaration("mod bad-name;"), None);
+        assert_eq!(parse_external_mod_declaration("mod ;"), None);
+        assert_eq!(parse_external_mod_declaration("pub(crate) fn f();"), None);
+
+        assert!(cfg_attr_is_test_only("#[cfg(test)]"));
+        assert!(cfg_attr_is_test_only("#[cfg(all(test, windows))]"));
+        assert!(cfg_attr_is_test_only("#[cfg(not(not(test)))]"));
+        assert!(!cfg_attr_is_test_only("#[cfg(not(test))]"));
+        assert!(!cfg_attr_is_test_only("#[cfg(all(windows, not(test)))]"));
+        assert!(!cfg_attr_is_test_only("#[cfg(any(windows, test))]"));
+        assert!(!cfg_attr_is_test_only("#[cfg(not_test)]"));
+        assert!(!cfg_attr_is_test_only("#[cfg(windows)]"));
+        assert!(!cfg_attr_is_test_only("#[cfg(all(windows)]"));
+        assert!(!cfg_attr_is_test_only("#[allow(dead_code)]"));
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(not(unix))]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(not( unix ))]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(windows)]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(target_os = \"windows\")]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(target_family = \"windows\")]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(not(target_family = \"unix\"))]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(all(windows, not(test)))]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(any(windows, test))]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(any(unix, windows))]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(all(windows, feature = \"extra\",))]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(all(not(unix), feature = \"extra\"))]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(not(windows))]"),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(not(target_family = \"windows\"))]"),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(not(target_family = \"wasm\"))]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(feature = \"windows\")]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(all(unix, windows))]"),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(all(target_family = \"unix\", windows))]"),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(all(target_os = \"linux\", windows))]"),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix(
+                "#[cfg(all(target_family = \"wasm\", target_family = \"windows\"))]"
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(target_os = \"linux\")]"),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(not(target_os = \"linux\"))]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(target_env = \"msvc\")]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(not(target_env = \"msvc\"))]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix(
+                "#[cfg(all(target_env = \"msvc\", target_env = \"gnu\"))]"
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(not(target_vendor = \"apple\"))]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(target_vendor = \"apple\")]"),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix(
+                "#[cfg(all(target_vendor = \"pc\", target_vendor = \"uwp\"))]"
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix(
+                "#[cfg(all(target_env = \"msvc\", not(target_vendor = \"pc\"), not(target_vendor = \"uwp\")))]"
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix(
+                "#[cfg(all(target_os = \"windows\", target_env = \"gnu\", target_vendor = \"pc\"))]"
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(target_family = \"unix\")]"),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix(
+                "#[cfg(all(target_family = \"unix\", feature = \"x\"))]"
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix(
+                "#[cfg(any(target_os = \"linux\", feature = \"extra\"))]"
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(not(foo))]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(not_windows)]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(unix)]"),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(all(windows)]"),
+            Err("unparseable-cfg-attribute".to_owned())
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(unknown_op(windows))]"),
+            Err("unparseable-cfg-attribute".to_owned())
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(all(windows test))]"),
+            Err("unparseable-cfg-attribute".to_owned())
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(all())]"),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(any())]"),
+            Ok(false)
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[cfg(target_os = \"windows\" extra)]"),
+            Err("unparseable-cfg-attribute".to_owned())
+        );
+        assert_eq!(
+            cfg_attr_targets_windows_or_non_unix("#[allow(dead_code)]"),
+            Ok(false)
+        );
+        let scanned_mods = collect_cfg_windows_or_non_unix_external_modules(
+            Path::new("/repo/crates/munio-store-local/src/lib.rs"),
+            r#"
+#[cfg(windows)]
+#[cfg(test)]
+mod skipped_stacked;
+#[cfg(all(windows, test))]
+mod skipped_all_test;
+#[cfg(all(windows, not(test)))]
+mod kept_not_test;
+#[cfg(any(windows, test))]
+mod kept_any_test;
+#[cfg(windows)]
+#[cfg(not(test))]
+mod kept_stacked;
+#[cfg(target_family = "windows")]
+mod kept_family_windows;
+#[cfg(not(target_family = "unix"))]
+mod kept_not_family_unix;
+#[allow(dead_code)]
+#[cfg(target_family = "unix")]
+mod skipped_family_unix;
+"#,
+        )?;
+        let kept_names: Vec<&str> = scanned_mods
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
+            .collect();
+        assert_eq!(
+            kept_names,
+            vec![
+                "kept_not_test.rs",
+                "kept_any_test.rs",
+                "kept_stacked.rs",
+                "kept_family_windows.rs",
+                "kept_not_family_unix.rs",
+            ]
+        );
+        assert_eq!(
+            collect_cfg_windows_or_non_unix_external_modules(
+                Path::new("/repo/crates/munio-store-local/src/lib.rs"),
+                r#"
+#[cfg(windows)]
+#[cfg(all(windows)]
+mod broken_cfg;
+"#,
+            ),
+            Err("unparseable-cfg-attribute".to_owned())
+        );
+
+        assert_eq!(
+            parse_path_attr("#[path = \"alt/impl.rs\"]"),
+            Some("alt/impl.rs".to_owned())
+        );
+        assert_eq!(parse_path_attr("#[cfg(windows)]"), None);
+
+        assert_eq!(
+            repo_relative_slash_path(Path::new("/repo"), Path::new("/repo/a/./b/../c/file.rs")),
+            Some("a/c/file.rs".to_owned())
+        );
+        assert_eq!(
+            repo_relative_slash_path(Path::new(""), Path::new("./a/file.rs")),
+            Some("a/file.rs".to_owned())
+        );
+        assert_eq!(
+            repo_relative_slash_path(Path::new("/repo"), Path::new("/repo/../escape.rs")),
+            None
+        );
+        assert_eq!(
+            repo_relative_slash_path(Path::new("/repo"), Path::new("/other/file.rs")),
+            None
+        );
+
+        // Exercise resolve_external_mod_file for non-root submodule, parent fallback, and missing file.
+        let sub_dir = root.join("crates/munio-store-local/src/submod");
+        fs::create_dir_all(&sub_dir).map_err(|err| err.to_string())?;
+        let sub_child = sub_dir.join("child.rs");
+        fs::write(&sub_child, "// child\n").map_err(|err| err.to_string())?;
+        let sibling_file = root.join("crates/munio-store-local/src/sibling.rs");
+        fs::write(&sibling_file, "// sibling\n").map_err(|err| err.to_string())?;
+        let sub_decl = root.join("crates/munio-store-local/src/submod.rs");
+        assert_eq!(
+            resolve_external_mod_file(&sub_decl, "child", None),
+            sub_child
+        );
+        assert_eq!(
+            resolve_external_mod_file(&sub_decl, "redir", Some("sibling.rs")),
+            sibling_file
+        );
+        assert_eq!(
+            resolve_external_mod_file(&sub_decl, "redir", Some("missing_redir.rs")),
+            sub_dir.join("missing_redir.rs")
+        );
+        assert_eq!(
+            resolve_external_mod_file(&sub_decl, "missing_mod", None),
+            sub_dir.join("missing_mod.rs")
+        );
+        let main_decl = root.join("crates/munio-store-local/src/main.rs");
+        assert_eq!(
+            resolve_external_mod_file(&main_decl, "sibling", None),
+            sibling_file
+        );
+        let mod_decl = root.join("crates/munio-store-local/src/win_dir_mod/mod.rs");
+        assert_eq!(
+            resolve_external_mod_file(&mod_decl, "leaf", None),
+            root.join("crates/munio-store-local/src/win_dir_mod/leaf.rs")
+        );
+
+        // Malformed supply-chain/config.toml exemption entries (including missing/wrong/duplicate
+        // `criteria` and disallowed `dependency-criteria`) fail closed.
+        for bad_vet_cfg in [
+            "[[exemptions.]]\nversion = \"1.0.0\"\ncriteria = \"safe-to-deploy\"\n",
+            "[[exemptions.\"bad!crate\"]]\nversion = \"1.0.0\"\ncriteria = \"safe-to-deploy\"\n",
+            "[[exemptions.foo]]\nversion = \"\"\ncriteria = \"safe-to-deploy\"\n",
+            "[[exemptions.foo]]\nversion = \"1.0 2.0\"\ncriteria = \"safe-to-deploy\"\n",
+            "[[exemptions.foo]]\nversion = \"1.0\"\nversion = \"1.0\"\ncriteria = \"safe-to-deploy\"\n",
+            "[[exemptions.foo]]\nversion = 1.0\ncriteria = \"safe-to-deploy\"\n",
+            "[[exemptions.foo]]\nversion = \"1.0.0\"\ncriteria = \"safe-to-deploy\"\ncriteria = \"safe-to-deploy\"\n",
+            "[[exemptions.foo]]\nversion = \"1.0.0\"\ncriteria = \"safe-to-deploy\"\ndependency-criteria = { bar = \"safe-to-run\" }\n",
+        ] {
+            assert_eq!(
+                validate_supply_chain_vet_exemptions(bad_vet_cfg, &single_line_vet_exc),
+                Err("malformed-supply-chain-vet-exemption".to_owned()),
+                "expected malformed-supply-chain-vet-exemption for {bad_vet_cfg:?}"
+            );
+        }
+        assert_eq!(
+            validate_supply_chain_vet_exemptions(
+                "[[exemptions.foo]]\nversion = \"1.0.0\"\n",
+                &single_line_vet_exc,
+            ),
+            Err("missing-supply-chain-vet-exemption-criteria: foo".to_owned())
+        );
+        assert_eq!(
+            validate_supply_chain_vet_exemptions(
+                "[[exemptions.foo]]\nversion = \"1.0.0\"\ncriteria = \"safe-to-run\"\n",
+                &single_line_vet_exc,
+            ),
+            Err("unsupported-supply-chain-vet-exemption-criteria: foo safe-to-run".to_owned())
+        );
         Ok(())
     }
 
@@ -2920,7 +4721,7 @@ cover_exempt_harnesses = []
                         {"name": "munio-custody", "kind": null, "features": []},
                         {"name": "munio-custody", "kind": "dev", "features": ["scrub-observer"]}
                     ],
-                    "features": {"default": []}
+                    "features": {"default": ["std"], "std": []}
                 }
             ]
         }"#;
@@ -3063,6 +4864,8 @@ cover_exempt_harnesses = []
             r#"{"packages": [{"name": "a", "dependencies": [1]}]}"#,
             r#"{"packages": [{"name": "a", "dependencies": [{"name": "b", "features": [1]}]}]}"#,
             r#"{"packages": [{"name": "a", "dependencies": [{"name": "b", "rename": 1, "features": []}]}]}"#,
+            r#"{"packages": [{"name": "a", "dependencies": [{"name": "b", "kind": "unknown", "features": []}]}]}"#,
+            r#"{"packages": [{"name": "a", "dependencies": [{"name": "b", "kind": 42, "features": []}]}]}"#,
             r#"{"packages": [{"name": "a", "dependencies": [], "features": []}]}"#,
             r#"{"packages": [{"name": "a", "dependencies": [], "features": {"x": 1}}]}"#,
             r#"{"packages": [{"name": "a", "dependencies": [], "features": {"x": [1]}}]}"#,
@@ -3383,5 +5186,531 @@ cover_exempt_harnesses = []
                 Err("invalid-cargo-metadata-json".to_owned())
             );
         }
+    }
+
+    #[test]
+    fn parse_supply_chain_vet_exemptions_rejects_smuggled_toml_forms() {
+        let valid = r#"
+[cargo-vet]
+version = "0.10"
+
+[[exemptions.rustix]]
+version = "1.1.6"
+criteria = "safe-to-deploy"
+notes = "audited"
+"#;
+        let parsed = parse_supply_chain_vet_exemptions(valid);
+        assert_eq!(
+            parsed,
+            Ok(BTreeSet::from([("rustix".to_owned(), "1.1.6".to_owned())]))
+        );
+
+        let cargo_vet_formatted = r#"
+# cargo-vet config file
+
+[cargo-vet]
+version = "0.10"
+
+[[exemptions.libc]]
+version = "0.2.191"
+criteria = "safe-to-deploy"
+suggest = false
+notes = "tracked exception"
+
+[[exemptions.rustix]]
+version = "1.1.6"
+criteria = "safe-to-deploy"
+notes = "tracked exception"
+"#;
+        assert_eq!(
+            parse_supply_chain_vet_exemptions(cargo_vet_formatted),
+            Ok(BTreeSet::from([
+                ("libc".to_owned(), "0.2.191".to_owned()),
+                ("rustix".to_owned(), "1.1.6".to_owned()),
+            ]))
+        );
+
+        for smuggled in [
+            "[exemptions]\nrustix = [{ version = \"1.1.6\" }]\n",
+            "[exemptions.rustix]\nversion = \"1.1.6\"\n",
+            "[\"exemptions\"]\nrustix = [{ version = \"1.1.6\" }]\n",
+            "['exemptions'.rustix]\nversion = \"1.1.6\"\n",
+            "[[\"exemptions\".rustix]]\nversion = \"1.1.6\"\n",
+            "[['exemptions'.rustix]]\nversion = \"1.1.6\"\n",
+            "[[exemptions]]\nversion = \"1.1.6\"\n",
+            "[[exemptions.rustix.extra]]\nversion = \"1.1.6\"\n",
+            "exemptions.rustix = [{ version = \"1.1.6\" }]\n",
+            "\"exemptions\".rustix = [{ version = \"1.1.6\" }]\n",
+            "exemptions = { rustix = [{ version = \"1.1.6\" }] }\n",
+            "[[exemptions.rustix]]\nversion = '1.1.6'\ncriteria = \"safe-to-deploy\"\n",
+            "[[exemptions.rustix]]\n\"version\" = \"1.1.6\"\ncriteria = \"safe-to-deploy\"\n",
+            "[[exemptions.rustix]]\nversion = \"1.1.6\"\ncriteria = \"safe-to-deploy\"\nnotes.extra = \"x\"\n",
+            "[[exemptions.rustix]]\nversion = \"\"\"1.1.6\"\"\"\ncriteria = \"safe-to-deploy\"\n",
+            "[[exemptions.rustix]]\nversion = \"1.1.6\"\ncriteria = \"safe-to-deploy\"\nunknown_key = \"x\"\n",
+            "[[exemptions.rustix]]\nversion = \"1.1.6\"\ncriteria = [\n\"safe-to-deploy\"\n]\n",
+            "[[exemptions.rustix]]\nversion = \"1.1.6\"\nversion = \"1.1.6\"\ncriteria = \"safe-to-deploy\"\n",
+            "[[exemptions.rustix]]\nversion = \"1.1.6\" \"extra\"\ncriteria = \"safe-to-deploy\"\n",
+            "[[exemptions.rustix]]\nnotes = \"missing version\"\ncriteria = \"safe-to-deploy\"\n",
+            "[[exemptions.rustix]]\nversion = \"1.1.6\"\ncriteria = \"safe-to-deploy\"\n[[exemptions.rustix]]\nversion = \"1.1.6\"\ncriteria = \"safe-to-deploy\"\n",
+            "[[exemptions.\"\"]]\nversion = \"1.1.6\"\ncriteria = \"safe-to-deploy\"\n",
+            "[[exemptions.\"bad/crate\"]]\nversion = \"1.1.6\"\ncriteria = \"safe-to-deploy\"\n",
+            "[[exemptions.bad/crate]]\nversion = \"1.1.6\"\ncriteria = \"safe-to-deploy\"\n",
+            "[[exemptions.rustix]]\nversion = \"\"\ncriteria = \"safe-to-deploy\"\n",
+            "[[exemptions.rustix]]\nversion = \"1.1 6\"\ncriteria = \"safe-to-deploy\"\n",
+            "[[exemptions.rustix]]\nversion = \"1.1\\\\6\"\ncriteria = \"safe-to-deploy\"\n",
+            "[[exemptions.rustix]]\nversion = \"1.1\"6\"\ncriteria = \"safe-to-deploy\"\n",
+            "[[exemptions.rustix]]\nversion = '''1.1.6'''\ncriteria = \"safe-to-deploy\"\n",
+            "[[exemptions.rustix]]\nversion = \"1.1.6\"\ncriteria = \"safe-to-deploy\"\nnotes = \"\"\"multiline\"\"\"\n",
+            "[[exemptions.rustix]]\nversion = \"1.1.6\"\ncriteria = \"safe-to-deploy\"\nnotes = '''multiline'''\n",
+            "[[exemptions.rustix]]\nversion = \"1.1.6\"\ncriteria = \"safe-to-deploy\"\n\"\"\"multiline\"\"\"\n",
+            "other_key = \"\"\"multiline\"\"\"\n",
+            "other_key = '''multiline'''\n",
+            "bare_line_without_equals\n",
+            "[unclosed\n",
+        ] {
+            let res = parse_supply_chain_vet_exemptions(smuggled);
+            assert!(
+                res.is_err(),
+                "expected fail-closed error for smuggled vet config: {smuggled:?}, got {res:?}"
+            );
+        }
+
+        // Direct boundary checks on exact version and delta token parsers so every disallowed
+        // character branch is exercised in isolation.
+        assert_eq!(
+            parse_supply_chain_exact_version_token(" \"1.1.6\" "),
+            Some("1.1.6")
+        );
+        for bad_ver in [
+            "\"\"",
+            "\"1.1 6\"",
+            "\"1.1\"6\"",
+            "\"1.1\\6\"",
+            "\"1.1*6\"",
+            "1.1.6",
+            "'1.1.6'",
+        ] {
+            assert_eq!(
+                parse_supply_chain_exact_version_token(bad_ver),
+                None,
+                "expected None for bad version token {bad_ver:?}"
+            );
+        }
+        assert_eq!(
+            parse_supply_chain_exact_delta(" \"0.4.3 -> 0.4.4\" "),
+            Some(("0.4.3", "0.4.4"))
+        );
+        for bad_delta in [
+            "\"0.4.3\"",
+            "\" -> 0.4.4\"",
+            "\"0.4.3 -> \"",
+            "\"0.4 3 -> 0.4.4\"",
+            "\"0.4.3 -> 0.4 4\"",
+            "\"0.4.3 -> 0.4.4 -> 0.4.5\"",
+            "\"0.4\"3 -> 0.4.4\"",
+            "\"0.4\\3 -> 0.4.4\"",
+            "\"0.4.* -> 0.4.4\"",
+        ] {
+            assert_eq!(
+                parse_supply_chain_exact_delta(bad_delta),
+                None,
+                "expected None for bad delta token {bad_delta:?}"
+            );
+        }
+
+        // Any ungoverned top-level table, array-of-tables, or bare key in supply-chain/config.toml
+        // (such as imports, policy overrides, publisher trust, or wildcard audits) fails closed.
+        for (unsupported, expected_err) in [
+            (
+                "[[policy.other]]\naudit-as-crates-io = true\n",
+                "unsupported-supply-chain-vet-config: policy",
+            ),
+            (
+                "[policy.rustix]\naudit-as-crates-io = false\n",
+                "unsupported-supply-chain-vet-config: policy",
+            ),
+            (
+                "[imports]\nfoo = \"bar\"\n",
+                "unsupported-supply-chain-vet-config: imports",
+            ),
+            (
+                "[cargo-vet.extra]\nversion = \"0.10\"\n",
+                "unsupported-supply-chain-vet-config: cargo-vet",
+            ),
+            (
+                "[imports.google]\nurl = \"https://example.invalid/audits.toml\"\n",
+                "unsupported-supply-chain-vet-config: imports",
+            ),
+            (
+                "[[trusted.rustix]]\ncriteria = \"safe-to-deploy\"\nuser-id = 1\n",
+                "unsupported-supply-chain-vet-config: trusted",
+            ),
+            (
+                "[trusted.rustix]\ncriteria = \"safe-to-deploy\"\n",
+                "unsupported-supply-chain-vet-config: trusted",
+            ),
+            (
+                "[[wildcard-audits.rustix]]\ncriteria = \"safe-to-deploy\"\n",
+                "unsupported-supply-chain-vet-config: wildcard-audits",
+            ),
+            (
+                "default-criteria = \"safe-to-deploy\"\n",
+                "unsupported-supply-chain-vet-config: default-criteria",
+            ),
+            (
+                "[cargo-vet]\nversion = \"0.10\"\ndefault-criteria = \"safe-to-deploy\"\n",
+                "unsupported-supply-chain-vet-config: cargo-vet.default-criteria",
+            ),
+            (
+                "[cargo-vet]\nversion = \"0.10\"\n[cargo-vet]\nversion = \"0.10\"\n",
+                "malformed-supply-chain-vet-exemption",
+            ),
+            (
+                "[cargo-vet]\nversion = \"0.10\"\nversion = \"0.10\"\n",
+                "malformed-supply-chain-vet-exemption",
+            ),
+            (
+                "[cargo-vet]\n\"version\" = \"0.10\"\n",
+                "malformed-supply-chain-vet-exemption",
+            ),
+            (
+                "[cargo-vet]\nversion = \"*\"\n",
+                "malformed-supply-chain-vet-exemption",
+            ),
+            (
+                "[[exemptions.rustix]]\nversion = \"1.*\"\n",
+                "malformed-supply-chain-vet-exemption",
+            ),
+        ] {
+            assert_eq!(
+                parse_supply_chain_vet_exemptions(unsupported),
+                Err(expected_err.to_owned()),
+                "expected {expected_err} for {unsupported:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn supply_chain_vet_audits_and_imports_lock_reject_ungoverned_trust_config() {
+        // Allowed exact-audit forms in supply-chain/audits.toml.
+        assert_eq!(
+            validate_supply_chain_vet_audits("# comment\n[audits]\n"),
+            Ok(())
+        );
+        let valid_audits = r#"
+[audits]
+
+[[audits.rustix]]
+who = "Lead Maintainer <lead@example.com>"
+criteria = "safe-to-deploy"
+version = "1.1.6"
+notes = "Line-by-line review completed."
+
+[[audits.getrandom]]
+who = "Lead Maintainer <lead@example.com>"
+criteria = "safe-to-deploy"
+delta = "0.4.3 -> 0.4.4"
+notes = "Delta review completed."
+"#;
+        assert_eq!(validate_supply_chain_vet_audits(valid_audits), Ok(()));
+
+        // Wildcard audits, publisher trust, custom criteria, inline tables, or malformed targets
+        // fail closed.
+        for (bad_audits, expected_err) in [
+            (
+                "[[wildcard-audits.rustix]]\ncriteria = \"safe-to-deploy\"\nuser-id = 1\n",
+                "unsupported-supply-chain-vet-audits: wildcard-audits",
+            ),
+            (
+                "[wildcard-audits.rustix]\ncriteria = \"safe-to-deploy\"\n",
+                "unsupported-supply-chain-vet-audits: wildcard-audits",
+            ),
+            (
+                "[[trusted.rustix]]\ncriteria = \"safe-to-deploy\"\nuser-id = 1\n",
+                "unsupported-supply-chain-vet-audits: trusted",
+            ),
+            (
+                "[trusted.rustix]\ncriteria = \"safe-to-deploy\"\n",
+                "unsupported-supply-chain-vet-audits: trusted",
+            ),
+            (
+                "[criteria.custom]\ndescription = \"custom\"\n",
+                "unsupported-supply-chain-vet-audits: criteria",
+            ),
+            (
+                "[audits.rustix]\nversion = \"1.1.6\"\n",
+                "unsupported-supply-chain-vet-audits: audits",
+            ),
+            (
+                "[audits]\nrustix = [{ version = \"1.1.6\" }]\n",
+                "unsupported-supply-chain-vet-audits: rustix",
+            ),
+            (
+                "trusted = { rustix = [] }\n",
+                "unsupported-supply-chain-vet-audits: trusted",
+            ),
+            (
+                "[[audits.rustix]]\ncriteria = \"safe-to-deploy\"\n",
+                "malformed-supply-chain-vet-audit: rustix",
+            ),
+            (
+                "[[audits.rustix]]\nversion = \"1.1.6\"\ndelta = \"1.1.5 -> 1.1.6\"\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\nversion = \"1.*\"\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\ndelta = \"1.1.5 -> *\"\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\ndelta = \"1.1.5\"\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\ndelta = \" -> 1.1.6\"\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\ndelta = \"1.1.5 -> 1.1.6 -> 1.1.7\"\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\ndelta = \"1.1 5 -> 1.1.6\"\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\ndelta = \"1.1.5 -> 1.1 6\"\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\ndelta = \"1.1.5 -> 1.1\\\\6\"\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\nversion = \"1.1.6\"\nunknown_field = \"x\"\n",
+                "unsupported-supply-chain-vet-audits: audits.unknown_field",
+            ),
+            (
+                "[[audits.rustix]]\n\"version\" = \"1.1.6\"\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.\"bad/crate\"]]\nversion = \"1.1.6\"\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits]]\nversion = \"1.1.6\"\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\nversion = \"1.1.6\"\nnotes = \"\"\"multiline\"\"\"\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\nversion = \"1.1.6\"\nnotes = '''multiline'''\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\nversion = \"\"\"1.1.6\"\"\"\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\nversion = '''1.1.6'''\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\ncriteria = [\n\"safe-to-deploy\"\n]\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            ("[unclosed\n", "malformed-supply-chain-vet-audits"),
+            (
+                "bare_line_without_equals\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\nwho = \"Lead Maintainer <lead@example.com>\"\nversion = \"1.1.6\"\nnotes = \"Reviewed.\"\n",
+                "missing-supply-chain-vet-audit-criteria: rustix",
+            ),
+            (
+                "[[audits.rustix]]\nwho = \"Lead Maintainer <lead@example.com>\"\ncriteria = \"safe-to-run\"\nversion = \"1.1.6\"\nnotes = \"Reviewed.\"\n",
+                "unsupported-supply-chain-vet-audit-criteria: rustix safe-to-run",
+            ),
+            (
+                "[[audits.rustix]]\nwho = \"Lead Maintainer <lead@example.com>\"\ncriteria = [\"safe-to-deploy\"]\nversion = \"1.1.6\"\nnotes = \"Reviewed.\"\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\nwho = \"Lead Maintainer <lead@example.com>\"\ncriteria = \"safe-to-deploy\"\ncriteria = \"safe-to-deploy\"\nversion = \"1.1.6\"\nnotes = \"Reviewed.\"\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\ncriteria = \"safe-to-deploy\"\nversion = \"1.1.6\"\nnotes = \"Reviewed.\"\n",
+                "malformed-supply-chain-vet-audit: rustix",
+            ),
+            (
+                "[[audits.rustix]]\nwho = \"   \"\ncriteria = \"safe-to-deploy\"\nversion = \"1.1.6\"\nnotes = \"Reviewed.\"\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\nwho = \"Lead Maintainer <lead@example.com>\"\nwho = \"Other <o@example.com>\"\ncriteria = \"safe-to-deploy\"\nversion = \"1.1.6\"\nnotes = \"Reviewed.\"\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\nwho = \"Lead Maintainer <lead@example.com>\"\ncriteria = \"safe-to-deploy\"\nversion = \"1.1.6\"\n",
+                "malformed-supply-chain-vet-audit: rustix",
+            ),
+            (
+                "[[audits.rustix]]\nwho = \"Lead Maintainer <lead@example.com>\"\ncriteria = \"safe-to-deploy\"\nversion = \"1.1.6\"\nnotes = \"\"\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\nwho = \"Lead Maintainer <lead@example.com>\"\ncriteria = \"safe-to-deploy\"\nversion = \"1.1.6\"\nnotes = \"Reviewed.\"\nnotes = \"Again.\"\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\nwho = \"Lead Maintainer <lead@example.com>\"\ncriteria = \"safe-to-deploy\"\nversion = \"1.1.6\"\nnotes = \"bad\" \"extra\"\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\nwho = \"Lead Maintainer <lead@example.com>\"\ncriteria = \"safe-to-deploy\"\nversion = \"1.1.6\"\nnotes = \"trailing\\\\\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\nwho = \"Lead Maintainer <lead@example.com>\"\ncriteria = \"safe-to-deploy\"\nversion = \"1.1.6\"\nnotes = \"\"\"multiline\"\"\"\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\nwho = \"Lead Maintainer <lead@example.com>\"\ncriteria = \"safe-to-deploy\"\nversion = \"1.1.6\"\nnotes = \"\"\"\nmultiline\n\"\"\"\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\nwho = \"Lead Maintainer <lead@example.com>\"\ncriteria = \"safe-to-deploy\"\nversion = \"1.1.6\"\nnotes = '''multiline'''\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\nwho = \"Lead Maintainer <lead@example.com>\"\ncriteria = \"safe-to-deploy\"\nversion = \"1.1.6\"\nnotes = '''\nmultiline\n'''\n",
+                "malformed-supply-chain-vet-audits",
+            ),
+            (
+                "[[audits.rustix]]\nwho = \"Lead Maintainer <lead@example.com>\"\ncriteria = \"safe-to-deploy\"\nversion = \"1.1.6\"\nnotes = \"Reviewed.\"\ndependency-criteria = { linux-raw-sys = [] }\n",
+                "unsupported-supply-chain-vet-audits: audits.dependency-criteria",
+            ),
+            (
+                "[[audits.rustix]]\nwho = \"Lead Maintainer <lead@example.com>\"\ncriteria = \"safe-to-deploy\"\nversion = \"1.1.6\"\nnotes = \"Reviewed.\"\naggregated-from = \"https://example.com/audits.toml\"\n",
+                "unsupported-supply-chain-vet-audits: audits.aggregated-from",
+            ),
+            (
+                "[[audits.rustix]]\nwho = \"Lead Maintainer <lead@example.com>\"\ncriteria = \"safe-to-deploy\"\nversion = \"1.1.6\"\nnotes = \"Reviewed.\"\nviolation = \"^1.0\"\n",
+                "unsupported-supply-chain-vet-audits: audits.violation",
+            ),
+        ] {
+            assert_eq!(
+                validate_supply_chain_vet_audits(bad_audits),
+                Err(expected_err.to_owned()),
+                "expected {expected_err} for {bad_audits:?}"
+            );
+        }
+        // Escaped quotes inside notes remain valid.
+        assert_eq!(
+            validate_supply_chain_vet_audits(
+                "[[audits.rustix]]\nwho = \"Lead Maintainer <lead@example.com>\"\ncriteria = \"safe-to-deploy\"\nversion = \"1.1.6\"\nnotes = \"Checked \\\"safe\\\" path and \\\\ escape.\"\n"
+            ),
+            Ok(())
+        );
+        // Trailing unescaped backslash inside string is rejected directly by helper.
+        assert_eq!(parse_supply_chain_non_empty_toml_string("\"abc\\\""), None);
+        assert_eq!(
+            parse_supply_chain_non_empty_toml_string("\"abc\\\\\""),
+            Some("abc\\\\")
+        );
+
+        // supply-chain/imports.lock must remain empty while imports are disallowed.
+        assert_eq!(
+            validate_supply_chain_vet_imports_lock("\n# cargo-vet imports lock\n   \n"),
+            Ok(())
+        );
+        for non_empty in [
+            "[[trusted.rustix]]\ncriteria = \"safe-to-deploy\"\n",
+            "[[wildcard-audits.rustix]]\ncriteria = \"safe-to-deploy\"\n",
+            "[audits.rustix]\n",
+            "foo = \"bar\"\n",
+        ] {
+            assert_eq!(
+                validate_supply_chain_vet_imports_lock(non_empty),
+                Err("unsupported-supply-chain-vet-imports-lock".to_owned()),
+                "expected unsupported-supply-chain-vet-imports-lock for {non_empty:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn toml_parser_helpers_cover_quotes_delimiters_and_edge_cases() {
+        assert_eq!(
+            split_toml_key_segments(" \texemptions . \"foo-bar\" . 'baz_1' \t"),
+            Ok(vec![
+                ("exemptions".to_owned(), false),
+                ("foo-bar".to_owned(), true),
+                ("baz_1".to_owned(), true),
+            ])
+        );
+        for bad_key in [
+            "",
+            "   \t ",
+            "\"a\\\\b\"",
+            "\"unterminated",
+            "'unterminated",
+            "a.",
+            "a . ",
+            ".a",
+            "a b",
+            "\"a\" b",
+            "bad/char",
+        ] {
+            assert!(
+                split_toml_key_segments(bad_key).is_err(),
+                "expected error for malformed TOML key {bad_key:?}"
+            );
+        }
+
+        assert!(has_balanced_toml_delimiters_outside_quotes(
+            r#"a = ["[not-nested", "esc\"[quote", '{also-quoted}'] # ok"#
+        ));
+        assert!(has_balanced_toml_delimiters_outside_quotes(
+            r#"a = { k = [1, 2], s = ']' }"#
+        ));
+        assert!(has_balanced_toml_delimiters_outside_quotes(
+            r#"a = { inner = { x = [[1, 2]] } }"#
+        ));
+        for unbalanced in [
+            r#"a = ["unclosed"#,
+            r#"a = 'unclosed"#,
+            r#"a = [1, 2"#,
+            r#"a = 1, 2]"#,
+            r#"a = { k = 1"#,
+            r#"a = k = 1}"#,
+            r#"a = "esc\""#,
+        ] {
+            assert!(
+                !has_balanced_toml_delimiters_outside_quotes(unbalanced),
+                "expected unbalanced delimiters for {unbalanced:?}"
+            );
+        }
+
+        assert_eq!(
+            split_toml_key_value(r#""k=1" = "v=2""#),
+            Some((r#""k=1" "#, r#" "v=2""#))
+        );
+        assert_eq!(
+            split_toml_key_value(r#""k\"=1" = 'a=b'"#),
+            Some((r#""k\"=1" "#, r#" 'a=b'"#))
+        );
+        assert_eq!(
+            split_toml_key_value(r#"'k=1' = 42"#),
+            Some((r#"'k=1' "#, " 42"))
+        );
+        assert_eq!(split_toml_key_value("no_equals_here"), None);
     }
 }

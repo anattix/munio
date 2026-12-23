@@ -8,14 +8,13 @@
 //!   automatically when the last handle to a directory is dropped.
 
 use std::collections::BTreeMap;
-use std::fs::Metadata;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use munio_contracts::digest::Sha256Digest;
 
 use crate::LocalStoreError;
-use crate::staging::{DirIdentity, DirWitnessKey};
+use crate::staging::{DirIdentity, DirWitnessKey, VerifiedEntryMeta};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum JournalFileKind {
@@ -111,15 +110,13 @@ impl Drop for SharedDirWitnessHandle {
     }
 }
 
-pub(super) fn witness_from_meta(meta: &Metadata, content_hash: Sha256Digest) -> DurabilityWitness {
-    #[cfg(unix)]
-    let file_id = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
-    };
+pub(super) fn witness_from_meta(
+    meta: VerifiedEntryMeta,
+    content_hash: Sha256Digest,
+) -> DurabilityWitness {
     DurabilityWitness {
         #[cfg(unix)]
-        file_id,
+        file_id: meta.file_id(),
         len: meta.len(),
         content_hash,
     }
@@ -138,7 +135,7 @@ pub(super) fn record_shared_witness(
     root_id: &DirIdentity,
     root: &Path,
     kind: JournalFileKind,
-    meta: &Metadata,
+    meta: VerifiedEntryMeta,
     content_hash: Sha256Digest,
 ) -> Result<(), LocalStoreError> {
     if let Some(entry) = lookup_live_dir_witnesses(root_id, root)? {
@@ -163,7 +160,7 @@ pub(super) fn matches_shared_witness(
     root_id: &DirIdentity,
     root: &Path,
     kind: JournalFileKind,
-    meta: &Metadata,
+    meta: VerifiedEntryMeta,
     content_hash: Sha256Digest,
 ) -> Result<bool, LocalStoreError> {
     let Some(entry) = lookup_live_dir_witnesses(root_id, root)? else {

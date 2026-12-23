@@ -10,7 +10,6 @@
 //!   leading/trailing whitespace, non-canonical integers, or malformed digests.
 
 use std::collections::BTreeMap;
-use std::fs;
 
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::TenantId;
@@ -21,14 +20,15 @@ use crate::LocalStoreError;
 use crate::staging::{
     append_line_and_sync_in_verified_dir, atomic_write_in_verified_dir,
     atomic_write_raw_in_verified_dir, find_ascii_byte, parse_canonical_u64,
-    read_regular_utf8_bounded, split_lf_lines, sync_dir_identity, validate_lf_framing_bytes,
-    verify_existing_plain_dir_with_identity,
+    read_regular_utf8_in_verified_dir, remove_file_in_verified_dir, split_lf_lines,
+    stat_entry_exists_nofollow_in_verified_dir, sync_dir_identity, validate_lf_framing_bytes,
 };
 
 use super::{
-    AssertedAnchor, FLOOR_RECORD_VERSION, FLOORS_JOURNAL_FILE, LocalFloorStore,
-    MAX_COMMIT_WAL_BYTES, PENDING_RECORD_VERSION, WAL_ANCHOR_NONE_TAG, WAL_ANCHOR_SOME_TAG,
-    WAL_RECORD_VERSION, floor_file_name, validate_anchored_epoch_ceiling_and_step,
+    AssertedAnchor, COMMIT_WAL_FILE, FLOOR_RECORD_VERSION, FLOORS_JOURNAL_FILE, LocalFloorStore,
+    MAX_COMMIT_WAL_BYTES, PENDING_JOURNAL_FILE, PENDING_RECORD_VERSION, WAL_ANCHOR_NONE_TAG,
+    WAL_ANCHOR_SOME_TAG, WAL_RECORD_VERSION, floor_file_name,
+    validate_anchored_epoch_ceiling_and_step,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -386,11 +386,11 @@ pub(super) fn latest_journal_entry_for_tenant(
 
 impl LocalFloorStore {
     pub(super) fn wal_absent_checked(&self) -> Result<bool, LocalStoreError> {
-        match fs::symlink_metadata(self.wal_path()) {
-            Ok(_) => Ok(false),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
-            Err(err) => Err(LocalStoreError::Io(err)),
-        }
+        Ok(!stat_entry_exists_nofollow_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            COMMIT_WAL_FILE,
+        )?)
     }
 
     pub(super) fn write_floor_journal_atomic_locked(
@@ -491,11 +491,11 @@ impl LocalFloorStore {
             .filter(|item| !(item.tenant_id == target.tenant_id && item.sequence <= target.epoch))
             .cloned()
             .collect();
-        let pending_exists = match fs::symlink_metadata(self.pending_journal_path()) {
-            Ok(_) => true,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-            Err(err) => return Err(LocalStoreError::Io(err)),
-        };
+        let pending_exists = stat_entry_exists_nofollow_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            PENDING_JOURNAL_FILE,
+        )?;
         if pending_exists {
             self.invalidate_pending_durability()?;
             self.write_pending_compacted_locked(&remaining)?;
@@ -504,14 +504,19 @@ impl LocalFloorStore {
 
         // 4. Remove `commit.wal` and flush parent directory entry deletion only after every
         //    preceding durability barrier succeeded.
-        let _ = verify_existing_plain_dir_with_identity(&self.root, Some(&self.root_id))?;
-        fs::remove_file(self.wal_path())?;
+        remove_file_in_verified_dir(&self.root, &self.root_id, COMMIT_WAL_FILE)?;
         sync_dir_identity(&self.root, &self.root_id)?;
         Ok(())
     }
 
     pub(super) fn recover_wal_locked(&self) -> Result<(), LocalStoreError> {
-        let Some(raw) = read_regular_utf8_bounded(&self.wal_path(), MAX_COMMIT_WAL_BYTES)? else {
+        let Some(raw) = read_regular_utf8_in_verified_dir(
+            &self.root,
+            &self.root_id,
+            COMMIT_WAL_FILE,
+            MAX_COMMIT_WAL_BYTES,
+        )?
+        else {
             return Ok(());
         };
         let wal_entry = decode_wal(&raw)?;

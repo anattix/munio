@@ -1,4 +1,20 @@
 
 # cargo-vet audits file
 
-[audits]
+[[audits.bitflags]]
+who = "Munio Lead Contributor <romain@anattix.sh>"
+criteria = "safe-to-deploy"
+version = "2.13.2"
+notes = "Line-by-line review of bitflags 2.13.2 source (lib.rs, public.rs, internal.rs, external.rs, traits.rs, iter.rs, parser.rs): no_std macro and trait bitmask crate enforcing forbid(unsafe_code) outside tests, zero build script, zero dependencies, and no network, filesystem, or OS side effects."
+
+[[audits.errno]]
+who = "Munio Lead Contributor <romain@anattix.sh>"
+criteria = "safe-to-deploy"
+version = "0.3.15"
+notes = "Line-by-line review of errno 0.3.15 (lib.rs, sys.rs, unix.rs, windows.rs, wasi.rs, hermit.rs, 483 lines): minimal thread-local errno / GetLastError / SetLastError wrapper with bounded stack buffers for strerror_r and FormatMessageW, zero build script, and no network or filesystem access."
+
+[[audits.windows-link]]
+who = "Munio Lead Contributor <romain@anattix.sh>"
+criteria = "safe-to-deploy"
+version = "0.2.1"
+notes = "Line-by-line review of windows-link 0.2.1 (src/lib.rs, 39 lines): pure no_std declarative link! macro emitting extern declarations with raw-dylib on Windows, zero build script, zero dependencies, and zero runtime logic."

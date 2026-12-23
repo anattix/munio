@@ -21,13 +21,51 @@ review_by = "2027-03-07"
 id = "windows-pure-std-local-store-durability-and-identity"
 status = "accepted"
 owner = "lead"
-scope = ["crates/munio-store-local/src/lib.rs", "crates/munio-store-local/src/staging.rs", "crates/munio-store-local/src/receipt_journal/state.rs", "crates/munio-store-local/src/floor_store/mod.rs", "ci/matrix.toml"]
-risk = "In #![forbid(unsafe_code)] Rust standard library code on Windows (x86_64-pc-windows-msvc), directory-handle fsync (sync_dir / sync_dir_identity) and NTFS file identity (volume serial number plus file index) are unavailable without Win32 FFI. Consequently, power-loss rename durability across directory metadata is not guaranteed on Windows, an external same-length identical-byte file replacement matches the cached SHA-256 content fingerprint without triggering a re-sync, and cross-handle active journal growth falls back to full verified reloads instead of Unix incremental tail syncs."
+scope = [
+  "crates/munio-store-local/src/lib.rs",
+  "crates/munio-store-local/src/staging/mod.rs",
+  "crates/munio-store-local/src/staging/custody.rs",
+  "crates/munio-store-local/src/staging/lock.rs",
+  "crates/munio-store-local/src/staging_portable.rs",
+  "crates/munio-store-local/src/windows_probe.rs",
+  "crates/munio-store-local/src/receipt_journal/state.rs",
+  "crates/munio-store-local/src/receipt_journal/portable_state.rs",
+  "crates/munio-store-local/src/floor_store/mod.rs",
+  "ci/matrix.toml",
+]
+risk = "In #![forbid(unsafe_code)] Rust standard library code on Windows (x86_64-pc-windows-msvc), directory-handle fsync (sync_dir / sync_dir_identity), NTFS file identity (volume serial number plus file index), descriptor-relative child operations, and explicit owner-only NTFS ACL creation/enforcement are unavailable without Win32 FFI. Consequently, power-loss rename durability across directory metadata and descriptor-relative custody confinement are not guaranteed on Windows, an external same-length identical-byte file replacement matches the cached SHA-256 content fingerprint without triggering a re-sync, and cross-handle active journal growth falls back to full verified reloads instead of Unix incremental tail syncs."
 compensating_controls = [
   "File contents are flushed with File::sync_all() before fs::rename replacement, write-and-seek append handles open with FILE_SHARE_READ to block concurrent writers and delete/rename replacement while active, and store directories require trusted OS ACLs.",
   "Store opens run a once-per-process reparse-point capability check (enforced fail-closed in native Windows CI via MUNIO_REQUIRE_WINDOWS_SYMLINK_PROBE=1), pre-check symlink_metadata against symlinks and NTFS junctions, open with FILE_FLAG_OPEN_REPARSE_POINT, and reject non-regular or reparse-tagged handles.",
   "Unchanged journal and pending-intent reads retain verified durability via length plus domain-separated SHA-256 content fingerprints, invalidating witnesses immediately on any byte or length change.",
   "Native x86_64-pc-windows-msvc CI executes workspace cargo nextest and doctests (default and --all-features), including symlink/junction rejection and multi-handle reload-cost regression tests, under the required Governance & Rust Checks aggregate check.",
   "Tracked on a quarterly risk-review cadence until an audited isolated OS-FFI crate or standard-library Windows file-identity and directory-flush API is introduced."
+]
+review_by = "2027-03-07"
+
+[[exceptions]]
+id = "unix-dirfd-os-ffi-exemptions"
+status = "accepted"
+owner = "supply-chain"
+scope = [
+  "supply-chain/config.toml",
+  "supply-chain/audits.toml",
+  "Cargo.lock",
+  "crates/munio-store-local/Cargo.toml",
+]
+vet_exemptions = [
+  "libc 0.2.191",
+  "linux-raw-sys 0.12.1",
+  "rustix 1.1.6",
+  "windows-sys 0.61.2",
+]
+risk = "munio-store-local introduces rustix 1.1.6 (with default-features = false and minimal fs, process, std, and use-libc features) on Unix targets to perform descriptor-anchored filesystem isolation (openat, mkdirat, statat, renameat, symlinkat, unlinkat, fstat, fsync, geteuid, and parent-dirfd traversal for ancestor-marker and cross-domain custody separation) while preserving #![forbid(unsafe_code)] across all Munio crates. Three compact transitive dependencies (bitflags 2.13.2, errno 0.3.15, and windows-link 0.2.1) carry exact-version safe-to-deploy audits in supply-chain/audits.toml, while four larger or target-gated OS-ABI crates remain under bounded exact-version cargo-vet exemptions: rustix 1.1.6 (typed Unix custody wrappers), libc 0.2.191 (platform C ABI bindings and target-detection build script), linux-raw-sys 0.12.1 (generated Linux ABI type and constant definitions compiled by rustix on Linux targets alongside use-libc), and windows-sys 0.61.2 (target-gated generated Windows FFI bindings present in Cargo.lock metadata only and never compiled on Unix or Windows builds of munio-store-local)."
+compensating_controls = [
+  "bitflags 2.13.2, errno 0.3.15, and windows-link 0.2.1 are certified directly with exact-version safe-to-deploy audits in supply-chain/audits.toml rather than exemptions.",
+  "Every remaining exempted version is pinned to an exact checksum in Cargo.lock and scoped to an exact-version exemption entry in supply-chain/config.toml with no wildcard or blanket auto-exemption, and xtask policy-check mechanically verifies that every [[exemptions.*]] entry in supply-chain/config.toml is declared in vet_exemptions of an accepted governance exception.",
+  "cargo deny --locked --offline --all-features check enforces the Apache-2.0-only license allowlist (admitting dual-licensed crates via their Apache-2.0 alternative), RustSec advisories, multiple-versions = deny, and banned C -sys crates.",
+  "munio-store-local depends on rustix strictly under [target.'cfg(unix)'.dependencies] with default-features = false and minimal features (fs, process, std, use-libc); munio-store-local compiles cleanly without rustix on Windows.",
+  "linux-raw-sys 0.12.1 supplies generated Linux ABI type and constant definitions compiled by rustix 1.1.6 on Linux targets while syscall dispatch remains routed through libc via use-libc (never compiled on macOS, BSD, or Windows); windows-sys 0.61.2 is target-gated generated Windows ABI metadata never compiled or linked on Unix or Windows builds of munio-store-local.",
+  "Tracked on a quarterly risk-review cadence to replace the four remaining exemptions (libc 0.2.191, rustix 1.1.6, linux-raw-sys 0.12.1, and windows-sys 0.61.2) once independent audits or governed exact-version upstream coverage are established before the review deadline."
 ]
 review_by = "2027-03-07"

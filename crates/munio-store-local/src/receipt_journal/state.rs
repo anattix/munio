@@ -10,26 +10,24 @@
 //!   `receipts.generations.meta` exist on disk.
 
 use std::collections::BTreeMap;
-use std::fs::{self, Metadata};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use munio_contracts::digest::Sha512Digest;
-#[cfg(any(not(unix), test))]
-use munio_contracts::digest::{DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG, Sha256Digest};
 use munio_contracts::ids::TenantId;
 use munio_contracts::ports::{ReceiptId, ReceiptRecord};
-#[cfg(any(not(unix), test))]
-use munio_crypto::digest::try_sha256_domain;
 
 use crate::LocalStoreError;
 #[cfg(unix)]
 use crate::staging::FileStamp;
 use crate::staging::{
-    ChunkedPrefixDigest, DirIdentity, has_generation_archives, hash_file_prefix,
-    open_regular_file_read, parse_canonical_u64, read_bounded_from_file, split_lf_lines,
+    ChunkedPrefixDigest, DirIdentity, VerifiedEntryMeta, has_generation_archives_verified,
+    hash_file_prefix, open_regular_file_read_in_verified_dir, parse_canonical_u64,
+    read_bounded_from_file, split_lf_lines, stat_regular_entry_nofollow_in_verified_dir,
 };
 
+#[cfg(not(unix))]
+use super::portable_state::ContentFingerprint;
 use super::wal::{has_generations_meta, load_archived_generation_records};
 use super::witness::{JournalFileKind, matches_shared_witness};
 use super::{RECEIPT_RECORD_VERSION, RECEIPTS_JOURNAL_FILE, RECEIPTS_SEALED_INDEX_FILE};
@@ -92,24 +90,6 @@ pub(super) fn decode_receipt(line: &str) -> Result<ReceiptRecord, LocalStoreErro
     ))
 }
 
-#[cfg(any(not(unix), test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ContentFingerprint {
-    len: u64,
-    hash: Sha256Digest,
-}
-
-#[cfg(any(not(unix), test))]
-impl ContentFingerprint {
-    pub(super) fn try_of_bytes(bytes: &[u8]) -> Result<Self, LocalStoreError> {
-        let hash = try_sha256_domain(DOMAIN_JOURNAL_PREFIX_FINGERPRINT_SHA256_TAG, bytes)?;
-        Ok(Self {
-            len: bytes.len() as u64,
-            hash,
-        })
-    }
-}
-
 #[derive(Debug, Default)]
 pub(super) struct JournalState {
     pub(super) sealed_entries: Vec<ReceiptRecord>,
@@ -122,7 +102,7 @@ pub(super) struct JournalState {
     pub(super) sealed_durable_len: Option<u64>,
     #[cfg(unix)]
     pub(super) sealed_durable_file_id: Option<(u64, u64)>,
-    #[cfg(any(not(unix), test))]
+    #[cfg(not(unix))]
     pub(super) sealed_durable_fingerprint: Option<ContentFingerprint>,
 
     pub(super) active_entries: Vec<ReceiptRecord>,
@@ -135,7 +115,7 @@ pub(super) struct JournalState {
     pub(super) active_durable_len: Option<u64>,
     #[cfg(unix)]
     pub(super) active_durable_file_id: Option<(u64, u64)>,
-    #[cfg(any(not(unix), test))]
+    #[cfg(not(unix))]
     pub(super) active_durable_fingerprint: Option<ContentFingerprint>,
 
     #[cfg(test)]
@@ -216,7 +196,7 @@ impl JournalState {
             self.active_synced_stamp = None;
             self.active_durable_file_id = None;
         }
-        #[cfg(any(not(unix), test))]
+        #[cfg(not(unix))]
         {
             self.active_durable_fingerprint = None;
         }
@@ -279,55 +259,45 @@ impl JournalState {
         {
             self.sealed_durable_file_id = None;
         }
-        #[cfg(any(not(unix), test))]
+        #[cfg(not(unix))]
         {
             self.sealed_durable_fingerprint = None;
         }
     }
 
-    pub(super) fn mark_sealed_durable(&mut self, meta: &Metadata) {
+    pub(super) fn mark_sealed_durable(&mut self, meta: VerifiedEntryMeta) {
         self.sealed_durable_len = Some(meta.len());
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
-            self.sealed_durable_file_id = Some((meta.dev(), meta.ino()));
+            self.sealed_durable_file_id = Some(meta.file_id());
         }
     }
 
-    #[cfg(any(not(unix), test))]
-    pub(super) fn set_sealed_durable_fingerprint(
-        &mut self,
-        bytes: &[u8],
-    ) -> Result<(), LocalStoreError> {
-        self.sealed_durable_fingerprint = Some(ContentFingerprint::try_of_bytes(bytes)?);
-        Ok(())
-    }
-
-    #[cfg(any(not(unix), test))]
-    pub(super) fn matches_durable_sealed_content(
-        &self,
-        bytes: &[u8],
-    ) -> Result<bool, LocalStoreError> {
-        Ok(self.sealed_durable_fingerprint == Some(ContentFingerprint::try_of_bytes(bytes)?))
-    }
-
-    pub(super) fn is_sealed_durable_at(&self, path: &Path) -> Result<bool, LocalStoreError> {
+    fn matches_sealed_durable_meta(&self, meta: VerifiedEntryMeta) -> bool {
         let Some(expected_len) = self.sealed_durable_len else {
-            return Ok(false);
-        };
-        let meta = match fs::symlink_metadata(path) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(err) => return Err(LocalStoreError::Io(err)),
+            return false;
         };
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if self.sealed_durable_file_id != Some((meta.dev(), meta.ino())) {
-                return Ok(false);
-            }
+        if self.sealed_durable_file_id != Some(meta.file_id()) {
+            return false;
         }
-        Ok(meta.len() == expected_len)
+        meta.len() == expected_len
+    }
+
+    pub(super) fn is_sealed_durable_in_dir(
+        &self,
+        root: &Path,
+        root_id: &DirIdentity,
+    ) -> Result<bool, LocalStoreError> {
+        if self.sealed_durable_len.is_none() {
+            return Ok(false);
+        }
+        let Some(meta) =
+            stat_regular_entry_nofollow_in_verified_dir(root, root_id, RECEIPTS_SEALED_INDEX_FILE)?
+        else {
+            return Ok(false);
+        };
+        Ok(self.matches_sealed_durable_meta(meta))
     }
 
     pub(super) fn invalidate_active_durability(&mut self) {
@@ -336,81 +306,65 @@ impl JournalState {
         {
             self.active_durable_file_id = None;
         }
-        #[cfg(any(not(unix), test))]
+        #[cfg(not(unix))]
         {
             self.active_durable_fingerprint = None;
         }
     }
 
-    pub(super) fn mark_active_durable(&mut self, meta: &Metadata) {
+    pub(super) fn mark_active_durable(&mut self, meta: VerifiedEntryMeta) {
         self.active_durable_len = Some(meta.len());
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
-            self.active_durable_file_id = Some((meta.dev(), meta.ino()));
+            self.active_durable_file_id = Some(meta.file_id());
         }
     }
 
-    #[cfg(any(not(unix), test))]
-    pub(super) fn set_active_durable_fingerprint(
-        &mut self,
-        len: u64,
-    ) -> Result<(), LocalStoreError> {
-        self.active_durable_fingerprint = Some(ContentFingerprint {
-            len,
-            hash: self.active_digest.try_full_hash()?,
-        });
-        Ok(())
-    }
-
-    #[cfg(any(not(unix), test))]
-    pub(super) fn matches_durable_active_content(&self, len: u64, hash: Sha256Digest) -> bool {
-        self.active_durable_fingerprint == Some(ContentFingerprint { len, hash })
-    }
-
-    #[cfg(any(not(unix), test))]
-    pub(super) fn try_retain_durable_active_noop(&mut self, len: u64, hash: Sha256Digest) -> bool {
-        let matched = self.matches_durable_active_content(len, hash);
-        #[cfg(test)]
-        if matched {
-            self.active_noop_syncs += 1;
-        }
-        matched
-    }
-
-    pub(super) fn is_active_durable_at(&self, path: &Path) -> Result<bool, LocalStoreError> {
+    fn matches_active_durable_meta(&self, meta: VerifiedEntryMeta) -> bool {
         let Some(expected_len) = self.active_durable_len else {
-            return Ok(false);
-        };
-        let meta = match fs::symlink_metadata(path) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(err) => return Err(LocalStoreError::Io(err)),
+            return false;
         };
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if self.active_durable_file_id != Some((meta.dev(), meta.ino())) {
-                return Ok(false);
-            }
+        if self.active_durable_file_id != Some(meta.file_id()) {
+            return false;
         }
-        Ok(meta.len() == expected_len)
+        meta.len() == expected_len
+    }
+
+    pub(super) fn is_active_durable_in_dir(
+        &self,
+        root: &Path,
+        root_id: &DirIdentity,
+    ) -> Result<bool, LocalStoreError> {
+        if self.active_durable_len.is_none() {
+            return Ok(false);
+        }
+        let Some(meta) =
+            stat_regular_entry_nofollow_in_verified_dir(root, root_id, RECEIPTS_JOURNAL_FILE)?
+        else {
+            return Ok(false);
+        };
+        Ok(self.matches_active_durable_meta(meta))
     }
 
     pub(super) fn can_serve_read_shared(
         &self,
-        sealed_path: &Path,
-        active_path: &Path,
+        root: &Path,
+        root_id: &DirIdentity,
     ) -> Result<bool, LocalStoreError> {
-        let sealed_ready = match fs::symlink_metadata(sealed_path) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
-            Ok(meta) => {
-                if !self.is_sealed_durable_at(sealed_path)? {
+        let sealed_ready = match stat_regular_entry_nofollow_in_verified_dir(
+            root,
+            root_id,
+            RECEIPTS_SEALED_INDEX_FILE,
+        )? {
+            None => true,
+            Some(meta) => {
+                if !self.matches_sealed_durable_meta(meta) {
                     false
                 } else {
                     #[cfg(unix)]
                     {
-                        self.sealed_synced_stamp == Some(FileStamp::from_meta(&meta))
+                        self.sealed_synced_stamp == Some(meta.stamp())
                     }
                     #[cfg(not(unix))]
                     {
@@ -419,20 +373,19 @@ impl JournalState {
                     }
                 }
             }
-            Err(err) => return Err(LocalStoreError::Io(err)),
         };
         if !sealed_ready {
             return Ok(false);
         }
-        match fs::symlink_metadata(active_path) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
-            Ok(meta) => {
-                if !self.is_active_durable_at(active_path)? {
+        match stat_regular_entry_nofollow_in_verified_dir(root, root_id, RECEIPTS_JOURNAL_FILE)? {
+            None => Ok(true),
+            Some(meta) => {
+                if !self.matches_active_durable_meta(meta) {
                     return Ok(false);
                 }
                 #[cfg(unix)]
                 {
-                    if self.active_synced_stamp != Some(FileStamp::from_meta(&meta)) {
+                    if self.active_synced_stamp != Some(meta.stamp()) {
                         return Ok(false);
                     }
                 }
@@ -440,7 +393,6 @@ impl JournalState {
                 let _ = meta;
                 Ok(true)
             }
-            Err(err) => Err(LocalStoreError::Io(err)),
         }
     }
 
@@ -470,11 +422,12 @@ impl JournalState {
         max_active_bytes: u64,
         max_sealed_bytes: u64,
     ) -> Result<bool, LocalStoreError> {
-        let path = root.join(RECEIPTS_SEALED_INDEX_FILE);
-        let Some((file, fmeta)) = open_regular_file_read(&path)? else {
+        let Some((file, fmeta)) =
+            open_regular_file_read_in_verified_dir(root, root_id, RECEIPTS_SEALED_INDEX_FILE)?
+        else {
             if !self.sealed_entries.is_empty()
-                || has_generation_archives(root, RECEIPTS_JOURNAL_FILE)?
-                || has_generations_meta(root)?
+                || has_generation_archives_verified(root, root_id, RECEIPTS_JOURNAL_FILE)?
+                || has_generations_meta(root, root_id)?
             {
                 return Err(LocalStoreError::CorruptedRecord(
                     "sealed receipt index is missing despite rotated receipt history",
@@ -536,8 +489,8 @@ impl JournalState {
         )?;
         if records.is_empty()
             && (!self.sealed_entries.is_empty()
-                || has_generation_archives(root, RECEIPTS_JOURNAL_FILE)?
-                || has_generations_meta(root)?)
+                || has_generation_archives_verified(root, root_id, RECEIPTS_JOURNAL_FILE)?
+                || has_generations_meta(root, root_id)?)
         {
             return Err(LocalStoreError::CorruptedRecord(
                 "sealed receipt index is empty despite rotated receipt history",
@@ -573,7 +526,12 @@ impl JournalState {
         // so valid-prefix truncation, valid-record replacement, or tail archive deletion cannot
         // silently erase committed history across reopens.
         if let Some((archive_entries, _archive_index, _highest_gen)) =
-            load_archived_generation_records(root, max_active_bytes.max(max_sealed_bytes), true)?
+            load_archived_generation_records(
+                root,
+                root_id,
+                max_active_bytes.max(max_sealed_bytes),
+                true,
+            )?
         {
             if rebuilt_entries.len() != archive_entries.len() {
                 return Err(LocalStoreError::CorruptedRecord(
@@ -597,15 +555,16 @@ impl JournalState {
         self.sealed_tenant_counts = rebuilt_tenant_counts;
         self.sealed_synced_len = file_len;
         self.sealed_digest = digest;
+        let sealed_meta = VerifiedEntryMeta::from_metadata(&fmeta);
         if matches_shared_witness(
             root_id,
             root,
             JournalFileKind::SealedIndex,
-            &fmeta,
+            sealed_meta,
             self.sealed_digest.try_full_hash()?,
         )? {
-            self.mark_sealed_durable(&fmeta);
-            #[cfg(any(not(unix), test))]
+            self.mark_sealed_durable(sealed_meta);
+            #[cfg(not(unix))]
             self.set_sealed_durable_fingerprint(text.as_bytes())?;
         } else {
             self.invalidate_sealed_durability();
@@ -645,7 +604,7 @@ impl JournalState {
                 self.invalidate_active_durability();
             }
         }
-        self.sync_active_from_path(root_id, root, &root.join(RECEIPTS_JOURNAL_FILE), max_bytes)
+        self.sync_active_from_root(root_id, root, max_bytes)
     }
 
     fn verify_acknowledged_active_preserved(
@@ -671,14 +630,15 @@ impl JournalState {
         Ok(())
     }
 
-    pub(super) fn sync_active_from_path(
+    pub(super) fn sync_active_from_root(
         &mut self,
         root_id: &DirIdentity,
         root: &Path,
-        path: &Path,
         max_bytes: u64,
     ) -> Result<(), LocalStoreError> {
-        let Some((mut file, fmeta)) = open_regular_file_read(path)? else {
+        let Some((mut file, fmeta)) =
+            open_regular_file_read_in_verified_dir(root, root_id, RECEIPTS_JOURNAL_FILE)?
+        else {
             let empty_index = BTreeMap::new();
             self.verify_acknowledged_active_preserved(&[], &empty_index)?;
             self.clear_active();
@@ -767,15 +727,16 @@ impl JournalState {
                 self.ingest_active_lines(&text)?;
                 self.active_digest.try_update(text.as_bytes())?;
                 self.active_synced_offset = file_len;
+                let active_meta = VerifiedEntryMeta::from_metadata(&fmeta);
                 if matches_shared_witness(
                     root_id,
                     root,
                     JournalFileKind::ActiveJournal,
-                    &fmeta,
+                    active_meta,
                     self.active_digest.try_full_hash()?,
                 )? {
-                    self.mark_active_durable(&fmeta);
-                    #[cfg(any(not(unix), test))]
+                    self.mark_active_durable(active_meta);
+                    #[cfg(not(unix))]
                     self.set_active_durable_fingerprint(file_len)?;
                 } else {
                     self.invalidate_active_durability();
@@ -853,15 +814,16 @@ impl JournalState {
         self.active_tenant_counts = rebuilt_tenant_counts;
         self.active_synced_offset = file_len;
         self.active_digest = digest;
+        let active_meta = VerifiedEntryMeta::from_metadata(&fmeta);
         if matches_shared_witness(
             root_id,
             root,
             JournalFileKind::ActiveJournal,
-            &fmeta,
+            active_meta,
             self.active_digest.try_full_hash()?,
         )? {
-            self.mark_active_durable(&fmeta);
-            #[cfg(any(not(unix), test))]
+            self.mark_active_durable(active_meta);
+            #[cfg(not(unix))]
             self.set_active_durable_fingerprint(file_len)?;
         } else {
             self.invalidate_active_durability();
