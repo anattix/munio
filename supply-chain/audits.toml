@@ -7,11 +7,23 @@ criteria = "safe-to-deploy"
 version = "2.13.2"
 notes = "Line-by-line review of bitflags 2.13.2 source (lib.rs, public.rs, internal.rs, external.rs, traits.rs, iter.rs, parser.rs): no_std macro and trait bitmask crate enforcing forbid(unsafe_code) outside tests, zero build script, zero dependencies, and no network, filesystem, or OS side effects."
 
+[[audits.cfg-if]]
+who = "Munio Lead Contributor <romain@anattix.sh>"
+criteria = "safe-to-deploy"
+version = "1.0.5"
+notes = "Line-by-line review of cfg-if 1.0.5 (src/lib.rs, 218 lines): pure no_std declarative cfg_if! macro, zero unsafe code, zero build script, zero dependencies, and no runtime side effects."
+
 [[audits.errno]]
 who = "Munio Lead Contributor <romain@anattix.sh>"
 criteria = "safe-to-deploy"
 version = "0.3.15"
 notes = "Line-by-line review of errno 0.3.15 (lib.rs, sys.rs, unix.rs, windows.rs, wasi.rs, hermit.rs, 483 lines): minimal thread-local errno / GetLastError / SetLastError wrapper with bounded stack buffers for strerror_r and FormatMessageW, zero build script, and no network or filesystem access."
+
+[[audits.getrandom]]
+who = "Munio Lead Contributor <romain@anattix.sh>"
+criteria = "safe-to-deploy"
+version = "0.4.4"
+notes = "Full line-by-line review of all 36 library and build Rust source files (2,618 lines) in getrandom 0.4.4: build.rs (MSAN CARGO_CFG_SANITIZE probe only, no I/O or codegen), src/lib.rs, src/error.rs, src/error_std_impls.rs, src/util.rs (including truncate), src/sys_rng.rs, src/backends.rs, all 5 files in src/utils/ (get_errno.rs, lazy_bool.rs, lazy_ptr.rs, sanitizer.rs, sys_fill_exact.rs), and all 24 backend modules in src/backends/ (apple, custom, efi_rng, esp_idf, extern_impl, fuchsia, getentropy, getrandom, hermit, linux_android_with_fallback, linux_raw, netbsd, rdrand, rndr, solaris, solid, unsupported, use_file, vxworks, wasi_p1, wasi_p2_3, wasm_js, windows, windows_legacy). Every platform backend delegates strictly to OS/hardware/runtime CSPRNG primitives with EINTR/partial-fill loops and fail-closed error propagation, zero userspace PRNG fallback, and zero network or filesystem-write side effects; linux_android_with_fallback caches the resolved getrandom function pointer via lazy_ptr.rs and falls back to use_file.rs (which waits on /dev/random readiness via poll and caches the read-only /dev/urandom fd in AtomicI32) only on ENOSYS or Linux EPERM; custom/extern_impl require explicit opt-in getrandom_backend cfg flags; explicit getrandom_backend=unsupported returns Err(Error::UNSUPPORTED) at runtime while unknown targets without an explicit backend fail closed at compile time via compile_error! in src/backends.rs."
 
 [[audits.windows-link]]
 who = "Munio Lead Contributor <romain@anattix.sh>"

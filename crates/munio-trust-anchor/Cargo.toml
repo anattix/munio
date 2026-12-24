@@ -1,0 +1,32 @@
+[package]
+name = "munio-trust-anchor"
+description = "Independent freshness-anchor authority log, signed checkpoint verification, and anchor-first floor coordination for Munio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+getrandom = { version = "0.4.4", default-features = false }
+munio-contracts = { version = "0.1.0", path = "../munio-contracts" }
+munio-crypto = { version = "0.1.0", path = "../munio-crypto" }
+munio-custody = { version = "0.1.0", path = "../munio-custody" }
+munio-kernel = { version = "0.1.0", path = "../munio-kernel" }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["fs", "process", "std", "use-libc"] }
+
+[features]
+default = []
+bootstrap-empty-governance = []
+bootstrap-first-use-discovery = []
+test-support = []
+
+[dev-dependencies]
+munio-test-support = { version = "0.1.0", path = "../munio-test-support" }
+munio-trust-anchor = { path = ".", features = ["test-support"] }
+
+[lints]
+workspace = true

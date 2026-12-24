@@ -20,7 +20,7 @@ jobs:
   # Internal fan-out jobs aggregated by the required `Governance & Rust Checks` check below.
   rust-governance-linux:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - name: Checkout immutable revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -54,10 +54,10 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: |
           rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd
-          cargo check -p munio-store-local --all-targets --locked --target aarch64-unknown-linux-gnu
-          cargo check -p munio-store-local --all-targets --all-features --locked --target aarch64-unknown-linux-gnu
-          cargo check -p munio-store-local --all-targets --locked --target x86_64-unknown-freebsd
-          cargo check -p munio-store-local --all-targets --all-features --locked --target x86_64-unknown-freebsd
+          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu
+          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target aarch64-unknown-linux-gnu
+          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd
+          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target x86_64-unknown-freebsd
       - name: Nextest suite (CI profile)
         run: |
           cargo nextest run --workspace --locked --profile ci
@@ -76,6 +76,16 @@ jobs:
         run: |
           cargo doc --workspace --no-deps --locked
           cargo doc --workspace --no-deps --all-features --locked
+      - name: Approver release feature provenance check
+        run: |
+          set -euo pipefail
+          approver_target_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/munio-approver-release.XXXXXX")"
+          trap 'rm -rf "${approver_target_dir}"' EXIT
+          cargo build --locked --profile release --target-dir "${approver_target_dir}" --package munio-approver-app --bin munio-approve
+          approver_bin="$(realpath "${approver_target_dir}/release/munio-approve")"
+          version_text="$("${approver_bin}" version)"
+          printf '%s\n' "${version_text}" | grep -Eq '^munio-approve [0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)? features=none$'
+          "${approver_bin}" version -o json | jq -e '.binary == "munio-approve" and (.version | type == "string" and length > 0) and (.compiled_features | type == "array" and length == 0)' >/dev/null
       - name: Policy and hygiene gates
         run: |
           set -euo pipefail

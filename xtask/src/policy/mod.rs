@@ -8,6 +8,7 @@ use crate::hygiene::{unquote_toml_string, validate_cooldown_projection};
 
 mod cargo_config;
 mod custody_seal;
+mod dependency_firewalls;
 mod io_boundary;
 mod matrix;
 mod rust_lexer;
@@ -24,6 +25,9 @@ pub(crate) use custody_seal::{
     validate_custody_protected_backend_seal, validate_custody_seal_gate_allowlist,
     validate_custody_seal_gate_allowlist_all_features, validate_custody_seal_source_usage,
 };
+pub(crate) use dependency_firewalls::{
+    validate_production_feature_firewalls, validate_workspace_dependency_firewalls,
+};
 pub(crate) use io_boundary::validate_workspace_io_free_boundary;
 pub(crate) use matrix::validate_ci_matrix_bindings;
 pub(crate) use unsafe_boundary::validate_workspace_unsafe_boundary;
@@ -34,12 +38,13 @@ pub(crate) use workflow::{
 };
 
 const DEV_ONLY_REFERENCE_CRATES: [&str; 1] = ["munio-authz-ref"];
-const DEV_ONLY_CRATE_FEATURES: [(&str, &str); 5] = [
+const DEV_ONLY_CRATE_FEATURES: [(&str, &str); 6] = [
     ("munio-custody", "scrub-observer"),
     ("munio-patch", "test-support"),
     ("munio-selfservice", "compile-fail-fingerprint"),
     ("munio-selfservice", "test-support"),
     ("munio-tenancy", "compile-fail-fingerprint"),
+    ("munio-trust-anchor", "test-support"),
 ];
 const APPROVER_BOUNDARY_CRATE: &str = "munio-approver";
 const APPROVER_VERIFY_CRATE: &str = "munio-approver-verify";
@@ -317,10 +322,10 @@ pub(crate) fn validate_dev_only_reference_crates(cargo_metadata_json: &str) -> R
 
 /// Verify that test-only crate features (such as `munio-custody/scrub-observer`,
 /// `munio-patch/test-support`, `munio-selfservice/compile-fail-fingerprint`,
-/// `munio-selfservice/test-support`, and `munio-tenancy/compile-fail-fingerprint`) are never
-/// enabled through normal or build dependencies, never enabled by a crate's `default` or other
-/// features, and never forwarded by another crate's `[features]` table across the Cargo metadata
-/// graph.
+/// `munio-selfservice/test-support`, `munio-tenancy/compile-fail-fingerprint`, and
+/// `munio-trust-anchor/test-support`) are never enabled through normal or build dependencies,
+/// never enabled by a crate's `default` or other features, and never forwarded by another crate's
+/// `[features]` table across the Cargo metadata graph.
 pub(crate) fn validate_dev_only_crate_features(cargo_metadata_json: &str) -> Result<(), String> {
     use crate::evidence::JsonValue;
 
@@ -2672,6 +2677,9 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     validate_approver_boundary(&gates_toml, &cargo_metadata_json)?;
     validate_approver_boundary(&gates_toml, &cargo_metadata_all_features_json)?;
     validate_custody_protected_backend_seal(&cargo_metadata_json)?;
+    validate_workspace_dependency_firewalls(&cargo_metadata_json)?;
+    validate_production_feature_firewalls(&cargo_metadata_json)?;
+    validate_workspace_dependency_firewalls(&cargo_metadata_all_features_json)?;
     validate_workspace_unsafe_boundary(
         &root_cargo_toml,
         &ownership_toml,
@@ -4854,6 +4862,103 @@ cover_exempt_harnesses = []
             Err("dev-only-feature-enabled-by-crate-feature".to_owned())
         );
 
+        let anchor_valid_dev = r#"{
+            "packages": [
+                {
+                    "name": "munio-trust-anchor",
+                    "dependencies": [
+                        {"name": "munio-trust-anchor", "kind": "dev", "features": ["test-support"]}
+                    ],
+                    "features": {"default": [], "test-support": []}
+                },
+                {
+                    "name": "munio-approver-app",
+                    "dependencies": [
+                        {"name": "munio-trust-anchor", "kind": null, "features": []},
+                        {"name": "munio-trust-anchor", "kind": "dev", "features": ["test-support"]}
+                    ],
+                    "features": {"default": []}
+                }
+            ]
+        }"#;
+        assert_eq!(validate_dev_only_crate_features(anchor_valid_dev), Ok(()));
+
+        let anchor_normal_dep = r#"{
+            "packages": [
+                {
+                    "name": "munio-approver-app",
+                    "dependencies": [
+                        {"name": "munio-trust-anchor", "kind": null, "features": ["test-support"]}
+                    ],
+                    "features": {}
+                }
+            ]
+        }"#;
+        assert_eq!(
+            validate_dev_only_crate_features(anchor_normal_dep),
+            Err("dev-only-feature-in-non-dev-dependencies".to_owned())
+        );
+
+        let anchor_build_dep = r#"{
+            "packages": [
+                {
+                    "name": "munio-approver-app",
+                    "dependencies": [
+                        {"name": "munio-trust-anchor", "kind": "build", "features": ["test-support"]}
+                    ],
+                    "features": {}
+                }
+            ]
+        }"#;
+        assert_eq!(
+            validate_dev_only_crate_features(anchor_build_dep),
+            Err("dev-only-feature-in-non-dev-dependencies".to_owned())
+        );
+
+        let anchor_forwarded = r#"{
+            "packages": [
+                {
+                    "name": "munio-approver-app",
+                    "dependencies": [
+                        {"name": "munio-trust-anchor", "rename": "anchor", "kind": null, "features": []}
+                    ],
+                    "features": {"custom": ["anchor?/test-support"]}
+                }
+            ]
+        }"#;
+        assert_eq!(
+            validate_dev_only_crate_features(anchor_forwarded),
+            Err("dev-only-feature-forwarded-in-manifest".to_owned())
+        );
+
+        let anchor_default_enabled = r#"{
+            "packages": [
+                {
+                    "name": "munio-trust-anchor",
+                    "dependencies": [],
+                    "features": {"default": ["test-support"], "test-support": []}
+                }
+            ]
+        }"#;
+        assert_eq!(
+            validate_dev_only_crate_features(anchor_default_enabled),
+            Err("dev-only-feature-enabled-by-crate-feature".to_owned())
+        );
+
+        let anchor_alias_enabled = r#"{
+            "packages": [
+                {
+                    "name": "munio-trust-anchor",
+                    "dependencies": [],
+                    "features": {"default": [], "extra": ["test-support"], "test-support": []}
+                }
+            ]
+        }"#;
+        assert_eq!(
+            validate_dev_only_crate_features(anchor_alias_enabled),
+            Err("dev-only-feature-enabled-by-crate-feature".to_owned())
+        );
+
         for malformed in [
             "not-json",
             "[]",
@@ -4879,8 +4984,8 @@ cover_exempt_harnesses = []
 
     #[test]
     fn approver_boundary_enforces_direct_and_transitive_isolation() {
-        let gates_allow = "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\"]\nverifier_forbidden_crates = [\"munio-approver\", \"munio-custody\"]\n";
-        let gates_trailing = "[gates.approver_boundary]\nallowed_crates = [\"munio-approve\",]\nverifier_forbidden_crates = [\"munio-approver\", \"munio-custody\",]\n";
+        let gates_allow = "[gates.approver_boundary]\nallowed_crates = [\"munio-approver-app\"]\nverifier_forbidden_crates = [\"munio-approver\", \"munio-custody\"]\n";
+        let gates_trailing = "[gates.approver_boundary]\nallowed_crates = [\"munio-approver-app\",]\nverifier_forbidden_crates = [\"munio-approver\", \"munio-custody\",]\n";
         let gates_empty = "[gates.approver_boundary]\nallowed_crates = []\nverifier_forbidden_crates = [\"munio-approver\", \"munio-custody\"]\n";
 
         let valid_graph = r#"{
@@ -4893,7 +4998,7 @@ cover_exempt_harnesses = []
                     {"name": "munio-approver-verify", "kind": null},
                     {"name": "munio-custody", "kind": null}
                 ]},
-                {"id": "pkg-approve", "name": "munio-approve", "dependencies": [
+                {"id": "pkg-approve", "name": "munio-approver-app", "dependencies": [
                     {"name": "munio-approver", "kind": null}
                 ]},
                 {"id": "pkg-helper", "name": "munio-helper", "dependencies": []},
@@ -5005,7 +5110,7 @@ cover_exempt_harnesses = []
         let transitive_bad = r#"{
             "packages": [
                 {"id": "pkg-approver", "name": "munio-approver", "dependencies": []},
-                {"id": "pkg-approve", "name": "munio-approve", "dependencies": [
+                {"id": "pkg-approve", "name": "munio-approver-app", "dependencies": [
                     {"name": "munio-approver", "kind": null}
                 ]},
                 {"id": "pkg-helper", "name": "munio-helper", "dependencies": []},
@@ -5098,11 +5203,11 @@ cover_exempt_harnesses = []
         let transitive_verifier_approver_bad = r#"{
             "packages": [
                 {"id": "pkg-approver", "name": "munio-approver", "dependencies": []},
-                {"id": "pkg-approve", "name": "munio-approve", "dependencies": [
+                {"id": "pkg-approve", "name": "munio-approver-app", "dependencies": [
                     {"name": "munio-approver", "kind": null}
                 ]},
                 {"id": "pkg-verify", "name": "munio-approver-verify", "dependencies": [
-                    {"name": "munio-approve", "kind": null}
+                    {"name": "munio-approver-app", "kind": null}
                 ]}
             ],
             "resolve": {

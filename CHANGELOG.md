@@ -35,6 +35,11 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   and subject uniqueness indexes and return `Ok(true)` only when the exact triple was consumed.
 
 ### Fixed
+- Added thirteen bounded Kani formal verification harnesses for `munio-trust-anchor::codec`
+  canonical wire framing, extended the `--all-features` Unix cross-target checks for
+  `aarch64-unknown-linux-gnu` and `x86_64-unknown-freebsd` to cover `munio-trust-anchor` and
+  `munio-approver-app`, and added the release-feature provenance check for `munio-approver-app`
+  in `.github/workflows/ci.yml`.
 - Raised `DEFAULT_FULL_MUTANT_SHARDS` from `48` to `64` and `MAX_MUTANT_SHARDS` from `64` to
   `128` in `xtask/src/cli.rs`, increased `mutation-shards` `timeout-minutes` from `60` to `120`
   (bound by `MAX_PRIMARY_MUTATION_SHARD_TIMEOUT_MINUTES = 120` in `xtask/src/policy/matrix.rs`)
@@ -87,6 +92,83 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `docs/decisions/0006-quality-proofs.md`.
 
 ### Added
+- Isolated freshness-anchor protocol crate (`munio-trust-anchor`, `#![forbid(unsafe_code)]`),
+  firewalled approver host CLI (`munio-approver-app`, binary `munio-approve`), dedicated
+  `munio-crypto::registry::SignatureDomain::FreshnessAnchor` (`munio/01/freshness-anchor`,
+  expanding `SignatureDomain::ALL` from 24 to 25 elements), and workspace Cargo dependency firewall
+  enforcement (`xtask/src/policy/dependency_firewalls.rs`):
+  - Domain-separated freshness-anchor models (`AnchoredFloorRecord`, `SignedCheckpointEntry`,
+    `SignedAnchorAck`, `SignedFreshHead`, `SignedRolloverMarker`, `HighWaterStoreId`,
+    `CheckpointTrustBinding`, `CheckpointTrustPolicy`, and `KeySetEpochPolicy` in
+    `munio-trust-anchor::model`, `munio-trust-anchor::codec`, `munio-trust-anchor::client`, and
+    `munio-trust-anchor::error`) with fail-closed strict pipe-delimited canonical ASCII
+    signing-subject and append-only log-frame codecs (exact signed field order binding
+    `signing_key_set_epoch` into `munio-anchor-ack-v1`, `munio-anchor-head-empty-v1`,
+    `munio-anchor-head-anchored-v1`, and `munio-anchor-rollover-v1` alongside `trust_root_id`,
+    `role_id`, `key_set_epoch`/`latest_key_set_epoch`/`retired_head_key_set_epoch`, enforcing
+    `signing_key_set_epoch >= key_set_epoch`, `latest_key_set_epoch`, and
+    `retired_head_key_set_epoch`, with bounded line count and hex-length caps) and 13 bounded
+    Kani harnesses verifying hex, canonical `u64`, `AnchorNonce`, strict LF log framing, ack
+    round-trip, and decode-then-encode canonicality across checkpoint, ack, fresh-head, and
+    rollover subjects.
+  - Independent anchor authority (`munio-trust-anchor::authority`, `munio-trust-anchor::fs_guard`)
+    requiring an explicit pluggable `TenantHighWaterStore` — shipping durable out-of-domain
+    `FileTenantHighWaterStore` (`TrustedDirHandle`-confined with parent-directory rename/unlink
+    revalidation, owner-only `0o700`/`0o600`, fsync'd atomic writes, isolated `.munio-highwater-kind`
+    marker refusing overlap with anchor and management store directories, and 256-bit CSPRNG
+    `HighWaterStoreId` pairing via `.munio-highwater-id` / `.munio-anchor-hwm-id` with explicit
+    `create` vs `open_existing` and `reclaim_abandoned_high_water_reservations`) — authenticating
+    co-signed logs before chain/replay verification, enforcing governance-key separation by both
+    `key_id` and raw public-key bytes, surfacing rollback failures via
+    `TrustAnchorError::RollbackFailed`, enforcing confined owner-only Unix filesystem custody
+    (failing closed on non-Unix platforms), and mutual directory-marker exclusion with
+    `munio-store-local` via shared marker constants in `munio-contracts` (with Apple `O_EXEC`
+    search-only ancestor traversal, descriptor-relative `LocalStagingStore::read`, and pinned
+    directory-descriptor enumeration across `munio-store-local::staging`, `floor_store`, and
+    `receipt_journal`, plus `TenantLogSummary::{high_water_sequence, latest_beyond_high_water}`
+    exposing read-only high-water verification boundaries).
+  - Isolated anchor client (`munio-trust-anchor::client`) enforcing independent signed receipt and
+    head-linked signed conflict, rejection, recovery, and finalization evidence against fresh
+    authenticated heads (`MAX_REPLAY_ENTRIES_CEILING` bounding `with_max_replay_entries`),
+    explicit `CheckpointTrustPolicy` and `KeySetEpochPolicy` configuration, independent
+    fresh-signing key-set retirement via `AnchorCryptoPolicy::min_signing_key_set_epoch`
+    (`with_min_signing_key_set_epoch`, verifying fresh acknowledgements, empty and anchored fresh
+    heads, and compaction rollovers against `signing_key_set_epoch` while retaining historical
+    `KeySetEpochPolicy` epochs for checkpoint chain replay), per-tenant persisted signing-epoch
+    ratcheting in `AnchorFirstCoordinator` via `LocalFloorIntentStore`, live nonce generation
+    (`OsRngNonceProvider`) with bounded nonce tracking and protocol-rejection
+    `NonceQuotaExhausted` propagation, explicit floor-checkpoint monotonicity, pinned `AnchorId`
+    enforcement across live restore admission, and distinguished missing vs. compacted restore
+    replay evidence.
+  - Firewalled approver binary (`munio-approver-app`, `munio-approve`) exposing only fully backed
+    standalone commands (`help`, `version` — reporting security-relevant compiled-in features in
+    both text `features=` and JSON `compiled_features` outputs, `anchor init`, `anchor status`, and
+    `anchor inspect-log`, with `anchor status` and `anchor inspect-log` explicitly emitting
+    `authenticated=false`, `governance_separation_enforced=<bool>`, and
+    `verification_mode=structural_only` in text and JSON outputs), while
+    exposing cryptographically authenticated `anchor verify-log` exclusively through the library
+    verifier integration entry points (`run_os_with_verifier` and `run_os_with_context` with an
+    attached `AnchorVerificationContext`, requiring exactly one mutually exclusive
+    `--high-water <path>` durable rollback check via `FileTenantHighWaterStore` — emitting
+    `high_water_sequence` and `latest_beyond_high_water` — or `--no-rollback-check`, reporting
+    `governance_separation_enforced=<bool>` and prefix-free `verification_mode` values
+    `authenticated_governed_rollback_checked`, `authenticated_governed_without_rollback_check`,
+    `authenticated_bootstrap_rollback_checked`, or `authenticated_bootstrap_without_rollback_check`,
+    reporting `(no rollback check)` when `--no-rollback-check` is passed, with distinct
+    `ApproverError::InvalidTrustConfig` / `invalid_trust_config` diagnostics and OS-native inline
+    `--flag=value` support on Unix and Windows for leading-dash and non-UTF-8 path values), with strict principal separation,
+    fail-closed non-empty excluded principals (unless explicitly opted in), interrupted
+    principal-staging recovery distinguishing owned temp aliases from external hard links,
+    domain-tagged bound anchor key and cryptographic policy pinning (`munio-approver-principal-v1`,
+    pinning non-empty `bound_epoch_anchor_keys`, `governance_keys`, `governance_trust_root`,
+    `checkpoint_policy`, `profile`, `suite`, `profile_epoch`, and `observed_assurance_label`,
+    verified in
+    `ApproverAnchorHost::open` before any directory creation/mutation), documented CLI exit codes,
+    and structured MCJ-1 JSON error reporting.
+  - Workspace Cargo metadata dependency firewalls (`xtask::policy::dependency_firewalls`) failing
+    closed on incomplete resolve graphs, enforcing mutual isolation between `munio-trust-anchor`
+    and all `munio-store-*` management stores, strict runtime external dependency allowlisting for
+    `munio-approver-app`, and complete isolation between management surfaces and approver crates.
 - Pure-Rust `#![no_std]` (with `alloc`) self-service entitlements, multi-session safety routing,
   authenticated read-only offline catalog caching, and 13-state portal request lifecycle crate
   (`munio-selfservice`, `#![forbid(unsafe_code)]`, zero external third-party crates):

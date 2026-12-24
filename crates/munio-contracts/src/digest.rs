@@ -416,6 +416,45 @@ pub const HOST_STEP_COMMITMENT_DIGEST_PROFILE: &str = "munio:host:step-commitmen
 /// digests.
 pub const DOMAIN_HOST_STEP_COMMITMENT_SHA512: &[u8] =
     b"munio:host:step-commitment:mcj1:sha512:v1\0";
+
+/// Canonical profile identifier for trust-anchor checkpoint digests (domain tag without trailing
+/// NUL).
+pub const ANCHOR_CHECKPOINT_DIGEST_PROFILE: &str = "munio:trust-anchor:checkpoint-digest:sha512:v1";
+
+/// Domain-separation prefix for trust-anchor checkpoint SHA-512 digests.
+pub const DOMAIN_ANCHOR_CHECKPOINT_DIGEST_SHA512: &[u8] =
+    b"munio:trust-anchor:checkpoint-digest:sha512:v1\0";
+
+/// Canonical profile identifier for bound anchor signing-key fingerprints (domain tag without
+/// trailing NUL).
+pub const BOUND_ANCHOR_KEY_SHA512_PROFILE: &str = "munio:approver:bound-anchor-key:sha512:v1";
+
+/// Domain-separation prefix binding an anchor signing key's `(algorithm, key_id, public_key)`
+/// into the approver principal binding file.
+pub const DOMAIN_BOUND_ANCHOR_KEY_SHA512: &[u8] = b"munio:approver:bound-anchor-key:sha512:v1\0";
+
+/// Canonical profile identifier for bound governance signing-key fingerprints (domain tag without
+/// trailing NUL).
+pub const BOUND_GOVERNANCE_KEY_SHA512_PROFILE: &str =
+    "munio:approver:bound-governance-key:sha512:v1";
+
+/// Domain-separation prefix binding a governance component key's `(algorithm, key_id, public_key)`
+/// into the approver principal binding file.
+///
+/// Distinct from [`DOMAIN_BOUND_ANCHOR_KEY_SHA512`] so anchor signing-key fingerprints and
+/// governance signing-key fingerprints remain cryptographically domain-separated.
+pub const DOMAIN_BOUND_GOVERNANCE_KEY_SHA512: &[u8] =
+    b"munio:approver:bound-governance-key:sha512:v1\0";
+
+/// Canonical profile identifier for hash-chained high-water manual-reset audit records (domain
+/// tag without trailing NUL).
+pub const HIGHWATER_RESET_AUDIT_SHA512_PROFILE: &str =
+    "munio:trust-anchor:highwater-reset-audit:sha512:v1";
+
+/// Domain-separation prefix for canonical SHA-512 hash-chain digests over high-water manual-reset
+/// audit records (`.munio-highwater-reset-audit`).
+pub const DOMAIN_HIGHWATER_RESET_AUDIT_SHA512: &[u8] =
+    b"munio:trust-anchor:highwater-reset-audit:sha512:v1\0";
 /// Error returned when constructing a [`DomainTag`] from invalid domain-separation bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -684,6 +723,22 @@ pub const DOMAIN_HOST_REFUSAL_EVIDENCE_SHA512_TAG: DomainTag<'static> =
 /// digests.
 pub const DOMAIN_HOST_STEP_COMMITMENT_SHA512_TAG: DomainTag<'static> =
     DomainTag(DOMAIN_HOST_STEP_COMMITMENT_SHA512);
+
+/// Validated [`DomainTag`] for trust-anchor checkpoint SHA-512 digests.
+pub const DOMAIN_ANCHOR_CHECKPOINT_DIGEST_SHA512_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_ANCHOR_CHECKPOINT_DIGEST_SHA512);
+
+/// Validated [`DomainTag`] for bound anchor signing-key SHA-512 fingerprints.
+pub const DOMAIN_BOUND_ANCHOR_KEY_SHA512_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_BOUND_ANCHOR_KEY_SHA512);
+
+/// Validated [`DomainTag`] for bound governance signing-key SHA-512 fingerprints.
+pub const DOMAIN_BOUND_GOVERNANCE_KEY_SHA512_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_BOUND_GOVERNANCE_KEY_SHA512);
+
+/// Validated [`DomainTag`] for hash-chained high-water manual-reset audit SHA-512 digests.
+pub const DOMAIN_HIGHWATER_RESET_AUDIT_SHA512_TAG: DomainTag<'static> =
+    DomainTag(DOMAIN_HIGHWATER_RESET_AUDIT_SHA512);
 const BUILTIN_DOMAIN_TAGS: &[DomainTag<'static>] = &[
     DOMAIN_PLAN_CANONICAL_SHA512_TAG,
     DOMAIN_CAS_OBJECT_SHA256_TAG,
@@ -732,6 +787,10 @@ const BUILTIN_DOMAIN_TAGS: &[DomainTag<'static>] = &[
     DOMAIN_HOST_POLICY_VALUE_SHA512_TAG,
     DOMAIN_HOST_REFUSAL_EVIDENCE_SHA512_TAG,
     DOMAIN_HOST_STEP_COMMITMENT_SHA512_TAG,
+    DOMAIN_ANCHOR_CHECKPOINT_DIGEST_SHA512_TAG,
+    DOMAIN_BOUND_ANCHOR_KEY_SHA512_TAG,
+    DOMAIN_BOUND_GOVERNANCE_KEY_SHA512_TAG,
+    DOMAIN_HIGHWATER_RESET_AUDIT_SHA512_TAG,
 ];
 
 const fn const_bytes_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1492,6 +1551,38 @@ mod tests {
                 profile: HOST_STEP_COMMITMENT_DIGEST_PROFILE,
                 prefix: DOMAIN_HOST_STEP_COMMITMENT_SHA512,
                 tag: DOMAIN_HOST_STEP_COMMITMENT_SHA512_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "ANCHOR_CHECKPOINT_DIGEST_PROFILE",
+                prefix_name: "DOMAIN_ANCHOR_CHECKPOINT_DIGEST_SHA512",
+                tag_name: "DOMAIN_ANCHOR_CHECKPOINT_DIGEST_SHA512_TAG",
+                profile: ANCHOR_CHECKPOINT_DIGEST_PROFILE,
+                prefix: DOMAIN_ANCHOR_CHECKPOINT_DIGEST_SHA512,
+                tag: DOMAIN_ANCHOR_CHECKPOINT_DIGEST_SHA512_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "BOUND_ANCHOR_KEY_SHA512_PROFILE",
+                prefix_name: "DOMAIN_BOUND_ANCHOR_KEY_SHA512",
+                tag_name: "DOMAIN_BOUND_ANCHOR_KEY_SHA512_TAG",
+                profile: BOUND_ANCHOR_KEY_SHA512_PROFILE,
+                prefix: DOMAIN_BOUND_ANCHOR_KEY_SHA512,
+                tag: DOMAIN_BOUND_ANCHOR_KEY_SHA512_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "BOUND_GOVERNANCE_KEY_SHA512_PROFILE",
+                prefix_name: "DOMAIN_BOUND_GOVERNANCE_KEY_SHA512",
+                tag_name: "DOMAIN_BOUND_GOVERNANCE_KEY_SHA512_TAG",
+                profile: BOUND_GOVERNANCE_KEY_SHA512_PROFILE,
+                prefix: DOMAIN_BOUND_GOVERNANCE_KEY_SHA512,
+                tag: DOMAIN_BOUND_GOVERNANCE_KEY_SHA512_TAG,
+            },
+            RegisteredDomain {
+                profile_name: "HIGHWATER_RESET_AUDIT_SHA512_PROFILE",
+                prefix_name: "DOMAIN_HIGHWATER_RESET_AUDIT_SHA512",
+                tag_name: "DOMAIN_HIGHWATER_RESET_AUDIT_SHA512_TAG",
+                profile: HIGHWATER_RESET_AUDIT_SHA512_PROFILE,
+                prefix: DOMAIN_HIGHWATER_RESET_AUDIT_SHA512,
+                tag: DOMAIN_HIGHWATER_RESET_AUDIT_SHA512_TAG,
             },
         ];
 

@@ -544,7 +544,7 @@ impl fmt::Display for SignatureSuite {
     }
 }
 
-/// Closed set of twenty-four cryptographic signature domains.
+/// Closed set of twenty-five cryptographic signature domains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SignatureDomain {
     /// Control-plane delivery signature (`delivery`).
@@ -598,11 +598,13 @@ pub enum SignatureDomain {
     PatchPauseReceipt,
     /// Laboratory-signed reversal-fixture witness attestation (`patch-reversal-fixture`).
     PatchReversalFixture,
+    /// Independent freshness-anchor checkpoint, acknowledgement, head, and rollover (`freshness-anchor`).
+    FreshnessAnchor,
 }
 
 impl SignatureDomain {
-    /// All twenty-four registered signature domains in canonical order.
-    pub const ALL: [Self; 24] = [
+    /// All twenty-five registered signature domains in canonical order.
+    pub const ALL: [Self; 25] = [
         Self::Delivery,
         Self::TenantAuthorization,
         Self::Evidence,
@@ -627,6 +629,7 @@ impl SignatureDomain {
         Self::PatchEmergencyAgeWaiver,
         Self::PatchPauseReceipt,
         Self::PatchReversalFixture,
+        Self::FreshnessAnchor,
     ];
 
     /// Canonical wire string for this domain.
@@ -657,6 +660,7 @@ impl SignatureDomain {
             Self::PatchEmergencyAgeWaiver => "patch-emergency-age-waiver",
             Self::PatchPauseReceipt => "patch-pause-receipt",
             Self::PatchReversalFixture => "patch-reversal-fixture",
+            Self::FreshnessAnchor => "freshness-anchor",
         }
     }
 
@@ -688,6 +692,7 @@ impl SignatureDomain {
             "patch-emergency-age-waiver" => Some(Self::PatchEmergencyAgeWaiver),
             "patch-pause-receipt" => Some(Self::PatchPauseReceipt),
             "patch-reversal-fixture" => Some(Self::PatchReversalFixture),
+            "freshness-anchor" => Some(Self::FreshnessAnchor),
             _ => None,
         }
     }
@@ -720,17 +725,18 @@ impl SignatureDomain {
             Self::PatchEmergencyAgeWaiver => "munio/01/patch-emergency-age-waiver",
             Self::PatchPauseReceipt => "munio/01/patch-pause-receipt",
             Self::PatchReversalFixture => "munio/01/patch-reversal-fixture",
+            Self::FreshnessAnchor => "munio/01/freshness-anchor",
         }
     }
 
     /// Returns `true` iff this domain admits `cnsa2-mldsa87-slh256s-01`.
     ///
-    /// Includes [`Self::ExecutionException`], [`Self::CustodyAuthorityRegistration`], the seven
-    /// dedicated policy governance/audit domains, and the six dedicated patch governance/audit
-    /// domains because transport/legacy-mechanism exceptions, custody-authority registrations,
-    /// policy records, and signed patch catalogs, bundles, decisions, waivers, pause receipts, and
-    /// reversal fixtures must remain verifiable with hash-hedged signatures in long-horizon audit
-    /// trails under `cnsa-2.0`.
+    /// Includes [`Self::ExecutionException`], [`Self::CustodyAuthorityRegistration`],
+    /// [`Self::FreshnessAnchor`], the seven dedicated policy governance/audit domains, and the six
+    /// dedicated patch governance/audit domains because transport/legacy-mechanism exceptions,
+    /// custody-authority registrations, freshness-anchor checkpoints, policy records, and signed
+    /// patch catalogs, bundles, decisions, waivers, pause receipts, and reversal fixtures must
+    /// remain verifiable with hash-hedged signatures in long-horizon audit trails under `cnsa-2.0`.
     #[must_use]
     pub const fn admits_cnsa_hash_hedged(self) -> bool {
         matches!(
@@ -752,20 +758,21 @@ impl SignatureDomain {
                 | Self::PatchEmergencyAgeWaiver
                 | Self::PatchPauseReceipt
                 | Self::PatchReversalFixture
+                | Self::FreshnessAnchor
         )
     }
 
-    /// Returns `true` for governance/evidence domains that emit the `reduced-family-diversity`
-    /// warning under `cnsa-2.0`.
+    /// Returns `true` for long-lived governance/evidence/anchor domains that emit the
+    /// `reduced-family-diversity` warning under `cnsa-2.0`.
     ///
     /// [`Self::ExecutionException`], [`Self::CustodyAuthorityRegistration`],
-    /// [`Self::IndependentVerifierAuthorization`], the seven dedicated policy domains, and the
-    /// six dedicated patch domains are intentionally classified here because waiving a default
-    /// transport/mechanism floor, registering custody authorities, issuing out-of-band independent
-    /// verifier authorizations, signing policy governance records, or signing patch catalogs,
-    /// air-gapped bundles, risk decisions, release-age waivers, pause receipts, and reversal
-    /// fixtures is a governance/audit decision whose record must surface reduced family diversity
-    /// under `cnsa-2.0`.
+    /// [`Self::IndependentVerifierAuthorization`], [`Self::FreshnessAnchor`], the seven dedicated
+    /// policy domains, and the six dedicated patch domains are intentionally classified here
+    /// because waiving a default transport/mechanism floor, registering custody authorities,
+    /// issuing out-of-band independent verifier authorizations, anchoring freshness checkpoints,
+    /// signing policy governance records, or signing patch catalogs, air-gapped bundles, risk
+    /// decisions, release-age waivers, pause receipts, and reversal fixtures is a governance/audit
+    /// decision whose record must surface reduced family diversity under `cnsa-2.0`.
     #[must_use]
     pub const fn is_long_lived_governance_domain(self) -> bool {
         matches!(
@@ -789,6 +796,7 @@ impl SignatureDomain {
                 | Self::PatchEmergencyAgeWaiver
                 | Self::PatchPauseReceipt
                 | Self::PatchReversalFixture
+                | Self::FreshnessAnchor
         )
     }
 }
@@ -800,7 +808,7 @@ impl fmt::Display for SignatureDomain {
 }
 
 const _: () = {
-    assert!(SignatureDomain::ALL.len() == 24);
+    assert!(SignatureDomain::ALL.len() == 25);
     assert!(SignatureDomain::Delivery.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES);
     assert!(
         SignatureDomain::TenantAuthorization.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES
@@ -898,6 +906,7 @@ const _: () = {
     assert!(
         SignatureDomain::PatchReversalFixture.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES
     );
+    assert!(SignatureDomain::FreshnessAnchor.context_string().len() <= MAX_SIGNATURE_CONTEXT_BYTES);
 };
 
 /// Closed set of four assurance labels bound into negotiations, envelopes, and telemetry.
@@ -1235,7 +1244,8 @@ pub enum CryptoPolicyError {
         /// Reduced suite for which the exception scope did not match.
         suite: SuiteId,
     },
-    /// `cnsa2-mldsa87-slh256s-01` is admitted only in `trust-root-update` and `evidence`.
+    /// `cnsa2-mldsa87-slh256s-01` is admitted only in CNSA hash-hedged governance, audit, and
+    /// anchor domains (see [`SignatureDomain::admits_cnsa_hash_hedged`]).
     CnsaHashHedgedDomainNotAdmitted {
         /// Rejected signature domain.
         domain: SignatureDomain,
@@ -1326,7 +1336,7 @@ impl fmt::Display for CryptoPolicyError {
             ),
             Self::CnsaHashHedgedDomainNotAdmitted { domain } => write!(
                 f,
-                "cnsa2-mldsa87-slh256s-01 is admitted only in trust-root-update and evidence domains, got `{domain}`"
+                "cnsa2-mldsa87-slh256s-01 is admitted only in CNSA hash-hedged governance, audit, and anchor domains, got `{domain}`"
             ),
             Self::AssuranceLabelMismatch { expected, observed } => write!(
                 f,
@@ -1509,7 +1519,10 @@ pub fn validate_envelope_policy(
 /// - `mns3` and both `cnsa2-*` suites forbid any [`VerifiedProfileException`], while `mns2`
 ///   requires a [`VerifiedProfileException`] bound to `(profile, profile_epoch, mns2,
 ///   ExceptionScope::SignatureDomain(domain))`,
-/// - `cnsa2-mldsa87-slh256s-01` is admitted only in `trust-root-update` and `evidence`,
+/// - `cnsa2-mldsa87-slh256s-01` is admitted only in the long-lived governance/evidence/anchor
+///   domains admitted by [`SignatureDomain::admits_cnsa_hash_hedged`] (`trust-root-update`,
+///   `evidence`, `execution-exception`, `custody-authority-registration`, `freshness-anchor`,
+///   the seven policy governance/audit domains, and the six patch governance/audit domains),
 /// - exact assurance-label agreement when `observed_assurance_label` is provided, and
 /// - `reduced-family-diversity` warning/telemetry on long-lived `cnsa-2.0` governance domains.
 ///
@@ -2924,6 +2937,7 @@ mod tests {
             SignatureDomain::PatchEmergencyAgeWaiver,
             SignatureDomain::PatchPauseReceipt,
             SignatureDomain::PatchReversalFixture,
+            SignatureDomain::FreshnessAnchor,
         ] {
             let dec = validate_signature_policy(
                 CryptoProfile::Cnsa2_0,
@@ -2965,8 +2979,8 @@ mod tests {
         );
 
         // CNSA hash-hedged admitted ONLY in TrustRootUpdate, Evidence, ExecutionException,
-        // CustodyAuthorityRegistration, the seven dedicated policy domains, and the six
-        // dedicated patch domains.
+        // CustodyAuthorityRegistration, FreshnessAnchor, the seven dedicated policy domains, and
+        // the six dedicated patch domains.
         for domain in [
             SignatureDomain::TrustRootUpdate,
             SignatureDomain::Evidence,
@@ -2985,6 +2999,7 @@ mod tests {
             SignatureDomain::PatchEmergencyAgeWaiver,
             SignatureDomain::PatchPauseReceipt,
             SignatureDomain::PatchReversalFixture,
+            SignatureDomain::FreshnessAnchor,
         ] {
             assert_eq!(
                 validate_signature_policy(
@@ -3494,6 +3509,13 @@ mod tests {
             let dyn_err: &dyn core::error::Error = &err;
             assert!(dyn_err.source().is_none());
         }
+        let cnsa_err = CryptoPolicyError::CnsaHashHedgedDomainNotAdmitted {
+            domain: SignatureDomain::Delivery,
+        };
+        assert_eq!(
+            format!("{cnsa_err}"),
+            "cnsa2-mldsa87-slh256s-01 is admitted only in CNSA hash-hedged governance, audit, and anchor domains, got `delivery`"
+        );
     }
 
     #[test]
