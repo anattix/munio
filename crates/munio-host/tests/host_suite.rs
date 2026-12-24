@@ -54,10 +54,10 @@ use munio_execution::host_ipc::{
     AuthorizedHostStepRequest, FixedHostIpcClock, HOST_IPC_PROTOCOL_VERSION, HostIpcAclPolicy,
     HostIpcAuthContext, HostIpcAuthorization, HostIpcClient, HostIpcClockProvider,
     HostIpcClockSample, HostIpcFrameReadError, HostIpcInboundFramePort, HostIpcLeaseBinding,
-    HostIpcMonotonicClock, HostIpcReplayGuard, HostIpcTransport, HostStepOutcome, HostStepRequest,
-    HostStepResponse, InMemoryHostIpcLeaseLookup, PeerIdentity, TypedHostAction,
-    authorize_and_decode_request, compute_host_step_commitment, decode_frame, encode_frame,
-    encode_host_ipc_authorization_subject, format_host_step_commitment_metadata,
+    HostIpcMonotonicClock, HostIpcReplayGuard, HostIpcServerAclPolicy, HostIpcTransport,
+    HostStepOutcome, HostStepRequest, HostStepResponse, InMemoryHostIpcLeaseLookup, PeerIdentity,
+    TypedHostAction, authorize_and_decode_request, compute_host_step_commitment, decode_frame,
+    encode_frame, encode_host_ipc_authorization_subject, format_host_step_commitment_metadata,
 };
 use munio_execution::work_item::{
     HOST_STEP_COMMITMENT_KEY, QuorumAuthorizationBundle, SafetyGateVerdict, VerifiedWorkItem,
@@ -921,7 +921,8 @@ fn authorize_request_helper(
     suite: SignatureSuite,
     trusted_keys: &[TrustedComponentKey],
 ) -> Result<AuthorizedHostStepRequest, Box<dyn std::error::Error>> {
-    let acl = HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?;
+    let acl =
+        HostIpcAclPolicy::for_executor(req.executor_id.clone(), BTreeSet::from([peer.clone()]))?;
     let binding = HostIpcLeaseBinding::new(
         req.lease_id.clone(),
         req.tenant_id.clone(),
@@ -936,7 +937,6 @@ fn authorize_request_helper(
     let auth_ctx = HostIpcAuthContext {
         local_target_id: &req.target_id,
         local_adapter_host_id: &req.adapter_host_id,
-        expected_executor_id: &req.executor_id,
         lease_lookup: &lease_lookup,
         clock_provider: &clock,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
@@ -3639,7 +3639,8 @@ fn wire_error_frame_codec_and_server_config_boundaries() -> TestResult {
         uid: 1000,
         gid: 1000,
     };
-    let acl = HostIpcAclPolicy::new(BTreeSet::from([peer]))?;
+    let acl =
+        HostIpcAclPolicy::for_executor(String::from("worker-exec-01"), BTreeSet::from([peer]))?;
 
     let valid_min = HostAdapterServerConfig {
         client_acl: acl.clone(),
@@ -3729,7 +3730,10 @@ fn server_vertical_slice_with_host_ipc_client_and_peer_acl_first() -> TestResult
     )?;
 
     let server = HostAdapterServer::new(HostAdapterServerConfig {
-        client_acl: HostIpcAclPolicy::new(BTreeSet::from([client_peer.clone()]))?,
+        client_acl: HostIpcAclPolicy::for_executor(
+            String::from("worker-exec-01"),
+            BTreeSet::from([client_peer.clone()]),
+        )?,
         max_concurrent_connections: 2,
         request_deadline_micros: 5_000_000,
         send_error_frame_on_post_acl_denial: true,
@@ -3749,7 +3753,6 @@ fn server_vertical_slice_with_host_ipc_client_and_peer_acl_first() -> TestResult
     let auth_ctx = HostIpcAuthContext {
         local_target_id: &spec.target_id,
         local_adapter_host_id: "adapter-01",
-        expected_executor_id: &spec.executor_id,
         lease_lookup: &lease_lookup,
         clock_provider: &wall_clock,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
@@ -3861,7 +3864,10 @@ fn server_vertical_slice_with_host_ipc_client_and_peer_acl_first() -> TestResult
 
     let mut client = HostIpcClient::new(
         transport,
-        HostIpcAclPolicy::new(BTreeSet::from([server_peer]))?,
+        HostIpcServerAclPolicy::for_adapter_host(
+            String::from("adapter-01"),
+            BTreeSet::from([server_peer]),
+        )?,
     );
     let resp = client.dispatch(&req, &mono_clock, 1_000_000)?;
     assert_eq!(resp.request_id, "req-vs-01");
@@ -3939,7 +3945,10 @@ fn server_vertical_slice_with_host_ipc_client_and_peer_acl_first() -> TestResult
     // the shorter configured deadline is preserved instead of being extended.
     let short_deadline_micros = 25_000;
     let short_server = HostAdapterServer::new(HostAdapterServerConfig {
-        client_acl: HostIpcAclPolicy::new(BTreeSet::from([client_peer.clone()]))?,
+        client_acl: HostIpcAclPolicy::for_executor(
+            String::from("worker-exec-01"),
+            BTreeSet::from([client_peer.clone()]),
+        )?,
         max_concurrent_connections: 1,
         request_deadline_micros: short_deadline_micros,
         send_error_frame_on_post_acl_denial: true,
@@ -4012,7 +4021,10 @@ fn server_enforces_permits_deadlines_sanitization_digests_and_backend_outcomes()
 
     let make_server = |send_err: bool| -> Result<HostAdapterServer, Box<dyn std::error::Error>> {
         Ok(HostAdapterServer::new(HostAdapterServerConfig {
-            client_acl: HostIpcAclPolicy::new(BTreeSet::from([client_peer.clone()]))?,
+            client_acl: HostIpcAclPolicy::for_executor(
+                String::from("worker-exec-01"),
+                BTreeSet::from([client_peer.clone()]),
+            )?,
             max_concurrent_connections: 1,
             request_deadline_micros: 100,
             send_error_frame_on_post_acl_denial: send_err,
@@ -4039,7 +4051,6 @@ fn server_enforces_permits_deadlines_sanitization_digests_and_backend_outcomes()
     let auth_ctx = HostIpcAuthContext {
         local_target_id: &obs_spec.target_id,
         local_adapter_host_id: "adapter-01",
-        expected_executor_id: &obs_spec.executor_id,
         lease_lookup: &lease_lookup,
         clock_provider: &wall_clock,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
@@ -5075,7 +5086,10 @@ fn server_rejects_mismatched_binding_from_custom_reverifier_for_every_field() ->
     let (_, base_pd) = build_verified_work_item(&base_spec, BASE_NOW_UNIX)?;
 
     let server = HostAdapterServer::new(HostAdapterServerConfig {
-        client_acl: HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?,
+        client_acl: HostIpcAclPolicy::for_executor(
+            base_spec.executor_id.clone(),
+            BTreeSet::from([peer.clone()]),
+        )?,
         max_concurrent_connections: 1,
         request_deadline_micros: 5_000_000,
         send_error_frame_on_post_acl_denial: true,
@@ -5093,11 +5107,9 @@ fn server_rejects_mismatched_binding_from_custom_reverifier_for_every_field() ->
     )?);
     let wall_clock = FixedHostIpcClock::new(BASE_NOW_UNIX, 5);
     let target_id = base_spec.target_id.clone();
-    let executor_id = base_spec.executor_id.clone();
     let auth_ctx = HostIpcAuthContext {
         local_target_id: &target_id,
         local_adapter_host_id: "adapter-01",
-        expected_executor_id: &executor_id,
         lease_lookup: &lease_lookup,
         clock_provider: &wall_clock,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
@@ -5298,7 +5310,16 @@ fn refusal_evidence_digest_varies_independently_across_correlation_fields() -> T
     };
 
     let server = HostAdapterServer::new(HostAdapterServerConfig {
-        client_acl: HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?,
+        client_acl: HostIpcAclPolicy::new(BTreeMap::from([
+            (
+                String::from("worker-exec-01"),
+                BTreeSet::from([peer.clone()]),
+            ),
+            (
+                String::from("worker-exec-02"),
+                BTreeSet::from([peer.clone()]),
+            ),
+        ]))?,
         max_concurrent_connections: 1,
         request_deadline_micros: 5_000_000,
         send_error_frame_on_post_acl_denial: true,
@@ -5327,7 +5348,6 @@ fn refusal_evidence_digest_varies_independently_across_correlation_fields() -> T
         let auth_ctx = HostIpcAuthContext {
             local_target_id: &base_spec.target_id,
             local_adapter_host_id: adapter_host_id,
-            expected_executor_id: executor_id,
             lease_lookup: &lease_lookup,
             clock_provider: &wall_clock,
             trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
@@ -5615,7 +5635,10 @@ fn server_closes_connections_once_on_success_and_rechecks_custom_binding_freshne
         uid: 3100,
         gid: 3100,
     };
-    let acl = HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?;
+    let acl = HostIpcAclPolicy::for_executor(
+        String::from("worker-exec-01"),
+        BTreeSet::from([peer.clone()]),
+    )?;
     let server = HostAdapterServer::new(HostAdapterServerConfig {
         client_acl: acl.clone(),
         max_concurrent_connections: 2,
@@ -5664,7 +5687,6 @@ fn server_closes_connections_once_on_success_and_rechecks_custom_binding_freshne
         HostIpcAuthContext {
             local_target_id: &spec.target_id,
             local_adapter_host_id: "adapter-01",
-            expected_executor_id: &spec.executor_id,
             lease_lookup: leases,
             clock_provider: clock,
             trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
@@ -5891,7 +5913,10 @@ fn host_step_commitment_prevents_action_and_parameter_substitution_end_to_end() 
         uid: 3200,
         gid: 3200,
     };
-    let acl = HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?;
+    let acl = HostIpcAclPolicy::for_executor(
+        String::from("worker-exec-01"),
+        BTreeSet::from([peer.clone()]),
+    )?;
     let commit_cmd_policy = HostCommandPolicy::default()
         .with_service(ServiceTargetPolicy::new(vec![
             ServiceTargetName::parse("nginx")?,
@@ -5951,7 +5976,6 @@ fn host_step_commitment_prevents_action_and_parameter_substitution_end_to_end() 
     let auth_ctx = HostIpcAuthContext {
         local_target_id: &approved_spec.target_id,
         local_adapter_host_id: "adapter-01",
-        expected_executor_id: &approved_spec.executor_id,
         lease_lookup: &lease_lookup,
         clock_provider: &wall_clock,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
@@ -6386,7 +6410,10 @@ fn file_target_policy_enforces_managed_roots_protected_paths_and_world_writable_
         uid: 3300,
         gid: 3300,
     };
-    let acl = HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?;
+    let acl = HostIpcAclPolicy::for_executor(
+        String::from("worker-exec-01"),
+        BTreeSet::from([peer.clone()]),
+    )?;
     assert!(matches!(
         HostAdapterServer::new(HostAdapterServerConfig {
             client_acl: acl.clone(),
@@ -6781,7 +6808,6 @@ fn file_target_policy_enforces_managed_roots_protected_paths_and_world_writable_
     let auth_ctx = HostIpcAuthContext {
         local_target_id: &base_conv.target_id,
         local_adapter_host_id: "adapter-01",
-        expected_executor_id: &base_conv.executor_id,
         lease_lookup: &lease_lookup,
         clock_provider: &wall_clock,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
@@ -6974,7 +7000,10 @@ fn cooperative_execution_context_enforces_deadlines_cancellation_and_post_side_e
         gid: 3400,
     };
     let server = HostAdapterServer::new(HostAdapterServerConfig {
-        client_acl: HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?,
+        client_acl: HostIpcAclPolicy::for_executor(
+            String::from("worker-exec-01"),
+            BTreeSet::from([peer.clone()]),
+        )?,
         max_concurrent_connections: 1,
         request_deadline_micros: 100,
         send_error_frame_on_post_acl_denial: true,
@@ -6996,7 +7025,6 @@ fn cooperative_execution_context_enforces_deadlines_cancellation_and_post_side_e
     let auth_ctx = HostIpcAuthContext {
         local_target_id: &spec.target_id,
         local_adapter_host_id: "adapter-01",
-        expected_executor_id: &spec.executor_id,
         lease_lookup: &lease_lookup,
         clock_provider: &wall_clock,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
@@ -7105,7 +7133,10 @@ fn server_clamps_backend_execution_deadline_to_lease_and_auth_expiry() -> TestRe
         uid: 3300,
         gid: 3300,
     };
-    let acl = HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?;
+    let acl = HostIpcAclPolicy::for_executor(
+        String::from("worker-exec-01"),
+        BTreeSet::from([peer.clone()]),
+    )?;
     let server = HostAdapterServer::new(HostAdapterServerConfig {
         client_acl: acl,
         max_concurrent_connections: 2,
@@ -7141,7 +7172,6 @@ fn server_clamps_backend_execution_deadline_to_lease_and_auth_expiry() -> TestRe
     let auth_ctx = HostIpcAuthContext {
         local_target_id: &spec_lease.target_id,
         local_adapter_host_id: "adapter-01",
-        expected_executor_id: &spec_lease.executor_id,
         lease_lookup: &leases,
         clock_provider: &wall_clock,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
@@ -7281,7 +7311,10 @@ fn server_clamps_backend_execution_deadline_to_lease_and_auth_expiry() -> TestRe
 
     // Case 3: Short server request_deadline_micros (2s) stays tighter than a 12s lease (9s).
     let tight_server = HostAdapterServer::new(HostAdapterServerConfig {
-        client_acl: HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?,
+        client_acl: HostIpcAclPolicy::for_executor(
+            String::from("worker-exec-01"),
+            BTreeSet::from([peer.clone()]),
+        )?,
         max_concurrent_connections: 2,
         request_deadline_micros: 2_000_000,
         send_error_frame_on_post_acl_denial: true,
@@ -7350,7 +7383,10 @@ fn invalid_backend_outcome_records_rejected_output_before_step_refused() -> Test
         uid: 3301,
         gid: 3301,
     };
-    let acl = HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?;
+    let acl = HostIpcAclPolicy::for_executor(
+        String::from("worker-exec-01"),
+        BTreeSet::from([peer.clone()]),
+    )?;
     let mut file_policy = FileTargetPolicy::default();
     file_policy
         .managed_mutation_roots
@@ -7403,7 +7439,6 @@ fn invalid_backend_outcome_records_rejected_output_before_step_refused() -> Test
     let auth_ctx_mut = HostIpcAuthContext {
         local_target_id: &spec_mut.target_id,
         local_adapter_host_id: "adapter-01",
-        expected_executor_id: &spec_mut.executor_id,
         lease_lookup: &lease_mut,
         clock_provider: &wall_clock,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
@@ -7512,7 +7547,6 @@ fn invalid_backend_outcome_records_rejected_output_before_step_refused() -> Test
     let auth_ctx_ro = HostIpcAuthContext {
         local_target_id: &spec_ro.target_id,
         local_adapter_host_id: "adapter-01",
-        expected_executor_id: &spec_ro.executor_id,
         lease_lookup: &lease_ro,
         clock_provider: &wall_clock,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
@@ -8058,7 +8092,10 @@ fn server_runtime_cancellation_prevents_dispatch_and_propagates_to_in_flight_bac
         gid: 3500,
     };
     let server = HostAdapterServer::new(HostAdapterServerConfig {
-        client_acl: HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?,
+        client_acl: HostIpcAclPolicy::for_executor(
+            String::from("worker-exec-01"),
+            BTreeSet::from([peer.clone()]),
+        )?,
         max_concurrent_connections: 2,
         request_deadline_micros: 1_000_000,
         send_error_frame_on_post_acl_denial: true,
@@ -8080,7 +8117,6 @@ fn server_runtime_cancellation_prevents_dispatch_and_propagates_to_in_flight_bac
     let auth_ctx = HostIpcAuthContext {
         local_target_id: &spec.target_id,
         local_adapter_host_id: "adapter-01",
-        expected_executor_id: &spec.executor_id,
         lease_lookup: &lease_lookup,
         clock_provider: &wall_clock,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
@@ -8282,7 +8318,10 @@ fn server_dispatch_deadline_expiry_records_correlated_step_refused_before_delive
         gid: 3600,
     };
     let server = HostAdapterServer::new(HostAdapterServerConfig {
-        client_acl: HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?,
+        client_acl: HostIpcAclPolicy::for_executor(
+            String::from("worker-exec-01"),
+            BTreeSet::from([peer.clone()]),
+        )?,
         max_concurrent_connections: 1,
         request_deadline_micros: 100,
         send_error_frame_on_post_acl_denial: true,
@@ -8304,7 +8343,6 @@ fn server_dispatch_deadline_expiry_records_correlated_step_refused_before_delive
     let auth_ctx = HostIpcAuthContext {
         local_target_id: &spec.target_id,
         local_adapter_host_id: "adapter-01",
-        expected_executor_id: &spec.executor_id,
         lease_lookup: &lease_lookup,
         clock_provider: &wall_clock,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
@@ -8406,7 +8444,10 @@ fn server_dispatch_deadline_expiry_records_correlated_step_refused_before_delive
     // correlated StepRefused and deliver the correlated Refused response with SHA-512 evidence
     // digest within the remaining monotonic request deadline without invoking the backend.
     let clamped_server = HostAdapterServer::new(HostAdapterServerConfig {
-        client_acl: HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?,
+        client_acl: HostIpcAclPolicy::for_executor(
+            String::from("worker-exec-01"),
+            BTreeSet::from([peer.clone()]),
+        )?,
         max_concurrent_connections: 1,
         request_deadline_micros: 10_000_000,
         send_error_frame_on_post_acl_denial: true,
@@ -8661,7 +8702,10 @@ fn backend_local_cancel_does_not_mutate_shared_caller_cancel_flag() -> TestResul
         gid: 3610,
     };
     let server = HostAdapterServer::new(HostAdapterServerConfig {
-        client_acl: HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?,
+        client_acl: HostIpcAclPolicy::for_executor(
+            String::from("worker-exec-01"),
+            BTreeSet::from([peer.clone()]),
+        )?,
         max_concurrent_connections: 2,
         request_deadline_micros: 5_000_000,
         send_error_frame_on_post_acl_denial: true,
@@ -8683,7 +8727,6 @@ fn backend_local_cancel_does_not_mutate_shared_caller_cancel_flag() -> TestResul
     let auth_ctx = HostIpcAuthContext {
         local_target_id: &spec.target_id,
         local_adapter_host_id: "adapter-01",
-        expected_executor_id: &spec.executor_id,
         lease_lookup: &lease_lookup,
         clock_provider: &wall_clock,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
@@ -8846,7 +8889,10 @@ fn policy_digest_hasher_failure_reports_failed_evidence_hash_failed_distinct_fro
         gid: 3620,
     };
     let server = HostAdapterServer::new(HostAdapterServerConfig {
-        client_acl: HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?,
+        client_acl: HostIpcAclPolicy::for_executor(
+            String::from("worker-exec-01"),
+            BTreeSet::from([peer.clone()]),
+        )?,
         max_concurrent_connections: 2,
         request_deadline_micros: 5_000_000,
         send_error_frame_on_post_acl_denial: true,
@@ -8894,7 +8940,6 @@ fn policy_digest_hasher_failure_reports_failed_evidence_hash_failed_distinct_fro
     let auth_ctx = HostIpcAuthContext {
         local_target_id: &spec.target_id,
         local_adapter_host_id: "adapter-01",
-        expected_executor_id: &spec.executor_id,
         lease_lookup: &lease_lookup,
         clock_provider: &wall_clock,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
@@ -9377,10 +9422,13 @@ fn policy_setting_policy_allowlist_and_protected_key_enforcement()
     PolicySettingPolicy::new(vec![sysctl_lower.clone(), sysctl_upper]).validate()?;
     let invalid_policy = PolicySettingPolicy::new(vec![sysctl_lower.clone(), sysctl_lower]);
     let bad_server = HostAdapterServer::new(HostAdapterServerConfig {
-        client_acl: HostIpcAclPolicy::new(BTreeSet::from([PeerIdentity::Unix {
-            uid: 1000,
-            gid: 1000,
-        }]))?,
+        client_acl: HostIpcAclPolicy::for_executor(
+            String::from("worker-exec-01"),
+            BTreeSet::from([PeerIdentity::Unix {
+                uid: 1000,
+                gid: 1000,
+            }]),
+        )?,
         max_concurrent_connections: 2,
         request_deadline_micros: 5_000_000,
         send_error_frame_on_post_acl_denial: true,
@@ -9659,7 +9707,10 @@ fn policy_setting_policy_allowlist_and_protected_key_enforcement()
         &ipc_signing,
     )?;
     let server = HostAdapterServer::new(HostAdapterServerConfig {
-        client_acl: HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?,
+        client_acl: HostIpcAclPolicy::for_executor(
+            String::from("worker-exec-01"),
+            BTreeSet::from([peer.clone()]),
+        )?,
         max_concurrent_connections: 2,
         request_deadline_micros: 5_000_000,
         send_error_frame_on_post_acl_denial: true,
@@ -9679,7 +9730,6 @@ fn policy_setting_policy_allowlist_and_protected_key_enforcement()
     let auth_ctx = HostIpcAuthContext {
         local_target_id: &spec.target_id,
         local_adapter_host_id: "adapter-01",
-        expected_executor_id: &spec.executor_id,
         lease_lookup: &lease_lookup,
         clock_provider: &wall_clock,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
@@ -9794,7 +9844,10 @@ fn host_audit_sink_pre_dispatch_ordering_and_fail_closed_propagation()
         compute_host_step_commitment(TypedHostAction::InspectFacts, &req_params)?;
     let (_, plan_digest) = build_verified_work_item(&spec, BASE_NOW_UNIX)?;
     let server = HostAdapterServer::new(HostAdapterServerConfig {
-        client_acl: HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?,
+        client_acl: HostIpcAclPolicy::for_executor(
+            String::from("worker-exec-01"),
+            BTreeSet::from([peer.clone()]),
+        )?,
         max_concurrent_connections: 2,
         request_deadline_micros: 5_000_000,
         send_error_frame_on_post_acl_denial: true,
@@ -9814,7 +9867,6 @@ fn host_audit_sink_pre_dispatch_ordering_and_fail_closed_propagation()
     let auth_ctx = HostIpcAuthContext {
         local_target_id: &spec.target_id,
         local_adapter_host_id: "adapter-01",
-        expected_executor_id: &spec.executor_id,
         lease_lookup: &lease_lookup,
         clock_provider: &wall_clock,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
@@ -10706,10 +10758,13 @@ fn service_and_package_target_policies_enforce_fail_closed_allowlists_and_protec
     ));
 
     // HostAdapterServer::new enforces invalid service/package policies fail-closed at startup.
-    let acl = HostIpcAclPolicy::new(BTreeSet::from([PeerIdentity::Unix {
-        uid: 4100,
-        gid: 4100,
-    }]))?;
+    let acl = HostIpcAclPolicy::for_executor(
+        String::from("worker-exec-01"),
+        BTreeSet::from([PeerIdentity::Unix {
+            uid: 4100,
+            gid: 4100,
+        }]),
+    )?;
     assert!(matches!(
         HostAdapterServer::new(HostAdapterServerConfig {
             client_acl: acl.clone(),
@@ -11432,7 +11487,10 @@ fn server_rechecks_cancellation_and_deadline_after_dispatch_intent_audit() -> Te
         uid: 4200,
         gid: 4200,
     };
-    let acl = HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?;
+    let acl = HostIpcAclPolicy::for_executor(
+        String::from("worker-exec-01"),
+        BTreeSet::from([peer.clone()]),
+    )?;
     let server = HostAdapterServer::new(HostAdapterServerConfig {
         client_acl: acl,
         max_concurrent_connections: 2,
@@ -11459,7 +11517,6 @@ fn server_rechecks_cancellation_and_deadline_after_dispatch_intent_audit() -> Te
     let auth_ctx = HostIpcAuthContext {
         local_target_id: &spec.target_id,
         local_adapter_host_id: "adapter-01",
-        expected_executor_id: &spec.executor_id,
         lease_lookup: &lease_lookup,
         clock_provider: &wall_clock,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
@@ -11762,7 +11819,10 @@ fn server_bounds_in_memory_audit_sink_and_rate_limits_peer_rejection_audits() ->
         uid: 4300,
         gid: 4300,
     };
-    let acl = HostIpcAclPolicy::new(BTreeSet::from([good_peer.clone()]))?;
+    let acl = HostIpcAclPolicy::for_executor(
+        String::from("worker-exec-01"),
+        BTreeSet::from([good_peer.clone()]),
+    )?;
     assert!(matches!(
         HostAdapterServer::new(HostAdapterServerConfig {
             client_acl: acl.clone(),
@@ -11807,7 +11867,6 @@ fn server_bounds_in_memory_audit_sink_and_rate_limits_peer_rejection_audits() ->
     let auth_ctx = HostIpcAuthContext {
         local_target_id: &spec.target_id,
         local_adapter_host_id: "adapter-01",
-        expected_executor_id: &spec.executor_id,
         lease_lookup: &lease_lookup,
         clock_provider: &wall_clock,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
@@ -12238,7 +12297,10 @@ fn reboot_policy_fails_closed_by_default_and_enforces_delay_bounds() -> TestResu
         uid: 4200,
         gid: 4200,
     };
-    let acl = HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?;
+    let acl = HostIpcAclPolicy::for_executor(
+        String::from("worker-exec-01"),
+        BTreeSet::from([peer.clone()]),
+    )?;
     for bad_reboot_policy in [invalid_disabled_with_delay, invalid_over_max] {
         assert!(matches!(
             HostAdapterServer::new(HostAdapterServerConfig {
@@ -12290,11 +12352,9 @@ fn reboot_policy_fails_closed_by_default_and_enforces_delay_bounds() -> TestResu
         base_spec.lease_window,
     )?);
     let target_id = base_spec.target_id.clone();
-    let executor_id = base_spec.executor_id.clone();
     let auth_ctx = HostIpcAuthContext {
         local_target_id: &target_id,
         local_adapter_host_id: "adapter-01",
-        expected_executor_id: &executor_id,
         lease_lookup: &lease_lookup,
         clock_provider: &wall_clock,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
@@ -12497,7 +12557,10 @@ fn secondary_audit_and_response_write_failures_increment_server_counters() -> Te
         gid: 4300,
     };
     let server = HostAdapterServer::new(HostAdapterServerConfig {
-        client_acl: HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?,
+        client_acl: HostIpcAclPolicy::for_executor(
+            String::from("worker-exec-01"),
+            BTreeSet::from([peer.clone()]),
+        )?,
         max_concurrent_connections: 2,
         request_deadline_micros: 5_000_000,
         send_error_frame_on_post_acl_denial: true,
@@ -12529,7 +12592,6 @@ fn secondary_audit_and_response_write_failures_increment_server_counters() -> Te
     let auth_ctx = HostIpcAuthContext {
         local_target_id: &spec.target_id,
         local_adapter_host_id: "adapter-01",
-        expected_executor_id: &spec.executor_id,
         lease_lookup: &lease_lookup,
         clock_provider: &wall_clock,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
@@ -12818,5 +12880,215 @@ fn protected_paths_cover_usr_share_container_runtime_k8s_and_chocolatey_subtrees
         })?;
     }
 
+    Ok(())
+}
+
+#[test]
+fn server_rejects_acl_admitted_peer_impersonating_another_executor() -> TestResult {
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let (ipc_trusted, ipc_signing) = make_keys("ipc-peer-bind", suite);
+    let peer_alpha = PeerIdentity::Unix {
+        uid: 4401,
+        gid: 4401,
+    };
+    let peer_beta = PeerIdentity::Unix {
+        uid: 4402,
+        gid: 4402,
+    };
+
+    let server = HostAdapterServer::new(HostAdapterServerConfig {
+        client_acl: HostIpcAclPolicy::new(BTreeMap::from([
+            (
+                String::from("worker-exec-alpha"),
+                BTreeSet::from([peer_alpha.clone()]),
+            ),
+            (
+                String::from("worker-exec-beta"),
+                BTreeSet::from([peer_beta.clone()]),
+            ),
+        ]))?,
+        max_concurrent_connections: 2,
+        request_deadline_micros: 5_000_000,
+        send_error_frame_on_post_acl_denial: true,
+        command_policy: HostCommandPolicy::default(),
+        peer_rejection_audit: PeerRejectionAuditPolicy::default(),
+    })?;
+
+    let req_params = params_from(&[("scope", JsonValue::String(String::from("system-summary")))]);
+    let commitment = compute_host_step_commitment(TypedHostAction::InspectFacts, &req_params)?;
+
+    let mut spec_alpha = TestWorkItemSpec::observe_default()?;
+    spec_alpha.executor_id = String::from("worker-exec-alpha");
+    spec_alpha.lease_id = String::from("lease-alpha-01");
+    spec_alpha.step_commitment = Some(commitment);
+    let (_, plan_digest_alpha) = build_verified_work_item(&spec_alpha, BASE_NOW_UNIX)?;
+
+    let mut spec_beta = TestWorkItemSpec::observe_default()?;
+    spec_beta.executor_id = String::from("worker-exec-beta");
+    spec_beta.lease_id = String::from("lease-beta-01");
+    spec_beta.step_commitment = Some(commitment);
+    let (_, plan_digest_beta) = build_verified_work_item(&spec_beta, BASE_NOW_UNIX)?;
+
+    let req_alpha = make_signed_request(
+        "req-peer-exec-alpha-01",
+        &spec_alpha.tenant_id,
+        &spec_alpha.operation_id,
+        &spec_alpha.step_id,
+        &spec_alpha.target_id,
+        "adapter-01",
+        &spec_alpha.executor_id,
+        &spec_alpha.lease_id,
+        plan_digest_alpha,
+        TypedHostAction::InspectFacts,
+        req_params.clone(),
+        BASE_NOW_UNIX - 20,
+        BASE_NOW_UNIX + 200,
+        suite,
+        &ipc_signing,
+    )?;
+    let req_beta = make_signed_request(
+        "req-peer-exec-beta-01",
+        &spec_beta.tenant_id,
+        &spec_beta.operation_id,
+        &spec_beta.step_id,
+        &spec_beta.target_id,
+        "adapter-01",
+        &spec_beta.executor_id,
+        &spec_beta.lease_id,
+        plan_digest_beta,
+        TypedHostAction::InspectFacts,
+        req_params,
+        BASE_NOW_UNIX - 20,
+        BASE_NOW_UNIX + 200,
+        suite,
+        &ipc_signing,
+    )?;
+
+    let mut lease_lookup = InMemoryHostIpcLeaseLookup::new();
+    lease_lookup.insert(HostIpcLeaseBinding::new(
+        spec_alpha.lease_id.clone(),
+        spec_alpha.tenant_id.clone(),
+        spec_alpha.operation_id.clone(),
+        spec_alpha.step_id.clone(),
+        spec_alpha.target_id.clone(),
+        spec_alpha.executor_id.clone(),
+        spec_alpha.lease_window,
+    )?);
+    lease_lookup.insert(HostIpcLeaseBinding::new(
+        spec_beta.lease_id.clone(),
+        spec_beta.tenant_id.clone(),
+        spec_beta.operation_id.clone(),
+        spec_beta.step_id.clone(),
+        spec_beta.target_id.clone(),
+        spec_beta.executor_id.clone(),
+        spec_beta.lease_window,
+    )?);
+
+    let wall_clock = FixedHostIpcClock::new(BASE_NOW_UNIX, 5);
+    let target_id = spec_alpha.target_id.clone();
+    let auth_ctx = HostIpcAuthContext {
+        local_target_id: &target_id,
+        local_adapter_host_id: "adapter-01",
+        lease_lookup: &lease_lookup,
+        clock_provider: &wall_clock,
+        trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+        crypto_profile: CryptoProfile::HybridDefenseInDepth,
+        expected_suite: suite,
+        profile_epoch: 0,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: None,
+        observed_assurance_label: None,
+        trusted_keys: &ipc_trusted,
+        signature_verifier: &TestVerifier,
+    };
+
+    let mut replay = HostIpcReplayGuard::new();
+    let frame_beta = encode_frame(&req_beta.to_json()?)?;
+    let frame_alpha = encode_frame(&req_alpha.to_json()?)?;
+
+    // 1. peer_alpha (ACL-admitted for worker-exec-alpha) submits a validly signed request for
+    //    worker-exec-beta -> rejected fail-closed with sanitized wire error, zero backend calls,
+    //    and zero replay consumption.
+    let verifier_beta = StubWorkItemVerifier {
+        spec: spec_beta,
+        verify_now_unix: BASE_NOW_UNIX,
+        fail: false,
+    };
+    let rev_beta = WorkItemStepReverifier::new(&verifier_beta, &wall_clock);
+    let mut impersonation_conn = MockServerConnection::new(peer_alpha.clone(), frame_beta.clone());
+    let mut backend = RecordingBackend::ok(
+        HostStepOutcome::Applied,
+        Sha512Digest::from_bytes([0x55; 64]),
+        None,
+    );
+    let mut audit = InMemoryHostAuditSink::new();
+    let err = server.handle_connection(
+        &mut impersonation_conn,
+        &FixedMonoClock(1_000),
+        &auth_ctx,
+        &mut replay,
+        &rev_beta,
+        &mut backend,
+        &CryptoEvidenceHasher,
+        &mut audit,
+    );
+    assert!(matches!(
+        err,
+        Err(HostError::Execution(ExecutionError::AuthDenied(_)))
+    ));
+    assert!(impersonation_conn.closed);
+    assert_eq!(backend.calls, 0);
+    assert!(replay.is_empty());
+    assert_eq!(impersonation_conn.written_frames.len(), 1);
+    assert_eq!(
+        decode_wire_error_frame(&impersonation_conn.written_frames[0])?,
+        WIRE_ERROR_REQUEST_DENIED
+    );
+    assert!(audit.events().iter().any(|ev| matches!(
+        ev,
+        HostAuditEvent::RequestDenied {
+            wire_reason,
+            ..
+        } if *wire_reason == WIRE_ERROR_REQUEST_DENIED
+    )));
+
+    // 2. peer_beta submits the exact same signed request for worker-exec-beta -> succeeds.
+    let mut beta_conn = MockServerConnection::new(peer_beta, frame_beta);
+    let beta_outcome = server.handle_connection(
+        &mut beta_conn,
+        &FixedMonoClock(2_000),
+        &auth_ctx,
+        &mut replay,
+        &rev_beta,
+        &mut backend,
+        &CryptoEvidenceHasher,
+        &mut audit,
+    )?;
+    assert!(matches!(beta_outcome, HostConnectionOutcome::Executed(_)));
+    assert!(beta_conn.closed);
+    assert_eq!(backend.calls, 1);
+
+    // 3. peer_alpha submits its own signed request for worker-exec-alpha -> succeeds.
+    let verifier_alpha = StubWorkItemVerifier {
+        spec: spec_alpha,
+        verify_now_unix: BASE_NOW_UNIX,
+        fail: false,
+    };
+    let rev_alpha = WorkItemStepReverifier::new(&verifier_alpha, &wall_clock);
+    let mut alpha_conn = MockServerConnection::new(peer_alpha, frame_alpha);
+    let alpha_outcome = server.handle_connection(
+        &mut alpha_conn,
+        &FixedMonoClock(3_000),
+        &auth_ctx,
+        &mut replay,
+        &rev_alpha,
+        &mut backend,
+        &CryptoEvidenceHasher,
+        &mut audit,
+    )?;
+    assert!(matches!(alpha_outcome, HostConnectionOutcome::Executed(_)));
+    assert!(alpha_conn.closed);
+    assert_eq!(backend.calls, 2);
     Ok(())
 }

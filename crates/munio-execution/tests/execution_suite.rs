@@ -88,10 +88,10 @@ use munio_execution::host_ipc::{
     HostIpcAuthorization, HostIpcClient, HostIpcClockProvider, HostIpcClockSample,
     HostIpcConnectionLimiter, HostIpcFrameReadError, HostIpcInboundFramePort, HostIpcLeaseBinding,
     HostIpcLeaseLookup, HostIpcLogicalReplayKey, HostIpcMonotonicClock, HostIpcReplayGuard,
-    HostIpcReplayKey, HostIpcReplayStore, HostIpcTransport, HostStepOutcome, HostStepRequest,
-    HostStepResponse, InMemoryHostIpcLeaseLookup, MAX_HOST_ACTION_PARAMS,
-    MAX_HOST_IPC_AUTH_LIFETIME_SECS, MAX_HOST_IPC_FRAME_BYTES, MAX_PEER_ID_LEN,
-    MAX_WINDOWS_SID_SUB_AUTHORITIES, PeerIdentity, TypedHostAction, WindowsSid,
+    HostIpcReplayKey, HostIpcReplayStore, HostIpcServerAclPolicy, HostIpcTransport,
+    HostStepOutcome, HostStepRequest, HostStepResponse, InMemoryHostIpcLeaseLookup,
+    MAX_HOST_ACTION_PARAMS, MAX_HOST_IPC_AUTH_LIFETIME_SECS, MAX_HOST_IPC_FRAME_BYTES,
+    MAX_PEER_ID_LEN, MAX_WINDOWS_SID_SUB_AUTHORITIES, PeerIdentity, TypedHostAction, WindowsSid,
     accept_and_authorize_request, authorize_and_decode_request, compute_host_step_commitment,
     decode_frame, encode_frame, encode_host_ipc_authorization_subject,
     encode_host_step_commitment_payload, format_host_step_commitment_metadata,
@@ -4188,7 +4188,7 @@ fn host_ipc_codec_acl_framing_and_client_correlation() -> TestResult {
 
     // ACL empty vs allowlist.
     assert!(matches!(
-        HostIpcAclPolicy::new(BTreeSet::new()),
+        HostIpcAclPolicy::new(BTreeMap::new()),
         Err(ExecutionError::Validation(_))
     ));
     let allowed_unix = PeerIdentity::Unix {
@@ -4202,10 +4202,15 @@ fn host_ipc_codec_acl_framing_and_client_correlation() -> TestResult {
     let mut allowed = BTreeSet::new();
     allowed.insert(allowed_unix.clone());
     allowed.insert(valid_sid);
-    let acl = HostIpcAclPolicy::new(allowed)?;
+    let acl = HostIpcAclPolicy::for_executor(String::from(DEFAULT_IPC_EXECUTOR_ID), allowed)?;
     acl.authorize_peer(&allowed_unix)?;
+    acl.authorize_executor_peer(DEFAULT_IPC_EXECUTOR_ID, &allowed_unix)?;
     assert!(matches!(
         acl.authorize_peer(&denied_unix),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+    assert!(matches!(
+        acl.authorize_executor_peer("exec-other", &allowed_unix),
         Err(ExecutionError::AuthDenied(_))
     ));
 
@@ -4515,7 +4520,6 @@ fn host_ipc_codec_acl_framing_and_client_correlation() -> TestResult {
     let ipc_auth_ctx = HostIpcAuthContext {
         local_target_id: DEFAULT_IPC_TARGET_ID,
         local_adapter_host_id: DEFAULT_IPC_ADAPTER_HOST_ID,
-        expected_executor_id: DEFAULT_IPC_EXECUTOR_ID,
         crypto_profile: CryptoProfile::HybridDefenseInDepth,
         expected_suite: ipc_suite,
         profile_epoch: 0,
@@ -4670,55 +4674,61 @@ fn host_ipc_codec_acl_framing_and_client_correlation() -> TestResult {
         Err(ExecutionError::AuthDenied(_))
     ));
     // Valid after fixing clock proves expired rejection did not consume replay key.
-    // Non-canonical lease binding fields from the authoritative lease lookup fail closed with the
-    // explicit non-canonical identifier diagnostic for each field independently.
-    struct StaticLeaseLookup(HostIpcLeaseBinding);
-    impl HostIpcLeaseLookup for StaticLeaseLookup {
-        fn lookup_host_ipc_lease(
-            &self,
-            _tenant_id: &TenantId,
-            _lease_id: &str,
-        ) -> Result<Option<HostIpcLeaseBinding>, ExecutionError> {
-            Ok(Some(self.0.clone()))
-        }
-    }
-    let valid_lease_binding = HostIpcLeaseBinding {
-        lease_id: req_fresh.lease_id.clone(),
-        tenant_id: req_fresh.tenant_id.clone(),
-        operation_id: req_fresh.operation_id.clone(),
-        step_id: req_fresh.step_id.clone(),
-        target_id: req_fresh.target_id.clone(),
-        executor_id: req_fresh.executor_id.clone(),
-        window: LeaseWindow::new(
-            1_700_000_000,
-            1_700_000_900,
-            DEFAULT_MAX_LEASE_DURATION_SECS,
+    // HostIpcLeaseBinding fields are private and constructors reject non-canonical identifiers,
+    // so an authoritative lease lookup can never return a non-canonical binding.
+    let valid_window = LeaseWindow::new(
+        1_700_000_000,
+        1_700_000_900,
+        DEFAULT_MAX_LEASE_DURATION_SECS,
+    );
+    for (lease_id, op_id, step_id, target_id, exec_id) in [
+        (
+            "bad lease!",
+            req_fresh.operation_id.as_str(),
+            req_fresh.step_id.as_str(),
+            req_fresh.target_id.as_str(),
+            req_fresh.executor_id.as_str(),
         ),
-        trusted_max_duration_secs: DEFAULT_MAX_LEASE_DURATION_SECS,
-    };
-    for field_idx in 0..5 {
-        let mut bad_binding = valid_lease_binding.clone();
-        match field_idx {
-            0 => bad_binding.lease_id = String::from("bad lease!"),
-            1 => bad_binding.operation_id = String::from("bad op!"),
-            2 => bad_binding.step_id = String::from("bad action!"),
-            3 => bad_binding.target_id = String::from("bad target!"),
-            _ => bad_binding.executor_id = String::from("bad exec!"),
-        }
-        let bad_lookup = StaticLeaseLookup(bad_binding);
-        let bad_lookup_ctx = HostIpcAuthContext {
-            lease_lookup: &bad_lookup,
-            ..ipc_auth_ctx
-        };
+        (
+            req_fresh.lease_id.as_str(),
+            "bad op!",
+            req_fresh.step_id.as_str(),
+            req_fresh.target_id.as_str(),
+            req_fresh.executor_id.as_str(),
+        ),
+        (
+            req_fresh.lease_id.as_str(),
+            req_fresh.operation_id.as_str(),
+            "bad action!",
+            req_fresh.target_id.as_str(),
+            req_fresh.executor_id.as_str(),
+        ),
+        (
+            req_fresh.lease_id.as_str(),
+            req_fresh.operation_id.as_str(),
+            req_fresh.step_id.as_str(),
+            "bad target!",
+            req_fresh.executor_id.as_str(),
+        ),
+        (
+            req_fresh.lease_id.as_str(),
+            req_fresh.operation_id.as_str(),
+            req_fresh.step_id.as_str(),
+            req_fresh.target_id.as_str(),
+            "bad exec!",
+        ),
+    ] {
         assert!(matches!(
-            authorize_and_decode_request(
-                &allowed_unix,
-                &acl,
-                &bad_lookup_ctx,
-                &mut ipc_replay,
-                &req_fresh_frame,
+            HostIpcLeaseBinding::new(
+                lease_id.to_owned(),
+                req_fresh.tenant_id.clone(),
+                op_id.to_owned(),
+                step_id.to_owned(),
+                target_id.to_owned(),
+                exec_id.to_owned(),
+                valid_window,
             ),
-            Err(ExecutionError::AuthDenied(msg)) if msg.contains("non-canonical")
+            Err(ExecutionError::Validation(_))
         ));
     }
     let decoded_fresh = authorize_and_decode_request(
@@ -4798,7 +4808,10 @@ fn host_ipc_codec_acl_framing_and_client_correlation() -> TestResult {
     let server_root = PeerIdentity::Unix { uid: 0, gid: 0 };
     let mut server_allowed = BTreeSet::new();
     server_allowed.insert(server_root.clone());
-    let server_acl = HostIpcAclPolicy::new(server_allowed)?;
+    let server_acl = HostIpcServerAclPolicy::for_adapter_host(
+        String::from(DEFAULT_IPC_ADAPTER_HOST_ID),
+        server_allowed,
+    )?;
 
     struct MockIpc {
         available: bool,
@@ -11481,7 +11494,11 @@ fn hardening_edge_paths_and_accessor_contracts() -> TestResult {
     };
     let mut allowed = BTreeSet::new();
     allowed.insert(client_peer.clone());
-    let acl = HostIpcAclPolicy::new(allowed)?;
+    let acl = HostIpcAclPolicy::for_executor(String::from(DEFAULT_IPC_EXECUTOR_ID), allowed)?;
+    let server_acl = HostIpcServerAclPolicy::for_adapter_host(
+        String::from(DEFAULT_IPC_ADAPTER_HOST_ID),
+        BTreeSet::from([client_peer.clone()]),
+    )?;
     let frame = encode_frame(&req_json)?;
     let mut ipc_replay = HostIpcReplayGuard::new();
     let underflow_lease_lookup = make_ipc_lease_lookup(
@@ -11498,7 +11515,6 @@ fn hardening_edge_paths_and_accessor_contracts() -> TestResult {
     let underflow_ctx = HostIpcAuthContext {
         local_target_id: DEFAULT_IPC_TARGET_ID,
         local_adapter_host_id: DEFAULT_IPC_ADAPTER_HOST_ID,
-        expected_executor_id: DEFAULT_IPC_EXECUTOR_ID,
         lease_lookup: &underflow_lease_lookup,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
         clock_provider: &underflow_clock,
@@ -11608,7 +11624,7 @@ fn hardening_edge_paths_and_accessor_contracts() -> TestResult {
             reply: Ok(Vec::new()),
             offset: 0,
         },
-        acl.clone(),
+        server_acl.clone(),
     );
     assert!(matches!(
         c1.dispatch(&req, &ipc_mono, 5_000),
@@ -11620,7 +11636,7 @@ fn hardening_edge_paths_and_accessor_contracts() -> TestResult {
             reply: Err(ExecutionError::HostIpc("broken pipe")),
             offset: 0,
         },
-        acl.clone(),
+        server_acl.clone(),
     );
     assert!(matches!(
         c2.dispatch(&req, &ipc_mono, 5_000),
@@ -11632,7 +11648,7 @@ fn hardening_edge_paths_and_accessor_contracts() -> TestResult {
             reply: Ok(vec![0, 0]),
             offset: 0,
         },
-        acl.clone(),
+        server_acl.clone(),
     );
     assert!(matches!(
         c3.dispatch(&req, &ipc_mono, 5_000),
@@ -11644,7 +11660,7 @@ fn hardening_edge_paths_and_accessor_contracts() -> TestResult {
             reply: Ok(encode_frame(&JsonValue::Null)?),
             offset: 0,
         },
-        acl,
+        server_acl,
     );
     assert!(matches!(
         c4.dispatch(&req, &ipc_mono, 5_000),
@@ -12837,7 +12853,10 @@ fn credential_and_host_ipc_bounds_pruning_and_destination_binding() -> TestResul
         uid: 1000,
         gid: 1000,
     };
-    let client_acl = HostIpcAclPolicy::new(BTreeSet::from([client_peer.clone()]))?;
+    let client_acl = HostIpcAclPolicy::for_executor(
+        String::from(DEFAULT_IPC_EXECUTOR_ID),
+        BTreeSet::from([client_peer.clone()]),
+    )?;
     let req = make_signed_host_request(
         "req-bind-1",
         &t,
@@ -12866,7 +12885,6 @@ fn credential_and_host_ipc_bounds_pruning_and_destination_binding() -> TestResul
     let base_auth_ctx = HostIpcAuthContext {
         local_target_id: DEFAULT_IPC_TARGET_ID,
         local_adapter_host_id: DEFAULT_IPC_ADAPTER_HOST_ID,
-        expected_executor_id: DEFAULT_IPC_EXECUTOR_ID,
         lease_lookup: &base_lease_lookup,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
         clock_provider: &base_clock,
@@ -12890,10 +12908,6 @@ fn credential_and_host_ipc_bounds_pruning_and_destination_binding() -> TestResul
             local_adapter_host_id: "bad host",
             ..base_auth_ctx
         },
-        HostIpcAuthContext {
-            expected_executor_id: "bad exec",
-            ..base_auth_ctx
-        },
     ] {
         assert!(matches!(
             authorize_and_decode_request(
@@ -12915,10 +12929,6 @@ fn credential_and_host_ipc_bounds_pruning_and_destination_binding() -> TestResul
             local_adapter_host_id: "adapter-other",
             ..base_auth_ctx
         },
-        HostIpcAuthContext {
-            expected_executor_id: "exec-other",
-            ..base_auth_ctx
-        },
     ] {
         assert!(matches!(
             authorize_and_decode_request(
@@ -12931,6 +12941,20 @@ fn credential_and_host_ipc_bounds_pruning_and_destination_binding() -> TestResul
             Err(ExecutionError::AuthDenied(_))
         ));
     }
+    let wrong_exec_acl = HostIpcAclPolicy::for_executor(
+        String::from("exec-other"),
+        BTreeSet::from([client_peer.clone()]),
+    )?;
+    assert!(matches!(
+        authorize_and_decode_request(
+            &client_peer,
+            &wrong_exec_acl,
+            &base_auth_ctx,
+            &mut replay_check,
+            &frame,
+        ),
+        Err(ExecutionError::AuthDenied(_))
+    ));
     assert!(replay_check.is_empty());
 
     // HostIpcClient::dispatch rejects oversize response frames and mismatched destination fields.
@@ -12976,7 +13000,10 @@ fn credential_and_host_ipc_bounds_pruning_and_destination_binding() -> TestResul
     }
     let ipc_mono = FixedMonotonicClock(0);
     let server_peer = PeerIdentity::Unix { uid: 0, gid: 0 };
-    let server_acl = HostIpcAclPolicy::new(BTreeSet::from([server_peer.clone()]))?;
+    let server_acl = HostIpcServerAclPolicy::for_adapter_host(
+        String::from(DEFAULT_IPC_ADAPTER_HOST_ID),
+        BTreeSet::from([server_peer.clone()]),
+    )?;
     let oversize_len_header = u32::try_from(MAX_HOST_IPC_FRAME_BYTES + 1).map_err(|_| "len fit")?;
     let mut oversize_resp_client = HostIpcClient::new(
         FixedResponseTransport {
@@ -15813,7 +15840,8 @@ fn delivery_binding_and_host_ipc_subjects_are_strictly_domain_separated() -> Tes
         uid: 1000,
         gid: 1000,
     };
-    let acl = HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?;
+    let acl =
+        HostIpcAclPolicy::for_executor(String::from("exec-ds"), BTreeSet::from([peer.clone()]))?;
     let ipc_ds_lease_lookup = make_ipc_lease_lookup(
         &t,
         "lease-ds-1",
@@ -15828,7 +15856,6 @@ fn delivery_binding_and_host_ipc_subjects_are_strictly_domain_separated() -> Tes
     let ipc_auth_ctx = HostIpcAuthContext {
         local_target_id: "host-ds",
         local_adapter_host_id: "helper-ds",
-        expected_executor_id: "exec-ds",
         lease_lookup: &ipc_ds_lease_lookup,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
         clock_provider: &ipc_ds_clock,
@@ -18263,7 +18290,10 @@ fn host_ipc_hardening_peer_first_deadline_limiter_logical_replay_and_sid_checks(
         uid: 1000,
         gid: 1000,
     };
-    let acl = HostIpcAclPolicy::new(BTreeSet::from([authorized_peer.clone()]))?;
+    let acl = HostIpcAclPolicy::for_executor(
+        String::from(DEFAULT_IPC_EXECUTOR_ID),
+        BTreeSet::from([authorized_peer.clone()]),
+    )?;
     let auth_lease_lookup = make_ipc_lease_lookup(
         &t,
         DEFAULT_IPC_LEASE_ID,
@@ -18278,7 +18308,6 @@ fn host_ipc_hardening_peer_first_deadline_limiter_logical_replay_and_sid_checks(
     let auth_ctx = HostIpcAuthContext {
         local_target_id: DEFAULT_IPC_TARGET_ID,
         local_adapter_host_id: DEFAULT_IPC_ADAPTER_HOST_ID,
-        expected_executor_id: DEFAULT_IPC_EXECUTOR_ID,
         lease_lookup: &auth_lease_lookup,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
         clock_provider: &auth_clock,
@@ -21864,7 +21893,10 @@ fn host_ipc_deadline_timeout_and_authoritative_clock_sampling() -> TestResult {
         uid: 1000,
         gid: 1000,
     };
-    let acl = HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?;
+    let acl = HostIpcAclPolicy::for_executor(
+        String::from(DEFAULT_IPC_EXECUTOR_ID),
+        BTreeSet::from([peer.clone()]),
+    )?;
     let limiter = HostIpcConnectionLimiter::new(1)?;
 
     let req = make_signed_host_request_with_bindings(
@@ -21953,7 +21985,6 @@ fn host_ipc_deadline_timeout_and_authoritative_clock_sampling() -> TestResult {
     let base_ctx = HostIpcAuthContext {
         local_target_id: DEFAULT_IPC_TARGET_ID,
         local_adapter_host_id: DEFAULT_IPC_ADAPTER_HOST_ID,
-        expected_executor_id: DEFAULT_IPC_EXECUTOR_ID,
         lease_lookup: &base_lease_lookup,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
         clock_provider: &fixed_clock,
@@ -26972,8 +27003,14 @@ fn host_ipc_client_deadline_write_timeout_and_authorized_policy_decision() -> Te
         uid: 1000,
         gid: 1000,
     };
-    let server_acl = HostIpcAclPolicy::new(BTreeSet::from([server_peer.clone()]))?;
-    let client_acl = HostIpcAclPolicy::new(BTreeSet::from([client_peer.clone()]))?;
+    let server_acl = HostIpcServerAclPolicy::for_adapter_host(
+        String::from(DEFAULT_IPC_ADAPTER_HOST_ID),
+        BTreeSet::from([server_peer.clone()]),
+    )?;
+    let client_acl = HostIpcAclPolicy::for_executor(
+        String::from(DEFAULT_IPC_EXECUTOR_ID),
+        BTreeSet::from([client_peer.clone()]),
+    )?;
 
     let req = make_signed_host_request(
         "req-dl-01",
@@ -27140,7 +27177,6 @@ fn host_ipc_client_deadline_write_timeout_and_authorized_policy_decision() -> Te
     let auth_ctx = HostIpcAuthContext {
         local_target_id: DEFAULT_IPC_TARGET_ID,
         local_adapter_host_id: DEFAULT_IPC_ADAPTER_HOST_ID,
-        expected_executor_id: DEFAULT_IPC_EXECUTOR_ID,
         clock_provider: &auth_clock,
         lease_lookup: &auth_lease_lookup,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
@@ -27289,13 +27325,17 @@ fn host_ipc_lease_binding_lookup_and_expiry_enforcement() -> TestResult {
         String::from(DEFAULT_IPC_EXECUTOR_ID),
         valid_window,
     )?;
-    assert_eq!(binding.tenant_id, t);
-    assert_eq!(binding.lease_id, "lease-ipc-val");
-    assert_eq!(binding.operation_id, "op-ipc-val");
-    assert_eq!(binding.step_id, "s-ipc-val");
-    assert_eq!(binding.target_id, DEFAULT_IPC_TARGET_ID);
-    assert_eq!(binding.executor_id, DEFAULT_IPC_EXECUTOR_ID);
-    assert_eq!(binding.window, valid_window);
+    assert_eq!(binding.tenant_id(), &t);
+    assert_eq!(binding.lease_id(), "lease-ipc-val");
+    assert_eq!(binding.operation_id(), "op-ipc-val");
+    assert_eq!(binding.step_id(), "s-ipc-val");
+    assert_eq!(binding.target_id(), DEFAULT_IPC_TARGET_ID);
+    assert_eq!(binding.executor_id(), DEFAULT_IPC_EXECUTOR_ID);
+    assert_eq!(binding.window(), valid_window);
+    assert_eq!(
+        binding.trusted_max_duration_secs(),
+        DEFAULT_MAX_LEASE_DURATION_SECS
+    );
 
     // InMemoryHostIpcLeaseLookup insert / lookup / remove.
     let mut store = InMemoryHostIpcLeaseLookup::new();
@@ -27341,7 +27381,10 @@ fn host_ipc_lease_binding_lookup_and_expiry_enforcement() -> TestResult {
         uid: 1000,
         gid: 1000,
     };
-    let acl = HostIpcAclPolicy::new(BTreeSet::from([peer.clone()]))?;
+    let acl = HostIpcAclPolicy::for_executor(
+        String::from(DEFAULT_IPC_EXECUTOR_ID),
+        BTreeSet::from([peer.clone()]),
+    )?;
 
     // 1. Unknown lease fails closed.
     let empty_lookup = InMemoryHostIpcLeaseLookup::new();
@@ -27349,7 +27392,6 @@ fn host_ipc_lease_binding_lookup_and_expiry_enforcement() -> TestResult {
     let ctx_missing = HostIpcAuthContext {
         local_target_id: DEFAULT_IPC_TARGET_ID,
         local_adapter_host_id: DEFAULT_IPC_ADAPTER_HOST_ID,
-        expected_executor_id: DEFAULT_IPC_EXECUTOR_ID,
         clock_provider: &clock,
         lease_lookup: &empty_lookup,
         trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
@@ -27371,27 +27413,30 @@ fn host_ipc_lease_binding_lookup_and_expiry_enforcement() -> TestResult {
         ))
     ));
 
-    // 2. Lease window bounds (invalid window, trusted ceiling exceeded, not-yet-active, expired) fail closed.
+    // 2. Runtime lease window bounds (verifier ceiling exceeded, not-yet-active, expired) fail closed.
+    let over_verifier_ceiling_binding = HostIpcLeaseBinding::with_trusted_max_duration(
+        String::from("lease-ipc-val"),
+        t.clone(),
+        String::from("op-ipc-val"),
+        String::from("s-ipc-val"),
+        String::from(DEFAULT_IPC_TARGET_ID),
+        String::from(DEFAULT_IPC_EXECUTOR_ID),
+        LeaseWindow::new(now - 60, now + 300, 600),
+        600,
+    )?;
+    let mut ceiling_store = InMemoryHostIpcLeaseLookup::new();
+    ceiling_store.insert(over_verifier_ceiling_binding);
+    let frame_ceiling = make_req_frame("req-lease-win-ceiling")?;
+    let ctx_ceiling = HostIpcAuthContext {
+        lease_lookup: &ceiling_store,
+        trusted_max_lease_duration_secs: 100,
+        ..ctx_missing
+    };
+    assert!(matches!(
+        authorize_and_decode_request(&peer, &acl, &ctx_ceiling, &mut replay, &frame_ceiling),
+        Err(ExecutionError::AuthDenied(_))
+    ));
     for (idx, bad_window_binding) in [
-        HostIpcLeaseBinding::new(
-            String::from("lease-ipc-val"),
-            t.clone(),
-            String::from("op-ipc-val"),
-            String::from("s-ipc-val"),
-            String::from(DEFAULT_IPC_TARGET_ID),
-            String::from(DEFAULT_IPC_EXECUTOR_ID),
-            LeaseWindow::new(now, now, 600),
-        )?,
-        HostIpcLeaseBinding::with_trusted_max_duration(
-            String::from("lease-ipc-val"),
-            t.clone(),
-            String::from("op-ipc-val"),
-            String::from("s-ipc-val"),
-            String::from(DEFAULT_IPC_TARGET_ID),
-            String::from(DEFAULT_IPC_EXECUTOR_ID),
-            LeaseWindow::new(now - 60, now + 300, 600),
-            100,
-        )?,
         HostIpcLeaseBinding::new(
             String::from("lease-ipc-val"),
             t.clone(),
@@ -31842,7 +31887,10 @@ fn transport_exception_store_cas_host_ipc_and_verifier_hardening_invariants() ->
         uid: 1000,
         gid: 1000,
     };
-    let peer_acl = HostIpcAclPolicy::new(BTreeSet::from([peer_ok.clone()]))?;
+    let peer_acl = HostIpcAclPolicy::for_executor(
+        String::from("exec-ipc-hard"),
+        BTreeSet::from([peer_ok.clone()]),
+    )?;
     let build_ipc_frame = |req_id: &str,
                            lease_id: &str,
                            issued: u64,
@@ -31912,7 +31960,6 @@ fn transport_exception_store_cas_host_ipc_and_verifier_hardening_invariants() ->
     let ctx_clamp = HostIpcAuthContext {
         local_target_id: "host-ipc-hard",
         local_adapter_host_id: "adapter-ipc-hard",
-        expected_executor_id: "exec-ipc-hard",
         crypto_profile: CryptoProfile::HybridDefenseInDepth,
         expected_suite: suite,
         profile_epoch: 0,
@@ -32705,39 +32752,22 @@ fn transport_exception_store_cas_host_ipc_and_verifier_hardening_invariants() ->
             "host IPC auth context trusted_max_lease_duration_secs must be positive"
         ))
     ));
-    let mut zero_lease_ceiling = HostIpcLeaseBinding::new(
-        String::from("lease-ipc-zero"),
-        t.clone(),
-        String::from("op-ipc-hard"),
-        String::from("s-ipc-hard"),
-        String::from("host-ipc-hard"),
-        String::from("exec-ipc-hard"),
-        LeaseWindow {
-            issued_at_unix: now - 20,
-            expires_at_unix: now + 150,
-            max_duration_secs: 300,
-        },
-    )?;
-    zero_lease_ceiling.trusted_max_duration_secs = 0;
-    let mut lookup_zero = InMemoryHostIpcLeaseLookup::new();
-    lookup_zero.insert(zero_lease_ceiling);
-    let ctx_zero_lease = HostIpcAuthContext {
-        lease_lookup: &lookup_zero,
-        trusted_max_lease_duration_secs: 300,
-        ..ctx_clamp
-    };
-    let frame_zero = build_ipc_frame("req-ipc-zero", "lease-ipc-zero", now - 20, now + 60)?;
     assert!(matches!(
-        authorize_and_decode_request(
-            &peer_ok,
-            &peer_acl,
-            &ctx_zero_lease,
-            &mut ipc_replay,
-            &frame_zero,
+        HostIpcLeaseBinding::with_trusted_max_duration(
+            String::from("lease-ipc-zero"),
+            t.clone(),
+            String::from("op-ipc-hard"),
+            String::from("s-ipc-hard"),
+            String::from("host-ipc-hard"),
+            String::from("exec-ipc-hard"),
+            LeaseWindow {
+                issued_at_unix: now - 20,
+                expires_at_unix: now + 150,
+                max_duration_secs: 300,
+            },
+            0,
         ),
-        Err(ExecutionError::AuthDenied(
-            "host IPC execution lease window is invalid or exceeds trusted duration ceiling"
-        ))
+        Err(ExecutionError::Validation(_))
     ));
     let initial_adv_lease = HostIpcLeaseBinding::new(
         String::from("lease-ipc-adv"),
@@ -33270,13 +33300,15 @@ fn hardening_rehydrate_lease_ipc_and_verifier_bindings() -> TestResult {
             uid: 1000,
             gid: 1000,
         };
-        let acl = HostIpcAclPolicy::new(BTreeSet::from([peer_ok.clone()]))?;
+        let acl = HostIpcAclPolicy::for_executor(
+            String::from("exec-hard-01"),
+            BTreeSet::from([peer_ok.clone()]),
+        )?;
         let clock = FixedHostIpcClock::new(now, 5);
         let counter = CountingVerifier(core::cell::Cell::new(0));
         let auth_ctx = HostIpcAuthContext {
             local_target_id: "host-hard-01",
             local_adapter_host_id: "adapter-hard-01",
-            expected_executor_id: "exec-hard-01",
             crypto_profile: CryptoProfile::HybridDefenseInDepth,
             expected_suite: ipc_suite,
             profile_epoch: 0,
@@ -39693,7 +39725,10 @@ fn security_hardening_regression_invariants() -> TestResult {
         uid: 1000,
         gid: 1000,
     };
-    let acl = HostIpcAclPolicy::new(BTreeSet::from([allowed_unix.clone()]))?;
+    let acl = HostIpcAclPolicy::for_executor(
+        String::from(DEFAULT_IPC_EXECUTOR_ID),
+        BTreeSet::from([allowed_unix.clone()]),
+    )?;
     let mut ipc_lease_lookup = make_ipc_lease_lookup(
         &t,
         DEFAULT_IPC_LEASE_ID,
@@ -39708,7 +39743,6 @@ fn security_hardening_regression_invariants() -> TestResult {
     let ipc_ctx = HostIpcAuthContext {
         local_target_id: DEFAULT_IPC_TARGET_ID,
         local_adapter_host_id: DEFAULT_IPC_ADAPTER_HOST_ID,
-        expected_executor_id: DEFAULT_IPC_EXECUTOR_ID,
         crypto_profile: CryptoProfile::HybridDefenseInDepth,
         expected_suite: suite,
         profile_epoch: 0,
@@ -41286,5 +41320,435 @@ fn consume_for_step_enforces_fresh_commit_time_expiry_and_horizon_gates() -> Tes
         now + DEFAULT_STEP_PERMIT_RESERVATION_TTL_SECS + 300,
     )?;
 
+    Ok(())
+}
+
+#[test]
+fn host_ipc_acl_policy_binds_admitted_peers_per_executor_and_server_acl_binds_adapter_host()
+-> Result<(), Box<dyn std::error::Error>> {
+    let peer_alpha = PeerIdentity::Unix {
+        uid: 2001,
+        gid: 2001,
+    };
+    let peer_beta = PeerIdentity::Unix {
+        uid: 2002,
+        gid: 2002,
+    };
+    let peer_unlisted = PeerIdentity::Unix {
+        uid: 2003,
+        gid: 2003,
+    };
+
+    // HostIpcAclPolicy constructor validation: empty map, non-canonical executor, empty peer set.
+    assert!(matches!(
+        HostIpcAclPolicy::new(BTreeMap::new()),
+        Err(ExecutionError::Validation(_))
+    ));
+    assert!(matches!(
+        HostIpcAclPolicy::for_executor(
+            String::from("bad exec!"),
+            BTreeSet::from([peer_alpha.clone()])
+        ),
+        Err(ExecutionError::Validation(_))
+    ));
+    assert!(matches!(
+        HostIpcAclPolicy::for_executor(String::from("exec-alpha"), BTreeSet::new()),
+        Err(ExecutionError::Validation(_))
+    ));
+    assert!(matches!(
+        HostIpcAclPolicy::new(BTreeMap::from([
+            (
+                String::from("exec-alpha"),
+                BTreeSet::from([peer_alpha.clone()])
+            ),
+            (String::from("exec-beta"), BTreeSet::new()),
+        ])),
+        Err(ExecutionError::Validation(_))
+    ));
+
+    // HostIpcServerAclPolicy constructor validation: empty map, non-canonical adapter host, empty peer set.
+    assert!(matches!(
+        HostIpcServerAclPolicy::new(BTreeMap::new()),
+        Err(ExecutionError::Validation(_))
+    ));
+    assert!(matches!(
+        HostIpcServerAclPolicy::for_adapter_host(
+            String::from("bad adapter!"),
+            BTreeSet::from([peer_alpha.clone()])
+        ),
+        Err(ExecutionError::Validation(_))
+    ));
+    assert!(matches!(
+        HostIpcServerAclPolicy::for_adapter_host(String::from("adapter-alpha"), BTreeSet::new()),
+        Err(ExecutionError::Validation(_))
+    ));
+
+    let multi_acl = HostIpcAclPolicy::new(BTreeMap::from([
+        (
+            String::from("exec-alpha"),
+            BTreeSet::from([peer_alpha.clone()]),
+        ),
+        (
+            String::from("exec-beta"),
+            BTreeSet::from([peer_beta.clone()]),
+        ),
+    ]))?;
+    multi_acl.authorize_peer(&peer_alpha)?;
+    multi_acl.authorize_peer(&peer_beta)?;
+    assert!(matches!(
+        multi_acl.authorize_peer(&peer_unlisted),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+    multi_acl.authorize_executor_peer("exec-alpha", &peer_alpha)?;
+    multi_acl.authorize_executor_peer("exec-beta", &peer_beta)?;
+    assert!(matches!(
+        multi_acl.authorize_executor_peer("exec-beta", &peer_alpha),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+    assert!(matches!(
+        multi_acl.authorize_executor_peer("exec-alpha", &peer_beta),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+    assert!(matches!(
+        multi_acl.authorize_executor_peer("exec-unknown", &peer_alpha),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+
+    // End-to-end authorize_and_decode_request: both executors hold valid active leases on the same
+    // adapter, yet peer_alpha cannot submit a validly signed request for exec-beta, and the failed
+    // attempt neither invokes signature verification nor consumes the replay slot.
+    struct CountingSignatureVerifier(core::cell::Cell<usize>);
+    impl SignatureVerifier for CountingSignatureVerifier {
+        fn verify_component(
+            &self,
+            algorithm: &str,
+            public_key: &[u8],
+            preimage: &[u8],
+            context: Option<&[u8]>,
+            signature: &[u8],
+        ) -> bool {
+            self.0.set(self.0.get() + 1);
+            TestVerifier.verify_component(algorithm, public_key, preimage, context, signature)
+        }
+    }
+
+    let t = tenant_a()?;
+    let now = 1_700_070_000_u64;
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let (ipc_trusted, ipc_signing) = make_delivery_keys(suite);
+    let plan_d = digest_of(b"plan:peer-executor-binding")?;
+    let req_alpha = make_signed_host_request_with_bindings(
+        "req-alpha-01",
+        &t,
+        "op-bind",
+        "s-bind",
+        DEFAULT_IPC_TARGET_ID,
+        DEFAULT_IPC_ADAPTER_HOST_ID,
+        "exec-alpha",
+        "lease-alpha",
+        plan_d,
+        TypedHostAction::InspectFacts,
+        BTreeMap::new(),
+        now - 10,
+        now + 120,
+        suite,
+        &ipc_signing,
+    )?;
+    let req_beta = make_signed_host_request_with_bindings(
+        "req-beta-01",
+        &t,
+        "op-bind",
+        "s-bind",
+        DEFAULT_IPC_TARGET_ID,
+        DEFAULT_IPC_ADAPTER_HOST_ID,
+        "exec-beta",
+        "lease-beta",
+        plan_d,
+        TypedHostAction::InspectFacts,
+        BTreeMap::new(),
+        now - 10,
+        now + 120,
+        suite,
+        &ipc_signing,
+    )?;
+    let frame_alpha = encode_frame(&req_alpha.to_json()?)?;
+    let frame_beta = encode_frame(&req_beta.to_json()?)?;
+
+    let mut leases = InMemoryHostIpcLeaseLookup::new();
+    leases.insert(HostIpcLeaseBinding::new(
+        String::from("lease-alpha"),
+        t.clone(),
+        String::from("op-bind"),
+        String::from("s-bind"),
+        String::from(DEFAULT_IPC_TARGET_ID),
+        String::from("exec-alpha"),
+        LeaseWindow::new(now - 30, now + 300, DEFAULT_MAX_LEASE_DURATION_SECS),
+    )?);
+    leases.insert(HostIpcLeaseBinding::new(
+        String::from("lease-beta"),
+        t.clone(),
+        String::from("op-bind"),
+        String::from("s-bind"),
+        String::from(DEFAULT_IPC_TARGET_ID),
+        String::from("exec-beta"),
+        LeaseWindow::new(now - 30, now + 300, DEFAULT_MAX_LEASE_DURATION_SECS),
+    )?);
+
+    let clock = FixedHostIpcClock::new(now, 2);
+    let counting_verifier = CountingSignatureVerifier(core::cell::Cell::new(0));
+    let auth_ctx = HostIpcAuthContext {
+        local_target_id: DEFAULT_IPC_TARGET_ID,
+        local_adapter_host_id: DEFAULT_IPC_ADAPTER_HOST_ID,
+        lease_lookup: &leases,
+        clock_provider: &clock,
+        trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+        crypto_profile: CryptoProfile::HybridDefenseInDepth,
+        expected_suite: suite,
+        profile_epoch: 0,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: None,
+        observed_assurance_label: None,
+        trusted_keys: &ipc_trusted,
+        signature_verifier: &counting_verifier,
+    };
+    let mut replay = HostIpcReplayGuard::new();
+
+    // Cross-executor submission by an ACL-admitted peer fails closed BEFORE crypto & replay.
+    assert!(matches!(
+        authorize_and_decode_request(&peer_alpha, &multi_acl, &auth_ctx, &mut replay, &frame_beta),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+    assert_eq!(counting_verifier.0.get(), 0);
+    assert!(replay.is_empty());
+
+    // The legitimate bound peer succeeds with that exact signed frame, and peer_alpha succeeds
+    // with its own bound executor request.
+    let decoded_beta =
+        authorize_and_decode_request(&peer_beta, &multi_acl, &auth_ctx, &mut replay, &frame_beta)?;
+    assert_eq!(decoded_beta.request(), &req_beta);
+    assert!(counting_verifier.0.get() > 0);
+    let decoded_alpha = authorize_and_decode_request(
+        &peer_alpha,
+        &multi_acl,
+        &auth_ctx,
+        &mut replay,
+        &frame_alpha,
+    )?;
+    assert_eq!(decoded_alpha.request(), &req_alpha);
+    assert_eq!(replay.len(), 2);
+
+    // Client-side symmetric binding: a server peer admitted for adapter-alpha cannot serve
+    // adapter-beta.
+    let srv_alpha = PeerIdentity::Unix { uid: 0, gid: 0 };
+    let srv_beta = PeerIdentity::Unix { uid: 1, gid: 1 };
+    let server_acl = HostIpcServerAclPolicy::new(BTreeMap::from([
+        (
+            String::from(DEFAULT_IPC_ADAPTER_HOST_ID),
+            BTreeSet::from([srv_alpha.clone()]),
+        ),
+        (
+            String::from("adapter-beta"),
+            BTreeSet::from([srv_beta.clone()]),
+        ),
+    ]))?;
+    server_acl.authorize_adapter_host_peer(DEFAULT_IPC_ADAPTER_HOST_ID, &srv_alpha)?;
+    server_acl.authorize_adapter_host_peer("adapter-beta", &srv_beta)?;
+    assert!(matches!(
+        server_acl.authorize_adapter_host_peer("adapter-beta", &srv_alpha),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+    assert!(matches!(
+        server_acl.authorize_adapter_host_peer("adapter-unknown", &srv_alpha),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+
+    struct CountingClientTransport {
+        server_peer: PeerIdentity,
+        reply: Vec<u8>,
+        pos: usize,
+        sends: usize,
+    }
+    impl HostIpcInboundFramePort for CountingClientTransport {
+        fn set_read_timeout(
+            &mut self,
+            _timeout: Option<core::time::Duration>,
+        ) -> Result<(), HostIpcFrameReadError> {
+            Ok(())
+        }
+        fn read_chunk(&mut self, dst: &mut [u8]) -> Result<usize, HostIpcFrameReadError> {
+            let rem = &self.reply[self.pos..];
+            let n = dst.len().min(rem.len());
+            dst[..n].copy_from_slice(&rem[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+    impl HostIpcTransport for CountingClientTransport {
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn server_peer_identity(&self) -> Result<PeerIdentity, ExecutionError> {
+            Ok(self.server_peer.clone())
+        }
+        fn client_peer_identity(&self) -> Result<PeerIdentity, ExecutionError> {
+            Ok(PeerIdentity::Unix {
+                uid: 2001,
+                gid: 2001,
+            })
+        }
+        fn send_request_frame(
+            &mut self,
+            _request_frame: &[u8],
+            _write_timeout: core::time::Duration,
+        ) -> Result<(), ExecutionError> {
+            self.sends += 1;
+            self.pos = 0;
+            Ok(())
+        }
+    }
+
+    let req_wrong_adapter = make_signed_host_request_with_bindings(
+        "req-srv-bind-1",
+        &t,
+        "op-bind",
+        "s-bind",
+        DEFAULT_IPC_TARGET_ID,
+        "adapter-beta",
+        "exec-alpha",
+        "lease-alpha",
+        plan_d,
+        TypedHostAction::InspectFacts,
+        BTreeMap::new(),
+        now - 10,
+        now + 120,
+        suite,
+        &ipc_signing,
+    )?;
+    let mut wrong_srv_client = HostIpcClient::new(
+        CountingClientTransport {
+            server_peer: srv_alpha,
+            reply: Vec::new(),
+            pos: 0,
+            sends: 0,
+        },
+        server_acl,
+    );
+    assert!(matches!(
+        wrong_srv_client.dispatch(&req_wrong_adapter, &FixedMonotonicClock(0), 5_000),
+        Err(ExecutionError::AuthDenied(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn host_ipc_lease_binding_rejects_malformed_windows_at_every_boundary()
+-> Result<(), Box<dyn std::error::Error>> {
+    let t = tenant_a()?;
+    let base = 1_700_080_000_u64;
+
+    // Zero-duration, inverted, zero max_duration_secs, duration > window.max_duration_secs, and
+    // duration > DEFAULT_MAX_LEASE_DURATION_SECS all fail closed in HostIpcLeaseBinding::new.
+    for bad_window in [
+        LeaseWindow::new(base, base, 600),
+        LeaseWindow::new(base + 1, base, 600),
+        LeaseWindow::new(base, base + 1, 0),
+        LeaseWindow::new(base, base + 601, 600),
+        LeaseWindow::new(
+            base,
+            base + DEFAULT_MAX_LEASE_DURATION_SECS + 1,
+            DEFAULT_MAX_LEASE_DURATION_SECS + 100,
+        ),
+    ] {
+        assert!(matches!(
+            HostIpcLeaseBinding::new(
+                String::from("lease-win-1"),
+                t.clone(),
+                String::from("op-win-1"),
+                String::from("s-win-1"),
+                String::from(DEFAULT_IPC_TARGET_ID),
+                String::from(DEFAULT_IPC_EXECUTOR_ID),
+                bad_window,
+            ),
+            Err(ExecutionError::Validation(_))
+        ));
+    }
+
+    // Exact boundaries succeed in HostIpcLeaseBinding::new.
+    let exact_window_max = LeaseWindow::new(base, base + 600, 600);
+    let b_exact = HostIpcLeaseBinding::new(
+        String::from("lease-win-exact"),
+        t.clone(),
+        String::from("op-win-1"),
+        String::from("s-win-1"),
+        String::from(DEFAULT_IPC_TARGET_ID),
+        String::from(DEFAULT_IPC_EXECUTOR_ID),
+        exact_window_max,
+    )?;
+    assert_eq!(b_exact.window(), exact_window_max);
+    assert_eq!(
+        b_exact.trusted_max_duration_secs(),
+        DEFAULT_MAX_LEASE_DURATION_SECS
+    );
+
+    let exact_default_max = LeaseWindow::new(
+        base,
+        base + DEFAULT_MAX_LEASE_DURATION_SECS,
+        DEFAULT_MAX_LEASE_DURATION_SECS,
+    );
+    let b_default = HostIpcLeaseBinding::new(
+        String::from("lease-win-default"),
+        t.clone(),
+        String::from("op-win-1"),
+        String::from("s-win-1"),
+        String::from(DEFAULT_IPC_TARGET_ID),
+        String::from(DEFAULT_IPC_EXECUTOR_ID),
+        exact_default_max,
+    )?;
+    assert_eq!(b_default.window(), exact_default_max);
+
+    // Explicit trusted_max_duration_secs boundaries in with_trusted_max_duration.
+    for (window, ceiling) in [
+        (LeaseWindow::new(base, base, 600), 600),
+        (LeaseWindow::new(base + 5, base, 600), 600),
+        (LeaseWindow::new(base, base + 10, 0), 600),
+        (LeaseWindow::new(base, base + 101, 100), 600),
+        (LeaseWindow::new(base, base + 101, 600), 100),
+        (LeaseWindow::new(base, base + 10, 600), 0),
+    ] {
+        assert!(matches!(
+            HostIpcLeaseBinding::with_trusted_max_duration(
+                String::from("lease-win-custom"),
+                t.clone(),
+                String::from("op-win-1"),
+                String::from("s-win-1"),
+                String::from(DEFAULT_IPC_TARGET_ID),
+                String::from(DEFAULT_IPC_EXECUTOR_ID),
+                window,
+                ceiling,
+            ),
+            Err(ExecutionError::Validation(_))
+        ));
+    }
+
+    let custom_window = LeaseWindow::new(base, base + 100, 600);
+    let b_custom = HostIpcLeaseBinding::with_trusted_max_duration(
+        String::from("lease-win-custom-ok"),
+        t.clone(),
+        String::from("op-win-1"),
+        String::from("s-win-1"),
+        String::from(DEFAULT_IPC_TARGET_ID),
+        String::from(DEFAULT_IPC_EXECUTOR_ID),
+        custom_window,
+        100,
+    )?;
+    assert_eq!(b_custom.lease_id(), "lease-win-custom-ok");
+    assert_eq!(b_custom.tenant_id(), &t);
+    assert_eq!(b_custom.operation_id(), "op-win-1");
+    assert_eq!(b_custom.step_id(), "s-win-1");
+    assert_eq!(b_custom.target_id(), DEFAULT_IPC_TARGET_ID);
+    assert_eq!(b_custom.executor_id(), DEFAULT_IPC_EXECUTOR_ID);
+    assert_eq!(b_custom.window(), custom_window);
+    assert_eq!(b_custom.trusted_max_duration_secs(), 100);
     Ok(())
 }
