@@ -199,6 +199,9 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   the repository.
 
 ### Removed
+- Removed the unused pre-release `TenantContextBinding` enum from `munio-contracts::ids`
+  (`ContextGucStatement` in `munio-contracts::tenancy` is the sole transaction-local context
+  binding contract).
 - Removed the unowned, non-expiring `ExecutionPermitLedger::reserve_step_permit` method from
   `munio-execution` in favor of `reserve_step_permit_owned` with explicit executor ownership,
   TTL bounds, and `PermitReservationToken` fencing.
