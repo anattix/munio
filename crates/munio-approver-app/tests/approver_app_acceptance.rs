@@ -3055,3 +3055,276 @@ fn reconcile_pending_highwater_manual_reset_binds_hash_chained_audit_and_operato
 
     Ok(())
 }
+
+#[test]
+fn anchor_commands_reject_nil_and_malformed_tenant_before_filesystem_access() -> TestResult {
+    let dir = HermeticTempDir::new("munio-approver-nil-tenant-flag")?;
+    let existing_anchor = dir.path().join("existing-anchor");
+    let missing_anchor = dir.path().join("missing-anchor");
+    let missing_hw = dir.path().join("missing-highwater");
+    let missing_tc = dir.path().join("missing-trust-config.json");
+    let existing_tc = dir.path().join("trust-config.json");
+
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let trusted_keys = DeterministicSigner::trusted_keys(suite);
+    let root_binding = DeterministicSigner::default_governance_trust_root_binding(suite)?;
+    let tc_json = format!(
+        "{{\"checkpoint_role_id\":1,\"checkpoint_trust_root_id\":1,\"epoch_trusted_keys\":[{{\"key_set_epoch\":1,\"trusted_keys\":[{}]}}],\"governance_keys\":[{}],\"governance_trust_root\":{},\"key_set_epoch_max\":1,\"key_set_epoch_min\":1,\"profile\":\"hybrid-defense-in-depth\",\"suite\":\"{}\"}}\n",
+        DeterministicSigner::trusted_keys_json(&trusted_keys),
+        DeterministicSigner::trusted_keys_json(
+            &DeterministicSigner::default_governance_trust_root_keys(suite)
+        ),
+        DeterministicSigner::default_governance_trust_root_json(suite),
+        suite.as_str(),
+    );
+    write_restricted_file(&existing_tc, tc_json.as_bytes())?;
+
+    let existing_anchor_str = existing_anchor.to_string_lossy().into_owned();
+    let missing_anchor_str = missing_anchor.to_string_lossy().into_owned();
+    let missing_hw_str = missing_hw.to_string_lossy().into_owned();
+    let existing_tc_str = existing_tc.to_string_lossy().into_owned();
+    let missing_tc_str = missing_tc.to_string_lossy().into_owned();
+
+    // Initialize a real anchor directory for the existing-directory control case.
+    let (code, out, err) = run_cli(&[
+        "anchor",
+        "init",
+        "--anchor-dir",
+        &existing_anchor_str,
+        "--principal",
+        "anchor:nil-tenant-authority",
+        "--exclude-principal",
+        "ops:backup-admin",
+        "--trust-config",
+        &existing_tc_str,
+    ])?;
+    assert_eq!(code, MunioExitCode::Ok, "out={out} err={err}");
+
+    let bound_keys: Vec<BoundAnchorKey> = trusted_keys
+        .iter()
+        .map(BoundAnchorKey::from_trusted_key)
+        .collect::<Result<_, _>>()?;
+    let anchor_id = AnchorId::from_bytes([0x5a; 32])?;
+    let ctx = AnchorVerificationContext::new(
+        &DeterministicSigner,
+        anchor_id,
+        CryptoProfile::HybridDefenseInDepth,
+        suite,
+        [(1, bound_keys)],
+        default_pinned_checkpoint_policy(),
+        KeySetEpochPolicy::Exact(1),
+        &root_binding,
+    )?;
+    let run_with_ctx = |args: &[&str]| -> (MunioExitCode, String, String) {
+        let owned: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = run_os_with_context(&owned, Some(ctx.clone()), &mut stdout, &mut stderr);
+        (
+            code,
+            String::from_utf8_lossy(&stdout).into_owned(),
+            String::from_utf8_lossy(&stderr).into_owned(),
+        )
+    };
+
+    let nil_tenant = TenantId::nil();
+    let nil_str = nil_tenant.as_str();
+    let valid_tenant = "0196f900-0001-7000-8000-000000000001";
+    let digest_hex = "11".repeat(64);
+
+    // Every handler must reject the nil UUID and malformed UUIDs with UsageError/invalid_tenant
+    // before touching the filesystem (both when anchor_dir exists and when it is missing).
+    for (label, anchor_arg, tc_arg) in [
+        (
+            "existing_anchor",
+            existing_anchor_str.as_str(),
+            existing_tc_str.as_str(),
+        ),
+        (
+            "missing_anchor",
+            missing_anchor_str.as_str(),
+            missing_tc_str.as_str(),
+        ),
+    ] {
+        for (kind, tenant_arg) in [("nil", nil_str), ("malformed", "not-a-uuid")] {
+            let cases: [(&str, Vec<&str>); 4] = [
+                (
+                    "status",
+                    vec![
+                        "anchor",
+                        "status",
+                        "--anchor-dir",
+                        anchor_arg,
+                        "--tenant",
+                        tenant_arg,
+                        "-o",
+                        "json",
+                    ],
+                ),
+                (
+                    "inspect-log",
+                    vec![
+                        "anchor",
+                        "inspect-log",
+                        "--anchor-dir",
+                        anchor_arg,
+                        "--tenant",
+                        tenant_arg,
+                        "-o",
+                        "json",
+                    ],
+                ),
+                (
+                    "verify-log",
+                    vec![
+                        "anchor",
+                        "verify-log",
+                        "--anchor-dir",
+                        anchor_arg,
+                        "--tenant",
+                        tenant_arg,
+                        "--trust-config",
+                        tc_arg,
+                        "--no-rollback-check",
+                        "-o",
+                        "json",
+                    ],
+                ),
+                (
+                    "reconcile-pending-highwater",
+                    vec![
+                        "anchor",
+                        "reconcile-pending-highwater",
+                        "--anchor-dir",
+                        anchor_arg,
+                        "--tenant",
+                        tenant_arg,
+                        "--high-water",
+                        &missing_hw_str,
+                        "--trust-config",
+                        tc_arg,
+                        "--trusted-sequence",
+                        "1",
+                        "--trusted-digest",
+                        &digest_hex,
+                        "-o",
+                        "json",
+                    ],
+                ),
+            ];
+
+            for (cmd, args) in &cases {
+                let (code, out, err) = run_with_ctx(args);
+                assert_eq!(
+                    code,
+                    MunioExitCode::UsageError,
+                    "cmd={cmd} label={label} kind={kind} out={out} err={err}"
+                );
+                assert!(
+                    out.contains("\"reason\":\"invalid_tenant\""),
+                    "cmd={cmd} label={label} kind={kind} out={out} err={err}"
+                );
+                assert!(
+                    !out.contains("anchor_not_found"),
+                    "cmd={cmd} label={label} kind={kind} must not touch filesystem: out={out}"
+                );
+            }
+        }
+    }
+
+    // Control: a valid non-nil UUID proceeds to filesystem access and reports anchor_not_found
+    // when the anchor directory is missing on all four handlers.
+    let valid_missing_cases: [(&str, Vec<&str>); 4] = [
+        (
+            "status",
+            vec![
+                "anchor",
+                "status",
+                "--anchor-dir",
+                &missing_anchor_str,
+                "--tenant",
+                valid_tenant,
+                "-o",
+                "json",
+            ],
+        ),
+        (
+            "inspect-log",
+            vec![
+                "anchor",
+                "inspect-log",
+                "--anchor-dir",
+                &missing_anchor_str,
+                "--tenant",
+                valid_tenant,
+                "-o",
+                "json",
+            ],
+        ),
+        (
+            "verify-log",
+            vec![
+                "anchor",
+                "verify-log",
+                "--anchor-dir",
+                &missing_anchor_str,
+                "--tenant",
+                valid_tenant,
+                "--trust-config",
+                &missing_tc_str,
+                "--no-rollback-check",
+                "-o",
+                "json",
+            ],
+        ),
+        (
+            "reconcile-pending-highwater",
+            vec![
+                "anchor",
+                "reconcile-pending-highwater",
+                "--anchor-dir",
+                &missing_anchor_str,
+                "--tenant",
+                valid_tenant,
+                "--high-water",
+                &missing_hw_str,
+                "--trust-config",
+                &missing_tc_str,
+                "--trusted-sequence",
+                "1",
+                "--trusted-digest",
+                &digest_hex,
+                "-o",
+                "json",
+            ],
+        ),
+    ];
+    for (cmd, args) in &valid_missing_cases {
+        let (code, out, err) = run_with_ctx(args);
+        assert_eq!(
+            code,
+            MunioExitCode::NotFound,
+            "valid tenant on missing anchor should reach filesystem: cmd={cmd} out={out} err={err}"
+        );
+        assert!(
+            out.contains("\"reason\":\"anchor_not_found\""),
+            "cmd={cmd} out={out} err={err}"
+        );
+    }
+
+    // Control: valid non-nil UUID on existing anchor succeeds on status.
+    let (code, out, err) = run_with_ctx(&[
+        "anchor",
+        "status",
+        "--anchor-dir",
+        &existing_anchor_str,
+        "--tenant",
+        valid_tenant,
+        "-o",
+        "json",
+    ]);
+    assert_eq!(code, MunioExitCode::Ok, "out={out} err={err}");
+    assert!(out.contains("\"log_present\":false"), "out={out}");
+
+    Ok(())
+}

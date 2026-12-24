@@ -115,6 +115,16 @@ pub(super) const fn authenticated_verification_mode(
     }
 }
 
+fn parse_non_nil_tenant_flag(raw: &str) -> Result<TenantId, String> {
+    let tenant = TenantId::parse(raw).map_err(|err| format!("invalid --tenant: {err}"))?;
+    if tenant.is_nil() {
+        return Err(String::from(
+            "invalid --tenant: tenant id must not be the nil UUID",
+        ));
+    }
+    Ok(tenant)
+}
+
 pub(super) fn handle_version<Out: Write, ErrOut: Write>(
     args: &[OsString],
     usage: &str,
@@ -960,16 +970,16 @@ pub(super) fn handle_anchor_status<Out: Write, ErrOut: Write>(
         );
     }
     let tenant = match tenant_raw {
-        Some(raw_t) => match TenantId::parse(&raw_t) {
+        Some(raw_t) => match parse_non_nil_tenant_flag(&raw_t) {
             Ok(t) => Some(t),
-            Err(err) => {
+            Err(msg) => {
                 return emit_cli_error(
                     output_format,
                     stdout,
                     stderr,
                     MunioExitCode::UsageError,
                     "invalid_tenant",
-                    &format!("invalid --tenant: {err}"),
+                    &msg,
                 );
             }
         },
@@ -1318,16 +1328,16 @@ pub(super) fn handle_anchor_inspect_log<Out: Write, ErrOut: Write>(
             "--tenant is required",
         );
     };
-    let tenant = match TenantId::parse(&raw_t) {
+    let tenant = match parse_non_nil_tenant_flag(&raw_t) {
         Ok(t) => t,
-        Err(err) => {
+        Err(msg) => {
             return emit_cli_error(
                 output_format,
                 stdout,
                 stderr,
                 MunioExitCode::UsageError,
                 "invalid_tenant",
-                &format!("invalid --tenant: {err}"),
+                &msg,
             );
         }
     };
@@ -1703,16 +1713,16 @@ pub(super) fn handle_anchor_verify_log<Out: Write, ErrOut: Write>(
             "either --high-water or --no-rollback-check is required",
         );
     }
-    let tenant = match TenantId::parse(&raw_t) {
+    let tenant = match parse_non_nil_tenant_flag(&raw_t) {
         Ok(t) => t,
-        Err(err) => {
+        Err(msg) => {
             return emit_cli_error(
                 output_format,
                 stdout,
                 stderr,
                 MunioExitCode::UsageError,
                 "invalid_tenant",
-                &format!("invalid --tenant: {err}"),
+                &msg,
             );
         }
     };
@@ -2552,16 +2562,16 @@ pub(super) fn handle_anchor_reconcile_pending_highwater<Out: Write, ErrOut: Writ
         );
     };
 
-    let tenant = match TenantId::parse(&raw_t) {
+    let tenant = match parse_non_nil_tenant_flag(&raw_t) {
         Ok(t) => t,
-        Err(err) => {
+        Err(msg) => {
             return emit_cli_error(
                 output_format,
                 stdout,
                 stderr,
                 MunioExitCode::UsageError,
                 "invalid_tenant",
-                &format!("invalid --tenant: {err}"),
+                &msg,
             );
         }
     };

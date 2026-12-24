@@ -205,6 +205,10 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   between read and admission fail closed instead of admitting stale signatures, and documented the
   atomic compare-and-ratchet contract on `LocalFloorIntentStore::ratchet_min_signing_key_set_epoch`
   and `SigningEpochFloorStore::ratchet_min_signing_epoch`.
+- **Early nil-tenant flag rejection (`munio-approver-app`):** Rejected the all-zero nil UUID in
+  `--tenant` before accessing anchor directories across `anchor status`, `anchor inspect-log`,
+  `anchor verify-log`, and `anchor reconcile-pending-highwater` via a shared flag parser,
+  returning `UsageError` (`invalid_tenant`) consistently on both existing and missing anchor paths.
 - Added thirteen bounded Kani formal verification harnesses for `munio-trust-anchor::codec`
   canonical wire framing, extended the `--all-features` Unix cross-target checks for
   `aarch64-unknown-linux-gnu` and `x86_64-unknown-freebsd` to cover `munio-trust-anchor` and
@@ -324,7 +328,7 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     `governance_separation_enforced=<bool>` and prefix-free `verification_mode` values
     `authenticated_governed_rollback_checked`, `authenticated_governed_without_rollback_check`,
     `authenticated_bootstrap_rollback_checked`, or `authenticated_bootstrap_without_rollback_check`,
-    reporting `(no rollback check)` when `--no-rollback-check` is passed, with distinct
+    reporting `rollback_unchecked` when `--no-rollback-check` is passed, with distinct
     `ApproverError::InvalidTrustConfig` / `invalid_trust_config` diagnostics and OS-native inline
     `--flag=value` support on Unix and Windows for leading-dash and non-UTF-8 path values), with strict principal separation,
     fail-closed non-empty excluded principals (unless explicitly opted in), interrupted
