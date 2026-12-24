@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use munio_contracts::digest::Sha256Digest;
@@ -16,6 +16,7 @@ use crate::graph::{
     evaluate_dynamic_group, evaluate_dynamic_group_with_clock, evaluate_saved_query,
     evaluate_saved_query_with_clock,
 };
+use crate::safety::evaluate_profile_safety_with_assertions;
 use crate::{
     ActionIntrusion, AdditionalSourcePolicy, AliasAttestationVerifier, AliasAuthority,
     AliasCollisionKey, AliasUniquenessScope, AmbiguityReason, AssetId, AssetLifecycleState,
@@ -25,7 +26,7 @@ use crate::{
     DeviceCriticality, DeviceSafetyProfile, DynamicGroup, ExecutionGateAttestation,
     ExternalIdAlias, FixedTrustedClock, FreshnessState, GroupPurpose, HardwareOsFacts,
     IdentityHistoryAction, InMemoryInventoryStore, InventoryDomainEventKind, InventoryError,
-    InventoryEvidenceSignature, InventoryRepository, InventorySnapshot,
+    InventoryEvidenceSignature, InventoryRepository, InventorySnapshot, InventoryVerifierContext,
     LifecycleReconciliationKind, LifecycleReconciliationRequest, MAX_ADDITIONAL_SOURCES,
     MAX_ADJUDICATION_TTL_SECS, MAX_ALIASES_PER_ASSET, MAX_ASSERTION_AGE_SECS,
     MAX_AUTHORIZED_ASSERTION_ISSUERS, MAX_AUTHORIZED_OVERRIDE_APPROVERS,
@@ -57,9 +58,9 @@ use crate::{
     VerifiedSafetyProfileAdjudication, VerifiedTenantSafetyAuthorityAdjudication,
     VirtualizationKind, VirtualizationLineage, build_inventory_evidence_record,
     canonical_safety_authorities_digest, criticality_change_requires_adjudication,
-    derive_inventory_evidence_record_id, evaluate_freshness, evaluate_profile_safety,
-    export_opengraph_json, import_opengraph_json, project_snapshot_to_ocsf,
-    safety_profile_update_requires_adjudication, safety_profile_update_requires_tenant_authority,
+    derive_inventory_evidence_record_id, evaluate_freshness, export_opengraph_json,
+    import_opengraph_json, project_snapshot_to_ocsf, safety_profile_update_requires_adjudication,
+    safety_profile_update_requires_tenant_authority,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -83,18 +84,19 @@ fn next_override_ids() -> (String, String) {
     )
 }
 
-struct AcceptingSafetyRequesterAuthenticator {
-    expected_prefix: &'static str,
-}
+struct TestSuiteVerifiers;
 
-impl SafetyRequesterAuthenticator for AcceptingSafetyRequesterAuthenticator {
-    fn authenticate_safety_requester(
+impl AliasAttestationVerifier for TestSuiteVerifiers {
+    fn verify_external_id_alias(
         &self,
         _tenant_id: &TenantId,
-        _principal: &PrincipalId,
+        _alias: &ExternalIdAlias,
         auth_evidence_ref: &str,
     ) -> Result<(), InventoryError> {
-        if auth_evidence_ref.starts_with(self.expected_prefix) {
+        if auth_evidence_ref == "enroll-alias-proof-alpha"
+            || auth_evidence_ref.starts_with("alias-sig-")
+            || auth_evidence_ref.starts_with("enroll-sig-")
+        {
             Ok(())
         } else {
             Err(InventoryError::UnauthenticatedIngest)
@@ -102,30 +104,125 @@ impl SafetyRequesterAuthenticator for AcceptingSafetyRequesterAuthenticator {
     }
 }
 
-struct RejectingSafetyRequesterAuthenticator;
+impl SnapshotAuthenticator for TestSuiteVerifiers {
+    fn authenticate_snapshot(
+        &self,
+        _snapshot: &InventorySnapshot,
+        auth_evidence_ref: &str,
+    ) -> Result<(), InventoryError> {
+        if auth_evidence_ref.starts_with("mtls-") {
+            Ok(())
+        } else {
+            Err(InventoryError::UnauthenticatedIngest)
+        }
+    }
+}
 
-impl SafetyRequesterAuthenticator for RejectingSafetyRequesterAuthenticator {
+impl SafetyProfileAdjudicationVerifier for TestSuiteVerifiers {
+    fn verify_safety_profile_adjudication(
+        &self,
+        _adjudication: &SafetyProfileAdjudication,
+        auth_evidence_ref: &str,
+    ) -> Result<(), InventoryError> {
+        if auth_evidence_ref.starts_with("safety-adjudication-sig-")
+            || auth_evidence_ref.starts_with("sig-")
+        {
+            Ok(())
+        } else {
+            Err(InventoryError::UnauthenticatedIngest)
+        }
+    }
+}
+
+impl TenantSafetyAuthorityAdjudicationVerifier for TestSuiteVerifiers {
+    fn verify_tenant_safety_authority_adjudication(
+        &self,
+        _adjudication: &TenantSafetyAuthorityAdjudication,
+        auth_evidence_ref: &str,
+    ) -> Result<(), InventoryError> {
+        if auth_evidence_ref.starts_with("safety-adjudication-sig-")
+            || auth_evidence_ref.starts_with("tenant-authority-sig-")
+            || auth_evidence_ref.starts_with("sig-")
+        {
+            Ok(())
+        } else {
+            Err(InventoryError::UnauthenticatedIngest)
+        }
+    }
+}
+
+impl QuarantineClearanceAdjudicationVerifier for TestSuiteVerifiers {
+    fn verify_quarantine_clearance_adjudication(
+        &self,
+        _adjudication: &QuarantineClearanceAdjudication,
+        auth_evidence_ref: &str,
+    ) -> Result<(), InventoryError> {
+        if auth_evidence_ref.starts_with("safety-adjudication-sig-")
+            || auth_evidence_ref.starts_with("sig-")
+        {
+            Ok(())
+        } else {
+            Err(InventoryError::UnauthenticatedIngest)
+        }
+    }
+}
+
+impl MergeAdjudicationVerifier for TestSuiteVerifiers {
+    fn verify_merge_adjudication(
+        &self,
+        _adjudication: &MergeAdjudication,
+        auth_evidence_ref: &str,
+    ) -> Result<(), InventoryError> {
+        if auth_evidence_ref.starts_with("safety-adjudication-sig-")
+            || auth_evidence_ref.starts_with("sig-")
+        {
+            Ok(())
+        } else {
+            Err(InventoryError::UnauthenticatedIngest)
+        }
+    }
+}
+
+impl SafetyAssertionClearanceAdjudicationVerifier for TestSuiteVerifiers {
+    fn verify_safety_assertion_clearance_adjudication(
+        &self,
+        _adjudication: &SafetyAssertionClearanceAdjudication,
+        auth_evidence_ref: &str,
+    ) -> Result<(), InventoryError> {
+        if auth_evidence_ref.starts_with("safety-adjudication-sig-")
+            || auth_evidence_ref.starts_with("sig-")
+        {
+            Ok(())
+        } else {
+            Err(InventoryError::UnauthenticatedIngest)
+        }
+    }
+}
+
+impl SafetyRequesterAuthenticator for TestSuiteVerifiers {
     fn authenticate_safety_requester(
         &self,
         _tenant_id: &TenantId,
         _principal: &PrincipalId,
-        _auth_evidence_ref: &str,
+        auth_evidence_ref: &str,
     ) -> Result<(), InventoryError> {
-        Err(InventoryError::UnauthenticatedIngest)
+        if auth_evidence_ref.starts_with("requester-session-")
+            || auth_evidence_ref.starts_with("req-")
+        {
+            Ok(())
+        } else {
+            Err(InventoryError::UnauthenticatedIngest)
+        }
     }
 }
 
-struct AcceptingSafetyGateAttestationVerifier {
-    expected_prefix: &'static str,
-}
-
-impl SafetyGateAttestationVerifier for AcceptingSafetyGateAttestationVerifier {
+impl SafetyGateAttestationVerifier for TestSuiteVerifiers {
     fn verify_execution_gates(
         &self,
         _attestation: &ExecutionGateAttestation,
         auth_evidence_ref: &str,
     ) -> Result<(), InventoryError> {
-        if auth_evidence_ref.starts_with(self.expected_prefix) {
+        if auth_evidence_ref.starts_with("gate-") {
             Ok(())
         } else {
             Err(InventoryError::UnauthenticatedIngest)
@@ -137,7 +234,7 @@ impl SafetyGateAttestationVerifier for AcceptingSafetyGateAttestationVerifier {
         _attestation: &RedundancyReservationAttestation,
         auth_evidence_ref: &str,
     ) -> Result<(), InventoryError> {
-        if auth_evidence_ref.starts_with(self.expected_prefix) {
+        if auth_evidence_ref.starts_with("gate-") {
             Ok(())
         } else {
             Err(InventoryError::UnauthenticatedIngest)
@@ -145,38 +242,68 @@ impl SafetyGateAttestationVerifier for AcceptingSafetyGateAttestationVerifier {
     }
 }
 
-struct RejectingSafetyGateAttestationVerifier;
-
-impl SafetyGateAttestationVerifier for RejectingSafetyGateAttestationVerifier {
-    fn verify_execution_gates(
+impl SafetyAttestationVerifier for TestSuiteVerifiers {
+    fn verify_safety_assertion(
         &self,
-        _attestation: &ExecutionGateAttestation,
-        _auth_evidence_ref: &str,
+        _assertion: &SafetyAssertion,
+        auth_evidence_ref: &str,
     ) -> Result<(), InventoryError> {
-        Err(InventoryError::UnauthenticatedIngest)
+        if auth_evidence_ref.starts_with("sig-") {
+            Ok(())
+        } else {
+            Err(InventoryError::UnauthenticatedIngest)
+        }
     }
 
-    fn verify_redundancy_reservation(
+    fn verify_safety_override(
         &self,
-        _attestation: &RedundancyReservationAttestation,
-        _auth_evidence_ref: &str,
+        _override_grant: &SafetyOverride,
+        auth_evidence_ref: &str,
     ) -> Result<(), InventoryError> {
-        Err(InventoryError::UnauthenticatedIngest)
+        if auth_evidence_ref.starts_with("sig-") {
+            Ok(())
+        } else {
+            Err(InventoryError::UnauthenticatedIngest)
+        }
     }
+}
+
+fn build_test_verifier_context() -> InventoryVerifierContext {
+    let v = Arc::new(TestSuiteVerifiers);
+    InventoryVerifierContext::builder()
+        .with_alias_verifier(v.clone())
+        .with_snapshot_authenticator(v.clone())
+        .with_safety_profile_adjudication_verifier(v.clone())
+        .with_tenant_safety_authority_adjudication_verifier(v.clone())
+        .with_quarantine_clearance_adjudication_verifier(v.clone())
+        .with_merge_adjudication_verifier(v.clone())
+        .with_safety_assertion_clearance_adjudication_verifier(v.clone())
+        .with_safety_requester_authenticator(v.clone())
+        .with_safety_gate_verifier(v.clone())
+        .with_safety_attestation_verifier(v)
+        .build()
+}
+
+static TEST_VERIFIER_CONTEXT: LazyLock<InventoryVerifierContext> =
+    LazyLock::new(build_test_verifier_context);
+
+fn test_verifier_context() -> InventoryVerifierContext {
+    TEST_VERIFIER_CONTEXT.clone()
+}
+
+fn fail_closed_verifiers() -> InventoryVerifierContext {
+    InventoryVerifierContext::fail_closed()
 }
 
 fn auth_requester_principal(
     tenant_id: &TenantId,
     principal_id: PrincipalId,
 ) -> Result<AuthenticatedRequester, Box<dyn std::error::Error>> {
-    let authenticator = AcceptingSafetyRequesterAuthenticator {
-        expected_prefix: "requester-session-",
-    };
     Ok(AuthenticatedRequester::authenticate(
         tenant_id.clone(),
         principal_id,
         "requester-session-01",
-        &authenticator,
+        &TEST_VERIFIER_CONTEXT,
     )?)
 }
 
@@ -187,9 +314,6 @@ fn valid_execution_gates(
     action_id: &str,
     now_unix: u64,
 ) -> Result<VerifiedExecutionGates, Box<dyn std::error::Error>> {
-    let verifier = AcceptingSafetyGateAttestationVerifier {
-        expected_prefix: "gate-witness-",
-    };
     Ok(VerifiedExecutionGates::verify(
         ExecutionGateAttestation {
             tenant_id: tenant_id.clone(),
@@ -200,7 +324,7 @@ fn valid_execution_gates(
             expires_at_unix: now_unix + 300,
         },
         "gate-witness-exec-01",
-        &verifier,
+        &TEST_VERIFIER_CONTEXT,
     )?)
 }
 
@@ -210,9 +334,6 @@ fn valid_redundancy_reservation(
     action_id: &str,
     now_unix: u64,
 ) -> Result<VerifiedRedundancyReservation, Box<dyn std::error::Error>> {
-    let verifier = AcceptingSafetyGateAttestationVerifier {
-        expected_prefix: "gate-witness-",
-    };
     Ok(VerifiedRedundancyReservation::verify(
         RedundancyReservationAttestation {
             tenant_id: tenant_id.clone(),
@@ -224,7 +345,7 @@ fn valid_redundancy_reservation(
             expires_at_unix: now_unix + 300,
         },
         "gate-witness-resv-01",
-        &verifier,
+        &TEST_VERIFIER_CONTEXT,
     )?)
 }
 
@@ -237,166 +358,12 @@ fn clocked_store(now_unix: u64) -> (Arc<FixedTrustedClock>, InMemoryInventorySto
     let root_set = PrincipalId::parse("platform-root@hospital.example")
         .into_iter()
         .collect::<BTreeSet<_>>();
-    let store = InMemoryInventoryStore::with_bootstrap_authorities(clock.clone(), root_set);
+    let store = InMemoryInventoryStore::with_bootstrap_authorities(
+        clock.clone(),
+        root_set,
+        test_verifier_context(),
+    );
     (clock, store)
-}
-
-struct AcceptingSnapshotAuthenticator {
-    expected_ref: &'static str,
-}
-
-impl SnapshotAuthenticator for AcceptingSnapshotAuthenticator {
-    fn authenticate_snapshot(
-        &self,
-        _snapshot: &InventorySnapshot,
-        auth_evidence_ref: &str,
-    ) -> Result<(), InventoryError> {
-        if auth_evidence_ref == self.expected_ref {
-            Ok(())
-        } else {
-            Err(InventoryError::UnauthenticatedIngest)
-        }
-    }
-}
-
-struct RejectingSnapshotAuthenticator;
-
-impl SnapshotAuthenticator for RejectingSnapshotAuthenticator {
-    fn authenticate_snapshot(
-        &self,
-        _snapshot: &InventorySnapshot,
-        _auth_evidence_ref: &str,
-    ) -> Result<(), InventoryError> {
-        Err(InventoryError::UnauthenticatedIngest)
-    }
-}
-
-struct AcceptingSafetyProfileAdjudicationVerifier {
-    expected_ref: &'static str,
-}
-
-impl SafetyProfileAdjudicationVerifier for AcceptingSafetyProfileAdjudicationVerifier {
-    fn verify_safety_profile_adjudication(
-        &self,
-        _adjudication: &SafetyProfileAdjudication,
-        auth_evidence_ref: &str,
-    ) -> Result<(), InventoryError> {
-        if auth_evidence_ref.starts_with(self.expected_ref) {
-            Ok(())
-        } else {
-            Err(InventoryError::UnauthenticatedIngest)
-        }
-    }
-}
-
-struct RejectingSafetyProfileAdjudicationVerifier;
-
-impl SafetyProfileAdjudicationVerifier for RejectingSafetyProfileAdjudicationVerifier {
-    fn verify_safety_profile_adjudication(
-        &self,
-        _adjudication: &SafetyProfileAdjudication,
-        _auth_evidence_ref: &str,
-    ) -> Result<(), InventoryError> {
-        Err(InventoryError::UnauthenticatedIngest)
-    }
-}
-
-struct AcceptingTenantSafetyAuthorityAdjudicationVerifier {
-    expected_prefix: &'static str,
-}
-
-impl TenantSafetyAuthorityAdjudicationVerifier
-    for AcceptingTenantSafetyAuthorityAdjudicationVerifier
-{
-    fn verify_tenant_safety_authority_adjudication(
-        &self,
-        _adjudication: &TenantSafetyAuthorityAdjudication,
-        auth_evidence_ref: &str,
-    ) -> Result<(), InventoryError> {
-        if auth_evidence_ref.starts_with(self.expected_prefix) {
-            Ok(())
-        } else {
-            Err(InventoryError::UnauthenticatedIngest)
-        }
-    }
-}
-
-struct RejectingTenantSafetyAuthorityAdjudicationVerifier;
-
-impl TenantSafetyAuthorityAdjudicationVerifier
-    for RejectingTenantSafetyAuthorityAdjudicationVerifier
-{
-    fn verify_tenant_safety_authority_adjudication(
-        &self,
-        _adjudication: &TenantSafetyAuthorityAdjudication,
-        _auth_evidence_ref: &str,
-    ) -> Result<(), InventoryError> {
-        Err(InventoryError::UnauthenticatedIngest)
-    }
-}
-
-struct AcceptingQuarantineClearanceAdjudicationVerifier {
-    expected_prefix: &'static str,
-}
-
-impl QuarantineClearanceAdjudicationVerifier for AcceptingQuarantineClearanceAdjudicationVerifier {
-    fn verify_quarantine_clearance_adjudication(
-        &self,
-        _adjudication: &QuarantineClearanceAdjudication,
-        auth_evidence_ref: &str,
-    ) -> Result<(), InventoryError> {
-        if auth_evidence_ref.starts_with(self.expected_prefix) {
-            Ok(())
-        } else {
-            Err(InventoryError::UnauthenticatedIngest)
-        }
-    }
-}
-
-struct RejectingQuarantineClearanceAdjudicationVerifier;
-
-impl QuarantineClearanceAdjudicationVerifier for RejectingQuarantineClearanceAdjudicationVerifier {
-    fn verify_quarantine_clearance_adjudication(
-        &self,
-        _adjudication: &QuarantineClearanceAdjudication,
-        _auth_evidence_ref: &str,
-    ) -> Result<(), InventoryError> {
-        Err(InventoryError::UnauthenticatedIngest)
-    }
-}
-
-struct AcceptingSafetyAssertionClearanceAdjudicationVerifier {
-    expected_prefix: &'static str,
-}
-
-impl SafetyAssertionClearanceAdjudicationVerifier
-    for AcceptingSafetyAssertionClearanceAdjudicationVerifier
-{
-    fn verify_safety_assertion_clearance_adjudication(
-        &self,
-        _adjudication: &SafetyAssertionClearanceAdjudication,
-        auth_evidence_ref: &str,
-    ) -> Result<(), InventoryError> {
-        if auth_evidence_ref.starts_with(self.expected_prefix) {
-            Ok(())
-        } else {
-            Err(InventoryError::UnauthenticatedIngest)
-        }
-    }
-}
-
-struct RejectingSafetyAssertionClearanceAdjudicationVerifier;
-
-impl SafetyAssertionClearanceAdjudicationVerifier
-    for RejectingSafetyAssertionClearanceAdjudicationVerifier
-{
-    fn verify_safety_assertion_clearance_adjudication(
-        &self,
-        _adjudication: &SafetyAssertionClearanceAdjudication,
-        _auth_evidence_ref: &str,
-    ) -> Result<(), InventoryError> {
-        Err(InventoryError::UnauthenticatedIngest)
-    }
 }
 
 #[expect(
@@ -417,9 +384,6 @@ fn verify_safety_assertion_clearance_adjudication(
     now_unix: u64,
 ) -> Result<VerifiedSafetyAssertionClearanceAdjudication, Box<dyn std::error::Error>> {
     let (approval_id, sig_ref) = next_adj_ids();
-    let verifier = AcceptingSafetyAssertionClearanceAdjudicationVerifier {
-        expected_prefix: "safety-adjudication-sig-",
-    };
     let adj = SafetyAssertionClearanceAdjudication {
         tenant_id: tenant_id.clone(),
         asset_id: asset_id.clone(),
@@ -437,7 +401,9 @@ fn verify_safety_assertion_clearance_adjudication(
         justification: justification.to_owned(),
     };
     Ok(VerifiedSafetyAssertionClearanceAdjudication::verify(
-        adj, &sig_ref, &verifier,
+        adj,
+        &sig_ref,
+        &TEST_VERIFIER_CONTEXT,
     )?)
 }
 
@@ -448,36 +414,6 @@ fn additional_source_policy(
     AdditionalSourcePolicy {
         authorized_issuers: issuers.into_iter().collect(),
         permitted_properties: properties.into_iter().collect(),
-    }
-}
-
-struct AcceptingMergeAdjudicationVerifier {
-    expected_prefix: &'static str,
-}
-
-impl MergeAdjudicationVerifier for AcceptingMergeAdjudicationVerifier {
-    fn verify_merge_adjudication(
-        &self,
-        _adjudication: &MergeAdjudication,
-        auth_evidence_ref: &str,
-    ) -> Result<(), InventoryError> {
-        if auth_evidence_ref.starts_with(self.expected_prefix) {
-            Ok(())
-        } else {
-            Err(InventoryError::UnauthenticatedIngest)
-        }
-    }
-}
-
-struct RejectingMergeAdjudicationVerifier;
-
-impl MergeAdjudicationVerifier for RejectingMergeAdjudicationVerifier {
-    fn verify_merge_adjudication(
-        &self,
-        _adjudication: &MergeAdjudication,
-        _auth_evidence_ref: &str,
-    ) -> Result<(), InventoryError> {
-        Err(InventoryError::UnauthenticatedIngest)
     }
 }
 
@@ -497,9 +433,6 @@ fn verify_merge_adjudication(
     now_unix: u64,
 ) -> Result<VerifiedMergeAdjudication, Box<dyn std::error::Error>> {
     let (approval_id, sig_ref) = next_adj_ids();
-    let verifier = AcceptingMergeAdjudicationVerifier {
-        expected_prefix: "safety-adjudication-sig-",
-    };
     let adj = MergeAdjudication {
         tenant_id: tenant_id.clone(),
         survivor_asset_id: survivor_asset_id.clone(),
@@ -513,7 +446,11 @@ fn verify_merge_adjudication(
         expires_at_unix: now_unix + 300,
         justification: justification.to_owned(),
     };
-    Ok(VerifiedMergeAdjudication::verify(adj, &sig_ref, &verifier)?)
+    Ok(VerifiedMergeAdjudication::verify(
+        adj,
+        &sig_ref,
+        &TEST_VERIFIER_CONTEXT,
+    )?)
 }
 
 fn verify_quarantine_clearance_adjudication(
@@ -526,9 +463,6 @@ fn verify_quarantine_clearance_adjudication(
     now_unix: u64,
 ) -> Result<VerifiedQuarantineClearanceAdjudication, Box<dyn std::error::Error>> {
     let (approval_id, sig_ref) = next_adj_ids();
-    let verifier = AcceptingQuarantineClearanceAdjudicationVerifier {
-        expected_prefix: "safety-adjudication-sig-",
-    };
     let adj = QuarantineClearanceAdjudication {
         tenant_id: tenant_id.clone(),
         asset_id: asset_id.clone(),
@@ -541,7 +475,9 @@ fn verify_quarantine_clearance_adjudication(
         justification: justification.to_owned(),
     };
     Ok(VerifiedQuarantineClearanceAdjudication::verify(
-        adj, &sig_ref, &verifier,
+        adj,
+        &sig_ref,
+        &TEST_VERIFIER_CONTEXT,
     )?)
 }
 
@@ -579,9 +515,7 @@ fn clear_quarantine_adjudicated(
         tenant_id.clone(),
         actor.clone(),
         "requester-session-01",
-        &AcceptingSafetyRequesterAuthenticator {
-            expected_prefix: "requester-session-",
-        },
+        &TEST_VERIFIER_CONTEXT,
     )?;
     let adjudication = verify_quarantine_clearance_adjudication(
         tenant_id,
@@ -645,9 +579,6 @@ fn verify_authority_adjudication(
     let current = store.tenant_safety_authorities(tenant_id)?;
     let prev_rev = store.tenant_safety_authorities_revision(tenant_id)?;
     let (approval_id, sig_ref) = next_adj_ids();
-    let verifier = AcceptingTenantSafetyAuthorityAdjudicationVerifier {
-        expected_prefix: "safety-adjudication-sig-",
-    };
     let adj = TenantSafetyAuthorityAdjudication {
         tenant_id: tenant_id.clone(),
         approval_id,
@@ -664,7 +595,9 @@ fn verify_authority_adjudication(
         justification: justification.to_owned(),
     };
     Ok(VerifiedTenantSafetyAuthorityAdjudication::verify(
-        adj, &sig_ref, &verifier,
+        adj,
+        &sig_ref,
+        &TEST_VERIFIER_CONTEXT,
     )?)
 }
 
@@ -717,9 +650,6 @@ fn verify_profile_adjudication_for_store(
         .map(DeviceSafetyProfile::canonical_digest)
         .transpose()?;
     let (approval_id, sig_ref) = next_adj_ids();
-    let verifier = AcceptingSafetyProfileAdjudicationVerifier {
-        expected_ref: "safety-adjudication-sig-",
-    };
     let adjudication = SafetyProfileAdjudication {
         tenant_id: reconciled_profile.tenant_id.clone(),
         asset_id: target_asset_id,
@@ -738,7 +668,7 @@ fn verify_profile_adjudication_for_store(
     Ok(VerifiedSafetyProfileAdjudication::verify(
         adjudication,
         &sig_ref,
-        &verifier,
+        &TEST_VERIFIER_CONTEXT,
     )?)
 }
 
@@ -761,66 +691,13 @@ fn verify_profile_adjudication(
     )
 }
 
-struct AcceptingSafetyAttestationVerifier {
-    expected_ref: &'static str,
-}
-
-impl SafetyAttestationVerifier for AcceptingSafetyAttestationVerifier {
-    fn verify_safety_assertion(
-        &self,
-        _assertion: &SafetyAssertion,
-        auth_evidence_ref: &str,
-    ) -> Result<(), InventoryError> {
-        if auth_evidence_ref == self.expected_ref {
-            Ok(())
-        } else {
-            Err(InventoryError::UnauthenticatedIngest)
-        }
-    }
-
-    fn verify_safety_override(
-        &self,
-        _override_grant: &SafetyOverride,
-        auth_evidence_ref: &str,
-    ) -> Result<(), InventoryError> {
-        if auth_evidence_ref.starts_with(self.expected_ref) {
-            Ok(())
-        } else {
-            Err(InventoryError::UnauthenticatedIngest)
-        }
-    }
-}
-
-struct RejectingSafetyAttestationVerifier;
-
-impl SafetyAttestationVerifier for RejectingSafetyAttestationVerifier {
-    fn verify_safety_assertion(
-        &self,
-        _assertion: &SafetyAssertion,
-        _auth_evidence_ref: &str,
-    ) -> Result<(), InventoryError> {
-        Err(InventoryError::UnauthenticatedIngest)
-    }
-
-    fn verify_safety_override(
-        &self,
-        _override_grant: &SafetyOverride,
-        _auth_evidence_ref: &str,
-    ) -> Result<(), InventoryError> {
-        Err(InventoryError::UnauthenticatedIngest)
-    }
-}
-
 fn verify_test_assertion(
     assertion: SafetyAssertion,
 ) -> Result<VerifiedSafetyAssertion, Box<dyn std::error::Error>> {
-    let verifier = AcceptingSafetyAttestationVerifier {
-        expected_ref: "sig-safety-assertion-01",
-    };
     Ok(VerifiedSafetyAssertion::verify(
         assertion,
         "sig-safety-assertion-01",
-        &verifier,
+        &TEST_VERIFIER_CONTEXT,
     )?)
 }
 
@@ -828,13 +705,10 @@ fn verify_test_override(
     override_grant: SafetyOverride,
 ) -> Result<VerifiedSafetyOverride, Box<dyn std::error::Error>> {
     let (_id, sig_ref) = next_override_ids();
-    let verifier = AcceptingSafetyAttestationVerifier {
-        expected_ref: "sig-safety-override-",
-    };
     Ok(VerifiedSafetyOverride::verify(
         override_grant,
         sig_ref,
-        &verifier,
+        &TEST_VERIFIER_CONTEXT,
     )?)
 }
 
@@ -901,38 +775,6 @@ fn principal(raw: &str) -> Result<PrincipalId, Box<dyn std::error::Error>> {
     Ok(PrincipalId::parse(raw)?)
 }
 
-struct AcceptingAliasAttestationVerifier {
-    expected_ref: &'static str,
-}
-
-impl AliasAttestationVerifier for AcceptingAliasAttestationVerifier {
-    fn verify_external_id_alias(
-        &self,
-        _tenant_id: &TenantId,
-        _alias: &ExternalIdAlias,
-        auth_evidence_ref: &str,
-    ) -> Result<(), InventoryError> {
-        if auth_evidence_ref == self.expected_ref {
-            Ok(())
-        } else {
-            Err(InventoryError::UnauthenticatedIngest)
-        }
-    }
-}
-
-struct RejectingAliasAttestationVerifier;
-
-impl AliasAttestationVerifier for RejectingAliasAttestationVerifier {
-    fn verify_external_id_alias(
-        &self,
-        _tenant_id: &TenantId,
-        _alias: &ExternalIdAlias,
-        _auth_evidence_ref: &str,
-    ) -> Result<(), InventoryError> {
-        Err(InventoryError::UnauthenticatedIngest)
-    }
-}
-
 fn raw_auth_alias(value: &str, from: u64, until: Option<u64>) -> ExternalIdAlias {
     ExternalIdAlias {
         issuer: "munio-ca".to_owned(),
@@ -967,14 +809,11 @@ fn auth_alias_for(
     from: u64,
     until: Option<u64>,
 ) -> Result<VerifiedExternalIdAlias, Box<dyn std::error::Error>> {
-    let verifier = AcceptingAliasAttestationVerifier {
-        expected_ref: "enroll-alias-proof-alpha",
-    };
     Ok(VerifiedExternalIdAlias::verify_authoritative(
         tenant_id,
         raw_auth_alias(value, from, until),
         "enroll-alias-proof-alpha",
-        &verifier,
+        &TEST_VERIFIER_CONTEXT,
     )?)
 }
 
@@ -1104,15 +943,12 @@ fn auth_snapshot(
     snapshot: InventorySnapshot,
 ) -> Result<AuthenticatedSnapshot, Box<dyn std::error::Error>> {
     let now_unix = snapshot.collected_at_unix;
-    let authenticator = AcceptingSnapshotAuthenticator {
-        expected_ref: "mtls-test-session",
-    };
     Ok(AuthenticatedSnapshot::authenticate_at(
         snapshot,
         SnapshotAuthStatus::Verified {
             auth_evidence_ref: "mtls-test-session".to_owned(),
         },
-        &authenticator,
+        &TEST_VERIFIER_CONTEXT,
         now_unix,
     )?)
 }

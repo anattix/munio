@@ -22,7 +22,7 @@ fn opengraph_roundtrip_saved_queries_and_dynamic_group_campaign_exclusion() -> T
             display_name: name.to_owned(),
             hostname: Some(format!("{name}.hospital.example")),
             aliases: vec![auth_alias(&format!("cert-{name}"), now - 1000, None)?],
-            actor: owner.clone(),
+            actor: auth_requester_principal(&t, owner.clone())?,
             observed_at_unix: now - 100,
         })?;
         let snap = sample_snapshot(
@@ -487,7 +487,7 @@ fn graph_strict_schema_predicate_nodes_top_k_and_wall_clock_governors() -> TestR
             display_name: name.to_owned(),
             hostname: None,
             aliases: vec![auth_alias(&format!("cert-{name}"), now, None)?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             observed_at_unix: now,
         })?;
     }
@@ -748,7 +748,7 @@ fn paginated_opengraph_software_set_invariance_and_store_hardening() -> TestResu
             SnapshotAuthStatus::Verified {
                 auth_evidence_ref: "forged-ref".to_owned(),
             },
-            &RejectingSnapshotAuthenticator,
+            &fail_closed_verifiers(),
             1_797_069_600,
         ),
         Err(InventoryError::UnauthenticatedIngest)
@@ -813,7 +813,7 @@ fn paginated_opengraph_software_set_invariance_and_store_hardening() -> TestResu
             display_name: format!("Host-{idx:04}"),
             hostname: None,
             aliases: vec![auth_alias(&format!("cert-scale-{idx:04}"), now - 10, None)?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             observed_at_unix: now,
         })?;
     }
@@ -908,12 +908,12 @@ fn paginated_opengraph_software_set_invariance_and_store_hardening() -> TestResu
         let aid = AssetId::parse(&format!("20000000-0000-4000-8000-{idx:012x}"))?;
         let alias = auth_alias_for(&tid, "c", now, None)?;
         multi_store.correlate_or_register_asset(AssetObservationRequest {
-            tenant_id: tid,
+            tenant_id: tid.clone(),
             proposed_asset_id: aid,
             display_name: "T".to_owned(),
             hostname: None,
             aliases: vec![alias],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&tid, actor.clone())?,
             observed_at_unix: now,
         })?;
     }
@@ -922,12 +922,12 @@ fn paginated_opengraph_software_set_invariance_and_store_hardening() -> TestResu
     let over_alias = auth_alias_for(&over_tid, "c", now, None)?;
     assert!(matches!(
         multi_store.correlate_or_register_asset(AssetObservationRequest {
-            tenant_id: over_tid,
+            tenant_id: over_tid.clone(),
             proposed_asset_id: over_aid,
             display_name: "Over".to_owned(),
             hostname: None,
             aliases: vec![over_alias],
-            actor,
+            actor: auth_requester_principal(&over_tid, actor)?,
             observed_at_unix: now,
         }),
         Err(InventoryError::LimitExceeded {
@@ -983,7 +983,7 @@ fn opengraph_page_edge_cases_split_live_peer_quarantine_and_source_rel_queries()
         display_name: "Source-Asset".to_owned(),
         hostname: Some("src.example".to_owned()),
         aliases: vec![keep_alias, delayed_shared.clone()],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now,
     })?;
     let no_rel_page = store.export_tenant_opengraph_page(
@@ -1023,7 +1023,7 @@ fn opengraph_page_edge_cases_split_live_peer_quarantine_and_source_rel_queries()
             display_name: "Peer-Asset".to_owned(),
             hostname: None,
             aliases: vec![peer_shared],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             observed_at_unix: now,
         }),
         Err(InventoryError::AdjudicationConflict(_))
@@ -1124,7 +1124,7 @@ fn public_controlled_clock_evaluators_enforce_deterministic_wall_clock_budgets()
         display_name: "Clocked Host".to_owned(),
         hostname: Some("clocked.hospital.example".to_owned()),
         aliases: vec![auth_alias("cert-clocked", now - 10, None)?],
-        actor,
+        actor: auth_requester_principal(&t, actor)?,
         observed_at_unix: now,
     })?;
     let _ = store.drain_outbox(&t)?;
@@ -1214,7 +1214,7 @@ fn query_outbox_isolation_incremental_rel_index_and_merge_edge_rewrite() -> Test
             display_name: name.to_owned(),
             hostname: Some(name.to_owned()),
             aliases: vec![auth_alias_for(&t, name, now - 60, None)?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             observed_at_unix: now,
         })?;
     }
@@ -1323,7 +1323,7 @@ fn query_outbox_isolation_incremental_rel_index_and_merge_edge_rewrite() -> Test
         display_name: "unstarved".to_owned(),
         hostname: Some("unstarved.hospital.example".to_owned()),
         aliases: vec![auth_alias_for(&t, "ek-unstarved", now, None)?],
-        actor,
+        actor: auth_requester_principal(&t, actor)?,
         observed_at_unix: now + 10,
     })?;
     let drained = store.drain_outbox(&t)?;
@@ -1355,7 +1355,7 @@ fn zero_match_wall_clock_budget_and_long_snapshot_evidence_id_and_alias_overlap(
         display_name: "win-1".to_owned(),
         hostname: Some("win-1.hospital.example".to_owned()),
         aliases: vec![make_windowed_alias(now - 500, now - 100)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now - 200,
     })?;
     // Observed after a1's alias window [now - 500, now - 100) expired so it cannot correlate
@@ -1368,7 +1368,7 @@ fn zero_match_wall_clock_budget_and_long_snapshot_evidence_id_and_alias_overlap(
             display_name: "win-2".to_owned(),
             hostname: Some("win-2.hospital.example".to_owned()),
             aliases: vec![make_windowed_alias(now - 200, now)?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             observed_at_unix: now - 50,
         }),
         Err(InventoryError::AdjudicationConflict(_))
@@ -1382,7 +1382,7 @@ fn zero_match_wall_clock_budget_and_long_snapshot_evidence_id_and_alias_overlap(
         display_name: "win-2".to_owned(),
         hostname: Some("win-2.hospital.example".to_owned()),
         aliases: vec![make_windowed_alias(now - 100, now + 10)?],
-        actor,
+        actor: auth_requester_principal(&t, actor)?,
         observed_at_unix: now,
     })?;
 
@@ -1504,7 +1504,7 @@ fn empty_compound_query_predicates_fail_closed() -> TestResult {
         display_name: "pred-host".to_owned(),
         hostname: None,
         aliases: vec![auth_alias_for(&t, "ek-pred-host", now - 60, None)?],
-        actor,
+        actor: auth_requester_principal(&t, actor)?,
         observed_at_unix: now,
     })?;
     let view_stored = store
@@ -1584,7 +1584,7 @@ fn query_and_dynamic_group_wall_clock_governor_enforces_empty_final_and_diff_bou
         display_name: "clock-host-1".to_owned(),
         hostname: None,
         aliases: vec![auth_alias_for(&t, "ek-clock-1", now - 60, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now,
     })?;
     let view1_stored = store

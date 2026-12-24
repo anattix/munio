@@ -52,6 +52,7 @@ use crate::snapshot::{
     MAX_SNAPSHOT_CLOCK_SKEW_SECS, MAX_SNAPSHOT_HISTORY_PER_ASSET, build_inventory_evidence_record,
     project_snapshot_to_ocsf,
 };
+use crate::verifier::{InventoryVerifierContext, VerifierContextId};
 
 /// Maximum number of distinct tenants permitted in the in-memory store.
 pub const MAX_TENANTS: usize = 1_024;
@@ -343,8 +344,9 @@ pub struct AssetObservationRequest {
     pub hostname: Option<String>,
     /// Boundary-validated issuer-qualified identity aliases observed for this asset.
     pub aliases: Vec<VerifiedExternalIdAlias>,
-    /// Principal submitting or attesting the observation.
-    pub actor: PrincipalId,
+    /// Cryptographically authenticated principal submitting or attesting the observation
+    /// (tenant must match `tenant_id`).
+    pub actor: AuthenticatedRequester,
     /// Observation timestamp (Unix seconds).
     pub observed_at_unix: u64,
 }
@@ -2384,57 +2386,85 @@ pub struct InMemoryInventoryStore {
     tenants: BTreeMap<TenantId, TenantInventoryState>,
     clock: Arc<dyn TrustedInventoryClock>,
     platform_bootstrap_authorities: BTreeSet<PrincipalId>,
-}
-
-impl Default for InMemoryInventoryStore {
-    fn default() -> Self {
-        Self::with_clock(Arc::new(SystemTrustedClock))
-    }
+    verifier_context: InventoryVerifierContext,
 }
 
 impl InMemoryInventoryStore {
-    /// Create an empty in-memory inventory store backed by [`SystemTrustedClock`] with an empty
-    /// platform bootstrap authority set (initial tenant safety authority bootstrap fails closed
-    /// until configured via [`Self::new_with_bootstrap_authorities`] or
-    /// [`Self::with_bootstrap_authorities`]).
+    /// Create an empty in-memory inventory store backed by [`SystemTrustedClock`] and a
+    /// composition-root [`InventoryVerifierContext`] with an empty platform bootstrap authority
+    /// set (initial tenant safety authority bootstrap fails closed until configured via
+    /// [`Self::new_with_bootstrap_authorities`] or [`Self::with_bootstrap_authorities`]).
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(verifier_context: InventoryVerifierContext) -> Self {
+        Self::with_clock(Arc::new(SystemTrustedClock), verifier_context)
     }
 
     /// Create an empty in-memory inventory store backed by an explicit [`TrustedInventoryClock`]
-    /// with an empty platform bootstrap authority set.
+    /// and a composition-root [`InventoryVerifierContext`] with an empty platform bootstrap
+    /// authority set.
     #[must_use]
-    pub fn with_clock(clock: Arc<dyn TrustedInventoryClock>) -> Self {
-        Self::with_bootstrap_authorities(clock, BTreeSet::new())
+    pub fn with_clock(
+        clock: Arc<dyn TrustedInventoryClock>,
+        verifier_context: InventoryVerifierContext,
+    ) -> Self {
+        Self::with_bootstrap_authorities(clock, BTreeSet::new(), verifier_context)
     }
 
-    /// Create an empty in-memory inventory store backed by [`SystemTrustedClock`] and an
+    /// Create an empty in-memory inventory store backed by [`SystemTrustedClock`], an
     /// out-of-band set of platform bootstrap authorities authorized to sign initial tenant safety
-    /// authority sets.
+    /// authority sets, and a composition-root [`InventoryVerifierContext`].
     #[must_use]
     pub fn new_with_bootstrap_authorities(
         platform_bootstrap_authorities: BTreeSet<PrincipalId>,
+        verifier_context: InventoryVerifierContext,
     ) -> Self {
         Self::with_bootstrap_authorities(
             Arc::new(SystemTrustedClock),
             platform_bootstrap_authorities,
+            verifier_context,
         )
     }
 
-    /// Create an empty in-memory inventory store backed by an explicit [`TrustedInventoryClock`]
-    /// and an out-of-band set of platform bootstrap authorities authorized to sign initial tenant
-    /// safety authority sets.
+    /// Create an empty in-memory inventory store backed by an explicit [`TrustedInventoryClock`],
+    /// an out-of-band set of platform bootstrap authorities authorized to sign initial tenant
+    /// safety authority sets, and a composition-root [`InventoryVerifierContext`].
     #[must_use]
     pub fn with_bootstrap_authorities(
         clock: Arc<dyn TrustedInventoryClock>,
         platform_bootstrap_authorities: BTreeSet<PrincipalId>,
+        verifier_context: InventoryVerifierContext,
     ) -> Self {
         Self {
             tenants: BTreeMap::new(),
             clock,
             platform_bootstrap_authorities,
+            verifier_context,
         }
+    }
+
+    /// Return the composition-root [`InventoryVerifierContext`] bound to this store.
+    #[must_use]
+    pub const fn verifier_context(&self) -> &InventoryVerifierContext {
+        &self.verifier_context
+    }
+
+    fn require_verifier_context(&self, id: VerifierContextId) -> Result<(), InventoryError> {
+        if id != self.verifier_context.id() {
+            return Err(InventoryError::UnauthenticatedIngest);
+        }
+        Ok(())
+    }
+
+    fn require_alias_verifier_contexts(
+        &self,
+        aliases: &[VerifiedExternalIdAlias],
+    ) -> Result<(), InventoryError> {
+        for alias in aliases {
+            if let Some(id) = alias.verifier_context_id() {
+                self.require_verifier_context(id)?;
+            }
+        }
+        Ok(())
     }
 
     /// Return the configured out-of-band platform bootstrap authorities.
@@ -2721,6 +2751,8 @@ impl InventoryRepository for InMemoryInventoryStore {
         &mut self,
         request: TenantSafetyAuthoritiesUpdateRequest,
     ) -> Result<(), InventoryError> {
+        self.require_verifier_context(request.actor.verifier_context_id())?;
+        self.require_verifier_context(request.adjudication.verifier_context_id())?;
         Self::require_non_nil_tenant(&request.tenant_id)?;
         if request.actor.tenant_id() != &request.tenant_id {
             return Err(InventoryError::TenantMismatch);
@@ -2871,7 +2903,13 @@ impl InventoryRepository for InMemoryInventoryStore {
         &mut self,
         request: AssetObservationRequest,
     ) -> Result<CorrelationOutcome, InventoryError> {
+        self.require_verifier_context(request.actor.verifier_context_id())?;
+        self.require_alias_verifier_contexts(&request.aliases)?;
         Self::require_non_nil_tenant(&request.tenant_id)?;
+        if request.actor.tenant_id() != &request.tenant_id {
+            return Err(InventoryError::TenantMismatch);
+        }
+        let actor_principal = request.actor.principal().clone();
         validate_printable_bounded(&request.display_name, "observation.display_name")?;
         if let Some(hostname) = &request.hostname {
             validate_printable_bounded(hostname, "observation.hostname")?;
@@ -2940,7 +2978,7 @@ impl InventoryRepository for InMemoryInventoryStore {
             state.record_history(
                 &request.proposed_asset_id,
                 IdentityHistoryAction::Created,
-                request.actor,
+                actor_principal,
                 effective_observed_at,
                 "registered weak-identifier-only asset without auto-merge".to_owned(),
                 BTreeSet::new(),
@@ -3036,7 +3074,7 @@ impl InventoryRepository for InMemoryInventoryStore {
                 state.record_history(
                     asset_id,
                     IdentityHistoryAction::Quarantined,
-                    request.actor.clone(),
+                    actor_principal.clone(),
                     effective_observed_at,
                     detail.clone(),
                     related,
@@ -3166,7 +3204,7 @@ impl InventoryRepository for InMemoryInventoryStore {
                 state.record_history(
                     &existing_id,
                     IdentityHistoryAction::AliasesUpdated,
-                    request.actor,
+                    actor_principal,
                     effective_observed_at,
                     format!("updated aliases on matched asset: {keys_summary}"),
                     BTreeSet::new(),
@@ -3233,7 +3271,7 @@ impl InventoryRepository for InMemoryInventoryStore {
         state.record_history(
             &request.proposed_asset_id,
             IdentityHistoryAction::Created,
-            request.actor,
+            actor_principal,
             effective_observed_at,
             "registered new authoritative asset".to_owned(),
             BTreeSet::new(),
@@ -3254,6 +3292,8 @@ impl InventoryRepository for InMemoryInventoryStore {
         &mut self,
         request: LifecycleReconciliationRequest,
     ) -> Result<Asset, InventoryError> {
+        self.require_verifier_context(request.actor.verifier_context_id())?;
+        self.require_alias_verifier_contexts(&request.successor_aliases)?;
         Self::require_non_nil_tenant(&request.tenant_id)?;
         if request.actor.tenant_id() != &request.tenant_id {
             return Err(InventoryError::TenantMismatch);
@@ -3425,6 +3465,15 @@ impl InventoryRepository for InMemoryInventoryStore {
         &mut self,
         request: MergeAdjudicationRequest,
     ) -> Result<Asset, InventoryError> {
+        self.require_verifier_context(request.actor.verifier_context_id())?;
+        if let Some(merge_adj) = &request.merge_adjudication {
+            self.require_verifier_context(merge_adj.verifier_context_id())?;
+        }
+        if let Some(reconciliation) = &request.safety_reconciliation {
+            for adj in &reconciliation.adjudications {
+                self.require_verifier_context(adj.verifier_context_id())?;
+            }
+        }
         Self::require_non_nil_tenant(&request.tenant_id)?;
         if request.actor.tenant_id() != &request.tenant_id {
             return Err(InventoryError::TenantMismatch);
@@ -3725,6 +3774,7 @@ impl InventoryRepository for InMemoryInventoryStore {
         &mut self,
         request: SplitAdjudicationRequest,
     ) -> Result<Asset, InventoryError> {
+        self.require_verifier_context(request.actor.verifier_context_id())?;
         Self::require_non_nil_tenant(&request.tenant_id)?;
         if request.actor.tenant_id() != &request.tenant_id {
             return Err(InventoryError::TenantMismatch);
@@ -4014,6 +4064,8 @@ impl InventoryRepository for InMemoryInventoryStore {
         &mut self,
         request: ClearQuarantineRequest,
     ) -> Result<Asset, InventoryError> {
+        self.require_verifier_context(request.actor.verifier_context_id())?;
+        self.require_verifier_context(request.adjudication.verifier_context_id())?;
         Self::require_non_nil_tenant(&request.tenant_id)?;
         if request.actor.tenant_id() != &request.tenant_id {
             return Err(InventoryError::TenantMismatch);
@@ -4180,6 +4232,7 @@ impl InventoryRepository for InMemoryInventoryStore {
     }
 
     fn ingest_snapshot(&mut self, snapshot: AuthenticatedSnapshot) -> Result<(), InventoryError> {
+        self.require_verifier_context(snapshot.verifier_context_id())?;
         let trusted_now = self.clock.now_unix();
         snapshot.snapshot().validate_at(trusted_now)?;
         let inner = snapshot.snapshot();
@@ -4398,6 +4451,8 @@ impl InventoryRepository for InMemoryInventoryStore {
         &mut self,
         request: TenantSafetyAuthoritiesUpdateRequest,
     ) -> Result<(), InventoryError> {
+        self.require_verifier_context(request.actor.verifier_context_id())?;
+        self.require_verifier_context(request.adjudication.verifier_context_id())?;
         Self::require_non_nil_tenant(&request.tenant_id)?;
         if request.actor.tenant_id() != &request.tenant_id {
             return Err(InventoryError::TenantMismatch);
@@ -4602,6 +4657,10 @@ impl InventoryRepository for InMemoryInventoryStore {
         &mut self,
         request: SafetyProfileUpdateRequest,
     ) -> Result<(), InventoryError> {
+        self.require_verifier_context(request.actor.verifier_context_id())?;
+        if let Some(adj) = &request.adjudication {
+            self.require_verifier_context(adj.verifier_context_id())?;
+        }
         request.profile.validate()?;
         if request.actor.tenant_id() != &request.profile.tenant_id {
             return Err(InventoryError::TenantMismatch);
@@ -4787,6 +4846,7 @@ impl InventoryRepository for InMemoryInventoryStore {
         &mut self,
         assertion: VerifiedSafetyAssertion,
     ) -> Result<(), InventoryError> {
+        self.require_verifier_context(assertion.verifier_context_id())?;
         let trusted_now = self.clock.now_unix();
         let inner = assertion.assertion();
         Self::require_non_nil_tenant(&inner.tenant_id)?;
@@ -4953,6 +5013,8 @@ impl InventoryRepository for InMemoryInventoryStore {
         &mut self,
         request: ClearSafetyAssertionRequest,
     ) -> Result<VerifiedSafetyAssertion, InventoryError> {
+        self.require_verifier_context(request.actor.verifier_context_id())?;
+        self.require_verifier_context(request.adjudication.verifier_context_id())?;
         Self::require_non_nil_tenant(&request.tenant_id)?;
         if request.actor.tenant_id() != &request.tenant_id {
             return Err(InventoryError::TenantMismatch);
@@ -5118,6 +5180,19 @@ impl InventoryRepository for InMemoryInventoryStore {
         &mut self,
         request: SafetyEvaluationRequest<'_>,
     ) -> Result<SafetyDecision, InventoryError> {
+        self.require_verifier_context(request.requester.verifier_context_id())?;
+        for assertion in request.assertions {
+            self.require_verifier_context(assertion.verifier_context_id())?;
+        }
+        if let Some(grant) = request.override_grant.as_ref() {
+            self.require_verifier_context(grant.verifier_context_id())?;
+        }
+        if let Some(reservation) = request.redundancy_reservation {
+            self.require_verifier_context(reservation.verifier_context_id())?;
+        }
+        if let Some(gates) = request.execution_gates {
+            self.require_verifier_context(gates.verifier_context_id())?;
+        }
         Self::require_non_nil_tenant(request.tenant_id)?;
         if request.requester.tenant_id() != request.tenant_id {
             return Err(InventoryError::TenantMismatch);
@@ -5918,7 +5993,6 @@ mod capacity_unit_tests {
     fn defense_in_depth_overlapping_live_aliases_quarantine_across_correlation_merge_and_split()
     -> Result<(), Box<dyn std::error::Error>> {
         let clock = Arc::new(FixedTrustedClock::new(1_797_070_000));
-        let mut store = InMemoryInventoryStore::with_clock(clock.clone());
         let tenant = TenantId::parse("11111111-1111-4111-8111-111111111111")?;
         let actor = PrincipalId::parse("collector@hospital.example")?;
         let approver = PrincipalId::parse("safety-authority@hospital.example")?;
@@ -5963,8 +6037,15 @@ mod capacity_unit_tests {
                 Ok(())
             }
         }
+        let verifiers = InventoryVerifierContext::builder()
+            .with_alias_verifier(Arc::new(AcceptAll))
+            .with_quarantine_clearance_adjudication_verifier(Arc::new(AcceptAll))
+            .with_merge_adjudication_verifier(Arc::new(AcceptAll))
+            .with_safety_requester_authenticator(Arc::new(AcceptAll))
+            .build();
+        let mut store = InMemoryInventoryStore::with_clock(clock.clone(), verifiers.clone());
         let auth_actor = |proof: &str| {
-            AuthenticatedRequester::authenticate(tenant.clone(), actor.clone(), proof, &AcceptAll)
+            AuthenticatedRequester::authenticate(tenant.clone(), actor.clone(), proof, &verifiers)
         };
 
         let make_alias = |value: &str, from: u64, until: Option<u64>| {
@@ -5982,7 +6063,7 @@ mod capacity_unit_tests {
                     valid_until_unix: until,
                 },
                 "enroll-proof",
-                &AcceptAll,
+                &verifiers,
             )
         };
 
@@ -6000,7 +6081,7 @@ mod capacity_unit_tests {
                 make_alias("cert-a1-own", now - 100, None)?,
                 shared_corr.clone(),
             ],
-            actor: actor.clone(),
+            actor: auth_actor("obs-a1-proof")?,
             observed_at_unix: now,
         })?;
         store.correlate_or_register_asset(AssetObservationRequest {
@@ -6009,7 +6090,7 @@ mod capacity_unit_tests {
             display_name: "Seeded-A2".to_owned(),
             hostname: None,
             aliases: vec![make_alias("cert-a2-own", now - 100, None)?],
-            actor: actor.clone(),
+            actor: auth_actor("obs-a2-proof")?,
             observed_at_unix: now,
         })?;
 
@@ -6028,7 +6109,7 @@ mod capacity_unit_tests {
             display_name: "Probe".to_owned(),
             hostname: None,
             aliases: vec![shared_corr],
-            actor: actor.clone(),
+            actor: auth_actor("obs-probe-proof")?,
             observed_at_unix: now + 5,
         })?;
         assert!(matches!(
@@ -6052,7 +6133,7 @@ mod capacity_unit_tests {
                 justification: "attempt clearance while alias still collides".to_owned(),
             },
             "clear-seeded-proof-1",
-            &AcceptAll,
+            &verifiers,
         )?;
         assert!(matches!(
             store.clear_quarantine(ClearQuarantineRequest {
@@ -6077,7 +6158,7 @@ mod capacity_unit_tests {
             display_name: "MergeSurv".to_owned(),
             hostname: None,
             aliases: vec![make_alias("cert-msurv", now - 10, None)?],
-            actor: actor.clone(),
+            actor: auth_actor("obs-msurv-proof")?,
             observed_at_unix: now,
         })?;
         store.correlate_or_register_asset(AssetObservationRequest {
@@ -6086,7 +6167,7 @@ mod capacity_unit_tests {
             display_name: "MergeRet".to_owned(),
             hostname: None,
             aliases: vec![make_alias("cert-mret", now - 10, None)?, m_shared],
-            actor: actor.clone(),
+            actor: auth_actor("obs-mret-proof")?,
             observed_at_unix: now,
         })?;
         store.correlate_or_register_asset(AssetObservationRequest {
@@ -6095,7 +6176,7 @@ mod capacity_unit_tests {
             display_name: "MergePeer".to_owned(),
             hostname: None,
             aliases: vec![make_alias("cert-mpeer", now - 10, None)?],
-            actor: actor.clone(),
+            actor: auth_actor("obs-mpeer-proof")?,
             observed_at_unix: now,
         })?;
         if let Some(st) = store.tenants.get_mut(&tenant) {
@@ -6141,7 +6222,7 @@ mod capacity_unit_tests {
             display_name: "MergeRet2".to_owned(),
             hostname: None,
             aliases: vec![make_alias("cert-mret2", now - 10, None)?, m_shared2],
-            actor: actor.clone(),
+            actor: auth_actor("obs-mret2-proof")?,
             observed_at_unix: now + 30,
         })?;
         store.correlate_or_register_asset(AssetObservationRequest {
@@ -6150,7 +6231,7 @@ mod capacity_unit_tests {
             display_name: "MergePeer2".to_owned(),
             hostname: None,
             aliases: vec![make_alias("cert-mpeer2", now - 10, None)?],
-            actor: actor.clone(),
+            actor: auth_actor("obs-mpeer2-proof")?,
             observed_at_unix: now + 30,
         })?;
         if let Some(st) = store.tenants.get_mut(&tenant) {
@@ -6183,7 +6264,7 @@ mod capacity_unit_tests {
                     .to_owned(),
             },
             "merge-seeded-preq-proof-1",
-            &AcceptAll,
+            &verifiers,
         )?;
         let merged2 = store.adjudicate_merge(MergeAdjudicationRequest {
             tenant_id: tenant.clone(),
@@ -6213,7 +6294,7 @@ mod capacity_unit_tests {
             display_name: "SplitSrc".to_owned(),
             hostname: None,
             aliases: vec![make_alias("cert-ssrc", now - 10, None)?, s_shared.clone()],
-            actor: actor.clone(),
+            actor: auth_actor("obs-ssrc-proof")?,
             observed_at_unix: now + 30,
         })?;
         store.correlate_or_register_asset(AssetObservationRequest {
@@ -6222,7 +6303,7 @@ mod capacity_unit_tests {
             display_name: "SplitPeer".to_owned(),
             hostname: None,
             aliases: vec![make_alias("cert-speer", now - 10, None)?],
-            actor: actor.clone(),
+            actor: auth_actor("obs-speer-proof")?,
             observed_at_unix: now + 30,
         })?;
         if let Some(st) = store.tenants.get_mut(&tenant) {

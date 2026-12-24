@@ -9,12 +9,21 @@
 //!   [`SafetyGateAttestationVerifier`], [`SafetyProfileAdjudicationVerifier`],
 //!   [`TenantSafetyAuthorityAdjudicationVerifier`], [`QuarantineClearanceAdjudicationVerifier`],
 //!   [`MergeAdjudicationVerifier`], [`SafetyAssertionClearanceAdjudicationVerifier`], and
-//!   [`SafetyRequesterAuthenticator`]) are composition-root
-//!   ports. Production services MUST bind them once during trusted application startup to
-//!   verified trust anchors and authenticated caller sessions, never to caller-selected adapters.
+//!   [`SafetyRequesterAuthenticator`]) are composition-root ports bound once into an
+//!   [`InventoryVerifierContext`] at trusted store construction. Every witness records the
+//!   unforgeable identity of the [`InventoryVerifierContext`] that verified it, and
+//!   [`InMemoryInventoryStore`] rejects witnesses minted from any foreign context fail-closed.
 //! - **Tenant admission:** [`InMemoryInventoryStore`] isolates state per [`munio_contracts::ids::TenantId`]
 //!   and caps tenant count at [`MAX_TENANTS`]. Upstream application boundaries MUST authenticate
 //!   and authorize tenant admission before routing requests into repository operations.
+//! - **Repository-enforced safety evaluation:** Safety evaluation MUST enter through
+//!   [`InventoryRepository::evaluate_asset_safety`] so persisted vetoes, watermark replay
+//!   protection, and one-shot override consumption cannot be bypassed via a standalone helper:
+//!
+//!   ```compile_fail
+//!   use munio_inventory::evaluate_profile_safety;
+//!   let _ = evaluate_profile_safety;
+//!   ```
 //! - **Live vs. historical projection:** Prefer
 //!   [`InventoryRepository::build_live_inventory_evidence_record`] and
 //!   [`InventoryRepository::project_live_snapshot_to_ocsf`] whenever current lifecycle eligibility
@@ -30,8 +39,9 @@
 //! use munio_contracts::ids::{PrincipalId, TenantId};
 //! use munio_inventory::{
 //!     AliasAttestationVerifier, AliasAuthority, AliasUniquenessScope, AssetId,
-//!     AssetObservationRequest, CorrelationOutcome, ExternalIdAlias, FixedTrustedClock,
-//!     InMemoryInventoryStore, InventoryError, InventoryRepository, VerifiedExternalIdAlias,
+//!     AssetObservationRequest, AuthenticatedRequester, CorrelationOutcome, ExternalIdAlias,
+//!     FixedTrustedClock, InMemoryInventoryStore, InventoryError, InventoryRepository,
+//!     InventoryVerifierContext, SafetyRequesterAuthenticator, VerifiedExternalIdAlias,
 //! };
 //!
 //! struct EnrollmentVerifier;
@@ -51,10 +61,36 @@
 //!     }
 //! }
 //!
+//! struct CollectorAuthenticator;
+//!
+//! impl SafetyRequesterAuthenticator for CollectorAuthenticator {
+//!     fn authenticate_safety_requester(
+//!         &self,
+//!         _tenant_id: &TenantId,
+//!         _principal: &PrincipalId,
+//!         auth_evidence_ref: &str,
+//!     ) -> Result<(), InventoryError> {
+//!         if auth_evidence_ref == "collector-session-alpha" {
+//!             Ok(())
+//!         } else {
+//!             Err(InventoryError::UnauthenticatedIngest)
+//!         }
+//!     }
+//! }
+//!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let tenant = TenantId::parse("11111111-1111-4111-8111-111111111111")?;
 //! let asset_id = AssetId::parse("22222222-2222-4222-8222-222222222222")?;
-//! let actor = PrincipalId::parse("collector@hospital.example")?;
+//! let verifiers = InventoryVerifierContext::builder()
+//!     .with_alias_verifier(Arc::new(EnrollmentVerifier))
+//!     .with_safety_requester_authenticator(Arc::new(CollectorAuthenticator))
+//!     .build();
+//! let actor = AuthenticatedRequester::authenticate(
+//!     tenant.clone(),
+//!     PrincipalId::parse("collector@hospital.example")?,
+//!     "collector-session-alpha",
+//!     &verifiers,
+//! )?;
 //! let alias = VerifiedExternalIdAlias::verify_authoritative(
 //!     &tenant,
 //!     ExternalIdAlias {
@@ -69,12 +105,13 @@
 //!         valid_until_unix: None,
 //!     },
 //!     "enroll-cert-proof-alpha",
-//!     &EnrollmentVerifier,
+//!     &verifiers,
 //! )?;
 //!
-//! let mut store = InMemoryInventoryStore::with_clock(Arc::new(FixedTrustedClock::new(
-//!     1_700_000_100,
-//! )));
+//! let mut store = InMemoryInventoryStore::with_clock(
+//!     Arc::new(FixedTrustedClock::new(1_700_000_100)),
+//!     verifiers,
+//! );
 //! let outcome = store.correlate_or_register_asset(AssetObservationRequest {
 //!     tenant_id: tenant.clone(),
 //!     proposed_asset_id: asset_id.clone(),
@@ -98,6 +135,7 @@ pub mod identity;
 pub mod repository;
 pub mod safety;
 pub mod snapshot;
+pub mod verifier;
 
 pub use error::InventoryError;
 pub use graph::{
@@ -153,8 +191,7 @@ pub use safety::{
     VerifiedSafetyAssertionClearanceAdjudication, VerifiedSafetyOverride,
     VerifiedSafetyProfileAdjudication, VerifiedTenantSafetyAuthorityAdjudication,
     canonical_safety_authorities_digest, criticality_change_requires_adjudication,
-    evaluate_profile_safety, safety_profile_update_requires_adjudication,
-    safety_profile_update_requires_tenant_authority,
+    safety_profile_update_requires_adjudication, safety_profile_update_requires_tenant_authority,
 };
 pub use snapshot::{
     AuthenticatedSnapshot, BootChainFacts, DOMAIN_INVENTORY_EVIDENCE_RECORD_ID_SHA256,
@@ -165,6 +202,7 @@ pub use snapshot::{
     build_inventory_evidence_record, derive_inventory_evidence_record_id, evaluate_freshness,
     project_snapshot_to_ocsf,
 };
+pub use verifier::{InventoryVerifierContext, InventoryVerifierContextBuilder};
 
 #[cfg(test)]
 mod tests;

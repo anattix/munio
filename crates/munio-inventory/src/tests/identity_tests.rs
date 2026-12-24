@@ -304,7 +304,7 @@ fn authoritative_correlation_weak_non_displacement_and_collision_quarantine() ->
             display_name: "bad".to_owned(),
             hostname: None,
             aliases: vec![auth_alias("c1", 100, None)?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&tenant_a()?, actor.clone())?,
             observed_at_unix: 200,
         }),
         Err(InventoryError::NilTenant)
@@ -318,7 +318,7 @@ fn authoritative_correlation_weak_non_displacement_and_collision_quarantine() ->
             display_name: "ws-1".to_owned(),
             hostname: None,
             aliases: vec![],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t_a, actor.clone())?,
             observed_at_unix: 200,
         }),
         Err(InventoryError::InvalidField {
@@ -333,7 +333,7 @@ fn authoritative_correlation_weak_non_displacement_and_collision_quarantine() ->
             display_name: "ws-1".to_owned(),
             hostname: None,
             aliases: vec![auth_alias("c1", 500, None)?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t_a, actor.clone())?,
             observed_at_unix: 200,
         }),
         Err(InventoryError::InvalidField {
@@ -352,7 +352,7 @@ fn authoritative_correlation_weak_non_displacement_and_collision_quarantine() ->
             auth_alias("cert-1", 100, None)?,
             weak_alias("hostname", "ws-1")?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t_a, actor.clone())?,
         observed_at_unix: 200,
     })?;
     assert_eq!(
@@ -370,7 +370,7 @@ fn authoritative_correlation_weak_non_displacement_and_collision_quarantine() ->
             display_name: "ws-dup".to_owned(),
             hostname: None,
             aliases: vec![auth_alias("cert-unique", 100, None)?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t_a, actor.clone())?,
             observed_at_unix: 205,
         }),
         Err(InventoryError::DuplicateEntity { kind: "asset", .. })
@@ -386,7 +386,7 @@ fn authoritative_correlation_weak_non_displacement_and_collision_quarantine() ->
             auth_alias("cert-1", 100, None)?,
             weak_alias("serial", "SN-1")?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t_a, actor.clone())?,
         observed_at_unix: 210,
     })?;
     assert_eq!(
@@ -408,7 +408,7 @@ fn authoritative_correlation_weak_non_displacement_and_collision_quarantine() ->
         display_name: "unverified-ws-1".to_owned(),
         hostname: Some("ws-1.hospital.example".to_owned()),
         aliases: vec![weak_alias("hostname", "ws-1")?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t_a, actor.clone())?,
         observed_at_unix: 220,
     })?;
     assert_eq!(
@@ -429,7 +429,7 @@ fn authoritative_correlation_weak_non_displacement_and_collision_quarantine() ->
             display_name: "dup-weak".to_owned(),
             hostname: None,
             aliases: vec![weak_alias("mac", "aa:bb:cc:dd:ee:ff")?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t_a, actor.clone())?,
             observed_at_unix: 225,
         }),
         Err(InventoryError::DuplicateEntity { kind: "asset", .. })
@@ -447,7 +447,7 @@ fn authoritative_correlation_weak_non_displacement_and_collision_quarantine() ->
         display_name: "ws-3".to_owned(),
         hostname: None,
         aliases: vec![auth_alias("cert-3", 100, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t_a, actor.clone())?,
         observed_at_unix: 230,
     })?;
 
@@ -461,7 +461,7 @@ fn authoritative_correlation_weak_non_displacement_and_collision_quarantine() ->
             auth_alias("cert-1", 100, None)?,
             auth_alias("cert-3", 100, None)?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t_a, actor.clone())?,
         observed_at_unix: 240,
     })?;
     match conflict {
@@ -484,7 +484,7 @@ fn authoritative_correlation_weak_non_displacement_and_collision_quarantine() ->
             display_name: "retry-a1".to_owned(),
             hostname: None,
             aliases: vec![auth_alias("cert-1", 100, None)?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t_a, actor.clone())?,
             observed_at_unix: 245,
         }),
         Err(InventoryError::AssetQuarantined(_))
@@ -543,7 +543,7 @@ fn authoritative_correlation_weak_non_displacement_and_collision_quarantine() ->
             auth_alias("cert-a5", 100, None)?,
             auth_alias("cert-1", 265, None)?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t_a, actor.clone())?,
         observed_at_unix: 260,
     });
     assert!(matches!(
@@ -558,7 +558,7 @@ fn authoritative_correlation_weak_non_displacement_and_collision_quarantine() ->
         display_name: "vdi-clean-cert".to_owned(),
         hostname: None,
         aliases: vec![auth_alias("cert-reissued", 100, Some(265))?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t_a, actor.clone())?,
         observed_at_unix: 260,
     })?;
     clock.set(300);
@@ -568,7 +568,7 @@ fn authoritative_correlation_weak_non_displacement_and_collision_quarantine() ->
         display_name: "vdi-reissued-successor".to_owned(),
         hostname: None,
         aliases: vec![auth_alias("cert-reissued", 265, None)?],
-        actor,
+        actor: auth_requester_principal(&t_a, actor)?,
         observed_at_unix: 270,
     })?;
 
@@ -582,7 +582,7 @@ fn authoritative_correlation_weak_non_displacement_and_collision_quarantine() ->
             auth_alias("same", 100, None)?,
             auth_alias("same", 100, None)?,
         ],
-        actor: principal("collector@hospital.example")?,
+        actor: auth_requester_principal(&t_a, principal("collector@hospital.example")?)?,
         observed_at_unix: 280,
     });
     assert!(matches!(
@@ -599,7 +599,7 @@ fn authoritative_correlation_weak_non_displacement_and_collision_quarantine() ->
         display_name: "too-many".to_owned(),
         hostname: None,
         aliases: too_many,
-        actor: principal("collector@hospital.example")?,
+        actor: auth_requester_principal(&t_a, principal("collector@hospital.example")?)?,
         observed_at_unix: 280,
     });
     assert!(matches!(
@@ -644,7 +644,7 @@ fn lifecycle_reconciliation_and_explicit_merge_split_adjudication() -> TestResul
             auth_alias("cert-old", 100, None)?,
             weak_alias("serial", "SER-01")?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: 100,
     })?;
 
@@ -697,7 +697,7 @@ fn lifecycle_reconciliation_and_explicit_merge_split_adjudication() -> TestResul
         display_name: "server-01-dup".to_owned(),
         hostname: None,
         aliases: vec![weak_alias("mac", "00:11:22:33:44:55")?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: 220,
     })?;
     let mut retired = BTreeSet::new();
@@ -888,7 +888,7 @@ fn alias_collision_keys_are_injective_and_authority_never_downgrades() -> TestRe
         display_name: "Solid Host".to_owned(),
         hostname: None,
         aliases: vec![verified_alias, match_alias.clone()],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now,
     })?;
     let weak_same_key = VerifiedExternalIdAlias::weak(
@@ -914,7 +914,7 @@ fn alias_collision_keys_are_injective_and_authority_never_downgrades() -> TestRe
             display_name: "Solid Host".to_owned(),
             hostname: None,
             aliases: vec![match_alias, weak_same_key.clone(), weak_extra],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             observed_at_unix: now + 10,
         }),
         Err(InventoryError::AdjudicationConflict(_))
@@ -938,7 +938,7 @@ fn alias_collision_keys_are_injective_and_authority_never_downgrades() -> TestRe
         display_name: "Weak Host".to_owned(),
         hostname: None,
         aliases: vec![weak_same_key],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now + 20,
     })?;
     let merged = store.adjudicate_merge(MergeAdjudicationRequest {
@@ -986,7 +986,7 @@ fn alias_collision_keys_are_injective_and_authority_never_downgrades() -> TestRe
         display_name: "Weak Verified Host".to_owned(),
         hostname: None,
         aliases: vec![weak_crypto_verified],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now + 35,
     })?;
     assert_eq!(
@@ -1040,7 +1040,7 @@ fn alias_collision_keys_are_injective_and_authority_never_downgrades() -> TestRe
         display_name: "Weak Verified Asset".to_owned(),
         hostname: None,
         aliases: vec![weak_verified_only],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now + 45,
     })?;
     let auth_no_match = store.correlate_or_register_asset(AssetObservationRequest {
@@ -1049,7 +1049,7 @@ fn alias_collision_keys_are_injective_and_authority_never_downgrades() -> TestRe
         display_name: "True Authoritative Asset".to_owned(),
         hostname: None,
         aliases: vec![auth_alias("cert-weak-verified", 100, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now + 46,
     })?;
     assert_eq!(
@@ -1095,7 +1095,7 @@ fn alias_collision_keys_are_injective_and_authority_never_downgrades() -> TestRe
         display_name: "Weak Survivor".to_owned(),
         hostname: None,
         aliases: vec![survivor_weak],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now + 47,
     })?;
     let a7 = asset_id(0xA7)?;
@@ -1105,7 +1105,7 @@ fn alias_collision_keys_are_injective_and_authority_never_downgrades() -> TestRe
         display_name: "Weak Retired".to_owned(),
         hostname: None,
         aliases: vec![retired_weak],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now + 48,
     })?;
     let weak_merged = store.adjudicate_merge(MergeAdjudicationRequest {
@@ -1147,7 +1147,7 @@ fn quarantine_three_way_partial_merge_and_inactive_mutation_guards() -> TestResu
             display_name: format!("Host {cert}"),
             hostname: None,
             aliases: vec![auth_alias(cert, now - 100, None)?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             observed_at_unix: now - 100,
         })?;
     }
@@ -1163,7 +1163,7 @@ fn quarantine_three_way_partial_merge_and_inactive_mutation_guards() -> TestResu
             auth_alias("c-2", now, None)?,
             auth_alias("c-3", now, None)?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now,
     })?;
     assert!(matches!(
@@ -1346,7 +1346,7 @@ fn quarantine_three_way_partial_merge_and_inactive_mutation_guards() -> TestResu
             display_name: format!("Q-{cert}"),
             hostname: None,
             aliases: vec![auth_alias(cert, q_now - 100, None)?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             observed_at_unix: q_now - 50,
         })?;
     }
@@ -1362,7 +1362,7 @@ fn quarantine_three_way_partial_merge_and_inactive_mutation_guards() -> TestResu
             auth_alias("q-c3", q_now, None)?,
             auth_alias("q-c4", q_now, None)?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: q_now,
     })?;
     assert!(matches!(
@@ -1437,7 +1437,7 @@ fn quarantine_three_way_partial_merge_and_inactive_mutation_guards() -> TestResu
             q_ext_expired,
             q_ext_weak,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: q_now + 3,
     })?;
     // Merging final peer q4 into q1 at q_now + 10: q_ext only shares EXPIRED q-c1 and weak/non-overlapping aliases -> q1 clears to Active!
@@ -1479,7 +1479,7 @@ fn quarantine_three_way_partial_merge_and_inactive_mutation_guards() -> TestResu
             auth_alias("r-c1", r_now - 50, None)?,
             auth_alias("r-exp", r_now - 50, Some(r_now))?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: r_now - 20,
     })?;
     store.correlate_or_register_asset(AssetObservationRequest {
@@ -1491,7 +1491,7 @@ fn quarantine_three_way_partial_merge_and_inactive_mutation_guards() -> TestResu
             auth_alias("r-c2", r_now - 50, None)?,
             auth_alias("r-shared", r_now + 2, Some(r_now + 20))?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: r_now - 20,
     })?;
     store.correlate_or_register_asset(AssetObservationRequest {
@@ -1503,7 +1503,7 @@ fn quarantine_three_way_partial_merge_and_inactive_mutation_guards() -> TestResu
             auth_alias("r-c1", r_now, None)?,
             auth_alias("r-c2", r_now, None)?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: r_now,
     })?;
     // Registering r3 with r-shared [r_now-50, None) overlapping r2's [r_now+2, r_now+20) fails closed
@@ -1518,7 +1518,7 @@ fn quarantine_three_way_partial_merge_and_inactive_mutation_guards() -> TestResu
                 auth_alias("r-exp", r_now, None)?,
                 auth_alias("r-shared", r_now - 50, None)?,
             ],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             observed_at_unix: r_now + 1,
         }),
         Err(InventoryError::AdjudicationConflict(_))
@@ -1538,7 +1538,7 @@ fn quarantine_three_way_partial_merge_and_inactive_mutation_guards() -> TestResu
             auth_alias("s-c1", r_now - 50, None)?,
             auth_alias("s-exp", r_now - 50, Some(r_now))?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: r_now + 5,
     })?;
     store.correlate_or_register_asset(AssetObservationRequest {
@@ -1550,7 +1550,7 @@ fn quarantine_three_way_partial_merge_and_inactive_mutation_guards() -> TestResu
             auth_alias("s-c3", r_now - 50, None)?,
             auth_alias("s-exp", r_now, None)?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: r_now + 5,
     })?;
     store.correlate_or_register_asset(AssetObservationRequest {
@@ -1559,7 +1559,7 @@ fn quarantine_three_way_partial_merge_and_inactive_mutation_guards() -> TestResu
         display_name: "S2".to_owned(),
         hostname: None,
         aliases: vec![auth_alias("s-c2", r_now - 50, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: r_now + 5,
     })?;
     store.correlate_or_register_asset(AssetObservationRequest {
@@ -1571,7 +1571,7 @@ fn quarantine_three_way_partial_merge_and_inactive_mutation_guards() -> TestResu
             auth_alias("s-c1", r_now + 6, None)?,
             auth_alias("s-c2", r_now + 6, None)?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: r_now + 6,
     })?;
     let s_merged_adj = verify_merge_adjudication(
@@ -1606,7 +1606,7 @@ fn quarantine_three_way_partial_merge_and_inactive_mutation_guards() -> TestResu
         display_name: "Host 4".to_owned(),
         hostname: None,
         aliases: vec![auth_alias("c-4", now + 25, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now + 25,
     })?;
     let _ = store.correlate_or_register_asset(AssetObservationRequest {
@@ -1618,7 +1618,7 @@ fn quarantine_three_way_partial_merge_and_inactive_mutation_guards() -> TestResu
             auth_alias("c-1", now + 26, None)?,
             auth_alias("c-4", now + 26, None)?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now + 26,
     })?;
     ensure_quarantine_clearance_board(
@@ -1663,7 +1663,7 @@ fn lifecycle_merge_split_and_clear_quarantine_collision_integrity_and_atomicity(
         display_name: "Other Live".to_owned(),
         hostname: None,
         aliases: vec![auth_alias("cert-live-other", now - 100, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now - 50,
     })?;
     store.correlate_or_register_asset(AssetObservationRequest {
@@ -1672,7 +1672,7 @@ fn lifecycle_merge_split_and_clear_quarantine_collision_integrity_and_atomicity(
         display_name: "Predecessor".to_owned(),
         hostname: None,
         aliases: vec![auth_alias("cert-pred", now - 100, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now - 50,
     })?;
 
@@ -1745,7 +1745,7 @@ fn lifecycle_merge_split_and_clear_quarantine_collision_integrity_and_atomicity(
             auth_alias("cert-surv-act", now - 50, None)?,
             auth_alias("cert-surv-split-extra", now - 50, None)?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now - 20,
     })?;
     store.correlate_or_register_asset(AssetObservationRequest {
@@ -1757,7 +1757,7 @@ fn lifecycle_merge_split_and_clear_quarantine_collision_integrity_and_atomicity(
             auth_alias("cert-ret-src", now - 50, None)?,
             auth_alias("cert-delayed-clash", now + 20, Some(now + 200))?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now - 20,
     })?;
     assert!(matches!(
@@ -1770,7 +1770,7 @@ fn lifecycle_merge_split_and_clear_quarantine_collision_integrity_and_atomicity(
                 auth_alias("cert-third", now - 50, None)?,
                 auth_alias("cert-delayed-clash", now - 10, None)?,
             ],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             observed_at_unix: now,
         }),
         Err(InventoryError::AdjudicationConflict(_))
@@ -1787,7 +1787,7 @@ fn lifecycle_merge_split_and_clear_quarantine_collision_integrity_and_atomicity(
             auth_alias("cert-surv-act", now + 30, None)?,
             auth_alias("cert-ret-src", now + 30, None)?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now + 30,
     })?;
     assert!(matches!(
@@ -1862,9 +1862,7 @@ fn delayed_observations_preserve_newer_alias_metadata_and_ignore_stale_additions
     let t = tenant_a()?;
     let a1 = asset_id(0xD1)?;
     let actor = principal("collector@hospital.example")?;
-    let verifier = AcceptingAliasAttestationVerifier {
-        expected_ref: "enroll-alias-proof-alpha",
-    };
+    let verifier = test_verifier_context();
 
     let make_auth = |valid_until: Option<u64>,
                      confidence_bps: u16|
@@ -1892,7 +1890,7 @@ fn delayed_observations_preserve_newer_alias_metadata_and_ignore_stale_additions
         display_name: "Monotonic Host".to_owned(),
         hostname: Some("mono.hospital.example".to_owned()),
         aliases: vec![make_auth(Some(2_000), 10_000)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: 1_000,
     })?;
 
@@ -1903,7 +1901,7 @@ fn delayed_observations_preserve_newer_alias_metadata_and_ignore_stale_additions
         display_name: "Monotonic Host".to_owned(),
         hostname: Some("mono.hospital.example".to_owned()),
         aliases: vec![make_auth(Some(5_000), 9_800)?, make_weak("fresh", 9_000)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: 1_200,
     })?;
     assert_eq!(
@@ -1931,7 +1929,7 @@ fn delayed_observations_preserve_newer_alias_metadata_and_ignore_stale_additions
             make_weak("fresh", 2_000)?,
             make_weak("stale-delayed", 8_000)?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: 1_100,
     })?;
     assert_eq!(
@@ -1969,7 +1967,7 @@ fn delayed_observations_preserve_newer_alias_metadata_and_ignore_stale_additions
         display_name: "Monotonic Host".to_owned(),
         hostname: Some("mono.hospital.example".to_owned()),
         aliases: vec![make_auth(Some(5_000), 9_800)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: 2_000,
     })?;
     assert_eq!(
@@ -1989,7 +1987,7 @@ fn delayed_observations_preserve_newer_alias_metadata_and_ignore_stale_additions
             make_auth(Some(6_000), 9_900)?,
             make_weak("at-equal-ts", 7_000)?,
         ],
-        actor,
+        actor: auth_requester_principal(&t, actor)?,
         observed_at_unix: 2_000,
     })?;
     assert_eq!(
@@ -2024,7 +2022,7 @@ fn matched_alias_mutation_audit_trail_and_history_capacity_fail_closed() -> Test
         display_name: "Audit Host".to_owned(),
         hostname: None,
         aliases: vec![auth_alias("cert-audit", base, Some(base + 10_000))?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: base,
     })?;
 
@@ -2035,7 +2033,7 @@ fn matched_alias_mutation_audit_trail_and_history_capacity_fail_closed() -> Test
         display_name: "Audit Host".to_owned(),
         hostname: None,
         aliases: vec![auth_alias("cert-audit", base, Some(base + 10_000))?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: base + 1,
     })?;
     assert_eq!(store.identity_history(&t, &a1)?.len(), 1);
@@ -2050,7 +2048,7 @@ fn matched_alias_mutation_audit_trail_and_history_capacity_fail_closed() -> Test
             display_name: "Audit Host".to_owned(),
             hostname: None,
             aliases: vec![auth_alias("cert-audit", base, Some(base + 20_000 + step))?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             observed_at_unix: ts,
         })?;
     }
@@ -2071,7 +2069,7 @@ fn matched_alias_mutation_audit_trail_and_history_capacity_fail_closed() -> Test
             base,
             Some(base + 20_000 + u64::try_from(MAX_HISTORY_PER_ASSET)? - 1),
         )?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: last_ts + 1,
     })?;
 
@@ -2093,7 +2091,7 @@ fn matched_alias_mutation_audit_trail_and_history_capacity_fail_closed() -> Test
             )?,
             weak_alias("tag", "ring-tag")?,
         ],
-        actor,
+        actor: auth_requester_principal(&t, actor)?,
         observed_at_unix: last_ts + 5,
     })?;
     assert!(matches!(
@@ -2119,10 +2117,8 @@ fn verified_external_id_alias_witness_guards_and_cross_tenant_rejection() -> Tes
     let t_a = tenant_a()?;
     let t_b = tenant_b()?;
     let nil_tenant = TenantId::parse("00000000-0000-0000-0000-000000000000")?;
-    let accept = AcceptingAliasAttestationVerifier {
-        expected_ref: "enroll-sig-01",
-    };
-    let reject = RejectingAliasAttestationVerifier;
+    let accept = test_verifier_context();
+    let reject = fail_closed_verifiers();
 
     // Authoritative verification rejects nil tenant, weak authority, blank evidence, and rejecting verifier
     assert!(matches!(
@@ -2217,7 +2213,7 @@ fn verified_external_id_alias_witness_guards_and_cross_tenant_rejection() -> Tes
             display_name: "Cross Tenant Attempt".to_owned(),
             hostname: None,
             aliases: vec![cross_alias.clone()],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t_a, actor.clone())?,
             observed_at_unix: 150,
         }),
         Err(InventoryError::TenantMismatch)
@@ -2230,7 +2226,7 @@ fn verified_external_id_alias_witness_guards_and_cross_tenant_rejection() -> Tes
         display_name: "Pred".to_owned(),
         hostname: None,
         aliases: vec![auth_alias("cert-pred-valid", 100, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t_a, actor.clone())?,
         observed_at_unix: 150,
     })?;
     assert!(matches!(
@@ -2264,9 +2260,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
     let actor = principal("secops@hospital.example")?;
     let board = principal("quarantine-board@hospital.example")?;
     let outsider = principal("outsider@hospital.example")?;
-    let accept = AcceptingQuarantineClearanceAdjudicationVerifier {
-        expected_prefix: "safety-adjudication-sig-",
-    };
+    let accept = test_verifier_context();
 
     // Verification field bounds and rejecting verifier
     assert_eq!(
@@ -2359,7 +2353,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
                 justification: "reject verifier".to_owned(),
             },
             "safety-adjudication-sig-rejected",
-            &RejectingQuarantineClearanceAdjudicationVerifier,
+            &fail_closed_verifiers(),
         ),
         Err(InventoryError::UnauthenticatedIngest)
     ));
@@ -2371,7 +2365,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
         display_name: "peer-1".to_owned(),
         hostname: None,
         aliases: vec![auth_alias_for(&t, "ek-peer-1", now - 60, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now,
     })?;
     store.correlate_or_register_asset(AssetObservationRequest {
@@ -2380,7 +2374,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
         display_name: "peer-2".to_owned(),
         hostname: None,
         aliases: vec![auth_alias_for(&t, "ek-peer-2", now - 60, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now,
     })?;
     let conflict = store.correlate_or_register_asset(AssetObservationRequest {
@@ -2392,7 +2386,7 @@ fn quarantine_clearance_requires_verified_board_adjudication_and_prevents_replay
             auth_alias_for(&t, "ek-peer-1", now - 60, None)?,
             auth_alias_for(&t, "ek-peer-2", now - 60, None)?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now,
     })?;
     assert!(matches!(
@@ -2749,7 +2743,7 @@ fn quarantined_merge_adjudication_and_canonical_alias_index_guards() -> TestResu
         display_name: "ns-node-1".to_owned(),
         hostname: None,
         aliases: vec![auth_alias_for(&t, "ek-canon-1", now - 60, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now,
     })?;
     let mixed_ns_raw = ExternalIdAlias {
@@ -2768,9 +2762,7 @@ fn quarantined_merge_adjudication_and_canonical_alias_index_guards() -> TestResu
             &t,
             mixed_ns_raw,
             "alias-sig-canon",
-            &AcceptingAliasAttestationVerifier {
-                expected_ref: "alias-sig-canon",
-            },
+            &TEST_VERIFIER_CONTEXT,
         ),
         Err(InventoryError::InvalidField {
             field: "alias.namespace",
@@ -2792,9 +2784,7 @@ fn quarantined_merge_adjudication_and_canonical_alias_index_guards() -> TestResu
         &t,
         canonical_raw,
         "alias-sig-canon",
-        &AcceptingAliasAttestationVerifier {
-            expected_ref: "alias-sig-canon",
-        },
+        &TEST_VERIFIER_CONTEXT,
     )?;
     assert_eq!(canonical_verified.alias().namespace, "device-cert");
     let matched = store.correlate_or_register_asset(AssetObservationRequest {
@@ -2803,7 +2793,7 @@ fn quarantined_merge_adjudication_and_canonical_alias_index_guards() -> TestResu
         display_name: "ns-node-1-dup".to_owned(),
         hostname: None,
         aliases: vec![canonical_verified],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now,
     })?;
     assert_eq!(
@@ -2814,9 +2804,7 @@ fn quarantined_merge_adjudication_and_canonical_alias_index_guards() -> TestResu
     );
 
     // 2. VerifiedMergeAdjudication::verify input validation and signature verification
-    let accept = AcceptingMergeAdjudicationVerifier {
-        expected_prefix: "sig-merge-",
-    };
+    let accept = test_verifier_context();
     let valid_merge_adj = MergeAdjudication {
         tenant_id: t.clone(),
         approval_id: "merge-adj-01".to_owned(),
@@ -2912,7 +2900,7 @@ fn quarantined_merge_adjudication_and_canonical_alias_index_guards() -> TestResu
         VerifiedMergeAdjudication::verify(
             valid_merge_adj.clone(),
             "sig-merge-1",
-            &RejectingMergeAdjudicationVerifier,
+            &fail_closed_verifiers(),
         ),
         Err(InventoryError::UnauthenticatedIngest)
     );
@@ -2924,7 +2912,7 @@ fn quarantined_merge_adjudication_and_canonical_alias_index_guards() -> TestResu
         display_name: "ns-node-2".to_owned(),
         hostname: None,
         aliases: vec![auth_alias_for(&t, "ek-canon-2", now - 60, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now,
     })?;
     let _ = store.correlate_or_register_asset(AssetObservationRequest {
@@ -2936,7 +2924,7 @@ fn quarantined_merge_adjudication_and_canonical_alias_index_guards() -> TestResu
             auth_alias_for(&t, "ek-canon-1", now, None)?,
             auth_alias_for(&t, "ek-canon-2", now, None)?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now,
     })?;
 
@@ -3071,7 +3059,7 @@ fn quarantined_merge_adjudication_and_canonical_alias_index_guards() -> TestResu
         display_name: "post-merge-obs".to_owned(),
         hostname: None,
         aliases: vec![auth_alias_for(&t, "ek-canon-2", now, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now,
     })?;
     assert_eq!(
@@ -3088,7 +3076,7 @@ fn quarantined_merge_adjudication_and_canonical_alias_index_guards() -> TestResu
         display_name: "ns-node-3".to_owned(),
         hostname: None,
         aliases: vec![auth_alias_for(&t, "ek-canon-3", now - 60, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now,
     })?;
     let _ = store.correlate_or_register_asset(AssetObservationRequest {
@@ -3100,7 +3088,7 @@ fn quarantined_merge_adjudication_and_canonical_alias_index_guards() -> TestResu
             auth_alias_for(&t, "ek-canon-1", now, None)?,
             auth_alias_for(&t, "ek-canon-3", now, None)?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now,
     })?;
     let replay_merge_id = VerifiedMergeAdjudication::verify(
@@ -3377,7 +3365,7 @@ fn alias_value_canonicalization_strict_validation_and_interval_edges() -> TestRe
         display_name: "view-check".to_owned(),
         hostname: None,
         aliases: vec![auth_alias_for(&t, "ek-view-1", 400, None)?],
-        actor,
+        actor: auth_requester_principal(&t, actor)?,
         observed_at_unix: 500,
     })?;
     let view = store
@@ -3406,7 +3394,7 @@ fn alias_value_canonicalization_strict_validation_and_interval_edges() -> TestRe
         display_name: "re-observe-pred".to_owned(),
         hostname: None,
         aliases: vec![auth_alias_for(&t, "ek-view-1", 500, None)?],
-        actor: principal("collector@hospital.example")?,
+        actor: auth_requester_principal(&t, principal("collector@hospital.example")?)?,
         observed_at_unix: 500,
     })?;
     assert_eq!(

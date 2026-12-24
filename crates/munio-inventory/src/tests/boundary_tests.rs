@@ -16,7 +16,7 @@ fn seed_two_host_store(
         display_name: "Host One".to_owned(),
         hostname: Some("h1.hospital.example".to_owned()),
         aliases: vec![auth_alias("h1-tpm", now, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(t1, actor.clone())?,
         observed_at_unix: now,
     })?;
     let _ = store.correlate_or_register_asset(AssetObservationRequest {
@@ -25,7 +25,7 @@ fn seed_two_host_store(
         display_name: "Host Two".to_owned(),
         hostname: None,
         aliases: vec![auth_alias("h2-tpm", now, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(t1, actor.clone())?,
         observed_at_unix: now,
     })?;
     let _ = store.correlate_or_register_asset(AssetObservationRequest {
@@ -34,7 +34,7 @@ fn seed_two_host_store(
         display_name: "Other Tenant Host".to_owned(),
         hostname: None,
         aliases: vec![auth_alias_for(t2, "other-tpm", now, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(t2, actor.clone())?,
         observed_at_unix: now,
     })?;
     Ok((store, a1, a2, a_other))
@@ -551,7 +551,7 @@ fn repository_error_matrix_inactive_quarantine_and_bidi_guards() -> TestResult {
         display_name: "Full 1".to_owned(),
         hostname: None,
         aliases: aliases_1,
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t1, actor.clone())?,
         observed_at_unix: now,
     })?;
     let _ = store.correlate_or_register_asset(AssetObservationRequest {
@@ -560,7 +560,7 @@ fn repository_error_matrix_inactive_quarantine_and_bidi_guards() -> TestResult {
         display_name: "Full 2".to_owned(),
         hostname: None,
         aliases: aliases_2,
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t1, actor.clone())?,
         observed_at_unix: now,
     })?;
     assert!(matches!(
@@ -705,7 +705,7 @@ fn repository_error_matrix_inactive_quarantine_and_bidi_guards() -> TestResult {
             auth_alias("a1-0", now + 7, None)?,
             auth_alias("h1-tpm", now + 7, None)?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t1, actor.clone())?,
         observed_at_unix: now + 7,
     })?;
     assert!(matches!(
@@ -1086,7 +1086,7 @@ fn graph_and_query_governor_exact_limit_boundaries() -> TestResult {
             display_name: format!("Node {idx}"),
             hostname: None,
             aliases: vec![auth_alias(&format!("cert-q-{idx}"), 100, None)?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&tenant, actor.clone())?,
             observed_at_unix: 200,
         })?;
     }
@@ -1180,7 +1180,7 @@ fn identity_and_alias_exact_capacity_boundaries() -> TestResult {
             display_name: format!("Node {idx}"),
             hostname: None,
             aliases: vec![auth_alias(&format!("cert-q-{idx}"), 100, None)?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&tenant, actor.clone())?,
             observed_at_unix: 200,
         })?;
     }
@@ -1263,7 +1263,7 @@ fn identity_and_alias_exact_capacity_boundaries() -> TestResult {
             auth_alias("cert-q-1", 100, None)?,
             auth_alias("cert-q-2", 100, None)?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&tenant, actor.clone())?,
         observed_at_unix: 250,
     })?;
     match conflict_outcome {
@@ -1301,7 +1301,7 @@ fn identity_and_alias_exact_capacity_boundaries() -> TestResult {
         display_name: "Cap Host".to_owned(),
         hostname: None,
         aliases: initial_aliases,
-        actor: actor.clone(),
+        actor: auth_requester_principal(&tenant, actor.clone())?,
         observed_at_unix: 300,
     })?;
     // Add 32 more distinct aliases (plus the shared auth alias) => total == 64 (MAX_ALIASES_PER_ASSET).
@@ -1316,7 +1316,7 @@ fn identity_and_alias_exact_capacity_boundaries() -> TestResult {
             display_name: "Cap Host".to_owned(),
             hostname: None,
             aliases: exact_fill_aliases,
-            actor: actor.clone(),
+            actor: auth_requester_principal(&tenant, actor.clone())?,
             observed_at_unix: 310,
         })?,
         CorrelationOutcome::MatchedExisting { .. }
@@ -1333,7 +1333,7 @@ fn identity_and_alias_exact_capacity_boundaries() -> TestResult {
                 weak_alias("tag", "cap-extra-1")?,
                 weak_alias("tag", "cap-extra-2")?,
             ],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&tenant, actor.clone())?,
             observed_at_unix: 320,
         }),
         Err(InventoryError::LimitExceeded {
@@ -1369,7 +1369,7 @@ fn identity_and_alias_exact_capacity_boundaries() -> TestResult {
         display_name: "Merge Survivor".to_owned(),
         hostname: None,
         aliases: surv_aliases,
-        actor: actor.clone(),
+        actor: auth_requester_principal(&tenant, actor.clone())?,
         observed_at_unix: 330,
     })?;
     store.correlate_or_register_asset(AssetObservationRequest {
@@ -1378,7 +1378,7 @@ fn identity_and_alias_exact_capacity_boundaries() -> TestResult {
         display_name: "Merge Retired".to_owned(),
         hostname: None,
         aliases: ret_aliases,
-        actor: actor.clone(),
+        actor: auth_requester_principal(&tenant, actor.clone())?,
         observed_at_unix: 330,
     })?;
     let merged = store.adjudicate_merge(MergeAdjudicationRequest {
@@ -1807,7 +1807,7 @@ fn quarantined_merge_split_and_expired_alias_clearance_invariants() -> TestResul
             auth_alias("cert-surv-only", now - 50, None)?,
             shared_orig.clone(),
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now,
     })?;
     // Register a_peer1 with an alias that activates at now+100 so initial registration succeeds,
@@ -1819,7 +1819,7 @@ fn quarantined_merge_split_and_expired_alias_clearance_invariants() -> TestResul
         display_name: "Peer1".to_owned(),
         hostname: None,
         aliases: vec![p1_alias.clone()],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now,
     })?;
     let p2_alias = auth_alias("cert-p2-only", now - 50, None)?;
@@ -1829,7 +1829,7 @@ fn quarantined_merge_split_and_expired_alias_clearance_invariants() -> TestResul
         display_name: "Peer2".to_owned(),
         hostname: None,
         aliases: vec![p2_alias.clone()],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now,
     })?;
     let q_out = store.correlate_or_register_asset(AssetObservationRequest {
@@ -1838,7 +1838,7 @@ fn quarantined_merge_split_and_expired_alias_clearance_invariants() -> TestResul
         display_name: "Trigger".to_owned(),
         hostname: None,
         aliases: vec![shared_orig, p1_alias, p2_alias],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now + 10,
     })?;
     assert!(matches!(
@@ -1861,7 +1861,7 @@ fn quarantined_merge_split_and_expired_alias_clearance_invariants() -> TestResul
         display_name: "Ret1".to_owned(),
         hostname: None,
         aliases: vec![auth_alias("cert-ret1", now - 50, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now + 20,
     })?;
     let board = principal("quarantine-board@hospital.example")?;
@@ -1973,7 +1973,7 @@ fn quarantined_merge_split_and_expired_alias_clearance_invariants() -> TestResul
             auth_alias("cert-ret2-active", now, None)?,
             delayed_collision,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now + 45,
     })?;
     assert!(matches!(
@@ -1983,7 +1983,7 @@ fn quarantined_merge_split_and_expired_alias_clearance_invariants() -> TestResul
             display_name: "OtherLive".to_owned(),
             hostname: None,
             aliases: vec![auth_alias("cert-delayed-merge-hit", now + 40, None)?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             observed_at_unix: now + 45,
         }),
         Err(InventoryError::AdjudicationConflict(_))
@@ -2005,7 +2005,7 @@ fn quarantined_merge_split_and_expired_alias_clearance_invariants() -> TestResul
             auth_alias("cert-exp-keep", now - 100, None)?,
             exp_alias.clone(),
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now,
     })?;
     store.correlate_or_register_asset(AssetObservationRequest {
@@ -2014,7 +2014,7 @@ fn quarantined_merge_split_and_expired_alias_clearance_invariants() -> TestResul
         display_name: "ExpLive".to_owned(),
         hostname: None,
         aliases: vec![auth_alias("cert-expired-overlap", now - 5, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now,
     })?;
     let exp_child = store.adjudicate_split(SplitAdjudicationRequest {
@@ -2042,7 +2042,7 @@ fn quarantined_merge_split_and_expired_alias_clearance_invariants() -> TestResul
         display_name: "ClrQ".to_owned(),
         hostname: None,
         aliases: vec![auth_alias("cert-clr-a", now, None)?, clr_shared.clone()],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now + 1,
     })?;
     store.correlate_or_register_asset(AssetObservationRequest {
@@ -2051,7 +2051,7 @@ fn quarantined_merge_split_and_expired_alias_clearance_invariants() -> TestResul
         display_name: "ClrPeer".to_owned(),
         hostname: None,
         aliases: vec![auth_alias("cert-clr-b", now, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now + 1,
     })?;
     let _ = store.correlate_or_register_asset(AssetObservationRequest {
@@ -2063,7 +2063,7 @@ fn quarantined_merge_split_and_expired_alias_clearance_invariants() -> TestResul
             auth_alias("cert-clr-a", now, None)?,
             auth_alias("cert-clr-b", now, None)?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now + 2,
     })?;
     // Register live asset holding active cert-clr-exp after clr_shared expires at now+10.
@@ -2073,7 +2073,7 @@ fn quarantined_merge_split_and_expired_alias_clearance_invariants() -> TestResul
         display_name: "ClrActiveHolder".to_owned(),
         hostname: None,
         aliases: vec![auth_alias("cert-clr-exp", now + 20, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now + 25,
     })?;
     ensure_quarantine_clearance_board(
@@ -2111,7 +2111,7 @@ fn opengraph_edge_pagination_deduplicates_shared_endpoints() -> TestResult {
         display_name: "Hub".to_owned(),
         hostname: None,
         aliases: vec![auth_alias("cert-hub", now, None)?],
-        actor,
+        actor: auth_requester_principal(&t, actor)?,
         observed_at_unix: now,
     })?;
     og_store.add_relationship(Relationship {
@@ -2168,7 +2168,7 @@ fn trusted_clock_enforces_future_skew_across_mutations_and_ingests() -> TestResu
             display_name: "skew-asset".to_owned(),
             hostname: Some("skew-asset.hospital.example".to_owned()),
             aliases: vec![auth_alias_for(&t, "ek-skew-asset", now, None)?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             observed_at_unix: now + MAX_SNAPSHOT_CLOCK_SKEW_SECS + 1,
         }),
         Err(InventoryError::InvalidField {
@@ -2184,7 +2184,7 @@ fn trusted_clock_enforces_future_skew_across_mutations_and_ingests() -> TestResu
         display_name: "skew-asset".to_owned(),
         hostname: Some("skew-asset.hospital.example".to_owned()),
         aliases: vec![auth_alias_for(&t, "ek-skew-asset", now, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now,
     })?;
 
@@ -2224,9 +2224,7 @@ fn trusted_clock_enforces_future_skew_across_mutations_and_ingests() -> TestResu
         "linux",
         Vec::new(),
     )?;
-    let auth = AcceptingSnapshotAuthenticator {
-        expected_ref: "mtls-test-session",
-    };
+    let auth = test_verifier_context();
     let verified_ahead = AuthenticatedSnapshot::authenticate_at(
         snap,
         SnapshotAuthStatus::Verified {
@@ -2298,7 +2296,7 @@ fn mutation_boundary_guards_for_adjudication_clock_merge_and_opengraph() -> Test
         display_name: "skew-exact".to_owned(),
         hostname: Some("skew-exact.hospital.example".to_owned()),
         aliases: vec![auth_alias_for(&t, "ek-skew-exact", now, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now + MAX_SNAPSHOT_CLOCK_SKEW_SECS,
     })?;
     assert!(matches!(
@@ -2308,7 +2306,7 @@ fn mutation_boundary_guards_for_adjudication_clock_merge_and_opengraph() -> Test
             display_name: "skew-over".to_owned(),
             hostname: Some("skew-over.hospital.example".to_owned()),
             aliases: vec![auth_alias_for(&t, "ek-skew-over", now, None)?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             observed_at_unix: now + MAX_SNAPSHOT_CLOCK_SKEW_SECS + 1,
         }),
         Err(InventoryError::InvalidField {
@@ -2322,7 +2320,7 @@ fn mutation_boundary_guards_for_adjudication_clock_merge_and_opengraph() -> Test
         display_name: "merge-peer-1".to_owned(),
         hostname: Some("merge-peer-1.hospital.example".to_owned()),
         aliases: vec![auth_alias_for(&t, "ek-merge-peer-1", now, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now,
     })?;
     store.correlate_or_register_asset(AssetObservationRequest {
@@ -2331,7 +2329,7 @@ fn mutation_boundary_guards_for_adjudication_clock_merge_and_opengraph() -> Test
         display_name: "merge-peer-2".to_owned(),
         hostname: Some("merge-peer-2.hospital.example".to_owned()),
         aliases: vec![auth_alias_for(&t, "ek-merge-peer-2", now, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now,
     })?;
 
@@ -2418,9 +2416,7 @@ fn mutation_boundary_guards_for_adjudication_clock_merge_and_opengraph() -> Test
     }));
 
     // 6. SafetyProfileAdjudication exact MAX_ADJUDICATION_TTL_SECS boundary succeeds
-    let profile_verifier = AcceptingSafetyProfileAdjudicationVerifier {
-        expected_ref: "safety-adjudication-sig-",
-    };
+    let profile_verifier = test_verifier_context();
     let p = sample_profile(t.clone(), a1.clone(), DeviceCriticality::Standard, owner);
     let p_digest = p.canonical_digest()?;
     let _exact_profile_adj = VerifiedSafetyProfileAdjudication::verify(
@@ -2444,9 +2440,7 @@ fn mutation_boundary_guards_for_adjudication_clock_merge_and_opengraph() -> Test
     )?;
 
     // 7. TenantSafetyAuthorityAdjudication TTL zero, exact max, and over-max boundaries
-    let auth_verifier = AcceptingTenantSafetyAuthorityAdjudicationVerifier {
-        expected_prefix: "tenant-authority-sig-",
-    };
+    let auth_verifier = test_verifier_context();
     let auth_set = BTreeSet::from([board.clone()]);
     let auth_digest = canonical_safety_authorities_digest(&t, &auth_set)?;
     assert!(matches!(
@@ -2524,7 +2518,8 @@ fn non_tofu_platform_bootstrap_and_atomic_tenant_provisioning() -> TestResult {
     let root = platform_root_authority()?;
 
     // Store with NO configured platform bootstrap authorities fails closed (no TOFU)
-    let mut unconfigured_store = InMemoryInventoryStore::with_clock(clock.clone());
+    let mut unconfigured_store =
+        InMemoryInventoryStore::with_clock(clock.clone(), test_verifier_context());
     let bad_boot_adj = verify_authority_adjudication(
         &unconfigured_store,
         &t,
@@ -2577,7 +2572,7 @@ fn non_tofu_platform_bootstrap_and_atomic_tenant_provisioning() -> TestResult {
         display_name: "implicit-tenant-asset".to_owned(),
         hostname: None,
         aliases: vec![auth_alias_for(&t, "ek-implicit", now - 60, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: now,
     })?;
     let implicit_adj = verify_authority_adjudication(
@@ -2871,7 +2866,7 @@ fn safety_veto_freshness_holds_for_future_and_aged_assertions() -> TestResult {
         display_name: "clinical-mon-01".to_owned(),
         hostname: Some("mon01.hospital.example".to_owned()),
         aliases: vec![auth_alias_for(&t1, "mon-cert-01", now - 100, None)?],
-        actor: operator.clone(),
+        actor: auth_requester_principal(&t1, operator.clone())?,
         observed_at_unix: now,
     })?;
     let mut profile = sample_profile(
@@ -2963,7 +2958,7 @@ fn lifecycle_split_and_merge_enforce_requester_tenant_and_live_safety_vetoes() -
             display_name: name.to_owned(),
             hostname: Some(format!("{name}.hospital.example")),
             aliases: vec![auth_alias_for(&t1, val, now - 100, None)?],
-            actor: operator.clone(),
+            actor: auth_requester_principal(&t1, operator.clone())?,
             observed_at_unix: now,
         })?;
     }
@@ -3179,7 +3174,7 @@ fn merge_coalesces_colliding_edges_deterministically_and_preserves_overflow_evid
             display_name: name.to_owned(),
             hostname: Some(format!("{name}.hospital.example")),
             aliases: vec![auth_alias_for(&t1, val, now - 100, None)?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t1, actor.clone())?,
             observed_at_unix: now,
         })?;
     }
@@ -3358,7 +3353,7 @@ fn observation_age_bounds_and_expired_alias_correlation_ban() -> TestResult {
                 now - MAX_OBSERVATION_AGE_SECS - 10,
                 None
             )?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t1, actor.clone())?,
             observed_at_unix: now - MAX_OBSERVATION_AGE_SECS - 1,
         }),
         Err(InventoryError::InvalidField {
@@ -3375,7 +3370,7 @@ fn observation_age_bounds_and_expired_alias_correlation_ban() -> TestResult {
             display_name: "too-future".to_owned(),
             hostname: None,
             aliases: vec![auth_alias_for(&t1, "cert-future", now - 10, None)?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t1, actor.clone())?,
             observed_at_unix: now + MAX_SNAPSHOT_CLOCK_SKEW_SECS + 1,
         }),
         Err(InventoryError::InvalidField {
@@ -3396,7 +3391,7 @@ fn observation_age_bounds_and_expired_alias_correlation_ban() -> TestResult {
             now - MAX_OBSERVATION_AGE_SECS,
             None,
         )?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t1, actor.clone())?,
         observed_at_unix: now - MAX_OBSERVATION_AGE_SECS,
     })?;
     assert_eq!(
@@ -3413,7 +3408,7 @@ fn observation_age_bounds_and_expired_alias_correlation_ban() -> TestResult {
         display_name: "exact-skew-bound".to_owned(),
         hostname: None,
         aliases: vec![auth_alias_for(&t1, "cert-d2", now - 10, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t1, actor.clone())?,
         observed_at_unix: now + MAX_SNAPSHOT_CLOCK_SKEW_SECS,
     })?;
     assert_eq!(
@@ -3482,7 +3477,7 @@ fn observation_age_bounds_and_expired_alias_correlation_ban() -> TestResult {
             now - 100,
             Some(now + 50),
         )?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t1, actor.clone())?,
         observed_at_unix: now,
     })?;
 
@@ -3501,7 +3496,7 @@ fn observation_age_bounds_and_expired_alias_correlation_ban() -> TestResult {
                 now - 100,
                 Some(now + 50)
             )?],
-            actor,
+            actor: auth_requester_principal(&t1, actor)?,
             observed_at_unix: now + 20,
         }),
         Err(InventoryError::InvalidField {
@@ -3546,7 +3541,7 @@ fn safety_outbox_saturation_fails_closed_atomically_and_evicts_routine_telemetry
         display_name: "outbox-active".to_owned(),
         hostname: None,
         aliases: vec![a_active_alias_a, a_active_alias_b],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t1, actor.clone())?,
         observed_at_unix: now,
     })?;
     store.correlate_or_register_asset(AssetObservationRequest {
@@ -3555,7 +3550,7 @@ fn safety_outbox_saturation_fails_closed_atomically_and_evicts_routine_telemetry
         display_name: "outbox-a1".to_owned(),
         hostname: None,
         aliases: vec![auth_alias_for(&t1, "cert-outbox-1", now - 100, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t1, actor.clone())?,
         observed_at_unix: now,
     })?;
     store.correlate_or_register_asset(AssetObservationRequest {
@@ -3564,7 +3559,7 @@ fn safety_outbox_saturation_fails_closed_atomically_and_evicts_routine_telemetry
         display_name: "outbox-a2".to_owned(),
         hostname: None,
         aliases: vec![auth_alias_for(&t1, "cert-outbox-2", now - 100, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t1, actor.clone())?,
         observed_at_unix: now,
     })?;
     // Establish a safety profile on a_active before draining so we can later tighten it without adjudication.
@@ -3599,7 +3594,7 @@ fn safety_outbox_saturation_fails_closed_atomically_and_evicts_routine_telemetry
                 auth_alias_for(&t1, "cert-outbox-1", now - 100, None)?,
                 auth_alias_for(&t1, "cert-outbox-2", now - 100, None)?,
             ],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t1, actor.clone())?,
             observed_at_unix: now,
         })?;
         assert!(matches!(
@@ -3639,7 +3634,7 @@ fn safety_outbox_saturation_fails_closed_atomically_and_evicts_routine_telemetry
                 auth_alias_for(&t1, "cert-outbox-1", now - 100, None)?,
                 auth_alias_for(&t1, "cert-outbox-2", now - 100, None)?,
             ],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t1, actor.clone())?,
             observed_at_unix: now,
         }),
         Err(InventoryError::LimitExceeded {
@@ -3788,7 +3783,7 @@ fn safety_outbox_saturation_fails_closed_atomically_and_evicts_routine_telemetry
             display_name: format!("evict-{ev_id:x}"),
             hostname: None,
             aliases: vec![auth_alias_for(&t1, ev_cert, now - 100, None)?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t1, actor.clone())?,
             observed_at_unix: now,
         })?;
     }
@@ -3802,7 +3797,7 @@ fn safety_outbox_saturation_fails_closed_atomically_and_evicts_routine_telemetry
                 auth_alias_for(&t1, "cert-outbox-1", now - 100, None)?,
                 auth_alias_for(&t1, "cert-outbox-2", now - 100, None)?,
             ],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t1, actor.clone())?,
             observed_at_unix: now,
         })?;
     }
@@ -3846,7 +3841,7 @@ fn lazy_paginated_opengraph_export_matches_full_export_across_all_endpoint_kinds
             display_name: name.to_owned(),
             hostname: host.map(str::to_owned),
             aliases: vec![auth_alias_for(&t1, val, now - 100, None)?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t1, actor.clone())?,
             observed_at_unix: now,
         })?;
     }
@@ -4008,7 +4003,7 @@ fn future_skewed_snapshot_timestamps_clamp_to_trusted_clock_and_stay_fresh() -> 
         display_name: "skewed-host".to_owned(),
         hostname: Some("skewed.hospital.example".to_owned()),
         aliases: vec![auth_alias_for(&t1, "cert-skew-91", now - 100, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t1, actor.clone())?,
         observed_at_unix: now,
     })?;
 
@@ -4021,9 +4016,7 @@ fn future_skewed_snapshot_timestamps_clamp_to_trusted_clock_and_stay_fresh() -> 
         "linux",
         vec![sample_software("openssl")],
     )?;
-    let authenticator = AcceptingSnapshotAuthenticator {
-        expected_ref: "mtls-test-session",
-    };
+    let authenticator = test_verifier_context();
     let auth_snap = AuthenticatedSnapshot::authenticate_at(
         snap,
         SnapshotAuthStatus::Verified {
@@ -4138,7 +4131,7 @@ fn opengraph_node_prefix_kind_binding_and_reserved_safety_keys_enforced() -> Tes
         display_name: "roundtrip-asset".to_owned(),
         hostname: Some("rt.hospital.example".to_owned()),
         aliases: vec![auth_alias_for(&t1, "cert-rt-92", now - 100, None)?],
-        actor,
+        actor: auth_requester_principal(&t1, actor)?,
         observed_at_unix: now,
     })?;
     let exported = store.export_tenant_opengraph(&t1)?;
@@ -4309,7 +4302,7 @@ fn validate_not_future_skewed_accepts_exact_boundary_and_rejects_plus_one() -> T
         display_name: "SkewBoundaryHost".to_owned(),
         hostname: None,
         aliases: vec![auth_alias_for(&t, "ek-skew-rel-boundary", now, None)?],
-        actor,
+        actor: auth_requester_principal(&t, actor)?,
         observed_at_unix: now,
     })?;
 
