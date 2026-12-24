@@ -2,7 +2,12 @@
 //!
 //! `munio-tenancy` implements the IO-free tenancy domain model and repository ports:
 //! - Tenant aggregate lifecycle (`Provisioning`, `Active`, `Suspended`, `Offboarding`, `Purged`)
-//!   with legal-hold, compliance retention, and signed offboarding evidence guards.
+//!   with composition-root verifier context binding ([`tenant::OffboardingVerifierContext`],
+//!   [`tenant::OffboardingVerifierContextId`], [`tenant::OffboardingEvidenceVerifier`]),
+//!   single-use tenant- and revision-bound offboarding witnesses
+//!   ([`tenant::VerifiedOffboardingWitness`]), and context-bound completion audit receipts
+//!   ([`tenant::OffboardingCompletionAudit`]) enforcing legal-hold, compliance retention, and
+//!   signed evidence bundle clearance atomically with persistence.
 //! - Data residency policies with lock ratcheting, per-tenant fairness quotas, and privacy
 //!   processing/erasure precedence evaluation.
 //! - Tenant-scoped organisational hierarchies with cycle detection, depth bounds, and GPO-class

@@ -144,6 +144,23 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `ceremony_id` and `subject_digest`. Custom `ReplayStore` implementations must persist the
   consumed `(tenant_id, ceremony_id, subject_digest)` tuple alongside their independent ceremony
   and subject uniqueness indexes and return `Ok(true)` only when the exact triple was consumed.
+- **Tenant offboarding evidence boundary (`munio-tenancy`):** Replaced the public-field
+  `OffboardingGuards` struct with the hexagonal `OffboardingEvidenceVerifier` port,
+  `OffboardingEvidenceStatus`, composition-root `OffboardingVerifierContext` and opaque
+  `OffboardingVerifierContextId`, private-field single-use `VerifiedOffboardingWitness` (minted
+  only through `OffboardingVerifierContext::verify_offboarding_evidence` and stamped with the
+  context identity plus `(tenant_id, expected_revision, signed_evidence_digest)`), and
+  `OffboardingCompletionAudit`. `Tenant::complete_offboarding` now consumes the witness by value
+  and stamps the emitted `OffboardingCompletionAudit` with the same verifier-context identity.
+  `Tenant::validate_persisted_transition` and `TenantRepository::update_tenant` require a matching
+  offboarding audit receipt from the repository's configured `OffboardingVerifierContextId` for
+  transitions into `TenantLifecycleState::Purged`, rejecting missing receipts, foreign verifier
+  contexts, placeholder digests, and digest mismatches with distinct `OffboardingBlockReason`
+  variants (`MissingCompletionAudit`, `UntrustedVerifierContext`, `PlaceholderEvidenceDigest`,
+  `EvidenceDigestMismatch`, alongside `MissingSignedEvidenceBundle`, `ActiveLegalHold`, and
+  `ActiveRetentionObligation`). Authenticity of clearance depends on the composition root wiring
+  a trusted `OffboardingEvidenceVerifier` into the shared `OffboardingVerifierContext` bound to
+  the repository.
 
 ### Removed
 - Removed the unowned, non-expiring `ExecutionPermitLedger::reserve_step_permit` method from

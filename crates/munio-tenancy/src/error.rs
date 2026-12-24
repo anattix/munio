@@ -13,6 +13,14 @@ use crate::tenant::TenantLifecycleState;
 pub enum OffboardingBlockReason {
     /// A signed offboarding evidence bundle digest was not supplied.
     MissingSignedEvidenceBundle,
+    /// A persistence transition into `Purged` omitted the required [`crate::tenant::OffboardingCompletionAudit`] receipt.
+    MissingCompletionAudit,
+    /// A supplied offboarding evidence digest was the all-zero placeholder digest.
+    PlaceholderEvidenceDigest,
+    /// The persisted tenant row's offboarding evidence digest did not match the verified completion audit receipt.
+    EvidenceDigestMismatch,
+    /// The offboarding evidence verifier or completion audit receipt was not bound to the repository's configured verifier context.
+    UntrustedVerifierContext,
     /// An active legal hold prevents tenant data deletion.
     ActiveLegalHold,
     /// An active compliance retention obligation prevents tenant data deletion.
@@ -25,6 +33,10 @@ impl OffboardingBlockReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::MissingSignedEvidenceBundle => "missing_signed_evidence_bundle",
+            Self::MissingCompletionAudit => "missing_completion_audit",
+            Self::PlaceholderEvidenceDigest => "placeholder_evidence_digest",
+            Self::EvidenceDigestMismatch => "evidence_digest_mismatch",
+            Self::UntrustedVerifierContext => "untrusted_verifier_context",
             Self::ActiveLegalHold => "active_legal_hold",
             Self::ActiveRetentionObligation => "active_retention_obligation",
         }
@@ -419,6 +431,26 @@ mod tests {
         assert_eq!(codes.len(), cases.len());
 
         // Exercise remaining enum Display/as_str arms.
+        assert_eq!(
+            OffboardingBlockReason::MissingSignedEvidenceBundle.as_str(),
+            "missing_signed_evidence_bundle"
+        );
+        assert_eq!(
+            OffboardingBlockReason::MissingCompletionAudit.as_str(),
+            "missing_completion_audit"
+        );
+        assert_eq!(
+            OffboardingBlockReason::PlaceholderEvidenceDigest.as_str(),
+            "placeholder_evidence_digest"
+        );
+        assert_eq!(
+            OffboardingBlockReason::EvidenceDigestMismatch.as_str(),
+            "evidence_digest_mismatch"
+        );
+        assert_eq!(
+            OffboardingBlockReason::UntrustedVerifierContext.as_str(),
+            "untrusted_verifier_context"
+        );
         assert_eq!(
             OffboardingBlockReason::ActiveLegalHold.as_str(),
             "active_legal_hold"
