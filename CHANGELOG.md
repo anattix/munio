@@ -31,6 +31,19 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     exception scope coverage in `cargo xtask policy-check`.
 
 ### Changed
+- **Verified pinned CI Cargo tool binary caching (`.github/workflows/ci.yml`, `ci/tools.lock.toml`,
+  `ci/scripts/provision-cargo-tool.py`, `xtask`, `CONTRIBUTING.md`):**
+  - Added fail-closed, cross-OS verified caching for pinned CI Cargo tools (`cargo-nextest`,
+    `cargo-deny`, `cargo-vet`, `cargo-llvm-cov`, and `cargo-mutants`) using commit-SHA-pinned
+    `actions/cache` with exact keys bound to `install_format`, tool, version, Rust toolchain,
+    runner, target, and `hashFiles('ci/tools.lock.toml')` (zero `restore-keys`), paired with
+    `ci/scripts/provision-cargo-tool.py` for SHA-256 + executable `--version` verification and
+    automatic authenticated `cargo install --locked --force` fallback.
+  - Added commit-SHA pinning enforcement for all third-party workflow `uses:` references,
+    LF-normalized SHA-256 verification of `ci/scripts/provision-cargo-tool.py`, and full
+    `supply-chain` job contract validation in `cargo xtask policy-check`.
+  - Documented `cargo fetch --locked` and `MUNIO_TEST_TMPDIR` safe-ancestry prerequisites in
+    `CONTRIBUTING.md`.
 - **PostgreSQL 15–19 RLS conformance matrix & policy binding (`.github/workflows/ci.yml`,
   `xtask`):** Extended `postgres-rls-conformance-matrix` to all five supported PostgreSQL major
   versions (`15.20`, `16.16`, `17.12`, `18.7`, and `19.0`) with refreshed immutable

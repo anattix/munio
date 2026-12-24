@@ -139,6 +139,7 @@ fn copy_seed_files(src_root: &Path, dst_root: &Path) -> Result<(), String> {
         "ci/gates.toml",
         "ci/matrix.toml",
         "ci/tools.lock.toml",
+        "ci/scripts/provision-cargo-tool.py",
         "ci/scripts/verify-cargo-config.py",
         "governance/identities.toml",
         "governance/exceptions.toml",
@@ -991,6 +992,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "ci/gates.toml",
         "ci/matrix.toml",
         "ci/tools.lock.toml",
+        "ci/scripts/provision-cargo-tool.py",
         "ci/scripts/verify-cargo-config.py",
         "ci/hygiene-rules.toml",
         "governance/identities.toml",
@@ -8305,5 +8307,392 @@ fn io_free_domain_crates_boundary_e2e() -> Result<(), String> {
         run_policy_check_clean_env(root_str).err().as_deref(),
         Some("unknown-io-free-domain-crate")
     );
+    Ok(())
+}
+
+#[test]
+fn policy_check_rejects_unpinned_workflow_action_and_tampered_tool_cache_script()
+-> Result<(), String> {
+    let seed = TempDirGuard(make_temp_seed("tool-cache-policy-drift")?);
+    let root_str = seed.0.to_str().ok_or_else(|| "non-utf8-path".to_owned())?;
+    run_policy_check_clean_env(root_str)?;
+
+    // 1. Tampering with ci/scripts/provision-cargo-tool.py fails closed on digest verification.
+    let script_path = seed.0.join("ci/scripts/provision-cargo-tool.py");
+    let orig_script =
+        fs::read_to_string(&script_path).map_err(|e| format!("read provision script: {e}"))?;
+    fs::write(&script_path, format!("{orig_script}# tampered\n"))
+        .map_err(|e| format!("write tampered script: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(root_str).err().as_deref(),
+        Some("ci-tool-cache-script-digest-mismatch")
+    );
+    fs::write(&script_path, &orig_script).map_err(|e| format!("restore provision script: {e}"))?;
+    run_policy_check_clean_env(root_str)?;
+
+    // 2. Adding restore-keys to actions/cache fails closed.
+    let ci_path = seed.0.join(".github/workflows/ci.yml");
+    let orig_ci = fs::read_to_string(&ci_path).map_err(|e| format!("read ci.yml: {e}"))?;
+    let restore_keys_ci = orig_ci.replacen(
+        "          path: ~/.munio-tool-cache/cargo-nextest\n",
+        "          path: ~/.munio-tool-cache/cargo-nextest\n          restore-keys: munio-tool-\n",
+        1,
+    );
+    assert_ne!(restore_keys_ci, orig_ci);
+    fs::write(&ci_path, &restore_keys_ci).map_err(|e| format!("write restore-keys ci: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(root_str).err().as_deref(),
+        Some("ci-matrix-job-drift")
+    );
+
+    // 3. Replacing a SHA-pinned actions/cache with a mutable tag fails closed on action pinning.
+    let mutable_tag_ci = orig_ci.replacen(
+        "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+        "actions/cache@v6",
+        1,
+    );
+    assert_ne!(mutable_tag_ci, orig_ci);
+    fs::write(&ci_path, &mutable_tag_ci).map_err(|e| format!("write mutable-tag ci: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(root_str).err().as_deref(),
+        Some("unpinned-workflow-action")
+    );
+    fs::write(&ci_path, &orig_ci).map_err(|e| format!("restore ci.yml: {e}"))?;
+    run_policy_check_clean_env(root_str)?;
+
+    // 4. Unpinned action in another workflow file (scheduled.yml) also fails closed.
+    let sched_path = seed.0.join(".github/workflows/scheduled.yml");
+    let orig_sched =
+        fs::read_to_string(&sched_path).map_err(|e| format!("read scheduled.yml: {e}"))?;
+    let mutable_sched = orig_sched.replacen(
+        "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+        "actions/checkout@v4",
+        1,
+    );
+    assert_ne!(mutable_sched, orig_sched);
+    fs::write(&sched_path, &mutable_sched).map_err(|e| format!("write mutable sched: {e}"))?;
+    let err = run_policy_check_clean_env(root_str)
+        .err()
+        .ok_or_else(|| "expected unpinned-workflow-action error".to_owned())?;
+    assert!(
+        err.contains("unpinned-workflow-action"),
+        "expected unpinned-workflow-action in error, got: {err}"
+    );
+    Ok(())
+}
+
+fn find_python_311() -> Option<String> {
+    for candidate in ["python3", "python"] {
+        let ok = Command::new(candidate)
+            .args([
+                "-c",
+                "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)",
+            ])
+            .output()
+            .ok()
+            .is_some_and(|out| out.status.success());
+        if ok {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+#[test]
+fn provision_cargo_tool_script_e2e_verifies_cache_and_fallback() -> Result<(), String> {
+    let Some(python_bin) = find_python_311() else {
+        return Err(
+            "python >= 3.11 is required to test ci/scripts/provision-cargo-tool.py".to_owned(),
+        );
+    };
+    let root = repo_root()?;
+    let script_path = root.join("ci/scripts/provision-cargo-tool.py");
+    let work = TempDirGuard(create_private_temp_dir("munio-provision-tool-e2e")?);
+
+    // Compile one tiny native Rust fixture executable so the test works identically on Linux,
+    // macOS, and Windows (.exe) without relying on `chmod(2)` or POSIX shebangs.
+    let fixture_src = work.0.join("mock_tool.rs");
+    let exe_suffix = std::env::consts::EXE_SUFFIX;
+    let mock_cargo = work.0.join(format!("mock-cargo{exe_suffix}"));
+    let mock_tool_template = work.0.join(format!("mock-tool-template{exe_suffix}"));
+    let bin_name = format!("cargo-nextest{exe_suffix}");
+
+    fs::write(
+        &fixture_src,
+        r#"
+use std::env;
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("install") {
+        if let Ok(log_path) = env::var("MUNIO_MOCK_CARGO_LOG") {
+            let mut file = match fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+                Ok(f) => f,
+                Err(_) => return ExitCode::from(2),
+            };
+            let _ = writeln!(file, "{}", args.join(" "));
+        }
+        let template = match env::var("MUNIO_MOCK_TOOL_TEMPLATE") {
+            Ok(v) => PathBuf::from(v),
+            Err(_) => return ExitCode::from(3),
+        };
+        let bin_dir = match env::var("MUNIO_MOCK_BIN_DIR") {
+            Ok(v) => PathBuf::from(v),
+            Err(_) => return ExitCode::from(4),
+        };
+        let bin_name = match env::var("MUNIO_MOCK_BIN_NAME") {
+            Ok(v) => v,
+            Err(_) => return ExitCode::from(5),
+        };
+        if fs::create_dir_all(&bin_dir).is_err() {
+            return ExitCode::from(6);
+        }
+        let bytes = match fs::read(&template) {
+            Ok(b) => b,
+            Err(_) => return ExitCode::from(7),
+        };
+        let dst = bin_dir.join(&bin_name);
+        if write_executable(&dst, &bytes).is_err() {
+            return ExitCode::from(8);
+        }
+        return ExitCode::SUCCESS;
+    }
+    if args.as_slice() == ["nextest", "--version"] {
+        let line = env::var("MUNIO_MOCK_VERSION_LINE")
+            .unwrap_or_else(|_| "cargo-nextest 0.9.152 (test-fixture)".to_owned());
+        println!("{line}");
+        return ExitCode::SUCCESS;
+    }
+    eprintln!("unexpected args: {args:?}");
+    ExitCode::from(9)
+}
+
+#[cfg(unix)]
+fn write_executable(dst: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o755)
+        .open(dst)?;
+    f.write_all(bytes)
+}
+
+#[cfg(not(unix))]
+fn write_executable(dst: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    fs::write(dst, bytes)
+}
+"#,
+    )
+    .map_err(|e| format!("write fixture source: {e}"))?;
+
+    let rustc_bin = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+    for out_bin in [&mock_cargo, &mock_tool_template] {
+        let out = Command::new(&rustc_bin)
+            .args(["--edition", "2024"])
+            .arg(&fixture_src)
+            .arg("-o")
+            .arg(out_bin)
+            .output()
+            .map_err(|e| format!("spawn rustc for fixture: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "compile mock fixture failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
+
+    let cache_dir = work.0.join("tool-cache");
+    let bin_dir = work.0.join("cargo-bin");
+    let cargo_log = work.0.join("cargo.log");
+
+    let run_provision =
+        |extra_args: &[&str], version_line: &str| -> Result<std::process::Output, String> {
+            Command::new(&python_bin)
+                .arg(&script_path)
+                .args([
+                    "--tool",
+                    "cargo-nextest",
+                    "--subcommand",
+                    "nextest",
+                    "--version",
+                    "0.9.152",
+                    "--toolchain",
+                    "1.100.1",
+                    "--runner",
+                    "ubuntu-24.04",
+                    "--target",
+                    "x86_64-unknown-linux-gnu",
+                    "--install-format",
+                    "cargo-install-locked-v1",
+                    "--cache-dir",
+                ])
+                .arg(&cache_dir)
+                .arg("--bin-dir")
+                .arg(&bin_dir)
+                .arg("--cargo-bin")
+                .arg(&mock_cargo)
+                .args(extra_args)
+                .env("MUNIO_MOCK_CARGO_LOG", &cargo_log)
+                .env("MUNIO_MOCK_TOOL_TEMPLATE", &mock_tool_template)
+                .env("MUNIO_MOCK_BIN_DIR", &bin_dir)
+                .env("MUNIO_MOCK_BIN_NAME", &bin_name)
+                .env("MUNIO_MOCK_VERSION_LINE", version_line)
+                .output()
+                .map_err(|e| format!("spawn provision-cargo-tool.py: {e}"))
+        };
+
+    // 1. --verify-only fails closed on empty cache.
+    let verify_miss = run_provision(&["--verify-only"], "cargo-nextest 0.9.152 (test-fixture)")?;
+    assert!(
+        !verify_miss.status.success(),
+        "--verify-only must fail on cache miss"
+    );
+
+    // 2. Cache miss invokes exact `cargo install --locked --force cargo-nextest@0.9.152` and populates cache.
+    let miss_out = run_provision(&[], "cargo-nextest 0.9.152 (test-fixture)")?;
+    assert!(
+        miss_out.status.success(),
+        "cache miss fallback failed: {}",
+        String::from_utf8_lossy(&miss_out.stderr)
+    );
+    let logged = fs::read_to_string(&cargo_log).map_err(|e| format!("read cargo log: {e}"))?;
+    assert_eq!(
+        logged.lines().collect::<Vec<_>>(),
+        vec!["install --locked --force cargo-nextest@0.9.152"]
+    );
+    assert!(cache_dir.join(&bin_name).is_file());
+    assert!(cache_dir.join("identity.json").is_file());
+    assert!(bin_dir.join(&bin_name).is_file());
+
+    // 3. --verify-only succeeds on freshly populated valid cache.
+    let verify_hit = run_provision(&["--verify-only"], "cargo-nextest 0.9.152 (test-fixture)")?;
+    assert!(
+        verify_hit.status.success(),
+        "--verify-only must pass on valid cache: {}",
+        String::from_utf8_lossy(&verify_hit.stderr)
+    );
+
+    // 4. Verified cache hit restores binary into bin_dir and SKIPS cargo install.
+    fs::remove_file(bin_dir.join(&bin_name)).map_err(|e| format!("remove installed bin: {e}"))?;
+    let hit_out = run_provision(&[], "cargo-nextest 0.9.152 (test-fixture)")?;
+    assert!(
+        hit_out.status.success(),
+        "verified cache hit failed: {}",
+        String::from_utf8_lossy(&hit_out.stderr)
+    );
+    assert!(bin_dir.join(&bin_name).is_file());
+    let logged_after_hit =
+        fs::read_to_string(&cargo_log).map_err(|e| format!("read cargo log after hit: {e}"))?;
+    assert_eq!(
+        logged_after_hit.lines().count(),
+        1,
+        "verified cache hit must not invoke cargo install"
+    );
+
+    // 5. Corrupted cached binary (bitflip -> SHA-256 mismatch) triggers clean fallback rebuild.
+    let cached_bin_path = cache_dir.join(&bin_name);
+    let mut corrupted = fs::read(&cached_bin_path).map_err(|e| format!("read cached bin: {e}"))?;
+    if let Some(last) = corrupted.last_mut() {
+        *last ^= 0xff;
+    }
+    fs::write(&cached_bin_path, &corrupted).map_err(|e| format!("write corrupted bin: {e}"))?;
+    let corrupt_verify = run_provision(&["--verify-only"], "cargo-nextest 0.9.152 (test-fixture)")?;
+    assert!(
+        !corrupt_verify.status.success(),
+        "corrupted binary must fail --verify-only"
+    );
+    let corrupt_recover = run_provision(&[], "cargo-nextest 0.9.152 (test-fixture)")?;
+    assert!(
+        corrupt_recover.status.success(),
+        "corrupted cache fallback failed: {}",
+        String::from_utf8_lossy(&corrupt_recover.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&cargo_log)
+            .map_err(|e| format!("read cargo log: {e}"))?
+            .lines()
+            .count(),
+        2
+    );
+
+    // 6. Tampered identity.json metadata (toolchain mismatch) and unexpected extra file both fail closed.
+    let identity_path = cache_dir.join("identity.json");
+    let orig_identity =
+        fs::read_to_string(&identity_path).map_err(|e| format!("read identity.json: {e}"))?;
+    let tampered_identity = orig_identity.replace("1.100.1", "1.99.0");
+    assert_ne!(tampered_identity, orig_identity);
+    fs::write(&identity_path, &tampered_identity)
+        .map_err(|e| format!("write tampered identity: {e}"))?;
+    assert!(
+        !run_provision(&["--verify-only"], "cargo-nextest 0.9.152 (test-fixture)")?
+            .status
+            .success(),
+        "mismatched toolchain in identity.json must fail --verify-only"
+    );
+    fs::write(&identity_path, &orig_identity).map_err(|e| format!("restore identity: {e}"))?;
+    fs::write(cache_dir.join("unexpected.txt"), "poison")
+        .map_err(|e| format!("write extra cache file: {e}"))?;
+    assert!(
+        !run_provision(&["--verify-only"], "cargo-nextest 0.9.152 (test-fixture)")?
+            .status
+            .success(),
+        "unexpected file in cache dir must fail --verify-only"
+    );
+    let recover_extra = run_provision(&[], "cargo-nextest 0.9.152 (test-fixture)")?;
+    assert!(recover_extra.status.success());
+    assert!(!cache_dir.join("unexpected.txt").exists());
+    assert_eq!(
+        fs::read_to_string(&cargo_log)
+            .map_err(|e| format!("read cargo log: {e}"))?
+            .lines()
+            .count(),
+        3
+    );
+
+    // 7. On Unix, symlinked identity.json or cached binary is rejected and cleaned without following.
+    #[cfg(unix)]
+    {
+        let decoy = work.0.join("decoy.json");
+        fs::write(&decoy, &orig_identity).map_err(|e| format!("write decoy: {e}"))?;
+        fs::remove_file(&identity_path).map_err(|e| format!("remove identity: {e}"))?;
+        std::os::unix::fs::symlink(&decoy, &identity_path)
+            .map_err(|e| format!("symlink identity: {e}"))?;
+        assert!(
+            !run_provision(&["--verify-only"], "cargo-nextest 0.9.152 (test-fixture)")?
+                .status
+                .success(),
+            "symlinked identity.json must fail --verify-only"
+        );
+        let recover_symlink = run_provision(&[], "cargo-nextest 0.9.152 (test-fixture)")?;
+        assert!(recover_symlink.status.success());
+        assert!(
+            decoy.is_file(),
+            "decoy target must not be deleted or modified"
+        );
+    }
+
+    // 8. Freshly installed binary reporting wrong version fails closed and refuses to cache.
+    fs::remove_dir_all(&cache_dir).map_err(|e| format!("clear cache dir: {e}"))?;
+    let wrong_ver = run_provision(&[], "cargo-nextest 0.9.999 (wrong-version)")?;
+    assert!(
+        !wrong_ver.status.success(),
+        "wrong version from freshly installed binary must fail closed"
+    );
+    assert!(
+        !cache_dir.join("identity.json").exists(),
+        "failed post-install verification must not populate cache"
+    );
+    assert!(
+        !bin_dir.join(&bin_name).exists(),
+        "failed post-install verification must remove unverified binary"
+    );
+
     Ok(())
 }

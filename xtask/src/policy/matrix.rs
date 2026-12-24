@@ -8,12 +8,19 @@ use super::workflow::{
     find_env_var_for_expr, is_failure_suppressed_flag, is_valid_shell_ident,
     job_has_read_only_permissions, parse_custody_seal_gate_contract,
     parse_exact_logical_shell_lines, parse_workflow_jobs_raw, step_enforces_custody_seal_gate,
-    step_is_exact_pre_cargo_action, step_is_pinned_checkout, strip_comment_outside_quotes,
+    step_is_exact_pre_cargo_action, step_is_pinned_cache, step_is_pinned_checkout,
+    strip_comment_outside_quotes,
 };
-use crate::hygiene::unquote_toml_string;
+use crate::hygiene::{sha256_hex, unquote_toml_string};
 
 const PRIMARY_LINUX_TARGET: &str = "x86_64-unknown-linux-gnu";
 const PRIMARY_LINUX_RUNNER: &str = "ubuntu-24.04";
+const SUPPLY_CHAIN_JOB: &str = "supply-chain";
+const SUPPLY_CHAIN_JOB_NAME: &str = "Supply-Chain Gates";
+const TOOL_CACHE_SCRIPT_PATH: &str = "ci/scripts/provision-cargo-tool.py";
+/// Pinned LF-normalized SHA-256 digest of `ci/scripts/provision-cargo-tool.py`.
+pub(crate) const PINNED_PROVISION_CARGO_TOOL_SCRIPT_SHA256: &str =
+    "dd35c7e786a9545caa1644160198d086651e53502d7599c0caa961639a608680";
 const COVERAGE_CHECK_JOB: &str = "coverage-check";
 const KANI_PROOFS_JOB: &str = "kani-proofs";
 const MAX_KANI_PROOFS_TIMEOUT_MINUTES: u32 = 120;
@@ -417,6 +424,121 @@ fn extract_pinned_active_tool_version(
     Ok(version)
 }
 
+fn extract_pinned_tool_cache_format(tools_lock_toml: &str) -> Result<String, String> {
+    let format = extract_toml_string(tools_lock_toml, "tool_cache", "install_format")
+        .map_err(|_| "invalid-ci-tool-cache-format".to_owned())?
+        .ok_or_else(|| "missing-ci-tool-cache-format".to_owned())?;
+    if format.is_empty()
+        || !format
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err("invalid-ci-tool-cache-format".to_owned());
+    }
+    Ok(format)
+}
+
+/// Verify that `ci/scripts/provision-cargo-tool.py` matches its reviewed pinned LF-normalized
+/// SHA-256 digest.
+pub(crate) fn validate_provision_cargo_tool_script_digest(script_py: &str) -> Result<(), String> {
+    let lf = script_py.replace("\r\n", "\n");
+    if sha256_hex(lf.as_bytes()) != PINNED_PROVISION_CARGO_TOOL_SCRIPT_SHA256 {
+        return Err("ci-tool-cache-script-digest-mismatch".to_owned());
+    }
+    Ok(())
+}
+
+struct ToolCacheSpec<'a> {
+    tool: &'a str,
+    subcommand: &'a str,
+    version: &'a str,
+    toolchain: &'a str,
+    runner: &'a str,
+    target: &'a str,
+    install_format: &'a str,
+}
+
+impl ToolCacheSpec<'_> {
+    fn cache_path(&self) -> String {
+        format!("~/.munio-tool-cache/{}", self.tool)
+    }
+
+    fn cache_key(&self) -> String {
+        format!(
+            "munio-tool-{}-{}-{}-{}-{}-{}-${{{{ hashFiles('ci/tools.lock.toml') }}}}",
+            self.install_format, self.tool, self.version, self.toolchain, self.runner, self.target
+        )
+    }
+
+    fn linux_provision_cmd(&self) -> String {
+        format!(
+            "python3 {TOOL_CACHE_SCRIPT_PATH} --tool {} --subcommand {} --version {} --toolchain {} --runner {} --target {} --install-format {}",
+            self.tool,
+            self.subcommand,
+            self.version,
+            self.toolchain,
+            self.runner,
+            self.target,
+            self.install_format
+        )
+    }
+}
+
+fn step_caches_pinned_tool(step: &WorkflowStep, spec: &ToolCacheSpec<'_>) -> bool {
+    step_is_pinned_cache(step, &spec.cache_path(), &spec.cache_key())
+}
+
+fn step_provisions_pinned_linux_tool(step: &WorkflowStep, spec: &ToolCacheSpec<'_>) -> bool {
+    if !step.env.is_empty() {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    lines == [spec.linux_provision_cmd()]
+}
+
+fn step_provisions_pinned_native_nextest(
+    step: &WorkflowStep,
+    nextest_version: &str,
+    toolchain_channel: &str,
+    install_format: &str,
+) -> bool {
+    if step.env.len() != 2 {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, true) else {
+        return false;
+    };
+    let Some(runner_var) = find_env_var_for_expr(&step.env, "matrix.runner") else {
+        return false;
+    };
+    let Some(target_var) = find_env_var_for_expr(&step.env, "matrix.target") else {
+        return false;
+    };
+    if !is_valid_shell_ident(runner_var) || !is_valid_shell_ident(target_var) {
+        return false;
+    }
+    let expected = [
+        "set -euo pipefail".to_owned(),
+        "python_bin=\"\"".to_owned(),
+        "for candidate in python3 python; do".to_owned(),
+        "if command -v \"${candidate}\" >/dev/null 2>&1 && \"${candidate}\" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then".to_owned(),
+        "python_bin=\"${candidate}\"".to_owned(),
+        "break".to_owned(),
+        "fi".to_owned(),
+        "done".to_owned(),
+        "if [ -z \"${python_bin}\" ]; then".to_owned(),
+        "echo \"provision-cargo-tool: python >= 3.11 is required\" >&2".to_owned(),
+        "exit 1".to_owned(),
+        "fi".to_owned(),
+        format!(
+            "\"${{python_bin}}\" {TOOL_CACHE_SCRIPT_PATH} --tool cargo-nextest --subcommand nextest --version {nextest_version} --toolchain {toolchain_channel} --runner \"${{{runner_var}}}\" --target \"${{{target_var}}}\" --install-format {install_format}"
+        ),
+    ];
+    lines == expected
+}
+
 fn step_clean_shell_lines(step: &WorkflowStep, require_explicit_bash: bool) -> Option<Vec<String>> {
     let shell_ok = if require_explicit_bash {
         step.shell.as_deref() == Some("bash")
@@ -468,23 +590,6 @@ fn step_verifies_native_host_target(step: &WorkflowStep, toolchain_channel: &str
         "fi".to_owned(),
     ];
     lines == expected
-}
-
-fn step_installs_pinned_nextest(
-    step: &WorkflowStep,
-    nextest_version: &str,
-    require_explicit_bash: bool,
-) -> bool {
-    if !step.env.is_empty() {
-        return false;
-    }
-    let Some(lines) = step_clean_shell_lines(step, require_explicit_bash) else {
-        return false;
-    };
-    lines
-        == [format!(
-            "cargo install --locked cargo-nextest@{nextest_version}"
-        )]
 }
 
 fn step_runs_native_nextest_suite(step: &WorkflowStep) -> bool {
@@ -550,7 +655,7 @@ fn step_runs_primary_doctests(step: &WorkflowStep) -> bool {
         ]
 }
 
-fn step_installs_pinned_llvm_cov(step: &WorkflowStep, llvm_cov_version: &str) -> bool {
+fn step_installs_pinned_llvm_cov(step: &WorkflowStep, cov_spec: &ToolCacheSpec<'_>) -> bool {
     if !step.env.is_empty() {
         return false;
     }
@@ -560,8 +665,60 @@ fn step_installs_pinned_llvm_cov(step: &WorkflowStep, llvm_cov_version: &str) ->
     lines
         == [
             "rustup component add llvm-tools-preview".to_owned(),
-            format!("cargo install --locked cargo-llvm-cov@{llvm_cov_version}"),
+            cov_spec.linux_provision_cmd(),
         ]
+}
+
+fn step_provisions_pinned_supply_chain_tools(
+    step: &WorkflowStep,
+    deny_spec: &ToolCacheSpec<'_>,
+    vet_spec: &ToolCacheSpec<'_>,
+) -> bool {
+    if !step.env.is_empty() {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    lines
+        == [
+            deny_spec.linux_provision_cmd(),
+            vet_spec.linux_provision_cmd(),
+        ]
+}
+
+fn step_provisions_supply_chain_deps_and_db(step: &WorkflowStep) -> bool {
+    if !step.env.is_empty() {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    lines
+        == [
+            "cargo fetch --locked",
+            "cargo deny --locked --all-features fetch db",
+        ]
+}
+
+fn step_runs_supply_chain_deny_check(step: &WorkflowStep) -> bool {
+    if !step.env.is_empty() {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    lines == ["cargo deny --locked --offline --all-features check"]
+}
+
+fn step_runs_supply_chain_vet_check(step: &WorkflowStep) -> bool {
+    if !step.env.is_empty() {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    lines == ["cargo vet --locked"]
 }
 
 fn step_installs_pinned_kani(step: &WorkflowStep, kani_version: &str) -> bool {
@@ -601,19 +758,6 @@ fn step_runs_primary_coverage_gate(step: &WorkflowStep) -> bool {
             "cargo fetch --locked",
             "cargo xtask verify-coverage",
         ]
-}
-
-fn step_installs_pinned_mutants(step: &WorkflowStep, mutants_version: &str) -> bool {
-    if !step.env.is_empty() {
-        return false;
-    }
-    let Some(lines) = step_clean_shell_lines(step, false) else {
-        return false;
-    };
-    lines
-        == [format!(
-            "cargo install --locked cargo-mutants@{mutants_version}"
-        )]
 }
 
 fn step_runs_primary_mutation_shard(step: &WorkflowStep) -> bool {
@@ -761,7 +905,7 @@ fn validate_primary_linux_executor_job(
     job: &WorkflowJob,
     primary_runner: &str,
     contract: &CustodySealGateContract,
-    nextest_version: &str,
+    nextest_spec: &ToolCacheSpec<'_>,
 ) -> bool {
     if job.if_expr.is_some()
         || is_failure_suppressed_flag(job.continue_on_error.as_deref())
@@ -788,7 +932,7 @@ fn validate_primary_linux_executor_job(
     if !step_is_exact_pre_cargo_action(pre_cargo, &contract.pre_cargo_action) {
         return false;
     }
-    let mut saw_install = false;
+    let mut nextest_provision_count: usize = 0;
     let mut fetch_count: usize = 0;
     let mut saw_fetch_before_nextest = false;
     let mut unix_cross_check_count: usize = 0;
@@ -796,19 +940,28 @@ fn validate_primary_linux_executor_job(
     let mut umask_nextest_count: usize = 0;
     let mut saw_doctest = false;
     let mut approver_release_provenance_count: usize = 0;
-    for step in remaining {
-        if step_installs_pinned_nextest(step, nextest_version, false) {
-            saw_install = true;
-        } else if step_fetches_all_locked_dependencies(step) {
+    let mut steps = remaining.iter();
+    while let Some(step) = steps.next() {
+        if step_caches_pinned_tool(step, nextest_spec) {
+            let Some(next_step) = steps.next() else {
+                return false;
+            };
+            if !step_provisions_pinned_linux_tool(next_step, nextest_spec) {
+                return false;
+            }
+            nextest_provision_count = nextest_provision_count.saturating_add(1);
+            continue;
+        }
+        if step_fetches_all_locked_dependencies(step) {
             fetch_count = fetch_count.saturating_add(1);
             if !saw_nextest {
                 saw_fetch_before_nextest = true;
             }
         } else if step_runs_unix_cross_target_check(step) {
             unix_cross_check_count = unix_cross_check_count.saturating_add(1);
-        } else if saw_install && step_runs_primary_nextest_suite(step) {
+        } else if nextest_provision_count == 1 && step_runs_primary_nextest_suite(step) {
             saw_nextest = true;
-        } else if saw_install && step_runs_umask_nextest_suite(step) {
+        } else if nextest_provision_count == 1 && step_runs_umask_nextest_suite(step) {
             umask_nextest_count = umask_nextest_count.saturating_add(1);
         } else if step_runs_primary_doctests(step) {
             saw_doctest = true;
@@ -818,7 +971,8 @@ fn validate_primary_linux_executor_job(
             return false;
         }
     }
-    saw_nextest
+    nextest_provision_count == 1
+        && saw_nextest
         && saw_doctest
         && fetch_count == 1
         && saw_fetch_before_nextest
@@ -827,11 +981,55 @@ fn validate_primary_linux_executor_job(
         && approver_release_provenance_count == 1
 }
 
+fn validate_primary_supply_chain_job(
+    job: &WorkflowJob,
+    primary_runner: &str,
+    pre_cargo_action: &str,
+    deny_spec: &ToolCacheSpec<'_>,
+    vet_spec: &ToolCacheSpec<'_>,
+) -> bool {
+    if job.name.as_deref() != Some(SUPPLY_CHAIN_JOB_NAME)
+        || job.if_expr.is_some()
+        || is_failure_suppressed_flag(job.continue_on_error.as_deref())
+        || !job_has_read_only_permissions(job)
+        || !job.timeout_minutes.is_some_and(|mins| mins <= 60)
+        || !job.env.is_empty()
+        || !job.needs.is_empty()
+        || job.strategy_fail_fast.is_some()
+        || job.has_matrix_include
+        || !job.matrix_axes.is_empty()
+        || job.runs_on.as_deref() != Some(primary_runner)
+    {
+        return false;
+    }
+    let [
+        checkout,
+        pre_cargo,
+        cache_deny,
+        cache_vet,
+        provision_tools,
+        fetch_and_db,
+        deny_check,
+        vet_check,
+    ] = job.steps.as_slice()
+    else {
+        return false;
+    };
+    step_is_pinned_checkout(checkout, None)
+        && step_is_exact_pre_cargo_action(pre_cargo, pre_cargo_action)
+        && step_caches_pinned_tool(cache_deny, deny_spec)
+        && step_caches_pinned_tool(cache_vet, vet_spec)
+        && step_provisions_pinned_supply_chain_tools(provision_tools, deny_spec, vet_spec)
+        && step_provisions_supply_chain_deps_and_db(fetch_and_db)
+        && step_runs_supply_chain_deny_check(deny_check)
+        && step_runs_supply_chain_vet_check(vet_check)
+}
+
 fn validate_primary_coverage_job(
     job: &WorkflowJob,
     primary_runner: &str,
     pre_cargo_action: &str,
-    llvm_cov_version: &str,
+    cov_spec: &ToolCacheSpec<'_>,
 ) -> bool {
     if job.if_expr.is_some()
         || is_failure_suppressed_flag(job.continue_on_error.as_deref())
@@ -846,12 +1044,13 @@ fn validate_primary_coverage_job(
     {
         return false;
     }
-    let [checkout, pre_cargo, install_cov, run_cov] = job.steps.as_slice() else {
+    let [checkout, pre_cargo, cache_cov, install_cov, run_cov] = job.steps.as_slice() else {
         return false;
     };
     step_is_pinned_checkout(checkout, None)
         && step_is_exact_pre_cargo_action(pre_cargo, pre_cargo_action)
-        && step_installs_pinned_llvm_cov(install_cov, llvm_cov_version)
+        && step_caches_pinned_tool(cache_cov, cov_spec)
+        && step_installs_pinned_llvm_cov(install_cov, cov_spec)
         && step_runs_primary_coverage_gate(run_cov)
 }
 
@@ -889,7 +1088,7 @@ fn validate_primary_mutation_shards_job(
     job: &WorkflowJob,
     primary_runner: &str,
     pre_cargo_action: &str,
-    mutants_version: &str,
+    mutants_spec: &ToolCacheSpec<'_>,
 ) -> bool {
     if job.if_expr.as_deref() != Some(MUTATION_SHARDS_IF_EXPR)
         || is_failure_suppressed_flag(job.continue_on_error.as_deref())
@@ -907,12 +1106,20 @@ fn validate_primary_mutation_shards_job(
     {
         return false;
     }
-    let [checkout, pre_cargo, install_mutants, run_mutants] = job.steps.as_slice() else {
+    let [
+        checkout,
+        pre_cargo,
+        cache_mutants,
+        provision_mutants,
+        run_mutants,
+    ] = job.steps.as_slice()
+    else {
         return false;
     };
     step_is_pinned_checkout(checkout, None)
         && step_is_exact_pre_cargo_action(pre_cargo, pre_cargo_action)
-        && step_installs_pinned_mutants(install_mutants, mutants_version)
+        && step_caches_pinned_tool(cache_mutants, mutants_spec)
+        && step_provisions_pinned_linux_tool(provision_mutants, mutants_spec)
         && step_runs_primary_mutation_shard(run_mutants)
 }
 
@@ -922,6 +1129,7 @@ fn validate_native_matrix_job(
     pre_cargo_action: &str,
     toolchain_channel: &str,
     nextest_version: &str,
+    install_format: &str,
 ) -> bool {
     if job.name.is_some()
         || job.if_expr.is_some()
@@ -952,11 +1160,21 @@ fn validate_native_matrix_job(
     if &actual_pairs != expected_pairs {
         return false;
     }
+    let native_nextest_cache_spec = ToolCacheSpec {
+        tool: "cargo-nextest",
+        subcommand: "nextest",
+        version: nextest_version,
+        toolchain: toolchain_channel,
+        runner: "${{ matrix.runner }}",
+        target: "${{ matrix.target }}",
+        install_format,
+    };
     let [
         checkout,
         pre_cargo,
         host_check,
-        install_nextest,
+        cache_nextest,
+        provision_nextest,
         nextest,
         doctest,
     ] = job.steps.as_slice()
@@ -966,7 +1184,13 @@ fn validate_native_matrix_job(
     step_is_pinned_checkout(checkout, None)
         && step_is_exact_pre_cargo_action(pre_cargo, pre_cargo_action)
         && step_verifies_native_host_target(host_check, toolchain_channel)
-        && step_installs_pinned_nextest(install_nextest, nextest_version, true)
+        && step_caches_pinned_tool(cache_nextest, &native_nextest_cache_spec)
+        && step_provisions_pinned_native_nextest(
+            provision_nextest,
+            nextest_version,
+            toolchain_channel,
+            install_format,
+        )
         && step_runs_native_nextest_suite(nextest)
         && step_runs_native_doctests(doctest)
 }
@@ -1156,6 +1380,9 @@ pub(crate) fn validate_ci_matrix_bindings(
     if locked_toolchain_channel != toolchain_channel {
         return Err("ci-matrix-toolchain-drift".to_owned());
     }
+    let tool_cache_format = extract_pinned_tool_cache_format(tools_lock_toml)?;
+    let deny_version = extract_pinned_active_tool_version(tools_lock_toml, "tools.cargo-deny")?;
+    let vet_version = extract_pinned_active_tool_version(tools_lock_toml, "tools.cargo-vet")?;
     let nextest_version =
         extract_pinned_active_tool_version(tools_lock_toml, "tools.cargo-nextest")?;
     let llvm_cov_version =
@@ -1211,6 +1438,7 @@ pub(crate) fn validate_ci_matrix_bindings(
     let mut executor_job: Option<WorkflowJob> = None;
     let mut matrix_job: Option<WorkflowJob> = None;
     let mut aggregate_job: Option<WorkflowJob> = None;
+    let mut supply_chain_job: Option<WorkflowJob> = None;
     let mut coverage_job: Option<WorkflowJob> = None;
     let mut mutation_shards_job: Option<WorkflowJob> = None;
     let mut kani_proofs_job: Option<WorkflowJob> = None;
@@ -1232,6 +1460,11 @@ pub(crate) fn validate_ci_matrix_bindings(
                 return Err(err);
             }
             aggregate_job = Some(job);
+        } else if job_id == SUPPLY_CHAIN_JOB {
+            if let Some(err) = job_err {
+                return Err(err);
+            }
+            supply_chain_job = Some(job);
         } else if job_id == COVERAGE_CHECK_JOB {
             if let Some(err) = job_err {
                 return Err(err);
@@ -1260,17 +1493,74 @@ pub(crate) fn validate_ci_matrix_bindings(
         }
     }
 
+    let primary_nextest_spec = ToolCacheSpec {
+        tool: "cargo-nextest",
+        subcommand: "nextest",
+        version: &nextest_version,
+        toolchain: &locked_toolchain_channel,
+        runner: &primary.host_runner,
+        target: PRIMARY_LINUX_TARGET,
+        install_format: &tool_cache_format,
+    };
+    let primary_deny_spec = ToolCacheSpec {
+        tool: "cargo-deny",
+        subcommand: "deny",
+        version: &deny_version,
+        toolchain: &locked_toolchain_channel,
+        runner: &primary.host_runner,
+        target: PRIMARY_LINUX_TARGET,
+        install_format: &tool_cache_format,
+    };
+    let primary_vet_spec = ToolCacheSpec {
+        tool: "cargo-vet",
+        subcommand: "vet",
+        version: &vet_version,
+        toolchain: &locked_toolchain_channel,
+        runner: &primary.host_runner,
+        target: PRIMARY_LINUX_TARGET,
+        install_format: &tool_cache_format,
+    };
+    let primary_cov_spec = ToolCacheSpec {
+        tool: "cargo-llvm-cov",
+        subcommand: "llvm-cov",
+        version: &llvm_cov_version,
+        toolchain: &locked_toolchain_channel,
+        runner: &primary.host_runner,
+        target: PRIMARY_LINUX_TARGET,
+        install_format: &tool_cache_format,
+    };
+    let primary_mutants_spec = ToolCacheSpec {
+        tool: "cargo-mutants",
+        subcommand: "mutants",
+        version: &mutants_version,
+        toolchain: &locked_toolchain_channel,
+        runner: &primary.host_runner,
+        target: PRIMARY_LINUX_TARGET,
+        install_format: &tool_cache_format,
+    };
+
     let executor_job = executor_job.ok_or_else(|| "missing-ci-custody-seal-job".to_owned())?;
     if !validate_primary_linux_executor_job(
         &executor_job,
         &primary.host_runner,
         &contract,
-        &nextest_version,
+        &primary_nextest_spec,
     ) {
         return Err("ci-matrix-job-drift".to_owned());
     }
     let aggregate_job = aggregate_job.ok_or_else(|| "missing-ci-aggregate-job".to_owned())?;
     if aggregate_job.runs_on.as_deref() != Some(primary.host_runner.as_str()) {
+        return Err("ci-matrix-job-drift".to_owned());
+    }
+    let supply_chain_job =
+        supply_chain_job.ok_or_else(|| "missing-ci-matrix-primary-tool-job".to_owned())?;
+    if !validate_primary_supply_chain_job(
+        &supply_chain_job,
+        &primary.host_runner,
+        &contract.pre_cargo_action,
+        &primary_deny_spec,
+        &primary_vet_spec,
+    ) {
         return Err("ci-matrix-job-drift".to_owned());
     }
     let coverage_job =
@@ -1279,7 +1569,7 @@ pub(crate) fn validate_ci_matrix_bindings(
         &coverage_job,
         &primary.host_runner,
         &contract.pre_cargo_action,
-        &llvm_cov_version,
+        &primary_cov_spec,
     ) {
         return Err("ci-matrix-job-drift".to_owned());
     }
@@ -1289,7 +1579,7 @@ pub(crate) fn validate_ci_matrix_bindings(
         &mutation_shards_job,
         &primary.host_runner,
         &contract.pre_cargo_action,
-        &mutants_version,
+        &primary_mutants_spec,
     ) {
         return Err("ci-matrix-job-drift".to_owned());
     }
@@ -1310,6 +1600,7 @@ pub(crate) fn validate_ci_matrix_bindings(
         &contract.pre_cargo_action,
         &locked_toolchain_channel,
         &nextest_version,
+        &tool_cache_format,
     ) {
         return Err("ci-matrix-job-drift".to_owned());
     }
@@ -1371,6 +1662,17 @@ schema_version = 1
 
 [toolchain]
 channel = \"1.100.1\"
+
+[tool_cache]
+install_format = \"cargo-install-locked-v1\"
+
+[tools.cargo-deny]
+version = \"0.22.2\"
+active = true
+
+[tools.cargo-vet]
+version = \"0.10.3\"
+active = true
 
 [tools.cargo-nextest]
 version = \"0.9.152\"
@@ -1468,8 +1770,13 @@ jobs:
           fetch-depth: 0
       - name: Validate repository Cargo configuration before invoking Cargo
         uses: ./.github/actions/verify-cargo-config
-      - name: Install pinned cargo-nextest
-        run: cargo install --locked cargo-nextest@0.9.152
+      - name: Cache pinned cargo-nextest binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.munio-tool-cache/cargo-nextest
+          key: munio-tool-cargo-install-locked-v1-cargo-nextest-0.9.152-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml') }}
+      - name: Verify or install pinned cargo-nextest
+        run: python3 ci/scripts/provision-cargo-tool.py --tool cargo-nextest --subcommand nextest --version 0.9.152 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format cargo-install-locked-v1
       - name: Fetch locked dependencies for all targets
         run: cargo fetch --locked
       - name: Unix cross-target check
@@ -1503,6 +1810,40 @@ jobs:
           version_text=\"$(\"${approver_bin}\" version)\"
           printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.[0-9]+([+-][0-9A-Za-z.-]+)? features=none$'
           \"${approver_bin}\" version -o json | jq -e '.binary == \"munio-approve\" and (.version | type == \"string\" and length > 0) and (.compiled_features | type == \"array\" and length == 0)' >/dev/null
+  supply-chain:
+    name: Supply-Chain Gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout immutable revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Validate repository Cargo configuration before invoking Cargo
+        uses: ./.github/actions/verify-cargo-config
+      - name: Cache pinned cargo-deny binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.munio-tool-cache/cargo-deny
+          key: munio-tool-cargo-install-locked-v1-cargo-deny-0.22.2-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml') }}
+      - name: Cache pinned cargo-vet binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.munio-tool-cache/cargo-vet
+          key: munio-tool-cargo-install-locked-v1-cargo-vet-0.10.3-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml') }}
+      - name: Verify or install pinned cargo-deny and cargo-vet
+        run: |
+          python3 ci/scripts/provision-cargo-tool.py --tool cargo-deny --subcommand deny --version 0.22.2 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format cargo-install-locked-v1
+          python3 ci/scripts/provision-cargo-tool.py --tool cargo-vet --subcommand vet --version 0.10.3 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format cargo-install-locked-v1
+      - name: Provision locked dependencies and advisory database
+        run: |
+          cargo fetch --locked
+          cargo deny --locked --all-features fetch db
+      - name: Cargo deny check (offline)
+        run: cargo deny --locked --offline --all-features check
+      - name: Cargo vet check
+        run: cargo vet --locked
   coverage-check:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -1514,10 +1855,15 @@ jobs:
           fetch-depth: 0
       - name: Validate repository Cargo configuration before invoking Cargo
         uses: ./.github/actions/verify-cargo-config
-      - name: Install LLVM tools and pinned coverage runner
+      - name: Cache pinned cargo-llvm-cov binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.munio-tool-cache/cargo-llvm-cov
+          key: munio-tool-cargo-install-locked-v1-cargo-llvm-cov-0.9.2-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml') }}
+      - name: Install LLVM tools and verify or install pinned coverage runner
         run: |
           rustup component add llvm-tools-preview
-          cargo install --locked cargo-llvm-cov@0.9.2
+          python3 ci/scripts/provision-cargo-tool.py --tool cargo-llvm-cov --subcommand llvm-cov --version 0.9.2 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format cargo-install-locked-v1
       - name: Enforce per-file coverage floors
         run: |
           set -euo pipefail
@@ -1540,8 +1886,13 @@ jobs:
           fetch-depth: 0
       - name: Validate repository Cargo configuration before invoking Cargo
         uses: ./.github/actions/verify-cargo-config
-      - name: Install pinned mutation runner
-        run: cargo install --locked cargo-mutants@27.1.0
+      - name: Cache pinned cargo-mutants binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.munio-tool-cache/cargo-mutants
+          key: munio-tool-cargo-install-locked-v1-cargo-mutants-27.1.0-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml') }}
+      - name: Verify or install pinned mutation runner
+        run: python3 ci/scripts/provision-cargo-tool.py --tool cargo-mutants --subcommand mutants --version 27.1.0 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format cargo-install-locked-v1
       - name: Enforce zero surviving mutants (shard ${{ matrix.shard }})
         env:
           CARGO_MUTANTS_JOBS: \"4\"
@@ -1613,9 +1964,30 @@ jobs:
             echo \"native-platform-tests: expected host ${EXPECTED_TARGET}, got ${actual_host}\" >&2
             exit 1
           fi
-      - name: Install pinned cargo-nextest
+      - name: Cache pinned cargo-nextest binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.munio-tool-cache/cargo-nextest
+          key: munio-tool-cargo-install-locked-v1-cargo-nextest-0.9.152-1.100.1-${{ matrix.runner }}-${{ matrix.target }}-${{ hashFiles('ci/tools.lock.toml') }}
+      - name: Verify or install pinned cargo-nextest
         shell: bash
-        run: cargo install --locked cargo-nextest@0.9.152
+        env:
+          EXPECTED_RUNNER: ${{ matrix.runner }}
+          EXPECTED_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          python_bin=\"\"
+          for candidate in python3 python; do
+            if command -v \"${candidate}\" >/dev/null 2>&1 && \"${candidate}\" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
+              python_bin=\"${candidate}\"
+              break
+            fi
+          done
+          if [ -z \"${python_bin}\" ]; then
+            echo \"provision-cargo-tool: python >= 3.11 is required\" >&2
+            exit 1
+          fi
+          \"${python_bin}\" ci/scripts/provision-cargo-tool.py --tool cargo-nextest --subcommand nextest --version 0.9.152 --toolchain 1.100.1 --runner \"${EXPECTED_RUNNER}\" --target \"${EXPECTED_TARGET}\" --install-format cargo-install-locked-v1
       - name: Nextest suite (CI profile)
         shell: bash
         env:
@@ -2015,6 +2387,52 @@ jobs:
             ),
             (
                 "schema_version = 1\n[toolchain]\nchannel = \"1.100.1\"\n".to_owned(),
+                "missing-ci-tool-cache-format",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "[tool_cache]\ninstall_format = \"cargo-install-locked-v1\"\n",
+                    "",
+                ),
+                "missing-ci-tool-cache-format",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "install_format = \"cargo-install-locked-v1\"",
+                    "install_format = \"\"",
+                ),
+                "invalid-ci-tool-cache-format",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "install_format = \"cargo-install-locked-v1\"",
+                    "install_format = \"v1;id\"",
+                ),
+                "invalid-ci-tool-cache-format",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "install_format = \"cargo-install-locked-v1\"",
+                    "install_format = 1",
+                ),
+                "invalid-ci-tool-cache-format",
+            ),
+            (
+                "schema_version = 1\n[toolchain]\nchannel = \"1.100.1\"\n[tool_cache]\ninstall_format = \"cargo-install-locked-v1\"\n".to_owned(),
+                "missing-ci-matrix-tool-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "[tools.cargo-deny]\nversion = \"0.22.2\"\nactive = true\n",
+                    "",
+                ),
+                "missing-ci-matrix-tool-pin",
+            ),
+            (
+                SAMPLE_TOOLS_LOCK.replace(
+                    "[tools.cargo-vet]\nversion = \"0.10.3\"\nactive = true\n",
+                    "",
+                ),
                 "missing-ci-matrix-tool-pin",
             ),
             (
@@ -2229,6 +2647,16 @@ jobs:
                 SAMPLE_GATES,
                 SAMPLE_MATRIX,
                 SAMPLE_TOOLS_LOCK,
+                &SAMPLE_CI.replace("  supply-chain:\n", "  other-supply-chain:\n"),
+                "1.100.1",
+            ),
+            Err("missing-ci-matrix-primary-tool-job".to_owned())
+        );
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                SAMPLE_GATES,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
                 &SAMPLE_CI.replace("  coverage-check:\n", "  other-coverage:\n"),
                 "1.100.1",
             ),
@@ -2273,6 +2701,11 @@ jobs:
             SAMPLE_CI.replacen(
                 "  rust-governance:\n    name: Governance & Rust Checks\n",
                 "  rust-governance:\n    name: Governance & Rust Checks\n    bogus: 1\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "  supply-chain:\n    name: Supply-Chain Gates\n",
+                "  supply-chain:\n    name: Supply-Chain Gates\n    bogus: 1\n",
                 1,
             ),
             SAMPLE_CI.replacen(
@@ -2351,18 +2784,18 @@ jobs:
                 1,
             ),
             SAMPLE_CI.replacen(
-                "      - name: Install pinned cargo-nextest\n",
-                "      - name: Tamper GITHUB_ENV\n        run: echo \"CARGO_TERM_COLOR=never\" >> \"$GITHUB_ENV\"\n      - name: Install pinned cargo-nextest\n",
+                "      - name: Cache pinned cargo-nextest binary\n",
+                "      - name: Tamper GITHUB_ENV\n        run: echo \"CARGO_TERM_COLOR=never\" >> \"$GITHUB_ENV\"\n      - name: Cache pinned cargo-nextest binary\n",
                 1,
             ),
             SAMPLE_CI.replacen(
-                "      - name: Install pinned cargo-nextest\n",
-                "      - name: Tamper GITHUB_PATH\n        run: echo \"/tmp/evil\" >> \"$GITHUB_PATH\"\n      - name: Install pinned cargo-nextest\n",
+                "      - name: Cache pinned cargo-nextest binary\n",
+                "      - name: Tamper GITHUB_PATH\n        run: echo \"/tmp/evil\" >> \"$GITHUB_PATH\"\n      - name: Cache pinned cargo-nextest binary\n",
                 1,
             ),
             SAMPLE_CI.replacen(
-                "      - name: Install pinned cargo-nextest\n",
-                "      - name: Unvalidated action\n        uses: actions/cache@v4\n      - name: Install pinned cargo-nextest\n",
+                "      - name: Cache pinned cargo-nextest binary\n",
+                "      - name: Unvalidated action\n        uses: actions/cache@v4\n      - name: Cache pinned cargo-nextest binary\n",
                 1,
             ),
             SAMPLE_CI.replacen(
@@ -2371,13 +2804,18 @@ jobs:
                 1,
             ),
             SAMPLE_CI.replacen(
-                "        run: cargo install --locked cargo-nextest@0.9.152\n",
-                "        run: cargo install --locked cargo-nextest@0.9.999\n",
+                "        run: python3 ci/scripts/provision-cargo-tool.py --tool cargo-nextest --subcommand nextest --version 0.9.152 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format cargo-install-locked-v1\n",
+                "        run: python3 ci/scripts/provision-cargo-tool.py --tool cargo-nextest --subcommand nextest --version 0.9.999 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format cargo-install-locked-v1\n",
                 1,
             ),
             SAMPLE_CI.replacen(
-                "      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n",
-                "      - name: Install pinned cargo-nextest\n        shell: sh\n        run: cargo install --locked cargo-nextest@0.9.152\n",
+                "      - name: Cache pinned cargo-nextest binary\n        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ~/.munio-tool-cache/cargo-nextest\n          key: munio-tool-cargo-install-locked-v1-cargo-nextest-0.9.152-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml') }}\n",
+                "      - name: Cache pinned cargo-nextest binary\n        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ~/.munio-tool-cache/cargo-nextest\n          key: munio-tool-cargo-install-locked-v1-cargo-nextest-0.9.152-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml') }}\n          restore-keys: munio-tool-\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "      - name: Verify or install pinned cargo-nextest\n        run: python3 ci/scripts/provision-cargo-tool.py --tool cargo-nextest --subcommand nextest --version 0.9.152 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format cargo-install-locked-v1\n",
+                "      - name: Verify or install pinned cargo-nextest\n        shell: sh\n        run: python3 ci/scripts/provision-cargo-tool.py --tool cargo-nextest --subcommand nextest --version 0.9.152 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format cargo-install-locked-v1\n",
                 1,
             ),
             SAMPLE_CI
@@ -2387,8 +2825,8 @@ jobs:
                     1,
                 )
                 .replacen(
-                    "      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n",
-                    "      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n",
+                    "      - name: Cache pinned cargo-nextest binary\n",
+                    "      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n      - name: Cache pinned cargo-nextest binary\n",
                     1,
                 ),
             SAMPLE_CI.replacen(
@@ -2417,8 +2855,8 @@ jobs:
                 1,
             ),
             SAMPLE_CI.replacen(
-                "      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n",
-                "      - name: Install pinned cargo-nextest\n        run: cargo install --locked cargo-nextest@0.9.152\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n",
+                "      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - name: Cache pinned cargo-nextest binary\n        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ~/.munio-tool-cache/cargo-nextest\n          key: munio-tool-cargo-install-locked-v1-cargo-nextest-0.9.152-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml') }}\n      - name: Verify or install pinned cargo-nextest\n        run: python3 ci/scripts/provision-cargo-tool.py --tool cargo-nextest --subcommand nextest --version 0.9.152 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format cargo-install-locked-v1\n",
+                "      - name: Cache pinned cargo-nextest binary\n        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ~/.munio-tool-cache/cargo-nextest\n          key: munio-tool-cargo-install-locked-v1-cargo-nextest-0.9.152-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml') }}\n      - name: Verify or install pinned cargo-nextest\n        run: python3 ci/scripts/provision-cargo-tool.py --tool cargo-nextest --subcommand nextest --version 0.9.152 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format cargo-install-locked-v1\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n",
                 1,
             ),
             SAMPLE_CI
@@ -2441,6 +2879,95 @@ jobs:
                 "      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n",
                 "",
                 1,
+            ),
+            // Primary `supply-chain` job & step drift.
+            SAMPLE_CI.replace(
+                "  supply-chain:\n    name: Supply-Chain Gates\n",
+                "  supply-chain:\n    name: Other Supply Chain\n",
+            ),
+            SAMPLE_CI.replace(
+                "  supply-chain:\n    name: Supply-Chain Gates\n    runs-on: ubuntu-24.04\n",
+                "  supply-chain:\n    name: Supply-Chain Gates\n    runs-on: ubuntu-22.04\n",
+            ),
+            SAMPLE_CI.replace(
+                "  supply-chain:\n",
+                "  supply-chain:\n    if: github.event_name == 'push'\n",
+            ),
+            SAMPLE_CI.replace(
+                "  supply-chain:\n",
+                "  supply-chain:\n    continue-on-error: true\n",
+            ),
+            SAMPLE_CI.replace(
+                "  supply-chain:\n",
+                "  supply-chain:\n    permissions: write-all\n",
+            ),
+            SAMPLE_CI.replace(
+                "  supply-chain:\n    name: Supply-Chain Gates\n    runs-on: ubuntu-24.04\n    timeout-minutes: 20\n",
+                "  supply-chain:\n    name: Supply-Chain Gates\n    runs-on: ubuntu-24.04\n    timeout-minutes: 61\n",
+            ),
+            SAMPLE_CI.replace(
+                "  supply-chain:\n",
+                "  supply-chain:\n    env:\n      EXTRA: \"1\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "  supply-chain:\n",
+                "  supply-chain:\n    needs: [rust-governance-linux]\n",
+            ),
+            SAMPLE_CI.replace(
+                "  supply-chain:\n",
+                "  supply-chain:\n    strategy:\n      fail-fast: false\n",
+            ),
+            SAMPLE_CI.replace(
+                "  supply-chain:\n",
+                "  supply-chain:\n    strategy:\n      matrix:\n        include:\n          - target: a\n",
+            ),
+            SAMPLE_CI.replace(
+                "  supply-chain:\n",
+                "  supply-chain:\n    strategy:\n      matrix:\n        os: [ubuntu-24.04]\n",
+            ),
+            SAMPLE_CI.replace(
+                "          path: ~/.munio-tool-cache/cargo-deny\n",
+                "          path: ~/.cargo/bin/cargo-deny\n",
+            ),
+            SAMPLE_CI.replace(
+                "          path: ~/.munio-tool-cache/cargo-vet\n",
+                "          path: ~/.cargo/bin/cargo-vet\n",
+            ),
+            SAMPLE_CI.replace(
+                "          python3 ci/scripts/provision-cargo-tool.py --tool cargo-deny --subcommand deny --version 0.22.2 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format cargo-install-locked-v1\n",
+                "          python3 ci/scripts/provision-cargo-tool.py --tool cargo-deny --subcommand deny --version 0.99.0 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format cargo-install-locked-v1\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Verify or install pinned cargo-deny and cargo-vet\n        run: |\n",
+                "      - name: Verify or install pinned cargo-deny and cargo-vet\n        env:\n          EXTRA: \"1\"\n        run: |\n",
+            ),
+            SAMPLE_CI.replace(
+                "          cargo deny --locked --all-features fetch db\n",
+                "          cargo deny --locked fetch db\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Provision locked dependencies and advisory database\n        run: |\n",
+                "      - name: Provision locked dependencies and advisory database\n        env:\n          EXTRA: \"1\"\n        run: |\n",
+            ),
+            SAMPLE_CI.replace(
+                "        run: cargo deny --locked --offline --all-features check\n",
+                "        run: cargo deny --locked --offline check\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Cargo deny check (offline)\n        run: cargo deny --locked --offline --all-features check\n",
+                "      - name: Cargo deny check (offline)\n        env:\n          EXTRA: \"1\"\n        run: cargo deny --locked --offline --all-features check\n",
+            ),
+            SAMPLE_CI.replace(
+                "        run: cargo vet --locked\n",
+                "        run: cargo vet\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Cargo vet check\n        run: cargo vet --locked\n",
+                "      - name: Cargo vet check\n        env:\n          EXTRA: \"1\"\n        run: cargo vet --locked\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Cargo vet check\n        run: cargo vet --locked\n",
+                "",
             ),
             // Primary `coverage-check` job & step drift.
             SAMPLE_CI.replace(
@@ -2472,12 +2999,16 @@ jobs:
                 "  coverage-check:\n    needs: [rust-governance-linux]\n",
             ),
             SAMPLE_CI.replace(
-                "          cargo install --locked cargo-llvm-cov@0.9.2\n",
-                "          cargo install --locked cargo-llvm-cov@0.9.9\n",
+                "          path: ~/.munio-tool-cache/cargo-llvm-cov\n",
+                "          path: ~/.cargo/bin/cargo-llvm-cov\n",
             ),
             SAMPLE_CI.replace(
-                "      - name: Install LLVM tools and pinned coverage runner\n        run: |\n",
-                "      - name: Install LLVM tools and pinned coverage runner\n        env:\n          EXTRA: \"1\"\n        run: |\n",
+                "          python3 ci/scripts/provision-cargo-tool.py --tool cargo-llvm-cov --subcommand llvm-cov --version 0.9.2 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format cargo-install-locked-v1\n",
+                "          python3 ci/scripts/provision-cargo-tool.py --tool cargo-llvm-cov --subcommand llvm-cov --version 0.9.9 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format cargo-install-locked-v1\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Install LLVM tools and verify or install pinned coverage runner\n        run: |\n",
+                "      - name: Install LLVM tools and verify or install pinned coverage runner\n        env:\n          EXTRA: \"1\"\n        run: |\n",
             ),
             SAMPLE_CI.replace(
                 "          cargo xtask verify-coverage\n",
@@ -2567,10 +3098,14 @@ jobs:
                 "        shard: ${{ fromJson(needs.mutation-plan.outputs.shards) }}\n",
                 "        shard: ${{ fromJson(needs.mutation-plan.outputs.shards) }}\n        include:\n",
             ),
-            SAMPLE_CI.replace("cargo-mutants@27.1.0", "cargo-mutants@27.9.9"),
             SAMPLE_CI.replace(
-                "      - name: Install pinned mutation runner\n        run: cargo install --locked cargo-mutants@27.1.0\n",
-                "      - name: Install pinned mutation runner\n        env:\n          EXTRA: \"1\"\n        run: cargo install --locked cargo-mutants@27.1.0\n",
+                "          path: ~/.munio-tool-cache/cargo-mutants\n",
+                "          path: ~/.cargo/bin/cargo-mutants\n",
+            ),
+            SAMPLE_CI.replace("--version 27.1.0", "--version 27.9.9"),
+            SAMPLE_CI.replace(
+                "      - name: Verify or install pinned mutation runner\n        run: python3 ci/scripts/provision-cargo-tool.py --tool cargo-mutants --subcommand mutants --version 27.1.0 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format cargo-install-locked-v1\n",
+                "      - name: Verify or install pinned mutation runner\n        env:\n          EXTRA: \"1\"\n        run: python3 ci/scripts/provision-cargo-tool.py --tool cargo-mutants --subcommand mutants --version 27.1.0 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format cargo-install-locked-v1\n",
             ),
             SAMPLE_CI.replace("CARGO_MUTANTS_JOBS: \"4\"", "CARGO_MUTANTS_JOBS: \"0\""),
             SAMPLE_CI.replace("MUTANT_SHARD: ${{ matrix.shard }}", "MUTANT_SHARD: \"1/1\""),
@@ -2591,7 +3126,7 @@ jobs:
                 "            --shard \"${MUTANT_SHARD}\" || true\n",
             ),
             SAMPLE_CI.replace(
-                "      - name: Install pinned mutation runner\n        run: cargo install --locked cargo-mutants@27.1.0\n",
+                "      - name: Verify or install pinned mutation runner\n        run: python3 ci/scripts/provision-cargo-tool.py --tool cargo-mutants --subcommand mutants --version 27.1.0 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format cargo-install-locked-v1\n",
                 "",
             ),
             // Primary `kani-proofs` job & step drift.
@@ -2751,16 +3286,24 @@ jobs:
                 "    needs: [rust-governance-linux, native-platform-tests]\n    runs-on: ubuntu-22.04\n",
             ),
             SAMPLE_CI.replace(
-                "      - name: Install pinned cargo-nextest\n        shell: bash\n        run: cargo install --locked cargo-nextest@0.9.152\n",
-                "      - name: Install pinned cargo-nextest\n        shell: bash\n        run: cargo install --locked cargo-nextest@0.9.999\n",
+                "          key: munio-tool-cargo-install-locked-v1-cargo-nextest-0.9.152-1.100.1-${{ matrix.runner }}-${{ matrix.target }}-${{ hashFiles('ci/tools.lock.toml') }}\n",
+                "          key: munio-tool-cargo-install-locked-v1-cargo-nextest-0.9.152-1.100.1-${{ matrix.runner }}\n",
             ),
             SAMPLE_CI.replace(
-                "      - name: Install pinned cargo-nextest\n        shell: bash\n",
-                "      - name: Install pinned cargo-nextest\n        shell: sh\n",
+                "          \"${python_bin}\" ci/scripts/provision-cargo-tool.py --tool cargo-nextest --subcommand nextest --version 0.9.152 --toolchain 1.100.1 --runner \"${EXPECTED_RUNNER}\" --target \"${EXPECTED_TARGET}\" --install-format cargo-install-locked-v1\n",
+                "          \"${python_bin}\" ci/scripts/provision-cargo-tool.py --tool cargo-nextest --subcommand nextest --version 0.9.999 --toolchain 1.100.1 --runner \"${EXPECTED_RUNNER}\" --target \"${EXPECTED_TARGET}\" --install-format cargo-install-locked-v1\n",
             ),
             SAMPLE_CI.replace(
-                "      - name: Install pinned cargo-nextest\n        shell: bash\n",
-                "      - name: Install pinned cargo-nextest\n        shell: bash\n        env:\n          EXTRA: \"1\"\n",
+                "      - name: Verify or install pinned cargo-nextest\n        shell: bash\n",
+                "      - name: Verify or install pinned cargo-nextest\n        shell: sh\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Verify or install pinned cargo-nextest\n        shell: bash\n        env:\n          EXPECTED_RUNNER: ${{ matrix.runner }}\n",
+                "      - name: Verify or install pinned cargo-nextest\n        shell: bash\n        env:\n          EXPECTED_RUNNER: ${{ matrix.runner }}\n          EXTRA: \"1\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "          EXPECTED_RUNNER: ${{ matrix.runner }}\n",
+                "          1BAD_RUNNER: ${{ matrix.runner }}\n",
             ),
             SAMPLE_CI.replace(
                 "          MUNIO_REQUIRE_WINDOWS_SYMLINK_PROBE: \"1\"\n",
@@ -2907,7 +3450,16 @@ jobs:
             assert!(!step_verifies_native_host_target(&invalid_entry, "1.100.1"));
         }
 
-        let base_install = WorkflowStep {
+        let nextest_spec = ToolCacheSpec {
+            tool: "cargo-nextest",
+            subcommand: "nextest",
+            version: "0.9.152",
+            toolchain: "1.100.1",
+            runner: PRIMARY_LINUX_RUNNER,
+            target: PRIMARY_LINUX_TARGET,
+            install_format: "cargo-install-locked-v1",
+        };
+        let base_provision = WorkflowStep {
             id: None,
             if_expr: None,
             continue_on_error: None,
@@ -2916,62 +3468,182 @@ jobs:
             has_with: false,
             with: BTreeMap::new(),
             env: BTreeMap::new(),
-            run: Some("cargo install --locked cargo-nextest@0.9.152".to_owned()),
+            run: Some(nextest_spec.linux_provision_cmd()),
         };
-        assert!(step_installs_pinned_nextest(&base_install, "0.9.152", true));
-        assert!(step_installs_pinned_nextest(
-            &base_install,
-            "0.9.152",
-            false
+        assert!(step_provisions_pinned_linux_tool(
+            &base_provision,
+            &nextest_spec
         ));
-        assert!(step_installs_pinned_nextest(
+        assert!(step_provisions_pinned_linux_tool(
             &WorkflowStep {
                 shell: None,
-                ..base_install.clone()
+                ..base_provision.clone()
             },
-            "0.9.152",
-            false,
-        ));
-        assert!(!step_installs_pinned_nextest(
-            &WorkflowStep {
-                shell: None,
-                ..base_install.clone()
-            },
-            "0.9.152",
-            true,
+            &nextest_spec,
         ));
         for invalid_entry in [
             WorkflowStep {
                 id: Some("i".to_owned()),
-                ..base_install.clone()
+                ..base_provision.clone()
             },
             WorkflowStep {
                 uses: Some("a/b@c".to_owned()),
-                ..base_install.clone()
+                ..base_provision.clone()
             },
             WorkflowStep {
                 if_expr: Some("always()".to_owned()),
-                ..base_install.clone()
+                ..base_provision.clone()
             },
             WorkflowStep {
                 continue_on_error: Some("true".to_owned()),
-                ..base_install.clone()
+                ..base_provision.clone()
+            },
+            WorkflowStep {
+                shell: Some("sh".to_owned()),
+                ..base_provision.clone()
+            },
+            WorkflowStep {
+                env: BTreeMap::from([("EXTRA".to_owned(), "1".to_owned())]),
+                ..base_provision.clone()
             },
             WorkflowStep {
                 run: None,
-                ..base_install.clone()
+                ..base_provision.clone()
             },
             WorkflowStep {
-                run: Some("cargo install --locked \\\n".to_owned()),
-                ..base_install
+                run: Some("python3 ci/scripts/provision-cargo-tool.py \\\n".to_owned()),
+                ..base_provision
             },
         ] {
-            assert!(!step_installs_pinned_nextest(
+            assert!(!step_provisions_pinned_linux_tool(
                 &invalid_entry,
-                "0.9.152",
-                true
+                &nextest_spec
             ));
         }
+
+        let base_native_provision = WorkflowStep {
+            id: None,
+            if_expr: None,
+            continue_on_error: None,
+            shell: Some("bash".to_owned()),
+            uses: None,
+            has_with: false,
+            with: BTreeMap::new(),
+            env: BTreeMap::from([
+                ("EXPECTED_RUNNER".to_owned(), "${{ matrix.runner }}".to_owned()),
+                ("EXPECTED_TARGET".to_owned(), "${{ matrix.target }}".to_owned()),
+            ]),
+            run: Some(
+                "set -euo pipefail\n\
+                 python_bin=\"\"\n\
+                 for candidate in python3 python; do\n\
+                 if command -v \"${candidate}\" >/dev/null 2>&1 && \"${candidate}\" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then\n\
+                 python_bin=\"${candidate}\"\n\
+                 break\n\
+                 fi\n\
+                 done\n\
+                 if [ -z \"${python_bin}\" ]; then\n\
+                 echo \"provision-cargo-tool: python >= 3.11 is required\" >&2\n\
+                 exit 1\n\
+                 fi\n\
+                 \"${python_bin}\" ci/scripts/provision-cargo-tool.py --tool cargo-nextest --subcommand nextest --version 0.9.152 --toolchain 1.100.1 --runner \"${EXPECTED_RUNNER}\" --target \"${EXPECTED_TARGET}\" --install-format cargo-install-locked-v1\n"
+                    .to_owned(),
+            ),
+        };
+        assert!(step_provisions_pinned_native_nextest(
+            &base_native_provision,
+            "0.9.152",
+            "1.100.1",
+            "cargo-install-locked-v1"
+        ));
+        for invalid_entry in [
+            WorkflowStep {
+                shell: None,
+                ..base_native_provision.clone()
+            },
+            WorkflowStep {
+                env: BTreeMap::from([(
+                    "EXPECTED_RUNNER".to_owned(),
+                    "${{ matrix.runner }}".to_owned(),
+                )]),
+                ..base_native_provision.clone()
+            },
+            WorkflowStep {
+                env: BTreeMap::from([
+                    ("EXPECTED_RUNNER".to_owned(), "other".to_owned()),
+                    (
+                        "EXPECTED_TARGET".to_owned(),
+                        "${{ matrix.target }}".to_owned(),
+                    ),
+                ]),
+                ..base_native_provision.clone()
+            },
+            WorkflowStep {
+                env: BTreeMap::from([
+                    (
+                        "EXPECTED_RUNNER".to_owned(),
+                        "${{ matrix.runner }}".to_owned(),
+                    ),
+                    ("EXPECTED_TARGET".to_owned(), "other".to_owned()),
+                ]),
+                ..base_native_provision.clone()
+            },
+            WorkflowStep {
+                env: BTreeMap::from([
+                    ("1BAD".to_owned(), "${{ matrix.runner }}".to_owned()),
+                    (
+                        "EXPECTED_TARGET".to_owned(),
+                        "${{ matrix.target }}".to_owned(),
+                    ),
+                ]),
+                run: base_native_provision
+                    .run
+                    .as_ref()
+                    .map(|s| s.replace("${EXPECTED_RUNNER}", "${1BAD}")),
+                ..base_native_provision.clone()
+            },
+            WorkflowStep {
+                env: BTreeMap::from([
+                    (
+                        "EXPECTED_RUNNER".to_owned(),
+                        "${{ matrix.runner }}".to_owned(),
+                    ),
+                    ("1BAD".to_owned(), "${{ matrix.target }}".to_owned()),
+                ]),
+                run: base_native_provision
+                    .run
+                    .as_ref()
+                    .map(|s| s.replace("${EXPECTED_TARGET}", "${1BAD}")),
+                ..base_native_provision.clone()
+            },
+            WorkflowStep {
+                run: None,
+                ..base_native_provision
+            },
+        ] {
+            assert!(!step_provisions_pinned_native_nextest(
+                &invalid_entry,
+                "0.9.152",
+                "1.100.1",
+                "cargo-install-locked-v1"
+            ));
+        }
+
+        // Script digest verifier enforces LF-normalized SHA-256 against the pinned constant.
+        let real_script = include_str!("../../../ci/scripts/provision-cargo-tool.py");
+        assert_eq!(
+            validate_provision_cargo_tool_script_digest(real_script),
+            Ok(())
+        );
+        let crlf_script = real_script.replace('\n', "\r\n");
+        assert_eq!(
+            validate_provision_cargo_tool_script_digest(&crlf_script),
+            Ok(())
+        );
+        assert_eq!(
+            validate_provision_cargo_tool_script_digest(&format!("{real_script}# tampered\n")),
+            Err("ci-tool-cache-script-digest-mismatch".to_owned())
+        );
 
         let base_nextest = WorkflowStep {
             id: None,
@@ -3460,8 +4132,46 @@ printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.
                 &empty_job,
                 PRIMARY_LINUX_RUNNER,
                 &contract,
-                "0.9.152"
+                &nextest_spec
             ));
+            // Trailing cache step with no following provision step fails closed.
+            let cache_without_provision = SAMPLE_CI.replacen(
+                "      - name: Verify or install pinned cargo-nextest\n        run: python3 ci/scripts/provision-cargo-tool.py --tool cargo-nextest --subcommand nextest --version 0.9.152 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format cargo-install-locked-v1\n",
+                "",
+                1,
+            );
+            assert_eq!(
+                validate_ci_matrix_bindings(
+                    SAMPLE_GATES,
+                    SAMPLE_MATRIX,
+                    SAMPLE_TOOLS_LOCK,
+                    &cache_without_provision,
+                    "1.100.1",
+                ),
+                Err("ci-matrix-job-drift".to_owned())
+            );
+            // Cache step placed as the final step of `rust-governance-linux` fails closed.
+            let cache_at_tail = SAMPLE_CI
+                .replacen(
+                    "      - name: Cache pinned cargo-nextest binary\n        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ~/.munio-tool-cache/cargo-nextest\n          key: munio-tool-cargo-install-locked-v1-cargo-nextest-0.9.152-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml') }}\n      - name: Verify or install pinned cargo-nextest\n        run: python3 ci/scripts/provision-cargo-tool.py --tool cargo-nextest --subcommand nextest --version 0.9.152 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format cargo-install-locked-v1\n",
+                    "",
+                    1,
+                )
+                .replacen(
+                    "  supply-chain:\n",
+                    "      - name: Cache pinned cargo-nextest binary\n        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ~/.munio-tool-cache/cargo-nextest\n          key: munio-tool-cargo-install-locked-v1-cargo-nextest-0.9.152-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml') }}\n  supply-chain:\n",
+                    1,
+                );
+            assert_eq!(
+                validate_ci_matrix_bindings(
+                    SAMPLE_GATES,
+                    SAMPLE_MATRIX,
+                    SAMPLE_TOOLS_LOCK,
+                    &cache_at_tail,
+                    "1.100.1",
+                ),
+                Err("ci-matrix-job-drift".to_owned())
+            );
         }
 
         // Boundary timeout (60m) and explicit read-only permissions remain valid on native matrix.

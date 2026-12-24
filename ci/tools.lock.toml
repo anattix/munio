@@ -5,6 +5,9 @@ channel = "1.100.1"
 edition = "2024"
 rust_version = "1.100"
 
+[tool_cache]
+install_format = "cargo-install-locked-v1"
+
 [tools.cargo-deny]
 version = "0.22.2"
 active = true

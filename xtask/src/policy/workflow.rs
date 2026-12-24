@@ -1025,6 +1025,8 @@ fn is_allowed_pr_job_condition(val: Option<&str>) -> bool {
 }
 
 const PINNED_CHECKOUT_ACTION: &str = "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683";
+pub(super) const PINNED_CACHE_ACTION: &str =
+    "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9";
 pub(super) const LOCAL_TREE_HYGIENE_CMD: &str =
     "cargo xtask hygiene --rules-file ci/hygiene-rules.toml";
 
@@ -1069,6 +1071,24 @@ pub(super) fn step_is_pinned_checkout(step: &WorkflowStep, required_ref: Option<
         }
         None => step.with.len() == 2,
     }
+}
+
+pub(super) fn step_is_pinned_cache(
+    step: &WorkflowStep,
+    expected_path: &str,
+    expected_key: &str,
+) -> bool {
+    step.id.is_none()
+        && step.uses.as_deref() == Some(PINNED_CACHE_ACTION)
+        && step.if_expr.is_none()
+        && step.shell.is_none()
+        && !is_failure_suppressed_flag(step.continue_on_error.as_deref())
+        && step.run.is_none()
+        && step.env.is_empty()
+        && step.has_with
+        && step.with.len() == 2
+        && step.with.get("path").map(String::as_str) == Some(expected_path)
+        && step.with.get("key").map(String::as_str) == Some(expected_key)
 }
 
 pub(super) fn step_is_exact_pre_cargo_action(step: &WorkflowStep, pre_cargo_action: &str) -> bool {
@@ -2769,6 +2789,62 @@ fn extract_container_image_from_cmd(words: &[String]) -> Option<Result<&str, Str
     }
 }
 
+fn is_pinned_action_uses_ref(uses: &str) -> bool {
+    if let Some(local_path) = uses.strip_prefix("./") {
+        return !local_path.is_empty()
+            && !local_path.contains('@')
+            && !local_path
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..");
+    }
+    if uses.starts_with("docker://") {
+        return true;
+    }
+    let Some((action_ref, commit_sha)) = uses.split_once('@') else {
+        return false;
+    };
+    if commit_sha.len() != 40
+        || !commit_sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return false;
+    }
+    let mut segment_count: usize = 0;
+    for seg in action_ref.split('/') {
+        segment_count = segment_count.saturating_add(1);
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return false;
+        }
+    }
+    segment_count >= 2
+}
+
+/// Enforce that every third-party GitHub Action referenced via `uses:` in a workflow file is
+/// pinned to a full 40-character lowercase hexadecimal commit SHA (local `./` actions and
+/// digest-pinned `docker://` references are validated separately).
+pub(crate) fn validate_workflow_action_pinning(yaml: &str) -> Result<(), String> {
+    for (_, job, job_err) in parse_workflow_jobs_raw(yaml, JobParseMode::AllJobsEnvAudit)? {
+        if let Some(err) = job_err {
+            return Err(err);
+        }
+        for step in &job.steps {
+            if let Some(uses) = step.uses.as_deref()
+                && !is_pinned_action_uses_ref(uses)
+            {
+                return Err("unpinned-workflow-action".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Enforce that every container image referenced in a GitHub Actions workflow (`container:`,
 /// `services:`, `uses: docker://...`, or `docker`/`podman`/`nerdctl` `run`/`create`/`pull` shell
 /// commands) resolves exclusively to immutable `@sha256:<64 lowercase hex>` digest-pinned image
@@ -3330,6 +3406,8 @@ pub(crate) fn validate_ci_workflow_bindings(
     }
     validate_workflow_jobs_env(ci_yml)?;
     validate_workflow_jobs_env(pr_metadata_yml)?;
+    validate_workflow_action_pinning(ci_yml)?;
+    validate_workflow_action_pinning(pr_metadata_yml)?;
     validate_workflow_container_image_pinning(ci_yml)?;
     validate_workflow_container_image_pinning(pr_metadata_yml)?;
     Ok(())
@@ -3440,6 +3518,7 @@ pub(crate) fn validate_scheduled_workflow_bindings(
     if !saw_governance_job {
         return Err("missing-scheduled-governance-job".to_owned());
     }
+    validate_workflow_action_pinning(scheduled_yml)?;
     validate_workflow_container_image_pinning(scheduled_yml)?;
     Ok(())
 }
@@ -8576,5 +8655,163 @@ jobs:
         assert!(!script_has_double_quoted_container_cmd_subst(
             "echo \"$(echo ok)\" && echo \"docker\""
         ));
+    }
+
+    #[test]
+    fn workflow_action_pinning_and_cache_step_reject_drift() {
+        for valid_uses in [
+            PINNED_CHECKOUT_ACTION,
+            PINNED_CACHE_ACTION,
+            "owner/repo/subdir@0123456789abcdef0123456789abcdef01234567",
+            "./.github/actions/verify-cargo-config",
+            "docker://mirror.gcr.io/library/alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(
+                is_pinned_action_uses_ref(valid_uses),
+                "expected valid pinned uses ref: {valid_uses}"
+            );
+            let yaml = format!(
+                "name: CI\non:\n  push:\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: {valid_uses}\n"
+            );
+            assert_eq!(validate_workflow_action_pinning(&yaml), Ok(()));
+        }
+
+        for invalid_uses in [
+            "actions/cache@v6",
+            "actions/checkout@main",
+            "actions/cache",
+            "actions/cache@0123456789abcdef0123456789abcdef0123456",
+            "actions/cache@0123456789abcdef0123456789abcdef012345678",
+            "actions/cache@0123456789ABCDEF0123456789abcdef01234567",
+            "actions/cache@0123456789abcdeg0123456789abcdef01234567",
+            "single@0123456789abcdef0123456789abcdef01234567",
+            "/repo@0123456789abcdef0123456789abcdef01234567",
+            "owner/@0123456789abcdef0123456789abcdef01234567",
+            "owner/..@0123456789abcdef0123456789abcdef01234567",
+            "owner/.@0123456789abcdef0123456789abcdef01234567",
+            "owner/bad$name@0123456789abcdef0123456789abcdef01234567",
+            "./",
+            "./.github/../escape",
+            "./.github/./action",
+            "./.github//action",
+            "./.github/action@v1",
+        ] {
+            assert!(
+                !is_pinned_action_uses_ref(invalid_uses),
+                "expected invalid uses ref to be rejected: {invalid_uses}"
+            );
+            let yaml = format!(
+                "name: CI\non:\n  push:\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: {invalid_uses}\n"
+            );
+            assert_eq!(
+                validate_workflow_action_pinning(&yaml),
+                Err("unpinned-workflow-action".to_owned()),
+                "expected unpinned-workflow-action for {invalid_uses}"
+            );
+        }
+
+        let malformed_job_yaml = "\
+name: CI
+on:
+  push:
+jobs:
+  a:
+    runs-on: ubuntu-24.04
+    bogus: 1
+    steps:
+      - run: echo ok
+";
+        assert!(validate_workflow_action_pinning(malformed_job_yaml).is_err());
+
+        let valid_cache = WorkflowStep {
+            id: None,
+            if_expr: None,
+            continue_on_error: None,
+            shell: None,
+            uses: Some(PINNED_CACHE_ACTION.to_owned()),
+            has_with: true,
+            with: BTreeMap::from([
+                (
+                    "path".to_owned(),
+                    "~/.munio-tool-cache/cargo-nextest".to_owned(),
+                ),
+                ("key".to_owned(), "munio-tool-key".to_owned()),
+            ]),
+            env: BTreeMap::new(),
+            run: None,
+        };
+        assert!(step_is_pinned_cache(
+            &valid_cache,
+            "~/.munio-tool-cache/cargo-nextest",
+            "munio-tool-key"
+        ));
+        for bad_cache in [
+            WorkflowStep {
+                id: Some("c".to_owned()),
+                ..valid_cache.clone()
+            },
+            WorkflowStep {
+                uses: Some("actions/cache@v6".to_owned()),
+                ..valid_cache.clone()
+            },
+            WorkflowStep {
+                if_expr: Some("always()".to_owned()),
+                ..valid_cache.clone()
+            },
+            WorkflowStep {
+                shell: Some("bash".to_owned()),
+                ..valid_cache.clone()
+            },
+            WorkflowStep {
+                continue_on_error: Some("true".to_owned()),
+                ..valid_cache.clone()
+            },
+            WorkflowStep {
+                run: Some("echo bad".to_owned()),
+                ..valid_cache.clone()
+            },
+            WorkflowStep {
+                env: BTreeMap::from([("A".to_owned(), "1".to_owned())]),
+                ..valid_cache.clone()
+            },
+            WorkflowStep {
+                has_with: false,
+                ..valid_cache.clone()
+            },
+            WorkflowStep {
+                with: BTreeMap::from([
+                    (
+                        "path".to_owned(),
+                        "~/.munio-tool-cache/cargo-nextest".to_owned(),
+                    ),
+                    ("key".to_owned(), "munio-tool-key".to_owned()),
+                    ("restore-keys".to_owned(), "munio-tool-".to_owned()),
+                ]),
+                ..valid_cache.clone()
+            },
+            WorkflowStep {
+                with: BTreeMap::from([
+                    ("path".to_owned(), "~/.cargo/bin".to_owned()),
+                    ("key".to_owned(), "munio-tool-key".to_owned()),
+                ]),
+                ..valid_cache.clone()
+            },
+            WorkflowStep {
+                with: BTreeMap::from([
+                    (
+                        "path".to_owned(),
+                        "~/.munio-tool-cache/cargo-nextest".to_owned(),
+                    ),
+                    ("key".to_owned(), "other-key".to_owned()),
+                ]),
+                ..valid_cache
+            },
+        ] {
+            assert!(!step_is_pinned_cache(
+                &bad_cache,
+                "~/.munio-tool-cache/cargo-nextest",
+                "munio-tool-key"
+            ));
+        }
     }
 }
