@@ -243,6 +243,21 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `setsid()`/`setpgid()`, and Windows direct-child containment boundaries (no Job Object on
   Windows/non-Unix targets; teardown kills and waits for only the direct child) in
   `docs/decisions/0006-quality-proofs.md`.
+- **Patch admission ticket custody and window-registry bounds (`munio-patch`):**
+  - Changed `CampaignRevision::admit_endpoint_execution` and
+    `CampaignRevision::admit_endpoint_execution_in_ledger` to return an opaque, non-`Clone`
+    `EndpointAdmissionTicket` bound to `(tenant_id, campaign_id, campaign_revision, content_digest,
+    endpoint_id, campaign_epoch, window_revision_id, window_registry_digest, window)`, and
+    required `EndpointExecutionLedger::record_delivery` to consume a matching ticket on every
+    forward dispatch state (`Queued`, `Dispatched`, `Applying`) while validating any optional
+    ticket supplied on post-dispatch or terminal states fail-closed.
+  - Added explicit fail-closed capacity bounds on `MaintenanceWindowRegistry` (`windows`,
+    `endpoint_scope_memberships`, `scopes_per_endpoint`, `total_scope_memberships`,
+    `pinned_timezone_digests`, and `window_revision_id` byte length) enforced across digest
+    computation, timezone resolution, campaign construction, and endpoint admission.
+  - Removed the test-only `validate_health_signal_observations` helper and targeted health-signal
+    validation tests directly at production `evaluate_active_ring_gate_from_ledger` kernel gate
+    evaluation.
 
 ### Added
 - Isolated freshness-anchor protocol crate (`munio-trust-anchor`, `#![forbid(unsafe_code)]`),

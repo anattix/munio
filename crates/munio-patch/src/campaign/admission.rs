@@ -6,12 +6,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use munio_contracts::digest::Sha256Digest;
 use munio_contracts::ids::TenantId;
 use munio_kernel::device_safety::SafetyEvaluationInput;
-use munio_kernel::window::{PinnedTimezoneRules, ScopedWindow, SelectedInstant};
+use munio_kernel::window::{PinnedTimezoneRules, ScopedWindow, SelectedInstant, WindowInterval};
 
 use crate::error::PatchError;
 use crate::recovery::RecoveryPlan;
 
-use super::resolve_pinned_window_instants;
+use super::{
+    MAX_WINDOW_REGISTRY_ENDPOINTS, MAX_WINDOW_REGISTRY_PINNED_TIMEZONES,
+    MAX_WINDOW_REGISTRY_SCOPES_PER_ENDPOINT, MAX_WINDOW_REGISTRY_TOTAL_SCOPE_MEMBERSHIPS,
+    MAX_WINDOW_REGISTRY_WINDOWS, MAX_WINDOW_REVISION_ID_BYTES, resolve_pinned_window_instants,
+};
 
 /// Workload persistence and clustering posture of an endpoint target.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -313,23 +317,196 @@ pub struct MaintenanceWindowRegistry {
 }
 
 impl MaintenanceWindowRegistry {
+    /// Enforce structural size limits on this maintenance window registry snapshot fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PatchError::InvalidField`] if `window_revision_id` is blank, or
+    /// [`PatchError::WindowRegistryBudgetExceeded`] if `window_revision_id` exceeds
+    /// [`MAX_WINDOW_REVISION_ID_BYTES`] or if `windows`, `endpoint_scope_memberships`,
+    /// per-endpoint scopes, cumulative scope memberships, or `pinned_timezone_digests` exceed
+    /// their configured limits.
+    pub fn validate_bounds(&self) -> Result<(), PatchError> {
+        if self.window_revision_id.trim().is_empty() {
+            return Err(PatchError::InvalidField {
+                field: "window_revision_id",
+            });
+        }
+        if self.window_revision_id.len() > MAX_WINDOW_REVISION_ID_BYTES {
+            return Err(PatchError::WindowRegistryBudgetExceeded {
+                dimension: "window_revision_id_bytes",
+                limit: MAX_WINDOW_REVISION_ID_BYTES,
+                observed: self.window_revision_id.len(),
+            });
+        }
+        if self.windows.len() > MAX_WINDOW_REGISTRY_WINDOWS {
+            return Err(PatchError::WindowRegistryBudgetExceeded {
+                dimension: "windows",
+                limit: MAX_WINDOW_REGISTRY_WINDOWS,
+                observed: self.windows.len(),
+            });
+        }
+        if self.endpoint_scope_memberships.len() > MAX_WINDOW_REGISTRY_ENDPOINTS {
+            return Err(PatchError::WindowRegistryBudgetExceeded {
+                dimension: "endpoint_scope_memberships",
+                limit: MAX_WINDOW_REGISTRY_ENDPOINTS,
+                observed: self.endpoint_scope_memberships.len(),
+            });
+        }
+        let mut total_memberships: usize = 0;
+        for scopes in self.endpoint_scope_memberships.values() {
+            if scopes.len() > MAX_WINDOW_REGISTRY_SCOPES_PER_ENDPOINT {
+                return Err(PatchError::WindowRegistryBudgetExceeded {
+                    dimension: "scopes_per_endpoint",
+                    limit: MAX_WINDOW_REGISTRY_SCOPES_PER_ENDPOINT,
+                    observed: scopes.len(),
+                });
+            }
+            total_memberships = total_memberships.saturating_add(scopes.len());
+            if total_memberships > MAX_WINDOW_REGISTRY_TOTAL_SCOPE_MEMBERSHIPS {
+                return Err(PatchError::WindowRegistryBudgetExceeded {
+                    dimension: "total_scope_memberships",
+                    limit: MAX_WINDOW_REGISTRY_TOTAL_SCOPE_MEMBERSHIPS,
+                    observed: total_memberships,
+                });
+            }
+        }
+        if self.pinned_timezone_digests.len() > MAX_WINDOW_REGISTRY_PINNED_TIMEZONES {
+            return Err(PatchError::WindowRegistryBudgetExceeded {
+                dimension: "pinned_timezone_digests",
+                limit: MAX_WINDOW_REGISTRY_PINNED_TIMEZONES,
+                observed: self.pinned_timezone_digests.len(),
+            });
+        }
+        Ok(())
+    }
+
     /// Resolve `local_wall_instants` using `rules` after verifying `rules` against the
     /// authoritative digest pinned for `rules.timezone_id` in [`Self::pinned_timezone_digests`].
     ///
     /// # Errors
     ///
-    /// Returns [`PatchError::TimezoneRulesDigestMismatch`] if `rules.timezone_id` has no pinned
-    /// digest in this registry or if `rules` disagrees with either its embedded digest or the
-    /// registry pin, or [`PatchError::Window`] if validation, bounds, or arithmetic fail.
+    /// Returns [`PatchError::InvalidField`] or [`PatchError::WindowRegistryBudgetExceeded`] if
+    /// the registry exceeds structural bounds, [`PatchError::TimezoneRulesDigestMismatch`] if
+    /// `rules.timezone_id` has no pinned digest in this registry or if `rules` disagrees with
+    /// either its embedded digest or the registry pin, or [`PatchError::Window`] if validation,
+    /// bounds, or arithmetic fail.
     pub fn resolve_pinned_window_instants(
         &self,
         local_wall_instants: &[i64],
         rules: &PinnedTimezoneRules,
     ) -> Result<Vec<SelectedInstant>, PatchError> {
+        self.validate_bounds()?;
         let Some(expected_digest) = self.pinned_timezone_digests.get(&rules.timezone_id) else {
             return Err(PatchError::TimezoneRulesDigestMismatch);
         };
         resolve_pinned_window_instants(local_wall_instants, rules, expected_digest)
+    }
+}
+
+/// Non-cloneable, private-field admission witness issued exclusively by
+/// [`super::CampaignRevision::admit_endpoint_execution_in_ledger`].
+///
+/// Forward dispatch deliveries in [`super::EndpointExecutionLedger::record_delivery`] consume this
+/// witness by value and fail closed if any bound field (`tenant_id`, `campaign_id`,
+/// `campaign_revision`, `content_digest`, `endpoint_id`, `campaign_epoch`, `window_revision_id`,
+/// `window_registry_digest`, or `window`) disagrees with the target campaign, active wave, or
+/// execution record.
+///
+/// External callers cannot construct or clone an [`EndpointAdmissionTicket`]:
+///
+/// ```compile_fail
+/// use munio_contracts::digest::Sha256Digest;
+/// use munio_contracts::ids::TenantId;
+/// use munio_kernel::window::WindowInterval;
+/// use munio_patch::campaign::EndpointAdmissionTicket;
+///
+/// let _forged = EndpointAdmissionTicket {
+///     tenant_id: TenantId::from_bytes([0x11; 16]),
+///     campaign_id: String::from("camp-1"),
+///     campaign_revision: 1,
+///     content_digest: Sha256Digest::from_bytes([0x22; 32]),
+///     endpoint_id: String::from("ep-1"),
+///     campaign_epoch: 1,
+///     window_revision_id: String::from("win-rev-1"),
+///     window_registry_digest: Sha256Digest::from_bytes([0x33; 32]),
+///     window: WindowInterval { start_utc: 100, end_utc: 200 },
+/// };
+/// ```
+///
+/// ```compile_fail
+/// use munio_patch::campaign::EndpointAdmissionTicket;
+///
+/// fn cannot_clone(ticket: &EndpointAdmissionTicket) -> EndpointAdmissionTicket {
+///     ticket.clone()
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct EndpointAdmissionTicket {
+    pub(super) tenant_id: TenantId,
+    pub(super) campaign_id: String,
+    pub(super) campaign_revision: u64,
+    pub(super) content_digest: Sha256Digest,
+    pub(super) endpoint_id: String,
+    pub(super) campaign_epoch: u64,
+    pub(super) window_revision_id: String,
+    pub(super) window_registry_digest: Sha256Digest,
+    pub(super) window: WindowInterval,
+}
+
+impl EndpointAdmissionTicket {
+    /// Tenant identifier bound to this admission witness.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Campaign identifier bound to this admission witness.
+    #[must_use]
+    pub fn campaign_id(&self) -> &str {
+        &self.campaign_id
+    }
+
+    /// Campaign revision number bound to this admission witness.
+    #[must_use]
+    pub const fn campaign_revision(&self) -> u64 {
+        self.campaign_revision
+    }
+
+    /// Campaign content digest bound to this admission witness.
+    #[must_use]
+    pub const fn content_digest(&self) -> Sha256Digest {
+        self.content_digest
+    }
+
+    /// Target endpoint identifier bound to this admission witness.
+    #[must_use]
+    pub fn endpoint_id(&self) -> &str {
+        &self.endpoint_id
+    }
+
+    /// Campaign epoch bound to this admission witness.
+    #[must_use]
+    pub const fn campaign_epoch(&self) -> u64 {
+        self.campaign_epoch
+    }
+
+    /// Active-wave maintenance window revision identifier bound to this admission witness.
+    #[must_use]
+    pub fn window_revision_id(&self) -> &str {
+        &self.window_revision_id
+    }
+
+    /// Active-wave maintenance window registry digest bound to this admission witness.
+    #[must_use]
+    pub const fn window_registry_digest(&self) -> Sha256Digest {
+        self.window_registry_digest
+    }
+
+    /// Effective maintenance window interval admitted by this witness.
+    #[must_use]
+    pub const fn window(&self) -> WindowInterval {
+        self.window
     }
 }
 
