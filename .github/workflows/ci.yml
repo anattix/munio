@@ -446,11 +446,15 @@ jobs:
       matrix:
         include:
           - pg_version: "15"
-            pg_image: "mirror.gcr.io/library/postgres:15-alpine@sha256:d8b7ec839863b06e7767043b78fe457abac4a467d515669f33db72fa6a232f0d"
+            pg_image: "mirror.gcr.io/library/postgres:15-alpine@sha256:9b8a3e9df409af98166c2faa940273f65a7a09fe4d5639c12027106aaaf3f8c1"
           - pg_version: "16"
-            pg_image: "mirror.gcr.io/library/postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6"
+            pg_image: "mirror.gcr.io/library/postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93"
           - pg_version: "17"
-            pg_image: "mirror.gcr.io/library/postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67"
+            pg_image: "mirror.gcr.io/library/postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325"
+          - pg_version: "18"
+            pg_image: "mirror.gcr.io/library/postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
+          - pg_version: "19"
+            pg_image: "mirror.gcr.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8"
     steps:
       - name: Checkout immutable revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683

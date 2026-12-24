@@ -26,6 +26,12 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     exception scope coverage in `cargo xtask policy-check`.
 
 ### Changed
+- **PostgreSQL 15–19 RLS conformance matrix & policy binding (`.github/workflows/ci.yml`,
+  `xtask`):** Extended `postgres-rls-conformance-matrix` to all five supported PostgreSQL major
+  versions (`15.20`, `16.16`, `17.12`, `18.7`, and `19.0`) with refreshed immutable
+  `mirror.gcr.io/library/postgres:<major>-alpine@sha256:...` digests and added fail-closed
+  policy enforcement for both `postgres-rls-conformance-matrix` and `postgres-rls-conformance` in
+  `xtask/src/policy/matrix.rs`.
 - **Breaking trait addition (`munio-approver-verify`):** Added required method
   `ReplayStore::is_exact_pair_consumed(&self, key: &ReplayKey) -> Result<bool, ApproverError>` so
   execution permit reconciliation can distinguish an exact consumed

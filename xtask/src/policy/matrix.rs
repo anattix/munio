@@ -22,6 +22,12 @@ const MUTATION_SHARDS_JOB: &str = "mutation-shards";
 const MUTATION_SHARDS_IF_EXPR: &str = "needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''";
 const MUTATION_SHARDS_MATRIX_EXPR: &str = "${{ fromJson(needs.mutation-plan.outputs.shards) }}";
 const MAX_PRIMARY_MUTATION_SHARD_TIMEOUT_MINUTES: u32 = 120;
+const POSTGRES_RLS_MATRIX_JOB: &str = "postgres-rls-conformance-matrix";
+const POSTGRES_RLS_AGGREGATE_JOB: &str = "postgres-rls-conformance";
+const POSTGRES_RLS_AGGREGATE_NAME: &str = "PostgreSQL RLS Conformance";
+const MAX_POSTGRES_RLS_MATRIX_TIMEOUT_MINUTES: u32 = 30;
+const MAX_POSTGRES_RLS_AGGREGATE_TIMEOUT_MINUTES: u32 = 15;
+const REQUIRED_POSTGRES_RLS_MAJORS: [&str; 5] = ["15", "16", "17", "18", "19"];
 
 const REQUIRED_NATIVE_MATRIX_TARGETS: [(&str, &str); 3] = [
     ("aarch64-unknown-linux-gnu", "ubuntu-24.04-arm"),
@@ -965,10 +971,179 @@ fn validate_native_matrix_job(
         && step_runs_native_doctests(doctest)
 }
 
+fn is_pinned_postgres_alpine_image(pg_version: &str, pg_image: &str) -> bool {
+    let prefix = format!("mirror.gcr.io/library/postgres:{pg_version}-alpine@sha256:");
+    let Some(digest) = pg_image.strip_prefix(&prefix) else {
+        return false;
+    };
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn step_runs_postgres_rls_conformance(step: &WorkflowStep) -> bool {
+    let expected_env = BTreeMap::from([
+        (
+            "PG_VERSION".to_owned(),
+            "${{ matrix.pg_version }}".to_owned(),
+        ),
+        ("PG_IMAGE".to_owned(), "${{ matrix.pg_image }}".to_owned()),
+        ("MUNIO_TEST_PG_ADDR".to_owned(), "127.0.0.1:5432".to_owned()),
+        ("MUNIO_TEST_PG_USER".to_owned(), "postgres".to_owned()),
+        ("MUNIO_TEST_PG_DB".to_owned(), "munio_rls_test".to_owned()),
+        ("MUNIO_REQUIRE_LIVE_PG".to_owned(), "1".to_owned()),
+        ("MUNIO_ALLOW_DESTRUCTIVE_PG_TEST".to_owned(), "1".to_owned()),
+    ]);
+    if step.env != expected_env {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    lines
+        == [
+            "set -euo pipefail",
+            "container_name=\"munio-pg-rls-${PG_VERSION}\"",
+            "cleanup() {",
+            "docker rm -f \"${container_name}\" >/dev/null 2>&1 || true",
+            "}",
+            "trap cleanup EXIT",
+            "pulled=0",
+            "for attempt in 1 2 3; do",
+            "if docker pull \"${PG_IMAGE}\"; then",
+            "pulled=1",
+            "break",
+            "fi",
+            "if [ \"${attempt}\" -lt 3 ]; then",
+            "sleep 5",
+            "fi",
+            "done",
+            "if [ \"${pulled}\" -ne 1 ]; then",
+            "echo \"Failed to pull pinned PostgreSQL ${PG_VERSION} image after 3 attempts\" >&2",
+            "exit 1",
+            "fi",
+            "docker run --rm -d --name \"${container_name}\" -p 127.0.0.1:5432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_USER=\"${MUNIO_TEST_PG_USER}\" -e POSTGRES_DB=\"${MUNIO_TEST_PG_DB}\" \"${PG_IMAGE}\"",
+            "ready=0",
+            "for _ in $(seq 1 60); do",
+            "if docker exec \"${container_name}\" pg_isready -U \"${MUNIO_TEST_PG_USER}\" -d \"${MUNIO_TEST_PG_DB}\" >/dev/null 2>&1; then",
+            "ready=1",
+            "break",
+            "fi",
+            "sleep 1",
+            "done",
+            "if [ \"${ready}\" -ne 1 ]; then",
+            "echo \"PostgreSQL ${PG_VERSION} failed to become ready in time\" >&2",
+            "docker logs \"${container_name}\" >&2 || true",
+            "exit 1",
+            "fi",
+            "cargo test -p munio-tenancy --test pg_rls_conformance --locked -- --nocapture",
+            "cargo test -p munio-tenancy --test pg_rls_conformance --locked -- --ignored --nocapture",
+        ]
+}
+
+fn validate_postgres_rls_matrix_job(
+    job: &WorkflowJob,
+    primary_runner: &str,
+    pre_cargo_action: &str,
+) -> bool {
+    if job.name.is_some()
+        || job.if_expr.is_some()
+        || is_failure_suppressed_flag(job.continue_on_error.as_deref())
+        || !job_has_read_only_permissions(job)
+        || !job
+            .timeout_minutes
+            .is_some_and(|mins| mins <= MAX_POSTGRES_RLS_MATRIX_TIMEOUT_MINUTES)
+        || !job.env.is_empty()
+        || !job.needs.is_empty()
+        || job.runs_on.as_deref() != Some(primary_runner)
+        || job.strategy_fail_fast.as_deref() != Some("false")
+        || !job.matrix_axes.is_empty()
+        || job.matrix_include.len() != REQUIRED_POSTGRES_RLS_MAJORS.len()
+    {
+        return false;
+    }
+    let expected_majors: BTreeSet<&str> = REQUIRED_POSTGRES_RLS_MAJORS.into_iter().collect();
+    let mut actual_majors = BTreeSet::new();
+    for entry in &job.matrix_include {
+        if entry.len() != 2 {
+            return false;
+        }
+        let (Some(pg_version), Some(pg_image)) = (entry.get("pg_version"), entry.get("pg_image"))
+        else {
+            return false;
+        };
+        if !is_pinned_postgres_alpine_image(pg_version, pg_image) {
+            return false;
+        }
+        if !actual_majors.insert(pg_version.as_str()) {
+            return false;
+        }
+    }
+    if actual_majors != expected_majors {
+        return false;
+    }
+    let [checkout, pre_cargo, run_pg_rls] = job.steps.as_slice() else {
+        return false;
+    };
+    step_is_pinned_checkout(checkout, None)
+        && step_is_exact_pre_cargo_action(pre_cargo, pre_cargo_action)
+        && step_runs_postgres_rls_conformance(run_pg_rls)
+}
+
+fn step_verifies_postgres_rls_aggregate_result(step: &WorkflowStep) -> bool {
+    if step.env.len() != 1 {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    let Some(result_var) =
+        find_env_var_for_expr(&step.env, "needs.postgres-rls-conformance-matrix.result")
+    else {
+        return false;
+    };
+    if !is_valid_shell_ident(result_var) {
+        return false;
+    }
+    let expected = [
+        "set -euo pipefail".to_owned(),
+        format!("if [ \"${{{result_var}}}\" != \"success\" ]; then"),
+        format!("echo \"PostgreSQL RLS conformance matrix failed (${{{result_var}}})\" >&2"),
+        "exit 1".to_owned(),
+        "fi".to_owned(),
+    ];
+    lines == expected
+}
+
+fn validate_postgres_rls_aggregate_job(job: &WorkflowJob, primary_runner: &str) -> bool {
+    if job.name.as_deref() != Some(POSTGRES_RLS_AGGREGATE_NAME)
+        || job.if_expr.as_deref() != Some("always()")
+        || is_failure_suppressed_flag(job.continue_on_error.as_deref())
+        || !job_has_read_only_permissions(job)
+        || !job
+            .timeout_minutes
+            .is_some_and(|mins| mins <= MAX_POSTGRES_RLS_AGGREGATE_TIMEOUT_MINUTES)
+        || !job.env.is_empty()
+        || job.needs != [POSTGRES_RLS_MATRIX_JOB]
+        || job.runs_on.as_deref() != Some(primary_runner)
+        || job.strategy_fail_fast.is_some()
+        || job.has_matrix_include
+        || !job.matrix_axes.is_empty()
+    {
+        return false;
+    }
+    let [verify_step] = job.steps.as_slice() else {
+        return false;
+    };
+    step_verifies_postgres_rls_aggregate_result(verify_step)
+}
+
 /// Bind `ci/matrix.toml` active native targets, metadata semantics (`feature_profile` and
 /// `activation_consumer`), `rust-toolchain.toml`, and `ci/tools.lock.toml` pins to
 /// `.github/workflows/ci.yml` (`rust-governance-linux`, `coverage-check`, `mutation-shards`,
-/// `kani-proofs`, `native-platform-tests`, and the `Governance & Rust Checks` aggregate job).
+/// `kani-proofs`, `native-platform-tests`, `postgres-rls-conformance-matrix`,
+/// `postgres-rls-conformance`, and the `Governance & Rust Checks` aggregate job).
 pub(crate) fn validate_ci_matrix_bindings(
     gates_toml: &str,
     matrix_toml: &str,
@@ -1039,6 +1214,8 @@ pub(crate) fn validate_ci_matrix_bindings(
     let mut coverage_job: Option<WorkflowJob> = None;
     let mut mutation_shards_job: Option<WorkflowJob> = None;
     let mut kani_proofs_job: Option<WorkflowJob> = None;
+    let mut postgres_rls_matrix_job: Option<WorkflowJob> = None;
+    let mut postgres_rls_aggregate_job: Option<WorkflowJob> = None;
     for (job_id, job, job_err) in parse_workflow_jobs_raw(ci_yml, JobParseMode::AllJobsEnvAudit)? {
         if job_id == contract.executor_job {
             if let Some(err) = job_err {
@@ -1070,6 +1247,16 @@ pub(crate) fn validate_ci_matrix_bindings(
                 return Err(err);
             }
             kani_proofs_job = Some(job);
+        } else if job_id == POSTGRES_RLS_MATRIX_JOB {
+            if let Some(err) = job_err {
+                return Err(err);
+            }
+            postgres_rls_matrix_job = Some(job);
+        } else if job_id == POSTGRES_RLS_AGGREGATE_JOB {
+            if let Some(err) = job_err {
+                return Err(err);
+            }
+            postgres_rls_aggregate_job = Some(job);
         }
     }
 
@@ -1124,6 +1311,20 @@ pub(crate) fn validate_ci_matrix_bindings(
         &locked_toolchain_channel,
         &nextest_version,
     ) {
+        return Err("ci-matrix-job-drift".to_owned());
+    }
+    let postgres_rls_matrix_job =
+        postgres_rls_matrix_job.ok_or_else(|| "missing-ci-postgres-rls-matrix-job".to_owned())?;
+    if !validate_postgres_rls_matrix_job(
+        &postgres_rls_matrix_job,
+        &primary.host_runner,
+        &contract.pre_cargo_action,
+    ) {
+        return Err("ci-matrix-job-drift".to_owned());
+    }
+    let postgres_rls_aggregate_job = postgres_rls_aggregate_job
+        .ok_or_else(|| "missing-ci-postgres-rls-aggregate-job".to_owned())?;
+    if !validate_postgres_rls_aggregate_job(&postgres_rls_aggregate_job, &primary.host_runner) {
         return Err("ci-matrix-job-drift".to_owned());
     }
 
@@ -1439,6 +1640,99 @@ jobs:
     steps:
       - name: Verify all governance and native platform checks succeeded
         run: echo ok
+  postgres-rls-conformance-matrix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pg_version: \"15\"
+            pg_image: \"mirror.gcr.io/library/postgres:15-alpine@sha256:9b8a3e9df409af98166c2faa940273f65a7a09fe4d5639c12027106aaaf3f8c1\"
+          - pg_version: \"16\"
+            pg_image: \"mirror.gcr.io/library/postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93\"
+          - pg_version: \"17\"
+            pg_image: \"mirror.gcr.io/library/postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325\"
+          - pg_version: \"18\"
+            pg_image: \"mirror.gcr.io/library/postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5\"
+          - pg_version: \"19\"
+            pg_image: \"mirror.gcr.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8\"
+    steps:
+      - name: Checkout immutable revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Validate repository Cargo configuration before invoking Cargo
+        uses: ./.github/actions/verify-cargo-config
+      - name: Run live PostgreSQL ${{ matrix.pg_version }} RLS conformance suite
+        env:
+          PG_VERSION: ${{ matrix.pg_version }}
+          PG_IMAGE: ${{ matrix.pg_image }}
+          MUNIO_TEST_PG_ADDR: \"127.0.0.1:5432\"
+          MUNIO_TEST_PG_USER: \"postgres\"
+          MUNIO_TEST_PG_DB: \"munio_rls_test\"
+          MUNIO_REQUIRE_LIVE_PG: \"1\"
+          MUNIO_ALLOW_DESTRUCTIVE_PG_TEST: \"1\"
+        run: |
+          set -euo pipefail
+          container_name=\"munio-pg-rls-${PG_VERSION}\"
+          cleanup() {
+            docker rm -f \"${container_name}\" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          pulled=0
+          for attempt in 1 2 3; do
+            if docker pull \"${PG_IMAGE}\"; then
+              pulled=1
+              break
+            fi
+            if [ \"${attempt}\" -lt 3 ]; then
+              sleep 5
+            fi
+          done
+          if [ \"${pulled}\" -ne 1 ]; then
+            echo \"Failed to pull pinned PostgreSQL ${PG_VERSION} image after 3 attempts\" >&2
+            exit 1
+          fi
+          docker run --rm -d \\
+            --name \"${container_name}\" \\
+            -p 127.0.0.1:5432:5432 \\
+            -e POSTGRES_HOST_AUTH_METHOD=trust \\
+            -e POSTGRES_USER=\"${MUNIO_TEST_PG_USER}\" \\
+            -e POSTGRES_DB=\"${MUNIO_TEST_PG_DB}\" \\
+            \"${PG_IMAGE}\"
+          ready=0
+          for _ in $(seq 1 60); do
+            if docker exec \"${container_name}\" pg_isready -U \"${MUNIO_TEST_PG_USER}\" -d \"${MUNIO_TEST_PG_DB}\" >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ \"${ready}\" -ne 1 ]; then
+            echo \"PostgreSQL ${PG_VERSION} failed to become ready in time\" >&2
+            docker logs \"${container_name}\" >&2 || true
+            exit 1
+          fi
+          cargo test -p munio-tenancy --test pg_rls_conformance --locked -- --nocapture
+          cargo test -p munio-tenancy --test pg_rls_conformance --locked -- --ignored --nocapture
+  postgres-rls-conformance:
+    name: PostgreSQL RLS Conformance
+    if: always()
+    needs: [postgres-rls-conformance-matrix]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify PostgreSQL RLS conformance matrix results
+        env:
+          PG_MATRIX_RESULT: ${{ needs.postgres-rls-conformance-matrix.result }}
+        run: |
+          set -euo pipefail
+          if [ \"${PG_MATRIX_RESULT}\" != \"success\" ]; then
+            echo \"PostgreSQL RLS conformance matrix failed (${PG_MATRIX_RESULT})\" >&2
+            exit 1
+          fi
 ";
 
     #[test]
@@ -3177,5 +3471,324 @@ printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn postgres_rls_conformance_matrix_and_aggregate_reject_drift() -> Result<(), String> {
+        let valid_15 = "mirror.gcr.io/library/postgres:15-alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(is_pinned_postgres_alpine_image("15", valid_15));
+        assert!(is_pinned_postgres_alpine_image(
+            "19",
+            "mirror.gcr.io/library/postgres:19-alpine@sha256:0000000000000000000000000000000000000000000000000000000000000009"
+        ));
+        assert!(is_pinned_postgres_alpine_image(
+            "19",
+            "mirror.gcr.io/library/postgres:19-alpine@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaf"
+        ));
+        for bad_img in [
+            "postgres:15-alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "mirror.gcr.io/library/postgres:16-alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "mirror.gcr.io/library/postgres:15-bookworm@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "mirror.gcr.io/library/postgres:15-alpine",
+            "mirror.gcr.io/library/postgres:15-alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde",
+            "mirror.gcr.io/library/postgres:15-alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",
+            "mirror.gcr.io/library/postgres:15-alpine@sha256:0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef",
+            "mirror.gcr.io/library/postgres:15-alpine@sha256:0123456789abcdeg0123456789abcdef0123456789abcdef0123456789abcdef",
+            "mirror.gcr.io/library/postgres:15-alpine@sha256:/123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "mirror.gcr.io/library/postgres:15-alpine@sha256::123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "mirror.gcr.io/library/postgres:15-alpine@sha256:`123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(
+                !is_pinned_postgres_alpine_image("15", bad_img),
+                "expected invalid postgres alpine image: {bad_img}"
+            );
+        }
+
+        // Missing matrix or aggregate job fails closed with dedicated error codes.
+        let Some((before_pg, _pg_tail)) =
+            SAMPLE_CI.split_once("  postgres-rls-conformance-matrix:\n")
+        else {
+            return Err("SAMPLE_CI missing postgres-rls-conformance-matrix".to_owned());
+        };
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                SAMPLE_GATES,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
+                before_pg,
+                "1.100.1",
+            ),
+            Err("missing-ci-postgres-rls-matrix-job".to_owned())
+        );
+        let Some((before_pg_agg, _pg_agg_tail)) =
+            SAMPLE_CI.split_once("  postgres-rls-conformance:\n")
+        else {
+            return Err("SAMPLE_CI missing postgres-rls-conformance".to_owned());
+        };
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                SAMPLE_GATES,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
+                before_pg_agg,
+                "1.100.1",
+            ),
+            Err("missing-ci-postgres-rls-aggregate-job".to_owned())
+        );
+
+        // YAML parse errors on either PostgreSQL job propagate cleanly.
+        let bad_yaml_pg_matrix = SAMPLE_CI.replace(
+            "  postgres-rls-conformance-matrix:\n    runs-on: ubuntu-24.04\n",
+            "  postgres-rls-conformance-matrix:\n    runs-on: ubuntu-24.04\n    runs-on: ubuntu-24.04\n",
+        );
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                SAMPLE_GATES,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
+                &bad_yaml_pg_matrix,
+                "1.100.1",
+            ),
+            Err("duplicate-workflow-yaml-key".to_owned())
+        );
+        let bad_yaml_pg_agg = SAMPLE_CI.replace(
+            "  postgres-rls-conformance:\n    name: PostgreSQL RLS Conformance\n",
+            "  postgres-rls-conformance:\n    name: PostgreSQL RLS Conformance\n    name: PostgreSQL RLS Conformance\n",
+        );
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                SAMPLE_GATES,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
+                &bad_yaml_pg_agg,
+                "1.100.1",
+            ),
+            Err("duplicate-workflow-yaml-key".to_owned())
+        );
+
+        // Boundary timeouts (30m matrix, 15m aggregate), explicit read-only permissions, and
+        // alternative valid shell variable name on the aggregate job remain valid.
+        let boundary_valid = SAMPLE_CI
+            .replace(
+                "  postgres-rls-conformance-matrix:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 20\n",
+                "  postgres-rls-conformance-matrix:\n    permissions:\n      contents: read\n    runs-on: ubuntu-24.04\n    timeout-minutes: 30\n",
+            )
+            .replace(
+                "  postgres-rls-conformance:\n    name: PostgreSQL RLS Conformance\n    if: always()\n    needs: [postgres-rls-conformance-matrix]\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5\n",
+                "  postgres-rls-conformance:\n    name: PostgreSQL RLS Conformance\n    permissions:\n      contents: read\n    if: always()\n    needs: [postgres-rls-conformance-matrix]\n    runs-on: ubuntu-24.04\n    timeout-minutes: 15\n",
+            )
+            .replace("PG_MATRIX_RESULT", "MATRIX_STATUS");
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                SAMPLE_GATES,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
+                &boundary_valid,
+                "1.100.1",
+            ),
+            Ok(())
+        );
+
+        // Drift mutations on `postgres-rls-conformance-matrix` and `postgres-rls-conformance`.
+        for drifted in [
+            // Matrix job metadata / guard drift
+            SAMPLE_CI.replace(
+                "  postgres-rls-conformance-matrix:\n",
+                "  postgres-rls-conformance-matrix:\n    name: Custom PG Matrix\n",
+            ),
+            SAMPLE_CI.replace(
+                "  postgres-rls-conformance-matrix:\n",
+                "  postgres-rls-conformance-matrix:\n    if: always()\n",
+            ),
+            SAMPLE_CI.replace(
+                "  postgres-rls-conformance-matrix:\n",
+                "  postgres-rls-conformance-matrix:\n    continue-on-error: true\n",
+            ),
+            SAMPLE_CI.replace(
+                "  postgres-rls-conformance-matrix:\n",
+                "  postgres-rls-conformance-matrix:\n    permissions:\n      contents: write\n",
+            ),
+            SAMPLE_CI.replace(
+                "  postgres-rls-conformance-matrix:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 20\n",
+                "  postgres-rls-conformance-matrix:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 31\n",
+            ),
+            SAMPLE_CI.replace(
+                "  postgres-rls-conformance-matrix:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 20\n",
+                "  postgres-rls-conformance-matrix:\n    runs-on: ubuntu-24.04\n",
+            ),
+            SAMPLE_CI.replace(
+                "  postgres-rls-conformance-matrix:\n",
+                "  postgres-rls-conformance-matrix:\n    env:\n      EXTRA: \"1\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "  postgres-rls-conformance-matrix:\n",
+                "  postgres-rls-conformance-matrix:\n    needs: [rust-governance-linux]\n",
+            ),
+            SAMPLE_CI.replace(
+                "  postgres-rls-conformance-matrix:\n    runs-on: ubuntu-24.04\n",
+                "  postgres-rls-conformance-matrix:\n    runs-on: ubuntu-22.04\n",
+            ),
+            SAMPLE_CI.replace(
+                "  postgres-rls-conformance-matrix:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 20\n    strategy:\n      fail-fast: false\n",
+                "  postgres-rls-conformance-matrix:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 20\n    strategy:\n      fail-fast: true\n",
+            ),
+            SAMPLE_CI.replace(
+                "  postgres-rls-conformance-matrix:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 20\n    strategy:\n      fail-fast: false\n      matrix:\n        include:\n",
+                "  postgres-rls-conformance-matrix:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 20\n    strategy:\n      fail-fast: false\n      matrix:\n        extra_axis: [\"a\"]\n        include:\n",
+            ),
+            // Dropping PG 19 (wrong length)
+            SAMPLE_CI.replace(
+                "          - pg_version: \"19\"\n            pg_image: \"mirror.gcr.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8\"\n",
+                "",
+            ),
+            // Duplicate major (15 twice instead of 19)
+            SAMPLE_CI.replace(
+                "          - pg_version: \"19\"\n            pg_image: \"mirror.gcr.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8\"\n",
+                "          - pg_version: \"15\"\n            pg_image: \"mirror.gcr.io/library/postgres:15-alpine@sha256:9b8a3e9df409af98166c2faa940273f65a7a09fe4d5639c12027106aaaf3f8c1\"\n",
+            ),
+            // Wrong major (14 instead of 19, still pinned valid 14-alpine digest)
+            SAMPLE_CI.replace(
+                "          - pg_version: \"19\"\n            pg_image: \"mirror.gcr.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8\"\n",
+                "          - pg_version: \"14\"\n            pg_image: \"mirror.gcr.io/library/postgres:14-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8\"\n",
+            ),
+            // Extra key in matrix include entry
+            SAMPLE_CI.replace(
+                "          - pg_version: \"19\"\n            pg_image: \"mirror.gcr.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8\"\n",
+                "          - pg_version: \"19\"\n            pg_image: \"mirror.gcr.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8\"\n            extra: \"1\"\n",
+            ),
+            // Wrong key name in matrix include entry
+            SAMPLE_CI.replace(
+                "          - pg_version: \"19\"\n            pg_image: \"mirror.gcr.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8\"\n",
+                "          - pg_major: \"19\"\n            pg_image: \"mirror.gcr.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8\"\n",
+            ),
+            // Mismatched image major vs pg_version
+            SAMPLE_CI.replace(
+                "mirror.gcr.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8",
+                "mirror.gcr.io/library/postgres:18-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8",
+            ),
+            // Unpinned image
+            SAMPLE_CI.replace(
+                "mirror.gcr.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8",
+                "mirror.gcr.io/library/postgres:19-alpine",
+            ),
+            // Missing pre-cargo step on PG matrix
+            SAMPLE_CI.replace(
+                "      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - name: Run live PostgreSQL ${{ matrix.pg_version }} RLS conformance suite\n",
+                "      - name: Run live PostgreSQL ${{ matrix.pg_version }} RLS conformance suite\n",
+            ),
+            // Tampered checkout / pre-cargo step on PG matrix
+            SAMPLE_CI.replace(
+                "      - name: Checkout immutable revision\n        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n        with:\n          persist-credentials: false\n          fetch-depth: 0\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - name: Run live PostgreSQL ${{ matrix.pg_version }} RLS conformance suite\n",
+                "      - name: Checkout mutable\n        uses: actions/checkout@v4\n      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - name: Run live PostgreSQL ${{ matrix.pg_version }} RLS conformance suite\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - name: Run live PostgreSQL ${{ matrix.pg_version }} RLS conformance suite\n",
+                "      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/other-action\n      - name: Run live PostgreSQL ${{ matrix.pg_version }} RLS conformance suite\n",
+            ),
+            // Tampered env var / shell script / continue-on-error in PG conformance step
+            SAMPLE_CI.replace(
+                "          MUNIO_REQUIRE_LIVE_PG: \"1\"\n",
+                "          MUNIO_REQUIRE_LIVE_PG: \"0\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "          MUNIO_ALLOW_DESTRUCTIVE_PG_TEST: \"1\"\n",
+                "",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Run live PostgreSQL ${{ matrix.pg_version }} RLS conformance suite\n",
+                "      - name: Run live PostgreSQL ${{ matrix.pg_version }} RLS conformance suite\n        continue-on-error: true\n",
+            ),
+            SAMPLE_CI.replace(
+                "          cargo test -p munio-tenancy --test pg_rls_conformance --locked -- --ignored --nocapture\n",
+                "",
+            ),
+            // Aggregate job drift
+            SAMPLE_CI.replace(
+                "    name: PostgreSQL RLS Conformance\n",
+                "    name: PG RLS\n",
+            ),
+            SAMPLE_CI.replace(
+                "  postgres-rls-conformance:\n    name: PostgreSQL RLS Conformance\n    if: always()\n",
+                "  postgres-rls-conformance:\n    name: PostgreSQL RLS Conformance\n    if: success()\n",
+            ),
+            SAMPLE_CI.replace(
+                "  postgres-rls-conformance:\n    name: PostgreSQL RLS Conformance\n",
+                "  postgres-rls-conformance:\n    name: PostgreSQL RLS Conformance\n    continue-on-error: true\n",
+            ),
+            SAMPLE_CI.replace(
+                "  postgres-rls-conformance:\n    name: PostgreSQL RLS Conformance\n",
+                "  postgres-rls-conformance:\n    name: PostgreSQL RLS Conformance\n    permissions:\n      contents: write\n",
+            ),
+            SAMPLE_CI.replace(
+                "    needs: [postgres-rls-conformance-matrix]\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5\n",
+                "    needs: [postgres-rls-conformance-matrix]\n    runs-on: ubuntu-24.04\n    timeout-minutes: 16\n",
+            ),
+            SAMPLE_CI.replace(
+                "    needs: [postgres-rls-conformance-matrix]\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5\n",
+                "    needs: [postgres-rls-conformance-matrix]\n    runs-on: ubuntu-24.04\n",
+            ),
+            SAMPLE_CI.replace(
+                "  postgres-rls-conformance:\n    name: PostgreSQL RLS Conformance\n",
+                "  postgres-rls-conformance:\n    name: PostgreSQL RLS Conformance\n    env:\n      EXTRA: \"1\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "    needs: [postgres-rls-conformance-matrix]\n",
+                "    needs: [rust-governance-linux]\n",
+            ),
+            SAMPLE_CI.replace(
+                "    needs: [postgres-rls-conformance-matrix]\n    runs-on: ubuntu-24.04\n",
+                "    needs: [postgres-rls-conformance-matrix]\n    runs-on: ubuntu-22.04\n",
+            ),
+            SAMPLE_CI.replace(
+                "  postgres-rls-conformance:\n    name: PostgreSQL RLS Conformance\n",
+                "  postgres-rls-conformance:\n    name: PostgreSQL RLS Conformance\n    strategy:\n      fail-fast: false\n",
+            ),
+            SAMPLE_CI.replace(
+                "  postgres-rls-conformance:\n    name: PostgreSQL RLS Conformance\n",
+                "  postgres-rls-conformance:\n    name: PostgreSQL RLS Conformance\n    strategy:\n      matrix:\n        include:\n          - k: \"v\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "  postgres-rls-conformance:\n    name: PostgreSQL RLS Conformance\n",
+                "  postgres-rls-conformance:\n    name: PostgreSQL RLS Conformance\n    strategy:\n      matrix:\n        axis: [\"a\"]\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Verify PostgreSQL RLS conformance matrix results\n",
+                "      - name: Extra step\n        run: echo ok\n      - name: Verify PostgreSQL RLS conformance matrix results\n",
+            ),
+            SAMPLE_CI.replace(
+                "          PG_MATRIX_RESULT: ${{ needs.postgres-rls-conformance-matrix.result }}\n",
+                "          PG_MATRIX_RESULT: ${{ needs.postgres-rls-conformance-matrix.result }}\n          EXTRA: \"1\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "          PG_MATRIX_RESULT: ${{ needs.postgres-rls-conformance-matrix.result }}\n",
+                "          PG_MATRIX_RESULT: ${{ needs.other.result }}\n",
+            ),
+            SAMPLE_CI.replace(
+                "          PG_MATRIX_RESULT: ${{ needs.postgres-rls-conformance-matrix.result }}\n",
+                "          1BAD_VAR: ${{ needs.postgres-rls-conformance-matrix.result }}\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Verify PostgreSQL RLS conformance matrix results\n",
+                "      - name: Verify PostgreSQL RLS conformance matrix results\n        continue-on-error: true\n",
+            ),
+            SAMPLE_CI.replace(
+                "          if [ \"${PG_MATRIX_RESULT}\" != \"success\" ]; then\n",
+                "          if [ \"${PG_MATRIX_RESULT}\" == \"failure\" ]; then\n",
+            ),
+        ] {
+            assert_ne!(drifted, SAMPLE_CI);
+            assert_eq!(
+                validate_ci_matrix_bindings(
+                    SAMPLE_GATES,
+                    SAMPLE_MATRIX,
+                    SAMPLE_TOOLS_LOCK,
+                    &drifted,
+                    "1.100.1",
+                ),
+                Err("ci-matrix-job-drift".to_owned()),
+                "expected ci-matrix-job-drift for drifted workflow"
+            );
+        }
+        Ok(())
     }
 }
