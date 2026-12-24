@@ -12910,7 +12910,7 @@ fn coordinator_persists_and_ratchets_signing_epoch_floor_across_restarts_and_rol
         assert_eq!(outcome, AdvanceOutcome::Committed);
     }
     assert_eq!(store.signing_epoch_floors.get(&scope_t1), Some(&1));
-    assert_eq!(store.signing_epoch_ratchet_writes, 1);
+    assert_eq!(store.signing_epoch_ratchet_writes, 2);
 
     let rec2 = AnchoredFloorRecord {
         tenant_id: t1.clone(),
@@ -12936,11 +12936,11 @@ fn coordinator_persists_and_ratchets_signing_epoch_floor_across_restarts_and_rol
         assert_eq!(outcome, AdvanceOutcome::Committed);
     }
     assert_eq!(store.signing_epoch_floors.get(&scope_t1), Some(&1));
-    assert_eq!(store.signing_epoch_ratchet_writes, 1);
+    assert_eq!(store.signing_epoch_ratchet_writes, 4);
     drop(auth1);
 
     // 2. Rotate authority directly to epoch 3 (skipping epoch 2). Advancing `t1` ratchets
-    //    the persisted signing epoch to 3 (`writes == 2`), while leaving `t2` untouched.
+    //    the persisted signing epoch to 3 (`writes == 6`), while leaving `t2` untouched.
     let mut auth3 = FileAnchorAuthority::open(
         &anchor_root,
         AnchorAuthorityConfig::new(suite, sk3_auth)
@@ -12982,7 +12982,7 @@ fn coordinator_persists_and_ratchets_signing_epoch_floor_across_restarts_and_rol
         assert_eq!(outcome, AdvanceOutcome::Committed);
     }
     assert_eq!(store.signing_epoch_floors.get(&scope_t1), Some(&3));
-    assert_eq!(store.signing_epoch_ratchet_writes, 2);
+    assert_eq!(store.signing_epoch_ratchet_writes, 6);
     assert_eq!(store.signing_epoch_floors.get(&scope_t2), None);
     drop(auth3);
 
@@ -15212,12 +15212,12 @@ fn live_restore_admission_and_client_enforce_and_ratchet_signing_epoch_floor()
         assert_eq!(local.signing_epoch_floors.get(&scope_t1), Some(&2));
         assert_eq!(local.signing_epoch_ratchet_writes, 1);
 
-        // Second call at same signing epoch 2 must not trigger redundant ratchet write.
+        // Second call at same signing epoch 2 still performs atomic compare-and-ratchet.
         assert_eq!(
             coord.evaluate_restore_admission_live(&mut local, &t1, &t1, 1, &d1, 1),
             Ok(RestoreDecision::Admit)
         );
-        assert_eq!(local.signing_epoch_ratchet_writes, 1);
+        assert_eq!(local.signing_epoch_ratchet_writes, 2);
     }
 
     // Regression to epoch 1 is refused and preserves persisted floor 2.
@@ -18169,14 +18169,14 @@ fn transport_client_skips_redundant_ratchet_writes_and_maps_post_ack_store_error
         1,
     )?;
 
-    // 1. First read at epoch 2 writes once; second read and same-epoch ack perform ZERO
-    //    redundant ratchet writes!
+    // 1. Every admission (first read, same-epoch read, same-epoch ack) performs an atomic
+    //    compare-and-ratchet against the durable store.
     assert_eq!(client.latest_anchor(&tenant)?.map(|c| c.epoch), Some(1));
     assert_eq!(store.ratchet_calls.load(Ordering::Relaxed), 1);
     assert_eq!(client.latest_anchor(&tenant)?.map(|c| c.epoch), Some(1));
-    assert_eq!(store.ratchet_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(store.ratchet_calls.load(Ordering::Relaxed), 2);
     let _ack = client.acknowledge_record(rec.clone())?;
-    assert_eq!(store.ratchet_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(store.ratchet_calls.load(Ordering::Relaxed), 3);
 
     // 2. Genuine signing-epoch regression on ack (epoch 1 < persisted floor 2) STILL fails with
     //    VerificationFailed (never downgraded to OutcomeUncertain).
@@ -18204,13 +18204,13 @@ fn transport_client_skips_redundant_ratchet_writes_and_maps_post_ack_store_error
         client.acknowledge_record(rec.clone()),
         Err(TrustAnchorError::OutcomeUncertain(_))
     ));
-    assert_eq!(store.ratchet_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(store.ratchet_calls.load(Ordering::Relaxed), 4);
     store.fail_ratchet.store(false, Ordering::Relaxed);
     let _ack3 = client.acknowledge_record(rec.clone())?;
-    assert_eq!(store.ratchet_calls.load(Ordering::Relaxed), 3);
-    // Repeated ack at epoch 3 performs ZERO redundant ratchet writes.
+    assert_eq!(store.ratchet_calls.load(Ordering::Relaxed), 5);
+    // Repeated ack at epoch 3 also invokes the atomic compare-and-ratchet.
     let _ack3_again = client.acknowledge_record(rec)?;
-    assert_eq!(store.ratchet_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(store.ratchet_calls.load(Ordering::Relaxed), 6);
     Ok(())
 }
 
@@ -18617,8 +18617,8 @@ fn anchor_verifier_public_methods_enforce_and_ratchet_signing_epoch_floor_and_an
     ));
 
     // 2. Ratcheting from an empty store advances monotonically across heads, acks, and rollovers,
-    //    skipping redundant writes when persisted == observed and never writing first-use pins on
-    //    pinned verifiers or non-head artifacts.
+    //    always checking the current floor atomically (including equal-to-previously-read epochs)
+    //    and never writing first-use pins on pinned verifiers or non-head artifacts.
     struct CountingFloorStore {
         inner: InMemorySigningEpochFloorStore,
         ratchet_calls: AtomicUsize,
@@ -18670,9 +18670,9 @@ fn anchor_verifier_public_methods_enforce_and_ratchet_signing_epoch_floor_and_an
         0,
         "pinned verifier must not invoke pin_or_verify_anchor_id"
     );
-    // Re-verifying at the SAME epoch 4 must NOT perform a redundant ratchet write.
+    // Re-verifying at the SAME epoch 4 still performs an atomic compare-and-ratchet check.
     let _ = verifier.verify_fresh_head(&head4, issued(&tenant, n1), &pin_scope, &live_store)?;
-    assert_eq!(live_store.ratchet_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(live_store.ratchet_calls.load(Ordering::SeqCst), 2);
     assert!(matches!(
         verifier.verify_ack(&ack3, &live_store),
         Err(TrustAnchorError::VerificationFailed(_))
@@ -18680,7 +18680,7 @@ fn anchor_verifier_public_methods_enforce_and_ratchet_signing_epoch_floor_and_an
     let ack5 = sign_ack(anchor_a, 5, &sk5)?;
     let _ = verifier.verify_ack(&ack5, &live_store)?;
     assert_eq!(live_store.load_min_signing_epoch(&scope_a)?, Some(5));
-    assert_eq!(live_store.ratchet_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(live_store.ratchet_calls.load(Ordering::SeqCst), 3);
     let rollover4 = sign_rollover(anchor_a, 4, &sk4)?;
     assert!(matches!(
         verifier.verify_rollover_marker(&rollover4, &tenant, &live_store),
@@ -18688,7 +18688,7 @@ fn anchor_verifier_public_methods_enforce_and_ratchet_signing_epoch_floor_and_an
     ));
     let rollover5 = sign_rollover(anchor_a, 5, &sk5)?;
     verifier.verify_rollover_marker(&rollover5, &tenant, &live_store)?;
-    assert_eq!(live_store.ratchet_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(live_store.ratchet_calls.load(Ordering::SeqCst), 4);
 
     // 3. Mismatched pin_scope against anchored head coordinates fails closed with CoordinateMismatch.
     let consistent_policy = AnchorCryptoPolicy::default_hybrid_genesis()
@@ -18774,6 +18774,703 @@ fn anchor_verifier_public_methods_enforce_and_ratchet_signing_epoch_floor_and_an
     assert_eq!(
         unpinned_verifier.verify_fresh_head(&head5_b, issued(&tenant, n1), &pin_scope, &tofu_store),
         Err(TrustAnchorError::CoordinateMismatch)
+    );
+    Ok(())
+}
+
+#[test]
+fn signing_epoch_atomic_ratchet_rejects_interleaved_floor_advance_on_all_client_paths()
+-> Result<(), TrustAnchorError> {
+    use std::cell::Cell;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let gov = distinct_gov_keys(suite, "interleave-gov");
+    let (sk4, pk4) = DeterministicAnchorCrypto::keypair_for_suite(suite, "interleave-e4");
+    let (sk5, pk5) = DeterministicAnchorCrypto::keypair_for_suite(suite, "interleave-e5");
+    let (sk6, pk6) = DeterministicAnchorCrypto::keypair_for_suite(suite, "interleave-e6");
+    let epoch_keys = vec![
+        EpochTrustedKeys {
+            key_set_epoch: 4,
+            trusted_keys: pk4,
+        },
+        EpochTrustedKeys {
+            key_set_epoch: 5,
+            trusted_keys: pk5,
+        },
+        EpochTrustedKeys {
+            key_set_epoch: 6,
+            trusted_keys: pk6,
+        },
+    ];
+    let anchor_id = AnchorId::from_bytes([0x6a; 32])?;
+    let tenant = TenantId::parse("01960000-0000-7000-8000-000000000990")
+        .map_err(|_| TrustAnchorError::InvalidInput("tenant"))?;
+    let pin_scope = AnchorPinScope {
+        trust_root_id: 7,
+        role_id: 3,
+    };
+    let scope = SigningEpochFloorScope {
+        anchor_id,
+        tenant_id: tenant.clone(),
+        trust_root_id: 7,
+        role_id: 3,
+    };
+    let rec1 = AnchoredFloorRecord {
+        tenant_id: tenant.clone(),
+        trust_root_id: 7,
+        role_id: 3,
+        sequence: 1,
+        floors: FloorVector {
+            trust_floor: 1,
+            revocation_epoch: 0,
+            profile_epoch: 0,
+            recovery_generation: 0,
+        },
+        key_set_epoch: 4,
+        state_digest: Sha512Digest::from_bytes([0x41; 64]),
+        prev_checkpoint_digest: GENESIS_PREV_DIGEST,
+    };
+    let d1 = rec1.checkpoint_digest()?;
+    let rec2 = AnchoredFloorRecord {
+        tenant_id: tenant.clone(),
+        trust_root_id: 7,
+        role_id: 3,
+        sequence: 2,
+        floors: FloorVector {
+            trust_floor: 2,
+            revocation_epoch: 0,
+            profile_epoch: 0,
+            recovery_generation: 0,
+        },
+        key_set_epoch: 5,
+        state_digest: Sha512Digest::from_bytes([0x42; 64]),
+        prev_checkpoint_digest: d1,
+    };
+    let d2 = rec2.checkpoint_digest()?;
+
+    let sign_env = |sk: &[munio_custody::sign::SigningComponentKey], subject: &[u8]| {
+        munio_custody::sign::sign_cosignature_envelope(
+            SignatureDomain::FreshnessAnchor,
+            suite,
+            subject,
+            sk,
+            &DeterministicAnchorCrypto,
+        )
+        .map_err(|_| TrustAnchorError::SigningFailed)
+    };
+    let sign_head = |nonce: AnchorNonce,
+                     signing_epoch: u64,
+                     sk: &[munio_custody::sign::SigningComponentKey]|
+     -> Result<SignedFreshHead, TrustAnchorError> {
+        let payload = AnchorHeadPayload::Anchored {
+            anchor_id,
+            tenant_id: tenant.clone(),
+            trust_root_id: 7,
+            role_id: 3,
+            latest_sequence: 1,
+            latest_floors: rec1.floors,
+            latest_key_set_epoch: rec1.key_set_epoch,
+            latest_state_digest: rec1.state_digest,
+            latest_checkpoint_digest: d1,
+            earliest_retained_sequence: 1,
+            earliest_retained_checkpoint_digest: d1,
+            retired_head_digest: GENESIS_PREV_DIGEST,
+            nonce,
+            signing_key_set_epoch: signing_epoch,
+        };
+        let subj = crate::codec::encode_fresh_head_subject(&payload)?;
+        let envelope = sign_env(sk, &subj)?;
+        Ok(SignedFreshHead { payload, envelope })
+    };
+    let sign_ack = |record: &AnchoredFloorRecord,
+                    digest: Sha512Digest,
+                    signing_epoch: u64,
+                    sk: &[munio_custody::sign::SigningComponentKey]|
+     -> Result<SignedAnchorAck, TrustAnchorError> {
+        let coord = record.coordinate();
+        let subj = crate::codec::encode_ack_subject(
+            anchor_id,
+            &coord,
+            record.key_set_epoch,
+            signing_epoch,
+            &digest,
+        )?;
+        let envelope = sign_env(sk, &subj)?;
+        Ok(SignedAnchorAck {
+            anchor_id,
+            coordinate: coord,
+            key_set_epoch: record.key_set_epoch,
+            signing_key_set_epoch: signing_epoch,
+            checkpoint_digest: digest,
+            envelope,
+        })
+    };
+    let sign_rollover = |signing_epoch: u64,
+                         sk: &[munio_custody::sign::SigningComponentKey]|
+     -> Result<SignedRolloverMarker, TrustAnchorError> {
+        let payload = crate::model::RolloverMarkerPayload {
+            anchor_id,
+            tenant_id: tenant.clone(),
+            signing_key_set_epoch: signing_epoch,
+            first_retained_sequence: 2,
+            retired_head_digest: d1,
+            retired_head_floors: rec1.floors,
+            retired_head_trust_root_id: 7,
+            retired_head_role_id: 3,
+            retired_head_key_set_epoch: rec1.key_set_epoch,
+        };
+        let subj = crate::codec::encode_rollover_subject(&payload)?;
+        let envelope = sign_env(sk, &subj)?;
+        Ok(SignedRolloverMarker { payload, envelope })
+    };
+
+    let policy = AnchorCryptoPolicy::default_hybrid_genesis()
+        .with_governance_keys(&gov)
+        .with_expected_anchor_id(anchor_id)
+        .with_checkpoint_trust_binding(7, 3)
+        .with_key_set_epoch_range(4, 6)
+        .with_min_signing_key_set_epoch(4);
+    let verifier = AnchorVerifier::new_pinned(policy, &epoch_keys, &DeterministicAnchorCrypto)?;
+
+    // Deterministic interleaving SigningEpochFloorStore: raises the durable floor to `bump_to`
+    // immediately after the initial `load_min_signing_epoch` read returns the pre-bump floor.
+    struct InterleavingFloorStore {
+        inner: InMemorySigningEpochFloorStore,
+        bump_after_next_load: Mutex<Option<(SigningEpochFloorScope, u64)>>,
+        fail_ratchet_io: AtomicBool,
+    }
+    impl InterleavingFloorStore {
+        fn seeded(scope: &SigningEpochFloorScope, initial: u64) -> Result<Self, TrustAnchorError> {
+            let inner = InMemorySigningEpochFloorStore::new();
+            inner.ratchet_min_signing_epoch(scope, initial)?;
+            Ok(Self {
+                inner,
+                bump_after_next_load: Mutex::new(None),
+                fail_ratchet_io: AtomicBool::new(false),
+            })
+        }
+        fn arm_bump(&self, scope: SigningEpochFloorScope, bump_to: u64) {
+            if let Ok(mut guard) = self.bump_after_next_load.lock() {
+                *guard = Some((scope, bump_to));
+            }
+        }
+    }
+    impl SigningEpochFloorStore for InterleavingFloorStore {
+        fn load_min_signing_epoch(
+            &self,
+            s: &SigningEpochFloorScope,
+        ) -> Result<Option<u64>, TrustAnchorError> {
+            let observed = self.inner.load_min_signing_epoch(s)?;
+            if let Ok(mut guard) = self.bump_after_next_load.lock()
+                && let Some((target, bump_to)) = guard.take()
+            {
+                self.inner.ratchet_min_signing_epoch(&target, bump_to)?;
+            }
+            Ok(observed)
+        }
+        fn ratchet_min_signing_epoch(
+            &self,
+            s: &SigningEpochFloorScope,
+            epoch: u64,
+        ) -> Result<(), TrustAnchorError> {
+            if self.fail_ratchet_io.load(Ordering::SeqCst) {
+                return Err(TrustAnchorError::Io(String::from("injected durable error")));
+            }
+            self.inner.ratchet_min_signing_epoch(s, epoch)
+        }
+        fn load_pinned_anchor_id(
+            &self,
+            s: &AnchorPinScope,
+        ) -> Result<Option<AnchorId>, TrustAnchorError> {
+            self.inner.load_pinned_anchor_id(s)
+        }
+        fn pin_or_verify_anchor_id(
+            &self,
+            s: &AnchorPinScope,
+            id: AnchorId,
+        ) -> Result<(), TrustAnchorError> {
+            self.inner.pin_or_verify_anchor_id(s, id)
+        }
+    }
+
+    // 1. AnchorVerifier paths (verify_fresh_head, verify_ack, verify_rollover_marker):
+    let n1 = AnchorNonce::from_bytes([0x1a; 32])?;
+    let head4 = sign_head(n1, 4, &sk4)?;
+    let head5 = sign_head(n1, 5, &sk5)?;
+    let head6 = sign_head(n1, 6, &sk6)?;
+    let ack4 = sign_ack(&rec1, d1, 4, &sk4)?;
+    let ack5 = sign_ack(&rec1, d1, 5, &sk5)?;
+    let ack6 = sign_ack(&rec1, d1, 6, &sk6)?;
+    let rollover4 = sign_rollover(4, &sk4)?;
+    let rollover5 = sign_rollover(5, &sk5)?;
+    let rollover6 = sign_rollover(6, &sk6)?;
+
+    let v_head_store = InterleavingFloorStore::seeded(&scope, 4)?;
+    v_head_store.arm_bump(scope.clone(), 5);
+    assert!(matches!(
+        verifier.verify_fresh_head(
+            &head4,
+            IssuedAnchorChallenge::new_issued(tenant.clone(), n1),
+            &pin_scope,
+            &v_head_store,
+        ),
+        Err(TrustAnchorError::VerificationFailed(_))
+    ));
+    // Equal-to-current (5) and greater-than-current (6) remain valid; durable IO errors propagate.
+    let _ = verifier.verify_fresh_head(
+        &head5,
+        IssuedAnchorChallenge::new_issued(tenant.clone(), n1),
+        &pin_scope,
+        &v_head_store,
+    )?;
+    let _ = verifier.verify_fresh_head(
+        &head6,
+        IssuedAnchorChallenge::new_issued(tenant.clone(), n1),
+        &pin_scope,
+        &v_head_store,
+    )?;
+    assert_eq!(v_head_store.load_min_signing_epoch(&scope)?, Some(6));
+    v_head_store.fail_ratchet_io.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        verifier.verify_fresh_head(
+            &head6,
+            IssuedAnchorChallenge::new_issued(tenant.clone(), n1),
+            &pin_scope,
+            &v_head_store,
+        ),
+        Err(TrustAnchorError::Io(_))
+    ));
+
+    let v_ack_store = InterleavingFloorStore::seeded(&scope, 4)?;
+    v_ack_store.arm_bump(scope.clone(), 5);
+    assert!(matches!(
+        verifier.verify_ack(&ack4, &v_ack_store),
+        Err(TrustAnchorError::VerificationFailed(_))
+    ));
+    let _ = verifier.verify_ack(&ack5, &v_ack_store)?;
+    let _ = verifier.verify_ack(&ack6, &v_ack_store)?;
+    assert_eq!(v_ack_store.load_min_signing_epoch(&scope)?, Some(6));
+
+    let v_roll_store = InterleavingFloorStore::seeded(&scope, 4)?;
+    v_roll_store.arm_bump(scope.clone(), 5);
+    assert!(matches!(
+        verifier.verify_rollover_marker(&rollover4, &tenant, &v_roll_store),
+        Err(TrustAnchorError::VerificationFailed(_))
+    ));
+    verifier.verify_rollover_marker(&rollover5, &tenant, &v_roll_store)?;
+    verifier.verify_rollover_marker(&rollover6, &tenant, &v_roll_store)?;
+    assert_eq!(v_roll_store.load_min_signing_epoch(&scope)?, Some(6));
+
+    // 2. VerifiedFreshnessAnchorClient paths (latest_anchor and acknowledge_record):
+    struct FixedEpochTransport<'k> {
+        head_epoch: u64,
+        ack_epoch: u64,
+        anchor_id: AnchorId,
+        rec1: AnchoredFloorRecord,
+        d1: Sha512Digest,
+        d2: Sha512Digest,
+        sk4: &'k [munio_custody::sign::SigningComponentKey],
+        sk5: &'k [munio_custody::sign::SigningComponentKey],
+        sk6: &'k [munio_custody::sign::SigningComponentKey],
+    }
+    impl FixedEpochTransport<'_> {
+        fn sk(&self, epoch: u64) -> &[munio_custody::sign::SigningComponentKey] {
+            match epoch {
+                5 => self.sk5,
+                6 => self.sk6,
+                _ => self.sk4,
+            }
+        }
+    }
+    impl AnchorTransport for FixedEpochTransport<'_> {
+        fn append_checkpoint(
+            &mut self,
+            record: AnchoredFloorRecord,
+        ) -> Result<SignedAnchorAck, AnchorTransportError> {
+            let digest = if record.sequence == 2 {
+                self.d2
+            } else {
+                self.d1
+            };
+            let epoch = self.ack_epoch;
+            let coord = record.coordinate();
+            let subj = crate::codec::encode_ack_subject(
+                self.anchor_id,
+                &coord,
+                record.key_set_epoch,
+                epoch,
+                &digest,
+            )
+            .map_err(AnchorTransportError::Protocol)?;
+            let envelope = munio_custody::sign::sign_cosignature_envelope(
+                SignatureDomain::FreshnessAnchor,
+                SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+                &subj,
+                self.sk(epoch),
+                &DeterministicAnchorCrypto,
+            )
+            .map_err(|_| AnchorTransportError::Protocol(TrustAnchorError::SigningFailed))?;
+            Ok(SignedAnchorAck {
+                anchor_id: self.anchor_id,
+                coordinate: coord,
+                key_set_epoch: record.key_set_epoch,
+                signing_key_set_epoch: epoch,
+                checkpoint_digest: digest,
+                envelope,
+            })
+        }
+        fn read_fresh_head(
+            &self,
+            tenant_id: &TenantId,
+            nonce: AnchorNonce,
+        ) -> Result<SignedFreshHead, AnchorTransportError> {
+            let epoch = self.head_epoch;
+            let payload = AnchorHeadPayload::Anchored {
+                anchor_id: self.anchor_id,
+                tenant_id: tenant_id.clone(),
+                trust_root_id: 7,
+                role_id: 3,
+                latest_sequence: 1,
+                latest_floors: self.rec1.floors,
+                latest_key_set_epoch: self.rec1.key_set_epoch,
+                latest_state_digest: self.rec1.state_digest,
+                latest_checkpoint_digest: self.d1,
+                earliest_retained_sequence: 1,
+                earliest_retained_checkpoint_digest: self.d1,
+                retired_head_digest: GENESIS_PREV_DIGEST,
+                nonce,
+                signing_key_set_epoch: epoch,
+            };
+            let subj = crate::codec::encode_fresh_head_subject(&payload)
+                .map_err(AnchorTransportError::Protocol)?;
+            let envelope = munio_custody::sign::sign_cosignature_envelope(
+                SignatureDomain::FreshnessAnchor,
+                SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+                &subj,
+                self.sk(epoch),
+                &DeterministicAnchorCrypto,
+            )
+            .map_err(|_| AnchorTransportError::Protocol(TrustAnchorError::SigningFailed))?;
+            Ok(SignedFreshHead { payload, envelope })
+        }
+        fn lookup_by_digest(
+            &self,
+            _: &TenantId,
+            _: &Sha512Digest,
+        ) -> Result<Option<SignedCheckpointEntry>, AnchorTransportError> {
+            Ok(None)
+        }
+        fn replay_from(
+            &self,
+            _: &TenantId,
+            _: u64,
+        ) -> Result<Vec<SignedCheckpointEntry>, AnchorTransportError> {
+            Ok(Vec::new())
+        }
+        fn replay_range(
+            &self,
+            _: &TenantId,
+            _: u64,
+            _: usize,
+        ) -> Result<Vec<SignedCheckpointEntry>, AnchorTransportError> {
+            let subj = crate::codec::encode_checkpoint_subject(self.anchor_id, &self.rec1)
+                .map_err(AnchorTransportError::Protocol)?;
+            let envelope = munio_custody::sign::sign_cosignature_envelope(
+                SignatureDomain::FreshnessAnchor,
+                SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+                &subj,
+                self.sk(self.rec1.key_set_epoch),
+                &DeterministicAnchorCrypto,
+            )
+            .map_err(|_| AnchorTransportError::Protocol(TrustAnchorError::SigningFailed))?;
+            Ok(vec![SignedCheckpointEntry {
+                anchor_id: self.anchor_id,
+                record: self.rec1.clone(),
+                checkpoint_digest: self.d1,
+                envelope,
+            }])
+        }
+        fn read_rollover_marker(
+            &self,
+            _: &TenantId,
+        ) -> Result<Option<SignedRolloverMarker>, AnchorTransportError> {
+            Ok(None)
+        }
+    }
+
+    let c_store = Arc::new(InterleavingFloorStore::seeded(&scope, 4)?);
+    let mut client = VerifiedFreshnessAnchorClient::with_os_rng(
+        FixedEpochTransport {
+            head_epoch: 4,
+            ack_epoch: 4,
+            anchor_id,
+            rec1: rec1.clone(),
+            d1,
+            d2,
+            sk4: &sk4,
+            sk5: &sk5,
+            sk6: &sk6,
+        },
+        verifier,
+        Arc::clone(&c_store) as Arc<dyn SigningEpochFloorStore>,
+        7,
+        3,
+        4,
+    )?;
+    c_store.arm_bump(scope.clone(), 5);
+    assert!(matches!(
+        client.latest_anchor(&tenant),
+        Err(TrustAnchorError::VerificationFailed(_))
+    ));
+    client.transport.head_epoch = 5;
+    assert_eq!(client.latest_anchor(&tenant)?.map(|c| c.epoch), Some(1));
+    client.transport.head_epoch = 6;
+    assert_eq!(client.latest_anchor(&tenant)?.map(|c| c.epoch), Some(1));
+    assert_eq!(c_store.load_min_signing_epoch(&scope)?, Some(6));
+
+    let c_ack_store = Arc::new(InterleavingFloorStore::seeded(&scope, 4)?);
+    let mut ack_client = VerifiedFreshnessAnchorClient::with_os_rng(
+        FixedEpochTransport {
+            head_epoch: 4,
+            ack_epoch: 4,
+            anchor_id,
+            rec1: rec1.clone(),
+            d1,
+            d2,
+            sk4: &sk4,
+            sk5: &sk5,
+            sk6: &sk6,
+        },
+        verifier,
+        Arc::clone(&c_ack_store) as Arc<dyn SigningEpochFloorStore>,
+        7,
+        3,
+        4,
+    )?;
+    c_ack_store.arm_bump(scope.clone(), 5);
+    // Interleaved floor advance on acknowledge_record must reject with VerificationFailed
+    // (NOT admit and NOT downgrade to OutcomeUncertain).
+    assert!(matches!(
+        ack_client.acknowledge_record(rec1.clone()),
+        Err(TrustAnchorError::VerificationFailed(_))
+    ));
+    ack_client.transport.ack_epoch = 5;
+    let _ = ack_client.acknowledge_record(rec1.clone())?;
+    ack_client.transport.ack_epoch = 6;
+    let _ = ack_client.acknowledge_record(rec1.clone())?;
+    assert_eq!(c_ack_store.load_min_signing_epoch(&scope)?, Some(6));
+    c_ack_store.fail_ratchet_io.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        ack_client.acknowledge_record(rec1.clone()),
+        Err(TrustAnchorError::OutcomeUncertain(_))
+    ));
+
+    // 3. AnchorFirstCoordinator paths (advance_floor and evaluate_restore_admission_live):
+    struct InterleavingIntentStore {
+        inner: InMemoryIntentStore,
+        bump_on_ratchet: Cell<Option<(usize, u64)>>,
+        bump_scope: SigningEpochFloorScope,
+    }
+    impl InterleavingIntentStore {
+        fn seeded(scope: SigningEpochFloorScope, initial: u64) -> Self {
+            let mut inner = InMemoryIntentStore::default();
+            inner.signing_epoch_floors.insert(scope.clone(), initial);
+            Self {
+                inner,
+                bump_on_ratchet: Cell::new(None),
+                bump_scope: scope,
+            }
+        }
+    }
+    impl LocalFloorIntentStore for InterleavingIntentStore {
+        type Error = &'static str;
+        fn current_floor(&self, t: &TenantId) -> Result<Option<FloorCheckpoint>, Self::Error> {
+            self.inner.current_floor(t)
+        }
+        fn record_pending_intent(
+            &mut self,
+            r: &AnchoredFloorRecord,
+            p: &PendingAdvance,
+        ) -> Result<(), Self::Error> {
+            self.inner.record_pending_intent(r, p)
+        }
+        fn pending_intent(
+            &self,
+            t: &TenantId,
+        ) -> Result<Option<(AnchoredFloorRecord, PendingAdvance)>, Self::Error> {
+            self.inner.pending_intent(t)
+        }
+        fn commit_anchored_advance(
+            &mut self,
+            expected_prior: Option<&FloorCheckpoint>,
+            checkpoint: FloorCheckpoint,
+            verified_ack: &AnchorAckRecord,
+        ) -> Result<(), Self::Error> {
+            self.inner
+                .commit_anchored_advance(expected_prior, checkpoint, verified_ack)
+        }
+        fn clear_pending_intent(&mut self, t: &TenantId) -> Result<(), Self::Error> {
+            self.inner.clear_pending_intent(t)
+        }
+        fn min_signing_key_set_epoch(
+            &self,
+            s: &SigningEpochFloorScope,
+        ) -> Result<Option<u64>, Self::Error> {
+            self.inner.min_signing_key_set_epoch(s)
+        }
+        fn ratchet_min_signing_key_set_epoch(
+            &mut self,
+            s: &SigningEpochFloorScope,
+            epoch: u64,
+        ) -> Result<(), Self::Error> {
+            if let Some((skip, bump_to)) = self.bump_on_ratchet.take() {
+                if skip == 0 {
+                    self.inner
+                        .signing_epoch_floors
+                        .insert(self.bump_scope.clone(), bump_to);
+                } else {
+                    self.bump_on_ratchet.set(Some((skip - 1, bump_to)));
+                }
+            }
+            self.inner.ratchet_min_signing_key_set_epoch(s, epoch)
+        }
+        fn load_pinned_anchor_id(
+            &self,
+            s: &AnchorPinScope,
+        ) -> Result<Option<AnchorId>, Self::Error> {
+            self.inner.load_pinned_anchor_id(s)
+        }
+        fn pin_or_verify_anchor_id(
+            &mut self,
+            s: &AnchorPinScope,
+            id: AnchorId,
+        ) -> Result<(), Self::Error> {
+            self.inner.pin_or_verify_anchor_id(s, id)
+        }
+    }
+
+    // 3a. Coordinator advance_floor rejects interleaved floor advance on head admission
+    //     before recording any pending intent, then succeeds once head/ack match the new floor.
+    let mut coord_tr = FixedEpochTransport {
+        head_epoch: 4,
+        ack_epoch: 4,
+        anchor_id,
+        rec1: rec1.clone(),
+        d1,
+        d2,
+        sk4: &sk4,
+        sk5: &sk5,
+        sk6: &sk6,
+    };
+    let mut coord_store = InterleavingIntentStore::seeded(scope.clone(), 4);
+    coord_store.bump_on_ratchet.set(Some((0, 5)));
+    {
+        let mut coord = AnchorFirstCoordinator::with_os_rng(&mut coord_tr, verifier)?;
+        assert_eq!(
+            coord.advance_floor(&mut coord_store, rec1.clone()),
+            Err(CoordinatorError::LocalStore(
+                "signing epoch floor regression"
+            ))
+        );
+    }
+    assert_eq!(coord_store.inner.floors.get(&tenant), None);
+    assert!(!coord_store.inner.pending.contains_key(&tenant));
+    // Advancing with epoch 5 (equal to current bumped floor 5) succeeds cleanly.
+    coord_tr.head_epoch = 5;
+    coord_tr.ack_epoch = 5;
+    {
+        let mut coord = AnchorFirstCoordinator::with_os_rng(&mut coord_tr, verifier)?;
+        assert_eq!(
+            coord.advance_floor(&mut coord_store, rec1.clone()),
+            Ok(AdvanceOutcome::Committed)
+        );
+    }
+    assert_eq!(
+        coord_store.inner.floors.get(&tenant).map(|cp| cp.epoch),
+        Some(1)
+    );
+
+    // 3b. Coordinator advance_floor rejects interleaved floor advance on ack admission
+    //     (after head admission and pending-intent persistence), then retry_pending_advance
+    //     at epoch 6 succeeds and advances the floor to 6.
+    coord_store.bump_on_ratchet.set(Some((1, 6)));
+    {
+        let mut coord = AnchorFirstCoordinator::with_os_rng(&mut coord_tr, verifier)?;
+        assert_eq!(
+            coord.advance_floor(&mut coord_store, rec2.clone()),
+            Err(CoordinatorError::LocalStore(
+                "signing epoch floor regression"
+            ))
+        );
+    }
+    assert_eq!(
+        coord_store.inner.floors.get(&tenant).map(|cp| cp.epoch),
+        Some(1),
+        "stale ack rejected by atomic ratchet must not commit local floor"
+    );
+    assert!(
+        coord_store.inner.pending.contains_key(&tenant),
+        "pending intent must remain retained when ack ratchet fails"
+    );
+    coord_tr.head_epoch = 6;
+    coord_tr.ack_epoch = 6;
+    {
+        let mut coord = AnchorFirstCoordinator::with_os_rng(&mut coord_tr, verifier)?;
+        assert_eq!(
+            coord.retry_pending_advance(&mut coord_store, &tenant),
+            Ok(Some(AdvanceOutcome::Committed))
+        );
+    }
+    assert_eq!(
+        coord_store.inner.floors.get(&tenant).map(|cp| cp.epoch),
+        Some(2)
+    );
+    assert_eq!(coord_store.inner.signing_epoch_floors.get(&scope), Some(&6));
+
+    // 3c. Coordinator evaluate_restore_admission_live rejects interleaved floor advance.
+    let mut restore_tr = FixedEpochTransport {
+        head_epoch: 4,
+        ack_epoch: 4,
+        anchor_id,
+        rec1: rec1.clone(),
+        d1,
+        d2,
+        sk4: &sk4,
+        sk5: &sk5,
+        sk6: &sk6,
+    };
+    let mut restore_store = InterleavingIntentStore::seeded(scope.clone(), 4);
+    restore_store.bump_on_ratchet.set(Some((0, 5)));
+    {
+        let mut coord = AnchorFirstCoordinator::with_os_rng(&mut restore_tr, verifier)?;
+        assert_eq!(
+            coord.evaluate_restore_admission_live(&mut restore_store, &tenant, &tenant, 1, &d1, 1),
+            Err(CoordinatorError::LocalStore(
+                "signing epoch floor regression"
+            ))
+        );
+    }
+    restore_tr.head_epoch = 5;
+    {
+        let mut coord = AnchorFirstCoordinator::with_os_rng(&mut restore_tr, verifier)?;
+        assert_eq!(
+            coord.evaluate_restore_admission_live(&mut restore_store, &tenant, &tenant, 1, &d1, 1),
+            Ok(RestoreDecision::Admit)
+        );
+    }
+    restore_tr.head_epoch = 6;
+    {
+        let mut coord = AnchorFirstCoordinator::with_os_rng(&mut restore_tr, verifier)?;
+        assert_eq!(
+            coord.evaluate_restore_admission_live(&mut restore_store, &tenant, &tenant, 1, &d1, 1),
+            Ok(RestoreDecision::Admit)
+        );
+    }
+    assert_eq!(
+        restore_store.inner.signing_epoch_floors.get(&scope),
+        Some(&6)
     );
     Ok(())
 }

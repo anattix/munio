@@ -219,16 +219,20 @@ pub trait LocalFloorIntentStore {
         scope: &SigningEpochFloorScope,
     ) -> Result<Option<u64>, Self::Error>;
 
-    /// Durably ratchet (monotonically advance) the highest accepted `signing_key_set_epoch` for
-    /// `scope`.
+    /// Atomically compare and durably ratchet (monotonically advance) the highest accepted
+    /// `signing_key_set_epoch` for `scope` against the current durable floor.
     ///
-    /// Implementations MUST reject or prevent regression below an already persisted higher epoch
-    /// and persist the updated floor durably so it survives process restarts.
+    /// Implementations MUST perform the floor comparison and monotonic update atomically against
+    /// the current durable floor for `scope`—even when `signing_key_set_epoch` equals a floor the
+    /// caller previously observed—so a concurrent writer that advances the floor between a read
+    /// and admission causes this method to fail closed. Equal-to-current and greater-than-current
+    /// candidates are valid, and any floor advance MUST be persisted durably before returning
+    /// `Ok(())`.
     ///
     /// # Errors
     ///
-    /// Returns `Self::Error` if persistence fails or if `signing_key_set_epoch` regresses below
-    /// the stored floor.
+    /// Returns `Self::Error` if persistence fails or if `signing_key_set_epoch` is strictly below
+    /// the current durable floor for `scope`.
     fn ratchet_min_signing_key_set_epoch(
         &mut self,
         scope: &SigningEpochFloorScope,
@@ -439,7 +443,7 @@ pub(super) fn enforce_persisted_signing_epoch<L: LocalFloorIntentStore>(
     local: &L,
     scope: &SigningEpochFloorScope,
     signing_key_set_epoch: u64,
-) -> Result<Option<u64>, CoordinatorError<L::Error>> {
+) -> Result<(), CoordinatorError<L::Error>> {
     let persisted = local
         .min_signing_key_set_epoch(scope)
         .map_err(CoordinatorError::LocalStore)?;
@@ -452,21 +456,17 @@ pub(super) fn enforce_persisted_signing_epoch<L: LocalFloorIntentStore>(
             ),
         ));
     }
-    Ok(persisted)
+    Ok(())
 }
 
 pub(super) fn ratchet_persisted_signing_epoch<L: LocalFloorIntentStore>(
     local: &mut L,
     scope: &SigningEpochFloorScope,
-    persisted: Option<u64>,
     signing_key_set_epoch: u64,
 ) -> Result<(), CoordinatorError<L::Error>> {
-    if persisted.is_none_or(|p| signing_key_set_epoch > p) {
-        local
-            .ratchet_min_signing_key_set_epoch(scope, signing_key_set_epoch)
-            .map_err(CoordinatorError::LocalStore)?;
-    }
-    Ok(())
+    local
+        .ratchet_min_signing_key_set_epoch(scope, signing_key_set_epoch)
+        .map_err(CoordinatorError::LocalStore)
 }
 
 pub(super) fn enforce_and_ratchet_signing_epoch<L: LocalFloorIntentStore>(
@@ -474,8 +474,8 @@ pub(super) fn enforce_and_ratchet_signing_epoch<L: LocalFloorIntentStore>(
     scope: &SigningEpochFloorScope,
     signing_key_set_epoch: u64,
 ) -> Result<(), CoordinatorError<L::Error>> {
-    let persisted = enforce_persisted_signing_epoch(local, scope, signing_key_set_epoch)?;
-    ratchet_persisted_signing_epoch(local, scope, persisted, signing_key_set_epoch)
+    enforce_persisted_signing_epoch(local, scope, signing_key_set_epoch)?;
+    ratchet_persisted_signing_epoch(local, scope, signing_key_set_epoch)
 }
 
 /// Two-phase anchor-first coordinator enforcing the non-negotiable write order:
@@ -694,9 +694,7 @@ impl<'a, T: AnchorTransport, N: NonceProvider> AnchorFirstCoordinator<'a, T, N> 
                     "signing_key_set_epoch regressed below persisted tenant signing-epoch floor",
                 ));
             }
-            if persisted_floor.is_none_or(|p| signing_key_set_epoch > p)
-                && let Err(err) =
-                    local.ratchet_min_signing_key_set_epoch(&scope, signing_key_set_epoch)
+            if let Err(err) = local.ratchet_min_signing_key_set_epoch(&scope, signing_key_set_epoch)
             {
                 local_store_err = Some(err);
                 return Err(TrustAnchorError::VerificationFailed(
@@ -1473,8 +1471,7 @@ impl<'a, T: AnchorTransport, N: NonceProvider> AnchorFirstCoordinator<'a, T, N> 
             return Err(CoordinatorError::Anchor(err));
         }
 
-        let mut ack_signing_epoch_to_ratchet: Option<(SigningEpochFloorScope, u64, Option<u64>)> =
-            None;
+        let mut ack_signing_epoch_to_ratchet: Option<(SigningEpochFloorScope, u64)> = None;
         let mut ack_anchor_to_pin: Option<AnchorId> = None;
         let (ack_state, verified_record) = match self.transport.append_checkpoint(record.clone()) {
             Ok(signed_ack) => {
@@ -1490,13 +1487,13 @@ impl<'a, T: AnchorTransport, N: NonceProvider> AnchorFirstCoordinator<'a, T, N> 
                 self.check_anchor_id_against_pin(local, ack_anchor_id)?;
                 if ack_rec.tenant_id == record.tenant_id {
                     let ack_scope = self.signing_epoch_scope(ack_anchor_id, &record.tenant_id);
-                    let persisted = enforce_persisted_signing_epoch(
+                    enforce_persisted_signing_epoch(
                         local,
                         &ack_scope,
                         signed_ack.signing_key_set_epoch,
                     )?;
                     ack_signing_epoch_to_ratchet =
-                        Some((ack_scope, signed_ack.signing_key_set_epoch, persisted));
+                        Some((ack_scope, signed_ack.signing_key_set_epoch));
                 }
                 ack_anchor_to_pin = Some(ack_anchor_id);
                 (
@@ -1557,15 +1554,8 @@ impl<'a, T: AnchorTransport, N: NonceProvider> AnchorFirstCoordinator<'a, T, N> 
         let outcome = commit_advance(pending, &ack_state);
         match outcome {
             AdvanceOutcome::Committed => {
-                if let Some((ack_scope, ack_signing_epoch, persisted_floor)) =
-                    ack_signing_epoch_to_ratchet
-                {
-                    ratchet_persisted_signing_epoch(
-                        local,
-                        &ack_scope,
-                        persisted_floor,
-                        ack_signing_epoch,
-                    )?;
+                if let Some((ack_scope, ack_signing_epoch)) = ack_signing_epoch_to_ratchet {
+                    ratchet_persisted_signing_epoch(local, &ack_scope, ack_signing_epoch)?;
                 }
                 if let Some(ack_anchor_id) = ack_anchor_to_pin {
                     self.persist_and_pin_anchor_id(local, ack_anchor_id)?;

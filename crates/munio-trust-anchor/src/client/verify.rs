@@ -997,12 +997,7 @@ impl<'a> AnchorVerifier<'a> {
                 "signing_key_set_epoch regressed below observed client signing-epoch floor",
             ));
         }
-        let next_floor = effective_floor
-            .unwrap_or(signing_key_set_epoch)
-            .max(signing_key_set_epoch);
-        if persisted_epoch.is_none_or(|p| next_floor > p) {
-            signing_epoch_floor_store.ratchet_min_signing_epoch(&scope, next_floor)?;
-        }
+        signing_epoch_floor_store.ratchet_min_signing_epoch(&scope, signing_key_set_epoch)?;
         if allow_first_use_pin && self.policy.expected_anchor_id.is_none() {
             signing_epoch_floor_store.pin_or_verify_anchor_id(pin_scope, anchor_id)?;
         }
