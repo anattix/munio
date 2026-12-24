@@ -67,7 +67,7 @@ use munio_execution::connector::{
     IndependentVerifierPlacement, MAX_BOUND_CREDENTIAL_LIFETIME_SECS,
     MAX_INDEPENDENT_VERIFIER_LIFETIME_SECS, NegotiatedTransportProperties,
     OperationAuthorizationKey, OperationAuthorizationRecord, OperationAuthorizationStatus,
-    PostconditionResult, RebootBootObservation, RebootCheckpointUpdate,
+    PermitReservationToken, PostconditionResult, RebootBootObservation, RebootCheckpointUpdate,
     ReconciliationDecisionRecord, RegisteredIndependentVerifier, RuntimeProgressWatermark,
     RuntimeTransitionCommit, SSH_PQ_KEX_LATTICE_ONLY, SSH_PQ_KEX_PREFERRED, StepPermitReplayKey,
     StepPermitReservation, TlsVersion, TransportAppraisalContext, TransportAppraisalInput,
@@ -125,6 +125,30 @@ use munio_support_profiles::register::{
 use munio_support_profiles::resolver::ResolutionOutcome;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn reserve_test_step_permit(
+    ledger: &mut InMemoryExecutionPermitLedger,
+    key: &StepPermitReplayKey,
+    now_unix: u64,
+) -> Result<PermitReservationToken, ExecutionError> {
+    ledger.reserve_step_permit_owned(
+        key,
+        StepPermitReservation {
+            owner_executor_id: String::from("test-exec"),
+            reserved_at_unix: now_unix,
+            expires_at_unix: now_unix.saturating_add(DEFAULT_STEP_PERMIT_RESERVATION_TTL_SECS),
+        },
+    )
+}
+
+fn commit_test_step_permit(
+    ledger: &mut InMemoryExecutionPermitLedger,
+    key: &StepPermitReplayKey,
+) -> Result<(), ExecutionError> {
+    let now_unix = 1_700_000_000;
+    let token = reserve_test_step_permit(ledger, key, now_unix)?;
+    ledger.commit_step_permit(key, token, now_unix)
+}
 
 struct FixedMonotonicClock(u64);
 
@@ -274,7 +298,7 @@ fn register_non_destructive_op_auth(
         verified,
         target_id,
         OperationStepKind::NonDestructive,
-        &d_ctx,
+        &mut dispatch_provider(d_ctx),
         &mut q_replay,
         ledger,
     )?;
@@ -1544,6 +1568,22 @@ impl DispatchContextProvider for StaticDispatchProvider {
     fn sample_dispatch_context(&mut self) -> Result<DispatchHorizonSnapshot, ExecutionError> {
         Ok(self.0.clone())
     }
+}
+
+fn dispatch_provider(ctx: DispatchHorizonContext<'_>) -> StaticDispatchProvider {
+    StaticDispatchProvider(DispatchHorizonSnapshot {
+        local_executor_id: ctx.local_executor_id.to_owned(),
+        now_unix: ctx.now_unix,
+        clock_uncertainty_secs: ctx.clock_uncertainty_secs,
+        offline: ctx.offline,
+        offline_elapsed_secs: ctx.offline_elapsed_secs,
+        external_horizon_unix: ctx.external_horizon_unix,
+        min_campaign_epoch: ctx.min_campaign_epoch,
+        min_recovery_generation: ctx.min_recovery_generation,
+        min_epochs: zero_epoch_floors(),
+        max_lease_duration_secs: ctx.max_lease_duration_secs,
+        safety_verdict: ctx.safety_verdict,
+    })
 }
 
 #[expect(
@@ -6826,7 +6866,7 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
             verified_bad_target,
             "bad target!",
             OperationStepKind::Destructive,
-            &dispatch_ctx_ok,
+            &mut dispatch_provider(dispatch_ctx_ok),
             &mut quorum_replay,
             &mut step_replay,
         ),
@@ -6838,10 +6878,10 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
             verified_bad_exec_id,
             "host-01",
             OperationStepKind::Destructive,
-            &DispatchHorizonContext {
+            &mut dispatch_provider(DispatchHorizonContext {
                 local_executor_id: "bad exec!",
                 ..dispatch_ctx_ok
-            },
+            }),
             &mut quorum_replay,
             &mut step_replay,
         ),
@@ -6853,10 +6893,10 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
             verified_wrong_exec,
             "host-01",
             OperationStepKind::Destructive,
-            &DispatchHorizonContext {
+            &mut dispatch_provider(DispatchHorizonContext {
                 local_executor_id: "agent-99",
                 ..dispatch_ctx_ok
-            },
+            }),
             &mut quorum_replay,
             &mut step_replay,
         ),
@@ -6868,10 +6908,10 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
             verified_safety_blocked,
             "host-01",
             OperationStepKind::Destructive,
-            &DispatchHorizonContext {
+            &mut dispatch_provider(DispatchHorizonContext {
                 safety_verdict: SafetyGateVerdict::Blocked("e-stop"),
                 ..dispatch_ctx_ok
-            },
+            }),
             &mut quorum_replay,
             &mut step_replay,
         ),
@@ -6883,10 +6923,10 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
             verified_safety_unknown,
             "host-01",
             OperationStepKind::Destructive,
-            &DispatchHorizonContext {
+            &mut dispatch_provider(DispatchHorizonContext {
                 safety_verdict: SafetyGateVerdict::SafetyUnknown("stale"),
                 ..dispatch_ctx_ok
-            },
+            }),
             &mut quorum_replay,
             &mut step_replay,
         ),
@@ -6898,10 +6938,10 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
             verified_expired,
             "host-01",
             OperationStepKind::Destructive,
-            &DispatchHorizonContext {
+            &mut dispatch_provider(DispatchHorizonContext {
                 now_unix: 1_700_099_999,
                 ..dispatch_ctx_ok
-            },
+            }),
             &mut quorum_replay,
             &mut step_replay,
         ),
@@ -6916,18 +6956,18 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
         plan_digest: plan_d,
         lease_id: String::from("lease-dup-test"),
     };
-    step_replay.reserve_step_permit(&dup_key)?;
+    let dup_tok = reserve_test_step_permit(&mut step_replay, &dup_key, 1_700_000_000)?;
     assert_eq!(step_replay.reserved_step_count(), 1);
     assert!(matches!(
-        step_replay.reserve_step_permit(&dup_key),
+        reserve_test_step_permit(&mut step_replay, &dup_key, 1_700_000_000),
         Err(ExecutionError::Conflict(_))
     ));
-    step_replay.commit_step_permit(&dup_key)?;
+    step_replay.commit_step_permit(&dup_key, dup_tok, 1_700_000_000)?;
     assert!(!step_replay.is_empty());
     assert_eq!(step_replay.reserved_step_count(), 0);
     assert_eq!(step_replay.committed_step_count(), 1);
     assert!(matches!(
-        step_replay.reserve_step_permit(&dup_key),
+        reserve_test_step_permit(&mut step_replay, &dup_key, 1_700_000_000),
         Err(ExecutionError::Conflict(_))
     ));
 
@@ -6995,7 +7035,7 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
             verified_obs_wi,
             "host-01",
             OperationStepKind::Destructive,
-            &dispatch_ctx_ok,
+            &mut dispatch_provider(dispatch_ctx_ok),
             &mut quorum_replay,
             &mut step_replay,
         ),
@@ -7090,7 +7130,7 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
         verified_obs_with_q_1,
         "host-01",
         OperationStepKind::NonDestructive,
-        &dispatch_ctx_ok,
+        &mut dispatch_provider(dispatch_ctx_ok),
         &mut quorum_replay,
         &mut step_replay,
     )?;
@@ -7144,7 +7184,7 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
             verified_obs_with_q_2,
             "host-01",
             OperationStepKind::NonDestructive,
-            &dispatch_ctx_ok,
+            &mut dispatch_provider(dispatch_ctx_ok),
             &mut quorum_replay,
             &mut fresh_obs_ledger,
         ),
@@ -7159,7 +7199,7 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
             verified,
             "host-01",
             step_kind,
-            &dispatch_ctx_ok,
+            &mut dispatch_provider(dispatch_ctx_ok),
             &mut quorum_replay,
             ledger,
         )?)
@@ -7332,7 +7372,7 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
             verified,
             "host-01",
             OperationStepKind::NonDestructive,
-            &dispatch_ctx_ok,
+            &mut dispatch_provider(dispatch_ctx_ok),
             &mut obs_quorum_replay,
             ledger,
         )?)
@@ -7537,8 +7577,7 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
             plan_digest: p_tgt1.plan_digest(),
             lease_id: p_tgt1.lease().lease_id().to_owned(),
         };
-        tgt2_ledger.reserve_step_permit(&tgt2_replay_key)?;
-        tgt2_ledger.commit_step_permit(&tgt2_replay_key)?;
+        commit_test_step_permit(&mut tgt2_ledger, &tgt2_replay_key)?;
         tgt2_ledger.record_runtime_progress(
             &tgt2_replay_key,
             RuntimeProgressWatermark {
@@ -7603,17 +7642,11 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
                 self.inner
                     .finalize_operation_authorization(key, quorum_consumed_at_unix)
             }
-            fn reserve_step_permit(
-                &mut self,
-                key: &StepPermitReplayKey,
-            ) -> Result<(), ExecutionError> {
-                self.inner.reserve_step_permit(key)
-            }
             fn reserve_step_permit_owned(
                 &mut self,
                 key: &StepPermitReplayKey,
                 reservation: StepPermitReservation,
-            ) -> Result<(), ExecutionError> {
+            ) -> Result<PermitReservationToken, ExecutionError> {
                 self.inner.reserve_step_permit_owned(key, reservation)
             }
             fn get_step_permit_reservation(
@@ -7631,23 +7664,35 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
             fn commit_step_permit(
                 &mut self,
                 key: &StepPermitReplayKey,
+                token: PermitReservationToken,
+                now_unix: u64,
             ) -> Result<(), ExecutionError> {
-                self.inner.commit_step_permit(key)
+                self.inner.commit_step_permit(key, token, now_unix)
             }
             fn commit_step_permit_and_destructive_effect(
                 &mut self,
                 permit_key: &StepPermitReplayKey,
+                permit_token: PermitReservationToken,
                 effect_key: &ActionEffectKey,
                 lease_id: &str,
+                effect_token: PermitReservationToken,
+                now_unix: u64,
             ) -> Result<DestructiveEffectRecord, ExecutionError> {
-                self.inner
-                    .commit_step_permit_and_destructive_effect(permit_key, effect_key, lease_id)
+                self.inner.commit_step_permit_and_destructive_effect(
+                    permit_key,
+                    permit_token,
+                    effect_key,
+                    lease_id,
+                    effect_token,
+                    now_unix,
+                )
             }
             fn release_step_permit_reservation(
                 &mut self,
                 key: &StepPermitReplayKey,
+                token: PermitReservationToken,
             ) -> Result<(), ExecutionError> {
-                self.inner.release_step_permit_reservation(key)
+                self.inner.release_step_permit_reservation(key, token)
             }
             fn is_step_permit_committed(
                 &self,
@@ -7665,23 +7710,34 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
                 &mut self,
                 key: &ActionEffectKey,
                 lease_id: &str,
-            ) -> Result<(), ExecutionError> {
-                self.inner.reserve_destructive_effect(key, lease_id)
+                reserved_at_unix: u64,
+                expires_at_unix: u64,
+            ) -> Result<PermitReservationToken, ExecutionError> {
+                self.inner.reserve_destructive_effect(
+                    key,
+                    lease_id,
+                    reserved_at_unix,
+                    expires_at_unix,
+                )
             }
             fn commit_destructive_effect(
                 &mut self,
                 key: &ActionEffectKey,
                 lease_id: &str,
+                token: PermitReservationToken,
+                now_unix: u64,
             ) -> Result<DestructiveEffectRecord, ExecutionError> {
-                self.inner.commit_destructive_effect(key, lease_id)
+                self.inner
+                    .commit_destructive_effect(key, lease_id, token, now_unix)
             }
             fn release_destructive_effect_reservation(
                 &mut self,
                 key: &ActionEffectKey,
                 lease_id: &str,
+                token: PermitReservationToken,
             ) -> Result<(), ExecutionError> {
                 self.inner
-                    .release_destructive_effect_reservation(key, lease_id)
+                    .release_destructive_effect_reservation(key, lease_id, token)
             }
             fn bind_destructive_runtime(
                 &mut self,
@@ -7908,9 +7964,10 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
             assert_eq!(conn.acquired, 0);
         }
 
-        // Permanent (u64::MAX) step permit reservations are never swept even at now_unix == u64::MAX.
+        // Every owned step permit reservation expires uniformly at expires_at_unix <= now_unix,
+        // including expires_at_unix == u64::MAX when swept at now_unix == u64::MAX.
         let mut sweep_ledger = InMemoryExecutionPermitLedger::new();
-        let perm_key = StepPermitReplayKey {
+        let max_ttl_key = StepPermitReplayKey {
             tenant_id: TenantId::parse("11111111-1111-4111-8111-111111111111")?,
             operation_id: String::from("op-perm-res"),
             step_id: String::from("s-perm"),
@@ -7918,12 +7975,25 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
             plan_digest: step_input.plan_digest,
             lease_id: String::from("lease-perm"),
         };
-        sweep_ledger.reserve_step_permit(&perm_key)?;
-        assert_eq!(sweep_ledger.sweep_expired_reservations(u64::MAX)?, 0);
+        let _ = sweep_ledger.reserve_step_permit_owned(
+            &max_ttl_key,
+            StepPermitReservation {
+                owner_executor_id: String::from("exec-perm"),
+                reserved_at_unix: u64::MAX - 1,
+                expires_at_unix: u64::MAX,
+            },
+        )?;
+        assert_eq!(sweep_ledger.sweep_expired_reservations(u64::MAX - 1)?, 0);
         assert!(
             sweep_ledger
-                .get_step_permit_reservation(&perm_key)?
+                .get_step_permit_reservation(&max_ttl_key)?
                 .is_some()
+        );
+        assert_eq!(sweep_ledger.sweep_expired_reservations(u64::MAX)?, 1);
+        assert!(
+            sweep_ledger
+                .get_step_permit_reservation(&max_ttl_key)?
+                .is_none()
         );
     }
 
@@ -8415,7 +8485,7 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
         verified_obs_uncert,
         "host-01",
         OperationStepKind::NonDestructive,
-        &dispatch_ctx_ok,
+        &mut dispatch_provider(dispatch_ctx_ok),
         &mut quorum_replay,
         &mut step_replay,
     )?;
@@ -9466,7 +9536,7 @@ fn work_item_verification_clear_sealed_and_real_hardware_quorum() -> TestResult 
         verified_hi,
         "host:srv-01",
         OperationStepKind::Destructive,
-        &d_ctx,
+        &mut dispatch_provider(d_ctx),
         &mut replay_guard,
         &mut permit_ledger,
     )?;
@@ -9478,7 +9548,7 @@ fn work_item_verification_clear_sealed_and_real_hardware_quorum() -> TestResult 
             verified_hi_dup,
             "host:srv-01",
             OperationStepKind::Destructive,
-            &d_ctx,
+            &mut dispatch_provider(d_ctx),
             &mut replay_guard,
             &mut fresh_ledger,
         ),
@@ -9862,7 +9932,7 @@ fn plan_action_projection_and_atomic_permit_consumption() -> TestResult {
             verified_ok,
             "host:alpha",
             OperationStepKind::Destructive,
-            &dispatch_ctx,
+            &mut dispatch_provider(dispatch_ctx),
             &mut quorum_replay,
             &mut step_replay,
         ),
@@ -9877,7 +9947,7 @@ fn plan_action_projection_and_atomic_permit_consumption() -> TestResult {
             verified_ok2,
             "host:beta",
             OperationStepKind::NonDestructive,
-            &dispatch_ctx,
+            &mut dispatch_provider(dispatch_ctx),
             &mut quorum_replay,
             &mut step_replay,
         ),
@@ -9894,15 +9964,14 @@ fn plan_action_projection_and_atomic_permit_consumption() -> TestResult {
         plan_digest: multi_digest,
         lease_id: String::from("l-ok-1"),
     };
-    step_replay.reserve_step_permit(&pre_key)?;
-    step_replay.commit_step_permit(&pre_key)?;
+    commit_test_step_permit(&mut step_replay, &pre_key)?;
     let verified_pre_burned = verify_work_item(&wi_ok, &wi_ctx)?;
     assert!(matches!(
         ConsumedExecutionPermit::consume_for_step(
             verified_pre_burned,
             "host:beta",
             OperationStepKind::Destructive,
-            &dispatch_ctx,
+            &mut dispatch_provider(dispatch_ctx),
             &mut quorum_replay,
             &mut step_replay,
         ),
@@ -9916,7 +9985,7 @@ fn plan_action_projection_and_atomic_permit_consumption() -> TestResult {
         verified_fresh,
         "host:beta",
         OperationStepKind::Destructive,
-        &dispatch_ctx,
+        &mut dispatch_provider(dispatch_ctx),
         &mut quorum_replay,
         &mut step_replay,
     )?;
@@ -9928,8 +9997,7 @@ fn plan_action_projection_and_atomic_permit_consumption() -> TestResult {
         target_id: String::from("host:gamma"),
         ..pre_key
     };
-    step_replay.reserve_step_permit(&other_target_key)?;
-    step_replay.commit_step_permit(&other_target_key)?;
+    commit_test_step_permit(&mut step_replay, &other_target_key)?;
     Ok(())
 }
 
@@ -10446,7 +10514,7 @@ fn agentless_post_acquire_toctou_and_auth_bounds_enforcement() -> TestResult {
             verified,
             "host-01",
             OperationStepKind::Destructive,
-            &dctx,
+            &mut dispatch_provider(dctx),
             &mut quorum_replay,
             step_replay,
         )?;
@@ -12294,7 +12362,7 @@ fn reconciliation_witness_and_single_finalization_latch() -> TestResult {
         verified_wi,
         "host-rec",
         OperationStepKind::Destructive,
-        &d_ctx,
+        &mut dispatch_provider(d_ctx),
         &mut q_replay,
         &mut ledger,
     )?;
@@ -13240,7 +13308,7 @@ fn operation_scoped_quorum_reuse_commit_fault_recovery_and_epoch_floors() -> Tes
                 verified,
                 "host-m1",
                 OperationStepKind::Destructive,
-                &bad_d_ctx,
+                &mut dispatch_provider(bad_d_ctx),
                 &mut q_replay,
                 &mut base_ledger,
             ),
@@ -13261,14 +13329,11 @@ fn operation_scoped_quorum_reuse_commit_fault_recovery_and_epoch_floors() -> Tes
         ) -> Result<Option<OperationAuthorizationRecord>, ExecutionError> {
             self.inner.get_operation_authorization(key)
         }
-        fn reserve_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
-            self.inner.reserve_step_permit(key)
-        }
         fn reserve_step_permit_owned(
             &mut self,
             key: &StepPermitReplayKey,
             reservation: StepPermitReservation,
-        ) -> Result<(), ExecutionError> {
+        ) -> Result<PermitReservationToken, ExecutionError> {
             self.inner.reserve_step_permit_owned(key, reservation)
         }
         fn get_step_permit_reservation(
@@ -13280,31 +13345,46 @@ fn operation_scoped_quorum_reuse_commit_fault_recovery_and_epoch_floors() -> Tes
         fn sweep_expired_reservations(&mut self, now_unix: u64) -> Result<usize, ExecutionError> {
             self.inner.sweep_expired_reservations(now_unix)
         }
-        fn commit_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
+        fn commit_step_permit(
+            &mut self,
+            key: &StepPermitReplayKey,
+            token: PermitReservationToken,
+            now_unix: u64,
+        ) -> Result<(), ExecutionError> {
             if self.fail_next_commit {
                 self.fail_next_commit = false;
                 return Err(ExecutionError::Conflict("simulated transient commit fault"));
             }
-            self.inner.commit_step_permit(key)
+            self.inner.commit_step_permit(key, token, now_unix)
         }
         fn commit_step_permit_and_destructive_effect(
             &mut self,
             permit_key: &StepPermitReplayKey,
+            permit_token: PermitReservationToken,
             effect_key: &ActionEffectKey,
             lease_id: &str,
+            effect_token: PermitReservationToken,
+            now_unix: u64,
         ) -> Result<DestructiveEffectRecord, ExecutionError> {
             if self.fail_next_commit {
                 self.fail_next_commit = false;
                 return Err(ExecutionError::Conflict("simulated transient commit fault"));
             }
-            self.inner
-                .commit_step_permit_and_destructive_effect(permit_key, effect_key, lease_id)
+            self.inner.commit_step_permit_and_destructive_effect(
+                permit_key,
+                permit_token,
+                effect_key,
+                lease_id,
+                effect_token,
+                now_unix,
+            )
         }
         fn release_step_permit_reservation(
             &mut self,
             key: &StepPermitReplayKey,
+            token: PermitReservationToken,
         ) -> Result<(), ExecutionError> {
-            self.inner.release_step_permit_reservation(key)
+            self.inner.release_step_permit_reservation(key, token)
         }
         fn is_step_permit_committed(
             &self,
@@ -13322,23 +13402,30 @@ fn operation_scoped_quorum_reuse_commit_fault_recovery_and_epoch_floors() -> Tes
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
-        ) -> Result<(), ExecutionError> {
-            self.inner.reserve_destructive_effect(key, lease_id)
+            reserved_at_unix: u64,
+            expires_at_unix: u64,
+        ) -> Result<PermitReservationToken, ExecutionError> {
+            self.inner
+                .reserve_destructive_effect(key, lease_id, reserved_at_unix, expires_at_unix)
         }
         fn commit_destructive_effect(
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
+            token: PermitReservationToken,
+            now_unix: u64,
         ) -> Result<DestructiveEffectRecord, ExecutionError> {
-            self.inner.commit_destructive_effect(key, lease_id)
+            self.inner
+                .commit_destructive_effect(key, lease_id, token, now_unix)
         }
         fn release_destructive_effect_reservation(
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
+            token: PermitReservationToken,
         ) -> Result<(), ExecutionError> {
             self.inner
-                .release_destructive_effect_reservation(key, lease_id)
+                .release_destructive_effect_reservation(key, lease_id, token)
         }
         fn bind_destructive_runtime(
             &mut self,
@@ -13474,7 +13561,7 @@ fn operation_scoped_quorum_reuse_commit_fault_recovery_and_epoch_floors() -> Tes
             verified_conv_initial,
             "host-m1",
             OperationStepKind::Destructive,
-            &d_ctx_ok,
+            &mut dispatch_provider(d_ctx_ok),
             &mut q_replay,
             &mut fault_ledger,
         ),
@@ -13491,7 +13578,7 @@ fn operation_scoped_quorum_reuse_commit_fault_recovery_and_epoch_floors() -> Tes
         verified_conv_retry,
         "host-m1",
         OperationStepKind::Destructive,
-        &d_ctx_ok,
+        &mut dispatch_provider(d_ctx_ok),
         &mut q_replay,
         &mut fault_ledger,
     )?;
@@ -13506,7 +13593,7 @@ fn operation_scoped_quorum_reuse_commit_fault_recovery_and_epoch_floors() -> Tes
         verified_obs,
         "host-m1",
         OperationStepKind::NonDestructive,
-        &d_ctx_ok,
+        &mut dispatch_provider(d_ctx_ok),
         &mut q_replay,
         &mut fault_ledger,
     )?;
@@ -13520,7 +13607,7 @@ fn operation_scoped_quorum_reuse_commit_fault_recovery_and_epoch_floors() -> Tes
             verified_obs_dup,
             "host-m1",
             OperationStepKind::NonDestructive,
-            &d_ctx_ok,
+            &mut dispatch_provider(d_ctx_ok),
             &mut q_replay,
             &mut fault_ledger,
         ),
@@ -13629,7 +13716,7 @@ fn operation_scoped_quorum_reuse_commit_fault_recovery_and_epoch_floors() -> Tes
                 verified_obs_check,
                 "host-m1",
                 OperationStepKind::NonDestructive,
-                &d_ctx_ok,
+                &mut dispatch_provider(d_ctx_ok),
                 &mut q_replay,
                 &mut tampered_ledger,
             ),
@@ -13756,7 +13843,7 @@ fn post_acquire_negotiated_properties_and_agent_challenge_replay() -> TestResult
                 verified_item,
                 "host-pa",
                 OperationStepKind::NonDestructive,
-                &d_ctx,
+                &mut dispatch_provider(d_ctx),
                 &mut q_replay,
                 ledger,
             )?)
@@ -14874,7 +14961,7 @@ fn destructive_effect_guard_blocks_fresh_lease_until_reconciled_and_blocks_irrev
                 verified_wi,
                 "host-dg",
                 OperationStepKind::Destructive,
-                &d_ctx,
+                &mut dispatch_provider(d_ctx),
                 &mut q_replay,
                 ledger,
             )?)
@@ -15421,7 +15508,7 @@ fn rehydrate_authenticates_snapshot_classification_reconciliation_evidence_and_d
         verified_wi,
         "host-rh",
         OperationStepKind::Destructive,
-        &d_ctx,
+        &mut dispatch_provider(d_ctx),
         &mut q_replay,
         &mut ledger,
     )?;
@@ -15898,9 +15985,11 @@ fn ledger_and_runtime_durable_guard_exhaustive_edge_cases() -> Result<(), Box<dy
         ),
         (valid_key.clone(), "bad lease"),
     ];
+    let edge_now = 1_700_000_000_u64;
+    let fake_tok = PermitReservationToken::new(999)?;
     for (bad_k, bad_l) in &bad_keys {
         assert!(matches!(
-            ledger.reserve_destructive_effect(bad_k, bad_l),
+            ledger.reserve_destructive_effect(bad_k, bad_l, edge_now, edge_now + 60),
             Err(ExecutionError::Validation(_))
         ));
     }
@@ -15916,11 +16005,11 @@ fn ledger_and_runtime_durable_guard_exhaustive_edge_cases() -> Result<(), Box<dy
         lease_id: String::from("lease-missing"),
     };
     assert!(matches!(
-        ledger.commit_step_permit(&fake_step_key),
+        ledger.commit_step_permit(&fake_step_key, fake_tok, edge_now),
         Err(ExecutionError::Conflict(_))
     ));
     assert!(matches!(
-        ledger.commit_destructive_effect(&valid_key, "lease-1"),
+        ledger.commit_destructive_effect(&valid_key, "lease-1", fake_tok, edge_now),
         Err(ExecutionError::Conflict(_))
     ));
     assert!(matches!(
@@ -15940,24 +16029,28 @@ fn ledger_and_runtime_durable_guard_exhaustive_edge_cases() -> Result<(), Box<dy
         Err(ExecutionError::Conflict(_))
     ));
 
-    ledger.reserve_destructive_effect(&valid_key, "lease-1")?;
+    let eff_tok_1 =
+        ledger.reserve_destructive_effect(&valid_key, "lease-1", edge_now, edge_now + 60)?;
     assert!(matches!(
-        ledger.reserve_destructive_effect(&valid_key, "lease-2"),
+        ledger.reserve_destructive_effect(&valid_key, "lease-2", edge_now, edge_now + 60),
         Err(ExecutionError::Conflict(_))
     ));
     assert!(matches!(
-        ledger.commit_destructive_effect(&valid_key, "lease-wrong"),
+        ledger.commit_destructive_effect(&valid_key, "lease-wrong", eff_tok_1, edge_now),
         Err(ExecutionError::Conflict(_))
     ));
-    // Releasing with wrong lease keeps reservation intact; releasing with matching lease frees it.
-    ledger.release_destructive_effect_reservation(&valid_key, "lease-wrong")?;
+    // Releasing with wrong lease or wrong token keeps reservation intact; releasing with matching
+    // lease and token frees it.
+    ledger.release_destructive_effect_reservation(&valid_key, "lease-wrong", eff_tok_1)?;
+    ledger.release_destructive_effect_reservation(&valid_key, "lease-1", fake_tok)?;
     assert!(matches!(
-        ledger.reserve_destructive_effect(&valid_key, "lease-2"),
+        ledger.reserve_destructive_effect(&valid_key, "lease-2", edge_now, edge_now + 60),
         Err(ExecutionError::Conflict(_))
     ));
-    ledger.release_destructive_effect_reservation(&valid_key, "lease-1")?;
-    ledger.reserve_destructive_effect(&valid_key, "lease-1")?;
-    let _ = ledger.commit_destructive_effect(&valid_key, "lease-1")?;
+    ledger.release_destructive_effect_reservation(&valid_key, "lease-1", eff_tok_1)?;
+    let eff_tok_2 =
+        ledger.reserve_destructive_effect(&valid_key, "lease-1", edge_now, edge_now + 60)?;
+    let _ = ledger.commit_destructive_effect(&valid_key, "lease-1", eff_tok_2, edge_now)?;
     assert_eq!(ledger.destructive_effect_count(), 1);
     assert!(matches!(
         ledger.bind_destructive_runtime(&valid_key, "lease-wrong"),
@@ -16177,7 +16270,7 @@ fn ledger_and_runtime_durable_guard_exhaustive_edge_cases() -> Result<(), Box<dy
                 vwi,
                 "host-edge",
                 OperationStepKind::Destructive,
-                &d_ctx,
+                &mut dispatch_provider(d_ctx),
                 q_replay,
                 l,
             )?)
@@ -16254,7 +16347,7 @@ fn ledger_and_runtime_durable_guard_exhaustive_edge_cases() -> Result<(), Box<dy
         vwi_nd,
         "host-edge",
         OperationStepKind::NonDestructive,
-        &d_ctx,
+        &mut dispatch_provider(d_ctx),
         &mut q_replay,
         &mut live_ledger,
     )?;
@@ -16486,14 +16579,11 @@ fn ledger_and_runtime_durable_guard_exhaustive_edge_cases() -> Result<(), Box<dy
         ) -> Result<Option<OperationAuthorizationRecord>, ExecutionError> {
             self.inner.get_operation_authorization(key)
         }
-        fn reserve_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
-            self.inner.reserve_step_permit(key)
-        }
         fn reserve_step_permit_owned(
             &mut self,
             key: &StepPermitReplayKey,
             reservation: StepPermitReservation,
-        ) -> Result<(), ExecutionError> {
+        ) -> Result<PermitReservationToken, ExecutionError> {
             self.inner.reserve_step_permit_owned(key, reservation)
         }
         fn get_step_permit_reservation(
@@ -16505,23 +16595,38 @@ fn ledger_and_runtime_durable_guard_exhaustive_edge_cases() -> Result<(), Box<dy
         fn sweep_expired_reservations(&mut self, now_unix: u64) -> Result<usize, ExecutionError> {
             self.inner.sweep_expired_reservations(now_unix)
         }
-        fn commit_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
-            self.inner.commit_step_permit(key)
+        fn commit_step_permit(
+            &mut self,
+            key: &StepPermitReplayKey,
+            token: PermitReservationToken,
+            now_unix: u64,
+        ) -> Result<(), ExecutionError> {
+            self.inner.commit_step_permit(key, token, now_unix)
         }
         fn commit_step_permit_and_destructive_effect(
             &mut self,
             permit_key: &StepPermitReplayKey,
+            permit_token: PermitReservationToken,
             effect_key: &ActionEffectKey,
             lease_id: &str,
+            effect_token: PermitReservationToken,
+            now_unix: u64,
         ) -> Result<DestructiveEffectRecord, ExecutionError> {
-            self.inner
-                .commit_step_permit_and_destructive_effect(permit_key, effect_key, lease_id)
+            self.inner.commit_step_permit_and_destructive_effect(
+                permit_key,
+                permit_token,
+                effect_key,
+                lease_id,
+                effect_token,
+                now_unix,
+            )
         }
         fn release_step_permit_reservation(
             &mut self,
             key: &StepPermitReplayKey,
+            token: PermitReservationToken,
         ) -> Result<(), ExecutionError> {
-            self.inner.release_step_permit_reservation(key)
+            self.inner.release_step_permit_reservation(key, token)
         }
         fn is_step_permit_committed(
             &self,
@@ -16542,23 +16647,30 @@ fn ledger_and_runtime_durable_guard_exhaustive_edge_cases() -> Result<(), Box<dy
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
-        ) -> Result<(), ExecutionError> {
-            self.inner.reserve_destructive_effect(key, lease_id)
+            reserved_at_unix: u64,
+            expires_at_unix: u64,
+        ) -> Result<PermitReservationToken, ExecutionError> {
+            self.inner
+                .reserve_destructive_effect(key, lease_id, reserved_at_unix, expires_at_unix)
         }
         fn commit_destructive_effect(
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
+            token: PermitReservationToken,
+            now_unix: u64,
         ) -> Result<DestructiveEffectRecord, ExecutionError> {
-            self.inner.commit_destructive_effect(key, lease_id)
+            self.inner
+                .commit_destructive_effect(key, lease_id, token, now_unix)
         }
         fn release_destructive_effect_reservation(
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
+            token: PermitReservationToken,
         ) -> Result<(), ExecutionError> {
             self.inner
-                .release_destructive_effect_reservation(key, lease_id)
+                .release_destructive_effect_reservation(key, lease_id, token)
         }
         fn bind_destructive_runtime(
             &mut self,
@@ -16926,7 +17038,7 @@ fn ledger_and_runtime_durable_guard_exhaustive_edge_cases() -> Result<(), Box<dy
         Err(ExecutionError::Conflict(_))
     ));
     assert!(matches!(
-        live_ledger.reserve_destructive_effect(&key_d1, "lease-edge-d1"),
+        live_ledger.reserve_destructive_effect(&key_d1, "lease-edge-d1", now, now + 60),
         Err(ExecutionError::Conflict(_))
     ));
     let w_d1_att1_b = sign_witness("op-edge-1", "s-edge-d", "lease-edge-d1", plan_d, 2, ev_d)?;
@@ -17274,7 +17386,7 @@ fn destructive_start_latch_rejects_raw_start_and_stale_snapshots() -> TestResult
         verified,
         "host:latch-01",
         OperationStepKind::Destructive,
-        &d_ctx,
+        &mut dispatch_provider(d_ctx),
         &mut q_replay,
         &mut ledger,
     )?;
@@ -17536,14 +17648,11 @@ fn two_phase_operation_authorization_recovers_from_staged_and_finalize_faults() 
             self.inner
                 .finalize_operation_authorization(key, quorum_consumed_at_unix)
         }
-        fn reserve_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
-            self.inner.reserve_step_permit(key)
-        }
         fn reserve_step_permit_owned(
             &mut self,
             key: &StepPermitReplayKey,
             reservation: StepPermitReservation,
-        ) -> Result<(), ExecutionError> {
+        ) -> Result<PermitReservationToken, ExecutionError> {
             self.inner.reserve_step_permit_owned(key, reservation)
         }
         fn get_step_permit_reservation(
@@ -17555,23 +17664,38 @@ fn two_phase_operation_authorization_recovers_from_staged_and_finalize_faults() 
         fn sweep_expired_reservations(&mut self, now_unix: u64) -> Result<usize, ExecutionError> {
             self.inner.sweep_expired_reservations(now_unix)
         }
-        fn commit_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
-            self.inner.commit_step_permit(key)
+        fn commit_step_permit(
+            &mut self,
+            key: &StepPermitReplayKey,
+            token: PermitReservationToken,
+            now_unix: u64,
+        ) -> Result<(), ExecutionError> {
+            self.inner.commit_step_permit(key, token, now_unix)
         }
         fn commit_step_permit_and_destructive_effect(
             &mut self,
             permit_key: &StepPermitReplayKey,
+            permit_token: PermitReservationToken,
             effect_key: &ActionEffectKey,
             lease_id: &str,
+            effect_token: PermitReservationToken,
+            now_unix: u64,
         ) -> Result<DestructiveEffectRecord, ExecutionError> {
-            self.inner
-                .commit_step_permit_and_destructive_effect(permit_key, effect_key, lease_id)
+            self.inner.commit_step_permit_and_destructive_effect(
+                permit_key,
+                permit_token,
+                effect_key,
+                lease_id,
+                effect_token,
+                now_unix,
+            )
         }
         fn release_step_permit_reservation(
             &mut self,
             key: &StepPermitReplayKey,
+            token: PermitReservationToken,
         ) -> Result<(), ExecutionError> {
-            self.inner.release_step_permit_reservation(key)
+            self.inner.release_step_permit_reservation(key, token)
         }
         fn is_step_permit_committed(
             &self,
@@ -17589,23 +17713,30 @@ fn two_phase_operation_authorization_recovers_from_staged_and_finalize_faults() 
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
-        ) -> Result<(), ExecutionError> {
-            self.inner.reserve_destructive_effect(key, lease_id)
+            reserved_at_unix: u64,
+            expires_at_unix: u64,
+        ) -> Result<PermitReservationToken, ExecutionError> {
+            self.inner
+                .reserve_destructive_effect(key, lease_id, reserved_at_unix, expires_at_unix)
         }
         fn commit_destructive_effect(
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
+            token: PermitReservationToken,
+            now_unix: u64,
         ) -> Result<DestructiveEffectRecord, ExecutionError> {
-            self.inner.commit_destructive_effect(key, lease_id)
+            self.inner
+                .commit_destructive_effect(key, lease_id, token, now_unix)
         }
         fn release_destructive_effect_reservation(
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
+            token: PermitReservationToken,
         ) -> Result<(), ExecutionError> {
             self.inner
-                .release_destructive_effect_reservation(key, lease_id)
+                .release_destructive_effect_reservation(key, lease_id, token)
         }
         fn bind_destructive_runtime(
             &mut self,
@@ -17814,7 +17945,7 @@ fn two_phase_operation_authorization_recovers_from_staged_and_finalize_faults() 
             verify_wi()?,
             "host:2pc-01",
             OperationStepKind::Destructive,
-            &d_ctx,
+            &mut dispatch_provider(d_ctx),
             &mut q_replay,
             &mut ledger,
         ),
@@ -17828,7 +17959,7 @@ fn two_phase_operation_authorization_recovers_from_staged_and_finalize_faults() 
             verify_wi()?,
             "host:2pc-01",
             OperationStepKind::Destructive,
-            &d_ctx,
+            &mut dispatch_provider(d_ctx),
             &mut q_replay,
             &mut ledger,
         ),
@@ -17844,7 +17975,7 @@ fn two_phase_operation_authorization_recovers_from_staged_and_finalize_faults() 
         verify_wi()?,
         "host:2pc-01",
         OperationStepKind::Destructive,
-        &d_ctx,
+        &mut dispatch_provider(d_ctx),
         &mut q_replay,
         &mut ledger,
     )?;
@@ -18789,7 +18920,7 @@ fn agentless_runtime_permit_field_mismatches_and_prestart_abort_recovery() -> Te
                 verified,
                 "host:ag-01",
                 OperationStepKind::Destructive,
-                &d_ctx,
+                &mut dispatch_provider(d_ctx),
                 q_r,
                 led,
             )?;
@@ -19086,7 +19217,7 @@ fn agentless_runtime_permit_field_mismatches_and_prestart_abort_recovery() -> Te
             verified,
             target_id,
             step_kind,
-            &d_ctx,
+            &mut dispatch_provider(d_ctx),
             &mut local_replay,
             &mut local_ledger,
         )?;
@@ -19300,7 +19431,7 @@ fn agentless_runtime_permit_field_mismatches_and_prestart_abort_recovery() -> Te
         verify_work_item(&obs_wi_nd, &obs_nd_ctx)?,
         "host:ag-01",
         OperationStepKind::NonDestructive,
-        &obs_d_ctx,
+        &mut dispatch_provider(obs_d_ctx),
         &mut obs_nd_replay,
         &mut obs_nd_ledger,
     )?;
@@ -19401,7 +19532,7 @@ fn agentless_runtime_permit_field_mismatches_and_prestart_abort_recovery() -> Te
         verify_work_item(&obs_wi_dest, &obs_dest_ctx)?,
         "host:ag-01",
         OperationStepKind::Destructive,
-        &obs_d_ctx,
+        &mut dispatch_provider(obs_d_ctx),
         &mut obs_dest_replay,
         &mut obs_dest_ledger,
     )?;
@@ -19538,8 +19669,9 @@ fn connector_destructive_ledger_and_pending_op_auth_recovery_branches()
     ));
 
     // Reserve & commit attempt 1.
-    ledger.reserve_destructive_effect(&key, "lease-1")?;
-    let rec1 = ledger.commit_destructive_effect(&key, "lease-1")?;
+    let lcov_now = 1_700_009_100_u64;
+    let tok1 = ledger.reserve_destructive_effect(&key, "lease-1", lcov_now, lcov_now + 60)?;
+    let rec1 = ledger.commit_destructive_effect(&key, "lease-1", tok1, lcov_now)?;
     assert_eq!(rec1.committed_attempts, 1);
 
     // Wrong lease_id & unbound runtime rejections on mark_destructive_started.
@@ -19591,8 +19723,8 @@ fn connector_destructive_ledger_and_pending_op_auth_recovery_branches()
         target_id: String::from("host:lcov"),
         plan_digest: plan_d,
     };
-    ledger.reserve_destructive_effect(&key2, "lease-2")?;
-    let _ = ledger.commit_destructive_effect(&key2, "lease-2")?;
+    let tok2 = ledger.reserve_destructive_effect(&key2, "lease-2", lcov_now, lcov_now + 60)?;
+    let _ = ledger.commit_destructive_effect(&key2, "lease-2", tok2, lcov_now)?;
     ledger.abort_destructive_prestart(&key2, "lease-2")?;
     assert!(matches!(
         ledger.mark_destructive_started(&key2, "lease-2", 1),
@@ -19805,7 +19937,7 @@ fn connector_destructive_ledger_and_pending_op_auth_recovery_branches()
                 pre_verified,
                 "host:rec-01",
                 OperationStepKind::Destructive,
-                &d_ctx,
+                &mut dispatch_provider(d_ctx),
                 &mut q_store,
                 &mut tmp_ledger,
             )?;
@@ -19830,7 +19962,7 @@ fn connector_destructive_ledger_and_pending_op_auth_recovery_branches()
             verified,
             "host:rec-01",
             OperationStepKind::Destructive,
-            &d_ctx,
+            &mut dispatch_provider(d_ctx),
             &mut q_store,
             &mut case_ledger,
         );
@@ -20511,7 +20643,7 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
                 verify_work_item(&wi, &wi_ctx)?,
                 "host:rehyd-01",
                 OperationStepKind::Destructive,
-                &d_ctx_pre4,
+                &mut dispatch_provider(d_ctx_pre4),
                 &mut r,
                 ledger,
             )?;
@@ -20591,8 +20723,7 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
         },
     ];
     for sk in &siblings {
-        nd_ledger.reserve_step_permit(sk)?;
-        nd_ledger.commit_step_permit(sk)?;
+        commit_test_step_permit(&mut nd_ledger, sk)?;
     }
     let nd_action_key = ActionEffectKey {
         tenant_id: t.clone(),
@@ -20816,7 +20947,7 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
             verify_work_item(&wi, &wi_ctx)?,
             "host:pre4-01",
             OperationStepKind::Destructive,
-            &d_ctx_pre4,
+            &mut dispatch_provider(d_ctx_pre4),
             &mut gate_replay,
             &mut gate_ledger,
         )?;
@@ -20947,14 +21078,11 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
             self.inner
                 .finalize_operation_authorization(key, quorum_consumed_at_unix)
         }
-        fn reserve_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
-            self.inner.reserve_step_permit(key)
-        }
         fn reserve_step_permit_owned(
             &mut self,
             key: &StepPermitReplayKey,
             reservation: StepPermitReservation,
-        ) -> Result<(), ExecutionError> {
+        ) -> Result<PermitReservationToken, ExecutionError> {
             self.inner.reserve_step_permit_owned(key, reservation)
         }
         fn get_step_permit_reservation(
@@ -20966,23 +21094,38 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
         fn sweep_expired_reservations(&mut self, now_unix: u64) -> Result<usize, ExecutionError> {
             self.inner.sweep_expired_reservations(now_unix)
         }
-        fn commit_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
-            self.inner.commit_step_permit(key)
+        fn commit_step_permit(
+            &mut self,
+            key: &StepPermitReplayKey,
+            token: PermitReservationToken,
+            now_unix: u64,
+        ) -> Result<(), ExecutionError> {
+            self.inner.commit_step_permit(key, token, now_unix)
         }
         fn commit_step_permit_and_destructive_effect(
             &mut self,
             permit_key: &StepPermitReplayKey,
+            permit_token: PermitReservationToken,
             effect_key: &ActionEffectKey,
             lease_id: &str,
+            effect_token: PermitReservationToken,
+            now_unix: u64,
         ) -> Result<DestructiveEffectRecord, ExecutionError> {
-            self.inner
-                .commit_step_permit_and_destructive_effect(permit_key, effect_key, lease_id)
+            self.inner.commit_step_permit_and_destructive_effect(
+                permit_key,
+                permit_token,
+                effect_key,
+                lease_id,
+                effect_token,
+                now_unix,
+            )
         }
         fn release_step_permit_reservation(
             &mut self,
             key: &StepPermitReplayKey,
+            token: PermitReservationToken,
         ) -> Result<(), ExecutionError> {
-            self.inner.release_step_permit_reservation(key)
+            self.inner.release_step_permit_reservation(key, token)
         }
         fn is_step_permit_committed(
             &self,
@@ -21006,23 +21149,30 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
-        ) -> Result<(), ExecutionError> {
-            self.inner.reserve_destructive_effect(key, lease_id)
+            reserved_at_unix: u64,
+            expires_at_unix: u64,
+        ) -> Result<PermitReservationToken, ExecutionError> {
+            self.inner
+                .reserve_destructive_effect(key, lease_id, reserved_at_unix, expires_at_unix)
         }
         fn commit_destructive_effect(
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
+            token: PermitReservationToken,
+            now_unix: u64,
         ) -> Result<DestructiveEffectRecord, ExecutionError> {
-            self.inner.commit_destructive_effect(key, lease_id)
+            self.inner
+                .commit_destructive_effect(key, lease_id, token, now_unix)
         }
         fn release_destructive_effect_reservation(
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
+            token: PermitReservationToken,
         ) -> Result<(), ExecutionError> {
             self.inner
-                .release_destructive_effect_reservation(key, lease_id)
+                .release_destructive_effect_reservation(key, lease_id, token)
         }
         fn bind_destructive_runtime(
             &mut self,
@@ -21404,17 +21554,11 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
         ) -> Result<(), ExecutionError> {
             Err(ExecutionError::Conflict("read-only test ledger"))
         }
-        fn reserve_step_permit(
-            &mut self,
-            _key: &StepPermitReplayKey,
-        ) -> Result<(), ExecutionError> {
-            Err(ExecutionError::Conflict("read-only test ledger"))
-        }
         fn reserve_step_permit_owned(
             &mut self,
             _key: &StepPermitReplayKey,
             _reservation: StepPermitReservation,
-        ) -> Result<(), ExecutionError> {
+        ) -> Result<PermitReservationToken, ExecutionError> {
             Err(ExecutionError::Conflict("read-only test ledger"))
         }
         fn get_step_permit_reservation(
@@ -21426,20 +21570,29 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
         fn sweep_expired_reservations(&mut self, _now_unix: u64) -> Result<usize, ExecutionError> {
             Err(ExecutionError::Conflict("read-only test ledger"))
         }
-        fn commit_step_permit(&mut self, _key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
+        fn commit_step_permit(
+            &mut self,
+            _key: &StepPermitReplayKey,
+            _token: PermitReservationToken,
+            _now_unix: u64,
+        ) -> Result<(), ExecutionError> {
             Err(ExecutionError::Conflict("read-only test ledger"))
         }
         fn commit_step_permit_and_destructive_effect(
             &mut self,
             _permit_key: &StepPermitReplayKey,
+            _permit_token: PermitReservationToken,
             _effect_key: &ActionEffectKey,
             _lease_id: &str,
+            _effect_token: PermitReservationToken,
+            _now_unix: u64,
         ) -> Result<DestructiveEffectRecord, ExecutionError> {
             Err(ExecutionError::Conflict("read-only test ledger"))
         }
         fn release_step_permit_reservation(
             &mut self,
             _key: &StepPermitReplayKey,
+            _token: PermitReservationToken,
         ) -> Result<(), ExecutionError> {
             Err(ExecutionError::Conflict("read-only test ledger"))
         }
@@ -21459,13 +21612,17 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
             &mut self,
             _key: &ActionEffectKey,
             _lease_id: &str,
-        ) -> Result<(), ExecutionError> {
+            _reserved_at_unix: u64,
+            _expires_at_unix: u64,
+        ) -> Result<PermitReservationToken, ExecutionError> {
             Err(ExecutionError::Conflict("read-only test ledger"))
         }
         fn commit_destructive_effect(
             &mut self,
             _key: &ActionEffectKey,
             _lease_id: &str,
+            _token: PermitReservationToken,
+            _now_unix: u64,
         ) -> Result<DestructiveEffectRecord, ExecutionError> {
             Err(ExecutionError::Conflict("read-only test ledger"))
         }
@@ -21473,6 +21630,7 @@ fn mutation_boundary_checks_for_execution_guards() -> Result<(), Box<dyn std::er
             &mut self,
             _key: &ActionEffectKey,
             _lease_id: &str,
+            _token: PermitReservationToken,
         ) -> Result<(), ExecutionError> {
             Err(ExecutionError::Conflict("read-only test ledger"))
         }
@@ -22318,7 +22476,7 @@ fn runtime_monotonic_timestamps_and_state_recording_failure_surfacing() -> TestR
                 verified,
                 target_id,
                 OperationStepKind::Destructive,
-                &d_ctx,
+                &mut dispatch_provider(d_ctx),
                 &mut q_replay,
                 ledger,
             )?;
@@ -22483,14 +22641,11 @@ fn runtime_monotonic_timestamps_and_state_recording_failure_surfacing() -> TestR
             self.inner
                 .finalize_operation_authorization(key, quorum_consumed_at_unix)
         }
-        fn reserve_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
-            self.inner.reserve_step_permit(key)
-        }
         fn reserve_step_permit_owned(
             &mut self,
             key: &StepPermitReplayKey,
             reservation: StepPermitReservation,
-        ) -> Result<(), ExecutionError> {
+        ) -> Result<PermitReservationToken, ExecutionError> {
             self.inner.reserve_step_permit_owned(key, reservation)
         }
         fn get_step_permit_reservation(
@@ -22502,23 +22657,38 @@ fn runtime_monotonic_timestamps_and_state_recording_failure_surfacing() -> TestR
         fn sweep_expired_reservations(&mut self, now_unix: u64) -> Result<usize, ExecutionError> {
             self.inner.sweep_expired_reservations(now_unix)
         }
-        fn commit_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
-            self.inner.commit_step_permit(key)
+        fn commit_step_permit(
+            &mut self,
+            key: &StepPermitReplayKey,
+            token: PermitReservationToken,
+            now_unix: u64,
+        ) -> Result<(), ExecutionError> {
+            self.inner.commit_step_permit(key, token, now_unix)
         }
         fn commit_step_permit_and_destructive_effect(
             &mut self,
             permit_key: &StepPermitReplayKey,
+            permit_token: PermitReservationToken,
             effect_key: &ActionEffectKey,
             lease_id: &str,
+            effect_token: PermitReservationToken,
+            now_unix: u64,
         ) -> Result<DestructiveEffectRecord, ExecutionError> {
-            self.inner
-                .commit_step_permit_and_destructive_effect(permit_key, effect_key, lease_id)
+            self.inner.commit_step_permit_and_destructive_effect(
+                permit_key,
+                permit_token,
+                effect_key,
+                lease_id,
+                effect_token,
+                now_unix,
+            )
         }
         fn release_step_permit_reservation(
             &mut self,
             key: &StepPermitReplayKey,
+            token: PermitReservationToken,
         ) -> Result<(), ExecutionError> {
-            self.inner.release_step_permit_reservation(key)
+            self.inner.release_step_permit_reservation(key, token)
         }
         fn is_step_permit_committed(
             &self,
@@ -22536,23 +22706,30 @@ fn runtime_monotonic_timestamps_and_state_recording_failure_surfacing() -> TestR
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
-        ) -> Result<(), ExecutionError> {
-            self.inner.reserve_destructive_effect(key, lease_id)
+            reserved_at_unix: u64,
+            expires_at_unix: u64,
+        ) -> Result<PermitReservationToken, ExecutionError> {
+            self.inner
+                .reserve_destructive_effect(key, lease_id, reserved_at_unix, expires_at_unix)
         }
         fn commit_destructive_effect(
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
+            token: PermitReservationToken,
+            now_unix: u64,
         ) -> Result<DestructiveEffectRecord, ExecutionError> {
-            self.inner.commit_destructive_effect(key, lease_id)
+            self.inner
+                .commit_destructive_effect(key, lease_id, token, now_unix)
         }
         fn release_destructive_effect_reservation(
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
+            token: PermitReservationToken,
         ) -> Result<(), ExecutionError> {
             self.inner
-                .release_destructive_effect_reservation(key, lease_id)
+                .release_destructive_effect_reservation(key, lease_id, token)
         }
         fn bind_destructive_runtime(
             &mut self,
@@ -23237,7 +23414,7 @@ fn agent_registration_epoch_bounds_and_lease_cap_clamping() -> TestResult {
             verified_for_small,
             "host:cap-01",
             OperationStepKind::NonDestructive,
-            &d_ctx_small,
+            &mut dispatch_provider(d_ctx_small),
             &mut replay_small,
             &mut ledger_small,
         ),
@@ -23251,7 +23428,7 @@ fn agent_registration_epoch_bounds_and_lease_cap_clamping() -> TestResult {
         verified,
         "host:cap-01",
         OperationStepKind::NonDestructive,
-        &d_ctx_over,
+        &mut dispatch_provider(d_ctx_over),
         &mut replay,
         &mut ledger,
     )?;
@@ -23438,14 +23615,11 @@ fn permit_commit_atomicity_release_errors_and_start_reconciliation() -> TestResu
             self.inner
                 .finalize_operation_authorization(key, quorum_consumed_at_unix)
         }
-        fn reserve_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
-            self.inner.reserve_step_permit(key)
-        }
         fn reserve_step_permit_owned(
             &mut self,
             key: &StepPermitReplayKey,
             reservation: StepPermitReservation,
-        ) -> Result<(), ExecutionError> {
+        ) -> Result<PermitReservationToken, ExecutionError> {
             self.inner.reserve_step_permit_owned(key, reservation)
         }
         fn get_step_permit_reservation(
@@ -23457,22 +23631,36 @@ fn permit_commit_atomicity_release_errors_and_start_reconciliation() -> TestResu
         fn sweep_expired_reservations(&mut self, now_unix: u64) -> Result<usize, ExecutionError> {
             self.inner.sweep_expired_reservations(now_unix)
         }
-        fn commit_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
-            self.inner.commit_step_permit(key)
+        fn commit_step_permit(
+            &mut self,
+            key: &StepPermitReplayKey,
+            token: PermitReservationToken,
+            now_unix: u64,
+        ) -> Result<(), ExecutionError> {
+            self.inner.commit_step_permit(key, token, now_unix)
         }
         fn commit_step_permit_and_destructive_effect(
             &mut self,
             permit_key: &StepPermitReplayKey,
+            permit_token: PermitReservationToken,
             effect_key: &ActionEffectKey,
             lease_id: &str,
+            effect_token: PermitReservationToken,
+            now_unix: u64,
         ) -> Result<DestructiveEffectRecord, ExecutionError> {
             match self.mode {
                 FaultMode::CommitAfterPersistingStepOnly => {
-                    self.inner.commit_step_permit(permit_key)?;
+                    self.inner
+                        .commit_step_permit(permit_key, permit_token, now_unix)?;
                     Err(ExecutionError::Conflict("partial atomic commit: step only"))
                 }
                 FaultMode::CommitAfterPersistingEffectOnly => {
-                    let _ = self.inner.commit_destructive_effect(effect_key, lease_id)?;
+                    let _ = self.inner.commit_destructive_effect(
+                        effect_key,
+                        lease_id,
+                        effect_token,
+                        now_unix,
+                    )?;
                     Err(ExecutionError::Conflict(
                         "partial atomic commit: effect only",
                     ))
@@ -23482,14 +23670,20 @@ fn permit_commit_atomicity_release_errors_and_start_reconciliation() -> TestResu
                 | FaultMode::CommitWithQueryErrors => {
                     Err(ExecutionError::Conflict("atomic commit failed cleanly"))
                 }
-                _ => self
-                    .inner
-                    .commit_step_permit_and_destructive_effect(permit_key, effect_key, lease_id),
+                _ => self.inner.commit_step_permit_and_destructive_effect(
+                    permit_key,
+                    permit_token,
+                    effect_key,
+                    lease_id,
+                    effect_token,
+                    now_unix,
+                ),
             }
         }
         fn release_step_permit_reservation(
             &mut self,
             key: &StepPermitReplayKey,
+            token: PermitReservationToken,
         ) -> Result<(), ExecutionError> {
             if matches!(
                 self.mode,
@@ -23499,7 +23693,7 @@ fn permit_commit_atomicity_release_errors_and_start_reconciliation() -> TestResu
             ) {
                 return Err(ExecutionError::Conflict("step permit release failed"));
             }
-            self.inner.release_step_permit_reservation(key)
+            self.inner.release_step_permit_reservation(key, token)
         }
         fn is_step_permit_committed(
             &self,
@@ -23536,20 +23730,27 @@ fn permit_commit_atomicity_release_errors_and_start_reconciliation() -> TestResu
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
-        ) -> Result<(), ExecutionError> {
-            self.inner.reserve_destructive_effect(key, lease_id)
+            reserved_at_unix: u64,
+            expires_at_unix: u64,
+        ) -> Result<PermitReservationToken, ExecutionError> {
+            self.inner
+                .reserve_destructive_effect(key, lease_id, reserved_at_unix, expires_at_unix)
         }
         fn commit_destructive_effect(
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
+            token: PermitReservationToken,
+            now_unix: u64,
         ) -> Result<DestructiveEffectRecord, ExecutionError> {
-            self.inner.commit_destructive_effect(key, lease_id)
+            self.inner
+                .commit_destructive_effect(key, lease_id, token, now_unix)
         }
         fn release_destructive_effect_reservation(
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
+            token: PermitReservationToken,
         ) -> Result<(), ExecutionError> {
             if matches!(
                 self.mode,
@@ -23560,7 +23761,7 @@ fn permit_commit_atomicity_release_errors_and_start_reconciliation() -> TestResu
                 ));
             }
             self.inner
-                .release_destructive_effect_reservation(key, lease_id)
+                .release_destructive_effect_reservation(key, lease_id, token)
         }
         fn bind_destructive_runtime(
             &mut self,
@@ -23739,7 +23940,7 @@ fn permit_commit_atomicity_release_errors_and_start_reconciliation() -> TestResu
             verified_item,
             "host:rec-01",
             OperationStepKind::Destructive,
-            &d_ctx,
+            &mut dispatch_provider(d_ctx),
             &mut replay,
             &mut ledger,
         );
@@ -23769,9 +23970,17 @@ fn permit_commit_atomicity_release_errors_and_start_reconciliation() -> TestResu
             target_id: String::from("host:rec-01"),
             plan_digest: missing_pd,
         };
-        plain.reserve_destructive_effect(&ek, "lease-missing")?;
+        let eff_tok = plain.reserve_destructive_effect(&ek, "lease-missing", now, now + 60)?;
+        let missing_tok = PermitReservationToken::new(999)?;
         assert!(matches!(
-            plain.commit_step_permit_and_destructive_effect(&pk, &ek, "lease-missing"),
+            plain.commit_step_permit_and_destructive_effect(
+                &pk,
+                missing_tok,
+                &ek,
+                "lease-missing",
+                eff_tok,
+                now,
+            ),
             Err(ExecutionError::Conflict(_))
         ));
     }
@@ -23869,7 +24078,7 @@ fn permit_commit_atomicity_release_errors_and_start_reconciliation() -> TestResu
             verified_item,
             "host:rec-01",
             OperationStepKind::Destructive,
-            &d_ctx,
+            &mut dispatch_provider(d_ctx),
             &mut replay,
             &mut ledger,
         )?;
@@ -23976,7 +24185,7 @@ fn permit_commit_atomicity_release_errors_and_start_reconciliation() -> TestResu
             verified_item,
             "host:rec-01",
             OperationStepKind::Destructive,
-            &d_ctx,
+            &mut dispatch_provider(d_ctx),
             &mut replay,
             &mut ledger,
         )?;
@@ -24084,7 +24293,7 @@ fn permit_commit_atomicity_release_errors_and_start_reconciliation() -> TestResu
             verified_item,
             "host:rec-01",
             OperationStepKind::Destructive,
-            &d_ctx,
+            &mut dispatch_provider(d_ctx),
             &mut replay,
             &mut ledger,
         )?;
@@ -24176,7 +24385,7 @@ fn permit_commit_atomicity_release_errors_and_start_reconciliation() -> TestResu
             verified_item,
             "host:rec-01",
             OperationStepKind::Destructive,
-            &d_ctx,
+            &mut dispatch_provider(d_ctx),
             &mut replay,
             &mut ledger,
         )?;
@@ -24284,7 +24493,7 @@ fn permit_commit_atomicity_release_errors_and_start_reconciliation() -> TestResu
             verified_item2,
             "host:rec-01",
             OperationStepKind::Destructive,
-            &d_ctx,
+            &mut dispatch_provider(d_ctx),
             &mut replay,
             &mut ledger,
         )?;
@@ -24522,7 +24731,7 @@ fn connector_target_binding_and_sealed_plan_redaction_invariants() -> TestResult
         verified_ssh,
         "host:bind-01",
         OperationStepKind::NonDestructive,
-        &d_ctx,
+        &mut dispatch_provider(d_ctx),
         &mut q_replay,
         &mut ledger,
     )?;
@@ -25983,7 +26192,7 @@ fn agentless_target_binding_profile_quorum_replay_and_stage_abort_invariants() -
             verified,
             "host:reg-01",
             OperationStepKind::Destructive,
-            &d_ctx,
+            &mut dispatch_provider(d_ctx),
             q_r,
             led,
         )?;
@@ -28266,7 +28475,7 @@ fn runtime_progress_watermark_durable_reboot_checkpoint_and_history_cap() -> Tes
         verified_wi,
         "host-01",
         OperationStepKind::NonDestructive,
-        &dispatch_ctx,
+        &mut dispatch_provider(dispatch_ctx),
         &mut quorum_replay,
         &mut ledger,
     )?;
@@ -28511,8 +28720,7 @@ fn runtime_progress_watermark_durable_reboot_checkpoint_and_history_cap() -> Tes
         plan_digest: cap_plan_d,
         lease_id: String::from("lease-wm-ahead"),
     };
-    cap_ledger.reserve_step_permit(&wm_step_key)?;
-    cap_ledger.commit_step_permit(&wm_step_key)?;
+    commit_test_step_permit(&mut cap_ledger, &wm_step_key)?;
     cap_ledger.record_runtime_progress(
         &wm_step_key,
         RuntimeProgressWatermark {
@@ -28640,7 +28848,7 @@ fn agentless_post_execution_and_post_verification_horizon_and_isolated_mismatche
                 verified,
                 "host-01",
                 OperationStepKind::NonDestructive,
-                &dctx,
+                &mut dispatch_provider(dctx),
                 &mut quorum_replay,
                 target_ledger,
             )?)
@@ -28855,8 +29063,7 @@ fn agentless_post_execution_and_post_verification_horizon_and_isolated_mismatche
             plan_digest: p.plan_digest(),
             lease_id: p.lease().lease_id().to_owned(),
         };
-        aux_ledger.reserve_step_permit(&aux_key)?;
-        aux_ledger.commit_step_permit(&aux_key)?;
+        commit_test_step_permit(&mut aux_ledger, &aux_key)?;
         aux_ledger.record_runtime_progress(
             &aux_key,
             RuntimeProgressWatermark {
@@ -28993,8 +29200,7 @@ fn agentless_post_execution_and_post_verification_horizon_and_isolated_mismatche
             plan_digest: p.plan_digest(),
             lease_id: p.lease().lease_id().to_owned(),
         };
-        aux_ledger.reserve_step_permit(&aux_key)?;
-        aux_ledger.commit_step_permit(&aux_key)?;
+        commit_test_step_permit(&mut aux_ledger, &aux_key)?;
         aux_ledger.record_runtime_progress(
             &aux_key,
             RuntimeProgressWatermark {
@@ -29745,7 +29951,7 @@ fn runtime_rehydrate_and_reboot_ledger_fault_paths() -> TestResult {
             verified,
             "host-rf-01",
             OperationStepKind::Destructive,
-            &d_ctx,
+            &mut dispatch_provider(d_ctx),
             replay,
             ledger,
         )?;
@@ -29878,14 +30084,11 @@ fn runtime_rehydrate_and_reboot_ledger_fault_paths() -> TestResult {
             self.inner
                 .finalize_operation_authorization(key, quorum_consumed_at_unix)
         }
-        fn reserve_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
-            self.inner.reserve_step_permit(key)
-        }
         fn reserve_step_permit_owned(
             &mut self,
             key: &StepPermitReplayKey,
             reservation: StepPermitReservation,
-        ) -> Result<(), ExecutionError> {
+        ) -> Result<PermitReservationToken, ExecutionError> {
             self.inner.reserve_step_permit_owned(key, reservation)
         }
         fn get_step_permit_reservation(
@@ -29897,23 +30100,38 @@ fn runtime_rehydrate_and_reboot_ledger_fault_paths() -> TestResult {
         fn sweep_expired_reservations(&mut self, now_unix: u64) -> Result<usize, ExecutionError> {
             self.inner.sweep_expired_reservations(now_unix)
         }
-        fn commit_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
-            self.inner.commit_step_permit(key)
+        fn commit_step_permit(
+            &mut self,
+            key: &StepPermitReplayKey,
+            token: PermitReservationToken,
+            now_unix: u64,
+        ) -> Result<(), ExecutionError> {
+            self.inner.commit_step_permit(key, token, now_unix)
         }
         fn commit_step_permit_and_destructive_effect(
             &mut self,
             permit_key: &StepPermitReplayKey,
+            permit_token: PermitReservationToken,
             effect_key: &ActionEffectKey,
             lease_id: &str,
+            effect_token: PermitReservationToken,
+            now_unix: u64,
         ) -> Result<DestructiveEffectRecord, ExecutionError> {
-            self.inner
-                .commit_step_permit_and_destructive_effect(permit_key, effect_key, lease_id)
+            self.inner.commit_step_permit_and_destructive_effect(
+                permit_key,
+                permit_token,
+                effect_key,
+                lease_id,
+                effect_token,
+                now_unix,
+            )
         }
         fn release_step_permit_reservation(
             &mut self,
             key: &StepPermitReplayKey,
+            token: PermitReservationToken,
         ) -> Result<(), ExecutionError> {
-            self.inner.release_step_permit_reservation(key)
+            self.inner.release_step_permit_reservation(key, token)
         }
         fn is_step_permit_committed(
             &self,
@@ -29931,23 +30149,30 @@ fn runtime_rehydrate_and_reboot_ledger_fault_paths() -> TestResult {
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
-        ) -> Result<(), ExecutionError> {
-            self.inner.reserve_destructive_effect(key, lease_id)
+            reserved_at_unix: u64,
+            expires_at_unix: u64,
+        ) -> Result<PermitReservationToken, ExecutionError> {
+            self.inner
+                .reserve_destructive_effect(key, lease_id, reserved_at_unix, expires_at_unix)
         }
         fn commit_destructive_effect(
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
+            token: PermitReservationToken,
+            now_unix: u64,
         ) -> Result<DestructiveEffectRecord, ExecutionError> {
-            self.inner.commit_destructive_effect(key, lease_id)
+            self.inner
+                .commit_destructive_effect(key, lease_id, token, now_unix)
         }
         fn release_destructive_effect_reservation(
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
+            token: PermitReservationToken,
         ) -> Result<(), ExecutionError> {
             self.inner
-                .release_destructive_effect_reservation(key, lease_id)
+                .release_destructive_effect_reservation(key, lease_id, token)
         }
         fn bind_destructive_runtime(
             &mut self,
@@ -30152,7 +30377,7 @@ fn runtime_rehydrate_and_reboot_ledger_fault_paths() -> TestResult {
         verified_rf3,
         "host-rf-01",
         OperationStepKind::NonDestructive,
-        &d_ctx,
+        &mut dispatch_provider(d_ctx),
         &mut replay,
         &mut ledger,
     )?;
@@ -30454,7 +30679,7 @@ fn durable_runtime_transitions_receipts_and_atomic_reconciliation_invariants() -
                 verified,
                 "host-dur-01",
                 OperationStepKind::Destructive,
-                &d_ctx,
+                &mut dispatch_provider(d_ctx),
                 replay,
                 ledger,
             )?;
@@ -30782,7 +31007,7 @@ fn durable_runtime_transitions_receipts_and_atomic_reconciliation_invariants() -
             verified_rb,
             "host-dur-01",
             OperationStepKind::NonDestructive,
-            &d_rb_ctx,
+            &mut dispatch_provider(d_rb_ctx),
             &mut replay,
             &mut ledger,
         )?;
@@ -30838,14 +31063,11 @@ fn durable_runtime_transitions_receipts_and_atomic_reconciliation_invariants() -
             self.inner
                 .finalize_operation_authorization(key, quorum_consumed_at_unix)
         }
-        fn reserve_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
-            self.inner.reserve_step_permit(key)
-        }
         fn reserve_step_permit_owned(
             &mut self,
             key: &StepPermitReplayKey,
             reservation: StepPermitReservation,
-        ) -> Result<(), ExecutionError> {
+        ) -> Result<PermitReservationToken, ExecutionError> {
             self.inner.reserve_step_permit_owned(key, reservation)
         }
         fn get_step_permit_reservation(
@@ -30857,23 +31079,38 @@ fn durable_runtime_transitions_receipts_and_atomic_reconciliation_invariants() -
         fn sweep_expired_reservations(&mut self, now_unix: u64) -> Result<usize, ExecutionError> {
             self.inner.sweep_expired_reservations(now_unix)
         }
-        fn commit_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
-            self.inner.commit_step_permit(key)
+        fn commit_step_permit(
+            &mut self,
+            key: &StepPermitReplayKey,
+            token: PermitReservationToken,
+            now_unix: u64,
+        ) -> Result<(), ExecutionError> {
+            self.inner.commit_step_permit(key, token, now_unix)
         }
         fn commit_step_permit_and_destructive_effect(
             &mut self,
             permit_key: &StepPermitReplayKey,
+            permit_token: PermitReservationToken,
             effect_key: &ActionEffectKey,
             lease_id: &str,
+            effect_token: PermitReservationToken,
+            now_unix: u64,
         ) -> Result<DestructiveEffectRecord, ExecutionError> {
-            self.inner
-                .commit_step_permit_and_destructive_effect(permit_key, effect_key, lease_id)
+            self.inner.commit_step_permit_and_destructive_effect(
+                permit_key,
+                permit_token,
+                effect_key,
+                lease_id,
+                effect_token,
+                now_unix,
+            )
         }
         fn release_step_permit_reservation(
             &mut self,
             key: &StepPermitReplayKey,
+            token: PermitReservationToken,
         ) -> Result<(), ExecutionError> {
-            self.inner.release_step_permit_reservation(key)
+            self.inner.release_step_permit_reservation(key, token)
         }
         fn is_step_permit_committed(
             &self,
@@ -30891,23 +31128,30 @@ fn durable_runtime_transitions_receipts_and_atomic_reconciliation_invariants() -
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
-        ) -> Result<(), ExecutionError> {
-            self.inner.reserve_destructive_effect(key, lease_id)
+            reserved_at_unix: u64,
+            expires_at_unix: u64,
+        ) -> Result<PermitReservationToken, ExecutionError> {
+            self.inner
+                .reserve_destructive_effect(key, lease_id, reserved_at_unix, expires_at_unix)
         }
         fn commit_destructive_effect(
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
+            token: PermitReservationToken,
+            now_unix: u64,
         ) -> Result<DestructiveEffectRecord, ExecutionError> {
-            self.inner.commit_destructive_effect(key, lease_id)
+            self.inner
+                .commit_destructive_effect(key, lease_id, token, now_unix)
         }
         fn release_destructive_effect_reservation(
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
+            token: PermitReservationToken,
         ) -> Result<(), ExecutionError> {
             self.inner
-                .release_destructive_effect_reservation(key, lease_id)
+                .release_destructive_effect_reservation(key, lease_id, token)
         }
         fn bind_destructive_runtime(
             &mut self,
@@ -32060,7 +32304,7 @@ fn transport_exception_store_cas_host_ipc_and_verifier_hardening_invariants() ->
             verified_wi,
             "host-kex-01",
             OperationStepKind::NonDestructive,
-            &make_snap_at(now).as_context(),
+            &mut dispatch_provider(make_snap_at(now).as_context()),
             q_replay,
             ledger,
         )?;
@@ -32372,8 +32616,7 @@ fn transport_exception_store_cas_host_ipc_and_verifier_hardening_invariants() ->
     ];
     for (idx, wk) in wrong_keys.iter_mut().enumerate() {
         wk.lease_id = format!("lease-mismatch-{idx}");
-        step_ledger.reserve_step_permit(wk)?;
-        step_ledger.commit_step_permit(wk)?;
+        commit_test_step_permit(&mut step_ledger, wk)?;
         assert!(matches!(
             step_ledger.record_finalized_receipt(wk, real_receipt.clone()),
             Err(ExecutionError::Validation(_))
@@ -32641,7 +32884,7 @@ fn hardening_rehydrate_lease_ipc_and_verifier_bindings() -> TestResult {
             verified,
             "host-hard-01",
             OperationStepKind::Destructive,
-            &d_ctx,
+            &mut dispatch_provider(d_ctx),
             &mut replay,
             &mut ledger,
         )?;
@@ -32750,7 +32993,7 @@ fn hardening_rehydrate_lease_ipc_and_verifier_bindings() -> TestResult {
             verified_pa,
             "host-hard-01",
             OperationStepKind::Destructive,
-            &d_ctx,
+            &mut dispatch_provider(d_ctx),
             &mut replay,
             &mut ledger,
         )?;
@@ -32793,8 +33036,7 @@ fn hardening_rehydrate_lease_ipc_and_verifier_bindings() -> TestResult {
             plan_digest: obs_plan_d,
             lease_id: String::from("lease-hard-obs"),
         };
-        ledger.reserve_step_permit(&obs_key)?;
-        ledger.commit_step_permit(&obs_key)?;
+        commit_test_step_permit(&mut ledger, &obs_key)?;
         let obs_draft = ExecutionRuntimeSnapshot {
             tenant_id: t.clone(),
             operation_id: String::from("op-hard-obs"),
@@ -32863,8 +33105,7 @@ fn hardening_rehydrate_lease_ipc_and_verifier_bindings() -> TestResult {
             lease_id: String::from("lease-hard-nowm"),
             ..obs_key.clone()
         };
-        ledger.reserve_step_permit(&no_wm_key)?;
-        ledger.commit_step_permit(&no_wm_key)?;
+        commit_test_step_permit(&mut ledger, &no_wm_key)?;
         assert!(matches!(
             ledger.record_finalized_receipt(&no_wm_key, receipt),
             Err(ExecutionError::Conflict(
@@ -33403,7 +33644,7 @@ fn hardening_rehydrate_lease_ipc_and_verifier_bindings() -> TestResult {
                 verified_wi,
                 "host-iv-01",
                 OperationStepKind::NonDestructive,
-                &dctx,
+                &mut dispatch_provider(dctx),
                 &mut quorum_replay,
                 &mut ledger,
             )?;
@@ -33787,7 +34028,7 @@ fn non_destructive_reconciliation_isolated_per_lease_and_attempt() -> TestResult
             verified,
             "host-nd-iso",
             OperationStepKind::NonDestructive,
-            &d_ctx,
+            &mut dispatch_provider(d_ctx),
             q_replay,
             ledger,
         )?)
@@ -34025,7 +34266,7 @@ fn public_runtime_verification_guards_and_receipt_digest_binding() -> TestResult
         verified,
         "host-vguard",
         OperationStepKind::NonDestructive,
-        &d_ctx,
+        &mut dispatch_provider(d_ctx),
         &mut q_replay,
         &mut ledger,
     )?;
@@ -34114,7 +34355,7 @@ fn public_runtime_verification_guards_and_receipt_digest_binding() -> TestResult
         d_verified,
         "host-vguard",
         OperationStepKind::Destructive,
-        &d_ctx,
+        &mut dispatch_provider(d_ctx),
         &mut q_replay,
         &mut ledger,
     )?;
@@ -34530,7 +34771,7 @@ fn connector_early_mismatch_aborts_unstarted_destructive_guard_safely() -> TestR
         verified,
         "host-early",
         OperationStepKind::Destructive,
-        &d_ctx,
+        &mut dispatch_provider(d_ctx),
         &mut q_replay,
         &mut ledger,
     )?;
@@ -34634,8 +34875,9 @@ fn connector_early_mismatch_aborts_unstarted_destructive_guard_safely() -> TestR
     assert!(rec.prestart_aborted_attempts.contains(&1));
 
     // Once execution_started is true on a destructive guard, abort_destructive_prestart refuses.
-    ledger.reserve_destructive_effect(&effect_key, "lease-early-2")?;
-    let _ = ledger.commit_destructive_effect(&effect_key, "lease-early-2")?;
+    let early_tok =
+        ledger.reserve_destructive_effect(&effect_key, "lease-early-2", now, now + 60)?;
+    let _ = ledger.commit_destructive_effect(&effect_key, "lease-early-2", early_tok, now)?;
     let _ = ledger.bind_destructive_runtime(&effect_key, "lease-early-2")?;
     ledger.mark_destructive_started(&effect_key, "lease-early-2", 2)?;
     assert!(matches!(
@@ -34745,7 +34987,7 @@ fn runtime_progress_watermark_history_digest_tampering_and_cas_guard() -> TestRe
         verified,
         "host-wm",
         OperationStepKind::NonDestructive,
-        &d_ctx,
+        &mut dispatch_provider(d_ctx),
         &mut q_replay,
         &mut ledger,
     )?;
@@ -34884,7 +35126,7 @@ fn operation_authorization_quorum_timestamp_and_owned_reservation_ttl_sweep() ->
         verified,
         "host-ttl",
         OperationStepKind::Destructive,
-        &d_ctx,
+        &mut dispatch_provider(d_ctx),
         &mut q_replay,
         &mut ledger,
     )?;
@@ -34960,8 +35202,8 @@ fn operation_authorization_quorum_timestamp_and_owned_reservation_ttl_sweep() ->
         reserved_at_unix: now,
         expires_at_unix: now + 600,
     };
-    ledger.reserve_step_permit_owned(&expired_key, exp_res.clone())?;
-    ledger.reserve_step_permit_owned(&fresh_key, fresh_res.clone())?;
+    let _ = ledger.reserve_step_permit_owned(&expired_key, exp_res.clone())?;
+    let _ = ledger.reserve_step_permit_owned(&fresh_key, fresh_res.clone())?;
     assert_eq!(
         ledger.get_step_permit_reservation(&expired_key)?,
         Some(exp_res)
@@ -34978,12 +35220,18 @@ fn operation_authorization_quorum_timestamp_and_owned_reservation_ttl_sweep() ->
         target_id: String::from("host-ttl"),
         plan_digest: plan_d,
     };
-    ledger.reserve_destructive_effect(&paired_effect_key, "lease-ttl-expired")?;
+    let _ = ledger.reserve_destructive_effect(
+        &paired_effect_key,
+        "lease-ttl-expired",
+        now,
+        now + 60,
+    )?;
 
-    // Sweeping at now + 60 reclaims only the expired reservation and its paired uncommitted
-    // destructive reservation, leaving fresh reservations and committed permits/guards untouched.
+    // Sweeping at now + 60 reclaims both the expired step-permit reservation and the expired
+    // paired uncommitted destructive reservation (2 total removed), leaving fresh reservations and
+    // committed permits/guards untouched.
     let swept = ledger.sweep_expired_reservations(now + 60)?;
-    assert_eq!(swept, 1);
+    assert_eq!(swept, 2);
     assert_eq!(ledger.get_step_permit_reservation(&expired_key)?, None);
     assert_eq!(
         ledger.get_step_permit_reservation(&fresh_key)?,
@@ -34991,7 +35239,12 @@ fn operation_authorization_quorum_timestamp_and_owned_reservation_ttl_sweep() ->
     );
 
     // Paired uncommitted destructive reservation was released, so a fresh lease can now reserve it.
-    ledger.reserve_destructive_effect(&paired_effect_key, "lease-ttl-fresh")?;
+    let _ = ledger.reserve_destructive_effect(
+        &paired_effect_key,
+        "lease-ttl-fresh",
+        now + 60,
+        now + 660,
+    )?;
 
     // Committed permit and committed destructive guard from earlier remain intact.
     let committed_step_key = StepPermitReplayKey {
@@ -35114,7 +35367,7 @@ fn rehydrate_non_destructive_reconciliation_and_direct_ledger_guards() -> TestRe
         verified,
         "host-nd-rehyd",
         OperationStepKind::NonDestructive,
-        &d_ctx,
+        &mut dispatch_provider(d_ctx),
         &mut q_replay,
         &mut ledger,
     )?;
@@ -35305,17 +35558,11 @@ fn rehydrate_non_destructive_reconciliation_and_direct_ledger_guards() -> TestRe
         ) -> Result<(), ExecutionError> {
             Err(ExecutionError::Conflict("read-only"))
         }
-        fn reserve_step_permit(
-            &mut self,
-            _key: &StepPermitReplayKey,
-        ) -> Result<(), ExecutionError> {
-            Err(ExecutionError::Conflict("read-only"))
-        }
         fn reserve_step_permit_owned(
             &mut self,
             _key: &StepPermitReplayKey,
             _reservation: StepPermitReservation,
-        ) -> Result<(), ExecutionError> {
+        ) -> Result<PermitReservationToken, ExecutionError> {
             Err(ExecutionError::Conflict("read-only"))
         }
         fn get_step_permit_reservation(
@@ -35327,20 +35574,29 @@ fn rehydrate_non_destructive_reconciliation_and_direct_ledger_guards() -> TestRe
         fn sweep_expired_reservations(&mut self, _now_unix: u64) -> Result<usize, ExecutionError> {
             Err(ExecutionError::Conflict("read-only"))
         }
-        fn commit_step_permit(&mut self, _key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
+        fn commit_step_permit(
+            &mut self,
+            _key: &StepPermitReplayKey,
+            _token: PermitReservationToken,
+            _now_unix: u64,
+        ) -> Result<(), ExecutionError> {
             Err(ExecutionError::Conflict("read-only"))
         }
         fn commit_step_permit_and_destructive_effect(
             &mut self,
             _permit_key: &StepPermitReplayKey,
+            _permit_token: PermitReservationToken,
             _effect_key: &ActionEffectKey,
             _lease_id: &str,
+            _effect_token: PermitReservationToken,
+            _now_unix: u64,
         ) -> Result<DestructiveEffectRecord, ExecutionError> {
             Err(ExecutionError::Conflict("read-only"))
         }
         fn release_step_permit_reservation(
             &mut self,
             _key: &StepPermitReplayKey,
+            _token: PermitReservationToken,
         ) -> Result<(), ExecutionError> {
             Err(ExecutionError::Conflict("read-only"))
         }
@@ -35360,13 +35616,17 @@ fn rehydrate_non_destructive_reconciliation_and_direct_ledger_guards() -> TestRe
             &mut self,
             _key: &ActionEffectKey,
             _lease_id: &str,
-        ) -> Result<(), ExecutionError> {
+            _reserved_at_unix: u64,
+            _expires_at_unix: u64,
+        ) -> Result<PermitReservationToken, ExecutionError> {
             Err(ExecutionError::Conflict("read-only"))
         }
         fn commit_destructive_effect(
             &mut self,
             _key: &ActionEffectKey,
             _lease_id: &str,
+            _token: PermitReservationToken,
+            _now_unix: u64,
         ) -> Result<DestructiveEffectRecord, ExecutionError> {
             Err(ExecutionError::Conflict("read-only"))
         }
@@ -35374,6 +35634,7 @@ fn rehydrate_non_destructive_reconciliation_and_direct_ledger_guards() -> TestRe
             &mut self,
             _key: &ActionEffectKey,
             _lease_id: &str,
+            _token: PermitReservationToken,
         ) -> Result<(), ExecutionError> {
             Err(ExecutionError::Conflict("read-only"))
         }
@@ -35589,7 +35850,7 @@ fn rehydrate_non_destructive_reconciliation_and_direct_ledger_guards() -> TestRe
         verified_q,
         "host-q-01",
         OperationStepKind::Destructive,
-        &d_ctx,
+        &mut dispatch_provider(d_ctx),
         &mut q_replay_a,
         &mut q_ledger,
     )?;
@@ -35678,7 +35939,7 @@ fn rehydrate_non_destructive_reconciliation_and_direct_ledger_guards() -> TestRe
             verified_q2,
             "host-q-01",
             OperationStepKind::Destructive,
-            &d_ctx,
+            &mut dispatch_provider(d_ctx),
             &mut empty_q_replay,
             &mut q_ledger,
         ),
@@ -35715,14 +35976,11 @@ fn rehydrate_non_destructive_reconciliation_and_direct_ledger_guards() -> TestRe
             self.inner
                 .finalize_operation_authorization(key, quorum_consumed_at_unix)
         }
-        fn reserve_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
-            self.inner.reserve_step_permit(key)
-        }
         fn reserve_step_permit_owned(
             &mut self,
             key: &StepPermitReplayKey,
             reservation: StepPermitReservation,
-        ) -> Result<(), ExecutionError> {
+        ) -> Result<PermitReservationToken, ExecutionError> {
             self.inner.reserve_step_permit_owned(key, reservation)
         }
         fn get_step_permit_reservation(
@@ -35734,23 +35992,38 @@ fn rehydrate_non_destructive_reconciliation_and_direct_ledger_guards() -> TestRe
         fn sweep_expired_reservations(&mut self, now_unix: u64) -> Result<usize, ExecutionError> {
             self.inner.sweep_expired_reservations(now_unix)
         }
-        fn commit_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
-            self.inner.commit_step_permit(key)
+        fn commit_step_permit(
+            &mut self,
+            key: &StepPermitReplayKey,
+            token: PermitReservationToken,
+            now_unix: u64,
+        ) -> Result<(), ExecutionError> {
+            self.inner.commit_step_permit(key, token, now_unix)
         }
         fn commit_step_permit_and_destructive_effect(
             &mut self,
             permit_key: &StepPermitReplayKey,
+            permit_token: PermitReservationToken,
             effect_key: &ActionEffectKey,
             lease_id: &str,
+            effect_token: PermitReservationToken,
+            now_unix: u64,
         ) -> Result<DestructiveEffectRecord, ExecutionError> {
-            self.inner
-                .commit_step_permit_and_destructive_effect(permit_key, effect_key, lease_id)
+            self.inner.commit_step_permit_and_destructive_effect(
+                permit_key,
+                permit_token,
+                effect_key,
+                lease_id,
+                effect_token,
+                now_unix,
+            )
         }
         fn release_step_permit_reservation(
             &mut self,
             key: &StepPermitReplayKey,
+            token: PermitReservationToken,
         ) -> Result<(), ExecutionError> {
-            self.inner.release_step_permit_reservation(key)
+            self.inner.release_step_permit_reservation(key, token)
         }
         fn is_step_permit_committed(
             &self,
@@ -35768,23 +36041,30 @@ fn rehydrate_non_destructive_reconciliation_and_direct_ledger_guards() -> TestRe
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
-        ) -> Result<(), ExecutionError> {
-            self.inner.reserve_destructive_effect(key, lease_id)
+            reserved_at_unix: u64,
+            expires_at_unix: u64,
+        ) -> Result<PermitReservationToken, ExecutionError> {
+            self.inner
+                .reserve_destructive_effect(key, lease_id, reserved_at_unix, expires_at_unix)
         }
         fn commit_destructive_effect(
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
+            token: PermitReservationToken,
+            now_unix: u64,
         ) -> Result<DestructiveEffectRecord, ExecutionError> {
-            self.inner.commit_destructive_effect(key, lease_id)
+            self.inner
+                .commit_destructive_effect(key, lease_id, token, now_unix)
         }
         fn release_destructive_effect_reservation(
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
+            token: PermitReservationToken,
         ) -> Result<(), ExecutionError> {
             self.inner
-                .release_destructive_effect_reservation(key, lease_id)
+                .release_destructive_effect_reservation(key, lease_id, token)
         }
         fn bind_destructive_runtime(
             &mut self,
@@ -35901,7 +36181,7 @@ fn rehydrate_non_destructive_reconciliation_and_direct_ledger_guards() -> TestRe
             verified_q3,
             "host-q-01",
             OperationStepKind::Destructive,
-            &d_ctx,
+            &mut dispatch_provider(d_ctx),
             &mut q_replay_a,
             &mut stripped_ledger,
         ),
@@ -36365,7 +36645,7 @@ fn exception_epoch_floors_and_independent_verifier_domain_isolation() -> TestRes
             verified,
             "host-epoch-01",
             OperationStepKind::NonDestructive,
-            &d_ctx,
+            &mut dispatch_provider(d_ctx),
             replay_store,
             permit_ledger,
         )?;
@@ -36967,14 +37247,11 @@ fn durable_reboot_resume_and_poststart_ledger_fault_containment() -> TestResult 
             self.inner
                 .finalize_operation_authorization(key, quorum_consumed_at_unix)
         }
-        fn reserve_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
-            self.inner.reserve_step_permit(key)
-        }
         fn reserve_step_permit_owned(
             &mut self,
             key: &StepPermitReplayKey,
             reservation: StepPermitReservation,
-        ) -> Result<(), ExecutionError> {
+        ) -> Result<PermitReservationToken, ExecutionError> {
             self.inner.reserve_step_permit_owned(key, reservation)
         }
         fn get_step_permit_reservation(
@@ -36986,14 +37263,20 @@ fn durable_reboot_resume_and_poststart_ledger_fault_containment() -> TestResult 
         fn sweep_expired_reservations(&mut self, now_unix: u64) -> Result<usize, ExecutionError> {
             self.inner.sweep_expired_reservations(now_unix)
         }
-        fn commit_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
-            self.inner.commit_step_permit(key)
+        fn commit_step_permit(
+            &mut self,
+            key: &StepPermitReplayKey,
+            token: PermitReservationToken,
+            now_unix: u64,
+        ) -> Result<(), ExecutionError> {
+            self.inner.commit_step_permit(key, token, now_unix)
         }
         fn release_step_permit_reservation(
             &mut self,
             key: &StepPermitReplayKey,
+            token: PermitReservationToken,
         ) -> Result<(), ExecutionError> {
-            self.inner.release_step_permit_reservation(key)
+            self.inner.release_step_permit_reservation(key, token)
         }
         fn is_step_permit_committed(
             &self,
@@ -37020,32 +37303,48 @@ fn durable_reboot_resume_and_poststart_ledger_fault_containment() -> TestResult 
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
-        ) -> Result<(), ExecutionError> {
-            self.inner.reserve_destructive_effect(key, lease_id)
+            reserved_at_unix: u64,
+            expires_at_unix: u64,
+        ) -> Result<PermitReservationToken, ExecutionError> {
+            self.inner
+                .reserve_destructive_effect(key, lease_id, reserved_at_unix, expires_at_unix)
         }
         fn commit_destructive_effect(
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
+            token: PermitReservationToken,
+            now_unix: u64,
         ) -> Result<DestructiveEffectRecord, ExecutionError> {
-            self.inner.commit_destructive_effect(key, lease_id)
+            self.inner
+                .commit_destructive_effect(key, lease_id, token, now_unix)
         }
         fn commit_step_permit_and_destructive_effect(
             &mut self,
             permit_key: &StepPermitReplayKey,
+            permit_token: PermitReservationToken,
             effect_key: &ActionEffectKey,
             lease_id: &str,
+            effect_token: PermitReservationToken,
+            now_unix: u64,
         ) -> Result<DestructiveEffectRecord, ExecutionError> {
-            self.inner
-                .commit_step_permit_and_destructive_effect(permit_key, effect_key, lease_id)
+            self.inner.commit_step_permit_and_destructive_effect(
+                permit_key,
+                permit_token,
+                effect_key,
+                lease_id,
+                effect_token,
+                now_unix,
+            )
         }
         fn release_destructive_effect_reservation(
             &mut self,
             key: &ActionEffectKey,
             lease_id: &str,
+            token: PermitReservationToken,
         ) -> Result<(), ExecutionError> {
             self.inner
-                .release_destructive_effect_reservation(key, lease_id)
+                .release_destructive_effect_reservation(key, lease_id, token)
         }
         fn bind_destructive_runtime(
             &mut self,
@@ -37271,7 +37570,7 @@ fn durable_reboot_resume_and_poststart_ledger_fault_containment() -> TestResult 
             verified,
             "host-reb-01",
             OperationStepKind::Destructive,
-            &ok_snap.as_context(),
+            &mut dispatch_provider(ok_snap.as_context()),
             replay_store,
             permit_ledger,
         )?;
@@ -38387,7 +38686,7 @@ fn durable_reboot_resume_and_poststart_ledger_fault_containment() -> TestResult 
             verified,
             "host-reb-01",
             OperationStepKind::NonDestructive,
-            &ok_snap.as_context(),
+            &mut dispatch_provider(ok_snap.as_context()),
             replay_store,
             permit_ledger,
         )?;
@@ -39821,7 +40120,7 @@ fn security_hardening_regression_invariants() -> TestResult {
             verified,
             "host-epoch-01",
             OperationStepKind::NonDestructive,
-            &d_ctx,
+            &mut dispatch_provider(d_ctx),
             &mut replay,
             &mut ledger,
         )?;
@@ -40056,7 +40355,7 @@ fn security_hardening_regression_invariants() -> TestResult {
         hi_verified,
         "host-hi-01",
         OperationStepKind::NonDestructive,
-        &hi_d_ctx,
+        &mut dispatch_provider(hi_d_ctx),
         &mut hi_replay,
         &mut hi_ledger,
     )?;
@@ -40147,7 +40446,7 @@ fn security_hardening_regression_invariants() -> TestResult {
             hi_verified_2,
             "host-hi-01",
             OperationStepKind::NonDestructive,
-            &hi_d_ctx,
+            &mut dispatch_provider(hi_d_ctx),
             &mut hi_replay,
             &mut hi_ledger,
         ),
@@ -40309,6 +40608,683 @@ fn host_step_commitment_canonical_computation_and_work_item_projection() -> Test
             "malformed host_step_commitment must fail closed with Validation"
         );
     }
+
+    Ok(())
+}
+
+#[test]
+fn permit_ledger_reservation_token_fencing_expiry_and_sweep() -> TestResult {
+    let t = tenant_a()?;
+    let plan_d = digest_of(b"fencing-plan")?;
+    let now = 1_700_500_000_u64;
+    let mut ledger = InMemoryExecutionPermitLedger::new();
+
+    // 1. Step permit: expiry rejection at boundary (`==`) and past (`>`), self-release of own
+    //    expired reservation, sweep + replacement, and fencing stale release/commit by token.
+    let step_key = StepPermitReplayKey {
+        tenant_id: t.clone(),
+        operation_id: String::from("op-fence"),
+        step_id: String::from("s-fence"),
+        target_id: String::from("host-fence"),
+        plan_digest: plan_d,
+        lease_id: String::from("lease-fence-1"),
+    };
+    let res_a = StepPermitReservation {
+        owner_executor_id: String::from("exec-a"),
+        reserved_at_unix: now,
+        expires_at_unix: now + 30,
+    };
+    let tok_a = ledger.reserve_step_permit_owned(&step_key, res_a.clone())?;
+    assert!(tok_a.generation() >= 1);
+    assert_eq!(
+        ledger.get_step_permit_reservation(&step_key)?,
+        Some(res_a.clone())
+    );
+
+    // Expired commit at exact boundary and past expiry fails closed without mutating reservation.
+    assert!(matches!(
+        ledger.commit_step_permit(&step_key, tok_a, now + 30),
+        Err(ExecutionError::Conflict(_))
+    ));
+    assert!(matches!(
+        ledger.commit_step_permit(&step_key, tok_a, now + 31),
+        Err(ExecutionError::Conflict(_))
+    ));
+    assert_eq!(ledger.get_step_permit_reservation(&step_key)?, Some(res_a));
+    assert!(!ledger.is_step_permit_committed(&step_key)?);
+
+    // Caller may clean up its own expired reservation using its matching token.
+    ledger.release_step_permit_reservation(&step_key, tok_a)?;
+    assert_eq!(ledger.get_step_permit_reservation(&step_key)?, None);
+
+    // Reserve -> expire -> sweep -> replace with a new attempt.
+    let res_b = StepPermitReservation {
+        owner_executor_id: String::from("exec-b"),
+        reserved_at_unix: now + 31,
+        expires_at_unix: now + 60,
+    };
+    let tok_b = ledger.reserve_step_permit_owned(&step_key, res_b)?;
+    assert!(tok_b.generation() > tok_a.generation());
+    assert_eq!(ledger.sweep_expired_reservations(now + 59)?, 0);
+    assert_eq!(ledger.sweep_expired_reservations(now + 60)?, 1);
+    assert_eq!(ledger.get_step_permit_reservation(&step_key)?, None);
+
+    let res_c = StepPermitReservation {
+        owner_executor_id: String::from("exec-c"),
+        reserved_at_unix: now + 60,
+        expires_at_unix: now + 120,
+    };
+    let tok_c = ledger.reserve_step_permit_owned(&step_key, res_c.clone())?;
+    assert!(tok_c.generation() > tok_b.generation());
+
+    // Stale release with old token does NOT disturb replacement reservation.
+    ledger.release_step_permit_reservation(&step_key, tok_b)?;
+    assert_eq!(
+        ledger.get_step_permit_reservation(&step_key)?,
+        Some(res_c.clone())
+    );
+    // Stale commit with old token fails closed and leaves replacement reservation intact.
+    assert!(matches!(
+        ledger.commit_step_permit(&step_key, tok_b, now + 61),
+        Err(ExecutionError::Conflict(_))
+    ));
+    assert_eq!(ledger.get_step_permit_reservation(&step_key)?, Some(res_c));
+    assert!(!ledger.is_step_permit_committed(&step_key)?);
+
+    // Replacement token commits cleanly, and subsequent stale release never uncommits it.
+    ledger.commit_step_permit(&step_key, tok_c, now + 119)?;
+    assert!(ledger.is_step_permit_committed(&step_key)?);
+    ledger.release_step_permit_reservation(&step_key, tok_c)?;
+    assert!(ledger.is_step_permit_committed(&step_key)?);
+
+    // 2. Destructive effect: non-positive TTL rejected, expiry enforcement, standalone sweep,
+    //    replacement under the SAME lease_id fenced by unique monotonic token.
+    let eff_key = ActionEffectKey {
+        tenant_id: t.clone(),
+        operation_id: String::from("op-fence-eff"),
+        action_id: String::from("s-fence-eff"),
+        target_id: String::from("host-fence"),
+        plan_digest: plan_d,
+    };
+    assert!(matches!(
+        ledger.reserve_destructive_effect(&eff_key, "lease-eff", now, now),
+        Err(ExecutionError::Validation(_))
+    ));
+    assert!(matches!(
+        ledger.reserve_destructive_effect(&eff_key, "lease-eff", now + 10, now),
+        Err(ExecutionError::Validation(_))
+    ));
+
+    let eff_tok_1 = ledger.reserve_destructive_effect(&eff_key, "lease-eff", now, now + 20)?;
+    assert!(matches!(
+        ledger.commit_destructive_effect(&eff_key, "lease-eff", eff_tok_1, now + 20),
+        Err(ExecutionError::Conflict(_))
+    ));
+    assert!(matches!(
+        ledger.commit_destructive_effect(&eff_key, "lease-eff", eff_tok_1, now + 25),
+        Err(ExecutionError::Conflict(_))
+    ));
+    assert!(ledger.get_destructive_effect(&eff_key)?.is_none());
+
+    // Own expired destructive reservation can be released by its holder.
+    ledger.release_destructive_effect_reservation(&eff_key, "lease-eff", eff_tok_1)?;
+
+    // Standalone destructive reservation expires and is reclaimed by sweep_expired_reservations.
+    let eff_tok_2 = ledger.reserve_destructive_effect(&eff_key, "lease-eff", now + 25, now + 45)?;
+    assert_eq!(ledger.sweep_expired_reservations(now + 44)?, 0);
+    assert_eq!(ledger.sweep_expired_reservations(now + 45)?, 1);
+
+    // Replacement with the SAME lease_id receives a distinct token; stale release/commit fail to
+    // disturb it.
+    let eff_tok_3 = ledger.reserve_destructive_effect(&eff_key, "lease-eff", now + 45, now + 90)?;
+    assert!(eff_tok_3.generation() > eff_tok_2.generation());
+    ledger.release_destructive_effect_reservation(&eff_key, "lease-eff", eff_tok_2)?;
+    assert!(matches!(
+        ledger.commit_destructive_effect(&eff_key, "lease-eff", eff_tok_2, now + 50),
+        Err(ExecutionError::Conflict(_))
+    ));
+    let committed_eff =
+        ledger.commit_destructive_effect(&eff_key, "lease-eff", eff_tok_3, now + 89)?;
+    assert_eq!(committed_eff.active_lease_id, "lease-eff");
+    ledger.release_destructive_effect_reservation(&eff_key, "lease-eff", eff_tok_3)?;
+    assert!(ledger.get_destructive_effect(&eff_key)?.is_some());
+
+    // 3. Atomic paired commit: any stale or expired token on EITHER side leaves BOTH reservations
+    //    uncommitted and intact; sweeping an expired step permit does NOT evict an unexpired
+    //    destructive-effect reservation with a longer TTL.
+    let paired_step_key = StepPermitReplayKey {
+        tenant_id: t.clone(),
+        operation_id: String::from("op-fence-pair"),
+        step_id: String::from("s-fence-pair"),
+        target_id: String::from("host-fence"),
+        plan_digest: plan_d,
+        lease_id: String::from("lease-pair-1"),
+    };
+    let paired_eff_key = ActionEffectKey {
+        tenant_id: t,
+        operation_id: String::from("op-fence-pair"),
+        action_id: String::from("s-fence-pair"),
+        target_id: String::from("host-fence"),
+        plan_digest: plan_d,
+    };
+    let pair_step_tok = ledger.reserve_step_permit_owned(
+        &paired_step_key,
+        StepPermitReservation {
+            owner_executor_id: String::from("exec-pair"),
+            reserved_at_unix: now,
+            expires_at_unix: now + 30,
+        },
+    )?;
+    let pair_eff_tok =
+        ledger.reserve_destructive_effect(&paired_eff_key, "lease-pair-1", now, now + 60)?;
+
+    // Wrong permit token or wrong effect token leaves both uncommitted and reserved.
+    assert!(matches!(
+        ledger.commit_step_permit_and_destructive_effect(
+            &paired_step_key,
+            tok_c,
+            &paired_eff_key,
+            "lease-pair-1",
+            pair_eff_tok,
+            now + 10,
+        ),
+        Err(ExecutionError::Conflict(_))
+    ));
+    assert!(matches!(
+        ledger.commit_step_permit_and_destructive_effect(
+            &paired_step_key,
+            pair_step_tok,
+            &paired_eff_key,
+            "lease-pair-1",
+            eff_tok_3,
+            now + 10,
+        ),
+        Err(ExecutionError::Conflict(_))
+    ));
+    // Expired step permit (at now + 30) rejects paired commit without mutating either side.
+    assert!(matches!(
+        ledger.commit_step_permit_and_destructive_effect(
+            &paired_step_key,
+            pair_step_tok,
+            &paired_eff_key,
+            "lease-pair-1",
+            pair_eff_tok,
+            now + 30,
+        ),
+        Err(ExecutionError::Conflict(_))
+    ));
+    assert!(!ledger.is_step_permit_committed(&paired_step_key)?);
+    assert!(ledger.get_destructive_effect(&paired_eff_key)?.is_none());
+
+    // Sweeping at now + 30 evicts ONLY the expired step permit, NOT the unexpired destructive
+    // reservation (which expires at now + 60).
+    assert_eq!(ledger.sweep_expired_reservations(now + 30)?, 1);
+    assert_eq!(ledger.get_step_permit_reservation(&paired_step_key)?, None);
+    assert!(matches!(
+        ledger.reserve_destructive_effect(&paired_eff_key, "lease-pair-other", now + 31, now + 90),
+        Err(ExecutionError::Conflict(_))
+    ));
+
+    // Re-reserve step permit with longer TTL; at now + 60 the destructive reservation is expired so
+    // paired commit fails closed and leaves both uncommitted.
+    let pair_step_tok_2 = ledger.reserve_step_permit_owned(
+        &paired_step_key,
+        StepPermitReservation {
+            owner_executor_id: String::from("exec-pair"),
+            reserved_at_unix: now + 31,
+            expires_at_unix: now + 120,
+        },
+    )?;
+    assert!(matches!(
+        ledger.commit_step_permit_and_destructive_effect(
+            &paired_step_key,
+            pair_step_tok_2,
+            &paired_eff_key,
+            "lease-pair-1",
+            pair_eff_tok,
+            now + 60,
+        ),
+        Err(ExecutionError::Conflict(_))
+    ));
+    assert!(!ledger.is_step_permit_committed(&paired_step_key)?);
+    assert!(ledger.get_destructive_effect(&paired_eff_key)?.is_none());
+
+    // Sweep at now + 60 reclaims the expired standalone destructive reservation, allowing a fresh
+    // destructive reservation + atomic paired commit.
+    assert_eq!(ledger.sweep_expired_reservations(now + 60)?, 1);
+    let pair_eff_tok_2 =
+        ledger.reserve_destructive_effect(&paired_eff_key, "lease-pair-1", now + 60, now + 120)?;
+    let pair_rec = ledger.commit_step_permit_and_destructive_effect(
+        &paired_step_key,
+        pair_step_tok_2,
+        &paired_eff_key,
+        "lease-pair-1",
+        pair_eff_tok_2,
+        now + 119,
+    )?;
+    assert_eq!(pair_rec.active_lease_id, "lease-pair-1");
+    assert!(ledger.is_step_permit_committed(&paired_step_key)?);
+    assert!(ledger.get_destructive_effect(&paired_eff_key)?.is_some());
+
+    Ok(())
+}
+
+#[test]
+fn consume_for_step_enforces_fresh_commit_time_expiry_and_horizon_gates() -> TestResult {
+    struct TwoSampleProvider {
+        first: DispatchHorizonSnapshot,
+        second: DispatchHorizonSnapshot,
+        calls: usize,
+    }
+    impl DispatchContextProvider for TwoSampleProvider {
+        fn sample_dispatch_context(&mut self) -> Result<DispatchHorizonSnapshot, ExecutionError> {
+            self.calls += 1;
+            if self.calls == 1 {
+                Ok(self.first.clone())
+            } else {
+                Ok(self.second.clone())
+            }
+        }
+    }
+
+    let t = tenant_a()?;
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let now = 1_700_000_500_u64;
+    let (trusted, signing) = make_delivery_keys(suite);
+    let qenv = make_quorum_env(&t, suite)?;
+    let avail_caps = cap_set(&["pkg-apply", "exec.ssh"]);
+
+    let base_snap = |ts: u64, verdict: SafetyGateVerdict| DispatchHorizonSnapshot {
+        local_executor_id: String::from("exec-clock"),
+        now_unix: ts,
+        clock_uncertainty_secs: 5,
+        offline: false,
+        offline_elapsed_secs: 0,
+        external_horizon_unix: None,
+        min_campaign_epoch: 1,
+        min_recovery_generation: 0,
+        min_epochs: zero_epoch_floors(),
+        max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+        safety_verdict: verdict,
+    };
+
+    let make_non_destructive = |op_id: &str,
+                                lease_id: &str|
+     -> Result<
+        (munio_execution::work_item::VerifiedWorkItem, Sha512Digest),
+        Box<dyn std::error::Error>,
+    > {
+        let caps = cap_set(&["exec.ssh"]);
+        let plan = sample_plan_for(&t, "s-1", "host-clock", ActionKind::Observe)?;
+        let plan_d = try_sha512(plan.canonical_bytes())?;
+        let lease = ExecutionLease::new(
+            String::from(lease_id),
+            t.clone(),
+            String::from(op_id),
+            String::from("s-1"),
+            String::from("exec-clock"),
+            LeaseEpochState {
+                campaign_epoch: 1,
+                recovery_generation: 0,
+                window: LeaseWindow {
+                    issued_at_unix: now - 100,
+                    expires_at_unix: now + 3_600,
+                    max_duration_secs: 7_200,
+                },
+            },
+            600,
+            false,
+        )?;
+        let deliv = sign_delivery_for_work_item(
+            "host-clock",
+            ImpactClass::Observe,
+            plan_d,
+            &lease,
+            &caps,
+            None,
+            suite,
+            &signing,
+        )?;
+        let wi = WorkItem {
+            tenant_id: t.clone(),
+            operation_id: String::from(op_id),
+            step_id: String::from("s-1"),
+            target_id: String::from("host-clock"),
+            impact_class: ImpactClass::Observe,
+            payload: WorkItemPayload::Clear {
+                compiled_plan: plan,
+            },
+            lease,
+            required_capabilities: caps,
+            delivery_envelope: deliv,
+        };
+        let wi_ctx = WorkItemVerificationContext {
+            local_executor_id: "exec-clock",
+            available_capabilities: &avail_caps,
+            impact_classifier: &ConservativeImpactClassifier,
+            crypto_profile: CryptoProfile::HybridDefenseInDepth,
+            expected_delivery_suite: suite,
+            profile_epoch: 0,
+            profile_selection: None,
+            profile_exception: None,
+            expected_trust_root: None,
+            observed_assurance_label: None,
+            delivery_trusted_keys: &trusted,
+            signature_verifier: &TestVerifier,
+            now_unix: now,
+            clock_uncertainty_secs: 5,
+            offline: false,
+            offline_elapsed_secs: 0,
+            external_horizon_unix: None,
+            min_campaign_epoch: 1,
+            min_recovery_generation: 0,
+            max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+            safety_verdict: SafetyGateVerdict::Allow,
+            quorum_bundle: None,
+        };
+        Ok((verify_work_item(&wi, &wi_ctx)?, plan_d))
+    };
+
+    // 1. Non-destructive path: advancing injected clock past reservation TTL before commit rejects
+    // with ExecutionError::Conflict, leaves permit uncommitted, and cleans up the reservation.
+    let mut q_replay = ReplayGuard::new();
+    let mut ledger = InMemoryExecutionPermitLedger::new();
+    let (nd_exp, nd_plan_d) = make_non_destructive("op-clk-nd-exp", "lease-clk-nd-1")?;
+    let mut expired_provider = TwoSampleProvider {
+        first: base_snap(now, SafetyGateVerdict::Allow),
+        second: base_snap(
+            now + DEFAULT_STEP_PERMIT_RESERVATION_TTL_SECS,
+            SafetyGateVerdict::Allow,
+        ),
+        calls: 0,
+    };
+    assert!(matches!(
+        ConsumedExecutionPermit::consume_for_step(
+            nd_exp,
+            "host-clock",
+            OperationStepKind::NonDestructive,
+            &mut expired_provider,
+            &mut q_replay,
+            &mut ledger,
+        ),
+        Err(ExecutionError::Conflict(_))
+    ));
+    assert_eq!(expired_provider.calls, 2);
+    let nd_exp_key = StepPermitReplayKey {
+        tenant_id: t.clone(),
+        operation_id: String::from("op-clk-nd-exp"),
+        step_id: String::from("s-1"),
+        target_id: String::from("host-clock"),
+        plan_digest: nd_plan_d,
+        lease_id: String::from("lease-clk-nd-1"),
+    };
+    assert!(!ledger.is_step_permit_committed(&nd_exp_key)?);
+    assert_eq!(ledger.get_step_permit_reservation(&nd_exp_key)?, None);
+
+    // 2. Clock regression between reservation and commit fails closed with SafetyUnknown and
+    // cleans up the uncommitted reservation.
+    let (nd_reg, nd_reg_plan_d) = make_non_destructive("op-clk-nd-reg", "lease-clk-nd-2")?;
+    let mut regress_provider = TwoSampleProvider {
+        first: base_snap(now, SafetyGateVerdict::Allow),
+        second: base_snap(now - 1, SafetyGateVerdict::Allow),
+        calls: 0,
+    };
+    assert!(matches!(
+        ConsumedExecutionPermit::consume_for_step(
+            nd_reg,
+            "host-clock",
+            OperationStepKind::NonDestructive,
+            &mut regress_provider,
+            &mut q_replay,
+            &mut ledger,
+        ),
+        Err(ExecutionError::SafetyUnknown(_))
+    ));
+    let nd_reg_key = StepPermitReplayKey {
+        tenant_id: t.clone(),
+        operation_id: String::from("op-clk-nd-reg"),
+        step_id: String::from("s-1"),
+        target_id: String::from("host-clock"),
+        plan_digest: nd_reg_plan_d,
+        lease_id: String::from("lease-clk-nd-2"),
+    };
+    assert!(!ledger.is_step_permit_committed(&nd_reg_key)?);
+    assert_eq!(ledger.get_step_permit_reservation(&nd_reg_key)?, None);
+
+    // 3. Safety gate turning Blocked before commit fails closed with SafetyBlocked and cleans up.
+    let (nd_blk, nd_blk_plan_d) = make_non_destructive("op-clk-nd-blk", "lease-clk-nd-3")?;
+    let mut blocked_provider = TwoSampleProvider {
+        first: base_snap(now, SafetyGateVerdict::Allow),
+        second: base_snap(now + 10, SafetyGateVerdict::Blocked("e-stop")),
+        calls: 0,
+    };
+    assert!(matches!(
+        ConsumedExecutionPermit::consume_for_step(
+            nd_blk,
+            "host-clock",
+            OperationStepKind::NonDestructive,
+            &mut blocked_provider,
+            &mut q_replay,
+            &mut ledger,
+        ),
+        Err(ExecutionError::SafetyBlocked("e-stop"))
+    ));
+    let nd_blk_key = StepPermitReplayKey {
+        tenant_id: t.clone(),
+        operation_id: String::from("op-clk-nd-blk"),
+        step_id: String::from("s-1"),
+        target_id: String::from("host-clock"),
+        plan_digest: nd_blk_plan_d,
+        lease_id: String::from("lease-clk-nd-3"),
+    };
+    assert!(!ledger.is_step_permit_committed(&nd_blk_key)?);
+    assert_eq!(ledger.get_step_permit_reservation(&nd_blk_key)?, None);
+
+    // 4. Modest forward clock progress strictly inside reservation TTL succeeds.
+    let (nd_ok, nd_ok_plan_d) = make_non_destructive("op-clk-nd-ok", "lease-clk-nd-4")?;
+    let mut ok_provider = TwoSampleProvider {
+        first: base_snap(now, SafetyGateVerdict::Allow),
+        second: base_snap(now + 1, SafetyGateVerdict::Allow),
+        calls: 0,
+    };
+    let _ = ConsumedExecutionPermit::consume_for_step(
+        nd_ok,
+        "host-clock",
+        OperationStepKind::NonDestructive,
+        &mut ok_provider,
+        &mut q_replay,
+        &mut ledger,
+    )?;
+    let nd_ok_key = StepPermitReplayKey {
+        tenant_id: t.clone(),
+        operation_id: String::from("op-clk-nd-ok"),
+        step_id: String::from("s-1"),
+        target_id: String::from("host-clock"),
+        plan_digest: nd_ok_plan_d,
+        lease_id: String::from("lease-clk-nd-4"),
+    };
+    assert!(ledger.is_step_permit_committed(&nd_ok_key)?);
+
+    // 5. Destructive path: advancing injected clock past reservation TTL after quorum consumption
+    // rejects paired commit with ExecutionError::Conflict, leaves both permit and destructive
+    // guard uncommitted, and releases both expired reservations cleanly.
+    let req_caps = cap_set(&["pkg-apply"]);
+    let dest_plan = sample_plan_for(&t, "s-1", "host-clock", ActionKind::Converge)?;
+    let dest_plan_d = try_sha512(dest_plan.canonical_bytes())?;
+    let dest_lease = ExecutionLease::new(
+        String::from("lease-clk-dest-1"),
+        t.clone(),
+        String::from("op-clk-dest-exp"),
+        String::from("s-1"),
+        String::from("exec-clock"),
+        LeaseEpochState {
+            campaign_epoch: 1,
+            recovery_generation: 0,
+            window: LeaseWindow {
+                issued_at_unix: now - 100,
+                expires_at_unix: now + 3_600,
+                max_duration_secs: 7_200,
+            },
+        },
+        600,
+        false,
+    )?;
+    let dest_deliv = sign_delivery_for_work_item(
+        "host-clock",
+        ImpactClass::Destructive,
+        dest_plan_d,
+        &dest_lease,
+        &req_caps,
+        None,
+        suite,
+        &signing,
+    )?;
+    let dest_wi = WorkItem {
+        tenant_id: t.clone(),
+        operation_id: String::from("op-clk-dest-exp"),
+        step_id: String::from("s-1"),
+        target_id: String::from("host-clock"),
+        impact_class: ImpactClass::Destructive,
+        payload: WorkItemPayload::Clear {
+            compiled_plan: dest_plan.clone(),
+        },
+        lease: dest_lease,
+        required_capabilities: req_caps,
+        delivery_envelope: dest_deliv,
+    };
+    let (ts256, ts512) = compute_target_scope_digests(&dest_plan)?;
+    let p = qenv.policy.fields();
+    let subject = AuthorizationSubject::new(AuthorizationSubjectInput {
+        ceremony_id: String::from("ceremony:clk-dest-1"),
+        logical_operation: String::from("op-clk-dest-exp"),
+        nonce_b64: String::from("YWJjZGVmZ2hpamtsbW9w"),
+        tenant_id: t.clone(),
+        authority: AuthorityScope::Tenant,
+        signature_domain: SignatureDomain::TenantAuthorization,
+        plan_digest: try_sha256(dest_plan.canonical_bytes())?,
+        secure_plan_digest: dest_plan_d,
+        target_scope_digest: ts256,
+        secure_scope_digest: ts512,
+        impact_class: ImpactClass::Destructive,
+        content_digests: extract_plan_content_digests(&dest_plan)?,
+        window_digest: compute_window_digest(&dest_plan)?,
+        approval_refs: vec![String::from("CHG-CLK")],
+        approval_policy_revision: qenv.policy.policy_revision(),
+        requester: PrincipalId::parse("requester@hospital.example")?,
+        issued_at: now - 100,
+        expires_at: now + 3_500,
+        recovery_generation: 1,
+        trust_epoch: 1,
+        revocation_epoch: 1,
+        profile_epoch: 0,
+        key_set_epoch: 1,
+        required_components: suite
+            .component_algorithms()
+            .iter()
+            .map(|s| String::from(*s))
+            .collect(),
+        approver_set_digest: qenv.snapshot.snapshot_digest(),
+        approval_policy_digest: qenv.policy.policy_digest(),
+        quorum: p.quorum,
+        profile_exception_ref: None,
+        profile_selection_ref: None,
+        assurance_label: p.assurance_label,
+    })?;
+    let approvals = vec![
+        sign_member_approval(&subject, &qenv.alice, suite, 9101)?,
+        sign_member_approval(&subject, &qenv.bob, suite, 9102)?,
+    ];
+    let root_binding = qenv.gov.trust_root.binding();
+    let vctx = VerificationContext {
+        logical_operation: "op-clk-dest-exp",
+        expected_authority: AuthorityScope::Tenant,
+        expected_domain: SignatureDomain::TenantAuthorization,
+        expected_approver_set_digest: qenv.snapshot.snapshot_digest(),
+        expected_approval_policy_digest: qenv.policy.policy_digest(),
+        min_epochs: TrustedEpochFloors::from_policy(&qenv.policy),
+        now,
+        impact_classifier: &ConservativeImpactClassifier,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: Some(&root_binding),
+        verifier: &TestVerifier,
+    };
+    let dest_wi_ctx = WorkItemVerificationContext {
+        local_executor_id: "exec-clock",
+        now_unix: now,
+        clock_uncertainty_secs: 5,
+        offline: false,
+        offline_elapsed_secs: 0,
+        external_horizon_unix: None,
+        min_campaign_epoch: 1,
+        min_recovery_generation: 0,
+        max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+        safety_verdict: SafetyGateVerdict::Allow,
+        available_capabilities: &avail_caps,
+        impact_classifier: &ConservativeImpactClassifier,
+        crypto_profile: CryptoProfile::HybridDefenseInDepth,
+        expected_delivery_suite: suite,
+        profile_epoch: 0,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: None,
+        observed_assurance_label: None,
+        delivery_trusted_keys: &trusted,
+        signature_verifier: &TestVerifier,
+        quorum_bundle: Some(QuorumAuthorizationBundle {
+            subject: &subject,
+            snapshot: &qenv.snapshot,
+            policy: &qenv.policy,
+            approvals: &approvals,
+            verification_ctx: &vctx,
+        }),
+    };
+    let verified_dest = verify_work_item(&dest_wi, &dest_wi_ctx)?;
+    let mut dest_expired_provider = TwoSampleProvider {
+        first: base_snap(now, SafetyGateVerdict::Allow),
+        second: base_snap(
+            now + DEFAULT_STEP_PERMIT_RESERVATION_TTL_SECS,
+            SafetyGateVerdict::Allow,
+        ),
+        calls: 0,
+    };
+    assert!(matches!(
+        ConsumedExecutionPermit::consume_for_step(
+            verified_dest,
+            "host-clock",
+            OperationStepKind::Destructive,
+            &mut dest_expired_provider,
+            &mut q_replay,
+            &mut ledger,
+        ),
+        Err(ExecutionError::Conflict(_))
+    ));
+    assert_eq!(dest_expired_provider.calls, 2);
+    let dest_step_key = StepPermitReplayKey {
+        tenant_id: t.clone(),
+        operation_id: String::from("op-clk-dest-exp"),
+        step_id: String::from("s-1"),
+        target_id: String::from("host-clock"),
+        plan_digest: dest_plan_d,
+        lease_id: String::from("lease-clk-dest-1"),
+    };
+    let dest_eff_key = ActionEffectKey {
+        tenant_id: t,
+        operation_id: String::from("op-clk-dest-exp"),
+        action_id: String::from("s-1"),
+        target_id: String::from("host-clock"),
+        plan_digest: dest_plan_d,
+    };
+    assert!(!ledger.is_step_permit_committed(&dest_step_key)?);
+    assert_eq!(ledger.get_step_permit_reservation(&dest_step_key)?, None);
+    assert!(ledger.get_destructive_effect(&dest_eff_key)?.is_none());
+    // Destructive reservation was released cleanly, so a fresh lease can reserve it immediately.
+    let _ = ledger.reserve_destructive_effect(
+        &dest_eff_key,
+        "lease-clk-dest-2",
+        now + DEFAULT_STEP_PERMIT_RESERVATION_TTL_SECS,
+        now + DEFAULT_STEP_PERMIT_RESERVATION_TTL_SECS + 300,
+    )?;
 
     Ok(())
 }

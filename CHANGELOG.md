@@ -35,6 +35,21 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     exception scope coverage in `cargo xtask policy-check`.
 
 ### Changed
+- **Breaking trait refinement (`munio-execution`):** Added `PermitReservationToken` (a
+  representation-opaque monotonic fencing identity) and updated `ExecutionPermitLedger` so
+  `reserve_step_permit_owned` and `reserve_destructive_effect` return a unique monotonic
+  reservation token, `reserve_destructive_effect` takes explicit TTL bounds (`reserved_at_unix`,
+  `expires_at_unix`), `commit_step_permit`, `commit_destructive_effect`, and
+  `commit_step_permit_and_destructive_effect` verify reservation token equality and
+  `expires_at_unix > now_unix`, and `release_step_permit_reservation` /
+  `release_destructive_effect_reservation` conditionally release only matching reservations.
+  Updated `ConsumedExecutionPermit::consume_for_step` to accept a live `DispatchContextProvider`,
+  sampling fresh trusted time and re-validating horizon/safety bounds after authorization and
+  quorum operations before committing reservations. `sweep_expired_reservations` now sweeps
+  expired step-permit and destructive-effect reservations uniformly (`expires_at_unix <= now_unix`,
+  without a `u64::MAX` permanent-reservation special case) and returns the total number of
+  removed reservations. Also aligned `ExecutionRuntime::record_uncertain_destructive_start` with
+  `start_destructive` entry guards (`!effect_guarded` and `finalized_receipt.is_some()`).
 - **Composition-root verifier binding & authenticated mutation actors (`munio-inventory`):**
   - Updated `InMemoryInventoryStore` to verify witness context bindings fail-closed at every
     witness-bearing admission boundary (rejecting foreign-context witnesses with
@@ -131,6 +146,9 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   and subject uniqueness indexes and return `Ok(true)` only when the exact triple was consumed.
 
 ### Removed
+- Removed the unowned, non-expiring `ExecutionPermitLedger::reserve_step_permit` method from
+  `munio-execution` in favor of `reserve_step_permit_owned` with explicit executor ownership,
+  TTL bounds, and `PermitReservationToken` fencing.
 - **Pre-release infallible digest compatibility wrappers (`munio-crypto::digest`):** Removed the
   seven infallible compatibility wrappers (`sha256`, `sha384`, `sha512`, `sha256_domain`,
   `sha512_domain`, `digest_cas_object`, and `digest_plan_canonical`) that discarded update errors

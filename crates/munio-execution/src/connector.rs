@@ -1737,6 +1737,43 @@ pub enum OperationAuthorizationStatus {
 /// [`ExecutionPermitLedger`].
 pub const DEFAULT_STEP_PERMIT_RESERVATION_TTL_SECS: u64 = 300;
 
+/// Representation-opaque, strictly monotonic fencing identity returned when reserving a step
+/// permit or destructive-effect guard, fencing subsequent commit and release operations against
+/// stale attempts after expiration, sweep, and replacement.
+///
+/// **Trust contract:** `PermitReservationToken` is a monotonic fencing identity, **not** a secret
+/// or unforgeable cryptographic capability. [`Self::new`] and [`Self::generation`] are
+/// intentionally public so durable [`ExecutionPermitLedger`] implementations can persist and
+/// rehydrate reservation tokens across restarts. Fencing correctness relies on exact equality
+/// against the active stored token for a reservation key, not on token secrecy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PermitReservationToken(u64);
+
+impl PermitReservationToken {
+    /// Construct a reservation token from a strictly positive monotonic generation (`>= 1`).
+    ///
+    /// Intended for ledger implementations rehydrating persisted reservation tokens or allocating
+    /// monotonic fencing generations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::Validation`] if `generation == 0`.
+    pub const fn new(generation: u64) -> Result<Self, ExecutionError> {
+        if generation == 0 {
+            return Err(ExecutionError::Validation(
+                "permit reservation token generation must be positive",
+            ));
+        }
+        Ok(Self(generation))
+    }
+
+    /// Return the underlying positive monotonic generation.
+    #[must_use]
+    pub const fn generation(self) -> u64 {
+        self.0
+    }
+}
+
 /// Durable lease-like ownership metadata recorded alongside an uncommitted step-permit
 /// reservation so crashed executors do not strand permits permanently.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1970,19 +2007,10 @@ pub trait ExecutionPermitLedger {
         quorum_consumed_at_unix: Option<u64>,
     ) -> Result<(), ExecutionError>;
 
-    /// Atomically check-and-reserve `key` before any quorum consumption occurs.
-    ///
-    /// Fails closed with [`ExecutionError::Conflict`] if `key` is already reserved or committed,
-    /// closing TOCTOU races between concurrent callers.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecutionError::Conflict`] if `key` is already reserved or committed.
-    fn reserve_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError>;
-
     /// Atomically check-and-reserve `key` with explicit executor ownership and expiration TTL
-    /// (`reservation.expires_at_unix > reservation.reserved_at_unix`) so crashed executors can be
-    /// reclaimed via [`Self::sweep_expired_reservations`].
+    /// (`reservation.expires_at_unix > reservation.reserved_at_unix`), returning a unique monotonic
+    /// [`PermitReservationToken`] that fences subsequent commit and release calls against stale
+    /// attempts after expiration, sweep, and replacement.
     ///
     /// # Errors
     ///
@@ -1993,7 +2021,7 @@ pub trait ExecutionPermitLedger {
         &mut self,
         key: &StepPermitReplayKey,
         reservation: StepPermitReservation,
-    ) -> Result<(), ExecutionError>;
+    ) -> Result<PermitReservationToken, ExecutionError>;
 
     /// Inspect the active uncommitted [`StepPermitReservation`] for `key`, if any.
     ///
@@ -2005,8 +2033,9 @@ pub trait ExecutionPermitLedger {
         key: &StepPermitReplayKey,
     ) -> Result<Option<StepPermitReservation>, ExecutionError>;
 
-    /// Reclaim uncommitted step-permit reservations (and any paired uncommitted destructive-effect
-    /// reservations for the same `(action, lease_id)`) whose `expires_at_unix <= now_unix`.
+    /// Reclaim uncommitted step-permit and destructive-effect reservations whose
+    /// `expires_at_unix <= now_unix`, returning the total number of expired uncommitted
+    /// reservations removed (step-permit reservations plus destructive-effect reservations).
     ///
     /// Implementations MUST NEVER alter or delete committed step permits, committed
     /// destructive-effect guards, or durable operation authorization records.
@@ -2016,14 +2045,24 @@ pub trait ExecutionPermitLedger {
     /// Returns [`ExecutionError`] if durable sweep persistence fails.
     fn sweep_expired_reservations(&mut self, now_unix: u64) -> Result<usize, ExecutionError>;
 
-    /// Transition an active reservation for `key` into a permanently committed step permit.
+    /// Atomically verify `token` and `expires_at_unix > now_unix`, then transition the active
+    /// reservation for `key` into a permanently committed step permit.
     ///
     /// # Errors
     ///
-    /// Returns [`ExecutionError::Conflict`] if `key` was not reserved or persistence fails.
-    fn commit_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError>;
+    /// Returns [`ExecutionError::Conflict`] if `key` is not reserved, `token` does not match the
+    /// active reservation, the reservation has expired (`expires_at_unix <= now_unix`), or
+    /// persistence fails.
+    fn commit_step_permit(
+        &mut self,
+        key: &StepPermitReplayKey,
+        token: PermitReservationToken,
+        now_unix: u64,
+    ) -> Result<(), ExecutionError>;
 
-    /// Release an uncommitted reservation for `key` after a pre-commit failure.
+    /// Release an uncommitted reservation for `key` ONLY if its active reservation identity matches
+    /// `token` (permitting a caller to clean up its own expired reservation while never disturbing
+    /// a replacement reservation).
     ///
     /// Implementations MUST NEVER uncommit an already committed step permit or delete a durable
     /// [`OperationAuthorizationRecord`].
@@ -2034,6 +2073,7 @@ pub trait ExecutionPermitLedger {
     fn release_step_permit_reservation(
         &mut self,
         key: &StepPermitReplayKey,
+        token: PermitReservationToken,
     ) -> Result<(), ExecutionError>;
 
     /// Return `true` iff `key` has been permanently committed in this ledger.
@@ -2054,7 +2094,8 @@ pub trait ExecutionPermitLedger {
     ) -> Result<Option<DestructiveEffectRecord>, ExecutionError>;
 
     /// Atomically reserve the lease-independent destructive-effect guard for `key` under
-    /// `lease_id` before any quorum consumption occurs.
+    /// `lease_id` with explicit TTL bounds (`expires_at_unix > reserved_at_unix`), returning a
+    /// unique monotonic [`PermitReservationToken`] that fences subsequent commit and release calls.
     ///
     /// Must fail closed with [`ExecutionError::Conflict`] if `key` is already reserved, has an
     /// active/uncertain/applied/completed effect (`status.blocks_reexecution()`), or lacks a
@@ -2063,43 +2104,55 @@ pub trait ExecutionPermitLedger {
     /// # Errors
     ///
     /// Returns [`ExecutionError::Validation`] if identifiers are non-canonical or
-    /// [`ExecutionError::Conflict`] if re-execution is forbidden or already reserved.
+    /// `expires_at_unix <= reserved_at_unix`, or [`ExecutionError::Conflict`] if re-execution is
+    /// forbidden or already reserved.
     fn reserve_destructive_effect(
         &mut self,
         key: &ActionEffectKey,
         lease_id: &str,
-    ) -> Result<(), ExecutionError>;
+        reserved_at_unix: u64,
+        expires_at_unix: u64,
+    ) -> Result<PermitReservationToken, ExecutionError>;
 
-    /// Atomically commit a reserved destructive-effect guard for `(key, lease_id)`, latching
+    /// Atomically verify `(lease_id, token)` and `expires_at_unix > now_unix`, then commit a
+    /// reserved destructive-effect guard for `key`, latching
     /// [`DestructiveEffectStatus::PotentiallyApplied`] independently of the lease.
     ///
     /// # Errors
     ///
-    /// Returns [`ExecutionError::Conflict`] if `(key, lease_id)` was not reserved or invariant
-    /// checks fail.
+    /// Returns [`ExecutionError::Conflict`] if `(key, lease_id, token)` was not reserved, has
+    /// expired (`expires_at_unix <= now_unix`), or invariant checks fail.
     fn commit_destructive_effect(
         &mut self,
         key: &ActionEffectKey,
         lease_id: &str,
+        token: PermitReservationToken,
+        now_unix: u64,
     ) -> Result<DestructiveEffectRecord, ExecutionError>;
 
-    /// Atomically commit both a reserved step permit (`permit_key`) and its reserved
-    /// lease-independent destructive-effect guard (`effect_key`, `lease_id`) in a single durable
-    /// transaction so a crash or persistence fault cannot commit one without the other.
+    /// Atomically verify both reservation tokens and expiration bounds against `now_unix`, then
+    /// commit both a reserved step permit (`permit_key`) and its reserved lease-independent
+    /// destructive-effect guard (`effect_key`, `lease_id`) in a single durable transaction so a
+    /// crash or persistence fault cannot commit one without the other.
     ///
     /// # Errors
     ///
-    /// Returns [`ExecutionError::Conflict`] if either reservation is missing/mismatched or
-    /// invariant checks fail, or another [`ExecutionError`] if durable persistence fails.
+    /// Returns [`ExecutionError::Conflict`] if either reservation is missing, token-mismatched,
+    /// expired (`expires_at_unix <= now_unix`), or invariant checks fail, or another
+    /// [`ExecutionError`] if durable persistence fails.
     fn commit_step_permit_and_destructive_effect(
         &mut self,
         permit_key: &StepPermitReplayKey,
+        permit_token: PermitReservationToken,
         effect_key: &ActionEffectKey,
         lease_id: &str,
+        effect_token: PermitReservationToken,
+        now_unix: u64,
     ) -> Result<DestructiveEffectRecord, ExecutionError>;
 
-    /// Release an uncommitted destructive-effect reservation matching `(key, lease_id)` after a
-    /// pre-commit failure.
+    /// Release an uncommitted destructive-effect reservation ONLY if its active reservation matches
+    /// `(key, lease_id, token)` (permitting cleanup of an attempt's own expired reservation while
+    /// never disturbing a replacement reservation).
     ///
     /// Implementations MUST NEVER clear or downgrade an already committed destructive-effect
     /// record.
@@ -2111,6 +2164,7 @@ pub trait ExecutionPermitLedger {
         &mut self,
         key: &ActionEffectKey,
         lease_id: &str,
+        token: PermitReservationToken,
     ) -> Result<(), ExecutionError>;
 
     /// Consult and bind the durable destructive-effect guard for `(key, lease_id)` during
@@ -2396,13 +2450,27 @@ pub struct RuntimeTransitionCommit<'a> {
     pub watermark: RuntimeProgressWatermark,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoredStepPermitReservation {
+    token: PermitReservationToken,
+    reservation: StepPermitReservation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoredDestructiveEffectReservation {
+    lease_id: String,
+    token: PermitReservationToken,
+    expires_at_unix: u64,
+}
+
 /// In-memory [`ExecutionPermitLedger`] intended for single-process tests and ephemeral harnesses.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct InMemoryExecutionPermitLedger {
     operations: BTreeMap<OperationAuthorizationKey, OperationAuthorizationRecord>,
-    reserved_steps: BTreeMap<StepPermitReplayKey, StepPermitReservation>,
+    next_reservation_generation: u64,
+    reserved_steps: BTreeMap<StepPermitReplayKey, StoredStepPermitReservation>,
     committed_steps: BTreeSet<StepPermitReplayKey>,
-    reserved_destructive_effects: BTreeMap<ActionEffectKey, String>,
+    reserved_destructive_effects: BTreeMap<ActionEffectKey, StoredDestructiveEffectReservation>,
     destructive_effects: BTreeMap<ActionEffectKey, DestructiveEffectRecord>,
     reconciliations: BTreeMap<(ActionEffectKey, u32), ReconciliationDecisionRecord>,
     non_destructive_reconciliations:
@@ -2418,6 +2486,7 @@ impl InMemoryExecutionPermitLedger {
     pub const fn new() -> Self {
         Self {
             operations: BTreeMap::new(),
+            next_reservation_generation: 0,
             reserved_steps: BTreeMap::new(),
             committed_steps: BTreeSet::new(),
             reserved_destructive_effects: BTreeMap::new(),
@@ -2428,6 +2497,41 @@ impl InMemoryExecutionPermitLedger {
             reboot_checkpoints: BTreeMap::new(),
             finalized_receipts: BTreeMap::new(),
         }
+    }
+
+    fn allocate_reservation_token(&mut self) -> Result<PermitReservationToken, ExecutionError> {
+        let next =
+            self.next_reservation_generation
+                .checked_add(1)
+                .ok_or(ExecutionError::Conflict(
+                    "permit reservation generation counter exhausted",
+                ))?;
+        self.next_reservation_generation = next;
+        Ok(PermitReservationToken(next))
+    }
+
+    fn validate_step_permit_commit(
+        &self,
+        key: &StepPermitReplayKey,
+        token: PermitReservationToken,
+        now_unix: u64,
+    ) -> Result<(), ExecutionError> {
+        let Some(stored) = self.reserved_steps.get(key) else {
+            return Err(ExecutionError::Conflict(
+                "execution step permit reservation is missing",
+            ));
+        };
+        if stored.token != token {
+            return Err(ExecutionError::Conflict(
+                "execution step permit reservation token mismatch",
+            ));
+        }
+        if stored.reservation.expires_at_unix <= now_unix {
+            return Err(ExecutionError::Conflict(
+                "execution step permit reservation has expired",
+            ));
+        }
+        Ok(())
     }
 
     /// Number of durable operation authorizations recorded in this ledger.
@@ -2761,16 +2865,28 @@ impl InMemoryExecutionPermitLedger {
         &self,
         key: &ActionEffectKey,
         lease_id: &str,
+        token: PermitReservationToken,
+        now_unix: u64,
     ) -> Result<DestructiveEffectRecord, ExecutionError> {
         validate_action_effect_key(key, lease_id)?;
-        let Some(reserved_lease) = self.reserved_destructive_effects.get(key) else {
+        let Some(reserved) = self.reserved_destructive_effects.get(key) else {
             return Err(ExecutionError::Conflict(
                 "destructive action effect guard reservation is missing",
             ));
         };
-        if reserved_lease != lease_id {
+        if reserved.lease_id != lease_id {
             return Err(ExecutionError::Conflict(
                 "destructive action effect guard is reserved for a different lease",
+            ));
+        }
+        if reserved.token != token {
+            return Err(ExecutionError::Conflict(
+                "destructive action effect guard reservation token mismatch",
+            ));
+        }
+        if reserved.expires_at_unix <= now_unix {
+            return Err(ExecutionError::Conflict(
+                "destructive action effect guard reservation has expired",
             ));
         }
         match self.destructive_effects.get(key) {
@@ -2901,33 +3017,11 @@ impl ExecutionPermitLedger for InMemoryExecutionPermitLedger {
         Ok(())
     }
 
-    fn reserve_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
-        if self.committed_steps.contains(key) {
-            return Err(ExecutionError::Conflict(
-                "execution step permit has already been consumed",
-            ));
-        }
-        if self.reserved_steps.contains_key(key) {
-            return Err(ExecutionError::Conflict(
-                "execution step permit is already reserved",
-            ));
-        }
-        self.reserved_steps.insert(
-            key.clone(),
-            StepPermitReservation {
-                owner_executor_id: String::new(),
-                reserved_at_unix: 0,
-                expires_at_unix: u64::MAX,
-            },
-        );
-        Ok(())
-    }
-
     fn reserve_step_permit_owned(
         &mut self,
         key: &StepPermitReplayKey,
         reservation: StepPermitReservation,
-    ) -> Result<(), ExecutionError> {
+    ) -> Result<PermitReservationToken, ExecutionError> {
         if !is_canonical_identifier(&reservation.owner_executor_id) {
             return Err(ExecutionError::Validation(
                 "step permit reservation owner_executor_id must be a canonical identifier",
@@ -2948,53 +3042,58 @@ impl ExecutionPermitLedger for InMemoryExecutionPermitLedger {
                 "execution step permit is already reserved",
             ));
         }
-        self.reserved_steps.insert(key.clone(), reservation);
-        Ok(())
+        let token = self.allocate_reservation_token()?;
+        self.reserved_steps.insert(
+            key.clone(),
+            StoredStepPermitReservation { token, reservation },
+        );
+        Ok(token)
     }
 
     fn get_step_permit_reservation(
         &self,
         key: &StepPermitReplayKey,
     ) -> Result<Option<StepPermitReservation>, ExecutionError> {
-        Ok(self.reserved_steps.get(key).cloned())
+        Ok(self
+            .reserved_steps
+            .get(key)
+            .map(|stored| stored.reservation.clone()))
     }
 
     fn sweep_expired_reservations(&mut self, now_unix: u64) -> Result<usize, ExecutionError> {
-        let expired: Vec<StepPermitReplayKey> = self
+        let expired_steps: Vec<StepPermitReplayKey> = self
             .reserved_steps
             .iter()
-            .filter_map(|(key, res)| {
-                (res.expires_at_unix < u64::MAX && res.expires_at_unix <= now_unix)
-                    .then_some(key.clone())
+            .filter_map(|(key, stored)| {
+                (stored.reservation.expires_at_unix <= now_unix).then_some(key.clone())
             })
             .collect();
-        let count = expired.len();
-        for key in expired {
+        let mut count = expired_steps.len();
+        for key in expired_steps {
             self.reserved_steps.remove(&key);
-            let effect_key = ActionEffectKey {
-                tenant_id: key.tenant_id,
-                operation_id: key.operation_id,
-                action_id: key.step_id,
-                target_id: key.target_id,
-                plan_digest: key.plan_digest,
-            };
-            if self
-                .reserved_destructive_effects
-                .get(&effect_key)
-                .is_some_and(|reserved_lease| reserved_lease == &key.lease_id)
-            {
-                self.reserved_destructive_effects.remove(&effect_key);
-            }
+        }
+        let expired_effects: Vec<ActionEffectKey> = self
+            .reserved_destructive_effects
+            .iter()
+            .filter_map(|(key, reserved)| {
+                (reserved.expires_at_unix <= now_unix).then_some(key.clone())
+            })
+            .collect();
+        count = count.saturating_add(expired_effects.len());
+        for effect_key in expired_effects {
+            self.reserved_destructive_effects.remove(&effect_key);
         }
         Ok(count)
     }
 
-    fn commit_step_permit(&mut self, key: &StepPermitReplayKey) -> Result<(), ExecutionError> {
-        if self.reserved_steps.remove(key).is_none() {
-            return Err(ExecutionError::Conflict(
-                "execution step permit reservation is missing",
-            ));
-        }
+    fn commit_step_permit(
+        &mut self,
+        key: &StepPermitReplayKey,
+        token: PermitReservationToken,
+        now_unix: u64,
+    ) -> Result<(), ExecutionError> {
+        self.validate_step_permit_commit(key, token, now_unix)?;
+        self.reserved_steps.remove(key);
         self.committed_steps.insert(key.clone());
         Ok(())
     }
@@ -3002,8 +3101,15 @@ impl ExecutionPermitLedger for InMemoryExecutionPermitLedger {
     fn release_step_permit_reservation(
         &mut self,
         key: &StepPermitReplayKey,
+        token: PermitReservationToken,
     ) -> Result<(), ExecutionError> {
-        self.reserved_steps.remove(key);
+        if self
+            .reserved_steps
+            .get(key)
+            .is_some_and(|stored| stored.token == token)
+        {
+            self.reserved_steps.remove(key);
+        }
         Ok(())
     }
 
@@ -3022,8 +3128,15 @@ impl ExecutionPermitLedger for InMemoryExecutionPermitLedger {
         &mut self,
         key: &ActionEffectKey,
         lease_id: &str,
-    ) -> Result<(), ExecutionError> {
+        reserved_at_unix: u64,
+        expires_at_unix: u64,
+    ) -> Result<PermitReservationToken, ExecutionError> {
         validate_action_effect_key(key, lease_id)?;
+        if expires_at_unix <= reserved_at_unix {
+            return Err(ExecutionError::Validation(
+                "destructive effect reservation expires_at_unix must exceed reserved_at_unix",
+            ));
+        }
         if self.reserved_destructive_effects.contains_key(key) {
             return Err(ExecutionError::Conflict(
                 "destructive action effect guard is already reserved",
@@ -3056,17 +3169,26 @@ impl ExecutionPermitLedger for InMemoryExecutionPermitLedger {
                 ));
             }
         }
-        self.reserved_destructive_effects
-            .insert(key.clone(), lease_id.to_owned());
-        Ok(())
+        let token = self.allocate_reservation_token()?;
+        self.reserved_destructive_effects.insert(
+            key.clone(),
+            StoredDestructiveEffectReservation {
+                lease_id: lease_id.to_owned(),
+                token,
+                expires_at_unix,
+            },
+        );
+        Ok(token)
     }
 
     fn commit_destructive_effect(
         &mut self,
         key: &ActionEffectKey,
         lease_id: &str,
+        token: PermitReservationToken,
+        now_unix: u64,
     ) -> Result<DestructiveEffectRecord, ExecutionError> {
-        let next = self.prepare_destructive_effect_commit(key, lease_id)?;
+        let next = self.prepare_destructive_effect_commit(key, lease_id, token, now_unix)?;
         self.reserved_destructive_effects.remove(key);
         self.destructive_effects.insert(key.clone(), next.clone());
         Ok(next)
@@ -3075,15 +3197,15 @@ impl ExecutionPermitLedger for InMemoryExecutionPermitLedger {
     fn commit_step_permit_and_destructive_effect(
         &mut self,
         permit_key: &StepPermitReplayKey,
+        permit_token: PermitReservationToken,
         effect_key: &ActionEffectKey,
         lease_id: &str,
+        effect_token: PermitReservationToken,
+        now_unix: u64,
     ) -> Result<DestructiveEffectRecord, ExecutionError> {
-        if !self.reserved_steps.contains_key(permit_key) {
-            return Err(ExecutionError::Conflict(
-                "execution step permit reservation is missing",
-            ));
-        }
-        let next = self.prepare_destructive_effect_commit(effect_key, lease_id)?;
+        self.validate_step_permit_commit(permit_key, permit_token, now_unix)?;
+        let next =
+            self.prepare_destructive_effect_commit(effect_key, lease_id, effect_token, now_unix)?;
         self.reserved_steps.remove(permit_key);
         self.committed_steps.insert(permit_key.clone());
         self.reserved_destructive_effects.remove(effect_key);
@@ -3096,11 +3218,12 @@ impl ExecutionPermitLedger for InMemoryExecutionPermitLedger {
         &mut self,
         key: &ActionEffectKey,
         lease_id: &str,
+        token: PermitReservationToken,
     ) -> Result<(), ExecutionError> {
         if self
             .reserved_destructive_effects
             .get(key)
-            .is_some_and(|reserved| reserved == lease_id)
+            .is_some_and(|reserved| reserved.lease_id == lease_id && reserved.token == token)
         {
             self.reserved_destructive_effects.remove(key);
         }
@@ -3514,12 +3637,18 @@ impl ConsumedExecutionPermit {
     /// Consume a [`VerifiedWorkItem`] into a single-use [`ConsumedExecutionPermit`] bound strictly
     /// to its authenticated plan action (`action_id`, `target`, and derived `step_kind`).
     ///
+    /// Samples `context_provider` twice: once before reserving the permit (validating preconditions
+    /// and anchoring reservation TTL bounds) and again immediately after operation-authorization
+    /// and quorum operations so the commit checks live executor/safety/horizon validity and
+    /// enforces reservation expiry (`expires_at_unix > commit_now_unix`) against fresh trusted
+    /// time rather than the earlier reservation timestamp.
+    ///
     /// Enforces fail-closed **before** mutating either store:
-    /// 1. canonical `expected_target_id` and `dispatch_ctx.local_executor_id`;
-    /// 2. live `dispatch_ctx.safety_verdict == SafetyGateVerdict::Allow`;
+    /// 1. canonical `expected_target_id` and `local_executor_id`;
+    /// 2. live `safety_verdict == SafetyGateVerdict::Allow`;
     /// 3. exact equality of `expected_target_id` and `expected_step_kind` with
     ///    `verified_work_item.verified_action()`;
-    /// 4. `verified_work_item.lease().executor_id() == dispatch_ctx.local_executor_id`, monotonic
+    /// 4. `verified_work_item.lease().executor_id() == local_executor_id`, monotonic
     ///    campaign/recovery epoch floors, retained [`SignedAuthorizationBounds`] under conservative
     ///    `clock_uncertainty_secs`, and active bounded lease/horizon window via
     ///    [`ExecutionLease::validate_at_with_max_duration`] with clamped external horizon;
@@ -3532,7 +3661,9 @@ impl ConsumedExecutionPermit {
     ///    approved actions in the compiled plan; subsequent distinct steps of the same operation
     ///    (or crash-recovered retries after a transient step-commit fault) verify against the
     ///    durable record without re-consuming `quorum_replay_store`; and
-    /// 8. durable commit of [`StepPermitReplayKey`] in `permit_ledger`.
+    /// 8. fresh post-quorum live context re-sampling (rejecting clock regression and horizon/safety
+    ///    violations) followed by durable token-fenced commit of [`StepPermitReplayKey`] (and
+    ///    destructive-effect guard when applicable) in `permit_ledger` at the fresh commit time.
     ///
     /// # Errors
     ///
@@ -3541,7 +3672,7 @@ impl ConsumedExecutionPermit {
         verified_work_item: VerifiedWorkItem,
         expected_target_id: &str,
         expected_step_kind: OperationStepKind,
-        dispatch_ctx: &DispatchHorizonContext<'_>,
+        context_provider: &mut dyn DispatchContextProvider,
         quorum_replay_store: &mut dyn ReplayStore,
         permit_ledger: &mut dyn ExecutionPermitLedger,
     ) -> Result<Self, ExecutionError> {
@@ -3550,21 +3681,8 @@ impl ConsumedExecutionPermit {
                 "permit target_id must be a canonical identifier",
             ));
         }
-        if !is_canonical_identifier(dispatch_ctx.local_executor_id) {
-            return Err(ExecutionError::Validation(
-                "local_executor_id must be a canonical identifier",
-            ));
-        }
-        match dispatch_ctx.safety_verdict {
-            SafetyGateVerdict::Allow => {}
-            SafetyGateVerdict::Blocked(reason) => {
-                return Err(ExecutionError::SafetyBlocked(reason));
-            }
-            SafetyGateVerdict::SafetyUnknown(reason) => {
-                return Err(ExecutionError::SafetyUnknown(reason));
-            }
-        }
-
+        let pre_snap = context_provider.sample_dispatch_context()?;
+        let pre_ctx = pre_snap.as_context();
         let parts = verified_work_item.into_permit_parts();
 
         if parts.target_id != expected_target_id {
@@ -3577,40 +3695,7 @@ impl ConsumedExecutionPermit {
                 "requested execution step_kind does not match authenticated plan action classification",
             ));
         }
-        if parts.lease.executor_id() != dispatch_ctx.local_executor_id {
-            return Err(ExecutionError::AuthDenied(
-                "execution lease executor_id does not match local executor",
-            ));
-        }
-        let epoch_state = parts.lease.epoch_state();
-        if epoch_state.campaign_epoch < dispatch_ctx.min_campaign_epoch {
-            return Err(ExecutionError::Lease(LeaseError::CampaignEpochRegression {
-                current: dispatch_ctx.min_campaign_epoch,
-                candidate: epoch_state.campaign_epoch,
-            }));
-        }
-        if epoch_state.recovery_generation < dispatch_ctx.min_recovery_generation {
-            return Err(ExecutionError::Lease(
-                LeaseError::RecoveryGenerationRegression {
-                    current: dispatch_ctx.min_recovery_generation,
-                    candidate: epoch_state.recovery_generation,
-                },
-            ));
-        }
-        parts
-            .auth_bounds
-            .validate_at(dispatch_ctx.now_unix, dispatch_ctx.clock_uncertainty_secs)?;
-        let clamped_horizon = parts
-            .auth_bounds
-            .clamp_external_horizon(dispatch_ctx.external_horizon_unix);
-        parts.lease.validate_at_with_max_duration(
-            dispatch_ctx.now_unix,
-            dispatch_ctx.clock_uncertainty_secs,
-            dispatch_ctx.offline,
-            dispatch_ctx.offline_elapsed_secs,
-            clamped_horizon,
-            dispatch_ctx.effective_max_lease_duration_secs(),
-        )?;
+        validate_dispatch_horizon_parts(&parts.auth_bounds, &parts.lease, &pre_ctx)?;
 
         let derived_step_kind = parts.verified_action.step_kind();
         if derived_step_kind == OperationStepKind::Destructive
@@ -3641,23 +3726,34 @@ impl ConsumedExecutionPermit {
         // destructive-effect guard) BEFORE touching quorum_replay_store so duplicate, concurrent,
         // or un-reconciled destructive attempts fail immediately without burning an unrelated
         // quorum token.
+        let reservation_expires_at = pre_ctx
+            .now_unix
+            .checked_add(DEFAULT_STEP_PERMIT_RESERVATION_TTL_SECS)
+            .ok_or(ExecutionError::Lease(LeaseError::ClockUncertaintyOverflow))?;
         let reservation = StepPermitReservation {
-            owner_executor_id: dispatch_ctx.local_executor_id.to_owned(),
-            reserved_at_unix: dispatch_ctx.now_unix,
-            expires_at_unix: dispatch_ctx
-                .now_unix
-                .checked_add(DEFAULT_STEP_PERMIT_RESERVATION_TTL_SECS)
-                .ok_or(ExecutionError::Lease(LeaseError::ClockUncertaintyOverflow))?,
+            owner_executor_id: pre_ctx.local_executor_id.to_owned(),
+            reserved_at_unix: pre_ctx.now_unix,
+            expires_at_unix: reservation_expires_at,
         };
         let effect_guarded = requires_action_effect_guard(derived_step_kind, parts.impact_class);
-        permit_ledger.reserve_step_permit_owned(&replay_key, reservation)?;
-        if effect_guarded
-            && let Err(err) =
-                permit_ledger.reserve_destructive_effect(&effect_key, parts.lease.lease_id())
-        {
-            let release_res = permit_ledger.release_step_permit_reservation(&replay_key);
-            return Err(combine_secondary_error(err, release_res));
-        }
+        let permit_token = permit_ledger.reserve_step_permit_owned(&replay_key, reservation)?;
+        let effect_token = if effect_guarded {
+            match permit_ledger.reserve_destructive_effect(
+                &effect_key,
+                parts.lease.lease_id(),
+                pre_ctx.now_unix,
+                reservation_expires_at,
+            ) {
+                Ok(token) => Some(token),
+                Err(err) => {
+                    let release_res =
+                        permit_ledger.release_step_permit_reservation(&replay_key, permit_token);
+                    return Err(combine_secondary_error(err, release_res));
+                }
+            }
+        } else {
+            None
+        };
 
         let op_key = OperationAuthorizationKey {
             tenant_id: parts.tenant_id.clone(),
@@ -3699,10 +3795,9 @@ impl ConsumedExecutionPermit {
                                         "high-impact step permit requires verified tenant hardware quorum",
                                     ));
                                 };
-                                let _ =
-                                    quorum.consume(quorum_replay_store, dispatch_ctx.now_unix)?;
+                                let _ = quorum.consume(quorum_replay_store, pre_ctx.now_unix)?;
                             }
-                            Some(dispatch_ctx.now_unix)
+                            Some(pre_ctx.now_unix)
                         } else {
                             None
                         };
@@ -3755,21 +3850,32 @@ impl ConsumedExecutionPermit {
                     };
                     permit_ledger.stage_pending_operation_authorization(pending_record)?;
                     if let Some(mut quorum) = verified_quorum.take() {
-                        let _ = quorum.consume(quorum_replay_store, dispatch_ctx.now_unix)?;
+                        let _ = quorum.consume(quorum_replay_store, pre_ctx.now_unix)?;
                     }
-                    let consumed_at = has_quorum.then_some(dispatch_ctx.now_unix);
+                    let consumed_at = has_quorum.then_some(pre_ctx.now_unix);
                     permit_ledger.finalize_operation_authorization(&op_key, consumed_at)?;
                 }
             }
+            let commit_snap = context_provider.sample_dispatch_context()?;
+            let commit_ctx = commit_snap.as_context();
+            if commit_ctx.now_unix < pre_ctx.now_unix {
+                return Err(ExecutionError::SafetyUnknown(
+                    "dispatch clock regressed between reservation and permit commit",
+                ));
+            }
+            validate_dispatch_horizon_parts(&parts.auth_bounds, &parts.lease, &commit_ctx)?;
             commit_attempted = true;
-            if effect_guarded {
+            if let Some(eff_token) = effect_token {
                 let _ = permit_ledger.commit_step_permit_and_destructive_effect(
                     &replay_key,
+                    permit_token,
                     &effect_key,
                     parts.lease.lease_id(),
+                    eff_token,
+                    commit_ctx.now_unix,
                 )?;
             } else {
-                permit_ledger.commit_step_permit(&replay_key)?;
+                permit_ledger.commit_step_permit(&replay_key, permit_token, commit_ctx.now_unix)?;
             }
             Ok(())
         })();
@@ -3777,11 +3883,14 @@ impl ConsumedExecutionPermit {
         if let Err(err) = commit_result {
             return Err(cleanup_after_permit_commit_failure(
                 permit_ledger,
-                &replay_key,
-                &effect_key,
-                parts.lease.lease_id(),
-                effect_guarded,
-                commit_attempted,
+                PermitCommitCleanup {
+                    replay_key: &replay_key,
+                    permit_token,
+                    effect_key: &effect_key,
+                    lease_id: parts.lease.lease_id(),
+                    effect_token,
+                    commit_attempted,
+                },
                 err,
             ));
         }
@@ -4087,8 +4196,9 @@ impl<'a> VerifiedDispatchBinding<'a> {
     }
 }
 
-fn check_dispatch_horizon_binding(
-    binding: &VerifiedDispatchBinding<'_>,
+fn validate_dispatch_horizon_parts(
+    auth_bounds: &SignedAuthorizationBounds,
+    lease: &ExecutionLease,
     dispatch_ctx: &DispatchHorizonContext<'_>,
 ) -> Result<(), ExecutionError> {
     if !is_canonical_identifier(dispatch_ctx.local_executor_id) {
@@ -4096,7 +4206,7 @@ fn check_dispatch_horizon_binding(
             "local_executor_id must be a canonical identifier",
         ));
     }
-    if binding.lease.executor_id() != dispatch_ctx.local_executor_id {
+    if lease.executor_id() != dispatch_ctx.local_executor_id {
         return Err(ExecutionError::AuthDenied(
             "execution lease executor_id does not match local executor",
         ));
@@ -4108,7 +4218,7 @@ fn check_dispatch_horizon_binding(
             return Err(ExecutionError::SafetyUnknown(reason));
         }
     }
-    let epoch_state = binding.lease.epoch_state();
+    let epoch_state = lease.epoch_state();
     if epoch_state.campaign_epoch < dispatch_ctx.min_campaign_epoch {
         return Err(ExecutionError::Lease(LeaseError::CampaignEpochRegression {
             current: dispatch_ctx.min_campaign_epoch,
@@ -4123,13 +4233,9 @@ fn check_dispatch_horizon_binding(
             },
         ));
     }
-    binding
-        .auth_bounds
-        .validate_at(dispatch_ctx.now_unix, dispatch_ctx.clock_uncertainty_secs)?;
-    let clamped_horizon = binding
-        .auth_bounds
-        .clamp_external_horizon(dispatch_ctx.external_horizon_unix);
-    binding.lease.validate_at_with_max_duration(
+    auth_bounds.validate_at(dispatch_ctx.now_unix, dispatch_ctx.clock_uncertainty_secs)?;
+    let clamped_horizon = auth_bounds.clamp_external_horizon(dispatch_ctx.external_horizon_unix);
+    lease.validate_at_with_max_duration(
         dispatch_ctx.now_unix,
         dispatch_ctx.clock_uncertainty_secs,
         dispatch_ctx.offline,
@@ -4137,6 +4243,13 @@ fn check_dispatch_horizon_binding(
         clamped_horizon,
         dispatch_ctx.effective_max_lease_duration_secs(),
     )
+}
+
+fn check_dispatch_horizon_binding(
+    binding: &VerifiedDispatchBinding<'_>,
+    dispatch_ctx: &DispatchHorizonContext<'_>,
+) -> Result<(), ExecutionError> {
+    validate_dispatch_horizon_parts(&binding.auth_bounds, binding.lease, dispatch_ctx)
 }
 
 fn check_dispatch_horizon(
@@ -5357,37 +5470,54 @@ fn combine_two_secondary_errors(
     }
 }
 
+struct PermitCommitCleanup<'a> {
+    replay_key: &'a StepPermitReplayKey,
+    permit_token: PermitReservationToken,
+    effect_key: &'a ActionEffectKey,
+    lease_id: &'a str,
+    effect_token: Option<PermitReservationToken>,
+    commit_attempted: bool,
+}
+
 fn cleanup_after_permit_commit_failure(
     permit_ledger: &mut dyn ExecutionPermitLedger,
-    replay_key: &StepPermitReplayKey,
-    effect_key: &ActionEffectKey,
-    lease_id: &str,
-    effect_guarded: bool,
-    commit_attempted: bool,
+    ctx: PermitCommitCleanup<'_>,
     primary_err: ExecutionError,
 ) -> ExecutionError {
-    let step_cleanup = if commit_attempted {
-        match permit_ledger.is_step_permit_committed(replay_key) {
-            Ok(false) => permit_ledger.release_step_permit_reservation(replay_key),
+    let step_cleanup = if ctx.commit_attempted {
+        match permit_ledger.is_step_permit_committed(ctx.replay_key) {
+            Ok(false) => {
+                permit_ledger.release_step_permit_reservation(ctx.replay_key, ctx.permit_token)
+            }
             Ok(true) => Err(ExecutionError::Conflict(
                 "step permit was durably committed despite commit error",
             )),
             Err(query_err) => Err(query_err),
         }
     } else {
-        permit_ledger.release_step_permit_reservation(replay_key)
+        permit_ledger.release_step_permit_reservation(ctx.replay_key, ctx.permit_token)
     };
-    let destructive_cleanup = if effect_guarded {
-        if commit_attempted {
-            match permit_ledger.get_destructive_effect(effect_key) {
-                Ok(Some(rec)) if rec.active_lease_id == lease_id => Err(ExecutionError::Conflict(
-                    "destructive-effect guard was durably committed despite commit error",
-                )),
-                Ok(_) => permit_ledger.release_destructive_effect_reservation(effect_key, lease_id),
+    let destructive_cleanup = if let Some(effect_token) = ctx.effect_token {
+        if ctx.commit_attempted {
+            match permit_ledger.get_destructive_effect(ctx.effect_key) {
+                Ok(Some(rec)) if rec.active_lease_id == ctx.lease_id => {
+                    Err(ExecutionError::Conflict(
+                        "destructive-effect guard was durably committed despite commit error",
+                    ))
+                }
+                Ok(_) => permit_ledger.release_destructive_effect_reservation(
+                    ctx.effect_key,
+                    ctx.lease_id,
+                    effect_token,
+                ),
                 Err(query_err) => Err(query_err),
             }
         } else {
-            permit_ledger.release_destructive_effect_reservation(effect_key, lease_id)
+            permit_ledger.release_destructive_effect_reservation(
+                ctx.effect_key,
+                ctx.lease_id,
+                effect_token,
+            )
         }
     } else {
         Ok(())
@@ -5679,5 +5809,183 @@ mod tests {
             }
             .is_outside_management_domain()
         );
+    }
+
+    #[test]
+    fn permit_reservation_token_rejects_zero_and_ledger_exhaustion_fails_closed()
+    -> Result<(), ExecutionError> {
+        assert!(matches!(
+            PermitReservationToken::new(0),
+            Err(ExecutionError::Validation(
+                "permit reservation token generation must be positive"
+            ))
+        ));
+        let tok = PermitReservationToken::new(42)?;
+        assert_eq!(tok.generation(), 42);
+
+        let tenant = TenantId::from_bytes([0x11; 16]);
+        let plan_digest = Sha512Digest::from_bytes([0x22; 64]);
+        let step_key = StepPermitReplayKey {
+            tenant_id: tenant.clone(),
+            operation_id: String::from("op-exhaust"),
+            step_id: String::from("s-1"),
+            target_id: String::from("host-01"),
+            plan_digest,
+            lease_id: String::from("lease-1"),
+        };
+        let effect_key = ActionEffectKey {
+            tenant_id: tenant,
+            operation_id: String::from("op-exhaust"),
+            action_id: String::from("s-1"),
+            target_id: String::from("host-01"),
+            plan_digest,
+        };
+        let mut ledger = InMemoryExecutionPermitLedger::new();
+        ledger.next_reservation_generation = u64::MAX;
+        assert!(matches!(
+            ledger.reserve_step_permit_owned(
+                &step_key,
+                StepPermitReservation {
+                    owner_executor_id: String::from("exec-1"),
+                    reserved_at_unix: 100,
+                    expires_at_unix: 200,
+                }
+            ),
+            Err(ExecutionError::Conflict(
+                "permit reservation generation counter exhausted"
+            ))
+        ));
+        assert!(matches!(
+            ledger.reserve_destructive_effect(&effect_key, "lease-1", 100, 200),
+            Err(ExecutionError::Conflict(
+                "permit reservation generation counter exhausted"
+            ))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_after_permit_commit_failure_fences_destructive_record_by_lease_id()
+    -> Result<(), ExecutionError> {
+        let tenant = TenantId::from_bytes([0x33; 16]);
+        let plan_digest = Sha512Digest::from_bytes([0x44; 64]);
+        let effect_key = ActionEffectKey {
+            tenant_id: tenant.clone(),
+            operation_id: String::from("op-cleanup-fence"),
+            action_id: String::from("s-1"),
+            target_id: String::from("host-01"),
+            plan_digest,
+        };
+        let prev_step_key = StepPermitReplayKey {
+            tenant_id: tenant.clone(),
+            operation_id: String::from("op-cleanup-fence"),
+            step_id: String::from("s-1"),
+            target_id: String::from("host-01"),
+            plan_digest,
+            lease_id: String::from("lease-prev"),
+        };
+        let curr_step_key = StepPermitReplayKey {
+            tenant_id: tenant,
+            operation_id: String::from("op-cleanup-fence"),
+            step_id: String::from("s-1"),
+            target_id: String::from("host-01"),
+            plan_digest,
+            lease_id: String::from("lease-curr"),
+        };
+        let mut ledger = InMemoryExecutionPermitLedger::new();
+        let prev_permit_tok = ledger.reserve_step_permit_owned(
+            &prev_step_key,
+            StepPermitReservation {
+                owner_executor_id: String::from("exec-1"),
+                reserved_at_unix: 100,
+                expires_at_unix: 200,
+            },
+        )?;
+        let prev_effect_tok =
+            ledger.reserve_destructive_effect(&effect_key, "lease-prev", 100, 200)?;
+        ledger.commit_step_permit_and_destructive_effect(
+            &prev_step_key,
+            prev_permit_tok,
+            &effect_key,
+            "lease-prev",
+            prev_effect_tok,
+            105,
+        )?;
+        // Clear the prior lease's destructive attempt so a replacement lease may reserve it,
+        // leaving a durable record whose `active_lease_id` is still `"lease-prev"`.
+        ledger.abort_destructive_prestart(&effect_key, "lease-prev")?;
+
+        // Reserve both for `"lease-curr"` and simulate a commit failure before durable commit.
+        let curr_permit_tok = ledger.reserve_step_permit_owned(
+            &curr_step_key,
+            StepPermitReservation {
+                owner_executor_id: String::from("exec-1"),
+                reserved_at_unix: 110,
+                expires_at_unix: 210,
+            },
+        )?;
+        let curr_effect_tok =
+            ledger.reserve_destructive_effect(&effect_key, "lease-curr", 110, 210)?;
+        let err = cleanup_after_permit_commit_failure(
+            &mut ledger,
+            PermitCommitCleanup {
+                replay_key: &curr_step_key,
+                permit_token: curr_permit_tok,
+                effect_key: &effect_key,
+                lease_id: "lease-curr",
+                effect_token: Some(curr_effect_tok),
+                commit_attempted: true,
+            },
+            ExecutionError::Conflict("simulated commit error"),
+        );
+        assert!(matches!(
+            err,
+            ExecutionError::Conflict("simulated commit error")
+        ));
+
+        // Both `"lease-curr"` reservations were cleanly released (re-reserving succeeds).
+        let retry_permit_tok = ledger.reserve_step_permit_owned(
+            &curr_step_key,
+            StepPermitReservation {
+                owner_executor_id: String::from("exec-1"),
+                reserved_at_unix: 115,
+                expires_at_unix: 215,
+            },
+        )?;
+        let retry_effect_tok =
+            ledger.reserve_destructive_effect(&effect_key, "lease-curr", 115, 215)?;
+
+        // When the durable destructive record DOES belong to `"lease-curr"`, cleanup must report
+        // the ambiguous durable commit rather than releasing silently.
+        ledger.commit_step_permit_and_destructive_effect(
+            &curr_step_key,
+            retry_permit_tok,
+            &effect_key,
+            "lease-curr",
+            retry_effect_tok,
+            120,
+        )?;
+        let err_committed = cleanup_after_permit_commit_failure(
+            &mut ledger,
+            PermitCommitCleanup {
+                replay_key: &curr_step_key,
+                permit_token: retry_permit_tok,
+                effect_key: &effect_key,
+                lease_id: "lease-curr",
+                effect_token: Some(retry_effect_tok),
+                commit_attempted: true,
+            },
+            ExecutionError::Conflict("simulated post-commit transport error"),
+        );
+        assert!(matches!(
+            err_committed,
+            ExecutionError::StateRecordingFailed { .. }
+        ));
+        assert!(
+            err_committed
+                .to_string()
+                .contains("destructive-effect guard was durably committed despite commit error")
+        );
+        Ok(())
     }
 }
