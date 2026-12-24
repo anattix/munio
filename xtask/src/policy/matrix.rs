@@ -2692,10 +2692,13 @@ jobs:
                 "  native-platform-tests:\n    needs: [rust-governance-linux]\n",
             ),
             SAMPLE_CI.replace("runs-on: ${{ matrix.runner }}", "runs-on: ubuntu-24.04"),
-            SAMPLE_CI.replace("fail-fast: false", "fail-fast: true"),
             SAMPLE_CI.replace(
-                "      matrix:\n        include:\n",
-                "      matrix:\n        extra: [a]\n        include:\n",
+                "    timeout-minutes: 35\n    strategy:\n      fail-fast: false\n",
+                "    timeout-minutes: 35\n    strategy:\n      fail-fast: true\n",
+            ),
+            SAMPLE_CI.replace(
+                "    timeout-minutes: 35\n    strategy:\n      fail-fast: false\n      matrix:\n        include:\n",
+                "    timeout-minutes: 35\n    strategy:\n      fail-fast: false\n      matrix:\n        extra: [a]\n        include:\n",
             ),
             SAMPLE_CI.replace(
                 "          - target: aarch64-apple-darwin\n            runner: macos-15\n",
@@ -2717,10 +2720,13 @@ jobs:
                 "          - target: aarch64-apple-darwin\n            runner: macos-15\n",
                 "          - target: aarch64-apple-darwin\n            runner: macos-14\n",
             ),
-            SAMPLE_CI.replace("          fetch-depth: 0\n", "          fetch-depth: 1\n"),
             SAMPLE_CI.replace(
-                "        uses: ./.github/actions/verify-cargo-config\n",
-                "        uses: ./.github/actions/other\n",
+                "          - target: aarch64-apple-darwin\n            runner: macos-15\n    steps:\n      - name: Checkout immutable revision\n        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n        with:\n          persist-credentials: false\n          fetch-depth: 0\n",
+                "          - target: aarch64-apple-darwin\n            runner: macos-15\n    steps:\n      - name: Checkout immutable revision\n        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n        with:\n          persist-credentials: false\n          fetch-depth: 1\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - name: Verify pinned toolchain and native host target\n",
+                "      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/other\n      - name: Verify pinned toolchain and native host target\n",
             ),
             SAMPLE_CI.replacen("        shell: bash\n", "        shell: pwsh\n", 1),
             SAMPLE_CI.replace("EXPECTED_TARGET: ${{ matrix.target }}", "EXPECTED_TARGET: other"),
@@ -2744,7 +2750,10 @@ jobs:
                 "    needs: [rust-governance-linux, native-platform-tests]\n    runs-on: ubuntu-24.04\n",
                 "    needs: [rust-governance-linux, native-platform-tests]\n    runs-on: ubuntu-22.04\n",
             ),
-            SAMPLE_CI.replace("cargo-nextest@0.9.152", "cargo-nextest@0.9.999"),
+            SAMPLE_CI.replace(
+                "      - name: Install pinned cargo-nextest\n        shell: bash\n        run: cargo install --locked cargo-nextest@0.9.152\n",
+                "      - name: Install pinned cargo-nextest\n        shell: bash\n        run: cargo install --locked cargo-nextest@0.9.999\n",
+            ),
             SAMPLE_CI.replace(
                 "      - name: Install pinned cargo-nextest\n        shell: bash\n",
                 "      - name: Install pinned cargo-nextest\n        shell: sh\n",
@@ -2758,16 +2767,16 @@ jobs:
                 "          MUNIO_REQUIRE_WINDOWS_SYMLINK_PROBE: \"0\"\n",
             ),
             SAMPLE_CI.replace(
-                "          cargo nextest run --workspace --all-features --locked --profile ci\n",
-                "",
+                "          MUNIO_REQUIRE_WINDOWS_SYMLINK_PROBE: \"1\"\n        run: |\n          set -euo pipefail\n          cargo fetch --locked\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n",
+                "          MUNIO_REQUIRE_WINDOWS_SYMLINK_PROBE: \"1\"\n        run: |\n          set -euo pipefail\n          cargo fetch --locked\n          cargo nextest run --workspace --locked --profile ci\n",
             ),
             SAMPLE_CI.replace(
                 "      - name: Nextest suite (CI profile)\n        shell: bash\n",
                 "      - name: Nextest suite (CI profile)\n        shell: sh\n",
             ),
             SAMPLE_CI.replace(
-                "          cargo test --workspace --doc --locked --all-features\n",
-                "",
+                "      - name: Doc tests\n        shell: bash\n        run: |\n          set -euo pipefail\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n",
+                "      - name: Doc tests\n        shell: bash\n        run: |\n          set -euo pipefail\n          cargo test --workspace --doc --locked\n",
             ),
             SAMPLE_CI.replace(
                 "      - name: Doc tests\n        shell: bash\n",
