@@ -39,6 +39,24 @@ refine into 13 named support profiles:
 | `SP-K8S` | `K8S` | `x86_64`, `aarch64` | API target | No | Yes | — |
 | `SP-PRE-UEFI` | `PRE` | `x86_64` | External system | No | No | — |
 
+#### Registered Release Floors
+
+`discover_profile` maps raw `(os_family, release, edition, arch)` descriptors against the current
+supported release register and fails closed with `TargetError::UnknownOsRelease` for unprofiled
+releases:
+
+- **Windows:** `windows-11` (`client`, `x86_64`/`aarch64`), `windows-10-32bit` (`client`, `i686`),
+  `windows-server-2019` / `windows-server-2022` / `windows-server-2025` (`server-desktop` and
+  `server-core`, `x86_64`), and `windows-11-multisession` / `windows-server-2022-vdi` /
+  `windows-server-2025-vdi` (`vdi`, `x86_64`).
+- **Linux:** `debian-12`, `debian-13`, `ubuntu-22.04`, `ubuntu-24.04`, `ubuntu-26.04`, `rhel-9`,
+  and `rhel-10` (`pkg`, `x86_64`/`aarch64`), plus `bootc` and `rpm-ostree` (`image`,
+  `x86_64`/`aarch64`).
+- **macOS:** `macos-14`, `macos-15`, and `macos-26` (`desktop`, `aarch64`/`x86_64`).
+- **Kubernetes:** `k8s-1.31`, `k8s-1.32`, `k8s-1.33`, `k8s-1.34`, `k8s-1.35`, and `k8s-1.36`
+  (`cluster-api`, `x86_64`/`aarch64`).
+- **Pre-OS UEFI:** `uefi-secure-boot` (`bare-metal`, `x86_64`).
+
 ### 2. Deterministic Resolver Precedence
 
 For any registered capability (such as `MOD-011` for capability/support-profile resolution itself

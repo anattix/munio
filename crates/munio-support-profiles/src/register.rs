@@ -611,7 +611,12 @@ pub fn discover_profile(target: &TargetDescriptor) -> Result<SupportProfileId, T
                 }
             }
             "vdi" => {
-                if release != "windows-11-multisession" && release != "windows-server-2022-vdi" {
+                if !matches!(
+                    release,
+                    "windows-11-multisession"
+                        | "windows-server-2022-vdi"
+                        | "windows-server-2025-vdi"
+                ) {
                     return Err(TargetError::UnknownOsRelease {
                         os_family: family.to_string(),
                         release: release.to_string(),
@@ -639,6 +644,7 @@ pub fn discover_profile(target: &TargetDescriptor) -> Result<SupportProfileId, T
                         | "debian-13"
                         | "ubuntu-22.04"
                         | "ubuntu-24.04"
+                        | "ubuntu-26.04"
                         | "rhel-9"
                         | "rhel-10"
                 ) {
@@ -699,7 +705,10 @@ pub fn discover_profile(target: &TargetDescriptor) -> Result<SupportProfileId, T
             }
         }
         "kubernetes" => {
-            if !matches!(release, "k8s-1.31" | "k8s-1.32" | "k8s-1.33") {
+            if !matches!(
+                release,
+                "k8s-1.31" | "k8s-1.32" | "k8s-1.33" | "k8s-1.34" | "k8s-1.35" | "k8s-1.36"
+            ) {
                 return Err(TargetError::UnknownOsRelease {
                     os_family: family.to_string(),
                     release: release.to_string(),
@@ -960,11 +969,23 @@ mod tests {
                 SupportProfileId::SpVdiMs,
             ),
             (
+                td("windows", "windows-server-2025-vdi", "vdi", "x86_64"),
+                SupportProfileId::SpVdiMs,
+            ),
+            (
                 td("linux", "debian-12", "pkg", "x86_64"),
                 SupportProfileId::SpLnxPkgX64,
             ),
             (
                 td("linux", "ubuntu-24.04", "pkg", "aarch64"),
+                SupportProfileId::SpLnxPkgArm64,
+            ),
+            (
+                td("linux", "ubuntu-26.04", "pkg", "x86_64"),
+                SupportProfileId::SpLnxPkgX64,
+            ),
+            (
+                td("linux", "ubuntu-26.04", "pkg", "aarch64"),
                 SupportProfileId::SpLnxPkgArm64,
             ),
             (
@@ -989,6 +1010,18 @@ mod tests {
             ),
             (
                 td("kubernetes", "k8s-1.33", "cluster-api", "aarch64"),
+                SupportProfileId::SpK8s,
+            ),
+            (
+                td("kubernetes", "k8s-1.34", "cluster-api", "x86_64"),
+                SupportProfileId::SpK8s,
+            ),
+            (
+                td("kubernetes", "k8s-1.35", "cluster-api", "aarch64"),
+                SupportProfileId::SpK8s,
+            ),
+            (
+                td("kubernetes", "k8s-1.36", "cluster-api", "x86_64"),
                 SupportProfileId::SpK8s,
             ),
             (
@@ -1051,6 +1084,10 @@ mod tests {
                 "unknown-architecture",
             ),
             (
+                td("windows", "windows-server-2025-vdi", "vdi", "aarch64"),
+                "unknown-architecture",
+            ),
+            (
                 td("windows", "windows-11", "iot", "x86_64"),
                 "unknown-edition",
             ),
@@ -1060,6 +1097,10 @@ mod tests {
             ),
             (
                 td("linux", "debian-12", "pkg", "riscv64"),
+                "unknown-architecture",
+            ),
+            (
+                td("linux", "ubuntu-26.04", "pkg", "riscv64"),
                 "unknown-architecture",
             ),
             (
@@ -1089,6 +1130,14 @@ mod tests {
             (
                 td("kubernetes", "k8s-1.28", "cluster-api", "x86_64"),
                 "unknown-os-release",
+            ),
+            (
+                td("kubernetes", "k8s-1.37", "cluster-api", "x86_64"),
+                "unknown-os-release",
+            ),
+            (
+                td("kubernetes", "k8s-1.36", "cluster-api", "s390x"),
+                "unknown-architecture",
             ),
             (
                 td("kubernetes", "k8s-1.32", "managed", "x86_64"),

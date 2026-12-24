@@ -6,6 +6,11 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 ## [Unreleased]
 
 ### Added
+- **Support-profile release floor refresh (`munio-support-profiles`):** Registered current GA
+  releases `ubuntu-26.04` (`SP-LNX-PKG-X64`/`SP-LNX-PKG-ARM64`), `windows-server-2025-vdi`
+  (`SP-VDI-MS`), and `k8s-1.34` / `k8s-1.35` / `k8s-1.36` (`SP-K8S`) in
+  `crates/munio-support-profiles/src/register.rs` and documented the registered release floors in
+  `docs/decisions/0008-support-profiles.md`.
 - **Descriptor-pinned Unix directory custody (`munio-store-local`, `munio-contracts`):**
   - Added canonical cross-domain directory marker constants in `munio-contracts::ids`
     (`MANAGEMENT_STORE_KIND_FILE`, `TRUST_ANCHOR_KIND_FILE`, `HIGH_WATER_KIND_FILE`).
