@@ -243,6 +243,7 @@ pub(super) enum HygieneBudgetKind {
     CandidateBytes,
     Lookahead,
     RatioOps,
+    DigestFailed,
 }
 
 impl HygieneBudgetKind {
@@ -253,6 +254,7 @@ impl HygieneBudgetKind {
             Self::CandidateBytes => "hygiene-work-budget-exceeded: candidate-bytes",
             Self::Lookahead => "hygiene-work-budget-exceeded: lookahead",
             Self::RatioOps => "hygiene-work-budget-exceeded: ratio-ops",
+            Self::DigestFailed => "hygiene-digest-failed",
         }
     }
 }
@@ -474,18 +476,21 @@ impl DigestCache {
         }
     }
 
-    pub(super) fn get_or_hash(&mut self, term: &str) -> [u8; 32] {
+    pub(super) fn get_or_hash(
+        &mut self,
+        term: &str,
+    ) -> Result<[u8; 32], munio_crypto::digest::DigestError> {
         if let Some(&digest) = self.entries.get(term) {
-            return digest;
+            return Ok(digest);
         }
-        let digest = sha256_bytes(term.as_bytes());
+        let digest = try_sha256_bytes(term.as_bytes())?;
         if self.entries.len() < self.max_entries
             && self.bytes.saturating_add(term.len()) <= self.max_bytes
         {
             self.bytes = self.bytes.saturating_add(term.len());
             self.entries.insert(term.to_owned(), digest);
         }
-        digest
+        Ok(digest)
     }
 }
 
@@ -651,9 +656,12 @@ impl HashMemo {
             return None;
         }
         self.hash_ops += 1;
-        let digest = match self.shared_digests.as_mut() {
+        let Ok(digest) = (match self.shared_digests.as_mut() {
             Some(shared) => shared.get_or_hash(term),
-            None => sha256_bytes(term.as_bytes()),
+            None => try_sha256_bytes(term.as_bytes()),
+        }) else {
+            self.budget_exceeded = Some(HygieneBudgetKind::DigestFailed);
+            return None;
         };
         if self.cache.len() < self.max_entries
             && self.cache_bytes.saturating_add(term.len()) <= self.max_cache_bytes
@@ -684,8 +692,8 @@ impl HashMemo {
 }
 
 /// Pure-Rust FIPS 180-4 SHA-256 returning 32 raw digest bytes.
-pub(super) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    *munio_crypto::digest::sha256(data).as_bytes()
+pub(super) fn try_sha256_bytes(data: &[u8]) -> Result<[u8; 32], munio_crypto::digest::DigestError> {
+    munio_crypto::digest::try_sha256(data).map(|digest| *digest.as_bytes())
 }
 
 pub(super) fn hex_to_sha256_bytes(hex: &str) -> Option<[u8; 32]> {
@@ -703,8 +711,8 @@ pub(super) fn hex_to_sha256_bytes(hex: &str) -> Option<[u8; 32]> {
 
 /// Pure-Rust FIPS 180-4 SHA-256 returning 64 lowercase hexadecimal characters,
 /// delegating to the shared workspace implementation in `munio-crypto`.
-pub(crate) fn sha256_hex(data: &[u8]) -> String {
-    munio_crypto::digest::sha256(data).to_hex()
+pub(crate) fn try_sha256_hex(data: &[u8]) -> Result<String, munio_crypto::digest::DigestError> {
+    munio_crypto::digest::try_sha256(data).map(|digest| digest.to_hex())
 }
 
 pub(super) fn is_lower_sha256_hex(s: &str) -> bool {

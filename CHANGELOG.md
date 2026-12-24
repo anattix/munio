@@ -46,6 +46,14 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   and subject uniqueness indexes and return `Ok(true)` only when the exact triple was consumed.
 
 ### Removed
+- **Pre-release infallible digest compatibility wrappers (`munio-crypto::digest`):** Removed the
+  seven infallible compatibility wrappers (`sha256`, `sha384`, `sha512`, `sha256_domain`,
+  `sha512_domain`, `digest_cas_object`, and `digest_plan_canonical`) that discarded update errors
+  with an all-zero sentinel digest fallback on length-bound overflow, and migrated all workspace
+  crates, `xtask`, doctests, and test suites to the explicit fallible `try_*` digest APIs
+  (`try_sha256`, `try_sha384`, `try_sha512`, `try_sha256_domain`, `try_sha512_domain`,
+  `try_digest_cas_object`, and `try_digest_plan_canonical`). Genuinely infallible FIPS 202
+  SHA3-512 helpers (`sha3_512`, `sha3_512_into`, `Sha3_512Hasher`) remain unchanged.
 - Removed the pre-release `WorkItemOrigin` enum and `WorkItem::origin` field from
   `munio-execution` (along with the `LegacyPlanAuthorizationEnvelope` verification branch), keeping
   `WorkItem` scoped strictly to the current execution delivery envelope.

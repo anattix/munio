@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use munio_contracts::mcj1::{self, JsonValue};
-use munio_crypto::digest::sha256;
+use munio_crypto::digest::{DigestError, try_sha256};
 use munio_evidence::OCSF_SCHEMA_VERSION;
 use munio_evidence::base64::encode_standard;
 use munio_evidence::ocsf::project_to_ocsf;
@@ -1094,8 +1094,8 @@ fn pq_inline_signature_value_closed_schema_and_trust_boundary_separation()
     let mldsa87_raw = vec![0xA5u8; 4627];
     let mldsa65_b64 = encode_standard(&mldsa65_raw);
     let mldsa87_b64 = encode_standard(&mldsa87_raw);
-    let mldsa65_dig = format!("sha256:{}", sha256(&mldsa65_raw).to_hex());
-    let mldsa87_dig = format!("sha256:{}", sha256(&mldsa87_raw).to_hex());
+    let mldsa65_dig = format!("sha256:{}", try_sha256(&mldsa65_raw)?.to_hex());
+    let mldsa87_dig = format!("sha256:{}", try_sha256(&mldsa87_raw)?.to_hex());
     assert_eq!(mldsa65_b64.len(), 4412);
     assert_eq!(mldsa87_b64.len(), 6172);
     assert!(mldsa87_b64.len() <= MAX_SIGNATURE_VALUE_BYTES);
@@ -1316,7 +1316,11 @@ impl KeyedTestBackend {
         }
     }
 
-    fn sign(algorithm: &str, public_key: &[u8], signing_payload: &[u8]) -> Vec<u8> {
+    fn sign(
+        algorithm: &str,
+        public_key: &[u8],
+        signing_payload: &[u8],
+    ) -> Result<Vec<u8>, DigestError> {
         let mut input =
             Vec::with_capacity(algorithm.len() + 1 + public_key.len() + 1 + signing_payload.len());
         input.extend_from_slice(algorithm.as_bytes());
@@ -1324,13 +1328,13 @@ impl KeyedTestBackend {
         input.extend_from_slice(public_key);
         input.push(0x00);
         input.extend_from_slice(signing_payload);
-        sha256(&input).as_bytes().to_vec()
+        Ok(try_sha256(&input)?.as_bytes().to_vec())
     }
 
-    fn insert_detached(&mut self, sig_bytes: Vec<u8>) -> String {
-        let digest = format!("sha256:{}", sha256(&sig_bytes).to_hex());
+    fn insert_detached(&mut self, sig_bytes: Vec<u8>) -> Result<String, DigestError> {
+        let digest = format!("sha256:{}", try_sha256(&sig_bytes)?.to_hex());
         self.detached_signatures.insert(digest.clone(), sig_bytes);
-        digest
+        Ok(digest)
     }
 }
 
@@ -1355,7 +1359,8 @@ impl SignatureVerificationBackend for KeyedTestBackend {
                 .map(Vec::as_slice)
                 .ok_or(EvidenceError::SignatureVerificationFailed { context })?,
         };
-        let expected = Self::sign(pinned.algorithm(), pinned.public_key(), signing_payload);
+        let expected = Self::sign(pinned.algorithm(), pinned.public_key(), signing_payload)
+            .map_err(|_| EvidenceError::SignatureVerificationFailed { context })?;
         if provided == expected.as_slice() {
             Ok(())
         } else {
@@ -1385,8 +1390,8 @@ fn sign_outer_02_record(
         obj.insert("signature".to_owned(), JsonValue::Object(sig));
     }
     let payload = evidence_outer_signing_payload(&value)?;
-    let sig_bytes = KeyedTestBackend::sign(algorithm, public_key, &payload);
-    let sig_digest = format!("sha256:{}", sha256(&sig_bytes).to_hex());
+    let sig_bytes = KeyedTestBackend::sign(algorithm, public_key, &payload)?;
+    let sig_digest = format!("sha256:{}", try_sha256(&sig_bytes)?.to_hex());
     if let JsonValue::Object(ref mut obj) = value
         && let Some(JsonValue::Object(sig)) = obj.get_mut("signature")
     {
@@ -1553,7 +1558,7 @@ fn pinned_signature_policy_verifies_inline_detached_and_rejects_tampering()
     let detached_bytes = detached_val.to_canonical_string()?;
 
     let mut backend = KeyedTestBackend::new();
-    let _ = backend.insert_detached(detached_sig);
+    let _ = backend.insert_detached(detached_sig)?;
 
     let mut policy = PinnedSignaturePolicy::new(backend);
     policy.register(
@@ -1603,8 +1608,8 @@ fn pinned_signature_policy_verifies_inline_detached_and_rejects_tampering()
     // malformed digest, malformed Base64, digest mismatch, and missing detached signature.
     let mut tagged_payload = DOMAIN_EVIDENCE_OUTER_SIGNING_V1.to_vec();
     tagged_payload.extend_from_slice(b"{\"direct\":\"payload\"}");
-    let valid_sig_bytes = KeyedTestBackend::sign("ml-dsa-65", signer_a_pk, &tagged_payload);
-    let valid_digest = format!("sha256:{}", sha256(&valid_sig_bytes).to_hex());
+    let valid_sig_bytes = KeyedTestBackend::sign("ml-dsa-65", signer_a_pk, &tagged_payload)?;
+    let valid_digest = format!("sha256:{}", try_sha256(&valid_sig_bytes)?.to_hex());
     let valid_b64 = encode_standard(&valid_sig_bytes);
 
     assert!(
@@ -1622,7 +1627,7 @@ fn pinned_signature_policy_verifies_inline_detached_and_rejects_tampering()
             .is_ok()
     );
 
-    let untagged_sig = KeyedTestBackend::sign("ml-dsa-65", signer_a_pk, b"direct-payload");
+    let untagged_sig = KeyedTestBackend::sign("ml-dsa-65", signer_a_pk, b"direct-payload")?;
     assert_eq!(
         policy.verify_signature(
             SignatureContext::OuterRecord,
@@ -1630,7 +1635,7 @@ fn pinned_signature_policy_verifies_inline_detached_and_rejects_tampering()
             &SignatureEnvelope {
                 signer: "signer-a".to_owned(),
                 algorithm: "ml-dsa-65".to_owned(),
-                digest: format!("sha256:{}", sha256(&untagged_sig).to_hex()),
+                digest: format!("sha256:{}", try_sha256(&untagged_sig)?.to_hex()),
                 value: Some(encode_standard(&untagged_sig)),
             },
         ),
@@ -1640,7 +1645,7 @@ fn pinned_signature_policy_verifies_inline_detached_and_rejects_tampering()
     );
 
     let bare_prefix_sig =
-        KeyedTestBackend::sign("ml-dsa-65", signer_a_pk, DOMAIN_EVIDENCE_OUTER_SIGNING_V1);
+        KeyedTestBackend::sign("ml-dsa-65", signer_a_pk, DOMAIN_EVIDENCE_OUTER_SIGNING_V1)?;
     assert_eq!(
         policy.verify_signature(
             SignatureContext::OuterRecord,
@@ -1648,7 +1653,7 @@ fn pinned_signature_policy_verifies_inline_detached_and_rejects_tampering()
             &SignatureEnvelope {
                 signer: "signer-a".to_owned(),
                 algorithm: "ml-dsa-65".to_owned(),
-                digest: format!("sha256:{}", sha256(&bare_prefix_sig).to_hex()),
+                digest: format!("sha256:{}", try_sha256(&bare_prefix_sig)?.to_hex()),
                 value: Some(encode_standard(&bare_prefix_sig)),
             },
         ),

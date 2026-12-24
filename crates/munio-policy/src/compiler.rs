@@ -3194,7 +3194,7 @@ mod tests {
         OwnershipLedgerSnapshot, OwnershipLedgerVerifier,
     };
     use crate::scope::{ScopeKind, ScopeNode};
-    use munio_crypto::digest::sha256;
+    use munio_crypto::digest::{DigestError, try_sha256};
 
     struct TestFreshnessAuthority;
 
@@ -3462,7 +3462,7 @@ mod tests {
             let policy_content_digest =
                 match revisions.get(&((*policy_id).to_owned(), *policy_revision)) {
                     Some(rev) => rev.content_digest()?,
-                    None => sha256(format!("{policy_id}@{policy_revision}").as_bytes()),
+                    None => try_sha256(format!("{policy_id}@{policy_revision}").as_bytes())?,
                 };
             let unassign_behavior = revisions
                 .get(&((*policy_id).to_owned(), *policy_revision))
@@ -3477,7 +3477,7 @@ mod tests {
                     policy_id: (*policy_id).to_owned(),
                     policy_revision: *policy_revision,
                     policy_content_digest,
-                    expected_digest: sha256(obj_id.as_bytes()),
+                    expected_digest: try_sha256(obj_id.as_bytes())?,
                     recorded_epoch: 1,
                     recorded_host_revision: 1,
                     unassign_behavior,
@@ -3553,19 +3553,19 @@ mod tests {
     fn make_pin_with_mechanism(
         resource_id: &str,
         mechanism: ResourceMechanism,
-    ) -> ResourceSchemaPin {
-        ResourceSchemaPin {
+    ) -> Result<ResourceSchemaPin, DigestError> {
+        Ok(ResourceSchemaPin {
             resource_id: resource_id.to_owned(),
             mechanism,
             schema_version: "1.0.0".to_owned(),
-            schema_digest: sha256(resource_id.as_bytes()),
+            schema_digest: try_sha256(resource_id.as_bytes())?,
             assertion_only: false,
             supports_delete: true,
             prediction_fidelity: PredictionFidelity::Native,
-        }
+        })
     }
 
-    fn make_pin(resource_id: &str) -> ResourceSchemaPin {
+    fn make_pin(resource_id: &str) -> Result<ResourceSchemaPin, DigestError> {
         make_pin_with_mechanism(resource_id, ResourceMechanism::LinuxDropIn)
     }
 
@@ -3576,8 +3576,12 @@ mod tests {
         let mut pins = BTreeMap::new();
         let mut smap = BTreeMap::new();
         for s in settings {
-            pins.entry(s.resource_id.clone())
-                .or_insert_with(|| make_pin_with_mechanism(&s.resource_id, s.mechanism));
+            if !pins.contains_key(&s.resource_id) {
+                pins.insert(
+                    s.resource_id.clone(),
+                    make_pin_with_mechanism(&s.resource_id, s.mechanism)?,
+                );
+            }
             smap.insert(s.key.clone(), s);
         }
         Ok(PolicyRevision {
@@ -3736,21 +3740,21 @@ mod tests {
         let prior = vec![
             PriorManagedSetting {
                 setting_key: "old.owned.setting".to_owned(),
-                schema_pin: make_pin("res.linux.old"),
+                schema_pin: make_pin("res.linux.old")?,
                 owner: "sec-team".to_owned(),
                 unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                 prior_lifecycle_mode: PolicyLifecycleMode::AutoCorrect,
             },
             PriorManagedSetting {
                 setting_key: "old.unowned.setting".to_owned(),
-                schema_pin: make_pin("res.linux.old"),
+                schema_pin: make_pin("res.linux.old")?,
                 owner: "sec-team".to_owned(),
                 unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                 prior_lifecycle_mode: PolicyLifecycleMode::AutoCorrect,
             },
             PriorManagedSetting {
                 setting_key: "old.persist.setting".to_owned(),
-                schema_pin: make_pin("res.linux.old"),
+                schema_pin: make_pin("res.linux.old")?,
                 owner: "sec-team".to_owned(),
                 unassign_behavior: UnassignBehavior::Persist,
                 prior_lifecycle_mode: PolicyLifecycleMode::AutoCorrect,
@@ -3960,9 +3964,9 @@ mod tests {
     }
 
     #[test]
-    fn drift_classification_and_device_restriction_helpers() {
-        let d1 = sha256(b"desired");
-        let d2 = sha256(b"drifted");
+    fn drift_classification_and_device_restriction_helpers() -> Result<(), DigestError> {
+        let d1 = try_sha256(b"desired")?;
+        let d2 = try_sha256(b"drifted")?;
         assert_eq!(
             classify_setting_drift(&d1, Some(&d1), true, false),
             DriftClassification::InSync
@@ -3987,6 +3991,7 @@ mod tests {
             evaluate_user_entitlement_against_device(EffectDecision::Deny, EffectDecision::Allow),
             EffectDecision::Deny
         );
+        Ok(())
     }
 
     #[test]
@@ -4084,7 +4089,7 @@ mod tests {
             }],
         )?;
         if let Some(pin) = rev_b.resource_pins.get_mut("res.linux.sysctl") {
-            pin.schema_digest = sha256(b"divergent-schema-digest");
+            pin.schema_digest = try_sha256(b"divergent-schema-digest")?;
         }
         let mut revs_schema = BTreeMap::new();
         revs_schema.insert(("pol-a".to_owned(), 1), rev_a.clone());
@@ -4160,14 +4165,14 @@ mod tests {
         let dup_prior = vec![
             PriorManagedSetting {
                 setting_key: "dup.key".to_owned(),
-                schema_pin: make_pin("res.old"),
+                schema_pin: make_pin("res.old")?,
                 owner: "sec-team".to_owned(),
                 unassign_behavior: UnassignBehavior::Persist,
                 prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
             },
             PriorManagedSetting {
                 setting_key: "dup.key".to_owned(),
-                schema_pin: make_pin("res.old"),
+                schema_pin: make_pin("res.old")?,
                 owner: "sec-team".to_owned(),
                 unassign_behavior: UnassignBehavior::Persist,
                 prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
@@ -4200,7 +4205,7 @@ mod tests {
 
         let bad_owner_prior = vec![PriorManagedSetting {
             setting_key: "old.key".to_owned(),
-            schema_pin: make_pin("res.old"),
+            schema_pin: make_pin("res.old")?,
             owner: "BAD OWNER".to_owned(),
             unassign_behavior: UnassignBehavior::Persist,
             prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
@@ -4414,14 +4419,14 @@ mod tests {
         let prior_active_and_old = vec![
             PriorManagedSetting {
                 setting_key: "tls.ciphers".to_owned(),
-                schema_pin: make_pin("res.tls.ciphers"),
+                schema_pin: make_pin("res.tls.ciphers")?,
                 owner: "sec-root".to_owned(),
                 unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                 prior_lifecycle_mode: PolicyLifecycleMode::AutoCorrect,
             },
             PriorManagedSetting {
                 setting_key: "old.removed".to_owned(),
-                schema_pin: make_pin("res.old"),
+                schema_pin: make_pin("res.old")?,
                 owner: "sec-root".to_owned(),
                 unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                 prior_lifecycle_mode: PolicyLifecycleMode::AutoCorrect,
@@ -4648,10 +4653,11 @@ mod tests {
         );
 
         // Prior managed settings bounds & invalid fields
+        let shared_pin = make_pin("res.x")?;
         let too_many_prior: Vec<PriorManagedSetting> = (0..=MAX_PRIOR_MANAGED_SETTINGS)
             .map(|i| PriorManagedSetting {
                 setting_key: format!("k-{i}"),
-                schema_pin: make_pin("res.x"),
+                schema_pin: shared_pin.clone(),
                 owner: "sec-root".to_owned(),
                 unassign_behavior: UnassignBehavior::Persist,
                 prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
@@ -4669,7 +4675,7 @@ mod tests {
         ));
         let bad_key_prior = [PriorManagedSetting {
             setting_key: "BAD KEY".to_owned(),
-            schema_pin: make_pin("res.x"),
+            schema_pin: make_pin("res.x")?,
             owner: "sec-root".to_owned(),
             unassign_behavior: UnassignBehavior::Persist,
             prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
@@ -4684,7 +4690,7 @@ mod tests {
                 ..
             })
         ));
-        let mut bad_pin = make_pin("res.x");
+        let mut bad_pin = make_pin("res.x")?;
         bad_pin.resource_id = "BAD RES".to_owned();
         let bad_res_prior = [PriorManagedSetting {
             setting_key: "ok.key".to_owned(),
@@ -4721,7 +4727,7 @@ mod tests {
     #[test]
     fn merge_setting_group_rejects_conflicts_mismatches_and_unknown_partial_orders()
     -> Result<(), Box<dyn std::error::Error>> {
-        let digest = sha256(b"schema");
+        let digest = try_sha256(b"schema")?;
         let pin_r1 = ResourceSchemaPin {
             resource_id: "r1".to_owned(),
             mechanism: ResourceMechanism::LinuxDropIn,
@@ -5377,7 +5383,7 @@ mod tests {
             let key = format!("prior.key.{idx:04}");
             let entry = PriorManagedSetting {
                 setting_key: key,
-                schema_pin: make_pin("munio.res.linux.sysctl"),
+                schema_pin: make_pin("munio.res.linux.sysctl")?,
                 owner: "sec-root".to_owned(),
                 unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                 prior_lifecycle_mode: PolicyLifecycleMode::AutoCorrect,
@@ -5515,7 +5521,7 @@ mod tests {
 
         // Single-field prediction_fidelity mismatch in merge_setting_group must conflict even when
         // schema_digest and assertion_only match.
-        let digest = sha256(b"same-schema");
+        let digest = try_sha256(b"same-schema")?;
         let pin_native = ResourceSchemaPin {
             resource_id: setting.resource_id.clone(),
             mechanism: ResourceMechanism::LinuxDropIn,
@@ -5608,7 +5614,7 @@ mod tests {
             .resource_pins
             .get_mut("munio.res.linux.sysctl")
         {
-            pin.schema_digest = sha256(b"alternate-schema-digest");
+            pin.schema_digest = try_sha256(b"alternate-schema-digest")?;
         }
 
         let mut rev_delete_changed = base_rev.clone();
@@ -5727,7 +5733,7 @@ mod tests {
         ));
 
         let mut wrong_dig = expected_pin.clone();
-        wrong_dig.schema_digest = sha256(b"wrong-digest");
+        wrong_dig.schema_digest = try_sha256(b"wrong-digest")?;
         assert!(matches!(
             verify_resource_schema_pin(&expected_pin, &wrong_dig),
             Err(PolicyError::ResourceSchemaPinMismatch { .. })
@@ -5836,7 +5842,7 @@ mod tests {
 
         let prior = vec![PriorManagedSetting {
             setting_key: "setting.parent_only".to_owned(),
-            schema_pin: make_pin("munio.res.linux.sysctl"),
+            schema_pin: make_pin("munio.res.linux.sysctl")?,
             owner: "parent-owner".to_owned(),
             unassign_behavior: UnassignBehavior::RemoveOnUnassign,
             prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
@@ -6449,19 +6455,19 @@ mod tests {
 
         // Prior managed settings covering monitor-only, audit-stage, non-deletable Persist,
         // and AutoCorrect with supports_delete = true.
-        let mut pin_no_del = make_pin("res.prior.nodel");
+        let mut pin_no_del = make_pin("res.prior.nodel")?;
         pin_no_del.supports_delete = false;
         let prior = vec![
             PriorManagedSetting {
                 setting_key: "prior.mon".to_owned(),
-                schema_pin: make_pin("res.prior.mon"),
+                schema_pin: make_pin("res.prior.mon")?,
                 owner: "sec-root".to_owned(),
                 unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                 prior_lifecycle_mode: PolicyLifecycleMode::MonitorOnly,
             },
             PriorManagedSetting {
                 setting_key: "prior.audit".to_owned(),
-                schema_pin: make_pin("res.prior.audit"),
+                schema_pin: make_pin("res.prior.audit")?,
                 owner: "sec-root".to_owned(),
                 unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                 prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
@@ -6475,7 +6481,7 @@ mod tests {
             },
             PriorManagedSetting {
                 setting_key: "prior.auto".to_owned(),
-                schema_pin: make_pin("res.prior.auto"),
+                schema_pin: make_pin("res.prior.auto")?,
                 owner: "sec-root".to_owned(),
                 unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                 prior_lifecycle_mode: PolicyLifecycleMode::AutoCorrect,
@@ -6934,7 +6940,7 @@ mod tests {
         //    and a verified ownership ledger!
         let prior_uncertain = vec![PriorManagedSetting {
             setting_key: "setting.prior.uncertain".to_owned(),
-            schema_pin: make_pin("res.prior"),
+            schema_pin: make_pin("res.prior")?,
             owner: "sec-root".to_owned(),
             unassign_behavior: UnassignBehavior::RemoveOnUnassign,
             prior_lifecycle_mode: PolicyLifecycleMode::AutoCorrect,
@@ -7224,7 +7230,7 @@ mod tests {
             resource_id: "res.revert.target".to_owned(),
             mechanism: ResourceMechanism::LinuxDropIn,
             schema_version: "2.4.1".to_owned(),
-            schema_digest: sha256(b"revert-schema-v241"),
+            schema_digest: try_sha256(b"revert-schema-v241")?,
             assertion_only: false,
             supports_delete: true,
             prediction_fidelity: PredictionFidelity::SynthesizedFromTest,
@@ -7239,21 +7245,21 @@ mod tests {
             },
             PriorManagedSetting {
                 setting_key: "prior.wrong_owner".to_owned(),
-                schema_pin: make_pin("res.wrong.owner"),
+                schema_pin: make_pin("res.wrong.owner")?,
                 owner: "sec-root".to_owned(),
                 unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                 prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
             },
             PriorManagedSetting {
                 setting_key: "prior.tombstoned".to_owned(),
-                schema_pin: make_pin("res.tomb"),
+                schema_pin: make_pin("res.tomb")?,
                 owner: "sec-root".to_owned(),
                 unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                 prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
             },
             PriorManagedSetting {
                 setting_key: "prior.absent".to_owned(),
-                schema_pin: make_pin("res.absent"),
+                schema_pin: make_pin("res.absent")?,
                 owner: "sec-root".to_owned(),
                 unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                 prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
@@ -7302,7 +7308,7 @@ mod tests {
                 policy_id: "pol.prior".to_owned(),
                 policy_revision: 1,
                 policy_content_digest: prior_policy_digest,
-                expected_digest: sha256(b"owned"),
+                expected_digest: try_sha256(b"owned")?,
                 recorded_epoch: 1,
                 recorded_host_revision: 1,
                 unassign_behavior: UnassignBehavior::RemoveOnUnassign,
@@ -7318,7 +7324,7 @@ mod tests {
                 policy_id: "pol.prior.other".to_owned(),
                 policy_revision: 1,
                 policy_content_digest: other_policy_digest,
-                expected_digest: sha256(b"wrong-owner"),
+                expected_digest: try_sha256(b"wrong-owner")?,
                 recorded_epoch: 1,
                 recorded_host_revision: 1,
                 unassign_behavior: UnassignBehavior::RemoveOnUnassign,
@@ -7334,7 +7340,7 @@ mod tests {
                 policy_id: "pol.prior".to_owned(),
                 policy_revision: 1,
                 policy_content_digest: prior_policy_digest,
-                expected_digest: sha256(b"tombstoned"),
+                expected_digest: try_sha256(b"tombstoned")?,
                 recorded_epoch: 1,
                 recorded_host_revision: 1,
                 unassign_behavior: UnassignBehavior::RemoveOnUnassign,
@@ -7678,7 +7684,7 @@ mod tests {
 
         // Invalid prior.schema_pin (empty schema_version or assertion_only+supports_delete)
         //    is rejected before plan emission.
-        let mut bad_ver_pin = make_pin("res.badver");
+        let mut bad_ver_pin = make_pin("res.badver")?;
         bad_ver_pin.schema_version = String::new();
         let prior_bad_ver = [PriorManagedSetting {
             setting_key: "prior.owned".to_owned(),
@@ -7710,7 +7716,7 @@ mod tests {
             }),
             Err(PolicyError::InvalidDocument(_))
         ));
-        let mut bad_assert_pin = make_pin("res.badassert");
+        let mut bad_assert_pin = make_pin("res.badassert")?;
         bad_assert_pin.assertion_only = true;
         bad_assert_pin.supports_delete = true;
         let prior_bad_assert = [PriorManagedSetting {
@@ -7845,7 +7851,7 @@ mod tests {
         bad_rev_id.approved_revisions = BTreeSet::from([ApprovedPolicyRevision {
             policy_id: "BAD POLICY".to_owned(),
             revision: 1,
-            content_digest: sha256(b"bad"),
+            content_digest: try_sha256(b"bad")?,
         }]);
         assert!(matches!(
             bad_rev_id.canonical_payload_digest(),
@@ -7858,7 +7864,7 @@ mod tests {
         zero_rev.approved_revisions = BTreeSet::from([ApprovedPolicyRevision {
             policy_id: "pol.auto".to_owned(),
             revision: 0,
-            content_digest: sha256(b"zero"),
+            content_digest: try_sha256(b"zero")?,
         }]);
         assert!(matches!(
             zero_rev.canonical_payload_digest(),
@@ -8010,18 +8016,18 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         // Validate exact 64-byte schema_version acceptance alongside 65-byte and whitespace
         // rejection.
-        let mut pin_ok_64 = make_pin("res.pin64");
+        let mut pin_ok_64 = make_pin("res.pin64")?;
         pin_ok_64.schema_version = "v".repeat(64);
         assert!(validate_resource_schema_pin(&pin_ok_64, "schema_pin").is_ok());
 
-        let mut pin_too_long = make_pin("res.pin65");
+        let mut pin_too_long = make_pin("res.pin65")?;
         pin_too_long.schema_version = "v".repeat(65);
         assert!(matches!(
             validate_resource_schema_pin(&pin_too_long, "schema_pin"),
             Err(PolicyError::InvalidDocument(_))
         ));
 
-        let mut pin_space = make_pin("res.pinspace");
+        let mut pin_space = make_pin("res.pinspace")?;
         pin_space.schema_version = "1.0 0".to_owned();
         assert!(matches!(
             validate_resource_schema_pin(&pin_space, "schema_pin"),
@@ -8575,7 +8581,7 @@ mod tests {
 
         let prior = vec![PriorManagedSetting {
             setting_key: "prior.uncovered".to_owned(),
-            schema_pin: make_pin("res.prior.uncovered"),
+            schema_pin: make_pin("res.prior.uncovered")?,
             owner: "sec-root".to_owned(),
             unassign_behavior: UnassignBehavior::RemoveOnUnassign,
             prior_lifecycle_mode: PolicyLifecycleMode::AutoCorrect,
@@ -8705,7 +8711,7 @@ mod tests {
             schema_pin: make_pin_with_mechanism(
                 "res.prior.managed",
                 ResourceMechanism::WindowsRegistryAdmx,
-            ),
+            )?,
             owner: "sec-root".to_owned(),
             unassign_behavior: UnassignBehavior::Persist,
             prior_lifecycle_mode: PolicyLifecycleMode::MonitorOnly,
@@ -8764,7 +8770,7 @@ mod tests {
         let mut spoof_unassign = authentic_prior.clone();
         spoof_unassign.unassign_behavior = UnassignBehavior::RemoveOnUnassign;
         let mut spoof_pin = authentic_prior.clone();
-        spoof_pin.schema_pin = make_pin("res.attacker.target");
+        spoof_pin.schema_pin = make_pin("res.attacker.target")?;
         let mut spoof_mode = authentic_prior.clone();
         spoof_mode.prior_lifecycle_mode = PolicyLifecycleMode::AutoCorrect;
         for tampered in [spoof_unassign, spoof_pin, spoof_mode] {
@@ -8860,7 +8866,7 @@ mod tests {
             exact_approved.insert(ApprovedPolicyRevision {
                 policy_id: format!("pol.appr.{idx:04}"),
                 revision: 1,
-                content_digest: sha256(format!("rev-{idx}").as_bytes()),
+                content_digest: try_sha256(format!("rev-{idx}").as_bytes())?,
             });
         }
         let exact_auth = AutoCorrectAuthorization {
@@ -8883,7 +8889,7 @@ mod tests {
         over_approved.insert(ApprovedPolicyRevision {
             policy_id: format!("pol.appr.{:04}", crate::scope::MAX_POLICY_ASSIGNMENTS),
             revision: 1,
-            content_digest: sha256(b"rev-overflow"),
+            content_digest: try_sha256(b"rev-overflow")?,
         });
         let over_auth = AutoCorrectAuthorization {
             authorization_id: "auth-over".to_owned(),
@@ -8906,8 +8912,8 @@ mod tests {
                 ..
             })
         ));
-        let good_digest = sha256(b"rev-good");
-        let wrong_digest = sha256(b"rev-wrong");
+        let good_digest = try_sha256(b"rev-good")?;
+        let wrong_digest = try_sha256(b"rev-wrong")?;
         let verified_single = verify_auth_with(
             "auth-single",
             tid.clone(),
@@ -8983,7 +8989,7 @@ mod tests {
         ];
         let unowned_prior = PriorManagedSetting {
             setting_key: "setting.unknown".to_owned(),
-            schema_pin: make_pin("res.unknown"),
+            schema_pin: make_pin("res.unknown")?,
             owner: "sec-root".to_owned(),
             unassign_behavior: UnassignBehavior::RemoveOnUnassign,
             prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
@@ -9031,7 +9037,7 @@ mod tests {
         // missing setting in prior revision, and owner mismatch.
         let prior_entry = PriorManagedSetting {
             setting_key: "prior.edge".to_owned(),
-            schema_pin: make_pin("res.prior.edge"),
+            schema_pin: make_pin("res.prior.edge")?,
             owner: "sec-root".to_owned(),
             unassign_behavior: UnassignBehavior::Persist,
             prior_lifecycle_mode: PolicyLifecycleMode::MonitorOnly,
@@ -9148,7 +9154,7 @@ mod tests {
         revs_noset.insert(("pol.base.edge".to_owned(), 1), rev_base.clone());
         let other_prior = PriorManagedSetting {
             setting_key: "prior.different".to_owned(),
-            schema_pin: make_pin("res.prior.different"),
+            schema_pin: make_pin("res.prior.different")?,
             owner: "sec-root".to_owned(),
             unassign_behavior: UnassignBehavior::Persist,
             prior_lifecycle_mode: PolicyLifecycleMode::MonitorOnly,
@@ -9198,7 +9204,7 @@ mod tests {
         revs_own.insert(("pol.base.edge".to_owned(), 1), rev_base.clone());
         let wrong_owner_prior = PriorManagedSetting {
             setting_key: "prior.edge".to_owned(),
-            schema_pin: make_pin("res.prior.edge"),
+            schema_pin: make_pin("res.prior.edge")?,
             owner: "sec-other".to_owned(),
             unassign_behavior: UnassignBehavior::Persist,
             prior_lifecycle_mode: PolicyLifecycleMode::MonitorOnly,
@@ -9319,7 +9325,7 @@ mod tests {
         }];
         let prior_res_drift = PriorManagedSetting {
             setting_key: "setting.ddm".to_owned(),
-            schema_pin: make_pin_with_mechanism("res.ddm.v1", ResourceMechanism::MacOsProfileDdm),
+            schema_pin: make_pin_with_mechanism("res.ddm.v1", ResourceMechanism::MacOsProfileDdm)?,
             owner: "owner-new".to_owned(),
             unassign_behavior: UnassignBehavior::Persist,
             prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
@@ -9349,7 +9355,7 @@ mod tests {
         ));
         let prior_owner_drift = PriorManagedSetting {
             setting_key: "setting.ddm".to_owned(),
-            schema_pin: make_pin_with_mechanism("res.ddm.v2", ResourceMechanism::MacOsProfileDdm),
+            schema_pin: make_pin_with_mechanism("res.ddm.v2", ResourceMechanism::MacOsProfileDdm)?,
             owner: "owner-old".to_owned(),
             unassign_behavior: UnassignBehavior::Persist,
             prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
@@ -9481,7 +9487,7 @@ mod tests {
     fn schema_pin_verification_and_extraction_enforce_mechanism_binding()
     -> Result<(), Box<dyn std::error::Error>> {
         let expected =
-            make_pin_with_mechanism("res.win.lockout", ResourceMechanism::WindowsSecurityPolicy);
+            make_pin_with_mechanism("res.win.lockout", ResourceMechanism::WindowsSecurityPolicy)?;
         let mut wrong_mech = expected.clone();
         wrong_mech.mechanism = ResourceMechanism::WindowsPolicyCsp;
         assert!(matches!(
@@ -10026,7 +10032,7 @@ mod tests {
             schema_pin: make_pin_with_mechanism(
                 "res.win.csp.lockout",
                 ResourceMechanism::WindowsRegistryAdmx,
-            ),
+            )?,
             owner: "sec-win".to_owned(),
             unassign_behavior: UnassignBehavior::Persist,
             prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
@@ -10153,7 +10159,7 @@ mod tests {
             schema_pin: make_pin_with_mechanism(
                 "res.win.secpol.lockout",
                 ResourceMechanism::WindowsSecurityPolicy,
-            ),
+            )?,
             owner: "sec-win".to_owned(),
             unassign_behavior: UnassignBehavior::RemoveOnUnassign,
             prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
@@ -10208,7 +10214,7 @@ mod tests {
             interval_seconds: 300,
             jitter_bps: 500,
         };
-        let pin = make_pin_with_mechanism("res.linux.sysctl", ResourceMechanism::LinuxDropIn);
+        let pin = make_pin_with_mechanism("res.linux.sysctl", ResourceMechanism::LinuxDropIn)?;
 
         // 1. MAX_EFFECTIVE_SETTINGS: 512 distinct settings across 2 revisions (256 each) succeed;
         //    a 3rd revision adding the 513th distinct setting fails closed with BoundExceeded.
@@ -10541,7 +10547,7 @@ mod tests {
             interval_seconds: 300,
             jitter_bps: 500,
         };
-        let pin = make_pin_with_mechanism("res.linux.sysctl", ResourceMechanism::LinuxDropIn);
+        let pin = make_pin_with_mechanism("res.linux.sysctl", ResourceMechanism::LinuxDropIn)?;
 
         // 1. Omitted active Persist ledger record emits UnassignDiagnostic::RetainedResidue.
         let active_rev = make_revision(
@@ -11412,7 +11418,7 @@ mod tests {
             resource_id: "res.dropin".to_owned(),
             mechanism: ResourceMechanism::LinuxDropIn,
             schema_version: "1.0.0".to_owned(),
-            schema_digest: sha256(b"res.dropin:1.0.0"),
+            schema_digest: try_sha256(b"res.dropin:1.0.0")?,
             assertion_only: false,
             supports_delete: true,
             prediction_fidelity: PredictionFidelity::Native,
@@ -12342,7 +12348,7 @@ mod tests {
         // fails closed during compilation.
         let prior = vec![PriorManagedSetting {
             setting_key: "prior.mismatch.unassign".to_owned(),
-            schema_pin: make_pin("res.prior.mismatch"),
+            schema_pin: make_pin("res.prior.mismatch")?,
             owner: "sec-root".to_owned(),
             unassign_behavior: UnassignBehavior::RemoveOnUnassign,
             prior_lifecycle_mode: PolicyLifecycleMode::AuditStage,
@@ -12370,7 +12376,7 @@ mod tests {
                 policy_id: "pol.prior.unassign".to_owned(),
                 policy_revision: 1,
                 policy_content_digest: prior_digest,
-                expected_digest: sha256(b"prior-mismatch"),
+                expected_digest: try_sha256(b"prior-mismatch")?,
                 recorded_epoch: 1,
                 recorded_host_revision: 1,
                 unassign_behavior: UnassignBehavior::Persist,

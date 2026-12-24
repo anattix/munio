@@ -3,10 +3,10 @@ use std::fs;
 use std::path::Path;
 
 use super::{
-    DigestBuildHasher, DigestCache, EncodedTokenClass, HashMemo, HygieneBuildHasher,
-    MAX_CANDIDATE_BYTES_HARD_CAP, MAX_CANDIDATE_BYTES_PER_PROBE, MAX_CANONICAL_TERM_BYTES,
-    MAX_CANONICAL_TERM_SEGMENTS, MAX_COLLAPSED_LEET_SEGMENTS, MAX_COLLAPSED_SEGMENT_BYTES,
-    MAX_HASH_MEMO_BYTES, MAX_HASH_MEMO_ENTRIES, MAX_HASH_OPS_HARD_CAP,
+    DigestBuildHasher, DigestCache, EncodedTokenClass, HashMemo, HygieneBudgetKind,
+    HygieneBuildHasher, MAX_CANDIDATE_BYTES_HARD_CAP, MAX_CANDIDATE_BYTES_PER_PROBE,
+    MAX_CANONICAL_TERM_BYTES, MAX_CANONICAL_TERM_SEGMENTS, MAX_COLLAPSED_LEET_SEGMENTS,
+    MAX_COLLAPSED_SEGMENT_BYTES, MAX_HASH_MEMO_BYTES, MAX_HASH_MEMO_ENTRIES, MAX_HASH_OPS_HARD_CAP,
     MAX_HASH_OPS_PER_ELIGIBLE_SEGMENT, MAX_HASH_OPS_PER_NORMALIZED_BYTE, MAX_HASH_OPS_PER_SCAN,
     MAX_HASH_PROBES_HARD_CAP, MAX_HASH_PROBES_PER_HASH_OP, MAX_HYGIENE_AGGREGATE_BYTES,
     MAX_HYGIENE_FILE_BYTES, MAX_INTERNAL_BIGRAM_BYTES, MAX_INTERNAL_BIGRAM_SEGMENTS,
@@ -24,28 +24,30 @@ use super::{
     parse_html_single_letter_open_tag_end, parse_text_hygiene_rules, pinned_baseline_policy,
     precompute_token_case_segments, read_bounded, scan_file_bytes_with_budget,
     scan_single_char_runs, scan_tree_for_internal_endpoints, select_effective_git_range,
-    sha256_bytes, sha256_hex, split_dco_trailer_lines, strip_html_markup,
-    strip_html_markup_with_meta, strip_markdown_formatting, synthetic_case_transition_policy,
-    synthetic_policy, validate_git_commit_range_with_policy, validate_git_log_records,
-    validate_no_internal_endpoints, validate_normalized_public_neutrality,
-    validate_public_neutrality_with_policy, validate_public_neutrality_with_policy_and_limit,
+    split_dco_trailer_lines, strip_html_markup, strip_html_markup_with_meta,
+    strip_markdown_formatting, synthetic_case_transition_policy, synthetic_policy,
+    try_sha256_bytes, try_sha256_hex, validate_git_commit_range_with_policy,
+    validate_git_log_records, validate_no_internal_endpoints,
+    validate_normalized_public_neutrality, validate_public_neutrality_with_policy,
+    validate_public_neutrality_with_policy_and_limit,
     validate_public_neutrality_with_policy_counted, validate_public_neutrality_with_policy_stats,
     validate_text_neutrality_with_policy, validate_text_neutrality_with_policy_cached,
     verify_git_commit_rev,
 };
 
-fn synthetic_hashed_budget_policy() -> TextHygienePolicy {
+fn synthetic_hashed_budget_policy() -> Result<TextHygienePolicy, munio_crypto::digest::DigestError>
+{
     let mut hashed_policy = TextHygienePolicy::default();
     hashed_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"cobalt"));
+        .insert(try_sha256_hex(b"cobalt")?);
     hashed_policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"epoch"), 1);
+        .insert(try_sha256_hex(b"epoch")?, 1);
     hashed_policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"cycle"), 1);
-    hashed_policy
+        .insert(try_sha256_hex(b"cycle")?, 1);
+    Ok(hashed_policy)
 }
 
 pub(super) fn assert_large_corpus_cache_sanity() {
@@ -121,7 +123,12 @@ pub(super) fn assert_large_corpus_cache_sanity() {
     assert_eq!(memo_check.lookup_or_hash("probe"), first);
     assert_eq!(memo_check.hits, 1);
 
-    let dummy_term: HashSet<[u8; 32]> = [sha256_bytes(b"zzznevermatch")].into_iter().collect();
+    let dummy_res = try_sha256_bytes(b"zzznevermatch");
+    assert!(dummy_res.is_ok());
+    let Ok(dummy_hash) = dummy_res else {
+        return;
+    };
+    let dummy_term: HashSet<[u8; 32]> = [dummy_hash].into_iter().collect();
     let pair_norm = normalize_decoded_for_hygiene_with_case("XqZv YbQh XqZv YbQh XqZv YbQh");
     let pair_tokens = extract_word_tokens(&pair_norm.text);
     let pair_segs =
@@ -153,7 +160,7 @@ pub(super) fn assert_large_corpus_cache_sanity() {
     );
 
     let mut dummy_numbered = HashMap::new();
-    dummy_numbered.insert(sha256_bytes(b"zzznevermatch"), 1usize);
+    dummy_numbered.insert(dummy_hash, 1usize);
     let num_once_norm = normalize_decoded_for_hygiene_with_case("XqZvJkWp 1");
     let num_once_tokens = extract_word_tokens(&num_once_norm.text);
     let num_once_segs = precompute_token_case_segments(
@@ -244,7 +251,12 @@ pub(super) fn assert_large_corpus_cache_sanity() {
         let_once.total_probes()
     );
 
-    let bigram_hashes: HashSet<[u8; 32]> = [sha256_bytes(b"alpha beta")].into_iter().collect();
+    let ab_res = try_sha256_bytes(b"alpha beta");
+    assert!(ab_res.is_ok());
+    let Ok(ab_hash) = ab_res else {
+        return;
+    };
+    let bigram_hashes: HashSet<[u8; 32]> = [ab_hash].into_iter().collect();
     // Left EncodedEdge + Right Normal multi-segment prefix (verifies `token_high_entropy[idx + 1]`
     // and partial right candidate skipping logic).
     let edge_norm_sample = normalize_decoded_for_hygiene_with_case("fooAlpha BeTaHelper");
@@ -321,7 +333,12 @@ pub(super) fn assert_large_corpus_cache_sanity() {
         let b_norm = normalize_decoded_for_hygiene_with_case(sample);
         let b_tokens = extract_word_tokens(&b_norm.text);
         let b_segs = precompute_token_case_segments(&b_tokens, &b_norm.text, &b_norm.byte_case);
-        let b_hashes: HashSet<[u8; 32]> = [sha256_bytes(target_bigram)].into_iter().collect();
+        let target_res = try_sha256_bytes(target_bigram);
+        assert!(target_res.is_ok());
+        let Ok(target_hash) = target_res else {
+            return;
+        };
+        let b_hashes: HashSet<[u8; 32]> = [target_hash].into_iter().collect();
         let mut b_memo = HashMemo::new();
         assert_eq!(
             contains_hashed_term_with_segments(
@@ -394,7 +411,7 @@ fn bounded_reads_and_hash_memoization_enforce_file_and_op_budgets() -> Result<()
     );
 
     // Representative repeated-token input succeeds without exhausting the work budget.
-    let hashed_policy = synthetic_hashed_budget_policy();
+    let hashed_policy = synthetic_hashed_budget_policy().map_err(|e| e.to_string())?;
     let repeated = "alpha beta gamma delta ".repeat(5_000);
     assert_eq!(
         validate_text_neutrality_with_policy(&repeated, &hashed_policy),
@@ -424,8 +441,9 @@ fn bounded_reads_and_hash_memoization_enforce_file_and_op_budgets() -> Result<()
 }
 
 #[test]
-fn standards_citations_markup_unicode_digits_and_encoding_depth_boundaries() {
-    let hashed_policy = synthetic_hashed_budget_policy();
+fn standards_citations_markup_unicode_digits_and_encoding_depth_boundaries()
+-> Result<(), munio_crypto::digest::DigestError> {
+    let hashed_policy = synthetic_hashed_budget_policy()?;
 
     // Citation context only exempts algorithm step/round vocabulary, never planning prefixes.
     assert_eq!(
@@ -583,11 +601,13 @@ fn standards_citations_markup_unicode_digits_and_encoding_depth_boundaries() {
         validate_text_neutrality_with_policy(&pass9, &hashed_policy),
         Err("excessive-encoding-depth".to_owned())
     );
+    Ok(())
 }
 
 #[test]
-fn git_range_resolution_patch_scanning_and_dco_trailer_splitting() {
-    let hashed_policy = synthetic_hashed_budget_policy();
+fn git_range_resolution_patch_scanning_and_dco_trailer_splitting()
+-> Result<(), munio_crypto::digest::DigestError> {
+    let hashed_policy = synthetic_hashed_budget_policy()?;
 
     // Diverged-history merge-base range resolution: accepts diverged branches by scoping to
     // `merge_base..head`, rejects unrelated histories and reversed/empty ranges.
@@ -727,6 +747,7 @@ diff --git a/README.md b/README.md
         split_dco_trailer_lines(single_line_dco, "cobalt@example.org", "cobalt@example.org");
     assert_eq!(dco_single, vec![single_line_dco]);
     assert!(prose_single.is_empty());
+    Ok(())
 }
 
 #[test]
@@ -977,11 +998,12 @@ fn case_transition_boundaries_and_plaintext_matchers_preserve_benign_camel_case(
 }
 
 #[test]
-fn hashed_case_transitions_and_technical_compound_exemptions() {
+fn hashed_case_transitions_and_technical_compound_exemptions()
+-> Result<(), munio_crypto::digest::DigestError> {
     // Full policy checks covering hashed terms, multi-word hashed terms, leetspeak inside
     // camelCase, hashed lettered prefixes (with plural/inflection exemptions intact), and
     // hashed numbered prefixes.
-    let mut policy = synthetic_case_transition_policy();
+    let mut policy = synthetic_case_transition_policy()?;
 
     for (bad, expected) in [
         ("myCobalt", "forbidden-public-neutrality-marker"),
@@ -1166,7 +1188,7 @@ fn hashed_case_transitions_and_technical_compound_exemptions() {
         "pinned baseline policy must parse cleanly"
     );
     let Ok(base_policy) = baseline else {
-        return;
+        return Ok(());
     };
     policy.technical_compound_exemptions = base_policy.technical_compound_exemptions.clone();
     for exact_exempt in [
@@ -1226,18 +1248,20 @@ fn hashed_case_transitions_and_technical_compound_exemptions() {
             "expected bare prose or non-exact technical compound `{bare_prose_or_extended}` to fail closed"
         );
     }
+    Ok(())
 }
 
 #[test]
-fn multi_segment_collapsed_terms_and_split_prefixes() {
-    let policy = synthetic_case_transition_policy();
+fn multi_segment_collapsed_terms_and_split_prefixes()
+-> Result<(), munio_crypto::digest::DigestError> {
+    let policy = synthetic_case_transition_policy()?;
     // Multi-segment collapsed hashed terms (4+ case segments) and intra-token multiword
     // internal splits must be caught regardless of internal case-split count (within
     // MAX_COLLAPSED_SEGMENT_BYTES), while benign controls pass.
     let mut bramble_policy = TextHygienePolicy::default();
     bramble_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"bramble"));
+        .insert(try_sha256_hex(b"bramble")?);
     for bramble_bad in [
         "myBrAmBlE",
         "BrAmBlEHelper",
@@ -1260,7 +1284,7 @@ fn multi_segment_collapsed_terms_and_split_prefixes() {
     let mut bramble_phrase_policy = TextHygienePolicy::default();
     bramble_phrase_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"bramble beta"));
+        .insert(try_sha256_hex(b"bramble beta")?);
     assert_eq!(
         validate_public_neutrality_with_policy("myBrAmBlE BeTaHelper", &bramble_phrase_policy),
         Err("forbidden-public-neutrality-marker".to_owned())
@@ -1354,7 +1378,7 @@ fn multi_segment_collapsed_terms_and_split_prefixes() {
     let mut hash_only_phrase_policy = TextHygienePolicy::default();
     hash_only_phrase_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"alpha beta"));
+        .insert(try_sha256_hex(b"alpha beta")?);
     let mut plain_phrase_policy = TextHygienePolicy::default();
     plain_phrase_policy
         .forbidden_terms
@@ -1443,7 +1467,7 @@ fn multi_segment_collapsed_terms_and_split_prefixes() {
     let dedup_norm = normalize_decoded_for_hygiene_with_case("myAlpha BeTaHelper");
     let mut uncached_memo = HashMemo::with_limits(0, 256);
     let dedup_tokens = extract_word_tokens(&dedup_norm.text);
-    let empty_hashes: HashSet<[u8; 32]> = HashSet::from([sha256_bytes(b"unrelated")]);
+    let empty_hashes: HashSet<[u8; 32]> = HashSet::from([try_sha256_bytes(b"unrelated")?]);
     assert!(!contains_hashed_term(
         &dedup_tokens,
         &dedup_norm.text,
@@ -1460,19 +1484,21 @@ fn multi_segment_collapsed_terms_and_split_prefixes() {
         uncached_memo.hash_ops, 26,
         "boundary and intra-token loops must skip already-probed whole-token pairs"
     );
+    Ok(())
 }
 
 #[test]
-fn work_budget_scaling_and_benign_corpora_headroom() {
+fn work_budget_scaling_and_benign_corpora_headroom() -> Result<(), munio_crypto::digest::DigestError>
+{
     assert_large_corpus_cache_sanity();
-    let policy = synthetic_case_transition_policy();
+    let policy = synthetic_case_transition_policy()?;
     let baseline = pinned_baseline_policy();
     assert!(
         baseline.is_ok(),
         "pinned baseline policy must parse cleanly"
     );
     let Ok(base_policy) = baseline else {
-        return;
+        return Ok(());
     };
     // Work-budget efficiency and capped linear scaling: plain non-camelCase runs avoid
     // redundant unit-run probes, single cumulative allowance clamps normalized-length scaling
@@ -1593,19 +1619,21 @@ fn work_budget_scaling_and_benign_corpora_headroom() {
         Ok(()),
         "markup-bearing identifier-dense corpus must pass neutrality budget"
     );
+    Ok(())
 }
 
 #[test]
-fn collapsed_segment_byte_cap_and_boundary_exact_limits() {
+fn collapsed_segment_byte_cap_and_boundary_exact_limits()
+-> Result<(), munio_crypto::digest::DigestError> {
     let baseline = pinned_baseline_policy();
     assert!(
         baseline.is_ok(),
         "pinned baseline policy must parse cleanly"
     );
     let Ok(base_policy) = baseline else {
-        return;
+        return Ok(());
     };
-    let empty_hashes: HashSet<[u8; 32]> = HashSet::from([sha256_bytes(b"unrelated")]);
+    let empty_hashes: HashSet<[u8; 32]> = HashSet::from([try_sha256_bytes(b"unrelated")?]);
     // Exact boundary coverage for MAX_COLLAPSED_SEGMENT_BYTES (24 bytes), internal bigram
     // split length guards, adjacent 2-segment >24-byte bigrams, >24-byte boundary collapses,
     // 3-token boundary collapses, and percentage-score numeric LHS guard.
@@ -1716,22 +1744,22 @@ fn collapsed_segment_byte_cap_and_boundary_exact_limits() {
     let mut hashed_len_policy = TextHygienePolicy::default();
     hashed_len_policy
         .lettered_prefix_sha256
-        .insert(sha256_hex(b"abcdefghijklmopqrstuvwx")); // 23 bytes
+        .insert(try_sha256_hex(b"abcdefghijklmopqrstuvwx")?); // 23 bytes
     hashed_len_policy
         .lettered_prefix_sha256
-        .insert(sha256_hex(b"abcdefghijklmopqrstuvwxy")); // 24 bytes
+        .insert(try_sha256_hex(b"abcdefghijklmopqrstuvwxy")?); // 24 bytes
     hashed_len_policy
         .lettered_prefix_sha256
-        .insert(sha256_hex(b"abcdefghijklmopqrstuvwxyz")); // 25 bytes
+        .insert(try_sha256_hex(b"abcdefghijklmopqrstuvwxyz")?); // 25 bytes
     hashed_len_policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"abcdefghijklmopqrstuvwx"), 1);
+        .insert(try_sha256_hex(b"abcdefghijklmopqrstuvwx")?, 1);
     hashed_len_policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"abcdefghijklmopqrstuvwxy"), 1);
+        .insert(try_sha256_hex(b"abcdefghijklmopqrstuvwxy")?, 1);
     hashed_len_policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"abcdefghijklmopqrstuvwxyz"), 1);
+        .insert(try_sha256_hex(b"abcdefghijklmopqrstuvwxyz")?, 1);
     assert_eq!(
         validate_public_neutrality_with_policy("myAbCdEfGhIjKlMoPqRsTuVwXa", &hashed_len_policy),
         Err("forbidden-public-neutrality-marker".to_owned())
@@ -1771,28 +1799,28 @@ fn collapsed_segment_byte_cap_and_boundary_exact_limits() {
     let mut boundary_policy = TextHygienePolicy::default();
     boundary_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"twelvecharsa thirteenchars"));
+        .insert(try_sha256_hex(b"twelvecharsa thirteenchars")?);
     boundary_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"ab cdefg"));
+        .insert(try_sha256_hex(b"ab cdefg")?);
     boundary_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"abcde fg"));
+        .insert(try_sha256_hex(b"abcde fg")?);
     boundary_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"a cdefg"));
+        .insert(try_sha256_hex(b"a cdefg")?);
     boundary_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"abcde f"));
+        .insert(try_sha256_hex(b"abcde f")?);
     boundary_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"thirteencharathirteencharb"));
+        .insert(try_sha256_hex(b"thirteencharathirteencharb")?);
     boundary_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"eightchaeightchbeightchc"));
+        .insert(try_sha256_hex(b"eightchaeightchbeightchc")?);
     boundary_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"eightchaninecharbeightchc"));
+        .insert(try_sha256_hex(b"eightchaninecharbeightchc")?);
     for must_reject in [
         "myTwelvecharsaThirteenchars",
         "AbCdeFg",
@@ -1809,7 +1837,7 @@ fn collapsed_segment_byte_cap_and_boundary_exact_limits() {
     let mut left_two_policy = TextHygienePolicy::default();
     left_two_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"ab cdefg"));
+        .insert(try_sha256_hex(b"ab cdefg")?);
     assert_eq!(
         validate_public_neutrality_with_policy("AbCdeFg", &left_two_policy),
         Err("forbidden-public-neutrality-marker".to_owned())
@@ -1817,7 +1845,7 @@ fn collapsed_segment_byte_cap_and_boundary_exact_limits() {
     let mut right_two_policy = TextHygienePolicy::default();
     right_two_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"abcde fg"));
+        .insert(try_sha256_hex(b"abcde fg")?);
     assert_eq!(
         validate_public_neutrality_with_policy("AbCdeFg", &right_two_policy),
         Err("forbidden-public-neutrality-marker".to_owned())
@@ -1853,7 +1881,7 @@ fn collapsed_segment_byte_cap_and_boundary_exact_limits() {
     let mut inter_bigram_policy = TextHygienePolicy::default();
     inter_bigram_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"eightchaeightchb thirteencharb"));
+        .insert(try_sha256_hex(b"eightchaeightchb thirteencharb")?);
     assert_eq!(
         validate_public_neutrality_with_policy(
             "PreEightchaEightchb ThirteencharbPost",
@@ -1862,6 +1890,7 @@ fn collapsed_segment_byte_cap_and_boundary_exact_limits() {
         Ok(()),
         "intermediate multi-segment boundary bigram exceeding MAX_INTERNAL_BIGRAM_BYTES must remain bounded"
     );
+    Ok(())
 }
 
 #[test]
@@ -1987,9 +2016,12 @@ fn standards_citation_context_requires_numeric_standard_identifiers() {
 }
 
 #[test]
-fn lettered_prefix_case_b_requires_term_separators_between_adjacent_tokens() {
+fn lettered_prefix_case_b_requires_term_separators_between_adjacent_tokens()
+-> Result<(), munio_crypto::digest::DigestError> {
     let mut policy = TextHygienePolicy::default();
-    policy.lettered_prefix_sha256.insert(sha256_hex(b"track"));
+    policy
+        .lettered_prefix_sha256
+        .insert(try_sha256_hex(b"track")?);
     assert_eq!(
         validate_public_neutrality_with_policy("fast track ^ a", &policy),
         Ok(()),
@@ -2012,18 +2044,20 @@ fn lettered_prefix_case_b_requires_term_separators_between_adjacent_tokens() {
             "Case B separator in `{sep_sample}` must trigger"
         );
     }
+    Ok(())
 }
 
 #[test]
-fn long_camel_case_tokens_preserve_local_matching_at_and_beyond_sixteen_segments() {
+fn long_camel_case_tokens_preserve_local_matching_at_and_beyond_sixteen_segments()
+-> Result<(), munio_crypto::digest::DigestError> {
     let synthetic = TextHygienePolicy {
         forbidden_term_sha256: BTreeSet::from([
-            sha256_hex(b"cobalt"),
-            sha256_hex(b"alpha beta"),
-            sha256_hex(b"zzzq"),
+            try_sha256_hex(b"cobalt")?,
+            try_sha256_hex(b"alpha beta")?,
+            try_sha256_hex(b"zzzq")?,
         ]),
-        lettered_prefix_sha256: BTreeSet::from([sha256_hex(b"channel")]),
-        numbered_prefix_sha256: BTreeMap::from([(sha256_hex(b"epoch"), 1)]),
+        lettered_prefix_sha256: BTreeSet::from([try_sha256_hex(b"channel")?]),
+        numbered_prefix_sha256: BTreeMap::from([(try_sha256_hex(b"epoch")?, 1)]),
         ..TextHygienePolicy::default()
     };
     let baseline = pinned_baseline_policy();
@@ -2032,7 +2066,7 @@ fn long_camel_case_tokens_preserve_local_matching_at_and_beyond_sixteen_segments
         "pinned baseline policy must parse cleanly"
     );
     let Ok(base_policy) = baseline else {
-        return;
+        return Ok(());
     };
 
     const LEAD_SEGS: [&str; 24] = [
@@ -2135,6 +2169,7 @@ fn long_camel_case_tokens_preserve_local_matching_at_and_beyond_sixteen_segments
             "pinned baseline must preserve non-empty hashed policy sets"
         );
     }
+    Ok(())
 }
 
 #[test]
@@ -2335,12 +2370,13 @@ fn dense_unique_multi_segment_identifier_corpus_passes_with_hard_cap() {
 }
 
 #[test]
-fn lettered_prefix_matching_applies_leetspeak_folding_and_preserves_inflections() {
+fn lettered_prefix_matching_applies_leetspeak_folding_and_preserves_inflections()
+-> Result<(), munio_crypto::digest::DigestError> {
     let synthetic = TextHygienePolicy {
         lettered_prefix_sha256: BTreeSet::from([
-            sha256_hex(b"channel"),
-            sha256_hex(b"track"),
-            sha256_hex(b"batch"),
+            try_sha256_hex(b"channel")?,
+            try_sha256_hex(b"track")?,
+            try_sha256_hex(b"batch")?,
         ]),
         ..TextHygienePolicy::default()
     };
@@ -2382,16 +2418,18 @@ fn lettered_prefix_matching_applies_leetspeak_folding_and_preserves_inflections(
             "expected ordinary inflection `{clean}` to remain exempt"
         );
     }
+    Ok(())
 }
 
 #[test]
-fn single_char_token_runs_share_hashing_and_enforce_probe_budgets() {
+fn single_char_token_runs_share_hashing_and_enforce_probe_budgets()
+-> Result<(), munio_crypto::digest::DigestError> {
     let synthetic = TextHygienePolicy {
-        forbidden_term_sha256: BTreeSet::from([sha256_hex(b"cobalt"), sha256_hex(b"qz")]),
-        lettered_prefix_sha256: BTreeSet::from([sha256_hex(b"channel")]),
+        forbidden_term_sha256: BTreeSet::from([try_sha256_hex(b"cobalt")?, try_sha256_hex(b"qz")?]),
+        lettered_prefix_sha256: BTreeSet::from([try_sha256_hex(b"channel")?]),
         numbered_prefix_sha256: BTreeMap::from([
-            (sha256_hex(b"epoch"), 1usize),
-            (sha256_hex(b"sprint"), 2usize),
+            (try_sha256_hex(b"epoch")?, 1usize),
+            (try_sha256_hex(b"sprint")?, 2usize),
         ]),
         ..TextHygienePolicy::default()
     };
@@ -2443,7 +2481,7 @@ fn single_char_token_runs_share_hashing_and_enforce_probe_budgets() {
     );
     let non_sep_norm = "e p o c h$1";
     let non_sep_tokens = extract_word_tokens(non_sep_norm);
-    let non_sep_numbered = HashMap::from([(sha256_bytes(b"epoch"), 1usize)]);
+    let non_sep_numbered = HashMap::from([(try_sha256_bytes(b"epoch")?, 1usize)]);
     let mut non_sep_memo = HashMemo::with_limits(16, 16);
     assert_eq!(
         scan_single_char_runs(
@@ -2461,7 +2499,7 @@ fn single_char_token_runs_share_hashing_and_enforce_probe_budgets() {
     // (`4i` -> `ai`) prevents the bare prefix from matching early and proves authorship-suffix
     // stripping runs when `want_lettered` is true and `want_terms` is false.
     let lettered_only = TextHygienePolicy {
-        lettered_prefix_sha256: BTreeSet::from([sha256_hex(b"channel")]),
+        lettered_prefix_sha256: BTreeSet::from([try_sha256_hex(b"channel")?]),
         ..TextHygienePolicy::default()
     };
     assert_eq!(
@@ -2497,7 +2535,7 @@ fn single_char_token_runs_share_hashing_and_enforce_probe_budgets() {
     assert!(capped_memo.lookup_or_hash("seed").is_some());
     let cap_norm = "a b c stop a b c";
     let cap_tokens = extract_word_tokens(cap_norm);
-    let cap_terms = HashSet::from([sha256_bytes(b"cobalt")]);
+    let cap_terms = HashSet::from([try_sha256_bytes(b"cobalt")?]);
     let empty_set = HashSet::new();
     let empty_map = HashMap::new();
     assert_eq!(
@@ -2531,10 +2569,12 @@ fn single_char_token_runs_share_hashing_and_enforce_probe_budgets() {
         "cached clean runs must still charge total_probes and fail closed on exhaustion"
     );
     assert_eq!(hit_budget_memo.total_probes(), hit_budget_memo.max_probes);
+    Ok(())
 }
 
 #[test]
-fn single_char_token_runs_scale_to_1_mib_plain_and_markdown() {
+fn single_char_token_runs_scale_to_1_mib_plain_and_markdown()
+-> Result<(), munio_crypto::digest::DigestError> {
     assert_large_corpus_cache_sanity();
     // 64 KiB dense single-character plain and Markdown corpora prove ops/probe scaling stays
     // well within the dynamic workload allowance and hard probe cap when projected to 1 MiB
@@ -2542,7 +2582,7 @@ fn single_char_token_runs_scale_to_1_mib_plain_and_markdown() {
     let baseline = pinned_baseline_policy();
     assert!(baseline.is_ok());
     let Ok(base_policy) = baseline else {
-        return;
+        return Ok(());
     };
     let plain_64k = "a b c d e f g h ".repeat(4_096);
     assert_eq!(plain_64k.len(), 64 * 1024);
@@ -2599,9 +2639,9 @@ fn single_char_token_runs_scale_to_1_mib_plain_and_markdown() {
     // 2. Shared prefixes across differing windows reuse `clean_runs` in 1 probe each.
     // 3. Different follower masks (`want_lettered` / `want_numbered`) and `saw_numbered` runs
     //    are never conflated in `clean_windows` or `clean_runs`.
-    let win_terms = HashSet::from([sha256_bytes(b"cobalt")]);
-    let win_lettered = HashSet::from([sha256_bytes(b"channel")]);
-    let win_numbered = HashMap::from([(sha256_bytes(b"epoch"), 2usize)]);
+    let win_terms = HashSet::from([try_sha256_bytes(b"cobalt")?]);
+    let win_lettered = HashSet::from([try_sha256_bytes(b"channel")?]);
+    let win_numbered = HashMap::from([(try_sha256_bytes(b"epoch")?, 2usize)]);
     let repeated_win_norm = "a b c d e f g h stop ".repeat(12);
     let repeated_win_tokens = extract_word_tokens(&repeated_win_norm);
     let mut tight_win_memo = HashMemo::with_limits(4_096, 128);
@@ -2671,10 +2711,12 @@ fn single_char_token_runs_scale_to_1_mib_plain_and_markdown() {
         ),
         Ok(())
     );
+    Ok(())
 }
 
 #[test]
-fn segment_splits_and_shape_memoization_soundness_invariants() {
+fn segment_splits_and_shape_memoization_soundness_invariants()
+-> Result<(), munio_crypto::digest::DigestError> {
     // 1. SegmentSplits exact inline (16 splits) vs overflow (17 splits) boundary and
     //    distinction of identical text with different split boundaries.
     let make_segs = |starts: &[usize], total_len: usize| -> Vec<(&str, usize, usize)> {
@@ -2710,14 +2752,14 @@ fn segment_splits_and_shape_memoization_soundness_invariants() {
     //    and Rust lifetime exemptions:
     let synthetic = TextHygienePolicy {
         forbidden_term_sha256: BTreeSet::from([
-            sha256_hex(b"cobalt"),
-            sha256_hex(b"beta gamma"),
-            sha256_hex(b"al beta"),
+            try_sha256_hex(b"cobalt")?,
+            try_sha256_hex(b"beta gamma")?,
+            try_sha256_hex(b"al beta")?,
         ]),
-        lettered_prefix_sha256: BTreeSet::from([sha256_hex(b"channel")]),
+        lettered_prefix_sha256: BTreeSet::from([try_sha256_hex(b"channel")?]),
         numbered_prefix_sha256: BTreeMap::from([
-            (sha256_hex(b"tick"), 1),
-            (sha256_hex(b"epoch"), 2),
+            (try_sha256_hex(b"tick")?, 1),
+            (try_sha256_hex(b"epoch")?, 2),
         ]),
         technical_compound_exemptions: BTreeSet::from([vec![
             "b".to_owned(),
@@ -2810,8 +2852,8 @@ fn segment_splits_and_shape_memoization_soundness_invariants() {
     let sc_empty_terms: HashSet<[u8; 32]> = HashSet::new();
     let sc_empty_lettered: HashSet<[u8; 32]> = HashSet::new();
     let sc_numbered = HashMap::from([
-        (sha256_bytes(b"qx"), 1usize),
-        (sha256_bytes(b"batch"), 3usize),
+        (try_sha256_bytes(b"qx")?, 1usize),
+        (try_sha256_bytes(b"batch")?, 3usize),
     ]);
     for forbidden_sc in [
         "q x 12",
@@ -2905,6 +2947,7 @@ fn segment_splits_and_shape_memoization_soundness_invariants() {
         sc_win_cap1.total_probes(),
         sc_win_cap2.total_probes()
     );
+    Ok(())
 }
 
 #[test]
@@ -3255,7 +3298,7 @@ fn encoded_boundary_bigram_and_cross_view_cache_invariants() -> Result<(), Strin
     let mut lettered_policy = TextHygienePolicy::default();
     lettered_policy
         .lettered_prefix_sha256
-        .insert(sha256_hex(b"channel"));
+        .insert(try_sha256_hex(b"channel").map_err(|e| e.to_string())?);
     lettered_policy.technical_compound_exemptions.insert(vec![
         "b".to_owned(),
         "tree".to_owned(),
@@ -3285,7 +3328,7 @@ fn encoded_boundary_bigram_and_cross_view_cache_invariants() -> Result<(), Strin
     let mut term_policy = TextHygienePolicy::default();
     term_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"cobalt"));
+        .insert(try_sha256_hex(b"cobalt").map_err(|e| e.to_string())?);
     assert_eq!(
         validate_public_neutrality_with_policy("cob<span></span>alt", &term_policy),
         Err("forbidden-public-neutrality-marker".to_owned())
@@ -3305,10 +3348,10 @@ fn encoded_boundary_bigram_and_cross_view_cache_invariants() -> Result<(), Strin
     let mut numbered_policy = TextHygienePolicy::default();
     numbered_policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"epoch"), 1);
+        .insert(try_sha256_hex(b"epoch").map_err(|e| e.to_string())?, 1);
     numbered_policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"rune"), 1);
+        .insert(try_sha256_hex(b"rune").map_err(|e| e.to_string())?, 1);
     for rejected in [
         "r u n e foo; first r u n e",
         "e p o c h foo; e p o c h no 1",
@@ -3357,7 +3400,7 @@ fn plaintext_rules_match_hashed_parity_and_share_work_budget() -> Result<(), Str
     let plain_lot = parse_text_hygiene_rules("numbered_prefix = lot:1\n")?;
     let hashed_lot = parse_text_hygiene_rules(&format!(
         "numbered_prefix_sha256 = {}:1\n",
-        sha256_hex(b"lot")
+        try_sha256_hex(b"lot").map_err(|e| e.to_string())?
     ))?;
     for bad in [
         "lot<'a>1",
@@ -3398,8 +3441,10 @@ fn plaintext_rules_match_hashed_parity_and_share_work_budget() -> Result<(), Str
     // 2. Plaintext `term` parity with `term_sha256` across plurals, leetspeak, single-char
     //    runs, and 2-segment terms while keeping negative controls clean.
     let plain_bramble = parse_text_hygiene_rules("term = bramble\n")?;
-    let hashed_bramble =
-        parse_text_hygiene_rules(&format!("term_sha256 = {}\n", sha256_hex(b"bramble")))?;
+    let hashed_bramble = parse_text_hygiene_rules(&format!(
+        "term_sha256 = {}\n",
+        try_sha256_hex(b"bramble").map_err(|e| e.to_string())?
+    ))?;
     for bad in [
         "bramble",
         "brambles",
@@ -3435,8 +3480,10 @@ fn plaintext_rules_match_hashed_parity_and_share_work_budget() -> Result<(), Str
     }
 
     let plain_quux = parse_text_hygiene_rules("term = quux-agent\n")?;
-    let hashed_quux =
-        parse_text_hygiene_rules(&format!("term_sha256 = {}\n", sha256_hex(b"quux agent")))?;
+    let hashed_quux = parse_text_hygiene_rules(&format!(
+        "term_sha256 = {}\n",
+        try_sha256_hex(b"quux agent").map_err(|e| e.to_string())?
+    ))?;
     for bad in ["quux-agent", "quux-agents", "quux-4gent", "myQuuxAgent"] {
         assert_eq!(
             validate_public_neutrality_with_policy(bad, &plain_quux),
@@ -3474,10 +3521,12 @@ fn plaintext_rules_match_hashed_parity_and_share_work_budget() -> Result<(), Str
     );
     let dup_hashed = parse_text_hygiene_rules(&format!(
         "numbered_prefix_sha256 = {h}:1\nnumbered_prefix_sha256 = {h}:4\n",
-        h = sha256_hex(b"lot")
+        h = try_sha256_hex(b"lot").map_err(|e| e.to_string())?
     ))?;
     assert_eq!(
-        dup_hashed.numbered_prefix_sha256.get(&sha256_hex(b"lot")),
+        dup_hashed
+            .numbered_prefix_sha256
+            .get(&try_sha256_hex(b"lot").map_err(|e| e.to_string())?),
         Some(&1)
     );
     let dup_plain = parse_text_hygiene_rules("numbered_prefix = lot:1\nnumbered_prefix = lot:4\n")?;
@@ -3490,7 +3539,7 @@ fn plaintext_rules_match_hashed_parity_and_share_work_budget() -> Result<(), Str
     let three_seg_dash = parse_text_hygiene_rules("term = alpha-beta-gamma\n")?;
     let three_seg_hashed_only = parse_text_hygiene_rules(&format!(
         "term_sha256 = {}\n",
-        sha256_hex(b"alpha beta gamma")
+        try_sha256_hex(b"alpha beta gamma").map_err(|e| e.to_string())?
     ))?;
     assert_eq!(three_seg_dash.enforces_baseline(&three_seg_base), Ok(()));
     assert_eq!(
@@ -3593,7 +3642,7 @@ fn plaintext_rules_match_hashed_parity_and_share_work_budget() -> Result<(), Str
 
 #[test]
 fn enforces_baseline_checks_hashed_numbered_prefix_digit_bounds() -> Result<(), String> {
-    let digest = sha256_hex(b"lot");
+    let digest = try_sha256_hex(b"lot").map_err(|e| e.to_string())?;
     let mut baseline = TextHygienePolicy::default();
     baseline.numbered_prefix_sha256.insert(digest.clone(), 2);
 
@@ -3629,8 +3678,9 @@ fn enforces_baseline_checks_hashed_numbered_prefix_digit_bounds() -> Result<(), 
 }
 
 #[test]
-fn digit_bounded_alpha_runs_catch_mixed_alnum_compounds() {
-    let hashes = HashSet::from([sha256_bytes(b"cobalt"), sha256_bytes(b"abc")]);
+fn digit_bounded_alpha_runs_catch_mixed_alnum_compounds()
+-> Result<(), munio_crypto::digest::DigestError> {
+    let hashes = HashSet::from([try_sha256_bytes(b"cobalt")?, try_sha256_bytes(b"abc")?]);
     let mut memo = HashMemo::new();
 
     // Direct helper short-circuits when no ASCII digit is present.
@@ -3676,7 +3726,9 @@ fn digit_bounded_alpha_runs_catch_mixed_alnum_compounds() {
     // End-to-end validation catches digit-bounded lowercase and leetspeak compounds while
     // keeping digit-free ordinary compounds accepted.
     let mut policy = TextHygienePolicy::default();
-    policy.forbidden_term_sha256.insert(sha256_hex(b"cobalt"));
+    policy
+        .forbidden_term_sha256
+        .insert(try_sha256_hex(b"cobalt")?);
     for bad in [
         "cobalt42helper",
         "prefix2cobalt3suffix",
@@ -3697,12 +3749,16 @@ fn digit_bounded_alpha_runs_catch_mixed_alnum_compounds() {
             "benign control `{clean}` must pass"
         );
     }
+    Ok(())
 }
 
 #[test]
-fn lettered_prefixes_catch_backslash_and_letter_digit_qualifiers() {
+fn lettered_prefixes_catch_backslash_and_letter_digit_qualifiers()
+-> Result<(), munio_crypto::digest::DigestError> {
     let mut policy = TextHygienePolicy::default();
-    policy.lettered_prefix_sha256.insert(sha256_hex(b"channel"));
+    policy
+        .lettered_prefix_sha256
+        .insert(try_sha256_hex(b"channel")?);
 
     // Direct helper checks for single-letter-with-optional-digits operands.
     assert!(is_single_letter_with_optional_digits("a"));
@@ -3773,6 +3829,7 @@ fn lettered_prefixes_catch_backslash_and_letter_digit_qualifiers() {
             "benign control `{clean}` must pass"
         );
     }
+    Ok(())
 }
 
 #[test]
@@ -3880,7 +3937,7 @@ fn candidate_byte_budget_memo_byte_cap_and_term_ceilings_fail_closed() -> Result
     multi_map.insert(
         3,
         (
-            HashSet::from([sha256_bytes(b"alpha beta gamma")]),
+            HashSet::from([try_sha256_bytes(b"alpha beta gamma").map_err(|e| e.to_string())?]),
             "alpha beta gamma".len(),
         ),
     );
@@ -4067,16 +4124,16 @@ fn uppercase_hex_and_alternating_letter_digit_fixtures_stay_within_budget() -> R
     let mut ctrl_policy = TextHygienePolicy::default();
     ctrl_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"cobalt"));
+        .insert(try_sha256_hex(b"cobalt").map_err(|e| e.to_string())?);
     ctrl_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"channels"));
+        .insert(try_sha256_hex(b"channels").map_err(|e| e.to_string())?);
     ctrl_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"alpha beta"));
+        .insert(try_sha256_hex(b"alpha beta").map_err(|e| e.to_string())?);
     ctrl_policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"epoch"), 1);
+        .insert(try_sha256_hex(b"epoch").map_err(|e| e.to_string())?, 1);
     for bad in [
         "C0BA17",
         "MY_C0BA17",
@@ -4098,7 +4155,7 @@ fn uppercase_hex_and_alternating_letter_digit_fixtures_stay_within_budget() -> R
 }
 
 #[test]
-fn collapsed_leet_and_bigram_boundary_guards() {
+fn collapsed_leet_and_bigram_boundary_guards() -> Result<(), munio_crypto::digest::DigestError> {
     // 1. HashMemo::charge_candidate_bytes exact capacity boundary (`>` vs `>=`).
     let mut memo = HashMemo::with_byte_limits(16, 1024, 64, 128);
     let cap = memo.max_candidate_bytes;
@@ -4171,28 +4228,28 @@ fn collapsed_leet_and_bigram_boundary_guards() {
     let mut bigram_policy = TextHygienePolicy::default();
     bigram_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"fox bar"));
+        .insert(try_sha256_hex(b"fox bar")?);
     bigram_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"fo bar"));
+        .insert(try_sha256_hex(b"fo bar")?);
     bigram_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"fox ba"));
+        .insert(try_sha256_hex(b"fox ba")?);
     bigram_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"aa bbccdd"));
+        .insert(try_sha256_hex(b"aa bbccdd")?);
     bigram_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"a1 bbcc"));
+        .insert(try_sha256_hex(b"a1 bbcc")?);
     bigram_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"c1 ddeeff"));
+        .insert(try_sha256_hex(b"c1 ddeeff")?);
     bigram_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"fox barquz"));
+        .insert(try_sha256_hex(b"fox barquz")?);
     bigram_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"aib c2d"));
+        .insert(try_sha256_hex(b"aib c2d")?);
 
     // 2-segment adjacent leet bigram (`s0.len() >= 3 && s1.len() >= 3`).
     assert_eq!(
@@ -4248,10 +4305,10 @@ fn collapsed_leet_and_bigram_boundary_guards() {
     let mut lettered_policy = TextHygienePolicy::default();
     lettered_policy
         .lettered_prefix_sha256
-        .insert(sha256_hex(b"axibycz"));
+        .insert(try_sha256_hex(b"axibycz")?);
     lettered_policy
         .lettered_prefix_sha256
-        .insert(sha256_hex(b"axibyczdw"));
+        .insert(try_sha256_hex(b"axibyczdw")?);
     assert_eq!(
         validate_public_neutrality_with_policy("PreAx1ByCzA", &lettered_policy),
         Err("forbidden-public-neutrality-marker".to_owned()),
@@ -4268,13 +4325,13 @@ fn collapsed_leet_and_bigram_boundary_guards() {
     let mut numbered_policy = TextHygienePolicy::default();
     numbered_policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"axibycz"), 1);
+        .insert(try_sha256_hex(b"axibycz")?, 1);
     numbered_policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"axibyczdw"), 1);
+        .insert(try_sha256_hex(b"axibyczdw")?, 1);
     numbered_policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"aabbccdd"), 1);
+        .insert(try_sha256_hex(b"aabbccdd")?, 1);
     assert_eq!(
         validate_public_neutrality_with_policy("PreAx1ByCz7", &numbered_policy),
         Err("forbidden-transient-planning-label".to_owned()),
@@ -4337,17 +4394,19 @@ fn collapsed_leet_and_bigram_boundary_guards() {
         Err("invalid-hygiene-rules".to_owned()),
         "numbered_prefix exceeding MAX_CANONICAL_TERM_BYTES must fail closed"
     );
+    Ok(())
 }
 
 #[test]
-fn numbered_prefix_connectors_and_ordinals_reject_hashed_and_plaintext_policies() {
+fn numbered_prefix_connectors_and_ordinals_reject_hashed_and_plaintext_policies()
+-> Result<(), munio_crypto::digest::DigestError> {
     let mut hashed_policy = TextHygienePolicy::default();
     hashed_policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"epoch"), 1);
+        .insert(try_sha256_hex(b"epoch")?, 1);
     hashed_policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"tag"), 2);
+        .insert(try_sha256_hex(b"tag")?, 2);
 
     let mut plaintext_policy = TextHygienePolicy::default();
     plaintext_policy
@@ -4511,10 +4570,10 @@ fn numbered_prefix_connectors_and_ordinals_reject_hashed_and_plaintext_policies(
     let mut boundary_policy = TextHygienePolicy::default();
     boundary_policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(prefix_24.as_bytes()), 1);
+        .insert(try_sha256_hex(prefix_24.as_bytes())?, 1);
     boundary_policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(prefix_25.as_bytes()), 1);
+        .insert(try_sha256_hex(prefix_25.as_bytes())?, 1);
     assert_eq!(
         validate_public_neutrality_with_policy(
             "first AaaaaaaaBbbbbbbbCcccccccTail",
@@ -4529,12 +4588,14 @@ fn numbered_prefix_connectors_and_ordinals_reject_hashed_and_plaintext_policies(
         ),
         Ok(())
     );
+    Ok(())
 }
 
 #[test]
-fn long_camelcase_token_stays_linear_across_views_and_enforces_probe_budget() {
+fn long_camelcase_token_stays_linear_across_views_and_enforces_probe_budget()
+-> Result<(), munio_crypto::digest::DigestError> {
     assert_large_corpus_cache_sanity();
-    let policy = synthetic_case_transition_policy();
+    let policy = synthetic_case_transition_policy()?;
     let short_tok = "Ab".repeat(128);
     let long_tok = "Ab".repeat(1024);
 
@@ -4569,10 +4630,10 @@ fn long_camelcase_token_stays_linear_across_views_and_enforces_probe_budget() {
             "expected {label} long CamelCase token to pass, got {long_res:?}"
         );
         let Ok((_short_ops, short_probes)) = short_res else {
-            return;
+            return Ok(());
         };
         let Ok((_long_ops, long_probes)) = long_res else {
-            return;
+            return Ok(());
         };
         assert!(
             long_probes >= 1024,
@@ -4589,7 +4650,7 @@ fn long_camelcase_token_stays_linear_across_views_and_enforces_probe_budget() {
     let mut numbered_only = TextHygienePolicy::default();
     numbered_only
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"epoch"), 1);
+        .insert(try_sha256_hex(b"epoch")?, 1);
     let numbered_tight =
         validate_public_neutrality_with_policy_stats(&long_tok, &numbered_only, Some(64));
     assert!(
@@ -4602,7 +4663,7 @@ fn long_camelcase_token_stays_linear_across_views_and_enforces_probe_budget() {
     let mut lettered_only = TextHygienePolicy::default();
     lettered_only
         .lettered_prefix_sha256
-        .insert(sha256_hex(b"channel"));
+        .insert(try_sha256_hex(b"channel")?);
     let lettered_tight =
         validate_public_neutrality_with_policy_stats(&long_tok, &lettered_only, Some(64));
     assert!(
@@ -4635,10 +4696,10 @@ fn long_camelcase_token_stays_linear_across_views_and_enforces_probe_budget() {
     let mut intra_boundary_policy = TextHygienePolicy::default();
     intra_boundary_policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(prefix_24.as_bytes()), 1);
+        .insert(try_sha256_hex(prefix_24.as_bytes())?, 1);
     intra_boundary_policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(prefix_25.as_bytes()), 1);
+        .insert(try_sha256_hex(prefix_25.as_bytes())?, 1);
     assert_eq!(
         validate_public_neutrality_with_policy(
             "PreFirstAaaaaaaaBbbbbbbbCcccccccTail",
@@ -4664,12 +4725,16 @@ fn long_camelcase_token_stays_linear_across_views_and_enforces_probe_budget() {
         validate_public_neutrality_with_policy("MyChannE1A", &lettered_only),
         Err("forbidden-public-neutrality-marker".to_owned())
     );
+    Ok(())
 }
 
 #[test]
-fn numbered_prefix_case_b2_honors_technical_compound_exemptions_in_code_context() {
+fn numbered_prefix_case_b2_honors_technical_compound_exemptions_in_code_context()
+-> Result<(), munio_crypto::digest::DigestError> {
     let mut policy = TextHygienePolicy::default();
-    policy.numbered_prefix_sha256.insert(sha256_hex(b"tick"), 1);
+    policy
+        .numbered_prefix_sha256
+        .insert(try_sha256_hex(b"tick")?, 1);
     policy
         .technical_compound_exemptions
         .insert(vec!["v".to_owned(), "table".to_owned()]);
@@ -4733,46 +4798,51 @@ fn numbered_prefix_case_b2_honors_technical_compound_exemptions_in_code_context(
         Some("hygiene-work-budget-exceeded: lookahead".to_owned()),
         "lookahead exhaustion in Case B2 must fail closed with lookahead budget diagnostic"
     );
+    Ok(())
 }
 
 #[test]
-fn digest_cache_and_tree_scan_cache_bounds_and_view_precedence() {
+fn digest_cache_and_tree_scan_cache_bounds_and_view_precedence()
+-> Result<(), munio_crypto::digest::DigestError> {
     // 1. DigestCache enforces both entry and byte ceilings and returns cached entries directly.
     assert_eq!(MAX_TREE_DIGEST_CACHE_BYTES, 8_388_608);
     let mut cache = DigestCache::with_limits(2, 10);
     let sentinel = [0x5Au8; 32];
     cache.entries.insert("preset".to_owned(), sentinel);
     cache.bytes = "preset".len();
-    assert_eq!(cache.get_or_hash("preset"), sentinel);
+    assert_eq!(cache.get_or_hash("preset")?, sentinel);
     assert_eq!(cache.entries.len(), 1);
     assert_eq!(cache.bytes, 6);
 
     // Fits exact byte ceiling (6 + 4 == 10) and entry ceiling (1 < 2 -> 2 entries).
-    assert_eq!(cache.get_or_hash("four"), sha256_bytes(b"four"));
+    assert_eq!(cache.get_or_hash("four")?, try_sha256_bytes(b"four")?);
     assert_eq!(cache.entries.len(), 2);
     assert_eq!(cache.bytes, 10);
 
     // Exact entry overflow under generous byte cap: refuses to grow past max_entries (`<` vs `<=`).
     let mut entry_capped = DigestCache::with_limits(2, 64);
-    assert_eq!(entry_capped.get_or_hash("aa"), sha256_bytes(b"aa"));
-    assert_eq!(entry_capped.get_or_hash("bb"), sha256_bytes(b"bb"));
+    assert_eq!(entry_capped.get_or_hash("aa")?, try_sha256_bytes(b"aa")?);
+    assert_eq!(entry_capped.get_or_hash("bb")?, try_sha256_bytes(b"bb")?);
     assert_eq!(entry_capped.entries.len(), 2);
-    assert_eq!(entry_capped.get_or_hash("cc"), sha256_bytes(b"cc"));
+    assert_eq!(entry_capped.get_or_hash("cc")?, try_sha256_bytes(b"cc")?);
     assert_eq!(entry_capped.entries.len(), 2);
     assert_eq!(entry_capped.bytes, 4);
 
     // Exact byte overflow under generous entry cap: refuses to grow past max_bytes.
     let mut byte_capped = DigestCache::with_limits(8, 5);
-    assert_eq!(byte_capped.get_or_hash("abcde"), sha256_bytes(b"abcde"));
+    assert_eq!(
+        byte_capped.get_or_hash("abcde")?,
+        try_sha256_bytes(b"abcde")?
+    );
     assert_eq!(byte_capped.entries.len(), 1);
     assert_eq!(byte_capped.bytes, 5);
-    assert_eq!(byte_capped.get_or_hash("f"), sha256_bytes(b"f"));
+    assert_eq!(byte_capped.get_or_hash("f")?, try_sha256_bytes(b"f")?);
     assert_eq!(byte_capped.entries.len(), 1);
     assert_eq!(byte_capped.bytes, 5);
 
     // 2. TreeScanCache compiles policy once, populates shared digests, consults cached digests
     //    during neutrality validation, and preserves digests across both Ok and Err scans.
-    let policy = synthetic_hashed_budget_policy();
+    let policy = synthetic_hashed_budget_policy()?;
     let mut tree_cache = TreeScanCache::default();
     assert_eq!(
         validate_text_neutrality_with_policy_cached("alpha beta", &policy, &mut tree_cache),
@@ -4786,7 +4856,7 @@ fn digest_cache_and_tree_scan_cache_bounds_and_view_precedence() {
     tree_cache
         .digests
         .entries
-        .insert("benignprobe".to_owned(), sha256_bytes(b"cobalt"));
+        .insert("benignprobe".to_owned(), try_sha256_bytes(b"cobalt")?);
     assert_eq!(
         validate_text_neutrality_with_policy_cached("benignprobe", &policy, &mut tree_cache),
         Err("forbidden-public-neutrality-marker".to_owned())
@@ -4859,7 +4929,7 @@ fn digest_cache_and_tree_scan_cache_bounds_and_view_precedence() {
     let mut md_meta_policy = TextHygienePolicy::default();
     md_meta_policy
         .lettered_prefix_sha256
-        .insert(sha256_hex(b"channel"));
+        .insert(try_sha256_hex(b"channel")?);
     md_meta_policy.technical_compound_exemptions.insert(vec![
         "b".to_owned(),
         "tree".to_owned(),
@@ -4872,5 +4942,25 @@ fn digest_cache_and_tree_scan_cache_bounds_and_view_precedence() {
     assert_eq!(
         validate_text_neutrality_with_policy("note *ok* channel: B<b></b>TreeSet", &md_meta_policy),
         Err("forbidden-public-neutrality-marker".to_owned())
+    );
+    Ok(())
+}
+
+#[test]
+fn hygiene_budget_kind_digest_failed_uses_distinct_error_code() {
+    assert_eq!(
+        HygieneBudgetKind::DigestFailed.error_code(),
+        "hygiene-digest-failed"
+    );
+    assert_ne!(
+        HygieneBudgetKind::DigestFailed.error_code(),
+        HygieneBudgetKind::CandidateBytes.error_code()
+    );
+    let mut memo = HashMemo::new();
+    memo.budget_exceeded = Some(HygieneBudgetKind::DigestFailed);
+    assert!(memo.is_budget_exceeded());
+    assert_eq!(
+        memo.budget_error().as_deref(),
+        Some("hygiene-digest-failed")
     );
 }

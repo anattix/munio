@@ -2332,11 +2332,21 @@ fn governance_cases_hygiene_regression_fixture_matches_expected_outcomes() -> Re
     let rules_path = tmp.join("synthetic-regression-rules.toml");
     let synthetic_extra = format!(
         "{pinned_raw}\nterm_sha256 = {}\nterm_sha256 = {}\nterm_sha256 = {}\nlettered_prefix_sha256 = {}\nnumbered_prefix_sha256 = {}:1\nforbidden_domain = corp.example.invalid\nratio_denominator = 50\n",
-        munio_crypto::digest::sha256(b"cobalt").to_hex(),
-        munio_crypto::digest::sha256(b"bramble").to_hex(),
-        munio_crypto::digest::sha256(b"alpha beta").to_hex(),
-        munio_crypto::digest::sha256(b"channel").to_hex(),
-        munio_crypto::digest::sha256(b"epoch").to_hex(),
+        munio_crypto::digest::try_sha256(b"cobalt")
+            .map_err(|e| e.to_string())?
+            .to_hex(),
+        munio_crypto::digest::try_sha256(b"bramble")
+            .map_err(|e| e.to_string())?
+            .to_hex(),
+        munio_crypto::digest::try_sha256(b"alpha beta")
+            .map_err(|e| e.to_string())?
+            .to_hex(),
+        munio_crypto::digest::try_sha256(b"channel")
+            .map_err(|e| e.to_string())?
+            .to_hex(),
+        munio_crypto::digest::try_sha256(b"epoch")
+            .map_err(|e| e.to_string())?
+            .to_hex(),
     );
     fs::write(&rules_path, synthetic_extra).map_err(|e| e.to_string())?;
     let rules_str = rules_path
@@ -4375,7 +4385,9 @@ exit 2
     let incomplete_body = format!(
         r#"{{"schema_version":1,"head_oid":"{head_oid}","base_oid":"{merge_base_oid}","mode":"scoped","reason":"target-files-scoped","targets":["crates/sample/src/a.rs"],"shards":["0/2","1/2"]}}"#
     );
-    let incomplete_digest = munio_crypto::digest::sha256(incomplete_body.as_bytes()).to_hex();
+    let incomplete_digest = munio_crypto::digest::try_sha256(incomplete_body.as_bytes())
+        .map_err(|e| e.to_string())?
+        .to_hex();
     let incomplete_json = format!(
         r#"{{"schema_version":1,"head_oid":"{head_oid}","base_oid":"{merge_base_oid}","mode":"scoped","reason":"target-files-scoped","targets":["crates/sample/src/a.rs"],"shards":["0/2","1/2"],"plan_digest":"{incomplete_digest}"}}"#
     );
@@ -6629,7 +6641,9 @@ fn base_revision_neutrality_rejects_coordinated_candidate_tamper_across_tree_com
         .map_err(|e| format!("read repo hygiene-rules.toml: {e}"))?;
     let base_rules_content = format!(
         "{pinned_raw}\nterm_sha256 = {}\n",
-        munio_crypto::digest::sha256(b"cobalt").to_hex(),
+        munio_crypto::digest::try_sha256(b"cobalt")
+            .map_err(|e| e.to_string())?
+            .to_hex(),
     );
     let (rules_blob_raw, _) = write_object("blob", base_rules_content.as_bytes())?;
     let mut ci_tree_body = b"100644 hygiene-rules.toml\0".to_vec();
@@ -7290,7 +7304,9 @@ fn pinned_hygiene_rules_technical_compound_exemptions_match_exact_set() -> Resul
     let tmp = create_private_temp_dir("munio-hygiene-exemption-baseline")?;
     let _guard = TempDirGuard(tmp.clone());
 
-    let synthetic_prefix = munio_crypto::digest::sha256(b"channel").to_hex();
+    let synthetic_prefix = munio_crypto::digest::try_sha256(b"channel")
+        .map_err(|e| e.to_string())?
+        .to_hex();
     let baseline_plus_synthetic =
         format!("{rules_raw}\nlettered_prefix_sha256 = {synthetic_prefix}\n");
     let baseline_path = tmp.join("baseline_synthetic.toml");

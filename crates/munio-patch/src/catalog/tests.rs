@@ -27,14 +27,21 @@ fn principal(name: &str) -> Result<PrincipalId, PatchError> {
     PrincipalId::parse(name).map_err(|_| PatchError::InvalidField { field: "principal" })
 }
 
-fn sample_artifact(id: &str, name: &str, version: &str, published: i64) -> ArtifactEntry {
-    ArtifactEntry {
+fn sample_artifact(
+    id: &str,
+    name: &str,
+    version: &str,
+    published: i64,
+) -> Result<ArtifactEntry, PatchError> {
+    Ok(ArtifactEntry {
         artifact_id: String::from(id),
         name: String::from(name),
         version: String::from(version),
         kind: UpdateKind::OsPackage,
         severity: UpdateSeverity::Critical,
-        content_digest: munio_crypto::digest::sha256(format!("{id}\0{name}\0{version}").as_bytes()),
+        content_digest: munio_crypto::digest::try_sha256(
+            format!("{id}\0{name}\0{version}").as_bytes(),
+        )?,
         published_at_secs: published,
         release_age_policy_secs: 3600,
         requires_reboot: true,
@@ -42,7 +49,7 @@ fn sample_artifact(id: &str, name: &str, version: &str, published: i64) -> Artif
         dependencies: Vec::new(),
         supersedes: Vec::new(),
         revoked: false,
-    }
+    })
 }
 
 fn build_snapshot(artifacts: Vec<ArtifactEntry>) -> Result<CatalogSnapshot, PatchError> {
@@ -78,7 +85,7 @@ fn verify_snapshot(snap: CatalogSnapshot) -> Result<VerifiedCatalogSnapshot, Pat
         trusted_keys: &keys,
     }];
     let payload = encode_catalog_snapshot_payload(&snap)?;
-    let env = sign_envelope(SignatureDomain::PatchCatalogSnapshot, payload, &keys);
+    let env = sign_envelope(SignatureDomain::PatchCatalogSnapshot, payload, &keys)?;
     VerifiedCatalogSnapshot::verify(snap, &env, &authorized, &crypto)
 }
 
@@ -109,8 +116,8 @@ fn verify_waiver(waiver: EmergencyAgeWaiver) -> Result<VerifiedEmergencyAgeWaive
         SignatureDomain::PatchEmergencyAgeWaiver,
         payload.clone(),
         &keys_a,
-    );
-    let env_b = sign_envelope(SignatureDomain::PatchEmergencyAgeWaiver, payload, &keys_b);
+    )?;
+    let env_b = sign_envelope(SignatureDomain::PatchEmergencyAgeWaiver, payload, &keys_b)?;
     VerifiedEmergencyAgeWaiver::verify(waiver, &env_a, &env_b, &authorized, &crypto)
 }
 
@@ -127,7 +134,7 @@ fn verify_decision(decision: DecisionNotToPatch) -> Result<VerifiedDecisionNotTo
         trusted_keys: &keys,
     }];
     let payload = encode_decision_not_to_patch_payload(&decision)?;
-    let env = sign_envelope(SignatureDomain::PatchDecisionNotToPatch, payload, &keys);
+    let env = sign_envelope(SignatureDomain::PatchDecisionNotToPatch, payload, &keys)?;
     VerifiedDecisionNotToPatch::verify(decision, &env, &authorized, &crypto)
 }
 
@@ -137,7 +144,7 @@ fn snapshot_crypto_verification_and_dual_approver_waiver_fail_closed() -> Result
     let crypto = test_crypto_context(&verifier);
     assert!(format!("{crypto:?}").contains("PatchCryptoContext"));
 
-    let mut art = sample_artifact("pkg-openssl-3.2.1", "openssl", "3.2.1", 10_000);
+    let mut art = sample_artifact("pkg-openssl-3.2.1", "openssl", "3.2.1", 10_000)?;
     art.kind = UpdateKind::ThirdPartyApp;
     art.severity = UpdateSeverity::Important;
     let snap = build_snapshot(vec![art.clone()])?;
@@ -156,7 +163,7 @@ fn snapshot_crypto_verification_and_dual_approver_waiver_fail_closed() -> Result
     let foreign_t = TenantId::from_bytes([0x88; 16]);
     let keys = signer_keys("catalog", 0x11);
     let payload = encode_catalog_snapshot_payload(&snap)?;
-    let env = sign_envelope(SignatureDomain::PatchCatalogSnapshot, payload, &keys);
+    let env = sign_envelope(SignatureDomain::PatchCatalogSnapshot, payload, &keys)?;
     let other_signer = principal("other-signer")?;
     assert_eq!(
         VerifiedCatalogSnapshot::verify(
@@ -472,7 +479,7 @@ fn snapshot_crypto_verification_and_dual_approver_waiver_fail_closed() -> Result
         }),
         Err(PatchError::InvalidEmergencyWaiver { .. })
     ));
-    let other_art = sample_artifact("pkg-other", "other", "1.0", 10_000);
+    let other_art = sample_artifact("pkg-other", "other", "1.0", 10_000)?;
     assert!(matches!(
         enforce_release_age_gate(&ReleaseAgeGateInput {
             tenant_id: &tenant(),
@@ -501,7 +508,7 @@ fn snapshot_crypto_verification_and_dual_approver_waiver_fail_closed() -> Result
         }),
         Err(PatchError::InvalidEmergencyWaiver { .. })
     ));
-    let early_art = sample_artifact("pkg-openssl-3.2.1", "openssl", "3.2.1", 9_000);
+    let early_art = sample_artifact("pkg-openssl-3.2.1", "openssl", "3.2.1", 9_000)?;
     assert!(matches!(
         enforce_release_age_gate(&ReleaseAgeGateInput {
             tenant_id: &tenant(),
@@ -564,7 +571,7 @@ fn snapshot_crypto_verification_and_dual_approver_waiver_fail_closed() -> Result
     same_approver.approver_b = same_approver.approver_a.clone();
     let keys_a = signer_keys("approver-a", 0x21);
     let p_same = encode_emergency_waiver_payload(&same_approver)?;
-    let e_same = sign_envelope(SignatureDomain::PatchEmergencyAgeWaiver, p_same, &keys_a);
+    let e_same = sign_envelope(SignatureDomain::PatchEmergencyAgeWaiver, p_same, &keys_a)?;
     assert!(matches!(
         VerifiedEmergencyAgeWaiver::verify(
             same_approver,
@@ -583,7 +590,7 @@ fn snapshot_crypto_verification_and_dual_approver_waiver_fail_closed() -> Result
 
     let shared_keys = signer_keys("shared", 0x55);
     let p_w = encode_emergency_waiver_payload(&waiver)?;
-    let e_w = sign_envelope(SignatureDomain::PatchEmergencyAgeWaiver, p_w, &shared_keys);
+    let e_w = sign_envelope(SignatureDomain::PatchEmergencyAgeWaiver, p_w, &shared_keys)?;
     assert!(matches!(
         VerifiedEmergencyAgeWaiver::verify(
             waiver.clone(),
@@ -619,7 +626,7 @@ fn snapshot_crypto_verification_and_dual_approver_waiver_fail_closed() -> Result
 
 #[test]
 fn channel_promotion_and_cascading_revocation_work_across_hierarchy() -> Result<(), PatchError> {
-    let mut art = sample_artifact("pkg-kernel-6.12", "linux-image", "6.12.1", 10_000);
+    let mut art = sample_artifact("pkg-kernel-6.12", "linux-image", "6.12.1", 10_000)?;
     art.kind = UpdateKind::Firmware;
     art.severity = UpdateSeverity::Moderate;
     let snap = verify_snapshot(build_snapshot(vec![art])?)?;
@@ -804,35 +811,35 @@ fn channel_promotion_and_cascading_revocation_work_across_hierarchy() -> Result<
 #[test]
 fn eligibility_enforces_pinned_snapshot_and_recursive_dependency_closure() -> Result<(), PatchError>
 {
-    let mut art_old = sample_artifact("pkg-app-1.0", "app", "1.0", 1_000);
+    let mut art_old = sample_artifact("pkg-app-1.0", "app", "1.0", 1_000)?;
     art_old.dependencies.push(String::from("dep-lib-2.0"));
-    let mut art_new = sample_artifact("pkg-app-2.0", "app", "2.0", 2_000);
+    let mut art_new = sample_artifact("pkg-app-2.0", "app", "2.0", 2_000)?;
     art_new.supersedes.push(String::from("pkg-app-1.0"));
     art_new.kind = UpdateKind::Driver;
     art_new.severity = UpdateSeverity::Low;
 
     // Transitive dependency chain: pkg-chain -> dep-mid -> dep-revoked / dep-wrong-os / dep-young.
-    let mut dep_revoked = sample_artifact("dep-revoked", "revlib", "1.0", 1_000);
+    let mut dep_revoked = sample_artifact("dep-revoked", "revlib", "1.0", 1_000)?;
     dep_revoked.revoked = true;
-    let mut dep_wrong_os = sample_artifact("dep-wrong-os", "winlib", "1.0", 1_000);
+    let mut dep_wrong_os = sample_artifact("dep-wrong-os", "winlib", "1.0", 1_000)?;
     dep_wrong_os.applicable_os_families = BTreeSet::from([String::from("windows-server")]);
-    let mut dep_young = sample_artifact("dep-young", "younglib", "1.0", 19_000);
+    let mut dep_young = sample_artifact("dep-young", "younglib", "1.0", 19_000)?;
     dep_young.release_age_policy_secs = 5_000;
-    let mut dep_mid = sample_artifact("dep-mid", "midlib", "1.0", 1_000);
+    let mut dep_mid = sample_artifact("dep-mid", "midlib", "1.0", 1_000)?;
     dep_mid.dependencies.push(String::from("dep-revoked"));
-    let mut pkg_chain = sample_artifact("pkg-chain", "chain", "1.0", 1_000);
+    let mut pkg_chain = sample_artifact("pkg-chain", "chain", "1.0", 1_000)?;
     pkg_chain.dependencies.push(String::from("dep-mid"));
-    let mut pkg_os_dep = sample_artifact("pkg-os-dep", "osdep", "1.0", 1_000);
+    let mut pkg_os_dep = sample_artifact("pkg-os-dep", "osdep", "1.0", 1_000)?;
     pkg_os_dep.dependencies.push(String::from("dep-wrong-os"));
-    let mut pkg_young_dep = sample_artifact("pkg-young-dep", "youngdep", "1.0", 1_000);
+    let mut pkg_young_dep = sample_artifact("pkg-young-dep", "youngdep", "1.0", 1_000)?;
     pkg_young_dep.dependencies.push(String::from("dep-young"));
-    let mut cyc_a = sample_artifact("cyc-a", "cyca", "1.0", 1_000);
+    let mut cyc_a = sample_artifact("cyc-a", "cyca", "1.0", 1_000)?;
     cyc_a.dependencies.push(String::from("cyc-b"));
-    let mut cyc_b = sample_artifact("cyc-b", "cycb", "1.0", 1_000);
+    let mut cyc_b = sample_artifact("cyc-b", "cycb", "1.0", 1_000)?;
     cyc_b.dependencies.push(String::from("cyc-a"));
-    let mut dep_ok = sample_artifact("dep-ok", "oklib", "1.0", 1_000);
+    let mut dep_ok = sample_artifact("dep-ok", "oklib", "1.0", 1_000)?;
     dep_ok.kind = UpdateKind::SecurityDefinition;
-    let mut pkg_ok_chain = sample_artifact("pkg-ok-chain", "okchain", "1.0", 1_000);
+    let mut pkg_ok_chain = sample_artifact("pkg-ok-chain", "okchain", "1.0", 1_000)?;
     pkg_ok_chain.dependencies.push(String::from("dep-ok"));
 
     let snap = verify_snapshot(build_snapshot(vec![
@@ -1338,14 +1345,14 @@ fn offline_bundle_import_and_scoped_sla_tracking() -> Result<(), PatchError> {
     let bundle_keys = signer_keys("bundler", 0x61);
     let catalog_keys = signer_keys("catalog", 0x71);
 
-    let art = sample_artifact("pkg-sec-1", "sec", "1.0", 1_000);
+    let art = sample_artifact("pkg-sec-1", "sec", "1.0", 1_000)?;
     let snap = build_snapshot(vec![art.clone()])?;
     let snap_payload = encode_catalog_snapshot_payload(&snap)?;
     let snap_env = sign_envelope(
         SignatureDomain::PatchCatalogSnapshot,
         snap_payload,
         &catalog_keys,
-    );
+    )?;
     let bundle_payload = encode_offline_bundle_payload(
         &tenant(),
         "airgap-prod",
@@ -1359,7 +1366,7 @@ fn offline_bundle_import_and_scoped_sla_tracking() -> Result<(), PatchError> {
         SignatureDomain::PatchOfflineBundle,
         bundle_payload,
         &bundle_keys,
-    );
+    )?;
 
     let bundle = OfflineCatalogBundle {
         target_channel_id: String::from("airgap-prod"),
@@ -1444,7 +1451,7 @@ fn offline_bundle_import_and_scoped_sla_tracking() -> Result<(), PatchError> {
         SignatureDomain::PatchOfflineBundle,
         bad_dig_payload,
         &bundle_keys,
-    );
+    )?;
     assert_eq!(
         import_offline_catalog_bundle(
             &tenant(),
@@ -1537,7 +1544,7 @@ fn offline_bundle_import_and_scoped_sla_tracking() -> Result<(), PatchError> {
         SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&rev_snap)?,
         &catalog_keys,
-    );
+    )?;
     let rev_bundle_env = sign_envelope(
         SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
@@ -1550,7 +1557,7 @@ fn offline_bundle_import_and_scoped_sla_tracking() -> Result<(), PatchError> {
             &bundle_signer,
         )?,
         &bundle_keys,
-    );
+    )?;
     let rev_bundle = OfflineCatalogBundle {
         target_channel_id: String::from("airgap-prod"),
         catalog_sequence: rev_snap.catalog_sequence,
@@ -1834,7 +1841,7 @@ fn rule_and_decision_validation_rejects_blank_fields() -> Result<(), PatchError>
         trusted_keys: &keys,
     }];
     let payload = encode_decision_not_to_patch_payload(&base_dec)?;
-    let env = sign_envelope(SignatureDomain::PatchDecisionNotToPatch, payload, &keys);
+    let env = sign_envelope(SignatureDomain::PatchDecisionNotToPatch, payload, &keys)?;
     assert!(
         VerifiedDecisionNotToPatch::verify_with_max_ttl(
             base_dec.clone(),
@@ -1863,7 +1870,7 @@ fn anti_rollback_freshness_expiry_and_cross_schema_confusion_fail_closed() -> Re
 {
     let verifier = DeterministicPatchVerifier;
     let crypto = test_crypto_context(&verifier);
-    let art = sample_artifact("pkg-fresh-1", "fresh", "1.0", 1_000);
+    let art = sample_artifact("pkg-fresh-1", "fresh", "1.0", 1_000)?;
     let mut snap = build_snapshot(vec![art.clone()])?;
     snap.catalog_sequence = 5;
     snap.created_at_secs = 10_000;
@@ -2052,7 +2059,7 @@ fn anti_rollback_freshness_expiry_and_cross_schema_confusion_fail_closed() -> Re
         SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&snap)?,
         &catalog_keys,
-    );
+    )?;
     let bundle_env = sign_envelope(
         SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
@@ -2065,7 +2072,7 @@ fn anti_rollback_freshness_expiry_and_cross_schema_confusion_fail_closed() -> Re
             &bundle_signer,
         )?,
         &bundle_keys,
-    );
+    )?;
     let bundle = OfflineCatalogBundle {
         target_channel_id: String::from("prod"),
         catalog_sequence: snap.catalog_sequence,
@@ -2147,7 +2154,7 @@ fn anti_rollback_freshness_expiry_and_cross_schema_confusion_fail_closed() -> Re
             &bundle_signer,
         )?,
         &bundle_keys,
-    );
+    )?;
     assert_eq!(
         import_offline_catalog_bundle(
             &tenant(),
@@ -2199,7 +2206,7 @@ fn anti_rollback_freshness_expiry_and_cross_schema_confusion_fail_closed() -> Re
             &over_exp_bundle.bundle_signer_id,
         )?,
         &bundle_keys,
-    );
+    )?;
     assert_eq!(
         import_offline_catalog_bundle(
             &tenant(),
@@ -2248,7 +2255,7 @@ fn anti_rollback_freshness_expiry_and_cross_schema_confusion_fail_closed() -> Re
             &pre_created_bundle.bundle_signer_id,
         )?,
         &bundle_keys,
-    );
+    )?;
     assert_eq!(
         import_offline_catalog_bundle(
             &tenant(),
@@ -2345,7 +2352,7 @@ fn anti_rollback_freshness_expiry_and_cross_schema_confusion_fail_closed() -> Re
             &shared_signer,
         )?,
         &shared_keys,
-    );
+    )?;
     assert_eq!(
         VerifiedCatalogSnapshot::verify(
             snap.clone(),
@@ -2387,7 +2394,7 @@ fn anti_rollback_freshness_expiry_and_cross_schema_confusion_fail_closed() -> Re
         SignatureDomain::PatchEmergencyAgeWaiver,
         encode_emergency_waiver_payload(&waiver_for_cross)?,
         &dual_keys,
-    );
+    )?;
     let dnp = DecisionNotToPatch {
         decision_id: String::from("dnp-cross"),
         tenant_id: tenant(),
@@ -2411,18 +2418,18 @@ fn anti_rollback_freshness_expiry_and_cross_schema_confusion_fail_closed() -> Re
 fn dependency_limits_memoization_and_unrelated_root_waiver_behave_deterministically()
 -> Result<(), PatchError> {
     // Fan-out exact boundary: MAX_ARTIFACT_DEPENDENCIES allowed, +1 rejected.
-    let mut root_exact_fanout = sample_artifact("root-fanout", "root", "1.0", 1_000);
+    let mut root_exact_fanout = sample_artifact("root-fanout", "root", "1.0", 1_000)?;
     let mut arts_exact = Vec::new();
     for idx in 0..MAX_ARTIFACT_DEPENDENCIES {
         let dep_id = format!("dep-{idx:02}");
         root_exact_fanout.dependencies.push(dep_id.clone());
-        arts_exact.push(sample_artifact(&dep_id, &dep_id, "1.0", 1_000));
+        arts_exact.push(sample_artifact(&dep_id, &dep_id, "1.0", 1_000)?);
     }
     arts_exact.push(root_exact_fanout);
     let snap_exact_fanout = build_snapshot(arts_exact)?;
     assert_eq!(snap_exact_fanout.validate_structure(), Ok(()));
 
-    let mut root_over_fanout = sample_artifact("root-fanout", "root", "1.0", 1_000);
+    let mut root_over_fanout = sample_artifact("root-fanout", "root", "1.0", 1_000)?;
     for idx in 0..=MAX_ARTIFACT_DEPENDENCIES {
         root_over_fanout.dependencies.push(format!("dep-{idx:02}"));
     }
@@ -2442,7 +2449,7 @@ fn dependency_limits_memoization_and_unrelated_root_waiver_behave_deterministica
             } else {
                 format!("node-{i:02}")
             };
-            let mut a = sample_artifact(&id, &id, "1.0", 1_000);
+            let mut a = sample_artifact(&id, &id, "1.0", 1_000)?;
             if i < edges {
                 a.dependencies.push(format!("node-{:02}", i + 1));
             }
@@ -2473,7 +2480,7 @@ fn dependency_limits_memoization_and_unrelated_root_waiver_behave_deterministica
     for level in 0..10usize {
         for branch in ['a', 'b'] {
             let id = format!("d{level:02}-{branch}");
-            let mut entry = sample_artifact(&id, &id, "1.0", 1_000);
+            let mut entry = sample_artifact(&id, &id, "1.0", 1_000)?;
             if level + 1 < 10 {
                 entry.dependencies.push(format!("d{:02}-a", level + 1));
                 entry.dependencies.push(format!("d{:02}-b", level + 1));
@@ -2487,7 +2494,7 @@ fn dependency_limits_memoization_and_unrelated_root_waiver_behave_deterministica
     let mut k20_map = BTreeMap::new();
     for i in 0..20usize {
         let id = format!("k-{i:02}");
-        let mut entry = sample_artifact(&id, &id, "1.0", 1_000);
+        let mut entry = sample_artifact(&id, &id, "1.0", 1_000)?;
         for j in 0..20usize {
             if i != j {
                 entry.dependencies.push(format!("k-{j:02}"));
@@ -2498,7 +2505,7 @@ fn dependency_limits_memoization_and_unrelated_root_waiver_behave_deterministica
     assert_eq!(validate_dependency_depth(&k20_map), Ok(()));
 
     // Supersedes limit enforced.
-    let mut over_sup = sample_artifact("over-sup", "over", "1.0", 1_000);
+    let mut over_sup = sample_artifact("over-sup", "over", "1.0", 1_000)?;
     for idx in 0..=MAX_ARTIFACT_SUPERSEDES {
         over_sup.supersedes.push(format!("old-{idx:02}"));
     }
@@ -2520,7 +2527,7 @@ fn dependency_limits_memoization_and_unrelated_root_waiver_behave_deterministica
         SignatureDomain::PatchCatalogSnapshot,
         b"wrong-subject".to_vec(),
         &keys,
-    );
+    )?;
     assert_eq!(
         VerifiedCatalogSnapshot::verify(
             over_depth_snap,
@@ -2539,33 +2546,33 @@ fn dependency_limits_memoization_and_unrelated_root_waiver_behave_deterministica
     // Cycles bounded by MAX_DEPENDENCY_DEPTH (<= 32 nodes) are permitted in structural
     // validation so eligibility reports BlockedByDependencyCycle; oversized cycles (> 32
     // nodes, e.g., 33-node and 128-node cycles) fail closed at validate_dependency_depth.
-    let build_cycle_map = |n: usize| -> BTreeMap<String, ArtifactEntry> {
+    let build_cycle_map = |n: usize| -> Result<BTreeMap<String, ArtifactEntry>, PatchError> {
         let mut m = BTreeMap::new();
         for i in 0..n {
             let id = format!("ring-{i:04}");
-            let mut e = sample_artifact(&id, &id, "1.0", 1_000);
+            let mut e = sample_artifact(&id, &id, "1.0", 1_000)?;
             e.dependencies.push(format!("ring-{:04}", (i + 1) % n));
             m.insert(id, e);
         }
-        m
+        Ok(m)
     };
     assert_eq!(
-        validate_dependency_depth(&build_cycle_map(MAX_DEPENDENCY_DEPTH)),
+        validate_dependency_depth(&build_cycle_map(MAX_DEPENDENCY_DEPTH)?),
         Ok(())
     );
     assert!(matches!(
-        validate_dependency_depth(&build_cycle_map(MAX_DEPENDENCY_DEPTH + 1)),
+        validate_dependency_depth(&build_cycle_map(MAX_DEPENDENCY_DEPTH + 1)?),
         Err(PatchError::CatalogDependencyLimitExceeded { .. })
     ));
     assert!(matches!(
-        validate_dependency_depth(&build_cycle_map(128)),
+        validate_dependency_depth(&build_cycle_map(128)?),
         Err(PatchError::CatalogDependencyLimitExceeded { .. })
     ));
 
     let mut cyc_map = BTreeMap::new();
-    let mut ca = sample_artifact("cyc-a", "ca", "1.0", 1_000);
+    let mut ca = sample_artifact("cyc-a", "ca", "1.0", 1_000)?;
     ca.dependencies.push(String::from("cyc-b"));
-    let mut cb = sample_artifact("cyc-b", "cb", "1.0", 1_000);
+    let mut cb = sample_artifact("cyc-b", "cb", "1.0", 1_000)?;
     cb.dependencies.push(String::from("cyc-a"));
     cyc_map.insert(ca.artifact_id.clone(), ca);
     cyc_map.insert(cb.artifact_id.clone(), cb);
@@ -2667,8 +2674,8 @@ fn dependency_limits_memoization_and_unrelated_root_waiver_behave_deterministica
 
     // Unrelated emergency waiver passed at root is ignored for another artifact and yields
     // BlockedByReleaseAge rather than InvalidEmergencyWaiver.
-    let immature_root = sample_artifact("pkg-immature", "immature", "1.0", 19_000);
-    let other_target = sample_artifact("pkg-other", "other", "1.0", 19_000);
+    let immature_root = sample_artifact("pkg-immature", "immature", "1.0", 19_000)?;
+    let other_target = sample_artifact("pkg-other", "other", "1.0", 19_000)?;
     let imm_snap = build_snapshot(vec![immature_root, other_target.clone()])?;
     let verified_imm = verify_snapshot(imm_snap.clone())?;
     let mut imm_ch = ReleaseChannel::new("prod", tenant(), 3_600)?;
@@ -2720,7 +2727,7 @@ fn catalog_boundary_validation_version_rule_guards_and_sla_publication_edge()
     assert_eq!(MAX_EMERGENCY_WAIVER_TTL_SECS, 604_800);
 
     // CatalogSnapshot::validate_structure rejects blank artifact name and blank version independently.
-    let art = sample_artifact("pkg-boundary", "openssl", "3.2.1", 10_000);
+    let art = sample_artifact("pkg-boundary", "openssl", "3.2.1", 10_000)?;
     let snap = build_snapshot(vec![art.clone()])?;
     let mut blank_name = snap.clone();
     if let Some(entry) = blank_name.artifacts.get_mut("pkg-boundary") {
@@ -2876,7 +2883,7 @@ fn catalog_boundary_validation_version_rule_guards_and_sla_publication_edge()
     let mut exact_artifacts = BTreeMap::new();
     for idx in 0..MAX_CATALOG_ARTIFACTS {
         let id = format!("a-{idx:04}");
-        exact_artifacts.insert(id.clone(), sample_artifact(&id, "pkg", "1.0", 1_000));
+        exact_artifacts.insert(id.clone(), sample_artifact(&id, "pkg", "1.0", 1_000)?);
     }
     let mut exact_art_snap = CatalogSnapshot {
         snapshot_id: String::from("snap-exact-arts"),
@@ -2895,14 +2902,14 @@ fn catalog_boundary_validation_version_rule_guards_and_sla_publication_edge()
 
     exact_art_snap.artifacts.insert(
         String::from("a-overflow"),
-        sample_artifact("a-overflow", "pkg", "1.0", 1_000),
+        sample_artifact("a-overflow", "pkg", "1.0", 1_000)?,
     );
     assert!(matches!(
         exact_art_snap.validate_basic_bounds(),
         Err(PatchError::CatalogDependencyLimitExceeded { .. })
     ));
 
-    let mut exact_sup_art = sample_artifact("sup-max", "pkg", "1.0", 1_000);
+    let mut exact_sup_art = sample_artifact("sup-max", "pkg", "1.0", 1_000)?;
     exact_sup_art.supersedes = (0..MAX_ARTIFACT_SUPERSEDES)
         .map(|i| format!("old-{i:03}"))
         .collect();
@@ -2930,7 +2937,7 @@ fn catalog_boundary_validation_version_rule_guards_and_sla_publication_edge()
     let full_nodes = MAX_CATALOG_DEPENDENCY_EDGES / MAX_ARTIFACT_DEPENDENCIES;
     for idx in 0..full_nodes {
         let id = format!("edge-{idx:04}");
-        let mut e = sample_artifact(&id, "pkg", "1.0", 1_000);
+        let mut e = sample_artifact(&id, "pkg", "1.0", 1_000)?;
         e.dependencies = shared_deps.clone();
         exact_edges_map.insert(id, e);
     }
@@ -2949,7 +2956,7 @@ fn catalog_boundary_validation_version_rule_guards_and_sla_publication_edge()
     assert_eq!(exact_edges_snap.validate_basic_bounds(), Ok(()));
     assert_eq!(exact_edges_snap.verify_content_digest(), Ok(()));
 
-    let mut extra_edge_art = sample_artifact("edge-overflow", "pkg", "1.0", 1_000);
+    let mut extra_edge_art = sample_artifact("edge-overflow", "pkg", "1.0", 1_000)?;
     extra_edge_art.dependencies = vec![String::from("dep-000")];
     exact_edges_snap
         .artifacts
@@ -2985,7 +2992,7 @@ fn catalog_boundary_validation_version_rule_guards_and_sla_publication_edge()
         SignatureDomain::PatchDecisionNotToPatch,
         encode_decision_not_to_patch_payload(&dec)?,
         &owner_keys,
-    );
+    )?;
     assert!(matches!(
         VerifiedDecisionNotToPatch::verify_with_max_ttl(
             dec.clone(),
@@ -3038,7 +3045,7 @@ fn catalog_boundary_validation_version_rule_guards_and_sla_publication_edge()
         signer_id: snap_signer.clone(),
         artifacts: BTreeMap::from([(
             String::from("pkg-1"),
-            sample_artifact("pkg-1", "pkg", "1.0", 1_000),
+            sample_artifact("pkg-1", "pkg", "1.0", 1_000)?,
         )]),
         catalog_digest: Sha256Digest::from_bytes([0u8; 32]),
     };
@@ -3047,7 +3054,7 @@ fn catalog_boundary_validation_version_rule_guards_and_sla_publication_edge()
         SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&import_snap)?,
         &snap_keys,
-    );
+    )?;
     let import_bundle_env = sign_envelope(
         SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
@@ -3060,7 +3067,7 @@ fn catalog_boundary_validation_version_rule_guards_and_sla_publication_edge()
             &bundle_signer,
         )?,
         &bundle_keys,
-    );
+    )?;
     let import_bundle = OfflineCatalogBundle {
         target_channel_id: String::from("prod"),
         catalog_sequence: 2,
@@ -3119,7 +3126,7 @@ fn catalog_boundary_validation_version_rule_guards_and_sla_publication_edge()
         SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&foreign_snap)?,
         &snap_keys,
-    );
+    )?;
     let foreign_bundle_env = sign_envelope(
         SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
@@ -3132,7 +3139,7 @@ fn catalog_boundary_validation_version_rule_guards_and_sla_publication_edge()
             &bundle_signer,
         )?,
         &bundle_keys,
-    );
+    )?;
     let cross_tenant_signed_bundle = OfflineCatalogBundle {
         target_channel_id: String::from("prod"),
         catalog_sequence: 2,
@@ -3171,7 +3178,7 @@ fn catalog_boundary_validation_version_rule_guards_and_sla_publication_edge()
 #[test]
 fn catalog_basic_bounds_enforce_string_lengths_and_os_family_cardinality() -> Result<(), PatchError>
 {
-    let base_art = sample_artifact("pkg-1", "pkg", "1.0.0", 1_000);
+    let base_art = sample_artifact("pkg-1", "pkg", "1.0.0", 1_000)?;
     let base_snap = CatalogSnapshot {
         snapshot_id: "s".repeat(MAX_CATALOG_ID_BYTES),
         tenant_id: tenant(),
@@ -3219,7 +3226,7 @@ fn catalog_basic_bounds_enforce_string_lengths_and_os_family_cardinality() -> Re
 
     let mut over_art_id = base_snap.clone();
     let long_id = "a".repeat(MAX_CATALOG_ID_BYTES + 1);
-    let mut art_copy = sample_artifact(&long_id, "pkg", "1.0.0", 1_000);
+    let mut art_copy = sample_artifact(&long_id, "pkg", "1.0.0", 1_000)?;
     art_copy.artifact_id = long_id.clone();
     over_art_id.artifacts = BTreeMap::from([(long_id, art_copy)]);
     assert_eq!(
@@ -3344,7 +3351,7 @@ fn release_channel_restore_preserves_rollback_and_revocation_across_restarts()
         ),
         PatchError,
     > {
-        let mut art = sample_artifact(art_id, "pkg", "1.0.0", 1_000);
+        let mut art = sample_artifact(art_id, "pkg", "1.0.0", 1_000)?;
         art.content_digest = Sha256Digest::from_bytes([u8::try_from(seq).unwrap_or(0); 32]);
         let mut snap = build_snapshot(vec![art])?;
         snap.snapshot_id = format!("snap-seq-{seq}");
@@ -3356,7 +3363,7 @@ fn release_channel_restore_preserves_rollback_and_revocation_across_restarts()
             SignatureDomain::PatchCatalogSnapshot,
             encode_catalog_snapshot_payload(&snap)?,
             &keys,
-        );
+        )?;
         let verified = VerifiedCatalogSnapshot::verify(snap.clone(), &env, &auth_cat, &crypto)?;
         Ok((snap, env, verified))
     };
@@ -3421,7 +3428,7 @@ fn release_channel_restore_preserves_rollback_and_revocation_across_restarts()
             &bundle_signer,
         )?,
         &bundle_keys,
-    );
+    )?;
     let rollback_bundle = OfflineCatalogBundle {
         target_channel_id: String::from("prod"),
         catalog_sequence: snap1.catalog_sequence,
@@ -3563,9 +3570,9 @@ fn offline_bundle_channel_scoping_version_rule_ttl_and_snapshot_sla_enforce_boun
         trusted_keys: &bundle_keys,
     }];
 
-    let mut art1 = sample_artifact("pkg-1", "openssl", "1.0", 1_000);
+    let mut art1 = sample_artifact("pkg-1", "openssl", "1.0", 1_000)?;
     art1.severity = UpdateSeverity::Critical;
-    let mut art2 = sample_artifact("pkg-2", "openssl", "2.0", 2_000);
+    let mut art2 = sample_artifact("pkg-2", "openssl", "2.0", 2_000)?;
     art2.supersedes = vec![String::from("pkg-1")];
     let mut snap = build_snapshot(vec![art1, art2])?;
     snap.created_at_secs = 2_000;
@@ -3575,7 +3582,7 @@ fn offline_bundle_channel_scoping_version_rule_ttl_and_snapshot_sla_enforce_boun
         SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&snap)?,
         &keys,
-    );
+    )?;
     let verified_snap =
         VerifiedCatalogSnapshot::verify(snap.clone(), &snap_env, &auth_cat, &crypto)?;
 
@@ -3592,7 +3599,7 @@ fn offline_bundle_channel_scoping_version_rule_ttl_and_snapshot_sla_enforce_boun
             &bundle_signer,
         )?,
         &bundle_keys,
-    );
+    )?;
     let canary_bundle = OfflineCatalogBundle {
         target_channel_id: String::from("canary"),
         catalog_sequence: snap.catalog_sequence,
@@ -3825,7 +3832,7 @@ fn signed_revocation_promotion_offline_import_and_unrevocation_rejection() -> Re
             SignatureDomain::PatchCatalogSnapshot,
             encode_catalog_snapshot_payload(&snap)?,
             &cat_keys,
-        );
+        )?;
         VerifiedCatalogSnapshot::verify(snap, &env, &auth_cat, &crypto)
     };
     let mk_bundle = |snap: CatalogSnapshot| -> Result<OfflineCatalogBundle, PatchError> {
@@ -3833,7 +3840,7 @@ fn signed_revocation_promotion_offline_import_and_unrevocation_rejection() -> Re
             SignatureDomain::PatchCatalogSnapshot,
             encode_catalog_snapshot_payload(&snap)?,
             &cat_keys,
-        );
+        )?;
         let bundle_env = sign_envelope(
             SignatureDomain::PatchOfflineBundle,
             encode_offline_bundle_payload(
@@ -3846,7 +3853,7 @@ fn signed_revocation_promotion_offline_import_and_unrevocation_rejection() -> Re
                 &bundle_signer,
             )?,
             &bundle_keys,
-        );
+        )?;
         Ok(OfflineCatalogBundle {
             target_channel_id: String::from("prod"),
             catalog_sequence: snap.catalog_sequence,
@@ -3863,8 +3870,8 @@ fn signed_revocation_promotion_offline_import_and_unrevocation_rejection() -> Re
         String::from("prod"),
         ReleaseChannel::new("prod", t.clone(), 86_400)?,
     )]);
-    let art_a = sample_artifact("pkg-a", "app", "1.0", 1_000);
-    let art_b = sample_artifact("pkg-b", "lib", "1.0", 1_000);
+    let art_a = sample_artifact("pkg-a", "app", "1.0", 1_000)?;
+    let art_b = sample_artifact("pkg-b", "lib", "1.0", 1_000)?;
     let snap1 = mk_verified(mk_snap(1, vec![art_a.clone(), art_b.clone()])?)?;
     promote_channel_pointer(&mut channels, "prod", &snap1, 100_000, &[])?;
 
@@ -3968,7 +3975,7 @@ fn signed_revocation_promotion_offline_import_and_unrevocation_rejection() -> Re
     assert_eq!(rep_b.installability, InstallabilityStatus::Installable);
 
     // A later snapshot keeping pkg-a as revoked == true continues to import and promote.
-    let art_c = sample_artifact("pkg-c", "tool", "1.0", 1_000);
+    let art_c = sample_artifact("pkg-c", "tool", "1.0", 1_000)?;
     let snap3_raw = mk_snap(3, vec![rev_a, art_b.clone(), art_c.clone()])?;
     let imported3 = import_offline_catalog_bundle(
         &t,
@@ -4046,9 +4053,9 @@ fn multi_waiver_promotion_offline_import_and_dependency_eligibility() -> Result<
         trusted_keys: &bundle_keys,
     }];
 
-    let mut dep = sample_artifact("pkg-urgent-dep", "libcrypto", "3.2.2", 19_500);
+    let mut dep = sample_artifact("pkg-urgent-dep", "libcrypto", "3.2.2", 19_500)?;
     dep.content_digest = Sha256Digest::from_bytes([0xd1; 32]);
-    let mut root = sample_artifact("pkg-urgent-root", "gateway", "2.4.1", 19_600);
+    let mut root = sample_artifact("pkg-urgent-root", "gateway", "2.4.1", 19_600)?;
     root.content_digest = Sha256Digest::from_bytes([0xd2; 32]);
     root.dependencies.push(String::from("pkg-urgent-dep"));
 
@@ -4060,7 +4067,7 @@ fn multi_waiver_promotion_offline_import_and_dependency_eligibility() -> Result<
         SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&snap)?,
         &cat_keys,
-    );
+    )?;
     let bundle_env = sign_envelope(
         SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
@@ -4073,7 +4080,7 @@ fn multi_waiver_promotion_offline_import_and_dependency_eligibility() -> Result<
             &bundle_signer,
         )?,
         &bundle_keys,
-    );
+    )?;
     let bundle = OfflineCatalogBundle {
         target_channel_id: String::from("prod"),
         catalog_sequence: snap.catalog_sequence,
@@ -4239,7 +4246,7 @@ fn max_boundary_catalog_snapshot_digest_stays_within_mcj1_budget() -> Result<(),
         let pad_len = MAX_CATALOG_ID_BYTES.saturating_sub(prefix.len());
         let id = format!("{prefix}{}", "x".repeat(pad_len));
         debug_assert_eq!(id.len(), MAX_CATALOG_ID_BYTES);
-        let mut art = sample_artifact(&id, "pkg", "1.0.0", 1_000);
+        let mut art = sample_artifact(&id, "pkg", "1.0.0", 1_000)?;
         let mut digest_bytes = [0u8; 32];
         let le = u64::try_from(idx).unwrap_or(0).to_le_bytes();
         digest_bytes[..8].copy_from_slice(&le);
@@ -4284,8 +4291,8 @@ fn hierarchy_inheritance_tombstone_cascade_revoked_supersession_and_anchored_res
         Ok(snap)
     };
 
-    let art_base = sample_artifact("pkg-base", "openssl", "1.0", 1_000);
-    let mut art_sup = sample_artifact("pkg-sup", "openssl", "2.0", 1_500);
+    let art_base = sample_artifact("pkg-base", "openssl", "1.0", 1_000)?;
+    let mut art_sup = sample_artifact("pkg-sup", "openssl", "2.0", 1_500)?;
     art_sup.supersedes = vec![String::from("pkg-base")];
     let snap1 = verify_snapshot(mk_snap(1, vec![art_base.clone(), art_sup.clone()])?)?;
 
@@ -4523,7 +4530,7 @@ fn hierarchy_inheritance_tombstone_cascade_revoked_supersession_and_anchored_res
         SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&other_snap_raw)?,
         &other_keys,
-    );
+    )?;
     let other_snap =
         VerifiedCatalogSnapshot::verify(other_snap_raw, &other_env, &other_auth, &other_crypto)?;
     assert_eq!(
@@ -4573,7 +4580,7 @@ fn offline_bundle_import_enforces_exact_ancestor_sequence_floor_boundary() -> Re
             "openssl",
             &format!("1.0.{seq}"),
             1_000,
-        )])?;
+        )?])?;
         snap.snapshot_id = format!("snap-floor-{seq}");
         snap.catalog_sequence = seq;
         snap.created_at_secs = 2_000;
@@ -4586,7 +4593,7 @@ fn offline_bundle_import_enforces_exact_ancestor_sequence_floor_boundary() -> Re
             SignatureDomain::PatchCatalogSnapshot,
             encode_catalog_snapshot_payload(&snap)?,
             &cat_keys,
-        );
+        )?;
         VerifiedCatalogSnapshot::verify(snap, &env, &auth_cat, &crypto)
     };
     let mk_bundle =
@@ -4595,7 +4602,7 @@ fn offline_bundle_import_enforces_exact_ancestor_sequence_floor_boundary() -> Re
                 SignatureDomain::PatchCatalogSnapshot,
                 encode_catalog_snapshot_payload(&snap)?,
                 &cat_keys,
-            );
+            )?;
             let bundle_env = sign_envelope(
                 SignatureDomain::PatchOfflineBundle,
                 encode_offline_bundle_payload(
@@ -4608,7 +4615,7 @@ fn offline_bundle_import_enforces_exact_ancestor_sequence_floor_boundary() -> Re
                     &bundle_signer,
                 )?,
                 &bundle_keys,
-            );
+            )?;
             Ok(OfflineCatalogBundle {
                 target_channel_id: target_channel.to_owned(),
                 catalog_sequence: snap.catalog_sequence,
@@ -4676,7 +4683,7 @@ fn offline_bundle_import_enforces_exact_ancestor_sequence_floor_boundary() -> Re
 #[test]
 fn catalog_snapshot_digest_applies_registered_domain_tags_to_entries_and_root()
 -> Result<(), PatchError> {
-    let snap = build_snapshot(vec![sample_artifact("pkg-a", "openssl", "3.0.14", 1_000)])?;
+    let snap = build_snapshot(vec![sample_artifact("pkg-a", "openssl", "3.0.14", 1_000)?])?;
     let digest = compute_catalog_snapshot_digest(&snap)?;
 
     // Recompute independently using the registered domain tags and verify exact equality,
@@ -4853,9 +4860,9 @@ fn installed_revoked_dependency_blocks_eligibility_across_all_revocation_sources
 -> Result<(), PatchError> {
     let t = tenant();
     let dep_digest = Sha256Digest::from_bytes([0x44; 32]);
-    let mut dep_clean = sample_artifact("dep-lib", "libcrypto", "1.0.0", 1_000);
+    let mut dep_clean = sample_artifact("dep-lib", "libcrypto", "1.0.0", 1_000)?;
     dep_clean.content_digest = dep_digest;
-    let mut target = sample_artifact("app-target", "app", "2.0.0", 1_000);
+    let mut target = sample_artifact("app-target", "app", "2.0.0", 1_000)?;
     target.dependencies = vec![String::from("dep-lib")];
     target.content_digest = Sha256Digest::from_bytes([0x55; 32]);
 
@@ -5028,7 +5035,7 @@ fn equal_sequence_digest_equivocation_and_content_digest_revocation_fail_closed(
                 SignatureDomain::PatchCatalogSnapshot,
                 encode_catalog_snapshot_payload(&snap)?,
                 &cat_keys,
-            );
+            )?;
             let bundle_env = sign_envelope(
                 SignatureDomain::PatchOfflineBundle,
                 encode_offline_bundle_payload(
@@ -5041,7 +5048,7 @@ fn equal_sequence_digest_equivocation_and_content_digest_revocation_fail_closed(
                     &bundle_signer,
                 )?,
                 &bundle_keys,
-            );
+            )?;
             Ok(OfflineCatalogBundle {
                 target_channel_id: target_channel.to_owned(),
                 catalog_sequence: snap.catalog_sequence,
@@ -5054,11 +5061,11 @@ fn equal_sequence_digest_equivocation_and_content_digest_revocation_fail_closed(
             })
         };
 
-    let mut a1 = sample_artifact("pkg-v1", "openssl", "1.0.0", 1_000);
+    let mut a1 = sample_artifact("pkg-v1", "openssl", "1.0.0", 1_000)?;
     a1.content_digest = Sha256Digest::from_bytes([0x11; 32]);
-    let mut a2 = sample_artifact("pkg-v2", "openssl", "2.0.0", 1_000);
+    let mut a2 = sample_artifact("pkg-v2", "openssl", "2.0.0", 1_000)?;
     a2.content_digest = Sha256Digest::from_bytes([0x22; 32]);
-    let mut a2_equiv = sample_artifact("pkg-v2", "openssl", "2.0.0-alt", 1_000);
+    let mut a2_equiv = sample_artifact("pkg-v2", "openssl", "2.0.0-alt", 1_000)?;
     a2_equiv.content_digest = Sha256Digest::from_bytes([0x33; 32]);
 
     let snap1 = verify_snapshot(mk_snap("snap-1", 1, vec![a1])?)?;
@@ -5190,7 +5197,7 @@ fn equal_sequence_digest_equivocation_and_content_digest_revocation_fail_closed(
         })
     );
 
-    let mut a2_renamed = sample_artifact("pkg-v2-renamed", "openssl", "2.0.1", 1_000);
+    let mut a2_renamed = sample_artifact("pkg-v2-renamed", "openssl", "2.0.1", 1_000)?;
     a2_renamed.content_digest = a2.content_digest;
     let snap4_repub_raw = mk_snap("snap-4-repub", 4, vec![a2_renamed.clone()])?;
     let snap4_repub_v = verify_snapshot(snap4_repub_raw.clone())?;
@@ -5238,8 +5245,8 @@ fn invalid_or_expired_waiver_blocks_only_matching_artifact_without_aborting_elig
 -> Result<(), PatchError> {
     let t = tenant();
     let now = 20_000;
-    let art_young = sample_artifact("pkg-young", "nginx", "1.27.0", now - 300);
-    let art_mature = sample_artifact("pkg-mature", "curl", "8.10.0", now - 10_000);
+    let art_young = sample_artifact("pkg-young", "nginx", "1.27.0", now - 300)?;
+    let art_mature = sample_artifact("pkg-mature", "curl", "8.10.0", now - 10_000)?;
     let snap = build_snapshot(vec![art_young.clone(), art_mature])?;
     let verified_snap = verify_snapshot(snap.clone())?;
 
@@ -5349,7 +5356,7 @@ fn channel_promotion_enforces_descendant_pin_digest_and_preserves_higher_floor()
 -> Result<(), PatchError> {
     let t = tenant();
     let make_snap = |id: &str, seq: u64, byte: u8| -> Result<VerifiedCatalogSnapshot, PatchError> {
-        let mut art = sample_artifact(&format!("pkg-{id}"), "openssl", "1.0.0", 1_000);
+        let mut art = sample_artifact(&format!("pkg-{id}"), "openssl", "1.0.0", 1_000)?;
         art.content_digest = Sha256Digest::from_bytes([byte; 32]);
         let mut snap = build_snapshot(vec![art])?;
         snap.snapshot_id = id.to_owned();
@@ -5433,7 +5440,7 @@ fn sibling_channel_equivocation_rejected_and_cross_tenant_isolated() -> Result<(
         ),
         PatchError,
     > {
-        let mut art = sample_artifact(&format!("pkg-{id}"), "openssl", "1.0.0", 1_000);
+        let mut art = sample_artifact(&format!("pkg-{id}"), "openssl", "1.0.0", 1_000)?;
         art.content_digest = Sha256Digest::from_bytes([byte; 32]);
         let mut snap = build_snapshot(vec![art])?;
         snap.tenant_id = tenant_id.clone();
@@ -5445,7 +5452,7 @@ fn sibling_channel_equivocation_rejected_and_cross_tenant_isolated() -> Result<(
         let payload = encode_catalog_snapshot_payload(&snap)?;
         let verifier = DeterministicPatchVerifier;
         let keys = signer_keys("sib-cat", 0x11);
-        let env = sign_envelope(SignatureDomain::PatchCatalogSnapshot, payload, &keys);
+        let env = sign_envelope(SignatureDomain::PatchCatalogSnapshot, payload, &keys)?;
         let signers = [AuthorizedSigner {
             tenant_id: &tenant_id,
             principal_id: &snap.signer_id,
@@ -5506,7 +5513,7 @@ fn sibling_channel_equivocation_rejected_and_cross_tenant_isolated() -> Result<(
         SignatureDomain::PatchOfflineBundle,
         bundle_payload,
         &bundle_keys,
-    );
+    )?;
     let bundle = OfflineCatalogBundle {
         target_channel_id: String::from("chan-b"),
         catalog_sequence: 2,
@@ -5694,7 +5701,7 @@ fn channel_revocation_sets_enforce_bounds_and_id_syntax_atomically() -> Result<(
 
     // promote_channel_pointer quarantines a saturated descendant channel rather than allowing
     // descendant saturation to DoS-block parent promotion.
-    let mut revoked_art = sample_artifact("brand-new-revoked-art", "openssl", "1.0.1", 1_000);
+    let mut revoked_art = sample_artifact("brand-new-revoked-art", "openssl", "1.0.1", 1_000)?;
     revoked_art.revoked = true;
     revoked_art.content_digest = Sha256Digest::from_bytes([0xFD; 32]);
     let mut snap = build_snapshot(vec![revoked_art])?;
@@ -5760,7 +5767,7 @@ fn channel_revocation_sets_enforce_bounds_and_id_syntax_atomically() -> Result<(
 
     // Promoting a snapshot whose revoked artifact ID and content digest are ALREADY present
     // succeeds even when both sets are at exact cap (exact-cap union + idempotence).
-    let mut already_revoked_art = sample_artifact("rev-0000", "openssl", "1.0.0", 1_000);
+    let mut already_revoked_art = sample_artifact("rev-0000", "openssl", "1.0.0", 1_000)?;
     already_revoked_art.revoked = true;
     already_revoked_art.content_digest = existing_digest;
     let mut idempotent_snap = build_snapshot(vec![already_revoked_art])?;
@@ -5776,7 +5783,7 @@ fn channel_revocation_sets_enforce_bounds_and_id_syntax_atomically() -> Result<(
     // Promoting a snapshot that stays within artifact revocation cap (already-present ID) but
     // introduces a brand-new revoked content digest when revoked_content_digests is at cap
     // fails closed with `revoked_content_digests` without mutating channels.
-    let mut new_digest_art = sample_artifact("rev-0000", "openssl", "1.0.2", 1_000);
+    let mut new_digest_art = sample_artifact("rev-0000", "openssl", "1.0.2", 1_000)?;
     new_digest_art.revoked = true;
     new_digest_art.content_digest = Sha256Digest::from_bytes([0xFC; 32]);
     let mut digest_overflow_snap = build_snapshot(vec![new_digest_art])?;
@@ -5806,7 +5813,7 @@ fn channel_revocation_sets_enforce_bounds_and_id_syntax_atomically() -> Result<(
 fn padded_catalog_ids_rejected_before_promotion_and_clean_tombstones_restore()
 -> Result<(), PatchError> {
     let t = tenant();
-    let mut padded_tomb = sample_artifact(" pkg-padded", "openssl", "1.0.0", 1_000);
+    let mut padded_tomb = sample_artifact(" pkg-padded", "openssl", "1.0.0", 1_000)?;
     padded_tomb.revoked = true;
     let mut padded_snap = build_snapshot(vec![padded_tomb])?;
     padded_snap.catalog_digest = compute_catalog_snapshot_digest(&padded_snap)?;
@@ -5823,7 +5830,7 @@ fn padded_catalog_ids_rejected_before_promotion_and_clean_tombstones_restore()
         })
     );
 
-    let mut padded_dep = sample_artifact("pkg-main", "openssl", "1.0.0", 1_000);
+    let mut padded_dep = sample_artifact("pkg-main", "openssl", "1.0.0", 1_000)?;
     padded_dep.dependencies.push(String::from("dep-1 "));
     let padded_dep_snap = build_snapshot(vec![padded_dep])?;
     assert_eq!(
@@ -5833,7 +5840,7 @@ fn padded_catalog_ids_rejected_before_promotion_and_clean_tombstones_restore()
         })
     );
 
-    let mut padded_sup = sample_artifact("pkg-main", "openssl", "1.0.0", 1_000);
+    let mut padded_sup = sample_artifact("pkg-main", "openssl", "1.0.0", 1_000)?;
     padded_sup.supersedes.push(String::from(" old-1"));
     let padded_sup_snap = build_snapshot(vec![padded_sup])?;
     assert_eq!(
@@ -5844,7 +5851,7 @@ fn padded_catalog_ids_rejected_before_promotion_and_clean_tombstones_restore()
     );
 
     let mut padded_sid_snap =
-        build_snapshot(vec![sample_artifact("pkg-ok", "openssl", "1.0.0", 1_000)])?;
+        build_snapshot(vec![sample_artifact("pkg-ok", "openssl", "1.0.0", 1_000)?])?;
     padded_sid_snap.snapshot_id = String::from(" snap-1");
     assert_eq!(
         padded_sid_snap.validate_basic_bounds(),
@@ -5853,7 +5860,7 @@ fn padded_catalog_ids_rejected_before_promotion_and_clean_tombstones_restore()
         })
     );
 
-    let mut clean_tomb = sample_artifact("pkg-clean-tomb", "openssl", "1.0.0", 1_000);
+    let mut clean_tomb = sample_artifact("pkg-clean-tomb", "openssl", "1.0.0", 1_000)?;
     clean_tomb.revoked = true;
     let mut clean_snap = build_snapshot(vec![clean_tomb])?;
     clean_snap.catalog_sequence = 1;
@@ -5899,7 +5906,7 @@ fn waivers_for_same_artifact_across_channels_and_snapshots_match_target_scope()
     let t = tenant();
     let other_tenant = TenantId::from_bytes([0xCC; 16]);
     let now = 20_000;
-    let young_art = sample_artifact("pkg-shared-waiver", "openssl", "3.5.0", now - 300);
+    let young_art = sample_artifact("pkg-shared-waiver", "openssl", "3.5.0", now - 300)?;
     let mut snap_a = build_snapshot(vec![young_art.clone()])?;
     snap_a.snapshot_id = String::from("snap-waiver-a");
     snap_a.catalog_sequence = 1;
@@ -5988,12 +5995,12 @@ fn waivers_for_same_artifact_across_channels_and_snapshots_match_target_scope()
         SignatureDomain::PatchEmergencyAgeWaiver,
         other_payload.clone(),
         &keys_a,
-    );
+    )?;
     let env_b = sign_envelope(
         SignatureDomain::PatchEmergencyAgeWaiver,
         other_payload,
         &keys_b,
-    );
+    )?;
     let verifier = DeterministicPatchVerifier;
     let other_signers = [
         AuthorizedSigner {
@@ -6100,7 +6107,7 @@ fn emergency_revocation_quarantine_capacity_warnings_and_revocation_epoch_rotati
         (String::from("canary"), canary),
         (String::from("prod"), prod),
     ]);
-    let art_ok = sample_artifact("pkg-clean", "openssl", "3.4.0", 1_000);
+    let art_ok = sample_artifact("pkg-clean", "openssl", "3.4.0", 1_000)?;
     let (snap1_raw, snap1) = make_snap("snap-clean-1", 1, vec![art_ok.clone()])?;
     promote_channel_pointer(&mut channels, "canary", &snap1, now, &[])?;
     promote_channel_pointer(&mut channels, "prod", &snap1, now, &[])?;
@@ -6145,7 +6152,7 @@ fn emergency_revocation_quarantine_capacity_warnings_and_revocation_epoch_rotati
     );
 
     // Quarantined channel blocks promotion, eligibility, SLA, and offline bundle import.
-    let art_v2 = sample_artifact("pkg-clean-v2", "openssl", "3.4.1", 1_000);
+    let art_v2 = sample_artifact("pkg-clean-v2", "openssl", "3.4.1", 1_000)?;
     let (snap2_raw, snap2) = make_snap("snap-clean-2", 2, vec![art_v2.clone()])?;
     assert_eq!(
         promote_channel_pointer(&mut channels, "prod", &snap2, now, &[]),
@@ -6210,7 +6217,7 @@ fn emergency_revocation_quarantine_capacity_warnings_and_revocation_epoch_rotati
         SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&snap2_raw)?,
         &cat_keys,
-    );
+    )?;
     let bundle_env = sign_envelope(
         SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
@@ -6223,7 +6230,7 @@ fn emergency_revocation_quarantine_capacity_warnings_and_revocation_epoch_rotati
             &bundle_signer,
         )?,
         &bundle_keys,
-    );
+    )?;
     let q_bundle = OfflineCatalogBundle {
         target_channel_id: String::from("prod"),
         catalog_sequence: snap2_raw.catalog_sequence,
@@ -6269,7 +6276,7 @@ fn emergency_revocation_quarantine_capacity_warnings_and_revocation_epoch_rotati
     // 3. Rotation rejects reintroducing any previously revoked artifact or content digest,
     //    refuses to drop any own or pending revocation, and succeeds only when every own and
     //    pending revocation is preserved within capacity bounds while advancing revocation_epoch.
-    let mut reintroduced = sample_artifact("pkg-reintro", "openssl", "3.4.2", 1_000);
+    let mut reintroduced = sample_artifact("pkg-reintro", "openssl", "3.4.2", 1_000)?;
     reintroduced.content_digest = emergency_digest;
     let (_, snap_reintro) = make_snap("snap-reintro", 2, vec![reintroduced])?;
     assert_eq!(
@@ -6451,7 +6458,7 @@ fn offline_import_binds_target_channel_and_filters_foreign_rules_and_inactive_wa
     let t = tenant();
     let other_tenant = TenantId::from_bytes([0xDD; 16]);
     let now = 20_000;
-    let young_art = sample_artifact("pkg-bound", "openssl", "3.5.1", now - 300);
+    let young_art = sample_artifact("pkg-bound", "openssl", "3.5.1", now - 300)?;
     let mut snap = build_snapshot(vec![young_art.clone()])?;
     snap.snapshot_id = String::from("snap-bound-1");
     snap.catalog_sequence = 1;
@@ -6468,7 +6475,7 @@ fn offline_import_binds_target_channel_and_filters_foreign_rules_and_inactive_wa
         SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&snap)?,
         &cat_keys,
-    );
+    )?;
     let bundle_env = sign_envelope(
         SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
@@ -6481,7 +6488,7 @@ fn offline_import_binds_target_channel_and_filters_foreign_rules_and_inactive_wa
             &bundle_signer,
         )?,
         &bundle_keys,
-    );
+    )?;
     let bundle = OfflineCatalogBundle {
         target_channel_id: String::from("prod"),
         catalog_sequence: snap.catalog_sequence,
@@ -6627,7 +6634,7 @@ fn offline_import_binds_target_channel_and_filters_foreign_rules_and_inactive_wa
         Err(PatchError::InvalidField { field: "os_family" })
     );
 
-    let mut bad_os_art = sample_artifact("pkg-bad-os", "openssl", "1.0.0", 1_000);
+    let mut bad_os_art = sample_artifact("pkg-bad-os", "openssl", "1.0.0", 1_000)?;
     bad_os_art.applicable_os_families = BTreeSet::from([String::from("linux debian")]);
     let bad_os_snap = build_snapshot(vec![bad_os_art])?;
     assert_eq!(
@@ -6688,7 +6695,7 @@ fn offline_import_binds_target_channel_and_filters_foreign_rules_and_inactive_wa
         SignatureDomain::PatchDecisionNotToPatch,
         b"{}".to_vec(),
         &dnp_keys,
-    );
+    )?;
     let t_now = tenant();
     let dnp_owner = padded_dnp.owner.clone();
     let dnp_auth = [AuthorizedSigner {
@@ -6741,7 +6748,7 @@ fn revocation_warning_flags_rotation_boundaries_waiver_start_and_offline_sequenc
                 SignatureDomain::PatchCatalogSnapshot,
                 encode_catalog_snapshot_payload(&snap)?,
                 &cat_keys,
-            );
+            )?;
             let signer_id = snap.signer_id.clone();
             let auth = [AuthorizedSigner {
                 tenant_id: &t,
@@ -6855,7 +6862,7 @@ fn revocation_warning_flags_rotation_boundaries_waiver_start_and_offline_sequenc
 
     // 2. index_verified_waivers accepts exact inclusive start boundary (now == issued_at_secs)
     //    and ImportedOfflineCatalog::catalog_sequence returns non-1 sequence accurately.
-    let young_art = sample_artifact("pkg-waiver-start", "curl", "8.10.0", now - 60);
+    let young_art = sample_artifact("pkg-waiver-start", "curl", "8.10.0", now - 60)?;
     let (snap_seq2_raw, snap_seq2) = make_verified_snap("snap-seq-2", 2, vec![young_art.clone()])?;
     let exact_waiver = EmergencyAgeWaiver {
         tenant_id: t.clone(),
@@ -6875,12 +6882,12 @@ fn revocation_warning_flags_rotation_boundaries_waiver_start_and_offline_sequenc
         SignatureDomain::PatchEmergencyAgeWaiver,
         w_payload.clone(),
         &w_keys_a,
-    );
+    )?;
     let w_env_b = sign_envelope(
         SignatureDomain::PatchEmergencyAgeWaiver,
         w_payload,
         &w_keys_b,
-    );
+    )?;
     let approver_a = exact_waiver.approver_a.clone();
     let approver_b = exact_waiver.approver_b.clone();
     let auth_w = [
@@ -6905,7 +6912,7 @@ fn revocation_warning_flags_rotation_boundaries_waiver_start_and_offline_sequenc
         SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&snap_seq2_raw)?,
         &cat_keys,
-    );
+    )?;
     let bun2_env = sign_envelope(
         SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
@@ -6918,7 +6925,7 @@ fn revocation_warning_flags_rotation_boundaries_waiver_start_and_offline_sequenc
             &bundle_signer,
         )?,
         &bundle_keys,
-    );
+    )?;
     let auth_b = [AuthorizedSigner {
         tenant_id: &t,
         principal_id: &bundle_signer,
@@ -6974,17 +6981,17 @@ fn revocation_warning_flags_rotation_boundaries_waiver_start_and_offline_sequenc
     let (_, snap_s4) = make_verified_snap(
         "snap-s4",
         4,
-        vec![sample_artifact("pkg-s4", "zlib", "1.3.1", now - 10_000)],
+        vec![sample_artifact("pkg-s4", "zlib", "1.3.1", now - 10_000)?],
     )?;
     let (_, snap_s5) = make_verified_snap(
         "snap-s5",
         5,
-        vec![sample_artifact("pkg-s5", "zlib", "1.3.2", now - 10_000)],
+        vec![sample_artifact("pkg-s5", "zlib", "1.3.2", now - 10_000)?],
     )?;
     let (_, snap_s6) = make_verified_snap(
         "snap-s6",
         6,
-        vec![sample_artifact("pkg-s6", "zlib", "1.3.3", now - 10_000)],
+        vec![sample_artifact("pkg-s6", "zlib", "1.3.3", now - 10_000)?],
     )?;
     let root_unpromoted = ReleaseChannel::restore(
         ReleaseChannelState {
@@ -7067,7 +7074,7 @@ fn revocation_warning_flags_rotation_boundaries_waiver_start_and_offline_sequenc
     ));
 
     // Revoked artifact future timestamp (> now) fails closed; == now succeeds.
-    let mut rev_future = sample_artifact("pkg-rev-fut", "foo", "1.0.0", now + 1);
+    let mut rev_future = sample_artifact("pkg-rev-fut", "foo", "1.0.0", now + 1)?;
     rev_future.revoked = true;
     let (_, snap_rev_fut) = make_verified_snap("snap-rev-fut", 7, vec![rev_future])?;
     assert_eq!(
@@ -7085,11 +7092,11 @@ fn revocation_warning_flags_rotation_boundaries_waiver_start_and_offline_sequenc
         })
     );
 
-    let mut rev_now = sample_artifact("pkg-rev-now", "foo", "1.0.1", now);
+    let mut rev_now = sample_artifact("pkg-rev-now", "foo", "1.0.1", now)?;
     rev_now.revoked = true;
-    let mut rev_past = sample_artifact("pkg-rev-past", "foo", "1.0.2", now - 1);
+    let mut rev_past = sample_artifact("pkg-rev-past", "foo", "1.0.2", now - 1)?;
     rev_past.revoked = true;
-    let clean_art = sample_artifact("pkg-clean-s7", "bar", "1.0.0", now - 10_000);
+    let clean_art = sample_artifact("pkg-clean-s7", "bar", "1.0.0", now - 10_000)?;
     let (_, snap_rev_ok) =
         make_verified_snap("snap-rev-ok", 7, vec![rev_now, rev_past, clean_art])?;
 
@@ -7232,7 +7239,7 @@ fn revocation_warning_flags_rotation_boundaries_waiver_start_and_offline_sequenc
     let (_, snap_s8) = make_verified_snap(
         "snap-s8",
         8,
-        vec![sample_artifact("pkg-s8", "zlib", "1.3.4", now - 10_000)],
+        vec![sample_artifact("pkg-s8", "zlib", "1.3.4", now - 10_000)?],
     )?;
     assert_eq!(
         rotate_channel_revocation_epoch(
@@ -7323,7 +7330,7 @@ fn ancestor_rotation_preserves_descendant_revocations_and_quarantine_across_all_
             SignatureDomain::PatchCatalogSnapshot,
             encode_catalog_snapshot_payload(&snap)?,
             &cat_keys,
-        );
+        )?;
         let signer_id = snap.signer_id.clone();
         let auth = [AuthorizedSigner {
             tenant_id: &t,
@@ -7334,9 +7341,9 @@ fn ancestor_rotation_preserves_descendant_revocations_and_quarantine_across_all_
         Ok(VerifiedCatalogSnapshot::verify(snap, &env, &auth, &ctx)?)
     };
 
-    let art_keep_id = sample_artifact("pkg-desc-id-rev", "app-a", "1.0.0", now - 10_000);
-    let art_keep_dig = sample_artifact("pkg-desc-dig-rev", "app-b", "1.0.0", now - 10_000);
-    let art_clean = sample_artifact("pkg-clean-base", "app-c", "1.0.0", now - 10_000);
+    let art_keep_id = sample_artifact("pkg-desc-id-rev", "app-a", "1.0.0", now - 10_000)?;
+    let art_keep_dig = sample_artifact("pkg-desc-dig-rev", "app-b", "1.0.0", now - 10_000)?;
+    let art_clean = sample_artifact("pkg-clean-base", "app-c", "1.0.0", now - 10_000)?;
     let snap1 = make_verified_snap("snap-1", 1, vec![art_clean.clone()])?;
     let snap2 = make_verified_snap(
         "snap-2",
@@ -7528,8 +7535,8 @@ fn narrative_text_and_identifier_bounds_enforced_at_n_and_n_plus_1()
     let w_keys_a = signer_keys("wa-len", 0x90);
     let w_keys_b = signer_keys("wb-len", 0xa0);
     let d_keys = signer_keys("dnp-len", 0xb0);
-    let art = sample_artifact("pkg-len", "openssl", "3.5.0", now - 60);
-    let dig = munio_crypto::digest::sha256(b"snap-len");
+    let art = sample_artifact("pkg-len", "openssl", "3.5.0", now - 60)?;
+    let dig = munio_crypto::digest::try_sha256(b"snap-len")?;
 
     // 1. EmergencyAgeWaiver justification: exact N passes, N+1 rejected in encoder and verify.
     let waiver_ok = EmergencyAgeWaiver {
@@ -7550,12 +7557,12 @@ fn narrative_text_and_identifier_bounds_enforced_at_n_and_n_plus_1()
         SignatureDomain::PatchEmergencyAgeWaiver,
         w_payload.clone(),
         &w_keys_a,
-    );
+    )?;
     let w_env_b = sign_envelope(
         SignatureDomain::PatchEmergencyAgeWaiver,
         w_payload,
         &w_keys_b,
-    );
+    )?;
     let wa_a = waiver_ok.approver_a.clone();
     let wa_b = waiver_ok.approver_b.clone();
     let auth_w = [
@@ -7601,7 +7608,7 @@ fn narrative_text_and_identifier_bounds_enforced_at_n_and_n_plus_1()
         expires_at_secs: now + 3_600,
     };
     let d_payload = encode_decision_not_to_patch_payload(&dec_ok)?;
-    let d_env = sign_envelope(SignatureDomain::PatchDecisionNotToPatch, d_payload, &d_keys);
+    let d_env = sign_envelope(SignatureDomain::PatchDecisionNotToPatch, d_payload, &d_keys)?;
     let d_owner = dec_ok.owner.clone();
     let auth_d = [AuthorizedSigner {
         tenant_id: &t,
@@ -7742,43 +7749,44 @@ fn offline_bundle_context_debug_and_eligibility_edge_branches() -> Result<(), Pa
     assert!(debug_text.contains("waiver_count: 0"));
 
     // Build a snapshot exercising every dependency-failure collapse variant plus young-waiver mismatch.
-    let mut dep_excluded = sample_artifact("dep-excl", "excl-pkg", "1.0.0", now - 10_000);
+    let mut dep_excluded = sample_artifact("dep-excl", "excl-pkg", "1.0.0", now - 10_000)?;
     dep_excluded.release_age_policy_secs = 0;
-    let mut dep_blocklisted = sample_artifact("dep-bl", "bl-pkg", "2.0.0", now - 10_000);
+    let mut dep_blocklisted = sample_artifact("dep-bl", "bl-pkg", "2.0.0", now - 10_000)?;
     dep_blocklisted.release_age_policy_secs = 0;
-    let mut dep_pinned = sample_artifact("dep-pin", "pin-pkg", "2.0.0", now - 10_000);
+    let mut dep_pinned = sample_artifact("dep-pin", "pin-pkg", "2.0.0", now - 10_000)?;
     dep_pinned.release_age_policy_secs = 0;
-    let mut dep_revoked = sample_artifact("dep-rev", "rev-pkg", "1.0.0", now - 10_000);
+    let mut dep_revoked = sample_artifact("dep-rev", "rev-pkg", "1.0.0", now - 10_000)?;
     dep_revoked.release_age_policy_secs = 0;
     dep_revoked.revoked = true;
-    let mut dep_missing_leaf = sample_artifact("dep-miss-mid", "miss-mid", "1.0.0", now - 10_000);
+    let mut dep_missing_leaf = sample_artifact("dep-miss-mid", "miss-mid", "1.0.0", now - 10_000)?;
     dep_missing_leaf.release_age_policy_secs = 0;
     dep_missing_leaf.dependencies = vec![String::from("dep-nonexistent")];
-    let mut dep_inapp_leaf = sample_artifact("dep-inapp-leaf", "inapp-leaf", "1.0.0", now - 10_000);
+    let mut dep_inapp_leaf =
+        sample_artifact("dep-inapp-leaf", "inapp-leaf", "1.0.0", now - 10_000)?;
     dep_inapp_leaf.release_age_policy_secs = 0;
     dep_inapp_leaf.applicable_os_families = BTreeSet::from([String::from("windows-server")]);
-    let mut dep_inapp_mid = sample_artifact("dep-inapp-mid", "inapp-mid", "1.0.0", now - 10_000);
+    let mut dep_inapp_mid = sample_artifact("dep-inapp-mid", "inapp-mid", "1.0.0", now - 10_000)?;
     dep_inapp_mid.release_age_policy_secs = 0;
     dep_inapp_mid.dependencies = vec![String::from("dep-inapp-leaf")];
-    let mut dep_deferred = sample_artifact("dep-defer", "defer-pkg", "1.0.0", now - 10_000);
+    let mut dep_deferred = sample_artifact("dep-defer", "defer-pkg", "1.0.0", now - 10_000)?;
     dep_deferred.release_age_policy_secs = 0;
 
-    let mut top_excl = sample_artifact("top-excl", "top-excl", "1.0.0", now - 10_000);
+    let mut top_excl = sample_artifact("top-excl", "top-excl", "1.0.0", now - 10_000)?;
     top_excl.dependencies = vec![String::from("dep-excl")];
-    let mut top_bl = sample_artifact("top-bl", "top-bl", "1.0.0", now - 10_000);
+    let mut top_bl = sample_artifact("top-bl", "top-bl", "1.0.0", now - 10_000)?;
     top_bl.dependencies = vec![String::from("dep-bl")];
-    let mut top_pin = sample_artifact("top-pin", "top-pin", "1.0.0", now - 10_000);
+    let mut top_pin = sample_artifact("top-pin", "top-pin", "1.0.0", now - 10_000)?;
     top_pin.dependencies = vec![String::from("dep-pin")];
-    let mut top_rev = sample_artifact("top-rev", "top-rev", "1.0.0", now - 10_000);
+    let mut top_rev = sample_artifact("top-rev", "top-rev", "1.0.0", now - 10_000)?;
     top_rev.dependencies = vec![String::from("dep-rev")];
-    let mut top_miss = sample_artifact("top-miss", "top-miss", "1.0.0", now - 10_000);
+    let mut top_miss = sample_artifact("top-miss", "top-miss", "1.0.0", now - 10_000)?;
     top_miss.dependencies = vec![String::from("dep-miss-mid")];
-    let mut top_inapp = sample_artifact("top-inapp", "top-inapp", "1.0.0", now - 10_000);
+    let mut top_inapp = sample_artifact("top-inapp", "top-inapp", "1.0.0", now - 10_000)?;
     top_inapp.dependencies = vec![String::from("dep-inapp-mid")];
-    let mut top_defer = sample_artifact("top-defer", "top-defer", "1.0.0", now - 10_000);
+    let mut top_defer = sample_artifact("top-defer", "top-defer", "1.0.0", now - 10_000)?;
     top_defer.dependencies = vec![String::from("dep-defer")];
 
-    let mut young_art = sample_artifact("young-art", "young-pkg", "1.0.0", now - 60);
+    let mut young_art = sample_artifact("young-art", "young-pkg", "1.0.0", now - 60)?;
     young_art.release_age_policy_secs = 7_200;
 
     let mut snap = build_snapshot(vec![
@@ -8250,7 +8258,7 @@ fn decision_waiver_and_version_control_field_boundaries_are_enforced_individuall
         SignatureDomain::PatchDecisionNotToPatch,
         b"dummy".to_vec(),
         &keys,
-    );
+    )?;
     let auth_owner = AuthorizedSigner {
         tenant_id: &t,
         principal_id: &owner,
@@ -8342,7 +8350,7 @@ fn offline_bundle_outer_expiry_enforced_at_promote_and_eligibility_and_sig_prece
     let bundle_deadline = 100_001i64;
     let snapshot_deadline = 2_592_000i64;
 
-    let art = sample_artifact("pkg-offline-exp", "openssl", "3.6.0", import_time - 3_600);
+    let art = sample_artifact("pkg-offline-exp", "openssl", "3.6.0", import_time - 3_600)?;
     let mut snap = build_snapshot(vec![art])?;
     snap.snapshot_id = String::from("snap-offline-exp-1");
     snap.catalog_sequence = 1;
@@ -8360,7 +8368,7 @@ fn offline_bundle_outer_expiry_enforced_at_promote_and_eligibility_and_sig_prece
         SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&snap)?,
         &cat_keys,
-    );
+    )?;
     let bundle_env = sign_envelope(
         SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
@@ -8373,7 +8381,7 @@ fn offline_bundle_outer_expiry_enforced_at_promote_and_eligibility_and_sig_prece
             &bundle_signer,
         )?,
         &bundle_keys,
-    );
+    )?;
     let bundle = OfflineCatalogBundle {
         target_channel_id: String::from("prod"),
         catalog_sequence: snap.catalog_sequence,
@@ -8496,7 +8504,7 @@ fn offline_bundle_outer_expiry_enforced_at_promote_and_eligibility_and_sig_prece
             &bundle_signer,
         )?,
         &forged_keys,
-    );
+    )?;
     let forged_bundle = OfflineCatalogBundle {
         target_channel_id: String::from("staging"),
         catalog_sequence: conflicting_snap.catalog_sequence,
@@ -8534,12 +8542,12 @@ fn offline_bundle_outer_expiry_enforced_at_promote_and_eligibility_and_sig_prece
             &bundle_signer,
         )?,
         &bundle_keys,
-    );
+    )?;
     let authentic_conflict_snap_env = sign_envelope(
         SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&conflicting_snap)?,
         &cat_keys,
-    );
+    )?;
     let authentic_conflict_bundle = OfflineCatalogBundle {
         target_channel_id: String::from("staging"),
         catalog_sequence: conflicting_snap.catalog_sequence,
@@ -8601,7 +8609,7 @@ fn revocation_rotation_preserves_absent_revocations_accepts_tombstones_and_bound
             SignatureDomain::PatchCatalogSnapshot,
             encode_catalog_snapshot_payload(&snap)?,
             &cat_keys,
-        );
+        )?;
         let signer_id = snap.signer_id.clone();
         let auth = [AuthorizedSigner {
             tenant_id: &t,
@@ -8614,7 +8622,7 @@ fn revocation_rotation_preserves_absent_revocations_accepts_tombstones_and_bound
 
     // 1. Locally revoked artifact absent from rotation snapshot S cannot be dropped by empty
     //    retained sets, and once preserved still blocks a later snapshot S+1 reintroducing it.
-    let clean_art = sample_artifact("pkg-clean", "openssl", "3.0.0", now - 3_600);
+    let clean_art = sample_artifact("pkg-clean", "openssl", "3.0.0", now - 3_600)?;
     let snap1 = make_snap("snap-tomb-1", 1, vec![clean_art.clone()])?;
     let mut channels = BTreeMap::from([(
         String::from("root"),
@@ -8649,7 +8657,7 @@ fn revocation_rotation_preserves_absent_revocations_accepts_tombstones_and_bound
         &BTreeSet::new(),
     )?;
     // Later snapshot S+1 trying to reintroduce `pkg-absent-bad` is still blocked!
-    let reintro_art = sample_artifact("pkg-absent-bad", "openssl", "3.0.1", now - 3_600);
+    let reintro_art = sample_artifact("pkg-absent-bad", "openssl", "3.0.1", now - 3_600)?;
     let snap3 = make_snap("snap-tomb-3", 3, vec![clean_art.clone(), reintro_art])?;
     assert_eq!(
         promote_channel_pointer(&mut channels, "root", &snap3, now, &[]),
@@ -8661,7 +8669,7 @@ fn revocation_rotation_preserves_absent_revocations_accepts_tombstones_and_bound
     // 2. Target snapshot carrying revoked tombstones supplies coverage for both own and pending
     //    artifact and digest revocations without requiring them repeated in retained sets.
     let pending_digest = Sha256Digest::from_bytes([0xEE; 32]);
-    let mut tomb_art = sample_artifact("pkg-tomb-art", "openssl", "3.0.2", now - 3_600);
+    let mut tomb_art = sample_artifact("pkg-tomb-art", "openssl", "3.0.2", now - 3_600)?;
     tomb_art.revoked = true;
     tomb_art.content_digest = pending_digest;
     let snap_tomb = make_snap("snap-tomb-4", 4, vec![clean_art.clone(), tomb_art])?;
@@ -8883,7 +8891,7 @@ fn catalog_identifiers_reject_interior_whitespace_control_and_invisible_unicode(
                 field: "channel_id",
             })
         );
-        let bad_art = sample_artifact(bad_id, "openssl", "1.0.0", 1_000);
+        let bad_art = sample_artifact(bad_id, "openssl", "1.0.0", 1_000)?;
         let bad_snap = build_snapshot(vec![bad_art])?;
         assert_eq!(
             bad_snap.validate_basic_bounds(),
@@ -9033,15 +9041,15 @@ fn revocation_overflow_recovery_via_durable_archive_across_artifact_ids_and_cont
     let mut full_digs = BTreeSet::new();
     for i in 0..MAX_CHANNEL_REVOKED_ARTIFACTS {
         full_arts.insert(format!("hist-art-{i:04}"));
-        let dig = munio_crypto::digest::sha256(format!("hist-dig-{i:04}").as_bytes());
+        let dig = munio_crypto::digest::try_sha256(format!("hist-dig-{i:04}").as_bytes())?;
         full_digs.insert(dig);
     }
     let evicted_hist_art = String::from("hist-art-0000");
-    let evicted_hist_dig = munio_crypto::digest::sha256(b"hist-dig-0000");
+    let evicted_hist_dig = munio_crypto::digest::try_sha256(b"hist-dig-0000")?;
     let retained_art = String::from("hist-art-4095");
-    let retained_dig = munio_crypto::digest::sha256(b"hist-dig-4095");
+    let retained_dig = munio_crypto::digest::try_sha256(b"hist-dig-4095")?;
     let overflow_art = String::from("overflow-art-4097");
-    let overflow_dig = munio_crypto::digest::sha256(b"overflow-dig-4097");
+    let overflow_dig = munio_crypto::digest::try_sha256(b"overflow-dig-4097")?;
 
     let prod_state = ReleaseChannelState {
         channel_id: String::from("prod"),
@@ -9109,7 +9117,7 @@ fn revocation_overflow_recovery_via_durable_archive_across_artifact_ids_and_cont
             snapshot_id: String::from(id),
             tenant_id: t.clone(),
             catalog_sequence: seq,
-            catalog_digest: munio_crypto::digest::sha256(b"placeholder"),
+            catalog_digest: munio_crypto::digest::try_sha256(b"placeholder")?,
             created_at_secs: 1_000,
             expires_at_secs: 100_000,
             signer_id: signer.clone(),
@@ -9121,11 +9129,11 @@ fn revocation_overflow_recovery_via_durable_archive_across_artifact_ids_and_cont
             SignatureDomain::PatchCatalogSnapshot,
             encode_catalog_snapshot_payload(&s)?,
             &keys,
-        );
+        )?;
         VerifiedCatalogSnapshot::verify(s, &env, &auth, &crypto)
     };
 
-    let clean_art = sample_artifact("pkg-clean-1", "curl", "8.10.0", 1_000);
+    let clean_art = sample_artifact("pkg-clean-1", "curl", "8.10.0", 1_000)?;
     let snap_clean_1 = mk_verified("snap-clean-1", 1, vec![clean_art.clone()])?;
 
     // Without durable archive, rotation cannot recover from 4,097 overflow.
@@ -9188,7 +9196,7 @@ fn revocation_overflow_recovery_via_durable_archive_across_artifact_ids_and_cont
     assert!(!channels["prod-child"].is_revocation_quarantined());
 
     // Calling without archive fails closed on BOTH root and child now that checkpoints are pinned.
-    let clean_art_2 = sample_artifact("pkg-clean-2", "curl", "8.10.1", 1_000);
+    let clean_art_2 = sample_artifact("pkg-clean-2", "curl", "8.10.1", 1_000)?;
     let snap_clean_2 = mk_verified("snap-clean-2", 2, vec![clean_art_2.clone()])?;
     assert!(matches!(
         promote_channel_pointer(&mut channels, "prod", &snap_clean_2, 10_000, &[]),
@@ -9201,7 +9209,7 @@ fn revocation_overflow_recovery_via_durable_archive_across_artifact_ids_and_cont
 
     // Historical evicted artifact ID, overflow 4097th artifact ID, historical evicted digest,
     // and overflow 4097th digest are ALL STILL REJECTED on promote (root AND child).
-    let replayed_hist_art = sample_artifact(&evicted_hist_art, "pkg", "1.0.0", 1_000);
+    let replayed_hist_art = sample_artifact(&evicted_hist_art, "pkg", "1.0.0", 1_000)?;
     let snap_hist_art = mk_verified("snap-hist-art", 2, vec![replayed_hist_art])?;
     assert_eq!(
         promote_channel_pointer_with_archive(
@@ -9230,7 +9238,7 @@ fn revocation_overflow_recovery_via_durable_archive_across_artifact_ids_and_cont
         })
     );
 
-    let replayed_overflow_art = sample_artifact(&overflow_art, "pkg", "1.0.0", 1_000);
+    let replayed_overflow_art = sample_artifact(&overflow_art, "pkg", "1.0.0", 1_000)?;
     let snap_overflow_art = mk_verified("snap-overflow-art", 2, vec![replayed_overflow_art])?;
     assert_eq!(
         promote_channel_pointer_with_archive(
@@ -9246,7 +9254,7 @@ fn revocation_overflow_recovery_via_durable_archive_across_artifact_ids_and_cont
         })
     );
 
-    let mut replayed_hist_dig = sample_artifact("pkg-renamed-hist", "pkg", "1.0.0", 1_000);
+    let mut replayed_hist_dig = sample_artifact("pkg-renamed-hist", "pkg", "1.0.0", 1_000)?;
     replayed_hist_dig.content_digest = evicted_hist_dig;
     let snap_hist_dig = mk_verified("snap-hist-dig", 2, vec![replayed_hist_dig])?;
     assert_eq!(
@@ -9263,7 +9271,7 @@ fn revocation_overflow_recovery_via_durable_archive_across_artifact_ids_and_cont
         })
     );
 
-    let mut replayed_overflow_dig = sample_artifact("pkg-renamed-overflow", "pkg", "1.0.0", 1_000);
+    let mut replayed_overflow_dig = sample_artifact("pkg-renamed-overflow", "pkg", "1.0.0", 1_000)?;
     replayed_overflow_dig.content_digest = overflow_dig;
     let snap_overflow_dig = mk_verified("snap-overflow-dig", 2, vec![replayed_overflow_dig])?;
     assert_eq!(
@@ -9379,13 +9387,13 @@ fn revocation_overflow_recovery_via_durable_archive_across_artifact_ids_and_cont
     // Offline import with archive rejects historical revoked snapshot and imports clean snapshot.
     let snap_clean_3_raw = {
         let mut map = BTreeMap::new();
-        let a = sample_artifact("pkg-clean-3", "curl", "8.10.2", 1_000);
+        let a = sample_artifact("pkg-clean-3", "curl", "8.10.2", 1_000)?;
         map.insert(a.artifact_id.clone(), a);
         let mut s = CatalogSnapshot {
             snapshot_id: String::from("snap-clean-3"),
             tenant_id: t.clone(),
             catalog_sequence: 3,
-            catalog_digest: munio_crypto::digest::sha256(b"placeholder"),
+            catalog_digest: munio_crypto::digest::try_sha256(b"placeholder")?,
             created_at_secs: 1_000,
             expires_at_secs: 100_000,
             signer_id: signer.clone(),
@@ -9399,7 +9407,7 @@ fn revocation_overflow_recovery_via_durable_archive_across_artifact_ids_and_cont
         SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&snap_clean_3_raw)?,
         &keys,
-    );
+    )?;
     let bundle_clean_3_env = sign_envelope(
         SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
@@ -9412,7 +9420,7 @@ fn revocation_overflow_recovery_via_durable_archive_across_artifact_ids_and_cont
             &bundle_signer,
         )?,
         &bundle_keys,
-    );
+    )?;
     let bundle_clean_3 = OfflineCatalogBundle {
         target_channel_id: String::from("prod"),
         catalog_sequence: snap_clean_3_raw.catalog_sequence,
@@ -9462,7 +9470,7 @@ fn revocation_overflow_recovery_via_durable_archive_across_artifact_ids_and_cont
     let snap_clean_4 = mk_verified(
         "snap-clean-4",
         4,
-        vec![sample_artifact("pkg-clean-4", "curl", "8.10.3", 1_000)],
+        vec![sample_artifact("pkg-clean-4", "curl", "8.10.3", 1_000)?],
     )?;
     let rotated_prod_2 = rotate_channel_revocation_epoch_with_archive(
         &mut channels,
@@ -9671,7 +9679,7 @@ fn catalog_and_rule_whitespace_canonicalization_rejects_untrimmed_names_and_vers
 -> Result<(), Box<dyn std::error::Error>> {
     let t = tenant();
     for bad_name in [" openssl", "openssl ", "\topenssl", "open\nssl"] {
-        let art = sample_artifact("pkg-ws", bad_name, "3.0.1", 1_000);
+        let art = sample_artifact("pkg-ws", bad_name, "3.0.1", 1_000)?;
         let snap = build_snapshot(vec![art])?;
         assert_eq!(
             snap.validate_basic_bounds(),
@@ -9681,7 +9689,7 @@ fn catalog_and_rule_whitespace_canonicalization_rejects_untrimmed_names_and_vers
         );
     }
     for bad_ver in [" 3.0.1", "3.0.1 ", "3.0.1\t", "3.0\r.1"] {
-        let art = sample_artifact("pkg-ws", "openssl", bad_ver, 1_000);
+        let art = sample_artifact("pkg-ws", "openssl", bad_ver, 1_000)?;
         let snap = build_snapshot(vec![art])?;
         assert_eq!(
             snap.validate_basic_bounds(),
@@ -9692,7 +9700,7 @@ fn catalog_and_rule_whitespace_canonicalization_rejects_untrimmed_names_and_vers
     }
 
     let owner = PrincipalId::parse("usr:patch-admin")?;
-    let clean_art = sample_artifact("pkg-ssl", "openssl", "3.0.1", 1_000);
+    let clean_art = sample_artifact("pkg-ssl", "openssl", "3.0.1", 1_000)?;
     let verified = verify_snapshot(build_snapshot(vec![clean_art])?)?;
     let mut channels = BTreeMap::from([(
         String::from("prod"),
@@ -9790,12 +9798,12 @@ fn historical_sequence_digest_equivocation_rejected_after_all_live_pins_advance(
     }];
     let mk_verified =
         |id: &str, seq: u64, ver: &str| -> Result<VerifiedCatalogSnapshot, PatchError> {
-            let art = sample_artifact(&format!("pkg-{id}"), "openssl", ver, 1_000);
+            let art = sample_artifact(&format!("pkg-{id}"), "openssl", ver, 1_000)?;
             let mut s = CatalogSnapshot {
                 snapshot_id: String::from(id),
                 tenant_id: t.clone(),
                 catalog_sequence: seq,
-                catalog_digest: munio_crypto::digest::sha256(b"placeholder"),
+                catalog_digest: munio_crypto::digest::try_sha256(b"placeholder")?,
                 created_at_secs: 1_000,
                 expires_at_secs: 100_000,
                 signer_id: signer.clone(),
@@ -9807,7 +9815,7 @@ fn historical_sequence_digest_equivocation_rejected_after_all_live_pins_advance(
                 SignatureDomain::PatchCatalogSnapshot,
                 encode_catalog_snapshot_payload(&s)?,
                 &keys,
-            );
+            )?;
             VerifiedCatalogSnapshot::verify(s, &env, &auth, &crypto)
         };
 
@@ -9904,16 +9912,16 @@ fn offline_import_verifies_signatures_before_sequence_rollback_and_expiry()
     // Channel pinned at sequence 5.
     let mut prod = ReleaseChannel::new("prod", t.clone(), 0)?;
     prod.pinned_catalog_sequence = 5;
-    prod.pinned_catalog_digest = Some(munio_crypto::digest::sha256(b"pinned-seq-5"));
+    prod.pinned_catalog_digest = Some(munio_crypto::digest::try_sha256(b"pinned-seq-5")?);
     let channels = BTreeMap::from([(String::from("prod"), prod)]);
 
     // Construct an expired, stale (seq 3 < 5) snapshot.
-    let art = sample_artifact("pkg-stale", "openssl", "1.0.0", 1_000);
+    let art = sample_artifact("pkg-stale", "openssl", "1.0.0", 1_000)?;
     let mut stale_snap = CatalogSnapshot {
         snapshot_id: String::from("snap-stale-3"),
         tenant_id: t.clone(),
         catalog_sequence: 3,
-        catalog_digest: munio_crypto::digest::sha256(b"placeholder"),
+        catalog_digest: munio_crypto::digest::try_sha256(b"placeholder")?,
         created_at_secs: 1_000,
         expires_at_secs: 2_000,
         signer_id: catalog_signer.clone(),
@@ -9925,7 +9933,7 @@ fn offline_import_verifies_signatures_before_sequence_rollback_and_expiry()
         SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&stale_snap)?,
         &catalog_keys,
-    );
+    )?;
     let valid_bundle_env = sign_envelope(
         SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
@@ -9938,7 +9946,7 @@ fn offline_import_verifies_signatures_before_sequence_rollback_and_expiry()
             &bundle_signer,
         )?,
         &bundle_keys,
-    );
+    )?;
     let import_ctx = OfflineBundleImportContext {
         authorized_bundle_signers: &auth_bundle,
         authorized_catalog_signers: &auth_catalog,
@@ -10022,8 +10030,8 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
 
     let t = tenant();
     let other_t = TenantId::from_bytes([0xBB; 16]);
-    let dig1 = munio_crypto::digest::sha256(b"rev-dig-1");
-    let dig2 = munio_crypto::digest::sha256(b"rev-dig-2");
+    let dig1 = munio_crypto::digest::try_sha256(b"rev-dig-1")?;
+    let dig2 = munio_crypto::digest::try_sha256(b"rev-dig-2")?;
     let arts = BTreeSet::from([String::from("art-1")]);
     let digs = BTreeSet::from([dig1]);
 
@@ -10133,7 +10141,7 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
     // 3. Channel state observed_sequence_digests and restore_anchored bounds.
     let mut full_seq_map = BTreeMap::new();
     for seq in 1..=u64::try_from(MAX_CHANNEL_OBSERVED_SEQUENCE_DIGESTS)? {
-        full_seq_map.insert(seq, munio_crypto::digest::sha256(&seq.to_be_bytes()));
+        full_seq_map.insert(seq, munio_crypto::digest::try_sha256(&seq.to_be_bytes())?);
     }
     let mut zero_seq_state = ReleaseChannel::new("prod", t.clone(), 0)?.snapshot_state();
     zero_seq_state.observed_sequence_digests.insert(0, dig1);
@@ -10160,7 +10168,7 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
     full_seq_state.pinned_snapshot_id = String::from("s-4096");
     full_seq_state.pinned_catalog_sequence = 4_096;
     full_seq_state.pinned_catalog_digest =
-        Some(munio_crypto::digest::sha256(&4_096u64.to_be_bytes()));
+        Some(munio_crypto::digest::try_sha256(&4_096u64.to_be_bytes())?);
     full_seq_state.observed_sequence_digests = full_seq_map.clone();
     let full_seq_ch = ReleaseChannel::restore(full_seq_state.clone(), &t)?;
     let verifier = DeterministicPatchVerifier;
@@ -10174,12 +10182,12 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
         trusted_keys: &keys,
     }];
     let mk_verified = |id: &str, seq: u64| -> Result<VerifiedCatalogSnapshot, PatchError> {
-        let art = sample_artifact(&format!("pkg-{id}"), "curl", "8.11.0", 1_000);
+        let art = sample_artifact(&format!("pkg-{id}"), "curl", "8.11.0", 1_000)?;
         let mut s = CatalogSnapshot {
             snapshot_id: String::from(id),
             tenant_id: t.clone(),
             catalog_sequence: seq,
-            catalog_digest: munio_crypto::digest::sha256(b"placeholder"),
+            catalog_digest: munio_crypto::digest::try_sha256(b"placeholder")?,
             created_at_secs: 1_000,
             expires_at_secs: 100_000,
             signer_id: signer.clone(),
@@ -10191,7 +10199,7 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
             SignatureDomain::PatchCatalogSnapshot,
             encode_catalog_snapshot_payload(&s)?,
             &keys,
-        );
+        )?;
         VerifiedCatalogSnapshot::verify(s, &env, &auth, &crypto)
     };
     let snap_overflow_seq = mk_verified("snap-4097", 5_000)?;
@@ -10615,9 +10623,9 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
     }
     let mut over_digs = BTreeSet::new();
     for i in 0..=MAX_CHANNEL_REVOKED_CONTENT_DIGESTS {
-        over_digs.insert(munio_crypto::digest::sha256(
+        over_digs.insert(munio_crypto::digest::try_sha256(
             format!("over-dig-{i}").as_bytes(),
-        ));
+        )?);
     }
     let mut ch_bounds = BTreeMap::from([(
         String::from("prod"),
@@ -10662,9 +10670,9 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
     }
     let mut exact_digs = BTreeSet::new();
     for i in 0..MAX_CHANNEL_REVOKED_CONTENT_DIGESTS {
-        exact_digs.insert(munio_crypto::digest::sha256(
+        exact_digs.insert(munio_crypto::digest::try_sha256(
             format!("exact-dig-{i}").as_bytes(),
-        ));
+        )?);
     }
     let exact_arch = InMemoryDurableRevocationArchive::new("exact-cap-arch")?;
     let mut ch_exact = BTreeMap::from([(
@@ -10686,7 +10694,7 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
     );
 
     // Fault modes during rotate_channel_revocation_epoch_with_archive with exact failure reasons.
-    let dig_a = munio_crypto::digest::sha256(b"fault-digest-a");
+    let dig_a = munio_crypto::digest::try_sha256(b"fault-digest-a")?;
     for (mode, expected_reason) in [
         (
             FaultMode::InvalidArchiveId,
@@ -10874,7 +10882,7 @@ fn revocation_archive_and_observed_sequence_validation_and_fault_injection_fail_
         .ok_or(PatchError::RevocationArchiveFailed {
             reason: "expected pinned gen1 checkpoint",
         })?;
-    let dig_b = munio_crypto::digest::sha256(b"fault-digest-b");
+    let dig_b = munio_crypto::digest::try_sha256(b"fault-digest-b")?;
     let cp_gen2 = fault_read.inner.commit_revocations(
         &t,
         "prod",
@@ -10956,13 +10964,13 @@ fn dishonest_archive_generation_bump_and_interrupted_rotation_reconciliation()
                        art_id: &str,
                        dig: Sha256Digest|
      -> Result<CatalogSnapshot, PatchError> {
-        let mut art = sample_artifact(art_id, "curl", "8.11.0", 1_000);
+        let mut art = sample_artifact(art_id, "curl", "8.11.0", 1_000)?;
         art.content_digest = dig;
         let mut s = CatalogSnapshot {
             snapshot_id: String::from(id),
             tenant_id: t.clone(),
             catalog_sequence: seq,
-            catalog_digest: munio_crypto::digest::sha256(b"placeholder"),
+            catalog_digest: munio_crypto::digest::try_sha256(b"placeholder")?,
             created_at_secs: 1_000,
             expires_at_secs: 100_000,
             signer_id: signer.clone(),
@@ -10982,7 +10990,7 @@ fn dishonest_archive_generation_bump_and_interrupted_rotation_reconciliation()
             SignatureDomain::PatchCatalogSnapshot,
             encode_catalog_snapshot_payload(&s)?,
             &keys,
-        );
+        )?;
         VerifiedCatalogSnapshot::verify(s, &env, &auth, &crypto)
     };
 
@@ -11061,10 +11069,10 @@ fn dishonest_archive_generation_bump_and_interrupted_rotation_reconciliation()
         }
     }
 
-    let dig_rev1 = munio_crypto::digest::sha256(b"revoked-payload-1");
-    let dig_clean = munio_crypto::digest::sha256(b"clean-payload");
-    let dig_decoy1 = munio_crypto::digest::sha256(b"decoy-payload-1");
-    let dig_decoy2 = munio_crypto::digest::sha256(b"decoy-payload-2");
+    let dig_rev1 = munio_crypto::digest::try_sha256(b"revoked-payload-1")?;
+    let dig_clean = munio_crypto::digest::try_sha256(b"clean-payload")?;
+    let dig_decoy1 = munio_crypto::digest::try_sha256(b"decoy-payload-1")?;
+    let dig_decoy2 = munio_crypto::digest::try_sha256(b"decoy-payload-2")?;
 
     let arch = DishonestArchive {
         archive_id: String::from("dishonest-arch"),
@@ -11180,7 +11188,7 @@ fn dishonest_archive_generation_bump_and_interrupted_rotation_reconciliation()
         SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&raw_s2)?,
         &keys,
-    );
+    )?;
     let b2_env = sign_envelope(
         SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
@@ -11193,7 +11201,7 @@ fn dishonest_archive_generation_bump_and_interrupted_rotation_reconciliation()
             &bundle_signer,
         )?,
         &bundle_keys,
-    );
+    )?;
     let bundle2 = OfflineCatalogBundle {
         target_channel_id: String::from("prod"),
         catalog_sequence: raw_s2.catalog_sequence,
@@ -11452,7 +11460,7 @@ fn observed_sequence_sliding_window_supports_unbounded_promotions_and_anchored_r
     let mut seq_last_digest = Sha256Digest::from_bytes([0u8; 32]);
 
     for seq in 1..=4_100u64 {
-        let art = sample_artifact("pkg-rolling", "curl", "8.11.0", 1_000);
+        let art = sample_artifact("pkg-rolling", "curl", "8.11.0", 1_000)?;
         let mut s = CatalogSnapshot {
             snapshot_id: format!("snap-{seq}"),
             tenant_id: t.clone(),
@@ -11476,7 +11484,7 @@ fn observed_sequence_sliding_window_supports_unbounded_promotions_and_anchored_r
             SignatureDomain::PatchCatalogSnapshot,
             encode_catalog_snapshot_payload(&s)?,
             &keys,
-        );
+        )?;
         let verified = VerifiedCatalogSnapshot::verify(s, &env, &auth, &crypto)?;
         let _ = promote_channel_pointer(&mut channels, "staging", &verified, 10_000, &[])?;
     }
@@ -11681,7 +11689,7 @@ fn offline_bundle_verifies_signatures_before_quarantine_and_rejects_cross_domain
         trusted_keys: &dnp_keys,
     }];
 
-    let art = sample_artifact("pkg-dom-1", "curl", "8.11.0", 1_000);
+    let art = sample_artifact("pkg-dom-1", "curl", "8.11.0", 1_000)?;
     let mut snap = CatalogSnapshot {
         snapshot_id: String::from("snap-dom-1"),
         tenant_id: t.clone(),
@@ -11699,7 +11707,7 @@ fn offline_bundle_verifies_signatures_before_quarantine_and_rejects_cross_domain
         SignatureDomain::PatchCatalogSnapshot,
         snap_payload.clone(),
         &cat_keys,
-    );
+    )?;
     let bun_payload = encode_offline_bundle_payload(
         &t,
         "prod",
@@ -11713,7 +11721,7 @@ fn offline_bundle_verifies_signatures_before_quarantine_and_rejects_cross_domain
         SignatureDomain::PatchOfflineBundle,
         bun_payload.clone(),
         &bun_keys,
-    );
+    )?;
 
     // 1. Quarantined channel + missing channel: forged bundle MUST fail at signature
     // verification BEFORE revealing ChannelRevocationQuarantined or ChannelNotFound.
@@ -11737,7 +11745,7 @@ fn offline_bundle_verifies_signatures_before_quarantine_and_rejects_cross_domain
             SignatureDomain::PatchOfflineBundle,
             bun_payload.clone(),
             &forged_keys,
-        ),
+        )?,
         snapshot_envelope: valid_snap_env.clone(),
         snapshot: snap.clone(),
     };
@@ -11774,7 +11782,7 @@ fn offline_bundle_verifies_signatures_before_quarantine_and_rejects_cross_domain
         SignatureDomain::ContentManifest,
         SignatureDomain::PatchOfflineBundle,
     ] {
-        let wrong_env = sign_envelope(wrong_domain, snap_payload.clone(), &cat_keys);
+        let wrong_env = sign_envelope(wrong_domain, snap_payload.clone(), &cat_keys)?;
         assert!(matches!(
             VerifiedCatalogSnapshot::verify(snap.clone(), &wrong_env, &auth_cat, &crypto),
             Err(PatchError::CryptoPolicy(_))
@@ -11789,7 +11797,7 @@ fn offline_bundle_verifies_signatures_before_quarantine_and_rejects_cross_domain
         SignatureDomain::PatchCatalogSnapshot,
     ] {
         let mut wrong_bundle = valid_bundle.clone();
-        wrong_bundle.bundle_envelope = sign_envelope(wrong_domain, bun_payload.clone(), &bun_keys);
+        wrong_bundle.bundle_envelope = sign_envelope(wrong_domain, bun_payload.clone(), &bun_keys)?;
         assert!(matches!(
             import_offline_catalog_bundle(&t, &clean_channels, "prod", wrong_bundle, &import_ctx),
             Err(PatchError::CryptoPolicy(_))
@@ -11813,18 +11821,18 @@ fn offline_bundle_verifies_signatures_before_quarantine_and_rejects_cross_domain
         SignatureDomain::PatchEmergencyAgeWaiver,
         w_payload.clone(),
         &w_keys_a,
-    );
+    )?;
     let valid_wb = sign_envelope(
         SignatureDomain::PatchEmergencyAgeWaiver,
         w_payload.clone(),
         &w_keys_b,
-    );
+    )?;
     for wrong_domain in [
         SignatureDomain::TenantAuthorization,
         SignatureDomain::PatchDecisionNotToPatch,
     ] {
-        let bad_wa = sign_envelope(wrong_domain, w_payload.clone(), &w_keys_a);
-        let bad_wb = sign_envelope(wrong_domain, w_payload.clone(), &w_keys_b);
+        let bad_wa = sign_envelope(wrong_domain, w_payload.clone(), &w_keys_a)?;
+        let bad_wb = sign_envelope(wrong_domain, w_payload.clone(), &w_keys_b)?;
         assert!(matches!(
             VerifiedEmergencyAgeWaiver::verify(
                 waiver.clone(),
@@ -11863,7 +11871,7 @@ fn offline_bundle_verifies_signatures_before_quarantine_and_rejects_cross_domain
         SignatureDomain::TenantAuthorization,
         SignatureDomain::PatchEmergencyAgeWaiver,
     ] {
-        let bad_dnp = sign_envelope(wrong_domain, dnp_payload.clone(), &dnp_keys);
+        let bad_dnp = sign_envelope(wrong_domain, dnp_payload.clone(), &dnp_keys)?;
         assert!(matches!(
             VerifiedDecisionNotToPatch::verify(dnp.clone(), &bad_dnp, &auth_dnp, &crypto),
             Err(PatchError::CryptoPolicy(_))
@@ -11919,13 +11927,13 @@ fn sliding_digest_window_preserves_floor_and_rotation_checks_digest_subset_indep
     let mut digests = BTreeMap::new();
     for offset in 0..u64::try_from(MAX_CHANNEL_OBSERVED_SEQUENCE_DIGESTS)? {
         let seq = floor_seq + offset;
-        digests.insert(seq, munio_crypto::digest::sha256(&seq.to_le_bytes()));
+        digests.insert(seq, munio_crypto::digest::try_sha256(&seq.to_le_bytes())?);
     }
     full_at_floor.inherited_sequence_floor = floor_seq;
     full_at_floor.inherited_sequence_floor_digest = digests.get(&floor_seq).copied();
     full_at_floor.pinned_catalog_sequence = floor_seq - 1;
     full_at_floor.pinned_catalog_digest =
-        Some(munio_crypto::digest::sha256(b"below-floor-untracked"));
+        Some(munio_crypto::digest::try_sha256(b"below-floor-untracked")?);
     full_at_floor.pinned_snapshot_id = String::from("snap-4999");
     full_at_floor.observed_sequence_digests = digests;
     assert_eq!(
@@ -11937,12 +11945,12 @@ fn sliding_digest_window_preserves_floor_and_rotation_checks_digest_subset_indep
 
     // 2. Both reconciled and fresh-commit archive verification reject snapshots that cover
     //    ALL revoked artifacts while omitting a required revoked content digest.
-    let dig_rev1 = munio_crypto::digest::sha256(b"rot-sub-rev-digest-1");
-    let dig_decoy = munio_crypto::digest::sha256(b"rot-sub-decoy-digest");
-    let dig_clean = munio_crypto::digest::sha256(b"rot-sub-clean-digest");
+    let dig_rev1 = munio_crypto::digest::try_sha256(b"rot-sub-rev-digest-1")?;
+    let dig_decoy = munio_crypto::digest::try_sha256(b"rot-sub-decoy-digest")?;
+    let dig_clean = munio_crypto::digest::try_sha256(b"rot-sub-clean-digest")?;
 
     let mk_verified = |id: &str, seq: u64| -> Result<VerifiedCatalogSnapshot, PatchError> {
-        let mut art = sample_artifact("pkg-clean", "curl", "8.11.0", 1_000);
+        let mut art = sample_artifact("pkg-clean", "curl", "8.11.0", 1_000)?;
         art.content_digest = dig_clean;
         let mut s = CatalogSnapshot {
             snapshot_id: String::from(id),
@@ -11960,7 +11968,7 @@ fn sliding_digest_window_preserves_floor_and_rotation_checks_digest_subset_indep
             SignatureDomain::PatchCatalogSnapshot,
             encode_catalog_snapshot_payload(&s)?,
             &keys,
-        );
+        )?;
         VerifiedCatalogSnapshot::verify(s, &env, &auth, &crypto)
     };
 
@@ -12106,13 +12114,16 @@ fn sliding_digest_window_preserves_floor_and_rotation_checks_digest_subset_indep
         .ok_or(PatchError::RevocationArchiveFailed {
             reason: "expected pinned gen1 checkpoint",
         })?;
-    let dig_rev2 = munio_crypto::digest::sha256(b"rot-sub-rev-digest-2");
+    let dig_rev2 = munio_crypto::digest::try_sha256(b"rot-sub-rev-digest-2")?;
     if let Some(ch) = ch_recon.get_mut("prod") {
         ch.revoked_artifacts.insert(String::from("pkg-rev-2"));
         ch.revoked_content_digests.insert(dig_rev2);
     }
     let recon_arts = BTreeSet::from([String::from("pkg-rev-1"), String::from("pkg-rev-2")]);
-    let recon_digs = BTreeSet::from([dig_decoy, munio_crypto::digest::sha256(b"rot-sub-decoy-2")]);
+    let recon_digs = BTreeSet::from([
+        dig_decoy,
+        munio_crypto::digest::try_sha256(b"rot-sub-decoy-2")?,
+    ]);
     let recon_state =
         compute_revocation_archive_state_digest(&t, "prod", &recon_arts, &recon_digs)?;
     let recon_hist = compute_revocation_archive_history_digest(
@@ -12227,7 +12238,7 @@ fn import_offline_catalog_bundle_rejects_channel_mismatch_before_channel_lookup_
         "openssl",
         "1.0.0",
         5_000,
-    )])?;
+    )?])?;
     snap.snapshot_id = String::from("snap-off-prec");
     snap.catalog_sequence = 1;
     snap.expires_at_secs = 20_000;
@@ -12237,7 +12248,7 @@ fn import_offline_catalog_bundle_rejects_channel_mismatch_before_channel_lookup_
         SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&snap)?,
         &cat_keys,
-    );
+    )?;
     let bundle_env = sign_envelope(
         SignatureDomain::PatchOfflineBundle,
         encode_offline_bundle_payload(
@@ -12250,7 +12261,7 @@ fn import_offline_catalog_bundle_rejects_channel_mismatch_before_channel_lookup_
             &bundle_signer,
         )?,
         &bundle_keys,
-    );
+    )?;
     let canary_bundle = OfflineCatalogBundle {
         target_channel_id: String::from("canary"),
         catalog_sequence: snap.catalog_sequence,
@@ -12347,7 +12358,7 @@ fn observed_sequence_digests_preparation_is_atomic_at_exact_window_capacity()
     child.parent_channel_id = Some(String::from("canary"));
     for offset in 0..MAX_CHANNEL_OBSERVED_SEQUENCE_DIGESTS {
         let seq = 100 + u64::try_from(offset).unwrap_or(0);
-        let dig = munio_crypto::digest::sha256(&seq.to_be_bytes());
+        let dig = munio_crypto::digest::try_sha256(&seq.to_be_bytes())?;
         child.observed_sequence_digests.insert(seq, dig);
     }
     let mut channels = BTreeMap::from([
@@ -12361,7 +12372,7 @@ fn observed_sequence_digests_preparation_is_atomic_at_exact_window_capacity()
         "openssl",
         "1.0.0",
         5_000,
-    )])?;
+    )?])?;
     snap_raw.snapshot_id = String::from("snap-cap-2");
     snap_raw.catalog_sequence = 2;
     snap_raw.expires_at_secs = 20_000;
@@ -12371,7 +12382,7 @@ fn observed_sequence_digests_preparation_is_atomic_at_exact_window_capacity()
         SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&snap_raw)?,
         &cat_keys,
-    );
+    )?;
     let verified_snap = VerifiedCatalogSnapshot::verify(snap_raw, &snap_env, &auth_cat, &crypto)?;
 
     assert_eq!(
@@ -12414,7 +12425,7 @@ fn observed_sequence_digests_preparation_is_atomic_at_exact_window_capacity()
         let _ = child_ch.observed_sequence_digests.pop_last();
         child_ch
             .observed_sequence_digests
-            .insert(1, munio_crypto::digest::sha256(b"older-seq-1"));
+            .insert(1, munio_crypto::digest::try_sha256(b"older-seq-1")?);
     }
     let affected = promote_channel_pointer_with_archive(
         &mut channels,
@@ -12450,7 +12461,7 @@ fn anchored_restore_enforces_independent_child_own_pinned_catalog_monotonicity()
             "openssl",
             &format!("1.0.{seq}"),
             1_000,
-        )])?;
+        )?])?;
         snap.snapshot_id = String::from(id);
         snap.catalog_sequence = seq;
         snap.catalog_digest = compute_catalog_snapshot_digest(&snap)?;
@@ -12512,7 +12523,8 @@ fn anchored_restore_enforces_independent_child_own_pinned_catalog_monotonicity()
 
     // Equivocating digest at own sequence 5 must fail closed!
     let mut wrong_own_anchor = anchor_at_5.clone();
-    wrong_own_anchor.min_own_catalog_digest = Some(munio_crypto::digest::sha256(b"wrong-own-5"));
+    wrong_own_anchor.min_own_catalog_digest =
+        Some(munio_crypto::digest::try_sha256(b"wrong-own-5")?);
     assert_eq!(
         ReleaseChannel::restore_anchored(prod_at_5.clone(), &t, &wrong_own_anchor),
         Err(PatchError::SequenceDigestEquivocation)
@@ -12533,7 +12545,7 @@ fn anchored_restore_enforces_independent_child_own_pinned_catalog_monotonicity()
     assert!(ReleaseChannel::restore_anchored(prod_at_5.clone(), &t, &optional_digest).is_ok());
     let mut exceeding_floor = anchor_at_5.clone();
     exceeding_floor.min_own_catalog_sequence = 11;
-    exceeding_floor.min_own_catalog_digest = Some(munio_crypto::digest::sha256(b"seq-11"));
+    exceeding_floor.min_own_catalog_digest = Some(munio_crypto::digest::try_sha256(b"seq-11")?);
     assert_eq!(
         ReleaseChannel::restore_anchored(prod_at_5.clone(), &t, &exceeding_floor),
         Err(PatchError::InvalidField {
@@ -12560,7 +12572,7 @@ fn interrupted_rotation_reconciliation_rejects_omitted_archive_only_revocations(
             "openssl",
             &format!("1.0.{seq}"),
             1_000,
-        )])?;
+        )?])?;
         snap.snapshot_id = String::from(id);
         snap.catalog_sequence = seq;
         snap.catalog_digest = compute_catalog_snapshot_digest(&snap)?;
@@ -12638,9 +12650,9 @@ fn interrupted_rotation_reconciliation_rejects_omitted_archive_only_revocations(
         hide_history: std::sync::Mutex::new(false),
     };
 
-    let dig_hist = munio_crypto::digest::sha256(b"hist-only-revoked");
-    let dig_ret = munio_crypto::digest::sha256(b"retained-revoked");
-    let dig_decoy = munio_crypto::digest::sha256(b"decoy-substitution");
+    let dig_hist = munio_crypto::digest::try_sha256(b"hist-only-revoked")?;
+    let dig_ret = munio_crypto::digest::try_sha256(b"retained-revoked")?;
+    let dig_decoy = munio_crypto::digest::try_sha256(b"decoy-substitution")?;
 
     // Seed channel with both a historical-only revocation and a retained revocation, then rotate
     // once so gen 1 in the archive holds BOTH while local channel only retains `art-retained`.
@@ -12795,7 +12807,7 @@ fn observed_sequence_eviction_watermark_blocks_evicted_sequence_equivocation()
     let t = tenant();
     let mk_verified =
         |id: &str, seq: u64, ver: &str| -> Result<VerifiedCatalogSnapshot, PatchError> {
-            let mut snap = build_snapshot(vec![sample_artifact("pkg-a", "openssl", ver, 1_000)])?;
+            let mut snap = build_snapshot(vec![sample_artifact("pkg-a", "openssl", ver, 1_000)?])?;
             snap.snapshot_id = String::from(id);
             snap.catalog_sequence = seq;
             snap.catalog_digest = compute_catalog_snapshot_digest(&snap)?;
@@ -12810,7 +12822,7 @@ fn observed_sequence_eviction_watermark_blocks_evicted_sequence_equivocation()
         let dig = if seq == 2 {
             snap2_matching.snapshot().catalog_digest
         } else {
-            munio_crypto::digest::sha256(format!("seq-{seq}").as_bytes())
+            munio_crypto::digest::try_sha256(format!("seq-{seq}").as_bytes())?
         };
         ch_a.observed_sequence_digests.insert(seq, dig);
     }
@@ -13184,7 +13196,7 @@ fn emergency_waiver_invalid_signature_fails_before_shared_key_check() -> Result<
         SignatureDomain::PatchEmergencyAgeWaiver,
         payload,
         &shared_keys,
-    );
+    )?;
     let mut bad_env = valid_env.clone();
     if let Some(comp) = bad_env.components.first_mut() {
         comp.signature[0] ^= 0xff;
@@ -13290,7 +13302,7 @@ fn invalid_emergency_waiver_surfaces_distinct_status_and_collapses_through_depen
         SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&snap)?,
         &cat_keys,
-    );
+    )?;
     let auth = [
         AuthorizedSigner {
             tenant_id: &t,
@@ -13332,8 +13344,8 @@ fn invalid_emergency_waiver_surfaces_distinct_status_and_collapses_through_depen
         SignatureDomain::PatchEmergencyAgeWaiver,
         w_payload.clone(),
         &keys_a,
-    );
-    let w_env_b = sign_envelope(SignatureDomain::PatchEmergencyAgeWaiver, w_payload, &keys_b);
+    )?;
+    let w_env_b = sign_envelope(SignatureDomain::PatchEmergencyAgeWaiver, w_payload, &keys_b)?;
     let verified_bad_waiver =
         VerifiedEmergencyAgeWaiver::verify(bad_waiver, &w_env_a, &w_env_b, &auth, &crypto)?;
 
@@ -13356,12 +13368,12 @@ fn invalid_emergency_waiver_surfaces_distinct_status_and_collapses_through_depen
         SignatureDomain::PatchEmergencyAgeWaiver,
         gw_payload.clone(),
         &keys_a,
-    );
+    )?;
     let gw_env_b = sign_envelope(
         SignatureDomain::PatchEmergencyAgeWaiver,
         gw_payload,
         &keys_b,
-    );
+    )?;
     let verified_good_waiver =
         VerifiedEmergencyAgeWaiver::verify(good_waiver, &gw_env_a, &gw_env_b, &auth, &crypto)?;
 

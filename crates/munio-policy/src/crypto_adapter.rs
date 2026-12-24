@@ -1257,7 +1257,7 @@ impl RetentionProvenanceVerifier for PolicyCryptoVerifier<'_> {
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use munio_crypto::digest::{sha256, sha512};
+    use munio_crypto::digest::{DigestError, try_sha256, try_sha512};
     use munio_crypto::verify::{encode_signature_preimage, signature_context};
 
     use crate::compiler::{
@@ -1329,7 +1329,7 @@ mod tests {
             public_key: &[u8],
             message: &[u8],
             context: Option<&[u8]>,
-        ) -> Vec<u8> {
+        ) -> Result<Vec<u8>, DigestError> {
             let mut buf = Vec::new();
             buf.extend_from_slice(algorithm.as_bytes());
             buf.push(0);
@@ -1343,7 +1343,7 @@ mod tests {
             }
             buf.push(0);
             buf.extend_from_slice(message);
-            sha512(&buf).as_bytes().to_vec()
+            Ok(try_sha512(&buf)?.as_bytes().to_vec())
         }
     }
 
@@ -1356,7 +1356,8 @@ mod tests {
             context: Option<&[u8]>,
             signature: &[u8],
         ) -> bool {
-            Self::compute_sig(algorithm, public_key, message, context) == signature
+            Self::compute_sig(algorithm, public_key, message, context)
+                .is_ok_and(|expected| expected == signature)
         }
     }
 
@@ -1391,15 +1392,19 @@ mod tests {
         canonical_subject: Vec<u8>,
         keys: &[TrustedComponentKey],
     ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let subject_sha256 = sha256(&canonical_subject);
-        let subject_sha512 = sha512(&canonical_subject);
+        let subject_sha256 = try_sha256(&canonical_subject)?;
+        let subject_sha512 = try_sha512(&canonical_subject)?;
         let mut components = Vec::with_capacity(keys.len());
         for key in keys {
             let preimage =
                 encode_signature_preimage(domain, suite, &key.algorithm, &canonical_subject)?;
             let ctx = signature_context(domain, &key.algorithm)?;
-            let sig =
-                DeterministicVerifier::compute_sig(&key.algorithm, &key.public_key, &preimage, ctx);
+            let sig = DeterministicVerifier::compute_sig(
+                &key.algorithm,
+                &key.public_key,
+                &preimage,
+                ctx,
+            )?;
             components.push(ComponentSignature {
                 algorithm: key.algorithm.clone(),
                 key_id: key.key_id.clone(),
@@ -1431,8 +1436,8 @@ mod tests {
         let decoded = decode_detached_cosignature_envelope(&encoded, subject.clone())?;
         assert_eq!(decoded.domain, SignatureDomain::Delivery);
         assert_eq!(decoded.suite, SignatureSuite::Mns3Ed25519MlDsa65Slh192s);
-        assert_eq!(decoded.subject_sha256, sha256(&subject));
-        assert_eq!(decoded.subject_sha512, sha512(&subject));
+        assert_eq!(decoded.subject_sha256, try_sha256(&subject)?);
+        assert_eq!(decoded.subject_sha512, try_sha512(&subject)?);
         assert_eq!(decoded.canonical_subject, subject);
         assert_eq!(decoded.components.len(), 3);
 
@@ -1887,15 +1892,15 @@ mod tests {
         approved.insert(ApprovedPolicyRevision {
             policy_id: "pol-1".to_owned(),
             revision: 1,
-            content_digest: sha256(b"pol-1-v1"),
+            content_digest: try_sha256(b"pol-1-v1")?,
         });
         let mut auth = AutoCorrectAuthorization {
             authorization_id: "ac-01".to_owned(),
             tenant_id: ta.clone(),
             authorized_by: auth_principal,
             scope_id: "org-prod".to_owned(),
-            scope_tree_digest: sha256(b"scope-tree-prod"),
-            approved_assignments_digest: sha256(b"assignments-prod"),
+            scope_tree_digest: try_sha256(b"scope-tree-prod")?,
+            approved_assignments_digest: try_sha256(b"assignments-prod")?,
             max_mode: PolicyLifecycleMode::AutoCorrect,
             issued_at_unix: 1_899_900_000,
             expires_at_unix: 1_900_200_000,
@@ -2012,10 +2017,10 @@ mod tests {
                 owner: "policy-net".to_owned(),
                 policy_id: "pol-1".to_owned(),
                 policy_revision: 1,
-                policy_content_digest: sha256(b"pol-1-v1"),
+                policy_content_digest: try_sha256(b"pol-1-v1")?,
                 recorded_epoch: 1,
                 recorded_host_revision: 1,
-                expected_digest: sha256(b"val-1"),
+                expected_digest: try_sha256(b"val-1")?,
                 unassign_behavior: UnassignBehavior::RemoveOnUnassign,
                 deleted_tombstone: false,
             },
@@ -2087,7 +2092,7 @@ mod tests {
             desired_generation: 1,
             policy_id: "pol-1".to_owned(),
             policy_revision: 1,
-            policy_content_digest: sha256(b"pol-1-v1"),
+            policy_content_digest: try_sha256(b"pol-1-v1")?,
             bound_ledger_epoch: 1,
             complete: true,
             desired_objects: BTreeMap::new(),
@@ -2135,14 +2140,14 @@ mod tests {
             owner: "policy-net".to_owned(),
             policy_id: "pol-1".to_owned(),
             policy_revision: 1,
-            policy_content_digest: sha256(b"pol-1-v1"),
+            policy_content_digest: try_sha256(b"pol-1-v1")?,
             desired_generation: 1,
             desired_state_digest: desired_digest,
-            apply_token_digest: sha256(b"apply-token-01"),
+            apply_token_digest: try_sha256(b"apply-token-01")?,
             recorded_epoch: 1,
             ledger_epoch: 1,
             ledger_digest,
-            deleted_digest: sha256(b"val-1"),
+            deleted_digest: try_sha256(b"val-1")?,
             deleted_revision: 1,
             signer: "agent-exec-01".to_owned(),
             signature_bytes: Vec::new(),
@@ -2506,7 +2511,7 @@ mod tests {
             context: Option<&[u8]>,
         ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
             let target_len = standard_raw_signature_len(algorithm)?;
-            let seed = DeterministicVerifier::compute_sig(algorithm, public_key, message, context);
+            let seed = DeterministicVerifier::compute_sig(algorithm, public_key, message, context)?;
             let mut out = vec![0x5c; target_len];
             let copy_len = seed.len().min(target_len);
             out[..copy_len].copy_from_slice(&seed[..copy_len]);
@@ -2547,8 +2552,8 @@ mod tests {
         canonical_subject: Vec<u8>,
         keys: &[TrustedComponentKey],
     ) -> Result<CoSignatureEnvelope, Box<dyn std::error::Error>> {
-        let subject_sha256 = sha256(&canonical_subject);
-        let subject_sha512 = sha512(&canonical_subject);
+        let subject_sha256 = try_sha256(&canonical_subject)?;
+        let subject_sha512 = try_sha512(&canonical_subject)?;
         let mut components = Vec::with_capacity(keys.len());
         for key in keys {
             let preimage =
@@ -2698,15 +2703,15 @@ mod tests {
         approved.insert(ApprovedPolicyRevision {
             policy_id: "pol-cnsa".to_owned(),
             revision: 1,
-            content_digest: sha256(b"pol-cnsa-v1"),
+            content_digest: try_sha256(b"pol-cnsa-v1")?,
         });
         let mut auth = AutoCorrectAuthorization {
             authorization_id: "ac-cnsa".to_owned(),
             tenant_id: ta.clone(),
             authorized_by: principal_id.clone(),
             scope_id: "org-cnsa".to_owned(),
-            scope_tree_digest: sha256(b"scope-tree-cnsa"),
-            approved_assignments_digest: sha256(b"assignments-cnsa"),
+            scope_tree_digest: try_sha256(b"scope-tree-cnsa")?,
+            approved_assignments_digest: try_sha256(b"assignments-cnsa")?,
             max_mode: PolicyLifecycleMode::AutoCorrect,
             issued_at_unix: 1_999_900_000,
             expires_at_unix: 2_000_000_000,
@@ -2755,7 +2760,7 @@ mod tests {
             desired_generation: 1,
             policy_id: "pol-cnsa".to_owned(),
             policy_revision: 1,
-            policy_content_digest: sha256(b"pol-cnsa-v1"),
+            policy_content_digest: try_sha256(b"pol-cnsa-v1")?,
             bound_ledger_epoch: 1,
             complete: true,
             desired_objects: BTreeMap::new(),
@@ -2780,14 +2785,14 @@ mod tests {
             owner: "policy-cnsa".to_owned(),
             policy_id: "pol-cnsa".to_owned(),
             policy_revision: 1,
-            policy_content_digest: sha256(b"pol-cnsa-v1"),
+            policy_content_digest: try_sha256(b"pol-cnsa-v1")?,
             desired_generation: 1,
             desired_state_digest: desired_digest,
-            apply_token_digest: sha256(b"apply-token-cnsa"),
+            apply_token_digest: try_sha256(b"apply-token-cnsa")?,
             recorded_epoch: 1,
             ledger_epoch: 1,
             ledger_digest,
-            deleted_digest: sha256(b"val-cnsa"),
+            deleted_digest: try_sha256(b"val-cnsa")?,
             deleted_revision: 1,
             signer: "cnsa-agent-01".to_owned(),
             signature_bytes: Vec::new(),
@@ -2905,15 +2910,15 @@ mod tests {
         approved.insert(ApprovedPolicyRevision {
             policy_id: "pol-iso".to_owned(),
             revision: 1,
-            content_digest: sha256(b"pol-iso-v1"),
+            content_digest: try_sha256(b"pol-iso-v1")?,
         });
         let mut auth = AutoCorrectAuthorization {
             authorization_id: "ac-iso".to_owned(),
             tenant_id: ta.clone(),
             authorized_by: shared_principal.clone(),
             scope_id: "org-iso".to_owned(),
-            scope_tree_digest: sha256(b"scope-tree-iso"),
-            approved_assignments_digest: sha256(b"assignments-iso"),
+            scope_tree_digest: try_sha256(b"scope-tree-iso")?,
+            approved_assignments_digest: try_sha256(b"assignments-iso")?,
             max_mode: PolicyLifecycleMode::AutoCorrect,
             issued_at_unix: 1_999_900_000,
             expires_at_unix: 2_000_000_000,
@@ -2980,7 +2985,7 @@ mod tests {
             desired_generation: 1,
             policy_id: "pol-iso".to_owned(),
             policy_revision: 1,
-            policy_content_digest: sha256(b"pol-iso-v1"),
+            policy_content_digest: try_sha256(b"pol-iso-v1")?,
             bound_ledger_epoch: 1,
             complete: true,
             desired_objects: BTreeMap::new(),
@@ -3013,14 +3018,14 @@ mod tests {
             owner: "policy-iso".to_owned(),
             policy_id: "pol-iso".to_owned(),
             policy_revision: 1,
-            policy_content_digest: sha256(b"pol-iso-v1"),
+            policy_content_digest: try_sha256(b"pol-iso-v1")?,
             desired_generation: 1,
             desired_state_digest: desired_digest,
-            apply_token_digest: sha256(b"apply-token-iso"),
+            apply_token_digest: try_sha256(b"apply-token-iso")?,
             recorded_epoch: 1,
             ledger_epoch: 1,
             ledger_digest,
-            deleted_digest: sha256(b"val-iso"),
+            deleted_digest: try_sha256(b"val-iso")?,
             deleted_revision: 1,
             signer: "shared-signer".to_owned(),
             signature_bytes: Vec::new(),
@@ -3276,7 +3281,7 @@ mod tests {
         let p = principal("0196f800-0000-7000-8000-00000000f001")?;
         let keys = make_mns3_keys("digest-check-key");
         let det = DeterministicVerifier;
-        let bogus_digest = sha256(b"unrelated-forged-payload-digest");
+        let bogus_digest = try_sha256(b"unrelated-forged-payload-digest")?;
 
         let verifier = PolicyCryptoVerifier::new(PolicyCryptoContext::hybrid_genesis(), &det)
             .with_autocorrect_grant(AutoCorrectAuthorityGrant {
@@ -3336,15 +3341,15 @@ mod tests {
         approved.insert(ApprovedPolicyRevision {
             policy_id: "pol-dig".to_owned(),
             revision: 1,
-            content_digest: sha256(b"pol-dig-v1"),
+            content_digest: try_sha256(b"pol-dig-v1")?,
         });
         let mut auth = AutoCorrectAuthorization {
             authorization_id: "ac-dig".to_owned(),
             tenant_id: ta.clone(),
             authorized_by: p.clone(),
             scope_id: "org-dig".to_owned(),
-            scope_tree_digest: sha256(b"scope-tree-dig"),
-            approved_assignments_digest: sha256(b"assignments-dig"),
+            scope_tree_digest: try_sha256(b"scope-tree-dig")?,
+            approved_assignments_digest: try_sha256(b"assignments-dig")?,
             max_mode: PolicyLifecycleMode::AutoCorrect,
             issued_at_unix: 1_999_900_000,
             expires_at_unix: 2_000_000_000,
@@ -3395,7 +3400,7 @@ mod tests {
             desired_generation: 1,
             policy_id: "pol-dig".to_owned(),
             policy_revision: 1,
-            policy_content_digest: sha256(b"pol-dig-v1"),
+            policy_content_digest: try_sha256(b"pol-dig-v1")?,
             bound_ledger_epoch: 1,
             complete: true,
             desired_objects: BTreeMap::new(),
@@ -3421,14 +3426,14 @@ mod tests {
             owner: "owner-dig".to_owned(),
             policy_id: "pol-dig".to_owned(),
             policy_revision: 1,
-            policy_content_digest: sha256(b"pol-dig-v1"),
+            policy_content_digest: try_sha256(b"pol-dig-v1")?,
             desired_generation: 1,
             desired_state_digest: desired.canonical_digest()?,
-            apply_token_digest: sha256(b"apply-token-dig"),
+            apply_token_digest: try_sha256(b"apply-token-dig")?,
             recorded_epoch: 1,
             ledger_epoch: 1,
             ledger_digest: ledger.canonical_payload_digest()?,
-            deleted_digest: sha256(b"val-dig"),
+            deleted_digest: try_sha256(b"val-dig")?,
             deleted_revision: 1,
             signer: "signer-dig".to_owned(),
             signature_bytes: Vec::new(),

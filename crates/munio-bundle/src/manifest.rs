@@ -2435,7 +2435,7 @@ impl DetachedSignatureFile {
 
 #[cfg(test)]
 mod tests {
-    use munio_crypto::digest::{sha256, sha512};
+    use munio_crypto::digest::{DigestError, try_sha256, try_sha512};
 
     use super::*;
 
@@ -2444,7 +2444,7 @@ mod tests {
     }
 
     #[test]
-    fn path_grammar_admits_canonical_paths_and_rejects_outside_paths() {
+    fn path_grammar_admits_canonical_paths_and_rejects_outside_paths() -> Result<(), DigestError> {
         assert_eq!(
             classify_entry_path("manifest.json"),
             Ok(EntryPathClass::Manifest)
@@ -2465,7 +2465,7 @@ mod tests {
             classify_entry_path("trust/targets.json"),
             Ok(EntryPathClass::TrustTargets)
         );
-        let h256 = sha256(b"abc").to_hex();
+        let h256 = try_sha256(b"abc")?.to_hex();
         let obj256 = format!("objects/sha256/{h256}");
         assert_eq!(
             classify_entry_path(&obj256),
@@ -2474,7 +2474,7 @@ mod tests {
                 digest_hex: h256,
             })
         );
-        let h512 = sha512(b"abc").to_hex();
+        let h512 = try_sha512(b"abc")?.to_hex();
         let obj512 = format!("objects/sha512/{h512}");
         assert!(matches!(
             classify_entry_path(&obj512),
@@ -2539,14 +2539,15 @@ mod tests {
                 "expected InvalidEntryPath for {bad}"
             );
         }
+        Ok(())
     }
 
     #[test]
     fn manifest_round_trip_preserves_unknown_optional_fields_and_rejects_critical_ext()
     -> Result<(), Box<dyn std::error::Error>> {
         let obj_bytes = b"policy payload";
-        let obj_h256 = sha256(obj_bytes);
-        let obj_h512 = sha512(obj_bytes);
+        let obj_h256 = try_sha256(obj_bytes)?;
+        let obj_h512 = try_sha512(obj_bytes)?;
         let mut extra = BTreeMap::new();
         extra.insert(
             "x_vendor_note".to_owned(),
@@ -2722,8 +2723,8 @@ mod tests {
     fn manifest_validation_and_parser_reject_all_schema_violations()
     -> Result<(), Box<dyn std::error::Error>> {
         let obj_bytes = b"payload";
-        let obj_h256 = sha256(obj_bytes);
-        let obj_h512 = sha512(obj_bytes);
+        let obj_h256 = try_sha256(obj_bytes)?;
+        let obj_h512 = try_sha512(obj_bytes)?;
         let obj_path = format!("objects/sha256/{}", obj_h256.to_hex());
         let base = BundleManifest {
             schema_version: MNB1_SCHEMA_VERSION.to_owned(),
@@ -2932,7 +2933,7 @@ mod tests {
         m.payload_class = PayloadClass::BundleAtRest;
         m.entries[0].content_kind = EntryContentKind::SealedEnvelope;
         m.sealed_projection = Some(SealedBundleProjection {
-            envelope_sha512: sha512(b"other"),
+            envelope_sha512: try_sha512(b"other")?,
             ..good_proj
         });
         assert!(matches!(
@@ -3300,8 +3301,8 @@ mod tests {
         }
 
         // Timestamp, Snapshot, Targets, and DetachedSignatureFile validation error branches.
-        let h256 = sha256(b"x");
-        let h512 = sha512(b"x");
+        let h256 = try_sha256(b"x")?;
+        let h512 = try_sha512(b"x")?;
         let mut ts = TufTimestampMetadata {
             schema_version: MNB1_SCHEMA_VERSION.to_owned(),
             version: 1,
@@ -3600,8 +3601,8 @@ mod tests {
         ));
 
         // BundleManifest::validate exact MCJ1_MAX_SAFE_INT vs +1/+2 bounds.
-        let obj_h256 = sha256(b"obj");
-        let obj_h512 = sha512(b"obj");
+        let obj_h256 = try_sha256(b"obj")?;
+        let obj_h512 = try_sha512(b"obj")?;
         let base_manifest = BundleManifest {
             schema_version: MNB1_SCHEMA_VERSION.to_owned(),
             bundle_format: MNB1_BUNDLE_FORMAT.to_owned(),
@@ -3782,8 +3783,8 @@ mod tests {
     #[test]
     fn from_mcj1_bytes_rejects_non_canonical_json_across_all_metadata_types()
     -> Result<(), Box<dyn std::error::Error>> {
-        let h256 = sha256(b"canon");
-        let h512 = sha512(b"canon");
+        let h256 = try_sha256(b"canon")?;
+        let h512 = try_sha512(b"canon")?;
         let obj_path = format!("objects/sha256/{}", h256.to_hex());
 
         let manifest = BundleManifest {

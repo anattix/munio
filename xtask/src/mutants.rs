@@ -7,7 +7,7 @@ use crate::cli::{
     MAX_MUTANT_SHARDS, validate_git_rev_arg, validate_mutant_shard, validate_plan_digest,
 };
 use crate::evidence::{JsonNumber, JsonValue, parse_json_strict};
-use crate::hygiene::sha256_hex;
+use crate::hygiene::try_sha256_hex;
 
 /// Schema version for canonical mutation plan JSON artifacts.
 pub(crate) const MUTATION_PLAN_SCHEMA_VERSION: u64 = 1;
@@ -302,7 +302,7 @@ fn compute_plan_digest(
     reason: &str,
     targets: &[String],
     shards: &[String],
-) -> String {
+) -> Result<String, String> {
     let unsigned = format!(
         "{{{}}}",
         render_unsigned_plan_fields(
@@ -315,7 +315,7 @@ fn compute_plan_digest(
             shards,
         )
     );
-    sha256_hex(unsigned.as_bytes())
+    try_sha256_hex(unsigned.as_bytes()).map_err(|_| "mutation-plan-digest-failed".to_owned())
 }
 
 /// Render a [`MutationPlan`] as compact canonical JSON containing its SHA-256 `plan_digest`.
@@ -378,7 +378,7 @@ fn build_signed_plan(
     reason: &str,
     targets: Vec<String>,
     shards: Vec<String>,
-) -> MutationPlan {
+) -> Result<MutationPlan, String> {
     let plan_digest = compute_plan_digest(
         MUTATION_PLAN_SCHEMA_VERSION,
         &head_oid,
@@ -387,8 +387,8 @@ fn build_signed_plan(
         reason,
         &targets,
         &shards,
-    );
-    MutationPlan {
+    )?;
+    Ok(MutationPlan {
         schema_version: MUTATION_PLAN_SCHEMA_VERSION,
         head_oid,
         base_oid,
@@ -397,7 +397,7 @@ fn build_signed_plan(
         targets,
         shards,
         plan_digest,
-    }
+    })
 }
 
 /// Compute a fail-closed, digest-bound [`MutationPlan`] using the provided [`GitRunner`].
@@ -433,96 +433,96 @@ pub(crate) fn plan_mutations(
         git_resolve_commit_oid(git, "HEAD").map_err(|_| "git-head-resolution-failed".to_owned())?;
 
     let Some(base_rev) = diff_base else {
-        return Ok(build_signed_plan(
+        return build_signed_plan(
             head_oid,
             None,
             MutationMode::Full,
             "full-workspace-requested",
             declared_targets.to_vec(),
             full_shard_specs,
-        ));
+        );
     };
 
     match git_is_working_tree_clean(git) {
         Ok(true) => {}
         Ok(false) => {
-            return Ok(build_signed_plan(
+            return build_signed_plan(
                 head_oid,
                 None,
                 MutationMode::Full,
                 "dirty-working-tree",
                 declared_targets.to_vec(),
                 full_shard_specs,
-            ));
+            );
         }
         Err(_) => {
-            return Ok(build_signed_plan(
+            return build_signed_plan(
                 head_oid,
                 None,
                 MutationMode::Full,
                 "diff-computation-failed",
                 declared_targets.to_vec(),
                 full_shard_specs,
-            ));
+            );
         }
     }
 
     let Ok((merge_base, changed_paths)) = git_changed_paths_against_base(git, base_rev, &head_oid)
     else {
-        return Ok(build_signed_plan(
+        return build_signed_plan(
             head_oid,
             None,
             MutationMode::Full,
             "diff-computation-failed",
             declared_targets.to_vec(),
             full_shard_specs,
-        ));
+        );
     };
 
     if changed_paths.is_empty() {
-        return Ok(build_signed_plan(
+        return build_signed_plan(
             head_oid,
             Some(merge_base),
             MutationMode::Full,
             "empty-diff-range",
             declared_targets.to_vec(),
             full_shard_specs,
-        ));
+        );
     }
 
     let has_non_inert_non_target = changed_paths.iter().any(|path| {
         !is_scoped_mutation_target(path, declared_targets, package_roots) && !is_inert_path(path)
     });
     if has_non_inert_non_target {
-        return Ok(build_signed_plan(
+        return build_signed_plan(
             head_oid,
             Some(merge_base),
             MutationMode::Full,
             "non-inert-path-changed",
             declared_targets.to_vec(),
             full_shard_specs,
-        ));
+        );
     }
 
     let scoped_targets = expand_package_targets(&changed_paths, declared_targets, package_roots);
     if scoped_targets.is_empty() {
-        Ok(build_signed_plan(
+        build_signed_plan(
             head_oid,
             Some(merge_base),
             MutationMode::Skip,
             "inert-files-only",
             Vec::new(),
             Vec::new(),
-        ))
+        )
     } else {
-        Ok(build_signed_plan(
+        build_signed_plan(
             head_oid,
             Some(merge_base),
             MutationMode::Scoped,
             "target-files-scoped",
             scoped_targets,
             pr_shard_specs,
-        ))
+        )
     }
 }
 
@@ -611,7 +611,7 @@ pub(crate) fn parse_and_verify_worker_plan(
         &reason,
         &targets,
         &shards,
-    );
+    )?;
     if recomputed != plan_digest || recomputed != expected_digest {
         return Err("mutation-plan-digest-mismatch".to_owned());
     }
@@ -1443,7 +1443,8 @@ members = [
     }
 
     #[test]
-    fn parse_and_verify_worker_plan_enforces_digest_schema_targets_shards_and_git_state() {
+    fn parse_and_verify_worker_plan_enforces_digest_schema_targets_shards_and_git_state()
+    -> Result<(), String> {
         let targets = vec_s(&[
             "xtask/src/cli.rs",
             "crates/munio-contracts/src/digest.rs",
@@ -1455,11 +1456,7 @@ members = [
         let packages = vec_s(&["xtask", "crates/munio-contracts", "crates/munio-kernel"]);
         let scoped_git = MockGit::clean_with_diff(b"crates/munio-kernel/src/trust.rs\0");
         let scoped_plan =
-            plan_mutations(&scoped_git, Some("origin/main"), &targets, &packages, 2, 4);
-        assert!(scoped_plan.is_ok());
-        let Ok(scoped_plan) = scoped_plan else {
-            return;
-        };
+            plan_mutations(&scoped_git, Some("origin/main"), &targets, &packages, 2, 4)?;
         let scoped_json = render_mutation_plan_json(&scoped_plan);
 
         // Happy path: Package-complete Scoped worker plan verification succeeds.
@@ -1476,11 +1473,7 @@ members = [
         );
 
         // Happy path: Full worker plan verification succeeds.
-        let full_plan = plan_mutations(&scoped_git, None, &targets, &packages, 2, 3);
-        assert!(full_plan.is_ok());
-        let Ok(full_plan) = full_plan else {
-            return;
-        };
+        let full_plan = plan_mutations(&scoped_git, None, &targets, &packages, 2, 3)?;
         let full_json = render_mutation_plan_json(&full_plan);
         assert_eq!(
             parse_and_verify_worker_plan(
@@ -1623,7 +1616,7 @@ members = [
             "inert-files-only",
             Vec::new(),
             Vec::new(),
-        );
+        )?;
         assert_eq!(
             parse_and_verify_worker_plan(
                 &scoped_git,
@@ -1644,7 +1637,7 @@ members = [
             "full-workspace-requested",
             targets.clone(),
             vec_s(&["1/2", "0/2"]),
-        );
+        )?;
         assert_eq!(
             parse_and_verify_worker_plan(
                 &scoped_git,
@@ -1663,7 +1656,7 @@ members = [
             "full-workspace-requested",
             targets.clone(),
             Vec::new(),
-        );
+        )?;
         assert_eq!(
             parse_and_verify_worker_plan(
                 &scoped_git,
@@ -1697,7 +1690,7 @@ members = [
                 "full-workspace-requested",
                 vec_s(&["crates/munio-kernel/src/trust.rs"]),
                 vec_s(&["0/2", "1/2"]),
-            ),
+            )?,
             // Scoped plan with empty targets.
             build_signed_plan(
                 HEAD_OID.to_owned(),
@@ -1706,7 +1699,7 @@ members = [
                 "target-files-scoped",
                 Vec::new(),
                 vec_s(&["0/2", "1/2"]),
-            ),
+            )?,
             // Scoped plan incomplete for its package (missing sibling targets in munio-contracts).
             build_signed_plan(
                 HEAD_OID.to_owned(),
@@ -1715,7 +1708,7 @@ members = [
                 "target-files-scoped",
                 vec_s(&["crates/munio-contracts/src/plan.rs"]),
                 vec_s(&["0/2", "1/2"]),
-            ),
+            )?,
             // Scoped plan incomplete across two packages (munio-kernel complete, munio-contracts partial).
             build_signed_plan(
                 HEAD_OID.to_owned(),
@@ -1728,7 +1721,7 @@ members = [
                     "crates/munio-kernel/src/trust.rs",
                 ]),
                 vec_s(&["0/2", "1/2"]),
-            ),
+            )?,
             // Scoped plan including an xtask target.
             build_signed_plan(
                 HEAD_OID.to_owned(),
@@ -1737,7 +1730,7 @@ members = [
                 "target-files-scoped",
                 vec_s(&["xtask/src/cli.rs"]),
                 vec_s(&["0/2", "1/2"]),
-            ),
+            )?,
             // Scoped plan with package-complete targets plus an extra xtask target.
             build_signed_plan(
                 HEAD_OID.to_owned(),
@@ -1750,7 +1743,7 @@ members = [
                     "crates/munio-kernel/src/trust.rs",
                 ]),
                 vec_s(&["0/2", "1/2"]),
-            ),
+            )?,
             // Scoped plan including duplicate target.
             build_signed_plan(
                 HEAD_OID.to_owned(),
@@ -1763,7 +1756,7 @@ members = [
                     "crates/munio-kernel/src/trust.rs",
                 ]),
                 vec_s(&["0/2", "1/2"]),
-            ),
+            )?,
             // Scoped plan with out-of-order targets.
             build_signed_plan(
                 HEAD_OID.to_owned(),
@@ -1775,7 +1768,7 @@ members = [
                     "crates/munio-kernel/src/planner.rs",
                 ]),
                 vec_s(&["0/2", "1/2"]),
-            ),
+            )?,
             // Scoped plan with undeclared target.
             build_signed_plan(
                 HEAD_OID.to_owned(),
@@ -1784,7 +1777,7 @@ members = [
                 "target-files-scoped",
                 vec_s(&["crates/munio-cli/src/lib.rs"]),
                 vec_s(&["0/2", "1/2"]),
-            ),
+            )?,
         ] {
             assert_eq!(
                 parse_and_verify_worker_plan(
@@ -1864,6 +1857,7 @@ members = [
             ),
             Err("mutation-plan-head-mismatch".to_owned())
         );
+        Ok(())
     }
 
     #[test]

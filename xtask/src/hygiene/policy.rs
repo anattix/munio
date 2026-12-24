@@ -5,7 +5,7 @@ use std::path::Path;
 
 use super::budget::{
     HashMemo, MAX_HYGIENE_FILE_BYTES, is_lower_sha256_hex, read_regular_file_utf8_bounded,
-    sha256_hex,
+    try_sha256_hex,
 };
 #[cfg(test)]
 use super::markup::{
@@ -76,10 +76,10 @@ impl TextHygienePolicy {
                 .forbidden_terms
                 .iter()
                 .any(|t| canonical_hygiene_term(t).0 == canon_base);
-            let covered_hashed = base_segments <= 2
-                && self
-                    .forbidden_term_sha256
-                    .contains(&sha256_hex(canon_base.as_bytes()));
+            let canon_digest = try_sha256_hex(canon_base.as_bytes())
+                .map_err(|_| "hygiene-rules-digest-failed".to_owned())?;
+            let covered_hashed =
+                base_segments <= 2 && self.forbidden_term_sha256.contains(&canon_digest);
             if !covered_plain && !covered_hashed {
                 return Err("hygiene-rules-weakened".to_owned());
             }
@@ -102,9 +102,11 @@ impl TextHygienePolicy {
             let covered_plain = self.numbered_prefixes.iter().any(|(p, d)| {
                 normalize_for_hygiene(p).trim() == norm_base && *d <= *base_min_digits
             });
+            let norm_digest = try_sha256_hex(norm_base.as_bytes())
+                .map_err(|_| "hygiene-rules-digest-failed".to_owned())?;
             let covered_hashed = self
                 .numbered_prefix_sha256
-                .get(&sha256_hex(norm_base.as_bytes()))
+                .get(&norm_digest)
                 .is_some_and(|&d| d <= *base_min_digits);
             if !covered_plain && !covered_hashed {
                 return Err("hygiene-rules-weakened".to_owned());
@@ -309,14 +311,14 @@ pub(crate) const PINNED_HYGIENE_RULES_SHA256: &str =
 
 pub(super) const PINNED_HYGIENE_RULES_RAW: &str = include_str!("../../../ci/hygiene-rules.toml");
 
-pub(super) fn normalized_rules_sha256(raw: &str) -> String {
+pub(super) fn normalized_rules_sha256(raw: &str) -> Result<String, String> {
     let lf = raw.replace("\r\n", "\n");
-    sha256_hex(lf.as_bytes())
+    try_sha256_hex(lf.as_bytes()).map_err(|_| "hygiene-rules-digest-failed".to_owned())
 }
 
 /// Parse and verify the compiled-in pinned baseline hygiene policy.
 pub(crate) fn pinned_baseline_policy() -> Result<TextHygienePolicy, String> {
-    if normalized_rules_sha256(PINNED_HYGIENE_RULES_RAW) != PINNED_HYGIENE_RULES_SHA256 {
+    if normalized_rules_sha256(PINNED_HYGIENE_RULES_RAW)? != PINNED_HYGIENE_RULES_SHA256 {
         return Err("hygiene-rules-digest-mismatch".to_owned());
     }
     parse_text_hygiene_rules(PINNED_HYGIENE_RULES_RAW)
@@ -337,7 +339,7 @@ pub(crate) fn load_pinned_text_hygiene_rules(
         &repo_root.join(DEFAULT_RULES_REL_PATH),
         MAX_HYGIENE_FILE_BYTES,
     )?;
-    if normalized_rules_sha256(&raw) != PINNED_HYGIENE_RULES_SHA256 {
+    if normalized_rules_sha256(&raw)? != PINNED_HYGIENE_RULES_SHA256 {
         return Err("hygiene-rules-digest-mismatch".to_owned());
     }
     let policy = parse_text_hygiene_rules(&raw)?;

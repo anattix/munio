@@ -6,7 +6,7 @@ use std::time::Duration;
 use munio_contracts::digest::Sha256Digest;
 use munio_contracts::ids::{MunioExitCode, PrincipalId, TenantId};
 use munio_contracts::mcj1::JsonValue;
-use munio_crypto::digest::sha256;
+use munio_crypto::digest::try_sha256;
 use munio_evidence::base64::decode_standard;
 use munio_evidence::verifier::{
     AuthoritySource, EvidenceError, EvidenceSignatureVerifier, SignatureContext, SignatureEnvelope,
@@ -878,7 +878,7 @@ fn test_evidence_signature() -> Result<InventoryEvidenceSignature, Box<dyn std::
     Ok(InventoryEvidenceSignature {
         signer: "signer@hospital.example".to_owned(),
         algorithm: "ml-dsa-65".to_owned(),
-        digest: sha256(&decoded),
+        digest: try_sha256(&decoded)?,
         value_b64,
     })
 }

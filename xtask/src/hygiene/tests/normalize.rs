@@ -19,9 +19,9 @@ use super::{
     matches_concatenated_lettered_prefix, normalize_decoded_for_hygiene_with_case,
     normalize_for_hygiene, parse_commit_identities, parse_hex_byte, parse_text_hygiene_rules,
     pinned_baseline_policy, scan_dir_no_symlinks, scan_file_bytes, scan_git_ls_files_output,
-    scan_printable_ascii_runs, sha256_bytes, sha256_hex, strip_html_markup,
-    strip_html_markup_counted, strip_html_markup_with_meta, strip_markdown_formatting,
-    strip_markdown_formatting_with_meta, strip_numeric_affix_stem, strip_windows_verbatim_prefix,
+    scan_printable_ascii_runs, strip_html_markup, strip_html_markup_counted,
+    strip_html_markup_with_meta, strip_markdown_formatting, strip_markdown_formatting_with_meta,
+    strip_numeric_affix_stem, strip_windows_verbatim_prefix, try_sha256_bytes, try_sha256_hex,
     validate_git_ceiling_entry, validate_git_commit_range_with_policy,
     validate_git_historical_blobs_with_budget, validate_git_log_records,
     validate_git_patch_added_content_with_limit, validate_no_internal_endpoints,
@@ -265,7 +265,8 @@ fn ratio_and_percentage_score_contexts_enforce_budgets() {
 }
 
 #[test]
-fn unicode_digits_leetspeak_affixes_identities_and_binary_magic() {
+fn unicode_digits_leetspeak_affixes_identities_and_binary_magic()
+-> Result<(), munio_crypto::digest::DigestError> {
     for (ch, expected) in [
         ('\u{2070}', Some('0')),
         ('\u{24EA}', Some('0')),
@@ -308,7 +309,7 @@ fn unicode_digits_leetspeak_affixes_identities_and_binary_magic() {
     assert_eq!(strip_numeric_affix_stem("abcv2"), Some("abc"));
     let mut memo = HashMemo::new();
     let mut bigram_hashes = HashSet::new();
-    bigram_hashes.insert(sha256_bytes(b"foo bar"));
+    bigram_hashes.insert(try_sha256_bytes(b"foo bar")?);
     let tokens_comma = extract_word_tokens("foo,bar");
     assert!(contains_hashed_term(
         &tokens_comma,
@@ -334,7 +335,7 @@ fn unicode_digits_leetspeak_affixes_identities_and_binary_magic() {
         &mut memo
     ));
     let mut prefix_map = HashMap::new();
-    prefix_map.insert(sha256_bytes(b"batch"), 2);
+    prefix_map.insert(try_sha256_bytes(b"batch")?, 2);
     let digits_only = extract_word_tokens("12");
     assert!(!contains_hashed_numbered_prefix(
         &digits_only,
@@ -402,9 +403,10 @@ fn unicode_digits_leetspeak_affixes_identities_and_binary_magic() {
             Err("invalid-utf8-repository-file".to_owned())
         );
     }
+    Ok(())
 }
 
-fn synthetic_obfuscation_policy() -> TextHygienePolicy {
+fn synthetic_obfuscation_policy() -> Result<TextHygienePolicy, munio_crypto::digest::DigestError> {
     let mut lb_policy = TextHygienePolicy {
         forbidden_terms: vec!["alpha beta".to_owned()],
         numbered_prefixes: vec![("lot".to_owned(), 1)],
@@ -413,24 +415,25 @@ fn synthetic_obfuscation_policy() -> TextHygienePolicy {
     };
     lb_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"cobalt"));
+        .insert(try_sha256_hex(b"cobalt")?);
     lb_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"gamma delta"));
+        .insert(try_sha256_hex(b"gamma delta")?);
     lb_policy
         .lettered_prefix_sha256
-        .insert(sha256_hex(b"track"));
+        .insert(try_sha256_hex(b"track")?);
     lb_policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"batch"), 1);
-    lb_policy
+        .insert(try_sha256_hex(b"batch")?, 1);
+    Ok(lb_policy)
 }
 
 #[test]
-fn line_breaks_plurals_and_intra_word_bullets_are_caught() {
+fn line_breaks_plurals_and_intra_word_bullets_are_caught()
+-> Result<(), munio_crypto::digest::DigestError> {
     // Line breaks (LF, CRLF, CR, NEL, LS, PS) must not bypass plaintext or hashed
     // multiword terms, numbered prefixes, or ratio scores; benign controls stay accepted.
-    let lb_policy = synthetic_obfuscation_policy();
+    let lb_policy = synthetic_obfuscation_policy()?;
 
     for sep in ["\n", "\r\n", "\r", "\u{0085}", "\u{2028}", "\u{2029}"] {
         let plain_bigram = format!("alpha{sep}beta");
@@ -496,10 +499,12 @@ fn line_breaks_plurals_and_intra_word_bullets_are_caught() {
             "expected benign control to pass: `{clean}`"
         );
     }
+    Ok(())
 }
 
 #[test]
-fn additive_policy_merge_and_baseline_enforcement_preserve_bounds() {
+fn additive_policy_merge_and_baseline_enforcement_preserve_bounds()
+-> Result<(), munio_crypto::digest::DigestError> {
     // Additive policy merge preserves baseline rules, lowers prefix minimum-digit bounds
     // (more restrictive), and unions ratio denominators so extra denominators are never discarded.
     let mut merged = TextHygienePolicy {
@@ -509,7 +514,7 @@ fn additive_policy_merge_and_baseline_enforcement_preserve_bounds() {
     };
     merged
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"batch"), 4);
+        .insert(try_sha256_hex(b"batch")?, 4);
     let mut extra = TextHygienePolicy {
         forbidden_terms: vec!["omega".to_owned()],
         ratio_denominators: BTreeSet::from([10]),
@@ -520,7 +525,9 @@ fn additive_policy_merge_and_baseline_enforcement_preserve_bounds() {
         ]]),
         ..TextHygienePolicy::default()
     };
-    extra.numbered_prefix_sha256.insert(sha256_hex(b"batch"), 2);
+    extra
+        .numbered_prefix_sha256
+        .insert(try_sha256_hex(b"batch")?, 2);
     merged.merge(extra);
     assert_eq!(merged.ratio_denominators, BTreeSet::from([10, 50]));
     assert!(
@@ -528,14 +535,16 @@ fn additive_policy_merge_and_baseline_enforcement_preserve_bounds() {
         "merge() must never widen technical_compound_exemptions beyond baseline"
     );
     assert_eq!(
-        merged.numbered_prefix_sha256.get(&sha256_hex(b"batch")),
+        merged
+            .numbered_prefix_sha256
+            .get(&try_sha256_hex(b"batch")?),
         Some(&2)
     );
 
     // Plaintext, lettered-prefix, and exemption-widening detection in enforces_baseline().
     let plain_base = TextHygienePolicy {
         forbidden_terms: vec!["alpha".to_owned()],
-        lettered_prefix_sha256: BTreeSet::from([sha256_hex(b"track")]),
+        lettered_prefix_sha256: BTreeSet::from([try_sha256_hex(b"track")?]),
         numbered_prefixes: vec![("lot".to_owned(), 2)],
         technical_compound_exemptions: BTreeSet::from([vec!["c".to_owned(), "str".to_owned()]]),
         ..TextHygienePolicy::default()
@@ -596,16 +605,16 @@ fn additive_policy_merge_and_baseline_enforcement_preserve_bounds() {
     );
     // Plaintext numbered_prefixes baseline may also be satisfied by an equal-or-stricter hashed prefix.
     let hashed_equivalent = TextHygienePolicy {
-        forbidden_term_sha256: BTreeSet::from([sha256_hex(b"alpha")]),
-        lettered_prefix_sha256: BTreeSet::from([sha256_hex(b"track")]),
-        numbered_prefix_sha256: BTreeMap::from([(sha256_hex(b"lot"), 2)]),
+        forbidden_term_sha256: BTreeSet::from([try_sha256_hex(b"alpha")?]),
+        lettered_prefix_sha256: BTreeSet::from([try_sha256_hex(b"track")?]),
+        numbered_prefix_sha256: BTreeMap::from([(try_sha256_hex(b"lot")?, 2)]),
         ..TextHygienePolicy::default()
     };
     assert_eq!(hashed_equivalent.enforces_baseline(&plain_base), Ok(()));
     let hashed_weaker = TextHygienePolicy {
-        forbidden_term_sha256: BTreeSet::from([sha256_hex(b"alpha")]),
-        lettered_prefix_sha256: BTreeSet::from([sha256_hex(b"track")]),
-        numbered_prefix_sha256: BTreeMap::from([(sha256_hex(b"lot"), 3)]),
+        forbidden_term_sha256: BTreeSet::from([try_sha256_hex(b"alpha")?]),
+        lettered_prefix_sha256: BTreeSet::from([try_sha256_hex(b"track")?]),
+        numbered_prefix_sha256: BTreeMap::from([(try_sha256_hex(b"lot")?, 3)]),
         ..TextHygienePolicy::default()
     };
     assert_eq!(
@@ -614,7 +623,7 @@ fn additive_policy_merge_and_baseline_enforcement_preserve_bounds() {
     );
     // A policy with ONLY lettered_prefix_sha256 populated must still invoke token matching.
     let lettered_only = TextHygienePolicy {
-        lettered_prefix_sha256: BTreeSet::from([sha256_hex(b"track")]),
+        lettered_prefix_sha256: BTreeSet::from([try_sha256_hex(b"track")?]),
         ..TextHygienePolicy::default()
     };
     assert_eq!(
@@ -634,11 +643,13 @@ fn additive_policy_merge_and_baseline_enforcement_preserve_bounds() {
         validate_text_neutrality_with_policy(&format!("score 9/{merged_ten}"), &merged),
         Err("forbidden-public-neutrality-marker".to_owned())
     );
+    Ok(())
 }
 
 #[test]
-fn lettered_prefixes_and_source_casing_provenance_boundaries() {
-    let lb_policy = synthetic_obfuscation_policy();
+fn lettered_prefixes_and_source_casing_provenance_boundaries()
+-> Result<(), munio_crypto::digest::DigestError> {
+    let lb_policy = synthetic_obfuscation_policy()?;
     // Partial word splits across separators and two-word joined spellings must be caught.
     for partial_split in [
         "co-balt", "co.balt", "co_balt", "co'balt", "co/balt", "co balt", "co\nbalt", "co-balt4",
@@ -750,10 +761,10 @@ fn lettered_prefixes_and_source_casing_provenance_boundaries() {
     // inflections, all-caps bare plurals, uppercase/ambiguous suffix rejections, plural-stem
     // glued labels, and shared authorship-suffix folding).
     let mut concat_prefixes = HashSet::new();
-    if let Some(h) = hex_to_sha256_bytes(&sha256_hex(b"track")) {
+    if let Some(h) = hex_to_sha256_bytes(&try_sha256_hex(b"track")?) {
         concat_prefixes.insert(h);
     }
-    if let Some(h) = hex_to_sha256_bytes(&sha256_hex(b"batch")) {
+    if let Some(h) = hex_to_sha256_bytes(&try_sha256_hex(b"batch")?) {
         concat_prefixes.insert(h);
     }
     let mut empty_memo = HashMemo::new();
@@ -776,7 +787,7 @@ fn lettered_prefixes_and_source_casing_provenance_boundaries() {
     // Even if the empty digest were present in the prefix set, single-char and empty-singular
     // tokens (`a`, `sd`, `sr`, `ss`, `sy`, `esd`, `esr`, `ess`, `esy`) must never match.
     let mut empty_digest_set = HashSet::new();
-    if let Some(h) = hex_to_sha256_bytes(&sha256_hex(b"")) {
+    if let Some(h) = hex_to_sha256_bytes(&try_sha256_hex(b"")?) {
         empty_digest_set.insert(h);
     }
     for empty_singular_tok in ["", "a", "sd", "sr", "ss", "sy", "esd", "esr", "ess", "esy"] {
@@ -975,11 +986,13 @@ fn lettered_prefixes_and_source_casing_provenance_boundaries() {
         multi_byte_norm.byte_case.last().copied(),
         Some(SourceCharCase::UnicodeUpper)
     );
+    Ok(())
 }
 
 #[test]
-fn obfuscated_prefixes_authorship_compounds_and_separated_runs_are_caught() {
-    let lb_policy = synthetic_obfuscation_policy();
+fn obfuscated_prefixes_authorship_compounds_and_separated_runs_are_caught()
+-> Result<(), munio_crypto::digest::DigestError> {
+    let lb_policy = synthetic_obfuscation_policy()?;
     for overlong_num in ["batch 12345", "batch 1234567", "lot 1234567"] {
         assert_eq!(
             validate_text_neutrality_with_policy(overlong_num, &lb_policy),
@@ -1064,17 +1077,19 @@ fn obfuscated_prefixes_authorship_compounds_and_separated_runs_are_caught() {
             "expected benign separated control `{benign_separated}` to pass"
         );
     }
+    Ok(())
 }
 
 #[test]
-fn git_command_hardening_control_bytes_nested_target_and_gitlink_fail_closed() {
-    let lb_policy = synthetic_obfuscation_policy();
+fn git_command_hardening_control_bytes_nested_target_and_gitlink_fail_closed()
+-> Result<(), munio_crypto::digest::DigestError> {
+    let lb_policy = synthetic_obfuscation_policy()?;
 
     // git_command must enforce hardened global/system/prompt overrides and validated ceilings.
     let cmd = git_command(Path::new("."));
     assert!(cmd.is_ok(), "git_command(.) failed: {cmd:?}");
     let Ok(cmd) = cmd else {
-        return;
+        return Ok(());
     };
     let envs: BTreeMap<_, _> = cmd
         .get_envs()
@@ -1230,6 +1245,7 @@ fn git_command_hardening_control_bytes_nested_target_and_gitlink_fail_closed() {
             Err("unsupported-gitlink-entry".to_owned())
         );
     }
+    Ok(())
 }
 
 #[test]
@@ -1251,13 +1267,18 @@ fn normalize_strips_lowercase_combining_marks_and_folds_extended_latin_and_chero
 }
 
 #[test]
-fn decoding_and_spaced_prefix_normalization_reject_encoded_and_spaced_variants() {
+fn decoding_and_spaced_prefix_normalization_reject_encoded_and_spaced_variants()
+-> Result<(), munio_crypto::digest::DigestError> {
     let mut policy = TextHygienePolicy::default();
-    policy.forbidden_term_sha256.insert(sha256_hex(b"cobalt"));
-    policy.lettered_prefix_sha256.insert(sha256_hex(b"channel"));
+    policy
+        .forbidden_term_sha256
+        .insert(try_sha256_hex(b"cobalt")?);
+    policy
+        .lettered_prefix_sha256
+        .insert(try_sha256_hex(b"channel")?);
     policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"epoch"), 1);
+        .insert(try_sha256_hex(b"epoch")?, 1);
 
     // Numeric HTML entities (decimal & hex), percent-encoding, and Unicode/hex escapes.
     for encoded in [
@@ -1420,7 +1441,7 @@ fn decoding_and_spaced_prefix_normalization_reject_encoded_and_spaced_variants()
     let mut two_digit_policy = TextHygienePolicy::default();
     two_digit_policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"epoch"), 2);
+        .insert(try_sha256_hex(b"epoch")?, 2);
     assert_eq!(
         validate_text_neutrality_with_policy("e p o c h 1", &two_digit_policy),
         Ok(())
@@ -1429,18 +1450,20 @@ fn decoding_and_spaced_prefix_normalization_reject_encoded_and_spaced_variants()
         validate_text_neutrality_with_policy("e p o c h 12", &two_digit_policy),
         Err("forbidden-transient-planning-label".to_owned())
     );
+    Ok(())
 }
 
 #[test]
-fn trailing_dot_fqdns_enclosed_unicode_html_quotes_and_spelled_ratios() {
+fn trailing_dot_fqdns_enclosed_unicode_html_quotes_and_spelled_ratios()
+-> Result<(), munio_crypto::digest::DigestError> {
     let mut policy = TextHygienePolicy::default();
     let forbidden = "forbiddenword";
     policy
         .forbidden_term_sha256
-        .insert(sha256_hex(forbidden.as_bytes()));
+        .insert(try_sha256_hex(forbidden.as_bytes())?);
     policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"milestone"), 1);
+        .insert(try_sha256_hex(b"milestone")?, 1);
 
     // Trailing-dot FQDNs for reserved internal suffixes and custom domains.
     let fqdn_internal = ["connect to api.prod", "internal."].join(".");
@@ -1593,6 +1616,7 @@ diff --git a/README.md b/README.md
         Ok(false)
     );
     assert_eq!(is_spelled_score_numerator("one two three four"), Some(4));
+    Ok(())
 }
 
 #[test]
@@ -1601,7 +1625,7 @@ fn hermetic_git_commit_range_scans_hunks_attributes_merges_trailers_and_historic
     let mut policy = TextHygienePolicy::default();
     policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"forbiddenword"));
+        .insert(try_sha256_hex(b"forbiddenword").map_err(|e| e.to_string())?);
 
     // Content-bearing hermetic Git repository (zero `git init`, zero `chmod`).
     let repo = create_private_temp_dir("munio-git-content")?;
@@ -2103,10 +2127,12 @@ fn bidi_controls_are_rejected_raw_and_encoded() {
 #[test]
 fn expanded_confusables_romans_ignorables_entities_markdown_and_hosts() -> Result<(), String> {
     let mut policy = TextHygienePolicy::default();
-    policy.forbidden_term_sha256.insert(sha256_hex(b"cobalt"));
+    policy
+        .forbidden_term_sha256
+        .insert(try_sha256_hex(b"cobalt").map_err(|e| e.to_string())?);
     policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"epoch"), 1);
+        .insert(try_sha256_hex(b"epoch").map_err(|e| e.to_string())?, 1);
 
     // Small-capitals, Cyrillic, letterlike, regional indicators, modifier letters, and Roman numerals.
     assert_eq!(
@@ -2301,9 +2327,10 @@ fn expanded_confusables_romans_ignorables_entities_markdown_and_hosts() -> Resul
 }
 
 #[test]
-fn generic_suffix_preserved_across_html_and_markdown_views_without_obfuscation_bypass() {
+fn generic_suffix_preserved_across_html_and_markdown_views_without_obfuscation_bypass()
+-> Result<(), munio_crypto::digest::DigestError> {
     let synthetic = TextHygienePolicy {
-        lettered_prefix_sha256: BTreeSet::from([sha256_hex(b"channel")]),
+        lettered_prefix_sha256: BTreeSet::from([try_sha256_hex(b"channel")?]),
         technical_compound_exemptions: BTreeSet::from([
             vec!["b".to_owned(), "tree".to_owned(), "set".to_owned()],
             vec!["c".to_owned(), "string".to_owned()],
@@ -2498,6 +2525,7 @@ fn generic_suffix_preserved_across_html_and_markdown_views_without_obfuscation_b
     assert!(has_trailing_numbered_suffix("epoch9a"));
     assert!(!has_trailing_numbered_suffix("epoch"));
     assert!(!has_trailing_numbered_suffix("1stx"));
+    Ok(())
 }
 
 #[test]

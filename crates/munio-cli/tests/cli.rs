@@ -13,8 +13,9 @@ use munio_contracts::digest::{
 use munio_contracts::ids::MunioExitCode;
 use munio_contracts::mcj1::{JsonValue, Mcj1Error, parse};
 use munio_crypto::digest::{
-    digest_cas_object, digest_plan_canonical, sha256, sha512, try_digest_authz_entities_snapshot,
-    try_digest_authz_policy_snapshot, try_digest_authz_schema_snapshot,
+    try_digest_authz_entities_snapshot, try_digest_authz_policy_snapshot,
+    try_digest_authz_schema_snapshot, try_digest_cas_object, try_digest_plan_canonical, try_sha256,
+    try_sha512,
 };
 
 struct DummyModule;
@@ -79,7 +80,8 @@ fn version_text_and_json_succeed() -> Result<(), Mcj1Error> {
 }
 
 #[test]
-fn plan_inspect_and_validate_round_trip_with_domain_separated_digests() -> Result<(), Mcj1Error> {
+fn plan_inspect_and_validate_round_trip_with_domain_separated_digests()
+-> Result<(), Box<dyn std::error::Error>> {
     let plan = br#"{
         "schema_version": 1,
         "tenant_id": "0193a8b2-7c4d-7e01-8a9b-0123456789ab",
@@ -105,8 +107,8 @@ fn plan_inspect_and_validate_round_trip_with_domain_separated_digests() -> Resul
             String::new()
         }
     };
-    let expected_sha512 = digest_plan_canonical(canonical_json.as_bytes()).to_hex();
-    let expected_cas_sha256 = digest_cas_object(canonical_json.as_bytes()).to_hex();
+    let expected_sha512 = try_digest_plan_canonical(canonical_json.as_bytes())?.to_hex();
+    let expected_cas_sha256 = try_digest_cas_object(canonical_json.as_bytes())?.to_hex();
     assert_eq!(
         map.get("digest_profile"),
         Some(&JsonValue::String(PLAN_CANONICAL_DIGEST_PROFILE.to_owned()))
@@ -130,14 +132,14 @@ fn plan_inspect_and_validate_round_trip_with_domain_separated_digests() -> Resul
     plan_preimage.push(0);
     assert_eq!(plan_preimage.as_slice(), DOMAIN_PLAN_CANONICAL_SHA512);
     plan_preimage.extend_from_slice(canonical_json.as_bytes());
-    assert_eq!(sha512(&plan_preimage).to_hex(), expected_sha512);
+    assert_eq!(try_sha512(&plan_preimage)?.to_hex(), expected_sha512);
 
     let mut cas_preimage = Vec::new();
     cas_preimage.extend_from_slice(CAS_OBJECT_DIGEST_PROFILE.as_bytes());
     cas_preimage.push(0);
     assert_eq!(cas_preimage.as_slice(), DOMAIN_CAS_OBJECT_SHA256);
     cas_preimage.extend_from_slice(canonical_json.as_bytes());
-    assert_eq!(sha256(&cas_preimage).to_hex(), expected_cas_sha256);
+    assert_eq!(try_sha256(&cas_preimage)?.to_hex(), expected_cas_sha256);
 
     // Flag after path
     let (code, out, err) = invoke(

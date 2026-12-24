@@ -30,7 +30,7 @@ use munio_contracts::ids::{MunioExitCode, format_escaped_bounded, is_canonical_i
 use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_NODES, MCJ1_MAX_SAFE_INT, MCJ1_MAX_STRING_BYTES};
 use munio_contracts::plan::PLAN_SCHEMA_VERSION;
 use munio_contracts::protection::PayloadClass;
-use munio_crypto::digest::{digest_cas_object, digest_plan_canonical, try_sha256_domain};
+use munio_crypto::digest::{try_digest_cas_object, try_digest_plan_canonical, try_sha256_domain};
 use munio_crypto::registry::{
     AssuranceLabel, CryptoProfile, SignatureDomain, SuiteCategory, SuiteId, negotiate_suite,
     validate_envelope_policy, validate_signature_policy,
@@ -594,8 +594,14 @@ fn handle_plan_inspect(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
         return MunioExitCode::ValidationError;
     }
 
-    let plan_canonical_sha512 = digest_plan_canonical(compiled.canonical_bytes());
-    let cas_object_sha256 = digest_cas_object(compiled.canonical_bytes());
+    let Ok(plan_canonical_sha512) = try_digest_plan_canonical(compiled.canonical_bytes()) else {
+        let _ = writeln!(io.stderr, "error: plan exceeds SHA-512 length limit");
+        return MunioExitCode::ValidationError;
+    };
+    let Ok(cas_object_sha256) = try_digest_cas_object(compiled.canonical_bytes()) else {
+        let _ = writeln!(io.stderr, "error: plan exceeds SHA-256 length limit");
+        return MunioExitCode::ValidationError;
+    };
     let (snapshot, canonical_str) = compiled.into_parts();
 
     let envelope_max_string_bytes = MCJ1_MAX_STRING_BYTES
@@ -882,7 +888,10 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
         }
     };
 
-    let computed = digest_plan_canonical(compiled.canonical_bytes());
+    let Ok(computed) = try_digest_plan_canonical(compiled.canonical_bytes()) else {
+        let _ = writeln!(io.stderr, "error: plan exceeds SHA-512 length limit");
+        return MunioExitCode::ValidationError;
+    };
     if let Some(expected) = expected_sha512
         && computed != expected
     {

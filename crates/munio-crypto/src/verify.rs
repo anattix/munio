@@ -274,13 +274,12 @@ struct TestDeterministicGovernanceVerifier;
 #[cfg(test)]
 impl TestDeterministicGovernanceVerifier {
     /// Compute the deterministic SHA-512 test signature expected by this verifier.
-    #[must_use]
     fn sign_component_for_test(
         algorithm: &str,
         public_key: &[u8],
         preimage: &[u8],
         context: Option<&[u8]>,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>, crate::digest::DigestError> {
         let mut buf = Vec::new();
         buf.extend_from_slice(algorithm.as_bytes());
         buf.push(0);
@@ -294,7 +293,7 @@ impl TestDeterministicGovernanceVerifier {
         }
         buf.push(0);
         buf.extend_from_slice(preimage);
-        crate::digest::sha512(&buf).as_bytes().to_vec()
+        crate::digest::try_sha512(&buf).map(|digest| digest.as_bytes().to_vec())
     }
 }
 
@@ -311,7 +310,8 @@ impl GovernanceSignatureVerifier for TestDeterministicGovernanceVerifier {
         context: Option<&[u8]>,
         signature: &[u8],
     ) -> bool {
-        Self::sign_component_for_test(algorithm, public_key, preimage, context) == signature
+        Self::sign_component_for_test(algorithm, public_key, preimage, context)
+            .is_ok_and(|expected| expected == signature)
     }
 }
 
@@ -1006,7 +1006,7 @@ mod tests {
     use alloc::format;
     use alloc::vec;
 
-    use crate::digest::sha512;
+    use crate::digest::{DigestError, try_sha512};
 
     use super::*;
 
@@ -1020,7 +1020,7 @@ mod tests {
             public_key: &[u8],
             message: &[u8],
             context: Option<&[u8]>,
-        ) -> Vec<u8> {
+        ) -> Result<Vec<u8>, DigestError> {
             let mut buf = Vec::new();
             buf.extend_from_slice(algorithm.as_bytes());
             buf.push(0);
@@ -1034,7 +1034,7 @@ mod tests {
             }
             buf.push(0);
             buf.extend_from_slice(message);
-            sha512(&buf).as_bytes().to_vec()
+            try_sha512(&buf).map(|digest| digest.as_bytes().to_vec())
         }
     }
 
@@ -1047,7 +1047,8 @@ mod tests {
             context: Option<&[u8]>,
             signature: &[u8],
         ) -> bool {
-            Self::expected_sig(algorithm, public_key, message, context) == signature
+            Self::expected_sig(algorithm, public_key, message, context)
+                .is_ok_and(|expected| expected == signature)
         }
     }
 
@@ -1063,7 +1064,8 @@ mod tests {
             let pub_key = format!("pk-{alg}-{idx}").into_bytes();
             let ctx = signature_context(domain, alg)?;
             let preimage = encode_signature_preimage(domain, suite, alg, subject)?;
-            let sig = DeterministicTestVerifier::expected_sig(alg, &pub_key, &preimage, ctx);
+            let sig = DeterministicTestVerifier::expected_sig(alg, &pub_key, &preimage, ctx)
+                .map_err(|_| VerifyError::Integrity)?;
             keys.push(TrustedComponentKey {
                 algorithm: String::from(alg),
                 key_id: key_id.clone(),
@@ -1914,7 +1916,7 @@ mod tests {
             ) -> bool {
                 self.calls.set(self.calls.get() + 1);
                 DeterministicTestVerifier::expected_sig(algorithm, public_key, message, context)
-                    == signature
+                    .is_ok_and(|expected| expected == signature)
             }
         }
 

@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use munio_contracts::mcj1::{self, JsonValue};
-use munio_crypto::digest::sha256;
+use munio_crypto::digest::try_sha256;
 use munio_evidence::OCSF_SCHEMA_VERSION;
 use munio_evidence::ocsf::{
     OcsfCoverageManifest, OcsfProductMetadata, eligible_ocsf_class_uid,
@@ -753,7 +753,7 @@ fn ocsf_compliance_status_captions_conform_for_all_supported_status_ids()
 
 #[test]
 fn ocsf_fixture_matches_pinned_provenance_manifest() -> Result<(), Box<dyn std::error::Error>> {
-    let actual_sha256 = sha256(OCSF_SCHEMA_JSON.as_bytes()).to_hex();
+    let actual_sha256 = try_sha256(OCSF_SCHEMA_JSON.as_bytes())?.to_hex();
     assert_eq!(
         actual_sha256, PINNED_OCSF_FIXTURE_SHA256,
         "OCSF fixture SHA-256 drifted from pinned constant"

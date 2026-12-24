@@ -233,7 +233,7 @@ pub(super) fn is_valid_os_family(os_family: &str) -> bool {
 
 #[cfg(test)]
 pub(crate) mod test_crypto {
-    use munio_crypto::digest::{sha256, sha512};
+    use munio_crypto::digest::{DigestError, try_sha256, try_sha512};
     use munio_crypto::registry::{CryptoProfile, SignatureDomain, SignatureSuite};
     use munio_crypto::roles::SignatureVerifier;
     use munio_crypto::verify::{
@@ -252,7 +252,7 @@ pub(crate) mod test_crypto {
             public_key: &[u8],
             preimage: &[u8],
             context: Option<&[u8]>,
-        ) -> Vec<u8> {
+        ) -> Result<Vec<u8>, DigestError> {
             let mut buf = Vec::new();
             buf.extend_from_slice(algorithm.as_bytes());
             buf.push(0);
@@ -266,7 +266,7 @@ pub(crate) mod test_crypto {
             }
             buf.push(0);
             buf.extend_from_slice(preimage);
-            sha512(&buf).as_bytes().to_vec()
+            Ok(try_sha512(&buf)?.as_bytes().to_vec())
         }
     }
 
@@ -279,7 +279,8 @@ pub(crate) mod test_crypto {
             context: Option<&[u8]>,
             signature: &[u8],
         ) -> bool {
-            Self::sign_component(algorithm, public_key, message, context) == signature
+            Self::sign_component(algorithm, public_key, message, context)
+                .is_ok_and(|expected| expected == signature)
         }
     }
 
@@ -301,35 +302,33 @@ pub(crate) mod test_crypto {
         domain: SignatureDomain,
         payload: Vec<u8>,
         keys: &[TrustedComponentKey],
-    ) -> CoSignatureEnvelope {
+    ) -> Result<CoSignatureEnvelope, DigestError> {
         let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
-        let components = keys
-            .iter()
-            .map(|key| {
-                let preimage = encode_signature_preimage(domain, suite, &key.algorithm, &payload)
-                    .unwrap_or_default();
-                let ctx = signature_context(domain, &key.algorithm).ok().flatten();
-                let sig = DeterministicPatchVerifier::sign_component(
-                    &key.algorithm,
-                    &key.public_key,
-                    &preimage,
-                    ctx,
-                );
-                ComponentSignature {
-                    algorithm: key.algorithm.clone(),
-                    key_id: key.key_id.clone(),
-                    signature: sig,
-                }
-            })
-            .collect();
-        CoSignatureEnvelope {
+        let mut components = Vec::with_capacity(keys.len());
+        for key in keys {
+            let preimage = encode_signature_preimage(domain, suite, &key.algorithm, &payload)
+                .unwrap_or_default();
+            let ctx = signature_context(domain, &key.algorithm).ok().flatten();
+            let sig = DeterministicPatchVerifier::sign_component(
+                &key.algorithm,
+                &key.public_key,
+                &preimage,
+                ctx,
+            )?;
+            components.push(ComponentSignature {
+                algorithm: key.algorithm.clone(),
+                key_id: key.key_id.clone(),
+                signature: sig,
+            });
+        }
+        Ok(CoSignatureEnvelope {
             domain,
             suite,
-            subject_sha256: sha256(&payload),
-            subject_sha512: sha512(&payload),
+            subject_sha256: try_sha256(&payload)?,
+            subject_sha512: try_sha512(&payload)?,
             canonical_subject: payload,
             components,
-        }
+        })
     }
 
     pub(crate) fn test_crypto_context(

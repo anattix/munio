@@ -2,15 +2,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use super::budget::{
-    DigestBuildHasher, DigestCache, HashMemo, HygieneBuildHasher, MAX_CANDIDATE_BYTES_HARD_CAP,
-    MAX_CANDIDATE_BYTES_PER_PROBE, MAX_HASH_MEMO_BYTES, MAX_HASH_MEMO_ENTRIES,
-    MAX_HASH_OPS_HARD_CAP, MAX_HASH_OPS_PER_ELIGIBLE_SEGMENT, MAX_HASH_OPS_PER_NORMALIZED_BYTE,
-    MAX_HASH_OPS_PER_SCAN, MAX_HASH_PROBES_HARD_CAP, MAX_HASH_PROBES_PER_HASH_OP,
-    MAX_HYGIENE_AGGREGATE_BYTES, MAX_HYGIENE_FILE_BYTES, MAX_RATIO_OPS_HARD_CAP,
-    MAX_RATIO_OPS_PER_NORMALIZED_BYTE, MAX_TREE_DIGEST_CACHE_BYTES, RatioWorkBudget,
-    hex_to_sha256_bytes, max_candidate_bytes_for_probes, max_hash_ops_for_normalized_len,
-    max_hash_ops_for_workload, max_probes_for_hash_ops, max_ratio_ops_for_normalized_len,
-    read_bounded, read_regular_file_utf8_bounded_with_hook, sha256_bytes, sha256_hex,
+    DigestBuildHasher, DigestCache, HashMemo, HygieneBudgetKind, HygieneBuildHasher,
+    MAX_CANDIDATE_BYTES_HARD_CAP, MAX_CANDIDATE_BYTES_PER_PROBE, MAX_HASH_MEMO_BYTES,
+    MAX_HASH_MEMO_ENTRIES, MAX_HASH_OPS_HARD_CAP, MAX_HASH_OPS_PER_ELIGIBLE_SEGMENT,
+    MAX_HASH_OPS_PER_NORMALIZED_BYTE, MAX_HASH_OPS_PER_SCAN, MAX_HASH_PROBES_HARD_CAP,
+    MAX_HASH_PROBES_PER_HASH_OP, MAX_HYGIENE_AGGREGATE_BYTES, MAX_HYGIENE_FILE_BYTES,
+    MAX_RATIO_OPS_HARD_CAP, MAX_RATIO_OPS_PER_NORMALIZED_BYTE, MAX_TREE_DIGEST_CACHE_BYTES,
+    RatioWorkBudget, hex_to_sha256_bytes, max_candidate_bytes_for_probes,
+    max_hash_ops_for_normalized_len, max_hash_ops_for_workload, max_probes_for_hash_ops,
+    max_ratio_ops_for_normalized_len, read_bounded, read_regular_file_utf8_bounded_with_hook,
+    try_sha256_bytes, try_sha256_hex,
 };
 use super::encoded::{
     EncodedTokenClass, MAX_COLLAPSED_LEET_SEGMENTS, MAX_COLLAPSED_SEGMENT_BYTES,
@@ -149,30 +150,37 @@ fn synthetic_policy() -> TextHygienePolicy {
     }
 }
 
-fn synthetic_case_transition_policy() -> TextHygienePolicy {
+fn synthetic_case_transition_policy() -> Result<TextHygienePolicy, munio_crypto::digest::DigestError>
+{
     let mut policy = synthetic_policy();
-    policy.forbidden_term_sha256.insert(sha256_hex(b"cobalt"));
     policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"alpha beta"));
+        .insert(try_sha256_hex(b"cobalt")?);
     policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"alphabeta"));
+        .insert(try_sha256_hex(b"alpha beta")?);
     policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"sigma tau"));
+        .insert(try_sha256_hex(b"alphabeta")?);
     policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"aaaaaaaaaabbbbbbbbbbcccc")); // exact 24-byte 3-fragment boundary
+        .insert(try_sha256_hex(b"sigma tau")?);
     policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"aaaaaaaaaabbbbbbbbbbccccc")); // 25-byte (>24) 3-fragment cap
-    policy.lettered_prefix_sha256.insert(sha256_hex(b"channel"));
+        .insert(try_sha256_hex(b"aaaaaaaaaabbbbbbbbbbcccc")?); // exact 24-byte 3-fragment boundary
+    policy
+        .forbidden_term_sha256
+        .insert(try_sha256_hex(b"aaaaaaaaaabbbbbbbbbbccccc")?); // 25-byte (>24) 3-fragment cap
+    policy
+        .lettered_prefix_sha256
+        .insert(try_sha256_hex(b"channel")?);
     policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"epoch"), 1);
-    policy.numbered_prefix_sha256.insert(sha256_hex(b"slab"), 2);
+        .insert(try_sha256_hex(b"epoch")?, 1);
     policy
+        .numbered_prefix_sha256
+        .insert(try_sha256_hex(b"slab")?, 2);
+    Ok(policy)
 }
 
 fn synth_base64_pem_fixture(raw_bytes: usize, seed: u64) -> String {

@@ -7,7 +7,7 @@ use std::hash::BuildHasher;
 use super::budget::MAX_HASH_MEMO_ENTRIES;
 use super::budget::{
     DigestCache, DigestMap, DigestSet, FastMap, FastSet, HashMemo, RatioWorkBudget,
-    hex_to_sha256_bytes, sha256_bytes,
+    hex_to_sha256_bytes, try_sha256_bytes,
 };
 use super::encoded::{
     EncodedTokenClass, MAX_COLLAPSED_LEET_SEGMENTS, MAX_COLLAPSED_SEGMENT_BYTES,
@@ -2379,7 +2379,8 @@ impl CompiledHygieneHashes {
             if seg_count > MAX_CANONICAL_TERM_SEGMENTS || canon.len() > MAX_CANONICAL_TERM_BYTES {
                 return Err("invalid-hygiene-rules".to_owned());
             }
-            let digest = sha256_bytes(canon.as_bytes());
+            let digest = try_sha256_bytes(canon.as_bytes())
+                .map_err(|_| "hygiene-rules-digest-failed".to_owned())?;
             if seg_count <= 2 {
                 term_hashes.insert(digest);
             } else {
@@ -2409,8 +2410,10 @@ impl CompiledHygieneHashes {
             if norm_prefix.len() > MAX_CANONICAL_TERM_BYTES {
                 return Err("invalid-hygiene-rules".to_owned());
             }
+            let prefix_digest = try_sha256_bytes(norm_prefix.as_bytes())
+                .map_err(|_| "hygiene-rules-digest-failed".to_owned())?;
             numbered_hashes
-                .entry(sha256_bytes(norm_prefix.as_bytes()))
+                .entry(prefix_digest)
                 .and_modify(|existing| *existing = (*existing).min(*min_digits))
                 .or_insert(*min_digits);
         }
