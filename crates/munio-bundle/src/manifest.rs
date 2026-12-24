@@ -3936,4 +3936,206 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn non_root_roles_enforce_pairwise_decoder_rejection_and_disjoint_keys()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Pin the shared signature domain across the four non-root roles versus root.
+        assert_eq!(
+            BundleRole::Root.expected_domain(),
+            SignatureDomain::TrustRootUpdate
+        );
+        let non_root_roles = [
+            BundleRole::Timestamp,
+            BundleRole::Snapshot,
+            BundleRole::Targets,
+            BundleRole::Manifest,
+        ];
+        for role in non_root_roles {
+            assert_eq!(role.expected_domain(), SignatureDomain::ContentManifest);
+        }
+
+        let h256 = sha256(b"role-separation");
+        let h512 = sha512(b"role-separation");
+        let obj_path = format!("objects/sha256/{}", h256.to_hex());
+
+        let timestamp_bytes = TufTimestampMetadata {
+            schema_version: MNB1_SCHEMA_VERSION.to_owned(),
+            version: 1,
+            expires_at_epoch_secs: 2_000_000_000,
+            snapshot_version: 1,
+            snapshot_size: 42,
+            snapshot_sha256: h256,
+            snapshot_sha512: h512,
+            critical_extensions: Vec::new(),
+        }
+        .to_mcj1_bytes()?;
+
+        let snapshot_bytes = TufSnapshotMetadata {
+            schema_version: MNB1_SCHEMA_VERSION.to_owned(),
+            version: 1,
+            expires_at_epoch_secs: 2_000_000_000,
+            targets_version: 1,
+            targets_size: 42,
+            targets_sha256: h256,
+            targets_sha512: h512,
+            manifest_size: 42,
+            manifest_sha256: h256,
+            manifest_sha512: h512,
+            critical_extensions: Vec::new(),
+        }
+        .to_mcj1_bytes()?;
+
+        let mut targets_map = BTreeMap::new();
+        targets_map.insert(
+            "manifest.json".to_owned(),
+            TargetFileDigest {
+                size: 42,
+                sha256: h256,
+                sha512: h512,
+            },
+        );
+        let targets_bytes = TufTargetsMetadata {
+            schema_version: MNB1_SCHEMA_VERSION.to_owned(),
+            version: 1,
+            expires_at_epoch_secs: 2_000_000_000,
+            targets: targets_map,
+            critical_extensions: Vec::new(),
+        }
+        .to_mcj1_bytes()?;
+
+        let mut manifest_extra = BTreeMap::new();
+        manifest_extra.insert("version".to_owned(), JsonValue::Int(1));
+        manifest_extra.insert(
+            "expires_at_epoch_secs".to_owned(),
+            JsonValue::Int(2_000_000_000),
+        );
+        let manifest_bytes = BundleManifest {
+            schema_version: MNB1_SCHEMA_VERSION.to_owned(),
+            bundle_format: MNB1_BUNDLE_FORMAT.to_owned(),
+            bundle_id: "bundle-role-sep-01".to_owned(),
+            artifact_class: ArtifactClass::PolicyBundle,
+            tenant_id: sample_tenant()?,
+            created_at_epoch_secs: 1_750_000_000,
+            crypto_profile: CryptoProfile::HybridDefenseInDepth,
+            crypto_profile_epoch: 0,
+            crypto_selection_ref: None,
+            payload_class: PayloadClass::Unprotected,
+            sealed_projection: None,
+            entries: vec![ManifestEntry {
+                path: obj_path,
+                size: 15,
+                sha256: h256,
+                sha512: h512,
+                content_kind: EntryContentKind::Object,
+                extra_fields: BTreeMap::new(),
+            }],
+            critical_extensions: Vec::new(),
+            extra_fields: manifest_extra,
+        }
+        .to_mcj1_bytes()?;
+
+        let payloads: [(BundleRole, &[u8]); 4] = [
+            (BundleRole::Timestamp, &timestamp_bytes),
+            (BundleRole::Snapshot, &snapshot_bytes),
+            (BundleRole::Targets, &targets_bytes),
+            (BundleRole::Manifest, &manifest_bytes),
+        ];
+
+        type RoleDecoder = fn(&[u8]) -> Result<(), BundleError>;
+        let decoders: [(BundleRole, RoleDecoder); 4] = [
+            (BundleRole::Timestamp, |b| {
+                TufTimestampMetadata::from_mcj1_bytes(b).map(|_| ())
+            }),
+            (BundleRole::Snapshot, |b| {
+                TufSnapshotMetadata::from_mcj1_bytes(b).map(|_| ())
+            }),
+            (BundleRole::Targets, |b| {
+                TufTargetsMetadata::from_mcj1_bytes(b).map(|_| ())
+            }),
+            (BundleRole::Manifest, |b| {
+                BundleManifest::from_mcj1_bytes(b).map(|_| ())
+            }),
+        ];
+
+        // All 4 self-pairs must decode; all 12 cross-role pairs must fail closed with SchemaViolation.
+        for (src_role, bytes) in payloads {
+            for (dst_role, decode) in decoders {
+                let outcome = decode(bytes);
+                if src_role == dst_role {
+                    assert!(
+                        outcome.is_ok(),
+                        "expected {src_role} document to decode with its own decoder: {outcome:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(outcome, Err(BundleError::SchemaViolation { .. })),
+                        "expected {src_role} document to be rejected by {dst_role} decoder, got {outcome:?}"
+                    );
+                }
+            }
+        }
+
+        // Pin key separation across every unordered pair of the 4 non-root roles, both by logical
+        // key_id reuse and by identical public key material under distinct key_ids.
+        let base_root = valid_test_root();
+        assert!(base_root.validate().is_ok());
+        for i in 0..non_root_roles.len() {
+            for j in (i + 1)..non_root_roles.len() {
+                let role_a = non_root_roles[i];
+                let role_b = non_root_roles[j];
+
+                // Logical key_id reuse across role_a and role_b.
+                let mut shared_id = base_root.clone();
+                let key_a = shared_id
+                    .roles
+                    .get(&role_a)
+                    .and_then(|spec| spec.key_ids.first())
+                    .cloned()
+                    .ok_or("missing role_a key")?;
+                if let Some(spec_b) = shared_id.roles.get_mut(&role_b) {
+                    spec_b.key_ids = vec![key_a];
+                }
+                assert!(
+                    matches!(
+                        shared_id.validate(),
+                        Err(BundleError::TrustChainInvalid { .. })
+                    ),
+                    "expected key_id reuse between {role_a} and {role_b} to fail validation"
+                );
+
+                // Cryptographic key material reuse under distinct logical key_ids across role_a and role_b.
+                let mut shared_pk = base_root.clone();
+                let key_a_id = shared_pk
+                    .roles
+                    .get(&role_a)
+                    .and_then(|spec| spec.key_ids.first())
+                    .cloned()
+                    .ok_or("missing role_a key")?;
+                let key_b_id = shared_pk
+                    .roles
+                    .get(&role_b)
+                    .and_then(|spec| spec.key_ids.first())
+                    .cloned()
+                    .ok_or("missing role_b key")?;
+                if let Some(spec_a) = shared_pk.keys.get(&key_a_id).cloned()
+                    && let Some(spec_b) = shared_pk.keys.get_mut(&key_b_id)
+                {
+                    for (comp_b, comp_a) in
+                        spec_b.components.iter_mut().zip(spec_a.components.iter())
+                    {
+                        comp_b.public_key.clone_from(&comp_a.public_key);
+                    }
+                }
+                assert!(
+                    matches!(
+                        shared_pk.validate(),
+                        Err(BundleError::TrustChainInvalid { .. })
+                    ),
+                    "expected public-key material reuse between {role_a} and {role_b} to fail validation"
+                );
+            }
+        }
+        Ok(())
+    }
 }

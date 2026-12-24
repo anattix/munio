@@ -239,8 +239,21 @@ pub struct StagedBundlePayload<'a> {
     pub active_root_bytes: &'a [u8],
     /// SHA-512 digest of `active_root_bytes`.
     pub active_root_sha512: Sha512Digest,
-    /// Complete verified TUF root chain (`trust/root/<version>.json`) borrowed from the archive.
+    /// Verified TUF root chain (`trust/root/<version>.json`) starting at the out-of-band pinned
+    /// root version (`version >= pinned.root.version`), covering the pinned root and any verified
+    /// cross-signed `N -> N+1` rotations.
+    ///
+    /// Pre-pin archival roots (`version < pinned.root.version`) never appear in this map; they are
+    /// exposed separately in [`Self::unverified_pre_pin_roots`].
     pub trust_roots: BTreeMap<u64, &'a [u8]>,
+    /// Explicitly unverified pre-pin archival TUF roots (`trust/root/<version>.json` with
+    /// `version < pinned.root.version`) carried in the archive strictly for lossless byte-identical
+    /// re-export.
+    ///
+    /// These documents are covered by the authenticated `manifest.json` hash list, but they are
+    /// **not** cryptographically authenticated as historical trust roots by the pinned root and
+    /// must never be treated as verified trust anchors.
+    pub unverified_pre_pin_roots: BTreeMap<u64, &'a [u8]>,
     /// Exact canonical `trust/timestamp.json` bytes borrowed from the verified archive buffer.
     pub timestamp_bytes: &'a [u8],
     /// Exact canonical `trust/snapshot.json` bytes borrowed from the verified archive buffer.
@@ -1546,10 +1559,15 @@ pub fn verify_and_import_bundle<S: BundleImportSink>(
         .into_iter()
         .map(|(path, (_, _, bytes))| (path, bytes))
         .collect();
-    let staged_roots: BTreeMap<u64, &[u8]> = trust_roots
-        .iter()
-        .map(|(&ver, &(_, bytes))| (ver, bytes))
-        .collect();
+    let mut staged_verified_roots: BTreeMap<u64, &[u8]> = BTreeMap::new();
+    let mut staged_unverified_pre_pin_roots: BTreeMap<u64, &[u8]> = BTreeMap::new();
+    for (&ver, &(_, bytes)) in &trust_roots {
+        if ver < pinned.root.version {
+            staged_unverified_pre_pin_roots.insert(ver, bytes);
+        } else {
+            staged_verified_roots.insert(ver, bytes);
+        }
+    }
     let archive_sha512 = try_sha512(archive_bytes)?;
     let payload = StagedBundlePayload {
         manifest: manifest.clone(),
@@ -1558,7 +1576,8 @@ pub fn verify_and_import_bundle<S: BundleImportSink>(
         active_root: active_root.clone(),
         active_root_bytes,
         active_root_sha512: active_root_digest,
-        trust_roots: staged_roots,
+        trust_roots: staged_verified_roots,
+        unverified_pre_pin_roots: staged_unverified_pre_pin_roots,
         timestamp_bytes,
         snapshot_bytes,
         targets_bytes,

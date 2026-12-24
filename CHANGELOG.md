@@ -104,6 +104,15 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `WorkItem` scoped strictly to the current execution delivery envelope.
 
 ### Fixed
+- Separated unverified pre-pin archival TUF roots (`version < pinned.root.version`) from verified
+  `trust_roots` into `unverified_pre_pin_roots` on `StagedBundlePayload` and
+  `CommittedBundleRecord` in `munio-bundle`, hardened `reexport_committed_bundle` with explicit
+  structural-integrity validation (root continuity, artifact class, content-addressed object path
+  digests, TUF commitment graph, detached signature target/subject/key bindings, and role/rotation
+  threshold counts) alongside clear trust-boundary rustdoc distinguishing structural re-serialization
+  from cryptographic authentication, enforced explicit envelope domain/suite/component-count/identity
+  checks in `verify_exported_envelope_against_spec`, and added pairwise non-root decoder-rejection
+  and key-separation tests.
 - **Deterministic temp-file collision retry tests (`munio-trust-anchor`, `munio-approver-app`):**
   Parameterized atomic staging sequence counters in `TrustedDirHandle::atomic_write_child` and
   `install_principal_file_no_replace`, and isolated test `TempDir` sequence generation from
