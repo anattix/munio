@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-//! Live PostgreSQL 15/16/17 row-level security (RLS) conformance harness and offline wire-codec
-//! tests for [`munio_contracts::tenancy`] DDL bundles and posture queries.
+//! Live PostgreSQL 15/16/17/18/19 row-level security (RLS) conformance harness and offline
+//! wire-codec tests for [`munio_contracts::tenancy`] DDL bundles and posture queries.
 //!
 //! Offline environments run the PostgreSQL v3.0 wire-codec and fail-closed configuration gate
 //! unit tests with zero network sockets, while [`live_postgres_rls_conformance`] is explicitly

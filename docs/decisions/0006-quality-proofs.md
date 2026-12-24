@@ -149,6 +149,14 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
   `--all-features` builds for `munio-store-local`, `munio-trust-anchor`, and
   `munio-approver-app` on `aarch64-unknown-linux-gnu` and `x86_64-unknown-freebsd`. No per-harness
   timeout, memory ceiling, solver, or proof assertion is relaxed.
+- **2026-12-24 (PostgreSQL 15–19 RLS Conformance Matrix & Policy Binding):** Extended
+  `postgres-rls-conformance-matrix` in `.github/workflows/ci.yml` from PostgreSQL `{15, 16, 17}`
+  to all five supported major versions `{15, 16, 17, 18, 19}` with refreshed immutable OCI
+  multi-arch manifest digests on `mirror.gcr.io/library/postgres:<major>-alpine` covering the
+  patched security floor (`15.20`, `16.16`, `17.12`, `18.7`, and `19.0`), and bound both
+  `postgres-rls-conformance-matrix` and the `PostgreSQL RLS Conformance` aggregate job
+  (`postgres-rls-conformance`) fail-closed in `xtask/src/policy/matrix.rs` so no required
+  PostgreSQL major version, digest pin, or live RLS execution invariant can drift silently.
 - **2026-12-10 (Structured Kani Unreachable-Check Classification):** Replaced description-prefix
   exemptions in `xtask/src/evidence.rs` (`verify_kani_log_output`) with structured CBMC/Kani
   property-class classification (`<owner>.<class>.<index>`). Harness-owned assertions

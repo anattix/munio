@@ -7174,6 +7174,40 @@ fn policy_check_rejects_native_ci_matrix_and_aggregate_drift() -> Result<(), Str
         run_policy_check_clean_env(seed_str),
         Err("ci-matrix-job-drift".to_owned())
     );
+
+    // 6c. Dropping PostgreSQL 18 or 19, weakening `MUNIO_REQUIRE_LIVE_PG`, tampering with a
+    //     PostgreSQL image digest, or drifting the `postgres-rls-conformance` aggregate job fails
+    //     closed.
+    for drifted_pg_ci in [
+        orig_ci.replace(
+            "          - pg_version: \"18\"\n            pg_image: \"mirror.gcr.io/library/postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5\"\n",
+            "",
+        ),
+        orig_ci.replace(
+            "          - pg_version: \"19\"\n            pg_image: \"mirror.gcr.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8\"\n",
+            "",
+        ),
+        orig_ci.replace(
+            "mirror.gcr.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8",
+            "mirror.gcr.io/library/postgres:18-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8",
+        ),
+        orig_ci.replace(
+            "          MUNIO_REQUIRE_LIVE_PG: \"1\"\n",
+            "          MUNIO_REQUIRE_LIVE_PG: \"0\"\n",
+        ),
+        orig_ci.replace(
+            "    needs: [postgres-rls-conformance-matrix]\n",
+            "    needs: [rust-governance-linux]\n",
+        ),
+    ] {
+        assert_ne!(drifted_pg_ci, orig_ci);
+        fs::write(&ci_path, &drifted_pg_ci)
+            .map_err(|e| format!("write drifted-pg ci.yml: {e}"))?;
+        assert_eq!(
+            run_policy_check_clean_env(seed_str),
+            Err("ci-matrix-job-drift".to_owned())
+        );
+    }
     fs::write(&ci_path, &orig_ci).map_err(|e| format!("restore ci.yml: {e}"))?;
 
     // 7. Drifting `[toolchain].channel` in `ci/tools.lock.toml` away from `rust-toolchain.toml`
