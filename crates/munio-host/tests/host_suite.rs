@@ -12572,6 +12572,7 @@ fn secondary_audit_and_response_write_failures_increment_server_counters() -> Te
         HostSecondaryFailureStats {
             secondary_audit_failures: 0,
             secondary_response_write_failures: 0,
+            secondary_denial_write_failures: 0,
         }
     );
 
@@ -12671,6 +12672,7 @@ fn secondary_audit_and_response_write_failures_increment_server_counters() -> Te
         HostSecondaryFailureStats {
             secondary_audit_failures: 0,
             secondary_response_write_failures: 1,
+            secondary_denial_write_failures: 0,
         }
     );
 
@@ -12695,6 +12697,7 @@ fn secondary_audit_and_response_write_failures_increment_server_counters() -> Te
         HostSecondaryFailureStats {
             secondary_audit_failures: 0,
             secondary_response_write_failures: 2,
+            secondary_denial_write_failures: 0,
         }
     );
 
@@ -12723,6 +12726,7 @@ fn secondary_audit_and_response_write_failures_increment_server_counters() -> Te
         HostSecondaryFailureStats {
             secondary_audit_failures: 1,
             secondary_response_write_failures: 2,
+            secondary_denial_write_failures: 0,
         }
     );
 
@@ -12748,6 +12752,7 @@ fn secondary_audit_and_response_write_failures_increment_server_counters() -> Te
         HostSecondaryFailureStats {
             secondary_audit_failures: 2,
             secondary_response_write_failures: 2,
+            secondary_denial_write_failures: 0,
         }
     );
 
@@ -12772,9 +12777,392 @@ fn secondary_audit_and_response_write_failures_increment_server_counters() -> Te
         HostSecondaryFailureStats {
             secondary_audit_failures: 3,
             secondary_response_write_failures: 2,
+            secondary_denial_write_failures: 0,
         }
     );
 
+    Ok(())
+}
+
+#[test]
+fn secondary_denial_frame_write_failures_are_counted_without_masking_primary_denials() -> TestResult
+{
+    struct SelectiveFailingSink {
+        fail_on: fn(&HostAuditEvent) -> bool,
+        recorded: Vec<HostAuditEvent>,
+    }
+    impl HostAuditSink for SelectiveFailingSink {
+        fn record(&mut self, event: HostAuditEvent) -> Result<(), HostError> {
+            let should_fail = (self.fail_on)(&event);
+            self.recorded.push(event);
+            if should_fail {
+                Err(HostError::AuditFailure("injected denial audit failure"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let (ipc_trusted, _ipc_signing) = make_keys("ipc-denial-write-stats", suite);
+    let peer = PeerIdentity::Unix {
+        uid: 4301,
+        gid: 4301,
+    };
+    let unauthorized_peer = PeerIdentity::Unix {
+        uid: 9999,
+        gid: 9999,
+    };
+    let obs_params = params_from(&[("scope", JsonValue::String(String::from("system-summary")))]);
+    let spec = TestWorkItemSpec::observe_default()?
+        .with_step_commitment(TypedHostAction::InspectFacts, &obs_params)?;
+    let server = HostAdapterServer::new(HostAdapterServerConfig {
+        client_acl: HostIpcAclPolicy::for_executor(
+            spec.executor_id.clone(),
+            BTreeSet::from([peer.clone()]),
+        )?,
+        max_concurrent_connections: 1,
+        request_deadline_micros: 5_000_000,
+        send_error_frame_on_post_acl_denial: true,
+        command_policy: HostCommandPolicy::default(),
+        peer_rejection_audit: PeerRejectionAuditPolicy::default(),
+    })?;
+    let server_no_denial_frame = HostAdapterServer::new(HostAdapterServerConfig {
+        client_acl: HostIpcAclPolicy::for_executor(
+            spec.executor_id.clone(),
+            BTreeSet::from([peer.clone()]),
+        )?,
+        max_concurrent_connections: 1,
+        request_deadline_micros: 5_000_000,
+        send_error_frame_on_post_acl_denial: false,
+        command_policy: HostCommandPolicy::default(),
+        peer_rejection_audit: PeerRejectionAuditPolicy::default(),
+    })?;
+    let lease_lookup = InMemoryHostIpcLeaseLookup::single(HostIpcLeaseBinding::new(
+        spec.lease_id.clone(),
+        spec.tenant_id.clone(),
+        spec.operation_id.clone(),
+        spec.step_id.clone(),
+        spec.target_id.clone(),
+        spec.executor_id.clone(),
+        spec.lease_window,
+    )?);
+    let wall_clock = FixedHostIpcClock::new(BASE_NOW_UNIX, 5);
+    let auth_ctx = HostIpcAuthContext {
+        local_target_id: &spec.target_id,
+        local_adapter_host_id: "adapter-01",
+        lease_lookup: &lease_lookup,
+        clock_provider: &wall_clock,
+        trusted_max_lease_duration_secs: MAX_EXECUTION_LEASE_DURATION_SECS,
+        crypto_profile: CryptoProfile::HybridDefenseInDepth,
+        expected_suite: suite,
+        profile_epoch: 0,
+        profile_selection: None,
+        profile_exception: None,
+        expected_trust_root: None,
+        observed_assurance_label: None,
+        trusted_keys: &ipc_trusted,
+        signature_verifier: &TestVerifier,
+    };
+    let verifier_ok = StubWorkItemVerifier {
+        spec: spec.clone(),
+        verify_now_unix: BASE_NOW_UNIX,
+        fail: false,
+    };
+    let rev_ok = WorkItemStepReverifier::new(&verifier_ok, &wall_clock);
+    let mut replay = HostIpcReplayGuard::new();
+    let mut backend = RecordingBackend::ok(
+        HostStepOutcome::Applied,
+        Sha512Digest::from_bytes([0x22; 64]),
+        None,
+    );
+    let malformed_frame = encode_frame(&JsonValue::String(String::from("not-a-request-object")))?;
+
+    // 0. Unauthorized peers are rejected before any read or denial-frame write, even with
+    //    `fail_write = true`, so `secondary_denial_write_failures` stays 0.
+    {
+        let mut conn = MockServerConnection::new(unauthorized_peer, malformed_frame.clone());
+        conn.fail_write = true;
+        let mut audit = InMemoryHostAuditSink::new();
+        assert!(matches!(
+            server.handle_connection(
+                &mut conn,
+                &FixedMonoClock(1_000),
+                &auth_ctx,
+                &mut replay,
+                &rev_ok,
+                &mut backend,
+                &CryptoEvidenceHasher,
+                &mut audit,
+            ),
+            Err(HostError::UnauthorizedPeer)
+        ));
+        assert!(conn.closed);
+        assert!(conn.written_frames.is_empty());
+        assert_eq!(
+            server.secondary_failure_stats(),
+            HostSecondaryFailureStats::default()
+        );
+    }
+
+    // --- Site 1: Concurrency saturation denial ---
+    {
+        let _permit = server.connection_limiter().try_acquire()?;
+
+        // 1a. Audit failure only (denial frame write succeeds): returns AuditFailure,
+        //     counter remains 0, denial frame is written, connection closed.
+        let mut conn_audit_only = MockServerConnection::new(peer.clone(), Vec::new());
+        let mut sink_fail = SelectiveFailingSink {
+            fail_on: |e| matches!(e, HostAuditEvent::RequestDenied { .. }),
+            recorded: Vec::new(),
+        };
+        assert!(matches!(
+            server.handle_connection(
+                &mut conn_audit_only,
+                &FixedMonoClock(1_000),
+                &auth_ctx,
+                &mut replay,
+                &rev_ok,
+                &mut backend,
+                &CryptoEvidenceHasher,
+                &mut sink_fail,
+            ),
+            Err(HostError::AuditFailure(_))
+        ));
+        assert!(conn_audit_only.closed);
+        assert_eq!(conn_audit_only.written_frames.len(), 1);
+        assert_eq!(sink_fail.recorded.len(), 1);
+        assert_eq!(
+            server.secondary_failure_stats(),
+            HostSecondaryFailureStats {
+                secondary_audit_failures: 0,
+                secondary_response_write_failures: 0,
+                secondary_denial_write_failures: 0,
+            }
+        );
+
+        // 1b. Write failure only (audit succeeds): returns ConcurrencyLimitExceeded,
+        //     protected RequestDenied audit event recorded, counter increments to 1.
+        let mut conn_write_only = MockServerConnection::new(peer.clone(), Vec::new());
+        conn_write_only.fail_write = true;
+        let mut audit_ok = InMemoryHostAuditSink::new();
+        assert_eq!(
+            server.handle_connection(
+                &mut conn_write_only,
+                &FixedMonoClock(1_000),
+                &auth_ctx,
+                &mut replay,
+                &rev_ok,
+                &mut backend,
+                &CryptoEvidenceHasher,
+                &mut audit_ok,
+            ),
+            Err(HostError::ConcurrencyLimitExceeded)
+        );
+        assert!(conn_write_only.closed);
+        assert!(conn_write_only.written_frames.is_empty());
+        assert_eq!(audit_ok.events().len(), 1);
+        assert!(matches!(
+            audit_ok.events()[0],
+            HostAuditEvent::RequestDenied { .. }
+        ));
+        assert_eq!(
+            server.secondary_failure_stats(),
+            HostSecondaryFailureStats {
+                secondary_audit_failures: 0,
+                secondary_response_write_failures: 0,
+                secondary_denial_write_failures: 1,
+            }
+        );
+
+        // 1c. Combined audit + write failure: primary AuditFailure preserved AND counter increments to 2.
+        let mut conn_both = MockServerConnection::new(peer.clone(), Vec::new());
+        conn_both.fail_write = true;
+        let mut sink_fail_both = SelectiveFailingSink {
+            fail_on: |e| matches!(e, HostAuditEvent::RequestDenied { .. }),
+            recorded: Vec::new(),
+        };
+        assert!(matches!(
+            server.handle_connection(
+                &mut conn_both,
+                &FixedMonoClock(1_000),
+                &auth_ctx,
+                &mut replay,
+                &rev_ok,
+                &mut backend,
+                &CryptoEvidenceHasher,
+                &mut sink_fail_both,
+            ),
+            Err(HostError::AuditFailure(_))
+        ));
+        assert!(conn_both.closed);
+        assert_eq!(sink_fail_both.recorded.len(), 1);
+        assert_eq!(
+            server.secondary_failure_stats(),
+            HostSecondaryFailureStats {
+                secondary_audit_failures: 0,
+                secondary_response_write_failures: 0,
+                secondary_denial_write_failures: 2,
+            }
+        );
+    }
+
+    // 1d. Saturation with send_error_frame_on_post_acl_denial = false never attempts a write.
+    {
+        let _permit = server_no_denial_frame.connection_limiter().try_acquire()?;
+        let mut conn = MockServerConnection::new(peer.clone(), Vec::new());
+        conn.fail_write = true;
+        let mut audit = InMemoryHostAuditSink::new();
+        assert_eq!(
+            server_no_denial_frame.handle_connection(
+                &mut conn,
+                &FixedMonoClock(1_000),
+                &auth_ctx,
+                &mut replay,
+                &rev_ok,
+                &mut backend,
+                &CryptoEvidenceHasher,
+                &mut audit,
+            ),
+            Err(HostError::ConcurrencyLimitExceeded)
+        );
+        assert!(conn.closed);
+        assert_eq!(
+            server_no_denial_frame.secondary_failure_stats(),
+            HostSecondaryFailureStats::default()
+        );
+    }
+
+    // --- Site 2: Post-ACL admission/authorization refusal ---
+    // 2a. Audit failure only (denial frame write succeeds): returns AuditFailure,
+    //     counter remains at 2, denial frame is written, connection closed.
+    {
+        let mut conn_audit_only = MockServerConnection::new(peer.clone(), malformed_frame.clone());
+        let mut sink_fail = SelectiveFailingSink {
+            fail_on: |e| matches!(e, HostAuditEvent::RequestDenied { .. }),
+            recorded: Vec::new(),
+        };
+        assert!(matches!(
+            server.handle_connection(
+                &mut conn_audit_only,
+                &FixedMonoClock(1_000),
+                &auth_ctx,
+                &mut replay,
+                &rev_ok,
+                &mut backend,
+                &CryptoEvidenceHasher,
+                &mut sink_fail,
+            ),
+            Err(HostError::AuditFailure(_))
+        ));
+        assert!(conn_audit_only.closed);
+        assert_eq!(conn_audit_only.written_frames.len(), 1);
+        assert_eq!(sink_fail.recorded.len(), 1);
+        assert_eq!(
+            server.secondary_failure_stats(),
+            HostSecondaryFailureStats {
+                secondary_audit_failures: 0,
+                secondary_response_write_failures: 0,
+                secondary_denial_write_failures: 2,
+            }
+        );
+    }
+
+    // 2b. Write failure only (audit succeeds): returns Execution error, protected
+    //     RequestDenied audit event recorded, counter increments to 3.
+    {
+        let mut conn_write_only = MockServerConnection::new(peer.clone(), malformed_frame.clone());
+        conn_write_only.fail_write = true;
+        let mut audit_ok = InMemoryHostAuditSink::new();
+        assert!(matches!(
+            server.handle_connection(
+                &mut conn_write_only,
+                &FixedMonoClock(1_000),
+                &auth_ctx,
+                &mut replay,
+                &rev_ok,
+                &mut backend,
+                &CryptoEvidenceHasher,
+                &mut audit_ok,
+            ),
+            Err(HostError::Execution(_))
+        ));
+        assert!(conn_write_only.closed);
+        assert!(conn_write_only.written_frames.is_empty());
+        assert_eq!(audit_ok.events().len(), 1);
+        assert!(matches!(
+            audit_ok.events()[0],
+            HostAuditEvent::RequestDenied { .. }
+        ));
+        assert_eq!(
+            server.secondary_failure_stats(),
+            HostSecondaryFailureStats {
+                secondary_audit_failures: 0,
+                secondary_response_write_failures: 0,
+                secondary_denial_write_failures: 3,
+            }
+        );
+    }
+
+    // 2c. Combined audit + write failure: primary AuditFailure preserved AND counter increments to 4.
+    {
+        let mut conn_both = MockServerConnection::new(peer.clone(), malformed_frame.clone());
+        conn_both.fail_write = true;
+        let mut sink_fail_both = SelectiveFailingSink {
+            fail_on: |e| matches!(e, HostAuditEvent::RequestDenied { .. }),
+            recorded: Vec::new(),
+        };
+        assert!(matches!(
+            server.handle_connection(
+                &mut conn_both,
+                &FixedMonoClock(1_000),
+                &auth_ctx,
+                &mut replay,
+                &rev_ok,
+                &mut backend,
+                &CryptoEvidenceHasher,
+                &mut sink_fail_both,
+            ),
+            Err(HostError::AuditFailure(_))
+        ));
+        assert!(conn_both.closed);
+        assert_eq!(sink_fail_both.recorded.len(), 1);
+        assert_eq!(
+            server.secondary_failure_stats(),
+            HostSecondaryFailureStats {
+                secondary_audit_failures: 0,
+                secondary_response_write_failures: 0,
+                secondary_denial_write_failures: 4,
+            }
+        );
+    }
+
+    // 2d. Post-ACL refusal with send_error_frame_on_post_acl_denial = false never attempts a write.
+    {
+        let mut conn = MockServerConnection::new(peer, malformed_frame);
+        conn.fail_write = true;
+        let mut audit = InMemoryHostAuditSink::new();
+        assert!(matches!(
+            server_no_denial_frame.handle_connection(
+                &mut conn,
+                &FixedMonoClock(1_000),
+                &auth_ctx,
+                &mut replay,
+                &rev_ok,
+                &mut backend,
+                &CryptoEvidenceHasher,
+                &mut audit,
+            ),
+            Err(HostError::Execution(_))
+        ));
+        assert!(conn.closed);
+        assert_eq!(
+            server_no_denial_frame.secondary_failure_stats(),
+            HostSecondaryFailureStats::default()
+        );
+    }
+
+    assert_eq!(backend.calls, 0);
     Ok(())
 }
 
