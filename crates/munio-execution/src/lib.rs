@@ -90,6 +90,6 @@ pub use work_item::{
     DeliverySealedPayloadRefs, HOST_STEP_COMMITMENT_KEY, MAX_SEALED_PAYLOADS,
     QuorumAuthorizationBundle, SafetyGateVerdict, SignedAuthorizationBounds,
     VerifiedConnectorTargetBinding, VerifiedPlanAction, VerifiedSealedEnvelopeRefs,
-    VerifiedWorkItem, WorkItem, WorkItemOrigin, WorkItemPayload, WorkItemVerificationContext,
-    ZeroizingSealedPlan, encode_delivery_binding_subject, verify_work_item,
+    VerifiedWorkItem, WorkItem, WorkItemPayload, WorkItemVerificationContext, ZeroizingSealedPlan,
+    encode_delivery_binding_subject, verify_work_item,
 };

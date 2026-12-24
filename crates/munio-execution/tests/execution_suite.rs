@@ -107,7 +107,7 @@ use munio_execution::work_item::{
     CONNECTOR_TARGET_BINDING_KEY, DELIVERY_BINDING_SCHEMA_VERSION, DELIVERY_BINDING_SUBJECT_TYPE,
     DeliverySealedPayloadRefs, HOST_STEP_COMMITMENT_KEY, MAX_SEALED_PAYLOADS,
     QuorumAuthorizationBundle, SafetyGateVerdict, VerifiedConnectorTargetBinding,
-    VerifiedSealedEnvelopeRefs, VerifiedWorkItem, WorkItem, WorkItemOrigin, WorkItemPayload,
+    VerifiedSealedEnvelopeRefs, VerifiedWorkItem, WorkItem, WorkItemPayload,
     WorkItemVerificationContext, ZeroizingSealedPlan, encode_delivery_binding_subject,
     verify_work_item,
 };
@@ -225,7 +225,6 @@ fn register_non_destructive_op_auth(
         step_id: String::from(step_id),
         target_id: String::from(target_id),
         impact_class: ImpactClass::Observe,
-        origin: WorkItemOrigin::Current,
         payload: WorkItemPayload::Clear {
             compiled_plan: plan,
         },
@@ -6716,7 +6715,6 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
                 step_id: String::from("s-1"),
                 target_id: String::from("host-01"),
                 impact_class: ImpactClass::Destructive,
-                origin: WorkItemOrigin::Current,
                 payload: WorkItemPayload::Clear {
                     compiled_plan: orch_plan.clone(),
                 },
@@ -6960,7 +6958,6 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
         step_id: String::from("s-1"),
         target_id: String::from("host-01"),
         impact_class: ImpactClass::Observe,
-        origin: WorkItemOrigin::Current,
         payload: WorkItemPayload::Clear {
             compiled_plan: observe_plan,
         },
@@ -7514,7 +7511,6 @@ fn bound_credential_agentless_orchestration_and_connector_registry() -> TestResu
             step_id: String::from("s-1"),
             target_id: String::from("host-02"),
             impact_class: ImpactClass::Observe,
-            origin: WorkItemOrigin::Current,
             payload: WorkItemPayload::Clear {
                 compiled_plan: plan_h2,
             },
@@ -8610,7 +8606,6 @@ fn work_item_verification_clear_sealed_and_real_hardware_quorum() -> TestResult 
         step_id: String::from("s-01"),
         target_id: String::from("host:srv-01"),
         impact_class: ImpactClass::Observe,
-        origin: WorkItemOrigin::Current,
         payload: WorkItemPayload::Clear {
             compiled_plan: observe_plan.clone(),
         },
@@ -8731,15 +8726,6 @@ fn work_item_verification_clear_sealed_and_real_hardware_quorum() -> TestResult 
     assert!(matches!(
         verify_work_item(&downclass_clear, &base_ctx),
         Err(ExecutionError::AuthDenied(_))
-    ));
-
-    // Legacy archival origin refused (exit 8).
-    let mut legacy = base_item.clone();
-    legacy.origin = WorkItemOrigin::LegacyPlanAuthorizationEnvelope;
-    let err = verify_work_item(&legacy, &base_ctx);
-    assert!(matches!(
-        err,
-        Err(ExecutionError::CryptoProfileUnavailable { .. })
     ));
 
     // Identifier & lease binding validations.
@@ -9724,7 +9710,6 @@ fn plan_action_projection_and_atomic_permit_consumption() -> TestResult {
             step_id: String::from(step_id),
             target_id: String::from(target_id),
             impact_class: impact,
-            origin: WorkItemOrigin::Current,
             payload: WorkItemPayload::Clear {
                 compiled_plan: multi_plan.clone(),
             },
@@ -10333,7 +10318,6 @@ fn agentless_post_acquire_toctou_and_auth_bounds_enforcement() -> TestResult {
             step_id: String::from("s-1"),
             target_id: String::from("host-01"),
             impact_class: ImpactClass::Destructive,
-            origin: WorkItemOrigin::Current,
             payload: WorkItemPayload::Sealed {
                 sealed_plan_ref: Box::new(plan_ref.clone()),
                 sealed_payloads: vec![secret_ref.clone()],
@@ -10765,7 +10749,6 @@ fn sealed_delivery_binding_and_agent_hello_negative_hardening() -> TestResult {
         step_id: String::from("s-01"),
         target_id: String::from("host:srv-01"),
         impact_class: ImpactClass::Observe,
-        origin: WorkItemOrigin::Current,
         payload: WorkItemPayload::Sealed {
             sealed_plan_ref: Box::new(plan_ref.clone()),
             sealed_payloads: vec![sec_a.clone(), sec_b.clone()],
@@ -11791,7 +11774,6 @@ fn hardening_edge_paths_and_accessor_contracts() -> TestResult {
                 step_id: String::from("s-obs"),
                 target_id: String::from("host:edge"),
                 impact_class: impact,
-                origin: WorkItemOrigin::Current,
                 payload: WorkItemPayload::Clear {
                     compiled_plan: plan,
                 },
@@ -11934,7 +11916,6 @@ fn hardening_edge_paths_and_accessor_contracts() -> TestResult {
         step_id: String::from("s-obs"),
         target_id: String::from("host:edge"),
         impact_class: ImpactClass::Observe,
-        origin: WorkItemOrigin::Current,
         payload: WorkItemPayload::Sealed {
             sealed_plan_ref: Box::new(good_plan_ref.clone()),
             sealed_payloads: vec![good_payload_ref],
@@ -12263,7 +12244,6 @@ fn reconciliation_witness_and_single_finalization_latch() -> TestResult {
         step_id: String::from("s-1"),
         target_id: String::from("host-rec"),
         impact_class,
-        origin: WorkItemOrigin::Current,
         payload: WorkItemPayload::Clear {
             compiled_plan: plan,
         },
@@ -13162,7 +13142,6 @@ fn operation_scoped_quorum_reuse_commit_fault_recovery_and_epoch_floors() -> Tes
             step_id: String::from(step_id),
             target_id: String::from("host-m1"),
             impact_class,
-            origin: WorkItemOrigin::Current,
             payload: WorkItemPayload::Clear {
                 compiled_plan: plan.clone(),
             },
@@ -13618,7 +13597,6 @@ fn operation_scoped_quorum_reuse_commit_fault_recovery_and_epoch_floors() -> Tes
         step_id: String::from("s-bounds"),
         target_id: String::from("host-m1"),
         impact_class: ImpactClass::Observe,
-        origin: WorkItemOrigin::Current,
         payload: WorkItemPayload::Clear {
             compiled_plan: bounds_plan,
         },
@@ -13730,7 +13708,6 @@ fn post_acquire_negotiated_properties_and_agent_challenge_replay() -> TestResult
                 step_id: String::from("s-pa"),
                 target_id: String::from("host-pa"),
                 impact_class: ImpactClass::Observe,
-                origin: WorkItemOrigin::Current,
                 payload: WorkItemPayload::Clear {
                     compiled_plan: target_plan.clone(),
                 },
@@ -14843,7 +14820,6 @@ fn destructive_effect_guard_blocks_fresh_lease_until_reconciled_and_blocks_irrev
                 step_id: String::from("s-dg"),
                 target_id: String::from("host-dg"),
                 impact_class: ImpactClass::Destructive,
-                origin: WorkItemOrigin::Current,
                 payload: WorkItemPayload::Clear {
                     compiled_plan: plan.clone(),
                 },
@@ -15391,7 +15367,6 @@ fn rehydrate_authenticates_snapshot_classification_reconciliation_evidence_and_d
         step_id: String::from("s-rh"),
         target_id: String::from("host-rh"),
         impact_class: ImpactClass::Destructive,
-        origin: WorkItemOrigin::Current,
         payload: WorkItemPayload::Clear {
             compiled_plan: plan,
         },
@@ -15695,7 +15670,6 @@ fn delivery_binding_and_host_ipc_subjects_are_strictly_domain_separated() -> Tes
         step_id: String::from("s-ds"),
         target_id: String::from("host-ds"),
         impact_class: ImpactClass::Observe,
-        origin: WorkItemOrigin::Current,
         payload: WorkItemPayload::Clear {
             compiled_plan: plan,
         },
@@ -16161,7 +16135,6 @@ fn ledger_and_runtime_durable_guard_exhaustive_edge_cases() -> Result<(), Box<dy
                 step_id: String::from("s-edge-d"),
                 target_id: String::from("host-edge"),
                 impact_class: ImpactClass::Destructive,
-                origin: WorkItemOrigin::Current,
                 payload: WorkItemPayload::Clear {
                     compiled_plan: plan_d_obj.clone(),
                 },
@@ -16245,7 +16218,6 @@ fn ledger_and_runtime_durable_guard_exhaustive_edge_cases() -> Result<(), Box<dy
         step_id: String::from("s-edge-nd"),
         target_id: String::from("host-edge"),
         impact_class: ImpactClass::Observe,
-        origin: WorkItemOrigin::Current,
         payload: WorkItemPayload::Clear {
             compiled_plan: plan_nd_obj.clone(),
         },
@@ -17201,7 +17173,6 @@ fn make_destructive_work_item_fixture_with_binding(
         step_id: String::from(step_id),
         target_id: String::from(target_id),
         impact_class: ImpactClass::Destructive,
-        origin: WorkItemOrigin::Current,
         payload: WorkItemPayload::Clear {
             compiled_plan: plan,
         },
@@ -19044,7 +19015,6 @@ fn agentless_runtime_permit_field_mismatches_and_prestart_abort_recovery() -> Te
             step_id: String::from(step_id),
             target_id: String::from(target_id),
             impact_class: impact,
-            origin: WorkItemOrigin::Current,
             payload: WorkItemPayload::Clear {
                 compiled_plan: plan,
             },
@@ -19272,7 +19242,6 @@ fn agentless_runtime_permit_field_mismatches_and_prestart_abort_recovery() -> Te
         step_id: String::from("s-ag"),
         target_id: String::from("host:ag-01"),
         impact_class: ImpactClass::Observe,
-        origin: WorkItemOrigin::Current,
         payload: WorkItemPayload::Clear {
             compiled_plan: obs_plan.clone(),
         },
@@ -19385,7 +19354,6 @@ fn agentless_runtime_permit_field_mismatches_and_prestart_abort_recovery() -> Te
         step_id: String::from("s-ag"),
         target_id: String::from("host:ag-01"),
         impact_class: ImpactClass::Destructive,
-        origin: WorkItemOrigin::Current,
         payload: WorkItemPayload::Clear {
             compiled_plan: obs_plan,
         },
@@ -23185,7 +23153,6 @@ fn agent_registration_epoch_bounds_and_lease_cap_clamping() -> TestResult {
         step_id: String::from("s-cap"),
         target_id: String::from("host:cap-01"),
         impact_class: ImpactClass::Observe,
-        origin: WorkItemOrigin::Current,
         payload: WorkItemPayload::Clear {
             compiled_plan: plan,
         },
@@ -24477,7 +24444,6 @@ fn connector_target_binding_and_sealed_plan_redaction_invariants() -> TestResult
                 },
                 lease,
                 required_capabilities: caps.clone(),
-                origin: WorkItemOrigin::Current,
                 delivery_envelope: delivery_sig,
             };
             let ctx = WorkItemVerificationContext {
@@ -28245,7 +28211,6 @@ fn runtime_progress_watermark_durable_reboot_checkpoint_and_history_cap() -> Tes
         step_id: String::from("s-1"),
         target_id: String::from("host-01"),
         impact_class: ImpactClass::Observe,
-        origin: WorkItemOrigin::Current,
         payload: WorkItemPayload::Clear {
             compiled_plan: plan,
         },
@@ -28627,7 +28592,6 @@ fn agentless_post_execution_and_post_verification_horizon_and_isolated_mismatche
                 step_id: String::from("s-1"),
                 target_id: String::from("host-01"),
                 impact_class: ImpactClass::Observe,
-                origin: WorkItemOrigin::Current,
                 payload: WorkItemPayload::Clear {
                     compiled_plan: plan.clone(),
                 },
@@ -28979,7 +28943,6 @@ fn agentless_post_execution_and_post_verification_horizon_and_isolated_mismatche
             step_id: String::from("s-other-only"),
             target_id: String::from("host-01"),
             impact_class: ImpactClass::Observe,
-            origin: WorkItemOrigin::Current,
             payload: WorkItemPayload::Clear {
                 compiled_plan: plan_other_step,
             },
@@ -30153,7 +30116,6 @@ fn runtime_rehydrate_and_reboot_ledger_fault_paths() -> TestResult {
         step_id: String::from("s-1"),
         target_id: String::from("host-rf-01"),
         impact_class: ImpactClass::Observe,
-        origin: WorkItemOrigin::Current,
         payload: WorkItemPayload::Clear {
             compiled_plan: plan_rf3,
         },
@@ -30437,7 +30399,6 @@ fn durable_runtime_transitions_receipts_and_atomic_reconciliation_invariants() -
                 step_id: String::from("s-dur"),
                 target_id: String::from("host-dur-01"),
                 impact_class: ImpactClass::Destructive,
-                origin: WorkItemOrigin::Current,
                 payload: WorkItemPayload::Clear {
                     compiled_plan: plan,
                 },
@@ -30773,7 +30734,6 @@ fn durable_runtime_transitions_receipts_and_atomic_reconciliation_invariants() -
             step_id: String::from("s-dur"),
             target_id: String::from("host-dur-01"),
             impact_class: ImpactClass::Observe,
-            origin: WorkItemOrigin::Current,
             payload: WorkItemPayload::Clear {
                 compiled_plan: plan_rb,
             },
@@ -32064,7 +32024,6 @@ fn transport_exception_store_cas_host_ipc_and_verifier_hardening_invariants() ->
             step_id: String::from("s-post"),
             target_id: String::from("host-kex-01"),
             impact_class: ImpactClass::Observe,
-            origin: WorkItemOrigin::Current,
             payload: WorkItemPayload::Clear {
                 compiled_plan: plan_post.clone(),
             },
@@ -33396,7 +33355,6 @@ fn hardening_rehydrate_lease_ipc_and_verifier_bindings() -> TestResult {
                 step_id: String::from("s-iv-1"),
                 target_id: String::from("host-iv-01"),
                 impact_class: ImpactClass::Observe,
-                origin: WorkItemOrigin::Current,
                 payload: WorkItemPayload::Clear {
                     compiled_plan: compiled.clone(),
                 },
@@ -33781,7 +33739,6 @@ fn non_destructive_reconciliation_isolated_per_lease_and_attempt() -> TestResult
             step_id: String::from("s-nd-iso"),
             target_id: String::from("host-nd-iso"),
             impact_class: ImpactClass::Observe,
-            origin: WorkItemOrigin::Current,
             payload: WorkItemPayload::Clear {
                 compiled_plan: plan.clone(),
             },
@@ -34020,7 +33977,6 @@ fn public_runtime_verification_guards_and_receipt_digest_binding() -> TestResult
         step_id: String::from("s-vguard"),
         target_id: String::from("host-vguard"),
         impact_class: ImpactClass::Observe,
-        origin: WorkItemOrigin::Current,
         payload: WorkItemPayload::Clear {
             compiled_plan: plan,
         },
@@ -34365,7 +34321,6 @@ fn redacted_debug_output_and_canonical_tls_exception_groups() -> TestResult {
         step_id: String::from("act-secret-action"),
         target_id: String::from("tgt-secret-host"),
         impact_class: ImpactClass::Observe,
-        origin: WorkItemOrigin::Current,
         payload: WorkItemPayload::Clear {
             compiled_plan: plan,
         },
@@ -34742,7 +34697,6 @@ fn runtime_progress_watermark_history_digest_tampering_and_cas_guard() -> TestRe
         step_id: String::from("s-wm"),
         target_id: String::from("host-wm"),
         impact_class: ImpactClass::Observe,
-        origin: WorkItemOrigin::Current,
         payload: WorkItemPayload::Clear {
             compiled_plan: plan,
         },
@@ -35112,7 +35066,6 @@ fn rehydrate_non_destructive_reconciliation_and_direct_ledger_guards() -> TestRe
         step_id: String::from("s-nd-rehyd"),
         target_id: String::from("host-nd-rehyd"),
         impact_class: ImpactClass::Observe,
-        origin: WorkItemOrigin::Current,
         payload: WorkItemPayload::Clear {
             compiled_plan: plan,
         },
@@ -36362,7 +36315,6 @@ fn exception_epoch_floors_and_independent_verifier_domain_isolation() -> TestRes
             step_id: String::from("s-ep"),
             target_id: String::from("host-epoch-01"),
             impact_class: ImpactClass::Observe,
-            origin: WorkItemOrigin::Current,
             payload: WorkItemPayload::Clear {
                 compiled_plan: plan.clone(),
             },
@@ -38391,7 +38343,6 @@ fn durable_reboot_resume_and_poststart_ledger_fault_containment() -> TestResult 
             step_id: String::from("s-reb"),
             target_id: String::from("host-reb-01"),
             impact_class: ImpactClass::Observe,
-            origin: WorkItemOrigin::Current,
             payload: WorkItemPayload::Sealed {
                 sealed_plan_ref: Box::new(p_ref.clone()),
                 sealed_payloads: s_refs.to_vec(),
@@ -39820,7 +39771,6 @@ fn security_hardening_regression_invariants() -> TestResult {
             step_id: String::from("s-epoch"),
             target_id: String::from("host-epoch-01"),
             impact_class: ImpactClass::Observe,
-            origin: WorkItemOrigin::Current,
             payload: WorkItemPayload::Clear {
                 compiled_plan: epoch_plan.clone(),
             },
@@ -40050,7 +40000,6 @@ fn security_hardening_regression_invariants() -> TestResult {
         step_id: String::from("s-hi-nd"),
         target_id: String::from("host-hi-01"),
         impact_class: ImpactClass::DisruptiveChange,
-        origin: WorkItemOrigin::Current,
         payload: WorkItemPayload::Clear {
             compiled_plan: hi_plan.clone(),
         },
@@ -40185,7 +40134,6 @@ fn security_hardening_regression_invariants() -> TestResult {
         step_id: String::from("s-hi-nd"),
         target_id: String::from("host-hi-01"),
         impact_class: ImpactClass::DisruptiveChange,
-        origin: WorkItemOrigin::Current,
         payload: WorkItemPayload::Clear {
             compiled_plan: hi_plan,
         },
@@ -40306,7 +40254,6 @@ fn host_step_commitment_canonical_computation_and_work_item_projection() -> Test
                 step_id: String::from("step-commit-01"),
                 target_id: String::from("host-commit-01"),
                 impact_class: ImpactClass::Observe,
-                origin: WorkItemOrigin::Current,
                 payload: WorkItemPayload::Clear {
                     compiled_plan: plan,
                 },

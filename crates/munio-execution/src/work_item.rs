@@ -1014,16 +1014,6 @@ pub fn encode_delivery_binding_subject(
     Ok(canonical.into_bytes())
 }
 
-/// Origin discriminator rejecting archival-only authorization records at execution time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum WorkItemOrigin {
-    /// Current work-item delivery envelope admitted for verification.
-    Current,
-    /// Legacy archival `plan_authorization_envelope` permitted for audit playback only and
-    /// unconditionally rejected for live execution (exit 8).
-    LegacyPlanAuthorizationEnvelope,
-}
-
 /// Decrypted canonical compiled plan buffer for sealed work items that redacts plaintext in
 /// [`fmt::Debug`] output and overwrites its canonical JSON bytes (including allocated spare
 /// capacity) with zeros on [`Drop`].
@@ -1258,8 +1248,6 @@ pub struct WorkItem {
     pub target_id: String,
     /// Step impact classification.
     pub impact_class: ImpactClass,
-    /// Origin record class (legacy archival records are refused).
-    pub origin: WorkItemOrigin,
     /// Mutually exclusive clear or sealed payload carrier.
     pub payload: WorkItemPayload,
     /// Bound execution lease.
@@ -2220,25 +2208,24 @@ fn project_verified_plan_actions(
 /// Independently verify a [`WorkItem`] prior to staging or executing any step.
 ///
 /// Enforces fail-closed:
-/// 1. rejection of archival [`WorkItemOrigin::LegacyPlanAuthorizationEnvelope`] (exit 8);
-/// 2. non-nil tenant, canonical operation/step/target/executor/capability identifiers, and exact
+/// 1. non-nil tenant, canonical operation/step/target/executor/capability identifiers, and exact
 ///    lease binding (including `item.lease.executor_id() == ctx.local_executor_id`);
-/// 3. safety gate verdict (`Blocked` / `SafetyUnknown` halt before execution);
-/// 4. clear/sealed `oneOf` payload validation, tenant/plan-digest binding, and mandatory
+/// 2. safety gate verdict (`Blocked` / `SafetyUnknown` halt before execution);
+/// 3. clear/sealed `oneOf` payload validation, tenant/plan-digest binding, and mandatory
 ///    authenticated canonical `CompiledPlan` presence (for both `Clear` and `Sealed`);
-/// 5. independent derivation of the minimum impact class from the canonical plan via
+/// 4. independent derivation of the minimum impact class from the canonical plan via
 ///    `ctx.impact_classifier`, rejecting any understated `item.impact_class`, plus exact single
 ///    matching `(action_id == item.step_id, target == item.target_id)` projection;
-/// 6. exact binding of `delivery_envelope.canonical_subject` and `subject_sha512` to
+/// 5. exact binding of `delivery_envelope.canonical_subject` and `subject_sha512` to
 ///    [`encode_delivery_binding_subject`] (binding `tenant_id`, `operation_id`, `step_id`,
 ///    `target_id`, `plan_digest`, all `lease` fields, `required_capabilities`, and ordered
 ///    sealed-envelope references), followed by strict AND-verification via
 ///    [`verify_cosignature_envelope_with_policy`] in [`SignatureDomain::Delivery`];
-/// 7. executor capability coverage;
-/// 8. independent tenant hardware quorum via [`verify_quorum`] whenever
+/// 6. executor capability coverage;
+/// 7. independent tenant hardware quorum via [`verify_quorum`] whenever
 ///    `effective_impact.requires_tenant_quorum()` (or when a quorum bundle is explicitly provided);
 ///    and
-/// 9. conservative enforcement of retained signed authorization bounds (plan execution window
+/// 8. conservative enforcement of retained signed authorization bounds (plan execution window
 ///    intersected with verified quorum window), execution lease window, clock-uncertainty, offline
 ///    budget, strict-stop, and clamped external horizon.
 ///
@@ -2249,12 +2236,6 @@ pub fn verify_work_item(
     item: &WorkItem,
     ctx: &WorkItemVerificationContext<'_>,
 ) -> Result<VerifiedWorkItem, ExecutionError> {
-    if matches!(item.origin, WorkItemOrigin::LegacyPlanAuthorizationEnvelope) {
-        return Err(ExecutionError::CryptoProfileUnavailable {
-            limit_id: None,
-            reason: "legacy plan_authorization_envelope is archival only and refused for execution",
-        });
-    }
     if item.tenant_id.is_nil() {
         return Err(ExecutionError::Validation(
             "work item tenant_id must not be the nil UUID",

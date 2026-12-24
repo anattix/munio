@@ -39,6 +39,11 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   consumed `(tenant_id, ceremony_id, subject_digest)` tuple alongside their independent ceremony
   and subject uniqueness indexes and return `Ok(true)` only when the exact triple was consumed.
 
+### Removed
+- Removed the pre-release `WorkItemOrigin` enum and `WorkItem::origin` field from
+  `munio-execution` (along with the `LegacyPlanAuthorizationEnvelope` verification branch), keeping
+  `WorkItem` scoped strictly to the current execution delivery envelope.
+
 ### Fixed
 - Added thirteen bounded Kani formal verification harnesses for `munio-trust-anchor::codec`
   canonical wire framing, extended the `--all-features` Unix cross-target checks for

@@ -61,8 +61,8 @@ use munio_execution::host_ipc::{
 };
 use munio_execution::work_item::{
     HOST_STEP_COMMITMENT_KEY, QuorumAuthorizationBundle, SafetyGateVerdict, VerifiedWorkItem,
-    WorkItem, WorkItemOrigin, WorkItemPayload, WorkItemVerificationContext,
-    encode_delivery_binding_subject, verify_work_item,
+    WorkItem, WorkItemPayload, WorkItemVerificationContext, encode_delivery_binding_subject,
+    verify_work_item,
 };
 use munio_host::{
     ApplyPolicySettingCommand, DEFAULT_IN_MEMORY_AUDIT_SINK_CAPACITY,
@@ -789,7 +789,6 @@ fn build_verified_work_item(
         step_id: spec.step_id.clone(),
         target_id: spec.target_id.clone(),
         impact_class: impact,
-        origin: WorkItemOrigin::Current,
         payload: WorkItemPayload::Clear {
             compiled_plan: plan,
         },
