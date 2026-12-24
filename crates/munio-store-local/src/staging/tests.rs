@@ -1469,7 +1469,13 @@ fn pinned_dir_sync_uses_pinned_handle_and_handles_post_pin_replacement()
 
     fs::write(root.join(".tmp.nofollow-probe-target.42.1"), b"")?;
     fault_injection::reset_counts();
-    assert_eq!(reclaim_orphan_init_artifacts_verified(&root, &root_id)?, 1);
+    assert_eq!(
+        reclaim_orphan_init_artifacts_verified(&root, &root_id)?,
+        ReclaimOutcome {
+            reclaimed: 1,
+            completed: true,
+        }
+    );
     assert_eq!(fault_injection::pinned_dir_sync_successes(), 1);
     #[cfg(not(unix))]
     assert_eq!(fault_injection::path_dir_sync_successes(), 0);
@@ -3286,8 +3292,14 @@ fn fd_relative_dir_file_and_lock_guards_fail_closed() -> Result<(), LocalStoreEr
     fs::hard_link(&file_a_path, &hard_tmp)?;
     let sym_tmp = id_dir.join(".tmp.floors.journal.12345.1");
     std::os::unix::fs::symlink(&file_b_path, &sym_tmp)?;
-    let reclaimed = reclaim_orphan_temp_files_verified(&id_dir, &id_dir_id)?;
-    assert_eq!(reclaimed, 0);
+    let outcome = reclaim_orphan_temp_files_verified(&id_dir, &id_dir_id)?;
+    assert_eq!(
+        outcome,
+        ReclaimOutcome {
+            reclaimed: 0,
+            completed: true,
+        }
+    );
     assert!(fs::symlink_metadata(&hard_tmp).is_ok());
     assert!(fs::symlink_metadata(&sym_tmp).is_ok());
 
@@ -4464,7 +4476,13 @@ fn staging_mod_boundary_and_grammar_contracts() -> Result<(), Box<dyn std::error
         fs::hard_link(&orphan_linked, &orphan_alias)?;
         let fake_probe_link = base.join(format!(".tmp.nofollow-probe-link.{pid}.903"));
         fs::write(&fake_probe_link, b"not-a-symlink")?;
-        assert_eq!(reclaim_orphan_init_artifacts_verified(&base, &dir_id)?, 0);
+        assert_eq!(
+            reclaim_orphan_init_artifacts_verified(&base, &dir_id)?,
+            ReclaimOutcome {
+                reclaimed: 0,
+                completed: true,
+            }
+        );
         assert_eq!(fault_injection::dir_sync_successes(), syncs_before_noop);
         assert!(orphan_linked.exists());
         assert!(fake_probe_link.exists());
@@ -4474,7 +4492,13 @@ fn staging_mod_boundary_and_grammar_contracts() -> Result<(), Box<dyn std::error
         fs::write(&orphan_single, b"remove")?;
         let real_probe_link = base.join(format!(".tmp.nofollow-probe-link.{pid}.904"));
         std::os::unix::fs::symlink(&written, &real_probe_link)?;
-        assert_eq!(reclaim_orphan_init_artifacts_verified(&base, &dir_id)?, 2);
+        assert_eq!(
+            reclaim_orphan_init_artifacts_verified(&base, &dir_id)?,
+            ReclaimOutcome {
+                reclaimed: 2,
+                completed: true,
+            }
+        );
         assert_eq!(
             fault_injection::dir_sync_successes(),
             syncs_before_reclaim + 1
@@ -4538,7 +4562,10 @@ fn staging_store_reopens_past_directory_entry_cap_and_reclaims_batches()
     fault_injection::reset_counts();
     assert_eq!(
         reclaim_orphan_init_artifacts_verified(&base, &dir_id)?,
-        RECLAIM_BATCH_SIZE + 3
+        ReclaimOutcome {
+            reclaimed: RECLAIM_BATCH_SIZE + 3,
+            completed: true,
+        }
     );
     assert_eq!(fault_injection::reclaim_passes(), 2);
 
@@ -4686,6 +4713,403 @@ fn unix_symlink_ancestor_marker_and_reopen_errno_classification()
         let _ = fs::remove_dir(&locked_parent_000);
     }
 
+    let _ = fs::remove_dir_all(&base);
+    Ok(())
+}
+
+/// Independently cross-check `APPLE_O_EXEC_FLAG` and Apple ancestor-walk open flags against the
+/// `libc` 0.2.191 platform ABI bindings (`src/unix/bsd/apple/mod.rs`, matching Darwin
+/// `<sys/fcntl.h>` `#define O_EXEC 0x40000000` and `#define O_SEARCH (O_EXEC | O_DIRECTORY)`).
+#[cfg(target_vendor = "apple")]
+#[test]
+fn apple_o_exec_flag_matches_platform_libc_definition() -> Result<(), Box<dyn std::error::Error>> {
+    let libc_o_exec = u32::try_from(libc::O_EXEC)?;
+    let libc_o_search = u32::try_from(libc::O_SEARCH)?;
+    let libc_o_nofollow = u32::try_from(libc::O_NOFOLLOW)?;
+    let libc_o_cloexec = u32::try_from(libc::O_CLOEXEC)?;
+
+    assert_eq!(APPLE_O_EXEC_FLAG, libc_o_exec);
+    assert_eq!(
+        APPLE_O_EXEC_FLAG | rustix::fs::OFlags::DIRECTORY.bits(),
+        libc_o_search
+    );
+    assert_eq!(
+        ancestor_walk_open_flags().bits(),
+        libc_o_search | libc_o_nofollow | libc_o_cloexec
+    );
+    assert_eq!(
+        ancestor_preflight_open_flags().bits(),
+        libc_o_search | libc_o_cloexec
+    );
+    Ok(())
+}
+
+#[test]
+fn orphan_reclamation_enforces_cumulative_work_budget_and_continues_on_retry()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(
+        ReclaimWorkBudget::PRODUCTION,
+        ReclaimWorkBudget {
+            batch_size: RECLAIM_BATCH_SIZE,
+            max_passes: RECLAIM_MAX_PASSES,
+            max_visited_entries: RECLAIM_MAX_VISITED_ENTRIES,
+        }
+    );
+
+    let base = staging_test_dir("reclaim-work-budget");
+    let store = LocalStagingStore::open(&base)?;
+    store.write_atomic("keep.bin", b"ok")?;
+    drop(store);
+
+    // Populate persistent non-orphan entries alongside orphaned temp files.
+    let persistent_count = 8usize;
+    for idx in 0..persistent_count {
+        fs::write(base.join(format!("persist-{idx:03}.bin")), b"p")?;
+    }
+    let dir_id = capture_dir_identity(&base)?;
+    let baseline_entries = read_dir_entry_names_verified(&base, &dir_id)?.len();
+    assert!(baseline_entries > persistent_count);
+
+    // 1. Exact entry-visit boundary with zero orphans:
+    //    - `baseline_entries` completes cleanly in 1 pass (`completed == true`, 0 dir syncs).
+    //    - `baseline_entries - 1` (more persistent entries than the visit budget, zero orphans)
+    //      terminates bounded in 1 pass (`completed == false`, 0 dir syncs) and STILL allows
+    //      `LocalStagingStore::open` to succeed without error.
+    let _guard = fault_injection::arm();
+    fault_injection::reset_counts();
+    fault_injection::set_reclaim_budget_override(Some(ReclaimWorkBudget {
+        batch_size: 2,
+        max_passes: 4,
+        max_visited_entries: baseline_entries,
+    }));
+    let syncs_before_exact = fault_injection::dir_sync_successes();
+    assert_eq!(
+        reclaim_orphan_temp_files_verified(&base, &dir_id)?,
+        ReclaimOutcome {
+            reclaimed: 0,
+            completed: true,
+        }
+    );
+    assert_eq!(fault_injection::reclaim_passes(), 1);
+    assert_eq!(fault_injection::dir_sync_successes(), syncs_before_exact);
+
+    fault_injection::reset_counts();
+    fault_injection::set_reclaim_budget_override(Some(ReclaimWorkBudget {
+        batch_size: 2,
+        max_passes: 4,
+        max_visited_entries: baseline_entries - 1,
+    }));
+    let syncs_before_empty_visit_exhaust = fault_injection::dir_sync_successes();
+    assert_eq!(
+        reclaim_orphan_temp_files_verified(&base, &dir_id)?,
+        ReclaimOutcome {
+            reclaimed: 0,
+            completed: false,
+        }
+    );
+    assert_eq!(fault_injection::reclaim_passes(), 1);
+    assert_eq!(
+        fault_injection::dir_sync_successes(),
+        syncs_before_empty_visit_exhaust
+    );
+    fault_injection::reset_counts();
+    let opened_over_visit_budget = LocalStagingStore::open(&base)?;
+    // 1 init-artifact pass + 1 temp-file pass, both bounded and non-fatal.
+    assert_eq!(fault_injection::reclaim_passes(), 2);
+    assert_eq!(
+        opened_over_visit_budget.read("keep.bin")?,
+        Some(b"ok".to_vec())
+    );
+    drop(opened_over_visit_budget);
+
+    // 2. Zero budget dimensions (`max_passes == 0`, `batch_size == 0`, `max_visited_entries == 0`)
+    //    return a non-fatal incomplete outcome immediately with 0 passes and 0 dir syncs.
+    for zero_budget in [
+        ReclaimWorkBudget {
+            batch_size: 2,
+            max_passes: 0,
+            max_visited_entries: 100,
+        },
+        ReclaimWorkBudget {
+            batch_size: 0,
+            max_passes: 4,
+            max_visited_entries: 100,
+        },
+        ReclaimWorkBudget {
+            batch_size: 2,
+            max_passes: 4,
+            max_visited_entries: 0,
+        },
+    ] {
+        fault_injection::reset_counts();
+        fault_injection::set_reclaim_budget_override(Some(zero_budget));
+        let syncs_before_zero = fault_injection::dir_sync_successes();
+        assert_eq!(
+            reclaim_orphan_temp_files_verified(&base, &dir_id)?,
+            ReclaimOutcome {
+                reclaimed: 0,
+                completed: false,
+            }
+        );
+        assert_eq!(fault_injection::reclaim_passes(), 0);
+        assert_eq!(fault_injection::dir_sync_successes(), syncs_before_zero);
+    }
+
+    // 3. Exact full final batch (`orphans == batch_size * max_passes`) with sufficient visit budget
+    //    completes cleanly (`completed == true`) in exactly `max_passes` passes without false
+    //    exhaustion, syncing once.
+    let pid = std::process::id();
+    for idx in 0..4usize {
+        fs::write(base.join(format!(".tmp.exactbatch.{pid}.{idx}")), b"stale")?;
+    }
+    fault_injection::set_reclaim_budget_override(Some(ReclaimWorkBudget {
+        batch_size: 2,
+        max_passes: 2,
+        max_visited_entries: 1_000,
+    }));
+    fault_injection::reset_counts();
+    let syncs_before_exact_batch = fault_injection::dir_sync_successes();
+    assert_eq!(
+        reclaim_orphan_temp_files_verified(&base, &dir_id)?,
+        ReclaimOutcome {
+            reclaimed: 4,
+            completed: true,
+        }
+    );
+    assert_eq!(fault_injection::reclaim_passes(), 2);
+    assert_eq!(
+        fault_injection::dir_sync_successes(),
+        syncs_before_exact_batch + 1
+    );
+    for idx in 0..4usize {
+        assert!(!base.join(format!(".tmp.exactbatch.{pid}.{idx}")).exists());
+    }
+
+    // 4. Direct pass-budget exhaustion (`orphans > batch_size * max_passes`) returns a non-fatal
+    //    incomplete outcome after syncing completed deletions (+1 sync), and a subsequent open
+    //    continues and finishes cleanup cleanly.
+    for idx in 0..3usize {
+        fs::write(base.join(format!(".tmp.passdirect.{pid}.{idx}")), b"stale")?;
+    }
+    fault_injection::set_reclaim_budget_override(Some(ReclaimWorkBudget {
+        batch_size: 2,
+        max_passes: 1,
+        max_visited_entries: 1_000,
+    }));
+    fault_injection::reset_counts();
+    let syncs_before_direct_pass_exhaust = fault_injection::dir_sync_successes();
+    assert_eq!(
+        reclaim_orphan_temp_files_verified(&base, &dir_id)?,
+        ReclaimOutcome {
+            reclaimed: 2,
+            completed: false,
+        }
+    );
+    assert_eq!(fault_injection::reclaim_passes(), 1);
+    assert_eq!(
+        fault_injection::dir_sync_successes(),
+        syncs_before_direct_pass_exhaust + 1
+    );
+    let remaining_direct = (0..3usize)
+        .filter(|idx| base.join(format!(".tmp.passdirect.{pid}.{idx}")).exists())
+        .count();
+    assert_eq!(remaining_direct, 1);
+    assert_eq!(
+        reclaim_orphan_temp_files_verified(&base, &dir_id)?,
+        ReclaimOutcome {
+            reclaimed: 1,
+            completed: true,
+        }
+    );
+
+    for idx in 0..5usize {
+        fs::write(base.join(format!(".tmp.passbudget.{pid}.{idx}")), b"stale")?;
+    }
+    fault_injection::set_reclaim_budget_override(Some(ReclaimWorkBudget {
+        batch_size: 2,
+        max_passes: 2,
+        max_visited_entries: 1_000,
+    }));
+    fault_injection::reset_counts();
+    let syncs_before_pass_exhaust = fault_injection::dir_sync_successes();
+    let first_open = LocalStagingStore::open(&base)?;
+    // 1 init-artifact pass + 2 batched temp-file passes; open succeeds with deferred cleanup.
+    assert_eq!(fault_injection::reclaim_passes(), 3);
+    assert!(fault_injection::dir_sync_successes() > syncs_before_pass_exhaust);
+    assert_eq!(first_open.read("keep.bin")?, Some(b"ok".to_vec()));
+    drop(first_open);
+    let remaining_after_pass_exhaust = (0..5usize)
+        .filter(|idx| base.join(format!(".tmp.passbudget.{pid}.{idx}")).exists())
+        .count();
+    assert_eq!(remaining_after_pass_exhaust, 1);
+
+    // Subsequent open with the exact same budget completes the remaining orphan cleanly.
+    fault_injection::reset_counts();
+    let reopened = LocalStagingStore::open(&base)?;
+    // 1 init-artifact pass + 1 temp-file pass (removes the final orphan).
+    assert_eq!(fault_injection::reclaim_passes(), 2);
+    assert_eq!(reopened.read("keep.bin")?, Some(b"ok".to_vec()));
+    for idx in 0..5usize {
+        assert!(!base.join(format!(".tmp.passbudget.{pid}.{idx}")).exists());
+    }
+    drop(reopened);
+
+    // 5. Persistent entries exceeding the visit budget alongside orphans outside the inspected
+    //    window: `max_visited_entries = 2` is strictly smaller than `baseline_entries`, so at least
+    //    one entry (and possibly every orphan, depending on filesystem readdir order) lies outside
+    //    the inspected window. Reclamation terminates in 1 bounded pass (`completed == false`) and
+    //    `LocalStagingStore::open` succeeds cleanly without requiring repeated failures.
+    for idx in 0..3usize {
+        fs::write(base.join(format!(".tmp.outofwindow.{pid}.{idx}")), b"stale")?;
+    }
+    fault_injection::set_reclaim_budget_override(Some(ReclaimWorkBudget {
+        batch_size: 2,
+        max_passes: 4,
+        max_visited_entries: 2,
+    }));
+    fault_injection::reset_counts();
+    let out_of_window_outcome = reclaim_orphan_temp_files_verified(&base, &dir_id)?;
+    assert!(!out_of_window_outcome.completed);
+    assert!(out_of_window_outcome.reclaimed <= 2);
+    assert_eq!(fault_injection::reclaim_passes(), 1);
+    fault_injection::reset_counts();
+    let opened_with_out_of_window_orphans = LocalStagingStore::open(&base)?;
+    assert_eq!(fault_injection::reclaim_passes(), 2);
+    assert_eq!(
+        opened_with_out_of_window_orphans.read("keep.bin")?,
+        Some(b"ok".to_vec())
+    );
+    drop(opened_with_out_of_window_orphans);
+    // Clean up any remaining `.tmp.outofwindow.*` entries under full budget before case 6.
+    fault_injection::set_reclaim_budget_override(None);
+    let _ = reclaim_orphan_temp_files_verified(&base, &dir_id)?;
+    for idx in 0..3usize {
+        assert!(!base.join(format!(".tmp.outofwindow.{pid}.{idx}")).exists());
+    }
+
+    // 6. Multi-batch cumulative entry-visit budget exhaustion with persistent entries:
+    //    with `visit_budget = baseline_entries + 2`, `batch_size = 2`, and
+    //    `orphan_count = visit_budget + 4`, pigeonhole holds under EVERY filesystem readdir order
+    //    (including lexicographically sorted NTFS where `.tmp.*` precedes persistent files):
+    //    - pass 1 visits at most `baseline_entries + 2` entries and therefore must find and delete
+    //      at least 2 orphans (triggering exactly 1 directory sync before returning),
+    //    - across all passes of the first call, at most `visit_budget` entries can be visited so
+    //      at most `visit_budget` orphans can be deleted, leaving at least 4 remaining orphans,
+    //    - `max_passes = visit_budget + 2` strictly exceeds the maximum passes achievable within
+    //      `visit_budget`, guaranteeing the entry-visit budget triggers before the pass budget,
+    //    - repeated bounded calls strictly reduce remaining orphans until `completed == true`.
+    let visit_budget = baseline_entries + 2;
+    let orphan_count = visit_budget + 4;
+    let max_visit_passes = (visit_budget / 2) + 1;
+    for idx in 0..orphan_count {
+        fs::write(base.join(format!(".tmp.visitbudget.{pid}.{idx}")), b"stale")?;
+    }
+    fault_injection::set_reclaim_budget_override(Some(ReclaimWorkBudget {
+        batch_size: 2,
+        max_passes: visit_budget + 2,
+        max_visited_entries: visit_budget,
+    }));
+    fault_injection::reset_counts();
+    let syncs_before_visit_exhaust = fault_injection::dir_sync_successes();
+    let first_visit_outcome = reclaim_orphan_temp_files_verified(&base, &dir_id)?;
+    assert!(!first_visit_outcome.completed);
+    assert!(first_visit_outcome.reclaimed >= 2);
+    assert!(
+        (1..=max_visit_passes).contains(&fault_injection::reclaim_passes()),
+        "unexpected reclaim pass count: {} (expected 1..={max_visit_passes})",
+        fault_injection::reclaim_passes()
+    );
+    assert_eq!(
+        fault_injection::dir_sync_successes(),
+        syncs_before_visit_exhaust + 1
+    );
+    let mut remaining = (0..orphan_count)
+        .filter(|idx| base.join(format!(".tmp.visitbudget.{pid}.{idx}")).exists())
+        .count();
+    assert_eq!(remaining, orphan_count - first_visit_outcome.reclaimed);
+    assert!(
+        remaining >= 4 && remaining <= orphan_count - 2,
+        "expected partial forward progress, got {remaining} remaining out of {orphan_count}"
+    );
+
+    // Repeated bounded calls make strict forward progress and finish reclamation cleanly while
+    // preserving every persistent file.
+    let mut finished = false;
+    for _ in 0..orphan_count {
+        let outcome = reclaim_orphan_temp_files_verified(&base, &dir_id)?;
+        if outcome.completed {
+            finished = true;
+            break;
+        }
+        let next_remaining = (0..orphan_count)
+            .filter(|idx| base.join(format!(".tmp.visitbudget.{pid}.{idx}")).exists())
+            .count();
+        assert!(
+            next_remaining < remaining,
+            "follow-up call must strictly reduce remaining orphans ({next_remaining} vs {remaining})"
+        );
+        remaining = next_remaining;
+    }
+    assert!(
+        finished,
+        "bounded continuation loop must finish orphan reclamation"
+    );
+
+    // 7. Exact post-pass `visited >= max_visited_entries` guard when a `(batch_size + 1)`-th
+    //    orphan is confirmed on the final permitted visit: an isolated directory containing ONLY
+    //    3 orphans guarantees `visited == 3 == max_visited_entries` when `more_orphans_confirmed`
+    //    triggers on pass 1 regardless of filesystem readdir order, so pass 1 stops immediately
+    //    without running a wasted second pass (and kills `>=` -> `>` mutants deterministically).
+    let exact_dir = staging_test_dir("reclaim-exact-visit-post-pass");
+    test_create_dir_all_owner_only(&exact_dir)?;
+    let exact_dir_id = capture_dir_identity(&exact_dir)?;
+    let exact_post_pass_orphans = 3usize;
+    for idx in 0..exact_post_pass_orphans {
+        fs::write(
+            exact_dir.join(format!(".tmp.exactvisit.{pid}.{idx}")),
+            b"stale",
+        )?;
+    }
+    fault_injection::set_reclaim_budget_override(Some(ReclaimWorkBudget {
+        batch_size: 2,
+        max_passes: 4,
+        max_visited_entries: exact_post_pass_orphans,
+    }));
+    fault_injection::reset_counts();
+    let exact_post_outcome = reclaim_orphan_temp_files_verified(&exact_dir, &exact_dir_id)?;
+    assert_eq!(
+        exact_post_outcome,
+        ReclaimOutcome {
+            reclaimed: 2,
+            completed: false,
+        }
+    );
+    assert_eq!(fault_injection::reclaim_passes(), 1);
+    fault_injection::reset_counts();
+    assert_eq!(
+        reclaim_orphan_temp_files_verified(&exact_dir, &exact_dir_id)?,
+        ReclaimOutcome {
+            reclaimed: 1,
+            completed: true,
+        }
+    );
+    assert_eq!(fault_injection::reclaim_passes(), 1);
+    for idx in 0..exact_post_pass_orphans {
+        assert!(
+            !exact_dir
+                .join(format!(".tmp.exactvisit.{pid}.{idx}"))
+                .exists()
+        );
+    }
+    let _ = fs::remove_dir_all(&exact_dir);
+    for idx in 0..persistent_count {
+        assert!(base.join(format!("persist-{idx:03}.bin")).is_file());
+    }
+    for idx in 0..orphan_count {
+        assert!(!base.join(format!(".tmp.visitbudget.{pid}.{idx}")).exists());
+    }
+
+    fault_injection::set_reclaim_budget_override(None);
     let _ = fs::remove_dir_all(&base);
     Ok(())
 }

@@ -237,6 +237,7 @@ dependencies = [
 name = "munio-store-local"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "munio-contracts",
  "munio-crypto",
  "munio-kernel",
