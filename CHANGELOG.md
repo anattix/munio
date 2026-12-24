@@ -51,6 +51,13 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `WorkItem` scoped strictly to the current execution delivery envelope.
 
 ### Fixed
+- **Atomic signing-epoch floor enforcement (`munio-trust-anchor`):** Updated
+  `AnchorFirstCoordinator`, `VerifiedFreshnessAnchorClient`, and `AnchorVerifier` to always
+  perform an atomic compare-and-ratchet call against the durable signing-epoch floor store on
+  every admission—including equal-to-previously-read candidates—so concurrent floor advances
+  between read and admission fail closed instead of admitting stale signatures, and documented the
+  atomic compare-and-ratchet contract on `LocalFloorIntentStore::ratchet_min_signing_key_set_epoch`
+  and `SigningEpochFloorStore::ratchet_min_signing_epoch`.
 - Added thirteen bounded Kani formal verification harnesses for `munio-trust-anchor::codec`
   canonical wire framing, extended the `--all-features` Unix cross-target checks for
   `aarch64-unknown-linux-gnu` and `x86_64-unknown-freebsd` to cover `munio-trust-anchor` and

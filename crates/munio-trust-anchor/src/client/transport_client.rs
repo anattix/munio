@@ -89,15 +89,21 @@ pub trait SigningEpochFloorStore: Send + Sync {
         scope: &SigningEpochFloorScope,
     ) -> Result<Option<u64>, TrustAnchorError>;
 
-    /// Durably ratchet (monotonically advance) the highest accepted `signing_key_set_epoch` for
-    /// `scope`.
+    /// Atomically compare and durably ratchet (monotonically advance) the highest accepted
+    /// `signing_key_set_epoch` for `scope` against the current durable floor.
     ///
-    /// Implementations MUST persist the updated floor durably before returning `Ok(())` and
-    /// fail closed if `signing_key_set_epoch` regresses below an already persisted higher floor.
+    /// Implementations MUST perform the floor comparison and monotonic update atomically against
+    /// the current durable floor for `scope`—even when `signing_key_set_epoch` equals a floor the
+    /// caller previously observed—so a concurrent writer advancing the floor between a read and
+    /// admission fails closed with [`TrustAnchorError::VerificationFailed`]. Equal-to-current and
+    /// greater-than-current candidates are valid, and any floor advance MUST be persisted durably
+    /// before returning `Ok(())`.
     ///
     /// # Errors
     ///
-    /// Returns [`TrustAnchorError`] if persistence fails or `signing_key_set_epoch` regresses.
+    /// Returns [`TrustAnchorError::VerificationFailed`] if `signing_key_set_epoch` is strictly
+    /// below the current durable floor for `scope`, or another [`TrustAnchorError`] if durable
+    /// persistence fails.
     fn ratchet_min_signing_epoch(
         &self,
         scope: &SigningEpochFloorScope,
@@ -468,15 +474,13 @@ impl<'a, T: AnchorTransport, N: NonceProvider> VerifiedFreshnessAnchorClient<'a,
                 "signing_key_set_epoch regressed below observed client signing-epoch floor",
             ));
         }
-        let next_floor = effective_floor
-            .unwrap_or(signing_key_set_epoch)
-            .max(signing_key_set_epoch);
-        if persisted.is_none_or(|p| next_floor > p) {
-            self.signing_epoch_floor_store
-                .ratchet_min_signing_epoch(&scope, next_floor)
-                .map_err(SigningEpochCheckError::StoreFailed)?;
-        }
-        let _ = guard.insert(scope, next_floor);
+        self.signing_epoch_floor_store
+            .ratchet_min_signing_epoch(&scope, signing_key_set_epoch)
+            .map_err(|err| match err {
+                TrustAnchorError::VerificationFailed(msg) => SigningEpochCheckError::Regressed(msg),
+                other => SigningEpochCheckError::StoreFailed(other),
+            })?;
+        let _ = guard.insert(scope, signing_key_set_epoch);
         Ok(())
     }
 
