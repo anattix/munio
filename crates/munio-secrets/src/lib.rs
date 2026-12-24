@@ -10742,7 +10742,7 @@ mod tests {
             WorkloadAuthClass::SpiffeWorkloadApi
         );
         assert_eq!(lease.original_max_token_ttl_secs(), 600);
-        assert_eq!(lease.authorized_spiffe_ids(), &BTreeSet::from([spiffe_a]));
+        assert_eq!(lease.authorized_spiffe_ids(), BTreeSet::from([spiffe_a]));
         assert_eq!(lease.reauth_generation(), 2);
 
         // 5. Downgrade SPIFFE -> AppRole unconditionally rejected.
@@ -18333,11 +18333,11 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         )?;
         assert_eq!(
             narrowed.allowed_purposes(),
-            &BTreeSet::from([SecretPurpose::DatabaseCredential])
+            BTreeSet::from([SecretPurpose::DatabaseCredential])
         );
         assert_eq!(
             narrowed.allowed_path_prefixes(),
-            &BTreeSet::from([String::from("db/app/readonly")])
+            BTreeSet::from([String::from("db/app/readonly")])
         );
 
         // Renewal cannot widen purposes or path prefixes, but may narrow them.
@@ -18377,11 +18377,11 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         renewed.renew(narrower_reauth, 300)?;
         assert_eq!(
             renewed.allowed_purposes(),
-            &BTreeSet::from([SecretPurpose::DatabaseCredential])
+            BTreeSet::from([SecretPurpose::DatabaseCredential])
         );
         assert_eq!(
             renewed.allowed_path_prefixes(),
-            &BTreeSet::from([String::from("db/app/readonly")])
+            BTreeSet::from([String::from("db/app/readonly")])
         );
         Ok(())
     }
@@ -31561,6 +31561,615 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
                 "self-signed root CA AuthorityKeyIdentifier does not match its SubjectKeyIdentifier"
             ))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn lease_renewal_narrowing_propagates_to_clones_and_prior_caller_contexts() -> TestResult {
+        let ta = tenant_a()?;
+        let workload = principal("svc-lease-narrow")?;
+        let spiffe_a = ParsedSpiffeId::parse("spiffe://munio.example/ns/core/sa/api")?;
+        let spiffe_b = ParsedSpiffeId::parse("spiffe://munio.example/ns/core/sa/admin")?;
+        let issuer_url = "https://idp.munio.example";
+        let subject = "system:serviceaccount:core:api";
+        let oidc_pk = [0x91u8; 32];
+
+        let (_ca_pem, ca_fp) = build_x509_v3_ca_cert_pem(
+            PkiSignatureAlgorithm::Ed25519,
+            &TEST_CA_PK,
+            TEST_ISSUER_CN,
+            0x17,
+            b"700101000000Z",
+            0x17,
+            b"491231235959Z",
+            &[
+                der_basic_constraints_ext(true, Some(0)),
+                der_key_usage_ext(0x04),
+            ],
+        )?;
+        let clock = AtomicClock::new(TEST_ISSUED_AT);
+        let wrap_store = InMemoryWrapStore::new(&clock);
+        let mut verifier = CryptographicWorkloadVerifier::new(
+            &HmacSignatureVerifier,
+            &wrap_store,
+            Arc::new(clock.clone()),
+        );
+        verifier.register_spiffe_trust_domain(
+            "munio.example",
+            SpiffeTrustDomainConfig::new(
+                ca_fp,
+                PkiSignatureAlgorithm::default_allowed(),
+                BTreeSet::from([String::from("/ns/core")]),
+                MAX_WORKLOAD_TOKEN_TTL_SECS,
+            )?,
+        )?;
+
+        let make_oidc_cfg = |spiffes: BTreeSet<ParsedSpiffeId>,
+                             purposes: BTreeSet<SecretPurpose>,
+                             prefixes: BTreeSet<String>|
+         -> Result<OidcIssuerTrustConfig, SecretsError> {
+            OidcIssuerTrustConfig::new(
+                BTreeSet::from([String::from("munio-secrets")]),
+                BTreeMap::from([(
+                    String::from("k1"),
+                    OidcVerificationKey {
+                        algorithm: PkiSignatureAlgorithm::Ed25519,
+                        public_key_bytes: oidc_pk.to_vec(),
+                    },
+                )]),
+                BTreeMap::from([(
+                    String::from(subject),
+                    WorkloadIdentityBinding::new(
+                        ta.clone(),
+                        workload.clone(),
+                        spiffes,
+                        purposes,
+                        prefixes,
+                    )?,
+                )]),
+                3_600,
+            )
+        };
+
+        let make_oidc_auth = |verifier: &CryptographicWorkloadVerifier<'_>,
+                              jti: &str,
+                              now_secs: u64|
+         -> Result<VerifiedWorkloadAuth, SecretsError> {
+            clock.set(now_secs);
+            let compact_jws = build_signed_oidc_jwt_raw(
+                "{\"alg\":\"EdDSA\",\"kid\":\"k1\"}",
+                &format!(
+                    "{{\"iss\":\"{issuer_url}\",\"sub\":\"{subject}\",\"aud\":\"munio-secrets\",\"jti\":\"{jti}\",\"iat\":{now_secs},\"exp\":{}}}",
+                    now_secs + 1_200
+                ),
+                PkiSignatureAlgorithm::Ed25519,
+                &oidc_pk,
+                false,
+            );
+            verifier.authenticate(
+                WorkloadIdentityCredential::OidcJwt {
+                    compact_jws: &compact_jws,
+                    expected_audience: "munio-secrets",
+                },
+                ta.clone(),
+                workload.clone(),
+            )
+        };
+
+        let initial_spiffes = BTreeSet::from([spiffe_a.clone(), spiffe_b.clone()]);
+        let initial_purposes = BTreeSet::from([
+            SecretPurpose::DatabaseCredential,
+            SecretPurpose::ConnectorCredential,
+            SecretPurpose::TransportPki,
+        ]);
+        let initial_prefixes = BTreeSet::from([
+            String::from("db/app"),
+            String::from("db/admin"),
+            String::from("conn/ssh"),
+        ]);
+        verifier.register_oidc_issuer(
+            issuer_url,
+            make_oidc_cfg(
+                initial_spiffes.clone(),
+                initial_purposes.clone(),
+                initial_prefixes.clone(),
+            )?,
+        )?;
+
+        // Issue lease, keep an original clone, and construct caller contexts BEFORE narrowing.
+        let auth0 = make_oidc_auth(&verifier, "narrow-jti-0", TEST_ISSUED_AT)?;
+        let mut renewed_lease = IssuedLease::issue(auth0, "lease-narrow-1", 300)?;
+        let original_lease = renewed_lease.clone();
+        assert_eq!(original_lease, renewed_lease);
+
+        let caller_before = WorkloadCallerContext::from_lease(
+            original_lease.clone(),
+            initial_purposes.clone(),
+            initial_prefixes.clone(),
+        )?;
+        // Caller-narrowed context: keeps narrower child path and narrower purpose subset.
+        let caller_before_sub = WorkloadCallerContext::from_lease(
+            original_lease.clone(),
+            BTreeSet::from([SecretPurpose::DatabaseCredential]),
+            BTreeSet::from([String::from("db/app/readonly/sub")]),
+        )?;
+
+        let ref_db_admin = SecretRef::new(
+            SecretProviderKind::OpenBao,
+            ta.clone(),
+            SecretPurpose::DatabaseCredential,
+            "db/admin/root",
+            None,
+        )?;
+        let ref_db_app_other = SecretRef::new(
+            SecretProviderKind::OpenBao,
+            ta.clone(),
+            SecretPurpose::DatabaseCredential,
+            "db/app/other",
+            None,
+        )?;
+        let ref_db_ro_evil = SecretRef::new(
+            SecretProviderKind::OpenBao,
+            ta.clone(),
+            SecretPurpose::DatabaseCredential,
+            "db/app/readonly-evil",
+            None,
+        )?;
+        let ref_db_ro = SecretRef::new(
+            SecretProviderKind::OpenBao,
+            ta.clone(),
+            SecretPurpose::DatabaseCredential,
+            "db/app/readonly/item",
+            None,
+        )?;
+        let ref_db_ro_sub = SecretRef::new(
+            SecretProviderKind::OpenBao,
+            ta.clone(),
+            SecretPurpose::DatabaseCredential,
+            "db/app/readonly/sub/item",
+            None,
+        )?;
+        let ref_conn = SecretRef::new(
+            SecretProviderKind::OpenBao,
+            ta.clone(),
+            SecretPurpose::ConnectorCredential,
+            "db/app/readonly/ssh",
+            None,
+        )?;
+        let ref_conn_orig = SecretRef::new(
+            SecretProviderKind::OpenBao,
+            ta.clone(),
+            SecretPurpose::ConnectorCredential,
+            "conn/ssh/host",
+            None,
+        )?;
+
+        // Before narrowing, caller_before can access the full original scope and both SPIFFE IDs,
+        // while caller_before_sub enforces its stricter caller-side subset.
+        let clock_t0 = FixedClock::new(TEST_ISSUED_AT + 10);
+        caller_before.enforce_access(&ref_db_admin, &clock_t0)?;
+        caller_before.enforce_access(&ref_db_app_other, &clock_t0)?;
+        caller_before.enforce_access(&ref_conn_orig, &clock_t0)?;
+        caller_before.enforce_svid_issuance(&ta, &spiffe_a, &clock_t0)?;
+        caller_before.enforce_svid_issuance(&ta, &spiffe_b, &clock_t0)?;
+        assert!(matches!(
+            caller_before_sub.enforce_access(&ref_db_ro, &clock_t0),
+            Err(SecretsError::PathNotAuthorized(_))
+        ));
+        assert!(matches!(
+            caller_before_sub.enforce_access(&ref_conn, &clock_t0),
+            Err(SecretsError::PathNotAuthorized(_))
+        ));
+        assert!(matches!(
+            caller_before_sub.enforce_svid_issuance(&ta, &spiffe_a, &clock_t0),
+            Err(SecretsError::PathNotAuthorized(_))
+        ));
+        caller_before_sub.enforce_access(&ref_db_ro_sub, &clock_t0)?;
+
+        // Narrow trust policy: remove spiffe_b, remove ConnectorCredential, remove db/admin and
+        // conn/ssh, and narrow db/app -> db/app/readonly.
+        let narrowed_spiffes = BTreeSet::from([spiffe_a.clone()]);
+        let narrowed_purposes = BTreeSet::from([
+            SecretPurpose::DatabaseCredential,
+            SecretPurpose::TransportPki,
+        ]);
+        let narrowed_prefixes = BTreeSet::from([String::from("db/app/readonly")]);
+        verifier.replace_oidc_issuer(
+            issuer_url,
+            make_oidc_cfg(
+                narrowed_spiffes.clone(),
+                narrowed_purposes.clone(),
+                narrowed_prefixes.clone(),
+            )?,
+        )?;
+
+        // Before renewal, trust-policy generation bump blocks original lease, renewed lease, and
+        // prior caller contexts fail-closed.
+        assert!(
+            original_lease
+                .check_current_trust_policy_generation()
+                .is_err()
+        );
+        assert!(
+            renewed_lease
+                .check_current_trust_policy_generation()
+                .is_err()
+        );
+        assert!(matches!(
+            caller_before.enforce_access(&ref_db_ro, &clock_t0),
+            Err(SecretsError::AuthPolicyViolation(_))
+        ));
+
+        // Re-authenticate with narrowed policy and renew via renewed_lease.
+        let t1 = TEST_ISSUED_AT + 100;
+        let reauth_narrow = make_oidc_auth(&verifier, "narrow-jti-1", t1)?;
+        renewed_lease.renew_with_policy(
+            reauth_narrow,
+            300,
+            LeaseRenewalPolicy::SameAuthClassOnly,
+        )?;
+        let caller_after = WorkloadCallerContext::from_lease(
+            renewed_lease.clone(),
+            narrowed_purposes.clone(),
+            narrowed_prefixes.clone(),
+        )?;
+
+        // 1. Both original_lease and renewed_lease immediately expose the narrowed live scope.
+        assert_eq!(original_lease, renewed_lease);
+        assert_eq!(original_lease.authorized_spiffe_ids(), narrowed_spiffes);
+        assert_eq!(renewed_lease.authorized_spiffe_ids(), narrowed_spiffes);
+        assert_eq!(original_lease.allowed_purposes(), narrowed_purposes);
+        assert_eq!(renewed_lease.allowed_purposes(), narrowed_purposes);
+        assert_eq!(original_lease.allowed_path_prefixes(), narrowed_prefixes);
+        assert_eq!(renewed_lease.allowed_path_prefixes(), narrowed_prefixes);
+        assert_eq!(original_lease.reauth_generation(), 2);
+        assert_eq!(renewed_lease.reauth_generation(), 2);
+
+        // Constructing a new caller context with removed/widened scope fails on BOTH original and
+        // renewed lease handles.
+        for handle in [&original_lease, &renewed_lease] {
+            assert!(matches!(
+                WorkloadCallerContext::from_lease(
+                    handle.clone(),
+                    BTreeSet::from([SecretPurpose::DatabaseCredential]),
+                    BTreeSet::from([String::from("db/admin")]),
+                ),
+                Err(SecretsError::AuthPolicyViolation(_))
+            ));
+            assert!(matches!(
+                WorkloadCallerContext::from_lease(
+                    handle.clone(),
+                    BTreeSet::from([SecretPurpose::DatabaseCredential]),
+                    BTreeSet::from([String::from("db/app")]),
+                ),
+                Err(SecretsError::AuthPolicyViolation(_))
+            ));
+            assert!(matches!(
+                WorkloadCallerContext::from_lease(
+                    handle.clone(),
+                    BTreeSet::from([SecretPurpose::ConnectorCredential]),
+                    BTreeSet::from([String::from("db/app/readonly")]),
+                ),
+                Err(SecretsError::AuthPolicyViolation(_))
+            ));
+        }
+        let caller_from_original = WorkloadCallerContext::from_lease(
+            original_lease.clone(),
+            narrowed_purposes.clone(),
+            narrowed_prefixes.clone(),
+        )?;
+
+        // 2. Prior caller contexts report the live effective intersection and reject removed
+        // SPIFFE ID, removed/widened path prefixes, and removed purposes immediately.
+        assert_eq!(caller_before.allowed_spiffe_ids(), narrowed_spiffes);
+        assert_eq!(caller_before.allowed_purposes(), narrowed_purposes);
+        assert_eq!(caller_before.allowed_path_prefixes(), narrowed_prefixes);
+        assert_eq!(
+            caller_before_sub.allowed_path_prefixes(),
+            BTreeSet::from([String::from("db/app/readonly/sub")])
+        );
+
+        let clock_t1 = FixedClock::new(t1 + 10);
+        for ctx in [&caller_before, &caller_after, &caller_from_original] {
+            assert!(matches!(
+                ctx.enforce_svid_issuance(&ta, &spiffe_b, &clock_t1),
+                Err(SecretsError::PathNotAuthorized(_))
+            ));
+            assert!(matches!(
+                ctx.enforce_access(&ref_db_admin, &clock_t1),
+                Err(SecretsError::PathNotAuthorized(_))
+            ));
+            assert!(matches!(
+                ctx.enforce_access(&ref_db_app_other, &clock_t1),
+                Err(SecretsError::PathNotAuthorized(_))
+            ));
+            assert!(matches!(
+                ctx.enforce_access(&ref_db_ro_evil, &clock_t1),
+                Err(SecretsError::PathNotAuthorized(_))
+            ));
+            assert!(matches!(
+                ctx.enforce_access(&ref_conn, &clock_t1),
+                Err(SecretsError::PathNotAuthorized(_))
+            ));
+            assert!(matches!(
+                ctx.enforce_access(&ref_conn_orig, &clock_t1),
+                Err(SecretsError::PathNotAuthorized(_))
+            ));
+            // Still-authorized narrowed scope remains usable.
+            ctx.enforce_svid_issuance(&ta, &spiffe_a, &clock_t1)?;
+            ctx.enforce_access(&ref_db_ro, &clock_t1)?;
+        }
+        caller_before_sub.enforce_access(&ref_db_ro_sub, &clock_t1)?;
+        assert!(matches!(
+            caller_before_sub.enforce_access(&ref_db_ro, &clock_t1),
+            Err(SecretsError::PathNotAuthorized(_))
+        ));
+
+        // 3. Narrowing away TransportPki rejects SVID issuance even for retained spiffe_a across
+        // prior and newer caller contexts.
+        verifier.replace_oidc_issuer(
+            issuer_url,
+            make_oidc_cfg(
+                narrowed_spiffes.clone(),
+                BTreeSet::from([SecretPurpose::DatabaseCredential]),
+                narrowed_prefixes.clone(),
+            )?,
+        )?;
+        let t2 = t1 + 50;
+        let reauth_no_pki = make_oidc_auth(&verifier, "narrow-jti-2", t2)?;
+        renewed_lease.renew_with_policy(
+            reauth_no_pki,
+            300,
+            LeaseRenewalPolicy::SameAuthClassOnly,
+        )?;
+        let clock_t2 = FixedClock::new(t2 + 5);
+        for ctx in [&caller_before, &caller_after, &caller_from_original] {
+            assert!(matches!(
+                ctx.enforce_svid_issuance(&ta, &spiffe_a, &clock_t2),
+                Err(SecretsError::PathNotAuthorized(_))
+            ));
+            ctx.enforce_access(&ref_db_ro, &clock_t2)?;
+        }
+
+        // 4. Subsequent trust-policy update rejects original lease, renewed lease, and both caller
+        // contexts fail-closed.
+        verifier.replace_oidc_issuer(
+            issuer_url,
+            make_oidc_cfg(
+                narrowed_spiffes.clone(),
+                BTreeSet::from([SecretPurpose::DatabaseCredential]),
+                narrowed_prefixes.clone(),
+            )?,
+        )?;
+        assert!(
+            original_lease
+                .check_current_trust_policy_generation()
+                .is_err()
+        );
+        assert!(
+            renewed_lease
+                .check_current_trust_policy_generation()
+                .is_err()
+        );
+        for ctx in [&caller_before, &caller_after, &caller_from_original] {
+            assert!(matches!(
+                ctx.enforce_access(&ref_db_ro, &clock_t2),
+                Err(SecretsError::AuthPolicyViolation(_))
+            ));
+            assert!(matches!(
+                ctx.enforce_svid_issuance(&ta, &spiffe_a, &clock_t2),
+                Err(SecretsError::AuthPolicyViolation(_))
+            ));
+        }
+
+        // 5. Expiry rejects original lease, renewed lease, and both caller contexts fail-closed.
+        verifier.replace_oidc_issuer(
+            issuer_url,
+            make_oidc_cfg(
+                initial_spiffes.clone(),
+                initial_purposes.clone(),
+                initial_prefixes.clone(),
+            )?,
+        )?;
+        let t3 = t2 + 20;
+        let auth_exp = make_oidc_auth(&verifier, "narrow-jti-exp-0", t3)?;
+        let mut exp_renewed = IssuedLease::issue(auth_exp, "lease-narrow-exp", 200)?;
+        let exp_original = exp_renewed.clone();
+        let exp_caller_before = WorkloadCallerContext::from_lease(
+            exp_original.clone(),
+            initial_purposes.clone(),
+            initial_prefixes.clone(),
+        )?;
+        verifier.replace_oidc_issuer(
+            issuer_url,
+            make_oidc_cfg(
+                narrowed_spiffes.clone(),
+                narrowed_purposes.clone(),
+                narrowed_prefixes.clone(),
+            )?,
+        )?;
+        let t4 = t3 + 50;
+        let reauth_exp = make_oidc_auth(&verifier, "narrow-jti-exp-1", t4)?;
+        exp_renewed.renew_with_policy(reauth_exp, 100, LeaseRenewalPolicy::SameAuthClassOnly)?;
+        let exp_caller_after = WorkloadCallerContext::from_lease(
+            exp_renewed.clone(),
+            narrowed_purposes.clone(),
+            narrowed_prefixes.clone(),
+        )?;
+        let expired_at = exp_renewed.expires_at_secs();
+        clock.set(expired_at);
+        let clock_expired = FixedClock::new(expired_at);
+        assert_eq!(exp_original.state_at(expired_at), LeaseState::Expired);
+        assert_eq!(exp_renewed.state_at(expired_at), LeaseState::Expired);
+        for ctx in [&exp_caller_before, &exp_caller_after] {
+            assert_eq!(
+                ctx.enforce_access(&ref_db_ro, &clock_expired),
+                Err(SecretsError::LeaseExpired)
+            );
+            assert_eq!(
+                ctx.enforce_svid_issuance(&ta, &spiffe_a, &clock_expired),
+                Err(SecretsError::LeaseExpired)
+            );
+        }
+
+        // 6. Explicit revocation rejects original lease, renewed lease, and both caller contexts.
+        verifier.replace_oidc_issuer(
+            issuer_url,
+            make_oidc_cfg(
+                initial_spiffes,
+                initial_purposes.clone(),
+                initial_prefixes.clone(),
+            )?,
+        )?;
+        let t5 = expired_at + 10;
+        let auth_rev = make_oidc_auth(&verifier, "narrow-jti-rev-0", t5)?;
+        let mut rev_renewed = IssuedLease::issue(auth_rev, "lease-narrow-rev", 300)?;
+        let rev_original = rev_renewed.clone();
+        let rev_caller_before = WorkloadCallerContext::from_lease(
+            rev_original.clone(),
+            initial_purposes,
+            initial_prefixes,
+        )?;
+        verifier.replace_oidc_issuer(
+            issuer_url,
+            make_oidc_cfg(
+                narrowed_spiffes,
+                narrowed_purposes.clone(),
+                narrowed_prefixes.clone(),
+            )?,
+        )?;
+        let t6 = t5 + 20;
+        let reauth_rev = make_oidc_auth(&verifier, "narrow-jti-rev-1", t6)?;
+        rev_renewed.renew_with_policy(reauth_rev, 300, LeaseRenewalPolicy::SameAuthClassOnly)?;
+        let rev_caller_after = WorkloadCallerContext::from_lease(
+            rev_renewed.clone(),
+            narrowed_purposes,
+            narrowed_prefixes,
+        )?;
+        let clock_t6 = FixedClock::new(t6 + 5);
+        rev_caller_before.enforce_access(&ref_db_ro, &clock_t6)?;
+        rev_caller_after.enforce_access(&ref_db_ro, &clock_t6)?;
+
+        rev_original.revoke();
+        assert!(rev_original.is_revoked());
+        assert!(rev_renewed.is_revoked());
+        assert_eq!(rev_original.state_at(t6 + 5), LeaseState::Revoked);
+        assert_eq!(rev_renewed.state_at(t6 + 5), LeaseState::Revoked);
+        for ctx in [&rev_caller_before, &rev_caller_after] {
+            assert_eq!(
+                ctx.enforce_access(&ref_db_ro, &clock_t6),
+                Err(SecretsError::LeaseRevoked)
+            );
+            assert_eq!(
+                ctx.enforce_svid_issuance(&ta, &spiffe_a, &clock_t6),
+                Err(SecretsError::LeaseRevoked)
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn spiffe_pop_per_channel_quota_counts_matching_channel_bindings_accurately() -> TestResult {
+        let ta = tenant_a()?;
+        let role = principal("svc-pop-channel-quota")?;
+        let spiffe_uri = "spiffe://munio.example/ns/core/sa/pop-quota";
+        let spiffe_id = ParsedSpiffeId::parse(spiffe_uri)?;
+        let (ca_pem, ca_fp) = build_x509_v3_ca_cert_pem(
+            PkiSignatureAlgorithm::Ed25519,
+            &TEST_CA_PK,
+            TEST_ISSUER_CN,
+            0x17,
+            b"700101000000Z",
+            0x17,
+            b"491231235959Z",
+            &[
+                der_basic_constraints_ext(true, Some(0)),
+                der_key_usage_ext(0x04),
+            ],
+        )?;
+        let leaf_pem = build_x509_v3_cert_pem(
+            &[0x6A, 0x01],
+            0x17,
+            b"700101000000Z",
+            0x17,
+            b"491231235959Z",
+            &[0x6Bu8; 32],
+            &[
+                der_basic_constraints_ext(false, None),
+                der_key_usage_ext(0x80),
+                der_san_ext(&[spiffe_uri], None),
+                der_eku_ext(&[CertEku::ClientAuth, CertEku::ServerAuth]),
+            ],
+        );
+        let clock = FixedClock::new(TEST_ISSUED_AT);
+        let wrap_store = InMemoryWrapStore::new(&clock);
+        let mut verifier = CryptographicWorkloadVerifier::new(
+            &HmacSignatureVerifier,
+            &wrap_store,
+            Arc::new(clock),
+        )
+        .with_max_pop_challenges_per_channel(2)?;
+        verifier.register_spiffe_trust_domain(
+            spiffe_id.trust_domain(),
+            SpiffeTrustDomainConfig::new(
+                ca_fp,
+                PkiSignatureAlgorithm::default_allowed(),
+                BTreeSet::from([String::from(spiffe_id.path())]),
+                MAX_WORKLOAD_TOKEN_TTL_SECS,
+            )?,
+        )?;
+        verifier.register_spiffe_identity(
+            spiffe_id,
+            ta.clone(),
+            role.clone(),
+            default_test_purposes(),
+            default_test_prefixes(),
+        )?;
+
+        let entropy = CounterEntropy::new(921);
+        let channel_a = [0xA1u8; 32];
+        let mut channel_b = channel_a;
+        channel_b[31] = 0xA2;
+
+        let auth_on = |channel: [u8; 32]| -> Result<
+            Result<VerifiedWorkloadAuth, SecretsError>,
+            Box<dyn std::error::Error>,
+        > {
+            let (_ch, pop) = sign_spiffe_pop(&verifier, &entropy, &leaf_pem, &clock, channel)?;
+            Ok(verifier.authenticate(
+                WorkloadIdentityCredential::SpiffeX509Svid {
+                    leaf_cert_pem: &leaf_pem,
+                    ca_chain_pem: std::slice::from_ref(&ca_pem),
+                    proof_of_possession: pop.as_proof(),
+                    observed_channel_binding: pop.channel_binding,
+                    observed_transport_source: test_spiffe_source()?,
+                },
+                ta.clone(),
+                role.clone(),
+            ))
+        };
+
+        // First two challenges on channel_a succeed; third hits the per-channel quota of 2.
+        auth_on(channel_a)??;
+        auth_on(channel_a)??;
+        assert!(matches!(
+            auth_on(channel_a)?,
+            Err(SecretsError::AuthPolicyViolation(
+                "SPIFFE proof-of-possession per-channel replay limit reached"
+            ))
+        ));
+
+        // channel_b differs only in the final byte and still gets its own independent quota of 2.
+        auth_on(channel_b)??;
+        auth_on(channel_b)??;
+        assert!(matches!(
+            auth_on(channel_b)?,
+            Err(SecretsError::AuthPolicyViolation(
+                "SPIFFE proof-of-possession per-channel replay limit reached"
+            ))
+        ));
+
         Ok(())
     }
 }

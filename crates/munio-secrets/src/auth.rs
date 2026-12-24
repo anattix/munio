@@ -6110,7 +6110,7 @@ impl<'a> CryptographicWorkloadVerifier<'a> {
         let channel_count = guard
             .entries
             .values()
-            .filter(|entry| &entry.channel_binding == observed_channel_binding)
+            .filter(|entry| ct_eq_slices(&entry.channel_binding, observed_channel_binding))
             .count();
         if channel_count >= self.max_pop_challenges_per_channel {
             return Err(SecretsError::AuthPolicyViolation(
@@ -6502,49 +6502,116 @@ impl LeaseRevocationHandle {
     }
 }
 
+/// Shared mutable authorization state owned behind an [`Arc<Mutex<_>>`] by an [`IssuedLease`].
+///
+/// Atomically updated by [`IssuedLease::renew_with_policy`] and read live at every enforcement
+/// check so all cloned [`IssuedLease`] handles and previously constructed [`WorkloadCallerContext`]
+/// instances immediately observe narrowed SPIFFE identities, secret purposes, secret path prefixes,
+/// authentication-class upgrades, validity windows, and verifier trust-policy generations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LeaseAuthorizationState {
+    current_auth_class: WorkloadAuthClass,
+    authorized_spiffe_ids: BTreeSet<ParsedSpiffeId>,
+    allowed_purposes: BTreeSet<SecretPurpose>,
+    allowed_path_prefixes: BTreeSet<String>,
+    issued_at_secs: u64,
+    ttl_secs: u64,
+    reauth_generation: u64,
+    trust_policy_generation: u64,
+}
+
+impl LeaseAuthorizationState {
+    const fn expires_at_secs(&self) -> u64 {
+        self.issued_at_secs + self.ttl_secs
+    }
+
+    const fn renewal_threshold_secs(&self) -> u64 {
+        self.issued_at_secs + ((self.ttl_secs * 2) / 3)
+    }
+
+    const fn state_at(&self, revoked: bool, now_secs: u64) -> LeaseState {
+        if revoked {
+            return LeaseState::Revoked;
+        }
+        if now_secs < self.issued_at_secs || now_secs >= self.expires_at_secs() {
+            return LeaseState::Expired;
+        }
+        if now_secs >= self.renewal_threshold_secs() {
+            return LeaseState::RenewalAtRisk;
+        }
+        LeaseState::Active
+    }
+}
+
+/// Compute the effective segment-delimited intersection of a caller's construction-time path
+/// prefixes with a lease's live authorized path prefixes.
+fn intersect_path_prefixes(
+    caller_prefixes: &BTreeSet<String>,
+    lease_prefixes: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut effective = BTreeSet::new();
+    for caller_prefix in caller_prefixes {
+        for lease_prefix in lease_prefixes {
+            if path_prefix_matches(caller_prefix, lease_prefix) {
+                effective.insert(caller_prefix.clone());
+            } else if path_prefix_matches(lease_prefix, caller_prefix) {
+                effective.insert(lease_prefix.clone());
+            }
+        }
+    }
+    effective
+}
+
 /// Bounded workload lease enforcing per-grant TTL ceilings, cumulative max-lifetime caps across
 /// renewals, authentication-class preservation, verifier-authorized SPIFFE/purpose/path scope
 /// preservation, two-thirds renewal visibility, single-use re-authentication on renewal, and
-/// shared atomic revocation across all clones and derived [`WorkloadCallerContext`] instances.
+/// shared atomic revocation and live authorization state across all clones and derived
+/// [`WorkloadCallerContext`] instances.
+///
+/// # Renewal & Shared Scope Contract
+///
+/// Cloning an [`IssuedLease`] or constructing a [`WorkloadCallerContext`] shares both the atomic
+/// revocation flag and the live mutable authorization state (authorized SPIFFE identities, secret
+/// purposes, secret path prefixes, validity window, auth class, and verifier trust-policy
+/// generation). When [`Self::renew`] or [`Self::renew_with_policy`] succeeds—including when it
+/// narrows SPIFFE identities, purposes, or path prefixes—the shared authorization state is updated
+/// atomically in place. Previously cloned [`IssuedLease`] handles and previously constructed
+/// [`WorkloadCallerContext`] instances are **not** invalidated for scopes that remain authorized,
+/// and **immediately** reject any SPIFFE identity, secret purpose, or path prefix removed or
+/// narrowed by the renewal on the very next enforcement check or `from_lease` call. Subsequent
+/// verifier trust-policy updates, lease expiry, and explicit revocation apply atomically across
+/// every clone and caller context.
 #[derive(Debug, Clone)]
 pub struct IssuedLease {
     lease_id: String,
     tenant_id: TenantId,
     principal_id: PrincipalId,
     original_auth_class: WorkloadAuthClass,
-    current_auth_class: WorkloadAuthClass,
     original_max_token_ttl_secs: u64,
-    authorized_spiffe_ids: BTreeSet<ParsedSpiffeId>,
-    allowed_purposes: BTreeSet<SecretPurpose>,
-    allowed_path_prefixes: BTreeSet<String>,
     original_issued_at_secs: u64,
-    issued_at_secs: u64,
-    ttl_secs: u64,
     max_total_lifetime_secs: u64,
     revoked: Arc<AtomicBool>,
-    reauth_generation: u64,
-    trust_policy_generation: u64,
+    auth_state: Arc<Mutex<LeaseAuthorizationState>>,
     authority_state: Arc<VerifierAuthorityState>,
 }
 
 impl PartialEq for IssuedLease {
     fn eq(&self, other: &Self) -> bool {
+        let left = self.auth_state.lock().ok().map(|guard| guard.clone());
+        let right = other.auth_state.lock().ok().map(|guard| guard.clone());
+        let states_equal = match (left, right) {
+            (Some(l), Some(r)) => l == r,
+            _ => false,
+        };
         self.lease_id == other.lease_id
             && self.tenant_id == other.tenant_id
             && self.principal_id == other.principal_id
             && self.original_auth_class == other.original_auth_class
-            && self.current_auth_class == other.current_auth_class
             && self.original_max_token_ttl_secs == other.original_max_token_ttl_secs
-            && self.authorized_spiffe_ids == other.authorized_spiffe_ids
-            && self.allowed_purposes == other.allowed_purposes
-            && self.allowed_path_prefixes == other.allowed_path_prefixes
             && self.original_issued_at_secs == other.original_issued_at_secs
-            && self.issued_at_secs == other.issued_at_secs
-            && self.ttl_secs == other.ttl_secs
             && self.max_total_lifetime_secs == other.max_total_lifetime_secs
             && self.is_revoked() == other.is_revoked()
-            && self.reauth_generation == other.reauth_generation
-            && self.trust_policy_generation == other.trust_policy_generation
+            && states_equal
             && self.authority_state == other.authority_state
     }
 }
@@ -6621,20 +6688,34 @@ impl IssuedLease {
             tenant_id: auth.tenant_id,
             principal_id: auth.principal_id,
             original_auth_class: auth.auth_class,
-            current_auth_class: auth.auth_class,
             original_max_token_ttl_secs: auth.max_token_ttl_secs,
-            authorized_spiffe_ids: auth.authorized_spiffe_ids,
-            allowed_purposes: auth.allowed_purposes,
-            allowed_path_prefixes: auth.allowed_path_prefixes,
             original_issued_at_secs: issued_at_secs,
-            issued_at_secs,
-            ttl_secs,
             max_total_lifetime_secs,
             revoked: Arc::new(AtomicBool::new(false)),
-            reauth_generation: 1,
-            trust_policy_generation: auth.trust_policy_generation,
+            auth_state: Arc::new(Mutex::new(LeaseAuthorizationState {
+                current_auth_class: auth.auth_class,
+                authorized_spiffe_ids: auth.authorized_spiffe_ids,
+                allowed_purposes: auth.allowed_purposes,
+                allowed_path_prefixes: auth.allowed_path_prefixes,
+                issued_at_secs,
+                ttl_secs,
+                reauth_generation: 1,
+                trust_policy_generation: auth.trust_policy_generation,
+            })),
             authority_state: auth.authority_state,
         })
+    }
+
+    fn lock_state(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, LeaseAuthorizationState>, SecretsError> {
+        self.auth_state.lock().map_err(|_| {
+            SecretsError::AuthPolicyViolation("workload lease authorization state lock poisoned")
+        })
+    }
+
+    fn snapshot_state(&self) -> Result<LeaseAuthorizationState, SecretsError> {
+        Ok(self.lock_state()?.clone())
     }
 
     /// Lease identifier.
@@ -6663,8 +6744,10 @@ impl IssuedLease {
 
     /// Authentication mechanism class of the latest issuance or renewal of this lease.
     #[must_use]
-    pub const fn current_auth_class(&self) -> WorkloadAuthClass {
-        self.current_auth_class
+    pub fn current_auth_class(&self) -> WorkloadAuthClass {
+        self.auth_state
+            .lock()
+            .map_or(self.original_auth_class, |state| state.current_auth_class)
     }
 
     /// Original per-grant maximum token TTL bound when the lease was minted.
@@ -6673,22 +6756,39 @@ impl IssuedLease {
         self.original_max_token_ttl_secs
     }
 
-    /// Verifier-authorized SPIFFE identities bound to this lease.
+    /// Live snapshot of verifier-authorized SPIFFE identities bound to this lease.
+    ///
+    /// Reflects narrowing applied by any renewal across all clones sharing this lease, and returns
+    /// an empty set fail-closed if the internal authorization state lock is poisoned.
     #[must_use]
-    pub const fn authorized_spiffe_ids(&self) -> &BTreeSet<ParsedSpiffeId> {
-        &self.authorized_spiffe_ids
+    pub fn authorized_spiffe_ids(&self) -> BTreeSet<ParsedSpiffeId> {
+        self.auth_state.lock().map_or_else(
+            |_| BTreeSet::new(),
+            |state| state.authorized_spiffe_ids.clone(),
+        )
     }
 
-    /// Verifier-authorized secret purposes bound to this lease.
+    /// Live snapshot of verifier-authorized secret purposes bound to this lease.
+    ///
+    /// Reflects narrowing applied by any renewal across all clones sharing this lease, and returns
+    /// an empty set fail-closed if the internal authorization state lock is poisoned.
     #[must_use]
-    pub const fn allowed_purposes(&self) -> &BTreeSet<SecretPurpose> {
-        &self.allowed_purposes
+    pub fn allowed_purposes(&self) -> BTreeSet<SecretPurpose> {
+        self.auth_state
+            .lock()
+            .map_or_else(|_| BTreeSet::new(), |state| state.allowed_purposes.clone())
     }
 
-    /// Verifier-authorized canonical secret path prefixes bound to this lease.
+    /// Live snapshot of verifier-authorized canonical secret path prefixes bound to this lease.
+    ///
+    /// Reflects narrowing applied by any renewal across all clones sharing this lease, and returns
+    /// an empty set fail-closed if the internal authorization state lock is poisoned.
     #[must_use]
-    pub const fn allowed_path_prefixes(&self) -> &BTreeSet<String> {
-        &self.allowed_path_prefixes
+    pub fn allowed_path_prefixes(&self) -> BTreeSet<String> {
+        self.auth_state.lock().map_or_else(
+            |_| BTreeSet::new(),
+            |state| state.allowed_path_prefixes.clone(),
+        )
     }
 
     /// Initial issuance timestamp preserved across renewals to bound cumulative lifetime.
@@ -6711,26 +6811,32 @@ impl IssuedLease {
 
     /// Monotonic re-authentication generation counter.
     #[must_use]
-    pub const fn reauth_generation(&self) -> u64 {
-        self.reauth_generation
+    pub fn reauth_generation(&self) -> u64 {
+        self.auth_state
+            .lock()
+            .map_or(0, |state| state.reauth_generation)
     }
 
     /// Verifier trust-policy generation bound when this lease was issued or last renewed.
     #[must_use]
-    pub const fn trust_policy_generation(&self) -> u64 {
-        self.trust_policy_generation
+    pub fn trust_policy_generation(&self) -> u64 {
+        self.auth_state
+            .lock()
+            .map_or(0, |state| state.trust_policy_generation)
     }
 
     /// Verify that this lease matches the verifier's current `current_generation`.
     ///
     /// # Errors
     ///
-    /// Returns [`SecretsError::AuthPolicyViolation`] if `self.trust_policy_generation != current_generation`.
-    pub const fn check_trust_policy_generation(
+    /// Returns [`SecretsError::AuthPolicyViolation`] if the lease's live trust-policy generation
+    /// does not equal `current_generation` or if the internal authorization state lock is poisoned.
+    pub fn check_trust_policy_generation(
         &self,
         current_generation: u64,
     ) -> Result<(), SecretsError> {
-        if self.trust_policy_generation != current_generation {
+        let state = self.lock_state()?;
+        if state.trust_policy_generation != current_generation {
             return Err(SecretsError::AuthPolicyViolation(
                 "workload lease predates current verifier trust-policy generation",
             ));
@@ -6752,14 +6858,18 @@ impl IssuedLease {
 
     /// Exclusive expiry timestamp (`issued_at + ttl`).
     #[must_use]
-    pub const fn expires_at_secs(&self) -> u64 {
-        self.issued_at_secs + self.ttl_secs
+    pub fn expires_at_secs(&self) -> u64 {
+        self.auth_state
+            .lock()
+            .map_or(0, |state| state.expires_at_secs())
     }
 
     /// Renewal deadline at two-thirds of the lease TTL (`issued_at + (ttl * 2) / 3`).
     #[must_use]
-    pub const fn renewal_threshold_secs(&self) -> u64 {
-        self.issued_at_secs + ((self.ttl_secs * 2) / 3)
+    pub fn renewal_threshold_secs(&self) -> u64 {
+        self.auth_state
+            .lock()
+            .map_or(0, |state| state.renewal_threshold_secs())
     }
 
     /// Evaluate the visible lifecycle state of this lease at `now_secs`.
@@ -6768,13 +6878,9 @@ impl IssuedLease {
         if self.is_revoked() {
             return LeaseState::Revoked;
         }
-        if now_secs < self.issued_at_secs || now_secs >= self.expires_at_secs() {
-            return LeaseState::Expired;
-        }
-        if now_secs >= self.renewal_threshold_secs() {
-            return LeaseState::RenewalAtRisk;
-        }
-        LeaseState::Active
+        self.auth_state
+            .lock()
+            .map_or(LeaseState::Revoked, |state| state.state_at(false, now_secs))
     }
 
     /// Obtain a shared [`LeaseRevocationHandle`] bound to this lease.
@@ -6803,6 +6909,11 @@ impl IssuedLease {
     /// tenant, principal, and current authentication class under
     /// [`LeaseRenewalPolicy::SameAuthClassOnly`].
     ///
+    /// Successful renewal atomically updates the lease's shared authorization state in place so
+    /// every cloned [`IssuedLease`] and previously constructed [`WorkloadCallerContext`] observes
+    /// any narrowed SPIFFE identities, secret purposes, or secret path prefixes immediately. See
+    /// [`Self::renew_with_policy`] for the full renewal contract.
+    ///
     /// # Errors
     ///
     /// Returns [`SecretsError::LeaseRevoked`], [`SecretsError::LeaseExpired`],
@@ -6817,7 +6928,19 @@ impl IssuedLease {
 
     /// Renew this lease by consuming a fresh [`VerifiedWorkloadAuth`] witness under an explicit
     /// [`LeaseRenewalPolicy`], preventing silent auth-class swapping, runtime-to-AppRole
-    /// downgrades, TTL ceiling escalation, and SPIFFE scope expansion.
+    /// downgrades, TTL ceiling escalation, and SPIFFE/purpose/path scope expansion.
+    ///
+    /// # Shared Authorization Propagation Contract
+    ///
+    /// On success, the lease's shared authorization state (`current_auth_class`,
+    /// `authorized_spiffe_ids`, `allowed_purposes`, `allowed_path_prefixes`, validity window,
+    /// `reauth_generation`, and `trust_policy_generation`) is updated atomically under lock.
+    /// Existing cloned [`IssuedLease`] handles and previously constructed [`WorkloadCallerContext`]
+    /// instances are **not** invalidated for scopes that remain authorized; instead, every
+    /// enforcement check and effective-scope accessor reads the live shared state and intersects it
+    /// with any caller-side narrowing so removed SPIFFE identities, purposes, or path prefixes are
+    /// rejected immediately across all handles and contexts. Failed renewals leave the shared
+    /// authorization state untouched.
     ///
     /// # Errors
     ///
@@ -6831,13 +6954,15 @@ impl IssuedLease {
     ) -> Result<(), SecretsError> {
         let (authority_raw_now_secs, authority_high_water_now_secs) =
             self.authority_state.observe_clock()?;
+        let mut state = self.lock_state()?;
+        let revoked = self.is_revoked();
         let now_secs = reauth.authenticated_at_secs;
         for check_secs in [
             authority_raw_now_secs,
             authority_high_water_now_secs,
             now_secs,
         ] {
-            match self.state_at(check_secs) {
+            match state.state_at(revoked, check_secs) {
                 LeaseState::Revoked => return Err(SecretsError::LeaseRevoked),
                 LeaseState::Expired => return Err(SecretsError::LeaseExpired),
                 LeaseState::Active | LeaseState::RenewalAtRisk => {}
@@ -6851,11 +6976,11 @@ impl IssuedLease {
                 "lease renewal requires re-authentication by the bound principal",
             ));
         }
-        if reauth.auth_class != self.current_auth_class {
+        if reauth.auth_class != state.current_auth_class {
             let allowed_upgrade = matches!(
                 policy,
                 LeaseRenewalPolicy::AllowBootstrapUpgradeToRuntimeIdentity
-            ) && self.current_auth_class == WorkloadAuthClass::AppRole
+            ) && state.current_auth_class == WorkloadAuthClass::AppRole
                 && reauth.auth_class.is_runtime_workload_identity();
             if !allowed_upgrade {
                 return Err(SecretsError::AuthPolicyViolation(
@@ -6865,18 +6990,19 @@ impl IssuedLease {
         }
         if !reauth
             .authorized_spiffe_ids
-            .is_subset(&self.authorized_spiffe_ids)
+            .is_subset(&state.authorized_spiffe_ids)
         {
             return Err(SecretsError::AuthPolicyViolation(
                 "lease renewal cannot expand verifier-authorized SPIFFE identities",
             ));
         }
-        if !reauth.allowed_purposes.is_subset(&self.allowed_purposes) {
+        if !reauth.allowed_purposes.is_subset(&state.allowed_purposes) {
             return Err(SecretsError::AuthPolicyViolation(
                 "lease renewal cannot expand verifier-authorized secret purposes",
             ));
         }
-        if !path_prefixes_are_narrowed(&reauth.allowed_path_prefixes, &self.allowed_path_prefixes) {
+        if !path_prefixes_are_narrowed(&reauth.allowed_path_prefixes, &state.allowed_path_prefixes)
+        {
             return Err(SecretsError::AuthPolicyViolation(
                 "lease renewal cannot expand verifier-authorized secret path prefixes",
             ));
@@ -6914,19 +7040,19 @@ impl IssuedLease {
                 "lease renewal witness predates current verifier trust-policy generation",
             ));
         }
-        if reauth.trust_policy_generation < self.trust_policy_generation {
+        if reauth.trust_policy_generation < state.trust_policy_generation {
             return Err(SecretsError::AuthPolicyViolation(
                 "lease renewal cannot regress verifier trust-policy generation",
             ));
         }
-        self.issued_at_secs = now_secs;
-        self.ttl_secs = new_ttl_secs;
-        self.current_auth_class = reauth.auth_class;
-        self.authorized_spiffe_ids = reauth.authorized_spiffe_ids;
-        self.allowed_purposes = reauth.allowed_purposes;
-        self.allowed_path_prefixes = reauth.allowed_path_prefixes;
-        self.reauth_generation += 1;
-        self.trust_policy_generation = reauth.trust_policy_generation;
+        state.issued_at_secs = now_secs;
+        state.ttl_secs = new_ttl_secs;
+        state.current_auth_class = reauth.auth_class;
+        state.authorized_spiffe_ids = reauth.authorized_spiffe_ids;
+        state.allowed_purposes = reauth.allowed_purposes;
+        state.allowed_path_prefixes = reauth.allowed_path_prefixes;
+        state.reauth_generation += 1;
+        state.trust_policy_generation = reauth.trust_policy_generation;
         Ok(())
     }
 }
@@ -6935,7 +7061,10 @@ impl IssuedLease {
 ///
 /// Authorized SPIFFE identities, secret purposes, and secret path prefixes are derived strictly
 /// from the cryptographically verified [`IssuedLease`] (optionally narrowed by the caller) and
-/// can never be expanded beyond verifier-bound grants.
+/// can never be expanded beyond verifier-bound grants. Every enforcement check and scope accessor
+/// evaluates the live shared authorization state of the underlying [`IssuedLease`] intersected
+/// with this caller's construction-time narrowing so scope reductions applied during renewal take
+/// effect immediately on previously constructed contexts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkloadCallerContext {
     lease: IssuedLease,
@@ -6947,17 +7076,20 @@ impl WorkloadCallerContext {
     /// Construct a least-privilege workload caller context bound strictly to a verified
     /// [`IssuedLease`].
     ///
-    /// Callers may narrow `allowed_purposes` and `allowed_path_prefixes` relative to the
+    /// Callers may narrow `allowed_purposes` and `allowed_path_prefixes` relative to the live
     /// verifier-bound grants on `lease`, but any attempt to request a purpose or path prefix
     /// outside `lease.allowed_purposes()` / `lease.allowed_path_prefixes()` fails closed.
     /// Callers granted [`SecretPurpose::TransportPki`] inherit their allowed SPIFFE identities
     /// exclusively from `lease.authorized_spiffe_ids()`, which must be non-empty.
     ///
+    /// Subsequent renewals that further narrow `lease` propagate immediately to this context's
+    /// enforcement checks and effective scope accessors.
+    ///
     /// # Errors
     ///
     /// Returns [`SecretsError::AuthPolicyViolation`] or [`SecretsError::InvalidSecretRef`] /
     /// [`SecretsError::ForbiddenCustodyDomain`] if `allowed_purposes` or `allowed_path_prefixes`
-    /// is empty, requests any purpose or path prefix outside the verifier-bound lease grants,
+    /// is empty, requests any purpose or path prefix outside the live verifier-bound lease grants,
     /// `TransportPki` is requested without verifier-authorized SPIFFE identities on the lease, or
     /// any path prefix fails canonical path validation.
     pub fn from_lease(
@@ -6965,7 +7097,13 @@ impl WorkloadCallerContext {
         allowed_purposes: BTreeSet<SecretPurpose>,
         allowed_path_prefixes: BTreeSet<String>,
     ) -> Result<Self, SecretsError> {
-        lease.check_current_trust_policy_generation()?;
+        let state = lease.snapshot_state()?;
+        let current_tenant_gen = lease.authority_state.tenant_generation(&lease.tenant_id)?;
+        if state.trust_policy_generation != current_tenant_gen {
+            return Err(SecretsError::AuthPolicyViolation(
+                "workload lease predates current verifier trust-policy generation",
+            ));
+        }
         if allowed_purposes.is_empty() {
             return Err(SecretsError::AuthPolicyViolation(
                 "workload caller must have at least one explicitly allowed purpose",
@@ -6979,18 +7117,18 @@ impl WorkloadCallerContext {
         for prefix in &allowed_path_prefixes {
             validate_secret_path(prefix)?;
         }
-        if !allowed_purposes.is_subset(lease.allowed_purposes()) {
+        if !allowed_purposes.is_subset(&state.allowed_purposes) {
             return Err(SecretsError::AuthPolicyViolation(
                 "workload caller requested a secret purpose not authorized by the verified lease",
             ));
         }
-        if !path_prefixes_are_narrowed(&allowed_path_prefixes, lease.allowed_path_prefixes()) {
+        if !path_prefixes_are_narrowed(&allowed_path_prefixes, &state.allowed_path_prefixes) {
             return Err(SecretsError::AuthPolicyViolation(
                 "workload caller requested a secret path prefix outside the verified lease scope",
             ));
         }
         if allowed_purposes.contains(&SecretPurpose::TransportPki)
-            && lease.authorized_spiffe_ids().is_empty()
+            && state.authorized_spiffe_ids.is_empty()
         {
             return Err(SecretsError::AuthPolicyViolation(
                 "TransportPki callers require at least one verifier-authorized SPIFFE identity bound to the lease",
@@ -7009,22 +7147,27 @@ impl WorkloadCallerContext {
         &self.lease
     }
 
-    /// Verifier-authorized SPIFFE identities bound to this caller's lease.
+    /// Live verifier-authorized SPIFFE identities bound to this caller's lease.
     #[must_use]
-    pub const fn allowed_spiffe_ids(&self) -> &BTreeSet<ParsedSpiffeId> {
+    pub fn allowed_spiffe_ids(&self) -> BTreeSet<ParsedSpiffeId> {
         self.lease.authorized_spiffe_ids()
     }
 
-    /// Secret purposes authorized for this caller context.
+    /// Effective secret purposes currently authorized for this caller context (the intersection of
+    /// this caller's construction-time purposes and the underlying lease's live purposes).
     #[must_use]
-    pub const fn allowed_purposes(&self) -> &BTreeSet<SecretPurpose> {
-        &self.allowed_purposes
+    pub fn allowed_purposes(&self) -> BTreeSet<SecretPurpose> {
+        let live = self.lease.allowed_purposes();
+        self.allowed_purposes.intersection(&live).copied().collect()
     }
 
-    /// Normalized secret path prefixes authorized for this caller context.
+    /// Effective normalized secret path prefixes currently authorized for this caller context (the
+    /// segment-delimited intersection of this caller's construction-time prefixes and the
+    /// underlying lease's live prefixes).
     #[must_use]
-    pub const fn allowed_path_prefixes(&self) -> &BTreeSet<String> {
-        &self.allowed_path_prefixes
+    pub fn allowed_path_prefixes(&self) -> BTreeSet<String> {
+        let live = self.lease.allowed_path_prefixes();
+        intersect_path_prefixes(&self.allowed_path_prefixes, &live)
     }
 
     /// Observe the verifier authority's raw and monotonic high-water timestamps for provider
@@ -7033,8 +7176,12 @@ impl WorkloadCallerContext {
         self.lease.authority_state.observe_clock()
     }
 
-    /// Enforce lease validity, live verifier trust-policy generation, tenant match, purpose
-    /// allowlist, and segment-boundary path prefix match for `secret_ref` using `clock`.
+    /// Enforce live lease validity, live verifier trust-policy generation, tenant match, live
+    /// purpose allowlist, and live segment-boundary path prefix match for `secret_ref` using
+    /// `clock`.
+    ///
+    /// Reads one consistent snapshot of the underlying lease's shared authorization state so
+    /// narrowing renewals applied to any clone of the lease take effect immediately.
     ///
     /// # Errors
     ///
@@ -7048,31 +7195,46 @@ impl WorkloadCallerContext {
     ) -> Result<(), SecretsError> {
         let (authority_raw_now_secs, authority_high_water_now_secs) =
             self.lease.authority_state.observe_clock()?;
+        let state = self.lease.snapshot_state()?;
+        let revoked = self.lease.is_revoked();
         for now_secs in [
             authority_raw_now_secs,
             authority_high_water_now_secs,
             clock.now_secs(),
         ] {
-            match self.lease.state_at(now_secs) {
+            match state.state_at(revoked, now_secs) {
                 LeaseState::Revoked => return Err(SecretsError::LeaseRevoked),
                 LeaseState::Expired => return Err(SecretsError::LeaseExpired),
                 LeaseState::Active | LeaseState::RenewalAtRisk => {}
             }
         }
-        self.lease.check_current_trust_policy_generation()?;
+        let current_tenant_gen = self
+            .lease
+            .authority_state
+            .tenant_generation(&self.lease.tenant_id)?;
+        if state.trust_policy_generation != current_tenant_gen {
+            return Err(SecretsError::AuthPolicyViolation(
+                "workload lease predates current verifier trust-policy generation",
+            ));
+        }
         if secret_ref.tenant_id() != self.lease.tenant_id() {
             return Err(SecretsError::TenantMismatch);
         }
-        if !self.allowed_purposes.contains(&secret_ref.purpose()) {
+        let purpose = secret_ref.purpose();
+        if !self.allowed_purposes.contains(&purpose) || !state.allowed_purposes.contains(&purpose) {
             return Err(SecretsError::PathNotAuthorized(
                 "caller is not authorized for this secret purpose",
             ));
         }
-        let path_allowed = self
+        let caller_path_allowed = self
             .allowed_path_prefixes
             .iter()
             .any(|prefix| path_prefix_matches(secret_ref.path(), prefix));
-        if !path_allowed {
+        let lease_path_allowed = state
+            .allowed_path_prefixes
+            .iter()
+            .any(|prefix| path_prefix_matches(secret_ref.path(), prefix));
+        if !caller_path_allowed || !lease_path_allowed {
             return Err(SecretsError::PathNotAuthorized(
                 "caller is not authorized for this secret path prefix",
             ));
@@ -7083,9 +7245,12 @@ impl WorkloadCallerContext {
     /// Enforce that this authenticated caller is authorized to request a transport leaf
     /// certificate for `spiffe_id` under `tenant_id` using `clock`.
     ///
-    /// Prevents intra-tenant lateral impersonation where a compromised workload with `TransportPki`
-    /// capability requests a leaf certificate carrying another workload's SPIFFE identity, and
-    /// fails closed whenever the originating verifier has updated or removed trust policies.
+    /// Reads one consistent snapshot of the underlying lease's shared authorization state so
+    /// SPIFFE identity or purpose narrowing applied during renewal rejects removed identities
+    /// immediately. Prevents intra-tenant lateral impersonation where a compromised workload with
+    /// `TransportPki` capability requests a leaf certificate carrying another workload's SPIFFE
+    /// identity, and fails closed whenever the originating verifier has updated or removed trust
+    /// policies.
     ///
     /// # Errors
     ///
@@ -7100,27 +7265,41 @@ impl WorkloadCallerContext {
     ) -> Result<(), SecretsError> {
         let (authority_raw_now_secs, authority_high_water_now_secs) =
             self.lease.authority_state.observe_clock()?;
+        let state = self.lease.snapshot_state()?;
+        let revoked = self.lease.is_revoked();
         for now_secs in [
             authority_raw_now_secs,
             authority_high_water_now_secs,
             clock.now_secs(),
         ] {
-            match self.lease.state_at(now_secs) {
+            match state.state_at(revoked, now_secs) {
                 LeaseState::Revoked => return Err(SecretsError::LeaseRevoked),
                 LeaseState::Expired => return Err(SecretsError::LeaseExpired),
                 LeaseState::Active | LeaseState::RenewalAtRisk => {}
             }
         }
-        self.lease.check_current_trust_policy_generation()?;
+        let current_tenant_gen = self
+            .lease
+            .authority_state
+            .tenant_generation(&self.lease.tenant_id)?;
+        if state.trust_policy_generation != current_tenant_gen {
+            return Err(SecretsError::AuthPolicyViolation(
+                "workload lease predates current verifier trust-policy generation",
+            ));
+        }
         if tenant_id != self.lease.tenant_id() {
             return Err(SecretsError::TenantMismatch);
         }
-        if !self.allowed_purposes.contains(&SecretPurpose::TransportPki) {
+        if !self.allowed_purposes.contains(&SecretPurpose::TransportPki)
+            || !state
+                .allowed_purposes
+                .contains(&SecretPurpose::TransportPki)
+        {
             return Err(SecretsError::PathNotAuthorized(
                 "caller is not authorized for transport PKI issuance",
             ));
         }
-        if !self.allowed_spiffe_ids().contains(spiffe_id) {
+        if !state.authorized_spiffe_ids.contains(spiffe_id) {
             return Err(SecretsError::PathNotAuthorized(
                 "caller is not authorized to mint a certificate for this SPIFFE identity",
             ));
@@ -7211,23 +7390,26 @@ mod unit_tests {
             tenant_id: tenant_a.clone(),
             principal_id: principal_a.clone(),
             original_auth_class: WorkloadAuthClass::SpiffeWorkloadApi,
-            current_auth_class: WorkloadAuthClass::SpiffeWorkloadApi,
             original_max_token_ttl_secs: 600,
-            authorized_spiffe_ids: BTreeSet::from([spiffe_a.clone()]),
-            allowed_purposes: BTreeSet::from([SecretPurpose::DatabaseCredential]),
-            allowed_path_prefixes: BTreeSet::from(["tenant/app".to_owned()]),
             original_issued_at_secs: 1_000,
-            issued_at_secs: 1_000,
-            ttl_secs: 300,
             max_total_lifetime_secs: 3_600,
             revoked: Arc::new(AtomicBool::new(false)),
-            reauth_generation: 0,
-            trust_policy_generation: 1,
+            auth_state: Arc::new(Mutex::new(LeaseAuthorizationState {
+                current_auth_class: WorkloadAuthClass::SpiffeWorkloadApi,
+                authorized_spiffe_ids: BTreeSet::from([spiffe_a.clone()]),
+                allowed_purposes: BTreeSet::from([SecretPurpose::DatabaseCredential]),
+                allowed_path_prefixes: BTreeSet::from(["tenant/app".to_owned()]),
+                issued_at_secs: 1_000,
+                ttl_secs: 300,
+                reauth_generation: 0,
+                trust_policy_generation: 1,
+            })),
             authority_state: Arc::clone(&authority_a),
         };
 
         let base = make_lease();
         assert_eq!(base, make_lease());
+        assert_eq!(base, base.clone());
 
         let mut mutated = make_lease();
         mutated.lease_id = "lease-02".to_owned();
@@ -7245,36 +7427,37 @@ mod unit_tests {
         mutated.original_auth_class = WorkloadAuthClass::OidcWorkloadIdentity;
         assert_ne!(base, mutated);
 
-        let mut mutated = make_lease();
-        mutated.current_auth_class = WorkloadAuthClass::AppRole;
+        let mutated = make_lease();
+        mutated.lock_state()?.current_auth_class = WorkloadAuthClass::AppRole;
         assert_ne!(base, mutated);
 
         let mut mutated = make_lease();
         mutated.original_max_token_ttl_secs = 900;
         assert_ne!(base, mutated);
 
-        let mut mutated = make_lease();
-        mutated.authorized_spiffe_ids = BTreeSet::from([spiffe_b]);
+        let mutated = make_lease();
+        mutated.lock_state()?.authorized_spiffe_ids = BTreeSet::from([spiffe_b]);
         assert_ne!(base, mutated);
 
-        let mut mutated = make_lease();
-        mutated.allowed_purposes = BTreeSet::from([SecretPurpose::ConnectorCredential]);
+        let mutated = make_lease();
+        mutated.lock_state()?.allowed_purposes =
+            BTreeSet::from([SecretPurpose::ConnectorCredential]);
         assert_ne!(base, mutated);
 
-        let mut mutated = make_lease();
-        mutated.allowed_path_prefixes = BTreeSet::from(["tenant/other".to_owned()]);
+        let mutated = make_lease();
+        mutated.lock_state()?.allowed_path_prefixes = BTreeSet::from(["tenant/other".to_owned()]);
         assert_ne!(base, mutated);
 
         let mut mutated = make_lease();
         mutated.original_issued_at_secs = 1_001;
         assert_ne!(base, mutated);
 
-        let mut mutated = make_lease();
-        mutated.issued_at_secs = 1_001;
+        let mutated = make_lease();
+        mutated.lock_state()?.issued_at_secs = 1_001;
         assert_ne!(base, mutated);
 
-        let mut mutated = make_lease();
-        mutated.ttl_secs = 301;
+        let mutated = make_lease();
+        mutated.lock_state()?.ttl_secs = 301;
         assert_ne!(base, mutated);
 
         let mut mutated = make_lease();
@@ -7285,12 +7468,12 @@ mod unit_tests {
         mutated.revoked.store(true, Ordering::SeqCst);
         assert_ne!(base, mutated);
 
-        let mut mutated = make_lease();
-        mutated.reauth_generation = 1;
+        let mutated = make_lease();
+        mutated.lock_state()?.reauth_generation = 1;
         assert_ne!(base, mutated);
 
-        let mut mutated = make_lease();
-        mutated.trust_policy_generation = 2;
+        let mutated = make_lease();
+        mutated.lock_state()?.trust_policy_generation = 2;
         assert_ne!(base, mutated);
         let mut mutated = make_lease();
         mutated.authority_state = authority_b;
@@ -7300,11 +7483,12 @@ mod unit_tests {
 
         // Defensive check: a lease with TransportPki purpose but empty authorized_spiffe_ids is
         // rejected fail-closed by WorkloadCallerContext::from_lease.
-        let mut pki_no_spiffe = make_lease();
-        pki_no_spiffe.authorized_spiffe_ids.clear();
-        pki_no_spiffe
-            .allowed_purposes
-            .insert(SecretPurpose::TransportPki);
+        let pki_no_spiffe = make_lease();
+        {
+            let mut state = pki_no_spiffe.lock_state()?;
+            state.authorized_spiffe_ids.clear();
+            state.allowed_purposes.insert(SecretPurpose::TransportPki);
+        }
         assert!(matches!(
             WorkloadCallerContext::from_lease(
                 pki_no_spiffe,
@@ -8773,21 +8957,23 @@ mod unit_tests {
             tenant_id: tenant.clone(),
             principal_id: principal.clone(),
             original_auth_class: WorkloadAuthClass::SpiffeWorkloadApi,
-            current_auth_class: WorkloadAuthClass::SpiffeWorkloadApi,
             original_max_token_ttl_secs: 600,
-            authorized_spiffe_ids: BTreeSet::from([spiffe.clone()]),
-            allowed_purposes: BTreeSet::from([
-                SecretPurpose::DatabaseCredential,
-                SecretPurpose::TransportPki,
-            ]),
-            allowed_path_prefixes: BTreeSet::from(["tenant/app".to_owned()]),
             original_issued_at_secs: 10_000,
-            issued_at_secs: 10_000,
-            ttl_secs: 100,
             max_total_lifetime_secs: 3_600,
             revoked: Arc::new(AtomicBool::new(false)),
-            reauth_generation: 0,
-            trust_policy_generation: 1,
+            auth_state: Arc::new(Mutex::new(LeaseAuthorizationState {
+                current_auth_class: WorkloadAuthClass::SpiffeWorkloadApi,
+                authorized_spiffe_ids: BTreeSet::from([spiffe.clone()]),
+                allowed_purposes: BTreeSet::from([
+                    SecretPurpose::DatabaseCredential,
+                    SecretPurpose::TransportPki,
+                ]),
+                allowed_path_prefixes: BTreeSet::from(["tenant/app".to_owned()]),
+                issued_at_secs: 10_000,
+                ttl_secs: 100,
+                reauth_generation: 0,
+                trust_policy_generation: 1,
+            })),
             authority_state: Arc::clone(&authority),
         };
         let caller = WorkloadCallerContext::from_lease(
