@@ -399,7 +399,8 @@ pub struct BreakGlassReviewerRecord {
     pub decision: BreakGlassReviewOutcome,
 }
 
-/// Persisted break-glass emergency session snapshot validated by [`BreakGlassSession::restore`].
+/// Persisted break-glass emergency session snapshot validated by
+/// [`BreakGlassSession::restore_with_committed_policy`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BreakGlassSessionRecord {
     /// Canonical session identifier.
@@ -920,47 +921,14 @@ impl BreakGlassSession {
         Ok((session, evidence))
     }
 
-    /// Rehydrate a persisted [`BreakGlassSession`] from a [`BreakGlassSessionRecord`], enforcing
-    /// every domain invariant across TTL bounds, lifecycle state, monotonic revision floors,
-    /// internal consistency against `record.required_review_policy`, termination metadata,
-    /// revocation attribution, and post-hoc review quorum / incident-flag integrity.
+    /// Internal core rehydration validator invoked by [`Self::restore_with_committed_policy`]
+    /// after verifying exact equality against the session's externally authenticated initiation
+    /// policy.
     ///
-    /// # Persistence-Rehydration Trust Boundary
-    ///
-    /// This constructor is intended solely for storage adapters rehydrating authenticated rows
-    /// loaded from persistence. The returned value carries an internal rehydration marker
-    /// ([`Self::is_unmodified_rehydration`] returns `true`) until a validated domain lifecycle
-    /// transition runs on it; repository write paths MUST reject unmodified rehydrated values and
-    /// validate persisted updates through [`Self::validate_persisted_transition`].
-    ///
-    /// Note that `restore` checks internal consistency of the supplied record; verifying storage
-    /// authenticity (preventing tampered `required_review_policy` rows in a compromised store) is
-    /// a storage-adapter obligation. Callers holding the session's externally authenticated
-    /// committed policy from the immutable initiation [`BreakGlassEvidenceRecord`] SHOULD prefer
-    /// [`Self::restore_with_committed_policy`] (NOT the mutable current
-    /// [`Tenant::break_glass_review_policy`], which may legitimately change after a session is
-    /// initiated).
-    ///
-    /// Storage adapters implementing [`crate::ports::BreakGlassRepository`] MUST reconstruct
-    /// persisted sessions through this boundary (or [`Self::restore_with_committed_policy`] /
-    /// [`Self::restore_with_minimum_policy`]).
-    ///
-    /// # Errors
-    ///
-    /// Returns:
-    /// - [`TenancyError::NilTenantForbidden`] if `record.tenant_id` is nil.
-    /// - [`TenancyError::InvalidBreakGlassTtl`] if `expires_at_unix_secs - started_at_unix_secs`
-    ///   is outside `1..=MAX_BREAK_GLASS_TTL_SECS` or overflows `i64`.
-    /// - [`TenancyError::BreakGlassPolicyDowngrade`] if a reviewed session's recorded
-    ///   `review_policy` is weaker than `record.required_review_policy`.
-    /// - [`TenancyError::RequesterCannotApproveSelf`] if any persisted reviewer or alias matches
-    ///   the requester by `principal_id` or `(issuer, subject)`.
-    /// - [`TenancyError::BreakGlassQuorumNotMet`] if an approved reviewed session does not satisfy
-    ///   its recorded [`BreakGlassReviewPolicy`].
-    /// - [`TenancyError::InvalidIdentifier`] if justification/revocation display text,
-    ///   termination/revocation/review metadata consistency, non-negative timestamps, minimum
-    ///   reachable revision, or canonical reviewer equivalence-class invariants are violated.
-    pub fn restore(record: BreakGlassSessionRecord) -> Result<Self, TenancyError> {
+    /// Kept module-private so neither external callers nor repository adapters can rehydrate a
+    /// persisted [`BreakGlassSessionRecord`] without supplying its immutable committed initiation
+    /// policy.
+    fn restore(record: BreakGlassSessionRecord) -> Result<Self, TenancyError> {
         if record.tenant_id.is_nil() {
             return Err(TenancyError::NilTenantForbidden);
         }
@@ -1457,9 +1425,9 @@ impl BreakGlassSession {
         &self.reviewers
     }
 
-    /// Return `true` iff this value was freshly constructed by [`Self::restore`] (or
-    /// [`Self::restore_with_committed_policy`] / [`Self::restore_with_minimum_policy`]) and has
-    /// not yet undergone any validated domain lifecycle transition.
+    /// Return `true` iff this value was freshly constructed by
+    /// [`Self::restore_with_committed_policy`] and has not yet undergone any validated domain
+    /// lifecycle transition.
     ///
     /// Repository write paths MUST reject unmodified rehydrated sessions so callers cannot forge
     /// arbitrary session transitions by constructing a [`BreakGlassSessionRecord`] and passing it
@@ -1664,9 +1632,21 @@ impl BreakGlassSession {
         Ok(())
     }
 
-    /// Rehydrate a persisted [`BreakGlassSession`] while asserting exact equality against the
-    /// session's externally authenticated initiation policy (`committed_required_policy`, sourced
-    /// from the immutable initiation [`BreakGlassEvidenceRecord`]).
+    /// Rehydrate a persisted [`BreakGlassSession`] from a [`BreakGlassSessionRecord`] while
+    /// asserting exact equality against the session's externally authenticated initiation policy
+    /// (`committed_required_policy`, sourced from the immutable initiation
+    /// [`BreakGlassEvidenceRecord`]) and enforcing every domain invariant across TTL bounds,
+    /// lifecycle state, monotonic revision floors, termination metadata, revocation attribution,
+    /// and post-hoc review quorum / incident-flag integrity.
+    ///
+    /// # Persistence-Rehydration Trust Boundary
+    ///
+    /// This constructor is the sole public rehydration entry point for storage adapters
+    /// implementing [`crate::ports::BreakGlassRepository`]. The returned value carries an internal
+    /// rehydration marker ([`Self::is_unmodified_rehydration`] returns `true`) until a validated
+    /// domain lifecycle transition runs on it; repository write paths MUST reject unmodified
+    /// rehydrated values and validate persisted updates through
+    /// [`Self::validate_persisted_transition`].
     ///
     /// Unlike checking against a mutable live [`Tenant::break_glass_review_policy`], matching
     /// against the session's immutable initiation evidence guarantees that a later tenant policy
@@ -1677,10 +1657,21 @@ impl BreakGlassSession {
     ///
     /// Returns:
     /// - [`TenancyError::BreakGlassPolicyDowngrade`] if
-    ///   `record.required_review_policy.required_quorum() < committed_required_policy.required_quorum()`.
+    ///   `record.required_review_policy.required_quorum() < committed_required_policy.required_quorum()`
+    ///   or if a reviewed session's recorded `review_policy` is weaker than
+    ///   `record.required_review_policy`.
     /// - [`TenancyError::InvalidIdentifier`] (`field: "required_review_policy"`) if
-    ///   `record.required_review_policy.required_quorum() > committed_required_policy.required_quorum()`.
-    /// - Any error returned by [`Self::restore`].
+    ///   `record.required_review_policy.required_quorum() > committed_required_policy.required_quorum()`,
+    ///   or other `InvalidIdentifier` variants if justification/revocation display text,
+    ///   termination/revocation/review metadata consistency, non-negative timestamps, minimum
+    ///   reachable revision, or canonical reviewer equivalence-class invariants are violated.
+    /// - [`TenancyError::NilTenantForbidden`] if `record.tenant_id` is nil.
+    /// - [`TenancyError::InvalidBreakGlassTtl`] if `expires_at_unix_secs - started_at_unix_secs`
+    ///   is outside `1..=MAX_BREAK_GLASS_TTL_SECS` or overflows `i64`.
+    /// - [`TenancyError::RequesterCannotApproveSelf`] if any persisted reviewer or alias matches
+    ///   the requester by `principal_id` or `(issuer, subject)`.
+    /// - [`TenancyError::BreakGlassQuorumNotMet`] if an approved reviewed session does not satisfy
+    ///   its recorded [`BreakGlassReviewPolicy`].
     pub fn restore_with_committed_policy(
         record: BreakGlassSessionRecord,
         committed_required_policy: BreakGlassReviewPolicy,
@@ -1696,33 +1687,6 @@ impl BreakGlassSession {
         if recorded > committed {
             return Err(TenancyError::InvalidIdentifier {
                 field: "required_review_policy",
-            });
-        }
-        Self::restore(record)
-    }
-
-    /// Rehydrate a persisted [`BreakGlassSession`] while additionally enforcing an externally
-    /// authenticated minimum post-hoc review policy floor (`min_required_policy`), preventing a
-    /// tampered database row from silently downgrading `record.required_review_policy`.
-    ///
-    /// Callers that have access to the session's immutable initiation [`BreakGlassEvidenceRecord`]
-    /// SHOULD prefer [`Self::restore_with_committed_policy`]; do not pass a mutable current
-    /// [`Tenant::break_glass_review_policy`] here if the tenant policy may have been tightened
-    /// after session initiation.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TenancyError::BreakGlassPolicyDowngrade`] if
-    /// `record.required_review_policy.required_quorum() < min_required_policy.required_quorum()`,
-    /// or any error returned by [`Self::restore`].
-    pub fn restore_with_minimum_policy(
-        record: BreakGlassSessionRecord,
-        min_required_policy: BreakGlassReviewPolicy,
-    ) -> Result<Self, TenancyError> {
-        if record.required_review_policy.required_quorum() < min_required_policy.required_quorum() {
-            return Err(TenancyError::BreakGlassPolicyDowngrade {
-                required: min_required_policy.required_quorum(),
-                supplied: record.required_review_policy.required_quorum(),
             });
         }
         Self::restore(record)
@@ -6055,6 +6019,8 @@ mod tests {
 
         struct InMemoryBreakGlassRepo {
             sessions: RefCell<BTreeMap<(TenantId, BreakGlassSessionId), BreakGlassSessionRecord>>,
+            committed_policies:
+                RefCell<BTreeMap<(TenantId, BreakGlassSessionId), BreakGlassReviewPolicy>>,
         }
 
         impl BreakGlassRepository for InMemoryBreakGlassRepo {
@@ -6063,12 +6029,21 @@ mod tests {
                 tenant_id: &TenantId,
                 session_id: &BreakGlassSessionId,
             ) -> Result<Option<BreakGlassSession>, TenancyError> {
-                match self
-                    .sessions
-                    .borrow()
-                    .get(&(tenant_id.clone(), session_id.clone()))
-                {
-                    Some(rec) => Ok(Some(BreakGlassSession::restore(rec.clone())?)),
+                let key = (tenant_id.clone(), session_id.clone());
+                let sessions = self.sessions.borrow();
+                let committed_policies = self.committed_policies.borrow();
+                match sessions.get(&key) {
+                    Some(rec) => {
+                        let committed = committed_policies.get(&key).copied().ok_or_else(|| {
+                            TenancyError::Repository(
+                                "missing committed break-glass initiation policy".to_owned(),
+                            )
+                        })?;
+                        Ok(Some(BreakGlassSession::restore_with_committed_policy(
+                            rec.clone(),
+                            committed,
+                        )?))
+                    }
                     None => Ok(None),
                 }
             }
@@ -6085,6 +6060,7 @@ mod tests {
                 }
                 let key = (session.tenant_id().clone(), session.id().clone());
                 let mut sessions = self.sessions.borrow_mut();
+                let mut committed_policies = self.committed_policies.borrow_mut();
                 let current_rec = sessions.get(&key).cloned();
                 match (expected_revision, current_rec) {
                     (None, None) => {
@@ -6094,6 +6070,12 @@ mod tests {
                                 actual_revision: session.revision(),
                             });
                         }
+                        if committed_policies.contains_key(&key) {
+                            return Err(TenancyError::Repository(
+                                "stale committed break-glass initiation policy present".to_owned(),
+                            ));
+                        }
+                        committed_policies.insert(key.clone(), session.required_review_policy());
                     }
                     (None, Some(existing)) => {
                         return Err(TenancyError::Conflict {
@@ -6108,7 +6090,13 @@ mod tests {
                                 actual_revision: existing.revision,
                             });
                         }
-                        let current = BreakGlassSession::restore(existing)?;
+                        let committed = committed_policies.get(&key).copied().ok_or_else(|| {
+                            TenancyError::Repository(
+                                "missing committed break-glass initiation policy".to_owned(),
+                            )
+                        })?;
+                        let current =
+                            BreakGlassSession::restore_with_committed_policy(existing, committed)?;
                         current.validate_persisted_transition(session)?;
                     }
                     (Some(expected), None) => {
@@ -6163,6 +6151,7 @@ mod tests {
 
         let repo = InMemoryBreakGlassRepo {
             sessions: RefCell::new(BTreeMap::new()),
+            committed_policies: RefCell::new(BTreeMap::new()),
         };
         repo.save_session(&session_v1, None)?;
         assert_eq!(
@@ -7098,7 +7087,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_with_minimum_policy_and_evidence_commit_required_review_policy()
+    fn restore_with_committed_policy_and_evidence_commit_required_review_policy()
     -> Result<(), TenancyError> {
         let mut tenant = active_tenant(0x65, "hospital-policy-floor", None)?;
         let policy_two = BreakGlassReviewPolicy::new(2)?;
@@ -7151,28 +7140,32 @@ mod tests {
         assert_eq!(init_evidence.required_review_policy(), policy_three);
 
         let record = session.to_record();
-        // Equal or weaker minimum policy floor succeeds.
+        // Exact committed policy succeeds.
         let restored_eq =
-            BreakGlassSession::restore_with_minimum_policy(record.clone(), policy_three)?;
+            BreakGlassSession::restore_with_committed_policy(record.clone(), policy_three)?;
         assert_eq!(restored_eq.required_review_policy(), policy_three);
-        let restored_gt =
-            BreakGlassSession::restore_with_minimum_policy(record.clone(), policy_two)?;
-        assert_eq!(restored_gt.required_review_policy(), policy_three);
 
-        // Tampered record below externally authenticated minimum floor is rejected.
+        // Both upward mismatch (stored > committed) and downward mismatch (stored < committed)
+        // fail closed.
         assert_eq!(
-            BreakGlassSession::restore_with_minimum_policy(record.clone(), policy_four),
+            BreakGlassSession::restore_with_committed_policy(record.clone(), policy_two),
+            Err(TenancyError::InvalidIdentifier {
+                field: "required_review_policy",
+            })
+        );
+        assert_eq!(
+            BreakGlassSession::restore_with_committed_policy(record.clone(), policy_four),
             Err(TenancyError::BreakGlassPolicyDowngrade {
                 required: 4,
                 supplied: 3,
             })
         );
 
-        // Underlying restore validation still executes when the floor passes.
+        // Underlying restore validation still executes when the committed policy matches.
         let mut bad_record = record;
         bad_record.tenant_id = TenantId::nil();
         assert_eq!(
-            BreakGlassSession::restore_with_minimum_policy(bad_record, policy_three),
+            BreakGlassSession::restore_with_committed_policy(bad_record, policy_three),
             Err(TenancyError::NilTenantForbidden)
         );
 
