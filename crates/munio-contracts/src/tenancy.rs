@@ -62,7 +62,11 @@ pub const MAX_PG_IDENTIFIER_LEN: usize = 63;
 /// sessions across checkouts MUST run `DISCARD ALL` (or `RESET ALL` when prepared statements are
 /// managed explicitly), and storage adapters MUST run [`TenantRlsDdl::rls_posture_check_sql`] and
 /// [`ResolverRlsDdl::rls_posture_check_sql`] on an unbound connection at startup/migration and
-/// fail closed unless `rls_posture_valid` evaluates to `true`.
+/// fail closed unless `rls_posture_valid` evaluates to `true`. Because
+/// `pg_catalog.current_setting('<guc>', true)` inspects only the executing backend's current
+/// configuration, protection across pooled connections also depends on the prescribed pool reset
+/// and transaction-local binding of every canonical GUC (an optional per-checkout canonical-GUC
+/// check can provide additional validation across connections).
 ///
 /// # PostgreSQL Deployment Conditions
 ///
@@ -472,12 +476,15 @@ impl TenantRlsDdl {
     ///   roles (`setrole = 0`), [`Self::app_role`], or any role connected to [`Self::app_role`]
     ///   via `MEMBER` reachability in either direction (covering parent roles and login roles
     ///   granted membership in [`Self::app_role`]),
-    /// - `pg_catalog.current_setting('<guc>', true)` evaluates to unset or empty (`''`) for every
-    ///   canonical application and resolver GUC in [`ContextGucStatement::ALL`] and
-    ///   [`ResolverContextGucStatement::ALL`] (catching `ALTER SYSTEM`, `postgresql.conf`, startup
-    ///   `-c`/`PGOPTIONS`, and leaked session-scoped `SET munio.*` values even though PostgreSQL
-    ///   marks unregistered custom placeholder GUCs with `GUC_NO_SHOW_ALL`, omitting them from
-    ///   `pg_catalog.pg_settings`), and
+    /// - `pg_catalog.current_setting('<guc>', true)` evaluates to unset or empty (`''`) in the
+    ///   executing session for every canonical application and resolver GUC in
+    ///   [`ContextGucStatement::ALL`] and [`ResolverContextGucStatement::ALL`] (catching
+    ///   `ALTER SYSTEM`, `postgresql.conf`, startup `-c`/`PGOPTIONS`, and leaked session-scoped
+    ///   `SET munio.*` values when visible in the executing session, even though PostgreSQL marks
+    ///   unregistered custom placeholder GUCs with `GUC_NO_SHOW_ALL`, omitting them from
+    ///   `pg_catalog.pg_settings`; protection across other pooled connections also depends on the
+    ///   prescribed pool reset and transaction-local binding of every canonical GUC, with an
+    ///   optional per-checkout canonical-GUC check for additional validation), and
     /// - `pg_catalog.pg_settings` contains zero active, server-default, or non-`default`-source
     ///   `munio.*` GUC settings (covering any extension-registered `munio.*` parameters visible in
     ///   `pg_settings`).
@@ -896,11 +903,14 @@ impl ResolverRlsDdl {
     ///   defaults) scoped cluster-wide (`setdatabase = 0`) or to `current_database()` for all
     ///   roles (`setrole = 0`), [`Self::resolver_role`], [`Self::app_role`], or any role connected
     ///   to either role via `MEMBER` reachability in either direction,
-    /// - `pg_catalog.current_setting('<guc>', true)` evaluates to unset or empty (`''`) for every
-    ///   canonical GUC in [`ContextGucStatement::ALL`] and [`ResolverContextGucStatement::ALL`]
-    ///   (catching `ALTER SYSTEM`, `postgresql.conf`, startup options, and leaked session-scoped
-    ///   `SET munio.*` values despite PostgreSQL's `GUC_NO_SHOW_ALL` hiding of unregistered custom
-    ///   placeholder variables from `pg_catalog.pg_settings`), and
+    /// - `pg_catalog.current_setting('<guc>', true)` evaluates to unset or empty (`''`) in the
+    ///   executing session for every canonical GUC in [`ContextGucStatement::ALL`] and
+    ///   [`ResolverContextGucStatement::ALL`] (catching `ALTER SYSTEM`, `postgresql.conf`, startup
+    ///   options, and leaked session-scoped `SET munio.*` values when visible in the executing
+    ///   session despite PostgreSQL's `GUC_NO_SHOW_ALL` hiding of unregistered custom placeholder
+    ///   variables from `pg_catalog.pg_settings`; protection across other pooled connections also
+    ///   depends on the prescribed pool reset and transaction-local binding of every canonical GUC,
+    ///   with an optional per-checkout canonical-GUC check for additional validation), and
     /// - `pg_catalog.pg_settings` contains zero active, server-default, or non-`default`-source
     ///   `munio.*` GUC settings (execute on an unbound connection outside any active tenant or
     ///   resolver transaction).
@@ -938,10 +948,13 @@ impl ResolverRlsDdl {
     /// Return a fail-closed PostgreSQL catalog verification query checking **complete resolver RLS
     /// deployment posture** on `"<schema>"."<table>"`:
     /// - every role disjointness, privilege, session-default (`pg_catalog.pg_db_role_setting`,
-    ///   `pg_catalog.current_setting('<guc>', true)` across all canonical `munio.*` GUCs, and
-    ///   `pg_catalog.pg_settings`), non-partitioned regular table (`c.relkind = 'r' AND NOT
-    ///   c.relispartition`), and non-owner invariant (table and schema ownership) checked by
-    ///   [`Self::role_disjointness_check_sql`],
+    ///   executing-session `pg_catalog.current_setting('<guc>', true)` across all canonical
+    ///   `munio.*` GUCs, and `pg_catalog.pg_settings`), non-partitioned regular table
+    ///   (`c.relkind = 'r' AND NOT c.relispartition`), and non-owner invariant (table and schema
+    ///   ownership) checked by [`Self::role_disjointness_check_sql`] (protection across other
+    ///   pooled connections also depends on the prescribed pool reset and transaction-local binding
+    ///   of every canonical GUC, with an optional per-checkout canonical-GUC check for additional
+    ///   validation),
     /// - neither `PUBLIC`, [`Self::resolver_role`], [`Self::app_role`], nor any role reachable via
     ///   `MEMBER` from either role holds `CREATE` privilege on the containing schema `"<schema>"`
     ///   (`pg_catalog.has_schema_privilege(..., n.oid, 'CREATE')`), preventing schema-level object

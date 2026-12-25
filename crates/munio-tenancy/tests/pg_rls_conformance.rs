@@ -8,22 +8,25 @@
 //! vacuously. When invoked with `-- --ignored` against a dedicated disposable PostgreSQL instance
 //! (`MUNIO_TEST_PG_ADDR`, a `munio_rls_test*` database name, and explicit
 //! `MUNIO_ALLOW_DESTRUCTIVE_PG_TEST=1` opt-in; with `MUNIO_REQUIRE_LIVE_PG=1` in CI),
-//! [`live_postgres_rls_conformance`] connects to a real PostgreSQL server, executes every
-//! generated [`TenantRlsDdl`] and [`ResolverRlsDdl`] script, asserts byte-for-byte
-//! `pg_catalog.pg_get_expr` equality against all four `*_PG_NORMALIZED` constants, validates live
-//! runtime row isolation under `SET LOCAL ROLE`, and verifies fail-closed rejection across all
-//! required negative posture mutations.
+//! [`live_postgres_rls_conformance`] connects to a real PostgreSQL server, resets cluster-wide
+//! and database configuration defaults (`ALTER DATABASE ... RESET ALL`, `ALTER ROLE ALL RESET ALL`,
+//! `ALTER SYSTEM RESET ALL`, and `pg_reload_conf()`), drops and recreates the test schema and
+//! roles, executes every generated [`TenantRlsDdl`] and [`ResolverRlsDdl`] script, asserts
+//! byte-for-byte `pg_catalog.pg_get_expr` equality against all four `*_PG_NORMALIZED` constants,
+//! validates live runtime row isolation under `SET LOCAL ROLE`, and verifies fail-closed rejection
+//! across all required negative posture mutations.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::time::Duration;
 
 use munio_contracts::tenancy::{
-    RLS_RESOLVER_DELEGATION_PREDICATE_PG_NORMALIZED,
+    ContextGucStatement, RLS_RESOLVER_DELEGATION_PREDICATE_PG_NORMALIZED,
     RLS_RESOLVER_PRINCIPAL_BINDING_PREDICATE_PG_NORMALIZED,
     RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE_PG_NORMALIZED,
-    RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED, ResolverLookupScope, ResolverRlsDdl,
-    TenantRlsDdl, validate_table_policy_uniqueness,
+    RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED, ResolverContextGucStatement,
+    ResolverLookupScope, ResolverRlsDdl, TenantRlsDdl, validate_table_policy_uniqueness,
 };
 
 type TestResult<T = ()> = Result<T, String>;
@@ -73,11 +76,20 @@ fn parse_expected_pg_major(
     let Some(raw) = raw else {
         return Ok(None);
     };
-    let parsed = raw
+    let mut parts = raw.split('.');
+    let major_str = parts.next().unwrap_or("");
+    let parsed = major_str
         .parse::<u32>()
         .map_err(|err| format!("invalid expected PostgreSQL major version `{raw}`: {err}"))?;
     if parsed == 0 {
         return Err("expected PostgreSQL major version must be non-zero".to_owned());
+    }
+    for minor_part in parts {
+        if minor_part.is_empty() || minor_part.parse::<u32>().is_err() {
+            return Err(format!(
+                "invalid expected PostgreSQL version component in `{raw}`"
+            ));
+        }
     }
     Ok(Some(parsed))
 }
@@ -130,9 +142,10 @@ fn resolve_live_pg_config(
     }
     if !is_truthy_flag(allow_destructive.as_deref()) {
         return Err(
-            "refusing destructive PostgreSQL RLS conformance setup (DROP SCHEMA/ROLE) without \
-             explicit MUNIO_ALLOW_DESTRUCTIVE_PG_TEST=1 confirming a dedicated disposable \
-             PostgreSQL instance"
+            "refusing destructive PostgreSQL RLS conformance setup (instance-wide \
+             ALTER DATABASE/ALTER ROLE ALL/ALTER SYSTEM RESET ALL + pg_reload_conf(), plus \
+             DROP SCHEMA/ROLE) without explicit MUNIO_ALLOW_DESTRUCTIVE_PG_TEST=1 confirming a \
+             dedicated disposable PostgreSQL instance"
                 .to_owned(),
         );
     }
@@ -1187,15 +1200,74 @@ fn connect_as_role(cfg: &LivePgConfig, role: &str) -> Result<PgConn, String> {
     })
 }
 
+fn panic_payload_summary(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_owned()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+fn run_with_cleanup_value<T, F, C>(state: &mut T, body: F, cleanup: C) -> TestResult
+where
+    F: FnOnce(&mut T) -> TestResult,
+    C: FnOnce(&mut T) -> TestResult,
+{
+    match catch_unwind(AssertUnwindSafe(|| body(state))) {
+        Ok(outcome) => {
+            let cleanup_res = cleanup(state);
+            match (outcome, cleanup_res) {
+                (Ok(()), Ok(())) => Ok(()),
+                (Err(body_err), Ok(())) => Err(body_err),
+                (Ok(()), Err(cleanup_err)) => Err(cleanup_err),
+                (Err(body_err), Err(cleanup_err)) => {
+                    Err(format!("{body_err}; cleanup also failed: {cleanup_err}"))
+                }
+            }
+        }
+        Err(panic_payload) => {
+            let cleanup_res = cleanup(state);
+            if let Err(cleanup_err) = cleanup_res {
+                let original = panic_payload_summary(panic_payload.as_ref());
+                resume_unwind(Box::new(format!(
+                    "body panicked (`{original}`) and cleanup also failed: {cleanup_err}"
+                )));
+            }
+            resume_unwind(panic_payload);
+        }
+    }
+}
+
 fn run_with_cleanup<F, C>(conn: &mut PgConn, body: F, cleanup: C) -> TestResult
 where
     F: FnOnce(&mut PgConn) -> TestResult,
     C: FnOnce(&mut PgConn) -> TestResult,
 {
-    let outcome = body(conn);
-    let cleanup_res = cleanup(conn);
-    outcome?;
-    cleanup_res
+    run_with_cleanup_value(conn, body, cleanup)
+}
+
+fn assert_all_canonical_gucs_unset(conn: &mut PgConn, label: &str) -> TestResult {
+    for guc in ContextGucStatement::ALL
+        .iter()
+        .map(|stmt| stmt.guc_name())
+        .chain(
+            ResolverContextGucStatement::ALL
+                .iter()
+                .map(|stmt| stmt.guc_name()),
+        )
+    {
+        let observed = conn.query_scalar(&format!(
+            "SELECT COALESCE(current_setting('{guc}', true), '');"
+        ))?;
+        if !observed.is_empty() {
+            return Err(format!(
+                "{label}: expected canonical GUC `{guc}` to be unset/empty, observed `{observed}`"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn wait_for_setting_on_conn(
@@ -1311,7 +1383,28 @@ fn verify_fresh_session_defaults_and_reset(
         );
 
         app_conn.exec("RESET ALL;")?;
+        assert_all_canonical_gucs_unset(&mut app_conn, "post-RESET munio_app")?;
+        assert_eq!(
+            app_conn.query_scalar("SELECT count(*)::text FROM munio.devices;")?,
+            "0"
+        );
+        assert_posture(
+            &mut app_conn,
+            "post-RESET munio_app app_posture",
+            &app_posture,
+            true,
+        )?;
+
+        app_conn.exec(&format!(
+            "BEGIN; SELECT set_config('munio.tenant_id', '{TENANT_A}', true);"
+        ))?;
+        assert_eq!(
+            app_conn.query_scalar("SELECT hostname FROM munio.devices;")?,
+            "ws-alpha-01"
+        );
+        app_conn.exec("COMMIT;")?;
         app_conn.exec("DISCARD ALL;")?;
+        assert_all_canonical_gucs_unset(&mut app_conn, "post-DISCARD munio_app")?;
         assert_eq!(
             app_conn.query_scalar("SELECT count(*)::text FROM munio.devices;")?,
             "0"
@@ -1783,83 +1876,98 @@ fn verify_fresh_session_defaults_and_reset(
     )?;
 
     // 10. Negative case: leaked session-scoped (non-local) `SET munio.*` on reused application
-    //     and resolver connections is caught via `current_setting(..., true)` (despite PostgreSQL's
-    //     `GUC_NO_SHOW_ALL` hiding of unregistered custom placeholder variables from `pg_settings`)
-    //     and cleared by `RESET ALL` / `DISCARD ALL`.
-    {
+    //     and resolver connections is caught via executing-session `current_setting(..., true)`
+    //     (despite PostgreSQL's `GUC_NO_SHOW_ALL` hiding of unregistered custom placeholder
+    //     variables from `pg_settings`) and cleared independently by `RESET ALL` alone and by
+    //     `DISCARD ALL` alone on separately dirtied sessions.
+    for (reset_label, reset_sql) in [("RESET ALL", "RESET ALL;"), ("DISCARD ALL", "DISCARD ALL;")] {
         let mut dirty_app = connect_as_role(cfg, "munio_app")?;
-        dirty_app.exec(&format!("SET munio.tenant_id = '{TENANT_A}';"))?;
+        dirty_app.exec(&format!(
+            "SET munio.tenant_id = '{TENANT_A}'; SET munio.principal_id = 'alice@alpha.invalid';"
+        ))?;
         assert_eq!(
             dirty_app.query_scalar("SELECT hostname FROM munio.devices;")?,
             "ws-alpha-01"
         );
         assert_posture(
             &mut dirty_app,
-            "leaked session SET app_posture",
+            &format!("leaked session SET ({reset_label}) app_posture"),
             &app_posture,
             false,
         )?;
         assert_posture(
             &mut dirty_app,
-            "leaked session SET disjoint",
+            &format!("leaked session SET ({reset_label}) disjoint"),
             &disjoint,
             false,
         )?;
         assert_posture(
             &mut dirty_app,
-            "leaked session SET res_posture",
+            &format!("leaked session SET ({reset_label}) res_posture"),
             &res_posture,
             false,
         )?;
-        dirty_app.exec("RESET ALL;")?;
-        dirty_app.exec("DISCARD ALL;")?;
+        dirty_app.exec(reset_sql)?;
+        assert_all_canonical_gucs_unset(
+            &mut dirty_app,
+            &format!("post-{reset_label} leaked app session"),
+        )?;
         assert_eq!(
             dirty_app.query_scalar("SELECT count(*)::text FROM munio.devices;")?,
             "0"
         );
         assert_posture(
             &mut dirty_app,
-            "post-RESET leaked session app_posture",
+            &format!("post-{reset_label} leaked session app_posture"),
             &app_posture,
             true,
         )?;
     }
-    {
+    for (reset_label, reset_sql) in [("RESET ALL", "RESET ALL;"), ("DISCARD ALL", "DISCARD ALL;")] {
         let mut dirty_res = connect_as_role(cfg, "munio_resolver")?;
-        dirty_res.exec("SET munio.resolver_lookup_mode = 'tenant_by_id';")?;
+        dirty_res.exec(&format!(
+            "SET munio.resolver_lookup_mode = 'tenant_by_id'; SET munio.resolver_tenant_id = '{TENANT_A}';"
+        ))?;
+        assert_eq!(
+            dirty_res.query_scalar("SELECT slug FROM munio.tenants;")?,
+            "alpha"
+        );
         assert_posture(
             &mut dirty_res,
-            "leaked resolver session SET disjoint",
+            &format!("leaked resolver session SET ({reset_label}) disjoint"),
             &disjoint,
             false,
         )?;
         assert_posture(
             &mut dirty_res,
-            "leaked resolver session SET res_posture",
+            &format!("leaked resolver session SET ({reset_label}) res_posture"),
             &res_posture,
             false,
         )?;
         assert_posture(
             &mut dirty_res,
-            "leaked resolver session SET app_posture",
+            &format!("leaked resolver session SET ({reset_label}) app_posture"),
             &app_posture,
             false,
         )?;
-        dirty_res.exec("RESET ALL;")?;
-        dirty_res.exec("DISCARD ALL;")?;
+        dirty_res.exec(reset_sql)?;
+        assert_all_canonical_gucs_unset(
+            &mut dirty_res,
+            &format!("post-{reset_label} leaked resolver session"),
+        )?;
         assert_eq!(
             dirty_res.query_scalar("SELECT count(*)::text FROM munio.tenants;")?,
             "0"
         );
         assert_posture(
             &mut dirty_res,
-            "post-RESET leaked resolver session disjoint",
+            &format!("post-{reset_label} leaked resolver session disjoint"),
             &disjoint,
             true,
         )?;
         assert_posture(
             &mut dirty_res,
-            "post-RESET leaked resolver session res_posture",
+            &format!("post-{reset_label} leaked resolver session res_posture"),
             &res_posture,
             true,
         )?;
@@ -2105,20 +2213,93 @@ fn pg_conformance_env_gate_fails_closed_when_required_without_addr() -> TestResu
         Some(18)
     );
     assert_eq!(
+        parse_expected_pg_major(None, Some("17.2".to_owned()))?,
+        Some(17)
+    );
+    assert_eq!(
+        parse_expected_pg_major(Some("  ".to_owned()), Some("15.20".to_owned()))?,
+        Some(15)
+    );
+    assert_eq!(
         parse_expected_pg_major(Some("19".to_owned()), Some("15".to_owned()))?,
         Some(19)
     );
-    assert!(parse_expected_pg_major(Some("0".to_owned()), None).is_err());
-    assert!(parse_expected_pg_major(Some("not-a-number".to_owned()), None).is_err());
+    for bad_ver in ["0", "0.1", "17.", ".17", "17..2", "17.abc", "not-a-number"] {
+        assert!(
+            parse_expected_pg_major(Some(bad_ver.to_owned()), None).is_err(),
+            "malformed version `{bad_ver}` must be rejected"
+        );
+    }
     verify_server_version_major("150020", 15)?;
     verify_server_version_major("190000", 19)?;
     assert!(verify_server_version_major("180007", 19).is_err());
     assert!(verify_server_version_major("invalid", 17).is_err());
+
+    // Verify `run_with_cleanup_value` executes cleanup on Ok, Err, and panic while preserving
+    // both primary and cleanup diagnostics.
+    let mut cleaned = false;
+    run_with_cleanup_value(
+        &mut cleaned,
+        |_| Ok(()),
+        |flag| {
+            *flag = true;
+            Ok(())
+        },
+    )?;
+    assert!(cleaned);
+
+    let mut cleaned_on_err = false;
+    let Err(combined_err) = run_with_cleanup_value(
+        &mut cleaned_on_err,
+        |_| Err("body failure".to_owned()),
+        |flag| {
+            *flag = true;
+            Err("cleanup failure".to_owned())
+        },
+    ) else {
+        return Err("body + cleanup errors must both surface".to_owned());
+    };
+    assert!(cleaned_on_err);
+    assert!(combined_err.contains("body failure"));
+    assert!(combined_err.contains("cleanup failure"));
+
+    let mut cleaned_on_panic = false;
+    let panic_res = catch_unwind(AssertUnwindSafe(|| {
+        let _ = run_with_cleanup_value(
+            &mut cleaned_on_panic,
+            |_| resume_unwind(Box::new("simulated assertion failure")),
+            |flag| {
+                *flag = true;
+                Ok(())
+            },
+        );
+    }));
+    assert!(panic_res.is_err());
+    assert!(cleaned_on_panic);
+
+    let mut cleaned_on_panic_and_err = false;
+    let both_res = catch_unwind(AssertUnwindSafe(|| {
+        let _ = run_with_cleanup_value(
+            &mut cleaned_on_panic_and_err,
+            |_| resume_unwind(Box::new("primary panic")),
+            |flag| {
+                *flag = true;
+                Err("secondary cleanup error".to_owned())
+            },
+        );
+    }));
+    assert!(cleaned_on_panic_and_err);
+    let Err(both_payload) = both_res else {
+        return Err("panic + cleanup failure must still unwind".to_owned());
+    };
+    let both_msg = panic_payload_summary(both_payload.as_ref());
+    assert!(both_msg.contains("primary panic"));
+    assert!(both_msg.contains("secondary cleanup error"));
     Ok(())
 }
 
 #[test]
-#[ignore = "requires dedicated disposable PostgreSQL instance (MUNIO_TEST_PG_ADDR and MUNIO_ALLOW_DESTRUCTIVE_PG_TEST=1)"]
+#[ignore = "requires dedicated disposable PostgreSQL instance (runs ALTER DATABASE/ROLE ALL/SYSTEM RESET ALL and DROP SCHEMA/ROLE; requires MUNIO_TEST_PG_ADDR and MUNIO_ALLOW_DESTRUCTIVE_PG_TEST=1)"]
 fn live_postgres_rls_conformance() -> TestResult {
     let cfg = resolve_live_pg_config(
         std::env::var("MUNIO_TEST_PG_ADDR").ok(),

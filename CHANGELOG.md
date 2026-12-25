@@ -37,10 +37,11 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   - Extended `TenantRlsDdl::rls_posture_check_sql`, `ResolverRlsDdl::role_disjointness_check_sql`,
     and `ResolverRlsDdl::rls_posture_check_sql` to fail closed on any `munio.*` default in
     `pg_catalog.pg_db_role_setting` (role-specific, database-wide, all-roles, and
-    `MEMBER`-reachable roles), active `pg_catalog.current_setting('<guc>', true)` across all
-    fifteen canonical `munio.*` GUCs (`ALTER SYSTEM`, `postgresql.conf`, startup options, and
-    leaked session-scoped `SET munio.*` values despite `GUC_NO_SHOW_ALL`), or
-    `pg_catalog.pg_settings`.
+    `MEMBER`-reachable roles), executing-session `pg_catalog.current_setting('<guc>', true)`
+    across all fifteen canonical `munio.*` GUCs (`ALTER SYSTEM`, `postgresql.conf`, startup
+    options, and leaked session-scoped `SET munio.*` values when visible in the executing session
+    despite `GUC_NO_SHOW_ALL`; cross-connection protection also relies on pool reset and
+    transaction-local binding), or `pg_catalog.pg_settings`.
   - Extended `crates/munio-tenancy/tests/pg_rls_conformance.rs` with live `server_version_num`
     major-version verification, default-free fresh runtime session controls, transaction-local
     reset checks, and fail-closed configured-default negative cases across PostgreSQL 15–19.
