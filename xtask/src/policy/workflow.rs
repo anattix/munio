@@ -1025,8 +1025,10 @@ fn is_allowed_pr_job_condition(val: Option<&str>) -> bool {
 }
 
 const PINNED_CHECKOUT_ACTION: &str = "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683";
-pub(super) const PINNED_CACHE_ACTION: &str =
-    "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9";
+pub(super) const PINNED_CACHE_RESTORE_ACTION: &str =
+    "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9";
+pub(super) const PINNED_CACHE_SAVE_ACTION: &str =
+    "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9";
 pub(super) const LOCAL_TREE_HYGIENE_CMD: &str =
     "cargo xtask hygiene --rules-file ci/hygiene-rules.toml";
 
@@ -1073,13 +1075,14 @@ pub(super) fn step_is_pinned_checkout(step: &WorkflowStep, required_ref: Option<
     }
 }
 
-pub(super) fn step_is_pinned_cache(
+pub(super) fn step_is_pinned_cache_restore(
     step: &WorkflowStep,
+    expected_id: &str,
     expected_path: &str,
     expected_key: &str,
 ) -> bool {
-    step.id.is_none()
-        && step.uses.as_deref() == Some(PINNED_CACHE_ACTION)
+    step.id.as_deref() == Some(expected_id)
+        && step.uses.as_deref() == Some(PINNED_CACHE_RESTORE_ACTION)
         && step.if_expr.is_none()
         && step.shell.is_none()
         && !is_failure_suppressed_flag(step.continue_on_error.as_deref())
@@ -1089,6 +1092,47 @@ pub(super) fn step_is_pinned_cache(
         && step.with.len() == 2
         && step.with.get("path").map(String::as_str) == Some(expected_path)
         && step.with.get("key").map(String::as_str) == Some(expected_key)
+}
+
+pub(super) fn step_is_pinned_cache_save(
+    step: &WorkflowStep,
+    restore_step_id: &str,
+    expected_path: &str,
+    expected_key: &str,
+) -> bool {
+    let expected_if = format!("steps.{restore_step_id}.outputs.cache-hit != 'true'");
+    step.id.is_none()
+        && step.uses.as_deref() == Some(PINNED_CACHE_SAVE_ACTION)
+        && step.if_expr.as_deref() == Some(expected_if.as_str())
+        && step.shell.is_none()
+        && !is_failure_suppressed_flag(step.continue_on_error.as_deref())
+        && step.run.is_none()
+        && step.env.is_empty()
+        && step.has_with
+        && step.with.len() == 2
+        && step.with.get("path").map(String::as_str) == Some(expected_path)
+        && step.with.get("key").map(String::as_str) == Some(expected_key)
+}
+
+fn step_is_allowed_cache_miss_save_condition(step: &WorkflowStep) -> bool {
+    let Some(if_expr) = step.if_expr.as_deref() else {
+        return false;
+    };
+    let Some(rest) = if_expr.strip_prefix("steps.") else {
+        return false;
+    };
+    let Some(step_id) = rest.strip_suffix(".outputs.cache-hit != 'true'") else {
+        return false;
+    };
+    step.id.is_none()
+        && step.uses.as_deref() == Some(PINNED_CACHE_SAVE_ACTION)
+        && step.shell.is_none()
+        && step.run.is_none()
+        && step.env.is_empty()
+        && !step_id.is_empty()
+        && step_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 pub(super) fn step_is_exact_pre_cargo_action(step: &WorkflowStep, pre_cargo_action: &str) -> bool {
@@ -3334,7 +3378,8 @@ pub(crate) fn validate_ci_workflow_bindings(
     let custody_job = parse_workflow_job_by_id(ci_yml, &contract.executor_job)?
         .ok_or_else(|| "missing-ci-custody-seal-job".to_owned())?;
     let all_custody_steps_active = custody_job.steps.iter().all(|step| {
-        step.if_expr.is_none() && !is_failure_suppressed_flag(step.continue_on_error.as_deref())
+        (step.if_expr.is_none() || step_is_allowed_cache_miss_save_condition(step))
+            && !is_failure_suppressed_flag(step.continue_on_error.as_deref())
     });
     let custody_step_pos = custody_job.steps.iter().position(|step| {
         step_enforces_custody_seal_gate(
@@ -8661,7 +8706,8 @@ jobs:
     fn workflow_action_pinning_and_cache_step_reject_drift() {
         for valid_uses in [
             PINNED_CHECKOUT_ACTION,
-            PINNED_CACHE_ACTION,
+            PINNED_CACHE_RESTORE_ACTION,
+            PINNED_CACHE_SAVE_ACTION,
             "owner/repo/subdir@0123456789abcdef0123456789abcdef01234567",
             "./.github/actions/verify-cargo-config",
             "docker://mirror.gcr.io/library/alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -8678,6 +8724,8 @@ jobs:
 
         for invalid_uses in [
             "actions/cache@v6",
+            "actions/cache/restore@v6",
+            "actions/cache/save@v6",
             "actions/checkout@main",
             "actions/cache",
             "actions/cache@0123456789abcdef0123456789abcdef0123456",
@@ -8723,12 +8771,12 @@ jobs:
 ";
         assert!(validate_workflow_action_pinning(malformed_job_yaml).is_err());
 
-        let valid_cache = WorkflowStep {
-            id: None,
+        let valid_restore = WorkflowStep {
+            id: Some("cache-cargo-nextest".to_owned()),
             if_expr: None,
             continue_on_error: None,
             shell: None,
-            uses: Some(PINNED_CACHE_ACTION.to_owned()),
+            uses: Some(PINNED_CACHE_RESTORE_ACTION.to_owned()),
             has_with: true,
             with: BTreeMap::from([
                 (
@@ -8740,43 +8788,48 @@ jobs:
             env: BTreeMap::new(),
             run: None,
         };
-        assert!(step_is_pinned_cache(
-            &valid_cache,
+        assert!(step_is_pinned_cache_restore(
+            &valid_restore,
+            "cache-cargo-nextest",
             "~/.munio-tool-cache/cargo-nextest",
             "munio-tool-key"
         ));
-        for bad_cache in [
+        for bad_restore in [
             WorkflowStep {
-                id: Some("c".to_owned()),
-                ..valid_cache.clone()
+                id: None,
+                ..valid_restore.clone()
             },
             WorkflowStep {
-                uses: Some("actions/cache@v6".to_owned()),
-                ..valid_cache.clone()
+                id: Some("other-id".to_owned()),
+                ..valid_restore.clone()
+            },
+            WorkflowStep {
+                uses: Some("actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9".to_owned()),
+                ..valid_restore.clone()
             },
             WorkflowStep {
                 if_expr: Some("always()".to_owned()),
-                ..valid_cache.clone()
+                ..valid_restore.clone()
             },
             WorkflowStep {
                 shell: Some("bash".to_owned()),
-                ..valid_cache.clone()
+                ..valid_restore.clone()
             },
             WorkflowStep {
                 continue_on_error: Some("true".to_owned()),
-                ..valid_cache.clone()
+                ..valid_restore.clone()
             },
             WorkflowStep {
                 run: Some("echo bad".to_owned()),
-                ..valid_cache.clone()
+                ..valid_restore.clone()
             },
             WorkflowStep {
                 env: BTreeMap::from([("A".to_owned(), "1".to_owned())]),
-                ..valid_cache.clone()
+                ..valid_restore.clone()
             },
             WorkflowStep {
                 has_with: false,
-                ..valid_cache.clone()
+                ..valid_restore.clone()
             },
             WorkflowStep {
                 with: BTreeMap::from([
@@ -8787,14 +8840,14 @@ jobs:
                     ("key".to_owned(), "munio-tool-key".to_owned()),
                     ("restore-keys".to_owned(), "munio-tool-".to_owned()),
                 ]),
-                ..valid_cache.clone()
+                ..valid_restore.clone()
             },
             WorkflowStep {
                 with: BTreeMap::from([
                     ("path".to_owned(), "~/.cargo/bin".to_owned()),
                     ("key".to_owned(), "munio-tool-key".to_owned()),
                 ]),
-                ..valid_cache.clone()
+                ..valid_restore.clone()
             },
             WorkflowStep {
                 with: BTreeMap::from([
@@ -8804,14 +8857,164 @@ jobs:
                     ),
                     ("key".to_owned(), "other-key".to_owned()),
                 ]),
-                ..valid_cache
+                ..valid_restore
             },
         ] {
-            assert!(!step_is_pinned_cache(
-                &bad_cache,
+            assert!(!step_is_pinned_cache_restore(
+                &bad_restore,
+                "cache-cargo-nextest",
                 "~/.munio-tool-cache/cargo-nextest",
                 "munio-tool-key"
             ));
+        }
+
+        let valid_save = WorkflowStep {
+            id: None,
+            if_expr: Some("steps.cache-cargo-nextest.outputs.cache-hit != 'true'".to_owned()),
+            continue_on_error: None,
+            shell: None,
+            uses: Some(PINNED_CACHE_SAVE_ACTION.to_owned()),
+            has_with: true,
+            with: BTreeMap::from([
+                (
+                    "path".to_owned(),
+                    "~/.munio-tool-cache/cargo-nextest".to_owned(),
+                ),
+                ("key".to_owned(), "munio-tool-key".to_owned()),
+            ]),
+            env: BTreeMap::new(),
+            run: None,
+        };
+        assert!(step_is_pinned_cache_save(
+            &valid_save,
+            "cache-cargo-nextest",
+            "~/.munio-tool-cache/cargo-nextest",
+            "munio-tool-key"
+        ));
+        for bad_save in [
+            WorkflowStep {
+                id: Some("save-id".to_owned()),
+                ..valid_save.clone()
+            },
+            WorkflowStep {
+                uses: Some(PINNED_CACHE_RESTORE_ACTION.to_owned()),
+                ..valid_save.clone()
+            },
+            WorkflowStep {
+                if_expr: None,
+                ..valid_save.clone()
+            },
+            WorkflowStep {
+                if_expr: Some("always()".to_owned()),
+                ..valid_save.clone()
+            },
+            WorkflowStep {
+                shell: Some("bash".to_owned()),
+                ..valid_save.clone()
+            },
+            WorkflowStep {
+                continue_on_error: Some("true".to_owned()),
+                ..valid_save.clone()
+            },
+            WorkflowStep {
+                run: Some("echo bad".to_owned()),
+                ..valid_save.clone()
+            },
+            WorkflowStep {
+                env: BTreeMap::from([("A".to_owned(), "1".to_owned())]),
+                ..valid_save.clone()
+            },
+            WorkflowStep {
+                has_with: false,
+                ..valid_save.clone()
+            },
+            WorkflowStep {
+                with: BTreeMap::from([
+                    (
+                        "path".to_owned(),
+                        "~/.munio-tool-cache/cargo-nextest".to_owned(),
+                    ),
+                    ("key".to_owned(), "munio-tool-key".to_owned()),
+                    ("enableCrossOsArchive".to_owned(), "true".to_owned()),
+                ]),
+                ..valid_save.clone()
+            },
+            WorkflowStep {
+                with: BTreeMap::from([
+                    ("path".to_owned(), "~/.cargo/bin".to_owned()),
+                    ("key".to_owned(), "munio-tool-key".to_owned()),
+                ]),
+                ..valid_save.clone()
+            },
+            WorkflowStep {
+                with: BTreeMap::from([
+                    (
+                        "path".to_owned(),
+                        "~/.munio-tool-cache/cargo-nextest".to_owned(),
+                    ),
+                    ("key".to_owned(), "other-key".to_owned()),
+                ]),
+                ..valid_save.clone()
+            },
+        ] {
+            assert!(!step_is_pinned_cache_save(
+                &bad_save,
+                "cache-cargo-nextest",
+                "~/.munio-tool-cache/cargo-nextest",
+                "munio-tool-key"
+            ));
+        }
+
+        // Only pinned `actions/cache/save` steps with a strict cache-hit miss guard may carry
+        // an `if` condition inside the primary custody-seal executor job.
+        assert!(step_is_allowed_cache_miss_save_condition(&valid_save));
+        assert!(step_is_allowed_cache_miss_save_condition(&WorkflowStep {
+            if_expr: Some("steps.cache_nextest_1.outputs.cache-hit != 'true'".to_owned()),
+            ..valid_save.clone()
+        }));
+        for bad_cond in [
+            WorkflowStep {
+                if_expr: None,
+                ..valid_save.clone()
+            },
+            WorkflowStep {
+                if_expr: Some("always()".to_owned()),
+                ..valid_save.clone()
+            },
+            WorkflowStep {
+                if_expr: Some("steps.cache-cargo-nextest.outputs.cache-hit == 'false'".to_owned()),
+                ..valid_save.clone()
+            },
+            WorkflowStep {
+                if_expr: Some("steps..outputs.cache-hit != 'true'".to_owned()),
+                ..valid_save.clone()
+            },
+            WorkflowStep {
+                if_expr: Some("steps.cache.nextest.outputs.cache-hit != 'true'".to_owned()),
+                ..valid_save.clone()
+            },
+            WorkflowStep {
+                id: Some("save-step".to_owned()),
+                ..valid_save.clone()
+            },
+            WorkflowStep {
+                uses: Some(PINNED_CACHE_RESTORE_ACTION.to_owned()),
+                ..valid_save.clone()
+            },
+            WorkflowStep {
+                shell: Some("bash".to_owned()),
+                ..valid_save.clone()
+            },
+            WorkflowStep {
+                run: Some("echo bad".to_owned()),
+                ..valid_save.clone()
+            },
+            WorkflowStep {
+                env: BTreeMap::from([("A".to_owned(), "1".to_owned())]),
+                ..valid_save
+            },
+        ] {
+            assert!(!step_is_allowed_cache_miss_save_condition(&bad_cond));
         }
     }
 }

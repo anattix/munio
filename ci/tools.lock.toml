@@ -6,19 +6,55 @@ edition = "2024"
 rust_version = "1.100"
 
 [tool_cache]
-install_format = "cargo-install-locked-v1"
+install_format = "pinned-release-archive-v1"
 
 [tools.cargo-deny]
 version = "0.22.2"
 active = true
 
+[tools.cargo-deny.artifacts.x86_64-unknown-linux-gnu]
+url = "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.2/cargo-deny-0.22.2-x86_64-unknown-linux-musl.tar.gz"
+archive_sha256 = "9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf"
+archive_member = "cargo-deny-0.22.2-x86_64-unknown-linux-musl/cargo-deny"
+binary_sha256 = "da62dad53fba572b3757248afee158e1d9e235f87d4e4956bf6d197ee9d6abc2"
+
 [tools.cargo-nextest]
 version = "0.9.152"
 active = true
 
+[tools.cargo-nextest.artifacts.x86_64-unknown-linux-gnu]
+url = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz"
+archive_sha256 = "d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a"
+archive_member = "cargo-nextest"
+binary_sha256 = "eae075c1f810a15aa3ffa31d774d2a9e3dbbbab3d0a1b8c3abad4f2cdb64c2b3"
+
+[tools.cargo-nextest.artifacts.aarch64-unknown-linux-gnu]
+url = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-aarch64-unknown-linux-gnu.tar.gz"
+archive_sha256 = "ca1f81a5b86533eb45ab97e0064aa88e925e53aab9a698ca6331a7cad1f85f07"
+archive_member = "cargo-nextest"
+binary_sha256 = "5c0dff45b1da8d252bc1316e521e2277acb6779f19a586103ea64756c7783b51"
+
+[tools.cargo-nextest.artifacts.x86_64-pc-windows-msvc]
+url = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-pc-windows-msvc.zip"
+archive_sha256 = "cc6bf4b6a7ac18e462cd6c9bae67e26921b888249c2988c6acabf3df387ed9d6"
+archive_member = "cargo-nextest.exe"
+binary_sha256 = "233efae1b8ba015e52cb9972a77c5ad56ba8dc2b0c5673938491309ed792d9d7"
+
+[tools.cargo-nextest.artifacts.aarch64-apple-darwin]
+url = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-universal-apple-darwin.tar.gz"
+archive_sha256 = "2fadf57df4243e691f088ee3bff4f4ab9af16da0c95a1db84b5cb1685e098a76"
+archive_member = "cargo-nextest"
+binary_sha256 = "d570be1e78c20e13b1bcd697e07b032c1e1f79781388193239f63c6779731423"
+
 [tools.cargo-vet]
 version = "0.10.3"
 active = true
+
+[tools.cargo-vet.artifacts.x86_64-unknown-linux-gnu]
+url = "https://github.com/mozilla/cargo-vet/releases/download/v0.10.3/cargo-vet-x86_64-unknown-linux-gnu.tar.xz"
+archive_sha256 = "e83878b80913fbe43629c28768e14ab51f4e86a4ba8f9dd08cc25b8dbc503c19"
+archive_member = "cargo-vet-x86_64-unknown-linux-gnu/cargo-vet"
+binary_sha256 = "a268514d8d4bb62cfe6e11a26686d92fdf2ff5c9e320414afa01cda05e2417cb"
 
 [tools.cargo-machete]
 version = "0.10.1"
@@ -28,9 +64,21 @@ active = true
 version = "0.9.2"
 active = true
 
+[tools.cargo-llvm-cov.artifacts.x86_64-unknown-linux-gnu]
+url = "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.2/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz"
+archive_sha256 = "1e0ed5c64f11e9217f7b9d7c776b3125eab26f27d49313919c909881a2fc7cff"
+archive_member = "cargo-llvm-cov"
+binary_sha256 = "f4cab33830d5cd1a90cde830765a11c3eb8711cf189015602b7070b02f9c9f0a"
+
 [tools.cargo-mutants]
 version = "27.1.0"
 active = true
+
+[tools.cargo-mutants.artifacts.x86_64-unknown-linux-gnu]
+url = "https://github.com/sourcefrog/cargo-mutants/releases/download/v27.1.0/cargo-mutants-x86_64-unknown-linux-gnu.tar.gz"
+archive_sha256 = "dfe6dc37d0342c891d2829b5a695aa57c2d0edecef7e7d0399a30cc6e206411e"
+archive_member = "cargo-mutants"
+binary_sha256 = "f985f265ee3ea3e453aa98b04c52134953911f692f8ce8abf137f3873202a2d0"
 
 [tools.kani-verifier]
 version = "0.68.0"

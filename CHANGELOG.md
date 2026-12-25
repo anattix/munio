@@ -34,14 +34,22 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 - **Verified pinned CI Cargo tool binary caching (`.github/workflows/ci.yml`, `ci/tools.lock.toml`,
   `ci/scripts/provision-cargo-tool.py`, `xtask`, `CONTRIBUTING.md`):**
   - Added fail-closed, cross-OS verified caching for pinned CI Cargo tools (`cargo-nextest`,
-    `cargo-deny`, `cargo-vet`, `cargo-llvm-cov`, and `cargo-mutants`) using commit-SHA-pinned
-    `actions/cache` with exact keys bound to `install_format`, tool, version, Rust toolchain,
-    runner, target, and `hashFiles('ci/tools.lock.toml')` (zero `restore-keys`), paired with
-    `ci/scripts/provision-cargo-tool.py` for SHA-256 + executable `--version` verification and
-    automatic authenticated `cargo install --locked --force` fallback.
-  - Added commit-SHA pinning enforcement for all third-party workflow `uses:` references,
-    LF-normalized SHA-256 verification of `ci/scripts/provision-cargo-tool.py`, and full
-    `supply-chain` job contract validation in `cargo xtask policy-check`.
+    `cargo-deny`, `cargo-vet`, `cargo-llvm-cov`, and `cargo-mutants`) backed by Git-tracked
+    release archive provenance (`url`, `archive_sha256`, `archive_member`, and `binary_sha256`) in
+    `ci/tools.lock.toml`.
+  - Split cache lifecycle into explicit commit-SHA-pinned `actions/cache/restore` and pre-build
+    `actions/cache/save` steps bound to `install_format`, tool, version, Rust toolchain, runner,
+    target, and `hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py')` (zero
+    `restore-keys`), executing cache save strictly before any repository build, fetch, or test
+    step.
+  - Added `ci/scripts/provision-cargo-tool.py` enforcing Python `>= 3.11`, POSIX owner/mode and
+    ancestor custody checks without `chmod(2)`, pre-execution `binary_sha256` verification against
+    `ci/tools.lock.toml`, private `0o700` staged `--version` checks, HTTPS-only pinned archive
+    fallback, and atomic `--bin-dir` installation.
+  - Expanded commit-SHA pinning enforcement to all workflow files under `.github/workflows/`,
+    added lockfile artifact provenance validation, LF-normalized SHA-256 verification of
+    `ci/scripts/provision-cargo-tool.py`, and full `supply-chain` job contract validation in
+    `cargo xtask policy-check`.
   - Documented `cargo fetch --locked` and `MUNIO_TEST_TMPDIR` safe-ancestry prerequisites in
     `CONTRIBUTING.md`.
 - **PostgreSQL 15–19 RLS conformance matrix & policy binding (`.github/workflows/ci.yml`,
