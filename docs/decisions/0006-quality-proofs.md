@@ -224,6 +224,22 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
   terminated and can keep detached pipe readers blocked until their pipes close or they exit;
   stronger Windows containment would require a reviewed safe Job Object wrapper).
 
+- **2026-12-25 (Reverse-Dependency-Scoped Pull-Request Mutation Planning):** Upgraded
+  `xtask/src/mutants.rs` (`plan_mutations` / `parse_and_verify_worker_plan`) and
+  `xtask/src/quality.rs` (`read_workspace_cargo_metadata_no_deps`) so pull requests modifying only
+  Rust source or integration test files (`src/**/*.rs`, `tests/**/*.rs`) inside non-`xtask`
+  workspace packages (plus optional allowlisted inert files) load offline workspace-only
+  (`cargo metadata --format-version 1 --no-deps --offline --locked`) metadata, validate a strict
+  one-to-one match against root `Cargo.toml` `[workspace].members`, compute the full transitive
+  reverse-dependency closure (covering normal, dev, build, and target-specific workspace path
+  dependencies), and run `Scoped` mode across all declared mutation targets in that closure using
+  `DEFAULT_PR_MUTANT_SHARDS` (`8`) shards. Any manifest/build-script/fixture/CI/governance edit,
+  metadata load or validation error, `xtask` inclusion in the closure, empty declared target set
+  for changed packages, or closure exceeding 50% of declared workspace targets fails closed to a
+  full-workspace 64-shard sweep (`Full`). Shard workers independently verify the same offline
+  reverse-dependency closure, `xtask` exclusion, and 50% threshold before executing any `Scoped`
+  plan; pushes to `main` and nightly schedules unconditionally execute the full-workspace sweep.
+
 ## Alternatives Considered
 
 - Unit tests alone without mutation or formal bounds: rejected for security-critical parsers

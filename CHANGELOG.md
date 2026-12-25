@@ -31,6 +31,16 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     exception scope coverage in `cargo xtask policy-check`.
 
 ### Changed
+- **Reverse-dependency-scoped pull-request mutation planning (`xtask`):**
+  - Updated `xtask/src/mutants.rs` and `xtask/src/quality.rs` to resolve offline workspace-only
+    (`cargo metadata --format-version 1 --no-deps --offline --locked`) reverse-dependency closures
+    for pull requests modifying non-`xtask` workspace Rust files (`src/**/*.rs`, `tests/**/*.rs`)
+    and optional allowlisted inert files, executing `Scoped` (`8`-shard) mutation sweeps across
+    every declared target in the transitive reverse-dependency closure while failing closed to the
+    full 64-shard workspace sweep on manifest/build/fixture/CI/governance edits, metadata errors,
+    `xtask` closure inclusion, zero-target packages, or closures exceeding 50% of workspace targets.
+  - Enforced independent reverse-dependency closure, `xtask` exclusion, and threshold verification
+    in `parse_and_verify_worker_plan` before shard workers execute any `Scoped` plan.
 - **PostgreSQL RLS session-default posture enforcement (`munio-contracts`, `munio-tenancy`):**
   - Documented the connection-start and transaction-local reset contract for all `munio.*`
     application and resolver GUCs in `crates/munio-contracts/src/tenancy.rs`.
