@@ -4093,9 +4093,11 @@ mod tests {
                     .and_then(|spec| spec.key_ids.first())
                     .cloned()
                     .ok_or("missing role_a key")?;
-                if let Some(spec_b) = shared_id.roles.get_mut(&role_b) {
-                    spec_b.key_ids = vec![key_a];
-                }
+                let spec_b = shared_id
+                    .roles
+                    .get_mut(&role_b)
+                    .ok_or("missing role_b specification")?;
+                spec_b.key_ids = vec![key_a];
                 assert!(
                     matches!(
                         shared_id.validate(),
@@ -4118,14 +4120,17 @@ mod tests {
                     .and_then(|spec| spec.key_ids.first())
                     .cloned()
                     .ok_or("missing role_b key")?;
-                if let Some(spec_a) = shared_pk.keys.get(&key_a_id).cloned()
-                    && let Some(spec_b) = shared_pk.keys.get_mut(&key_b_id)
-                {
-                    for (comp_b, comp_a) in
-                        spec_b.components.iter_mut().zip(spec_a.components.iter())
-                    {
-                        comp_b.public_key.clone_from(&comp_a.public_key);
-                    }
+                let spec_a = shared_pk
+                    .keys
+                    .get(&key_a_id)
+                    .cloned()
+                    .ok_or("missing key_a specification")?;
+                let spec_b = shared_pk
+                    .keys
+                    .get_mut(&key_b_id)
+                    .ok_or("missing key_b specification")?;
+                for (comp_b, comp_a) in spec_b.components.iter_mut().zip(spec_a.components.iter()) {
+                    comp_b.public_key.clone_from(&comp_a.public_key);
                 }
                 assert!(
                     matches!(

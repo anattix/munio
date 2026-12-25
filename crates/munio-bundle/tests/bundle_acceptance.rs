@@ -8141,3 +8141,578 @@ fn reexport_committed_bundle_rejects_broken_commitments_content_addresses_and_or
 
     Ok(())
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Covers import-to-re-export signature ownership parity across unsigned/self-signed pre-pin history, consecutive pre-pin roots, and verified rotations above the pin"
+)]
+fn reexport_preserves_import_root_signature_ownership_at_or_below_pin()
+-> Result<(), Box<dyn std::error::Error>> {
+    let crypto = DeterministicTestCrypto;
+    let t_alpha = tenant("01941000-0000-7000-8000-000000000088")?;
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+
+    let make_custom_keypair = |comp_prefix: &str, seed: &str| {
+        let mut trusted = Vec::new();
+        let mut signing = Vec::new();
+        for (idx, &alg) in suite.component_algorithms().iter().enumerate() {
+            let comp_id = format!("{comp_prefix}-c{idx}");
+            let sk = format!("secret-{seed}-{alg}-{idx}").into_bytes();
+            let pk = DeterministicTestCrypto::derive_pk(alg, &sk);
+            trusted.push(TrustedComponentKey {
+                algorithm: alg.to_owned(),
+                key_id: comp_id.clone(),
+                public_key: pk,
+            });
+            signing.push(SigningComponentKey {
+                algorithm: alg.to_owned(),
+                key_id: comp_id,
+                secret_key: SecretVec::new(sk),
+            });
+        }
+        (
+            TufKeySpec {
+                suite,
+                components: trusted,
+            },
+            signing,
+        )
+    };
+
+    let build_shared_logical_root_fixture =
+        |version: u64,
+         floor: u64,
+         rev: u64,
+         seed_suffix: &str,
+         extra_root_key: Option<(&str, &str)>|
+         -> Result<TestBundleFixture, Box<dyn std::error::Error>> {
+            let mut base =
+                build_fixture(ArtifactClass::TrustUpdate, version, floor, rev, seed_suffix)?;
+            let old_root_key_id = format!("root-k1-{seed_suffix}");
+            base.root.keys.remove(&old_root_key_id);
+            base.signers.retain(|s| s.role != BundleRole::Root);
+
+            let (shared_spec, shared_sk) = make_custom_keypair(
+                &format!("shared-comp-{seed_suffix}"),
+                &format!("shared-seed-{seed_suffix}"),
+            );
+            base.root.keys.insert("root-shared".to_owned(), shared_spec);
+            let mut root_key_ids = vec!["root-shared".to_owned()];
+            base.signers.push(RoleSigningKey {
+                role: BundleRole::Root,
+                key_id: "root-shared".to_owned(),
+                suite,
+                signing_keys: shared_sk,
+                exception_ref: None,
+                assurance_label: None,
+            });
+
+            if let Some((extra_id, extra_prefix)) = extra_root_key {
+                let (extra_spec, extra_sk) =
+                    make_custom_keypair(extra_prefix, &format!("extra-{extra_prefix}"));
+                base.root.keys.insert(extra_id.to_owned(), extra_spec);
+                root_key_ids.push(extra_id.to_owned());
+                base.signers.push(RoleSigningKey {
+                    role: BundleRole::Root,
+                    key_id: extra_id.to_owned(),
+                    suite,
+                    signing_keys: extra_sk,
+                    exception_ref: None,
+                    assurance_label: None,
+                });
+            }
+
+            base.root.roles.insert(
+                BundleRole::Root,
+                TufRoleSpec {
+                    threshold: 1,
+                    key_ids: root_key_ids,
+                },
+            );
+            base.root_sha512 = try_sha512(&base.root.to_mcj1_bytes()?)?;
+            Ok(base)
+        };
+
+    let clone_sk = |ks: &[SigningComponentKey]| -> Vec<SigningComponentKey> {
+        ks.iter()
+            .map(|k| SigningComponentKey {
+                algorithm: k.algorithm.clone(),
+                key_id: k.key_id.clone(),
+                secret_key: SecretVec::new(k.secret_key.as_slice().to_vec()),
+            })
+            .collect()
+    };
+
+    let rebuild_archive_with_pre_pin_roots = |base_archive: &[u8],
+                                              extra_roots: &[(u64, &[u8])],
+                                              extra_sigs: &[(String, Vec<u8>)],
+                                              active_fix: &TestBundleFixture|
+     -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let parsed = read_mnb1_archive(base_archive, BundleLimits::DEFAULT)?;
+        let mut map: BTreeMap<String, Vec<u8>> = parsed
+            .into_iter()
+            .map(|ArchiveEntry { path, content }| (path, content))
+            .collect();
+
+        let mut mf =
+            BundleManifest::from_mcj1_bytes(map.get("manifest.json").ok_or("missing manifest")?)?;
+        for &(ver, root_bytes) in extra_roots {
+            let root_path = format!("trust/root/{ver}.json");
+            map.insert(root_path.clone(), root_bytes.to_vec());
+            mf.entries.push(ManifestEntry {
+                path: root_path,
+                size: root_bytes.len() as u64,
+                sha256: try_sha256(root_bytes)?,
+                sha512: try_sha512(root_bytes)?,
+                content_kind: EntryContentKind::TrustRoot,
+                extra_fields: BTreeMap::new(),
+            });
+        }
+        for (sig_path, sig_bytes) in extra_sigs {
+            map.insert(sig_path.clone(), sig_bytes.clone());
+        }
+
+        mf.entries.sort_by(|a, b| a.path.cmp(&b.path));
+        let mf_bytes = mf.to_mcj1_bytes()?;
+        let mf_sha256 = try_sha256(&mf_bytes)?;
+        let mf_sha512 = try_sha512(&mf_bytes)?;
+        map.insert("manifest.json".to_owned(), mf_bytes.clone());
+
+        let mut tg = TufTargetsMetadata::from_mcj1_bytes(
+            map.get("trust/targets.json").ok_or("missing targets")?,
+        )?;
+        tg.targets.insert(
+            "manifest.json".to_owned(),
+            TargetFileDigest {
+                size: mf_bytes.len() as u64,
+                sha256: mf_sha256,
+                sha512: mf_sha512,
+            },
+        );
+        let tg_bytes = tg.to_mcj1_bytes()?;
+        map.insert("trust/targets.json".to_owned(), tg_bytes.clone());
+
+        let mut sn = TufSnapshotMetadata::from_mcj1_bytes(
+            map.get("trust/snapshot.json").ok_or("missing snapshot")?,
+        )?;
+        sn.targets_size = tg_bytes.len() as u64;
+        sn.targets_sha256 = try_sha256(&tg_bytes)?;
+        sn.targets_sha512 = try_sha512(&tg_bytes)?;
+        sn.manifest_size = mf_bytes.len() as u64;
+        sn.manifest_sha256 = mf_sha256;
+        sn.manifest_sha512 = mf_sha512;
+        let sn_bytes = sn.to_mcj1_bytes()?;
+        map.insert("trust/snapshot.json".to_owned(), sn_bytes.clone());
+
+        let mut ts = TufTimestampMetadata::from_mcj1_bytes(
+            map.get("trust/timestamp.json").ok_or("missing timestamp")?,
+        )?;
+        ts.snapshot_size = sn_bytes.len() as u64;
+        ts.snapshot_sha256 = try_sha256(&sn_bytes)?;
+        ts.snapshot_sha512 = try_sha512(&sn_bytes)?;
+        let ts_bytes = ts.to_mcj1_bytes()?;
+        map.insert("trust/timestamp.json".to_owned(), ts_bytes.clone());
+
+        for (role, target_path, subject) in [
+            (BundleRole::Manifest, "manifest.json", mf_bytes.as_slice()),
+            (
+                BundleRole::Targets,
+                "trust/targets.json",
+                tg_bytes.as_slice(),
+            ),
+            (
+                BundleRole::Snapshot,
+                "trust/snapshot.json",
+                sn_bytes.as_slice(),
+            ),
+            (
+                BundleRole::Timestamp,
+                "trust/timestamp.json",
+                ts_bytes.as_slice(),
+            ),
+        ] {
+            let signer = active_fix
+                .signers
+                .iter()
+                .find(|s| s.role == role)
+                .ok_or("missing active role signer")?;
+            let (sig_path, sig_bytes) = sign_detached_file(
+                role,
+                &signer.key_id,
+                target_path,
+                subject,
+                signer.suite,
+                &signer.signing_keys,
+                &crypto,
+            )?;
+            map.insert(sig_path, sig_bytes);
+        }
+
+        Ok(write_mnb1_archive(
+            map.iter().map(|(k, v)| (k.as_str(), v.as_slice())),
+            BundleLimits::DEFAULT,
+        )?)
+    };
+
+    // Case 1: Pinned root v2 and pre-pin v1 reuse logical key_id `root-shared` with different
+    // component identities (both unsigned and self-signed pre-pin v1 history).
+    let pre_v1 = build_shared_logical_root_fixture(
+        1,
+        1,
+        1,
+        "own-v1",
+        Some(("root-v1-only", "v1-only-comp")),
+    )?;
+    let pin_v2 = build_shared_logical_root_fixture(2, 2, 2, "own-v2", None)?;
+    let rot_v3 = build_fixture(ArtifactClass::TrustUpdate, 3, 3, 3, "own-v3")?;
+
+    let mut v2_v3_signers = Vec::new();
+    for s in &pin_v2.signers {
+        if s.role == BundleRole::Root {
+            v2_v3_signers.push(RoleSigningKey {
+                role: s.role,
+                key_id: s.key_id.clone(),
+                suite: s.suite,
+                signing_keys: clone_sk(&s.signing_keys),
+                exception_ref: None,
+                assurance_label: None,
+            });
+        }
+    }
+    for s in &rot_v3.signers {
+        v2_v3_signers.push(RoleSigningKey {
+            role: s.role,
+            key_id: s.key_id.clone(),
+            suite: s.suite,
+            signing_keys: clone_sk(&s.signing_keys),
+            exception_ref: None,
+            assurance_label: None,
+        });
+    }
+    let base_v2_v3 = export_bundle(&ExportRequest {
+        bundle_id: "ownership-v1-v2-v3".to_owned(),
+        artifact_class: ArtifactClass::TrustUpdate,
+        tenant_id: t_alpha.clone(),
+        created_at_epoch_secs: NOW_EPOCH,
+        crypto_profile: CryptoProfile::HybridDefenseInDepth,
+        crypto_profile_epoch: 0,
+        crypto_selection_ref: None,
+        payload_class: PayloadClass::Unprotected,
+        root_chain: vec![pin_v2.root.clone(), rot_v3.root.clone()],
+        timestamp_version: 2,
+        timestamp_expires_at_epoch_secs: EXPIRES_EPOCH,
+        snapshot_version: 2,
+        snapshot_expires_at_epoch_secs: EXPIRES_EPOCH,
+        targets_version: 2,
+        targets_expires_at_epoch_secs: EXPIRES_EPOCH,
+        objects: vec![ExportObject {
+            algorithm: ObjectDigestAlgorithm::Sha256,
+            content_kind: EntryContentKind::Object,
+            data: b"ownership-pinned-v2".to_vec(),
+            extra_fields: BTreeMap::new(),
+        }],
+        manifest_extra_fields: BTreeMap::new(),
+        limits: BundleLimits::DEFAULT,
+        role_signers: &v2_v3_signers,
+        signer: &crypto,
+        verifier: &crypto,
+    })?;
+
+    let pre_v1_bytes = pre_v1.root.to_mcj1_bytes()?;
+    let pre_v1_shared_signer = pre_v1
+        .signers
+        .iter()
+        .find(|s| s.role == BundleRole::Root && s.key_id == "root-shared")
+        .ok_or("missing pre_v1 root-shared signer")?;
+    let pre_v1_only_signer = pre_v1
+        .signers
+        .iter()
+        .find(|s| s.role == BundleRole::Root && s.key_id == "root-v1-only")
+        .ok_or("missing pre_v1 root-v1-only signer")?;
+    let pre_v1_self_sig = sign_detached_file(
+        BundleRole::Root,
+        &pre_v1_shared_signer.key_id,
+        "trust/root/1.json",
+        &pre_v1_bytes,
+        suite,
+        &pre_v1_shared_signer.signing_keys,
+        &crypto,
+    )?;
+
+    let policy_pin_v2 = sample_policy(t_alpha.clone(), &pin_v2, &crypto);
+    for include_self_sig in [false, true] {
+        let extra_sigs = if include_self_sig {
+            vec![pre_v1_self_sig.clone()]
+        } else {
+            Vec::new()
+        };
+        let archive = rebuild_archive_with_pre_pin_roots(
+            &base_v2_v3.archive_bytes,
+            &[(1, &pre_v1_bytes)],
+            &extra_sigs,
+            &rot_v3,
+        )?;
+        let mut sink = RecordingSink::default();
+        let imported = verify_and_import_bundle(&archive, &policy_pin_v2, &mut sink)?;
+        assert_eq!(imported.active_root.version, 3);
+        let committed = &sink
+            .committed
+            .as_ref()
+            .ok_or("missing committed record")?
+            .record;
+        let reexported = reexport_committed_bundle(committed, BundleLimits::DEFAULT)?;
+        assert_eq!(reexported.archive_bytes, archive);
+    }
+
+    // Case 2: Consecutive pre-pin roots v1 -> v2 below pinned v3 reuse logical key_id `root-shared`
+    // with distinct component identities on every version, plus a predecessor-only signature
+    // (`root-v1-only`) on pre-pin v2.
+    let pre_v2 = build_shared_logical_root_fixture(2, 2, 2, "consec-v2", None)?;
+    let pin_v3 = build_shared_logical_root_fixture(3, 3, 3, "consec-v3", None)?;
+    let rot_v4 = build_fixture(ArtifactClass::TrustUpdate, 4, 4, 4, "consec-v4")?;
+
+    let mut v3_v4_signers = Vec::new();
+    for s in &pin_v3.signers {
+        if s.role == BundleRole::Root {
+            v3_v4_signers.push(RoleSigningKey {
+                role: s.role,
+                key_id: s.key_id.clone(),
+                suite: s.suite,
+                signing_keys: clone_sk(&s.signing_keys),
+                exception_ref: None,
+                assurance_label: None,
+            });
+        }
+    }
+    for s in &rot_v4.signers {
+        v3_v4_signers.push(RoleSigningKey {
+            role: s.role,
+            key_id: s.key_id.clone(),
+            suite: s.suite,
+            signing_keys: clone_sk(&s.signing_keys),
+            exception_ref: None,
+            assurance_label: None,
+        });
+    }
+    let base_v3_v4 = export_bundle(&ExportRequest {
+        bundle_id: "ownership-v1-v2-v3-v4".to_owned(),
+        artifact_class: ArtifactClass::TrustUpdate,
+        tenant_id: t_alpha.clone(),
+        created_at_epoch_secs: NOW_EPOCH,
+        crypto_profile: CryptoProfile::HybridDefenseInDepth,
+        crypto_profile_epoch: 0,
+        crypto_selection_ref: None,
+        payload_class: PayloadClass::Unprotected,
+        root_chain: vec![pin_v3.root.clone(), rot_v4.root.clone()],
+        timestamp_version: 3,
+        timestamp_expires_at_epoch_secs: EXPIRES_EPOCH,
+        snapshot_version: 3,
+        snapshot_expires_at_epoch_secs: EXPIRES_EPOCH,
+        targets_version: 3,
+        targets_expires_at_epoch_secs: EXPIRES_EPOCH,
+        objects: vec![ExportObject {
+            algorithm: ObjectDigestAlgorithm::Sha256,
+            content_kind: EntryContentKind::Object,
+            data: b"ownership-consecutive-pre-pin".to_vec(),
+            extra_fields: BTreeMap::new(),
+        }],
+        manifest_extra_fields: BTreeMap::new(),
+        limits: BundleLimits::DEFAULT,
+        role_signers: &v3_v4_signers,
+        signer: &crypto,
+        verifier: &crypto,
+    })?;
+
+    let pre_v2_bytes = pre_v2.root.to_mcj1_bytes()?;
+    let pre_v2_shared_signer = pre_v2
+        .signers
+        .iter()
+        .find(|s| s.role == BundleRole::Root && s.key_id == "root-shared")
+        .ok_or("missing pre_v2 root-shared signer")?;
+    let pre_v2_self_sig = sign_detached_file(
+        BundleRole::Root,
+        &pre_v2_shared_signer.key_id,
+        "trust/root/2.json",
+        &pre_v2_bytes,
+        suite,
+        &pre_v2_shared_signer.signing_keys,
+        &crypto,
+    )?;
+    let pre_v2_prev_only_sig = sign_detached_file(
+        BundleRole::Root,
+        &pre_v1_only_signer.key_id,
+        "trust/root/2.json",
+        &pre_v2_bytes,
+        suite,
+        &pre_v1_only_signer.signing_keys,
+        &crypto,
+    )?;
+
+    let archive_consec = rebuild_archive_with_pre_pin_roots(
+        &base_v3_v4.archive_bytes,
+        &[(1, &pre_v1_bytes), (2, &pre_v2_bytes)],
+        &[
+            pre_v1_self_sig,
+            pre_v2_self_sig.clone(),
+            pre_v2_prev_only_sig.clone(),
+        ],
+        &rot_v4,
+    )?;
+    let policy_pin_v3 = sample_policy(t_alpha, &pin_v3, &crypto);
+    let mut consec_sink = RecordingSink::default();
+    let imported_consec =
+        verify_and_import_bundle(&archive_consec, &policy_pin_v3, &mut consec_sink)?;
+    assert_eq!(imported_consec.active_root.version, 4);
+    let committed_consec = &consec_sink
+        .committed
+        .as_ref()
+        .ok_or("missing consecutive committed record")?
+        .record;
+    assert_eq!(
+        committed_consec
+            .unverified_pre_pin_roots
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![1u64, 2]
+    );
+    assert_eq!(
+        committed_consec
+            .trust_roots
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![3u64, 4]
+    );
+    let reexported_consec = reexport_committed_bundle(committed_consec, BundleLimits::DEFAULT)?;
+    assert_eq!(reexported_consec.archive_bytes, archive_consec);
+
+    // Pre-pin v2 signature owned by v2 (`root-shared`) must still match v2's component identity
+    // (forging v1's component identity under v2's logical key_id fails closed).
+    let mut bad_cur_pre_pin = committed_consec.clone();
+    let (v1_as_v2_path, v1_as_v2_bytes) = sign_detached_file(
+        BundleRole::Root,
+        "root-shared",
+        "trust/root/2.json",
+        &pre_v2_bytes,
+        suite,
+        &pre_v1_shared_signer.signing_keys,
+        &crypto,
+    )?;
+    bad_cur_pre_pin
+        .signatures
+        .insert(v1_as_v2_path, v1_as_v2_bytes);
+    assert_eq!(
+        reexport_committed_bundle(&bad_cur_pre_pin, BundleLimits::DEFAULT),
+        Err(BundleError::TrustChainInvalid {
+            detail: "committed detached signature components disagree with TUF root key specification",
+        })
+    );
+
+    // Predecessor-only signature (`root-v1-only`) on pre-pin v2 must still match v1's spec.
+    let mut bad_prev_pre_pin = committed_consec.clone();
+    let mut tampered_prev_sig = DetachedSignatureFile::from_mcj1_bytes(&pre_v2_prev_only_sig.1)?;
+    tampered_prev_sig.components[0].key_id = "forged-prev-comp".to_owned();
+    bad_prev_pre_pin
+        .signatures
+        .insert(pre_v2_prev_only_sig.0, tampered_prev_sig.to_mcj1_bytes()?);
+    assert_eq!(
+        reexport_committed_bundle(&bad_prev_pre_pin, BundleLimits::DEFAULT),
+        Err(BundleError::TrustChainInvalid {
+            detail: "committed detached signature components disagree with TUF root key specification",
+        })
+    );
+
+    // Case 3: Verified rotation ABOVE the pin (`ver == 4 > pinned_ver == 3`) MUST preserve
+    // dual-authority matching when a logical key_id is authorized by both v3 and v4 with
+    // conflicting component identities.
+    let mut dual_mismatch = committed_consec.clone();
+    let mut v4_conflicting_root = rot_v4.root.clone();
+    let (v4_conflict_spec, v4_conflict_sk) =
+        make_custom_keypair("conflict-v4-comp", "conflict-v4-seed");
+    v4_conflicting_root
+        .keys
+        .insert("root-shared".to_owned(), v4_conflict_spec);
+    if let Some(root_role) = v4_conflicting_root.roles.get_mut(&BundleRole::Root) {
+        root_role.key_ids.push("root-shared".to_owned());
+    }
+    let v4_conflict_bytes = v4_conflicting_root.to_mcj1_bytes()?;
+    dual_mismatch
+        .trust_roots
+        .insert(4, v4_conflict_bytes.clone());
+
+    let mut mf = BundleManifest::from_mcj1_bytes(&dual_mismatch.manifest_bytes)?;
+    for entry in &mut mf.entries {
+        if entry.path == "trust/root/4.json" {
+            entry.size = v4_conflict_bytes.len() as u64;
+            entry.sha256 = try_sha256(&v4_conflict_bytes)?;
+            entry.sha512 = try_sha512(&v4_conflict_bytes)?;
+        }
+    }
+    dual_mismatch.manifest_bytes = mf.to_mcj1_bytes()?;
+    dual_mismatch.manifest_sha512 = try_sha512(&dual_mismatch.manifest_bytes)?;
+    let mut tg = TufTargetsMetadata::from_mcj1_bytes(&dual_mismatch.targets_bytes)?;
+    tg.targets.insert(
+        "manifest.json".to_owned(),
+        TargetFileDigest {
+            size: dual_mismatch.manifest_bytes.len() as u64,
+            sha256: try_sha256(&dual_mismatch.manifest_bytes)?,
+            sha512: dual_mismatch.manifest_sha512,
+        },
+    );
+    dual_mismatch.targets_bytes = tg.to_mcj1_bytes()?;
+    let mut sn = TufSnapshotMetadata::from_mcj1_bytes(&dual_mismatch.snapshot_bytes)?;
+    sn.targets_size = dual_mismatch.targets_bytes.len() as u64;
+    sn.targets_sha256 = try_sha256(&dual_mismatch.targets_bytes)?;
+    sn.targets_sha512 = try_sha512(&dual_mismatch.targets_bytes)?;
+    sn.manifest_size = dual_mismatch.manifest_bytes.len() as u64;
+    sn.manifest_sha256 = try_sha256(&dual_mismatch.manifest_bytes)?;
+    sn.manifest_sha512 = dual_mismatch.manifest_sha512;
+    dual_mismatch.snapshot_bytes = sn.to_mcj1_bytes()?;
+    let mut ts = TufTimestampMetadata::from_mcj1_bytes(&dual_mismatch.timestamp_bytes)?;
+    ts.snapshot_size = dual_mismatch.snapshot_bytes.len() as u64;
+    ts.snapshot_sha256 = try_sha256(&dual_mismatch.snapshot_bytes)?;
+    ts.snapshot_sha512 = try_sha512(&dual_mismatch.snapshot_bytes)?;
+    dual_mismatch.timestamp_bytes = ts.to_mcj1_bytes()?;
+
+    // Sign trust/root/4.json under `root-shared` using v4's conflicting component identity:
+    // matches `cur_spec` (v4) but conflicts with `prev_spec` (pinned v3).
+    let (v4_conflict_sig_path, v4_conflict_sig_bytes) = sign_detached_file(
+        BundleRole::Root,
+        "root-shared",
+        "trust/root/4.json",
+        &v4_conflict_bytes,
+        suite,
+        &v4_conflict_sk,
+        &crypto,
+    )?;
+    dual_mismatch
+        .signatures
+        .insert(v4_conflict_sig_path, v4_conflict_sig_bytes);
+    for (sig_path, sig_bytes) in &mut dual_mismatch.signatures {
+        let mut sig = DetachedSignatureFile::from_mcj1_bytes(sig_bytes)?;
+        let subject: &[u8] = match sig.target_path.as_str() {
+            "manifest.json" => &dual_mismatch.manifest_bytes,
+            "trust/timestamp.json" => &dual_mismatch.timestamp_bytes,
+            "trust/snapshot.json" => &dual_mismatch.snapshot_bytes,
+            "trust/targets.json" => &dual_mismatch.targets_bytes,
+            "trust/root/1.json" => &dual_mismatch.unverified_pre_pin_roots[&1],
+            "trust/root/2.json" => &dual_mismatch.unverified_pre_pin_roots[&2],
+            "trust/root/3.json" => &dual_mismatch.trust_roots[&3],
+            "trust/root/4.json" => &v4_conflict_bytes,
+            other => return Err(format!("unexpected sig target {other} ({sig_path})").into()),
+        };
+        sig.subject_sha256 = try_sha256(subject)?;
+        sig.subject_sha512 = try_sha512(subject)?;
+        *sig_bytes = sig.to_mcj1_bytes()?;
+    }
+    assert_eq!(
+        reexport_committed_bundle(&dual_mismatch, BundleLimits::DEFAULT),
+        Err(BundleError::TrustChainInvalid {
+            detail: "committed detached signature components disagree with TUF root key specification",
+        })
+    );
+
+    Ok(())
+}

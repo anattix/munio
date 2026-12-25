@@ -1150,8 +1150,12 @@ pub fn reexport_committed_bundle(
             });
         };
         let payload_len = len_u64(payload.len(), "single_object_bytes")?;
-        let actual_sha256 = try_sha256(payload)?;
-        let actual_sha512 = try_sha512(payload)?;
+        let (actual_sha256, actual_sha512) =
+            if let Some(&digests) = subject_digests.get(m_entry.path.as_str()) {
+                digests
+            } else {
+                (try_sha256(payload)?, try_sha512(payload)?)
+            };
         if payload_len != m_entry.size
             || actual_sha256 != m_entry.sha256
             || actual_sha512 != m_entry.sha512
@@ -1303,24 +1307,43 @@ pub fn reexport_committed_bundle(
             });
             let prev_spec = prev_root
                 .and_then(|pr| authorized_key_spec_for_role(pr, BundleRole::Root, &key_id));
-            if cur_spec.is_none() && prev_spec.is_none() {
-                return Err(BundleError::UndeclaredEntry {
-                    path: BundleError::sanitize(sig_path),
-                });
-            }
-            if let Some(spec) = cur_spec {
-                signature_matches_key_spec(&sig, spec)?;
-                root_cur_signers
-                    .entry(ver)
-                    .or_default()
-                    .insert(spec.crypto_identity());
-            }
-            if let Some(spec) = prev_spec {
-                signature_matches_key_spec(&sig, spec)?;
-                root_prev_signers
-                    .entry(ver)
-                    .or_default()
-                    .insert(spec.crypto_identity());
+            if ver <= pinned_ver {
+                // Mirror import ownership for roots at or below the pin: the current root owns
+                // any signature whose logical key_id it authorizes, and the immediate predecessor
+                // is consulted only when the current root does not authorize that key_id.
+                if let Some(spec) = cur_spec {
+                    signature_matches_key_spec(&sig, spec)?;
+                    root_cur_signers
+                        .entry(ver)
+                        .or_default()
+                        .insert(spec.crypto_identity());
+                } else if let Some(spec) = prev_spec {
+                    signature_matches_key_spec(&sig, spec)?;
+                } else {
+                    return Err(BundleError::UndeclaredEntry {
+                        path: BundleError::sanitize(sig_path),
+                    });
+                }
+            } else {
+                if cur_spec.is_none() && prev_spec.is_none() {
+                    return Err(BundleError::UndeclaredEntry {
+                        path: BundleError::sanitize(sig_path),
+                    });
+                }
+                if let Some(spec) = cur_spec {
+                    signature_matches_key_spec(&sig, spec)?;
+                    root_cur_signers
+                        .entry(ver)
+                        .or_default()
+                        .insert(spec.crypto_identity());
+                }
+                if let Some(spec) = prev_spec {
+                    signature_matches_key_spec(&sig, spec)?;
+                    root_prev_signers
+                        .entry(ver)
+                        .or_default()
+                        .insert(spec.crypto_identity());
+                }
             }
             root_versions_with_sigs.insert(ver);
         } else {

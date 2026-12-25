@@ -104,18 +104,20 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `WorkItem` scoped strictly to the current execution delivery envelope.
 
 ### Fixed
-- Separated unverified pre-pin archival TUF roots (`version < pinned.root.version`) from verified
-  `trust_roots` into `unverified_pre_pin_roots` and preserved the out-of-band authenticated
-  `pinned_root` / `pinned_root_sha512` context on `StagedBundlePayload` and
-  `CommittedBundleRecord` in `munio-bundle`, hardened `reexport_committed_bundle` with explicit
-  structural-integrity validation (pinned-root anchor digest and split-boundary enforcement,
-  omitted-pin prior-root signature authorization and rotation thresholds, root continuity,
-  artifact class, content-addressed object path digests, TUF commitment graph, detached signature
-  target/subject/key bindings, and explicit missing-role threshold errors) alongside clear
-  trust-boundary rustdoc distinguishing structural re-serialization from cryptographic
-  authentication, enforced explicit envelope domain/suite/component-count/identity checks in
-  `verify_exported_envelope_against_spec`, and added pairwise non-root decoder-rejection and
-  key-separation tests.
+- **Bundle trust-boundary separation & structural re-export validation (`munio-bundle`):**
+  - Separated unverified pre-pin archival TUF roots (`version < pinned.root.version`) from verified
+    `trust_roots` into `unverified_pre_pin_roots` and preserved out-of-band authenticated
+    `pinned_root` / `pinned_root_sha512` context on `StagedBundlePayload` and
+    `CommittedBundleRecord`.
+  - Hardened `reexport_committed_bundle` with explicit structural-integrity validation (pinned-root
+    anchor digest and split-boundary checks, omitted-pin prior-root authorization and rotation
+    thresholds, import-parity root signature ownership at or below the pin, root continuity,
+    artifact class, content-addressed object digests, TUF commitment graph, detached signature
+    bindings, and explicit missing-role threshold errors) with clear trust-boundary rustdoc
+    distinguishing structural re-serialization from cryptographic authentication.
+  - Enforced explicit envelope domain/suite/component-count/identity checks in
+    `verify_exported_envelope_against_spec` and added pairwise non-root decoder-rejection and
+    key-separation tests.
 - **Deterministic temp-file collision retry tests (`munio-trust-anchor`, `munio-approver-app`):**
   Parameterized atomic staging sequence counters in `TrustedDirHandle::atomic_write_child` and
   `install_principal_file_no_replace`, and isolated test `TempDir` sequence generation from
