@@ -21,6 +21,11 @@ Thank you for your interest in Munio. All contributions are licensed under `Apac
      code, including tests (`clippy.toml`).
    - Use `#[expect(..., reason = "...")]` instead of `#[allow(...)]`.
 4. **Local Verification Before Opening a PR:**
+   - Pre-warm locked workspace dependencies before offline or sandboxed checks:
+     `cargo fetch --locked`.
+   - When running tests inside sandboxed environments or under a non-standard temporary directory,
+     set `MUNIO_TEST_TMPDIR` to an existing non-symlink directory whose parent chain is owned by
+     the current user (or root) and free of world-writable unsticky directories.
    - `cargo fmt --all -- --check`
    - `cargo clippy --workspace --all-targets --locked -- -D warnings`
    - `cargo nextest run --workspace --locked --profile ci`

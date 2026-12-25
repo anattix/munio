@@ -29,7 +29,7 @@ pub(crate) use dependency_firewalls::{
     validate_production_feature_firewalls, validate_workspace_dependency_firewalls,
 };
 pub(crate) use io_boundary::validate_workspace_io_free_boundary;
-pub(crate) use matrix::validate_ci_matrix_bindings;
+pub(crate) use matrix::{validate_ci_matrix_bindings, validate_provision_cargo_tool_script_digest};
 pub(crate) use unsafe_boundary::validate_workspace_unsafe_boundary;
 use workflow::strip_comment_outside_quotes;
 pub(crate) use workflow::{
@@ -2586,6 +2586,8 @@ fn validate_all_workflow_container_image_pinning(repo_root: &Path) -> Result<(),
     for path in workflow_paths {
         let content =
             fs::read_to_string(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
+        workflow::validate_workflow_action_pinning(&content)
+            .map_err(|err| format!("{}: {err}", path.display()))?;
         workflow::validate_workflow_container_image_pinning(&content)
             .map_err(|err| format!("{}: {err}", path.display()))?;
     }
@@ -2602,6 +2604,8 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     let pre_cargo_script_py = read_text(repo_root, "ci/scripts/verify-cargo-config.py")?;
     let pre_cargo_action_yml =
         read_text(repo_root, ".github/actions/verify-cargo-config/action.yml")?;
+    let provision_cargo_tool_script_py =
+        read_text(repo_root, "ci/scripts/provision-cargo-tool.py")?;
     let gates_toml = read_text(repo_root, "ci/gates.toml")?;
     let matrix_toml = read_text(repo_root, "ci/matrix.toml")?;
     let tools_lock_toml = read_text(repo_root, "ci/tools.lock.toml")?;
@@ -2653,6 +2657,7 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
         &ci_yml,
         &toolchain_channel,
     )?;
+    validate_provision_cargo_tool_script_digest(&provision_cargo_tool_script_py)?;
     validate_cargo_baseline_consistency(
         &cargo_baseline_toml,
         &cargo_config,
