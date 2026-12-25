@@ -233,6 +233,15 @@ pub struct StagedBundlePayload<'a> {
     pub manifest_bytes: &'a [u8],
     /// SHA-512 digest of `manifest_bytes`.
     pub manifest_sha512: Sha512Digest,
+    /// Authenticated out-of-band pinned TUF root metadata used to verify this import.
+    ///
+    /// Retained strictly as out-of-band trust-boundary context (separate from archive entries and
+    /// never serialized into the archive) so [`crate::roundtrip::reexport_committed_bundle`] can
+    /// validate the verified/unverified root split and authorize prior-root signatures when the
+    /// archive omits the pinned root entry and starts at `pinned_root.version + 1`.
+    pub pinned_root: TufRootMetadata,
+    /// Exact SHA-512 digest of the canonical MCJ-1 bytes of [`Self::pinned_root`].
+    pub pinned_root_sha512: Sha512Digest,
     /// Active verified TUF root metadata after any verified root rotations.
     pub active_root: TufRootMetadata,
     /// Exact canonical active root bytes borrowed from the verified archive buffer.
@@ -1573,6 +1582,8 @@ pub fn verify_and_import_bundle<S: BundleImportSink>(
         manifest: manifest.clone(),
         manifest_bytes,
         manifest_sha512,
+        pinned_root: pinned.root.clone(),
+        pinned_root_sha512: pinned.root_sha512,
         active_root: active_root.clone(),
         active_root_bytes,
         active_root_sha512: active_root_digest,

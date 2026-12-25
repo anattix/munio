@@ -125,14 +125,24 @@ pub struct CommittedBundleRecord {
     pub manifest_bytes: Vec<u8>,
     /// SHA-512 digest of `manifest_bytes`.
     pub manifest_sha512: Sha512Digest,
-    /// Verified TUF root chain (`trust/root/<version>.json`) starting at the pinned root version
-    /// (`version >= pinned.root.version`), keyed by version.
+    /// Authenticated out-of-band pinned TUF root metadata recorded at import time.
+    ///
+    /// Stored strictly outside archive entries and never serialized into the archive by
+    /// [`reexport_committed_bundle`]. Used to validate the boundary between
+    /// [`Self::unverified_pre_pin_roots`] and [`Self::trust_roots`] and to authorize prior-root
+    /// signatures when the archive omits the pinned root entry and begins at
+    /// `pinned_root.version + 1`.
+    pub pinned_root: TufRootMetadata,
+    /// Exact SHA-512 digest of the canonical MCJ-1 bytes of [`Self::pinned_root`].
+    pub pinned_root_sha512: Sha512Digest,
+    /// Verified TUF root chain (`trust/root/<version>.json`) starting at either
+    /// `pinned_root.version` or `pinned_root.version + 1` (omitted-pin rotation), keyed by version.
     ///
     /// Pre-pin archival roots never enter this map; they are stored separately in
     /// [`Self::unverified_pre_pin_roots`].
     pub trust_roots: BTreeMap<u64, Vec<u8>>,
     /// Explicitly unverified pre-pin archival TUF roots (`trust/root/<version>.json` with
-    /// `version < min(trust_roots)`), retained strictly for lossless byte-identical re-export.
+    /// `version < pinned_root.version`), retained strictly for lossless byte-identical re-export.
     ///
     /// Never treat entries in this map as authenticated trust roots.
     pub unverified_pre_pin_roots: BTreeMap<u64, Vec<u8>>,
@@ -155,6 +165,8 @@ impl CommittedBundleRecord {
         Self {
             manifest_bytes: payload.manifest_bytes.to_vec(),
             manifest_sha512: payload.manifest_sha512,
+            pinned_root: payload.pinned_root.clone(),
+            pinned_root_sha512: payload.pinned_root_sha512,
             trust_roots: payload
                 .trust_roots
                 .iter()
@@ -330,10 +342,13 @@ fn insert_signed_detached_entry(
     Ok(())
 }
 
-fn role_threshold(root: &TufRootMetadata, role: BundleRole) -> usize {
+fn role_threshold(root: &TufRootMetadata, role: BundleRole) -> Result<usize, BundleError> {
     root.roles
         .get(&role)
-        .map_or(usize::MAX, |spec| spec.threshold)
+        .map(|spec| spec.threshold)
+        .ok_or(BundleError::TrustChainInvalid {
+            detail: "TUF root missing required role definition",
+        })
 }
 
 fn authorized_key_spec_for_role<'a>(
@@ -479,7 +494,7 @@ fn validate_and_plan_export_signatures<'a>(
         BundleRole::Manifest,
     ] {
         let satisfied = non_root_identities.get(&role).map_or(0, BTreeSet::len);
-        if satisfied < role_threshold(active_root, role) {
+        if satisfied < role_threshold(active_root, role)? {
             return Err(BundleError::TrustChainInvalid {
                 detail: "export signers do not satisfy active TUF role threshold",
             });
@@ -487,7 +502,7 @@ fn validate_and_plan_export_signatures<'a>(
     }
 
     for (idx, root_meta) in root_chain.iter().enumerate() {
-        let cur_threshold = role_threshold(root_meta, BundleRole::Root);
+        let cur_threshold = role_threshold(root_meta, BundleRole::Root)?;
         if idx == 0 {
             if !hop_current_identities[0].is_empty()
                 && hop_current_identities[0].len() < cur_threshold
@@ -497,7 +512,7 @@ fn validate_and_plan_export_signatures<'a>(
                 });
             }
         } else {
-            let prev_threshold = role_threshold(&root_chain[idx - 1], BundleRole::Root);
+            let prev_threshold = role_threshold(&root_chain[idx - 1], BundleRole::Root)?;
             if hop_prev_identities[idx].len() < prev_threshold {
                 return Err(BundleError::TrustChainInvalid {
                     detail: "export signers do not satisfy prior TUF root rotation threshold",
@@ -866,9 +881,10 @@ fn signature_matches_key_spec(
 /// archive bytes:
 /// - admission [`BundleLimits`] across manifest, metadata, objects, and signatures;
 /// - canonical MCJ-1 parsing of `manifest.json`, TUF metadata, and detached signatures;
-/// - strict root-chain contiguity, artifact-class agreement, and strict separation between
-///   [`CommittedBundleRecord::trust_roots`] and
-///   [`CommittedBundleRecord::unverified_pre_pin_roots`];
+/// - strict root-chain contiguity, artifact-class agreement, pinned-root anchor integrity, and
+///   boundary validation between [`CommittedBundleRecord::unverified_pre_pin_roots`] (`< pinned`)
+///   and [`CommittedBundleRecord::trust_roots`] (starting at `pinned` with matching digest, or
+///   `pinned + 1` for omitted-pin rotation);
 /// - exact content-addressed object path digests (`objects/<alg>/<hex>`), manifest bijection, and
 ///   the full TUF commitment graph (`timestamp -> snapshot -> targets -> manifest/objects`);
 /// - detached signature path/role/key/domain/target/subject-digest binding, authorized root key
@@ -914,16 +930,36 @@ pub fn reexport_committed_bundle(
             path: "manifest.json".to_owned(),
         });
     }
+    committed.pinned_root.validate()?;
+    if committed.pinned_root.artifact_class != manifest.artifact_class {
+        return Err(BundleError::TrustChainInvalid {
+            detail: "committed pinned TUF root artifact_class disagrees with manifest",
+        });
+    }
+    let pinned_canonical_bytes = committed.pinned_root.to_mcj1_bytes()?;
+    if try_sha512(&pinned_canonical_bytes)? != committed.pinned_root_sha512 {
+        return Err(BundleError::TrustChainInvalid {
+            detail: "committed pinned TUF root canonical digest disagrees with pinned_root_sha512",
+        });
+    }
+    let pinned_ver = committed.pinned_root.version;
     let Some(&min_verified_root_ver) = committed.trust_roots.keys().next() else {
         return Err(BundleError::MissingEntry {
             path: "trust/root/1.json".to_owned(),
         });
     };
     if let Some(&max_pre_pin_ver) = committed.unverified_pre_pin_roots.keys().next_back()
-        && max_pre_pin_ver >= min_verified_root_ver
+        && max_pre_pin_ver >= pinned_ver
     {
         return Err(BundleError::TrustChainInvalid {
-            detail: "unverified pre-pin TUF root overlaps or exceeds verified trust root chain",
+            detail: "unverified pre-pin TUF root overlaps or exceeds pinned root version",
+        });
+    }
+    if min_verified_root_ver != pinned_ver
+        && Some(min_verified_root_ver) != pinned_ver.checked_add(1)
+    {
+        return Err(BundleError::TrustChainInvalid {
+            detail: "committed verified trust root chain does not start at pinned root or immediate successor",
         });
     }
     if committed.signatures.len() > limits.max_detached_signatures {
@@ -979,6 +1015,11 @@ pub fn reexport_committed_bundle(
         let path = format!("trust/root/{ver}.json");
         let root_sha256 = try_sha256(root_bytes)?;
         let root_sha512 = try_sha512(root_bytes)?;
+        if ver == pinned_ver && root_sha512 != committed.pinned_root_sha512 {
+            return Err(BundleError::TrustChainInvalid {
+                detail: "archive root at pinned version diverges from pinned digest",
+            });
+        }
         subject_digests.insert(path.clone(), (root_sha256, root_sha512));
         manifestable.insert(path.clone(), root_bytes.as_slice());
         archive_map.insert(path, root_bytes.as_slice());
@@ -1255,9 +1296,12 @@ pub fn reexport_committed_bundle(
             let cur_spec = all_roots
                 .get(&ver)
                 .and_then(|tr| authorized_key_spec_for_role(tr, BundleRole::Root, &key_id));
-            let prev_spec = ver
-                .checked_sub(1)
-                .and_then(|pv| all_roots.get(&pv))
+            let prev_root = ver.checked_sub(1).and_then(|pv| {
+                all_roots
+                    .get(&pv)
+                    .or_else(|| (pv == pinned_ver).then_some(&committed.pinned_root))
+            });
+            let prev_spec = prev_root
                 .and_then(|pr| authorized_key_spec_for_role(pr, BundleRole::Root, &key_id));
             if cur_spec.is_none() && prev_spec.is_none() {
                 return Err(BundleError::UndeclaredEntry {
@@ -1301,18 +1345,17 @@ pub fn reexport_committed_bundle(
         BundleRole::Manifest,
     ] {
         let satisfied = non_root_signers.get(&role).map_or(0, BTreeSet::len);
-        if satisfied < role_threshold(active_root, role) {
+        if satisfied < role_threshold(active_root, role)? {
             return Err(BundleError::TrustChainInvalid {
                 detail: "committed signatures do not satisfy TUF role threshold",
             });
         }
     }
 
-    for &ver in committed.trust_roots.keys() {
-        let cur_threshold = all_roots
-            .get(&ver)
-            .map_or(usize::MAX, |r| role_threshold(r, BundleRole::Root));
-        if ver == min_verified_root_ver {
+    let mut prev_verified_root = &committed.pinned_root;
+    for (&ver, cur_root) in all_roots.range(min_verified_root_ver..) {
+        let cur_threshold = role_threshold(cur_root, BundleRole::Root)?;
+        if ver == pinned_ver {
             if root_versions_with_sigs.contains(&ver) {
                 let satisfied = root_cur_signers.get(&ver).map_or(0, BTreeSet::len);
                 if satisfied < cur_threshold {
@@ -1322,10 +1365,7 @@ pub fn reexport_committed_bundle(
                 }
             }
         } else {
-            let prev_threshold = ver
-                .checked_sub(1)
-                .and_then(|pv| all_roots.get(&pv))
-                .map_or(usize::MAX, |r| role_threshold(r, BundleRole::Root));
+            let prev_threshold = role_threshold(prev_verified_root, BundleRole::Root)?;
             let prev_satisfied = root_prev_signers.get(&ver).map_or(0, BTreeSet::len);
             let cur_satisfied = root_cur_signers.get(&ver).map_or(0, BTreeSet::len);
             if prev_satisfied < prev_threshold || cur_satisfied < cur_threshold {
@@ -1334,6 +1374,7 @@ pub fn reexport_committed_bundle(
                 });
             }
         }
+        prev_verified_root = cur_root;
     }
 
     let archive_bytes = write_mnb1_archive(
@@ -1900,6 +1941,37 @@ mod tests {
             validate_signer_matches_spec(&wrong_kid, &spec),
             Err(BundleError::TrustChainInvalid {
                 detail: "export signer components disagree with TUF root key specification",
+            })
+        );
+    }
+
+    #[test]
+    fn role_threshold_returns_explicit_error_when_role_missing() {
+        let mut roles = super::BTreeMap::new();
+        roles.insert(
+            BundleRole::Timestamp,
+            crate::manifest::TufRoleSpec {
+                key_ids: vec!["ts-k1".to_owned()],
+                threshold: 2,
+            },
+        );
+        let root = super::TufRootMetadata {
+            schema_version: MNB1_SCHEMA_VERSION.to_owned(),
+            artifact_class: super::ArtifactClass::PolicyBundle,
+            version: 1,
+            expires_at_epoch_secs: 2_000_000_000,
+            trust_floor_epoch: 1,
+            revocation_epoch: 0,
+            keys: super::BTreeMap::new(),
+            roles,
+            critical_extensions: Vec::new(),
+        };
+
+        assert_eq!(super::role_threshold(&root, BundleRole::Timestamp), Ok(2));
+        assert_eq!(
+            super::role_threshold(&root, BundleRole::Root),
+            Err(BundleError::TrustChainInvalid {
+                detail: "TUF root missing required role definition",
             })
         );
     }

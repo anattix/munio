@@ -6714,6 +6714,49 @@ fn initial_local_checkpoint_contradiction_rejected_with_or_without_pinned_root_e
     let ok_res = verify_and_import_bundle(&eq_omitted_v1, &ok_eq_policy, &mut ok_sink)?;
     assert_eq!(ok_res.active_root.version, 2);
     assert_eq!(ok_sink.commit_calls, 1);
+    let ok_eq_committed = &ok_sink
+        .committed
+        .as_ref()
+        .ok_or("missing committed record for equal-epoch omitted-pin import")?
+        .record;
+    assert_eq!(ok_eq_committed.pinned_root, fix_v1_eq.root);
+    assert_eq!(ok_eq_committed.pinned_root_sha512, fix_v1_eq.root_sha512);
+    assert_eq!(
+        ok_eq_committed
+            .trust_roots
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![2u64]
+    );
+    assert!(ok_eq_committed.unverified_pre_pin_roots.is_empty());
+    let reexported_eq_omitted = reexport_committed_bundle(ok_eq_committed, BundleLimits::DEFAULT)?;
+    assert_eq!(reexported_eq_omitted.archive_bytes, eq_omitted_v1);
+    // Omitted-pin first rotation MUST enforce BOTH pinned-root and new-root thresholds (and
+    // never allow zero signatures as if it were the pinned base root).
+    for drop_sig in [
+        "signatures/root/2/root-k1-cp-eq-v1.json",
+        "signatures/root/2/root-k1-cp-eq-v2.json",
+    ] {
+        let mut missing_rot_sig = ok_eq_committed.clone();
+        missing_rot_sig.signatures.remove(drop_sig);
+        assert_eq!(
+            reexport_committed_bundle(&missing_rot_sig, BundleLimits::DEFAULT),
+            Err(BundleError::TrustChainInvalid {
+                detail: "committed signatures do not satisfy TUF root rotation threshold",
+            })
+        );
+    }
+    let mut unsigned_omitted_rot = ok_eq_committed.clone();
+    unsigned_omitted_rot
+        .signatures
+        .retain(|p, _| !p.starts_with("signatures/root/2/"));
+    assert_eq!(
+        reexport_committed_bundle(&unsigned_omitted_rot, BundleLimits::DEFAULT),
+        Err(BundleError::TrustChainInvalid {
+            detail: "committed signatures do not satisfy TUF root rotation threshold",
+        })
+    );
 
     // Divergent local checkpoint at pinned epoch 1 must fail closed on BOTH present and omitted paths.
     let mut bad_eq_policy = ok_eq_policy;
@@ -6855,6 +6898,24 @@ fn initial_local_checkpoint_contradiction_rejected_with_or_without_pinned_root_e
     assert_eq!(adv_ok.active_root.version, 2);
     assert_eq!(adv_ok.final_floor_checkpoint.epoch, 2);
     assert_eq!(adv_ok_sink.commit_calls, 1);
+    let adv_committed = &adv_ok_sink
+        .committed
+        .as_ref()
+        .ok_or("missing committed record for advancing-epoch omitted-pin import")?
+        .record;
+    assert_eq!(adv_committed.pinned_root, fix_v1_adv.root);
+    assert_eq!(adv_committed.pinned_root_sha512, fix_v1_adv.root_sha512);
+    assert_eq!(
+        adv_committed
+            .trust_roots
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![2u64]
+    );
+    assert!(adv_committed.unverified_pre_pin_roots.is_empty());
+    let reexported_adv_omitted = reexport_committed_bundle(adv_committed, BundleLimits::DEFAULT)?;
+    assert_eq!(reexported_adv_omitted.archive_bytes, adv_omitted_v1);
 
     // Divergent anchor at pinned epoch 1 with omitted v1 must fail closed with AnchorDigestMismatch.
     let mut bad_anchor_policy = ok_anchor_policy;
@@ -7375,6 +7436,72 @@ fn pre_pin_unsigned_and_self_signed_forged_roots_never_enter_verified_trust_root
 
         let reexported = reexport_committed_bundle(committed, BundleLimits::DEFAULT)?;
         assert_eq!(reexported.archive_bytes, archive);
+
+        // Moving root v1 across the boundary into `trust_roots` (claiming an unverified pre-pin
+        // root is verified relative to retained pinned root v2) must fail closed.
+        let mut promoted_pre_pin = committed.clone();
+        let moved_v1 = promoted_pre_pin
+            .unverified_pre_pin_roots
+            .remove(&1)
+            .ok_or("missing pre-pin v1")?;
+        promoted_pre_pin.trust_roots.insert(1, moved_v1);
+        assert_eq!(
+            reexport_committed_bundle(&promoted_pre_pin, BundleLimits::DEFAULT),
+            Err(BundleError::TrustChainInvalid {
+                detail: "committed verified trust root chain does not start at pinned root or immediate successor",
+            })
+        );
+
+        // Moving pinned root v2 across the boundary into `unverified_pre_pin_roots` must fail closed.
+        let mut demoted_pinned = committed.clone();
+        let moved_v2 = demoted_pinned
+            .trust_roots
+            .remove(&2)
+            .ok_or("missing verified v2")?;
+        demoted_pinned.unverified_pre_pin_roots.insert(2, moved_v2);
+        assert_eq!(
+            reexport_committed_bundle(&demoted_pinned, BundleLimits::DEFAULT),
+            Err(BundleError::TrustChainInvalid {
+                detail: "unverified pre-pin TUF root overlaps or exceeds pinned root version",
+            })
+        );
+
+        // Omitting pinned root v2 while retaining pre-pin v1 leaves a non-contiguous gap (1 -> 3).
+        let mut omitted_pin_with_pre_pin = committed.clone();
+        omitted_pin_with_pre_pin.trust_roots.remove(&2);
+        assert_eq!(
+            reexport_committed_bundle(&omitted_pin_with_pre_pin, BundleLimits::DEFAULT),
+            Err(BundleError::TrustChainInvalid {
+                detail: "committed TUF root chain is not strictly contiguous",
+            })
+        );
+
+        // A signature on pre-pin v1 from pinned v2's key (version 2 is NOT v1's predecessor) must
+        // be rejected as undeclared, proving `prev_root` only consults `pinned_root` for `ver == pinned_ver + 1`.
+        let v2_root_signer = fix2
+            .signers
+            .iter()
+            .find(|s| s.role == BundleRole::Root)
+            .ok_or("missing v2 root signer")?;
+        let (bad_v2_on_v1_path, bad_v2_on_v1_bytes) = sign_detached_file(
+            BundleRole::Root,
+            &v2_root_signer.key_id,
+            "trust/root/1.json",
+            &forged_v1_bytes,
+            v2_root_signer.suite,
+            &v2_root_signer.signing_keys,
+            &crypto,
+        )?;
+        let mut v2_signed_v1 = committed.clone();
+        v2_signed_v1
+            .signatures
+            .insert(bad_v2_on_v1_path.clone(), bad_v2_on_v1_bytes);
+        assert_eq!(
+            reexport_committed_bundle(&v2_signed_v1, BundleLimits::DEFAULT),
+            Err(BundleError::UndeclaredEntry {
+                path: bad_v2_on_v1_path,
+            })
+        );
     }
 
     Ok(())
@@ -7470,7 +7597,7 @@ fn reexport_committed_bundle_rejects_broken_commitments_content_addresses_and_or
         original.archive_bytes
     );
 
-    // 1. Unverified pre-pin roots overlapping (==) or exceeding (>) verified trust_roots.
+    // 1. Unverified pre-pin roots overlapping (==) or exceeding (>) pinned root version.
     for bad_ver in [1u64, 2u64] {
         let mut overlap = committed.clone();
         overlap
@@ -7479,10 +7606,56 @@ fn reexport_committed_bundle_rejects_broken_commitments_content_addresses_and_or
         assert_eq!(
             reexport_committed_bundle(&overlap, BundleLimits::DEFAULT),
             Err(BundleError::TrustChainInvalid {
-                detail: "unverified pre-pin TUF root overlaps or exceeds verified trust root chain",
+                detail: "unverified pre-pin TUF root overlaps or exceeds pinned root version",
             })
         );
     }
+
+    // 1b. Retained pinned-root anchor validation (artifact_class, digest binding, archive match,
+    // and gap beyond pinned_ver + 1).
+    let mut bad_pinned_class = committed.clone();
+    bad_pinned_class.pinned_root.artifact_class = ArtifactClass::PolicyBundle;
+    assert_eq!(
+        reexport_committed_bundle(&bad_pinned_class, BundleLimits::DEFAULT),
+        Err(BundleError::TrustChainInvalid {
+            detail: "committed pinned TUF root artifact_class disagrees with manifest",
+        })
+    );
+
+    let mut bad_pinned_sha = committed.clone();
+    bad_pinned_sha.pinned_root_sha512 = sha512(b"tampered-pinned-root-digest");
+    assert_eq!(
+        reexport_committed_bundle(&bad_pinned_sha, BundleLimits::DEFAULT),
+        Err(BundleError::TrustChainInvalid {
+            detail: "committed pinned TUF root canonical digest disagrees with pinned_root_sha512",
+        })
+    );
+
+    let mut bad_archive_pinned_bytes = committed.clone();
+    let mut r1_divergent = fix1.root.clone();
+    r1_divergent.expires_at_epoch_secs += 60;
+    bad_archive_pinned_bytes
+        .trust_roots
+        .insert(1, r1_divergent.to_mcj1_bytes()?);
+    assert_eq!(
+        reexport_committed_bundle(&bad_archive_pinned_bytes, BundleLimits::DEFAULT),
+        Err(BundleError::TrustChainInvalid {
+            detail: "archive root at pinned version diverges from pinned digest",
+        })
+    );
+
+    let fix3_gap = build_fixture(ArtifactClass::TrustUpdate, 3, 3, 3, "rt-r3-skip-base")?;
+    let mut skipped_from_pin = committed.clone();
+    skipped_from_pin.trust_roots.clear();
+    skipped_from_pin
+        .trust_roots
+        .insert(3, fix3_gap.root.to_mcj1_bytes()?);
+    assert_eq!(
+        reexport_committed_bundle(&skipped_from_pin, BundleLimits::DEFAULT),
+        Err(BundleError::TrustChainInvalid {
+            detail: "committed verified trust root chain does not start at pinned root or immediate successor",
+        })
+    );
 
     // 2. Root artifact_class disagrees with manifest.
     let mut wrong_class = committed.clone();
@@ -7915,6 +8088,8 @@ fn reexport_committed_bundle_rejects_broken_commitments_content_addresses_and_or
         root_role.threshold = 2;
     }
     let r1_t2_bytes = r1_t2.to_mcj1_bytes()?;
+    partial_base_root.pinned_root = r1_t2;
+    partial_base_root.pinned_root_sha512 = sha512(&r1_t2_bytes);
     partial_base_root.trust_roots.insert(1, r1_t2_bytes.clone());
     // Keep manifest/targets/snapshot/timestamp + r1 sig aligned with r1_t2_bytes so only the base
     // root threshold check triggers.
