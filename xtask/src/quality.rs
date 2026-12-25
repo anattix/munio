@@ -17,9 +17,10 @@ use crate::cli::{resolve_input_path, validate_mutant_shard};
 use crate::evidence::{
     MAX_COVERAGE_SOURCE_BYTES, confined_entry_kind_from_flags, mutation_target_paths,
     parse_coverage_rules, parse_kani_gate_config, plan_confined_traversal,
-    select_confined_final_inode, validate_bootstrap_tree_digest, validate_confined_open_target,
-    validate_confined_opened_file, validate_confined_path_entry, validate_confined_read_bytes,
-    validate_supported_llvm_version, verify_kani_log_output, verify_llvm_cov_json,
+    select_confined_final_inode, select_kani_shard_harnesses, validate_bootstrap_tree_digest,
+    validate_confined_open_target, validate_confined_opened_file, validate_confined_path_entry,
+    validate_confined_read_bytes, validate_supported_llvm_version, verify_kani_log_output,
+    verify_llvm_cov_json,
 };
 use crate::hygiene::run_hygiene;
 use crate::mutants::{
@@ -1080,11 +1081,13 @@ fn read_bounded_utf8_file(path: &Path, max_bytes: u64) -> Result<String, String>
         .map_err(|e| format!("log file `{}` is not valid utf-8: {e}", path.display()))
 }
 
-/// Execute every bounded Kani harness declared in `ci/gates.toml` under timeout and memory bounds.
-pub(crate) fn run_verify_kani(repo_root: &Path) -> Result<(), String> {
+/// Execute bounded Kani harnesses declared in `ci/gates.toml` (all or a single shard) under
+/// timeout and memory bounds.
+pub(crate) fn run_verify_kani(repo_root: &Path, shard: Option<(u32, u32)>) -> Result<(), String> {
     let gates_toml = fs::read_to_string(repo_root.join("ci/gates.toml"))
         .map_err(|e| format!("failed to read ci/gates.toml: {e}"))?;
     let kani_cfg = parse_kani_gate_config(&gates_toml)?;
+    let selected = select_kani_shard_harnesses(&kani_cfg.harnesses, shard)?;
     let cargo = cargo_bin();
 
     let kani_timeout_secs = read_tightening_override(
@@ -1099,7 +1102,7 @@ pub(crate) fn run_verify_kani(repo_root: &Path) -> Result<(), String> {
     let log_dir =
         create_exclusive_temp_dir("munio-xtask-kani-logs").map_err(|e| format!("blocked: {e}"))?;
     let verify_result = (|| -> Result<(), String> {
-        for (idx, target) in kani_cfg.harnesses.iter().enumerate() {
+        for (idx, target) in selected.iter().enumerate() {
             let log_path = log_dir.join(format!("harness-{idx}.log"));
             let log_path_str = log_path
                 .to_str()
@@ -1225,7 +1228,7 @@ pub(crate) fn run_ci(
 
             run_verify_coverage(repo_root)?;
             run_verify_mutants(repo_root)?;
-            run_verify_kani(repo_root)?;
+            run_verify_kani(repo_root, None)?;
             Ok(())
         }
         other => Err(format!("unknown-ci-tier: {other}")),

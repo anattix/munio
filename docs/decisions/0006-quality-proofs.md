@@ -239,6 +239,19 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
   full-workspace 64-shard sweep (`Full`). Shard workers independently verify the same offline
   reverse-dependency closure, `xtask` exclusion, and 50% threshold before executing any `Scoped`
   plan; pushes to `main` and nightly schedules unconditionally execute the full-workspace sweep.
+- **2026-12-26 (Sharded Bounded Kani CI Verification & Fail-Closed Harness Discovery):** Split CI
+  bounded Kani verification in `.github/workflows/ci.yml` into an 8-shard parallel
+  `kani-proofs-matrix` (`timeout-minutes: 120`, passing `--shard <index>/8` to
+  `cargo xtask verify-kani`) gated by a fail-closed `kani-proofs` (`Bounded Kani Formal
+  Verification`) aggregate check, declared `setup_teardown_headroom_seconds = 1200` under
+  `[gates.kani_proofs]` in `ci/gates.toml`, and bound per-shard worst-case time budgets
+  (`shard_harnesses * harness_timeout_seconds + setup_teardown_headroom_seconds <=
+  timeout_minutes * 60`) and exact `0..N` shard coverage in `xtask/src/policy/matrix.rs`. Hardened
+  `xtask` Kani harness discovery to strip comments and string/char literals before attribute
+  parsing, detect whitespace/comment-qualified and `cfg_attr`-wrapped `#[kani::proof]` items, and
+  fail closed on non-UTF-8 paths, non-file/non-directory entries, non-`NotFound` metadata errors,
+  `src/bin/` layouts, and `#[path]` / `#![path]` / `#[cfg_attr(..., path = ...)]` directives. No
+  per-harness timeout, memory ceiling, solver, or proof assertion is relaxed.
 
 ## Alternatives Considered
 

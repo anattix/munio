@@ -4462,6 +4462,7 @@ expected_exit = 0
 missing_input_result = \"blocked\"
 solver = \"cadical\"
 harness_timeout_seconds = 120
+setup_teardown_headroom_seconds = 60
 harness_memory_limit_bytes = 1048576
 harnesses = [\"munio_contracts::digest::kani_proofs::a\"]
 ";

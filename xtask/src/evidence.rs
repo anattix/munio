@@ -381,6 +381,7 @@ pub(crate) const MAX_KANI_COVER_EXEMPT_HARNESSES: usize = 0;
 pub(crate) struct KaniGateConfig {
     pub(crate) solver: String,
     pub(crate) harness_timeout_seconds: u64,
+    pub(crate) setup_teardown_headroom_seconds: u64,
     pub(crate) harness_memory_limit_bytes: u64,
     pub(crate) harnesses: Vec<KaniHarnessTarget>,
 }
@@ -717,6 +718,7 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
     let mut seen_keys: BTreeSet<String> = BTreeSet::new();
     let mut solver: Option<String> = None;
     let mut timeout_secs: Option<u64> = None;
+    let mut setup_teardown_headroom_secs: Option<u64> = None;
     let mut memory_limit_bytes: Option<u64> = None;
     let mut raw_harnesses: Vec<String> = Vec::new();
     let mut raw_cover_exempt: Vec<String> = Vec::new();
@@ -890,6 +892,12 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
                     .map_err(|e| format!("invalid harness_timeout_seconds `{val}`: {e}"))?;
                 timeout_secs = Some(parsed);
             }
+            "setup_teardown_headroom_seconds" => {
+                let parsed = val
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid setup_teardown_headroom_seconds `{val}`: {e}"))?;
+                setup_teardown_headroom_secs = Some(parsed);
+            }
             "harness_memory_limit_bytes" => {
                 let parsed = val
                     .parse::<u64>()
@@ -950,6 +958,11 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
     let harness_timeout_seconds = timeout_secs.filter(|&v| v > 0).ok_or_else(|| {
         "[gates.kani_proofs] missing positive `harness_timeout_seconds`".to_owned()
     })?;
+    let setup_teardown_headroom_seconds = setup_teardown_headroom_secs
+        .filter(|&v| v > 0)
+        .ok_or_else(|| {
+            "[gates.kani_proofs] missing positive `setup_teardown_headroom_seconds`".to_owned()
+        })?;
     let harness_memory_limit_bytes = memory_limit_bytes.filter(|&v| v > 0).ok_or_else(|| {
         "[gates.kani_proofs] missing positive `harness_memory_limit_bytes`".to_owned()
     })?;
@@ -1058,9 +1071,81 @@ pub(crate) fn parse_kani_gate_config(gates_toml: &str) -> Result<KaniGateConfig,
     Ok(KaniGateConfig {
         solver,
         harness_timeout_seconds,
+        setup_teardown_headroom_seconds,
         harness_memory_limit_bytes,
         harnesses,
     })
+}
+
+/// Return the deterministic number of registered Kani harnesses assigned to round-robin shard
+/// `shard_index / shard_count`.
+pub(crate) fn kani_shard_harness_count(
+    total_harnesses: usize,
+    shard_index: u32,
+    shard_count: u32,
+) -> Result<usize, String> {
+    if shard_count == 0 || shard_index >= shard_count {
+        return Err("invalid-kani-shard".to_owned());
+    }
+    let total_shards = shard_count as usize;
+    let index = shard_index as usize;
+    let base = total_harnesses / total_shards;
+    let extra = usize::from(index < (total_harnesses % total_shards));
+    Ok(base + extra)
+}
+
+/// Deterministically select the Kani harnesses assigned to `shard` (or all harnesses when `None`).
+pub(crate) fn select_kani_shard_harnesses<'a>(
+    harnesses: &'a [KaniHarnessTarget],
+    shard: Option<(u32, u32)>,
+) -> Result<Vec<&'a KaniHarnessTarget>, String> {
+    let Some((shard_index, shard_count)) = shard else {
+        return Ok(harnesses.iter().collect());
+    };
+    let expected_count = kani_shard_harness_count(harnesses.len(), shard_index, shard_count)?;
+    if expected_count == 0 {
+        return Err("empty-kani-shard".to_owned());
+    }
+    let total_shards = shard_count as usize;
+    let index = shard_index as usize;
+    let selected: Vec<&'a KaniHarnessTarget> = harnesses
+        .iter()
+        .enumerate()
+        .filter(|(pos, _)| pos % total_shards == index)
+        .map(|(_, target)| target)
+        .collect();
+    Ok(selected)
+}
+
+/// Validate that the worst-case sum of per-harness timeout caps plus explicit setup/teardown
+/// headroom for Kani shard `shard_index / shard_count` fits within `shard_timeout_minutes`.
+pub(crate) fn validate_kani_shard_time_budget(
+    kani_cfg: &KaniGateConfig,
+    shard_index: u32,
+    shard_count: u32,
+    shard_timeout_minutes: u32,
+) -> Result<(), String> {
+    let count = kani_shard_harness_count(kani_cfg.harnesses.len(), shard_index, shard_count)?;
+    if count == 0 {
+        return Err("empty-kani-shard".to_owned());
+    }
+    if shard_timeout_minutes == 0 {
+        return Err("kani-shard-timeout-budget-exceeded".to_owned());
+    }
+    let Some(harness_budget_secs) = (count as u64).checked_mul(kani_cfg.harness_timeout_seconds)
+    else {
+        return Err("kani-shard-timeout-budget-exceeded".to_owned());
+    };
+    let Some(worst_case_secs) =
+        harness_budget_secs.checked_add(kani_cfg.setup_teardown_headroom_seconds)
+    else {
+        return Err("kani-shard-timeout-budget-exceeded".to_owned());
+    };
+    let job_budget_secs = u64::from(shard_timeout_minutes) * 60;
+    if worst_case_secs > job_budget_secs {
+        return Err("kani-shard-timeout-budget-exceeded".to_owned());
+    }
+    Ok(())
 }
 
 fn parse_kani_property_id(property: &str) -> Option<(&str, &str)> {
@@ -6288,6 +6373,7 @@ precondition = \"locked-toolchain-and-kani-verifier-provisioned\"
 required_at = [\"every-change\", \"release\"]
 expected_exit = 0
 missing_input_result = \"blocked\"
+setup_teardown_headroom_seconds = 60
 ";
 
         let valid = format!(
@@ -6311,6 +6397,7 @@ cover_exempt_harnesses = [
             Ok(KaniGateConfig {
                 solver: "cadical".to_owned(),
                 harness_timeout_seconds: 120,
+                setup_teardown_headroom_seconds: 60,
                 harness_memory_limit_bytes: 12_884_901_888,
                 harnesses: vec![
                     KaniHarnessTarget {
@@ -6344,6 +6431,7 @@ ignored = true
             Ok(KaniGateConfig {
                 solver: "cadical".to_owned(),
                 harness_timeout_seconds: 30,
+                setup_teardown_headroom_seconds: 60,
                 harness_memory_limit_bytes: 1_048_576,
                 harnesses: vec![KaniHarnessTarget {
                     package: "munio-contracts".to_owned(),
@@ -6370,6 +6458,7 @@ expected_exit = 0
 missing_input_result = "blocked"
 solver = "cadical"
 harness_timeout_seconds = 30
+setup_teardown_headroom_seconds = 90
 harness_memory_limit_bytes = 1048576
 harnesses = ["munio_contracts::mcj1::kani_proofs::c"]
 cover_exempt_max_count = 0
@@ -6386,6 +6475,7 @@ ignored = true
             Ok(KaniGateConfig {
                 solver: "cadical".to_owned(),
                 harness_timeout_seconds: 30,
+                setup_teardown_headroom_seconds: 90,
                 harness_memory_limit_bytes: 1_048_576,
                 harnesses: vec![KaniHarnessTarget {
                     package: "munio-contracts".to_owned(),
@@ -6483,6 +6573,24 @@ ignored = true
                     "[gates.kani_proofs]\n{META}solver = \"cadical\"\nharness_timeout_seconds = nope\nharness_memory_limit_bytes = 1024\nharnesses = [\"a::b\"]\n"
                 ),
                 "invalid harness_timeout_seconds",
+            ),
+            (
+                base.replace("setup_teardown_headroom_seconds = 60\n", ""),
+                "missing positive `setup_teardown_headroom_seconds`",
+            ),
+            (
+                base.replace(
+                    "setup_teardown_headroom_seconds = 60\n",
+                    "setup_teardown_headroom_seconds = 0\n",
+                ),
+                "missing positive `setup_teardown_headroom_seconds`",
+            ),
+            (
+                base.replace(
+                    "setup_teardown_headroom_seconds = 60\n",
+                    "setup_teardown_headroom_seconds = nope\n",
+                ),
+                "invalid setup_teardown_headroom_seconds",
             ),
             (
                 format!(
@@ -7030,6 +7138,112 @@ ignored = true
             parse_kani_gate_config(&with_other_nested_and_child),
             Err(ref err) if err.contains("child table `[gates.kani_proofs.unknown_child]` is forbidden")
         ));
+    }
+
+    #[test]
+    fn kani_sharding_partitions_exactly_once_and_enforces_worst_case_budget() -> Result<(), String>
+    {
+        let harnesses: Vec<KaniHarnessTarget> = (0..5)
+            .map(|i| KaniHarnessTarget {
+                package: "munio-contracts".to_owned(),
+                harness: format!("m::kani_proofs::h{i}"),
+            })
+            .collect();
+        let all = select_kani_shard_harnesses(&harnesses, None)?;
+        assert_eq!(all.len(), 5);
+        assert_eq!(all[0].harness, "m::kani_proofs::h0");
+        assert_eq!(all[4].harness, "m::kani_proofs::h4");
+
+        // Partitioning 5 harnesses across 3 shards yields counts [2, 2, 1] and covers each once.
+        let s0 = select_kani_shard_harnesses(&harnesses, Some((0, 3)))?;
+        let s1 = select_kani_shard_harnesses(&harnesses, Some((1, 3)))?;
+        let s2 = select_kani_shard_harnesses(&harnesses, Some((2, 3)))?;
+        assert_eq!(
+            s0.iter().map(|t| t.harness.as_str()).collect::<Vec<_>>(),
+            vec!["m::kani_proofs::h0", "m::kani_proofs::h3"]
+        );
+        assert_eq!(
+            s1.iter().map(|t| t.harness.as_str()).collect::<Vec<_>>(),
+            vec!["m::kani_proofs::h1", "m::kani_proofs::h4"]
+        );
+        assert_eq!(
+            s2.iter().map(|t| t.harness.as_str()).collect::<Vec<_>>(),
+            vec!["m::kani_proofs::h2"]
+        );
+        assert_eq!(kani_shard_harness_count(5, 0, 3), Ok(2));
+        assert_eq!(kani_shard_harness_count(5, 1, 3), Ok(2));
+        assert_eq!(kani_shard_harness_count(5, 2, 3), Ok(1));
+
+        // Invalid and empty shards fail closed.
+        assert_eq!(
+            kani_shard_harness_count(5, 0, 0),
+            Err("invalid-kani-shard".to_owned())
+        );
+        assert_eq!(
+            kani_shard_harness_count(5, 3, 3),
+            Err("invalid-kani-shard".to_owned())
+        );
+        assert_eq!(
+            select_kani_shard_harnesses(&harnesses, Some((0, 0))),
+            Err("invalid-kani-shard".to_owned())
+        );
+        assert_eq!(
+            select_kani_shard_harnesses(&harnesses, Some((5, 6))),
+            Err("empty-kani-shard".to_owned())
+        );
+
+        // Exact worst-case budget boundary: shard 0/3 has 2 harnesses * 180s + 60s = 420s = 7m.
+        let cfg = KaniGateConfig {
+            solver: "cadical".to_owned(),
+            harness_timeout_seconds: 180,
+            setup_teardown_headroom_seconds: 60,
+            harness_memory_limit_bytes: 1024,
+            harnesses,
+        };
+        assert_eq!(validate_kani_shard_time_budget(&cfg, 0, 3, 7), Ok(()));
+        assert_eq!(
+            validate_kani_shard_time_budget(&cfg, 0, 3, 6),
+            Err("kani-shard-timeout-budget-exceeded".to_owned())
+        );
+        // Shard 2/3 has 1 harness * 180s + 60s = 240s = 4m.
+        assert_eq!(validate_kani_shard_time_budget(&cfg, 2, 3, 4), Ok(()));
+        assert_eq!(
+            validate_kani_shard_time_budget(&cfg, 2, 3, 3),
+            Err("kani-shard-timeout-budget-exceeded".to_owned())
+        );
+        assert_eq!(
+            validate_kani_shard_time_budget(&cfg, 0, 3, 0),
+            Err("kani-shard-timeout-budget-exceeded".to_owned())
+        );
+        assert_eq!(
+            validate_kani_shard_time_budget(&cfg, 5, 6, 60),
+            Err("empty-kani-shard".to_owned())
+        );
+        assert_eq!(
+            validate_kani_shard_time_budget(&cfg, 3, 3, 60),
+            Err("invalid-kani-shard".to_owned())
+        );
+
+        // Checked multiplication and addition overflow fail closed.
+        let mul_overflow_cfg = KaniGateConfig {
+            harness_timeout_seconds: u64::MAX,
+            setup_teardown_headroom_seconds: 1,
+            ..cfg.clone()
+        };
+        assert_eq!(
+            validate_kani_shard_time_budget(&mul_overflow_cfg, 0, 3, 120),
+            Err("kani-shard-timeout-budget-exceeded".to_owned())
+        );
+        let add_overflow_cfg = KaniGateConfig {
+            harness_timeout_seconds: 10,
+            setup_teardown_headroom_seconds: u64::MAX,
+            ..cfg
+        };
+        assert_eq!(
+            validate_kani_shard_time_budget(&add_overflow_cfg, 0, 3, 120),
+            Err("kani-shard-timeout-budget-exceeded".to_owned())
+        );
+        Ok(())
     }
 
     #[test]

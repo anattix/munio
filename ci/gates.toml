@@ -355,6 +355,7 @@ required_at = ["every-change", "release"]
 expected_exit = 0
 missing_input_result = "blocked"
 harness_timeout_seconds = 180
+setup_teardown_headroom_seconds = 1200
 harness_memory_limit_bytes = 12884901888
 solver = "cadical"
 harnesses = [
