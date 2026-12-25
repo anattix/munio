@@ -157,6 +157,26 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
   `postgres-rls-conformance-matrix` and the `PostgreSQL RLS Conformance` aggregate job
   (`postgres-rls-conformance`) fail-closed in `xtask/src/policy/matrix.rs` so no required
   PostgreSQL major version, digest pin, or live RLS execution invariant can drift silently.
+- **2026-12-24 (PostgreSQL RLS Session-Default Posture Enforcement):** Extended
+  `TenantRlsDdl::rls_posture_check_sql`, `ResolverRlsDdl::role_disjointness_check_sql`, and
+  `ResolverRlsDdl::rls_posture_check_sql` in `crates/munio-contracts/src/tenancy.rs` to inspect
+  `pg_catalog.pg_db_role_setting` (rejecting any `munio.*` role-specific, database-wide,
+  cluster-wide, or `MEMBER`-reachable parent/login-member default, including empty-string defaults),
+  `pg_catalog.current_setting('<guc>', true)` across all fifteen canonical `munio.*` GUCs in
+  `ContextGucStatement::ALL` and `ResolverContextGucStatement::ALL` (rejecting `ALTER SYSTEM`,
+  `postgresql.conf`, startup options, and leaked session-scoped `SET munio.*` values when visible
+  in the executing session despite PostgreSQL's `GUC_NO_SHOW_ALL` hiding of unregistered custom
+  placeholder variables from `pg_catalog.pg_settings`; protection across other pooled connections
+  also depends on the prescribed `DISCARD ALL`/`RESET ALL` pool reset and transaction-local binding
+  of every canonical GUC, with an optional per-checkout canonical-GUC check), and
+  `pg_catalog.pg_settings` (covering any extension-registered `munio.*` parameters), while keeping
+  the four `*_PG_NORMALIZED` `pg_get_expr` predicate constants unchanged. Extended
+  `crates/munio-tenancy/tests/pg_rls_conformance.rs` to verify live `server_version_num` against
+  the expected matrix major version and to exercise default-free fresh sessions, transaction-local
+  `COMMIT`/`ROLLBACK`, independent `RESET ALL` and `DISCARD ALL` reset behavior on separately
+  dirtied sessions, unrelated non-`munio.*` positive controls, and fail-closed rejection of
+  `ALTER ROLE`, `ALTER DATABASE`, `ALTER ROLE ALL`, `MEMBER`-reachable role, leaked session `SET`,
+  and `ALTER SYSTEM` defaults across PostgreSQL 15–19 without widening runtime grants.
 - **2026-12-10 (Structured Kani Unreachable-Check Classification):** Replaced description-prefix
   exemptions in `xtask/src/evidence.rs` (`verify_kani_log_output`) with structured CBMC/Kani
   property-class classification (`<owner>.<class>.<index>`). Harness-owned assertions

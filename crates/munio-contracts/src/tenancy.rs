@@ -33,6 +33,41 @@ pub const MAX_PG_IDENTIFIER_LEN: usize = 63;
 /// transaction-local setting (`''`) so unset contexts always fail closed instead of raising a
 /// cast error or matching any tenant row.
 ///
+/// # Connection-Start & Reset Contract
+///
+/// Every new application or pre-resolution resolver PostgreSQL session MUST start with **zero**
+/// pre-populated `munio.*` GUC defaults (`munio.tenant_id`, `munio.principal_id`,
+/// `munio.principal_issuer`, `munio.principal_subject`, `munio.delegation_id`,
+/// `munio.policy_revision`, `munio.request_id`, `munio.recovery_generation`,
+/// `munio.resolver_lookup_mode`, `munio.resolver_tenant_id`, `munio.resolver_tenant_slug`,
+/// `munio.resolver_principal_id`, `munio.resolver_principal_issuer`,
+/// `munio.resolver_principal_subject`, `munio.resolver_delegation_id`, or any other custom
+/// `munio.*` setting). The following default mechanisms are strictly forbidden for runtime roles
+/// and databases (including empty-string assignments):
+///
+/// - Role-level and database-level catalog defaults (`ALTER ROLE ... SET munio.*`,
+///   `ALTER ROLE ... IN DATABASE ... SET munio.*`, `ALTER ROLE ALL SET munio.*`,
+///   `ALTER DATABASE ... SET munio.*`) on any runtime role, `PUBLIC`/all roles, or any role
+///   connected to a runtime role via `MEMBER` reachability.
+/// - Server-wide configuration defaults (`ALTER SYSTEM SET munio.*`, `postgresql.conf`, or
+///   postmaster `-c munio.*=...` flags).
+/// - Client startup options (`PGOPTIONS` / startup packet `-c munio.*=...`) and session-scoped
+///   assignments (`SET munio.*` / `set_config('munio.*', ..., false)`).
+///
+/// Context bindings MUST be established strictly inside an explicit transaction using the fixed
+/// compile-time transaction-local statements emitted by [`ContextGucStatement::sql`] or
+/// [`ResolverContextGucStatement::sql`] (`SELECT set_config('<guc>', $1, true)`). On `COMMIT` or
+/// `ROLLBACK`, PostgreSQL reverts every transaction-local `munio.*` setting to its empty default,
+/// returning all RLS predicates to fail-closed zero-row visibility. Connection poolers recycling
+/// sessions across checkouts MUST run `DISCARD ALL` (or `RESET ALL` when prepared statements are
+/// managed explicitly), and storage adapters MUST run [`TenantRlsDdl::rls_posture_check_sql`] and
+/// [`ResolverRlsDdl::rls_posture_check_sql`] on an unbound connection at startup/migration and
+/// fail closed unless `rls_posture_valid` evaluates to `true`. Because
+/// `pg_catalog.current_setting('<guc>', true)` inspects only the executing backend's current
+/// configuration, protection across pooled connections also depends on the prescribed pool reset
+/// and transaction-local binding of every canonical GUC (an optional per-checkout canonical-GUC
+/// check can provide additional validation across connections).
+///
 /// # PostgreSQL Deployment Conditions
 ///
 /// Binding transaction-local GUCs via [`ContextGucStatement`] is necessary but not sufficient by
@@ -181,6 +216,28 @@ pub fn is_reserved_pg_role_name(raw: &str) -> bool {
 
 fn sql_escape_single_quotes(raw: &str) -> String {
     raw.replace('\'', "''")
+}
+
+const PG_SETTINGS_ABSENCE_SQL: &str = "NOT EXISTS (SELECT 1 FROM pg_catalog.pg_settings s WHERE pg_catalog.lower(s.name) LIKE 'munio.%' AND (COALESCE(s.source, '') <> 'default' OR COALESCE(s.setting, '') <> '' OR COALESCE(s.reset_val, '') <> '' OR COALESCE(s.boot_val, '') <> ''))";
+
+fn pg_current_munio_guc_absence_sql() -> String {
+    let clauses: Vec<String> = ContextGucStatement::ALL
+        .iter()
+        .map(|stmt| stmt.guc_name())
+        .chain(
+            ResolverContextGucStatement::ALL
+                .iter()
+                .map(|stmt| stmt.guc_name()),
+        )
+        .map(|guc| format!("COALESCE(pg_catalog.current_setting('{guc}', true), '') = ''"))
+        .collect();
+    format!("({})", clauses.join(" AND "))
+}
+
+fn pg_db_role_setting_absence_sql(role_match_predicate: &str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM pg_catalog.pg_db_role_setting drs WHERE drs.setdatabase IN (0::oid, d.oid) AND (drs.setrole = 0::oid OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles sr WHERE sr.oid = drs.setrole AND ({role_match_predicate}))) AND EXISTS (SELECT 1 FROM pg_catalog.unnest(drs.setconfig) AS cfg(entry) WHERE pg_catalog.btrim(pg_catalog.lower(pg_catalog.split_part(cfg.entry, '=', 1))) LIKE 'munio.%'))"
+    )
 }
 
 /// Validated, normative PostgreSQL row-level security DDL statements for a schema-qualified
@@ -413,18 +470,40 @@ impl TenantRlsDdl {
     ///   ([`Self::permissive_policy_name`]) targeting exclusively [`Self::app_role`] whose
     ///   deparsed `USING` (`pg_catalog.pg_get_expr(pol.polqual, pol.polrelid)`) and `WITH CHECK`
     ///   (`pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid)`) predicates exactly equal
-    ///   [`RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED`].
+    ///   [`RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED`],
+    /// - `pg_catalog.pg_db_role_setting` contains zero `munio.*` defaults (including empty-string
+    ///   defaults) scoped cluster-wide (`setdatabase = 0`) or to `current_database()` for all
+    ///   roles (`setrole = 0`), [`Self::app_role`], or any role connected to [`Self::app_role`]
+    ///   via `MEMBER` reachability in either direction (covering parent roles and login roles
+    ///   granted membership in [`Self::app_role`]),
+    /// - `pg_catalog.current_setting('<guc>', true)` evaluates to unset or empty (`''`) in the
+    ///   executing session for every canonical application and resolver GUC in
+    ///   [`ContextGucStatement::ALL`] and [`ResolverContextGucStatement::ALL`] (catching
+    ///   `ALTER SYSTEM`, `postgresql.conf`, startup `-c`/`PGOPTIONS`, and leaked session-scoped
+    ///   `SET munio.*` values when visible in the executing session, even though PostgreSQL marks
+    ///   unregistered custom placeholder GUCs with `GUC_NO_SHOW_ALL`, omitting them from
+    ///   `pg_catalog.pg_settings`; protection across other pooled connections also depends on the
+    ///   prescribed pool reset and transaction-local binding of every canonical GUC, with an
+    ///   optional per-checkout canonical-GUC check for additional validation), and
+    /// - `pg_catalog.pg_settings` contains zero active, server-default, or non-`default`-source
+    ///   `munio.*` GUC settings (covering any extension-registered `munio.*` parameters visible in
+    ///   `pg_settings`).
     ///
     /// Live PostgreSQL execution of the generated DDL and this posture check (including direct,
-    /// `PUBLIC`, and inherited grant negative cases plus CRUD-only positive controls across
-    /// PostgreSQL 15, 16, and 17) is exercised by the `munio-tenancy` live PostgreSQL conformance
-    /// suite (`pg_rls_conformance`) and MUST also be executed by storage adapters at
-    /// startup/migration, failing closed unless `rls_posture_valid` evaluates to `true`.
+    /// `PUBLIC`, inherited grant, and session-default negative cases plus default-free fresh
+    /// session positive controls across PostgreSQL 15, 16, 17, 18, and 19) is exercised by the
+    /// `munio-tenancy` live PostgreSQL conformance suite (`pg_rls_conformance`) and MUST also be
+    /// executed by storage adapters on an unbound connection at startup/migration, failing closed
+    /// unless `rls_posture_valid` evaluates to `true`.
     #[must_use]
     pub fn rls_posture_check_sql(&self) -> String {
         let expected_expr = sql_escape_single_quotes(self.expected_pg_normalized_predicate());
+        let db_role_defaults_absent = pg_db_role_setting_absence_sql(
+            "pg_catalog.pg_has_role(a.oid, sr.oid, 'MEMBER') OR pg_catalog.pg_has_role(sr.oid, a.oid, 'MEMBER')",
+        );
+        let current_gucs_absent = pg_current_munio_guc_absence_sql();
         format!(
-            "SELECT COALESCE((SELECT NOT a.rolsuper AND NOT a.rolbypassrls AND NOT a.rolcreaterole AND NOT a.rolcreatedb AND NOT a.rolreplication AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE (p.rolsuper OR p.rolbypassrls OR p.rolcreaterole OR p.rolcreatedb OR p.rolreplication) AND pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER')) AND c.relowner <> a.oid AND NOT pg_catalog.pg_has_role(a.oid, c.relowner, 'MEMBER') AND n.nspowner <> a.oid AND NOT pg_catalog.pg_has_role(a.oid, n.nspowner, 'MEMBER') AND NOT pg_catalog.has_schema_privilege('public', n.oid, 'CREATE') AND NOT pg_catalog.has_schema_privilege(a.oid, n.oid, 'CREATE') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE p.oid <> a.oid AND pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER') AND pg_catalog.has_schema_privilege(p.oid, n.oid, 'CREATE')) AND c.relrowsecurity AND c.relforcerowsecurity AND NOT pg_catalog.has_table_privilege('public', c.oid, 'SELECT') AND NOT pg_catalog.has_table_privilege('public', c.oid, 'INSERT') AND NOT pg_catalog.has_table_privilege('public', c.oid, 'UPDATE') AND NOT pg_catalog.has_table_privilege('public', c.oid, 'DELETE') AND NOT pg_catalog.has_table_privilege('public', c.oid, 'TRUNCATE') AND NOT pg_catalog.has_table_privilege('public', c.oid, 'REFERENCES') AND NOT pg_catalog.has_table_privilege('public', c.oid, 'TRIGGER') AND NOT pg_catalog.has_any_column_privilege('public', c.oid, 'SELECT') AND NOT pg_catalog.has_any_column_privilege('public', c.oid, 'INSERT') AND NOT pg_catalog.has_any_column_privilege('public', c.oid, 'UPDATE') AND NOT pg_catalog.has_any_column_privilege('public', c.oid, 'REFERENCES') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE p.oid <> a.oid AND pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER') AND (pg_catalog.has_table_privilege(p.oid, c.oid, 'SELECT') OR pg_catalog.has_table_privilege(p.oid, c.oid, 'INSERT') OR pg_catalog.has_table_privilege(p.oid, c.oid, 'UPDATE') OR pg_catalog.has_table_privilege(p.oid, c.oid, 'DELETE') OR pg_catalog.has_table_privilege(p.oid, c.oid, 'TRUNCATE') OR pg_catalog.has_table_privilege(p.oid, c.oid, 'REFERENCES') OR pg_catalog.has_table_privilege(p.oid, c.oid, 'TRIGGER') OR pg_catalog.has_any_column_privilege(p.oid, c.oid, 'SELECT') OR pg_catalog.has_any_column_privilege(p.oid, c.oid, 'INSERT') OR pg_catalog.has_any_column_privilege(p.oid, c.oid, 'UPDATE') OR pg_catalog.has_any_column_privilege(p.oid, c.oid, 'REFERENCES'))) AND NOT pg_catalog.has_table_privilege(a.oid, c.oid, 'TRUNCATE') AND NOT pg_catalog.has_table_privilege(a.oid, c.oid, 'REFERENCES') AND NOT pg_catalog.has_table_privilege(a.oid, c.oid, 'TRIGGER') AND NOT pg_catalog.has_any_column_privilege(a.oid, c.oid, 'REFERENCES') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_policy xpol WHERE xpol.polrelid = c.oid AND xpol.polname NOT IN ('{rp}', '{pp}') AND (0::oid = ANY(xpol.polroles) OR EXISTS (SELECT 1 FROM unnest(xpol.polroles) AS pr(role_oid) WHERE pg_catalog.pg_has_role(a.oid, pr.role_oid, 'MEMBER')))) AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{rp}' AND NOT pol.polpermissive AND pol.polcmd = '*' AND pol.polroles = ARRAY[a.oid]::oid[] AND pol.polqual IS NOT NULL AND pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) = '{expr}' AND pol.polwithcheck IS NOT NULL AND pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) = '{expr}') AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{pp}' AND pol.polpermissive AND pol.polcmd = '*' AND pol.polroles = ARRAY[a.oid]::oid[] AND pol.polqual IS NOT NULL AND pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) = '{expr}' AND pol.polwithcheck IS NOT NULL AND pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) = '{expr}') FROM pg_catalog.pg_roles a JOIN pg_catalog.pg_namespace n ON n.nspname = '{s}' JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = '{t}' AND c.relkind = 'r' AND NOT c.relispartition WHERE a.rolname = '{a}'), false) AS rls_posture_valid;",
+            "SELECT COALESCE((SELECT NOT a.rolsuper AND NOT a.rolbypassrls AND NOT a.rolcreaterole AND NOT a.rolcreatedb AND NOT a.rolreplication AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE (p.rolsuper OR p.rolbypassrls OR p.rolcreaterole OR p.rolcreatedb OR p.rolreplication) AND pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER')) AND {db_role_defaults_absent} AND {current_gucs_absent} AND {PG_SETTINGS_ABSENCE_SQL} AND c.relowner <> a.oid AND NOT pg_catalog.pg_has_role(a.oid, c.relowner, 'MEMBER') AND n.nspowner <> a.oid AND NOT pg_catalog.pg_has_role(a.oid, n.nspowner, 'MEMBER') AND NOT pg_catalog.has_schema_privilege('public', n.oid, 'CREATE') AND NOT pg_catalog.has_schema_privilege(a.oid, n.oid, 'CREATE') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE p.oid <> a.oid AND pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER') AND pg_catalog.has_schema_privilege(p.oid, n.oid, 'CREATE')) AND c.relrowsecurity AND c.relforcerowsecurity AND NOT pg_catalog.has_table_privilege('public', c.oid, 'SELECT') AND NOT pg_catalog.has_table_privilege('public', c.oid, 'INSERT') AND NOT pg_catalog.has_table_privilege('public', c.oid, 'UPDATE') AND NOT pg_catalog.has_table_privilege('public', c.oid, 'DELETE') AND NOT pg_catalog.has_table_privilege('public', c.oid, 'TRUNCATE') AND NOT pg_catalog.has_table_privilege('public', c.oid, 'REFERENCES') AND NOT pg_catalog.has_table_privilege('public', c.oid, 'TRIGGER') AND NOT pg_catalog.has_any_column_privilege('public', c.oid, 'SELECT') AND NOT pg_catalog.has_any_column_privilege('public', c.oid, 'INSERT') AND NOT pg_catalog.has_any_column_privilege('public', c.oid, 'UPDATE') AND NOT pg_catalog.has_any_column_privilege('public', c.oid, 'REFERENCES') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE p.oid <> a.oid AND pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER') AND (pg_catalog.has_table_privilege(p.oid, c.oid, 'SELECT') OR pg_catalog.has_table_privilege(p.oid, c.oid, 'INSERT') OR pg_catalog.has_table_privilege(p.oid, c.oid, 'UPDATE') OR pg_catalog.has_table_privilege(p.oid, c.oid, 'DELETE') OR pg_catalog.has_table_privilege(p.oid, c.oid, 'TRUNCATE') OR pg_catalog.has_table_privilege(p.oid, c.oid, 'REFERENCES') OR pg_catalog.has_table_privilege(p.oid, c.oid, 'TRIGGER') OR pg_catalog.has_any_column_privilege(p.oid, c.oid, 'SELECT') OR pg_catalog.has_any_column_privilege(p.oid, c.oid, 'INSERT') OR pg_catalog.has_any_column_privilege(p.oid, c.oid, 'UPDATE') OR pg_catalog.has_any_column_privilege(p.oid, c.oid, 'REFERENCES'))) AND NOT pg_catalog.has_table_privilege(a.oid, c.oid, 'TRUNCATE') AND NOT pg_catalog.has_table_privilege(a.oid, c.oid, 'REFERENCES') AND NOT pg_catalog.has_table_privilege(a.oid, c.oid, 'TRIGGER') AND NOT pg_catalog.has_any_column_privilege(a.oid, c.oid, 'REFERENCES') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_policy xpol WHERE xpol.polrelid = c.oid AND xpol.polname NOT IN ('{rp}', '{pp}') AND (0::oid = ANY(xpol.polroles) OR EXISTS (SELECT 1 FROM unnest(xpol.polroles) AS pr(role_oid) WHERE pg_catalog.pg_has_role(a.oid, pr.role_oid, 'MEMBER')))) AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{rp}' AND NOT pol.polpermissive AND pol.polcmd = '*' AND pol.polroles = ARRAY[a.oid]::oid[] AND pol.polqual IS NOT NULL AND pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) = '{expr}' AND pol.polwithcheck IS NOT NULL AND pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) = '{expr}') AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{pp}' AND pol.polpermissive AND pol.polcmd = '*' AND pol.polroles = ARRAY[a.oid]::oid[] AND pol.polqual IS NOT NULL AND pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) = '{expr}' AND pol.polwithcheck IS NOT NULL AND pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) = '{expr}') FROM pg_catalog.pg_roles a JOIN pg_catalog.pg_database d ON d.datname = pg_catalog.current_database() JOIN pg_catalog.pg_namespace n ON n.nspname = '{s}' JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = '{t}' AND c.relkind = 'r' AND NOT c.relispartition WHERE a.rolname = '{a}'), false) AS rls_posture_valid;",
             a = self.app_role,
             s = self.schema,
             t = self.table,
@@ -819,20 +898,39 @@ impl ResolverRlsDdl {
     ///   and
     /// - `"<schema>"."<table>"` is a non-partitioned regular table (`c.relkind = 'r' AND NOT
     ///   c.relispartition`); partitioned parents (`relkind = 'p'`) and child partitions
-    ///   (`relispartition = true`) are rejected fail-closed.
+    ///   (`relispartition = true`) are rejected fail-closed,
+    /// - `pg_catalog.pg_db_role_setting` contains zero `munio.*` defaults (including empty-string
+    ///   defaults) scoped cluster-wide (`setdatabase = 0`) or to `current_database()` for all
+    ///   roles (`setrole = 0`), [`Self::resolver_role`], [`Self::app_role`], or any role connected
+    ///   to either role via `MEMBER` reachability in either direction,
+    /// - `pg_catalog.current_setting('<guc>', true)` evaluates to unset or empty (`''`) in the
+    ///   executing session for every canonical GUC in [`ContextGucStatement::ALL`] and
+    ///   [`ResolverContextGucStatement::ALL`] (catching `ALTER SYSTEM`, `postgresql.conf`, startup
+    ///   options, and leaked session-scoped `SET munio.*` values when visible in the executing
+    ///   session despite PostgreSQL's `GUC_NO_SHOW_ALL` hiding of unregistered custom placeholder
+    ///   variables from `pg_catalog.pg_settings`; protection across other pooled connections also
+    ///   depends on the prescribed pool reset and transaction-local binding of every canonical GUC,
+    ///   with an optional per-checkout canonical-GUC check for additional validation), and
+    /// - `pg_catalog.pg_settings` contains zero active, server-default, or non-`default`-source
+    ///   `munio.*` GUC settings (execute on an unbound connection outside any active tenant or
+    ///   resolver transaction).
     ///
-    /// **Important:** This query checks role disjointness and ownership ONLY; it does NOT check
-    /// `relrowsecurity`, `relforcerowsecurity`, table privilege restriction, or expected
-    /// `pg_policy` rows, and MUST NOT be used as the sole RLS deployment check. Use
-    /// [`Self::rls_posture_check_sql`] for complete deployment verification.
+    /// **Important:** This query checks role disjointness, ownership, and session-default posture
+    /// ONLY; it does NOT check `relrowsecurity`, `relforcerowsecurity`, table privilege
+    /// restriction, or expected `pg_policy` rows, and MUST NOT be used as the sole RLS deployment
+    /// check. Use [`Self::rls_posture_check_sql`] for complete deployment verification.
     ///
     /// Role and relation OIDs are joined from `pg_catalog` and wrapped in `COALESCE(..., false)`
     /// so missing roles or tables evaluate deterministically to `false` rather than raising a
     /// role-lookup error.
     #[must_use]
     pub fn role_disjointness_check_sql(&self) -> String {
+        let db_role_defaults_absent = pg_db_role_setting_absence_sql(
+            "pg_catalog.pg_has_role(r.oid, sr.oid, 'MEMBER') OR pg_catalog.pg_has_role(sr.oid, r.oid, 'MEMBER') OR pg_catalog.pg_has_role(a.oid, sr.oid, 'MEMBER') OR pg_catalog.pg_has_role(sr.oid, a.oid, 'MEMBER')",
+        );
+        let current_gucs_absent = pg_current_munio_guc_absence_sql();
         format!(
-            "SELECT COALESCE((SELECT NOT r.rolsuper AND NOT r.rolbypassrls AND NOT r.rolcreaterole AND NOT r.rolcreatedb AND NOT r.rolreplication AND NOT a.rolsuper AND NOT a.rolbypassrls AND NOT a.rolcreaterole AND NOT a.rolcreatedb AND NOT a.rolreplication AND NOT pg_catalog.pg_has_role(r.oid, a.oid, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, r.oid, 'MEMBER') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE (p.rolsuper OR p.rolbypassrls OR p.rolcreaterole OR p.rolcreatedb OR p.rolreplication) AND (pg_catalog.pg_has_role(r.oid, p.oid, 'MEMBER') OR pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER'))) AND c.relowner <> r.oid AND c.relowner <> a.oid AND NOT pg_catalog.pg_has_role(r.oid, c.relowner, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, c.relowner, 'MEMBER') AND n.nspowner <> r.oid AND n.nspowner <> a.oid AND NOT pg_catalog.pg_has_role(r.oid, n.nspowner, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, n.nspowner, 'MEMBER') FROM pg_catalog.pg_roles r JOIN pg_catalog.pg_roles a ON a.rolname = '{a}' JOIN pg_catalog.pg_namespace n ON n.nspname = '{s}' JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = '{t}' AND c.relkind = 'r' AND NOT c.relispartition WHERE r.rolname = '{r}'), false) AS role_posture_valid;",
+            "SELECT COALESCE((SELECT NOT r.rolsuper AND NOT r.rolbypassrls AND NOT r.rolcreaterole AND NOT r.rolcreatedb AND NOT r.rolreplication AND NOT a.rolsuper AND NOT a.rolbypassrls AND NOT a.rolcreaterole AND NOT a.rolcreatedb AND NOT a.rolreplication AND NOT pg_catalog.pg_has_role(r.oid, a.oid, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, r.oid, 'MEMBER') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE (p.rolsuper OR p.rolbypassrls OR p.rolcreaterole OR p.rolcreatedb OR p.rolreplication) AND (pg_catalog.pg_has_role(r.oid, p.oid, 'MEMBER') OR pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER'))) AND {db_role_defaults_absent} AND {current_gucs_absent} AND {PG_SETTINGS_ABSENCE_SQL} AND c.relowner <> r.oid AND c.relowner <> a.oid AND NOT pg_catalog.pg_has_role(r.oid, c.relowner, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, c.relowner, 'MEMBER') AND n.nspowner <> r.oid AND n.nspowner <> a.oid AND NOT pg_catalog.pg_has_role(r.oid, n.nspowner, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, n.nspowner, 'MEMBER') FROM pg_catalog.pg_roles r JOIN pg_catalog.pg_roles a ON a.rolname = '{a}' JOIN pg_catalog.pg_database d ON d.datname = pg_catalog.current_database() JOIN pg_catalog.pg_namespace n ON n.nspname = '{s}' JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = '{t}' AND c.relkind = 'r' AND NOT c.relispartition WHERE r.rolname = '{r}'), false) AS role_posture_valid;",
             r = self.resolver_role,
             a = self.app_role,
             s = self.schema,
@@ -849,9 +947,14 @@ impl ResolverRlsDdl {
 
     /// Return a fail-closed PostgreSQL catalog verification query checking **complete resolver RLS
     /// deployment posture** on `"<schema>"."<table>"`:
-    /// - every role disjointness, privilege, non-partitioned regular table (`c.relkind = 'r' AND
-    ///   NOT c.relispartition`), and non-owner invariant (table and schema ownership) checked by
-    ///   [`Self::role_disjointness_check_sql`],
+    /// - every role disjointness, privilege, session-default (`pg_catalog.pg_db_role_setting`,
+    ///   executing-session `pg_catalog.current_setting('<guc>', true)` across all canonical
+    ///   `munio.*` GUCs, and `pg_catalog.pg_settings`), non-partitioned regular table
+    ///   (`c.relkind = 'r' AND NOT c.relispartition`), and non-owner invariant (table and schema
+    ///   ownership) checked by [`Self::role_disjointness_check_sql`] (protection across other
+    ///   pooled connections also depends on the prescribed pool reset and transaction-local binding
+    ///   of every canonical GUC, with an optional per-checkout canonical-GUC check for additional
+    ///   validation),
     /// - neither `PUBLIC`, [`Self::resolver_role`], [`Self::app_role`], nor any role reachable via
     ///   `MEMBER` from either role holds `CREATE` privilege on the containing schema `"<schema>"`
     ///   (`pg_catalog.has_schema_privilege(..., n.oid, 'CREATE')`), preventing schema-level object
@@ -878,15 +981,20 @@ impl ResolverRlsDdl {
     ///   [`Self::expected_pg_normalized_predicate`].
     ///
     /// Live PostgreSQL execution of the generated DDL and this posture check (including direct,
-    /// `PUBLIC`, and inherited grant negative cases across PostgreSQL 15, 16, and 17) is exercised
-    /// by the `munio-tenancy` live PostgreSQL conformance suite (`pg_rls_conformance`) and MUST
-    /// also be executed by storage adapters at startup/migration, failing closed unless
-    /// `rls_posture_valid` evaluates to `true`.
+    /// `PUBLIC`, inherited grant, and session-default negative cases plus default-free fresh
+    /// session positive controls across PostgreSQL 15, 16, 17, 18, and 19) is exercised by the
+    /// `munio-tenancy` live PostgreSQL conformance suite (`pg_rls_conformance`) and MUST also be
+    /// executed by storage adapters on an unbound connection at startup/migration, failing closed
+    /// unless `rls_posture_valid` evaluates to `true`.
     #[must_use]
     pub fn rls_posture_check_sql(&self) -> String {
         let expected_expr = sql_escape_single_quotes(self.expected_pg_normalized_predicate());
+        let db_role_defaults_absent = pg_db_role_setting_absence_sql(
+            "pg_catalog.pg_has_role(r.oid, sr.oid, 'MEMBER') OR pg_catalog.pg_has_role(sr.oid, r.oid, 'MEMBER') OR pg_catalog.pg_has_role(a.oid, sr.oid, 'MEMBER') OR pg_catalog.pg_has_role(sr.oid, a.oid, 'MEMBER')",
+        );
+        let current_gucs_absent = pg_current_munio_guc_absence_sql();
         format!(
-            "SELECT COALESCE((SELECT NOT r.rolsuper AND NOT r.rolbypassrls AND NOT r.rolcreaterole AND NOT r.rolcreatedb AND NOT r.rolreplication AND NOT a.rolsuper AND NOT a.rolbypassrls AND NOT a.rolcreaterole AND NOT a.rolcreatedb AND NOT a.rolreplication AND NOT pg_catalog.pg_has_role(r.oid, a.oid, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, r.oid, 'MEMBER') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE (p.rolsuper OR p.rolbypassrls OR p.rolcreaterole OR p.rolcreatedb OR p.rolreplication) AND (pg_catalog.pg_has_role(r.oid, p.oid, 'MEMBER') OR pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER'))) AND c.relowner <> r.oid AND c.relowner <> a.oid AND NOT pg_catalog.pg_has_role(r.oid, c.relowner, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, c.relowner, 'MEMBER') AND n.nspowner <> r.oid AND n.nspowner <> a.oid AND NOT pg_catalog.pg_has_role(r.oid, n.nspowner, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, n.nspowner, 'MEMBER') AND NOT pg_catalog.has_schema_privilege('public', n.oid, 'CREATE') AND NOT pg_catalog.has_schema_privilege(r.oid, n.oid, 'CREATE') AND NOT pg_catalog.has_schema_privilege(a.oid, n.oid, 'CREATE') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE (p.oid <> r.oid AND pg_catalog.pg_has_role(r.oid, p.oid, 'MEMBER') OR p.oid <> a.oid AND pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER')) AND pg_catalog.has_schema_privilege(p.oid, n.oid, 'CREATE')) AND c.relrowsecurity AND c.relforcerowsecurity AND NOT pg_catalog.has_table_privilege('public', c.oid, 'SELECT') AND NOT pg_catalog.has_table_privilege('public', c.oid, 'INSERT') AND NOT pg_catalog.has_table_privilege('public', c.oid, 'UPDATE') AND NOT pg_catalog.has_table_privilege('public', c.oid, 'DELETE') AND NOT pg_catalog.has_table_privilege('public', c.oid, 'TRUNCATE') AND NOT pg_catalog.has_table_privilege('public', c.oid, 'REFERENCES') AND NOT pg_catalog.has_table_privilege('public', c.oid, 'TRIGGER') AND NOT pg_catalog.has_any_column_privilege('public', c.oid, 'SELECT') AND NOT pg_catalog.has_any_column_privilege('public', c.oid, 'INSERT') AND NOT pg_catalog.has_any_column_privilege('public', c.oid, 'UPDATE') AND NOT pg_catalog.has_any_column_privilege('public', c.oid, 'REFERENCES') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE p.oid <> r.oid AND pg_catalog.pg_has_role(r.oid, p.oid, 'MEMBER') AND (pg_catalog.has_table_privilege(p.oid, c.oid, 'SELECT') OR pg_catalog.has_table_privilege(p.oid, c.oid, 'INSERT') OR pg_catalog.has_table_privilege(p.oid, c.oid, 'UPDATE') OR pg_catalog.has_table_privilege(p.oid, c.oid, 'DELETE') OR pg_catalog.has_table_privilege(p.oid, c.oid, 'TRUNCATE') OR pg_catalog.has_table_privilege(p.oid, c.oid, 'REFERENCES') OR pg_catalog.has_table_privilege(p.oid, c.oid, 'TRIGGER') OR pg_catalog.has_any_column_privilege(p.oid, c.oid, 'SELECT') OR pg_catalog.has_any_column_privilege(p.oid, c.oid, 'INSERT') OR pg_catalog.has_any_column_privilege(p.oid, c.oid, 'UPDATE') OR pg_catalog.has_any_column_privilege(p.oid, c.oid, 'REFERENCES'))) AND pg_catalog.has_table_privilege(r.oid, c.oid, 'SELECT') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'INSERT') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'UPDATE') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'DELETE') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'TRUNCATE') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'REFERENCES') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'TRIGGER') AND NOT pg_catalog.has_any_column_privilege(r.oid, c.oid, 'INSERT') AND NOT pg_catalog.has_any_column_privilege(r.oid, c.oid, 'UPDATE') AND NOT pg_catalog.has_any_column_privilege(r.oid, c.oid, 'REFERENCES') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_policy xpol WHERE xpol.polrelid = c.oid AND xpol.polname NOT IN ('{rp}', '{pp}') AND (0::oid = ANY(xpol.polroles) OR EXISTS (SELECT 1 FROM unnest(xpol.polroles) AS pr(role_oid) WHERE pg_catalog.pg_has_role(r.oid, pr.role_oid, 'MEMBER')))) AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{rp}' AND NOT pol.polpermissive AND pol.polcmd = 'r' AND pol.polroles = ARRAY[r.oid]::oid[] AND pol.polqual IS NOT NULL AND pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) = '{expr}' AND pol.polwithcheck IS NULL) AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{pp}' AND pol.polpermissive AND pol.polcmd = 'r' AND pol.polroles = ARRAY[r.oid]::oid[] AND pol.polqual IS NOT NULL AND pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) = '{expr}' AND pol.polwithcheck IS NULL) FROM pg_catalog.pg_roles r JOIN pg_catalog.pg_roles a ON a.rolname = '{a}' JOIN pg_catalog.pg_namespace n ON n.nspname = '{s}' JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = '{t}' AND c.relkind = 'r' AND NOT c.relispartition WHERE r.rolname = '{r}'), false) AS rls_posture_valid;",
+            "SELECT COALESCE((SELECT NOT r.rolsuper AND NOT r.rolbypassrls AND NOT r.rolcreaterole AND NOT r.rolcreatedb AND NOT r.rolreplication AND NOT a.rolsuper AND NOT a.rolbypassrls AND NOT a.rolcreaterole AND NOT a.rolcreatedb AND NOT a.rolreplication AND NOT pg_catalog.pg_has_role(r.oid, a.oid, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, r.oid, 'MEMBER') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE (p.rolsuper OR p.rolbypassrls OR p.rolcreaterole OR p.rolcreatedb OR p.rolreplication) AND (pg_catalog.pg_has_role(r.oid, p.oid, 'MEMBER') OR pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER'))) AND {db_role_defaults_absent} AND {current_gucs_absent} AND {PG_SETTINGS_ABSENCE_SQL} AND c.relowner <> r.oid AND c.relowner <> a.oid AND NOT pg_catalog.pg_has_role(r.oid, c.relowner, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, c.relowner, 'MEMBER') AND n.nspowner <> r.oid AND n.nspowner <> a.oid AND NOT pg_catalog.pg_has_role(r.oid, n.nspowner, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, n.nspowner, 'MEMBER') AND NOT pg_catalog.has_schema_privilege('public', n.oid, 'CREATE') AND NOT pg_catalog.has_schema_privilege(r.oid, n.oid, 'CREATE') AND NOT pg_catalog.has_schema_privilege(a.oid, n.oid, 'CREATE') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE (p.oid <> r.oid AND pg_catalog.pg_has_role(r.oid, p.oid, 'MEMBER') OR p.oid <> a.oid AND pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER')) AND pg_catalog.has_schema_privilege(p.oid, n.oid, 'CREATE')) AND c.relrowsecurity AND c.relforcerowsecurity AND NOT pg_catalog.has_table_privilege('public', c.oid, 'SELECT') AND NOT pg_catalog.has_table_privilege('public', c.oid, 'INSERT') AND NOT pg_catalog.has_table_privilege('public', c.oid, 'UPDATE') AND NOT pg_catalog.has_table_privilege('public', c.oid, 'DELETE') AND NOT pg_catalog.has_table_privilege('public', c.oid, 'TRUNCATE') AND NOT pg_catalog.has_table_privilege('public', c.oid, 'REFERENCES') AND NOT pg_catalog.has_table_privilege('public', c.oid, 'TRIGGER') AND NOT pg_catalog.has_any_column_privilege('public', c.oid, 'SELECT') AND NOT pg_catalog.has_any_column_privilege('public', c.oid, 'INSERT') AND NOT pg_catalog.has_any_column_privilege('public', c.oid, 'UPDATE') AND NOT pg_catalog.has_any_column_privilege('public', c.oid, 'REFERENCES') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE p.oid <> r.oid AND pg_catalog.pg_has_role(r.oid, p.oid, 'MEMBER') AND (pg_catalog.has_table_privilege(p.oid, c.oid, 'SELECT') OR pg_catalog.has_table_privilege(p.oid, c.oid, 'INSERT') OR pg_catalog.has_table_privilege(p.oid, c.oid, 'UPDATE') OR pg_catalog.has_table_privilege(p.oid, c.oid, 'DELETE') OR pg_catalog.has_table_privilege(p.oid, c.oid, 'TRUNCATE') OR pg_catalog.has_table_privilege(p.oid, c.oid, 'REFERENCES') OR pg_catalog.has_table_privilege(p.oid, c.oid, 'TRIGGER') OR pg_catalog.has_any_column_privilege(p.oid, c.oid, 'SELECT') OR pg_catalog.has_any_column_privilege(p.oid, c.oid, 'INSERT') OR pg_catalog.has_any_column_privilege(p.oid, c.oid, 'UPDATE') OR pg_catalog.has_any_column_privilege(p.oid, c.oid, 'REFERENCES'))) AND pg_catalog.has_table_privilege(r.oid, c.oid, 'SELECT') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'INSERT') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'UPDATE') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'DELETE') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'TRUNCATE') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'REFERENCES') AND NOT pg_catalog.has_table_privilege(r.oid, c.oid, 'TRIGGER') AND NOT pg_catalog.has_any_column_privilege(r.oid, c.oid, 'INSERT') AND NOT pg_catalog.has_any_column_privilege(r.oid, c.oid, 'UPDATE') AND NOT pg_catalog.has_any_column_privilege(r.oid, c.oid, 'REFERENCES') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_policy xpol WHERE xpol.polrelid = c.oid AND xpol.polname NOT IN ('{rp}', '{pp}') AND (0::oid = ANY(xpol.polroles) OR EXISTS (SELECT 1 FROM unnest(xpol.polroles) AS pr(role_oid) WHERE pg_catalog.pg_has_role(r.oid, pr.role_oid, 'MEMBER')))) AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{rp}' AND NOT pol.polpermissive AND pol.polcmd = 'r' AND pol.polroles = ARRAY[r.oid]::oid[] AND pol.polqual IS NOT NULL AND pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) = '{expr}' AND pol.polwithcheck IS NULL) AND EXISTS (SELECT 1 FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid AND pol.polname = '{pp}' AND pol.polpermissive AND pol.polcmd = 'r' AND pol.polroles = ARRAY[r.oid]::oid[] AND pol.polqual IS NOT NULL AND pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) = '{expr}' AND pol.polwithcheck IS NULL) FROM pg_catalog.pg_roles r JOIN pg_catalog.pg_roles a ON a.rolname = '{a}' JOIN pg_catalog.pg_database d ON d.datname = pg_catalog.current_database() JOIN pg_catalog.pg_namespace n ON n.nspname = '{s}' JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = '{t}' AND c.relkind = 'r' AND NOT c.relispartition WHERE r.rolname = '{r}'), false) AS rls_posture_valid;",
             r = self.resolver_role,
             a = self.app_role,
             s = self.schema,
@@ -1701,7 +1809,7 @@ mod tests {
             );
             assert_eq!(
                 ddl.role_disjointness_check_sql(),
-                "SELECT COALESCE((SELECT NOT r.rolsuper AND NOT r.rolbypassrls AND NOT r.rolcreaterole AND NOT r.rolcreatedb AND NOT r.rolreplication AND NOT a.rolsuper AND NOT a.rolbypassrls AND NOT a.rolcreaterole AND NOT a.rolcreatedb AND NOT a.rolreplication AND NOT pg_catalog.pg_has_role(r.oid, a.oid, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, r.oid, 'MEMBER') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE (p.rolsuper OR p.rolbypassrls OR p.rolcreaterole OR p.rolcreatedb OR p.rolreplication) AND (pg_catalog.pg_has_role(r.oid, p.oid, 'MEMBER') OR pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER'))) AND c.relowner <> r.oid AND c.relowner <> a.oid AND NOT pg_catalog.pg_has_role(r.oid, c.relowner, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, c.relowner, 'MEMBER') AND n.nspowner <> r.oid AND n.nspowner <> a.oid AND NOT pg_catalog.pg_has_role(r.oid, n.nspowner, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, n.nspowner, 'MEMBER') FROM pg_catalog.pg_roles r JOIN pg_catalog.pg_roles a ON a.rolname = 'munio_app' JOIN pg_catalog.pg_namespace n ON n.nspname = 'munio' JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = 'tenants' AND c.relkind = 'r' AND NOT c.relispartition WHERE r.rolname = 'munio_resolver'), false) AS role_posture_valid;"
+                "SELECT COALESCE((SELECT NOT r.rolsuper AND NOT r.rolbypassrls AND NOT r.rolcreaterole AND NOT r.rolcreatedb AND NOT r.rolreplication AND NOT a.rolsuper AND NOT a.rolbypassrls AND NOT a.rolcreaterole AND NOT a.rolcreatedb AND NOT a.rolreplication AND NOT pg_catalog.pg_has_role(r.oid, a.oid, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, r.oid, 'MEMBER') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles p WHERE (p.rolsuper OR p.rolbypassrls OR p.rolcreaterole OR p.rolcreatedb OR p.rolreplication) AND (pg_catalog.pg_has_role(r.oid, p.oid, 'MEMBER') OR pg_catalog.pg_has_role(a.oid, p.oid, 'MEMBER'))) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_db_role_setting drs WHERE drs.setdatabase IN (0::oid, d.oid) AND (drs.setrole = 0::oid OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles sr WHERE sr.oid = drs.setrole AND (pg_catalog.pg_has_role(r.oid, sr.oid, 'MEMBER') OR pg_catalog.pg_has_role(sr.oid, r.oid, 'MEMBER') OR pg_catalog.pg_has_role(a.oid, sr.oid, 'MEMBER') OR pg_catalog.pg_has_role(sr.oid, a.oid, 'MEMBER')))) AND EXISTS (SELECT 1 FROM pg_catalog.unnest(drs.setconfig) AS cfg(entry) WHERE pg_catalog.btrim(pg_catalog.lower(pg_catalog.split_part(cfg.entry, '=', 1))) LIKE 'munio.%')) AND (COALESCE(pg_catalog.current_setting('munio.tenant_id', true), '') = '' AND COALESCE(pg_catalog.current_setting('munio.principal_id', true), '') = '' AND COALESCE(pg_catalog.current_setting('munio.principal_issuer', true), '') = '' AND COALESCE(pg_catalog.current_setting('munio.principal_subject', true), '') = '' AND COALESCE(pg_catalog.current_setting('munio.delegation_id', true), '') = '' AND COALESCE(pg_catalog.current_setting('munio.policy_revision', true), '') = '' AND COALESCE(pg_catalog.current_setting('munio.request_id', true), '') = '' AND COALESCE(pg_catalog.current_setting('munio.recovery_generation', true), '') = '' AND COALESCE(pg_catalog.current_setting('munio.resolver_lookup_mode', true), '') = '' AND COALESCE(pg_catalog.current_setting('munio.resolver_tenant_id', true), '') = '' AND COALESCE(pg_catalog.current_setting('munio.resolver_tenant_slug', true), '') = '' AND COALESCE(pg_catalog.current_setting('munio.resolver_principal_id', true), '') = '' AND COALESCE(pg_catalog.current_setting('munio.resolver_principal_issuer', true), '') = '' AND COALESCE(pg_catalog.current_setting('munio.resolver_principal_subject', true), '') = '' AND COALESCE(pg_catalog.current_setting('munio.resolver_delegation_id', true), '') = '') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_settings s WHERE pg_catalog.lower(s.name) LIKE 'munio.%' AND (COALESCE(s.source, '') <> 'default' OR COALESCE(s.setting, '') <> '' OR COALESCE(s.reset_val, '') <> '' OR COALESCE(s.boot_val, '') <> '')) AND c.relowner <> r.oid AND c.relowner <> a.oid AND NOT pg_catalog.pg_has_role(r.oid, c.relowner, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, c.relowner, 'MEMBER') AND n.nspowner <> r.oid AND n.nspowner <> a.oid AND NOT pg_catalog.pg_has_role(r.oid, n.nspowner, 'MEMBER') AND NOT pg_catalog.pg_has_role(a.oid, n.nspowner, 'MEMBER') FROM pg_catalog.pg_roles r JOIN pg_catalog.pg_roles a ON a.rolname = 'munio_app' JOIN pg_catalog.pg_database d ON d.datname = pg_catalog.current_database() JOIN pg_catalog.pg_namespace n ON n.nspname = 'munio' JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = 'tenants' AND c.relkind = 'r' AND NOT c.relispartition WHERE r.rolname = 'munio_resolver'), false) AS role_posture_valid;"
             );
             assert_eq!(
                 ddl.statements(),
@@ -1948,6 +2056,30 @@ mod tests {
         assert!(tenant_posture.contains(
             "WHERE (p.rolsuper OR p.rolbypassrls OR p.rolcreaterole OR p.rolcreatedb OR p.rolreplication)"
         ));
+        assert!(tenant_posture.contains(
+            "JOIN pg_catalog.pg_database d ON d.datname = pg_catalog.current_database()"
+        ));
+        assert!(tenant_posture.contains(
+            "NOT EXISTS (SELECT 1 FROM pg_catalog.pg_db_role_setting drs WHERE drs.setdatabase IN (0::oid, d.oid) AND (drs.setrole = 0::oid OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles sr WHERE sr.oid = drs.setrole AND (pg_catalog.pg_has_role(a.oid, sr.oid, 'MEMBER') OR pg_catalog.pg_has_role(sr.oid, a.oid, 'MEMBER')))) AND EXISTS (SELECT 1 FROM pg_catalog.unnest(drs.setconfig) AS cfg(entry) WHERE pg_catalog.btrim(pg_catalog.lower(pg_catalog.split_part(cfg.entry, '=', 1))) LIKE 'munio.%'))"
+        ));
+        let expected_current_gucs = pg_current_munio_guc_absence_sql();
+        assert!(expected_current_gucs.starts_with("(COALESCE(pg_catalog.current_setting('"));
+        assert!(expected_current_gucs.ends_with("', true), '') = '')"));
+        for stmt in ContextGucStatement::ALL {
+            assert!(expected_current_gucs.contains(&format!(
+                "COALESCE(pg_catalog.current_setting('{}', true), '') = ''",
+                stmt.guc_name()
+            )));
+        }
+        for stmt in ResolverContextGucStatement::ALL {
+            assert!(expected_current_gucs.contains(&format!(
+                "COALESCE(pg_catalog.current_setting('{}', true), '') = ''",
+                stmt.guc_name()
+            )));
+        }
+        assert!(tenant_posture.contains(&format!(
+            "AND {expected_current_gucs} AND {PG_SETTINGS_ABSENCE_SQL}"
+        )));
         assert!(tenant_posture.contains("c.relowner <> a.oid"));
         assert!(tenant_posture.contains("NOT pg_catalog.pg_has_role(a.oid, c.relowner, 'MEMBER')"));
         assert!(tenant_posture.contains("n.nspowner <> a.oid"));
@@ -2002,8 +2134,11 @@ mod tests {
             tenant_ddl.expected_pg_normalized_predicate(),
             RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED
         );
+        assert_eq!(sql_escape_single_quotes("plain"), "plain");
+        assert_eq!(sql_escape_single_quotes("a'b''c"), "a''b''''c");
         let escaped_tenant_expr =
             sql_escape_single_quotes(RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED);
+        assert!(escaped_tenant_expr.contains("current_setting(''munio.tenant_id''::text, true)"));
         assert!(tenant_posture.contains(&format!(
             "pol.polqual IS NOT NULL AND pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) = '{escaped_tenant_expr}' AND pol.polwithcheck IS NOT NULL AND pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) = '{escaped_tenant_expr}'"
         )));
@@ -2055,6 +2190,15 @@ mod tests {
             assert!(full_posture.contains(
                 "WHERE (p.rolsuper OR p.rolbypassrls OR p.rolcreaterole OR p.rolcreatedb OR p.rolreplication)"
             ));
+            assert!(full_posture.contains(
+                "JOIN pg_catalog.pg_database d ON d.datname = pg_catalog.current_database()"
+            ));
+            assert!(full_posture.contains(
+                "NOT EXISTS (SELECT 1 FROM pg_catalog.pg_db_role_setting drs WHERE drs.setdatabase IN (0::oid, d.oid) AND (drs.setrole = 0::oid OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles sr WHERE sr.oid = drs.setrole AND (pg_catalog.pg_has_role(r.oid, sr.oid, 'MEMBER') OR pg_catalog.pg_has_role(sr.oid, r.oid, 'MEMBER') OR pg_catalog.pg_has_role(a.oid, sr.oid, 'MEMBER') OR pg_catalog.pg_has_role(sr.oid, a.oid, 'MEMBER')))) AND EXISTS (SELECT 1 FROM pg_catalog.unnest(drs.setconfig) AS cfg(entry) WHERE pg_catalog.btrim(pg_catalog.lower(pg_catalog.split_part(cfg.entry, '=', 1))) LIKE 'munio.%'))"
+            ));
+            assert!(full_posture.contains(&format!(
+                "AND {expected_current_gucs} AND {PG_SETTINGS_ABSENCE_SQL}"
+            )));
             assert!(full_posture.contains("n.nspowner <> r.oid AND n.nspowner <> a.oid"));
             assert!(
                 full_posture.contains("NOT pg_catalog.pg_has_role(r.oid, n.nspowner, 'MEMBER')")

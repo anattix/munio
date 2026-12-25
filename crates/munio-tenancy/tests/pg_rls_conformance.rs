@@ -8,22 +8,25 @@
 //! vacuously. When invoked with `-- --ignored` against a dedicated disposable PostgreSQL instance
 //! (`MUNIO_TEST_PG_ADDR`, a `munio_rls_test*` database name, and explicit
 //! `MUNIO_ALLOW_DESTRUCTIVE_PG_TEST=1` opt-in; with `MUNIO_REQUIRE_LIVE_PG=1` in CI),
-//! [`live_postgres_rls_conformance`] connects to a real PostgreSQL server, executes every
-//! generated [`TenantRlsDdl`] and [`ResolverRlsDdl`] script, asserts byte-for-byte
-//! `pg_catalog.pg_get_expr` equality against all four `*_PG_NORMALIZED` constants, validates live
-//! runtime row isolation under `SET LOCAL ROLE`, and verifies fail-closed rejection across all
-//! required negative posture mutations.
+//! [`live_postgres_rls_conformance`] connects to a real PostgreSQL server, resets cluster-wide
+//! and database configuration defaults (`ALTER DATABASE ... RESET ALL`, `ALTER ROLE ALL RESET ALL`,
+//! `ALTER SYSTEM RESET ALL`, and `pg_reload_conf()`), drops and recreates the test schema and
+//! roles, executes every generated [`TenantRlsDdl`] and [`ResolverRlsDdl`] script, asserts
+//! byte-for-byte `pg_catalog.pg_get_expr` equality against all four `*_PG_NORMALIZED` constants,
+//! validates live runtime row isolation under `SET LOCAL ROLE`, and verifies fail-closed rejection
+//! across all required negative posture mutations.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::time::Duration;
 
 use munio_contracts::tenancy::{
-    RLS_RESOLVER_DELEGATION_PREDICATE_PG_NORMALIZED,
+    ContextGucStatement, RLS_RESOLVER_DELEGATION_PREDICATE_PG_NORMALIZED,
     RLS_RESOLVER_PRINCIPAL_BINDING_PREDICATE_PG_NORMALIZED,
     RLS_RESOLVER_TENANT_DISCOVERY_PREDICATE_PG_NORMALIZED,
-    RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED, ResolverLookupScope, ResolverRlsDdl,
-    TenantRlsDdl, validate_table_policy_uniqueness,
+    RLS_RESTRICTIVE_TENANT_PREDICATE_PG_NORMALIZED, ResolverContextGucStatement,
+    ResolverLookupScope, ResolverRlsDdl, TenantRlsDdl, validate_table_policy_uniqueness,
 };
 
 type TestResult<T = ()> = Result<T, String>;
@@ -56,6 +59,52 @@ fn is_safe_test_database_name(database: &str) -> bool {
         && database
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn parse_expected_pg_major(
+    explicit: Option<String>,
+    matrix_version: Option<String>,
+) -> Result<Option<u32>, String> {
+    let raw = explicit
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            matrix_version
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        });
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let mut parts = raw.split('.');
+    let major_str = parts.next().unwrap_or("");
+    let parsed = major_str
+        .parse::<u32>()
+        .map_err(|err| format!("invalid expected PostgreSQL major version `{raw}`: {err}"))?;
+    if parsed == 0 {
+        return Err("expected PostgreSQL major version must be non-zero".to_owned());
+    }
+    for minor_part in parts {
+        if minor_part.is_empty() || minor_part.parse::<u32>().is_err() {
+            return Err(format!(
+                "invalid expected PostgreSQL version component in `{raw}`"
+            ));
+        }
+    }
+    Ok(Some(parsed))
+}
+
+fn verify_server_version_major(server_version_num: &str, expected_major: u32) -> TestResult {
+    let parsed = server_version_num.trim().parse::<u32>().map_err(|err| {
+        format!("invalid PostgreSQL server_version_num `{server_version_num}`: {err}")
+    })?;
+    let actual_major = parsed / 10_000;
+    if actual_major != expected_major {
+        return Err(format!(
+            "PostgreSQL major version mismatch: server_version_num={parsed} (major {actual_major}), expected major {expected_major}"
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_live_pg_config(
@@ -93,9 +142,10 @@ fn resolve_live_pg_config(
     }
     if !is_truthy_flag(allow_destructive.as_deref()) {
         return Err(
-            "refusing destructive PostgreSQL RLS conformance setup (DROP SCHEMA/ROLE) without \
-             explicit MUNIO_ALLOW_DESTRUCTIVE_PG_TEST=1 confirming a dedicated disposable \
-             PostgreSQL instance"
+            "refusing destructive PostgreSQL RLS conformance setup (instance-wide \
+             ALTER DATABASE/ALTER ROLE ALL/ALTER SYSTEM RESET ALL + pg_reload_conf(), plus \
+             DROP SCHEMA/ROLE) without explicit MUNIO_ALLOW_DESTRUCTIVE_PG_TEST=1 confirming a \
+             dedicated disposable PostgreSQL instance"
                 .to_owned(),
         );
     }
@@ -427,6 +477,20 @@ impl PgConn {
                 "unexpected PostgreSQL boolean literal `{other}` for query: {sql}"
             )),
         }
+    }
+
+    fn query_optional_scalar(&mut self, sql: &str) -> Result<Option<String>, String> {
+        let rows = self
+            .query(sql)
+            .map_err(|err| format!("scalar query failed: {}\nQuery: {sql}", err.into_string()))?;
+        if rows.len() != 1 || rows[0].len() != 1 {
+            return Err(format!(
+                "expected 1x1 result, got {} rows (first row cols: {}) for query: {sql}",
+                rows.len(),
+                rows.first().map_or(0, Vec::len)
+            ));
+        }
+        Ok(rows[0][0].clone())
     }
 }
 
@@ -1128,6 +1192,864 @@ fn verify_negative_posture_mutations(
     Ok(())
 }
 
+fn connect_as_role(cfg: &LivePgConfig, role: &str) -> Result<PgConn, String> {
+    PgConn::connect(&LivePgConfig {
+        addr: cfg.addr.clone(),
+        user: role.to_owned(),
+        database: cfg.database.clone(),
+    })
+}
+
+fn panic_payload_summary(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_owned()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+fn run_with_cleanup_value<T, F, C>(state: &mut T, body: F, cleanup: C) -> TestResult
+where
+    F: FnOnce(&mut T) -> TestResult,
+    C: FnOnce(&mut T) -> TestResult,
+{
+    match catch_unwind(AssertUnwindSafe(|| body(state))) {
+        Ok(outcome) => {
+            let cleanup_res = cleanup(state);
+            match (outcome, cleanup_res) {
+                (Ok(()), Ok(())) => Ok(()),
+                (Err(body_err), Ok(())) => Err(body_err),
+                (Ok(()), Err(cleanup_err)) => Err(cleanup_err),
+                (Err(body_err), Err(cleanup_err)) => {
+                    Err(format!("{body_err}; cleanup also failed: {cleanup_err}"))
+                }
+            }
+        }
+        Err(panic_payload) => {
+            let cleanup_res = cleanup(state);
+            if let Err(cleanup_err) = cleanup_res {
+                let original = panic_payload_summary(panic_payload.as_ref());
+                resume_unwind(Box::new(format!(
+                    "body panicked (`{original}`) and cleanup also failed: {cleanup_err}"
+                )));
+            }
+            resume_unwind(panic_payload);
+        }
+    }
+}
+
+fn run_with_cleanup<F, C>(conn: &mut PgConn, body: F, cleanup: C) -> TestResult
+where
+    F: FnOnce(&mut PgConn) -> TestResult,
+    C: FnOnce(&mut PgConn) -> TestResult,
+{
+    run_with_cleanup_value(conn, body, cleanup)
+}
+
+fn assert_all_canonical_gucs_unset(conn: &mut PgConn, label: &str) -> TestResult {
+    for guc in ContextGucStatement::ALL
+        .iter()
+        .map(|stmt| stmt.guc_name())
+        .chain(
+            ResolverContextGucStatement::ALL
+                .iter()
+                .map(|stmt| stmt.guc_name()),
+        )
+    {
+        let observed = conn.query_scalar(&format!(
+            "SELECT COALESCE(current_setting('{guc}', true), '');"
+        ))?;
+        if !observed.is_empty() {
+            return Err(format!(
+                "{label}: expected canonical GUC `{guc}` to be unset/empty, observed `{observed}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn wait_for_setting_on_conn(
+    conn: &mut PgConn,
+    label: &str,
+    guc: &str,
+    expected: Option<&str>,
+) -> TestResult {
+    let query = format!("SELECT COALESCE(current_setting('{guc}', true), '');");
+    let target = expected.unwrap_or("");
+    let mut last_observed = String::new();
+    for _ in 0..40 {
+        let observed = conn.query_scalar(&query)?;
+        if observed == target {
+            return Ok(());
+        }
+        last_observed = observed;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(format!(
+        "timed out waiting for `{label}` `{guc}` to equal `{target}` (last observed: `{last_observed}`)"
+    ))
+}
+
+fn wait_for_fresh_setting(
+    cfg: &LivePgConfig,
+    role: &str,
+    guc: &str,
+    expected: Option<&str>,
+) -> TestResult {
+    let query = format!("SELECT COALESCE(current_setting('{guc}', true), '');");
+    let target = expected.unwrap_or("");
+    let mut last_observed = String::new();
+    for _ in 0..40 {
+        let mut fresh = connect_as_role(cfg, role)?;
+        let observed = fresh.query_scalar(&query)?;
+        if observed == target {
+            return Ok(());
+        }
+        last_observed = observed;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(format!(
+        "timed out waiting for fresh `{role}` session `{guc}` to equal `{target}` (last observed: `{last_observed}`)"
+    ))
+}
+
+fn verify_fresh_session_defaults_and_reset(
+    conn: &mut PgConn,
+    cfg: &LivePgConfig,
+    devices_tenant_ddl: &TenantRlsDdl,
+    tenants_resolver_ddl: &ResolverRlsDdl,
+) -> TestResult {
+    let app_posture = devices_tenant_ddl.rls_posture_check_sql();
+    let res_posture = tenants_resolver_ddl.rls_posture_check_sql();
+    let disjoint = tenants_resolver_ddl.role_disjointness_check_sql();
+    let db = &cfg.database;
+
+    // 1. Default-free fresh runtime sessions (`munio_app` and `munio_resolver`):
+    //    - start with zero `munio.*` defaults and zero visible rows,
+    //    - execute posture checks directly under their least-privilege role without extra grants,
+    //    - observe bound rows strictly inside explicit transactions, and
+    //    - revert automatically on COMMIT, ROLLBACK, RESET ALL, and DISCARD ALL.
+    {
+        let mut app_conn = connect_as_role(cfg, "munio_app")?;
+        let initial_tenant = app_conn.query_optional_scalar(
+            "SELECT NULLIF(current_setting('munio.tenant_id', true), '');",
+        )?;
+        assert_eq!(
+            initial_tenant, None,
+            "fresh munio_app session must start with unset munio.tenant_id"
+        );
+        assert_eq!(
+            app_conn.query_scalar("SELECT count(*)::text FROM munio.devices;")?,
+            "0"
+        );
+        assert_posture(
+            &mut app_conn,
+            "fresh munio_app self-executed app_posture",
+            &app_posture,
+            true,
+        )?;
+
+        app_conn.exec(&format!(
+            "BEGIN; \
+             SELECT set_config('munio.tenant_id', '{TENANT_A}', true); \
+             SELECT set_config('munio.principal_id', 'alice@alpha.invalid', true); \
+             SELECT set_config('munio.delegation_id', '', true);"
+        ))?;
+        assert_eq!(
+            app_conn.query_scalar("SELECT hostname FROM munio.devices;")?,
+            "ws-alpha-01"
+        );
+        app_conn.exec("COMMIT;")?;
+        assert_eq!(
+            app_conn.query_scalar("SELECT count(*)::text FROM munio.devices;")?,
+            "0",
+            "transaction-local tenant binding must reset after COMMIT"
+        );
+
+        app_conn.exec(&format!(
+            "BEGIN; SELECT set_config('munio.tenant_id', '{TENANT_B}', true);"
+        ))?;
+        assert_eq!(
+            app_conn.query_scalar("SELECT hostname FROM munio.devices;")?,
+            "ws-beta-01"
+        );
+        app_conn.exec("ROLLBACK;")?;
+        assert_eq!(
+            app_conn.query_scalar("SELECT count(*)::text FROM munio.devices;")?,
+            "0",
+            "transaction-local tenant binding must reset after ROLLBACK"
+        );
+
+        app_conn.exec("RESET ALL;")?;
+        assert_all_canonical_gucs_unset(&mut app_conn, "post-RESET munio_app")?;
+        assert_eq!(
+            app_conn.query_scalar("SELECT count(*)::text FROM munio.devices;")?,
+            "0"
+        );
+        assert_posture(
+            &mut app_conn,
+            "post-RESET munio_app app_posture",
+            &app_posture,
+            true,
+        )?;
+
+        app_conn.exec(&format!(
+            "BEGIN; SELECT set_config('munio.tenant_id', '{TENANT_A}', true);"
+        ))?;
+        assert_eq!(
+            app_conn.query_scalar("SELECT hostname FROM munio.devices;")?,
+            "ws-alpha-01"
+        );
+        app_conn.exec("COMMIT;")?;
+        app_conn.exec("DISCARD ALL;")?;
+        assert_all_canonical_gucs_unset(&mut app_conn, "post-DISCARD munio_app")?;
+        assert_eq!(
+            app_conn.query_scalar("SELECT count(*)::text FROM munio.devices;")?,
+            "0"
+        );
+        assert_posture(
+            &mut app_conn,
+            "post-DISCARD munio_app app_posture",
+            &app_posture,
+            true,
+        )?;
+    }
+
+    {
+        let mut res_conn = connect_as_role(cfg, "munio_resolver")?;
+        assert_eq!(
+            res_conn.query_scalar("SELECT count(*)::text FROM munio.tenants;")?,
+            "0"
+        );
+        assert_posture(
+            &mut res_conn,
+            "fresh munio_resolver self-executed disjoint",
+            &disjoint,
+            true,
+        )?;
+        assert_posture(
+            &mut res_conn,
+            "fresh munio_resolver self-executed res_posture",
+            &res_posture,
+            true,
+        )?;
+
+        res_conn.exec(&format!(
+            "BEGIN; \
+             SELECT set_config('munio.resolver_lookup_mode', 'tenant_by_id', true); \
+             SELECT set_config('munio.resolver_tenant_id', '{TENANT_A}', true); \
+             SELECT set_config('munio.resolver_tenant_slug', '', true);"
+        ))?;
+        assert_eq!(
+            res_conn.query_scalar("SELECT slug FROM munio.tenants;")?,
+            "alpha"
+        );
+        res_conn.exec("COMMIT;")?;
+        assert_eq!(
+            res_conn.query_scalar("SELECT count(*)::text FROM munio.tenants;")?,
+            "0",
+            "transaction-local resolver binding must reset after COMMIT"
+        );
+        res_conn.exec("DISCARD ALL;")?;
+        assert_posture(
+            &mut res_conn,
+            "post-DISCARD munio_resolver res_posture",
+            &res_posture,
+            true,
+        )?;
+    }
+
+    // 2. Positive control: unrelated non-`munio.*` database/role/cluster defaults (including
+    //    `setrole = 0` entries) must NOT trigger false positives or OID-0 lookup errors.
+    run_with_cleanup(
+        conn,
+        |conn| {
+            conn.exec(&format!(
+                "ALTER DATABASE \"{db}\" SET statement_timeout = '30s';"
+            ))?;
+            conn.exec("ALTER ROLE munio_app SET work_mem = '8MB';")?;
+            conn.exec("ALTER ROLE ALL SET lock_timeout = '10s';")?;
+
+            assert_posture(
+                conn,
+                "non-munio defaults admin app_posture",
+                &app_posture,
+                true,
+            )?;
+            assert_posture(conn, "non-munio defaults admin disjoint", &disjoint, true)?;
+            assert_posture(
+                conn,
+                "non-munio defaults admin res_posture",
+                &res_posture,
+                true,
+            )?;
+
+            let mut fresh_app = connect_as_role(cfg, "munio_app")?;
+            assert_eq!(
+                fresh_app.query_scalar("SELECT count(*)::text FROM munio.devices;")?,
+                "0"
+            );
+            assert_posture(
+                &mut fresh_app,
+                "non-munio defaults fresh app_posture",
+                &app_posture,
+                true,
+            )?;
+            Ok(())
+        },
+        |conn| {
+            conn.exec(&format!("ALTER DATABASE \"{db}\" RESET statement_timeout;"))?;
+            conn.exec("ALTER ROLE munio_app RESET work_mem;")?;
+            conn.exec("ALTER ROLE ALL RESET lock_timeout;")
+        },
+    )?;
+
+    // 3. Negative case: `ALTER ROLE munio_app SET munio.tenant_id`.
+    run_with_cleanup(
+        conn,
+        |conn| {
+            conn.exec(&format!(
+                "ALTER ROLE munio_app SET munio.tenant_id = '{TENANT_A}';"
+            ))?;
+            assert_posture(
+                conn,
+                "role default tenant_id admin app_posture",
+                &app_posture,
+                false,
+            )?;
+            assert_posture(
+                conn,
+                "role default tenant_id admin disjoint",
+                &disjoint,
+                false,
+            )?;
+            assert_posture(
+                conn,
+                "role default tenant_id admin res_posture",
+                &res_posture,
+                false,
+            )?;
+
+            let mut fresh_app = connect_as_role(cfg, "munio_app")?;
+            assert_eq!(
+                fresh_app.query_scalar("SELECT hostname FROM munio.devices;")?,
+                "ws-alpha-01",
+                "fresh munio_app session demonstrates pre-populated default hazard"
+            );
+            assert_posture(
+                &mut fresh_app,
+                "role default tenant_id fresh app_posture",
+                &app_posture,
+                false,
+            )?;
+            Ok(())
+        },
+        |conn| conn.exec("ALTER ROLE munio_app RESET munio.tenant_id;"),
+    )?;
+    {
+        let mut fresh_app = connect_as_role(cfg, "munio_app")?;
+        assert_eq!(
+            fresh_app.query_scalar("SELECT count(*)::text FROM munio.devices;")?,
+            "0"
+        );
+        assert_posture(
+            &mut fresh_app,
+            "post-reset role tenant_id app_posture",
+            &app_posture,
+            true,
+        )?;
+    }
+
+    // 4. Negative case: `ALTER ROLE munio_app IN DATABASE <db> SET munio.principal_id`.
+    run_with_cleanup(
+        conn,
+        |conn| {
+            conn.exec(&format!(
+                "ALTER ROLE munio_app IN DATABASE \"{db}\" SET munio.principal_id = 'alice@alpha.invalid';"
+            ))?;
+            assert_posture(
+                conn,
+                "role+db default principal_id app_posture",
+                &app_posture,
+                false,
+            )?;
+            assert_posture(
+                conn,
+                "role+db default principal_id disjoint",
+                &disjoint,
+                false,
+            )?;
+            assert_posture(
+                conn,
+                "role+db default principal_id res_posture",
+                &res_posture,
+                false,
+            )?;
+
+            let mut fresh_app = connect_as_role(cfg, "munio_app")?;
+            assert_eq!(
+                fresh_app.query_scalar("SELECT current_setting('munio.principal_id', true);")?,
+                "alice@alpha.invalid"
+            );
+            assert_posture(
+                &mut fresh_app,
+                "role+db default principal_id fresh app_posture",
+                &app_posture,
+                false,
+            )?;
+            Ok(())
+        },
+        |conn| {
+            conn.exec(&format!(
+                "ALTER ROLE munio_app IN DATABASE \"{db}\" RESET munio.principal_id;"
+            ))
+        },
+    )?;
+
+    // 5. Negative case: empty-string `munio.*` default is also forbidden.
+    run_with_cleanup(
+        conn,
+        |conn| {
+            conn.exec("ALTER ROLE munio_app SET munio.delegation_id = '';")?;
+            assert_posture(
+                conn,
+                "empty-string munio default app_posture",
+                &app_posture,
+                false,
+            )?;
+            assert_posture(
+                conn,
+                "empty-string munio default disjoint",
+                &disjoint,
+                false,
+            )?;
+            assert_posture(
+                conn,
+                "empty-string munio default res_posture",
+                &res_posture,
+                false,
+            )?;
+            Ok(())
+        },
+        |conn| conn.exec("ALTER ROLE munio_app RESET munio.delegation_id;"),
+    )?;
+
+    // 6. Negative case: `ALTER DATABASE <db> SET munio.tenant_id`.
+    run_with_cleanup(
+        conn,
+        |conn| {
+            conn.exec(&format!(
+                "ALTER DATABASE \"{db}\" SET munio.tenant_id = '{TENANT_A}';"
+            ))?;
+            assert_posture(
+                conn,
+                "database default tenant_id admin app_posture",
+                &app_posture,
+                false,
+            )?;
+            assert_posture(
+                conn,
+                "database default tenant_id admin disjoint",
+                &disjoint,
+                false,
+            )?;
+            assert_posture(
+                conn,
+                "database default tenant_id admin res_posture",
+                &res_posture,
+                false,
+            )?;
+
+            let mut fresh_app = connect_as_role(cfg, "munio_app")?;
+            assert_eq!(
+                fresh_app.query_scalar("SELECT hostname FROM munio.devices;")?,
+                "ws-alpha-01"
+            );
+            assert_posture(
+                &mut fresh_app,
+                "database default tenant_id fresh app_posture",
+                &app_posture,
+                false,
+            )?;
+            Ok(())
+        },
+        |conn| conn.exec(&format!("ALTER DATABASE \"{db}\" RESET munio.tenant_id;")),
+    )?;
+
+    // 7. Negative case: `ALTER ROLE ALL SET munio.delegation_id` (`setdatabase = 0, setrole = 0`).
+    run_with_cleanup(
+        conn,
+        |conn| {
+            conn.exec("ALTER ROLE ALL SET munio.delegation_id = 'del-001';")?;
+            assert_posture(
+                conn,
+                "all-roles default delegation_id app_posture",
+                &app_posture,
+                false,
+            )?;
+            assert_posture(
+                conn,
+                "all-roles default delegation_id disjoint",
+                &disjoint,
+                false,
+            )?;
+            assert_posture(
+                conn,
+                "all-roles default delegation_id res_posture",
+                &res_posture,
+                false,
+            )?;
+
+            let mut fresh_res = connect_as_role(cfg, "munio_resolver")?;
+            assert_eq!(
+                fresh_res.query_scalar("SELECT current_setting('munio.delegation_id', true);")?,
+                "del-001"
+            );
+            assert_posture(
+                &mut fresh_res,
+                "all-roles default delegation_id fresh res_posture",
+                &res_posture,
+                false,
+            )?;
+            Ok(())
+        },
+        |conn| conn.exec("ALTER ROLE ALL RESET munio.delegation_id;"),
+    )?;
+
+    // 8. Negative case: `ALTER ROLE munio_resolver SET munio.resolver_lookup_mode` and
+    //    `ALTER ROLE munio_resolver IN DATABASE <db> SET munio.resolver_tenant_id`.
+    run_with_cleanup(
+        conn,
+        |conn| {
+            conn.exec(
+                "ALTER ROLE munio_resolver SET munio.resolver_lookup_mode = 'tenant_by_id';",
+            )?;
+            assert_posture(
+                conn,
+                "resolver role default mode disjoint",
+                &disjoint,
+                false,
+            )?;
+            assert_posture(
+                conn,
+                "resolver role default mode res_posture",
+                &res_posture,
+                false,
+            )?;
+
+            let mut fresh_res = connect_as_role(cfg, "munio_resolver")?;
+            assert_eq!(
+                fresh_res
+                    .query_scalar("SELECT current_setting('munio.resolver_lookup_mode', true);")?,
+                "tenant_by_id"
+            );
+            assert_posture(
+                &mut fresh_res,
+                "resolver role default mode fresh res_posture",
+                &res_posture,
+                false,
+            )?;
+            Ok(())
+        },
+        |conn| conn.exec("ALTER ROLE munio_resolver RESET munio.resolver_lookup_mode;"),
+    )?;
+    run_with_cleanup(
+        conn,
+        |conn| {
+            conn.exec(&format!(
+                "ALTER ROLE munio_resolver IN DATABASE \"{db}\" SET munio.resolver_tenant_id = '{TENANT_A}';"
+            ))?;
+            assert_posture(
+                conn,
+                "resolver role+db default tenant_id disjoint",
+                &disjoint,
+                false,
+            )?;
+            assert_posture(
+                conn,
+                "resolver role+db default tenant_id res_posture",
+                &res_posture,
+                false,
+            )?;
+            Ok(())
+        },
+        |conn| {
+            conn.exec(&format!(
+                "ALTER ROLE munio_resolver IN DATABASE \"{db}\" RESET munio.resolver_tenant_id;"
+            ))
+        },
+    )?;
+
+    // 9. Negative case: MEMBER-reachable parent and login-member role defaults (both directions).
+    run_with_cleanup(
+        conn,
+        |conn| {
+            conn.exec(
+                "CREATE ROLE test_default_parent NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION; \
+                 GRANT test_default_parent TO munio_app;",
+            )?;
+            conn.exec(&format!(
+                "ALTER ROLE test_default_parent SET munio.tenant_id = '{TENANT_A}';"
+            ))?;
+            assert_posture(conn, "parent role default app_posture", &app_posture, false)?;
+            assert_posture(conn, "parent role default disjoint", &disjoint, false)?;
+            assert_posture(conn, "parent role default res_posture", &res_posture, false)?;
+            Ok(())
+        },
+        |conn| {
+            conn.exec("REVOKE test_default_parent FROM munio_app;")?;
+            conn.exec("DROP ROLE IF EXISTS test_default_parent;")
+        },
+    )?;
+    run_with_cleanup(
+        conn,
+        |conn| {
+            conn.exec(
+                "CREATE ROLE test_default_login LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION; \
+                 GRANT munio_app TO test_default_login;",
+            )?;
+            conn.exec(&format!(
+                "ALTER ROLE test_default_login SET munio.tenant_id = '{TENANT_A}';"
+            ))?;
+            assert_posture(
+                conn,
+                "login-member role default app_posture",
+                &app_posture,
+                false,
+            )?;
+            assert_posture(conn, "login-member role default disjoint", &disjoint, false)?;
+            assert_posture(
+                conn,
+                "login-member role default res_posture",
+                &res_posture,
+                false,
+            )?;
+
+            let mut fresh_login = connect_as_role(cfg, "test_default_login")?;
+            assert_eq!(
+                fresh_login.query_scalar("SELECT hostname FROM munio.devices;")?,
+                "ws-alpha-01"
+            );
+            assert_posture(
+                &mut fresh_login,
+                "login-member role default fresh app_posture",
+                &app_posture,
+                false,
+            )?;
+            Ok(())
+        },
+        |conn| {
+            conn.exec("REVOKE munio_app FROM test_default_login;")?;
+            conn.exec("DROP ROLE IF EXISTS test_default_login;")
+        },
+    )?;
+    run_with_cleanup(
+        conn,
+        |conn| {
+            conn.exec(
+                "CREATE ROLE test_default_res_parent NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION; \
+                 GRANT test_default_res_parent TO munio_resolver;",
+            )?;
+            conn.exec(&format!(
+                "ALTER ROLE test_default_res_parent SET munio.resolver_tenant_id = '{TENANT_A}';"
+            ))?;
+            assert_posture(
+                conn,
+                "resolver parent role default disjoint",
+                &disjoint,
+                false,
+            )?;
+            assert_posture(
+                conn,
+                "resolver parent role default res_posture",
+                &res_posture,
+                false,
+            )?;
+            Ok(())
+        },
+        |conn| {
+            conn.exec("REVOKE test_default_res_parent FROM munio_resolver;")?;
+            conn.exec("DROP ROLE IF EXISTS test_default_res_parent;")
+        },
+    )?;
+
+    // 10. Negative case: leaked session-scoped (non-local) `SET munio.*` on reused application
+    //     and resolver connections is caught via executing-session `current_setting(..., true)`
+    //     (despite PostgreSQL's `GUC_NO_SHOW_ALL` hiding of unregistered custom placeholder
+    //     variables from `pg_settings`) and cleared independently by `RESET ALL` alone and by
+    //     `DISCARD ALL` alone on separately dirtied sessions.
+    for (reset_label, reset_sql) in [("RESET ALL", "RESET ALL;"), ("DISCARD ALL", "DISCARD ALL;")] {
+        let mut dirty_app = connect_as_role(cfg, "munio_app")?;
+        dirty_app.exec(&format!(
+            "SET munio.tenant_id = '{TENANT_A}'; SET munio.principal_id = 'alice@alpha.invalid';"
+        ))?;
+        assert_eq!(
+            dirty_app.query_scalar("SELECT hostname FROM munio.devices;")?,
+            "ws-alpha-01"
+        );
+        assert_posture(
+            &mut dirty_app,
+            &format!("leaked session SET ({reset_label}) app_posture"),
+            &app_posture,
+            false,
+        )?;
+        assert_posture(
+            &mut dirty_app,
+            &format!("leaked session SET ({reset_label}) disjoint"),
+            &disjoint,
+            false,
+        )?;
+        assert_posture(
+            &mut dirty_app,
+            &format!("leaked session SET ({reset_label}) res_posture"),
+            &res_posture,
+            false,
+        )?;
+        dirty_app.exec(reset_sql)?;
+        assert_all_canonical_gucs_unset(
+            &mut dirty_app,
+            &format!("post-{reset_label} leaked app session"),
+        )?;
+        assert_eq!(
+            dirty_app.query_scalar("SELECT count(*)::text FROM munio.devices;")?,
+            "0"
+        );
+        assert_posture(
+            &mut dirty_app,
+            &format!("post-{reset_label} leaked session app_posture"),
+            &app_posture,
+            true,
+        )?;
+    }
+    for (reset_label, reset_sql) in [("RESET ALL", "RESET ALL;"), ("DISCARD ALL", "DISCARD ALL;")] {
+        let mut dirty_res = connect_as_role(cfg, "munio_resolver")?;
+        dirty_res.exec(&format!(
+            "SET munio.resolver_lookup_mode = 'tenant_by_id'; SET munio.resolver_tenant_id = '{TENANT_A}';"
+        ))?;
+        assert_eq!(
+            dirty_res.query_scalar("SELECT slug FROM munio.tenants;")?,
+            "alpha"
+        );
+        assert_posture(
+            &mut dirty_res,
+            &format!("leaked resolver session SET ({reset_label}) disjoint"),
+            &disjoint,
+            false,
+        )?;
+        assert_posture(
+            &mut dirty_res,
+            &format!("leaked resolver session SET ({reset_label}) res_posture"),
+            &res_posture,
+            false,
+        )?;
+        assert_posture(
+            &mut dirty_res,
+            &format!("leaked resolver session SET ({reset_label}) app_posture"),
+            &app_posture,
+            false,
+        )?;
+        dirty_res.exec(reset_sql)?;
+        assert_all_canonical_gucs_unset(
+            &mut dirty_res,
+            &format!("post-{reset_label} leaked resolver session"),
+        )?;
+        assert_eq!(
+            dirty_res.query_scalar("SELECT count(*)::text FROM munio.tenants;")?,
+            "0"
+        );
+        assert_posture(
+            &mut dirty_res,
+            &format!("post-{reset_label} leaked resolver session disjoint"),
+            &disjoint,
+            true,
+        )?;
+        assert_posture(
+            &mut dirty_res,
+            &format!("post-{reset_label} leaked resolver session res_posture"),
+            &res_posture,
+            true,
+        )?;
+    }
+
+    // 11. Negative case: cluster-wide `ALTER SYSTEM SET munio.tenant_id` + reload (each sent as
+    //     a separate autocommitted simple query because ALTER SYSTEM cannot run in a tx block).
+    run_with_cleanup(
+        conn,
+        |conn| {
+            conn.exec(&format!("ALTER SYSTEM SET munio.tenant_id = '{TENANT_A}';"))?;
+            conn.exec("SELECT pg_reload_conf();")?;
+            wait_for_fresh_setting(cfg, "munio_app", "munio.tenant_id", Some(TENANT_A))?;
+
+            let mut fresh_app = connect_as_role(cfg, "munio_app")?;
+            assert_eq!(
+                fresh_app.query_scalar("SELECT hostname FROM munio.devices;")?,
+                "ws-alpha-01"
+            );
+            assert_posture(
+                &mut fresh_app,
+                "ALTER SYSTEM default fresh app_posture",
+                &app_posture,
+                false,
+            )?;
+            assert_posture(
+                &mut fresh_app,
+                "ALTER SYSTEM default fresh disjoint",
+                &disjoint,
+                false,
+            )?;
+            assert_posture(
+                &mut fresh_app,
+                "ALTER SYSTEM default fresh res_posture",
+                &res_posture,
+                false,
+            )?;
+            Ok(())
+        },
+        |conn| {
+            conn.exec("ALTER SYSTEM RESET munio.tenant_id;")?;
+            conn.exec("SELECT pg_reload_conf();")?;
+            wait_for_fresh_setting(cfg, "munio_app", "munio.tenant_id", None)?;
+            wait_for_setting_on_conn(conn, "admin conn", "munio.tenant_id", None)
+        },
+    )?;
+
+    // Final positive verification on clean fresh runtime connections.
+    {
+        let mut fresh_app = connect_as_role(cfg, "munio_app")?;
+        assert_eq!(
+            fresh_app.query_scalar("SELECT count(*)::text FROM munio.devices;")?,
+            "0"
+        );
+        assert_posture(
+            &mut fresh_app,
+            "final clean fresh app_posture",
+            &app_posture,
+            true,
+        )?;
+        let mut fresh_res = connect_as_role(cfg, "munio_resolver")?;
+        assert_eq!(
+            fresh_res.query_scalar("SELECT count(*)::text FROM munio.tenants;")?,
+            "0"
+        );
+        assert_posture(
+            &mut fresh_res,
+            "final clean fresh disjoint",
+            &disjoint,
+            true,
+        )?;
+        assert_posture(
+            &mut fresh_res,
+            "final clean fresh res_posture",
+            &res_posture,
+            true,
+        )?;
+    }
+
+    Ok(())
+}
+
 #[test]
 fn pg_wire_startup_and_query_encoding_roundtrip() -> TestResult {
     let startup = encode_startup_message("postgres", "munio_rls_test")?;
@@ -1284,11 +2206,100 @@ fn pg_conformance_env_gate_fails_closed_when_required_without_addr() -> TestResu
     .ok_or_else(|| "expected Some(LivePgConfig) for prefixed test db".to_owned())?;
     assert_eq!(suffixed.user, "pgtest");
     assert_eq!(suffixed.database, "munio_rls_test_17");
+
+    assert_eq!(parse_expected_pg_major(None, None)?, None);
+    assert_eq!(
+        parse_expected_pg_major(Some("  ".to_owned()), Some("18".to_owned()))?,
+        Some(18)
+    );
+    assert_eq!(
+        parse_expected_pg_major(None, Some("17.2".to_owned()))?,
+        Some(17)
+    );
+    assert_eq!(
+        parse_expected_pg_major(Some("  ".to_owned()), Some("15.20".to_owned()))?,
+        Some(15)
+    );
+    assert_eq!(
+        parse_expected_pg_major(Some("19".to_owned()), Some("15".to_owned()))?,
+        Some(19)
+    );
+    for bad_ver in ["0", "0.1", "17.", ".17", "17..2", "17.abc", "not-a-number"] {
+        assert!(
+            parse_expected_pg_major(Some(bad_ver.to_owned()), None).is_err(),
+            "malformed version `{bad_ver}` must be rejected"
+        );
+    }
+    verify_server_version_major("150020", 15)?;
+    verify_server_version_major("190000", 19)?;
+    assert!(verify_server_version_major("180007", 19).is_err());
+    assert!(verify_server_version_major("invalid", 17).is_err());
+
+    // Verify `run_with_cleanup_value` executes cleanup on Ok, Err, and panic while preserving
+    // both primary and cleanup diagnostics.
+    let mut cleaned = false;
+    run_with_cleanup_value(
+        &mut cleaned,
+        |_| Ok(()),
+        |flag| {
+            *flag = true;
+            Ok(())
+        },
+    )?;
+    assert!(cleaned);
+
+    let mut cleaned_on_err = false;
+    let Err(combined_err) = run_with_cleanup_value(
+        &mut cleaned_on_err,
+        |_| Err("body failure".to_owned()),
+        |flag| {
+            *flag = true;
+            Err("cleanup failure".to_owned())
+        },
+    ) else {
+        return Err("body + cleanup errors must both surface".to_owned());
+    };
+    assert!(cleaned_on_err);
+    assert!(combined_err.contains("body failure"));
+    assert!(combined_err.contains("cleanup failure"));
+
+    let mut cleaned_on_panic = false;
+    let panic_res = catch_unwind(AssertUnwindSafe(|| {
+        let _ = run_with_cleanup_value(
+            &mut cleaned_on_panic,
+            |_| resume_unwind(Box::new("simulated assertion failure")),
+            |flag| {
+                *flag = true;
+                Ok(())
+            },
+        );
+    }));
+    assert!(panic_res.is_err());
+    assert!(cleaned_on_panic);
+
+    let mut cleaned_on_panic_and_err = false;
+    let both_res = catch_unwind(AssertUnwindSafe(|| {
+        let _ = run_with_cleanup_value(
+            &mut cleaned_on_panic_and_err,
+            |_| resume_unwind(Box::new("primary panic")),
+            |flag| {
+                *flag = true;
+                Err("secondary cleanup error".to_owned())
+            },
+        );
+    }));
+    assert!(cleaned_on_panic_and_err);
+    let Err(both_payload) = both_res else {
+        return Err("panic + cleanup failure must still unwind".to_owned());
+    };
+    let both_msg = panic_payload_summary(both_payload.as_ref());
+    assert!(both_msg.contains("primary panic"));
+    assert!(both_msg.contains("secondary cleanup error"));
     Ok(())
 }
 
 #[test]
-#[ignore = "requires dedicated disposable PostgreSQL instance (MUNIO_TEST_PG_ADDR and MUNIO_ALLOW_DESTRUCTIVE_PG_TEST=1)"]
+#[ignore = "requires dedicated disposable PostgreSQL instance (runs ALTER DATABASE/ROLE ALL/SYSTEM RESET ALL and DROP SCHEMA/ROLE; requires MUNIO_TEST_PG_ADDR and MUNIO_ALLOW_DESTRUCTIVE_PG_TEST=1)"]
 fn live_postgres_rls_conformance() -> TestResult {
     let cfg = resolve_live_pg_config(
         std::env::var("MUNIO_TEST_PG_ADDR").ok(),
@@ -1308,16 +2319,32 @@ fn live_postgres_rls_conformance() -> TestResult {
         version.contains("PostgreSQL"),
         "unexpected PostgreSQL banner: {version}"
     );
+    if let Some(expected_major) = parse_expected_pg_major(
+        std::env::var("MUNIO_TEST_PG_EXPECTED_MAJOR").ok(),
+        std::env::var("PG_VERSION").ok(),
+    )? {
+        let version_num = conn.query_scalar("SELECT current_setting('server_version_num');")?;
+        verify_server_version_major(&version_num, expected_major)?;
+    }
+
+    // Reset any leftover cluster/database/role defaults before setting up clean baseline.
+    conn.exec(&format!("ALTER DATABASE \"{}\" RESET ALL;", cfg.database))?;
+    conn.exec("ALTER ROLE ALL RESET ALL;")?;
+    conn.exec("ALTER SYSTEM RESET ALL;")?;
+    conn.exec("SELECT pg_reload_conf();")?;
 
     // Clean baseline setup (idempotent across repeated runs on the same database).
     conn.exec(
         "DROP SCHEMA IF EXISTS munio CASCADE; \
+         DROP ROLE IF EXISTS test_default_parent; \
+         DROP ROLE IF EXISTS test_default_login; \
+         DROP ROLE IF EXISTS test_default_res_parent; \
          DROP ROLE IF EXISTS munio_app; \
          DROP ROLE IF EXISTS munio_resolver; \
          DROP ROLE IF EXISTS munio_schema_owner; \
          CREATE ROLE munio_schema_owner NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION; \
-         CREATE ROLE munio_app NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION; \
-         CREATE ROLE munio_resolver NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION; \
+         CREATE ROLE munio_app LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION; \
+         CREATE ROLE munio_resolver LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION; \
          CREATE SCHEMA munio AUTHORIZATION munio_schema_owner; \
          REVOKE ALL ON SCHEMA munio FROM PUBLIC; \
          GRANT USAGE ON SCHEMA munio TO munio_app, munio_resolver; \
@@ -1511,7 +2538,16 @@ fn live_postgres_rls_conformance() -> TestResult {
     // Exhaustive negative posture mutations (transactional rollbacks).
     verify_negative_posture_mutations(&mut conn, &devices_tenant_ddl, &tenants_resolver_ddl)?;
 
-    // Re-verify positive posture after all rollbacks.
+    // Fresh-session connection-start, transaction-local reset, and session-default rejection
+    // conformance across role, database, cluster-wide, member-role, and ALTER SYSTEM settings.
+    verify_fresh_session_defaults_and_reset(
+        &mut conn,
+        &cfg,
+        &devices_tenant_ddl,
+        &tenants_resolver_ddl,
+    )?;
+
+    // Re-verify positive posture after all rollbacks and resets.
     assert_posture(
         &mut conn,
         "post-rollback devices_tenant_ddl posture",

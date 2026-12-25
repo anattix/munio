@@ -31,6 +31,20 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     exception scope coverage in `cargo xtask policy-check`.
 
 ### Changed
+- **PostgreSQL RLS session-default posture enforcement (`munio-contracts`, `munio-tenancy`):**
+  - Documented the connection-start and transaction-local reset contract for all `munio.*`
+    application and resolver GUCs in `crates/munio-contracts/src/tenancy.rs`.
+  - Extended `TenantRlsDdl::rls_posture_check_sql`, `ResolverRlsDdl::role_disjointness_check_sql`,
+    and `ResolverRlsDdl::rls_posture_check_sql` to fail closed on any `munio.*` default in
+    `pg_catalog.pg_db_role_setting` (role-specific, database-wide, all-roles, and
+    `MEMBER`-reachable roles), executing-session `pg_catalog.current_setting('<guc>', true)`
+    across all fifteen canonical `munio.*` GUCs (`ALTER SYSTEM`, `postgresql.conf`, startup
+    options, and leaked session-scoped `SET munio.*` values when visible in the executing session
+    despite `GUC_NO_SHOW_ALL`; cross-connection protection also relies on pool reset and
+    transaction-local binding), or `pg_catalog.pg_settings`.
+  - Extended `crates/munio-tenancy/tests/pg_rls_conformance.rs` with live `server_version_num`
+    major-version verification, default-free fresh runtime session controls, transaction-local
+    reset checks, and fail-closed configured-default negative cases across PostgreSQL 15–19.
 - **Verified pinned CI Cargo tool binary caching (`.github/workflows/ci.yml`, `ci/tools.lock.toml`,
   `ci/scripts/provision-cargo-tool.py`, `xtask`, `CONTRIBUTING.md`):**
   - Added fail-closed, cross-OS verified caching for pinned CI Cargo tools (`cargo-nextest`,
