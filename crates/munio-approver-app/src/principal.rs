@@ -45,7 +45,7 @@ pub(super) const APPROVER_PRINCIPAL_TEMP_PREFIX: &str = ".approver-principal-tmp
 pub(super) const PRINCIPAL_FILE_MAX_BYTES: u64 = 16_384;
 pub(super) const TRUST_CONFIG_MAX_BYTES: u64 = 65_536;
 pub(super) const MAX_DISPLAY_BYTES: usize = 160;
-pub(super) static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(all(test, unix))]
 pub(super) mod principal_fault_injection {
@@ -1522,6 +1522,23 @@ pub(super) fn install_principal_file_no_replace(
     root_dir: &TrustedDirHandle,
     bytes: &[u8],
 ) -> Result<bool, ApproverError> {
+    install_principal_file_no_replace_inner(root_dir, bytes, &STAGE_SEQ)
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn install_principal_file_no_replace_with_seq(
+    root_dir: &TrustedDirHandle,
+    bytes: &[u8],
+    seq_counter: &AtomicU64,
+) -> Result<bool, ApproverError> {
+    install_principal_file_no_replace_inner(root_dir, bytes, seq_counter)
+}
+
+fn install_principal_file_no_replace_inner(
+    root_dir: &TrustedDirHandle,
+    bytes: &[u8],
+    seq_counter: &AtomicU64,
+) -> Result<bool, ApproverError> {
     root_dir.verify_self().map_err(map_dir_custody_error)?;
     if let Some(existing) = root_dir
         .stat_child(APPROVER_PRINCIPAL_FILE)
@@ -1541,7 +1558,7 @@ pub(super) fn install_principal_file_no_replace(
     let pid = std::process::id();
     let mut created: Option<(String, std::fs::File)> = None;
     for _ in 0..64 {
-        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!("{APPROVER_PRINCIPAL_TEMP_PREFIX}{pid}-{seq}");
         match root_dir.create_new_file_rw(&tmp_name) {
             Ok(file) => {

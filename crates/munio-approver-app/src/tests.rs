@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use munio_contracts::digest::DOMAIN_BOUND_ANCHOR_KEY_SHA512_TAG;
 #[cfg(unix)]
@@ -45,9 +45,9 @@ use crate::output::{
 use crate::output::{emit_json, json_non_negative_int};
 #[cfg(unix)]
 use crate::principal::{
-    APPROVER_PRINCIPAL_FILE, ApproverAnchorHost, BoundGovernanceKey, STAGE_SEQ,
-    TRUST_CONFIG_MAX_BYTES, attach_approver_cleanup_error, decode_hex_bytes,
-    install_principal_file_no_replace, is_recoverable_principal_hard_link,
+    APPROVER_PRINCIPAL_FILE, ApproverAnchorHost, BoundGovernanceKey, TRUST_CONFIG_MAX_BYTES,
+    attach_approver_cleanup_error, decode_hex_bytes, install_principal_file_no_replace,
+    install_principal_file_no_replace_with_seq, is_recoverable_principal_hard_link,
     is_valid_owned_principal_staging_stat, load_trust_config, principal_fault_injection,
     read_bound_principal_policy, validate_prelock_principal_state,
 };
@@ -903,6 +903,7 @@ impl TempDir {
         }
         candidates.push(std::env::temp_dir());
 
+        static TEST_TMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
         let pid = std::process::id();
         let mut last_err = io::Error::other("no safe temporary directory root available");
         for base in candidates {
@@ -911,7 +912,7 @@ impl TempDir {
                 continue;
             }
             for _ in 0..64 {
-                let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let seq = TEST_TMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
                 let dir = base.join(format!("{prefix}-{pid}-{seq}"));
                 match create_test_restricted_dir(&dir) {
                     Ok(()) => return Ok(Self(dir)),
@@ -2098,15 +2099,15 @@ fn principal_file_boundaries_no_replace_and_trust_config_validation() -> TestRes
         Err(ApproverError::CorruptPrincipalBinding(_))
     ));
 
-    // Remove corrupt file and test no-replace hard-link installation + staging collisions.
+    // Remove corrupt file and test no-replace hard-link installation + staging collisions using
+    // an isolated counter unaffected by concurrent test threads.
     fs::remove_file(&binding_path)?;
     let proc_id = std::process::id();
-    let next_seq = STAGE_SEQ.load(Ordering::Relaxed);
+    let retry_seq = AtomicU64::new(0);
     for offset in 0..4 {
-        let blocker = dir.path().join(format!(
-            ".approver-principal-tmp-{proc_id}-{}",
-            next_seq + offset
-        ));
+        let blocker = dir
+            .path()
+            .join(format!(".approver-principal-tmp-{proc_id}-{offset}"));
         write_restricted_file(&blocker, b"blocker")?;
     }
     let cfg = ApproverPrincipalConfig::new(pid("anchor:retry-01")?, [pid("mgmt:01")?])?
@@ -2123,7 +2124,12 @@ fn principal_file_boundaries_no_replace_and_trust_config_validation() -> TestRes
         .with_bound_checkpoint_policy(sample_bound_checkpoint_policy())?;
     let serialized = serialize_principal_policy(&cfg)?;
     let dir_handle = TrustedDirHandle::open_existing(dir.path())?;
-    assert!(install_principal_file_no_replace(&dir_handle, &serialized)?);
+    assert!(install_principal_file_no_replace_with_seq(
+        &dir_handle,
+        &serialized,
+        &retry_seq,
+    )?);
+    assert_eq!(retry_seq.load(Ordering::Relaxed), 5);
     // Second no-replace install MUST NOT overwrite existing file and returns Ok(false).
     let cfg2 = ApproverPrincipalConfig::new_allowing_empty_exclusions(pid("anchor:retry-02")?)
         .with_bound_epoch_trusted_keys(&[EpochTrustedKeys::new(

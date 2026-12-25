@@ -2339,7 +2339,25 @@ impl TrustedDirHandle {
         target_name: &str,
         bytes: &[u8],
     ) -> Result<(), TrustAnchorError> {
-        self.atomic_write_child_inner(target_name, bytes, None)
+        self.atomic_write_child_inner(
+            target_name,
+            bytes,
+            None,
+            #[cfg(unix)]
+            &TEMP_FILE_COUNTER,
+        )
+    }
+
+    /// Internal helper supporting deterministic temp-file collision retry testing with an isolated
+    /// sequence counter unaffected by concurrent tests.
+    #[cfg(all(test, unix))]
+    pub(crate) fn atomic_write_child_with_seq(
+        &self,
+        target_name: &str,
+        bytes: &[u8],
+        seq_counter: &std::sync::atomic::AtomicU64,
+    ) -> Result<(), TrustAnchorError> {
+        self.atomic_write_child_inner(target_name, bytes, None, seq_counter)
     }
 
     /// Internal helper supporting deterministic post-rename sync failure injection in unit tests.
@@ -2350,7 +2368,7 @@ impl TrustedDirHandle {
         bytes: &[u8],
         injected_error: &'static str,
     ) -> Result<(), TrustAnchorError> {
-        self.atomic_write_child_inner(target_name, bytes, Some(injected_error))
+        self.atomic_write_child_inner(target_name, bytes, Some(injected_error), &TEMP_FILE_COUNTER)
     }
 
     fn atomic_write_child_inner(
@@ -2358,6 +2376,7 @@ impl TrustedDirHandle {
         target_name: &str,
         bytes: &[u8],
         injected_post_sync_err: Option<&'static str>,
+        #[cfg(unix)] seq_counter: &std::sync::atomic::AtomicU64,
     ) -> Result<(), TrustAnchorError> {
         ensure_supported_platform()?;
         validate_child_name(target_name)?;
@@ -2391,7 +2410,7 @@ impl TrustedDirHandle {
             let pid = std::process::id();
             let mut created: Option<(String, File)> = None;
             for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
-                let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
                 let candidate = format!("{ANCHOR_TEMP_FILE_PREFIX}{pid}-{seq}");
                 match self.create_new_file_rw(&candidate) {
                     Ok(file) => {
@@ -3468,11 +3487,13 @@ mod tests {
             assert_eq!(flag_dir.sweep_abandoned_temp_files()?, 2);
             assert_eq!(fault_injection::dir_sync_successes(), 2);
 
-            // Pre-create colliding temp file name so atomic_write_child retries on AlreadyExists.
-            let next_seq = TEMP_FILE_COUNTER.load(Ordering::Relaxed);
-            let colliding = format!("{ANCHOR_TEMP_FILE_PREFIX}{}-{next_seq}", std::process::id());
+            // Pre-create colliding temp file name so atomic_write_child retries on AlreadyExists
+            // using an isolated counter unaffected by concurrent test threads.
+            let retry_seq = std::sync::atomic::AtomicU64::new(0);
+            let colliding = format!("{ANCHOR_TEMP_FILE_PREFIX}{}-0", std::process::id());
             let _ = flag_dir.create_new_file_rw(&colliding)?;
-            flag_dir.atomic_write_child("retry.dat", b"ok")?;
+            flag_dir.atomic_write_child_with_seq("retry.dat", b"ok", &retry_seq)?;
+            assert_eq!(retry_seq.load(Ordering::Relaxed), 2);
             assert_eq!(
                 std::fs::read(flag_dir_path.join("retry.dat")).map_err(io_err)?,
                 b"ok"
