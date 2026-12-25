@@ -3955,8 +3955,8 @@ mod tests {
             assert_eq!(role.expected_domain(), SignatureDomain::ContentManifest);
         }
 
-        let h256 = sha256(b"role-separation");
-        let h512 = sha512(b"role-separation");
+        let h256 = try_sha256(b"role-separation")?;
+        let h512 = try_sha512(b"role-separation")?;
         let obj_path = format!("objects/sha256/{}", h256.to_hex());
 
         let timestamp_bytes = TufTimestampMetadata {

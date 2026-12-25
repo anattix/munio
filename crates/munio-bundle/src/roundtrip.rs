@@ -1571,7 +1571,7 @@ pub fn compare_round_trip(
 
 #[cfg(test)]
 mod tests {
-    use munio_crypto::digest::{sha256, sha512};
+    use munio_crypto::digest::{DigestError, try_sha256, try_sha512};
     use munio_crypto::registry::{SignatureDomain, SignatureSuite};
     use munio_crypto::roles::SignatureVerifier;
     use munio_crypto::verify::{CoSignatureEnvelope, ComponentSignature, TrustedComponentKey};
@@ -1617,7 +1617,7 @@ mod tests {
         suite: SignatureSuite,
         domain: SignatureDomain,
         subject: &[u8],
-    ) -> (TufKeySpec, CoSignatureEnvelope) {
+    ) -> Result<(TufKeySpec, CoSignatureEnvelope), DigestError> {
         let trusted: Vec<TrustedComponentKey> = suite
             .component_algorithms()
             .iter()
@@ -1645,20 +1645,21 @@ mod tests {
         let env = CoSignatureEnvelope {
             domain,
             suite,
-            subject_sha256: sha256(subject),
-            subject_sha512: sha512(subject),
+            subject_sha256: try_sha256(subject)?,
+            subject_sha512: try_sha512(subject)?,
             canonical_subject: subject.to_vec(),
             components,
         };
-        (spec, env)
+        Ok((spec, env))
     }
 
     #[test]
-    fn verify_exported_envelope_against_spec_rejects_domain_suite_count_and_identity_mismatches() {
+    fn verify_exported_envelope_against_spec_rejects_domain_suite_count_and_identity_mismatches()
+    -> Result<(), DigestError> {
         let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
         let domain = SignatureDomain::ContentManifest;
         let subject = b"{\"schema_version\":\"0.1\"}";
-        let (spec, env) = sample_spec_and_envelope(suite, domain, subject);
+        let (spec, env) = sample_spec_and_envelope(suite, domain, subject)?;
 
         // Baseline valid envelope passes under accepting verifier and fails under rejecting verifier.
         assert_eq!(
@@ -1806,14 +1807,16 @@ mod tests {
                 detail: "exported signature component algorithm or key_id disagrees with TUF root key specification",
             })
         );
+        Ok(())
     }
 
     #[test]
-    fn signature_matches_key_spec_rejects_suite_count_algorithm_and_key_id_mismatches() {
+    fn signature_matches_key_spec_rejects_suite_count_algorithm_and_key_id_mismatches()
+    -> Result<(), DigestError> {
         let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
         let domain = SignatureDomain::ContentManifest;
         let subject = b"{\"schema_version\":\"0.1\"}";
-        let (spec, env) = sample_spec_and_envelope(suite, domain, subject);
+        let (spec, env) = sample_spec_and_envelope(suite, domain, subject)?;
         let base_sig = DetachedSignatureFile {
             schema_version: MNB1_SCHEMA_VERSION.to_owned(),
             role: BundleRole::Timestamp,
@@ -1866,16 +1869,18 @@ mod tests {
                 detail: "committed detached signature components disagree with TUF root key specification",
             })
         );
+        Ok(())
     }
 
     #[test]
-    fn validate_signer_matches_spec_rejects_suite_count_algorithm_and_key_id_mismatches() {
+    fn validate_signer_matches_spec_rejects_suite_count_algorithm_and_key_id_mismatches()
+    -> Result<(), DigestError> {
         let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
         let (spec, _) = sample_spec_and_envelope(
             suite,
             SignatureDomain::ContentManifest,
             b"{\"schema_version\":\"0.1\"}",
-        );
+        )?;
         let make_role_signer =
             |signer_suite: SignatureSuite, comps: Vec<(&str, &str)>| RoleSigningKey {
                 role: BundleRole::Timestamp,
@@ -1943,6 +1948,7 @@ mod tests {
                 detail: "export signer components disagree with TUF root key specification",
             })
         );
+        Ok(())
     }
 
     #[test]

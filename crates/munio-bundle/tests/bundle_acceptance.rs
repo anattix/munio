@@ -7318,15 +7318,15 @@ fn pre_pin_unsigned_and_self_signed_forged_roots_never_enter_verified_trust_root
             mf.entries.push(ManifestEntry {
                 path: "trust/root/1.json".to_owned(),
                 size: forged_v1_bytes.len() as u64,
-                sha256: sha256(&forged_v1_bytes),
-                sha512: sha512(&forged_v1_bytes),
+                sha256: try_sha256(&forged_v1_bytes)?,
+                sha512: try_sha512(&forged_v1_bytes)?,
                 content_kind: EntryContentKind::TrustRoot,
                 extra_fields: BTreeMap::new(),
             });
             mf.entries.sort_by(|a, b| a.path.cmp(&b.path));
             let mf_bytes = mf.to_mcj1_bytes()?;
-            let mf_sha256 = sha256(&mf_bytes);
-            let mf_sha512 = sha512(&mf_bytes);
+            let mf_sha256 = try_sha256(&mf_bytes)?;
+            let mf_sha512 = try_sha512(&mf_bytes)?;
             map.insert("manifest.json".to_owned(), mf_bytes.clone());
 
             let mut tg = TufTargetsMetadata::from_mcj1_bytes(
@@ -7347,8 +7347,8 @@ fn pre_pin_unsigned_and_self_signed_forged_roots_never_enter_verified_trust_root
                 map.get("trust/snapshot.json").ok_or("missing snapshot")?,
             )?;
             sn.targets_size = tg_bytes.len() as u64;
-            sn.targets_sha256 = sha256(&tg_bytes);
-            sn.targets_sha512 = sha512(&tg_bytes);
+            sn.targets_sha256 = try_sha256(&tg_bytes)?;
+            sn.targets_sha512 = try_sha512(&tg_bytes)?;
             sn.manifest_size = mf_bytes.len() as u64;
             sn.manifest_sha256 = mf_sha256;
             sn.manifest_sha512 = mf_sha512;
@@ -7359,8 +7359,8 @@ fn pre_pin_unsigned_and_self_signed_forged_roots_never_enter_verified_trust_root
                 map.get("trust/timestamp.json").ok_or("missing timestamp")?,
             )?;
             ts.snapshot_size = sn_bytes.len() as u64;
-            ts.snapshot_sha256 = sha256(&sn_bytes);
-            ts.snapshot_sha512 = sha512(&sn_bytes);
+            ts.snapshot_sha256 = try_sha256(&sn_bytes)?;
+            ts.snapshot_sha512 = try_sha512(&sn_bytes)?;
             let ts_bytes = ts.to_mcj1_bytes()?;
             map.insert("trust/timestamp.json".to_owned(), ts_bytes.clone());
 
@@ -7623,7 +7623,7 @@ fn reexport_committed_bundle_rejects_broken_commitments_content_addresses_and_or
     );
 
     let mut bad_pinned_sha = committed.clone();
-    bad_pinned_sha.pinned_root_sha512 = sha512(b"tampered-pinned-root-digest");
+    bad_pinned_sha.pinned_root_sha512 = try_sha512(b"tampered-pinned-root-digest")?;
     assert_eq!(
         reexport_committed_bundle(&bad_pinned_sha, BundleLimits::DEFAULT),
         Err(BundleError::TrustChainInvalid {
@@ -7689,8 +7689,8 @@ fn reexport_committed_bundle_rejects_broken_commitments_content_addresses_and_or
         let mut ts = TufTimestampMetadata::from_mcj1_bytes(&bad.timestamp_bytes)?;
         match mode {
             0 => ts.snapshot_size += 1,
-            1 => ts.snapshot_sha256 = sha256(b"tampered-snap-256"),
-            2 => ts.snapshot_sha512 = sha512(b"tampered-snap-512"),
+            1 => ts.snapshot_sha256 = try_sha256(b"tampered-snap-256")?,
+            2 => ts.snapshot_sha512 = try_sha512(b"tampered-snap-512")?,
             _ => ts.snapshot_version += 1,
         }
         bad.timestamp_bytes = ts.to_mcj1_bytes()?;
@@ -7718,19 +7718,19 @@ fn reexport_committed_bundle_rejects_broken_commitments_content_addresses_and_or
         let mut sn = TufSnapshotMetadata::from_mcj1_bytes(&bad.snapshot_bytes)?;
         match mode {
             0 => sn.targets_size += 1,
-            1 => sn.targets_sha256 = sha256(b"tampered-tg-256"),
-            2 => sn.targets_sha512 = sha512(b"tampered-tg-512"),
+            1 => sn.targets_sha256 = try_sha256(b"tampered-tg-256")?,
+            2 => sn.targets_sha512 = try_sha512(b"tampered-tg-512")?,
             3 => sn.targets_version += 1,
             4 => sn.manifest_size += 1,
-            5 => sn.manifest_sha256 = sha256(b"tampered-mf-256"),
-            _ => sn.manifest_sha512 = sha512(b"tampered-mf-512"),
+            5 => sn.manifest_sha256 = try_sha256(b"tampered-mf-256")?,
+            _ => sn.manifest_sha512 = try_sha512(b"tampered-mf-512")?,
         }
         bad.snapshot_bytes = sn.to_mcj1_bytes()?;
         // Keep timestamp -> snapshot consistent so the snapshot -> targets/manifest check fires.
         let mut ts = TufTimestampMetadata::from_mcj1_bytes(&bad.timestamp_bytes)?;
         ts.snapshot_size = bad.snapshot_bytes.len() as u64;
-        ts.snapshot_sha256 = sha256(&bad.snapshot_bytes);
-        ts.snapshot_sha512 = sha512(&bad.snapshot_bytes);
+        ts.snapshot_sha256 = try_sha256(&bad.snapshot_bytes)?;
+        ts.snapshot_sha512 = try_sha512(&bad.snapshot_bytes)?;
         bad.timestamp_bytes = ts.to_mcj1_bytes()?;
 
         let res = reexport_committed_bundle(&bad, BundleLimits::DEFAULT);
@@ -7762,17 +7762,17 @@ fn reexport_committed_bundle_rejects_broken_commitments_content_addresses_and_or
         |rec: &mut CommittedBundleRecord| -> Result<(), Box<dyn std::error::Error>> {
             let mut sn = TufSnapshotMetadata::from_mcj1_bytes(&rec.snapshot_bytes)?;
             sn.targets_size = rec.targets_bytes.len() as u64;
-            sn.targets_sha256 = sha256(&rec.targets_bytes);
-            sn.targets_sha512 = sha512(&rec.targets_bytes);
+            sn.targets_sha256 = try_sha256(&rec.targets_bytes)?;
+            sn.targets_sha512 = try_sha512(&rec.targets_bytes)?;
             sn.manifest_size = rec.manifest_bytes.len() as u64;
-            sn.manifest_sha256 = sha256(&rec.manifest_bytes);
-            sn.manifest_sha512 = sha512(&rec.manifest_bytes);
+            sn.manifest_sha256 = try_sha256(&rec.manifest_bytes)?;
+            sn.manifest_sha512 = try_sha512(&rec.manifest_bytes)?;
             rec.snapshot_bytes = sn.to_mcj1_bytes()?;
 
             let mut ts = TufTimestampMetadata::from_mcj1_bytes(&rec.timestamp_bytes)?;
             ts.snapshot_size = rec.snapshot_bytes.len() as u64;
-            ts.snapshot_sha256 = sha256(&rec.snapshot_bytes);
-            ts.snapshot_sha512 = sha512(&rec.snapshot_bytes);
+            ts.snapshot_sha256 = try_sha256(&rec.snapshot_bytes)?;
+            ts.snapshot_sha512 = try_sha512(&rec.snapshot_bytes)?;
             rec.timestamp_bytes = ts.to_mcj1_bytes()?;
             Ok(())
         };
@@ -7792,12 +7792,12 @@ fn reexport_committed_bundle_rejects_broken_commitments_content_addresses_and_or
             }
             2 => {
                 if let Some(m) = tg.targets.get_mut("manifest.json") {
-                    m.sha256 = sha256(b"wrong-tg-mf-256");
+                    m.sha256 = try_sha256(b"wrong-tg-mf-256")?;
                 }
             }
             _ => {
                 if let Some(m) = tg.targets.get_mut("manifest.json") {
-                    m.sha512 = sha512(b"wrong-tg-mf-512");
+                    m.sha512 = try_sha512(b"wrong-tg-mf-512")?;
                 }
             }
         }
@@ -7839,18 +7839,18 @@ fn reexport_committed_bundle_rejects_broken_commitments_content_addresses_and_or
         let mut mf = BundleManifest::from_mcj1_bytes(&bad_cas.manifest_bytes)?;
         if let Some(e) = mf.entries.iter_mut().find(|e| e.path == obj_path) {
             e.size = swapped_bytes.len() as u64;
-            e.sha256 = sha256(&swapped_bytes);
-            e.sha512 = sha512(&swapped_bytes);
+            e.sha256 = try_sha256(&swapped_bytes)?;
+            e.sha512 = try_sha512(&swapped_bytes)?;
         }
         bad_cas.manifest_bytes = mf.to_mcj1_bytes()?;
-        bad_cas.manifest_sha512 = sha512(&bad_cas.manifest_bytes);
+        bad_cas.manifest_sha512 = try_sha512(&bad_cas.manifest_bytes)?;
 
         let mut tg = TufTargetsMetadata::from_mcj1_bytes(&bad_cas.targets_bytes)?;
         tg.targets.insert(
             "manifest.json".to_owned(),
             TargetFileDigest {
                 size: bad_cas.manifest_bytes.len() as u64,
-                sha256: sha256(&bad_cas.manifest_bytes),
+                sha256: try_sha256(&bad_cas.manifest_bytes)?,
                 sha512: bad_cas.manifest_sha512,
             },
         );
@@ -7858,8 +7858,8 @@ fn reexport_committed_bundle_rejects_broken_commitments_content_addresses_and_or
             obj_path.clone(),
             TargetFileDigest {
                 size: swapped_bytes.len() as u64,
-                sha256: sha256(&swapped_bytes),
-                sha512: sha512(&swapped_bytes),
+                sha256: try_sha256(&swapped_bytes)?,
+                sha512: try_sha512(&swapped_bytes)?,
             },
         );
         bad_cas.targets_bytes = tg.to_mcj1_bytes()?;
@@ -7887,7 +7887,7 @@ fn reexport_committed_bundle_rejects_broken_commitments_content_addresses_and_or
         let mut mismatched_in_targets = committed.clone();
         let mut tg2 = TufTargetsMetadata::from_mcj1_bytes(&mismatched_in_targets.targets_bytes)?;
         if let Some(d) = tg2.targets.get_mut(&obj_path) {
-            d.sha512 = sha512(b"wrong-target-obj-digest");
+            d.sha512 = try_sha512(b"wrong-target-obj-digest")?;
         }
         mismatched_in_targets.targets_bytes = tg2.to_mcj1_bytes()?;
         sync_snapshot_and_timestamp(&mut mismatched_in_targets)?;
@@ -7898,13 +7898,13 @@ fn reexport_committed_bundle_rejects_broken_commitments_content_addresses_and_or
 
         let mut extra_in_targets = committed.clone();
         let mut tg3 = TufTargetsMetadata::from_mcj1_bytes(&extra_in_targets.targets_bytes)?;
-        let ghost_path = format!("objects/sha256/{}", sha256(b"ghost-object").to_hex());
+        let ghost_path = format!("objects/sha256/{}", try_sha256(b"ghost-object")?.to_hex());
         tg3.targets.insert(
             ghost_path,
             TargetFileDigest {
                 size: 12,
-                sha256: sha256(b"ghost-object"),
-                sha512: sha512(b"ghost-object"),
+                sha256: try_sha256(b"ghost-object")?,
+                sha512: try_sha512(b"ghost-object")?,
             },
         );
         extra_in_targets.targets_bytes = tg3.to_mcj1_bytes()?;
@@ -7971,8 +7971,8 @@ fn reexport_committed_bundle_rejects_broken_commitments_content_addresses_and_or
             1 => sig.key_id = "other-key".to_owned(),
             2 => sig.domain = SignatureDomain::TrustRootUpdate,
             3 => sig.target_path = "trust/snapshot.json".to_owned(),
-            4 => sig.subject_sha256 = sha256(b"wrong-subject-256"),
-            _ => sig.subject_sha512 = sha512(b"wrong-subject-512"),
+            4 => sig.subject_sha256 = try_sha256(b"wrong-subject-256")?,
+            _ => sig.subject_sha512 = try_sha512(b"wrong-subject-512")?,
         }
         bad.signatures
             .insert(ts_sig_path.clone(), sig.to_mcj1_bytes()?);
@@ -8089,7 +8089,7 @@ fn reexport_committed_bundle_rejects_broken_commitments_content_addresses_and_or
     }
     let r1_t2_bytes = r1_t2.to_mcj1_bytes()?;
     partial_base_root.pinned_root = r1_t2;
-    partial_base_root.pinned_root_sha512 = sha512(&r1_t2_bytes);
+    partial_base_root.pinned_root_sha512 = try_sha512(&r1_t2_bytes)?;
     partial_base_root.trust_roots.insert(1, r1_t2_bytes.clone());
     // Keep manifest/targets/snapshot/timestamp + r1 sig aligned with r1_t2_bytes so only the base
     // root threshold check triggers.
@@ -8100,17 +8100,17 @@ fn reexport_committed_bundle_rejects_broken_commitments_content_addresses_and_or
         .find(|e| e.path == "trust/root/1.json")
     {
         e.size = r1_t2_bytes.len() as u64;
-        e.sha256 = sha256(&r1_t2_bytes);
-        e.sha512 = sha512(&r1_t2_bytes);
+        e.sha256 = try_sha256(&r1_t2_bytes)?;
+        e.sha512 = try_sha512(&r1_t2_bytes)?;
     }
     partial_base_root.manifest_bytes = mf.to_mcj1_bytes()?;
-    partial_base_root.manifest_sha512 = sha512(&partial_base_root.manifest_bytes);
+    partial_base_root.manifest_sha512 = try_sha512(&partial_base_root.manifest_bytes)?;
     let mut tg = TufTargetsMetadata::from_mcj1_bytes(&partial_base_root.targets_bytes)?;
     tg.targets.insert(
         "manifest.json".to_owned(),
         TargetFileDigest {
             size: partial_base_root.manifest_bytes.len() as u64,
-            sha256: sha256(&partial_base_root.manifest_bytes),
+            sha256: try_sha256(&partial_base_root.manifest_bytes)?,
             sha512: partial_base_root.manifest_sha512,
         },
     );
@@ -8128,8 +8128,8 @@ fn reexport_committed_bundle_rejects_broken_commitments_content_addresses_and_or
             "trust/root/2.json" => &partial_base_root.trust_roots[&2],
             other => return Err(format!("unexpected sig target {other} ({sig_path})").into()),
         };
-        sig.subject_sha256 = sha256(subject);
-        sig.subject_sha512 = sha512(subject);
+        sig.subject_sha256 = try_sha256(subject)?;
+        sig.subject_sha512 = try_sha512(subject)?;
         *sig_bytes = sig.to_mcj1_bytes()?;
     }
     assert_eq!(
