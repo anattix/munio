@@ -34,7 +34,7 @@ use munio_contracts::ids::TenantId;
 use munio_contracts::mcj1::{self, JsonValue};
 use munio_contracts::ports::FloorCheckpoint;
 use munio_contracts::protection::{MNE3_SUITE_ID, PayloadClass};
-use munio_crypto::digest::{sha256, sha512, try_sha512_parts};
+use munio_crypto::digest::{try_sha256, try_sha512, try_sha512_parts};
 use munio_crypto::registry::{CryptoProfile, SignatureDomain, SignatureSuite, StopGateLimitation};
 use munio_crypto::roles::SignatureVerifier;
 use munio_crypto::verify::TrustedComponentKey;
@@ -303,7 +303,7 @@ fn build_fixture(
         critical_extensions: Vec::new(),
     };
     let root_bytes = root.to_mcj1_bytes()?;
-    let root_sha512 = sha512(&root_bytes);
+    let root_sha512 = try_sha512(&root_bytes)?;
     Ok(TestBundleFixture {
         root,
         root_sha512,
@@ -716,7 +716,7 @@ fn tuf_root_rotation_cross_signing_multistep_and_trust_floor_enforcement()
         pin.anchor_floor_checkpoint = Some(FloorCheckpoint {
             tenant_id: t_alpha.clone(),
             epoch: 1,
-            state_digest: sha512(b"different-root-digest"),
+            state_digest: try_sha512(b"different-root-digest")?,
         });
     }
     assert!(matches!(
@@ -759,7 +759,7 @@ fn tuf_root_rotation_cross_signing_multistep_and_trust_floor_enforcement()
         pin.local_floor_checkpoint = Some(FloorCheckpoint {
             tenant_id: t_alpha.clone(),
             epoch: 1,
-            state_digest: sha512(b"forked-local-root"),
+            state_digest: try_sha512(b"forked-local-root")?,
         });
     }
     assert!(matches!(
@@ -778,7 +778,7 @@ fn tuf_root_rotation_cross_signing_multistep_and_trust_floor_enforcement()
         .pinned_roots
         .get_mut(&ArtifactClass::TrustUpdate)
     {
-        pin.root_sha512 = sha512(b"corrupted-pin");
+        pin.root_sha512 = try_sha512(b"corrupted-pin")?;
     }
     assert!(matches!(
         verify_and_import_bundle(&fix1_bundle.archive_bytes, &bad_pin_policy, &mut bad_sink),
@@ -955,15 +955,17 @@ fn tuf_root_rotation_cross_signing_multistep_and_trust_floor_enforcement()
     }
     let manifest_entries: Vec<ManifestEntry> = ms_entries
         .iter()
-        .map(|(p, b)| ManifestEntry {
-            path: p.clone(),
-            size: b.len() as u64,
-            sha256: sha256(b),
-            sha512: sha512(b),
-            content_kind: EntryContentKind::TrustRoot,
-            extra_fields: BTreeMap::new(),
+        .map(|(p, b)| {
+            Ok::<_, Box<dyn std::error::Error>>(ManifestEntry {
+                path: p.clone(),
+                size: b.len() as u64,
+                sha256: try_sha256(b)?,
+                sha512: try_sha512(b)?,
+                content_kind: EntryContentKind::TrustRoot,
+                extra_fields: BTreeMap::new(),
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     let ms_manifest = BundleManifest {
         schema_version: MNB1_SCHEMA_VERSION.to_owned(),
         bundle_format: MNB1_BUNDLE_FORMAT.to_owned(),
@@ -988,8 +990,8 @@ fn tuf_root_rotation_cross_signing_multistep_and_trust_floor_enforcement()
         "manifest.json".to_owned(),
         TargetFileDigest {
             size: ms_manifest_bytes.len() as u64,
-            sha256: sha256(&ms_manifest_bytes),
-            sha512: sha512(&ms_manifest_bytes),
+            sha256: try_sha256(&ms_manifest_bytes)?,
+            sha512: try_sha512(&ms_manifest_bytes)?,
         },
     );
     let ms_targets = TufTargetsMetadata {
@@ -1008,11 +1010,11 @@ fn tuf_root_rotation_cross_signing_multistep_and_trust_floor_enforcement()
         expires_at_epoch_secs: EXPIRES_EPOCH,
         targets_version: 1,
         targets_size: ms_targets_bytes.len() as u64,
-        targets_sha256: sha256(&ms_targets_bytes),
-        targets_sha512: sha512(&ms_targets_bytes),
+        targets_sha256: try_sha256(&ms_targets_bytes)?,
+        targets_sha512: try_sha512(&ms_targets_bytes)?,
         manifest_size: ms_manifest_bytes.len() as u64,
-        manifest_sha256: sha256(&ms_manifest_bytes),
-        manifest_sha512: sha512(&ms_manifest_bytes),
+        manifest_sha256: try_sha256(&ms_manifest_bytes)?,
+        manifest_sha512: try_sha512(&ms_manifest_bytes)?,
         critical_extensions: Vec::new(),
     };
     let ms_snapshot_bytes = ms_snapshot.to_mcj1_bytes()?;
@@ -1024,8 +1026,8 @@ fn tuf_root_rotation_cross_signing_multistep_and_trust_floor_enforcement()
         expires_at_epoch_secs: EXPIRES_EPOCH,
         snapshot_version: 1,
         snapshot_size: ms_snapshot_bytes.len() as u64,
-        snapshot_sha256: sha256(&ms_snapshot_bytes),
-        snapshot_sha512: sha512(&ms_snapshot_bytes),
+        snapshot_sha256: try_sha256(&ms_snapshot_bytes)?,
+        snapshot_sha512: try_sha512(&ms_snapshot_bytes)?,
         critical_extensions: Vec::new(),
     };
     let ms_timestamp_bytes = ms_timestamp.to_mcj1_bytes()?;
@@ -1105,11 +1107,11 @@ fn tuf_root_rotation_cross_signing_multistep_and_trust_floor_enforcement()
         ArtifactClass::TrustUpdate,
         PinnedTrustRoot {
             root: ms_r1,
-            root_sha512: sha512(&ms_r1_bytes),
+            root_sha512: try_sha512(&ms_r1_bytes)?,
             local_floor_checkpoint: Some(FloorCheckpoint {
                 tenant_id: t_alpha.clone(),
                 epoch: 1,
-                state_digest: sha512(&ms_r1_bytes),
+                state_digest: try_sha512(&ms_r1_bytes)?,
             }),
             anchor_floor_checkpoint: None,
             last_timestamp_version: 0,
@@ -1154,7 +1156,7 @@ fn verify_before_plan_zero_staging_across_expiry_rollback_tamper_and_sink_abort(
     let fixture = build_fixture(ArtifactClass::PackageCatalog, 2, 2, 2, "v2")?;
 
     let payload = b"catalog-item-v1".to_vec();
-    let obj_path = format!("objects/sha256/{}", sha256(&payload).to_hex());
+    let obj_path = format!("objects/sha256/{}", try_sha256(&payload)?.to_hex());
 
     let exported = export_bundle(&ExportRequest {
         bundle_id: "catalog-01".to_owned(),
@@ -1238,11 +1240,17 @@ fn verify_before_plan_zero_staging_across_expiry_rollback_tamper_and_sink_abort(
             .get_mut(&ArtifactClass::PackageCatalog)
         {
             pin.last_timestamp_version = ts_min;
-            pin.last_timestamp_sha512 = (ts_min > 0).then(|| sha512(b"prev-ts-digest"));
+            pin.last_timestamp_sha512 = (ts_min > 0)
+                .then(|| try_sha512(b"prev-ts-digest"))
+                .transpose()?;
             pin.last_snapshot_version = sn_min;
-            pin.last_snapshot_sha512 = (sn_min > 0).then(|| sha512(b"prev-sn-digest"));
+            pin.last_snapshot_sha512 = (sn_min > 0)
+                .then(|| try_sha512(b"prev-sn-digest"))
+                .transpose()?;
             pin.last_targets_version = tg_min;
-            pin.last_targets_sha512 = (tg_min > 0).then(|| sha512(b"prev-tg-digest"));
+            pin.last_targets_sha512 = (tg_min > 0)
+                .then(|| try_sha512(b"prev-tg-digest"))
+                .transpose()?;
         }
         assert!(matches!(
             verify_and_import_bundle(&exported.archive_bytes, &rb_policy, &mut sink),
@@ -1282,7 +1290,7 @@ fn verify_before_plan_zero_staging_across_expiry_rollback_tamper_and_sink_abort(
     assert_eq!(sink.stage_calls, 0);
 
     let extra_payload = b"smuggled-object";
-    let extra_path = format!("objects/sha256/{}", sha256(extra_payload).to_hex());
+    let extra_path = format!("objects/sha256/{}", try_sha256(extra_payload)?.to_hex());
     let extra_obj = rewrite_archive(&exported.archive_bytes, |map| {
         map.insert(extra_path, extra_payload.to_vec());
     })?;
@@ -1533,8 +1541,8 @@ fn protected_payload_class_enforces_production_stop_gate_on_export_and_import()
 
     // 2. Hand-crafted fully-signed protected-class archive ALSO fails closed on import with zero staging!
     let sealed_bytes = b"simulated-mne3-sealed-envelope".to_vec();
-    let sealed_sha256 = sha256(&sealed_bytes);
-    let sealed_sha512 = sha512(&sealed_bytes);
+    let sealed_sha256 = try_sha256(&sealed_bytes)?;
+    let sealed_sha512 = try_sha512(&sealed_bytes)?;
     let sealed_path = format!("objects/sha256/{}", sealed_sha256.to_hex());
     let root_bytes = fixture.root.to_mcj1_bytes()?;
 
@@ -1550,8 +1558,8 @@ fn protected_payload_class_enforces_production_stop_gate_on_export_and_import()
         ManifestEntry {
             path: "trust/root/1.json".to_owned(),
             size: root_bytes.len() as u64,
-            sha256: sha256(&root_bytes),
-            sha512: sha512(&root_bytes),
+            sha256: try_sha256(&root_bytes)?,
+            sha512: try_sha512(&root_bytes)?,
             content_kind: EntryContentKind::TrustRoot,
             extra_fields: BTreeMap::new(),
         },
@@ -1588,8 +1596,8 @@ fn protected_payload_class_enforces_production_stop_gate_on_export_and_import()
         "manifest.json".to_owned(),
         TargetFileDigest {
             size: manifest_bytes.len() as u64,
-            sha256: sha256(&manifest_bytes),
-            sha512: sha512(&manifest_bytes),
+            sha256: try_sha256(&manifest_bytes)?,
+            sha512: try_sha512(&manifest_bytes)?,
         },
     );
     targets_map.insert(
@@ -1614,11 +1622,11 @@ fn protected_payload_class_enforces_production_stop_gate_on_export_and_import()
         expires_at_epoch_secs: EXPIRES_EPOCH,
         targets_version: 1,
         targets_size: targets_bytes.len() as u64,
-        targets_sha256: sha256(&targets_bytes),
-        targets_sha512: sha512(&targets_bytes),
+        targets_sha256: try_sha256(&targets_bytes)?,
+        targets_sha512: try_sha512(&targets_bytes)?,
         manifest_size: manifest_bytes.len() as u64,
-        manifest_sha256: sha256(&manifest_bytes),
-        manifest_sha512: sha512(&manifest_bytes),
+        manifest_sha256: try_sha256(&manifest_bytes)?,
+        manifest_sha512: try_sha512(&manifest_bytes)?,
         critical_extensions: Vec::new(),
     }
     .to_mcj1_bytes()?;
@@ -1628,8 +1636,8 @@ fn protected_payload_class_enforces_production_stop_gate_on_export_and_import()
         expires_at_epoch_secs: EXPIRES_EPOCH,
         snapshot_version: 1,
         snapshot_size: snapshot_bytes.len() as u64,
-        snapshot_sha256: sha256(&snapshot_bytes),
-        snapshot_sha512: sha512(&snapshot_bytes),
+        snapshot_sha256: try_sha256(&snapshot_bytes)?,
+        snapshot_sha512: try_sha512(&snapshot_bytes)?,
         critical_extensions: Vec::new(),
     }
     .to_mcj1_bytes()?;
@@ -1870,7 +1878,7 @@ fn bundle_limits_and_roundtrip_divergences_fail_closed() -> Result<(), Box<dyn s
         Err(BundleError::RoundTripMismatch { .. })
     ));
 
-    let obj_path = format!("objects/sha256/{}", sha256(&[b'A'; 64]).to_hex());
+    let obj_path = format!("objects/sha256/{}", try_sha256(&[b'A'; 64])?.to_hex());
     let mutated_obj = rewrite_archive(&exported.archive_bytes, |map| {
         if let Some(v) = map.get_mut(&obj_path) {
             v[0] = b'B';
@@ -2535,7 +2543,7 @@ fn import_rejects_every_tuf_chain_digest_signature_tenant_and_evidence_violation
     let fix2 = build_fixture(ArtifactClass::PolicyBundle, 2, 2, 2, "imp2")?;
 
     let payload = b"object-payload-for-import-matrix".to_vec();
-    let obj_path = format!("objects/sha256/{}", sha256(&payload).to_hex());
+    let obj_path = format!("objects/sha256/{}", try_sha256(&payload)?.to_hex());
 
     let exported = export_bundle(&ExportRequest {
         bundle_id: "import-matrix-01".to_owned(),
@@ -2652,11 +2660,12 @@ fn import_rejects_every_tuf_chain_digest_signature_tenant_and_evidence_violation
         Err(BundleError::TrustChainInvalid { .. })
     ));
 
+    let wrong_subject_sha256 = try_sha256(b"wrong-subject")?;
     let bad_sig_digest = rewrite_archive(&exported.archive_bytes, |map| {
         if let Some(raw) = map.get(sig_path).cloned()
             && let Ok(mut sig) = DetachedSignatureFile::from_mcj1_bytes(&raw)
         {
-            sig.subject_sha256 = sha256(b"wrong-subject");
+            sig.subject_sha256 = wrong_subject_sha256;
             if let Ok(b) = sig.to_mcj1_bytes() {
                 map.insert(sig_path.to_owned(), b);
             }
@@ -2740,8 +2749,8 @@ fn import_rejects_every_tuf_chain_digest_signature_tenant_and_evidence_violation
     for entry in &mut alt_map_mf.entries {
         if entry.path == "trust/root/2.json" {
             entry.size = alt_root_bytes.len() as u64;
-            entry.sha256 = sha256(&alt_root_bytes);
-            entry.sha512 = sha512(&alt_root_bytes);
+            entry.sha256 = try_sha256(&alt_root_bytes)?;
+            entry.sha512 = try_sha512(&alt_root_bytes)?;
         }
     }
     let alt_mf_bytes = alt_map_mf.to_mcj1_bytes()?;
@@ -2895,7 +2904,7 @@ fn import_rejects_every_tuf_chain_digest_signature_tenant_and_evidence_violation
     let long_root_bytes = long_root.to_mcj1_bytes()?;
     let long_fix = TestBundleFixture {
         root: long_root.clone(),
-        root_sha512: sha512(&long_root_bytes),
+        root_sha512: try_sha512(&long_root_bytes)?,
         signers: fix2
             .signers
             .iter()
@@ -3044,10 +3053,12 @@ fn import_rejects_every_tuf_chain_digest_signature_tenant_and_evidence_violation
                     map.insert(sp_sn, sb_sn);
                     if let Some(traw) = map.get("trust/timestamp.json").cloned()
                         && let Ok(mut ts) = TufTimestampMetadata::from_mcj1_bytes(&traw)
+                        && let Ok(snb_h256) = try_sha256(&snb)
+                        && let Ok(snb_h512) = try_sha512(&snb)
                     {
                         ts.snapshot_size = snb.len() as u64;
-                        ts.snapshot_sha256 = sha256(&snb);
-                        ts.snapshot_sha512 = sha512(&snb);
+                        ts.snapshot_sha256 = snb_h256;
+                        ts.snapshot_sha512 = snb_h512;
                         if let Ok(tb) = ts.to_mcj1_bytes()
                             && let Ok((sp_ts, sb_ts)) = sign_detached_file(
                                 BundleRole::Timestamp,
@@ -3094,10 +3105,12 @@ fn import_rejects_every_tuf_chain_digest_signature_tenant_and_evidence_violation
         }
         if let Some(sraw) = map.get("trust/snapshot.json").cloned()
             && let Ok(mut sn) = TufSnapshotMetadata::from_mcj1_bytes(&sraw)
+            && let Ok(tgb_h256) = try_sha256(&tgb)
+            && let Ok(tgb_h512) = try_sha512(&tgb)
         {
             sn.targets_size = tgb.len() as u64;
-            sn.targets_sha256 = sha256(&tgb);
-            sn.targets_sha512 = sha512(&tgb);
+            sn.targets_sha256 = tgb_h256;
+            sn.targets_sha512 = tgb_h512;
             if let Ok(snb) = sn.to_mcj1_bytes() {
                 if let Ok((sp, sb)) = sign_detached_file(
                     BundleRole::Snapshot,
@@ -3113,10 +3126,12 @@ fn import_rejects_every_tuf_chain_digest_signature_tenant_and_evidence_violation
                 }
                 if let Some(traw) = map.get("trust/timestamp.json").cloned()
                     && let Ok(mut ts) = TufTimestampMetadata::from_mcj1_bytes(&traw)
+                    && let Ok(snb_h256) = try_sha256(&snb)
+                    && let Ok(snb_h512) = try_sha512(&snb)
                 {
                     ts.snapshot_size = snb.len() as u64;
-                    ts.snapshot_sha256 = sha256(&snb);
-                    ts.snapshot_sha512 = sha512(&snb);
+                    ts.snapshot_sha256 = snb_h256;
+                    ts.snapshot_sha512 = snb_h512;
                     if let Ok(tb) = ts.to_mcj1_bytes()
                         && let Ok((sp, sb)) = sign_detached_file(
                             BundleRole::Timestamp,
@@ -3151,12 +3166,13 @@ fn import_rejects_every_tuf_chain_digest_signature_tenant_and_evidence_violation
     ));
 
     // Targets manifest.json digest mismatch -> DigestMismatch.
+    let wrong_manifest_sha256 = try_sha256(b"wrong-manifest")?;
     let tg_bad_mf = rewrite_archive(&exported.archive_bytes, |map| {
         if let Some(raw) = map.get("trust/targets.json").cloned()
             && let Ok(mut tg) = TufTargetsMetadata::from_mcj1_bytes(&raw)
         {
             if let Some(td) = tg.targets.get_mut("manifest.json") {
-                td.sha256 = sha256(b"wrong-manifest");
+                td.sha256 = wrong_manifest_sha256;
             }
             resign_tuf_from_targets(map, &tg);
         }
@@ -3181,12 +3197,13 @@ fn import_rejects_every_tuf_chain_digest_signature_tenant_and_evidence_violation
     ));
 
     // Targets bad object digest -> DigestMismatch.
+    let wrong_obj_sha512 = try_sha512(b"wrong-obj")?;
     let tg_bad_obj = rewrite_archive(&exported.archive_bytes, |map| {
         if let Some(raw) = map.get("trust/targets.json").cloned()
             && let Ok(mut tg) = TufTargetsMetadata::from_mcj1_bytes(&raw)
         {
             if let Some(td) = tg.targets.get_mut(&obj_path) {
-                td.sha512 = sha512(b"wrong-obj");
+                td.sha512 = wrong_obj_sha512;
             }
             resign_tuf_from_targets(map, &tg);
         }
@@ -3197,6 +3214,8 @@ fn import_rejects_every_tuf_chain_digest_signature_tenant_and_evidence_violation
     ));
 
     // Targets declaring extra object missing from archive -> MissingEntry.
+    let extra_x_sha256 = try_sha256(b"x")?;
+    let extra_x_sha512 = try_sha512(b"x")?;
     let tg_extra_obj = rewrite_archive(&exported.archive_bytes, |map| {
         if let Some(raw) = map.get("trust/targets.json").cloned()
             && let Ok(mut tg) = TufTargetsMetadata::from_mcj1_bytes(&raw)
@@ -3205,8 +3224,8 @@ fn import_rejects_every_tuf_chain_digest_signature_tenant_and_evidence_violation
                 format!("objects/sha256/{}", "f".repeat(64)),
                 TargetFileDigest {
                     size: 1,
-                    sha256: sha256(b"x"),
-                    sha512: sha512(b"x"),
+                    sha256: extra_x_sha256,
+                    sha512: extra_x_sha512,
                 },
             );
             resign_tuf_from_targets(map, &tg);
@@ -3218,11 +3237,12 @@ fn import_rejects_every_tuf_chain_digest_signature_tenant_and_evidence_violation
     ));
 
     // Snapshot manifest digest mismatch -> DigestMismatch.
+    let wrong_mf_sha256 = try_sha256(b"wrong-mf")?;
     let snap_bad_mf = rewrite_archive(&exported.archive_bytes, |map| {
         if let Some(sraw) = map.get("trust/snapshot.json").cloned()
             && let Ok(mut sn) = TufSnapshotMetadata::from_mcj1_bytes(&sraw)
         {
-            sn.manifest_sha256 = sha256(b"wrong-mf");
+            sn.manifest_sha256 = wrong_mf_sha256;
             if let Ok(snb) = sn.to_mcj1_bytes() {
                 let sn_s = find_signer(BundleRole::Snapshot);
                 let ts_s = find_signer(BundleRole::Timestamp);
@@ -3240,10 +3260,12 @@ fn import_rejects_every_tuf_chain_digest_signature_tenant_and_evidence_violation
                 }
                 if let Some(traw) = map.get("trust/timestamp.json").cloned()
                     && let Ok(mut ts) = TufTimestampMetadata::from_mcj1_bytes(&traw)
+                    && let Ok(snb_h256) = try_sha256(&snb)
+                    && let Ok(snb_h512) = try_sha512(&snb)
                 {
                     ts.snapshot_size = snb.len() as u64;
-                    ts.snapshot_sha256 = sha256(&snb);
-                    ts.snapshot_sha512 = sha512(&snb);
+                    ts.snapshot_sha256 = snb_h256;
+                    ts.snapshot_sha512 = snb_h512;
                     if let Ok(tb) = ts.to_mcj1_bytes()
                         && let Ok((sp, sb)) = sign_detached_file(
                             BundleRole::Timestamp,
@@ -3519,23 +3541,23 @@ fn import_exact_boundaries_and_single_field_mismatches() -> Result<(), Box<dyn s
         .get_mut(&ArtifactClass::PolicyBundle)
         .ok_or("missing pinned root")?;
     pinned_mut.last_timestamp_version = 1;
-    pinned_mut.last_timestamp_sha512 = Some(sha512(
+    pinned_mut.last_timestamp_sha512 = Some(try_sha512(
         entry_map
             .get("trust/timestamp.json")
             .ok_or("missing timestamp")?,
-    ));
+    )?);
     pinned_mut.last_snapshot_version = 1;
-    pinned_mut.last_snapshot_sha512 = Some(sha512(
+    pinned_mut.last_snapshot_sha512 = Some(try_sha512(
         entry_map
             .get("trust/snapshot.json")
             .ok_or("missing snapshot")?,
-    ));
+    )?);
     pinned_mut.last_targets_version = 1;
-    pinned_mut.last_targets_sha512 = Some(sha512(
+    pinned_mut.last_targets_sha512 = Some(try_sha512(
         entry_map
             .get("trust/targets.json")
             .ok_or("missing targets")?,
-    ));
+    )?);
 
     let mut sink = RecordingSink::default();
     let imported = verify_and_import_bundle(&exported.archive_bytes, &exact_policy, &mut sink)?;
@@ -3545,7 +3567,7 @@ fn import_exact_boundaries_and_single_field_mismatches() -> Result<(), Box<dyn s
 
     // 2. Exact single-object size boundary for TrustRoot, TrustTimestamp, TrustSnapshot,
     //    TrustTargets, and Object (plus +2 bytes rejection on Object).
-    let obj_hex = sha256(&obj_payload).to_hex();
+    let obj_hex = try_sha256(&obj_payload)?.to_hex();
     let obj_path = format!("objects/sha256/{obj_hex}");
     for (entry_path, payload) in [
         ("trust/root/1.json", b"{}".as_slice()),
@@ -3633,7 +3655,7 @@ fn import_exact_boundaries_and_single_field_mismatches() -> Result<(), Box<dyn s
 
     // 4. Manifest entry sha512-only mismatch (sha256 stays valid).
     let mut bad_m = exported_manifest.clone();
-    bad_m.entries[0].sha512 = sha512(b"different-sha512");
+    bad_m.entries[0].sha512 = try_sha512(b"different-sha512")?;
     let bad_m_bytes = bad_m.to_mcj1_bytes()?;
     let arch_bad_m512 =
         replace_archive_entries(&exported.archive_bytes, &[("manifest.json", &bad_m_bytes)])?;
@@ -3651,8 +3673,8 @@ fn import_exact_boundaries_and_single_field_mismatches() -> Result<(), Box<dyn s
     m_v2.entries.push(ManifestEntry {
         path: "trust/root/2.json".to_owned(),
         size: wrong_class_bytes.len() as u64,
-        sha256: sha256(&wrong_class_bytes),
-        sha512: sha512(&wrong_class_bytes),
+        sha256: try_sha256(&wrong_class_bytes)?,
+        sha512: try_sha512(&wrong_class_bytes)?,
         content_kind: EntryContentKind::TrustRoot,
         extra_fields: BTreeMap::new(),
     });
@@ -3680,8 +3702,8 @@ fn import_exact_boundaries_and_single_field_mismatches() -> Result<(), Box<dyn s
     m_v3.entries.push(ManifestEntry {
         path: "trust/root/2.json".to_owned(),
         size: wrong_ver_bytes.len() as u64,
-        sha256: sha256(&wrong_ver_bytes),
-        sha512: sha512(&wrong_ver_bytes),
+        sha256: try_sha256(&wrong_ver_bytes)?,
+        sha512: try_sha512(&wrong_ver_bytes)?,
         content_kind: EntryContentKind::TrustRoot,
         extra_fields: BTreeMap::new(),
     });
@@ -3889,9 +3911,9 @@ fn import_exact_boundaries_and_single_field_mismatches() -> Result<(), Box<dyn s
     for tamper_sha512 in [false, true] {
         let mut ts = ts_orig.clone();
         if tamper_sha512 {
-            ts.snapshot_sha512 = sha512(b"bad-snap-512");
+            ts.snapshot_sha512 = try_sha512(b"bad-snap-512")?;
         } else {
-            ts.snapshot_sha256 = sha256(b"bad-snap-256");
+            ts.snapshot_sha256 = try_sha256(b"bad-snap-256")?;
         }
         let ts_bytes = ts.to_mcj1_bytes()?;
         let (ts_sp, ts_sb) = sign_detached_for_role(
@@ -3920,9 +3942,9 @@ fn import_exact_boundaries_and_single_field_mismatches() -> Result<(), Box<dyn s
     for tamper_sha512 in [false, true] {
         let mut snap = snap_orig.clone();
         if tamper_sha512 {
-            snap.targets_sha512 = sha512(b"bad-tgt-512");
+            snap.targets_sha512 = try_sha512(b"bad-tgt-512")?;
         } else {
-            snap.targets_sha256 = sha256(b"bad-tgt-256");
+            snap.targets_sha256 = try_sha256(b"bad-tgt-256")?;
         }
         let snap_bytes = snap.to_mcj1_bytes()?;
         let (snap_sp, snap_sb) = sign_detached_for_role(
@@ -3934,8 +3956,8 @@ fn import_exact_boundaries_and_single_field_mismatches() -> Result<(), Box<dyn s
         )?;
         let mut ts = ts_orig.clone();
         ts.snapshot_size = snap_bytes.len() as u64;
-        ts.snapshot_sha256 = sha256(&snap_bytes);
-        ts.snapshot_sha512 = sha512(&snap_bytes);
+        ts.snapshot_sha256 = try_sha256(&snap_bytes)?;
+        ts.snapshot_sha512 = try_sha512(&snap_bytes)?;
         let ts_bytes = ts.to_mcj1_bytes()?;
         let (ts_sp, ts_sb) = sign_detached_for_role(
             &fix,
@@ -3969,9 +3991,9 @@ fn import_exact_boundaries_and_single_field_mismatches() -> Result<(), Box<dyn s
             .get_mut(&obj_path)
             .ok_or("missing object target")?;
         if tamper_sha512 {
-            td.sha512 = sha512(b"bad-obj-512");
+            td.sha512 = try_sha512(b"bad-obj-512")?;
         } else {
-            td.sha256 = sha256(b"bad-obj-256");
+            td.sha256 = try_sha256(b"bad-obj-256")?;
         }
         let tgt_bytes = targets.to_mcj1_bytes()?;
         let (tgt_sp, tgt_sb) = sign_detached_for_role(
@@ -3983,8 +4005,8 @@ fn import_exact_boundaries_and_single_field_mismatches() -> Result<(), Box<dyn s
         )?;
         let mut snap = snap_orig.clone();
         snap.targets_size = tgt_bytes.len() as u64;
-        snap.targets_sha256 = sha256(&tgt_bytes);
-        snap.targets_sha512 = sha512(&tgt_bytes);
+        snap.targets_sha256 = try_sha256(&tgt_bytes)?;
+        snap.targets_sha512 = try_sha512(&tgt_bytes)?;
         let snap_bytes = snap.to_mcj1_bytes()?;
         let (snap_sp, snap_sb) = sign_detached_for_role(
             &fix,
@@ -3995,8 +4017,8 @@ fn import_exact_boundaries_and_single_field_mismatches() -> Result<(), Box<dyn s
         )?;
         let mut ts = ts_orig.clone();
         ts.snapshot_size = snap_bytes.len() as u64;
-        ts.snapshot_sha256 = sha256(&snap_bytes);
-        ts.snapshot_sha512 = sha512(&snap_bytes);
+        ts.snapshot_sha256 = try_sha256(&snap_bytes)?;
+        ts.snapshot_sha512 = try_sha512(&snap_bytes)?;
         let ts_bytes = ts.to_mcj1_bytes()?;
         let (ts_sp, ts_sb) = sign_detached_for_role(
             &fix,
@@ -4031,9 +4053,9 @@ fn import_exact_boundaries_and_single_field_mismatches() -> Result<(), Box<dyn s
             .find(|e| e.path == obj_path)
             .ok_or("missing object manifest entry")?;
         if tamper_sha512 {
-            entry.sha512 = sha512(b"bad-manifest-entry-512");
+            entry.sha512 = try_sha512(b"bad-manifest-entry-512")?;
         } else {
-            entry.sha256 = sha256(b"bad-manifest-entry-256");
+            entry.sha256 = try_sha256(b"bad-manifest-entry-256")?;
         }
         let m_bytes = m.to_mcj1_bytes()?;
         let arch =
@@ -4143,7 +4165,7 @@ fn governance_witness_binding_fails_closed_without_verified_selection_or_excepti
         created_at_epoch_secs: NOW_EPOCH,
         crypto_profile: CryptoProfile::HybridDefenseInDepth,
         crypto_profile_epoch: 1,
-        crypto_selection_ref: Some(sha512(b"unverified-profile-selection-record")),
+        crypto_selection_ref: Some(try_sha512(b"unverified-profile-selection-record")?),
         payload_class: PayloadClass::Unprotected,
         root_chain: vec![fix.root.clone()],
         timestamp_version: 1,
@@ -4238,7 +4260,7 @@ fn governance_witness_binding_fails_closed_without_verified_selection_or_excepti
         grant_execution_authority: false,
         preserve_provenance: true,
         signature_envelope: env,
-        exception_ref: Some(sha512(b"unverified-adoption-exception")),
+        exception_ref: Some(try_sha512(b"unverified-adoption-exception")?),
         assurance_label: None,
     });
     assert_eq!(
@@ -4253,7 +4275,7 @@ fn governance_witness_binding_fails_closed_without_verified_selection_or_excepti
     //    VerifiedProfileException witness is supplied.
     for s in &mut fix.signers {
         if s.role == BundleRole::Timestamp {
-            s.exception_ref = Some(sha512(b"unverified-timestamp-exception"));
+            s.exception_ref = Some(try_sha512(b"unverified-timestamp-exception")?);
         }
     }
     let exc_req = ExportRequest {
@@ -4429,7 +4451,7 @@ fn rejects_non_canonical_mcj1_path_mismatches_and_same_version_tuf_equivocation(
         .is_ok()
     );
 
-    let bogus_digest = sha512(b"divergent-tuf-metadata-same-version");
+    let bogus_digest = try_sha512(b"divergent-tuf-metadata-same-version")?;
     // Timestamp equivocation.
     let mut eq_ts = exact_reimport_policy.clone_for_test(&fix, t_alpha.clone(), &crypto);
     if let Some(pin) = eq_ts.pinned_roots.get_mut(&ArtifactClass::PolicyBundle) {
@@ -4865,7 +4887,7 @@ fn multihop_threshold_2_key_reuse_and_historical_signature_integrity()
     // Verify importing the exact same multi-hop archive when pinned at v1, v2, OR v3!
     let make_pin_policy =
         |root: &TufRootMetadata| -> Result<ImportPolicy<'_>, Box<dyn std::error::Error>> {
-            let root_sha512 = sha512(&root.to_mcj1_bytes()?);
+            let root_sha512 = try_sha512(&root.to_mcj1_bytes()?)?;
             let mut pinned_roots = BTreeMap::new();
             pinned_roots.insert(
                 ArtifactClass::TrustUpdate,
@@ -4989,6 +5011,8 @@ fn multihop_threshold_2_key_reuse_and_historical_signature_integrity()
             map.insert("trust/root/1.json".to_owned(), bad_r1_bytes.clone());
             if let Some(mf_bytes) = map.get_mut("manifest.json")
                 && let Ok(mut mf) = BundleManifest::from_mcj1_bytes(mf_bytes)
+                && let Ok(bad_r1_h256) = try_sha256(&bad_r1_bytes)
+                && let Ok(bad_r1_h512) = try_sha512(&bad_r1_bytes)
             {
                 if let Some(entry) = mf
                     .entries
@@ -4996,8 +5020,8 @@ fn multihop_threshold_2_key_reuse_and_historical_signature_integrity()
                     .find(|e| e.path == "trust/root/1.json")
                 {
                     entry.size = bad_r1_bytes.len() as u64;
-                    entry.sha256 = sha256(&bad_r1_bytes);
-                    entry.sha512 = sha512(&bad_r1_bytes);
+                    entry.sha256 = bad_r1_h256;
+                    entry.sha512 = bad_r1_h512;
                 }
                 if let Ok(rewritten) = mf.to_mcj1_bytes() {
                     *mf_bytes = rewritten;
@@ -5095,10 +5119,10 @@ fn multi_hop_trust_floor_and_anchor_checkpoints_enforce_chain_continuity()
     let r1 = build_root(1, 1, "fm-rk-1", rk1_pub.clone());
     let r2 = build_root(2, 2, "fm-rk-2", rk2_pub.clone());
     let r3 = build_root(3, 3, "fm-rk-3", rk3_pub);
-    let d1 = sha512(&r1.to_mcj1_bytes()?);
-    let d2 = sha512(&r2.to_mcj1_bytes()?);
-    let d3 = sha512(&r3.to_mcj1_bytes()?);
-    let wrong_digest = sha512(b"divergent-root-digest");
+    let d1 = try_sha512(&r1.to_mcj1_bytes()?)?;
+    let d2 = try_sha512(&r2.to_mcj1_bytes()?)?;
+    let d3 = try_sha512(&r3.to_mcj1_bytes()?)?;
+    let wrong_digest = try_sha512(b"divergent-root-digest")?;
 
     let mk_signer = |role: BundleRole, key_id: &str, sk: &[SigningComponentKey]| RoleSigningKey {
         role,
@@ -5440,7 +5464,7 @@ fn committed_bundle_record_reexports_losslessly_without_keys_and_enforces_bounds
     let r1 = build_root(1, 1, "re-rk-1", rk1_pub);
     let r2 = build_root(2, 2, "re-rk-2", rk2_pub);
     let r3 = build_root(3, 3, "re-rk-3", rk3_pub);
-    let d1 = sha512(&r1.to_mcj1_bytes()?);
+    let d1 = try_sha512(&r1.to_mcj1_bytes()?)?;
 
     let mk_signer = |role: BundleRole, key_id: &str, sk: Vec<SigningComponentKey>| RoleSigningKey {
         role,
@@ -5629,7 +5653,7 @@ fn committed_bundle_record_reexports_losslessly_without_keys_and_enforces_bounds
     );
 
     let mut bad_sha = committed.clone();
-    bad_sha.manifest_sha512 = sha512(b"wrong-manifest-sha");
+    bad_sha.manifest_sha512 = try_sha512(b"wrong-manifest-sha")?;
     assert_eq!(
         reexport_committed_bundle(&bad_sha, BundleLimits::DEFAULT),
         Err(BundleError::DigestMismatch {
@@ -5758,7 +5782,7 @@ fn committed_bundle_record_reexports_losslessly_without_keys_and_enforces_bounds
     // Undeclared object entry.
     let mut extra_undeclared = committed.clone();
     let stray_data = b"stray-object-data";
-    let stray_path = format!("objects/sha256/{}", sha256(stray_data).to_hex());
+    let stray_path = format!("objects/sha256/{}", try_sha256(stray_data)?.to_hex());
     extra_undeclared
         .objects
         .insert(stray_path, stray_data.to_vec());
@@ -5778,11 +5802,11 @@ fn committed_bundle_record_reexports_losslessly_without_keys_and_enforces_bounds
             .ok_or("missing object manifest entry")?;
         match mode {
             0 => entry.size += 1,
-            1 => entry.sha256 = sha256(b"wrong-sha256"),
-            _ => entry.sha512 = sha512(b"wrong-sha512"),
+            1 => entry.sha256 = try_sha256(b"wrong-sha256")?,
+            _ => entry.sha512 = try_sha512(b"wrong-sha512")?,
         }
         tampered.manifest_bytes = mf.to_mcj1_bytes()?;
-        tampered.manifest_sha512 = sha512(&tampered.manifest_bytes);
+        tampered.manifest_sha512 = try_sha512(&tampered.manifest_bytes)?;
         assert!(matches!(
             reexport_committed_bundle(&tampered, BundleLimits::DEFAULT),
             Err(BundleError::DigestMismatch { path }) if path.starts_with("objects/sha256/")
@@ -6069,7 +6093,7 @@ fn build_threshold_fixture(
         critical_extensions: Vec::new(),
     };
     let root_bytes = root.to_mcj1_bytes()?;
-    let root_sha512 = sha512(&root_bytes);
+    let root_sha512 = try_sha512(&root_bytes)?;
     Ok(TestBundleFixture {
         root,
         root_sha512,
@@ -6504,8 +6528,8 @@ fn strip_root_v1_and_resign_metadata(
     manifest.entries.retain(|e| e.path != "trust/root/1.json");
     let new_manifest_bytes = manifest.to_mcj1_bytes()?;
     let new_manifest_size = u64::try_from(new_manifest_bytes.len())?;
-    let new_manifest_sha256 = sha256(&new_manifest_bytes);
-    let new_manifest_sha512 = sha512(&new_manifest_bytes);
+    let new_manifest_sha256 = try_sha256(&new_manifest_bytes)?;
+    let new_manifest_sha512 = try_sha512(&new_manifest_bytes)?;
     map.insert("manifest.json".to_owned(), new_manifest_bytes.clone());
 
     let targets_bytes_old = map.get("trust/targets.json").cloned().unwrap_or_default();
@@ -6520,8 +6544,8 @@ fn strip_root_v1_and_resign_metadata(
     );
     let new_targets_bytes = targets.to_mcj1_bytes()?;
     let new_targets_size = u64::try_from(new_targets_bytes.len())?;
-    let new_targets_sha256 = sha256(&new_targets_bytes);
-    let new_targets_sha512 = sha512(&new_targets_bytes);
+    let new_targets_sha256 = try_sha256(&new_targets_bytes)?;
+    let new_targets_sha512 = try_sha512(&new_targets_bytes)?;
     map.insert("trust/targets.json".to_owned(), new_targets_bytes.clone());
 
     let snapshot_bytes_old = map.get("trust/snapshot.json").cloned().unwrap_or_default();
@@ -6534,8 +6558,8 @@ fn strip_root_v1_and_resign_metadata(
     snapshot.manifest_sha512 = new_manifest_sha512;
     let new_snapshot_bytes = snapshot.to_mcj1_bytes()?;
     let new_snapshot_size = u64::try_from(new_snapshot_bytes.len())?;
-    let new_snapshot_sha256 = sha256(&new_snapshot_bytes);
-    let new_snapshot_sha512 = sha512(&new_snapshot_bytes);
+    let new_snapshot_sha256 = try_sha256(&new_snapshot_bytes)?;
+    let new_snapshot_sha512 = try_sha512(&new_snapshot_bytes)?;
     map.insert("trust/snapshot.json".to_owned(), new_snapshot_bytes.clone());
 
     let timestamp_bytes_old = map.get("trust/timestamp.json").cloned().unwrap_or_default();
@@ -6684,7 +6708,7 @@ fn initial_local_checkpoint_contradiction_rejected_with_or_without_pinned_root_e
         .local_floor_checkpoint = Some(FloorCheckpoint {
         tenant_id: t_alpha.clone(),
         epoch: 1,
-        state_digest: sha512(b"divergent-local-checkpoint"),
+        state_digest: try_sha512(b"divergent-local-checkpoint")?,
     });
     for archive in [&eq_with_v1.archive_bytes, &eq_omitted_v1] {
         let mut fail_sink = RecordingSink::default();
@@ -6779,7 +6803,7 @@ fn initial_local_checkpoint_contradiction_rejected_with_or_without_pinned_root_e
         .local_floor_checkpoint = Some(FloorCheckpoint {
         tenant_id: t_alpha.clone(),
         epoch: 1,
-        state_digest: sha512(b"divergent-adv-local"),
+        state_digest: try_sha512(b"divergent-adv-local")?,
     });
     for archive in [&adv_with_v1.archive_bytes, &adv_omitted_v1] {
         let mut fail_sink = RecordingSink::default();
@@ -6825,7 +6849,7 @@ fn initial_local_checkpoint_contradiction_rejected_with_or_without_pinned_root_e
         .anchor_floor_checkpoint = Some(FloorCheckpoint {
         tenant_id: t_alpha,
         epoch: 1,
-        state_digest: sha512(b"divergent-anchor-at-v1"),
+        state_digest: try_sha512(b"divergent-anchor-at-v1")?,
     });
     let mut anchor_fail_sink = RecordingSink::default();
     assert_eq!(
@@ -6904,7 +6928,7 @@ fn pinned_crypto_profile_epoch_floor_rejects_genesis_replay_without_caller_polic
         created_at_epoch_secs: NOW_EPOCH,
         crypto_profile: CryptoProfile::HybridDefenseInDepth,
         crypto_profile_epoch: 1,
-        crypto_selection_ref: Some(sha512(b"prof-epoch-one-selection-ref")),
+        crypto_selection_ref: Some(try_sha512(b"prof-epoch-one-selection-ref")?),
         payload_class: PayloadClass::Unprotected,
         root_chain: vec![fix.root.clone()],
         timestamp_version: 1,

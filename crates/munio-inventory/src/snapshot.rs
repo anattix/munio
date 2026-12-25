@@ -8,7 +8,7 @@ use std::fmt;
 use munio_contracts::digest::{DomainTag, Sha256Digest};
 use munio_contracts::ids::{PrincipalId, TenantId};
 use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_SAFE_INT};
-use munio_crypto::digest::{Sha256DomainHasher, sha256};
+use munio_crypto::digest::{Sha256DomainHasher, try_sha256};
 use munio_evidence::EVIDENCE_SCHEMA_VERSION;
 use munio_evidence::base64::decode_standard;
 use munio_evidence::ocsf::{OcsfProjection, project_authenticated_to_ocsf};
@@ -760,7 +760,11 @@ impl InventoryEvidenceSignature {
                 detail: "decoded signature bytes must be non-empty",
             });
         }
-        if sha256(&decoded) != self.digest {
+        let actual_digest = try_sha256(&decoded).map_err(|_| InventoryError::InvalidField {
+            field: "evidence_signature.digest",
+            detail: "decoded signature value exceeds SHA-256 length limit",
+        })?;
+        if actual_digest != self.digest {
             return Err(InventoryError::InvalidField {
                 field: "evidence_signature.digest",
                 detail: "signature digest does not match SHA-256 of decoded value_b64",
@@ -1067,7 +1071,12 @@ fn canonical_software_entries(software: &[SoftwareItem]) -> Result<Vec<String>, 
     entries.sort();
     for pair in entries.windows(2) {
         if pair[0] == pair[1] {
-            let hex = sha256(pair[0].as_bytes()).to_hex();
+            let hex = try_sha256(pair[0].as_bytes())
+                .map_err(|_| InventoryError::InvalidField {
+                    field: "snapshot.snapshot_digest",
+                    detail: "duplicate software item exceeds SHA-256 length limit",
+                })?
+                .to_hex();
             let short = hex.get(..16).unwrap_or(hex.as_str());
             return Err(InventoryError::DuplicateEntity {
                 kind: "software",

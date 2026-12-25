@@ -6,15 +6,16 @@ use super::{
     SourceCharCase, TextHygienePolicy, consume_lifetime_ident_tokens, extract_word_tokens,
     has_technical_compound_code_context, is_lifetime_underscore_run,
     is_ordinary_html_single_letter_tag, is_ordinary_rust_single_letter_lifetime,
-    normalize_decoded_for_hygiene_with_case, sha256_hex, skip_transparent_lifetime_operand,
+    normalize_decoded_for_hygiene_with_case, skip_transparent_lifetime_operand, try_sha256_hex,
     validate_normalized_public_neutrality, validate_public_neutrality_with_policy,
     validate_public_neutrality_with_policy_and_limit,
 };
 
 #[test]
-fn technical_compound_code_context_rejects_assignment_and_parenthetical_punctuation() {
+fn technical_compound_code_context_rejects_assignment_and_parenthetical_punctuation()
+-> Result<(), munio_crypto::digest::DigestError> {
     let synthetic = TextHygienePolicy {
-        lettered_prefix_sha256: BTreeSet::from([sha256_hex(b"channel")]),
+        lettered_prefix_sha256: BTreeSet::from([try_sha256_hex(b"channel")?]),
         technical_compound_exemptions: BTreeSet::from([
             vec!["b".to_owned(), "tree".to_owned(), "set".to_owned()],
             vec!["c".to_owned(), "str".to_owned()],
@@ -317,12 +318,14 @@ fn technical_compound_code_context_rejects_assignment_and_parenthetical_punctuat
             "glued or path-joined technical compound `{glued_or_path}` must fail closed"
         );
     }
+    Ok(())
 }
 
 #[test]
-fn technical_compound_suffix_lookahead_is_gated_and_budgeted() {
+fn technical_compound_suffix_lookahead_is_gated_and_budgeted()
+-> Result<(), munio_crypto::digest::DigestError> {
     let synthetic = TextHygienePolicy {
-        lettered_prefix_sha256: BTreeSet::from([sha256_hex(b"channel")]),
+        lettered_prefix_sha256: BTreeSet::from([try_sha256_hex(b"channel")?]),
         technical_compound_exemptions: BTreeSet::from([vec![
             "b".to_owned(),
             "tree".to_owned(),
@@ -414,12 +417,14 @@ fn technical_compound_suffix_lookahead_is_gated_and_budgeted() {
         Some("hygiene-work-budget-exceeded: lookahead".to_owned()),
         "lookahead exhaustion must fail closed with lookahead budget diagnostic"
     );
+    Ok(())
 }
 
 #[test]
-fn lettered_prefix_angle_separators_and_ordinary_html_single_letter_tags() {
+fn lettered_prefix_angle_separators_and_ordinary_html_single_letter_tags()
+-> Result<(), munio_crypto::digest::DigestError> {
     let synthetic = TextHygienePolicy {
-        lettered_prefix_sha256: BTreeSet::from([sha256_hex(b"channel")]),
+        lettered_prefix_sha256: BTreeSet::from([try_sha256_hex(b"channel")?]),
         technical_compound_exemptions: BTreeSet::from([
             vec!["b".to_owned(), "tree".to_owned(), "set".to_owned()],
             vec!["b".to_owned(), "tree".to_owned(), "map".to_owned()],
@@ -597,15 +602,17 @@ fn lettered_prefix_angle_separators_and_ordinary_html_single_letter_tags() {
         close_memo.budget_error().as_deref(),
         Some("hygiene-work-budget-exceeded: lookahead")
     );
+    Ok(())
 }
 
 #[test]
-fn lettered_prefix_ordinary_rust_lifetimes_and_adversarial_rejections() {
+fn lettered_prefix_ordinary_rust_lifetimes_and_adversarial_rejections()
+-> Result<(), munio_crypto::digest::DigestError> {
     let policy = TextHygienePolicy {
-        lettered_prefix_sha256: BTreeSet::from([sha256_hex(b"channel")]),
+        lettered_prefix_sha256: BTreeSet::from([try_sha256_hex(b"channel")?]),
         numbered_prefix_sha256: BTreeMap::from([
-            (sha256_hex(b"epoch"), 1),
-            (sha256_hex(b"batch"), 2),
+            (try_sha256_hex(b"epoch")?, 1),
+            (try_sha256_hex(b"batch")?, 2),
         ]),
         technical_compound_exemptions: BTreeSet::from([vec![
             "b".to_owned(),
@@ -761,15 +768,17 @@ fn lettered_prefix_ordinary_rust_lifetimes_and_adversarial_rejections() {
         ident_memo.budget_error().as_deref(),
         Some("hygiene-work-budget-exceeded: lookahead")
     );
+    Ok(())
 }
 
 #[test]
-fn lifetime_traversal_bounds_fail_closed_and_preserve_benign_code() {
+fn lifetime_traversal_bounds_fail_closed_and_preserve_benign_code()
+-> Result<(), munio_crypto::digest::DigestError> {
     let policy = TextHygienePolicy {
-        lettered_prefix_sha256: BTreeSet::from([sha256_hex(b"channel")]),
+        lettered_prefix_sha256: BTreeSet::from([try_sha256_hex(b"channel")?]),
         numbered_prefix_sha256: BTreeMap::from([
-            (sha256_hex(b"epoch"), 1),
-            (sha256_hex(b"batch"), 2),
+            (try_sha256_hex(b"epoch")?, 1),
+            (try_sha256_hex(b"batch")?, 2),
         ]),
         technical_compound_exemptions: BTreeSet::from([vec![
             "b".to_owned(),
@@ -1079,4 +1088,5 @@ fn lifetime_traversal_bounds_fail_closed_and_preserve_benign_code() {
             "non-prefix identifier must stay accepted: {benign_non_prefix}"
         );
     }
+    Ok(())
 }

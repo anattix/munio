@@ -1611,7 +1611,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use munio_contracts::digest::Sha512Digest;
-    use munio_crypto::digest::{sha256, sha512};
+    use munio_crypto::digest::{DigestError, try_sha256, try_sha512};
     use munio_crypto::registry::{CryptoProfile, SignatureSuite};
     use munio_crypto::roles::SignatureVerifier;
     use munio_crypto::verify::TrustedComponentKey;
@@ -1638,7 +1638,8 @@ mod tests {
     }
 
     #[test]
-    fn verify_role_threshold_rejects_individual_role_or_key_id_mismatch() {
+    fn verify_role_threshold_rejects_individual_role_or_key_id_mismatch() -> Result<(), DigestError>
+    {
         let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
         let components: Vec<TrustedComponentKey> = suite
             .component_algorithms()
@@ -1681,8 +1682,8 @@ mod tests {
             target_path: "trust/timestamp.json".to_owned(),
             suite,
             domain: BundleRole::Timestamp.expected_domain(),
-            subject_sha256: sha256(subject),
-            subject_sha512: sha512(subject),
+            subject_sha256: try_sha256(subject)?,
+            subject_sha512: try_sha512(subject)?,
             components: Vec::new(),
             exception_ref: None,
             assurance_label: None,
@@ -1746,6 +1747,7 @@ mod tests {
                 detail: "detached signature path/metadata mismatch",
             })
         );
+        Ok(())
     }
 
     struct AcceptAllVerifier;
@@ -1763,7 +1765,8 @@ mod tests {
     }
 
     #[test]
-    fn verify_role_threshold_rejects_aliased_cryptographic_key_identity_bypass() {
+    fn verify_role_threshold_rejects_aliased_cryptographic_key_identity_bypass()
+    -> Result<(), DigestError> {
         let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
         let shared_components: Vec<TrustedComponentKey> = suite
             .component_algorithms()
@@ -1855,8 +1858,8 @@ mod tests {
                     target_path: "trust/timestamp.json".to_owned(),
                     suite,
                     domain: BundleRole::Timestamp.expected_domain(),
-                    subject_sha256: sha256(subject),
-                    subject_sha512: sha512(subject),
+                    subject_sha256: try_sha256(subject)?,
+                    subject_sha512: try_sha512(subject)?,
                     components: sig_components,
                     exception_ref: None,
                     assurance_label: None,
@@ -1875,8 +1878,8 @@ mod tests {
                     target_path: "trust/timestamp.json".to_owned(),
                     suite,
                     domain: BundleRole::Timestamp.expected_domain(),
-                    subject_sha256: sha256(subject),
-                    subject_sha512: sha512(subject),
+                    subject_sha256: try_sha256(subject)?,
+                    subject_sha512: try_sha512(subject)?,
                     components: sig_components_b,
                     exception_ref: None,
                     assurance_label: None,
@@ -1905,6 +1908,7 @@ mod tests {
                 detail: "duplicate cryptographic signer key identity for TUF role",
             })
         );
+        Ok(())
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -1920,9 +1924,9 @@ mod tests {
     }
 
     #[test]
-    fn bind_verified_selection_enforces_exact_digest_bijection() {
-        let d1 = sha512(b"selection-1");
-        let d2 = sha512(b"selection-2");
+    fn bind_verified_selection_enforces_exact_digest_bijection() -> Result<(), DigestError> {
+        let d1 = try_sha512(b"selection-1")?;
+        let d2 = try_sha512(b"selection-2")?;
         let w1 = TestDigestWitness { id: 1, digest: d1 };
 
         assert_eq!(
@@ -1951,13 +1955,15 @@ mod tests {
                 detail: "manifest crypto_selection_ref disagrees with verified profile selection",
             })
         );
+        Ok(())
     }
 
     #[test]
-    fn bind_verified_exception_matches_exact_digest_and_fails_closed_when_missing() {
-        let d1 = sha512(b"exception-1");
-        let d2 = sha512(b"exception-2");
-        let d3 = sha512(b"exception-missing");
+    fn bind_verified_exception_matches_exact_digest_and_fails_closed_when_missing()
+    -> Result<(), DigestError> {
+        let d1 = try_sha512(b"exception-1")?;
+        let d2 = try_sha512(b"exception-2")?;
+        let d3 = try_sha512(b"exception-missing")?;
         let witnesses = [
             TestDigestWitness { id: 1, digest: d1 },
             TestDigestWitness { id: 2, digest: d2 },
@@ -1983,5 +1989,6 @@ mod tests {
                 detail: "signature exception_ref missing matching verified profile exception",
             })
         );
+        Ok(())
     }
 }

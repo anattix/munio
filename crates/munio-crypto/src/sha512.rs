@@ -147,6 +147,7 @@ std::thread_local! {
 }
 
 impl Sha512Hasher {
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn new() -> Self {
         Self::with_max_bytes(MAX_SHA512_BYTES)
@@ -216,10 +217,6 @@ impl Sha512Hasher {
         Ok(())
     }
 
-    pub(crate) fn update(&mut self, data: &[u8]) {
-        let _ = self.try_update(data);
-    }
-
     pub(crate) fn try_finalize_into(mut self, out: &mut [u8; 64]) -> Result<(), DigestError> {
         if self.overflowed {
             return Err(DigestError::InputTooLong);
@@ -255,11 +252,6 @@ impl Sha512Hasher {
         self.try_finalize_into(&mut out)?;
         Ok(out)
     }
-
-    #[must_use]
-    pub(crate) fn finalize(self) -> [u8; 64] {
-        self.try_finalize().unwrap_or([0u8; 64])
-    }
 }
 
 impl Drop for Sha512Hasher {
@@ -275,6 +267,7 @@ pub(crate) struct Sha384Hasher {
 }
 
 impl Sha384Hasher {
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn new() -> Self {
         Self::with_max_bytes(MAX_SHA512_BYTES)
@@ -289,10 +282,6 @@ impl Sha384Hasher {
 
     pub(crate) fn try_update(&mut self, data: &[u8]) -> Result<(), DigestError> {
         self.inner.try_update(data)
-    }
-
-    pub(crate) fn update(&mut self, data: &[u8]) {
-        self.inner.update(data);
     }
 
     pub(crate) fn try_finalize_into(self, out: &mut [u8; 48]) -> Result<(), DigestError> {
@@ -310,11 +299,6 @@ impl Sha384Hasher {
         let mut out = [0u8; 48];
         self.try_finalize_into(&mut out)?;
         Ok(out)
-    }
-
-    #[must_use]
-    pub(crate) fn finalize(self) -> [u8; 48] {
-        self.try_finalize().unwrap_or([0u8; 48])
     }
 }
 
@@ -412,7 +396,7 @@ mod tests {
 
         let mut latched = Sha512Hasher::new();
         latched.overflowed = true;
-        assert_eq!(latched.finalize(), [0u8; 64]);
+        assert_eq!(latched.try_finalize(), Err(DigestError::InputTooLong));
 
         let mut bit_overflow = Sha512Hasher::new();
         bit_overflow.total_bytes = max_bytes + 1;
@@ -436,15 +420,15 @@ mod tests {
     }
 
     #[test]
-    fn sha384_hasher_enforces_length_bounds_and_sentinel_fallback() {
+    fn sha384_hasher_enforces_length_bounds() {
         let mut bounded = Sha384Hasher::with_max_bytes(4);
         assert_eq!(bounded.try_update(b"1234"), Ok(()));
         assert_eq!(bounded.try_update(b"5"), Err(DigestError::InputTooLong));
         assert_eq!(bounded.try_finalize(), Err(DigestError::InputTooLong));
 
         let mut latched = Sha384Hasher::with_max_bytes(2);
-        latched.update(b"abc");
-        assert_eq!(latched.finalize(), [0u8; 48]);
+        assert_eq!(latched.try_update(b"abc"), Err(DigestError::InputTooLong));
+        assert_eq!(latched.try_finalize(), Err(DigestError::InputTooLong));
     }
 
     #[test]

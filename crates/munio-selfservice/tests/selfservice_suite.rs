@@ -6,7 +6,7 @@ use std::error::Error as StdError;
 use munio_contracts::digest::Sha256Digest;
 use munio_contracts::ids::{MunioExitCode, PrincipalId, TenantId};
 use munio_contracts::mcj1::Mcj1Error;
-use munio_crypto::digest::{DigestError, sha256, sha512, try_sha256};
+use munio_crypto::digest::{DigestError, try_sha256, try_sha512};
 use munio_crypto::registry::{
     AssuranceLabel, CryptoPolicyError, CryptoProfile, PolicyDecision, SignatureDomain,
     SignatureSuite, SuiteId,
@@ -113,7 +113,7 @@ impl DeterministicSelfServiceVerifier {
         public_key: &[u8],
         preimage: &[u8],
         context: Option<&[u8]>,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>, DigestError> {
         let mut buf = Vec::new();
         buf.extend_from_slice(algorithm.as_bytes());
         buf.push(0);
@@ -127,7 +127,7 @@ impl DeterministicSelfServiceVerifier {
         }
         buf.push(0);
         buf.extend_from_slice(preimage);
-        sha512(&buf).as_bytes().to_vec()
+        Ok(try_sha512(&buf)?.as_bytes().to_vec())
     }
 }
 
@@ -140,7 +140,8 @@ impl SignatureVerifier for DeterministicSelfServiceVerifier {
         context: Option<&[u8]>,
         signature: &[u8],
     ) -> bool {
-        Self::sign_component(algorithm, public_key, message, context) == signature
+        Self::sign_component(algorithm, public_key, message, context)
+            .is_ok_and(|expected| expected == signature)
     }
 }
 
@@ -162,35 +163,33 @@ fn sign_envelope(
     domain: SignatureDomain,
     payload: Vec<u8>,
     keys: &[TrustedComponentKey],
-) -> CoSignatureEnvelope {
+) -> Result<CoSignatureEnvelope, DigestError> {
     let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
-    let components = keys
-        .iter()
-        .map(|key| {
-            let preimage = encode_signature_preimage(domain, suite, &key.algorithm, &payload)
-                .unwrap_or_default();
-            let ctx = signature_context(domain, &key.algorithm).ok().flatten();
-            let sig = DeterministicSelfServiceVerifier::sign_component(
-                &key.algorithm,
-                &key.public_key,
-                &preimage,
-                ctx,
-            );
-            ComponentSignature {
-                algorithm: key.algorithm.clone(),
-                key_id: key.key_id.clone(),
-                signature: sig,
-            }
-        })
-        .collect();
-    CoSignatureEnvelope {
+    let mut components = Vec::with_capacity(keys.len());
+    for key in keys {
+        let preimage =
+            encode_signature_preimage(domain, suite, &key.algorithm, &payload).unwrap_or_default();
+        let ctx = signature_context(domain, &key.algorithm).ok().flatten();
+        let sig = DeterministicSelfServiceVerifier::sign_component(
+            &key.algorithm,
+            &key.public_key,
+            &preimage,
+            ctx,
+        )?;
+        components.push(ComponentSignature {
+            algorithm: key.algorithm.clone(),
+            key_id: key.key_id.clone(),
+            signature: sig,
+        });
+    }
+    Ok(CoSignatureEnvelope {
         domain,
         suite,
-        subject_sha256: sha256(&payload),
-        subject_sha512: sha512(&payload),
+        subject_sha256: try_sha256(&payload)?,
+        subject_sha512: try_sha512(&payload)?,
         canonical_subject: payload,
         components,
-    }
+    })
 }
 
 fn test_crypto_context(
@@ -218,7 +217,7 @@ fn sign_cache_envelope(
         SelfServiceSignerPurpose::CatalogCachePublisher.signature_domain(),
         payload,
         keys,
-    );
+    )?;
     Ok(SignedOfflineCatalogCacheEnvelope {
         tenant_id: cache.tenant_id().clone(),
         user_id: cache.user_id().clone(),
@@ -291,7 +290,7 @@ fn sign_completion_evidence(
         SelfServiceSignerPurpose::ExecutionCompletionReporter.signature_domain(),
         payload,
         keys,
-    );
+    )?;
     Ok(VerifiedCompletionEvidence::verify(
         CompletionEvidenceSubmission {
             tenant_id: req.tenant_id().clone(),
@@ -340,7 +339,7 @@ fn sign_denial_submission(
         SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
         payload,
         keys,
-    );
+    )?;
     Ok(DenialSubmission {
         tenant_id: req.tenant_id().clone(),
         request_id: req.request_id().to_owned(),
@@ -366,7 +365,7 @@ fn sign_floor_checkpoint_envelope(
         SelfServiceSignerPurpose::CacheCheckpointAuthority.signature_domain(),
         payload,
         keys,
-    );
+    )?;
     Ok(SignedCacheFloorCheckpointEnvelope {
         tenant_id: checkpoint.tenant_id().clone(),
         publisher: checkpoint.publisher().clone(),
@@ -2638,7 +2637,7 @@ fn portal_request_quorum_revocation_and_13_state_lifecycle() -> TestResult {
             SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
             payload,
             keys,
-        );
+        )?;
         Ok(ApprovalSubmission {
             tenant_id: tid,
             request_id: request_id.to_owned(),
@@ -4122,7 +4121,7 @@ fn portal_request_repository_enforces_tenant_isolation_and_queues() -> TestResul
             SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
             bob_payload,
             &keys_bob,
-        ),
+        )?,
     };
     let state_after_bob = repo.update_request(&alice_a.tenant_id, "req-shared-id", |req| {
         req.record_approval(
@@ -4427,7 +4426,7 @@ fn portal_request_invalid_transitions_digest_fields_and_checkpoint_edges() -> Te
             SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
             dummy_payload,
             &keys_approver,
-        ),
+        )?,
     };
     assert_eq!(
         req.record_approval(
@@ -5108,7 +5107,7 @@ fn crypto_purpose_isolation_and_roster_verification() -> TestResult {
             SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
             valid_payload,
             &keys1,
-        ),
+        )?,
     };
     let verified = VerifiedApprovalAttestation::verify(base_sub.clone(), &crypto, &roster)?;
     assert_eq!(verified.tenant_id(), &tenant_a);
@@ -5285,7 +5284,7 @@ fn dispatch_permit_transport_verification_revocation_and_expiry() -> TestResult 
             SelfServiceSignerPurpose::ExecutionDispatchAuthority.signature_domain(),
             payload,
             &keys_auth,
-        ),
+        )?,
     };
 
     let transport_permit = ExecutionDispatchPermit::verify_from_transport(
@@ -5730,7 +5729,7 @@ fn canonical_digest_known_answer_and_per_field_sensitivity() -> TestResult {
                 SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
                 payload,
                 &keys_approver,
-            ),
+            )?,
         },
         &session,
         &item,
@@ -5892,7 +5891,7 @@ fn completion_evidence_verification_and_restart_gating() -> TestResult {
             SelfServiceSignerPurpose::ExecutionCompletionReporter.signature_domain(),
             base_payload,
             &keys_reporter,
-        ),
+        )?,
     };
     let mut bad_req = base_sub.clone();
     bad_req.request_id = String::new();
@@ -5978,7 +5977,7 @@ fn completion_evidence_verification_and_restart_gating() -> TestResult {
                 SelfServiceSignerPurpose::ExecutionCompletionReporter.signature_domain(),
                 payload_b,
                 &keys_reporter_b,
-            ),
+            )?,
         },
         &crypto,
         &signers,
@@ -6029,7 +6028,7 @@ fn completion_evidence_verification_and_restart_gating() -> TestResult {
                     SelfServiceSignerPurpose::ExecutionCompletionReporter.signature_domain(),
                     p,
                     &keys_reporter,
-                ),
+                )?,
             },
             &crypto,
             &signers,
@@ -6218,7 +6217,7 @@ fn mutation_boundary_and_field_isolation_checks() -> TestResult {
                 SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
                 att_payload,
                 &keys_approver,
-            ),
+            )?,
         },
         &session,
         &item,
@@ -6288,7 +6287,7 @@ fn mutation_boundary_and_field_isolation_checks() -> TestResult {
                 SelfServiceSignerPurpose::ExecutionDispatchAuthority.signature_domain(),
                 gen2_payload,
                 &keys_dispatch,
-            ),
+            )?,
         },
         trusted_now(2_010)?,
         &crypto,
@@ -6593,7 +6592,7 @@ fn bound_schedule_restart_and_recovery_drift_fail_closed_and_clamp_permit_expiry
                 SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
                 payload,
                 &keys_approver,
-            ),
+            )?,
         })
     };
 
@@ -6963,7 +6962,7 @@ fn completion_evidence_device_session_binding_and_permit_generation_enforcement(
                     SelfServiceSignerPurpose::ExecutionCompletionReporter.signature_domain(),
                     cross_device_payload,
                     &keys_b,
-                ),
+                )?,
             },
             &crypto,
             &signers,
@@ -7006,7 +7005,7 @@ fn completion_evidence_device_session_binding_and_permit_generation_enforcement(
                 SelfServiceSignerPurpose::ExecutionCompletionReporter.signature_domain(),
                 wrong_dev_payload,
                 &keys_b,
-            ),
+            )?,
         },
         &crypto,
         &signers,
@@ -7051,7 +7050,7 @@ fn completion_evidence_device_session_binding_and_permit_generation_enforcement(
                 SelfServiceSignerPurpose::ExecutionCompletionReporter.signature_domain(),
                 wrong_sess_payload,
                 &keys_a,
-            ),
+            )?,
         },
         &crypto,
         &signers,
@@ -7097,7 +7096,7 @@ fn completion_evidence_device_session_binding_and_permit_generation_enforcement(
                     SelfServiceSignerPurpose::ExecutionCompletionReporter.signature_domain(),
                     p,
                     &keys_a,
-                ),
+                )?,
             },
             &crypto,
             &signers,
@@ -7265,7 +7264,7 @@ fn approver_revocation_revalidation_during_quorum_and_begin_download() -> TestRe
                 SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
                 p,
                 keys,
-            ),
+            )?,
         })
     };
 
@@ -8295,7 +8294,7 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
             SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
             cross_tenant_payload,
             &keys_appb,
-        ),
+        )?,
     };
     assert_eq!(
         r_deny.deny(cross_tenant_deny, trusted_now(1_010)?, &crypto, &signers),
@@ -8380,7 +8379,7 @@ fn lifecycle_transitions_enforce_caller_authorization_and_verified_denials() -> 
                 SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
                 p,
                 &keys_app1,
-            ),
+            )?,
         };
         assert_eq!(
             r_deny.deny(stale_sub, trusted_now(1_010)?, &crypto, &signers),
@@ -8607,7 +8606,7 @@ fn revoked_approver_pruning_allows_quorum_recovery_and_resets_scheduled_state() 
                 SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
                 p,
                 keys,
-            ),
+            )?,
         })
     };
 
@@ -9496,7 +9495,7 @@ fn session_cache_floor_checkpoint_exact_boundaries_and_reclamation() -> TestResu
                 SelfServiceSignerPurpose::CacheCheckpointAuthority.signature_domain(),
                 payload,
                 keys,
-            );
+            )?;
             Ok(VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
                 SignedCacheFloorCheckpointEnvelope {
                     tenant_id: t.clone(),
@@ -10115,7 +10114,7 @@ fn in_place_approval_pruning_preserves_transition_slots_and_digest_audit() -> Te
             SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
             payload,
             &approver_keys,
-        );
+        )?;
         let state = req.record_approval(
             ApprovalSubmission {
                 tenant_id: tenant_a.clone(),
@@ -10200,7 +10199,7 @@ fn in_place_approval_pruning_preserves_transition_slots_and_digest_audit() -> Te
         SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
         payload_extra,
         &extra_keys,
-    );
+    )?;
     let _ = req.record_approval(
         ApprovalSubmission {
             tenant_id: tenant_a.clone(),
@@ -10888,7 +10887,7 @@ fn portal_request_txn_forwards_every_authorized_lifecycle_transition() -> TestRe
                     SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
                     payload_a1,
                     &approver1_keys,
-                ),
+                )?,
             },
             &session,
             &item,
@@ -10944,7 +10943,7 @@ fn portal_request_txn_forwards_every_authorized_lifecycle_transition() -> TestRe
                     SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
                     payload_a2,
                     &approver2_keys,
-                ),
+                )?,
             },
             &session,
             &item,
@@ -11049,7 +11048,7 @@ fn portal_request_txn_forwards_every_authorized_lifecycle_transition() -> TestRe
                 SelfServiceSignerPurpose::ExecutionCompletionReporter.signature_domain(),
                 comp_payload,
                 &runner_keys,
-            ),
+            )?,
         },
         &crypto,
         &signers,
@@ -11174,7 +11173,7 @@ fn portal_request_txn_forwards_every_authorized_lifecycle_transition() -> TestRe
                     SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
                     deny_payload,
                     &approver2_keys,
-                ),
+                )?,
             },
             trusted_now(1_075)?,
             &crypto,
@@ -11415,7 +11414,7 @@ fn hydrate_floor_checkpoint_enforces_max_hydrated_tenants_atomically() -> TestRe
                 SelfServiceSignerPurpose::CacheCheckpointAuthority.signature_domain(),
                 payload0,
                 &cp_keys,
-            ),
+            )?,
         },
         &crypto,
         &signer0,
@@ -11454,7 +11453,7 @@ fn hydrate_floor_checkpoint_enforces_max_hydrated_tenants_atomically() -> TestRe
                     SelfServiceSignerPurpose::CacheCheckpointAuthority.signature_domain(),
                     payload,
                     &cp_keys,
-                ),
+                )?,
             },
             &crypto,
             &signer,
@@ -11495,7 +11494,7 @@ fn hydrate_floor_checkpoint_enforces_max_hydrated_tenants_atomically() -> TestRe
                 SelfServiceSignerPurpose::CacheCheckpointAuthority.signature_domain(),
                 overflow_payload,
                 &cp_keys,
-            ),
+            )?,
         },
         &crypto,
         &overflow_signer,
@@ -11533,7 +11532,7 @@ fn hydrate_floor_checkpoint_enforces_max_hydrated_tenants_atomically() -> TestRe
                 SelfServiceSignerPurpose::CacheCheckpointAuthority.signature_domain(),
                 payload0_gen2,
                 &cp_keys,
-            ),
+            )?,
         },
         &crypto,
         &signer0,
@@ -11834,7 +11833,7 @@ fn pruned_approvals_cannot_be_replayed_after_approver_reenrollment() -> TestResu
                 SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
                 payload,
                 keys,
-            ),
+            )?,
         })
     };
 
@@ -12069,7 +12068,7 @@ fn active_permit_digest_pins_exact_issued_permit_and_clears_on_state_exit() -> T
                 SelfServiceSignerPurpose::ExecutionDispatchAuthority.signature_domain(),
                 alt_payload,
                 &keys_dispatch,
-            ),
+            )?,
         },
         trusted_now(1_025)?,
         &crypto,
@@ -13216,7 +13215,7 @@ fn portal_request_complete_rechecks_live_execution_reporter_enrolment() -> TestR
                 SelfServiceSignerPurpose::ExecutionCompletionReporter.signature_domain(),
                 payload,
                 &keys_reporter,
-            ),
+            )?,
         },
         &crypto,
         &full_signers,
@@ -14485,7 +14484,7 @@ fn repository_insert_enforces_fresh_submission_and_retired_id_tombstones_block_p
                 SelfServiceSignerPurpose::ExecutionCompletionReporter.signature_domain(),
                 payload,
                 &reporter_keys,
-            ),
+            )?,
         },
         &crypto,
         &signers,
@@ -14846,7 +14845,7 @@ fn approval_replay_dedup_keys_canonical_attestation_digest_without_cross_approve
                 SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
                 payload,
                 keys,
-            ),
+            )?,
         })
     };
 
@@ -15034,34 +15033,32 @@ fn policy_decision_is_retained_and_bound_across_all_cryptographic_verification_b
         domain: SignatureDomain,
         payload: Vec<u8>,
         keys: &[TrustedComponentKey],
-    ) -> CoSignatureEnvelope {
-        let components = keys
-            .iter()
-            .map(|key| {
-                let preimage = encode_signature_preimage(domain, suite, &key.algorithm, &payload)
-                    .unwrap_or_default();
-                let ctx = signature_context(domain, &key.algorithm).ok().flatten();
-                let sig = DeterministicSelfServiceVerifier::sign_component(
-                    &key.algorithm,
-                    &key.public_key,
-                    &preimage,
-                    ctx,
-                );
-                ComponentSignature {
-                    algorithm: key.algorithm.clone(),
-                    key_id: key.key_id.clone(),
-                    signature: sig,
-                }
-            })
-            .collect();
-        CoSignatureEnvelope {
+    ) -> Result<CoSignatureEnvelope, DigestError> {
+        let mut components = Vec::with_capacity(keys.len());
+        for key in keys {
+            let preimage = encode_signature_preimage(domain, suite, &key.algorithm, &payload)
+                .unwrap_or_default();
+            let ctx = signature_context(domain, &key.algorithm).ok().flatten();
+            let sig = DeterministicSelfServiceVerifier::sign_component(
+                &key.algorithm,
+                &key.public_key,
+                &preimage,
+                ctx,
+            )?;
+            components.push(ComponentSignature {
+                algorithm: key.algorithm.clone(),
+                key_id: key.key_id.clone(),
+                signature: sig,
+            });
+        }
+        Ok(CoSignatureEnvelope {
             domain,
             suite,
-            subject_sha256: sha256(&payload),
-            subject_sha512: sha512(&payload),
+            subject_sha256: try_sha256(&payload)?,
+            subject_sha512: try_sha512(&payload)?,
             canonical_subject: payload,
             components,
-        }
+        })
     }
 
     let verifier = DeterministicSelfServiceVerifier;
@@ -15199,7 +15196,7 @@ fn policy_decision_is_retained_and_bound_across_all_cryptographic_verification_b
             SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
             att_payload,
             &approver_keys,
-        ),
+        )?,
     };
     let verified_att = VerifiedApprovalAttestation::verify(att_sub.clone(), &crypto, &signers)?;
     assert_eq!(verified_att.policy_decision(), expected_decision);
@@ -15315,7 +15312,7 @@ fn policy_decision_is_retained_and_bound_across_all_cryptographic_verification_b
             SelfServiceSignerPurpose::ExecutionDispatchAuthority.signature_domain(),
             permit_payload,
             &dispatch_keys,
-        ),
+        )?,
     };
     let verified_permit = ExecutionDispatchPermit::verify_from_transport(
         permit_env.clone(),
@@ -15376,7 +15373,7 @@ fn policy_decision_is_retained_and_bound_across_all_cryptographic_verification_b
             SelfServiceSignerPurpose::ExecutionCompletionReporter.signature_domain(),
             comp_payload,
             &reporter_keys,
-        ),
+        )?,
     };
     let verified_comp = VerifiedCompletionEvidence::verify(comp_sub.clone(), &crypto, &signers)?;
     assert_eq!(verified_comp.policy_decision(), expected_decision);
@@ -15427,7 +15424,7 @@ fn policy_decision_is_retained_and_bound_across_all_cryptographic_verification_b
             SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
             deny_payload,
             &approver_keys,
-        ),
+        )?,
     };
     let verified_denial = VerifiedDenialAttestation::verify(deny_sub.clone(), &crypto, &signers)?;
     assert_eq!(verified_denial.policy_decision(), expected_decision);
@@ -15466,7 +15463,7 @@ fn policy_decision_is_retained_and_bound_across_all_cryptographic_verification_b
             SelfServiceSignerPurpose::CatalogCachePublisher.signature_domain(),
             cache_payload,
             &publisher_keys,
-        ),
+        )?,
     };
     let verified_cache = VerifiedOfflineCatalogCache::from_authenticated_snapshot(
         cache_env.clone(),
@@ -15492,7 +15489,7 @@ fn policy_decision_is_retained_and_bound_across_all_cryptographic_verification_b
             SelfServiceSignerPurpose::CacheCheckpointAuthority.signature_domain(),
             cp_payload,
             &cp_keys,
-        ),
+        )?,
     };
     let verified_cp = VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
         cp_env.clone(),
@@ -15827,7 +15824,7 @@ fn session_cache_store_enforces_per_tenant_subquotas_and_global_ceilings_indepen
             SelfServiceSignerPurpose::CacheCheckpointAuthority.signature_domain(),
             b"over".to_vec(),
             &cp_keys_a,
-        ),
+        )?,
     };
     assert_eq!(
         VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(over_env, &crypto, &signers),
@@ -17215,7 +17212,7 @@ fn session_cache_limits_enforces_hard_per_tenant_device_floor_ceiling() -> TestR
                 SelfServiceSignerPurpose::CacheCheckpointAuthority.signature_domain(),
                 payload,
                 &cp_keys,
-            ),
+            )?,
         };
         Ok(VerifiedCacheFloorCheckpoint::from_authenticated_checkpoint(
             wire, &crypto, &signers,
@@ -17374,7 +17371,7 @@ fn portal_request_approval_pruning_overflow_chain_preserves_anti_replay_and_comm
             SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
             payload,
             &keys,
-        );
+        )?;
         let _ = repo.update_request(&tenant_a, "req-ovf-chain", |txn| {
             txn.record_approval(
                 ApprovalSubmission {
@@ -17532,7 +17529,7 @@ fn portal_request_approval_pruning_overflow_chain_preserves_anti_replay_and_comm
                         SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
                         payload,
                         &fresh_keys,
-                    ),
+                    )?,
                 },
                 &session,
                 &item,
@@ -17581,7 +17578,7 @@ fn portal_request_approval_pruning_overflow_chain_preserves_anti_replay_and_comm
                     SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
                     ok_payload,
                     &fresh_keys,
-                ),
+                )?,
             },
             &session,
             &item,
@@ -17886,7 +17883,7 @@ fn portal_request_downloading_expiry_and_denial_deadline_precedence() -> TestRes
                 SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
                 payload,
                 &approver_keys,
-            ),
+            )?,
         })
     };
     assert_eq!(
@@ -18090,7 +18087,7 @@ fn portal_request_repository_enforces_monotonic_trusted_clock_and_dispatch_permi
             SelfServiceSignerPurpose::ExecutionDispatchAuthority.signature_domain(),
             permit_payload,
             &dispatch_keys,
-        ),
+        )?,
     };
     assert_eq!(
         ExecutionDispatchPermit::verify_from_transport(
@@ -18258,7 +18255,7 @@ fn completion_evidence_revalidates_reporter_key_and_crypto_policy_at_apply_time(
                 SelfServiceSignerPurpose::ExecutionCompletionReporter.signature_domain(),
                 payload,
                 &reporter_keys_v1,
-            ),
+            )?,
         },
         &crypto,
         &signers_v1,
@@ -18373,7 +18370,7 @@ fn completion_evidence_revalidates_reporter_key_and_crypto_policy_at_apply_time(
                 SelfServiceSignerPurpose::ExecutionCompletionReporter.signature_domain(),
                 repo_payload,
                 &reporter_keys_v1,
-            ),
+            )?,
         },
         &crypto,
         &signers_v1,
@@ -19166,7 +19163,7 @@ fn request_cancel_exact_expiry_and_typed_transition_evidence() -> TestResult {
                 SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
                 app_payload,
                 &approver_keys,
-            ),
+            )?,
         },
         &session,
         &item,
@@ -19248,7 +19245,7 @@ fn request_cancel_exact_expiry_and_typed_transition_evidence() -> TestResult {
                 SelfServiceSignerPurpose::ExecutionCompletionReporter.signature_domain(),
                 comp_payload,
                 &reporter_keys,
-            ),
+            )?,
         },
         &crypto,
         &signers,
@@ -19400,7 +19397,7 @@ fn prune_revoked_approvals_propagates_non_auth_errors_without_pruning() -> TestR
                 SelfServiceSignerPurpose::IndependentTenantApprover.signature_domain(),
                 payload,
                 &approver_keys,
-            ),
+            )?,
         },
         &session,
         &item,

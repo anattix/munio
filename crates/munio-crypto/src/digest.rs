@@ -41,8 +41,8 @@ impl core::error::Error for DigestError {}
 ///
 /// Feeds the validated NUL-terminated [`DomainTag`] prefix upon initialization and propagates
 /// [`DigestError::InputTooLong`] whenever the cumulative byte count (including the domain tag)
-/// exceeds `(2^64 - 1) / 8` bytes. Overflow latches permanently so callers never observe an
-/// all-zero sentinel digest.
+/// exceeds `(2^64 - 1) / 8` bytes. Overflow latches permanently so subsequent updates and
+/// finalization always fail closed.
 ///
 /// # Debug & Input-Sensitivity Limitations
 ///
@@ -118,8 +118,8 @@ impl Sha256DomainHasher {
 ///
 /// Feeds arbitrary byte slices incrementally without requiring a concatenated intermediate buffer
 /// and propagates [`DigestError::InputTooLong`] whenever the cumulative byte count exceeds
-/// `(2^128 - 1) / 8` bytes. Overflow latches permanently so callers never observe an all-zero
-/// sentinel digest.
+/// `(2^128 - 1) / 8` bytes. Overflow latches permanently so subsequent updates and finalization
+/// always fail closed.
 ///
 /// Internal chaining state and staging buffers are scrubbed on drop using best-effort safe-Rust
 /// zeroization (`fill(0)` + [`core::hint::black_box`]), and [`core::fmt::Debug`] is opaque
@@ -269,7 +269,7 @@ fn try_sha512_domain_parts_with_max_bytes(
 }
 
 /// Compute the SHA-256 digest of `bytes` (FIPS 180-4 algorithm; not CMVP-validated), returning
-/// an error instead of a sentinel digest if `bytes` exceeds the FIPS 180-4 length bound.
+/// an error if `bytes` exceeds the FIPS 180-4 length bound.
 ///
 /// # Errors
 ///
@@ -352,8 +352,7 @@ pub fn try_digest_authz_entities_snapshot(
 }
 
 /// Compute the SHA-512 digest of `bytes` (FIPS 180-4 algorithm; not CMVP-validated), returning
-/// an error instead of a sentinel digest if `bytes` exceeds the FIPS 180-4 128-bit bit-length
-/// bound.
+/// an error if `bytes` exceeds the FIPS 180-4 128-bit bit-length bound.
 ///
 /// # Errors
 ///
@@ -363,8 +362,7 @@ pub fn try_sha512(bytes: &[u8]) -> Result<Sha512Digest, DigestError> {
 }
 
 /// Compute the SHA-384 digest of `bytes` (FIPS 180-4 algorithm; not CMVP-validated), returning
-/// an error instead of a sentinel digest if `bytes` exceeds the FIPS 180-4 128-bit bit-length
-/// bound.
+/// an error if `bytes` exceeds the FIPS 180-4 128-bit bit-length bound.
 ///
 /// # Errors
 ///
@@ -470,49 +468,6 @@ pub fn try_digest_plan_canonical(canonical_bytes: &[u8]) -> Result<Sha512Digest,
     try_sha512_domain(DOMAIN_PLAN_CANONICAL_SHA512_TAG, canonical_bytes)
 }
 
-/// Compute the SHA-256 digest of `bytes` (FIPS 180-4 algorithm; not CMVP-validated).
-///
-/// # Bounded-Use Compatibility Note
-///
-/// This infallible entry point is retained for source compatibility with size-capped in-memory
-/// callers only. If the input length ever exceeds the FIPS 180-4 limit (`(2^64 - 1) / 8` bytes),
-/// finalization falls back to an all-zero sentinel digest rather than reporting an error.
-/// Prefer [`try_sha256`] for new callers and any unrestricted or streaming interface; downstream
-/// caller migration is tracked separately.
-#[must_use]
-pub fn sha256(bytes: &[u8]) -> Sha256Digest {
-    let mut hasher = Sha256Hasher::new();
-    hasher.update(bytes);
-    Sha256Digest::from_bytes(hasher.finalize())
-}
-
-/// Compute the SHA-512 digest of `bytes` (FIPS 180-4 algorithm; not CMVP-validated).
-///
-/// # Bounded-Use Compatibility Note
-///
-/// This infallible entry point is retained for source compatibility with size-capped in-memory
-/// callers. On 64-bit platforms a single in-memory slice cannot reach the FIPS 180-4 SHA-512
-/// ceiling (`(2^128 - 1) / 8` bytes), and the underlying hasher uses checked arithmetic that
-/// falls back to an all-zero sentinel digest only on overflow. Prefer [`try_sha512`] for new
-/// callers and any unrestricted or streaming interface; downstream caller migration is tracked
-/// separately.
-#[must_use]
-pub fn sha512(bytes: &[u8]) -> Sha512Digest {
-    let mut hasher = Sha512Hasher::new();
-    hasher.update(bytes);
-    Sha512Digest::from_bytes(hasher.finalize())
-}
-
-/// Compute the SHA-384 digest of `bytes` (FIPS 180-4 algorithm; not CMVP-validated).
-///
-/// Prefer [`try_sha384`] for new callers and streaming interfaces.
-#[must_use]
-pub fn sha384(bytes: &[u8]) -> Sha384Digest {
-    let mut hasher = Sha384Hasher::new();
-    hasher.update(bytes);
-    Sha384Digest::from_bytes(hasher.finalize())
-}
-
 /// Compute the SHA3-512 digest of `bytes` (FIPS 202 algorithm; not CMVP-validated) and write the
 /// 64-byte result directly into caller-owned storage `out`.
 ///
@@ -533,98 +488,42 @@ pub fn sha3_512(bytes: &[u8]) -> Sha3_512Digest {
     Sha3_512Digest::from_bytes(out)
 }
 
-/// Compute a streaming domain-separated SHA-512 digest over a validated NUL-terminated
-/// [`DomainTag`] without allocating a combined buffer.
-///
-/// # Bounded-Use Compatibility Note
-///
-/// This infallible entry point is retained for source compatibility with size-capped in-memory
-/// callers. On 64-bit platforms two in-memory slices cannot reach the FIPS 180-4 SHA-512 ceiling
-/// (`(2^128 - 1) / 8` bytes), and the underlying hasher uses checked arithmetic that falls back
-/// to an all-zero sentinel digest only on overflow. Prefer [`try_sha512_domain`] for new callers
-/// and any unrestricted or streaming interface; downstream caller migration is tracked separately.
-#[must_use]
-pub fn sha512_domain(domain: DomainTag<'_>, bytes: &[u8]) -> Sha512Digest {
-    let mut hasher = Sha512Hasher::new();
-    hasher.update(domain.as_bytes());
-    hasher.update(bytes);
-    Sha512Digest::from_bytes(hasher.finalize())
-}
-
-/// Compute the domain-separated SHA-512 digest of canonical MCJ-1 plan bytes.
-///
-/// # Bounded-Use Compatibility Note
-///
-/// Retained for source compatibility with size-capped plan payloads; see [`sha512_domain`] and
-/// prefer [`try_digest_plan_canonical`] for new callers.
-#[must_use]
-pub fn digest_plan_canonical(canonical_bytes: &[u8]) -> Sha512Digest {
-    sha512_domain(DOMAIN_PLAN_CANONICAL_SHA512_TAG, canonical_bytes)
-}
-
-/// Compute a streaming domain-separated SHA-256 digest over a validated NUL-terminated
-/// [`DomainTag`] without allocating a combined buffer.
-///
-/// # Bounded-Use Compatibility Note
-///
-/// This infallible entry point is retained for source compatibility with size-capped in-memory
-/// callers only. If the combined domain prefix and payload length ever exceeds the FIPS 180-4
-/// limit (`(2^64 - 1) / 8` bytes), finalization falls back to an all-zero sentinel digest rather
-/// than reporting an error. Prefer [`try_sha256_domain`] for new callers and any unrestricted or
-/// streaming interface; downstream caller migration is tracked separately.
-#[must_use]
-pub fn sha256_domain(domain: DomainTag<'_>, bytes: &[u8]) -> Sha256Digest {
-    let mut hasher = Sha256Hasher::new();
-    hasher.update(domain.as_bytes());
-    hasher.update(bytes);
-    Sha256Digest::from_bytes(hasher.finalize())
-}
-
-/// Compute the domain-separated SHA-256 digest of a content-addressed storage object.
-///
-/// # Bounded-Use Compatibility Note
-///
-/// Retained for source compatibility with size-capped object payloads; see [`sha256_domain`] and
-/// prefer [`try_digest_cas_object`] for new callers.
-#[must_use]
-pub fn digest_cas_object(payload: &[u8]) -> Sha256Digest {
-    sha256_domain(DOMAIN_CAS_OBJECT_SHA256_TAG, payload)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn sha256_matches_nist_fips_180_4_vectors() {
+    fn sha256_matches_nist_fips_180_4_vectors() -> Result<(), DigestError> {
         assert_eq!(
-            sha256(b"").to_hex(),
+            try_sha256(b"")?.to_hex(),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
         assert_eq!(
-            sha256(b"abc").to_hex(),
+            try_sha256(b"abc")?.to_hex(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(
-            sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").to_hex(),
+            try_sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")?.to_hex(),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+        Ok(())
     }
 
     #[test]
-    fn sha512_matches_nist_fips_180_4_vectors() {
+    fn sha512_matches_nist_fips_180_4_vectors() -> Result<(), DigestError> {
         assert_eq!(
-            sha512(b"").to_hex(),
+            try_sha512(b"")?.to_hex(),
             "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
         );
         assert_eq!(
-            sha512(b"abc").to_hex(),
+            try_sha512(b"abc")?.to_hex(),
             "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
         );
         assert_eq!(
-            sha512(b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu").to_hex(),
+            try_sha512(b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")?.to_hex(),
             "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"
         );
+        Ok(())
     }
 
     #[test]
@@ -646,24 +545,24 @@ mod tests {
     }
 
     #[test]
-    fn domain_separated_digests_match_exact_independent_kats() {
+    fn domain_separated_digests_match_exact_independent_kats() -> Result<(), DigestError> {
         assert_eq!(
-            digest_plan_canonical(b"").to_hex(),
+            try_digest_plan_canonical(b"")?.to_hex(),
             "5250a024edc716c4576a4de376b73b349989bb72b6dc2bb94568970e493bb1d149c48ec1329df7e7c8e923bf237e5823db679e666f7a77aaf89128b6abb93831"
         );
         let payload = b"{\"schema_version\":1}";
         assert_eq!(
-            digest_plan_canonical(payload).to_hex(),
+            try_digest_plan_canonical(payload)?.to_hex(),
             "8717b820fdf2bbc0fed0faf98805b43a9915ea68d45307183e0295de4ec71a3e230d8a80835039d90090d5c71230380dacca82dd0cfd71a6b9882c7fb4b157c8"
         );
-        assert_ne!(digest_plan_canonical(payload), sha512(payload));
+        assert_ne!(try_digest_plan_canonical(payload)?, try_sha512(payload)?);
         assert_eq!(
-            sha512_domain(DOMAIN_PLAN_CANONICAL_SHA512_TAG, payload),
-            digest_plan_canonical(payload)
+            try_sha512_domain(DOMAIN_PLAN_CANONICAL_SHA512_TAG, payload)?,
+            try_digest_plan_canonical(payload)?
         );
         assert_eq!(
-            sha256_domain(DOMAIN_CAS_OBJECT_SHA256_TAG, payload),
-            digest_cas_object(payload)
+            try_sha256_domain(DOMAIN_CAS_OBJECT_SHA256_TAG, payload)?,
+            try_digest_cas_object(payload)?
         );
         let mut combined = alloc::vec::Vec::with_capacity(
             DOMAIN_CAS_OBJECT_SHA256_TAG.as_bytes().len() + payload.len(),
@@ -671,20 +570,26 @@ mod tests {
         combined.extend_from_slice(DOMAIN_CAS_OBJECT_SHA256_TAG.as_bytes());
         combined.extend_from_slice(payload);
         assert_eq!(
-            sha256_domain(DOMAIN_CAS_OBJECT_SHA256_TAG, payload),
-            sha256(&combined)
+            try_sha256_domain(DOMAIN_CAS_OBJECT_SHA256_TAG, payload)?,
+            try_sha256(&combined)?
         );
         assert_ne!(
-            sha256_domain(DOMAIN_CAS_OBJECT_SHA256_TAG, payload),
-            sha256(payload)
+            try_sha256_domain(DOMAIN_CAS_OBJECT_SHA256_TAG, payload)?,
+            try_sha256(payload)?
         );
         let tag_a = DomainTag::new(b"munio:test:a:sha256:v1\0");
         let tag_b = DomainTag::new(b"munio:test:b:sha256:v1\0");
         assert!(tag_a.is_ok());
         assert!(tag_b.is_ok());
         if let (Ok(a), Ok(b)) = (tag_a, tag_b) {
-            assert_ne!(sha256_domain(a, payload), sha256_domain(b, payload));
-            assert_ne!(sha512_domain(a, payload), sha512_domain(b, payload));
+            assert_ne!(
+                try_sha256_domain(a, payload)?,
+                try_sha256_domain(b, payload)?
+            );
+            assert_ne!(
+                try_sha512_domain(a, payload)?,
+                try_sha512_domain(b, payload)?
+            );
         }
         assert_eq!(
             DomainTag::new(b"munio:test:unterminated"),
@@ -696,57 +601,58 @@ mod tests {
         );
 
         assert_eq!(
-            digest_cas_object(b"").to_hex(),
+            try_digest_cas_object(b"")?.to_hex(),
             "607bf03f48054224b037ab4ad40dfee7d603576ffba07e50e94c87a843cad2d9"
         );
         assert_eq!(
-            digest_cas_object(b"hello").to_hex(),
+            try_digest_cas_object(b"hello")?.to_hex(),
             "c3ac29c9ae9d7b2be464ea2767ade435b66e56bc27233607db7bc34158912138"
         );
-        assert_ne!(digest_cas_object(payload), sha256(payload));
+        assert_ne!(try_digest_cas_object(payload)?, try_sha256(payload)?);
+        Ok(())
     }
 
     #[test]
-    fn padding_and_rate_boundary_lengths_match_independent_kats() {
+    fn padding_and_rate_boundary_lengths_match_independent_kats() -> Result<(), DigestError> {
         assert_eq!(
-            sha256(&[b'a'; 55]).to_hex(),
+            try_sha256(&[b'a'; 55])?.to_hex(),
             "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
         );
         assert_eq!(
-            sha256(&[b'a'; 56]).to_hex(),
+            try_sha256(&[b'a'; 56])?.to_hex(),
             "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
         );
         assert_eq!(
-            sha256(&[b'a'; 63]).to_hex(),
+            try_sha256(&[b'a'; 63])?.to_hex(),
             "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"
         );
         assert_eq!(
-            sha256(&[b'a'; 64]).to_hex(),
+            try_sha256(&[b'a'; 64])?.to_hex(),
             "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
         );
         assert_eq!(
-            sha256(&[b'a'; 65]).to_hex(),
+            try_sha256(&[b'a'; 65])?.to_hex(),
             "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0"
         );
 
         assert_eq!(
-            sha512(&[b'b'; 111]).to_hex(),
+            try_sha512(&[b'b'; 111])?.to_hex(),
             "419c4a5a61a60515b115bc4c67f412b9d5e3a9b044451cccf91fd9cf917ff1488c05942ea6598d2fc40183befd85786cff8ac0bcd5fd7fff666968a198f22e21"
         );
         assert_eq!(
-            sha512(&[b'b'; 112]).to_hex(),
+            try_sha512(&[b'b'; 112])?.to_hex(),
             "fd29e3caf85c0e469f0f157a3d8dad942e776c4cf8fcd1e10fc5592af6024ade7e2c163a127cee9f6053311cae50c40d682260c8f1d4d2b63608a55a66e44f1d"
         );
         assert_eq!(
-            sha512(&[b'b'; 127]).to_hex(),
+            try_sha512(&[b'b'; 127])?.to_hex(),
             "1fb5054735807a95088312066bdd2acec2eb8f65454bf77873cdf93998f79c75fc0f229ab4a8ffe0bfd5310a3357272adcecb378d1f310ee43ed4a0634c6e5b8"
         );
         assert_eq!(
-            sha512(&[b'b'; 128]).to_hex(),
+            try_sha512(&[b'b'; 128])?.to_hex(),
             "fef679bea370b59c774dc497fa4435b9bd0e1d7f54dc24b4d0a55c16190d6e17da48c744ce7475b13565f533aab813430258db6734fb6acabc8549f9c35a7d1a"
         );
         assert_eq!(
-            sha512(&[b'b'; 129]).to_hex(),
+            try_sha512(&[b'b'; 129])?.to_hex(),
             "f2614faf8a38a9f4a8724556fb3757459e1e8a4780edb8cd071b5c57177019225fb06a530b88d0ab3639a62bf9b8e80bbe127cb23ce7e836c10cf8dbada192d5"
         );
 
@@ -762,59 +668,68 @@ mod tests {
             sha3_512(&[b'c'; 73]).to_hex(),
             "4f79776137117fd4dfbf65adbb1249af2309351f187193ece1f2ab6fe803597556a35d148debf1d303942fdfc0d06e157051cd10b5322ca2f11e8e42f1d9906b"
         );
+        Ok(())
     }
 
     #[test]
-    fn streaming_multi_chunk_and_empty_updates_match_single_shot() {
+    fn streaming_multi_chunk_and_empty_updates_match_single_shot() -> Result<(), DigestError> {
         let data = b"0123456789abcdef".repeat(20);
         for chunk_size in [1usize, 7, 13, 64, 72, 128] {
             let mut h256 = Sha256Hasher::new();
             let mut h512 = Sha512Hasher::new();
             let mut h3 = Sha3_512Hasher::new();
-            h256.update(b"");
-            h512.update(b"");
+            h256.try_update(b"")?;
+            h512.try_update(b"")?;
             h3.update(b"");
             for chunk in data.chunks(chunk_size) {
-                h256.update(chunk);
-                h256.update(b"");
-                h512.update(chunk);
-                h512.update(b"");
+                h256.try_update(chunk)?;
+                h256.try_update(b"")?;
+                h512.try_update(chunk)?;
+                h512.try_update(b"")?;
                 h3.update(chunk);
                 h3.update(b"");
             }
-            assert_eq!(Sha256Digest::from_bytes(h256.finalize()), sha256(&data));
-            assert_eq!(Sha512Digest::from_bytes(h512.finalize()), sha512(&data));
+            assert_eq!(
+                Sha256Digest::from_bytes(h256.try_finalize()?),
+                try_sha256(&data)?
+            );
+            assert_eq!(
+                Sha512Digest::from_bytes(h512.try_finalize()?),
+                try_sha512(&data)?
+            );
             assert_eq!(Sha3_512Digest::from_bytes(h3.finalize()), sha3_512(&data));
         }
+        Ok(())
     }
 
     #[test]
-    fn nist_cavp_one_million_a_long_message_vectors() {
+    fn nist_cavp_one_million_a_long_message_vectors() -> Result<(), DigestError> {
         let chunk = [b'a'; 1000];
         let mut h256 = Sha256Hasher::new();
         let mut h512 = Sha512Hasher::new();
         let mut h3 = Sha3_512Hasher::new();
         for _ in 0..1000 {
-            h256.update(&chunk);
-            h512.update(&chunk);
+            h256.try_update(&chunk)?;
+            h512.try_update(&chunk)?;
             h3.update(&chunk);
         }
         assert_eq!(
-            Sha256Digest::from_bytes(h256.finalize()).to_hex(),
+            Sha256Digest::from_bytes(h256.try_finalize()?).to_hex(),
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
         assert_eq!(
-            Sha512Digest::from_bytes(h512.finalize()).to_hex(),
+            Sha512Digest::from_bytes(h512.try_finalize()?).to_hex(),
             "e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973ebde0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b"
         );
         assert_eq!(
             Sha3_512Digest::from_bytes(h3.finalize()).to_hex(),
             "3c3a876da14034ab60627c077bb98f7e120a2a5370212dffb3385a18d4f38859ed311d0a9d5141ce9cc5c66ee689b266a8aa18ace8282a0e0db596c90b0a7b87"
         );
+        Ok(())
     }
 
     #[test]
-    fn boundary_length_byte_vectors_match_reference_digests() {
+    fn boundary_length_byte_vectors_match_reference_digests() -> Result<(), DigestError> {
         // Cross-check SHA-256 (64-byte block, 55/56 padding split),
         // SHA-512 (128-byte block, 111/112 padding split), and
         // SHA3-512 (72-byte Keccak rate) across every block/rate boundary.
@@ -915,27 +830,28 @@ mod tests {
             let msg: alloc::vec::Vec<u8> = (0..len)
                 .map(|i| u8::try_from((i * 37 + 13) & 0xff).unwrap_or(0))
                 .collect();
-            assert_eq!(sha256(&msg).to_hex(), expected_256, "sha256 len={len}");
-            assert_eq!(sha512(&msg).to_hex(), expected_512, "sha512 len={len}");
+            assert_eq!(try_sha256(&msg)?.to_hex(), expected_256, "sha256 len={len}");
+            assert_eq!(try_sha512(&msg)?.to_hex(), expected_512, "sha512 len={len}");
             assert_eq!(
                 sha3_512(&msg).to_hex(),
                 expected_3_512,
                 "sha3_512 len={len}"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn chained_1000_round_regression_vectors() {
+    fn chained_1000_round_regression_vectors() -> Result<(), DigestError> {
         // SHA-256 1000-round chained regression vector.
-        let seed256 = *sha256(b"munio-cavp-monte-carlo-seed").as_bytes();
+        let seed256 = *try_sha256(b"munio-cavp-monte-carlo-seed")?.as_bytes();
         let mut md256 = [seed256, seed256, seed256];
         for _ in 0..1000 {
             let mut h = Sha256Hasher::new();
-            h.update(&md256[0]);
-            h.update(&md256[1]);
-            h.update(&md256[2]);
-            let nxt = h.finalize();
+            h.try_update(&md256[0])?;
+            h.try_update(&md256[1])?;
+            h.try_update(&md256[2])?;
+            let nxt = h.try_finalize()?;
             md256 = [md256[1], md256[2], nxt];
         }
         assert_eq!(
@@ -944,14 +860,14 @@ mod tests {
         );
 
         // SHA-512 1000-round chained regression vector.
-        let seed512 = *sha512(b"munio-cavp-monte-carlo-seed").as_bytes();
+        let seed512 = *try_sha512(b"munio-cavp-monte-carlo-seed")?.as_bytes();
         let mut md512 = [seed512, seed512, seed512];
         for _ in 0..1000 {
             let mut h = Sha512Hasher::new();
-            h.update(&md512[0]);
-            h.update(&md512[1]);
-            h.update(&md512[2]);
-            let nxt = h.finalize();
+            h.try_update(&md512[0])?;
+            h.try_update(&md512[1])?;
+            h.try_update(&md512[2])?;
+            let nxt = h.try_finalize()?;
             md512 = [md512[1], md512[2], nxt];
         }
         assert_eq!(
@@ -968,10 +884,11 @@ mod tests {
             Sha3_512Digest::from_bytes(md3).to_hex(),
             "cbcf58320c99ab244964ca4f93ebc99515f0cd4b7413962e7d0edf57a1d96c71c9a752be85eb1bda7d4ea0ec0eeb776c1e2170255ee1e042953545aa46abe8f4"
         );
+        Ok(())
     }
 
     #[test]
-    fn shavs_and_sha3vs_procedure_multi_checkpoint_regression_vectors() {
+    fn shavs_and_sha3vs_procedure_multi_checkpoint_regression_vectors() -> Result<(), DigestError> {
         // Two consecutive 1000-iteration SHAVS §6.4 procedure regression checkpoints for SHA-256
         // (self-seeded, cross-verified against FIPS 180-4 reference implementations).
         let mut seed256: [u8; 32] = [
@@ -987,10 +904,10 @@ mod tests {
             let mut md = [seed256, seed256, seed256];
             for _ in 0..1000 {
                 let mut h = Sha256Hasher::new();
-                h.update(&md[0]);
-                h.update(&md[1]);
-                h.update(&md[2]);
-                let nxt = h.finalize();
+                h.try_update(&md[0])?;
+                h.try_update(&md[1])?;
+                h.try_update(&md[2])?;
+                let nxt = h.try_finalize()?;
                 md = [md[1], md[2], nxt];
             }
             seed256 = md[2];
@@ -1011,10 +928,10 @@ mod tests {
             let mut md = [seed512, seed512, seed512];
             for _ in 0..1000 {
                 let mut h = Sha512Hasher::new();
-                h.update(&md[0]);
-                h.update(&md[1]);
-                h.update(&md[2]);
-                let nxt = h.finalize();
+                h.try_update(&md[0])?;
+                h.try_update(&md[1])?;
+                h.try_update(&md[2])?;
+                let nxt = h.try_finalize()?;
                 md = [md[1], md[2], nxt];
             }
             seed512 = md[2];
@@ -1039,10 +956,12 @@ mod tests {
             seed3 = md;
             assert_eq!(Sha3_512Digest::from_bytes(seed3).to_hex(), expected);
         }
+        Ok(())
     }
 
     #[test]
-    fn independent_hashlib_differential_corpus_and_streaming_boundaries() {
+    fn independent_hashlib_differential_corpus_and_streaming_boundaries() -> Result<(), DigestError>
+    {
         fn xorshift64star_bytes(len: usize) -> alloc::vec::Vec<u8> {
             let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
             let mut out = alloc::vec::Vec::with_capacity(len);
@@ -1231,9 +1150,9 @@ mod tests {
 
         for &(len, expected_256, expected_384, expected_512, expected_3_512) in corpus {
             let msg = xorshift64star_bytes(len);
-            assert_eq!(sha256(&msg).to_hex(), expected_256, "sha256 len={len}");
-            assert_eq!(sha384(&msg).to_hex(), expected_384, "sha384 len={len}");
-            assert_eq!(sha512(&msg).to_hex(), expected_512, "sha512 len={len}");
+            assert_eq!(try_sha256(&msg)?.to_hex(), expected_256, "sha256 len={len}");
+            assert_eq!(try_sha384(&msg)?.to_hex(), expected_384, "sha384 len={len}");
+            assert_eq!(try_sha512(&msg)?.to_hex(), expected_512, "sha512 len={len}");
             assert_eq!(
                 sha3_512(&msg).to_hex(),
                 expected_3_512,
@@ -1246,24 +1165,22 @@ mod tests {
                 let mut h3 = Sha3_512Hasher::new();
                 let chunks: alloc::vec::Vec<&[u8]> = msg.chunks(chunk_size).collect();
                 for chunk in &chunks {
-                    h256.update(chunk);
-                    h512.update(chunk);
+                    h256.try_update(chunk)?;
+                    h512.try_update(chunk)?;
                     h3.update(chunk);
                 }
                 assert_eq!(
-                    Sha256Digest::from_bytes(h256.finalize()).to_hex(),
+                    Sha256Digest::from_bytes(h256.try_finalize()?).to_hex(),
                     expected_256,
                     "streaming sha256 len={len} chunk={chunk_size}"
                 );
                 assert_eq!(
-                    try_sha384_parts(&chunks)
-                        .map(|d| d.to_hex())
-                        .unwrap_or_default(),
+                    try_sha384_parts(&chunks)?.to_hex(),
                     expected_384,
                     "streaming sha384 len={len} chunk={chunk_size}"
                 );
                 assert_eq!(
-                    Sha512Digest::from_bytes(h512.finalize()).to_hex(),
+                    Sha512Digest::from_bytes(h512.try_finalize()?).to_hex(),
                     expected_512,
                     "streaming sha512 len={len} chunk={chunk_size}"
                 );
@@ -1274,90 +1191,79 @@ mod tests {
                 );
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn checked_digest_helpers_match_kats_and_reject_length_overflow_without_sentinel() {
+    fn checked_digest_helpers_match_kats_and_reject_length_overflow_without_sentinel()
+    -> Result<(), DigestError> {
         let payload = b"{\"schema_version\":1}";
-        assert_eq!(try_sha256(b""), Ok(sha256(b"")));
-        assert_eq!(try_sha256(b"abc"), Ok(sha256(b"abc")));
         assert_eq!(
-            try_sha256_domain(DOMAIN_CAS_OBJECT_SHA256_TAG, payload),
-            Ok(sha256_domain(DOMAIN_CAS_OBJECT_SHA256_TAG, payload))
+            try_sha256(b"")?.to_hex(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
         assert_eq!(
-            try_digest_cas_object(payload),
-            Ok(digest_cas_object(payload))
+            try_sha256(b"abc")?.to_hex(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            try_sha256_domain(DOMAIN_CAS_OBJECT_SHA256_TAG, payload)?,
+            try_digest_cas_object(payload)?
         );
         // Independently precomputed fixed known-answer vectors for every authorization digest domain.
         assert_eq!(
-            try_digest_authz_input(b"").map(|d| d.to_hex()),
-            Ok(alloc::string::String::from(
-                "8d0b2d9a24894e585685206e5c22d7fc500dcffc8e3f7780b58f6a8a7d7e818c"
-            ))
+            try_digest_authz_input(b"")?.to_hex(),
+            "8d0b2d9a24894e585685206e5c22d7fc500dcffc8e3f7780b58f6a8a7d7e818c"
         );
         assert_eq!(
-            try_digest_authz_input(b"abc").map(|d| d.to_hex()),
-            Ok(alloc::string::String::from(
-                "2ae1c4aaab947496ca1295982acca44970081febd5631fc5fda65d86e1f213e3"
-            ))
+            try_digest_authz_input(b"abc")?.to_hex(),
+            "2ae1c4aaab947496ca1295982acca44970081febd5631fc5fda65d86e1f213e3"
         );
         assert_eq!(
-            try_digest_authz_policy_snapshot(b"").map(|d| d.to_hex()),
-            Ok(alloc::string::String::from(
-                "66f80dc8deb5799f775312fc830c8670935daf9aa3f403869a61356552cd6b1f"
-            ))
+            try_digest_authz_policy_snapshot(b"")?.to_hex(),
+            "66f80dc8deb5799f775312fc830c8670935daf9aa3f403869a61356552cd6b1f"
         );
         assert_eq!(
-            try_digest_authz_policy_snapshot(b"abc").map(|d| d.to_hex()),
-            Ok(alloc::string::String::from(
-                "383d16d1002c35a5ddd68c5fa9797a3db5d9965c9ab76670707b0eda646e683f"
-            ))
+            try_digest_authz_policy_snapshot(b"abc")?.to_hex(),
+            "383d16d1002c35a5ddd68c5fa9797a3db5d9965c9ab76670707b0eda646e683f"
         );
         assert_eq!(
-            try_digest_authz_schema_snapshot(b"").map(|d| d.to_hex()),
-            Ok(alloc::string::String::from(
-                "4e107bcf97953c734de1156563e5271b6d8df6e050384bde87182c8527e2c6b2"
-            ))
+            try_digest_authz_schema_snapshot(b"")?.to_hex(),
+            "4e107bcf97953c734de1156563e5271b6d8df6e050384bde87182c8527e2c6b2"
         );
         assert_eq!(
-            try_digest_authz_schema_snapshot(b"abc").map(|d| d.to_hex()),
-            Ok(alloc::string::String::from(
-                "ac3fe843d8ebe055134f79940ed811541fbead1e65b74cccd5b19a11e19bf4f5"
-            ))
+            try_digest_authz_schema_snapshot(b"abc")?.to_hex(),
+            "ac3fe843d8ebe055134f79940ed811541fbead1e65b74cccd5b19a11e19bf4f5"
         );
         assert_eq!(
-            try_digest_authz_entities_snapshot(b"").map(|d| d.to_hex()),
-            Ok(alloc::string::String::from(
-                "e5c8622b09071e78c82dc55d533986fbb2ac2f7fb83cd3d2f99861034639560c"
-            ))
+            try_digest_authz_entities_snapshot(b"")?.to_hex(),
+            "e5c8622b09071e78c82dc55d533986fbb2ac2f7fb83cd3d2f99861034639560c"
         );
         assert_eq!(
-            try_digest_authz_entities_snapshot(b"abc").map(|d| d.to_hex()),
-            Ok(alloc::string::String::from(
-                "498966b08a31dc065209826cf2a2212db5bde5c4f97f862eaef709fb3552cd8d"
-            ))
+            try_digest_authz_entities_snapshot(b"abc")?.to_hex(),
+            "498966b08a31dc065209826cf2a2212db5bde5c4f97f862eaef709fb3552cd8d"
         );
 
-        let authz_input_d = try_digest_authz_input(payload);
-        let authz_policy_d = try_digest_authz_policy_snapshot(payload);
-        let authz_schema_d = try_digest_authz_schema_snapshot(payload);
-        let authz_entities_d = try_digest_authz_entities_snapshot(payload);
+        let authz_input_d = try_digest_authz_input(payload)?;
+        let authz_policy_d = try_digest_authz_policy_snapshot(payload)?;
+        let authz_schema_d = try_digest_authz_schema_snapshot(payload)?;
+        let authz_entities_d = try_digest_authz_entities_snapshot(payload)?;
+        let plain_sha256_payload = try_sha256(payload)?;
         assert_eq!(
             authz_input_d,
-            try_sha256_domain(DOMAIN_AUTHZ_INPUT_SHA256_TAG, payload)
+            try_sha256_domain(DOMAIN_AUTHZ_INPUT_SHA256_TAG, payload)?
         );
         assert_eq!(
             authz_policy_d,
-            try_sha256_domain(DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256_TAG, payload)
+            try_sha256_domain(DOMAIN_AUTHZ_POLICY_SNAPSHOT_SHA256_TAG, payload)?
         );
         assert_eq!(
             authz_schema_d,
-            try_sha256_domain(DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG, payload)
+            try_sha256_domain(DOMAIN_AUTHZ_SCHEMA_SNAPSHOT_SHA256_TAG, payload)?
         );
         assert_eq!(
             authz_entities_d,
-            try_sha256_domain(DOMAIN_AUTHZ_ENTITIES_SNAPSHOT_SHA256_TAG, payload)
+            try_sha256_domain(DOMAIN_AUTHZ_ENTITIES_SNAPSHOT_SHA256_TAG, payload)?
         );
         assert_ne!(authz_input_d, authz_policy_d);
         assert_ne!(authz_input_d, authz_schema_d);
@@ -1365,19 +1271,21 @@ mod tests {
         assert_ne!(authz_policy_d, authz_schema_d);
         assert_ne!(authz_policy_d, authz_entities_d);
         assert_ne!(authz_schema_d, authz_entities_d);
-        assert_ne!(authz_input_d, Ok(sha256(payload)));
-        assert_ne!(authz_policy_d, Ok(sha256(payload)));
-        assert_ne!(authz_schema_d, Ok(sha256(payload)));
-        assert_ne!(authz_entities_d, Ok(sha256(payload)));
-        assert_eq!(try_sha512(b""), Ok(sha512(b"")));
-        assert_eq!(try_sha512(b"abc"), Ok(sha512(b"abc")));
+        assert_ne!(authz_input_d, plain_sha256_payload);
+        assert_ne!(authz_policy_d, plain_sha256_payload);
+        assert_ne!(authz_schema_d, plain_sha256_payload);
+        assert_ne!(authz_entities_d, plain_sha256_payload);
         assert_eq!(
-            try_sha512_domain(DOMAIN_PLAN_CANONICAL_SHA512_TAG, payload),
-            Ok(sha512_domain(DOMAIN_PLAN_CANONICAL_SHA512_TAG, payload))
+            try_sha512(b"")?.to_hex(),
+            "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
         );
         assert_eq!(
-            try_digest_plan_canonical(payload),
-            Ok(digest_plan_canonical(payload))
+            try_sha512(b"abc")?.to_hex(),
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        );
+        assert_eq!(
+            try_sha512_domain(DOMAIN_PLAN_CANONICAL_SHA512_TAG, payload)?,
+            try_digest_plan_canonical(payload)?
         );
 
         assert_eq!(
@@ -1386,7 +1294,7 @@ mod tests {
         );
 
         // Controllable length boundary tests for SHA-256 (plain and domain-separated).
-        assert_eq!(try_sha256_with_max_bytes(b"abc", 3), Ok(sha256(b"abc")));
+        assert_eq!(try_sha256_with_max_bytes(b"abc", 3)?, try_sha256(b"abc")?);
         let sha256_overflow = try_sha256_with_max_bytes(b"abc", 2);
         assert_eq!(sha256_overflow, Err(DigestError::InputTooLong));
         assert_ne!(sha256_overflow, Ok(Sha256Digest::from_bytes([0u8; 32])));
@@ -1398,8 +1306,8 @@ mod tests {
                 DOMAIN_CAS_OBJECT_SHA256_TAG,
                 payload,
                 cas_combined_len,
-            ),
-            Ok(digest_cas_object(payload))
+            )?,
+            try_digest_cas_object(payload)?
         );
         // Domain-prefix bytes count toward the bound (payload alone fits, combined overflows).
         assert_eq!(
@@ -1421,7 +1329,7 @@ mod tests {
         );
 
         // Controllable length boundary tests for SHA-512 (plain and domain-separated).
-        assert_eq!(try_sha512_with_max_bytes(b"abc", 3), Ok(sha512(b"abc")));
+        assert_eq!(try_sha512_with_max_bytes(b"abc", 3)?, try_sha512(b"abc")?);
         let sha512_overflow = try_sha512_with_max_bytes(b"abc", 2);
         assert_eq!(sha512_overflow, Err(DigestError::InputTooLong));
         assert_ne!(sha512_overflow, Ok(Sha512Digest::from_bytes([0u8; 64])));
@@ -1433,8 +1341,8 @@ mod tests {
                 DOMAIN_PLAN_CANONICAL_SHA512_TAG,
                 payload,
                 plan_combined_len,
-            ),
-            Ok(digest_plan_canonical(payload))
+            )?,
+            try_digest_plan_canonical(payload)?
         );
         assert_eq!(
             try_sha512_domain_with_max_bytes(
@@ -1452,6 +1360,7 @@ mod tests {
             ),
             Err(DigestError::InputTooLong)
         );
+        Ok(())
     }
 
     #[test]
@@ -1561,7 +1470,7 @@ mod tests {
     #[test]
     fn sha384_and_multi_part_helpers_match_fips_180_4_vectors() -> Result<(), DigestError> {
         assert_eq!(
-            sha384(b"").to_hex(),
+            try_sha384(b"")?.to_hex(),
             "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
         );
         assert_eq!(

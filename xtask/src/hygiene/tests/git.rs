@@ -19,8 +19,8 @@ use super::{
     run_git_command_bounded_with_input_and_ops, run_git_command_bounded_with_ops,
     run_git_command_bounded_with_timeout, scan_dir_no_symlinks, scan_file_bytes,
     scan_git_ls_files_output, scan_tree_for_internal_endpoints,
-    scan_tree_for_internal_endpoints_with_git, sha256_hex, split_dco_trailer_lines,
-    synthetic_policy, validate_git_commit_range_with_policy,
+    scan_tree_for_internal_endpoints_with_git, split_dco_trailer_lines, synthetic_policy,
+    try_sha256_hex, validate_git_commit_range_with_policy,
     validate_git_historical_blobs_with_budget_and_batch_size, validate_git_log_records,
     validate_git_patch_added_content_with_limit, validate_git_patch_added_content_with_limits,
     validate_git_range_syntax, validate_no_git_conflict_markers,
@@ -114,13 +114,13 @@ fn git_range_syntax_dco_and_identity_records_fail_closed() -> Result<(), String>
     let mut identity_policy = TextHygienePolicy::default();
     identity_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"cobalt"));
+        .insert(try_sha256_hex(b"cobalt").map_err(|e| e.to_string())?);
     identity_policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"epoch"), 1);
+        .insert(try_sha256_hex(b"epoch").map_err(|e| e.to_string())?, 1);
     identity_policy
         .lettered_prefix_sha256
-        .insert(sha256_hex(b"channel"));
+        .insert(try_sha256_hex(b"channel").map_err(|e| e.to_string())?);
     identity_policy.ratio_denominators.insert(50);
 
     for (bad_record, expected_err) in [
@@ -428,10 +428,10 @@ fn git_commit_range_fixture_validates_dco_and_ignores_show_signature() -> Result
     let mut id_policy = policy.clone();
     id_policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"epoch"), 1);
+        .insert(try_sha256_hex(b"epoch").map_err(|e| e.to_string())?, 1);
     id_policy
         .lettered_prefix_sha256
-        .insert(sha256_hex(b"channel"));
+        .insert(try_sha256_hex(b"channel").map_err(|e| e.to_string())?);
     let c_legit = write_commit_with_identities(
         &[&c2],
         "Jane Doe",
@@ -707,7 +707,9 @@ fn git_tracked_scan_ignores_untracked_skips_symlinks_and_catches_tracked_leaks()
     // Affixed hashed stems (`<stem><digits><optional letter>`) must be caught while
     // unrelated alphabetic suffixes remain accepted.
     let hashed_stem_policy = TextHygienePolicy {
-        forbidden_term_sha256: BTreeSet::from([sha256_hex(b"bramble")]),
+        forbidden_term_sha256: BTreeSet::from([
+            try_sha256_hex(b"bramble").map_err(|e| e.to_string())?
+        ]),
         ..TextHygienePolicy::default()
     };
     for affixed in ["bramble4", "bramble4o", "bramble7b", "bramble12"] {
@@ -737,7 +739,10 @@ fn git_tracked_scan_ignores_untracked_skips_symlinks_and_catches_tracked_leaks()
     // Numbered labels with an optional trailing ASCII letter suffix must be caught
     // in both plaintext and hashed prefix modes.
     let hashed_prefix_policy = TextHygienePolicy {
-        numbered_prefix_sha256: BTreeMap::from([(sha256_hex(b"lot"), 1)]),
+        numbered_prefix_sha256: BTreeMap::from([(
+            try_sha256_hex(b"lot").map_err(|e| e.to_string())?,
+            1,
+        )]),
         ..TextHygienePolicy::default()
     };
     for suffixed in [
@@ -822,7 +827,7 @@ fn git_tracked_scan_ignores_untracked_skips_symlinks_and_catches_tracked_leaks()
     let baseline = pinned_baseline_policy()?;
     let dummy_policy = parse_text_hygiene_rules(&format!(
         "term_sha256 = {}\n",
-        sha256_hex(b"dummy-only-token")
+        try_sha256_hex(b"dummy-only-token").map_err(|e| e.to_string())?
     ))?;
     assert_eq!(
         dummy_policy.enforces_baseline(&baseline),
@@ -852,7 +857,10 @@ fn git_tracked_scan_ignores_untracked_skips_symlinks_and_catches_tracked_leaks()
     fs::create_dir_all(bad_root.join("ci")).map_err(|e| e.to_string())?;
     fs::write(
         bad_root.join(DEFAULT_RULES_REL_PATH),
-        format!("term_sha256 = {}\n", sha256_hex(b"dummy-only-token")),
+        format!(
+            "term_sha256 = {}\n",
+            try_sha256_hex(b"dummy-only-token").map_err(|e| e.to_string())?
+        ),
     )
     .map_err(|e| e.to_string())?;
     assert_eq!(
@@ -966,14 +974,19 @@ fn git_tracked_scan_ignores_untracked_skips_symlinks_and_catches_tracked_leaks()
 }
 
 #[test]
-fn commit_identity_emails_enforce_literal_and_hashed_vocabulary_across_separators() {
+fn commit_identity_emails_enforce_literal_and_hashed_vocabulary_across_separators()
+-> Result<(), munio_crypto::digest::DigestError> {
     let mut policy = TextHygienePolicy::default();
     policy.forbidden_terms.push("quartz".to_owned());
-    policy.forbidden_term_sha256.insert(sha256_hex(b"cobalt"));
+    policy
+        .forbidden_term_sha256
+        .insert(try_sha256_hex(b"cobalt")?);
     policy
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"epoch"), 1);
-    policy.lettered_prefix_sha256.insert(sha256_hex(b"channel"));
+        .insert(try_sha256_hex(b"epoch")?, 1);
+    policy
+        .lettered_prefix_sha256
+        .insert(try_sha256_hex(b"channel")?);
     policy.forbidden_domains.insert("corp.internal".to_owned());
 
     let record = |ae: &str, ce: &str, dco_email: &str| {
@@ -1086,6 +1099,7 @@ fn commit_identity_emails_enforce_literal_and_hashed_vocabulary_across_separator
         ),
         Err("forbidden-internal-endpoint".to_owned())
     );
+    Ok(())
 }
 
 #[test]

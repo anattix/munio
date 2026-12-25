@@ -615,7 +615,7 @@ mod tests {
             verified_at_secs,
         };
         let payload = encode_reversal_fixture_payload(&att)?;
-        let env = sign_envelope(SignatureDomain::PatchReversalFixture, payload, &keys);
+        let env = sign_envelope(SignatureDomain::PatchReversalFixture, payload, &keys)?;
         VerifiedReversalFixture::verify(att, &env, &auth, &crypto)
     }
 
@@ -706,7 +706,7 @@ mod tests {
             SignatureDomain::PatchReversalFixture,
             payload.clone(),
             &keys,
-        );
+        )?;
 
         let verified = VerifiedReversalFixture::verify(base.clone(), &env, &auth, &crypto)?;
         assert_eq!(verified.attestation(), &base);
@@ -722,7 +722,7 @@ mod tests {
             SignatureDomain::PatchPauseReceipt,
             SignatureDomain::PatchCatalogSnapshot,
         ] {
-            let wrong_domain_env = sign_envelope(wrong_domain, payload.clone(), &keys);
+            let wrong_domain_env = sign_envelope(wrong_domain, payload.clone(), &keys)?;
             assert!(matches!(
                 VerifiedReversalFixture::verify(base.clone(), &wrong_domain_env, &auth, &crypto),
                 Err(PatchError::CryptoPolicy(_))
@@ -792,7 +792,7 @@ mod tests {
         );
 
         // Wrong signature domain rejected.
-        let wrong_domain_env = sign_envelope(SignatureDomain::ContentManifest, payload, &keys);
+        let wrong_domain_env = sign_envelope(SignatureDomain::ContentManifest, payload, &keys)?;
         assert!(matches!(
             VerifiedReversalFixture::verify(base, &wrong_domain_env, &auth, &crypto),
             Err(PatchError::CryptoPolicy(_))
@@ -1279,7 +1279,7 @@ mod tests {
             purpose: SignerPurpose::ReversalFixture,
             trusted_keys: &keys,
         }];
-        let dummy_env = sign_envelope(SignatureDomain::PatchReversalFixture, Vec::new(), &keys);
+        let dummy_env = sign_envelope(SignatureDomain::PatchReversalFixture, Vec::new(), &keys)?;
 
         let exact_fixture_id = "f".repeat(MAX_REVERSAL_FIXTURE_ID_BYTES);
         let exact_profile_id = "p".repeat(MAX_SUPPORT_PROFILE_ID_BYTES);

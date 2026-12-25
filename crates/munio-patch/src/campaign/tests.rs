@@ -126,7 +126,7 @@ fn valid_recovery_for_tenant_and_digest(
         SignatureDomain::PatchReversalFixture,
         encode_reversal_fixture_payload(&att)?,
         &keys,
-    );
+    )?;
     let verified = VerifiedReversalFixture::verify(att, &env, &auth, &crypto)?;
     Ok(RecoveryPlan {
         class: RecoveryClass::TestedReversal,
@@ -293,7 +293,7 @@ fn verify_pause_receipt(receipt: PauseReceipt) -> Result<VerifiedPauseReceipt, P
         trusted_keys: &keys,
     }];
     let payload = encode_pause_receipt_payload(&receipt)?;
-    let env = sign_envelope(SignatureDomain::PatchPauseReceipt, payload, &keys);
+    let env = sign_envelope(SignatureDomain::PatchPauseReceipt, payload, &keys)?;
     VerifiedPauseReceipt::verify(receipt, &env, &authorized, &crypto)
 }
 
@@ -2057,7 +2057,7 @@ fn execution_ledger_epoch_guards_and_verified_evidence_projection() -> Result<()
             control_id: "7.3",
         },
     )?;
-    let pass_env = sign_envelope(SignatureDomain::Evidence, pass_payload.clone(), &ev_keys);
+    let pass_env = sign_envelope(SignatureDomain::Evidence, pass_payload.clone(), &ev_keys)?;
     // Wrong signer purpose fails closed.
     let wrong_purpose_auth = [AuthorizedSigner {
         tenant_id: &t,
@@ -2243,7 +2243,7 @@ fn execution_ledger_epoch_guards_and_verified_evidence_projection() -> Result<()
             control_id: "21.2.e",
         },
     )?;
-    let fail_env = sign_envelope(SignatureDomain::Evidence, fail_payload, &ev_keys);
+    let fail_env = sign_envelope(SignatureDomain::Evidence, fail_payload, &ev_keys)?;
     let (_ev_fail, ocsf_fail, _fail_decision) = emit_patch_compliance_evidence(
         rec_fail,
         &ComplianceEvidenceMetadata {
@@ -2691,9 +2691,9 @@ fn campaign_validation_and_pause_halt_error_branches_fail_closed() -> Result<(),
         SignatureDomain::PatchPauseReceipt,
         receipt_payload.clone(),
         &shared_keys,
-    );
+    )?;
     let receipt_in_evidence =
-        sign_envelope(SignatureDomain::Evidence, receipt_payload, &shared_keys);
+        sign_envelope(SignatureDomain::Evidence, receipt_payload, &shared_keys)?;
     assert!(matches!(
         VerifiedPauseReceipt::verify(
             receipt.clone(),
@@ -2722,9 +2722,9 @@ fn campaign_validation_and_pause_halt_error_branches_fail_closed() -> Result<(),
         SignatureDomain::PatchReversalFixture,
         fixture_payload.clone(),
         &shared_keys,
-    );
+    )?;
     let fixture_in_evidence =
-        sign_envelope(SignatureDomain::Evidence, fixture_payload, &shared_keys);
+        sign_envelope(SignatureDomain::Evidence, fixture_payload, &shared_keys)?;
     assert!(matches!(
         VerifiedReversalFixture::verify(
             fixture_att.clone(),
@@ -3085,7 +3085,7 @@ fn window_registry_digest_rejects_invalid_revision_interval_and_memberships()
 }
 
 #[test]
-fn cosignature_encoder_rejects_empty_and_blank_component_fields() {
+fn cosignature_encoder_rejects_empty_and_blank_component_fields() -> Result<(), PatchError> {
     let empty_env = CoSignatureEnvelope {
         domain: SignatureDomain::Evidence,
         suite: SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
@@ -3101,7 +3101,7 @@ fn cosignature_encoder_rejects_empty_and_blank_component_fields() {
         })
     );
     let keys = signer_keys("cov-signer", 0x44);
-    let mut blank_comp_env = sign_envelope(SignatureDomain::Evidence, vec![0x01], &keys);
+    let mut blank_comp_env = sign_envelope(SignatureDomain::Evidence, vec![0x01], &keys)?;
     if let Some(comp) = blank_comp_env.components.first_mut() {
         comp.key_id = String::from("  ");
     }
@@ -3111,6 +3111,7 @@ fn cosignature_encoder_rejects_empty_and_blank_component_fields() {
             field: "signature_envelope",
         })
     );
+    Ok(())
 }
 
 #[test]
@@ -4188,7 +4189,7 @@ fn ledger_cohort_membership_key_bounds_ledger_backed_gate_and_evidence_check_id(
     }];
     let verifier = DeterministicPatchVerifier;
     let crypto = test_crypto_context(&verifier);
-    let env = sign_envelope(SignatureDomain::Evidence, payload_a, &ev_keys);
+    let env = sign_envelope(SignatureDomain::Evidence, payload_a, &ev_keys)?;
     let (emitted, _ocsf, _decision) = emit_patch_compliance_evidence(
         &rec_base,
         &ComplianceEvidenceMetadata {
@@ -9277,7 +9278,7 @@ fn campaign_structural_digest_binds_rollout_and_rejects_conflicting_revisions()
             verified_at_secs: 900,
         };
         let payload = encode_reversal_fixture_payload(&att)?;
-        let env = sign_envelope(SignatureDomain::PatchReversalFixture, payload, &keys);
+        let env = sign_envelope(SignatureDomain::PatchReversalFixture, payload, &keys)?;
         let verified = VerifiedReversalFixture::verify(att, &env, &authorized, &crypto)?;
         Ok(RecoveryPlan {
             class: RecoveryClass::TestedReversal,
@@ -11157,7 +11158,7 @@ fn emit_patch_compliance_evidence_from_ledger_requires_recorded_execution() -> R
             control_id: "CIS-7.3",
         },
     )?;
-    let env = sign_envelope(SignatureDomain::Evidence, payload, &keys);
+    let env = sign_envelope(SignatureDomain::Evidence, payload, &keys)?;
     assert_eq!(
         emit_patch_compliance_evidence_from_ledger(
             &ledger,
@@ -15035,7 +15036,7 @@ fn compliance_evidence_projection_succeeds_from_compacted_terminal_tombstones()
         crypto.expected_suite,
         &meta,
     )?;
-    let env = sign_envelope(SignatureDomain::Evidence, payload, &keys);
+    let env = sign_envelope(SignatureDomain::Evidence, payload, &keys)?;
 
     let emitted_before =
         emit_patch_compliance_evidence_from_ledger(&ledger, &lookup, &meta, &env, &auth, &crypto)?;
@@ -15948,7 +15949,7 @@ fn retry_evidence_identities_tombstone_attempts_and_fail_dominant_rollups()
         let meta = make_meta(record_id);
         let payload =
             build_patch_compliance_evidence_signing_payload(rec, crypto.expected_suite, &meta)?;
-        let env = sign_envelope(SignatureDomain::Evidence, payload, &keys);
+        let env = sign_envelope(SignatureDomain::Evidence, payload, &keys)?;
         let emitted = emit_patch_compliance_evidence_from_ledger(
             ledger,
             &LedgerExecutionLookup {
@@ -15996,7 +15997,7 @@ fn retry_evidence_identities_tombstone_attempts_and_fail_dominant_rollups()
             crypto.expected_suite,
             &meta,
         )?;
-        let env = sign_envelope(SignatureDomain::Evidence, payload, &keys);
+        let env = sign_envelope(SignatureDomain::Evidence, payload, &keys)?;
         let emitted = emit_patch_compliance_rollup_evidence_from_ledger(
             ledger, &lookup, &meta, &env, &auth, &crypto,
         )?;
@@ -17130,7 +17131,7 @@ fn compliance_evidence_emitters_return_verified_policy_decision_across_all_entry
         crypto.expected_suite,
         &meta_direct,
     )?;
-    let direct_env = sign_envelope(SignatureDomain::Evidence, direct_payload, &keys);
+    let direct_env = sign_envelope(SignatureDomain::Evidence, direct_payload, &keys)?;
     let emitted_direct =
         emit_patch_compliance_evidence(record, &meta_direct, &direct_env, &auth, &crypto)?;
     assert_eq!(emitted_direct.policy_decision(), expected_decision);
@@ -17185,7 +17186,7 @@ fn compliance_evidence_emitters_return_verified_policy_decision_across_all_entry
         crypto.expected_suite,
         &meta_rollup,
     )?;
-    let rollup_env = sign_envelope(SignatureDomain::Evidence, rollup_payload, &keys);
+    let rollup_env = sign_envelope(SignatureDomain::Evidence, rollup_payload, &keys)?;
     let emitted_rollup = emit_patch_compliance_rollup_evidence_from_ledger(
         &ledger,
         &rollup_lookup,
@@ -19624,7 +19625,7 @@ fn compliance_check_and_rollup_digests_use_registered_domain_tags_known_answer()
     };
     let exec_payload =
         build_patch_compliance_evidence_signing_payload(rec, crypto.expected_suite, &meta_exec)?;
-    let exec_env = sign_envelope(SignatureDomain::Evidence, exec_payload, &keys);
+    let exec_env = sign_envelope(SignatureDomain::Evidence, exec_payload, &keys)?;
     let emitted_exec = emit_patch_compliance_evidence_from_ledger(
         &ledger,
         &LedgerExecutionLookup {
@@ -19690,7 +19691,7 @@ fn compliance_check_and_rollup_digests_use_registered_domain_tags_known_answer()
         crypto.expected_suite,
         &meta_rollup,
     )?;
-    let rollup_env = sign_envelope(SignatureDomain::Evidence, rollup_payload, &keys);
+    let rollup_env = sign_envelope(SignatureDomain::Evidence, rollup_payload, &keys)?;
     let emitted_rollup = emit_patch_compliance_rollup_evidence_from_ledger(
         &ledger,
         &lookup,

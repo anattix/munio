@@ -46,7 +46,7 @@
 //! use std::collections::{BTreeMap, BTreeSet};
 //!
 //! use munio_contracts::ids::{PrincipalId, TenantId};
-//! use munio_crypto::digest::{sha256, sha512};
+//! use munio_crypto::digest::{DigestError, try_sha256, try_sha512};
 //! use munio_crypto::registry::{CryptoProfile, SignatureDomain, SignatureSuite};
 //! use munio_crypto::roles::SignatureVerifier;
 //! use munio_crypto::verify::{
@@ -62,7 +62,7 @@
 //! struct ExampleVerifier;
 //!
 //! impl ExampleVerifier {
-//!     fn sign(alg: &str, pk: &[u8], preimage: &[u8], ctx: Option<&[u8]>) -> Vec<u8> {
+//!     fn sign(alg: &str, pk: &[u8], preimage: &[u8], ctx: Option<&[u8]>) -> Result<Vec<u8>, DigestError> {
 //!         let mut buf = Vec::new();
 //!         buf.extend_from_slice(alg.as_bytes());
 //!         buf.push(0);
@@ -76,7 +76,7 @@
 //!         }
 //!         buf.push(0);
 //!         buf.extend_from_slice(preimage);
-//!         sha512(&buf).as_bytes().to_vec()
+//!         Ok(try_sha512(&buf)?.as_bytes().to_vec())
 //!     }
 //! }
 //!
@@ -89,7 +89,8 @@
 //!         context: Option<&[u8]>,
 //!         signature: &[u8],
 //!     ) -> bool {
-//!         Self::sign(algorithm, public_key, message, context) == signature
+//!         Self::sign(algorithm, public_key, message, context)
+//!             .is_ok_and(|expected| expected == signature)
 //!     }
 //! }
 //!
@@ -117,7 +118,7 @@
 //!         version: String::from("3.5.1"),
 //!         kind: UpdateKind::OsPackage,
 //!         severity: UpdateSeverity::Critical,
-//!         content_digest: sha256(b"payload-bytes"),
+//!         content_digest: try_sha256(b"payload-bytes")?,
 //!         published_at_secs: 1_700_000_000,
 //!         release_age_policy_secs: 3_600,
 //!         requires_reboot: false,
@@ -131,7 +132,7 @@
 //!     snapshot_id: String::from("snap-1"),
 //!     tenant_id: tenant.clone(),
 //!     catalog_sequence: 1,
-//!     catalog_digest: sha256(b"placeholder"),
+//!     catalog_digest: try_sha256(b"placeholder")?,
 //!     created_at_secs: 1_700_000_000,
 //!     expires_at_secs: 1_700_086_400,
 //!     signer_id: signer.clone(),
@@ -148,14 +149,14 @@
 //!     components.push(ComponentSignature {
 //!         algorithm: key.algorithm.clone(),
 //!         key_id: key.key_id.clone(),
-//!         signature: ExampleVerifier::sign(&key.algorithm, &key.public_key, &preimage, ctx),
+//!         signature: ExampleVerifier::sign(&key.algorithm, &key.public_key, &preimage, ctx)?,
 //!     });
 //! }
 //! let envelope = CoSignatureEnvelope {
 //!     domain,
 //!     suite,
-//!     subject_sha256: sha256(&payload),
-//!     subject_sha512: sha512(&payload),
+//!     subject_sha256: try_sha256(&payload)?,
+//!     subject_sha512: try_sha512(&payload)?,
 //!     canonical_subject: payload,
 //!     components,
 //! };

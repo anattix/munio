@@ -42,7 +42,7 @@ mod tests;
 
 pub(crate) use budget::{
     MAX_HYGIENE_AGGREGATE_BYTES, MAX_HYGIENE_FILE_BYTES, read_bounded, read_file_bounded,
-    sha256_hex,
+    try_sha256_hex,
 };
 pub(crate) use git::{collect_commit_range_identities, validate_git_commit_range_with_policy};
 pub(crate) use matching::validate_text_neutrality_with_policy;

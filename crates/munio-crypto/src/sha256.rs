@@ -117,6 +117,7 @@ impl core::fmt::Debug for Sha256Hasher {
 }
 
 impl Sha256Hasher {
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn new() -> Self {
         Self::with_max_bytes(MAX_SHA256_BYTES)
@@ -174,10 +175,6 @@ impl Sha256Hasher {
         Ok(())
     }
 
-    pub(crate) fn update(&mut self, data: &[u8]) {
-        let _ = self.try_update(data);
-    }
-
     pub(crate) fn try_finalize(mut self) -> Result<[u8; 32], DigestError> {
         if self.overflowed {
             return Err(DigestError::InputTooLong);
@@ -211,11 +208,6 @@ impl Sha256Hasher {
             out[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_be_bytes());
         }
         Ok(out)
-    }
-
-    #[must_use]
-    pub(crate) fn finalize(self) -> [u8; 32] {
-        self.try_finalize().unwrap_or([0u8; 32])
     }
 }
 
@@ -302,7 +294,7 @@ mod tests {
 
         let mut latched = Sha256Hasher::new();
         latched.overflowed = true;
-        assert_eq!(latched.finalize(), [0u8; 32]);
+        assert_eq!(latched.try_finalize(), Err(DigestError::InputTooLong));
 
         let mut bit_overflow = Sha256Hasher::new();
         bit_overflow.total_bytes = max_bytes + 1;

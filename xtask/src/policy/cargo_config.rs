@@ -1681,9 +1681,10 @@ pub(crate) const PINNED_VERIFY_CARGO_CONFIG_SCRIPT_SHA256: &str =
 pub(crate) const PINNED_VERIFY_CARGO_CONFIG_ACTION_SHA256: &str =
     "7664006ad763b091b1b648e5726ee5bb901bf8a22e14cd2130c9a3440dd45513";
 
-fn normalized_text_sha256_hex(raw: &str) -> String {
+fn normalized_text_sha256_hex(raw: &str) -> Result<String, String> {
     let lf = raw.replace("\r\n", "\n");
-    crate::hygiene::sha256_hex(lf.as_bytes())
+    crate::hygiene::try_sha256_hex(lf.as_bytes())
+        .map_err(|_| "sha256-input-length-exceeded".to_owned())
 }
 
 /// Cross-check that the shared pre-Cargo baseline (`ci/cargo-baseline.toml`) has
@@ -1751,10 +1752,11 @@ pub(crate) fn validate_cargo_baseline_consistency(
         return Err("cargo-baseline-toolchain-drift".to_owned());
     }
 
-    if normalized_text_sha256_hex(pre_cargo_script_py) != PINNED_VERIFY_CARGO_CONFIG_SCRIPT_SHA256 {
+    if normalized_text_sha256_hex(pre_cargo_script_py)? != PINNED_VERIFY_CARGO_CONFIG_SCRIPT_SHA256
+    {
         return Err("pre-cargo-script-digest-mismatch".to_owned());
     }
-    if normalized_text_sha256_hex(pre_cargo_action_yml) != PINNED_VERIFY_CARGO_CONFIG_ACTION_SHA256
+    if normalized_text_sha256_hex(pre_cargo_action_yml)? != PINNED_VERIFY_CARGO_CONFIG_ACTION_SHA256
     {
         return Err("pre-cargo-action-digest-mismatch".to_owned());
     }

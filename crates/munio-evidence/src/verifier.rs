@@ -8,7 +8,7 @@ use core::fmt;
 use munio_contracts::digest::{Sha256Digest, Sha512Digest};
 use munio_contracts::ids::format_escaped_bounded;
 use munio_contracts::mcj1::{self, JsonValue, Mcj1Error};
-use munio_crypto::digest::sha256;
+use munio_crypto::digest::try_sha256;
 
 use crate::EVIDENCE_SCHEMA_VERSION;
 use crate::base64::decode_standard;
@@ -1002,7 +1002,7 @@ fn validate_evidence_schema_parsed(
 /// ([`DOMAIN_EVIDENCE_OUTER_SIGNING_V1`] + canonical MCJ-1 JSON binding `signature.signer` and
 /// `signature.algorithm`) under [`SignatureContext::OuterRecord`]. Inline `signature.digest`
 /// consistency checks use the built-in FIPS 180-4 SHA-256 implementation
-/// (`munio_crypto::digest::sha256`).
+/// (`munio_crypto::digest::try_sha256`).
 ///
 /// # Security requirements
 ///
@@ -1238,7 +1238,12 @@ fn validate_inline_signature_digest(
             detail: "inline signature.value requires a sha256: digest for consistency verification",
         });
     };
-    let actual_hex = sha256(decoded_value).to_hex();
+    let actual_hex = try_sha256(decoded_value)
+        .map_err(|_| EvidenceError::SchemaViolation {
+            field: digest_path,
+            detail: "decoded signature.value exceeds SHA-256 length limit",
+        })?
+        .to_hex();
     if actual_hex != expected_hex {
         return Err(EvidenceError::SchemaViolation {
             field: digest_path,

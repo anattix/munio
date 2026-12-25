@@ -2391,7 +2391,7 @@ fn eval_eq(observed: Option<&AttributeValue>, expected: &AttributeValue) -> TriB
 #[cfg(test)]
 mod tests {
     use super::*;
-    use munio_crypto::digest::{sha256, try_sha256};
+    use munio_crypto::digest::{DigestError, try_sha256};
 
     fn sample_revision() -> Result<PolicyRevision, Box<dyn std::error::Error>> {
         let tenant_id = TenantId::parse("11111111-1111-4111-8111-111111111111")?;
@@ -2402,7 +2402,7 @@ mod tests {
             ResourceSchemaPin {
                 resource_id: "munio.res.linux.sysctl".to_owned(),
                 schema_version: "1.0.0".to_owned(),
-                schema_digest: sha256(b"sysctl-schema-v1"),
+                schema_digest: try_sha256(b"sysctl-schema-v1")?,
                 mechanism: ResourceMechanism::LinuxDropIn,
                 assertion_only: false,
                 supports_delete: true,
@@ -2587,7 +2587,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_value_json_roundtrips_all_variants() {
+    fn policy_value_json_roundtrips_all_variants() -> Result<(), DigestError> {
         let values = [
             PolicyValue::Null,
             PolicyValue::Bool(true),
@@ -2597,7 +2597,7 @@ mod tests {
             PolicyValue::Effect(EffectDecision::Deny),
             PolicyValue::OrderedRank {
                 partial_order_id: "tls-profile".to_owned(),
-                partial_order_digest: sha256(b"tls-profile-order-v1"),
+                partial_order_digest: try_sha256(b"tls-profile-order-v1")?,
                 rank: 1,
             },
             PolicyValue::SecretRef(PolicySecretRef {
@@ -2616,6 +2616,7 @@ mod tests {
         assert!(reject_executable_expression("k", "{{template}}").is_err());
         assert!(reject_executable_expression("k", "`id`").is_err());
         assert!(reject_executable_expression("k", "safe-value").is_ok());
+        Ok(())
     }
 
     #[test]
@@ -2803,7 +2804,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_value_from_json_rejects_all_malformed_shapes() {
+    fn policy_value_from_json_rejects_all_malformed_shapes() -> Result<(), DigestError> {
         let obj = |pairs: &[(&str, JsonValue)]| -> JsonValue {
             let mut m = BTreeMap::new();
             for (k, v) in pairs {
@@ -2930,7 +2931,7 @@ mod tests {
             Err(PolicyError::InvalidDocument(_))
         ));
         // OrderedRank invalid partial_order_id, missing/bad digest, non-int rank, out-of-u8 rank
-        let valid_po_digest = sha256(b"po-1-digest").to_hex();
+        let valid_po_digest = try_sha256(b"po-1-digest")?.to_hex();
         assert!(matches!(
             PolicyValue::from_json_value(
                 "k",
@@ -3054,6 +3055,7 @@ mod tests {
             ),
             Err(PolicyError::InvalidDocument(_))
         ));
+        Ok(())
     }
 
     #[test]
@@ -3111,7 +3113,7 @@ mod tests {
                 ResourceSchemaPin {
                     resource_id: id,
                     schema_version: "1.0.0".to_owned(),
-                    schema_digest: sha256(b"s"),
+                    schema_digest: try_sha256(b"s")?,
                     mechanism: ResourceMechanism::LinuxDropIn,
                     assertion_only: false,
                     supports_delete: true,
@@ -3253,7 +3255,7 @@ mod tests {
             s.merge_operator = MergeOperator::MostRestrictive;
             s.value = PolicyValue::OrderedRank {
                 partial_order_id: "BAD PO".to_owned(),
-                partial_order_digest: sha256(b"bad-po"),
+                partial_order_digest: try_sha256(b"bad-po")?,
                 rank: 0,
             };
         }
@@ -3278,7 +3280,7 @@ mod tests {
                 MergeOperator::FirstRootExclusive,
                 PolicyValue::OrderedRank {
                     partial_order_id: "po.1".to_owned(),
-                    partial_order_digest: sha256(b"po-1"),
+                    partial_order_digest: try_sha256(b"po-1")?,
                     rank: 0,
                 },
             ),
@@ -3805,7 +3807,7 @@ mod tests {
                 ResourceSchemaPin {
                     resource_id: rid.clone(),
                     schema_version: "1.0.0".to_owned(),
-                    schema_digest: sha256(rid.as_bytes()),
+                    schema_digest: try_sha256(rid.as_bytes())?,
                     mechanism: ResourceMechanism::LinuxDropIn,
                     assertion_only: false,
                     supports_delete: true,

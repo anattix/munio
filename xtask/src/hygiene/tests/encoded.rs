@@ -8,9 +8,9 @@ use super::{
     is_ascii_alnum_token, is_high_entropy_range, is_valid_canonical_base64_slice,
     mark_validated_pem_blocks_counted, max_hash_ops_for_normalized_len,
     normalize_decoded_for_hygiene_with_case, pinned_baseline_policy,
-    precompute_token_case_segments, sha256_hex, split_token_case_segments,
-    synth_base64_pem_fixture, validate_normalized_public_neutrality,
-    validate_public_neutrality_with_policy, validate_public_neutrality_with_policy_and_limit,
+    precompute_token_case_segments, split_token_case_segments, synth_base64_pem_fixture,
+    try_sha256_hex, validate_normalized_public_neutrality, validate_public_neutrality_with_policy,
+    validate_public_neutrality_with_policy_and_limit,
     validate_public_neutrality_with_policy_counted,
 };
 
@@ -280,7 +280,8 @@ fn high_entropy_token_classifier_enforces_base64_and_pem_thresholds() {
 }
 
 #[test]
-fn high_entropy_runs_catch_embedded_edge_and_cross_token_markers() {
+fn high_entropy_runs_catch_embedded_edge_and_cross_token_markers()
+-> Result<(), munio_crypto::digest::DigestError> {
     let classify_text = classify_encoded_text;
     let norm_cls = EncodedTokenClass::Normal;
     let edge_cls = EncodedTokenClass::EncodedEdge;
@@ -291,29 +292,37 @@ fn high_entropy_runs_catch_embedded_edge_and_cross_token_markers() {
     let mut synthetic = TextHygienePolicy::default();
     synthetic
         .forbidden_term_sha256
-        .insert(sha256_hex(b"cobalt"));
+        .insert(try_sha256_hex(b"cobalt")?);
     synthetic
         .forbidden_term_sha256
-        .insert(sha256_hex(b"alpha beta"));
+        .insert(try_sha256_hex(b"alpha beta")?);
     synthetic
         .forbidden_term_sha256
-        .insert(sha256_hex(b"quartz"));
+        .insert(try_sha256_hex(b"quartz")?);
     synthetic
         .forbidden_term_sha256
-        .insert(sha256_hex(b"banxyz"));
+        .insert(try_sha256_hex(b"banxyz")?);
     synthetic
         .forbidden_term_sha256
-        .insert(sha256_hex(b"bnnxyz"));
-    synthetic.forbidden_term_sha256.insert(sha256_hex(b"zzzq"));
-    synthetic.forbidden_term_sha256.insert(sha256_hex(b"zzmq"));
+        .insert(try_sha256_hex(b"bnnxyz")?);
+    synthetic
+        .forbidden_term_sha256
+        .insert(try_sha256_hex(b"zzzq")?);
+    synthetic
+        .forbidden_term_sha256
+        .insert(try_sha256_hex(b"zzmq")?);
     synthetic
         .lettered_prefix_sha256
-        .insert(sha256_hex(b"channel"));
-    synthetic.lettered_prefix_sha256.insert(sha256_hex(b"step"));
-    synthetic.lettered_prefix_sha256.insert(sha256_hex(b"run"));
+        .insert(try_sha256_hex(b"channel")?);
+    synthetic
+        .lettered_prefix_sha256
+        .insert(try_sha256_hex(b"step")?);
+    synthetic
+        .lettered_prefix_sha256
+        .insert(try_sha256_hex(b"run")?);
     synthetic
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"epoch"), 1);
+        .insert(try_sha256_hex(b"epoch")?, 1);
     for (bad_blob, expected_reason) in [
         // Bare dense alphanumeric identifiers (no `+`/`/`) always receive full scanning.
         (
@@ -630,6 +639,7 @@ fn high_entropy_runs_catch_embedded_edge_and_cross_token_markers() {
         Ok(()),
         "4-byte leading segment on a PemInterior token must not trigger EncodedEdge probing"
     );
+    Ok(())
 }
 
 #[test]
@@ -1075,7 +1085,8 @@ fn pem_framing_is_linear_on_incomplete_and_mismatched_frames() {
 }
 
 #[test]
-fn encoded_base64_and_pem_require_decoded_ascii_origin() {
+fn encoded_base64_and_pem_require_decoded_ascii_origin()
+-> Result<(), munio_crypto::digest::DigestError> {
     let valid_b64 = |raw: &str, allow_spaces: bool, require_padding: bool| {
         let norm = normalize_decoded_for_hygiene_with_case(raw);
         is_valid_canonical_base64_slice(&norm, 0, norm.text.len(), allow_spaces, require_padding)
@@ -1168,7 +1179,9 @@ fn encoded_base64_and_pem_require_decoded_ascii_origin() {
     // pure ASCII origin. Substituting fullwidth, math, Unicode-digit, Unicode-dash, or
     // zero-width characters revokes PEM classification so full scanning catches the marker.
     let mut synthetic = TextHygienePolicy::default();
-    synthetic.forbidden_term_sha256.insert(sha256_hex(b"zork"));
+    synthetic
+        .forbidden_term_sha256
+        .insert(try_sha256_hex(b"zork")?);
     let pem_body = ascii_run.replacen("iJ5k", "Zork", 1);
     let ascii_pem = format!("-----BEGIN CERTIFICATE-----\n{pem_body}\n-----END CERTIFICATE-----");
     assert_eq!(
@@ -1199,15 +1212,17 @@ fn encoded_base64_and_pem_require_decoded_ascii_origin() {
             "non-ASCII PEM variant must not receive PemInterior exemption: {sample:?}"
         );
     }
+    Ok(())
 }
 
 #[test]
-fn high_entropy_numbered_prefix_stem_and_workload_accounting_boundaries() {
+fn high_entropy_numbered_prefix_stem_and_workload_accounting_boundaries()
+-> Result<(), munio_crypto::digest::DigestError> {
     let synthetic = TextHygienePolicy {
         numbered_prefix_sha256: BTreeMap::from([
-            (sha256_hex(b"epoch"), 1usize),
-            (sha256_hex(b"epoc"), 1usize),
-            (sha256_hex(b"abc"), 1usize),
+            (try_sha256_hex(b"epoch")?, 1usize),
+            (try_sha256_hex(b"epoc")?, 1usize),
+            (try_sha256_hex(b"abc")?, 1usize),
         ]),
         ..TextHygienePolicy::default()
     };
@@ -1263,6 +1278,7 @@ fn high_entropy_numbered_prefix_stem_and_workload_accounting_boundaries() {
     // `AlphaBeta` contributes 2 case segments, `row1` contributes 1 digit-bearing token, and
     // `q` contributes 1 single-char token; the encoded base64 payload contributes 0.
     assert_eq!(memo.scanned_eligible_segments, 4);
+    Ok(())
 }
 
 #[test]
@@ -1328,39 +1344,51 @@ fn bare_high_entropy_alnum_identifiers_stay_normal_within_budget() {
     );
 }
 
-fn synthetic_bare_identifier_policy() -> TextHygienePolicy {
+fn synthetic_bare_identifier_policy() -> Result<TextHygienePolicy, munio_crypto::digest::DigestError>
+{
     let mut synthetic = TextHygienePolicy::default();
     synthetic
         .forbidden_term_sha256
-        .insert(sha256_hex(b"cobalt"));
-    synthetic.forbidden_term_sha256.insert(sha256_hex(b"zzzq"));
-    synthetic.forbidden_term_sha256.insert(sha256_hex(b"xyz"));
-    synthetic.forbidden_term_sha256.insert(sha256_hex(b"xez"));
+        .insert(try_sha256_hex(b"cobalt")?);
     synthetic
         .forbidden_term_sha256
-        .insert(sha256_hex(b"alpha beta"));
-    synthetic.lettered_prefix_sha256.insert(sha256_hex(b"run"));
-    synthetic.lettered_prefix_sha256.insert(sha256_hex(b"mark"));
+        .insert(try_sha256_hex(b"zzzq")?);
+    synthetic
+        .forbidden_term_sha256
+        .insert(try_sha256_hex(b"xyz")?);
+    synthetic
+        .forbidden_term_sha256
+        .insert(try_sha256_hex(b"xez")?);
+    synthetic
+        .forbidden_term_sha256
+        .insert(try_sha256_hex(b"alpha beta")?);
+    synthetic
+        .lettered_prefix_sha256
+        .insert(try_sha256_hex(b"run")?);
+    synthetic
+        .lettered_prefix_sha256
+        .insert(try_sha256_hex(b"mark")?);
     synthetic
         .numbered_prefix_sha256
-        .insert(sha256_hex(b"epoch"), 1);
+        .insert(try_sha256_hex(b"epoch")?, 1);
     synthetic.technical_compound_exemptions.insert(vec![
         "b".to_owned(),
         "tree".to_owned(),
         "set".to_owned(),
     ]);
-    synthetic
+    Ok(synthetic)
 }
 
 #[test]
-fn bare_high_entropy_alnum_identifiers_catch_embedded_short_terms_and_enforce_budgets() {
+fn bare_high_entropy_alnum_identifiers_catch_embedded_short_terms_and_enforce_budgets()
+-> Result<(), munio_crypto::digest::DigestError> {
     let classify = classify_encoded_text;
     let norm_cls = EncodedTokenClass::Normal;
     // Full strict detection inside bare high-entropy alphanumeric identifiers: configured
     // 3-byte edge/interior terms, 3-byte leet-folded terms, 4-byte interior terms, >=5-byte
     // embedded words, alternating-case splits, bigrams, lettered prefixes, numbered prefixes,
     // and glued technical compounds are ALL rejected without exception.
-    let synthetic = synthetic_bare_identifier_policy();
+    let synthetic = synthetic_bare_identifier_policy()?;
     for (bad_token, expected) in [
         // 3-byte and 4-byte forbidden terms (edge, interior, and leet-folded) inside bare
         // high-entropy alphanumeric identifiers MUST be rejected.
@@ -1527,13 +1555,15 @@ fn bare_high_entropy_alnum_identifiers_catch_embedded_short_terms_and_enforce_bu
             "budget exhaustion on bare identifier `{budget_sample}` must fail closed"
         );
     }
+    Ok(())
 }
 
 #[test]
-fn encoded_edge_adjacent_to_normal_enforces_cross_boundary_bigram_limits() {
+fn encoded_edge_adjacent_to_normal_enforces_cross_boundary_bigram_limits()
+-> Result<(), munio_crypto::digest::DigestError> {
     let classify = classify_encoded_text;
     let norm_cls = EncodedTokenClass::Normal;
-    let synthetic = synthetic_bare_identifier_policy();
+    let synthetic = synthetic_bare_identifier_policy()?;
 
     // Validated base64 `EncodedEdge` adjacent to `Normal`: collapsed edge joining is NOT
     // allowed, while cross-token bigrams >= 3 bytes on each side within MAX_INTERNAL_BIGRAM_BYTES
@@ -1541,19 +1571,19 @@ fn encoded_edge_adjacent_to_normal_enforces_cross_boundary_bigram_limits() {
     let mut boundary_policy = synthetic.clone();
     boundary_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"qwe rty"));
+        .insert(try_sha256_hex(b"qwe rty")?);
     boundary_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"ab rty"));
+        .insert(try_sha256_hex(b"ab rty")?);
     boundary_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"qwe cd"));
+        .insert(try_sha256_hex(b"qwe cd")?);
     boundary_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"tenletters tenmorechs")); // 20 bytes > MAX_INTERNAL_BIGRAM_BYTES=18
+        .insert(try_sha256_hex(b"tenletters tenmorechs")?); // 20 bytes > MAX_INTERNAL_BIGRAM_BYTES=18
     boundary_policy
         .forbidden_term_sha256
-        .insert(sha256_hex(b"ninechars nineother")); // 18 bytes == MAX_INTERNAL_BIGRAM_BYTES
+        .insert(try_sha256_hex(b"ninechars nineother")?); // 18 bytes == MAX_INTERNAL_BIGRAM_BYTES
 
     let b64_adj = "aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0u+aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0Co Balt";
     assert_eq!(
@@ -1620,4 +1650,5 @@ fn encoded_edge_adjacent_to_normal_enforces_cross_boundary_bigram_limits() {
             "unexpected EncodedEdge+Normal bigram outcome for `{edge_bigram}`"
         );
     }
+    Ok(())
 }

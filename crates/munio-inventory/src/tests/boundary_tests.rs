@@ -1531,7 +1531,7 @@ fn snapshot_and_rfc3339_exact_limit_boundaries() -> TestResult {
     let exact_sig = InventoryEvidenceSignature {
         signer: "key-1".to_owned(),
         algorithm: "ml-dsa-65".to_owned(),
-        digest: sha256(&exact_decoded),
+        digest: try_sha256(&exact_decoded)?,
         value_b64: exact_b64,
     };
     exact_sig.validate()?;
@@ -1767,7 +1767,7 @@ fn wire_id_page_request_issuer_cap_and_signature_size_boundaries() -> TestResult
     let over_sig = InventoryEvidenceSignature {
         signer: "signer@hospital.example".to_owned(),
         algorithm: "ml-dsa-65".to_owned(),
-        digest: sha256(&over_decoded),
+        digest: try_sha256(&over_decoded)?,
         value_b64: over_b64,
     };
     assert!(matches!(

@@ -4598,7 +4598,7 @@ pub fn export_oscal_1_2_assessment_results(
 mod tests {
     use super::*;
     use munio_contracts::mcj1;
-    use munio_crypto::digest::sha256;
+    use munio_crypto::digest::{DigestError, try_sha256};
     use munio_evidence::verifier::{
         EvidenceError, PinnedSignaturePolicy, PinnedSignerKey, SignatureContext, SignatureEnvelope,
         SignaturePolicyError, SignatureVerificationBackend, SignatureVerificationState,
@@ -4642,7 +4642,9 @@ mod tests {
             input.extend_from_slice(self.secret);
             input.extend_from_slice(snapshot.attested_by.as_str().as_bytes());
             input.extend_from_slice(digest.as_bytes());
-            Ok(sha256(&input).as_bytes().to_vec())
+            try_sha256(&input)
+                .map(|d| d.as_bytes().to_vec())
+                .map_err(|err| PolicyError::ComplianceAdmissionDenied(err.to_string()))
         }
     }
 
@@ -4672,7 +4674,8 @@ mod tests {
             input.extend_from_slice(self.secret);
             input.extend_from_slice(snapshot.attested_by.as_str().as_bytes());
             input.extend_from_slice(payload_digest.as_bytes());
-            let expected = sha256(&input);
+            let expected = try_sha256(&input)
+                .map_err(|err| PolicyError::ComplianceAdmissionDenied(err.to_string()))?;
             if snapshot.signature_bytes != expected.as_bytes() {
                 return Err(PolicyError::ComplianceAdmissionDenied(
                     "legal hold snapshot signature verification failed".to_owned(),
@@ -4703,7 +4706,9 @@ mod tests {
             input.extend_from_slice(self.secret);
             input.extend_from_slice(snapshot.attested_by.as_str().as_bytes());
             input.extend_from_slice(digest.as_bytes());
-            Ok(sha256(&input).as_bytes().to_vec())
+            try_sha256(&input)
+                .map(|d| d.as_bytes().to_vec())
+                .map_err(|err| PolicyError::ComplianceAdmissionDenied(err.to_string()))
         }
     }
 
@@ -4727,7 +4732,8 @@ mod tests {
             input.extend_from_slice(self.secret);
             input.extend_from_slice(snapshot.attested_by.as_str().as_bytes());
             input.extend_from_slice(payload_digest.as_bytes());
-            let expected = sha256(&input);
+            let expected = try_sha256(&input)
+                .map_err(|err| PolicyError::ComplianceAdmissionDenied(err.to_string()))?;
             if snapshot.signature_bytes != expected.as_bytes() {
                 return Err(PolicyError::ComplianceAdmissionDenied(
                     "retention provenance signature verification failed".to_owned(),
@@ -4830,7 +4836,9 @@ mod tests {
             input.extend_from_slice(self.secret);
             input.extend_from_slice(record.reviewed_by.as_str().as_bytes());
             input.extend_from_slice(digest.as_bytes());
-            Ok(sha256(&input).as_bytes().to_vec())
+            try_sha256(&input)
+                .map(|d| d.as_bytes().to_vec())
+                .map_err(|err| PolicyError::ComplianceAdmissionDenied(err.to_string()))
         }
     }
 
@@ -4854,7 +4862,8 @@ mod tests {
             input.extend_from_slice(self.secret);
             input.extend_from_slice(record.reviewed_by.as_str().as_bytes());
             input.extend_from_slice(payload_digest.as_bytes());
-            let expected = sha256(&input);
+            let expected = try_sha256(&input)
+                .map_err(|err| PolicyError::ComplianceAdmissionDenied(err.to_string()))?;
             if record.signature_bytes != expected.as_bytes() {
                 return Err(PolicyError::ComplianceAdmissionDenied(
                     "distribution rights record signature verification failed".to_owned(),
@@ -4867,11 +4876,11 @@ mod tests {
     struct KeyedEvidenceBackend;
 
     impl KeyedEvidenceBackend {
-        fn sign_payload(public_key: &[u8], signing_payload: &[u8]) -> Vec<u8> {
+        fn sign_payload(public_key: &[u8], signing_payload: &[u8]) -> Result<Vec<u8>, DigestError> {
             let mut msg = Vec::with_capacity(public_key.len() + signing_payload.len());
             msg.extend_from_slice(public_key);
             msg.extend_from_slice(signing_payload);
-            sha256(&msg).as_bytes().to_vec()
+            Ok(try_sha256(&msg)?.as_bytes().to_vec())
         }
     }
 
@@ -4891,7 +4900,8 @@ mod tests {
             let Some(raw_sig) = inline_signature_bytes else {
                 return Err(EvidenceError::SignatureVerificationFailed { context });
             };
-            let expected = Self::sign_payload(pinned.public_key(), signing_payload);
+            let expected = Self::sign_payload(pinned.public_key(), signing_payload)
+                .map_err(|_| EvidenceError::SignatureVerificationFailed { context })?;
             if raw_sig == expected.as_slice() {
                 Ok(())
             } else {
@@ -5343,7 +5353,7 @@ mod tests {
         };
         assert_eq!(require_json_str(hash0, "algorithm")?, "SHA-256");
         let expected_ap_raw_hash =
-            sha256(bundle.assessment_plan_canonical_json.as_bytes()).to_hex();
+            try_sha256(bundle.assessment_plan_canonical_json.as_bytes())?.to_hex();
         assert_eq!(require_json_str(hash0, "value")?, expected_ap_raw_hash);
 
         // Verify companion assessment-plan structure, domain-separated digest, and SSP resource.
@@ -5354,7 +5364,7 @@ mod tests {
         assert_eq!(bundle.assessment_plan_digest, expected_ap_domain_digest);
         assert_ne!(
             bundle.assessment_plan_digest,
-            sha256(bundle.assessment_plan_canonical_json.as_bytes())
+            try_sha256(bundle.assessment_plan_canonical_json.as_bytes())?
         );
 
         let ap_parsed = mcj1::parse(&bundle.assessment_plan_canonical_json)?;
@@ -6204,7 +6214,7 @@ mod tests {
             record_id: "rec-policy-001".to_owned(),
             tenant_id: tenant_a(),
             asset_id: "asset-icu-01".to_owned(),
-            policy_revision_digest: sha256(b"policy-rev-1"),
+            policy_revision_digest: try_sha256(b"policy-rev-1")?,
             pack_id: "hds-referentiel".to_owned(),
             pack_version: "2.0".to_owned(),
             check_id: "HDS-ENC-01".to_owned(),
@@ -6287,7 +6297,7 @@ mod tests {
 
             // Sign the exact payload, attach raw signature bytes, and authenticate end-to-end.
             let raw_sig =
-                KeyedEvidenceBackend::sign_payload(signer_pubkey, unsigned.signing_payload());
+                KeyedEvidenceBackend::sign_payload(signer_pubkey, unsigned.signing_payload())?;
             let signed = unsigned.clone().attach_signature(&raw_sig)?;
             let raw_json = signed.to_canonical_string()?;
             let authenticated = verify_evidence_authenticated(raw_json.as_bytes(), &sig_policy)?;
@@ -6320,7 +6330,7 @@ mod tests {
             let sig_obj = require_json_obj(root, "signature")?;
             assert_eq!(
                 require_json_str(sig_obj, "digest")?,
-                format!("sha256:{}", sha256(&raw_sig).to_hex())
+                format!("sha256:{}", try_sha256(&raw_sig)?.to_hex())
             );
             assert_eq!(
                 require_json_str(sig_obj, "value")?,
@@ -6415,7 +6425,7 @@ mod tests {
                 bundle.canonical_json.as_bytes(),
             );
             assert_eq!(expected_digest.ok(), Some(bundle.digest));
-            assert_ne!(bundle.digest, sha256(bundle.canonical_json.as_bytes()));
+            assert_ne!(bundle.digest, try_sha256(bundle.canonical_json.as_bytes())?);
             assert_valid_oscal_1_2_bundle(&bundle, EXPORT_UUID_1, 1)?;
         }
 
@@ -6791,7 +6801,7 @@ mod tests {
             record_id: "rec-001".to_owned(),
             tenant_id: tenant_a(),
             asset_id: "asset-01".to_owned(),
-            policy_revision_digest: sha256(b"rev"),
+            policy_revision_digest: try_sha256(b"rev")?,
             pack_id: "hds-referentiel".to_owned(),
             pack_version: "2.0".to_owned(),
             check_id: "CHK-01".to_owned(),
@@ -6946,7 +6956,7 @@ mod tests {
                 &AllowAllRevocationChecker,
             )?;
             let raw_sig =
-                KeyedEvidenceBackend::sign_payload(b"ts-key", projected.signing_payload());
+                KeyedEvidenceBackend::sign_payload(b"ts-key", projected.signing_payload())?;
             let signed = projected.attach_signature(&raw_sig)?;
             let raw = signed.to_canonical_string()?;
             assert!(
@@ -7618,7 +7628,7 @@ mod tests {
             record_id: "rec-bound-001".to_owned(),
             tenant_id: tenant_a(),
             asset_id: "asset-01".to_owned(),
-            policy_revision_digest: sha256(b"rev-bound"),
+            policy_revision_digest: try_sha256(b"rev-bound")?,
             pack_id: "hds-referentiel".to_owned(),
             pack_version: "2.0".to_owned(),
             check_id: "HDS-ENC-01".to_owned(),
@@ -8299,7 +8309,7 @@ mod tests {
             record_id: "rec-uninspected-01".to_owned(),
             tenant_id: tenant_a(),
             asset_id: "asset-01".to_owned(),
-            policy_revision_digest: sha256(b"rev-uninspected"),
+            policy_revision_digest: try_sha256(b"rev-uninspected")?,
             pack_id: "hds-referentiel".to_owned(),
             pack_version: "2.0".to_owned(),
             check_id: "HDS-ENC-01".to_owned(),
@@ -8590,7 +8600,7 @@ mod tests {
         diff_issued.issued_at_epoch_seconds = TEST_ISSUED_EPOCH + 1;
         assert_ne!(diff_issued.canonical_payload_digest()?, base_digest);
         let mut diff_manifest = cis_valid_rights.clone();
-        diff_manifest.control_manifest_digest = sha256(b"other-manifest");
+        diff_manifest.control_manifest_digest = try_sha256(b"other-manifest")?;
         assert_ne!(diff_manifest.canonical_payload_digest()?, base_digest);
 
         // Admission before issued_at fails; exact issued_at succeeds.
@@ -8641,7 +8651,7 @@ mod tests {
             record_id: "rec-cis-tenant-a".to_owned(),
             tenant_id: tenant_a(),
             asset_id: "asset-a-01".to_owned(),
-            policy_revision_digest: sha256(b"cis-rev-1"),
+            policy_revision_digest: try_sha256(b"cis-rev-1")?,
             pack_id: "cis-benchmarks".to_owned(),
             pack_version: "8.0".to_owned(),
             check_id: "CIS-CHECK-01".to_owned(),
@@ -9165,7 +9175,7 @@ mod tests {
             record_id: "rec-temporal-01".to_owned(),
             tenant_id: tenant_a(),
             asset_id: "asset-temporal-01".to_owned(),
-            policy_revision_digest: sha256(b"rev-temporal"),
+            policy_revision_digest: try_sha256(b"rev-temporal")?,
             pack_id: "hds-referentiel".to_owned(),
             pack_version: "2.0".to_owned(),
             check_id: "HDS-TEMP-01".to_owned(),
@@ -9430,7 +9440,7 @@ mod tests {
             record_id: "rec-rev-01".to_owned(),
             tenant_id: tenant_a(),
             asset_id: "asset-rev-01".to_owned(),
-            policy_revision_digest: sha256(b"rev-policy"),
+            policy_revision_digest: try_sha256(b"rev-policy")?,
             pack_id: "hds-referentiel".to_owned(),
             pack_version: "2.0".to_owned(),
             check_id: "HDS-REV-01".to_owned(),
@@ -9633,11 +9643,12 @@ mod tests {
         );
 
         let hds_token = admitted_pack("hds-referentiel", "rights-hds-subsec")?;
+        let rev_subsec_digest = try_sha256(b"rev-subsec")?;
         let make_check = |collected_at: &str| ComplianceCheckInput {
             record_id: "rec-subsec-01".to_owned(),
             tenant_id: tenant_a(),
             asset_id: "asset-subsec-01".to_owned(),
-            policy_revision_digest: sha256(b"rev-subsec"),
+            policy_revision_digest: rev_subsec_digest,
             pack_id: "hds-referentiel".to_owned(),
             pack_version: "2.0".to_owned(),
             check_id: "HDS-SUBSEC-01".to_owned(),
@@ -10405,11 +10416,12 @@ mod tests {
     fn compliance_timestamp_canonicalization_and_split_digest_domains()
     -> Result<(), Box<dyn std::error::Error>> {
         let hds_token = admitted_pack("hds-referentiel", "rights-hds-canon")?;
+        let rev_canon_digest = try_sha256(b"policy-rev-canon")?;
         let make_check = |ts: &str| ComplianceCheckInput {
             record_id: "rec-canon-001".to_owned(),
             tenant_id: tenant_a(),
             asset_id: "asset-canon-01".to_owned(),
-            policy_revision_digest: sha256(b"policy-rev-canon"),
+            policy_revision_digest: rev_canon_digest,
             pack_id: "hds-referentiel".to_owned(),
             pack_version: "2.0".to_owned(),
             check_id: "HDS-ENC-01".to_owned(),
@@ -11373,7 +11385,7 @@ mod tests {
                 record_id: "rec-hds-same-check".to_owned(),
                 tenant_id: tenant_a(),
                 asset_id: "node-clinic-01".to_owned(),
-                policy_revision_digest: sha256(b"rev-hds-shared-check"),
+                policy_revision_digest: try_sha256(b"rev-hds-shared-check")?,
                 pack_id: "hds-referentiel".to_owned(),
                 pack_version: "2.0".to_owned(),
                 check_id: shared_check_id.to_owned(),
@@ -11400,7 +11412,7 @@ mod tests {
                 record_id: "rec-anssi-same-check".to_owned(),
                 tenant_id: tenant_a(),
                 asset_id: "node-clinic-01".to_owned(),
-                policy_revision_digest: sha256(b"rev-anssi-shared-check"),
+                policy_revision_digest: try_sha256(b"rev-anssi-shared-check")?,
                 pack_id: "anssi-guides".to_owned(),
                 pack_version: "2024".to_owned(),
                 check_id: shared_check_id.to_owned(),

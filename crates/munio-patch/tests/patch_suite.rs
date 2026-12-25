@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use munio_contracts::digest::Sha256Digest;
 use munio_contracts::ids::{PrincipalId, TenantId};
-use munio_crypto::digest::{sha256, sha512};
+use munio_crypto::digest::{DigestError, try_sha256, try_sha512};
 use munio_crypto::registry::{CryptoProfile, SignatureDomain, SignatureSuite};
 use munio_crypto::roles::SignatureVerifier;
 use munio_crypto::verify::{
@@ -62,7 +62,7 @@ impl DeterministicSuiteVerifier {
         public_key: &[u8],
         preimage: &[u8],
         context: Option<&[u8]>,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>, DigestError> {
         let mut buf = Vec::new();
         buf.extend_from_slice(algorithm.as_bytes());
         buf.push(0);
@@ -76,7 +76,7 @@ impl DeterministicSuiteVerifier {
         }
         buf.push(0);
         buf.extend_from_slice(preimage);
-        sha512(&buf).as_bytes().to_vec()
+        Ok(try_sha512(&buf)?.as_bytes().to_vec())
     }
 }
 
@@ -89,7 +89,8 @@ impl SignatureVerifier for DeterministicSuiteVerifier {
         context: Option<&[u8]>,
         signature: &[u8],
     ) -> bool {
-        Self::sign_component(algorithm, public_key, message, context) == signature
+        Self::sign_component(algorithm, public_key, message, context)
+            .is_ok_and(|expected| expected == signature)
     }
 }
 
@@ -111,35 +112,33 @@ fn sign_envelope(
     domain: SignatureDomain,
     payload: Vec<u8>,
     keys: &[TrustedComponentKey],
-) -> CoSignatureEnvelope {
+) -> Result<CoSignatureEnvelope, DigestError> {
     let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
-    let components = keys
-        .iter()
-        .map(|key| {
-            let preimage = encode_signature_preimage(domain, suite, &key.algorithm, &payload)
-                .unwrap_or_default();
-            let ctx = signature_context(domain, &key.algorithm).ok().flatten();
-            let sig = DeterministicSuiteVerifier::sign_component(
-                &key.algorithm,
-                &key.public_key,
-                &preimage,
-                ctx,
-            );
-            ComponentSignature {
-                algorithm: key.algorithm.clone(),
-                key_id: key.key_id.clone(),
-                signature: sig,
-            }
-        })
-        .collect();
-    CoSignatureEnvelope {
+    let mut components = Vec::with_capacity(keys.len());
+    for key in keys {
+        let preimage =
+            encode_signature_preimage(domain, suite, &key.algorithm, &payload).unwrap_or_default();
+        let ctx = signature_context(domain, &key.algorithm).ok().flatten();
+        let sig = DeterministicSuiteVerifier::sign_component(
+            &key.algorithm,
+            &key.public_key,
+            &preimage,
+            ctx,
+        )?;
+        components.push(ComponentSignature {
+            algorithm: key.algorithm.clone(),
+            key_id: key.key_id.clone(),
+            signature: sig,
+        });
+    }
+    Ok(CoSignatureEnvelope {
         domain,
         suite,
-        subject_sha256: sha256(&payload),
-        subject_sha512: sha512(&payload),
+        subject_sha256: try_sha256(&payload)?,
+        subject_sha512: try_sha512(&payload)?,
         canonical_subject: payload,
         components,
-    }
+    })
 }
 
 fn crypto_ctx(verifier: &DeterministicSuiteVerifier) -> PatchCryptoContext<'_> {
@@ -301,7 +300,7 @@ fn end_to_end_airgap_catalog_channel_revocation_eligibility_and_sla()
         SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&snap)?,
         &catalog_keys,
-    );
+    )?;
     let bundle_payload = encode_offline_bundle_payload(
         &tenant_id,
         "production",
@@ -315,7 +314,7 @@ fn end_to_end_airgap_catalog_channel_revocation_eligibility_and_sla()
         SignatureDomain::PatchOfflineBundle,
         bundle_payload,
         &bundle_keys,
-    );
+    )?;
 
     let bundle = OfflineCatalogBundle {
         target_channel_id: String::from("production"),
@@ -372,12 +371,12 @@ fn end_to_end_airgap_catalog_channel_revocation_eligibility_and_sla()
         SignatureDomain::PatchEmergencyAgeWaiver,
         waiver_payload.clone(),
         &approver_a_keys,
-    );
+    )?;
     let waiver_env_b = sign_envelope(
         SignatureDomain::PatchEmergencyAgeWaiver,
         waiver_payload,
         &approver_b_keys,
-    );
+    )?;
     let verified_waiver = VerifiedEmergencyAgeWaiver::verify(
         waiver_raw,
         &waiver_env_a,
@@ -501,7 +500,7 @@ fn end_to_end_airgap_catalog_channel_revocation_eligibility_and_sla()
         SignatureDomain::PatchDecisionNotToPatch,
         encode_decision_not_to_patch_payload(&dntp_raw)?,
         &ciso_keys,
-    );
+    )?;
     let dntp = VerifiedDecisionNotToPatch::verify(dntp_raw, &dntp_env, &ciso_auth, &crypto)?;
 
     let deferred = evaluate_patch_eligibility(
@@ -639,7 +638,7 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
         SignatureDomain::PatchReversalFixture,
         encode_reversal_fixture_payload(&fixture_att)?,
         &fixture_keys,
-    );
+    )?;
     let verified_fixture =
         VerifiedReversalFixture::verify(fixture_att, &fixture_env, &fixture_auth, &crypto)?;
     let recovery = RecoveryPlan {
@@ -1092,7 +1091,7 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
         SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
         &ev_metadata,
     )?;
-    let ev_env = sign_envelope(SignatureDomain::Evidence, ev_signing_payload, &engine_keys);
+    let ev_env = sign_envelope(SignatureDomain::Evidence, ev_signing_payload, &engine_keys)?;
 
     let emitted =
         emit_patch_compliance_evidence(&rec, &ev_metadata, &ev_env, &engine_auth, &crypto)?;
@@ -1247,7 +1246,7 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
         SignatureDomain::PatchPauseReceipt,
         encode_pause_receipt_payload(&receipt_raw)?,
         &agent_keys,
-    );
+    )?;
     let receipt = VerifiedPauseReceipt::verify(receipt_raw, &receipt_env, &agent_auth, &crypto)?;
 
     assert_eq!(
@@ -1431,7 +1430,7 @@ fn catalog_canonical_fields_waiver_disjointness_and_eligibility_boundaries()
         SignatureDomain::PatchEmergencyAgeWaiver,
         b"dummy".to_vec(),
         &keys_a,
-    );
+    )?;
     let blank_waiver_art = EmergencyAgeWaiver {
         tenant_id: tenant_id.clone(),
         channel_id: String::from("prod"),
@@ -1509,7 +1508,7 @@ fn catalog_canonical_fields_waiver_disjointness_and_eligibility_boundaries()
         SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&dep_snap)?,
         &signer_keyset,
-    );
+    )?;
     let verified_dep_snap =
         VerifiedCatalogSnapshot::verify(dep_snap, &dep_snap_env, &signer_auth, &crypto)?;
 
@@ -1531,14 +1530,14 @@ fn catalog_canonical_fields_waiver_disjointness_and_eligibility_boundaries()
         SignatureDomain::PatchEmergencyAgeWaiver,
         base_waiver_payload.clone(),
         &keys_a,
-    );
+    )?;
     let mut same_key_id_diff_pk = keys_b.clone();
     same_key_id_diff_pk[0].key_id = keys_a[0].key_id.clone();
     let env_same_id = sign_envelope(
         SignatureDomain::PatchEmergencyAgeWaiver,
         base_waiver_payload.clone(),
         &same_key_id_diff_pk,
-    );
+    )?;
     let auth_same_id = [
         AuthorizedSigner {
             tenant_id: &tenant_id,
@@ -1581,7 +1580,7 @@ fn catalog_canonical_fields_waiver_disjointness_and_eligibility_boundaries()
         SignatureDomain::PatchEmergencyAgeWaiver,
         base_waiver_payload,
         &diff_key_id_same_pk,
-    );
+    )?;
     let auth_same_pk = [
         AuthorizedSigner {
             tenant_id: &tenant_id,
@@ -1678,12 +1677,12 @@ fn catalog_canonical_fields_waiver_disjointness_and_eligibility_boundaries()
         SignatureDomain::PatchEmergencyAgeWaiver,
         waiver_payload.clone(),
         &keys_a,
-    );
+    )?;
     let waiver_env_b = sign_envelope(
         SignatureDomain::PatchEmergencyAgeWaiver,
         waiver_payload,
         &keys_b,
-    );
+    )?;
     let verified_waiver = VerifiedEmergencyAgeWaiver::verify(
         base_waiver,
         &waiver_env_a,
@@ -1741,7 +1740,7 @@ fn catalog_canonical_fields_waiver_disjointness_and_eligibility_boundaries()
         SignatureDomain::PatchDecisionNotToPatch,
         encode_decision_not_to_patch_payload(&other_scope_raw)?,
         &ciso_keys,
-    );
+    )?;
     let other_scope_decision =
         VerifiedDecisionNotToPatch::verify(other_scope_raw, &other_scope_env, &ciso_auth, &crypto)?;
 
@@ -1761,7 +1760,7 @@ fn catalog_canonical_fields_waiver_disjointness_and_eligibility_boundaries()
         SignatureDomain::PatchDecisionNotToPatch,
         encode_decision_not_to_patch_payload(&expired_raw)?,
         &ciso_keys,
-    );
+    )?;
     let expired_decision =
         VerifiedDecisionNotToPatch::verify(expired_raw, &expired_env, &ciso_auth, &crypto)?;
 
@@ -1845,7 +1844,7 @@ fn end_to_end_large_cycle_rejection_scope_tampering_backdating_ledger_and_stale_
         SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&big_cycle_snap)?,
         &signer_keyset,
-    );
+    )?;
     assert!(matches!(
         VerifiedCatalogSnapshot::verify(big_cycle_snap, &big_cycle_env, &signer_auth, &crypto),
         Err(PatchError::CatalogDependencyLimitExceeded { .. })
@@ -3218,7 +3217,7 @@ fn pause_receipt_endpoint_id_bounds_and_challenge_nonce_format_pinning() -> Resu
         signer_id: signer.clone(),
     };
     let payload_256 = encode_pause_receipt_payload(&receipt_256)?;
-    let env_256 = sign_envelope(SignatureDomain::PatchPauseReceipt, payload_256, &keys);
+    let env_256 = sign_envelope(SignatureDomain::PatchPauseReceipt, payload_256, &keys)?;
     let verified_256 = VerifiedPauseReceipt::verify(receipt_256, &env_256, &authorized, &crypto)?;
     assert_eq!(
         verified_256.receipt().endpoint_id.len(),
@@ -3240,7 +3239,7 @@ fn pause_receipt_endpoint_id_bounds_and_challenge_nonce_format_pinning() -> Resu
         signer_id: signer.clone(),
     };
     let payload_257 = encode_pause_receipt_payload(&receipt_257)?;
-    let env_257 = sign_envelope(SignatureDomain::PatchPauseReceipt, payload_257, &keys);
+    let env_257 = sign_envelope(SignatureDomain::PatchPauseReceipt, payload_257, &keys)?;
     assert!(matches!(
         VerifiedPauseReceipt::verify(receipt_257, &env_257, &authorized, &crypto),
         Err(PatchError::InvalidField {
@@ -3588,7 +3587,7 @@ fn public_test_support_durable_anchors_and_archives_compile_and_verify_under_def
         SignatureDomain::PatchCatalogSnapshot,
         encode_catalog_snapshot_payload(&snap_raw)?,
         &cat_keys,
-    );
+    )?;
     let verified_snap = VerifiedCatalogSnapshot::verify(snap_raw, &snap_env, &auth_cat, &crypto)?;
 
     let mut channels = BTreeMap::from([(
