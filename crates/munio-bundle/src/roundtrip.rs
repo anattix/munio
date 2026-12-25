@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use munio_contracts::digest::Sha512Digest;
+use munio_contracts::digest::{Sha256Digest, Sha512Digest};
 use munio_contracts::ids::TenantId;
 use munio_contracts::mcj1::JsonValue;
 use munio_contracts::protection::PayloadClass;
@@ -107,17 +107,45 @@ pub struct ExportRequest<'a> {
     pub verifier: &'a dyn SignatureVerifier,
 }
 
-/// Owned committed bundle snapshot captured by a [`crate::import::BundleImportSink`] from a
-/// verified [`StagedBundlePayload`], sufficient to deterministically re-export the exact `MNB-1`
-/// archive without signing keys or the original [`ExportRequest`].
+/// Owned committed bundle snapshot captured by a [`crate::import::BundleImportSink`] from an
+/// already-authenticated [`StagedBundlePayload`], sufficient to deterministically re-serialize the
+/// exact `MNB-1` archive without signing keys or the original [`ExportRequest`].
+///
+/// # Security boundary
+///
+/// A `CommittedBundleRecord` is a storage snapshot of a bundle that was previously authenticated
+/// during [`crate::import::verify_and_import_bundle`]. Re-exporting via
+/// [`reexport_committed_bundle`] validates structural integrity (limits, canonical MCJ-1 schemas,
+/// content-addressed object digests, TUF commitment graph, and detached signature metadata
+/// bindings) but performs **no** cryptographic signature verification. Any consumer receiving the
+/// re-exported archive must authenticate it through [`crate::import::verify_and_import_bundle`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommittedBundleRecord {
     /// Exact canonical `manifest.json` bytes.
     pub manifest_bytes: Vec<u8>,
     /// SHA-512 digest of `manifest_bytes`.
     pub manifest_sha512: Sha512Digest,
-    /// Complete verified TUF root chain (`trust/root/<version>.json`) keyed by version.
+    /// Authenticated out-of-band pinned TUF root metadata recorded at import time.
+    ///
+    /// Stored strictly outside archive entries and never serialized into the archive by
+    /// [`reexport_committed_bundle`]. Used to validate the boundary between
+    /// [`Self::unverified_pre_pin_roots`] and [`Self::trust_roots`] and to authorize prior-root
+    /// signatures when the archive omits the pinned root entry and begins at
+    /// `pinned_root.version + 1`.
+    pub pinned_root: TufRootMetadata,
+    /// Exact SHA-512 digest of the canonical MCJ-1 bytes of [`Self::pinned_root`].
+    pub pinned_root_sha512: Sha512Digest,
+    /// Verified TUF root chain (`trust/root/<version>.json`) starting at either
+    /// `pinned_root.version` or `pinned_root.version + 1` (omitted-pin rotation), keyed by version.
+    ///
+    /// Pre-pin archival roots never enter this map; they are stored separately in
+    /// [`Self::unverified_pre_pin_roots`].
     pub trust_roots: BTreeMap<u64, Vec<u8>>,
+    /// Explicitly unverified pre-pin archival TUF roots (`trust/root/<version>.json` with
+    /// `version < pinned_root.version`), retained strictly for lossless byte-identical re-export.
+    ///
+    /// Never treat entries in this map as authenticated trust roots.
+    pub unverified_pre_pin_roots: BTreeMap<u64, Vec<u8>>,
     /// Exact canonical `trust/timestamp.json` bytes.
     pub timestamp_bytes: Vec<u8>,
     /// Exact canonical `trust/snapshot.json` bytes.
@@ -137,8 +165,15 @@ impl CommittedBundleRecord {
         Self {
             manifest_bytes: payload.manifest_bytes.to_vec(),
             manifest_sha512: payload.manifest_sha512,
+            pinned_root: payload.pinned_root.clone(),
+            pinned_root_sha512: payload.pinned_root_sha512,
             trust_roots: payload
                 .trust_roots
+                .iter()
+                .map(|(&ver, &bytes)| (ver, bytes.to_vec()))
+                .collect(),
+            unverified_pre_pin_roots: payload
+                .unverified_pre_pin_roots
                 .iter()
                 .map(|(&ver, &bytes)| (ver, bytes.to_vec()))
                 .collect(),
@@ -193,7 +228,22 @@ fn verify_exported_envelope_against_spec(
     spec: &TufKeySpec,
     verifier: &dyn SignatureVerifier,
 ) -> Result<(), BundleError> {
+    if env.domain != domain || env.suite != suite || spec.suite != suite {
+        return Err(BundleError::TrustChainInvalid {
+            detail: "exported signature envelope domain or suite disagrees with TUF root key specification",
+        });
+    }
+    if env.components.len() != spec.components.len() {
+        return Err(BundleError::TrustChainInvalid {
+            detail: "exported signature component count disagrees with TUF root key specification",
+        });
+    }
     for (comp, trusted) in env.components.iter().zip(spec.components.iter()) {
+        if comp.algorithm != trusted.algorithm || comp.key_id != trusted.key_id {
+            return Err(BundleError::TrustChainInvalid {
+                detail: "exported signature component algorithm or key_id disagrees with TUF root key specification",
+            });
+        }
         let preimage = encode_signature_preimage(domain, suite, &trusted.algorithm, subject_bytes)
             .map_err(|_| BundleError::TrustChainInvalid {
                 detail: "exported signature preimage encoding failed",
@@ -224,7 +274,7 @@ fn verify_exported_envelope_against_spec(
 )]
 fn sign_target(
     key: &RoleSigningKey,
-    root_version: Option<u64>,
+    sig_path: String,
     target_path: &str,
     subject_bytes: &[u8],
     specs: &[&TufKeySpec],
@@ -232,20 +282,6 @@ fn sign_target(
     signer: &dyn SignatureSigner,
     verifier: &dyn SignatureVerifier,
 ) -> Result<(String, Vec<u8>), BundleError> {
-    let sig_path = match (key.role, root_version) {
-        (BundleRole::Root, Some(ver)) => format!("signatures/root/{ver}/{}.json", key.key_id),
-        (BundleRole::Root, None) => {
-            return Err(BundleError::TrustChainInvalid {
-                detail: "root detached signature requires explicit target root version",
-            });
-        }
-        (_, None) => format!("signatures/{}/{}.json", key.role.as_str(), key.key_id),
-        (_, Some(_)) => {
-            return Err(BundleError::TrustChainInvalid {
-                detail: "non-root detached signature must not carry a root version",
-            });
-        }
-    };
     let domain = key.role.expected_domain();
     let env =
         sign_cosignature_envelope(domain, key.suite, subject_bytes, &key.signing_keys, signer)?;
@@ -279,7 +315,7 @@ fn sign_target(
 
 fn insert_signed_detached_entry(
     key: &RoleSigningKey,
-    root_version: Option<u64>,
+    sig_path: String,
     target_path: &str,
     subject_bytes: &[u8],
     specs: &[&TufKeySpec],
@@ -288,7 +324,7 @@ fn insert_signed_detached_entry(
 ) -> Result<(), BundleError> {
     let (sig_path, sig_bytes) = sign_target(
         key,
-        root_version,
+        sig_path,
         target_path,
         subject_bytes,
         specs,
@@ -304,6 +340,15 @@ fn insert_signed_detached_entry(
     }
     archive_map.insert(sig_path, sig_bytes);
     Ok(())
+}
+
+fn role_threshold(root: &TufRootMetadata, role: BundleRole) -> Result<usize, BundleError> {
+    root.roles
+        .get(&role)
+        .map(|spec| spec.threshold)
+        .ok_or(BundleError::TrustChainInvalid {
+            detail: "TUF root missing required role definition",
+        })
 }
 
 fn authorized_key_spec_for_role<'a>(
@@ -341,9 +386,18 @@ fn validate_signer_matches_spec(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum PlannedTarget {
+    RootHop(usize),
+    Timestamp,
+    Snapshot,
+    Targets,
+    Manifest,
+}
+
 struct PlannedSignature<'a> {
     key: &'a RoleSigningKey,
-    hop_idx: Option<usize>,
+    target: PlannedTarget,
     specs: Vec<&'a TufKeySpec>,
 }
 
@@ -370,7 +424,14 @@ fn validate_and_plan_export_signatures<'a>(
                 detail: "duplicate role signer key_id in export request",
             });
         }
-        if key.role != BundleRole::Root {
+        let non_root_target = match key.role {
+            BundleRole::Timestamp => Some(PlannedTarget::Timestamp),
+            BundleRole::Snapshot => Some(PlannedTarget::Snapshot),
+            BundleRole::Targets => Some(PlannedTarget::Targets),
+            BundleRole::Manifest => Some(PlannedTarget::Manifest),
+            BundleRole::Root => None,
+        };
+        if let Some(target) = non_root_target {
             let Some(spec) = authorized_key_spec_for_role(active_root, key.role, &key.key_id)
             else {
                 return Err(BundleError::TrustChainInvalid {
@@ -384,7 +445,7 @@ fn validate_and_plan_export_signatures<'a>(
                 .insert(spec.crypto_identity());
             planned.push(PlannedSignature {
                 key,
-                hop_idx: None,
+                target,
                 specs: vec![spec],
             });
             continue;
@@ -415,7 +476,7 @@ fn validate_and_plan_export_signatures<'a>(
             matched_any_hop = true;
             planned.push(PlannedSignature {
                 key,
-                hop_idx: Some(idx),
+                target: PlannedTarget::RootHop(idx),
                 specs: hop_specs,
             });
         }
@@ -432,13 +493,8 @@ fn validate_and_plan_export_signatures<'a>(
         BundleRole::Targets,
         BundleRole::Manifest,
     ] {
-        let Some(role_spec) = active_root.roles.get(&role) else {
-            return Err(BundleError::TrustChainInvalid {
-                detail: "active TUF root missing required role specification",
-            });
-        };
         let satisfied = non_root_identities.get(&role).map_or(0, BTreeSet::len);
-        if satisfied < role_spec.threshold {
+        if satisfied < role_threshold(active_root, role)? {
             return Err(BundleError::TrustChainInvalid {
                 detail: "export signers do not satisfy active TUF role threshold",
             });
@@ -446,31 +502,23 @@ fn validate_and_plan_export_signatures<'a>(
     }
 
     for (idx, root_meta) in root_chain.iter().enumerate() {
-        let Some(cur_role) = root_meta.roles.get(&BundleRole::Root) else {
-            return Err(BundleError::TrustChainInvalid {
-                detail: "TUF root missing root role specification",
-            });
-        };
+        let cur_threshold = role_threshold(root_meta, BundleRole::Root)?;
         if idx == 0 {
             if !hop_current_identities[0].is_empty()
-                && hop_current_identities[0].len() < cur_role.threshold
+                && hop_current_identities[0].len() < cur_threshold
             {
                 return Err(BundleError::TrustChainInvalid {
                     detail: "export signers do not satisfy base TUF root threshold",
                 });
             }
         } else {
-            let Some(prev_role) = root_chain[idx - 1].roles.get(&BundleRole::Root) else {
-                return Err(BundleError::TrustChainInvalid {
-                    detail: "prior TUF root missing root role specification",
-                });
-            };
-            if hop_prev_identities[idx].len() < prev_role.threshold {
+            let prev_threshold = role_threshold(&root_chain[idx - 1], BundleRole::Root)?;
+            if hop_prev_identities[idx].len() < prev_threshold {
                 return Err(BundleError::TrustChainInvalid {
                     detail: "export signers do not satisfy prior TUF root rotation threshold",
                 });
             }
-            if hop_current_identities[idx].len() < cur_role.threshold {
+            if hop_current_identities[idx].len() < cur_threshold {
                 return Err(BundleError::TrustChainInvalid {
                     detail: "export signers do not satisfy rotated TUF root threshold",
                 });
@@ -731,46 +779,47 @@ pub fn export_bundle(req: &ExportRequest<'_>) -> Result<ExportedBundle, BundleEr
             dimension: "detached_signatures",
         });
     }
-    for PlannedSignature {
-        key,
-        hop_idx,
-        specs,
-    } in planned_sigs
-    {
-        if let Some(idx) = hop_idx {
-            let root_meta = &req.root_chain[idx];
-            let (root_path, root_bytes) = &encoded_roots[idx];
-            insert_signed_detached_entry(
-                key,
-                Some(root_meta.version),
-                root_path,
-                root_bytes,
-                &specs,
-                req,
-                &mut archive_map,
-            )?;
-        } else {
-            let (target_path, subject_bytes): (&str, &[u8]) = match key.role {
-                BundleRole::Timestamp => ("trust/timestamp.json", &timestamp_bytes),
-                BundleRole::Snapshot => ("trust/snapshot.json", &snapshot_bytes),
-                BundleRole::Targets => ("trust/targets.json", &targets_bytes),
-                BundleRole::Manifest => ("manifest.json", &manifest_bytes),
-                BundleRole::Root => {
-                    return Err(BundleError::TrustChainInvalid {
-                        detail: "root signer missing target hop",
-                    });
-                }
-            };
-            insert_signed_detached_entry(
-                key,
-                None,
-                target_path,
-                subject_bytes,
-                &specs,
-                req,
-                &mut archive_map,
-            )?;
-        }
+    for PlannedSignature { key, target, specs } in planned_sigs {
+        let (sig_path, target_path, subject_bytes): (String, &str, &[u8]) = match target {
+            PlannedTarget::RootHop(idx) => {
+                let root_meta = &req.root_chain[idx];
+                let (root_path, root_bytes) = &encoded_roots[idx];
+                (
+                    format!("signatures/root/{}/{}.json", root_meta.version, key.key_id),
+                    root_path.as_str(),
+                    root_bytes.as_slice(),
+                )
+            }
+            PlannedTarget::Timestamp => (
+                format!("signatures/timestamp/{}.json", key.key_id),
+                "trust/timestamp.json",
+                &timestamp_bytes,
+            ),
+            PlannedTarget::Snapshot => (
+                format!("signatures/snapshot/{}.json", key.key_id),
+                "trust/snapshot.json",
+                &snapshot_bytes,
+            ),
+            PlannedTarget::Targets => (
+                format!("signatures/targets/{}.json", key.key_id),
+                "trust/targets.json",
+                &targets_bytes,
+            ),
+            PlannedTarget::Manifest => (
+                format!("signatures/manifest/{}.json", key.key_id),
+                "manifest.json",
+                &manifest_bytes,
+            ),
+        };
+        insert_signed_detached_entry(
+            key,
+            sig_path,
+            target_path,
+            subject_bytes,
+            &specs,
+            req,
+            &mut archive_map,
+        )?;
     }
 
     // 6. Emit deterministic canonical MNB-1 POSIX ustar archive (BTreeMap keys are sorted lexically).
@@ -797,20 +846,62 @@ fn check_byte_limit(len: usize, max: u64, dimension: &'static str) -> Result<(),
     Ok(())
 }
 
-/// Deterministically re-export a previously imported `MNB-1` archive solely from its committed
-/// [`CommittedBundleRecord`], without requiring signing keys or the original [`ExportRequest`].
+fn signature_matches_key_spec(
+    sig: &DetachedSignatureFile,
+    spec: &TufKeySpec,
+) -> Result<(), BundleError> {
+    if sig.suite != spec.suite {
+        return Err(BundleError::TrustChainInvalid {
+            detail: "committed detached signature suite disagrees with TUF root key specification",
+        });
+    }
+    if sig.components.len() != spec.components.len()
+        || sig
+            .components
+            .iter()
+            .zip(spec.components.iter())
+            .any(|(comp, trusted)| {
+                comp.algorithm != trusted.algorithm || comp.key_id != trusted.key_id
+            })
+    {
+        return Err(BundleError::TrustChainInvalid {
+            detail: "committed detached signature components disagree with TUF root key specification",
+        });
+    }
+    Ok(())
+}
+
+/// Deterministically re-serialize an already-authenticated `MNB-1` archive solely from its
+/// committed [`CommittedBundleRecord`], without requiring signing keys or the original
+/// [`ExportRequest`].
 ///
-/// Validates admission limits, canonical MCJ-1 encoding of every metadata and signature document,
-/// exact manifest bijection and dual-hash integrity for every `trust/root/*` and `objects/*` entry,
-/// and deterministic lexical `MNB-1` ustar serialization.
+/// # Structural integrity vs. cryptographic authentication
+///
+/// This function validates **structural integrity** of committed storage state prior to emitting
+/// archive bytes:
+/// - admission [`BundleLimits`] across manifest, metadata, objects, and signatures;
+/// - canonical MCJ-1 parsing of `manifest.json`, TUF metadata, and detached signatures;
+/// - strict root-chain contiguity, artifact-class agreement, pinned-root anchor integrity, and
+///   boundary validation between [`CommittedBundleRecord::unverified_pre_pin_roots`] (`< pinned`)
+///   and [`CommittedBundleRecord::trust_roots`] (starting at `pinned` with matching digest, or
+///   `pinned + 1` for omitted-pin rotation);
+/// - exact content-addressed object path digests (`objects/<alg>/<hex>`), manifest bijection, and
+///   the full TUF commitment graph (`timestamp -> snapshot -> targets -> manifest/objects`);
+/// - detached signature path/role/key/domain/target/subject-digest binding, authorized root key
+///   membership (rejecting orphan or unauthorized signatures), and role/rotation threshold counts.
+///
+/// It does **not** perform cryptographic signature verification and **never** serves as fresh
+/// cryptographic authentication. Cryptographic authentication against an out-of-band pinned trust
+/// root remains strictly the responsibility of [`crate::import::verify_and_import_bundle`].
 ///
 /// # Errors
 ///
-/// Returns [`BundleError`] if limits, canonical MCJ-1 metadata schemas, path classes, manifest
-/// bijection, or payload digests fail verification.
+/// Returns [`BundleError`] if limits, canonical MCJ-1 metadata schemas, path classes, root-chain
+/// continuity, content addresses, manifest bijection, TUF commitments, or detached signature
+/// structural bindings fail validation.
 #[expect(
     clippy::too_many_lines,
-    reason = "Keeping committed-state validation and deterministic archive assembly linear makes audit order unambiguous"
+    reason = "Keeping committed-state structural validation and deterministic archive assembly linear makes audit order unambiguous"
 )]
 pub fn reexport_committed_bundle(
     committed: &CommittedBundleRecord,
@@ -831,15 +922,44 @@ pub fn reexport_committed_bundle(
             dimension: "manifest_objects",
         });
     }
+    let manifest_len = len_u64(committed.manifest_bytes.len(), "manifest_bytes")?;
+    let manifest_sha256 = try_sha256(&committed.manifest_bytes)?;
     let manifest_sha512 = try_sha512(&committed.manifest_bytes)?;
     if manifest_sha512 != committed.manifest_sha512 {
         return Err(BundleError::DigestMismatch {
             path: "manifest.json".to_owned(),
         });
     }
-    if committed.trust_roots.is_empty() {
+    committed.pinned_root.validate()?;
+    if committed.pinned_root.artifact_class != manifest.artifact_class {
+        return Err(BundleError::TrustChainInvalid {
+            detail: "committed pinned TUF root artifact_class disagrees with manifest",
+        });
+    }
+    let pinned_canonical_bytes = committed.pinned_root.to_mcj1_bytes()?;
+    if try_sha512(&pinned_canonical_bytes)? != committed.pinned_root_sha512 {
+        return Err(BundleError::TrustChainInvalid {
+            detail: "committed pinned TUF root canonical digest disagrees with pinned_root_sha512",
+        });
+    }
+    let pinned_ver = committed.pinned_root.version;
+    let Some(&min_verified_root_ver) = committed.trust_roots.keys().next() else {
         return Err(BundleError::MissingEntry {
             path: "trust/root/1.json".to_owned(),
+        });
+    };
+    if let Some(&max_pre_pin_ver) = committed.unverified_pre_pin_roots.keys().next_back()
+        && max_pre_pin_ver >= pinned_ver
+    {
+        return Err(BundleError::TrustChainInvalid {
+            detail: "unverified pre-pin TUF root overlaps or exceeds pinned root version",
+        });
+    }
+    if min_verified_root_ver != pinned_ver
+        && Some(min_verified_root_ver) != pinned_ver.checked_add(1)
+    {
+        return Err(BundleError::TrustChainInvalid {
+            detail: "committed verified trust root chain does not start at pinned root or immediate successor",
         });
     }
     if committed.signatures.len() > limits.max_detached_signatures {
@@ -850,12 +970,23 @@ pub fn reexport_committed_bundle(
 
     let mut archive_map: BTreeMap<String, &[u8]> = BTreeMap::new();
     let mut manifestable: BTreeMap<String, &[u8]> = BTreeMap::new();
+    let mut subject_digests: BTreeMap<String, (Sha256Digest, Sha512Digest)> = BTreeMap::new();
     archive_map.insert(
         "manifest.json".to_owned(),
         committed.manifest_bytes.as_slice(),
     );
+    subject_digests.insert(
+        "manifest.json".to_owned(),
+        (manifest_sha256, manifest_sha512),
+    );
 
-    for (&ver, root_bytes) in &committed.trust_roots {
+    let mut all_roots: BTreeMap<u64, TufRootMetadata> = BTreeMap::new();
+    let mut prev_root_ver: Option<u64> = None;
+    for (&ver, root_bytes) in committed
+        .unverified_pre_pin_roots
+        .iter()
+        .chain(committed.trust_roots.iter())
+    {
         check_byte_limit(
             root_bytes.len(),
             limits.max_single_object_bytes,
@@ -868,20 +999,53 @@ pub fn reexport_committed_bundle(
                 detail: "committed TUF root version disagrees with map key",
             });
         }
+        if parsed.artifact_class != manifest.artifact_class {
+            return Err(BundleError::TrustChainInvalid {
+                detail: "committed TUF root artifact_class disagrees with manifest",
+            });
+        }
+        if let Some(prev) = prev_root_ver
+            && Some(ver) != prev.checked_add(1)
+        {
+            return Err(BundleError::TrustChainInvalid {
+                detail: "committed TUF root chain is not strictly contiguous",
+            });
+        }
+        prev_root_ver = Some(ver);
         let path = format!("trust/root/{ver}.json");
+        let root_sha256 = try_sha256(root_bytes)?;
+        let root_sha512 = try_sha512(root_bytes)?;
+        if ver == pinned_ver && root_sha512 != committed.pinned_root_sha512 {
+            return Err(BundleError::TrustChainInvalid {
+                detail: "archive root at pinned version diverges from pinned digest",
+            });
+        }
+        subject_digests.insert(path.clone(), (root_sha256, root_sha512));
         manifestable.insert(path.clone(), root_bytes.as_slice());
         archive_map.insert(path, root_bytes.as_slice());
+        all_roots.insert(ver, parsed);
     }
+    let Some(active_root) = all_roots.values().next_back() else {
+        return Err(BundleError::MissingEntry {
+            path: "trust/root/1.json".to_owned(),
+        });
+    };
 
     check_byte_limit(
         committed.timestamp_bytes.len(),
         limits.max_single_object_bytes,
         "single_object_bytes",
     )?;
-    let _ = TufTimestampMetadata::from_mcj1_bytes_with_max_depth(
+    let timestamp = TufTimestampMetadata::from_mcj1_bytes_with_max_depth(
         &committed.timestamp_bytes,
         limits.max_nesting_depth,
     )?;
+    let timestamp_sha256 = try_sha256(&committed.timestamp_bytes)?;
+    let timestamp_sha512 = try_sha512(&committed.timestamp_bytes)?;
+    subject_digests.insert(
+        "trust/timestamp.json".to_owned(),
+        (timestamp_sha256, timestamp_sha512),
+    );
     archive_map.insert(
         "trust/timestamp.json".to_owned(),
         committed.timestamp_bytes.as_slice(),
@@ -892,10 +1056,30 @@ pub fn reexport_committed_bundle(
         limits.max_single_object_bytes,
         "single_object_bytes",
     )?;
-    let _ = TufSnapshotMetadata::from_mcj1_bytes_with_max_depth(
+    let snapshot_len = len_u64(committed.snapshot_bytes.len(), "single_object_bytes")?;
+    let snapshot_sha256 = try_sha256(&committed.snapshot_bytes)?;
+    let snapshot_sha512 = try_sha512(&committed.snapshot_bytes)?;
+    if snapshot_len != timestamp.snapshot_size
+        || snapshot_sha256 != timestamp.snapshot_sha256
+        || snapshot_sha512 != timestamp.snapshot_sha512
+    {
+        return Err(BundleError::DigestMismatch {
+            path: "trust/snapshot.json".to_owned(),
+        });
+    }
+    let snapshot = TufSnapshotMetadata::from_mcj1_bytes_with_max_depth(
         &committed.snapshot_bytes,
         limits.max_nesting_depth,
     )?;
+    if snapshot.version != timestamp.snapshot_version {
+        return Err(BundleError::TrustChainInvalid {
+            detail: "TUF snapshot version disagrees with timestamp",
+        });
+    }
+    subject_digests.insert(
+        "trust/snapshot.json".to_owned(),
+        (snapshot_sha256, snapshot_sha512),
+    );
     archive_map.insert(
         "trust/snapshot.json".to_owned(),
         committed.snapshot_bytes.as_slice(),
@@ -906,31 +1090,58 @@ pub fn reexport_committed_bundle(
         limits.max_single_object_bytes,
         "single_object_bytes",
     )?;
-    let _ = TufTargetsMetadata::from_mcj1_bytes_with_max_depth(
+    let targets_len = len_u64(committed.targets_bytes.len(), "single_object_bytes")?;
+    let targets_sha256 = try_sha256(&committed.targets_bytes)?;
+    let targets_sha512 = try_sha512(&committed.targets_bytes)?;
+    if targets_len != snapshot.targets_size
+        || targets_sha256 != snapshot.targets_sha256
+        || targets_sha512 != snapshot.targets_sha512
+    {
+        return Err(BundleError::DigestMismatch {
+            path: "trust/targets.json".to_owned(),
+        });
+    }
+    let targets = TufTargetsMetadata::from_mcj1_bytes_with_max_depth(
         &committed.targets_bytes,
         limits.max_nesting_depth,
     )?;
+    if targets.version != snapshot.targets_version {
+        return Err(BundleError::TrustChainInvalid {
+            detail: "TUF targets version disagrees with snapshot",
+        });
+    }
+    subject_digests.insert(
+        "trust/targets.json".to_owned(),
+        (targets_sha256, targets_sha512),
+    );
     archive_map.insert(
         "trust/targets.json".to_owned(),
         committed.targets_bytes.as_slice(),
     );
 
+    let mut object_path_digests: BTreeMap<&str, (ObjectDigestAlgorithm, String)> = BTreeMap::new();
     for (path, obj_bytes) in &committed.objects {
-        if !matches!(classify_entry_path(path)?, EntryPathClass::Object { .. }) {
+        let EntryPathClass::Object {
+            algorithm,
+            digest_hex,
+        } = classify_entry_path(path)?
+        else {
             return Err(BundleError::InvalidEntryPath {
                 path: BundleError::sanitize(path),
             });
-        }
+        };
         check_byte_limit(
             obj_bytes.len(),
             limits.max_single_object_bytes,
             "single_object_bytes",
         )?;
+        object_path_digests.insert(path.as_str(), (algorithm, digest_hex));
         manifestable.insert(path.clone(), obj_bytes.as_slice());
         archive_map.insert(path.clone(), obj_bytes.as_slice());
     }
 
     let mut declared_paths: BTreeSet<&str> = BTreeSet::new();
+    let mut verified_object_targets: BTreeMap<&str, TargetFileDigest> = BTreeMap::new();
     for m_entry in &manifest.entries {
         declared_paths.insert(m_entry.path.as_str());
         let Some(&payload) = manifestable.get(m_entry.path.as_str()) else {
@@ -939,8 +1150,12 @@ pub fn reexport_committed_bundle(
             });
         };
         let payload_len = len_u64(payload.len(), "single_object_bytes")?;
-        let actual_sha256 = try_sha256(payload)?;
-        let actual_sha512 = try_sha512(payload)?;
+        let (actual_sha256, actual_sha512) =
+            if let Some(&digests) = subject_digests.get(m_entry.path.as_str()) {
+                digests
+            } else {
+                (try_sha256(payload)?, try_sha512(payload)?)
+            };
         if payload_len != m_entry.size
             || actual_sha256 != m_entry.sha256
             || actual_sha512 != m_entry.sha512
@@ -948,6 +1163,24 @@ pub fn reexport_committed_bundle(
             return Err(BundleError::DigestMismatch {
                 path: BundleError::sanitize(&m_entry.path),
             });
+        }
+        if let Some((alg, expected_hex)) = object_path_digests.get(m_entry.path.as_str()) {
+            let computed_hex = match alg {
+                ObjectDigestAlgorithm::Sha256 => actual_sha256.to_hex(),
+            };
+            if computed_hex != *expected_hex {
+                return Err(BundleError::DigestMismatch {
+                    path: BundleError::sanitize(&m_entry.path),
+                });
+            }
+            verified_object_targets.insert(
+                m_entry.path.as_str(),
+                TargetFileDigest {
+                    size: payload_len,
+                    sha256: actual_sha256,
+                    sha512: actual_sha512,
+                },
+            );
         }
     }
     for path in manifestable.keys() {
@@ -958,25 +1191,213 @@ pub fn reexport_committed_bundle(
         }
     }
 
+    if manifest_len != snapshot.manifest_size
+        || manifest_sha256 != snapshot.manifest_sha256
+        || manifest_sha512 != snapshot.manifest_sha512
+    {
+        return Err(BundleError::DigestMismatch {
+            path: "manifest.json".to_owned(),
+        });
+    }
+    let Some(target_manifest) = targets.targets.get("manifest.json") else {
+        return Err(BundleError::TrustChainInvalid {
+            detail: "TUF targets missing manifest.json commitment",
+        });
+    };
+    if target_manifest.size != manifest_len
+        || target_manifest.sha256 != manifest_sha256
+        || target_manifest.sha512 != manifest_sha512
+    {
+        return Err(BundleError::DigestMismatch {
+            path: "manifest.json".to_owned(),
+        });
+    }
+
+    for (&obj_path, cached_digest) in &verified_object_targets {
+        let Some(t_digest) = targets.targets.get(obj_path) else {
+            return Err(BundleError::UndeclaredEntry {
+                path: BundleError::sanitize(obj_path),
+            });
+        };
+        if t_digest != cached_digest {
+            return Err(BundleError::DigestMismatch {
+                path: BundleError::sanitize(obj_path),
+            });
+        }
+    }
+    for t_path in targets.targets.keys() {
+        if t_path != "manifest.json" && !verified_object_targets.contains_key(t_path.as_str()) {
+            return Err(BundleError::MissingEntry {
+                path: BundleError::sanitize(t_path),
+            });
+        }
+    }
+
+    let mut non_root_signers: BTreeMap<BundleRole, BTreeSet<CryptoKeyIdentity>> = BTreeMap::new();
+    let mut root_cur_signers: BTreeMap<u64, BTreeSet<CryptoKeyIdentity>> = BTreeMap::new();
+    let mut root_prev_signers: BTreeMap<u64, BTreeSet<CryptoKeyIdentity>> = BTreeMap::new();
+    let mut root_versions_with_sigs: BTreeSet<u64> = BTreeSet::new();
+
     for (sig_path, sig_bytes) in &committed.signatures {
-        if !matches!(
-            classify_entry_path(sig_path)?,
-            EntryPathClass::Signature { .. }
-        ) {
+        let EntryPathClass::Signature {
+            role,
+            root_version,
+            key_id,
+        } = classify_entry_path(sig_path)?
+        else {
             return Err(BundleError::InvalidEntryPath {
                 path: BundleError::sanitize(sig_path),
             });
-        }
+        };
         check_byte_limit(
             sig_bytes.len(),
             limits.max_signature_file_bytes,
             "signature_file_bytes",
         )?;
-        let _ = DetachedSignatureFile::from_mcj1_bytes_with_max_depth(
+        let sig = DetachedSignatureFile::from_mcj1_bytes_with_max_depth(
             sig_bytes,
             limits.max_nesting_depth,
         )?;
+        if sig.role != role || sig.key_id != key_id {
+            return Err(BundleError::TrustChainInvalid {
+                detail: "detached signature file role or key_id disagrees with path",
+            });
+        }
+        if sig.domain != role.expected_domain() {
+            return Err(BundleError::TrustChainInvalid {
+                detail: "detached signature domain disagrees with role",
+            });
+        }
+        let expected_target = match (role, root_version) {
+            (BundleRole::Root, Some(ver)) => format!("trust/root/{ver}.json"),
+            (BundleRole::Timestamp, None) => "trust/timestamp.json".to_owned(),
+            (BundleRole::Snapshot, None) => "trust/snapshot.json".to_owned(),
+            (BundleRole::Targets, None) => "trust/targets.json".to_owned(),
+            (BundleRole::Manifest, None) => "manifest.json".to_owned(),
+            _ => {
+                return Err(BundleError::TrustChainInvalid {
+                    detail: "detached signature path disagrees with target_path",
+                });
+            }
+        };
+        if sig.target_path != expected_target {
+            return Err(BundleError::TrustChainInvalid {
+                detail: "detached signature path disagrees with target_path",
+            });
+        }
+        let Some(&(target_sha256, target_sha512)) = subject_digests.get(&expected_target) else {
+            return Err(BundleError::UndeclaredEntry {
+                path: BundleError::sanitize(sig_path),
+            });
+        };
+        if sig.subject_sha256 != target_sha256 || sig.subject_sha512 != target_sha512 {
+            return Err(BundleError::DigestMismatch {
+                path: BundleError::sanitize(&expected_target),
+            });
+        }
+
+        if let Some(ver) = root_version {
+            let cur_spec = all_roots
+                .get(&ver)
+                .and_then(|tr| authorized_key_spec_for_role(tr, BundleRole::Root, &key_id));
+            let prev_root = ver.checked_sub(1).and_then(|pv| {
+                all_roots
+                    .get(&pv)
+                    .or_else(|| (pv == pinned_ver).then_some(&committed.pinned_root))
+            });
+            let prev_spec = prev_root
+                .and_then(|pr| authorized_key_spec_for_role(pr, BundleRole::Root, &key_id));
+            if ver <= pinned_ver {
+                // Mirror import ownership for roots at or below the pin: the current root owns
+                // any signature whose logical key_id it authorizes, and the immediate predecessor
+                // is consulted only when the current root does not authorize that key_id.
+                if let Some(spec) = cur_spec {
+                    signature_matches_key_spec(&sig, spec)?;
+                    root_cur_signers
+                        .entry(ver)
+                        .or_default()
+                        .insert(spec.crypto_identity());
+                } else if let Some(spec) = prev_spec {
+                    signature_matches_key_spec(&sig, spec)?;
+                } else {
+                    return Err(BundleError::UndeclaredEntry {
+                        path: BundleError::sanitize(sig_path),
+                    });
+                }
+            } else {
+                if cur_spec.is_none() && prev_spec.is_none() {
+                    return Err(BundleError::UndeclaredEntry {
+                        path: BundleError::sanitize(sig_path),
+                    });
+                }
+                if let Some(spec) = cur_spec {
+                    signature_matches_key_spec(&sig, spec)?;
+                    root_cur_signers
+                        .entry(ver)
+                        .or_default()
+                        .insert(spec.crypto_identity());
+                }
+                if let Some(spec) = prev_spec {
+                    signature_matches_key_spec(&sig, spec)?;
+                    root_prev_signers
+                        .entry(ver)
+                        .or_default()
+                        .insert(spec.crypto_identity());
+                }
+            }
+            root_versions_with_sigs.insert(ver);
+        } else {
+            let Some(spec) = authorized_key_spec_for_role(active_root, role, &key_id) else {
+                return Err(BundleError::UndeclaredEntry {
+                    path: BundleError::sanitize(sig_path),
+                });
+            };
+            signature_matches_key_spec(&sig, spec)?;
+            non_root_signers
+                .entry(role)
+                .or_default()
+                .insert(spec.crypto_identity());
+        }
         archive_map.insert(sig_path.clone(), sig_bytes.as_slice());
+    }
+
+    for role in [
+        BundleRole::Timestamp,
+        BundleRole::Snapshot,
+        BundleRole::Targets,
+        BundleRole::Manifest,
+    ] {
+        let satisfied = non_root_signers.get(&role).map_or(0, BTreeSet::len);
+        if satisfied < role_threshold(active_root, role)? {
+            return Err(BundleError::TrustChainInvalid {
+                detail: "committed signatures do not satisfy TUF role threshold",
+            });
+        }
+    }
+
+    let mut prev_verified_root = &committed.pinned_root;
+    for (&ver, cur_root) in all_roots.range(min_verified_root_ver..) {
+        let cur_threshold = role_threshold(cur_root, BundleRole::Root)?;
+        if ver == pinned_ver {
+            if root_versions_with_sigs.contains(&ver) {
+                let satisfied = root_cur_signers.get(&ver).map_or(0, BTreeSet::len);
+                if satisfied < cur_threshold {
+                    return Err(BundleError::TrustChainInvalid {
+                        detail: "committed signatures do not satisfy base TUF root threshold",
+                    });
+                }
+            }
+        } else {
+            let prev_threshold = role_threshold(prev_verified_root, BundleRole::Root)?;
+            let prev_satisfied = root_prev_signers.get(&ver).map_or(0, BTreeSet::len);
+            let cur_satisfied = root_cur_signers.get(&ver).map_or(0, BTreeSet::len);
+            if prev_satisfied < prev_threshold || cur_satisfied < cur_threshold {
+                return Err(BundleError::TrustChainInvalid {
+                    detail: "committed signatures do not satisfy TUF root rotation threshold",
+                });
+            }
+        }
+        prev_verified_root = cur_root;
     }
 
     let archive_bytes = write_mnb1_archive(
@@ -1169,4 +1590,418 @@ pub fn compare_round_trip(
         manifest_sha512,
         reexported_archive_sha512,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use munio_crypto::digest::{DigestError, try_sha256, try_sha512};
+    use munio_crypto::registry::{SignatureDomain, SignatureSuite};
+    use munio_crypto::roles::SignatureVerifier;
+    use munio_crypto::verify::{CoSignatureEnvelope, ComponentSignature, TrustedComponentKey};
+    use munio_custody::secret::SecretVec;
+    use munio_custody::sign::SigningComponentKey;
+
+    use super::{
+        RoleSigningKey, signature_matches_key_spec, validate_signer_matches_spec,
+        verify_exported_envelope_against_spec,
+    };
+    use crate::error::BundleError;
+    use crate::manifest::{BundleRole, DetachedSignatureFile, MNB1_SCHEMA_VERSION, TufKeySpec};
+
+    struct AcceptAllVerifier;
+    impl SignatureVerifier for AcceptAllVerifier {
+        fn verify_component(
+            &self,
+            _algorithm: &str,
+            _public_key: &[u8],
+            _message: &[u8],
+            _context: Option<&[u8]>,
+            _signature: &[u8],
+        ) -> bool {
+            true
+        }
+    }
+
+    struct RejectAllVerifier;
+    impl SignatureVerifier for RejectAllVerifier {
+        fn verify_component(
+            &self,
+            _algorithm: &str,
+            _public_key: &[u8],
+            _message: &[u8],
+            _context: Option<&[u8]>,
+            _signature: &[u8],
+        ) -> bool {
+            false
+        }
+    }
+
+    fn sample_spec_and_envelope(
+        suite: SignatureSuite,
+        domain: SignatureDomain,
+        subject: &[u8],
+    ) -> Result<(TufKeySpec, CoSignatureEnvelope), DigestError> {
+        let trusted: Vec<TrustedComponentKey> = suite
+            .component_algorithms()
+            .iter()
+            .enumerate()
+            .map(|(idx, &alg)| TrustedComponentKey {
+                algorithm: alg.to_owned(),
+                key_id: format!("k-c{idx}"),
+                public_key: vec![0x11u8.wrapping_add(idx as u8); 32],
+            })
+            .collect();
+        let components: Vec<ComponentSignature> = suite
+            .component_algorithms()
+            .iter()
+            .enumerate()
+            .map(|(idx, &alg)| ComponentSignature {
+                algorithm: alg.to_owned(),
+                key_id: format!("k-c{idx}"),
+                signature: vec![0x22u8.wrapping_add(idx as u8); 64],
+            })
+            .collect();
+        let spec = TufKeySpec {
+            suite,
+            components: trusted,
+        };
+        let env = CoSignatureEnvelope {
+            domain,
+            suite,
+            subject_sha256: try_sha256(subject)?,
+            subject_sha512: try_sha512(subject)?,
+            canonical_subject: subject.to_vec(),
+            components,
+        };
+        Ok((spec, env))
+    }
+
+    #[test]
+    fn verify_exported_envelope_against_spec_rejects_domain_suite_count_and_identity_mismatches()
+    -> Result<(), DigestError> {
+        let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+        let domain = SignatureDomain::ContentManifest;
+        let subject = b"{\"schema_version\":\"0.1\"}";
+        let (spec, env) = sample_spec_and_envelope(suite, domain, subject)?;
+
+        // Baseline valid envelope passes under accepting verifier and fails under rejecting verifier.
+        assert_eq!(
+            verify_exported_envelope_against_spec(
+                domain,
+                suite,
+                subject,
+                &env,
+                &spec,
+                &AcceptAllVerifier,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            verify_exported_envelope_against_spec(
+                domain,
+                suite,
+                subject,
+                &env,
+                &spec,
+                &RejectAllVerifier,
+            ),
+            Err(BundleError::TrustChainInvalid {
+                detail: "exported signature failed verification against TUF root public key",
+            })
+        );
+
+        // Domain mismatch.
+        let mut bad_domain = env.clone();
+        bad_domain.domain = SignatureDomain::TrustRootUpdate;
+        assert_eq!(
+            verify_exported_envelope_against_spec(
+                domain,
+                suite,
+                subject,
+                &bad_domain,
+                &spec,
+                &AcceptAllVerifier,
+            ),
+            Err(BundleError::TrustChainInvalid {
+                detail: "exported signature envelope domain or suite disagrees with TUF root key specification",
+            })
+        );
+
+        // Envelope suite mismatch.
+        let mut bad_env_suite = env.clone();
+        bad_env_suite.suite = SignatureSuite::Mns2Ed25519MlDsa65;
+        assert_eq!(
+            verify_exported_envelope_against_spec(
+                domain,
+                suite,
+                subject,
+                &bad_env_suite,
+                &spec,
+                &AcceptAllVerifier,
+            ),
+            Err(BundleError::TrustChainInvalid {
+                detail: "exported signature envelope domain or suite disagrees with TUF root key specification",
+            })
+        );
+
+        // Key-spec suite mismatch.
+        let mut bad_spec_suite = spec.clone();
+        bad_spec_suite.suite = SignatureSuite::Mns2Ed25519MlDsa65;
+        assert_eq!(
+            verify_exported_envelope_against_spec(
+                domain,
+                suite,
+                subject,
+                &env,
+                &bad_spec_suite,
+                &AcceptAllVerifier,
+            ),
+            Err(BundleError::TrustChainInvalid {
+                detail: "exported signature envelope domain or suite disagrees with TUF root key specification",
+            })
+        );
+
+        // Missing component (fewer components than key spec).
+        let mut missing_comp = env.clone();
+        missing_comp.components.pop();
+        assert_eq!(
+            verify_exported_envelope_against_spec(
+                domain,
+                suite,
+                subject,
+                &missing_comp,
+                &spec,
+                &AcceptAllVerifier,
+            ),
+            Err(BundleError::TrustChainInvalid {
+                detail: "exported signature component count disagrees with TUF root key specification",
+            })
+        );
+
+        // Extra component (more components than key spec).
+        let mut extra_comp = env.clone();
+        if let Some(last) = extra_comp.components.last().cloned() {
+            extra_comp.components.push(last);
+        }
+        assert_eq!(
+            verify_exported_envelope_against_spec(
+                domain,
+                suite,
+                subject,
+                &extra_comp,
+                &spec,
+                &AcceptAllVerifier,
+            ),
+            Err(BundleError::TrustChainInvalid {
+                detail: "exported signature component count disagrees with TUF root key specification",
+            })
+        );
+
+        // Component algorithm mismatch (same key_id, wrong algorithm).
+        let mut bad_alg = env.clone();
+        bad_alg.components[1].algorithm = "ed25519".to_owned();
+        assert_eq!(
+            verify_exported_envelope_against_spec(
+                domain,
+                suite,
+                subject,
+                &bad_alg,
+                &spec,
+                &AcceptAllVerifier,
+            ),
+            Err(BundleError::TrustChainInvalid {
+                detail: "exported signature component algorithm or key_id disagrees with TUF root key specification",
+            })
+        );
+
+        // Component key_id mismatch (same algorithm, wrong key_id).
+        let mut bad_kid = env;
+        bad_kid.components[0].key_id = "forged-c0".to_owned();
+        assert_eq!(
+            verify_exported_envelope_against_spec(
+                domain,
+                suite,
+                subject,
+                &bad_kid,
+                &spec,
+                &AcceptAllVerifier,
+            ),
+            Err(BundleError::TrustChainInvalid {
+                detail: "exported signature component algorithm or key_id disagrees with TUF root key specification",
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn signature_matches_key_spec_rejects_suite_count_algorithm_and_key_id_mismatches()
+    -> Result<(), DigestError> {
+        let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+        let domain = SignatureDomain::ContentManifest;
+        let subject = b"{\"schema_version\":\"0.1\"}";
+        let (spec, env) = sample_spec_and_envelope(suite, domain, subject)?;
+        let base_sig = DetachedSignatureFile {
+            schema_version: MNB1_SCHEMA_VERSION.to_owned(),
+            role: BundleRole::Timestamp,
+            key_id: "ts-k1".to_owned(),
+            target_path: "trust/timestamp.json".to_owned(),
+            domain,
+            suite,
+            subject_sha256: env.subject_sha256,
+            subject_sha512: env.subject_sha512,
+            components: env.components,
+            exception_ref: None,
+            assurance_label: None,
+            critical_extensions: Vec::new(),
+        };
+
+        assert_eq!(signature_matches_key_spec(&base_sig, &spec), Ok(()));
+
+        let mut wrong_suite = base_sig.clone();
+        wrong_suite.suite = SignatureSuite::Mns2Ed25519MlDsa65;
+        assert_eq!(
+            signature_matches_key_spec(&wrong_suite, &spec),
+            Err(BundleError::TrustChainInvalid {
+                detail: "committed detached signature suite disagrees with TUF root key specification",
+            })
+        );
+
+        let mut short_comps = base_sig.clone();
+        short_comps.components.pop();
+        assert_eq!(
+            signature_matches_key_spec(&short_comps, &spec),
+            Err(BundleError::TrustChainInvalid {
+                detail: "committed detached signature components disagree with TUF root key specification",
+            })
+        );
+
+        let mut wrong_alg = base_sig.clone();
+        wrong_alg.components[0].algorithm = "ml-dsa-65".to_owned();
+        assert_eq!(
+            signature_matches_key_spec(&wrong_alg, &spec),
+            Err(BundleError::TrustChainInvalid {
+                detail: "committed detached signature components disagree with TUF root key specification",
+            })
+        );
+
+        let mut wrong_kid = base_sig;
+        wrong_kid.components[0].key_id = "other-c0".to_owned();
+        assert_eq!(
+            signature_matches_key_spec(&wrong_kid, &spec),
+            Err(BundleError::TrustChainInvalid {
+                detail: "committed detached signature components disagree with TUF root key specification",
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn validate_signer_matches_spec_rejects_suite_count_algorithm_and_key_id_mismatches()
+    -> Result<(), DigestError> {
+        let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+        let (spec, _) = sample_spec_and_envelope(
+            suite,
+            SignatureDomain::ContentManifest,
+            b"{\"schema_version\":\"0.1\"}",
+        )?;
+        let make_role_signer =
+            |signer_suite: SignatureSuite, comps: Vec<(&str, &str)>| RoleSigningKey {
+                role: BundleRole::Timestamp,
+                key_id: "ts-k1".to_owned(),
+                suite: signer_suite,
+                signing_keys: comps
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (alg, kid))| SigningComponentKey {
+                        algorithm: alg.to_owned(),
+                        key_id: kid.to_owned(),
+                        secret_key: SecretVec::new(vec![0x33u8.wrapping_add(idx as u8); 32]),
+                    })
+                    .collect(),
+                exception_ref: None,
+                assurance_label: None,
+            };
+        let matching_comps: Vec<(&str, &str)> = spec
+            .components
+            .iter()
+            .map(|tk| (tk.algorithm.as_str(), tk.key_id.as_str()))
+            .collect();
+
+        // Exact match succeeds.
+        let valid_signer = make_role_signer(suite, matching_comps.clone());
+        assert_eq!(validate_signer_matches_spec(&valid_signer, &spec), Ok(()));
+
+        // Suite mismatch rejected.
+        let wrong_suite =
+            make_role_signer(SignatureSuite::Mns2Ed25519MlDsa65, matching_comps.clone());
+        assert_eq!(
+            validate_signer_matches_spec(&wrong_suite, &spec),
+            Err(BundleError::TrustChainInvalid {
+                detail: "export signer suite disagrees with TUF root key specification",
+            })
+        );
+
+        // Fewer components matching prefix of spec rejected (kills length || -> && mutant).
+        let short_signer = make_role_signer(suite, matching_comps[..2].to_vec());
+        assert_eq!(
+            validate_signer_matches_spec(&short_signer, &spec),
+            Err(BundleError::TrustChainInvalid {
+                detail: "export signer components disagree with TUF root key specification",
+            })
+        );
+
+        // Same length and key_ids, mismatched algorithm rejected (kills alg || key_id -> && mutant).
+        let mut wrong_alg_comps = matching_comps.clone();
+        wrong_alg_comps[0].0 = "ml-dsa-65";
+        let wrong_alg = make_role_signer(suite, wrong_alg_comps);
+        assert_eq!(
+            validate_signer_matches_spec(&wrong_alg, &spec),
+            Err(BundleError::TrustChainInvalid {
+                detail: "export signer components disagree with TUF root key specification",
+            })
+        );
+
+        // Same length and algorithms, mismatched key_id rejected (kills alg || key_id -> && mutant).
+        let mut wrong_kid_comps = matching_comps;
+        wrong_kid_comps[0].1 = "other-c0";
+        let wrong_kid = make_role_signer(suite, wrong_kid_comps);
+        assert_eq!(
+            validate_signer_matches_spec(&wrong_kid, &spec),
+            Err(BundleError::TrustChainInvalid {
+                detail: "export signer components disagree with TUF root key specification",
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn role_threshold_returns_explicit_error_when_role_missing() {
+        let mut roles = super::BTreeMap::new();
+        roles.insert(
+            BundleRole::Timestamp,
+            crate::manifest::TufRoleSpec {
+                key_ids: vec!["ts-k1".to_owned()],
+                threshold: 2,
+            },
+        );
+        let root = super::TufRootMetadata {
+            schema_version: MNB1_SCHEMA_VERSION.to_owned(),
+            artifact_class: super::ArtifactClass::PolicyBundle,
+            version: 1,
+            expires_at_epoch_secs: 2_000_000_000,
+            trust_floor_epoch: 1,
+            revocation_epoch: 0,
+            keys: super::BTreeMap::new(),
+            roles,
+            critical_extensions: Vec::new(),
+        };
+
+        assert_eq!(super::role_threshold(&root, BundleRole::Timestamp), Ok(2));
+        assert_eq!(
+            super::role_threshold(&root, BundleRole::Root),
+            Err(BundleError::TrustChainInvalid {
+                detail: "TUF root missing required role definition",
+            })
+        );
+    }
 }
