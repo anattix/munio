@@ -94,6 +94,11 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `WorkItem` scoped strictly to the current execution delivery envelope.
 
 ### Fixed
+- **Deterministic temp-file collision retry tests (`munio-trust-anchor`, `munio-approver-app`):**
+  Parameterized atomic staging sequence counters in `TrustedDirHandle::atomic_write_child` and
+  `install_principal_file_no_replace`, and isolated test `TempDir` sequence generation from
+  `STAGE_SEQ`, so parallel test execution cannot race past pre-created colliding temp files during
+  `AlreadyExists` retry and mutation testing.
 - **Atomic signing-epoch floor enforcement (`munio-trust-anchor`):** Updated
   `AnchorFirstCoordinator`, `VerifiedFreshnessAnchorClient`, and `AnchorVerifier` to always
   perform an atomic compare-and-ratchet call against the durable signing-epoch floor store on
