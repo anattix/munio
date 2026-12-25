@@ -40,7 +40,8 @@ pub const HIGH_WATER_KIND_VALUE: &str = "munio-highwater-store-v1\n";
 
 /// Canonical lowercase UUID tenant identifier (`8-4-4-4-12`).
 ///
-/// Constructible only via [`TenantId::parse`], [`TenantId::from_bytes`], or [`TenantId::nil`].
+/// Constructible only via [`TenantId::parse`], [`TenantId::parse_bytes`],
+/// [`TenantId::from_bytes`], or [`TenantId::nil`].
 /// Equality, ordering, and hashing are defined strictly over the underlying 16-byte UUID value.
 #[derive(Debug, Clone)]
 pub struct TenantId {
@@ -134,6 +135,17 @@ impl TenantId {
         })
     }
 
+    /// Parse a canonical 36-byte lowercase ASCII UUID tenant identifier directly from raw bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenantIdError::InvalidFormat`] if `raw` is not 36-byte lowercase hex with hyphens
+    /// at positions 8, 13, 18, and 23.
+    pub fn parse_bytes(raw: &[u8]) -> Result<Self, TenantIdError> {
+        let bytes = parse_canonical_uuid_bytes(raw)?;
+        Ok(Self::from_bytes(bytes))
+    }
+
     /// Construct a [`TenantId`] from its canonical 16-byte big-endian UUID representation.
     #[must_use]
     pub fn from_bytes(bytes: [u8; 16]) -> Self {
@@ -161,6 +173,13 @@ impl TenantId {
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 16] {
         &self.bytes
+    }
+
+    /// Return the canonical 36-byte lowercase ASCII UUID representation (`8-4-4-4-12`) without
+    /// heap allocation.
+    #[must_use]
+    pub const fn canonical_bytes(&self) -> [u8; 36] {
+        format_canonical_uuid_bytes(&self.bytes)
     }
 
     /// Return the canonical lowercase string representation.
@@ -452,6 +471,8 @@ mod tests {
             let from_bytes = TenantId::from_bytes(expected_bytes);
             assert_eq!(from_bytes, t);
             assert_eq!(from_bytes.as_str(), valid);
+            assert_eq!(&from_bytes.canonical_bytes(), valid.as_bytes());
+            assert_eq!(TenantId::parse_bytes(valid.as_bytes()), Ok(t.clone()));
             assert_eq!(format!("{from_bytes}"), valid);
             assert!(TenantId::nil() < t);
             assert_eq!(t.partial_cmp(&from_bytes), Some(core::cmp::Ordering::Equal));
@@ -461,14 +482,38 @@ mod tests {
         assert!(nil.is_nil());
         assert_eq!(nil.as_bytes(), &[0u8; 16]);
         assert_eq!(nil.as_str(), "00000000-0000-0000-0000-000000000000");
+        assert_eq!(
+            &nil.canonical_bytes(),
+            b"00000000-0000-0000-0000-000000000000"
+        );
+        assert_eq!(TenantId::parse_bytes(&nil.canonical_bytes()), Ok(nil));
 
-        // Reject invalid low nibble as well as high nibble.
+        // Reject invalid low nibble, high nibble, wrong length, missing hyphen, and non-UTF-8.
         assert_eq!(
             TenantId::parse("0g93a8b2-7c4d-7e01-8a9b-0123456789ab"),
             Err(TenantIdError::InvalidFormat)
         );
         assert_eq!(
             TenantId::parse("g093a8b2-7c4d-7e01-8a9b-0123456789ab"),
+            Err(TenantIdError::InvalidFormat)
+        );
+        let valid_bytes = *b"0193a8b2-7c4d-7e01-8a9b-0123456789ab";
+        assert_eq!(
+            TenantId::parse_bytes(&valid_bytes[..35]),
+            Err(TenantIdError::InvalidFormat)
+        );
+        for dash_idx in [8usize, 13, 18, 23] {
+            let mut mutated = valid_bytes;
+            mutated[dash_idx] = b'0';
+            assert_eq!(
+                TenantId::parse_bytes(&mutated),
+                Err(TenantIdError::InvalidFormat)
+            );
+        }
+        let mut non_utf8 = valid_bytes;
+        non_utf8[0] = 0xff;
+        assert_eq!(
+            TenantId::parse_bytes(&non_utf8),
             Err(TenantIdError::InvalidFormat)
         );
     }
