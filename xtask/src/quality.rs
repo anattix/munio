@@ -59,7 +59,7 @@ pub(crate) fn read_workspace_cargo_metadata(
     repo_root: &Path,
     toolchain_channel: &str,
 ) -> Result<String, String> {
-    read_workspace_cargo_metadata_inner(repo_root, toolchain_channel, false)
+    read_workspace_cargo_metadata_inner(repo_root, toolchain_channel, false, false)
 }
 
 /// Read offline, locked, full-resolution `--all-features` workspace metadata JSON via
@@ -69,7 +69,16 @@ pub(crate) fn read_workspace_cargo_metadata_all_features(
     repo_root: &Path,
     toolchain_channel: &str,
 ) -> Result<String, String> {
-    read_workspace_cargo_metadata_inner(repo_root, toolchain_channel, true)
+    read_workspace_cargo_metadata_inner(repo_root, toolchain_channel, true, false)
+}
+
+/// Read offline, locked, workspace-only (`--no-deps`) metadata JSON via `cargo metadata` from
+/// a neutral working directory without requiring an external registry cache.
+pub(crate) fn read_workspace_cargo_metadata_no_deps(
+    repo_root: &Path,
+    toolchain_channel: &str,
+) -> Result<String, String> {
+    read_workspace_cargo_metadata_inner(repo_root, toolchain_channel, false, true)
 }
 
 struct TempDirGuard(PathBuf);
@@ -90,6 +99,7 @@ fn read_workspace_cargo_metadata_inner(
     repo_root: &Path,
     toolchain_channel: &str,
     all_features: bool,
+    no_deps: bool,
 ) -> Result<String, String> {
     let parent_cwd =
         std::env::current_dir().map_err(|e| format!("failed to resolve current directory: {e}"))?;
@@ -130,7 +140,9 @@ fn read_workspace_cargo_metadata_inner(
         .arg(&manifest_path)
         .arg("--config")
         .arg(&config_path);
-    if all_features {
+    if no_deps {
+        cmd.arg("--no-deps");
+    } else if all_features {
         cmd.arg("--all-features");
     }
     cmd.arg("--offline").arg("--locked");
@@ -959,6 +971,11 @@ fn read_feature_gated_mutant_summary(out_root: &Path) -> Result<MutantOutcomeSum
     })
 }
 
+fn load_workspace_metadata_no_deps(repo_root: &Path) -> Result<String, String> {
+    let toolchain_channel = crate::policy::validate_rust_toolchain_configs(repo_root)?;
+    read_workspace_cargo_metadata_no_deps(repo_root, &toolchain_channel)
+}
+
 /// Compute and print the deterministic digest-bound mutation execution plan JSON to stdout.
 pub(crate) fn run_plan_mutants(
     repo_root: &Path,
@@ -968,12 +985,14 @@ pub(crate) fn run_plan_mutants(
 ) -> Result<(), String> {
     let mutation_paths = load_declared_mutation_targets(repo_root)?;
     let package_roots = load_workspace_package_roots(repo_root)?;
+    let metadata_json = load_workspace_metadata_no_deps(repo_root);
     let git = SystemGitRunner { repo_root };
     let plan = plan_mutations(
         &git,
         diff_base,
         &mutation_paths,
         &package_roots,
+        metadata_json.as_deref().map_err(String::as_str),
         pr_shards,
         full_shards,
     )?;
@@ -991,6 +1010,7 @@ pub(crate) fn run_verify_mutants_from_plan(
 ) -> Result<(), String> {
     let mutation_paths = load_declared_mutation_targets(repo_root)?;
     let package_roots = load_workspace_package_roots(repo_root)?;
+    let metadata_json = load_workspace_metadata_no_deps(repo_root);
     let plan_path = resolve_input_path(repo_root, plan_file);
     let plan_json = fs::read_to_string(&plan_path).map_err(|e| {
         format!(
@@ -1006,6 +1026,7 @@ pub(crate) fn run_verify_mutants_from_plan(
         shard,
         &mutation_paths,
         &package_roots,
+        metadata_json.as_deref().map_err(String::as_str),
     )?;
     execute_cargo_mutants(repo_root, Some(shard), &plan.targets)
 }
