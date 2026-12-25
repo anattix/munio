@@ -11,7 +11,7 @@ use super::workflow::{
     step_is_exact_pre_cargo_action, step_is_pinned_cache_restore, step_is_pinned_cache_save,
     step_is_pinned_checkout, strip_comment_outside_quotes,
 };
-use crate::hygiene::{sha256_hex, unquote_toml_string};
+use crate::hygiene::{try_sha256_hex, unquote_toml_string};
 
 const PRIMARY_LINUX_TARGET: &str = "x86_64-unknown-linux-gnu";
 const PRIMARY_LINUX_RUNNER: &str = "ubuntu-24.04";
@@ -522,7 +522,9 @@ fn validate_pinned_tool_artifact(
 /// SHA-256 digest.
 pub(crate) fn validate_provision_cargo_tool_script_digest(script_py: &str) -> Result<(), String> {
     let lf = script_py.replace("\r\n", "\n");
-    if sha256_hex(lf.as_bytes()) != PINNED_PROVISION_CARGO_TOOL_SCRIPT_SHA256 {
+    let digest = try_sha256_hex(lf.as_bytes())
+        .map_err(|_| "ci-tool-cache-script-digest-failed".to_owned())?;
+    if digest != PINNED_PROVISION_CARGO_TOOL_SCRIPT_SHA256 {
         return Err("ci-tool-cache-script-digest-mismatch".to_owned());
     }
     Ok(())
