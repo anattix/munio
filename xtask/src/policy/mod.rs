@@ -22,8 +22,9 @@ pub(crate) use cargo_config::{
     validate_no_nested_cargo_configs, validate_rust_toolchain_configs,
 };
 pub(crate) use custody_seal::{
-    validate_custody_protected_backend_seal, validate_custody_seal_gate_allowlist,
-    validate_custody_seal_gate_allowlist_all_features, validate_custody_seal_source_usage,
+    validate_custody_protected_backend_seal, validate_custody_seal_external_macro_providers,
+    validate_custody_seal_gate_allowlist, validate_custody_seal_gate_allowlist_all_features,
+    validate_custody_seal_source_usage,
 };
 pub(crate) use dependency_firewalls::{
     validate_production_feature_firewalls, validate_workspace_dependency_firewalls,
@@ -2675,6 +2676,7 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
         &cargo_metadata_all_features_json,
     )?;
     validate_custody_seal_source_usage(&gates_toml, &cargo_metadata_json)?;
+    validate_custody_seal_external_macro_providers(&gates_toml, &cargo_metadata_all_features_json)?;
     validate_dev_only_reference_crates(&cargo_metadata_json)?;
     validate_dev_only_reference_crates(&cargo_metadata_all_features_json)?;
     validate_dev_only_crate_features(&cargo_metadata_json)?;

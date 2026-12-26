@@ -32,10 +32,16 @@ pub(super) fn strip_rust_block_comment(rest: &str) -> Option<&str> {
     Some(tail)
 }
 
-pub(super) fn strip_rust_raw_string(rest: &str) -> Option<&str> {
+fn strip_rust_raw_string_for_edition(rest: &str, edition_2021_plus: bool) -> Option<&str> {
     let after_prefix = rest
         .strip_prefix("br")
-        .or_else(|| rest.strip_prefix("cr"))
+        .or_else(|| {
+            if edition_2021_plus {
+                rest.strip_prefix("cr")
+            } else {
+                None
+            }
+        })
         .or_else(|| rest.strip_prefix('r'))?;
     let hashes = after_prefix.bytes().take_while(|&b| b == b'#').count();
     let after_open = after_prefix[hashes..].strip_prefix('"')?;
@@ -47,10 +53,16 @@ pub(super) fn strip_rust_raw_string(rest: &str) -> Option<&str> {
     Some(after_open.split_once(&closing).map_or("", |(_, tail)| tail))
 }
 
-pub(super) fn strip_rust_quoted_string(rest: &str) -> Option<&str> {
+fn strip_rust_quoted_string_for_edition(rest: &str, edition_2021_plus: bool) -> Option<&str> {
     let mut tail = rest
         .strip_prefix("b\"")
-        .or_else(|| rest.strip_prefix("c\""))
+        .or_else(|| {
+            if edition_2021_plus {
+                rest.strip_prefix("c\"")
+            } else {
+                None
+            }
+        })
         .or_else(|| rest.strip_prefix('"'))?;
     loop {
         let Some(pos) = tail.find(['\\', '"']) else {
@@ -103,11 +115,14 @@ pub(super) fn strip_rust_char_literal(rest: &str) -> Option<&str> {
     chars.as_str().strip_prefix('\'')
 }
 
-pub(super) fn strip_rust_lifetime(rest: &str) -> Result<Option<&str>, String> {
+fn strip_rust_lifetime_for_edition(
+    rest: &str,
+    edition_2021_plus: bool,
+) -> Result<Option<&str>, String> {
     let Some(after_quote) = rest.strip_prefix('\'') else {
         return Ok(None);
     };
-    if let Some(after_raw) = after_quote.strip_prefix("r#") {
+    if edition_2021_plus && let Some(after_raw) = after_quote.strip_prefix("r#") {
         if after_raw.as_bytes().first().is_some_and(|b| !b.is_ascii()) {
             return Err("uninspected-non-ascii-rust-token".to_owned());
         }
@@ -274,17 +289,24 @@ pub(super) fn strip_rust_numeric_literal(rest: &str) -> Option<&str> {
 }
 
 pub(super) fn next_rust_token(rest: &str) -> Result<Option<(RustToken<'_>, &str)>, String> {
+    next_rust_token_for_edition(rest, true)
+}
+
+pub(super) fn next_rust_token_for_edition(
+    rest: &str,
+    edition_2021_plus: bool,
+) -> Result<Option<(RustToken<'_>, &str)>, String> {
     let rest = skip_rust_ws_and_comments(rest);
     if rest.is_empty() {
         return Ok(None);
     }
-    if let Some(after_raw) = strip_rust_raw_string(rest) {
+    if let Some(after_raw) = strip_rust_raw_string_for_edition(rest, edition_2021_plus) {
         return Ok(Some((
             RustToken::Literal,
             consume_rust_literal_suffix(after_raw)?,
         )));
     }
-    if let Some(after_str) = strip_rust_quoted_string(rest) {
+    if let Some(after_str) = strip_rust_quoted_string_for_edition(rest, edition_2021_plus) {
         return Ok(Some((
             RustToken::Literal,
             consume_rust_literal_suffix(after_str)?,
@@ -296,7 +318,7 @@ pub(super) fn next_rust_token(rest: &str) -> Result<Option<(RustToken<'_>, &str)
             consume_rust_literal_suffix(after_char)?,
         )));
     }
-    if let Some(after_lifetime) = strip_rust_lifetime(rest)? {
+    if let Some(after_lifetime) = strip_rust_lifetime_for_edition(rest, edition_2021_plus)? {
         return Ok(Some((RustToken::Lifetime, after_lifetime)));
     }
     if let Some(after_num) = strip_rust_numeric_literal(rest) {
@@ -1627,6 +1649,73 @@ pub const C3: &core::ffi::CStr = cr#\"ASSERTED_SEAL\"#;\n";
                 "unsafe scanner must still detect unsafe after malformed/reserved prefix `{name}`"
             );
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn edition_2018_lexer_does_not_treat_c_strings_or_raw_lifetimes_as_literals()
+    -> Result<(), String> {
+        fn collect<'a>(
+            src: &'a str,
+            edition_2021_plus: bool,
+        ) -> Result<Vec<RustToken<'a>>, String> {
+            let mut rest = src;
+            let mut out = Vec::new();
+            while let Some((tok, next)) = next_rust_token_for_edition(rest, edition_2021_plus)? {
+                out.push(tok);
+                rest = next;
+            }
+            Ok(out)
+        }
+
+        // In Edition 2018, `cr#"hello" #[macro_export] "#` is NOT a raw C-string literal; `rustc`
+        // lexes `cr`, `#`, `"hello"`, `#`, `[`, `macro_export`, `]`, `"#`. In Edition 2021+ it is
+        // one raw C-string literal.
+        let raw_c = "cr#\"hello\" #[macro_export] \"#";
+        let ed2021_raw_c = collect(raw_c, true)?;
+        assert_eq!(ed2021_raw_c, vec![RustToken::Literal]);
+        let ed2018_raw_c = collect(raw_c, false)?;
+        assert!(
+            ed2018_raw_c.contains(&RustToken::Ident {
+                text: "macro_export",
+                raw: false,
+            }),
+            "Edition 2018 must expose `macro_export` after `cr#`: {ed2018_raw_c:?}"
+        );
+
+        // In Edition 2018, `c"hello"` is ident `c` followed by string literal `"hello"`.
+        assert_eq!(collect("c\"hello\"", true)?, vec![RustToken::Literal]);
+        assert_eq!(
+            collect("c\"hello\"", false)?,
+            vec![
+                RustToken::Ident {
+                    text: "c",
+                    raw: false,
+                },
+                RustToken::Literal,
+            ]
+        );
+
+        // In Edition 2018, `'r#macro_export` is NOT a raw lifetime; `'r`, `#`, `macro_export`.
+        assert_eq!(collect("'r#macro_export", true)?, vec![RustToken::Lifetime]);
+        let ed2018_raw_lt = collect("'r#macro_export", false)?;
+        assert_eq!(
+            ed2018_raw_lt,
+            vec![
+                RustToken::Lifetime,
+                RustToken::Punct('#'),
+                RustToken::Ident {
+                    text: "macro_export",
+                    raw: false,
+                },
+            ]
+        );
+
+        // Byte raw strings (`br#"..."#`) and byte strings (`b"..."`) remain literals in 2018.
+        assert_eq!(collect("br#\"ok\"#", false)?, vec![RustToken::Literal]);
+        assert_eq!(collect("b\"ok\"", false)?, vec![RustToken::Literal]);
+        assert_eq!(collect("'a", false)?, vec![RustToken::Lifetime]);
 
         Ok(())
     }

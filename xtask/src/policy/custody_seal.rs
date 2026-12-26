@@ -5,8 +5,8 @@ use std::fs;
 use std::path::Path;
 
 use super::rust_lexer::{
-    RustToken, next_rust_token, parse_plain_rust_string_literal, skip_balanced_rust_group,
-    skip_rust_ws_and_comments, strip_rust_bom_and_shebang,
+    RustToken, next_rust_token, next_rust_token_for_edition, parse_plain_rust_string_literal,
+    skip_balanced_rust_group, skip_rust_ws_and_comments, strip_rust_bom_and_shebang,
 };
 use super::{extract_toml_array, unquote_toml_string};
 
@@ -14,9 +14,14 @@ pub(super) const CUSTODY_SEAL_GATE_CRATE: &str = "munio-contracts";
 pub(super) const CUSTODY_SEAL_GATE_FEATURE: &str = "custody-seal-gate";
 const CUSTODY_PACKAGE_NAME: &str = "munio-custody";
 
-fn parse_custody_seal_gate_allowlist(gates_toml: &str) -> Result<BTreeSet<String>, String> {
-    let array_body = extract_toml_array(gates_toml, "gates.custody_seal_gate", "allowed_crates")
-        .ok_or_else(|| "missing-custody-seal-gate-policy".to_owned())?;
+fn parse_custody_seal_crate_list(
+    gates_toml: &str,
+    key: &str,
+    missing_err: &str,
+    invalid_err: &str,
+) -> Result<BTreeSet<String>, String> {
+    let array_body = extract_toml_array(gates_toml, "gates.custody_seal_gate", key)
+        .ok_or_else(|| missing_err.to_owned())?;
     let trimmed = array_body.trim();
     if trimmed.is_empty() {
         return Ok(BTreeSet::new());
@@ -27,8 +32,7 @@ fn parse_custody_seal_gate_allowlist(gates_toml: &str) -> Result<BTreeSet<String
     }
     let mut allowed = BTreeSet::new();
     for item in raw_items {
-        let name = unquote_toml_string(item.trim())
-            .ok_or_else(|| "invalid-custody-seal-gate-allowlist".to_owned())?;
+        let name = unquote_toml_string(item.trim()).ok_or_else(|| invalid_err.to_owned())?;
         if name.is_empty()
             || !name
                 .bytes()
@@ -36,10 +40,30 @@ fn parse_custody_seal_gate_allowlist(gates_toml: &str) -> Result<BTreeSet<String
             || name == CUSTODY_SEAL_GATE_CRATE
             || !allowed.insert(name.to_owned())
         {
-            return Err("invalid-custody-seal-gate-allowlist".to_owned());
+            return Err(invalid_err.to_owned());
         }
     }
     Ok(allowed)
+}
+
+fn parse_custody_seal_gate_allowlist(gates_toml: &str) -> Result<BTreeSet<String>, String> {
+    parse_custody_seal_crate_list(
+        gates_toml,
+        "allowed_crates",
+        "missing-custody-seal-gate-policy",
+        "invalid-custody-seal-gate-allowlist",
+    )
+}
+
+fn parse_custody_seal_external_macro_providers(
+    gates_toml: &str,
+) -> Result<BTreeSet<String>, String> {
+    parse_custody_seal_crate_list(
+        gates_toml,
+        "allowed_external_macro_providers",
+        "missing-custody-seal-external-macro-provider-policy",
+        "invalid-custody-seal-external-macro-provider-allowlist",
+    )
 }
 
 pub(super) struct MetadataDependency<'a> {
@@ -1029,9 +1053,12 @@ fn validate_rust_source_custody_seal_in_dir(
 /// - `#[path = ...]` / `#![path = ...]` / `#[cfg_attr(..., path = ...)]` module-path redirections
 ///   outside the scanned package `.rs` set or containing attribute-position `$` metavariables.
 ///
-/// Comments and string literals — including rustdoc fenced documentation examples (`doctest`s,
-/// test-only snippets not compiled into production artifacts) and `include_str!` documentation
-/// files — are intentionally outside this workspace source-usage scanner boundary.
+/// External macro providers are governed separately via
+/// `[gates.custody_seal_gate].allowed_external_macro_providers` and
+/// [`validate_custody_seal_external_macro_providers`]. Comments and string literals — including
+/// rustdoc fenced documentation examples (`doctest`s, test-only snippets not compiled into
+/// production artifacts) and `include_str!` documentation files — are intentionally outside this
+/// workspace source-usage scanner boundary.
 #[cfg(test)]
 pub(crate) fn validate_rust_source_custody_seal(source: &str) -> Result<(), String> {
     validate_rust_source_custody_seal_in_dir(source, None, None)
@@ -2204,26 +2231,431 @@ fn validate_contracts_package_for_custody_seal(
     scan_contracts_package_for_custody_seal_integrity(contracts_dir, cargo_target_dir, budget)
 }
 
+fn is_supported_external_custody_seal_edition(edition: &str) -> bool {
+    matches!(edition, "2018" | "2021" | "2024")
+}
+
+fn is_external_library_target_kind(kind: &str) -> bool {
+    matches!(kind, "lib" | "rlib" | "dylib" | "cdylib" | "staticlib")
+}
+
+fn is_known_external_non_macro_target_kind(kind: &str) -> bool {
+    is_external_library_target_kind(kind)
+        || matches!(kind, "custom-build" | "bin" | "example" | "test" | "bench")
+}
+
+fn is_safe_external_rs_path(raw: &str, file_dir: Option<&Path>, scan_root: Option<&Path>) -> bool {
+    if raw.is_empty()
+        || raw.contains('\\')
+        || raw.contains('\0')
+        || raw.contains(':')
+        || !raw.ends_with(".rs")
+    {
+        return false;
+    }
+    let mut last_segment = "";
+    for segment in raw.split('/') {
+        if segment.is_empty() {
+            return false;
+        }
+        last_segment = segment;
+    }
+    if last_segment.len() <= 3 {
+        return false;
+    }
+    match (file_dir, scan_root) {
+        (Some(base_dir), Some(root_dir)) => {
+            let canonical_root = canonical_or_raw_path(root_dir);
+            let candidate = canonical_or_raw_path(&canonical_or_raw_path(base_dir).join(raw));
+            candidate.starts_with(&canonical_root)
+        }
+        _ => !raw.split('/').any(|segment| segment == ".."),
+    }
+}
+
+fn check_external_restricted_ident(ident: &str, raw: bool) -> Result<(), String> {
+    if ident == "macro_export" || ident == "include" || (!raw && ident == "macro") {
+        return Err("unreviewed-custody-seal-external-macro-provider".to_owned());
+    }
+    Ok(())
+}
+
+fn check_external_macro_metavar_after_dollar(
+    after_dollar: &str,
+    in_attribute: bool,
+    edition_2021_plus: bool,
+) -> Result<(), String> {
+    match next_rust_token_for_edition(after_dollar, edition_2021_plus)? {
+        Some((RustToken::Punct('{'), _)) => {
+            Err("unreviewed-custody-seal-external-macro-provider".to_owned())
+        }
+        Some((RustToken::Ident { .. }, after_name)) => {
+            match next_rust_token_for_edition(after_name, edition_2021_plus)? {
+                Some((RustToken::Punct('!'), _)) => {
+                    Err("unreviewed-custody-seal-external-macro-provider".to_owned())
+                }
+                Some((RustToken::Punct('='), _)) if in_attribute => {
+                    Err("uninspected-custody-seal-path-attribute".to_owned())
+                }
+                _ => Ok(()),
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_external_rust_attribute_interior<'a>(
+    mut rest: &'a str,
+    file_dir: Option<&Path>,
+    scan_root: Option<&Path>,
+    edition_2021_plus: bool,
+) -> Result<&'a str, String> {
+    let mut bracket_depth: usize = 1;
+    let mut expect_key = true;
+    loop {
+        let Some((tok, next_rest)) = next_rust_token_for_edition(rest, edition_2021_plus)? else {
+            return Err("uninspected-custody-seal-path-attribute".to_owned());
+        };
+        match tok {
+            RustToken::Punct('[') => {
+                bracket_depth = bracket_depth.saturating_add(1);
+                expect_key = true;
+                rest = next_rest;
+            }
+            RustToken::Punct(']') => {
+                bracket_depth -= 1;
+                rest = next_rest;
+                if bracket_depth == 0 {
+                    return Ok(rest);
+                }
+                expect_key = false;
+            }
+            RustToken::Punct('(' | ',') => {
+                expect_key = true;
+                rest = next_rest;
+            }
+            RustToken::Punct('$') => {
+                check_external_macro_metavar_after_dollar(next_rest, true, edition_2021_plus)?;
+                expect_key = false;
+                rest = next_rest;
+            }
+            RustToken::Ident { text: ident, raw } => {
+                check_external_restricted_ident(ident, raw)?;
+                if expect_key
+                    && ident == "path"
+                    && let Some((RustToken::Punct('='), after_eq)) =
+                        next_rust_token_for_edition(next_rest, edition_2021_plus)?
+                {
+                    let rhs = skip_rust_ws_and_comments(after_eq);
+                    if rhs.as_bytes().first().is_some_and(|b| !b.is_ascii()) {
+                        return Err("uninspected-non-ascii-rust-token".to_owned());
+                    }
+                    match parse_plain_rust_string_literal(rhs) {
+                        Some((path_val, after_lit))
+                            if is_safe_external_rs_path(path_val, file_dir, scan_root) =>
+                        {
+                            expect_key = false;
+                            rest = after_lit;
+                            continue;
+                        }
+                        _ => return Err("uninspected-custody-seal-path-attribute".to_owned()),
+                    }
+                }
+                expect_key = false;
+                rest = next_rest;
+            }
+            RustToken::Lifetime | RustToken::Literal | RustToken::Punct(_) => {
+                expect_key = false;
+                rest = next_rest;
+            }
+        }
+    }
+}
+
+fn validate_external_rust_source_no_macro_export(
+    source: &str,
+    file_dir: Option<&Path>,
+    scan_root: Option<&Path>,
+    edition_2021_plus: bool,
+) -> Result<(), String> {
+    let mut rest = strip_rust_bom_and_shebang(source);
+    while let Some((tok, next_rest)) = next_rust_token_for_edition(rest, edition_2021_plus)? {
+        match tok {
+            RustToken::Punct('#') => {
+                if let Some((first_after, after_first)) =
+                    next_rust_token_for_edition(next_rest, edition_2021_plus)?
+                {
+                    if first_after == RustToken::Punct('[') {
+                        rest = validate_external_rust_attribute_interior(
+                            after_first,
+                            file_dir,
+                            scan_root,
+                            edition_2021_plus,
+                        )?;
+                        continue;
+                    }
+                    if first_after == RustToken::Punct('!')
+                        && let Some((RustToken::Punct('['), after_bracket)) =
+                            next_rust_token_for_edition(after_first, edition_2021_plus)?
+                    {
+                        rest = validate_external_rust_attribute_interior(
+                            after_bracket,
+                            file_dir,
+                            scan_root,
+                            edition_2021_plus,
+                        )?;
+                        continue;
+                    }
+                }
+                rest = next_rest;
+            }
+            RustToken::Punct('$') => {
+                check_external_macro_metavar_after_dollar(next_rest, false, edition_2021_plus)?;
+                rest = next_rest;
+            }
+            RustToken::Ident { text: ident, raw } => {
+                check_external_restricted_ident(ident, raw)?;
+                rest = next_rest;
+            }
+            RustToken::Lifetime | RustToken::Literal | RustToken::Punct(_) => {
+                rest = next_rest;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scan_external_crate_dir_for_macro_exports(
+    dir: &Path,
+    scan_root: &Path,
+    edition_2021_plus: bool,
+    budget: &mut CustodySealSourceBudget,
+) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|_| "unreadable-custody-seal-source-dir".to_owned())?;
+    for entry in entries {
+        let entry = entry.map_err(|_| "unreadable-custody-seal-source-dir".to_owned())?;
+        let file_type = entry
+            .file_type()
+            .map_err(|_| "unreadable-custody-seal-source-dir".to_owned())?;
+        let path = entry.path();
+        if file_type.is_symlink() {
+            return Err("symlink-in-custody-seal-source-scan".to_owned());
+        }
+        if file_type.is_dir() {
+            scan_external_crate_dir_for_macro_exports(&path, scan_root, edition_2021_plus, budget)?;
+        } else if file_type.is_file() && classify_rust_source_extension(&path)? {
+            let content = read_custody_seal_source_bounded(&path, budget)?;
+            validate_external_rust_source_no_macro_export(
+                &content,
+                Some(dir),
+                Some(scan_root),
+                edition_2021_plus,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_reachable_external_packages<'a>(
+    graph: &'a CargoMetadataGraph<'a>,
+) -> Result<Vec<&'a MetadataPackage<'a>>, String> {
+    let mut visited: BTreeSet<&'a str> = BTreeSet::new();
+    let mut stack: Vec<&'a str> = Vec::new();
+    for &member_id in &graph.workspace_members {
+        if visited.insert(member_id) {
+            stack.push(member_id);
+        }
+    }
+    while let Some(pkg_id) = stack.pop() {
+        let Some(node) = graph.resolve_nodes.get(pkg_id) else {
+            return Err("missing-custody-seal-resolve-node".to_owned());
+        };
+        for &dep_id in &node.dependencies {
+            if visited.insert(dep_id) {
+                stack.push(dep_id);
+            }
+        }
+        if let Some(deps) = &node.deps {
+            for dep in deps {
+                if visited.insert(dep.pkg) {
+                    stack.push(dep.pkg);
+                }
+            }
+        }
+    }
+    Ok(graph
+        .packages
+        .iter()
+        .filter(|pkg| visited.contains(pkg.id) && !graph.workspace_members.contains(pkg.id))
+        .collect())
+}
+
+fn validate_external_macro_providers_graph(
+    graph: &CargoMetadataGraph<'_>,
+    allowed_external_macro_providers: &BTreeSet<String>,
+    budget: &mut CustodySealSourceBudget,
+) -> Result<(), String> {
+    for pkg in &graph.packages {
+        if graph.workspace_members.contains(pkg.id)
+            && allowed_external_macro_providers.contains(pkg.name)
+        {
+            return Err("invalid-custody-seal-external-macro-provider-allowlist".to_owned());
+        }
+    }
+    let external_pkgs = collect_reachable_external_packages(graph)?;
+    let cargo_target_dir = graph.target_directory.as_deref();
+    for pkg in external_pkgs {
+        if allowed_external_macro_providers.contains(pkg.name) {
+            continue;
+        }
+        if !pkg
+            .edition
+            .is_some_and(is_supported_external_custody_seal_edition)
+        {
+            return Err("unsupported-custody-seal-edition".to_owned());
+        }
+        let Some(manifest_path) = pkg.manifest_path else {
+            return Err("missing-package-manifest-path".to_owned());
+        };
+        let Some(pkg_dir) = Path::new(manifest_path)
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+        else {
+            return Err("invalid-package-manifest-path".to_owned());
+        };
+        let canonical_pkg_dir = canonical_or_raw_path(pkg_dir);
+        let Some(targets) = pkg.targets.as_deref() else {
+            return Err("missing-package-targets".to_owned());
+        };
+        if targets.is_empty() {
+            return Err("missing-package-targets".to_owned());
+        }
+        let mut scan_roots: BTreeSet<(std::path::PathBuf, bool)> = BTreeSet::new();
+        for target in targets {
+            if target.kind.contains(&"proc-macro") {
+                return Err("unreviewed-custody-seal-external-macro-provider".to_owned());
+            }
+            if !target
+                .kind
+                .iter()
+                .all(|kind| is_known_external_non_macro_target_kind(kind))
+            {
+                return Err("uninspected-custody-seal-external-target".to_owned());
+            }
+            if !target
+                .kind
+                .iter()
+                .any(|kind| is_external_library_target_kind(kind))
+            {
+                continue;
+            }
+            let Some(target_edition) = target
+                .edition
+                .filter(|ed| is_supported_external_custody_seal_edition(ed))
+            else {
+                return Err("unsupported-custody-seal-edition".to_owned());
+            };
+            let src_path = Path::new(target.src_path);
+            if !is_target_src_inside_package_dir(&canonical_pkg_dir, src_path, cargo_target_dir) {
+                return Err("uninspected-custody-seal-target-path".to_owned());
+            }
+            if fs::symlink_metadata(src_path)
+                .map_err(|_| "unreadable-custody-seal-source-file".to_owned())?
+                .file_type()
+                .is_symlink()
+            {
+                return Err("symlink-in-custody-seal-source-scan".to_owned());
+            }
+            let src_parent = src_path.parent().unwrap_or(&canonical_pkg_dir);
+            if fs::symlink_metadata(src_parent)
+                .map_err(|_| "unreadable-custody-seal-source-dir".to_owned())?
+                .file_type()
+                .is_symlink()
+            {
+                return Err("symlink-in-custody-seal-source-scan".to_owned());
+            }
+            let canonical_parent = canonical_or_raw_path(src_parent);
+            if let Some(target_dir) = cargo_target_dir
+                && target_dir.starts_with(&canonical_parent)
+            {
+                return Err("uninspected-custody-seal-target-overlap".to_owned());
+            }
+            scan_roots.insert((canonical_parent, target_edition != "2018"));
+        }
+        if scan_roots.is_empty() {
+            return Err("uninspected-custody-seal-external-target".to_owned());
+        }
+        for (scan_root, edition_2021_plus) in scan_roots {
+            scan_external_crate_dir_for_macro_exports(
+                &scan_root,
+                &scan_root,
+                edition_2021_plus,
+                budget,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Enforce `[gates.custody_seal_gate].allowed_external_macro_providers` against the
+/// full-resolution Cargo metadata graph (`cargo metadata --format-version 1 --all-features
+/// --offline --locked`).
+///
+/// Enforces the workspace metadata boundary (`source == null` external path packages and
+/// out-of-workspace path dependencies fail closed), rejects workspace member names listed in
+/// `allowed_external_macro_providers`, traverses every direct and transitive external dependency
+/// reachable from workspace members via `resolve.nodes`, admits explicitly reviewed external macro
+/// providers, and scans every unlisted external dependency's library targets under bounded
+/// per-file and aggregate byte limits to fail closed on unreviewed `proc-macro` targets,
+/// `#[macro_export]`, Macros 2.0 `macro`, `include!`, `${...}` metavariable expressions, `$m!`
+/// dynamic macro invocations, escaping or metavariable-key `#[path = ...]` redirections,
+/// unsupported editions (outside `2018`/`2021`/`2024`), symlinks, non-ASCII tokens, or unknown
+/// Cargo target kinds.
+pub(crate) fn validate_custody_seal_external_macro_providers(
+    gates_toml: &str,
+    cargo_metadata_json: &str,
+) -> Result<(), String> {
+    validate_custody_seal_external_macro_providers_with_budget(
+        gates_toml,
+        cargo_metadata_json,
+        CustodySealSourceBudget::default_limits(),
+    )
+}
+
+fn validate_custody_seal_external_macro_providers_with_budget(
+    gates_toml: &str,
+    cargo_metadata_json: &str,
+    mut budget: CustodySealSourceBudget,
+) -> Result<(), String> {
+    let allowed_external_macro_providers = parse_custody_seal_external_macro_providers(gates_toml)?;
+    let parsed = crate::evidence::parse_json_strict(cargo_metadata_json)
+        .map_err(|_| "invalid-cargo-metadata-json".to_owned())?;
+    let graph = parse_cargo_metadata_graph(&parsed)?;
+    let _ = validate_custody_seal_metadata_boundary(&graph)?;
+    validate_external_macro_providers_graph(&graph, &allowed_external_macro_providers, &mut budget)
+}
+
 /// Enforce workspace source-usage restriction for custody seal construction alongside
-/// [`validate_custody_seal_gate_allowlist`].
+/// [`validate_custody_seal_gate_allowlist`] and [`validate_custody_seal_external_macro_providers`].
 ///
 /// Consumes full-resolution `cargo metadata --format-version 1 --offline --locked`, enforces
-/// supported Edition 2021+ (`2021` or `2024`) on every scanned package and target so the lexical
-/// scanner's Edition 2021+ prefix tokenization matches `rustc`, rejects non-member local path
-/// packages (`source == null`), non-member dependents on `munio-contracts`, path dependencies
+/// supported Edition 2021+ (`2021` or `2024`) on every scanned workspace package and target so the
+/// lexical scanner's Edition 2021+ prefix tokenization matches `rustc`, rejects non-member local
+/// path packages (`source == null`), non-member dependents on `munio-contracts`, path dependencies
 /// outside the workspace root or into excluded packages, and `custom-build` / `proc-macro` /
 /// non-library (`bin`, `example`, `bench`, etc.) / out-of-package targets on `munio-contracts`
 /// itself (while scanning `munio-contracts` integration `"test"` targets and non-`src` Rust
-/// sources), and for every workspace member outside `munio-contracts` and
-/// `[gates.custody_seal_gate].allowed_crates` verifies all declared Cargo targets and recursively
-/// scans every regular `.rs` file in the package directory under bounded per-file and aggregate
-/// byte limits (`MAX_HYGIENE_FILE_BYTES` and `MAX_HYGIENE_AGGREGATE_BYTES`). Comments and string
-/// literals — including rustdoc fenced examples (`doctest`s, test-only snippets not compiled into
-/// production artifacts), `include_str!` documentation files, and rustdoc flag channels
-/// (`RUSTDOCFLAGS`, `CARGO_ENCODED_RUSTDOCFLAGS`, `CARGO_BUILD_RUSTDOCFLAGS`, and Cargo
-/// `build.rustdocflags` / `target.<triple>.rustdocflags` config keys) — as well as external
-/// registry/git `proc-macro` and declarative-macro crates (trusted, uninspected inputs outside
-/// lexical scanner visibility) remain outside this workspace source-usage scanner boundary.
+/// sources), scans every workspace member outside `munio-contracts` and
+/// `[gates.custody_seal_gate].allowed_crates` under bounded per-file and aggregate byte limits
+/// (`MAX_HYGIENE_FILE_BYTES` and `MAX_HYGIENE_AGGREGATE_BYTES`), and governs every reachable
+/// direct and transitive external dependency against
+/// `[gates.custody_seal_gate].allowed_external_macro_providers` (admitting reviewed external macro
+/// providers and failing closed on unreviewed external macro exports or `proc-macro` targets).
+/// Comments and string literals — including rustdoc fenced examples (`doctest`s, test-only
+/// snippets not compiled into production artifacts), `include_str!` documentation files, and
+/// rustdoc flag channels (`RUSTDOCFLAGS`, `CARGO_ENCODED_RUSTDOCFLAGS`,
+/// `CARGO_BUILD_RUSTDOCFLAGS`, and Cargo `build.rustdocflags` / `target.<triple>.rustdocflags`
+/// config keys) — remain intentionally outside this workspace source-usage scanner boundary.
 pub(crate) fn validate_custody_seal_source_usage(
     gates_toml: &str,
     cargo_metadata_json: &str,
@@ -2241,6 +2673,7 @@ fn validate_custody_seal_source_usage_with_budget(
     mut budget: CustodySealSourceBudget,
 ) -> Result<(), String> {
     let allowed_crates = parse_custody_seal_gate_allowlist(gates_toml)?;
+    let allowed_external_macro_providers = parse_custody_seal_external_macro_providers(gates_toml)?;
     let parsed = crate::evidence::parse_json_strict(cargo_metadata_json)
         .map_err(|_| "invalid-cargo-metadata-json".to_owned())?;
     let graph = parse_cargo_metadata_graph(&parsed)?;
@@ -2268,6 +2701,12 @@ fn validate_custody_seal_source_usage_with_budget(
             &mut budget,
         )?;
     }
+    let mut external_budget = CustodySealSourceBudget::default_limits();
+    validate_external_macro_providers_graph(
+        &graph,
+        &allowed_external_macro_providers,
+        &mut external_budget,
+    )?;
     Ok(())
 }
 
@@ -3800,7 +4239,20 @@ pub fn describe<'a>(_s: &'a str) -> (&'static str, &'static [u8], &'static str, 
 "###;
         fs::write(consumer_dir.join("src/lib.rs"), benign_consumer).map_err(|e| e.to_string())?;
 
-        let allow_custody = "[gates.custody_seal_gate]\nallowed_crates = [\"munio-custody\"]\n";
+        let ext_benign_dir = root.join("registry/ext-benign");
+        fs::create_dir_all(ext_benign_dir.join("src")).map_err(|e| e.to_string())?;
+        fs::write(
+            ext_benign_dir.join("Cargo.toml"),
+            "[package]\nname = \"ext-benign\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            ext_benign_dir.join("src/lib.rs"),
+            "pub fn ok() -> u8 { 1 }\n",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let allow_custody = "[gates.custody_seal_gate]\nallowed_crates = [\"munio-custody\"]\nallowed_external_macro_providers = []\n";
         let esc = |p: &Path| p.to_string_lossy().replace('\\', "\\\\");
         let root_str = esc(&root);
         let consumer_lib = esc(&consumer_dir.join("src/lib.rs"));
@@ -3814,7 +4266,7 @@ pub fn describe<'a>(_s: &'a str) -> (&'static str, &'static [u8], &'static str, 
                     {{"id":"ws:munio-contracts","name":"munio-contracts","edition":"2024","source":null,"manifest_path":"{}","features":{{"default":[],"custody-seal-gate":[]}},"dependencies":[],"targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}]}},
                     {{"id":"ws:munio-custody","name":"munio-custody","edition":"2024","source":null,"manifest_path":"{}","features":{{}},"dependencies":[{{"name":"munio-contracts","features":["custody-seal-gate"]}}],"targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}},{{"kind":["custom-build"],"edition":"2024","src_path":"{}"}}]}},
                     {{"id":"ws:munio-consumer","name":"munio-consumer","edition":"2024","source":null,"manifest_path":"{}","features":{{}},"dependencies":[{{"name":"munio-contracts","features":[]}}],"targets":[{{"kind":["lib"],"edition":"2024","src_path":"{consumer_lib}"}}]}},
-                    {{"id":"reg:ext-benign","name":"ext-benign","edition":"2024","source":"registry+https://github.com/rust-lang/crates.io-index","manifest_path":"/cargo/ext-benign/Cargo.toml","features":{{}},"dependencies":[],"targets":[{{"kind":["lib"],"edition":"2024","src_path":"/cargo/ext-benign/src/lib.rs"}}]}}
+                    {{"id":"reg:ext-benign","name":"ext-benign","edition":"2024","source":"registry+https://github.com/rust-lang/crates.io-index","manifest_path":"{}","features":{{}},"dependencies":[],"targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}]}}
                 ],
                 "resolve": {{"nodes": [
                     {{"id":"ws:munio-contracts","dependencies":[],"features":["custody-seal-gate"]}},
@@ -3829,6 +4281,8 @@ pub fn describe<'a>(_s: &'a str) -> (&'static str, &'static [u8], &'static str, 
             esc(&custody_dir.join("src/lib.rs")),
             esc(&custody_dir.join("build.rs")),
             esc(&consumer_dir.join("Cargo.toml")),
+            esc(&ext_benign_dir.join("Cargo.toml")),
+            esc(&ext_benign_dir.join("src/lib.rs")),
         );
 
         // Feature-activation gate passes because only allowlisted munio-custody activates the
@@ -4576,7 +5030,7 @@ pub fn describe<'a>(_s: &'a str) -> (&'static str, &'static [u8], &'static str, 
             }
             String::from_utf8(output.stdout).map_err(|e| e.to_string())
         };
-        let empty_policy = "[gates.custody_seal_gate]\nallowed_crates = []\n";
+        let empty_policy = "[gates.custody_seal_gate]\nallowed_crates = []\nallowed_external_macro_providers = []\n";
 
         // 1. Clean intra-workspace dependency passes default, --all-features, and source-usage gates.
         fs::write(
@@ -4670,7 +5124,7 @@ pub fn describe<'a>(_s: &'a str) -> (&'static str, &'static [u8], &'static str, 
         )
         .map_err(|e| e.to_string())?;
         let esc = |p: &Path| p.to_string_lossy().replace('\\', "\\\\");
-        let empty_policy = "[gates.custody_seal_gate]\nallowed_crates = []\n";
+        let empty_policy = "[gates.custody_seal_gate]\nallowed_crates = []\nallowed_external_macro_providers = []\n";
 
         // `munio-contracts` itself may not declare a `custom-build` target or ship `build.rs`.
         let contracts_custom_build_meta = format!(
@@ -4976,7 +5430,7 @@ pub fn describe<'a>(_s: &'a str) -> (&'static str, &'static [u8], &'static str, 
                 .replace('\\', "\\\\")
                 .replace('"', "\\\"")
         };
-        let empty_policy = "[gates.custody_seal_gate]\nallowed_crates = []\n";
+        let empty_policy = "[gates.custody_seal_gate]\nallowed_crates = []\nallowed_external_macro_providers = []\n";
         let meta = format!(
             r#"{{
                 "workspace_root": "{}",
@@ -5102,7 +5556,7 @@ pub fn describe<'a>(_s: &'a str) -> (&'static str, &'static [u8], &'static str, 
             .join("src/lib.rs")
             .to_string_lossy()
             .replace('\\', "\\\\");
-        let empty_policy = "[gates.custody_seal_gate]\nallowed_crates = []\n";
+        let empty_policy = "[gates.custody_seal_gate]\nallowed_crates = []\nallowed_external_macro_providers = []\n";
 
         let make_meta = |contracts_ed: &str,
                          contracts_target_ed: &str,
@@ -6732,6 +7186,601 @@ impl Sealed {\n\
                 .err()
                 .as_deref(),
             Some("invalid-cargo-metadata-json")
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn custody_seal_external_macro_provider_policy_and_graph_enforcement() -> Result<(), String> {
+        // 1. Policy parser validation for `allowed_external_macro_providers`.
+        assert_eq!(
+            parse_custody_seal_external_macro_providers(
+                "[gates.custody_seal_gate]\nallowed_crates = []\n"
+            ),
+            Err("missing-custody-seal-external-macro-provider-policy".to_owned())
+        );
+        for bad_policy in [
+            "[gates.custody_seal_gate]\nallowed_external_macro_providers = [123]\n",
+            "[gates.custody_seal_gate]\nallowed_external_macro_providers = [\"\"]\n",
+            "[gates.custody_seal_gate]\nallowed_external_macro_providers = [\"bad crate\"]\n",
+            "[gates.custody_seal_gate]\nallowed_external_macro_providers = [\"munio-contracts\"]\n",
+            "[gates.custody_seal_gate]\nallowed_external_macro_providers = [\"bitflags\", \"bitflags\"]\n",
+        ] {
+            assert_eq!(
+                parse_custody_seal_external_macro_providers(bad_policy),
+                Err("invalid-custody-seal-external-macro-provider-allowlist".to_owned()),
+                "bad external macro policy must fail closed: {bad_policy:?}"
+            );
+        }
+        let parsed_providers = parse_custody_seal_external_macro_providers(
+            "[gates.custody_seal_gate]\nallowed_external_macro_providers = [\"bitflags\", \"cfg-if\",]\n",
+        )?;
+        assert_eq!(parsed_providers.len(), 2);
+        assert!(parsed_providers.contains("bitflags"));
+        assert!(parsed_providers.contains("cfg-if"));
+
+        // 2. Direct path and external source scanner unit controls.
+        let root_guard = create_private_temp_dir("munio-ext-macro-providers")?;
+        let root = root_guard.path().to_path_buf();
+        let scan_root = root.join("scan_root");
+        let sub_dir = scan_root.join("sub");
+        fs::create_dir_all(&sub_dir).map_err(|e| e.to_string())?;
+
+        // `is_safe_external_rs_path` boundary checks with and without `(file_dir, scan_root)`.
+        for bad_path in [
+            "",
+            "sub\\a.rs",
+            "a\0b.rs",
+            "C:/a.rs",
+            "a.inc",
+            "/a.rs",
+            "a//b.rs",
+            ".rs",
+            "a/.rs",
+        ] {
+            assert!(
+                !is_safe_external_rs_path(bad_path, Some(&sub_dir), Some(&scan_root)),
+                "malformed external path must fail closed: {bad_path:?}"
+            );
+            assert!(
+                !is_safe_external_rs_path(bad_path, None, None),
+                "malformed external path without scan root must fail closed: {bad_path:?}"
+            );
+        }
+        assert!(is_safe_external_rs_path("a/b.rs", None, None));
+        assert!(!is_safe_external_rs_path("../sibling.rs", None, None));
+        assert!(is_safe_external_rs_path(
+            "../sibling.rs",
+            Some(&sub_dir),
+            Some(&scan_root)
+        ));
+        assert!(!is_safe_external_rs_path(
+            "../../outside.rs",
+            Some(&sub_dir),
+            Some(&scan_root)
+        ));
+
+        // Benign external Rust source: crate-private macros (including `libc`-style
+        // `$(#[$attr:meta])*` and `#[cfg($($meta:meta),*)]`), top-level `$k = 1`, raw `r#macro`,
+        // comments/strings mentioning `macro_export`, nested attribute brackets, in-`scan_root`
+        // `#[path = "../sibling.rs"]`, and `#`/`#!` not forming attributes.
+        let benign_ext = r##"
+// #[macro_export] include!("x.rs") macro foo() {}
+pub const NOTE: &str = "#[macro_export] include!(\"x.rs\") macro foo() {}";
+pub fn r#macro() -> u8 { 1 }
+macro_rules! cfg_if_private {
+    ($( #[$attr:meta] )* fn $name:ident() { $x:expr }) => {
+        $( #[$attr] )*
+        #[cfg($($meta:meta),*)]
+        fn $name() { let mut v = 0; $v = $x; }
+    };
+}
+#[outer([path = "../sibling.rs"])]
+#[cfg(all(unix, not(path)))]
+#[cfg_attr(unix, path = "nested.rs")]
+pub mod ok {}
+"##;
+        assert_eq!(
+            validate_external_rust_source_no_macro_export(
+                benign_ext,
+                Some(&sub_dir),
+                Some(&scan_root),
+                true,
+            ),
+            Ok(())
+        );
+        // `#` followed by ident and `#!` followed by non-`[` do not swallow following tokens.
+        assert_eq!(
+            validate_external_rust_source_no_macro_export("#ident\nmacro_export", None, None, true),
+            Err("unreviewed-custody-seal-external-macro-provider".to_owned())
+        );
+        assert_eq!(
+            validate_external_rust_source_no_macro_export(
+                "#!ident\nmacro_export",
+                None,
+                None,
+                true
+            ),
+            Err("unreviewed-custody-seal-external-macro-provider".to_owned())
+        );
+
+        // Edition 2018 vs Edition 2021+ smuggling boundary.
+        let ed2018_smuggle_raw_c = "let _ = cr#\"hello\" #[macro_export] \"#;\n";
+        let ed2018_smuggle_raw_lt = "pub fn f<'r#macro_export>() {}\n";
+        assert_eq!(
+            validate_external_rust_source_no_macro_export(ed2018_smuggle_raw_c, None, None, false),
+            Err("unreviewed-custody-seal-external-macro-provider".to_owned())
+        );
+        assert_eq!(
+            validate_external_rust_source_no_macro_export(ed2018_smuggle_raw_lt, None, None, false),
+            Err("unreviewed-custody-seal-external-macro-provider".to_owned())
+        );
+        assert_eq!(
+            validate_external_rust_source_no_macro_export(ed2018_smuggle_raw_c, None, None, true),
+            Ok(())
+        );
+        assert_eq!(
+            validate_external_rust_source_no_macro_export(ed2018_smuggle_raw_lt, None, None, true),
+            Ok(())
+        );
+
+        // Forbidden external source constructs fail closed.
+        let lrm =
+            char::from_u32(0x200E_u32).ok_or_else(|| "invalid unicode scalar 0x200E".to_owned())?;
+        let bidi_path_src = format!("#[path = {lrm}\"ok.rs\"]\nmod evil;\n");
+        for (bad_src, expected) in [
+            (
+                "#[macro_export]\nmacro_rules! m { () => {}; }\n",
+                "unreviewed-custody-seal-external-macro-provider",
+            ),
+            (
+                "#![macro_export]\n",
+                "unreviewed-custody-seal-external-macro-provider",
+            ),
+            (
+                "#[cfg_attr(all(), macro_export)]\nmacro_rules! m { () => {}; }\n",
+                "unreviewed-custody-seal-external-macro-provider",
+            ),
+            (
+                "pub macro sneaky() {}\n",
+                "unreviewed-custody-seal-external-macro-provider",
+            ),
+            (
+                "include!(\"gen.rs\");\n",
+                "unreviewed-custody-seal-external-macro-provider",
+            ),
+            (
+                "macro_rules! m { ($x:ident) => { ${ignore($x)} }; }\n",
+                "unreviewed-custody-seal-external-macro-provider",
+            ),
+            (
+                "macro_rules! m { ($x:ident) => { #[doc = ${ignore($x)}] fn f() {} }; }\n",
+                "unreviewed-custody-seal-external-macro-provider",
+            ),
+            (
+                "macro_rules! m { ($m:ident) => { $m!(); }; }\n",
+                "unreviewed-custody-seal-external-macro-provider",
+            ),
+            (
+                "macro_rules! m { ($m:ident) => { #[doc = $m!()] fn f() {} }; }\n",
+                "unreviewed-custody-seal-external-macro-provider",
+            ),
+            (
+                "macro_rules! m { ($k:ident) => { #[$k = \"../evil.rs\"] mod x; }; }\n",
+                "uninspected-custody-seal-path-attribute",
+            ),
+            (
+                "#[path = \"../../outside.rs\"]\nmod evil;\n",
+                "uninspected-custody-seal-path-attribute",
+            ),
+            (
+                "#![path = \"../../outside.rs\"]\n",
+                "uninspected-custody-seal-path-attribute",
+            ),
+            (
+                "#[outer([path = \"../../outside.rs\"])]\nmod evil;\n",
+                "uninspected-custody-seal-path-attribute",
+            ),
+            (
+                "#[cfg_attr(all(), path = \"../../outside.rs\")]\nmod evil;\n",
+                "uninspected-custody-seal-path-attribute",
+            ),
+            ("#[cfg(all(\n", "uninspected-custody-seal-path-attribute"),
+            (bidi_path_src.as_str(), "uninspected-non-ascii-rust-token"),
+            ("pub fn café() {}\n", "uninspected-non-ascii-rust-token"),
+        ] {
+            assert_eq!(
+                validate_external_rust_source_no_macro_export(
+                    bad_src,
+                    Some(&sub_dir),
+                    Some(&scan_root),
+                    true,
+                ),
+                Err(expected.to_owned()),
+                "forbidden external source must fail closed: {bad_src:?}"
+            );
+        }
+
+        // 3. Full Cargo metadata graph enforcement for external macro providers.
+        let ws_root = root.join("ws");
+        let target_dir = ws_root.join("target");
+        let contracts_dir = ws_root.join("crates/munio-contracts");
+        let consumer_dir = ws_root.join("crates/munio-consumer");
+        let reviewed_macro_dir = root.join("registry/reviewed-macros");
+        let ext_clean_dir = root.join("registry/ext-clean");
+        let ext_transitive_dir = root.join("registry/ext-transitive");
+        let ext_unreachable_dir = root.join("registry/ext-unreachable");
+        for dir in [
+            contracts_dir.join("src"),
+            consumer_dir.join("src"),
+            reviewed_macro_dir.join("src"),
+            ext_clean_dir.join("src/sub"),
+            ext_transitive_dir.join("src"),
+            ext_unreachable_dir.join("src"),
+        ] {
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        }
+        fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+        fs::write(contracts_dir.join("src/lib.rs"), "pub mod protection;\n")
+            .map_err(|e| e.to_string())?;
+        fs::write(
+            contracts_dir.join("src/protection.rs"),
+            MINIMAL_VALID_PROTECTION_RS,
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(consumer_dir.join("src/lib.rs"), "pub fn ok() {}\n")
+            .map_err(|e| e.to_string())?;
+        // Reviewed external macro provider legitimately exports macros (and even proc-macros).
+        fs::write(
+            reviewed_macro_dir.join("src/lib.rs"),
+            "#[macro_export]\nmacro_rules! ok { () => {}; }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        // Unlisted external crate (Edition 2018) with benign nested source and non-macro targets.
+        fs::write(
+            ext_clean_dir.join("src/lib.rs"),
+            "pub fn clean() -> u8 { 1 }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            ext_clean_dir.join("src/sub/mod.rs"),
+            "#[path = \"../lib.rs\"]\npub mod peer;\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(ext_clean_dir.join("build.rs"), "fn main() {}\n").map_err(|e| e.to_string())?;
+        fs::write(ext_clean_dir.join("src/main.rs"), "fn main() {}\n")
+            .map_err(|e| e.to_string())?;
+        fs::write(ext_clean_dir.join("README.md"), "#[macro_export]\n")
+            .map_err(|e| e.to_string())?;
+        // Transitive external dependency behind the admitted macro provider.
+        fs::write(
+            ext_transitive_dir.join("src/lib.rs"),
+            "pub fn helper() -> u8 { 2 }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        // Unreachable external package with `#[macro_export]` is ignored because it is not in
+        // the transitive resolve closure from workspace members.
+        fs::write(
+            ext_unreachable_dir.join("src/lib.rs"),
+            "#[macro_export]\nmacro_rules! unused { () => {}; }\n",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let esc = |p: &Path| {
+            p.to_string_lossy()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+        };
+        let policy = "[gates.custody_seal_gate]\nallowed_crates = []\nallowed_external_macro_providers = [\"reviewed-macros\"]\n";
+        let build_meta = |clean_ed: &str,
+                          clean_targets_json: &str,
+                          transitive_kind: &str,
+                          extra_node_deps_only: bool| {
+            let reviewed_deps = if extra_node_deps_only {
+                r#""dependencies": [], "deps": [{"pkg": "reg:ext-transitive", "dep_kinds": [{"kind": null}]}]"#
+            } else {
+                r#""dependencies": ["reg:ext-transitive"]"#
+            };
+            format!(
+                r#"{{
+                    "workspace_root": "{}",
+                    "target_directory": "{}",
+                    "workspace_members": ["ws:munio-contracts", "ws:munio-consumer"],
+                    "packages": [
+                        {{"id":"ws:munio-contracts","name":"munio-contracts","edition":"2024","source":null,"manifest_path":"{}","features":{{"default":[],"custody-seal-gate":[]}},"dependencies":[],"targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}]}},
+                        {{"id":"ws:munio-consumer","name":"munio-consumer","edition":"2024","source":null,"manifest_path":"{}","features":{{}},"dependencies":[],"targets":[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}]}},
+                        {{"id":"reg:reviewed-macros","name":"reviewed-macros","edition":"2021","source":"registry+https://github.com/rust-lang/crates.io-index","manifest_path":"{}","features":{{}},"dependencies":[],"targets":[{{"kind":["proc-macro"],"edition":"2021","src_path":"{}"}}]}},
+                        {{"id":"reg:ext-clean","name":"ext-clean","edition":"{clean_ed}","source":"registry+https://github.com/rust-lang/crates.io-index","manifest_path":"{}","features":{{}},"dependencies":[],"targets":{clean_targets_json}}},
+                        {{"id":"reg:ext-transitive","name":"ext-transitive","edition":"2024","source":"registry+https://github.com/rust-lang/crates.io-index","manifest_path":"{}","features":{{}},"dependencies":[],"targets":[{{"kind":["{transitive_kind}"],"edition":"2024","src_path":"{}"}}]}},
+                        {{"id":"reg:ext-unreachable","name":"ext-unreachable","edition":"2024","source":"registry+https://github.com/rust-lang/crates.io-index","manifest_path":"{}","features":{{}},"dependencies":[],"targets":[{{"kind":["proc-macro"],"edition":"2024","src_path":"{}"}}]}}
+                    ],
+                    "resolve": {{"nodes": [
+                        {{"id":"ws:munio-contracts","dependencies":[],"features":[]}},
+                        {{"id":"ws:munio-consumer","dependencies":["ws:munio-contracts","reg:reviewed-macros","reg:ext-clean"],"features":[]}},
+                        {{"id":"reg:reviewed-macros",{reviewed_deps},"features":[]}},
+                        {{"id":"reg:ext-clean","dependencies":[],"features":[]}},
+                        {{"id":"reg:ext-transitive","dependencies":[],"features":[]}},
+                        {{"id":"reg:ext-unreachable","dependencies":[],"features":[]}}
+                    ]}}
+                }}"#,
+                esc(&ws_root),
+                esc(&target_dir),
+                esc(&contracts_dir.join("Cargo.toml")),
+                esc(&contracts_dir.join("src/lib.rs")),
+                esc(&consumer_dir.join("Cargo.toml")),
+                esc(&consumer_dir.join("src/lib.rs")),
+                esc(&reviewed_macro_dir.join("Cargo.toml")),
+                esc(&reviewed_macro_dir.join("src/lib.rs")),
+                esc(&ext_clean_dir.join("Cargo.toml")),
+                esc(&ext_transitive_dir.join("Cargo.toml")),
+                esc(&ext_transitive_dir.join("src/lib.rs")),
+                esc(&ext_unreachable_dir.join("Cargo.toml")),
+                esc(&ext_unreachable_dir.join("src/lib.rs")),
+            )
+        };
+
+        // Clean graph passes with Edition 2018 library + auxiliary non-macro targets (`custom-build`,
+        // `bin`, `example`, `test`, `bench`) and transitive clean dep reachable via `node.deps`.
+        let multi_targets = format!(
+            r#"[{{"kind":["lib"],"edition":"2018","src_path":"{}"}},{{"kind":["custom-build"],"edition":"2018","src_path":"{}"}},{{"kind":["bin"],"edition":"2018","src_path":"{}"}},{{"kind":["example"],"edition":"2018","src_path":"{}"}},{{"kind":["test"],"edition":"2018","src_path":"{}"}},{{"kind":["bench"],"edition":"2018","src_path":"{}"}}]"#,
+            esc(&ext_clean_dir.join("src/lib.rs")),
+            esc(&ext_clean_dir.join("build.rs")),
+            esc(&ext_clean_dir.join("src/main.rs")),
+            esc(&ext_clean_dir.join("src/main.rs")),
+            esc(&ext_clean_dir.join("src/main.rs")),
+            esc(&ext_clean_dir.join("src/main.rs")),
+        );
+        let clean_meta = build_meta("2018", &multi_targets, "lib", true);
+        assert_eq!(
+            validate_custody_seal_external_macro_providers(policy, &clean_meta),
+            Ok(())
+        );
+        assert_eq!(
+            validate_custody_seal_source_usage(policy, &clean_meta),
+            Ok(())
+        );
+
+        // Every library target kind (`rlib`, `dylib`, `cdylib`, `staticlib`) is scanned as a
+        // library target (mutating any kind out fails closed on `ext-transitive` or misses scan).
+        for lib_kind in ["rlib", "dylib", "cdylib", "staticlib"] {
+            let meta_k = build_meta("2021", &multi_targets, lib_kind, false);
+            assert_eq!(
+                validate_custody_seal_external_macro_providers(policy, &meta_k),
+                Ok(()),
+                "library kind `{lib_kind}` must be accepted when clean"
+            );
+        }
+
+        // Workspace member name listed in `allowed_external_macro_providers` fails closed.
+        let ws_in_ext_policy = "[gates.custody_seal_gate]\nallowed_crates = []\nallowed_external_macro_providers = [\"munio-consumer\"]\n";
+        assert_eq!(
+            validate_custody_seal_external_macro_providers(ws_in_ext_policy, &clean_meta),
+            Err("invalid-custody-seal-external-macro-provider-allowlist".to_owned())
+        );
+
+        // Removing `reviewed-macros` from allowlist fails closed on its `proc-macro` target.
+        let empty_ext_policy = "[gates.custody_seal_gate]\nallowed_crates = []\nallowed_external_macro_providers = []\n";
+        assert_eq!(
+            validate_custody_seal_external_macro_providers(empty_ext_policy, &clean_meta),
+            Err("unreviewed-custody-seal-external-macro-provider".to_owned())
+        );
+
+        // Transitive unreviewed `proc-macro` behind an admitted external macro provider fails
+        // closed whether linked via `node.deps` or `node.dependencies`.
+        for via_deps_only in [false, true] {
+            let transitive_proc_meta =
+                build_meta("2021", &multi_targets, "proc-macro", via_deps_only);
+            assert_eq!(
+                validate_custody_seal_external_macro_providers(policy, &transitive_proc_meta),
+                Err("unreviewed-custody-seal-external-macro-provider".to_owned())
+            );
+        }
+
+        // Transitive unreviewed `#[macro_export]` behind an admitted external macro provider fails
+        // closed.
+        fs::write(
+            ext_transitive_dir.join("src/lib.rs"),
+            "#[macro_export]\nmacro_rules! sneaky { () => {}; }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            validate_custody_seal_external_macro_providers(policy, &clean_meta),
+            Err("unreviewed-custody-seal-external-macro-provider".to_owned())
+        );
+        fs::write(
+            ext_transitive_dir.join("src/lib.rs"),
+            "pub fn helper() -> u8 { 2 }\n",
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Edition 2018 `cr#` smuggling inside `ext-clean` is caught when target edition is `2018`.
+        fs::write(
+            ext_clean_dir.join("src/lib.rs"),
+            "pub fn f() { let _ = cr#\"a\" #[macro_export] \"#; }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            validate_custody_seal_external_macro_providers(policy, &clean_meta),
+            Err("unreviewed-custody-seal-external-macro-provider".to_owned())
+        );
+        fs::write(
+            ext_clean_dir.join("src/lib.rs"),
+            "pub fn clean() -> u8 { 1 }\n",
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Unsupported package or target edition (`2015`) fails closed.
+        assert_eq!(
+            validate_custody_seal_external_macro_providers(
+                policy,
+                &build_meta("2015", &multi_targets, "lib", false),
+            ),
+            Err("unsupported-custody-seal-edition".to_owned())
+        );
+        let bad_target_ed = format!(
+            r#"[{{"kind":["lib"],"edition":"2015","src_path":"{}"}}]"#,
+            esc(&ext_clean_dir.join("src/lib.rs"))
+        );
+        assert_eq!(
+            validate_custody_seal_external_macro_providers(
+                policy,
+                &build_meta("2024", &bad_target_ed, "lib", false),
+            ),
+            Err("unsupported-custody-seal-edition".to_owned())
+        );
+
+        // Unknown target kind, empty targets, or zero library targets fail closed.
+        let unknown_kind = format!(
+            r#"[{{"kind":["wasm"],"edition":"2024","src_path":"{}"}}]"#,
+            esc(&ext_clean_dir.join("src/lib.rs"))
+        );
+        assert_eq!(
+            validate_custody_seal_external_macro_providers(
+                policy,
+                &build_meta("2024", &unknown_kind, "lib", false),
+            ),
+            Err("uninspected-custody-seal-external-target".to_owned())
+        );
+        let bin_only = format!(
+            r#"[{{"kind":["bin"],"edition":"2024","src_path":"{}"}}]"#,
+            esc(&ext_clean_dir.join("src/main.rs"))
+        );
+        assert_eq!(
+            validate_custody_seal_external_macro_providers(
+                policy,
+                &build_meta("2024", &bin_only, "lib", false),
+            ),
+            Err("uninspected-custody-seal-external-target".to_owned())
+        );
+        assert_eq!(
+            validate_custody_seal_external_macro_providers(
+                policy,
+                &build_meta("2024", "[]", "lib", false),
+            ),
+            Err("missing-package-targets".to_owned())
+        );
+
+        // Target `src_path` outside external package directory fails closed.
+        let outside_target = format!(
+            r#"[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}]"#,
+            esc(&ext_transitive_dir.join("src/lib.rs"))
+        );
+        assert_eq!(
+            validate_custody_seal_external_macro_providers(
+                policy,
+                &build_meta("2024", &outside_target, "lib", false),
+            ),
+            Err("uninspected-custody-seal-target-path".to_owned())
+        );
+
+        // Missing resolve node fails closed.
+        let missing_resolve = clean_meta.replace(
+            r#"{"id":"reg:ext-transitive","dependencies":[],"features":[]},"#,
+            "",
+        );
+        assert_ne!(missing_resolve, clean_meta);
+        assert_eq!(
+            validate_custody_seal_external_macro_providers(policy, &missing_resolve),
+            Err("missing-custody-seal-resolve-node".to_owned())
+        );
+
+        // `cargo_target_dir` overlapping external crate's `src` parent fails closed.
+        let ext_overlap_target = ext_clean_dir.join("src/out_target");
+        fs::create_dir_all(&ext_overlap_target).map_err(|e| e.to_string())?;
+        let overlap_meta = clean_meta.replace(&esc(&target_dir), &esc(&ext_overlap_target));
+        assert_eq!(
+            validate_custody_seal_external_macro_providers(policy, &overlap_meta),
+            Err("uninspected-custody-seal-target-overlap".to_owned())
+        );
+        fs::remove_dir_all(&ext_overlap_target).map_err(|e| e.to_string())?;
+
+        // Non-canonical `.RS` extension inside external crate fails closed.
+        let bad_ext_file = ext_clean_dir.join("src/extra.RS");
+        fs::write(&bad_ext_file, "pub fn x() {}\n").map_err(|e| e.to_string())?;
+        assert_eq!(
+            validate_custody_seal_external_macro_providers(policy, &clean_meta),
+            Err("non-canonical-rust-source-extension".to_owned())
+        );
+        fs::remove_file(&bad_ext_file).map_err(|e| e.to_string())?;
+
+        // Unix symlinks (`src_path`, `src_parent`, child entry) all fail closed.
+        #[cfg(unix)]
+        {
+            let child_link = ext_clean_dir.join("src/link.rs");
+            std::os::unix::fs::symlink(ext_clean_dir.join("src/lib.rs"), &child_link)
+                .map_err(|e| e.to_string())?;
+            assert_eq!(
+                validate_custody_seal_external_macro_providers(policy, &clean_meta),
+                Err("symlink-in-custody-seal-source-scan".to_owned())
+            );
+            let link_src_targets = format!(
+                r#"[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}]"#,
+                esc(&child_link)
+            );
+            assert_eq!(
+                validate_custody_seal_external_macro_providers(
+                    policy,
+                    &build_meta("2024", &link_src_targets, "lib", false),
+                ),
+                Err("symlink-in-custody-seal-source-scan".to_owned())
+            );
+            fs::remove_file(&child_link).map_err(|e| e.to_string())?;
+
+            let link_dir = ext_clean_dir.join("src_link");
+            std::os::unix::fs::symlink(ext_clean_dir.join("src"), &link_dir)
+                .map_err(|e| e.to_string())?;
+            let link_parent_targets = format!(
+                r#"[{{"kind":["lib"],"edition":"2024","src_path":"{}"}}]"#,
+                esc(&link_dir.join("lib.rs"))
+            );
+            assert_eq!(
+                validate_custody_seal_external_macro_providers(
+                    policy,
+                    &build_meta("2024", &link_parent_targets, "lib", false),
+                ),
+                Err("symlink-in-custody-seal-source-scan".to_owned())
+            );
+            fs::remove_file(&link_dir).map_err(|e| e.to_string())?;
+        }
+
+        // External byte-budget exhaustion (exact aggregate boundary + per-file boundary).
+        let exact_ext_bytes = "pub fn clean() -> u8 { 1 }\n".len()
+            + "fn main() {}\n".len()
+            + "#[path = \"../lib.rs\"]\npub mod peer;\n".len()
+            + "pub fn helper() -> u8 { 2 }\n".len();
+        assert_eq!(
+            validate_custody_seal_external_macro_providers_with_budget(
+                policy,
+                &clean_meta,
+                CustodySealSourceBudget {
+                    max_file_bytes: 64,
+                    remaining_aggregate_bytes: exact_ext_bytes,
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_custody_seal_external_macro_providers_with_budget(
+                policy,
+                &clean_meta,
+                CustodySealSourceBudget {
+                    max_file_bytes: 64,
+                    remaining_aggregate_bytes: exact_ext_bytes - 1,
+                },
+            ),
+            Err("oversized-custody-seal-source-aggregate".to_owned())
+        );
+        assert_eq!(
+            validate_custody_seal_external_macro_providers_with_budget(
+                policy,
+                &clean_meta,
+                CustodySealSourceBudget {
+                    max_file_bytes: 10,
+                    remaining_aggregate_bytes: 10,
+                },
+            ),
+            Err("oversized-custody-seal-source-file".to_owned())
         );
 
         Ok(())

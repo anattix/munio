@@ -10490,3 +10490,67 @@ bad_bin_lock.write_text(
 
     Ok(())
 }
+
+#[test]
+fn policy_check_enforces_custody_seal_external_macro_provider_allowlist() -> Result<(), String> {
+    let seed = make_temp_seed("custody-ext-macro-providers")?;
+    let _guard = TempDirGuard(seed.clone());
+    let seed_str = seed
+        .to_str()
+        .ok_or_else(|| "non-utf8-temp-path".to_owned())?;
+
+    // Baseline seed with real `ci/gates.toml` passes `policy-check`.
+    run_policy_check_clean_env(seed_str)?;
+
+    // Removing `allowed_external_macro_providers` from `[gates.custody_seal_gate]` fails closed.
+    let gates_path = seed.join("ci/gates.toml");
+    let orig_gates = fs::read_to_string(&gates_path).map_err(|e| format!("read gates: {e}"))?;
+    let rewrite_ext_block = |replacement: Option<&str>| -> String {
+        let mut out = String::new();
+        let mut skipping_block = false;
+        for line in orig_gates.lines() {
+            if skipping_block {
+                if line.trim() == "]" {
+                    skipping_block = false;
+                }
+                continue;
+            }
+            if line
+                .trim_start()
+                .starts_with("allowed_external_macro_providers")
+            {
+                if let Some(repl) = replacement {
+                    out.push_str(repl);
+                    out.push('\n');
+                }
+                if !line.contains(']') {
+                    skipping_block = true;
+                }
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
+    };
+    let without_ext = rewrite_ext_block(None);
+    assert_ne!(without_ext, orig_gates);
+    fs::write(&gates_path, &without_ext).map_err(|e| format!("write gates: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("missing-custody-seal-external-macro-provider-policy".to_owned())
+    );
+
+    // Listing a workspace member in `allowed_external_macro_providers` fails closed.
+    let ws_member_listed = rewrite_ext_block(Some(
+        "allowed_external_macro_providers = [\"munio-kernel\"]",
+    ));
+    assert_ne!(ws_member_listed, orig_gates);
+    fs::write(&gates_path, &ws_member_listed).map_err(|e| format!("write gates: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("invalid-custody-seal-external-macro-provider-allowlist".to_owned())
+    );
+
+    Ok(())
+}
