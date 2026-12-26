@@ -6,6 +6,13 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 ## [Unreleased]
 
 ### Added
+- **Frozen wire-format known-answer test vectors (`munio-approver-verify`):**
+  - Added independently derived canonical MCJ-1 JSON, big-endian `u32` length-prefixed binary
+    preimage, and SHA-256 / SHA-512 known-answer test vectors in
+    `crates/munio-approver-verify/tests/signed_format_vectors.rs` covering device attestation
+    evidence, enrollment binding and governance authentication subjects, sorted approver-set
+    snapshots, approval policies, authorization subjects, hardware activation preimages,
+    signature contexts, approver attestations, target-scope digests, and execution-window digests.
 - **Canonical tenant UUID byte codec (`munio-contracts`):** Added `TenantId::parse_bytes` and
   `TenantId::canonical_bytes` in `crates/munio-contracts/src/ids.rs` for direct 36-byte lowercase
   ASCII UUID (`8-4-4-4-12`) parsing and allocation-free formatting.
