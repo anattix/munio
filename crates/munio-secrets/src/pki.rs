@@ -25,7 +25,7 @@ pub const MAX_LEAF_TTL_SECS: u64 = 86_400;
 /// Maximum admitted byte length of a complete SPIFFE ID URI (`spiffe://<trust-domain>/<path>`).
 pub const MAX_SPIFFE_ID_LEN: usize = 2048;
 
-/// Default bounded `notBefore` backdate tolerance (`60` seconds) accommodating OpenBao 2.2.0's
+/// Default bounded `notBefore` backdate tolerance (`60` seconds) accommodating OpenBao 2.7.x's
 /// default 30-second `not_before_duration` clock-skew backdate while still bounding total leaf
 /// lifetime within [`PkiIssuancePolicy::max_leaf_ttl_secs`].
 pub const DEFAULT_MAX_NOT_BEFORE_BACKDATE_SECS: u64 = 60;

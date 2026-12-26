@@ -1304,7 +1304,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Stub OpenBao 2.2.0 transport
+    // Stub OpenBao 2.7.4 transport
     // -----------------------------------------------------------------------
 
     struct StubTransport {
@@ -1329,7 +1329,7 @@ mod tests {
                 recorded_secret_gets: RefCell::new(Vec::new()),
                 recorded_posts: RefCell::new(Vec::new()),
             };
-            transport.set_native_health(true, false, false, "2.2.0", "cluster-uuid-1", "bao-prod");
+            transport.set_native_health(true, false, false, "2.7.4", "cluster-uuid-1", "bao-prod");
             transport
         }
 
@@ -2105,7 +2105,7 @@ mod tests {
     ) -> Result<OpenBaoQualification, Box<dyn std::error::Error>> {
         let (_, ca_cert_fp) = test_issuing_ca()?;
         Ok(OpenBaoQualification {
-            expected_openbao_version: String::from("2.2.0"),
+            expected_openbao_version: String::from("2.7.4"),
             expected_cluster_id: String::from("cluster-uuid-1"),
             expected_cluster_name: String::from("bao-prod"),
             expected_endpoint: test_pinned_endpoint()?,
@@ -5176,7 +5176,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Tests: Providers (Native OpenBao 2.2.0, VaultCompat, OfflineLocal)
+    // Tests: Providers (Native OpenBao 2.7.4, VaultCompat, OfflineLocal)
     // -----------------------------------------------------------------------
 
     #[test]
@@ -5268,7 +5268,7 @@ mod tests {
 
         let openbao = OpenBaoProvider::new(transport, standard_openbao_qualification(2)?)?;
         assert_eq!(openbao.provider_kind(), SecretProviderKind::OpenBao);
-        assert_eq!(openbao.qualification().expected_openbao_version, "2.2.0");
+        assert_eq!(openbao.qualification().expected_openbao_version, "2.7.4");
         assert_eq!(openbao.health()?.state(), CustodyHealthState::Unsealed);
 
         let caller = caller_for(
@@ -5344,7 +5344,7 @@ mod tests {
 
         // Sealed, uninitialized, and standby OpenBao fail closed.
         let mut sealed_tr = StubTransport::healthy_openbao();
-        sealed_tr.set_native_health(true, true, false, "2.2.0", "cluster-uuid-1", "bao-prod");
+        sealed_tr.set_native_health(true, true, false, "2.7.4", "cluster-uuid-1", "bao-prod");
         let sealed_openbao = OpenBaoProvider::new(sealed_tr, standard_openbao_qualification(2)?)?;
         assert!(matches!(
             sealed_openbao.resolve_secret(
@@ -5359,7 +5359,7 @@ mod tests {
         ));
 
         let mut uninit_tr = StubTransport::healthy_openbao();
-        uninit_tr.set_native_health(false, true, false, "2.2.0", "cluster-uuid-1", "bao-prod");
+        uninit_tr.set_native_health(false, true, false, "2.7.4", "cluster-uuid-1", "bao-prod");
         let uninit_openbao = OpenBaoProvider::new(uninit_tr, standard_openbao_qualification(2)?)?;
         assert_eq!(
             uninit_openbao.health()?.state(),
@@ -5367,7 +5367,7 @@ mod tests {
         );
 
         let mut standby_tr = StubTransport::healthy_openbao();
-        standby_tr.set_native_health(true, false, true, "2.2.0", "cluster-uuid-1", "bao-prod");
+        standby_tr.set_native_health(true, false, true, "2.7.4", "cluster-uuid-1", "bao-prod");
         let standby_openbao = OpenBaoProvider::new(standby_tr, standard_openbao_qualification(2)?)?;
         let standby_health = standby_openbao.health()?;
         assert_eq!(standby_health.state(), CustodyHealthState::Degraded);
@@ -5402,7 +5402,7 @@ mod tests {
 
         // Live server version / cluster identity mismatch fails closed.
         let mut wrong_ver_tr = StubTransport::healthy_openbao();
-        wrong_ver_tr.set_native_health(true, false, false, "2.1.0", "cluster-uuid-1", "bao-prod");
+        wrong_ver_tr.set_native_health(true, false, false, "2.2.0", "cluster-uuid-1", "bao-prod");
         let wrong_ver = OpenBaoProvider::new(wrong_ver_tr, standard_openbao_qualification(2)?)?;
         assert!(matches!(
             wrong_ver.health(),
@@ -5414,7 +5414,7 @@ mod tests {
             true,
             false,
             false,
-            "2.2.0",
+            "2.7.4",
             "cluster-other",
             "bao-prod",
         );
@@ -5876,7 +5876,7 @@ mod tests {
             OpenBaoProvider::new(
                 StubTransport::healthy_openbao(),
                 OpenBaoQualification {
-                    expected_openbao_version: String::from("2.2.0"),
+                    expected_openbao_version: String::from("2.7.4"),
                     expected_cluster_id: String::new(),
                     expected_cluster_name: String::from("bao-prod"),
                     expected_endpoint: test_pinned_endpoint()?,
@@ -7481,7 +7481,7 @@ mod tests {
                 (String::from("standby"), JsonValue::Bool(false)),
                 (
                     String::from("version"),
-                    JsonValue::String(String::from("2.2.0")),
+                    JsonValue::String(String::from("2.7.4")),
                 ),
                 (
                     String::from("cluster_id"),

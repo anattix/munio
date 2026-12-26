@@ -1,4 +1,4 @@
-//! Provider-agnostic [`SecretsProvider`] trait, native OpenBao 2.2.0 `OpenBaoProvider`,
+//! Provider-agnostic [`SecretsProvider`] trait, native OpenBao 2.7.x `OpenBaoProvider`,
 //! separately qualified `VaultCompatProvider`, and strictly offline `OfflineLocalProvider`.
 
 use core::fmt;
@@ -501,7 +501,7 @@ impl OpenBaoMountConfig {
 pub struct OpenBaoQualification {
     /// Expected TLS 1.3 pinned endpoint URI and server SPKI SHA-256 digest.
     pub expected_endpoint: PinnedTransportEndpoint,
-    /// Expected OpenBao server version string (for example `"2.2.0"`).
+    /// Expected OpenBao server version string (for example `"2.7.4"`).
     pub expected_openbao_version: String,
     /// Expected OpenBao cluster UUID reported by `/v1/sys/health`.
     pub expected_cluster_id: String,
