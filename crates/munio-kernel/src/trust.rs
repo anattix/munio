@@ -755,14 +755,26 @@ mod kani_proofs {
         kani::cover!(!ok);
     }
 
+    fn tenant_id_by_variant(choice: u8) -> TenantId {
+        let raw = match choice {
+            0 => "0193a8b2-7c4d-7e01-8a9b-0123456789ab",
+            // Differs at the first character (index 0: '0' vs '1').
+            1 => "1193a8b2-7c4d-7e01-8a9b-0123456789ab",
+            // Differs at a middle character (index 17: '1' vs '2').
+            2 => "0193a8b2-7c4d-7e02-8a9b-0123456789ab",
+            // Differs at the last character (index 35: 'b' vs 'c').
+            _ => "0193a8b2-7c4d-7e01-8a9b-0123456789ac",
+        };
+        let Ok(id) = TenantId::parse(raw) else {
+            unreachable!();
+        };
+        id
+    }
+
     fn symbolic_tenant_id() -> TenantId {
-        let Ok(t0) = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab") else {
-            unreachable!();
-        };
-        let Ok(t1) = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ac") else {
-            unreachable!();
-        };
-        if kani::any() { t0 } else { t1 }
+        let choice: u8 = kani::any();
+        kani::assume(choice < 4);
+        tenant_id_by_variant(choice)
     }
 
     #[kani::proof]
@@ -1049,9 +1061,9 @@ mod kani_proofs {
     /// `evaluate_trust_floor_core`.
     ///
     /// Scope:
-    /// - Tenant identity selects between two fixed valid `TenantId` values differing in their
-    ///   final character (`candidate` uses `t0`; `current` and `anchor` independently choose `t0`
-    ///   or `t1`).
+    /// - Tenant identity selects from four fixed valid `TenantId` values: a baseline `t0`
+    ///   used by `candidate` and three mismatched values differing at the first, middle, and
+    ///   last character positions (`current` and `anchor` independently choose any of the four).
     /// - Anchor/candidate digest equality uses one symbolic 64-byte anchor `Sha512Digest`, with
     ///   `candidate` either matching it or flipping the least-significant bit (`^= 1u8`) at one
     ///   symbolic byte index `< 64`.
@@ -1059,26 +1071,21 @@ mod kani_proofs {
     #[kani::unwind(66)]
     #[kani::solver(cadical)]
     fn kani_evaluate_trust_floor_typed_mapping() {
-        let Ok(t0) = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab") else {
-            unreachable!();
-        };
-        let Ok(t1) = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ac") else {
-            unreachable!();
-        };
+        let t0 = tenant_id_by_variant(0);
         let current_present: bool = kani::any();
-        let current_same_tenant: bool = kani::any();
+        let current_tenant_choice: u8 = kani::any();
+        kani::assume(current_tenant_choice < 4);
+        let current_same_tenant = current_tenant_choice == 0;
         let current_cp = current_present.then(|| FloorCheckpoint {
-            tenant_id: if current_same_tenant {
-                t0.clone()
-            } else {
-                t1.clone()
-            },
+            tenant_id: tenant_id_by_variant(current_tenant_choice),
             epoch: kani::any(),
             state_digest: Sha512Digest::from_bytes([0u8; 64]),
         });
 
         let anchor_present: bool = kani::any();
-        let anchor_same_tenant: bool = kani::any();
+        let anchor_tenant_choice: u8 = kani::any();
+        kani::assume(anchor_tenant_choice < 4);
+        let anchor_same_tenant = anchor_tenant_choice == 0;
         let anchor_digest_bytes: [u8; 64] = kani::any();
         let mut candidate_digest_bytes = anchor_digest_bytes;
         let anchor_same_digest: bool = kani::any();
@@ -1088,7 +1095,7 @@ mod kani_proofs {
             candidate_digest_bytes[diff_byte_idx] ^= 1u8;
         }
         let anchor_cp = anchor_present.then(|| FloorCheckpoint {
-            tenant_id: if anchor_same_tenant { t0.clone() } else { t1 },
+            tenant_id: tenant_id_by_variant(anchor_tenant_choice),
             epoch: kani::any(),
             state_digest: Sha512Digest::from_bytes(anchor_digest_bytes),
         });
@@ -1194,9 +1201,51 @@ mod kani_proofs {
             matches!(result, Ok(FloorAdmission::Accepted { .. }))
                 && anchor.is_some_and(|a| a.epoch == candidate.epoch)
         );
+        kani::cover!(matches!(result, Err(KernelError::EpochExhausted)));
         kani::cover!(matches!(result, Err(KernelError::TenantMismatch)));
+        kani::cover!(
+            current.is_some()
+                && current_tenant_choice == 1
+                && matches!(result, Err(KernelError::TenantMismatch))
+        );
+        kani::cover!(
+            current.is_some()
+                && current_tenant_choice == 2
+                && matches!(result, Err(KernelError::TenantMismatch))
+        );
+        kani::cover!(
+            current.is_some()
+                && current_tenant_choice == 3
+                && matches!(result, Err(KernelError::TenantMismatch))
+        );
+        kani::cover!(
+            anchor.is_some()
+                && anchor_tenant_choice == 1
+                && current.is_none_or(|_| current_same_tenant)
+                && matches!(result, Err(KernelError::TenantMismatch))
+        );
+        kani::cover!(
+            anchor.is_some()
+                && anchor_tenant_choice == 2
+                && current.is_none_or(|_| current_same_tenant)
+                && matches!(result, Err(KernelError::TenantMismatch))
+        );
+        kani::cover!(
+            anchor.is_some()
+                && anchor_tenant_choice == 3
+                && current.is_none_or(|_| current_same_tenant)
+                && matches!(result, Err(KernelError::TenantMismatch))
+        );
+        kani::cover!(matches!(
+            result,
+            Err(KernelError::TrustFloorDowngrade { .. })
+        ));
         kani::cover!(matches!(result, Err(KernelError::AnchorDigestMismatch)));
         kani::cover!(matches!(result, Err(KernelError::AnchorEpochAhead { .. })));
+        kani::cover!(matches!(
+            result,
+            Err(KernelError::EpochJumpNotPermitted { .. })
+        ));
     }
 }
 
@@ -1219,7 +1268,9 @@ mod tests {
     fn enforces_strict_monotonic_advance_anchor_digest_binding_and_sentinel_guard()
     -> Result<(), TenantIdError> {
         let t1 = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ab")?;
-        let t2 = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ac")?;
+        let t2_first = TenantId::parse("1193a8b2-7c4d-7e01-8a9b-0123456789ab")?;
+        let t2_mid = TenantId::parse("0193a8b2-7c4d-7e02-8a9b-0123456789ab")?;
+        let t2_last = TenantId::parse("0193a8b2-7c4d-7e01-8a9b-0123456789ac")?;
 
         let c0 = checkpoint(&t1, 0, 0x00);
         let c1 = checkpoint(&t1, 1, 0x01);
@@ -1231,7 +1282,7 @@ mod tests {
         let c8 = checkpoint(&t1, 8, 0x08);
         let c_near_max = checkpoint(&t1, u64::MAX - 1, 0xFE);
         let c_max = checkpoint(&t1, u64::MAX, 0xFF);
-        let c_other_tenant = checkpoint(&t2, 6, 0x6A);
+        let mismatched_tenants = [t2_first, t2_mid, t2_last];
 
         // Fresh tenant initializes strictly at epoch 1.
         assert_eq!(
@@ -1302,15 +1353,29 @@ mod tests {
             evaluate_trust_floor(None, Some(&c6_a), &c6_b),
             Err(KernelError::AnchorDigestMismatch)
         );
-        // Cross-tenant current or anchor mismatch is rejected.
-        assert_eq!(
-            evaluate_trust_floor(Some(&c5), None, &c_other_tenant),
-            Err(KernelError::TenantMismatch)
-        );
-        assert_eq!(
-            evaluate_trust_floor(None, Some(&c6_a), &c_other_tenant),
-            Err(KernelError::TenantMismatch)
-        );
+        // Cross-tenant current or anchor mismatch is rejected across first, middle, and last
+        // character differences.
+        for other_tenant in &mismatched_tenants {
+            let c_other_tenant = checkpoint(other_tenant, 6, 0x6A);
+            assert_eq!(
+                evaluate_trust_floor(Some(&c5), None, &c_other_tenant),
+                Err(KernelError::TenantMismatch)
+            );
+            assert_eq!(
+                evaluate_trust_floor(None, Some(&c6_a), &c_other_tenant),
+                Err(KernelError::TenantMismatch)
+            );
+            let c_other_current = checkpoint(other_tenant, 5, 0x05);
+            assert_eq!(
+                evaluate_trust_floor(Some(&c_other_current), None, &c6_a),
+                Err(KernelError::TenantMismatch)
+            );
+            let c_other_anchor = checkpoint(other_tenant, 6, 0x6A);
+            assert_eq!(
+                evaluate_trust_floor(Some(&c5), Some(&c_other_anchor), &c6_a),
+                Err(KernelError::TenantMismatch)
+            );
+        }
         // Downgrade and anchor-ahead checks.
         assert_eq!(
             evaluate_trust_floor(Some(&c5), None, &c5),
