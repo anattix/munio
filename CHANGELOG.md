@@ -239,6 +239,12 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `--tenant` before accessing anchor directories across `anchor status`, `anchor inspect-log`,
   `anchor verify-log`, and `anchor reconcile-pending-highwater` via a shared flag parser,
   returning `UsageError` (`invalid_tenant`) consistently on both existing and missing anchor paths.
+- Bound each host-IPC `executor_id` to its explicitly admitted OS peer identities in
+  `munio-execution::HostIpcAclPolicy` (and each `adapter_host_id` to its admitted local server
+  peers in `HostIpcServerAclPolicy`), removed the single-executor `expected_executor_id` field from
+  `HostIpcAuthContext`, made `HostIpcLeaseBinding` fields private with accessors, and validated
+  lease windows and trusted duration ceilings in `HostIpcLeaseBinding::new` and
+  `HostIpcLeaseBinding::with_trusted_max_duration`.
 - Added thirteen bounded Kani formal verification harnesses for `munio-trust-anchor::codec`
   canonical wire framing, extended the `--all-features` Unix cross-target checks for
   `aarch64-unknown-linux-gnu` and `x86_64-unknown-freebsd` to cover `munio-trust-anchor` and

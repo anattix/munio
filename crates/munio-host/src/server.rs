@@ -3,7 +3,8 @@
 //! Enforces strict privilege-separation ordering on every incoming local connection, in sequence:
 //! - query OS-derived client peer identity;
 //! - enforce [`HostIpcAclPolicy`] BEFORE acquiring a concurrency permit, reading a single byte,
-//!   or writing any response frame;
+//!   or writing any response frame, and bind each decoded request's `executor_id` to its allowed
+//!   OS peer identities before lease lookup, signature verification, or replay consumption;
 //! - hold a bounded [`munio_execution::host_ipc::HostIpcConnectionPermit`] for the full request lifecycle;
 //! - accept, decode, verify, and replay-consume the request via
 //!   [`munio_execution::host_ipc::accept_and_authorize_request`], collapsing any post-ACL wire
@@ -657,7 +658,8 @@ pub fn decode_wire_error_frame(frame: &[u8]) -> Result<String, HostError> {
 /// Configuration for [`HostAdapterServer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostAdapterServerConfig {
-    /// OS peer-identity allowlist checked before reading any bytes.
+    /// Per-executor OS peer-identity allowlist checked before reading any bytes and bound to each
+    /// decoded request's `executor_id` before lease lookup or signature verification.
     pub client_acl: HostIpcAclPolicy,
     /// Maximum simultaneous in-flight connections (`1..=MAX_HOST_SERVER_CONCURRENCY`).
     pub max_concurrent_connections: usize,

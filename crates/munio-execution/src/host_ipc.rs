@@ -389,32 +389,76 @@ impl PeerIdentity {
     }
 }
 
-/// Explicit allowlist ACL governing which local OS peer identities may invoke the host adapter.
+/// Explicit per-executor allowlist ACL governing which local OS peer identities may invoke the
+/// host adapter on behalf of each canonical `executor_id`.
 ///
 /// Membership is evaluated by exact [`PeerIdentity`] equality: for Unix domain sockets, both the
 /// effective `uid` and effective `gid` pair must match an allowlisted entry; for Windows named
 /// pipes, the canonical SID must match an allowlisted entry.
+///
+/// Admission is enforced in two fail-closed checks:
+/// - [`Self::authorize_peer`] checks whether the OS peer is admitted for at least one executor
+///   BEFORE acquiring a concurrency permit or reading any frame bytes.
+/// - [`Self::authorize_executor_peer`] binds the decoded request's `executor_id` to its
+///   explicitly allowed OS peer set BEFORE lease lookup, signature verification, or replay
+///   consumption so an ACL-admitted peer for one executor can never submit requests for another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostIpcAclPolicy {
+    allowed_peers_by_executor: BTreeMap<String, BTreeSet<PeerIdentity>>,
     allowed_peers: BTreeSet<PeerIdentity>,
 }
 
 impl HostIpcAclPolicy {
-    /// Construct an ACL policy requiring at least one explicitly admitted peer identity.
+    /// Construct an ACL policy binding each canonical `executor_id` to a non-empty set of
+    /// explicitly admitted OS peer identities.
     ///
     /// # Errors
     ///
-    /// Returns [`ExecutionError::Validation`] if `allowed_peers` is empty.
-    pub fn new(allowed_peers: BTreeSet<PeerIdentity>) -> Result<Self, ExecutionError> {
-        if allowed_peers.is_empty() {
+    /// Returns [`ExecutionError::Validation`] if `allowed_peers_by_executor` is empty, if any
+    /// executor identifier is non-canonical, or if any executor maps to an empty peer set.
+    pub fn new(
+        allowed_peers_by_executor: BTreeMap<String, BTreeSet<PeerIdentity>>,
+    ) -> Result<Self, ExecutionError> {
+        if allowed_peers_by_executor.is_empty() {
             return Err(ExecutionError::Validation(
-                "host IPC ACL must specify at least one allowed peer",
+                "host IPC ACL must bind at least one executor to allowed peers",
             ));
         }
-        Ok(Self { allowed_peers })
+        let mut allowed_peers = BTreeSet::new();
+        for (executor_id, peers) in &allowed_peers_by_executor {
+            if !is_canonical_identifier(executor_id) {
+                return Err(ExecutionError::Validation(
+                    "host IPC ACL executor_id must be canonical",
+                ));
+            }
+            if peers.is_empty() {
+                return Err(ExecutionError::Validation(
+                    "host IPC ACL must specify at least one allowed peer per executor",
+                ));
+            }
+            allowed_peers.extend(peers.iter().cloned());
+        }
+        Ok(Self {
+            allowed_peers_by_executor,
+            allowed_peers,
+        })
     }
 
-    /// Enforce peer identity admission (fail-closed on any unlisted peer).
+    /// Construct a single-executor ACL policy binding `executor_id` to `allowed_peers`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::Validation`] if `executor_id` is non-canonical or
+    /// `allowed_peers` is empty.
+    pub fn for_executor(
+        executor_id: String,
+        allowed_peers: BTreeSet<PeerIdentity>,
+    ) -> Result<Self, ExecutionError> {
+        Self::new(BTreeMap::from([(executor_id, allowed_peers)]))
+    }
+
+    /// Enforce pre-read peer identity admission (fail-closed on any peer not bound to at least one
+    /// executor).
     ///
     /// # Errors
     ///
@@ -423,6 +467,108 @@ impl HostIpcAclPolicy {
         if !self.allowed_peers.contains(peer) {
             return Err(ExecutionError::AuthDenied(
                 "host IPC peer identity is not authorized by ACL",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Enforce per-executor peer identity binding (fail-closed if `executor_id` is not registered
+    /// or `peer` is not explicitly bound to `executor_id`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::AuthDenied`] if `peer` is not authorized to act as `executor_id`.
+    pub fn authorize_executor_peer(
+        &self,
+        executor_id: &str,
+        peer: &PeerIdentity,
+    ) -> Result<(), ExecutionError> {
+        let admitted = self
+            .allowed_peers_by_executor
+            .get(executor_id)
+            .is_some_and(|peers| peers.contains(peer));
+        if !admitted {
+            return Err(ExecutionError::AuthDenied(
+                "host IPC peer identity is not authorized for requested executor",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Explicit per-adapter-host allowlist ACL governing which local OS server peer identities a
+/// [`HostIpcClient`] trusts for each canonical `adapter_host_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostIpcServerAclPolicy {
+    allowed_peers_by_adapter_host: BTreeMap<String, BTreeSet<PeerIdentity>>,
+}
+
+impl HostIpcServerAclPolicy {
+    /// Construct a client-side server ACL policy binding each canonical `adapter_host_id` to a
+    /// non-empty set of explicitly admitted local OS server peer identities.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::Validation`] if `allowed_peers_by_adapter_host` is empty, if any
+    /// adapter host identifier is non-canonical, or if any adapter host maps to an empty peer set.
+    pub fn new(
+        allowed_peers_by_adapter_host: BTreeMap<String, BTreeSet<PeerIdentity>>,
+    ) -> Result<Self, ExecutionError> {
+        if allowed_peers_by_adapter_host.is_empty() {
+            return Err(ExecutionError::Validation(
+                "host IPC server ACL must bind at least one adapter host to allowed peers",
+            ));
+        }
+        for (adapter_host_id, peers) in &allowed_peers_by_adapter_host {
+            if !is_canonical_identifier(adapter_host_id) {
+                return Err(ExecutionError::Validation(
+                    "host IPC server ACL adapter_host_id must be canonical",
+                ));
+            }
+            if peers.is_empty() {
+                return Err(ExecutionError::Validation(
+                    "host IPC server ACL must specify at least one allowed peer per adapter host",
+                ));
+            }
+        }
+        Ok(Self {
+            allowed_peers_by_adapter_host,
+        })
+    }
+
+    /// Construct a single-adapter-host server ACL policy binding `adapter_host_id` to
+    /// `allowed_peers`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::Validation`] if `adapter_host_id` is non-canonical or
+    /// `allowed_peers` is empty.
+    pub fn for_adapter_host(
+        adapter_host_id: String,
+        allowed_peers: BTreeSet<PeerIdentity>,
+    ) -> Result<Self, ExecutionError> {
+        Self::new(BTreeMap::from([(adapter_host_id, allowed_peers)]))
+    }
+
+    /// Enforce server OS peer identity admission for `adapter_host_id` (fail-closed on any
+    /// unknown adapter host or unlisted server peer).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::AuthDenied`] if `peer` is not authorized to serve
+    /// `adapter_host_id`.
+    pub fn authorize_adapter_host_peer(
+        &self,
+        adapter_host_id: &str,
+        peer: &PeerIdentity,
+    ) -> Result<(), ExecutionError> {
+        let admitted = self
+            .allowed_peers_by_adapter_host
+            .get(adapter_host_id)
+            .is_some_and(|peers| peers.contains(peer));
+        if !admitted {
+            return Err(ExecutionError::AuthDenied(
+                "host IPC server peer identity is not authorized for requested adapter host",
             ));
         }
         Ok(())
@@ -1335,27 +1481,39 @@ impl HostIpcClockProvider for FixedHostIpcClock {
 ///
 /// Every identity attribute (`lease_id`, `tenant_id`, `operation_id`, `step_id`, `target_id`, and
 /// `executor_id`) is compared against the decoded request BEFORE cryptographic signature
-/// acceptance and single-use replay consumption, and `window` is validated under conservative
-/// clock uncertainty with `munio_kernel::lease::validate_horizon_with_max_duration`.
+/// acceptance and single-use replay consumption, and `window` is validated both at construction
+/// and at runtime under conservative clock uncertainty with
+/// `munio_kernel::lease::validate_horizon_with_max_duration`.
+///
+/// Fields are private so callers cannot forge non-canonical identifiers or malformed windows
+/// outside [`Self::new`] / [`Self::with_trusted_max_duration`]:
+///
+/// ```compile_fail
+/// use munio_contracts::TenantId;
+/// use munio_execution::HostIpcLeaseBinding;
+/// use munio_kernel::LeaseWindow;
+///
+/// let _ = HostIpcLeaseBinding {
+///     lease_id: String::from("lease-1"),
+///     tenant_id: TenantId::from_bytes([1; 16]),
+///     operation_id: String::from("op-1"),
+///     step_id: String::from("s-bind"),
+///     target_id: String::from("target-1"),
+///     executor_id: String::from("exec-1"),
+///     window: LeaseWindow::new(100, 200, 600),
+///     trusted_max_duration_secs: 600,
+/// };
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostIpcLeaseBinding {
-    /// Canonical execution lease identifier.
-    pub lease_id: String,
-    /// Bound tenant identifier.
-    pub tenant_id: TenantId,
-    /// Bound operation identifier.
-    pub operation_id: String,
-    /// Bound step identifier.
-    pub step_id: String,
-    /// Bound target identifier.
-    pub target_id: String,
-    /// Bound executor identifier.
-    pub executor_id: String,
-    /// Authoritative half-open validity window `[issued_at_unix, expires_at_unix)` and duration
-    /// ceiling for this execution lease.
-    pub window: LeaseWindow,
-    /// Verifier-owned trusted maximum lease duration ceiling (seconds).
-    pub trusted_max_duration_secs: u64,
+    lease_id: String,
+    tenant_id: TenantId,
+    operation_id: String,
+    step_id: String,
+    target_id: String,
+    executor_id: String,
+    window: LeaseWindow,
+    trusted_max_duration_secs: u64,
 }
 
 impl HostIpcLeaseBinding {
@@ -1364,8 +1522,9 @@ impl HostIpcLeaseBinding {
     ///
     /// # Errors
     ///
-    /// Returns [`ExecutionError::Validation`] if any canonical identifier is invalid or if
-    /// `window` is malformed.
+    /// Returns [`ExecutionError::Validation`] if any canonical identifier is invalid, `tenant_id`
+    /// is nil, or `window` is malformed or exceeds `window.max_duration_secs` or
+    /// [`DEFAULT_MAX_LEASE_DURATION_SECS`].
     pub fn new(
         lease_id: String,
         tenant_id: TenantId,
@@ -1392,8 +1551,10 @@ impl HostIpcLeaseBinding {
     ///
     /// # Errors
     ///
-    /// Returns [`ExecutionError::Validation`] if any identifier is non-canonical or
-    /// `trusted_max_duration_secs == 0`.
+    /// Returns [`ExecutionError::Validation`] if `tenant_id` is nil, any identifier is
+    /// non-canonical, `trusted_max_duration_secs == 0`, `window.expires_at_unix <=
+    /// window.issued_at_unix`, or the lease duration exceeds `window.max_duration_secs` or
+    /// `trusted_max_duration_secs`.
     #[expect(
         clippy::too_many_arguments,
         reason = "Authoritative lease binding explicitly captures all six bound identity dimensions plus window and trusted ceiling"
@@ -1428,6 +1589,22 @@ impl HostIpcLeaseBinding {
                 "host IPC lease binding trusted_max_duration_secs must be non-zero",
             ));
         }
+        if window.expires_at_unix <= window.issued_at_unix {
+            return Err(ExecutionError::Validation(
+                "host IPC lease binding window must satisfy issued_at_unix < expires_at_unix",
+            ));
+        }
+        let duration_secs = window.expires_at_unix - window.issued_at_unix;
+        if duration_secs > window.max_duration_secs {
+            return Err(ExecutionError::Validation(
+                "host IPC lease binding window duration exceeds window max_duration_secs",
+            ));
+        }
+        if duration_secs > trusted_max_duration_secs {
+            return Err(ExecutionError::Validation(
+                "host IPC lease binding window duration exceeds trusted_max_duration_secs",
+            ));
+        }
         Ok(Self {
             lease_id,
             tenant_id,
@@ -1438,6 +1615,55 @@ impl HostIpcLeaseBinding {
             window,
             trusted_max_duration_secs,
         })
+    }
+
+    /// Canonical execution lease identifier.
+    #[must_use]
+    pub fn lease_id(&self) -> &str {
+        &self.lease_id
+    }
+
+    /// Bound tenant identifier.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Bound operation identifier.
+    #[must_use]
+    pub fn operation_id(&self) -> &str {
+        &self.operation_id
+    }
+
+    /// Bound step identifier.
+    #[must_use]
+    pub fn step_id(&self) -> &str {
+        &self.step_id
+    }
+
+    /// Bound target identifier.
+    #[must_use]
+    pub fn target_id(&self) -> &str {
+        &self.target_id
+    }
+
+    /// Bound executor identifier.
+    #[must_use]
+    pub fn executor_id(&self) -> &str {
+        &self.executor_id
+    }
+
+    /// Authoritative half-open validity window `[issued_at_unix, expires_at_unix)` and duration
+    /// ceiling for this execution lease.
+    #[must_use]
+    pub const fn window(&self) -> LeaseWindow {
+        self.window
+    }
+
+    /// Verifier-owned trusted maximum lease duration ceiling (seconds).
+    #[must_use]
+    pub const fn trusted_max_duration_secs(&self) -> u64 {
+        self.trusted_max_duration_secs
     }
 }
 
@@ -1586,8 +1812,6 @@ pub struct HostIpcAuthContext<'a> {
     pub local_target_id: &'a str,
     /// Canonical identifier of this local host-adapter instance.
     pub local_adapter_host_id: &'a str,
-    /// Canonical identifier of the local executor permitted to invoke this adapter.
-    pub expected_executor_id: &'a str,
     /// Authoritative IO-free lease lookup port queried after peer ACL enforcement and request
     /// decoding to bind `(lease_id, tenant_id, operation_id, step_id, target_id, executor_id)` and
     /// validate the full lease validity window `[issued_at_unix, expires_at_unix)` under clock
@@ -2729,16 +2953,6 @@ fn validate_host_ipc_lease_binding(
     req: &HostStepRequest,
     lease: &HostIpcLeaseBinding,
 ) -> Result<(), ExecutionError> {
-    if !is_canonical_identifier(&lease.lease_id)
-        || !is_canonical_identifier(&lease.operation_id)
-        || !is_canonical_identifier(&lease.step_id)
-        || !is_canonical_identifier(&lease.target_id)
-        || !is_canonical_identifier(&lease.executor_id)
-    {
-        return Err(ExecutionError::AuthDenied(
-            "host IPC authoritative lease binding contains non-canonical identifiers",
-        ));
-    }
     if lease.lease_id != req.lease_id
         || lease.tenant_id != req.tenant_id
         || lease.operation_id != req.operation_id
@@ -2819,16 +3033,19 @@ pub const fn sanitize_host_ipc_wire_error(err: &ExecutionError) -> &'static str 
 /// Server/adapter-side gate that enforces:
 /// 1. OS-derived client peer credential against `client_acl` **before** decoding untrusted bytes;
 /// 2. canonical MCJ-1 framing and closed-schema decoding of [`HostStepRequest`];
-/// 3. authoritative lease resolution via `auth_ctx.lease_lookup` and exact identity comparison of
-///    `(lease_id, tenant_id, operation_id, step_id, target_id, executor_id)` plus local adapter
-///    host binding before signature verification and replay consumption;
-/// 4. fresh authoritative clock sampling via `auth_ctx.clock_provider` after frame receipt and
+/// 3. local target / adapter-host binding and per-executor OS peer binding via
+///    [`HostIpcAclPolicy::authorize_executor_peer`] **before** lease lookup, signature
+///    verification, and replay consumption;
+/// 4. authoritative lease resolution via `auth_ctx.lease_lookup` and exact identity comparison of
+///    `(lease_id, tenant_id, operation_id, step_id, target_id, executor_id)` before signature
+///    verification and replay consumption;
+/// 5. fresh authoritative clock sampling via `auth_ctx.clock_provider` after frame receipt and
 ///    conservative validity window `[issued_at_unix, expires_at_unix)` validation for both the
 ///    request authorization and the authoritative lease window via
 ///    [`validate_horizon_with_max_duration`];
-/// 5. policy-bound composite co-signature verification in
+/// 6. policy-bound composite co-signature verification in
 ///    [`SignatureDomain::HostIpcAuthorization`] over the complete canonical request subject; and
-/// 6. a second authoritative clock sample immediately before replay consumption (rejecting clock
+/// 7. a second authoritative clock sample immediately before replay consumption (rejecting clock
 ///    regression or expiry crossed during verification) followed by atomic single-use exact +
 ///    window-independent logical replay consumption in `replay_store` retained for at least the
 ///    checked lease lifetime.
@@ -2842,11 +3059,11 @@ pub const fn sanitize_host_ipc_wire_error(err: &ExecutionError) -> &'static str 
 ///
 /// # Errors
 ///
-/// Returns [`ExecutionError::AuthDenied`] on peer ACL, lease lookup/binding mismatch, clock
-/// regression, or validity-window/lease failure, [`ExecutionError::HostIpc`] /
-/// [`ExecutionError::Validation`] on framing/schema defects, [`ExecutionError::DeliverySignature`]
-/// / [`ExecutionError::CryptoProfileUnavailable`] on cryptographic failure, or
-/// [`ExecutionError::Conflict`] on replay.
+/// Returns [`ExecutionError::AuthDenied`] on peer ACL, per-executor peer mismatch, lease
+/// lookup/binding mismatch, clock regression, or validity-window/lease failure,
+/// [`ExecutionError::HostIpc`] / [`ExecutionError::Validation`] on framing/schema defects,
+/// [`ExecutionError::DeliverySignature`] / [`ExecutionError::CryptoProfileUnavailable`] on
+/// cryptographic failure, or [`ExecutionError::Conflict`] on replay.
 pub fn authorize_and_decode_request(
     os_client_peer: &PeerIdentity,
     client_acl: &HostIpcAclPolicy,
@@ -2856,10 +3073,9 @@ pub fn authorize_and_decode_request(
 ) -> Result<AuthorizedHostStepRequest, ExecutionError> {
     if !is_canonical_identifier(auth_ctx.local_target_id)
         || !is_canonical_identifier(auth_ctx.local_adapter_host_id)
-        || !is_canonical_identifier(auth_ctx.expected_executor_id)
     {
         return Err(ExecutionError::Validation(
-            "host IPC auth context destination and executor identifiers must be canonical",
+            "host IPC auth context destination identifiers must be canonical",
         ));
     }
     if auth_ctx.trusted_max_lease_duration_secs == 0 {
@@ -2871,16 +3087,16 @@ pub fn authorize_and_decode_request(
     let req_json = decode_frame(frame)?;
     let req = HostStepRequest::from_json(&req_json)?;
 
-    // Enforce destination target, adapter host, and invoking executor bindings BEFORE lease
+    // Enforce destination target, adapter host, and per-executor OS peer bindings BEFORE lease
     // lookup, signature verification, and replay consumption.
     if req.target_id != auth_ctx.local_target_id
         || req.adapter_host_id != auth_ctx.local_adapter_host_id
-        || req.executor_id != auth_ctx.expected_executor_id
     {
         return Err(ExecutionError::AuthDenied(
-            "host IPC request target, adapter host, or executor does not match local adapter",
+            "host IPC request target or adapter host does not match local adapter",
         ));
     }
+    client_acl.authorize_executor_peer(&req.executor_id, os_client_peer)?;
 
     // Resolve the authoritative lease binding and verify every identity field BEFORE signature
     // acceptance and replay consumption.
@@ -2995,18 +3211,20 @@ pub fn authorize_and_decode_request(
     })
 }
 
-/// Framed client that authenticates the privileged adapter server via OS-derived peer credentials,
-/// enforces closed typed actions and canonical MCJ-1 framing, and correlates `request_id`,
-/// `tenant_id`, `operation_id`, `step_id`, `plan_digest`, and `action` on every response.
+/// Framed client that authenticates the privileged adapter server via OS-derived peer credentials
+/// bound to `request.adapter_host_id`, enforces closed typed actions and canonical MCJ-1 framing,
+/// and correlates `request_id`, `tenant_id`, `operation_id`, `step_id`, `plan_digest`, and
+/// `action` on every response.
 pub struct HostIpcClient<T> {
     transport: T,
-    expected_server_acl: HostIpcAclPolicy,
+    expected_server_acl: HostIpcServerAclPolicy,
 }
 
 impl<T: HostIpcTransport> HostIpcClient<T> {
-    /// Construct a new [`HostIpcClient`] bound to a transport and expected server peer ACL policy.
+    /// Construct a new [`HostIpcClient`] bound to a transport and expected per-adapter-host server
+    /// peer ACL policy.
     #[must_use]
-    pub const fn new(transport: T, expected_server_acl: HostIpcAclPolicy) -> Self {
+    pub const fn new(transport: T, expected_server_acl: HostIpcServerAclPolicy) -> Self {
         Self {
             transport,
             expected_server_acl,
@@ -3021,7 +3239,7 @@ impl<T: HostIpcTransport> HostIpcClient<T> {
     /// Fails closed with:
     /// - [`ExecutionError::CapabilityUnavailable`] (exit 7) when the local host adapter is absent;
     /// - [`ExecutionError::AuthDenied`] when the transport's OS-derived server peer identity fails
-    ///   `expected_server_acl`; or
+    ///   `expected_server_acl` for `request.adapter_host_id`; or
     /// - [`ExecutionError::HostIpc`] if the monotonic deadline expires, framing fails, or
     ///   `(request_id, tenant_id, operation_id, step_id, plan_digest, action)` response
     ///   correlation fails.
@@ -3042,7 +3260,8 @@ impl<T: HostIpcTransport> HostIpcClient<T> {
             });
         }
         let server_peer = self.transport.server_peer_identity()?;
-        self.expected_server_acl.authorize_peer(&server_peer)?;
+        self.expected_server_acl
+            .authorize_adapter_host_peer(&request.adapter_host_id, &server_peer)?;
         let req_json = request.to_json()?;
         let req_frame = encode_frame(&req_json)?;
         let write_timeout = remaining_deadline_duration(clock, deadline_monotonic_micros)?;
