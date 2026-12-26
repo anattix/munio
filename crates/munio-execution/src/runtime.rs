@@ -2045,6 +2045,16 @@ impl ExecutionRuntime {
         start_ts: u64,
         failure_ts: u64,
     ) -> Result<ExecutionState, ExecutionError> {
+        if !self.effect_guarded {
+            return Err(ExecutionError::Conflict(
+                "record_uncertain_destructive_start is only valid for destructive execution runtimes",
+            ));
+        }
+        if self.finalized_receipt.is_some() {
+            return Err(ExecutionError::Conflict(
+                "cannot apply transitions after execution receipt has been finalized",
+            ));
+        }
         if failure_ts < start_ts {
             return Err(ExecutionError::Validation(
                 "uncertain destructive start failure timestamp must not precede start timestamp",
@@ -2649,6 +2659,50 @@ impl ExecutionRuntime {
 mod tests {
     use super::*;
     use crate::InMemoryExecutionPermitLedger;
+    use crate::connector::StepPermitReservation;
+
+    fn test_reservation(now_unix: u64) -> StepPermitReservation {
+        StepPermitReservation {
+            owner_executor_id: String::from("exec-unit-test"),
+            reserved_at_unix: now_unix,
+            expires_at_unix: now_unix.saturating_add(300),
+        }
+    }
+
+    fn commit_test_step_permit(
+        ledger: &mut InMemoryExecutionPermitLedger,
+        key: &StepPermitReplayKey,
+        now_unix: u64,
+    ) -> Result<(), ExecutionError> {
+        let token = ledger.reserve_step_permit_owned(key, test_reservation(now_unix))?;
+        ledger.commit_step_permit(key, token, now_unix)
+    }
+
+    fn commit_test_destructive_permit(
+        ledger: &mut InMemoryExecutionPermitLedger,
+        step_key: &StepPermitReplayKey,
+        effect_key: &ActionEffectKey,
+        lease_id: &str,
+        now_unix: u64,
+    ) -> Result<(), ExecutionError> {
+        let permit_token =
+            ledger.reserve_step_permit_owned(step_key, test_reservation(now_unix))?;
+        let effect_token = ledger.reserve_destructive_effect(
+            effect_key,
+            lease_id,
+            now_unix,
+            now_unix.saturating_add(300),
+        )?;
+        let _ = ledger.commit_step_permit_and_destructive_effect(
+            step_key,
+            permit_token,
+            effect_key,
+            lease_id,
+            effect_token,
+            now_unix,
+        )?;
+        Ok(())
+    }
 
     #[test]
     fn apply_with_durable_progress_clears_active_reboot_checkpoint_on_exit()
@@ -2728,13 +2782,7 @@ mod tests {
             target_id: String::from("host-01"),
             plan_digest,
         };
-        ledger.reserve_step_permit(&step_key)?;
-        ledger.reserve_destructive_effect(&effect_key, "lease-sync-dest")?;
-        let _ = ledger.commit_step_permit_and_destructive_effect(
-            &step_key,
-            &effect_key,
-            "lease-sync-dest",
-        )?;
+        commit_test_destructive_permit(&mut ledger, &step_key, &effect_key, "lease-sync-dest", 10)?;
         let _ = ledger.bind_destructive_runtime(&effect_key, "lease-sync-dest")?;
 
         let mut rt = ExecutionRuntime::new(
@@ -2828,8 +2876,7 @@ mod tests {
 
         let make_ledger = |wm: RuntimeProgressWatermark| -> Result<InMemoryExecutionPermitLedger, ExecutionError> {
             let mut ledger = InMemoryExecutionPermitLedger::new();
-            ledger.reserve_step_permit(&step_key)?;
-            ledger.commit_step_permit(&step_key)?;
+            commit_test_step_permit(&mut ledger, &step_key, 10)?;
             ledger.record_runtime_progress(&step_key, wm)?;
             Ok(ledger)
         };
@@ -2937,8 +2984,7 @@ mod tests {
             lease_id: String::from("lease-rcpt-wm"),
         };
         let mut direct_ledger = InMemoryExecutionPermitLedger::new();
-        direct_ledger.reserve_step_permit(&key_direct)?;
-        direct_ledger.commit_step_permit(&key_direct)?;
+        commit_test_step_permit(&mut direct_ledger, &key_direct, 10)?;
         direct_ledger.record_runtime_progress(
             &key_direct,
             RuntimeProgressWatermark {
@@ -3036,13 +3082,7 @@ mod tests {
                 target_id: String::from("host-01"),
                 plan_digest,
             };
-            ledger.reserve_step_permit(&step_key)?;
-            ledger.reserve_destructive_effect(&effect_key, lease_id)?;
-            let _ = ledger.commit_step_permit_and_destructive_effect(
-                &step_key,
-                &effect_key,
-                lease_id,
-            )?;
+            commit_test_destructive_permit(ledger, &step_key, &effect_key, lease_id, now)?;
             let _ = ledger.bind_destructive_runtime(&effect_key, lease_id)?;
             let mut rt = ExecutionRuntime::new(
                 tenant.clone(),
@@ -3401,12 +3441,30 @@ mod tests {
         // (a) failure_ts < start_ts
         let (mut rt_ts, sk_ts) = make_staged_destructive("op-unc-ts", "lease-unc-ts")?;
         let mut ledger = InMemoryExecutionPermitLedger::new();
-        ledger.reserve_step_permit(&sk_ts)?;
-        ledger.commit_step_permit(&sk_ts)?;
+        commit_test_step_permit(&mut ledger, &sk_ts, now)?;
         assert!(matches!(
             rt_ts.record_uncertain_destructive_start(&mut ledger, now + 5, now + 4),
             Err(ExecutionError::Validation(
                 "uncertain destructive start failure timestamp must not precede start timestamp"
+            ))
+        ));
+
+        // (a2) non-destructive runtime without effect guard is rejected fail-closed.
+        let mut rt_non_dest = ExecutionRuntime::new_non_destructive(
+            tenant.clone(),
+            String::from("op-unc-nd"),
+            String::from("s-1"),
+            String::from("host-01"),
+            plan_digest,
+        )?;
+        let _ = rt_non_dest.apply(ExecutionEvent::Evaluate, now)?;
+        let _ = rt_non_dest.apply(ExecutionEvent::AuthorizeDirectly, now)?;
+        let _ = rt_non_dest.apply(ExecutionEvent::IssueLease, now + 1)?;
+        let _ = rt_non_dest.apply(ExecutionEvent::StageInputs, now + 2)?;
+        assert!(matches!(
+            rt_non_dest.record_uncertain_destructive_start(&mut ledger, now + 5, now + 6),
+            Err(ExecutionError::Conflict(
+                "record_uncertain_destructive_start is only valid for destructive execution runtimes"
             ))
         ));
 
@@ -3417,10 +3475,33 @@ mod tests {
         );
         assert_eq!(rt_ts.state(), ExecutionState::Unknown);
 
+        // (b2) finalized receipt rejects record_uncertain_destructive_start fail-closed.
+        let (mut rt_fin, sk_fin) = make_staged_destructive("op-unc-fin", "lease-unc-fin")?;
+        commit_test_step_permit(&mut ledger, &sk_fin, now)?;
+        let _ = rt_fin.apply_internal(ExecutionEvent::Start, now + 3)?;
+        let _ = rt_fin.apply_internal(ExecutionEvent::ExecutionFailed, now + 4)?;
+        let fin_digest =
+            compute_runtime_history_digest(ExecutionState::Draft, 0, rt_fin.history())?;
+        ledger.record_runtime_progress(
+            &sk_fin,
+            RuntimeProgressWatermark {
+                attempt: rt_fin.attempt(),
+                history_len: rt_fin.history().len(),
+                last_state: rt_fin.state(),
+                history_digest: fin_digest,
+            },
+        )?;
+        let _ = rt_fin.finalize_receipt_durable(ev_d, &mut ledger, now + 7)?;
+        assert!(matches!(
+            rt_fin.record_uncertain_destructive_start(&mut ledger, now + 8, now + 9),
+            Err(ExecutionError::Conflict(
+                "cannot apply transitions after execution receipt has been finalized"
+            ))
+        ));
+
         // (c) (Some(wm), _) matching expected_post_start_digest reconciles cleanly
         let (mut rt_post, sk_post) = make_staged_destructive("op-unc-post", "lease-unc-post")?;
-        ledger.reserve_step_permit(&sk_post)?;
-        ledger.commit_step_permit(&sk_post)?;
+        commit_test_step_permit(&mut ledger, &sk_post, now)?;
         let start_rec = TransitionRecord {
             from: ExecutionState::Staged,
             event: ExecutionEvent::Start,
@@ -3451,8 +3532,7 @@ mod tests {
 
         // (d) Diverged durable watermark fails closed
         let (mut rt_div, sk_div) = make_staged_destructive("op-unc-div", "lease-unc-div")?;
-        ledger.reserve_step_permit(&sk_div)?;
-        ledger.commit_step_permit(&sk_div)?;
+        commit_test_step_permit(&mut ledger, &sk_div, now)?;
         ledger.record_runtime_progress(
             &sk_div,
             RuntimeProgressWatermark {
@@ -3489,10 +3569,7 @@ mod tests {
             plan_digest,
             lease_id: String::from("lease-sync-nd"),
         };
-        ledger.reserve_step_permit(&sk_nd)?;
-        ledger.reserve_destructive_effect(&eff_nd, "lease-sync-nd")?;
-        let _ =
-            ledger.commit_step_permit_and_destructive_effect(&sk_nd, &eff_nd, "lease-sync-nd")?;
+        commit_test_destructive_permit(&mut ledger, &sk_nd, &eff_nd, "lease-sync-nd", now)?;
         let _ = ledger.bind_destructive_runtime(&eff_nd, "lease-sync-nd")?;
 
         let mut rt_eg = ExecutionRuntime::new(
@@ -3634,10 +3711,7 @@ mod tests {
                     status: OperationAuthorizationStatus::Pending,
                 })?;
                 l.finalize_operation_authorization(&op_key, None)?;
-                l.reserve_step_permit(&sk_nd)?;
-                l.reserve_destructive_effect(&eff_nd, "lease-nd-dur")?;
-                let _ =
-                    l.commit_step_permit_and_destructive_effect(&sk_nd, &eff_nd, "lease-nd-dur")?;
+                commit_test_destructive_permit(&mut l, &sk_nd, &eff_nd, "lease-nd-dur", now)?;
                 let _ = l.bind_destructive_runtime(&eff_nd, "lease-nd-dur")?;
                 l.mark_destructive_started(&eff_nd, "lease-nd-dur", 1)?;
                 match durable_status {
