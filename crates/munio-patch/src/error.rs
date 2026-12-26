@@ -114,6 +114,22 @@ pub enum PatchError {
     },
     /// Maintenance window registry digest did not match the active wave's pinned registry digest.
     WindowRegistryDigestMismatch,
+    /// Maintenance window registry or ring cohort exceeded configured entry or scope limits.
+    WindowRegistryBudgetExceeded {
+        /// Budget dimension exceeded (`window_revision_id_bytes`, `windows`,
+        /// `endpoint_scope_memberships`, `scopes_per_endpoint`, `total_scope_memberships`, or
+        /// `pinned_timezone_digests`).
+        dimension: &'static str,
+        /// Configured maximum permitted count for `dimension`.
+        limit: usize,
+        /// Observed count presented in the registry or ring.
+        observed: usize,
+    },
+    /// Forward endpoint delivery lacked a valid, unexpired, matching admission ticket.
+    InvalidAdmissionTicket {
+        /// Static explanation of the missing, expired, premature, or mismatched admission binding.
+        reason: &'static str,
+    },
     /// Pinned timezone transition rules digest did not match its declared `rules_digest`.
     TimezoneRulesDigestMismatch,
     /// Execution ledger reached its configured maximum entry capacity.
@@ -488,6 +504,17 @@ impl fmt::Display for PatchError {
             Self::WindowRegistryDigestMismatch => f.write_str(
                 "patch: maintenance window registry digest does not match active wave",
             ),
+            Self::WindowRegistryBudgetExceeded {
+                dimension,
+                limit,
+                observed,
+            } => write!(
+                f,
+                "patch: maintenance window registry budget exceeded for `{dimension}` (observed {observed} > limit {limit})"
+            ),
+            Self::InvalidAdmissionTicket { reason } => {
+                write!(f, "patch: invalid endpoint admission ticket ({reason})")
+            }
             Self::TimezoneRulesDigestMismatch => f.write_str(
                 "patch: pinned timezone rules digest does not match declared rules_digest",
             ),
@@ -745,6 +772,8 @@ impl std::error::Error for PatchError {
             | Self::CampaignRevisionRetired { .. }
             | Self::OfflineBundleChannelMismatch { .. }
             | Self::WindowRegistryDigestMismatch
+            | Self::WindowRegistryBudgetExceeded { .. }
+            | Self::InvalidAdmissionTicket { .. }
             | Self::TimezoneRulesDigestMismatch
             | Self::ExecutionLedgerCapacityExceeded { .. }
             | Self::TenantExecutionLedgerQuotaExceeded { .. }
@@ -884,6 +913,20 @@ mod tests {
                 false,
             ),
             (PatchError::WindowRegistryDigestMismatch, false),
+            (
+                PatchError::WindowRegistryBudgetExceeded {
+                    dimension: "windows",
+                    limit: 1_024,
+                    observed: 1_025,
+                },
+                false,
+            ),
+            (
+                PatchError::InvalidAdmissionTicket {
+                    reason: "forward dispatch requires an admission ticket",
+                },
+                false,
+            ),
             (PatchError::TimezoneRulesDigestMismatch, false),
             (
                 PatchError::ExecutionLedgerCapacityExceeded { max_entries: 1024 },

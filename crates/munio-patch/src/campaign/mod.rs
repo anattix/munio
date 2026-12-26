@@ -28,9 +28,9 @@ use munio_kernel::window::{
 use crate::error::PatchError;
 
 pub use self::admission::{
-    ActiveHoursWindow, EndpointAdmissionRequest, EndpointPowerState, ExecutionEnvironment,
-    MaintenanceWindowRegistry, PowerWakePolicy, RebootAction, RebootDeadlinePolicy,
-    check_power_wake_guard, evaluate_reboot_action,
+    ActiveHoursWindow, EndpointAdmissionRequest, EndpointAdmissionTicket, EndpointPowerState,
+    ExecutionEnvironment, MaintenanceWindowRegistry, PowerWakePolicy, RebootAction,
+    RebootDeadlinePolicy, check_power_wake_guard, evaluate_reboot_action,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use self::archive::{
@@ -178,6 +178,31 @@ pub const MAX_TOTAL_CAMPAIGN_WAVES: usize = 1_024;
 /// Maximum total number of distinct endpoints permitted across all cohorts of a
 /// [`CampaignRevision`].
 pub const MAX_ENDPOINTS_PER_CAMPAIGN: usize = 65_536;
+
+/// Maximum byte length permitted for [`MaintenanceWindowRegistry::window_revision_id`] and
+/// [`RingTemplate::default_window_revision_id`].
+pub const MAX_WINDOW_REVISION_ID_BYTES: usize = 256;
+
+/// Maximum number of scoped maintenance windows permitted in a single
+/// [`MaintenanceWindowRegistry`] snapshot.
+pub const MAX_WINDOW_REGISTRY_WINDOWS: usize = 1_024;
+
+/// Maximum number of endpoints permitted in
+/// [`MaintenanceWindowRegistry::endpoint_scope_memberships`].
+pub const MAX_WINDOW_REGISTRY_ENDPOINTS: usize = 4_096;
+
+/// Maximum number of target scopes permitted for a single endpoint in
+/// [`MaintenanceWindowRegistry::endpoint_scope_memberships`] or
+/// [`EndpointAdmissionRequest::endpoint_scopes`].
+pub const MAX_WINDOW_REGISTRY_SCOPES_PER_ENDPOINT: usize = 64;
+
+/// Maximum cumulative number of `(endpoint, scope)` membership entries permitted across all
+/// endpoints in [`MaintenanceWindowRegistry::endpoint_scope_memberships`].
+pub const MAX_WINDOW_REGISTRY_TOTAL_SCOPE_MEMBERSHIPS: usize = 16_384;
+
+/// Maximum number of pinned IANA timezone rule digests permitted in
+/// [`MaintenanceWindowRegistry::pinned_timezone_digests`].
+pub const MAX_WINDOW_REGISTRY_PINNED_TIMEZONES: usize = 512;
 
 const MIN_CHALLENGE_NONCE_DISTINCT_BYTES: usize = 8;
 
@@ -338,17 +363,13 @@ pub fn resolve_pinned_window_instants(
 ///
 /// # Errors
 ///
-/// Returns [`PatchError::InvalidField`], [`PatchError::TenantMismatch`],
-/// [`PatchError::WindowScopeMismatch`], [`PatchError::Window`], [`PatchError::Mcj1`], or
-/// [`PatchError::Digest`].
+/// Returns [`PatchError::InvalidField`], [`PatchError::WindowRegistryBudgetExceeded`],
+/// [`PatchError::TenantMismatch`], [`PatchError::WindowScopeMismatch`], [`PatchError::Window`],
+/// [`PatchError::Mcj1`], or [`PatchError::Digest`].
 pub fn compute_window_registry_digest(
     registry: &MaintenanceWindowRegistry,
 ) -> Result<Sha256Digest, PatchError> {
-    if registry.window_revision_id.trim().is_empty() {
-        return Err(PatchError::InvalidField {
-            field: "window_revision_id",
-        });
-    }
+    registry.validate_bounds()?;
     let mut normalized: Vec<(&str, i64, i64, String)> = Vec::with_capacity(registry.windows.len());
     for win in &registry.windows {
         if win.scope.tenant_id != registry.tenant_id {
