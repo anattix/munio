@@ -306,6 +306,118 @@ workspace with mechanically enforced Cargo dependency firewalls:
   `munio-approver-app`, and complete isolation between management-plane surfaces and approver
   crates.
 
+#### Manual Recovery from Committed Anchor-Log Corruption
+
+`FileAnchorAuthority::recover_torn_tail` intentionally distinguishes two strictly separate failure
+classes on a tenant's persisted anchor log (`tenants/<tenant>.log`):
+
+- **Unterminated torn tail (eligible for automatic truncation):** A crash mid-append can leave
+  trailing bytes after the final LF (`0x0A`) delimiter. `FileAnchorAuthority::recover_torn_tail`
+  verifies that every LF-terminated line preceding that trailing fragment parses cleanly, forms a
+  valid hash chain, passes full cryptographic authentication (`AnchorVerifier`), and satisfies the
+  out-of-domain `TenantHighWaterStore` check; only then does it truncate the trailing non-LF
+  fragment, flush the file (`sync_all`), and sync `tenants/`.
+- **Committed-content damage (unconditionally refused):** Any byte corruption, truncation,
+  deletion, line reordering, hash-chain break, signature verification failure, or high-water
+  regression inside an LF-terminated committed line is **never** repaired, truncated, rewritten,
+  or reconstructed automatically. Both `FileAnchorAuthority::recover_torn_tail` and live authority
+  reads (`FileAnchorAuthority::read_fresh_head`, `replay_from`, `replay_range`, `verify_chain`)
+  fail closed with `TrustAnchorError::CorruptLog`, `ChainBroken`, `VerificationFailed`,
+  `Conflict`, or `SequenceRegression`. Missing or damaged committed records **cannot** be
+  reconstructed from downstream local stores or management-plane state.
+
+When an operator encounters committed-content damage on a tenant anchor log, recovery MUST follow
+this fail-closed manual procedure:
+
+1. **Quiesce authority processes and preserve forensic evidence:** Stop every process writing to
+   the affected anchor directory and its paired out-of-domain high-water store (`FileAnchorAuthority`
+   and `FileTenantHighWaterStore` holders). Before modifying any file, capture a read-only forensic
+   copy (preserving directory ownership, modes, `.munio-anchor-id`, `.munio-anchor-hwm-id`,
+   `tenants/<tenant>.log`, `.munio-highwater-manifest`, `.munio-highwater-pending`,
+   `.munio-highwater-reset-audit`, and `tenants/<tenant>.highwater`) for retention and incident
+   investigation. Never delete or overwrite the live high-water store or reset-audit log to silence
+   a verification failure.
+2. **Diagnose structural vs cryptographic failure read-only:** Inspect the live anchor directory
+   without mutation:
+   - Run `munio-approve anchor status --anchor-dir <dir> --tenant <uuid>` and
+     `munio-approve anchor inspect-log --anchor-dir <dir> --tenant <uuid>` (backing APIs:
+     `inspect_tenant_log` / `inspect_tenant_log_with_timeout`) to establish whether framing or
+     hash-chain continuity is broken.
+   - Run authenticated verification through a verifier-wired `munio-approve` integration
+     (`run_os_with_verifier` / `run_os_with_context` invoking
+     `munio-approve anchor verify-log --anchor-dir <dir> --tenant <uuid> --trust-config <path> --high-water <hwm-dir>`,
+     backing API: `verify_tenant_log_authenticated_with_high_water`) to verify signatures,
+     `AnchorId`/`HighWaterStoreId` pairing, and high-water continuity.
+   - Verify the high-water store's local reset-audit history against its external witness sink via
+     `FileTenantHighWaterStore::open_readonly_with_reset_audit_sink` and
+     `FileTenantHighWaterStore::verify_reset_audit_history`.
+3. **Locate and cryptographically authenticate an offline backup and external witnesses:** Obtain
+   an offline backup of the affected anchor directory (and, if also damaged, its paired high-water
+   store) and cross-check it against independent external witnesses (the live out-of-domain
+   `FileTenantHighWaterStore` record via `TenantHighWaterStore::load`, external reset-audit witness
+   head via `HighWaterResetAuditSink::latest_head`, and any externally attested checkpoint
+   sequence/digest receipts from clients or peer coordinators). Authenticate the candidate backup
+   read-only in an isolated owner-only (`0o700`) staging directory before touching production:
+   - Run `verify_tenant_log_authenticated_with_high_water` (or `munio-approve anchor verify-log
+     --anchor-dir <staged-backup> --tenant <uuid> --trust-config <path> --high-water <live-hwm-dir>`)
+     to prove that every retained checkpoint entry and optional rollover marker verifies under the
+     governed `AnchorCryptoPolicy` and `EpochTrustedKeys`, that `AnchorId` and `HighWaterStoreId`
+     pairing match, and that the backup's head sequence and `checkpoint_digest` are **at or ahead
+     of** the live out-of-domain high-water mark (zero sequence regression and zero equivocation).
+   - If the live high-water store is itself damaged or unreachable, you may inspect the backup's
+     internal cryptographic chain with `verify_tenant_log_snapshot_without_rollback_check`
+     (`munio-approve anchor verify-log ... --no-rollback-check`), which explicitly marks output
+     `verified=false` and `rollback_checked=false`, strictly as a diagnostic input; rollback
+     continuity MUST still be proved against an externally attested `(sequence, checkpoint_digest)`
+     before any restore is admitted.
+4. **Fail closed whenever authoritative recovery evidence is unavailable:** If no intact,
+   cryptographically authenticated backup exists that reaches at least the highest externally
+   observed or high-water `(sequence, checkpoint_digest)` — or if the backup diverges from the
+   persisted high-water digest or external witness at any sequence — **refuse in-place restore**.
+   Do not fabricate replacement checkpoint entries, do not truncate committed lines, and do not
+   re-initialize or reset the existing anchor directory or `FileTenantHighWaterStore` to continue
+   under the compromised `AnchorId` / `HighWaterStoreId`. The only supported path when committed
+   history is irrecoverably lost is a governed incident response and explicit tenant trust-root /
+   freshness-anchor cutover to a newly provisioned anchor directory (`munio-approve anchor init`),
+   newly provisioned high-water store (`FileTenantHighWaterStore::create` +
+   `pin_anchor_high_water_pairing`), and a strictly higher governance `recovery_generation` /
+   freshness-anchor identity coordinated out of band with independent tenant approver quorum.
+5. **Obtain independent change approval before any restore mutation:** Restoring a verified backup
+   or executing a governed cutover requires explicit, independently approved authorization outside
+   the affected management plane (recording the incident/change reference, verified backup digest,
+   exact authenticated `(sequence, checkpoint_digest)` ceiling, and independent approver
+   sign-off). Do **not** repurpose
+   `munio-approve anchor reconcile-pending-highwater --abandon-uncommitted-manual-reset` for
+   committed-log corruption: `reconcile_pending_high_water_registration` strictly rejects
+   `--abandon-uncommitted-manual-reset` whenever a tenant anchor log file exists on disk or the
+   tenant already has a committed high-water mark.
+6. **Execute supported restore and post-restore reconciliation checks:**
+   - **Restore from authenticated backup:** While authority processes remain quiesced, atomically
+     replace the damaged anchor directory with the verified, owner-only (`0o700`/`0o600`) restored
+     directory preserving `.munio-anchor-id` and `.munio-anchor-hwm-id` pairing (or restore the
+     paired backup set if both directories were lost together, provided the restored high-water
+     head matches or exceeds every external witness).
+   - **Pending high-water reconciliation (only when `.munio-highwater-pending` exists):** If the
+     incident also left an incomplete first-tenant registration, complete it explicitly with
+     `munio-approve anchor reconcile-pending-highwater --anchor-dir <dir> --tenant <uuid> --high-water <hwm-dir> --trust-config <path> --trusted-sequence <n> --trusted-digest <hex>`
+     (backing API: `reconcile_pending_high_water_registration` with
+     `PendingHighWaterEvidence::TrustedFloor`).
+   - **Mandatory post-restore verification before resuming traffic:** Re-run
+     `munio-approve anchor verify-log --anchor-dir <dir> --tenant <uuid> --trust-config <path> --high-water <hwm-dir>`
+     (requiring `verified=true` and `verification_mode=authenticated_governed_rollback_checked`),
+     confirm `FileTenantHighWaterStore::verify_reset_audit_history` succeeds against the external
+     witness sink, reopen `FileAnchorAuthority::open`, and verify `FileAnchorAuthority::verify_chain`
+     and `FileAnchorAuthority::read_fresh_head` succeed for every affected tenant before resuming
+     normal checkpoint appends.
+7. **Retention and anchor-continuity obligations:** Retain the captured forensic artifacts,
+   verification outputs, external witness comparisons, and independent approval records under the
+   applicable compliance retention schedule and any active legal hold (`munio-policy::compliance`).
+   An in-place restore MUST preserve the original `AnchorId`, `HighWaterStoreId` pairing,
+   monotonically non-decreasing `sequence`, `FloorVector` (`trust_floor`, `revocation_epoch`,
+   `profile_epoch`, `recovery_generation`), `key_set_epoch`, `signing_key_set_epoch`, and
+   `checkpoint_digest` continuity; any discontinuity requires governed cutover rather than silent
+   rewrite.
+
 ### Self-Service Entitlements, Multi-Session Routing, and Portal Lifecycle (`munio-selfservice`)
 
 `munio-selfservice` enters the workspace as an `L3` bounded-context crate (`#![no_std]` with

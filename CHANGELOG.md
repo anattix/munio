@@ -5,6 +5,15 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 
 ## [Unreleased]
 
+### Documentation
+- **Manual recovery from committed freshness-anchor log corruption (`docs/decisions/0001-topology.md`):**
+  Documented the fail-closed manual recovery procedure distinguishing unterminated torn-tail
+  truncation (`FileAnchorAuthority::recover_torn_tail`) from committed-content damage, covering
+  forensic evidence preservation, read-only structural and authenticated verification commands,
+  offline backup and external witness comparison, mandatory refusal when authoritative recovery
+  evidence is missing, independent approval prerequisites, post-restore verification, and
+  retention/anchor-continuity obligations.
+
 ### Added
 - **Canonical tenant UUID byte codec (`munio-contracts`):** Added `TenantId::parse_bytes` and
   `TenantId::canonical_bytes` in `crates/munio-contracts/src/ids.rs` for direct 36-byte lowercase
