@@ -729,14 +729,15 @@ pub enum HostConnectionOutcome {
     RefusedOrFailed(HostStepResponse),
 }
 
-/// Monotonic observability counters tracking secondary audit-sink and best-effort response-write
-/// failures that occur while handling an already-failed primary operation in
-/// [`HostAdapterServer`].
+/// Monotonic saturating observability counters tracking secondary audit-sink and best-effort
+/// response/denial frame-write failures that occur while handling an already-failed primary
+/// operation in [`HostAdapterServer`].
 ///
-/// Primary failures (such as pre-dispatch audit persistence errors, evidence hashing errors, or
-/// response delivery transport errors) are always returned directly to the caller; these counters
-/// ensure secondary sink or response-write errors on those failure paths remain observable rather
-/// than silently discarded.
+/// Primary failures (such as pre-dispatch audit persistence errors, concurrency saturation,
+/// post-ACL authorization denials, evidence hashing errors, or response delivery transport errors)
+/// are always returned directly to the caller; these counters ensure secondary sink or frame-write
+/// errors on those failure paths remain observable rather than silently discarded, and saturate at
+/// [`u64::MAX`] instead of wrapping.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct HostSecondaryFailureStats {
     /// Number of [`HostAuditEvent::ResponseDeliveryFailed`] audit records rejected by the local
@@ -746,6 +747,15 @@ pub struct HostSecondaryFailureStats {
     /// synthesis attempts) that failed after pre-dispatch [`HostAuditEvent::StepDispatchIntended`]
     /// audit persistence failed.
     pub secondary_response_write_failures: u64,
+    /// Number of best-effort sanitized wire-error denial frame writes that failed after an
+    /// ACL-admitted peer was rejected due to concurrency saturation or post-ACL admission denial.
+    pub secondary_denial_write_failures: u64,
+}
+
+fn saturating_increment_counter(counter: &AtomicU64) {
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        current.checked_add(1)
+    });
 }
 
 #[derive(Debug, Default)]
@@ -768,6 +778,7 @@ pub struct HostAdapterServer {
     peer_rejection_state: Mutex<PeerRejectionAuditState>,
     secondary_audit_failures: AtomicU64,
     secondary_response_write_failures: AtomicU64,
+    secondary_denial_write_failures: AtomicU64,
 }
 
 impl HostAdapterServer {
@@ -787,6 +798,7 @@ impl HostAdapterServer {
             peer_rejection_state: Mutex::new(PeerRejectionAuditState::default()),
             secondary_audit_failures: AtomicU64::new(0),
             secondary_response_write_failures: AtomicU64::new(0),
+            secondary_denial_write_failures: AtomicU64::new(0),
         })
     }
 
@@ -796,14 +808,17 @@ impl HostAdapterServer {
         &self.config
     }
 
-    /// Snapshot monotonic counters of secondary audit-sink and best-effort response-write failures
-    /// observed on error-handling paths.
+    /// Snapshot monotonic saturating counters of secondary audit-sink and best-effort
+    /// response/denial frame-write failures observed on error-handling paths.
     #[must_use]
     pub fn secondary_failure_stats(&self) -> HostSecondaryFailureStats {
         HostSecondaryFailureStats {
             secondary_audit_failures: self.secondary_audit_failures.load(Ordering::Relaxed),
             secondary_response_write_failures: self
                 .secondary_response_write_failures
+                .load(Ordering::Relaxed),
+            secondary_denial_write_failures: self
+                .secondary_denial_write_failures
                 .load(Ordering::Relaxed),
         }
     }
@@ -1086,7 +1101,12 @@ impl HostAdapterServer {
                 );
                 // Best-effort denial notification to a saturated peer: transport failure here is
                 // intentionally non-fatal so it never masks `audit_res` or `ConcurrencyLimitExceeded`.
-                let _ = conn.write_response_frame(&frame, rejection_timeout);
+                if conn
+                    .write_response_frame(&frame, rejection_timeout)
+                    .is_err()
+                {
+                    saturating_increment_counter(&self.secondary_denial_write_failures);
+                }
             }
             conn.close_connection();
             audit_res?;
@@ -1131,7 +1151,9 @@ impl HostAdapterServer {
                         // Best-effort denial notification to an already-rejected peer: transport
                         // write failure here is intentionally non-fatal so it never obscures
                         // `audit_res` or the authoritative authorization error `exec_err`.
-                        let _ = conn.write_response_frame(&frame, remaining);
+                        if conn.write_response_frame(&frame, remaining).is_err() {
+                            saturating_increment_counter(&self.secondary_denial_write_failures);
+                        }
                     }
                     conn.close_connection();
                     audit_res?;
@@ -1314,15 +1336,11 @@ impl HostAdapterServer {
                     )
                     .is_err()
                     {
-                        let _ = self
-                            .secondary_response_write_failures
-                            .fetch_add(1, Ordering::Relaxed);
+                        saturating_increment_counter(&self.secondary_response_write_failures);
                     }
                 }
                 Err(_) => {
-                    let _ = self
-                        .secondary_response_write_failures
-                        .fetch_add(1, Ordering::Relaxed);
+                    saturating_increment_counter(&self.secondary_response_write_failures);
                     conn.close_connection();
                 }
             }
@@ -1450,9 +1468,7 @@ impl HostAdapterServer {
                         })
                         .is_err()
                     {
-                        let _ = self
-                            .secondary_audit_failures
-                            .fetch_add(1, Ordering::Relaxed);
+                        saturating_increment_counter(&self.secondary_audit_failures);
                     }
                     return Err(delivery_err);
                 }
@@ -1612,7 +1628,7 @@ fn emit_synthesized_response(
                 })
                 .is_err()
             {
-                let _ = secondary_audit_failures.fetch_add(1, Ordering::Relaxed);
+                saturating_increment_counter(secondary_audit_failures);
             }
             conn.close_connection();
             return Err(err);
@@ -1631,7 +1647,7 @@ fn emit_synthesized_response(
             })
             .is_err()
         {
-            let _ = secondary_audit_failures.fetch_add(1, Ordering::Relaxed);
+            saturating_increment_counter(secondary_audit_failures);
         }
         return Err(delivery_err);
     }
@@ -1761,7 +1777,9 @@ fn write_correlated_response(
 
 #[cfg(test)]
 mod tests {
-    use super::clamp_execution_deadline_micros;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{clamp_execution_deadline_micros, saturating_increment_counter};
 
     #[test]
     fn clamp_execution_deadline_enforces_zero_and_min_bounds() {
@@ -1786,5 +1804,21 @@ mod tests {
             clamp_execution_deadline_micros(u64::MAX - 100, u64::MAX - 500, 10),
             Some(u64::MAX - 100)
         );
+    }
+
+    #[test]
+    fn saturating_increment_counter_increments_and_saturates_at_u64_max() {
+        let counter = AtomicU64::new(0);
+        saturating_increment_counter(&counter);
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        saturating_increment_counter(&counter);
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+
+        let near_max = AtomicU64::new(u64::MAX - 1);
+        saturating_increment_counter(&near_max);
+        assert_eq!(near_max.load(Ordering::Relaxed), u64::MAX);
+        // Repeating at u64::MAX must saturate rather than wrap to 0.
+        saturating_increment_counter(&near_max);
+        assert_eq!(near_max.load(Ordering::Relaxed), u64::MAX);
     }
 }

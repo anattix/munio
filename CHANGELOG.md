@@ -224,6 +224,11 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   exact order rather than merely allow-listing auxiliary steps, and enforced
   `[gates.custody_seal_gate].precondition = "locked-toolchain-and-offline-metadata-cache"` in
   `parse_custody_seal_gate_contract` (`xtask/src/policy/workflow.rs`).
+- **Saturating secondary denial-frame write failure counters (`munio-host`):** Added saturating
+  `secondary_denial_write_failures` tracking to `HostSecondaryFailureStats` for best-effort
+  denial-frame transport write failures on concurrency-saturation and post-ACL refusal paths, and
+  switched all `HostAdapterServer` secondary failure counters to saturating increments at
+  `u64::MAX`.
 - **Live lease renewal scope narrowing, read-only caller lease views, & constant-time channel-binding quota matching (`munio-secrets`):**
   Propagated `IssuedLease::renew(&self, ...)` / `IssuedLease::renew_with_policy(&self, ...)` scope
   narrowing across shared live lease authorization state so cloned `IssuedLease` handles and
