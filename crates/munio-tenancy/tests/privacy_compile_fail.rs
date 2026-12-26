@@ -711,3 +711,258 @@ pub fn mutate_without_revision(binding: PrincipalBinding) {
 
     Ok(())
 }
+
+#[test]
+fn offboarding_types_privacy_and_no_clone_enforced_with_expected_rustc_diagnostics()
+-> Result<(), String> {
+    let rustc = rustc_bin();
+    let (deps_dirs, rlibs) = candidate_rlibs()?;
+    let tmp = TempDirGuard::new("munio-tenancy-offboarding-privacy")?;
+    let matched_rlibs = select_current_build_rlibs(
+        &rustc,
+        &deps_dirs,
+        &rlibs,
+        tmp.path(),
+        EXPECTED_SOURCE_FINGERPRINT,
+    )?;
+
+    for (idx, rlib) in matched_rlibs.iter().enumerate() {
+        // Positive control: valid imports, public constructors/cloning on context/audit,
+        // getters, and witness consumption compile cleanly so negative controls cannot pass
+        // due to unresolved imports or stale artifacts.
+        let positive_control = r#"
+use munio_tenancy::error::TenancyError;
+use munio_tenancy::tenant::{
+    OffboardingCompletionAudit, OffboardingVerifierContext, OffboardingVerifierContextId, Tenant,
+    VerifiedOffboardingWitness,
+};
+
+pub fn valid_offboarding_api_surface(
+    mut tenant: Tenant,
+    witness: VerifiedOffboardingWitness,
+) -> Result<(OffboardingCompletionAudit, OffboardingVerifierContextId), TenancyError> {
+    let ctx = OffboardingVerifierContext::fail_closed();
+    let ctx_clone = ctx.clone();
+    let _ = (
+        witness.expected_revision(),
+        witness.verifier_context_id(),
+        ctx.id(),
+        ctx_clone.id(),
+    );
+    let audit = tenant.complete_offboarding(witness)?;
+    let audit_clone = audit.clone();
+    let _ = (
+        audit_clone.previous_revision(),
+        audit_clone.new_revision(),
+        audit_clone.verifier_context_id(),
+    );
+    Ok((audit, ctx_clone.id()))
+}
+"#;
+        let pos_out = compile_metadata_snippet(
+            &rustc,
+            &deps_dirs,
+            rlib,
+            tmp.path(),
+            &format!("offboarding_positive_control_{idx}"),
+            positive_control,
+        )?;
+        assert!(
+            pos_out.status.success(),
+            "offboarding positive control failed to compile against {}:\n{}",
+            rlib.display(),
+            String::from_utf8_lossy(&pos_out.stderr)
+        );
+
+        let negative_cases: &[(&str, &str, &str, &str)] = &[
+            (
+                "witness_private_ctor",
+                r#"
+use munio_tenancy::tenant::VerifiedOffboardingWitness;
+
+pub fn forge_witness() -> VerifiedOffboardingWitness {
+    VerifiedOffboardingWitness {
+        tenant_id: loop {},
+        expected_revision: 2,
+        signed_evidence_digest: loop {},
+        verifier_context_id: loop {},
+    }
+}
+"#,
+                "E0451",
+                "VerifiedOffboardingWitness",
+            ),
+            (
+                "witness_private_fields",
+                r#"
+use munio_tenancy::tenant::VerifiedOffboardingWitness;
+
+pub fn leak_witness_fields(witness: VerifiedOffboardingWitness) {
+    let _ = (
+        witness.tenant_id,
+        witness.expected_revision,
+        witness.signed_evidence_digest,
+        witness.verifier_context_id,
+    );
+}
+"#,
+                "E0616",
+                "expected_revision",
+            ),
+            (
+                "witness_no_clone",
+                r#"
+use munio_tenancy::tenant::VerifiedOffboardingWitness;
+
+pub fn clone_witness(witness: VerifiedOffboardingWitness) -> VerifiedOffboardingWitness {
+    witness.clone()
+}
+"#,
+                "E0599",
+                "clone",
+            ),
+            (
+                "witness_not_clone_bound",
+                r#"
+use munio_tenancy::tenant::VerifiedOffboardingWitness;
+
+fn assert_clone<T: Clone>() {}
+
+pub fn check() {
+    assert_clone::<VerifiedOffboardingWitness>();
+}
+"#,
+                "E0277",
+                "Clone",
+            ),
+            (
+                "witness_single_use_move",
+                r#"
+use munio_tenancy::tenant::{Tenant, VerifiedOffboardingWitness};
+
+pub fn reuse_witness(mut a: Tenant, mut b: Tenant, witness: VerifiedOffboardingWitness) {
+    let _ = a.complete_offboarding(witness);
+    let _ = b.complete_offboarding(witness);
+}
+"#,
+                "E0382",
+                "witness",
+            ),
+            (
+                "audit_private_ctor",
+                r#"
+use munio_tenancy::tenant::OffboardingCompletionAudit;
+
+pub fn forge_audit() -> OffboardingCompletionAudit {
+    OffboardingCompletionAudit {
+        tenant_id: loop {},
+        previous_revision: 1,
+        new_revision: 2,
+        signed_evidence_digest: loop {},
+        verifier_context_id: loop {},
+    }
+}
+"#,
+                "E0451",
+                "OffboardingCompletionAudit",
+            ),
+            (
+                "audit_private_fields",
+                r#"
+use munio_tenancy::tenant::OffboardingCompletionAudit;
+
+pub fn leak_audit_fields(audit: OffboardingCompletionAudit) {
+    let _ = (
+        audit.tenant_id,
+        audit.previous_revision,
+        audit.new_revision,
+        audit.signed_evidence_digest,
+        audit.verifier_context_id,
+    );
+}
+"#,
+                "E0616",
+                "previous_revision",
+            ),
+            (
+                "context_id_private_ctor",
+                r#"
+use munio_tenancy::tenant::OffboardingVerifierContextId;
+
+pub fn forge_context_id() -> OffboardingVerifierContextId {
+    OffboardingVerifierContextId(1)
+}
+"#,
+                "E0423",
+                "OffboardingVerifierContextId",
+            ),
+            (
+                "context_id_private_field",
+                r#"
+use munio_tenancy::tenant::OffboardingVerifierContextId;
+
+pub fn leak_context_id(id: OffboardingVerifierContextId) -> u64 {
+    id.0
+}
+"#,
+                "E0616",
+                "OffboardingVerifierContextId",
+            ),
+            (
+                "context_private_ctor",
+                r#"
+use munio_tenancy::tenant::{FailClosedOffboardingVerifier, OffboardingVerifierContext};
+
+pub fn forge_context() -> OffboardingVerifierContext<FailClosedOffboardingVerifier> {
+    OffboardingVerifierContext {
+        id: loop {},
+        verifier: loop {},
+    }
+}
+"#,
+                "E0451",
+                "OffboardingVerifierContext",
+            ),
+            (
+                "context_private_fields",
+                r#"
+use munio_tenancy::tenant::{FailClosedOffboardingVerifier, OffboardingVerifierContext};
+
+pub fn leak_context_fields(ctx: OffboardingVerifierContext<FailClosedOffboardingVerifier>) {
+    let _ = (ctx.id, ctx.verifier);
+}
+"#,
+                "E0616",
+                "OffboardingVerifierContext",
+            ),
+        ];
+
+        for &(label, snippet, expected_code, expected_needle) in negative_cases {
+            let out = compile_metadata_snippet(
+                &rustc,
+                &deps_dirs,
+                rlib,
+                tmp.path(),
+                &format!("offboarding_{label}_{idx}"),
+                snippet,
+            )?;
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success(),
+                "{label} unexpectedly compiled against {}",
+                rlib.display()
+            );
+            assert_eq!(
+                extract_rustc_error_codes(&stderr),
+                BTreeSet::from([expected_code.to_owned()]),
+                "case {label}: expected ONLY rustc diagnostic {expected_code}, got:\n{stderr}"
+            );
+            assert!(
+                stderr.contains(expected_needle),
+                "case {label}: expected diagnostic to reference {expected_needle}, got:\n{stderr}"
+            );
+        }
+    }
+
+    Ok(())
+}

@@ -2,8 +2,10 @@
 
 use alloc::borrow::ToOwned;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use munio_contracts::digest::Sha256Digest;
 use munio_contracts::tenancy::TenantId;
@@ -426,23 +428,343 @@ impl TenantLifecycleState {
     }
 }
 
-/// Caller-attested governance preconditions evaluated before a tenant may complete offboarding
-/// to [`TenantLifecycleState::Purged`].
+/// Authoritative legal-hold, compliance retention, and signed evidence bundle status returned by
+/// an [`OffboardingEvidenceVerifier`] implementation.
 ///
-/// Because `munio-tenancy` is IO-free, this struct cannot itself query legal-hold registries,
-/// retention catalogs, or cryptographic signature verifiers. Production composition roots MUST
-/// populate `legal_hold_active`, `retention_obligation_active`, and `signed_evidence_bundle` from
-/// authoritative compliance services and a cryptographically verified offboarding evidence bundle
-/// rather than trusting caller-supplied request flags.
+/// Production composition roots MUST populate these fields from authoritative legal-hold and
+/// retention catalogs plus cryptographic verification of the tenant- and revision-bound
+/// offboarding evidence bundle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OffboardingGuards {
-    /// Digest of the cryptographically verified signed offboarding evidence export bundle.
+pub struct OffboardingEvidenceStatus {
+    /// Digest of the cryptographically verified signed offboarding evidence export bundle bound
+    /// to `(tenant_id, expected_revision)`.
     pub signed_evidence_bundle: Option<Sha256Digest>,
     /// Whether an active legal hold applies to the tenant (queried from authoritative hold state).
     pub legal_hold_active: bool,
     /// Whether an active compliance retention obligation applies to the tenant (queried from
     /// authoritative retention policy state).
     pub retention_obligation_active: bool,
+}
+
+/// Hexagonal boundary for verifying authoritative legal-hold/retention clearance and a signed
+/// offboarding evidence bundle bound to `(tenant_id, expected_revision)`.
+///
+/// Production composition roots MUST wire a trusted, audited implementation that verifies the
+/// cryptographic signature and `(tenant_id, expected_revision)` binding of the offboarding
+/// evidence bundle and queries authoritative legal-hold and retention services rather than
+/// trusting caller-supplied request flags.
+pub trait OffboardingEvidenceVerifier {
+    /// Opaque signed offboarding evidence and compliance attestation payload verified at the
+    /// boundary.
+    type OffboardingEvidence;
+
+    /// Verify `evidence` for completing offboarding of `tenant_id` at `expected_revision`,
+    /// returning the authoritative [`OffboardingEvidenceStatus`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TenancyError`] if cryptographic verification, tenant/revision binding, or
+    /// authoritative legal-hold/retention lookup fails.
+    fn verify_offboarding_evidence(
+        &self,
+        tenant_id: &TenantId,
+        expected_revision: u64,
+        evidence: &Self::OffboardingEvidence,
+    ) -> Result<OffboardingEvidenceStatus, TenancyError>;
+}
+
+static NEXT_OFFBOARDING_VERIFIER_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Unforgeable process-unique identity stamping every [`VerifiedOffboardingWitness`] and
+/// [`OffboardingCompletionAudit`] minted by an [`OffboardingVerifierContext`].
+///
+/// External callers cannot construct an [`OffboardingVerifierContextId`] directly; the only way
+/// to obtain one is via [`OffboardingVerifierContext::id`]. Repositories bind their configured
+/// composition-root [`OffboardingVerifierContextId`] once at construction and reject completion
+/// receipts stamped with any foreign context identity fail-closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OffboardingVerifierContextId(u64);
+
+impl OffboardingVerifierContextId {
+    fn next() -> Self {
+        Self(NEXT_OFFBOARDING_VERIFIER_CONTEXT_ID.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// Fail-closed [`OffboardingEvidenceVerifier`] used by [`OffboardingVerifierContext::fail_closed`].
+///
+/// Every verification request is rejected with
+/// [`TenancyError::OffboardingBlocked`] (`UntrustedVerifierContext`).
+#[derive(Debug, Clone, Copy)]
+pub struct FailClosedOffboardingVerifier;
+
+impl OffboardingEvidenceVerifier for FailClosedOffboardingVerifier {
+    type OffboardingEvidence = ();
+
+    fn verify_offboarding_evidence(
+        &self,
+        _tenant_id: &TenantId,
+        _expected_revision: u64,
+        _evidence: &Self::OffboardingEvidence,
+    ) -> Result<OffboardingEvidenceStatus, TenancyError> {
+        Err(TenancyError::OffboardingBlocked {
+            reason: OffboardingBlockReason::UntrustedVerifierContext,
+        })
+    }
+}
+
+/// Composition-root context binding an authoritative [`OffboardingEvidenceVerifier`] to a
+/// repository's expected [`OffboardingVerifierContextId`].
+///
+/// Cloning an [`OffboardingVerifierContext`] shares the same underlying verifier and context
+/// identity so ingress adapters and the repository constructed from that context accept each
+/// other's witnesses and receipts. Distinct [`OffboardingVerifierContext::new`] or
+/// [`OffboardingVerifierContext::fail_closed`] calls mint distinct identities whose receipts are
+/// mutually rejected by [`Tenant::validate_persisted_transition`] and
+/// [`crate::ports::TenantRepository::update_tenant`].
+///
+/// Authenticity of minted witnesses depends on the composition root wiring a trusted
+/// [`OffboardingEvidenceVerifier`] into the shared [`OffboardingVerifierContext`] bound to the
+/// repository.
+pub struct OffboardingVerifierContext<V> {
+    id: OffboardingVerifierContextId,
+    verifier: Arc<V>,
+}
+
+impl<V> Clone for OffboardingVerifierContext<V> {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            verifier: Arc::clone(&self.verifier),
+        }
+    }
+}
+
+impl<V> fmt::Debug for OffboardingVerifierContext<V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OffboardingVerifierContext")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OffboardingVerifierContext<FailClosedOffboardingVerifier> {
+    /// Construct a fresh fail-closed [`OffboardingVerifierContext`] whose verifier rejects every
+    /// offboarding verification attempt and whose unique [`OffboardingVerifierContextId`] matches
+    /// no other verifier context.
+    #[must_use]
+    pub fn fail_closed() -> Self {
+        Self::new(FailClosedOffboardingVerifier)
+    }
+}
+
+impl<V: OffboardingEvidenceVerifier> OffboardingVerifierContext<V> {
+    /// Construct a new composition-root [`OffboardingVerifierContext`] wrapping `verifier` with a
+    /// fresh process-unique [`OffboardingVerifierContextId`].
+    #[must_use]
+    pub fn new(verifier: V) -> Self {
+        Self {
+            id: OffboardingVerifierContextId::next(),
+            verifier: Arc::new(verifier),
+        }
+    }
+
+    /// Return the unforgeable [`OffboardingVerifierContextId`] bound to this context.
+    #[must_use]
+    pub const fn id(&self) -> OffboardingVerifierContextId {
+        self.id
+    }
+
+    /// Verify authoritative legal-hold clearance, retention clearance, and signed offboarding
+    /// evidence via the bound [`OffboardingEvidenceVerifier`], minting a single-use
+    /// [`VerifiedOffboardingWitness`] stamped with this context's [`OffboardingVerifierContextId`]
+    /// and bound to `(tenant_id, expected_revision)`.
+    ///
+    /// Authenticity of the returned witness depends on the composition root wiring a trusted
+    /// [`OffboardingEvidenceVerifier`] into this context.
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`TenancyError::NilTenantForbidden`] if `tenant_id` is nil.
+    /// - [`TenancyError::InvalidIdentifier`] (`field: "expected_revision"`) if `expected_revision`
+    ///   is zero.
+    /// - Any verification error returned by the bound verifier.
+    /// - [`TenancyError::OffboardingBlocked`] with:
+    ///   - [`OffboardingBlockReason::ActiveLegalHold`] if a legal hold is active,
+    ///   - [`OffboardingBlockReason::ActiveRetentionObligation`] if a retention obligation is
+    ///     active,
+    ///   - [`OffboardingBlockReason::MissingSignedEvidenceBundle`] if no evidence digest was
+    ///     returned,
+    ///   - [`OffboardingBlockReason::PlaceholderEvidenceDigest`] if the returned digest is all
+    ///     zeros.
+    pub fn verify_offboarding_evidence(
+        &self,
+        tenant_id: &TenantId,
+        expected_revision: u64,
+        evidence: &V::OffboardingEvidence,
+    ) -> Result<VerifiedOffboardingWitness, TenancyError> {
+        if tenant_id.is_nil() {
+            return Err(TenancyError::NilTenantForbidden);
+        }
+        if expected_revision == 0 {
+            return Err(TenancyError::InvalidIdentifier {
+                field: "expected_revision",
+            });
+        }
+        let status =
+            self.verifier
+                .verify_offboarding_evidence(tenant_id, expected_revision, evidence)?;
+        if status.legal_hold_active {
+            return Err(TenancyError::OffboardingBlocked {
+                reason: OffboardingBlockReason::ActiveLegalHold,
+            });
+        }
+        if status.retention_obligation_active {
+            return Err(TenancyError::OffboardingBlocked {
+                reason: OffboardingBlockReason::ActiveRetentionObligation,
+            });
+        }
+        let Some(digest) = status.signed_evidence_bundle else {
+            return Err(TenancyError::OffboardingBlocked {
+                reason: OffboardingBlockReason::MissingSignedEvidenceBundle,
+            });
+        };
+        if is_placeholder_evidence_digest(&digest) {
+            return Err(TenancyError::OffboardingBlocked {
+                reason: OffboardingBlockReason::PlaceholderEvidenceDigest,
+            });
+        }
+        Ok(VerifiedOffboardingWitness {
+            tenant_id: tenant_id.clone(),
+            expected_revision,
+            signed_evidence_digest: digest,
+            verifier_context_id: self.id,
+        })
+    }
+}
+
+/// Adapter-attested, single-use witness recording that a composition-root
+/// [`OffboardingVerifierContext`] verified legal-hold clearance, retention clearance, and a
+/// non-placeholder signed offboarding evidence bundle bound to `(tenant_id, expected_revision)`.
+///
+/// Private fields prevent direct construction outside
+/// [`OffboardingVerifierContext::verify_offboarding_evidence`], and the type intentionally does
+/// not implement `Clone` or `Copy` so each witness is consumed at most once by
+/// [`Tenant::complete_offboarding`].
+///
+/// ```compile_fail
+/// use munio_contracts::digest::Sha256Digest;
+/// use munio_contracts::tenancy::TenantId;
+/// use munio_tenancy::tenant::{OffboardingVerifierContext, VerifiedOffboardingWitness};
+///
+/// let _forged = VerifiedOffboardingWitness {
+///     tenant_id: TenantId::from_bytes([0x11; 16]),
+///     expected_revision: 2,
+///     signed_evidence_digest: Sha256Digest::from_bytes([0x22; 32]),
+///     verifier_context_id: OffboardingVerifierContext::fail_closed().id(),
+/// };
+/// ```
+///
+/// ```compile_fail
+/// use munio_tenancy::tenant::VerifiedOffboardingWitness;
+///
+/// fn cannot_clone_witness(witness: VerifiedOffboardingWitness) -> VerifiedOffboardingWitness {
+///     witness.clone()
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use munio_tenancy::tenant::{Tenant, VerifiedOffboardingWitness};
+///
+/// fn cannot_reuse_witness(mut a: Tenant, mut b: Tenant, witness: VerifiedOffboardingWitness) {
+///     let _ = a.complete_offboarding(witness);
+///     let _ = b.complete_offboarding(witness);
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct VerifiedOffboardingWitness {
+    tenant_id: TenantId,
+    expected_revision: u64,
+    signed_evidence_digest: Sha256Digest,
+    verifier_context_id: OffboardingVerifierContextId,
+}
+
+impl VerifiedOffboardingWitness {
+    /// Return the owning tenant identifier bound to this offboarding witness.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Return the expected tenant revision bound to this offboarding witness.
+    #[must_use]
+    pub const fn expected_revision(&self) -> u64 {
+        self.expected_revision
+    }
+
+    /// Return the verified SHA-256 digest of the signed offboarding evidence bundle.
+    #[must_use]
+    pub const fn signed_evidence_digest(&self) -> &Sha256Digest {
+        &self.signed_evidence_digest
+    }
+
+    /// Return the [`OffboardingVerifierContextId`] of the composition-root verifier context that
+    /// minted this witness.
+    #[must_use]
+    pub const fn verifier_context_id(&self) -> OffboardingVerifierContextId {
+        self.verifier_context_id
+    }
+}
+
+/// Structured audit receipt emitted by [`Tenant::complete_offboarding`] and required by
+/// [`Tenant::validate_persisted_transition`] and
+/// [`crate::ports::TenantRepository::update_tenant`] to atomically persist a transition to
+/// [`TenantLifecycleState::Purged`].
+///
+/// Private fields prevent direct forgery outside [`Tenant::complete_offboarding`], and the stamped
+/// [`OffboardingVerifierContextId`] lets persistence adapters reject receipts minted by any
+/// foreign [`OffboardingVerifierContext`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OffboardingCompletionAudit {
+    tenant_id: TenantId,
+    previous_revision: u64,
+    new_revision: u64,
+    signed_evidence_digest: Sha256Digest,
+    verifier_context_id: OffboardingVerifierContextId,
+}
+
+impl OffboardingCompletionAudit {
+    /// Return the owning tenant identifier.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Return the tenant revision immediately preceding completion.
+    #[must_use]
+    pub const fn previous_revision(&self) -> u64 {
+        self.previous_revision
+    }
+
+    /// Return the tenant revision produced by completing offboarding.
+    #[must_use]
+    pub const fn new_revision(&self) -> u64 {
+        self.new_revision
+    }
+
+    /// Return the verified SHA-256 digest of the signed offboarding evidence bundle.
+    #[must_use]
+    pub const fn signed_evidence_digest(&self) -> &Sha256Digest {
+        &self.signed_evidence_digest
+    }
+
+    /// Return the [`OffboardingVerifierContextId`] inherited from the consumed
+    /// [`VerifiedOffboardingWitness`].
+    #[must_use]
+    pub const fn verifier_context_id(&self) -> OffboardingVerifierContextId {
+        self.verifier_context_id
+    }
 }
 
 /// Validated persistence snapshot for rehydrating a [`Tenant`] aggregate from storage.
@@ -559,8 +881,10 @@ impl Tenant {
     /// - [`TenancyError::InvalidIdentifier`] if `msp_parent_id == id`, `display_name` fails
     ///   validation, `revision` is below the minimum reachable revision for `state`, or a
     ///   non-`Purged` record carries an `offboarding_evidence_digest`.
-    /// - [`TenancyError::OffboardingBlocked`] (`MissingSignedEvidenceBundle`) if `state == Purged`
-    ///   without `offboarding_evidence_digest`.
+    /// - [`TenancyError::OffboardingBlocked`] with
+    ///   [`OffboardingBlockReason::MissingSignedEvidenceBundle`] if `state == Purged` without
+    ///   `offboarding_evidence_digest`, or [`OffboardingBlockReason::PlaceholderEvidenceDigest`]
+    ///   if the digest is all zeros.
     pub fn restore(record: TenantRecord) -> Result<Self, TenancyError> {
         if record.id.is_nil() {
             return Err(TenancyError::NilTenantForbidden);
@@ -595,7 +919,7 @@ impl Tenant {
                 if is_placeholder_evidence_digest(&digest) =>
             {
                 return Err(TenancyError::OffboardingBlocked {
-                    reason: OffboardingBlockReason::MissingSignedEvidenceBundle,
+                    reason: OffboardingBlockReason::PlaceholderEvidenceDigest,
                 });
             }
             (TenantLifecycleState::Purged, Some(_)) => {}
@@ -629,36 +953,51 @@ impl Tenant {
     }
 
     /// Validate that transitioning a persisted tenant aggregate (`self`) to `next` obeys every
-    /// domain state-machine, residency-lock, immutability, and break-glass policy-reduction
-    /// governance invariant.
+    /// domain state-machine, residency-lock, immutability, offboarding-evidence, and break-glass
+    /// policy-reduction governance invariant.
     ///
     /// [`crate::ports::TenantRepository::update_tenant`] implementations MUST execute this check
     /// against the stored row inside the compare-and-swap write transaction so forged
-    /// [`Self::restore`] snapshots cannot bypass domain transition rules or lower
+    /// [`Self::restore`] snapshots cannot bypass domain transition rules, lower
     /// `break_glass_review_policy` without a matching [`BreakGlassPolicyReductionAudit`] produced
-    /// by [`Self::lower_break_glass_review_policy`].
+    /// by [`Self::lower_break_glass_review_policy`], or transition to
+    /// [`TenantLifecycleState::Purged`] without a matching [`OffboardingCompletionAudit`] produced
+    /// by [`Self::complete_offboarding`].
     ///
     /// # Errors
     ///
     /// Returns:
     /// - [`TenancyError::InvalidIdentifier`] if `next` is an unmodified [`Self::restore`] snapshot,
-    ///   mutates immutable identity fields (`slug`, `display_name`, `msp_parent_id`), or supplies
-    ///   a spurious `policy_reduction_audit` when the policy did not decrease.
-    /// - [`TenancyError::CrossTenantAccessDenied`] if `next.id` or `policy_reduction_audit` does
-    ///   not match `self.id`.
+    ///   mutates immutable identity fields (`slug`, `display_name`, `msp_parent_id`), carries a
+    ///   non-purged `offboarding_evidence_digest`, or supplies a spurious
+    ///   `policy_reduction_audit` or `offboarding_audit`.
+    /// - [`TenancyError::CrossTenantAccessDenied`] if `next.id`, `policy_reduction_audit`, or
+    ///   `offboarding_audit` does not match `self.id`.
     /// - [`TenancyError::Conflict`] if `self.revision` overflows, `next.revision` does not equal
-    ///   the checked successor `self.revision + 1`, or the reduction audit's `new_revision` does
-    ///   not equal `self.revision + 1`.
+    ///   the checked successor `self.revision + 1`, or an audit receipt's revisions do not match
+    ///   `(self.revision, self.revision + 1)`.
     /// - [`TenancyError::InvalidLifecycleTransition`] if `self` is already `Purged`, the lifecycle
     ///   transition is disallowed, or `residency`/`quotas`/`break_glass_review_policy` mutate
     ///   while `Offboarding`.
     /// - [`TenancyError::ResidencyViolation`] if a locked data residency policy weakens.
+    /// - [`TenancyError::OffboardingBlocked`] when transitioning to `Purged`:
+    ///   - [`OffboardingBlockReason::MissingCompletionAudit`] if `offboarding_audit` is `None`,
+    ///   - [`OffboardingBlockReason::UntrustedVerifierContext`] if `offboarding_audit` was minted
+    ///     by a context other than `expected_offboarding_verifier_context`,
+    ///   - [`OffboardingBlockReason::PlaceholderEvidenceDigest`] if the receipt or `next` carries
+    ///     an all-zero digest,
+    ///   - [`OffboardingBlockReason::MissingSignedEvidenceBundle`] if `next` omits
+    ///     `offboarding_evidence_digest`,
+    ///   - [`OffboardingBlockReason::EvidenceDigestMismatch`] if `next`'s digest differs from the
+    ///     receipt's digest.
     /// - [`TenancyError::BreakGlassPolicyDowngrade`] if `break_glass_review_policy` decreases
     ///   without a matching, non-placeholder [`BreakGlassPolicyReductionAudit`].
     pub fn validate_persisted_transition(
         &self,
         next: &Self,
         policy_reduction_audit: Option<&BreakGlassPolicyReductionAudit>,
+        offboarding_audit: Option<&OffboardingCompletionAudit>,
+        expected_offboarding_verifier_context: OffboardingVerifierContextId,
     ) -> Result<(), TenancyError> {
         if next.is_unmodified_rehydration() {
             return Err(TenancyError::InvalidIdentifier { field: "tenant" });
@@ -744,6 +1083,64 @@ impl Tenant {
             return Err(TenancyError::InvalidIdentifier {
                 field: "policy_reduction_audit",
             });
+        }
+        if next.state == TenantLifecycleState::Purged {
+            let Some(audit) = offboarding_audit else {
+                return Err(TenancyError::OffboardingBlocked {
+                    reason: OffboardingBlockReason::MissingCompletionAudit,
+                });
+            };
+            if audit.verifier_context_id() != expected_offboarding_verifier_context {
+                return Err(TenancyError::OffboardingBlocked {
+                    reason: OffboardingBlockReason::UntrustedVerifierContext,
+                });
+            }
+            if audit.tenant_id() != &self.id {
+                return Err(TenancyError::CrossTenantAccessDenied);
+            }
+            if audit.previous_revision() != self.revision {
+                return Err(TenancyError::Conflict {
+                    expected_revision: self.revision,
+                    actual_revision: audit.previous_revision(),
+                });
+            }
+            if audit.new_revision() != expected_next_revision {
+                return Err(TenancyError::Conflict {
+                    expected_revision: expected_next_revision,
+                    actual_revision: audit.new_revision(),
+                });
+            }
+            if is_placeholder_evidence_digest(audit.signed_evidence_digest()) {
+                return Err(TenancyError::OffboardingBlocked {
+                    reason: OffboardingBlockReason::PlaceholderEvidenceDigest,
+                });
+            }
+            let Some(next_digest) = next.offboarding_evidence_digest else {
+                return Err(TenancyError::OffboardingBlocked {
+                    reason: OffboardingBlockReason::MissingSignedEvidenceBundle,
+                });
+            };
+            if is_placeholder_evidence_digest(&next_digest) {
+                return Err(TenancyError::OffboardingBlocked {
+                    reason: OffboardingBlockReason::PlaceholderEvidenceDigest,
+                });
+            }
+            if next_digest != *audit.signed_evidence_digest() {
+                return Err(TenancyError::OffboardingBlocked {
+                    reason: OffboardingBlockReason::EvidenceDigestMismatch,
+                });
+            }
+        } else {
+            if offboarding_audit.is_some() {
+                return Err(TenancyError::InvalidIdentifier {
+                    field: "offboarding_audit",
+                });
+            }
+            if next.offboarding_evidence_digest.is_some() {
+                return Err(TenancyError::InvalidIdentifier {
+                    field: "offboarding_evidence_digest",
+                });
+            }
         }
         Ok(())
     }
@@ -887,49 +1284,53 @@ impl Tenant {
         self.transition_to(TenantLifecycleState::Offboarding)
     }
 
-    /// Complete offboarding into [`TenantLifecycleState::Purged`] after evaluating the
-    /// caller-attested [`OffboardingGuards`].
+    /// Complete offboarding into [`TenantLifecycleState::Purged`] by consuming a single-use,
+    /// context-, tenant-, and revision-bound [`VerifiedOffboardingWitness`], returning an
+    /// [`OffboardingCompletionAudit`] receipt stamped with the same
+    /// [`OffboardingVerifierContextId`] for atomic repository persistence.
     ///
-    /// Callers MUST obtain `guards` from authoritative legal-hold/retention services and a
-    /// cryptographically verified signed offboarding evidence bundle; this domain method checks
-    /// the supplied guard flags and rejects missing or all-zero placeholder evidence digests.
+    /// Callers MUST obtain `witness` via
+    /// [`OffboardingVerifierContext::verify_offboarding_evidence`] on the same composition-root
+    /// verifier context bound to the target [`crate::ports::TenantRepository`].
     ///
     /// # Errors
     ///
-    /// Returns [`TenancyError::InvalidLifecycleTransition`] if the tenant is not in
-    /// [`TenantLifecycleState::Offboarding`], or [`TenancyError::OffboardingBlocked`] if a legal
-    /// hold, retention obligation, or missing signed evidence bundle blocks deletion.
-    pub fn complete_offboarding(&mut self, guards: &OffboardingGuards) -> Result<(), TenancyError> {
+    /// Returns:
+    /// - [`TenancyError::InvalidLifecycleTransition`] if the tenant is not in
+    ///   [`TenantLifecycleState::Offboarding`].
+    /// - [`TenancyError::CrossTenantAccessDenied`] if `witness` was issued for a different tenant.
+    /// - [`TenancyError::Conflict`] if `witness.expected_revision()` does not match the tenant's
+    ///   current revision or if the revision counter overflows.
+    pub fn complete_offboarding(
+        &mut self,
+        witness: VerifiedOffboardingWitness,
+    ) -> Result<OffboardingCompletionAudit, TenancyError> {
         if !self.state.can_transition_to(TenantLifecycleState::Purged) {
             return Err(TenancyError::InvalidLifecycleTransition {
                 from: self.state,
                 to: TenantLifecycleState::Purged,
             });
         }
-        if guards.legal_hold_active {
-            return Err(TenancyError::OffboardingBlocked {
-                reason: OffboardingBlockReason::ActiveLegalHold,
+        if witness.tenant_id != self.id {
+            return Err(TenancyError::CrossTenantAccessDenied);
+        }
+        if witness.expected_revision != self.revision {
+            return Err(TenancyError::Conflict {
+                expected_revision: witness.expected_revision,
+                actual_revision: self.revision,
             });
         }
-        if guards.retention_obligation_active {
-            return Err(TenancyError::OffboardingBlocked {
-                reason: OffboardingBlockReason::ActiveRetentionObligation,
-            });
-        }
-        let Some(digest) = guards.signed_evidence_bundle else {
-            return Err(TenancyError::OffboardingBlocked {
-                reason: OffboardingBlockReason::MissingSignedEvidenceBundle,
-            });
-        };
-        if is_placeholder_evidence_digest(&digest) {
-            return Err(TenancyError::OffboardingBlocked {
-                reason: OffboardingBlockReason::MissingSignedEvidenceBundle,
-            });
-        }
+        let previous_revision = self.revision;
         self.bump_revision()?;
-        self.offboarding_evidence_digest = Some(digest);
+        self.offboarding_evidence_digest = Some(witness.signed_evidence_digest);
         self.state = TenantLifecycleState::Purged;
-        Ok(())
+        Ok(OffboardingCompletionAudit {
+            tenant_id: self.id.clone(),
+            previous_revision,
+            new_revision: self.revision,
+            signed_evidence_digest: witness.signed_evidence_digest,
+            verifier_context_id: witness.verifier_context_id,
+        })
     }
 
     /// Update the tenant's data residency policy without weakening a locked residency policy.
@@ -1905,14 +2306,53 @@ mod tests {
         tenant.update_break_glass_review_policy(strict_policy)?;
         assert_eq!(tenant.revision(), 9);
 
+        // Authoritative offboarding evidence verifier for lifecycle tests.
+        struct TestOffboardingVerifier;
+        impl OffboardingEvidenceVerifier for TestOffboardingVerifier {
+            type OffboardingEvidence = Result<OffboardingEvidenceStatus, TenancyError>;
+
+            fn verify_offboarding_evidence(
+                &self,
+                _tenant_id: &TenantId,
+                _expected_revision: u64,
+                evidence: &Self::OffboardingEvidence,
+            ) -> Result<OffboardingEvidenceStatus, TenancyError> {
+                evidence.clone()
+            }
+        }
+        let offboarding_ctx = OffboardingVerifierContext::new(TestOffboardingVerifier);
+        let cloned_ctx = offboarding_ctx.clone();
+        assert_eq!(offboarding_ctx.id(), cloned_ctx.id());
+        let distinct_ctx = OffboardingVerifierContext::new(TestOffboardingVerifier);
+        assert_ne!(offboarding_ctx.id(), distinct_ctx.id());
+        assert!(alloc::format!("{offboarding_ctx:?}").contains("OffboardingVerifierContext"));
+
+        // Fail-closed verifier context always rejects verification and mints distinct IDs.
+        let fail_closed_a = OffboardingVerifierContext::fail_closed();
+        let fail_closed_b = OffboardingVerifierContext::fail_closed();
+        assert_ne!(fail_closed_a.id(), fail_closed_b.id());
+        assert_ne!(fail_closed_a.id(), offboarding_ctx.id());
+        assert_eq!(
+            fail_closed_a.verify_offboarding_evidence(tenant.id(), tenant.revision(), &()),
+            Err(TenancyError::OffboardingBlocked {
+                reason: OffboardingBlockReason::UntrustedVerifierContext,
+            })
+        );
+
         // Cannot complete offboarding directly from Active.
         let evidence = Sha256Digest::from_bytes([0xab; 32]);
-        assert_eq!(
-            tenant.complete_offboarding(&OffboardingGuards {
+        let active_witness = offboarding_ctx.verify_offboarding_evidence(
+            tenant.id(),
+            tenant.revision(),
+            &Ok(OffboardingEvidenceStatus {
                 signed_evidence_bundle: Some(evidence),
                 legal_hold_active: false,
                 retention_obligation_active: false,
             }),
+        )?;
+        assert_eq!(active_witness.verifier_context_id(), offboarding_ctx.id());
+        assert_eq!(
+            tenant.complete_offboarding(active_witness),
             Err(TenancyError::InvalidLifecycleTransition {
                 from: TenantLifecycleState::Active,
                 to: TenantLifecycleState::Purged
@@ -1962,43 +2402,156 @@ mod tests {
             })
         );
 
-        // Offboarding completion guards.
+        // Offboarding evidence verifier guards and witness binding checks.
         assert_eq!(
-            tenant.complete_offboarding(&OffboardingGuards {
-                signed_evidence_bundle: Some(evidence),
-                legal_hold_active: true,
-                retention_obligation_active: false,
-            }),
+            offboarding_ctx.verify_offboarding_evidence(
+                &nil_tenant,
+                tenant.revision(),
+                &Ok(OffboardingEvidenceStatus {
+                    signed_evidence_bundle: Some(evidence),
+                    legal_hold_active: false,
+                    retention_obligation_active: false,
+                }),
+            ),
+            Err(TenancyError::NilTenantForbidden)
+        );
+        assert_eq!(
+            offboarding_ctx.verify_offboarding_evidence(
+                tenant.id(),
+                0,
+                &Ok(OffboardingEvidenceStatus {
+                    signed_evidence_bundle: Some(evidence),
+                    legal_hold_active: false,
+                    retention_obligation_active: false,
+                }),
+            ),
+            Err(TenancyError::InvalidIdentifier {
+                field: "expected_revision",
+            })
+        );
+        assert_eq!(
+            offboarding_ctx.verify_offboarding_evidence(
+                tenant.id(),
+                tenant.revision(),
+                &Err(TenancyError::IdentityUnverified),
+            ),
+            Err(TenancyError::IdentityUnverified)
+        );
+        assert_eq!(
+            offboarding_ctx.verify_offboarding_evidence(
+                tenant.id(),
+                tenant.revision(),
+                &Ok(OffboardingEvidenceStatus {
+                    signed_evidence_bundle: Some(evidence),
+                    legal_hold_active: true,
+                    retention_obligation_active: false,
+                }),
+            ),
             Err(TenancyError::OffboardingBlocked {
                 reason: OffboardingBlockReason::ActiveLegalHold
             })
         );
         assert_eq!(
-            tenant.complete_offboarding(&OffboardingGuards {
-                signed_evidence_bundle: Some(evidence),
-                legal_hold_active: false,
-                retention_obligation_active: true,
-            }),
+            offboarding_ctx.verify_offboarding_evidence(
+                tenant.id(),
+                tenant.revision(),
+                &Ok(OffboardingEvidenceStatus {
+                    signed_evidence_bundle: Some(evidence),
+                    legal_hold_active: false,
+                    retention_obligation_active: true,
+                }),
+            ),
             Err(TenancyError::OffboardingBlocked {
                 reason: OffboardingBlockReason::ActiveRetentionObligation
             })
         );
         assert_eq!(
-            tenant.complete_offboarding(&OffboardingGuards {
-                signed_evidence_bundle: None,
-                legal_hold_active: false,
-                retention_obligation_active: false,
-            }),
+            offboarding_ctx.verify_offboarding_evidence(
+                tenant.id(),
+                tenant.revision(),
+                &Ok(OffboardingEvidenceStatus {
+                    signed_evidence_bundle: None,
+                    legal_hold_active: false,
+                    retention_obligation_active: false,
+                }),
+            ),
             Err(TenancyError::OffboardingBlocked {
                 reason: OffboardingBlockReason::MissingSignedEvidenceBundle
             })
         );
+        assert_eq!(
+            offboarding_ctx.verify_offboarding_evidence(
+                tenant.id(),
+                tenant.revision(),
+                &Ok(OffboardingEvidenceStatus {
+                    signed_evidence_bundle: Some(Sha256Digest::from_bytes([0u8; 32])),
+                    legal_hold_active: false,
+                    retention_obligation_active: false,
+                }),
+            ),
+            Err(TenancyError::OffboardingBlocked {
+                reason: OffboardingBlockReason::PlaceholderEvidenceDigest
+            })
+        );
 
-        tenant.complete_offboarding(&OffboardingGuards {
-            signed_evidence_bundle: Some(evidence),
-            legal_hold_active: false,
-            retention_obligation_active: false,
-        })?;
+        // Witness bound to another tenant or stale revision fails closed without mutating state.
+        let wrong_tenant_witness = offboarding_ctx.verify_offboarding_evidence(
+            &TenantId::from_bytes([0x99; 16]),
+            tenant.revision(),
+            &Ok(OffboardingEvidenceStatus {
+                signed_evidence_bundle: Some(evidence),
+                legal_hold_active: false,
+                retention_obligation_active: false,
+            }),
+        )?;
+        assert_eq!(
+            tenant.complete_offboarding(wrong_tenant_witness),
+            Err(TenancyError::CrossTenantAccessDenied)
+        );
+        assert_eq!(tenant.state(), TenantLifecycleState::Offboarding);
+        assert_eq!(tenant.revision(), 10);
+
+        let stale_rev_witness = offboarding_ctx.verify_offboarding_evidence(
+            tenant.id(),
+            tenant.revision() + 1,
+            &Ok(OffboardingEvidenceStatus {
+                signed_evidence_bundle: Some(evidence),
+                legal_hold_active: false,
+                retention_obligation_active: false,
+            }),
+        )?;
+        assert_eq!(
+            tenant.complete_offboarding(stale_rev_witness),
+            Err(TenancyError::Conflict {
+                expected_revision: 11,
+                actual_revision: 10,
+            })
+        );
+        assert_eq!(tenant.state(), TenantLifecycleState::Offboarding);
+        assert_eq!(tenant.revision(), 10);
+
+        let valid_witness = cloned_ctx.verify_offboarding_evidence(
+            tenant.id(),
+            tenant.revision(),
+            &Ok(OffboardingEvidenceStatus {
+                signed_evidence_bundle: Some(evidence),
+                legal_hold_active: false,
+                retention_obligation_active: false,
+            }),
+        )?;
+        assert_eq!(valid_witness.tenant_id(), tenant.id());
+        assert_eq!(valid_witness.expected_revision(), 10);
+        assert_eq!(valid_witness.signed_evidence_digest(), &evidence);
+        assert_eq!(valid_witness.verifier_context_id(), offboarding_ctx.id());
+        let offboarding_audit = tenant.complete_offboarding(valid_witness)?;
+        assert_eq!(offboarding_audit.tenant_id(), tenant.id());
+        assert_eq!(offboarding_audit.previous_revision(), 10);
+        assert_eq!(offboarding_audit.new_revision(), 11);
+        assert_eq!(offboarding_audit.signed_evidence_digest(), &evidence);
+        assert_eq!(
+            offboarding_audit.verifier_context_id(),
+            offboarding_ctx.id()
+        );
         assert_eq!(tenant.state(), TenantLifecycleState::Purged);
         assert_eq!(tenant.revision(), 11);
         assert_eq!(tenant.offboarding_evidence_digest(), Some(&evidence));
@@ -2210,11 +2763,30 @@ mod tests {
         tenant.begin_offboarding()?;
         assert_eq!(Tenant::restore(tenant.to_record())?, tenant);
 
-        tenant.complete_offboarding(&OffboardingGuards {
-            signed_evidence_bundle: Some(evidence),
-            legal_hold_active: false,
-            retention_obligation_active: false,
-        })?;
+        struct RestoreOffboardingVerifier;
+        impl OffboardingEvidenceVerifier for RestoreOffboardingVerifier {
+            type OffboardingEvidence = OffboardingEvidenceStatus;
+
+            fn verify_offboarding_evidence(
+                &self,
+                _tenant_id: &TenantId,
+                _expected_revision: u64,
+                evidence: &Self::OffboardingEvidence,
+            ) -> Result<OffboardingEvidenceStatus, TenancyError> {
+                Ok(*evidence)
+            }
+        }
+        let offboarding_ctx = OffboardingVerifierContext::new(RestoreOffboardingVerifier);
+        let offboarding_witness = offboarding_ctx.verify_offboarding_evidence(
+            tenant.id(),
+            tenant.revision(),
+            &OffboardingEvidenceStatus {
+                signed_evidence_bundle: Some(evidence),
+                legal_hold_active: false,
+                retention_obligation_active: false,
+            },
+        )?;
+        let _audit = tenant.complete_offboarding(offboarding_witness)?;
         let purged_rec = tenant.to_record();
         assert_eq!(Tenant::restore(purged_rec.clone())?, tenant);
 
@@ -2278,7 +2850,7 @@ mod tests {
                 reason: OffboardingBlockReason::MissingSignedEvidenceBundle
             })
         );
-        // Placeholder all-zero evidence digest must be rejected on both completion and restore.
+        // Placeholder all-zero evidence digest must be rejected on both verification and restore.
         let eu_central = RegionId::parse("eu-central")?;
         let mut tenant_zero_offboard = Tenant::new_provisioning(
             TenantId::from_bytes([0x41; 16]),
@@ -2292,13 +2864,17 @@ mod tests {
         tenant_zero_offboard.begin_offboarding()?;
         let rev_before = tenant_zero_offboard.revision();
         assert_eq!(
-            tenant_zero_offboard.complete_offboarding(&OffboardingGuards {
-                legal_hold_active: false,
-                retention_obligation_active: false,
-                signed_evidence_bundle: Some(Sha256Digest::from_bytes([0u8; 32])),
-            }),
+            offboarding_ctx.verify_offboarding_evidence(
+                tenant_zero_offboard.id(),
+                rev_before,
+                &OffboardingEvidenceStatus {
+                    legal_hold_active: false,
+                    retention_obligation_active: false,
+                    signed_evidence_bundle: Some(Sha256Digest::from_bytes([0u8; 32])),
+                },
+            ),
             Err(TenancyError::OffboardingBlocked {
-                reason: OffboardingBlockReason::MissingSignedEvidenceBundle,
+                reason: OffboardingBlockReason::PlaceholderEvidenceDigest,
             })
         );
         assert_eq!(
@@ -2313,7 +2889,7 @@ mod tests {
         assert_eq!(
             Tenant::restore(purged_zero_digest),
             Err(TenancyError::OffboardingBlocked {
-                reason: OffboardingBlockReason::MissingSignedEvidenceBundle,
+                reason: OffboardingBlockReason::PlaceholderEvidenceDigest,
             })
         );
 
@@ -2420,12 +2996,29 @@ mod tests {
         base.activate()?;
         base.update_break_glass_review_policy(BreakGlassReviewPolicy::new(3)?)?;
 
+        struct TransitionOffboardingVerifier;
+        impl OffboardingEvidenceVerifier for TransitionOffboardingVerifier {
+            type OffboardingEvidence = OffboardingEvidenceStatus;
+
+            fn verify_offboarding_evidence(
+                &self,
+                _tenant_id: &TenantId,
+                _expected_revision: u64,
+                evidence: &Self::OffboardingEvidence,
+            ) -> Result<OffboardingEvidenceStatus, TenancyError> {
+                Ok(*evidence)
+            }
+        }
+        let offboarding_ctx = OffboardingVerifierContext::new(TransitionOffboardingVerifier);
+        let expected_ctx_id = offboarding_ctx.id();
+        let foreign_ctx = OffboardingVerifierContext::new(TransitionOffboardingVerifier);
+
         // 1. Unmodified rehydrated snapshot is rejected.
         let mut rehydrated_next = base.to_record();
         rehydrated_next.revision += 1;
         let rehydrated = Tenant::restore(rehydrated_next)?;
         assert_eq!(
-            base.validate_persisted_transition(&rehydrated, None),
+            base.validate_persisted_transition(&rehydrated, None, None, expected_ctx_id),
             Err(TenancyError::InvalidIdentifier { field: "tenant" })
         );
 
@@ -2441,7 +3034,7 @@ mod tests {
         let mut wrong_id = make_next(&base);
         wrong_id.id = TenantId::from_bytes([0x99; 16]);
         assert_eq!(
-            base.validate_persisted_transition(&wrong_id, None),
+            base.validate_persisted_transition(&wrong_id, None, None, expected_ctx_id),
             Err(TenancyError::CrossTenantAccessDenied)
         );
 
@@ -2449,14 +3042,14 @@ mod tests {
         let mut wrong_slug = make_next(&base);
         wrong_slug.slug = CanonicalSlug::parse("other-slug")?;
         assert_eq!(
-            base.validate_persisted_transition(&wrong_slug, None),
+            base.validate_persisted_transition(&wrong_slug, None, None, expected_ctx_id),
             Err(TenancyError::InvalidIdentifier { field: "slug" })
         );
 
         let mut wrong_name = make_next(&base);
         wrong_name.display_name = "Other Clinic".to_owned();
         assert_eq!(
-            base.validate_persisted_transition(&wrong_name, None),
+            base.validate_persisted_transition(&wrong_name, None, None, expected_ctx_id),
             Err(TenancyError::InvalidIdentifier {
                 field: "display_name",
             })
@@ -2465,7 +3058,7 @@ mod tests {
         let mut wrong_parent = make_next(&base);
         wrong_parent.msp_parent_id = None;
         assert_eq!(
-            base.validate_persisted_transition(&wrong_parent, None),
+            base.validate_persisted_transition(&wrong_parent, None, None, expected_ctx_id),
             Err(TenancyError::InvalidIdentifier {
                 field: "msp_parent_id",
             })
@@ -2476,7 +3069,7 @@ mod tests {
         let mut equal_rev = make_next(&base);
         equal_rev.revision = base.revision();
         assert_eq!(
-            base.validate_persisted_transition(&equal_rev, None),
+            base.validate_persisted_transition(&equal_rev, None, None, expected_ctx_id),
             Err(TenancyError::Conflict {
                 expected_revision: expected_next,
                 actual_revision: base.revision(),
@@ -2485,7 +3078,7 @@ mod tests {
         let mut lower_rev = make_next(&base);
         lower_rev.revision = base.revision() - 1;
         assert_eq!(
-            base.validate_persisted_transition(&lower_rev, None),
+            base.validate_persisted_transition(&lower_rev, None, None, expected_ctx_id),
             Err(TenancyError::Conflict {
                 expected_revision: expected_next,
                 actual_revision: base.revision() - 1,
@@ -2494,7 +3087,7 @@ mod tests {
         let mut skipped_rev = make_next(&base);
         skipped_rev.revision = base.revision() + 2;
         assert_eq!(
-            base.validate_persisted_transition(&skipped_rev, None),
+            base.validate_persisted_transition(&skipped_rev, None, None, expected_ctx_id),
             Err(TenancyError::Conflict {
                 expected_revision: expected_next,
                 actual_revision: base.revision() + 2,
@@ -2505,7 +3098,7 @@ mod tests {
         let mut max_rev_next = make_next(&base);
         max_rev_next.revision = u64::MAX;
         assert_eq!(
-            max_rev_base.validate_persisted_transition(&max_rev_next, None),
+            max_rev_base.validate_persisted_transition(&max_rev_next, None, None, expected_ctx_id,),
             Err(TenancyError::Conflict {
                 expected_revision: u64::MAX,
                 actual_revision: u64::MAX,
@@ -2516,20 +3109,22 @@ mod tests {
         let mut back_to_prov = make_next(&base);
         back_to_prov.state = TenantLifecycleState::Provisioning;
         assert_eq!(
-            base.validate_persisted_transition(&back_to_prov, None),
+            base.validate_persisted_transition(&back_to_prov, None, None, expected_ctx_id),
             Err(TenancyError::InvalidLifecycleTransition {
                 from: TenantLifecycleState::Active,
                 to: TenantLifecycleState::Provisioning,
             })
         );
 
-        // 6. Offboarding freezes residency, quotas, and break-glass policy, while allowing Purged.
+        // 6. Offboarding freezes residency, quotas, and break-glass policy, while requiring a
+        //    matching OffboardingCompletionAudit from the bound verifier context for transitions
+        //    to Purged.
         let mut offboarding = base.clone();
         offboarding.begin_offboarding()?;
         let mut off_res = make_next(&offboarding);
         off_res.residency = DataResidencyPolicy::new(eu_fr.clone(), vec![eu_fr.clone()], true)?;
         assert_eq!(
-            offboarding.validate_persisted_transition(&off_res, None),
+            offboarding.validate_persisted_transition(&off_res, None, None, expected_ctx_id),
             Err(TenancyError::InvalidLifecycleTransition {
                 from: TenantLifecycleState::Offboarding,
                 to: TenantLifecycleState::Offboarding,
@@ -2538,7 +3133,7 @@ mod tests {
         let mut off_quotas = make_next(&offboarding);
         off_quotas.quotas = TenantQuotas::new(2_000, 500, 128, 100)?;
         assert_eq!(
-            offboarding.validate_persisted_transition(&off_quotas, None),
+            offboarding.validate_persisted_transition(&off_quotas, None, None, expected_ctx_id),
             Err(TenancyError::InvalidLifecycleTransition {
                 from: TenantLifecycleState::Offboarding,
                 to: TenantLifecycleState::Offboarding,
@@ -2547,25 +3142,194 @@ mod tests {
         let mut off_policy = make_next(&offboarding);
         off_policy.break_glass_review_policy = BreakGlassReviewPolicy::new(4)?;
         assert_eq!(
-            offboarding.validate_persisted_transition(&off_policy, None),
+            offboarding.validate_persisted_transition(&off_policy, None, None, expected_ctx_id),
             Err(TenancyError::InvalidLifecycleTransition {
                 from: TenantLifecycleState::Offboarding,
                 to: TenantLifecycleState::Offboarding,
             })
         );
 
+        let evidence_digest = Sha256Digest::from_bytes([0xAB; 32]);
         let mut purged = offboarding.clone();
-        purged.complete_offboarding(&OffboardingGuards {
-            legal_hold_active: false,
-            retention_obligation_active: false,
-            signed_evidence_bundle: Some(Sha256Digest::from_bytes([0xAB; 32])),
-        })?;
-        offboarding.validate_persisted_transition(&purged, None)?;
+        let witness = offboarding_ctx.verify_offboarding_evidence(
+            purged.id(),
+            purged.revision(),
+            &OffboardingEvidenceStatus {
+                legal_hold_active: false,
+                retention_obligation_active: false,
+                signed_evidence_bundle: Some(evidence_digest),
+            },
+        )?;
+        let valid_offboarding_audit = purged.complete_offboarding(witness)?;
+
+        // Missing offboarding audit on Purged transition is rejected with MissingCompletionAudit.
+        assert_eq!(
+            offboarding.validate_persisted_transition(&purged, None, None, expected_ctx_id),
+            Err(TenancyError::OffboardingBlocked {
+                reason: OffboardingBlockReason::MissingCompletionAudit,
+            })
+        );
+
+        // Receipt minted from a foreign verifier context is rejected with UntrustedVerifierContext.
+        let mut foreign_purged = offboarding.clone();
+        let foreign_witness = foreign_ctx.verify_offboarding_evidence(
+            foreign_purged.id(),
+            foreign_purged.revision(),
+            &OffboardingEvidenceStatus {
+                legal_hold_active: false,
+                retention_obligation_active: false,
+                signed_evidence_bundle: Some(evidence_digest),
+            },
+        )?;
+        let foreign_offboarding_audit = foreign_purged.complete_offboarding(foreign_witness)?;
+        assert_eq!(
+            offboarding.validate_persisted_transition(
+                &foreign_purged,
+                None,
+                Some(&foreign_offboarding_audit),
+                expected_ctx_id,
+            ),
+            Err(TenancyError::OffboardingBlocked {
+                reason: OffboardingBlockReason::UntrustedVerifierContext,
+            })
+        );
+
+        // Wrong tenant, wrong previous_revision, wrong new_revision, placeholder digests,
+        // missing next digest, and mismatched digest on offboarding audit are all distinguished.
+        let mut wrong_offboarding_tenant = valid_offboarding_audit.clone();
+        wrong_offboarding_tenant.tenant_id = TenantId::from_bytes([0x88; 16]);
+        assert_eq!(
+            offboarding.validate_persisted_transition(
+                &purged,
+                None,
+                Some(&wrong_offboarding_tenant),
+                expected_ctx_id,
+            ),
+            Err(TenancyError::CrossTenantAccessDenied)
+        );
+
+        let mut wrong_offboarding_prev_rev = valid_offboarding_audit.clone();
+        wrong_offboarding_prev_rev.previous_revision = offboarding.revision() - 1;
+        assert_eq!(
+            offboarding.validate_persisted_transition(
+                &purged,
+                None,
+                Some(&wrong_offboarding_prev_rev),
+                expected_ctx_id,
+            ),
+            Err(TenancyError::Conflict {
+                expected_revision: offboarding.revision(),
+                actual_revision: offboarding.revision() - 1,
+            })
+        );
+
+        let mut wrong_offboarding_new_rev = valid_offboarding_audit.clone();
+        wrong_offboarding_new_rev.new_revision = purged.revision() + 1;
+        assert_eq!(
+            offboarding.validate_persisted_transition(
+                &purged,
+                None,
+                Some(&wrong_offboarding_new_rev),
+                expected_ctx_id,
+            ),
+            Err(TenancyError::Conflict {
+                expected_revision: purged.revision(),
+                actual_revision: purged.revision() + 1,
+            })
+        );
+
+        let zero_digest = Sha256Digest::from_bytes([0u8; 32]);
+        let mut zero_offboarding_audit = valid_offboarding_audit.clone();
+        zero_offboarding_audit.signed_evidence_digest = zero_digest;
+        let mut purged_zero_digest = purged.clone();
+        purged_zero_digest.offboarding_evidence_digest = Some(zero_digest);
+        assert_eq!(
+            offboarding.validate_persisted_transition(
+                &purged_zero_digest,
+                None,
+                Some(&zero_offboarding_audit),
+                expected_ctx_id,
+            ),
+            Err(TenancyError::OffboardingBlocked {
+                reason: OffboardingBlockReason::PlaceholderEvidenceDigest,
+            })
+        );
+
+        // Next row carrying an all-zero placeholder digest with a non-zero audit also reports
+        // PlaceholderEvidenceDigest.
+        assert_eq!(
+            offboarding.validate_persisted_transition(
+                &purged_zero_digest,
+                None,
+                Some(&valid_offboarding_audit),
+                expected_ctx_id,
+            ),
+            Err(TenancyError::OffboardingBlocked {
+                reason: OffboardingBlockReason::PlaceholderEvidenceDigest,
+            })
+        );
+
+        let mut mismatched_offboarding_audit = valid_offboarding_audit.clone();
+        mismatched_offboarding_audit.signed_evidence_digest = Sha256Digest::from_bytes([0xCD; 32]);
+        assert_eq!(
+            offboarding.validate_persisted_transition(
+                &purged,
+                None,
+                Some(&mismatched_offboarding_audit),
+                expected_ctx_id,
+            ),
+            Err(TenancyError::OffboardingBlocked {
+                reason: OffboardingBlockReason::EvidenceDigestMismatch,
+            })
+        );
+
+        let mut purged_without_digest = purged.clone();
+        purged_without_digest.offboarding_evidence_digest = None;
+        assert_eq!(
+            offboarding.validate_persisted_transition(
+                &purged_without_digest,
+                None,
+                Some(&valid_offboarding_audit),
+                expected_ctx_id,
+            ),
+            Err(TenancyError::OffboardingBlocked {
+                reason: OffboardingBlockReason::MissingSignedEvidenceBundle,
+            })
+        );
+
+        // Matching OffboardingCompletionAudit succeeds.
+        offboarding.validate_persisted_transition(
+            &purged,
+            None,
+            Some(&valid_offboarding_audit),
+            expected_ctx_id,
+        )?;
+
+        // Spurious offboarding_audit or offboarding_evidence_digest on a non-Purged transition.
+        let mut non_purged_next = make_next(&base);
+        assert_eq!(
+            base.validate_persisted_transition(
+                &non_purged_next,
+                None,
+                Some(&valid_offboarding_audit),
+                expected_ctx_id,
+            ),
+            Err(TenancyError::InvalidIdentifier {
+                field: "offboarding_audit",
+            })
+        );
+        non_purged_next.offboarding_evidence_digest = Some(evidence_digest);
+        assert_eq!(
+            base.validate_persisted_transition(&non_purged_next, None, None, expected_ctx_id),
+            Err(TenancyError::InvalidIdentifier {
+                field: "offboarding_evidence_digest",
+            })
+        );
 
         // 7. Purged is strictly terminal even for same-state revision bumps.
         let purged_next = make_next(&purged);
         assert_eq!(
-            purged.validate_persisted_transition(&purged_next, None),
+            purged.validate_persisted_transition(&purged_next, None, None, expected_ctx_id),
             Err(TenancyError::InvalidLifecycleTransition {
                 from: TenantLifecycleState::Purged,
                 to: TenantLifecycleState::Purged,
@@ -2576,7 +3340,7 @@ mod tests {
         let mut unlocked_res = make_next(&base);
         unlocked_res.residency = DataResidencyPolicy::new(eu_fr.clone(), vec![eu_fr], false)?;
         assert_eq!(
-            base.validate_persisted_transition(&unlocked_res, None),
+            base.validate_persisted_transition(&unlocked_res, None, None, expected_ctx_id),
             Err(TenancyError::ResidencyViolation)
         );
 
@@ -2586,7 +3350,7 @@ mod tests {
         lowered.break_glass_review_policy = lowered_policy;
 
         assert_eq!(
-            base.validate_persisted_transition(&lowered, None),
+            base.validate_persisted_transition(&lowered, None, None, expected_ctx_id),
             Err(TenancyError::BreakGlassPolicyDowngrade {
                 required: 3,
                 supplied: 2,
@@ -2602,19 +3366,29 @@ mod tests {
             new_revision: lowered.revision(),
         };
         assert_eq!(valid_audit.reason(), "board approved quorum reduction");
-        base.validate_persisted_transition(&lowered, Some(&valid_audit))?;
+        base.validate_persisted_transition(&lowered, Some(&valid_audit), None, expected_ctx_id)?;
 
         let mut wrong_audit_tenant = valid_audit.clone();
         wrong_audit_tenant.tenant_id = TenantId::from_bytes([0x77; 16]);
         assert_eq!(
-            base.validate_persisted_transition(&lowered, Some(&wrong_audit_tenant)),
+            base.validate_persisted_transition(
+                &lowered,
+                Some(&wrong_audit_tenant),
+                None,
+                expected_ctx_id,
+            ),
             Err(TenancyError::CrossTenantAccessDenied)
         );
 
         let mut wrong_audit_rev = valid_audit.clone();
         wrong_audit_rev.new_revision = lowered.revision() + 1;
         assert_eq!(
-            base.validate_persisted_transition(&lowered, Some(&wrong_audit_rev)),
+            base.validate_persisted_transition(
+                &lowered,
+                Some(&wrong_audit_rev),
+                None,
+                expected_ctx_id,
+            ),
             Err(TenancyError::Conflict {
                 expected_revision: lowered.revision(),
                 actual_revision: lowered.revision() + 1,
@@ -2626,7 +3400,12 @@ mod tests {
         let mut skipped_lowered = lowered.clone();
         skipped_lowered.revision = base.revision() + 2;
         assert_eq!(
-            base.validate_persisted_transition(&skipped_lowered, Some(&wrong_audit_rev)),
+            base.validate_persisted_transition(
+                &skipped_lowered,
+                Some(&wrong_audit_rev),
+                None,
+                expected_ctx_id,
+            ),
             Err(TenancyError::Conflict {
                 expected_revision: base.revision() + 1,
                 actual_revision: base.revision() + 2,
@@ -2636,7 +3415,12 @@ mod tests {
         let mut wrong_prev_policy = valid_audit.clone();
         wrong_prev_policy.previous_policy = BreakGlassReviewPolicy::new(4)?;
         assert_eq!(
-            base.validate_persisted_transition(&lowered, Some(&wrong_prev_policy)),
+            base.validate_persisted_transition(
+                &lowered,
+                Some(&wrong_prev_policy),
+                None,
+                expected_ctx_id,
+            ),
             Err(TenancyError::BreakGlassPolicyDowngrade {
                 required: 3,
                 supplied: 2,
@@ -2646,7 +3430,12 @@ mod tests {
         let mut wrong_next_policy = valid_audit.clone();
         wrong_next_policy.next_policy = BreakGlassReviewPolicy::new(3)?;
         assert_eq!(
-            base.validate_persisted_transition(&lowered, Some(&wrong_next_policy)),
+            base.validate_persisted_transition(
+                &lowered,
+                Some(&wrong_next_policy),
+                None,
+                expected_ctx_id,
+            ),
             Err(TenancyError::BreakGlassPolicyDowngrade {
                 required: 3,
                 supplied: 2,
@@ -2656,7 +3445,12 @@ mod tests {
         let mut zero_digest_audit = valid_audit.clone();
         zero_digest_audit.approval_evidence_digest = Sha256Digest::from_bytes([0u8; 32]);
         assert_eq!(
-            base.validate_persisted_transition(&lowered, Some(&zero_digest_audit)),
+            base.validate_persisted_transition(
+                &lowered,
+                Some(&zero_digest_audit),
+                None,
+                expected_ctx_id,
+            ),
             Err(TenancyError::BreakGlassPolicyDowngrade {
                 required: 3,
                 supplied: 2,
@@ -2666,7 +3460,12 @@ mod tests {
         // 10. Spurious audit when policy does not decrease (same or raised).
         let same_policy_next = make_next(&base);
         assert_eq!(
-            base.validate_persisted_transition(&same_policy_next, Some(&valid_audit)),
+            base.validate_persisted_transition(
+                &same_policy_next,
+                Some(&valid_audit),
+                None,
+                expected_ctx_id,
+            ),
             Err(TenancyError::InvalidIdentifier {
                 field: "policy_reduction_audit",
             })
@@ -2674,7 +3473,12 @@ mod tests {
         let mut raised_policy_next = make_next(&base);
         raised_policy_next.break_glass_review_policy = BreakGlassReviewPolicy::new(4)?;
         assert_eq!(
-            base.validate_persisted_transition(&raised_policy_next, Some(&valid_audit)),
+            base.validate_persisted_transition(
+                &raised_policy_next,
+                Some(&valid_audit),
+                None,
+                expected_ctx_id,
+            ),
             Err(TenancyError::InvalidIdentifier {
                 field: "policy_reduction_audit",
             })

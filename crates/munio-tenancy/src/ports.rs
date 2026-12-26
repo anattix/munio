@@ -80,7 +80,10 @@ use crate::hierarchy::{OrgHierarchy, OrgUnit, Site};
 use crate::identity::{
     BreakGlassPermissionChange, Delegation, DelegationId, PrincipalBinding, PrincipalBindingKey,
 };
-use crate::tenant::{BreakGlassPolicyReductionAudit, CanonicalSlug, Tenant};
+use crate::tenant::{
+    BreakGlassPolicyReductionAudit, CanonicalSlug, OffboardingCompletionAudit,
+    OffboardingVerifierContextId, Tenant,
+};
 
 /// Repository port for tenant aggregate persistence.
 ///
@@ -88,9 +91,17 @@ use crate::tenant::{BreakGlassPolicyReductionAudit, CanonicalSlug, Tenant};
 /// role and MUST rehydrate persisted rows through [`Tenant::restore`] so stored data satisfies all
 /// domain invariants; [`Self::create_tenant`] and [`Self::update_tenant`] require administrative
 /// authorization, persistence-rehydration rejection ([`Tenant::is_unmodified_rehydration`]),
-/// persisted transition validation ([`Tenant::validate_persisted_transition`]), and
+/// persisted transition validation ([`Tenant::validate_persisted_transition`]), composition-root
+/// offboarding verifier context binding ([`Self::offboarding_verifier_context_id`]), and
 /// optimistic-concurrency enforcement.
 pub trait TenantRepository {
+    /// Return the composition-root [`OffboardingVerifierContextId`] bound to this repository.
+    ///
+    /// [`Self::update_tenant`] MUST pass this identity to [`Tenant::validate_persisted_transition`]
+    /// so offboarding completion receipts minted by any foreign
+    /// [`crate::tenant::OffboardingVerifierContext`] are rejected fail-closed.
+    fn offboarding_verifier_context_id(&self) -> OffboardingVerifierContextId;
+
     /// Load a tenant by its canonical identifier.
     ///
     /// # Errors
@@ -120,24 +131,26 @@ pub trait TenantRepository {
     fn create_tenant(&self, tenant: &Tenant) -> Result<(), TenancyError>;
 
     /// Persist an updated tenant with optimistic concurrency, transition validation, and mandatory
-    /// break-glass policy reduction audit custody.
+    /// governance audit custody for break-glass policy reductions and offboarding completion.
     ///
     /// Adapters MUST load the currently persisted tenant row within the same transaction, verify
     /// `current.revision() == expected_revision`, call
-    /// `current.validate_persisted_transition(tenant, policy_reduction_audit)?`, and atomically
-    /// persist any required [`BreakGlassPolicyReductionAudit`] alongside the updated tenant row.
+    /// `current.validate_persisted_transition(tenant, policy_reduction_audit, offboarding_audit, self.offboarding_verifier_context_id())?`,
+    /// and atomically persist any required [`BreakGlassPolicyReductionAudit`] or
+    /// [`OffboardingCompletionAudit`] alongside the updated tenant row.
     ///
     /// # Errors
     ///
     /// Returns [`TenancyError::TenantNotFound`], [`TenancyError::Conflict`],
-    /// [`TenancyError::BreakGlassPolicyDowngrade`], [`TenancyError::InvalidLifecycleTransition`],
-    /// [`TenancyError::ResidencyViolation`], [`TenancyError::InvalidIdentifier`], or
-    /// [`TenancyError::Repository`].
+    /// [`TenancyError::BreakGlassPolicyDowngrade`], [`TenancyError::OffboardingBlocked`],
+    /// [`TenancyError::InvalidLifecycleTransition`], [`TenancyError::ResidencyViolation`],
+    /// [`TenancyError::InvalidIdentifier`], or [`TenancyError::Repository`].
     fn update_tenant(
         &self,
         tenant: &Tenant,
         expected_revision: u64,
         policy_reduction_audit: Option<&BreakGlassPolicyReductionAudit>,
+        offboarding_audit: Option<&OffboardingCompletionAudit>,
     ) -> Result<(), TenancyError>;
 }
 
@@ -483,9 +496,11 @@ mod tests {
     struct InMemoryRlsStore {
         deployment: RlsTableDeployment,
         tx: Mutex<SimulatedTxContext>,
+        offboarding_verifier_context_id: OffboardingVerifierContextId,
         trusted_clock_unix_secs: Mutex<Option<i64>>,
         tenants: Mutex<BTreeMap<TenantId, TenantRecord>>,
         policy_reduction_audits: Mutex<Vec<BreakGlassPolicyReductionAudit>>,
+        offboarding_audits: Mutex<Vec<OffboardingCompletionAudit>>,
         bindings: Mutex<BTreeMap<PrincipalBindingKey, PrincipalBinding>>,
         delegations: Mutex<BTreeMap<(TenantId, DelegationId), Delegation>>,
         sessions: Mutex<BTreeMap<(TenantId, BreakGlassSessionId), BreakGlassSessionRecord>>,
@@ -495,12 +510,26 @@ mod tests {
 
     impl InMemoryRlsStore {
         fn new(deployment: RlsTableDeployment, tx: SimulatedTxContext) -> Self {
+            Self::with_offboarding_verifier_context(
+                deployment,
+                tx,
+                crate::tenant::OffboardingVerifierContext::fail_closed().id(),
+            )
+        }
+
+        fn with_offboarding_verifier_context(
+            deployment: RlsTableDeployment,
+            tx: SimulatedTxContext,
+            offboarding_verifier_context_id: OffboardingVerifierContextId,
+        ) -> Self {
             Self {
                 deployment,
                 tx: Mutex::new(tx),
+                offboarding_verifier_context_id,
                 trusted_clock_unix_secs: Mutex::new(None),
                 tenants: Mutex::new(BTreeMap::new()),
                 policy_reduction_audits: Mutex::new(Vec::new()),
+                offboarding_audits: Mutex::new(Vec::new()),
                 bindings: Mutex::new(BTreeMap::new()),
                 delegations: Mutex::new(BTreeMap::new()),
                 sessions: Mutex::new(BTreeMap::new()),
@@ -764,6 +793,10 @@ mod tests {
     }
 
     impl TenantRepository for InMemoryRlsStore {
+        fn offboarding_verifier_context_id(&self) -> OffboardingVerifierContextId {
+            self.offboarding_verifier_context_id
+        }
+
         fn get_tenant(&self, tenant_id: &TenantId) -> Result<Tenant, TenancyError> {
             self.validate_rls_and_tenant(tenant_id)?;
             let guard = self
@@ -818,6 +851,7 @@ mod tests {
             tenant: &Tenant,
             expected_revision: u64,
             policy_reduction_audit: Option<&BreakGlassPolicyReductionAudit>,
+            offboarding_audit: Option<&OffboardingCompletionAudit>,
         ) -> Result<(), TenancyError> {
             self.validate_rls_and_tenant(tenant.id())?;
             let mut guard = self
@@ -835,12 +869,23 @@ mod tests {
                 });
             }
             let current = Tenant::restore(current_rec)?;
-            current.validate_persisted_transition(tenant, policy_reduction_audit)?;
+            current.validate_persisted_transition(
+                tenant,
+                policy_reduction_audit,
+                offboarding_audit,
+                self.offboarding_verifier_context_id(),
+            )?;
             if let Some(audit) = policy_reduction_audit {
                 let mut audits = self
                     .policy_reduction_audits
                     .lock()
                     .map_err(|_| TenancyError::Repository("audits mutex poisoned".to_owned()))?;
+                audits.push(audit.clone());
+            }
+            if let Some(audit) = offboarding_audit {
+                let mut audits = self.offboarding_audits.lock().map_err(|_| {
+                    TenancyError::Repository("offboarding audits mutex poisoned".to_owned())
+                })?;
                 audits.push(audit.clone());
             }
             guard.insert(tenant.id().clone(), tenant.to_record());
@@ -1618,6 +1663,10 @@ mod tests {
     }
 
     impl TenantRepository for InMemoryResolverStore {
+        fn offboarding_verifier_context_id(&self) -> OffboardingVerifierContextId {
+            crate::tenant::OffboardingVerifierContext::fail_closed().id()
+        }
+
         fn get_tenant(&self, tenant_id: &TenantId) -> Result<Tenant, TenancyError> {
             let rec = self
                 .tenants
@@ -1652,6 +1701,7 @@ mod tests {
             _tenant: &Tenant,
             _expected_revision: u64,
             _policy_reduction_audit: Option<&BreakGlassPolicyReductionAudit>,
+            _offboarding_audit: Option<&OffboardingCompletionAudit>,
         ) -> Result<(), TenancyError> {
             Err(TenancyError::Repository(
                 "resolver role is strictly read-only (UPDATE denied)".to_owned(),
@@ -2132,7 +2182,7 @@ mod tests {
             Err(TenancyError::Repository(_))
         ));
         assert!(matches!(
-            store.update_tenant(&tenant_a, 2, None),
+            store.update_tenant(&tenant_a, 2, None, None),
             Err(TenancyError::Repository(_))
         ));
         assert!(matches!(
@@ -2248,9 +2298,30 @@ mod tests {
 
         let tenant_id = TenantId::from_bytes([0x61; 16]);
         let msp_id = TenantId::from_bytes([0x62; 16]);
-        let store = InMemoryRlsStore::new(
+        struct TestOffboardingVerifier;
+        impl crate::tenant::OffboardingEvidenceVerifier for TestOffboardingVerifier {
+            type OffboardingEvidence = crate::tenant::OffboardingEvidenceStatus;
+
+            fn verify_offboarding_evidence(
+                &self,
+                _tenant_id: &TenantId,
+                _expected_revision: u64,
+                evidence: &Self::OffboardingEvidence,
+            ) -> Result<crate::tenant::OffboardingEvidenceStatus, TenancyError> {
+                Ok(*evidence)
+            }
+        }
+
+        let offboarding_ctx =
+            crate::tenant::OffboardingVerifierContext::new(TestOffboardingVerifier);
+        let store = InMemoryRlsStore::with_offboarding_verifier_context(
             compliant_deployment(),
             SimulatedTxContext::bound_for_tenant(app_role(), &tenant_id),
+            offboarding_ctx.id(),
+        );
+        assert_eq!(
+            store.offboarding_verifier_context_id(),
+            offboarding_ctx.id()
         );
 
         let eu = RegionId::parse("eu-west-fr")?;
@@ -2277,12 +2348,12 @@ mod tests {
         store.create_tenant(&tenant)?;
 
         tenant.activate()?;
-        store.update_tenant(&tenant, 1, None)?;
+        store.update_tenant(&tenant, 1, None, None)?;
 
         let policy_three = BreakGlassReviewPolicy::new(3)?;
         let policy_two = BreakGlassReviewPolicy::default_policy();
         tenant.update_break_glass_review_policy(policy_three)?;
-        store.update_tenant(&tenant, 2, None)?;
+        store.update_tenant(&tenant, 2, None, None)?;
 
         // Unmodified rehydration update fails closed even when revision was tampered in the record.
         let mut forged_downgrade_rec = tenant.to_record();
@@ -2290,7 +2361,7 @@ mod tests {
         forged_downgrade_rec.revision = 4;
         let forged_downgrade = Tenant::restore(forged_downgrade_rec)?;
         assert_eq!(
-            store.update_tenant(&forged_downgrade, 3, None),
+            store.update_tenant(&forged_downgrade, 3, None, None),
             Err(TenancyError::InvalidIdentifier { field: "tenant" })
         );
 
@@ -2325,13 +2396,13 @@ mod tests {
             "Approved board governance policy reduction",
         )?;
         assert_eq!(
-            store.update_tenant(&reloaded_tenant, 3, None),
+            store.update_tenant(&reloaded_tenant, 3, None, None),
             Err(TenancyError::BreakGlassPolicyDowngrade {
                 required: 3,
                 supplied: 2,
             })
         );
-        store.update_tenant(&reloaded_tenant, 3, Some(&audit))?;
+        store.update_tenant(&reloaded_tenant, 3, Some(&audit), None)?;
 
         // 2. PrincipalBindingRepository: blocks forged rehydration and unreceipted permission
         //    escalations while committing receipted permission updates cleanly.
@@ -2488,6 +2559,100 @@ mod tests {
             20_100,
         )?;
         store.save_session(&loaded_session, Some(1))?;
+
+        // 5. Terminal offboarding completion persists atomically only with a matching verified
+        //    witness audit from the repository's configured composition-root verifier context;
+        //    missing audit, foreign-context receipts, or stale/replayed updates fail closed
+        //    without mutating persisted state.
+        let mut offboarding_tenant = store.get_tenant(&tenant_id)?;
+        offboarding_tenant.begin_offboarding()?;
+        store.update_tenant(&offboarding_tenant, 4, None, None)?;
+
+        let offboarding_digest = munio_contracts::digest::Sha256Digest::from_bytes([0xC3; 32]);
+        let foreign_ctx = crate::tenant::OffboardingVerifierContext::new(TestOffboardingVerifier);
+        let foreign_witness = foreign_ctx.verify_offboarding_evidence(
+            &tenant_id,
+            5,
+            &crate::tenant::OffboardingEvidenceStatus {
+                signed_evidence_bundle: Some(offboarding_digest),
+                legal_hold_active: false,
+                retention_obligation_active: false,
+            },
+        )?;
+        let mut foreign_purged_tenant = store.get_tenant(&tenant_id)?;
+        let foreign_offboarding_audit =
+            foreign_purged_tenant.complete_offboarding(foreign_witness)?;
+        assert_eq!(
+            store.update_tenant(
+                &foreign_purged_tenant,
+                5,
+                None,
+                Some(&foreign_offboarding_audit),
+            ),
+            Err(TenancyError::OffboardingBlocked {
+                reason: crate::error::OffboardingBlockReason::UntrustedVerifierContext,
+            })
+        );
+        assert_eq!(
+            store.get_tenant(&tenant_id)?.state(),
+            crate::tenant::TenantLifecycleState::Offboarding
+        );
+        assert!(
+            store
+                .offboarding_audits
+                .lock()
+                .map_err(|_| TenancyError::Repository(
+                    "offboarding audits mutex poisoned".to_owned()
+                ))?
+                .is_empty()
+        );
+
+        let ingress_ctx = offboarding_ctx.clone();
+        let witness = ingress_ctx.verify_offboarding_evidence(
+            &tenant_id,
+            5,
+            &crate::tenant::OffboardingEvidenceStatus {
+                signed_evidence_bundle: Some(offboarding_digest),
+                legal_hold_active: false,
+                retention_obligation_active: false,
+            },
+        )?;
+        let mut purged_tenant = store.get_tenant(&tenant_id)?;
+        let offboarding_audit = purged_tenant.complete_offboarding(witness)?;
+        assert_eq!(
+            store.update_tenant(&purged_tenant, 5, None, None),
+            Err(TenancyError::OffboardingBlocked {
+                reason: crate::error::OffboardingBlockReason::MissingCompletionAudit,
+            })
+        );
+        // Persisted state remains Offboarding after rejection.
+        assert_eq!(
+            store.get_tenant(&tenant_id)?.state(),
+            crate::tenant::TenantLifecycleState::Offboarding
+        );
+        store.update_tenant(&purged_tenant, 5, None, Some(&offboarding_audit))?;
+        assert_eq!(
+            store.get_tenant(&tenant_id)?.state(),
+            crate::tenant::TenantLifecycleState::Purged
+        );
+        assert_eq!(
+            store
+                .offboarding_audits
+                .lock()
+                .map_err(|_| TenancyError::Repository(
+                    "offboarding audits mutex poisoned".to_owned()
+                ))?
+                .as_slice(),
+            core::slice::from_ref(&offboarding_audit)
+        );
+        // Replaying the same offboarding audit fails closed.
+        assert!(matches!(
+            store.update_tenant(&purged_tenant, 5, None, Some(&offboarding_audit)),
+            Err(TenancyError::Conflict {
+                expected_revision: 5,
+                actual_revision: 6,
+            })
+        ));
         Ok(())
     }
 
