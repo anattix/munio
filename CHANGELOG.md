@@ -35,6 +35,7 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     exception scope coverage in `cargo xtask policy-check`.
 
 ### Changed
+- **Composition-root verifier binding & authenticated mutation actors (`munio-inventory`):**
   - Updated `InMemoryInventoryStore` to verify witness context bindings fail-closed at every
     witness-bearing admission boundary (rejecting foreign-context witnesses with
     `InventoryError::UnauthenticatedIngest`) and removed `InMemoryInventoryStore::default()`.
@@ -59,14 +60,17 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     `setup_teardown_headroom_seconds = 1200` in `ci/gates.toml` and enforcing per-shard worst-case
     time budgets (`shard_harnesses * harness_timeout_seconds + setup_teardown_headroom_seconds <=
     timeout_minutes * 60`) plus complete `0..N` shard coverage in `cargo xtask policy-check`.
-  - Hardened `xtask` Kani harness inventory discovery to track inline `mod` nesting and reject
-    duplicate harness identities or proofs inside non-module blocks, normalize leading `::` and
-    `r#` identifiers across outer/inner attributes and `cfg_attr` (failing closed on
-    `kani::proof_for_contract`, unknown/inner `kani::*`, bare `#[proof]`/`#[proof_for_contract]`,
-    and `use kani` / `extern crate kani` imports), strip comments and byte/char/string literals
-    accurately, and fail closed on non-UTF-8 paths, symlinks, non-file/non-directory entries,
-    non-`NotFound` metadata errors, `src/bin/` layouts, and `#[path]` / `#![path]` /
-    `#[cfg_attr(..., path = ...)]` directives.
+  - Hardened `xtask` Kani harness inventory discovery to track inline `mod` nesting and delimiter
+    depth, reject duplicate harness identities or proofs inside non-module blocks, normalize
+    leading `::` and `r#` identifiers across outer/inner attributes and `cfg_attr` (failing closed
+    on `kani::proof_for_contract`, unknown/inner `kani::*`, bare `#[proof]`/`#[proof_for_contract]`,
+    macro-metavariable attributes `#[$...]`, macro-forwarded `kani::proof` /
+    `kani::proof_for_contract` tokens, and `use kani` / `extern crate kani` imports), enforce
+    `crates/*/src/` as the sole governed harness root (rejecting Kani proofs or attributes under
+    non-`src` crate paths such as `tests/`, `benches/`, `examples/`, or crate-root `.rs` files),
+    strip comments and byte/char/string literals accurately, and fail closed on non-UTF-8 paths,
+    symlinks, non-file/non-directory entries, non-`NotFound` metadata errors, `src/bin/` layouts,
+    and `#[path]` / `#![path]` / `#[cfg_attr(..., path = ...)]` directives.
 - **Reverse-dependency-scoped pull-request mutation planning (`xtask`):**
   - Updated `xtask/src/mutants.rs` and `xtask/src/quality.rs` to resolve offline workspace-only
     (`cargo metadata --format-version 1 --no-deps --offline --locked`) reverse-dependency closures

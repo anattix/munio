@@ -347,6 +347,8 @@ required_at = ["every-change", "release"]
 expected_exit = 0
 
 [gates.kani_proofs]
+# Complete unsharded bounded Kani suite (all declared harnesses). CI partitions this exact suite
+# across the parallel `kani-proofs-matrix` shards ("0/8".."7/8") validated by `xtask policy-check`.
 command = ["cargo", "xtask", "verify-kani"]
 network = "none"
 provisioning_network = "declared-mirror"

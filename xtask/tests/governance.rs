@@ -1829,6 +1829,13 @@ fn is_allowed_non_harness_kani_attr(attr_name: &str) -> bool {
 }
 
 fn classify_kani_attr(attr_body: &str, is_inner: bool, entry_path: &Path) -> Result<bool, String> {
+    if attr_body.trim_start().starts_with('$') {
+        return Err(format!(
+            "unsupported-macro-metavariable-attribute-in-kani-scan: {} in {}",
+            attr_body.trim(),
+            entry_path.display()
+        ));
+    }
     let (segments, rest) = parse_attr_path_and_rest(attr_body);
     if segments.is_empty() {
         return Ok(false);
@@ -2057,6 +2064,8 @@ fn extract_kani_harnesses_from_source(
     let len = bytes.len();
     let mut i = 0usize;
     let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
     let mut mod_stack: Vec<(String, usize)> = Vec::new();
 
     while i < len {
@@ -2079,6 +2088,38 @@ fn extract_kani_harnesses_from_source(
                 mod_stack.pop();
             }
             brace_depth -= 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'(' {
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b')' {
+            if paren_depth == 0 {
+                return Err(format!(
+                    "unmatched-closing-paren-in-kani-scan: {}",
+                    entry_path.display()
+                ));
+            }
+            paren_depth -= 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            bracket_depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b']' {
+            if bracket_depth == 0 {
+                return Err(format!(
+                    "unmatched-closing-bracket-in-kani-scan: {}",
+                    entry_path.display()
+                ));
+            }
+            bracket_depth -= 1;
             i += 1;
             continue;
         }
@@ -2106,7 +2147,7 @@ fn extract_kani_harnesses_from_source(
                 })?;
                 let attr_body = &stripped[j + 1..close];
                 if classify_kani_attr(attr_body, is_inner, entry_path)? {
-                    if brace_depth != mod_stack.len() {
+                    if brace_depth != mod_stack.len() || paren_depth != 0 || bracket_depth != 0 {
                         return Err(format!(
                             "unsupported-kani-proof-inside-non-module-block: {}",
                             entry_path.display()
@@ -2138,17 +2179,39 @@ fn extract_kani_harnesses_from_source(
             }
         }
 
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let is_raw_ident = i >= 2 && bytes[i - 2] == b'r' && bytes[i - 1] == b'#';
+        if let Some((norm_ident, after_norm_ident)) = read_rust_ident_normalized(&stripped, i) {
+            let is_raw_ident =
+                bytes[i] == b'r' && i + 1 < len && bytes[i + 1] == b'#' && after_norm_ident > i + 2;
             let tok_start = i;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
+            i = after_norm_ident;
+
+            // Reject macro-forwarded Kani proof attribute paths outside parsed `#[...]` attributes
+            // (for example `h!(kani::proof)` or `h!(::r#kani::r#proof_for_contract)`).
+            if norm_ident == "kani" {
+                let mut j = i;
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j + 1 < len && bytes[j] == b':' && bytes[j + 1] == b':' {
+                    j += 2;
+                    while j < len && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if let Some((next_seg, _)) = read_rust_ident_normalized(&stripped, j)
+                        && matches!(next_seg.as_str(), "proof" | "proof_for_contract")
+                    {
+                        return Err(format!(
+                            "unsupported-macro-forwarded-kani-attribute: kani::{next_seg} in {}",
+                            entry_path.display()
+                        ));
+                    }
+                }
             }
+
             if is_raw_ident || prev_non_ws_is_path_or_field_sep(bytes, tok_start) {
                 continue;
             }
-            let tok = &stripped[tok_start..i];
-            match tok {
+            match norm_ident.as_str() {
                 "mod" => {
                     let mut j = i;
                     while j < len && bytes[j].is_ascii_whitespace() {
@@ -2238,13 +2301,61 @@ fn extract_kani_harnesses_from_source(
         i += 1;
     }
 
-    if brace_depth != 0 {
+    if brace_depth != 0 || paren_depth != 0 || bracket_depth != 0 {
         return Err(format!(
-            "unclosed-brace-in-kani-scan: {}",
+            "unclosed-delimiter-in-kani-scan: {}",
             entry_path.display()
         ));
     }
 
+    Ok(())
+}
+
+/// Reject any Kani proof harnesses or unsupported Kani attributes in Rust source files located
+/// outside a crate's governed `src/` root (such as `tests/`, `benches/`, `examples/`, or
+/// crate-root `build.rs`), failing closed on symlinks, non-UTF-8 names, and unsupported entries.
+fn reject_kani_harnesses_outside_src(dir: &Path, skip_src_dir: bool) -> Result<(), String> {
+    for entry_res in fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
+        let entry = entry_res.map_err(|e| format!("crate entry: {e}"))?;
+        let entry_path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("file_type {}: {e}", entry_path.display()))?;
+        if file_type.is_symlink() {
+            return Err(format!(
+                "symlink-in-kani-harness-scan: {}",
+                entry_path.display()
+            ));
+        }
+        let raw_name = entry.file_name();
+        let name = validate_kani_scan_os_name(&raw_name, &entry_path)?;
+        if file_type.is_dir() {
+            if skip_src_dir && name == "src" {
+                continue;
+            }
+            reject_kani_harnesses_outside_src(&entry_path, false)?;
+            continue;
+        }
+        if !file_type.is_file() {
+            return Err(format!(
+                "unsupported-file-type-in-kani-harness-scan: {}",
+                entry_path.display()
+            ));
+        }
+        if !name.ends_with(".rs") {
+            continue;
+        }
+        let content =
+            fs::read_to_string(&entry_path).map_err(|e| format!("read {entry_path:?}: {e}"))?;
+        let mut outside = std::collections::BTreeSet::new();
+        extract_kani_harnesses_from_source(&content, &entry_path, "outside_src", &mut outside)?;
+        if !outside.is_empty() {
+            return Err(format!(
+                "unsupported-kani-proof-outside-crate-src: {} ({outside:?})",
+                entry_path.display()
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -2399,6 +2510,7 @@ fn kani_harness_inventory_matches_ci_gates_toml() -> Result<(), String> {
             ));
         }
         collect_kani_harnesses_under(&src_dir, &crate_ident, true, &mut discovered)?;
+        reject_kani_harnesses_outside_src(&crate_dir, true)?;
     }
 
     if declared != discovered {
@@ -2791,6 +2903,56 @@ mod r#raw_mod {
             "extern crate kani as k;\n",
             "unsupported-kani-import-in-kani-scan",
         ),
+        (
+            "macro-meta-attr-def",
+            "macro_rules! h { ($a:meta) => { #[$a] fn x() {} } }\n",
+            "unsupported-macro-metavariable-attribute-in-kani-scan",
+        ),
+        (
+            "macro-meta-inner-attr-def",
+            "macro_rules! h { ($a:meta) => { #![$a] } }\n",
+            "unsupported-macro-metavariable-attribute-in-kani-scan",
+        ),
+        (
+            "macro-meta-cfg-attr-def",
+            "macro_rules! h { ($a:meta) => { #[cfg_attr(kani, $a)] fn x() {} } }\n",
+            "unsupported-macro-metavariable-attribute-in-kani-scan",
+        ),
+        (
+            "macro-meta-repetition-attr",
+            "macro_rules! h { ($($a:meta),*) => { #[$( $a ),*] fn x() {} } }\n",
+            "unsupported-macro-metavariable-attribute-in-kani-scan",
+        ),
+        (
+            "macro-forwarded-kani-proof-call",
+            "h!(kani::proof);\n",
+            "unsupported-macro-forwarded-kani-attribute",
+        ),
+        (
+            "macro-forwarded-abs-raw-kani-proof-call",
+            "h!(::r#kani :: r#proof);\n",
+            "unsupported-macro-forwarded-kani-attribute",
+        ),
+        (
+            "macro-forwarded-kani-proof-for-contract-call",
+            "h!(kani::proof_for_contract);\n",
+            "unsupported-macro-forwarded-kani-attribute",
+        ),
+        (
+            "macro-paren-delimited-proof",
+            "macro_rules! m ( () => ( #[kani::proof] fn x() {} ) );\n",
+            "unsupported-kani-proof-inside-non-module-block",
+        ),
+        (
+            "macro-invocation-wrapped-proof",
+            "wrap!(#[kani::proof] fn x() {});\n",
+            "unsupported-kani-proof-inside-non-module-block",
+        ),
+        (
+            "macro-bracket-invocation-wrapped-proof",
+            "wrap![#[kani::proof] fn x() {}];\n",
+            "unsupported-kani-proof-inside-non-module-block",
+        ),
     ] {
         let mut out = BTreeSet::new();
         let Err(err) =
@@ -2802,6 +2964,25 @@ mod r#raw_mod {
             err.contains(expected_tag),
             "case `{case_name}` returned unexpected error: {err} (expected `{expected_tag}`)"
         );
+    }
+
+    // Reject Kani proof harnesses placed outside a crate's governed `src/` root (e.g. `tests/`).
+    {
+        let tests_dir = tmp.join("tests");
+        fs::create_dir_all(&tests_dir).map_err(|e| e.to_string())?;
+        fs::write(
+            tests_dir.join("integration.rs"),
+            "#[kani::proof]\nfn stray_test_proof() {}\n",
+        )
+        .map_err(|e| e.to_string())?;
+        let Err(err) = reject_kani_harnesses_outside_src(&tmp, true) else {
+            return Err("expected #[kani::proof] under tests/ to fail closed".to_owned());
+        };
+        assert!(
+            err.contains("unsupported-kani-proof-outside-crate-src"),
+            "unexpected outside-src error: {err}"
+        );
+        fs::remove_dir_all(&tests_dir).map_err(|e| e.to_string())?;
     }
 
     // Reject src/bin/ directory layout at crate root.
