@@ -3182,6 +3182,8 @@ fn parse_pr_metadata_neutrality_contract(
     })
 }
 
+const CUSTODY_SEAL_GATE_PRECONDITION: &str = "locked-toolchain-and-offline-metadata-cache";
+
 pub(super) fn parse_custody_seal_gate_contract(
     gates_toml: &str,
 ) -> Result<CustodySealGateContract, String> {
@@ -3249,6 +3251,12 @@ pub(super) fn parse_custody_seal_gate_contract(
     .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
     .ok_or_else(|| "missing-custody-seal-gate-binding".to_owned())?;
     validate_neutral_working_directory(&neutral_dir, "invalid-custody-seal-gate-contract")?;
+    let precondition = extract_toml_string(gates_toml, "gates.custody_seal_gate", "precondition")
+        .map_err(|_| "invalid-custody-seal-gate-contract".to_owned())?
+        .ok_or_else(|| "missing-custody-seal-gate-binding".to_owned())?;
+    if precondition != CUSTODY_SEAL_GATE_PRECONDITION {
+        return Err("invalid-custody-seal-gate-contract".to_owned());
+    }
     Ok(CustodySealGateContract {
         status_context,
         executor_job,
@@ -3705,6 +3713,7 @@ binary_placeholder = \"${xtask_bin}\"
 workspace_placeholder = \"${GITHUB_WORKSPACE}\"
 command = [\"${xtask_bin}\", \"policy-check\", \"--root\", \"${GITHUB_WORKSPACE}\"]
 neutral_working_directory = \"/tmp\"
+precondition = \"locked-toolchain-and-offline-metadata-cache\"
 ";
 
     const SAMPLE_VALID_TREE_BUILD_SCRIPT: &str = "\
@@ -6267,6 +6276,34 @@ jobs:
                 ),
                 "invalid-custody-seal-gate-contract",
             ),
+            (
+                mutate_custody(
+                    "precondition = \"locked-toolchain-and-offline-metadata-cache\"\n",
+                    "",
+                ),
+                "missing-custody-seal-gate-binding",
+            ),
+            (
+                mutate_custody(
+                    "precondition = \"locked-toolchain-and-offline-metadata-cache\"",
+                    "precondition = 42",
+                ),
+                "invalid-custody-seal-gate-contract",
+            ),
+            (
+                mutate_custody(
+                    "precondition = \"locked-toolchain-and-offline-metadata-cache\"",
+                    "precondition = \"none\"",
+                ),
+                "invalid-custody-seal-gate-contract",
+            ),
+            (
+                mutate_custody(
+                    "precondition = \"locked-toolchain-and-offline-metadata-cache\"",
+                    "precondition = \"locked-toolchain-and-kani-verifier-provisioned\"",
+                ),
+                "invalid-custody-seal-gate-contract",
+            ),
         ] {
             assert_eq!(
                 validate_ci_workflow_bindings(&mutated, valid_ci, valid_meta),
@@ -7372,6 +7409,7 @@ binary_placeholder = \"${xtask_bin}\"
 workspace_placeholder = \"${GITHUB_WORKSPACE}\"
 command = [\"${xtask_bin}\", \"policy-check\", \"--root\", \"${GITHUB_WORKSPACE}\"]
 neutral_working_directory = \"/tmp\"
+precondition = \"locked-toolchain-and-offline-metadata-cache\"
 ";
         let valid_scheduled = "\
 name: Scheduled Advisory Checks
