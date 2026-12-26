@@ -48,6 +48,15 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     exception scope coverage in `cargo xtask policy-check`.
 
 ### Changed
+- **Custody-seal scanner external macro trust boundary (`xtask`, `ci/gates.toml`, `CONTRIBUTING.md`, `docs/decisions/0006-quality-proofs.md`):**
+  Added explicit `[gates.custody_seal_gate].allowed_external_macro_providers` governance so
+  `cargo xtask policy-check` traverses every direct and transitive external dependency reachable
+  from workspace members under `--all-features`, distinguishes reviewed external macro providers
+  from ordinary non-macro dependencies, fails closed on unreviewed external `proc-macro` targets,
+  `#[macro_export]`, Macros 2.0 `macro`, `include!`, `${...}`, `$m!`, unsupported editions, or
+  uninspected target kinds, and documented the exact inspected workspace boundary, reviewed
+  external macro trust boundary, and uninspected channels in `CONTRIBUTING.md` and
+  `docs/decisions/0006-quality-proofs.md`.
 - **Trust-anchor subject and log-line codec refactoring (`munio-trust-anchor`):** Refactored
   production subject and line codecs in `crates/munio-trust-anchor/src/codec.rs` to route
   checkpoint/rollover encoding through exact-sized `SliceByteSink` and stack-buffered

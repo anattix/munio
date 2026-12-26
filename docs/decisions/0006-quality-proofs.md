@@ -315,6 +315,22 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
   non-file/non-directory entries, non-`NotFound` metadata errors, `src/bin/` layouts, and
   `#[path]` / `#![path]` / `#[cfg_attr(..., path = ...)]` directives. No per-harness timeout,
   memory ceiling, solver, or proof assertion is relaxed.
+- **2026-12-26 (Custody-Seal External Macro Provider Trust Boundary):** Governed external
+  registry/git macro dependencies explicitly under `[gates.custody_seal_gate]` in `ci/gates.toml`
+  via `allowed_external_macro_providers` and enforced the boundary across both default-feature and
+  `--all-features` full-resolution `cargo metadata` graphs in `xtask/src/policy/custody_seal.rs`
+  and `xtask/src/policy/mod.rs`. Every external package transitively reachable from workspace
+  members must either be explicitly reviewed and listed in `allowed_external_macro_providers`
+  (explicitly recorded as a trusted provider whose macro expansion is outside lexical scanner
+  visibility) or verified fail-closed to be an ordinary non-macro dependency (no `proc-macro`
+  target, supported Edition 2018/2021/2024, library targets confined inside the package directory,
+  and scanned library `.rs` sources free of `macro_export`, Macros 2.0 `macro` items, `include`,
+  `${...}` metavariable expressions, `$name!` invocations, and escaping/non-literal
+  `#[path = ...]`). Any unreviewed direct or transitive external macro provider fails policy with
+  `unreviewed-custody-seal-external-macro-provider`. Existing workspace source-inclusion,
+  `build.rs`, `proc-macro`, glob-import, `#[path = ...]`, and declarative macro fragment-specifier
+  (`literal`, `lifetime`, `expr`, `expr_2021`) controls remain unchanged and are documented in
+  `CONTRIBUTING.md` and `custody_seal.rs` rustdoc.
 
 ## Alternatives Considered
 

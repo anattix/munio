@@ -35,7 +35,34 @@ Thank you for your interest in Munio. All contributions are licensed under `Apac
        `ci/cargo-baseline.toml`, pinned pre-Cargo verifier assets
        (`ci/scripts/verify-cargo-config.py` and `.github/actions/verify-cargo-config/action.yml`),
        feature graphs, unsafe-boundary rules, CI workflow bindings, ruleset declarations
-       (including code-owner review), and source-usage invariants.
+       (including code-owner review), and custody-seal source-usage invariants:
+       - **Inspected workspace boundary:** Every non-allowlisted workspace member (outside
+         `munio-contracts` and `[gates.custody_seal_gate].allowed_crates`) must use Edition 2021
+         or 2024 and is lexically scanned across all `.rs` files in the package directory. The
+         scanner rejects unquoted references to `ASSERTED_SEAL` / `seal_with_assertion`,
+         standalone `include` identifiers, `custom-build` / `proc-macro` targets, glob imports
+         other than private `use super::*;`, out-of-package or dynamic `#[path = ...]`
+         redirections, attribute-position `$` metavariables, `${...}` metavariable expressions,
+         dynamic `$name!` macro invocations, and declarative macro fragment specifiers outside
+         non-raw `literal`, `lifetime`, `expr`, and `expr_2021` (other fragment kinds such as
+         `ident`, `path`, `tt`, `meta`, `item`, `ty`, `pat`, `pat_param`, `stmt`, `block`, and
+         `vis` fail closed).
+       - **External macro provider trust boundary:** Every external registry/git dependency
+         transitively reachable from workspace members under default features or `--all-features`
+         is either explicitly reviewed and listed in
+         `[gates.custody_seal_gate].allowed_external_macro_providers` (trusted uninspected macro
+         providers whose macro expansions are outside the lexical scanner boundary) or
+         verified to be an ordinary non-macro dependency (no `proc-macro` target, Edition
+         2018/2021/2024, library targets inside the package directory, and scanned library `.rs`
+         sources free of `macro_export`, Macros 2.0 `macro` keywords, `include`, `${...}`,
+         `$name!`, and escaping or non-literal `#[path = ...]`). Unreviewed external procedural
+         or declarative macro providers fail closed with
+         `unreviewed-custody-seal-external-macro-provider`.
+       - **Intentionally outside the lexical scanner boundary:** Comments and string/char
+         literals (including rustdoc fenced doctests and `include_str!` documentation files),
+         rustdoc flag channels (`RUSTDOCFLAGS` / `rustdocflags`), and the macro expansion output
+         of reviewed providers explicitly listed in
+         `[gates.custody_seal_gate].allowed_external_macro_providers`.
      - Permits reviewed local developer tooling in `$CARGO_HOME/config.toml` (mirror registries,
        `sccache`, linkers, target runners, `[net]`, and `[term]`) while failing closed on
        graph-mutating ambient overrides (`CARGO_PATHS`, `CARGO_PATCH_*`, `CARGO_UNSTABLE_*`,
