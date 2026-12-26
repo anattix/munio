@@ -22,6 +22,7 @@ use crate::identity::{
     validate_printable_bounded,
 };
 use crate::safety::ManagementPath;
+use crate::verifier::{InventoryVerifierContext, VerifierContextId};
 
 /// Maximum software items permitted in a single [`InventorySnapshot`].
 pub const MAX_SOFTWARE_ITEMS: usize = 4096;
@@ -614,7 +615,7 @@ impl InventorySnapshot {
 ///
 /// Implementations are trusted composition-root ports selected once during application
 /// construction and MUST NOT be caller-selectable across untrusted boundaries.
-pub trait SnapshotAuthenticator {
+pub trait SnapshotAuthenticator: Send + Sync {
     /// Verify transport identity or cryptographic signature binding `snapshot` to
     /// `auth_evidence_ref`.
     ///
@@ -650,13 +651,15 @@ pub struct AuthenticatedSnapshot {
     snapshot: InventorySnapshot,
     auth_evidence_ref: String,
     authenticated_at_unix: u64,
+    verifier_context_id: VerifierContextId,
 }
 
 impl AuthenticatedSnapshot {
-    /// Authenticate and validate `snapshot` against a trusted `now_unix` clock reading, returning
-    /// an [`AuthenticatedSnapshot`] proof only when `auth` is [`SnapshotAuthStatus::Verified`],
-    /// `snapshot.validate_at(now_unix)` succeeds (including forward clock-skew checks), and
-    /// `authenticator.authenticate_snapshot(&snapshot, &auth_evidence_ref)` succeeds.
+    /// Authenticate and validate `snapshot` against a trusted `now_unix` clock reading using
+    /// `verifiers`, returning an [`AuthenticatedSnapshot`] proof only when `auth` is
+    /// [`SnapshotAuthStatus::Verified`], `snapshot.validate_at(now_unix)` succeeds (including
+    /// forward clock-skew checks), and `verifiers`'s [`SnapshotAuthenticator`] accepts the
+    /// snapshot.
     ///
     /// # Clock Trust Contract
     ///
@@ -668,13 +671,13 @@ impl AuthenticatedSnapshot {
     /// # Errors
     ///
     /// Returns [`InventoryError::UnauthenticatedIngest`] if `auth` is
-    /// [`SnapshotAuthStatus::Unauthenticated`] or `authenticator` rejects the snapshot, or
-    /// [`InventoryError`] if `auth_evidence_ref` or `snapshot` fails validation or clock-skew
-    /// checks.
+    /// [`SnapshotAuthStatus::Unauthenticated`] or `verifiers`'s authenticator rejects the
+    /// snapshot, or [`InventoryError`] if `auth_evidence_ref` or `snapshot` fails validation or
+    /// clock-skew checks.
     pub fn authenticate_at(
         snapshot: InventorySnapshot,
         auth: SnapshotAuthStatus,
-        authenticator: &dyn SnapshotAuthenticator,
+        verifiers: &InventoryVerifierContext,
         now_unix: u64,
     ) -> Result<Self, InventoryError> {
         let auth_evidence_ref = match auth {
@@ -685,12 +688,20 @@ impl AuthenticatedSnapshot {
         };
         validate_canonical_token(&auth_evidence_ref, "snapshot.auth_evidence_ref")?;
         snapshot.validate_at(now_unix)?;
-        authenticator.authenticate_snapshot(&snapshot, &auth_evidence_ref)?;
+        verifiers
+            .snapshot_authenticator()
+            .authenticate_snapshot(&snapshot, &auth_evidence_ref)?;
         Ok(Self {
             snapshot,
             auth_evidence_ref,
             authenticated_at_unix: now_unix,
+            verifier_context_id: verifiers.id(),
         })
+    }
+
+    #[must_use]
+    pub(crate) const fn verifier_context_id(&self) -> VerifierContextId {
+        self.verifier_context_id
     }
 
     /// Borrow the authenticated [`InventorySnapshot`].

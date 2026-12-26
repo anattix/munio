@@ -15,6 +15,7 @@ use munio_kernel::device_safety::{
 
 use crate::error::InventoryError;
 use crate::identity::{AssetId, validate_canonical_token, validate_printable_bounded};
+use crate::verifier::{InventoryVerifierContext, VerifierContextId};
 
 /// Domain-separation prefix for canonical MCJ-1 [`DeviceSafetyProfile`] SHA-256 digests.
 pub const DOMAIN_SAFETY_PROFILE_SHA256: &[u8] = b"munio:inventory:safety-profile:mcj1:sha256:v1\0";
@@ -624,7 +625,7 @@ pub(crate) const fn adjudication_window_valid(
 ///
 /// Implementations are trusted composition-root ports selected once during application
 /// construction and MUST NOT be caller-selectable across untrusted boundaries.
-pub trait SafetyProfileAdjudicationVerifier {
+pub trait SafetyProfileAdjudicationVerifier: Send + Sync {
     /// Verify the cryptographic signature or authenticated approval binding for `adjudication`
     /// referenced by `auth_evidence_ref`.
     ///
@@ -686,13 +687,14 @@ pub struct SafetyProfileAdjudication {
 pub struct VerifiedSafetyProfileAdjudication {
     adjudication: SafetyProfileAdjudication,
     auth_evidence_ref: String,
+    verifier_context_id: VerifierContextId,
 }
 
 impl VerifiedSafetyProfileAdjudication {
-    /// Verify `adjudication` via `verifier`, returning a move-only
+    /// Verify `adjudication` via `verifiers`, returning a move-only
     /// [`VerifiedSafetyProfileAdjudication`] proof only when `auth_evidence_ref` and `approval_id`
-    /// are canonical tokens, revision/digest pairing and TTL bounds hold, and
-    /// `verifier.verify_safety_profile_adjudication(&adjudication, &auth_evidence_ref)` succeeds.
+    /// are canonical tokens, revision/digest pairing and TTL bounds hold, and `verifiers`'s
+    /// [`SafetyProfileAdjudicationVerifier`] accepts the adjudication.
     ///
     /// # Errors
     ///
@@ -702,7 +704,7 @@ impl VerifiedSafetyProfileAdjudication {
     pub fn verify(
         adjudication: SafetyProfileAdjudication,
         auth_evidence_ref: impl Into<String>,
-        verifier: &dyn SafetyProfileAdjudicationVerifier,
+        verifiers: &InventoryVerifierContext,
     ) -> Result<Self, InventoryError> {
         let auth_evidence_ref = auth_evidence_ref.into();
         validate_canonical_token(
@@ -742,11 +744,19 @@ impl VerifiedSafetyProfileAdjudication {
                 "safety profile adjudication approver must differ from requested_by",
             ));
         }
-        verifier.verify_safety_profile_adjudication(&adjudication, &auth_evidence_ref)?;
+        verifiers
+            .safety_profile_adjudication_verifier()
+            .verify_safety_profile_adjudication(&adjudication, &auth_evidence_ref)?;
         Ok(Self {
             adjudication,
             auth_evidence_ref,
+            verifier_context_id: verifiers.id(),
         })
+    }
+
+    #[must_use]
+    pub(crate) const fn verifier_context_id(&self) -> VerifierContextId {
+        self.verifier_context_id
     }
 
     /// Borrow the verified [`SafetyProfileAdjudication`].
@@ -769,7 +779,7 @@ impl VerifiedSafetyProfileAdjudication {
 ///
 /// Implementations are trusted composition-root ports selected once during application
 /// construction and MUST NOT be caller-selectable across untrusted boundaries.
-pub trait TenantSafetyAuthorityAdjudicationVerifier {
+pub trait TenantSafetyAuthorityAdjudicationVerifier: Send + Sync {
     /// Verify the cryptographic signature or authenticated approval binding for `adjudication`
     /// referenced by `auth_evidence_ref`.
     ///
@@ -816,10 +826,11 @@ pub struct TenantSafetyAuthorityAdjudication {
 pub struct VerifiedTenantSafetyAuthorityAdjudication {
     adjudication: TenantSafetyAuthorityAdjudication,
     auth_evidence_ref: String,
+    verifier_context_id: VerifierContextId,
 }
 
 impl VerifiedTenantSafetyAuthorityAdjudication {
-    /// Verify `adjudication` via `verifier`, returning a move-only
+    /// Verify `adjudication` via `verifiers`, returning a move-only
     /// [`VerifiedTenantSafetyAuthorityAdjudication`] proof.
     ///
     /// # Errors
@@ -830,7 +841,7 @@ impl VerifiedTenantSafetyAuthorityAdjudication {
     pub fn verify(
         adjudication: TenantSafetyAuthorityAdjudication,
         auth_evidence_ref: impl Into<String>,
-        verifier: &dyn TenantSafetyAuthorityAdjudicationVerifier,
+        verifiers: &InventoryVerifierContext,
     ) -> Result<Self, InventoryError> {
         let auth_evidence_ref = auth_evidence_ref.into();
         validate_canonical_token(
@@ -862,11 +873,19 @@ impl VerifiedTenantSafetyAuthorityAdjudication {
                 "tenant safety authority adjudication approver must differ from requested_by",
             ));
         }
-        verifier.verify_tenant_safety_authority_adjudication(&adjudication, &auth_evidence_ref)?;
+        verifiers
+            .tenant_safety_authority_adjudication_verifier()
+            .verify_tenant_safety_authority_adjudication(&adjudication, &auth_evidence_ref)?;
         Ok(Self {
             adjudication,
             auth_evidence_ref,
+            verifier_context_id: verifiers.id(),
         })
+    }
+
+    #[must_use]
+    pub(crate) const fn verifier_context_id(&self) -> VerifierContextId {
+        self.verifier_context_id
     }
 
     /// Borrow the verified [`TenantSafetyAuthorityAdjudication`].
@@ -889,7 +908,7 @@ impl VerifiedTenantSafetyAuthorityAdjudication {
 ///
 /// Implementations are trusted composition-root ports selected once during application
 /// construction and MUST NOT be caller-selectable across untrusted boundaries.
-pub trait QuarantineClearanceAdjudicationVerifier {
+pub trait QuarantineClearanceAdjudicationVerifier: Send + Sync {
     /// Verify the cryptographic signature or authenticated approval binding for `adjudication`
     /// referenced by `auth_evidence_ref`.
     ///
@@ -940,10 +959,11 @@ pub struct QuarantineClearanceAdjudication {
 pub struct VerifiedQuarantineClearanceAdjudication {
     adjudication: QuarantineClearanceAdjudication,
     auth_evidence_ref: String,
+    verifier_context_id: VerifierContextId,
 }
 
 impl VerifiedQuarantineClearanceAdjudication {
-    /// Verify `adjudication` via `verifier`, returning a move-only
+    /// Verify `adjudication` via `verifiers`, returning a move-only
     /// [`VerifiedQuarantineClearanceAdjudication`] proof.
     ///
     /// # Errors
@@ -954,7 +974,7 @@ impl VerifiedQuarantineClearanceAdjudication {
     pub fn verify(
         adjudication: QuarantineClearanceAdjudication,
         auth_evidence_ref: impl Into<String>,
-        verifier: &dyn QuarantineClearanceAdjudicationVerifier,
+        verifiers: &InventoryVerifierContext,
     ) -> Result<Self, InventoryError> {
         let auth_evidence_ref = auth_evidence_ref.into();
         validate_canonical_token(
@@ -986,11 +1006,19 @@ impl VerifiedQuarantineClearanceAdjudication {
                 "quarantine clearance adjudication approver must differ from requested_by",
             ));
         }
-        verifier.verify_quarantine_clearance_adjudication(&adjudication, &auth_evidence_ref)?;
+        verifiers
+            .quarantine_clearance_adjudication_verifier()
+            .verify_quarantine_clearance_adjudication(&adjudication, &auth_evidence_ref)?;
         Ok(Self {
             adjudication,
             auth_evidence_ref,
+            verifier_context_id: verifiers.id(),
         })
+    }
+
+    #[must_use]
+    pub(crate) const fn verifier_context_id(&self) -> VerifierContextId {
+        self.verifier_context_id
     }
 
     /// Borrow the verified [`QuarantineClearanceAdjudication`].
@@ -1013,7 +1041,7 @@ impl VerifiedQuarantineClearanceAdjudication {
 ///
 /// Implementations are trusted composition-root ports selected once during application
 /// construction and MUST NOT be caller-selectable across untrusted boundaries.
-pub trait MergeAdjudicationVerifier {
+pub trait MergeAdjudicationVerifier: Send + Sync {
     /// Verify the cryptographic signature or authenticated approval binding for `adjudication`
     /// referenced by `auth_evidence_ref`.
     ///
@@ -1069,10 +1097,11 @@ pub struct MergeAdjudication {
 pub struct VerifiedMergeAdjudication {
     adjudication: MergeAdjudication,
     auth_evidence_ref: String,
+    verifier_context_id: VerifierContextId,
 }
 
 impl VerifiedMergeAdjudication {
-    /// Verify `adjudication` via `verifier`, returning a move-only [`VerifiedMergeAdjudication`]
+    /// Verify `adjudication` via `verifiers`, returning a move-only [`VerifiedMergeAdjudication`]
     /// proof.
     ///
     /// # Errors
@@ -1083,7 +1112,7 @@ impl VerifiedMergeAdjudication {
     pub fn verify(
         adjudication: MergeAdjudication,
         auth_evidence_ref: impl Into<String>,
-        verifier: &dyn MergeAdjudicationVerifier,
+        verifiers: &InventoryVerifierContext,
     ) -> Result<Self, InventoryError> {
         let auth_evidence_ref = auth_evidence_ref.into();
         validate_canonical_token(&auth_evidence_ref, "merge_adjudication.auth_evidence_ref")?;
@@ -1124,11 +1153,19 @@ impl VerifiedMergeAdjudication {
                 "merge adjudication approver must differ from requested_by",
             ));
         }
-        verifier.verify_merge_adjudication(&adjudication, &auth_evidence_ref)?;
+        verifiers
+            .merge_adjudication_verifier()
+            .verify_merge_adjudication(&adjudication, &auth_evidence_ref)?;
         Ok(Self {
             adjudication,
             auth_evidence_ref,
+            verifier_context_id: verifiers.id(),
         })
+    }
+
+    #[must_use]
+    pub(crate) const fn verifier_context_id(&self) -> VerifierContextId {
+        self.verifier_context_id
     }
 
     /// Borrow the verified [`MergeAdjudication`].
@@ -1152,7 +1189,7 @@ impl VerifiedMergeAdjudication {
 ///
 /// Implementations are trusted composition-root ports selected once during application
 /// construction and MUST NOT be caller-selectable across untrusted boundaries.
-pub trait SafetyAssertionClearanceAdjudicationVerifier {
+pub trait SafetyAssertionClearanceAdjudicationVerifier: Send + Sync {
     /// Verify the cryptographic signature or authenticated approval binding for `adjudication`
     /// referenced by `auth_evidence_ref`.
     ///
@@ -1212,10 +1249,11 @@ pub struct SafetyAssertionClearanceAdjudication {
 pub struct VerifiedSafetyAssertionClearanceAdjudication {
     adjudication: SafetyAssertionClearanceAdjudication,
     auth_evidence_ref: String,
+    verifier_context_id: VerifierContextId,
 }
 
 impl VerifiedSafetyAssertionClearanceAdjudication {
-    /// Verify `adjudication` via `verifier`, returning a move-only
+    /// Verify `adjudication` via `verifiers`, returning a move-only
     /// [`VerifiedSafetyAssertionClearanceAdjudication`] proof.
     ///
     /// # Errors
@@ -1226,7 +1264,7 @@ impl VerifiedSafetyAssertionClearanceAdjudication {
     pub fn verify(
         adjudication: SafetyAssertionClearanceAdjudication,
         auth_evidence_ref: impl Into<String>,
-        verifier: &dyn SafetyAssertionClearanceAdjudicationVerifier,
+        verifiers: &InventoryVerifierContext,
     ) -> Result<Self, InventoryError> {
         let auth_evidence_ref = auth_evidence_ref.into();
         validate_canonical_token(
@@ -1269,12 +1307,19 @@ impl VerifiedSafetyAssertionClearanceAdjudication {
                 "safety assertion clearance adjudication approver must differ from requested_by",
             ));
         }
-        verifier
+        verifiers
+            .safety_assertion_clearance_adjudication_verifier()
             .verify_safety_assertion_clearance_adjudication(&adjudication, &auth_evidence_ref)?;
         Ok(Self {
             adjudication,
             auth_evidence_ref,
+            verifier_context_id: verifiers.id(),
         })
+    }
+
+    #[must_use]
+    pub(crate) const fn verifier_context_id(&self) -> VerifierContextId {
+        self.verifier_context_id
     }
 
     /// Borrow the verified [`SafetyAssertionClearanceAdjudication`].
@@ -1316,7 +1361,7 @@ fn validate_bounded_window(
 ///
 /// Implementations are trusted composition-root ports selected once during application
 /// construction and MUST NOT be caller-selectable across untrusted boundaries.
-pub trait SafetyRequesterAuthenticator {
+pub trait SafetyRequesterAuthenticator: Send + Sync {
     /// Verify that `principal` is authenticated within `tenant_id` under the cryptographic proof
     /// referenced by `auth_evidence_ref`.
     ///
@@ -1345,10 +1390,11 @@ pub struct AuthenticatedRequester {
     tenant_id: TenantId,
     principal: PrincipalId,
     auth_evidence_ref: String,
+    verifier_context_id: VerifierContextId,
 }
 
 impl AuthenticatedRequester {
-    /// Authenticate `principal` within `tenant_id` via `authenticator`, returning an
+    /// Authenticate `principal` within `tenant_id` via `verifiers`, returning an
     /// [`AuthenticatedRequester`] witness only when structural validation and cryptographic
     /// verification succeed.
     ///
@@ -1360,19 +1406,27 @@ impl AuthenticatedRequester {
         tenant_id: TenantId,
         principal: PrincipalId,
         auth_evidence_ref: impl Into<String>,
-        authenticator: &dyn SafetyRequesterAuthenticator,
+        verifiers: &InventoryVerifierContext,
     ) -> Result<Self, InventoryError> {
         let auth_evidence_ref = auth_evidence_ref.into();
         validate_canonical_token(&auth_evidence_ref, "requester.auth_evidence_ref")?;
         if tenant_id.is_nil() {
             return Err(InventoryError::NilTenant);
         }
-        authenticator.authenticate_safety_requester(&tenant_id, &principal, &auth_evidence_ref)?;
+        verifiers
+            .safety_requester_authenticator()
+            .authenticate_safety_requester(&tenant_id, &principal, &auth_evidence_ref)?;
         Ok(Self {
             tenant_id,
             principal,
             auth_evidence_ref,
+            verifier_context_id: verifiers.id(),
         })
+    }
+
+    #[must_use]
+    pub(crate) const fn verifier_context_id(&self) -> VerifierContextId {
+        self.verifier_context_id
     }
 
     /// Borrow the authenticated owning tenant identifier.
@@ -1407,7 +1461,7 @@ impl AuthenticatedRequester {
 ///
 /// Implementations are trusted composition-root ports selected once during application
 /// construction and MUST NOT be caller-selectable across untrusted boundaries.
-pub trait SafetyGateAttestationVerifier {
+pub trait SafetyGateAttestationVerifier: Send + Sync {
     /// Verify the control-plane attestation proving execution gates passed for `attestation`.
     ///
     /// # Errors
@@ -1459,10 +1513,11 @@ pub struct ExecutionGateAttestation {
 pub struct VerifiedExecutionGates {
     attestation: ExecutionGateAttestation,
     auth_evidence_ref: String,
+    verifier_context_id: VerifierContextId,
 }
 
 impl VerifiedExecutionGates {
-    /// Verify `attestation` via `verifier`, returning a [`VerifiedExecutionGates`] witness.
+    /// Verify `attestation` via `verifiers`, returning a [`VerifiedExecutionGates`] witness.
     ///
     /// # Errors
     ///
@@ -1471,7 +1526,7 @@ impl VerifiedExecutionGates {
     pub fn verify(
         attestation: ExecutionGateAttestation,
         auth_evidence_ref: impl Into<String>,
-        verifier: &dyn SafetyGateAttestationVerifier,
+        verifiers: &InventoryVerifierContext,
     ) -> Result<Self, InventoryError> {
         let auth_evidence_ref = auth_evidence_ref.into();
         validate_canonical_token(&auth_evidence_ref, "execution_gates.auth_evidence_ref")?;
@@ -1485,11 +1540,19 @@ impl VerifiedExecutionGates {
             MAX_GATE_WITNESS_TTL_SECS,
             "execution_gates.expires_at_unix",
         )?;
-        verifier.verify_execution_gates(&attestation, &auth_evidence_ref)?;
+        verifiers
+            .safety_gate_verifier()
+            .verify_execution_gates(&attestation, &auth_evidence_ref)?;
         Ok(Self {
             attestation,
             auth_evidence_ref,
+            verifier_context_id: verifiers.id(),
         })
+    }
+
+    #[must_use]
+    pub(crate) const fn verifier_context_id(&self) -> VerifierContextId {
+        self.verifier_context_id
     }
 
     /// Borrow the verified [`ExecutionGateAttestation`].
@@ -1550,10 +1613,11 @@ pub struct RedundancyReservationAttestation {
 pub struct VerifiedRedundancyReservation {
     attestation: RedundancyReservationAttestation,
     auth_evidence_ref: String,
+    verifier_context_id: VerifierContextId,
 }
 
 impl VerifiedRedundancyReservation {
-    /// Verify `attestation` via `verifier`, returning a [`VerifiedRedundancyReservation`] witness.
+    /// Verify `attestation` via `verifiers`, returning a [`VerifiedRedundancyReservation`] witness.
     ///
     /// # Errors
     ///
@@ -1562,7 +1626,7 @@ impl VerifiedRedundancyReservation {
     pub fn verify(
         attestation: RedundancyReservationAttestation,
         auth_evidence_ref: impl Into<String>,
-        verifier: &dyn SafetyGateAttestationVerifier,
+        verifiers: &InventoryVerifierContext,
     ) -> Result<Self, InventoryError> {
         let auth_evidence_ref = auth_evidence_ref.into();
         validate_canonical_token(
@@ -1589,11 +1653,19 @@ impl VerifiedRedundancyReservation {
             MAX_GATE_WITNESS_TTL_SECS,
             "redundancy_reservation.expires_at_unix",
         )?;
-        verifier.verify_redundancy_reservation(&attestation, &auth_evidence_ref)?;
+        verifiers
+            .safety_gate_verifier()
+            .verify_redundancy_reservation(&attestation, &auth_evidence_ref)?;
         Ok(Self {
             attestation,
             auth_evidence_ref,
+            verifier_context_id: verifiers.id(),
         })
+    }
+
+    #[must_use]
+    pub(crate) const fn verifier_context_id(&self) -> VerifierContextId {
+        self.verifier_context_id
     }
 
     /// Borrow the verified [`RedundancyReservationAttestation`].
@@ -1635,7 +1707,7 @@ impl VerifiedRedundancyReservation {
 /// exclusively during trusted application construction and bound to the deployment's real
 /// cryptographic trust roots (for example ML-DSA-65 verification keys). Callers MUST NOT accept
 /// untrusted or test verifier implementations across network or API boundaries.
-pub trait SafetyAttestationVerifier {
+pub trait SafetyAttestationVerifier: Send + Sync {
     /// Verify the cryptographic signature or authenticated transport binding for `assertion`
     /// referenced by `auth_evidence_ref`.
     ///
@@ -1697,12 +1769,13 @@ pub struct SafetyAssertion {
 pub struct VerifiedSafetyAssertion {
     assertion: SafetyAssertion,
     auth_evidence_ref: String,
+    verifier_context_id: VerifierContextId,
 }
 
 impl VerifiedSafetyAssertion {
-    /// Verify `assertion` via `verifier`, returning a [`VerifiedSafetyAssertion`] proof only when
-    /// `auth_evidence_ref` is a canonical token, structural invariants hold, and
-    /// `verifier.verify_safety_assertion(&assertion, &auth_evidence_ref)` succeeds.
+    /// Verify `assertion` via `verifiers`, returning a [`VerifiedSafetyAssertion`] proof only when
+    /// `auth_evidence_ref` is a canonical token, structural invariants hold, and `verifiers`'s
+    /// [`SafetyAttestationVerifier`] accepts the assertion.
     ///
     /// # Errors
     ///
@@ -1712,7 +1785,7 @@ impl VerifiedSafetyAssertion {
     pub fn verify(
         assertion: SafetyAssertion,
         auth_evidence_ref: impl Into<String>,
-        verifier: &dyn SafetyAttestationVerifier,
+        verifiers: &InventoryVerifierContext,
     ) -> Result<Self, InventoryError> {
         let auth_evidence_ref = auth_evidence_ref.into();
         validate_canonical_token(&auth_evidence_ref, "safety_assertion.auth_evidence_ref")?;
@@ -1726,11 +1799,19 @@ impl VerifiedSafetyAssertion {
             MAX_SAFETY_ASSERTION_TTL_SECS,
             "safety_assertion.expires_at_unix",
         )?;
-        verifier.verify_safety_assertion(&assertion, &auth_evidence_ref)?;
+        verifiers
+            .safety_attestation_verifier()
+            .verify_safety_assertion(&assertion, &auth_evidence_ref)?;
         Ok(Self {
             assertion,
             auth_evidence_ref,
+            verifier_context_id: verifiers.id(),
         })
+    }
+
+    #[must_use]
+    pub(crate) const fn verifier_context_id(&self) -> VerifierContextId {
+        self.verifier_context_id
     }
 
     /// Borrow the verified [`SafetyAssertion`].
@@ -1814,13 +1895,13 @@ pub struct SafetyOverride {
 pub struct VerifiedSafetyOverride {
     override_grant: SafetyOverride,
     auth_evidence_ref: String,
+    verifier_context_id: VerifierContextId,
 }
 
 impl VerifiedSafetyOverride {
-    /// Verify `override_grant` via `verifier`, returning a move-only [`VerifiedSafetyOverride`]
+    /// Verify `override_grant` via `verifiers`, returning a move-only [`VerifiedSafetyOverride`]
     /// proof only when `auth_evidence_ref` and `override_id` are canonical tokens, structural and
-    /// TTL invariants hold, and `verifier.verify_safety_override(&override_grant,
-    /// &auth_evidence_ref)` succeeds.
+    /// TTL invariants hold, and `verifiers`'s [`SafetyAttestationVerifier`] accepts the override.
     ///
     /// # Errors
     ///
@@ -1830,7 +1911,7 @@ impl VerifiedSafetyOverride {
     pub fn verify(
         override_grant: SafetyOverride,
         auth_evidence_ref: impl Into<String>,
-        verifier: &dyn SafetyAttestationVerifier,
+        verifiers: &InventoryVerifierContext,
     ) -> Result<Self, InventoryError> {
         let auth_evidence_ref = auth_evidence_ref.into();
         validate_canonical_token(&auth_evidence_ref, "safety_override.auth_evidence_ref")?;
@@ -1846,11 +1927,19 @@ impl VerifiedSafetyOverride {
             "safety_override.expires_at_unix",
         )?;
         validate_printable_bounded(&override_grant.reason, "safety_override.reason")?;
-        verifier.verify_safety_override(&override_grant, &auth_evidence_ref)?;
+        verifiers
+            .safety_attestation_verifier()
+            .verify_safety_override(&override_grant, &auth_evidence_ref)?;
         Ok(Self {
             override_grant,
             auth_evidence_ref,
+            verifier_context_id: verifiers.id(),
         })
+    }
+
+    #[must_use]
+    pub(crate) const fn verifier_context_id(&self) -> VerifierContextId {
+        self.verifier_context_id
     }
 
     /// Borrow the verified [`SafetyOverride`].
@@ -1866,8 +1955,9 @@ impl VerifiedSafetyOverride {
     }
 
     /// Return `true` iff this verified override is approved by an authorized principal distinct
-    /// from both `requester` and every principal whose `Safe` assertion in `assertions` satisfies
-    /// [`SafetyProperty::ActiveUse`] or [`SafetyProperty::PatientInCare`], unexpired within
+    /// from `requester` and every principal whose `Safe` assertion in `assertions` satisfies
+    /// [`SafetyProperty::ActiveUse`] or [`SafetyProperty::PatientInCare`] (on either primary
+    /// accountable-owner channels or required additional sources), unexpired within
     /// [`MAX_OVERRIDE_TTL_SECS`], and bound to
     /// `(profile.tenant_id, profile.asset_id, requester, action_id, path)`.
     #[must_use]
@@ -1901,10 +1991,18 @@ impl VerifiedSafetyOverride {
             SafetyProperty::PatientInCare,
             now_unix,
         );
+        let (_additional_verified, additional_approver_distinct) = reconcile_additional_sources(
+            profile,
+            requester_principal,
+            approver,
+            assertions,
+            now_unix,
+        );
         override_is_valid_core(
             self.validation_facts(profile, requester_principal, action_id, path, now_unix),
             active_acc.approver_distinct_from_safe_issuers()
-                && patient_acc.approver_distinct_from_safe_issuers(),
+                && patient_acc.approver_distinct_from_safe_issuers()
+                && additional_approver_distinct,
         )
     }
 
@@ -1964,10 +2062,9 @@ pub struct SafetyEvaluationRequest<'a> {
     pub management_path: ManagementPath,
     /// Verified safety assertions supplied by the caller.
     ///
-    /// When calling [`evaluate_profile_safety`] directly, callers MUST pass the complete set of
-    /// known assertions (including all active vetoes). When calling
-    /// `InventoryRepository::evaluate_asset_safety`, these assertions are merged additively with
-    /// all persisted verified assertions stored for the asset.
+    /// During `InventoryRepository::evaluate_asset_safety`, these assertions are merged additively
+    /// with all persisted verified assertions stored for the asset (including all active `Unsafe`
+    /// and `Unknown` vetoes).
     pub assertions: &'a [VerifiedSafetyAssertion],
     /// Optional owned one-shot verified override relaxing passive-only default on classified
     /// passive-only assets.
@@ -1979,33 +2076,13 @@ pub struct SafetyEvaluationRequest<'a> {
     pub execution_gates: Option<&'a VerifiedExecutionGates>,
 }
 
-/// Reconcile verified safety assertions against `profile` at `trusted_now_unix` and evaluate the
-/// pure kernel safety gate.
+/// Crate-internal pure safety evaluator used by `InventoryRepository::evaluate_asset_safety`
+/// (which derives the clock internally, merges all persisted asset assertions including active
+/// vetoes, enforces verifier-context binding, and consumes single-use overrides atomically) and
+/// unit tests.
 ///
-/// # Preconditions
-///
-/// 1. Callers invoking this pure function directly MUST supply a trusted control-plane timestamp
-///    `trusted_now_unix`.
-/// 2. Callers invoking this pure function directly MUST supply the **complete** set of active
-///    [`VerifiedSafetyAssertion`] records for `(profile.tenant_id, profile.asset_id)`, including
-///    all active `Unsafe` and `Unknown` vetoes. Omitting an active veto from `request.assertions`
-///    would blind this pure evaluator; repository callers MUST prefer
-///    `InventoryRepository::evaluate_asset_safety`, which derives the clock internally, merges
-///    all persisted asset assertions automatically, and enforces single-use override consumption.
-///
-/// # Errors
-///
-/// Returns [`InventoryError::NilTenant`], [`InventoryError::TenantMismatch`], or
-/// [`InventoryError::InvalidField`] if the profile or request violates tenant/asset/action
-/// structural invariants.
-pub fn evaluate_profile_safety(
-    profile: &DeviceSafetyProfile,
-    request: &SafetyEvaluationRequest<'_>,
-    trusted_now_unix: u64,
-) -> Result<SafetyDecision, InventoryError> {
-    evaluate_profile_safety_with_assertions(profile, request, request.assertions, trusted_now_unix)
-}
-
+/// Restricted to `pub(crate)` so external callers cannot bypass repository-enforced persisted
+/// vetoes or single-use override consumption.
 pub(crate) fn evaluate_profile_safety_with_assertions(
     profile: &DeviceSafetyProfile,
     request: &SafetyEvaluationRequest<'_>,
@@ -2066,27 +2143,14 @@ pub(crate) fn evaluate_profile_safety_with_assertions(
         trusted_now_unix,
     );
 
-    let additional_sources_verified =
-        profile
-            .required_additional_sources
-            .iter()
-            .all(|(source_id, policy)| {
-                let mut acc = AdditionalSourceReconcileAcc::new();
-                for verified in assertions {
-                    let assertion = verified.assertion();
-                    acc = acc.observe(AdditionalSourceFact {
-                        source_matches: assertion.source_id == *source_id,
-                        property_permitted: policy
-                            .permitted_properties
-                            .contains(&assertion.property),
-                        fresh_and_verified: verified.is_fresh_for(profile, trusted_now_unix),
-                        issuer_authorized: policy.authorized_issuers.contains(&assertion.issuer),
-                        issuer_distinct_from_requester: &assertion.issuer != requester_principal,
-                        value: assertion.value,
-                    });
-                }
-                acc.is_verified()
-            });
+    let (additional_sources_verified, additional_sources_approver_distinct) =
+        reconcile_additional_sources(
+            profile,
+            requester_principal,
+            override_approver,
+            assertions,
+            trusted_now_unix,
+        );
 
     let override_facts = request.override_grant.as_ref().map(|grant| {
         grant.validation_facts(
@@ -2131,6 +2195,7 @@ pub(crate) fn evaluate_profile_safety_with_assertions(
         service_health_acc,
         redundancy_acc,
         additional_sources_verified,
+        additional_sources_approver_distinct,
         override_facts,
         redundancy_reservation_leaves_healthy_member,
         execution_gates_satisfied,
@@ -2148,6 +2213,7 @@ pub(crate) struct ProfileSafetyCoreInput {
     pub(crate) service_health_acc: PropertyReconcileAcc,
     pub(crate) redundancy_acc: PropertyReconcileAcc,
     pub(crate) additional_sources_verified: bool,
+    pub(crate) additional_sources_approver_distinct: bool,
     pub(crate) override_facts: Option<OverrideValidationFacts>,
     pub(crate) redundancy_reservation_leaves_healthy_member: bool,
     pub(crate) execution_gates_satisfied: bool,
@@ -2157,7 +2223,8 @@ pub(crate) struct ProfileSafetyCoreInput {
 pub(crate) const fn evaluate_profile_safety_core(input: ProfileSafetyCoreInput) -> SafetyDecision {
     let approver_distinct_from_safety_issuers =
         input.active_acc.approver_distinct_from_safe_issuers()
-            && input.patient_acc.approver_distinct_from_safe_issuers();
+            && input.patient_acc.approver_distinct_from_safe_issuers()
+            && input.additional_sources_approver_distinct;
     let (override_present, override_valid_and_in_scope) = match input.override_facts {
         Some(facts) => (
             true,
@@ -2313,6 +2380,8 @@ pub(crate) struct AdditionalSourceFact {
     pub(crate) fresh_and_verified: bool,
     pub(crate) issuer_authorized: bool,
     pub(crate) issuer_distinct_from_requester: bool,
+    pub(crate) property_requires_approver_separation: bool,
+    pub(crate) issuer_matches_override_approver: bool,
     pub(crate) value: SafetyValue,
 }
 
@@ -2320,6 +2389,7 @@ pub(crate) struct AdditionalSourceFact {
 struct AdditionalSourceReconcileAcc {
     saw_veto: bool,
     saw_authorized_safe: bool,
+    saw_safe_from_override_approver: bool,
 }
 
 impl AdditionalSourceReconcileAcc {
@@ -2327,6 +2397,7 @@ impl AdditionalSourceReconcileAcc {
         Self {
             saw_veto: false,
             saw_authorized_safe: false,
+            saw_safe_from_override_approver: false,
         }
     }
 
@@ -2337,7 +2408,13 @@ impl AdditionalSourceReconcileAcc {
         match fact.value {
             SafetyValue::Safe => {
                 if fact.issuer_authorized && fact.issuer_distinct_from_requester {
-                    self.saw_authorized_safe = true;
+                    if fact.property_requires_approver_separation
+                        && fact.issuer_matches_override_approver
+                    {
+                        self.saw_safe_from_override_approver = true;
+                    } else {
+                        self.saw_authorized_safe = true;
+                    }
                 }
             }
             SafetyValue::Unsafe | SafetyValue::Unknown => {
@@ -2350,6 +2427,44 @@ impl AdditionalSourceReconcileAcc {
     const fn is_verified(self) -> bool {
         !self.saw_veto && self.saw_authorized_safe
     }
+
+    const fn approver_distinct_from_safe_issuers(self) -> bool {
+        !self.saw_safe_from_override_approver
+    }
+}
+
+fn reconcile_additional_sources(
+    profile: &DeviceSafetyProfile,
+    requester: &PrincipalId,
+    override_approver: Option<&PrincipalId>,
+    assertions: &[VerifiedSafetyAssertion],
+    now_unix: u64,
+) -> (bool, bool) {
+    let mut all_verified = true;
+    let mut all_approver_distinct = true;
+    for (source_id, policy) in &profile.required_additional_sources {
+        let mut acc = AdditionalSourceReconcileAcc::new();
+        for verified in assertions {
+            let assertion = verified.assertion();
+            acc = acc.observe(AdditionalSourceFact {
+                source_matches: assertion.source_id == *source_id,
+                property_permitted: policy.permitted_properties.contains(&assertion.property),
+                fresh_and_verified: verified.is_fresh_for(profile, now_unix),
+                issuer_authorized: policy.authorized_issuers.contains(&assertion.issuer),
+                issuer_distinct_from_requester: &assertion.issuer != requester,
+                property_requires_approver_separation: matches!(
+                    assertion.property,
+                    SafetyProperty::ActiveUse | SafetyProperty::PatientInCare
+                ),
+                issuer_matches_override_approver: override_approver
+                    .is_some_and(|approver| &assertion.issuer == approver),
+                value: assertion.value,
+            });
+        }
+        all_verified &= acc.is_verified();
+        all_approver_distinct &= acc.approver_distinct_from_safe_issuers();
+    }
+    (all_verified, all_approver_distinct)
 }
 
 fn reconcile_property(
@@ -2414,14 +2529,16 @@ mod kani_proofs {
     }
 
     #[must_use]
-    fn reconcile_additional_source_facts(facts: &[AdditionalSourceFact]) -> bool {
+    fn reconcile_additional_source_acc(
+        facts: &[AdditionalSourceFact],
+    ) -> AdditionalSourceReconcileAcc {
         let mut acc = AdditionalSourceReconcileAcc::new();
         let mut idx = 0;
         while idx < facts.len() {
             acc = acc.observe(facts[idx]);
             idx += 1;
         }
-        acc.is_verified()
+        acc
     }
 
     fn any_safety_value() -> SafetyValue {
@@ -2458,6 +2575,8 @@ mod kani_proofs {
             fresh_and_verified: kani::any(),
             issuer_authorized: kani::any(),
             issuer_distinct_from_requester: kani::any(),
+            property_requires_approver_separation: kani::any(),
+            issuer_matches_override_approver: kani::any(),
             value: any_safety_value(),
         }
     }
@@ -2575,7 +2694,8 @@ mod kani_proofs {
             any_additional_source_fact(),
             any_additional_source_fact(),
         ];
-        let verified = reconcile_additional_source_facts(&facts);
+        let acc = reconcile_additional_source_acc(&facts);
+        let verified = acc.is_verified();
 
         let any_veto = facts.iter().any(|f| {
             f.source_matches
@@ -2583,19 +2703,51 @@ mod kani_proofs {
                 && f.fresh_and_verified
                 && matches!(f.value, SafetyValue::Unsafe | SafetyValue::Unknown)
         });
-        let any_authorized_safe = facts.iter().any(|f| {
+        let any_authorized_non_self_approved_safe = facts.iter().any(|f| {
             f.source_matches
                 && f.property_permitted
                 && f.fresh_and_verified
                 && f.issuer_authorized
                 && f.issuer_distinct_from_requester
+                && !(f.property_requires_approver_separation && f.issuer_matches_override_approver)
+                && f.value == SafetyValue::Safe
+        });
+        let any_approver_clinical_safe = facts.iter().any(|f| {
+            f.source_matches
+                && f.property_permitted
+                && f.fresh_and_verified
+                && f.issuer_authorized
+                && f.issuer_distinct_from_requester
+                && f.property_requires_approver_separation
+                && f.issuer_matches_override_approver
                 && f.value == SafetyValue::Safe
         });
 
-        assert_eq!(verified, !any_veto && any_authorized_safe);
+        assert_eq!(verified, !any_veto && any_authorized_non_self_approved_safe);
+        assert_eq!(
+            acc.approver_distinct_from_safe_issuers(),
+            !any_approver_clinical_safe
+        );
+        if any_approver_clinical_safe {
+            assert!(!acc.approver_distinct_from_safe_issuers());
+        }
         kani::cover!(verified);
         kani::cover!(!verified && any_veto);
         kani::cover!(!verified && !any_veto);
+        kani::cover!(!acc.approver_distinct_from_safe_issuers());
+        kani::cover!(
+            verified
+                && facts.iter().any(|f| {
+                    f.source_matches
+                        && f.property_permitted
+                        && f.fresh_and_verified
+                        && f.issuer_authorized
+                        && f.issuer_distinct_from_requester
+                        && !f.property_requires_approver_separation
+                        && f.issuer_matches_override_approver
+                        && f.value == SafetyValue::Safe
+                })
+        );
         kani::cover!(
             !verified
                 && facts
@@ -2652,7 +2804,9 @@ mod kani_proofs {
         let patient_acc = reconcile_property_acc(&patient_facts);
         let service_health_acc = reconcile_property_acc(&health_facts);
         let redundancy_acc = reconcile_property_acc(&redundancy_facts);
-        let additional_sources_verified = reconcile_additional_source_facts(&extra_facts);
+        let extra_acc = reconcile_additional_source_acc(&extra_facts);
+        let additional_sources_verified = extra_acc.is_verified();
+        let additional_sources_approver_distinct = extra_acc.approver_distinct_from_safe_issuers();
 
         let override_facts = OverrideValidationFacts {
             tenant_matches: kani::any(),
@@ -2679,6 +2833,7 @@ mod kani_proofs {
             service_health_acc,
             redundancy_acc,
             additional_sources_verified,
+            additional_sources_approver_distinct,
             override_facts: override_present.then_some(override_facts),
             redundancy_reservation_leaves_healthy_member: kani::any(),
             execution_gates_satisfied: kani::any(),
@@ -2695,6 +2850,7 @@ mod kani_proofs {
                 assert!(override_facts.approver_authorized);
                 assert!(active_acc.approver_distinct_from_safe_issuers());
                 assert!(patient_acc.approver_distinct_from_safe_issuers());
+                assert!(additional_sources_approver_distinct);
             }
         }
 
@@ -2736,7 +2892,9 @@ mod kani_proofs {
         let patient_acc = reconcile_property_acc(&patient_facts);
         let service_health_acc = reconcile_property_acc(&health_facts);
         let redundancy_acc = reconcile_property_acc(&redundancy_facts);
-        let additional_sources_verified = reconcile_additional_source_facts(&extra_facts);
+        let extra_acc = reconcile_additional_source_acc(&extra_facts);
+        let additional_sources_verified = extra_acc.is_verified();
+        let additional_sources_approver_distinct = extra_acc.approver_distinct_from_safe_issuers();
 
         let override_facts = OverrideValidationFacts {
             tenant_matches: kani::any(),
@@ -2762,6 +2920,7 @@ mod kani_proofs {
             service_health_acc,
             redundancy_acc,
             additional_sources_verified,
+            additional_sources_approver_distinct,
             override_facts: override_present.then_some(override_facts),
             redundancy_reservation_leaves_healthy_member,
             execution_gates_satisfied,
@@ -2788,7 +2947,8 @@ mod kani_proofs {
                         assert!(override_is_valid_core(
                             override_facts,
                             active_acc.approver_distinct_from_safe_issuers()
-                                && patient_acc.approver_distinct_from_safe_issuers(),
+                                && patient_acc.approver_distinct_from_safe_issuers()
+                                && additional_sources_approver_distinct,
                         ));
                     }
                 }

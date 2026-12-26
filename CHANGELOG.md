@@ -6,6 +6,10 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 ## [Unreleased]
 
 ### Added
+- **Composition-root verifier context (`munio-inventory`):** Added `InventoryVerifierContext`
+  and `InventoryVerifierContextBuilder` so all ten cryptographic authentication and attestation
+  verifier ports are wired once at trusted store construction with fail-closed defaults, stamping
+  every minted witness with a process-unique context identity.
 - **Support-profile release floor refresh (`munio-support-profiles`):** Registered current GA
   releases `ubuntu-26.04` (`SP-LNX-PKG-X64`/`SP-LNX-PKG-ARM64`), `windows-server-2025-vdi`
   (`SP-VDI-MS`), and `k8s-1.34` / `k8s-1.35` / `k8s-1.36` (`SP-K8S`) in
@@ -31,6 +35,21 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     exception scope coverage in `cargo xtask policy-check`.
 
 ### Changed
+- **Composition-root verifier binding & authenticated mutation actors (`munio-inventory`):**
+  - Updated `InMemoryInventoryStore` to verify witness context bindings fail-closed at every
+    witness-bearing admission boundary (rejecting foreign-context witnesses with
+    `InventoryError::UnauthenticatedIngest`) and removed `InMemoryInventoryStore::default()`.
+  - Replaced unverified `PrincipalId` actor fields on `AssetObservationRequest` with
+    `AuthenticatedRequester`, enforcing tenant-binding (`InventoryError::TenantMismatch`) and
+    bound verifier-context checks across asset correlation, registration, lifecycle
+    reconciliation, merge/split/quarantine adjudication, authority management, safety profiles,
+    and assertion clearance.
+  - Removed `evaluate_profile_safety` so callers must evaluate clinical/critical safety gates
+    through `InventoryRepository::evaluate_asset_safety` (which enforces one-shot override
+    consumption, retained veto precedence, and trusted clock checks), and extended
+    override-approver separation to additional required `ActiveUse` and `PatientInCare` sources
+    so an override approver cannot self-satisfy clinical safety sources for the override they
+    approve.
 - **Reverse-dependency-scoped pull-request mutation planning (`xtask`):**
   - Updated `xtask/src/mutants.rs` and `xtask/src/quality.rs` to resolve offline workspace-only
     (`cargo metadata --format-version 1 --no-deps --offline --locked`) reverse-dependency closures

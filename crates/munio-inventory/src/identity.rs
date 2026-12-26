@@ -7,6 +7,7 @@ use std::fmt;
 use munio_contracts::ids::{PrincipalId, TenantId, is_canonical_identifier};
 
 use crate::error::InventoryError;
+use crate::verifier::{InventoryVerifierContext, VerifierContextId};
 
 /// Maximum aliases permitted on a single asset.
 pub const MAX_ALIASES_PER_ASSET: usize = 64;
@@ -390,7 +391,7 @@ impl ExternalIdAlias {
 ///
 /// Implementations are trusted composition-root ports wired once during application construction.
 /// Untrusted callers MUST NOT be able to supply or select verifier implementations dynamically.
-pub trait AliasAttestationVerifier {
+pub trait AliasAttestationVerifier: Send + Sync {
     /// Verify the cryptographic enrolment proof or authenticated directory binding for `alias`
     /// within `tenant_id` referenced by `auth_evidence_ref`.
     ///
@@ -450,21 +451,22 @@ pub struct VerifiedExternalIdAlias {
     tenant_id: TenantId,
     alias: ExternalIdAlias,
     auth_evidence_ref: Option<String>,
+    verifier_context_id: Option<VerifierContextId>,
 }
 
 impl VerifiedExternalIdAlias {
     /// Cryptographically verify an [`AliasAuthority::AuthoritativeEnrolled`] alias through
-    /// `verifier` and bind it to `tenant_id`.
+    /// `verifiers` and bind it to `tenant_id` and `verifiers`'s context identity.
     ///
     /// # Errors
     ///
     /// Returns [`InventoryError::NilTenant`], [`InventoryError::InvalidField`], or any
-    /// verification error returned by `verifier`.
+    /// verification error returned by `verifiers`'s alias verifier.
     pub fn verify_authoritative(
         tenant_id: &TenantId,
         alias: ExternalIdAlias,
         auth_evidence_ref: impl Into<String>,
-        verifier: &dyn AliasAttestationVerifier,
+        verifiers: &InventoryVerifierContext,
     ) -> Result<Self, InventoryError> {
         if tenant_id.is_nil() {
             return Err(InventoryError::NilTenant);
@@ -478,11 +480,16 @@ impl VerifiedExternalIdAlias {
         }
         let auth_evidence_ref = auth_evidence_ref.into();
         validate_printable_bounded(&auth_evidence_ref, "alias.auth_evidence_ref")?;
-        verifier.verify_external_id_alias(tenant_id, &alias, &auth_evidence_ref)?;
+        verifiers.alias_verifier().verify_external_id_alias(
+            tenant_id,
+            &alias,
+            &auth_evidence_ref,
+        )?;
         Ok(Self {
             tenant_id: tenant_id.clone(),
             alias,
             auth_evidence_ref: Some(auth_evidence_ref),
+            verifier_context_id: Some(verifiers.id()),
         })
     }
 
@@ -508,7 +515,14 @@ impl VerifiedExternalIdAlias {
             tenant_id: tenant_id.clone(),
             alias,
             auth_evidence_ref: None,
+            verifier_context_id: None,
         })
+    }
+
+    /// Borrow the verifier context identity bound to an authoritative alias witness.
+    #[must_use]
+    pub(crate) const fn verifier_context_id(&self) -> Option<VerifierContextId> {
+        self.verifier_context_id
     }
 
     /// Borrow the owning tenant identifier bound to this witness.

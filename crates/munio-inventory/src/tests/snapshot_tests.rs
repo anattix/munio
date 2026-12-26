@@ -13,7 +13,7 @@ fn snapshot_ingest_freshness_history_cap_and_ocsf_5001_projection() -> TestResul
         display_name: "app-node-01".to_owned(),
         hostname: Some("app01.hospital.example".to_owned()),
         aliases: vec![auth_alias("cert-app-01", 1_700_000_000, None)?],
-        actor,
+        actor: auth_requester_principal(&t, actor)?,
         observed_at_unix: 1_797_069_500,
     })?;
 
@@ -58,9 +58,7 @@ fn snapshot_ingest_freshness_history_cap_and_ocsf_5001_projection() -> TestResul
     }
 
     // Unauthenticated snapshot rejected at the admission wrapper boundary
-    let snap_auth = AcceptingSnapshotAuthenticator {
-        expected_ref: "mtls-test-session",
-    };
+    let snap_auth = test_verifier_context();
     let unauth = sample_snapshot(
         t.clone(),
         a1.clone(),
@@ -85,7 +83,7 @@ fn snapshot_ingest_freshness_history_cap_and_ocsf_5001_projection() -> TestResul
             SnapshotAuthStatus::Verified {
                 auth_evidence_ref: "mtls-test-session".to_owned(),
             },
-            &RejectingSnapshotAuthenticator,
+            &fail_closed_verifiers(),
             1_797_069_600,
         ),
         Err(InventoryError::UnauthenticatedIngest)
@@ -347,7 +345,7 @@ fn snapshot_digest_clock_skew_out_of_order_and_eviction_floor() -> TestResult {
         display_name: "Time Host".to_owned(),
         hostname: Some("time.hospital.example".to_owned()),
         aliases: vec![auth_alias("cert-time", base - 100, None)?],
-        actor,
+        actor: auth_requester_principal(&t, actor)?,
         observed_at_unix: base - 100,
     })?;
 
@@ -375,9 +373,7 @@ fn snapshot_digest_clock_skew_out_of_order_and_eviction_floor() -> TestResult {
             SnapshotAuthStatus::Verified {
                 auth_evidence_ref: "mtls-1".to_owned(),
             },
-            &AcceptingSnapshotAuthenticator {
-                expected_ref: "mtls-1",
-            },
+            &TEST_VERIFIER_CONTEXT,
             base,
         ),
         Err(InventoryError::InvalidField {
@@ -751,9 +747,7 @@ fn authenticated_snapshot_rejects_future_skew_at_authentication_boundary() -> Te
     let t = tenant_a()?;
     let a1 = asset_id(0xF9)?;
     let base = 1_797_070_000u64;
-    let auth = AcceptingSnapshotAuthenticator {
-        expected_ref: "mtls-skew-test",
-    };
+    let auth = test_verifier_context();
 
     // Exact skew boundary (+300s) is accepted and records authenticated_at_unix
     let boundary_snap = sample_snapshot(
@@ -816,7 +810,7 @@ fn stored_asset_view_and_authenticated_snapshot_round_trip_across_query_and_evid
         display_name: "verified-view-host".to_owned(),
         hostname: Some("verified-view.hospital.example".to_owned()),
         aliases: vec![auth_alias_for(&t, "ek-verified-view", now - 60, None)?],
-        actor,
+        actor: auth_requester_principal(&t, actor)?,
         observed_at_unix: now,
     })?;
     let snap = sample_snapshot(
@@ -886,7 +880,7 @@ fn snapshot_retention_rollover_reused_label_produces_distinct_evidence_record_an
         display_name: "rollover-host".to_owned(),
         hostname: Some("rollover.hospital.example".to_owned()),
         aliases: vec![auth_alias_for(&t, "ek-rollover", base - 60, None)?],
-        actor,
+        actor: auth_requester_principal(&t, actor)?,
         observed_at_unix: base,
     })?;
 
@@ -1035,7 +1029,7 @@ fn live_evidence_and_ocsf_projection_reject_post_query_lifecycle_drift_and_clock
             display_name: ek.to_owned(),
             hostname: None,
             aliases: vec![auth_alias_for(&t, ek, base - 60, None)?],
-            actor: actor.clone(),
+            actor: auth_requester_principal(&t, actor.clone())?,
             observed_at_unix: base,
         })?;
     }
@@ -1106,7 +1100,7 @@ fn live_evidence_and_ocsf_projection_reject_post_query_lifecycle_drift_and_clock
             auth_alias_for(&t, "ek-live-1", base, None)?,
             auth_alias_for(&t, "ek-live-2", base, None)?,
         ],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: base,
     })?;
     assert!(matches!(
@@ -1126,7 +1120,7 @@ fn live_evidence_and_ocsf_projection_reject_post_query_lifecycle_drift_and_clock
         display_name: "ek-live-4".to_owned(),
         hostname: None,
         aliases: vec![auth_alias_for(&t, "ek-live-4", base - 60, None)?],
-        actor: actor.clone(),
+        actor: auth_requester_principal(&t, actor.clone())?,
         observed_at_unix: base,
     })?;
     let snap3 = sample_snapshot(
