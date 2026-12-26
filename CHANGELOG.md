@@ -215,6 +215,15 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `WorkItem` scoped strictly to the current execution delivery envelope.
 
 ### Fixed
+- **Primary Linux governance job step enforcement & custody precondition contract (`xtask`):**
+  Hardened `validate_primary_linux_executor_job` in `xtask/src/policy/matrix.rs` to require every
+  declared primary Linux governance step (pinned toolchain verification, cached `cargo-nextest`
+  provisioning, locked dependency fetch, formatting, clippy, Windows and Unix cross-target checks,
+  `cargo nextest` under default and `umask 0002`, doc tests, rustdoc `-D warnings`, approver
+  release feature provenance, and neutral-directory policy/hygiene enforcement) exactly once in
+  exact order rather than merely allow-listing auxiliary steps, and enforced
+  `[gates.custody_seal_gate].precondition = "locked-toolchain-and-offline-metadata-cache"` in
+  `parse_custody_seal_gate_contract` (`xtask/src/policy/workflow.rs`).
 - **Live lease renewal scope narrowing, read-only caller lease views, & constant-time channel-binding quota matching (`munio-secrets`):**
   Propagated `IssuedLease::renew(&self, ...)` / `IssuedLease::renew_with_policy(&self, ...)` scope
   narrowing across shared live lease authorization state so cloned `IssuedLease` handles and

@@ -1004,58 +1004,77 @@ fn step_is_toolchain_version_check(step: &WorkflowStep) -> bool {
     lines == ["rustc --version && cargo --version"]
 }
 
-fn step_is_allowed_primary_linux_auxiliary_step(
-    step: &WorkflowStep,
-    contract: &CustodySealGateContract,
-) -> bool {
-    if step_is_toolchain_version_check(step) {
-        return true;
-    }
-    if step_enforces_custody_seal_gate(
-        step,
-        &contract.build_joined,
-        &contract.shell_invoke,
-        &contract.neutral_dir,
-        LOCAL_TREE_HYGIENE_CMD,
-    ) {
-        return step.shell.is_none() || step.shell.as_deref() == Some("bash");
+fn step_runs_fmt_check(step: &WorkflowStep) -> bool {
+    if !step.env.is_empty() {
+        return false;
     }
     let Some(lines) = step_clean_shell_lines(step, false) else {
         return false;
     };
-    if step.env.is_empty() {
-        return matches!(
-            lines
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .as_slice(),
-            ["cargo fmt --all -- --check"]
-                | [
-                    "cargo clippy --workspace --all-targets --locked -- -D warnings",
-                    "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings",
-                ]
-        );
+    lines == ["cargo fmt --all -- --check"]
+}
+
+fn step_runs_clippy_check(step: &WorkflowStep) -> bool {
+    if !step.env.is_empty() {
+        return false;
     }
-    if step.env.len() == 1 {
-        if step.env.get("RUSTFLAGS").map(String::as_str) == Some("-D warnings") {
-            return lines
-                == [
-                    "rustup target add x86_64-pc-windows-msvc",
-                    "cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc",
-                    "cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings",
-                    "cargo clippy --workspace --all-targets --all-features --locked --target x86_64-pc-windows-msvc -- -D warnings",
-                ];
-        }
-        if step.env.get("RUSTDOCFLAGS").map(String::as_str) == Some("-D warnings") {
-            return lines
-                == [
-                    "cargo doc --workspace --no-deps --locked",
-                    "cargo doc --workspace --no-deps --all-features --locked",
-                ];
-        }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    lines
+        == [
+            "cargo clippy --workspace --all-targets --locked -- -D warnings",
+            "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings",
+        ]
+}
+
+fn step_runs_windows_cross_target_check(step: &WorkflowStep) -> bool {
+    if step.env.len() != 1 || step.env.get("RUSTFLAGS").map(String::as_str) != Some("-D warnings") {
+        return false;
     }
-    false
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    lines
+        == [
+            "rustup target add x86_64-pc-windows-msvc",
+            "cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc",
+            "cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings",
+            "cargo clippy --workspace --all-targets --all-features --locked --target x86_64-pc-windows-msvc -- -D warnings",
+        ]
+}
+
+fn step_runs_rustdoc_warnings_check(step: &WorkflowStep) -> bool {
+    if step.env.len() != 1
+        || step.env.get("RUSTDOCFLAGS").map(String::as_str) != Some("-D warnings")
+    {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    lines
+        == [
+            "cargo doc --workspace --no-deps --locked",
+            "cargo doc --workspace --no-deps --all-features --locked",
+        ]
+}
+
+fn step_runs_primary_custody_seal_gate(
+    step: &WorkflowStep,
+    contract: &CustodySealGateContract,
+) -> bool {
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    lines.len() == 7
+        && step_enforces_custody_seal_gate(
+            step,
+            &contract.build_joined,
+            &contract.shell_invoke,
+            &contract.neutral_dir,
+            LOCAL_TREE_HYGIENE_CMD,
+        )
 }
 
 fn validate_primary_linux_executor_job(
@@ -1077,79 +1096,45 @@ fn validate_primary_linux_executor_job(
     {
         return false;
     }
-    let Some((checkout, rest)) = job.steps.split_first() else {
+    let [
+        checkout,
+        pre_cargo,
+        toolchain_version,
+        restore_nextest,
+        provision_nextest,
+        save_nextest,
+        fetch_deps,
+        fmt_check,
+        clippy_check,
+        windows_cross_check,
+        unix_cross_check,
+        nextest_suite,
+        umask_nextest_suite,
+        doctests,
+        rustdoc_check,
+        approver_release_provenance,
+        custody_seal_gate,
+    ] = job.steps.as_slice()
+    else {
         return false;
     };
-    if !step_is_pinned_checkout(checkout, None) {
-        return false;
-    }
-    let Some((pre_cargo, remaining)) = rest.split_first() else {
-        return false;
-    };
-    if !step_is_exact_pre_cargo_action(pre_cargo, &contract.pre_cargo_action) {
-        return false;
-    }
-    let mut nextest_provision_count: usize = 0;
-    let mut saw_repo_cargo_step = false;
-    let mut fetch_count: usize = 0;
-    let mut saw_fetch_before_nextest = false;
-    let mut unix_cross_check_count: usize = 0;
-    let mut saw_nextest = false;
-    let mut umask_nextest_count: usize = 0;
-    let mut saw_doctest = false;
-    let mut approver_release_provenance_count: usize = 0;
-    let mut steps = remaining.iter();
-    while let Some(step) = steps.next() {
-        if step_restores_pinned_tool(step, nextest_spec) {
-            if saw_repo_cargo_step {
-                return false;
-            }
-            let Some(provision_step) = steps.next() else {
-                return false;
-            };
-            if !step_provisions_pinned_linux_tool(provision_step, nextest_spec) {
-                return false;
-            }
-            let Some(save_step) = steps.next() else {
-                return false;
-            };
-            if !step_saves_pinned_tool(save_step, nextest_spec) {
-                return false;
-            }
-            nextest_provision_count = nextest_provision_count.saturating_add(1);
-            continue;
-        }
-        if step_is_toolchain_version_check(step) {
-            continue;
-        }
-        saw_repo_cargo_step = true;
-        if step_fetches_all_locked_dependencies(step) {
-            fetch_count = fetch_count.saturating_add(1);
-            if !saw_nextest {
-                saw_fetch_before_nextest = true;
-            }
-        } else if step_runs_unix_cross_target_check(step) {
-            unix_cross_check_count = unix_cross_check_count.saturating_add(1);
-        } else if nextest_provision_count == 1 && step_runs_primary_nextest_suite(step) {
-            saw_nextest = true;
-        } else if nextest_provision_count == 1 && step_runs_umask_nextest_suite(step) {
-            umask_nextest_count = umask_nextest_count.saturating_add(1);
-        } else if step_runs_primary_doctests(step) {
-            saw_doctest = true;
-        } else if step_verifies_approver_release_feature_provenance(step) {
-            approver_release_provenance_count = approver_release_provenance_count.saturating_add(1);
-        } else if !step_is_allowed_primary_linux_auxiliary_step(step, contract) {
-            return false;
-        }
-    }
-    nextest_provision_count == 1
-        && saw_nextest
-        && saw_doctest
-        && fetch_count == 1
-        && saw_fetch_before_nextest
-        && unix_cross_check_count == 1
-        && umask_nextest_count == 1
-        && approver_release_provenance_count == 1
+    step_is_pinned_checkout(checkout, None)
+        && step_is_exact_pre_cargo_action(pre_cargo, &contract.pre_cargo_action)
+        && step_is_toolchain_version_check(toolchain_version)
+        && step_restores_pinned_tool(restore_nextest, nextest_spec)
+        && step_provisions_pinned_linux_tool(provision_nextest, nextest_spec)
+        && step_saves_pinned_tool(save_nextest, nextest_spec)
+        && step_fetches_all_locked_dependencies(fetch_deps)
+        && step_runs_fmt_check(fmt_check)
+        && step_runs_clippy_check(clippy_check)
+        && step_runs_windows_cross_target_check(windows_cross_check)
+        && step_runs_unix_cross_target_check(unix_cross_check)
+        && step_runs_primary_nextest_suite(nextest_suite)
+        && step_runs_umask_nextest_suite(umask_nextest_suite)
+        && step_runs_primary_doctests(doctests)
+        && step_runs_rustdoc_warnings_check(rustdoc_check)
+        && step_verifies_approver_release_feature_provenance(approver_release_provenance)
+        && step_runs_primary_custody_seal_gate(custody_seal_gate, contract)
 }
 
 fn validate_primary_supply_chain_job(
@@ -1911,6 +1896,7 @@ binary_placeholder = \"${xtask_bin}\"
 workspace_placeholder = \"${GITHUB_WORKSPACE}\"
 command = [\"${xtask_bin}\", \"policy-check\", \"--root\", \"${GITHUB_WORKSPACE}\"]
 neutral_working_directory = \"/tmp\"
+precondition = \"locked-toolchain-and-offline-metadata-cache\"
 
 [coverage.xtask_decisions]
 min_percent = 95.0
@@ -2117,6 +2103,8 @@ jobs:
           fetch-depth: 0
       - name: Validate repository Cargo configuration before invoking Cargo
         uses: ./.github/actions/verify-cargo-config
+      - name: Verify pinned toolchain
+        run: rustc --version && cargo --version
       - name: Restore cached cargo-nextest binary
         id: cache-cargo-nextest
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -2136,6 +2124,20 @@ jobs:
           key: munio-tool-pinned-release-archive-v1-cargo-nextest-0.9.152-1.100.1-ubuntu-24.04-x86_64-unknown-linux-gnu-${{ hashFiles('ci/tools.lock.toml', 'ci/scripts/provision-cargo-tool.py') }}
       - name: Fetch locked dependencies for all targets
         run: cargo fetch --locked
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy check
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Windows cross-target check
+        env:
+          RUSTFLAGS: \"-D warnings\"
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc
+          cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
+          cargo clippy --workspace --all-targets --all-features --locked --target x86_64-pc-windows-msvc -- -D warnings
       - name: Unix cross-target check
         env:
           RUSTFLAGS: \"-D warnings\"
@@ -2157,6 +2159,12 @@ jobs:
         run: |
           cargo test --workspace --doc --locked
           cargo test --workspace --doc --locked --all-features
+      - name: Rustdoc warnings check
+        env:
+          RUSTDOCFLAGS: \"-D warnings\"
+        run: |
+          cargo doc --workspace --no-deps --locked
+          cargo doc --workspace --no-deps --all-features --locked
       - name: Approver release feature provenance check
         run: |
           set -euo pipefail
@@ -2167,6 +2175,15 @@ jobs:
           version_text=\"$(\"${approver_bin}\" version)\"
           printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.[0-9]+([+-][0-9A-Za-z.-]+)? features=none$'
           \"${approver_bin}\" version -o json | jq -e '.binary == \"munio-approve\" and (.version | type == \"string\" and length > 0) and (.compiled_features | type == \"array\" and length == 0)' >/dev/null
+      - name: Policy and hygiene gates
+        run: |
+          set -euo pipefail
+          xtask_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-xtask-policy.XXXXXX\")\"
+          trap 'rm -rf \"${xtask_target_dir}\"' EXIT
+          cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask
+          xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"
+          (cd /tmp && \"${xtask_bin}\" policy-check --root \"${GITHUB_WORKSPACE}\")
+          cargo xtask hygiene --rules-file ci/hygiene-rules.toml
   supply-chain:
     name: Supply-Chain Gates
     runs-on: ubuntu-24.04
@@ -3473,8 +3490,8 @@ jobs:
                 1,
             ),
             SAMPLE_CI.replacen(
-                "      - name: Validate repository Cargo configuration before invoking Cargo\n        uses: ./.github/actions/verify-cargo-config\n      - name: Restore cached cargo-nextest binary\n",
-                "      - name: Restore cached cargo-nextest binary\n",
+                "      - name: Verify pinned toolchain\n        run: rustc --version && cargo --version\n",
+                "",
                 1,
             ),
             SAMPLE_CI
@@ -4465,9 +4482,9 @@ jobs:
             run: Some("rustc --version".to_owned()),
             ..version_step
         }));
-        // Placing the toolchain version check BEFORE tool restore/provision/save is allowed,
-        // whereas placing any repo-executing cargo step before it is rejected.
-        let ci_with_version_before_restore = SAMPLE_CI.replacen(
+        // `SAMPLE_CI` already places `Verify pinned toolchain` immediately before tool restore;
+        // duplicating it fails closed.
+        let ci_with_duplicate_version = SAMPLE_CI.replacen(
             "      - name: Restore cached cargo-nextest binary\n",
             "      - name: Verify pinned toolchain\n        run: rustc --version && cargo --version\n      - name: Restore cached cargo-nextest binary\n",
             1,
@@ -4477,10 +4494,10 @@ jobs:
                 SAMPLE_GATES,
                 SAMPLE_MATRIX,
                 SAMPLE_TOOLS_LOCK,
-                &ci_with_version_before_restore,
+                &ci_with_duplicate_version,
                 "1.100.1",
             ),
-            Ok(())
+            Err("ci-matrix-job-drift".to_owned())
         );
 
         // Script digest verifier enforces LF-normalized SHA-256 against the pinned constant.
@@ -4710,8 +4727,8 @@ jobs:
             Err("malformed-workflow-yaml".to_owned())
         );
 
-        // Allowed auxiliary steps on `rust-governance-linux` (real CI full step list) pass,
-        // while any extra env, bad shell, or mutated command inside them fails closed.
+        // Mandatory primary-Linux step validators accept exact configured commands and reject
+        // extra env, disallowed shells, missing lines, or drifted commands.
         let contract = parse_custody_seal_gate_contract(SAMPLE_GATES);
         assert!(contract.is_ok());
         if let Ok(contract) = contract {
@@ -4739,48 +4756,161 @@ jobs:
                  cargo xtask hygiene --rules-file ci/hygiene-rules.toml\n",
                 &[],
             );
-            assert!(step_is_allowed_primary_linux_auxiliary_step(
+            assert!(step_runs_primary_custody_seal_gate(
                 &custody_step,
                 &contract
             ));
             let mut custody_bash = custody_step.clone();
             custody_bash.shell = Some("bash".to_owned());
-            assert!(step_is_allowed_primary_linux_auxiliary_step(
+            assert!(step_runs_primary_custody_seal_gate(
                 &custody_bash,
                 &contract
             ));
-            let mut custody_sh = custody_step;
+            let mut custody_sh = custody_step.clone();
             custody_sh.shell = Some("sh".to_owned());
-            assert!(!step_is_allowed_primary_linux_auxiliary_step(
-                &custody_sh,
+            assert!(!step_runs_primary_custody_seal_gate(&custody_sh, &contract));
+            let custody_missing_hygiene = make_shell_step(
+                "set -euo pipefail\n\
+                 xtask_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-xtask-policy.XXXXXX\")\"\n\
+                 trap 'rm -rf \"${xtask_target_dir}\"' EXIT\n\
+                 cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask\n\
+                 xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"\n\
+                 (cd /tmp && \"${xtask_bin}\" policy-check --root \"${GITHUB_WORKSPACE}\")\n",
+                &[],
+            );
+            assert!(!step_runs_primary_custody_seal_gate(
+                &custody_missing_hygiene,
+                &contract
+            ));
+            let mut custody_extra_env = custody_step;
+            custody_extra_env
+                .env
+                .insert("EXTRA".to_owned(), "1".to_owned());
+            assert!(!step_runs_primary_custody_seal_gate(
+                &custody_extra_env,
                 &contract
             ));
 
-            for valid_aux in [
-                make_shell_step("rustc --version && cargo --version", &[]),
-                make_shell_step("cargo fmt --all -- --check", &[]),
-                make_shell_step(
+            assert!(step_is_toolchain_version_check(&make_shell_step(
+                "rustc --version && cargo --version",
+                &[]
+            )));
+            assert!(!step_is_toolchain_version_check(&make_shell_step(
+                "rustc --version && cargo --version",
+                &[("EXTRA", "1")]
+            )));
+            assert!(!step_is_toolchain_version_check(&WorkflowStep {
+                shell: Some("sh".to_owned()),
+                ..make_shell_step("rustc --version && cargo --version", &[])
+            }));
+            assert!(!step_is_toolchain_version_check(&make_shell_step(
+                "rustc --version",
+                &[]
+            )));
+
+            assert!(step_runs_fmt_check(&make_shell_step(
+                "cargo fmt --all -- --check",
+                &[]
+            )));
+            assert!(!step_runs_fmt_check(&make_shell_step(
+                "cargo fmt --all -- --check",
+                &[("EXTRA", "1")]
+            )));
+            assert!(!step_runs_fmt_check(&WorkflowStep {
+                shell: Some("sh".to_owned()),
+                ..make_shell_step("cargo fmt --all -- --check", &[])
+            }));
+            assert!(!step_runs_fmt_check(&make_shell_step(
+                "cargo fmt --check",
+                &[]
+            )));
+
+            assert!(step_runs_clippy_check(&make_shell_step(
+                "cargo clippy --workspace --all-targets --locked -- -D warnings\n\
+                 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings",
+                &[]
+            )));
+            assert!(!step_runs_clippy_check(&make_shell_step(
+                "cargo clippy --workspace --all-targets --locked -- -D warnings\n\
+                 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings",
+                &[("EXTRA", "1")]
+            )));
+            assert!(!step_runs_clippy_check(&WorkflowStep {
+                shell: Some("sh".to_owned()),
+                ..make_shell_step(
                     "cargo clippy --workspace --all-targets --locked -- -D warnings\n\
                      cargo clippy --workspace --all-targets --all-features --locked -- -D warnings",
-                    &[],
-                ),
-                make_shell_step(
+                    &[]
+                )
+            }));
+            assert!(!step_runs_clippy_check(&make_shell_step(
+                "cargo clippy --workspace --all-targets --locked -- -D warnings",
+                &[]
+            )));
+
+            assert!(step_runs_windows_cross_target_check(&make_shell_step(
+                "rustup target add x86_64-pc-windows-msvc\n\
+                 cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc\n\
+                 cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings\n\
+                 cargo clippy --workspace --all-targets --all-features --locked --target x86_64-pc-windows-msvc -- -D warnings",
+                &[("RUSTFLAGS", "-D warnings")]
+            )));
+            assert!(!step_runs_windows_cross_target_check(&make_shell_step(
+                "rustup target add x86_64-pc-windows-msvc\n\
+                 cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc\n\
+                 cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings\n\
+                 cargo clippy --workspace --all-targets --all-features --locked --target x86_64-pc-windows-msvc -- -D warnings",
+                &[("RUSTFLAGS", "-D warnings"), ("EXTRA", "1")]
+            )));
+            assert!(!step_runs_windows_cross_target_check(&make_shell_step(
+                "rustup target add x86_64-pc-windows-msvc\n\
+                 cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc\n\
+                 cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings\n\
+                 cargo clippy --workspace --all-targets --all-features --locked --target x86_64-pc-windows-msvc -- -D warnings",
+                &[("RUSTFLAGS", "-A warnings")]
+            )));
+            assert!(!step_runs_windows_cross_target_check(&WorkflowStep {
+                shell: Some("sh".to_owned()),
+                ..make_shell_step(
                     "rustup target add x86_64-pc-windows-msvc\n\
                      cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc\n\
                      cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings\n\
                      cargo clippy --workspace --all-targets --all-features --locked --target x86_64-pc-windows-msvc -- -D warnings",
-                    &[("RUSTFLAGS", "-D warnings")],
-                ),
-                make_shell_step(
+                    &[("RUSTFLAGS", "-D warnings")]
+                )
+            }));
+            assert!(!step_runs_windows_cross_target_check(&make_shell_step(
+                "cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc",
+                &[("RUSTFLAGS", "-D warnings")]
+            )));
+
+            assert!(step_runs_rustdoc_warnings_check(&make_shell_step(
+                "cargo doc --workspace --no-deps --locked\n\
+                 cargo doc --workspace --no-deps --all-features --locked",
+                &[("RUSTDOCFLAGS", "-D warnings")]
+            )));
+            assert!(!step_runs_rustdoc_warnings_check(&make_shell_step(
+                "cargo doc --workspace --no-deps --locked\n\
+                 cargo doc --workspace --no-deps --all-features --locked",
+                &[("RUSTDOCFLAGS", "-D warnings"), ("EXTRA", "1")]
+            )));
+            assert!(!step_runs_rustdoc_warnings_check(&make_shell_step(
+                "cargo doc --workspace --no-deps --locked\n\
+                 cargo doc --workspace --no-deps --all-features --locked",
+                &[("RUSTDOCFLAGS", "-A warnings")]
+            )));
+            assert!(!step_runs_rustdoc_warnings_check(&WorkflowStep {
+                shell: Some("sh".to_owned()),
+                ..make_shell_step(
                     "cargo doc --workspace --no-deps --locked\n\
                      cargo doc --workspace --no-deps --all-features --locked",
-                    &[("RUSTDOCFLAGS", "-D warnings")],
-                ),
-            ] {
-                assert!(step_is_allowed_primary_linux_auxiliary_step(
-                    &valid_aux, &contract
-                ));
-            }
+                    &[("RUSTDOCFLAGS", "-D warnings")]
+                )
+            }));
+            assert!(!step_runs_rustdoc_warnings_check(&make_shell_step(
+                "cargo doc --workspace --no-deps --locked",
+                &[("RUSTDOCFLAGS", "-D warnings")]
+            )));
 
             // Required dedicated primary-Linux steps (all-target locked fetch, umask 0002 nextest,
             // and aarch64/FreeBSD cross-target checks) match their dedicated validators exactly.
@@ -4890,16 +5020,49 @@ printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.
                 }
             ));
 
-            // Dropping, duplicating, or reordering required primary-Linux steps fails closed.
+            // Dropping, duplicating, or reordering ANY mandatory primary-Linux step fails closed.
+            let mandatory_primary_steps = [
+                "      - name: Verify pinned toolchain\n        run: rustc --version && cargo --version\n",
+                "      - name: Fetch locked dependencies for all targets\n        run: cargo fetch --locked\n",
+                "      - name: Format check\n        run: cargo fmt --all -- --check\n",
+                "      - name: Clippy check\n        run: |\n          cargo clippy --workspace --all-targets --locked -- -D warnings\n          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings\n",
+                "      - name: Windows cross-target check\n        env:\n          RUSTFLAGS: \"-D warnings\"\n        run: |\n          rustup target add x86_64-pc-windows-msvc\n          cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc\n          cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings\n          cargo clippy --workspace --all-targets --all-features --locked --target x86_64-pc-windows-msvc -- -D warnings\n",
+                "      - name: Unix cross-target check\n        env:\n          RUSTFLAGS: \"-D warnings\"\n        run: |\n          rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target x86_64-unknown-freebsd\n",
+                "      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n",
+                "      - name: Nextest suite under umask 0002 (CI profile)\n        run: |\n          umask 0002\n          cargo nextest run --workspace --locked --profile ci\n",
+                "      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n",
+                "      - name: Rustdoc warnings check\n        env:\n          RUSTDOCFLAGS: \"-D warnings\"\n        run: |\n          cargo doc --workspace --no-deps --locked\n          cargo doc --workspace --no-deps --all-features --locked\n",
+                "      - name: Approver release feature provenance check\n        run: |\n          set -euo pipefail\n          approver_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-approver-release.XXXXXX\")\"\n          trap 'rm -rf \"${approver_target_dir}\"' EXIT\n          cargo build --locked --profile release --target-dir \"${approver_target_dir}\" --package munio-approver-app --bin munio-approve\n          approver_bin=\"$(realpath \"${approver_target_dir}/release/munio-approve\")\"\n          version_text=\"$(\"${approver_bin}\" version)\"\n          printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.[0-9]+([+-][0-9A-Za-z.-]+)? features=none$'\n          \"${approver_bin}\" version -o json | jq -e '.binary == \"munio-approve\" and (.version | type == \"string\" and length > 0) and (.compiled_features | type == \"array\" and length == 0)' >/dev/null\n",
+                "      - name: Policy and hygiene gates\n        run: |\n          set -euo pipefail\n          xtask_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-xtask-policy.XXXXXX\")\"\n          trap 'rm -rf \"${xtask_target_dir}\"' EXIT\n          cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask\n          xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"\n          (cd /tmp && \"${xtask_bin}\" policy-check --root \"${GITHUB_WORKSPACE}\")\n          cargo xtask hygiene --rules-file ci/hygiene-rules.toml\n",
+            ];
+            for step_block in mandatory_primary_steps {
+                let dropped = SAMPLE_CI.replacen(step_block, "", 1);
+                assert_ne!(dropped, SAMPLE_CI);
+                assert_eq!(
+                    validate_ci_matrix_bindings(
+                        SAMPLE_GATES,
+                        SAMPLE_MATRIX,
+                        SAMPLE_TOOLS_LOCK,
+                        &dropped,
+                        "1.100.1",
+                    ),
+                    Err("ci-matrix-job-drift".to_owned())
+                );
+                let duplicated =
+                    SAMPLE_CI.replacen(step_block, &format!("{step_block}{step_block}"), 1);
+                assert_ne!(duplicated, SAMPLE_CI);
+                assert_eq!(
+                    validate_ci_matrix_bindings(
+                        SAMPLE_GATES,
+                        SAMPLE_MATRIX,
+                        SAMPLE_TOOLS_LOCK,
+                        &duplicated,
+                        "1.100.1",
+                    ),
+                    Err("ci-matrix-job-drift".to_owned())
+                );
+            }
             for drifted_ci in [
-                SAMPLE_CI.replace(
-                    "      - name: Fetch locked dependencies for all targets\n        run: cargo fetch --locked\n",
-                    "",
-                ),
-                SAMPLE_CI.replace(
-                    "      - name: Fetch locked dependencies for all targets\n        run: cargo fetch --locked\n",
-                    "      - name: Fetch locked dependencies for all targets\n        run: cargo fetch --locked\n      - name: Fetch duplicate\n        run: cargo fetch --locked\n",
-                ),
                 SAMPLE_CI
                     .replace(
                         "      - name: Fetch locked dependencies for all targets\n        run: cargo fetch --locked\n",
@@ -4910,20 +5073,36 @@ printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.
                         "      - name: Fetch late\n        run: cargo fetch --locked\n      - name: Doc tests\n",
                     ),
                 SAMPLE_CI.replace(
-                    "      - name: Unix cross-target check\n        env:\n          RUSTFLAGS: \"-D warnings\"\n        run: |\n          rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target x86_64-unknown-freebsd\n",
-                    "",
-                ),
-                SAMPLE_CI.replace(
-                    "      - name: Nextest suite under umask 0002 (CI profile)\n        run: |\n          umask 0002\n          cargo nextest run --workspace --locked --profile ci\n",
-                    "",
-                ),
-                SAMPLE_CI.replace(
-                    "      - name: Approver release feature provenance check\n        run: |\n          set -euo pipefail\n          approver_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-approver-release.XXXXXX\")\"\n          trap 'rm -rf \"${approver_target_dir}\"' EXIT\n          cargo build --locked --profile release --target-dir \"${approver_target_dir}\" --package munio-approver-app --bin munio-approve\n          approver_bin=\"$(realpath \"${approver_target_dir}/release/munio-approve\")\"\n          version_text=\"$(\"${approver_bin}\" version)\"\n          printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.[0-9]+([+-][0-9A-Za-z.-]+)? features=none$'\n          \"${approver_bin}\" version -o json | jq -e '.binary == \"munio-approve\" and (.version | type == \"string\" and length > 0) and (.compiled_features | type == \"array\" and length == 0)' >/dev/null\n",
-                    "",
+                    "      - name: Format check\n        run: cargo fmt --all -- --check\n      - name: Clippy check\n        run: |\n          cargo clippy --workspace --all-targets --locked -- -D warnings\n          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings\n",
+                    "      - name: Clippy check\n        run: |\n          cargo clippy --workspace --all-targets --locked -- -D warnings\n          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings\n      - name: Format check\n        run: cargo fmt --all -- --check\n",
                 ),
                 SAMPLE_CI.replace(
                     "--package munio-approver-app --bin munio-approve",
                     "--package munio-approver-app --all-features --bin munio-approve",
+                ),
+                SAMPLE_CI.replace(
+                    "        run: cargo fmt --all -- --check\n",
+                    "        run: cargo fmt --check\n",
+                ),
+                SAMPLE_CI.replace(
+                    "      - name: Verify pinned toolchain\n        run: rustc --version && cargo --version\n",
+                    "      - name: Verify pinned toolchain\n        run: rustc --version\n",
+                ),
+                SAMPLE_CI.replace(
+                    "          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings\n",
+                    "",
+                ),
+                SAMPLE_CI.replace(
+                    "          cargo clippy --workspace --all-targets --all-features --locked --target x86_64-pc-windows-msvc -- -D warnings\n",
+                    "",
+                ),
+                SAMPLE_CI.replace(
+                    "          cargo doc --workspace --no-deps --all-features --locked\n",
+                    "",
+                ),
+                SAMPLE_CI.replace(
+                    "          cargo xtask hygiene --rules-file ci/hygiene-rules.toml\n",
+                    "",
                 ),
             ] {
                 assert_ne!(drifted_ci, SAMPLE_CI);
@@ -4937,43 +5116,6 @@ printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.
                     ),
                     Err("ci-matrix-job-drift".to_owned())
                 );
-            }
-
-            for invalid_aux in [
-                make_shell_step("echo ok", &[]),
-                make_shell_step(
-                    "umask 0022\n\
-                     cargo nextest run --workspace --locked --profile ci",
-                    &[],
-                ),
-                make_shell_step("cargo fmt --all -- --check", &[("EXTRA", "1")]),
-                make_shell_step(
-                    "cargo doc --workspace --no-deps --locked\n\
-                     cargo doc --workspace --no-deps --all-features --locked",
-                    &[("RUSTDOCFLAGS", "-D warnings"), ("EXTRA", "1")],
-                ),
-                make_shell_step(
-                    "cargo doc --workspace --no-deps --locked",
-                    &[("RUSTDOCFLAGS", "-D warnings")],
-                ),
-                make_shell_step(
-                    "cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc",
-                    &[("RUSTFLAGS", "-D warnings")],
-                ),
-                make_shell_step(
-                    "cargo doc --workspace --no-deps --locked\n\
-                     cargo doc --workspace --no-deps --all-features --locked",
-                    &[("RUSTDOCFLAGS", "-A warnings")],
-                ),
-                WorkflowStep {
-                    shell: Some("sh".to_owned()),
-                    ..make_shell_step("cargo fmt --all -- --check", &[])
-                },
-            ] {
-                assert!(!step_is_allowed_primary_linux_auxiliary_step(
-                    &invalid_aux,
-                    &contract
-                ));
             }
 
             // Empty steps or single-step `rust-governance-linux` jobs fail closed.
