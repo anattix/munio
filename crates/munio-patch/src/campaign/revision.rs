@@ -12,8 +12,6 @@ use munio_kernel::gate::{
     CohortCounts, CohortSummary, GateDecision, GateEvaluation, GateHaltReason, GateObservation,
     GatePolicy, HealthSignalObservation, SoakClock, denominator, evaluate_promotion_gate,
 };
-#[cfg(test)]
-use munio_kernel::gate::{GateError, MAX_HEALTH_SIGNALS};
 use munio_kernel::window::{
     WindowError, WindowInterval, evaluate_overlapping_windows, fit_checked,
 };
@@ -21,7 +19,7 @@ use munio_kernel::window::{
 use crate::error::PatchError;
 use crate::recovery::{RecoveryPlan, ensure_unchanged_recovery};
 
-use super::admission::{EndpointAdmissionRequest, check_power_wake_guard};
+use super::admission::{EndpointAdmissionRequest, EndpointAdmissionTicket, check_power_wake_guard};
 use super::ledger::{
     AuthorityTransition, EndpointExecutionLedger, UnstartedEndpointStatus,
     cohort_counts_from_rollups,
@@ -29,9 +27,11 @@ use super::ledger::{
 use super::pause::{AuthoritativePauseWindow, EffectivePauseStatus, PauseConfirmationInput};
 use super::{
     MAX_ADMISSION_START_BACKDATE_SKEW_SECS, MAX_CAMPAIGN_RINGS, MAX_ENDPOINTS_PER_CAMPAIGN,
-    MAX_RETAINED_CHALLENGE_NONCES, MAX_TOTAL_CAMPAIGN_WAVES, MAX_WAVES_PER_RING,
-    compute_cohort_digest, compute_window_registry_digest, is_valid_campaign_endpoint_id,
-    update_len_prefixed_chunk, update_mcj1_chunk, validate_campaign_id, validate_challenge_nonce,
+    MAX_EXECUTION_IDEMPOTENCY_KEY_BYTES, MAX_RETAINED_CHALLENGE_NONCES, MAX_TOTAL_CAMPAIGN_WAVES,
+    MAX_WAVES_PER_RING, MAX_WINDOW_REGISTRY_ENDPOINTS, MAX_WINDOW_REGISTRY_SCOPES_PER_ENDPOINT,
+    MAX_WINDOW_REVISION_ID_BYTES, compute_cohort_digest, compute_window_registry_digest,
+    is_valid_campaign_endpoint_id, update_len_prefixed_chunk, update_mcj1_chunk,
+    validate_campaign_id, validate_challenge_nonce,
 };
 
 /// Reusable ring template copied **by value** when instantiating a [`CampaignRevision`].
@@ -317,6 +317,13 @@ impl CampaignRevision {
                     field: "ring_template",
                 });
             }
+            if ring_spec.template.default_window_revision_id.len() > MAX_WINDOW_REVISION_ID_BYTES {
+                return Err(PatchError::WindowRegistryBudgetExceeded {
+                    dimension: "window_revision_id_bytes",
+                    limit: MAX_WINDOW_REVISION_ID_BYTES,
+                    observed: ring_spec.template.default_window_revision_id.len(),
+                });
+            }
             ring_spec.template.gate_policy.validate()?;
             if ring_spec.wave_cohorts.is_empty() {
                 return Err(PatchError::EmptyCampaignStructure);
@@ -338,6 +345,7 @@ impl CampaignRevision {
             }
 
             let mut waves = Vec::with_capacity(ring_spec.wave_cohorts.len());
+            let mut ring_endpoint_count: usize = 0;
             for (wave_idx, (cohort, digest)) in ring_spec.wave_cohorts.iter().enumerate() {
                 let computed = compute_cohort_digest(cohort)?;
                 if computed != *digest {
@@ -347,6 +355,14 @@ impl CampaignRevision {
                     if !seen_endpoints.insert(endpoint_id.clone()) {
                         return Err(PatchError::DuplicateEndpointAcrossCohorts {
                             endpoint_id: endpoint_id.clone(),
+                        });
+                    }
+                    ring_endpoint_count = ring_endpoint_count.saturating_add(1);
+                    if ring_endpoint_count > MAX_WINDOW_REGISTRY_ENDPOINTS {
+                        return Err(PatchError::WindowRegistryBudgetExceeded {
+                            dimension: "endpoint_scope_memberships",
+                            limit: MAX_WINDOW_REGISTRY_ENDPOINTS,
+                            observed: ring_endpoint_count,
                         });
                     }
                     if seen_endpoints.len() > MAX_ENDPOINTS_PER_CAMPAIGN {
@@ -1429,7 +1445,7 @@ impl CampaignRevision {
         &self,
         ledger: &EndpointExecutionLedger,
         req: &EndpointAdmissionRequest<'_>,
-    ) -> Result<WindowInterval, PatchError> {
+    ) -> Result<EndpointAdmissionTicket, PatchError> {
         ledger.check_not_retired(self)?;
         ledger.check_revision_digest(self)?;
         ledger.check_campaign_authority_active(self)?;
@@ -1447,13 +1463,20 @@ impl CampaignRevision {
     pub(crate) fn admit_endpoint_execution(
         &self,
         req: &EndpointAdmissionRequest<'_>,
-    ) -> Result<WindowInterval, PatchError> {
+    ) -> Result<EndpointAdmissionTicket, PatchError> {
         if req.tenant_id != self.tenant_id {
             return Err(PatchError::TenantMismatch);
         }
         if !is_valid_campaign_endpoint_id(req.endpoint_id) {
             return Err(PatchError::InvalidField {
                 field: "endpoint_id",
+            });
+        }
+        if req.idempotency_key.trim().is_empty()
+            || req.idempotency_key.len() > MAX_EXECUTION_IDEMPOTENCY_KEY_BYTES
+        {
+            return Err(PatchError::InvalidField {
+                field: "idempotency_key",
             });
         }
         if self.state != CampaignState::Active {
@@ -1546,6 +1569,13 @@ impl CampaignRevision {
                 field: "endpoint_scopes",
             });
         }
+        if req.endpoint_scopes.len() > MAX_WINDOW_REGISTRY_SCOPES_PER_ENDPOINT {
+            return Err(PatchError::WindowRegistryBudgetExceeded {
+                dimension: "scopes_per_endpoint",
+                limit: MAX_WINDOW_REGISTRY_SCOPES_PER_ENDPOINT,
+                observed: req.endpoint_scopes.len(),
+            });
+        }
         if req.window_registry.tenant_id != self.tenant_id {
             return Err(PatchError::TenantMismatch);
         }
@@ -1617,7 +1647,41 @@ impl CampaignRevision {
             });
         }
 
-        Ok(admitted_window)
+        let required_budget = req
+            .max_duration_secs
+            .checked_add(req.safe_stop_margin_secs)
+            .ok_or(PatchError::TimestampOverflow)?;
+        let latest_fit_start_secs = admitted_window
+            .end_utc
+            .checked_sub(required_budget)
+            .ok_or(PatchError::TimestampOverflow)?;
+        let last_open_instant_secs = admitted_window
+            .end_utc
+            .checked_sub(1)
+            .ok_or(PatchError::TimestampOverflow)?;
+        let mut not_after_secs = latest_fit_start_secs.min(last_open_instant_secs);
+        if let Some(max_recovery_completion_secs) = self.recovery_plan.max_valid_completion_secs() {
+            let latest_recovery_start_secs = max_recovery_completion_secs
+                .checked_sub(required_budget)
+                .ok_or(PatchError::TimestampOverflow)?;
+            not_after_secs = not_after_secs.min(latest_recovery_start_secs);
+        }
+
+        Ok(EndpointAdmissionTicket {
+            tenant_id: self.tenant_id.clone(),
+            campaign_id: self.campaign_id.clone(),
+            campaign_revision: self.revision,
+            content_digest: self.content_digest,
+            endpoint_id: req.endpoint_id.to_owned(),
+            idempotency_key: req.idempotency_key.to_owned(),
+            campaign_epoch: self.epoch,
+            window_revision_id: active_wave.window_revision_id.clone(),
+            window_registry_digest: active_wave.window_registry_digest,
+            window: admitted_window,
+            issued_at_secs: req.now_secs,
+            not_before_secs: effective_start_secs,
+            not_after_secs,
+        })
     }
 }
 struct CampaignStructuralDigestInput<'a> {
@@ -1851,23 +1915,6 @@ fn compute_campaign_structural_digest(
     }
 
     Ok(hasher.try_finalize()?)
-}
-
-#[cfg(test)]
-pub(super) fn validate_health_signal_observations(
-    health_signals: &[HealthSignalObservation<'_>],
-) -> Result<(), PatchError> {
-    if health_signals.len() > MAX_HEALTH_SIGNALS {
-        return Err(PatchError::Gate(GateError::InvalidHealthSignals));
-    }
-    let mut seen: BTreeSet<&str> = BTreeSet::new();
-    for signal in health_signals {
-        let id = signal.signal_id;
-        if id.is_empty() || id.trim() != id || !seen.insert(id) {
-            return Err(PatchError::Gate(GateError::InvalidHealthSignals));
-        }
-    }
-    Ok(())
 }
 
 /// Evaluate whether `summary` breaches `policy.max_failure_rate` under either the full-cohort

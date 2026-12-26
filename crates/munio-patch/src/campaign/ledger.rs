@@ -8,8 +8,11 @@ use std::sync::Arc;
 use munio_contracts::digest::Sha256Digest;
 use munio_contracts::ids::TenantId;
 use munio_kernel::gate::{CohortCounts, SoakClock};
+use munio_kernel::window::WindowInterval;
 
 use crate::error::PatchError;
+
+use super::admission::EndpointAdmissionTicket;
 
 use super::archive::{
     DurableFloorAnchorCheckpoint, DurableRetiredFloorAnchor, ReclaimedWatermarkPreflightState,
@@ -55,7 +58,11 @@ impl EndpointExecutionState {
         )
     }
 
-    const fn is_forward_dispatch_state(self) -> bool {
+    /// Return `true` iff this state represents a forward dispatch transition (`Queued`,
+    /// `Dispatched`, or `Applying`) that requires an [`EndpointAdmissionTicket`] and active
+    /// campaign dispatch authority.
+    #[must_use]
+    pub const fn is_forward_dispatch_state(self) -> bool {
         matches!(self, Self::Queued | Self::Dispatched | Self::Applying)
     }
 }
@@ -83,6 +90,12 @@ pub struct EndpointExecutionRecord {
     pub retry_ordinal: u32,
     /// Monotonic attempt counter (`>= 1`) incremented on state transitions within this execution.
     pub attempt: u32,
+    /// Effective maintenance window admitted for this execution.
+    pub admitted_window: WindowInterval,
+    /// Maintenance window revision identifier pinned when this execution was admitted.
+    pub admitted_window_revision_id: String,
+    /// Maintenance window registry digest pinned when this execution was admitted.
+    pub admitted_window_registry_digest: Sha256Digest,
     /// Current execution state.
     pub state: EndpointExecutionState,
 }
@@ -141,12 +154,32 @@ pub(super) struct CampaignIdentityKey {
     pub(super) content_digest: Sha256Digest,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TerminalTombstone {
     state: EndpointExecutionState,
     campaign_epoch: u64,
     attempt: u32,
     retry_ordinal: u32,
+    admitted_window: WindowInterval,
+    admitted_window_revision_id: String,
+    admitted_window_registry_digest: Sha256Digest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StoredAdmissionBinding<'a> {
+    window: WindowInterval,
+    window_revision_id: &'a str,
+    window_registry_digest: Sha256Digest,
+}
+
+struct AdmissionTicketCheck<'a> {
+    campaign: &'a CampaignRevision,
+    endpoint_id: &'a str,
+    idempotency_key: &'a str,
+    presented_epoch: u64,
+    now_secs: i64,
+    expected_binding: Option<StoredAdmissionBinding<'a>>,
+    require_active_forward_window: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AuthorityTransition {
@@ -1753,6 +1786,9 @@ impl EndpointExecutionLedger {
                         campaign_epoch: rec.campaign_epoch,
                         attempt: rec.attempt,
                         retry_ordinal: rec.retry_ordinal,
+                        admitted_window: rec.admitted_window,
+                        admitted_window_revision_id: rec.admitted_window_revision_id,
+                        admitted_window_registry_digest: rec.admitted_window_registry_digest,
                     },
                 );
             }
@@ -2118,35 +2154,155 @@ impl EndpointExecutionLedger {
         rollups
     }
 
-    /// Record an execution delivery idempotently against the authoritative `campaign` state.
+    /// Validate that `ticket` binds to `campaign`, `endpoint_id`, `idempotency_key`,
+    /// `presented_epoch`, valid ticket temporal bounds, active-wave window revision/digest and
+    /// trusted delivery clock (when `require_active_forward_window` is set), and any previously
+    /// recorded `expected_binding` (window interval, window revision ID, and registry digest).
+    fn verify_admission_ticket(
+        ticket: &EndpointAdmissionTicket,
+        check: &AdmissionTicketCheck<'_>,
+    ) -> Result<(), PatchError> {
+        if ticket.tenant_id != *check.campaign.tenant_id() {
+            return Err(PatchError::InvalidAdmissionTicket {
+                reason: "admission ticket tenant does not match campaign tenant",
+            });
+        }
+        if ticket.campaign_id != check.campaign.campaign_id() {
+            return Err(PatchError::InvalidAdmissionTicket {
+                reason: "admission ticket campaign_id does not match campaign",
+            });
+        }
+        if ticket.campaign_revision != check.campaign.revision() {
+            return Err(PatchError::InvalidAdmissionTicket {
+                reason: "admission ticket revision does not match campaign revision",
+            });
+        }
+        if ticket.content_digest != check.campaign.content_digest() {
+            return Err(PatchError::InvalidAdmissionTicket {
+                reason: "admission ticket content_digest does not match campaign content digest",
+            });
+        }
+        if ticket.endpoint_id != check.endpoint_id {
+            return Err(PatchError::InvalidAdmissionTicket {
+                reason: "admission ticket endpoint_id does not match target endpoint",
+            });
+        }
+        if ticket.idempotency_key != check.idempotency_key {
+            return Err(PatchError::InvalidAdmissionTicket {
+                reason: "admission ticket idempotency_key does not match execution key",
+            });
+        }
+        if ticket.campaign_epoch != check.presented_epoch {
+            return Err(PatchError::InvalidAdmissionTicket {
+                reason: "admission ticket epoch does not match presented campaign epoch",
+            });
+        }
+        if ticket.window.start_utc >= ticket.window.end_utc {
+            return Err(PatchError::InvalidAdmissionTicket {
+                reason: "admission ticket window interval is invalid",
+            });
+        }
+        if ticket.issued_at_secs > ticket.not_before_secs
+            || ticket.not_before_secs < ticket.window.start_utc
+            || ticket.not_before_secs > ticket.not_after_secs
+            || ticket.not_after_secs >= ticket.window.end_utc
+        {
+            return Err(PatchError::InvalidAdmissionTicket {
+                reason: "admission ticket validity bounds are invalid",
+            });
+        }
+        if check.require_active_forward_window {
+            let Some(active_wave) = check.campaign.active_wave() else {
+                return Err(PatchError::InvalidCampaignState {
+                    reason: "active wave index out of bounds",
+                });
+            };
+            if ticket.window_revision_id != active_wave.window_revision_id() {
+                return Err(PatchError::InvalidAdmissionTicket {
+                    reason: "admission ticket window revision does not match active wave",
+                });
+            }
+            if ticket.window_registry_digest != active_wave.window_registry_digest() {
+                return Err(PatchError::InvalidAdmissionTicket {
+                    reason: "admission ticket window registry digest does not match active wave",
+                });
+            }
+            if check.now_secs < ticket.issued_at_secs {
+                return Err(PatchError::InvalidAdmissionTicket {
+                    reason: "admission ticket cannot be consumed before issuance",
+                });
+            }
+            if check.now_secs < ticket.not_before_secs {
+                return Err(PatchError::InvalidAdmissionTicket {
+                    reason: "admission ticket cannot be consumed before admitted execution start",
+                });
+            }
+            if check.now_secs >= ticket.window.end_utc {
+                return Err(PatchError::InvalidAdmissionTicket {
+                    reason: "admission ticket maintenance window has closed",
+                });
+            }
+            if check.now_secs > ticket.not_after_secs {
+                return Err(PatchError::InvalidAdmissionTicket {
+                    reason: "admission ticket has expired past latest fit start",
+                });
+            }
+        }
+        if let Some(binding) = check.expected_binding {
+            if ticket.window != binding.window {
+                return Err(PatchError::InvalidAdmissionTicket {
+                    reason: "admission ticket window does not match recorded execution window",
+                });
+            }
+            if ticket.window_revision_id != binding.window_revision_id {
+                return Err(PatchError::InvalidAdmissionTicket {
+                    reason: "admission ticket window revision does not match recorded execution binding",
+                });
+            }
+            if ticket.window_registry_digest != binding.window_registry_digest {
+                return Err(PatchError::InvalidAdmissionTicket {
+                    reason: "admission ticket window registry digest does not match recorded execution binding",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Record an at-least-once delivery for `(campaign, endpoint_id, idempotency_key)` at trusted
+    /// UTC timestamp `now_secs`.
     ///
-    /// Derives tenant, campaign identifier, revision, content digest, and current epoch directly
-    /// from `campaign` while enforcing ledger-authoritative pause/halt/completion flags, progress
-    /// generation, gate evaluation version, and exact campaign epoch equality
-    /// (`presented_epoch == auth.max_epoch == campaign.epoch()`) on all forward dispatch states
-    /// (`Queued`, `Dispatched`, `Applying`). New `Queued` executions also require `endpoint_id` to
-    /// belong to `campaign`'s active wave pinned cohort. Post-dispatch outcome and recovery states
-    /// (`RebootPending`, `VerifiedSucceeded`, `FailedTerminal`, `RecoveredAfterFailure`) remain
-    /// permitted on already-started records (including compacted `FailedTerminal` tombstones
-    /// transitioning to `RecoveredAfterFailure`) after pause or halt provided
-    /// `existing.campaign_epoch <= presented_epoch <= authoritative_epoch`.
+    /// New executions (`Queued`) and forward dispatch state advances (`Queued -> Dispatched`,
+    /// `Dispatched -> Applying`) MUST consume a fresh, matching [`EndpointAdmissionTicket`] minted
+    /// by [`CampaignRevision::admit_endpoint_execution_in_ledger`] whose validity bounds cover
+    /// `now_secs`. Exact same-state, same-epoch replays (`DeliveryOutcome::Deduplicated`) and
+    /// post-dispatch or terminal reporting states (`RebootPending`, `VerifiedSucceeded`,
+    /// `FailedTerminal`, `RecoveredAfterFailure`) may pass `None` or an optional matching ticket,
+    /// which is still validated fail-closed against the stored original admission binding if
+    /// supplied.
     ///
     /// # Errors
     ///
-    /// Returns [`PatchError::InvalidField`], [`PatchError::StaleCampaignEpoch`],
-    /// [`PatchError::ExecutionEpochRebind`], [`PatchError::InvalidCampaignState`],
-    /// [`PatchError::EndpointNotInActiveCohort`], [`PatchError::ConcurrentEndpointExecution`],
+    /// Returns [`PatchError::InvalidField`], [`PatchError::InvalidAdmissionTicket`],
+    /// [`PatchError::StaleCampaignEpoch`], [`PatchError::ExecutionEpochRebind`],
+    /// [`PatchError::InvalidCampaignState`], [`PatchError::EndpointNotInActiveCohort`],
+    /// [`PatchError::ConcurrentEndpointExecution`],
     /// [`PatchError::EndpointExecutionAlreadyCompleted`],
     /// [`PatchError::EndpointAttemptLimitExceeded`],
     /// [`PatchError::TenantExecutionLedgerQuotaExceeded`], or
     /// [`PatchError::ExecutionLedgerCapacityExceeded`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "record_delivery binds campaign, target key, epoch, trusted clock, next state, and linear admission ticket explicitly"
+    )]
     pub fn record_delivery(
         &mut self,
         campaign: &CampaignRevision,
         endpoint_id: &str,
         idempotency_key: &str,
         presented_epoch: u64,
+        now_secs: i64,
         next_state: EndpointExecutionState,
+        admission_ticket: Option<EndpointAdmissionTicket>,
     ) -> Result<DeliveryOutcome, PatchError> {
         if !is_valid_campaign_endpoint_id(endpoint_id)
             || idempotency_key.trim().is_empty()
@@ -2227,6 +2383,11 @@ impl EndpointExecutionLedger {
         };
 
         if let Some(existing) = self.records.get_mut(&key) {
+            let stored_binding = StoredAdmissionBinding {
+                window: existing.admitted_window,
+                window_revision_id: existing.admitted_window_revision_id.as_str(),
+                window_registry_digest: existing.admitted_window_registry_digest,
+            };
             if existing.state == next_state {
                 if existing.campaign_epoch != presented_epoch {
                     return Err(PatchError::ExecutionEpochRebind {
@@ -2245,6 +2406,20 @@ impl EndpointExecutionLedger {
                         stale_evaluation,
                     };
                     Self::check_forward_dispatch_authority(campaign, &dispatch_authority)?;
+                    if let Some(ticket) = admission_ticket.as_ref() {
+                        Self::verify_admission_ticket(
+                            ticket,
+                            &AdmissionTicketCheck {
+                                campaign,
+                                endpoint_id,
+                                idempotency_key,
+                                presented_epoch,
+                                now_secs,
+                                expected_binding: Some(stored_binding),
+                                require_active_forward_window: false,
+                            },
+                        )?;
+                    }
                     let preflight_state = ReclaimedWatermarkPreflightState {
                         reclaimed_watermarks: &self.reclaimed_watermarks,
                         reclaimed_tenant_counts: &self.reclaimed_tenant_counts,
@@ -2262,6 +2437,19 @@ impl EndpointExecutionLedger {
                         &tenant_id,
                         &campaign_id,
                         observed_hwm,
+                    )?;
+                } else if let Some(ticket) = admission_ticket.as_ref() {
+                    Self::verify_admission_ticket(
+                        ticket,
+                        &AdmissionTicketCheck {
+                            campaign,
+                            endpoint_id,
+                            idempotency_key,
+                            presented_epoch,
+                            now_secs,
+                            expected_binding: Some(stored_binding),
+                            require_active_forward_window: false,
+                        },
                     )?;
                 }
                 let next_authority = Self::prepare_campaign_authority_in(
@@ -2300,6 +2488,23 @@ impl EndpointExecutionLedger {
                         endpoint_id: endpoint_id.to_owned(),
                     });
                 }
+                let Some(ticket) = admission_ticket.as_ref() else {
+                    return Err(PatchError::InvalidAdmissionTicket {
+                        reason: "forward dispatch requires an admission ticket",
+                    });
+                };
+                Self::verify_admission_ticket(
+                    ticket,
+                    &AdmissionTicketCheck {
+                        campaign,
+                        endpoint_id,
+                        idempotency_key,
+                        presented_epoch,
+                        now_secs,
+                        expected_binding: Some(stored_binding),
+                        require_active_forward_window: true,
+                    },
+                )?;
                 let preflight_state = ReclaimedWatermarkPreflightState {
                     reclaimed_watermarks: &self.reclaimed_watermarks,
                     reclaimed_tenant_counts: &self.reclaimed_tenant_counts,
@@ -2328,6 +2533,22 @@ impl EndpointExecutionLedger {
                     current_epoch: existing.campaign_epoch,
                     presented_epoch,
                 });
+            }
+            if !next_state.is_forward_dispatch_state()
+                && let Some(ticket) = admission_ticket.as_ref()
+            {
+                Self::verify_admission_ticket(
+                    ticket,
+                    &AdmissionTicketCheck {
+                        campaign,
+                        endpoint_id,
+                        idempotency_key,
+                        presented_epoch,
+                        now_secs,
+                        expected_binding: Some(stored_binding),
+                        require_active_forward_window: false,
+                    },
+                )?;
             }
             let next_authority = Self::prepare_campaign_authority_in(
                 &self.campaign_authority,
@@ -2363,12 +2584,31 @@ impl EndpointExecutionLedger {
         }
 
         if let Some(tombstone) = self.terminal_tombstones.get_mut(&key) {
+            let stored_binding = StoredAdmissionBinding {
+                window: tombstone.admitted_window,
+                window_revision_id: tombstone.admitted_window_revision_id.as_str(),
+                window_registry_digest: tombstone.admitted_window_registry_digest,
+            };
             if tombstone.state == next_state {
                 if tombstone.campaign_epoch != presented_epoch {
                     return Err(PatchError::ExecutionEpochRebind {
                         stored_epoch: tombstone.campaign_epoch,
                         requested_epoch: presented_epoch,
                     });
+                }
+                if let Some(ticket) = admission_ticket.as_ref() {
+                    Self::verify_admission_ticket(
+                        ticket,
+                        &AdmissionTicketCheck {
+                            campaign,
+                            endpoint_id,
+                            idempotency_key,
+                            presented_epoch,
+                            now_secs,
+                            expected_binding: Some(stored_binding),
+                            require_active_forward_window: false,
+                        },
+                    )?;
                 }
                 let next_authority = Self::prepare_campaign_authority_in(
                     &self.campaign_authority,
@@ -2398,6 +2638,20 @@ impl EndpointExecutionLedger {
                     current_epoch: tombstone.campaign_epoch,
                     presented_epoch,
                 });
+            }
+            if let Some(ticket) = admission_ticket.as_ref() {
+                Self::verify_admission_ticket(
+                    ticket,
+                    &AdmissionTicketCheck {
+                        campaign,
+                        endpoint_id,
+                        idempotency_key,
+                        presented_epoch,
+                        now_secs,
+                        expected_binding: Some(stored_binding),
+                        require_active_forward_window: false,
+                    },
+                )?;
             }
             let next_authority = Self::prepare_campaign_authority_in(
                 &self.campaign_authority,
@@ -2432,7 +2686,6 @@ impl EndpointExecutionLedger {
                 stale_evaluation,
             },
         )?;
-        self.preflight_reclaimed_watermark_capacity(&tenant_id, &campaign_id, observed_hwm)?;
         let in_active_cohort = campaign
             .active_wave()
             .is_some_and(|wave| wave.pinned_cohort.contains(endpoint_id));
@@ -2441,6 +2694,27 @@ impl EndpointExecutionLedger {
                 endpoint_id: endpoint_id.to_owned(),
             });
         }
+        let Some(ticket) = admission_ticket else {
+            return Err(PatchError::InvalidAdmissionTicket {
+                reason: "forward dispatch requires an admission ticket",
+            });
+        };
+        Self::verify_admission_ticket(
+            &ticket,
+            &AdmissionTicketCheck {
+                campaign,
+                endpoint_id,
+                idempotency_key,
+                presented_epoch,
+                now_secs,
+                expected_binding: None,
+                require_active_forward_window: true,
+            },
+        )?;
+        let admitted_window = ticket.window;
+        let admitted_window_revision_id = ticket.window_revision_id;
+        let admitted_window_registry_digest = ticket.window_registry_digest;
+        self.preflight_reclaimed_watermark_capacity(&tenant_id, &campaign_id, observed_hwm)?;
         if self.durable_succeeded.contains(&target) {
             return Err(PatchError::EndpointExecutionAlreadyCompleted {
                 endpoint_id: endpoint_id.to_owned(),
@@ -2512,6 +2786,9 @@ impl EndpointExecutionLedger {
                 campaign_epoch: presented_epoch,
                 retry_ordinal,
                 attempt: 1,
+                admitted_window,
+                admitted_window_revision_id,
+                admitted_window_registry_digest,
                 state: next_state,
             },
         );
@@ -2688,7 +2965,15 @@ impl EndpointExecutionLedger {
         content_digest: Sha256Digest,
         endpoint_id: &str,
         idempotency_key: &str,
-    ) -> Option<(EndpointExecutionState, u64, u32, u32)> {
+    ) -> Option<(
+        EndpointExecutionState,
+        u64,
+        u32,
+        u32,
+        WindowInterval,
+        String,
+        Sha256Digest,
+    )> {
         let key = ExecutionKey {
             tenant_id: tenant_id.clone(),
             campaign_id: campaign_id.to_owned(),
@@ -2703,6 +2988,9 @@ impl EndpointExecutionLedger {
                 rec.campaign_epoch,
                 rec.attempt,
                 rec.retry_ordinal,
+                rec.admitted_window,
+                rec.admitted_window_revision_id.clone(),
+                rec.admitted_window_registry_digest,
             ));
         }
         self.terminal_tombstones.get(&key).map(|tomb| {
@@ -2711,6 +2999,9 @@ impl EndpointExecutionLedger {
                 tomb.campaign_epoch,
                 tomb.attempt,
                 tomb.retry_ordinal,
+                tomb.admitted_window,
+                tomb.admitted_window_revision_id.clone(),
+                tomb.admitted_window_registry_digest,
             )
         })
     }
