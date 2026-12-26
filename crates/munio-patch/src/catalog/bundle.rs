@@ -468,6 +468,13 @@ pub fn import_offline_catalog_bundle_with_archive(
 /// outer expiration deadline (`now_secs < imported.bundle_expires_at_secs()`) so an imported
 /// witness cannot be replayed onto a different channel or promoted after the outer bundle expires.
 ///
+/// # Security & Authorization Boundary
+///
+/// Although `imported` cryptographically binds `target_channel_id` under a tenant-authorized
+/// [`super::SignerPurpose::OfflineBundle`] signer, callers remain responsible for enforcing
+/// control-plane actor authentication and channel-promotion authorization before executing this
+/// state transition (see [`super::promote_channel_pointer`]).
+///
 /// # Errors
 ///
 /// Returns [`PatchError::CatalogSnapshotExpired`] if `now_secs >= imported.bundle_expires_at_secs()`

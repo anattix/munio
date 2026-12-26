@@ -75,9 +75,15 @@ impl UpdateSeverity {
 pub struct ArtifactEntry {
     /// Canonical artifact identifier (unique within the snapshot).
     pub artifact_id: String,
-    /// Package or update family name (used by exclusions, blocklists, and pins).
+    /// Package or update family name matched **byte-exactly** (case-sensitive, no Unicode folding
+    /// or interior whitespace collapsing) by [`super::VersionControlRule`] exclusions, blocklists,
+    /// and pins. Must be non-empty, `<= MAX_ARTIFACT_NAME_BYTES`, trimmed of leading/trailing
+    /// Unicode whitespace, and free of Unicode control characters.
     pub name: String,
-    /// Canonical version string.
+    /// Canonical version string matched **byte-exactly** (case-sensitive, no Unicode folding or
+    /// interior whitespace collapsing) by [`super::VersionControlRule`] blocklists and pins. Must
+    /// be non-empty, `<= MAX_ARTIFACT_VERSION_BYTES`, trimmed of leading/trailing Unicode
+    /// whitespace, and free of Unicode control characters.
     pub version: String,
     /// Update category.
     pub kind: UpdateKind,

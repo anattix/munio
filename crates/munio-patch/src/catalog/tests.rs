@@ -13441,3 +13441,394 @@ fn invalid_emergency_waiver_surfaces_distinct_status_and_collapses_through_depen
     );
     Ok(())
 }
+
+#[test]
+fn canonical_label_lexical_boundary_pins_byte_exact_contract() -> Result<(), PatchError> {
+    let owner = principal("policy-owner")?;
+    let max_name = "a".repeat(MAX_ARTIFACT_NAME_BYTES);
+    let over_max_name = "a".repeat(MAX_ARTIFACT_NAME_BYTES + 1);
+    let max_version = "1".repeat(MAX_ARTIFACT_VERSION_BYTES);
+    let over_max_version = "1".repeat(MAX_ARTIFACT_VERSION_BYTES + 1);
+
+    let accepted_names = [
+        "openssl",
+        "OpenSSL",
+        "Visual C++ Redistributable",
+        "pkg\u{00A0}name",
+        "openssl\u{200B}fips",
+        "pkg\u{200C}a",
+        "pkg\u{FEFF}a",
+        max_name.as_str(),
+    ];
+    let accepted_versions = [
+        "1.0.0-rc1",
+        "1.0.0-RC1",
+        "1.0 build 2",
+        "1.0\u{00A0}2",
+        "1.0\u{200B}2",
+        "1.0\u{200D}2",
+        "1.0\u{FEFF}2",
+        max_version.as_str(),
+    ];
+    let rejected_common = [
+        "",
+        " openssl",
+        "openssl ",
+        "\topenssl",
+        "openssl\r",
+        "\u{00A0}openssl",
+        "openssl\u{3000}",
+        "\u{2009}1.0",
+        "1.0\u{2028}",
+        "open\0ssl",
+        "open\x1fssl",
+        "open\x7fssl",
+        "open\nssl",
+        "open\tssl",
+        "open\u{0085}ssl",
+        "open\u{009F}ssl",
+    ];
+
+    for name in accepted_names {
+        assert!(
+            is_valid_canonical_label(name, MAX_ARTIFACT_NAME_BYTES),
+            "accepted name `{name:?}` must satisfy is_valid_canonical_label"
+        );
+        let snap = build_snapshot(vec![sample_artifact("art-ok", name, "1.0.0", 1_000)?])?;
+        assert_eq!(snap.validate_structure(), Ok(()));
+        let rule = VersionControlRule {
+            rule_id: String::from("rule-ok"),
+            tenant_id: tenant(),
+            artifact_name: String::from(name),
+            kind: VersionControlKind::Exclusion,
+            owner: owner.clone(),
+            reason: String::from("byte-exact boundary test"),
+            expires_at_secs: 50_000,
+        };
+        assert_eq!(rule.validate(), Ok(()));
+    }
+
+    for version in accepted_versions {
+        assert!(
+            is_valid_canonical_label(version, MAX_ARTIFACT_VERSION_BYTES),
+            "accepted version `{version:?}` must satisfy is_valid_canonical_label"
+        );
+        let snap = build_snapshot(vec![sample_artifact("art-ok", "openssl", version, 1_000)?])?;
+        assert_eq!(snap.validate_structure(), Ok(()));
+        for kind in [
+            VersionControlKind::Blocklist {
+                blocked_version: String::from(version),
+            },
+            VersionControlKind::Pin {
+                pinned_version: String::from(version),
+            },
+        ] {
+            let rule = VersionControlRule {
+                rule_id: String::from("rule-ver-ok"),
+                tenant_id: tenant(),
+                artifact_name: String::from("openssl"),
+                kind,
+                owner: owner.clone(),
+                reason: String::from("byte-exact version boundary test"),
+                expires_at_secs: 50_000,
+            };
+            assert_eq!(rule.validate(), Ok(()));
+        }
+    }
+
+    for bad_name in rejected_common
+        .iter()
+        .copied()
+        .chain(std::iter::once(over_max_name.as_str()))
+    {
+        assert!(
+            !is_valid_canonical_label(bad_name, MAX_ARTIFACT_NAME_BYTES),
+            "rejected name `{bad_name:?}` must fail is_valid_canonical_label"
+        );
+        let snap = build_snapshot(vec![sample_artifact("art-bad", bad_name, "1.0.0", 1_000)?])?;
+        assert_eq!(
+            snap.validate_structure(),
+            Err(PatchError::InvalidField {
+                field: "artifact_entry"
+            })
+        );
+        let rule = VersionControlRule {
+            rule_id: String::from("rule-bad"),
+            tenant_id: tenant(),
+            artifact_name: String::from(bad_name),
+            kind: VersionControlKind::Exclusion,
+            owner: owner.clone(),
+            reason: String::from("rejected name boundary test"),
+            expires_at_secs: 50_000,
+        };
+        assert_eq!(
+            rule.validate(),
+            Err(PatchError::InvalidField {
+                field: "version_control_rule"
+            })
+        );
+    }
+
+    for bad_version in rejected_common
+        .iter()
+        .copied()
+        .chain(std::iter::once(over_max_version.as_str()))
+    {
+        assert!(
+            !is_valid_canonical_label(bad_version, MAX_ARTIFACT_VERSION_BYTES),
+            "rejected version `{bad_version:?}` must fail is_valid_canonical_label"
+        );
+        let snap = build_snapshot(vec![sample_artifact(
+            "art-bad-ver",
+            "openssl",
+            bad_version,
+            1_000,
+        )?])?;
+        assert_eq!(
+            snap.validate_structure(),
+            Err(PatchError::InvalidField {
+                field: "artifact_entry"
+            })
+        );
+        let block_rule = VersionControlRule {
+            rule_id: String::from("rule-bad-block"),
+            tenant_id: tenant(),
+            artifact_name: String::from("openssl"),
+            kind: VersionControlKind::Blocklist {
+                blocked_version: String::from(bad_version),
+            },
+            owner: owner.clone(),
+            reason: String::from("rejected blocklist version"),
+            expires_at_secs: 50_000,
+        };
+        assert_eq!(
+            block_rule.validate(),
+            Err(PatchError::InvalidField {
+                field: "blocked_version"
+            })
+        );
+        let pin_rule = VersionControlRule {
+            rule_id: String::from("rule-bad-pin"),
+            tenant_id: tenant(),
+            artifact_name: String::from("openssl"),
+            kind: VersionControlKind::Pin {
+                pinned_version: String::from(bad_version),
+            },
+            owner: owner.clone(),
+            reason: String::from("rejected pin version"),
+            expires_at_secs: 50_000,
+        };
+        assert_eq!(
+            pin_rule.validate(),
+            Err(PatchError::InvalidField {
+                field: "pinned_version"
+            })
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn canonical_label_rule_matching_is_byte_exact_across_case_space_and_format_variants()
+-> Result<(), PatchError> {
+    let t = tenant();
+    let owner = principal("policy-owner")?;
+    let now = 20_000;
+    let published = 10_000;
+
+    let snap = build_snapshot(vec![
+        sample_artifact("pkg-lower", "openssl", "1.0.0-rc1", published)?,
+        sample_artifact("pkg-upper", "OpenSSL", "1.0.0-RC1", published)?,
+        sample_artifact(
+            "pkg-zwsp",
+            "openssl\u{200B}",
+            "1.0.0\u{200B}-rc1",
+            published,
+        )?,
+        sample_artifact("pkg-space", "open ssl", "1.0.0 rc1", published)?,
+    ])?;
+    let verified = verify_snapshot(snap)?;
+
+    let mut channels = BTreeMap::from([(
+        String::from("prod"),
+        ReleaseChannel::new("prod", t.clone(), 3_600)?,
+    )]);
+    promote_channel_pointer(&mut channels, "prod", &verified, now, &[])?;
+
+    let endpoint = EndpointPatchProfile {
+        tenant_id: t.clone(),
+        target_scope: String::from("prod-web"),
+        os_family: String::from("linux-debian"),
+        installed_artifacts: BTreeSet::new(),
+    };
+
+    let eval_with = |rules: &[VersionControlRule], artifact_id: &str| {
+        let ctx = PatchEligibilityContext {
+            rules,
+            decisions: &[],
+            waivers: &[],
+            now_secs: now,
+        };
+        evaluate_patch_eligibility(&verified, &channels, "prod", &endpoint, artifact_id, &ctx)
+    };
+
+    // Case-distinct exclusion rule for "OpenSSL" matches only "pkg-upper".
+    let excl_upper = [VersionControlRule {
+        rule_id: String::from("excl-upper"),
+        tenant_id: t.clone(),
+        artifact_name: String::from("OpenSSL"),
+        kind: VersionControlKind::Exclusion,
+        owner: owner.clone(),
+        reason: String::from("exclude uppercase label only"),
+        expires_at_secs: now + 3_600,
+    }];
+    assert_eq!(
+        eval_with(&excl_upper, "pkg-upper")?.installability,
+        InstallabilityStatus::BlockedByExclusion {
+            rule_id: String::from("excl-upper")
+        }
+    );
+    for other in ["pkg-lower", "pkg-zwsp", "pkg-space"] {
+        assert_eq!(
+            eval_with(&excl_upper, other)?.installability,
+            InstallabilityStatus::Installable,
+            "rule for `OpenSSL` must not match distinct artifact `{other}`"
+        );
+    }
+
+    // Zero-width format character label remains distinct from plain ASCII label.
+    let excl_zwsp = [VersionControlRule {
+        rule_id: String::from("excl-zwsp"),
+        tenant_id: t.clone(),
+        artifact_name: String::from("openssl\u{200B}"),
+        kind: VersionControlKind::Exclusion,
+        owner: owner.clone(),
+        reason: String::from("exclude zero-width label only"),
+        expires_at_secs: now + 3_600,
+    }];
+    assert_eq!(
+        eval_with(&excl_zwsp, "pkg-zwsp")?.installability,
+        InstallabilityStatus::BlockedByExclusion {
+            rule_id: String::from("excl-zwsp")
+        }
+    );
+    for other in ["pkg-lower", "pkg-upper", "pkg-space"] {
+        assert_eq!(
+            eval_with(&excl_zwsp, other)?.installability,
+            InstallabilityStatus::Installable
+        );
+    }
+
+    // Interior-space label remains distinct from unspaced label.
+    let excl_space = [VersionControlRule {
+        rule_id: String::from("excl-space"),
+        tenant_id: t.clone(),
+        artifact_name: String::from("open ssl"),
+        kind: VersionControlKind::Exclusion,
+        owner: owner.clone(),
+        reason: String::from("exclude interior-space label only"),
+        expires_at_secs: now + 3_600,
+    }];
+    assert_eq!(
+        eval_with(&excl_space, "pkg-space")?.installability,
+        InstallabilityStatus::BlockedByExclusion {
+            rule_id: String::from("excl-space")
+        }
+    );
+    for other in ["pkg-lower", "pkg-upper", "pkg-zwsp"] {
+        assert_eq!(
+            eval_with(&excl_space, other)?.installability,
+            InstallabilityStatus::Installable
+        );
+    }
+
+    // Blocklist version matching is byte-exact (case-distinct version does not match).
+    let block_case_mismatch = [VersionControlRule {
+        rule_id: String::from("block-upper-ver"),
+        tenant_id: t.clone(),
+        artifact_name: String::from("openssl"),
+        kind: VersionControlKind::Blocklist {
+            blocked_version: String::from("1.0.0-RC1"),
+        },
+        owner: owner.clone(),
+        reason: String::from("case mismatch must not block lowercase version"),
+        expires_at_secs: now + 3_600,
+    }];
+    assert_eq!(
+        eval_with(&block_case_mismatch, "pkg-lower")?.installability,
+        InstallabilityStatus::Installable
+    );
+    assert_eq!(
+        eval_with(&block_case_mismatch, "pkg-upper")?.installability,
+        InstallabilityStatus::Installable
+    );
+
+    let block_exact = [VersionControlRule {
+        rule_id: String::from("block-lower-ver"),
+        tenant_id: t.clone(),
+        artifact_name: String::from("openssl"),
+        kind: VersionControlKind::Blocklist {
+            blocked_version: String::from("1.0.0-rc1"),
+        },
+        owner: owner.clone(),
+        reason: String::from("exact lowercase version match"),
+        expires_at_secs: now + 3_600,
+    }];
+    assert_eq!(
+        eval_with(&block_exact, "pkg-lower")?.installability,
+        InstallabilityStatus::BlockedByBlocklist {
+            rule_id: String::from("block-lower-ver")
+        }
+    );
+    assert_eq!(
+        eval_with(&block_exact, "pkg-upper")?.installability,
+        InstallabilityStatus::Installable
+    );
+
+    // Pin version matching is byte-exact on both package name and pinned version.
+    let pin_case_mismatch = [VersionControlRule {
+        rule_id: String::from("pin-upper-mismatch"),
+        tenant_id: t.clone(),
+        artifact_name: String::from("OpenSSL"),
+        kind: VersionControlKind::Pin {
+            pinned_version: String::from("1.0.0-rc1"),
+        },
+        owner: owner.clone(),
+        reason: String::from("pin uppercase package to lowercase version"),
+        expires_at_secs: now + 3_600,
+    }];
+    assert_eq!(
+        eval_with(&pin_case_mismatch, "pkg-upper")?.installability,
+        InstallabilityStatus::BlockedByPin {
+            rule_id: String::from("pin-upper-mismatch"),
+            pinned_version: String::from("1.0.0-rc1"),
+        }
+    );
+    assert_eq!(
+        eval_with(&pin_case_mismatch, "pkg-lower")?.installability,
+        InstallabilityStatus::Installable
+    );
+
+    let pin_exact = [VersionControlRule {
+        rule_id: String::from("pin-upper-exact"),
+        tenant_id: t,
+        artifact_name: String::from("OpenSSL"),
+        kind: VersionControlKind::Pin {
+            pinned_version: String::from("1.0.0-RC1"),
+        },
+        owner,
+        reason: String::from("exact pin match"),
+        expires_at_secs: now + 3_600,
+    }];
+    assert_eq!(
+        eval_with(&pin_exact, "pkg-upper")?.installability,
+        InstallabilityStatus::Installable
+    );
+    assert_eq!(
+        eval_with(&pin_exact, "pkg-lower")?.installability,
+        InstallabilityStatus::Installable
+    );
+
+    Ok(())
+}

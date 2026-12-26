@@ -2135,6 +2135,20 @@ fn collect_descendants_fail_closed(
 /// to `channel_id` and all descendant channels in `channels`. Returns the sorted list of updated
 /// channel IDs (`channel_id` plus its descendants).
 ///
+/// # Security & Authorization Boundary
+///
+/// This function enforces **catalog and channel integrity** only (tenant isolation, channel
+/// hierarchy consistency, snapshot freshness, monotonic sequence & equivocation checks,
+/// revocation monotonicity, and release-age / dual-approver waiver gating) against an already
+/// cryptographically verified [`VerifiedCatalogSnapshot`].
+///
+/// It does **not** enforce **channel-promotion authorization**: a [`VerifiedCatalogSnapshot`]
+/// proves that a tenant-authorized [`super::SignerPurpose::CatalogSnapshot`] signer attested to
+/// the snapshot payload, not that any particular operator or workflow is permitted to advance
+/// `channel_id` (and its descendant channels) to that snapshot. Callers (such as control-plane
+/// admission handlers) MUST independently authenticate the acting principal and verify tenant
+/// RBAC/ABAC authorization to promote `channel_id` before invoking this function.
+///
 /// # Errors
 ///
 /// Returns [`PatchError`] if `channels` has inconsistent keys, `channel_id` is absent, parent or
@@ -2164,6 +2178,12 @@ pub fn promote_channel_pointer(
 /// Archive-aware variant of [`promote_channel_pointer`] consulting an optional
 /// [`DurableRevocationArchive`] whenever `channel_id` or any ancestor pins an archived revocation
 /// checkpoint.
+///
+/// # Security & Authorization Boundary
+///
+/// Like [`promote_channel_pointer`], this function enforces catalog, archive, and channel
+/// integrity invariants only; callers MUST enforce actor authentication and channel-promotion
+/// authorization for `channel_id` before calling it.
 ///
 /// # Errors
 ///
