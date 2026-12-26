@@ -347,8 +347,12 @@ pub trait SiteRepository {
 ///
 /// Every lookup and mutation is explicitly scoped by owning `tenant_id` and MUST execute within
 /// an RLS-bound transaction whose active `munio.tenant_id` equals `tenant_id` / `session.tenant_id()`.
-/// Implementations MUST rehydrate persisted rows through [`BreakGlassSession::restore`] so stored
-/// session state satisfies all lifecycle, termination, revocation, and post-hoc review invariants.
+/// Implementations MUST persist the session's immutable initiation review policy (sourced from
+/// initiation [`crate::break_glass::BreakGlassEvidenceRecord`], NOT the mutable current
+/// [`crate::tenant::Tenant::break_glass_review_policy`]) and rehydrate persisted rows exclusively
+/// through [`BreakGlassSession::restore_with_committed_policy`] so stored session state satisfies
+/// exact committed-policy equality alongside all lifecycle, termination, revocation, and post-hoc
+/// review invariants. Missing or mismatched committed initiation policies MUST fail closed.
 pub trait BreakGlassRepository {
     /// Load a break-glass session owned by `tenant_id` by its identifier.
     ///
@@ -420,7 +424,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::break_glass::{BreakGlassSessionRecord, BreakGlassStatus, BreakGlassTermination};
+    use crate::break_glass::{
+        BreakGlassReviewPolicy, BreakGlassSessionRecord, BreakGlassStatus, BreakGlassTermination,
+    };
     use crate::hierarchy::{
         InheritanceMode, IpPrefix, MAX_ORG_HIERARCHY_DEPTH, OrgUnitId, OrgUnitKind, OrgUnitRecord,
         SiteId, SiteRecord,
@@ -504,6 +510,8 @@ mod tests {
         bindings: Mutex<BTreeMap<PrincipalBindingKey, PrincipalBinding>>,
         delegations: Mutex<BTreeMap<(TenantId, DelegationId), Delegation>>,
         sessions: Mutex<BTreeMap<(TenantId, BreakGlassSessionId), BreakGlassSessionRecord>>,
+        committed_session_policies:
+            Mutex<BTreeMap<(TenantId, BreakGlassSessionId), BreakGlassReviewPolicy>>,
         org_units: Mutex<BTreeMap<(TenantId, OrgUnitId), OrgUnitRecord>>,
         sites: Mutex<BTreeMap<(TenantId, SiteId), SiteRecord>>,
     }
@@ -533,6 +541,7 @@ mod tests {
                 bindings: Mutex::new(BTreeMap::new()),
                 delegations: Mutex::new(BTreeMap::new()),
                 sessions: Mutex::new(BTreeMap::new()),
+                committed_session_policies: Mutex::new(BTreeMap::new()),
                 org_units: Mutex::new(BTreeMap::new()),
                 sites: Mutex::new(BTreeMap::new()),
             }
@@ -1070,12 +1079,26 @@ mod tests {
             session_id: &BreakGlassSessionId,
         ) -> Result<Option<BreakGlassSession>, TenancyError> {
             self.validate_rls_and_tenant(tenant_id)?;
+            let key = (tenant_id.clone(), session_id.clone());
             let guard = self
                 .sessions
                 .lock()
                 .map_err(|_| TenancyError::Repository("sessions mutex poisoned".to_owned()))?;
-            match guard.get(&(tenant_id.clone(), session_id.clone())) {
-                Some(rec) => Ok(Some(BreakGlassSession::restore(rec.clone())?)),
+            let committed_guard = self.committed_session_policies.lock().map_err(|_| {
+                TenancyError::Repository("committed_session_policies mutex poisoned".to_owned())
+            })?;
+            match guard.get(&key) {
+                Some(rec) => {
+                    let committed_policy = committed_guard.get(&key).copied().ok_or_else(|| {
+                        TenancyError::Repository(
+                            "missing committed break-glass initiation policy".to_owned(),
+                        )
+                    })?;
+                    Ok(Some(BreakGlassSession::restore_with_committed_policy(
+                        rec.clone(),
+                        committed_policy,
+                    )?))
+                }
                 None => Ok(None),
             }
         }
@@ -1095,6 +1118,9 @@ mod tests {
                 .sessions
                 .lock()
                 .map_err(|_| TenancyError::Repository("sessions mutex poisoned".to_owned()))?;
+            let mut committed_guard = self.committed_session_policies.lock().map_err(|_| {
+                TenancyError::Repository("committed_session_policies mutex poisoned".to_owned())
+            })?;
             let key = (session.tenant_id().clone(), session.id().clone());
             match expected_revision {
                 None => {
@@ -1110,6 +1136,12 @@ mod tests {
                             actual_revision: session.revision(),
                         });
                     }
+                    if committed_guard.contains_key(&key) {
+                        return Err(TenancyError::Repository(
+                            "stale committed break-glass initiation policy present".to_owned(),
+                        ));
+                    }
+                    committed_guard.insert(key.clone(), session.required_review_policy());
                 }
                 Some(expected) => {
                     let Some(existing_rec) = guard.get(&key) else {
@@ -1124,7 +1156,15 @@ mod tests {
                             actual_revision: existing_rec.revision,
                         });
                     }
-                    let existing = BreakGlassSession::restore(existing_rec.clone())?;
+                    let committed_policy = committed_guard.get(&key).copied().ok_or_else(|| {
+                        TenancyError::Repository(
+                            "missing committed break-glass initiation policy".to_owned(),
+                        )
+                    })?;
+                    let existing = BreakGlassSession::restore_with_committed_policy(
+                        existing_rec.clone(),
+                        committed_policy,
+                    )?;
                     existing.validate_persisted_transition(session)?;
                     // Verify trusted server/database clock before committing any expiration
                     // transition out of Active so skewed callers cannot prematurely expire an
@@ -2531,7 +2571,10 @@ mod tests {
             20_000,
             600,
         )?;
-        let forged_session = BreakGlassSession::restore(session.to_record())?;
+        let forged_session = BreakGlassSession::restore_with_committed_policy(
+            session.to_record(),
+            session.required_review_policy(),
+        )?;
         assert_eq!(
             store.save_session(&forged_session, None),
             Err(TenancyError::InvalidIdentifier {
@@ -2845,6 +2888,208 @@ mod tests {
         // Once trusted DB clock reaches expires_at (30_600), persistence succeeds.
         store.set_trusted_clock(Some(30_600))?;
         store.save_session(&caller_expired, Some(1))?;
+        Ok(())
+    }
+
+    #[test]
+    fn break_glass_repository_enforces_committed_initiation_policy_on_load_and_save()
+    -> Result<(), TenancyError> {
+        use munio_contracts::ids::PrincipalId;
+
+        use crate::break_glass::{
+            AuthenticatedRevoker, BreakGlassEntitlement, BreakGlassReviewPolicy,
+            BreakGlassSessionId,
+        };
+        use crate::identity::{
+            AuthAssurance, BreakGlassPermissions, IssuerId, OrgScope, PrincipalKind, SubjectId,
+            VerifiedIdentity,
+        };
+        use crate::tenant::{DataResidencyPolicy, RegionId, TenantQuotas};
+
+        let tenant_id = TenantId::from_bytes([0x72; 16]);
+        let store = InMemoryRlsStore::new(
+            compliant_deployment(),
+            SimulatedTxContext::bound_for_tenant(app_role(), &tenant_id),
+        );
+
+        let policy_two = BreakGlassReviewPolicy::new(2)?;
+        let policy_three = BreakGlassReviewPolicy::new(3)?;
+        let policy_four = BreakGlassReviewPolicy::new(4)?;
+
+        let eu = RegionId::parse("eu-west-fr")?;
+        let residency = DataResidencyPolicy::new(eu.clone(), vec![eu], true)?;
+        let quotas = TenantQuotas::new(100, 100, 16, 10)?;
+        let mut tenant = Tenant::new_provisioning(
+            tenant_id.clone(),
+            CanonicalSlug::parse("hospital-committed-repo")?,
+            "Hospital Committed Repo",
+            None,
+            residency,
+            quotas,
+        )?;
+        store.create_tenant(&tenant)?;
+        tenant.activate()?;
+        store.update_tenant(&tenant, 1, None, None)?;
+        tenant.update_break_glass_review_policy(policy_three)?;
+        store.update_tenant(&tenant, 2, None, None)?;
+
+        let principal_id = PrincipalId::parse("alice@hospital-committed.invalid")
+            .map_err(|_| TenancyError::InvalidIdentifier { field: "principal" })?;
+        let issuer = IssuerId::parse("https://idp.hospital-committed.invalid")?;
+        let subject = SubjectId::parse("sub-alice-committed")?;
+        let mut binding = PrincipalBinding::new(
+            tenant_id.clone(),
+            principal_id.clone(),
+            PrincipalKind::Human,
+            issuer.clone(),
+            subject.clone(),
+            true,
+            OrgScope::whole_tenant(),
+        )?;
+        let _ = binding.update_break_glass_permissions(BreakGlassPermissions::INITIATOR)?;
+        let identity = VerifiedIdentity::new(
+            principal_id,
+            PrincipalKind::Human,
+            issuer,
+            subject,
+            AuthAssurance::HardwareAttested,
+        )?;
+
+        let session_id = BreakGlassSessionId::parse("bg-committed-01")?;
+        let (session, init_evidence) = BreakGlassSession::initiate(
+            session_id.clone(),
+            &tenant,
+            &identity,
+            BreakGlassEntitlement::DirectBinding(&binding),
+            OrgScope::whole_tenant(),
+            None,
+            "Committed policy persistence check",
+            40_000,
+            600,
+        )?;
+        assert_eq!(init_evidence.required_review_policy(), policy_three);
+        store.save_session(&session, None)?;
+
+        // Tightening the mutable tenant policy later MUST NOT break rehydrating or revoking an
+        // existing session whose immutable committed initiation policy was 3.
+        tenant.update_break_glass_review_policy(policy_four)?;
+        store.update_tenant(&tenant, 3, None, None)?;
+        let mut loaded = store
+            .get_session(&tenant_id, &session_id)?
+            .ok_or(TenancyError::TenantNotFound)?;
+        assert_eq!(loaded.required_review_policy(), policy_three);
+
+        // Prepare a valid revocation transition for save_session tampering probes below.
+        let mut revoked_from_v1 = loaded.clone();
+        revoked_from_v1.revoke(
+            AuthenticatedRevoker {
+                identity: &identity,
+                binding: &binding,
+            },
+            None,
+            "Incident resolved",
+            40_100,
+        )?;
+
+        let key = (tenant_id.clone(), session_id.clone());
+
+        // 1. Downward tampering of the stored row's required_review_policy fails closed on both
+        //    get_session and save_session.
+        {
+            let mut sessions = store
+                .sessions
+                .lock()
+                .map_err(|_| TenancyError::Repository("sessions mutex poisoned".to_owned()))?;
+            if let Some(rec) = sessions.get_mut(&key) {
+                rec.required_review_policy = policy_two;
+            }
+        }
+        assert_eq!(
+            store.get_session(&tenant_id, &session_id),
+            Err(TenancyError::BreakGlassPolicyDowngrade {
+                required: 3,
+                supplied: 2,
+            })
+        );
+        assert_eq!(
+            store.save_session(&revoked_from_v1, Some(1)),
+            Err(TenancyError::BreakGlassPolicyDowngrade {
+                required: 3,
+                supplied: 2,
+            })
+        );
+
+        // 2. Upward tampering of the stored row's required_review_policy fails closed on both
+        //    get_session and save_session.
+        {
+            let mut sessions = store
+                .sessions
+                .lock()
+                .map_err(|_| TenancyError::Repository("sessions mutex poisoned".to_owned()))?;
+            if let Some(rec) = sessions.get_mut(&key) {
+                rec.required_review_policy = policy_four;
+            }
+        }
+        assert_eq!(
+            store.get_session(&tenant_id, &session_id),
+            Err(TenancyError::InvalidIdentifier {
+                field: "required_review_policy",
+            })
+        );
+        assert_eq!(
+            store.save_session(&revoked_from_v1, Some(1)),
+            Err(TenancyError::InvalidIdentifier {
+                field: "required_review_policy",
+            })
+        );
+
+        // Restore the authentic stored policy, then verify missing committed policy fails closed
+        // on both get_session and save_session.
+        {
+            let mut sessions = store
+                .sessions
+                .lock()
+                .map_err(|_| TenancyError::Repository("sessions mutex poisoned".to_owned()))?;
+            if let Some(rec) = sessions.get_mut(&key) {
+                rec.required_review_policy = policy_three;
+            }
+            let mut committed = store.committed_session_policies.lock().map_err(|_| {
+                TenancyError::Repository("committed_session_policies mutex poisoned".to_owned())
+            })?;
+            committed.remove(&key);
+        }
+        assert!(matches!(
+            store.get_session(&tenant_id, &session_id),
+            Err(TenancyError::Repository(_))
+        ));
+        assert!(matches!(
+            store.save_session(&revoked_from_v1, Some(1)),
+            Err(TenancyError::Repository(_))
+        ));
+
+        // Restore committed initiation policy and confirm the legitimate revocation saves cleanly
+        // and keeps the original committed policy intact after update.
+        {
+            let mut committed = store.committed_session_policies.lock().map_err(|_| {
+                TenancyError::Repository("committed_session_policies mutex poisoned".to_owned())
+            })?;
+            committed.insert(key, policy_three);
+        }
+        loaded.revoke(
+            AuthenticatedRevoker {
+                identity: &identity,
+                binding: &binding,
+            },
+            None,
+            "Incident resolved after tenant tightening",
+            40_120,
+        )?;
+        store.save_session(&loaded, Some(1))?;
+        let reloaded = store
+            .get_session(&tenant_id, &session_id)?
+            .ok_or(TenancyError::TenantNotFound)?;
+        assert_eq!(reloaded.revision(), 2);
+        assert_eq!(reloaded.required_review_policy(), policy_three);
         Ok(())
     }
 }

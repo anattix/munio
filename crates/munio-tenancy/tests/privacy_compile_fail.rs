@@ -707,6 +707,112 @@ pub fn mutate_without_revision(binding: PrincipalBinding) {
             builder_stderr.contains("with_break_glass_permissions"),
             "expected E0624 diagnostic to reference with_break_glass_permissions, got:\n{builder_stderr}"
         );
+
+        // Positive control for break-glass rehydration: committed-policy rehydration MUST remain
+        // publicly callable so negative controls below prove visibility/removal rather than broken
+        // imports or type signatures.
+        let committed_restore_positive_snippet = r#"
+use munio_tenancy::break_glass::{
+    BreakGlassReviewPolicy, BreakGlassSession, BreakGlassSessionRecord,
+};
+use munio_tenancy::error::TenancyError;
+
+pub fn rehydrate_with_committed_policy(
+    record: BreakGlassSessionRecord,
+    committed: BreakGlassReviewPolicy,
+) -> Result<BreakGlassSession, TenancyError> {
+    BreakGlassSession::restore_with_committed_policy(record, committed)
+}
+"#;
+        let committed_pos_out = compile_metadata_snippet(
+            &rustc,
+            &deps_dirs,
+            rlib,
+            tmp.path(),
+            &format!("break_glass_restore_committed_pos_{idx}"),
+            committed_restore_positive_snippet,
+        )?;
+        assert!(
+            committed_pos_out.status.success(),
+            "positive control BreakGlassSession::restore_with_committed_policy failed against {}:\n{}",
+            rlib.display(),
+            String::from_utf8_lossy(&committed_pos_out.stderr)
+        );
+
+        // Negative control 4: bare `BreakGlassSession::restore` must be private outside
+        // `break_glass`, failing specifically and exclusively with E0624.
+        let bare_restore_snippet = r#"
+use munio_tenancy::break_glass::{BreakGlassSession, BreakGlassSessionRecord};
+use munio_tenancy::error::TenancyError;
+
+pub fn bypass_committed_policy(
+    record: BreakGlassSessionRecord,
+) -> Result<BreakGlassSession, TenancyError> {
+    BreakGlassSession::restore(record)
+}
+"#;
+        let bare_restore_out = compile_metadata_snippet(
+            &rustc,
+            &deps_dirs,
+            rlib,
+            tmp.path(),
+            &format!("break_glass_bare_restore_private_{idx}"),
+            bare_restore_snippet,
+        )?;
+        let bare_restore_stderr = String::from_utf8_lossy(&bare_restore_out.stderr);
+        assert!(
+            !bare_restore_out.status.success(),
+            "private BreakGlassSession::restore unexpectedly compiled against {}",
+            rlib.display()
+        );
+        assert_eq!(
+            extract_rustc_error_codes(&bare_restore_stderr),
+            BTreeSet::from(["E0624".to_owned()]),
+            "expected ONLY rustc diagnostic E0624 for private BreakGlassSession::restore, got:\n{bare_restore_stderr}"
+        );
+        assert!(
+            bare_restore_stderr.contains("restore"),
+            "expected E0624 diagnostic to reference restore, got:\n{bare_restore_stderr}"
+        );
+
+        // Negative control 5: removed `BreakGlassSession::restore_with_minimum_policy` must fail
+        // specifically and exclusively with E0599.
+        let min_policy_restore_snippet = r#"
+use munio_tenancy::break_glass::{
+    BreakGlassReviewPolicy, BreakGlassSession, BreakGlassSessionRecord,
+};
+use munio_tenancy::error::TenancyError;
+
+pub fn bypass_exact_committed_policy(
+    record: BreakGlassSessionRecord,
+    min_policy: BreakGlassReviewPolicy,
+) -> Result<BreakGlassSession, TenancyError> {
+    BreakGlassSession::restore_with_minimum_policy(record, min_policy)
+}
+"#;
+        let min_policy_out = compile_metadata_snippet(
+            &rustc,
+            &deps_dirs,
+            rlib,
+            tmp.path(),
+            &format!("break_glass_min_policy_removed_{idx}"),
+            min_policy_restore_snippet,
+        )?;
+        let min_policy_stderr = String::from_utf8_lossy(&min_policy_out.stderr);
+        assert!(
+            !min_policy_out.status.success(),
+            "removed BreakGlassSession::restore_with_minimum_policy unexpectedly compiled against {}",
+            rlib.display()
+        );
+        assert_eq!(
+            extract_rustc_error_codes(&min_policy_stderr),
+            BTreeSet::from(["E0599".to_owned()]),
+            "expected ONLY rustc diagnostic E0599 for removed BreakGlassSession::restore_with_minimum_policy, got:\n{min_policy_stderr}"
+        );
+        assert!(
+            min_policy_stderr.contains("restore_with_minimum_policy"),
+            "expected E0599 diagnostic to reference restore_with_minimum_policy, got:\n{min_policy_stderr}"
+        );
     }
 
     Ok(())

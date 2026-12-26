@@ -166,6 +166,13 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `mirror.gcr.io/library/postgres:<major>-alpine@sha256:...` digests and added fail-closed
   policy enforcement for both `postgres-rls-conformance-matrix` and `postgres-rls-conformance` in
   `xtask/src/policy/matrix.rs`.
+- **Committed initiation policy required for break-glass rehydration (`munio-tenancy`):**
+  Restricted `BreakGlassSession::restore` to module-private visibility and removed the weaker
+  lower-bound-only `BreakGlassSession::restore_with_minimum_policy` entry point so
+  `BreakGlassSession::restore_with_committed_policy` is the sole public persistence-rehydration
+  constructor. Updated `BreakGlassRepository` documentation and in-memory test repositories to
+  persist immutable initiation policies on insert and fail closed on missing or mismatched
+  committed policies across both load and save paths.
 - **Breaking trait addition (`munio-approver-verify`):** Added required method
   `ReplayStore::is_exact_pair_consumed(&self, key: &ReplayKey) -> Result<bool, ApproverError>` so
   execution permit reconciliation can distinguish an exact consumed

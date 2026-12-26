@@ -118,12 +118,12 @@ pub mod ports;
 pub mod tenant;
 
 /// Tracks whether an aggregate value was produced directly by a persistence-rehydration
-/// constructor (`restore` / `from_persisted`) without passing through a domain creation or
-/// mutation method.
+/// constructor (`restore` / `restore_with_committed_policy` / `from_persisted`) without passing
+/// through a domain creation or mutation method.
 ///
 /// `PartialEq` and `Eq` intentionally ignore the provenance flag so round-tripping
-/// `Aggregate::restore(agg.to_record()) == agg` preserves domain-value equality while repository
-/// write paths reject unmutated rehydrated snapshots submitted as forged writes.
+/// rehydrated snapshots preserves domain-value equality while repository write paths reject
+/// unmutated rehydrated snapshots submitted as forged writes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RehydrationMarker(bool);
 
