@@ -214,8 +214,19 @@ pub(super) fn is_valid_bounded_text(text: &str, max_bytes: usize) -> bool {
 }
 
 /// Shared canonical label validator enforced identically on catalog artifact names/versions and
-/// version-control rule names/versions so leading/trailing whitespace or control characters cannot
-/// cause silent rule mismatches.
+/// version-control rule names/versions so empty strings, over-length strings, leading/trailing
+/// Unicode whitespace (`str::trim`), and Unicode control characters (`char::is_control`) are
+/// rejected uniformly.
+///
+/// # Byte-Exact Identity Contract
+///
+/// Labels are compared **byte-exactly** (`str::eq`) across [`ArtifactEntry`] and
+/// [`VersionControlRule`] matching without case folding, Unicode normalization, or interior
+/// whitespace collapsing. Consequently, interior whitespace, case variants (for example
+/// `"OpenSSL"` vs `"openssl"`), and non-control Unicode format characters (such as zero-width
+/// code points) remain accepted if trimmed and within `max_bytes`, and remain distinct identities
+/// during rule evaluation. Catalog producers and rule authors must emit the exact canonical UTF-8
+/// label spelling expected for matching.
 pub(super) fn is_valid_canonical_label(text: &str, max_bytes: usize) -> bool {
     !text.is_empty()
         && text.len() <= max_bytes

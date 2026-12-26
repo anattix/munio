@@ -27,12 +27,13 @@ pub enum VersionControlKind {
     Exclusion,
     /// Block a specific artifact version from installation until expiry.
     Blocklist {
-        /// Blocked version string.
+        /// Blocked version string matched **byte-exactly** against [`super::ArtifactEntry::version`].
         blocked_version: String,
     },
     /// Pin package to an exact approved version until expiry.
     Pin {
-        /// Exact pinned version string.
+        /// Exact pinned version string matched **byte-exactly** against
+        /// [`super::ArtifactEntry::version`].
         pinned_version: String,
     },
 }
@@ -48,13 +49,17 @@ pub(super) const MAX_VERSION_CONTROL_RULE_TTL_SECS_I64: i64 = 31_536_000;
 /// Control-plane admission enforces tenant ownership and principal authorization on `owner` before
 /// persisting rules; domain evaluators enforce structural metadata validity and the
 /// [`MAX_VERSION_CONTROL_RULE_TTL_SECS`] expiry horizon via [`Self::validate_at`].
+///
+/// Rule matching on `artifact_name` and version fields is **byte-exact** (`str::eq`): case
+/// variants, interior whitespace, and non-control Unicode format characters are not normalized and
+/// remain distinct identities.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VersionControlRule {
     /// Stable rule identifier.
     pub rule_id: String,
     /// Tenant owning this rule.
     pub tenant_id: TenantId,
-    /// Package name matched by this rule (`ArtifactEntry::name`).
+    /// Package name matched **byte-exactly** against [`super::ArtifactEntry::name`].
     pub artifact_name: String,
     /// Exclusion, blocklist, or pin semantics.
     pub kind: VersionControlKind,
