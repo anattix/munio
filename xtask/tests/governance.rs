@@ -8707,21 +8707,59 @@ fn policy_check_rejects_native_ci_matrix_and_aggregate_drift() -> Result<(), Str
         Err("ci-custody-seal-job-drift".to_owned())
     );
 
-    // 6b. Dropping required primary-Linux steps (all-target `cargo fetch --locked`,
-    //     aarch64/FreeBSD cross-target check, `umask 0002` nextest, or approver release feature
-    //     provenance check) fails closed.
-    for dropped_block in [
+    // 6b. Dropping or duplicating any required primary-Linux step (toolchain version check,
+    //     all-target `cargo fetch --locked`, format check, clippy, Windows cross-target check,
+    //     aarch64/FreeBSD cross-target check, nextest, `umask 0002` nextest, doc tests, rustdoc
+    //     warnings check, approver release feature provenance check, or policy/hygiene gate) fails
+    //     closed.
+    for required_block in [
+        "      - name: Verify pinned toolchain\n        run: rustc --version && cargo --version\n",
         "      - name: Fetch locked dependencies for all targets\n        run: cargo fetch --locked\n",
+        "      - name: Format check\n        run: cargo fmt --all -- --check\n",
+        "      - name: Clippy check\n        run: |\n          cargo clippy --workspace --all-targets --locked -- -D warnings\n          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings\n",
+        "      - name: Windows cross-target check\n        env:\n          RUSTFLAGS: \"-D warnings\"\n        run: |\n          rustup target add x86_64-pc-windows-msvc\n          cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc\n          cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings\n          cargo clippy --workspace --all-targets --all-features --locked --target x86_64-pc-windows-msvc -- -D warnings\n",
         "      - name: Unix cross-target check\n        env:\n          RUSTFLAGS: \"-D warnings\"\n        run: |\n          rustup target add aarch64-unknown-linux-gnu x86_64-unknown-freebsd\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target aarch64-unknown-linux-gnu\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --locked --target x86_64-unknown-freebsd\n          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target x86_64-unknown-freebsd\n",
+        "      - name: Nextest suite (CI profile)\n        run: |\n          cargo nextest run --workspace --locked --profile ci\n          cargo nextest run --workspace --all-features --locked --profile ci\n",
+        "      - name: Nextest suite under umask 0002 (CI profile)\n        run: |\n          umask 0002\n          cargo nextest run --workspace --locked --profile ci\n",
+        "      - name: Doc tests\n        run: |\n          cargo test --workspace --doc --locked\n          cargo test --workspace --doc --locked --all-features\n",
+        "      - name: Rustdoc warnings check\n        env:\n          RUSTDOCFLAGS: \"-D warnings\"\n        run: |\n          cargo doc --workspace --no-deps --locked\n          cargo doc --workspace --no-deps --all-features --locked\n",
+        "      - name: Approver release feature provenance check\n        run: |\n          set -euo pipefail\n          approver_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-approver-release.XXXXXX\")\"\n          trap 'rm -rf \"${approver_target_dir}\"' EXIT\n          cargo build --locked --profile release --target-dir \"${approver_target_dir}\" --package munio-approver-app --bin munio-approve\n          approver_bin=\"$(realpath \"${approver_target_dir}/release/munio-approve\")\"\n          version_text=\"$(\"${approver_bin}\" version)\"\n          printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.[0-9]+([+-][0-9A-Za-z.-]+)? features=none$'\n          \"${approver_bin}\" version -o json | jq -e '.binary == \"munio-approve\" and (.version | type == \"string\" and length > 0) and (.compiled_features | type == \"array\" and length == 0)' >/dev/null\n",
+        "      - name: Policy and hygiene gates\n        run: |\n          set -euo pipefail\n          xtask_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-xtask-policy.XXXXXX\")\"\n          trap 'rm -rf \"${xtask_target_dir}\"' EXIT\n          cargo build --locked --profile dev --target-dir \"${xtask_target_dir}\" --package xtask --bin xtask\n          xtask_bin=\"$(realpath \"${xtask_target_dir}/debug/xtask\")\"\n          (cd /tmp && \"${xtask_bin}\" policy-check --root \"${GITHUB_WORKSPACE}\")\n          cargo xtask hygiene --rules-file ci/hygiene-rules.toml\n",
+    ] {
+        let dropped_ci = orig_ci.replacen(required_block, "", 1);
+        assert_ne!(dropped_ci, orig_ci);
+        fs::write(&ci_path, &dropped_ci)
+            .map_err(|e| format!("write dropped-primary-step ci.yml: {e}"))?;
+        let dropped_err = run_policy_check_clean_env(seed_str);
+        assert!(
+            matches!(
+                dropped_err.as_ref().map_err(String::as_str),
+                Err("ci-matrix-job-drift" | "ci-custody-seal-job-drift")
+            ),
+            "expected drift failure when dropping primary step, got {dropped_err:?}"
+        );
+
+        let duplicated_ci = orig_ci.replacen(
+            required_block,
+            &format!("{required_block}{required_block}"),
+            1,
+        );
+        assert_ne!(duplicated_ci, orig_ci);
+        fs::write(&ci_path, &duplicated_ci)
+            .map_err(|e| format!("write duplicated-primary-step ci.yml: {e}"))?;
+        assert_eq!(
+            run_policy_check_clean_env(seed_str),
+            Err("ci-matrix-job-drift".to_owned())
+        );
+    }
+    for dropped_line in [
         "          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target aarch64-unknown-linux-gnu\n",
         "          cargo check -p munio-store-local -p munio-trust-anchor -p munio-approver-app --all-targets --all-features --locked --target x86_64-unknown-freebsd\n",
-        "      - name: Nextest suite under umask 0002 (CI profile)\n        run: |\n          umask 0002\n          cargo nextest run --workspace --locked --profile ci\n",
-        "      - name: Approver release feature provenance check\n        run: |\n          set -euo pipefail\n          approver_target_dir=\"$(mktemp -d \"${RUNNER_TEMP:-/tmp}/munio-approver-release.XXXXXX\")\"\n          trap 'rm -rf \"${approver_target_dir}\"' EXIT\n          cargo build --locked --profile release --target-dir \"${approver_target_dir}\" --package munio-approver-app --bin munio-approve\n          approver_bin=\"$(realpath \"${approver_target_dir}/release/munio-approve\")\"\n          version_text=\"$(\"${approver_bin}\" version)\"\n          printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.[0-9]+([+-][0-9A-Za-z.-]+)? features=none$'\n          \"${approver_bin}\" version -o json | jq -e '.binary == \"munio-approve\" and (.version | type == \"string\" and length > 0) and (.compiled_features | type == \"array\" and length == 0)' >/dev/null\n",
     ] {
-        let drifted_ci = orig_ci.replace(dropped_block, "");
+        let drifted_ci = orig_ci.replace(dropped_line, "");
         assert_ne!(drifted_ci, orig_ci);
         fs::write(&ci_path, &drifted_ci)
-            .map_err(|e| format!("write dropped-primary-step ci.yml: {e}"))?;
+            .map_err(|e| format!("write dropped-primary-line ci.yml: {e}"))?;
         assert_eq!(
             run_policy_check_clean_env(seed_str),
             Err("ci-matrix-job-drift".to_owned())
@@ -8738,6 +8776,35 @@ fn policy_check_rejects_native_ci_matrix_and_aggregate_drift() -> Result<(), Str
         run_policy_check_clean_env(seed_str),
         Err("ci-matrix-job-drift".to_owned())
     );
+
+    // 6b2. Missing or unknown `[gates.custody_seal_gate].precondition` in `ci/gates.toml` fails
+    //      closed with stable diagnostics.
+    fs::write(&ci_path, &orig_ci).map_err(|e| format!("restore ci.yml: {e}"))?;
+    let gates_path = seed.join("ci/gates.toml");
+    let orig_gates =
+        fs::read_to_string(&gates_path).map_err(|e| format!("read gates.toml: {e}"))?;
+    for (needle, replacement, expected_err) in [
+        (
+            "precondition = \"locked-toolchain-and-offline-metadata-cache\"\n",
+            "",
+            "missing-custody-seal-gate-binding",
+        ),
+        (
+            "precondition = \"locked-toolchain-and-offline-metadata-cache\"",
+            "precondition = \"none\"",
+            "invalid-custody-seal-gate-contract",
+        ),
+    ] {
+        let mutated_gates = orig_gates.replacen(needle, replacement, 1);
+        assert_ne!(mutated_gates, orig_gates);
+        fs::write(&gates_path, &mutated_gates)
+            .map_err(|e| format!("write mutated gates.toml: {e}"))?;
+        assert_eq!(
+            run_policy_check_clean_env(seed_str),
+            Err(expected_err.to_owned())
+        );
+    }
+    fs::write(&gates_path, &orig_gates).map_err(|e| format!("restore gates.toml: {e}"))?;
 
     // 6c. Dropping PostgreSQL 18 or 19, weakening `MUNIO_REQUIRE_LIVE_PG`, tampering with a
     //     PostgreSQL image digest, or drifting the `postgres-rls-conformance` aggregate job fails
