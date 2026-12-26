@@ -3166,7 +3166,7 @@ mod tests {
             consumer.clone(),
             1_000,
         )?;
-        let mut lease = IssuedLease::issue_with_max_lifetime(auth_1000, "lease-42", 300, 1_000)?;
+        let lease = IssuedLease::issue_with_max_lifetime(auth_1000, "lease-42", 300, 1_000)?;
         assert_eq!(lease.lease_id(), "lease-42");
         assert_eq!(lease.tenant_id(), &ta);
         assert_eq!(lease.principal_id(), &consumer);
@@ -3175,7 +3175,7 @@ mod tests {
             WorkloadAuthClass::OidcWorkloadIdentity
         );
         assert_eq!(
-            lease.current_auth_class(),
+            lease.current_auth_class()?,
             WorkloadAuthClass::OidcWorkloadIdentity
         );
         assert_eq!(
@@ -3185,9 +3185,9 @@ mod tests {
         assert_eq!(lease.original_issued_at_secs(), 1_000);
         assert_eq!(lease.max_total_lifetime_secs(), 1_000);
         assert_eq!(lease.max_expires_at_secs(), 2_000);
-        assert_eq!(lease.reauth_generation(), 1);
-        assert_eq!(lease.expires_at_secs(), 1_300);
-        assert_eq!(lease.renewal_threshold_secs(), 1_200);
+        assert_eq!(lease.reauth_generation()?, 1);
+        assert_eq!(lease.expires_at_secs()?, 1_300);
+        assert_eq!(lease.renewal_threshold_secs()?, 1_200);
         assert_eq!(lease.state_at(999), LeaseState::Expired);
         assert_eq!(lease.state_at(1_000), LeaseState::Active);
         assert_eq!(lease.state_at(1_199), LeaseState::Active);
@@ -3292,8 +3292,8 @@ mod tests {
             ),
             Err(SecretsError::LeaseExpired)
         );
-        assert_eq!(lease.reauth_generation(), 2);
-        assert_eq!(lease.expires_at_secs(), 2_000);
+        assert_eq!(lease.reauth_generation()?, 2);
+        assert_eq!(lease.expires_at_secs()?, 2_000);
         assert_eq!(lease.state_at(1_200), LeaseState::Active);
         lease.revoke();
         assert_eq!(lease.state_at(1_200), LeaseState::Revoked);
@@ -6558,7 +6558,7 @@ mod tests {
             MAX_WORKLOAD_TOKEN_TTL_SECS,
         )?;
         assert_eq!(
-            lease_exact.expires_at_secs(),
+            lease_exact.expires_at_secs()?,
             TEST_ISSUED_AT + MAX_WORKLOAD_TOKEN_TTL_SECS
         );
 
@@ -6569,7 +6569,7 @@ mod tests {
             &renew_store,
             Arc::new(renew_clock.clone()),
         );
-        let mut renewable = IssuedLease::issue_with_max_lifetime(
+        let renewable = IssuedLease::issue_with_max_lifetime(
             oidc_auth_on_verifier(
                 &mut renew_verifier,
                 &renew_clock,
@@ -6605,7 +6605,7 @@ mod tests {
             )?,
             MAX_WORKLOAD_TOKEN_TTL_SECS,
         )?;
-        assert_eq!(renewable.reauth_generation(), 2);
+        assert_eq!(renewable.reauth_generation()?, 2);
 
         Ok(())
     }
@@ -8907,7 +8907,7 @@ mod tests {
             consumer.clone(),
         )?;
         let lease = IssuedLease::issue(app_auth_ok, "lease-ok", 600)?;
-        assert_eq!(lease.expires_at_secs(), TEST_ISSUED_AT + 622);
+        assert_eq!(lease.expires_at_secs()?, TEST_ISSUED_AT + 622);
 
         // Wrong issuer, wrong consumer, disallowed CIDR, nil tenant, and unregistered SecretID all fail closed.
         let fresh_wrap =
@@ -10619,9 +10619,9 @@ mod tests {
             ta.clone(),
             workload.clone(),
         )?;
-        let mut lease = IssuedLease::issue(auth0, "lease-upgrade", 300)?;
+        let lease = IssuedLease::issue(auth0, "lease-upgrade", 300)?;
         assert_eq!(lease.original_auth_class(), WorkloadAuthClass::AppRole);
-        assert_eq!(lease.current_auth_class(), WorkloadAuthClass::AppRole);
+        assert_eq!(lease.current_auth_class()?, WorkloadAuthClass::AppRole);
         assert_eq!(lease.original_max_token_ttl_secs(), 600);
 
         let leaf_pk = [0x44u8; 32];
@@ -10738,12 +10738,12 @@ mod tests {
         )?;
         assert_eq!(lease.original_auth_class(), WorkloadAuthClass::AppRole);
         assert_eq!(
-            lease.current_auth_class(),
+            lease.current_auth_class()?,
             WorkloadAuthClass::SpiffeWorkloadApi
         );
         assert_eq!(lease.original_max_token_ttl_secs(), 600);
         assert_eq!(lease.authorized_spiffe_ids(), BTreeSet::from([spiffe_a]));
-        assert_eq!(lease.reauth_generation(), 2);
+        assert_eq!(lease.reauth_generation()?, 2);
 
         // 5. Downgrade SPIFFE -> AppRole unconditionally rejected.
         wrap_clock.set(TEST_ISSUED_AT + 200);
@@ -14053,7 +14053,7 @@ mod tests {
         );
 
         // 2. Direct revocation via a retained IssuedLease clone revokes original lease and blocks renew().
-        let mut lease_a = IssuedLease::issue(
+        let lease_a = IssuedLease::issue(
             oidc_auth(ta.clone(), consumer.clone(), TEST_ISSUED_AT)?,
             "lease-shared-2",
             600,
@@ -18373,7 +18373,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             Some(BTreeSet::from([SecretPurpose::DatabaseCredential])),
             Some(BTreeSet::from([String::from("db/app/readonly")])),
         )?;
-        let mut renewed = lease;
+        let renewed = lease;
         renewed.renew(narrower_reauth, 300)?;
         assert_eq!(
             renewed.allowed_purposes(),
@@ -19995,7 +19995,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         )?;
         assert_eq!(auth_before.trust_policy_generation(), 1);
         let lease_before = IssuedLease::issue(auth_before, "lease-gen-1", 300)?;
-        assert_eq!(lease_before.trust_policy_generation(), 1);
+        assert_eq!(lease_before.trust_policy_generation()?, 1);
         verifier.verify_lease_policy_generation(&lease_before)?;
 
         // Removing trust policies monotonically increments trust_policy_generation and blocks reuse.
@@ -20029,7 +20029,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         assert_eq!(verifier.trust_policy_generation(), 4);
         verifier.remove_approle_identity(&ta, &app_role)?;
         assert_eq!(verifier.trust_policy_generation(), 5);
-        assert!(lease_before.trust_policy_generation() < verifier.trust_policy_generation());
+        assert!(lease_before.trust_policy_generation()? < verifier.trust_policy_generation());
         Ok(())
     }
 
@@ -21888,7 +21888,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             consumer_b.clone(),
         )?;
         let lease_a = IssuedLease::issue(lease_auth_a, "lease-gen-a", 600)?;
-        let mut lease_b = IssuedLease::issue(lease_auth_b, "lease-gen-b", 600)?;
+        let lease_b = IssuedLease::issue(lease_auth_b, "lease-gen-b", 600)?;
 
         let gen_a_before = verifier.tenant_trust_policy_generation(&ta)?;
         let gen_b_before = verifier.tenant_trust_policy_generation(&tb)?;
@@ -31678,7 +31678,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
 
         // Issue lease, keep an original clone, and construct caller contexts BEFORE narrowing.
         let auth0 = make_oidc_auth(&verifier, "narrow-jti-0", TEST_ISSUED_AT)?;
-        let mut renewed_lease = IssuedLease::issue(auth0, "lease-narrow-1", 300)?;
+        let renewed_lease = IssuedLease::issue(auth0, "lease-narrow-1", 300)?;
         let original_lease = renewed_lease.clone();
         assert_eq!(original_lease, renewed_lease);
 
@@ -31814,7 +31814,8 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             narrowed_prefixes.clone(),
         )?;
 
-        // 1. Both original_lease and renewed_lease immediately expose the narrowed live scope.
+        // 1. Both original_lease, renewed_lease, and caller.lease() read-only views immediately
+        // expose the narrowed live scope, updated expiry, and reauth/trust-policy generations.
         assert_eq!(original_lease, renewed_lease);
         assert_eq!(original_lease.authorized_spiffe_ids(), narrowed_spiffes);
         assert_eq!(renewed_lease.authorized_spiffe_ids(), narrowed_spiffes);
@@ -31822,8 +31823,25 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         assert_eq!(renewed_lease.allowed_purposes(), narrowed_purposes);
         assert_eq!(original_lease.allowed_path_prefixes(), narrowed_prefixes);
         assert_eq!(renewed_lease.allowed_path_prefixes(), narrowed_prefixes);
-        assert_eq!(original_lease.reauth_generation(), 2);
-        assert_eq!(renewed_lease.reauth_generation(), 2);
+        assert_eq!(original_lease.reauth_generation()?, 2);
+        assert_eq!(renewed_lease.reauth_generation()?, 2);
+        assert_eq!(original_lease.expires_at_secs()?, t1 + 300);
+        assert_eq!(renewed_lease.expires_at_secs()?, t1 + 300);
+        assert_eq!(caller_before.lease().expires_at_secs()?, t1 + 300);
+        assert_eq!(caller_before.lease().reauth_generation()?, 2);
+        assert_eq!(
+            caller_before.lease().trust_policy_generation()?,
+            renewed_lease.trust_policy_generation()?
+        );
+        assert_eq!(caller_before.lease().allowed_purposes(), narrowed_purposes);
+        assert_eq!(
+            caller_before.lease().allowed_path_prefixes(),
+            narrowed_prefixes
+        );
+        assert_eq!(
+            caller_before.lease().authorized_spiffe_ids(),
+            narrowed_spiffes
+        );
 
         // Constructing a new caller context with removed/widened scope fails on BOTH original and
         // renewed lease handles.
@@ -31917,11 +31935,15 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         )?;
         let t2 = t1 + 50;
         let reauth_no_pki = make_oidc_auth(&verifier, "narrow-jti-2", t2)?;
-        renewed_lease.renew_with_policy(
-            reauth_no_pki,
-            300,
-            LeaseRenewalPolicy::SameAuthClassOnly,
-        )?;
+        // Renew via the separately retained sibling clone via &self (renew() convenience wrapper)
+        // to verify shared renewal authority propagates expiry and narrowed scope to original and
+        // sibling contexts alike.
+        original_lease.renew(reauth_no_pki, 300)?;
+        assert_eq!(renewed_lease.expires_at_secs()?, t2 + 300);
+        assert_eq!(caller_before.lease().expires_at_secs()?, t2 + 300);
+        assert_eq!(caller_after.lease().expires_at_secs()?, t2 + 300);
+        assert_eq!(renewed_lease.reauth_generation()?, 3);
+        assert_eq!(caller_before.lease().reauth_generation()?, 3);
         let clock_t2 = FixedClock::new(t2 + 5);
         for ctx in [&caller_before, &caller_after, &caller_from_original] {
             assert!(matches!(
@@ -31973,7 +31995,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         )?;
         let t3 = t2 + 20;
         let auth_exp = make_oidc_auth(&verifier, "narrow-jti-exp-0", t3)?;
-        let mut exp_renewed = IssuedLease::issue(auth_exp, "lease-narrow-exp", 200)?;
+        let exp_renewed = IssuedLease::issue(auth_exp, "lease-narrow-exp", 200)?;
         let exp_original = exp_renewed.clone();
         let exp_caller_before = WorkloadCallerContext::from_lease(
             exp_original.clone(),
@@ -31996,7 +32018,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
             narrowed_purposes.clone(),
             narrowed_prefixes.clone(),
         )?;
-        let expired_at = exp_renewed.expires_at_secs();
+        let expired_at = exp_renewed.expires_at_secs()?;
         clock.set(expired_at);
         let clock_expired = FixedClock::new(expired_at);
         assert_eq!(exp_original.state_at(expired_at), LeaseState::Expired);
@@ -32023,7 +32045,7 @@ TNrik/63KFkRfPDtykliCXW/dwtGWiCB5WlojBzF4L8B
         )?;
         let t5 = expired_at + 10;
         let auth_rev = make_oidc_auth(&verifier, "narrow-jti-rev-0", t5)?;
-        let mut rev_renewed = IssuedLease::issue(auth_rev, "lease-narrow-rev", 300)?;
+        let rev_renewed = IssuedLease::issue(auth_rev, "lease-narrow-rev", 300)?;
         let rev_original = rev_renewed.clone();
         let rev_caller_before = WorkloadCallerContext::from_lease(
             rev_original.clone(),

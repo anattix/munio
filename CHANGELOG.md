@@ -162,12 +162,16 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   `WorkItem` scoped strictly to the current execution delivery envelope.
 
 ### Fixed
-- **Live lease renewal scope narrowing & constant-time channel-binding quota matching (`munio-secrets`):**
-  Propagated `IssuedLease::renew` / `IssuedLease::renew_with_policy` scope narrowing across shared
-  live lease authorization state so cloned `IssuedLease` handles and previously constructed
-  `WorkloadCallerContext` instances immediately reject removed SPIFFE identities, secret purposes,
-  or secret path prefixes, and switched `munio-secrets` per-channel consumed-nonce quota counting
-  to `ct_eq_slices`.
+- **Live lease renewal scope narrowing, read-only caller lease views, & constant-time channel-binding quota matching (`munio-secrets`):**
+  Propagated `IssuedLease::renew(&self, ...)` / `IssuedLease::renew_with_policy(&self, ...)` scope
+  narrowing across shared live lease authorization state so cloned `IssuedLease` handles and
+  previously constructed `WorkloadCallerContext` instances immediately reject removed SPIFFE
+  identities, secret purposes, or secret path prefixes; exposed a read-only `IssuedLeaseView<'_>`
+  from `WorkloadCallerContext::lease()` (removing renewal/revocation capability from caller-context
+  inspectors); made live lease getters (`current_auth_class`, `reauth_generation`,
+  `trust_policy_generation`, `expires_at_secs`, `renewal_threshold_secs`) fail-closed `Result`
+  accessors while preserving `Eq` reflexivity on poisoned state; and switched `munio-secrets`
+  per-channel consumed-nonce quota counting to `ct_eq_slices`.
 - **Bundle trust-boundary separation & structural re-export validation (`munio-bundle`):**
   - Separated unverified pre-pin archival TUF roots (`version < pinned.root.version`) from verified
     `trust_roots` into `unverified_pre_pin_roots` and preserved out-of-band authenticated
