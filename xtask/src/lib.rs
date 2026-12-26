@@ -274,8 +274,9 @@ where
             }
         }
         "verify-kani" => {
-            let root = cli::parse_root_only_args(rest, &default_root).map_err(XtaskError::new)?;
-            quality::run_verify_kani(&root).map_err(XtaskError::new)
+            let parsed =
+                cli::parse_verify_kani_args(rest, &default_root).map_err(XtaskError::new)?;
+            quality::run_verify_kani(&parsed.root, parsed.shard).map_err(XtaskError::new)
         }
         other => Err(XtaskError::new(format!("unknown-subcommand: {other}"))),
     }

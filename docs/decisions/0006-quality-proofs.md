@@ -239,6 +239,26 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
   full-workspace 64-shard sweep (`Full`). Shard workers independently verify the same offline
   reverse-dependency closure, `xtask` exclusion, and 50% threshold before executing any `Scoped`
   plan; pushes to `main` and nightly schedules unconditionally execute the full-workspace sweep.
+- **2026-12-26 (Sharded Bounded Kani CI Verification & Fail-Closed Harness Discovery):** Split CI
+  bounded Kani verification in `.github/workflows/ci.yml` into an 8-shard parallel
+  `kani-proofs-matrix` (`timeout-minutes: 120`, matrix values `"0/8"` through `"7/8"` passed to
+  `cargo xtask verify-kani --shard "${KANI_SHARD}"`) gated by a fail-closed `kani-proofs`
+  (`Bounded Kani Formal Verification`) aggregate check. The `[gates.kani_proofs].command` entry
+  (`["cargo", "xtask", "verify-kani"]`) in `ci/gates.toml` designates the complete unsharded suite
+  of all declared harnesses, while `.github/workflows/ci.yml` defines its 8-way CI partition bound
+  through `xtask/src/policy/matrix.rs` (verifying `setup_teardown_headroom_seconds = 1200`,
+  per-shard worst-case time budgets
+  `shard_harnesses * harness_timeout_seconds + setup_teardown_headroom_seconds <=
+  timeout_minutes * 60`, and exact `0..N` shard coverage). Hardened `xtask` Kani harness discovery
+  to strip comments and string/char literals before attribute parsing, track inline `mod` nesting
+  and delimiter depth, detect whitespace/comment-qualified and `cfg_attr`-wrapped `#[kani::proof]`
+  items, enforce `crates/*/src/` as the sole governed harness root (failing closed on Kani proofs
+  or attributes in non-`src` crate directories such as `tests/`, `benches/`, `examples/`, or
+  crate-root `.rs` files), and fail closed on macro-metavariable attributes (`#[$...]`),
+  macro-forwarded `kani::proof` / `kani::proof_for_contract` tokens, non-UTF-8 paths,
+  non-file/non-directory entries, non-`NotFound` metadata errors, `src/bin/` layouts, and
+  `#[path]` / `#![path]` / `#[cfg_attr(..., path = ...)]` directives. No per-harness timeout,
+  memory ceiling, solver, or proof assertion is relaxed.
 
 ## Alternatives Considered
 

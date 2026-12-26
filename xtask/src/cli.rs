@@ -8,6 +8,15 @@ pub(crate) const DEFAULT_PR_MUTANT_SHARDS: u32 = 8;
 pub(crate) const DEFAULT_FULL_MUTANT_SHARDS: u32 = 64;
 /// Upper bound on round-robin mutation shards accepted by `xtask verify-mutants`.
 pub(crate) const MAX_MUTANT_SHARDS: u32 = 128;
+/// Upper bound on round-robin Kani shards accepted by `xtask verify-kani`.
+pub(crate) const MAX_KANI_SHARDS: u32 = 64;
+
+/// Parsed arguments for `xtask verify-kani`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VerifyKaniArgs {
+    pub(crate) root: PathBuf,
+    pub(crate) shard: Option<(u32, u32)>,
+}
 
 /// Parsed arguments for `xtask verify-mutants`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +112,59 @@ fn parse_shard_count(raw: &str) -> Result<u32, String> {
         return Err("invalid-shard-count".to_owned());
     }
     Ok(count)
+}
+
+/// Validate a canonical `<K>/<N>` Kani shard specification (`0 <= K < N <= MAX_KANI_SHARDS`,
+/// canonical ASCII decimal without leading zeros).
+pub(crate) fn parse_kani_shard(raw: &str) -> Result<(u32, u32), String> {
+    let Some((k_str, n_str)) = raw.split_once('/') else {
+        return Err("invalid-kani-shard".to_owned());
+    };
+    let k = k_str
+        .parse::<u32>()
+        .map_err(|_| "invalid-kani-shard".to_owned())?;
+    let n = n_str
+        .parse::<u32>()
+        .map_err(|_| "invalid-kani-shard".to_owned())?;
+    if n == 0 || n > MAX_KANI_SHARDS || k >= n || raw != format!("{k}/{n}") {
+        return Err("invalid-kani-shard".to_owned());
+    }
+    Ok((k, n))
+}
+
+/// Parse arguments for `xtask verify-kani` (`--root`, `--shard`).
+pub(crate) fn parse_verify_kani_args(
+    args: &[String],
+    default_root: &Path,
+) -> Result<VerifyKaniArgs, String> {
+    let mut root: Option<PathBuf> = None;
+    let mut shard: Option<(u32, u32)> = None;
+    let mut iter = args.iter();
+    while let Some(flag) = iter.next().map(String::as_str) {
+        match flag {
+            "--root" => {
+                if root.is_some() {
+                    return Err("duplicate-root-flag".to_owned());
+                }
+                root = Some(PathBuf::from(next_non_flag(
+                    &mut iter,
+                    "missing-root-argument",
+                )?));
+            }
+            "--shard" => {
+                if shard.is_some() {
+                    return Err("duplicate-shard-flag".to_owned());
+                }
+                let val = next_non_flag(&mut iter, "missing-shard-argument")?;
+                shard = Some(parse_kani_shard(val)?);
+            }
+            _ => return Err("unknown-flag".to_owned()),
+        }
+    }
+    Ok(VerifyKaniArgs {
+        root: root.unwrap_or_else(|| default_root.to_path_buf()),
+        shard,
+    })
 }
 
 /// Validate a `cargo mutants --shard <K/N>` specification (`0 <= K < N`, ASCII digits only).
@@ -1045,6 +1107,73 @@ mod tests {
                 parse_verify_mutants_args(&args, def),
                 Err(expected.to_owned()),
                 "verify-mutants({args:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_verify_kani_args_validates_root_and_canonical_shards() {
+        let def = Path::new("/default");
+        assert_eq!(
+            parse_verify_kani_args(&[], def),
+            Ok(VerifyKaniArgs {
+                root: def.to_path_buf(),
+                shard: None,
+            })
+        );
+        assert_eq!(
+            parse_verify_kani_args(&vec_s(&["--root", "/repo", "--shard", "0/8"]), def),
+            Ok(VerifyKaniArgs {
+                root: PathBuf::from("/repo"),
+                shard: Some((0, 8)),
+            })
+        );
+        assert_eq!(
+            parse_verify_kani_args(&vec_s(&["--shard", "63/64"]), def),
+            Ok(VerifyKaniArgs {
+                root: def.to_path_buf(),
+                shard: Some((63, 64)),
+            })
+        );
+        for (args, expected) in [
+            (vec_s(&["--root"]), "missing-root-argument"),
+            (vec_s(&["--root", "--shard"]), "missing-root-argument"),
+            (
+                vec_s(&["--root", "/a", "--root", "/b"]),
+                "duplicate-root-flag",
+            ),
+            (vec_s(&["--shard"]), "missing-shard-argument"),
+            (vec_s(&["--shard", "--root"]), "missing-shard-argument"),
+            (
+                vec_s(&["--shard", "0/4", "--shard", "1/4"]),
+                "duplicate-shard-flag",
+            ),
+            (vec_s(&["--shard", "0"]), "invalid-kani-shard"),
+            (vec_s(&["--shard", "/4"]), "invalid-kani-shard"),
+            (vec_s(&["--shard", "0/"]), "invalid-kani-shard"),
+            (vec_s(&["--shard", "0/0"]), "invalid-kani-shard"),
+            (vec_s(&["--shard", "4/4"]), "invalid-kani-shard"),
+            (vec_s(&["--shard", "5/4"]), "invalid-kani-shard"),
+            (vec_s(&["--shard", "0/65"]), "invalid-kani-shard"),
+            (vec_s(&["--shard", "00/8"]), "invalid-kani-shard"),
+            (vec_s(&["--shard", "0/08"]), "invalid-kani-shard"),
+            (vec_s(&["--shard", "-1/4"]), "invalid-kani-shard"),
+            (vec_s(&["--shard", "a/4"]), "invalid-kani-shard"),
+            (vec_s(&["--shard", "0/b"]), "invalid-kani-shard"),
+            (
+                vec_s(&["--shard", "999999999999999/4"]),
+                "invalid-kani-shard",
+            ),
+            (
+                vec_s(&["--shard", "0/999999999999999"]),
+                "invalid-kani-shard",
+            ),
+            (vec_s(&["--unknown"]), "unknown-flag"),
+        ] {
+            assert_eq!(
+                parse_verify_kani_args(&args, def),
+                Err(expected.to_owned()),
+                "verify-kani({args:?})"
             );
         }
     }

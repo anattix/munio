@@ -517,10 +517,21 @@ jobs:
               ;;
           esac
 
-  kani-proofs:
-    name: Bounded Kani Formal Verification
+  kani-proofs-matrix:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: "0/8"
+          - shard: "1/8"
+          - shard: "2/8"
+          - shard: "3/8"
+          - shard: "4/8"
+          - shard: "5/8"
+          - shard: "6/8"
+          - shard: "7/8"
     steps:
       - name: Checkout immutable revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -533,8 +544,27 @@ jobs:
         run: |
           cargo install --locked kani-verifier@0.68.0
           cargo kani setup
-      - name: Execute bounded Kani proof harnesses
-        run: cargo xtask verify-kani
+      - name: Execute bounded Kani proof shard ${{ matrix.shard }}
+        env:
+          KANI_SHARD: ${{ matrix.shard }}
+        run: cargo xtask verify-kani --shard "${KANI_SHARD}"
+
+  kani-proofs:
+    name: Bounded Kani Formal Verification
+    if: always()
+    needs: [kani-proofs-matrix]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify bounded Kani formal verification shard results
+        env:
+          KANI_MATRIX_RESULT: ${{ needs.kani-proofs-matrix.result }}
+        run: |
+          set -euo pipefail
+          if [ "${KANI_MATRIX_RESULT}" != "success" ]; then
+            echo "Bounded Kani formal verification matrix failed (${KANI_MATRIX_RESULT})" >&2
+            exit 1
+          fi
 
   postgres-rls-conformance-matrix:
     runs-on: ubuntu-24.04

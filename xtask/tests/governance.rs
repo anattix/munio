@@ -1456,9 +1456,907 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
             ));
         }
 
+        // Sharded `verify-kani --shard` must partition the registered harness list into
+        // exact-once disjoint shards whose union equals the full registered suite.
+        let mut sharded_cmds: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        let mut total_sharded_invocations = 0usize;
+        for shard_spec in ["0/3", "1/3", "2/3"] {
+            let _ = fs::remove_file(&log_path);
+            let shard_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+                .args([
+                    "verify-kani",
+                    "--root",
+                    fixture_root_str,
+                    "--shard",
+                    shard_spec,
+                ])
+                .env("CARGO", &fake_cargo)
+                .output()
+                .map_err(|e| format!("spawn xtask verify-kani --shard {shard_spec}: {e}"))?;
+            if !shard_out.status.success() {
+                return Err(format!(
+                    "xtask verify-kani --shard {shard_spec} failed:\nstdout:\n{}\nstderr:\n{}",
+                    String::from_utf8_lossy(&shard_out.stdout),
+                    String::from_utf8_lossy(&shard_out.stderr)
+                ));
+            }
+            let shard_log = fs::read_to_string(&log_path)
+                .map_err(|e| format!("read shard log ({shard_spec}): {e}"))?;
+            let shard_lines: Vec<&str> = shard_log
+                .lines()
+                .filter(|line| line.starts_with("kani "))
+                .collect();
+            if shard_lines.is_empty() {
+                return Err(format!(
+                    "verify-kani --shard {shard_spec} ran zero harnesses"
+                ));
+            }
+            for line in shard_lines {
+                let prefix = line
+                    .split(" --output-format ")
+                    .next()
+                    .unwrap_or(line)
+                    .to_owned();
+                if !sharded_cmds.insert(prefix.clone()) {
+                    return Err(format!(
+                        "duplicate Kani harness across shards on {shard_spec}: {prefix}"
+                    ));
+                }
+                total_sharded_invocations += 1;
+            }
+        }
+        let expected_set: std::collections::BTreeSet<String> =
+            expected_kani_cmds.iter().cloned().collect();
+        if sharded_cmds != expected_set || total_sharded_invocations != expected_kani_cmds.len() {
+            return Err(format!(
+                "sharded Kani union mismatch: got {total_sharded_invocations} invocations vs {} expected",
+                expected_kani_cmds.len()
+            ));
+        }
+
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+}
+
+fn validate_kani_scan_os_name<'a>(
+    os_name: &'a std::ffi::OsStr,
+    path: &Path,
+) -> Result<&'a str, String> {
+    os_name
+        .to_str()
+        .ok_or_else(|| format!("non-utf8-path-in-kani-harness-scan: {}", path.display()))
+}
+
+fn is_rust_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
+fn strip_rust_comments_and_literals(src: &str) -> Result<String, String> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+
+    while i < len {
+        let prev_is_ident = i > 0 && is_rust_ident_continue(bytes[i - 1]);
+
+        // Line comment: // ... \n
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            out.push(' ');
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Nested block comment: /* ... */
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            out.push(' ');
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+            if depth != 0 {
+                return Err("unterminated-block-comment-in-kani-scan".to_owned());
+            }
+            continue;
+        }
+
+        // Raw string literal: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."#
+        let raw_prefix_len = if !prev_is_ident {
+            if (bytes[i] == b'b' || bytes[i] == b'c') && i + 1 < len && bytes[i + 1] == b'r' {
+                Some(2usize)
+            } else if bytes[i] == b'r' {
+                Some(1usize)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(plen) = raw_prefix_len {
+            let mut j = i + plen;
+            let mut hashes = 0usize;
+            while j < len && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < len && bytes[j] == b'"' {
+                j += 1;
+                let mut closed = false;
+                while j < len {
+                    if bytes[j] == b'"' {
+                        let mut k = 0usize;
+                        while k < hashes && j + 1 + k < len && bytes[j + 1 + k] == b'#' {
+                            k += 1;
+                        }
+                        if k == hashes {
+                            j = j + 1 + hashes;
+                            closed = true;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                if !closed {
+                    return Err("unterminated-raw-string-in-kani-scan".to_owned());
+                }
+                out.push_str("\"\"");
+                i = j;
+                continue;
+            }
+        }
+
+        // Byte or C normal string literal: b"..." or c"..."
+        if !prev_is_ident
+            && (bytes[i] == b'b' || bytes[i] == b'c')
+            && i + 1 < len
+            && bytes[i + 1] == b'"'
+        {
+            i += 2;
+            let mut closed = false;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("unterminated-string-literal-in-kani-scan".to_owned());
+            }
+            out.push_str("\"\"");
+            continue;
+        }
+
+        // Normal string literal: "..."
+        if bytes[i] == b'"' {
+            i += 1;
+            let mut closed = false;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("unterminated-string-literal-in-kani-scan".to_owned());
+            }
+            out.push_str("\"\"");
+            continue;
+        }
+
+        // Byte char literal: b'...'
+        if !prev_is_ident && bytes[i] == b'b' && i + 1 < len && bytes[i + 1] == b'\'' {
+            let mut j = i + 2;
+            if j < len && bytes[j] == b'\\' {
+                j += 1;
+                if j < len {
+                    j += 1;
+                }
+                while j < len && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                    j += 1;
+                }
+            } else if j < len && bytes[j] != b'\'' && bytes[j] != b'\n' && bytes[j] != b'\r' {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'\'' {
+                out.push_str("''");
+                i = j + 1;
+                continue;
+            }
+        }
+
+        // Char literal `'c'` or `'\...'` (without consuming Rust lifetimes like `'a` or `'static`)
+        if bytes[i] == b'\'' {
+            if i + 1 < len && bytes[i + 1] == b'\\' {
+                let mut j = i + 2;
+                if j < len {
+                    j += 1;
+                }
+                while j < len && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'\'' {
+                    out.push_str("''");
+                    i = j + 1;
+                    continue;
+                }
+            } else if let Some(ch) = src[i + 1..].chars().next() {
+                let next_idx = i + 1 + ch.len_utf8();
+                if ch != '\''
+                    && ch != '\n'
+                    && ch != '\r'
+                    && next_idx < len
+                    && bytes[next_idx] == b'\''
+                {
+                    out.push_str("''");
+                    i = next_idx + 1;
+                    continue;
+                }
+            }
+        }
+
+        // Regular UTF-8 character.
+        let ch = src[i..]
+            .chars()
+            .next()
+            .ok_or_else(|| "invalid-utf8-boundary-in-kani-scan".to_owned())?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    Ok(out)
+}
+
+fn split_top_level_commas(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, b) in input.bytes().enumerate() {
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                parts.push(&input[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
+fn read_rust_ident_normalized(src: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = start;
+    if i + 2 < len && bytes[i] == b'r' && bytes[i + 1] == b'#' {
+        i += 2;
+    }
+    if i >= len || !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+        return None;
+    }
+    let ident_start = i;
+    while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    Some((src[ident_start..i].to_owned(), i))
+}
+
+fn parse_attr_path_and_rest(item: &str) -> (Vec<String>, &str) {
+    let trimmed = item.trim();
+    let bytes = trimmed.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut segments = Vec::new();
+
+    if i + 1 < len && bytes[i] == b':' && bytes[i + 1] == b':' {
+        i += 2;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+    }
+
+    while let Some((seg, next_i)) = read_rust_ident_normalized(trimmed, i) {
+        segments.push(seg);
+        i = next_i;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < len && bytes[i] == b':' && bytes[i + 1] == b':' {
+            i += 2;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+
+    (segments, trimmed[i..].trim())
+}
+
+fn is_cfg_attr_segments(segments: &[String]) -> bool {
+    if segments.len() == 1 && segments[0] == "cfg_attr" {
+        return true;
+    }
+    segments.len() >= 2
+        && matches!(segments[0].as_str(), "core" | "std")
+        && segments.last().map(String::as_str) == Some("cfg_attr")
+}
+
+fn is_allowed_non_harness_kani_attr(attr_name: &str) -> bool {
+    matches!(
+        attr_name,
+        "unwind"
+            | "solver"
+            | "should_panic"
+            | "stub"
+            | "stub_verified"
+            | "requires"
+            | "ensures"
+            | "modifies"
+            | "recursion"
+    )
+}
+
+fn classify_kani_attr(attr_body: &str, is_inner: bool, entry_path: &Path) -> Result<bool, String> {
+    if attr_body.trim_start().starts_with('$') {
+        return Err(format!(
+            "unsupported-macro-metavariable-attribute-in-kani-scan: {} in {}",
+            attr_body.trim(),
+            entry_path.display()
+        ));
+    }
+    let (segments, rest) = parse_attr_path_and_rest(attr_body);
+    if segments.is_empty() {
+        return Ok(false);
+    }
+
+    if segments.len() == 1 && segments[0] == "path" && rest.starts_with('=') {
+        return Err(format!(
+            "unsupported-kani-path-attribute: {}",
+            entry_path.display()
+        ));
+    }
+
+    if is_cfg_attr_segments(&segments) {
+        let inner = rest
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .ok_or_else(|| {
+                format!(
+                    "malformed-cfg-attr-in-kani-scan: {} in {}",
+                    attr_body.trim(),
+                    entry_path.display()
+                )
+            })?;
+        let parts = split_top_level_commas(inner);
+        let mut found_proof = false;
+        for item in parts.iter().skip(1) {
+            if item.trim().is_empty() {
+                continue;
+            }
+            if classify_kani_attr(item, is_inner, entry_path)? {
+                if found_proof {
+                    return Err(format!(
+                        "duplicate-kani-proof-attribute: {} in {}",
+                        attr_body.trim(),
+                        entry_path.display()
+                    ));
+                }
+                found_proof = true;
+            }
+        }
+        return Ok(found_proof);
+    }
+
+    if segments.len() == 1 && matches!(segments[0].as_str(), "proof" | "proof_for_contract") {
+        return Err(format!(
+            "unsupported-bare-kani-proof-attribute: {} in {}",
+            attr_body.trim(),
+            entry_path.display()
+        ));
+    }
+
+    if segments[0] == "kani" {
+        if is_inner {
+            return Err(format!(
+                "unsupported-inner-kani-attribute: {} in {}",
+                attr_body.trim(),
+                entry_path.display()
+            ));
+        }
+        if segments.len() != 2 {
+            return Err(format!(
+                "unsupported-kani-attribute: {} in {}",
+                attr_body.trim(),
+                entry_path.display()
+            ));
+        }
+        return match segments[1].as_str() {
+            "proof" => {
+                if !rest.is_empty() {
+                    return Err(format!(
+                        "unsupported-kani-proof-arguments: {} in {}",
+                        attr_body.trim(),
+                        entry_path.display()
+                    ));
+                }
+                Ok(true)
+            }
+            "proof_for_contract" => Err(format!(
+                "unsupported-kani-proof-for-contract-attribute: {} in {}",
+                attr_body.trim(),
+                entry_path.display()
+            )),
+            other if is_allowed_non_harness_kani_attr(other) => Ok(false),
+            _ => Err(format!(
+                "unsupported-unknown-kani-attribute: {} in {}",
+                attr_body.trim(),
+                entry_path.display()
+            )),
+        };
+    }
+
+    Ok(false)
+}
+
+fn use_tree_imports_kani_root(tree: &str) -> bool {
+    let trimmed = tree.trim();
+    let trimmed = trimmed.strip_prefix("::").map_or(trimmed, str::trim_start);
+    if let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        return split_top_level_commas(inner)
+            .into_iter()
+            .any(use_tree_imports_kani_root);
+    }
+    let Some((first_seg, _)) = read_rust_ident_normalized(trimmed, 0) else {
+        return false;
+    };
+    first_seg == "kani"
+}
+
+fn find_matching_bracket(bytes: &[u8], open_idx: usize, open: u8, close: u8) -> Option<usize> {
+    if open_idx >= bytes.len() || bytes[open_idx] != open {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (idx, &b) in bytes.iter().enumerate().skip(open_idx) {
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn parse_fn_name_after_attr(stripped: &str, start_idx: usize) -> Option<String> {
+    let bytes = stripped.as_bytes();
+    let len = bytes.len();
+    let mut i = start_idx;
+
+    loop {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            return None;
+        }
+
+        // Skip any intervening outer attributes `#[...]`.
+        if bytes[i] == b'#' {
+            let mut j = i + 1;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'[' {
+                let close = find_matching_bracket(bytes, j, b'[', b']')?;
+                i = close + 1;
+                continue;
+            }
+            return None;
+        }
+
+        // Parse next identifier/keyword token.
+        if !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            return None;
+        }
+        let tok_start = i;
+        while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        let tok = &stripped[tok_start..i];
+        match tok {
+            "pub" => {
+                let mut j = i;
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'(' {
+                    let close = find_matching_bracket(bytes, j, b'(', b')')?;
+                    i = close + 1;
+                }
+            }
+            "const" | "async" | "unsafe" => {}
+            "extern" => {
+                let mut j = i;
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j + 1 < len && bytes[j] == b'"' && bytes[j + 1] == b'"' {
+                    i = j + 2;
+                }
+            }
+            "fn" => {
+                while i < len && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let (name, next_i) = read_rust_ident_normalized(stripped, i)?;
+                i = next_i;
+                while i < len && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i < len && (bytes[i] == b'(' || bytes[i] == b'<') {
+                    return Some(name);
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn prev_non_ws_is_path_or_field_sep(bytes: &[u8], idx: usize) -> bool {
+    let mut k = idx;
+    while k > 0 && bytes[k - 1].is_ascii_whitespace() {
+        k -= 1;
+    }
+    if k == 0 {
+        return false;
+    }
+    if bytes[k - 1] == b'.' {
+        return true;
+    }
+    k >= 2 && bytes[k - 2] == b':' && bytes[k - 1] == b':'
+}
+
+fn extract_kani_harnesses_from_source(
+    content: &str,
+    entry_path: &Path,
+    mod_path: &str,
+    discovered: &mut std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    let stripped = strip_rust_comments_and_literals(content)
+        .map_err(|e| format!("{e} in {}", entry_path.display()))?;
+    let bytes = stripped.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut mod_stack: Vec<(String, usize)> = Vec::new();
+
+    while i < len {
+        if bytes[i] == b'{' {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            if brace_depth == 0 {
+                return Err(format!(
+                    "unmatched-closing-brace-in-kani-scan: {}",
+                    entry_path.display()
+                ));
+            }
+            if mod_stack
+                .last()
+                .is_some_and(|(_, depth)| *depth == brace_depth)
+            {
+                mod_stack.pop();
+            }
+            brace_depth -= 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'(' {
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b')' {
+            if paren_depth == 0 {
+                return Err(format!(
+                    "unmatched-closing-paren-in-kani-scan: {}",
+                    entry_path.display()
+                ));
+            }
+            paren_depth -= 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            bracket_depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b']' {
+            if bracket_depth == 0 {
+                return Err(format!(
+                    "unmatched-closing-bracket-in-kani-scan: {}",
+                    entry_path.display()
+                ));
+            }
+            bracket_depth -= 1;
+            i += 1;
+            continue;
+        }
+
+        if bytes[i] == b'#' {
+            let mut j = i + 1;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let is_inner = if j < len && bytes[j] == b'!' {
+                j += 1;
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                true
+            } else {
+                false
+            };
+            if j < len && bytes[j] == b'[' {
+                let close = find_matching_bracket(bytes, j, b'[', b']').ok_or_else(|| {
+                    format!(
+                        "unterminated-attribute-in-kani-scan: {}",
+                        entry_path.display()
+                    )
+                })?;
+                let attr_body = &stripped[j + 1..close];
+                if classify_kani_attr(attr_body, is_inner, entry_path)? {
+                    if brace_depth != mod_stack.len() || paren_depth != 0 || bracket_depth != 0 {
+                        return Err(format!(
+                            "unsupported-kani-proof-inside-non-module-block: {}",
+                            entry_path.display()
+                        ));
+                    }
+                    let fn_name =
+                        parse_fn_name_after_attr(&stripped, close + 1).ok_or_else(|| {
+                            format!(
+                                "could not locate fn after #[kani::proof] in {}",
+                                entry_path.display()
+                            )
+                        })?;
+                    let mut full_id = mod_path.to_owned();
+                    for (inline_mod, _) in &mod_stack {
+                        full_id.push_str("::");
+                        full_id.push_str(inline_mod);
+                    }
+                    full_id.push_str("::");
+                    full_id.push_str(&fn_name);
+                    if !discovered.insert(full_id.clone()) {
+                        return Err(format!(
+                            "duplicate-kani-harness-identity: {full_id} in {}",
+                            entry_path.display()
+                        ));
+                    }
+                }
+                i = close + 1;
+                continue;
+            }
+        }
+
+        if let Some((norm_ident, after_norm_ident)) = read_rust_ident_normalized(&stripped, i) {
+            let is_raw_ident =
+                bytes[i] == b'r' && i + 1 < len && bytes[i + 1] == b'#' && after_norm_ident > i + 2;
+            let tok_start = i;
+            i = after_norm_ident;
+
+            // Reject macro-forwarded Kani proof attribute paths outside parsed `#[...]` attributes
+            // (for example `h!(kani::proof)` or `h!(::r#kani::r#proof_for_contract)`).
+            if norm_ident == "kani" {
+                let mut j = i;
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j + 1 < len && bytes[j] == b':' && bytes[j + 1] == b':' {
+                    j += 2;
+                    while j < len && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if let Some((next_seg, _)) = read_rust_ident_normalized(&stripped, j)
+                        && matches!(next_seg.as_str(), "proof" | "proof_for_contract")
+                    {
+                        return Err(format!(
+                            "unsupported-macro-forwarded-kani-attribute: kani::{next_seg} in {}",
+                            entry_path.display()
+                        ));
+                    }
+                }
+            }
+
+            if is_raw_ident || prev_non_ws_is_path_or_field_sep(bytes, tok_start) {
+                continue;
+            }
+            match norm_ident.as_str() {
+                "mod" => {
+                    let mut j = i;
+                    while j < len && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if let Some((inline_mod, after_ident)) =
+                        read_rust_ident_normalized(&stripped, j)
+                    {
+                        let mut k = after_ident;
+                        while k < len && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if k < len && bytes[k] == b'{' {
+                            brace_depth += 1;
+                            mod_stack.push((inline_mod, brace_depth));
+                            i = k + 1;
+                        }
+                    }
+                }
+                "use" => {
+                    let mut j = i;
+                    while j < len && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    // Ignore Rust 2024 precise-capturing bounds (`impl Trait + use<'a>`), which
+                    // start with `<` rather than a use-tree path or group.
+                    if j < len && bytes[j] == b'<' {
+                        continue;
+                    }
+                    let mut nested = 0usize;
+                    let mut semi = None;
+                    while j < len {
+                        match bytes[j] {
+                            b'{' => nested += 1,
+                            b'}' => {
+                                if nested == 0 {
+                                    break;
+                                }
+                                nested -= 1;
+                            }
+                            b';' if nested == 0 => {
+                                semi = Some(j);
+                                break;
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    if let Some(end_idx) = semi {
+                        let tree = &stripped[i..end_idx];
+                        if use_tree_imports_kani_root(tree) {
+                            return Err(format!(
+                                "unsupported-kani-import-in-kani-scan: {}",
+                                entry_path.display()
+                            ));
+                        }
+                        i = end_idx + 1;
+                    }
+                }
+                "extern" => {
+                    let mut j = i;
+                    while j < len && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if let Some((kw, after_kw)) = read_rust_ident_normalized(&stripped, j)
+                        && kw == "crate"
+                    {
+                        let mut k = after_kw;
+                        while k < len && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if let Some((crate_name, _)) = read_rust_ident_normalized(&stripped, k)
+                            && crate_name == "kani"
+                        {
+                            return Err(format!(
+                                "unsupported-kani-import-in-kani-scan: {}",
+                                entry_path.display()
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        i += 1;
+    }
+
+    if brace_depth != 0 || paren_depth != 0 || bracket_depth != 0 {
+        return Err(format!(
+            "unclosed-delimiter-in-kani-scan: {}",
+            entry_path.display()
+        ));
+    }
+
+    Ok(())
+}
+
+/// Reject any Kani proof harnesses or unsupported Kani attributes in Rust source files located
+/// outside a crate's governed `src/` root (such as `tests/`, `benches/`, `examples/`, or
+/// crate-root `build.rs`), failing closed on symlinks, non-UTF-8 names, and unsupported entries.
+fn reject_kani_harnesses_outside_src(dir: &Path, skip_src_dir: bool) -> Result<(), String> {
+    for entry_res in fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
+        let entry = entry_res.map_err(|e| format!("crate entry: {e}"))?;
+        let entry_path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("file_type {}: {e}", entry_path.display()))?;
+        if file_type.is_symlink() {
+            return Err(format!(
+                "symlink-in-kani-harness-scan: {}",
+                entry_path.display()
+            ));
+        }
+        let raw_name = entry.file_name();
+        let name = validate_kani_scan_os_name(&raw_name, &entry_path)?;
+        if file_type.is_dir() {
+            if skip_src_dir && name == "src" {
+                continue;
+            }
+            reject_kani_harnesses_outside_src(&entry_path, false)?;
+            continue;
+        }
+        if !file_type.is_file() {
+            return Err(format!(
+                "unsupported-file-type-in-kani-harness-scan: {}",
+                entry_path.display()
+            ));
+        }
+        if !name.ends_with(".rs") {
+            continue;
+        }
+        let content =
+            fs::read_to_string(&entry_path).map_err(|e| format!("read {entry_path:?}: {e}"))?;
+        let mut outside = std::collections::BTreeSet::new();
+        extract_kani_harnesses_from_source(&content, &entry_path, "outside_src", &mut outside)?;
+        if !outside.is_empty() {
+            return Err(format!(
+                "unsupported-kani-proof-outside-crate-src: {} ({outside:?})",
+                entry_path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn collect_kani_harnesses_under(
@@ -1479,23 +2377,34 @@ fn collect_kani_harnesses_under(
                 entry_path.display()
             ));
         }
+        let raw_name = entry.file_name();
+        let name = validate_kani_scan_os_name(&raw_name, &entry_path)?;
         if file_type.is_dir() {
-            let Some(sub_name) = entry_path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let next_prefix = format!("{module_prefix}::{sub_name}");
+            if is_crate_root && name == "bin" {
+                return Err(format!(
+                    "unsupported-kani-bin-dir-layout: {}",
+                    entry_path.display()
+                ));
+            }
+            let next_prefix = format!("{module_prefix}::{name}");
             collect_kani_harnesses_under(&entry_path, &next_prefix, false, discovered)?;
             continue;
         }
         if !file_type.is_file() {
-            continue;
+            return Err(format!(
+                "unsupported-file-type-in-kani-harness-scan: {}",
+                entry_path.display()
+            ));
         }
-        if entry_path.extension().and_then(|s| s.to_str()) != Some("rs") {
-            continue;
-        }
-        let Some(stem) = entry_path.file_stem().and_then(|s| s.to_str()) else {
+        let Some(stem) = name.strip_suffix(".rs") else {
             continue;
         };
+        if stem.is_empty() {
+            return Err(format!(
+                "invalid-rust-source-file-name: {}",
+                entry_path.display()
+            ));
+        }
         let mod_path = if stem == "mod" || (is_crate_root && matches!(stem, "lib" | "main")) {
             module_prefix.to_owned()
         } else {
@@ -1503,26 +2412,7 @@ fn collect_kani_harnesses_under(
         };
         let content =
             fs::read_to_string(&entry_path).map_err(|e| format!("read {entry_path:?}: {e}"))?;
-        let lines: Vec<&str> = content.lines().collect();
-        for (idx, line) in lines.iter().enumerate() {
-            if line.trim() == "#[kani::proof]" {
-                // Find the next `fn <name>(` line (skipping additional #[kani::...] attributes).
-                let fn_name = lines[idx + 1..]
-                    .iter()
-                    .map(|l| l.trim())
-                    .find(|l| l.starts_with("fn "))
-                    .and_then(|l| l.strip_prefix("fn "))
-                    .and_then(|l| l.split('(').next())
-                    .map(str::trim)
-                    .ok_or_else(|| {
-                        format!(
-                            "could not locate fn after #[kani::proof] in {}",
-                            entry_path.display()
-                        )
-                    })?;
-                discovered.insert(format!("{mod_path}::kani_proofs::{fn_name}"));
-            }
-        }
+        extract_kani_harnesses_from_source(&content, &entry_path, &mod_path, discovered)?;
     }
     Ok(())
 }
@@ -1569,7 +2459,7 @@ fn kani_harness_inventory_matches_ci_gates_toml() -> Result<(), String> {
     }
 
     // Discover every #[kani::proof] function recursively under crates/*/src/**/*.rs without
-    // following symlinks.
+    // following symlinks or skipping non-UTF-8 / unsupported entries.
     let mut discovered = BTreeSet::new();
     let crates_dir = root.join("crates");
     for entry_res in fs::read_dir(&crates_dir).map_err(|e| format!("read crates/: {e}"))? {
@@ -1584,16 +2474,28 @@ fn kani_harness_inventory_matches_ci_gates_toml() -> Result<(), String> {
                 crate_dir.display()
             ));
         }
+        let raw_crate_name = entry.file_name();
+        let crate_dir_name = validate_kani_scan_os_name(&raw_crate_name, &crate_dir)?;
         if !file_type.is_dir() {
-            continue;
+            if file_type.is_file() {
+                continue;
+            }
+            return Err(format!(
+                "unsupported-file-type-in-kani-harness-scan: {}",
+                crate_dir.display()
+            ));
         }
-        let Some(crate_dir_name) = crate_dir.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
         let crate_ident = crate_dir_name.replace('-', "_");
         let src_dir = crate_dir.join("src");
-        let Ok(src_meta) = fs::symlink_metadata(&src_dir) else {
-            continue;
+        let src_meta = match fs::symlink_metadata(&src_dir) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "symlink_metadata-failed-in-kani-harness-scan {}: {e}",
+                    src_dir.display()
+                ));
+            }
         };
         if src_meta.file_type().is_symlink() {
             return Err(format!(
@@ -1602,9 +2504,13 @@ fn kani_harness_inventory_matches_ci_gates_toml() -> Result<(), String> {
             ));
         }
         if !src_meta.is_dir() {
-            continue;
+            return Err(format!(
+                "unsupported-file-type-in-kani-harness-scan: {}",
+                src_dir.display()
+            ));
         }
         collect_kani_harnesses_under(&src_dir, &crate_ident, true, &mut discovered)?;
+        reject_kani_harnesses_outside_src(&crate_dir, true)?;
     }
 
     if declared != discovered {
@@ -1627,33 +2533,37 @@ fn kani_harness_discovery_preserves_nested_stems_and_rejects_symlinks() -> Resul
 
     fs::write(
         src_dir.join("lib.rs"),
-        "#[kani::proof]\nfn root_lib_proof() {}\n",
+        concat!(
+            "#[kani::proof]\nfn root_lib_top_proof() {}\n",
+            "mod kani_proofs { #[kani::proof] fn root_lib_proof() {} }\n",
+        ),
     )
     .map_err(|e| e.to_string())?;
     fs::write(
         src_dir.join("main.rs"),
-        "#[kani::proof]\nfn root_main_proof() {}\n",
+        "mod kani_proofs { #[kani::proof] fn root_main_proof() {} }\n",
     )
     .map_err(|e| e.to_string())?;
     fs::write(
         nested_dir.join("mod.rs"),
-        "#[kani::proof]\nfn nested_mod_proof() {}\n",
+        "mod kani_proofs { #[kani::proof] fn nested_mod_proof() {} }\n",
     )
     .map_err(|e| e.to_string())?;
     fs::write(
         nested_dir.join("main.rs"),
-        "#[kani::proof]\nfn nested_main_proof() {}\n",
+        "mod kani_proofs { #[kani::proof] fn nested_main_proof() {} }\n",
     )
     .map_err(|e| e.to_string())?;
     fs::write(
         nested_dir.join("lib.rs"),
-        "#[kani::proof]\nfn nested_lib_proof() {}\n",
+        "mod kani_proofs { #[kani::proof] fn nested_lib_proof() {} }\n",
     )
     .map_err(|e| e.to_string())?;
 
     let mut discovered = BTreeSet::new();
     collect_kani_harnesses_under(&src_dir, "demo_crate", true, &mut discovered)?;
     let expected: BTreeSet<String> = [
+        "demo_crate::root_lib_top_proof",
         "demo_crate::kani_proofs::root_lib_proof",
         "demo_crate::kani_proofs::root_main_proof",
         "demo_crate::sub::kani_proofs::nested_mod_proof",
@@ -1679,6 +2589,513 @@ fn kani_harness_discovery_preserves_nested_stems_and_rejects_symlinks() -> Resul
             err.contains("symlink-in-kani-harness-scan"),
             "unexpected symlink error: {err}"
         );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn kani_harness_discovery_handles_comments_literals_and_rejects_unsafe_layouts()
+-> Result<(), String> {
+    use std::collections::BTreeSet;
+
+    let tmp = create_private_temp_dir("munio-kani-discovery-hardening")?;
+    let _guard = TempDirGuard(tmp.clone());
+    let src_dir = tmp.join("src");
+    fs::create_dir_all(&src_dir).map_err(|e| e.to_string())?;
+
+    let valid_source = r##"
+// #[kani::proof]
+// fn commented_out_line() {}
+/* nested /* #[kani::proof] fn nested_commented() {} */ #[path = "ignored.rs"] */
+pub fn lifetimes_and_literals<'a>(x: &'a str) -> &'a str {
+    let _s1 = "#[kani::proof]\nfn in_normal_string() {}";
+    let _s2 = r#"#[kani::proof] #[path = "ignored.rs"]"#;
+    let _s3 = br#"#[kani::proof]"#;
+    let _s4 = cr#"#[path = "ignored.rs"]"#;
+    let _c1 = '"';
+    let _c2 = '\'';
+    let _c3 = b'"';
+    let _c4 = b'\'';
+    let _c5 = b'\\';
+    let _c6 = b'\x27';
+    let _after_escaped_byte_lit = "must_not_trigger_unterminated_string";
+    x
+}
+
+mod kani_proofs {
+    #[kani::proof] // trailing line comment
+    fn trailing_line_comment_proof() {}
+
+    #[kani::proof] /* trailing block comment */
+    #[kani::unwind(4)]
+    #[kani::solver(cadical)]
+    pub(crate) unsafe fn trailing_block_and_qualifiers_proof() {}
+
+    #[ kani :: proof ] fn same_line_spaced_proof() {}
+
+    #[cfg_attr(kani, kani::proof)]
+    fn cfg_attr_kani_proof() {}
+
+    #[::kani::proof]
+    fn absolute_path_proof() {}
+
+    #[r#kani::proof]
+    fn raw_ident_crate_proof() {}
+
+    #[::r#kani::r#proof]
+    fn absolute_raw_ident_proof() {}
+
+    #[cfg_attr(kani, ::r#kani::r#proof)]
+    fn cfg_attr_normalized_proof() {}
+
+    #[::core::prelude::v1::cfg_attr(kani, ::kani::proof)]
+    fn qualified_cfg_attr_proof() {}
+}
+
+mod alpha {
+    #[kani::proof]
+    fn repeated_fn_name() {}
+}
+
+mod beta {
+    #[kani::proof]
+    fn repeated_fn_name() {}
+}
+
+mod outer {
+    pub mod inner {
+        #[kani::proof]
+        fn nested_inline_proof() {}
+    }
+}
+
+mod r#raw_mod {
+    #[kani::proof]
+    fn after_escaped_byte_literals() {}
+}
+"##;
+    fs::write(src_dir.join("lib.rs"), valid_source).map_err(|e| e.to_string())?;
+
+    let mut discovered = BTreeSet::new();
+    collect_kani_harnesses_under(&src_dir, "demo_crate", true, &mut discovered)?;
+    let expected: BTreeSet<String> = [
+        "demo_crate::kani_proofs::trailing_line_comment_proof",
+        "demo_crate::kani_proofs::trailing_block_and_qualifiers_proof",
+        "demo_crate::kani_proofs::same_line_spaced_proof",
+        "demo_crate::kani_proofs::cfg_attr_kani_proof",
+        "demo_crate::kani_proofs::absolute_path_proof",
+        "demo_crate::kani_proofs::raw_ident_crate_proof",
+        "demo_crate::kani_proofs::absolute_raw_ident_proof",
+        "demo_crate::kani_proofs::cfg_attr_normalized_proof",
+        "demo_crate::kani_proofs::qualified_cfg_attr_proof",
+        "demo_crate::alpha::repeated_fn_name",
+        "demo_crate::beta::repeated_fn_name",
+        "demo_crate::outer::inner::nested_inline_proof",
+        "demo_crate::raw_mod::after_escaped_byte_literals",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(discovered, expected);
+
+    // Regression: b'\'' followed by a string literal must neither misalign parsing nor report an
+    // unterminated string, and must still discover subsequent proofs.
+    {
+        let snippet = "fn f() { let _q = b'\\''; let _s = \"ok\"; }\n#[kani::proof]\nfn discovered_after_quote() {}\n";
+        let mut out = BTreeSet::new();
+        extract_kani_harnesses_from_source(snippet, Path::new("src/lib.rs"), "demo", &mut out)?;
+        assert_eq!(
+            out,
+            BTreeSet::from(["demo::discovered_after_quote".to_owned()])
+        );
+    }
+
+    // Regression: Rust 2024 precise-capturing `use<'a>` bounds must not be mistaken for `use ...;`
+    // items and swallow subsequent harnesses.
+    {
+        let snippet = "fn cap<'a>(s: &'a str) -> impl core::fmt::Display + use<'a> { s }\n#[kani::proof]\nfn discovered_after_use_bound() {}\n";
+        let mut out = BTreeSet::new();
+        extract_kani_harnesses_from_source(snippet, Path::new("src/lib.rs"), "demo", &mut out)?;
+        assert_eq!(
+            out,
+            BTreeSet::from(["demo::discovered_after_use_bound".to_owned()])
+        );
+    }
+
+    // Reject duplicate harness identities in the same module, stacked attributes, and across files.
+    for (case_name, snippet) in [
+        (
+            "duplicate-in-same-mod",
+            "mod kani_proofs { #[kani::proof] fn dup() {} #[kani::proof] fn dup() {} }\n",
+        ),
+        (
+            "duplicate-stacked-proof-attrs",
+            "mod kani_proofs { #[kani::proof] #[cfg_attr(kani, kani::proof)] fn dup() {} }\n",
+        ),
+    ] {
+        let mut out = BTreeSet::new();
+        let Err(err) =
+            extract_kani_harnesses_from_source(snippet, Path::new("src/lib.rs"), "demo", &mut out)
+        else {
+            return Err(format!("expected `{case_name}` to fail closed"));
+        };
+        assert!(
+            err.contains("duplicate-kani-harness-identity"),
+            "case `{case_name}` returned unexpected error: {err}"
+        );
+    }
+
+    // Reject duplicate harness identity across lib.rs and main.rs in the same crate root.
+    {
+        let dup_tmp = create_private_temp_dir("munio-kani-discovery-dup-root")?;
+        let _dup_guard = TempDirGuard(dup_tmp.clone());
+        let dup_src = dup_tmp.join("src");
+        fs::create_dir_all(&dup_src).map_err(|e| e.to_string())?;
+        fs::write(
+            dup_src.join("lib.rs"),
+            "mod kani_proofs { #[kani::proof] fn same() {} }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            dup_src.join("main.rs"),
+            "mod kani_proofs { #[kani::proof] fn same() {} }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        let mut out = BTreeSet::new();
+        let Err(err) = collect_kani_harnesses_under(&dup_src, "demo_crate", true, &mut out) else {
+            return Err("expected cross-file duplicate harness identity to fail closed".to_owned());
+        };
+        assert!(
+            err.contains("duplicate-kani-harness-identity"),
+            "unexpected cross-file duplicate error: {err}"
+        );
+    }
+
+    // Reject proofs inside non-module blocks (e.g., function bodies or impl blocks).
+    {
+        let snippet = "fn outer() { #[kani::proof] fn inner_proof() {} }\n";
+        let mut out = BTreeSet::new();
+        let Err(err) =
+            extract_kani_harnesses_from_source(snippet, Path::new("src/lib.rs"), "demo", &mut out)
+        else {
+            return Err("expected proof inside function body to fail closed".to_owned());
+        };
+        assert!(
+            err.contains("unsupported-kani-proof-inside-non-module-block"),
+            "unexpected non-module block error: {err}"
+        );
+    }
+
+    // Reject #[path = ...], #![path = ...], and #[cfg_attr(..., path = ...)].
+    for (case_name, snippet) in [
+        ("outer-path", "#[path = \"external.rs\"]\nmod hidden;\n"),
+        ("inner-path", "#![path = \"external.rs\"]\n"),
+        (
+            "cfg-attr-path",
+            "#[cfg_attr(kani, path = \"external.rs\")]\nmod hidden;\n",
+        ),
+        (
+            "nested-cfg-attr-path",
+            "#[cfg_attr(all(), cfg_attr(kani, path = \"external.rs\"))]\nmod hidden;\n",
+        ),
+        (
+            "raw-path-attr",
+            "#[r#path = \"external.rs\"]\nmod hidden;\n",
+        ),
+    ] {
+        let mut out = BTreeSet::new();
+        let Err(err) =
+            extract_kani_harnesses_from_source(snippet, Path::new("src/lib.rs"), "demo", &mut out)
+        else {
+            return Err(format!("expected `{case_name}` to fail closed"));
+        };
+        assert!(
+            err.contains("unsupported-kani-path-attribute"),
+            "case `{case_name}` returned unexpected error: {err}"
+        );
+    }
+
+    // Reject unsupported Kani attributes, contract proofs, bare proof attributes, and kani imports.
+    for (case_name, snippet, expected_tag) in [
+        (
+            "proof-for-contract",
+            "#[kani::proof_for_contract(target)]\nfn contract_proof() {}\n",
+            "unsupported-kani-proof-for-contract-attribute",
+        ),
+        (
+            "cfg-attr-proof-for-contract",
+            "#[cfg_attr(kani, ::r#kani::proof_for_contract(target))]\nfn contract_proof() {}\n",
+            "unsupported-kani-proof-for-contract-attribute",
+        ),
+        (
+            "proof-with-args",
+            "#[kani::proof(foo)]\nfn bad_proof() {}\n",
+            "unsupported-kani-proof-arguments",
+        ),
+        (
+            "unknown-kani-attr",
+            "#[kani::unrecognized_attr]\nfn unknown_attr_fn() {}\n",
+            "unsupported-unknown-kani-attribute",
+        ),
+        (
+            "cfg-attr-unknown-kani-attr",
+            "#[cfg_attr(kani, kani::unrecognized_attr)]\nfn unknown_attr_fn() {}\n",
+            "unsupported-unknown-kani-attribute",
+        ),
+        (
+            "inner-kani-attr",
+            "#![kani::proof]\n",
+            "unsupported-inner-kani-attribute",
+        ),
+        (
+            "inner-cfg-attr-kani",
+            "#![cfg_attr(kani, kani::unwind(4))]\n",
+            "unsupported-inner-kani-attribute",
+        ),
+        (
+            "bare-proof-attr",
+            "#[proof]\nfn bare_proof() {}\n",
+            "unsupported-bare-kani-proof-attribute",
+        ),
+        (
+            "bare-raw-proof-attr",
+            "#[cfg_attr(kani, r#proof)]\nfn bare_raw_proof() {}\n",
+            "unsupported-bare-kani-proof-attribute",
+        ),
+        (
+            "bare-proof-for-contract-attr",
+            "#[proof_for_contract(target)]\nfn bare_contract() {}\n",
+            "unsupported-bare-kani-proof-attribute",
+        ),
+        (
+            "use-kani-proof",
+            "use kani::proof;\n",
+            "unsupported-kani-import-in-kani-scan",
+        ),
+        (
+            "use-abs-kani-proof",
+            "use ::kani::proof;\n",
+            "unsupported-kani-import-in-kani-scan",
+        ),
+        (
+            "use-raw-kani-proof",
+            "use r#kani::r#proof;\n",
+            "unsupported-kani-import-in-kani-scan",
+        ),
+        (
+            "use-kani-glob",
+            "use kani::*;\n",
+            "unsupported-kani-import-in-kani-scan",
+        ),
+        (
+            "use-kani-alias",
+            "use kani as k;\n",
+            "unsupported-kani-import-in-kani-scan",
+        ),
+        (
+            "use-kani-grouped",
+            "use {kani::proof};\n",
+            "unsupported-kani-import-in-kani-scan",
+        ),
+        (
+            "extern-crate-kani",
+            "extern crate kani as k;\n",
+            "unsupported-kani-import-in-kani-scan",
+        ),
+        (
+            "macro-meta-attr-def",
+            "macro_rules! h { ($a:meta) => { #[$a] fn x() {} } }\n",
+            "unsupported-macro-metavariable-attribute-in-kani-scan",
+        ),
+        (
+            "macro-meta-inner-attr-def",
+            "macro_rules! h { ($a:meta) => { #![$a] } }\n",
+            "unsupported-macro-metavariable-attribute-in-kani-scan",
+        ),
+        (
+            "macro-meta-cfg-attr-def",
+            "macro_rules! h { ($a:meta) => { #[cfg_attr(kani, $a)] fn x() {} } }\n",
+            "unsupported-macro-metavariable-attribute-in-kani-scan",
+        ),
+        (
+            "macro-meta-repetition-attr",
+            "macro_rules! h { ($($a:meta),*) => { #[$( $a ),*] fn x() {} } }\n",
+            "unsupported-macro-metavariable-attribute-in-kani-scan",
+        ),
+        (
+            "macro-forwarded-kani-proof-call",
+            "h!(kani::proof);\n",
+            "unsupported-macro-forwarded-kani-attribute",
+        ),
+        (
+            "macro-forwarded-abs-raw-kani-proof-call",
+            "h!(::r#kani :: r#proof);\n",
+            "unsupported-macro-forwarded-kani-attribute",
+        ),
+        (
+            "macro-forwarded-kani-proof-for-contract-call",
+            "h!(kani::proof_for_contract);\n",
+            "unsupported-macro-forwarded-kani-attribute",
+        ),
+        (
+            "macro-paren-delimited-proof",
+            "macro_rules! m ( () => ( #[kani::proof] fn x() {} ) );\n",
+            "unsupported-kani-proof-inside-non-module-block",
+        ),
+        (
+            "macro-invocation-wrapped-proof",
+            "wrap!(#[kani::proof] fn x() {});\n",
+            "unsupported-kani-proof-inside-non-module-block",
+        ),
+        (
+            "macro-bracket-invocation-wrapped-proof",
+            "wrap![#[kani::proof] fn x() {}];\n",
+            "unsupported-kani-proof-inside-non-module-block",
+        ),
+    ] {
+        let mut out = BTreeSet::new();
+        let Err(err) =
+            extract_kani_harnesses_from_source(snippet, Path::new("src/lib.rs"), "demo", &mut out)
+        else {
+            return Err(format!("expected `{case_name}` to fail closed"));
+        };
+        assert!(
+            err.contains(expected_tag),
+            "case `{case_name}` returned unexpected error: {err} (expected `{expected_tag}`)"
+        );
+    }
+
+    // Reject Kani proof harnesses placed outside a crate's governed `src/` root (e.g. `tests/`).
+    {
+        let tests_dir = tmp.join("tests");
+        fs::create_dir_all(&tests_dir).map_err(|e| e.to_string())?;
+        fs::write(
+            tests_dir.join("integration.rs"),
+            "#[kani::proof]\nfn stray_test_proof() {}\n",
+        )
+        .map_err(|e| e.to_string())?;
+        let Err(err) = reject_kani_harnesses_outside_src(&tmp, true) else {
+            return Err("expected #[kani::proof] under tests/ to fail closed".to_owned());
+        };
+        assert!(
+            err.contains("unsupported-kani-proof-outside-crate-src"),
+            "unexpected outside-src error: {err}"
+        );
+        fs::remove_dir_all(&tests_dir).map_err(|e| e.to_string())?;
+    }
+
+    // Reject src/bin/ directory layout at crate root.
+    let bin_dir = src_dir.join("bin");
+    fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
+    fs::write(bin_dir.join("tool.rs"), "fn main() {}\n").map_err(|e| e.to_string())?;
+    let mut bin_discovered = BTreeSet::new();
+    let Err(bin_err) =
+        collect_kani_harnesses_under(&src_dir, "demo_crate", true, &mut bin_discovered)
+    else {
+        return Err("expected src/bin/ directory to fail closed".to_owned());
+    };
+    assert!(
+        bin_err.contains("unsupported-kani-bin-dir-layout"),
+        "unexpected src/bin error: {bin_err}"
+    );
+    fs::remove_dir_all(&bin_dir).map_err(|e| e.to_string())?;
+
+    // Pure OsStr non-UTF-8 rejection runs on every OS (Unix and Windows).
+    #[cfg(unix)]
+    let invalid_os_name = {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(vec![b'b', b'a', b'd', 0xff, b'.', b'r', b's'])
+    };
+    #[cfg(windows)]
+    let invalid_os_name = {
+        use std::os::windows::ffi::OsStringExt;
+        std::ffi::OsString::from_wide(&[u16::from(b'b'), 0xD800, u16::from(b's')])
+    };
+    let Err(os_err) = validate_kani_scan_os_name(&invalid_os_name, Path::new("src/bad")) else {
+        return Err("expected non-UTF-8 OsStr to fail closed".to_owned());
+    };
+    assert!(
+        os_err.contains("non-utf8-path-in-kani-harness-scan"),
+        "unexpected non-UTF-8 error: {os_err}"
+    );
+
+    // On Linux filesystems that permit arbitrary non-UTF-8 bytes in filenames, prove the real
+    // directory walker fails closed instead of silently skipping the entry.
+    #[cfg(target_os = "linux")]
+    {
+        let bad_file = src_dir.join(&invalid_os_name);
+        fs::write(&bad_file, "#[kani::proof]\nfn hidden() {}\n").map_err(|e| e.to_string())?;
+        let mut bad_discovered = BTreeSet::new();
+        let Err(fs_err) =
+            collect_kani_harnesses_under(&src_dir, "demo_crate", true, &mut bad_discovered)
+        else {
+            return Err("expected non-UTF-8 file in src/ to fail closed".to_owned());
+        };
+        assert!(
+            fs_err.contains("non-utf8-path-in-kani-harness-scan"),
+            "unexpected real-fs non-UTF-8 error: {fs_err}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn verify_kani_cli_rejects_malformed_and_empty_shards() -> Result<(), String> {
+    let tmp = create_private_temp_dir("munio-kani-shard-cli-test")?;
+    let _guard = TempDirGuard(tmp.clone());
+    fs::create_dir_all(tmp.join("ci")).map_err(|e| e.to_string())?;
+    fs::write(
+        tmp.join("ci/gates.toml"),
+        concat!(
+            "[gates.kani_proofs]\n",
+            "command = [\"cargo\", \"xtask\", \"verify-kani\"]\n",
+            "expected_exit = 0\n",
+            "network = \"none\"\n",
+            "provisioning_network = \"declared-mirror\"\n",
+            "required_at = [\"every-change\", \"release\"]\n",
+            "precondition = \"locked-toolchain-and-kani-verifier-provisioned\"\n",
+            "missing_input_result = \"blocked\"\n",
+            "solver = \"cadical\"\n",
+            "harness_timeout_seconds = 180\n",
+            "harness_memory_limit_bytes = 6442450944\n",
+            "setup_teardown_headroom_seconds = 1200\n",
+            "cover_exempt_max_count = 0\n",
+            "cover_exempt_harnesses = []\n",
+            "harnesses = [\n",
+            "  \"munio_contracts::digest::kani_proofs::a\",\n",
+            "  \"munio_contracts::digest::kani_proofs::b\",\n",
+            "]\n",
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    let tmp_str = tmp.to_str().ok_or_else(|| "non-utf8-tmp".to_owned())?;
+    let xtask_bin = env!("CARGO_BIN_EXE_xtask");
+
+    for (shard_arg, expected_err) in [
+        ("00/2", "invalid-kani-shard"),
+        ("2/2", "invalid-kani-shard"),
+        ("0/0", "invalid-kani-shard"),
+        ("0/65", "invalid-kani-shard"),
+        ("bad", "invalid-kani-shard"),
+        ("2/3", "empty-kani-shard"),
+    ] {
+        let out = Command::new(xtask_bin)
+            .args(["verify-kani", "--root", tmp_str, "--shard", shard_arg])
+            .output()
+            .map_err(|e| format!("spawn xtask verify-kani --shard {shard_arg}: {e}"))?;
+        if out.status.success() {
+            return Err(format!(
+                "verify-kani unexpectedly accepted invalid/empty shard `{shard_arg}`"
+            ));
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !stderr.contains(expected_err) {
+            return Err(format!(
+                "verify-kani --shard {shard_arg} stderr did not contain `{expected_err}`: {stderr}"
+            ));
+        }
     }
 
     Ok(())
@@ -5065,6 +6482,24 @@ fn policy_check_rejects_kani_proofs_child_tables_and_metadata_drift() -> Result<
             "missing_input_result = \"skip\"",
             "`missing_input_result` must be `\"blocked\"`",
         ),
+        (
+            "setup-teardown-headroom-missing",
+            "setup_teardown_headroom_seconds = 1200\n",
+            "",
+            "`setup_teardown_headroom_seconds`",
+        ),
+        (
+            "setup-teardown-headroom-zero",
+            "setup_teardown_headroom_seconds = 1200",
+            "setup_teardown_headroom_seconds = 0",
+            "`setup_teardown_headroom_seconds`",
+        ),
+        (
+            "setup-teardown-headroom-budget-overflow",
+            "setup_teardown_headroom_seconds = 1200",
+            "setup_teardown_headroom_seconds = 4000",
+            "kani-shard-timeout-budget-exceeded",
+        ),
     ] {
         let mutated_kani = from_kani.replacen(from, to, 1);
         assert_ne!(
@@ -5087,6 +6522,33 @@ fn policy_check_rejects_kani_proofs_child_tables_and_metadata_drift() -> Result<
     }
 
     fs::write(&gates_path, &baseline_gates).map_err(|e| e.to_string())?;
+    run_policy_check_clean_env(seed_str)?;
+
+    // Also verify policy-check fails closed when the CI Kani matrix shard timeout cannot cover
+    // the worst-case shard harness budget plus setup/teardown headroom.
+    let ci_path = seed.join(".github/workflows/ci.yml");
+    let baseline_ci = fs::read_to_string(&ci_path).map_err(|e| e.to_string())?;
+    let kani_job_idx = baseline_ci
+        .find("  kani-proofs-matrix:\n")
+        .ok_or_else(|| "baseline ci.yml missing kani-proofs-matrix job".to_owned())?;
+    let (before_job, from_job) = baseline_ci.split_at(kani_job_idx);
+    let tight_job = from_job.replacen("timeout-minutes: 120", "timeout-minutes: 10", 1);
+    assert_ne!(
+        tight_job, from_job,
+        "failed to mutate kani-proofs-matrix timeout-minutes in baseline ci.yml"
+    );
+    fs::write(&ci_path, format!("{before_job}{tight_job}")).map_err(|e| e.to_string())?;
+    match run_policy_check_clean_env(seed_str) {
+        Err(err) => assert!(
+            err.contains("kani-shard-timeout-budget-exceeded"),
+            "expected kani-shard-timeout-budget-exceeded, got `{err}`"
+        ),
+        Ok(()) => {
+            return Err("expected policy-check to reject undersized Kani shard timeout".to_owned());
+        }
+    }
+
+    fs::write(&ci_path, &baseline_ci).map_err(|e| e.to_string())?;
     run_policy_check_clean_env(seed_str)?;
     Ok(())
 }

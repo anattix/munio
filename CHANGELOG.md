@@ -50,6 +50,27 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     override-approver separation to additional required `ActiveUse` and `PatientInCare` sources
     so an override approver cannot self-satisfy clinical safety sources for the override they
     approve.
+- **Sharded bounded Kani CI verification & fail-closed harness discovery (`.github/workflows/ci.yml`,
+  `ci/gates.toml`, `xtask`):**
+  - Added `--shard <index>/<total>` to `cargo xtask verify-kani` with strict canonical grammar
+    validation, non-empty shard enforcement, and deterministic modulo partitioning (`i % total ==
+    index`) across all declared Kani harnesses.
+  - Split CI Kani execution into an 8-shard parallel `kani-proofs-matrix` (`timeout-minutes: 120`)
+    and a fail-closed `kani-proofs` (`Bounded Kani Formal Verification`) aggregate gate, declaring
+    `setup_teardown_headroom_seconds = 1200` in `ci/gates.toml` and enforcing per-shard worst-case
+    time budgets (`shard_harnesses * harness_timeout_seconds + setup_teardown_headroom_seconds <=
+    timeout_minutes * 60`) plus complete `0..N` shard coverage in `cargo xtask policy-check`.
+  - Hardened `xtask` Kani harness inventory discovery to track inline `mod` nesting and delimiter
+    depth, reject duplicate harness identities or proofs inside non-module blocks, normalize
+    leading `::` and `r#` identifiers across outer/inner attributes and `cfg_attr` (failing closed
+    on `kani::proof_for_contract`, unknown/inner `kani::*`, bare `#[proof]`/`#[proof_for_contract]`,
+    macro-metavariable attributes `#[$...]`, macro-forwarded `kani::proof` /
+    `kani::proof_for_contract` tokens, and `use kani` / `extern crate kani` imports), enforce
+    `crates/*/src/` as the sole governed harness root (rejecting Kani proofs or attributes under
+    non-`src` crate paths such as `tests/`, `benches/`, `examples/`, or crate-root `.rs` files),
+    strip comments and byte/char/string literals accurately, and fail closed on non-UTF-8 paths,
+    symlinks, non-file/non-directory entries, non-`NotFound` metadata errors, `src/bin/` layouts,
+    and `#[path]` / `#![path]` / `#[cfg_attr(..., path = ...)]` directives.
 - **Reverse-dependency-scoped pull-request mutation planning (`xtask`):**
   - Updated `xtask/src/mutants.rs` and `xtask/src/quality.rs` to resolve offline workspace-only
     (`cargo metadata --format-version 1 --no-deps --offline --locked`) reverse-dependency closures

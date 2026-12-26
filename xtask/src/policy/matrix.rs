@@ -25,8 +25,11 @@ const PYTHON_311_CHECK_CMD: &str =
 pub(crate) const PINNED_PROVISION_CARGO_TOOL_SCRIPT_SHA256: &str =
     "e03cb689a8c3f52eee3a6bbfe03ba3dedf206aa02cce67aa987b051908fb4977";
 const COVERAGE_CHECK_JOB: &str = "coverage-check";
-const KANI_PROOFS_JOB: &str = "kani-proofs";
+const KANI_PROOFS_MATRIX_JOB: &str = "kani-proofs-matrix";
+const KANI_PROOFS_AGGREGATE_JOB: &str = "kani-proofs";
+const KANI_PROOFS_AGGREGATE_NAME: &str = "Bounded Kani Formal Verification";
 const MAX_KANI_PROOFS_TIMEOUT_MINUTES: u32 = 120;
+const MAX_KANI_PROOFS_AGGREGATE_TIMEOUT_MINUTES: u32 = 15;
 const MUTATION_PLAN_JOB: &str = "mutation-plan";
 const MUTATION_SHARDS_JOB: &str = "mutation-shards";
 const MUTATION_SHARDS_IF_EXPR: &str = "needs.mutation-plan.outputs.mode != 'skip' && needs.mutation-plan.outputs.shards != '[]' && needs.mutation-plan.outputs.shards != ''";
@@ -844,14 +847,47 @@ fn step_installs_pinned_kani(step: &WorkflowStep, kani_version: &str) -> bool {
         ]
 }
 
-fn step_runs_primary_kani_gate(step: &WorkflowStep) -> bool {
-    if !step.env.is_empty() {
+fn step_runs_primary_kani_shard(step: &WorkflowStep) -> bool {
+    if step.env.len() != 1 {
+        return false;
+    }
+    let Some(shard_var) = find_env_var_for_expr(&step.env, "matrix.shard") else {
+        return false;
+    };
+    if !is_valid_shell_ident(shard_var) {
         return false;
     }
     let Some(lines) = step_clean_shell_lines(step, false) else {
         return false;
     };
-    lines == ["cargo xtask verify-kani"]
+    lines
+        == [format!(
+            "cargo xtask verify-kani --shard \"${{{shard_var}}}\""
+        )]
+}
+
+fn step_verifies_kani_aggregate_result(step: &WorkflowStep) -> bool {
+    if step.env.len() != 1 {
+        return false;
+    }
+    let Some(lines) = step_clean_shell_lines(step, false) else {
+        return false;
+    };
+    let Some(result_var) = find_env_var_for_expr(&step.env, "needs.kani-proofs-matrix.result")
+    else {
+        return false;
+    };
+    if !is_valid_shell_ident(result_var) {
+        return false;
+    }
+    let expected = [
+        "set -euo pipefail".to_owned(),
+        format!("if [ \"${{{result_var}}}\" != \"success\" ]; then"),
+        format!("echo \"Bounded Kani formal verification matrix failed (${{{result_var}}})\" >&2"),
+        "exit 1".to_owned(),
+        "fi".to_owned(),
+    ];
+    lines == expected
 }
 
 fn step_runs_primary_coverage_gate(step: &WorkflowStep) -> bool {
@@ -1202,34 +1238,96 @@ fn validate_primary_coverage_job(
         && step_runs_primary_coverage_gate(run_cov)
 }
 
-fn validate_primary_kani_proofs_job(
+fn validate_primary_kani_proofs_matrix_job(
     job: &WorkflowJob,
     primary_runner: &str,
     pre_cargo_action: &str,
     kani_version: &str,
-) -> bool {
-    if job.if_expr.is_some()
+    kani_cfg: &crate::evidence::KaniGateConfig,
+) -> Result<(), String> {
+    if job.name.is_some()
+        || job.if_expr.is_some()
+        || is_failure_suppressed_flag(job.continue_on_error.as_deref())
+        || !job_has_read_only_permissions(job)
+        || !job.env.is_empty()
+        || !job.needs.is_empty()
+        || job.runs_on.as_deref() != Some(primary_runner)
+        || job.strategy_fail_fast.as_deref() != Some("false")
+        || !job.matrix_axes.is_empty()
+    {
+        return Err("ci-matrix-job-drift".to_owned());
+    }
+    let Some(timeout_minutes) = job
+        .timeout_minutes
+        .filter(|&mins| mins <= MAX_KANI_PROOFS_TIMEOUT_MINUTES)
+    else {
+        return Err("ci-matrix-job-drift".to_owned());
+    };
+    let Some((first_entry, rest_entries)) = job.matrix_include.split_first() else {
+        return Err("ci-matrix-job-drift".to_owned());
+    };
+    let parse_entry = |entry: &BTreeMap<String, String>| -> Result<(u32, u32), String> {
+        if entry.len() != 1 {
+            return Err("ci-matrix-job-drift".to_owned());
+        }
+        let Some(raw_shard) = entry.get("shard") else {
+            return Err("ci-matrix-job-drift".to_owned());
+        };
+        crate::cli::parse_kani_shard(raw_shard).map_err(|_| "ci-matrix-job-drift".to_owned())
+    };
+    let (first_idx, shard_count) = parse_entry(first_entry)?;
+    let mut seen_indices = BTreeSet::from([first_idx]);
+    for entry in rest_entries {
+        let (idx, total) = parse_entry(entry)?;
+        if total != shard_count || !seen_indices.insert(idx) {
+            return Err("ci-matrix-job-drift".to_owned());
+        }
+    }
+    if seen_indices.len() != shard_count as usize {
+        return Err("ci-matrix-job-drift".to_owned());
+    }
+    let [checkout, pre_cargo, install_kani, run_kani] = job.steps.as_slice() else {
+        return Err("ci-matrix-job-drift".to_owned());
+    };
+    if !(step_is_pinned_checkout(checkout, None)
+        && step_is_exact_pre_cargo_action(pre_cargo, pre_cargo_action)
+        && step_installs_pinned_kani(install_kani, kani_version)
+        && step_runs_primary_kani_shard(run_kani))
+    {
+        return Err("ci-matrix-job-drift".to_owned());
+    }
+    for shard_index in 0..shard_count {
+        crate::evidence::validate_kani_shard_time_budget(
+            kani_cfg,
+            shard_index,
+            shard_count,
+            timeout_minutes,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_primary_kani_proofs_aggregate_job(job: &WorkflowJob, primary_runner: &str) -> bool {
+    if job.name.as_deref() != Some(KANI_PROOFS_AGGREGATE_NAME)
+        || job.if_expr.as_deref() != Some("always()")
         || is_failure_suppressed_flag(job.continue_on_error.as_deref())
         || !job_has_read_only_permissions(job)
         || !job
             .timeout_minutes
-            .is_some_and(|mins| mins <= MAX_KANI_PROOFS_TIMEOUT_MINUTES)
+            .is_some_and(|mins| mins <= MAX_KANI_PROOFS_AGGREGATE_TIMEOUT_MINUTES)
         || !job.env.is_empty()
-        || !job.needs.is_empty()
+        || job.needs != [KANI_PROOFS_MATRIX_JOB]
+        || job.runs_on.as_deref() != Some(primary_runner)
         || job.strategy_fail_fast.is_some()
         || job.has_matrix_include
         || !job.matrix_axes.is_empty()
-        || job.runs_on.as_deref() != Some(primary_runner)
     {
         return false;
     }
-    let [checkout, pre_cargo, install_kani, run_kani] = job.steps.as_slice() else {
+    let [verify_step] = job.steps.as_slice() else {
         return false;
     };
-    step_is_pinned_checkout(checkout, None)
-        && step_is_exact_pre_cargo_action(pre_cargo, pre_cargo_action)
-        && step_installs_pinned_kani(install_kani, kani_version)
-        && step_runs_primary_kani_gate(run_kani)
+    step_verifies_kani_aggregate_result(verify_step)
 }
 
 fn validate_primary_mutation_shards_job(
@@ -1515,8 +1613,9 @@ fn validate_postgres_rls_aggregate_job(job: &WorkflowJob, primary_runner: &str) 
 /// Bind `ci/matrix.toml` active native targets, metadata semantics (`feature_profile` and
 /// `activation_consumer`), `rust-toolchain.toml`, and `ci/tools.lock.toml` pins to
 /// `.github/workflows/ci.yml` (`rust-governance-linux`, `coverage-check`, `mutation-shards`,
-/// `kani-proofs`, `native-platform-tests`, `postgres-rls-conformance-matrix`,
-/// `postgres-rls-conformance`, and the `Governance & Rust Checks` aggregate job).
+/// `kani-proofs-matrix`, `kani-proofs`, `native-platform-tests`,
+/// `postgres-rls-conformance-matrix`, `postgres-rls-conformance`, and the
+/// `Governance & Rust Checks` aggregate job).
 pub(crate) fn validate_ci_matrix_bindings(
     gates_toml: &str,
     matrix_toml: &str,
@@ -1525,6 +1624,7 @@ pub(crate) fn validate_ci_matrix_bindings(
     toolchain_channel: &str,
 ) -> Result<(), String> {
     let contract = parse_custody_seal_gate_contract(gates_toml)?;
+    let kani_cfg = crate::evidence::parse_kani_gate_config(gates_toml)?;
     let locked_toolchain_channel = extract_pinned_toolchain_channel(tools_lock_toml)?;
     if locked_toolchain_channel != toolchain_channel {
         return Err("ci-matrix-toolchain-drift".to_owned());
@@ -1603,7 +1703,8 @@ pub(crate) fn validate_ci_matrix_bindings(
     let mut supply_chain_job: Option<WorkflowJob> = None;
     let mut coverage_job: Option<WorkflowJob> = None;
     let mut mutation_shards_job: Option<WorkflowJob> = None;
-    let mut kani_proofs_job: Option<WorkflowJob> = None;
+    let mut kani_proofs_matrix_job: Option<WorkflowJob> = None;
+    let mut kani_proofs_aggregate_job: Option<WorkflowJob> = None;
     let mut postgres_rls_matrix_job: Option<WorkflowJob> = None;
     let mut postgres_rls_aggregate_job: Option<WorkflowJob> = None;
     for (job_id, job, job_err) in parse_workflow_jobs_raw(ci_yml, JobParseMode::AllJobsEnvAudit)? {
@@ -1637,11 +1738,16 @@ pub(crate) fn validate_ci_matrix_bindings(
                 return Err(err);
             }
             mutation_shards_job = Some(job);
-        } else if job_id == KANI_PROOFS_JOB {
+        } else if job_id == KANI_PROOFS_MATRIX_JOB {
             if let Some(err) = job_err {
                 return Err(err);
             }
-            kani_proofs_job = Some(job);
+            kani_proofs_matrix_job = Some(job);
+        } else if job_id == KANI_PROOFS_AGGREGATE_JOB {
+            if let Some(err) = job_err {
+                return Err(err);
+            }
+            kani_proofs_aggregate_job = Some(job);
         } else if job_id == POSTGRES_RLS_MATRIX_JOB {
             if let Some(err) = job_err {
                 return Err(err);
@@ -1745,14 +1851,19 @@ pub(crate) fn validate_ci_matrix_bindings(
     ) {
         return Err("ci-matrix-job-drift".to_owned());
     }
-    let kani_proofs_job =
-        kani_proofs_job.ok_or_else(|| "missing-ci-matrix-primary-tool-job".to_owned())?;
-    if !validate_primary_kani_proofs_job(
-        &kani_proofs_job,
+    let kani_proofs_matrix_job =
+        kani_proofs_matrix_job.ok_or_else(|| "missing-ci-kani-proofs-matrix-job".to_owned())?;
+    validate_primary_kani_proofs_matrix_job(
+        &kani_proofs_matrix_job,
         &primary.host_runner,
         &contract.pre_cargo_action,
         &kani_version,
-    ) {
+        &kani_cfg,
+    )?;
+    let kani_proofs_aggregate_job = kani_proofs_aggregate_job
+        .ok_or_else(|| "missing-ci-kani-proofs-aggregate-job".to_owned())?;
+    if !validate_primary_kani_proofs_aggregate_job(&kani_proofs_aggregate_job, &primary.host_runner)
+    {
         return Err("ci-matrix-job-drift".to_owned());
     }
     let matrix_job = matrix_job.ok_or_else(|| "missing-ci-matrix-job".to_owned())?;
@@ -1817,6 +1928,32 @@ ignored = \"value\"
 
 [non_coverage]
 paths = [\"crates/ignored-crate/src/lib.rs\"]
+
+[gates.kani_proofs]
+command = [\"cargo\", \"xtask\", \"verify-kani\"]
+expected_exit = 0
+network = \"none\"
+provisioning_network = \"declared-mirror\"
+required_at = [\"every-change\", \"release\"]
+precondition = \"locked-toolchain-and-kani-verifier-provisioned\"
+missing_input_result = \"blocked\"
+solver = \"cadical\"
+harness_timeout_seconds = 180
+setup_teardown_headroom_seconds = 1200
+harness_memory_limit_bytes = 4294967296
+cover_exempt_max_count = 0
+cover_exempt_harnesses = []
+harnesses = [
+  \"munio_contracts::digest::kani_proofs::h0\",
+  \"munio_contracts::digest::kani_proofs::h1\",
+  \"munio_contracts::digest::kani_proofs::h2\",
+  \"munio_contracts::digest::kani_proofs::h3\",
+  \"munio_contracts::digest::kani_proofs::h4\",
+  \"munio_contracts::digest::kani_proofs::h5\",
+  \"munio_contracts::digest::kani_proofs::h6\",
+  \"munio_contracts::digest::kani_proofs::h7\",
+  \"munio_contracts::digest::kani_proofs::h8\",
+]
 ";
 
     const SAMPLE_TOOLS_LOCK: &str = "\
@@ -2163,10 +2300,21 @@ jobs:
             --plan-file \"${plan_file}\" \\
             --expected-plan-digest \"${PLAN_DIGEST}\" \\
             --shard \"${MUTANT_SHARD}\"
-  kani-proofs:
-    name: Bounded Kani Formal Verification
+  kani-proofs-matrix:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: \"0/8\"
+          - shard: \"1/8\"
+          - shard: \"2/8\"
+          - shard: \"3/8\"
+          - shard: \"4/8\"
+          - shard: \"5/8\"
+          - shard: \"6/8\"
+          - shard: \"7/8\"
     steps:
       - name: Checkout immutable revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -2179,8 +2327,26 @@ jobs:
         run: |
           cargo install --locked kani-verifier@0.68.0
           cargo kani setup
-      - name: Execute bounded Kani proof harnesses
-        run: cargo xtask verify-kani
+      - name: Execute bounded Kani proof shard ${{ matrix.shard }}
+        env:
+          KANI_SHARD: ${{ matrix.shard }}
+        run: cargo xtask verify-kani --shard \"${KANI_SHARD}\"
+  kani-proofs:
+    name: Bounded Kani Formal Verification
+    if: always()
+    needs: [kani-proofs-matrix]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify bounded Kani formal verification shard results
+        env:
+          KANI_MATRIX_RESULT: ${{ needs.kani-proofs-matrix.result }}
+        run: |
+          set -euo pipefail
+          if [ \"${KANI_MATRIX_RESULT}\" != \"success\" ]; then
+            echo \"Bounded Kani formal verification matrix failed (${KANI_MATRIX_RESULT})\" >&2
+            exit 1
+          fi
   native-platform-tests:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
@@ -3083,10 +3249,20 @@ jobs:
                 SAMPLE_GATES,
                 SAMPLE_MATRIX,
                 SAMPLE_TOOLS_LOCK,
+                &SAMPLE_CI.replace("  kani-proofs-matrix:\n", "  other-kani-matrix:\n"),
+                "1.100.1",
+            ),
+            Err("missing-ci-kani-proofs-matrix-job".to_owned())
+        );
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                SAMPLE_GATES,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
                 &SAMPLE_CI.replace("  kani-proofs:\n", "  other-kani:\n"),
                 "1.100.1",
             ),
-            Err("missing-ci-matrix-primary-tool-job".to_owned())
+            Err("missing-ci-kani-proofs-aggregate-job".to_owned())
         );
         assert_eq!(
             validate_ci_matrix_bindings(
@@ -3122,6 +3298,11 @@ jobs:
             SAMPLE_CI.replacen(
                 "  mutation-shards:\n    needs: [mutation-plan]\n",
                 "  mutation-shards:\n    needs: [mutation-plan]\n    bogus: 1\n",
+                1,
+            ),
+            SAMPLE_CI.replacen(
+                "  kani-proofs-matrix:\n    runs-on: ubuntu-24.04\n",
+                "  kani-proofs-matrix:\n    runs-on: ubuntu-24.04\n    bogus: 1\n",
                 1,
             ),
             SAMPLE_CI.replacen(
@@ -3582,50 +3763,78 @@ jobs:
                 "      - name: Verify or install pinned mutation runner\n        run: |\n          set -euo pipefail\n          python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'\n          python3 ci/scripts/provision-cargo-tool.py --tool cargo-mutants --subcommand mutants --version 27.1.0 --toolchain 1.100.1 --runner ubuntu-24.04 --target x86_64-unknown-linux-gnu --install-format pinned-release-archive-v1\n",
                 "",
             ),
-            // Primary `kani-proofs` job & step drift.
+            // Primary `kani-proofs-matrix` and `kani-proofs` job & step drift.
             SAMPLE_CI.replace(
-                "  kani-proofs:\n",
-                "  kani-proofs:\n    if: false\n",
+                "  kani-proofs-matrix:\n",
+                "  kani-proofs-matrix:\n    name: Custom Kani Matrix\n",
             ),
             SAMPLE_CI.replace(
-                "  kani-proofs:\n",
-                "  kani-proofs:\n    continue-on-error: true\n",
+                "  kani-proofs-matrix:\n",
+                "  kani-proofs-matrix:\n    if: false\n",
             ),
             SAMPLE_CI.replace(
-                "  kani-proofs:\n",
-                "  kani-proofs:\n    permissions: write-all\n",
+                "  kani-proofs-matrix:\n",
+                "  kani-proofs-matrix:\n    continue-on-error: true\n",
             ),
             SAMPLE_CI.replace(
-                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n    runs-on: ubuntu-24.04\n    timeout-minutes: 120\n",
-                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n    runs-on: ubuntu-24.04\n",
+                "  kani-proofs-matrix:\n",
+                "  kani-proofs-matrix:\n    permissions: write-all\n",
             ),
             SAMPLE_CI.replace(
-                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n    runs-on: ubuntu-24.04\n    timeout-minutes: 120\n",
-                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n    runs-on: ubuntu-24.04\n    timeout-minutes: 121\n",
+                "  kani-proofs-matrix:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 120\n",
+                "  kani-proofs-matrix:\n    runs-on: ubuntu-24.04\n",
             ),
             SAMPLE_CI.replace(
-                "  kani-proofs:\n",
-                "  kani-proofs:\n    env:\n      EXTRA: \"1\"\n",
+                "  kani-proofs-matrix:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 120\n",
+                "  kani-proofs-matrix:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 121\n",
             ),
             SAMPLE_CI.replace(
-                "  kani-proofs:\n",
-                "  kani-proofs:\n    needs: [rust-governance-linux]\n",
+                "  kani-proofs-matrix:\n",
+                "  kani-proofs-matrix:\n    env:\n      EXTRA: \"1\"\n",
             ),
             SAMPLE_CI.replace(
-                "  kani-proofs:\n",
-                "  kani-proofs:\n    strategy:\n      fail-fast: false\n",
+                "  kani-proofs-matrix:\n",
+                "  kani-proofs-matrix:\n    needs: [rust-governance-linux]\n",
             ),
             SAMPLE_CI.replace(
-                "  kani-proofs:\n",
-                "  kani-proofs:\n    strategy:\n      matrix:\n        include:\n          - target: a\n",
+                "  kani-proofs-matrix:\n    runs-on: ubuntu-24.04\n",
+                "  kani-proofs-matrix:\n    runs-on: ubuntu-22.04\n",
             ),
             SAMPLE_CI.replace(
-                "  kani-proofs:\n",
-                "  kani-proofs:\n    strategy:\n      matrix:\n        os: [ubuntu-24.04]\n",
+                "  kani-proofs-matrix:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 120\n    strategy:\n      fail-fast: false\n",
+                "  kani-proofs-matrix:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 120\n    strategy:\n      fail-fast: true\n",
             ),
             SAMPLE_CI.replace(
-                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n    runs-on: ubuntu-24.04\n",
-                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n    runs-on: ubuntu-22.04\n",
+                "  kani-proofs-matrix:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 120\n    strategy:\n      fail-fast: false\n      matrix:\n        include:\n",
+                "  kani-proofs-matrix:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 120\n    strategy:\n      fail-fast: false\n      matrix:\n        extra_axis: [\"a\"]\n        include:\n",
+            ),
+            SAMPLE_CI.replace(
+                "        include:\n          - shard: \"0/8\"\n          - shard: \"1/8\"\n          - shard: \"2/8\"\n          - shard: \"3/8\"\n          - shard: \"4/8\"\n          - shard: \"5/8\"\n          - shard: \"6/8\"\n          - shard: \"7/8\"\n",
+                "        include:\n",
+            ),
+            SAMPLE_CI.replace(
+                "          - shard: \"7/8\"\n",
+                "",
+            ),
+            SAMPLE_CI.replace(
+                "          - shard: \"7/8\"\n",
+                "          - shard: \"0/8\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "          - shard: \"7/8\"\n",
+                "          - shard: \"7/9\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "          - shard: \"7/8\"\n",
+                "          - shard: \"07/8\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "          - shard: \"7/8\"\n",
+                "          - shard: \"7/8\"\n            extra: \"1\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "          - shard: \"7/8\"\n",
+                "          - bucket: \"7/8\"\n",
             ),
             SAMPLE_CI.replace("kani-verifier@0.68.0", "kani-verifier@0.99.0"),
             SAMPLE_CI.replace(
@@ -3637,16 +3846,96 @@ jobs:
                 "      - name: Install and initialize pinned kani-verifier\n        env:\n          EXTRA: \"1\"\n        run: |\n",
             ),
             SAMPLE_CI.replace(
-                "      - name: Execute bounded Kani proof harnesses\n        run: cargo xtask verify-kani\n",
-                "      - name: Execute bounded Kani proof harnesses\n        run: cargo xtask verify-kani || true\n",
+                "        run: cargo xtask verify-kani --shard \"${KANI_SHARD}\"\n",
+                "        run: cargo xtask verify-kani --shard \"${KANI_SHARD}\" || true\n",
             ),
             SAMPLE_CI.replace(
-                "      - name: Execute bounded Kani proof harnesses\n        run: cargo xtask verify-kani\n",
-                "      - name: Execute bounded Kani proof harnesses\n        env:\n          EXTRA: \"1\"\n        run: cargo xtask verify-kani\n",
+                "          KANI_SHARD: ${{ matrix.shard }}\n",
+                "          KANI_SHARD: ${{ matrix.shard }}\n          EXTRA: \"1\"\n",
             ),
             SAMPLE_CI.replace(
-                "      - name: Execute bounded Kani proof harnesses\n        run: cargo xtask verify-kani\n",
+                "          KANI_SHARD: ${{ matrix.shard }}\n",
+                "          KANI_SHARD: \"0/8\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "          KANI_SHARD: ${{ matrix.shard }}\n",
+                "          1BAD_SHARD: ${{ matrix.shard }}\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Execute bounded Kani proof shard ${{ matrix.shard }}\n        env:\n          KANI_SHARD: ${{ matrix.shard }}\n        run: cargo xtask verify-kani --shard \"${KANI_SHARD}\"\n",
                 "",
+            ),
+            SAMPLE_CI.replace(
+                "    name: Bounded Kani Formal Verification\n",
+                "    name: Kani Proofs\n",
+            ),
+            SAMPLE_CI.replace(
+                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n    if: always()\n",
+                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n    if: success()\n",
+            ),
+            SAMPLE_CI.replace(
+                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n",
+                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n    continue-on-error: true\n",
+            ),
+            SAMPLE_CI.replace(
+                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n",
+                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n    permissions:\n      contents: write\n",
+            ),
+            SAMPLE_CI.replace(
+                "    needs: [kani-proofs-matrix]\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5\n",
+                "    needs: [kani-proofs-matrix]\n    runs-on: ubuntu-24.04\n    timeout-minutes: 16\n",
+            ),
+            SAMPLE_CI.replace(
+                "    needs: [kani-proofs-matrix]\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5\n",
+                "    needs: [kani-proofs-matrix]\n    runs-on: ubuntu-24.04\n",
+            ),
+            SAMPLE_CI.replace(
+                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n",
+                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n    env:\n      EXTRA: \"1\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "    needs: [kani-proofs-matrix]\n",
+                "    needs: [rust-governance-linux]\n",
+            ),
+            SAMPLE_CI.replace(
+                "    needs: [kani-proofs-matrix]\n    runs-on: ubuntu-24.04\n",
+                "    needs: [kani-proofs-matrix]\n    runs-on: ubuntu-22.04\n",
+            ),
+            SAMPLE_CI.replace(
+                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n",
+                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n    strategy:\n      fail-fast: false\n",
+            ),
+            SAMPLE_CI.replace(
+                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n",
+                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n    strategy:\n      matrix:\n        include:\n          - k: \"v\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n",
+                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n    strategy:\n      matrix:\n        axis: [\"a\"]\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Verify bounded Kani formal verification shard results\n",
+                "      - name: Extra step\n        run: echo ok\n      - name: Verify bounded Kani formal verification shard results\n",
+            ),
+            SAMPLE_CI.replace(
+                "          KANI_MATRIX_RESULT: ${{ needs.kani-proofs-matrix.result }}\n",
+                "          KANI_MATRIX_RESULT: ${{ needs.kani-proofs-matrix.result }}\n          EXTRA: \"1\"\n",
+            ),
+            SAMPLE_CI.replace(
+                "          KANI_MATRIX_RESULT: ${{ needs.kani-proofs-matrix.result }}\n",
+                "          KANI_MATRIX_RESULT: ${{ needs.other.result }}\n",
+            ),
+            SAMPLE_CI.replace(
+                "          KANI_MATRIX_RESULT: ${{ needs.kani-proofs-matrix.result }}\n",
+                "          1BAD_VAR: ${{ needs.kani-proofs-matrix.result }}\n",
+            ),
+            SAMPLE_CI.replace(
+                "      - name: Verify bounded Kani formal verification shard results\n",
+                "      - name: Verify bounded Kani formal verification shard results\n        continue-on-error: true\n",
+            ),
+            SAMPLE_CI.replace(
+                "          if [ \"${KANI_MATRIX_RESULT}\" != \"success\" ]; then\n",
+                "          if [ \"${KANI_MATRIX_RESULT}\" == \"failure\" ]; then\n",
             ),
             // Native matrix job & step drift.
             SAMPLE_CI.replace(
@@ -5096,5 +5385,80 @@ printf '%s\\n' \"${version_text}\" | grep -Eq '^munio-approve [0-9]+\\.[0-9]+\\.
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn kani_sharded_matrix_enforces_exact_budget_and_non_empty_shards() {
+        // SAMPLE_GATES has 9 harnesses -> shard 0 has 2 harnesses (2*180 + 1200 = 1560s = 26m),
+        // shards 1..7 have 1 harness (1*180 + 1200 = 1380s = 23m).
+        // Exact boundary 26m passes; 25m fails specifically because shard 0 overflows (1560s > 1500s).
+        let exact_26m = SAMPLE_CI.replace(
+            "  kani-proofs-matrix:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 120\n",
+            "  kani-proofs-matrix:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 26\n",
+        );
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                SAMPLE_GATES,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
+                &exact_26m,
+                "1.100.1",
+            ),
+            Ok(())
+        );
+        let tight_25m = SAMPLE_CI.replace(
+            "  kani-proofs-matrix:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 120\n",
+            "  kani-proofs-matrix:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 25\n",
+        );
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                SAMPLE_GATES,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
+                &tight_25m,
+                "1.100.1",
+            ),
+            Err("kani-shard-timeout-budget-exceeded".to_owned())
+        );
+
+        // Alternative valid shell variable names and explicit read-only permissions + boundary
+        // aggregate timeout (15m) remain valid.
+        let alt_valid = SAMPLE_CI
+            .replace(
+                "  kani-proofs-matrix:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 120\n",
+                "  kani-proofs-matrix:\n    permissions:\n      contents: read\n    runs-on: ubuntu-24.04\n    timeout-minutes: 120\n",
+            )
+            .replace("KANI_SHARD", "SHARD_SPEC")
+            .replace(
+                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n    if: always()\n    needs: [kani-proofs-matrix]\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5\n",
+                "  kani-proofs:\n    name: Bounded Kani Formal Verification\n    permissions:\n      contents: read\n    if: always()\n    needs: [kani-proofs-matrix]\n    runs-on: ubuntu-24.04\n    timeout-minutes: 15\n",
+            )
+            .replace("KANI_MATRIX_RESULT", "KANI_STATUS");
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                SAMPLE_GATES,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
+                &alt_valid,
+                "1.100.1",
+            ),
+            Ok(())
+        );
+
+        // If the gate has fewer harnesses than shards (7 harnesses across 8 shards), shard 7 is
+        // empty and fails closed.
+        let seven_harnesses = SAMPLE_GATES
+            .replace("  \"munio_contracts::digest::kani_proofs::h7\",\n", "")
+            .replace("  \"munio_contracts::digest::kani_proofs::h8\",\n", "");
+        assert_eq!(
+            validate_ci_matrix_bindings(
+                &seven_harnesses,
+                SAMPLE_MATRIX,
+                SAMPLE_TOOLS_LOCK,
+                SAMPLE_CI,
+                "1.100.1",
+            ),
+            Err("empty-kani-shard".to_owned())
+        );
     }
 }
