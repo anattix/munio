@@ -509,6 +509,33 @@ impl RecoveryPlan {
     pub fn class_qualified_label(&self) -> String {
         format!("{} ({})", self.class.as_str(), self.mechanism.as_str())
     }
+
+    /// Return the latest inclusive UTC completion timestamp (seconds) permitted by this
+    /// validated recovery plan's expiration and fixture-freshness bounds, or `None` when the plan
+    /// has no upper temporal bound.
+    pub(crate) fn max_valid_completion_secs(&self) -> Option<i64> {
+        let mut upper: Option<i64> = None;
+        if self.mechanism == MechanismGuarantee::UninstallWindowed
+            && let Some(expires) = self.uninstall_window_expires_at_secs
+        {
+            upper = Some(expires.saturating_sub(1));
+        }
+        if self.class == RecoveryClass::TestedReversal
+            && let Some(verified) = self.reversal_fixture.as_ref()
+        {
+            let max_age_i64 = i64::try_from(
+                self.max_fixture_age_secs
+                    .unwrap_or(MAX_REVERSAL_FIXTURE_AGE_SECS),
+            )
+            .unwrap_or(i64::MAX);
+            let bound = verified
+                .attestation()
+                .verified_at_secs
+                .saturating_add(max_age_i64);
+            upper = Some(upper.map_or(bound, |prev| prev.min(bound)));
+        }
+        upper
+    }
 }
 
 /// Verify that a candidate recovery plan has not silently reclassified the recovery class,

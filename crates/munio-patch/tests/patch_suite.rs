@@ -793,6 +793,7 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
         &EndpointAdmissionRequest {
             tenant_id: tenant_id.clone(),
             endpoint_id: "ep-canary-01",
+            idempotency_key: "idem-1",
             endpoint_scopes: &endpoint_scopes,
             lease_epoch: campaign.epoch(),
             lease_revision: campaign.revision(),
@@ -815,10 +816,14 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
     assert_eq!(admitted.campaign_revision(), campaign.revision());
     assert_eq!(admitted.content_digest(), campaign.content_digest());
     assert_eq!(admitted.endpoint_id(), "ep-canary-01");
+    assert_eq!(admitted.idempotency_key(), "idem-1");
     assert_eq!(admitted.campaign_epoch(), campaign.epoch());
     assert_eq!(admitted.window_revision_id(), "win-rev-1");
     assert_eq!(admitted.window_registry_digest(), window_registry_digest);
     assert_eq!(admitted.window(), win_a.interval);
+    assert_eq!(admitted.issued_at_secs(), now_secs);
+    assert_eq!(admitted.not_before_secs(), window_start + 60);
+    assert_eq!(admitted.not_after_secs(), window_start + 7_200 - 900);
 
     // Clinical veto blocks admission even when window, power, and cluster checks pass.
     let vetoed_input = SafetyEvaluationInput {
@@ -832,6 +837,7 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
         &EndpointAdmissionRequest {
             tenant_id: tenant_id.clone(),
             endpoint_id: "ep-canary-01",
+            idempotency_key: "idem-1",
             endpoint_scopes: &endpoint_scopes,
             lease_epoch: campaign.epoch(),
             lease_revision: campaign.revision(),
@@ -864,6 +870,7 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
         &EndpointAdmissionRequest {
             tenant_id: tenant_id.clone(),
             endpoint_id: "ep-canary-02",
+            idempotency_key: "idem-vdi",
             endpoint_scopes: &endpoint_scopes,
             lease_epoch: campaign.epoch(),
             lease_revision: campaign.revision(),
@@ -892,6 +899,7 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
         &EndpointAdmissionRequest {
             tenant_id: tenant_id.clone(),
             endpoint_id: "ep-broad-01",
+            idempotency_key: "idem-outside",
             endpoint_scopes: &endpoint_scopes,
             lease_epoch: campaign.epoch(),
             lease_revision: campaign.revision(),
@@ -920,6 +928,7 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
         &EndpointAdmissionRequest {
             tenant_id: tenant_id.clone(),
             endpoint_id: "ep-canary-01",
+            idempotency_key: "idem-zero",
             endpoint_scopes: &endpoint_scopes,
             lease_epoch: campaign.epoch(),
             lease_revision: campaign.revision(),
@@ -943,6 +952,7 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
             &EndpointAdmissionRequest {
                 tenant_id: tenant_id.clone(),
                 endpoint_id: "ep-canary-01",
+                idempotency_key: "idem-neg-dur",
                 endpoint_scopes: &endpoint_scopes,
                 lease_epoch: campaign.epoch(),
                 lease_revision: campaign.revision(),
@@ -968,6 +978,7 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
             &EndpointAdmissionRequest {
                 tenant_id: tenant_id.clone(),
                 endpoint_id: "ep-canary-01",
+                idempotency_key: "idem-neg-margin",
                 endpoint_scopes: &endpoint_scopes,
                 lease_epoch: campaign.epoch(),
                 lease_revision: campaign.revision(),
@@ -1018,13 +1029,15 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
 
     let admit_ep = |camp: &CampaignRevision,
                     l: &EndpointExecutionLedger,
-                    ep: &str|
+                    ep: &str,
+                    idem: &str|
      -> Result<EndpointAdmissionTicket, PatchError> {
         camp.admit_endpoint_execution_in_ledger(
             l,
             &EndpointAdmissionRequest {
                 tenant_id: tenant_id.clone(),
                 endpoint_id: ep,
+                idempotency_key: idem,
                 endpoint_scopes: &endpoint_scopes,
                 lease_epoch: camp.epoch(),
                 lease_revision: camp.revision(),
@@ -1043,6 +1056,7 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
             },
         )
     };
+    let dispatch_now = window_start + 60;
 
     // At-least-once ledger deduplication and verified Evidence 0.2 + OCSF 2003 emission.
     assert_eq!(
@@ -1051,6 +1065,7 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
             "ep-canary-01",
             "idem-1",
             campaign.epoch(),
+            dispatch_now,
             EndpointExecutionState::Queued,
             Some(admitted),
         )?,
@@ -1062,8 +1077,9 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
             "ep-canary-01",
             "idem-1",
             campaign.epoch(),
+            dispatch_now,
             EndpointExecutionState::Queued,
-            Some(admit_ep(&campaign, &ledger, "ep-canary-01")?),
+            Some(admit_ep(&campaign, &ledger, "ep-canary-01", "idem-1")?),
         )?,
         DeliveryOutcome::Deduplicated
     );
@@ -1073,8 +1089,9 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
             "ep-canary-01",
             "idem-1",
             campaign.epoch(),
+            dispatch_now,
             EndpointExecutionState::Dispatched,
-            Some(admit_ep(&campaign, &ledger, "ep-canary-01")?),
+            Some(admit_ep(&campaign, &ledger, "ep-canary-01", "idem-1")?),
         )?,
         DeliveryOutcome::Transitioned
     );
@@ -1084,8 +1101,9 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
             "ep-canary-01",
             "idem-1",
             campaign.epoch(),
+            dispatch_now,
             EndpointExecutionState::Applying,
-            Some(admit_ep(&campaign, &ledger, "ep-canary-01")?),
+            Some(admit_ep(&campaign, &ledger, "ep-canary-01", "idem-1")?),
         )?,
         DeliveryOutcome::Transitioned
     );
@@ -1095,6 +1113,7 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
             "ep-canary-01",
             "idem-1",
             campaign.epoch(),
+            dispatch_now,
             EndpointExecutionState::VerifiedSucceeded,
             None,
         )?,
@@ -1153,30 +1172,33 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
     for idx in 2..=19u32 {
         let ep = format!("ep-canary-{idx:02}");
         let idem = format!("idem-{idx:02}");
-        let ticket = admit_ep(&campaign, &ledger, &ep)?;
+        let ticket = admit_ep(&campaign, &ledger, &ep, &idem)?;
         ledger.record_delivery(
             &campaign,
             &ep,
             &idem,
             campaign.epoch(),
+            dispatch_now,
             EndpointExecutionState::Queued,
             Some(ticket),
         )?;
-        let ticket = admit_ep(&campaign, &ledger, &ep)?;
+        let ticket = admit_ep(&campaign, &ledger, &ep, &idem)?;
         ledger.record_delivery(
             &campaign,
             &ep,
             &idem,
             campaign.epoch(),
+            dispatch_now,
             EndpointExecutionState::Dispatched,
             Some(ticket),
         )?;
-        let ticket = admit_ep(&campaign, &ledger, &ep)?;
+        let ticket = admit_ep(&campaign, &ledger, &ep, &idem)?;
         ledger.record_delivery(
             &campaign,
             &ep,
             &idem,
             campaign.epoch(),
+            dispatch_now,
             EndpointExecutionState::Applying,
             Some(ticket),
         )?;
@@ -1185,6 +1207,7 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
             &ep,
             &idem,
             campaign.epoch(),
+            dispatch_now,
             EndpointExecutionState::VerifiedSucceeded,
             None,
         )?;
@@ -1237,6 +1260,7 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
             "ep-canary-02",
             "idem-stale-ring",
             campaign.epoch(),
+            dispatch_now,
             EndpointExecutionState::Queued,
             None,
         ),
@@ -1244,13 +1268,14 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
             endpoint_id: String::from("ep-canary-02"),
         })
     );
-    let broad_ticket = admit_ep(&campaign, &ledger, "ep-broad-01")?;
+    let broad_ticket = admit_ep(&campaign, &ledger, "ep-broad-01", "idem-epoch-advance")?;
     assert_eq!(
         ledger.record_delivery(
             &campaign,
             "ep-broad-01",
             "idem-epoch-advance",
             campaign.epoch(),
+            dispatch_now,
             EndpointExecutionState::Queued,
             Some(broad_ticket),
         )?,
@@ -1368,19 +1393,21 @@ fn end_to_end_campaign_dst_window_safety_gate_pause_and_evidence()
             "ep-broad-01",
             "idem-epoch-advance",
             campaign.epoch(),
+            dispatch_now,
             EndpointExecutionState::Dispatched,
             None,
         ),
         Err(PatchError::InvalidCampaignState { .. })
     ));
     campaign.activate_in_ledger(&mut ledger)?;
-    let broad_resume_ticket = admit_ep(&campaign, &ledger, "ep-broad-01")?;
+    let broad_resume_ticket = admit_ep(&campaign, &ledger, "ep-broad-01", "idem-epoch-advance")?;
     assert_eq!(
         ledger.record_delivery(
             &campaign,
             "ep-broad-01",
             "idem-epoch-advance",
             campaign.epoch(),
+            dispatch_now,
             EndpointExecutionState::Dispatched,
             Some(broad_resume_ticket),
         )?,
@@ -2019,6 +2046,7 @@ fn end_to_end_large_cycle_rejection_scope_tampering_backdating_ledger_and_stale_
             &EndpointAdmissionRequest {
                 tenant_id: tenant_id.clone(),
                 endpoint_id: "ep-icu-01",
+                idempotency_key: "idem-icu-omit",
                 endpoint_scopes: &omitted_icu_scopes,
                 lease_epoch: campaign.epoch(),
                 lease_revision: campaign.revision(),
@@ -2050,6 +2078,7 @@ fn end_to_end_large_cycle_rejection_scope_tampering_backdating_ledger_and_stale_
             &EndpointAdmissionRequest {
                 tenant_id: tenant_id.clone(),
                 endpoint_id: "ep-icu-01",
+                idempotency_key: "idem-icu-passive",
                 endpoint_scopes: &full_scopes,
                 lease_epoch: campaign.epoch(),
                 lease_revision: campaign.revision(),
@@ -2077,6 +2106,7 @@ fn end_to_end_large_cycle_rejection_scope_tampering_backdating_ledger_and_stale_
             &EndpointAdmissionRequest {
                 tenant_id: tenant_id.clone(),
                 endpoint_id: "ep-icu-01",
+                idempotency_key: "idem-icu-backdate",
                 endpoint_scopes: &full_scopes,
                 lease_epoch: campaign.epoch(),
                 lease_revision: campaign.revision(),
@@ -2099,13 +2129,15 @@ fn end_to_end_large_cycle_rejection_scope_tampering_backdating_ledger_and_stale_
 
     let admit_icu = |camp: &CampaignRevision,
                      l: &EndpointExecutionLedger,
-                     ep: &str|
+                     ep: &str,
+                     idem: &str|
      -> Result<EndpointAdmissionTicket, PatchError> {
         camp.admit_endpoint_execution_in_ledger(
             l,
             &EndpointAdmissionRequest {
                 tenant_id: tenant_id.clone(),
                 endpoint_id: ep,
+                idempotency_key: idem,
                 endpoint_scopes: &full_scopes,
                 lease_epoch: camp.epoch(),
                 lease_revision: camp.revision(),
@@ -2124,27 +2156,30 @@ fn end_to_end_large_cycle_rejection_scope_tampering_backdating_ledger_and_stale_
             },
         )
     };
+    let icu_now = now_secs + 1_100;
 
     // Concurrent endpoint execution, per-tenant quota isolation, and post-eviction durable completion.
-    let ticket = admit_icu(&campaign, &ledger, "ep-icu-01")?;
+    let ticket = admit_icu(&campaign, &ledger, "ep-icu-01", "idem-a")?;
     assert_eq!(
         ledger.record_delivery(
             &campaign,
             "ep-icu-01",
             "idem-a",
             campaign.epoch(),
+            icu_now,
             EndpointExecutionState::Queued,
             Some(ticket),
         )?,
         DeliveryOutcome::AcceptedNew
     );
-    let ticket = admit_icu(&campaign, &ledger, "ep-icu-01")?;
+    let ticket = admit_icu(&campaign, &ledger, "ep-icu-01", "idem-b")?;
     assert_eq!(
         ledger.record_delivery(
             &campaign,
             "ep-icu-01",
             "idem-b",
             campaign.epoch(),
+            icu_now,
             EndpointExecutionState::Queued,
             Some(ticket),
         ),
@@ -2152,21 +2187,23 @@ fn end_to_end_large_cycle_rejection_scope_tampering_backdating_ledger_and_stale_
             endpoint_id: String::from("ep-icu-01"),
         })
     );
-    let ticket = admit_icu(&campaign, &ledger, "ep-icu-01")?;
+    let ticket = admit_icu(&campaign, &ledger, "ep-icu-01", "idem-a")?;
     ledger.record_delivery(
         &campaign,
         "ep-icu-01",
         "idem-a",
         campaign.epoch(),
+        icu_now,
         EndpointExecutionState::Dispatched,
         Some(ticket),
     )?;
-    let ticket = admit_icu(&campaign, &ledger, "ep-icu-01")?;
+    let ticket = admit_icu(&campaign, &ledger, "ep-icu-01", "idem-a")?;
     ledger.record_delivery(
         &campaign,
         "ep-icu-01",
         "idem-a",
         campaign.epoch(),
+        icu_now,
         EndpointExecutionState::Applying,
         Some(ticket),
     )?;
@@ -2175,15 +2212,17 @@ fn end_to_end_large_cycle_rejection_scope_tampering_backdating_ledger_and_stale_
         "ep-icu-01",
         "idem-a",
         campaign.epoch(),
+        icu_now,
         EndpointExecutionState::VerifiedSucceeded,
         None,
     )?;
-    let ticket = admit_icu(&campaign, &ledger, "ep-icu-02")?;
+    let ticket = admit_icu(&campaign, &ledger, "ep-icu-02", "idem-c")?;
     ledger.record_delivery(
         &campaign,
         "ep-icu-02",
         "idem-c",
         campaign.epoch(),
+        icu_now,
         EndpointExecutionState::Queued,
         Some(ticket),
     )?;
@@ -2192,17 +2231,19 @@ fn end_to_end_large_cycle_rejection_scope_tampering_backdating_ledger_and_stale_
         "ep-icu-02",
         "idem-c",
         campaign.epoch(),
+        icu_now,
         EndpointExecutionState::FailedTerminal,
         None,
     )?;
     assert_eq!(ledger.tenant_entry_count(&tenant_id), 2);
-    let ticket = admit_icu(&campaign, &ledger, "ep-icu-02")?;
+    let ticket = admit_icu(&campaign, &ledger, "ep-icu-02", "idem-d")?;
     assert_eq!(
         ledger.record_delivery(
             &campaign,
             "ep-icu-02",
             "idem-d",
             campaign.epoch(),
+            icu_now,
             EndpointExecutionState::Queued,
             Some(ticket),
         ),
@@ -2216,13 +2257,19 @@ fn end_to_end_large_cycle_rejection_scope_tampering_backdating_ledger_and_stale_
     assert_eq!(ledger.tenant_entry_count(&other_tenant), 0);
     // Re-dispatching ep-icu-01 under a fresh key after terminal compaction is still blocked durably,
     // and replaying ep-icu-02's consumed FailedTerminal key as Queued is also rejected.
-    let ticket = admit_icu(&campaign, &ledger, "ep-icu-01")?;
+    let ticket = admit_icu(
+        &campaign,
+        &ledger,
+        "ep-icu-01",
+        "idem-replay-after-compaction",
+    )?;
     assert_eq!(
         ledger.record_delivery(
             &campaign,
             "ep-icu-01",
             "idem-replay-after-compaction",
             campaign.epoch(),
+            icu_now,
             EndpointExecutionState::Queued,
             Some(ticket),
         ),
@@ -2236,6 +2283,7 @@ fn end_to_end_large_cycle_rejection_scope_tampering_backdating_ledger_and_stale_
             "ep-icu-02",
             "idem-c",
             campaign.epoch(),
+            icu_now,
             EndpointExecutionState::Queued,
             None,
         ),
@@ -2376,6 +2424,7 @@ fn admit_property_endpoint(
     camp: &CampaignRevision,
     ledger: &EndpointExecutionLedger,
     endpoint_id: &str,
+    idempotency_key: &str,
 ) -> Result<EndpointAdmissionTicket, PatchError> {
     let endpoints: Vec<String> = camp
         .active_wave()
@@ -2413,6 +2462,7 @@ fn admit_property_endpoint(
         &EndpointAdmissionRequest {
             tenant_id: camp.tenant_id().clone(),
             endpoint_id,
+            idempotency_key,
             endpoint_scopes: &scopes,
             lease_epoch: camp.epoch(),
             lease_revision: camp.revision(),
@@ -2589,7 +2639,7 @@ fn property_ledger_quota_and_reservation_invariants() -> Result<(), PatchError> 
                                         _ => EndpointExecutionState::VerifiedSucceeded,
                                     };
                                     let ticket = if next_state.is_forward_dispatch_state() {
-                                        admit_property_endpoint(camp, &ledger, e_id).ok()
+                                        admit_property_endpoint(camp, &ledger, e_id, idem).ok()
                                     } else {
                                         None
                                     };
@@ -2598,6 +2648,7 @@ fn property_ledger_quota_and_reservation_invariants() -> Result<(), PatchError> 
                                         e_id,
                                         idem,
                                         camp.epoch(),
+                                        1_000,
                                         next_state,
                                         ticket,
                                     );
@@ -2607,13 +2658,15 @@ fn property_ledger_quota_and_reservation_invariants() -> Result<(), PatchError> 
                                 } else {
                                     let idem = format!("idem-{iter_idx}");
                                     let target_final = rng.gen_range_usize(4);
-                                    let q_ticket = admit_property_endpoint(camp, &ledger, &ep).ok();
+                                    let q_ticket =
+                                        admit_property_endpoint(camp, &ledger, &ep, &idem).ok();
                                     if ledger
                                         .record_delivery(
                                             camp,
                                             &ep,
                                             &idem,
                                             camp.epoch(),
+                                            1_000,
                                             EndpointExecutionState::Queued,
                                             q_ticket,
                                         )
@@ -2621,7 +2674,7 @@ fn property_ledger_quota_and_reservation_invariants() -> Result<(), PatchError> 
                                     {
                                         let mut cur = EndpointExecutionState::Queued;
                                         let d_ticket = if target_final >= 1 {
-                                            admit_property_endpoint(camp, &ledger, &ep).ok()
+                                            admit_property_endpoint(camp, &ledger, &ep, &idem).ok()
                                         } else {
                                             None
                                         };
@@ -2632,6 +2685,7 @@ fn property_ledger_quota_and_reservation_invariants() -> Result<(), PatchError> 
                                                     &ep,
                                                     &idem,
                                                     camp.epoch(),
+                                                    1_000,
                                                     EndpointExecutionState::Dispatched,
                                                     d_ticket,
                                                 )
@@ -2639,7 +2693,8 @@ fn property_ledger_quota_and_reservation_invariants() -> Result<(), PatchError> 
                                         {
                                             cur = EndpointExecutionState::Dispatched;
                                             let a_ticket = if target_final >= 2 {
-                                                admit_property_endpoint(camp, &ledger, &ep).ok()
+                                                admit_property_endpoint(camp, &ledger, &ep, &idem)
+                                                    .ok()
                                             } else {
                                                 None
                                             };
@@ -2650,6 +2705,7 @@ fn property_ledger_quota_and_reservation_invariants() -> Result<(), PatchError> 
                                                         &ep,
                                                         &idem,
                                                         camp.epoch(),
+                                                        1_000,
                                                         EndpointExecutionState::Applying,
                                                         a_ticket,
                                                     )
@@ -2663,6 +2719,7 @@ fn property_ledger_quota_and_reservation_invariants() -> Result<(), PatchError> 
                                                             &ep,
                                                             &idem,
                                                             camp.epoch(),
+                                                            1_000,
                                                             EndpointExecutionState::VerifiedSucceeded,
                                                             None,
                                                         )
@@ -2715,6 +2772,7 @@ fn property_ledger_quota_and_reservation_invariants() -> Result<(), PatchError> 
                                                 ep_id,
                                                 idem,
                                                 camp.epoch(),
+                                                1_000,
                                                 EndpointExecutionState::FailedTerminal,
                                                 None,
                                             )
@@ -2933,30 +2991,33 @@ fn property_cohort_accounting_conserves_pinned_cohort_size() -> Result<(), Patch
             let key = format!("k-{idx}");
             match rng.gen_range_usize(9) {
                 0 => {
-                    let t = admit_property_endpoint(&camp, &ledger, ep)?;
+                    let t = admit_property_endpoint(&camp, &ledger, ep, &key)?;
                     ledger.record_delivery(
                         &camp,
                         ep,
                         &key,
                         camp.epoch(),
+                        1_000,
                         EndpointExecutionState::Queued,
                         Some(t),
                     )?;
-                    let t = admit_property_endpoint(&camp, &ledger, ep)?;
+                    let t = admit_property_endpoint(&camp, &ledger, ep, &key)?;
                     ledger.record_delivery(
                         &camp,
                         ep,
                         &key,
                         camp.epoch(),
+                        1_000,
                         EndpointExecutionState::Dispatched,
                         Some(t),
                     )?;
-                    let t = admit_property_endpoint(&camp, &ledger, ep)?;
+                    let t = admit_property_endpoint(&camp, &ledger, ep, &key)?;
                     ledger.record_delivery(
                         &camp,
                         ep,
                         &key,
                         camp.epoch(),
+                        1_000,
                         EndpointExecutionState::Applying,
                         Some(t),
                     )?;
@@ -2965,26 +3026,29 @@ fn property_cohort_accounting_conserves_pinned_cohort_size() -> Result<(), Patch
                         ep,
                         &key,
                         camp.epoch(),
+                        1_000,
                         EndpointExecutionState::VerifiedSucceeded,
                         None,
                     )?;
                 }
                 1 => {
-                    let t = admit_property_endpoint(&camp, &ledger, ep)?;
+                    let t = admit_property_endpoint(&camp, &ledger, ep, &key)?;
                     ledger.record_delivery(
                         &camp,
                         ep,
                         &key,
                         camp.epoch(),
+                        1_000,
                         EndpointExecutionState::Queued,
                         Some(t),
                     )?;
-                    let t = admit_property_endpoint(&camp, &ledger, ep)?;
+                    let t = admit_property_endpoint(&camp, &ledger, ep, &key)?;
                     ledger.record_delivery(
                         &camp,
                         ep,
                         &key,
                         camp.epoch(),
+                        1_000,
                         EndpointExecutionState::Dispatched,
                         Some(t),
                     )?;
@@ -2993,26 +3057,29 @@ fn property_cohort_accounting_conserves_pinned_cohort_size() -> Result<(), Patch
                         ep,
                         &key,
                         camp.epoch(),
+                        1_000,
                         EndpointExecutionState::FailedTerminal,
                         None,
                     )?;
                 }
                 2 => {
-                    let t = admit_property_endpoint(&camp, &ledger, ep)?;
+                    let t = admit_property_endpoint(&camp, &ledger, ep, &key)?;
                     ledger.record_delivery(
                         &camp,
                         ep,
                         &key,
                         camp.epoch(),
+                        1_000,
                         EndpointExecutionState::Queued,
                         Some(t),
                     )?;
-                    let t = admit_property_endpoint(&camp, &ledger, ep)?;
+                    let t = admit_property_endpoint(&camp, &ledger, ep, &key)?;
                     ledger.record_delivery(
                         &camp,
                         ep,
                         &key,
                         camp.epoch(),
+                        1_000,
                         EndpointExecutionState::Dispatched,
                         Some(t),
                     )?;
@@ -3021,6 +3088,7 @@ fn property_cohort_accounting_conserves_pinned_cohort_size() -> Result<(), Patch
                         ep,
                         &key,
                         camp.epoch(),
+                        1_000,
                         EndpointExecutionState::FailedTerminal,
                         None,
                     )?;
@@ -3029,66 +3097,73 @@ fn property_cohort_accounting_conserves_pinned_cohort_size() -> Result<(), Patch
                         ep,
                         &key,
                         camp.epoch(),
+                        1_000,
                         EndpointExecutionState::RecoveredAfterFailure,
                         None,
                     )?;
                 }
                 3 => {
-                    let t = admit_property_endpoint(&camp, &ledger, ep)?;
+                    let t = admit_property_endpoint(&camp, &ledger, ep, &key)?;
                     ledger.record_delivery(
                         &camp,
                         ep,
                         &key,
                         camp.epoch(),
+                        1_000,
                         EndpointExecutionState::Queued,
                         Some(t),
                     )?;
-                    let t = admit_property_endpoint(&camp, &ledger, ep)?;
+                    let t = admit_property_endpoint(&camp, &ledger, ep, &key)?;
                     ledger.record_delivery(
                         &camp,
                         ep,
                         &key,
                         camp.epoch(),
+                        1_000,
                         EndpointExecutionState::Dispatched,
                         Some(t),
                     )?;
                 }
                 4 => {
-                    let t = admit_property_endpoint(&camp, &ledger, ep)?;
+                    let t = admit_property_endpoint(&camp, &ledger, ep, &key)?;
                     ledger.record_delivery(
                         &camp,
                         ep,
                         &key,
                         camp.epoch(),
+                        1_000,
                         EndpointExecutionState::Queued,
                         Some(t),
                     )?;
                 }
                 5 => {
-                    let t = admit_property_endpoint(&camp, &ledger, ep)?;
+                    let t = admit_property_endpoint(&camp, &ledger, ep, &key)?;
                     ledger.record_delivery(
                         &camp,
                         ep,
                         &key,
                         camp.epoch(),
+                        1_000,
                         EndpointExecutionState::Queued,
                         Some(t),
                     )?;
-                    let t = admit_property_endpoint(&camp, &ledger, ep)?;
+                    let t = admit_property_endpoint(&camp, &ledger, ep, &key)?;
                     ledger.record_delivery(
                         &camp,
                         ep,
                         &key,
                         camp.epoch(),
+                        1_000,
                         EndpointExecutionState::Dispatched,
                         Some(t),
                     )?;
-                    let t = admit_property_endpoint(&camp, &ledger, ep)?;
+                    let t = admit_property_endpoint(&camp, &ledger, ep, &key)?;
                     ledger.record_delivery(
                         &camp,
                         ep,
                         &key,
                         camp.epoch(),
+                        1_000,
                         EndpointExecutionState::Applying,
                         Some(t),
                     )?;
@@ -3097,6 +3172,7 @@ fn property_cohort_accounting_conserves_pinned_cohort_size() -> Result<(), Patch
                         ep,
                         &key,
                         camp.epoch(),
+                        1_000,
                         EndpointExecutionState::RebootPending,
                         None,
                     )?;
@@ -3258,6 +3334,7 @@ fn archive_observation_advances_continuity_floor_and_enforces_quotas_export_rest
             "ep-1",
             "idk-rev8",
             rev8.epoch(),
+            1_000,
             EndpointExecutionState::Queued,
             None,
         ),
@@ -3321,12 +3398,14 @@ fn archive_observation_advances_continuity_floor_and_enforces_quotas_export_rest
                 Arc::clone(&current_replacement) as Arc<dyn RetiredCampaignArchive>
             )?;
     active_rev11.activate_in_ledger(&mut conflict_ledger)?;
-    let ticket_rev11 = admit_property_endpoint(&active_rev11, &conflict_ledger, "ep-1")?;
+    let ticket_rev11 =
+        admit_property_endpoint(&active_rev11, &conflict_ledger, "ep-1", "idk-rev11")?;
     conflict_ledger.record_delivery(
         &active_rev11,
         "ep-1",
         "idk-rev11",
         active_rev11.epoch(),
+        1_000,
         EndpointExecutionState::Queued,
         Some(ticket_rev11),
     )?;
@@ -3561,6 +3640,7 @@ fn pause_receipt_endpoint_id_bounds_and_challenge_nonce_format_pinning() -> Resu
         &EndpointAdmissionRequest {
             tenant_id: tenant.clone(),
             endpoint_id: &ep_256_str,
+            idempotency_key: "idem-256",
             endpoint_scopes: &scope_set,
             lease_epoch: camp.epoch(),
             lease_revision: camp.revision() + 1,
@@ -3588,6 +3668,7 @@ fn pause_receipt_endpoint_id_bounds_and_challenge_nonce_format_pinning() -> Resu
         &EndpointAdmissionRequest {
             tenant_id: tenant,
             endpoint_id: &ep_257,
+            idempotency_key: "idem-257",
             endpoint_scopes: &scope_set,
             lease_epoch: camp.epoch(),
             lease_revision: camp.revision() + 1,
@@ -3650,31 +3731,34 @@ fn property_prune_retired_campaign_leaves_unrelated_ledger_entries_unchanged()
         for (idx, (camp, eps)) in campaigns.iter().enumerate() {
             for (e_idx, ep) in eps.iter().enumerate() {
                 let key = format!("idk-{idx}-{e_idx}");
-                let t = admit_property_endpoint(camp, &ledger, ep)?;
+                let t = admit_property_endpoint(camp, &ledger, ep, &key)?;
                 ledger.record_delivery(
                     camp,
                     ep,
                     &key,
                     camp.epoch(),
+                    1_000,
                     EndpointExecutionState::Queued,
                     Some(t),
                 )?;
                 if (idx + e_idx + trial) % 2 == 0 {
-                    let t = admit_property_endpoint(camp, &ledger, ep)?;
+                    let t = admit_property_endpoint(camp, &ledger, ep, &key)?;
                     ledger.record_delivery(
                         camp,
                         ep,
                         &key,
                         camp.epoch(),
+                        1_000,
                         EndpointExecutionState::Dispatched,
                         Some(t),
                     )?;
-                    let t = admit_property_endpoint(camp, &ledger, ep)?;
+                    let t = admit_property_endpoint(camp, &ledger, ep, &key)?;
                     ledger.record_delivery(
                         camp,
                         ep,
                         &key,
                         camp.epoch(),
+                        1_000,
                         EndpointExecutionState::Applying,
                         Some(t),
                     )?;
@@ -3683,6 +3767,7 @@ fn property_prune_retired_campaign_leaves_unrelated_ledger_entries_unchanged()
                         ep,
                         &key,
                         camp.epoch(),
+                        1_000,
                         EndpointExecutionState::VerifiedSucceeded,
                         None,
                     )?;
@@ -3692,6 +3777,7 @@ fn property_prune_retired_campaign_leaves_unrelated_ledger_entries_unchanged()
                         ep,
                         &key,
                         camp.epoch(),
+                        1_000,
                         EndpointExecutionState::FailedTerminal,
                         None,
                     )?;
@@ -3979,6 +4065,7 @@ fn record_delivery_enforces_private_admission_ticket_across_every_bound_field()
                       ledger: &EndpointExecutionLedger,
                       reg: &MaintenanceWindowRegistry,
                       ep: &str,
+                      idem: &str,
                       start: i64|
      -> Result<EndpointAdmissionTicket, PatchError> {
         camp.admit_endpoint_execution_in_ledger(
@@ -3986,6 +4073,7 @@ fn record_delivery_enforces_private_admission_ticket_across_every_bound_field()
             &EndpointAdmissionRequest {
                 tenant_id: camp.tenant_id().clone(),
                 endpoint_id: ep,
+                idempotency_key: idem,
                 endpoint_scopes: &scope_set,
                 lease_epoch: camp.epoch(),
                 lease_revision: camp.revision(),
@@ -4031,6 +4119,7 @@ fn record_delivery_enforces_private_admission_ticket_across_every_bound_field()
             "ep-1",
             "idem-1",
             camp.epoch(),
+            1_100,
             EndpointExecutionState::Queued,
             None,
         ),
@@ -4051,13 +4140,15 @@ fn record_delivery_enforces_private_admission_ticket_across_every_bound_field()
         &["ep-1"],
     )?;
     camp_tb.activate_in_ledger(&mut other_ledger)?;
-    let wrong_tenant_ticket = admit_with(&camp_tb, &other_ledger, &reg_tb, "ep-1", 1_100)?;
+    let wrong_tenant_ticket =
+        admit_with(&camp_tb, &other_ledger, &reg_tb, "ep-1", "idem-1", 1_100)?;
     assert_eq!(
         ledger.record_delivery(
             &camp,
             "ep-1",
             "idem-1",
             camp.epoch(),
+            1_100,
             EndpointExecutionState::Queued,
             Some(wrong_tenant_ticket),
         ),
@@ -4077,13 +4168,21 @@ fn record_delivery_enforces_private_admission_ticket_across_every_bound_field()
         &["ep-1", "ep-2"],
     )?;
     camp_other_id.activate_in_ledger(&mut other_ledger)?;
-    let wrong_cid_ticket = admit_with(&camp_other_id, &other_ledger, &reg_primary, "ep-1", 1_100)?;
+    let wrong_cid_ticket = admit_with(
+        &camp_other_id,
+        &other_ledger,
+        &reg_primary,
+        "ep-1",
+        "idem-1",
+        1_100,
+    )?;
     assert_eq!(
         ledger.record_delivery(
             &camp,
             "ep-1",
             "idem-1",
             camp.epoch(),
+            1_100,
             EndpointExecutionState::Queued,
             Some(wrong_cid_ticket),
         ),
@@ -4103,13 +4202,21 @@ fn record_delivery_enforces_private_admission_ticket_across_every_bound_field()
         &["ep-1", "ep-2"],
     )?;
     camp_rev2.activate_in_ledger(&mut other_ledger)?;
-    let wrong_rev_ticket = admit_with(&camp_rev2, &other_ledger, &reg_primary, "ep-1", 1_100)?;
+    let wrong_rev_ticket = admit_with(
+        &camp_rev2,
+        &other_ledger,
+        &reg_primary,
+        "ep-1",
+        "idem-1",
+        1_100,
+    )?;
     assert_eq!(
         ledger.record_delivery(
             &camp,
             "ep-1",
             "idem-1",
             camp.epoch(),
+            1_100,
             EndpointExecutionState::Queued,
             Some(wrong_rev_ticket),
         ),
@@ -4135,6 +4242,7 @@ fn record_delivery_enforces_private_admission_ticket_across_every_bound_field()
         &digest_ledger,
         &reg_primary,
         "ep-1",
+        "idem-1",
         1_100,
     )?;
     assert_eq!(
@@ -4143,6 +4251,7 @@ fn record_delivery_enforces_private_admission_ticket_across_every_bound_field()
             "ep-1",
             "idem-1",
             camp.epoch(),
+            1_100,
             EndpointExecutionState::Queued,
             Some(wrong_digest_ticket),
         ),
@@ -4151,19 +4260,35 @@ fn record_delivery_enforces_private_admission_ticket_across_every_bound_field()
         })
     );
 
-    // 6. Wrong endpoint_id ticket is rejected.
-    let wrong_ep_ticket = admit_with(&camp, &ledger, &reg_primary, "ep-2", 1_100)?;
+    // 6. Wrong endpoint_id and wrong idempotency_key tickets are rejected.
+    let wrong_ep_ticket = admit_with(&camp, &ledger, &reg_primary, "ep-2", "idem-1", 1_100)?;
     assert_eq!(
         ledger.record_delivery(
             &camp,
             "ep-1",
             "idem-1",
             camp.epoch(),
+            1_100,
             EndpointExecutionState::Queued,
             Some(wrong_ep_ticket),
         ),
         Err(PatchError::InvalidAdmissionTicket {
             reason: "admission ticket endpoint_id does not match target endpoint",
+        })
+    );
+    let wrong_idem_ticket = admit_with(&camp, &ledger, &reg_primary, "ep-1", "idem-other", 1_100)?;
+    assert_eq!(
+        ledger.record_delivery(
+            &camp,
+            "ep-1",
+            "idem-1",
+            camp.epoch(),
+            1_100,
+            EndpointExecutionState::Queued,
+            Some(wrong_idem_ticket),
+        ),
+        Err(PatchError::InvalidAdmissionTicket {
+            reason: "admission ticket idempotency_key does not match execution key",
         })
     );
 
@@ -4181,13 +4306,15 @@ fn record_delivery_enforces_private_admission_ticket_across_every_bound_field()
         &["ep-1", "ep-2"],
     )?;
     camp_win2.activate_in_ledger(&mut win_ledger)?;
-    let wrong_win_rev_ticket = admit_with(&camp_win2, &win_ledger, &reg_win2, "ep-1", 1_100)?;
+    let wrong_win_rev_ticket =
+        admit_with(&camp_win2, &win_ledger, &reg_win2, "ep-1", "idem-1", 1_100)?;
     assert_eq!(
         ledger.record_delivery(
             &camp,
             "ep-1",
             "idem-1",
             camp.epoch(),
+            1_100,
             EndpointExecutionState::Queued,
             Some(wrong_win_rev_ticket),
         ),
@@ -4220,6 +4347,7 @@ fn record_delivery_enforces_private_admission_ticket_across_every_bound_field()
         &alt_digest_ledger,
         &reg_alt_digest,
         "ep-1",
+        "idem-1",
         1_100,
     )?;
     assert_eq!(
@@ -4228,6 +4356,7 @@ fn record_delivery_enforces_private_admission_ticket_across_every_bound_field()
             "ep-1",
             "idem-1",
             camp.epoch(),
+            1_100,
             EndpointExecutionState::Queued,
             Some(wrong_win_digest_ticket),
         ),
@@ -4236,15 +4365,66 @@ fn record_delivery_enforces_private_admission_ticket_across_every_bound_field()
         })
     );
 
-    // Valid ticket for the first window admits `Queued` and persists `admitted_window = win_1`.
-    let stale_epoch_ticket = admit_with(&camp, &ledger, &reg_primary, "ep-1", 1_100)?;
-    let good_ticket_1 = admit_with(&camp, &ledger, &reg_primary, "ep-1", 1_100)?;
+    // Temporal enforcement: ticket cannot be consumed before `not_before_secs`, past
+    // `not_after_secs` (window end - duration - safe_stop_margin = 1_910), or once closed.
+    let temporal_ticket_early = admit_with(&camp, &ledger, &reg_primary, "ep-1", "idem-1", 1_100)?;
     assert_eq!(
         ledger.record_delivery(
             &camp,
             "ep-1",
             "idem-1",
             camp.epoch(),
+            1_099,
+            EndpointExecutionState::Queued,
+            Some(temporal_ticket_early),
+        ),
+        Err(PatchError::InvalidAdmissionTicket {
+            reason: "admission ticket cannot be consumed before issuance",
+        })
+    );
+    let temporal_ticket_late = admit_with(&camp, &ledger, &reg_primary, "ep-1", "idem-1", 1_100)?;
+    assert_eq!(temporal_ticket_late.not_after_secs(), 1_910);
+    assert_eq!(
+        ledger.record_delivery(
+            &camp,
+            "ep-1",
+            "idem-1",
+            camp.epoch(),
+            1_911,
+            EndpointExecutionState::Queued,
+            Some(temporal_ticket_late),
+        ),
+        Err(PatchError::InvalidAdmissionTicket {
+            reason: "admission ticket has expired past latest fit start",
+        })
+    );
+    let temporal_ticket_closed = admit_with(&camp, &ledger, &reg_primary, "ep-1", "idem-1", 1_100)?;
+    assert_eq!(
+        ledger.record_delivery(
+            &camp,
+            "ep-1",
+            "idem-1",
+            camp.epoch(),
+            2_000,
+            EndpointExecutionState::Queued,
+            Some(temporal_ticket_closed),
+        ),
+        Err(PatchError::InvalidAdmissionTicket {
+            reason: "admission ticket maintenance window has closed",
+        })
+    );
+
+    // 9. Valid ticket for the first window admits `Queued` and persists `admitted_window = win_1`,
+    //    `admitted_window_revision_id`, and `admitted_window_registry_digest`.
+    let stale_epoch_ticket = admit_with(&camp, &ledger, &reg_primary, "ep-1", "idem-1", 1_100)?;
+    let good_ticket_1 = admit_with(&camp, &ledger, &reg_primary, "ep-1", "idem-1", 1_100)?;
+    assert_eq!(
+        ledger.record_delivery(
+            &camp,
+            "ep-1",
+            "idem-1",
+            camp.epoch(),
+            1_100,
             EndpointExecutionState::Queued,
             Some(good_ticket_1),
         )?,
@@ -4261,27 +4441,32 @@ fn record_delivery_enforces_private_admission_ticket_across_every_bound_field()
         )
         .ok_or("missing queued record")?;
     assert_eq!(rec.admitted_window, win_1);
+    assert_eq!(rec.admitted_window_revision_id, "win-rev-1");
+    assert_eq!(rec.admitted_window_registry_digest, reg_primary_digest);
 
-    // 10. Dedup `Queued` and forward `Dispatched` reject `None` and reject a ticket bound to
-    //     a different window (`win_2`) on the same campaign.
-    assert!(matches!(
-        ledger.record_delivery(
-            &camp,
-            "ep-1",
-            "idem-1",
-            camp.epoch(),
-            EndpointExecutionState::Queued,
-            None,
-        ),
-        Err(PatchError::InvalidAdmissionTicket { .. })
-    ));
-    let win2_ticket_for_dedup = admit_with(&camp, &ledger, &reg_primary, "ep-1", 5_100)?;
+    // 10. Exact same-state, same-epoch `Queued` replay returns `Deduplicated` with `None` even
+    //     after the window closes, rejects an optional ticket bound to `win_2`, while advancing
+    //     to `Dispatched` still requires a fresh, in-bounds ticket bound to `win_1`.
     assert_eq!(
         ledger.record_delivery(
             &camp,
             "ep-1",
             "idem-1",
             camp.epoch(),
+            9_000,
+            EndpointExecutionState::Queued,
+            None,
+        )?,
+        DeliveryOutcome::Deduplicated
+    );
+    let win2_ticket_for_dedup = admit_with(&camp, &ledger, &reg_primary, "ep-1", "idem-1", 5_100)?;
+    assert_eq!(
+        ledger.record_delivery(
+            &camp,
+            "ep-1",
+            "idem-1",
+            camp.epoch(),
+            5_100,
             EndpointExecutionState::Queued,
             Some(win2_ticket_for_dedup),
         ),
@@ -4295,18 +4480,21 @@ fn record_delivery_enforces_private_admission_ticket_across_every_bound_field()
             "ep-1",
             "idem-1",
             camp.epoch(),
+            1_100,
             EndpointExecutionState::Dispatched,
             None,
         ),
         Err(PatchError::InvalidAdmissionTicket { .. })
     ));
-    let win2_ticket_for_dispatch = admit_with(&camp, &ledger, &reg_primary, "ep-1", 5_100)?;
+    let win2_ticket_for_dispatch =
+        admit_with(&camp, &ledger, &reg_primary, "ep-1", "idem-1", 5_100)?;
     assert_eq!(
         ledger.record_delivery(
             &camp,
             "ep-1",
             "idem-1",
             camp.epoch(),
+            5_100,
             EndpointExecutionState::Dispatched,
             Some(win2_ticket_for_dispatch),
         ),
@@ -4329,6 +4517,7 @@ fn record_delivery_enforces_private_admission_ticket_across_every_bound_field()
             "ep-1",
             "idem-1",
             camp.epoch(),
+            1_250,
             EndpointExecutionState::Dispatched,
             Some(stale_epoch_ticket),
         ),
@@ -4339,37 +4528,41 @@ fn record_delivery_enforces_private_admission_ticket_across_every_bound_field()
 
     // 12. Fresh epoch-2 ticket for `win_1` advances `Dispatched` -> `Applying`, while terminal
     //     states reject mismatched optional tickets and accept `None` or a matching ticket.
-    let epoch2_dispatch = admit_with(&camp, &ledger, &reg_primary, "ep-1", 1_100)?;
+    let epoch2_dispatch = admit_with(&camp, &ledger, &reg_primary, "ep-1", "idem-1", 1_250)?;
     assert_eq!(
         ledger.record_delivery(
             &camp,
             "ep-1",
             "idem-1",
             camp.epoch(),
+            1_250,
             EndpointExecutionState::Dispatched,
             Some(epoch2_dispatch),
         )?,
         DeliveryOutcome::Transitioned
     );
-    let epoch2_apply = admit_with(&camp, &ledger, &reg_primary, "ep-1", 1_100)?;
+    let epoch2_apply = admit_with(&camp, &ledger, &reg_primary, "ep-1", "idem-1", 1_250)?;
     assert_eq!(
         ledger.record_delivery(
             &camp,
             "ep-1",
             "idem-1",
             camp.epoch(),
+            1_250,
             EndpointExecutionState::Applying,
             Some(epoch2_apply),
         )?,
         DeliveryOutcome::Transitioned
     );
-    let mismatched_terminal_ticket = admit_with(&camp, &ledger, &reg_primary, "ep-2", 1_100)?;
+    let mismatched_terminal_ticket =
+        admit_with(&camp, &ledger, &reg_primary, "ep-2", "idem-1", 1_250)?;
     assert_eq!(
         ledger.record_delivery(
             &camp,
             "ep-1",
             "idem-1",
             camp.epoch(),
+            5_000,
             EndpointExecutionState::FailedTerminal,
             Some(mismatched_terminal_ticket),
         ),
@@ -4383,6 +4576,7 @@ fn record_delivery_enforces_private_admission_ticket_across_every_bound_field()
             "ep-1",
             "idem-1",
             camp.epoch(),
+            5_000,
             EndpointExecutionState::FailedTerminal,
             None,
         )?,
@@ -4391,13 +4585,15 @@ fn record_delivery_enforces_private_admission_ticket_across_every_bound_field()
 
     // Compact into a tombstone and verify tombstone dedup/transition preserve window binding.
     assert_eq!(ledger.compact_terminal_records_for_tenant(&t_a), 1);
-    let mismatched_tombstone_dedup = admit_with(&camp, &ledger, &reg_primary, "ep-1", 5_100)?;
+    let mismatched_tombstone_dedup =
+        admit_with(&camp, &ledger, &reg_primary, "ep-1", "idem-1", 5_100)?;
     assert_eq!(
         ledger.record_delivery(
             &camp,
             "ep-1",
             "idem-1",
             camp.epoch(),
+            5_100,
             EndpointExecutionState::FailedTerminal,
             Some(mismatched_tombstone_dedup),
         ),
@@ -4405,13 +4601,15 @@ fn record_delivery_enforces_private_admission_ticket_across_every_bound_field()
             reason: "admission ticket window does not match recorded execution window",
         })
     );
-    let mismatched_tombstone_recov = admit_with(&camp, &ledger, &reg_primary, "ep-1", 5_100)?;
+    let mismatched_tombstone_recov =
+        admit_with(&camp, &ledger, &reg_primary, "ep-1", "idem-1", 5_100)?;
     assert_eq!(
         ledger.record_delivery(
             &camp,
             "ep-1",
             "idem-1",
             camp.epoch(),
+            5_100,
             EndpointExecutionState::RecoveredAfterFailure,
             Some(mismatched_tombstone_recov),
         ),
@@ -4419,15 +4617,300 @@ fn record_delivery_enforces_private_admission_ticket_across_every_bound_field()
             reason: "admission ticket window does not match recorded execution window",
         })
     );
-    let matching_tombstone_recov = admit_with(&camp, &ledger, &reg_primary, "ep-1", 1_100)?;
+    let matching_tombstone_recov =
+        admit_with(&camp, &ledger, &reg_primary, "ep-1", "idem-1", 1_250)?;
     assert_eq!(
         ledger.record_delivery(
             &camp,
             "ep-1",
             "idem-1",
             camp.epoch(),
+            5_100,
             EndpointExecutionState::RecoveredAfterFailure,
             Some(matching_tombstone_recov),
+        )?,
+        DeliveryOutcome::Transitioned
+    );
+
+    // 13. Post-promotion optional ticket verification: after ring 0 (`win-rev-1`) promotes to
+    //     ring 1 (`win-rev-2`, different registry digest), late reporting for a ring-0 execution
+    //     rejects a ticket from a different window revision/digest and accepts the original
+    //     ring-0 ticket or `None` (both on live records and compacted tombstones).
+    let cohort_r0 = BTreeSet::from([String::from("ep-1"), String::from("ep-2")]);
+    let cohort_r0_digest = compute_cohort_digest(&cohort_r0)?;
+    let cohort_r1 = BTreeSet::from([String::from("ep-3")]);
+    let cohort_r1_digest = compute_cohort_digest(&cohort_r1)?;
+    let reg_r1 = make_registry(&t_a, "win-rev-2", vec![win_1], &["ep-1", "ep-2", "ep-3"])?;
+    let reg_r1_digest = compute_window_registry_digest(&reg_r1)?;
+    let gate_policy_promo = GatePolicy {
+        min_success_rate: RationalThreshold::new(50, 100)?,
+        max_failure_rate: Some(RationalThreshold::new(50, 100)?),
+        minimum_sample: 1,
+        required_soak_secs: 60,
+        max_evaluation_gap_secs: 300,
+        default_signal_max_age_secs: 300,
+        required_signals: vec![RequiredHealthSignal::new("h", 300)],
+    };
+    let mut promo_ledger = EndpointExecutionLedger::new();
+    let mut promo_camp = CampaignRevision::new(CampaignRevisionSpec {
+        campaign_id: String::from("camp-promo-binding"),
+        revision: 1,
+        tenant_id: t_a.clone(),
+        catalog_snapshot_id: String::from("snap-1"),
+        artifact_ids: BTreeSet::from([String::from("pkg-1")]),
+        content_digest: Sha256Digest::from_bytes([0x33; 32]),
+        recovery_plan: RecoveryPlan {
+            class: RecoveryClass::Restore,
+            mechanism: MechanismGuarantee::AtomicImage,
+            support_profile_id: String::from("sp-1"),
+            reversal_fixture: None,
+            max_fixture_age_secs: None,
+            uninstall_window_expires_at_secs: None,
+            operator_instructions: String::from("op"),
+        },
+        ring_specs: vec![
+            RingBuildSpec {
+                template: RingTemplate {
+                    name: String::from("r0"),
+                    gate_policy: gate_policy_promo.clone(),
+                    default_window_revision_id: String::from("win-rev-1"),
+                    default_window_registry_digest: reg_primary_digest,
+                },
+                wave_cohorts: vec![(cohort_r0, cohort_r0_digest)],
+            },
+            RingBuildSpec {
+                template: RingTemplate {
+                    name: String::from("r1"),
+                    gate_policy: gate_policy_promo,
+                    default_window_revision_id: String::from("win-rev-2"),
+                    default_window_registry_digest: reg_r1_digest,
+                },
+                wave_cohorts: vec![(cohort_r1, cohort_r1_digest)],
+            },
+        ],
+        strict_stop: true,
+        now_secs: 1_000,
+    })?;
+    promo_camp.activate_in_ledger(&mut promo_ledger)?;
+
+    // Complete `ep-1` in ring 0 and leave `ep-2` in `RebootPending` under `win-rev-1`.
+    for st in [
+        EndpointExecutionState::Queued,
+        EndpointExecutionState::Dispatched,
+        EndpointExecutionState::Applying,
+    ] {
+        let t = admit_with(
+            &promo_camp,
+            &promo_ledger,
+            &reg_primary,
+            "ep-1",
+            "idem-promo-one",
+            1_100,
+        )?;
+        promo_ledger.record_delivery(
+            &promo_camp,
+            "ep-1",
+            "idem-promo-one",
+            1,
+            1_100,
+            st,
+            Some(t),
+        )?;
+    }
+    promo_ledger.record_delivery(
+        &promo_camp,
+        "ep-1",
+        "idem-promo-one",
+        1,
+        1_100,
+        EndpointExecutionState::VerifiedSucceeded,
+        None,
+    )?;
+    let ep2_orig_ticket = admit_with(
+        &promo_camp,
+        &promo_ledger,
+        &reg_primary,
+        "ep-2",
+        "idem-promo-two",
+        1_100,
+    )?;
+    let ep2_saved_ticket = admit_with(
+        &promo_camp,
+        &promo_ledger,
+        &reg_primary,
+        "ep-2",
+        "idem-promo-two",
+        1_100,
+    )?;
+    let ep2_saved_tomb_ticket = admit_with(
+        &promo_camp,
+        &promo_ledger,
+        &reg_primary,
+        "ep-2",
+        "idem-promo-two",
+        1_100,
+    )?;
+    promo_ledger.record_delivery(
+        &promo_camp,
+        "ep-2",
+        "idem-promo-two",
+        1,
+        1_100,
+        EndpointExecutionState::Queued,
+        Some(ep2_orig_ticket),
+    )?;
+    let ep2_disp_ticket = admit_with(
+        &promo_camp,
+        &promo_ledger,
+        &reg_primary,
+        "ep-2",
+        "idem-promo-two",
+        1_100,
+    )?;
+    promo_ledger.record_delivery(
+        &promo_camp,
+        "ep-2",
+        "idem-promo-two",
+        1,
+        1_100,
+        EndpointExecutionState::Dispatched,
+        Some(ep2_disp_ticket),
+    )?;
+    let ep2_apply_ticket = admit_with(
+        &promo_camp,
+        &promo_ledger,
+        &reg_primary,
+        "ep-2",
+        "idem-promo-two",
+        1_100,
+    )?;
+    promo_ledger.record_delivery(
+        &promo_camp,
+        "ep-2",
+        "idem-promo-two",
+        1,
+        1_100,
+        EndpointExecutionState::Applying,
+        Some(ep2_apply_ticket),
+    )?;
+    promo_ledger.record_delivery(
+        &promo_camp,
+        "ep-2",
+        "idem-promo-two",
+        1,
+        1_100,
+        EndpointExecutionState::RebootPending,
+        None,
+    )?;
+
+    // Promote ring 0 -> ring 1 (`win-rev-2`, `reg_r1_digest`).
+    let sig_1 = [HealthSignalObservation {
+        signal_id: "h",
+        status: Some(HealthPredicateStatus::Pass),
+        observed_at_secs: 1_100,
+    }];
+    let _ = promo_camp.evaluate_active_ring_gate_from_ledger(
+        &mut promo_ledger,
+        1_100,
+        &sig_1,
+        &BTreeMap::new(),
+        "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+    )?;
+    let sig_2 = [HealthSignalObservation {
+        signal_id: "h",
+        status: Some(HealthPredicateStatus::Pass),
+        observed_at_secs: 1_160,
+    }];
+    let eval = promo_camp.evaluate_active_ring_gate_from_ledger(
+        &mut promo_ledger,
+        1_160,
+        &sig_2,
+        &BTreeMap::new(),
+        "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+    )?;
+    assert!(matches!(eval.decision, GateDecision::Promote { .. }));
+    assert_eq!(promo_camp.active_ring_index(), 1);
+
+    // Mint a ticket for `ep-2` under a matching campaign pinned to `win-rev-2` / `reg_r1_digest`.
+    let mut r1_rev_ledger = EndpointExecutionLedger::new();
+    let mut r1_rev_camp = make_campaign(
+        &t_a,
+        "camp-promo-binding",
+        1,
+        0x33,
+        "win-rev-2",
+        reg_r1_digest,
+        &["ep-2"],
+    )?;
+    r1_rev_camp.activate_in_ledger(&mut r1_rev_ledger)?;
+    let wrong_rev_post_promo = admit_with(
+        &r1_rev_camp,
+        &r1_rev_ledger,
+        &reg_r1,
+        "ep-2",
+        "idem-promo-two",
+        1_100,
+    )?;
+    assert_eq!(
+        promo_ledger.record_delivery(
+            &promo_camp,
+            "ep-2",
+            "idem-promo-two",
+            1,
+            5_000,
+            EndpointExecutionState::FailedTerminal,
+            Some(wrong_rev_post_promo),
+        ),
+        Err(PatchError::InvalidAdmissionTicket {
+            reason: "admission ticket window revision does not match recorded execution binding",
+        })
+    );
+    // Original ring-0 ticket still verifies cleanly after promotion to ring 1!
+    assert_eq!(
+        promo_ledger.record_delivery(
+            &promo_camp,
+            "ep-2",
+            "idem-promo-two",
+            1,
+            5_000,
+            EndpointExecutionState::FailedTerminal,
+            Some(ep2_saved_ticket),
+        )?,
+        DeliveryOutcome::Transitioned
+    );
+    // Compact and verify the tombstone preserves the original `win-rev-1` binding after promotion.
+    assert_eq!(promo_ledger.compact_terminal_records_for_tenant(&t_a), 2);
+    let wrong_rev_post_promo_tomb = admit_with(
+        &r1_rev_camp,
+        &r1_rev_ledger,
+        &reg_r1,
+        "ep-2",
+        "idem-promo-two",
+        1_100,
+    )?;
+    assert_eq!(
+        promo_ledger.record_delivery(
+            &promo_camp,
+            "ep-2",
+            "idem-promo-two",
+            1,
+            5_000,
+            EndpointExecutionState::RecoveredAfterFailure,
+            Some(wrong_rev_post_promo_tomb),
+        ),
+        Err(PatchError::InvalidAdmissionTicket {
+            reason: "admission ticket window revision does not match recorded execution binding",
+        })
+    );
+    assert_eq!(
+        promo_ledger.record_delivery(
+            &promo_camp,
+            "ep-2",
+            "idem-promo-two",
+            1,
+            5_000,
+            EndpointExecutionState::RecoveredAfterFailure,
+            Some(ep2_saved_tomb_ticket),
         )?,
         DeliveryOutcome::Transitioned
     );

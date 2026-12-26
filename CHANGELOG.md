@@ -247,14 +247,22 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   - Changed `CampaignRevision::admit_endpoint_execution` and
     `CampaignRevision::admit_endpoint_execution_in_ledger` to return an opaque, non-`Clone`
     `EndpointAdmissionTicket` bound to `(tenant_id, campaign_id, campaign_revision, content_digest,
-    endpoint_id, campaign_epoch, window_revision_id, window_registry_digest, window)`, and
-    required `EndpointExecutionLedger::record_delivery` to consume a matching ticket on every
-    forward dispatch state (`Queued`, `Dispatched`, `Applying`) while validating any optional
-    ticket supplied on post-dispatch or terminal states fail-closed.
+    endpoint_id, campaign_epoch, idempotency_key, window_revision_id, window_registry_digest,
+    window, issued_at_secs, not_before_secs, not_after_secs)` with explicit non-empty bounded
+    `idempotency_key` validation and checked recovery-aware temporal validity bounds
+    (`issued_at_secs <= not_before_secs <= not_after_secs < window.end_utc`).
+  - Required `EndpointExecutionLedger::record_delivery` to take the verification timestamp
+    `now_secs` and consume a matching, temporally valid ticket on every forward dispatch transition
+    (`Queued`, `Dispatched`, `Applying`), while permitting exact same-state, same-epoch forward
+    replays without a ticket to deduplicate after window closure and persisting
+    `(admitted_window_revision_id, admitted_window_registry_digest)` on live execution records and
+    terminal tombstones so optional tickets on post-dispatch, replay, or terminal records are
+    verified fail-closed even after wave/ring promotion or ledger compaction.
   - Added explicit fail-closed capacity bounds on `MaintenanceWindowRegistry` (`windows`,
-    `endpoint_scope_memberships`, `scopes_per_endpoint`, `total_scope_memberships`,
-    `pinned_timezone_digests`, and `window_revision_id` byte length) enforced across digest
-    computation, timezone resolution, campaign construction, and endpoint admission.
+    `endpoint_scope_memberships` including per-ring endpoint scope cap in `CampaignRevision::new`,
+    `scopes_per_endpoint`, `total_scope_memberships`, `pinned_timezone_digests`, and
+    `window_revision_id_bytes`) enforced across digest computation, timezone resolution, campaign
+    construction, and endpoint admission.
   - Removed the test-only `validate_health_signal_observations` helper and targeted health-signal
     validation tests directly at production `evaluate_active_ring_gate_from_ledger` kernel gate
     evaluation.

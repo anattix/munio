@@ -71,6 +71,7 @@ fn default_admitted_window() -> WindowInterval {
 fn test_admission_ticket(
     campaign: &CampaignRevision,
     endpoint_id: &str,
+    idempotency_key: &str,
     epoch: u64,
 ) -> EndpointAdmissionTicket {
     let (window_revision_id, window_registry_digest) = campaign.active_wave().map_or_else(
@@ -87,16 +88,21 @@ fn test_admission_ticket(
             )
         },
     );
+    let window = default_admitted_window();
     EndpointAdmissionTicket {
         tenant_id: campaign.tenant_id().clone(),
         campaign_id: campaign.campaign_id().to_owned(),
         campaign_revision: campaign.revision(),
         content_digest: campaign.content_digest(),
         endpoint_id: endpoint_id.to_owned(),
+        idempotency_key: idempotency_key.to_owned(),
         campaign_epoch: epoch,
         window_revision_id,
         window_registry_digest,
-        window: default_admitted_window(),
+        window,
+        issued_at_secs: window.start_utc,
+        not_before_secs: window.start_utc,
+        not_after_secs: window.end_utc - 1,
     }
 }
 
@@ -110,12 +116,13 @@ fn test_record_delivery(
 ) -> Result<DeliveryOutcome, PatchError> {
     let ticket = next_state
         .is_forward_dispatch_state()
-        .then(|| test_admission_ticket(campaign, endpoint_id, presented_epoch));
+        .then(|| test_admission_ticket(campaign, endpoint_id, idempotency_key, presented_epoch));
     ledger.record_delivery(
         campaign,
         endpoint_id,
         idempotency_key,
         presented_epoch,
+        1_100,
         next_state,
         ticket,
     )
@@ -992,6 +999,7 @@ fn endpoint_admission_enforces_cohort_windows_recovery_span_and_safety() -> Resu
     let base_req = EndpointAdmissionRequest {
         tenant_id: tenant(),
         endpoint_id: "ep-1",
+        idempotency_key: "idem-admit",
         endpoint_scopes: &scopes,
         lease_revision: camp.revision(),
         lease_content_digest: camp.content_digest(),
@@ -3425,6 +3433,7 @@ fn gate_evaluation_and_admission_fail_closed_on_invalid_state_and_tenant() -> Re
     let base_admit = EndpointAdmissionRequest {
         tenant_id: tenant(),
         endpoint_id: "ep-1",
+        idempotency_key: "idem-admit",
         endpoint_scopes: &scopes,
         lease_epoch: 1,
         lease_revision: 1,
@@ -3528,6 +3537,8 @@ fn ledger_rejects_stale_or_future_epochs_and_evidence_handles_reboot_pending()
         campaign_epoch: 1,
         retry_ordinal: 1,
         admitted_window: default_admitted_window(),
+        admitted_window_revision_id: String::from("win-rev-1"),
+        admitted_window_registry_digest: Sha256Digest::from_bytes([0u8; 32]),
         state: EndpointExecutionState::RebootPending,
         attempt: 1,
     };
@@ -3715,6 +3726,7 @@ fn boundary_checks_for_nonces_window_memberships_admission_and_eviction() -> Res
     let admitted = camp.admit_endpoint_execution(&EndpointAdmissionRequest {
         tenant_id: tenant(),
         endpoint_id: "ep-1",
+        idempotency_key: "idem-admit",
         endpoint_scopes: &scopes,
         lease_epoch: 1,
         lease_revision: 1,
@@ -3741,6 +3753,7 @@ fn boundary_checks_for_nonces_window_memberships_admission_and_eviction() -> Res
         camp.admit_endpoint_execution(&EndpointAdmissionRequest {
             tenant_id: tenant(),
             endpoint_id: "ep-1",
+            idempotency_key: "idem-admit",
             endpoint_scopes: &scopes,
             lease_epoch: 1,
             lease_revision: 1,
@@ -4288,6 +4301,8 @@ fn ledger_cohort_membership_key_bounds_ledger_backed_gate_and_evidence_check_id(
         retry_ordinal: 1,
         attempt: 4,
         admitted_window: default_admitted_window(),
+        admitted_window_revision_id: String::from("win-rev-1"),
+        admitted_window_registry_digest: Sha256Digest::from_bytes([0u8; 32]),
         state: EndpointExecutionState::VerifiedSucceeded,
     };
     let payload_a = build_patch_compliance_evidence_signing_payload(
@@ -6384,6 +6399,8 @@ fn canonical_campaign_id_grammar_enforced_across_entry_points() -> Result<(), Pa
         campaign_epoch: 1,
         retry_ordinal: 1,
         admitted_window: default_admitted_window(),
+        admitted_window_revision_id: String::from("win-rev-1"),
+        admitted_window_registry_digest: Sha256Digest::from_bytes([0u8; 32]),
         state: EndpointExecutionState::VerifiedSucceeded,
         attempt: 1,
     };
@@ -6823,18 +6840,86 @@ fn campaign_construction_budgets_fail_closed_at_exact_limits() -> Result<(), Pat
         })
     );
 
-    // Total endpoints: MAX_ENDPOINTS_PER_CAMPAIGN succeeds across bounded-size cohorts;
-    // exceeding the cap by an extra endpoint fails fail-closed.
-    let mut chunked_waves = Vec::with_capacity(64);
-    let mut ep_idx = 0usize;
-    for _ in 0..64usize {
+    // Per-ring endpoint cap: a single ring pinned to one MaintenanceWindowRegistry can hold
+    // at most MAX_WINDOW_REGISTRY_ENDPOINTS across its cohorts; exceeding it by one fails closed.
+    let mut ring_exact_waves = Vec::with_capacity(4);
+    let mut ring_ep_idx = 0usize;
+    for _ in 0..4usize {
         let mut cohort = BTreeSet::new();
-        for _ in 0..(MAX_ENDPOINTS_PER_CAMPAIGN / 64) {
-            cohort.insert(format!("e{ep_idx:05}"));
-            ep_idx += 1;
+        for _ in 0..(MAX_WINDOW_REGISTRY_ENDPOINTS / 4) {
+            cohort.insert(format!("r{ring_ep_idx:05}"));
+            ring_ep_idx += 1;
         }
         let digest = compute_cohort_digest(&cohort)?;
-        chunked_waves.push((cohort, digest));
+        ring_exact_waves.push((cohort, digest));
+    }
+    let exact_ring_camp = CampaignRevision::new(CampaignRevisionSpec {
+        campaign_id: String::from("camp-exact-ring-endpoints"),
+        revision: 1,
+        tenant_id: tenant(),
+        catalog_snapshot_id: String::from("snap-1"),
+        artifact_ids: BTreeSet::from([String::from("pkg-1")]),
+        content_digest: default_content_digest(),
+        recovery_plan: valid_recovery(None)?,
+        ring_specs: vec![RingBuildSpec {
+            template: mk_template("exact-ring"),
+            wave_cohorts: ring_exact_waves.clone(),
+        }],
+        strict_stop: true,
+        now_secs: 1_000,
+    })?;
+    assert_eq!(
+        exact_ring_camp.total_cohort_endpoints(),
+        MAX_WINDOW_REGISTRY_ENDPOINTS
+    );
+
+    let mut ring_over_waves = ring_exact_waves;
+    let ring_over_cohort = BTreeSet::from([String::from("r-overflow")]);
+    let ring_over_digest = compute_cohort_digest(&ring_over_cohort)?;
+    ring_over_waves.push((ring_over_cohort, ring_over_digest));
+    assert_eq!(
+        CampaignRevision::new(CampaignRevisionSpec {
+            campaign_id: String::from("camp-over-ring-endpoints"),
+            revision: 1,
+            tenant_id: tenant(),
+            catalog_snapshot_id: String::from("snap-1"),
+            artifact_ids: BTreeSet::from([String::from("pkg-1")]),
+            content_digest: default_content_digest(),
+            recovery_plan: valid_recovery(None)?,
+            ring_specs: vec![RingBuildSpec {
+                template: mk_template("over-ring"),
+                wave_cohorts: ring_over_waves,
+            }],
+            strict_stop: true,
+            now_secs: 1_000,
+        }),
+        Err(PatchError::WindowRegistryBudgetExceeded {
+            dimension: "endpoint_scope_memberships",
+            limit: MAX_WINDOW_REGISTRY_ENDPOINTS,
+            observed: MAX_WINDOW_REGISTRY_ENDPOINTS + 1,
+        })
+    );
+
+    // Total endpoints: MAX_ENDPOINTS_PER_CAMPAIGN succeeds across bounded rings and cohorts
+    // (sixteen rings of four cohorts of 1,024 endpoints = 65,536, staying within
+    // MAX_WINDOW_REGISTRY_ENDPOINTS per ring); exceeding the campaign cap fails closed.
+    let mut ring_specs_exact = Vec::with_capacity(16);
+    let mut ep_idx = 0usize;
+    for r_idx in 0..16usize {
+        let mut ring_waves = Vec::with_capacity(4);
+        for _ in 0..4usize {
+            let mut cohort = BTreeSet::new();
+            for _ in 0..(MAX_ENDPOINTS_PER_CAMPAIGN / 64) {
+                cohort.insert(format!("e{ep_idx:05}"));
+                ep_idx += 1;
+            }
+            let digest = compute_cohort_digest(&cohort)?;
+            ring_waves.push((cohort, digest));
+        }
+        ring_specs_exact.push(RingBuildSpec {
+            template: mk_template(&format!("big-ring-{r_idx:02}")),
+            wave_cohorts: ring_waves,
+        });
     }
     let exact_ep_camp = CampaignRevision::new(CampaignRevisionSpec {
         campaign_id: String::from("camp-exact-endpoints"),
@@ -6844,10 +6929,7 @@ fn campaign_construction_budgets_fail_closed_at_exact_limits() -> Result<(), Pat
         artifact_ids: BTreeSet::from([String::from("pkg-1")]),
         content_digest: default_content_digest(),
         recovery_plan: valid_recovery(None)?,
-        ring_specs: vec![RingBuildSpec {
-            template: mk_template("big-ring"),
-            wave_cohorts: chunked_waves.clone(),
-        }],
+        ring_specs: ring_specs_exact.clone(),
         strict_stop: true,
         now_secs: 1_000,
     })?;
@@ -6858,6 +6940,11 @@ fn campaign_construction_budgets_fail_closed_at_exact_limits() -> Result<(), Pat
 
     let over_ep_cohort = BTreeSet::from([String::from("e-overflow")]);
     let over_ep_digest = compute_cohort_digest(&over_ep_cohort)?;
+    let mut ring_specs_over = ring_specs_exact;
+    ring_specs_over.push(RingBuildSpec {
+        template: mk_template("overflow-ring"),
+        wave_cohorts: vec![(over_ep_cohort, over_ep_digest)],
+    });
     assert_eq!(
         CampaignRevision::new(CampaignRevisionSpec {
             campaign_id: String::from("camp-over-endpoints"),
@@ -6867,16 +6954,7 @@ fn campaign_construction_budgets_fail_closed_at_exact_limits() -> Result<(), Pat
             artifact_ids: BTreeSet::from([String::from("pkg-1")]),
             content_digest: default_content_digest(),
             recovery_plan: valid_recovery(None)?,
-            ring_specs: vec![
-                RingBuildSpec {
-                    template: mk_template("big-ring"),
-                    wave_cohorts: chunked_waves,
-                },
-                RingBuildSpec {
-                    template: mk_template("overflow-ring"),
-                    wave_cohorts: vec![(over_ep_cohort, over_ep_digest)],
-                },
-            ],
+            ring_specs: ring_specs_over,
             strict_stop: true,
             now_secs: 1_000,
         }),
@@ -10706,6 +10784,7 @@ fn ledger_pause_and_resume_block_stale_clone_dispatch_and_epoch_hijack() -> Resu
     let stale_admit_req = EndpointAdmissionRequest {
         tenant_id: tenant(),
         endpoint_id: "ep-1",
+        idempotency_key: "idem-admit",
         endpoint_scopes: &scopes,
         lease_revision: stale_pre_pause.revision(),
         lease_content_digest: stale_pre_pause.content_digest(),
@@ -11724,6 +11803,8 @@ fn emit_patch_compliance_evidence_from_ledger_requires_recorded_execution() -> R
         idempotency_key: String::from("idem-ev-1"),
         retry_ordinal: 1,
         admitted_window: default_admitted_window(),
+        admitted_window_revision_id: String::from("win-rev-1"),
+        admitted_window_registry_digest: Sha256Digest::from_bytes([0u8; 32]),
         state: EndpointExecutionState::VerifiedSucceeded,
         attempt: 4,
     };
@@ -16333,6 +16414,7 @@ fn clock_regression_and_forward_jump_preserve_campaign_safety_halts_and_soak_rec
     let admit_req = EndpointAdmissionRequest {
         tenant_id: t.clone(),
         endpoint_id: "ep-2",
+        idempotency_key: "idem-admit",
         endpoint_scopes: &scopes,
         lease_revision: camp.revision(),
         lease_content_digest: camp.content_digest(),
@@ -16407,6 +16489,7 @@ fn clock_regression_and_forward_jump_preserve_campaign_safety_halts_and_soak_rec
                 &EndpointAdmissionRequest {
                     tenant_id: t.clone(),
                     endpoint_id: "ep-1",
+                    idempotency_key: "idem-admit",
                     endpoint_scopes: &scopes,
                     lease_revision: c.revision(),
                     lease_content_digest: c.content_digest(),
@@ -16687,6 +16770,8 @@ fn retry_evidence_identities_tombstone_attempts_and_fail_dominant_rollups()
         retry_ordinal: 1,
         attempt: 5,
         admitted_window: default_admitted_window(),
+        admitted_window_revision_id: String::from("win-rev-1"),
+        admitted_window_registry_digest: Sha256Digest::from_bytes([0u8; 32]),
         state: EndpointExecutionState::RecoveredAfterFailure,
     };
     let direct_rec_json = emit_exec(&ledger, &rec_direct_after, "ev-exec-direct-rec")?;
@@ -20259,6 +20344,7 @@ fn window_registry_and_endpoint_id_enforce_kernel_canonical_scope_and_249_byte_b
     let base_req = EndpointAdmissionRequest {
         tenant_id: tenant(),
         endpoint_id: &ep_249,
+        idempotency_key: "idem-admit",
         endpoint_scopes: &scopes,
         lease_revision: camp.revision(),
         lease_content_digest: camp.content_digest(),
@@ -21305,6 +21391,7 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
             "ep-1",
             "idem-t1",
             1,
+            1_100,
             EndpointExecutionState::Queued,
             None,
         ),
@@ -21315,7 +21402,7 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
 
     // 2. Degenerate (start == end) and inverted (start > end) window intervals fail closed.
     for (start_utc, end_utc) in [(1_000, 1_000), (1_001, 1_000)] {
-        let mut bad_win = test_admission_ticket(&camp, "ep-1", 1);
+        let mut bad_win = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
         bad_win.window = WindowInterval { start_utc, end_utc };
         assert_eq!(
             ledger.record_delivery(
@@ -21323,6 +21410,7 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
                 "ep-1",
                 "idem-t1",
                 1,
+                1_100,
                 EndpointExecutionState::Queued,
                 Some(bad_win),
             ),
@@ -21332,9 +21420,119 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
         );
     }
 
+    // 2b. Structural ticket validity bound violations fail closed independently.
+    for (issued_at_secs, not_before_secs, not_after_secs) in [
+        (1_201, 1_200, 1_900), // issued_at_secs > not_before_secs
+        (900, 999, 1_900),     // not_before_secs < window.start_utc (1_000)
+        (1_000, 1_501, 1_500), // not_before_secs > not_after_secs
+        (1_000, 1_000, 2_000), // not_after_secs >= window.end_utc (2_000)
+    ] {
+        let mut bad_bounds = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
+        bad_bounds.issued_at_secs = issued_at_secs;
+        bad_bounds.not_before_secs = not_before_secs;
+        bad_bounds.not_after_secs = not_after_secs;
+        assert_eq!(
+            ledger.record_delivery(
+                &camp,
+                "ep-1",
+                "idem-t1",
+                1,
+                1_100,
+                EndpointExecutionState::Queued,
+                Some(bad_bounds),
+            ),
+            Err(PatchError::InvalidAdmissionTicket {
+                reason: "admission ticket validity bounds are invalid",
+            })
+        );
+    }
+
+    // 2c. Temporal consumption bounds fail closed on forward dispatch (`now_secs` before
+    //     issuance, before `not_before_secs`, at/after `window.end_utc`, or past `not_after_secs`).
+    {
+        let mut t = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
+        t.issued_at_secs = 1_100;
+        t.not_before_secs = 1_200;
+        t.not_after_secs = 1_800;
+        assert_eq!(
+            ledger.record_delivery(
+                &camp,
+                "ep-1",
+                "idem-t1",
+                1,
+                1_099,
+                EndpointExecutionState::Queued,
+                Some(t),
+            ),
+            Err(PatchError::InvalidAdmissionTicket {
+                reason: "admission ticket cannot be consumed before issuance",
+            })
+        );
+    }
+    {
+        let mut t = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
+        t.issued_at_secs = 1_100;
+        t.not_before_secs = 1_200;
+        t.not_after_secs = 1_800;
+        assert_eq!(
+            ledger.record_delivery(
+                &camp,
+                "ep-1",
+                "idem-t1",
+                1,
+                1_199,
+                EndpointExecutionState::Queued,
+                Some(t),
+            ),
+            Err(PatchError::InvalidAdmissionTicket {
+                reason: "admission ticket cannot be consumed before admitted execution start",
+            })
+        );
+    }
+    {
+        let mut t = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
+        t.issued_at_secs = 1_100;
+        t.not_before_secs = 1_200;
+        t.not_after_secs = 1_800;
+        assert_eq!(
+            ledger.record_delivery(
+                &camp,
+                "ep-1",
+                "idem-t1",
+                1,
+                1_801,
+                EndpointExecutionState::Queued,
+                Some(t),
+            ),
+            Err(PatchError::InvalidAdmissionTicket {
+                reason: "admission ticket has expired past latest fit start",
+            })
+        );
+    }
+    {
+        let mut t = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
+        t.issued_at_secs = 1_100;
+        t.not_before_secs = 1_200;
+        t.not_after_secs = 1_800;
+        assert_eq!(
+            ledger.record_delivery(
+                &camp,
+                "ep-1",
+                "idem-t1",
+                1,
+                2_000,
+                EndpointExecutionState::Queued,
+                Some(t),
+            ),
+            Err(PatchError::InvalidAdmissionTicket {
+                reason: "admission ticket maintenance window has closed",
+            })
+        );
+    }
+
     // 3. Each individual bound field mismatch fails closed with its exact reason.
     {
-        let mut t = test_admission_ticket(&camp, "ep-1", 1);
+        let mut t = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
         t.tenant_id = TenantId::from_bytes([0x99; 16]);
         assert_eq!(
             ledger.record_delivery(
@@ -21342,6 +21540,7 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
                 "ep-1",
                 "idem-t1",
                 1,
+                1_100,
                 EndpointExecutionState::Queued,
                 Some(t),
             ),
@@ -21351,7 +21550,7 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
         );
     }
     {
-        let mut t = test_admission_ticket(&camp, "ep-1", 1);
+        let mut t = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
         t.campaign_id = String::from("camp-wrong");
         assert_eq!(
             ledger.record_delivery(
@@ -21359,6 +21558,7 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
                 "ep-1",
                 "idem-t1",
                 1,
+                1_100,
                 EndpointExecutionState::Queued,
                 Some(t),
             ),
@@ -21368,7 +21568,7 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
         );
     }
     {
-        let mut t = test_admission_ticket(&camp, "ep-1", 1);
+        let mut t = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
         t.campaign_revision = camp.revision() + 1;
         assert_eq!(
             ledger.record_delivery(
@@ -21376,6 +21576,7 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
                 "ep-1",
                 "idem-t1",
                 1,
+                1_100,
                 EndpointExecutionState::Queued,
                 Some(t),
             ),
@@ -21385,7 +21586,7 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
         );
     }
     {
-        let mut t = test_admission_ticket(&camp, "ep-1", 1);
+        let mut t = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
         t.content_digest = Sha256Digest::from_bytes([0xee; 32]);
         assert_eq!(
             ledger.record_delivery(
@@ -21393,6 +21594,7 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
                 "ep-1",
                 "idem-t1",
                 1,
+                1_100,
                 EndpointExecutionState::Queued,
                 Some(t),
             ),
@@ -21402,7 +21604,7 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
         );
     }
     {
-        let mut t = test_admission_ticket(&camp, "ep-1", 1);
+        let mut t = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
         t.endpoint_id = String::from("ep-other");
         assert_eq!(
             ledger.record_delivery(
@@ -21410,6 +21612,7 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
                 "ep-1",
                 "idem-t1",
                 1,
+                1_100,
                 EndpointExecutionState::Queued,
                 Some(t),
             ),
@@ -21419,7 +21622,25 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
         );
     }
     {
-        let mut t = test_admission_ticket(&camp, "ep-1", 1);
+        let mut t = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
+        t.idempotency_key = String::from("idem-other");
+        assert_eq!(
+            ledger.record_delivery(
+                &camp,
+                "ep-1",
+                "idem-t1",
+                1,
+                1_100,
+                EndpointExecutionState::Queued,
+                Some(t),
+            ),
+            Err(PatchError::InvalidAdmissionTicket {
+                reason: "admission ticket idempotency_key does not match execution key",
+            })
+        );
+    }
+    {
+        let mut t = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
         t.campaign_epoch = 2;
         assert_eq!(
             ledger.record_delivery(
@@ -21427,6 +21648,7 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
                 "ep-1",
                 "idem-t1",
                 1,
+                1_100,
                 EndpointExecutionState::Queued,
                 Some(t),
             ),
@@ -21436,7 +21658,7 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
         );
     }
     {
-        let mut t = test_admission_ticket(&camp, "ep-1", 1);
+        let mut t = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
         t.window_revision_id = String::from("win-other");
         assert_eq!(
             ledger.record_delivery(
@@ -21444,6 +21666,7 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
                 "ep-1",
                 "idem-t1",
                 1,
+                1_100,
                 EndpointExecutionState::Queued,
                 Some(t),
             ),
@@ -21453,7 +21676,7 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
         );
     }
     {
-        let mut t = test_admission_ticket(&camp, "ep-1", 1);
+        let mut t = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
         t.window_registry_digest = Sha256Digest::from_bytes([0xdd; 32]);
         assert_eq!(
             ledger.record_delivery(
@@ -21461,6 +21684,7 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
                 "ep-1",
                 "idem-t1",
                 1,
+                1_100,
                 EndpointExecutionState::Queued,
                 Some(t),
             ),
@@ -21471,18 +21695,29 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
     }
 
     // Valid ticket queues the record, and getters expose every bound field accurately,
-    // including non-unit revision and epoch values.
-    let mut non_unit_t = test_admission_ticket(&camp, "ep-1", 2);
+    // including non-unit revision, epoch, and temporal validity bounds.
+    let mut non_unit_t = test_admission_ticket(&camp, "ep-1", "idem-t1", 2);
     non_unit_t.campaign_revision = 3;
+    non_unit_t.issued_at_secs = 1_050;
+    non_unit_t.not_before_secs = 1_100;
+    non_unit_t.not_after_secs = 1_800;
     assert_eq!(non_unit_t.campaign_revision(), 3);
     assert_eq!(non_unit_t.campaign_epoch(), 2);
+    assert_eq!(non_unit_t.idempotency_key(), "idem-t1");
+    assert_eq!(non_unit_t.issued_at_secs(), 1_050);
+    assert_eq!(non_unit_t.not_before_secs(), 1_100);
+    assert_eq!(non_unit_t.not_after_secs(), 1_800);
 
-    let valid_t = test_admission_ticket(&camp, "ep-1", 1);
+    let mut valid_t = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
+    valid_t.issued_at_secs = 1_050;
+    valid_t.not_before_secs = 1_100;
+    valid_t.not_after_secs = 1_800;
     assert_eq!(valid_t.tenant_id(), camp.tenant_id());
     assert_eq!(valid_t.campaign_id(), camp.campaign_id());
     assert_eq!(valid_t.campaign_revision(), camp.revision());
     assert_eq!(valid_t.content_digest(), camp.content_digest());
     assert_eq!(valid_t.endpoint_id(), "ep-1");
+    assert_eq!(valid_t.idempotency_key(), "idem-t1");
     assert_eq!(valid_t.campaign_epoch(), 1);
     assert_eq!(valid_t.window_revision_id(), "win-rev-1");
     assert_eq!(
@@ -21493,39 +21728,64 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
         )
     );
     assert_eq!(valid_t.window(), default_admitted_window());
+    assert_eq!(valid_t.issued_at_secs(), 1_050);
+    assert_eq!(valid_t.not_before_secs(), 1_100);
+    assert_eq!(valid_t.not_after_secs(), 1_800);
 
+    // Exact `not_before_secs` succeeds on `Queued`.
     assert_eq!(
         ledger.record_delivery(
             &camp,
             "ep-1",
             "idem-t1",
             1,
+            1_100,
             EndpointExecutionState::Queued,
             Some(valid_t),
         )?,
         DeliveryOutcome::AcceptedNew
     );
 
-    // 5. Dedup and transition on forward states reject `None` and mismatched window.
+    // 5. Exact same-state, same-epoch forward replay succeeds with `None` (even after the window
+    //    has closed), while a mismatched optional ticket on replay fails closed, and advancing to
+    //    `Dispatched` still requires a valid, unexpired ticket bound to the original window.
     assert_eq!(
         ledger.record_delivery(
             &camp,
             "ep-1",
             "idem-t1",
             1,
+            5_000,
             EndpointExecutionState::Queued,
             None,
-        ),
-        Err(PatchError::InvalidAdmissionTicket {
-            reason: "forward dispatch requires an admission ticket",
-        })
+        )?,
+        DeliveryOutcome::Deduplicated
     );
+    {
+        let mut wrong_rev_replay = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
+        wrong_rev_replay.window_revision_id = String::from("win-rev-other");
+        assert_eq!(
+            ledger.record_delivery(
+                &camp,
+                "ep-1",
+                "idem-t1",
+                1,
+                5_000,
+                EndpointExecutionState::Queued,
+                Some(wrong_rev_replay),
+            ),
+            Err(PatchError::InvalidAdmissionTicket {
+                reason: "admission ticket window revision does not match recorded execution binding",
+            })
+        );
+    }
     assert_eq!(
         ledger.record_delivery(
             &camp,
             "ep-1",
             "idem-t1",
             1,
+            1_100,
             EndpointExecutionState::Dispatched,
             None,
         ),
@@ -21533,17 +21793,21 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
             reason: "forward dispatch requires an admission ticket",
         })
     );
-    let mut alt_window_t = test_admission_ticket(&camp, "ep-1", 1);
+    let mut alt_window_t = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
     alt_window_t.window = WindowInterval {
         start_utc: 2_000,
         end_utc: 3_000,
     };
+    alt_window_t.issued_at_secs = 2_000;
+    alt_window_t.not_before_secs = 2_000;
+    alt_window_t.not_after_secs = 2_900;
     assert_eq!(
         ledger.record_delivery(
             &camp,
             "ep-1",
             "idem-t1",
             1,
+            2_100,
             EndpointExecutionState::Dispatched,
             Some(alt_window_t),
         ),
@@ -21551,20 +21815,42 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
             reason: "admission ticket window does not match recorded execution window",
         })
     );
-
-    // 6. Non-forward transition and dedup reject a mismatched optional ticket and accept a
-    //    matching ticket or `None`.
-    let mut bad_term_t = test_admission_ticket(&camp, "ep-1", 1);
-    bad_term_t.window = WindowInterval {
-        start_utc: 3_000,
-        end_utc: 4_000,
-    };
+    // Exact `not_after_secs` succeeds on `Dispatched`.
+    let mut exact_end_t = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
+    exact_end_t.issued_at_secs = 1_100;
+    exact_end_t.not_before_secs = 1_200;
+    exact_end_t.not_after_secs = 1_800;
     assert_eq!(
         ledger.record_delivery(
             &camp,
             "ep-1",
             "idem-t1",
             1,
+            1_800,
+            EndpointExecutionState::Dispatched,
+            Some(exact_end_t),
+        )?,
+        DeliveryOutcome::Transitioned
+    );
+
+    // 6. Non-forward transition and dedup reject mismatched optional ticket fields (including
+    //    `window`, `window_revision_id`, `window_registry_digest`, and `idempotency_key`) and
+    //    accept a matching ticket or `None`.
+    let mut bad_term_t = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
+    bad_term_t.window = WindowInterval {
+        start_utc: 3_000,
+        end_utc: 4_000,
+    };
+    bad_term_t.issued_at_secs = 3_000;
+    bad_term_t.not_before_secs = 3_000;
+    bad_term_t.not_after_secs = 3_900;
+    assert_eq!(
+        ledger.record_delivery(
+            &camp,
+            "ep-1",
+            "idem-t1",
+            1,
+            5_000,
             EndpointExecutionState::FailedTerminal,
             Some(bad_term_t),
         ),
@@ -21572,19 +21858,56 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
             reason: "admission ticket window does not match recorded execution window",
         })
     );
-    let good_term_t = test_admission_ticket(&camp, "ep-1", 1);
+    {
+        let mut bad_rev = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
+        bad_rev.window_revision_id = String::from("win-rev-wrong");
+        assert_eq!(
+            ledger.record_delivery(
+                &camp,
+                "ep-1",
+                "idem-t1",
+                1,
+                5_000,
+                EndpointExecutionState::FailedTerminal,
+                Some(bad_rev),
+            ),
+            Err(PatchError::InvalidAdmissionTicket {
+                reason: "admission ticket window revision does not match recorded execution binding",
+            })
+        );
+    }
+    {
+        let mut bad_dig = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
+        bad_dig.window_registry_digest = Sha256Digest::from_bytes([0xaa; 32]);
+        assert_eq!(
+            ledger.record_delivery(
+                &camp,
+                "ep-1",
+                "idem-t1",
+                1,
+                5_000,
+                EndpointExecutionState::FailedTerminal,
+                Some(bad_dig),
+            ),
+            Err(PatchError::InvalidAdmissionTicket {
+                reason: "admission ticket window registry digest does not match recorded execution binding",
+            })
+        );
+    }
+    let good_term_t = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
     assert_eq!(
         ledger.record_delivery(
             &camp,
             "ep-1",
             "idem-t1",
             1,
+            5_000,
             EndpointExecutionState::FailedTerminal,
             Some(good_term_t),
         )?,
         DeliveryOutcome::Transitioned
     );
-    let mut bad_dedup_t = test_admission_ticket(&camp, "ep-1", 1);
+    let mut bad_dedup_t = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
     bad_dedup_t.endpoint_id = String::from("ep-other");
     assert_eq!(
         ledger.record_delivery(
@@ -21592,6 +21915,7 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
             "ep-1",
             "idem-t1",
             1,
+            5_000,
             EndpointExecutionState::FailedTerminal,
             Some(bad_dedup_t),
         ),
@@ -21599,35 +21923,41 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
             reason: "admission ticket endpoint_id does not match target endpoint",
         })
     );
-    let good_dedup_t = test_admission_ticket(&camp, "ep-1", 1);
+    let good_dedup_t = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
     assert_eq!(
         ledger.record_delivery(
             &camp,
             "ep-1",
             "idem-t1",
             1,
+            5_000,
             EndpointExecutionState::FailedTerminal,
             Some(good_dedup_t),
         )?,
         DeliveryOutcome::Deduplicated
     );
 
-    // 7. Compacted tombstone preserves `admitted_window` across dedup and recovery transition.
+    // 7. Compacted tombstone preserves `admitted_window`, `admitted_window_revision_id`, and
+    //    `admitted_window_registry_digest` across dedup and recovery transition.
     assert_eq!(
         ledger.compact_terminal_records_for_tenant(camp.tenant_id()),
         1
     );
-    let mut bad_tomb_dedup = test_admission_ticket(&camp, "ep-1", 1);
+    let mut bad_tomb_dedup = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
     bad_tomb_dedup.window = WindowInterval {
         start_utc: 9_000,
         end_utc: 9_500,
     };
+    bad_tomb_dedup.issued_at_secs = 9_000;
+    bad_tomb_dedup.not_before_secs = 9_000;
+    bad_tomb_dedup.not_after_secs = 9_400;
     assert_eq!(
         ledger.record_delivery(
             &camp,
             "ep-1",
             "idem-t1",
             1,
+            5_000,
             EndpointExecutionState::FailedTerminal,
             Some(bad_tomb_dedup),
         ),
@@ -21635,29 +21965,70 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
             reason: "admission ticket window does not match recorded execution window",
         })
     );
-    let good_tomb_dedup = test_admission_ticket(&camp, "ep-1", 1);
+    {
+        let mut bad_tomb_rev = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
+        bad_tomb_rev.window_revision_id = String::from("win-rev-wrong");
+        assert_eq!(
+            ledger.record_delivery(
+                &camp,
+                "ep-1",
+                "idem-t1",
+                1,
+                5_000,
+                EndpointExecutionState::FailedTerminal,
+                Some(bad_tomb_rev),
+            ),
+            Err(PatchError::InvalidAdmissionTicket {
+                reason: "admission ticket window revision does not match recorded execution binding",
+            })
+        );
+    }
+    {
+        let mut bad_tomb_dig = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
+        bad_tomb_dig.window_registry_digest = Sha256Digest::from_bytes([0xbb; 32]);
+        assert_eq!(
+            ledger.record_delivery(
+                &camp,
+                "ep-1",
+                "idem-t1",
+                1,
+                5_000,
+                EndpointExecutionState::FailedTerminal,
+                Some(bad_tomb_dig),
+            ),
+            Err(PatchError::InvalidAdmissionTicket {
+                reason: "admission ticket window registry digest does not match recorded execution binding",
+            })
+        );
+    }
+    let good_tomb_dedup = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
     assert_eq!(
         ledger.record_delivery(
             &camp,
             "ep-1",
             "idem-t1",
             1,
+            5_000,
             EndpointExecutionState::FailedTerminal,
             Some(good_tomb_dedup),
         )?,
         DeliveryOutcome::Deduplicated
     );
-    let mut bad_tomb_recov = test_admission_ticket(&camp, "ep-1", 1);
+    let mut bad_tomb_recov = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
     bad_tomb_recov.window = WindowInterval {
         start_utc: 9_000,
         end_utc: 9_500,
     };
+    bad_tomb_recov.issued_at_secs = 9_000;
+    bad_tomb_recov.not_before_secs = 9_000;
+    bad_tomb_recov.not_after_secs = 9_400;
     assert_eq!(
         ledger.record_delivery(
             &camp,
             "ep-1",
             "idem-t1",
             1,
+            5_000,
             EndpointExecutionState::RecoveredAfterFailure,
             Some(bad_tomb_recov),
         ),
@@ -21665,18 +22036,241 @@ fn verify_admission_ticket_enforces_window_validity_active_wave_and_all_bound_fi
             reason: "admission ticket window does not match recorded execution window",
         })
     );
-    let good_tomb_recov = test_admission_ticket(&camp, "ep-1", 1);
+    let good_tomb_recov = test_admission_ticket(&camp, "ep-1", "idem-t1", 1);
     assert_eq!(
         ledger.record_delivery(
             &camp,
             "ep-1",
             "idem-t1",
             1,
+            5_000,
             EndpointExecutionState::RecoveredAfterFailure,
             Some(good_tomb_recov),
         )?,
         DeliveryOutcome::Transitioned
     );
+    Ok(())
+}
+
+#[test]
+fn admission_ticket_validity_bounds_and_idempotency_key_enforced_end_to_end()
+-> Result<(), PatchError> {
+    let cohort = BTreeSet::from([String::from("ep-1")]);
+    let cohort_digest = compute_cohort_digest(&cohort)?;
+    let scopes = BTreeSet::from([String::from("scope:all")]);
+    let reg = MaintenanceWindowRegistry {
+        tenant_id: tenant(),
+        window_revision_id: String::from("win-rev-bounds"),
+        windows: vec![ScopedWindow {
+            scope: WindowScopeKey {
+                tenant_id: tenant(),
+                target_scope: String::from("scope:all"),
+            },
+            gate_policy_digest: Sha256Digest::from_bytes([0x11; 32]),
+            interval: WindowInterval::new(1_000, 2_000)?,
+        }],
+        endpoint_scope_memberships: BTreeMap::from([(String::from("ep-1"), scopes.clone())]),
+        pinned_timezone_digests: BTreeMap::new(),
+    };
+    let reg_digest = compute_window_registry_digest(&reg)?;
+    let power_policy = PowerWakePolicy {
+        allow_wake_on_lan: true,
+        require_ac_power: false,
+        min_battery_percent: 0,
+    };
+    let power_state = EndpointPowerState {
+        is_awake: true,
+        on_ac_power: true,
+        battery_percent: Some(100),
+    };
+    let safety_input = SafetyEvaluationInput {
+        criticality: DeviceCriticality::Standard,
+        intrusion: ActionIntrusion::Intrusive,
+        target_selection: TargetSelection::NamedAsset,
+        vendor_action_supported: true,
+        override_present: false,
+        override_valid_and_in_scope: false,
+        active_use: SafetyValue::Safe,
+        patient_in_care: SafetyValue::Safe,
+        service_health: SafetyValue::Safe,
+        redundancy: SafetyValue::Safe,
+        redundancy_reservation_leaves_healthy_member: true,
+        additional_sources_verified: true,
+        execution_gates_satisfied: true,
+    };
+    let env = ExecutionEnvironment::PersistentHost;
+
+    // 1. Standard window-bounded ticket + idempotency key validation.
+    let recovery_atomic = valid_recovery(None)?;
+    let mut camp = CampaignRevision::new(CampaignRevisionSpec {
+        campaign_id: String::from("camp-ticket-bounds"),
+        revision: 1,
+        tenant_id: tenant(),
+        catalog_snapshot_id: String::from("snap-1"),
+        artifact_ids: BTreeSet::from([String::from("pkg-1")]),
+        content_digest: default_content_digest(),
+        recovery_plan: recovery_atomic.clone(),
+        ring_specs: vec![RingBuildSpec {
+            template: RingTemplate {
+                name: String::from("r0"),
+                gate_policy: gate_policy(),
+                default_window_revision_id: String::from("win-rev-bounds"),
+                default_window_registry_digest: reg_digest,
+            },
+            wave_cohorts: vec![(cohort.clone(), cohort_digest)],
+        }],
+        strict_stop: true,
+        now_secs: 1_000,
+    })?;
+    camp.activate()?;
+
+    let base_req = || EndpointAdmissionRequest {
+        tenant_id: tenant(),
+        endpoint_id: "ep-1",
+        idempotency_key: "idem-bound-1",
+        endpoint_scopes: &scopes,
+        lease_epoch: 1,
+        lease_revision: 1,
+        lease_content_digest: default_content_digest(),
+        endpoint_online: true,
+        now_secs: 1_050,
+        start_utc_secs: 1_100,
+        max_duration_secs: 120,
+        safe_stop_margin_secs: 80,
+        window_registry: &reg,
+        candidate_recovery_plan: &recovery_atomic,
+        environment: &env,
+        power_policy: &power_policy,
+        power_state: &power_state,
+        safety_input: &safety_input,
+    };
+
+    // Empty, whitespace, and oversized idempotency_key fail closed; exact max succeeds.
+    for bad_key in ["", "   "] {
+        assert_eq!(
+            camp.admit_endpoint_execution(&EndpointAdmissionRequest {
+                idempotency_key: bad_key,
+                ..base_req()
+            }),
+            Err(PatchError::InvalidField {
+                field: "idempotency_key",
+            })
+        );
+    }
+    let over_key = "k".repeat(MAX_EXECUTION_IDEMPOTENCY_KEY_BYTES + 1);
+    assert_eq!(
+        camp.admit_endpoint_execution(&EndpointAdmissionRequest {
+            idempotency_key: &over_key,
+            ..base_req()
+        }),
+        Err(PatchError::InvalidField {
+            field: "idempotency_key",
+        })
+    );
+    let exact_key = "k".repeat(MAX_EXECUTION_IDEMPOTENCY_KEY_BYTES);
+    let exact_key_ticket = camp.admit_endpoint_execution(&EndpointAdmissionRequest {
+        idempotency_key: &exact_key,
+        ..base_req()
+    })?;
+    assert_eq!(exact_key_ticket.idempotency_key(), exact_key);
+
+    // Minted ticket binds issued_at=1_050, not_before=1_100, not_after=2_000-(120+80)=1_800.
+    let ticket = camp.admit_endpoint_execution(&base_req())?;
+    assert_eq!(ticket.issued_at_secs(), 1_050);
+    assert_eq!(ticket.not_before_secs(), 1_100);
+    assert_eq!(ticket.not_after_secs(), 1_800);
+
+    // Zero duration + zero margin caps not_after_secs at window.end_utc - 1 (1_999).
+    let zero_dur_ticket = camp.admit_endpoint_execution(&EndpointAdmissionRequest {
+        max_duration_secs: 0,
+        safe_stop_margin_secs: 0,
+        ..base_req()
+    })?;
+    assert_eq!(zero_dur_ticket.not_after_secs(), 1_999);
+
+    // Exact single-second validity boundary (`not_before_secs == not_after_secs == 1_800`)
+    // is valid and must be accepted by `record_delivery` at `now_secs = 1_800`.
+    let boundary_ticket = camp.admit_endpoint_execution(&EndpointAdmissionRequest {
+        now_secs: 1_800,
+        start_utc_secs: 1_800,
+        ..base_req()
+    })?;
+    assert_eq!(boundary_ticket.issued_at_secs(), 1_800);
+    assert_eq!(boundary_ticket.not_before_secs(), 1_800);
+    assert_eq!(boundary_ticket.not_after_secs(), 1_800);
+    let mut boundary_ledger = EndpointExecutionLedger::new();
+    let outcome = boundary_ledger.record_delivery(
+        &camp,
+        "ep-1",
+        "idem-bound-1",
+        camp.epoch(),
+        1_800,
+        EndpointExecutionState::Queued,
+        Some(boundary_ticket),
+    )?;
+    assert_eq!(outcome, DeliveryOutcome::AcceptedNew);
+
+    // 2. UninstallWindowed recovery expiration tightens `not_after_secs` below window end:
+    //    uninstall expires at 1_750 => max completion is 1_749 => latest start = 1_749 - 200 = 1_549.
+    let recovery_windowed = valid_recovery(Some(1_750))?;
+    let mut camp_win_rec = CampaignRevision::new(CampaignRevisionSpec {
+        campaign_id: String::from("camp-ticket-rec-exp"),
+        revision: 1,
+        tenant_id: tenant(),
+        catalog_snapshot_id: String::from("snap-1"),
+        artifact_ids: BTreeSet::from([String::from("pkg-1")]),
+        content_digest: default_content_digest(),
+        recovery_plan: recovery_windowed.clone(),
+        ring_specs: vec![RingBuildSpec {
+            template: RingTemplate {
+                name: String::from("r0"),
+                gate_policy: gate_policy(),
+                default_window_revision_id: String::from("win-rev-bounds"),
+                default_window_registry_digest: reg_digest,
+            },
+            wave_cohorts: vec![(cohort.clone(), cohort_digest)],
+        }],
+        strict_stop: true,
+        now_secs: 1_000,
+    })?;
+    camp_win_rec.activate()?;
+    let rec_bounded_ticket = camp_win_rec.admit_endpoint_execution(&EndpointAdmissionRequest {
+        candidate_recovery_plan: &recovery_windowed,
+        ..base_req()
+    })?;
+    assert_eq!(rec_bounded_ticket.not_after_secs(), 1_549);
+
+    // 3. TestedReversal fixture max_age tightens `not_after_secs` below window end:
+    //    valid_recovery fixture is verified_at=900, max_age=800 => max completion 1_700
+    //    => latest start = 1_700 - 200 = 1_500.
+    let mut recovery_short_fixture = valid_recovery(None)?;
+    recovery_short_fixture.max_fixture_age_secs = Some(800);
+    let mut camp_fix_rec = CampaignRevision::new(CampaignRevisionSpec {
+        campaign_id: String::from("camp-ticket-fix-exp"),
+        revision: 1,
+        tenant_id: tenant(),
+        catalog_snapshot_id: String::from("snap-1"),
+        artifact_ids: BTreeSet::from([String::from("pkg-1")]),
+        content_digest: default_content_digest(),
+        recovery_plan: recovery_short_fixture.clone(),
+        ring_specs: vec![RingBuildSpec {
+            template: RingTemplate {
+                name: String::from("r0"),
+                gate_policy: gate_policy(),
+                default_window_revision_id: String::from("win-rev-bounds"),
+                default_window_registry_digest: reg_digest,
+            },
+            wave_cohorts: vec![(cohort, cohort_digest)],
+        }],
+        strict_stop: true,
+        now_secs: 1_000,
+    })?;
+    camp_fix_rec.activate()?;
+    let fix_bounded_ticket = camp_fix_rec.admit_endpoint_execution(&EndpointAdmissionRequest {
+        candidate_recovery_plan: &recovery_short_fixture,
+        ..base_req()
+    })?;
+    assert_eq!(fix_bounded_ticket.not_after_secs(), 1_500);
     Ok(())
 }
 
@@ -21791,6 +22385,7 @@ fn campaign_revision_and_admission_request_enforce_window_and_scope_limits()
     let ticket = camp.admit_endpoint_execution(&EndpointAdmissionRequest {
         tenant_id: tenant(),
         endpoint_id: "ep-1",
+        idempotency_key: "idem-admit",
         endpoint_scopes: &exact_scopes,
         lease_epoch: 1,
         lease_revision: 1,
@@ -21817,6 +22412,7 @@ fn campaign_revision_and_admission_request_enforce_window_and_scope_limits()
         camp.admit_endpoint_execution(&EndpointAdmissionRequest {
             tenant_id: tenant(),
             endpoint_id: "ep-1",
+            idempotency_key: "idem-admit",
             endpoint_scopes: &over_scopes,
             lease_epoch: 1,
             lease_revision: 1,

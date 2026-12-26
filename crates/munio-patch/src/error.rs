@@ -114,19 +114,20 @@ pub enum PatchError {
     },
     /// Maintenance window registry digest did not match the active wave's pinned registry digest.
     WindowRegistryDigestMismatch,
-    /// Maintenance window registry exceeded configured entry or scope limits.
+    /// Maintenance window registry or ring cohort exceeded configured entry or scope limits.
     WindowRegistryBudgetExceeded {
-        /// Budget dimension exceeded (`windows`, `endpoint_scope_memberships`,
-        /// `scopes_per_endpoint`, `total_scope_memberships`, or `pinned_timezone_digests`).
+        /// Budget dimension exceeded (`window_revision_id_bytes`, `windows`,
+        /// `endpoint_scope_memberships`, `scopes_per_endpoint`, `total_scope_memberships`, or
+        /// `pinned_timezone_digests`).
         dimension: &'static str,
         /// Configured maximum permitted count for `dimension`.
         limit: usize,
-        /// Observed count presented in the registry.
+        /// Observed count presented in the registry or ring.
         observed: usize,
     },
-    /// Forward endpoint delivery lacked a valid matching admission ticket.
+    /// Forward endpoint delivery lacked a valid, unexpired, matching admission ticket.
     InvalidAdmissionTicket {
-        /// Static explanation of the missing or mismatched admission binding.
+        /// Static explanation of the missing, expired, premature, or mismatched admission binding.
         reason: &'static str,
     },
     /// Pinned timezone transition rules digest did not match its declared `rules_digest`.

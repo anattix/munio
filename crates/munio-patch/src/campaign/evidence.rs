@@ -625,7 +625,15 @@ pub fn emit_patch_compliance_evidence_from_ledger(
     authorized_signers: &[AuthorizedSigner<'_>],
     crypto: &PatchCryptoContext<'_>,
 ) -> Result<EmittedComplianceEvidence, PatchError> {
-    let (state, campaign_epoch, attempt, retry_ordinal, admitted_window) = ledger
+    let (
+        state,
+        campaign_epoch,
+        attempt,
+        retry_ordinal,
+        admitted_window,
+        admitted_window_revision_id,
+        admitted_window_registry_digest,
+    ) = ledger
         .get_evidence_outcome(
             lookup.tenant_id,
             lookup.campaign_id,
@@ -648,6 +656,8 @@ pub fn emit_patch_compliance_evidence_from_ledger(
         retry_ordinal,
         attempt,
         admitted_window,
+        admitted_window_revision_id,
+        admitted_window_registry_digest,
         state,
     };
     emit_patch_compliance_evidence(&record, metadata, envelope, authorized_signers, crypto)

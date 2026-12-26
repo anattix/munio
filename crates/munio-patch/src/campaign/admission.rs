@@ -407,11 +407,12 @@ impl MaintenanceWindowRegistry {
 /// Non-cloneable, private-field admission witness issued exclusively by
 /// [`super::CampaignRevision::admit_endpoint_execution_in_ledger`].
 ///
-/// Forward dispatch deliveries in [`super::EndpointExecutionLedger::record_delivery`] consume this
-/// witness by value and fail closed if any bound field (`tenant_id`, `campaign_id`,
-/// `campaign_revision`, `content_digest`, `endpoint_id`, `campaign_epoch`, `window_revision_id`,
-/// `window_registry_digest`, or `window`) disagrees with the target campaign, active wave, or
-/// execution record.
+/// Forward dispatch transitions in [`super::EndpointExecutionLedger::record_delivery`] consume
+/// this witness by value and fail closed if any bound field (`tenant_id`, `campaign_id`,
+/// `campaign_revision`, `content_digest`, `endpoint_id`, `idempotency_key`, `campaign_epoch`,
+/// `window_revision_id`, `window_registry_digest`, `window`, `issued_at_secs`, `not_before_secs`,
+/// or `not_after_secs`) disagrees with the target campaign, active wave, execution key, stored
+/// execution binding, or trusted delivery clock.
 ///
 /// External callers cannot construct or clone an [`EndpointAdmissionTicket`]:
 ///
@@ -427,10 +428,14 @@ impl MaintenanceWindowRegistry {
 ///     campaign_revision: 1,
 ///     content_digest: Sha256Digest::from_bytes([0x22; 32]),
 ///     endpoint_id: String::from("ep-1"),
+///     idempotency_key: String::from("exec-1"),
 ///     campaign_epoch: 1,
 ///     window_revision_id: String::from("win-rev-1"),
 ///     window_registry_digest: Sha256Digest::from_bytes([0x33; 32]),
 ///     window: WindowInterval { start_utc: 100, end_utc: 200 },
+///     issued_at_secs: 100,
+///     not_before_secs: 100,
+///     not_after_secs: 150,
 /// };
 /// ```
 ///
@@ -448,10 +453,14 @@ pub struct EndpointAdmissionTicket {
     pub(super) campaign_revision: u64,
     pub(super) content_digest: Sha256Digest,
     pub(super) endpoint_id: String,
+    pub(super) idempotency_key: String,
     pub(super) campaign_epoch: u64,
     pub(super) window_revision_id: String,
     pub(super) window_registry_digest: Sha256Digest,
     pub(super) window: WindowInterval,
+    pub(super) issued_at_secs: i64,
+    pub(super) not_before_secs: i64,
+    pub(super) not_after_secs: i64,
 }
 
 impl EndpointAdmissionTicket {
@@ -485,6 +494,12 @@ impl EndpointAdmissionTicket {
         &self.endpoint_id
     }
 
+    /// Execution idempotency key bound to this admission witness.
+    #[must_use]
+    pub fn idempotency_key(&self) -> &str {
+        &self.idempotency_key
+    }
+
     /// Campaign epoch bound to this admission witness.
     #[must_use]
     pub const fn campaign_epoch(&self) -> u64 {
@@ -508,6 +523,27 @@ impl EndpointAdmissionTicket {
     pub const fn window(&self) -> WindowInterval {
         self.window
     }
+
+    /// Trusted UTC timestamp (seconds) at which this admission witness was minted.
+    #[must_use]
+    pub const fn issued_at_secs(&self) -> i64 {
+        self.issued_at_secs
+    }
+
+    /// Earliest inclusive UTC timestamp (seconds) at which forward dispatch may consume this
+    /// witness (`max(now_secs, start_utc_secs)`).
+    #[must_use]
+    pub const fn not_before_secs(&self) -> i64 {
+        self.not_before_secs
+    }
+
+    /// Latest inclusive UTC timestamp (seconds) at which forward dispatch may consume this
+    /// witness while still satisfying `fit_checked`, half-open window closure (`< window.end_utc`),
+    /// and recovery-plan validity through worst-case completion.
+    #[must_use]
+    pub const fn not_after_secs(&self) -> i64 {
+        self.not_after_secs
+    }
 }
 
 /// Request snapshot evaluated by [`super::CampaignRevision::admit_endpoint_execution_in_ledger`].
@@ -517,6 +553,9 @@ pub struct EndpointAdmissionRequest<'a> {
     pub tenant_id: TenantId,
     /// Target endpoint identifier (must belong to the active wave's `pinned_cohort`).
     pub endpoint_id: &'a str,
+    /// Execution idempotency key binding the minted [`EndpointAdmissionTicket`] to a single
+    /// execution record in [`super::EndpointExecutionLedger::record_delivery`].
+    pub idempotency_key: &'a str,
     /// Target scopes applicable to this endpoint (must match the pinned registry's authoritative
     /// `endpoint_scope_memberships` entry for `endpoint_id`).
     pub endpoint_scopes: &'a BTreeSet<String>,

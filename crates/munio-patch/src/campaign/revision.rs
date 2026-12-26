@@ -27,10 +27,11 @@ use super::ledger::{
 use super::pause::{AuthoritativePauseWindow, EffectivePauseStatus, PauseConfirmationInput};
 use super::{
     MAX_ADMISSION_START_BACKDATE_SKEW_SECS, MAX_CAMPAIGN_RINGS, MAX_ENDPOINTS_PER_CAMPAIGN,
-    MAX_RETAINED_CHALLENGE_NONCES, MAX_TOTAL_CAMPAIGN_WAVES, MAX_WAVES_PER_RING,
-    MAX_WINDOW_REGISTRY_SCOPES_PER_ENDPOINT, MAX_WINDOW_REVISION_ID_BYTES, compute_cohort_digest,
-    compute_window_registry_digest, is_valid_campaign_endpoint_id, update_len_prefixed_chunk,
-    update_mcj1_chunk, validate_campaign_id, validate_challenge_nonce,
+    MAX_EXECUTION_IDEMPOTENCY_KEY_BYTES, MAX_RETAINED_CHALLENGE_NONCES, MAX_TOTAL_CAMPAIGN_WAVES,
+    MAX_WAVES_PER_RING, MAX_WINDOW_REGISTRY_ENDPOINTS, MAX_WINDOW_REGISTRY_SCOPES_PER_ENDPOINT,
+    MAX_WINDOW_REVISION_ID_BYTES, compute_cohort_digest, compute_window_registry_digest,
+    is_valid_campaign_endpoint_id, update_len_prefixed_chunk, update_mcj1_chunk,
+    validate_campaign_id, validate_challenge_nonce,
 };
 
 /// Reusable ring template copied **by value** when instantiating a [`CampaignRevision`].
@@ -344,6 +345,7 @@ impl CampaignRevision {
             }
 
             let mut waves = Vec::with_capacity(ring_spec.wave_cohorts.len());
+            let mut ring_endpoint_count: usize = 0;
             for (wave_idx, (cohort, digest)) in ring_spec.wave_cohorts.iter().enumerate() {
                 let computed = compute_cohort_digest(cohort)?;
                 if computed != *digest {
@@ -353,6 +355,14 @@ impl CampaignRevision {
                     if !seen_endpoints.insert(endpoint_id.clone()) {
                         return Err(PatchError::DuplicateEndpointAcrossCohorts {
                             endpoint_id: endpoint_id.clone(),
+                        });
+                    }
+                    ring_endpoint_count = ring_endpoint_count.saturating_add(1);
+                    if ring_endpoint_count > MAX_WINDOW_REGISTRY_ENDPOINTS {
+                        return Err(PatchError::WindowRegistryBudgetExceeded {
+                            dimension: "endpoint_scope_memberships",
+                            limit: MAX_WINDOW_REGISTRY_ENDPOINTS,
+                            observed: ring_endpoint_count,
                         });
                     }
                     if seen_endpoints.len() > MAX_ENDPOINTS_PER_CAMPAIGN {
@@ -1462,6 +1472,13 @@ impl CampaignRevision {
                 field: "endpoint_id",
             });
         }
+        if req.idempotency_key.trim().is_empty()
+            || req.idempotency_key.len() > MAX_EXECUTION_IDEMPOTENCY_KEY_BYTES
+        {
+            return Err(PatchError::InvalidField {
+                field: "idempotency_key",
+            });
+        }
         if self.state != CampaignState::Active {
             return Err(PatchError::InvalidCampaignState {
                 reason: "campaign is not Active",
@@ -1630,16 +1647,40 @@ impl CampaignRevision {
             });
         }
 
+        let required_budget = req
+            .max_duration_secs
+            .checked_add(req.safe_stop_margin_secs)
+            .ok_or(PatchError::TimestampOverflow)?;
+        let latest_fit_start_secs = admitted_window
+            .end_utc
+            .checked_sub(required_budget)
+            .ok_or(PatchError::TimestampOverflow)?;
+        let last_open_instant_secs = admitted_window
+            .end_utc
+            .checked_sub(1)
+            .ok_or(PatchError::TimestampOverflow)?;
+        let mut not_after_secs = latest_fit_start_secs.min(last_open_instant_secs);
+        if let Some(max_recovery_completion_secs) = self.recovery_plan.max_valid_completion_secs() {
+            let latest_recovery_start_secs = max_recovery_completion_secs
+                .checked_sub(required_budget)
+                .ok_or(PatchError::TimestampOverflow)?;
+            not_after_secs = not_after_secs.min(latest_recovery_start_secs);
+        }
+
         Ok(EndpointAdmissionTicket {
             tenant_id: self.tenant_id.clone(),
             campaign_id: self.campaign_id.clone(),
             campaign_revision: self.revision,
             content_digest: self.content_digest,
             endpoint_id: req.endpoint_id.to_owned(),
+            idempotency_key: req.idempotency_key.to_owned(),
             campaign_epoch: self.epoch,
             window_revision_id: active_wave.window_revision_id.clone(),
             window_registry_digest: active_wave.window_registry_digest,
             window: admitted_window,
+            issued_at_secs: req.now_secs,
+            not_before_secs: effective_start_secs,
+            not_after_secs,
         })
     }
 }
