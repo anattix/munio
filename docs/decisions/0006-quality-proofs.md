@@ -177,6 +177,62 @@ Quality assurance is enforced through executable Rust gates in `xtask` and `ci/g
   dirtied sessions, unrelated non-`munio.*` positive controls, and fail-closed rejection of
   `ALTER ROLE`, `ALTER DATABASE`, `ALTER ROLE ALL`, `MEMBER`-reachable role, leaked session `SET`,
   and `ALTER SYSTEM` defaults across PostgreSQL 15–19 without widening runtime grants.
+- **2026-12-25 (Trust-Anchor Codec Production-Entry Kani Harnesses & Auxiliary/Production Boundary):**
+  Added thirteen bounded `Kani` harnesses in `munio_trust_anchor::codec::kani_proofs` registered
+  in `ci/gates.toml`, distinguishing the existing reduced-dimension auxiliary raw-codec proofs
+  (`kani_*_subject_encode_decode_roundtrip`, `kani_*_subject_decode_then_encode_canonical`,
+  `kani_split_strict_lf_lines_enforces_framing_and_bounds`, which exhaustively prove
+  roundtrip/canonicality over scaled-down field widths using fixed stack buffers) from the
+  production-entry and production-stage harnesses exercising full-width heap/production codecs
+  directly with zero `#[cfg(kani)]` cryptographic bypasses, classified explicitly by symbolic
+  input scope:
+  - **Symbolic input bytes (1 harness):**
+    - `kani_split_strict_lf_lines_byte_sweep_production_entry` (`#[kani::unwind(4)]`): calls
+      production `split_strict_lf_lines` on `[b0, b'\n']` for all symbolic `b0` in `0x00..=0xFF`
+      and `max_lines <= 1`, proving CR/LF framing rejection, UTF-8 rejection for `0x80..=0xFF`,
+      capacity rejection, and 1-line acceptance for all 126 other ASCII payload bytes.
+  - **Symbolic parameter or case selection over concrete payloads / alphabet (4 harnesses):**
+    - `kani_split_strict_lf_lines_production_entry` (`#[kani::unwind(6)]`): calls production
+      `split_strict_lf_lines` on concrete empty input (`max_lines` in `{0, 1}`), concrete 3-byte
+      framing rejections (CR injection, trailing empty line, unterminated multi-line tail), and
+      all 16 symbolic 2-byte buffers selected over the concrete 4-byte alphabet `[\r, \n, a, |]`
+      with `max_lines <= 1`.
+    - `kani_split_strict_lf_lines_two_line_production_entry` (`#[kani::unwind(6)]`): calls
+      production `split_strict_lf_lines` on concrete 2-line input `b"a\nb\n"` across symbolic
+      `max_lines <= 2`, proving exact multi-line reconstruction and capacity enforcement.
+    - `kani_decode_components_for_suite_production_entry` (`#[kani::unwind(8)]`): calls production
+      `decode_components_for_suite` across symbolic `(suite_idx, case)` selection covering all
+      four `SignatureSuite` variants (`expected_count` in `1..=3`), 1–4 component counts, and
+      malformed component/hex/delimiter/whitespace classes over concrete payload slices.
+    - `kani_rollover_subject_encode_decode_production_entry` (`#[kani::unwind(136)]`): calls
+      production `encode_rollover_subject` and `decode_rollover_subject` on a concrete full-width
+      267-byte canonical rollover subject roundtrip, concrete zero-alloc encode rejections
+      (`first_retained_sequence` in `{0, 1, u64::MAX}` and `GENESIS_PREV_DIGEST`), and symbolic
+      case selection over concrete early-fail decode tamper payloads (reduced-width symbolic
+      canonical decode->encode is proved by `kani_rollover_subject_decode_then_encode_canonical`).
+  - **Fixed-input bounded safety and rejection fixtures (8 harnesses):**
+    - `kani_decode_log_entry_line_pre_digest_production_entry` (`#[kani::unwind(76)]`) and
+      `kani_decode_rollover_line_pre_digest_production_entry` (`#[kani::unwind(86)]`): call the
+      production `decode_log_entry_line` and `decode_rollover_line` entry points directly on
+      fixed concrete inputs covering every pre-digest rejection class (CR/LF bounds, empty line,
+      foreign header, empty fields, foreign/unknown signature domain, invalid signature suite,
+      and malformed leading digest hex).
+    - `kani_parse_log_entry_line_frame_valid_production_helper` (`#[kani::unwind(1210)]`),
+      `kani_finish_log_entry_line_decode_valid_production_helper` (`#[kani::unwind(420)]`),
+      `kani_decode_log_entry_line_frame_rejections_helpers` (`#[kani::unwind(410)]`),
+      `kani_parse_rollover_line_frame_valid_production_helper` (`#[kani::unwind(830)]`),
+      `kani_finish_rollover_line_decode_valid_production_helper` (`#[kani::unwind(290)]`), and
+      `kani_decode_rollover_line_frame_rejections_helpers` (`#[kani::unwind(300)]`): exercise the
+      exact production frame-parsing (`parse_*_line_frame`) and payload-assembly
+      (`decode_checkpoint_subject` / `finish_*_line_decode`) stages of `decode_log_entry_line` and
+      `decode_rollover_line` on fixed valid CNSA2 lines (with exact frame-to-payload canonical
+      subject handoff verified against live encoders in unit tests) and fixed malformed
+      digest/subject-hex/subject rejection classes.
+  Full SHA-256/SHA-512 recomputation inside `decode_log_entry_line` and `decode_rollover_line`
+  exceeds the 180-second per-harness CBMC cap and is verified end-to-end across all four
+  `SignatureSuite` variants and digest/subject tamper vectors by unit tests without introducing
+  any `#[cfg(kani)]` cryptographic bypass.
+  No per-harness timeout, memory ceiling, solver, or proof assertion is relaxed.
 - **2026-12-10 (Structured Kani Unreachable-Check Classification):** Replaced description-prefix
   exemptions in `xtask/src/evidence.rs` (`verify_kani_log_output`) with structured CBMC/Kani
   property-class classification (`<owner>.<class>.<index>`). Harness-owned assertions

@@ -10,7 +10,10 @@ use munio_crypto::digest::try_sha512_domain;
 use munio_crypto::verify::CoSignatureEnvelope;
 use munio_kernel::trust::{FloorVector, PendingAdvance};
 
-use crate::codec::{decode_hex_fixed, encode_checkpoint_record_bytes, encode_hex};
+use crate::codec::{
+    MAX_CHECKPOINT_RECORD_BYTES, decode_hex_fixed, encode_checkpoint_record_bytes,
+    encode_checkpoint_record_into_buf, encode_hex,
+};
 use crate::error::TrustAnchorError;
 
 /// Domain-separation tag for computing canonical anchored checkpoint SHA-512 digests.
@@ -179,7 +182,15 @@ impl AnchorId {
     ///
     /// Returns [`TrustAnchorError::InvalidInput`] if all 32 bytes are zero.
     pub fn from_bytes(bytes: [u8; 32]) -> Result<Self, TrustAnchorError> {
-        if bytes.iter().all(|&b| b == 0) {
+        let mut or_acc = 0u8;
+        #[expect(
+            clippy::needless_range_loop,
+            reason = "index-based loop avoids slice iterator pointer checks in Kani CBMC"
+        )]
+        for i in 0..32 {
+            or_acc |= bytes[i];
+        }
+        if or_acc == 0 {
             return Err(TrustAnchorError::InvalidInput(
                 "anchor id must not be all-zero",
             ));
@@ -361,8 +372,9 @@ impl AnchoredFloorRecord {
     /// Returns [`TrustAnchorError::InvalidInput`] if encoding fails or hashing exceeds digest
     /// bounds.
     pub fn checkpoint_digest(&self) -> Result<Sha512Digest, TrustAnchorError> {
-        let canonical = self.canonical_record_bytes()?;
-        try_sha512_domain(DOMAIN_ANCHOR_CHECKPOINT_DIGEST_SHA512_TAG, &canonical)
+        let mut buf = [0u8; MAX_CHECKPOINT_RECORD_BYTES];
+        let len = encode_checkpoint_record_into_buf(self, &mut buf)?;
+        try_sha512_domain(DOMAIN_ANCHOR_CHECKPOINT_DIGEST_SHA512_TAG, &buf[..len])
             .map_err(|_| TrustAnchorError::InvalidInput("checkpoint digest computation failed"))
     }
 

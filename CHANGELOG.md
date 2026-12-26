@@ -6,6 +6,19 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 ## [Unreleased]
 
 ### Added
+- **Canonical tenant UUID byte codec (`munio-contracts`):** Added `TenantId::parse_bytes` and
+  `TenantId::canonical_bytes` in `crates/munio-contracts/src/ids.rs` for direct 36-byte lowercase
+  ASCII UUID (`8-4-4-4-12`) parsing and allocation-free formatting.
+- **Trust-anchor codec subject separation and production-entry formal verification
+  (`munio-trust-anchor`, `ci/gates.toml`):** Added cross-subject and cross-line rejection coverage
+  across checkpoint, acknowledgement, empty/anchored fresh-head, and rollover codecs, added
+  thirteen bounded Kani harnesses exercising production `split_strict_lf_lines`,
+  `decode_components_for_suite`, `encode_rollover_subject` / `decode_rollover_subject`,
+  `decode_log_entry_line`, `decode_rollover_line`, and their exact pre-/post-digest production
+  frame stages without `#[cfg(kani)]` cryptographic bypasses (1 symbolic input-byte harness, 4
+  symbolic parameter/case-selection harnesses over concrete payloads, and 8 fixed-input bounded
+  safety/rejection fixtures), and documented the exact bounds and auxiliary-versus-production
+  boundary in `docs/decisions/0006-quality-proofs.md`.
 - **Composition-root verifier context (`munio-inventory`):** Added `InventoryVerifierContext`
   and `InventoryVerifierContextBuilder` so all ten cryptographic authentication and attestation
   verifier ports are wired once at trusted store construction with fail-closed defaults, stamping
@@ -35,6 +48,13 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     exception scope coverage in `cargo xtask policy-check`.
 
 ### Changed
+- **Trust-anchor subject and log-line codec refactoring (`munio-trust-anchor`):** Refactored
+  production subject and line codecs in `crates/munio-trust-anchor/src/codec.rs` to route
+  checkpoint/rollover encoding through exact-sized `SliceByteSink` and stack-buffered
+  `AnchoredFloorRecord::checkpoint_digest`, use `TenantId::{parse_bytes, canonical_bytes}` for
+  tenant UUID codecs, tighten `is_rollover_line` to header-plus-pipe matching, check framing and
+  domain/suite validation before digest recomputation, and unify malformed hex rejection under the
+  `invalid canonical hex` diagnostic from `decode_hex_vec_bytes`.
 - **Breaking trait refinement (`munio-execution`):** Added `PermitReservationToken` (a
   representation-opaque monotonic fencing identity) and updated `ExecutionPermitLedger` so
   `reserve_step_permit_owned` and `reserve_destructive_effect` return a unique monotonic
