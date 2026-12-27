@@ -1,6 +1,6 @@
 //! Command-line composition root for Munio.
 //!
-//! `munio-cli` wires `munio-contracts`, `munio-kernel`, `munio-crypto`, `munio-evidence`,
+//! `munio-cli` wires `munio-app`, `munio-contracts`, `munio-crypto`, `munio-evidence`,
 //! `munio-authz`, and `munio-support-profiles` behind a stable command tree and
 //! [`GatedCommandModule`] extension boundary so feature modules remain decoupled from the thin
 //! `munio` binary root.
@@ -21,8 +21,11 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
 
-use munio_authz::{AuthzInput, EntityUid, SnapshotRevisions, evaluate as evaluate_authz};
-use munio_contracts::authz::{AuthzDecision, AuthzDenyReason};
+use munio_app::capability::{resolve_capability, resolve_capability_for_target};
+use munio_app::plan::{
+    PlanAuthzPreflight, PlanValidationOutcome, evaluate_plan_validation, inspect_plan,
+};
+use munio_authz::AuthzInput;
 use munio_contracts::digest::{
     CAS_OBJECT_DIGEST_PROFILE, PLAN_CANONICAL_DIGEST_PROFILE, Sha256Digest, Sha512Digest,
 };
@@ -30,7 +33,6 @@ use munio_contracts::ids::{MunioExitCode, format_escaped_bounded, is_canonical_i
 use munio_contracts::mcj1::{JsonValue, MCJ1_MAX_NODES, MCJ1_MAX_SAFE_INT, MCJ1_MAX_STRING_BYTES};
 use munio_contracts::plan::PLAN_SCHEMA_VERSION;
 use munio_contracts::protection::PayloadClass;
-use munio_crypto::digest::{try_digest_cas_object, try_digest_plan_canonical, try_sha256_domain};
 use munio_crypto::registry::{
     AssuranceLabel, CryptoProfile, SignatureDomain, SuiteCategory, SuiteId, negotiate_suite,
     validate_envelope_policy, validate_signature_policy,
@@ -38,14 +40,10 @@ use munio_crypto::registry::{
 use munio_crypto::roles::{ArtifactCryptoProfile, CryptoRole};
 use munio_evidence::ocsf::{measure_object_budget, project_to_ocsf};
 use munio_evidence::verifier::validate_evidence_schema_bytes;
-use munio_kernel::authz_gate::decide_record;
-use munio_kernel::planner::validate_plan_bytes;
 use munio_support_profiles::register::{
-    IntegrationContext, MdmPrerequisiteState, OperatingMode, TargetDescriptor, TargetError,
+    IntegrationContext, MdmPrerequisiteState, OperatingMode, TargetDescriptor,
 };
-use munio_support_profiles::resolver::{
-    ResolutionOutcome, resolve_capability_for_target_with_profile, resolve_capability_with_profile,
-};
+use munio_support_profiles::resolver::ResolutionOutcome;
 
 /// Maximum plan or evidence input size accepted from a file or stdin (16 MiB).
 pub const MAX_PLAN_INPUT_BYTES: u64 = 16 * 1024 * 1024;
@@ -53,9 +51,6 @@ pub const MAX_PLAN_INPUT_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum authorization input size accepted from a file or stdin (512 KiB, twice the hard
 /// canonical MCJ-1 authorization input budget to accommodate whitespace and pretty-printed JSON).
 pub const MAX_AUTHZ_INPUT_BYTES: u64 = (munio_authz::HARD_MAX_INPUT_BYTES as u64) * 2;
-
-/// Required authorization action identifier for `self plan validate --authz-input`.
-const PLAN_VALIDATE_AUTHZ_ACTION_ID: &str = "validate";
 
 /// Borrowed IO streams passed into CLI command handlers for deterministic testing.
 pub struct CliIo<'a> {
@@ -574,15 +569,15 @@ fn handle_plan_inspect(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
         Err(code) => return code,
     };
 
-    let compiled = match validate_plan_bytes(&raw) {
-        Ok(plan) => plan,
+    let inspection = match inspect_plan(&raw) {
+        Ok(report) => report,
         Err(err) => {
             let _ = writeln!(io.stderr, "error: {err}");
-            return MunioExitCode::ValidationError;
+            return err.exit_code();
         }
     };
 
-    let Ok(action_count) = i64::try_from(compiled.snapshot().actions.len()) else {
+    let Ok(action_count) = i64::try_from(inspection.action_count) else {
         let _ = writeln!(io.stderr, "error: action count exceeds safe integer range");
         return MunioExitCode::ValidationError;
     };
@@ -594,30 +589,20 @@ fn handle_plan_inspect(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
         return MunioExitCode::ValidationError;
     }
 
-    let Ok(plan_canonical_sha512) = try_digest_plan_canonical(compiled.canonical_bytes()) else {
-        let _ = writeln!(io.stderr, "error: plan exceeds SHA-512 length limit");
-        return MunioExitCode::ValidationError;
-    };
-    let Ok(cas_object_sha256) = try_digest_cas_object(compiled.canonical_bytes()) else {
-        let _ = writeln!(io.stderr, "error: plan exceeds SHA-256 length limit");
-        return MunioExitCode::ValidationError;
-    };
-    let (snapshot, canonical_str) = compiled.into_parts();
-
     let envelope_max_string_bytes = MCJ1_MAX_STRING_BYTES
-        .saturating_add(canonical_str.len())
+        .saturating_add(inspection.canonical_json.len())
         .saturating_add(4096);
 
     let mut obj = BTreeMap::new();
     obj.insert(
         "schema_version".to_owned(),
-        JsonValue::Int(snapshot.schema_version),
+        JsonValue::Int(inspection.schema_version),
     );
     obj.insert(
         "tenant_id".to_owned(),
-        JsonValue::String(snapshot.tenant_id.as_str().to_owned()),
+        JsonValue::String(inspection.tenant_id.as_str().to_owned()),
     );
-    obj.insert("plan_id".to_owned(), JsonValue::String(snapshot.plan_id));
+    obj.insert("plan_id".to_owned(), JsonValue::String(inspection.plan_id));
     obj.insert("action_count".to_owned(), JsonValue::Int(action_count));
     obj.insert(
         "digest_profile".to_owned(),
@@ -625,7 +610,7 @@ fn handle_plan_inspect(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     );
     obj.insert(
         "plan_canonical_sha512".to_owned(),
-        JsonValue::String(plan_canonical_sha512.to_hex()),
+        JsonValue::String(inspection.plan_canonical_sha512.to_hex()),
     );
     obj.insert(
         "cas_digest_profile".to_owned(),
@@ -633,11 +618,11 @@ fn handle_plan_inspect(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
     );
     obj.insert(
         "cas_object_sha256".to_owned(),
-        JsonValue::String(cas_object_sha256.to_hex()),
+        JsonValue::String(inspection.cas_object_sha256.to_hex()),
     );
     obj.insert(
         "canonical_json".to_owned(),
-        JsonValue::String(canonical_str),
+        JsonValue::String(inspection.canonical_json),
     );
 
     write_json_line_with_max_string_bytes(io, &JsonValue::Object(obj), envelope_max_string_bytes)
@@ -880,44 +865,7 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
         Err(code) => return code,
     };
 
-    let compiled = match validate_plan_bytes(&raw) {
-        Ok(plan) => plan,
-        Err(err) => {
-            let _ = writeln!(io.stderr, "error: {err}");
-            return MunioExitCode::ValidationError;
-        }
-    };
-
-    let Ok(computed) = try_digest_plan_canonical(compiled.canonical_bytes()) else {
-        let _ = writeln!(io.stderr, "error: plan exceeds SHA-512 length limit");
-        return MunioExitCode::ValidationError;
-    };
-    if let Some(expected) = expected_sha512
-        && computed != expected
-    {
-        let _ = writeln!(
-            io.stderr,
-            "error: canonical SHA-512 digest mismatch (expected {}, got {})",
-            expected.to_hex(),
-            computed.to_hex()
-        );
-        return MunioExitCode::ValidationError;
-    }
-
-    let (snapshot, _) = compiled.into_parts();
-    let plan_id = snapshot.plan_id.clone();
-    let mut obj = BTreeMap::new();
-    obj.insert("plan_id".to_owned(), JsonValue::String(snapshot.plan_id));
-    obj.insert(
-        "digest_profile".to_owned(),
-        JsonValue::String(PLAN_CANONICAL_DIGEST_PROFILE.to_owned()),
-    );
-    obj.insert(
-        "plan_canonical_sha512".to_owned(),
-        JsonValue::String(computed.to_hex()),
-    );
-
-    if let Some((
+    let preflight = if let Some((
         authz_path,
         expected_policy_digest,
         expected_schema_digest,
@@ -932,87 +880,90 @@ fn handle_plan_validate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
             let _ = writeln!(io.stderr, "error: authorization input is not valid UTF-8");
             return MunioExitCode::ValidationError;
         };
-        let mut authz_input = match AuthzInput::from_json_str(authz_str) {
+        let input = match AuthzInput::from_json_str(authz_str) {
             Ok(parsed) => parsed,
             Err(err) => {
                 let _ = writeln!(io.stderr, "error: invalid authorization input: {err}");
                 return MunioExitCode::ValidationError;
             }
         };
-        // Pin snapshot digests from explicit CLI expectations and clamp caller budgets to hard ceilings.
-        authz_input.revisions = SnapshotRevisions {
+        Some(PlanAuthzPreflight {
+            input,
             expected_policy_digest,
             expected_schema_digest,
             expected_entities_digest,
-        };
-        authz_input.budget = authz_input.budget.clamped();
+        })
+    } else {
+        None
+    };
 
-        let record = evaluate_authz(&authz_input, try_sha256_domain);
-        let gate_decision = decide_record(&record);
-        let plan_tenant_matches = record.principal_tenant.as_ref() == Some(&snapshot.tenant_id)
-            && record.resource_tenant.as_ref() == Some(&snapshot.tenant_id);
-        let plan_resource_matches =
-            authz_input.request.resource == EntityUid::new("Plan", &plan_id);
-        let plan_action_matches =
-            authz_input.request.action == EntityUid::new("Action", PLAN_VALIDATE_AUTHZ_ACTION_ID);
-        let allowed = gate_decision == AuthzDecision::Allow
-            && plan_tenant_matches
-            && plan_resource_matches
-            && plan_action_matches;
+    let outcome = match evaluate_plan_validation(&raw, expected_sha512, preflight) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let _ = writeln!(io.stderr, "error: {err}");
+            return err.exit_code();
+        }
+    };
 
-        obj.insert(
-            "status".to_owned(),
-            JsonValue::String(if allowed { "valid" } else { "denied" }.to_owned()),
-        );
+    let report = outcome.report();
+    let mut obj = BTreeMap::new();
+    obj.insert(
+        "plan_id".to_owned(),
+        JsonValue::String(report.plan_id.clone()),
+    );
+    obj.insert(
+        "digest_profile".to_owned(),
+        JsonValue::String(PLAN_CANONICAL_DIGEST_PROFILE.to_owned()),
+    );
+    obj.insert(
+        "plan_canonical_sha512".to_owned(),
+        JsonValue::String(report.plan_canonical_sha512.to_hex()),
+    );
+    obj.insert(
+        "status".to_owned(),
+        JsonValue::String(
+            if outcome.is_allowed() {
+                "valid"
+            } else {
+                "denied"
+            }
+            .to_owned(),
+        ),
+    );
+    if let Some(summary) = &report.authz {
         obj.insert(
             "principal_authenticated_by_cli".to_owned(),
             JsonValue::Bool(false),
         );
         obj.insert(
             "plan_tenant_match".to_owned(),
-            JsonValue::Bool(plan_tenant_matches),
+            JsonValue::Bool(summary.plan_tenant_match),
         );
         obj.insert(
             "plan_resource_match".to_owned(),
-            JsonValue::Bool(plan_resource_matches),
+            JsonValue::Bool(summary.plan_resource_match),
         );
         obj.insert(
             "plan_action_match".to_owned(),
-            JsonValue::Bool(plan_action_matches),
+            JsonValue::Bool(summary.plan_action_match),
         );
-        obj.insert("authz_decision".to_owned(), record.to_json_value());
-
-        let write_code = write_json_line(io, &JsonValue::Object(obj));
-        if write_code != MunioExitCode::Ok {
-            return write_code;
-        }
-        if !allowed {
-            if gate_decision != AuthzDecision::Allow {
-                let reason = record.deny_reason.map_or("denied", AuthzDenyReason::as_str);
-                let _ = writeln!(io.stderr, "error: authorization denied ({reason})");
-            } else if !plan_tenant_matches {
-                let _ = writeln!(
-                    io.stderr,
-                    "error: authorization tenant mismatch with plan tenant"
-                );
-            } else if !plan_resource_matches {
-                let _ = writeln!(
-                    io.stderr,
-                    "error: authorization resource mismatch with target plan"
-                );
-            } else {
-                let _ = writeln!(
-                    io.stderr,
-                    "error: authorization action mismatch (expected Action::{PLAN_VALIDATE_AUTHZ_ACTION_ID})"
-                );
-            }
-            return MunioExitCode::AuthDenied;
-        }
-        return MunioExitCode::Ok;
+        obj.insert(
+            "authz_decision".to_owned(),
+            summary.decision_record.to_json_value(),
+        );
     }
 
-    obj.insert("status".to_owned(), JsonValue::String("valid".to_owned()));
-    write_json_line(io, &JsonValue::Object(obj))
+    let write_code = write_json_line(io, &JsonValue::Object(obj));
+    if write_code != MunioExitCode::Ok {
+        return write_code;
+    }
+    match outcome {
+        PlanValidationOutcome::Allowed(_) => MunioExitCode::Ok,
+        PlanValidationOutcome::Denied { detail, .. } => {
+            let _ = writeln!(io.stderr, "error: {detail}");
+            MunioExitCode::AuthDenied
+        }
+    }
 }
 
 fn handle_evidence_verify(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode {
@@ -1346,7 +1297,7 @@ fn handle_capability_resolve(args: &[String], io: &mut CliIo<'_>) -> MunioExitCo
         mdm: mdm_state.unwrap_or(MdmPrerequisiteState::Unknown),
     };
     let res = if let Some(prof_id) = profile {
-        resolve_capability_with_profile(cap_id, op_mode, prof_id, ctx)
+        resolve_capability(cap_id, op_mode, prof_id, ctx)
     } else if let (Some(f), Some(r), Some(e), Some(a)) = (os_family, release, edition, arch) {
         let target = TargetDescriptor {
             os_family: f.to_owned(),
@@ -1354,7 +1305,7 @@ fn handle_capability_resolve(args: &[String], io: &mut CliIo<'_>) -> MunioExitCo
             edition: e.to_owned(),
             arch: a.to_owned(),
         };
-        resolve_capability_for_target_with_profile(cap_id, op_mode, &target, ctx)
+        resolve_capability_for_target(cap_id, op_mode, &target, ctx)
     } else {
         let _ = writeln!(
             io.stderr,
@@ -1394,7 +1345,7 @@ fn handle_capability_resolve(args: &[String], io: &mut CliIo<'_>) -> MunioExitCo
         }
         Err(err) => {
             let _ = writeln!(io.stderr, "error [{}]: {err}", err.code());
-            exit_code_for_target_error(&err)
+            err.exit_code()
         }
     }
 }
@@ -2044,21 +1995,6 @@ fn handle_crypto_negotiate(args: &[String], io: &mut CliIo<'_>) -> MunioExitCode
     }
 }
 
-fn exit_code_for_target_error(err: &TargetError) -> MunioExitCode {
-    match err {
-        TargetError::UnknownCapability { .. } | TargetError::UnknownProfile { .. } => {
-            MunioExitCode::NotFound
-        }
-        TargetError::UnknownOsFamily { .. }
-        | TargetError::UnknownOsRelease { .. }
-        | TargetError::UnknownEdition { .. }
-        | TargetError::UnknownArchitecture { .. }
-        | TargetError::MissingIntegrationPrerequisite { .. } => MunioExitCode::PolicyRefused,
-        // `TargetError` is `#[non_exhaustive]`; fail closed on any unclassified future variant.
-        _ => MunioExitCode::GeneralError,
-    }
-}
-
 fn write_json_line(io: &mut CliIo<'_>, value: &JsonValue) -> MunioExitCode {
     write_json_line_with_max_string_bytes(io, value, MCJ1_MAX_STRING_BYTES)
 }
@@ -2086,49 +2022,6 @@ fn write_json_line_with_max_string_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn exit_code_for_target_error_maps_all_variants_explicitly() {
-        assert_eq!(
-            exit_code_for_target_error(&TargetError::UnknownCapability {
-                capability: "CAP-X".to_owned(),
-            }),
-            MunioExitCode::NotFound
-        );
-        assert_eq!(
-            exit_code_for_target_error(&TargetError::UnknownProfile {
-                profile: "SP-X".to_owned(),
-            }),
-            MunioExitCode::NotFound
-        );
-        for err in [
-            TargetError::UnknownOsFamily {
-                os_family: "ios".to_owned(),
-            },
-            TargetError::UnknownOsRelease {
-                os_family: "linux".to_owned(),
-                release: "suse-15".to_owned(),
-            },
-            TargetError::UnknownEdition {
-                os_family: "windows".to_owned(),
-                edition: "home".to_owned(),
-            },
-            TargetError::UnknownArchitecture {
-                os_family: "windows".to_owned(),
-                arch: "i686".to_owned(),
-            },
-            TargetError::MissingIntegrationPrerequisite {
-                integration: "INT-007",
-                code: "missing-mdm-channel",
-            },
-        ] {
-            assert_eq!(
-                exit_code_for_target_error(&err),
-                MunioExitCode::PolicyRefused,
-                "variant {err:?} must map to PolicyRefused (exit 7)"
-            );
-        }
-    }
 
     #[test]
     fn attach_ocsf_projection_syncs_top_level_class_uid_on_native_only_degradation()

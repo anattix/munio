@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use munio_contracts::ports::{ReceiptStoreError, ReceiptStoreErrorKind};
 use munio_crypto::digest::DigestError;
 use munio_kernel::KernelError;
 use munio_kernel::trust::AdvanceOutcome;
@@ -176,5 +177,14 @@ impl From<DigestError> for LocalStoreError {
 impl From<std::io::Error> for LocalStoreError {
     fn from(err: std::io::Error) -> Self {
         Self::Io(err)
+    }
+}
+
+impl ReceiptStoreError for LocalStoreError {
+    fn kind(&self) -> ReceiptStoreErrorKind {
+        match self {
+            Self::ConflictingReceipt => ReceiptStoreErrorKind::Conflict,
+            _ => ReceiptStoreErrorKind::Storage,
+        }
     }
 }

@@ -66,7 +66,7 @@ pub struct PlanAuthzSummary {
     pub allowed: bool,
 }
 
-/// Mode-neutral plan validation outcome.
+/// Mode-neutral plan validation report payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanValidationReport {
     /// Owning tenant identifier.
@@ -77,6 +77,57 @@ pub struct PlanValidationReport {
     pub plan_canonical_sha512: Sha512Digest,
     /// Optional caller-attested authorization preflight summary.
     pub authz: Option<PlanAuthzSummary>,
+}
+
+/// Explicit authorization-enforced outcome of [`evaluate_plan_validation`].
+///
+/// Forces consumers that need structured denial diagnostics (for example CLI JSON renderers) to
+/// explicitly distinguish [`Self::Allowed`] from [`Self::Denied`] rather than inspecting a boolean
+/// flag on an `Ok(...)` report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanValidationOutcome {
+    /// Plan passed schema, digest, and (when supplied) authorization preflight checks.
+    Allowed(PlanValidationReport),
+    /// Plan passed schema and digest checks, but caller-attested authorization preflight denied or
+    /// mismatched the target plan.
+    Denied {
+        /// Structured report containing the full [`AuthzDecisionRecord`] for operator diagnostics.
+        report: PlanValidationReport,
+        /// Stable machine-readable denial code (`authz_denied`, `authz_tenant_mismatch`,
+        /// `authz_resource_mismatch`, or `authz_action_mismatch`).
+        code: &'static str,
+        /// Human-readable denial diagnostic.
+        detail: String,
+    },
+}
+
+impl PlanValidationOutcome {
+    /// Returns `true` if and only if this outcome is [`Self::Allowed`].
+    #[must_use]
+    pub const fn is_allowed(&self) -> bool {
+        matches!(self, Self::Allowed(_))
+    }
+
+    /// Borrow the underlying [`PlanValidationReport`] regardless of allow/deny status.
+    #[must_use]
+    pub const fn report(&self) -> &PlanValidationReport {
+        match self {
+            Self::Allowed(report) | Self::Denied { report, .. } => report,
+        }
+    }
+
+    /// Convert this outcome into an enforced `Result`, mapping [`Self::Denied`] to
+    /// [`AppError::AuthDenied`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::AuthDenied`] when this outcome is [`Self::Denied`].
+    pub fn into_allowed(self) -> Result<PlanValidationReport, AppError> {
+        match self {
+            Self::Allowed(report) => Ok(report),
+            Self::Denied { code, detail, .. } => Err(AppError::auth_denied(code, detail)),
+        }
+    }
 }
 
 /// Parse, validate, canonicalize, and digest raw plan bytes.
@@ -105,26 +156,22 @@ pub fn inspect_plan(raw: &[u8]) -> Result<PlanInspection, AppError> {
 }
 
 /// Validate raw plan bytes against an optional expected canonical SHA-512 digest and an optional
-/// digest-pinned caller-attested authorization preflight.
+/// digest-pinned caller-attested authorization preflight, returning an explicit
+/// [`PlanValidationOutcome`] so callers cannot mistake an authorization denial for permission to
+/// proceed.
 ///
-/// # Security
-///
-/// When `authz` is supplied and authorization is denied or mismatched, this function returns
-/// `Ok(PlanValidationReport)` with `authz.allowed == false` so structured CLI renderers can emit
-/// the complete [`AuthzDecisionRecord`] before exiting with [`munio_contracts::ids::MunioExitCode::AuthDenied`].
-/// Callers must never proceed on a report where `authz.as_ref().is_some_and(|a| !a.allowed)`;
-/// prefer [`validate_plan_enforced`] whenever fail-closed `Err(AppError::AuthDenied)` semantics
-/// are required directly.
+/// Callers that do not need to render a structured denial report should call [`validate_plan`],
+/// which fails closed with [`AppError::AuthDenied`] on denial.
 ///
 /// # Errors
 ///
 /// Returns [`AppError::Validation`] on malformed plans, digest computation failures, or digest
 /// mismatch.
-pub fn validate_plan(
+pub fn evaluate_plan_validation(
     raw: &[u8],
     expected_sha512: Option<Sha512Digest>,
     authz: Option<PlanAuthzPreflight>,
-) -> Result<PlanValidationReport, AppError> {
+) -> Result<PlanValidationOutcome, AppError> {
     let inspection = inspect_plan(raw)?;
 
     if let Some(expected) = expected_sha512
@@ -133,7 +180,7 @@ pub fn validate_plan(
         return Err(AppError::validation(
             "plan_digest_mismatch",
             format!(
-                "plan digest mismatch (expected {}, computed {})",
+                "canonical SHA-512 digest mismatch (expected {}, got {})",
                 expected.to_hex(),
                 inspection.plan_canonical_sha512.to_hex()
             ),
@@ -170,12 +217,48 @@ pub fn validate_plan(
         }
     });
 
-    Ok(PlanValidationReport {
+    let report = PlanValidationReport {
         tenant_id: inspection.tenant_id,
         plan_id: inspection.plan_id,
         plan_canonical_sha512: inspection.plan_canonical_sha512,
         authz: authz_summary,
-    })
+    };
+
+    if let Some(summary) = &report.authz
+        && !summary.allowed
+    {
+        let (code, detail) = if decide_record(&summary.decision_record) != AuthzDecision::Allow {
+            let reason = summary
+                .decision_record
+                .deny_reason
+                .map_or("denied", |r| r.as_str());
+            ("authz_denied", format!("authorization denied ({reason})"))
+        } else if !summary.plan_tenant_match {
+            (
+                "authz_tenant_mismatch",
+                "authorization tenant mismatch with plan tenant".to_owned(),
+            )
+        } else if !summary.plan_resource_match {
+            (
+                "authz_resource_mismatch",
+                "authorization resource mismatch with target plan".to_owned(),
+            )
+        } else {
+            (
+                "authz_action_mismatch",
+                format!(
+                    "authorization action mismatch (expected Action::{PLAN_VALIDATE_AUTHZ_ACTION_ID})"
+                ),
+            )
+        };
+        return Ok(PlanValidationOutcome::Denied {
+            report,
+            code,
+            detail,
+        });
+    }
+
+    Ok(PlanValidationOutcome::Allowed(report))
 }
 
 /// Validate a plan and fail closed with [`AppError::AuthDenied`] when an authorization preflight
@@ -185,30 +268,12 @@ pub fn validate_plan(
 ///
 /// Returns [`AppError::Validation`] on invalid plans or digest mismatches, and
 /// [`AppError::AuthDenied`] when `authz` is present and denied or mismatched.
-pub fn validate_plan_enforced(
+pub fn validate_plan(
     raw: &[u8],
     expected_sha512: Option<Sha512Digest>,
     authz: Option<PlanAuthzPreflight>,
 ) -> Result<PlanValidationReport, AppError> {
-    let report = validate_plan(raw, expected_sha512, authz)?;
-    if let Some(summary) = &report.authz
-        && !summary.allowed
-    {
-        let code = if decide_record(&summary.decision_record) != AuthzDecision::Allow {
-            "authz_denied"
-        } else if !summary.plan_tenant_match {
-            "authz_tenant_mismatch"
-        } else if !summary.plan_resource_match {
-            "authz_resource_mismatch"
-        } else {
-            "authz_action_mismatch"
-        };
-        return Err(AppError::auth_denied(
-            code,
-            format!("plan `{}` validation denied ({code})", report.plan_id),
-        ));
-    }
-    Ok(report)
+    evaluate_plan_validation(raw, expected_sha512, authz)?.into_allowed()
 }
 
 #[cfg(test)]
@@ -319,7 +384,7 @@ mod tests {
         assert_eq!(inspected.action_count, 1);
         assert!(!inspected.canonical_json.is_empty());
 
-        let ok = validate_plan_enforced(
+        let ok = validate_plan(
             VALID_PLAN_JSON.as_bytes(),
             Some(inspected.plan_canonical_sha512),
             None,
@@ -327,7 +392,15 @@ mod tests {
         assert_eq!(ok.plan_id, "plan-alpha");
         assert!(ok.authz.is_none());
 
-        let Err(bad_digest) = validate_plan_enforced(
+        let ok_outcome = evaluate_plan_validation(
+            VALID_PLAN_JSON.as_bytes(),
+            Some(inspected.plan_canonical_sha512),
+            None,
+        )?;
+        assert!(ok_outcome.is_allowed());
+        assert_eq!(ok_outcome.report().plan_id, "plan-alpha");
+
+        let Err(bad_digest) = validate_plan(
             VALID_PLAN_JSON.as_bytes(),
             Some(Sha512Digest::from_bytes([0u8; 64])),
             None,
@@ -348,7 +421,7 @@ mod tests {
             "validate",
             "permit",
         )?;
-        let allowed_report = validate_plan_enforced(VALID_PLAN_JSON.as_bytes(), None, Some(allow))?;
+        let allowed_report = validate_plan(VALID_PLAN_JSON.as_bytes(), None, Some(allow))?;
         assert!(allowed_report.authz.as_ref().is_some_and(|a| a.allowed));
 
         // Trusted snapshot digest pins override untrusted input revisions and fail closed on mismatch.
@@ -364,8 +437,7 @@ mod tests {
             expected_entities_digest: stale_policy.expected_entities_digest,
         };
         stale_policy.expected_policy_digest = Sha256Digest::from_bytes([0x99; 32]);
-        let Err(stale_err) =
-            validate_plan_enforced(VALID_PLAN_JSON.as_bytes(), None, Some(stale_policy))
+        let Err(stale_err) = validate_plan(VALID_PLAN_JSON.as_bytes(), None, Some(stale_policy))
         else {
             return Err("expected pinned snapshot digest mismatch refusal".into());
         };
@@ -382,10 +454,9 @@ mod tests {
         let mut clamped_expected = oversized.clone();
         oversized.input.budget.max_policies = usize::MAX;
         clamped_expected.input.budget = oversized.input.budget.clamped();
-        let oversized_report =
-            validate_plan_enforced(VALID_PLAN_JSON.as_bytes(), None, Some(oversized))?;
+        let oversized_report = validate_plan(VALID_PLAN_JSON.as_bytes(), None, Some(oversized))?;
         let clamped_report =
-            validate_plan_enforced(VALID_PLAN_JSON.as_bytes(), None, Some(clamped_expected))?;
+            validate_plan(VALID_PLAN_JSON.as_bytes(), None, Some(clamped_expected))?;
         assert_eq!(
             oversized_report
                 .authz
@@ -403,8 +474,10 @@ mod tests {
             "validate",
             "forbid",
         )?;
-        let Err(denied_err) = validate_plan_enforced(VALID_PLAN_JSON.as_bytes(), None, Some(deny))
-        else {
+        let deny_outcome = evaluate_plan_validation(VALID_PLAN_JSON.as_bytes(), None, Some(deny))?;
+        assert!(!deny_outcome.is_allowed());
+        assert_eq!(deny_outcome.report().plan_id, "plan-alpha");
+        let Err(denied_err) = deny_outcome.into_allowed() else {
             return Err("expected authz denied error".into());
         };
         assert_eq!(denied_err.exit_code(), MunioExitCode::AuthDenied);
@@ -416,8 +489,7 @@ mod tests {
             "validate",
             "permit",
         )?;
-        let Err(tenant_err) =
-            validate_plan_enforced(VALID_PLAN_JSON.as_bytes(), None, Some(wrong_tenant))
+        let Err(tenant_err) = validate_plan(VALID_PLAN_JSON.as_bytes(), None, Some(wrong_tenant))
         else {
             return Err("expected authz tenant mismatch error".into());
         };
@@ -430,9 +502,12 @@ mod tests {
             "validate",
             "permit",
         )?;
-        let split_report = validate_plan(VALID_PLAN_JSON.as_bytes(), None, Some(split_tenant))?;
+        let split_outcome =
+            evaluate_plan_validation(VALID_PLAN_JSON.as_bytes(), None, Some(split_tenant))?;
+        assert!(!split_outcome.is_allowed());
         assert!(
-            split_report
+            split_outcome
+                .report()
                 .authz
                 .as_ref()
                 .is_some_and(|a| !a.plan_tenant_match && !a.allowed)
@@ -445,7 +520,7 @@ mod tests {
             "permit",
         )?;
         let Err(resource_err) =
-            validate_plan_enforced(VALID_PLAN_JSON.as_bytes(), None, Some(wrong_resource))
+            validate_plan(VALID_PLAN_JSON.as_bytes(), None, Some(wrong_resource))
         else {
             return Err("expected authz resource mismatch error".into());
         };
@@ -457,8 +532,7 @@ mod tests {
             "apply",
             "permit",
         )?;
-        let Err(action_err) =
-            validate_plan_enforced(VALID_PLAN_JSON.as_bytes(), None, Some(wrong_action))
+        let Err(action_err) = validate_plan(VALID_PLAN_JSON.as_bytes(), None, Some(wrong_action))
         else {
             return Err("expected authz action mismatch error".into());
         };

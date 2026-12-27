@@ -2,7 +2,7 @@
 
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::TenantId;
-use munio_contracts::ports::FloorCheckpoint;
+use munio_contracts::ports::{FloorCheckpoint, MonotonicFloorStore};
 
 use crate::KernelError;
 
@@ -289,6 +289,80 @@ pub fn commit_advance(pending: &PendingAdvance, ack: &AnchorAckState) -> Advance
         AnchorAckState::Uncertain => AdvanceOutcome::Unknown,
         AnchorAckState::Absent => AdvanceOutcome::Pending,
     }
+}
+
+/// Storage-neutral port for anchor-first two-phase monotonic trust-floor persistence.
+///
+/// Extends [`MonotonicFloorStore`] with durable pending-intent recording prior to anchor
+/// submission and anchored two-phase commit after independent anchor verification, enabling
+/// application workflows to drive write-ahead-logged production floor stores without depending on
+/// concrete storage adapters or bypassing anchor-first durability.
+pub trait AnchoredFloorStore: MonotonicFloorStore {
+    /// Durably persist `pending` before submitting the advance to the independent freshness
+    /// anchor.
+    ///
+    /// Implementations should treat recording an identical already-pending intent idempotently so
+    /// interrupted-commit recovery can retry safely.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Self::Error` if `pending` is invalid, conflicts with an incompatible pending
+    /// intent, or cannot be durably persisted.
+    fn record_pending_intent(&mut self, pending: &PendingAdvance) -> Result<(), Self::Error>;
+
+    /// Atomically commit `next` locally using a previously recorded `pending` intent, an
+    /// independently verified `ack`, and an optional latest external anchor observation.
+    ///
+    /// Implementations must enforce that `next` matches `pending`,
+    /// `commit_advance(pending, ack) == AdvanceOutcome::Committed`, a matching durable pending
+    /// intent exists, and `evaluate_trust_floor(current, latest_anchor, &next)` admits `next`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Self::Error` if the pending intent is missing, acknowledgement validation fails,
+    /// monotonicity or freshness checks fail, or durable commit fails.
+    fn commit_anchored_advance(
+        &mut self,
+        pending: &PendingAdvance,
+        ack: &AnchorAckState,
+        next: FloorCheckpoint,
+        latest_anchor: Option<&FloorCheckpoint>,
+    ) -> Result<(), Self::Error>;
+}
+
+/// Independent freshness-anchor authority port carrying complete `(tenant_id, trust_root_id,
+/// role_id, sequence, checkpoint_digest)` coordinates.
+///
+/// Unlike [`munio_contracts::ports::FreshnessAnchor`], this port accepts the full
+/// [`PendingAdvance`] coordinate and returns an independently authenticated [`AnchorAckState`]
+/// whose coordinate and digest fields originate from the anchor verification boundary rather than
+/// being echoed from the caller's request.
+pub trait AuthenticatedFreshnessAnchor {
+    /// Adapter-specific anchor error type.
+    type Error;
+
+    /// Read the latest authenticated anchor floor checkpoint for `tenant_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Self::Error` if the anchor cannot be queried or verified.
+    fn latest_anchor(&self, tenant_id: &TenantId) -> Result<Option<FloorCheckpoint>, Self::Error>;
+
+    /// Submit `pending` to the independent freshness anchor and return the independently
+    /// authenticated acknowledgement state.
+    ///
+    /// Implementations must verify anchor signatures, freshness, and coordinate binding before
+    /// returning [`AnchorAckState::AssertedVerified`], and must return
+    /// [`AnchorAckState::Uncertain`] when a transport outcome is uncertain after send.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Self::Error` on coordinate mismatch, verification or protocol failure, conflict,
+    /// or unavailable transport.
+    fn acknowledge_pending(
+        &mut self,
+        pending: &PendingAdvance,
+    ) -> Result<AnchorAckState, Self::Error>;
 }
 
 /// Maximum admissible reconciled value for any floor vector component (`u64::MAX - 2`).

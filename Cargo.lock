@@ -125,11 +125,11 @@ dependencies = [
 name = "munio-cli"
 version = "0.1.0"
 dependencies = [
+ "munio-app",
  "munio-authz",
  "munio-contracts",
  "munio-crypto",
  "munio-evidence",
- "munio-kernel",
  "munio-support-profiles",
 ]
 
@@ -265,6 +265,7 @@ name = "munio-store-local"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "munio-app",
  "munio-contracts",
  "munio-crypto",
  "munio-kernel",

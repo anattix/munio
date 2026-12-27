@@ -30,8 +30,8 @@ use std::sync::Mutex;
 use munio_contracts::ids::TenantId;
 use munio_contracts::ports::{FloorCheckpoint, MonotonicFloorStore};
 use munio_kernel::trust::{
-    AdvanceOutcome, AnchorAckState, MAX_RECONCILABLE_FLOOR, MAX_RECONCILE_ADVANCE, PendingAdvance,
-    commit_advance, evaluate_trust_floor,
+    AdvanceOutcome, AnchorAckState, AnchoredFloorStore, MAX_RECONCILABLE_FLOOR,
+    MAX_RECONCILE_ADVANCE, PendingAdvance, commit_advance, evaluate_trust_floor,
 };
 
 use crate::LocalStoreError;
@@ -1249,6 +1249,26 @@ impl MonotonicFloorStore for LocalFloorStore {
         Err(LocalStoreError::UnsupportedOperation(
             "unanchored compare_and_advance is disabled; use record_pending_intent and commit_anchored_advance",
         ))
+    }
+}
+
+impl AnchoredFloorStore for LocalFloorStore {
+    fn record_pending_intent(&mut self, pending: &PendingAdvance) -> Result<(), Self::Error> {
+        Self::record_pending_intent(self, pending)
+    }
+
+    fn commit_anchored_advance(
+        &mut self,
+        pending: &PendingAdvance,
+        ack: &AnchorAckState,
+        next: FloorCheckpoint,
+        latest_anchor: Option<&FloorCheckpoint>,
+    ) -> Result<(), Self::Error> {
+        let asserted = latest_anchor
+            .cloned()
+            .map(AssertedAnchor::asserted_verified)
+            .transpose()?;
+        Self::commit_anchored_advance(self, pending, ack, next, asserted.as_ref())
     }
 }
 

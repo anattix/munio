@@ -19,8 +19,9 @@ use munio_custody::sign::{
     CustodySignError, SignatureSigner, SigningComponentKey, sign_cosignature_envelope,
 };
 use munio_kernel::trust::{
-    AdvanceOutcome, AnchorAckRecord, AnchorRead, AssertedReplayChain, FloorReceiptObservation,
-    FloorVector, PendingAdvance, ReconcileOutcome, RestoreDecision, RestoredFloorObservation,
+    AdvanceOutcome, AnchorAckRecord, AnchorAckState, AnchorRead, AssertedReplayChain,
+    FloorReceiptObservation, FloorVector, PendingAdvance, ReconcileOutcome, RestoreDecision,
+    RestoredFloorObservation,
 };
 use munio_test_support::DeterministicRng;
 use munio_trust_anchor::InMemorySigningEpochFloorStore;
@@ -2006,5 +2007,157 @@ fn coordinator_recovers_superseded_and_compacted_pending_intents_end_to_end() ->
         );
     }
     assert!(lagging_local.pending.is_empty());
+    Ok(())
+}
+
+#[test]
+fn verified_client_implements_authenticated_freshness_anchor_with_coordinate_checks() -> TestResult
+{
+    let dir = HermeticTempDir::new("munio-ta-auth-freshness-port")?;
+    let anchor_dir = dir.path().join("anchor");
+    let hw_dir = dir.path().join("highwater");
+    let suite = SignatureSuite::Mns3Ed25519MlDsa65Slh192s;
+    let gov = distinct_gov_keys(suite, "auth-port-gov");
+    let (sk, pk) = DeterministicCrypto::epoch1_keypair(suite, "auth-port-anc");
+    let (sk_retry, _) = DeterministicCrypto::epoch1_keypair(suite, "auth-port-anc");
+    let auth = FileAnchorAuthority::open(
+        &anchor_dir,
+        AnchorAuthorityConfig::new(suite, sk)
+            .with_high_water_store(open_test_high_water(&hw_dir)?)
+            .with_excluded_governance_keys(gov.clone())
+            .with_tail_authenticator(AnchorTailAuthenticator::hybrid_genesis(
+                pk.clone(),
+                Arc::new(DeterministicCrypto),
+            )),
+        DeterministicCrypto,
+    )?;
+    let verifier = AnchorVerifier::new(test_policy(&gov), &pk, &DeterministicCrypto);
+    let t = tenant("93939393-9393-4939-8939-939393939393")?;
+    let digest = Sha512Digest::from_bytes([0x77; 64]);
+
+    let mut client = VerifiedFreshnessAnchorClient::new_with_test_nonce_provider(
+        auth,
+        verifier,
+        CountingNonce(AtomicU64::new(0)),
+        7,
+        3,
+        1,
+    )?;
+
+    use munio_kernel::trust::AuthenticatedFreshnessAnchor;
+
+    // 1. Mismatched trust_root_id or role_id fails closed before any anchor mutation.
+    let bad_root = PendingAdvance {
+        tenant_id: t.clone(),
+        trust_root_id: 8,
+        role_id: 3,
+        sequence: 1,
+        checkpoint_digest: digest,
+    };
+    assert!(matches!(
+        AuthenticatedFreshnessAnchor::acknowledge_pending(&mut client, &bad_root),
+        Err(TrustAnchorError::CoordinateMismatch)
+    ));
+    let bad_role = PendingAdvance {
+        tenant_id: t.clone(),
+        trust_root_id: 7,
+        role_id: 4,
+        sequence: 1,
+        checkpoint_digest: digest,
+    };
+    assert!(matches!(
+        AuthenticatedFreshnessAnchor::acknowledge_pending(&mut client, &bad_role),
+        Err(TrustAnchorError::CoordinateMismatch)
+    ));
+    assert_eq!(
+        AuthenticatedFreshnessAnchor::latest_anchor(&client, &t)?,
+        None
+    );
+
+    // 2. Matching coordinates return verified full-coordinate AnchorAckState::AssertedVerified.
+    let valid_pending = PendingAdvance {
+        tenant_id: t.clone(),
+        trust_root_id: 7,
+        role_id: 3,
+        sequence: 1,
+        checkpoint_digest: digest,
+    };
+    let ack = AuthenticatedFreshnessAnchor::acknowledge_pending(&mut client, &valid_pending)?;
+    assert_eq!(
+        ack,
+        AnchorAckState::AssertedVerified(AnchorAckRecord {
+            tenant_id: t.clone(),
+            trust_root_id: 7,
+            role_id: 3,
+            sequence: 1,
+            checkpoint_digest: digest,
+        })
+    );
+    assert_eq!(
+        munio_kernel::trust::commit_advance(&valid_pending, &ack),
+        munio_kernel::trust::AdvanceOutcome::Committed
+    );
+    // Idempotent retry at sequence 1 with the same state digest succeeds; conflicting state
+    // digest at sequence 1 fails closed with Conflict.
+    assert_eq!(
+        AuthenticatedFreshnessAnchor::acknowledge_pending(&mut client, &valid_pending)?,
+        ack
+    );
+    let conflicting_pending = PendingAdvance {
+        tenant_id: t.clone(),
+        trust_root_id: 7,
+        role_id: 3,
+        sequence: 1,
+        checkpoint_digest: Sha512Digest::from_bytes([0x78; 64]),
+    };
+    assert!(matches!(
+        AuthenticatedFreshnessAnchor::acknowledge_pending(&mut client, &conflicting_pending),
+        Err(TrustAnchorError::Conflict { sequence: 1 })
+    ));
+    assert_eq!(
+        AuthenticatedFreshnessAnchor::latest_anchor(&client, &t)?,
+        Some(FloorCheckpoint {
+            tenant_id: t.clone(),
+            epoch: 1,
+            state_digest: digest,
+        })
+    );
+    drop(client);
+
+    // 3. OutcomeUncertain transport failure maps to Ok(AnchorAckState::Uncertain).
+    let auth_faulty = FileAnchorAuthority::open(
+        &anchor_dir,
+        AnchorAuthorityConfig::new(suite, sk_retry)
+            .with_high_water_store(reopen_test_high_water(&hw_dir)?)
+            .with_excluded_governance_keys(gov.clone())
+            .with_tail_authenticator(AnchorTailAuthenticator::hybrid_genesis(
+                pk.clone(),
+                Arc::new(DeterministicCrypto),
+            )),
+        DeterministicCrypto,
+    )?;
+    let faulty_transport = FaultInjectingTransport {
+        inner: auth_faulty,
+        fault: TransportFault::AppendTimeoutAfterCommit,
+    };
+    let mut faulty_client = VerifiedFreshnessAnchorClient::new_with_test_nonce_provider(
+        faulty_transport,
+        verifier,
+        CountingNonce(AtomicU64::new(10)),
+        7,
+        3,
+        1,
+    )?;
+    let pending_epoch2 = PendingAdvance {
+        tenant_id: t,
+        trust_root_id: 7,
+        role_id: 3,
+        sequence: 2,
+        checkpoint_digest: Sha512Digest::from_bytes([0x88; 64]),
+    };
+    assert_eq!(
+        AuthenticatedFreshnessAnchor::acknowledge_pending(&mut faulty_client, &pending_epoch2)?,
+        AnchorAckState::Uncertain
+    );
     Ok(())
 }

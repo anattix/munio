@@ -7,7 +7,8 @@ use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::TenantId;
 use munio_contracts::ports::{FloorCheckpoint, FreshnessAnchor};
 use munio_kernel::trust::{
-    AdvanceOutcome, AnchorAckRecord, AnchorAckState, FloorVector, RestoreDecision, commit_advance,
+    AdvanceOutcome, AnchorAckRecord, AnchorAckState, AuthenticatedFreshnessAnchor, FloorVector,
+    PendingAdvance, RestoreDecision, commit_advance,
 };
 
 #[cfg(doc)]
@@ -881,43 +882,11 @@ impl<'a, T: AnchorTransport, N: CsprngNonceProvider> VerifiedFreshnessAnchorClie
     }
 }
 
-pub(super) fn map_transport_to_anchor_error(err: AnchorTransportError) -> TrustAnchorError {
-    match err {
-        AnchorTransportError::Protocol(inner) => inner,
-        AnchorTransportError::LockContention(_) => TrustAnchorError::LockContention,
-        AnchorTransportError::TimeoutUncertain(msg) => TrustAnchorError::OutcomeUncertain(msg),
-        AnchorTransportError::Unavailable(msg) => TrustAnchorError::Io(msg),
-    }
-}
-
-impl<T: AnchorTransport, N: NonceProvider> FreshnessAnchor
-    for VerifiedFreshnessAnchorClient<'_, T, N>
-{
-    type Error = TrustAnchorError;
-
-    fn latest_anchor(&self, tenant_id: &TenantId) -> Result<Option<FloorCheckpoint>, Self::Error> {
-        crate::authority::ensure_non_nil_tenant(tenant_id)?;
-        let challenge =
-            IssuedAnchorChallenge::new_issued(tenant_id.clone(), self.next_unique_nonce()?);
-        let head = self
-            .transport
-            .read_fresh_head(challenge.tenant_id(), challenge.nonce())
-            .map_err(map_transport_to_anchor_error)?;
-        let verified = self.verifier.verify_fresh_head_signature_only(
-            &head,
-            challenge.tenant_id(),
-            challenge.nonce(),
-        )?;
-        self.verify_head_coordinates(&verified)?;
-        self.admit_anchor_and_signing_epoch(
-            verified.anchor_id(),
-            tenant_id,
-            verified.signing_key_set_epoch(),
-        )?;
-        Ok(verified.to_floor_checkpoint())
-    }
-
-    fn acknowledge(&mut self, checkpoint: FloorCheckpoint) -> Result<(), Self::Error> {
+impl<T: AnchorTransport, N: NonceProvider> VerifiedFreshnessAnchorClient<'_, T, N> {
+    fn acknowledge_checkpoint_inner(
+        &mut self,
+        checkpoint: FloorCheckpoint,
+    ) -> Result<(Sha512Digest, AnchorAckRecord), TrustAnchorError> {
         crate::authority::ensure_non_nil_tenant(&checkpoint.tenant_id)?;
         if checkpoint.epoch == 0 {
             return Err(TrustAnchorError::InvalidInput(
@@ -1062,8 +1031,88 @@ impl<T: AnchorTransport, N: NonceProvider> FreshnessAnchor
                 }
             }
         };
-        let _ack = self.acknowledge_record(record)?;
+        let verified_state_digest = record.state_digest;
+        let verified_ack = self.acknowledge_record(record)?;
+        Ok((verified_state_digest, verified_ack))
+    }
+}
+
+pub(super) fn map_transport_to_anchor_error(err: AnchorTransportError) -> TrustAnchorError {
+    match err {
+        AnchorTransportError::Protocol(inner) => inner,
+        AnchorTransportError::LockContention(_) => TrustAnchorError::LockContention,
+        AnchorTransportError::TimeoutUncertain(msg) => TrustAnchorError::OutcomeUncertain(msg),
+        AnchorTransportError::Unavailable(msg) => TrustAnchorError::Io(msg),
+    }
+}
+
+impl<T: AnchorTransport, N: NonceProvider> FreshnessAnchor
+    for VerifiedFreshnessAnchorClient<'_, T, N>
+{
+    type Error = TrustAnchorError;
+
+    fn latest_anchor(&self, tenant_id: &TenantId) -> Result<Option<FloorCheckpoint>, Self::Error> {
+        crate::authority::ensure_non_nil_tenant(tenant_id)?;
+        let challenge =
+            IssuedAnchorChallenge::new_issued(tenant_id.clone(), self.next_unique_nonce()?);
+        let head = self
+            .transport
+            .read_fresh_head(challenge.tenant_id(), challenge.nonce())
+            .map_err(map_transport_to_anchor_error)?;
+        let verified = self.verifier.verify_fresh_head_signature_only(
+            &head,
+            challenge.tenant_id(),
+            challenge.nonce(),
+        )?;
+        self.verify_head_coordinates(&verified)?;
+        self.admit_anchor_and_signing_epoch(
+            verified.anchor_id(),
+            tenant_id,
+            verified.signing_key_set_epoch(),
+        )?;
+        Ok(verified.to_floor_checkpoint())
+    }
+
+    fn acknowledge(&mut self, checkpoint: FloorCheckpoint) -> Result<(), Self::Error> {
+        let (_state_digest, _ack) = self.acknowledge_checkpoint_inner(checkpoint)?;
         Ok(())
+    }
+}
+
+impl<T: AnchorTransport, N: NonceProvider> AuthenticatedFreshnessAnchor
+    for VerifiedFreshnessAnchorClient<'_, T, N>
+{
+    type Error = TrustAnchorError;
+
+    fn latest_anchor(&self, tenant_id: &TenantId) -> Result<Option<FloorCheckpoint>, Self::Error> {
+        <Self as FreshnessAnchor>::latest_anchor(self, tenant_id)
+    }
+
+    fn acknowledge_pending(
+        &mut self,
+        pending: &PendingAdvance,
+    ) -> Result<AnchorAckState, Self::Error> {
+        if pending.trust_root_id != self.trust_root_id || pending.role_id != self.role_id {
+            return Err(TrustAnchorError::CoordinateMismatch);
+        }
+        let checkpoint = FloorCheckpoint {
+            tenant_id: pending.tenant_id.clone(),
+            epoch: pending.sequence,
+            state_digest: pending.checkpoint_digest,
+        };
+        match self.acknowledge_checkpoint_inner(checkpoint) {
+            Ok((verified_state_digest, verified_ack)) => {
+                Ok(AnchorAckState::AssertedVerified(AnchorAckRecord {
+                    tenant_id: verified_ack.tenant_id,
+                    trust_root_id: verified_ack.trust_root_id,
+                    role_id: verified_ack.role_id,
+                    sequence: verified_ack.sequence,
+                    checkpoint_digest: verified_state_digest,
+                }))
+            }
+            Err(TrustAnchorError::OutcomeUncertain(_)) => Ok(AnchorAckState::Uncertain),
+            Err(err) => Err(err),
+        }
     }
 }
 

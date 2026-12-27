@@ -151,6 +151,24 @@ pub trait MonotonicFloorStore {
     fn compare_and_advance(&mut self, next: FloorCheckpoint) -> Result<(), Self::Error>;
 }
 
+/// Structured error classification for [`DurableReceiptStore`] adapters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiptStoreErrorKind {
+    /// A receipt with the same `(tenant_id, receipt_id)` was already recorded with a conflicting
+    /// `floor_epoch` or `payload_digest`.
+    Conflict,
+    /// Storage, locking, integrity, capacity, or input failure unrelated to receipt conflict.
+    Storage,
+}
+
+/// Error classification trait implemented by [`DurableReceiptStore::Error`] adapters so
+/// storage-neutral callers can distinguish conflicting duplicate receipts from general storage
+/// failures without coupling to a concrete adapter error type.
+pub trait ReceiptStoreError {
+    /// Classify this error as a conflicting duplicate receipt or a storage failure.
+    fn kind(&self) -> ReceiptStoreErrorKind;
+}
+
 /// Cross-context port for tenant-scoped durable idempotent receipt journaling (zero IO in
 /// `munio-contracts`).
 ///
@@ -164,8 +182,8 @@ pub trait MonotonicFloorStore {
 /// whereas platforms without stdlib directory-handle `fsync` provide weaker rename power-loss
 /// guarantees unless backed by a reviewed platform-specific durability implementation).
 pub trait DurableReceiptStore {
-    /// Adapter-specific storage error type.
-    type Error;
+    /// Adapter-specific storage error type carrying structured conflict classification.
+    type Error: ReceiptStoreError;
 
     /// Durably append `receipt` if `(receipt.tenant_id, receipt.receipt_id)` has not yet been
     /// recorded.
@@ -272,6 +290,22 @@ mod tests {
         assert_eq!(record.tenant_id, tenant_id);
         assert_eq!(record.floor_epoch, 7);
         assert_eq!(record.payload_digest, digest);
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum SampleErr {
+            Conflict,
+            Io,
+        }
+        impl ReceiptStoreError for SampleErr {
+            fn kind(&self) -> ReceiptStoreErrorKind {
+                match self {
+                    Self::Conflict => ReceiptStoreErrorKind::Conflict,
+                    Self::Io => ReceiptStoreErrorKind::Storage,
+                }
+            }
+        }
+        assert_eq!(SampleErr::Conflict.kind(), ReceiptStoreErrorKind::Conflict);
+        assert_eq!(SampleErr::Io.kind(), ReceiptStoreErrorKind::Storage);
         Ok(())
     }
 }

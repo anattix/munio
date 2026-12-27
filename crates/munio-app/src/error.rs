@@ -9,6 +9,7 @@ use munio_crypto::registry::{CRYPTO_PROFILE_UNAVAILABLE_CODE, StopGateLimitation
 use munio_custody::protection::ProtectedSealError;
 use munio_evidence::verifier::EvidenceError;
 use munio_kernel::KernelError;
+use munio_support_profiles::register::TargetError;
 
 /// Mode-neutral application error carrying a stable machine code and CLI exit code.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +24,13 @@ pub enum AppError {
     },
     /// Authorization preflight denied the requested operation.
     AuthDenied {
+        /// Stable machine-readable error code.
+        code: &'static str,
+        /// Human-readable diagnostic message.
+        detail: String,
+    },
+    /// Requested capability, support profile, or domain resource was not found.
+    NotFound {
         /// Stable machine-readable error code.
         code: &'static str,
         /// Human-readable diagnostic message.
@@ -75,6 +83,15 @@ impl AppError {
     #[must_use]
     pub fn auth_denied(code: &'static str, detail: impl Into<String>) -> Self {
         Self::AuthDenied {
+            code,
+            detail: detail.into(),
+        }
+    }
+
+    /// Construct a not-found error.
+    #[must_use]
+    pub fn not_found(code: &'static str, detail: impl Into<String>) -> Self {
+        Self::NotFound {
             code,
             detail: detail.into(),
         }
@@ -280,12 +297,41 @@ impl AppError {
         }
     }
 
+    /// Map a [`TargetError`] from `munio-support-profiles` into an [`AppError`], preserving
+    /// canonical CLI exit codes across unknown identifiers (`NotFound`), unsupported target
+    /// characteristics or missing prerequisites (`PolicyRefused`), and future unrecognized
+    /// variants (`Storage` / `GeneralError`).
+    #[must_use]
+    pub fn from_target_error(err: &TargetError) -> Self {
+        match err {
+            TargetError::UnknownCapability { .. } | TargetError::UnknownProfile { .. } => {
+                Self::NotFound {
+                    code: err.code(),
+                    detail: err.to_string(),
+                }
+            }
+            TargetError::UnknownOsFamily { .. }
+            | TargetError::UnknownOsRelease { .. }
+            | TargetError::UnknownEdition { .. }
+            | TargetError::UnknownArchitecture { .. }
+            | TargetError::MissingIntegrationPrerequisite { .. } => Self::PolicyRefused {
+                code: err.code(),
+                detail: err.to_string(),
+            },
+            _ => Self::Storage {
+                code: err.code(),
+                detail: err.to_string(),
+            },
+        }
+    }
+
     /// Stable machine-readable error code.
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
             Self::Validation { code, .. }
             | Self::AuthDenied { code, .. }
+            | Self::NotFound { code, .. }
             | Self::Conflict { code, .. }
             | Self::PolicyRefused { code, .. }
             | Self::CryptoProfileUnavailable { code, .. }
@@ -308,6 +354,7 @@ impl AppError {
         match self {
             Self::Validation { .. } => MunioExitCode::ValidationError,
             Self::AuthDenied { .. } => MunioExitCode::AuthDenied,
+            Self::NotFound { .. } => MunioExitCode::NotFound,
             Self::Conflict { .. } => MunioExitCode::Conflict,
             Self::PolicyRefused { .. } => MunioExitCode::PolicyRefused,
             Self::CryptoProfileUnavailable { .. } => MunioExitCode::CryptoProfileUnavailable,
@@ -321,6 +368,7 @@ impl fmt::Display for AppError {
         match self {
             Self::Validation { detail, .. }
             | Self::AuthDenied { detail, .. }
+            | Self::NotFound { detail, .. }
             | Self::Conflict { detail, .. }
             | Self::PolicyRefused { detail, .. }
             | Self::Storage { detail, .. } => f.write_str(detail),
@@ -363,6 +411,12 @@ mod tests {
         assert_eq!(denied.code(), "authz_denied");
         assert_eq!(denied.exit_code(), MunioExitCode::AuthDenied);
         assert_eq!(denied.to_string(), "forbidden");
+
+        let not_found = AppError::not_found("unknown_profile", "profile missing");
+        assert_eq!(not_found.code(), "unknown_profile");
+        assert_eq!(not_found.exit_code(), MunioExitCode::NotFound);
+        assert_eq!(not_found.limitation(), None);
+        assert_eq!(not_found.to_string(), "profile missing");
 
         let conflict = AppError::conflict("duplicate_conflict", "payload mismatch");
         assert_eq!(conflict.code(), "duplicate_conflict");
@@ -552,6 +606,46 @@ mod tests {
             let mapped = AppError::from_evidence_error(&policy_ev);
             assert_eq!(mapped.exit_code(), MunioExitCode::PolicyRefused);
             assert_eq!(mapped.code(), policy_ev.code());
+        }
+
+        for not_found_target in [
+            TargetError::UnknownCapability {
+                capability: "CAP-X".to_owned(),
+            },
+            TargetError::UnknownProfile {
+                profile: "SP-X".to_owned(),
+            },
+        ] {
+            let mapped = AppError::from_target_error(&not_found_target);
+            assert_eq!(mapped.exit_code(), MunioExitCode::NotFound);
+            assert_eq!(mapped.code(), not_found_target.code());
+            assert_eq!(mapped.to_string(), not_found_target.to_string());
+        }
+        for policy_target in [
+            TargetError::UnknownOsFamily {
+                os_family: "ios".to_owned(),
+            },
+            TargetError::UnknownOsRelease {
+                os_family: "linux".to_owned(),
+                release: "suse-15".to_owned(),
+            },
+            TargetError::UnknownEdition {
+                os_family: "windows".to_owned(),
+                edition: "home".to_owned(),
+            },
+            TargetError::UnknownArchitecture {
+                os_family: "windows".to_owned(),
+                arch: "i686".to_owned(),
+            },
+            TargetError::MissingIntegrationPrerequisite {
+                integration: "INT-007",
+                code: "missing-mdm-channel",
+            },
+        ] {
+            let mapped = AppError::from_target_error(&policy_target);
+            assert_eq!(mapped.exit_code(), MunioExitCode::PolicyRefused);
+            assert_eq!(mapped.code(), policy_target.code());
+            assert_eq!(mapped.to_string(), policy_target.to_string());
         }
         Ok(())
     }

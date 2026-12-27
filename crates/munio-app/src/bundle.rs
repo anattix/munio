@@ -80,34 +80,23 @@ pub fn verify_mnb1_bundle(
     import_mnb1_bundle(archive_bytes, policy, &mut sink)
 }
 
-fn ensure_import_invariants(verified: &VerifiedImportPlanInput) -> Result<(), AppError> {
-    if verified.auto_apply_permitted || verified.imported_approvals_count != 0 {
-        return Err(AppError::policy_refused(
-            "bundle_import_invariant_violation",
-            "bundle import must never permit auto-apply or import approvals",
-        ));
-    }
-    Ok(())
-}
-
 /// Verify an `MNB-1` bundle against `policy` and atomically stage, fsync, and commit into `sink`
 /// only after every verification check succeeds.
 ///
-/// Enforces the structural invariants that bundle import never auto-applies desired state
-/// (`auto_apply_permitted == false`) and never imports approvals (`imported_approvals_count == 0`).
+/// Non-execution ([`VerifiedImportPlanInput::AUTO_APPLY_PERMITTED`] `== false`) and zero imported
+/// approvals ([`VerifiedImportPlanInput::IMPORTED_APPROVALS_COUNT`] `== 0`) are enforced by
+/// construction by [`VerifiedImportPlanInput`] and guaranteed before any sink mutation occurs
+/// inside [`verify_and_import_bundle`].
 ///
 /// # Errors
 ///
-/// Returns [`AppError`] on any verification, structural-invariant, or sink failure.
+/// Returns [`AppError`] on any verification or sink failure.
 pub fn import_mnb1_bundle<S: BundleImportSink>(
     archive_bytes: &[u8],
     policy: &ImportPolicy<'_>,
     sink: &mut S,
 ) -> Result<VerifiedImportPlanInput, AppError> {
-    let verified = verify_and_import_bundle(archive_bytes, policy, sink)
-        .map_err(AppError::from_bundle_error)?;
-    ensure_import_invariants(&verified)?;
-    Ok(verified)
+    verify_and_import_bundle(archive_bytes, policy, sink).map_err(AppError::from_bundle_error)
 }
 
 /// Deterministically re-export a previously committed `MNB-1` bundle without signing keys.
@@ -568,24 +557,10 @@ mod tests {
             min_crypto_profile_epoch: 0,
         };
 
-        let mut verified_only = verify_mnb1_bundle(&exported.archive_bytes, &policy)?;
-        assert!(!verified_only.auto_apply_permitted);
-        assert_eq!(verified_only.imported_approvals_count, 0);
-        ensure_import_invariants(&verified_only)?;
-
-        verified_only.auto_apply_permitted = true;
-        let Err(auto_err) = ensure_import_invariants(&verified_only) else {
-            return Err("expected auto_apply_permitted invariant violation".into());
-        };
-        assert_eq!(auto_err.code(), "bundle_import_invariant_violation");
-        assert_eq!(auto_err.exit_code(), MunioExitCode::PolicyRefused);
-
-        verified_only.auto_apply_permitted = false;
-        verified_only.imported_approvals_count = 1;
-        let Err(approvals_err) = ensure_import_invariants(&verified_only) else {
-            return Err("expected imported_approvals_count invariant violation".into());
-        };
-        assert_eq!(approvals_err.code(), "bundle_import_invariant_violation");
+        let verified_only = verify_mnb1_bundle(&exported.archive_bytes, &policy)?;
+        const { assert!(!VerifiedImportPlanInput::AUTO_APPLY_PERMITTED) };
+        const { assert!(VerifiedImportPlanInput::IMPORTED_APPROVALS_COUNT == 0) };
+        assert_eq!(verified_only.manifest.bundle_id, "bundle-app-01");
 
         let mut noop = NoopVerifySink;
         noop.abort_staged(VerifiedToken);
@@ -593,6 +568,7 @@ mod tests {
         let mut sink = MemBundleSink { committed: None };
         let imported = import_mnb1_bundle(&exported.archive_bytes, &policy, &mut sink)?;
         assert_eq!(imported.manifest.bundle_id, "bundle-app-01");
+        assert_eq!(imported.manifest_sha512, verified_only.manifest_sha512);
         let committed = sink
             .committed
             .ok_or("expected sink to hold committed bundle record")?;

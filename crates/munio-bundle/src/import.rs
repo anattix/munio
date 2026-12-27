@@ -327,8 +327,10 @@ pub trait BundleImportSink {
 
 /// Verified, non-executing plan input returned by [`verify_and_import_bundle`].
 ///
-/// Import strictly verifies and stages immutable bundle inputs; it never auto-applies desired
-/// state and never imports approvals.
+/// Import strictly verifies and stages immutable bundle inputs; by construction it never
+/// auto-applies desired state ([`Self::AUTO_APPLY_PERMITTED`] is always `false`) and never imports
+/// approvals ([`Self::IMPORTED_APPROVALS_COUNT`] is always `0`). A private marker field prevents
+/// external construction outside [`verify_and_import_bundle`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedImportPlanInput {
     /// Verified manifest.
@@ -364,10 +366,15 @@ pub struct VerifiedImportPlanInput {
     pub verified_object_digests: BTreeMap<String, Sha512Digest>,
     /// Number of embedded evidence records validated via `munio-evidence`.
     pub verified_evidence_count: usize,
-    /// Structural invariant: bundle import never auto-applies plans (`false`).
-    pub auto_apply_permitted: bool,
-    /// Structural invariant: bundle import never imports approvals (`0`).
-    pub imported_approvals_count: usize,
+    non_executing: core::marker::PhantomData<()>,
+}
+
+impl VerifiedImportPlanInput {
+    /// Structural invariant enforced by construction: bundle import never auto-applies plans.
+    pub const AUTO_APPLY_PERMITTED: bool = false;
+
+    /// Structural invariant enforced by construction: bundle import never imports approvals.
+    pub const IMPORTED_APPROVALS_COUNT: usize = 0;
 }
 
 fn check_expiry(
@@ -1631,8 +1638,7 @@ pub fn verify_and_import_bundle<S: BundleImportSink>(
         provenance,
         verified_object_digests,
         verified_evidence_count,
-        auto_apply_permitted: false,
-        imported_approvals_count: 0,
+        non_executing: core::marker::PhantomData,
     })
 }
 

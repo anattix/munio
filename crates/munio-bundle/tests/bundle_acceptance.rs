@@ -484,8 +484,8 @@ fn deterministic_export_import_reexport_roundtrip_is_bit_identical_and_preserves
     assert_eq!(sink.fsync_calls, 1);
     assert_eq!(sink.commit_calls, 1);
     assert_eq!(sink.abort_calls, 0);
-    assert!(!plan_input.auto_apply_permitted);
-    assert_eq!(plan_input.imported_approvals_count, 0);
+    const { assert!(!munio_bundle::import::VerifiedImportPlanInput::AUTO_APPLY_PERMITTED) };
+    const { assert!(munio_bundle::import::VerifiedImportPlanInput::IMPORTED_APPROVALS_COUNT == 0) };
     assert_eq!(plan_input.verified_evidence_count, 0);
     assert_eq!(plan_input.verified_object_digests.len(), 2);
     assert_eq!(plan_input.timestamp_version, 1);
@@ -1487,8 +1487,9 @@ fn foreign_tenant_adoption_ceremony_enforces_provenance_and_zero_execution_autho
     let mut ok_sink = RecordingSink::default();
     let adopted_plan = verify_and_import_bundle(&exported.archive_bytes, &ok_policy, &mut ok_sink)?;
     assert_eq!(ok_sink.commit_calls, 1);
-    assert!(!adopted_plan.auto_apply_permitted);
-    assert_eq!(adopted_plan.imported_approvals_count, 0);
+    const { assert!(!munio_bundle::import::VerifiedImportPlanInput::AUTO_APPLY_PERMITTED) };
+    const { assert!(munio_bundle::import::VerifiedImportPlanInput::IMPORTED_APPROVALS_COUNT == 0) };
+    assert_eq!(adopted_plan.verified_object_digests.len(), 1);
     assert_eq!(
         adopted_plan.provenance,
         TenantProvenance::Adopted {
