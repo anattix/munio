@@ -9,6 +9,9 @@
 //! - Management-plane crates (`munio`, `munio-cli`, `munio-app`, `munio-api`) may never reach
 //!   `munio-approver` or `munio-approver-app`, and only `munio-approver-app` may depend on
 //!   `munio-approver`.
+//! - `munio-app` is mode-neutral application orchestration isolated from management stores
+//!   (`munio-store-*`), `munio-trust-anchor`, delivery surfaces (`munio`, `munio-cli`,
+//!   `munio-api`), and non-dev external third-party crates.
 //! - `xtask` and workspace product crates are mutually isolated.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -21,7 +24,9 @@ const HOST_LINUX_CRATE: &str = "munio-host-linux";
 const MANAGEMENT_STORE_CRATES: [&str; 2] = [STORE_LOCAL_CRATE, "munio-store-pg"];
 const APPROVER_APP_CRATE: &str = "munio-approver-app";
 const APPROVER_LIB_CRATE: &str = "munio-approver";
-const MANAGEMENT_SURFACE_CRATES: [&str; 4] = ["munio", "munio-cli", "munio-app", "munio-api"];
+const APP_CRATE: &str = "munio-app";
+const APP_FORBIDDEN_SURFACE_CRATES: [&str; 3] = ["munio", "munio-cli", "munio-api"];
+const MANAGEMENT_SURFACE_CRATES: [&str; 4] = ["munio", "munio-cli", APP_CRATE, "munio-api"];
 const XTASK_CRATE: &str = "xtask";
 const TEST_SUPPORT_CRATE: &str = "munio-test-support";
 
@@ -32,10 +37,8 @@ const TEST_SUPPORT_CRATE: &str = "munio-test-support";
 /// reservations fail closed under [`validate_firewall_crate_names`]:
 /// - `munio-store-pg`: PostgreSQL management-plane store (must remain isolated from
 ///   `munio-trust-anchor`).
-/// - `munio-app`: management-plane application orchestration crate (must never reach approver
-///   crates).
 /// - `munio-api`: management-plane HTTP/gRPC API surface crate (must never reach approver crates).
-const RESERVED_PLANNED_CRATES: [&str; 3] = ["munio-store-pg", "munio-app", "munio-api"];
+const RESERVED_PLANNED_CRATES: [&str; 2] = ["munio-store-pg", "munio-api"];
 
 /// Pure foundation crates permitted in `xtask`'s resolved workspace closure for offline hashing
 /// and contract validation (no custody, store, anchor, approver, or runtime surfaces).
@@ -873,6 +876,31 @@ fn validate_dependency_firewalls_graph(
         validate_admitted_os_ffi_package_edges(pkg, allowed_rustix)?;
     }
 
+    // 5. Mode-neutral application orchestration isolation (`munio-app`):
+    //    - Must never depend on management stores (`munio-store-*`), `munio-trust-anchor`, or
+    //      delivery surfaces (`munio`, `munio-cli`, `munio-api`), directly or transitively.
+    //    - Must carry zero non-dev third-party crates so orchestration remains pure workspace Rust
+    //      wired strictly through port traits.
+    if let Some(&app_id) = name_to_id.get(APP_CRATE) {
+        let closure = resolved_workspace_closure(app_id, graph, &all_id_to_name, &all_id_to_pkg)?;
+        if closure.iter().any(|&dep| is_management_store_crate(dep)) {
+            return Err("firewall-app-depends-on-store".to_owned());
+        }
+        if closure.contains(TRUST_ANCHOR_CRATE) {
+            return Err("firewall-app-depends-on-trust-anchor".to_owned());
+        }
+        if closure
+            .iter()
+            .any(|&dep| APP_FORBIDDEN_SURFACE_CRATES.contains(&dep))
+        {
+            return Err("firewall-app-depends-on-surface".to_owned());
+        }
+        let external_closure =
+            non_dev_external_closure(app_id, graph, &all_id_to_name, &all_id_to_pkg)?;
+        if !external_closure.is_empty() {
+            return Err("firewall-app-disallowed-external-dep".to_owned());
+        }
+    }
     validate_restricted_anchor_features(graph)?;
 
     Ok(())
@@ -1019,7 +1047,14 @@ mod tests {
                         ("munio-test-support", Some("dev")),
                     ],
                 ),
-                ("munio-cli", &[("munio-contracts", None)]),
+                (
+                    "munio-app",
+                    &[("munio-contracts", None), ("munio-kernel", None)],
+                ),
+                (
+                    "munio-cli",
+                    &[("munio-contracts", None), ("munio-app", None)],
+                ),
                 ("munio", &[("munio-cli", None)]),
                 ("munio-host-linux", &[("munio-contracts", None)]),
                 ("xtask", &[]),
@@ -1068,7 +1103,8 @@ mod tests {
                         "munio-test-support",
                     ],
                 ),
-                ("munio-cli", &["munio-contracts"]),
+                ("munio-app", &["munio-contracts", "munio-kernel"]),
+                ("munio-cli", &["munio-contracts", "munio-app"]),
                 ("munio", &["munio-cli"]),
                 ("munio-host-linux", &["munio-contracts"]),
                 ("xtask", &[]),
@@ -1097,6 +1133,7 @@ mod tests {
             "munio-approver-verify",
             "munio-approver",
             "munio-approver-app",
+            "munio-app",
             "munio-cli",
             "munio",
             "munio-host-linux",
@@ -3129,5 +3166,110 @@ mod tests {
             ],
         );
         assert_eq!(validate_graph_only(&dev_only_colink_ok), Ok(()));
+    }
+
+    #[test]
+    fn munio_app_isolation_firewalls_reject_stores_anchor_surfaces_and_external_deps() {
+        let app_clean = make_metadata(
+            &[
+                ("munio-contracts", &[]),
+                ("munio-kernel", &[("munio-contracts", None)]),
+                ("munio-test-support", &[]),
+                (
+                    "munio-app",
+                    &[
+                        ("munio-contracts", None),
+                        ("munio-kernel", None),
+                        ("munio-test-support", Some("dev")),
+                    ],
+                ),
+            ],
+            &[
+                ("munio-contracts", &[]),
+                ("munio-kernel", &["munio-contracts"]),
+                ("munio-test-support", &[]),
+                (
+                    "munio-app",
+                    &["munio-contracts", "munio-kernel", "munio-test-support"],
+                ),
+            ],
+        );
+        assert_eq!(validate_graph_only(&app_clean), Ok(()));
+
+        let app_store_local = make_metadata(
+            &[
+                ("munio-store-local", &[]),
+                ("munio-app", &[("munio-store-local", None)]),
+            ],
+            &[
+                ("munio-store-local", &[]),
+                ("munio-app", &["munio-store-local"]),
+            ],
+        );
+        assert_eq!(
+            validate_graph_only(&app_store_local),
+            Err("firewall-app-depends-on-store".to_owned())
+        );
+
+        let app_store_pg_transitive = make_metadata(
+            &[
+                ("munio-store-pg", &[]),
+                ("munio-helper", &[("munio-store-pg", None)]),
+                ("munio-app", &[("munio-helper", None)]),
+            ],
+            &[
+                ("munio-store-pg", &[]),
+                ("munio-helper", &["munio-store-pg"]),
+                ("munio-app", &["munio-helper"]),
+            ],
+        );
+        assert_eq!(
+            validate_graph_only(&app_store_pg_transitive),
+            Err("firewall-app-depends-on-store".to_owned())
+        );
+
+        let app_trust_anchor = make_metadata(
+            &[
+                ("munio-trust-anchor", &[]),
+                ("munio-app", &[("munio-trust-anchor", None)]),
+            ],
+            &[
+                ("munio-trust-anchor", &[]),
+                ("munio-app", &["munio-trust-anchor"]),
+            ],
+        );
+        assert_eq!(
+            validate_graph_only(&app_trust_anchor),
+            Err("firewall-app-depends-on-trust-anchor".to_owned())
+        );
+
+        for surface in APP_FORBIDDEN_SURFACE_CRATES {
+            let app_surface = make_metadata(
+                &[(surface, &[]), ("munio-app", &[(surface, None)])],
+                &[(surface, &[]), ("munio-app", &[surface])],
+            );
+            assert_eq!(
+                validate_graph_only(&app_surface),
+                Err("firewall-app-depends-on-surface".to_owned())
+            );
+        }
+
+        let app_external = concat!(
+            "{\"workspace_root\":\"/repo\",",
+            "\"workspace_members\":[\"munio-app#0.1.0\"],",
+            "\"packages\":[",
+            "{\"id\":\"munio-app#0.1.0\",\"name\":\"munio-app\",\"source\":null,\"features\":{},",
+            "\"dependencies\":[{\"name\":\"serde\",\"kind\":null,\"features\":[],\"uses_default_features\":true,\"optional\":false}]},",
+            "{\"id\":\"serde#1.0.0\",\"name\":\"serde\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"features\":{},\"dependencies\":[]}",
+            "],",
+            "\"resolve\":{\"nodes\":[",
+            "{\"id\":\"munio-app#0.1.0\",\"dependencies\":[\"serde#1.0.0\"],\"features\":[]},",
+            "{\"id\":\"serde#1.0.0\",\"dependencies\":[],\"features\":[]}",
+            "]}}"
+        );
+        assert_eq!(
+            validate_graph_only(app_external),
+            Err("firewall-app-disallowed-external-dep".to_owned())
+        );
     }
 }

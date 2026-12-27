@@ -114,6 +114,13 @@ missing_input_result = "blocked"
 owner = "lead"
 decision = "ADR-0006"
 paths = [
+    "crates/munio-app/src/bundle.rs",
+    "crates/munio-app/src/capability.rs",
+    "crates/munio-app/src/error.rs",
+    "crates/munio-app/src/evidence.rs",
+    "crates/munio-app/src/plan.rs",
+    "crates/munio-app/src/protection.rs",
+    "crates/munio-app/src/trust.rs",
     "crates/munio-approver-app/src/args.rs",
     "crates/munio-approver-app/src/commands.rs",
     "crates/munio-approver-app/src/lib.rs",

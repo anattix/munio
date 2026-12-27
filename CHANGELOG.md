@@ -28,6 +28,19 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
 - **Linux privileged host adapter backend and local IPC transport (`munio-host-linux`, `xtask`, `ci/gates.toml`, `governance/exceptions.toml`, `supply-chain/config.toml`):**
   - Added the `#![forbid(unsafe_code)]` `munio-host-linux` crate implementing `munio_host::HostStepBackend` for all seven typed host actions (`InspectFacts`, `ManageFile`, `ApplyPolicySetting`, `ManageService`, `ManagePackage`, `ScheduleReboot`, and `VerifyPostcondition`), fail-closed Linux path/mode/identifier/sysctl confinement (supporting dot- and slash-separated `sysctl(8)` encodings), deterministic Linux `os-release` (`/etc/os-release` with `/usr/lib/os-release` fallback), `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`, `/proc/sys/kernel/random/boot_id`, `/sys/class/net`, and security-posture evidence parsers, monotonic deadline-bounded Unix domain socket IPC and `SO_PEERCRED` peer-identity validation, and target-gated Linux OS adapters using safe `rustix` (`O_PATH | O_NOFOLLOW` leaf verification, `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` and `ENOSYS`/`EPERM` fallback to dirfd-anchored `O_NOFOLLOW` `openat`, trusted ancestor-walk directory authority checks, sysroot-confined fact and sysfs symlink traversal, owner-only `0600` staged creation with POSIX access ACL clearing and `fchown`-before-`fchmod` ordering, live atomic `EnsurePresent` via a `LinuxContentSource` seam with `linux-managed-file-too-large` bounded replacement, confined `EnsureAbsent` removal with post-mutation durability failure evidence preservation, live `InspectFacts` / `FileDigest` / `BootGeneration`, and explicit fail-closed errors for unattached service, package, policy, and reboot runners).
   - Added four bounded Kani proofs covering Linux managed-root confinement, `/proc/sys` sysctl path mapping, file mode bit restrictions, and IPC timeout/`SO_PEERCRED` bounds, and extended `xtask` dependency firewalls to isolate `munio-host-linux` from management-plane surfaces, trust-anchor, and management stores while enforcing per-crate `rustix` feature ceilings.
+- **Mode-neutral application orchestration crate (`munio-app`, `xtask`, `ci/gates.toml`):**
+  - Added the pure-Rust, zero-external-dependency `munio-app` crate providing mode-neutral
+    application use cases wired strictly through `munio-contracts` ports: deterministic plan
+    orchestration and authorization gating, portable `MNB-1` bundle export/verify/verify-before-commit
+    import and round-trip checking, anchor-first two-phase trust-floor advancement with read-back
+    verification, canonical Evidence `0.2` verification and OCSF `1.10.0` projection,
+    support-profile capability inspection, and fail-closed `MNE-3` protected-origin enforcement
+    gates.
+  - Registered all seven `munio-app` decision modules in `ci/gates.toml` (`>= 95%` per-file line
+    coverage and `0` surviving mutants) and enforced workspace dependency firewalls in `xtask`
+    isolating `munio-app` from management stores (`munio-store-*`), `munio-trust-anchor`,
+    delivery surfaces (`munio`, `munio-cli`, `munio-api`), approver crates, and third-party
+    non-dev crates.
 - **Workflow hygiene and repository ruleset policy enforcement (`xtask`, `.github/workflows/ci.yml`, `.github/rulesets/branches.json`, `.github/rulesets/tags.json`):**
   - Enforced a closed admitted-workflow table (`ci.yml`, `pr-metadata.yml`, `scheduled.yml`) with
     per-workflow trigger allowlists, unconditional trigger denylists (`pull_request_target`,
