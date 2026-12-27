@@ -180,7 +180,7 @@ module in `munio-kernel`:
   (`L4`/`L5`/`L6`), zero external registry dependencies, and zero custody or signing-ceremony
   dependencies (`munio-custody`, `munio-approver`).
 - **Standard Library Boundary:** `munio-policy` uses `std` for host-side collections, compiler
-  diagnostics, and deterministic OSCAL `1.2.0` / Evidence `0.2` export while delegating pure,
+  diagnostics, and deterministic OSCAL `1.2.3` / Evidence `0.2` export while delegating pure,
   `#![no_std]` scope merge and `CompiledPlan` normalization directly to `munio-kernel::merge` and
   `munio-kernel::planner`.
 - **Trusted Verifier-Port Composition Contract:** Cryptographic verification ports for

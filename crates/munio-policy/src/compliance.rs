@@ -22,7 +22,7 @@ use munio_evidence::verifier::{EvidenceProfile, MAX_SIGNATURE_VALUE_BYTES};
 use crate::error::PolicyError;
 
 /// OSCAL specification version emitted by [`export_oscal_1_2_assessment_results`].
-pub const OSCAL_VERSION: &str = "1.2.0";
+pub const OSCAL_VERSION: &str = "1.2.3";
 
 /// Namespace URI for Munio-specific OSCAL `props` entries.
 pub const MUNIO_OSCAL_NS: &str = "https://anattix.github.io/munio/ns/oscal";
@@ -805,7 +805,7 @@ impl AdmittedCompliancePack {
 /// Admit a compliance pack against the catalog, its cryptographically verified
 /// [`DistributionRightsRecord`], and direct inspection of `pack_controls` under the ID-only
 /// third-party prose guard, returning a sealed [`AdmittedCompliancePack`] token bound to the
-/// inspected control manifest and required by the Evidence `0.2` and OSCAL `1.2.0` exporters.
+/// inspected control manifest and required by the Evidence `0.2` and OSCAL `1.2.3` exporters.
 ///
 /// # Errors
 ///
@@ -1000,7 +1000,7 @@ pub fn admit_compliance_pack_with_revocation(
     Ok(admitted)
 }
 
-/// Maximum number of compliance checks admitted in a single bounded OSCAL `1.2.0` export bundle.
+/// Maximum number of compliance checks admitted in a single bounded OSCAL `1.2.3` export bundle.
 ///
 /// In addition to this per-bundle check count cap, [`export_oscal_1_2_assessment_results`]
 /// enforces aggregate MCJ-1 canonicalization budgets ([`MCJ1_MAX_NODES`] JSON nodes and
@@ -1011,7 +1011,7 @@ pub fn admit_compliance_pack_with_revocation(
 pub const MAX_OSCAL_EXPORT_CHECKS: usize = 512;
 
 /// Maximum number of control mappings admitted on a single [`ComplianceCheckInput`] during
-/// Evidence `0.2` projection or OSCAL `1.2.0` export.
+/// Evidence `0.2` projection or OSCAL `1.2.3` export.
 pub const MAX_MAPPINGS_PER_CHECK: usize = 32;
 
 /// Permitted neutral wording template for compliance statements.
@@ -3083,8 +3083,28 @@ fn parse_and_canonicalize_rfc3339_utc(raw: &str) -> Option<((u64, u32), String)>
     Some((instant, canonical))
 }
 
+/// Verify that a normalized UTC calendar date falls within the domain accepted by the released
+/// NIST OSCAL `1.2.3` `DateTimeWithTimezoneDatatype` schema regex.
+///
+/// The published OSCAL `1.2.3` regex restricts four-digit years to `1900..=2999` and, because of
+/// an unparenthesized alternation in its leap-day branch
+/// (`(19|2[0-9](0[48]|[2468][048]|[13579][26]))-02-29`), rejects every four-digit `19xx-02-29`
+/// date while accepting Gregorian leap days from `2000-02-29` through `2996-02-29`.
+fn is_valid_oscal_utc_date(year: u32, month: u32, day: u32) -> bool {
+    year <= 2999 && !(year < 2000 && month == 2 && day == 29)
+}
+
+/// Parse and canonicalize an RFC 3339 timestamp to UTC (`...Z`), additionally rejecting normalized
+/// UTC dates outside the released NIST OSCAL `1.2.3` `DateTimeWithTimezoneDatatype` domain.
+fn parse_and_canonicalize_oscal_rfc3339_utc(raw: &str) -> Option<((u64, u32), String)> {
+    let (instant, canonical) = parse_and_canonicalize_rfc3339_utc(raw)?;
+    let days = i64::try_from(instant.0 / 86_400).ok()?;
+    let (year, month, day) = civil_from_unix_days(days)?;
+    is_valid_oscal_utc_date(year, month, day).then_some((instant, canonical))
+}
+
 /// Validate a canonical lowercase RFC 4122 version 4 or version 5 UUID as required by NIST OSCAL
-/// `1.2.0` (`^[0-9a-f]{8}-[0-9a-f]{4}-[45][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`).
+/// `1.2.3` (`^[0-9a-f]{8}-[0-9a-f]{4}-[45][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`).
 #[must_use]
 pub fn is_valid_oscal_uuid(raw: &str) -> bool {
     let b = raw.as_bytes();
@@ -3131,14 +3151,14 @@ fn format_uuid_bytes(bytes: &[u8; 16]) -> String {
     out
 }
 
-/// Deterministically derive a NIST OSCAL `1.2.0`-compatible v5-shaped UUID from domain-separated
+/// Deterministically derive a NIST OSCAL `1.2.3`-compatible v5-shaped UUID from domain-separated
 /// SHA-256 (`DOMAIN_POLICY_OSCAL_UUID_SHA256`).
 ///
-/// The NIST OSCAL `1.2.0` UUID schema regex strictly requires version nibble `[45]` and RFC 4122
+/// The NIST OSCAL `1.2.3` UUID schema regex strictly requires version nibble `[45]` and RFC 4122
 /// variant `[89ab]`. Rather than introducing legacy SHA-1 (RFC 4122 / RFC 9562 name-based UUIDv5),
 /// Munio truncates a domain-separated SHA-256 digest and explicitly sets version nibble `0x50` and
 /// variant `0x80`. Callers must treat derived identifiers as Munio-scoped deterministic OSCAL
-/// `1.2.0` UUIDs, NOT standard RFC 9562 SHA-1 UUIDv5 values.
+/// `1.2.3` UUIDs, NOT standard RFC 9562 SHA-1 UUIDv5 values.
 fn derive_oscal_uuid(kind: &str, parts: &[&str]) -> Result<String, PolicyError> {
     let mut payload = Vec::new();
     let kind_len = u64::try_from(kind.len())
@@ -3157,7 +3177,7 @@ fn derive_oscal_uuid(kind: &str, parts: &[&str]) -> Result<String, PolicyError> 
     let mut uuid = [0_u8; 16];
     uuid.copy_from_slice(&digest.as_bytes()[..16]);
     // Intentionally set version nibble `0x50` and RFC 4122 variant `0x80` on disjoint masked
-    // nibbles to satisfy the NIST OSCAL 1.2.0 UUID pattern (`[45]`) using SHA-256 rather than
+    // nibbles to satisfy the NIST OSCAL 1.2.3 UUID pattern (`[45]`) using SHA-256 rather than
     // legacy SHA-1; this is NOT an RFC 9562 / RFC 4122 SHA-1 name-based UUIDv5.
     uuid[6] = 0x50 + (uuid[6] & 0x0f);
     uuid[8] = 0x80 + (uuid[8] & 0x3f);
@@ -3581,7 +3601,7 @@ pub fn project_evidence_02_compliance_assessment(
     })
 }
 
-/// Deterministic OSCAL `1.2.0` assessment-results export bundle with its companion
+/// Deterministic OSCAL `1.2.3` assessment-results export bundle with its companion
 /// `assessment-plan` document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OscalExportBundle {
@@ -3758,7 +3778,7 @@ fn compute_export_content_digest_hex(
     .to_hex())
 }
 
-/// Export compliance check results into a deterministic, schema-valid NIST OSCAL `1.2.0`
+/// Export compliance check results into a deterministic, schema-valid NIST OSCAL `1.2.3`
 /// `assessment-results` canonical JSON document paired with its companion `assessment-plan`
 /// document.
 ///
@@ -3775,7 +3795,7 @@ fn compute_export_content_digest_hex(
 /// [`PolicyError::BoundExceeded`]).
 ///
 /// Document, result, observation, finding, and back-matter resource UUIDs are deterministically
-/// derived from domain-separated SHA-256 (`DOMAIN_POLICY_OSCAL_UUID_SHA256`) with OSCAL `1.2.0`
+/// derived from domain-separated SHA-256 (`DOMAIN_POLICY_OSCAL_UUID_SHA256`) with OSCAL `1.2.3`
 /// v5-shaped version/variant bits (not legacy RFC 4122 SHA-1 UUIDv5) over `export_id`,
 /// `tenant_id`, and canonical content digests so identical inputs remain reproducible while any
 /// content mutation under a reused `export_id` yields fresh OSCAL UUIDs (preventing silent
@@ -3784,22 +3804,22 @@ fn compute_export_content_digest_hex(
 /// remain stable per `(tenant_id, asset_id)`.
 ///
 /// Internal referential integrity is self-contained and schema-conformant against official NIST
-/// OSCAL `1.2.0` JSON schemas:
+/// OSCAL `1.2.3` JSON schemas:
 /// - `assessment-results.import-ap.href` resolves to a `back-matter.resources` entry pointing to
 ///   `assessment-plan.json` with a standard SHA-256 hash of `assessment_plan_canonical_json`,
 /// - every `finding.target.target-id` resolves to a unique `part.id` declared in
 ///   `local-definitions.objectives-and-methods`,
 /// - every `observation.subjects[].subject-uuid` resolves to an entry declared in
 ///   `result.local-definitions.inventory-items`, and
-/// - every `finding` links to its observation via `finding.links` (`rel = "related-observation"`,
-///   `href = "#<observation-uuid>"`) and a namespaced `related-observation-uuid` property rather
-///   than `finding.related-observations` (which is uninstantiable under the published NIST OSCAL
-///   `1.2.0` JSON schema due to an upstream missing-`properties` schema defect).
+/// - every `finding` links to its observation via standard NIST OSCAL `1.2.3`
+///   `finding.related-observations[].observation-uuid`.
 ///
 /// # Errors
 ///
 /// Returns [`PolicyError`] if `export_id` is not a valid RFC 4122 v4/v5 UUID, `tenant_id` is nil,
-/// timestamps are not strict RFC 3339 (non-negative UTC epoch, rejecting `-00:00`),
+/// timestamps are not strict RFC 3339 (non-negative UTC epoch, rejecting `-00:00`) or normalize to
+/// a UTC calendar date outside the released NIST OSCAL `1.2.3` `DateTimeWithTimezoneDatatype`
+/// domain (`1970..=2999`, excluding `19xx-02-29`),
 /// `generated_at_rfc3339` exceeds `now_epoch_seconds + MAX_EVIDENCE_CLOCK_SKEW_SECS`, any check's
 /// `collected_at_rfc3339` is later than `generated_at_rfc3339`, `checks` is empty or exceeds
 /// [`MAX_OSCAL_EXPORT_CHECKS`], any check's `mappings` is empty, contains duplicates, or exceeds
@@ -3830,7 +3850,7 @@ pub fn export_oscal_1_2_assessment_results(
         });
     }
     let Some((generated_instant, generated_at_canonical)) =
-        parse_and_canonicalize_rfc3339_utc(generated_at_rfc3339)
+        parse_and_canonicalize_oscal_rfc3339_utc(generated_at_rfc3339)
     else {
         return Err(PolicyError::InvalidIdentifier {
             field: "generated_at_rfc3339",
@@ -3935,7 +3955,7 @@ pub fn export_oscal_1_2_assessment_results(
             )));
         }
         let Some((collected_instant, collected_at_canonical)) =
-            parse_and_canonicalize_rfc3339_utc(&chk.collected_at_rfc3339)
+            parse_and_canonicalize_oscal_rfc3339_utc(&chk.collected_at_rfc3339)
         else {
             return Err(PolicyError::InvalidIdentifier {
                 field: "collected_at_rfc3339",
@@ -4138,12 +4158,8 @@ pub fn export_oscal_1_2_assessment_results(
         target.insert("target-id".to_owned(), JsonValue::String(objective_id));
         target.insert("status".to_owned(), JsonValue::Object(status_obj));
 
-        let mut obs_link = BTreeMap::new();
-        obs_link.insert("href".to_owned(), JsonValue::String(format!("#{obs_uuid}")));
-        obs_link.insert(
-            "rel".to_owned(),
-            JsonValue::String("related-observation".to_owned()),
-        );
+        let mut related_obs = BTreeMap::new();
+        related_obs.insert("observation-uuid".to_owned(), JsonValue::String(obs_uuid));
 
         let mut finding = BTreeMap::new();
         finding.insert("uuid".to_owned(), JsonValue::String(finding_uuid));
@@ -4163,8 +4179,8 @@ pub fn export_oscal_1_2_assessment_results(
         );
         finding.insert("target".to_owned(), JsonValue::Object(target));
         finding.insert(
-            "links".to_owned(),
-            JsonValue::Array(vec![JsonValue::Object(obs_link)]),
+            "related-observations".to_owned(),
+            JsonValue::Array(vec![JsonValue::Object(related_obs)]),
         );
         finding.insert(
             "props".to_owned(),
@@ -4175,7 +4191,6 @@ pub fn export_oscal_1_2_assessment_results(
                     "evaluation-status",
                     chk.status.evaluation_detail().to_owned(),
                 ),
-                oscal_prop("related-observation-uuid", obs_uuid),
             ]),
         );
         findings.push(JsonValue::Object(finding));
@@ -4308,7 +4323,7 @@ pub fn export_oscal_1_2_assessment_results(
         &[export_id, tenant_id.as_str(), &export_content_digest_hex],
     )?;
 
-    // Build companion NIST OSCAL 1.2.0 `assessment-plan` document referenced by `import-ap`.
+    // Build companion NIST OSCAL 1.2.3 `assessment-plan` document referenced by `import-ap`.
     let ap_uuid = derive_oscal_uuid(
         "assessment-plan",
         &[export_id, tenant_id.as_str(), &export_content_digest_hex],
@@ -4541,7 +4556,7 @@ pub fn export_oscal_1_2_assessment_results(
     ap_resource.insert(
         "description".to_owned(),
         JsonValue::String(format!(
-            "Companion NIST OSCAL 1.2.0 assessment-plan ({ap_uuid}) for tenant {} export {export_id}.",
+            "Companion NIST OSCAL 1.2.3 assessment-plan ({ap_uuid}) for tenant {} export {export_id}.",
             tenant_id.as_str()
         )),
     );
@@ -5090,7 +5105,7 @@ mod tests {
         Ok(by_name)
     }
 
-    /// Self-contained structural and referential-integrity validator enforcing NIST OSCAL 1.2.0
+    /// Self-contained structural and referential-integrity validator enforcing NIST OSCAL 1.2.3
     /// `assessment-results` and companion `assessment-plan` schema constraints.
     fn assert_valid_oscal_1_2_bundle(
         bundle: &OscalExportBundle,
@@ -5268,10 +5283,7 @@ mod tests {
                 return Err("finding entry must be an object".into());
             };
             assert!(!finding.contains_key("pack-id"));
-            assert!(
-                !finding.contains_key("related-observations"),
-                "finding must omit broken NIST 1.2.0 related-observations field"
-            );
+            assert!(!finding.contains_key("links"));
             assert!(is_valid_oscal_uuid(require_json_str(finding, "uuid")?));
             assert!(!require_json_str(finding, "title")?.is_empty());
             assert!(!require_json_str(finding, "description")?.is_empty());
@@ -5291,36 +5303,24 @@ mod tests {
             let state = require_json_str(status, "state")?;
             assert!(
                 matches!(state, "satisfied" | "not-satisfied"),
-                "OSCAL 1.2.0 status.state must be satisfied or not-satisfied, got `{state}`"
+                "OSCAL 1.2.3 status.state must be satisfied or not-satisfied, got `{state}`"
             );
             let reason = require_json_str(status, "reason")?;
             assert!(matches!(reason, "pass" | "fail" | "other"));
 
-            let links = require_json_arr(finding, "links")?;
-            assert_eq!(links.len(), 1);
-            let JsonValue::Object(link0) = &links[0] else {
-                return Err("finding link entry must be an object".into());
+            let related_observations = require_json_arr(finding, "related-observations")?;
+            assert_eq!(related_observations.len(), 1);
+            let JsonValue::Object(rel0) = &related_observations[0] else {
+                return Err("finding related-observations entry must be an object".into());
             };
-            assert_eq!(require_json_str(link0, "rel")?, "related-observation");
-            let link_href = require_json_str(link0, "href")?;
-            let Some(linked_uuid) = link_href.strip_prefix('#') else {
-                return Err("finding link href must reference an observation UUID fragment".into());
-            };
+            assert_eq!(rel0.len(), 1);
+            let linked_uuid = require_json_str(rel0, "observation-uuid")?;
             assert!(obs_uuids.contains(linked_uuid));
 
-            let f_props = validate_oscal_props(
+            validate_oscal_props(
                 require_json_arr(finding, "props")?,
-                &[
-                    "pack-id",
-                    "record-id",
-                    "evaluation-status",
-                    "related-observation-uuid",
-                ],
+                &["pack-id", "record-id", "evaluation-status"],
             )?;
-            assert_eq!(
-                f_props.get("related-observation-uuid").map(String::as_str),
-                Some(linked_uuid)
-            );
         }
 
         // Verify assessment-results back-matter resource resolves import-ap and pins the SHA-256
@@ -6418,7 +6418,7 @@ mod tests {
             assert!(
                 bundle
                     .canonical_json
-                    .contains("\"oscal-version\":\"1.2.0\"")
+                    .contains("\"oscal-version\":\"1.2.3\"")
             );
             let expected_digest = try_sha256_domain(
                 DOMAIN_POLICY_COMPLIANCE_EXPORT_SHA256_TAG,
@@ -7645,7 +7645,7 @@ mod tests {
         };
 
         // Export at exact expiry (TEST_EXPIRY_EPOCH) and after expiry fails closed on both
-        // Evidence 0.2 projection and OSCAL 1.2.0 export.
+        // Evidence 0.2 projection and OSCAL 1.2.3 export.
         for expired_now in [TEST_EXPIRY_EPOCH, TEST_EXPIRY_EPOCH + 1] {
             assert!(matches!(
                 project_evidence_02_compliance_assessment(
@@ -8304,7 +8304,7 @@ mod tests {
             nist_b.inspected_control_manifest_digest()
         );
 
-        // Both Evidence 0.2 and OSCAL 1.2.0 reject uninspected control_id even under an admitted framework.
+        // Both Evidence 0.2 and OSCAL 1.2.3 reject uninspected control_id even under an admitted framework.
         let uninspected_check = ComplianceCheckInput {
             record_id: "rec-uninspected-01".to_owned(),
             tenant_id: tenant_a(),
@@ -8641,7 +8641,7 @@ mod tests {
             })
         ));
 
-        // Both Evidence 0.2 and OSCAL 1.2.0 reject cross-tenant primary AND crosswalk packs.
+        // Both Evidence 0.2 and OSCAL 1.2.3 reject cross-tenant primary AND crosswalk packs.
         let hds_shared = admitted_pack("hds-referentiel", "rights-hds-shared")?;
         assert_eq!(hds_shared.tenant_id(), None);
         assert!(hds_shared.verify_tenant(&tenant_a()).is_ok());
@@ -8793,7 +8793,7 @@ mod tests {
         ));
 
         // Control mappings are canonically sorted (permutation-invariant) and duplicates fail
-        // closed in both Evidence 0.2 projection and OSCAL 1.2.0 export.
+        // closed in both Evidence 0.2 projection and OSCAL 1.2.3 export.
         let hds_multi = admitted_pack("hds-referentiel", "rights-hds-perm")?;
         let anssi_multi = admitted_pack("anssi-guides", "rights-anssi-perm")?;
         let mapping_hds = ControlMapping {
@@ -9156,7 +9156,7 @@ mod tests {
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
 
-        // Temporal consistency & clock-skew bounds in Evidence 0.2 and OSCAL 1.2.0 exports.
+        // Temporal consistency & clock-skew bounds in Evidence 0.2 and OSCAL 1.2.3 exports.
         let Some((collected_epoch, collected_nanos)) =
             parse_rfc3339_utc_instant("2026-12-14T10:00:00Z")
         else {
@@ -9500,7 +9500,7 @@ mod tests {
             .is_ok()
         );
 
-        // Revoking primary rights record blocks claims, Evidence 0.2, and OSCAL 1.2.0.
+        // Revoking primary rights record blocks claims, Evidence 0.2, and OSCAL 1.2.3.
         let primary_revoked = DenyListRevocationChecker {
             revoked_records: ["rights-hds-rev-check".to_owned()].into_iter().collect(),
             revoked_reviewers: BTreeSet::new(),
@@ -9540,7 +9540,7 @@ mod tests {
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
 
-        // Revoking crosswalk pack blocks both Evidence 0.2 and OSCAL 1.2.0 exports even when
+        // Revoking crosswalk pack blocks both Evidence 0.2 and OSCAL 1.2.3 exports even when
         // primary pack remains valid.
         let crosswalk_revoked = DenyListRevocationChecker {
             revoked_records: ["rights-anssi-rev-check".to_owned()].into_iter().collect(),
@@ -9569,7 +9569,7 @@ mod tests {
             Err(PolicyError::ComplianceAdmissionDenied(_))
         ));
 
-        // Withdrawing reviewer authority blocks claims, Evidence 0.2, and OSCAL 1.2.0 exports.
+        // Withdrawing reviewer authority blocks claims, Evidence 0.2, and OSCAL 1.2.3 exports.
         let reviewer_revoked = DenyListRevocationChecker {
             revoked_records: BTreeSet::new(),
             revoked_reviewers: [rev.as_str().to_owned()].into_iter().collect(),
@@ -9710,7 +9710,7 @@ mod tests {
         );
 
         // Sub-second skew overflow (+1ns past MAX_EVIDENCE_CLOCK_SKEW_SECS) fails closed in both
-        // Evidence 0.2 projection and OSCAL 1.2.0 export, whereas .000000000 at exact skew passes.
+        // Evidence 0.2 projection and OSCAL 1.2.3 export, whereas .000000000 at exact skew passes.
         let exact_skew_now = base_secs - MAX_EVIDENCE_CLOCK_SKEW_SECS;
         let check_exact_zero = make_check("2026-12-14T10:00:00.000000000Z");
         let check_plus_1ns = make_check("2026-12-14T10:00:00.000000001Z");

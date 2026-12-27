@@ -15,6 +15,12 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   retention/anchor-continuity obligations.
 
 ### Added
+- **Pinned NIST OSCAL 1.2.3 released-schema conformance harness (`munio-policy`):**
+  - Vendored the verbatim released NIST OSCAL `v1.2.3` Draft-07 JSON Schemas (`assessment-results`
+    and `assessment-plan`) with pinned SHA-256 provenance metadata under
+    `crates/munio-policy/tests/fixtures/`, and added `crates/munio-policy/tests/oscal_conformance.rs`
+    with a zero-dependency fail-closed Draft-07 schema validator validating multi-status,
+    single-check, and calendar-boundary OSCAL exports plus negative schema-rejection tests.
 - **Frozen wire-format known-answer test vectors (`munio-approver-verify`):**
   - Added independently derived canonical MCJ-1 JSON, big-endian `u32` length-prefixed binary
     preimage, and SHA-256 / SHA-512 known-answer test vectors in
@@ -64,6 +70,13 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     exception scope coverage in `cargo xtask policy-check`.
 
 ### Changed
+- **NIST OSCAL 1.2.3 export upgrade and calendar-boundary enforcement (`munio-policy`, `docs/decisions/0001-topology.md`):**
+  - Upgraded `OSCAL_VERSION` from `"1.2.0"` to `"1.2.3"`, switched finding-to-observation linkage
+    to the standard NIST OSCAL `1.2.3` `finding.related-observations` array
+    (`[{"observation-uuid": ...}]`), and enforced the released NIST OSCAL `1.2.3`
+    `DateTimeWithTimezoneDatatype` UTC calendar domain (`1970..=2999`, rejecting `19xx-02-29` and
+    years `>= 3000` after RFC 3339 offset normalization) on `generated_at_rfc3339` and
+    `collected_at_rfc3339` in `export_oscal_1_2_assessment_results`.
 - **Bounded orphan reclamation, Apple `O_EXEC` ABI verification, and shared verified-dir quarantine core (`munio-store-local`):**
   - Enforced cumulative pass (`RECLAIM_MAX_PASSES = 64`) and visited-entry (`RECLAIM_MAX_VISITED_ENTRIES = 262_144`) budgets in `reclaim_orphan_entries_batched`, returning a non-fatal bounded `ReclaimOutcome { reclaimed, completed }` (with confirmed `(batch_size + 1)`-th orphan lookahead and durable directory sync whenever `reclaimed > 0`) so valid stores with large persistent directories open cleanly while deferring any remaining cleanup to subsequent opens.
   - Added an Apple-gated test independently cross-checking `APPLE_O_EXEC_FLAG` and ancestor-walk flags against `libc::O_EXEC` and `libc::O_SEARCH` (`libc 0.2.191`).
@@ -224,6 +237,8 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   the repository.
 
 ### Removed
+- Removed the obsolete OSCAL `1.2.0` `finding.links` / `related-observation-uuid` linkage
+  workaround from `munio-policy` now that NIST OSCAL `1.2.3` fixes `finding.related-observations`.
 - Removed the unused pre-release `TenantContextBinding` enum from `munio-contracts::ids`
   (`ContextGucStatement` in `munio-contracts::tenancy` is the sole transaction-local context
   binding contract).
@@ -740,7 +755,7 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   authorities against concurrent publication, Evidence `0.2` projections with
   distinct domain-separated SHA-256 tags across check content, export content, and OSCAL documents
   plus nanosecond-normalized canonical UTC RFC 3339 timestamps, and deterministic NIST OSCAL
-  `1.2.0` `assessment-results` export using content-bound deterministic v5-shaped SHA-256-derived
+  `1.2.3` `assessment-results` export using content-bound deterministic v5-shaped SHA-256-derived
   UUIDs (distinct from RFC 9562/4122 SHA-1 UUIDv5); plus the reference `munio-crypto` verifier
   adapter (`munio_policy::crypto_adapter::PolicyCryptoVerifier`) wiring all seven caller-supplied
   verifier ports onto canonical digest recomputation and policy-bound co-signature verification
