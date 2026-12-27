@@ -1,0 +1,655 @@
+//! Telemetry destination configuration, endpoint security, and protocol contracts.
+//!
+//! Enforces strict separation between OTLP protocols (`OtlpGrpc`, `OtlpHttp`, Grafana
+//! `Loki`/`Mimir`/`Tempo` native OTLP endpoints) and Splunk HTTP Event Collector (`SplunkHec`).
+//! Tenant routing is derived exclusively from authenticated [`DestinationConfig::tenant_id`],
+//! never from untrusted log or span attributes.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use munio_contracts::tenancy::TenantId;
+
+use crate::error::TelemetryError;
+use crate::model::is_untrusted_tenant_attribute_key;
+
+/// Pinned OpenTelemetry Protocol (OTLP) specification version targeted by encoders.
+pub const OTLP_SPEC_VERSION: &str = "1.12.0";
+
+/// Maximum destinations admitted in a single [`crate::pipeline::TelemetryPipeline`].
+pub const MAX_DESTINATIONS: usize = 32;
+
+/// Maximum bounded queue depth per destination.
+pub const MAX_QUEUE_CAPACITY: usize = 65_536;
+
+/// Maximum items dispatched per transport batch.
+pub const MAX_BATCH_SIZE: usize = 1_024;
+
+/// Maximum retry attempts per item after transient failures or partial rejections.
+pub const MAX_RETRY_ATTEMPTS: u8 = 16;
+
+/// Maximum UTF-8 byte length of a destination identifier.
+pub const MAX_DESTINATION_ID_BYTES: usize = 128;
+
+/// Maximum UTF-8 byte length of an endpoint URL.
+pub const MAX_ENDPOINT_URL_BYTES: usize = 512;
+
+/// Maximum UTF-8 byte length of an opaque token secret reference.
+pub const MAX_SECRET_REF_BYTES: usize = 256;
+
+/// Maximum Grafana Loki structured metadata keys per destination.
+pub const MAX_STRUCTURED_METADATA_KEYS: usize = 32;
+
+/// Maximum UTF-8 byte length of Splunk index/sourcetype names or structured metadata keys.
+pub const MAX_OPTION_TOKEN_BYTES: usize = 64;
+
+/// Allowed URI schemes for opaque [`TokenSecretRef`] handles outside plans.
+const ALLOWED_SECRET_REF_SCHEMES: [&str; 3] = ["secretref://", "openbao://", "kms://"];
+
+/// Telemetry signal family routed through a destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SignalKind {
+    /// Structured logs, audit records, and signed evidence projections.
+    Logs,
+    /// Low-cardinality dashboard and operational metrics.
+    Metrics,
+    /// Distributed operational traces.
+    Traces,
+}
+
+impl SignalKind {
+    /// Canonical lowercase signal label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Logs => "logs",
+            Self::Metrics => "metrics",
+            Self::Traces => "traces",
+        }
+    }
+}
+
+/// Export wire protocol bound to a telemetry destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ExportProtocol {
+    /// OTLP/gRPC over TLS carrying logs, metrics, and traces.
+    OtlpGrpc,
+    /// OTLP/HTTP over TLS carrying logs, metrics, and traces.
+    OtlpHttp,
+    /// Grafana Loki native OTLP HTTP logs endpoint (`/otlp/v1/logs`) with structured metadata.
+    GrafanaLokiOtlp,
+    /// Grafana Mimir native OTLP HTTP metrics endpoint (`/otlp/v1/metrics`).
+    GrafanaMimirOtlp,
+    /// Grafana Tempo native OTLP HTTP traces endpoint (`/otlp/v1/traces`).
+    GrafanaTempoOtlp,
+    /// Splunk HTTP Event Collector (`/services/collector/event`), strictly distinct from OTLP.
+    SplunkHec,
+}
+
+impl ExportProtocol {
+    /// Canonical lowercase protocol identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OtlpGrpc => "otlp_grpc",
+            Self::OtlpHttp => "otlp_http",
+            Self::GrafanaLokiOtlp => "grafana_loki_otlp",
+            Self::GrafanaMimirOtlp => "grafana_mimir_otlp",
+            Self::GrafanaTempoOtlp => "grafana_tempo_otlp",
+            Self::SplunkHec => "splunk_hec",
+        }
+    }
+
+    /// Return `true` when this protocol uses OTLP framing.
+    #[must_use]
+    pub const fn is_otlp(self) -> bool {
+        !matches!(self, Self::SplunkHec)
+    }
+
+    /// Return `true` when this protocol uses Splunk HEC framing (distinct from OTLP).
+    #[must_use]
+    pub const fn is_splunk_hec(self) -> bool {
+        matches!(self, Self::SplunkHec)
+    }
+
+    /// Return `true` when this protocol requires an external [`TokenSecretRef`].
+    #[must_use]
+    pub const fn requires_token_secret_ref(self) -> bool {
+        matches!(self, Self::SplunkHec)
+    }
+
+    /// Return `true` when this protocol uses Grafana multi-tenant `X-Scope-OrgID` header scoping.
+    #[must_use]
+    pub const fn uses_grafana_scope_header(self) -> bool {
+        matches!(
+            self,
+            Self::GrafanaLokiOtlp | Self::GrafanaMimirOtlp | Self::GrafanaTempoOtlp
+        )
+    }
+
+    /// Return `true` when this protocol accepts the given telemetry signal family.
+    #[must_use]
+    pub const fn supports_signal(self, signal: SignalKind) -> bool {
+        match self {
+            Self::OtlpGrpc | Self::OtlpHttp => true,
+            Self::GrafanaLokiOtlp | Self::SplunkHec => matches!(signal, SignalKind::Logs),
+            Self::GrafanaMimirOtlp => matches!(signal, SignalKind::Metrics),
+            Self::GrafanaTempoOtlp => matches!(signal, SignalKind::Traces),
+        }
+    }
+
+    /// Mandatory endpoint path suffix enforced by this protocol, if any.
+    #[must_use]
+    pub const fn required_path_suffix(self) -> Option<&'static str> {
+        match self {
+            Self::OtlpGrpc | Self::OtlpHttp => None,
+            Self::GrafanaLokiOtlp => Some("/otlp/v1/logs"),
+            Self::GrafanaMimirOtlp => Some("/otlp/v1/metrics"),
+            Self::GrafanaTempoOtlp => Some("/otlp/v1/traces"),
+            Self::SplunkHec => Some("/services/collector/event"),
+        }
+    }
+}
+
+/// Validated canonical destination identifier (`[a-z0-9][a-z0-9._-]{0,127}`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DestinationId(String);
+
+impl DestinationId {
+    /// Parse and validate a destination identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError::InvalidDestinationId`] if the identifier is empty, exceeds
+    /// [`MAX_DESTINATION_ID_BYTES`], does not begin with lowercase ASCII alphanumeric, or
+    /// contains disallowed characters.
+    pub fn parse(raw: &str) -> Result<Self, TelemetryError> {
+        let bytes = raw.as_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_DESTINATION_ID_BYTES {
+            return Err(TelemetryError::InvalidDestinationId);
+        }
+        if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+            return Err(TelemetryError::InvalidDestinationId);
+        }
+        if !bytes.iter().all(|&b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        }) {
+            return Err(TelemetryError::InvalidDestinationId);
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Borrow the canonical destination identifier string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for DestinationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Opaque external token reference resolved out of band by the secret custody plane.
+///
+/// Rejects raw bearer/HEC tokens, whitespace, control characters, query strings, fragments,
+/// embedded credentials, and path traversal segments so raw secrets never enter telemetry
+/// configuration or plans.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TokenSecretRef(String);
+
+impl TokenSecretRef {
+    /// Parse and validate an opaque secret reference handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError::InvalidTokenSecretRef`] when the reference is empty, exceeds
+    /// [`MAX_SECRET_REF_BYTES`], lacks an admitted opaque reference scheme (`secretref://`,
+    /// `openbao://`, or `kms://`), or contains whitespace, control bytes, inline token markers,
+    /// query/fragment delimiters, or path traversal.
+    pub fn parse(raw: &str) -> Result<Self, TelemetryError> {
+        if raw.is_empty() || raw.len() > MAX_SECRET_REF_BYTES {
+            return Err(TelemetryError::InvalidTokenSecretRef {
+                reason: "secret reference must be 1..=256 bytes",
+            });
+        }
+        let Some(rest) = ALLOWED_SECRET_REF_SCHEMES
+            .iter()
+            .find_map(|prefix| raw.strip_prefix(prefix))
+        else {
+            return Err(TelemetryError::InvalidTokenSecretRef {
+                reason: "secret reference must start with secretref://, openbao://, or kms://",
+            });
+        };
+        if rest.contains(':') {
+            return Err(TelemetryError::InvalidTokenSecretRef {
+                reason: "secret reference path must not contain colon delimiters",
+            });
+        }
+        let mut segment_count = 0usize;
+        for segment in rest.split('/') {
+            if segment.is_empty() || segment == "." || segment == ".." {
+                return Err(TelemetryError::InvalidTokenSecretRef {
+                    reason: "secret reference path contains empty or traversal segments",
+                });
+            }
+            if !segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                return Err(TelemetryError::InvalidTokenSecretRef {
+                    reason: "secret reference segment contains disallowed bytes",
+                });
+            }
+            segment_count += 1;
+        }
+        if segment_count < 2 {
+            return Err(TelemetryError::InvalidTokenSecretRef {
+                reason: "secret reference must include provider/mount and secret path segments",
+            });
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Borrow the opaque secret reference string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for TokenSecretRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Validated HTTPS telemetry collector endpoint URL.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EndpointUrl(String);
+
+impl EndpointUrl {
+    /// Parse and validate an HTTPS collector URL against the required protocol path contract.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelemetryError::InsecureEndpointScheme`] for non-`https://` URLs,
+    /// [`TelemetryError::EndpointContainsCredentials`] for embedded credentials, query strings,
+    /// or fragments, [`TelemetryError::EndpointPathMismatch`] when the path does not satisfy
+    /// `protocol.required_path_suffix()`, or [`TelemetryError::InvalidEndpointUrl`] for malformed
+    /// host/port/path syntax.
+    pub fn parse_for_protocol(raw: &str, protocol: ExportProtocol) -> Result<Self, TelemetryError> {
+        if raw.is_empty() || raw.len() > MAX_ENDPOINT_URL_BYTES {
+            return Err(TelemetryError::InvalidEndpointUrl {
+                reason: "URL must be 1..=512 bytes",
+            });
+        }
+        if !raw.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(TelemetryError::InvalidEndpointUrl {
+                reason: "URL must contain only printable non-whitespace ASCII",
+            });
+        }
+        let Some(after_scheme) = raw.strip_prefix("https://") else {
+            return Err(TelemetryError::InsecureEndpointScheme);
+        };
+        if after_scheme.contains('?') || after_scheme.contains('#') {
+            return Err(TelemetryError::EndpointContainsCredentials);
+        }
+        let (authority, path) = match after_scheme.find('/') {
+            Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+            None => (after_scheme, "/"),
+        };
+        if authority.is_empty() {
+            return Err(TelemetryError::InvalidEndpointUrl {
+                reason: "URL authority must be non-empty",
+            });
+        }
+        if authority.contains('@') {
+            return Err(TelemetryError::EndpointContainsCredentials);
+        }
+        validate_authority(authority)?;
+        validate_path(path)?;
+
+        if let Some(required_suffix) = protocol.required_path_suffix()
+            && !path.ends_with(required_suffix)
+        {
+            return Err(TelemetryError::EndpointPathMismatch {
+                expected_suffix: required_suffix,
+            });
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Borrow the validated endpoint URL string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for EndpointUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn validate_authority(authority: &str) -> Result<(), TelemetryError> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ipv6_host, after_bracket)) = rest.split_once(']') else {
+            return Err(TelemetryError::InvalidEndpointUrl {
+                reason: "unclosed IPv6 literal bracket",
+            });
+        };
+        if ipv6_host.is_empty()
+            || !ipv6_host
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return Err(TelemetryError::InvalidEndpointUrl {
+                reason: "invalid IPv6 host literal",
+            });
+        }
+        if let Some(port_str) = after_bracket.strip_prefix(':') {
+            return validate_port(port_str);
+        }
+        if !after_bracket.is_empty() {
+            return Err(TelemetryError::InvalidEndpointUrl {
+                reason: "unexpected trailing bytes after IPv6 host literal",
+            });
+        }
+        return Ok(());
+    }
+
+    let (host, port_opt) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return Err(TelemetryError::InvalidEndpointUrl {
+            reason: "invalid hostname syntax",
+        });
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return Err(TelemetryError::InvalidEndpointUrl {
+            reason: "hostname contains disallowed bytes",
+        });
+    }
+    if let Some(port_str) = port_opt {
+        validate_port(port_str)?;
+    }
+    Ok(())
+}
+
+fn validate_port(port_str: &str) -> Result<(), TelemetryError> {
+    if !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(TelemetryError::InvalidEndpointUrl {
+            reason: "port must be numeric",
+        });
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| TelemetryError::InvalidEndpointUrl {
+            reason: "port out of range",
+        })?;
+    if port == 0 {
+        return Err(TelemetryError::InvalidEndpointUrl {
+            reason: "port must be non-zero",
+        });
+    }
+    Ok(())
+}
+
+fn validate_path(path: &str) -> Result<(), TelemetryError> {
+    if !path.starts_with('/') || path.contains('\\') || path.contains("//") {
+        return Err(TelemetryError::InvalidEndpointUrl {
+            reason: "path must be normalized without backslashes or empty segments",
+        });
+    }
+    for segment in path.split('/').skip(1) {
+        if segment == "." || segment == ".." {
+            return Err(TelemetryError::InvalidEndpointUrl {
+                reason: "path must not contain traversal segments",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_option_token(raw: &str, field: &'static str) -> Result<String, TelemetryError> {
+    if raw.is_empty() || raw.len() > MAX_OPTION_TOKEN_BYTES {
+        return Err(TelemetryError::InvalidField {
+            field,
+            reason: "must be 1..=64 bytes",
+        });
+    }
+    if !raw.bytes().all(|b| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-' | b':')
+    }) {
+        return Err(TelemetryError::InvalidField {
+            field,
+            reason: "must contain only lowercase ASCII alphanumeric, '.', '_', '-', or ':'",
+        });
+    }
+    Ok(raw.to_owned())
+}
+
+/// Optional protocol-specific settings validated against [`ExportProtocol`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProtocolOptions {
+    /// Grafana Loki structured metadata attribute keys (valid only for `GrafanaLokiOtlp`).
+    pub loki_structured_metadata_keys: BTreeSet<String>,
+    /// Splunk HEC destination index (valid only for `SplunkHec`).
+    pub splunk_index: Option<String>,
+    /// Splunk HEC destination sourcetype (valid only for `SplunkHec`).
+    pub splunk_sourcetype: Option<String>,
+}
+
+/// Validated, immutable telemetry export destination bound to one authenticated tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestinationConfig {
+    id: DestinationId,
+    tenant_id: TenantId,
+    protocol: ExportProtocol,
+    endpoint: EndpointUrl,
+    token_secret_ref: Option<TokenSecretRef>,
+    queue_capacity: usize,
+    max_batch_size: usize,
+    max_retries: u8,
+    trace_sampling_permille: u16,
+    loki_structured_metadata_keys: BTreeSet<String>,
+    splunk_index: Option<String>,
+    splunk_sourcetype: Option<String>,
+}
+
+impl DestinationConfig {
+    /// Construct and validate a telemetry destination configuration.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed on insecure/mismatched endpoints, missing Splunk HEC token secret references,
+    /// invalid queue/batch/retry/sampling bounds, incompatible protocol options, or untrusted
+    /// tenant-override keys in Loki structured metadata.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "validated constructor enforces all coupled destination invariants atomically"
+    )]
+    pub fn new(
+        id: DestinationId,
+        tenant_id: TenantId,
+        protocol: ExportProtocol,
+        endpoint_url: &str,
+        token_secret_ref: Option<TokenSecretRef>,
+        queue_capacity: usize,
+        max_batch_size: usize,
+        max_retries: u8,
+        trace_sampling_permille: u16,
+        options: ProtocolOptions,
+    ) -> Result<Self, TelemetryError> {
+        let endpoint = EndpointUrl::parse_for_protocol(endpoint_url, protocol)?;
+        if protocol.requires_token_secret_ref() && token_secret_ref.is_none() {
+            return Err(TelemetryError::MissingTokenSecretRef);
+        }
+        if queue_capacity == 0 || queue_capacity > MAX_QUEUE_CAPACITY {
+            return Err(TelemetryError::InvalidQueueCapacity {
+                max: MAX_QUEUE_CAPACITY,
+            });
+        }
+        let max_allowed_batch = queue_capacity.min(MAX_BATCH_SIZE);
+        if max_batch_size == 0 || max_batch_size > max_allowed_batch {
+            return Err(TelemetryError::InvalidBatchSize {
+                max: max_allowed_batch,
+            });
+        }
+        if max_retries > MAX_RETRY_ATTEMPTS {
+            return Err(TelemetryError::InvalidRetryLimit {
+                max: MAX_RETRY_ATTEMPTS,
+            });
+        }
+        if trace_sampling_permille > 1_000 {
+            return Err(TelemetryError::InvalidSamplingRate {
+                permille: trace_sampling_permille,
+            });
+        }
+
+        if !options.loki_structured_metadata_keys.is_empty()
+            && protocol != ExportProtocol::GrafanaLokiOtlp
+        {
+            return Err(TelemetryError::ProtocolOptionMismatch {
+                option: "loki_structured_metadata_keys",
+            });
+        }
+        if options.loki_structured_metadata_keys.len() > MAX_STRUCTURED_METADATA_KEYS {
+            return Err(TelemetryError::InvalidStructuredMetadataKey {
+                reason: "exceeds maximum structured metadata key count",
+            });
+        }
+        for key in &options.loki_structured_metadata_keys {
+            if key.is_empty() || key.len() > MAX_OPTION_TOKEN_BYTES {
+                return Err(TelemetryError::InvalidStructuredMetadataKey {
+                    reason: "structured metadata key must be 1..=64 bytes",
+                });
+            }
+            if !key.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+            }) {
+                return Err(TelemetryError::InvalidStructuredMetadataKey {
+                    reason: "structured metadata key contains disallowed characters",
+                });
+            }
+            if is_untrusted_tenant_attribute_key(key) {
+                return Err(TelemetryError::UntrustedTenantOverrideAttribute { key: key.clone() });
+            }
+        }
+
+        if (options.splunk_index.is_some() || options.splunk_sourcetype.is_some())
+            && protocol != ExportProtocol::SplunkHec
+        {
+            return Err(TelemetryError::ProtocolOptionMismatch {
+                option: "splunk_index/splunk_sourcetype",
+            });
+        }
+        let splunk_index = match options.splunk_index {
+            Some(ref idx) => Some(validate_option_token(idx, "splunk_index")?),
+            None => None,
+        };
+        let splunk_sourcetype = match options.splunk_sourcetype {
+            Some(ref st) => Some(validate_option_token(st, "splunk_sourcetype")?),
+            None => None,
+        };
+
+        Ok(Self {
+            id,
+            tenant_id,
+            protocol,
+            endpoint,
+            token_secret_ref,
+            queue_capacity,
+            max_batch_size,
+            max_retries,
+            trace_sampling_permille,
+            loki_structured_metadata_keys: options.loki_structured_metadata_keys,
+            splunk_index,
+            splunk_sourcetype,
+        })
+    }
+
+    /// Destination identifier.
+    #[must_use]
+    pub const fn id(&self) -> &DestinationId {
+        &self.id
+    }
+
+    /// Authenticated tenant scope bound to this destination.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &TenantId {
+        &self.tenant_id
+    }
+
+    /// Configured export protocol.
+    #[must_use]
+    pub const fn protocol(&self) -> ExportProtocol {
+        self.protocol
+    }
+
+    /// Validated HTTPS collector endpoint URL.
+    #[must_use]
+    pub const fn endpoint(&self) -> &EndpointUrl {
+        &self.endpoint
+    }
+
+    /// Opaque external token reference, if configured.
+    #[must_use]
+    pub const fn token_secret_ref(&self) -> Option<&TokenSecretRef> {
+        self.token_secret_ref.as_ref()
+    }
+
+    /// Maximum bounded queue depth for this destination.
+    #[must_use]
+    pub const fn queue_capacity(&self) -> usize {
+        self.queue_capacity
+    }
+
+    /// Maximum items dispatched per transport call.
+    #[must_use]
+    pub const fn max_batch_size(&self) -> usize {
+        self.max_batch_size
+    }
+
+    /// Maximum retry attempts per item after transient failures or partial rejections.
+    #[must_use]
+    pub const fn max_retries(&self) -> u8 {
+        self.max_retries
+    }
+
+    /// Deterministic operational trace sampling rate (`0..=1000` permille).
+    ///
+    /// Applies exclusively to [`crate::model::RecordClass::OperationalTrace`]; protected classes
+    /// (`Audit`, `Authorization`, `ClinicalSafety`, `SignedEvidence`) are never sampled.
+    #[must_use]
+    pub const fn trace_sampling_permille(&self) -> u16 {
+        self.trace_sampling_permille
+    }
+
+    /// Validated Grafana Loki structured metadata attribute keys.
+    #[must_use]
+    pub const fn loki_structured_metadata_keys(&self) -> &BTreeSet<String> {
+        &self.loki_structured_metadata_keys
+    }
+
+    /// Optional Splunk HEC index name.
+    #[must_use]
+    pub fn splunk_index(&self) -> Option<&str> {
+        self.splunk_index.as_deref()
+    }
+
+    /// Optional Splunk HEC sourcetype name.
+    #[must_use]
+    pub fn splunk_sourcetype(&self) -> Option<&str> {
+        self.splunk_sourcetype.as_deref()
+    }
+}
