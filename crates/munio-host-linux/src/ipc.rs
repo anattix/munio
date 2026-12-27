@@ -148,7 +148,7 @@ mod kani_proofs {
         kani::assume(nanos < 1_000_000_000);
         let dur = Duration::new(secs, nanos);
 
-        match clamp_linux_socket_timeout(Some(dur)) {
+        let timeout_outcome_valid = match clamp_linux_socket_timeout(Some(dur)) {
             Ok(Some(clamped)) => {
                 assert!(!dur.is_zero());
                 assert!(clamped >= Duration::from_micros(MIN_LINUX_SOCKET_TIMEOUT_MICROS));
@@ -156,10 +156,9 @@ mod kani_proofs {
                 kani::cover!(dur < Duration::from_micros(1));
                 kani::cover!(dur > Duration::from_micros(MAX_LINUX_SOCKET_TIMEOUT_MICROS));
                 kani::cover!(clamped == dur);
+                true
             }
-            Ok(None) => {
-                assert!(false);
-            }
+            Ok(None) => false,
             Err(err) => {
                 assert!(dur.is_zero());
                 assert!(matches!(
@@ -167,8 +166,10 @@ mod kani_proofs {
                     HostIpcFrameReadError::TimeoutConfigurationFailed
                 ));
                 kani::cover!(dur.is_zero());
+                true
             }
-        }
+        };
+        assert!(timeout_outcome_valid);
 
         assert!(matches!(clamp_linux_socket_timeout(None), Ok(None)));
 
@@ -177,7 +178,7 @@ mod kani_proofs {
         let has_pid: bool = kani::any();
         let raw_pid: i32 = kani::any();
         let pid = if has_pid { Some(raw_pid) } else { None };
-        match peer_identity_from_linux_ucred(uid, gid, pid) {
+        let peer_outcome_valid = match peer_identity_from_linux_ucred(uid, gid, pid) {
             Ok(PeerIdentity::Unix { uid: u, gid: g }) => {
                 assert_eq!(u, uid);
                 assert_eq!(g, gid);
@@ -187,17 +188,18 @@ mod kani_proofs {
                     assert!(p > 0);
                 }
                 kani::cover!(uid == 0 && gid == 0);
+                true
             }
-            Ok(_) => {
-                assert!(false);
-            }
+            Ok(_) => false,
             Err(_) => {
                 assert!(uid == u32::MAX || gid == u32::MAX || pid.is_some_and(|p| p <= 0));
                 kani::cover!(uid == u32::MAX);
                 kani::cover!(gid == u32::MAX);
                 kani::cover!(pid == Some(0));
+                true
             }
-        }
+        };
+        assert!(peer_outcome_valid);
     }
 }
 
