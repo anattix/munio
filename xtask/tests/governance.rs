@@ -10111,12 +10111,12 @@ fn policy_check_rejects_unpinned_workflow_action_and_tampered_tool_cache_script(
     fs::write(&ci_path, &restore_keys_ci).map_err(|e| format!("write restore-keys ci: {e}"))?;
     assert_eq!(
         run_policy_check_clean_env(root_str).err().as_deref(),
-        Some("ci-matrix-job-drift")
+        Some("cache-mode-contract")
     );
 
-    // 2b. Dropping the cache-hit guard on actions/cache/save fails closed.
+    // 2b. Dropping the main-only cache-hit guard on actions/cache/save fails closed.
     let unguarded_save_ci = orig_ci.replacen(
-        "        if: steps.cache-cargo-nextest.outputs.cache-hit != 'true'\n",
+        "        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-cargo-nextest.outputs.cache-hit != 'true'\n",
         "",
         1,
     );
@@ -10820,11 +10820,11 @@ fn policy_check_enforces_workflow_triggers_concurrency_permissions_contexts_and_
     run_policy_check_clean_env(seed_str)?;
 
     // 5. Unadmitted extra workflow fails closed, and admitted `scheduled.yml` violating
-    // permissions, forbidden job writes, or duplicating a required context fails closed.
+    // permissions, cache-mode, forbidden job writes, or duplicating a required context fails closed.
     let extra_wf = seed.join(".github/workflows/extra-check.yml");
     fs::write(
         &extra_wf,
-        "name: Extra\non:\n  schedule:\n    - cron: \"0 5 * * 1\"\npermissions:\n  contents: read\njobs:\n  audit:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n",
+        "name: Extra\non:\n  schedule:\n    - cron: \"0 5 * * 1\"\npermissions:\n  contents: read\ncache-mode: none\njobs:\n  audit:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n",
     )
     .map_err(|e| format!("write extra workflow: {e}"))?;
     assert!(
@@ -10908,6 +10908,50 @@ fn policy_check_enforces_workflow_triggers_concurrency_permissions_contexts_and_
         Err("invalid-xtask-glue-paths: invalid-toml-array".to_owned())
     );
     fs::write(&gates_path, &orig_gates).map_err(|e| format!("restore gates.toml: {e}"))?;
+    run_policy_check_clean_env(seed_str)?;
+
+    // 5c. `cache-mode` enforcement on `ci.yml`, `pr-metadata.yml`, and `scheduled.yml`.
+    let ci_top_cache_mode = orig_ci.replacen(
+        "permissions:\n  contents: read\n",
+        "permissions:\n  contents: read\ncache-mode: none\n",
+        1,
+    );
+    assert_ne!(ci_top_cache_mode, orig_ci);
+    fs::write(&ci_path, &ci_top_cache_mode).map_err(|e| format!("write ci cache-mode: {e}"))?;
+    assert!(run_policy_check_clean_env(seed_str).is_err_and(|e| e.contains("cache-mode-contract")));
+
+    let ci_missing_job_none = orig_ci.replacen(
+        "  mutation-plan:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 15\n    cache-mode: none\n",
+        "  mutation-plan:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 15\n",
+        1,
+    );
+    assert_ne!(ci_missing_job_none, orig_ci);
+    fs::write(&ci_path, &ci_missing_job_none)
+        .map_err(|e| format!("write ci missing job cache-mode: {e}"))?;
+    assert!(run_policy_check_clean_env(seed_str).is_err_and(|e| e.contains("cache-mode-missing")));
+
+    let ci_cache_job_none = orig_ci.replacen(
+        "  coverage-check:\n    runs-on: ubuntu-24.04\n",
+        "  coverage-check:\n    runs-on: ubuntu-24.04\n    cache-mode: none\n",
+        1,
+    );
+    assert_ne!(ci_cache_job_none, orig_ci);
+    fs::write(&ci_path, &ci_cache_job_none).map_err(|e| format!("write ci cache job none: {e}"))?;
+    assert!(run_policy_check_clean_env(seed_str).is_err_and(|e| e.contains("cache-mode-contract")));
+    fs::write(&ci_path, &orig_ci).map_err(|e| format!("restore ci.yml: {e}"))?;
+
+    for non_ci in ["pr-metadata.yml", "scheduled.yml"] {
+        let wf_path = seed.join(".github/workflows").join(non_ci);
+        let orig = fs::read_to_string(&wf_path).map_err(|e| format!("read {non_ci}: {e}"))?;
+        let without_mode = orig.replacen("cache-mode: none\n", "", 1);
+        assert_ne!(without_mode, orig);
+        fs::write(&wf_path, &without_mode).map_err(|e| format!("write {non_ci}: {e}"))?;
+        assert!(
+            run_policy_check_clean_env(seed_str).is_err_and(|e| e.contains("cache-mode-missing")),
+            "expected cache-mode-missing for {non_ci}"
+        );
+        fs::write(&wf_path, &orig).map_err(|e| format!("restore {non_ci}: {e}"))?;
+    }
     run_policy_check_clean_env(seed_str)?;
 
     // 6. `.github/rulesets/tags.json` drift fails closed via both `policy-check` and `ruleset-drift --target tag`.
@@ -11296,5 +11340,435 @@ permissions = [\"metadata:read\", \"issues:write\", \"pull_requests:read\", \"co
     assert_eq!(run_policy_check_clean_env(seed_str), Ok(()));
 
     let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn provision_cargo_tool_script_e2e_verifies_kani_cache_and_schedule_cold_mode() -> Result<(), String>
+{
+    let Some(python_bin) = find_python_311() else {
+        return Err(
+            "python >= 3.11 is required to test ci/scripts/provision-cargo-tool.py".to_owned(),
+        );
+    };
+    let root = repo_root()?;
+    let script_path = root.join("ci/scripts/provision-cargo-tool.py");
+    let work = TempDirGuard(create_private_temp_dir("munio-provision-kani-e2e")?);
+
+    let fake_bin_dir = work.0.join("fake-bin");
+    fs::create_dir_all(&fake_bin_dir).map_err(|e| format!("create fake bin dir: {e}"))?;
+
+    let kani_src = work.0.join("fake_kani.rs");
+    let cargo_src = work.0.join("fake_cargo.rs");
+    let rustup_src = work.0.join("fake_rustup.rs");
+    let kani_bin = work.0.join("fake-cargo-kani");
+    let cargo_bin = fake_bin_dir.join("cargo");
+    let rustup_bin = fake_bin_dir.join("rustup");
+
+    fs::write(
+        &kani_src,
+        r#"
+use std::env;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.as_slice() == ["--version"] || args.as_slice() == ["kani", "--version"] {
+        if let Ok(marker) = env::var("MUNIO_KANI_EXEC_MARKER") {
+            let _ = fs::write(marker, "KANI_EXECUTED\n");
+        }
+        println!("Kani Rust Verifier 0.68.0");
+        return ExitCode::SUCCESS;
+    }
+    if args.len() == 3 && args[0] == "setup" && args[1] == "--use-local-bundle" {
+        let Ok(kani_home) = env::var("KANI_HOME") else {
+            eprintln!("missing KANI_HOME");
+            return ExitCode::from(2);
+        };
+        let Ok(rustup_home) = env::var("RUSTUP_HOME") else {
+            eprintln!("missing RUSTUP_HOME");
+            return ExitCode::from(3);
+        };
+        let bundle = PathBuf::from(&args[2]);
+        if !bundle.is_file() {
+            eprintln!("missing local bundle: {}", bundle.display());
+            return ExitCode::from(4);
+        }
+        let tc = "nightly-2026-04-01";
+        let tc_dir = PathBuf::from(&rustup_home).join("toolchains").join(tc);
+        if fs::create_dir_all(&tc_dir).is_err() {
+            return ExitCode::from(5);
+        }
+        let kani_root = PathBuf::from(&kani_home).join("kani-0.68.0");
+        if fs::create_dir_all(kani_root.join("lib")).is_err() {
+            return ExitCode::from(6);
+        }
+        if fs::write(kani_root.join("rust-toolchain-version"), format!("{tc}\n")).is_err() {
+            return ExitCode::from(7);
+        }
+        if fs::write(kani_root.join("lib/libkani.rlib"), "rlib-fixture\n").is_err() {
+            return ExitCode::from(8);
+        }
+        if symlink(&tc_dir, kani_root.join("toolchain")).is_err() {
+            return ExitCode::from(10);
+        }
+        return ExitCode::SUCCESS;
+    }
+    eprintln!("unexpected kani args: {args:?}");
+    ExitCode::from(9)
+}
+"#,
+    )
+    .map_err(|e| format!("write fake kani source: {e}"))?;
+
+    fs::write(
+        &cargo_src,
+        r#"
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.len() == 5
+        && args[0] == "install"
+        && args[1] == "--locked"
+        && args[2] == "--root"
+        && args[4] == "kani-verifier@0.68.0"
+    {
+        let Ok(template_bin) = env::var("MUNIO_FAKE_KANI_BIN") else {
+            eprintln!("missing MUNIO_FAKE_KANI_BIN");
+            return ExitCode::from(2);
+        };
+        let Ok(bytes) = fs::read(&template_bin) else {
+            eprintln!("failed to read template kani bin");
+            return ExitCode::from(3);
+        };
+        let bin_dir = PathBuf::from(&args[3]).join("bin");
+        if fs::create_dir_all(&bin_dir).is_err() {
+            return ExitCode::from(4);
+        }
+        for name in ["cargo-kani", "kani"] {
+            let dst = bin_dir.join(name);
+            let Ok(mut fh) = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o755)
+                .open(&dst)
+            else {
+                return ExitCode::from(5);
+            };
+            if fh.write_all(&bytes).is_err() {
+                return ExitCode::from(6);
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+    eprintln!("unexpected cargo args: {args:?}");
+    ExitCode::from(9)
+}
+"#,
+    )
+    .map_err(|e| format!("write fake cargo source: {e}"))?;
+
+    fs::write(
+        &rustup_src,
+        r#"
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let state_dir = match env::var("MUNIO_FAKE_RUSTUP_STATE") {
+        Ok(dir) => PathBuf::from(dir),
+        Err(_) => return ExitCode::from(2),
+    };
+    let installed_marker = state_dir.join("installed-toolchain");
+    let log_path = state_dir.join("invocations.log");
+    let _ = fs::create_dir_all(&state_dir);
+    let mut prev = fs::read_to_string(&log_path).unwrap_or_default();
+    prev.push_str(&args.join(" "));
+    prev.push('\n');
+    let _ = fs::write(&log_path, prev);
+
+    if args.len() >= 3 && args[0] == "toolchain" && args[1] == "install" {
+        let tc = &args[2];
+        if let Ok(rustup_home) = env::var("RUSTUP_HOME") {
+            let tc_dir = PathBuf::from(rustup_home).join("toolchains").join(tc);
+            if fs::create_dir_all(&tc_dir).is_err() {
+                return ExitCode::from(3);
+            }
+        }
+        let _ = fs::write(&installed_marker, format!("{tc}\n"));
+        return ExitCode::SUCCESS;
+    }
+    eprintln!("unexpected rustup args: {args:?}");
+    ExitCode::from(9)
+}
+"#,
+    )
+    .map_err(|e| format!("write fake rustup source: {e}"))?;
+
+    let rustc_bin = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+    for (src, out_bin) in [
+        (&kani_src, &kani_bin),
+        (&cargo_src, &cargo_bin),
+        (&rustup_src, &rustup_bin),
+    ] {
+        let out = Command::new(&rustc_bin)
+            .args(["--edition", "2024"])
+            .arg(src)
+            .arg("-o")
+            .arg(out_bin)
+            .output()
+            .map_err(|e| format!("spawn rustc for kani fixture: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "compile kani fixture failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
+
+    let kani_archive = work.0.join("kani-0.68.0-x86_64-unknown-linux-gnu.tar.gz");
+    let kani_lock = work.0.join("kani.lock.toml");
+    let prep_script = r#"
+import hashlib, io, pathlib, sys, tarfile
+
+archive_path = pathlib.Path(sys.argv[1])
+lock_path = pathlib.Path(sys.argv[2])
+
+with tarfile.open(archive_path, "w:gz") as tf:
+    data = b"nightly-2026-04-01\n"
+    info = tarfile.TarInfo(name="kani-0.68.0/rust-toolchain-version")
+    info.size = len(data)
+    info.mode = 0o644
+    tf.addfile(info, io.BytesIO(data))
+
+archive_sha = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+lock_path.write_text(
+    'schema_version = 1\n\n'
+    '[toolchain]\nchannel = "1.100.1"\n\n'
+    '[tool_cache]\ninstall_format = "pinned-release-archive-v1"\n\n'
+    '[tools.kani-verifier]\nversion = "0.68.0"\nactive = true\n\n'
+    '[tools.kani-verifier.artifacts.x86_64-unknown-linux-gnu]\n'
+    'url = "https://127.0.0.1:1/unreachable/kani-0.68.0.tar.gz"\n'
+    f'archive_sha256 = "{archive_sha}"\n'
+    'setup_toolchain = "nightly-2026-04-01"\n',
+    encoding="utf-8",
+)
+"#;
+    let prep_out = Command::new(&python_bin)
+        .args(["-B", "-c", prep_script])
+        .arg(&kani_archive)
+        .arg(&kani_lock)
+        .output()
+        .map_err(|e| format!("spawn kani archive generator: {e}"))?;
+    if !prep_out.status.success() {
+        return Err(format!(
+            "kani archive generator failed: {}",
+            String::from_utf8_lossy(&prep_out.stderr)
+        ));
+    }
+
+    let kani_cache_dir = work.0.join("kani-cache");
+    let kani_home_dir = work.0.join("kani-home");
+    let rustup_home_dir = work.0.join("rustup-home");
+    let cargo_bin_dir = work.0.join("cargo-bin");
+    let rustup_state = work.0.join("rustup-state");
+    let summary_path = work.0.join("step-summary.md");
+    let kani_exec_marker = work.0.join("kani-exec.marker");
+
+    let base_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut path_entries = vec![fake_bin_dir.clone()];
+    path_entries.extend(std::env::split_paths(&base_path));
+    let joined_path = std::env::join_paths(path_entries).map_err(|e| format!("join PATH: {e}"))?;
+
+    let run_kani = |cache_dir: &Path,
+                    kani_home: &Path,
+                    archive: Option<&Path>,
+                    extra_args: &[&str],
+                    event_name: &str|
+     -> Result<std::process::Output, String> {
+        let mut cmd = Command::new(&python_bin);
+        cmd.arg("-B")
+            .arg(&script_path)
+            .args([
+                "--tool",
+                "kani-verifier",
+                "--subcommand",
+                "kani",
+                "--version",
+                "0.68.0",
+                "--toolchain",
+                "1.100.1",
+                "--runner",
+                "ubuntu-24.04",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "--install-format",
+                "pinned-release-archive-v1",
+                "--lockfile",
+            ])
+            .arg(&kani_lock)
+            .arg("--cache-dir")
+            .arg(cache_dir)
+            .arg("--kani-home")
+            .arg(kani_home)
+            .arg("--rustup-home")
+            .arg(&rustup_home_dir)
+            .arg("--bin-dir")
+            .arg(&cargo_bin_dir);
+        if let Some(path) = archive {
+            cmd.arg("--archive-path").arg(path);
+        }
+        cmd.args(extra_args)
+            .env("PATH", &joined_path)
+            .env("MUNIO_FAKE_KANI_BIN", &kani_bin)
+            .env("MUNIO_FAKE_RUSTUP_STATE", &rustup_state)
+            .env("GITHUB_STEP_SUMMARY", &summary_path)
+            .env("GITHUB_EVENT_NAME", event_name)
+            .env("MUNIO_KANI_EXEC_MARKER", &kani_exec_marker)
+            .output()
+            .map_err(|e| format!("spawn kani provision-cargo-tool.py: {e}"))
+    };
+
+    // 1. Cold provision runs fake cargo install + cargo-kani setup, writes `identity.json` with
+    //    complete tree manifest, and installs `cargo-kani` and `kani` into `--bin-dir`.
+    let cold_out = run_kani(
+        &kani_cache_dir,
+        &kani_home_dir,
+        Some(&kani_archive),
+        &[],
+        "push",
+    )?;
+    assert!(
+        cold_out.status.success(),
+        "cold kani provision failed: {}",
+        String::from_utf8_lossy(&cold_out.stderr)
+    );
+    assert!(kani_cache_dir.join("identity.json").is_file());
+    assert!(cargo_bin_dir.join("cargo-kani").is_file());
+    assert!(cargo_bin_dir.join("kani").is_file());
+
+    // 2. `--verify-only` succeeds on valid cached bundle without network access.
+    let verify_ok = run_kani(
+        &kani_cache_dir,
+        &kani_home_dir,
+        None,
+        &["--verify-only"],
+        "pull_request",
+    )?;
+    assert!(
+        verify_ok.status.success(),
+        "--verify-only on valid kani cache failed: {}",
+        String::from_utf8_lossy(&verify_ok.stderr)
+    );
+
+    // 3. Cache hit with missing nightly toolchain re-runs `rustup toolchain install` offline.
+    fs::remove_dir_all(rustup_home_dir.join("toolchains/nightly-2026-04-01"))
+        .map_err(|e| format!("remove installed toolchain dir: {e}"))?;
+    fs::remove_file(cargo_bin_dir.join("cargo-kani"))
+        .map_err(|e| format!("remove installed cargo-kani: {e}"))?;
+    let hit_reinstall_tc = run_kani(&kani_cache_dir, &kani_home_dir, None, &[], "pull_request")?;
+    assert!(
+        hit_reinstall_tc.status.success(),
+        "kani cache hit failed to ensure nightly toolchain: {}",
+        String::from_utf8_lossy(&hit_reinstall_tc.stderr)
+    );
+    assert!(rustup_state.join("installed-toolchain").is_file());
+    assert!(
+        rustup_home_dir
+            .join("toolchains/nightly-2026-04-01")
+            .is_dir()
+    );
+    assert!(cargo_bin_dir.join("cargo-kani").is_file());
+
+    // 4. `GITHUB_EVENT_NAME=schedule` fails closed if cache roots are pre-populated, and on clean
+    //    roots forces cold provisioning from the pinned archive.
+    let schedule_populated_fail = run_kani(
+        &kani_cache_dir,
+        &kani_home_dir,
+        Some(&kani_archive),
+        &[],
+        "schedule",
+    )?;
+    assert!(
+        !schedule_populated_fail.status.success(),
+        "schedule event must fail closed when cache roots are already populated"
+    );
+    let cold_cache_dir = work.0.join("schedule-cache");
+    let cold_kani_home = work.0.join("schedule-kani-home");
+    let schedule_unreachable = run_kani(&cold_cache_dir, &cold_kani_home, None, &[], "schedule")?;
+    assert!(
+        !schedule_unreachable.status.success(),
+        "schedule event must fail closed when cold download is unreachable"
+    );
+    let schedule_cold_ok = run_kani(
+        &cold_cache_dir,
+        &cold_kani_home,
+        Some(&kani_archive),
+        &[],
+        "schedule",
+    )?;
+    assert!(
+        schedule_cold_ok.status.success(),
+        "schedule event cold rebuild from pinned archive failed: {}",
+        String::from_utf8_lossy(&schedule_cold_ok.stderr)
+    );
+
+    // 5. Tampering a file inside the cached Kani bundle MUST fail `--verify-only` before executing
+    //    `cargo-kani`, append `cache-integrity-mismatch` to `$GITHUB_STEP_SUMMARY`, and recover
+    //    cleanly from the pinned archive.
+    let _ = fs::remove_file(&kani_exec_marker);
+    let _ = fs::remove_file(&summary_path);
+    fs::write(
+        kani_home_dir.join("kani-0.68.0/lib/libkani.rlib"),
+        "tampered\n",
+    )
+    .map_err(|e| format!("tamper cached kani lib: {e}"))?;
+    let tamper_verify = run_kani(
+        &kani_cache_dir,
+        &kani_home_dir,
+        None,
+        &["--verify-only"],
+        "pull_request",
+    )?;
+    assert!(
+        !tamper_verify.status.success(),
+        "tampered kani bundle must fail --verify-only"
+    );
+    assert!(
+        !kani_exec_marker.exists(),
+        "tampered kani bundle must not be executed before tree digest verification"
+    );
+    let summary_text =
+        fs::read_to_string(&summary_path).map_err(|e| format!("read step summary: {e}"))?;
+    assert!(
+        summary_text.contains("cache-integrity-mismatch"),
+        "expected cache-integrity-mismatch in step summary, got: {summary_text}"
+    );
+    let tamper_recover = run_kani(
+        &kani_cache_dir,
+        &kani_home_dir,
+        Some(&kani_archive),
+        &[],
+        "pull_request",
+    )?;
+    assert!(
+        tamper_recover.status.success(),
+        "recovery from tampered kani bundle failed: {}",
+        String::from_utf8_lossy(&tamper_recover.stderr)
+    );
+
     Ok(())
 }
