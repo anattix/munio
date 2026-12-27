@@ -98,6 +98,7 @@ pub(crate) mod fault_injection {
         path_dir_sync_successes: usize,
         pinned_dir_sync_successes: usize,
         reclaim_passes: usize,
+        reclaim_budget_override: Option<super::ReclaimWorkBudget>,
         synced_dirs: Vec<PathBuf>,
         #[cfg(unix)]
         after_lock_acquired: Option<AfterLockHook>,
@@ -249,6 +250,16 @@ pub(crate) mod fault_injection {
         STATE.with(|cell| {
             cell.borrow_mut().reclaim_passes += 1;
         });
+    }
+
+    pub(crate) fn set_reclaim_budget_override(budget: Option<super::ReclaimWorkBudget>) {
+        STATE.with(|cell| {
+            cell.borrow_mut().reclaim_budget_override = budget;
+        });
+    }
+
+    pub(crate) fn reclaim_budget_override() -> Option<super::ReclaimWorkBudget> {
+        STATE.with(|cell| cell.borrow().reclaim_budget_override)
     }
 
     pub(crate) fn synced_dirs() -> Vec<PathBuf> {
@@ -1359,6 +1370,51 @@ pub(crate) const MAX_DIRECTORY_ENTRIES: usize = 32_768;
 /// progress across arbitrarily large directories without mutating entries during `readdir`.
 pub(crate) const RECLAIM_BATCH_SIZE: usize = 1_024;
 
+/// Maximum number of batched directory-enumeration passes permitted in a single orphan-reclamation
+/// call while holding the exclusive store lock.
+///
+/// With [`RECLAIM_BATCH_SIZE`] (`1_024`), 64 passes reclaim up to `65_536` orphaned entries per
+/// call while bounding lock-hold duration on cluttered or adversarial directories.
+pub(crate) const RECLAIM_MAX_PASSES: usize = 64;
+
+/// Maximum cumulative directory entries inspected across all passes of a single
+/// orphan-reclamation call while holding the exclusive store lock (`256 Ki` entries).
+///
+/// Bounds total `readdir` work when a store directory holds many persistent entries alongside
+/// orphan batches. Orphan reclamation is bounded best-effort housekeeping: when either
+/// [`RECLAIM_MAX_PASSES`] or [`RECLAIM_MAX_VISITED_ENTRIES`] is reached before the full directory
+/// is scanned, already-unlinked orphans are durably synced to disk and reclamation returns a
+/// non-fatal incomplete [`ReclaimOutcome`] (`completed == false`), allowing valid stores to open
+/// cleanly while deferring any remaining cleanup to subsequent opens.
+pub(crate) const RECLAIM_MAX_VISITED_ENTRIES: usize = 262_144;
+
+/// Cumulative work budget governing batched orphan reclamation under the exclusive store lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReclaimWorkBudget {
+    pub(crate) batch_size: usize,
+    pub(crate) max_passes: usize,
+    pub(crate) max_visited_entries: usize,
+}
+
+impl ReclaimWorkBudget {
+    pub(crate) const PRODUCTION: Self = Self {
+        batch_size: RECLAIM_BATCH_SIZE,
+        max_passes: RECLAIM_MAX_PASSES,
+        max_visited_entries: RECLAIM_MAX_VISITED_ENTRIES,
+    };
+}
+
+/// Bounded orphan-reclamation result distinguishing completed cleanup from deferred housekeeping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReclaimOutcome {
+    /// Number of verified orphan entries unlinked during this bounded invocation.
+    pub(crate) reclaimed: usize,
+    /// `true` iff the directory was scanned to completion with no further removable orphans found;
+    /// `false` when the pass, batch, or cumulative entry-visit budget stopped housekeeping early
+    /// so remaining cleanup is deferred to subsequent opens.
+    pub(crate) completed: bool,
+}
+
 /// Stream directory entry names inside `dir` relative to the pinned `expected_dir_id` descriptor
 /// on Unix (omitting `.` and `..`), re-verifying directory identity before and after enumeration
 /// so path replacement cannot redirect listing to an unrelated directory.
@@ -1737,30 +1793,46 @@ fn is_removable_orphan_entry(
     }
 }
 
-fn reclaim_orphan_entries_batched<F>(
+fn reclaim_orphan_entries_batched_with_budget<F>(
     dir: &Path,
     expected_dir_id: &DirIdentity,
     classify: F,
-) -> Result<usize, LocalStoreError>
+    budget: ReclaimWorkBudget,
+) -> Result<ReclaimOutcome, LocalStoreError>
 where
     F: Fn(&std::ffi::OsStr) -> Option<bool>,
 {
+    if budget.max_passes == 0 || budget.batch_size == 0 || budget.max_visited_entries == 0 {
+        return Ok(ReclaimOutcome {
+            reclaimed: 0,
+            completed: false,
+        });
+    }
     let mut reclaimed = 0usize;
+    let mut passes = 0usize;
+    let mut visited = 0usize;
     loop {
+        passes = passes.saturating_add(1);
         #[cfg(test)]
         fault_injection::record_reclaim_pass();
         let mut batch: Vec<(OsString, bool)> = Vec::new();
-        let mut truncated = false;
+        let mut more_orphans_confirmed = false;
+        let mut visit_budget_exhausted = false;
         for_each_dir_entry_name_verified(dir, expected_dir_id, |name| {
+            if visited >= budget.max_visited_entries {
+                visit_budget_exhausted = true;
+                return Ok(false);
+            }
+            visited = visited.saturating_add(1);
             let Some(expect_symlink) = classify(name) else {
                 return Ok(true);
             };
             if is_removable_orphan_entry(dir, expected_dir_id, name, expect_symlink)? {
-                batch.push((name.to_os_string(), expect_symlink));
-                if batch.len() >= RECLAIM_BATCH_SIZE {
-                    truncated = true;
+                if batch.len() >= budget.batch_size {
+                    more_orphans_confirmed = true;
                     return Ok(false);
                 }
+                batch.push((name.to_os_string(), expect_symlink));
             }
             Ok(true)
         })?;
@@ -1781,25 +1853,55 @@ where
             }
         }
         reclaimed = reclaimed.saturating_add(batch_removed);
-        if !truncated || batch_removed == 0 {
-            break;
+        if visit_budget_exhausted {
+            return Ok(ReclaimOutcome {
+                reclaimed,
+                completed: false,
+            });
+        }
+        if !more_orphans_confirmed {
+            return Ok(ReclaimOutcome {
+                reclaimed,
+                completed: true,
+            });
+        }
+        if passes >= budget.max_passes || visited >= budget.max_visited_entries {
+            return Ok(ReclaimOutcome {
+                reclaimed,
+                completed: false,
+            });
         }
     }
-    Ok(reclaimed)
+}
+
+fn reclaim_orphan_entries_batched<F>(
+    dir: &Path,
+    expected_dir_id: &DirIdentity,
+    classify: F,
+) -> Result<ReclaimOutcome, LocalStoreError>
+where
+    F: Fn(&std::ffi::OsStr) -> Option<bool>,
+{
+    #[cfg(test)]
+    let budget =
+        fault_injection::reclaim_budget_override().unwrap_or(ReclaimWorkBudget::PRODUCTION);
+    #[cfg(not(test))]
+    let budget = ReclaimWorkBudget::PRODUCTION;
+    reclaim_orphan_entries_batched_with_budget(dir, expected_dir_id, classify, budget)
 }
 
 pub(crate) fn reclaim_orphan_init_artifacts_verified(
     dir: &Path,
     expected_dir_id: &DirIdentity,
-) -> Result<usize, LocalStoreError> {
-    let reclaimed = reclaim_orphan_entries_batched(dir, expected_dir_id, |name| {
+) -> Result<ReclaimOutcome, LocalStoreError> {
+    let outcome = reclaim_orphan_entries_batched(dir, expected_dir_id, |name| {
         classify_orphan_init_artifact_bytes(name.as_encoded_bytes())
             .map(|kind| matches!(kind, OrphanInitArtifactKind::ProbeLink))
     })?;
-    if reclaimed > 0 {
+    if outcome.reclaimed > 0 {
         sync_dir_identity(dir, expected_dir_id)?;
     }
-    Ok(reclaimed)
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -1809,7 +1911,7 @@ pub(crate) fn reclaim_orphan_init_artifacts(dir: &Path) -> Result<usize, LocalSt
         Err(LocalStoreError::StoreNotFound) => return Ok(0),
         Err(err) => return Err(err),
     };
-    reclaim_orphan_init_artifacts_verified(dir, &dir_id)
+    Ok(reclaim_orphan_init_artifacts_verified(dir, &dir_id)?.reclaimed)
 }
 
 /// Reclaim orphaned Munio staging temporary files in `dir` while holding an [`ExclusiveDirLock`],
@@ -1819,17 +1921,23 @@ pub(crate) fn reclaim_orphan_init_artifacts(dir: &Path) -> Result<usize, LocalSt
 /// Only regular files whose name strictly parses as `.tmp.<confined-name>.<u32 pid>.<u64 seq>`
 /// (or `.tmp..munio-store-kind.<u32 pid>.<u64 seq>`) via [`is_munio_orphan_temp_name`] are
 /// unlinked; unrelated `.tmp.*` files, symlinks, and subdirectories are never modified.
+///
+/// Reclamation is bounded by [`RECLAIM_MAX_PASSES`] and [`RECLAIM_MAX_VISITED_ENTRIES`]; when
+/// either budget stops housekeeping early, already-unlinked orphans are durably synced to disk and
+/// remaining cleanup is deferred to subsequent opens (`outcome.completed == false`).
 pub(crate) fn reclaim_orphan_temp_files_verified(
     dir: &Path,
     expected_dir_id: &DirIdentity,
-) -> Result<usize, LocalStoreError> {
-    let reclaimed = reclaim_orphan_entries_batched(dir, expected_dir_id, |name| {
+) -> Result<ReclaimOutcome, LocalStoreError> {
+    let outcome = reclaim_orphan_entries_batched(dir, expected_dir_id, |name| {
         name.to_str()
             .filter(|name_str| is_munio_orphan_temp_name(name_str))
             .map(|_| false)
     })?;
-    sync_dir_identity(dir, expected_dir_id)?;
-    Ok(reclaimed)
+    if outcome.reclaimed > 0 {
+        sync_dir_identity(dir, expected_dir_id)?;
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -1839,7 +1947,7 @@ pub(crate) fn reclaim_orphan_temp_files(dir: &Path) -> Result<usize, LocalStoreE
         Err(LocalStoreError::StoreNotFound) => return Ok(0),
         Err(err) => return Err(err),
     };
-    reclaim_orphan_temp_files_verified(dir, &dir_id)
+    Ok(reclaim_orphan_temp_files_verified(dir, &dir_id)?.reclaimed)
 }
 
 mod custody;
@@ -1944,35 +2052,6 @@ fn write_unique_tagged_file_in_dir_with_seq(
     write_and_sync_new_file(expected_dir_id, &out_name, &out_path, out_file, bytes)?;
     sync_dir_identity(dir, expected_dir_id)?;
     Ok(out_path)
-}
-
-#[cfg(test)]
-pub(crate) fn write_unique_tagged_file_with_seq(
-    dir: &Path,
-    base_name: &str,
-    tag: &str,
-    bytes: &[u8],
-    max_bytes: u64,
-    seq_counter: &AtomicU64,
-    max_attempts: u32,
-) -> Result<PathBuf, LocalStoreError> {
-    if (bytes.len() as u64) > max_bytes {
-        return Err(LocalStoreError::InvalidInput(
-            "staged payload exceeds maximum permitted size",
-        ));
-    }
-    test_create_dir_all_owner_only(dir)?;
-    let dir_id = capture_dir_identity(dir)?;
-    sync_dir_identity(dir, &dir_id)?;
-    write_unique_tagged_file_in_dir_with_seq(
-        (dir, &dir_id),
-        base_name,
-        tag,
-        bytes,
-        max_bytes,
-        seq_counter,
-        max_attempts,
-    )
 }
 
 /// Parse a canonical generation archive suffix (`format!("{num:08}")` for `num >= 1`).
@@ -2196,11 +2275,11 @@ pub(crate) fn write_next_generation_file(
 }
 
 /// Quarantine a torn journal tail into a newly created sibling file (`create_new`, never
-/// overwriting existing quarantine artifacts even across PID/sequence reuse), returning the
-/// quarantined bytes after atomically rewriting `journal_file_name` to `valid_prefix`.
-#[cfg(test)]
-pub(crate) fn quarantine_torn_tail_bytes_with_seq(
-    dir: &Path,
+/// overwriting existing quarantine artifacts even across PID/sequence reuse) within a single
+/// verified directory identity, returning the quarantined bytes after atomically rewriting
+/// `journal_file_name` to `valid_prefix`.
+pub(crate) fn quarantine_torn_tail_bytes_in_verified_dir_with_seq(
+    dir_target: (&Path, &DirIdentity),
     journal_file_name: &str,
     valid_prefix: &[u8],
     torn_tail: &[u8],
@@ -2208,8 +2287,9 @@ pub(crate) fn quarantine_torn_tail_bytes_with_seq(
     seq_counter: &AtomicU64,
     max_attempts: u32,
 ) -> Result<Vec<u8>, LocalStoreError> {
-    let _ = write_unique_tagged_file_with_seq(
-        dir,
+    let (dir, expected_dir_id) = dir_target;
+    let _ = write_unique_tagged_file_in_dir_with_seq(
+        (dir, expected_dir_id),
         journal_file_name,
         "torn",
         torn_tail,
@@ -2217,7 +2297,13 @@ pub(crate) fn quarantine_torn_tail_bytes_with_seq(
         seq_counter,
         max_attempts,
     )?;
-    let _ = atomic_write_raw_unchecked(dir, journal_file_name, valid_prefix, max_bytes)?;
+    let _ = atomic_write_raw_in_verified_dir(
+        dir,
+        expected_dir_id,
+        journal_file_name,
+        valid_prefix,
+        max_bytes,
+    )?;
     Ok(torn_tail.to_vec())
 }
 
@@ -2229,23 +2315,15 @@ pub(crate) fn quarantine_torn_tail_bytes_in_verified_dir(
     torn_tail: &[u8],
     max_bytes: u64,
 ) -> Result<Vec<u8>, LocalStoreError> {
-    let _ = write_unique_tagged_file_in_dir_with_seq(
+    quarantine_torn_tail_bytes_in_verified_dir_with_seq(
         (dir, expected_dir_id),
         journal_file_name,
-        "torn",
+        valid_prefix,
         torn_tail,
         max_bytes,
         &TORN_QUARANTINE_SEQ,
         MAX_QUARANTINE_ATTEMPTS,
-    )?;
-    let _ = atomic_write_raw_in_verified_dir(
-        dir,
-        expected_dir_id,
-        journal_file_name,
-        valid_prefix,
-        max_bytes,
-    )?;
-    Ok(torn_tail.to_vec())
+    )
 }
 
 pub(crate) fn quarantine_corrupt_wal_bytes_in_verified_dir(

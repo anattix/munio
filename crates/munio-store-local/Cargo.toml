@@ -19,5 +19,8 @@ rustix = { version = "1.1.6", default-features = false, features = ["fs", "proce
 [dev-dependencies]
 munio-test-support = { version = "=0.1.0", path = "../munio-test-support" }
 
+[target.'cfg(target_vendor = "apple")'.dev-dependencies]
+libc = { version = "0.2.191", default-features = false }
+
 [lints]
 workspace = true

@@ -647,18 +647,20 @@ fn staging_store_and_error_display_cover_all_variants() -> Result<(), LocalStore
     );
 
     // Torn-tail quarantine never overwrites pre-existing quarantine artifacts (even across
-    // PID/sequence reuse) and leaves the journal untouched if allocation is exhausted.
+    // PID/sequence reuse) and leaves the journal untouched if allocation is exhausted, exercising
+    // the production single-pinned-identity quarantine composition.
     let q_dir = temp_dir("quarantine-collision");
     let q_journal = q_dir.join("receipts.journal");
     crate::staging::test_create_dir_all_owner_only(&q_dir)?;
+    let q_dir_id = crate::staging::capture_dir_identity(&q_dir)?;
     fs::write(&q_journal, b"ok-prefix\ntorn-bytes")?;
     let existing_q = q_dir.join(format!("receipts.journal.torn.{}.0", std::process::id()));
     fs::write(&existing_q, b"prior-evidence-do-not-overwrite")?;
 
     let exhausted_seq = AtomicU64::new(0);
     assert!(matches!(
-        crate::staging::quarantine_torn_tail_bytes_with_seq(
-            &q_dir,
+        crate::staging::quarantine_torn_tail_bytes_in_verified_dir_with_seq(
+            (&q_dir, &q_dir_id),
             "receipts.journal",
             b"ok-prefix\n",
             b"torn-bytes",
@@ -670,8 +672,8 @@ fn staging_store_and_error_display_cover_all_variants() -> Result<(), LocalStore
     ));
     assert_eq!(fs::read(&q_journal)?, b"ok-prefix\ntorn-bytes");
     assert!(matches!(
-        crate::staging::quarantine_torn_tail_bytes_with_seq(
-            &q_dir,
+        crate::staging::quarantine_torn_tail_bytes_in_verified_dir_with_seq(
+            (&q_dir, &q_dir_id),
             "receipts.journal",
             b"ok-prefix\n",
             b"torn-bytes",
@@ -686,8 +688,8 @@ fn staging_store_and_error_display_cover_all_variants() -> Result<(), LocalStore
 
     // Exact-ceiling boundary (`torn_tail.len() == max_bytes == 10`) succeeds and advances to seq 1.
     let retry_seq = AtomicU64::new(0);
-    let quarantined = crate::staging::quarantine_torn_tail_bytes_with_seq(
-        &q_dir,
+    let quarantined = crate::staging::quarantine_torn_tail_bytes_in_verified_dir_with_seq(
+        (&q_dir, &q_dir_id),
         "receipts.journal",
         b"ok-prefix\n",
         b"torn-bytes",
@@ -700,6 +702,34 @@ fn staging_store_and_error_display_cover_all_variants() -> Result<(), LocalStore
     let next_q = q_dir.join(format!("receipts.journal.torn.{}.1", std::process::id()));
     assert_eq!(fs::read(&next_q)?, b"torn-bytes");
     assert_eq!(fs::read(&q_journal)?, b"ok-prefix\n");
+
+    // On Unix, passing a mismatched pinned directory identity fails closed without mutating the
+    // journal, creating any new quarantine artifact in either the decoy or real directory, or
+    // advancing the candidate sequence counter.
+    #[cfg(unix)]
+    {
+        let decoy_dir = temp_dir("quarantine-decoy");
+        crate::staging::test_create_dir_all_owner_only(&decoy_dir)?;
+        let q_dir_entries_before = fs::read_dir(&q_dir)?.count();
+        let decoy_seq = AtomicU64::new(100);
+        assert!(matches!(
+            crate::staging::quarantine_torn_tail_bytes_in_verified_dir_with_seq(
+                (&decoy_dir, &q_dir_id),
+                "receipts.journal",
+                b"replaced\n",
+                b"tail",
+                64,
+                &decoy_seq,
+                4,
+            ),
+            Err(LocalStoreError::StoreNotFound)
+        ));
+        assert_eq!(fs::read_dir(&decoy_dir)?.count(), 0);
+        assert_eq!(fs::read_dir(&q_dir)?.count(), q_dir_entries_before);
+        assert_eq!(decoy_seq.load(Ordering::Relaxed), 100);
+        assert_eq!(fs::read(&q_journal)?, b"ok-prefix\n");
+        let _ = fs::remove_dir_all(&decoy_dir);
+    }
 
     // Opening LocalFloorStore on a LocalStagingStore directory fails closed without creating `floors/`.
     assert!(matches!(

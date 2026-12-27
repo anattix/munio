@@ -64,6 +64,10 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     exception scope coverage in `cargo xtask policy-check`.
 
 ### Changed
+- **Bounded orphan reclamation, Apple `O_EXEC` ABI verification, and shared verified-dir quarantine core (`munio-store-local`):**
+  - Enforced cumulative pass (`RECLAIM_MAX_PASSES = 64`) and visited-entry (`RECLAIM_MAX_VISITED_ENTRIES = 262_144`) budgets in `reclaim_orphan_entries_batched`, returning a non-fatal bounded `ReclaimOutcome { reclaimed, completed }` (with confirmed `(batch_size + 1)`-th orphan lookahead and durable directory sync whenever `reclaimed > 0`) so valid stores with large persistent directories open cleanly while deferring any remaining cleanup to subsequent opens.
+  - Added an Apple-gated test independently cross-checking `APPLE_O_EXEC_FLAG` and ancestor-walk flags against `libc::O_EXEC` and `libc::O_SEARCH` (`libc 0.2.191`).
+  - Consolidated torn-tail quarantine onto a single pinned-identity core (`quarantine_torn_tail_bytes_in_verified_dir_with_seq`) shared between production and collision tests and removed the test-only re-composition helpers.
 - **OpenBao baseline refresh (`munio-secrets`):** Refreshed `OpenBaoProvider` and PKI module
   documentation (`crates/munio-secrets/src/provider.rs`, `crates/munio-secrets/src/pki.rs`) and
   qualification test fixtures (`crates/munio-secrets/src/lib.rs`) from OpenBao `2.2.0` to the
