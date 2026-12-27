@@ -64,6 +64,11 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     exception scope coverage in `cargo xtask policy-check`.
 
 ### Changed
+- **OpenBao baseline refresh (`munio-secrets`):** Refreshed `OpenBaoProvider` and PKI module
+  documentation (`crates/munio-secrets/src/provider.rs`, `crates/munio-secrets/src/pki.rs`) and
+  qualification test fixtures (`crates/munio-secrets/src/lib.rs`) from OpenBao `2.2.0` to the
+  current `2.7.x` (`2.7.4`) baseline while preserving caller-controlled fail-closed version
+  pinning.
 - **Custody-seal scanner external macro trust boundary (`xtask`, `ci/gates.toml`, `CONTRIBUTING.md`, `docs/decisions/0006-quality-proofs.md`):**
   Added explicit `[gates.custody_seal_gate].allowed_external_macro_providers` governance so
   `cargo xtask policy-check` traverses every direct and transitive external dependency reachable
