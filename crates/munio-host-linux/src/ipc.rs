@@ -121,16 +121,16 @@ pub const fn classify_write_io_error_kind(kind: io::ErrorKind) -> WriteIoDisposi
     }
 }
 
-/// Verify that the current compilation target supports live Linux Unix-socket IPC (`SO_PEERCRED`).
+/// Verify that `target_os` supports live Linux Unix-socket IPC (`SO_PEERCRED`).
 ///
-/// Returns `Ok(())` on `target_os = "linux"` and fails closed with
-/// [`LinuxHostError::UnsupportedPlatform`] on all other operating systems.
+/// Returns `Ok(())` only for `"linux"` and fails closed with
+/// [`LinuxHostError::UnsupportedPlatform`] for all other operating-system identifiers.
 ///
 /// # Errors
 ///
-/// Returns [`LinuxHostError::UnsupportedPlatform`] on non-Linux targets.
-pub const fn ensure_linux_ipc_supported() -> Result<(), LinuxHostError> {
-    if cfg!(target_os = "linux") {
+/// Returns [`LinuxHostError::UnsupportedPlatform`] when `target_os` is not `"linux"`.
+pub const fn ensure_linux_ipc_supported_for_target(target_os: &str) -> Result<(), LinuxHostError> {
+    if matches!(target_os.as_bytes(), b"linux") {
         Ok(())
     } else {
         Err(LinuxHostError::UnsupportedPlatform)
@@ -313,14 +313,17 @@ mod tests {
     }
 
     #[test]
-    fn ensure_linux_ipc_supported_matches_compile_target() {
-        if cfg!(target_os = "linux") {
-            assert_eq!(ensure_linux_ipc_supported(), Ok(()));
-        } else {
+    fn ensure_linux_ipc_supported_for_target_accepts_only_lowercase_linux() {
+        assert_eq!(ensure_linux_ipc_supported_for_target("linux"), Ok(()));
+        for unsupported in ["macos", "windows", "freebsd", "LINUX", "linux ", ""] {
             assert_eq!(
-                ensure_linux_ipc_supported(),
+                ensure_linux_ipc_supported_for_target(unsupported),
                 Err(LinuxHostError::UnsupportedPlatform)
             );
         }
+        assert_eq!(
+            ensure_linux_ipc_supported_for_target(std::env::consts::OS).is_ok(),
+            cfg!(target_os = "linux")
+        );
     }
 }

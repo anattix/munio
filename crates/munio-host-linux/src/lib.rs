@@ -76,7 +76,8 @@ pub use facts::{
 pub use ipc::{
     MAX_LINUX_SOCKET_TIMEOUT_MICROS, MIN_LINUX_SOCKET_TIMEOUT_MICROS, ReadIoDisposition,
     WriteIoDisposition, clamp_linux_socket_timeout, classify_read_io_error_kind,
-    classify_write_io_error_kind, ensure_linux_ipc_supported, peer_identity_from_linux_ucred,
+    classify_write_io_error_kind, ensure_linux_ipc_supported_for_target,
+    peer_identity_from_linux_ucred,
 };
 #[cfg(target_os = "linux")]
 pub use linux_os::{LinuxOsSystemOps, LinuxUnixSocketConnection};
