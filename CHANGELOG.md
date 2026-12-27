@@ -25,6 +25,9 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
     `license.workspace = true` inheritance, structured `[[bundled_notices]]` records in
     `governance/legal-register.toml`, and byte-exact `NOTICE` parity against `Cargo.lock` and
     `cargo metadata --all-features`.
+- **Linux privileged host adapter backend and local IPC transport (`munio-host-linux`, `xtask`, `ci/gates.toml`, `governance/exceptions.toml`, `supply-chain/config.toml`):**
+  - Added the `#![forbid(unsafe_code)]` `munio-host-linux` crate implementing `munio_host::HostStepBackend` for all seven typed host actions (`CollectFacts`, `ManageFile`, `ApplyPolicySetting`, `ManageService`, `ManagePackage`, `ScheduleReboot`, and `VerifyPostcondition`), fail-closed Linux path/mode/identifier/sysctl confinement, deterministic Linux `/etc/os-release`, `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`, and `/proc/sys/kernel/random/boot_id` evidence parsers, bounded Unix domain socket timeout clamping and `SO_PEERCRED` peer-identity validation, and target-gated Linux OS adapters using safe `rustix` (`openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` and `ENOSYS` `O_NOFOLLOW | O_CLOEXEC` fallback, `SO_PEERCRED`, and `uname`).
+  - Added four bounded Kani proofs covering Linux managed-root confinement, `/proc/sys` sysctl path mapping, file mode bit restrictions, and IPC timeout/`SO_PEERCRED` bounds, and extended `xtask` dependency firewalls to isolate `munio-host-linux` from management-plane surfaces, trust-anchor, and management stores while enforcing per-crate `rustix` feature ceilings.
 - **Workflow hygiene and repository ruleset policy enforcement (`xtask`, `.github/workflows/ci.yml`, `.github/rulesets/branches.json`, `.github/rulesets/tags.json`):**
   - Enforced a closed admitted-workflow table (`ci.yml`, `pr-metadata.yml`, `scheduled.yml`) with
     per-workflow trigger allowlists, unconditional trigger denylists (`pull_request_target`,
