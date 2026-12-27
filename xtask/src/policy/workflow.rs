@@ -39,12 +39,33 @@ const PR_METADATA_ALLOWED_TRIGGERS: &[&str] = &["pull_request"];
 /// Allowed trigger events for `.github/workflows/scheduled.yml`.
 const SCHEDULED_ALLOWED_TRIGGERS: &[&str] = &["schedule", "workflow_dispatch"];
 
+/// Allowed trigger events for `.github/workflows/dependency-review.yml`.
+const DEPENDENCY_REVIEW_ALLOWED_TRIGGERS: &[&str] = &["pull_request"];
+
+/// Allowed trigger events for `.github/workflows/scorecard.yml`.
+const SCORECARD_ALLOWED_TRIGGERS: &[&str] = &["push", "schedule"];
+
+/// Allowed trigger events for `.github/workflows/security-scan.yml`.
+const SECURITY_SCAN_ALLOWED_TRIGGERS: &[&str] =
+    &["push", "pull_request", "schedule", "workflow_dispatch"];
+
 /// Closed table of admitted repository workflow files and their permitted trigger events.
 /// Any `.github/workflows/*.yml` or `*.yaml` file absent from this table fails closed.
 const ADMITTED_WORKFLOW_TRIGGERS: &[(&str, &[&str])] = &[
     ("ci.yml", CI_ALLOWED_TRIGGERS),
     ("pr-metadata.yml", PR_METADATA_ALLOWED_TRIGGERS),
     ("scheduled.yml", SCHEDULED_ALLOWED_TRIGGERS),
+    ("dependency-review.yml", DEPENDENCY_REVIEW_ALLOWED_TRIGGERS),
+    ("scorecard.yml", SCORECARD_ALLOWED_TRIGGERS),
+    ("security-scan.yml", SECURITY_SCAN_ALLOWED_TRIGGERS),
+];
+
+/// Closed per-workflow allowlist of job-level `write` permission keys.
+/// Top-level `permissions` remain strictly read-only for every workflow; any workflow absent from
+/// this table permits zero job-level `write` scopes.
+const ADMITTED_JOB_WRITE_PERMISSIONS: &[(&str, &[&str])] = &[
+    ("scorecard.yml", &["security-events", "id-token"]),
+    ("security-scan.yml", &["security-events"]),
 ];
 
 /// Pinned `ci.yml` concurrency group expression: groups pull requests by PR number so superseded
@@ -601,7 +622,7 @@ pub(super) fn render_pinned_mutation_shards_max_parallel_expr(cap: u32) -> Strin
     )
 }
 
-pub(super) fn job_has_read_only_permissions(job: &WorkflowJob) -> bool {
+fn job_has_allowed_permissions(job: &WorkflowJob, allowed_write_keys: &[&str]) -> bool {
     if job.permissions_empty_map {
         return true;
     }
@@ -613,9 +634,14 @@ pub(super) fn job_has_read_only_permissions(job: &WorkflowJob) -> bool {
     {
         return false;
     }
-    job.permissions
-        .values()
-        .all(|level| matches!(level.as_str(), "read" | "none"))
+    job.permissions.iter().all(|(key, level)| {
+        matches!(level.as_str(), "read" | "none")
+            || (level == "write" && allowed_write_keys.contains(&key.as_str()))
+    })
+}
+
+pub(super) fn job_has_read_only_permissions(job: &WorkflowJob) -> bool {
+    job_has_allowed_permissions(job, &[])
 }
 
 pub(super) fn strip_comment_outside_quotes(line: &str) -> &str {
@@ -3535,16 +3561,28 @@ fn validate_top_level_readonly_permissions(top: &WorkflowTopLevel) -> Result<(),
     Ok(())
 }
 
-fn validate_workflow_job_permissions(yaml: &str) -> Result<(), String> {
+fn allowed_job_write_permissions(file_name: &str) -> &'static [&'static str] {
+    ADMITTED_JOB_WRITE_PERMISSIONS
+        .iter()
+        .find(|&&(name, _)| name == file_name)
+        .map_or(&[], |&(_, keys)| keys)
+}
+
+fn validate_workflow_job_permissions_for_file(file_name: &str, yaml: &str) -> Result<(), String> {
+    let allowed_write_keys = allowed_job_write_permissions(file_name);
     for (_, job, job_err) in parse_workflow_jobs_raw(yaml, JobParseMode::AllJobsEnvAudit)? {
         if let Some(err) = job_err {
             return Err(err);
         }
-        if !job_has_read_only_permissions(&job) {
+        if !job_has_allowed_permissions(&job, allowed_write_keys) {
             return Err("forbidden-job-permission".to_owned());
         }
     }
     Ok(())
+}
+
+fn validate_workflow_job_permissions(yaml: &str) -> Result<(), String> {
+    validate_workflow_job_permissions_for_file("", yaml)
 }
 
 /// Reject empty, blank, whitespace-padded, control-character, non-single-space, or dynamic
@@ -3691,7 +3729,8 @@ pub(crate) fn validate_all_workflow_documents(
             .map_err(|err| format!("{file_name}: {err}"))?;
         validate_workflow_cache_contract(file_name, &top, content)
             .map_err(|err| format!("{file_name}: {err}"))?;
-        validate_workflow_job_permissions(content).map_err(|err| format!("{file_name}: {err}"))?;
+        validate_workflow_job_permissions_for_file(file_name, content)
+            .map_err(|err| format!("{file_name}: {err}"))?;
         let job_names = extract_workflow_job_contexts(content, true)
             .map_err(|err| format!("{file_name}: {err}"))?;
         let Some(&(_, allowed_triggers)) = ADMITTED_WORKFLOW_TRIGGERS
@@ -10457,16 +10496,177 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
 ";
+        let valid_dep_review_doc = "\
+name: Dependency Review
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+cache-mode: none
+jobs:
+  dependency-review:
+    name: Dependency Review
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+";
+        let valid_scorecard_doc = "\
+name: OpenSSF Scorecard
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '23 4 * * 2'
+permissions:
+  contents: read
+cache-mode: none
+jobs:
+  analysis:
+    name: Scorecard analysis
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+";
+        let valid_security_scan_doc = "\
+name: Security Scan
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '41 5 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+cache-mode: none
+jobs:
+  cargo-deny-sarif:
+    name: Cargo Deny SARIF
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+";
         assert_eq!(
             validate_all_workflow_documents(
                 &[
                     ("ci.yml", valid_ci_doc),
                     ("pr-metadata.yml", valid_pr_meta_doc),
                     ("scheduled.yml", valid_scheduled_doc),
+                    ("dependency-review.yml", valid_dep_review_doc),
+                    ("scorecard.yml", valid_scorecard_doc),
+                    ("security-scan.yml", valid_security_scan_doc),
                 ],
                 &required
             ),
             Ok(())
+        );
+        // Per-workflow job-level write allowlist remains strictly scoped and fail-closed.
+        assert_eq!(
+            validate_all_workflow_documents(
+                &[(
+                    "dependency-review.yml",
+                    &valid_dep_review_doc.replace(
+                        "runs-on: ubuntu-24.04\n",
+                        "runs-on: ubuntu-24.04\n    permissions:\n      security-events: write\n"
+                    )
+                )],
+                &required
+            ),
+            Err("dependency-review.yml: forbidden-job-permission".to_owned())
+        );
+        assert_eq!(
+            validate_all_workflow_documents(
+                &[(
+                    "security-scan.yml",
+                    &valid_security_scan_doc.replace(
+                        "      security-events: write\n",
+                        "      security-events: write\n      id-token: write\n"
+                    )
+                )],
+                &required
+            ),
+            Err("security-scan.yml: forbidden-job-permission".to_owned())
+        );
+        assert_eq!(
+            validate_all_workflow_documents(
+                &[(
+                    "security-scan.yml",
+                    &valid_security_scan_doc
+                        .replace("security-events: write", "security-events: unknown")
+                )],
+                &required
+            ),
+            Err("security-scan.yml: forbidden-job-permission".to_owned())
+        );
+        assert_eq!(
+            validate_all_workflow_documents(
+                &[(
+                    "security-scan.yml",
+                    &valid_security_scan_doc.replace(
+                        "    permissions:\n      contents: read\n      security-events: write\n",
+                        "    permissions: write-all\n"
+                    )
+                )],
+                &required
+            ),
+            Err("security-scan.yml: forbidden-job-permission".to_owned())
+        );
+        assert_eq!(
+            validate_all_workflow_documents(
+                &[(
+                    "scorecard.yml",
+                    &valid_scorecard_doc.replace(
+                        "contents: read\n      security-events: write",
+                        "contents: write\n      security-events: write"
+                    )
+                )],
+                &required
+            ),
+            Err("scorecard.yml: forbidden-job-permission".to_owned())
+        );
+        assert_eq!(
+            validate_all_workflow_documents(
+                &[(
+                    "scorecard.yml",
+                    &valid_scorecard_doc.replacen(
+                        "permissions:\n  contents: read\n",
+                        "permissions:\n  contents: read\n  security-events: write\n",
+                        1
+                    )
+                )],
+                &required
+            ),
+            Err("scorecard.yml: missing-readonly-permissions".to_owned())
+        );
+        assert_eq!(
+            validate_all_workflow_documents(
+                &[(
+                    "scorecard.yml",
+                    &valid_scorecard_doc.replace("  push:", "  workflow_dispatch:\n  push:")
+                )],
+                &required
+            ),
+            Err("scorecard.yml: unsupported-workflow-trigger".to_owned())
+        );
+        assert_eq!(
+            validate_all_workflow_documents(
+                &[(
+                    "dependency-review.yml",
+                    &valid_dep_review_doc
+                        .replace("  pull_request:", "  workflow_dispatch:\n  pull_request:")
+                )],
+                &required
+            ),
+            Err("dependency-review.yml: unsupported-workflow-trigger".to_owned())
         );
 
         // Unadmitted workflow files fail closed even when otherwise well-formed.

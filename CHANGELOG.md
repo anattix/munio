@@ -15,6 +15,19 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   retention/anchor-continuity obligations.
 
 ### Added
+- **Supply-chain security scanning, Scorecard, dependency review, and minimum publish-age gate
+  (`.github/dependabot.yml`, `.github/workflows/{security-scan,scorecard,dependency-review}.yml`,
+  `xtask`):**
+  - Added `.github/dependabot.yml` scoped strictly to `github-actions` updates with a 7-day
+    cooldown aligned with `[dependency_updates].minimum_publish_age_days`, enforced fail-closed by
+    `xtask policy-check` (rejecting `cargo` ecosystems and cooldown drift).
+  - Added `.github/workflows/security-scan.yml` (pinned `cargo-deny` SARIF 2.1.0 upload),
+    `.github/workflows/scorecard.yml` (pinned OpenSSF Scorecard SARIF upload), and
+    `.github/workflows/dependency-review.yml` (pull-request dependency severity gate).
+  - Added `xtask deps-age --check --diff-base <rev>` and wired it into `Supply-Chain Gates` for
+    pull requests to enforce the minimum publish-age gate on newly added or updated registry crates
+    in `Cargo.lock`, with bounded (`<= 30`-day), security-approved `kind = "dependency-age"`
+    exceptions in `governance/exceptions.toml`.
 - **Structured issue forms and pull request template (`.github/ISSUE_TEMPLATE/`,
   `.github/PULL_REQUEST_TEMPLATE.md`):**
   - Replaced legacy issue templates with structured GitHub Issue Forms (`bug.yml`,

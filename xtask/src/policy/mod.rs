@@ -1508,7 +1508,7 @@ pub(crate) fn validate_gate_network_declarations(gates_toml: &str) -> Result<(),
     Ok(())
 }
 
-fn civil_from_unix_days(days_since_epoch: i64) -> (u32, u32, u32) {
+pub(crate) fn civil_from_unix_days(days_since_epoch: i64) -> (u32, u32, u32) {
     let z = days_since_epoch + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -1573,16 +1573,127 @@ struct GovernanceExceptionDraft {
     risk: Option<String>,
     compensating_controls: Option<Vec<String>>,
     review_by: Option<String>,
+    kind: Option<String>,
+    package: Option<String>,
+    version: Option<String>,
+    advisory: Option<String>,
+    approved_by_role: Option<String>,
+    expires: Option<String>,
+}
+
+/// Validated temporary `kind = "dependency-age"` exception bypassing the minimum publish-age gate
+/// for one exact `(package, version)` pair under an active security advisory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ValidatedDependencyAgeException {
+    pub(crate) package: String,
+    pub(crate) version: String,
+    pub(crate) advisory: String,
+    pub(crate) expires: (u32, u32, u32),
 }
 
 /// Validated governance exception record parsed once by [`validate_governance_exceptions`] and
-/// reused directly by downstream checks such as [`validate_supply_chain_vet_exemptions`].
+/// reused directly by downstream checks such as [`validate_supply_chain_vet_exemptions`] and
+/// `xtask deps-age`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ValidatedGovernanceException {
     pub(crate) id: String,
     pub(crate) status: String,
     pub(crate) scope: Vec<String>,
     pub(crate) vet_exemptions: Vec<(String, String)>,
+    pub(crate) dependency_age: Option<ValidatedDependencyAgeException>,
+}
+
+const MAX_DEPENDENCY_AGE_EXCEPTION_DAYS: u64 = 30;
+
+fn is_valid_rustsec_advisory(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix("RUSTSEC-") else {
+        return false;
+    };
+    let Some((year_str, seq_str)) = rest.split_once('-') else {
+        return false;
+    };
+    if year_str.len() != 4
+        || !year_str.bytes().all(|b| b.is_ascii_digit())
+        || seq_str.len() < 4
+        || !seq_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    year_str.parse::<u32>().is_ok_and(|year| year >= 2017)
+}
+
+fn finalize_dependency_age_exception(
+    draft: GovernanceExceptionDraft,
+    registered_roles: &BTreeSet<String>,
+    seen_dep_age: &mut BTreeSet<(String, String)>,
+    today_utc: (u32, u32, u32),
+) -> Result<ValidatedGovernanceException, String> {
+    if draft.id.is_some()
+        || draft.status.is_some()
+        || draft.owner.is_some()
+        || draft.scope.is_some()
+        || draft.vet_exemptions.is_some()
+        || draft.risk.is_some()
+        || draft.compensating_controls.is_some()
+        || draft.review_by.is_some()
+    {
+        return Err("dependency-age-exception-invalid".to_owned());
+    }
+    let package = draft
+        .package
+        .filter(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+        .ok_or_else(|| "dependency-age-exception-invalid".to_owned())?;
+    let version = draft
+        .version
+        .filter(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+        })
+        .ok_or_else(|| "dependency-age-exception-invalid".to_owned())?;
+    let advisory = draft
+        .advisory
+        .filter(|s| is_valid_rustsec_advisory(s))
+        .ok_or_else(|| "dependency-age-exception-invalid".to_owned())?;
+    let approved_by_role = draft
+        .approved_by_role
+        .filter(|role| role == "security" && registered_roles.contains(role))
+        .ok_or_else(|| "dependency-age-exception-invalid".to_owned())?;
+    let _ = approved_by_role;
+    let expires_raw = draft
+        .expires
+        .ok_or_else(|| "dependency-age-exception-invalid".to_owned())?;
+    let expires = parse_iso_date_ymd(&expires_raw)
+        .map_err(|_| "dependency-age-exception-invalid".to_owned())?;
+    if expires < today_utc {
+        return Err("overdue-governance-exception".to_owned());
+    }
+    let today_days = crate::deps_age::days_from_civil_utc(today_utc.0, today_utc.1, today_utc.2)
+        .map_err(|_| "dependency-age-exception-invalid".to_owned())?;
+    let expires_days = crate::deps_age::days_from_civil_utc(expires.0, expires.1, expires.2)
+        .map_err(|_| "dependency-age-exception-invalid".to_owned())?;
+    if expires_days.saturating_sub(today_days) > MAX_DEPENDENCY_AGE_EXCEPTION_DAYS {
+        return Err("dependency-age-exception-invalid".to_owned());
+    }
+    if !seen_dep_age.insert((package.clone(), version.clone())) {
+        return Err("dependency-age-exception-invalid".to_owned());
+    }
+    Ok(ValidatedGovernanceException {
+        id: String::new(),
+        status: String::new(),
+        scope: Vec::new(),
+        vet_exemptions: Vec::new(),
+        dependency_age: Some(ValidatedDependencyAgeException {
+            package,
+            version,
+            advisory,
+            expires,
+        }),
+    })
 }
 
 fn parse_vet_exemption_spec(raw: &str) -> Result<(String, String), String> {
@@ -1604,8 +1715,28 @@ fn finalize_governance_exception(
     repo_root: &Path,
     registered_roles: &BTreeSet<String>,
     seen_ids: &mut BTreeSet<String>,
+    seen_dep_age: &mut BTreeSet<(String, String)>,
     today_utc: (u32, u32, u32),
 ) -> Result<ValidatedGovernanceException, String> {
+    if let Some(kind) = draft.kind.as_deref() {
+        if kind == "dependency-age" {
+            return finalize_dependency_age_exception(
+                draft,
+                registered_roles,
+                seen_dep_age,
+                today_utc,
+            );
+        }
+        return Err("dependency-age-exception-invalid".to_owned());
+    }
+    if draft.package.is_some()
+        || draft.version.is_some()
+        || draft.advisory.is_some()
+        || draft.approved_by_role.is_some()
+        || draft.expires.is_some()
+    {
+        return Err("malformed-governance-exception".to_owned());
+    }
     let id = draft
         .id
         .filter(|s| !s.trim().is_empty())
@@ -1679,6 +1810,7 @@ fn finalize_governance_exception(
         status,
         scope,
         vet_exemptions: parsed_vet_exemptions,
+        dependency_age: None,
     })
 }
 
@@ -1705,6 +1837,7 @@ pub(crate) fn validate_governance_exceptions(
     let mut schema_version_ok = false;
     let mut current: Option<GovernanceExceptionDraft> = None;
     let mut seen_ids = BTreeSet::new();
+    let mut seen_dep_age = BTreeSet::new();
     let mut validated = Vec::new();
     let mut active_array_field: Option<ExceptionArrayField> = None;
     let mut array_collector = TomlArrayCollector::default();
@@ -1742,6 +1875,7 @@ pub(crate) fn validate_governance_exceptions(
                     repo_root,
                     &registered_roles,
                     &mut seen_ids,
+                    &mut seen_dep_age,
                     today_utc,
                 )?);
             }
@@ -1767,7 +1901,8 @@ pub(crate) fn validate_governance_exceptions(
             return Err("malformed-governance-exception".to_owned());
         };
         match key {
-            "id" | "status" | "owner" | "risk" | "review_by" => {
+            "id" | "status" | "owner" | "risk" | "review_by" | "kind" | "package" | "version"
+            | "advisory" | "approved_by_role" | "expires" => {
                 let Some(unquoted) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
                     return Err("malformed-governance-exception".to_owned());
                 };
@@ -1777,6 +1912,12 @@ pub(crate) fn validate_governance_exceptions(
                     "owner" => &mut draft.owner,
                     "risk" => &mut draft.risk,
                     "review_by" => &mut draft.review_by,
+                    "kind" => &mut draft.kind,
+                    "package" => &mut draft.package,
+                    "version" => &mut draft.version,
+                    "advisory" => &mut draft.advisory,
+                    "approved_by_role" => &mut draft.approved_by_role,
+                    "expires" => &mut draft.expires,
                     _ => return Err("malformed-governance-exception".to_owned()),
                 };
                 if slot.is_some() {
@@ -1822,10 +1963,214 @@ pub(crate) fn validate_governance_exceptions(
             repo_root,
             &registered_roles,
             &mut seen_ids,
+            &mut seen_dep_age,
             today_utc,
         )?);
     }
     Ok(validated)
+}
+
+fn unquote_dependabot_scalar(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("invalid-dependabot-config".to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        return rest
+            .strip_suffix('"')
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "invalid-dependabot-config".to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix('\'') {
+        return rest
+            .strip_suffix('\'')
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "invalid-dependabot-config".to_owned());
+    }
+    Ok(trimmed)
+}
+
+/// Validate `.github/dependabot.yml` against `ci/gates.toml`:
+/// - requires `version: 2` and at least one `updates` entry;
+/// - forbids any `package-ecosystem` other than `"github-actions"` (for example `"cargo"`);
+/// - requires `directory: "/"`, `open-pull-requests-limit >= 1`, and `cooldown.default-days`
+///   matching `[dependency_updates].minimum_publish_age_days`.
+pub(crate) fn validate_dependabot_policy(
+    dependabot_yml: &str,
+    gates_toml: &str,
+) -> Result<(), String> {
+    let expected_cooldown = crate::deps_age::parse_minimum_publish_age_days(gates_toml)?;
+
+    #[derive(Default)]
+    struct UpdateEntry {
+        ecosystem: Option<String>,
+        directory: Option<String>,
+        cooldown_days: Option<u64>,
+        pr_limit: Option<u64>,
+    }
+
+    let finalize_entry = |entry: UpdateEntry| -> Result<(), String> {
+        let eco = entry
+            .ecosystem
+            .ok_or_else(|| "invalid-dependabot-config".to_owned())?;
+        if eco != "github-actions" {
+            return Err("forbidden-dependabot-ecosystem".to_owned());
+        }
+        if entry.directory.as_deref() != Some("/") {
+            return Err("invalid-dependabot-config".to_owned());
+        }
+        if !entry.pr_limit.is_some_and(|n| n >= 1) {
+            return Err("invalid-dependabot-config".to_owned());
+        }
+        if entry.cooldown_days != Some(expected_cooldown) {
+            return Err("dependabot-cooldown-mismatch".to_owned());
+        }
+        Ok(())
+    };
+
+    let mut saw_version_2 = false;
+    let mut in_updates = false;
+    let mut in_cooldown = false;
+    let mut current: Option<UpdateEntry> = None;
+    let mut entry_count = 0usize;
+
+    for raw_line in dependabot_yml.lines() {
+        let indent = raw_line.bytes().take_while(|b| *b == b' ').count();
+        if raw_line[indent..].starts_with('\t') {
+            return Err("invalid-dependabot-config".to_owned());
+        }
+        let clean = strip_comment_outside_quotes(raw_line);
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "---" || trimmed == "..." {
+            return Err("invalid-dependabot-config".to_owned());
+        }
+        if indent == 0 {
+            in_cooldown = false;
+            if let Some(prev) = current.take() {
+                finalize_entry(prev)?;
+                entry_count = entry_count.saturating_add(1);
+            }
+            in_updates = false;
+            let Some((key, val)) = trimmed.split_once(':') else {
+                return Err("invalid-dependabot-config".to_owned());
+            };
+            match key.trim() {
+                "version" => {
+                    if saw_version_2 || unquote_dependabot_scalar(val)? != "2" {
+                        return Err("invalid-dependabot-config".to_owned());
+                    }
+                    saw_version_2 = true;
+                }
+                "updates" => {
+                    if !val.trim().is_empty() {
+                        return Err("invalid-dependabot-config".to_owned());
+                    }
+                    in_updates = true;
+                }
+                _ => return Err("invalid-dependabot-config".to_owned()),
+            }
+            continue;
+        }
+        if !in_updates {
+            return Err("invalid-dependabot-config".to_owned());
+        }
+        if indent == 2
+            && let Some(rest) = trimmed.strip_prefix("- ")
+        {
+            in_cooldown = false;
+            if let Some(prev) = current.take() {
+                finalize_entry(prev)?;
+                entry_count = entry_count.saturating_add(1);
+            }
+            let mut entry = UpdateEntry::default();
+            let Some((key, val)) = rest.trim().split_once(':') else {
+                return Err("invalid-dependabot-config".to_owned());
+            };
+            match key.trim() {
+                "package-ecosystem" => {
+                    entry.ecosystem = Some(unquote_dependabot_scalar(val)?.to_owned());
+                }
+                "directory" => {
+                    entry.directory = Some(unquote_dependabot_scalar(val)?.to_owned());
+                }
+                "open-pull-requests-limit" => {
+                    let parsed = unquote_dependabot_scalar(val)?
+                        .parse::<u64>()
+                        .map_err(|_| "invalid-dependabot-config".to_owned())?;
+                    entry.pr_limit = Some(parsed);
+                }
+                "cooldown" if val.trim().is_empty() => {
+                    in_cooldown = true;
+                }
+                _ => {}
+            }
+            current = Some(entry);
+            continue;
+        }
+        let Some(entry) = current.as_mut() else {
+            return Err("invalid-dependabot-config".to_owned());
+        };
+        if indent == 4 {
+            in_cooldown = false;
+            let Some((key, val)) = trimmed.split_once(':') else {
+                return Err("invalid-dependabot-config".to_owned());
+            };
+            match key.trim() {
+                "package-ecosystem" => {
+                    if entry.ecosystem.is_some() {
+                        return Err("invalid-dependabot-config".to_owned());
+                    }
+                    entry.ecosystem = Some(unquote_dependabot_scalar(val)?.to_owned());
+                }
+                "directory" => {
+                    if entry.directory.is_some() {
+                        return Err("invalid-dependabot-config".to_owned());
+                    }
+                    entry.directory = Some(unquote_dependabot_scalar(val)?.to_owned());
+                }
+                "open-pull-requests-limit" => {
+                    if entry.pr_limit.is_some() {
+                        return Err("invalid-dependabot-config".to_owned());
+                    }
+                    let parsed = unquote_dependabot_scalar(val)?
+                        .parse::<u64>()
+                        .map_err(|_| "invalid-dependabot-config".to_owned())?;
+                    entry.pr_limit = Some(parsed);
+                }
+                "cooldown" => {
+                    if !val.trim().is_empty() || entry.cooldown_days.is_some() {
+                        return Err("invalid-dependabot-config".to_owned());
+                    }
+                    in_cooldown = true;
+                }
+                _ => {}
+            }
+        } else if indent == 6 && in_cooldown {
+            let Some((key, val)) = trimmed.split_once(':') else {
+                return Err("invalid-dependabot-config".to_owned());
+            };
+            if key.trim() == "default-days" {
+                if entry.cooldown_days.is_some() {
+                    return Err("invalid-dependabot-config".to_owned());
+                }
+                let parsed = unquote_dependabot_scalar(val)?
+                    .parse::<u64>()
+                    .map_err(|_| "dependabot-cooldown-mismatch".to_owned())?;
+                entry.cooldown_days = Some(parsed);
+            }
+        }
+    }
+    if let Some(last) = current.take() {
+        finalize_entry(last)?;
+        entry_count = entry_count.saturating_add(1);
+    }
+    if !saw_version_2 || entry_count == 0 {
+        return Err("invalid-dependabot-config".to_owned());
+    }
+    Ok(())
 }
 
 /// Verify that every Windows or non-Unix portable source module under
@@ -3069,9 +3414,11 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     let ci_yml = read_text(repo_root, ".github/workflows/ci.yml")?;
     let pr_metadata_yml = read_text(repo_root, ".github/workflows/pr-metadata.yml")?;
     let scheduled_yml = read_text(repo_root, ".github/workflows/scheduled.yml")?;
+    let dependabot_yml = read_text(repo_root, ".github/dependabot.yml")?;
 
     validate_deny_bans(&deny_toml)?;
     validate_cooldown_projection(&cargo_config, &gates_toml)?;
+    validate_dependabot_policy(&dependabot_yml, &gates_toml)?;
     validate_release_provenance(&gatekeeper_toml)?;
     let gatekeeper_policy = crate::evidence::parse_gatekeeper_policy(&gatekeeper_toml)?;
     let identity_registry = crate::evidence::parse_identity_registry(&identities_toml)?;
@@ -6941,5 +7288,223 @@ notes = "Delta review completed."
             validate_identity_separation(&dup_perms),
             Err("duplicate-metadata-publisher-permission".to_owned())
         );
+    }
+
+    #[test]
+    fn validate_governance_exceptions_enforces_dependency_age_schema_horizon_and_uniqueness()
+    -> Result<(), String> {
+        let dir = create_private_temp_dir("munio-dep-age-exc")?;
+        let identities = "[roles]\nregistered = [\"lead\", \"security\"]\n";
+        let valid = "schema_version = 1\n\n\
+            [[exceptions]]\n\
+            kind = \"dependency-age\"\n\
+            package = \"ring-safe\"\n\
+            version = \"1.2.3-rc.1+build\"\n\
+            advisory = \"RUSTSEC-2026-0042\"\n\
+            approved_by_role = \"security\"\n\
+            expires = \"2027-01-26\"\n";
+        let parsed = validate_governance_exceptions(dir.path(), valid, identities, (2026, 12, 27))?;
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed[0].dependency_age,
+            Some(ValidatedDependencyAgeException {
+                package: "ring-safe".to_owned(),
+                version: "1.2.3-rc.1+build".to_owned(),
+                advisory: "RUSTSEC-2026-0042".to_owned(),
+                expires: (2027, 1, 26),
+            })
+        );
+        // Exact same-day expiry is accepted.
+        assert!(
+            validate_governance_exceptions(dir.path(), valid, identities, (2027, 1, 26)).is_ok()
+        );
+        // Past expiry is overdue.
+        assert_eq!(
+            validate_governance_exceptions(dir.path(), valid, identities, (2027, 1, 27)),
+            Err("overdue-governance-exception".to_owned())
+        );
+        // More than 30 days horizon is rejected.
+        assert_eq!(
+            validate_governance_exceptions(dir.path(), valid, identities, (2026, 12, 26)),
+            Err("dependency-age-exception-invalid".to_owned())
+        );
+
+        let no_security_role = "[roles]\nregistered = [\"lead\"]\n";
+        assert_eq!(
+            validate_governance_exceptions(dir.path(), valid, no_security_role, (2026, 12, 27)),
+            Err("dependency-age-exception-invalid".to_owned())
+        );
+
+        for bad in [
+            valid.replace("dependency-age", "other-kind"),
+            valid.replace("ring-safe", "bad crate!"),
+            valid.replace("1.2.3-rc.1+build", "1.2.3 bad"),
+            valid.replace("RUSTSEC-2026-0042", "CVE-2026-0042"),
+            valid.replace("RUSTSEC-2026-0042", "RUSTSEC-2016-0042"),
+            valid.replace("RUSTSEC-2026-0042", "RUSTSEC-202-0042"),
+            valid.replace("RUSTSEC-2026-0042", "RUSTSEC-02026-0042"),
+            valid.replace("RUSTSEC-2026-0042", "RUSTSEC-202a-0042"),
+            valid.replace("RUSTSEC-2026-0042", "RUSTSEC-2026-042"),
+            valid.replace("RUSTSEC-2026-0042", "RUSTSEC-2026-004a"),
+            valid.replace("RUSTSEC-2026-0042", "RUSTSEC-2026"),
+            valid.replace(
+                "approved_by_role = \"security\"",
+                "approved_by_role = \"lead\"",
+            ),
+            valid.replace("expires = \"2027-01-26\"", "expires = \"2027-02-30\""),
+            valid.replace("expires = \"2027-01-26\"\n", ""),
+            format!("{valid}id = \"mixed-field\"\n"),
+            format!("{valid}status = \"accepted\"\n"),
+            format!("{valid}owner = \"lead\"\n"),
+            format!("{valid}scope = [\"Cargo.toml\"]\n"),
+            format!("{valid}vet_exemptions = [\"bitflags 2.13.2\"]\n"),
+            format!("{valid}risk = \"low\"\n"),
+            format!("{valid}compensating_controls = [\"reviewed\"]\n"),
+            format!("{valid}review_by = \"2027-01-10\"\n"),
+            format!(
+                "{valid}\n[[exceptions]]\nkind = \"dependency-age\"\npackage = \"ring-safe\"\nversion = \"1.2.3-rc.1+build\"\nadvisory = \"RUSTSEC-2026-0099\"\napproved_by_role = \"security\"\nexpires = \"2027-01-10\"\n"
+            ),
+        ] {
+            assert_eq!(
+                validate_governance_exceptions(dir.path(), &bad, identities, (2026, 12, 27)),
+                Err("dependency-age-exception-invalid".to_owned()),
+                "expected dependency-age-exception-invalid for:\n{bad}"
+            );
+        }
+
+        // Standard exception with any stray dependency-age key fails closed.
+        let std_base = "schema_version = 1\n\n\
+            [[exceptions]]\n\
+            id = \"exc-1\"\n\
+            status = \"closed\"\n\
+            owner = \"lead\"\n\
+            scope = [\"Cargo.toml\"]\n\
+            risk = \"low\"\n\
+            compensating_controls = [\"reviewed\"]\n\
+            review_by = \"2027-01-10\"\n";
+        for stray_field in [
+            "package = \"stray\"\n",
+            "version = \"1.0.0\"\n",
+            "advisory = \"RUSTSEC-2026-0001\"\n",
+            "approved_by_role = \"security\"\n",
+            "expires = \"2027-01-10\"\n",
+        ] {
+            let stray_dep_key = format!("{std_base}{stray_field}");
+            assert_eq!(
+                validate_governance_exceptions(
+                    dir.path(),
+                    &stray_dep_key,
+                    identities,
+                    (2026, 12, 27)
+                ),
+                Err("malformed-governance-exception".to_owned()),
+                "expected malformed-governance-exception for stray field: {stray_field}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validate_dependabot_policy_enforces_actions_only_and_cooldown_parity() {
+        let gates = "[dependency_updates]\nminimum_publish_age_days = 7\n";
+        let valid = "\
+version: 2
+updates:
+  - package-ecosystem: \"github-actions\"
+    directory: \"/\"
+    schedule:
+      interval: \"monthly\"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 1
+    labels:
+      - \"kind/dependency\"
+";
+        assert_eq!(validate_dependabot_policy(valid, gates), Ok(()));
+        // Single-quoted scalars and alternative first keys in `- ` list items remain valid.
+        let single_quoted = "\
+version: 2
+updates:
+  - directory: '/'
+    package-ecosystem: 'github-actions'
+    open-pull-requests-limit: 1
+    cooldown:
+      default-days: 7
+";
+        assert_eq!(validate_dependabot_policy(single_quoted, gates), Ok(()));
+        let limit_first = "\
+version: 2
+updates:
+  - open-pull-requests-limit: 1
+    package-ecosystem: \"github-actions\"
+    directory: \"/\"
+    cooldown:
+      default-days: 7
+";
+        assert_eq!(validate_dependabot_policy(limit_first, gates), Ok(()));
+        let cooldown_first = "\
+version: 2
+updates:
+  - cooldown:
+      default-days: 7
+    package-ecosystem: \"github-actions\"
+    directory: \"/\"
+    open-pull-requests-limit: 1
+";
+        assert_eq!(validate_dependabot_policy(cooldown_first, gates), Ok(()));
+        assert_eq!(
+            validate_dependabot_policy(
+                &cooldown_first.replace("  - cooldown:\n", "  - cooldown: inline\n"),
+                gates
+            ),
+            Err("dependabot-cooldown-mismatch".to_owned())
+        );
+        assert_eq!(
+            validate_dependabot_policy(&valid.replace("\"github-actions\"", "\"cargo\""), gates),
+            Err("forbidden-dependabot-ecosystem".to_owned())
+        );
+        assert_eq!(
+            validate_dependabot_policy(&valid.replace("default-days: 7", "default-days: 3"), gates),
+            Err("dependabot-cooldown-mismatch".to_owned())
+        );
+        assert_eq!(
+            validate_dependabot_policy(
+                &valid.replace("default-days: 7", "default-days: abc"),
+                gates
+            ),
+            Err("dependabot-cooldown-mismatch".to_owned())
+        );
+        assert_eq!(
+            validate_dependabot_policy(
+                &valid.replace("    cooldown:\n      default-days: 7\n", ""),
+                gates
+            ),
+            Err("dependabot-cooldown-mismatch".to_owned())
+        );
+        for bad in [
+            valid.replace("version: 2", "version: 1"),
+            valid.replace("directory: \"/\"", "directory: \"/sub\""),
+            valid.replace("directory: \"/\"", "directory: ''"),
+            valid.replace("open-pull-requests-limit: 1", "open-pull-requests-limit: 0"),
+            valid.replace("open-pull-requests-limit: 1", "open-pull-requests-limit: x"),
+            valid.replace("    cooldown:\n", "    cooldown: inline\n"),
+            "version: 2\nupdates:\n".to_owned(),
+            "---\nversion: 2\nupdates:\n".to_owned(),
+            format!("{valid}...\n"),
+            format!("{valid}      ---\n"),
+            format!("{valid}      ...\n"),
+            "version: 2\n\tupdates:\n".to_owned(),
+            format!("{valid}    directory: \"/\"\n"),
+            format!("{valid}    package-ecosystem: \"github-actions\"\n"),
+            format!("{valid}    open-pull-requests-limit: 2\n"),
+            format!("{valid}    cooldown:\n      default-days: 7\n"),
+            "version: 2\nunknown: 1\n".to_owned(),
+        ] {
+            assert_eq!(
+                validate_dependabot_policy(&bad, gates),
+                Err("invalid-dependabot-config".to_owned()),
+                "expected invalid-dependabot-config for:\n{bad}"
+            );
+        }
     }
 }
