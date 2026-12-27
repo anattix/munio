@@ -2,6 +2,7 @@
 //! (`ADR-0006` decision scope).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use crate::cli::{
     MAX_MUTANT_SHARDS, validate_git_rev_arg, validate_mutant_shard, validate_plan_digest,
@@ -11,6 +12,8 @@ use crate::hygiene::try_sha256_hex;
 
 /// Schema version for canonical mutation plan JSON artifacts.
 pub(crate) const MUTATION_PLAN_SCHEMA_VERSION: u64 = 1;
+/// Schema version for out-of-checkout mutation plan diagnostics JSON artifacts.
+pub(crate) const MUTATION_PLAN_DIAGNOSTICS_SCHEMA_VERSION: u64 = 1;
 /// Per-command wall-clock timeout in seconds passed to `cargo mutants --timeout`.
 ///
 /// `cargo-mutants` applies `--timeout` to the cold full-workspace `Unmutated baseline` `cargo test`
@@ -70,6 +73,29 @@ pub(crate) struct MutationPlan {
     pub(crate) targets: Vec<String>,
     pub(crate) shards: Vec<String>,
     pub(crate) plan_digest: String,
+}
+
+/// Out-of-checkout diagnostics recorded alongside a [`MutationPlan`] without altering canonical
+/// plan JSON or its SHA-256 `plan_digest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MutationPlanDiagnostics {
+    pub(crate) schema_version: u64,
+    pub(crate) head_oid: String,
+    pub(crate) base_oid: Option<String>,
+    pub(crate) mode: MutationMode,
+    pub(crate) reason: String,
+    pub(crate) plan_digest: String,
+    pub(crate) changed_paths_total: usize,
+    pub(crate) inert_paths: Vec<String>,
+    pub(crate) scoped_rust_paths: Vec<String>,
+    pub(crate) non_inert_non_scoped_paths: Vec<String>,
+    pub(crate) affected_packages: Vec<String>,
+    pub(crate) reverse_dependency_closure: Vec<String>,
+    pub(crate) closure_target_count: usize,
+    pub(crate) declared_target_count: usize,
+    pub(crate) selected_target_count: usize,
+    pub(crate) shard_count: usize,
+    pub(crate) preparation_failure_class: Option<String>,
 }
 
 /// Validate a 40-character lowercase hexadecimal Git commit object ID (trimming surrounding
@@ -521,24 +547,121 @@ fn git_changed_paths_against_base(
     git: &dyn GitRunner,
     base_rev: &str,
     head_oid: &str,
-) -> Result<(String, Vec<String>), String> {
-    let base_oid = git_resolve_commit_oid(git, base_rev)?;
-    let merge_raw = git.run_git(&["merge-base", &base_oid, head_oid])?;
-    let merge_text = String::from_utf8(merge_raw).map_err(|_| "invalid-git-oid".to_owned())?;
-    let merge_base = validate_git_oid_hex(&merge_text)?.to_owned();
-    let diff_raw = git.run_git(&[
-        "-c",
-        "core.quotePath=false",
-        "-c",
-        "diff.renames=false",
-        "diff",
-        "--name-only",
-        "-z",
-        &merge_base,
-        head_oid,
-    ])?;
-    let changed_paths = parse_nul_delimited_paths(&diff_raw)?;
+) -> Result<(String, Vec<String>), &'static str> {
+    let base_oid =
+        git_resolve_commit_oid(git, base_rev).map_err(|_| "git-base-resolution-failed")?;
+    let merge_raw = git
+        .run_git(&["merge-base", &base_oid, head_oid])
+        .map_err(|_| "git-merge-base-failed")?;
+    let merge_text = String::from_utf8(merge_raw).map_err(|_| "git-merge-base-failed")?;
+    let merge_base = validate_git_oid_hex(&merge_text)
+        .map_err(|_| "git-merge-base-failed")?
+        .to_owned();
+    let diff_raw = git
+        .run_git(&[
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "diff.renames=false",
+            "diff",
+            "--name-only",
+            "-z",
+            &merge_base,
+            head_oid,
+        ])
+        .map_err(|_| "git-diff-failed")?;
+    let changed_paths =
+        parse_nul_delimited_paths(&diff_raw).map_err(|_| "git-diff-parse-failed")?;
     Ok((merge_base, changed_paths))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper assembling all structured diagnostic fields alongside a signed plan"
+)]
+fn build_diagnostics(
+    plan: &MutationPlan,
+    changed_paths_total: usize,
+    inert_paths: Vec<String>,
+    scoped_rust_paths: Vec<String>,
+    non_inert_non_scoped_paths: Vec<String>,
+    affected_packages: Vec<String>,
+    reverse_dependency_closure: Vec<String>,
+    closure_target_count: usize,
+    declared_target_count: usize,
+    preparation_failure_class: Option<&str>,
+) -> MutationPlanDiagnostics {
+    MutationPlanDiagnostics {
+        schema_version: MUTATION_PLAN_DIAGNOSTICS_SCHEMA_VERSION,
+        head_oid: plan.head_oid.clone(),
+        base_oid: plan.base_oid.clone(),
+        mode: plan.mode,
+        reason: plan.reason.clone(),
+        plan_digest: plan.plan_digest.clone(),
+        changed_paths_total,
+        inert_paths,
+        scoped_rust_paths,
+        non_inert_non_scoped_paths,
+        affected_packages,
+        reverse_dependency_closure,
+        closure_target_count,
+        declared_target_count,
+        selected_target_count: plan.targets.len(),
+        shard_count: plan.shards.len(),
+        preparation_failure_class: preparation_failure_class.map(str::to_owned),
+    }
+}
+
+/// Render [`MutationPlanDiagnostics`] as compact JSON suitable for writing outside the checkout.
+pub(crate) fn render_mutation_plan_diagnostics_json(diag: &MutationPlanDiagnostics) -> String {
+    let base_json = match diag.base_oid.as_deref() {
+        Some(oid) => format!("\"{oid}\""),
+        None => "null".to_owned(),
+    };
+    let failure_json = match diag.preparation_failure_class.as_deref() {
+        Some(cls) => format!("\"{cls}\""),
+        None => "null".to_owned(),
+    };
+    format!(
+        r#"{{"schema_version":{},"head_oid":"{}","base_oid":{},"mode":"{}","reason":"{}","plan_digest":"{}","changed_paths_total":{},"inert_paths":[{}],"scoped_rust_paths":[{}],"non_inert_non_scoped_paths":[{}],"affected_packages":[{}],"reverse_dependency_closure":[{}],"closure_target_count":{},"declared_target_count":{},"selected_target_count":{},"shard_count":{},"preparation_failure_class":{}}}"#,
+        diag.schema_version,
+        diag.head_oid,
+        base_json,
+        diag.mode.as_str(),
+        diag.reason,
+        diag.plan_digest,
+        diag.changed_paths_total,
+        format_json_string_array(&diag.inert_paths),
+        format_json_string_array(&diag.scoped_rust_paths),
+        format_json_string_array(&diag.non_inert_non_scoped_paths),
+        format_json_string_array(&diag.affected_packages),
+        format_json_string_array(&diag.reverse_dependency_closure),
+        diag.closure_target_count,
+        diag.declared_target_count,
+        diag.selected_target_count,
+        diag.shard_count,
+        failure_json,
+    )
+}
+
+/// Validate that a canonical diagnostics output directory lies strictly outside the repository
+/// checkout and that the target filename is a single safe path component.
+pub(crate) fn validate_diagnostics_output_path(
+    canonical_repo_root: &Path,
+    canonical_parent: &Path,
+    file_name: &str,
+) -> Result<(), String> {
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains(['/', '\\', '\0'])
+    {
+        return Err("invalid-diagnostics-file-path".to_owned());
+    }
+    if canonical_parent.starts_with(canonical_repo_root) {
+        return Err("diagnostics-file-inside-checkout".to_owned());
+    }
+    Ok(())
 }
 
 fn build_signed_plan(
@@ -570,24 +693,9 @@ fn build_signed_plan(
     })
 }
 
-/// Compute a fail-closed, digest-bound [`MutationPlan`] using the provided [`GitRunner`] and
-/// offline workspace metadata JSON.
-///
-/// - Resolving `HEAD` is mandatory so every plan is cryptographically bound to an immutable commit.
-/// - When `diff_base` is `None`, selects a full-workspace sweep across `full_shards`.
-/// - When `diff_base` is `Some(_)`, checks working tree cleanliness and computes changed paths
-///   between `merge-base(diff_base, HEAD)` and `HEAD`.
-/// - Any dirty tree, Git failure, empty diff, or changed path outside the explicit opt-in inert
-///   allowlist and non-`xtask` workspace Rust files (`src/**/*.rs`, `tests/**/*.rs`) fails closed
-///   to a full-workspace sweep.
-/// - When only explicitly allowlisted inert files change, selects `Skip` mode with zero shards.
-/// - When one or more non-`xtask` workspace Rust files change (plus optional inert files), expands
-///   the changed packages across their full transitive reverse-dependency closure (normal, dev,
-///   build, and target-specific workspace edges). Any metadata error, `xtask` inclusion in the
-///   closure, empty target set for changed packages, or closure exceeding 50% of declared
-///   workspace targets fails closed to a full-workspace sweep; otherwise selects `Scoped` mode in
-///   canonical `declared_targets` order across `pr_shards`.
-pub(crate) fn plan_mutations(
+/// Compute a fail-closed, digest-bound [`MutationPlan`] together with out-of-checkout
+/// [`MutationPlanDiagnostics`] using the provided [`GitRunner`] and offline workspace metadata.
+pub(crate) fn plan_mutations_with_diagnostics(
     git: &dyn GitRunner,
     diff_base: Option<&str>,
     declared_targets: &[String],
@@ -595,7 +703,7 @@ pub(crate) fn plan_mutations(
     metadata_json: Result<&str, &str>,
     pr_shards: u32,
     full_shards: u32,
-) -> Result<MutationPlan, String> {
+) -> Result<(MutationPlan, MutationPlanDiagnostics), String> {
     validate_declared_targets(declared_targets, package_roots)?;
     let pr_shard_specs = build_shard_specs(pr_shards)?;
     let full_shard_specs = build_shard_specs(full_shards)?;
@@ -607,151 +715,327 @@ pub(crate) fn plan_mutations(
     }
     let head_oid =
         git_resolve_commit_oid(git, "HEAD").map_err(|_| "git-head-resolution-failed".to_owned())?;
+    let declared_count = declared_targets.len();
 
     let Some(base_rev) = diff_base else {
-        return build_signed_plan(
+        let plan = build_signed_plan(
             head_oid,
             None,
             MutationMode::Full,
             "full-workspace-requested",
             declared_targets.to_vec(),
             full_shard_specs,
+        )?;
+        let diag = build_diagnostics(
+            &plan,
+            0,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            0,
+            declared_count,
+            None,
         );
+        return Ok((plan, diag));
     };
 
     match git_is_working_tree_clean(git) {
         Ok(true) => {}
         Ok(false) => {
-            return build_signed_plan(
+            let plan = build_signed_plan(
                 head_oid,
                 None,
                 MutationMode::Full,
                 "dirty-working-tree",
                 declared_targets.to_vec(),
                 full_shard_specs,
+            )?;
+            let diag = build_diagnostics(
+                &plan,
+                0,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                0,
+                declared_count,
+                Some("dirty-working-tree"),
             );
+            return Ok((plan, diag));
         }
         Err(_) => {
-            return build_signed_plan(
+            let plan = build_signed_plan(
                 head_oid,
                 None,
                 MutationMode::Full,
                 "diff-computation-failed",
                 declared_targets.to_vec(),
                 full_shard_specs,
+            )?;
+            let diag = build_diagnostics(
+                &plan,
+                0,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                0,
+                declared_count,
+                Some("git-status-failed"),
             );
+            return Ok((plan, diag));
         }
     }
 
-    let Ok((merge_base, changed_paths)) = git_changed_paths_against_base(git, base_rev, &head_oid)
-    else {
-        return build_signed_plan(
-            head_oid,
-            None,
-            MutationMode::Full,
-            "diff-computation-failed",
-            declared_targets.to_vec(),
-            full_shard_specs,
-        );
+    let (merge_base, changed_paths) = match git_changed_paths_against_base(git, base_rev, &head_oid)
+    {
+        Ok(pair) => pair,
+        Err(failure_class) => {
+            let plan = build_signed_plan(
+                head_oid,
+                None,
+                MutationMode::Full,
+                "diff-computation-failed",
+                declared_targets.to_vec(),
+                full_shard_specs,
+            )?;
+            let diag = build_diagnostics(
+                &plan,
+                0,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                0,
+                declared_count,
+                Some(failure_class),
+            );
+            return Ok((plan, diag));
+        }
     };
 
     if changed_paths.is_empty() {
-        return build_signed_plan(
+        let plan = build_signed_plan(
             head_oid,
             Some(merge_base),
             MutationMode::Full,
             "empty-diff-range",
             declared_targets.to_vec(),
             full_shard_specs,
+        )?;
+        let diag = build_diagnostics(
+            &plan,
+            0,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            0,
+            declared_count,
+            Some("empty-diff-range"),
         );
+        return Ok((plan, diag));
     }
 
-    let has_non_inert_non_scoped = changed_paths
+    let changed_total = changed_paths.len();
+    let mut inert_paths = Vec::new();
+    let mut scoped_rust_paths = Vec::new();
+    let mut non_inert_non_scoped_paths = Vec::new();
+    let mut changed_packages: BTreeSet<&str> = BTreeSet::new();
+    for path in &changed_paths {
+        if is_scoped_package_rust_path(path, package_roots) {
+            scoped_rust_paths.push(path.clone());
+            if let Some(pkg) = owning_package_root(path, package_roots) {
+                changed_packages.insert(pkg);
+            }
+        } else if is_inert_path(path) {
+            inert_paths.push(path.clone());
+        } else {
+            non_inert_non_scoped_paths.push(path.clone());
+        }
+    }
+    let affected_packages_vec: Vec<String> = changed_packages
         .iter()
-        .any(|path| !is_scoped_package_rust_path(path, package_roots) && !is_inert_path(path));
-    if has_non_inert_non_scoped {
-        return build_signed_plan(
+        .map(|pkg| (*pkg).to_owned())
+        .collect();
+
+    if !non_inert_non_scoped_paths.is_empty() {
+        let plan = build_signed_plan(
             head_oid,
             Some(merge_base),
             MutationMode::Full,
             "non-inert-path-changed",
             declared_targets.to_vec(),
             full_shard_specs,
+        )?;
+        let diag = build_diagnostics(
+            &plan,
+            changed_total,
+            inert_paths,
+            scoped_rust_paths,
+            non_inert_non_scoped_paths,
+            affected_packages_vec,
+            Vec::new(),
+            0,
+            declared_count,
+            None,
         );
+        return Ok((plan, diag));
     }
 
-    let changed_packages: BTreeSet<&str> = changed_paths
-        .iter()
-        .filter(|path| is_scoped_package_rust_path(path, package_roots))
-        .filter_map(|path| owning_package_root(path, package_roots))
-        .collect();
     if changed_packages.is_empty() {
-        return build_signed_plan(
+        let plan = build_signed_plan(
             head_oid,
             Some(merge_base),
             MutationMode::Skip,
             "inert-files-only",
             Vec::new(),
             Vec::new(),
+        )?;
+        let diag = build_diagnostics(
+            &plan,
+            changed_total,
+            inert_paths,
+            scoped_rust_paths,
+            non_inert_non_scoped_paths,
+            affected_packages_vec,
+            Vec::new(),
+            0,
+            declared_count,
+            None,
         );
+        return Ok((plan, diag));
     }
 
     let Ok(rev_deps) = metadata_json
         .map_err(|_| "workspace-metadata-failed".to_owned())
         .and_then(|json| parse_workspace_reverse_dependencies(json, package_roots))
     else {
-        return build_signed_plan(
+        let plan = build_signed_plan(
             head_oid,
             Some(merge_base),
             MutationMode::Full,
             "workspace-metadata-failed",
             declared_targets.to_vec(),
             full_shard_specs,
+        )?;
+        let diag = build_diagnostics(
+            &plan,
+            changed_total,
+            inert_paths,
+            scoped_rust_paths,
+            non_inert_non_scoped_paths,
+            affected_packages_vec,
+            Vec::new(),
+            0,
+            declared_count,
+            Some("workspace-metadata-failed"),
         );
+        return Ok((plan, diag));
     };
 
     let closure = expand_reverse_dependency_closure(&changed_packages, &rev_deps);
+    let closure_vec: Vec<String> = closure.iter().cloned().collect();
     if closure_contains_xtask(&closure) {
-        return build_signed_plan(
+        let plan = build_signed_plan(
             head_oid,
             Some(merge_base),
             MutationMode::Full,
             "xtask-in-reverse-dependency-closure",
             declared_targets.to_vec(),
             full_shard_specs,
+        )?;
+        let diag = build_diagnostics(
+            &plan,
+            changed_total,
+            inert_paths,
+            scoped_rust_paths,
+            non_inert_non_scoped_paths,
+            affected_packages_vec,
+            closure_vec,
+            0,
+            declared_count,
+            None,
         );
+        return Ok((plan, diag));
     }
 
     let scoped_targets = select_targets_for_packages(&closure, declared_targets, package_roots);
+    let closure_target_count = scoped_targets.len();
     if scoped_targets.is_empty() {
-        return build_signed_plan(
+        let plan = build_signed_plan(
             head_oid,
             Some(merge_base),
             MutationMode::Full,
             "no-declared-targets-for-changed-packages",
             declared_targets.to_vec(),
             full_shard_specs,
+        )?;
+        let diag = build_diagnostics(
+            &plan,
+            changed_total,
+            inert_paths,
+            scoped_rust_paths,
+            non_inert_non_scoped_paths,
+            affected_packages_vec,
+            closure_vec,
+            closure_target_count,
+            declared_count,
+            None,
         );
+        return Ok((plan, diag));
     }
-    if exceeds_scoped_target_threshold(scoped_targets.len(), declared_targets.len()) {
-        return build_signed_plan(
+    if exceeds_scoped_target_threshold(closure_target_count, declared_count) {
+        let plan = build_signed_plan(
             head_oid,
             Some(merge_base),
             MutationMode::Full,
             "reverse-dependency-closure-exceeds-threshold",
             declared_targets.to_vec(),
             full_shard_specs,
+        )?;
+        let diag = build_diagnostics(
+            &plan,
+            changed_total,
+            inert_paths,
+            scoped_rust_paths,
+            non_inert_non_scoped_paths,
+            affected_packages_vec,
+            closure_vec,
+            closure_target_count,
+            declared_count,
+            None,
         );
+        return Ok((plan, diag));
     }
 
-    build_signed_plan(
+    let plan = build_signed_plan(
         head_oid,
         Some(merge_base),
         MutationMode::Scoped,
         "target-files-scoped",
         scoped_targets,
         pr_shard_specs,
-    )
+    )?;
+    let diag = build_diagnostics(
+        &plan,
+        changed_total,
+        inert_paths,
+        scoped_rust_paths,
+        non_inert_non_scoped_paths,
+        affected_packages_vec,
+        closure_vec,
+        closure_target_count,
+        declared_count,
+        None,
+    );
+    Ok((plan, diag))
 }
 
 fn require_json_str<'a>(
@@ -1083,6 +1367,178 @@ pub(crate) fn verify_feature_gated_mutant_summary(
     Ok(())
 }
 
+/// Per-shard phase timing summary extracted from `cargo-mutants`'s `outcomes.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MutationShardTimings {
+    pub(crate) total_outcomes: usize,
+    pub(crate) caught: usize,
+    pub(crate) missed: usize,
+    pub(crate) timeout: usize,
+    pub(crate) unviable: usize,
+    pub(crate) baseline_build_ms: Option<u64>,
+    pub(crate) baseline_test_ms: Option<u64>,
+    pub(crate) first_mutant_build_ms: Option<u64>,
+    pub(crate) first_mutant_test_ms: Option<u64>,
+    pub(crate) total_build_ms: u64,
+    pub(crate) total_test_ms: u64,
+}
+
+fn parse_json_duration_ms(val: &JsonValue) -> Result<u64, String> {
+    match val {
+        JsonValue::Number(JsonNumber::Uint(secs)) => secs
+            .checked_mul(1000)
+            .ok_or_else(|| "invalid-outcomes-json".to_owned()),
+        JsonValue::Number(JsonNumber::Other(raw)) => {
+            let secs = raw
+                .parse::<f64>()
+                .map_err(|_| "invalid-outcomes-json".to_owned())?;
+            if !secs.is_finite() || secs < 0.0 || secs > 1e12 {
+                return Err("invalid-outcomes-json".to_owned());
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "secs is finite and strictly bounded within [0.0, 1e12], so (secs * 1000.0).round() fits safely in u64"
+            )]
+            Ok((secs * 1000.0).round() as u64)
+        }
+        _ => Err("invalid-outcomes-json".to_owned()),
+    }
+}
+
+/// Parse baseline and per-phase build/test durations from a `cargo-mutants` `outcomes.json`
+/// document.
+pub(crate) fn parse_cargo_mutants_outcomes_timings(
+    outcomes_json: &str,
+) -> Result<MutationShardTimings, String> {
+    let parsed =
+        parse_json_strict(outcomes_json).map_err(|_| "invalid-outcomes-json".to_owned())?;
+    let JsonValue::Object(root) = parsed else {
+        return Err("invalid-outcomes-json".to_owned());
+    };
+    let Some(JsonValue::Array(entries)) = root.get("outcomes") else {
+        return Err("invalid-outcomes-json".to_owned());
+    };
+
+    let mut timings = MutationShardTimings {
+        total_outcomes: entries.len(),
+        caught: 0,
+        missed: 0,
+        timeout: 0,
+        unviable: 0,
+        baseline_build_ms: None,
+        baseline_test_ms: None,
+        first_mutant_build_ms: None,
+        first_mutant_test_ms: None,
+        total_build_ms: 0,
+        total_test_ms: 0,
+    };
+
+    for entry in entries {
+        let JsonValue::Object(obj) = entry else {
+            return Err("invalid-outcomes-json".to_owned());
+        };
+        let Some(scenario) = obj.get("scenario") else {
+            return Err("invalid-outcomes-json".to_owned());
+        };
+        let Some(JsonValue::String(summary)) = obj.get("summary") else {
+            return Err("invalid-outcomes-json".to_owned());
+        };
+        let Some(JsonValue::Array(phases)) = obj.get("phase_results") else {
+            return Err("invalid-outcomes-json".to_owned());
+        };
+
+        let mut entry_build_ms: u64 = 0;
+        let mut entry_test_ms: u64 = 0;
+        let mut saw_build = false;
+        let mut saw_test = false;
+        for phase_val in phases {
+            let JsonValue::Object(phase_obj) = phase_val else {
+                return Err("invalid-outcomes-json".to_owned());
+            };
+            let Some(JsonValue::String(phase_name)) = phase_obj.get("phase") else {
+                return Err("invalid-outcomes-json".to_owned());
+            };
+            let Some(dur_val) = phase_obj.get("duration") else {
+                return Err("invalid-outcomes-json".to_owned());
+            };
+            let dur_ms = parse_json_duration_ms(dur_val)?;
+            match phase_name.as_str() {
+                "Build" => {
+                    entry_build_ms = entry_build_ms.saturating_add(dur_ms);
+                    saw_build = true;
+                }
+                "Test" => {
+                    entry_test_ms = entry_test_ms.saturating_add(dur_ms);
+                    saw_test = true;
+                }
+                _ => {}
+            }
+        }
+        timings.total_build_ms = timings.total_build_ms.saturating_add(entry_build_ms);
+        timings.total_test_ms = timings.total_test_ms.saturating_add(entry_test_ms);
+
+        match scenario {
+            JsonValue::String(kind) if kind == "Baseline" => {
+                if timings.baseline_build_ms.is_none() && saw_build {
+                    timings.baseline_build_ms = Some(entry_build_ms);
+                }
+                if timings.baseline_test_ms.is_none() && saw_test {
+                    timings.baseline_test_ms = Some(entry_test_ms);
+                }
+            }
+            JsonValue::Object(_) => {
+                match summary.as_str() {
+                    "CaughtMutant" => timings.caught = timings.caught.saturating_add(1),
+                    "MissedMutant" => timings.missed = timings.missed.saturating_add(1),
+                    "Timeout" => timings.timeout = timings.timeout.saturating_add(1),
+                    "Unviable" => timings.unviable = timings.unviable.saturating_add(1),
+                    _ => {}
+                }
+                if timings.first_mutant_build_ms.is_none() && saw_build {
+                    timings.first_mutant_build_ms = Some(entry_build_ms);
+                }
+                if timings.first_mutant_test_ms.is_none() && saw_test {
+                    timings.first_mutant_test_ms = Some(entry_test_ms);
+                }
+            }
+            _ => return Err("invalid-outcomes-json".to_owned()),
+        }
+    }
+
+    Ok(timings)
+}
+
+fn format_opt_ms(value: Option<u64>) -> String {
+    match value {
+        Some(ms) => ms.to_string(),
+        None => "none".to_owned(),
+    }
+}
+
+/// Format a deterministic single-line shard phase timing summary for stderr logging.
+pub(crate) fn format_mutation_shard_timings_line(
+    pass_label: &str,
+    shard: Option<&str>,
+    timings: &MutationShardTimings,
+) -> String {
+    let shard_label = shard.unwrap_or("none");
+    format!(
+        "mutation-shard-timings: pass={pass_label} shard={shard_label} outcomes={} caught={} missed={} timeout={} unviable={} baseline_build_ms={} baseline_test_ms={} first_mutant_build_ms={} first_mutant_test_ms={} total_build_ms={} total_test_ms={}",
+        timings.total_outcomes,
+        timings.caught,
+        timings.missed,
+        timings.timeout,
+        timings.unviable,
+        format_opt_ms(timings.baseline_build_ms),
+        format_opt_ms(timings.baseline_test_ms),
+        format_opt_ms(timings.first_mutant_build_ms),
+        format_opt_ms(timings.first_mutant_test_ms),
+        timings.total_build_ms,
+        timings.total_test_ms,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1094,6 +1550,27 @@ mod tests {
 
     fn vec_s(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn plan_mutations(
+        git: &dyn GitRunner,
+        diff_base: Option<&str>,
+        declared_targets: &[String],
+        package_roots: &[String],
+        metadata_json: Result<&str, &str>,
+        pr_shards: u32,
+        full_shards: u32,
+    ) -> Result<MutationPlan, String> {
+        plan_mutations_with_diagnostics(
+            git,
+            diff_base,
+            declared_targets,
+            package_roots,
+            metadata_json,
+            pr_shards,
+            full_shards,
+        )
+        .map(|(plan, _)| plan)
     }
 
     struct MockGit {
@@ -2814,6 +3291,491 @@ members = [
         .err()
         .ok_or_else(|| "timeout mutant must fail closed".to_owned())?;
         assert!(timeout_err.contains("timeout=1"));
+        Ok(())
+    }
+
+    #[test]
+    fn plan_diagnostics_capture_classification_failure_classes_and_keep_canonical_plan_unchanged()
+    -> Result<(), String> {
+        let (targets, roots, metadata) = fixture_workspace();
+
+        // 1. Canonical plan JSON stays byte-identical when requesting diagnostics alongside it.
+        let scoped_git = MockGit::clean_with_diff(b"CHANGELOG.md\0crates/mid/src/a.rs\0");
+        let (scoped_plan, scoped_diag) = plan_mutations_with_diagnostics(
+            &scoped_git,
+            Some("origin/main"),
+            &targets,
+            &roots,
+            Ok(&metadata),
+            4,
+            8,
+        )?;
+        let expected_scoped_json = format!(
+            r#"{{"schema_version":1,"head_oid":"{HEAD_OID}","base_oid":"{MERGE_BASE_OID}","mode":"scoped","reason":"target-files-scoped","targets":["crates/mid/src/a.rs","crates/mid/src/b.rs","crates/leaf/src/a.rs","crates/leaf/src/b.rs"],"shards":["0/4","1/4","2/4","3/4"],"plan_digest":"{}"}}"#,
+            scoped_plan.plan_digest
+        );
+        assert_eq!(
+            render_mutation_plan_json(&scoped_plan),
+            expected_scoped_json
+        );
+        assert_eq!(
+            scoped_diag.schema_version,
+            MUTATION_PLAN_DIAGNOSTICS_SCHEMA_VERSION
+        );
+        assert_eq!(scoped_diag.head_oid, HEAD_OID);
+        assert_eq!(scoped_diag.base_oid.as_deref(), Some(MERGE_BASE_OID));
+        assert_eq!(scoped_diag.mode, MutationMode::Scoped);
+        assert_eq!(scoped_diag.reason, "target-files-scoped");
+        assert_eq!(scoped_diag.plan_digest, scoped_plan.plan_digest);
+        assert_eq!(scoped_diag.changed_paths_total, 2);
+        assert_eq!(scoped_diag.inert_paths, vec_s(&["CHANGELOG.md"]));
+        assert_eq!(
+            scoped_diag.scoped_rust_paths,
+            vec_s(&["crates/mid/src/a.rs"])
+        );
+        assert!(scoped_diag.non_inert_non_scoped_paths.is_empty());
+        assert_eq!(scoped_diag.affected_packages, vec_s(&["crates/mid"]));
+        assert_eq!(
+            scoped_diag.reverse_dependency_closure,
+            vec_s(&["crates/leaf", "crates/mid"])
+        );
+        assert_eq!(scoped_diag.closure_target_count, 4);
+        assert_eq!(scoped_diag.declared_target_count, 8);
+        assert_eq!(scoped_diag.selected_target_count, 4);
+        assert_eq!(scoped_diag.shard_count, 4);
+        assert_eq!(scoped_diag.preparation_failure_class, None);
+        let rendered_scoped_diag = render_mutation_plan_diagnostics_json(&scoped_diag);
+        assert!(parse_json_strict(&rendered_scoped_diag).is_ok());
+        assert!(
+            rendered_scoped_diag
+                .contains(r#""base_oid":"2222222222222222222222222222222222222222""#)
+        );
+        assert!(rendered_scoped_diag.contains(r#""preparation_failure_class":null"#));
+        assert!(rendered_scoped_diag.contains(r#""closure_target_count":4"#));
+        assert!(rendered_scoped_diag.contains(r#""declared_target_count":8"#));
+
+        // 2. Full-workspace request without diff_base.
+        let (_, full_req_diag) = plan_mutations_with_diagnostics(
+            &scoped_git,
+            None,
+            &targets,
+            &roots,
+            Ok(&metadata),
+            4,
+            8,
+        )?;
+        assert_eq!(full_req_diag.mode, MutationMode::Full);
+        assert_eq!(full_req_diag.reason, "full-workspace-requested");
+        assert_eq!(full_req_diag.base_oid, None);
+        assert_eq!(full_req_diag.preparation_failure_class, None);
+        assert_eq!(full_req_diag.selected_target_count, 8);
+        assert_eq!(full_req_diag.shard_count, 8);
+        let rendered_full = render_mutation_plan_diagnostics_json(&full_req_diag);
+        assert!(parse_json_strict(&rendered_full).is_ok());
+        assert!(rendered_full.contains(r#""base_oid":null"#));
+
+        // 3. Preparation failure classes distinguish each git/metadata failure mode.
+        let mut dirty_git = MockGit::clean_with_diff(b"crates/leaf/src/a.rs\0");
+        dirty_git.status = Ok(b"?? untracked.txt\0".to_vec());
+        let (dirty_plan, dirty_diag) = plan_mutations_with_diagnostics(
+            &dirty_git,
+            Some("origin/main"),
+            &targets,
+            &roots,
+            Ok(&metadata),
+            4,
+            8,
+        )?;
+        assert_eq!(dirty_plan.reason, "dirty-working-tree");
+        assert_eq!(
+            dirty_diag.preparation_failure_class.as_deref(),
+            Some("dirty-working-tree")
+        );
+        let rendered_dirty = render_mutation_plan_diagnostics_json(&dirty_diag);
+        assert!(rendered_dirty.contains(r#""preparation_failure_class":"dirty-working-tree""#));
+
+        let mut status_err_git = MockGit::clean_with_diff(b"");
+        status_err_git.status = Err("status failed".to_owned());
+        let (status_plan, status_diag) = plan_mutations_with_diagnostics(
+            &status_err_git,
+            Some("origin/main"),
+            &targets,
+            &roots,
+            Ok(&metadata),
+            4,
+            8,
+        )?;
+        assert_eq!(status_plan.reason, "diff-computation-failed");
+        assert_eq!(
+            status_diag.preparation_failure_class.as_deref(),
+            Some("git-status-failed")
+        );
+
+        let mut base_err_git = MockGit::clean_with_diff(b"");
+        base_err_git.base = Err("unknown base".to_owned());
+        let (base_plan, base_diag) = plan_mutations_with_diagnostics(
+            &base_err_git,
+            Some("origin/main"),
+            &targets,
+            &roots,
+            Ok(&metadata),
+            4,
+            8,
+        )?;
+        assert_eq!(base_plan.reason, "diff-computation-failed");
+        assert_eq!(
+            base_diag.preparation_failure_class.as_deref(),
+            Some("git-base-resolution-failed")
+        );
+
+        let mut merge_err_git = MockGit::clean_with_diff(b"");
+        merge_err_git.merge_base = Err("no merge base".to_owned());
+        let (_, merge_diag) = plan_mutations_with_diagnostics(
+            &merge_err_git,
+            Some("origin/main"),
+            &targets,
+            &roots,
+            Ok(&metadata),
+            4,
+            8,
+        )?;
+        assert_eq!(
+            merge_diag.preparation_failure_class.as_deref(),
+            Some("git-merge-base-failed")
+        );
+
+        let mut merge_utf8_git = MockGit::clean_with_diff(b"");
+        merge_utf8_git.merge_base = Ok(vec![0xff, 0xfe]);
+        let (_, merge_utf8_diag) = plan_mutations_with_diagnostics(
+            &merge_utf8_git,
+            Some("origin/main"),
+            &targets,
+            &roots,
+            Ok(&metadata),
+            4,
+            8,
+        )?;
+        assert_eq!(
+            merge_utf8_diag.preparation_failure_class.as_deref(),
+            Some("git-merge-base-failed")
+        );
+
+        let mut merge_bad_oid_git = MockGit::clean_with_diff(b"");
+        merge_bad_oid_git.merge_base = Ok(b"not-an-oid\n".to_vec());
+        let (_, merge_bad_oid_diag) = plan_mutations_with_diagnostics(
+            &merge_bad_oid_git,
+            Some("origin/main"),
+            &targets,
+            &roots,
+            Ok(&metadata),
+            4,
+            8,
+        )?;
+        assert_eq!(
+            merge_bad_oid_diag.preparation_failure_class.as_deref(),
+            Some("git-merge-base-failed")
+        );
+
+        let mut diff_err_git = MockGit::clean_with_diff(b"");
+        diff_err_git.diff = Err("diff failed".to_owned());
+        let (_, diff_diag) = plan_mutations_with_diagnostics(
+            &diff_err_git,
+            Some("origin/main"),
+            &targets,
+            &roots,
+            Ok(&metadata),
+            4,
+            8,
+        )?;
+        assert_eq!(
+            diff_diag.preparation_failure_class.as_deref(),
+            Some("git-diff-failed")
+        );
+
+        let diff_parse_git = MockGit::clean_with_diff(b"../escape.rs\0");
+        let (_, diff_parse_diag) = plan_mutations_with_diagnostics(
+            &diff_parse_git,
+            Some("origin/main"),
+            &targets,
+            &roots,
+            Ok(&metadata),
+            4,
+            8,
+        )?;
+        assert_eq!(
+            diff_parse_diag.preparation_failure_class.as_deref(),
+            Some("git-diff-parse-failed")
+        );
+
+        let empty_diff_git = MockGit::clean_with_diff(b"");
+        let (_, empty_diag) = plan_mutations_with_diagnostics(
+            &empty_diff_git,
+            Some("origin/main"),
+            &targets,
+            &roots,
+            Ok(&metadata),
+            4,
+            8,
+        )?;
+        assert_eq!(empty_diag.reason, "empty-diff-range");
+        assert_eq!(
+            empty_diag.preparation_failure_class.as_deref(),
+            Some("empty-diff-range")
+        );
+
+        // 4. Non-inert non-scoped, inert-only skip, metadata failure, xtask closure, no targets, threshold exceeded.
+        let non_inert_git = MockGit::clean_with_diff(b"Cargo.toml\0crates/leaf/src/a.rs\0");
+        let (_, non_inert_diag) = plan_mutations_with_diagnostics(
+            &non_inert_git,
+            Some("origin/main"),
+            &targets,
+            &roots,
+            Ok(&metadata),
+            4,
+            8,
+        )?;
+        assert_eq!(non_inert_diag.reason, "non-inert-path-changed");
+        assert_eq!(
+            non_inert_diag.non_inert_non_scoped_paths,
+            vec_s(&["Cargo.toml"])
+        );
+        assert_eq!(
+            non_inert_diag.scoped_rust_paths,
+            vec_s(&["crates/leaf/src/a.rs"])
+        );
+        assert_eq!(non_inert_diag.affected_packages, vec_s(&["crates/leaf"]));
+        assert_eq!(non_inert_diag.preparation_failure_class, None);
+
+        let inert_git = MockGit::clean_with_diff(b"CHANGELOG.md\0");
+        let (_, inert_diag) = plan_mutations_with_diagnostics(
+            &inert_git,
+            Some("origin/main"),
+            &targets,
+            &roots,
+            Ok(&metadata),
+            4,
+            8,
+        )?;
+        assert_eq!(inert_diag.mode, MutationMode::Skip);
+        assert_eq!(inert_diag.inert_paths, vec_s(&["CHANGELOG.md"]));
+        assert_eq!(inert_diag.selected_target_count, 0);
+        assert_eq!(inert_diag.shard_count, 0);
+        assert_eq!(inert_diag.preparation_failure_class, None);
+
+        let (_, meta_diag) = plan_mutations_with_diagnostics(
+            &scoped_git,
+            Some("origin/main"),
+            &targets,
+            &roots,
+            Err("cargo metadata failed"),
+            4,
+            8,
+        )?;
+        assert_eq!(meta_diag.reason, "workspace-metadata-failed");
+        assert_eq!(
+            meta_diag.preparation_failure_class.as_deref(),
+            Some("workspace-metadata-failed")
+        );
+
+        let xtask_dep_git = MockGit::clean_with_diff(b"crates/core/src/a.rs\0");
+        let (_, xtask_diag) = plan_mutations_with_diagnostics(
+            &xtask_dep_git,
+            Some("origin/main"),
+            &targets,
+            &roots,
+            Ok(&metadata),
+            4,
+            8,
+        )?;
+        assert_eq!(xtask_diag.reason, "xtask-in-reverse-dependency-closure");
+        assert!(
+            xtask_diag
+                .reverse_dependency_closure
+                .iter()
+                .any(|p| p == "xtask")
+        );
+        assert_eq!(xtask_diag.preparation_failure_class, None);
+
+        let no_target_git = MockGit::clean_with_diff(b"crates/empty-leaf/src/lib.rs\0");
+        let (_, no_target_diag) = plan_mutations_with_diagnostics(
+            &no_target_git,
+            Some("origin/main"),
+            &targets,
+            &roots,
+            Ok(&metadata),
+            4,
+            8,
+        )?;
+        assert_eq!(
+            no_target_diag.reason,
+            "no-declared-targets-for-changed-packages"
+        );
+        assert_eq!(no_target_diag.closure_target_count, 0);
+        assert_eq!(no_target_diag.preparation_failure_class, None);
+
+        let wide_git = MockGit::clean_with_diff(b"crates/mid/src/a.rs\0crates/other/src/a.rs\0");
+        let (_, wide_diag) = plan_mutations_with_diagnostics(
+            &wide_git,
+            Some("origin/main"),
+            &targets,
+            &roots,
+            Ok(&metadata),
+            4,
+            8,
+        )?;
+        assert_eq!(
+            wide_diag.reason,
+            "reverse-dependency-closure-exceeds-threshold"
+        );
+        assert_eq!(wide_diag.closure_target_count, 5);
+        assert_eq!(wide_diag.declared_target_count, 8);
+        assert_eq!(wide_diag.preparation_failure_class, None);
+        Ok(())
+    }
+
+    #[test]
+    fn validate_diagnostics_output_path_rejects_in_checkout_and_bad_filenames() {
+        let repo = Path::new("/work/munio");
+        assert_eq!(
+            validate_diagnostics_output_path(repo, Path::new("/tmp/runner"), "diag.json"),
+            Ok(())
+        );
+        assert_eq!(
+            validate_diagnostics_output_path(repo, Path::new("/work/munio-temp"), "diag.json"),
+            Ok(())
+        );
+        for bad_parent in [Path::new("/work/munio"), Path::new("/work/munio/target")] {
+            assert_eq!(
+                validate_diagnostics_output_path(repo, bad_parent, "diag.json"),
+                Err("diagnostics-file-inside-checkout".to_owned())
+            );
+        }
+        for bad_name in ["", ".", "..", "a/b.json", "a\\b.json", "a\0b.json"] {
+            assert_eq!(
+                validate_diagnostics_output_path(repo, Path::new("/tmp/runner"), bad_name),
+                Err("invalid-diagnostics-file-path".to_owned()),
+                "bad_name={bad_name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_cargo_mutants_outcomes_timings_and_format_handle_valid_and_invalid_inputs()
+    -> Result<(), String> {
+        let sample = r#"{
+            "outcomes": [
+                {
+                    "scenario": "Baseline",
+                    "summary": "Success",
+                    "phase_results": [
+                        {"phase": "Build", "duration": 1.25},
+                        {"phase": "Test", "duration": 2}
+                    ]
+                },
+                {
+                    "scenario": "Baseline",
+                    "summary": "Success",
+                    "phase_results": [
+                        {"phase": "Build", "duration": 9.0},
+                        {"phase": "Test", "duration": 8.0}
+                    ]
+                },
+                {
+                    "scenario": {"Mutant": {"name": "m1"}},
+                    "summary": "CaughtMutant",
+                    "phase_results": [
+                        {"phase": "Check", "duration": 0.1},
+                        {"phase": "Build", "duration": 0.5},
+                        {"phase": "Build", "duration": 0.25},
+                        {"phase": "Test", "duration": 0.0}
+                    ]
+                },
+                {
+                    "scenario": {"Mutant": {"name": "m2"}},
+                    "summary": "MissedMutant",
+                    "phase_results": [
+                        {"phase": "Build", "duration": 3.0},
+                        {"phase": "Test", "duration": 1.5}
+                    ]
+                },
+                {
+                    "scenario": {"Mutant": {"name": "m3"}},
+                    "summary": "Timeout",
+                    "phase_results": [
+                        {"phase": "Test", "duration": 1000000000000.0}
+                    ]
+                },
+                {
+                    "scenario": {"Mutant": {"name": "m4"}},
+                    "summary": "Unviable",
+                    "phase_results": []
+                },
+                {
+                    "scenario": {"Mutant": {"name": "m5"}},
+                    "summary": "Skipped",
+                    "phase_results": []
+                }
+            ]
+        }"#;
+        let timings = parse_cargo_mutants_outcomes_timings(sample)?;
+        assert_eq!(
+            timings,
+            MutationShardTimings {
+                total_outcomes: 7,
+                caught: 1,
+                missed: 1,
+                timeout: 1,
+                unviable: 1,
+                baseline_build_ms: Some(1250),
+                baseline_test_ms: Some(2000),
+                first_mutant_build_ms: Some(750),
+                first_mutant_test_ms: Some(0),
+                total_build_ms: 14_000,
+                total_test_ms: 1_000_000_000_011_500,
+            }
+        );
+        assert_eq!(
+            format_mutation_shard_timings_line("default", Some("0/8"), &timings),
+            "mutation-shard-timings: pass=default shard=0/8 outcomes=7 caught=1 missed=1 timeout=1 unviable=1 baseline_build_ms=1250 baseline_test_ms=2000 first_mutant_build_ms=750 first_mutant_test_ms=0 total_build_ms=14000 total_test_ms=1000000000011500"
+        );
+
+        let empty = parse_cargo_mutants_outcomes_timings(
+            r#"{"outcomes":[{"scenario":"Baseline","summary":"Success","phase_results":[]}]}"#,
+        )?;
+        assert_eq!(empty.baseline_build_ms, None);
+        assert_eq!(empty.baseline_test_ms, None);
+        assert_eq!(empty.first_mutant_build_ms, None);
+        assert_eq!(empty.first_mutant_test_ms, None);
+        assert_eq!(
+            format_mutation_shard_timings_line("fg", None, &empty),
+            "mutation-shard-timings: pass=fg shard=none outcomes=1 caught=0 missed=0 timeout=0 unviable=0 baseline_build_ms=none baseline_test_ms=none first_mutant_build_ms=none first_mutant_test_ms=none total_build_ms=0 total_test_ms=0"
+        );
+
+        for bad in [
+            "not json",
+            "[]",
+            "{}",
+            r#"{"outcomes":{}}"#,
+            r#"{"outcomes":["bad"]}"#,
+            r#"{"outcomes":[{"summary":"Success","phase_results":[]}]}"#,
+            r#"{"outcomes":[{"scenario":"Baseline","phase_results":[]}]}"#,
+            r#"{"outcomes":[{"scenario":"Baseline","summary":"Success"}]}"#,
+            r#"{"outcomes":[{"scenario":"Other","summary":"Success","phase_results":[]}]}"#,
+            r#"{"outcomes":[{"scenario":1,"summary":"Success","phase_results":[]}]}"#,
+            r#"{"outcomes":[{"scenario":"Baseline","summary":"Success","phase_results":["bad"]}]}"#,
+            r#"{"outcomes":[{"scenario":"Baseline","summary":"Success","phase_results":[{"duration":1}]}]}"#,
+            r#"{"outcomes":[{"scenario":"Baseline","summary":"Success","phase_results":[{"phase":"Build"}]}]}"#,
+            r#"{"outcomes":[{"scenario":"Baseline","summary":"Success","phase_results":[{"phase":"Build","duration":"1"}]}]}"#,
+            r#"{"outcomes":[{"scenario":"Baseline","summary":"Success","phase_results":[{"phase":"Build","duration":-0.1}]}]}"#,
+            r#"{"outcomes":[{"scenario":"Baseline","summary":"Success","phase_results":[{"phase":"Build","duration":1000000000001.0}]}]}"#,
+            r#"{"outcomes":[{"scenario":"Baseline","summary":"Success","phase_results":[{"phase":"Build","duration":18446744073709551615}]}]}"#,
+        ] {
+            assert_eq!(
+                parse_cargo_mutants_outcomes_timings(bad),
+                Err("invalid-outcomes-json".to_owned()),
+                "bad outcomes json: {bad}"
+            );
+        }
         Ok(())
     }
 }

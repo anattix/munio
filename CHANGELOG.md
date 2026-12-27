@@ -15,6 +15,18 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   retention/anchor-continuity obligations.
 
 ### Added
+- **Out-of-checkout mutation-plan diagnostics, shard phase timings, and `RUNNER_TEMP` scratch
+  confinement (`xtask`, `.github/workflows/ci.yml`):**
+  - Added `--diagnostics-file <path>` to `cargo xtask verify-mutants --plan`, writing structured
+    diagnostics (mode, reason, changed-path classification, affected packages, reverse-dependency
+    closure, closure target ratio, and preparation failure class) strictly outside the repository
+    checkout and outside canonical plan stdout while keeping the canonical plan schema, digest,
+    modes, and reasons byte-identical.
+  - Wired the CI `mutation-plan` job to write diagnostics under `${RUNNER_TEMP}` and append a
+    summary to `${GITHUB_STEP_SUMMARY}`, bound the `mutation-plan` job contract in `xtask` matrix
+    policy validation, routed `xtask` temporary scratch directories under `RUNNER_TEMP` when set,
+    and logged per-shard `cargo-mutants` baseline and build/test phase timings from `outcomes.json`
+    before scratch cleanup.
 - **Structured issue forms and pull request template (`.github/ISSUE_TEMPLATE/`,
   `.github/PULL_REQUEST_TEMPLATE.md`):**
   - Replaced legacy issue templates with structured GitHub Issue Forms (`bug.yml`,

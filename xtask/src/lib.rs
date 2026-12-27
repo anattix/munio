@@ -270,6 +270,7 @@ where
                     parsed.diff_base,
                     parsed.pr_shards,
                     parsed.full_shards,
+                    parsed.diagnostics_file,
                 )
                 .map_err(XtaskError::new)
             } else if let (Some(plan_file), Some(expected_digest), Some(shard)) =
