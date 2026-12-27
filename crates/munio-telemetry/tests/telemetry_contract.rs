@@ -441,15 +441,15 @@ fn destination_id_secret_ref_and_endpoint_validation_boundaries() -> TestResult 
         assert_eq!(tok.as_str(), valid);
         assert_eq!(tok.to_string(), valid);
     }
-    let max_secret = format!(
+    let max_ref = format!(
         "secretref://m/{}",
         "a".repeat(MAX_SECRET_REF_BYTES - "secretref://m/".len())
     );
-    assert_eq!(TokenSecretRef::parse(&max_secret)?.as_str(), max_secret);
-    let over_secret = format!("{max_secret}b");
-    for bad_secret in [
+    assert_eq!(TokenSecretRef::parse(&max_ref)?.as_str(), max_ref);
+    let over_ref = format!("{max_ref}b");
+    for (case_idx, invalid_ref) in [
         "",
-        over_secret.as_str(),
+        over_ref.as_str(),
         "Splunk 12345678-aaaa-bbbb-cccc-1234567890ab",
         "https://vault.example/secret",
         "secretref://",
@@ -466,13 +466,16 @@ fn destination_id_secret_ref_and_endpoint_validation_boundaries() -> TestResult 
         "secretref://mount/back\\slash",
         "secretref://mount/bad$char",
         "secretref://mount/has space",
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         assert!(
             matches!(
-                TokenSecretRef::parse(bad_secret),
+                TokenSecretRef::parse(invalid_ref),
                 Err(TelemetryError::InvalidTokenSecretRef { .. })
             ),
-            "expected InvalidTokenSecretRef for `{bad_secret}`"
+            "expected InvalidTokenSecretRef for case #{case_idx}"
         );
     }
 
