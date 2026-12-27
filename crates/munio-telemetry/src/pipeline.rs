@@ -1021,6 +1021,12 @@ mod kani_proofs {
         } else {
             assert_eq!(decision, Some(SamplingDecision::KeepNonTrace));
         }
+
+        kani::cover!(decision.is_none());
+        kani::cover!(decision == Some(SamplingDecision::KeepProtected));
+        kani::cover!(decision == Some(SamplingDecision::KeepSampled));
+        kani::cover!(decision == Some(SamplingDecision::DropSampled));
+        kani::cover!(decision == Some(SamplingDecision::KeepNonTrace));
     }
 
     #[kani::proof]
@@ -1060,6 +1066,25 @@ mod kani_proofs {
                 }
             }
         }
+
+        kani::cover!(capacity == 0);
+        kani::cover!(capacity > 0 && used >= capacity);
+        kani::cover!(capacity > 0 && used < capacity && used.checked_add(required).is_none());
+        kani::cover!(
+            capacity > 0
+                && used < capacity
+                && used
+                    .checked_add(required)
+                    .is_some_and(|total| total > capacity)
+        );
+        kani::cover!(matches!(
+            gate,
+            LocalEvidenceWorkGate::AllowEffectfulWork { remaining_bytes: 0 }
+        ));
+        kani::cover!(matches!(
+            gate,
+            LocalEvidenceWorkGate::AllowEffectfulWork { remaining_bytes } if remaining_bytes > 0
+        ));
     }
 
     #[kani::proof]
@@ -1093,5 +1118,17 @@ mod kani_proofs {
             accepted_count: batch_len,
         };
         assert!(!full.is_durable_compliance_retention_proof());
+
+        kani::cover!(res.is_ok());
+        kani::cover!(res.is_err() && batch_len == 0);
+        kani::cover!(res.is_err() && batch_len > 0 && i1 <= i0);
+        kani::cover!(res.is_err() && batch_len > 0 && i0 < i1 && i1 >= batch_len);
+        kani::cover!(
+            res.is_err()
+                && batch_len > 0
+                && i0 < i1
+                && i1 < batch_len
+                && accepted.checked_add(2) != Some(batch_len)
+        );
     }
 }

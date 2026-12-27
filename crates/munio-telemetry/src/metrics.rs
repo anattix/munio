@@ -459,5 +459,10 @@ mod kani_proofs {
         let forbidden = FORBIDDEN_METRIC_LABEL_KEYS[forbidden_idx];
         assert!(is_forbidden_metric_label_key_exact(forbidden));
         assert!(!is_allowed_metric_label_key(forbidden));
+
+        kani::cover!(allowed_idx == 0);
+        kani::cover!(allowed_idx + 1 == ALLOWED_METRIC_LABEL_KEYS.len());
+        kani::cover!(forbidden_idx == 0);
+        kani::cover!(forbidden_idx + 1 == FORBIDDEN_METRIC_LABEL_KEYS.len());
     }
 }
