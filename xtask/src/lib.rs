@@ -24,6 +24,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) mod cli;
+pub(crate) mod docs_status;
 pub(crate) mod evidence;
 pub(crate) mod hygiene;
 pub(crate) mod mutants;
@@ -246,6 +247,12 @@ where
         "notice" => {
             let parsed = cli::parse_notice_args(rest, &default_root).map_err(XtaskError::new)?;
             policy::run_notice(&parsed.root, parsed.mode == cli::NoticeMode::Write)
+                .map_err(XtaskError::new)
+        }
+        "docs-status" => {
+            let parsed =
+                cli::parse_docs_status_args(rest, &default_root).map_err(XtaskError::new)?;
+            docs_status::run_docs_status(&parsed.root, parsed.mode, parsed.maturity_base)
                 .map_err(XtaskError::new)
         }
         "hygiene" => run_hygiene_cmd(rest),

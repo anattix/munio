@@ -1,0 +1,3706 @@
+//! Crate registry, evidence-gated `README.md` block rendering, and documentation drift checks.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use crate::cli::DocsStatusMode;
+use crate::evidence::{
+    JsonValue, parse_coverage_rules, parse_json_strict, parse_kani_gate_config, strip_toml_comment,
+};
+use crate::hygiene::{
+    TextHygienePolicy, load_pinned_text_hygiene_rules, try_sha256_hex,
+    validate_text_neutrality_with_policy,
+};
+use crate::policy::{
+    CANONICAL_APACHE_2_LICENSE_LEN, CANONICAL_APACHE_2_LICENSE_SHA256, current_utc_date,
+    extract_toml_array, extract_toml_string, parse_iso_date_ymd, read_text,
+    validate_labels_catalog, validate_rust_toolchain_configs,
+};
+
+const MAX_SUMMARY_CHARS: usize = 80;
+const MAX_LIMITATIONS_CHARS: usize = 120;
+const ALLOWED_ROLES: [&str; 4] = ["library", "binary", "tooling", "test-support"];
+const ALLOWED_MATURITIES: [&str; 4] = ["unassessed", "experimental", "preview", "stable"];
+const REQUIRED_GENERATED_BLOCKS: [&str; 5] = [
+    "badges",
+    "release-status",
+    "crate-table",
+    "assurance",
+    "releases",
+];
+const REQUIRED_COMMUNITY_DOCS: [&str; 4] = [
+    "README.md",
+    "SECURITY.md",
+    "CONTRIBUTING.md",
+    "GOVERNANCE.md",
+];
+const OPTIONAL_COMMUNITY_DOCS: [&str; 1] = ["SUPPORT.md"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CrateEntry {
+    pub(crate) package: String,
+    pub(crate) path: String,
+    pub(crate) area: String,
+    pub(crate) role: String,
+    pub(crate) maturity: String,
+    pub(crate) since: String,
+    pub(crate) summary: String,
+    pub(crate) limitations: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RootPathEntry {
+    pub(crate) path: String,
+    pub(crate) area: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CrateRegistry {
+    pub(crate) crates: Vec<CrateEntry>,
+    pub(crate) root_paths: Vec<RootPathEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReleaseHeading {
+    pub(crate) version: String,
+    pub(crate) date: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RepoStateSnapshot {
+    pub(crate) has_discussions: bool,
+    pub(crate) private_vulnerability_reporting: bool,
+}
+
+impl Default for RepoStateSnapshot {
+    fn default() -> Self {
+        Self {
+            has_discussions: false,
+            private_vulnerability_reporting: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BadgeEvidence {
+    pub(crate) repo_slug: String,
+    pub(crate) has_ci_workflow: bool,
+    pub(crate) license_canonical: bool,
+    pub(crate) toolchain_channel: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AssuranceEvidence {
+    pub(crate) kani_harness_count: Option<usize>,
+    pub(crate) decision_coverage_floor: Option<u64>,
+    pub(crate) cli_coverage_floor: Option<u64>,
+    pub(crate) zero_survivor_mutation: bool,
+    pub(crate) postgres_majors: Vec<String>,
+    pub(crate) vet_exemption_count: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RenderedBlocks {
+    pub(crate) badges: String,
+    pub(crate) release_status: String,
+    pub(crate) crate_table: String,
+    pub(crate) assurance: String,
+    pub(crate) releases: String,
+}
+
+fn parse_toml_basic_string(raw: &str, err_code: &str) -> Result<String, String> {
+    let inner = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .ok_or_else(|| err_code.to_owned())?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('t') => out.push('\t'),
+                _ => return Err(err_code.to_owned()),
+            }
+        } else if ch == '"' || ch == '\r' || ch == '\n' {
+            return Err(err_code.to_owned());
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_strict_toml_string_array(array_body: &str, err_code: &str) -> Result<Vec<String>, String> {
+    let mut items = Vec::new();
+    let mut rest = array_body;
+    let mut expect_item_or_end = true;
+
+    loop {
+        rest = rest.trim_start_matches([' ', '\t', '\n', '\r']);
+        if rest.is_empty() {
+            break;
+        }
+        if !expect_item_or_end {
+            let Some(after_comma) = rest.strip_prefix(',') else {
+                return Err(err_code.to_owned());
+            };
+            rest = after_comma;
+            expect_item_or_end = true;
+            continue;
+        }
+        if !rest.starts_with('"') {
+            return Err(err_code.to_owned());
+        }
+        let mut escaped = false;
+        let mut end_idx = None;
+        for (offset, ch) in rest.char_indices().skip(1) {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                end_idx = Some(offset + 1);
+                break;
+            }
+        }
+        let Some(end) = end_idx else {
+            return Err(err_code.to_owned());
+        };
+        items.push(parse_toml_basic_string(&rest[..end], err_code)?);
+        rest = &rest[end..];
+        expect_item_or_end = false;
+    }
+
+    Ok(items)
+}
+
+fn is_safe_relative_path(raw: &str, allow_trailing_slash: bool) -> bool {
+    if raw.is_empty() || raw.contains('\\') || raw.bytes().any(|b| b.is_ascii_control()) {
+        return false;
+    }
+    let trimmed = if allow_trailing_slash {
+        raw.strip_suffix('/').unwrap_or(raw)
+    } else {
+        raw
+    };
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut saw_segment = false;
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false;
+        }
+        saw_segment = true;
+    }
+    saw_segment
+}
+
+fn is_canonical_semver_triplet(raw: &str) -> bool {
+    let mut parts = raw.split('.');
+    let (Some(major), Some(minor), Some(patch), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    [major, minor, patch].iter().all(|part| {
+        !part.is_empty()
+            && part.bytes().all(|b| b.is_ascii_digit())
+            && (part.len() == 1 || !part.starts_with('0'))
+    })
+}
+
+fn is_stable_train_version(version: &str) -> bool {
+    let Some(patch) = version.strip_prefix("0.1.") else {
+        return false;
+    };
+    !patch.is_empty()
+        && patch.bytes().all(|b| b.is_ascii_digit())
+        && (patch.len() == 1 || !patch.starts_with('0'))
+}
+
+/// Extract valid `## [X.Y.Z] - YYYY-MM-DD` release headings from `CHANGELOG.md`.
+pub(crate) fn parse_changelog_releases(changelog: &str) -> Vec<ReleaseHeading> {
+    let mut releases = Vec::new();
+    for raw_line in changelog.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let Some(rest) = line.strip_prefix("## [") else {
+            continue;
+        };
+        let Some((version, date)) = rest.split_once("] - ") else {
+            continue;
+        };
+        if is_canonical_semver_triplet(version) && parse_iso_date_ymd(date).is_ok() {
+            releases.push(ReleaseHeading {
+                version: version.to_owned(),
+                date: date.to_owned(),
+            });
+        }
+    }
+    releases
+}
+
+/// Return the latest stable `0.1.N` release heading if one has been published.
+pub(crate) fn latest_stable_train_release(releases: &[ReleaseHeading]) -> Option<&ReleaseHeading> {
+    releases
+        .iter()
+        .find(|heading| is_stable_train_version(&heading.version))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegistrySection {
+    TopLevel,
+    Crate,
+    RootPath,
+}
+
+fn finalize_crate_fields(fields: BTreeMap<String, String>) -> Result<CrateEntry, String> {
+    let get_required = |key: &str| -> Result<String, String> {
+        fields
+            .get(key)
+            .cloned()
+            .ok_or_else(|| "crate-registry-invalid".to_owned())
+    };
+    let package = get_required("package")?;
+    let path = get_required("path")?;
+    let area = get_required("area")?;
+    let role = get_required("role")?;
+    let maturity = get_required("maturity")?;
+    let since = get_required("since")?;
+    let summary = get_required("summary")?;
+    let limitations = fields.get("limitations").cloned().unwrap_or_default();
+    Ok(CrateEntry {
+        package,
+        path,
+        area,
+        role,
+        maturity,
+        since,
+        summary,
+        limitations,
+    })
+}
+
+fn finalize_root_path_fields(fields: BTreeMap<String, String>) -> Result<RootPathEntry, String> {
+    let path = fields
+        .get("path")
+        .cloned()
+        .ok_or_else(|| "crate-registry-invalid".to_owned())?;
+    let area = fields
+        .get("area")
+        .cloned()
+        .ok_or_else(|| "crate-registry-invalid".to_owned())?;
+    Ok(RootPathEntry { path, area })
+}
+
+/// Strictly parse `governance/crates.toml`.
+pub(crate) fn parse_crate_registry(crates_toml: &str) -> Result<CrateRegistry, String> {
+    if crates_toml.contains('\r') {
+        return Err("crate-registry-invalid".to_owned());
+    }
+    let mut section = RegistrySection::TopLevel;
+    let mut saw_schema_version = false;
+    let mut crates = Vec::new();
+    let mut root_paths = Vec::new();
+    let mut current_fields: BTreeMap<String, String> = BTreeMap::new();
+
+    for raw_line in crates_toml.split('\n') {
+        let trimmed = strip_toml_comment(raw_line).trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            match section {
+                RegistrySection::TopLevel => {}
+                RegistrySection::Crate => {
+                    crates.push(finalize_crate_fields(std::mem::take(&mut current_fields))?);
+                }
+                RegistrySection::RootPath => {
+                    root_paths.push(finalize_root_path_fields(std::mem::take(
+                        &mut current_fields,
+                    ))?);
+                }
+            }
+            section = match trimmed {
+                "[[crates]]" => RegistrySection::Crate,
+                "[[root_paths]]" => RegistrySection::RootPath,
+                _ => return Err("crate-registry-invalid".to_owned()),
+            };
+            continue;
+        }
+        let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
+            return Err("crate-registry-invalid".to_owned());
+        };
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        match section {
+            RegistrySection::TopLevel => {
+                if key == "schema_version" && val == "1" && !saw_schema_version {
+                    saw_schema_version = true;
+                } else {
+                    return Err("crate-registry-invalid".to_owned());
+                }
+            }
+            RegistrySection::Crate => {
+                if !matches!(
+                    key,
+                    "package"
+                        | "path"
+                        | "area"
+                        | "role"
+                        | "maturity"
+                        | "since"
+                        | "summary"
+                        | "limitations"
+                ) || current_fields.contains_key(key)
+                {
+                    return Err("crate-registry-invalid".to_owned());
+                }
+                let parsed = parse_toml_basic_string(val, "crate-registry-invalid")?;
+                current_fields.insert(key.to_owned(), parsed);
+            }
+            RegistrySection::RootPath => {
+                if !matches!(key, "path" | "area") || current_fields.contains_key(key) {
+                    return Err("crate-registry-invalid".to_owned());
+                }
+                let parsed = parse_toml_basic_string(val, "crate-registry-invalid")?;
+                current_fields.insert(key.to_owned(), parsed);
+            }
+        }
+    }
+
+    match section {
+        RegistrySection::TopLevel => {}
+        RegistrySection::Crate => {
+            crates.push(finalize_crate_fields(current_fields)?);
+        }
+        RegistrySection::RootPath => {
+            root_paths.push(finalize_root_path_fields(current_fields)?);
+        }
+    }
+
+    if !saw_schema_version || crates.is_empty() {
+        return Err("crate-registry-invalid".to_owned());
+    }
+
+    Ok(CrateRegistry { crates, root_paths })
+}
+
+/// Extract valid `area/*` label suffixes from the declared label catalog.
+pub(crate) fn extract_declared_area_suffixes(
+    declared_labels: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    declared_labels
+        .iter()
+        .filter_map(|label| label.strip_prefix("area/").map(str::to_owned))
+        .collect()
+}
+
+/// Return true when `word` appears as a case-insensitive ASCII whole word in `text`.
+pub(crate) fn contains_ascii_word_case_insensitive(text: &str, word: &str) -> bool {
+    if word.is_empty() {
+        return false;
+    }
+    let hay = text.to_ascii_lowercase();
+    let needle = word.to_ascii_lowercase();
+    let hay_bytes = hay.as_bytes();
+    let needle_bytes = needle.as_bytes();
+    hay_bytes
+        .windows(needle_bytes.len())
+        .enumerate()
+        .any(|(start, window)| {
+            window == needle_bytes
+                && start
+                    .checked_sub(1)
+                    .is_none_or(|prev| !is_word_byte(hay_bytes[prev]))
+                && hay_bytes
+                    .get(start.saturating_add(needle_bytes.len()))
+                    .is_none_or(|&next| !is_word_byte(next))
+        })
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_token_delimited(text: &str, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let hay_bytes = text.as_bytes();
+    let token_bytes = token.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    hay_bytes
+        .windows(token_bytes.len())
+        .enumerate()
+        .any(|(start, window)| {
+            window == token_bytes
+                && start
+                    .checked_sub(1)
+                    .is_none_or(|prev| !is_ident(hay_bytes[prev]))
+                && hay_bytes
+                    .get(start.saturating_add(token_bytes.len()))
+                    .is_none_or(|&next| !is_ident(next))
+        })
+}
+
+/// Validate all semantic invariants of `governance/crates.toml` entries.
+pub(crate) fn validate_crate_registry_entries(
+    registry: &CrateRegistry,
+    declared_areas: &BTreeSet<String>,
+    released_versions: &BTreeSet<String>,
+    hygiene_policy: &TextHygienePolicy,
+    product_token: &str,
+) -> Result<(), String> {
+    for entry in &registry.crates {
+        if entry.package.is_empty()
+            || !entry
+                .package
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        {
+            return Err("crate-registry-invalid".to_owned());
+        }
+        if !is_safe_relative_path(&entry.path, false) {
+            return Err("crate-registry-invalid".to_owned());
+        }
+        if !declared_areas.contains(&entry.area) {
+            return Err("crate-registry-invalid".to_owned());
+        }
+        if !ALLOWED_ROLES.contains(&entry.role.as_str()) {
+            return Err("crate-registry-invalid".to_owned());
+        }
+        if !ALLOWED_MATURITIES.contains(&entry.maturity.as_str()) {
+            return Err("crate-registry-invalid".to_owned());
+        }
+        if entry.since != "unreleased" && !released_versions.contains(&entry.since) {
+            return Err("crate-registry-invalid".to_owned());
+        }
+        if entry.summary.is_empty()
+            || entry.summary.trim() != entry.summary
+            || entry.summary.chars().count() > MAX_SUMMARY_CHARS
+            || entry.summary.contains('|')
+            || entry.summary.bytes().any(|b| b.is_ascii_control())
+            || contains_ascii_word_case_insensitive(&entry.summary, product_token)
+        {
+            return Err("crate-registry-invalid".to_owned());
+        }
+        validate_text_neutrality_with_policy(&entry.summary, hygiene_policy)
+            .map_err(|_| "crate-registry-invalid".to_owned())?;
+
+        if entry.limitations.chars().count() > MAX_LIMITATIONS_CHARS
+            || entry.limitations.trim() != entry.limitations
+            || entry.limitations.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err("crate-registry-invalid".to_owned());
+        }
+        if !entry.limitations.is_empty() {
+            validate_text_neutrality_with_policy(&entry.limitations, hygiene_policy)
+                .map_err(|_| "crate-registry-invalid".to_owned())?;
+        }
+    }
+
+    let mut seen_root_paths = BTreeSet::new();
+    for entry in &registry.root_paths {
+        if !is_safe_relative_path(&entry.path, true)
+            || !declared_areas.contains(&entry.area)
+            || !seen_root_paths.insert(entry.path.as_str())
+        {
+            return Err("crate-registry-invalid".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Extract `[workspace].members` in exact declaration order from root `Cargo.toml`.
+pub(crate) fn parse_workspace_members_order(root_cargo_toml: &str) -> Result<Vec<String>, String> {
+    let array_body = extract_toml_array(root_cargo_toml, "workspace", "members")
+        .map_err(|_| "crate-registry-drift".to_owned())?
+        .ok_or_else(|| "crate-registry-drift".to_owned())?;
+    let members = parse_strict_toml_string_array(&array_body, "crate-registry-drift")?;
+    if members.is_empty() {
+        return Err("crate-registry-drift".to_owned());
+    }
+    Ok(members)
+}
+
+fn normalize_member_rel_path(workspace_root: &str, manifest_path: &str) -> Result<String, String> {
+    let norm_root = workspace_root.replace('\\', "/");
+    let norm_root = norm_root.trim_end_matches('/');
+    let norm_manifest = manifest_path.replace('\\', "/");
+    let rel = norm_manifest
+        .strip_prefix(norm_root)
+        .and_then(|s| s.strip_prefix('/'))
+        .ok_or_else(|| "crate-registry-drift".to_owned())?;
+    let dir = rel
+        .strip_suffix("/Cargo.toml")
+        .ok_or_else(|| "crate-registry-drift".to_owned())?;
+    if !is_safe_relative_path(dir, false) {
+        return Err("crate-registry-drift".to_owned());
+    }
+    Ok(dir.to_owned())
+}
+
+/// Extract `(relative_member_path -> package_name)` from offline `cargo metadata` JSON.
+pub(crate) fn parse_metadata_workspace_members(
+    cargo_metadata_json: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let parsed =
+        parse_json_strict(cargo_metadata_json).map_err(|_| "crate-registry-drift".to_owned())?;
+    let JsonValue::Object(root) = parsed else {
+        return Err("crate-registry-drift".to_owned());
+    };
+    let Some(JsonValue::String(workspace_root)) = root.get("workspace_root") else {
+        return Err("crate-registry-drift".to_owned());
+    };
+    let Some(JsonValue::Array(raw_members)) = root.get("workspace_members") else {
+        return Err("crate-registry-drift".to_owned());
+    };
+    let mut member_ids = BTreeSet::new();
+    for item in raw_members {
+        let JsonValue::String(id) = item else {
+            return Err("crate-registry-drift".to_owned());
+        };
+        member_ids.insert(id.as_str());
+    }
+    let Some(JsonValue::Array(packages)) = root.get("packages") else {
+        return Err("crate-registry-drift".to_owned());
+    };
+    let mut result = BTreeMap::new();
+    for raw_pkg in packages {
+        let JsonValue::Object(pkg) = raw_pkg else {
+            return Err("crate-registry-drift".to_owned());
+        };
+        let Some(JsonValue::String(id)) = pkg.get("id") else {
+            return Err("crate-registry-drift".to_owned());
+        };
+        if !member_ids.contains(id.as_str()) {
+            continue;
+        }
+        let Some(JsonValue::String(name)) = pkg.get("name") else {
+            return Err("crate-registry-drift".to_owned());
+        };
+        let Some(JsonValue::String(manifest_path)) = pkg.get("manifest_path") else {
+            return Err("crate-registry-drift".to_owned());
+        };
+        let rel_dir = normalize_member_rel_path(workspace_root, manifest_path)?;
+        if result.insert(rel_dir, name.clone()).is_some() {
+            return Err("crate-registry-drift".to_owned());
+        }
+    }
+    if result.len() != member_ids.len() {
+        return Err("crate-registry-drift".to_owned());
+    }
+    Ok(result)
+}
+
+/// Verify that `governance/crates.toml` covers `[workspace].members` in exact order with matching
+/// Cargo manifest package names.
+pub(crate) fn validate_registry_matches_workspace(
+    registry: &CrateRegistry,
+    member_order: &[String],
+    metadata_members: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    if registry.crates.len() != member_order.len() || member_order.len() != metadata_members.len() {
+        return Err("crate-registry-drift".to_owned());
+    }
+    let mut seen_packages = BTreeSet::new();
+    let mut seen_paths = BTreeSet::new();
+    for (entry, expected_path) in registry.crates.iter().zip(member_order.iter()) {
+        if entry.path != *expected_path {
+            return Err("crate-registry-drift".to_owned());
+        }
+        if !seen_paths.insert(entry.path.as_str()) || !seen_packages.insert(entry.package.as_str())
+        {
+            return Err("crate-registry-drift".to_owned());
+        }
+        let Some(expected_pkg) = metadata_members.get(&entry.path) else {
+            return Err("crate-registry-drift".to_owned());
+        };
+        if entry.package != *expected_pkg {
+            return Err("crate-registry-drift".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Extract the `## [Unreleased]` section body from `CHANGELOG.md`.
+fn extract_unreleased_changelog_section(changelog: &str) -> Option<String> {
+    let mut in_section = false;
+    let mut lines = Vec::new();
+    for raw_line in changelog.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line == "## [Unreleased]" {
+            in_section = true;
+            continue;
+        }
+        if in_section {
+            if line.starts_with("## ") {
+                break;
+            }
+            lines.push(line);
+        }
+    }
+    in_section.then(|| lines.join("\n"))
+}
+
+/// Verify that every crate maturity transition relative to `base_registry` is documented in an
+/// `[Unreleased]` bullet in `CHANGELOG.md`.
+pub(crate) fn validate_maturity_transitions(
+    base_registry: &CrateRegistry,
+    current_registry: &CrateRegistry,
+    changelog: &str,
+) -> Result<(), String> {
+    let base_map: BTreeMap<&str, &str> = base_registry
+        .crates
+        .iter()
+        .map(|entry| (entry.package.as_str(), entry.maturity.as_str()))
+        .collect();
+    let mut transitions = Vec::new();
+    for entry in &current_registry.crates {
+        if let Some(prev_maturity) = base_map.get(entry.package.as_str())
+            && *prev_maturity != entry.maturity.as_str()
+        {
+            transitions.push((entry.package.as_str(), entry.maturity.as_str()));
+        }
+    }
+    if transitions.is_empty() {
+        return Ok(());
+    }
+    let Some(unreleased) = extract_unreleased_changelog_section(changelog) else {
+        return Err("changelog-transition-missing".to_owned());
+    };
+    let bullets: Vec<&str> = unreleased
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| line.starts_with("- ") || line.starts_with("* "))
+        .collect();
+    for (package, new_maturity) in transitions {
+        let documented = bullets.iter().any(|bullet| {
+            contains_token_delimited(bullet, package)
+                && contains_token_delimited(bullet, new_maturity)
+        });
+        if !documented {
+            return Err("changelog-transition-missing".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn is_numbered_adr_filename(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".md") else {
+        return false;
+    };
+    let bytes = stem.as_bytes();
+    bytes.len() > 5 && bytes[0..4].iter().all(u8::is_ascii_digit) && bytes[4] == b'-'
+}
+
+/// Parse `[docs].adrs` from `governance/inventory.toml`.
+pub(crate) fn parse_inventory_adrs(inventory_toml: &str) -> Result<Vec<String>, String> {
+    let array_body = extract_toml_array(inventory_toml, "docs", "adrs")
+        .map_err(|_| "adr-inventory-drift".to_owned())?
+        .ok_or_else(|| "adr-inventory-drift".to_owned())?;
+    let adrs = parse_strict_toml_string_array(&array_body, "adr-inventory-drift")?;
+    let mut seen = BTreeSet::new();
+    for item in &adrs {
+        if !is_safe_relative_path(item, false) || !seen.insert(item.as_str()) {
+            return Err("adr-inventory-drift".to_owned());
+        }
+    }
+    Ok(adrs)
+}
+
+/// Verify that `governance/inventory.toml` `[docs].adrs` equals the exact set of numbered decision
+/// records under `docs/decisions/`.
+pub(crate) fn validate_adr_inventory(repo_root: &Path, inventory_toml: &str) -> Result<(), String> {
+    let declared = parse_inventory_adrs(inventory_toml)?;
+    let declared_set: BTreeSet<String> = declared.into_iter().collect();
+    let decisions_dir = repo_root.join("docs/decisions");
+    let entries = fs::read_dir(&decisions_dir).map_err(|_| "adr-inventory-drift".to_owned())?;
+    let mut discovered = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| "adr-inventory-drift".to_owned())?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !is_numbered_adr_filename(name) {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_file() {
+            return Err("adr-inventory-drift".to_owned());
+        }
+        let content = fs::read_to_string(&path).map_err(|_| "adr-inventory-drift".to_owned())?;
+        if content.trim().is_empty() {
+            return Err("adr-inventory-drift".to_owned());
+        }
+        discovered.insert(format!("docs/decisions/{name}"));
+    }
+    if discovered != declared_set {
+        return Err("adr-inventory-drift".to_owned());
+    }
+    Ok(())
+}
+
+/// Extract `<org>/<repo>` slug from `[workspace.package].repository` in `Cargo.toml`.
+pub(crate) fn extract_repo_slug(root_cargo_toml: &str) -> Result<String, String> {
+    let url = extract_toml_string(root_cargo_toml, "workspace.package", "repository")
+        .map_err(|_| "crate-registry-invalid".to_owned())?
+        .ok_or_else(|| "crate-registry-invalid".to_owned())?;
+    let rest = url
+        .strip_prefix("https://github.com/")
+        .ok_or_else(|| "crate-registry-invalid".to_owned())?;
+    let rest = rest.strip_suffix(".git").unwrap_or(rest);
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let Some((org, repo)) = rest.split_once('/') else {
+        return Err("crate-registry-invalid".to_owned());
+    };
+    let valid_seg = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    };
+    if !valid_seg(org) || !valid_seg(repo) {
+        return Err("crate-registry-invalid".to_owned());
+    }
+    Ok(format!("{org}/{repo}"))
+}
+
+/// Extract ordered unique PostgreSQL major versions from the `postgres-rls-conformance-matrix` job
+/// in `.github/workflows/ci.yml`.
+pub(crate) fn extract_postgres_majors_from_ci(ci_yml: &str) -> Vec<String> {
+    let mut in_job = false;
+    let mut majors = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for raw_line in ci_yml.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line == "  postgres-rls-conformance-matrix:" {
+            in_job = true;
+            continue;
+        }
+        if in_job {
+            let trimmed = line.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && line.starts_with("  ")
+                && !line.starts_with("   ")
+                && trimmed.ends_with(':')
+            {
+                break;
+            }
+            if let Some((_, rhs)) = line.split_once("pg_version:") {
+                let candidate = rhs.trim().trim_matches('"').trim_matches('\'');
+                if !candidate.is_empty()
+                    && candidate.bytes().all(|b| b.is_ascii_digit())
+                    && seen.insert(candidate.to_owned())
+                {
+                    majors.push(candidate.to_owned());
+                }
+            }
+        }
+    }
+    majors
+}
+
+/// Return true when `.github/workflows/ci.yml` declares both `push:` and `schedule:` triggers.
+pub(crate) fn ci_has_push_and_schedule_triggers(ci_yml: &str) -> bool {
+    let mut in_on = false;
+    let mut has_push = false;
+    let mut has_schedule = false;
+    for raw_line in ci_yml.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line == "on:" {
+            in_on = true;
+            continue;
+        }
+        if in_on {
+            if !line.is_empty() && !line.starts_with(' ') && !line.starts_with('#') {
+                break;
+            }
+            if line.starts_with("  ") && !line.starts_with("   ") {
+                let key = line.trim();
+                if key.starts_with("push:") {
+                    has_push = true;
+                } else if key.starts_with("schedule:") {
+                    has_schedule = true;
+                }
+            }
+        }
+    }
+    has_push && has_schedule
+}
+
+/// Return true when `.github/rulesets/branches.json` lists `context` as a required status check.
+pub(crate) fn ruleset_has_required_context(ruleset_json: &str, context: &str) -> bool {
+    let Ok(JsonValue::Object(root)) = parse_json_strict(ruleset_json) else {
+        return false;
+    };
+    let Some(JsonValue::Array(rules)) = root.get("rules") else {
+        return false;
+    };
+    for rule in rules {
+        let JsonValue::Object(rule_obj) = rule else {
+            continue;
+        };
+        if !matches!(
+            rule_obj.get("type"),
+            Some(JsonValue::String(kind)) if kind == "required_status_checks"
+        ) {
+            continue;
+        }
+        let Some(JsonValue::Object(params)) = rule_obj.get("parameters") else {
+            continue;
+        };
+        let Some(JsonValue::Array(checks)) = params.get("required_status_checks") else {
+            continue;
+        };
+        for check in checks {
+            if let JsonValue::Object(check_obj) = check
+                && matches!(
+                    check_obj.get("context"),
+                    Some(JsonValue::String(name)) if name == context
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn deny_allows_apache_2(deny_toml: &str) -> bool {
+    let Ok(Some(array_body)) = extract_toml_array(deny_toml, "licenses", "allow") else {
+        return false;
+    };
+    parse_strict_toml_string_array(&array_body, "invalid")
+        .is_ok_and(|items| items.iter().any(|item| item == "Apache-2.0"))
+}
+
+/// Count `[[exemptions.<pkg>]]` entries in `supply-chain/config.toml`, returning `None` if any
+/// vet-exemption governance record in `governance/exceptions.toml` is past `review_by`.
+pub(crate) fn count_active_vet_exemptions(
+    vet_config_toml: &str,
+    exceptions_toml: &str,
+    today_utc: (u32, u32, u32),
+) -> Option<usize> {
+    let mut exemption_count = 0usize;
+    for raw_line in vet_config_toml.lines() {
+        let trimmed = strip_toml_comment(raw_line).trim();
+        if trimmed.starts_with("[[exemptions.") && trimmed.ends_with("]]") {
+            exemption_count += 1;
+        }
+    }
+
+    let mut in_exception = false;
+    let mut has_vet_exemptions = false;
+    let mut status_closed = false;
+    let mut review_by: Option<String> = None;
+
+    let check_entry = |has_vet: bool, closed: bool, review: &Option<String>| -> bool {
+        if !has_vet || closed {
+            return true;
+        }
+        let Some(raw_date) = review else {
+            return false;
+        };
+        parse_iso_date_ymd(raw_date).is_ok_and(|deadline| today_utc <= deadline)
+    };
+
+    for raw_line in exceptions_toml.lines() {
+        let trimmed = strip_toml_comment(raw_line).trim();
+        if trimmed == "[[exceptions]]" {
+            if in_exception && !check_entry(has_vet_exemptions, status_closed, &review_by) {
+                return None;
+            }
+            in_exception = true;
+            has_vet_exemptions = false;
+            status_closed = false;
+            review_by = None;
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if key == "vet_exemptions" {
+                has_vet_exemptions = true;
+            } else if key == "status" {
+                if let Ok(s) = parse_toml_basic_string(val, "invalid") {
+                    status_closed = s == "closed";
+                }
+            } else if key == "review_by" {
+                review_by = parse_toml_basic_string(val, "invalid").ok();
+            }
+        }
+    }
+    if in_exception && !check_entry(has_vet_exemptions, status_closed, &review_by) {
+        return None;
+    }
+
+    Some(exemption_count)
+}
+
+fn has_zero_survivor_mutation_policy(gates_toml: &str) -> bool {
+    let mut in_xtask = false;
+    let mut in_core = false;
+    let mut xtask_zero = false;
+    let mut core_zero = false;
+
+    for raw_line in gates_toml.lines() {
+        let trimmed = strip_toml_comment(raw_line).trim();
+        if trimmed.starts_with('[') {
+            in_xtask = trimmed == "[coverage.xtask_decisions]";
+            in_core = trimmed == "[coverage.core_decisions]";
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == "maximum_surviving_viable_non_equivalent_mutants_per_file"
+            && v.trim() == "0"
+        {
+            if in_xtask {
+                xtask_zero = true;
+            } else if in_core {
+                core_zero = true;
+            }
+        }
+    }
+    xtask_zero && core_zero
+}
+
+fn format_natural_list(items: &[String]) -> String {
+    match items.len() {
+        0 => String::new(),
+        1 => items[0].clone(),
+        _ => {
+            let head = &items[..items.len() - 1];
+            format!("{} and {}", head.join(", "), items[items.len() - 1])
+        }
+    }
+}
+
+/// Render the `badges` generated block strictly from verified predicates.
+pub(crate) fn render_badges_block(evidence: &BadgeEvidence) -> String {
+    let mut lines = Vec::new();
+    if evidence.has_ci_workflow {
+        lines.push(format!(
+            "[![CI](https://github.com/{slug}/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/{slug}/actions/workflows/ci.yml?query=branch%3Amain)",
+            slug = evidence.repo_slug
+        ));
+    }
+    if evidence.license_canonical {
+        lines.push(
+            "[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)"
+                .to_owned(),
+        );
+    }
+    lines.push(format!(
+        "[![Rust {ch}](https://img.shields.io/badge/rust-{ch}-orange.svg)](rust-toolchain.toml)",
+        ch = evidence.toolchain_channel
+    ));
+    lines.join("\n")
+}
+
+/// Render the `release-status` generated block from `CHANGELOG.md` release headings.
+pub(crate) fn render_release_status_block(
+    repo_slug: &str,
+    latest_release: Option<&ReleaseHeading>,
+) -> String {
+    match latest_release {
+        None => "**Status: pre-release.** No version has been published yet.".to_owned(),
+        Some(release) => format!(
+            "**Status: released.** Latest version: [`v{ver}`](https://github.com/{repo_slug}/releases/tag/v{ver}) ({date}).",
+            ver = release.version,
+            date = release.date
+        ),
+    }
+}
+
+/// Render the `crate-table` generated block in `Cargo.toml` member order.
+pub(crate) fn render_crate_table_block(registry: &CrateRegistry) -> String {
+    let mut lines = Vec::with_capacity(registry.crates.len() + 2);
+    lines.push("| Crate | Area | Role | Maturity | Since | Summary |".to_owned());
+    lines.push("|---|---|---|---|---|---|".to_owned());
+    for entry in &registry.crates {
+        lines.push(format!(
+            "| `{}` | {} | {} | {} | {} | {} |",
+            entry.package, entry.area, entry.role, entry.maturity, entry.since, entry.summary
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Render the `assurance` generated block strictly from verified evidence predicates.
+pub(crate) fn render_assurance_block(evidence: &AssuranceEvidence) -> String {
+    let mut lines = Vec::new();
+    if let Some(count) = evidence.kani_harness_count {
+        lines.push(format!(
+            "- {count} bounded Kani harnesses, checked in CI on every pull request and on `main`."
+        ));
+    }
+    if let Some(floor) = evidence.decision_coverage_floor {
+        lines.push(format!(
+            "- Per-file line coverage of at least {floor} % for declared decision files."
+        ));
+    }
+    if let Some(floor) = evidence.cli_coverage_floor {
+        lines.push(format!(
+            "- Per-file line coverage of at least {floor} % for the CLI surface."
+        ));
+    }
+    if evidence.zero_survivor_mutation {
+        lines.push(
+            "- Zero surviving viable mutants on declared decision files; full-workspace mutation sweeps run on `main` and nightly."
+                .to_owned(),
+        );
+    }
+    if !evidence.postgres_majors.is_empty() {
+        let joined = format_natural_list(&evidence.postgres_majors);
+        lines.push(format!(
+            "- PostgreSQL row-level-security conformance on majors {joined}."
+        ));
+    }
+    if let Some(exemptions) = evidence.vet_exemption_count {
+        let clause = match exemptions {
+            0 => "all dependencies are audited with cargo-vet with zero exemptions.".to_owned(),
+            1 => "dependencies are audited with cargo-vet, with 1 time-limited exemption listed in `supply-chain/config.toml`.".to_owned(),
+            n => format!(
+                "dependencies are audited with cargo-vet, with {n} time-limited exemptions listed in `supply-chain/config.toml`."
+            ),
+        };
+        lines.push(format!(
+            "- Dependency licenses must be satisfiable under Apache-2.0 (cargo-deny); {clause}"
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Render the `releases` generated block from `CHANGELOG.md` release headings.
+pub(crate) fn render_releases_block(
+    repo_slug: &str,
+    latest_release: Option<&ReleaseHeading>,
+) -> String {
+    match latest_release {
+        None => "No releases yet.".to_owned(),
+        Some(release) => format!(
+            "Latest release: [`v{ver}`](https://github.com/{repo_slug}/releases/tag/v{ver}) ({date}).\n\
+             \n\
+             Verify release archives against the signed workflow provenance:\n\
+             \n\
+             ```sh\n\
+             gh attestation verify <archive> --repo {repo_slug} \\\n\
+               --signer-workflow {repo_slug}/.github/workflows/release.yml\n\
+             ```",
+            ver = release.version,
+            date = release.date
+        ),
+    }
+}
+
+fn block_content<'a>(blocks: &'a RenderedBlocks, name: &str) -> Option<&'a str> {
+    match name {
+        "badges" => Some(&blocks.badges),
+        "release-status" => Some(&blocks.release_status),
+        "crate-table" => Some(&blocks.crate_table),
+        "assurance" => Some(&blocks.assurance),
+        "releases" => Some(&blocks.releases),
+        _ => None,
+    }
+}
+
+fn parse_begin_marker(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("<!-- BEGIN GENERATED: ")?;
+    let inner = rest.strip_suffix(" -->")?;
+    let (name, _meta) = inner.split_once(" (")?;
+    if !inner.ends_with(')') || name.is_empty() {
+        return None;
+    }
+    Some(name)
+}
+
+fn parse_end_marker(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("<!-- END GENERATED: ")?;
+    let name = rest.strip_suffix(" -->")?;
+    if name.is_empty() {
+        return None;
+    }
+    Some(name)
+}
+
+/// Rewrite every `BEGIN/END GENERATED` block in `readme` deterministically.
+///
+/// Fails closed if any required block is missing, duplicated, unknown, unclosed, or contains CRLF.
+pub(crate) fn rewrite_generated_blocks(
+    readme: &str,
+    blocks: &RenderedBlocks,
+) -> Result<String, String> {
+    if readme.contains('\r') || !readme.ends_with('\n') {
+        return Err("readme-generated-block-drift".to_owned());
+    }
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut active_block: Option<String> = None;
+
+    for line in readme.strip_suffix('\n').unwrap_or(readme).split('\n') {
+        if let Some(current) = active_block.as_deref() {
+            if let Some(end_name) = parse_end_marker(line) {
+                if end_name != current {
+                    return Err("readme-generated-block-drift".to_owned());
+                }
+                let rendered = block_content(blocks, current)
+                    .ok_or_else(|| "readme-generated-block-drift".to_owned())?;
+                if !rendered.is_empty() {
+                    for rendered_line in rendered.split('\n') {
+                        if rendered_line.ends_with(' ') || rendered_line.ends_with('\t') {
+                            return Err("readme-generated-block-drift".to_owned());
+                        }
+                        out_lines.push(rendered_line.to_owned());
+                    }
+                }
+                out_lines.push(line.to_owned());
+                active_block = None;
+            } else if parse_begin_marker(line).is_some() {
+                return Err("readme-generated-block-drift".to_owned());
+            }
+            continue;
+        }
+
+        if let Some(begin_name) = parse_begin_marker(line) {
+            if block_content(blocks, begin_name).is_none() || !seen.insert(begin_name.to_owned()) {
+                return Err("readme-generated-block-drift".to_owned());
+            }
+            out_lines.push(line.to_owned());
+            active_block = Some(begin_name.to_owned());
+            continue;
+        }
+        if parse_end_marker(line).is_some() {
+            return Err("readme-generated-block-drift".to_owned());
+        }
+        out_lines.push(line.to_owned());
+    }
+
+    if active_block.is_some() {
+        return Err("readme-generated-block-drift".to_owned());
+    }
+    for required in REQUIRED_GENERATED_BLOCKS {
+        if !seen.contains(required) {
+            return Err("readme-generated-block-drift".to_owned());
+        }
+    }
+
+    let mut result = out_lines.join("\n");
+    result.push('\n');
+    Ok(result)
+}
+
+/// Extract the single-word product name from the first H1 heading of `README.md`.
+pub(crate) fn extract_readme_product_token(readme: &str) -> Result<String, String> {
+    for raw_line in readme.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(title) = trimmed.strip_prefix("# ") else {
+            return Err("readme-name-isolation".to_owned());
+        };
+        let token = title.trim();
+        if token.is_empty()
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err("readme-name-isolation".to_owned());
+        }
+        return Ok(token.to_ascii_lowercase());
+    }
+    Err("readme-name-isolation".to_owned())
+}
+
+fn strip_markdown_link_targets(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut paren_depth: usize = 0;
+    let mut prev_was_rbracket = false;
+    for ch in line.chars() {
+        if paren_depth > 0 {
+            if ch == '(' {
+                paren_depth = paren_depth.saturating_add(1);
+            } else if ch == ')' {
+                paren_depth = paren_depth.saturating_sub(1);
+                if paren_depth == 0 {
+                    out.push(')');
+                }
+            }
+        } else if prev_was_rbracket && ch == '(' {
+            prev_was_rbracket = false;
+            paren_depth = 1;
+            out.push('(');
+        } else {
+            prev_was_rbracket = ch == ']';
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Enforce product-name isolation and repository text hygiene on `README.md`.
+pub(crate) fn validate_readme_name_isolation(
+    readme: &str,
+    hygiene_policy: &TextHygienePolicy,
+) -> Result<(), String> {
+    if readme.contains('\r') {
+        return Err("readme-name-isolation".to_owned());
+    }
+    let product_token = extract_readme_product_token(readme)?;
+    let mut saw_h1 = false;
+    let mut in_generated = false;
+    let mut fence_marker: Option<&'static str> = None;
+
+    for line in readme.split('\n') {
+        if let Some(marker) = fence_marker {
+            if line.trim_start().starts_with(marker) {
+                fence_marker = None;
+            }
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            fence_marker = Some("```");
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            fence_marker = Some("~~~");
+            continue;
+        }
+        if parse_begin_marker(line).is_some() {
+            in_generated = true;
+            continue;
+        }
+        if parse_end_marker(line).is_some() {
+            in_generated = false;
+            continue;
+        }
+        if in_generated {
+            continue;
+        }
+        if !saw_h1 && trimmed.starts_with("# ") {
+            saw_h1 = true;
+            continue;
+        }
+        let prose_only = strip_markdown_link_targets(line);
+        if contains_ascii_word_case_insensitive(&prose_only, &product_token) {
+            return Err("readme-name-isolation".to_owned());
+        }
+    }
+
+    validate_text_neutrality_with_policy(readme, hygiene_policy)
+        .map_err(|_| "readme-name-isolation".to_owned())
+}
+
+/// Extract GitHub-style heading anchors from a Markdown document.
+pub(crate) fn extract_markdown_heading_slugs(markdown: &str) -> BTreeSet<String> {
+    let mut slugs = BTreeSet::new();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut fence_marker: Option<&'static str> = None;
+
+    for raw_line in markdown.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim_start();
+        if let Some(marker) = fence_marker {
+            if trimmed.starts_with(marker) {
+                fence_marker = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            fence_marker = Some("```");
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            fence_marker = Some("~~~");
+            continue;
+        }
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if hashes == 0 || hashes > 6 {
+            continue;
+        }
+        let rest = &trimmed[hashes..];
+        let Some(title) = rest.strip_prefix(' ') else {
+            continue;
+        };
+        let title = title.trim().trim_end_matches('#').trim();
+        let mut base = String::new();
+        for ch in title.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                base.push(ch.to_ascii_lowercase());
+            } else if ch == ' ' {
+                base.push('-');
+            }
+        }
+        if base.is_empty() {
+            continue;
+        }
+        let count = counts.entry(base.clone()).or_insert(0);
+        let slug = if *count == 0 {
+            base
+        } else {
+            format!("{base}-{}", *count)
+        };
+        *count += 1;
+        slugs.insert(slug);
+    }
+    slugs
+}
+
+/// Extract all Markdown inline link targets (`[...](target)` and `![...](target)`) outside fenced
+/// code blocks and inline code spans.
+pub(crate) fn extract_markdown_links(markdown: &str) -> Vec<String> {
+    let mut links = Vec::new();
+    let mut fence_marker: Option<&'static str> = None;
+
+    for raw_line in markdown.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim_start();
+        if let Some(marker) = fence_marker {
+            if trimmed.starts_with(marker) {
+                fence_marker = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            fence_marker = Some("```");
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            fence_marker = Some("~~~");
+            continue;
+        }
+
+        let mut in_code = false;
+        let mut prev_was_rbracket = false;
+        let mut paren_depth: usize = 0;
+        let mut buf = String::new();
+        for ch in line.chars() {
+            if paren_depth > 0 {
+                if ch == '(' {
+                    paren_depth = paren_depth.saturating_add(1);
+                    buf.push(ch);
+                } else if ch == ')' {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    if paren_depth == 0 {
+                        let raw_target = buf.trim();
+                        let target = raw_target
+                            .split_ascii_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .trim_matches(|c| c == '<' || c == '>');
+                        if !target.is_empty() {
+                            links.push(target.to_owned());
+                        }
+                        buf.clear();
+                    } else {
+                        buf.push(ch);
+                    }
+                } else {
+                    buf.push(ch);
+                }
+            } else if ch == '`' {
+                in_code = !in_code;
+                prev_was_rbracket = false;
+            } else if !in_code && prev_was_rbracket && ch == '(' {
+                prev_was_rbracket = false;
+                paren_depth = 1;
+                buf.clear();
+            } else {
+                prev_was_rbracket = !in_code && ch == ']';
+            }
+        }
+    }
+    links
+}
+
+fn normalize_relative_repo_target(doc_rel_path: &str, link_path: &str) -> Option<PathBuf> {
+    if link_path.is_empty()
+        || link_path.starts_with('/')
+        || link_path.contains('\\')
+        || link_path.bytes().any(|b| b.is_ascii_control())
+    {
+        return None;
+    }
+    let parent = Path::new(doc_rel_path)
+        .parent()
+        .unwrap_or_else(|| Path::new(""));
+    let joined = parent.join(link_path.trim_end_matches('/'));
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => normalized.push(seg),
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return None;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// Parse optional `governance/repository-state.toml` feature flags (`has_discussions`,
+/// `private_vulnerability_reporting`).
+pub(crate) fn parse_repo_state_snapshot(toml_text: &str) -> Result<RepoStateSnapshot, String> {
+    let mut state = RepoStateSnapshot::default();
+    for raw_line in toml_text.lines() {
+        let trimmed = strip_toml_comment(raw_line).trim();
+        if trimmed.is_empty() || trimmed.starts_with('[') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            return Err("doc-link-broken".to_owned());
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "has_discussions" => {
+                state.has_discussions = match val {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err("doc-link-broken".to_owned()),
+                };
+            }
+            "private_vulnerability_reporting" => {
+                state.private_vulnerability_reporting = match val {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err("doc-link-broken".to_owned()),
+                };
+            }
+            _ => {}
+        }
+    }
+    Ok(state)
+}
+
+fn validate_single_doc_links(
+    repo_root: &Path,
+    doc_rel_path: &str,
+    content: &str,
+    repo_slug: &str,
+    repo_state: RepoStateSnapshot,
+) -> Result<(), String> {
+    let repo_prefix = format!("https://github.com/{repo_slug}/");
+    let mut self_slugs: Option<BTreeSet<String>> = None;
+
+    for target in extract_markdown_links(content) {
+        if target.starts_with("mailto:") {
+            continue;
+        }
+        if target.starts_with("https://") || target.starts_with("http://") {
+            if let Some(subpath) = target.strip_prefix(&repo_prefix) {
+                if subpath == "discussions" || subpath.starts_with("discussions/") {
+                    if !repo_state.has_discussions {
+                        return Err("doc-link-broken".to_owned());
+                    }
+                } else if (subpath == "security/advisories"
+                    || subpath.starts_with("security/advisories/"))
+                    && !repo_state.private_vulnerability_reporting
+                {
+                    return Err("doc-link-broken".to_owned());
+                }
+            }
+            continue;
+        }
+        if let Some(fragment) = target.strip_prefix('#') {
+            if fragment.is_empty() {
+                return Err("doc-link-broken".to_owned());
+            }
+            let slugs = self_slugs.get_or_insert_with(|| extract_markdown_heading_slugs(content));
+            if !slugs.contains(fragment) {
+                return Err("doc-link-broken".to_owned());
+            }
+            continue;
+        }
+
+        let (raw_path, fragment) = match target.split_once('#') {
+            Some((p, f)) => (p, Some(f)),
+            None => (target.as_str(), None),
+        };
+        let Some(rel_target) = normalize_relative_repo_target(doc_rel_path, raw_path) else {
+            return Err("doc-link-broken".to_owned());
+        };
+        let full_target = repo_root.join(&rel_target);
+        if !full_target.exists() {
+            return Err("doc-link-broken".to_owned());
+        }
+        if let Some(frag) = fragment {
+            if !full_target.is_file() {
+                return Err("doc-link-broken".to_owned());
+            }
+            let target_content =
+                fs::read_to_string(&full_target).map_err(|_| "doc-link-broken".to_owned())?;
+            let slugs = extract_markdown_heading_slugs(&target_content);
+            if !slugs.contains(frag) {
+                return Err("doc-link-broken".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate all relative links, fragments, and repository-feature links across community docs.
+pub(crate) fn validate_community_doc_links(
+    repo_root: &Path,
+    repo_slug: &str,
+    readme_override: Option<&str>,
+    repo_state: RepoStateSnapshot,
+) -> Result<(), String> {
+    for rel in REQUIRED_COMMUNITY_DOCS {
+        let owned: String;
+        let content = if rel == "README.md"
+            && let Some(override_text) = readme_override
+        {
+            override_text
+        } else {
+            owned = read_text(repo_root, rel).map_err(|_| "doc-link-broken".to_owned())?;
+            &owned
+        };
+        validate_single_doc_links(repo_root, rel, content, repo_slug, repo_state)?;
+    }
+    for rel in OPTIONAL_COMMUNITY_DOCS {
+        let path = repo_root.join(rel);
+        if path.is_file() {
+            let content = fs::read_to_string(&path).map_err(|_| "doc-link-broken".to_owned())?;
+            validate_single_doc_links(repo_root, rel, &content, repo_slug, repo_state)?;
+        }
+    }
+    Ok(())
+}
+
+fn load_repo_state_snapshot(repo_root: &Path) -> Result<RepoStateSnapshot, String> {
+    let path = repo_root.join("governance/repository-state.toml");
+    if !path.is_file() {
+        return Ok(RepoStateSnapshot::default());
+    }
+    let text = fs::read_to_string(&path).map_err(|_| "doc-link-broken".to_owned())?;
+    parse_repo_state_snapshot(&text)
+}
+
+fn build_rendered_blocks(
+    repo_root: &Path,
+    root_cargo_toml: &str,
+    registry: &CrateRegistry,
+    changelog: &str,
+    toolchain_channel: &str,
+    today_utc: (u32, u32, u32),
+) -> Result<(String, RenderedBlocks), String> {
+    let repo_slug = extract_repo_slug(root_cargo_toml)?;
+    let ci_yml_path = repo_root.join(".github/workflows/ci.yml");
+    let has_ci_workflow = ci_yml_path.is_file();
+    let ci_yml = if has_ci_workflow {
+        fs::read_to_string(&ci_yml_path).unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let license_canonical = fs::read(repo_root.join("LICENSE")).is_ok_and(|bytes| {
+        bytes.len() == CANONICAL_APACHE_2_LICENSE_LEN
+            && try_sha256_hex(&bytes)
+                .is_ok_and(|digest| digest == CANONICAL_APACHE_2_LICENSE_SHA256)
+    });
+
+    let badges = render_badges_block(&BadgeEvidence {
+        repo_slug: repo_slug.clone(),
+        has_ci_workflow,
+        license_canonical,
+        toolchain_channel: toolchain_channel.to_owned(),
+    });
+
+    let releases_list = parse_changelog_releases(changelog);
+    let latest_release = latest_stable_train_release(&releases_list);
+    let release_status = render_release_status_block(&repo_slug, latest_release);
+    let crate_table = render_crate_table_block(registry);
+    let releases = render_releases_block(&repo_slug, latest_release);
+
+    let gates_toml = read_text(repo_root, "ci/gates.toml")?;
+    let ruleset_json = read_text(repo_root, ".github/rulesets/branches.json")?;
+    let deny_toml = read_text(repo_root, "deny.toml")?;
+    let vet_config_toml = read_text(repo_root, "supply-chain/config.toml")?;
+    let exceptions_toml = read_text(repo_root, "governance/exceptions.toml")?;
+
+    let kani_harness_count = parse_kani_gate_config(&gates_toml).ok().and_then(|cfg| {
+        ruleset_has_required_context(&ruleset_json, "Bounded Kani Formal Verification")
+            .then_some(cfg.harnesses.len())
+    });
+
+    let (decision_coverage_floor, cli_coverage_floor) =
+        parse_coverage_rules(&gates_toml).map_or((None, None), |rules| {
+            let mut xtask_floor = None;
+            let mut core_floor = None;
+            let mut cli_floor = None;
+            for rule in rules {
+                if rule.section == "coverage.xtask_decisions" {
+                    xtask_floor = Some(rule.min_line_percent);
+                } else if rule.section == "coverage.core_decisions" {
+                    core_floor = Some(rule.min_line_percent);
+                } else if rule.section == "coverage.cli_surface" {
+                    cli_floor = Some(rule.min_line_percent);
+                }
+            }
+            let decision = match (xtask_floor, core_floor) {
+                (Some(a), Some(b)) if a == b && a > 0 => Some(a),
+                _ => None,
+            };
+            let cli = cli_floor.filter(|&v| v > 0);
+            (decision, cli)
+        });
+
+    let zero_survivor_mutation = has_zero_survivor_mutation_policy(&gates_toml)
+        && ci_has_push_and_schedule_triggers(&ci_yml);
+
+    let postgres_majors =
+        if ruleset_has_required_context(&ruleset_json, "PostgreSQL RLS Conformance") {
+            extract_postgres_majors_from_ci(&ci_yml)
+        } else {
+            Vec::new()
+        };
+
+    let vet_exemption_count = if deny_allows_apache_2(&deny_toml) {
+        count_active_vet_exemptions(&vet_config_toml, &exceptions_toml, today_utc)
+    } else {
+        None
+    };
+
+    let assurance = render_assurance_block(&AssuranceEvidence {
+        kani_harness_count,
+        decision_coverage_floor,
+        cli_coverage_floor,
+        zero_survivor_mutation,
+        postgres_majors,
+        vet_exemption_count,
+    });
+
+    Ok((
+        repo_slug,
+        RenderedBlocks {
+            badges,
+            release_status,
+            crate_table,
+            assurance,
+            releases,
+        },
+    ))
+}
+
+fn execute_docs_status_with_inputs(
+    repo_root: &Path,
+    cargo_metadata_json: &str,
+    hygiene_policy: &TextHygienePolicy,
+    toolchain_channel: &str,
+    today_utc: (u32, u32, u32),
+    mode: DocsStatusMode,
+    maturity_base: Option<&Path>,
+) -> Result<(), String> {
+    let root_cargo_toml = read_text(repo_root, "Cargo.toml")?;
+    let crates_toml = read_text(repo_root, "governance/crates.toml")
+        .map_err(|_| "crate-registry-invalid".to_owned())?;
+    let labels_json = read_text(repo_root, ".github/labels.json")?;
+    let changelog = read_text(repo_root, "CHANGELOG.md")?;
+    let inventory_toml = read_text(repo_root, "governance/inventory.toml")?;
+    let readme = read_text(repo_root, "README.md")?;
+
+    let declared_labels = validate_labels_catalog(&labels_json, hygiene_policy)?;
+    let declared_areas = extract_declared_area_suffixes(&declared_labels);
+    let releases = parse_changelog_releases(&changelog);
+    let released_versions: BTreeSet<String> = releases.iter().map(|r| r.version.clone()).collect();
+    let product_token = extract_readme_product_token(&readme)?;
+
+    let registry = parse_crate_registry(&crates_toml)?;
+    validate_crate_registry_entries(
+        &registry,
+        &declared_areas,
+        &released_versions,
+        hygiene_policy,
+        &product_token,
+    )?;
+
+    let member_order = parse_workspace_members_order(&root_cargo_toml)?;
+    let metadata_members = parse_metadata_workspace_members(cargo_metadata_json)?;
+    validate_registry_matches_workspace(&registry, &member_order, &metadata_members)?;
+
+    if let Some(base_path) = maturity_base {
+        let base_toml =
+            fs::read_to_string(base_path).map_err(|_| "crate-registry-invalid".to_owned())?;
+        let base_registry = parse_crate_registry(&base_toml)?;
+        validate_maturity_transitions(&base_registry, &registry, &changelog)?;
+    }
+
+    validate_adr_inventory(repo_root, &inventory_toml)?;
+
+    let (repo_slug, rendered) = build_rendered_blocks(
+        repo_root,
+        &root_cargo_toml,
+        &registry,
+        &changelog,
+        toolchain_channel,
+        today_utc,
+    )?;
+
+    let rewritten = rewrite_generated_blocks(&readme, &rendered)?;
+    let repo_state = load_repo_state_snapshot(repo_root)?;
+
+    match mode {
+        DocsStatusMode::Check => {
+            if readme != rewritten {
+                return Err("readme-generated-block-drift".to_owned());
+            }
+            validate_readme_name_isolation(&readme, hygiene_policy)?;
+            validate_community_doc_links(repo_root, &repo_slug, None, repo_state)?;
+            Ok(())
+        }
+        DocsStatusMode::Write => {
+            validate_readme_name_isolation(&rewritten, hygiene_policy)?;
+            validate_community_doc_links(repo_root, &repo_slug, Some(&rewritten), repo_state)?;
+            fs::write(repo_root.join("README.md"), rewritten)
+                .map_err(|e| format!("write-readme-failed: {e}"))
+        }
+    }
+}
+
+/// Validate crate registry, ADR inventory, README generated blocks, links, and name isolation
+/// inside `policy-check`.
+pub(crate) fn validate_docs_status(
+    repo_root: &Path,
+    cargo_metadata_json: &str,
+    hygiene_policy: &TextHygienePolicy,
+    toolchain_channel: &str,
+    today_utc: (u32, u32, u32),
+) -> Result<(), String> {
+    execute_docs_status_with_inputs(
+        repo_root,
+        cargo_metadata_json,
+        hygiene_policy,
+        toolchain_channel,
+        today_utc,
+        DocsStatusMode::Check,
+        None,
+    )
+}
+
+/// CLI entrypoint for `cargo xtask docs-status --check|--write`.
+pub(crate) fn run_docs_status(
+    repo_root: &Path,
+    mode: DocsStatusMode,
+    maturity_base: Option<&str>,
+) -> Result<(), String> {
+    let toolchain_channel = validate_rust_toolchain_configs(repo_root)?;
+    let cargo_metadata_json =
+        crate::quality::read_workspace_cargo_metadata(repo_root, &toolchain_channel)?;
+    let hygiene_policy = load_pinned_text_hygiene_rules(repo_root)?;
+    let today_utc = current_utc_date()?;
+    let resolved_base = maturity_base.map(|p| crate::cli::resolve_input_path(repo_root, p));
+    execute_docs_status_with_inputs(
+        repo_root,
+        &cargo_metadata_json,
+        &hygiene_policy,
+        &toolchain_channel,
+        today_utc,
+        mode,
+        resolved_base.as_deref(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_hygiene() -> TextHygienePolicy {
+        TextHygienePolicy::default()
+    }
+
+    fn sample_registry_toml() -> &'static str {
+        concat!(
+            "schema_version = 1\n",
+            "\n",
+            "[[crates]]\n",
+            "package = \"demo-core\"\n",
+            "path = \"crates/demo-core\"\n",
+            "area = \"contracts\"\n",
+            "role = \"library\"\n",
+            "maturity = \"unassessed\"\n",
+            "since = \"unreleased\"\n",
+            "summary = \"Canonical wire formats and identifiers\"\n",
+            "limitations = \"\"\n",
+            "\n",
+            "[[crates]]\n",
+            "package = \"xtask\"\n",
+            "path = \"xtask\"\n",
+            "area = \"governance\"\n",
+            "role = \"tooling\"\n",
+            "maturity = \"experimental\"\n",
+            "since = \"0.1.0\"\n",
+            "summary = \"Repository automation runner\"\n",
+            "limitations = \"Offline checks only\"\n",
+            "\n",
+            "[[root_paths]]\n",
+            "path = \"governance/\"\n",
+            "area = \"governance\"\n",
+        )
+    }
+
+    fn sample_areas() -> BTreeSet<String> {
+        ["contracts", "governance", "ci"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn parse_and_validate_crate_registry_accepts_valid_and_rejects_malformed() {
+        let reg = parse_crate_registry(sample_registry_toml()).ok();
+        assert!(reg.is_some());
+        let reg = match reg {
+            Some(r) => r,
+            None => return,
+        };
+        assert_eq!(reg.crates.len(), 2);
+        assert_eq!(reg.root_paths.len(), 1);
+        let released: BTreeSet<String> = ["0.1.0".to_owned()].into_iter().collect();
+        assert_eq!(
+            validate_crate_registry_entries(
+                &reg,
+                &sample_areas(),
+                &released,
+                &empty_hygiene(),
+                "demo"
+            ),
+            Ok(())
+        );
+
+        // Reject CRLF, bad schema version, unknown section, duplicate key, missing required key
+        assert_eq!(
+            parse_crate_registry(&sample_registry_toml().replace('\n', "\r\n")),
+            Err("crate-registry-invalid".to_owned())
+        );
+        assert_eq!(
+            parse_crate_registry(
+                &sample_registry_toml().replace("schema_version = 1", "schema_version = 2")
+            ),
+            Err("crate-registry-invalid".to_owned())
+        );
+        assert_eq!(
+            parse_crate_registry(&format!("{}\n[extra]\na = \"b\"\n", sample_registry_toml())),
+            Err("crate-registry-invalid".to_owned())
+        );
+        assert_eq!(
+            parse_crate_registry(
+                "schema_version = 1\n[[crates]]\npackage = \"a\"\npackage = \"b\"\n"
+            ),
+            Err("crate-registry-invalid".to_owned())
+        );
+        assert_eq!(
+            parse_crate_registry("schema_version = 1\n[[crates]]\npackage = \"a\"\n"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        assert_eq!(
+            parse_crate_registry("schema_version = 1\n"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        assert_eq!(
+            parse_crate_registry("schema_version = 1\n[[crates]]\nunknown = \"x\"\n"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        assert_eq!(
+            parse_crate_registry("schema_version = 1\n[[root_paths]]\nunknown = \"x\"\n"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        assert_eq!(
+            parse_crate_registry("schema_version = 1\n[[root_paths]]\npath = \"ci/\"\n"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        assert_eq!(
+            parse_crate_registry("schema_version = 1\nnot-a-kv-line\n"),
+            Err("crate-registry-invalid".to_owned())
+        );
+    }
+
+    #[test]
+    fn validate_crate_registry_entries_rejects_every_invalid_field() {
+        let base = match parse_crate_registry(sample_registry_toml()) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let areas = sample_areas();
+        let released: BTreeSet<String> = ["0.1.0".to_owned()].into_iter().collect();
+
+        // Unknown area
+        let mut bad = base.clone();
+        bad.crates[0].area = "missing".to_owned();
+        assert_eq!(
+            validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        // Invalid role
+        let mut bad = base.clone();
+        bad.crates[0].role = "daemon".to_owned();
+        assert_eq!(
+            validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        // Invalid maturity
+        let mut bad = base.clone();
+        bad.crates[0].maturity = "beta".to_owned();
+        assert_eq!(
+            validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        // Unknown since version
+        let mut bad = base.clone();
+        bad.crates[0].since = "0.1.9".to_owned();
+        assert_eq!(
+            validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        // Summary too long / pipe / product name / leading space
+        let mut bad = base.clone();
+        bad.crates[0].summary = "a".repeat(81);
+        assert_eq!(
+            validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        let mut bad = base.clone();
+        bad.crates[0].summary = "Bad | pipe".to_owned();
+        assert_eq!(
+            validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        let mut bad = base.clone();
+        bad.crates[0].summary = "Mentions Demo inside summary".to_owned();
+        assert_eq!(
+            validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        let mut bad = base.clone();
+        bad.crates[0].summary = " leading space".to_owned();
+        assert_eq!(
+            validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        // Limitations too long
+        let mut bad = base.clone();
+        bad.crates[0].limitations = "x".repeat(121);
+        assert_eq!(
+            validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        // Bad package name and bad path
+        let mut bad = base.clone();
+        bad.crates[0].package = "UPPER".to_owned();
+        assert_eq!(
+            validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        let mut bad = base.clone();
+        bad.crates[0].path = "../escape".to_owned();
+        assert_eq!(
+            validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        // Duplicate root path and invalid root path area
+        let mut bad = base.clone();
+        bad.root_paths.push(RootPathEntry {
+            path: "governance/".to_owned(),
+            area: "governance".to_owned(),
+        });
+        assert_eq!(
+            validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        let mut bad = base;
+        bad.root_paths[0].area = "nonexistent".to_owned();
+        assert_eq!(
+            validate_crate_registry_entries(&bad, &areas, &released, &empty_hygiene(), "demo"),
+            Err("crate-registry-invalid".to_owned())
+        );
+    }
+
+    #[test]
+    fn registry_workspace_matching_detects_order_missing_extra_and_name_drift() {
+        let reg = match parse_crate_registry(sample_registry_toml()) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let order = vec!["crates/demo-core".to_owned(), "xtask".to_owned()];
+        let meta: BTreeMap<String, String> = [
+            ("crates/demo-core".to_owned(), "demo-core".to_owned()),
+            ("xtask".to_owned(), "xtask".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            validate_registry_matches_workspace(&reg, &order, &meta),
+            Ok(())
+        );
+
+        // Swapped order fails
+        let swapped = vec!["xtask".to_owned(), "crates/demo-core".to_owned()];
+        assert_eq!(
+            validate_registry_matches_workspace(&reg, &swapped, &meta),
+            Err("crate-registry-drift".to_owned())
+        );
+
+        // Wrong package name fails
+        let mut wrong_pkg = meta.clone();
+        wrong_pkg.insert("crates/demo-core".to_owned(), "other-core".to_owned());
+        assert_eq!(
+            validate_registry_matches_workspace(&reg, &order, &wrong_pkg),
+            Err("crate-registry-drift".to_owned())
+        );
+
+        // Extra member fails
+        let extra = vec![
+            "crates/demo-core".to_owned(),
+            "xtask".to_owned(),
+            "crates/extra".to_owned(),
+        ];
+        assert_eq!(
+            validate_registry_matches_workspace(&reg, &extra, &meta),
+            Err("crate-registry-drift".to_owned())
+        );
+    }
+
+    #[test]
+    fn metadata_member_parser_extracts_relative_paths() {
+        let json = r#"{
+            "workspace_root": "/repo",
+            "workspace_members": ["demo-core 0.1.0 (path+file:///repo/crates/demo-core)"],
+            "packages": [
+                {"id": "demo-core 0.1.0 (path+file:///repo/crates/demo-core)", "name": "demo-core", "manifest_path": "/repo/crates/demo-core/Cargo.toml"},
+                {"id": "ext 1.0.0", "name": "ext", "manifest_path": "/cargo/ext/Cargo.toml"}
+            ]
+        }"#;
+        let map = parse_metadata_workspace_members(json).ok();
+        assert_eq!(
+            map,
+            Some(
+                [("crates/demo-core".to_owned(), "demo-core".to_owned())]
+                    .into_iter()
+                    .collect()
+            )
+        );
+        assert_eq!(
+            parse_metadata_workspace_members("{}"),
+            Err("crate-registry-drift".to_owned())
+        );
+    }
+
+    #[test]
+    fn changelog_release_headings_and_maturity_transitions_are_enforced() {
+        let changelog = "\
+# Changelog\n\
+\n\
+## [Unreleased]\n\
+\n\
+- Promote `demo-core` maturity to `preview`.\n\
+\n\
+## [0.1.0] - 2026-12-27\n\
+\n\
+- Initial release.\n\
+\n\
+## [0.1.0-rc.1] - 2026-12-20\n\
+";
+        let releases = parse_changelog_releases(changelog);
+        assert_eq!(
+            releases,
+            vec![ReleaseHeading {
+                version: "0.1.0".to_owned(),
+                date: "2026-12-27".to_owned(),
+            }]
+        );
+        assert_eq!(
+            latest_stable_train_release(&releases).map(|r| r.version.as_str()),
+            Some("0.1.0")
+        );
+
+        let base = match parse_crate_registry(sample_registry_toml()) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let mut promoted = base.clone();
+        promoted.crates[0].maturity = "preview".to_owned();
+        assert_eq!(
+            validate_maturity_transitions(&base, &promoted, changelog),
+            Ok(())
+        );
+        assert_eq!(
+            validate_maturity_transitions(&base, &base, "# Changelog\n"),
+            Ok(())
+        );
+        let mut undocumented = base.clone();
+        undocumented.crates[0].maturity = "stable".to_owned();
+        assert_eq!(
+            validate_maturity_transitions(&base, &undocumented, changelog),
+            Err("changelog-transition-missing".to_owned())
+        );
+        assert_eq!(
+            validate_maturity_transitions(&base, &promoted, "# Changelog\n"),
+            Err("changelog-transition-missing".to_owned())
+        );
+    }
+
+    #[test]
+    fn evidence_gated_renderers_omit_lines_when_predicates_fail() {
+        let full_badges = render_badges_block(&BadgeEvidence {
+            repo_slug: "org/repo".to_owned(),
+            has_ci_workflow: true,
+            license_canonical: true,
+            toolchain_channel: "1.100.1".to_owned(),
+        });
+        assert!(full_badges.contains("workflows/ci.yml/badge.svg"));
+        assert!(full_badges.contains("license-Apache--2.0"));
+        assert!(full_badges.contains("rust-1.100.1"));
+
+        let minimal_badges = render_badges_block(&BadgeEvidence {
+            repo_slug: "org/repo".to_owned(),
+            has_ci_workflow: false,
+            license_canonical: false,
+            toolchain_channel: "1.100.1".to_owned(),
+        });
+        assert!(!minimal_badges.contains("workflows/ci.yml"));
+        assert!(!minimal_badges.contains("Apache--2.0"));
+        assert!(minimal_badges.contains("rust-1.100.1"));
+
+        assert_eq!(
+            render_release_status_block("org/repo", None),
+            "**Status: pre-release.** No version has been published yet."
+        );
+        assert_eq!(render_releases_block("org/repo", None), "No releases yet.");
+
+        let rel = ReleaseHeading {
+            version: "0.1.0".to_owned(),
+            date: "2026-12-27".to_owned(),
+        };
+        assert!(render_release_status_block("org/repo", Some(&rel)).contains("v0.1.0"));
+        let rel_block = render_releases_block("org/repo", Some(&rel));
+        assert!(rel_block.contains("gh attestation verify"));
+        assert!(rel_block.contains("org/repo/.github/workflows/release.yml"));
+
+        let full_assurance = render_assurance_block(&AssuranceEvidence {
+            kani_harness_count: Some(161),
+            decision_coverage_floor: Some(95),
+            cli_coverage_floor: Some(90),
+            zero_survivor_mutation: true,
+            postgres_majors: vec!["15".to_owned(), "16".to_owned(), "17".to_owned()],
+            vet_exemption_count: Some(5),
+        });
+        assert!(full_assurance.contains("161 bounded Kani harnesses"));
+        assert!(full_assurance.contains("at least 95 % for declared decision files"));
+        assert!(full_assurance.contains("at least 90 % for the CLI surface"));
+        assert!(full_assurance.contains("Zero surviving viable mutants"));
+        assert!(full_assurance.contains("majors 15, 16 and 17"));
+        assert!(full_assurance.contains("5 time-limited exemptions"));
+
+        let zero_ex = render_assurance_block(&AssuranceEvidence {
+            kani_harness_count: None,
+            decision_coverage_floor: None,
+            cli_coverage_floor: None,
+            zero_survivor_mutation: false,
+            postgres_majors: vec!["19".to_owned()],
+            vet_exemption_count: Some(0),
+        });
+        assert!(!zero_ex.contains("Kani"));
+        assert!(!zero_ex.contains("coverage"));
+        assert!(!zero_ex.contains("mutants"));
+        assert!(zero_ex.contains("majors 19."));
+        assert!(zero_ex.contains("zero exemptions."));
+
+        let one_ex = render_assurance_block(&AssuranceEvidence {
+            kani_harness_count: None,
+            decision_coverage_floor: None,
+            cli_coverage_floor: None,
+            zero_survivor_mutation: false,
+            postgres_majors: vec!["18".to_owned(), "19".to_owned()],
+            vet_exemption_count: Some(1),
+        });
+        assert!(one_ex.contains("majors 18 and 19."));
+        assert!(one_ex.contains("1 time-limited exemption listed"));
+    }
+
+    #[test]
+    fn rewrite_generated_blocks_is_idempotent_and_rejects_malformed_markers() {
+        let blocks = RenderedBlocks {
+            badges: "badge".to_owned(),
+            release_status: "status".to_owned(),
+            crate_table: "table".to_owned(),
+            assurance: "assurance".to_owned(),
+            releases: "releases".to_owned(),
+        };
+        let template = "\
+# Demo\n\
+\n\
+<!-- BEGIN GENERATED: badges (source: rust-toolchain.toml) -->\n\
+old\n\
+<!-- END GENERATED: badges -->\n\
+<!-- BEGIN GENERATED: release-status (source: CHANGELOG.md) -->\n\
+old\n\
+<!-- END GENERATED: release-status -->\n\
+<!-- BEGIN GENERATED: crate-table (source: governance/crates.toml) -->\n\
+old\n\
+<!-- END GENERATED: crate-table -->\n\
+<!-- BEGIN GENERATED: assurance (sources: ci/gates.toml) -->\n\
+old\n\
+<!-- END GENERATED: assurance -->\n\
+<!-- BEGIN GENERATED: releases (source: CHANGELOG.md) -->\n\
+old\n\
+<!-- END GENERATED: releases -->\n";
+        let once = match rewrite_generated_blocks(template, &blocks) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let twice = rewrite_generated_blocks(&once, &blocks);
+        assert_eq!(twice, Ok(once.clone()));
+        assert!(once.contains("\nbadge\n"));
+        assert!(once.contains("\ntable\n"));
+
+        // Missing block fails
+        assert_eq!(
+            rewrite_generated_blocks("# Demo\n", &blocks),
+            Err("readme-generated-block-drift".to_owned())
+        );
+        // Unclosed block fails
+        assert_eq!(
+            rewrite_generated_blocks(
+                "# Demo\n<!-- BEGIN GENERATED: badges (source: x) -->\n",
+                &blocks
+            ),
+            Err("readme-generated-block-drift".to_owned())
+        );
+        // Mismatched end marker fails
+        assert_eq!(
+            rewrite_generated_blocks(
+                "# Demo\n<!-- BEGIN GENERATED: badges (source: x) -->\n<!-- END GENERATED: releases -->\n",
+                &blocks
+            ),
+            Err("readme-generated-block-drift".to_owned())
+        );
+        // Duplicate block fails
+        let dup = format!(
+            "{once}<!-- BEGIN GENERATED: badges (source: x) -->\nbadge\n<!-- END GENERATED: badges -->\n"
+        );
+        assert_eq!(
+            rewrite_generated_blocks(&dup, &blocks),
+            Err("readme-generated-block-drift".to_owned())
+        );
+    }
+
+    #[test]
+    fn readme_name_isolation_allows_h1_generated_code_and_urls_but_rejects_prose() {
+        let valid = "\
+# Demo\n\
+\n\
+<!-- BEGIN GENERATED: badges (source: x) -->\n\
+Demo inside generated block\n\
+<!-- END GENERATED: badges -->\n\
+\n\
+The platform runs checks.\n\
+\n\
+```sh\n\
+cargo run --package demo -- --help\n\
+```\n\
+\n\
+See [issues](https://github.com/org/demo/issues/new/choose).\n";
+        assert_eq!(
+            validate_readme_name_isolation(valid, &empty_hygiene()),
+            Ok(())
+        );
+
+        let prose_leak = valid.replace("The platform", "Demo");
+        assert_eq!(
+            validate_readme_name_isolation(&prose_leak, &empty_hygiene()),
+            Err("readme-name-isolation".to_owned())
+        );
+        assert_eq!(
+            validate_readme_name_isolation("No heading here\n", &empty_hygiene()),
+            Err("readme-name-isolation".to_owned())
+        );
+    }
+
+    #[test]
+    fn markdown_links_and_heading_slugs_extract_and_validate() {
+        let md = "\
+# Top Heading\n\
+\n\
+## Verify It Yourself\n\
+\n\
+## Verify It Yourself\n\
+\n\
+```sh\n\
+[ignored](broken.md)\n\
+```\n\
+\n\
+Inline `[also-ignored](nope.md)` and real [link](docs/a.md#verify-it-yourself-1)\n\
+and badge [![CI](https://example.com/a.svg)](LICENSE).\n";
+        let slugs = extract_markdown_heading_slugs(md);
+        assert!(slugs.contains("top-heading"));
+        assert!(slugs.contains("verify-it-yourself"));
+        assert!(slugs.contains("verify-it-yourself-1"));
+
+        let links = extract_markdown_links(md);
+        assert_eq!(
+            links,
+            vec![
+                "docs/a.md#verify-it-yourself-1".to_owned(),
+                "https://example.com/a.svg".to_owned(),
+                "LICENSE".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn ci_and_vet_helpers_evaluate_predicates_accurately() {
+        let ci = concat!(
+            "on:\n",
+            "  pull_request:\n",
+            "  push:\n",
+            "    branches: [main]\n",
+            "  schedule:\n",
+            "    - cron: '0 3 * * *'\n",
+            "jobs:\n",
+            "  postgres-rls-conformance-matrix:\n",
+            "    strategy:\n",
+            "      matrix:\n",
+            "        include:\n",
+            "          - pg_version: \"15\"\n",
+            "          - pg_version: \"18\"\n",
+            "          - pg_version: \"19\"\n",
+            "  next-job:\n",
+            "    steps:\n",
+            "      - run: echo \"pg_version: 99\"\n",
+        );
+        assert!(ci_has_push_and_schedule_triggers(ci));
+        assert_eq!(
+            extract_postgres_majors_from_ci(ci),
+            vec!["15".to_owned(), "18".to_owned(), "19".to_owned()]
+        );
+
+        let vet_cfg = "[[exemptions.a]]\nversion = \"1.0\"\n[[exemptions.b]]\nversion = \"2.0\"\n";
+        let valid_exc = "[[exceptions]]\nstatus = \"accepted\"\nvet_exemptions = [\"a 1.0\"]\nreview_by = \"2027-03-07\"\n";
+        let expired_exc = "[[exceptions]]\nstatus = \"accepted\"\nvet_exemptions = [\"a 1.0\"]\nreview_by = \"2026-01-01\"\n";
+        assert_eq!(
+            count_active_vet_exemptions(vet_cfg, valid_exc, (2026, 12, 27)),
+            Some(2)
+        );
+        assert_eq!(
+            count_active_vet_exemptions(vet_cfg, expired_exc, (2026, 12, 27)),
+            None
+        );
+
+        assert_eq!(
+            extract_repo_slug(
+                "[workspace.package]\nrepository = \"https://github.com/anattix/munio\"\n"
+            ),
+            Ok("anattix/munio".to_owned())
+        );
+        assert_eq!(
+            extract_repo_slug("[workspace.package]\nrepository = \"https://example.com/a/b\"\n"),
+            Err("crate-registry-invalid".to_owned())
+        );
+    }
+
+    #[test]
+    fn repo_state_snapshot_parser_handles_feature_toggles() {
+        assert_eq!(
+            parse_repo_state_snapshot(
+                "has_discussions = true\nprivate_vulnerability_reporting = false\n"
+            ),
+            Ok(RepoStateSnapshot {
+                has_discussions: true,
+                private_vulnerability_reporting: false,
+            })
+        );
+        assert_eq!(
+            parse_repo_state_snapshot("has_discussions = maybe\n"),
+            Err("doc-link-broken".to_owned())
+        );
+        assert_eq!(
+            parse_repo_state_snapshot("private_vulnerability_reporting = maybe\n"),
+            Err("doc-link-broken".to_owned())
+        );
+        assert_eq!(
+            parse_repo_state_snapshot("not-a-key-value\n"),
+            Err("doc-link-broken".to_owned())
+        );
+        assert_eq!(
+            parse_repo_state_snapshot(
+                "[state]\n# comment\nhas_discussions = false\nprivate_vulnerability_reporting = true\nignored = true\n"
+            ),
+            Ok(RepoStateSnapshot {
+                has_discussions: false,
+                private_vulnerability_reporting: true,
+            })
+        );
+    }
+
+    #[test]
+    fn toml_and_path_and_semver_parsers_enforce_every_edge_case() {
+        // parse_toml_basic_string escapes and rejections
+        assert_eq!(
+            parse_toml_basic_string("\"a\\\"b\\\\c\\td\"", "e"),
+            Ok("a\"b\\c\td".to_owned())
+        );
+        assert_eq!(
+            parse_toml_basic_string("\"bad\\n\"", "e"),
+            Err("e".to_owned())
+        );
+        assert_eq!(
+            parse_toml_basic_string("\"a\"b\"", "e"),
+            Err("e".to_owned())
+        );
+        assert_eq!(
+            parse_toml_basic_string("\"a\nb\"", "e"),
+            Err("e".to_owned())
+        );
+        assert_eq!(
+            parse_toml_basic_string("no-quotes", "e"),
+            Err("e".to_owned())
+        );
+
+        // parse_strict_toml_string_array
+        assert_eq!(
+            parse_strict_toml_string_array("\n\t \"a\\\"1\",\n  \"b\" , ", "e"),
+            Ok(vec!["a\"1".to_owned(), "b".to_owned()])
+        );
+        assert_eq!(
+            parse_strict_toml_string_array("\"a\" \"b\"", "e"),
+            Err("e".to_owned())
+        );
+        assert_eq!(
+            parse_strict_toml_string_array("123", "e"),
+            Err("e".to_owned())
+        );
+        assert_eq!(
+            parse_strict_toml_string_array("\"unclosed", "e"),
+            Err("e".to_owned())
+        );
+
+        // is_safe_relative_path
+        assert!(is_safe_relative_path("crates/a", false));
+        assert!(!is_safe_relative_path("crates/a/", false));
+        assert!(is_safe_relative_path("governance/", true));
+        assert!(!is_safe_relative_path("/", true));
+        assert!(!is_safe_relative_path("", true));
+        assert!(!is_safe_relative_path("a\\b", false));
+        assert!(!is_safe_relative_path("a\0b", false));
+        assert!(!is_safe_relative_path("a//b", false));
+        assert!(!is_safe_relative_path(".", false));
+        assert!(!is_safe_relative_path("a/./b", false));
+        assert!(!is_safe_relative_path("a/../b", false));
+
+        // semver and stable train
+        assert!(is_canonical_semver_triplet("0.1.0"));
+        assert!(is_canonical_semver_triplet("12.34.56"));
+        assert!(!is_canonical_semver_triplet("01.0.0"));
+        assert!(!is_canonical_semver_triplet("0.01.0"));
+        assert!(!is_canonical_semver_triplet("0.1.01"));
+        assert!(!is_canonical_semver_triplet("0.1"));
+        assert!(!is_canonical_semver_triplet("0.1.0.1"));
+        assert!(!is_canonical_semver_triplet("0.1.a"));
+        assert!(is_stable_train_version("0.1.0"));
+        assert!(is_stable_train_version("0.1.12"));
+        assert!(!is_stable_train_version("0.1.01"));
+        assert!(!is_stable_train_version("0.1."));
+        assert!(!is_stable_train_version("0.2.0"));
+        assert!(!is_stable_train_version("1.0.0"));
+
+        // latest_stable_train_release skips non-0.1.N versions
+        let releases = parse_changelog_releases(
+            "## [1.0.0] - 2027-01-01\r\n## [bad\r\n## [0.1.2] - 2026-12-28\r\n## [0.1.0] - bad-date\r\n",
+        );
+        assert_eq!(releases.len(), 2);
+        assert_eq!(
+            latest_stable_train_release(&releases).map(|r| r.version.as_str()),
+            Some("0.1.2")
+        );
+        assert_eq!(latest_stable_train_release(&releases[..1]), None);
+    }
+
+    #[test]
+    fn registry_and_token_and_metadata_edge_cases_are_covered() {
+        // [[root_paths]] followed by [[crates]] + omitted optional limitations
+        let reordered = concat!(
+            "schema_version = 1\n",
+            "[[root_paths]]\n",
+            "path = \"ci/\"\n",
+            "area = \"ci\"\n",
+            "[[crates]]\n",
+            "package = \"demo-core\"\n",
+            "path = \"crates/demo-core\"\n",
+            "area = \"contracts\"\n",
+            "role = \"library\"\n",
+            "maturity = \"unassessed\"\n",
+            "since = \"unreleased\"\n",
+            "summary = \"Core types\"\n",
+        );
+        let parsed = parse_crate_registry(reordered);
+        assert!(parsed.is_ok());
+        let Ok(parsed) = parsed else {
+            return;
+        };
+        assert_eq!(parsed.crates.len(), 1);
+        assert_eq!(parsed.crates[0].limitations, "");
+        assert_eq!(parsed.root_paths.len(), 1);
+
+        // Missing schema_version / duplicate schema_version / missing root_paths path
+        assert_eq!(
+            parse_crate_registry("[[crates]]\npackage = \"a\"\n"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        assert_eq!(
+            parse_crate_registry("schema_version = 1\nschema_version = 1\n"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        assert_eq!(
+            parse_crate_registry("schema_version = 1\n[[root_paths]]\narea = \"ci\"\n"),
+            Err("crate-registry-invalid".to_owned())
+        );
+
+        // Word/token boundary checks with false prefix/suffix before true match
+        assert!(!contains_ascii_word_case_insensitive("demo", ""));
+        assert!(!contains_ascii_word_case_insensitive(
+            "demos xdemo demo_1",
+            "demo"
+        ));
+        assert!(contains_ascii_word_case_insensitive(
+            "demos and Demo!",
+            "demo"
+        ));
+        assert!(!contains_token_delimited("demo-core", ""));
+        assert!(!contains_token_delimited(
+            "my-demo-core demo-core-2 demo-core_x",
+            "demo-core"
+        ));
+        assert!(contains_token_delimited(
+            "my-demo-core and `demo-core`",
+            "demo-core"
+        ));
+
+        // Hygiene policy + control char checks in validate_crate_registry_entries
+        let mut hygiene = TextHygienePolicy::default();
+        hygiene.forbidden_terms.push("bannedword".to_owned());
+        let areas = sample_areas();
+        let released: BTreeSet<String> = ["0.1.0".to_owned()].into_iter().collect();
+
+        let mut bad = parsed.clone();
+        bad.crates[0].summary = "Uses bannedword".to_owned();
+        assert_eq!(
+            validate_crate_registry_entries(&bad, &areas, &released, &hygiene, "demo"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        let mut bad = parsed.clone();
+        bad.crates[0].limitations = "Uses bannedword".to_owned();
+        assert_eq!(
+            validate_crate_registry_entries(&bad, &areas, &released, &hygiene, "demo"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        let mut bad = parsed.clone();
+        bad.crates[0].limitations = " leading".to_owned();
+        assert_eq!(
+            validate_crate_registry_entries(&bad, &areas, &released, &hygiene, "demo"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        let mut bad = parsed.clone();
+        bad.crates[0].limitations = "bad\tctrl".to_owned();
+        assert_eq!(
+            validate_crate_registry_entries(&bad, &areas, &released, &hygiene, "demo"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        let mut bad = parsed.clone();
+        bad.crates[0].summary = "bad\tctrl".to_owned();
+        assert_eq!(
+            validate_crate_registry_entries(&bad, &areas, &released, &hygiene, "demo"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        let mut bad = parsed.clone();
+        bad.crates[0].package = String::new();
+        assert_eq!(
+            validate_crate_registry_entries(&bad, &areas, &released, &hygiene, "demo"),
+            Err("crate-registry-invalid".to_owned())
+        );
+        let mut bad = parsed;
+        bad.root_paths[0].path = "../escape".to_owned();
+        assert_eq!(
+            validate_crate_registry_entries(&bad, &areas, &released, &hygiene, "demo"),
+            Err("crate-registry-invalid".to_owned())
+        );
+
+        // parse_workspace_members_order
+        assert_eq!(
+            parse_workspace_members_order("[workspace]\nmembers = [\"crates/a\", \"xtask\"]\n"),
+            Ok(vec!["crates/a".to_owned(), "xtask".to_owned()])
+        );
+        assert_eq!(
+            parse_workspace_members_order("[workspace]\nmembers = []\n"),
+            Err("crate-registry-drift".to_owned())
+        );
+        assert_eq!(
+            parse_workspace_members_order("[workspace]\n"),
+            Err("crate-registry-drift".to_owned())
+        );
+        assert_eq!(
+            parse_workspace_members_order("[workspace]\nmembers = [\"crates/a\"\n"),
+            Err("crate-registry-drift".to_owned())
+        );
+
+        // normalize_member_rel_path & parse_metadata_workspace_members error branches
+        assert_eq!(
+            normalize_member_rel_path(r"C:\repo\", r"C:\repo\crates\a\Cargo.toml"),
+            Ok("crates/a".to_owned())
+        );
+        assert_eq!(
+            normalize_member_rel_path("/repo", "/other/crates/a/Cargo.toml"),
+            Err("crate-registry-drift".to_owned())
+        );
+        assert_eq!(
+            normalize_member_rel_path("/repo", "/repo/crates/a/Other.toml"),
+            Err("crate-registry-drift".to_owned())
+        );
+        assert_eq!(
+            normalize_member_rel_path("/repo", "/repo/crates/../a/Cargo.toml"),
+            Err("crate-registry-drift".to_owned())
+        );
+
+        for malformed in [
+            "[]",
+            r#"{"workspace_root": 1}"#,
+            r#"{"workspace_root": "/r", "workspace_members": 1}"#,
+            r#"{"workspace_root": "/r", "workspace_members": [1], "packages": []}"#,
+            r#"{"workspace_root": "/r", "workspace_members": [], "packages": 1}"#,
+            r#"{"workspace_root": "/r", "workspace_members": [], "packages": [1]}"#,
+            r#"{"workspace_root": "/r", "workspace_members": ["a"], "packages": [{}]}"#,
+            r#"{"workspace_root": "/r", "workspace_members": ["a"], "packages": [{"id":"a"}]}"#,
+            r#"{"workspace_root": "/r", "workspace_members": ["a"], "packages": [{"id":"a","name":"a"}]}"#,
+            r#"{"workspace_root": "/r", "workspace_members": ["a","b"], "packages": [{"id":"a","name":"a","manifest_path":"/r/c/Cargo.toml"},{"id":"b","name":"b","manifest_path":"/r/c/Cargo.toml"}]}"#,
+            r#"{"workspace_root": "/r", "workspace_members": ["a"], "packages": []}"#,
+        ] {
+            assert_eq!(
+                parse_metadata_workspace_members(malformed),
+                Err("crate-registry-drift".to_owned()),
+                "expected error for {malformed}"
+            );
+        }
+
+        // validate_registry_matches_workspace duplicate / missing metadata key
+        let dup_reg = CrateRegistry {
+            crates: vec![
+                CrateEntry {
+                    package: "a".to_owned(),
+                    path: "crates/a".to_owned(),
+                    area: "contracts".to_owned(),
+                    role: "library".to_owned(),
+                    maturity: "unassessed".to_owned(),
+                    since: "unreleased".to_owned(),
+                    summary: "A".to_owned(),
+                    limitations: String::new(),
+                },
+                CrateEntry {
+                    package: "a".to_owned(),
+                    path: "crates/b".to_owned(),
+                    area: "contracts".to_owned(),
+                    role: "library".to_owned(),
+                    maturity: "unassessed".to_owned(),
+                    since: "unreleased".to_owned(),
+                    summary: "B".to_owned(),
+                    limitations: String::new(),
+                },
+            ],
+            root_paths: Vec::new(),
+        };
+        let order = vec!["crates/a".to_owned(), "crates/b".to_owned()];
+        let meta: BTreeMap<String, String> = [
+            ("crates/a".to_owned(), "a".to_owned()),
+            ("crates/b".to_owned(), "b".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            validate_registry_matches_workspace(&dup_reg, &order, &meta),
+            Err("crate-registry-drift".to_owned())
+        );
+        let meta_missing_key: BTreeMap<String, String> = [
+            ("crates/a".to_owned(), "a".to_owned()),
+            ("crates/c".to_owned(), "c".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        let mut distinct_reg = dup_reg;
+        distinct_reg.crates[1].package = "b".to_owned();
+        assert_eq!(
+            validate_registry_matches_workspace(&distinct_reg, &order, &meta_missing_key),
+            Err("crate-registry-drift".to_owned())
+        );
+    }
+
+    #[test]
+    fn predicates_markers_and_markdown_edge_cases_are_covered() {
+        // extract_repo_slug variants
+        assert_eq!(
+            extract_repo_slug(
+                "[workspace.package]\nrepository = \"https://github.com/anattix/munio.git\"\n"
+            ),
+            Ok("anattix/munio".to_owned())
+        );
+        assert_eq!(
+            extract_repo_slug(
+                "[workspace.package]\nrepository = \"https://github.com/anattix/munio/\"\n"
+            ),
+            Ok("anattix/munio".to_owned())
+        );
+        for bad_cargo in [
+            "[workspace.package]\n",
+            "[workspace.package]\nrepository = \"https://github.com/onlyorg\"\n",
+            "[workspace.package]\nrepository = \"https://github.com/org/repo/extra\"\n",
+            "[workspace.package]\nrepository = \"https://github.com/org/bad$repo\"\n",
+        ] {
+            assert_eq!(
+                extract_repo_slug(bad_cargo),
+                Err("crate-registry-invalid".to_owned())
+            );
+        }
+
+        // ci_has_push_and_schedule_triggers false cases
+        assert!(!ci_has_push_and_schedule_triggers(
+            "on:\n  push:\njobs:\n  schedule:\n"
+        ));
+        assert!(!ci_has_push_and_schedule_triggers("on:\n  schedule:\n"));
+
+        // ruleset_has_required_context edge cases
+        assert!(!ruleset_has_required_context("not-json", "Kani"));
+        assert!(!ruleset_has_required_context("{}", "Kani"));
+        assert!(!ruleset_has_required_context(
+            r#"{"rules":[1,{"type":"other"},{"type":"required_status_checks"},{"type":"required_status_checks","parameters":{}},{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Other"}]}}]}"#,
+            "Kani"
+        ));
+        assert!(ruleset_has_required_context(
+            r#"{"rules":[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Kani"}]}}]}"#,
+            "Kani"
+        ));
+
+        // deny_allows_apache_2
+        assert!(!deny_allows_apache_2("[advisories]\n"));
+        assert!(!deny_allows_apache_2("[licenses]\nallow = [\"MIT\"]\n"));
+        assert!(!deny_allows_apache_2(
+            "[licenses]\nallow = [\"Apache-2.0\"\n"
+        ));
+        assert!(deny_allows_apache_2(
+            "[licenses]\nallow = [\"MIT\", \"Apache-2.0\"]\n"
+        ));
+
+        // count_active_vet_exemptions multiple records, closed, missing review_by, non-vet
+        let vet_cfg = "[[exemptions.a]]\nversion = \"1.0\"\n";
+        let closed_and_non_vet = concat!(
+            "[[exceptions]]\n",
+            "status = \"closed\"\n",
+            "vet_exemptions = [\"a 1.0\"]\n",
+            "review_by = \"2020-01-01\"\n",
+            "[[exceptions]]\n",
+            "status = \"accepted\"\n",
+            "review_by = \"2020-01-01\"\n",
+            "[[exceptions]]\n",
+            "status = \"accepted\"\n",
+            "vet_exemptions = [\"a 1.0\"]\n",
+            "review_by = \"2026-12-27\"\n",
+        );
+        assert_eq!(
+            count_active_vet_exemptions(vet_cfg, closed_and_non_vet, (2026, 12, 27)),
+            Some(1)
+        );
+        let first_expired = concat!(
+            "[[exceptions]]\n",
+            "status = \"accepted\"\n",
+            "vet_exemptions = [\"a 1.0\"]\n",
+            "review_by = \"2026-01-01\"\n",
+            "[[exceptions]]\n",
+            "status = \"accepted\"\n",
+            "vet_exemptions = [\"a 1.0\"]\n",
+            "review_by = \"2027-01-01\"\n",
+        );
+        assert_eq!(
+            count_active_vet_exemptions(vet_cfg, first_expired, (2026, 12, 27)),
+            None
+        );
+        let missing_review =
+            "[[exceptions]]\nstatus = \"accepted\"\nvet_exemptions = [\"a 1.0\"]\n";
+        assert_eq!(
+            count_active_vet_exemptions(vet_cfg, missing_review, (2026, 12, 27)),
+            None
+        );
+
+        // has_zero_survivor_mutation_policy & format_natural_list
+        assert!(has_zero_survivor_mutation_policy(concat!(
+            "[coverage.xtask_decisions]\n",
+            "maximum_surviving_viable_non_equivalent_mutants_per_file = 0\n",
+            "[coverage.core_decisions]\n",
+            "maximum_surviving_viable_non_equivalent_mutants_per_file = 0\n",
+        )));
+        assert!(!has_zero_survivor_mutation_policy(concat!(
+            "[coverage.xtask_decisions]\n",
+            "maximum_surviving_viable_non_equivalent_mutants_per_file = 0\n",
+            "[coverage.core_decisions]\n",
+            "maximum_surviving_viable_non_equivalent_mutants_per_file = 1\n",
+        )));
+        assert_eq!(format_natural_list(&[]), "");
+
+        // rewrite_generated_blocks edge cases
+        let blocks = RenderedBlocks {
+            badges: "b".to_owned(),
+            release_status: "rs".to_owned(),
+            crate_table: "ct".to_owned(),
+            assurance: String::new(),
+            releases: "rel".to_owned(),
+        };
+        assert_eq!(
+            rewrite_generated_blocks("# Demo\r\n", &blocks),
+            Err("readme-generated-block-drift".to_owned())
+        );
+        assert_eq!(
+            rewrite_generated_blocks("# Demo", &blocks),
+            Err("readme-generated-block-drift".to_owned())
+        );
+        assert_eq!(
+            rewrite_generated_blocks("# Demo\n<!-- END GENERATED: badges -->\n", &blocks),
+            Err("readme-generated-block-drift".to_owned())
+        );
+        assert_eq!(
+            rewrite_generated_blocks(
+                "# Demo\n<!-- BEGIN GENERATED: unknown (x) -->\n<!-- END GENERATED: unknown -->\n",
+                &blocks
+            ),
+            Err("readme-generated-block-drift".to_owned())
+        );
+        assert_eq!(
+            rewrite_generated_blocks(
+                "# Demo\n<!-- BEGIN GENERATED: badges (x) -->\n<!-- BEGIN GENERATED: releases (x) -->\n<!-- END GENERATED: badges -->\n",
+                &blocks
+            ),
+            Err("readme-generated-block-drift".to_owned())
+        );
+        let trailing_ws_blocks = RenderedBlocks {
+            badges: "bad ".to_owned(),
+            ..blocks.clone()
+        };
+        let min_readme = concat!(
+            "# Demo\n",
+            "<!-- BEGIN GENERATED: badges (x) -->\n<!-- END GENERATED: badges -->\n",
+            "<!-- BEGIN GENERATED: release-status (x) -->\n<!-- END GENERATED: release-status -->\n",
+            "<!-- BEGIN GENERATED: crate-table (x) -->\n<!-- END GENERATED: crate-table -->\n",
+            "<!-- BEGIN GENERATED: assurance (x) -->\n<!-- END GENERATED: assurance -->\n",
+            "<!-- BEGIN GENERATED: releases (x) -->\n<!-- END GENERATED: releases -->\n",
+        );
+        assert!(rewrite_generated_blocks(min_readme, &blocks).is_ok());
+        assert_eq!(
+            rewrite_generated_blocks(min_readme, &trailing_ws_blocks),
+            Err("readme-generated-block-drift".to_owned())
+        );
+        assert_eq!(parse_begin_marker("<!-- BEGIN GENERATED:  (x) -->"), None);
+        assert_eq!(
+            parse_begin_marker("<!-- BEGIN GENERATED: badges (x -->"),
+            None
+        );
+        assert_eq!(parse_end_marker("<!-- END GENERATED:  -->"), None);
+
+        // extract_readme_product_token & validate_readme_name_isolation edge cases
+        assert_eq!(
+            extract_readme_product_token("\n\n# Demo\n"),
+            Ok("demo".to_owned())
+        );
+        assert_eq!(
+            extract_readme_product_token("   \n"),
+            Err("readme-name-isolation".to_owned())
+        );
+        assert_eq!(
+            extract_readme_product_token("# Two Words\n"),
+            Err("readme-name-isolation".to_owned())
+        );
+        assert_eq!(
+            validate_readme_name_isolation("# Demo\r\n", &empty_hygiene()),
+            Err("readme-name-isolation".to_owned())
+        );
+        let tilde_and_parens = concat!(
+            "# Demo\n\n",
+            "~~~sh\nDemo in tilde fence\n~~~\n\n",
+            "See [spec](https://example.com/demo(1)).\n",
+        );
+        assert_eq!(
+            validate_readme_name_isolation(tilde_and_parens, &empty_hygiene()),
+            Ok(())
+        );
+        let mut hygiene = TextHygienePolicy::default();
+        hygiene.forbidden_terms.push("forbidden".to_owned());
+        assert_eq!(
+            validate_readme_name_isolation("# Demo\n\nThis is forbidden.\n", &hygiene),
+            Err("readme-name-isolation".to_owned())
+        );
+
+        // Markdown headings, links, and relative target normalization
+        let md = concat!(
+            "~~~md\n# Ignored\n[ignored](a.md)\n~~~\n",
+            "####### TooDeep\n",
+            "#NoSpace\n",
+            "# !!!\n",
+            "## Keep_Me-1 ##\n",
+            "[nested](https://ex.com/a(b)) [angle](<docs/a.md> \"title\") [empty]() [broken](unclosed\n",
+        );
+        let slugs = extract_markdown_heading_slugs(md);
+        assert_eq!(slugs, ["keep_me-1".to_owned()].into_iter().collect());
+        assert_eq!(
+            extract_markdown_links(md),
+            vec!["https://ex.com/a(b)".to_owned(), "docs/a.md".to_owned()]
+        );
+
+        assert_eq!(
+            normalize_relative_repo_target("docs/a.md", "../README.md"),
+            Some(PathBuf::from("README.md"))
+        );
+        assert_eq!(
+            normalize_relative_repo_target("README.md", "./LICENSE"),
+            Some(PathBuf::from("LICENSE"))
+        );
+        for bad_rel in ["", "/abs", "a\\b", "a\0b", "../escape", "."] {
+            assert_eq!(normalize_relative_repo_target("README.md", bad_rel), None);
+        }
+
+        // parse_inventory_adrs edge cases
+        assert_eq!(
+            parse_inventory_adrs("[docs]\n"),
+            Err("adr-inventory-drift".to_owned())
+        );
+        assert_eq!(
+            parse_inventory_adrs("[docs]\nadrs = [\"docs/decisions/0001-a.md\"\n"),
+            Err("adr-inventory-drift".to_owned())
+        );
+        assert_eq!(
+            parse_inventory_adrs(
+                "[docs]\nadrs = [\"docs/decisions/0001-a.md\", \"docs/decisions/0001-a.md\"]\n"
+            ),
+            Err("adr-inventory-drift".to_owned())
+        );
+        assert_eq!(
+            parse_inventory_adrs("[docs]\nadrs = [\"../escape.md\"]\n"),
+            Err("adr-inventory-drift".to_owned())
+        );
+    }
+
+    #[test]
+    fn filesystem_docs_status_adr_links_and_blocks_cover_all_branches() {
+        let base = std::env::var_os("MUNIO_TEST_TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let unique = format!(
+            "munio-docs-status-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let tmp = base.join(unique);
+        let _ = fs::remove_dir_all(&tmp);
+        let created = fs::create_dir_all(&tmp);
+        assert!(created.is_ok());
+        if created.is_err() {
+            return;
+        }
+
+        // 1. ADR inventory checks
+        let inv = "[docs]\nadrs = [\"docs/decisions/0001-core.md\"]\n";
+        assert_eq!(
+            validate_adr_inventory(&tmp, inv),
+            Err("adr-inventory-drift".to_owned())
+        );
+        let decisions = tmp.join("docs/decisions");
+        assert!(fs::create_dir_all(&decisions).is_ok());
+        assert!(fs::write(decisions.join("README.md"), "# Index\n").is_ok());
+        assert!(fs::write(decisions.join("123-short.md"), "# Short\n").is_ok());
+        assert!(fs::write(decisions.join("0001-core.md"), "   \n").is_ok());
+        assert_eq!(
+            validate_adr_inventory(&tmp, inv),
+            Err("adr-inventory-drift".to_owned())
+        );
+        assert!(fs::write(decisions.join("0001-core.md"), "# Core\n").is_ok());
+        assert_eq!(validate_adr_inventory(&tmp, inv), Ok(()));
+        assert!(fs::create_dir_all(decisions.join("0002-dir.md")).is_ok());
+        assert_eq!(
+            validate_adr_inventory(&tmp, inv),
+            Err("adr-inventory-drift".to_owned())
+        );
+        let _ = fs::remove_dir_all(decisions.join("0002-dir.md"));
+        assert!(fs::write(decisions.join("0002-extra.md"), "# Extra\n").is_ok());
+        assert_eq!(
+            validate_adr_inventory(&tmp, inv),
+            Err("adr-inventory-drift".to_owned())
+        );
+        let _ = fs::remove_file(decisions.join("0002-extra.md"));
+
+        // 2. Community doc links & repository-state.toml
+        assert_eq!(
+            load_repo_state_snapshot(&tmp),
+            Ok(RepoStateSnapshot::default())
+        );
+        assert!(fs::create_dir_all(tmp.join("governance")).is_ok());
+        assert!(
+            fs::write(
+                tmp.join("governance/repository-state.toml"),
+                "has_discussions = true\nprivate_vulnerability_reporting = false\n"
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            load_repo_state_snapshot(&tmp),
+            Ok(RepoStateSnapshot {
+                has_discussions: true,
+                private_vulnerability_reporting: false,
+            })
+        );
+        let _ = fs::remove_file(tmp.join("governance/repository-state.toml"));
+
+        assert!(fs::write(tmp.join("LICENSE"), "custom").is_ok());
+        assert!(
+            fs::write(
+                tmp.join("SECURITY.md"),
+                "# Security\n\n[Mail](mailto:sec@example.com)\n"
+            )
+            .is_ok()
+        );
+        assert!(
+            fs::write(
+                tmp.join("CONTRIBUTING.md"),
+                "# Contributing\n\n## Steps\n\n[Self](#steps)\n"
+            )
+            .is_ok()
+        );
+        assert!(
+            fs::write(
+                tmp.join("GOVERNANCE.md"),
+                "# Governance\n\n[Contrib](CONTRIBUTING.md#steps)\n"
+            )
+            .is_ok()
+        );
+        assert!(fs::write(tmp.join("README.md"), "# Demo\n\n[License](LICENSE)\n").is_ok());
+        assert!(
+            fs::write(
+                tmp.join("SUPPORT.md"),
+                "# Support\n\n[Ext](https://example.com)\n"
+            )
+            .is_ok()
+        );
+
+        let default_state = RepoStateSnapshot::default();
+        assert_eq!(
+            validate_community_doc_links(&tmp, "org/repo", None, default_state),
+            Ok(())
+        );
+        // Discussions blocked when disabled, allowed when enabled
+        let disc_md = "# Demo\n\n[Discuss](https://github.com/org/repo/discussions)\n";
+        assert_eq!(
+            validate_community_doc_links(&tmp, "org/repo", Some(disc_md), default_state),
+            Err("doc-link-broken".to_owned())
+        );
+        assert_eq!(
+            validate_community_doc_links(
+                &tmp,
+                "org/repo",
+                Some(disc_md),
+                RepoStateSnapshot {
+                    has_discussions: true,
+                    private_vulnerability_reporting: true,
+                }
+            ),
+            Ok(())
+        );
+        // Advisories blocked when disabled, allowed when enabled
+        let adv_md = "# Demo\n\n[Adv](https://github.com/org/repo/security/advisories/new)\n";
+        assert_eq!(
+            validate_community_doc_links(&tmp, "org/repo", Some(adv_md), default_state),
+            Ok(())
+        );
+        assert_eq!(
+            validate_community_doc_links(
+                &tmp,
+                "org/repo",
+                Some(adv_md),
+                RepoStateSnapshot {
+                    has_discussions: false,
+                    private_vulnerability_reporting: false,
+                }
+            ),
+            Err("doc-link-broken".to_owned())
+        );
+        // Broken fragment / empty fragment / missing file / dir fragment / broken SUPPORT.md
+        for broken in [
+            "# Demo\n\n[Empty](#)\n",
+            "# Demo\n\n[Miss](#nope)\n",
+            "# Demo\n\n[MissFile](nope.md)\n",
+            "# Demo\n\n[EmptyFrag](CONTRIBUTING.md#)\n",
+            "# Demo\n\n[BadFrag](CONTRIBUTING.md#missing)\n",
+            "# Demo\n\n[DirFrag](docs#steps)\n",
+            "# Demo\n\n[Escape](../outside.md)\n",
+        ] {
+            assert_eq!(
+                validate_community_doc_links(&tmp, "org/repo", Some(broken), default_state),
+                Err("doc-link-broken".to_owned()),
+                "expected failure for {broken}"
+            );
+        }
+        assert!(fs::write(tmp.join("SUPPORT.md"), "# Support\n\n[Broken](nope.md)\n").is_ok());
+        assert_eq!(
+            validate_community_doc_links(&tmp, "org/repo", None, default_state),
+            Err("doc-link-broken".to_owned())
+        );
+        let _ = fs::remove_file(tmp.join("SUPPORT.md"));
+
+        // 3. build_rendered_blocks + execute_docs_status_with_inputs (Check/Write/maturity-base)
+        assert!(fs::create_dir_all(tmp.join(".github/rulesets")).is_ok());
+        assert!(fs::create_dir_all(tmp.join("ci")).is_ok());
+        assert!(fs::create_dir_all(tmp.join("supply-chain")).is_ok());
+        let cargo_toml = concat!(
+            "[workspace]\nmembers = [\"crates/demo-core\"]\n",
+            "[workspace.package]\nrepository = \"https://github.com/org/demo\"\n",
+        );
+        let crates_toml = concat!(
+            "schema_version = 1\n",
+            "[[crates]]\n",
+            "package = \"demo-core\"\n",
+            "path = \"crates/demo-core\"\n",
+            "area = \"contracts\"\n",
+            "role = \"library\"\n",
+            "maturity = \"preview\"\n",
+            "since = \"unreleased\"\n",
+            "summary = \"Core domain types\"\n",
+            "limitations = \"\"\n",
+        );
+        let real_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let labels_json =
+            fs::read_to_string(real_root.join(".github/labels.json")).unwrap_or_default();
+        let changelog = "# Changelog\n\n## [Unreleased]\n\n- Promote `demo-core` to `preview`.\n";
+        let gates_toml = concat!(
+            "[kani]\nmode = \"ci\"\nharnesses = [\"h1\"]\n",
+            "[coverage.xtask_decisions]\nmin_line_percent = 95\nfiles = [\"xtask/src/cli.rs\"]\n",
+            "maximum_surviving_viable_non_equivalent_mutants_per_file = 0\n",
+            "[coverage.core_decisions]\nmin_line_percent = 90\nfiles = [\"crates/demo-core/src/lib.rs\"]\n",
+            "maximum_surviving_viable_non_equivalent_mutants_per_file = 0\n",
+            "[coverage.cli_surface]\nmin_line_percent = 90\nfiles = [\"crates/demo-core/src/lib.rs\"]\n",
+        );
+        assert!(fs::write(tmp.join("Cargo.toml"), cargo_toml).is_ok());
+        assert!(
+            fs::write(
+                tmp.join("rust-toolchain.toml"),
+                "[toolchain]\nchannel = \"1.100.1\"\n"
+            )
+            .is_ok()
+        );
+        assert!(fs::write(tmp.join("governance/crates.toml"), crates_toml).is_ok());
+        assert!(fs::write(tmp.join(".github/labels.json"), labels_json).is_ok());
+        assert!(fs::write(tmp.join("CHANGELOG.md"), changelog).is_ok());
+        assert!(fs::write(tmp.join("governance/inventory.toml"), inv).is_ok());
+        assert!(fs::write(tmp.join("ci/gates.toml"), gates_toml).is_ok());
+        assert!(
+            fs::write(
+                tmp.join(".github/rulesets/branches.json"),
+                r#"{"rules":[]}"#
+            )
+            .is_ok()
+        );
+        assert!(fs::write(tmp.join("deny.toml"), "[licenses]\nallow = [\"MIT\"]\n").is_ok());
+        assert!(fs::write(tmp.join("supply-chain/config.toml"), "").is_ok());
+        assert!(fs::write(tmp.join("governance/exceptions.toml"), "").is_ok());
+        let seed_readme = concat!(
+            "# Demo\n\n",
+            "<!-- BEGIN GENERATED: badges (source: rust-toolchain.toml) -->\nold\n<!-- END GENERATED: badges -->\n\n",
+            "<!-- BEGIN GENERATED: release-status (source: CHANGELOG.md) -->\nold\n<!-- END GENERATED: release-status -->\n\n",
+            "<!-- BEGIN GENERATED: crate-table (source: governance/crates.toml) -->\nold\n<!-- END GENERATED: crate-table -->\n\n",
+            "<!-- BEGIN GENERATED: assurance (sources: ci/gates.toml) -->\nold\n<!-- END GENERATED: assurance -->\n\n",
+            "<!-- BEGIN GENERATED: releases (source: CHANGELOG.md) -->\nold\n<!-- END GENERATED: releases -->\n",
+        );
+        assert!(fs::write(tmp.join("README.md"), seed_readme).is_ok());
+
+        let norm_tmp = tmp.to_string_lossy().replace('\\', "/");
+        let meta_json = format!(
+            r#"{{"workspace_root":"{norm_tmp}","workspace_members":["demo-core 0.1.0"],"packages":[{{"id":"demo-core 0.1.0","name":"demo-core","manifest_path":"{norm_tmp}/crates/demo-core/Cargo.toml"}}]}}"#
+        );
+        // Check detects drift
+        assert_eq!(
+            validate_docs_status(
+                &tmp,
+                &meta_json,
+                &empty_hygiene(),
+                "1.100.1",
+                (2026, 12, 27)
+            ),
+            Err("readme-generated-block-drift".to_owned())
+        );
+        // Write reconciles README.md
+        assert_eq!(
+            execute_docs_status_with_inputs(
+                &tmp,
+                &meta_json,
+                &empty_hygiene(),
+                "1.100.1",
+                (2026, 12, 27),
+                DocsStatusMode::Write,
+                None,
+            ),
+            Ok(())
+        );
+        // Check now passes with maturity_base documented in CHANGELOG
+        let base_crates = tmp.join("base-crates.toml");
+        assert!(
+            fs::write(
+                &base_crates,
+                crates_toml.replace("maturity = \"preview\"", "maturity = \"experimental\"")
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            execute_docs_status_with_inputs(
+                &tmp,
+                &meta_json,
+                &empty_hygiene(),
+                "1.100.1",
+                (2026, 12, 27),
+                DocsStatusMode::Check,
+                Some(&base_crates),
+            ),
+            Ok(())
+        );
+        // Missing maturity_base file fails
+        assert_eq!(
+            execute_docs_status_with_inputs(
+                &tmp,
+                &meta_json,
+                &empty_hygiene(),
+                "1.100.1",
+                (2026, 12, 27),
+                DocsStatusMode::Check,
+                Some(&tmp.join("nonexistent.toml")),
+            ),
+            Err("crate-registry-invalid".to_owned())
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+
+        // 4. Exercise run_docs_status in-process against the live repository root
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        if let Some(repo_root) = manifest_dir.parent() {
+            assert_eq!(
+                run_docs_status(repo_root, DocsStatusMode::Check, None),
+                Ok(())
+            );
+        }
+    }
+
+    #[test]
+    fn mutant_killing_boundary_assertions_cover_every_predicate_and_loop() {
+        // 1. Complete [[crates]] and [[root_paths]] with duplicate key or unknown key
+        let complete_crate = concat!(
+            "schema_version = 1\n",
+            "[[crates]]\n",
+            "package = \"demo-core\"\n",
+            "path = \"crates/demo-core\"\n",
+            "area = \"contracts\"\n",
+            "role = \"library\"\n",
+            "maturity = \"unassessed\"\n",
+            "since = \"unreleased\"\n",
+            "summary = \"Core types\"\n",
+        );
+        assert_eq!(
+            parse_crate_registry(&format!("{complete_crate}package = \"dup\"\n")),
+            Err("crate-registry-invalid".to_owned())
+        );
+        assert_eq!(
+            parse_crate_registry(&format!("{complete_crate}extra = \"nope\"\n")),
+            Err("crate-registry-invalid".to_owned())
+        );
+        let complete_root_path =
+            format!("{complete_crate}[[root_paths]]\npath = \"ci/\"\narea = \"ci\"\n");
+        assert_eq!(
+            parse_crate_registry(&format!("{complete_root_path}path = \"dup/\"\n")),
+            Err("crate-registry-invalid".to_owned())
+        );
+        assert_eq!(
+            parse_crate_registry(&format!("{complete_root_path}extra = \"nope\"\n")),
+            Err("crate-registry-invalid".to_owned())
+        );
+
+        // 2. Exact MAX_SUMMARY_CHARS (80) and MAX_LIMITATIONS_CHARS (120) pass
+        let mut exact_bounds = match parse_crate_registry(complete_crate) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        exact_bounds.crates[0].summary = "s".repeat(MAX_SUMMARY_CHARS);
+        exact_bounds.crates[0].limitations = "l".repeat(MAX_LIMITATIONS_CHARS);
+        let areas = sample_areas();
+        let released: BTreeSet<String> = BTreeSet::new();
+        assert_eq!(
+            validate_crate_registry_entries(
+                &exact_bounds,
+                &areas,
+                &released,
+                &empty_hygiene(),
+                "demo"
+            ),
+            Ok(())
+        );
+
+        // 3. validate_registry_matches_workspace length and uniqueness edges
+        let two_entry_reg = match parse_crate_registry(sample_registry_toml()) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let two_order = vec!["crates/demo-core".to_owned(), "xtask".to_owned()];
+        let three_meta: BTreeMap<String, String> = [
+            ("crates/demo-core".to_owned(), "demo-core".to_owned()),
+            ("xtask".to_owned(), "xtask".to_owned()),
+            ("crates/extra".to_owned(), "extra".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            validate_registry_matches_workspace(&two_entry_reg, &two_order, &three_meta),
+            Err("crate-registry-drift".to_owned())
+        );
+        let two_meta: BTreeMap<String, String> = [
+            ("crates/demo-core".to_owned(), "demo-core".to_owned()),
+            ("xtask".to_owned(), "xtask".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            validate_registry_matches_workspace(&exact_bounds, &two_order, &two_meta),
+            Err("crate-registry-drift".to_owned())
+        );
+        // Duplicate package where metadata also matches both paths
+        let mut dup_pkg_reg = two_entry_reg.clone();
+        dup_pkg_reg.crates[1].package = "demo-core".to_owned();
+        let dup_pkg_meta: BTreeMap<String, String> = [
+            ("crates/demo-core".to_owned(), "demo-core".to_owned()),
+            ("xtask".to_owned(), "demo-core".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            validate_registry_matches_workspace(&dup_pkg_reg, &two_order, &dup_pkg_meta),
+            Err("crate-registry-drift".to_owned())
+        );
+        // Duplicate path in registry + member_order with distinct package names
+        let mut dup_path_reg = two_entry_reg;
+        dup_path_reg.crates[1].path = "crates/demo-core".to_owned();
+        let dup_path_order = vec!["crates/demo-core".to_owned(), "crates/demo-core".to_owned()];
+        assert_eq!(
+            validate_registry_matches_workspace(&dup_path_reg, &dup_path_order, &two_meta),
+            Err("crate-registry-drift".to_owned())
+        );
+
+        // 4. is_numbered_adr_filename exact boundaries
+        assert!(!is_numbered_adr_filename("0001-.md"));
+        assert!(!is_numbered_adr_filename("0001_bad.md"));
+        assert!(is_numbered_adr_filename("0001-a.md"));
+
+        // 5. extract_repo_slug invalid org
+        assert_eq!(
+            extract_repo_slug(
+                "[workspace.package]\nrepository = \"https://github.com/bad$org/repo\"\n"
+            ),
+            Err("crate-registry-invalid".to_owned())
+        );
+
+        // 6. extract_postgres_majors_from_ci empty, duplicate, and non-digit filtering
+        let ci_pg = concat!(
+            "jobs:\n",
+            "  postgres-rls-conformance-matrix:\n",
+            "    matrix:\n",
+            "      - pg_version: \"\"\n",
+            "      - pg_version: \"18\"\n",
+            "      - pg_version: \"18\"\n",
+            "      - pg_version: \"latest\"\n",
+        );
+        assert_eq!(
+            extract_postgres_majors_from_ci(ci_pg),
+            vec!["18".to_owned()]
+        );
+
+        // 7. ci_has_push_and_schedule_triggers with top-level comment inside on:
+        let ci_comment_on = concat!(
+            "on:\n",
+            "  push:\n",
+            "# scheduled nightly\n",
+            "  schedule:\n",
+            "    - cron: '0 3 * * *'\n",
+        );
+        assert!(ci_has_push_and_schedule_triggers(ci_comment_on));
+
+        // 8. count_active_vet_exemptions malformed headers ignored
+        assert_eq!(
+            count_active_vet_exemptions("[[exemptions.broken\nfoo]]\n", "", (2026, 12, 27)),
+            Some(0)
+        );
+
+        // 9. rewrite_generated_blocks CRLF-only and missing-trailing-newline-only rejections
+        let blocks = RenderedBlocks {
+            badges: "b".to_owned(),
+            release_status: "rs".to_owned(),
+            crate_table: "ct".to_owned(),
+            assurance: "as".to_owned(),
+            releases: "rel".to_owned(),
+        };
+        let valid_readme = concat!(
+            "# Demo\n",
+            "<!-- BEGIN GENERATED: badges (x) -->\nb\n<!-- END GENERATED: badges -->\n",
+            "<!-- BEGIN GENERATED: release-status (x) -->\nrs\n<!-- END GENERATED: release-status -->\n",
+            "<!-- BEGIN GENERATED: crate-table (x) -->\nct\n<!-- END GENERATED: crate-table -->\n",
+            "<!-- BEGIN GENERATED: assurance (x) -->\nas\n<!-- END GENERATED: assurance -->\n",
+            "<!-- BEGIN GENERATED: releases (x) -->\nrel\n<!-- END GENERATED: releases -->\n",
+        );
+        assert_eq!(
+            rewrite_generated_blocks(&valid_readme.replace('\n', "\r\n"), &blocks),
+            Err("readme-generated-block-drift".to_owned())
+        );
+        assert_eq!(
+            rewrite_generated_blocks(valid_readme.trim_end_matches('\n'), &blocks),
+            Err("readme-generated-block-drift".to_owned())
+        );
+
+        // 10. strip_markdown_link_targets direct assertions
+        assert_eq!(
+            strip_markdown_link_targets("[text](https://example.com/demo(1)(2)) after"),
+            "[text]() after"
+        );
+        assert_eq!(strip_markdown_link_targets("plain ] text"), "plain ] text");
+        assert_eq!(
+            strip_markdown_link_targets("[a](x) and [b](y(z))"),
+            "[a]() and [b]()"
+        );
+
+        // 11. Second H1 with product name must be rejected
+        assert_eq!(
+            validate_readme_name_isolation("# Demo\n\n# Demo\n", &empty_hygiene()),
+            Err("readme-name-isolation".to_owned())
+        );
+
+        // 12. Heading level 6 is accepted
+        assert!(extract_markdown_heading_slugs("###### Level Six\n").contains("level-six"));
+
+        // 13. extract_markdown_links with nested parens, inline code, and plain ]
+        assert_eq!(
+            extract_markdown_links("[a](x) [b](y(z)) `[c](w)` plain ] text"),
+            vec!["x".to_owned(), "y(z)".to_owned()]
+        );
+
+        // 14. normalize_relative_repo_target rejects empty link from nested doc
+        assert_eq!(normalize_relative_repo_target("docs/a.md", ""), None);
+
+        // 15-17. Filesystem tests for advisories/issues, readme_override vs disk, and build_rendered_blocks
+        let base = std::env::var_os("MUNIO_TEST_TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let tmp = base.join(format!("munio-docs-status-mut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        if fs::create_dir_all(tmp.join(".github/rulesets")).is_err()
+            || fs::create_dir_all(tmp.join(".github/workflows")).is_err()
+            || fs::create_dir_all(tmp.join("ci")).is_err()
+            || fs::create_dir_all(tmp.join("supply-chain")).is_err()
+            || fs::create_dir_all(tmp.join("governance")).is_err()
+        {
+            return;
+        }
+        let no_pvr = RepoStateSnapshot {
+            has_discussions: false,
+            private_vulnerability_reporting: false,
+        };
+        assert_eq!(
+            validate_single_doc_links(
+                &tmp,
+                "README.md",
+                "[Issues](https://github.com/org/repo/issues)\n",
+                "org/repo",
+                no_pvr,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_single_doc_links(
+                &tmp,
+                "README.md",
+                "[Adv](https://github.com/org/repo/security/advisories)\n",
+                "org/repo",
+                no_pvr,
+            ),
+            Err("doc-link-broken".to_owned())
+        );
+
+        // Disk README.md is broken while override is valid -> override must apply ONLY to README.md
+        assert!(
+            fs::write(
+                tmp.join("LICENSE"),
+                "a".repeat(CANONICAL_APACHE_2_LICENSE_LEN)
+            )
+            .is_ok()
+        );
+        assert!(fs::write(tmp.join("README.md"), "# Demo\n\n[Broken](nope.md)\n").is_ok());
+        assert!(fs::write(tmp.join("SECURITY.md"), "# Security\n").is_ok());
+        assert!(fs::write(tmp.join("CONTRIBUTING.md"), "# Contributing\n").is_ok());
+        assert!(fs::write(tmp.join("GOVERNANCE.md"), "# Governance\n").is_ok());
+        assert_eq!(
+            validate_community_doc_links(
+                &tmp,
+                "org/repo",
+                Some("# Demo\n\n[License](LICENSE)\n"),
+                RepoStateSnapshot::default(),
+            ),
+            Ok(())
+        );
+
+        // build_rendered_blocks: fake 11357-byte LICENSE, 0% coverage floors, zero-survivor combinations, Kani check
+        let cargo_toml = "[workspace.package]\nrepository = \"https://github.com/org/demo\"\n";
+        let gates_zero_cov = concat!(
+            "[coverage.xtask_decisions]\n",
+            "paths = [\"xtask/src/cli.rs\"]\n",
+            "minimum_line_percent_per_file = 0\n",
+            "maximum_surviving_viable_non_equivalent_mutants_per_file = 0\n",
+            "[coverage.core_decisions]\n",
+            "paths = [\"crates/demo-core/src/lib.rs\"]\n",
+            "minimum_line_percent_per_file = 0\n",
+            "maximum_surviving_viable_non_equivalent_mutants_per_file = 0\n",
+            "[coverage.cli_surface]\n",
+            "paths = [\"crates/demo-core/src/lib.rs\"]\n",
+            "minimum_line_percent_per_file = 0\n",
+        );
+        assert!(fs::write(tmp.join("ci/gates.toml"), gates_zero_cov).is_ok());
+        assert!(
+            fs::write(
+                tmp.join(".github/rulesets/branches.json"),
+                r#"{"rules":[]}"#
+            )
+            .is_ok()
+        );
+        assert!(fs::write(tmp.join("deny.toml"), "[licenses]\nallow = [\"MIT\"]\n").is_ok());
+        assert!(fs::write(tmp.join("supply-chain/config.toml"), "").is_ok());
+        assert!(fs::write(tmp.join("governance/exceptions.toml"), "").is_ok());
+
+        let built_no_ci = build_rendered_blocks(
+            &tmp,
+            cargo_toml,
+            &exact_bounds,
+            "# Changelog\n",
+            "1.100.1",
+            (2026, 12, 27),
+        );
+        assert!(built_no_ci.is_ok());
+        if let Ok((_, blocks)) = built_no_ci {
+            assert!(!blocks.badges.contains("Apache--2.0"));
+            assert!(!blocks.assurance.contains("line coverage"));
+            assert!(!blocks.assurance.contains("Zero surviving viable mutants"));
+        }
+
+        // Now add ci.yml with push + schedule, but gates with 1 surviving mutant -> still omitted
+        assert!(
+            fs::write(
+                tmp.join(".github/workflows/ci.yml"),
+                "on:\n  push:\n  schedule:\n    - cron: '0 3 * * *'\n"
+            )
+            .is_ok()
+        );
+        let gates_non_zero_mut = gates_zero_cov
+            .replace(
+                "minimum_line_percent_per_file = 0",
+                "minimum_line_percent_per_file = 95",
+            )
+            .replace(
+                "maximum_surviving_viable_non_equivalent_mutants_per_file = 0",
+                "maximum_surviving_viable_non_equivalent_mutants_per_file = 1",
+            );
+        assert!(fs::write(tmp.join("ci/gates.toml"), &gates_non_zero_mut).is_ok());
+        let built_non_zero_mut = build_rendered_blocks(
+            &tmp,
+            cargo_toml,
+            &exact_bounds,
+            "# Changelog\n",
+            "1.100.1",
+            (2026, 12, 27),
+        );
+        assert!(built_non_zero_mut.is_ok());
+        if let Ok((_, blocks)) = built_non_zero_mut {
+            assert!(
+                blocks
+                    .assurance
+                    .contains("at least 95 % for declared decision files")
+            );
+            assert!(
+                blocks
+                    .assurance
+                    .contains("at least 95 % for the CLI surface")
+            );
+            assert!(!blocks.assurance.contains("Zero surviving viable mutants"));
+        }
+
+        // Now use real ci/gates.toml with empty ruleset -> Kani omitted; with Kani ruleset -> Kani included
+        let real_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        if let Ok(real_gates) = fs::read_to_string(real_root.join("ci/gates.toml")) {
+            assert!(fs::write(tmp.join("ci/gates.toml"), &real_gates).is_ok());
+            if let Ok((_, blocks)) = build_rendered_blocks(
+                &tmp,
+                cargo_toml,
+                &exact_bounds,
+                "# Changelog\n",
+                "1.100.1",
+                (2026, 12, 27),
+            ) {
+                assert!(!blocks.assurance.contains("bounded Kani harnesses"));
+                assert!(blocks.assurance.contains("Zero surviving viable mutants"));
+            }
+            assert!(
+                fs::write(
+                    tmp.join(".github/rulesets/branches.json"),
+                    r#"{"rules":[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Bounded Kani Formal Verification"}]}}]}"#
+                )
+                .is_ok()
+            );
+            if let Ok((_, blocks)) = build_rendered_blocks(
+                &tmp,
+                cargo_toml,
+                &exact_bounds,
+                "# Changelog\n",
+                "1.100.1",
+                (2026, 12, 27),
+            ) {
+                assert!(blocks.assurance.contains("bounded Kani harnesses"));
+            }
+        }
+
+        // extract_repo_slug with underscore and dot segments
+        assert_eq!(
+            extract_repo_slug(
+                "[workspace.package]\nrepository = \"https://github.com/anattix_org/munio.rs\"\n"
+            )
+            .as_deref(),
+            Ok("anattix_org/munio.rs")
+        );
+        // ci_has_push_and_schedule_triggers must ignore 4-space nested keys under push:
+        assert!(!ci_has_push_and_schedule_triggers(
+            "on:\n  push:\n    schedule:\n"
+        ));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

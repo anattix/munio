@@ -15,6 +15,21 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   retention/anchor-continuity obligations.
 
 ### Added
+- **Crate status registry, evidence-gated `README.md` blocks, and documentation drift enforcement
+  (`governance/crates.toml`, `governance/inventory.toml`, `README.md`, `xtask`):**
+  - Added `governance/crates.toml` indexing every workspace crate in `Cargo.toml` member order with
+    its area, role, maturity, release baseline, summary, and limitations, plus non-crate root path
+    area mappings.
+  - Replaced `README.md` with an evidence-gated layout whose badges, release status, crate table,
+    assurance bullets, and release verification blocks are deterministically rendered and validated
+    from tracked repository configuration (`Cargo.toml`, `rust-toolchain.toml`, `ci/gates.toml`,
+    `.github/workflows/ci.yml`, `.github/rulesets/branches.json`, `deny.toml`,
+    `supply-chain/config.toml`, `governance/exceptions.toml`, and `CHANGELOG.md`).
+  - Added `cargo xtask docs-status --check|--write` (with optional `--maturity-base <path>`) and
+    wired `policy-check` enforcement for workspace registry parity, generated block parity,
+    maturity-transition changelog records, relative and repository-feature link integrity across
+    community docs, decision-record inventory parity in `governance/inventory.toml`, and
+    product-name isolation outside generated blocks and code fences.
 - **Structured issue forms and pull request template (`.github/ISSUE_TEMPLATE/`,
   `.github/PULL_REQUEST_TEMPLATE.md`):**
   - Replaced legacy issue templates with structured GitHub Issue Forms (`bug.yml`,

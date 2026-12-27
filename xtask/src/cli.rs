@@ -101,6 +101,21 @@ pub(crate) struct NoticeArgs {
     pub(crate) mode: NoticeMode,
 }
 
+/// Operating mode for `xtask docs-status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DocsStatusMode {
+    Check,
+    Write,
+}
+
+/// Parsed arguments for `xtask docs-status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DocsStatusArgs<'a> {
+    pub(crate) root: PathBuf,
+    pub(crate) mode: DocsStatusMode,
+    pub(crate) maturity_base: Option<&'a str>,
+}
+
 /// Validate a 64-character lowercase hexadecimal SHA-256 mutation plan digest.
 pub(crate) fn validate_plan_digest(raw: &str) -> Result<(), String> {
     if raw.len() != 64 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
@@ -824,6 +839,69 @@ pub(crate) fn parse_notice_args(
     Ok(NoticeArgs {
         root: root.unwrap_or_else(|| default_root.to_path_buf()),
         mode,
+    })
+}
+
+/// Parse arguments for `xtask docs-status` (`--root <dir>`, exactly one of `--check` or
+/// `--write`, and optional `--maturity-base <path>` allowed only with `--check`).
+pub(crate) fn parse_docs_status_args<'a>(
+    args: &'a [String],
+    default_root: &Path,
+) -> Result<DocsStatusArgs<'a>, String> {
+    let mut root: Option<PathBuf> = None;
+    let mut check = false;
+    let mut write = false;
+    let mut maturity_base: Option<&'a str> = None;
+    let mut iter = args.iter();
+
+    while let Some(flag) = iter.next().map(String::as_str) {
+        match flag {
+            "--root" => {
+                if root.is_some() {
+                    return Err("duplicate-docs-status-flag".to_owned());
+                }
+                root = Some(PathBuf::from(next_non_flag(
+                    &mut iter,
+                    "missing-root-argument",
+                )?));
+            }
+            "--check" => {
+                if check {
+                    return Err("duplicate-docs-status-flag".to_owned());
+                }
+                check = true;
+            }
+            "--write" => {
+                if write {
+                    return Err("duplicate-docs-status-flag".to_owned());
+                }
+                write = true;
+            }
+            "--maturity-base" => {
+                if maturity_base.is_some() {
+                    return Err("duplicate-docs-status-flag".to_owned());
+                }
+                maturity_base = Some(next_non_flag(&mut iter, "missing-maturity-base-argument")?);
+            }
+            _ => return Err("unknown-docs-status-flag".to_owned()),
+        }
+    }
+
+    let mode = match (check, write) {
+        (true, false) => DocsStatusMode::Check,
+        (false, true) => DocsStatusMode::Write,
+        (true, true) => return Err("conflicting-docs-status-modes".to_owned()),
+        (false, false) => return Err("missing-docs-status-mode".to_owned()),
+    };
+
+    if mode == DocsStatusMode::Write && maturity_base.is_some() {
+        return Err("maturity-base-requires-check".to_owned());
+    }
+
+    Ok(DocsStatusArgs {
+        root: root.unwrap_or_else(|| default_root.to_path_buf()),
+        mode,
+        maturity_base,
     })
 }
 
@@ -1835,6 +1913,89 @@ mod tests {
                 parse_notice_args(&args, def),
                 Err(expected.to_owned()),
                 "notice({args:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_docs_status_args_enforces_exact_mode_and_maturity_base_rules() {
+        let def = Path::new("/default");
+        assert_eq!(
+            parse_docs_status_args(&vec_s(&["--check"]), def),
+            Ok(DocsStatusArgs {
+                root: PathBuf::from("/default"),
+                mode: DocsStatusMode::Check,
+                maturity_base: None,
+            })
+        );
+        assert_eq!(
+            parse_docs_status_args(
+                &vec_s(&[
+                    "--check",
+                    "--root",
+                    "/repo",
+                    "--maturity-base",
+                    "base/crates.toml",
+                ]),
+                def,
+            ),
+            Ok(DocsStatusArgs {
+                root: PathBuf::from("/repo"),
+                mode: DocsStatusMode::Check,
+                maturity_base: Some("base/crates.toml"),
+            })
+        );
+        assert_eq!(
+            parse_docs_status_args(&vec_s(&["--write", "--root", "/repo"]), def),
+            Ok(DocsStatusArgs {
+                root: PathBuf::from("/repo"),
+                mode: DocsStatusMode::Write,
+                maturity_base: None,
+            })
+        );
+        for (args, expected) in [
+            (vec_s(&[]), "missing-docs-status-mode"),
+            (vec_s(&["--root", "/repo"]), "missing-docs-status-mode"),
+            (
+                vec_s(&["--check", "--write"]),
+                "conflicting-docs-status-modes",
+            ),
+            (
+                vec_s(&["--write", "--maturity-base", "base.toml"]),
+                "maturity-base-requires-check",
+            ),
+            (vec_s(&["--check", "--check"]), "duplicate-docs-status-flag"),
+            (vec_s(&["--write", "--write"]), "duplicate-docs-status-flag"),
+            (
+                vec_s(&["--root", "/a", "--root", "/b", "--check"]),
+                "duplicate-docs-status-flag",
+            ),
+            (
+                vec_s(&[
+                    "--check",
+                    "--maturity-base",
+                    "a.toml",
+                    "--maturity-base",
+                    "b.toml",
+                ]),
+                "duplicate-docs-status-flag",
+            ),
+            (vec_s(&["--root"]), "missing-root-argument"),
+            (vec_s(&["--root", "--check"]), "missing-root-argument"),
+            (
+                vec_s(&["--check", "--maturity-base"]),
+                "missing-maturity-base-argument",
+            ),
+            (
+                vec_s(&["--maturity-base", "--check"]),
+                "missing-maturity-base-argument",
+            ),
+            (vec_s(&["--bogus"]), "unknown-docs-status-flag"),
+        ] {
+            assert_eq!(
+                parse_docs_status_args(&args, def),
+                Err(expected.to_owned()),
+                "docs-status({args:?})"
             );
         }
     }

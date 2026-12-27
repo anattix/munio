@@ -21,4 +21,7 @@ adrs = [
   "docs/decisions/0004-rust.md",
   "docs/decisions/0005-supply-chain.md",
   "docs/decisions/0006-quality-proofs.md",
+  "docs/decisions/0007-mne01-envelope-framing.md",
+  "docs/decisions/0008-support-profiles.md",
+  "docs/decisions/0009-evidence-verification.md",
 ]

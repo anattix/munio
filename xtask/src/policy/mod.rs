@@ -32,8 +32,13 @@ pub(crate) use dependency_firewalls::{
     validate_production_feature_firewalls, validate_workspace_dependency_firewalls,
 };
 pub(crate) use io_boundary::validate_workspace_io_free_boundary;
-pub(crate) use labels::{validate_repo_labels_contract, validate_sync_labels_script_digest};
-pub(crate) use legal::{run_notice, validate_license_text, validate_notice};
+pub(crate) use labels::{
+    validate_labels_catalog, validate_repo_labels_contract, validate_sync_labels_script_digest,
+};
+pub(crate) use legal::{
+    CANONICAL_APACHE_2_LICENSE_LEN, CANONICAL_APACHE_2_LICENSE_SHA256, run_notice,
+    validate_license_text, validate_notice,
+};
 pub(crate) use matrix::{validate_ci_matrix_bindings, validate_provision_cargo_tool_script_digest};
 pub(crate) use unsafe_boundary::validate_workspace_unsafe_boundary;
 use workflow::strip_comment_outside_quotes;
@@ -593,7 +598,7 @@ pub(crate) fn extract_toml_array(
 /// Returns `Ok(None)` when `key` is absent, `Ok(Some(val))` when valid, and
 /// `Err(...)` when `key` is present with a non-string value or when `[section]`
 /// or `key` is duplicated.
-pub(super) fn extract_toml_string(
+pub(crate) fn extract_toml_string(
     toml_text: &str,
     section: &str,
     key: &str,
@@ -1251,7 +1256,7 @@ pub(crate) fn compare_ruleset_snapshot(
     )
 }
 
-pub(super) fn read_text(root: &Path, rel: &str) -> Result<String, String> {
+pub(crate) fn read_text(root: &Path, rel: &str) -> Result<String, String> {
     fs::read_to_string(root.join(rel)).map_err(|e| format!("io-error: {e}"))
 }
 
@@ -1531,7 +1536,7 @@ fn utc_date_from_unix_secs(secs: u64) -> Result<(u32, u32, u32), String> {
     Ok(civil_from_unix_days(days))
 }
 
-fn current_utc_date() -> Result<(u32, u32, u32), String> {
+pub(crate) fn current_utc_date() -> Result<(u32, u32, u32), String> {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| "system-clock-before-unix-epoch".to_owned())?
@@ -3161,6 +3166,13 @@ pub(crate) fn run_policy_check(repo_root: &Path) -> Result<(), String> {
     let hygiene_policy = crate::hygiene::load_pinned_text_hygiene_rules(repo_root)?;
     validate_repo_labels_contract(repo_root, &hygiene_policy)?;
     validate_sync_labels_script_digest(repo_root)?;
+    crate::docs_status::validate_docs_status(
+        repo_root,
+        &cargo_metadata_json,
+        &hygiene_policy,
+        &toolchain_channel,
+        today_utc,
+    )?;
     validate_adr_presence(repo_root)?;
     Ok(())
 }
