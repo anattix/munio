@@ -1,0 +1,73 @@
+name: Security hardening
+description: "Defense-in-depth improvement with no known vulnerability. Report vulnerabilities privately instead."
+labels:
+  - "kind/hardening"
+  - "status/triage"
+body:
+  - type: markdown
+    attributes:
+      value: "This issue is public. If this could disclose a vulnerability, stop and use private vulnerability reporting (see SECURITY.md)."
+  - type: checkboxes
+    id: disclosure
+    attributes:
+      label: "Disclosure check"
+      options:
+        - label: "This is not an exploitable vulnerability in a released version or in main, and it contains no secrets."
+          required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: "Area"
+      options:
+        - "kernel"
+        - "contracts"
+        - "crypto"
+        - "approver"
+        - "authz"
+        - "policy"
+        - "evidence"
+        - "host"
+        - "store"
+        - "cli"
+        - "governance"
+        - "ci"
+        - "supply-chain"
+    validations:
+      required: true
+  - type: dropdown
+    id: control
+    attributes:
+      label: "Hardening class"
+      options:
+        - "memory or resource bounds"
+        - "input validation and parsing"
+        - "cryptographic agility"
+        - "key and secret custody"
+        - "authentication or authorization boundary"
+        - "tenant isolation"
+        - "supply chain"
+        - "build and release provenance"
+        - "logging and evidence integrity"
+        - "CI and workflow security"
+        - "other"
+    validations:
+      required: true
+  - type: textarea
+    id: threat
+    attributes:
+      label: "Threat model"
+      description: "Assets, attacker capability, trust boundary crossed."
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: "Proposed hardening and how it is verified"
+      description: "Which test, proof or gate demonstrates it?"
+    validations:
+      required: true
+  - type: input
+    id: reference
+    attributes:
+      label: "Standard or reference (optional)"
+      description: "For example a CWE, an OWASP ASVS requirement or a NIST control identifier."

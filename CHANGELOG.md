@@ -15,6 +15,15 @@ Munio follows a single continuous `0.1.x` compatibility train (`ADR-0003`).
   retention/anchor-continuity obligations.
 
 ### Added
+- **Structured issue forms and pull request template (`.github/ISSUE_TEMPLATE/`,
+  `.github/PULL_REQUEST_TEMPLATE.md`):**
+  - Replaced legacy issue templates with structured GitHub Issue Forms (`bug.yml`,
+    `feature-rfc.yml`, `security-hardening.yml`, `compliance-policy-pack.yml`, `question.yml`)
+    aligned with the declared `.github/labels.json` catalog, removed legacy `feature.yml`, and
+    kept `config.yml` scoped strictly to private vulnerability reporting with blank issues
+    disabled.
+  - Updated `.github/PULL_REQUEST_TEMPLATE.md` with structured classification, scope and risk,
+    CI-aligned verification evidence, and provenance/compliance checklists.
 - **Repository label catalog, contract validation, and idempotent sync tooling
   (`.github/labels.json`, `ci/scripts/sync-labels.py`, `CONTRIBUTING.md`, `xtask`):**
   - Added the canonical repository label catalog in `.github/labels.json` covering `kind/*`,
