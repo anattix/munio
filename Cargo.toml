@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/munio",
+    "crates/munio-agent-proto",
     "crates/munio-approver",
     "crates/munio-approver-app",
     "crates/munio-approver-verify",

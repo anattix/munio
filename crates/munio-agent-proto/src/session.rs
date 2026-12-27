@@ -1,0 +1,1394 @@
+//! Wire counter validation, session negotiation (`AgentHello` -> `AgentNegotiation`),
+//! concurrent work-stream tracking, bounded receipt windows, and relay hop/loop guards.
+
+use alloc::collections::BTreeSet;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt;
+
+use munio_contracts::digest::Sha512Digest;
+use munio_crypto::registry::{AssuranceLabel, CryptoProfile, EnvelopeSuite, SignatureSuite};
+
+use crate::error::ProtoError;
+use crate::framing::{TransportBinding, select_transport_binding};
+use crate::limits::{AgentWireLimits, MAX_CRITICAL_EXTENSIONS, MAX_FIELD_STRING_BYTES};
+
+/// Strict unsigned 64-bit wire counter serialized as a canonical decimal string matching
+/// `^(0|[1-9][0-9]*)$`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct WireCounter(u64);
+
+impl WireCounter {
+    /// Zero counter value (`"0"`).
+    pub const ZERO: Self = Self(0);
+
+    /// Construct from a `u64`.
+    #[must_use]
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// Return the underlying `u64` value.
+    #[must_use]
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+
+    /// Parse a strict decimal wire counter matching `^(0|[1-9][0-9]*)$` within `u64` range.
+    ///
+    /// Rejects empty strings, leading zeros (`"00"`, `"01"`), signs (`"+1"`, `"-1"`),
+    /// whitespace, non-ASCII digits, and values overflowing `u64::MAX`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::InvalidCounter`] for any non-canonical or overflowing input.
+    pub fn parse(raw: &str) -> Result<Self, ProtoError> {
+        let bytes = raw.as_bytes();
+        if bytes.is_empty() {
+            return Err(ProtoError::InvalidCounter);
+        }
+        if bytes.len() > 1 && bytes[0] == b'0' {
+            return Err(ProtoError::InvalidCounter);
+        }
+        let mut acc = 0u64;
+        for &b in bytes {
+            if !b.is_ascii_digit() {
+                return Err(ProtoError::InvalidCounter);
+            }
+            let digit = u64::from(b - b'0');
+            acc = acc
+                .checked_mul(10)
+                .and_then(|v| v.checked_add(digit))
+                .ok_or(ProtoError::InvalidCounter)?;
+        }
+        Ok(Self(acc))
+    }
+
+    /// Format this counter as a canonical decimal wire string matching `^(0|[1-9][0-9]*)$`.
+    #[must_use]
+    pub fn to_decimal_string(self) -> String {
+        let mut n = self.0;
+        let mut digits = [0u8; 20];
+        let mut len = 0usize;
+        loop {
+            let q = n / 10;
+            let r = (n - q * 10) as u8;
+            digits[len] = b'0' + r;
+            len += 1;
+            n = q;
+            if n == 0 {
+                break;
+            }
+        }
+        let mut out = String::with_capacity(len);
+        for &digit in digits[..len].iter().rev() {
+            out.push(char::from(digit));
+        }
+        out
+    }
+
+    /// Return the next strictly monotonic counter (`self + 1`), failing closed on overflow.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::InvalidCounter`] on `u64` overflow.
+    pub const fn checked_next(self) -> Result<Self, ProtoError> {
+        match self.0.checked_add(1) {
+            Some(next) => Ok(Self(next)),
+            None => Err(ProtoError::InvalidCounter),
+        }
+    }
+
+    /// Add `delta` to this counter, failing closed on overflow.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::InvalidCounter`] on `u64` overflow.
+    pub const fn checked_add(self, delta: u64) -> Result<Self, ProtoError> {
+        match self.0.checked_add(delta) {
+            Some(next) => Ok(Self(next)),
+            None => Err(ProtoError::InvalidCounter),
+        }
+    }
+}
+
+impl fmt::Display for WireCounter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_decimal_string())
+    }
+}
+
+/// Agent session hello advertisement submitted on `/munio.agent.v1.AgentService/Hello`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentHello {
+    /// Stable agent identity string.
+    pub agent_id: String,
+    /// Owning tenant identity string.
+    pub tenant_id: String,
+    /// Offered protocol train number.
+    pub protocol_train: u32,
+    /// Offered transport bindings (`h3-munio-grpc-v1`, `h2-grpc-v1`).
+    pub transport_bindings: Vec<TransportBinding>,
+    /// Supported carrier schema versions.
+    pub schema_versions: Vec<String>,
+    /// Advertised agent capabilities.
+    pub capabilities: Vec<String>,
+    /// Critical protocol extensions required by the agent.
+    pub critical_extensions: Vec<String>,
+    /// Offered cryptographic profiles.
+    pub offered_crypto_profiles: Vec<CryptoProfile>,
+    /// Offered application envelope suites.
+    pub offered_envelope_suites: Vec<EnvelopeSuite>,
+    /// Offered co-signature suites.
+    pub offered_signature_suites: Vec<SignatureSuite>,
+    /// Agent's monotonic signing-key-set epoch.
+    pub key_set_epoch: u64,
+    /// Agent's requested admission limits.
+    pub requested_limits: AgentWireLimits,
+}
+
+impl AgentHello {
+    /// Validate syntactic and admission bounds on an incoming [`AgentHello`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError`] when required identifiers are missing, collections are empty or
+    /// oversized, or requested limits violate protocol bounds.
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        validate_non_empty_id(&self.agent_id, "agent_id")?;
+        validate_non_empty_id(&self.tenant_id, "tenant_id")?;
+        if self.transport_bindings.is_empty() {
+            return Err(ProtoError::MissingRequiredField {
+                field: "transport_bindings",
+            });
+        }
+        if self.schema_versions.is_empty() {
+            return Err(ProtoError::MissingRequiredField {
+                field: "schema_versions",
+            });
+        }
+        if self.offered_crypto_profiles.is_empty() {
+            return Err(ProtoError::MissingRequiredField {
+                field: "offered_crypto_profiles",
+            });
+        }
+        if self.offered_envelope_suites.is_empty() {
+            return Err(ProtoError::MissingRequiredField {
+                field: "offered_envelope_suites",
+            });
+        }
+        if self.offered_signature_suites.is_empty() {
+            return Err(ProtoError::MissingRequiredField {
+                field: "offered_signature_suites",
+            });
+        }
+        if self.critical_extensions.len() > MAX_CRITICAL_EXTENSIONS {
+            return Err(ProtoError::LimitExceeded {
+                limit: "critical_extensions",
+            });
+        }
+        for ext in &self.critical_extensions {
+            validate_non_empty_id(ext, "critical_extensions")?;
+        }
+        for schema in &self.schema_versions {
+            validate_non_empty_id(schema, "schema_versions")?;
+        }
+        for cap in &self.capabilities {
+            validate_non_empty_id(cap, "capabilities")?;
+        }
+        self.requested_limits.validate()
+    }
+}
+
+/// Authority-side negotiation policy governing protocol train, key-set epoch floor, transport
+/// binding preference, cryptographic profile/suite selection, and tenant quota ceilings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NegotiationPolicy {
+    /// Session identifier minted for the negotiated session.
+    pub session_id: String,
+    /// Minimum admitted protocol train (inclusive).
+    pub min_protocol_train: u32,
+    /// Maximum admitted protocol train (inclusive).
+    pub max_protocol_train: u32,
+    /// Monotonic signing-key-set epoch floor enforced by policy.
+    pub min_key_set_epoch: u64,
+    /// Admitted transport bindings in policy preference order.
+    pub admitted_bindings: Vec<TransportBinding>,
+    /// Schema versions supported by the authority.
+    pub supported_schema_versions: Vec<String>,
+    /// Capabilities supported by the authority.
+    pub supported_capabilities: Vec<String>,
+    /// Critical extensions recognized and supported by the authority.
+    pub supported_critical_extensions: Vec<String>,
+    /// Active tenant cryptographic profile.
+    pub active_profile: CryptoProfile,
+    /// Selected application envelope suite.
+    pub selected_envelope_suite: EnvelopeSuite,
+    /// Selected co-signature suite.
+    pub selected_signature_suite: SignatureSuite,
+    /// Signed exception reference (mandatory iff `hybrid-defense-in-depth` selects a reduced
+    /// 2-family suite; forbidden otherwise).
+    pub profile_exception_ref: Option<Sha512Digest>,
+    /// Signed profile-selection reference (mandatory under `cnsa-2.0`).
+    pub profile_selection_ref: Option<Sha512Digest>,
+    /// Tenant admission quota ceiling.
+    pub tenant_quota: AgentWireLimits,
+}
+
+impl NegotiationPolicy {
+    /// Validate policy consistency and derive the required [`AssuranceLabel`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError`] when ranges, bindings, quotas, or cryptographic profile/suite/
+    /// exception/selection invariants fail.
+    pub fn validate_and_derive_assurance(&self) -> Result<AssuranceLabel, ProtoError> {
+        validate_non_empty_id(&self.session_id, "session_id")?;
+        if self.min_protocol_train > self.max_protocol_train {
+            return Err(ProtoError::ProtocolIncompatible {
+                reason: "inverted_protocol_train_range",
+            });
+        }
+        if self.admitted_bindings.is_empty() {
+            return Err(ProtoError::ProtocolIncompatible {
+                reason: "no_admitted_transport_bindings",
+            });
+        }
+        if self.supported_schema_versions.is_empty() {
+            return Err(ProtoError::ProtocolIncompatible {
+                reason: "no_supported_schema_versions",
+            });
+        }
+        self.tenant_quota.validate()?;
+        derive_and_validate_crypto_assurance(
+            self.active_profile,
+            self.selected_envelope_suite,
+            self.selected_signature_suite,
+            self.profile_exception_ref.as_ref(),
+            self.profile_selection_ref.as_ref(),
+        )
+    }
+}
+
+/// Verified outcome of `AgentHello` session negotiation returned on
+/// `/munio.agent.v1.AgentService/Hello`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentNegotiation {
+    /// Negotiated session identifier.
+    pub session_id: String,
+    /// Negotiated protocol train number.
+    pub protocol_train: u32,
+    /// Selected transport binding.
+    pub transport_binding: TransportBinding,
+    /// Intersected schema versions (guaranteed non-empty).
+    pub negotiated_schema_versions: Vec<String>,
+    /// Intersected capabilities.
+    pub negotiated_capabilities: Vec<String>,
+    /// Negotiated cryptographic profile.
+    pub crypto_profile: CryptoProfile,
+    /// Negotiated application envelope suite.
+    pub envelope_suite: EnvelopeSuite,
+    /// Negotiated co-signature suite.
+    pub signature_suite: SignatureSuite,
+    /// Normative assurance label bound to the negotiated cryptographic posture.
+    pub assurance_label: AssuranceLabel,
+    /// Signed exception reference (present iff `ReducedDiversity`).
+    pub profile_exception_ref: Option<Sha512Digest>,
+    /// Signed profile-selection reference (mandatory under `cnsa-2.0`).
+    pub profile_selection_ref: Option<Sha512Digest>,
+    /// Verified signing-key-set epoch.
+    pub key_set_epoch: u64,
+    /// Effective session admission limits clamped to tenant quota.
+    pub effective_limits: AgentWireLimits,
+}
+
+impl AgentNegotiation {
+    /// Re-verify all cryptographic profile, suite, assurance-label, exception/selection
+    /// reference, and limit invariants on an [`AgentNegotiation`] received over the wire.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError`] on any invariant violation.
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        validate_non_empty_id(&self.session_id, "session_id")?;
+        if self.negotiated_schema_versions.is_empty() {
+            return Err(ProtoError::ProtocolIncompatible {
+                reason: "empty_negotiated_schemas",
+            });
+        }
+        self.effective_limits.validate()?;
+        let expected_label = derive_and_validate_crypto_assurance(
+            self.crypto_profile,
+            self.envelope_suite,
+            self.signature_suite,
+            self.profile_exception_ref.as_ref(),
+            self.profile_selection_ref.as_ref(),
+        )?;
+        if self.assurance_label != expected_label {
+            return Err(ProtoError::CryptoPolicyViolation {
+                reason: "assurance_label_mismatch",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Derive and validate the exact cryptographic assurance label and reference constraints for a
+/// `(profile, envelope_suite, signature_suite, profile_exception_ref, profile_selection_ref)`
+/// tuple.
+///
+/// Enforces:
+/// - `hybrid-defense-in-depth`: both suites belong to `hybrid-defense-in-depth`; `mns3 + mne3`
+///   yields `full-diversity` with `profile_exception_ref == None`; `mns2` or `mne2` yields
+///   `reduced-diversity` with `profile_exception_ref == Some(_)`.
+/// - `cnsa-2.0`: `cnsa2-mlkem1024-aes256gcm-01` paired with `cnsa2-mldsa87-01`
+///   (`cnsa-single-family`) or `cnsa2-mldsa87-slh256s-01` (`cnsa-hash-hedged`),
+///   `profile_exception_ref == None`, and `profile_selection_ref == Some(_)`.
+///
+/// # Errors
+///
+/// Returns [`ProtoError::CryptoPolicyViolation`] for any cross-profile mixing, missing signed
+/// exception/selection reference, or unexpected exception reference.
+pub fn derive_and_validate_crypto_assurance(
+    profile: CryptoProfile,
+    envelope_suite: EnvelopeSuite,
+    signature_suite: SignatureSuite,
+    profile_exception_ref: Option<&Sha512Digest>,
+    profile_selection_ref: Option<&Sha512Digest>,
+) -> Result<AssuranceLabel, ProtoError> {
+    if envelope_suite.profile() != profile || signature_suite.profile() != profile {
+        return Err(ProtoError::CryptoPolicyViolation {
+            reason: "cross_profile_suite_mixing",
+        });
+    }
+
+    match profile {
+        CryptoProfile::HybridDefenseInDepth => {
+            let reduced = matches!(envelope_suite, EnvelopeSuite::Mne2X25519MlKem768)
+                || matches!(signature_suite, SignatureSuite::Mns2Ed25519MlDsa65);
+            if reduced {
+                if profile_exception_ref.is_none() {
+                    return Err(ProtoError::CryptoPolicyViolation {
+                        reason: "missing_profile_exception_ref",
+                    });
+                }
+                Ok(AssuranceLabel::ReducedDiversity)
+            } else {
+                if profile_exception_ref.is_some() {
+                    return Err(ProtoError::CryptoPolicyViolation {
+                        reason: "unexpected_profile_exception_ref",
+                    });
+                }
+                Ok(AssuranceLabel::FullDiversity)
+            }
+        }
+        CryptoProfile::Cnsa2_0 => {
+            if profile_exception_ref.is_some() {
+                return Err(ProtoError::CryptoPolicyViolation {
+                    reason: "unexpected_profile_exception_ref",
+                });
+            }
+            if profile_selection_ref.is_none() {
+                return Err(ProtoError::CryptoPolicyViolation {
+                    reason: "missing_profile_selection_ref",
+                });
+            }
+            match signature_suite {
+                SignatureSuite::Cnsa2MlDsa87 => Ok(AssuranceLabel::CnsaSingleFamily),
+                SignatureSuite::Cnsa2MlDsa87Slh256s => Ok(AssuranceLabel::CnsaHashHedged),
+                SignatureSuite::Mns3Ed25519MlDsa65Slh192s | SignatureSuite::Mns2Ed25519MlDsa65 => {
+                    Err(ProtoError::CryptoPolicyViolation {
+                        reason: "cross_profile_suite_mixing",
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Evaluate an [`AgentHello`] against a signed [`NegotiationPolicy`] fail-closed.
+///
+/// # Errors
+///
+/// Returns [`ProtoError`] when critical extensions are unsupported, protocol train or key-set
+/// epoch falls below policy floors, transport binding / schema / cryptographic profile-suite
+/// intersection is empty, or limits violate policy.
+pub fn negotiate_agent_session(
+    hello: &AgentHello,
+    policy: &NegotiationPolicy,
+) -> Result<AgentNegotiation, ProtoError> {
+    let assurance_label = policy.validate_and_derive_assurance()?;
+    hello.validate()?;
+
+    for ext in &hello.critical_extensions {
+        if !policy
+            .supported_critical_extensions
+            .iter()
+            .any(|s| s == ext)
+        {
+            return Err(ProtoError::UnknownCriticalExtension(ext.clone()));
+        }
+    }
+
+    if hello.protocol_train < policy.min_protocol_train
+        || hello.protocol_train > policy.max_protocol_train
+    {
+        return Err(ProtoError::ProtocolIncompatible {
+            reason: "protocol_train_out_of_range",
+        });
+    }
+
+    if hello.key_set_epoch < policy.min_key_set_epoch {
+        return Err(ProtoError::ProtocolIncompatible {
+            reason: "key_set_epoch_below_floor",
+        });
+    }
+
+    let transport_binding =
+        select_transport_binding(&hello.transport_bindings, &policy.admitted_bindings)?;
+
+    let negotiated_schema_versions =
+        intersect_ordered(&policy.supported_schema_versions, &hello.schema_versions);
+    if negotiated_schema_versions.is_empty() {
+        return Err(ProtoError::ProtocolIncompatible {
+            reason: "no_compatible_schema_version",
+        });
+    }
+
+    let negotiated_capabilities =
+        intersect_ordered(&policy.supported_capabilities, &hello.capabilities);
+
+    if !hello
+        .offered_crypto_profiles
+        .contains(&policy.active_profile)
+    {
+        return Err(ProtoError::CryptoPolicyViolation {
+            reason: "profile_not_offered",
+        });
+    }
+    if !hello
+        .offered_envelope_suites
+        .contains(&policy.selected_envelope_suite)
+    {
+        return Err(ProtoError::CryptoPolicyViolation {
+            reason: "envelope_suite_not_offered",
+        });
+    }
+    if !hello
+        .offered_signature_suites
+        .contains(&policy.selected_signature_suite)
+    {
+        return Err(ProtoError::CryptoPolicyViolation {
+            reason: "signature_suite_not_offered",
+        });
+    }
+
+    let effective_limits = AgentWireLimits {
+        max_message_bytes: hello
+            .requested_limits
+            .max_message_bytes
+            .min(policy.tenant_quota.max_message_bytes),
+        max_control_bytes: hello
+            .requested_limits
+            .max_control_bytes
+            .min(policy.tenant_quota.max_control_bytes),
+        max_concurrent_work_streams: hello
+            .requested_limits
+            .max_concurrent_work_streams
+            .min(policy.tenant_quota.max_concurrent_work_streams),
+        max_outstanding_receipts: hello
+            .requested_limits
+            .max_outstanding_receipts
+            .min(policy.tenant_quota.max_outstanding_receipts),
+        max_relay_hops: hello
+            .requested_limits
+            .max_relay_hops
+            .min(policy.tenant_quota.max_relay_hops),
+    };
+    effective_limits.enforce_within_quota(&policy.tenant_quota)?;
+
+    let negotiation = AgentNegotiation {
+        session_id: policy.session_id.clone(),
+        protocol_train: hello.protocol_train,
+        transport_binding,
+        negotiated_schema_versions,
+        negotiated_capabilities,
+        crypto_profile: policy.active_profile,
+        envelope_suite: policy.selected_envelope_suite,
+        signature_suite: policy.selected_signature_suite,
+        assurance_label,
+        profile_exception_ref: policy.profile_exception_ref,
+        profile_selection_ref: policy.profile_selection_ref,
+        key_set_epoch: hello.key_set_epoch,
+        effective_limits,
+    };
+    negotiation.validate()?;
+    Ok(negotiation)
+}
+
+fn intersect_ordered(policy_order: &[String], offered: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for item in policy_order {
+        if offered.iter().any(|candidate| candidate == item) && seen.insert(item.as_str()) {
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
+fn validate_non_empty_id(value: &str, field: &'static str) -> Result<(), ProtoError> {
+    if value.is_empty() {
+        return Err(ProtoError::MissingRequiredField { field });
+    }
+    if value.len() > MAX_FIELD_STRING_BYTES {
+        return Err(ProtoError::LimitExceeded { limit: field });
+    }
+    Ok(())
+}
+
+/// Per-agent concurrent work-stream admission tracker enforcing `max_concurrent_work_streams`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkStreamTracker {
+    max_streams: u16,
+    active: BTreeSet<String>,
+}
+
+impl WorkStreamTracker {
+    /// Construct a new tracker enforcing `max_streams` (must be strictly positive and within
+    /// [`crate::limits::HARD_MAX_CONCURRENT_WORK_STREAMS`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::LimitExceeded`] when `max_streams` is zero or exceeds the hard
+    /// ceiling.
+    pub fn new(max_streams: u16) -> Result<Self, ProtoError> {
+        if max_streams == 0 || max_streams > crate::limits::HARD_MAX_CONCURRENT_WORK_STREAMS {
+            return Err(ProtoError::LimitExceeded {
+                limit: "max_concurrent_work_streams",
+            });
+        }
+        Ok(Self {
+            max_streams,
+            active: BTreeSet::new(),
+        })
+    }
+
+    /// Admit a new active work stream `stream_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::MissingRequiredField`] for an empty ID,
+    /// [`ProtoError::ProtocolIncompatible`] for a duplicate active ID, or
+    /// [`ProtoError::LimitExceeded`] when the concurrency ceiling is reached.
+    pub fn open_stream(&mut self, stream_id: &str) -> Result<(), ProtoError> {
+        validate_non_empty_id(stream_id, "stream_id")?;
+        if self.active.contains(stream_id) {
+            return Err(ProtoError::ProtocolIncompatible {
+                reason: "duplicate_work_stream",
+            });
+        }
+        if self.active.len() >= usize::from(self.max_streams) {
+            return Err(ProtoError::LimitExceeded {
+                limit: "max_concurrent_work_streams",
+            });
+        }
+        self.active.insert(stream_id.to_string());
+        Ok(())
+    }
+
+    /// Release an active work stream `stream_id`, returning `true` if it was active.
+    pub fn close_stream(&mut self, stream_id: &str) -> bool {
+        self.active.remove(stream_id)
+    }
+
+    /// Number of currently open work streams.
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        self.active.len()
+    }
+
+    /// Configured maximum concurrent work streams.
+    #[must_use]
+    pub const fn max_streams(&self) -> u16 {
+        self.max_streams
+    }
+}
+
+/// Strictly monotonic, bounded outstanding-receipt window tracker enforcing
+/// `max_outstanding_receipts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceiptWindowTracker {
+    max_outstanding: u16,
+    highest_submitted: u64,
+    acked_through: u64,
+}
+
+impl ReceiptWindowTracker {
+    /// Construct a fresh tracker starting at sequence `0` with capacity `max_outstanding`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::LimitExceeded`] when `max_outstanding` is zero or exceeds
+    /// [`crate::limits::HARD_MAX_OUTSTANDING_RECEIPTS`].
+    pub const fn new(max_outstanding: u16) -> Result<Self, ProtoError> {
+        if max_outstanding == 0 || max_outstanding > crate::limits::HARD_MAX_OUTSTANDING_RECEIPTS {
+            return Err(ProtoError::LimitExceeded {
+                limit: "max_outstanding_receipts",
+            });
+        }
+        Ok(Self {
+            max_outstanding,
+            highest_submitted: 0,
+            acked_through: 0,
+        })
+    }
+
+    /// Record submission of the next strictly contiguous receipt sequence (`highest_submitted + 1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::InvalidCounter`] if `sequence != highest_submitted + 1`, or
+    /// [`ProtoError::LimitExceeded`] if the unacknowledged window is already full.
+    pub const fn submit(&mut self, sequence: WireCounter) -> Result<(), ProtoError> {
+        let Some(expected) = self.highest_submitted.checked_add(1) else {
+            return Err(ProtoError::InvalidCounter);
+        };
+        if sequence.value() != expected {
+            return Err(ProtoError::InvalidCounter);
+        }
+        let outstanding = self.highest_submitted - self.acked_through;
+        if outstanding >= self.max_outstanding as u64 {
+            return Err(ProtoError::LimitExceeded {
+                limit: "max_outstanding_receipts",
+            });
+        }
+        self.highest_submitted = expected;
+        Ok(())
+    }
+
+    /// Advance the durable acknowledgement watermark to `ack_sequence`.
+    ///
+    /// Monotonic idempotent acknowledgements (`acked_through <= ack_sequence <= highest_submitted`)
+    /// are accepted; regressive acknowledgements (`< acked_through`) and acknowledgements ahead of
+    /// `highest_submitted` fail closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::InvalidCounter`] if `ack_sequence` regresses or exceeds
+    /// `highest_submitted`.
+    pub const fn acknowledge(&mut self, ack_sequence: WireCounter) -> Result<(), ProtoError> {
+        let seq = ack_sequence.value();
+        if seq < self.acked_through || seq > self.highest_submitted {
+            return Err(ProtoError::InvalidCounter);
+        }
+        self.acked_through = seq;
+        Ok(())
+    }
+
+    /// Current number of unacknowledged submitted receipts (`<= max_outstanding`).
+    #[must_use]
+    pub const fn outstanding_count(&self) -> u64 {
+        self.highest_submitted - self.acked_through
+    }
+
+    /// Highest submitted receipt sequence number.
+    #[must_use]
+    pub const fn highest_submitted(&self) -> WireCounter {
+        WireCounter::new(self.highest_submitted)
+    }
+
+    /// Highest durably acknowledged receipt sequence number.
+    #[must_use]
+    pub const fn acked_through(&self) -> WireCounter {
+        WireCounter::new(self.acked_through)
+    }
+}
+
+/// Relay forwarding hop envelope enforcing bounded hop depth and strict loop rejection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayHopEnvelope {
+    max_hops: u8,
+    visited_relays: Vec<String>,
+}
+
+impl RelayHopEnvelope {
+    /// Construct a fresh relay envelope with hop ceiling `max_hops` (`1..=HARD_MAX_RELAY_HOPS`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::LimitExceeded`] when `max_hops` is zero or exceeds
+    /// [`crate::limits::HARD_MAX_RELAY_HOPS`].
+    pub const fn new(max_hops: u8) -> Result<Self, ProtoError> {
+        if max_hops == 0 || max_hops > crate::limits::HARD_MAX_RELAY_HOPS {
+            return Err(ProtoError::LimitExceeded {
+                limit: "max_relay_hops",
+            });
+        }
+        Ok(Self {
+            max_hops,
+            visited_relays: Vec::new(),
+        })
+    }
+
+    /// Record forwarding through `relay_id`, rejecting empty IDs, duplicate relay loops, and
+    /// hops exceeding `max_hops`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::MissingRequiredField`], [`ProtoError::RelayLoopDetected`], or
+    /// [`ProtoError::RelayHopLimitExceeded`].
+    pub fn record_hop(&mut self, relay_id: &str) -> Result<(), ProtoError> {
+        validate_non_empty_id(relay_id, "relay_id")?;
+        if self.visited_relays.iter().any(|seen| seen == relay_id) {
+            return Err(ProtoError::RelayLoopDetected(relay_id.to_string()));
+        }
+        let next_hops = self.visited_relays.len() + 1;
+        if next_hops > usize::from(self.max_hops) {
+            return Err(ProtoError::RelayHopLimitExceeded {
+                hops: next_hops.min(usize::from(u8::MAX)) as u8,
+                limit: self.max_hops,
+            });
+        }
+        self.visited_relays.push(relay_id.to_string());
+        Ok(())
+    }
+
+    /// Ordered relay identifiers traversed so far.
+    #[must_use]
+    pub fn visited_relays(&self) -> &[String] {
+        &self.visited_relays
+    }
+
+    /// Current hop count.
+    #[must_use]
+    pub fn hop_count(&self) -> usize {
+        self.visited_relays.len()
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn kani_wire_counter_strict_decimal_roundtrip() {
+        let raw_val = u64::from(kani::any::<u8>());
+        kani::assume(raw_val <= 99);
+        let c = WireCounter::new(raw_val);
+        let text = c.to_decimal_string();
+        assert_eq!(WireCounter::parse(&text), Ok(c));
+        assert!(!text.is_empty());
+        if text.len() > 1 {
+            assert_ne!(text.as_bytes()[0], b'0');
+        }
+
+        // Any two-char string starting with '0' must be rejected.
+        let second: u8 = kani::any();
+        let buf = [b'0', second];
+        if let Ok(s) = core::str::from_utf8(&buf) {
+            assert_eq!(WireCounter::parse(s), Err(ProtoError::InvalidCounter));
+        }
+        kani::cover!(raw_val == 0, "zero counter roundtrip");
+        kani::cover!(raw_val == 99, "multi-digit counter roundtrip");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_receipt_window_monotonic_and_bounded() {
+        let cap: u16 = kani::any();
+        kani::assume(cap >= 1 && cap <= 4);
+        let Ok(mut tracker) = ReceiptWindowTracker::new(cap) else {
+            return;
+        };
+
+        let mut idx = 0u8;
+        while idx < 6 {
+            let do_submit: bool = kani::any();
+            let seq: u64 = kani::any();
+            kani::assume(seq <= 8);
+            if do_submit {
+                let _ = tracker.submit(WireCounter::new(seq));
+            } else {
+                let _ = tracker.acknowledge(WireCounter::new(seq));
+            }
+            assert!(tracker.acked_through().value() <= tracker.highest_submitted().value());
+            assert!(tracker.outstanding_count() <= u64::from(cap));
+            idx += 1;
+        }
+        kani::cover!(
+            tracker.outstanding_count() == u64::from(cap),
+            "window reached exact ceiling"
+        );
+        kani::cover!(
+            tracker.acked_through().value() > 0 && tracker.outstanding_count() == 0,
+            "window drained cleanly"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use super::*;
+
+    fn sample_digest(byte: u8) -> Sha512Digest {
+        Sha512Digest::from_bytes([byte; 64])
+    }
+
+    fn base_hello() -> AgentHello {
+        AgentHello {
+            agent_id: "agent-01".to_string(),
+            tenant_id: "tenant-a".to_string(),
+            protocol_train: 1,
+            transport_bindings: vec![TransportBinding::H2GrpcV1, TransportBinding::H3MunioGrpcV1],
+            schema_versions: vec!["1.0".to_string(), "1.1".to_string()],
+            capabilities: vec!["cas.read".to_string(), "work.watch".to_string()],
+            critical_extensions: vec!["ext.core".to_string()],
+            offered_crypto_profiles: vec![
+                CryptoProfile::HybridDefenseInDepth,
+                CryptoProfile::Cnsa2_0,
+            ],
+            offered_envelope_suites: vec![
+                EnvelopeSuite::Mne3X25519MlKem768Hqc3,
+                EnvelopeSuite::Mne2X25519MlKem768,
+                EnvelopeSuite::Cnsa2MlKem1024Aes256Gcm,
+            ],
+            offered_signature_suites: vec![
+                SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+                SignatureSuite::Mns2Ed25519MlDsa65,
+                SignatureSuite::Cnsa2MlDsa87,
+                SignatureSuite::Cnsa2MlDsa87Slh256s,
+            ],
+            key_set_epoch: 5,
+            requested_limits: AgentWireLimits::normative_defaults(),
+        }
+    }
+
+    fn base_policy() -> NegotiationPolicy {
+        NegotiationPolicy {
+            session_id: "sess-01".to_string(),
+            min_protocol_train: 1,
+            max_protocol_train: 2,
+            min_key_set_epoch: 3,
+            admitted_bindings: vec![TransportBinding::H3MunioGrpcV1, TransportBinding::H2GrpcV1],
+            supported_schema_versions: vec!["1.1".to_string(), "1.0".to_string()],
+            supported_capabilities: vec!["work.watch".to_string(), "attest.tpm".to_string()],
+            supported_critical_extensions: vec!["ext.core".to_string()],
+            active_profile: CryptoProfile::HybridDefenseInDepth,
+            selected_envelope_suite: EnvelopeSuite::Mne3X25519MlKem768Hqc3,
+            selected_signature_suite: SignatureSuite::Mns3Ed25519MlDsa65Slh192s,
+            profile_exception_ref: None,
+            profile_selection_ref: None,
+            tenant_quota: AgentWireLimits::normative_defaults(),
+        }
+    }
+
+    #[test]
+    fn wire_counter_strict_decimal_and_checked_arithmetic() {
+        assert_eq!(WireCounter::ZERO.value(), 0);
+        assert_eq!(WireCounter::parse("0"), Ok(WireCounter::new(0)));
+        assert_eq!(WireCounter::new(0).to_decimal_string(), "0");
+        assert_eq!(
+            WireCounter::parse("18446744073709551615"),
+            Ok(WireCounter::new(u64::MAX))
+        );
+        assert_eq!(alloc::format!("{}", WireCounter::new(42)), "42");
+        assert_eq!(WireCounter::new(5).checked_next(), Ok(WireCounter::new(6)));
+        assert_eq!(
+            WireCounter::new(u64::MAX).checked_next(),
+            Err(ProtoError::InvalidCounter)
+        );
+        assert_eq!(
+            WireCounter::new(10).checked_add(5),
+            Ok(WireCounter::new(15))
+        );
+        assert_eq!(
+            WireCounter::new(u64::MAX).checked_add(1),
+            Err(ProtoError::InvalidCounter)
+        );
+
+        for invalid in [
+            "",
+            "00",
+            "01",
+            "+1",
+            "-1",
+            " 1",
+            "1 ",
+            "1a",
+            "18446744073709551616",
+        ] {
+            assert_eq!(WireCounter::parse(invalid), Err(ProtoError::InvalidCounter));
+        }
+    }
+
+    #[test]
+    fn session_negotiation_covers_all_crypto_profiles_and_policy_gates() {
+        let hello = base_hello();
+        let policy = base_policy();
+
+        // 1. Hybrid full-diversity (mns3 + mne3, no exception ref).
+        let neg = negotiate_agent_session(&hello, &policy);
+        assert!(neg.is_ok());
+        if let Ok(n) = neg {
+            assert_eq!(n.transport_binding, TransportBinding::H3MunioGrpcV1);
+            assert_eq!(n.assurance_label, AssuranceLabel::FullDiversity);
+            assert_eq!(n.negotiated_schema_versions, vec!["1.1", "1.0"]);
+            assert_eq!(n.negotiated_capabilities, vec!["work.watch"]);
+            assert_eq!(n.profile_exception_ref, None);
+            assert_eq!(n.validate(), Ok(()));
+        }
+
+        // 2. Hybrid full-diversity with unexpected exception ref -> rejected.
+        let mut bad_unexpected = policy.clone();
+        bad_unexpected.profile_exception_ref = Some(sample_digest(1));
+        assert_eq!(
+            negotiate_agent_session(&hello, &bad_unexpected),
+            Err(ProtoError::CryptoPolicyViolation {
+                reason: "unexpected_profile_exception_ref"
+            })
+        );
+
+        // 3. Hybrid reduced-diversity requires signed profile_exception_ref.
+        let mut reduced = policy.clone();
+        reduced.selected_envelope_suite = EnvelopeSuite::Mne2X25519MlKem768;
+        assert_eq!(
+            negotiate_agent_session(&hello, &reduced),
+            Err(ProtoError::CryptoPolicyViolation {
+                reason: "missing_profile_exception_ref"
+            })
+        );
+        reduced.profile_exception_ref = Some(sample_digest(2));
+        let neg_reduced = negotiate_agent_session(&hello, &reduced);
+        assert!(neg_reduced.is_ok());
+        if let Ok(n) = neg_reduced {
+            assert_eq!(n.assurance_label, AssuranceLabel::ReducedDiversity);
+            assert_eq!(n.profile_exception_ref, Some(sample_digest(2)));
+        }
+
+        // 4. CNSA 2.0 single-family & hash-hedged require profile_selection_ref and forbid exception_ref.
+        let mut cnsa = policy.clone();
+        cnsa.active_profile = CryptoProfile::Cnsa2_0;
+        cnsa.selected_envelope_suite = EnvelopeSuite::Cnsa2MlKem1024Aes256Gcm;
+        cnsa.selected_signature_suite = SignatureSuite::Cnsa2MlDsa87;
+        assert_eq!(
+            negotiate_agent_session(&hello, &cnsa),
+            Err(ProtoError::CryptoPolicyViolation {
+                reason: "missing_profile_selection_ref"
+            })
+        );
+        cnsa.profile_selection_ref = Some(sample_digest(3));
+        if let Ok(n) = negotiate_agent_session(&hello, &cnsa) {
+            assert_eq!(n.assurance_label, AssuranceLabel::CnsaSingleFamily);
+        }
+        cnsa.selected_signature_suite = SignatureSuite::Cnsa2MlDsa87Slh256s;
+        if let Ok(n) = negotiate_agent_session(&hello, &cnsa) {
+            assert_eq!(n.assurance_label, AssuranceLabel::CnsaHashHedged);
+        }
+        cnsa.profile_exception_ref = Some(sample_digest(4));
+        assert_eq!(
+            negotiate_agent_session(&hello, &cnsa),
+            Err(ProtoError::CryptoPolicyViolation {
+                reason: "unexpected_profile_exception_ref"
+            })
+        );
+
+        // 5. Cross-profile mixing rejected.
+        let mut mixed = policy.clone();
+        mixed.selected_signature_suite = SignatureSuite::Cnsa2MlDsa87;
+        assert_eq!(
+            negotiate_agent_session(&hello, &mixed),
+            Err(ProtoError::CryptoPolicyViolation {
+                reason: "cross_profile_suite_mixing"
+            })
+        );
+
+        // 6. Unknown critical extension, train floor, epoch floor, unoffered suite, schema mismatch.
+        let mut bad_ext = hello.clone();
+        bad_ext.critical_extensions.push("ext.future".to_string());
+        assert_eq!(
+            negotiate_agent_session(&bad_ext, &policy),
+            Err(ProtoError::UnknownCriticalExtension(
+                "ext.future".to_string()
+            ))
+        );
+
+        let mut bad_train = hello.clone();
+        bad_train.protocol_train = 0;
+        assert_eq!(
+            negotiate_agent_session(&bad_train, &policy),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "protocol_train_out_of_range"
+            })
+        );
+
+        let mut bad_epoch = hello.clone();
+        bad_epoch.key_set_epoch = 2;
+        assert_eq!(
+            negotiate_agent_session(&bad_epoch, &policy),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "key_set_epoch_below_floor"
+            })
+        );
+
+        let mut bad_schema = hello.clone();
+        bad_schema.schema_versions = vec!["9.0".to_string()];
+        assert_eq!(
+            negotiate_agent_session(&bad_schema, &policy),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "no_compatible_schema_version"
+            })
+        );
+
+        let mut no_suite = hello.clone();
+        no_suite.offered_signature_suites = vec![SignatureSuite::Mns2Ed25519MlDsa65];
+        assert_eq!(
+            negotiate_agent_session(&no_suite, &policy),
+            Err(ProtoError::CryptoPolicyViolation {
+                reason: "signature_suite_not_offered"
+            })
+        );
+
+        // 7. Clamping agent requested_limits to tenant quota (including control <= message).
+        let mut tight_quota = policy;
+        tight_quota.tenant_quota.max_message_bytes = 512 * 1024;
+        tight_quota.tenant_quota.max_control_bytes = 256 * 1024;
+        tight_quota.tenant_quota.max_concurrent_work_streams = 2;
+        let clamped = negotiate_agent_session(&hello, &tight_quota);
+        assert!(clamped.is_ok());
+        if let Ok(n) = clamped {
+            assert_eq!(n.effective_limits.max_message_bytes, 512 * 1024);
+            assert_eq!(n.effective_limits.max_control_bytes, 256 * 1024);
+            assert_eq!(n.effective_limits.max_concurrent_work_streams, 2);
+        }
+    }
+
+    #[test]
+    fn work_streams_receipt_window_and_relay_hop_guards() {
+        // WorkStreamTracker.
+        assert_eq!(
+            WorkStreamTracker::new(0),
+            Err(ProtoError::LimitExceeded {
+                limit: "max_concurrent_work_streams"
+            })
+        );
+        if let Ok(mut ws) = WorkStreamTracker::new(2) {
+            assert_eq!(ws.max_streams(), 2);
+            assert_eq!(ws.open_stream("s1"), Ok(()));
+            assert_eq!(
+                ws.open_stream("s1"),
+                Err(ProtoError::ProtocolIncompatible {
+                    reason: "duplicate_work_stream"
+                })
+            );
+            assert_eq!(ws.open_stream("s2"), Ok(()));
+            assert_eq!(ws.active_count(), 2);
+            assert_eq!(
+                ws.open_stream("s3"),
+                Err(ProtoError::LimitExceeded {
+                    limit: "max_concurrent_work_streams"
+                })
+            );
+            assert!(ws.close_stream("s1"));
+            assert!(!ws.close_stream("s1"));
+            assert_eq!(ws.open_stream("s3"), Ok(()));
+        }
+
+        // ReceiptWindowTracker.
+        assert_eq!(
+            ReceiptWindowTracker::new(0),
+            Err(ProtoError::LimitExceeded {
+                limit: "max_outstanding_receipts"
+            })
+        );
+        if let Ok(mut rw) = ReceiptWindowTracker::new(2) {
+            assert_eq!(
+                rw.submit(WireCounter::new(2)),
+                Err(ProtoError::InvalidCounter)
+            );
+            assert_eq!(rw.submit(WireCounter::new(1)), Ok(()));
+            assert_eq!(rw.submit(WireCounter::new(2)), Ok(()));
+            assert_eq!(rw.outstanding_count(), 2);
+            assert_eq!(
+                rw.submit(WireCounter::new(3)),
+                Err(ProtoError::LimitExceeded {
+                    limit: "max_outstanding_receipts"
+                })
+            );
+            assert_eq!(
+                rw.acknowledge(WireCounter::new(3)),
+                Err(ProtoError::InvalidCounter)
+            );
+            assert_eq!(rw.acknowledge(WireCounter::new(1)), Ok(()));
+            assert_eq!(
+                rw.acknowledge(WireCounter::new(0)),
+                Err(ProtoError::InvalidCounter)
+            );
+            assert_eq!(rw.outstanding_count(), 1);
+            assert_eq!(rw.submit(WireCounter::new(3)), Ok(()));
+            assert_eq!(rw.highest_submitted(), WireCounter::new(3));
+            assert_eq!(rw.acked_through(), WireCounter::new(1));
+        }
+
+        // RelayHopEnvelope.
+        assert_eq!(
+            RelayHopEnvelope::new(0),
+            Err(ProtoError::LimitExceeded {
+                limit: "max_relay_hops"
+            })
+        );
+        if let Ok(mut env) = RelayHopEnvelope::new(2) {
+            assert_eq!(env.record_hop("relay-a"), Ok(()));
+            assert_eq!(
+                env.record_hop("relay-a"),
+                Err(ProtoError::RelayLoopDetected("relay-a".to_string()))
+            );
+            assert_eq!(env.record_hop("relay-b"), Ok(()));
+            assert_eq!(env.hop_count(), 2);
+            assert_eq!(env.visited_relays(), &["relay-a", "relay-b"]);
+            assert_eq!(
+                env.record_hop("relay-c"),
+                Err(ProtoError::RelayHopLimitExceeded { hops: 3, limit: 2 })
+            );
+        }
+    }
+
+    #[test]
+    fn session_validation_and_boundary_error_paths() {
+        let hello = base_hello();
+        let policy = base_policy();
+        let oversized = "k".repeat(MAX_FIELD_STRING_BYTES + 1);
+
+        // AgentHello::validate error paths.
+        let mut h = hello.clone();
+        h.agent_id.clear();
+        assert_eq!(
+            h.validate(),
+            Err(ProtoError::MissingRequiredField { field: "agent_id" })
+        );
+        h.agent_id = oversized.clone();
+        assert_eq!(
+            h.validate(),
+            Err(ProtoError::LimitExceeded { limit: "agent_id" })
+        );
+        h = hello.clone();
+        h.transport_bindings.clear();
+        assert_eq!(
+            h.validate(),
+            Err(ProtoError::MissingRequiredField {
+                field: "transport_bindings"
+            })
+        );
+        h = hello.clone();
+        h.schema_versions.clear();
+        assert_eq!(
+            h.validate(),
+            Err(ProtoError::MissingRequiredField {
+                field: "schema_versions"
+            })
+        );
+        h = hello.clone();
+        h.offered_crypto_profiles.clear();
+        assert_eq!(
+            h.validate(),
+            Err(ProtoError::MissingRequiredField {
+                field: "offered_crypto_profiles"
+            })
+        );
+        h = hello.clone();
+        h.offered_envelope_suites.clear();
+        assert_eq!(
+            h.validate(),
+            Err(ProtoError::MissingRequiredField {
+                field: "offered_envelope_suites"
+            })
+        );
+        h = hello.clone();
+        h.offered_signature_suites.clear();
+        assert_eq!(
+            h.validate(),
+            Err(ProtoError::MissingRequiredField {
+                field: "offered_signature_suites"
+            })
+        );
+        h = hello.clone();
+        h.critical_extensions = (0..=MAX_CRITICAL_EXTENSIONS)
+            .map(|i| alloc::format!("e{i}"))
+            .collect();
+        assert_eq!(
+            h.validate(),
+            Err(ProtoError::LimitExceeded {
+                limit: "critical_extensions"
+            })
+        );
+        h = hello.clone();
+        h.capabilities = vec![String::new()];
+        assert_eq!(
+            h.validate(),
+            Err(ProtoError::MissingRequiredField {
+                field: "capabilities"
+            })
+        );
+
+        // NegotiationPolicy::validate_and_derive_assurance error paths.
+        let mut p = policy.clone();
+        p.min_protocol_train = 5;
+        p.max_protocol_train = 2;
+        assert_eq!(
+            p.validate_and_derive_assurance(),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "inverted_protocol_train_range"
+            })
+        );
+        p = policy.clone();
+        p.admitted_bindings.clear();
+        assert_eq!(
+            p.validate_and_derive_assurance(),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "no_admitted_transport_bindings"
+            })
+        );
+        p = policy.clone();
+        p.supported_schema_versions.clear();
+        assert_eq!(
+            p.validate_and_derive_assurance(),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "no_supported_schema_versions"
+            })
+        );
+
+        // AgentNegotiation::validate error paths.
+        if let Ok(base_neg) = negotiate_agent_session(&hello, &policy) {
+            let mut n = base_neg.clone();
+            n.negotiated_schema_versions.clear();
+            assert_eq!(
+                n.validate(),
+                Err(ProtoError::ProtocolIncompatible {
+                    reason: "empty_negotiated_schemas"
+                })
+            );
+            let mut bad_label = base_neg;
+            bad_label.assurance_label = AssuranceLabel::ReducedDiversity;
+            assert_eq!(
+                bad_label.validate(),
+                Err(ProtoError::CryptoPolicyViolation {
+                    reason: "assurance_label_mismatch"
+                })
+            );
+        }
+
+        // Reduced diversity via signature suite (mns2 + mne3) and CNSA cross-profile mixing.
+        assert_eq!(
+            derive_and_validate_crypto_assurance(
+                CryptoProfile::HybridDefenseInDepth,
+                EnvelopeSuite::Mne3X25519MlKem768Hqc3,
+                SignatureSuite::Mns2Ed25519MlDsa65,
+                Some(&sample_digest(9)),
+                None,
+            ),
+            Ok(AssuranceLabel::ReducedDiversity)
+        );
+        assert_eq!(
+            derive_and_validate_crypto_assurance(
+                CryptoProfile::Cnsa2_0,
+                EnvelopeSuite::Mne3X25519MlKem768Hqc3,
+                SignatureSuite::Cnsa2MlDsa87,
+                None,
+                Some(&sample_digest(9)),
+            ),
+            Err(ProtoError::CryptoPolicyViolation {
+                reason: "cross_profile_suite_mixing"
+            })
+        );
+
+        // negotiate_agent_session: train above max, profile_not_offered, envelope_suite_not_offered.
+        let mut h_hi = hello.clone();
+        h_hi.protocol_train = 99;
+        assert_eq!(
+            negotiate_agent_session(&h_hi, &policy),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "protocol_train_out_of_range"
+            })
+        );
+        let mut h_no_prof = hello.clone();
+        h_no_prof.offered_crypto_profiles = vec![CryptoProfile::Cnsa2_0];
+        assert_eq!(
+            negotiate_agent_session(&h_no_prof, &policy),
+            Err(ProtoError::CryptoPolicyViolation {
+                reason: "profile_not_offered"
+            })
+        );
+        let mut h_no_env = hello.clone();
+        h_no_env.offered_envelope_suites = vec![EnvelopeSuite::Mne2X25519MlKem768];
+        assert_eq!(
+            negotiate_agent_session(&h_no_env, &policy),
+            Err(ProtoError::CryptoPolicyViolation {
+                reason: "envelope_suite_not_offered"
+            })
+        );
+
+        // Tracker upper bounds & idempotent acknowledge.
+        assert_eq!(
+            WorkStreamTracker::new(crate::limits::HARD_MAX_CONCURRENT_WORK_STREAMS + 1),
+            Err(ProtoError::LimitExceeded {
+                limit: "max_concurrent_work_streams"
+            })
+        );
+        assert_eq!(
+            ReceiptWindowTracker::new(crate::limits::HARD_MAX_OUTSTANDING_RECEIPTS + 1),
+            Err(ProtoError::LimitExceeded {
+                limit: "max_outstanding_receipts"
+            })
+        );
+        if let Ok(mut rw) = ReceiptWindowTracker::new(2) {
+            assert_eq!(rw.submit(WireCounter::new(1)), Ok(()));
+            assert_eq!(rw.acknowledge(WireCounter::new(1)), Ok(()));
+            // Idempotent re-acknowledge accepted.
+            assert_eq!(rw.acknowledge(WireCounter::new(1)), Ok(()));
+        }
+        assert_eq!(
+            RelayHopEnvelope::new(crate::limits::HARD_MAX_RELAY_HOPS + 1),
+            Err(ProtoError::LimitExceeded {
+                limit: "max_relay_hops"
+            })
+        );
+        if let Ok(mut env) = RelayHopEnvelope::new(2) {
+            assert_eq!(
+                env.record_hop(""),
+                Err(ProtoError::MissingRequiredField { field: "relay_id" })
+            );
+            assert_eq!(
+                env.record_hop(&oversized),
+                Err(ProtoError::LimitExceeded { limit: "relay_id" })
+            );
+        }
+    }
+
+    #[test]
+    fn negotiation_exact_boundaries_succeed() {
+        let mut hello = base_hello();
+        let mut policy = base_policy();
+        let exts: Vec<String> = (0..MAX_CRITICAL_EXTENSIONS)
+            .map(|i| alloc::format!("ext-{i}"))
+            .collect();
+        hello.critical_extensions = exts.clone();
+        policy.supported_critical_extensions = exts;
+        policy.min_protocol_train = 1;
+        policy.max_protocol_train = 1;
+        hello.protocol_train = 1;
+        policy.min_key_set_epoch = 42;
+        hello.key_set_epoch = 42;
+        policy.session_id = "s".repeat(MAX_FIELD_STRING_BYTES);
+
+        let neg = negotiate_agent_session(&hello, &policy);
+        assert!(neg.is_ok());
+        if let Ok(n) = neg {
+            assert_eq!(n.protocol_train, 1);
+            assert_eq!(n.key_set_epoch, 42);
+            assert_eq!(n.session_id.len(), MAX_FIELD_STRING_BYTES);
+        }
+    }
+}

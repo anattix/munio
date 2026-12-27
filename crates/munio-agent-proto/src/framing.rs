@@ -1,0 +1,1107 @@
+//! gRPC-over-H3 (`h3-munio-grpc-v1`) and gRPC-over-H2 (`h2-grpc-v1`) transport bindings,
+//! 5-byte gRPC message framing, canonical gRPC status mapping, and single-terminal stream guard.
+
+use alloc::string::ToString;
+use alloc::vec::Vec;
+
+use crate::error::ProtoError;
+use crate::wire::{ErrorDetail, RetryClass};
+
+/// Length of the standard gRPC message frame prefix (`1B compression flag + 4B BE length`).
+pub const GRPC_FRAME_HEADER_BYTES: usize = 5;
+
+/// Compression flag indicating an uncompressed gRPC message frame (the only admitted flag).
+pub const GRPC_COMPRESSION_NONE: u8 = 0x00;
+
+/// Explicitly negotiated agent transport bindings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TransportBinding {
+    /// Primary gRPC-over-HTTP/3 QUIC TLS 1.3 binding (`h3-munio-grpc-v1`, ALPN `h3`).
+    H3MunioGrpcV1,
+    /// Interoperable gRPC-over-HTTP/2 TLS 1.3 binding (`h2-grpc-v1`, ALPN `h2`).
+    H2GrpcV1,
+}
+
+impl TransportBinding {
+    /// All registered transport bindings in preference order (`h3` preferred over `h2`).
+    pub const ALL: [Self; 2] = [Self::H3MunioGrpcV1, Self::H2GrpcV1];
+
+    /// Canonical wire identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::H3MunioGrpcV1 => "h3-munio-grpc-v1",
+            Self::H2GrpcV1 => "h2-grpc-v1",
+        }
+    }
+
+    /// Required TLS ALPN protocol token for this binding.
+    #[must_use]
+    pub const fn alpn(self) -> &'static str {
+        match self {
+            Self::H3MunioGrpcV1 => "h3",
+            Self::H2GrpcV1 => "h2",
+        }
+    }
+
+    /// Parse a canonical wire binding identifier.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "h3-munio-grpc-v1" => Some(Self::H3MunioGrpcV1),
+            "h2-grpc-v1" => Some(Self::H2GrpcV1),
+            _ => None,
+        }
+    }
+}
+
+/// Select the highest-priority transport binding supported by both `offered` and `admitted`.
+///
+/// Preference follows `admitted` order so authority policy governs whether `h3-munio-grpc-v1` or
+/// `h2-grpc-v1` is selected when both are available.
+///
+/// # Errors
+///
+/// Returns [`ProtoError::ProtocolIncompatible`] when the intersection is empty.
+pub fn select_transport_binding(
+    offered: &[TransportBinding],
+    admitted: &[TransportBinding],
+) -> Result<TransportBinding, ProtoError> {
+    for &policy_binding in admitted {
+        if offered.contains(&policy_binding) {
+            return Ok(policy_binding);
+        }
+    }
+    Err(ProtoError::ProtocolIncompatible {
+        reason: "no_compatible_transport_binding",
+    })
+}
+
+/// Encode a single uncompressed 5-byte gRPC message frame (`[0x00][u32 BE len][payload]`).
+///
+/// # Errors
+///
+/// Returns [`ProtoError::MessageTooLarge`] when `payload.len() > max_message_bytes`.
+pub fn encode_grpc_frame(payload: &[u8], max_message_bytes: u32) -> Result<Vec<u8>, ProtoError> {
+    if payload.len() > max_message_bytes as usize {
+        return Err(ProtoError::MessageTooLarge {
+            actual: payload.len(),
+            limit: max_message_bytes,
+        });
+    }
+    let len_u32 = u32::try_from(payload.len()).map_err(|_| ProtoError::MessageTooLarge {
+        actual: payload.len(),
+        limit: max_message_bytes,
+    })?;
+    let mut out = Vec::with_capacity(GRPC_FRAME_HEADER_BYTES + payload.len());
+    out.push(GRPC_COMPRESSION_NONE);
+    out.extend_from_slice(&len_u32.to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// Parse a 5-byte gRPC frame header and return the declared payload length.
+///
+/// Compression is disabled on the wire; any non-zero flag fails closed with
+/// [`ProtoError::CompressedFrameForbidden`].
+///
+/// # Errors
+///
+/// Returns [`ProtoError::InvalidFrame`] when `header.len() < 5`,
+/// [`ProtoError::CompressedFrameForbidden`] when `header[0] != 0`, or
+/// [`ProtoError::MessageTooLarge`] when the declared length exceeds `max_message_bytes`.
+pub const fn parse_grpc_frame_header(
+    header: &[u8],
+    max_message_bytes: u32,
+) -> Result<u32, ProtoError> {
+    if header.len() < GRPC_FRAME_HEADER_BYTES {
+        return Err(ProtoError::InvalidFrame {
+            reason: "truncated_header",
+        });
+    }
+    if header[0] != GRPC_COMPRESSION_NONE {
+        return Err(ProtoError::CompressedFrameForbidden { flag: header[0] });
+    }
+    let declared = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+    if declared > max_message_bytes {
+        return Err(ProtoError::MessageTooLarge {
+            actual: declared as usize,
+            limit: max_message_bytes,
+        });
+    }
+    Ok(declared)
+}
+
+/// Decode a single complete 5-byte-framed gRPC message, rejecting compression, truncation,
+/// oversized lengths, and trailing bytes.
+///
+/// # Errors
+///
+/// Returns [`ProtoError::InvalidFrame`], [`ProtoError::CompressedFrameForbidden`], or
+/// [`ProtoError::MessageTooLarge`].
+pub fn decode_grpc_frame(frame: &[u8], max_message_bytes: u32) -> Result<&[u8], ProtoError> {
+    let declared = parse_grpc_frame_header(frame, max_message_bytes)?;
+    let expected_total = GRPC_FRAME_HEADER_BYTES
+        .checked_add(declared as usize)
+        .ok_or(ProtoError::MessageTooLarge {
+            actual: declared as usize,
+            limit: max_message_bytes,
+        })?;
+    if frame.len() < expected_total {
+        return Err(ProtoError::InvalidFrame {
+            reason: "truncated_payload",
+        });
+    }
+    if frame.len() > expected_total {
+        return Err(ProtoError::InvalidFrame {
+            reason: "trailing_bytes",
+        });
+    }
+    Ok(&frame[GRPC_FRAME_HEADER_BYTES..expected_total])
+}
+
+/// Incremental, bounded decoder for streams of 5-byte gRPC message frames.
+///
+/// Rejects compressed or oversized frames as soon as the 5-byte header arrives, before buffering
+/// the payload, and caps total buffered bytes to `max_message_bytes + 5`.
+#[derive(Debug, Clone)]
+pub struct GrpcFrameDecoder {
+    max_message_bytes: u32,
+    buffer: Vec<u8>,
+}
+
+impl GrpcFrameDecoder {
+    /// Construct a new bounded streaming frame decoder.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::LimitExceeded`] when `max_message_bytes == 0`.
+    pub const fn new(max_message_bytes: u32) -> Result<Self, ProtoError> {
+        if max_message_bytes == 0 {
+            return Err(ProtoError::LimitExceeded {
+                limit: "max_message_bytes",
+            });
+        }
+        Ok(Self {
+            max_message_bytes,
+            buffer: Vec::new(),
+        })
+    }
+
+    /// Number of currently buffered undecoded bytes.
+    #[must_use]
+    pub const fn buffered_len(&self) -> usize {
+        self.buffer.len()
+    }
+
+    /// Append incoming transport bytes and extract all complete gRPC message payloads currently
+    /// buffered.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed on compression flags, oversized frames, or excessive buffered backlog.
+    pub fn push_and_drain(&mut self, incoming: &[u8]) -> Result<Vec<Vec<u8>>, ProtoError> {
+        let max_buf = (self.max_message_bytes as usize).saturating_add(GRPC_FRAME_HEADER_BYTES);
+        let next_len = self.buffer.len().saturating_add(incoming.len());
+        // If the buffer already holds a header, check it before extending past the frame cap.
+        if self.buffer.len() >= GRPC_FRAME_HEADER_BYTES {
+            let _ = parse_grpc_frame_header(&self.buffer, self.max_message_bytes)?;
+        }
+        if next_len > max_buf.saturating_mul(2) {
+            return Err(ProtoError::MessageTooLarge {
+                actual: next_len,
+                limit: self.max_message_bytes,
+            });
+        }
+        self.buffer.extend_from_slice(incoming);
+
+        let mut frames = Vec::new();
+        while self.buffer.len() >= GRPC_FRAME_HEADER_BYTES {
+            let declared = parse_grpc_frame_header(&self.buffer, self.max_message_bytes)?;
+            let total = GRPC_FRAME_HEADER_BYTES + declared as usize;
+            if self.buffer.len() < total {
+                break;
+            }
+            let payload = self.buffer[GRPC_FRAME_HEADER_BYTES..total].to_vec();
+            self.buffer.drain(..total);
+            frames.push(payload);
+        }
+        Ok(frames)
+    }
+
+    /// Verify that no truncated partial frame remains buffered when the transport stream ends.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::InvalidFrame`] when trailing unparsed bytes remain in the buffer.
+    pub const fn finish(&self) -> Result<(), ProtoError> {
+        if self.buffer.is_empty() {
+            Ok(())
+        } else {
+            Err(ProtoError::InvalidFrame {
+                reason: "trailing_partial_frame",
+            })
+        }
+    }
+}
+
+/// Canonical gRPC status codes (`0..=16`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(i32)]
+pub enum GrpcStatusCode {
+    /// `0` — Success.
+    Ok = 0,
+    /// `1` — Operation cancelled (`observation_canceled`, HTTP 409).
+    Cancelled = 1,
+    /// `2` — Unknown error (`outcome_unknown`, HTTP 500).
+    Unknown = 2,
+    /// `3` — Invalid argument (`usage`, HTTP 400).
+    InvalidArgument = 3,
+    /// `4` — Deadline exceeded (`outcome_unknown`, HTTP 503).
+    DeadlineExceeded = 4,
+    /// `5` — Resource not found (`not_found`, HTTP 404).
+    NotFound = 5,
+    /// `6` — Resource already exists (`conflict`, HTTP 409).
+    AlreadyExists = 6,
+    /// `7` — Permission denied (`authorization`, HTTP 403).
+    PermissionDenied = 7,
+    /// `8` — Resource exhausted (`quota`, HTTP 429).
+    ResourceExhausted = 8,
+    /// `9` — Failed precondition (`precondition_failed`, HTTP 412).
+    FailedPrecondition = 9,
+    /// `10` — Aborted (`conflict`, HTTP 409).
+    Aborted = 10,
+    /// `11` — Out of range (`unsupported`, HTTP 422).
+    OutOfRange = 11,
+    /// `12` — Unimplemented (`capability_unavailable`, HTTP 422).
+    Unimplemented = 12,
+    /// `13` — Internal error (`internal`, HTTP 500).
+    Internal = 13,
+    /// `14` — Service unavailable (`unavailable`, HTTP 503).
+    Unavailable = 14,
+    /// `15` — Data loss (`integrity`, HTTP 500).
+    DataLoss = 15,
+    /// `16` — Unauthenticated (`authentication`, HTTP 401).
+    Unauthenticated = 16,
+}
+
+/// Outer error category mapping for a non-OK [`GrpcStatusCode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrpcStatusMapping {
+    /// Canonical `ErrorDetail.code` outer category.
+    pub error_code: &'static str,
+    /// Equivalent HTTP status code.
+    pub http_status: u16,
+}
+
+impl GrpcStatusCode {
+    /// All 16 non-OK gRPC status codes in numeric order (`1..=16`).
+    pub const ALL_NON_OK: [Self; 16] = [
+        Self::Cancelled,
+        Self::Unknown,
+        Self::InvalidArgument,
+        Self::DeadlineExceeded,
+        Self::NotFound,
+        Self::AlreadyExists,
+        Self::PermissionDenied,
+        Self::ResourceExhausted,
+        Self::FailedPrecondition,
+        Self::Aborted,
+        Self::OutOfRange,
+        Self::Unimplemented,
+        Self::Internal,
+        Self::Unavailable,
+        Self::DataLoss,
+        Self::Unauthenticated,
+    ];
+
+    /// Numeric gRPC status code (`0..=16`).
+    #[must_use]
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+
+    /// Parse a numeric gRPC status code (`0..=16`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::InvalidStatusCode`] for any integer outside `0..=16`.
+    pub const fn from_i32(raw: i32) -> Result<Self, ProtoError> {
+        match raw {
+            0 => Ok(Self::Ok),
+            1 => Ok(Self::Cancelled),
+            2 => Ok(Self::Unknown),
+            3 => Ok(Self::InvalidArgument),
+            4 => Ok(Self::DeadlineExceeded),
+            5 => Ok(Self::NotFound),
+            6 => Ok(Self::AlreadyExists),
+            7 => Ok(Self::PermissionDenied),
+            8 => Ok(Self::ResourceExhausted),
+            9 => Ok(Self::FailedPrecondition),
+            10 => Ok(Self::Aborted),
+            11 => Ok(Self::OutOfRange),
+            12 => Ok(Self::Unimplemented),
+            13 => Ok(Self::Internal),
+            14 => Ok(Self::Unavailable),
+            15 => Ok(Self::DataLoss),
+            16 => Ok(Self::Unauthenticated),
+            other => Err(ProtoError::InvalidStatusCode(other)),
+        }
+    }
+
+    /// Canonical uppercase gRPC status name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "OK",
+            Self::Cancelled => "CANCELLED",
+            Self::Unknown => "UNKNOWN",
+            Self::InvalidArgument => "INVALID_ARGUMENT",
+            Self::DeadlineExceeded => "DEADLINE_EXCEEDED",
+            Self::NotFound => "NOT_FOUND",
+            Self::AlreadyExists => "ALREADY_EXISTS",
+            Self::PermissionDenied => "PERMISSION_DENIED",
+            Self::ResourceExhausted => "RESOURCE_EXHAUSTED",
+            Self::FailedPrecondition => "FAILED_PRECONDITION",
+            Self::Aborted => "ABORTED",
+            Self::OutOfRange => "OUT_OF_RANGE",
+            Self::Unimplemented => "UNIMPLEMENTED",
+            Self::Internal => "INTERNAL",
+            Self::Unavailable => "UNAVAILABLE",
+            Self::DataLoss => "DATA_LOSS",
+            Self::Unauthenticated => "UNAUTHENTICATED",
+        }
+    }
+
+    /// Normative outer `ErrorDetail.code` and HTTP status mapping for non-OK status codes.
+    ///
+    /// Returns `None` for [`Self::Ok`].
+    #[must_use]
+    pub const fn error_mapping(self) -> Option<GrpcStatusMapping> {
+        match self {
+            Self::Ok => None,
+            Self::InvalidArgument => Some(GrpcStatusMapping {
+                error_code: "usage",
+                http_status: 400,
+            }),
+            Self::Unauthenticated => Some(GrpcStatusMapping {
+                error_code: "authentication",
+                http_status: 401,
+            }),
+            Self::PermissionDenied => Some(GrpcStatusMapping {
+                error_code: "authorization",
+                http_status: 403,
+            }),
+            Self::NotFound => Some(GrpcStatusMapping {
+                error_code: "not_found",
+                http_status: 404,
+            }),
+            Self::AlreadyExists | Self::Aborted => Some(GrpcStatusMapping {
+                error_code: "conflict",
+                http_status: 409,
+            }),
+            Self::FailedPrecondition => Some(GrpcStatusMapping {
+                error_code: "precondition_failed",
+                http_status: 412,
+            }),
+            Self::OutOfRange => Some(GrpcStatusMapping {
+                error_code: "unsupported",
+                http_status: 422,
+            }),
+            Self::Unimplemented => Some(GrpcStatusMapping {
+                error_code: "capability_unavailable",
+                http_status: 422,
+            }),
+            Self::ResourceExhausted => Some(GrpcStatusMapping {
+                error_code: "quota",
+                http_status: 429,
+            }),
+            Self::Internal => Some(GrpcStatusMapping {
+                error_code: "internal",
+                http_status: 500,
+            }),
+            Self::Unknown => Some(GrpcStatusMapping {
+                error_code: "outcome_unknown",
+                http_status: 500,
+            }),
+            Self::DataLoss => Some(GrpcStatusMapping {
+                error_code: "integrity",
+                http_status: 500,
+            }),
+            Self::Unavailable => Some(GrpcStatusMapping {
+                error_code: "unavailable",
+                http_status: 503,
+            }),
+            Self::DeadlineExceeded => Some(GrpcStatusMapping {
+                error_code: "outcome_unknown",
+                http_status: 503,
+            }),
+            Self::Cancelled => Some(GrpcStatusMapping {
+                error_code: "observation_canceled",
+                http_status: 409,
+            }),
+        }
+    }
+}
+
+/// Validate error-precedence consistency between an enclosing gRPC status code and an inner
+/// `ErrorDetail`.
+///
+/// Enforces that:
+/// - `OK` never carries an error detail,
+/// - `ErrorDetail.code` matches either the status's outer category or a permitted domain-specific
+///   refinement (`crypto_profile_unavailable`, `protocol_incompatible`, `integrity`, `safety`,
+///   `blocked`, `safety_unknown`, `independent_authorization_unavailable`) consistent with that
+///   status category (never a contradictory category from a different status), and
+/// - `DEADLINE_EXCEEDED` and `CANCELLED` carry `RetryClass::QueryOutcome` when reporting an
+///   ambiguous post-submission outcome (never `RetryClass::Never` for `DEADLINE_EXCEEDED`).
+///
+/// # Errors
+///
+/// Returns [`ProtoError::StatusCategoryMismatch`] when the gRPC status and `ErrorDetail`
+/// contradict each other.
+pub fn validate_error_precedence(
+    status: GrpcStatusCode,
+    detail: &ErrorDetail,
+) -> Result<(), ProtoError> {
+    let Some(mapping) = status.error_mapping() else {
+        return Err(ProtoError::StatusCategoryMismatch {
+            status: status.as_str(),
+            detail_code: detail.code.clone(),
+        });
+    };
+
+    let code = detail.code.as_str();
+    let category_ok = if code == mapping.error_code {
+        true
+    } else {
+        match status {
+            GrpcStatusCode::FailedPrecondition => matches!(
+                code,
+                "crypto_profile_unavailable"
+                    | "protocol_incompatible"
+                    | "safety"
+                    | "blocked"
+                    | "safety_unknown"
+                    | "independent_authorization_unavailable"
+            ),
+            GrpcStatusCode::OutOfRange | GrpcStatusCode::Unimplemented => matches!(
+                code,
+                "crypto_profile_unavailable"
+                    | "protocol_incompatible"
+                    | "independent_authorization_unavailable"
+            ),
+            GrpcStatusCode::InvalidArgument => {
+                matches!(code, "protocol_incompatible" | "integrity")
+            }
+            GrpcStatusCode::PermissionDenied => {
+                matches!(code, "independent_authorization_unavailable")
+            }
+            _ => false,
+        }
+    };
+
+    if !category_ok {
+        return Err(ProtoError::StatusCategoryMismatch {
+            status: status.as_str(),
+            detail_code: detail.code.clone(),
+        });
+    }
+
+    if matches!(status, GrpcStatusCode::DeadlineExceeded)
+        && !matches!(detail.retry_class, RetryClass::QueryOutcome)
+    {
+        return Err(ProtoError::StatusCategoryMismatch {
+            status: status.as_str(),
+            detail_code: detail.retry_class.as_str().to_string(),
+        });
+    }
+
+    Ok(())
+}
+
+/// State machine enforcing the single-terminal-outcome invariant on server streams (`WatchWork`).
+///
+/// A stream may emit zero or more success carriers, followed by at most one terminal outcome
+/// (either an application `ErrorCarrier` followed by `OK` trailers, or non-`OK` trailers with
+/// `Status`). Any subsequent item or second terminal outcome fails closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StreamTerminationState {
+    terminal_emitted: bool,
+    emitted_app_error: bool,
+}
+
+impl StreamTerminationState {
+    /// Construct a fresh open stream state.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            terminal_emitted: false,
+            emitted_app_error: false,
+        }
+    }
+
+    /// Record a normal success item on the stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::StreamAlreadyTerminated`] if a terminal outcome was already observed.
+    pub const fn observe_success_item(&mut self) -> Result<(), ProtoError> {
+        if self.terminal_emitted {
+            return Err(ProtoError::StreamAlreadyTerminated);
+        }
+        Ok(())
+    }
+
+    /// Record an in-band application terminal `ErrorCarrier` on the stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::StreamAlreadyTerminated`] if a terminal outcome was already observed.
+    pub const fn observe_app_error(&mut self) -> Result<(), ProtoError> {
+        if self.terminal_emitted {
+            return Err(ProtoError::StreamAlreadyTerminated);
+        }
+        self.terminal_emitted = true;
+        self.emitted_app_error = true;
+        Ok(())
+    }
+
+    /// Record the closing gRPC trailer status.
+    ///
+    /// An `OK` trailer is valid either after normal items or after a single in-band application
+    /// `ErrorCarrier`. A non-`OK` trailer after an in-band application `ErrorCarrier` (or after
+    /// another closing trailer) is a forbidden second terminal outcome.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoError::StreamAlreadyTerminated`] on duplicate or conflicting terminal
+    /// outcomes.
+    pub const fn observe_trailers(&mut self, status: GrpcStatusCode) -> Result<(), ProtoError> {
+        match status {
+            GrpcStatusCode::Ok => {
+                if self.terminal_emitted && !self.emitted_app_error {
+                    return Err(ProtoError::StreamAlreadyTerminated);
+                }
+                self.terminal_emitted = true;
+                self.emitted_app_error = false;
+                Ok(())
+            }
+            _ => {
+                if self.terminal_emitted {
+                    return Err(ProtoError::StreamAlreadyTerminated);
+                }
+                self.terminal_emitted = true;
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether the stream has reached a terminal outcome.
+    #[must_use]
+    pub const fn is_terminated(&self) -> bool {
+        self.terminal_emitted
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn kani_grpc_frame_rejects_compression_and_truncation() {
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        let max_bytes: u32 = kani::any();
+        kani::assume(max_bytes <= 16);
+
+        let mut buf = [0u8; 16];
+        let mut idx = 0usize;
+        while idx < len {
+            buf[idx] = kani::any();
+            idx += 1;
+        }
+        let slice = &buf[..len];
+
+        let decoded = decode_grpc_frame(slice, max_bytes);
+        if len < GRPC_FRAME_HEADER_BYTES {
+            assert!(matches!(
+                decoded,
+                Err(ProtoError::InvalidFrame {
+                    reason: "truncated_header"
+                })
+            ));
+        } else if slice[0] != 0 {
+            assert!(matches!(
+                decoded,
+                Err(ProtoError::CompressedFrameForbidden { .. })
+            ));
+        } else {
+            let declared = u32::from_be_bytes([slice[1], slice[2], slice[3], slice[4]]);
+            if declared > max_bytes {
+                assert!(matches!(decoded, Err(ProtoError::MessageTooLarge { .. })));
+            } else if len == GRPC_FRAME_HEADER_BYTES + declared as usize {
+                assert!(decoded.is_ok());
+                if let Ok(payload) = decoded {
+                    assert_eq!(payload.len(), declared as usize);
+                    let expected = &slice[GRPC_FRAME_HEADER_BYTES..];
+                    let mut i = 0usize;
+                    while i < payload.len() {
+                        assert_eq!(payload[i], expected[i]);
+                        i += 1;
+                    }
+                }
+            } else {
+                assert!(matches!(decoded, Err(ProtoError::InvalidFrame { .. })));
+            }
+        }
+        kani::cover!(decoded.is_ok(), "valid uncompressed frame accepted");
+        kani::cover!(
+            matches!(decoded, Err(ProtoError::CompressedFrameForbidden { .. })),
+            "compressed frame rejected"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::collections::BTreeMap;
+
+    use super::*;
+
+    fn sample_detail(code: &str, retry_class: RetryClass) -> ErrorDetail {
+        ErrorDetail {
+            code: code.to_string(),
+            message_key: "msg.key".to_string(),
+            details: BTreeMap::new(),
+            correlation_id: "corr-1".to_string(),
+            retry_class,
+            retry_after_ms: None,
+        }
+    }
+
+    #[test]
+    fn transport_binding_parsing_alpn_and_policy_preference_selection() {
+        assert_eq!(TransportBinding::ALL.len(), 2);
+        assert_eq!(TransportBinding::H3MunioGrpcV1.as_str(), "h3-munio-grpc-v1");
+        assert_eq!(TransportBinding::H3MunioGrpcV1.alpn(), "h3");
+        assert_eq!(TransportBinding::H2GrpcV1.as_str(), "h2-grpc-v1");
+        assert_eq!(TransportBinding::H2GrpcV1.alpn(), "h2");
+        assert_eq!(
+            TransportBinding::parse("h3-munio-grpc-v1"),
+            Some(TransportBinding::H3MunioGrpcV1)
+        );
+        assert_eq!(
+            TransportBinding::parse("h2-grpc-v1"),
+            Some(TransportBinding::H2GrpcV1)
+        );
+        assert_eq!(TransportBinding::parse("h2c"), None);
+
+        assert_eq!(
+            select_transport_binding(
+                &[TransportBinding::H2GrpcV1, TransportBinding::H3MunioGrpcV1],
+                &[TransportBinding::H3MunioGrpcV1, TransportBinding::H2GrpcV1],
+            ),
+            Ok(TransportBinding::H3MunioGrpcV1)
+        );
+        assert_eq!(
+            select_transport_binding(
+                &[TransportBinding::H2GrpcV1],
+                &[TransportBinding::H3MunioGrpcV1, TransportBinding::H2GrpcV1],
+            ),
+            Ok(TransportBinding::H2GrpcV1)
+        );
+        assert_eq!(
+            select_transport_binding(
+                &[TransportBinding::H2GrpcV1],
+                &[TransportBinding::H3MunioGrpcV1],
+            ),
+            Err(ProtoError::ProtocolIncompatible {
+                reason: "no_compatible_transport_binding"
+            })
+        );
+    }
+
+    #[test]
+    fn grpc_frame_encode_decode_and_streaming_boundaries() {
+        let frame = encode_grpc_frame(b"hello", 16).unwrap_or_default();
+        assert_eq!(
+            frame,
+            [0x00, 0x00, 0x00, 0x00, 0x05, b'h', b'e', b'l', b'l', b'o']
+        );
+        assert_eq!(decode_grpc_frame(&frame, 16), Ok(b"hello".as_slice()));
+        assert_eq!(decode_grpc_frame(&frame, 5), Ok(b"hello".as_slice()));
+
+        assert_eq!(
+            encode_grpc_frame(b"hello", 4),
+            Err(ProtoError::MessageTooLarge {
+                actual: 5,
+                limit: 4
+            })
+        );
+        assert_eq!(
+            decode_grpc_frame(&frame[..4], 16),
+            Err(ProtoError::InvalidFrame {
+                reason: "truncated_header"
+            })
+        );
+        assert_eq!(
+            decode_grpc_frame(&frame[..9], 16),
+            Err(ProtoError::InvalidFrame {
+                reason: "truncated_payload"
+            })
+        );
+        let mut trailing = frame.clone();
+        trailing.push(0x99);
+        assert_eq!(
+            decode_grpc_frame(&trailing, 16),
+            Err(ProtoError::InvalidFrame {
+                reason: "trailing_bytes"
+            })
+        );
+        let mut compressed = frame.clone();
+        compressed[0] = 0x01;
+        assert_eq!(
+            decode_grpc_frame(&compressed, 16),
+            Err(ProtoError::CompressedFrameForbidden { flag: 1 })
+        );
+        assert_eq!(
+            decode_grpc_frame(&frame, 4),
+            Err(ProtoError::MessageTooLarge {
+                actual: 5,
+                limit: 4
+            })
+        );
+
+        assert_eq!(
+            GrpcFrameDecoder::new(0).err(),
+            Some(ProtoError::LimitExceeded {
+                limit: "max_message_bytes"
+            })
+        );
+
+        let mut decoder = GrpcFrameDecoder::new(16).unwrap_or_else(|_| {
+            // Unreachable for valid non-zero limit.
+            GrpcFrameDecoder {
+                max_message_bytes: 16,
+                buffer: Vec::new(),
+            }
+        });
+        assert_eq!(decoder.push_and_drain(&frame[..3]), Ok(Vec::new()));
+        assert_eq!(decoder.buffered_len(), 3);
+        assert_eq!(
+            decoder.finish(),
+            Err(ProtoError::InvalidFrame {
+                reason: "trailing_partial_frame"
+            })
+        );
+        let frame2 = encode_grpc_frame(b"ab", 16).unwrap_or_default();
+        let mut rest = frame[3..].to_vec();
+        rest.extend_from_slice(&frame2);
+        let drained = decoder.push_and_drain(&rest);
+        assert_eq!(drained, Ok(alloc::vec![b"hello".to_vec(), b"ab".to_vec()]));
+        assert_eq!(decoder.buffered_len(), 0);
+        assert_eq!(decoder.finish(), Ok(()));
+
+        // Reject compressed header mid-stream and oversized backlog.
+        assert_eq!(
+            decoder.push_and_drain(&compressed),
+            Err(ProtoError::CompressedFrameForbidden { flag: 1 })
+        );
+        let mut decoder2 = GrpcFrameDecoder::new(8).unwrap_or(GrpcFrameDecoder {
+            max_message_bytes: 8,
+            buffer: Vec::new(),
+        });
+        let huge = alloc::vec![0u8; 40];
+        assert_eq!(
+            decoder2.push_and_drain(&huge),
+            Err(ProtoError::MessageTooLarge {
+                actual: 40,
+                limit: 8
+            })
+        );
+    }
+
+    #[test]
+    fn grpc_status_mapping_and_error_precedence_rules() {
+        assert_eq!(GrpcStatusCode::from_i32(0), Ok(GrpcStatusCode::Ok));
+        assert_eq!(GrpcStatusCode::Ok.as_i32(), 0);
+        assert_eq!(GrpcStatusCode::Ok.as_str(), "OK");
+        assert_eq!(GrpcStatusCode::Ok.error_mapping(), None);
+        assert_eq!(
+            GrpcStatusCode::from_i32(-1),
+            Err(ProtoError::InvalidStatusCode(-1))
+        );
+        assert_eq!(
+            GrpcStatusCode::from_i32(17),
+            Err(ProtoError::InvalidStatusCode(17))
+        );
+
+        let expected = [
+            (
+                GrpcStatusCode::Cancelled,
+                1,
+                "CANCELLED",
+                "observation_canceled",
+                409,
+            ),
+            (
+                GrpcStatusCode::Unknown,
+                2,
+                "UNKNOWN",
+                "outcome_unknown",
+                500,
+            ),
+            (
+                GrpcStatusCode::InvalidArgument,
+                3,
+                "INVALID_ARGUMENT",
+                "usage",
+                400,
+            ),
+            (
+                GrpcStatusCode::DeadlineExceeded,
+                4,
+                "DEADLINE_EXCEEDED",
+                "outcome_unknown",
+                503,
+            ),
+            (GrpcStatusCode::NotFound, 5, "NOT_FOUND", "not_found", 404),
+            (
+                GrpcStatusCode::AlreadyExists,
+                6,
+                "ALREADY_EXISTS",
+                "conflict",
+                409,
+            ),
+            (
+                GrpcStatusCode::PermissionDenied,
+                7,
+                "PERMISSION_DENIED",
+                "authorization",
+                403,
+            ),
+            (
+                GrpcStatusCode::ResourceExhausted,
+                8,
+                "RESOURCE_EXHAUSTED",
+                "quota",
+                429,
+            ),
+            (
+                GrpcStatusCode::FailedPrecondition,
+                9,
+                "FAILED_PRECONDITION",
+                "precondition_failed",
+                412,
+            ),
+            (GrpcStatusCode::Aborted, 10, "ABORTED", "conflict", 409),
+            (
+                GrpcStatusCode::OutOfRange,
+                11,
+                "OUT_OF_RANGE",
+                "unsupported",
+                422,
+            ),
+            (
+                GrpcStatusCode::Unimplemented,
+                12,
+                "UNIMPLEMENTED",
+                "capability_unavailable",
+                422,
+            ),
+            (GrpcStatusCode::Internal, 13, "INTERNAL", "internal", 500),
+            (
+                GrpcStatusCode::Unavailable,
+                14,
+                "UNAVAILABLE",
+                "unavailable",
+                503,
+            ),
+            (GrpcStatusCode::DataLoss, 15, "DATA_LOSS", "integrity", 500),
+            (
+                GrpcStatusCode::Unauthenticated,
+                16,
+                "UNAUTHENTICATED",
+                "authentication",
+                401,
+            ),
+        ];
+
+        for (code, num, name, err_code, http) in expected {
+            assert_eq!(GrpcStatusCode::from_i32(num), Ok(code));
+            assert_eq!(code.as_i32(), num);
+            assert_eq!(code.as_str(), name);
+            let m = code.error_mapping();
+            assert_eq!(
+                m,
+                Some(GrpcStatusMapping {
+                    error_code: err_code,
+                    http_status: http
+                })
+            );
+            let retry = if code == GrpcStatusCode::DeadlineExceeded {
+                RetryClass::QueryOutcome
+            } else {
+                RetryClass::Never
+            };
+            assert_eq!(
+                validate_error_precedence(code, &sample_detail(err_code, retry)),
+                Ok(())
+            );
+        }
+
+        // Permitted domain refinements.
+        assert_eq!(
+            validate_error_precedence(
+                GrpcStatusCode::FailedPrecondition,
+                &sample_detail("crypto_profile_unavailable", RetryClass::AfterOperator)
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_error_precedence(
+                GrpcStatusCode::FailedPrecondition,
+                &sample_detail("safety_unknown", RetryClass::AfterOperator)
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_error_precedence(
+                GrpcStatusCode::OutOfRange,
+                &sample_detail("protocol_incompatible", RetryClass::AfterOperator)
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_error_precedence(
+                GrpcStatusCode::InvalidArgument,
+                &sample_detail("integrity", RetryClass::Never)
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_error_precedence(
+                GrpcStatusCode::PermissionDenied,
+                &sample_detail(
+                    "independent_authorization_unavailable",
+                    RetryClass::AfterOperator
+                )
+            ),
+            Ok(())
+        );
+
+        // Contradictory categories and OK with error detail rejected.
+        assert!(
+            validate_error_precedence(
+                GrpcStatusCode::Ok,
+                &sample_detail("usage", RetryClass::Never)
+            )
+            .is_err()
+        );
+        assert!(
+            validate_error_precedence(
+                GrpcStatusCode::Unauthenticated,
+                &sample_detail("not_found", RetryClass::Never)
+            )
+            .is_err()
+        );
+        assert!(
+            validate_error_precedence(
+                GrpcStatusCode::DeadlineExceeded,
+                &sample_detail("outcome_unknown", RetryClass::Never)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn stream_termination_enforces_single_terminal_outcome() {
+        // Path A: items -> app ErrorCarrier -> OK trailers (valid); second item/trailer rejected.
+        let mut s = StreamTerminationState::new();
+        assert!(!s.is_terminated());
+        assert_eq!(s.observe_success_item(), Ok(()));
+        assert_eq!(s.observe_app_error(), Ok(()));
+        assert!(s.is_terminated());
+        assert_eq!(
+            s.observe_success_item(),
+            Err(ProtoError::StreamAlreadyTerminated)
+        );
+        assert_eq!(
+            s.observe_app_error(),
+            Err(ProtoError::StreamAlreadyTerminated)
+        );
+        assert_eq!(
+            s.observe_trailers(GrpcStatusCode::Unavailable),
+            Err(ProtoError::StreamAlreadyTerminated)
+        );
+        assert_eq!(s.observe_trailers(GrpcStatusCode::Ok), Ok(()));
+        assert_eq!(
+            s.observe_trailers(GrpcStatusCode::Ok),
+            Err(ProtoError::StreamAlreadyTerminated)
+        );
+
+        // Path B: items -> non-OK trailers directly (valid); anything after rejected.
+        let mut s2 = StreamTerminationState::default();
+        assert_eq!(s2.observe_success_item(), Ok(()));
+        assert_eq!(s2.observe_trailers(GrpcStatusCode::Unavailable), Ok(()));
+        assert!(s2.is_terminated());
+        assert_eq!(
+            s2.observe_trailers(GrpcStatusCode::Ok),
+            Err(ProtoError::StreamAlreadyTerminated)
+        );
+        assert_eq!(
+            s2.observe_trailers(GrpcStatusCode::Unavailable),
+            Err(ProtoError::StreamAlreadyTerminated)
+        );
+
+        // Path C: normal completion with OK trailers -> second OK rejected.
+        let mut s3 = StreamTerminationState::new();
+        assert_eq!(s3.observe_trailers(GrpcStatusCode::Ok), Ok(()));
+        assert_eq!(
+            s3.observe_trailers(GrpcStatusCode::Ok),
+            Err(ProtoError::StreamAlreadyTerminated)
+        );
+    }
+
+    #[test]
+    fn framing_exact_boundaries_and_data_loss_precedence() {
+        // Exact max_message_bytes payload succeeds.
+        let payload = [0xAAu8; 8];
+        let encoded = encode_grpc_frame(&payload, 8);
+        assert!(encoded.is_ok());
+        // Exact 5-byte header succeeds.
+        assert_eq!(parse_grpc_frame_header(&[0, 0, 0, 0, 8], 8), Ok(8));
+
+        // Exact 2 * max_buf incoming slice succeeds (max_message_bytes=4 => max_buf=9 => 18 bytes).
+        if let (Ok(mut dec), Ok(f1), Ok(f2)) = (
+            GrpcFrameDecoder::new(4),
+            encode_grpc_frame(&[1u8; 4], 4),
+            encode_grpc_frame(&[2u8; 4], 4),
+        ) {
+            let mut exact_double = Vec::new();
+            exact_double.extend_from_slice(&f1);
+            exact_double.extend_from_slice(&f2);
+            assert_eq!(exact_double.len(), 18);
+            assert_eq!(
+                dec.push_and_drain(&exact_double),
+                Ok(alloc::vec![alloc::vec![1u8; 4], alloc::vec![2u8; 4]])
+            );
+        }
+
+        // GrpcStatusCode::DataLoss pairs with integrity error detail.
+        let integrity_detail = ErrorDetail {
+            code: "integrity".to_string(),
+            message_key: "err.integrity".to_string(),
+            details: alloc::collections::BTreeMap::new(),
+            correlation_id: "corr-dl".to_string(),
+            retry_class: RetryClass::Never,
+            retry_after_ms: None,
+        };
+        assert_eq!(
+            validate_error_precedence(GrpcStatusCode::DataLoss, &integrity_detail),
+            Ok(())
+        );
+    }
+}

@@ -1,0 +1,10 @@
+syntax = "proto3";
+package munio.cas.v1;
+message CanonicalCarrier { string schema_id = 1; bytes canonical_bytes = 2; string digest_algorithm = 3; bytes digest_bytes = 4; string request_id = 5; repeated string critical_extensions = 6; }
+message ErrorCarrier { bytes error_detail_bytes = 7; }
+message ResponseCarrier { oneof outcome { CanonicalCarrier success = 1; ErrorCarrier error = 2; } }
+service CasService {
+  rpc GetManifest(CanonicalCarrier) returns (ResponseCarrier);
+  rpc GetChunk(CanonicalCarrier) returns (ResponseCarrier);
+  rpc HasObjects(CanonicalCarrier) returns (ResponseCarrier);
+}

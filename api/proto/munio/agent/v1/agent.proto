@@ -1,0 +1,18 @@
+syntax = "proto3";
+package munio.agent.v1;
+message CanonicalCarrier { string schema_id = 1; bytes canonical_bytes = 2; string digest_algorithm = 3; bytes digest_bytes = 4; string request_id = 5; repeated string critical_extensions = 6; }
+message ErrorCarrier { bytes error_detail_bytes = 7; }
+message ResponseCarrier { oneof outcome { CanonicalCarrier success = 1; ErrorCarrier error = 2; } }
+service AgentService {
+  rpc Enroll(CanonicalCarrier) returns (ResponseCarrier);
+  rpc Hello(CanonicalCarrier) returns (ResponseCarrier);
+  rpc WatchWork(CanonicalCarrier) returns (stream ResponseCarrier);
+  rpc FetchPlan(CanonicalCarrier) returns (ResponseCarrier);
+  rpc RenewLease(CanonicalCarrier) returns (ResponseCarrier);
+  rpc SubmitReceipts(CanonicalCarrier) returns (ResponseCarrier);
+  rpc SyncState(CanonicalCarrier) returns (ResponseCarrier);
+  rpc Attest(CanonicalCarrier) returns (ResponseCarrier);
+  rpc OfferKeys(CanonicalCarrier) returns (ResponseCarrier);
+  rpc SubmitSealed(CanonicalCarrier) returns (ResponseCarrier);
+  rpc ConfirmKeys(CanonicalCarrier) returns (ResponseCarrier);
+}
