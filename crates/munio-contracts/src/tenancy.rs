@@ -1070,10 +1070,9 @@ pub fn validate_table_policy_uniqueness(
 /// Every variant maps to a compile-time constant `SELECT set_config('<guc>', $1, true)` literal
 /// with exactly one bind parameter (`$1`) and transaction-local scope (`true`).
 ///
-/// This enum is the authoritative PostgreSQL realization of the logical
-/// [`crate::ids::TenantContextBinding`] contract, extending tenant and principal binding with
-/// issuer, subject, delegation, policy revision, request correlation, and recovery generation GUCs
-/// required by PostgreSQL row-level security and audit triggers.
+/// This enum is the authoritative PostgreSQL transaction-local context-binding contract, binding
+/// tenant, principal, issuer, subject, delegation, policy revision, request correlation, and
+/// recovery generation GUCs required by PostgreSQL row-level security and audit triggers.
 ///
 /// # PostgreSQL RLS Deployment Prerequisites
 ///
