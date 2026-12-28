@@ -1877,4 +1877,220 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn linux_os_error_branches_and_sysroot_bounds_fail_closed() -> TestResult {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let clock = StaticClock(1_000);
+        let cancel = AtomicBool::new(false);
+        let ctx = HostStepExecutionContext::new(&clock, 100_000, Duration::from_secs(1), &cancel);
+
+        // 1. Missing sysroot fails closed for collect_facts and BootGeneration postcondition.
+        let missing_dir = test_temp_dir("missing-sysroot")?;
+        let missing_path = missing_dir.0.join("does-not-exist");
+        let missing_str = missing_path
+            .to_str()
+            .ok_or("missing path must be valid UTF-8")?;
+        let mut missing_ops = LinuxOsSystemOps::new().with_system_root(missing_str);
+        assert!(matches!(
+            missing_ops.collect_facts(FactScope::OperatingSystem, &ctx),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+        let boot_post = VerifyPostconditionCommand {
+            check_kind: PostconditionCheckKind::BootGeneration,
+            subject_id: "boot-id".to_owned(),
+            expected_digest: None,
+            expected_value: Some("0193a8b2-7c4d-4e01-8a9b-0123456789ab".to_owned()),
+        };
+        assert!(matches!(
+            missing_ops.verify_postcondition(
+                &boot_post,
+                None,
+                LinuxDirectoryTrustPolicy::default(),
+                &ctx
+            ),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+        for check_kind in [
+            PostconditionCheckKind::PackageVersion,
+            PostconditionCheckKind::PolicySetting,
+            PostconditionCheckKind::FactAssertion,
+        ] {
+            let cmd = VerifyPostconditionCommand {
+                check_kind,
+                subject_id: "subj".to_owned(),
+                expected_digest: None,
+                expected_value: None,
+            };
+            assert!(matches!(
+                missing_ops.verify_postcondition(
+                    &cmd,
+                    None,
+                    LinuxDirectoryTrustPolicy::default(),
+                    &ctx
+                ),
+                Err(LinuxHostError::SystemOperationFailed(_))
+            ));
+        }
+
+        // 2. open_confined_parent_dir empty components, intermediate symlink, and missing leaf O_PATH.
+        let root_dir = test_temp_dir("err-branches")?;
+        let managed = root_dir.0.join("managed");
+        mkdir_owner_only(&managed)?;
+        let real_sub = managed.join("real");
+        mkdir_owner_only(&real_sub)?;
+        let link_sub = managed.join("link");
+        symlink(&real_sub, &link_sub)?;
+        let dir_trust = LinuxDirectoryTrustPolicy::default();
+        let managed_str = managed.to_str().ok_or("managed path must be valid UTF-8")?;
+        let root_fd = open_confined_directory_root(managed_str, dir_trust, &ctx)?;
+        assert!(matches!(
+            open_confined_parent_dir(&root_fd, &[], dir_trust, &ctx),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+        assert!(matches!(
+            open_confined_parent_dir(
+                &root_fd,
+                &["link".to_owned(), "file.conf".to_owned()],
+                dir_trust,
+                &ctx
+            ),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+        let policy = FileTargetPolicy::new(vec![HostManagedRoot::parse(managed_str)?]);
+        let missing_leaf = managed.join("real/absent.conf");
+        let missing_leaf_str = missing_leaf
+            .to_str()
+            .ok_or("missing leaf path must be valid UTF-8")?;
+        let missing_resolved =
+            resolve_managed_linux_path(&HostFilePath::parse(missing_leaf_str)?, &policy, false)?;
+        assert!(matches!(
+            open_confined_leaf_opath(&root_fd, &missing_resolved, dir_trust, &ctx),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+
+        // 3. create_exclusive_stage_file collision retry, exhaustion, and non-directory parent error.
+        let stage_dir = root_dir.0.join("stage");
+        mkdir_owner_only(&stage_dir)?;
+        let stage_fd = openat(CWD, stage_dir.as_os_str(), DIR_OPEN_FLAGS, Mode::empty())?;
+        let pid = getpid().as_raw_pid();
+        let next_seq = STAGE_FILE_COUNTER.load(Ordering::Relaxed);
+        let colliding = format!(".munio-stage-{pid}-{next_seq}.tmp");
+        fs::write(stage_dir.join(&colliding), b"taken")?;
+        let (allocated_name, allocated_fd) = create_exclusive_stage_file(&stage_fd, 0o600)?;
+        assert_ne!(allocated_name, colliding);
+        drop(allocated_fd);
+        let _ = fs::remove_file(stage_dir.join(&allocated_name));
+        let _ = fs::remove_file(stage_dir.join(&colliding));
+
+        // Pre-occupy all MAX_STAGE_FILE_ATTEMPTS slots to exercise exhaustion error path.
+        let exhaust_start = STAGE_FILE_COUNTER.load(Ordering::Relaxed);
+        for offset in 0..u64::from(MAX_STAGE_FILE_ATTEMPTS) {
+            let slot = format!(".munio-stage-{pid}-{}.tmp", exhaust_start + offset);
+            fs::write(stage_dir.join(slot), b"busy")?;
+        }
+        assert!(matches!(
+            create_exclusive_stage_file(&stage_fd, 0o600),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+
+        // Non-directory fd passed as parent triggers non-EXIST openat failure.
+        let regular_file = root_dir.0.join("not-a-dir");
+        fs::write(&regular_file, b"x")?;
+        let reg_fd = openat(
+            CWD,
+            regular_file.as_os_str(),
+            LEAF_OPATH_FLAGS,
+            Mode::empty(),
+        )?;
+        assert!(matches!(
+            create_exclusive_stage_file(&reg_fd, 0o600),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+
+        // 4. read_sysroot_regular_utf8_optional non-UTF-8 and ENOTDIR errors.
+        let bad_sr = test_temp_dir("sysroot-errors")?;
+        let bsr = &bad_sr.0;
+        let bsr_fd = openat(CWD, bsr.as_os_str(), DIR_OPEN_FLAGS, Mode::empty())?;
+        assert!(matches!(
+            read_sysroot_file_bounded_symlinks(&bsr_fd, &[], &ctx),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+        fs::write(bsr.join("etc"), b"not-a-dir")?;
+        assert!(matches!(
+            read_sysroot_file_bounded_symlinks(&bsr_fd, &["etc", "os-release"], &ctx),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+        fs::remove_file(bsr.join("etc"))?;
+        mkdir_owner_only(&bsr.join("etc"))?;
+        symlink(
+            OsStr::from_bytes(b"\xff\xfe-bad-target"),
+            bsr.join("etc/os-release"),
+        )?;
+        assert!(matches!(
+            read_sysroot_file_bounded_symlinks(&bsr_fd, &["etc", "os-release"], &ctx),
+            Err(LinuxHostError::PathConfinement(_))
+        ));
+        fs::remove_file(bsr.join("etc/os-release"))?;
+
+        fs::write(bsr.join("proc"), b"not-a-dir")?;
+        assert!(matches!(
+            read_sysroot_regular_utf8_optional(&bsr_fd, "proc/uptime", &ctx),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+        fs::remove_file(bsr.join("proc"))?;
+        mkdir_owner_only(&bsr.join("proc"))?;
+        fs::write(bsr.join("proc/uptime"), [0xffu8, 0xfe])?;
+        assert!(matches!(
+            read_sysroot_regular_utf8_optional(&bsr_fd, "proc/uptime", &ctx),
+            Err(LinuxHostError::InvalidFactPayload(_))
+        ));
+
+        // 5. collect_security_posture ENOTDIR on sys/firmware and sys/class/tpm.
+        mkdir_owner_only(&bsr.join("sys"))?;
+        fs::write(bsr.join("sys/firmware"), b"not-a-dir")?;
+        assert!(matches!(
+            collect_security_posture(&bsr_fd, &ctx),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+        fs::remove_file(bsr.join("sys/firmware"))?;
+        mkdir_owner_only(&bsr.join("sys/class"))?;
+        fs::write(bsr.join("sys/class/tpm"), b"not-a-dir")?;
+        assert!(matches!(
+            collect_security_posture(&bsr_fd, &ctx),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+        fs::remove_file(bsr.join("sys/class/tpm"))?;
+
+        // 6. collect_network_interfaces non-directory entry, non-UTF-8 name, and entry-count bound.
+        mkdir_owner_only(&bsr.join("sys/class/net"))?;
+        fs::write(bsr.join("sys/class/net/bad0"), b"not-a-dir")?;
+        assert!(matches!(
+            collect_network_interfaces(&bsr_fd, &ctx),
+            Err(LinuxHostError::SystemOperationFailed(_))
+        ));
+        fs::remove_file(bsr.join("sys/class/net/bad0"))?;
+
+        let non_utf8_iface = bsr
+            .join("sys/class/net")
+            .join(OsStr::from_bytes(b"eth\xff"));
+        mkdir_owner_only(&non_utf8_iface)?;
+        assert!(matches!(
+            collect_network_interfaces(&bsr_fd, &ctx),
+            Err(LinuxHostError::InvalidFactPayload(_))
+        ));
+        fs::remove_dir(&non_utf8_iface)?;
+
+        for idx in 0..=MAX_LINUX_FACT_ENTRIES {
+            fs::write(bsr.join(format!("sys/class/net/if{idx:04}")), b"")?;
+        }
+        assert!(matches!(
+            collect_network_interfaces(&bsr_fd, &ctx),
+            Err(LinuxHostError::InvalidFactPayload(_))
+        ));
+
+        Ok(())
+    }
 }
