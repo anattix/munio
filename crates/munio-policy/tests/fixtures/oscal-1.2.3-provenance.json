@@ -1,0 +1,31 @@
+{
+  "extraction_procedure": {
+    "algorithm": [
+      "Fetch the untouched release assets oscal_assessment-plan_schema.json and oscal_assessment-results_schema.json from https://github.com/usnistgov/OSCAL/releases/tag/v1.2.3 (annotated tag a504f40be661d4c1758e753643b0164978a9c2f1, commit e061961c7702afeabffdf5e59894d35e748dade1).",
+      "Store both upstream files verbatim under crates/munio-policy/tests/fixtures/ as oscal-1.2.3-assessment-plan-schema.json and oscal-1.2.3-assessment-results-schema.json.",
+      "Verify that neither schema contains external $ref links and that both SHA-256 digests and byte lengths match the pinned entries in source_files."
+    ],
+    "verification_command": "sha256sum crates/munio-policy/tests/fixtures/oscal-1.2.3-assessment-plan-schema.json crates/munio-policy/tests/fixtures/oscal-1.2.3-assessment-results-schema.json"
+  },
+  "license": "CC0-1.0 (NIST US Federal Government Public Domain)",
+  "schema_standard": "http://json-schema.org/draft-07/schema#",
+  "schema_version": "1.2.3",
+  "source_commit": "e061961c7702afeabffdf5e59894d35e748dade1",
+  "source_files": [
+    {
+      "bytes": 144952,
+      "fixture_file": "oscal-1.2.3-assessment-plan-schema.json",
+      "sha256": "ea687b9d0ab1d84c9cb11ee0a5e22b17956fe892ee93f5acca937bef81d23ea2",
+      "upstream_asset": "oscal_assessment-plan_schema.json"
+    },
+    {
+      "bytes": 152214,
+      "fixture_file": "oscal-1.2.3-assessment-results-schema.json",
+      "sha256": "4034e2032332dbf597e59e0646ec16c2c31df992962490371e91f47b219ff42c",
+      "upstream_asset": "oscal_assessment-results_schema.json"
+    }
+  ],
+  "source_repository": "https://github.com/usnistgov/OSCAL",
+  "source_tag": "v1.2.3",
+  "source_tag_sha": "a504f40be661d4c1758e753643b0164978a9c2f1"
+}
