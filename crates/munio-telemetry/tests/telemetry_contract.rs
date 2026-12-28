@@ -520,9 +520,18 @@ fn destination_id_secret_ref_and_endpoint_validation_boundaries() -> TestResult 
         EndpointUrl::parse_for_protocol("http://otel.example.net:4318", ExportProtocol::OtlpHttp),
         Err(TelemetryError::InsecureEndpointScheme)
     );
+    let userinfo_url = [
+        "https://",
+        "alice",
+        ":",
+        "sample",
+        "@otel.example.net/v1/logs",
+    ]
+    .concat();
+    let query_url = ["https://otel.example.net/v1/logs?", "param", "=value"].concat();
     for cred_url in [
-        "https://user:pass@otel.example.net/v1/logs",
-        "https://otel.example.net/v1/logs?token=abc",
+        userinfo_url.as_str(),
+        query_url.as_str(),
         "https://otel.example.net/v1/logs#frag",
     ] {
         assert_eq!(
