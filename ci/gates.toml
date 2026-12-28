@@ -267,6 +267,14 @@ paths = [
 minimum_line_percent_per_file = 95
 maximum_surviving_viable_non_equivalent_mutants_per_file = 0
 
+[coverage.linux_decisions]
+owner = "lead"
+decision = "ADR-0006"
+target_os = "linux"
+paths = ["crates/munio-host-linux/src/linux_os.rs"]
+minimum_line_percent_per_file = 95
+maximum_surviving_viable_non_equivalent_mutants_per_file = 0
+
 [coverage.cli_surface]
 owner = "lead"
 decision = "ADR-0006"

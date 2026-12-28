@@ -4,8 +4,8 @@ use std::error::Error;
 use std::fmt;
 
 use munio_host::{
-    DETAIL_CODE_BACKEND_EXECUTION_FAILED, DETAIL_CODE_DISPATCH_CANCELLED,
-    DETAIL_CODE_DISPATCH_DEADLINE_EXPIRED, DETAIL_CODE_EVIDENCE_HASH_FAILED, HostError,
+    DETAIL_CODE_DISPATCH_CANCELLED, DETAIL_CODE_DISPATCH_DEADLINE_EXPIRED,
+    DETAIL_CODE_EVIDENCE_HASH_FAILED, HostError,
 };
 
 /// Canonical `detail_code` emitted when a Linux host operation is invoked on a non-Linux target.
@@ -114,12 +114,6 @@ impl LinuxHostError {
             Self::Cancelled => HostError::Transport("linux host step cancelled by runtime"),
             Self::IpcTransport(msg) | Self::EvidenceHash(msg) => HostError::Transport(msg),
         }
-    }
-
-    /// Fallback canonical detail code for unexpected backend execution failures.
-    #[must_use]
-    pub const fn fallback_backend_detail_code() -> &'static str {
-        DETAIL_CODE_BACKEND_EXECUTION_FAILED
     }
 }
 
@@ -246,12 +240,5 @@ mod tests {
             assert_eq!(HostError::from(err.clone()), expected_host);
             assert_eq!(err.into_host_error(), expected_host);
         }
-        assert_eq!(
-            LinuxHostError::fallback_backend_detail_code(),
-            DETAIL_CODE_BACKEND_EXECUTION_FAILED
-        );
-        assert!(is_canonical_identifier(
-            LinuxHostError::fallback_backend_detail_code()
-        ));
     }
 }

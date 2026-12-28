@@ -180,33 +180,70 @@ pub fn resolve_managed_linux_path(
     })
 }
 
-fn validate_sysctl_key_syntax_bytes(bytes: &[u8]) -> Result<usize, LinuxHostError> {
+fn validate_sysctl_plain_segment(part: &[u8]) -> Result<(), LinuxHostError> {
+    if part.is_empty() || part[0] == b'-' {
+        return Err(LinuxHostError::PathConfinement(
+            "sysctl key contains empty or leading-hyphen segment",
+        ));
+    }
+    for &b in part {
+        if !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+            return Err(LinuxHostError::PathConfinement(
+                "sysctl key segment contains disallowed characters",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_sysctl_intermediate_slash_segment(part: &[u8]) -> Result<(), LinuxHostError> {
+    if part.is_empty() || part[0] == b'-' || part[0] == b'.' || part[part.len() - 1] == b'.' {
+        return Err(LinuxHostError::PathConfinement(
+            "sysctl slash segment is empty or has leading/trailing dot or leading hyphen",
+        ));
+    }
+    let mut prev_dot = false;
+    for &b in part {
+        if b == b'.' {
+            if prev_dot {
+                return Err(LinuxHostError::PathConfinement(
+                    "sysctl slash segment contains consecutive dots",
+                ));
+            }
+            prev_dot = true;
+        } else if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+            prev_dot = false;
+        } else {
+            return Err(LinuxHostError::PathConfinement(
+                "sysctl slash segment contains disallowed characters",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_sysctl_key_syntax_bytes(bytes: &[u8]) -> Result<(u8, usize), LinuxHostError> {
     if bytes.is_empty() || bytes.len() > MAX_POLICY_SETTING_KEY_LEN {
         return Err(LinuxHostError::PathConfinement(
             "sysctl key is empty or exceeds maximum length",
         ));
     }
+    let sep = if bytes.contains(&b'/') { b'/' } else { b'.' };
     let mut count = 0usize;
     let mut start = 0usize;
     for idx in 0..=bytes.len() {
-        if idx == bytes.len() || bytes[idx] == b'.' {
+        if idx == bytes.len() || bytes[idx] == sep {
             let part = &bytes[start..idx];
-            if part.is_empty() || part[0] == b'-' {
-                return Err(LinuxHostError::PathConfinement(
-                    "sysctl key contains empty or leading-hyphen segment",
-                ));
-            }
-            for &b in part {
-                if !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
-                    return Err(LinuxHostError::PathConfinement(
-                        "sysctl key segment contains disallowed characters",
-                    ));
-                }
-            }
             if count >= MAX_SYSCTL_KEY_SEGMENTS {
                 return Err(LinuxHostError::PathConfinement(
                     "sysctl key exceeds maximum segment count",
                 ));
+            }
+            let is_boundary = count == 0 || idx == bytes.len();
+            if sep == b'.' || is_boundary {
+                validate_sysctl_plain_segment(part)?;
+            } else {
+                validate_sysctl_intermediate_slash_segment(part)?;
             }
             count += 1;
             start = idx + 1;
@@ -217,34 +254,47 @@ fn validate_sysctl_key_syntax_bytes(bytes: &[u8]) -> Result<usize, LinuxHostErro
             "sysctl key must contain a namespace and parameter segment",
         ));
     }
-    Ok(count)
+    Ok((sep, count))
 }
 
-fn validate_sysctl_key_segments(setting_key: &str) -> Result<usize, LinuxHostError> {
-    let count = validate_sysctl_key_syntax_bytes(setting_key.as_bytes())?;
-    if is_protected_policy_setting_key(PolicyBackendKind::Sysctl, setting_key) {
+fn validate_sysctl_key_segments(setting_key: &str) -> Result<(char, usize), LinuxHostError> {
+    let (sep_byte, count) = validate_sysctl_key_syntax_bytes(setting_key.as_bytes())?;
+    let sep = char::from(sep_byte);
+    let normalized = if sep == '/' {
+        setting_key.replace('/', ".")
+    } else {
+        setting_key.to_owned()
+    };
+    if is_protected_policy_setting_key(PolicyBackendKind::Sysctl, &normalized) {
         return Err(LinuxHostError::PathConfinement(
             "sysctl key targets a protected kernel security parameter",
         ));
     }
-    Ok(count)
+    Ok((sep, count))
 }
 
-/// Convert a Linux `sysctl` key (for example `"net.ipv4.ip_forward"`) into traversal-free
-/// relative path components beneath `/proc/sys`.
+/// Convert a Linux `sysctl(8)` key into traversal-free relative path components beneath
+/// `/proc/sys`.
 ///
-/// Rejects protected policy setting keys, empty or oversized keys, non-ASCII or control bytes,
-/// path separators (`/` or `\`), empty segments, `.` / `..`, and segments starting with `.` or
-/// `-`.
+/// Accepts both standard dot-separated keys (for example `"net.ipv4.ip_forward"`) and
+/// slash-separated keys used when an intermediate interface/VLAN segment contains literal dots
+/// (for example `"net/ipv4/conf/eth0.100/rp_filter"`). In slash-separated form, literal `.` is
+/// permitted only inside strictly intermediate segments (never leading, trailing, or `..`, and
+/// never in the top-level namespace or leaf parameter), rejecting ambiguous mixed forms such as
+/// `"net.ipv4/bad"`.
+///
+/// Rejects protected policy setting keys (normalized to dotted form before checking), empty or
+/// oversized keys, non-ASCII or control bytes, backslashes, empty segments, `.` / `..`, and
+/// segments starting with `.` or `-`.
 ///
 /// # Errors
 ///
 /// Returns [`LinuxHostError::PathConfinement`] if the key is malformed or targets a protected
 /// sysctl namespace.
 pub fn sysctl_key_to_proc_sys_components(setting_key: &str) -> Result<Vec<String>, LinuxHostError> {
-    let count = validate_sysctl_key_segments(setting_key)?;
+    let (sep, count) = validate_sysctl_key_segments(setting_key)?;
     let mut segments = Vec::with_capacity(count);
-    for part in setting_key.split('.') {
+    for part in setting_key.split(sep) {
         segments.push(part.to_owned());
     }
     Ok(segments)
@@ -395,11 +445,11 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(9)]
     fn kani_sysctl_key_to_proc_sys_path_confined() {
         let len: usize = kani::any();
-        kani::assume(len <= 6);
-        let mut buf = [0u8; 6];
+        kani::assume(len <= 7);
+        let mut buf = [0u8; 7];
         let mut i = 0usize;
         while i < len {
             buf[i] = kani::any();
@@ -407,22 +457,41 @@ mod kani_proofs {
         }
         let slice = &buf[..len];
         match validate_sysctl_key_syntax_bytes(slice) {
-            Ok(count) => {
+            Ok((sep, count)) => {
+                assert!(sep == b'.' || sep == b'/');
                 assert!(count >= 2);
                 assert!(count <= MAX_SYSCTL_KEY_SEGMENTS);
                 let mut seg_start = 0usize;
                 let mut idx = 0usize;
                 let mut seen = 0usize;
+                let mut saw_intermediate_dot = false;
                 while idx <= slice.len() {
-                    if idx == slice.len() || slice[idx] == b'.' {
+                    if idx == slice.len() || slice[idx] == sep {
                         let seg = &slice[seg_start..idx];
                         assert!(!seg.is_empty());
                         assert!(seg[0] != b'-');
+                        assert!(seg[0] != b'.');
+                        assert!(seg[seg.len() - 1] != b'.');
+                        assert!(!has_dotdot(seg));
+                        let is_boundary = seen == 0 || idx == slice.len();
                         let mut j = 0usize;
                         while j < seg.len() {
                             let b = seg[j];
-                            assert!(b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-                            assert!(b != b'/' && b != b'\\' && b != b'.' && b != 0);
+                            if sep == b'.' || is_boundary {
+                                assert!(b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+                                assert!(b != b'.');
+                            } else {
+                                assert!(
+                                    b.is_ascii_alphanumeric()
+                                        || b == b'_'
+                                        || b == b'-'
+                                        || b == b'.'
+                                );
+                                if b == b'.' {
+                                    saw_intermediate_dot = true;
+                                }
+                            }
+                            assert!(b != b'/' && b != b'\\' && b != 0);
                             j += 1;
                         }
                         seen += 1;
@@ -431,10 +500,11 @@ mod kani_proofs {
                     idx += 1;
                 }
                 assert_eq!(seen, count);
-                kani::cover!(count == 2);
+                kani::cover!(sep == b'.' && count == 2);
+                kani::cover!(sep == b'/' && saw_intermediate_dot);
             }
             Err(_) => {
-                kani::cover!(has_byte(slice, b'/'));
+                kani::cover!(has_byte(slice, b'\\'));
                 kani::cover!(has_dotdot(slice));
             }
         }
@@ -636,6 +706,37 @@ mod tests {
             sysctl_key_to_proc_sys_components("vm.swappiness"),
             Ok(vec!["vm".to_owned(), "swappiness".to_owned()])
         );
+        // Slash-separated sysctl syntax preserves literal dots in intermediate VLAN interface segments.
+        assert_eq!(
+            sysctl_key_to_proc_sys_components("net/ipv4/conf/eth0.100/rp_filter"),
+            Ok(vec![
+                "net".to_owned(),
+                "ipv4".to_owned(),
+                "conf".to_owned(),
+                "eth0.100".to_owned(),
+                "rp_filter".to_owned()
+            ])
+        );
+        assert_eq!(
+            sysctl_key_to_proc_sys_components("net/ipv4/conf/bond0.20.30/rp_filter"),
+            Ok(vec![
+                "net".to_owned(),
+                "ipv4".to_owned(),
+                "conf".to_owned(),
+                "bond0.20.30".to_owned(),
+                "rp_filter".to_owned()
+            ])
+        );
+        assert_eq!(
+            sysctl_key_to_proc_sys_components("net/ipv4/conf/br-eth_0.100/rp_filter"),
+            Ok(vec![
+                "net".to_owned(),
+                "ipv4".to_owned(),
+                "conf".to_owned(),
+                "br-eth_0.100".to_owned(),
+                "rp_filter".to_owned()
+            ])
+        );
 
         assert!(sysctl_key_to_proc_sys_components("").is_err());
         assert!(sysctl_key_to_proc_sys_components("single").is_err());
@@ -644,7 +745,19 @@ mod tests {
         assert!(sysctl_key_to_proc_sys_components("net..ipv4").is_err());
         assert!(sysctl_key_to_proc_sys_components("net.-bad").is_err());
         assert!(sysctl_key_to_proc_sys_components("net.ipv4/bad").is_err());
+        assert!(sysctl_key_to_proc_sys_components("net/ipv4/rp.filter").is_err());
+        assert!(sysctl_key_to_proc_sys_components("/net/ipv4").is_err());
+        assert!(sysctl_key_to_proc_sys_components("net/ipv4/").is_err());
+        assert!(sysctl_key_to_proc_sys_components("net//ipv4").is_err());
+        assert!(sysctl_key_to_proc_sys_components("net/./ipv4").is_err());
+        assert!(sysctl_key_to_proc_sys_components("net/../ipv4").is_err());
+        assert!(sysctl_key_to_proc_sys_components("net/.eth0/rp_filter").is_err());
+        assert!(sysctl_key_to_proc_sys_components("net/eth0./rp_filter").is_err());
+        assert!(sysctl_key_to_proc_sys_components("net/eth0..100/rp_filter").is_err());
+        assert!(sysctl_key_to_proc_sys_components("net/-eth0/rp_filter").is_err());
+        assert!(sysctl_key_to_proc_sys_components("net/eth0\\1/rp_filter").is_err());
         assert!(sysctl_key_to_proc_sys_components("kernel.core_pattern").is_err());
+        assert!(sysctl_key_to_proc_sys_components("kernel/core_pattern").is_err());
 
         let exact_max_segments = vec!["a"; MAX_SYSCTL_KEY_SEGMENTS].join(".");
         assert_eq!(

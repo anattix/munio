@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 
-use munio_contracts::ids::TenantId;
 use munio_contracts::mcj1::JsonValue;
 use munio_host::FactScope;
 
@@ -105,13 +104,17 @@ pub struct LinuxHostFactsInput {
     pub uptime_secs: Option<u64>,
     /// Optional canonical kernel boot UUID (`/proc/sys/kernel/random/boot_id`).
     pub boot_id: Option<String>,
-    /// Optional installed packages map (`name -> version`).
-    pub installed_packages: BTreeMap<String, String>,
-    /// Optional services state map (`service_name -> state`).
-    pub services: BTreeMap<String, String>,
-    /// Optional network interface summaries.
-    pub network_interfaces: Vec<LinuxNetworkInterfaceFact>,
-    /// Optional host security posture summary.
+    /// Optional installed packages map (`name -> version`). `None` indicates package inventory was
+    /// not collected and fails closed when a package-bearing [`FactScope`] is requested.
+    pub installed_packages: Option<BTreeMap<String, String>>,
+    /// Optional services state map (`service_name -> state`). `None` indicates service inventory
+    /// was not collected and fails closed when a service-bearing [`FactScope`] is requested.
+    pub services: Option<BTreeMap<String, String>>,
+    /// Optional network interface summaries. `None` indicates network inventory was not collected
+    /// and fails closed when a network-bearing [`FactScope`] is requested.
+    pub network_interfaces: Option<Vec<LinuxNetworkInterfaceFact>>,
+    /// Optional host security posture summary. `None` indicates security posture was not collected
+    /// and fails closed when a posture-bearing [`FactScope`] is requested.
     pub security_posture: Option<LinuxSecurityPostureFacts>,
 }
 
@@ -381,27 +384,51 @@ pub fn parse_uptime_secs(raw: &str) -> Result<u64, LinuxHostError> {
     Ok(secs)
 }
 
+fn is_lower_ascii_hex(byte: u8) -> bool {
+    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+}
+
 /// Parse and validate a canonical lowercase UUID kernel boot ID from
 /// `/proc/sys/kernel/random/boot_id`.
 ///
 /// # Errors
 ///
 /// Returns [`LinuxHostError::InvalidFactPayload`] if the trimmed value is not a canonical
-/// lowercase `8-4-4-4-12` UUID.
+/// non-nil lowercase `8-4-4-4-12` UUID.
 pub fn parse_boot_id(raw: &str) -> Result<String, LinuxHostError> {
     check_fact_input_bounds(raw)?;
     let trimmed = raw.trim();
-    let parsed = TenantId::parse(trimmed).map_err(|_| {
-        LinuxHostError::InvalidFactPayload(
+    let bytes = trimmed.as_bytes();
+    if bytes.len() != 36 {
+        return Err(LinuxHostError::InvalidFactPayload(
             "invalid canonical UUID in /proc/sys/kernel/random/boot_id",
-        )
-    })?;
-    if parsed.is_nil() {
+        ));
+    }
+    let mut all_zero = true;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return Err(LinuxHostError::InvalidFactPayload(
+                    "invalid canonical UUID in /proc/sys/kernel/random/boot_id",
+                ));
+            }
+        } else {
+            if !is_lower_ascii_hex(b) {
+                return Err(LinuxHostError::InvalidFactPayload(
+                    "invalid canonical UUID in /proc/sys/kernel/random/boot_id",
+                ));
+            }
+            if b != b'0' {
+                all_zero = false;
+            }
+        }
+    }
+    if all_zero {
         return Err(LinuxHostError::InvalidFactPayload(
             "nil UUID is invalid for /proc/sys/kernel/random/boot_id",
         ));
     }
-    Ok(parsed.as_str().to_owned())
+    Ok(trimmed.to_owned())
 }
 
 fn u64_to_mcj1_int(value: u64) -> Result<JsonValue, LinuxHostError> {
@@ -415,54 +442,83 @@ fn u64_to_mcj1_int(value: u64) -> Result<JsonValue, LinuxHostError> {
     Ok(JsonValue::Int(as_i64))
 }
 
+fn require_non_empty_fact_text(raw: &str, msg: &'static str) -> Result<String, LinuxHostError> {
+    let cleaned = sanitize_single_line_text(raw)?;
+    if cleaned.is_empty() {
+        return Err(LinuxHostError::InvalidFactPayload(msg));
+    }
+    Ok(cleaned)
+}
+
 fn insert_os_facts(
     facts: &mut BTreeMap<String, JsonValue>,
     input: &LinuxHostFactsInput,
 ) -> Result<(), LinuxHostError> {
     facts.insert(
         "kernel_sysname".to_owned(),
-        JsonValue::String(sanitize_single_line_text(&input.kernel_sysname)?),
+        JsonValue::String(require_non_empty_fact_text(
+            &input.kernel_sysname,
+            "missing kernel_sysname for requested OS fact scope",
+        )?),
     );
     facts.insert(
         "kernel_release".to_owned(),
-        JsonValue::String(sanitize_single_line_text(&input.kernel_release)?),
+        JsonValue::String(require_non_empty_fact_text(
+            &input.kernel_release,
+            "missing kernel_release for requested OS fact scope",
+        )?),
     );
     facts.insert(
         "machine_arch".to_owned(),
-        JsonValue::String(sanitize_single_line_text(&input.machine_arch)?),
+        JsonValue::String(require_non_empty_fact_text(
+            &input.machine_arch,
+            "missing machine_arch for requested OS fact scope",
+        )?),
     );
     facts.insert(
         "hostname".to_owned(),
-        JsonValue::String(sanitize_single_line_text(&input.hostname)?),
+        JsonValue::String(require_non_empty_fact_text(
+            &input.hostname,
+            "missing hostname for requested OS fact scope",
+        )?),
     );
-    if let Some(ref os) = input.os_release {
-        facts.insert("os_id".to_owned(), JsonValue::String(os.id.clone()));
-        facts.insert("os_name".to_owned(), JsonValue::String(os.name.clone()));
-        if let Some(ref version_id) = os.version_id {
-            facts.insert(
-                "os_version_id".to_owned(),
-                JsonValue::String(version_id.clone()),
-            );
-        }
-        if let Some(ref pretty_name) = os.pretty_name {
-            facts.insert(
-                "os_pretty_name".to_owned(),
-                JsonValue::String(pretty_name.clone()),
-            );
-        }
-        if let Some(ref build_id) = os.build_id {
-            facts.insert(
-                "os_build_id".to_owned(),
-                JsonValue::String(build_id.clone()),
-            );
-        }
+    let os = input
+        .os_release
+        .as_ref()
+        .ok_or(LinuxHostError::InvalidFactPayload(
+            "missing os_release for requested OS fact scope",
+        ))?;
+    facts.insert("os_id".to_owned(), JsonValue::String(os.id.clone()));
+    facts.insert("os_name".to_owned(), JsonValue::String(os.name.clone()));
+    if let Some(ref version_id) = os.version_id {
+        facts.insert(
+            "os_version_id".to_owned(),
+            JsonValue::String(version_id.clone()),
+        );
     }
-    if let Some(uptime) = input.uptime_secs {
-        facts.insert("uptime_secs".to_owned(), u64_to_mcj1_int(uptime)?);
+    if let Some(ref pretty_name) = os.pretty_name {
+        facts.insert(
+            "os_pretty_name".to_owned(),
+            JsonValue::String(pretty_name.clone()),
+        );
     }
-    if let Some(ref boot_id) = input.boot_id {
-        facts.insert("boot_id".to_owned(), JsonValue::String(boot_id.clone()));
+    if let Some(ref build_id) = os.build_id {
+        facts.insert(
+            "os_build_id".to_owned(),
+            JsonValue::String(build_id.clone()),
+        );
     }
+    let uptime = input.uptime_secs.ok_or(LinuxHostError::InvalidFactPayload(
+        "missing uptime_secs for requested OS fact scope",
+    ))?;
+    facts.insert("uptime_secs".to_owned(), u64_to_mcj1_int(uptime)?);
+    let boot_id = input
+        .boot_id
+        .as_ref()
+        .ok_or(LinuxHostError::InvalidFactPayload(
+            "missing boot_id for requested OS fact scope",
+        ))?;
+    facts.insert("boot_id".to_owned(), JsonValue::String(boot_id.clone()));
     Ok(())
 }
 
@@ -470,33 +526,38 @@ fn insert_hardware_facts(
     facts: &mut BTreeMap<String, JsonValue>,
     input: &LinuxHostFactsInput,
 ) -> Result<(), LinuxHostError> {
-    if let Some(ref cpu) = input.cpu {
-        facts.insert(
-            "logical_cpus".to_owned(),
-            JsonValue::Int(i64::from(cpu.logical_cpus)),
-        );
-        if let Some(ref model) = cpu.model_name {
-            facts.insert("cpu_model".to_owned(), JsonValue::String(model.clone()));
-        }
+    let cpu = input
+        .cpu
+        .as_ref()
+        .ok_or(LinuxHostError::InvalidFactPayload(
+            "missing cpu facts for requested hardware fact scope",
+        ))?;
+    facts.insert(
+        "logical_cpus".to_owned(),
+        JsonValue::Int(i64::from(cpu.logical_cpus)),
+    );
+    if let Some(ref model) = cpu.model_name {
+        facts.insert("cpu_model".to_owned(), JsonValue::String(model.clone()));
     }
-    if let Some(mem) = input.memory {
-        facts.insert(
-            "mem_total_kib".to_owned(),
-            u64_to_mcj1_int(mem.mem_total_kib)?,
-        );
-        facts.insert(
-            "mem_available_kib".to_owned(),
-            u64_to_mcj1_int(mem.mem_available_kib)?,
-        );
-        facts.insert(
-            "swap_total_kib".to_owned(),
-            u64_to_mcj1_int(mem.swap_total_kib)?,
-        );
-        facts.insert(
-            "swap_free_kib".to_owned(),
-            u64_to_mcj1_int(mem.swap_free_kib)?,
-        );
-    }
+    let mem = input.memory.ok_or(LinuxHostError::InvalidFactPayload(
+        "missing memory facts for requested hardware fact scope",
+    ))?;
+    facts.insert(
+        "mem_total_kib".to_owned(),
+        u64_to_mcj1_int(mem.mem_total_kib)?,
+    );
+    facts.insert(
+        "mem_available_kib".to_owned(),
+        u64_to_mcj1_int(mem.mem_available_kib)?,
+    );
+    facts.insert(
+        "swap_total_kib".to_owned(),
+        u64_to_mcj1_int(mem.swap_total_kib)?,
+    );
+    facts.insert(
+        "swap_free_kib".to_owned(),
+        u64_to_mcj1_int(mem.swap_free_kib)?,
+    );
     Ok(())
 }
 
@@ -504,13 +565,20 @@ fn insert_packages_facts(
     facts: &mut BTreeMap<String, JsonValue>,
     input: &LinuxHostFactsInput,
 ) -> Result<(), LinuxHostError> {
-    if input.installed_packages.len() > MAX_LINUX_FACT_ENTRIES {
+    let installed_packages =
+        input
+            .installed_packages
+            .as_ref()
+            .ok_or(LinuxHostError::InvalidFactPayload(
+                "missing installed_packages for requested package fact scope",
+            ))?;
+    if installed_packages.len() > MAX_LINUX_FACT_ENTRIES {
         return Err(LinuxHostError::InvalidFactPayload(
             "installed_packages fact count exceeds maximum bound",
         ));
     }
     let mut pkg_map = BTreeMap::new();
-    for (name, ver) in &input.installed_packages {
+    for (name, ver) in installed_packages {
         pkg_map.insert(
             sanitize_single_line_text(name)?,
             JsonValue::String(sanitize_single_line_text(ver)?),
@@ -524,13 +592,19 @@ fn insert_services_facts(
     facts: &mut BTreeMap<String, JsonValue>,
     input: &LinuxHostFactsInput,
 ) -> Result<(), LinuxHostError> {
-    if input.services.len() > MAX_LINUX_FACT_ENTRIES {
+    let services = input
+        .services
+        .as_ref()
+        .ok_or(LinuxHostError::InvalidFactPayload(
+            "missing services for requested service fact scope",
+        ))?;
+    if services.len() > MAX_LINUX_FACT_ENTRIES {
         return Err(LinuxHostError::InvalidFactPayload(
             "services fact count exceeds maximum bound",
         ));
     }
     let mut svc_map = BTreeMap::new();
-    for (name, state) in &input.services {
+    for (name, state) in services {
         svc_map.insert(
             sanitize_single_line_text(name)?,
             JsonValue::String(sanitize_single_line_text(state)?),
@@ -544,12 +618,19 @@ fn insert_network_facts(
     facts: &mut BTreeMap<String, JsonValue>,
     input: &LinuxHostFactsInput,
 ) -> Result<(), LinuxHostError> {
-    if input.network_interfaces.len() > MAX_LINUX_FACT_ENTRIES {
+    let network_interfaces =
+        input
+            .network_interfaces
+            .as_ref()
+            .ok_or(LinuxHostError::InvalidFactPayload(
+                "missing network_interfaces for requested network fact scope",
+            ))?;
+    if network_interfaces.len() > MAX_LINUX_FACT_ENTRIES {
         return Err(LinuxHostError::InvalidFactPayload(
             "network_interfaces fact count exceeds maximum bound",
         ));
     }
-    let mut sorted = input.network_interfaces.clone();
+    let mut sorted = network_interfaces.clone();
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
     let mut arr = Vec::with_capacity(sorted.len());
     for iface in sorted {
@@ -575,24 +656,28 @@ fn insert_security_posture_facts(
     facts: &mut BTreeMap<String, JsonValue>,
     input: &LinuxHostFactsInput,
 ) -> Result<(), LinuxHostError> {
-    if let Some(ref posture) = input.security_posture {
-        facts.insert("efi_boot".to_owned(), JsonValue::Bool(posture.efi_boot));
+    let posture = input
+        .security_posture
+        .as_ref()
+        .ok_or(LinuxHostError::InvalidFactPayload(
+            "missing security_posture for requested security posture fact scope",
+        ))?;
+    facts.insert("efi_boot".to_owned(), JsonValue::Bool(posture.efi_boot));
+    facts.insert(
+        "tpm_present".to_owned(),
+        JsonValue::Bool(posture.tpm_present),
+    );
+    if let Some(ref lsm) = posture.lsm {
         facts.insert(
-            "tpm_present".to_owned(),
-            JsonValue::Bool(posture.tpm_present),
+            "lsm".to_owned(),
+            JsonValue::String(sanitize_single_line_text(lsm)?),
         );
-        if let Some(ref lsm) = posture.lsm {
-            facts.insert(
-                "lsm".to_owned(),
-                JsonValue::String(sanitize_single_line_text(lsm)?),
-            );
-        }
-        if let Some(ref lockdown) = posture.kernel_lockdown {
-            facts.insert(
-                "kernel_lockdown".to_owned(),
-                JsonValue::String(sanitize_single_line_text(lockdown)?),
-            );
-        }
+    }
+    if let Some(ref lockdown) = posture.kernel_lockdown {
+        facts.insert(
+            "kernel_lockdown".to_owned(),
+            JsonValue::String(sanitize_single_line_text(lockdown)?),
+        );
     }
     Ok(())
 }
@@ -815,7 +900,14 @@ IGNORED_KEY=ignored\n";
             parse_boot_id("  11111111-2222-4333-8444-555555555555\n"),
             Ok("11111111-2222-4333-8444-555555555555".to_owned())
         );
+        assert_eq!(
+            parse_boot_id("00000000-0000-0000-0000-00000000000a"),
+            Ok("00000000-0000-0000-0000-00000000000a".to_owned())
+        );
         assert!(parse_boot_id("00000000-0000-0000-0000-000000000000").is_err());
+        assert!(parse_boot_id("11111111-2222-4333-8444-55555555555A").is_err());
+        assert!(parse_boot_id("11111111_2222-4333-8444-555555555555").is_err());
+        assert!(parse_boot_id("11111111-2222-4333-8444-55555555555g").is_err());
         assert!(parse_boot_id("not-a-uuid").is_err());
     }
 
@@ -849,9 +941,9 @@ IGNORED_KEY=ignored\n";
             }),
             uptime_secs: Some(900),
             boot_id: Some("11111111-2222-4333-8444-555555555555".to_owned()),
-            installed_packages: packages,
-            services,
-            network_interfaces: vec![
+            installed_packages: Some(packages),
+            services: Some(services),
+            network_interfaces: Some(vec![
                 LinuxNetworkInterfaceFact {
                     name: "eth0".to_owned(),
                     operstate: "up".to_owned(),
@@ -862,7 +954,7 @@ IGNORED_KEY=ignored\n";
                     operstate: "unknown".to_owned(),
                     mtu: None,
                 },
-            ],
+            ]),
             security_posture: Some(LinuxSecurityPostureFacts {
                 lsm: Some("apparmor".to_owned()),
                 efi_boot: true,
@@ -915,51 +1007,81 @@ IGNORED_KEY=ignored\n";
 
         // Exact collection caps admitted, +1 rejected fail-closed.
         let mut exact_pkg = input.clone();
-        exact_pkg.installed_packages.clear();
+        let mut pkgs = BTreeMap::new();
         for idx in 0..MAX_LINUX_FACT_ENTRIES {
-            exact_pkg
-                .installed_packages
-                .insert(format!("pkg-{idx}"), "1.0".to_owned());
+            pkgs.insert(format!("pkg-{idx}"), "1.0".to_owned());
         }
+        exact_pkg.installed_packages = Some(pkgs);
         assert!(build_facts_evidence_json(FactScope::InstalledPackages, &[], &exact_pkg).is_ok());
-        exact_pkg
-            .installed_packages
-            .insert("pkg-overflow".to_owned(), "1.0".to_owned());
+        if let Some(ref mut map) = exact_pkg.installed_packages {
+            map.insert("pkg-overflow".to_owned(), "1.0".to_owned());
+        }
         assert!(build_facts_evidence_json(FactScope::InstalledPackages, &[], &exact_pkg).is_err());
 
         let mut exact_svc = input.clone();
-        exact_svc.services.clear();
+        let mut svcs = BTreeMap::new();
         for idx in 0..MAX_LINUX_FACT_ENTRIES {
-            exact_svc
-                .services
-                .insert(format!("svc-{idx}"), "active".to_owned());
+            svcs.insert(format!("svc-{idx}"), "active".to_owned());
         }
+        exact_svc.services = Some(svcs);
         assert!(build_facts_evidence_json(FactScope::Services, &[], &exact_svc).is_ok());
-        exact_svc
-            .services
-            .insert("svc-overflow".to_owned(), "active".to_owned());
+        if let Some(ref mut map) = exact_svc.services {
+            map.insert("svc-overflow".to_owned(), "active".to_owned());
+        }
         assert!(build_facts_evidence_json(FactScope::Services, &[], &exact_svc).is_err());
 
         let mut exact_net = input.clone();
-        exact_net.network_interfaces.clear();
+        let mut nets = Vec::with_capacity(MAX_LINUX_FACT_ENTRIES);
         for idx in 0..MAX_LINUX_FACT_ENTRIES {
-            exact_net
-                .network_interfaces
-                .push(LinuxNetworkInterfaceFact {
-                    name: format!("eth{idx}"),
-                    operstate: "up".to_owned(),
-                    mtu: Some(1500),
-                });
+            nets.push(LinuxNetworkInterfaceFact {
+                name: format!("eth{idx}"),
+                operstate: "up".to_owned(),
+                mtu: Some(1500),
+            });
         }
+        exact_net.network_interfaces = Some(nets);
         assert!(build_facts_evidence_json(FactScope::NetworkInterfaces, &[], &exact_net).is_ok());
-        exact_net
-            .network_interfaces
-            .push(LinuxNetworkInterfaceFact {
+        if let Some(ref mut list) = exact_net.network_interfaces {
+            list.push(LinuxNetworkInterfaceFact {
                 name: "eth-overflow".to_owned(),
                 operstate: "up".to_owned(),
                 mtu: Some(1500),
             });
+        }
         assert!(build_facts_evidence_json(FactScope::NetworkInterfaces, &[], &exact_net).is_err());
+
+        // Missing required sections fail closed for their requested scopes.
+        let empty = LinuxHostFactsInput::default();
+        for scope in [
+            FactScope::SystemSummary,
+            FactScope::Hardware,
+            FactScope::OperatingSystem,
+            FactScope::InstalledPackages,
+            FactScope::Services,
+            FactScope::NetworkInterfaces,
+            FactScope::SecurityPosture,
+            FactScope::All,
+        ] {
+            assert!(
+                build_facts_evidence_json(scope, &[], &empty).is_err(),
+                "missing data must fail closed for scope {scope:?}"
+            );
+        }
+
+        let mut missing_mem = input.clone();
+        missing_mem.memory = None;
+        assert!(build_facts_evidence_json(FactScope::Hardware, &[], &missing_mem).is_err());
+        let mut missing_os = input.clone();
+        missing_os.os_release = None;
+        assert!(build_facts_evidence_json(FactScope::OperatingSystem, &[], &missing_os).is_err());
+        let mut missing_boot = input.clone();
+        missing_boot.boot_id = None;
+        assert!(build_facts_evidence_json(FactScope::OperatingSystem, &[], &missing_boot).is_err());
+        let mut missing_uptime = input.clone();
+        missing_uptime.uptime_secs = None;
+        assert!(
+            build_facts_evidence_json(FactScope::OperatingSystem, &[], &missing_uptime).is_err()
+        );
 
         // Safe integer exact bound admitted and +1 rejected in projection too.
         let mut exact_uptime = input.clone();

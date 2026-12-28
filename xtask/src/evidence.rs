@@ -206,6 +206,13 @@ pub(crate) struct CoverageRule {
     pub(crate) path: String,
     pub(crate) min_line_percent: u64,
     pub(crate) requires_zero_mutants: bool,
+    pub(crate) target_os: Option<String>,
+}
+
+impl CoverageRule {
+    pub(crate) fn applies_to_os(&self, host_os: &str) -> bool {
+        self.target_os.as_deref().is_none_or(|os| os == host_os)
+    }
 }
 
 fn parse_quoted_strings(raw: &str) -> Result<Vec<String>, String> {
@@ -249,6 +256,7 @@ pub(crate) fn parse_coverage_rules(gates_toml: &str) -> Result<Vec<CoverageRule>
     let mut current_min: Option<u64> = None;
     let mut current_no_floor = false;
     let mut current_zero_mutants = false;
+    let mut current_target_os: Option<String> = None;
     let mut in_paths_array = false;
 
     let flush_section = |section: &mut Option<String>,
@@ -256,11 +264,13 @@ pub(crate) fn parse_coverage_rules(gates_toml: &str) -> Result<Vec<CoverageRule>
                          min: &mut Option<u64>,
                          no_floor: &mut bool,
                          zero_mutants: &mut bool,
+                         target_os: &mut Option<String>,
                          out: &mut Vec<CoverageRule>|
      -> Result<(), String> {
         if let Some(sec) = section.take() {
             let exempt = *no_floor;
             let req_zero = *zero_mutants;
+            let os_filter = target_os.take();
             *no_floor = false;
             *zero_mutants = false;
             if exempt {
@@ -281,6 +291,7 @@ pub(crate) fn parse_coverage_rules(gates_toml: &str) -> Result<Vec<CoverageRule>
                     path,
                     min_line_percent: min_pct,
                     requires_zero_mutants: req_zero,
+                    target_os: os_filter.clone(),
                 });
             }
         }
@@ -304,6 +315,7 @@ pub(crate) fn parse_coverage_rules(gates_toml: &str) -> Result<Vec<CoverageRule>
                 &mut current_min,
                 &mut current_no_floor,
                 &mut current_zero_mutants,
+                &mut current_target_os,
                 &mut rules,
             )?;
             if header.starts_with("coverage.") {
@@ -351,6 +363,17 @@ pub(crate) fn parse_coverage_rules(gates_toml: &str) -> Result<Vec<CoverageRule>
             && val.trim() == "0"
         {
             current_zero_mutants = true;
+        } else if let Some(rhs) = line.strip_prefix("target_os")
+            && let Some(val) = rhs.trim_start().strip_prefix('=')
+        {
+            let trimmed = val.trim();
+            let Some(os) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+                return Err(format!("invalid target_os value `{trimmed}`"));
+            };
+            if !matches!(os, "linux" | "macos" | "windows" | "freebsd") {
+                return Err(format!("unsupported target_os `{os}` in ci/gates.toml"));
+            }
+            current_target_os = Some(os.to_owned());
         }
     }
     if in_paths_array {
@@ -362,6 +385,7 @@ pub(crate) fn parse_coverage_rules(gates_toml: &str) -> Result<Vec<CoverageRule>
         &mut current_min,
         &mut current_no_floor,
         &mut current_zero_mutants,
+        &mut current_target_os,
         &mut rules,
     )?;
 
@@ -1384,13 +1408,20 @@ pub(crate) fn verify_kani_log_output(harness: &str, log_text: &str) -> Result<()
 }
 
 /// Derive the deduplicated ordered list of source files that require zero surviving viable
-/// non-equivalent mutants across every `[coverage.*]` section in `ci/gates.toml`.
-pub(crate) fn mutation_target_paths(gates_toml: &str) -> Result<Vec<String>, String> {
+/// non-equivalent mutants across every `[coverage.*]` section in `ci/gates.toml` applicable to
+/// `host_os`.
+pub(crate) fn mutation_target_paths_for_os(
+    gates_toml: &str,
+    host_os: &str,
+) -> Result<Vec<String>, String> {
     let rules = parse_coverage_rules(gates_toml)?;
     let mut seen = BTreeSet::new();
     let mut targets = Vec::new();
     for rule in rules {
-        if rule.requires_zero_mutants && seen.insert(rule.path.clone()) {
+        if rule.applies_to_os(host_os)
+            && rule.requires_zero_mutants
+            && seen.insert(rule.path.clone())
+        {
             targets.push(rule.path);
         }
     }
@@ -1398,6 +1429,13 @@ pub(crate) fn mutation_target_paths(gates_toml: &str) -> Result<Vec<String>, Str
         return Err("ci/gates.toml declared zero mutation-gated paths".to_owned());
     }
     Ok(targets)
+}
+
+/// Derive the deduplicated ordered list of source files that require zero surviving viable
+/// non-equivalent mutants across every `[coverage.*]` section in `ci/gates.toml` applicable to
+/// the current host OS.
+pub(crate) fn mutation_target_paths(gates_toml: &str) -> Result<Vec<String>, String> {
+    mutation_target_paths_for_os(gates_toml, std::env::consts::OS)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3885,19 +3923,30 @@ pub(crate) fn classify_test_only_rust_lines(
     Ok((total_lines, test_only_lines))
 }
 
-/// Verify per-file production-only line coverage floors declared in `ci/gates.toml` against a
-/// full `cargo llvm-cov --workspace --locked --json` report and the corresponding Rust source
-/// files.
+/// Verify per-file production-only line coverage floors declared in `ci/gates.toml` for the
+/// current host OS against a full `cargo llvm-cov --workspace --locked --json` report and the
+/// corresponding Rust source files.
 pub(crate) fn verify_llvm_cov_json(
     gates_toml: &str,
     json_report: &str,
     source_files: &BTreeMap<String, String>,
 ) -> Result<(), String> {
+    verify_llvm_cov_json_for_os(gates_toml, json_report, source_files, std::env::consts::OS)
+}
+
+/// Verify per-file production-only line coverage floors declared in `ci/gates.toml` for a
+/// specific `host_os` against a full `cargo llvm-cov --workspace --locked --json` report.
+pub(crate) fn verify_llvm_cov_json_for_os(
+    gates_toml: &str,
+    json_report: &str,
+    source_files: &BTreeMap<String, String>,
+    host_os: &str,
+) -> Result<(), String> {
     let rules = parse_coverage_rules(gates_toml)?;
     let measured = parse_llvm_cov_file_reports(json_report)?;
     let mut violations = Vec::new();
 
-    for rule in &rules {
+    for rule in rules.iter().filter(|rule| rule.applies_to_os(host_os)) {
         let suffix = format!("/{}", rule.path);
         let matches: Vec<_> = measured
             .iter()
@@ -9888,5 +9937,106 @@ fn f() {\n\
             validate_supported_llvm_version("rustc 1.100.1\nLLVM version: 24.0.0\n")
                 .is_err_and(|e| e.contains("unsupported llvm version `24.0.0`"))
         );
+    }
+
+    #[test]
+    fn target_os_scoped_coverage_and_mutation_rules_filter_per_host_os() {
+        let toml = concat!(
+            "[coverage.shared]\n",
+            "paths = [\"crates/demo/src/lib.rs\"]\n",
+            "minimum_line_percent_per_file = 95\n",
+            "maximum_surviving_viable_non_equivalent_mutants_per_file = 0\n",
+            "[coverage.linux_only]\n",
+            "target_os = \"linux\"\n",
+            "paths = [\"crates/demo/src/linux_os.rs\"]\n",
+            "minimum_line_percent_per_file = 95\n",
+            "maximum_surviving_viable_non_equivalent_mutants_per_file = 0\n",
+            "[coverage.macos_only]\n",
+            "target_os = \"macos\"\n",
+            "paths = [\"crates/demo/src/macos_os.rs\"]\n",
+            "minimum_line_percent_per_file = 95\n",
+            "[coverage.windows_only]\n",
+            "target_os = \"windows\"\n",
+            "paths = [\"crates/demo/src/windows_os.rs\"]\n",
+            "minimum_line_percent_per_file = 95\n",
+            "[coverage.freebsd_only]\n",
+            "target_os = \"freebsd\"\n",
+            "paths = [\"crates/demo/src/freebsd_os.rs\"]\n",
+            "minimum_line_percent_per_file = 95\n",
+        );
+        let parsed = parse_coverage_rules(toml);
+        assert!(parsed.is_ok(), "unexpected error: {parsed:?}");
+        let Ok(rules) = parsed else {
+            return;
+        };
+        assert_eq!(rules.len(), 5);
+        assert!(rules[0].applies_to_os("macos"));
+        assert!(rules[0].applies_to_os("linux"));
+        assert!(rules[1].applies_to_os("linux"));
+        assert!(!rules[1].applies_to_os("macos"));
+        assert!(!rules[1].applies_to_os("windows"));
+        assert!(rules[2].applies_to_os("macos"));
+        assert!(rules[3].applies_to_os("windows"));
+        assert!(rules[4].applies_to_os("freebsd"));
+
+        assert_eq!(
+            mutation_target_paths_for_os(toml, "linux"),
+            Ok(vec![
+                "crates/demo/src/lib.rs".to_owned(),
+                "crates/demo/src/linux_os.rs".to_owned(),
+            ])
+        );
+        assert_eq!(
+            mutation_target_paths_for_os(toml, "macos"),
+            Ok(vec!["crates/demo/src/lib.rs".to_owned()])
+        );
+
+        let cov_json = concat!(
+            "{\"data\":[{\"files\":[",
+            "{\"filename\":\"/repo/crates/demo/src/lib.rs\",",
+            "\"segments\":[[1,1,1,true,true,false],[1,25,0,false,false,false]],",
+            "\"summary\":{\"lines\":{\"count\":1,\"covered\":1,\"percent\":100.0}}}",
+            "]}]}"
+        );
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            "crates/demo/src/lib.rs".to_owned(),
+            "pub fn f() -> u32 { 1 }\n".to_owned(),
+        );
+        let two_rule_toml = concat!(
+            "[coverage.shared]\n",
+            "paths = [\"crates/demo/src/lib.rs\"]\n",
+            "minimum_line_percent_per_file = 95\n",
+            "maximum_surviving_viable_non_equivalent_mutants_per_file = 0\n",
+            "[coverage.linux_only]\n",
+            "target_os = \"linux\"\n",
+            "paths = [\"crates/demo/src/linux_os.rs\"]\n",
+            "minimum_line_percent_per_file = 95\n",
+            "maximum_surviving_viable_non_equivalent_mutants_per_file = 0\n",
+        );
+        // On macOS, linux_only is skipped so missing linux_os.rs passes.
+        assert_eq!(
+            verify_llvm_cov_json_for_os(two_rule_toml, cov_json, &sources, "macos"),
+            Ok(())
+        );
+        // On Linux, linux_only is active so missing linux_os.rs fails closed.
+        assert!(verify_llvm_cov_json_for_os(two_rule_toml, cov_json, &sources, "linux").is_err());
+
+        // Non-string and unsupported target_os values fail closed at parse time.
+        let bad_syntax_toml = concat!(
+            "[coverage.bad]\n",
+            "target_os = linux\n",
+            "paths = [\"crates/demo/src/lib.rs\"]\n",
+            "minimum_line_percent_per_file = 95\n",
+        );
+        assert!(parse_coverage_rules(bad_syntax_toml).is_err());
+
+        let bad_os_toml = concat!(
+            "[coverage.bad]\n",
+            "target_os = \"solaris\"\n",
+            "paths = [\"crates/demo/src/lib.rs\"]\n",
+            "minimum_line_percent_per_file = 95\n",
+        );
+        assert!(parse_coverage_rules(bad_os_toml).is_err());
     }
 }

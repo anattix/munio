@@ -249,6 +249,19 @@ pub struct LinuxPostconditionObservation {
     pub observed_value: Option<String>,
 }
 
+/// Policy-derived directory writability exceptions forwarded from [`LinuxHostBackend`] to
+/// [`LinuxSystemOps`] file and postcondition operations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct LinuxDirectoryTrustPolicy {
+    /// Whether group-writable (`0o020`) managed directories are explicitly permitted for the
+    /// target path by `FileTargetPolicy::group_writable_exception_roots` (or world-writable
+    /// exception roots).
+    pub allow_group_writable: bool,
+    /// Whether world-writable (`0o002`) managed directories are explicitly permitted for the
+    /// target path by `FileTargetPolicy::world_writable_exception_roots`.
+    pub allow_world_writable: bool,
+}
+
 /// Injectable low-level Linux OS execution port consumed by [`LinuxHostBackend`].
 ///
 /// Separates deterministic policy/confinement/evidence logic from live Linux syscalls so the full
@@ -256,23 +269,32 @@ pub struct LinuxPostconditionObservation {
 /// all host OSes while `linux_os::LinuxOsSystemOps` (available on Linux targets) provides the live Linux `rustix`
 /// implementation.
 pub trait LinuxSystemOps {
-    /// Collect Linux host facts for `scope`.
+    /// Collect Linux host facts for `scope`, honoring cooperative cancellation and monotonic
+    /// deadlines on `ctx`.
     ///
     /// # Errors
     ///
-    /// Returns [`LinuxHostError`] if reading or parsing host fact sources fails.
-    fn collect_facts(&mut self, scope: FactScope) -> Result<LinuxHostFactsInput, LinuxHostError>;
+    /// Returns [`LinuxHostError`] if reading or parsing host fact sources fails or `ctx` expires.
+    fn collect_facts(
+        &mut self,
+        scope: FactScope,
+        ctx: &HostStepExecutionContext<'_>,
+    ) -> Result<LinuxHostFactsInput, LinuxHostError>;
 
-    /// Execute a confined Linux managed file mutation (`EnsurePresent` or `EnsureAbsent`).
+    /// Execute a confined Linux managed file mutation (`EnsurePresent` or `EnsureAbsent`),
+    /// enforcing `dir_trust` on managed directories and honoring `ctx` cancellation/deadlines.
     ///
     /// # Errors
     ///
-    /// Returns [`LinuxHostError`] on confinement, symlink, hardlink, or I/O failure.
+    /// Returns [`LinuxHostError`] on confinement, symlink, hardlink, timeout, cancellation, or
+    /// I/O failure.
     fn apply_file_operation(
         &mut self,
         resolved: &ResolvedLinuxPath,
         cmd: &ManageFileCommand,
         validated_mode: Option<u32>,
+        dir_trust: LinuxDirectoryTrustPolicy,
+        ctx: &HostStepExecutionContext<'_>,
     ) -> Result<LinuxFileOpResult, LinuxHostError>;
 
     /// Execute a narrowed Linux policy setting mutation (`sysctl`, `pam`, `systemd-unit`,
@@ -280,56 +302,62 @@ pub trait LinuxSystemOps {
     ///
     /// # Errors
     ///
-    /// Returns [`LinuxHostError`] if applying the setting fails.
+    /// Returns [`LinuxHostError`] if applying the setting fails or `ctx` expires.
     fn apply_policy_setting(
         &mut self,
         backend: LinuxPolicyBackend,
         cmd: &ApplyPolicySettingCommand,
         proc_sys_components: Option<&[String]>,
+        ctx: &HostStepExecutionContext<'_>,
     ) -> Result<LinuxPolicyOpResult, LinuxHostError>;
 
     /// Execute a narrowed Linux service management command (`systemd` or `openrc`).
     ///
     /// # Errors
     ///
-    /// Returns [`LinuxHostError`] if the service operation fails.
+    /// Returns [`LinuxHostError`] if the service operation fails or `ctx` expires.
     fn manage_service(
         &mut self,
         manager: LinuxServiceManager,
         cmd: &ManageServiceCommand,
+        ctx: &HostStepExecutionContext<'_>,
     ) -> Result<LinuxServiceOpResult, LinuxHostError>;
 
     /// Execute a narrowed Linux package management transaction (`apt`, `dnf`, `rpm`, or `apk`).
     ///
     /// # Errors
     ///
-    /// Returns [`LinuxHostError`] if the package operation fails.
+    /// Returns [`LinuxHostError`] if the package operation fails or `ctx` expires.
     fn manage_package(
         &mut self,
         manager: LinuxPackageManager,
         cmd: &ManagePackageCommand,
+        ctx: &HostStepExecutionContext<'_>,
     ) -> Result<LinuxPackageOpResult, LinuxHostError>;
 
     /// Arm a Linux reboot checkpoint with a bounded delay.
     ///
     /// # Errors
     ///
-    /// Returns [`LinuxHostError`] if scheduling the reboot fails.
+    /// Returns [`LinuxHostError`] if scheduling the reboot fails or `ctx` expires.
     fn schedule_reboot(
         &mut self,
         cmd: &ScheduleRebootCommand,
+        ctx: &HostStepExecutionContext<'_>,
     ) -> Result<LinuxRebootOpResult, LinuxHostError>;
 
-    /// Observe a read-only Linux postcondition target (with `resolved_file` populated whenever
-    /// `cmd.check_kind == PostconditionCheckKind::FileDigest`).
+    /// Observe a read-only Linux postcondition target (with `resolved_file` and `dir_trust`
+    /// populated whenever `cmd.check_kind == PostconditionCheckKind::FileDigest`).
     ///
     /// # Errors
     ///
-    /// Returns [`LinuxHostError`] if reading the postcondition subject fails.
+    /// Returns [`LinuxHostError`] if reading the postcondition subject fails or `ctx` expires.
     fn verify_postcondition(
         &mut self,
         cmd: &VerifyPostconditionCommand,
         resolved_file: Option<&ResolvedLinuxPath>,
+        dir_trust: LinuxDirectoryTrustPolicy,
+        ctx: &HostStepExecutionContext<'_>,
     ) -> Result<LinuxPostconditionObservation, LinuxHostError>;
 }
 
@@ -518,6 +546,26 @@ where
     S: LinuxSystemOps,
     H: HostEvidenceHasher,
 {
+    fn directory_trust_for_path(&self, path: &HostFilePath) -> LinuxDirectoryTrustPolicy {
+        let allow_world_writable = self
+            .command_policy
+            .file
+            .world_writable_exception_roots
+            .iter()
+            .any(|root| path.is_strict_descendant_of(root));
+        let allow_group_writable = allow_world_writable
+            || self
+                .command_policy
+                .file
+                .group_writable_exception_roots
+                .iter()
+                .any(|root| path.is_strict_descendant_of(root));
+        LinuxDirectoryTrustPolicy {
+            allow_group_writable,
+            allow_world_writable,
+        }
+    }
+
     fn handle_inspect_facts(
         &mut self,
         step: &VerifiedHostStep,
@@ -527,7 +575,7 @@ where
         Self::check_ctx_budget(ctx)?;
         let raw_facts = self
             .ops
-            .collect_facts(cmd.scope)
+            .collect_facts(cmd.scope, ctx)
             .map_err(LinuxHostError::into_host_error)?;
         let payload = build_facts_evidence_json(cmd.scope, &cmd.include_keys, &raw_facts)
             .map_err(LinuxHostError::into_host_error)?;
@@ -546,26 +594,14 @@ where
             Err(err) => return self.refuse(step, &err),
         };
 
-        let allow_world = self
-            .command_policy
-            .file
-            .world_writable_exception_roots
-            .iter()
-            .any(|root| cmd.path.is_strict_descendant_of(root));
-        let allow_group = allow_world
-            || self
-                .command_policy
-                .file
-                .group_writable_exception_roots
-                .iter()
-                .any(|root| cmd.path.is_strict_descendant_of(root));
+        let dir_trust = self.directory_trust_for_path(&cmd.path);
 
         let validated_mode = match cmd.mode_octal {
             Some(mode) => {
                 match validate_linux_file_mode_bits(
                     u32::from(mode.bits()),
-                    allow_group,
-                    allow_world,
+                    dir_trust.allow_group_writable,
+                    dir_trust.allow_world_writable,
                 ) {
                     Ok(bits) => Some(bits),
                     Err(err) => return self.refuse(step, &err),
@@ -624,7 +660,7 @@ where
         Self::check_ctx_budget(ctx)?;
         let op_res = self
             .ops
-            .apply_file_operation(&resolved, cmd, validated_mode)
+            .apply_file_operation(&resolved, cmd, validated_mode, dir_trust, ctx)
             .map_err(LinuxHostError::into_host_error)?;
 
         if let Some(expected) = expected_sha512
@@ -700,7 +736,7 @@ where
         Self::check_ctx_budget(ctx)?;
         let op_res = self
             .ops
-            .apply_policy_setting(linux_backend, cmd, proc_sys_components.as_deref())
+            .apply_policy_setting(linux_backend, cmd, proc_sys_components.as_deref(), ctx)
             .map_err(LinuxHostError::into_host_error)?;
 
         let mut payload = BTreeMap::new();
@@ -748,7 +784,7 @@ where
         Self::check_ctx_budget(ctx)?;
         let op_res = self
             .ops
-            .manage_service(linux_manager, cmd)
+            .manage_service(linux_manager, cmd, ctx)
             .map_err(LinuxHostError::into_host_error)?;
 
         let mut payload = BTreeMap::new();
@@ -814,7 +850,7 @@ where
         Self::check_ctx_budget(ctx)?;
         let op_res = self
             .ops
-            .manage_package(linux_manager, cmd)
+            .manage_package(linux_manager, cmd, ctx)
             .map_err(LinuxHostError::into_host_error)?;
 
         if let Some(expected) = expected_artifact_sha512
@@ -880,7 +916,7 @@ where
         Self::check_ctx_budget(ctx)?;
         let op_res = self
             .ops
-            .schedule_reboot(cmd)
+            .schedule_reboot(cmd, ctx)
             .map_err(LinuxHostError::into_host_error)?;
         if !op_res.scheduled {
             return self.fail_with_evidence(
@@ -916,7 +952,7 @@ where
         cmd: &VerifyPostconditionCommand,
         ctx: &HostStepExecutionContext<'_>,
     ) -> Result<HostStepExecutionOutput, HostError> {
-        let resolved_file = if cmd.check_kind == PostconditionCheckKind::FileDigest {
+        let (resolved_file, dir_trust) = if cmd.check_kind == PostconditionCheckKind::FileDigest {
             let parsed_path = match HostFilePath::parse(&cmd.subject_id) {
                 Ok(p) => p,
                 Err(_) => {
@@ -928,18 +964,21 @@ where
                     );
                 }
             };
-            match resolve_managed_linux_path(&parsed_path, &self.command_policy.file, true) {
-                Ok(r) => Some(r),
-                Err(err) => return self.refuse(step, &err),
-            }
+            let resolved =
+                match resolve_managed_linux_path(&parsed_path, &self.command_policy.file, true) {
+                    Ok(r) => r,
+                    Err(err) => return self.refuse(step, &err),
+                };
+            let trust = self.directory_trust_for_path(&parsed_path);
+            (Some(resolved), trust)
         } else {
-            None
+            (None, LinuxDirectoryTrustPolicy::default())
         };
 
         Self::check_ctx_budget(ctx)?;
         let observation = self
             .ops
-            .verify_postcondition(cmd, resolved_file.as_ref())
+            .verify_postcondition(cmd, resolved_file.as_ref(), dir_trust, ctx)
             .map_err(LinuxHostError::into_host_error)?;
 
         if let Some(expected_digest) = cmd.expected_digest
@@ -1065,7 +1104,7 @@ mod tests {
         DETAIL_CODE_LINUX_POLICY_BACKEND_UNSUPPORTED, DETAIL_CODE_LINUX_POSTCONDITION_MISMATCH,
         DETAIL_CODE_LINUX_SERVICE_MANAGER_UNSUPPORTED, DETAIL_CODE_LINUX_SYSTEM_OP_FAILED,
     };
-    use crate::facts::LinuxOsRelease;
+    use crate::facts::{LinuxCpuFacts, LinuxMemoryFacts, LinuxOsRelease};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
     type SigningKeyTuple = (String, String, Vec<u8>);
@@ -1813,6 +1852,7 @@ mod tests {
         postcondition_obs: Option<LinuxPostconditionObservation>,
         last_proc_sys: Option<Vec<String>>,
         last_resolved_root: Option<String>,
+        last_dir_trust: Option<LinuxDirectoryTrustPolicy>,
         fail_ops: bool,
     }
 
@@ -1829,6 +1869,7 @@ mod tests {
         fn collect_facts(
             &mut self,
             _scope: FactScope,
+            _ctx: &HostStepExecutionContext<'_>,
         ) -> Result<LinuxHostFactsInput, LinuxHostError> {
             self.facts_calls += 1;
             if self.fail_ops {
@@ -1846,7 +1887,18 @@ mod tests {
                     pretty_name: Some("Debian 13".to_owned()),
                     build_id: None,
                 }),
+                memory: Some(LinuxMemoryFacts {
+                    mem_total_kib: 16_384_000,
+                    mem_available_kib: 12_000_000,
+                    swap_total_kib: 4_096_000,
+                    swap_free_kib: 4_096_000,
+                }),
+                cpu: Some(LinuxCpuFacts {
+                    logical_cpus: 8,
+                    model_name: Some("Test CPU".to_owned()),
+                }),
                 uptime_secs: Some(3600),
+                boot_id: Some("0193a8b2-7c4d-4e01-8a9b-0123456789ab".to_owned()),
                 ..LinuxHostFactsInput::default()
             })
         }
@@ -1856,9 +1908,12 @@ mod tests {
             resolved: &ResolvedLinuxPath,
             cmd: &ManageFileCommand,
             validated_mode: Option<u32>,
+            dir_trust: LinuxDirectoryTrustPolicy,
+            _ctx: &HostStepExecutionContext<'_>,
         ) -> Result<LinuxFileOpResult, LinuxHostError> {
             self.file_calls += 1;
             self.last_resolved_root = Some(resolved.managed_root().to_owned());
+            self.last_dir_trust = Some(dir_trust);
             if self.fail_ops {
                 return Err(LinuxHostError::SystemOperationFailed("mock file fail"));
             }
@@ -1879,6 +1934,7 @@ mod tests {
             _backend: LinuxPolicyBackend,
             _cmd: &ApplyPolicySettingCommand,
             proc_sys_components: Option<&[String]>,
+            _ctx: &HostStepExecutionContext<'_>,
         ) -> Result<LinuxPolicyOpResult, LinuxHostError> {
             self.policy_calls += 1;
             self.last_proc_sys = proc_sys_components.map(<[String]>::to_vec);
@@ -1895,6 +1951,7 @@ mod tests {
             &mut self,
             _manager: LinuxServiceManager,
             cmd: &ManageServiceCommand,
+            _ctx: &HostStepExecutionContext<'_>,
         ) -> Result<LinuxServiceOpResult, LinuxHostError> {
             self.service_calls += 1;
             if self.fail_ops {
@@ -1910,6 +1967,7 @@ mod tests {
             &mut self,
             _manager: LinuxPackageManager,
             cmd: &ManagePackageCommand,
+            _ctx: &HostStepExecutionContext<'_>,
         ) -> Result<LinuxPackageOpResult, LinuxHostError> {
             self.package_calls += 1;
             if self.fail_ops {
@@ -1932,6 +1990,7 @@ mod tests {
         fn schedule_reboot(
             &mut self,
             cmd: &ScheduleRebootCommand,
+            _ctx: &HostStepExecutionContext<'_>,
         ) -> Result<LinuxRebootOpResult, LinuxHostError> {
             self.reboot_calls += 1;
             if self.fail_ops {
@@ -1947,8 +2006,11 @@ mod tests {
             &mut self,
             _cmd: &VerifyPostconditionCommand,
             resolved_file: Option<&ResolvedLinuxPath>,
+            dir_trust: LinuxDirectoryTrustPolicy,
+            _ctx: &HostStepExecutionContext<'_>,
         ) -> Result<LinuxPostconditionObservation, LinuxHostError> {
             self.postcondition_calls += 1;
+            self.last_dir_trust = Some(dir_trust);
             if let Some(res) = resolved_file {
                 self.last_resolved_root = Some(res.managed_root().to_owned());
             }
@@ -2301,6 +2363,13 @@ mod tests {
             ops.last_resolved_root.as_deref(),
             Some("/etc/munio-managed")
         );
+        assert_eq!(
+            ops.last_dir_trust,
+            Some(LinuxDirectoryTrustPolicy {
+                allow_group_writable: true,
+                allow_world_writable: false,
+            })
+        );
         assert_eq!(resp.map(|r| r.outcome), Some(HostStepOutcome::Applied));
 
         // 2a. ManageFile EnsurePresent + world-writable exception root
@@ -2332,6 +2401,13 @@ mod tests {
         )?;
         assert!(matches!(res, Ok(HostConnectionOutcome::Executed(_))));
         assert_eq!(ops.file_calls, 1);
+        assert_eq!(
+            ops.last_dir_trust,
+            Some(LinuxDirectoryTrustPolicy {
+                allow_group_writable: true,
+                allow_world_writable: true,
+            })
+        );
         assert_eq!(resp.map(|r| r.outcome), Some(HostStepOutcome::Applied));
 
         // 2b. ManageFile EnsureAbsent
@@ -2355,6 +2431,13 @@ mod tests {
         )?;
         assert!(matches!(res, Ok(HostConnectionOutcome::Executed(_))));
         assert_eq!(ops.file_calls, 1);
+        assert_eq!(
+            ops.last_dir_trust,
+            Some(LinuxDirectoryTrustPolicy {
+                allow_group_writable: false,
+                allow_world_writable: false,
+            })
+        );
         assert_eq!(resp.map(|r| r.outcome), Some(HostStepOutcome::Applied));
 
         // 2c. ManageFile digest mismatch -> Failed with canonical detail_code

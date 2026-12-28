@@ -14,8 +14,11 @@
 //!   backends, cooperative cancellation and monotonic deadline checks, and domain-separated
 //!   canonical MCJ-1 evidence digests in [`backend`].
 //! - On Linux targets (`cfg(target_os = "linux")`), live `SO_PEERCRED` `UnixStream` IPC server
-//!   connections and dirfd-pinned `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` filesystem
-//!   operations via `rustix` (`default-features = false`, `use-libc`).
+//!   connections with monotonic total-deadline enforcement, dirfd-pinned `openat2` / `O_PATH`
+//!   confinement, live atomic `EnsurePresent` file writes (via a `LinuxContentSource` seam) and
+//!   confined `EnsureAbsent` removals, live `os-release`/`procfs`/`sysfs` fact collection, and
+//!   explicit fail-closed refusal for unattached privileged service/package/policy/reboot runners
+//!   via `rustix` (`default-features = false`, `use-libc`).
 //!
 //! # Examples
 //!
@@ -50,10 +53,10 @@ pub mod ipc;
 pub mod linux_os;
 
 pub use backend::{
-    DOMAIN_HOST_LINUX_EVIDENCE_SHA512, LinuxFileOpResult, LinuxHostBackend, LinuxPackageManager,
-    LinuxPackageOpResult, LinuxPolicyBackend, LinuxPolicyOpResult, LinuxPostconditionObservation,
-    LinuxRebootOpResult, LinuxServiceManager, LinuxServiceOpResult, LinuxSystemOps,
-    domain_host_linux_evidence_sha512,
+    DOMAIN_HOST_LINUX_EVIDENCE_SHA512, LinuxDirectoryTrustPolicy, LinuxFileOpResult,
+    LinuxHostBackend, LinuxPackageManager, LinuxPackageOpResult, LinuxPolicyBackend,
+    LinuxPolicyOpResult, LinuxPostconditionObservation, LinuxRebootOpResult, LinuxServiceManager,
+    LinuxServiceOpResult, LinuxSystemOps, domain_host_linux_evidence_sha512,
 };
 pub use confinement::{
     MAX_LINUX_RELATIVE_COMPONENTS, MAX_SYSCTL_KEY_SEGMENTS, ResolvedLinuxPath,
@@ -76,8 +79,11 @@ pub use facts::{
 pub use ipc::{
     MAX_LINUX_SOCKET_TIMEOUT_MICROS, MIN_LINUX_SOCKET_TIMEOUT_MICROS, ReadIoDisposition,
     WriteIoDisposition, clamp_linux_socket_timeout, classify_read_io_error_kind,
-    classify_write_io_error_kind, ensure_linux_ipc_supported_for_target,
-    peer_identity_from_linux_ucred,
+    classify_write_io_error_kind, peer_identity_from_linux_ucred, read_chunk_with_deadline,
+    remaining_socket_deadline_timeout, write_frame_with_deadline,
 };
 #[cfg(target_os = "linux")]
-pub use linux_os::{LinuxOsSystemOps, LinuxUnixSocketConnection};
+pub use linux_os::{
+    InMemoryLinuxContentSource, LinuxContentSource, LinuxOsSystemOps, LinuxUnixSocketConnection,
+    NoContentSource,
+};
