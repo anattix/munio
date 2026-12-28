@@ -1,0 +1,1201 @@
+//! WS-Man SOAP 1.2 envelope builders, hardened XML response parsers, `RelatesTo` correlation,
+//! and strict canonical RFC 4648 Base64 encoding/decoding.
+
+use crate::error::WinRmError;
+use crate::xml::{XmlDocument, XmlElement, escape_xml_attr, escape_xml_text, parse_document};
+
+/// Canonical WS-Man SOAP 1.2 content type required on every WinRM request and response.
+pub const WSMAN_SOAP_CONTENT_TYPE: &str = "application/soap+xml;charset=UTF-8";
+
+/// Default WS-Man ResourceURI for `[MS-PSRP]` PowerShell remoting shells.
+pub const DEFAULT_PSRP_RESOURCE_URI: &str =
+    "http://schemas.microsoft.com/powershell/Microsoft.PowerShell";
+
+/// Maximum admitted WS-Man SOAP envelope size in bytes (`512 KiB`).
+pub const MAX_WSMAN_ENVELOPE_BYTES: usize = 512 * 1024;
+
+/// Maximum length of a sanitized SOAP fault code or reason stored in [`WsManFault`].
+const MAX_FAULT_FIELD_LEN: usize = 256;
+
+const SOAP_ENV_NS: &str = "http://www.w3.org/2003/05/soap-envelope";
+const WSA_NS: &str = "http://schemas.xmlsoap.org/ws/2004/08/addressing";
+const WSMAN_NS: &str = "http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd";
+const RSP_NS: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell";
+const PSRP_NS: &str = "http://schemas.microsoft.com/powershell";
+const WSMAN_ID_NS: &str = "http://schemas.dmtf.org/wbem/wsman/identity/1/wsmanidentity.xsd";
+
+const ACTION_CREATE: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer/Create";
+const ACTION_DELETE: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer/Delete";
+const ACTION_COMMAND: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Command";
+const ACTION_SEND: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Send";
+const ACTION_RECEIVE: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Receive";
+const ACTION_SIGNAL: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Signal";
+const SIGNAL_TERMINATE: &str =
+    "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/signal/terminate";
+const COMMAND_STATE_DONE: &str =
+    "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done";
+const COMMAND_STATE_RUNNING: &str =
+    "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Running";
+const COMMAND_STATE_PENDING: &str =
+    "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Pending";
+
+const BASE64_ENCODE_TABLE: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Error returned by strict RFC 4648 standard Base64 decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Base64Error {
+    /// Input byte length is not a multiple of 4.
+    InvalidLength,
+    /// Input contains a byte outside the RFC 4648 alphabet or misplaced `=`.
+    InvalidByte,
+    /// Non-zero trailing padding bits detected.
+    NonCanonicalPadding,
+}
+
+/// Encode `input` into caller-provided `out` buffer as canonical RFC 4648 Base64.
+pub(crate) fn encode_base64_into(input: &[u8], out: &mut [u8]) -> Option<usize> {
+    let needed = input.len().div_ceil(3).checked_mul(4)?;
+    if out.len() < needed {
+        return None;
+    }
+    let mut pos = 0usize;
+    let (chunks, rem) = input.as_chunks::<3>();
+    for chunk in chunks {
+        let n = u32::from_be_bytes([0, chunk[0], chunk[1], chunk[2]]);
+        out[pos] = BASE64_ENCODE_TABLE[((n >> 18) & 0x3F) as usize];
+        out[pos + 1] = BASE64_ENCODE_TABLE[((n >> 12) & 0x3F) as usize];
+        out[pos + 2] = BASE64_ENCODE_TABLE[((n >> 6) & 0x3F) as usize];
+        out[pos + 3] = BASE64_ENCODE_TABLE[(n & 0x3F) as usize];
+        pos += 4;
+    }
+    match rem.len() {
+        1 => {
+            let n = u32::from_be_bytes([0, rem[0], 0, 0]);
+            out[pos] = BASE64_ENCODE_TABLE[((n >> 18) & 0x3F) as usize];
+            out[pos + 1] = BASE64_ENCODE_TABLE[((n >> 12) & 0x3F) as usize];
+            out[pos + 2] = b'=';
+            out[pos + 3] = b'=';
+            pos += 4;
+        }
+        2 => {
+            let n = u32::from_be_bytes([0, rem[0], rem[1], 0]);
+            out[pos] = BASE64_ENCODE_TABLE[((n >> 18) & 0x3F) as usize];
+            out[pos + 1] = BASE64_ENCODE_TABLE[((n >> 12) & 0x3F) as usize];
+            out[pos + 2] = BASE64_ENCODE_TABLE[((n >> 6) & 0x3F) as usize];
+            out[pos + 3] = b'=';
+            pos += 4;
+        }
+        _ => {}
+    }
+    Some(pos)
+}
+
+/// Encode `input` bytes using canonical RFC 4648 standard Base64 with `=` padding.
+#[must_use]
+pub fn encode_base64_strict(input: &[u8]) -> String {
+    let needed = input.len().div_ceil(3) * 4;
+    let mut buf = vec![0u8; needed];
+    let written = encode_base64_into(input, &mut buf).unwrap_or(0);
+    let mut out = String::with_capacity(written);
+    for &b in &buf[..written] {
+        out.push(char::from(b));
+    }
+    out
+}
+
+const fn decode_b64_val(b: u8) -> Result<u8, Base64Error> {
+    match b {
+        b'A'..=b'Z' => Ok(b - b'A'),
+        b'a'..=b'z' => Ok(b - b'a' + 26),
+        b'0'..=b'9' => Ok(b - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err(Base64Error::InvalidByte),
+    }
+}
+
+/// Decode canonical RFC 4648 standard Base64 into caller-provided `out` slice.
+pub(crate) fn decode_base64_into(bytes: &[u8], out: &mut [u8]) -> Result<usize, Base64Error> {
+    if !bytes.len().is_multiple_of(4) {
+        return Err(Base64Error::InvalidLength);
+    }
+    if bytes.is_empty() {
+        return Ok(0);
+    }
+    let max_out = (bytes.len() / 4) * 3;
+    if out.len() < max_out {
+        return Err(Base64Error::InvalidLength);
+    }
+    let mut pos = 0usize;
+    let (quads, _) = bytes.as_chunks::<4>();
+    let total = quads.len();
+    for (q_idx, quad) in quads.iter().enumerate() {
+        let is_last = q_idx + 1 == total;
+        let v0 = decode_b64_val(quad[0])?;
+        let v1 = decode_b64_val(quad[1])?;
+        if quad[2] == b'=' {
+            if !is_last || quad[3] != b'=' {
+                return Err(Base64Error::InvalidByte);
+            }
+            if (v1 & 0x0F) != 0 {
+                return Err(Base64Error::NonCanonicalPadding);
+            }
+            out[pos] = (v0 << 2) + (v1 >> 4);
+            pos += 1;
+        } else {
+            let v2 = decode_b64_val(quad[2])?;
+            if quad[3] == b'=' {
+                if !is_last {
+                    return Err(Base64Error::InvalidByte);
+                }
+                if (v2 & 0x03) != 0 {
+                    return Err(Base64Error::NonCanonicalPadding);
+                }
+                out[pos] = (v0 << 2) + (v1 >> 4);
+                out[pos + 1] = (v1 << 4) + (v2 >> 2);
+                pos += 2;
+            } else {
+                let v3 = decode_b64_val(quad[3])?;
+                out[pos] = (v0 << 2) + (v1 >> 4);
+                out[pos + 1] = (v1 << 4) + (v2 >> 2);
+                out[pos + 2] = (v2 << 6) + v3;
+                pos += 3;
+            }
+        }
+    }
+    Ok(pos)
+}
+
+/// Decode canonical RFC 4648 standard Base64 with strict padding validation.
+///
+/// # Errors
+///
+/// Returns [`Base64Error`] on invalid length, alphabet, misplaced `=`, or non-zero padding bits.
+pub fn decode_base64_strict(input: &str) -> Result<Vec<u8>, Base64Error> {
+    let bytes = input.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err(Base64Error::InvalidLength);
+    }
+    let mut out = vec![0u8; (bytes.len() / 4) * 3];
+    let len = decode_base64_into(bytes, &mut out)?;
+    out.truncate(len);
+    Ok(out)
+}
+
+/// Parsed WS-Man `IdentifyResponse` metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsManIdentifyResponse {
+    /// Reported WS-Man protocol version URI.
+    pub protocol_version: String,
+    /// Reported product vendor string.
+    pub product_vendor: String,
+    /// Reported product version string.
+    pub product_version: String,
+}
+
+/// Parsed WS-Man `Create` response carrying the remote `ShellId` and optional initial PSRP
+/// creation payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsManCreateResponse {
+    /// Remote shell identifier assigned by WinRM.
+    pub shell_id: String,
+    /// Optional raw PSRP fragment bytes returned inside `creationXml` (if present).
+    pub creation_bytes: Option<Vec<u8>>,
+}
+
+/// Parsed WS-Man `Command` response carrying the remote `CommandId`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsManCommandResponse {
+    /// Remote command identifier assigned by WinRM.
+    pub command_id: String,
+}
+
+/// Parsed WS-Man `CommandState` from a `ReceiveResponse`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CommandState {
+    /// Command is still executing (`CommandState/Running`).
+    Running,
+    /// Command is awaiting input (`CommandState/Pending`).
+    Pending,
+    /// Command has finished (`CommandState/Done`).
+    Done,
+}
+
+/// Decoded stream chunk carried in a WS-Man `ReceiveResponse`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsManStreamChunk {
+    /// Stream name (`"stdout"` or `"stderr"`).
+    pub name: String,
+    /// Optional command identifier associated with this stream chunk.
+    pub command_id: Option<String>,
+    /// Decoded raw binary bytes (PSRP fragment stream).
+    pub bytes: Vec<u8>,
+}
+
+/// Parsed WS-Man `ReceiveResponse`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsManReceiveResponse {
+    /// Decoded stream chunks in wire order.
+    pub streams: Vec<WsManStreamChunk>,
+    /// Optional reported command state.
+    pub command_state: Option<CommandState>,
+}
+
+/// Sanitized SOAP 1.2 `Fault` details.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsManFault {
+    /// Fault code or subcode value (bounded).
+    pub code: String,
+    /// Fault reason text (bounded).
+    pub reason: String,
+}
+
+fn validate_wsman_id(id: &str, field_err: &'static str) -> Result<(), WinRmError> {
+    if id.is_empty() || id.len() > 128 {
+        return Err(WinRmError::Validation(field_err));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b':' | b'_' | b'.'))
+    {
+        return Err(WinRmError::Validation(field_err));
+    }
+    Ok(())
+}
+
+fn validate_https_url(url: &str) -> Result<(), WinRmError> {
+    if !url.starts_with("https://") || url.len() > 320 {
+        return Err(WinRmError::Validation(
+            "wsman target URL must use https:// and stay within length bounds",
+        ));
+    }
+    if url
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'@')
+    {
+        return Err(WinRmError::Validation(
+            "wsman target URL contains disallowed whitespace, control, or credential characters",
+        ));
+    }
+    Ok(())
+}
+
+fn format_guid_uuid(bytes: &[u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
+}
+
+/// Format a deterministic `uuid:<hex>` WS-Addressing `MessageID` from 16 bytes.
+#[must_use]
+pub fn format_message_id(bytes: &[u8; 16]) -> String {
+    format!("uuid:{}", format_guid_uuid(bytes))
+}
+
+fn build_soap_envelope(header_inner: &str, body_inner: &str) -> Result<Vec<u8>, WinRmError> {
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:w=\"{WSMAN_NS}\" xmlns:rsp=\"{RSP_NS}\" xmlns:p=\"{PSRP_NS}\">\
+<s:Header>{header_inner}</s:Header>\
+<s:Body>{body_inner}</s:Body>\
+</s:Envelope>"
+    );
+    if xml.len() > MAX_WSMAN_ENVELOPE_BYTES {
+        return Err(WinRmError::WsMan(
+            "outbound wsman SOAP envelope exceeds MAX_WSMAN_ENVELOPE_BYTES",
+        ));
+    }
+    Ok(xml.into_bytes())
+}
+
+/// Build a non-secret WS-Man `Identify` SOAP 1.2 probe envelope.
+///
+/// # Errors
+///
+/// Returns [`WinRmError::WsMan`] if the envelope exceeds [`MAX_WSMAN_ENVELOPE_BYTES`].
+pub fn build_identify_envelope() -> Result<Vec<u8>, WinRmError> {
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<s:Envelope xmlns:s=\"{SOAP_ENV_NS}\" xmlns:wsmid=\"{WSMAN_ID_NS}\">\
+<s:Header/>\
+<s:Body><wsmid:Identify/></s:Body>\
+</s:Envelope>"
+    );
+    Ok(xml.into_bytes())
+}
+
+/// Build a WS-Man `Create` envelope opening a PSRP RunspacePool shell with `creation_fragments`
+/// encoded in Base64 inside `p:creationXml`.
+///
+/// # Errors
+///
+/// Returns [`WinRmError::Validation`] or [`WinRmError::WsMan`] on invalid inputs or oversized
+/// envelope.
+pub fn build_create_envelope(
+    to_url: &str,
+    resource_uri: &str,
+    message_id: &str,
+    shell_id_hint: &str,
+    creation_fragments: &[u8],
+) -> Result<Vec<u8>, WinRmError> {
+    validate_https_url(to_url)?;
+    validate_wsman_id(message_id, "invalid wsman message_id")?;
+    validate_wsman_id(shell_id_hint, "invalid wsman shell_id")?;
+    if !resource_uri.starts_with("http://schemas.microsoft.com/powershell/") {
+        return Err(WinRmError::Validation(
+            "wsman PSRP resource_uri must use the Microsoft PowerShell namespace",
+        ));
+    }
+    if creation_fragments.is_empty() {
+        return Err(WinRmError::Validation(
+            "wsman Create creation_fragments must be non-empty",
+        ));
+    }
+    let to_esc = escape_xml_text(to_url)?;
+    let uri_esc = escape_xml_text(resource_uri)?;
+    let mid_esc = escape_xml_text(message_id)?;
+    let sid_esc = escape_xml_attr(shell_id_hint)?;
+    let b64 = encode_base64_strict(creation_fragments);
+
+    let header = format!(
+        "<a:To>{to_esc}</a:To>\
+<w:ResourceURI s:mustUnderstand=\"true\">{uri_esc}</w:ResourceURI>\
+<a:ReplyTo><a:Address s:mustUnderstand=\"true\">http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</a:Address></a:ReplyTo>\
+<a:Action s:mustUnderstand=\"true\">{ACTION_CREATE}</a:Action>\
+<w:MaxEnvelopeSize s:mustUnderstand=\"true\">{MAX_WSMAN_ENVELOPE_BYTES}</w:MaxEnvelopeSize>\
+<a:MessageID>{mid_esc}</a:MessageID>\
+<w:OptionSet s:mustUnderstand=\"true\"><w:Option Name=\"protocolversion\">2.3</w:Option></w:OptionSet>"
+    );
+    let body = format!(
+        "<rsp:Shell ShellId=\"{sid_esc}\">\
+<rsp:InputStreams>stdin pr</rsp:InputStreams>\
+<rsp:OutputStreams>stdout</rsp:OutputStreams>\
+<p:creationXml>{b64}</p:creationXml>\
+</rsp:Shell>"
+    );
+    build_soap_envelope(&header, &body)
+}
+
+/// Build a WS-Man `Command` envelope launching a PSRP pipeline (`CREATE_PIPELINE` fragments
+/// Base64-encoded inside `rsp:Arguments`).
+///
+/// # Errors
+///
+/// Returns [`WinRmError::Validation`] or [`WinRmError::WsMan`] on invalid parameters.
+pub fn build_command_envelope(
+    to_url: &str,
+    resource_uri: &str,
+    message_id: &str,
+    shell_id: &str,
+    command_id: &str,
+    psrp_fragments: &[u8],
+) -> Result<Vec<u8>, WinRmError> {
+    validate_https_url(to_url)?;
+    validate_wsman_id(message_id, "invalid wsman message_id")?;
+    validate_wsman_id(shell_id, "invalid wsman shell_id")?;
+    validate_wsman_id(command_id, "invalid wsman command_id")?;
+    if psrp_fragments.is_empty() {
+        return Err(WinRmError::Validation(
+            "wsman Command psrp_fragments must be non-empty",
+        ));
+    }
+    let to_esc = escape_xml_text(to_url)?;
+    let uri_esc = escape_xml_text(resource_uri)?;
+    let mid_esc = escape_xml_text(message_id)?;
+    let sid_esc = escape_xml_text(shell_id)?;
+    let cid_esc = escape_xml_attr(command_id)?;
+    let b64 = encode_base64_strict(psrp_fragments);
+
+    let header = format!(
+        "<a:To>{to_esc}</a:To>\
+<w:ResourceURI s:mustUnderstand=\"true\">{uri_esc}</w:ResourceURI>\
+<a:ReplyTo><a:Address s:mustUnderstand=\"true\">http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</a:Address></a:ReplyTo>\
+<a:Action s:mustUnderstand=\"true\">{ACTION_COMMAND}</a:Action>\
+<w:MaxEnvelopeSize s:mustUnderstand=\"true\">{MAX_WSMAN_ENVELOPE_BYTES}</w:MaxEnvelopeSize>\
+<a:MessageID>{mid_esc}</a:MessageID>\
+<w:SelectorSet><w:Selector Name=\"ShellId\">{sid_esc}</w:Selector></w:SelectorSet>"
+    );
+    let body = format!(
+        "<rsp:CommandLine CommandId=\"{cid_esc}\">\
+<rsp:Command/>\
+<rsp:Arguments>{b64}</rsp:Arguments>\
+</rsp:CommandLine>"
+    );
+    build_soap_envelope(&header, &body)
+}
+
+/// Build a WS-Man `Send` envelope delivering PSRP input fragments (`stdin`) to an active command.
+///
+/// # Errors
+///
+/// Returns [`WinRmError::Validation`] or [`WinRmError::WsMan`] on invalid parameters.
+pub fn build_send_envelope(
+    to_url: &str,
+    resource_uri: &str,
+    message_id: &str,
+    shell_id: &str,
+    command_id: &str,
+    stream_bytes: &[u8],
+    end_of_stream: bool,
+) -> Result<Vec<u8>, WinRmError> {
+    validate_https_url(to_url)?;
+    validate_wsman_id(message_id, "invalid wsman message_id")?;
+    validate_wsman_id(shell_id, "invalid wsman shell_id")?;
+    validate_wsman_id(command_id, "invalid wsman command_id")?;
+    let to_esc = escape_xml_text(to_url)?;
+    let uri_esc = escape_xml_text(resource_uri)?;
+    let mid_esc = escape_xml_text(message_id)?;
+    let sid_esc = escape_xml_text(shell_id)?;
+    let cid_esc = escape_xml_attr(command_id)?;
+    let b64 = encode_base64_strict(stream_bytes);
+    let end_attr = if end_of_stream { " End=\"true\"" } else { "" };
+
+    let header = format!(
+        "<a:To>{to_esc}</a:To>\
+<w:ResourceURI s:mustUnderstand=\"true\">{uri_esc}</w:ResourceURI>\
+<a:ReplyTo><a:Address s:mustUnderstand=\"true\">http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</a:Address></a:ReplyTo>\
+<a:Action s:mustUnderstand=\"true\">{ACTION_SEND}</a:Action>\
+<w:MaxEnvelopeSize s:mustUnderstand=\"true\">{MAX_WSMAN_ENVELOPE_BYTES}</w:MaxEnvelopeSize>\
+<a:MessageID>{mid_esc}</a:MessageID>\
+<w:SelectorSet><w:Selector Name=\"ShellId\">{sid_esc}</w:Selector></w:SelectorSet>"
+    );
+    let body = format!(
+        "<rsp:Send><rsp:Stream Name=\"stdin\" CommandId=\"{cid_esc}\"{end_attr}>{b64}</rsp:Stream></rsp:Send>"
+    );
+    build_soap_envelope(&header, &body)
+}
+
+/// Build a WS-Man `Receive` envelope polling `stdout` PSRP fragments for a shell or specific
+/// command.
+///
+/// # Errors
+///
+/// Returns [`WinRmError::Validation`] or [`WinRmError::WsMan`] on invalid parameters.
+pub fn build_receive_envelope(
+    to_url: &str,
+    resource_uri: &str,
+    message_id: &str,
+    shell_id: &str,
+    command_id: Option<&str>,
+) -> Result<Vec<u8>, WinRmError> {
+    validate_https_url(to_url)?;
+    validate_wsman_id(message_id, "invalid wsman message_id")?;
+    validate_wsman_id(shell_id, "invalid wsman shell_id")?;
+    let cmd_attr = if let Some(cid) = command_id {
+        validate_wsman_id(cid, "invalid wsman command_id")?;
+        format!(" CommandId=\"{}\"", escape_xml_attr(cid)?)
+    } else {
+        String::new()
+    };
+    let to_esc = escape_xml_text(to_url)?;
+    let uri_esc = escape_xml_text(resource_uri)?;
+    let mid_esc = escape_xml_text(message_id)?;
+    let sid_esc = escape_xml_text(shell_id)?;
+
+    let header = format!(
+        "<a:To>{to_esc}</a:To>\
+<w:ResourceURI s:mustUnderstand=\"true\">{uri_esc}</w:ResourceURI>\
+<a:ReplyTo><a:Address s:mustUnderstand=\"true\">http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</a:Address></a:ReplyTo>\
+<a:Action s:mustUnderstand=\"true\">{ACTION_RECEIVE}</a:Action>\
+<w:MaxEnvelopeSize s:mustUnderstand=\"true\">{MAX_WSMAN_ENVELOPE_BYTES}</w:MaxEnvelopeSize>\
+<a:MessageID>{mid_esc}</a:MessageID>\
+<w:SelectorSet><w:Selector Name=\"ShellId\">{sid_esc}</w:Selector></w:SelectorSet>"
+    );
+    let body = format!(
+        "<rsp:Receive><rsp:DesiredStream{cmd_attr}>stdout</rsp:DesiredStream></rsp:Receive>"
+    );
+    build_soap_envelope(&header, &body)
+}
+
+/// Build a WS-Man `Signal` (`terminate`) envelope closing a finished or aborted pipeline command.
+///
+/// # Errors
+///
+/// Returns [`WinRmError::Validation`] or [`WinRmError::WsMan`] on invalid parameters.
+pub fn build_signal_terminate_envelope(
+    to_url: &str,
+    resource_uri: &str,
+    message_id: &str,
+    shell_id: &str,
+    command_id: &str,
+) -> Result<Vec<u8>, WinRmError> {
+    validate_https_url(to_url)?;
+    validate_wsman_id(message_id, "invalid wsman message_id")?;
+    validate_wsman_id(shell_id, "invalid wsman shell_id")?;
+    validate_wsman_id(command_id, "invalid wsman command_id")?;
+    let to_esc = escape_xml_text(to_url)?;
+    let uri_esc = escape_xml_text(resource_uri)?;
+    let mid_esc = escape_xml_text(message_id)?;
+    let sid_esc = escape_xml_text(shell_id)?;
+    let cid_esc = escape_xml_attr(command_id)?;
+
+    let header = format!(
+        "<a:To>{to_esc}</a:To>\
+<w:ResourceURI s:mustUnderstand=\"true\">{uri_esc}</w:ResourceURI>\
+<a:ReplyTo><a:Address s:mustUnderstand=\"true\">http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</a:Address></a:ReplyTo>\
+<a:Action s:mustUnderstand=\"true\">{ACTION_SIGNAL}</a:Action>\
+<w:MaxEnvelopeSize s:mustUnderstand=\"true\">{MAX_WSMAN_ENVELOPE_BYTES}</w:MaxEnvelopeSize>\
+<a:MessageID>{mid_esc}</a:MessageID>\
+<w:SelectorSet><w:Selector Name=\"ShellId\">{sid_esc}</w:Selector></w:SelectorSet>"
+    );
+    let body = format!(
+        "<rsp:Signal CommandId=\"{cid_esc}\"><rsp:Code>{SIGNAL_TERMINATE}</rsp:Code></rsp:Signal>"
+    );
+    build_soap_envelope(&header, &body)
+}
+
+/// Build a WS-Man `Delete` envelope tearing down a RunspacePool shell.
+///
+/// # Errors
+///
+/// Returns [`WinRmError::Validation`] or [`WinRmError::WsMan`] on invalid parameters.
+pub fn build_delete_envelope(
+    to_url: &str,
+    resource_uri: &str,
+    message_id: &str,
+    shell_id: &str,
+) -> Result<Vec<u8>, WinRmError> {
+    validate_https_url(to_url)?;
+    validate_wsman_id(message_id, "invalid wsman message_id")?;
+    validate_wsman_id(shell_id, "invalid wsman shell_id")?;
+    let to_esc = escape_xml_text(to_url)?;
+    let uri_esc = escape_xml_text(resource_uri)?;
+    let mid_esc = escape_xml_text(message_id)?;
+    let sid_esc = escape_xml_text(shell_id)?;
+
+    let header = format!(
+        "<a:To>{to_esc}</a:To>\
+<w:ResourceURI s:mustUnderstand=\"true\">{uri_esc}</w:ResourceURI>\
+<a:ReplyTo><a:Address s:mustUnderstand=\"true\">http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</a:Address></a:ReplyTo>\
+<a:Action s:mustUnderstand=\"true\">{ACTION_DELETE}</a:Action>\
+<w:MaxEnvelopeSize s:mustUnderstand=\"true\">{MAX_WSMAN_ENVELOPE_BYTES}</w:MaxEnvelopeSize>\
+<a:MessageID>{mid_esc}</a:MessageID>\
+<w:SelectorSet><w:Selector Name=\"ShellId\">{sid_esc}</w:Selector></w:SelectorSet>"
+    );
+    build_soap_envelope(&header, "")
+}
+
+fn truncate_fault_text(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > MAX_FAULT_FIELD_LEN {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Probe a non-200 HTTP SOAP response body for a structured SOAP 1.2 `<s:Fault>` without
+/// requiring a `RelatesTo` header.
+pub(crate) fn parse_soap_fault(xml_bytes: &[u8]) -> Result<(), WinRmError> {
+    let _ = parse_soap_body_and_check_fault(xml_bytes, None)?;
+    Ok(())
+}
+
+fn parse_soap_body_and_check_fault(
+    xml_bytes: &[u8],
+    expected_relates_to: Option<&str>,
+) -> Result<XmlDocument, WinRmError> {
+    if xml_bytes.len() > MAX_WSMAN_ENVELOPE_BYTES {
+        return Err(WinRmError::WsMan(
+            "inbound wsman SOAP envelope exceeds MAX_WSMAN_ENVELOPE_BYTES",
+        ));
+    }
+    let doc = parse_document(xml_bytes)?;
+    if doc.root.local_name != "Envelope" {
+        return Err(WinRmError::WsMan("SOAP response root is not Envelope"));
+    }
+    if let Some(expected) = expected_relates_to {
+        let header = doc
+            .root
+            .child_by_local("Header")
+            .ok_or(WinRmError::WsMan("SOAP response missing Header"))?;
+        let relates_to = header
+            .child_by_local("RelatesTo")
+            .ok_or(WinRmError::WsMan("SOAP response missing RelatesTo"))?;
+        if relates_to.text.trim() != expected {
+            return Err(WinRmError::WsMan(
+                "SOAP response RelatesTo does not match request MessageID",
+            ));
+        }
+    }
+    let body = doc
+        .root
+        .child_by_local("Body")
+        .ok_or(WinRmError::WsMan("SOAP response missing Body"))?;
+    if let Some(fault) = body.child_by_local("Fault") {
+        let code = fault
+            .child_by_local("Code")
+            .and_then(|c| {
+                c.child_by_local("Subcode")
+                    .and_then(|s| s.child_by_local("Value"))
+                    .or_else(|| c.child_by_local("Value"))
+            })
+            .map(|v| truncate_fault_text(&v.text))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| String::from("soap:Fault"));
+        let reason = fault
+            .child_by_local("Reason")
+            .and_then(|r| r.child_by_local("Text"))
+            .map(|t| truncate_fault_text(&t.text))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| String::from("unspecified SOAP fault"));
+        return Err(WinRmError::SoapFault { code, reason });
+    }
+    Ok(doc)
+}
+
+fn find_descendant_by_local<'a>(elem: &'a XmlElement, local: &str) -> Option<&'a XmlElement> {
+    for child in &elem.children {
+        if child.local_name == local {
+            return Some(child);
+        }
+        if let Some(found) = find_descendant_by_local(child, local) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Parse a WS-Man `IdentifyResponse` SOAP 1.2 document.
+///
+/// # Errors
+///
+/// Returns [`WinRmError::Xml`], [`WinRmError::WsMan`], or [`WinRmError::SoapFault`].
+pub fn parse_identify_response(xml_bytes: &[u8]) -> Result<WsManIdentifyResponse, WinRmError> {
+    let doc = parse_soap_body_and_check_fault(xml_bytes, None)?;
+    let body = doc
+        .root
+        .child_by_local("Body")
+        .ok_or(WinRmError::WsMan("IdentifyResponse missing Body"))?;
+    let resp = body
+        .child_by_local("IdentifyResponse")
+        .ok_or(WinRmError::WsMan("missing IdentifyResponse element"))?;
+    let protocol_version = resp
+        .child_by_local("ProtocolVersion")
+        .map(|e| e.text.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or(WinRmError::WsMan(
+            "IdentifyResponse missing ProtocolVersion",
+        ))?;
+    let product_vendor = resp
+        .child_by_local("ProductVendor")
+        .map(|e| e.text.trim().to_owned())
+        .unwrap_or_default();
+    let product_version = resp
+        .child_by_local("ProductVersion")
+        .map(|e| e.text.trim().to_owned())
+        .unwrap_or_default();
+    Ok(WsManIdentifyResponse {
+        protocol_version,
+        product_vendor,
+        product_version,
+    })
+}
+
+/// Parse a WS-Man `Create` response, verifying `RelatesTo == expected_message_id` and extracting
+/// the remote `ShellId`.
+///
+/// # Errors
+///
+/// Returns [`WinRmError::Xml`], [`WinRmError::WsMan`], or [`WinRmError::SoapFault`].
+pub fn parse_create_response(
+    xml_bytes: &[u8],
+    expected_message_id: &str,
+) -> Result<WsManCreateResponse, WinRmError> {
+    let doc = parse_soap_body_and_check_fault(xml_bytes, Some(expected_message_id))?;
+    let body = doc
+        .root
+        .child_by_local("Body")
+        .ok_or(WinRmError::WsMan("Create response missing Body"))?;
+    let shell_id = find_descendant_by_local(body, "Selector")
+        .filter(|sel| sel.attr_by_local("Name") == Some("ShellId"))
+        .map(|sel| sel.text.trim().to_owned())
+        .or_else(|| find_descendant_by_local(body, "ShellId").map(|e| e.text.trim().to_owned()))
+        .ok_or(WinRmError::WsMan("Create response missing ShellId"))?;
+    validate_wsman_id(&shell_id, "invalid ShellId in Create response")?;
+
+    let creation_bytes = if let Some(elem) = find_descendant_by_local(body, "creationXml") {
+        let trimmed = elem.text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(
+                decode_base64_strict(trimmed)
+                    .map_err(|_| WinRmError::WsMan("invalid base64 in creationXml"))?,
+            )
+        }
+    } else {
+        None
+    };
+
+    Ok(WsManCreateResponse {
+        shell_id,
+        creation_bytes,
+    })
+}
+
+/// Parse a WS-Man `CommandResponse`, verifying `RelatesTo == expected_message_id` and extracting
+/// `CommandId`.
+///
+/// # Errors
+///
+/// Returns [`WinRmError::Xml`], [`WinRmError::WsMan`], or [`WinRmError::SoapFault`].
+pub fn parse_command_response(
+    xml_bytes: &[u8],
+    expected_message_id: &str,
+) -> Result<WsManCommandResponse, WinRmError> {
+    let doc = parse_soap_body_and_check_fault(xml_bytes, Some(expected_message_id))?;
+    let body = doc
+        .root
+        .child_by_local("Body")
+        .ok_or(WinRmError::WsMan("Command response missing Body"))?;
+    let resp = body
+        .child_by_local("CommandResponse")
+        .ok_or(WinRmError::WsMan("missing CommandResponse element"))?;
+    let command_id = resp
+        .child_by_local("CommandId")
+        .map(|e| e.text.trim().to_owned())
+        .ok_or(WinRmError::WsMan("CommandResponse missing CommandId"))?;
+    validate_wsman_id(&command_id, "invalid CommandId in CommandResponse")?;
+    Ok(WsManCommandResponse { command_id })
+}
+
+/// Parse a WS-Man `ReceiveResponse`, verifying `RelatesTo == expected_message_id`, decoding all
+/// non-empty Base64 stream chunks, and classifying `CommandState`.
+///
+/// # Errors
+///
+/// Returns [`WinRmError::Xml`], [`WinRmError::WsMan`], or [`WinRmError::SoapFault`].
+pub fn parse_receive_response(
+    xml_bytes: &[u8],
+    expected_message_id: &str,
+) -> Result<WsManReceiveResponse, WinRmError> {
+    let doc = parse_soap_body_and_check_fault(xml_bytes, Some(expected_message_id))?;
+    let body = doc
+        .root
+        .child_by_local("Body")
+        .ok_or(WinRmError::WsMan("Receive response missing Body"))?;
+    let resp = body
+        .child_by_local("ReceiveResponse")
+        .ok_or(WinRmError::WsMan("missing ReceiveResponse element"))?;
+
+    let mut streams = Vec::new();
+    for stream_elem in resp.children_by_local("Stream") {
+        let name = stream_elem
+            .attr_by_local("Name")
+            .ok_or(WinRmError::WsMan(
+                "ReceiveResponse Stream missing Name attribute",
+            ))?
+            .to_owned();
+        let command_id = stream_elem.attr_by_local("CommandId").map(str::to_owned);
+        let trimmed = stream_elem.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let bytes = decode_base64_strict(trimmed)
+            .map_err(|_| WinRmError::WsMan("invalid base64 in ReceiveResponse Stream"))?;
+        streams.push(WsManStreamChunk {
+            name,
+            command_id,
+            bytes,
+        });
+    }
+
+    let command_state = if let Some(cs) = resp.child_by_local("CommandState") {
+        let state_uri = cs
+            .attr_by_local("State")
+            .ok_or(WinRmError::WsMan("CommandState missing State attribute"))?;
+        match state_uri {
+            COMMAND_STATE_DONE => Some(CommandState::Done),
+            COMMAND_STATE_RUNNING => Some(CommandState::Running),
+            COMMAND_STATE_PENDING => Some(CommandState::Pending),
+            _ => {
+                return Err(WinRmError::WsMan("unrecognized CommandState URI"));
+            }
+        }
+    } else {
+        None
+    };
+
+    Ok(WsManReceiveResponse {
+        streams,
+        command_state,
+    })
+}
+
+/// Validate a WS-Man `SignalResponse` envelope (`RelatesTo` match + absence of SOAP fault).
+///
+/// # Errors
+///
+/// Returns [`WinRmError::Xml`], [`WinRmError::WsMan`], or [`WinRmError::SoapFault`].
+pub fn parse_signal_response(
+    xml_bytes: &[u8],
+    expected_message_id: &str,
+) -> Result<(), WinRmError> {
+    let _ = parse_soap_body_and_check_fault(xml_bytes, Some(expected_message_id))?;
+    Ok(())
+}
+
+/// Validate a WS-Man `Delete` response envelope (`RelatesTo` match + absence of SOAP fault).
+///
+/// # Errors
+///
+/// Returns [`WinRmError::Xml`], [`WinRmError::WsMan`], or [`WinRmError::SoapFault`].
+pub fn parse_delete_response(
+    xml_bytes: &[u8],
+    expected_message_id: &str,
+) -> Result<(), WinRmError> {
+    let _ = parse_soap_body_and_check_fault(xml_bytes, Some(expected_message_id))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_base64_roundtrip_and_negative_vectors() {
+        for sample in [
+            b"".as_slice(),
+            b"a",
+            b"ab",
+            b"abc",
+            b"abcd",
+            b"Munio-WinRM-PSRP-21.0",
+        ] {
+            let enc = encode_base64_strict(sample);
+            assert_eq!(decode_base64_strict(&enc), Ok(sample.to_vec()));
+        }
+        assert_eq!(decode_base64_strict("abc"), Err(Base64Error::InvalidLength));
+        assert_eq!(decode_base64_strict("ab=c"), Err(Base64Error::InvalidByte));
+        assert_eq!(
+            decode_base64_strict("ab==AAAA"),
+            Err(Base64Error::InvalidByte)
+        );
+        assert_eq!(
+            decode_base64_strict("abc=AAAA"),
+            Err(Base64Error::InvalidByte)
+        );
+        assert_eq!(decode_base64_strict("ab$="), Err(Base64Error::InvalidByte));
+        // Non-zero trailing padding bits
+        assert_eq!(
+            decode_base64_strict("AB=="),
+            Err(Base64Error::NonCanonicalPadding)
+        );
+        assert_eq!(
+            decode_base64_strict("AAB="),
+            Err(Base64Error::NonCanonicalPadding)
+        );
+        // Tiny out buffer fails cleanly
+        assert_eq!(encode_base64_into(b"abc", &mut [0u8; 2]), None);
+        assert_eq!(
+            decode_base64_into(b"AAAA", &mut [0u8; 2]),
+            Err(Base64Error::InvalidLength)
+        );
+    }
+
+    #[test]
+    fn builds_and_parses_all_wsman_envelopes_with_relates_to_and_faults() {
+        let mid = format_message_id(&[1; 16]);
+        assert!(mid.starts_with("uuid:01010101-"));
+        let to = "https://win01.example.com:5986/wsman";
+
+        let id_env = build_identify_envelope();
+        assert!(id_env.is_ok());
+
+        assert!(
+            build_create_envelope(
+                "http://plain:5985/wsman",
+                DEFAULT_PSRP_RESOURCE_URI,
+                &mid,
+                "shell-1",
+                b"frag"
+            )
+            .is_err()
+        );
+        assert!(
+            build_create_envelope(
+                "https://user@host:5986/wsman",
+                DEFAULT_PSRP_RESOURCE_URI,
+                &mid,
+                "shell-1",
+                b"frag"
+            )
+            .is_err()
+        );
+        assert!(build_create_envelope(to, "http://evil/uri", &mid, "shell-1", b"frag").is_err());
+        assert!(
+            build_create_envelope(to, DEFAULT_PSRP_RESOURCE_URI, &mid, "shell-1", b"").is_err()
+        );
+        assert!(
+            build_create_envelope(to, DEFAULT_PSRP_RESOURCE_URI, "bad id", "shell-1", b"f")
+                .is_err()
+        );
+
+        assert!(
+            build_create_envelope(to, DEFAULT_PSRP_RESOURCE_URI, &mid, "shell-1", b"frag").is_ok()
+        );
+        assert!(
+            build_command_envelope(
+                to,
+                DEFAULT_PSRP_RESOURCE_URI,
+                &mid,
+                "shell-1",
+                "cmd-1",
+                b"frag"
+            )
+            .is_ok()
+        );
+        assert!(
+            build_command_envelope(to, DEFAULT_PSRP_RESOURCE_URI, &mid, "shell-1", "cmd-1", b"")
+                .is_err()
+        );
+        assert!(
+            build_send_envelope(
+                to,
+                DEFAULT_PSRP_RESOURCE_URI,
+                &mid,
+                "shell-1",
+                "cmd-1",
+                b"in",
+                true
+            )
+            .is_ok()
+        );
+        assert!(
+            build_send_envelope(
+                to,
+                DEFAULT_PSRP_RESOURCE_URI,
+                &mid,
+                "shell-1",
+                "cmd-1",
+                b"in",
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            build_receive_envelope(
+                to,
+                DEFAULT_PSRP_RESOURCE_URI,
+                &mid,
+                "shell-1",
+                Some("cmd-1")
+            )
+            .is_ok()
+        );
+        assert!(
+            build_receive_envelope(to, DEFAULT_PSRP_RESOURCE_URI, &mid, "shell-1", None).is_ok()
+        );
+        assert!(
+            build_signal_terminate_envelope(
+                to,
+                DEFAULT_PSRP_RESOURCE_URI,
+                &mid,
+                "shell-1",
+                "cmd-1"
+            )
+            .is_ok()
+        );
+        assert!(build_delete_envelope(to, DEFAULT_PSRP_RESOURCE_URI, &mid, "shell-1").is_ok());
+
+        // Identify response
+        let id_resp = br#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
+            <s:Header/>
+            <s:Body><wsmid:IdentifyResponse xmlns:wsmid="http://schemas.dmtf.org/wbem/wsman/identity/1/wsmanidentity.xsd">
+              <wsmid:ProtocolVersion>http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd</wsmid:ProtocolVersion>
+              <wsmid:ProductVendor>Microsoft Corporation</wsmid:ProductVendor>
+              <wsmid:ProductVersion>OS: 10.0.26100</wsmid:ProductVersion>
+            </wsmid:IdentifyResponse></s:Body>
+        </s:Envelope>"#;
+        let parsed_id = parse_identify_response(id_resp).ok();
+        assert!(parsed_id.is_some());
+        if let Some(p) = parsed_id {
+            assert_eq!(p.product_vendor, "Microsoft Corporation");
+        }
+
+        // Create response + RelatesTo mismatch check
+        let b64_creation = encode_base64_strict(b"init-frag");
+        let create_resp = format!(
+            "<s:Envelope><s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header><s:Body>\
+            <x:ResourceCreated><w:ReferenceParameters><w:SelectorSet>\
+            <w:Selector Name=\"ShellId\">shell-42</w:Selector></w:SelectorSet></w:ReferenceParameters></x:ResourceCreated>\
+            <p:creationXml>{b64_creation}</p:creationXml></s:Body></s:Envelope>"
+        );
+        assert!(parse_create_response(create_resp.as_bytes(), "uuid:wrong").is_err());
+        let parsed_create = parse_create_response(create_resp.as_bytes(), &mid).ok();
+        assert_eq!(
+            parsed_create,
+            Some(WsManCreateResponse {
+                shell_id: String::from("shell-42"),
+                creation_bytes: Some(b"init-frag".to_vec()),
+            })
+        );
+
+        // Command response
+        let cmd_resp = format!(
+            "<s:Envelope><s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header><s:Body>\
+            <rsp:CommandResponse><rsp:CommandId>cmd-99</rsp:CommandId></rsp:CommandResponse>\
+            </s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_command_response(cmd_resp.as_bytes(), &mid),
+            Ok(WsManCommandResponse {
+                command_id: String::from("cmd-99"),
+            })
+        );
+
+        // Receive response
+        let chunk_b64 = encode_base64_strict(b"frag-bytes");
+        let recv_resp = format!(
+            "<s:Envelope><s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header><s:Body>\
+            <rsp:ReceiveResponse>\
+            <rsp:Stream Name=\"stdout\" CommandId=\"cmd-99\">{chunk_b64}</rsp:Stream>\
+            <rsp:Stream Name=\"stdout\" CommandId=\"cmd-99\"></rsp:Stream>\
+            <rsp:CommandState State=\"{COMMAND_STATE_DONE}\"/>\
+            </rsp:ReceiveResponse></s:Body></s:Envelope>"
+        );
+        let parsed_recv = parse_receive_response(recv_resp.as_bytes(), &mid).ok();
+        assert_eq!(
+            parsed_recv,
+            Some(WsManReceiveResponse {
+                streams: vec![WsManStreamChunk {
+                    name: String::from("stdout"),
+                    command_id: Some(String::from("cmd-99")),
+                    bytes: b"frag-bytes".to_vec(),
+                }],
+                command_state: Some(CommandState::Done),
+            })
+        );
+
+        // Signal & Delete responses
+        let empty_ok = format!(
+            "<s:Envelope><s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header><s:Body/></s:Envelope>"
+        );
+        assert!(parse_signal_response(empty_ok.as_bytes(), &mid).is_ok());
+        assert!(parse_delete_response(empty_ok.as_bytes(), &mid).is_ok());
+
+        // SOAP Fault
+        let fault_xml = format!(
+            "<s:Envelope><s:Header><a:RelatesTo>{mid}</a:RelatesTo></s:Header><s:Body>\
+            <s:Fault><s:Code><s:Value>s:Receiver</s:Value><s:Subcode><s:Value>w:AccessDenied</s:Value></s:Subcode></s:Code>\
+            <s:Reason><s:Text>Access is denied.</s:Text></s:Reason></s:Fault>\
+            </s:Body></s:Envelope>"
+        );
+        assert_eq!(
+            parse_signal_response(fault_xml.as_bytes(), &mid),
+            Err(WinRmError::SoapFault {
+                code: String::from("w:AccessDenied"),
+                reason: String::from("Access is denied."),
+            })
+        );
+        assert_eq!(
+            parse_soap_fault(fault_xml.as_bytes()),
+            Err(WinRmError::SoapFault {
+                code: String::from("w:AccessDenied"),
+                reason: String::from("Access is denied."),
+            })
+        );
+
+        // Exact boundary checks for WS-Man IDs, URLs, envelope sizes, and fault truncation.
+        assert!(validate_wsman_id("", "empty").is_err());
+        assert!(validate_wsman_id(&"a".repeat(128), "exact").is_ok());
+        assert!(validate_wsman_id(&"a".repeat(129), "over").is_err());
+
+        let exact_url_320 = format!("https://{}", "a".repeat(312));
+        let over_url_321 = format!("https://{}", "a".repeat(313));
+        assert!(validate_https_url(&exact_url_320).is_ok());
+        assert!(validate_https_url(&over_url_321).is_err());
+        assert!(validate_https_url("https://host\x01/wsman").is_err());
+        assert!(validate_https_url("https://host /wsman").is_err());
+        assert!(validate_https_url("https://user@host/wsman").is_err());
+
+        let empty_env_len = build_soap_envelope("", "").map(|v| v.len()).unwrap_or(0);
+        let exact_body = "x".repeat(MAX_WSMAN_ENVELOPE_BYTES - empty_env_len);
+        let over_body = "x".repeat(MAX_WSMAN_ENVELOPE_BYTES - empty_env_len + 1);
+        assert!(build_soap_envelope("", &exact_body).is_ok());
+        assert!(build_soap_envelope("", &over_body).is_err());
+
+        let exact_fault = "f".repeat(MAX_FAULT_FIELD_LEN);
+        assert_eq!(truncate_fault_text(&exact_fault), exact_fault);
+        let over_fault = "f".repeat(MAX_FAULT_FIELD_LEN + 1);
+        assert_eq!(truncate_fault_text(&over_fault).len(), MAX_FAULT_FIELD_LEN);
+        let utf8_boundary_fault = format!("{}\u{00E9}", "f".repeat(MAX_FAULT_FIELD_LEN - 1));
+        assert_eq!(
+            truncate_fault_text(&utf8_boundary_fault).len(),
+            MAX_FAULT_FIELD_LEN - 1
+        );
+
+        // Exact MAX_WSMAN_ENVELOPE_BYTES inbound parse check (trailing XML whitespace avoids single-node text limit).
+        let base_in = "<s:Envelope><s:Header/><s:Body/></s:Envelope>";
+        let pad_len = MAX_WSMAN_ENVELOPE_BYTES - base_in.len();
+        let exact_in = format!("{base_in}{}", " ".repeat(pad_len));
+        assert_eq!(exact_in.len(), MAX_WSMAN_ENVELOPE_BYTES);
+        assert!(parse_soap_body_and_check_fault(exact_in.as_bytes(), None).is_ok());
+        let mut over_in = exact_in.into_bytes();
+        over_in.push(b' ');
+        assert!(parse_soap_body_and_check_fault(&over_in, None).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_wsman_base64_roundtrip_and_canonical_decode() {
+        let len: usize = kani::any();
+        kani::assume(len <= 6);
+        let input: [u8; 6] = kani::any();
+        let mut enc_buf = [0u8; 8];
+        let enc_len = encode_base64_into(&input[..len], &mut enc_buf);
+        assert!(enc_len.is_some());
+        kani::cover!(len == 0);
+        kani::cover!(len == 6);
+        if let Some(elen) = enc_len {
+            let mut dec_buf = [0u8; 6];
+            let dec_len = decode_base64_into(&enc_buf[..elen], &mut dec_buf);
+            assert_eq!(dec_len, Ok(len));
+            assert_eq!(&dec_buf[..len], &input[..len]);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_wsman_base64_arbitrary_quad_no_panic_and_canonical() {
+        let quad: [u8; 4] = kani::any();
+        let mut dec_buf = [0u8; 3];
+        let dec_res = decode_base64_into(&quad, &mut dec_buf);
+        kani::cover!(dec_res.is_ok());
+        kani::cover!(dec_res.is_err());
+        if let Ok(dlen) = dec_res {
+            let mut reenc = [0u8; 4];
+            let rlen = encode_base64_into(&dec_buf[..dlen], &mut reenc);
+            assert_eq!(rlen, Some(4));
+            assert_eq!(reenc, quad);
+        }
+    }
+}

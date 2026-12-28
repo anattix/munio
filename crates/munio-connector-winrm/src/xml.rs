@@ -1,0 +1,1130 @@
+//! Hardened, zero-dependency, bounded XML 1.0 parser and escaper for WS-Man SOAP 1.2 and
+//! `[MS-PSRP]` CLIXML payloads.
+//!
+//! Security invariants enforced unconditionally:
+//! - Rejects `<!DOCTYPE`, `<!ENTITY`, `<!ELEMENT`, `<!ATTLIST`, `<!NOTATION`, and any markup
+//!   declaration (`<!` other than strictly bounded comments `<!-- ... -->` without `--` inside).
+//! - Rejects CDATA sections (`<![CDATA[`) and unexpected processing instructions (`<?...?>` other
+//!   than a single leading UTF-8 `<?xml ...?>` declaration).
+//! - Rejects unknown named entity references (admitting only the 5 predefined XML 1.0 entities
+//!   `&lt;`, `&gt;`, `&amp;`, `&quot;`, `&apos;` and strictly bounded numeric character references
+//!   whose decoded scalar is legal in XML 1.0).
+//! - Enforces hard ceilings on input byte size, nesting depth, element count, attributes per
+//!   element, tag/attribute name length, and text payload length.
+//! - Rejects duplicate attributes on the same element, mismatched/unclosed tags, illegal XML 1.0
+//!   control characters, and non-whitespace trailing content after the root element.
+
+use std::collections::BTreeMap;
+
+use crate::error::WinRmError;
+
+/// Maximum admitted XML document size in bytes (`1 MiB`).
+pub const MAX_XML_BYTES: usize = 1024 * 1024;
+
+/// Maximum admitted element nesting depth.
+pub const MAX_XML_DEPTH: usize = 32;
+
+/// Maximum admitted total elements in one XML document.
+pub const MAX_XML_ELEMENTS: usize = 4_096;
+
+/// Maximum admitted attributes on a single XML element.
+pub const MAX_XML_ATTRS_PER_ELEMENT: usize = 32;
+
+/// Maximum admitted byte length of an element or attribute name (including namespace prefix).
+pub const MAX_XML_NAME_BYTES: usize = 128;
+
+/// Maximum admitted byte length of a single decoded text or attribute value.
+pub const MAX_XML_TEXT_BYTES: usize = 256 * 1024;
+
+/// Parsed XML 1.0 document containing a single validated root element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XmlDocument {
+    /// Root element of the document.
+    pub root: XmlElement,
+}
+
+/// Parsed XML 1.0 element node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XmlElement {
+    /// Raw qualified tag name (for example `s:Envelope` or `ShellId`).
+    pub name: String,
+    /// Unprefixed local tag name (for example `Envelope` or `ShellId`).
+    pub local_name: String,
+    /// Validated attributes keyed by raw attribute name (duplicate names rejected at parse time).
+    pub attributes: BTreeMap<String, String>,
+    /// Ordered child elements.
+    pub children: Vec<Self>,
+    /// Concatenated decoded character data directly inside this element.
+    pub text: String,
+}
+
+impl XmlElement {
+    /// Return the first direct child whose `local_name` matches `local`.
+    #[must_use]
+    pub fn child_by_local(&self, local: &str) -> Option<&Self> {
+        self.children.iter().find(|c| c.local_name == local)
+    }
+
+    /// Return all direct children whose `local_name` matches `local`.
+    #[must_use]
+    pub fn children_by_local(&self, local: &str) -> Vec<&Self> {
+        self.children
+            .iter()
+            .filter(|c| c.local_name == local)
+            .collect()
+    }
+
+    /// Look up an attribute value by exact name or local name (ignoring namespace prefix).
+    #[must_use]
+    pub fn attr_by_local(&self, local: &str) -> Option<&str> {
+        if let Some(val) = self.attributes.get(local) {
+            return Some(val.as_str());
+        }
+        self.attributes
+            .iter()
+            .find(|(k, _)| split_local_name(k) == local)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Returns `true` iff `ch` is a legal XML 1.0 scalar value (`#x9 | #xA | #xD | [#x20-#xD7FF] |
+/// [#xE000-#xFFFD] | [#x10000-#x10FFFF]`).
+#[must_use]
+pub const fn is_valid_xml_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+    )
+}
+
+const fn escape_xml_text_char(ch: char) -> Result<Option<&'static str>, WinRmError> {
+    if !is_valid_xml_char(ch) {
+        return Err(WinRmError::Xml("illegal XML 1.0 character in text content"));
+    }
+    Ok(match ch {
+        '&' => Some("&amp;"),
+        '<' => Some("&lt;"),
+        '>' => Some("&gt;"),
+        '\r' => Some("&#xD;"),
+        _ => None,
+    })
+}
+
+const fn escape_xml_attr_char(ch: char) -> Result<Option<&'static str>, WinRmError> {
+    if !is_valid_xml_char(ch) {
+        return Err(WinRmError::Xml(
+            "illegal XML 1.0 character in attribute value",
+        ));
+    }
+    Ok(match ch {
+        '&' => Some("&amp;"),
+        '<' => Some("&lt;"),
+        '>' => Some("&gt;"),
+        '"' => Some("&quot;"),
+        '\'' => Some("&apos;"),
+        '\r' => Some("&#xD;"),
+        '\n' => Some("&#xA;"),
+        '\t' => Some("&#x9;"),
+        _ => None,
+    })
+}
+
+/// Escape `raw` for safe placement in XML element text content.
+///
+/// # Errors
+///
+/// Returns [`WinRmError::Xml`] if `raw` contains any character illegal in XML 1.0 (such as NUL or
+/// C0 control bytes other than TAB/LF/CR).
+pub fn escape_xml_text(raw: &str) -> Result<String, WinRmError> {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match escape_xml_text_char(ch)? {
+            Some(escaped) => out.push_str(escaped),
+            None => out.push(ch),
+        }
+    }
+    Ok(out)
+}
+
+/// Escape `raw` for safe placement inside a double-quoted XML attribute value.
+///
+/// # Errors
+///
+/// Returns [`WinRmError::Xml`] if `raw` contains any character illegal in XML 1.0.
+pub fn escape_xml_attr(raw: &str) -> Result<String, WinRmError> {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match escape_xml_attr_char(ch)? {
+            Some(escaped) => out.push_str(escaped),
+            None => out.push(ch),
+        }
+    }
+    Ok(out)
+}
+
+/// Parse a bounded, DTD-free XML 1.0 document from raw UTF-8 bytes (stripping an optional leading
+/// UTF-8 BOM `0xEF 0xBB 0xBF`).
+///
+/// # Errors
+///
+/// Returns [`WinRmError::Xml`] if the input exceeds [`MAX_XML_BYTES`], is invalid UTF-8, contains
+/// any DTD/ENTITY/CDATA/forbidden processing instruction, violates depth/element/attribute/length
+/// limits, or is syntactically malformed.
+pub fn parse_document(input: &[u8]) -> Result<XmlDocument, WinRmError> {
+    parse_document_with_limits(
+        input,
+        MAX_XML_BYTES,
+        MAX_XML_DEPTH,
+        MAX_XML_ELEMENTS,
+        MAX_XML_ATTRS_PER_ELEMENT,
+        MAX_XML_NAME_BYTES,
+        MAX_XML_TEXT_BYTES,
+    )
+}
+
+/// Validate byte budget, strip an optional UTF-8 BOM, decode UTF-8, and reject any illegal XML 1.0
+/// control character across the entire input before parsing begins.
+pub(crate) fn validate_xml_input_bytes(input: &[u8], max_bytes: usize) -> Result<&str, WinRmError> {
+    if input.len() > max_bytes {
+        return Err(WinRmError::Xml("xml document exceeds maximum byte size"));
+    }
+    let stripped = if input.len() >= 3 {
+        input.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(input)
+    } else {
+        input
+    };
+    let text = std::str::from_utf8(stripped)
+        .map_err(|_| WinRmError::Xml("xml input is not valid UTF-8"))?;
+    for ch in text.chars() {
+        if !is_valid_xml_char(ch) {
+            return Err(WinRmError::Xml(
+                "xml input contains illegal XML 1.0 control character",
+            ));
+        }
+    }
+    Ok(text)
+}
+
+/// Fail-closed root-opening guard rejecting missing `<`, `<!` (`DOCTYPE`, `ENTITY`, `CDATA`),
+/// and `<?` processing instructions after any leading XML declaration and comments.
+pub(crate) fn validate_xml_root_opening_token(text: &str, pos: usize) -> Result<(), WinRmError> {
+    let rest = text.as_bytes().get(pos..).unwrap_or_default();
+    if rest.first().copied() != Some(b'<') {
+        return Err(WinRmError::Xml("xml document missing root element"));
+    }
+    if rest.starts_with(b"<!") {
+        return Err(WinRmError::Xml(
+            "xml declarations, DOCTYPE, ENTITY, and CDATA are forbidden",
+        ));
+    }
+    if rest.starts_with(b"<?") {
+        return Err(WinRmError::Xml("unexpected XML processing instruction"));
+    }
+    Ok(())
+}
+
+/// Internal parameterized parser allowing direct unit and Kani testing of tight resource ceilings
+/// through the single production parser implementation.
+pub(crate) fn parse_document_with_limits(
+    input: &[u8],
+    max_bytes: usize,
+    max_depth: usize,
+    max_elements: usize,
+    max_attrs: usize,
+    max_name_bytes: usize,
+    max_text_bytes: usize,
+) -> Result<XmlDocument, WinRmError> {
+    let text = validate_xml_input_bytes(input, max_bytes)?;
+    let mut parser = XmlParser {
+        text,
+        pos: 0,
+        max_depth,
+        max_elements,
+        max_attrs,
+        max_name_bytes,
+        max_text_bytes,
+        element_count: 0,
+    };
+    parser.skip_ws();
+    if parser.starts_with(b"<?xml") {
+        parser.parse_xml_decl()?;
+    }
+    parser.skip_ws_and_comments()?;
+    validate_xml_root_opening_token(text, parser.pos)?;
+    let root = parser.parse_element(1)?;
+    parser.skip_ws_and_comments()?;
+    if parser.pos != parser.bytes().len() {
+        return Err(WinRmError::Xml("trailing content after root XML element"));
+    }
+    Ok(XmlDocument { root })
+}
+
+fn split_local_name(name: &str) -> &str {
+    match name.rsplit_once(':') {
+        Some((_, local)) => local,
+        None => name,
+    }
+}
+
+const fn is_xml_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+const fn is_xml_name_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+const fn is_xml_name_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')
+}
+
+struct XmlParser<'a> {
+    text: &'a str,
+    pos: usize,
+    max_depth: usize,
+    max_elements: usize,
+    max_attrs: usize,
+    max_name_bytes: usize,
+    max_text_bytes: usize,
+    element_count: usize,
+}
+
+impl<'a> XmlParser<'a> {
+    fn bytes(&self) -> &'a [u8] {
+        self.text.as_bytes()
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes().get(self.pos).copied()
+    }
+
+    fn starts_with(&self, prefix: &[u8]) -> bool {
+        self.bytes()
+            .get(self.pos..)
+            .is_some_and(|rest| rest.starts_with(prefix))
+    }
+
+    fn skip_ws(&mut self) {
+        let advance = self.bytes()[self.pos..]
+            .iter()
+            .take_while(|&&b| is_xml_ws(b))
+            .count();
+        self.pos += advance;
+    }
+
+    fn skip_ws_and_comments(&mut self) -> Result<(), WinRmError> {
+        loop {
+            self.skip_ws();
+            if self.starts_with(b"<!--") {
+                self.pos += 4;
+                self.skip_comment_body()?;
+            } else {
+                return Ok(());
+            }
+        }
+    }
+
+    fn skip_comment_body(&mut self) -> Result<(), WinRmError> {
+        let rest = &self.bytes()[self.pos..];
+        let Some(end_rel) = rest.windows(3).position(|w| w == b"-->") else {
+            return Err(WinRmError::Xml("unterminated XML comment"));
+        };
+        let body = &rest[..end_rel];
+        if body.windows(2).any(|w| w == b"--") || body.ends_with(b"-") {
+            return Err(WinRmError::Xml("malformed XML comment containing `--`"));
+        }
+        self.pos += end_rel + 3;
+        Ok(())
+    }
+
+    fn parse_xml_decl(&mut self) -> Result<(), WinRmError> {
+        self.pos += 5;
+        let Some(next) = self.peek() else {
+            return Err(WinRmError::Xml("unterminated XML declaration"));
+        };
+        if !is_xml_ws(next) {
+            return Err(WinRmError::Xml("unexpected XML processing instruction"));
+        }
+        let rest = &self.bytes()[self.pos..];
+        let Some(end_rel) = rest.windows(2).position(|w| w == b"?>") else {
+            return Err(WinRmError::Xml("unterminated XML declaration"));
+        };
+        let decl = self
+            .text
+            .get(self.pos..self.pos + end_rel)
+            .ok_or(WinRmError::Xml("invalid UTF-8 in XML declaration"))?;
+        if decl.contains('<') || decl.contains('>') {
+            return Err(WinRmError::Xml("malformed XML declaration"));
+        }
+        self.validate_xml_decl_attrs(decl)?;
+        self.pos += end_rel + 2;
+        Ok(())
+    }
+
+    fn validate_xml_decl_attrs(&self, decl: &str) -> Result<(), WinRmError> {
+        let mut sub = XmlParser {
+            text: decl,
+            pos: 0,
+            max_depth: 1,
+            max_elements: 1,
+            max_attrs: 3,
+            max_name_bytes: 16,
+            max_text_bytes: 32,
+            element_count: 0,
+        };
+        let mut seen_version = false;
+        let mut seen_encoding = false;
+        let mut seen_standalone = false;
+        loop {
+            sub.skip_ws();
+            if sub.pos == sub.bytes().len() {
+                break;
+            }
+            let name = sub.parse_name_slice()?;
+            sub.skip_ws();
+            if sub.peek() != Some(b'=') {
+                return Err(WinRmError::Xml("expected `=` in XML declaration"));
+            }
+            sub.pos += 1;
+            sub.skip_ws();
+            let val = sub.parse_decl_literal_value()?;
+            match name {
+                "version" => {
+                    if seen_version {
+                        return Err(WinRmError::Xml("duplicate attribute in XML declaration"));
+                    }
+                    if val != "1.0" {
+                        return Err(WinRmError::Xml("only XML version 1.0 is supported"));
+                    }
+                    seen_version = true;
+                }
+                "encoding" => {
+                    if seen_encoding {
+                        return Err(WinRmError::Xml("duplicate attribute in XML declaration"));
+                    }
+                    if !val.eq_ignore_ascii_case("utf-8") {
+                        return Err(WinRmError::Xml("only UTF-8 XML encoding is supported"));
+                    }
+                    seen_encoding = true;
+                }
+                "standalone" => {
+                    if seen_standalone {
+                        return Err(WinRmError::Xml("duplicate attribute in XML declaration"));
+                    }
+                    if val != "yes" && val != "no" {
+                        return Err(WinRmError::Xml(
+                            "invalid standalone attribute in XML declaration",
+                        ));
+                    }
+                    seen_standalone = true;
+                }
+                _ => {
+                    return Err(WinRmError::Xml("unsupported attribute in XML declaration"));
+                }
+            }
+        }
+        if !seen_version {
+            return Err(WinRmError::Xml("XML declaration missing version attribute"));
+        }
+        Ok(())
+    }
+
+    fn parse_name_slice(&mut self) -> Result<&'a str, WinRmError> {
+        let rest = &self.bytes()[self.pos..];
+        let Some(&first) = rest.first() else {
+            return Err(WinRmError::Xml("unexpected EOF while parsing XML name"));
+        };
+        if !is_xml_name_start(first) {
+            return Err(WinRmError::Xml("invalid XML name start character"));
+        }
+        let tail_len = rest[1..]
+            .iter()
+            .take_while(|&&b| is_xml_name_char(b))
+            .count();
+        let name_len = 1 + tail_len;
+        if name_len > self.max_name_bytes {
+            return Err(WinRmError::Xml("XML name exceeds maximum byte length"));
+        }
+        let start = self.pos;
+        self.pos += name_len;
+        let name = self
+            .text
+            .get(start..self.pos)
+            .ok_or(WinRmError::Xml("XML name is not valid UTF-8"))?;
+        if name.bytes().filter(|&b| b == b':').count() > 1 {
+            return Err(WinRmError::Xml("XML name contains multiple colons"));
+        }
+        if name.ends_with(':') {
+            return Err(WinRmError::Xml("XML name has empty local part after colon"));
+        }
+        Ok(name)
+    }
+
+    fn parse_name(&mut self) -> Result<String, WinRmError> {
+        self.parse_name_slice().map(str::to_owned)
+    }
+
+    fn parse_decl_literal_value(&mut self) -> Result<&'a str, WinRmError> {
+        let Some(quote) = self.peek() else {
+            return Err(WinRmError::Xml(
+                "missing XML declaration attribute opening quote",
+            ));
+        };
+        if quote != b'"' && quote != b'\'' {
+            return Err(WinRmError::Xml(
+                "XML declaration attribute value must be quoted",
+            ));
+        }
+        self.pos += 1;
+        let rest = &self.bytes()[self.pos..];
+        let Some(end_rel) = rest.iter().position(|&b| b == quote) else {
+            return Err(WinRmError::Xml(
+                "unterminated XML declaration attribute value",
+            ));
+        };
+        if end_rel > self.max_text_bytes {
+            return Err(WinRmError::Xml(
+                "XML declaration attribute exceeds maximum byte length",
+            ));
+        }
+        let raw_val = &rest[..end_rel];
+        if raw_val.iter().any(|&b| !b.is_ascii() || b == b'&') {
+            return Err(WinRmError::Xml(
+                "invalid character in XML declaration attribute value",
+            ));
+        }
+        let slice = self
+            .text
+            .get(self.pos..self.pos + end_rel)
+            .ok_or(WinRmError::Xml("invalid UTF-8 in XML declaration value"))?;
+        self.pos += end_rel + 1;
+        Ok(slice)
+    }
+
+    fn parse_attr_value(&mut self) -> Result<String, WinRmError> {
+        let Some(quote) = self.peek() else {
+            return Err(WinRmError::Xml("missing attribute opening quote"));
+        };
+        if quote != b'"' && quote != b'\'' {
+            return Err(WinRmError::Xml("attribute value must be quoted"));
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while let Some(b) = self.peek() {
+            if b == quote {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'<' {
+                return Err(WinRmError::Xml("unescaped `<` in XML attribute value"));
+            }
+            if b == b'&' {
+                let ch = self.parse_entity_ref()?;
+                self.push_bounded_char(&mut out, ch)?;
+            } else {
+                let ch = self.next_char()?;
+                let normalized = if matches!(ch, '\t' | '\n' | '\r') {
+                    ' '
+                } else {
+                    ch
+                };
+                self.push_bounded_char(&mut out, normalized)?;
+            }
+        }
+        Err(WinRmError::Xml("unterminated XML attribute value"))
+    }
+
+    fn next_char(&mut self) -> Result<char, WinRmError> {
+        let rest = self
+            .text
+            .get(self.pos..)
+            .ok_or(WinRmError::Xml("invalid UTF-8 boundary in XML input"))?;
+        let ch = rest
+            .chars()
+            .next()
+            .ok_or(WinRmError::Xml("unexpected EOF in XML stream"))?;
+        self.pos += ch.len_utf8();
+        Ok(ch)
+    }
+
+    fn push_bounded_char(&self, out: &mut String, ch: char) -> Result<(), WinRmError> {
+        if out.len().saturating_add(ch.len_utf8()) > self.max_text_bytes {
+            return Err(WinRmError::Xml(
+                "XML text or attribute exceeds maximum byte length",
+            ));
+        }
+        out.push(ch);
+        Ok(())
+    }
+
+    fn parse_entity_ref(&mut self) -> Result<char, WinRmError> {
+        // Consume '&'
+        self.pos += 1;
+        let rest = &self.bytes()[self.pos..];
+        let Some(end_rel) = rest.iter().position(|&b| b == b';') else {
+            return Err(WinRmError::Xml("unterminated XML entity reference"));
+        };
+        if end_rel > 12 {
+            return Err(WinRmError::Xml(
+                "XML entity reference exceeds maximum length",
+            ));
+        }
+        let entity = self
+            .text
+            .get(self.pos..self.pos + end_rel)
+            .ok_or(WinRmError::Xml("invalid UTF-8 in XML entity reference"))?;
+        self.pos += end_rel + 1;
+        decode_entity(entity)
+    }
+
+    fn parse_element(&mut self, depth: usize) -> Result<XmlElement, WinRmError> {
+        if depth > self.max_depth {
+            return Err(WinRmError::Xml("XML nesting depth exceeds maximum limit"));
+        }
+        self.element_count += 1;
+        if self.element_count > self.max_elements {
+            return Err(WinRmError::Xml("XML element count exceeds maximum limit"));
+        }
+        if self.peek() != Some(b'<') {
+            return Err(WinRmError::Xml("expected `<` at start of XML element"));
+        }
+        self.pos += 1;
+        let name = self.parse_name()?;
+        let local_name = split_local_name(&name).to_owned();
+
+        let mut attributes = BTreeMap::new();
+        let self_closing = loop {
+            let before_ws = self.pos;
+            self.skip_ws();
+            if self.starts_with(b"/>") {
+                self.pos += 2;
+                break true;
+            }
+            if self.peek() == Some(b'>') {
+                self.pos += 1;
+                break false;
+            }
+            if self.pos == before_ws {
+                return Err(WinRmError::Xml("expected whitespace before XML attribute"));
+            }
+            if attributes.len() >= self.max_attrs {
+                return Err(WinRmError::Xml(
+                    "XML element exceeds maximum attribute count",
+                ));
+            }
+            let attr_name = self.parse_name()?;
+            self.skip_ws();
+            if self.peek() != Some(b'=') {
+                return Err(WinRmError::Xml("expected `=` after XML attribute name"));
+            }
+            self.pos += 1;
+            self.skip_ws();
+            let attr_val = self.parse_attr_value()?;
+            if attributes.insert(attr_name, attr_val).is_some() {
+                return Err(WinRmError::Xml("duplicate attribute on XML element"));
+            }
+        };
+
+        if self_closing {
+            return Ok(XmlElement {
+                name,
+                local_name,
+                attributes,
+                children: Vec::new(),
+                text: String::new(),
+            });
+        }
+
+        let mut children = Vec::new();
+        let mut text = String::new();
+        loop {
+            let Some(b) = self.peek() else {
+                return Err(WinRmError::Xml("unclosed XML element"));
+            };
+            if b == b'<' {
+                if self.starts_with(b"</") {
+                    self.pos += 2;
+                    let close_name = self.parse_name()?;
+                    self.skip_ws();
+                    if self.peek() != Some(b'>') {
+                        return Err(WinRmError::Xml("expected `>` in XML closing tag"));
+                    }
+                    self.pos += 1;
+                    if close_name != name {
+                        return Err(WinRmError::Xml("mismatched XML closing tag"));
+                    }
+                    return Ok(XmlElement {
+                        name,
+                        local_name,
+                        attributes,
+                        children,
+                        text,
+                    });
+                }
+                if self.starts_with(b"<!--") {
+                    self.pos += 4;
+                    self.skip_comment_body()?;
+                    continue;
+                }
+                if self.starts_with(b"<!") {
+                    return Err(WinRmError::Xml(
+                        "xml declarations, DOCTYPE, ENTITY, and CDATA are forbidden",
+                    ));
+                }
+                if self.starts_with(b"<?") {
+                    return Err(WinRmError::Xml("unexpected XML processing instruction"));
+                }
+                let child = self.parse_element(depth + 1)?;
+                children.push(child);
+            } else if b == b'&' {
+                let ch = self.parse_entity_ref()?;
+                self.push_bounded_char(&mut text, ch)?;
+            } else {
+                if self.starts_with(b"]]>") {
+                    return Err(WinRmError::Xml("disallowed `]]>` sequence in XML text"));
+                }
+                let ch = self.next_char()?;
+                self.push_bounded_char(&mut text, ch)?;
+            }
+        }
+    }
+}
+
+fn decode_entity(entity: &str) -> Result<char, WinRmError> {
+    match entity {
+        "lt" => Ok('<'),
+        "gt" => Ok('>'),
+        "amp" => Ok('&'),
+        "quot" => Ok('"'),
+        "apos" => Ok('\''),
+        _ => {
+            let rest = entity
+                .strip_prefix('#')
+                .ok_or(WinRmError::Xml("unknown or external XML entity reference"))?;
+            let code_point = if let Some(hex) = rest.strip_prefix('x') {
+                if hex.is_empty() || hex.len() > 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(WinRmError::Xml(
+                        "invalid hexadecimal XML character reference",
+                    ));
+                }
+                u32::from_str_radix(hex, 16)
+                    .map_err(|_| WinRmError::Xml("invalid hexadecimal XML character reference"))?
+            } else {
+                if rest.is_empty() || rest.len() > 7 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(WinRmError::Xml("invalid decimal XML character reference"));
+                }
+                rest.parse::<u32>()
+                    .map_err(|_| WinRmError::Xml("invalid decimal XML character reference"))?
+            };
+            let ch = char::from_u32(code_point).ok_or(WinRmError::Xml(
+                "numeric XML character reference is not a valid scalar",
+            ))?;
+            if !is_valid_xml_char(ch) {
+                return Err(WinRmError::Xml(
+                    "numeric XML character reference is not a legal XML 1.0 character",
+                ));
+            }
+            Ok(ch)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_soap_envelope_with_bom_decl_comments_and_entities() {
+        let mut raw = vec![0xEF, 0xBB, 0xBF];
+        raw.extend_from_slice(
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <!-- outer comment -->
+            <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
+              <s:Body>
+                <Item a="1&amp;2&quot;&apos;&lt;&gt;" b='ok'>hello &lt;world&gt; &#65; &#x42;<!-- inner --></Item>
+                <Empty/>
+              </s:Body>
+            </s:Envelope>
+            <!-- trailing -->"#,
+        );
+        let doc = parse_document(&raw).ok();
+        assert!(doc.is_some(), "expected valid XML document");
+        let Some(doc) = doc else {
+            return;
+        };
+        assert_eq!(doc.root.name, "s:Envelope");
+        assert_eq!(doc.root.local_name, "Envelope");
+        assert_eq!(
+            doc.root.attr_by_local("s"),
+            Some("http://www.w3.org/2003/05/soap-envelope")
+        );
+        assert_eq!(
+            doc.root.attr_by_local("xmlns:s"),
+            Some("http://www.w3.org/2003/05/soap-envelope")
+        );
+        let body = doc.root.child_by_local("Body");
+        assert!(body.is_some());
+        if let Some(body) = body {
+            assert_eq!(body.children_by_local("Item").len(), 1);
+            let item = body.child_by_local("Item");
+            assert!(item.is_some());
+            if let Some(item) = item {
+                assert_eq!(item.attr_by_local("a"), Some("1&2\"'<>"));
+                assert_eq!(item.attr_by_local("b"), Some("ok"));
+                assert_eq!(item.text, "hello <world> A B");
+            }
+            assert!(body.child_by_local("Empty").is_some());
+            assert!(body.child_by_local("Missing").is_none());
+        }
+    }
+
+    #[test]
+    fn rejects_doctype_entity_cdata_and_processing_instructions() {
+        let cases: &[&[u8]] = &[
+            b"<!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><r>&xxe;</r>",
+            b"<?xml version=\"1.0\"?><!DOCTYPE a><a/>",
+            b"<r><![CDATA[hello]]></r>",
+            b"<r><?pi data?></r>",
+            b"<?pi data?><r/>",
+            b"<?xmlfoo version=\"1.0\"?><r/>",
+            b"<r>&xxe;</r>",
+            b"<r>&unknown;</r>",
+            b"<r>&#0;</r>",
+            b"<r>&#x0;</r>",
+            b"<r>&#xD800;</r>",
+            b"<r>&#x110000;</r>",
+            b"<r>&#x;</r>",
+            b"<r>&#;</r>",
+            b"<r>&#x1234567;</r>",
+            b"<r>&#12345678;</r>",
+            b"<r>&#xZZ;</r>",
+            b"<r>&#12a;</r>",
+            b"<r>&amp</r>",
+            b"<r>&toolongentityname;</r>",
+            b"<r>a]]>b</r>",
+        ];
+        for case in cases {
+            assert!(
+                parse_document(case).is_err(),
+                "expected error for {:?}",
+                String::from_utf8_lossy(case)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_structure_and_duplicate_attrs() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"   ",
+            b"not xml",
+            b"<a",
+            b"<a>",
+            b"<a></b>",
+            b"<a></a",
+            b"<a x=\"1\" x=\"2\"/>",
+            b"<a x=\"1\"y=\"2\"/>",
+            b"<a x/>",
+            b"<a x=1/>",
+            b"<a x=\"<bad\"/>",
+            b"<a x=\"unterminated/>",
+            b"<a:b:c/>",
+            b"<a:/>",
+            b"<1bad/>",
+            b"<a/>trailing",
+            b"<!-- bad -- comment --><a/>",
+            b"<!-- trailing ---><a/>",
+            b"<!-- unterminated",
+            b"<?xml version=\"1.1\"?><a/>",
+            b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a/>",
+            b"<?xml version=\"1.0\" standalone=\"maybe\"?><a/>",
+            b"<?xml version=\"1.0\" foo=\"bar\"?><a/>",
+            b"<?xml encoding=\"UTF-8\"?><a/>",
+            b"<?xml version=\"1.0\" version=\"1.0\"?><a/>",
+            b"<?xml version=\"1.0\" <bad?> <a/>",
+            b"<?xml version=\"1.0\" > <a/>",
+            b"<?xml version=\"1.0\" ",
+            b"<?xml version=\"1.0\" encoding?><a/>",
+            b"\xFF<a/>",
+            b"<a>\x00</a>",
+            b"<a>\x0B</a>",
+        ];
+        for case in cases {
+            assert!(
+                parse_document(case).is_err(),
+                "expected error for {:?}",
+                String::from_utf8_lossy(case)
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_all_tight_resource_limits() {
+        assert!(parse_document_with_limits(b"<a/>", 3, 4, 4, 4, 8, 8).is_err());
+        assert!(parse_document_with_limits(b"<a><b><c/></b></a>", 64, 2, 10, 4, 8, 8).is_err());
+        assert!(parse_document_with_limits(b"<a><b/><c/></a>", 64, 4, 2, 4, 8, 8).is_err());
+        assert!(parse_document_with_limits(b"<a x=\"1\" y=\"2\"/>", 64, 4, 4, 1, 8, 8).is_err());
+        assert!(parse_document_with_limits(b"<abcdefghi/>", 64, 4, 4, 4, 8, 8).is_err());
+        assert!(parse_document_with_limits(b"<a>123456789</a>", 64, 4, 4, 4, 8, 8).is_err());
+        assert!(parse_document_with_limits(b"<a x=\"123456789\"/>", 64, 4, 4, 4, 8, 8).is_err());
+        // Exactly at boundary succeeds
+        assert!(parse_document_with_limits(b"<a><b>12345678</b></a>", 22, 2, 2, 0, 1, 8).is_ok());
+    }
+
+    #[test]
+    fn xml_escapers_roundtrip_and_reject_illegal_chars() {
+        let escaped_text = escape_xml_text("a & b < c > d \r\n\t").ok();
+        assert_eq!(
+            escaped_text.as_deref(),
+            Some("a &amp; b &lt; c &gt; d &#xD;\n\t")
+        );
+        let escaped_attr = escape_xml_attr("a & \"b\" 'c' < > \r\n\t").ok();
+        assert_eq!(
+            escaped_attr.as_deref(),
+            Some("a &amp; &quot;b&quot; &apos;c&apos; &lt; &gt; &#xD;&#xA;&#x9;")
+        );
+        assert!(escape_xml_text("bad\0nul").is_err());
+        assert!(escape_xml_attr("bad\x07bell").is_err());
+
+        // Roundtrip through parse_document
+        if let (Some(et), Some(ea)) = (escaped_text, escaped_attr) {
+            let xml = format!("<r v=\"{ea}\">{et}</r>");
+            let doc = parse_document(xml.as_bytes()).ok();
+            assert!(doc.is_some());
+            if let Some(doc) = doc {
+                assert_eq!(doc.root.text, "a & b < c > d \r\n\t");
+                assert_eq!(
+                    doc.root.attr_by_local("v"),
+                    Some("a & \"b\" 'c' < > \r\n\t")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn attribute_whitespace_normalization_and_unicode_text() {
+        let xml = b"<r a=\"x\ty\nz\rw\">caf\xC3\xA9</r>";
+        let doc = parse_document(xml).ok();
+        assert!(doc.is_some());
+        if let Some(doc) = doc {
+            assert_eq!(doc.root.attr_by_local("a"), Some("x y z w"));
+            assert_eq!(doc.root.text, "caf\u{00E9}");
+        }
+    }
+
+    #[test]
+    fn exact_xml_boundaries_self_closing_decl_and_numeric_entities()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(MAX_XML_TEXT_BYTES, 262_144);
+
+        // Self-closing elements (root and child) advance parser position properly.
+        let root_sc = parse_document(b"<r/>")?;
+        assert_eq!(root_sc.root.local_name, "r");
+        let child_sc = parse_document(b"<r><a k=\"1\"/><b/></r>")?;
+        assert_eq!(child_sc.root.children.len(), 2);
+
+        // Single-quoted XML declaration and invalid decl characters (`<`, `>`, `&`, non-ASCII).
+        assert!(parse_document(b"<?xml version='1.0' encoding='UTF-8'?><r/>").is_ok());
+        assert_eq!(
+            parse_document(b"<?xml version=\"1.0\" < ?><r/>"),
+            Err(WinRmError::Xml("malformed XML declaration"))
+        );
+        assert_eq!(
+            parse_document(b"<?xml version=\"1.0\" > ?><r/>"),
+            Err(WinRmError::Xml("malformed XML declaration"))
+        );
+        assert_eq!(
+            parse_document(b"<?xml version=\"1.0\" encoding=\"UTF&8\"?><r/>"),
+            Err(WinRmError::Xml(
+                "invalid character in XML declaration attribute value"
+            ))
+        );
+        assert_eq!(
+            parse_document(b"<?xml version=\"1.0\" encoding=\"UTF\xC3\xA98\"?><r/>"),
+            Err(WinRmError::Xml(
+                "invalid character in XML declaration attribute value"
+            ))
+        );
+        // Exact 32-byte decl value reaches encoding check; 33-byte hits length ceiling.
+        let decl_32 = format!(
+            "<?xml version=\"1.0\" encoding=\"{}\"?><r/>",
+            "A".repeat(32)
+        );
+        let decl_33 = format!(
+            "<?xml version=\"1.0\" encoding=\"{}\"?><r/>",
+            "A".repeat(33)
+        );
+        assert_eq!(
+            parse_document(decl_32.as_bytes()),
+            Err(WinRmError::Xml("only UTF-8 XML encoding is supported"))
+        );
+        assert_eq!(
+            parse_document(decl_33.as_bytes()),
+            Err(WinRmError::Xml(
+                "XML declaration attribute exceeds maximum byte length"
+            ))
+        );
+
+        // Exact max_name_bytes boundary (8 ok, 9 err).
+        assert!(parse_document_with_limits(b"<abcdefgh/>", 64, 4, 4, 4, 8, 8).is_ok());
+        assert_eq!(
+            parse_document_with_limits(b"<abcdefghi/>", 64, 4, 4, 4, 8, 8),
+            Err(WinRmError::Xml("XML name exceeds maximum byte length"))
+        );
+
+        // Exact 12-byte entity reference reaches decode_entity; 13-byte hits length ceiling.
+        assert_eq!(
+            parse_document(b"<r>&aaaaaaaaaaaa;</r>"),
+            Err(WinRmError::Xml("unknown or external XML entity reference"))
+        );
+        assert_eq!(
+            parse_document(b"<r>&aaaaaaaaaaaaa;</r>"),
+            Err(WinRmError::Xml(
+                "XML entity reference exceeds maximum length"
+            ))
+        );
+
+        // Exact 6-hex-digit and 7-decimal-digit numeric character references + invalid forms.
+        assert_eq!(decode_entity("#x000041"), Ok('A'));
+        assert_eq!(decode_entity("#x10FFFF"), Ok('\u{10FFFF}'));
+        assert!(decode_entity("#x").is_err());
+        assert!(decode_entity("#x0000041").is_err());
+        assert!(decode_entity("#x4G").is_err());
+
+        assert_eq!(decode_entity("#0000065"), Ok('A'));
+        assert_eq!(decode_entity("#1114111"), Ok('\u{10FFFF}'));
+        assert!(decode_entity("#").is_err());
+        assert!(decode_entity("#00000065").is_err());
+        assert!(decode_entity("#65a").is_err());
+        Ok(())
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_xml_escape_text_and_attr_reject_illegal_and_roundtrip() {
+        let cp: u32 = kani::any();
+        let Some(ch) = char::from_u32(cp) else {
+            return;
+        };
+        let text_res = escape_xml_text_char(ch);
+        let attr_res = escape_xml_attr_char(ch);
+        assert_eq!(text_res.is_ok(), is_valid_xml_char(ch));
+        assert_eq!(attr_res.is_ok(), is_valid_xml_char(ch));
+        kani::cover!(text_res.is_ok());
+        kani::cover!(text_res.is_err());
+
+        if let Ok(opt) = text_res {
+            match opt {
+                Some(rep) => {
+                    assert!(matches!(rep, "&amp;" | "&lt;" | "&gt;" | "&#xD;"));
+                    kani::cover!(true);
+                }
+                None => {
+                    assert!(!matches!(ch, '&' | '<' | '>' | '\r'));
+                    kani::cover!(true);
+                }
+            }
+        }
+        if let Ok(opt) = attr_res {
+            match opt {
+                Some(rep) => {
+                    assert!(matches!(
+                        rep,
+                        "&amp;"
+                            | "&lt;"
+                            | "&gt;"
+                            | "&quot;"
+                            | "&apos;"
+                            | "&#xD;"
+                            | "&#xA;"
+                            | "&#x9;"
+                    ));
+                    kani::cover!(true);
+                }
+                None => {
+                    assert!(!matches!(
+                        ch,
+                        '&' | '<' | '>' | '"' | '\'' | '\r' | '\n' | '\t'
+                    ));
+                    kani::cover!(true);
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_xml_decode_entity_rejects_external_entities_and_illegal_scalars() {
+        // 1. Arbitrary 3-byte ASCII entity names never decode unless strictly `"amp"`.
+        let a: u8 = kani::any();
+        let b: u8 = kani::any();
+        let c: u8 = kani::any();
+        kani::assume(a < 0x80 && b < 0x80 && c < 0x80 && a != b'#');
+        let bytes = [a, b, c];
+        if let Ok(name) = std::str::from_utf8(&bytes) {
+            let res = decode_entity(name);
+            assert_eq!(res.as_ref().ok().copied(), (name == "amp").then_some('&'));
+            kani::cover!(res.is_ok());
+            kani::cover!(res.is_err());
+        }
+
+        // 2. Single-digit decimal character references (`&#0;`..`&#9;`) only accept TAB (`&#9;`).
+        let d: u8 = kani::any();
+        kani::assume(d < 0x80);
+        let dec = [b'#', d];
+        if let Ok(s) = std::str::from_utf8(&dec) {
+            let res = decode_entity(s);
+            assert_eq!(res.as_ref().ok().copied(), (d == b'9').then_some('\t'));
+            kani::cover!(res.is_ok());
+            kani::cover!(res.is_err());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn kani_xml_parser_enforces_byte_limit_utf8_and_rejects_doctype() {
+        // 1. Tight byte limit of 2 unconditionally rejects any 3-byte input.
+        let b0: u8 = kani::any();
+        let oversized = [b0, b'a', b'>'];
+        assert!(validate_xml_input_bytes(&oversized, 2).is_err());
+
+        // 2. Non-UTF-8 2-byte sequences are unconditionally rejected fail-closed.
+        let tail: u8 = kani::any();
+        let bad_utf8 = [0xFF, tail];
+        assert!(validate_xml_input_bytes(&bad_utf8, 3).is_err());
+
+        // 3. Illegal ASCII control characters are rejected; legal ASCII `<a` is admitted.
+        let ctrl: u8 = kani::any();
+        kani::assume(ctrl < 0x80);
+        let pair = [b'<', ctrl];
+        let input_res = validate_xml_input_bytes(&pair, 3);
+        assert_eq!(input_res.is_ok(), is_valid_xml_char(char::from(ctrl)));
+        kani::cover!(input_res.is_ok());
+        kani::cover!(input_res.is_err());
+
+        // 4. Root-opening guard unconditionally rejects `<!` (DOCTYPE/ENTITY/CDATA) and `<?` PI,
+        //    and admits `<a`.
+        let b1: u8 = kani::any();
+        let b2: u8 = kani::any();
+        kani::assume(b1 < 0x80 && b2 < 0x80);
+        let probe = [b'<', b1, b2];
+        if let Ok(text) = std::str::from_utf8(&probe) {
+            let root_res = validate_xml_root_opening_token(text, 0);
+            if b1 == b'!' || b1 == b'?' {
+                assert!(root_res.is_err());
+            } else {
+                assert!(root_res.is_ok());
+            }
+            kani::cover!(b1 == b'!' && b2 == b'D');
+            kani::cover!(b1 == b'!' && b2 == b'[');
+            kani::cover!(b1 == b'?');
+            kani::cover!(root_res.is_ok());
+        }
+    }
+}

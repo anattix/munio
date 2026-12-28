@@ -120,6 +120,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "munio-connector-winrm"
+version = "0.1.0"
+dependencies = [
+ "munio-approver-verify",
+ "munio-contracts",
+ "munio-crypto",
+ "munio-custody",
+ "munio-execution",
+ "munio-kernel",
+ "munio-support-profiles",
+]
+
+[[package]]
 name = "munio-contracts"
 version = "0.1.0"
 dependencies = [
