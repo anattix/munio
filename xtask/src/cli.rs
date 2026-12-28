@@ -44,10 +44,18 @@ pub(crate) struct EvidenceCheckArgs<'a> {
     pub(crate) exclude_identities: Vec<&'a str>,
 }
 
+/// Ruleset target kind verified by `xtask ruleset-drift`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RulesetDriftTarget {
+    Branch,
+    Tag,
+}
+
 /// Parsed arguments for `xtask ruleset-drift`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RulesetDriftArgs<'a> {
     pub(crate) root: PathBuf,
+    pub(crate) target: RulesetDriftTarget,
     pub(crate) expected_path: &'a str,
     pub(crate) observed_path: &'a str,
 }
@@ -494,6 +502,7 @@ pub(crate) fn parse_ruleset_drift_args<'a>(
     default_root: &Path,
 ) -> Result<RulesetDriftArgs<'a>, String> {
     let mut root: Option<PathBuf> = None;
+    let mut target: Option<RulesetDriftTarget> = None;
     let mut expected_path: Option<&'a str> = None;
     let mut observed_path: Option<&'a str> = None;
     let mut iter = args.iter();
@@ -508,6 +517,17 @@ pub(crate) fn parse_ruleset_drift_args<'a>(
                     &mut iter,
                     "missing-root-argument",
                 )?));
+            }
+            "--target" => {
+                if target.is_some() {
+                    return Err("duplicate-ruleset-drift-flag".to_owned());
+                }
+                let raw = next_non_flag(&mut iter, "missing-ruleset-drift-target")?;
+                target = Some(match raw {
+                    "branch" => RulesetDriftTarget::Branch,
+                    "tag" => RulesetDriftTarget::Tag,
+                    _ => return Err("invalid-ruleset-drift-target".to_owned()),
+                });
             }
             "--expected" => {
                 if expected_path.is_some() {
@@ -527,6 +547,7 @@ pub(crate) fn parse_ruleset_drift_args<'a>(
 
     Ok(RulesetDriftArgs {
         root: root.unwrap_or_else(|| default_root.to_path_buf()),
+        target: target.ok_or_else(|| "missing-ruleset-drift-target".to_owned())?,
         expected_path: expected_path.ok_or_else(|| "missing-expected-ruleset-path".to_owned())?,
         observed_path: observed_path.ok_or_else(|| "missing-observed-ruleset-path".to_owned())?,
     })
@@ -1334,6 +1355,8 @@ mod tests {
                 &vec_s(&[
                     "--root",
                     "/r",
+                    "--target",
+                    "branch",
                     "--expected",
                     "a.json",
                     "--observed",
@@ -1343,17 +1366,45 @@ mod tests {
             ),
             Ok(RulesetDriftArgs {
                 root: PathBuf::from("/r"),
+                target: RulesetDriftTarget::Branch,
                 expected_path: "a.json",
                 observed_path: "b.json",
             })
         );
         assert_eq!(
             parse_ruleset_drift_args(
-                &vec_s(&["--expected", "a.json", "--observed", "b.json"]),
+                &vec_s(&[
+                    "--target",
+                    "branch",
+                    "--expected",
+                    "a.json",
+                    "--observed",
+                    "b.json",
+                ]),
                 def,
             ),
             Ok(RulesetDriftArgs {
                 root: PathBuf::from("/default"),
+                target: RulesetDriftTarget::Branch,
+                expected_path: "a.json",
+                observed_path: "b.json",
+            })
+        );
+        assert_eq!(
+            parse_ruleset_drift_args(
+                &vec_s(&[
+                    "--target",
+                    "tag",
+                    "--expected",
+                    "a.json",
+                    "--observed",
+                    "b.json",
+                ]),
+                def,
+            ),
+            Ok(RulesetDriftArgs {
+                root: PathBuf::from("/default"),
+                target: RulesetDriftTarget::Tag,
                 expected_path: "a.json",
                 observed_path: "b.json",
             })
@@ -1363,6 +1414,19 @@ mod tests {
             (
                 vec_s(&["--root", "/a", "--root", "/b"]),
                 "duplicate-ruleset-drift-flag",
+            ),
+            (
+                vec_s(&["--expected", "a.json", "--observed", "b.json"]),
+                "missing-ruleset-drift-target",
+            ),
+            (vec_s(&["--target"]), "missing-ruleset-drift-target"),
+            (
+                vec_s(&["--target", "branch", "--target", "tag"]),
+                "duplicate-ruleset-drift-flag",
+            ),
+            (
+                vec_s(&["--target", "release", "--expected", "a", "--observed", "b"]),
+                "invalid-ruleset-drift-target",
             ),
             (vec_s(&["--expected"]), "missing-expected-ruleset-path"),
             (
@@ -1375,8 +1439,14 @@ mod tests {
                 "duplicate-ruleset-drift-flag",
             ),
             (vec_s(&["--bogus"]), "unknown-ruleset-drift-flag"),
-            (vec_s(&["--observed", "b"]), "missing-expected-ruleset-path"),
-            (vec_s(&["--expected", "a"]), "missing-observed-ruleset-path"),
+            (
+                vec_s(&["--target", "branch", "--observed", "b"]),
+                "missing-expected-ruleset-path",
+            ),
+            (
+                vec_s(&["--target", "branch", "--expected", "a"]),
+                "missing-observed-ruleset-path",
+            ),
         ] {
             assert_eq!(
                 parse_ruleset_drift_args(&args, def),

@@ -149,6 +149,7 @@ fn copy_seed_files(src_root: &Path, dst_root: &Path) -> Result<(), String> {
         ".github/CODEOWNERS",
         ".github/actions/verify-cargo-config/action.yml",
         ".github/rulesets/branches.json",
+        ".github/rulesets/tags.json",
         ".github/workflows/ci.yml",
         ".github/workflows/pr-metadata.yml",
         ".github/workflows/scheduled.yml",
@@ -623,6 +624,8 @@ fn evidence_check_and_ruleset_drift_cli_paths_work() -> Result<(), String> {
         .ok_or_else(|| "non-utf8-branches-path".to_owned())?;
     xtask::run([
         "ruleset-drift",
+        "--target",
+        "branch",
         "--expected",
         branches_str,
         "--observed",
@@ -1003,6 +1006,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         ".github/CODEOWNERS",
         ".github/actions/verify-cargo-config/action.yml",
         ".github/rulesets/branches.json",
+        ".github/rulesets/tags.json",
         ".github/workflows/ci.yml",
         ".github/workflows/pr-metadata.yml",
         ".github/workflows/scheduled.yml",
@@ -4787,6 +4791,48 @@ fn evidence_check_activated_gatekeeper_loads_registry_and_enforces_exclusions() 
         ),
         (
             &[
+                "ruleset-drift",
+                "--root",
+                tmp_str,
+                "--expected",
+                "a.json",
+                "--observed",
+                "b.json",
+            ],
+            "missing-ruleset-drift-target",
+        ),
+        (
+            &[
+                "ruleset-drift",
+                "--root",
+                tmp_str,
+                "--target",
+                "release",
+                "--expected",
+                "a.json",
+                "--observed",
+                "b.json",
+            ],
+            "invalid-ruleset-drift-target",
+        ),
+        (
+            &[
+                "ruleset-drift",
+                "--root",
+                tmp_str,
+                "--target",
+                "branch",
+                "--target",
+                "tag",
+                "--expected",
+                "a.json",
+                "--observed",
+                "b.json",
+            ],
+            "duplicate-ruleset-drift-flag",
+        ),
+        (
+            &[
                 "deps-update",
                 "--plan",
                 "--plan",
@@ -4953,6 +4999,8 @@ fn governance_cases_ruleset_invariant_fixture_matches_expected_outcomes() -> Res
             "ruleset-drift",
             "--root",
             root_str,
+            "--target",
+            "branch",
             "--expected",
             expected_str,
             "--observed",
@@ -9999,7 +10047,7 @@ fn policy_check_rejects_unpinned_workflow_action_and_tampered_tool_cache_script(
     fs::write(&ci_path, &mutable_tag_ci).map_err(|e| format!("write mutable-tag ci: {e}"))?;
     assert_eq!(
         run_policy_check_clean_env(root_str).err().as_deref(),
-        Some("unpinned-workflow-action")
+        Some("ci.yml: unpinned-workflow-action")
     );
     fs::write(&ci_path, &orig_ci).map_err(|e| format!("restore ci.yml: {e}"))?;
     run_policy_check_clean_env(root_str)?;
@@ -10618,6 +10666,228 @@ fn policy_check_enforces_custody_seal_external_macro_provider_allowlist() -> Res
         run_policy_check_clean_env(seed_str),
         Err("invalid-custody-seal-external-macro-provider-allowlist".to_owned())
     );
+
+    Ok(())
+}
+
+#[test]
+fn policy_check_enforces_workflow_triggers_concurrency_permissions_contexts_and_tag_ruleset()
+-> Result<(), String> {
+    let seed = make_temp_seed("wf-rulesets-hardening")?;
+    let _guard = TempDirGuard(seed.clone());
+    let seed_str = seed
+        .to_str()
+        .ok_or_else(|| "non-utf8-temp-path".to_owned())?;
+
+    // Baseline seed passes `policy-check`.
+    run_policy_check_clean_env(seed_str)?;
+
+    let ci_path = seed.join(".github/workflows/ci.yml");
+    let orig_ci = fs::read_to_string(&ci_path).map_err(|e| format!("read ci.yml: {e}"))?;
+
+    // 1. Forbidden trigger (`pull_request_target`) on `ci.yml` fails closed.
+    let bad_trigger_ci = orig_ci.replace("  push:\n", "  pull_request_target:\n  push:\n");
+    fs::write(&ci_path, &bad_trigger_ci).map_err(|e| format!("write ci.yml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("forbidden-workflow-trigger".to_owned())
+    );
+
+    // 2. `workflow_dispatch` on a required-context workflow (`ci.yml`) fails closed.
+    let dispatch_ci = orig_ci.replace("  push:\n", "  workflow_dispatch:\n  push:\n");
+    fs::write(&ci_path, &dispatch_ci).map_err(|e| format!("write ci.yml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("required-context-workflow-trigger".to_owned())
+    );
+
+    // 3. Concurrency drift (`cancel-in-progress: true`) on `ci.yml` fails closed.
+    let bad_conc_ci = orig_ci.replace(
+        "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+        "cancel-in-progress: true",
+    );
+    assert_ne!(bad_conc_ci, orig_ci);
+    fs::write(&ci_path, &bad_conc_ci).map_err(|e| format!("write ci.yml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("ci-concurrency-contract".to_owned())
+    );
+
+    // 4. Writable top-level permissions on `ci.yml` fail closed.
+    let bad_perm_ci = orig_ci.replace(
+        "permissions:\n  contents: read",
+        "permissions:\n  contents: write",
+    );
+    assert_ne!(bad_perm_ci, orig_ci);
+    fs::write(&ci_path, &bad_perm_ci).map_err(|e| format!("write ci.yml: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("missing-readonly-permissions".to_owned())
+    );
+
+    // Restore `ci.yml`.
+    fs::write(&ci_path, &orig_ci).map_err(|e| format!("restore ci.yml: {e}"))?;
+    run_policy_check_clean_env(seed_str)?;
+
+    // 5. Unadmitted extra workflow fails closed, and admitted `scheduled.yml` violating
+    // permissions, forbidden job writes, or duplicating a required context fails closed.
+    let extra_wf = seed.join(".github/workflows/extra-check.yml");
+    fs::write(
+        &extra_wf,
+        "name: Extra\non:\n  schedule:\n    - cron: \"0 5 * * 1\"\npermissions:\n  contents: read\njobs:\n  audit:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n",
+    )
+    .map_err(|e| format!("write extra workflow: {e}"))?;
+    assert!(
+        run_policy_check_clean_env(seed_str).is_err_and(|e| e.contains("unadmitted-workflow-file"))
+    );
+    fs::remove_file(&extra_wf).map_err(|e| format!("remove extra workflow: {e}"))?;
+    run_policy_check_clean_env(seed_str)?;
+
+    let sched_wf = seed.join(".github/workflows/scheduled.yml");
+    let orig_sched =
+        fs::read_to_string(&sched_wf).map_err(|e| format!("read scheduled.yml: {e}"))?;
+    let sched_no_perms = orig_sched.replacen("permissions:\n  contents: read\n", "", 1);
+    assert_ne!(sched_no_perms, orig_sched);
+    fs::write(&sched_wf, &sched_no_perms).map_err(|e| format!("write scheduled workflow: {e}"))?;
+    assert!(
+        run_policy_check_clean_env(seed_str)
+            .is_err_and(|e| e.contains("missing-readonly-permissions"))
+    );
+
+    let sched_bad_job_perm = orig_sched.replacen(
+        "  scheduled-governance:\n",
+        "  scheduled-governance:\n    permissions:\n      checks: write\n",
+        1,
+    );
+    assert_ne!(sched_bad_job_perm, orig_sched);
+    fs::write(&sched_wf, &sched_bad_job_perm)
+        .map_err(|e| format!("write scheduled workflow: {e}"))?;
+    assert!(
+        run_policy_check_clean_env(seed_str).is_err_and(|e| e.contains("forbidden-job-permission"))
+    );
+
+    let spoof_job = "\n  spoof:\n    name: \"Supply-\\u0043hain Gates\"\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - uses: ./.github/actions/verify-cargo-config\n      - run: true\n";
+    let sched_spoof_dispatch = format!("{orig_sched}{spoof_job}");
+    fs::write(&sched_wf, &sched_spoof_dispatch)
+        .map_err(|e| format!("write scheduled workflow: {e}"))?;
+    assert!(
+        run_policy_check_clean_env(seed_str)
+            .is_err_and(|e| e.contains("required-context-workflow-trigger"))
+    );
+
+    let sched_no_dispatch = orig_sched.replacen("  workflow_dispatch:\n", "", 1);
+    assert_ne!(sched_no_dispatch, orig_sched);
+    let sched_spoof_dup = format!("{sched_no_dispatch}{spoof_job}");
+    fs::write(&sched_wf, &sched_spoof_dup).map_err(|e| format!("write scheduled workflow: {e}"))?;
+    assert!(
+        run_policy_check_clean_env(seed_str)
+            .is_err_and(|e| e.contains("required-context-name-duplicate"))
+    );
+    fs::write(&sched_wf, &orig_sched).map_err(|e| format!("restore scheduled workflow: {e}"))?;
+    run_policy_check_clean_env(seed_str)?;
+
+    // 5b. Malformed TOML escape in `[coverage.xtask_glue].paths` fails closed in both `hygiene` and `policy-check`.
+    let rules_src = fs::read(repo_root()?.join("ci/hygiene-rules.toml"))
+        .map_err(|e| format!("read hygiene-rules.toml: {e}"))?;
+    fs::write(seed.join("ci/hygiene-rules.toml"), rules_src)
+        .map_err(|e| format!("write hygiene-rules.toml: {e}"))?;
+    let gates_path = seed.join("ci/gates.toml");
+    let orig_gates =
+        fs::read_to_string(&gates_path).map_err(|e| format!("read gates.toml: {e}"))?;
+    let bad_glue_gates =
+        orig_gates.replacen("\"xtask/src/quality.rs\"", "\"xtask/src/quality.rs\\q\"", 1);
+    assert_ne!(bad_glue_gates, orig_gates);
+    fs::write(&gates_path, &bad_glue_gates).map_err(|e| format!("write gates.toml: {e}"))?;
+    assert_eq!(
+        xtask::run(["hygiene", "--root", seed_str]).map_err(|e| e.reason().to_owned()),
+        Err("invalid-xtask-glue-paths: invalid-toml-string-list".to_owned())
+    );
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("invalid-coverage-paths: invalid-toml-string-list".to_owned())
+    );
+    let bad_glue_array = orig_gates.replacen(
+        "paths = [\"xtask/src/quality.rs\"",
+        "paths = \"not-an-array\" # [\"xtask/src/quality.rs\"",
+        1,
+    );
+    assert_ne!(bad_glue_array, orig_gates);
+    fs::write(&gates_path, &bad_glue_array).map_err(|e| format!("write gates.toml: {e}"))?;
+    assert_eq!(
+        xtask::run(["hygiene", "--root", seed_str]).map_err(|e| e.reason().to_owned()),
+        Err("invalid-xtask-glue-paths: invalid-toml-array".to_owned())
+    );
+    fs::write(&gates_path, &orig_gates).map_err(|e| format!("restore gates.toml: {e}"))?;
+    run_policy_check_clean_env(seed_str)?;
+
+    // 6. `.github/rulesets/tags.json` drift fails closed via both `policy-check` and `ruleset-drift --target tag`.
+    let tags_path = seed.join(".github/rulesets/tags.json");
+    let orig_tags = fs::read_to_string(&tags_path).map_err(|e| format!("read tags.json: {e}"))?;
+    let observed_tags_api = seed.join("observed-tags-api.json");
+    let api_tags_json = orig_tags.replacen(
+        "{",
+        r#"{ "id": 77, "node_id": "RRS_tag", "source": "anattix/munio", "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-06T00:00:00Z", "current_user_can_bypass": "never", "_links": { "self": { "href": "https://api.github.com/repos/anattix/munio/rulesets/77" } },"#,
+        1,
+    );
+    fs::write(&observed_tags_api, &api_tags_json)
+        .map_err(|e| format!("write observed tags snapshot: {e}"))?;
+    let tags_path_str = tags_path
+        .to_str()
+        .ok_or_else(|| "non-utf8 tags path".to_owned())?;
+    let observed_tags_str = observed_tags_api
+        .to_str()
+        .ok_or_else(|| "non-utf8 observed tags path".to_owned())?;
+    assert_eq!(
+        xtask::run([
+            "ruleset-drift",
+            "--root",
+            seed_str,
+            "--target",
+            "tag",
+            "--expected",
+            tags_path_str,
+            "--observed",
+            observed_tags_str,
+        ]),
+        Ok(())
+    );
+    let drifted_tags_name = orig_tags.replace(
+        "munio-release-tag-protection",
+        "tampered-release-tag-protection",
+    );
+    assert_ne!(drifted_tags_name, orig_tags);
+    fs::write(&observed_tags_api, &drifted_tags_name)
+        .map_err(|e| format!("write drifted tags snapshot: {e}"))?;
+    assert_eq!(
+        xtask::run([
+            "ruleset-drift",
+            "--root",
+            seed_str,
+            "--target",
+            "tag",
+            "--expected",
+            tags_path_str,
+            "--observed",
+            observed_tags_str,
+        ])
+        .map_err(|e| e.to_string()),
+        Err("ruleset-drift".to_owned())
+    );
+    fs::remove_file(&observed_tags_api)
+        .map_err(|e| format!("remove observed tags snapshot: {e}"))?;
+
+    let drifted_tags = orig_tags.replace(
+        "\"bypass_actors\": []",
+        "\"bypass_actors\": [{\"actor_id\": 1}]",
+    );
+    assert_ne!(drifted_tags, orig_tags);
+    fs::write(&tags_path, &drifted_tags).map_err(|e| format!("write tags.json: {e}"))?;
+    assert_eq!(
+        run_policy_check_clean_env(seed_str),
+        Err("tag-ruleset-drift".to_owned())
+    );
+    fs::write(&tags_path, &orig_tags).map_err(|e| format!("restore tags.json: {e}"))?;
+    run_policy_check_clean_env(seed_str)?;
 
     Ok(())
 }

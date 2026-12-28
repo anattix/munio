@@ -152,12 +152,12 @@ pub(crate) fn is_inert_path(path: &str) -> bool {
 pub(crate) fn parse_workspace_package_roots(
     workspace_cargo_toml: &str,
 ) -> Result<Vec<String>, String> {
-    let Some(array_body) =
+    let array_body =
         crate::policy::extract_toml_array(workspace_cargo_toml, "workspace", "members")
-    else {
-        return Err("missing-workspace-members".to_owned());
-    };
-    let members = crate::policy::parse_string_list(&array_body);
+            .map_err(|_| "invalid-workspace-members".to_owned())?
+            .ok_or_else(|| "missing-workspace-members".to_owned())?;
+    let members = crate::policy::parse_string_list(&array_body)
+        .map_err(|_| "invalid-workspace-members".to_owned())?;
     validate_package_roots(&members)?;
     Ok(members)
 }
@@ -1629,6 +1629,7 @@ members = [
             "[workspace]\nmembers = [\"../escape\"]\n",
             "[workspace]\nmembers = [\"crates/a/\"]\n",
             "[workspace]\nmembers = [\"crates/a\", \"crates/a\"]\n",
+            "[workspace]\nmembers = [\"crates/a\\q\"]\n",
         ] {
             assert_eq!(
                 parse_workspace_package_roots(invalid),

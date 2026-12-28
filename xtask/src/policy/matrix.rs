@@ -138,13 +138,16 @@ fn is_valid_crate_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
-fn collect_governed_packages(gates_toml: &str) -> BTreeSet<String> {
+fn collect_governed_packages(gates_toml: &str) -> Result<BTreeSet<String>, String> {
     let mut packages = BTreeSet::new();
     let mut in_coverage_section = false;
-    let mut collecting_paths = false;
+    let mut saw_paths_in_section = false;
+    let mut collector = super::TomlArrayCollector::default();
 
-    let mut record_paths = |raw_fragment: &str| {
-        for rel in super::parse_string_list(raw_fragment) {
+    let mut record_paths = |array_body: &str| -> Result<(), String> {
+        for rel in super::parse_string_list(array_body)
+            .map_err(|err| format!("invalid-coverage-paths: {err}"))?
+        {
             if rel.starts_with("xtask/") {
                 packages.insert("xtask".to_owned());
             } else if let Some(rest) = rel.strip_prefix("crates/")
@@ -154,6 +157,7 @@ fn collect_governed_packages(gates_toml: &str) -> BTreeSet<String> {
                 packages.insert(pkg.to_owned());
             }
         }
+        Ok(())
     };
 
     for raw_line in gates_toml.lines() {
@@ -161,32 +165,41 @@ fn collect_governed_packages(gates_toml: &str) -> BTreeSet<String> {
         if line.is_empty() {
             continue;
         }
-        if collecting_paths {
-            record_paths(line);
-            if line.ends_with(']') {
-                collecting_paths = false;
+        if collector.is_active() {
+            if let Some(body) = collector
+                .push_line(line)
+                .map_err(|()| "invalid-coverage-paths: invalid-toml-array".to_owned())?
+            {
+                record_paths(&body)?;
             }
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
             let section = line.trim_matches(|c| c == '[' || c == ']').trim();
             in_coverage_section = section.starts_with("coverage.");
+            saw_paths_in_section = false;
             continue;
         }
         if in_coverage_section
             && let Some((lhs, rhs)) = line.split_once('=')
             && lhs.trim() == "paths"
         {
-            let val = rhs.trim();
-            if val.starts_with('[') {
-                record_paths(val);
-                if !val.ends_with(']') {
-                    collecting_paths = true;
-                }
+            if saw_paths_in_section {
+                return Err("invalid-coverage-paths: invalid-toml-array".to_owned());
+            }
+            saw_paths_in_section = true;
+            if let Some(body) = collector
+                .start(rhs)
+                .map_err(|()| "invalid-coverage-paths: invalid-toml-array".to_owned())?
+            {
+                record_paths(&body)?;
             }
         }
     }
-    packages
+    if collector.is_active() {
+        return Err("invalid-coverage-paths: invalid-toml-array".to_owned());
+    }
+    Ok(packages)
 }
 
 fn finalize_ci_matrix_target(
@@ -1625,7 +1638,7 @@ pub(crate) fn validate_ci_matrix_bindings(
         extract_pinned_active_tool_version(tools_lock_toml, "tools.cargo-mutants")?;
     let kani_version = extract_pinned_active_tool_version(tools_lock_toml, "tools.kani-verifier")?;
     let targets = parse_ci_matrix(matrix_toml)?;
-    let governed_packages = collect_governed_packages(gates_toml);
+    let governed_packages = collect_governed_packages(gates_toml)?;
 
     let primary = targets
         .iter()
@@ -4134,17 +4147,51 @@ jobs:
                    \"crates/munio-tool-2/src/lib.rs\",\n\
                  ]\n\
                  not_paths = [\"crates/ignored-key/src/lib.rs\"]\n\
-                 [coverage.three]\n\
-                 paths = \"not-a-list\"\n\
                  [other]\n\
                  paths = [\"crates/ignored-section/src/lib.rs\"]\n"
             ),
-            BTreeSet::from([
+            Ok(BTreeSet::from([
                 "xtask".to_owned(),
                 "munio-contracts".to_owned(),
                 "munio-tool-2".to_owned(),
-            ])
+            ]))
         );
+        for (bad_coverage_paths, expected) in [
+            (
+                "[coverage.bad]\npaths = \"not-a-list\"\n",
+                "invalid-coverage-paths: invalid-toml-array",
+            ),
+            (
+                "[coverage.bad]\npaths = [\"xtask/src/quality.rs\\q\"]\n",
+                "invalid-coverage-paths: invalid-toml-string-list",
+            ),
+            (
+                "[coverage.bad]\npaths = [\"xtask/src/quality.rs\"] trailing\n",
+                "invalid-coverage-paths: invalid-toml-array",
+            ),
+            (
+                "[coverage.bad]\npaths = [\n  \"xtask/src/quality.rs\",\n] trailing\n",
+                "invalid-coverage-paths: invalid-toml-array",
+            ),
+            (
+                "[coverage.bad]\npaths = [\n  \"xtask/src/quality.rs\",\n",
+                "invalid-coverage-paths: invalid-toml-array",
+            ),
+            (
+                "[coverage.bad]\npaths = [\n  \"xtask/src/quality.rs\",\n[coverage.next]\npaths = [\"xtask/src/main.rs\"]\n",
+                "invalid-coverage-paths: invalid-toml-array",
+            ),
+            (
+                "[coverage.bad]\npaths = [\"xtask/src/quality.rs\"]\npaths = [\"xtask/src/main.rs\"]\n",
+                "invalid-coverage-paths: invalid-toml-array",
+            ),
+        ] {
+            assert_eq!(
+                collect_governed_packages(bad_coverage_paths),
+                Err(expected.to_owned()),
+                "expected {expected} for {bad_coverage_paths:?}"
+            );
+        }
 
         // Direct step predicate guards for non-run / id / uses / if / continue-on-error / dangling line.
         let base_host_entry = WorkflowStep {

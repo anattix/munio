@@ -163,8 +163,17 @@ fn run_ruleset_drift(args: &[String]) -> Result<(), XtaskError> {
         .map_err(|e| XtaskError::new(format!("io-error: {e}")))?;
     let observed = fs::read_to_string(parsed.observed_path)
         .map_err(|e| XtaskError::new(format!("io-error: {e}")))?;
-    policy::compare_ruleset_snapshot_for_policy(&expected, &observed, &gatekeeper_policy)
-        .map_err(XtaskError::new)
+    match parsed.target {
+        cli::RulesetDriftTarget::Branch => {
+            policy::compare_ruleset_snapshot_for_policy(&expected, &observed, &gatekeeper_policy)
+        }
+        cli::RulesetDriftTarget::Tag => policy::compare_tag_ruleset_snapshot_for_policy(
+            &expected,
+            &observed,
+            &gatekeeper_policy,
+        ),
+    }
+    .map_err(XtaskError::new)
 }
 
 fn run_deps_update(args: &[String]) -> Result<(), XtaskError> {

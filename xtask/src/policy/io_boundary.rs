@@ -101,8 +101,9 @@ fn parse_crate_name_array(
     empty_err: Option<&str>,
     invalid_err: &str,
 ) -> Result<BTreeSet<String>, String> {
-    let array_body =
-        extract_toml_array(ownership_toml, section, key).ok_or_else(|| missing_err.to_owned())?;
+    let array_body = extract_toml_array(ownership_toml, section, key)
+        .map_err(|_| invalid_err.to_owned())?
+        .ok_or_else(|| missing_err.to_owned())?;
     let trimmed = array_body.trim();
     if trimmed.is_empty() {
         if let Some(err) = empty_err {
@@ -151,6 +152,7 @@ fn parse_io_free_domain_policy(ownership_toml: &str) -> Result<IoFreeDomainPolic
         "io_free_domain_crates",
         "allowed_registry_dependencies",
     )
+    .map_err(|_| "invalid-io-free-allowed-registry-dependencies".to_owned())?
     .is_some()
     {
         parse_crate_name_array(
