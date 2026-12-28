@@ -1360,15 +1360,24 @@ mod tests {
         assert!(fcntl_getfd(&opened)?.contains(FdFlags::CLOEXEC));
         drop(opened);
 
-        // Strict directory trust policy rejects world-writable `/tmp` as a managed root (even
-        // though `/tmp` is permitted as a sticky root-owned ancestor directory).
-        let tmp_policy = FileTargetPolicy::new(vec![HostManagedRoot::parse("/tmp")?]);
-        let tmp_target = HostFilePath::parse("/tmp/munio-strict-root-check.conf")?;
-        let tmp_resolved = resolve_managed_linux_path(&tmp_target, &tmp_policy, false)?;
+        // Symlinked managed root fails closed under O_NOFOLLOW directory traversal.
+        let root_link = root_dir.0.join("managed-link");
+        symlink(&sub, &root_link)?;
+        let root_link_str = root_link
+            .to_str()
+            .ok_or("root link path must be valid UTF-8")?;
+        let symlink_policy = FileTargetPolicy::new(vec![HostManagedRoot::parse(root_link_str)?]);
+        let symlink_target_path = root_link.join("service.toml");
+        let symlink_target_str = symlink_target_path
+            .to_str()
+            .ok_or("symlink target path must be valid UTF-8")?;
+        let symlink_target = HostFilePath::parse(symlink_target_str)?;
+        let symlink_resolved = resolve_managed_linux_path(&symlink_target, &symlink_policy, false)?;
         assert!(matches!(
-            ops.open_confined_regular_file_readonly(&tmp_resolved, dir_trust, &ctx),
+            ops.open_confined_regular_file_readonly(&symlink_resolved, dir_trust, &ctx),
             Err(LinuxHostError::PathConfinement(_))
         ));
+        fs::remove_file(&root_link)?;
 
         // Mode 0640 is preserved under both umask 0002 and umask 0022 while verifying self UID/GID fchown.
         let my_uid = getuid().as_raw().to_string();
@@ -1764,7 +1773,10 @@ mod tests {
 
         // Non-regular fact source (directory at proc/uptime) fails closed.
         mkdir_owner_only(&bare_dir.0.join("etc"))?;
-        fs::write(bare_dir.0.join("etc/os-release"), "ID=alpine\n")?;
+        fs::write(
+            bare_dir.0.join("etc/os-release"),
+            "ID=alpine\nNAME=\"Alpine Linux\"\nVERSION_ID=\"3.21\"\n",
+        )?;
         mkdir_owner_only(&bare_dir.0.join("proc"))?;
         mkdir_owner_only(&bare_dir.0.join("proc/uptime"))?;
         assert!(matches!(
