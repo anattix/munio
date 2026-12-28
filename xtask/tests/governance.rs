@@ -936,6 +936,7 @@ fn ci_full_tier_invokes_all_gates_and_fails_closed_on_subcommand_error() -> Resu
         "crates/munio-host-linux/src/facts.rs",
         "crates/munio-host-linux/src/ipc.rs",
         "crates/munio-host-linux/src/linux_os.rs",
+        "crates/munio-host-linux/src/os_policy.rs",
         "crates/munio-inventory/src/error.rs",
         "crates/munio-inventory/src/graph.rs",
         "crates/munio-inventory/src/identity.rs",

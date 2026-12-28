@@ -175,6 +175,7 @@ paths = [
     "crates/munio-host-linux/src/error.rs",
     "crates/munio-host-linux/src/facts.rs",
     "crates/munio-host-linux/src/ipc.rs",
+    "crates/munio-host-linux/src/os_policy.rs",
     "crates/munio-inventory/src/error.rs",
     "crates/munio-inventory/src/graph.rs",
     "crates/munio-inventory/src/identity.rs",

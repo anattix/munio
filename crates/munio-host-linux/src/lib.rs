@@ -51,6 +51,7 @@ pub mod facts;
 pub mod ipc;
 #[cfg(target_os = "linux")]
 pub mod linux_os;
+pub mod os_policy;
 
 pub use backend::{
     DOMAIN_HOST_LINUX_EVIDENCE_SHA512, LinuxDirectoryTrustPolicy, LinuxFileOpResult,
