@@ -1,0 +1,836 @@
+//! Concrete [`munio_execution::AgentlessConnector`] implementation for SSH-2.0 enforcing hybrid
+//! post-quantum KEX, zero-TOFU host identity verification, session-bound non-password
+//! authentication, fixed signed adapter execution over canonical MCJ-1 stdin, and distinct exit
+//! status / signal / truncation accounting.
+
+use munio_execution::{
+    AgentlessConnector, AgentlessStepInput, BoundCredential, ConnectorStepResult,
+    ConnectorTransport, ExecutionError, NegotiatedTransportProperties, PostconditionResult,
+    RebootBootObservation, VerifiedTransportAppraisal,
+};
+
+use crate::adapter::{
+    AdapterResponse, FixedSignedAdapter, TypedSshOperation, parse_adapter_response,
+};
+use crate::auth::{
+    SshAuthMechanism, SshAuthProvider, SshAuthToken, validate_auth_mechanism,
+    verify_credential_binding,
+};
+use crate::channel::{ChannelLimits, ChannelOutput, ExitOutcome};
+use crate::error::SshError;
+use crate::host_identity::{SshHostCaVerifier, SshHostIdentityPolicy};
+use crate::transport::{
+    SshEndpoint, SshKexProbeResult, SshTransport, SshTransportPolicy, VerifiedSshHandshake,
+};
+
+/// Validated configuration for [`SshConnector`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshConnectorConfig {
+    endpoint: SshEndpoint,
+    host_identity_policy: SshHostIdentityPolicy,
+    auth_mechanism: SshAuthMechanism,
+    adapter: FixedSignedAdapter,
+    channel_limits: ChannelLimits,
+}
+
+impl SshConnectorConfig {
+    /// Construct a validated SSH connector configuration.
+    ///
+    /// Enforces:
+    /// - Zero-TOFU host identity policy invariants (`PinnedHostKey` or `PinnedHostCa`);
+    /// - Unconditional refusal of password, keyboard-interactive, and `none` auth;
+    /// - Bounded RFC 4254 channel stdout/stderr ceilings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SshError::LegacyMechanismRefused`] or [`SshError::Validation`].
+    pub fn new(
+        endpoint: SshEndpoint,
+        host_identity_policy: SshHostIdentityPolicy,
+        auth_mechanism: SshAuthMechanism,
+        adapter: FixedSignedAdapter,
+        channel_limits: ChannelLimits,
+    ) -> Result<Self, SshError> {
+        host_identity_policy.validate()?;
+        validate_auth_mechanism(&auth_mechanism)?;
+        channel_limits.validate()?;
+        Ok(Self {
+            endpoint,
+            host_identity_policy,
+            auth_mechanism,
+            adapter,
+            channel_limits,
+        })
+    }
+
+    /// Validated SSH endpoint authority.
+    #[must_use]
+    pub const fn endpoint(&self) -> &SshEndpoint {
+        &self.endpoint
+    }
+
+    /// Configured zero-TOFU host identity policy.
+    #[must_use]
+    pub const fn host_identity_policy(&self) -> &SshHostIdentityPolicy {
+        &self.host_identity_policy
+    }
+
+    /// Configured client authentication mechanism.
+    #[must_use]
+    pub const fn auth_mechanism(&self) -> &SshAuthMechanism {
+        &self.auth_mechanism
+    }
+
+    /// Configured fixed signed remote adapter.
+    #[must_use]
+    pub const fn adapter(&self) -> &FixedSignedAdapter {
+        &self.adapter
+    }
+
+    /// Configured bounded channel output limits.
+    #[must_use]
+    pub const fn channel_limits(&self) -> &ChannelLimits {
+        &self.channel_limits
+    }
+}
+
+/// Active authenticated SSH-2.0 session handle managed by [`SshConnector`].
+///
+/// Session-bound ephemeral authentication material ([`SshAuthToken`]) is automatically scrubbed
+/// on release or drop.
+pub struct SshSession<C> {
+    conn: C,
+    endpoint: SshEndpoint,
+    handshake: VerifiedSshHandshake,
+    auth_token: SshAuthToken,
+    last_channel_output: Option<ChannelOutput>,
+}
+
+impl<C> SshSession<C> {
+    /// Verified live SSH handshake parameters (banner, KEX, lattice-only flag, pinned host
+    /// identity, session hash).
+    #[must_use]
+    pub const fn handshake(&self) -> &VerifiedSshHandshake {
+        &self.handshake
+    }
+
+    /// Most recent bounded RFC 4254 channel output observed on this session, preserving distinct
+    /// exit status, exit signal, stdout truncation, and stderr truncation metadata.
+    #[must_use]
+    pub const fn last_channel_output(&self) -> Option<&ChannelOutput> {
+        self.last_channel_output.as_ref()
+    }
+
+    /// Returns `false` unconditionally: SSH targets (including Windows in-box OpenSSH) never claim
+    /// PowerShell JEA equivalence.
+    #[must_use]
+    pub const fn is_jea_equivalent(&self) -> bool {
+        false
+    }
+}
+
+/// Concrete pure-Rust SSH [`AgentlessConnector`] parameterized by pluggable transport,
+/// session-bound auth provider, and Host CA signature verifier.
+pub struct SshConnector<T, A, V> {
+    config: SshConnectorConfig,
+    transport: T,
+    auth_provider: A,
+    ca_verifier: V,
+    now_unix: u64,
+}
+
+impl<T, A, V> SshConnector<T, A, V> {
+    /// Construct a new [`SshConnector`] with a validated [`SshConnectorConfig`].
+    #[must_use]
+    pub const fn new(
+        config: SshConnectorConfig,
+        transport: T,
+        auth_provider: A,
+        ca_verifier: V,
+        now_unix: u64,
+    ) -> Self {
+        Self {
+            config,
+            transport,
+            auth_provider,
+            ca_verifier,
+            now_unix,
+        }
+    }
+
+    /// Update the connector's current trusted Unix timestamp (used for Host CA and short-lived
+    /// user-certificate validity windows).
+    pub const fn set_now_unix(&mut self, now_unix: u64) {
+        self.now_unix = now_unix;
+    }
+
+    /// Borrow the validated connector configuration.
+    #[must_use]
+    pub const fn config(&self) -> &SshConnectorConfig {
+        &self.config
+    }
+
+    /// Borrow the underlying transport implementation.
+    #[must_use]
+    pub const fn transport_ref(&self) -> &T {
+        &self.transport
+    }
+
+    /// Mutably borrow the underlying transport implementation.
+    #[must_use]
+    pub const fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
+    }
+
+    /// Borrow the authentication provider.
+    #[must_use]
+    pub const fn auth_provider_ref(&self) -> &A {
+        &self.auth_provider
+    }
+}
+
+impl<T, A, V> SshConnector<T, A, V>
+where
+    T: SshTransport,
+{
+    /// Execute a non-secret `SSH_MSG_KEXINIT` capability probe against the configured endpoint.
+    ///
+    /// Transmits zero credentials and never starts step execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SshError::Transport`] or [`SshError::Wire`].
+    pub fn probe_kexinit(&mut self) -> Result<SshKexProbeResult, SshError> {
+        self.transport.probe_kexinit(self.config.endpoint())
+    }
+
+    fn run_typed_operation(
+        &mut self,
+        session: &mut SshSession<T::Connection>,
+        operation: TypedSshOperation,
+        input: &AgentlessStepInput,
+    ) -> Result<AdapterResponse, SshError> {
+        let stdin_bytes = operation.encode_structured_stdin(input)?;
+        let exec_cmd = self.config.adapter().exec_command(operation);
+        let output = self.transport.exec_fixed_adapter(
+            &mut session.conn,
+            &exec_cmd,
+            &stdin_bytes,
+            *self.config.channel_limits(),
+        )?;
+        session.last_channel_output = Some(output.clone());
+
+        if output.stdout_truncated {
+            return Err(SshError::Channel(
+                "ssh fixed adapter stdout was truncated; refusing partial structured output",
+            ));
+        }
+
+        match &output.exit {
+            ExitOutcome::ExitStatus(0) => {
+                parse_adapter_response(self.config.adapter(), operation, input, &output.stdout)
+            }
+            ExitOutcome::ExitStatus(_) => Err(SshError::Channel(
+                "ssh fixed adapter exited with non-zero exit status",
+            )),
+            ExitOutcome::ExitSignal { .. } => Err(SshError::Channel(
+                "ssh fixed adapter terminated by POSIX signal",
+            )),
+            ExitOutcome::Missing => Err(SshError::Channel(
+                "ssh exec channel closed without exit-status or exit-signal",
+            )),
+        }
+    }
+}
+
+impl<T, A, V> AgentlessConnector for SshConnector<T, A, V>
+where
+    T: SshTransport,
+    A: SshAuthProvider,
+    V: SshHostCaVerifier,
+{
+    type Session = SshSession<T::Connection>;
+
+    fn transport(&self) -> ConnectorTransport {
+        ConnectorTransport::Ssh
+    }
+
+    fn acquire(
+        &mut self,
+        appraisal: &VerifiedTransportAppraisal,
+        credential: &BoundCredential,
+    ) -> Result<Self::Session, ExecutionError> {
+        let policy = SshTransportPolicy::from_appraisal(
+            self.config.endpoint(),
+            appraisal,
+            self.config.host_identity_policy(),
+        )
+        .map_err(SshError::into_execution_error)?;
+
+        let (mut conn, obs) = self
+            .transport
+            .connect(&policy)
+            .map_err(SshError::into_execution_error)?;
+
+        let handshake = match VerifiedSshHandshake::verify(
+            &obs,
+            &policy,
+            self.config.host_identity_policy(),
+            self.config.adapter().platform(),
+            self.now_unix,
+            &self.ca_verifier,
+        ) {
+            Ok(h) => h,
+            Err(err) => {
+                self.transport.close(conn);
+                return Err(err.into_execution_error());
+            }
+        };
+
+        if let Err(err) =
+            verify_credential_binding(self.config.auth_mechanism(), credential, self.now_unix)
+        {
+            self.transport.close(conn);
+            return Err(err.into_execution_error());
+        }
+
+        let auth_token = match self.auth_provider.acquire_auth_token(
+            self.config.auth_mechanism(),
+            handshake.session_id_sha512,
+            credential,
+        ) {
+            Ok(tok) => tok,
+            Err(err) => {
+                self.transport.close(conn);
+                return Err(err.into_execution_error());
+            }
+        };
+
+        if let Err(err) =
+            self.transport
+                .authenticate(&mut conn, self.config.auth_mechanism(), &auth_token)
+        {
+            drop(auth_token);
+            self.transport.close(conn);
+            return Err(err.into_execution_error());
+        }
+
+        Ok(SshSession {
+            conn,
+            endpoint: self.config.endpoint().clone(),
+            handshake,
+            auth_token,
+            last_channel_output: None,
+        })
+    }
+
+    fn negotiated_properties(
+        &self,
+        session: &Self::Session,
+    ) -> Result<NegotiatedTransportProperties, ExecutionError> {
+        Ok(session
+            .handshake
+            .to_negotiated_properties(&session.endpoint))
+    }
+
+    fn execute_step(
+        &mut self,
+        session: &mut Self::Session,
+        input: &AgentlessStepInput,
+    ) -> Result<ConnectorStepResult, ExecutionError> {
+        match self.run_typed_operation(session, TypedSshOperation::InvokeStep, input) {
+            Ok(AdapterResponse::Step(res)) => Ok(res),
+            Ok(_) => Err(SshError::Adapter("unexpected response variant for invoke-step").into()),
+            Err(err) if err.is_connection_lost() => Ok(ConnectorStepResult::ConnectionLost),
+            Err(err) => Err(err.into_execution_error()),
+        }
+    }
+
+    fn verify_postcondition(
+        &mut self,
+        session: &mut Self::Session,
+        input: &AgentlessStepInput,
+    ) -> Result<PostconditionResult, ExecutionError> {
+        match self.run_typed_operation(session, TypedSshOperation::VerifyPostcondition, input) {
+            Ok(AdapterResponse::Postcondition(res)) => Ok(res),
+            Ok(_) => Err(
+                SshError::Adapter("unexpected response variant for verify-postcondition").into(),
+            ),
+            Err(err) if err.is_connection_lost() => Ok(PostconditionResult::ConnectionLost),
+            Err(err) => Err(err.into_execution_error()),
+        }
+    }
+
+    fn probe_boot_identity(
+        &mut self,
+        session: &mut Self::Session,
+        input: &AgentlessStepInput,
+    ) -> Result<RebootBootObservation, ExecutionError> {
+        match self.run_typed_operation(session, TypedSshOperation::ProbeBootIdentity, input) {
+            Ok(AdapterResponse::BootProbe(obs)) => Ok(obs),
+            Ok(_) => {
+                Err(SshError::Adapter("unexpected response variant for probe-boot-identity").into())
+            }
+            Err(err) => Err(err.into_execution_error()),
+        }
+    }
+
+    fn release(&mut self, session: Self::Session) {
+        let SshSession {
+            conn, auth_token, ..
+        } = session;
+        drop(auth_token);
+        self.transport.close(conn);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use munio_approver_verify::subject::ImpactClass;
+    use munio_approver_verify::verifier::TrustedEpochFloors;
+    use munio_contracts::digest::Sha512Digest;
+    use munio_contracts::ids::TenantId;
+    use munio_crypto::digest::try_sha512;
+    use munio_crypto::registry::CryptoProfile;
+    use munio_execution::{
+        ConnectorCryptoFloor, ConnectorProfile, SSH_PQ_KEX_PREFERRED, TransportAppraisalContext,
+        TransportAppraisalInput, appraise_transport_floor,
+    };
+
+    use super::*;
+    use crate::adapter::AdapterPlatform;
+    use crate::auth::SshPublicKeyAuth;
+    use crate::transport::SshTransportObservation;
+    use crate::wire::SshKexInit;
+
+    fn digest(b: u8) -> Sha512Digest {
+        Sha512Digest::from_bytes([b; 64])
+    }
+
+    struct StubCaVerifier;
+    impl SshHostCaVerifier for StubCaVerifier {
+        fn verify_host_cert_signature(&self, _: &[u8], _: &[u8], _: &[u8]) -> Result<(), SshError> {
+            Ok(())
+        }
+    }
+
+    struct StubAuthProvider {
+        calls: usize,
+        fail: bool,
+    }
+    impl SshAuthProvider for StubAuthProvider {
+        fn acquire_auth_token(
+            &mut self,
+            _: &SshAuthMechanism,
+            _: Sha512Digest,
+            _: &BoundCredential,
+        ) -> Result<SshAuthToken, SshError> {
+            self.calls += 1;
+            if self.fail {
+                return Err(SshError::AuthFailed("signer refused"));
+            }
+            SshAuthToken::new(b"bound-session-signature".to_vec())
+        }
+    }
+
+    struct StubTransport {
+        obs: SshTransportObservation,
+        next_output: Result<ChannelOutput, SshError>,
+        auth_fail: bool,
+        closed: usize,
+    }
+
+    impl SshTransport for StubTransport {
+        type Connection = u64;
+
+        fn probe_kexinit(&mut self, _: &SshEndpoint) -> Result<SshKexProbeResult, SshError> {
+            let enc = self.obs.server_kexinit.encode()?;
+            SshKexProbeResult::from_wire_probe(&self.obs.server_banner, &enc, None)
+        }
+
+        fn connect(
+            &mut self,
+            _: &SshTransportPolicy,
+        ) -> Result<(Self::Connection, SshTransportObservation), SshError> {
+            Ok((1, self.obs.clone()))
+        }
+
+        fn authenticate(
+            &mut self,
+            _: &mut Self::Connection,
+            _: &SshAuthMechanism,
+            _: &SshAuthToken,
+        ) -> Result<(), SshError> {
+            if self.auth_fail {
+                return Err(SshError::AuthFailed("peer rejected publickey"));
+            }
+            Ok(())
+        }
+
+        fn exec_fixed_adapter(
+            &mut self,
+            _: &mut Self::Connection,
+            _: &str,
+            _: &[u8],
+            _: ChannelLimits,
+        ) -> Result<ChannelOutput, SshError> {
+            self.next_output.clone()
+        }
+
+        fn close(&mut self, _: Self::Connection) {
+            self.closed += 1;
+        }
+    }
+
+    fn base_kex(kex_list: &[&str]) -> SshKexInit {
+        SshKexInit {
+            cookie: [0x11; 16],
+            kex_algorithms: kex_list.iter().map(|&s| s.to_owned()).collect(),
+            server_host_key_algorithms: vec!["ssh-ed25519".to_owned()],
+            encryption_c2s: vec!["chacha20-poly1305@openssh.com".to_owned()],
+            encryption_s2c: vec!["chacha20-poly1305@openssh.com".to_owned()],
+            mac_c2s: vec!["hmac-sha2-512-etm@openssh.com".to_owned()],
+            mac_s2c: vec!["hmac-sha2-512-etm@openssh.com".to_owned()],
+            compression_c2s: vec!["none".to_owned()],
+            compression_s2c: vec!["none".to_owned()],
+            languages_c2s: Vec::new(),
+            languages_s2c: Vec::new(),
+            first_kex_packet_follows: false,
+        }
+    }
+
+    fn make_appraisal(
+        host_pin: Sha512Digest,
+    ) -> Result<VerifiedTransportAppraisal, ExecutionError> {
+        let tenant = TenantId::parse("11111111-2222-4333-8444-555555555555")
+            .map_err(|_| ExecutionError::Validation("invalid tenant"))?;
+        let profile = ConnectorProfile::new(
+            tenant.clone(),
+            "prof-ssh-01".to_owned(),
+            "host-linux-01".to_owned(),
+            ConnectorTransport::Ssh,
+            ConnectorCryptoFloor::SshHybridPqKexOrAuthorizedException,
+            "linux01.example:22".to_owned(),
+            Some(host_pin),
+            None,
+            None,
+            2,
+            1,
+        )?;
+        let observed = TransportAppraisalInput {
+            tls_version: None,
+            tls_named_group: None,
+            ssh_kex_algorithm: Some(SSH_PQ_KEX_PREFERRED.to_owned()),
+            presented_host_identity: Some(host_pin),
+        };
+        let ctx = TransportAppraisalContext {
+            tenant_id: &tenant,
+            crypto_profile: CryptoProfile::HybridDefenseInDepth,
+            impact_class: ImpactClass::StandardChange,
+            target_id: "host-linux-01",
+            plan_digest: Some(digest(0x33)),
+            authorized_target_set: None,
+            now_unix: 1_700_000_100,
+            transport_exception: None,
+            legacy_mechanism_exception: None,
+            min_epochs: TrustedEpochFloors {
+                min_trust_epoch: 0,
+                min_revocation_epoch: 0,
+                min_profile_epoch: 0,
+                min_key_set_epoch: 0,
+                min_recovery_generation: 0,
+            },
+        };
+        appraise_transport_floor(&profile, &observed, &ctx)
+    }
+
+    fn make_credential(mat: Sha512Digest) -> Result<BoundCredential, ExecutionError> {
+        let tenant = TenantId::parse("11111111-2222-4333-8444-555555555555")
+            .map_err(|_| ExecutionError::Validation("invalid tenant"))?;
+        BoundCredential::new(
+            tenant,
+            "op-ssh-unit".to_owned(),
+            "lease-ssh-unit".to_owned(),
+            digest(0x33),
+            "action-ssh-unit".to_owned(),
+            "host-linux-01".to_owned(),
+            1_700_000_000,
+            1_700_003_000,
+            mat,
+        )
+    }
+
+    #[test]
+    fn connector_enforces_handshake_before_auth_and_distinct_channel_outcomes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let host_blob = b"ssh-ed25519-host-key-wire-blob".to_vec();
+        let host_pin = try_sha512(&host_blob)?;
+        let endpoint = SshEndpoint::parse("linux01.example:22")?;
+        let adapter = FixedSignedAdapter::new(
+            AdapterPlatform::Unix,
+            "/usr/libexec/munio/munio-ssh-adapter",
+            digest(0x44),
+        )?;
+        let cfg = SshConnectorConfig::new(
+            endpoint,
+            SshHostIdentityPolicy::PinnedHostKey {
+                expected_sha512: host_pin,
+            },
+            SshAuthMechanism::PublicKey(SshPublicKeyAuth {
+                username: "munio_svc".to_owned(),
+                key_algorithm: "ssh-ed25519".to_owned(),
+                public_key_sha512: digest(0x55),
+            }),
+            adapter,
+            ChannelLimits::default(),
+        )?;
+        assert_eq!(cfg.endpoint().authority(), "linux01.example:22");
+        assert_eq!(cfg.adapter().path(), "/usr/libexec/munio/munio-ssh-adapter");
+        assert_eq!(
+            cfg.channel_limits().max_stdout_bytes,
+            ChannelLimits::default().max_stdout_bytes
+        );
+
+        let appraisal = make_appraisal(host_pin)?;
+        let cred = make_credential(digest(0x55))?;
+
+        // 1. Wrong host key closes connection and NEVER invokes auth provider.
+        let bad_obs = SshTransportObservation {
+            server_banner: "SSH-2.0-OpenSSH_10.0".to_owned(),
+            client_kexinit: base_kex(&[SSH_PQ_KEX_PREFERRED]),
+            server_kexinit: base_kex(&[SSH_PQ_KEX_PREFERRED]),
+            observed_ssh_kex: SSH_PQ_KEX_PREFERRED.to_owned(),
+            presented_host_key_blob: Some(b"wrong-host-key".to_vec()),
+            session_id_sha512: digest(0x77),
+        };
+        let mut conn_bad = SshConnector::new(
+            cfg.clone(),
+            StubTransport {
+                obs: bad_obs,
+                next_output: Err(SshError::Transport("unused")),
+                auth_fail: false,
+                closed: 0,
+            },
+            StubAuthProvider {
+                calls: 0,
+                fail: false,
+            },
+            StubCaVerifier,
+            1_700_000_100,
+        );
+        assert_eq!(conn_bad.transport(), ConnectorTransport::Ssh);
+        assert!(conn_bad.probe_kexinit().is_ok());
+        assert_eq!(conn_bad.auth_provider_ref().calls, 0);
+        assert!(matches!(
+            conn_bad.acquire(&appraisal, &cred),
+            Err(ExecutionError::HostKeyMismatch)
+        ));
+        assert_eq!(conn_bad.auth_provider_ref().calls, 0);
+        assert_eq!(conn_bad.transport_ref().closed, 1);
+
+        // 2. Credential binding mismatch / auth provider failure / wire auth failure all close conn.
+        let good_obs = SshTransportObservation {
+            server_banner: "SSH-2.0-OpenSSH_10.0".to_owned(),
+            client_kexinit: base_kex(&[SSH_PQ_KEX_PREFERRED]),
+            server_kexinit: base_kex(&[SSH_PQ_KEX_PREFERRED]),
+            observed_ssh_kex: SSH_PQ_KEX_PREFERRED.to_owned(),
+            presented_host_key_blob: Some(host_blob),
+            session_id_sha512: digest(0x77),
+        };
+        if let Ok(wrong_cred) = make_credential(digest(0xEE)) {
+            let mut c = SshConnector::new(
+                cfg.clone(),
+                StubTransport {
+                    obs: good_obs.clone(),
+                    next_output: Err(SshError::Transport("unused")),
+                    auth_fail: false,
+                    closed: 0,
+                },
+                StubAuthProvider {
+                    calls: 0,
+                    fail: false,
+                },
+                StubCaVerifier,
+                1_700_000_100,
+            );
+            assert!(matches!(
+                c.acquire(&appraisal, &wrong_cred),
+                Err(ExecutionError::AuthDenied(_))
+            ));
+            assert_eq!(c.auth_provider_ref().calls, 0);
+            assert_eq!(c.transport_ref().closed, 1);
+        }
+
+        {
+            let mut c = SshConnector::new(
+                cfg.clone(),
+                StubTransport {
+                    obs: good_obs.clone(),
+                    next_output: Err(SshError::Transport("unused")),
+                    auth_fail: false,
+                    closed: 0,
+                },
+                StubAuthProvider {
+                    calls: 0,
+                    fail: true,
+                },
+                StubCaVerifier,
+                1_700_000_100,
+            );
+            assert!(matches!(
+                c.acquire(&appraisal, &cred),
+                Err(ExecutionError::AuthDenied(_))
+            ));
+            assert_eq!(c.transport_ref().closed, 1);
+        }
+
+        {
+            let mut c = SshConnector::new(
+                cfg.clone(),
+                StubTransport {
+                    obs: good_obs.clone(),
+                    next_output: Err(SshError::Transport("unused")),
+                    auth_fail: true,
+                    closed: 0,
+                },
+                StubAuthProvider {
+                    calls: 0,
+                    fail: false,
+                },
+                StubCaVerifier,
+                1_700_000_100,
+            );
+            assert!(matches!(
+                c.acquire(&appraisal, &cred),
+                Err(ExecutionError::AuthDenied(_))
+            ));
+            assert_eq!(c.transport_ref().closed, 1);
+        }
+
+        // 3. Valid session exercises exit status, exit signal, truncation, missing exit, and release.
+        let input = AgentlessStepInput {
+            target_id: "host-linux-01".to_owned(),
+            step_id: "action-ssh-unit".to_owned(),
+            impact_class: ImpactClass::StandardChange,
+            plan_digest: digest(0x33),
+            sealed_refs: None,
+        };
+        let mut c = SshConnector::new(
+            cfg,
+            StubTransport {
+                obs: good_obs,
+                next_output: Ok(ChannelOutput {
+                    stdout: b"{}".to_vec(),
+                    stderr: Vec::new(),
+                    stdout_truncated: true,
+                    stderr_truncated: false,
+                    exit: ExitOutcome::ExitStatus(0),
+                }),
+                auth_fail: false,
+                closed: 0,
+            },
+            StubAuthProvider {
+                calls: 0,
+                fail: false,
+            },
+            StubCaVerifier,
+            1_700_000_100,
+        );
+        c.set_now_unix(1_700_000_200);
+        assert_eq!(c.config().endpoint().port(), 22);
+        let mut sess = c.acquire(&appraisal, &cred)?;
+        assert!(!sess.is_jea_equivalent());
+        assert_eq!(sess.handshake().observed_ssh_kex, SSH_PQ_KEX_PREFERRED);
+        assert!(c.negotiated_properties(&sess).is_ok());
+
+        // Truncated stdout fails closed even on exit 0.
+        assert!(matches!(
+            c.execute_step(&mut sess, &input),
+            Err(ExecutionError::Connector(_))
+        ));
+        assert!(matches!(
+            sess.last_channel_output(),
+            Some(ChannelOutput {
+                stdout_truncated: true,
+                exit: ExitOutcome::ExitStatus(0),
+                ..
+            })
+        ));
+
+        // Non-zero exit status fails closed and stays distinct.
+        c.transport_mut().next_output = Ok(ChannelOutput {
+            stdout: Vec::new(),
+            stderr: b"denied".to_vec(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            exit: ExitOutcome::ExitStatus(2),
+        });
+        assert!(matches!(
+            c.execute_step(&mut sess, &input),
+            Err(ExecutionError::Connector(_))
+        ));
+        assert!(matches!(
+            sess.last_channel_output(),
+            Some(ChannelOutput {
+                exit: ExitOutcome::ExitStatus(2),
+                ..
+            })
+        ));
+
+        // Signal termination fails closed and stays distinct from exit status.
+        c.transport_mut().next_output = Ok(ChannelOutput {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            exit: ExitOutcome::ExitSignal {
+                signal_name: "KILL".to_owned(),
+                core_dumped: false,
+                error_message: "oom".to_owned(),
+            },
+        });
+        assert!(matches!(
+            c.verify_postcondition(&mut sess, &input),
+            Err(ExecutionError::Connector(_))
+        ));
+        assert!(matches!(
+            sess.last_channel_output(),
+            Some(ChannelOutput {
+                exit: ExitOutcome::ExitSignal { .. },
+                ..
+            })
+        ));
+
+        // Missing exit fails closed.
+        c.transport_mut().next_output = Ok(ChannelOutput {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            exit: ExitOutcome::Missing,
+        });
+        assert!(matches!(
+            c.probe_boot_identity(&mut sess, &input),
+            Err(ExecutionError::Connector(_))
+        ));
+
+        // Mid-flight connection lost maps to ConnectionLost for step & postcondition, Err for boot probe.
+        c.transport_mut().next_output = Err(SshError::ConnectionLost("tcp reset"));
+        assert_eq!(
+            c.execute_step(&mut sess, &input),
+            Ok(ConnectorStepResult::ConnectionLost)
+        );
+        assert_eq!(
+            c.verify_postcondition(&mut sess, &input),
+            Ok(PostconditionResult::ConnectionLost)
+        );
+        assert!(matches!(
+            c.probe_boot_identity(&mut sess, &input),
+            Err(ExecutionError::Connector(_))
+        ));
+
+        c.release(sess);
+        assert_eq!(c.transport_ref().closed, 1);
+        Ok(())
+    }
+}

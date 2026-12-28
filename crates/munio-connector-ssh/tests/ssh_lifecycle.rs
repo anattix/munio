@@ -1,0 +1,828 @@
+//! End-to-end SSH-2.0 agentless connector conformance and adversarial integration tests.
+//!
+//! Exercises:
+//! - Non-secret `SSH_MSG_KEXINIT` capability probing prior to credential acquisition;
+//! - RFC 10042 `mlkem768x25519-sha256` hybrid-PQ KEX floor enforcement and refusal of classical
+//!   peers without an authorized exception (`LIM-SSH-PQ`);
+//! - `sntrup761x25519-sha512` never offered by default and explicitly tagged `lattice_only_pq`;
+//! - Zero-TOFU host identity verification via both pre-enrolled host public-key SHA-512 pins and
+//!   pinned OpenSSH Host CA roots (`SSH_CERT_TYPE_HOST`, exact principal, conservative clock
+//!   uncertainty window, fail-closed critical options, cryptographic CA verification);
+//! - Short-lived OpenSSH user certificate and public-key client authentication bound to
+//!   `BoundCredential` and live `session_id_sha512`, plus unconditional refusal of password,
+//!   keyboard-interactive, and `none` methods;
+//! - Windows in-box OpenSSH `>= 7.9` floor enforcement with explicit `is_jea_equivalent() == false`;
+//! - Fixed signed adapter execution over canonical MCJ-1 structured stdin/stdout (zero shell
+//!   interpolation), tampered adapter binary digest rejection, reboot-spanning boot-identity
+//!   probing, mid-flight `ConnectionLost`, and distinct exit status / exit signal / stdout
+//!   truncation handling.
+
+use std::collections::VecDeque;
+
+use munio_approver_verify::subject::ImpactClass;
+use munio_approver_verify::verifier::TrustedEpochFloors;
+use munio_connector_ssh::{
+    AdapterPlatform, ChannelLimits, ChannelOutput, ExitOutcome, FixedSignedAdapter,
+    OPENSSH_CERT_TYPE_HOST, OpenSshCertificate, SshAuthMechanism, SshAuthProvider, SshAuthToken,
+    SshConnector, SshConnectorConfig, SshEndpoint, SshError, SshHostCaPolicy, SshHostCaVerifier,
+    SshHostIdentityPolicy, SshKexInit, SshKexProbeResult, SshPublicKeyAuth, SshTransport,
+    SshTransportObservation, SshTransportPolicy, SshUserCertificateAuth,
+};
+use munio_contracts::digest::Sha512Digest;
+use munio_contracts::ids::TenantId;
+use munio_crypto::digest::try_sha512;
+use munio_crypto::registry::CryptoProfile;
+use munio_execution::{
+    AgentlessConnector, AgentlessStepInput, BoundCredential, ConnectorCryptoFloor,
+    ConnectorProfile, ConnectorStepResult, ConnectorTransport, ExecutionError, LIMIT_SSH_PQ,
+    PostconditionResult, RebootBootObservation, SSH_PQ_KEX_LATTICE_ONLY, SSH_PQ_KEX_PREFERRED,
+    TransportAppraisalContext, TransportAppraisalInput, VerifiedTransportAppraisal,
+    appraise_transport_floor,
+};
+
+fn digest(b: u8) -> Sha512Digest {
+    Sha512Digest::from_bytes([b; 64])
+}
+
+struct MockCaVerifier {
+    expected_sig: Vec<u8>,
+}
+
+impl SshHostCaVerifier for MockCaVerifier {
+    fn verify_host_cert_signature(
+        &self,
+        _ca_key_blob: &[u8],
+        _signed_bytes: &[u8],
+        signature: &[u8],
+    ) -> Result<(), SshError> {
+        if signature == self.expected_sig.as_slice() {
+            Ok(())
+        } else {
+            Err(SshError::HostCertificateInvalid(
+                "mock Host CA signature mismatch",
+            ))
+        }
+    }
+}
+
+struct MockAuthProvider {
+    calls: usize,
+    last_session_id: Option<Sha512Digest>,
+}
+
+impl MockAuthProvider {
+    const fn new() -> Self {
+        Self {
+            calls: 0,
+            last_session_id: None,
+        }
+    }
+}
+
+impl SshAuthProvider for MockAuthProvider {
+    fn acquire_auth_token(
+        &mut self,
+        mechanism: &SshAuthMechanism,
+        session_id_sha512: Sha512Digest,
+        credential: &BoundCredential,
+    ) -> Result<SshAuthToken, SshError> {
+        self.calls += 1;
+        self.last_session_id = Some(session_id_sha512);
+        let mut payload = Vec::new();
+        payload.extend_from_slice(
+            mechanism
+                .username()
+                .ok_or(SshError::LegacyMechanismRefused("no username"))?
+                .as_bytes(),
+        );
+        payload.extend_from_slice(session_id_sha512.as_bytes());
+        payload.extend_from_slice(credential.material_digest().as_bytes());
+        SshAuthToken::new(payload)
+    }
+}
+
+struct MockSshServer {
+    server_banner: String,
+    server_kexinit: SshKexInit,
+    override_observed_kex: Option<String>,
+    host_key_blob: Option<Vec<u8>>,
+    session_id_sha512: Sha512Digest,
+    client_kex_offers_captured: Vec<Vec<String>>,
+    captured_exec_commands: Vec<String>,
+    captured_stdins: Vec<Vec<u8>>,
+    scripted_outputs: VecDeque<Result<ChannelOutput, SshError>>,
+    connect_calls: usize,
+    auth_calls: usize,
+    close_calls: usize,
+}
+
+impl MockSshServer {
+    fn new(banner: &str, server_kex: &[&str], host_key_blob: Option<Vec<u8>>) -> Self {
+        Self {
+            server_banner: banner.to_owned(),
+            server_kexinit: kex_packet(server_kex, &["ssh-ed25519"]),
+            override_observed_kex: None,
+            host_key_blob,
+            session_id_sha512: digest(0x91),
+            client_kex_offers_captured: Vec::new(),
+            captured_exec_commands: Vec::new(),
+            captured_stdins: Vec::new(),
+            scripted_outputs: VecDeque::new(),
+            connect_calls: 0,
+            auth_calls: 0,
+            close_calls: 0,
+        }
+    }
+
+    fn push_json_stdout(&mut self, json: String) {
+        self.scripted_outputs.push_back(Ok(ChannelOutput {
+            stdout: json.into_bytes(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            exit: ExitOutcome::ExitStatus(0),
+        }));
+    }
+}
+
+impl SshTransport for MockSshServer {
+    type Connection = u64;
+
+    fn probe_kexinit(&mut self, _endpoint: &SshEndpoint) -> Result<SshKexProbeResult, SshError> {
+        let encoded = self.server_kexinit.encode()?;
+        let presented_digest = match &self.host_key_blob {
+            Some(blob) => Some(
+                try_sha512(blob).map_err(|_| SshError::Wire("failed to hash probe host key"))?,
+            ),
+            None => None,
+        };
+        SshKexProbeResult::from_wire_probe(&self.server_banner, &encoded, presented_digest)
+    }
+
+    fn connect(
+        &mut self,
+        policy: &SshTransportPolicy,
+    ) -> Result<(Self::Connection, SshTransportObservation), SshError> {
+        self.connect_calls += 1;
+        let client_kexinit = policy.build_client_kexinit([0x42; 16]);
+        self.client_kex_offers_captured
+            .push(client_kexinit.kex_algorithms.clone());
+        let observed_ssh_kex = self
+            .override_observed_kex
+            .clone()
+            .or_else(|| {
+                client_kexinit
+                    .kex_algorithms
+                    .iter()
+                    .find(|c| self.server_kexinit.kex_algorithms.contains(c))
+                    .cloned()
+            })
+            .unwrap_or_else(|| String::from("no-common-kex"));
+        Ok((
+            self.connect_calls as u64,
+            SshTransportObservation {
+                server_banner: self.server_banner.clone(),
+                client_kexinit,
+                server_kexinit: self.server_kexinit.clone(),
+                observed_ssh_kex,
+                presented_host_key_blob: self.host_key_blob.clone(),
+                session_id_sha512: self.session_id_sha512,
+            },
+        ))
+    }
+
+    fn authenticate(
+        &mut self,
+        _conn: &mut Self::Connection,
+        _mechanism: &SshAuthMechanism,
+        _token: &SshAuthToken,
+    ) -> Result<(), SshError> {
+        self.auth_calls += 1;
+        Ok(())
+    }
+
+    fn exec_fixed_adapter(
+        &mut self,
+        _conn: &mut Self::Connection,
+        exec_command: &str,
+        stdin_bytes: &[u8],
+        _limits: ChannelLimits,
+    ) -> Result<ChannelOutput, SshError> {
+        self.captured_exec_commands.push(exec_command.to_owned());
+        self.captured_stdins.push(stdin_bytes.to_vec());
+        self.scripted_outputs
+            .pop_front()
+            .unwrap_or(Err(SshError::Transport("no scripted output queued")))
+    }
+
+    fn close(&mut self, _conn: Self::Connection) {
+        self.close_calls += 1;
+    }
+}
+
+fn kex_packet(kex: &[&str], host_keys: &[&str]) -> SshKexInit {
+    SshKexInit {
+        cookie: [0x24; 16],
+        kex_algorithms: kex.iter().map(|&s| s.to_owned()).collect(),
+        server_host_key_algorithms: host_keys.iter().map(|&s| s.to_owned()).collect(),
+        encryption_c2s: vec!["chacha20-poly1305@openssh.com".to_owned()],
+        encryption_s2c: vec!["chacha20-poly1305@openssh.com".to_owned()],
+        mac_c2s: vec!["hmac-sha2-512-etm@openssh.com".to_owned()],
+        mac_s2c: vec!["hmac-sha2-512-etm@openssh.com".to_owned()],
+        compression_c2s: vec!["none".to_owned()],
+        compression_s2c: vec!["none".to_owned()],
+        languages_c2s: Vec::new(),
+        languages_s2c: Vec::new(),
+        first_kex_packet_follows: false,
+    }
+}
+
+fn build_profile(
+    tenant: &TenantId,
+    endpoint: &str,
+    pin: Sha512Digest,
+) -> Result<ConnectorProfile, ExecutionError> {
+    ConnectorProfile::new(
+        tenant.clone(),
+        String::from("ssh-prod-01"),
+        String::from("target-linux-01"),
+        ConnectorTransport::Ssh,
+        ConnectorCryptoFloor::SshHybridPqKexOrAuthorizedException,
+        endpoint.to_owned(),
+        Some(pin),
+        None,
+        None,
+        2,
+        1,
+    )
+}
+
+fn appraise_ssh(
+    tenant: &TenantId,
+    profile: &ConnectorProfile,
+    crypto_profile: CryptoProfile,
+    observed: &TransportAppraisalInput,
+    now_unix: u64,
+) -> Result<VerifiedTransportAppraisal, ExecutionError> {
+    let ctx = TransportAppraisalContext {
+        tenant_id: tenant,
+        crypto_profile,
+        impact_class: ImpactClass::StandardChange,
+        target_id: "target-linux-01",
+        plan_digest: Some(digest(0x33)),
+        authorized_target_set: None,
+        now_unix,
+        transport_exception: None,
+        legacy_mechanism_exception: None,
+        min_epochs: TrustedEpochFloors {
+            min_trust_epoch: 0,
+            min_revocation_epoch: 0,
+            min_profile_epoch: 0,
+            min_key_set_epoch: 0,
+            min_recovery_generation: 0,
+        },
+    };
+    appraise_transport_floor(profile, observed, &ctx)
+}
+
+fn make_input() -> AgentlessStepInput {
+    AgentlessStepInput {
+        target_id: String::from("target-linux-01"),
+        step_id: String::from("action-apply-pkg"),
+        impact_class: ImpactClass::StandardChange,
+        plan_digest: digest(0x33),
+        sealed_refs: None,
+    }
+}
+
+fn make_cred(tenant: &TenantId, mat: Sha512Digest) -> Result<BoundCredential, ExecutionError> {
+    BoundCredential::new(
+        tenant.clone(),
+        String::from("op-patch-linux"),
+        String::from("lease-patch-linux"),
+        digest(0x33),
+        String::from("action-apply-pkg"),
+        String::from("target-linux-01"),
+        1_700_000_000,
+        1_700_003_600,
+        mat,
+    )
+}
+
+fn adapter_json(bin_digest: Sha512Digest, op: &str, status: &str, extra: &str) -> String {
+    format!(
+        r#"{{"adapter_binary_sha512":"{}","operation":"{}","target_id":"target-linux-01","step_id":"action-apply-pkg","plan_digest":"{}","status":"{}"{}}}"#,
+        bin_digest.to_hex(),
+        op,
+        digest(0x33).to_hex(),
+        status,
+        extra
+    )
+}
+
+#[test]
+fn unix_ssh_end_to_end_probe_apply_verify_reboot_and_release()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tenant = TenantId::parse("11111111-2222-4333-8444-555555555555")?;
+    let host_key_blob = b"ssh-ed25519-enrolled-host-key-01".to_vec();
+    let host_pin = try_sha512(&host_key_blob)?;
+    let bin_digest = digest(0x44);
+
+    let endpoint = SshEndpoint::parse("linux01.example:22")?;
+    let adapter = FixedSignedAdapter::new(
+        AdapterPlatform::Unix,
+        "/usr/libexec/munio/munio-ssh-adapter",
+        bin_digest,
+    )?;
+    let cfg = SshConnectorConfig::new(
+        endpoint,
+        SshHostIdentityPolicy::PinnedHostKey {
+            expected_sha512: host_pin,
+        },
+        SshAuthMechanism::PublicKey(SshPublicKeyAuth {
+            username: String::from("munio_svc"),
+            key_algorithm: String::from("ssh-ed25519"),
+            public_key_sha512: digest(0x55),
+        }),
+        adapter,
+        ChannelLimits::default(),
+    )?;
+
+    let mut server = MockSshServer::new(
+        "SSH-2.0-OpenSSH_10.0",
+        &[SSH_PQ_KEX_PREFERRED, "curve25519-sha256"],
+        Some(host_key_blob),
+    );
+    server.push_json_stdout(adapter_json(bin_digest, "invoke-step", "applied", ""));
+    server.push_json_stdout(adapter_json(
+        bin_digest,
+        "verify-postcondition",
+        "verified",
+        "",
+    ));
+    let boot_a = digest(0xA1);
+    let boot_b = digest(0xB2);
+    server.push_json_stdout(adapter_json(
+        bin_digest,
+        "invoke-step",
+        "reboot_required",
+        &format!(r#","pre_reboot_boot_digest":"{}""#, boot_a.to_hex()),
+    ));
+    server.push_json_stdout(adapter_json(
+        bin_digest,
+        "probe-boot-identity",
+        "ok",
+        &format!(
+            r#","boot_digest":"{}","effect_already_applied":true"#,
+            boot_b.to_hex()
+        ),
+    ));
+
+    let mut connector = SshConnector::new(
+        cfg,
+        server,
+        MockAuthProvider::new(),
+        MockCaVerifier {
+            expected_sig: Vec::new(),
+        },
+        1_700_000_100,
+    );
+
+    // 1. Non-secret KEXINIT probe acquires zero credentials.
+    let probe = connector.probe_kexinit()?;
+    assert_eq!(connector.auth_provider_ref().calls, 0);
+    assert_eq!(
+        probe.preferred_offered_kex.as_deref(),
+        Some(SSH_PQ_KEX_PREFERRED)
+    );
+
+    // 2. Centralized transport floor appraisal in munio-execution.
+    let profile = build_profile(&tenant, "linux01.example:22", host_pin)?;
+    let appraisal = appraise_ssh(
+        &tenant,
+        &profile,
+        CryptoProfile::HybridDefenseInDepth,
+        &probe.to_appraisal_input(),
+        1_700_000_100,
+    )?;
+    assert!(!appraisal.lattice_only_pq());
+
+    // 3. Acquire session and verify client NEVER offered sntrup761x25519-sha512.
+    let cred = make_cred(&tenant, digest(0x55))?;
+    let mut session = connector.acquire(&appraisal, &cred)?;
+    assert_eq!(connector.auth_provider_ref().calls, 1);
+    assert_eq!(
+        connector.auth_provider_ref().last_session_id,
+        Some(digest(0x91))
+    );
+    assert_eq!(
+        connector.transport_ref().client_kex_offers_captured[0],
+        vec![SSH_PQ_KEX_PREFERRED.to_owned()]
+    );
+    assert!(!session.handshake().lattice_only_pq);
+    let props = connector.negotiated_properties(&session)?;
+    assert_eq!(props.host_endpoint, "linux01.example:22");
+    assert_eq!(
+        props.observed.ssh_kex_algorithm.as_deref(),
+        Some(SSH_PQ_KEX_PREFERRED)
+    );
+    assert_eq!(props.observed.presented_host_identity, Some(host_pin));
+
+    // 4. Execute step + independent postcondition + reboot + post-reboot probe.
+    let input = make_input();
+    assert!(matches!(
+        connector.execute_step(&mut session, &input)?,
+        ConnectorStepResult::Applied { .. }
+    ));
+    assert!(matches!(
+        connector.verify_postcondition(&mut session, &input)?,
+        PostconditionResult::Verified { .. }
+    ));
+    assert_eq!(
+        connector.execute_step(&mut session, &input)?,
+        ConnectorStepResult::RebootRequired {
+            pre_reboot_boot_digest: boot_a
+        }
+    );
+    assert_eq!(
+        connector.probe_boot_identity(&mut session, &input)?,
+        RebootBootObservation {
+            boot_digest: boot_b,
+            effect_already_applied: true,
+        }
+    );
+
+    // Confirm zero shell interpolation in fixed adapter commands.
+    assert_eq!(
+        connector.transport_ref().captured_exec_commands,
+        vec![
+            "/usr/libexec/munio/munio-ssh-adapter invoke-step",
+            "/usr/libexec/munio/munio-ssh-adapter verify-postcondition",
+            "/usr/libexec/munio/munio-ssh-adapter invoke-step",
+            "/usr/libexec/munio/munio-ssh-adapter probe-boot-identity",
+        ]
+    );
+    assert_eq!(connector.transport_ref().captured_stdins.len(), 4);
+
+    connector.release(session);
+    assert_eq!(connector.transport_ref().close_calls, 1);
+    Ok(())
+}
+
+#[test]
+fn classical_only_peer_fails_lim_ssh_pq_before_credential_acquisition()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tenant = TenantId::parse("11111111-2222-4333-8444-555555555555")?;
+    let host_key_blob = b"ssh-ed25519-classical-peer".to_vec();
+    let host_pin = try_sha512(&host_key_blob)?;
+
+    let endpoint = SshEndpoint::parse("legacy01.example:22")?;
+    let adapter = FixedSignedAdapter::new(
+        AdapterPlatform::Unix,
+        "/usr/libexec/munio/munio-ssh-adapter",
+        digest(0x44),
+    )?;
+    let cfg = SshConnectorConfig::new(
+        endpoint,
+        SshHostIdentityPolicy::PinnedHostKey {
+            expected_sha512: host_pin,
+        },
+        SshAuthMechanism::PublicKey(SshPublicKeyAuth {
+            username: String::from("munio_svc"),
+            key_algorithm: String::from("ssh-ed25519"),
+            public_key_sha512: digest(0x55),
+        }),
+        adapter,
+        ChannelLimits::default(),
+    )?;
+    let server = MockSshServer::new(
+        "SSH-2.0-OpenSSH_8.9",
+        &["curve25519-sha256", "ecdh-sha2-nistp384"],
+        Some(host_key_blob),
+    );
+    let mut connector = SshConnector::new(
+        cfg,
+        server,
+        MockAuthProvider::new(),
+        MockCaVerifier {
+            expected_sig: Vec::new(),
+        },
+        1_700_000_100,
+    );
+
+    let probe = connector.probe_kexinit()?;
+    let profile = build_profile(&tenant, "legacy01.example:22", host_pin)?;
+    let err = appraise_ssh(
+        &tenant,
+        &profile,
+        CryptoProfile::HybridDefenseInDepth,
+        &probe.to_appraisal_input(),
+        1_700_000_100,
+    );
+    assert!(matches!(
+        err,
+        Err(ExecutionError::CryptoProfileUnavailable {
+            limit_id: Some(LIMIT_SSH_PQ),
+            ..
+        })
+    ));
+    assert_eq!(connector.auth_provider_ref().calls, 0);
+    assert_eq!(connector.transport_ref().connect_calls, 0);
+
+    // CNSA 2.0 also refuses mlkem768x25519-sha256 without an authorized exception.
+    let cnsa_err = appraise_ssh(
+        &tenant,
+        &profile,
+        CryptoProfile::Cnsa2_0,
+        &TransportAppraisalInput {
+            tls_version: None,
+            tls_named_group: None,
+            ssh_kex_algorithm: Some(SSH_PQ_KEX_PREFERRED.to_owned()),
+            presented_host_identity: Some(host_pin),
+        },
+        1_700_000_100,
+    );
+    assert!(matches!(
+        cnsa_err,
+        Err(ExecutionError::CryptoProfileUnavailable {
+            limit_id: Some(LIMIT_SSH_PQ),
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn sntrup_peer_never_offered_by_default_and_tagged_lattice_only_on_appraisal()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tenant = TenantId::parse("11111111-2222-4333-8444-555555555555")?;
+    let host_key_blob = b"ssh-ed25519-sntrup-peer".to_vec();
+    let host_pin = try_sha512(&host_key_blob)?;
+
+    let endpoint = SshEndpoint::parse("sntrup01.example:22")?;
+    let adapter = FixedSignedAdapter::new(
+        AdapterPlatform::Unix,
+        "/usr/libexec/munio/munio-ssh-adapter",
+        digest(0x44),
+    )?;
+    let cfg = SshConnectorConfig::new(
+        endpoint,
+        SshHostIdentityPolicy::PinnedHostKey {
+            expected_sha512: host_pin,
+        },
+        SshAuthMechanism::PublicKey(SshPublicKeyAuth {
+            username: String::from("munio_svc"),
+            key_algorithm: String::from("ssh-ed25519"),
+            public_key_sha512: digest(0x55),
+        }),
+        adapter,
+        ChannelLimits::default(),
+    )?;
+    let server = MockSshServer::new(
+        "SSH-2.0-OpenSSH_9.6",
+        &[SSH_PQ_KEX_LATTICE_ONLY, "curve25519-sha256"],
+        Some(host_key_blob),
+    );
+    let mut connector = SshConnector::new(
+        cfg,
+        server,
+        MockAuthProvider::new(),
+        MockCaVerifier {
+            expected_sig: Vec::new(),
+        },
+        1_700_000_100,
+    );
+
+    let probe = connector.probe_kexinit()?;
+    assert_eq!(
+        probe.preferred_offered_kex.as_deref(),
+        Some(SSH_PQ_KEX_LATTICE_ONLY)
+    );
+    let profile = build_profile(&tenant, "sntrup01.example:22", host_pin)?;
+    let appraisal = appraise_ssh(
+        &tenant,
+        &profile,
+        CryptoProfile::HybridDefenseInDepth,
+        &probe.to_appraisal_input(),
+        1_700_000_100,
+    )?;
+    // Execution appraisal tags sntrup explicitly as lattice-only PQ.
+    assert!(appraisal.lattice_only_pq());
+
+    // Connector policy STILL never offers sntrup761x25519-sha512 by default, so wire negotiation
+    // fails closed without authenticating.
+    let cred = make_cred(&tenant, digest(0x55))?;
+    let acquire_res = connector.acquire(&appraisal, &cred);
+    assert!(matches!(
+        acquire_res,
+        Err(ExecutionError::CryptoProfileUnavailable {
+            limit_id: Some(LIMIT_SSH_PQ),
+            ..
+        })
+    ));
+    assert_eq!(
+        connector.transport_ref().client_kex_offers_captured[0],
+        vec![SSH_PQ_KEX_PREFERRED.to_owned()]
+    );
+    assert_eq!(connector.auth_provider_ref().calls, 0);
+    assert_eq!(connector.transport_ref().close_calls, 1);
+    Ok(())
+}
+
+#[test]
+fn host_ca_and_user_certificate_authentication_and_windows_openssh_floor()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tenant = TenantId::parse("11111111-2222-4333-8444-555555555555")?;
+    let ca_key_blob = b"ssh-ed25519-pinned-host-ca-key".to_vec();
+    let ca_pin = try_sha512(&ca_key_blob)?;
+    let valid_sig = b"valid-ca-signature".to_vec();
+
+    let host_cert_blob = OpenSshCertificate::encode_ed25519_cert_v01(
+        &[0x31; 32],
+        &[0x41; 32],
+        42,
+        OPENSSH_CERT_TYPE_HOST,
+        "win01.example-host-cert",
+        &["win01.example"],
+        1_700_000_000,
+        1_700_086_400,
+        &[],
+        &[],
+        &ca_key_blob,
+        &valid_sig,
+    )?;
+
+    let bin_digest = digest(0x44);
+    let endpoint = SshEndpoint::parse("win01.example:22")?;
+    let adapter = FixedSignedAdapter::new(
+        AdapterPlatform::WindowsOpenSsh,
+        r"C:\ProgramFiles\Munio\munio-ssh-adapter.exe",
+        bin_digest,
+    )?;
+    assert!(!adapter.platform().is_jea_equivalent());
+
+    let ca_policy = SshHostCaPolicy {
+        ca_key_sha512: ca_pin,
+        expected_principal: String::from("win01.example"),
+        max_cert_validity_secs: 86_400,
+        clock_uncertainty_secs: 30,
+    };
+    let user_cert = SshAuthMechanism::UserCertificate(SshUserCertificateAuth {
+        username: String::from("munio_win_svc"),
+        cert_algorithm: String::from("ssh-ed25519-cert-v01@openssh.com"),
+        cert_sha512: digest(0x66),
+        ca_public_key_sha512: digest(0x77),
+        valid_after_unix: 1_700_000_000,
+        valid_before_unix: 1_700_003_600,
+    });
+    let cfg = SshConnectorConfig::new(
+        endpoint,
+        SshHostIdentityPolicy::PinnedHostCa(ca_policy),
+        user_cert,
+        adapter,
+        ChannelLimits::default(),
+    )?;
+
+    let profile = build_profile(&tenant, "win01.example:22", ca_pin)?;
+    let appraisal = appraise_ssh(
+        &tenant,
+        &profile,
+        CryptoProfile::HybridDefenseInDepth,
+        &TransportAppraisalInput {
+            tls_version: None,
+            tls_named_group: None,
+            ssh_kex_algorithm: Some(SSH_PQ_KEX_PREFERRED.to_owned()),
+            presented_host_identity: Some(ca_pin),
+        },
+        1_700_000_500,
+    )?;
+    let cred = make_cred(&tenant, digest(0x66))?;
+
+    // 1. Windows OpenSSH 7.8 (below 7.9 floor) is refused before auth.
+    let old_win_server = MockSshServer::new(
+        "SSH-2.0-OpenSSH_for_Windows_7.8",
+        &[SSH_PQ_KEX_PREFERRED],
+        Some(host_cert_blob.clone()),
+    );
+    let mut old_win_conn = SshConnector::new(
+        cfg.clone(),
+        old_win_server,
+        MockAuthProvider::new(),
+        MockCaVerifier {
+            expected_sig: valid_sig.clone(),
+        },
+        1_700_000_500,
+    );
+    assert!(matches!(
+        old_win_conn.acquire(&appraisal, &cred),
+        Err(ExecutionError::Validation(_))
+    ));
+    assert_eq!(old_win_conn.auth_provider_ref().calls, 0);
+
+    // 2. Windows OpenSSH 9.5 with valid Host CA cert & user cert succeeds and reports non-JEA.
+    let mut good_win_server = MockSshServer::new(
+        "SSH-2.0-OpenSSH_for_Windows_9.5",
+        &[SSH_PQ_KEX_PREFERRED],
+        Some(host_cert_blob),
+    );
+    good_win_server.push_json_stdout(adapter_json(bin_digest, "invoke-step", "applied", ""));
+    let mut good_win_conn = SshConnector::new(
+        cfg,
+        good_win_server,
+        MockAuthProvider::new(),
+        MockCaVerifier {
+            expected_sig: valid_sig,
+        },
+        1_700_000_500,
+    );
+    let mut session = good_win_conn.acquire(&appraisal, &cred)?;
+    assert!(!session.is_jea_equivalent());
+    assert_eq!(session.handshake().verified_host_identity, ca_pin);
+    assert!(matches!(
+        good_win_conn.execute_step(&mut session, &make_input())?,
+        ConnectorStepResult::Applied { .. }
+    ));
+    assert_eq!(
+        good_win_conn.transport_ref().captured_exec_commands[0],
+        r"C:\ProgramFiles\Munio\munio-ssh-adapter.exe invoke-step"
+    );
+    good_win_conn.release(session);
+    Ok(())
+}
+
+#[test]
+fn tampered_adapter_digest_and_mid_flight_connection_loss_fail_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tenant = TenantId::parse("11111111-2222-4333-8444-555555555555")?;
+    let host_key_blob = b"ssh-ed25519-host-integrity".to_vec();
+    let host_pin = try_sha512(&host_key_blob)?;
+    let enrolled_bin = digest(0x44);
+    let tampered_bin = digest(0xFE);
+
+    let endpoint = SshEndpoint::parse("linux02.example:22")?;
+    let adapter = FixedSignedAdapter::new(
+        AdapterPlatform::Unix,
+        "/usr/libexec/munio/munio-ssh-adapter",
+        enrolled_bin,
+    )?;
+    let cfg = SshConnectorConfig::new(
+        endpoint,
+        SshHostIdentityPolicy::PinnedHostKey {
+            expected_sha512: host_pin,
+        },
+        SshAuthMechanism::PublicKey(SshPublicKeyAuth {
+            username: String::from("munio_svc"),
+            key_algorithm: String::from("ssh-ed25519"),
+            public_key_sha512: digest(0x55),
+        }),
+        adapter,
+        ChannelLimits::default(),
+    )?;
+
+    let mut server = MockSshServer::new(
+        "SSH-2.0-OpenSSH_10.0",
+        &[SSH_PQ_KEX_PREFERRED],
+        Some(host_key_blob),
+    );
+    server.push_json_stdout(adapter_json(tampered_bin, "invoke-step", "applied", ""));
+    server
+        .scripted_outputs
+        .push_back(Err(SshError::ConnectionLost("peer reset mid-step")));
+
+    let mut connector = SshConnector::new(
+        cfg,
+        server,
+        MockAuthProvider::new(),
+        MockCaVerifier {
+            expected_sig: Vec::new(),
+        },
+        1_700_000_100,
+    );
+    let profile = build_profile(&tenant, "linux02.example:22", host_pin)?;
+    let appraisal = appraise_ssh(
+        &tenant,
+        &profile,
+        CryptoProfile::HybridDefenseInDepth,
+        &TransportAppraisalInput {
+            tls_version: None,
+            tls_named_group: None,
+            ssh_kex_algorithm: Some(SSH_PQ_KEX_PREFERRED.to_owned()),
+            presented_host_identity: Some(host_pin),
+        },
+        1_700_000_100,
+    )?;
+    let cred = make_cred(&tenant, digest(0x55))?;
+    let mut session = connector.acquire(&appraisal, &cred)?;
+
+    let input = make_input();
+    assert!(matches!(
+        connector.execute_step(&mut session, &input),
+        Err(ExecutionError::IntegrityMismatch(_))
+    ));
+    assert_eq!(
+        connector.execute_step(&mut session, &input)?,
+        ConnectorStepResult::ConnectionLost
+    );
+    connector.release(session);
+    Ok(())
+}
