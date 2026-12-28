@@ -12,6 +12,7 @@ description = "First-party WinRM, WS-Man SOAP 1.2, and MS-PSRP rev 21.0 agentles
 workspace = true
 
 [dependencies]
+getrandom = { version = "0.4.4", default-features = false }
 munio-contracts = { version = "0.1.0", path = "../munio-contracts" }
 munio-crypto = { version = "0.1.0", path = "../munio-crypto" }
 munio-custody = { version = "0.1.0", path = "../munio-custody" }

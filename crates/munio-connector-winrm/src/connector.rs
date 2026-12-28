@@ -2,6 +2,8 @@
 //! WS-Man SOAP 1.2 and `[MS-PSRP]` rev 21.0 typed non-interpolated pipelines.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::time::{Duration, Instant};
 
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::is_canonical_identifier;
@@ -14,18 +16,23 @@ use munio_execution::{
 };
 
 use crate::auth::{
-    AuthHeader, JeaEndpointPolicy, WinRmAuthMechanism, WinRmAuthProvider, validate_auth_mechanism,
+    AuthHeader, JeaEndpointPolicy, MAX_NEGOTIATE_ROUNDS, WinRmAuthMechanism, WinRmAuthProvider,
+    validate_auth_mechanism, validate_www_authenticate_challenge,
 };
 use crate::error::WinRmError;
 use crate::psrp::{
     PSRP_DESTINATION_SERVER, PSRP_MSG_CREATE_PIPELINE, PSRP_MSG_INIT_RUNSPACEPOOL,
     PSRP_MSG_SESSION_CAPABILITY, PipelineFsm, PipelineState, PsrpFragmenter, PsrpMessage,
     PsrpReassembler, RunspacePoolFsm, RunspacePoolState, decode_fragment_stream,
+    encode_psrp_string,
 };
-use crate::transport::{WinRmEndpoint, WinRmTlsPolicy, WinRmTransport, WinRmTransportObservation};
+use crate::transport::{
+    TlsChannelBinding, WinRmEndpoint, WinRmTlsPolicy, WinRmTransport, WinRmTransportObservation,
+};
 use crate::wsman::{
-    CommandState, build_command_envelope, build_create_envelope, build_delete_envelope,
-    build_receive_envelope, build_signal_terminate_envelope, format_message_id,
+    CommandState, DEFAULT_WSMAN_OPERATION_TIMEOUT_SECS, MAX_WSMAN_OPERATION_TIMEOUT_SECS,
+    build_command_envelope, build_create_envelope, build_delete_envelope, build_receive_envelope,
+    build_signal_terminate_envelope, format_dotnet_guid_upper, format_message_id,
     parse_command_response, parse_create_response, parse_delete_response, parse_receive_response,
     parse_signal_response, parse_soap_fault,
 };
@@ -38,18 +45,47 @@ pub const DEFAULT_MAX_RECEIVE_ROUNDS: usize = 32;
 /// Hard upper bound on configurable WS-Man `Receive` polling rounds.
 pub const MAX_RECEIVE_ROUNDS_CEILING: usize = 256;
 
+/// Default wall-clock budget in seconds across WS-Man `Receive` polling rounds (`5` minutes).
+pub const DEFAULT_RECEIVE_WALL_BUDGET_SECS: u64 = 300;
+
+/// Hard upper bound on configurable WS-Man `Receive` wall-clock budget in seconds (`1` hour).
+pub const MAX_RECEIVE_WALL_BUDGET_SECS: u64 = 3_600;
+
 /// Default WS-Man HTTP path (`"/wsman"`).
 const WSMAN_HTTP_PATH: &str = "/wsman";
 
 /// Validated configuration for [`WinRmConnector`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `nonce_seed` is redacted in [`fmt::Debug`] so configuration diagnostics never leak derivation
+/// seed material.
+#[derive(Clone, PartialEq, Eq)]
 pub struct WinRmConnectorConfig {
     endpoint: WinRmEndpoint,
     auth_mechanism: WinRmAuthMechanism,
     jea_policy: JeaEndpointPolicy,
     max_fragment_bytes: usize,
     max_receive_rounds: usize,
+    operation_timeout_secs: u32,
+    receive_wall_budget: Duration,
     nonce_seed: [u8; 32],
+}
+
+impl fmt::Debug for WinRmConnectorConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WinRmConnectorConfig")
+            .field("endpoint", &self.endpoint)
+            .field("auth_mechanism", &self.auth_mechanism)
+            .field("jea_policy", &self.jea_policy)
+            .field("max_fragment_bytes", &self.max_fragment_bytes)
+            .field("max_receive_rounds", &self.max_receive_rounds)
+            .field("operation_timeout_secs", &self.operation_timeout_secs)
+            .field(
+                "receive_wall_budget_secs",
+                &self.receive_wall_budget.as_secs(),
+            )
+            .field("nonce_seed", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl WinRmConnectorConfig {
@@ -57,10 +93,12 @@ impl WinRmConnectorConfig {
     ///
     /// Enforces:
     /// - Legacy auth refusal (`LIM-WINRM-LEGACY-MECH`) and SPN/endpoint consistency;
-    /// - Non-zero `nonce_seed` used to derive distinct RunspacePool/Pipeline GUIDs and WS-Man
-    ///   `MessageID` values;
+    /// - Non-zero `nonce_seed` mixed with per-connector OS randomness when deriving RunspacePool /
+    ///   Pipeline GUIDs and WS-Man `MessageID` values;
     /// - Bounded `max_fragment_bytes` (`1..=MAX_PSRP_FRAGMENT_BYTES`) and `max_receive_rounds`
-    ///   (`1..=MAX_RECEIVE_ROUNDS_CEILING`).
+    ///   (`1..=MAX_RECEIVE_ROUNDS_CEILING`);
+    /// - Default `<w:OperationTimeout>` (`DEFAULT_WSMAN_OPERATION_TIMEOUT_SECS`) and wall-clock
+    ///   `Receive` budget (`DEFAULT_RECEIVE_WALL_BUDGET_SECS`).
     ///
     /// # Errors
     ///
@@ -91,8 +129,52 @@ impl WinRmConnectorConfig {
             jea_policy,
             max_fragment_bytes,
             max_receive_rounds,
+            operation_timeout_secs: DEFAULT_WSMAN_OPERATION_TIMEOUT_SECS,
+            receive_wall_budget: Duration::from_secs(DEFAULT_RECEIVE_WALL_BUDGET_SECS),
             nonce_seed,
         })
+    }
+
+    /// Override the WS-Man `<w:OperationTimeout>` value (`1..=MAX_WSMAN_OPERATION_TIMEOUT_SECS`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WinRmError::Validation`] if `secs` is `0` or exceeds
+    /// [`MAX_WSMAN_OPERATION_TIMEOUT_SECS`].
+    pub fn with_operation_timeout_secs(mut self, secs: u32) -> Result<Self, WinRmError> {
+        if secs == 0 || secs > MAX_WSMAN_OPERATION_TIMEOUT_SECS {
+            return Err(WinRmError::Validation(
+                "winrm operation_timeout_secs must be within 1..=MAX_WSMAN_OPERATION_TIMEOUT_SECS",
+            ));
+        }
+        self.operation_timeout_secs = secs;
+        Ok(self)
+    }
+
+    /// Override the wall-clock budget in seconds across WS-Man `Receive` polling rounds
+    /// (`1..=MAX_RECEIVE_WALL_BUDGET_SECS`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WinRmError::Validation`] if `secs` is `0` or exceeds
+    /// [`MAX_RECEIVE_WALL_BUDGET_SECS`].
+    pub fn with_receive_wall_budget_secs(mut self, secs: u64) -> Result<Self, WinRmError> {
+        if secs == 0 || secs > MAX_RECEIVE_WALL_BUDGET_SECS {
+            return Err(WinRmError::Validation(
+                "winrm receive_wall_budget_secs must be within 1..=MAX_RECEIVE_WALL_BUDGET_SECS",
+            ));
+        }
+        self.receive_wall_budget = Duration::from_secs(secs);
+        Ok(self)
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn with_receive_wall_budget_duration_for_test(
+        mut self,
+        budget: Duration,
+    ) -> Self {
+        self.receive_wall_budget = budget;
+        self
     }
 
     /// Validated HTTPS endpoint.
@@ -124,6 +206,18 @@ impl WinRmConnectorConfig {
     pub const fn max_receive_rounds(&self) -> usize {
         self.max_receive_rounds
     }
+
+    /// Configured WS-Man `<w:OperationTimeout>` in seconds.
+    #[must_use]
+    pub const fn operation_timeout_secs(&self) -> u32 {
+        self.operation_timeout_secs
+    }
+
+    /// Configured wall-clock `Receive` polling budget in seconds.
+    #[must_use]
+    pub const fn receive_wall_budget_secs(&self) -> u64 {
+        self.receive_wall_budget.as_secs()
+    }
 }
 
 /// Typed, non-interpolated remote command kind dispatched over a `[MS-PSRP]` pipeline.
@@ -148,17 +242,21 @@ impl TypedWinRmCommand {
         }
     }
 
-    /// Encode `input` as a strict CLIXML `CREATE_PIPELINE` payload invoking [`Self::cmdlet_name`]
-    /// with a single canonical MCJ-1 JSON parameter (`-PayloadJson`), preventing any shell
-    /// string interpolation.
+    /// Encode `input` as a strict `[MS-PSRP]` §2.2.2.10 CLIXML `CREATE_PIPELINE` payload invoking
+    /// [`Self::cmdlet_name`] with a single canonical MCJ-1 JSON named argument (`PayloadJson`)
+    /// escaped using `[MS-PSRP]` §2.2.5.3.1 string encoding before XML text escaping, preventing
+    /// any shell string interpolation.
+    ///
+    /// Includes `MergeInformation` on the command object when `peer_protocol_version >= (2, 3)`.
     ///
     /// # Errors
     ///
-    /// Returns [`WinRmError::Validation`] or [`WinRmError::Xml`] if `input` identifiers are not
-    /// canonical or canonical JSON serialization fails.
+    /// Returns [`WinRmError::Validation`], [`WinRmError::Psrp`], or [`WinRmError::Xml`] if
+    /// `input` identifiers are not canonical or encoding fails.
     pub fn encode_create_pipeline_clixml(
         self,
         input: &AgentlessStepInput,
+        peer_protocol_version: (u16, u16),
     ) -> Result<String, WinRmError> {
         if !is_canonical_identifier(&input.target_id) {
             return Err(WinRmError::Validation(
@@ -208,22 +306,50 @@ impl TypedWinRmCommand {
         let canonical_json = JsonValue::Object(payload)
             .to_canonical_string()
             .map_err(|_| WinRmError::Validation("failed to encode typed WinRM step payload"))?;
+        let psrp_escaped_json = encode_psrp_string(&canonical_json)?;
         let cmd_esc = escape_xml_text(self.cmdlet_name())?;
-        let json_esc = escape_xml_text(&canonical_json)?;
+        let json_esc = escape_xml_text(&psrp_escaped_json)?;
+        let merge_info = if peer_protocol_version >= (2, 3) {
+            "<Obj N=\"MergeInformation\" RefId=\"14\"><I32>0</I32></Obj>"
+        } else {
+            ""
+        };
         Ok(format!(
             "<Obj RefId=\"0\"><MS>\
 <B N=\"NoInput\">true</B>\
-<Obj N=\"PowerShell\" RefId=\"1\"><MS>\
-<Obj N=\"Cmds\" RefId=\"2\"><LST>\
-<Obj RefId=\"3\"><MS>\
+<Obj N=\"ApartmentState\" RefId=\"1\"><I32>2</I32></Obj>\
+<Obj N=\"RemoteStreamOptions\" RefId=\"2\"><I32>0</I32></Obj>\
+<B N=\"AddToHistory\">false</B>\
+<Obj N=\"HostInfo\" RefId=\"3\"><MS>\
+<B N=\"_isHostNull\">true</B>\
+<B N=\"_isHostUINull\">true</B>\
+<B N=\"_isHostRawUINull\">true</B>\
+<B N=\"_useRunspaceHost\">false</B>\
+</MS></Obj>\
+<Obj N=\"PowerShell\" RefId=\"4\"><MS>\
+<Obj N=\"Cmds\" RefId=\"5\"><LST>\
+<Obj RefId=\"6\"><MS>\
 <S N=\"Cmd\">{cmd_esc}</S>\
 <B N=\"IsScript\">false</B>\
-<Obj N=\"Args\" RefId=\"4\"><LST>\
-<Obj RefId=\"5\"><MS><S N=\"N\">-PayloadJson</S><S N=\"V\">{json_esc}</S></MS></Obj>\
+<B N=\"UseLocalScope\">false</B>\
+<Obj N=\"MergeMyResult\" RefId=\"7\"><I32>0</I32></Obj>\
+<Obj N=\"MergeToResult\" RefId=\"8\"><I32>0</I32></Obj>\
+<Obj N=\"MergePreviousResults\" RefId=\"9\"><I32>0</I32></Obj>\
+<Obj N=\"MergeError\" RefId=\"10\"><I32>0</I32></Obj>\
+<Obj N=\"MergeWarning\" RefId=\"11\"><I32>0</I32></Obj>\
+<Obj N=\"MergeVerbose\" RefId=\"12\"><I32>0</I32></Obj>\
+<Obj N=\"MergeDebug\" RefId=\"13\"><I32>0</I32></Obj>\
+{merge_info}\
+<Obj N=\"Args\" RefId=\"15\"><LST>\
+<Obj RefId=\"16\"><MS><S N=\"N\">PayloadJson</S><S N=\"V\">{json_esc}</S></MS></Obj>\
 </LST></Obj>\
 </MS></Obj>\
 </LST></Obj>\
+<B N=\"IsNested\">false</B>\
+<Nil N=\"History\"/>\
+<B N=\"RedirectShellErrorOutputPipe\">true</B>\
 </MS></Obj>\
+<B N=\"IsNested\">false</B>\
 </MS></Obj>"
         ))
     }
@@ -231,17 +357,19 @@ impl TypedWinRmCommand {
 
 /// Active authenticated WinRM / `[MS-PSRP]` session handle managed by [`WinRmConnector`].
 ///
-/// The session-scoped [`AuthHeader`] (if Kerberos SPNEGO is used) is automatically zeroized when
-/// this session is released or dropped.
+/// Initial authentication headers are dropped and zeroized immediately after transmission; the
+/// session retains only the bound channel binding and step-bound credential metadata needed to
+/// query [`WinRmAuthProvider::subsequent_request_header`] for later WS-Man requests.
 pub struct WinRmSession<C> {
     conn: C,
     endpoint: WinRmEndpoint,
     resource_uri: String,
     observation: WinRmTransportObservation,
+    channel_binding: TlsChannelBinding,
+    credential: BoundCredential,
     shell_id: String,
     pool: RunspacePoolFsm,
     reassembler: PsrpReassembler,
-    auth_header: Option<AuthHeader>,
     next_object_id: u64,
     next_seq: u64,
 }
@@ -265,6 +393,12 @@ impl<C> WinRmSession<C> {
         &self.observation
     }
 
+    /// Verified RFC 5929 `tls-server-end-point` channel binding bound to this live session.
+    #[must_use]
+    pub const fn channel_binding(&self) -> &TlsChannelBinding {
+        &self.channel_binding
+    }
+
     /// Peer PSRP protocol version `(major, minor)` negotiated during `Create`.
     #[must_use]
     pub const fn peer_protocol_version(&self) -> Option<(u16, u16)> {
@@ -278,20 +412,53 @@ pub struct WinRmConnector<T, A> {
     config: WinRmConnectorConfig,
     transport: T,
     auth_provider: A,
+    instance_entropy: [u8; 32],
     session_counter: u64,
+}
+
+fn validate_instance_entropy(entropy: [u8; 32]) -> Result<[u8; 32], WinRmError> {
+    if entropy.iter().all(|&b| b == 0) {
+        return Err(WinRmError::Psrp(
+            "OS entropy source returned all-zero seed for WinRM connector",
+        ));
+    }
+    Ok(entropy)
+}
+
+fn check_receive_wall_budget(elapsed: Duration, budget: Duration) -> Result<(), WinRmError> {
+    if elapsed >= budget {
+        return Err(WinRmError::Psrp(
+            "winrm receive polling exceeded configured wall-clock budget",
+        ));
+    }
+    Ok(())
 }
 
 impl<T, A> WinRmConnector<T, A> {
     /// Create a new WinRM connector from a validated configuration, HTTPS transport, and
-    /// authentication provider.
-    #[must_use]
-    pub const fn new(config: WinRmConnectorConfig, transport: T, auth_provider: A) -> Self {
-        Self {
+    /// authentication provider, mixing fresh OS cryptographic entropy into per-instance GUID
+    /// derivation so two connectors sharing a `nonce_seed` never collide on remote WinRM
+    /// `ShellId`/`CommandId`/`MessageID` values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WinRmError::Psrp`] if OS randomness cannot be obtained.
+    pub fn new(
+        config: WinRmConnectorConfig,
+        transport: T,
+        auth_provider: A,
+    ) -> Result<Self, WinRmError> {
+        let mut raw_entropy = [0u8; 32];
+        getrandom::fill(&mut raw_entropy)
+            .map_err(|_| WinRmError::Psrp("failed to obtain OS entropy for WinRM connector"))?;
+        let instance_entropy = validate_instance_entropy(raw_entropy)?;
+        Ok(Self {
             config,
             transport,
             auth_provider,
+            instance_entropy,
             session_counter: 0,
-        }
+        })
     }
 
     /// Borrow the validated connector configuration.
@@ -317,14 +484,21 @@ impl<T, A> WinRmConnector<T, A> {
         &self.auth_provider
     }
 
+    /// Derive a 16-byte `.NET` / `[MS-DTYP]` mixed-endian RFC 4122 v4 GUID by hashing
+    /// `nonce_seed || instance_entropy || domain || counter_a || counter_b`.
+    ///
+    /// Because `.NET` `Guid.ToByteArray()` encodes `Data3` (`bytes[6..8]`) in little-endian order,
+    /// the RFC 4122 version nibble (`4`) is placed in the high nibble of `out[7]`, while the
+    /// RFC 4122 variant bits (`10`) occupy the top two bits of `out[8]`.
     fn derive_guid(
         &self,
         domain: &[u8],
         counter_a: u64,
         counter_b: u64,
     ) -> Result<[u8; 16], WinRmError> {
-        let mut preimage = Vec::with_capacity(32 + domain.len() + 16);
+        let mut preimage = Vec::with_capacity(64 + domain.len() + 16);
         preimage.extend_from_slice(&self.config.nonce_seed);
+        preimage.extend_from_slice(&self.instance_entropy);
         preimage.extend_from_slice(domain);
         preimage.extend_from_slice(&counter_a.to_be_bytes());
         preimage.extend_from_slice(&counter_b.to_be_bytes());
@@ -332,8 +506,8 @@ impl<T, A> WinRmConnector<T, A> {
             .map_err(|_| WinRmError::Psrp("failed to derive deterministic psrp guid"))?;
         let mut out = [0u8; 16];
         out.copy_from_slice(&digest.as_bytes()[..16]);
-        // Guarantee non-zero GUID (set RFC 4122 version/variant bits; disjoint bitfields)
-        out[6] = (out[6] & 0x0F) + 0x40;
+        // .NET mixed-endian Data3 is bytes[6..8] LE -> version nibble is high nibble of out[7].
+        out[7] = (out[7] & 0x0F) + 0x40;
         out[8] = (out[8] & 0x3F) + 0x80;
         Ok(out)
     }
@@ -371,6 +545,15 @@ where
                 "<Obj RefId=\"0\"><MS>\
 <I32 N=\"MinRunspaces\">1</I32>\
 <I32 N=\"MaxRunspaces\">1</I32>\
+<Obj N=\"PSThreadOptions\" RefId=\"1\"><I32>0</I32></Obj>\
+<Obj N=\"ApartmentState\" RefId=\"2\"><I32>2</I32></Obj>\
+<Obj N=\"HostInfo\" RefId=\"3\"><MS>\
+<B N=\"_isHostNull\">true</B>\
+<B N=\"_isHostUINull\">true</B>\
+<B N=\"_isHostRawUINull\">true</B>\
+<B N=\"_useRunspaceHost\">false</B>\
+</MS></Obj>\
+<Nil N=\"ApplicationArguments\"/>\
 </MS></Obj>",
             ),
         };
@@ -384,25 +567,97 @@ where
         Ok((wire, 3))
     }
 
-    fn send_soap_checked(
+    /// Execute the initial WS-Man `Create` exchange, supporting bounded HTTP `401 Unauthorized`
+    /// `Negotiate` multi-round continuation up to [`MAX_NEGOTIATE_ROUNDS`]. Every outbound
+    /// [`AuthHeader`] is dropped and zeroized immediately after transmission.
+    fn send_soap_with_negotiate(
         &mut self,
         conn: &mut T::Connection,
-        auth_header: Option<&AuthHeader>,
+        credential: &BoundCredential,
+        channel_binding: &TlsChannelBinding,
+        mut current_header: Option<AuthHeader>,
         soap_xml: &[u8],
-        verify_mutual_auth: bool,
     ) -> Result<Vec<u8>, WinRmError> {
-        let resp = self.transport.post_soap(
-            conn,
-            WSMAN_HTTP_PATH,
-            auth_header.map(AuthHeader::as_str),
-            soap_xml,
-        )?;
-        if verify_mutual_auth {
+        for round in 0..=MAX_NEGOTIATE_ROUNDS {
+            let resp = self.transport.post_soap(
+                conn,
+                WSMAN_HTTP_PATH,
+                current_header.as_ref().map(AuthHeader::as_str),
+                soap_xml,
+            )?;
+            // Zeroize and drop the transmitted auth token immediately after `post_soap`.
+            drop(current_header);
+
+            if resp.status_code == 401 {
+                if !matches!(
+                    self.config.auth_mechanism,
+                    WinRmAuthMechanism::KerberosSpnego(_)
+                ) {
+                    return Err(WinRmError::AuthFailed(
+                        "winrm peer returned HTTP 401 for non-Negotiate mechanism",
+                    ));
+                }
+                if round == MAX_NEGOTIATE_ROUNDS {
+                    return Err(WinRmError::AuthFailed(
+                        "winrm Negotiate authentication exceeded MAX_NEGOTIATE_ROUNDS",
+                    ));
+                }
+                let Some(www_auth) = resp.www_authenticate.as_deref() else {
+                    return Err(WinRmError::AuthFailed(
+                        "winrm HTTP 401 response missing WWW-Authenticate header",
+                    ));
+                };
+                let challenge_token = validate_www_authenticate_challenge(www_auth)?;
+                let next_hdr = self.auth_provider.step_challenge(
+                    &self.config.auth_mechanism,
+                    &self.config.endpoint,
+                    credential,
+                    channel_binding,
+                    challenge_token.as_deref(),
+                )?;
+                if next_hdr.is_none() {
+                    return Err(WinRmError::AuthFailed(
+                        "Kerberos SPNEGO auth provider did not emit continuation Authorization header",
+                    ));
+                }
+                current_header = next_hdr;
+                continue;
+            }
+            if resp.status_code == 403 {
+                return Err(WinRmError::AuthFailed(
+                    "winrm peer rejected authorization (HTTP 403)",
+                ));
+            }
+            if resp.status_code != 200 {
+                if let Err(err @ WinRmError::SoapFault { .. }) = parse_soap_fault(&resp.body) {
+                    return Err(err);
+                }
+                return Err(WinRmError::WsMan("winrm peer returned non-200 HTTP status"));
+            }
             self.auth_provider.verify_server_mutual_auth(
                 &self.config.auth_mechanism,
                 resp.www_authenticate.as_deref(),
             )?;
+            return Ok(resp.body);
         }
+        Err(WinRmError::AuthFailed(
+            "winrm Negotiate authentication exceeded MAX_NEGOTIATE_ROUNDS",
+        ))
+    }
+
+    fn send_soap_checked(
+        &mut self,
+        conn: &mut T::Connection,
+        auth_header: Option<AuthHeader>,
+        soap_xml: &[u8],
+    ) -> Result<Vec<u8>, WinRmError> {
+        let resp = self.transport.post_soap(
+            conn,
+            WSMAN_HTTP_PATH,
+            auth_header.as_ref().map(AuthHeader::as_str),
+            soap_xml,
+        )?;
+        drop(auth_header);
         if resp.status_code == 401 || resp.status_code == 403 {
             return Err(WinRmError::AuthFailed(
                 "winrm peer rejected authentication or authorization",
@@ -415,6 +670,20 @@ where
             return Err(WinRmError::WsMan("winrm peer returned non-200 HTTP status"));
         }
         Ok(resp.body)
+    }
+
+    fn subsequent_header(
+        &mut self,
+        endpoint: &WinRmEndpoint,
+        credential: &BoundCredential,
+        channel_binding: &TlsChannelBinding,
+    ) -> Result<Option<AuthHeader>, WinRmError> {
+        self.auth_provider.subsequent_request_header(
+            &self.config.auth_mechanism,
+            endpoint,
+            credential,
+            channel_binding,
+        )
     }
 
     fn run_typed_pipeline(
@@ -431,9 +700,10 @@ where
             .checked_add(1)
             .ok_or(WinRmError::Psrp("session sequence counter overflow"))?;
         let pid = self.derive_guid(b"munio-psrp-pid", self.session_counter, session.next_seq)?;
-        let cmd_id = format_guid_uuid_upper(&pid);
+        let cmd_id = format_dotnet_guid_upper(&pid);
 
-        let clixml = command.encode_create_pipeline_clixml(input)?;
+        let peer_ver = session.pool.peer_protocol_version().unwrap_or((2, 2));
+        let clixml = command.encode_create_pipeline_clixml(input, peer_ver)?;
         let create_msg = PsrpMessage {
             destination: PSRP_DESTINATION_SERVER,
             message_type: PSRP_MSG_CREATE_PIPELINE,
@@ -462,22 +732,25 @@ where
             &session.shell_id,
             &cmd_id,
             &frag_stream,
+            self.config.operation_timeout_secs,
         )?;
-        let cmd_body = self.send_soap_checked(
-            &mut session.conn,
-            session.auth_header.as_ref(),
-            &cmd_env,
-            false,
+        let cmd_hdr = self.subsequent_header(
+            &session.endpoint,
+            &session.credential,
+            &session.channel_binding,
         )?;
+        let cmd_body = self.send_soap_checked(&mut session.conn, cmd_hdr, &cmd_env)?;
         let cmd_resp = parse_command_response(&cmd_body, &cmd_mid)?;
 
         let mut pipeline = PipelineFsm::new(session.pool.rpid(), pid)?;
         pipeline.mark_running()?;
 
+        let started = Instant::now();
         for _ in 0..self.config.max_receive_rounds {
             if pipeline.state().is_terminal() {
                 break;
             }
+            check_receive_wall_budget(started.elapsed(), self.config.receive_wall_budget)?;
             let recv_mid = self.next_message_id(session)?;
             let recv_env = build_receive_envelope(
                 &to_url,
@@ -485,13 +758,22 @@ where
                 &recv_mid,
                 &session.shell_id,
                 Some(&cmd_resp.command_id),
+                self.config.operation_timeout_secs,
             )?;
-            let recv_body = self.send_soap_checked(
-                &mut session.conn,
-                session.auth_header.as_ref(),
-                &recv_env,
-                false,
+            let recv_hdr = self.subsequent_header(
+                &session.endpoint,
+                &session.credential,
+                &session.channel_binding,
             )?;
+            let recv_body = match self.send_soap_checked(&mut session.conn, recv_hdr, &recv_env) {
+                Ok(body) => body,
+                Err(err) if err.is_wsman_operation_timeout() => {
+                    // Normal idle Receive OperationTimeout (0x80338029): keep polling without
+                    // re-issuing Command.
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             let recv_resp = parse_receive_response(&recv_body, &recv_mid)?;
             for chunk in recv_resp.streams {
                 if let Some(cid) = &chunk.command_id
@@ -531,13 +813,14 @@ where
                 &sig_mid,
                 &session.shell_id,
                 &cmd_resp.command_id,
+                self.config.operation_timeout_secs,
             )
-            && let Ok(sig_body) = self.send_soap_checked(
-                &mut session.conn,
-                session.auth_header.as_ref(),
-                &sig_env,
-                false,
+            && let Ok(sig_hdr) = self.subsequent_header(
+                &session.endpoint,
+                &session.credential,
+                &session.channel_binding,
             )
+            && let Ok(sig_body) = self.send_soap_checked(&mut session.conn, sig_hdr, &sig_env)
         {
             let _ = parse_signal_response(&sig_body, &sig_mid);
         }
@@ -557,19 +840,31 @@ where
         Ok(format_message_id(&bytes))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Best-effort shell deletion passes connection, addressing, credential, channel binding, and shell selector explicitly"
+    )]
     fn best_effort_delete_shell(
         &mut self,
         conn: &mut T::Connection,
+        endpoint: &WinRmEndpoint,
         to_url: &str,
         resource_uri: &str,
-        auth_header: Option<&AuthHeader>,
+        credential: &BoundCredential,
+        channel_binding: &TlsChannelBinding,
         shell_id: &str,
         seq: u64,
     ) {
         if let Ok(mid_bytes) = self.derive_guid(b"munio-wsman-del", self.session_counter, seq) {
             let mid = format_message_id(&mid_bytes);
-            if let Ok(env) = build_delete_envelope(to_url, resource_uri, &mid, shell_id)
-                && let Ok(body) = self.send_soap_checked(conn, auth_header, &env, false)
+            if let Ok(env) = build_delete_envelope(
+                to_url,
+                resource_uri,
+                &mid,
+                shell_id,
+                self.config.operation_timeout_secs,
+            ) && let Ok(hdr) = self.subsequent_header(endpoint, credential, channel_binding)
+                && let Ok(body) = self.send_soap_checked(conn, hdr, &env)
             {
                 let _ = parse_delete_response(&body, &mid);
             }
@@ -583,9 +878,11 @@ where
     fn complete_runspace_pool_open(
         &mut self,
         conn: &mut T::Connection,
+        endpoint: &WinRmEndpoint,
         to_url: &str,
         resource_uri: &str,
-        auth_header: Option<&AuthHeader>,
+        credential: &BoundCredential,
+        channel_binding: &TlsChannelBinding,
         rpid: [u8; 16],
         shell_id: &str,
         initial_creation_bytes: Option<&[u8]>,
@@ -597,10 +894,12 @@ where
         if let Some(initial_bytes) = initial_creation_bytes {
             feed_runspace_stream(&mut reassembler, &mut pool, initial_bytes)?;
         }
+        let started = Instant::now();
         for _ in 0..self.config.max_receive_rounds {
             if pool.state() == RunspacePoolState::Opened {
                 break;
             }
+            check_receive_wall_budget(started.elapsed(), self.config.receive_wall_budget)?;
             *seq = seq
                 .checked_add(1)
                 .ok_or(WinRmError::WsMan("wsman message sequence counter overflow"))?;
@@ -609,8 +908,22 @@ where
                 self.session_counter,
                 *seq,
             )?);
-            let recv_env = build_receive_envelope(to_url, resource_uri, &recv_mid, shell_id, None)?;
-            let recv_body = self.send_soap_checked(conn, auth_header, &recv_env, false)?;
+            let recv_env = build_receive_envelope(
+                to_url,
+                resource_uri,
+                &recv_mid,
+                shell_id,
+                None,
+                self.config.operation_timeout_secs,
+            )?;
+            let recv_hdr = self.subsequent_header(endpoint, credential, channel_binding)?;
+            let recv_body = match self.send_soap_checked(conn, recv_hdr, &recv_env) {
+                Ok(body) => body,
+                Err(err) if err.is_wsman_operation_timeout() => {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             let recv_resp = parse_receive_response(&recv_body, &recv_mid)?;
             for chunk in recv_resp.streams {
                 feed_runspace_stream(&mut reassembler, &mut pool, &chunk.bytes)?;
@@ -676,8 +989,8 @@ where
             self.transport
                 .connect(&self.config.endpoint, &policy, client_cert)?;
 
-        // 5. Re-verify live TLS observation and compute RFC 5929 channel binding BEFORE requesting
-        //    or transmitting any authentication token.
+        // 5. Re-verify live TLS observation and compute RFC 5929 §4.1 channel binding BEFORE
+        //    requesting or transmitting any authentication token.
         let channel_binding = match policy.verify_observation(&live_obs) {
             Ok(cb) => cb,
             Err(err) => {
@@ -686,7 +999,8 @@ where
             }
         };
 
-        // 6. Acquire step-bound auth header (for Kerberos SPNEGO) bound to live channel binding.
+        // 6. Acquire initial step-bound auth header (for Kerberos SPNEGO) bound to live channel
+        //    binding.
         let auth_header = match self.auth_provider.initial_header(
             &self.config.auth_mechanism,
             &self.config.endpoint,
@@ -751,13 +1065,14 @@ where
                 return Err(err.into());
             }
         };
-        let shell_hint = format_guid_uuid_upper(&rpid);
+        let shell_hint = format_dotnet_guid_upper(&rpid);
         let create_env = match build_create_envelope(
             &to_url,
             &resource_uri,
             &create_mid,
             &shell_hint,
             &creation_frags,
+            self.config.operation_timeout_secs,
         ) {
             Ok(e) => e,
             Err(err) => {
@@ -766,14 +1081,19 @@ where
             }
         };
 
-        let create_body =
-            match self.send_soap_checked(&mut conn, auth_header.as_ref(), &create_env, true) {
-                Ok(b) => b,
-                Err(err) => {
-                    self.transport.close(conn);
-                    return Err(err.into());
-                }
-            };
+        let create_body = match self.send_soap_with_negotiate(
+            &mut conn,
+            credential,
+            &channel_binding,
+            auth_header,
+            &create_env,
+        ) {
+            Ok(b) => b,
+            Err(err) => {
+                self.transport.close(conn);
+                return Err(err.into());
+            }
+        };
         let create_resp = match parse_create_response(&create_body, &create_mid) {
             Ok(r) => r,
             Err(err) => {
@@ -782,11 +1102,14 @@ where
             }
         };
 
+        let endpoint_clone = self.config.endpoint.clone();
         let (pool, reassembler) = match self.complete_runspace_pool_open(
             &mut conn,
+            &endpoint_clone,
             &to_url,
             &resource_uri,
-            auth_header.as_ref(),
+            credential,
+            &channel_binding,
             rpid,
             &create_resp.shell_id,
             create_resp.creation_bytes.as_deref(),
@@ -796,9 +1119,11 @@ where
             Err(err) => {
                 self.best_effort_delete_shell(
                     &mut conn,
+                    &endpoint_clone,
                     &to_url,
                     &resource_uri,
-                    auth_header.as_ref(),
+                    credential,
+                    &channel_binding,
                     &create_resp.shell_id,
                     seq + 1,
                 );
@@ -809,13 +1134,14 @@ where
 
         Ok(WinRmSession {
             conn,
-            endpoint: self.config.endpoint.clone(),
+            endpoint: endpoint_clone,
             resource_uri,
             observation: live_obs,
+            channel_binding,
+            credential: credential.clone(),
             shell_id: create_resp.shell_id,
             pool,
             reassembler,
-            auth_header,
             next_object_id,
             next_seq: seq,
         })
@@ -830,6 +1156,16 @@ where
             .to_negotiated_properties(&session.endpoint))
     }
 
+    /// Execute a typed remote step over a `[MS-PSRP]` pipeline.
+    ///
+    /// Authoritative typed-result contract:
+    /// - When the pipeline reaches [`PipelineState::Completed`] and emits structured JSON output,
+    ///   that structured output is authoritative even if non-terminating `ERROR_RECORD` entries
+    ///   were also emitted during execution (malformed JSON fails closed with
+    ///   [`WinRmError::Integrity`]).
+    /// - When the pipeline does not reach `Completed` (e.g., `Failed`/`Stopped`) or emits no
+    ///   structured output, remote side-effect state is **uncertain**, so this returns
+    ///   `Ok(ConnectorStepResult::ConnectionLost)` instead of falsely asserting `Failed`.
     fn execute_step(
         &mut self,
         session: &mut Self::Session,
@@ -841,12 +1177,18 @@ where
             Err(WinRmError::ConnectionLost(_)) => return Ok(ConnectorStepResult::ConnectionLost),
             Err(err) => return Err(err.into()),
         };
-        if pipeline.state() != PipelineState::Completed || !pipeline.error_records().is_empty() {
-            return Ok(ConnectorStepResult::Failed);
+        if pipeline.state() == PipelineState::Completed && !pipeline.outputs().is_empty() {
+            return parse_execute_step_output(pipeline.outputs()).map_err(ExecutionError::from);
         }
-        parse_execute_step_output(pipeline.outputs()).map_err(ExecutionError::from)
+        Ok(ConnectorStepResult::ConnectionLost)
     }
 
+    /// Independently verify postconditions over a `[MS-PSRP]` pipeline.
+    ///
+    /// Follows the same authoritative typed-result contract as [`Self::execute_step`]: a completed
+    /// pipeline with structured output parses and returns that authoritative result (even alongside
+    /// non-terminating `ERROR_RECORD`s); non-`Completed` or output-less pipelines return
+    /// `Ok(PostconditionResult::ConnectionLost)`.
     fn verify_postcondition(
         &mut self,
         session: &mut Self::Session,
@@ -860,10 +1202,10 @@ where
                 }
                 Err(err) => return Err(err.into()),
             };
-        if pipeline.state() != PipelineState::Completed || !pipeline.error_records().is_empty() {
-            return Ok(PostconditionResult::Failed);
+        if pipeline.state() == PipelineState::Completed && !pipeline.outputs().is_empty() {
+            return parse_postcondition_output(pipeline.outputs()).map_err(ExecutionError::from);
         }
-        parse_postcondition_output(pipeline.outputs()).map_err(ExecutionError::from)
+        Ok(PostconditionResult::ConnectionLost)
     }
 
     fn probe_boot_identity(
@@ -873,12 +1215,13 @@ where
     ) -> Result<RebootBootObservation, ExecutionError> {
         let pipeline =
             self.run_typed_pipeline(session, TypedWinRmCommand::ProbeBootIdentity, input)?;
-        if pipeline.state() != PipelineState::Completed || !pipeline.error_records().is_empty() {
-            return Err(
-                WinRmError::Psrp("boot-identity probe pipeline did not complete cleanly").into(),
-            );
+        if pipeline.state() == PipelineState::Completed && !pipeline.outputs().is_empty() {
+            return parse_boot_probe_output(pipeline.outputs()).map_err(ExecutionError::from);
         }
-        parse_boot_probe_output(pipeline.outputs()).map_err(ExecutionError::from)
+        Err(
+            WinRmError::Psrp("boot-identity probe pipeline did not emit authoritative output")
+                .into(),
+        )
     }
 
     fn release(&mut self, mut session: Self::Session) {
@@ -886,15 +1229,16 @@ where
         let to_url = session.endpoint.wsman_url();
         self.best_effort_delete_shell(
             &mut session.conn,
+            &session.endpoint,
             &to_url,
             &session.resource_uri,
-            session.auth_header.as_ref(),
+            &session.credential,
+            &session.channel_binding,
             &session.shell_id,
             seq,
         );
         session.pool.mark_closed();
         self.transport.close(session.conn);
-        // `session.auth_header` drops here, zeroizing its bytes.
     }
 }
 
@@ -1004,42 +1348,62 @@ fn parse_boot_probe_output(outputs: &[String]) -> Result<RebootBootObservation, 
     })
 }
 
-fn format_guid_uuid_upper(bytes: &[u8; 16]) -> String {
-    format!(
-        "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
-        bytes[0],
-        bytes[1],
-        bytes[2],
-        bytes[3],
-        bytes[4],
-        bytes[5],
-        bytes[6],
-        bytes[7],
-        bytes[8],
-        bytes[9],
-        bytes[10],
-        bytes[11],
-        bytes[12],
-        bytes[13],
-        bytes[14],
-        bytes[15]
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use munio_approver_verify::subject::ImpactClass;
+    use munio_crypto::digest::try_sha512;
 
     use super::*;
     use crate::auth::KerberosSpnegoConfig;
     use crate::psrp::MAX_PSRP_FRAGMENT_BYTES;
+    use crate::transport::{ServerCertBindingMaterial, ServerCertSignatureHash};
+    use crate::wsman::WSMAN_FAULT_CODE_OPERATION_TIMEDOUT;
     use crate::xml::parse_document;
 
+    const SOAP_NS: &str = "http://www.w3.org/2003/05/soap-envelope";
+    const WSA_NS: &str = "http://schemas.xmlsoap.org/ws/2004/08/addressing";
+    const WSMAN_NS: &str = "http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd";
+    const RSP_NS: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell";
+    const FAULT_NS: &str = "http://schemas.microsoft.com/wbem/wsman/1/wsmanfault";
+
+    // Valid DER GSS-API SPNEGO client token: 0x60 0x0A [SPNEGO OID] 0xA0 0x00.
+    const VALID_CLIENT_SPNEGO_HDR: &str = "Negotiate YAoGBisGAQUFAqAA";
+    // Valid DER SPNEGO NegTokenResp accept-completed: 0xA1 0x05 0x30 0x03 0x0A 0x01 0x00.
+    const VALID_SERVER_SPNEGO_COMPLETE: &str = "Negotiate oQUwAwoBAA==";
+    // Valid DER SPNEGO NegTokenResp accept-incomplete: 0xA1 0x05 0x30 0x03 0x0A 0x01 0x01.
+    const VALID_SERVER_SPNEGO_CONTINUE: &str = "Negotiate oQUwAwoBAQ==";
+
+    const TEST_SERVER_CERT_DER: &[u8] = b"munio-unit-test-winrm-server-leaf-der-v1";
+
+    fn test_server_cert_pin() -> Result<Sha512Digest, WinRmError> {
+        try_sha512(TEST_SERVER_CERT_DER).map_err(|_| WinRmError::Transport("sha512 failed"))
+    }
+
+    fn test_live_obs(pin: Sha512Digest) -> WinRmTransportObservation {
+        WinRmTransportObservation {
+            tls_version: munio_execution::TlsVersion::Tls13,
+            tls_named_group: String::from("X25519MLKEM768"),
+            server_cert_sha512: Some(pin),
+            server_cert_binding: Some(ServerCertBindingMaterial::Der {
+                cert_der: TEST_SERVER_CERT_DER.to_vec(),
+                signature_hash: ServerCertSignatureHash::Sha256,
+            }),
+            server_chain_verified: true,
+            server_hostname_verified_for: Some(String::from("win01.corp.example")),
+        }
+    }
+
+    fn wrap_soap(body_inner: &str) -> String {
+        format!(
+            "<s:Envelope xmlns:s=\"{SOAP_NS}\" xmlns:a=\"{WSA_NS}\" xmlns:w=\"{WSMAN_NS}\" xmlns:rsp=\"{RSP_NS}\" xmlns:f=\"{FAULT_NS}\">\
+<s:Header><a:RelatesTo>__RELATES_TO__</a:RelatesTo></s:Header>\
+<s:Body>{body_inner}</s:Body></s:Envelope>"
+        )
+    }
+
     #[test]
-    fn config_validation_enforces_seed_bounds_and_legacy_refusal() {
-        let Some(ep) = WinRmEndpoint::parse("win01.corp.example:5986").ok() else {
-            return;
-        };
+    fn config_validation_timeouts_and_debug_redaction() -> Result<(), Box<dyn std::error::Error>> {
+        let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
         let krb = WinRmAuthMechanism::KerberosSpnego(KerberosSpnegoConfig {
             service_principal: String::from("HTTP/win01.corp.example"),
             realm: String::from("CORP.EXAMPLE"),
@@ -1090,27 +1454,81 @@ mod tests {
             )
             .is_err()
         );
+
+        let seed = [0xA5u8; 32];
         let cfg = WinRmConnectorConfig::new(
             ep.clone(),
             krb.clone(),
             JeaEndpointPolicy::default_powershell(),
             MAX_PSRP_FRAGMENT_BYTES,
             DEFAULT_MAX_RECEIVE_ROUNDS,
-            [9u8; 32],
-        )
-        .ok();
-        assert!(cfg.is_some());
-        if let Some(c) = cfg {
-            assert_eq!(c.endpoint(), &ep);
-            assert_eq!(c.auth_mechanism(), &krb);
-            assert_eq!(c.jea_policy(), &JeaEndpointPolicy::default_powershell());
-            assert_eq!(c.max_fragment_bytes(), MAX_PSRP_FRAGMENT_BYTES);
-            assert_eq!(c.max_receive_rounds(), DEFAULT_MAX_RECEIVE_ROUNDS);
-        }
+            seed,
+        )?;
+        assert_eq!(cfg.endpoint(), &ep);
+        assert_eq!(cfg.auth_mechanism(), &krb);
+        assert_eq!(cfg.jea_policy(), &JeaEndpointPolicy::default_powershell());
+        assert_eq!(cfg.max_fragment_bytes(), MAX_PSRP_FRAGMENT_BYTES);
+        assert_eq!(cfg.max_receive_rounds(), DEFAULT_MAX_RECEIVE_ROUNDS);
+        assert_eq!(
+            cfg.operation_timeout_secs(),
+            DEFAULT_WSMAN_OPERATION_TIMEOUT_SECS
+        );
+        assert_eq!(
+            cfg.receive_wall_budget_secs(),
+            DEFAULT_RECEIVE_WALL_BUDGET_SECS
+        );
+
+        // Debug redacts nonce_seed completely.
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("165"));
+        assert!(!dbg.contains("0xa5"));
+
+        // Timeout and wall-budget builder bounds.
+        assert!(cfg.clone().with_operation_timeout_secs(0).is_err());
+        assert!(
+            cfg.clone()
+                .with_operation_timeout_secs(MAX_WSMAN_OPERATION_TIMEOUT_SECS + 1)
+                .is_err()
+        );
+        let cfg_t1 = cfg.clone().with_operation_timeout_secs(1)?;
+        assert_eq!(cfg_t1.operation_timeout_secs(), 1);
+        let cfg_tmax = cfg
+            .clone()
+            .with_operation_timeout_secs(MAX_WSMAN_OPERATION_TIMEOUT_SECS)?;
+        assert_eq!(
+            cfg_tmax.operation_timeout_secs(),
+            MAX_WSMAN_OPERATION_TIMEOUT_SECS
+        );
+
+        assert!(cfg.clone().with_receive_wall_budget_secs(0).is_err());
+        assert!(
+            cfg.clone()
+                .with_receive_wall_budget_secs(MAX_RECEIVE_WALL_BUDGET_SECS + 1)
+                .is_err()
+        );
+        let cfg_b1 = cfg.clone().with_receive_wall_budget_secs(1)?;
+        assert_eq!(cfg_b1.receive_wall_budget_secs(), 1);
+        let cfg_bmax = cfg.with_receive_wall_budget_secs(MAX_RECEIVE_WALL_BUDGET_SECS)?;
+        assert_eq!(
+            cfg_bmax.receive_wall_budget_secs(),
+            MAX_RECEIVE_WALL_BUDGET_SECS
+        );
+
+        // Helpers: entropy validation and wall-clock budget boundary.
+        assert!(validate_instance_entropy([0u8; 32]).is_err());
+        let mut non_zero = [0u8; 32];
+        non_zero[31] = 1;
+        assert_eq!(validate_instance_entropy(non_zero)?, non_zero);
+
+        assert!(check_receive_wall_budget(Duration::from_secs(4), Duration::from_secs(5)).is_ok());
+        assert!(check_receive_wall_budget(Duration::from_secs(5), Duration::from_secs(5)).is_err());
+        assert!(check_receive_wall_budget(Duration::from_secs(6), Duration::from_secs(5)).is_err());
+        Ok(())
     }
 
     #[test]
-    fn typed_command_clixml_is_valid_xml_and_rejects_bad_identifiers()
+    fn typed_command_clixml_schema_version_gating_and_psrp_escaping()
     -> Result<(), Box<dyn std::error::Error>> {
         let valid_input = AgentlessStepInput {
             target_id: String::from("target-win-01"),
@@ -1124,25 +1542,41 @@ mod tests {
             TypedWinRmCommand::VerifyPostcondition,
             TypedWinRmCommand::ProbeBootIdentity,
         ] {
-            let xml = cmd.encode_create_pipeline_clixml(&valid_input)?;
-            assert!(parse_document(xml.as_bytes()).is_ok());
-            assert!(xml.contains(cmd.cmdlet_name()));
-            assert!(xml.contains("<B N=\"IsScript\">false</B>"));
+            let xml_23 = cmd.encode_create_pipeline_clixml(&valid_input, (2, 3))?;
+            assert!(parse_document(xml_23.as_bytes()).is_ok());
+            assert!(xml_23.contains(cmd.cmdlet_name()));
+            assert!(xml_23.contains("<B N=\"IsScript\">false</B>"));
+            assert!(xml_23.contains("<S N=\"N\">PayloadJson</S>"));
+            assert!(xml_23.contains("N=\"HostInfo\""));
+            assert!(xml_23.contains("N=\"ApartmentState\""));
+            assert!(xml_23.contains("N=\"MergeInformation\""));
+            assert!(!xml_23.contains("<TN"));
+
+            let xml_22 = cmd.encode_create_pipeline_clixml(&valid_input, (2, 2))?;
+            assert!(parse_document(xml_22.as_bytes()).is_ok());
+            assert!(!xml_22.contains("N=\"MergeInformation\""));
         }
+
+        // Canonical identifier containing literal `_x0041_` sequence is PSRP-escaped cleanly.
+        let mut tricky = valid_input.clone();
+        tricky.step_id = String::from("step_x0041_literal");
+        let xml_tricky =
+            TypedWinRmCommand::InvokeStep.encode_create_pipeline_clixml(&tricky, (2, 3))?;
+        assert!(xml_tricky.contains("step_x005F_x0041_literal"));
 
         let mut bad_target = valid_input.clone();
         bad_target.target_id = String::from("bad;whoami");
         assert!(
             TypedWinRmCommand::InvokeStep
-                .encode_create_pipeline_clixml(&bad_target)
+                .encode_create_pipeline_clixml(&bad_target, (2, 3))
                 .is_err()
         );
 
-        let mut bad_step = valid_input;
-        bad_step.step_id = String::from("bad step");
+        let mut bad_action = valid_input;
+        bad_action.step_id = String::from("bad step");
         assert!(
             TypedWinRmCommand::InvokeStep
-                .encode_create_pipeline_clixml(&bad_step)
+                .encode_create_pipeline_clixml(&bad_action, (2, 3))
                 .is_err()
         );
         Ok(())
@@ -1216,22 +1650,25 @@ mod tests {
     struct StubTransport {
         responses: Vec<crate::transport::WinRmHttpResponse>,
         seen_message_ids: Vec<String>,
+        seen_auth_headers: Vec<Option<String>>,
+        seen_envelopes: Vec<String>,
         server_cert_pin: Sha512Digest,
+    }
+
+    impl StubTransport {
+        fn new(responses: Vec<crate::transport::WinRmHttpResponse>, pin: Sha512Digest) -> Self {
+            Self {
+                responses,
+                seen_message_ids: Vec::new(),
+                seen_auth_headers: Vec::new(),
+                seen_envelopes: Vec::new(),
+                server_cert_pin: pin,
+            }
+        }
     }
 
     impl WinRmTransport for StubTransport {
         type Connection = ();
-
-        fn probe_transport(
-            &mut self,
-            _endpoint: &WinRmEndpoint,
-        ) -> Result<crate::transport::WinRmTransportObservation, WinRmError> {
-            Ok(crate::transport::WinRmTransportObservation {
-                tls_version: munio_execution::TlsVersion::Tls13,
-                tls_named_group: String::from("X25519MLKEM768"),
-                server_cert_sha512: Some(self.server_cert_pin),
-            })
-        }
 
         fn connect(
             &mut self,
@@ -1245,23 +1682,21 @@ mod tests {
             ),
             WinRmError,
         > {
-            Ok((
-                (),
-                crate::transport::WinRmTransportObservation {
-                    tls_version: munio_execution::TlsVersion::Tls13,
-                    tls_named_group: String::from("X25519MLKEM768"),
-                    server_cert_sha512: Some(self.server_cert_pin),
-                },
-            ))
+            Ok(((), test_live_obs(self.server_cert_pin)))
         }
 
         fn post_soap(
             &mut self,
             _conn: &mut Self::Connection,
             _path: &str,
-            _auth_header: Option<&str>,
+            auth_header: Option<&str>,
             soap_xml: &[u8],
         ) -> Result<crate::transport::WinRmHttpResponse, WinRmError> {
+            self.seen_auth_headers
+                .push(auth_header.map(ToOwned::to_owned));
+            if let Ok(s) = std::str::from_utf8(soap_xml) {
+                self.seen_envelopes.push(s.to_owned());
+            }
             let doc = parse_document(soap_xml)?;
             let mid = doc
                 .root
@@ -1283,17 +1718,66 @@ mod tests {
         fn close(&mut self, _conn: Self::Connection) {}
     }
 
-    struct StubAuth;
+    struct StubAuth {
+        challenge_rounds: usize,
+        subsequent_calls: usize,
+        return_none_on_step: bool,
+    }
+
+    impl StubAuth {
+        const fn new() -> Self {
+            Self {
+                challenge_rounds: 0,
+                subsequent_calls: 0,
+                return_none_on_step: false,
+            }
+        }
+    }
 
     impl WinRmAuthProvider for StubAuth {
         fn initial_header(
             &mut self,
+            mechanism: &WinRmAuthMechanism,
+            _endpoint: &WinRmEndpoint,
+            _credential: &BoundCredential,
+            _channel_binding: &TlsChannelBinding,
+        ) -> Result<Option<AuthHeader>, WinRmError> {
+            match mechanism {
+                WinRmAuthMechanism::KerberosSpnego(_) => Ok(Some(AuthHeader::new(String::from(
+                    VALID_CLIENT_SPNEGO_HDR,
+                ))?)),
+                WinRmAuthMechanism::ClientCertificate(_) => Ok(None),
+                _ => Err(WinRmError::LegacyMechanismRefused("legacy")),
+            }
+        }
+
+        fn step_challenge(
+            &mut self,
             _mechanism: &WinRmAuthMechanism,
             _endpoint: &WinRmEndpoint,
             _credential: &BoundCredential,
-            _channel_binding: &crate::transport::TlsChannelBinding,
+            _channel_binding: &TlsChannelBinding,
+            _server_challenge_token: Option<&[u8]>,
         ) -> Result<Option<AuthHeader>, WinRmError> {
-            Ok(Some(AuthHeader::new(String::from("Negotiate YII="))?))
+            self.challenge_rounds += 1;
+            if self.return_none_on_step {
+                Ok(None)
+            } else {
+                Ok(Some(AuthHeader::new(String::from(
+                    VALID_CLIENT_SPNEGO_HDR,
+                ))?))
+            }
+        }
+
+        fn subsequent_request_header(
+            &mut self,
+            _mechanism: &WinRmAuthMechanism,
+            _endpoint: &WinRmEndpoint,
+            _credential: &BoundCredential,
+            _channel_binding: &TlsChannelBinding,
+        ) -> Result<Option<AuthHeader>, WinRmError> {
+            self.subsequent_calls += 1;
+            Ok(None)
         }
 
         fn verify_server_mutual_auth(
@@ -1308,9 +1792,25 @@ mod tests {
     fn soap_ok_resp(xml: String) -> crate::transport::WinRmHttpResponse {
         crate::transport::WinRmHttpResponse {
             status_code: 200,
-            www_authenticate: Some(String::from("Negotiate oRQ=")),
+            www_authenticate: Some(String::from(VALID_SERVER_SPNEGO_COMPLETE)),
             content_type: Some(String::from("application/soap+xml;charset=UTF-8")),
             body: xml.into_bytes(),
+        }
+    }
+
+    fn operation_timeout_resp() -> crate::transport::WinRmHttpResponse {
+        let fault = wrap_soap(&format!(
+            "<s:Fault>\
+<s:Code><s:Value>s:Receiver</s:Value><s:Subcode><s:Value>w:TimedOut</s:Value></s:Subcode></s:Code>\
+<s:Reason><s:Text xml:lang=\"en-US\">The WS-Management service cannot complete the operation within the time specified in OperationTimeout.</s:Text></s:Reason>\
+<s:Detail><f:WSManFault Code=\"{WSMAN_FAULT_CODE_OPERATION_TIMEDOUT}\" Machine=\"win01.corp.example\"/></s:Detail>\
+</s:Fault>"
+        ));
+        crate::transport::WinRmHttpResponse {
+            status_code: 500,
+            www_authenticate: None,
+            content_type: Some(String::from("application/soap+xml;charset=UTF-8")),
+            body: fault.into_bytes(),
         }
     }
 
@@ -1325,98 +1825,12 @@ mod tests {
         Ok(crate::wsman::encode_base64_strict(&frag.encode()?))
     }
 
-    #[test]
-    fn derive_guid_and_http500_soap_fault_and_multiround_bounds()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
-        let pin = Sha512Digest::from_bytes([0x44; 64]);
-        let krb = WinRmAuthMechanism::KerberosSpnego(KerberosSpnegoConfig {
-            service_principal: String::from("HTTP/win01.corp.example"),
-            realm: String::from("CORP.EXAMPLE"),
-            require_channel_binding: true,
-            require_mutual_auth: true,
-        });
-        let cfg = WinRmConnectorConfig::new(
-            ep,
-            krb,
-            JeaEndpointPolicy::default_powershell(),
-            1024,
-            2,
-            [0x37; 32],
-        )?;
-        let fault_xml = b"<s:Envelope><s:Header/><s:Body>\
-            <s:Fault><s:Code><s:Value>s:Receiver</s:Value><s:Subcode><s:Value>w:InternalError</s:Value></s:Subcode></s:Code>\
-            <s:Reason><s:Text>shell crashed</s:Text></s:Reason></s:Fault>\
-            </s:Body></s:Envelope>"
-            .to_vec();
-        let mut conn_engine = WinRmConnector::new(
-            cfg.clone(),
-            StubTransport {
-                responses: vec![
-                    crate::transport::WinRmHttpResponse {
-                        status_code: 500,
-                        www_authenticate: None,
-                        content_type: Some(String::from("application/soap+xml")),
-                        body: fault_xml,
-                    },
-                    crate::transport::WinRmHttpResponse {
-                        status_code: 500,
-                        www_authenticate: None,
-                        content_type: None,
-                        body: Vec::new(),
-                    },
-                ],
-                seen_message_ids: Vec::new(),
-                server_cert_pin: pin,
-            },
-            StubAuth,
-        );
-
-        // 1. Verify derive_guid sets exact RFC 4122 v4 version/variant bits across 32 seeds.
-        let mut saw_upper_6_nonzero = false;
-        let mut saw_lower_6_nonzero = false;
-        let mut saw_upper_8_nonzero = false;
-        let mut saw_lower_8_nonzero = false;
-        for c in 0u64..32 {
-            let g = conn_engine.derive_guid(b"munio-test", 1, c)?;
-            let mut pre = Vec::new();
-            pre.extend_from_slice(&[0x37; 32]);
-            pre.extend_from_slice(b"munio-test");
-            pre.extend_from_slice(&1u64.to_be_bytes());
-            pre.extend_from_slice(&c.to_be_bytes());
-            let raw = try_sha256(&pre)?;
-            let raw_b = raw.as_bytes();
-            assert_eq!(g[6], (raw_b[6] & 0x0F) | 0x40);
-            assert_eq!(g[8], (raw_b[8] & 0x3F) | 0x80);
-            saw_upper_6_nonzero |= (raw_b[6] & 0xF0) != 0;
-            saw_lower_6_nonzero |= (raw_b[6] & 0x0F) != 0;
-            saw_upper_8_nonzero |= (raw_b[8] & 0xC0) != 0;
-            saw_lower_8_nonzero |= (raw_b[8] & 0x3F) != 0;
-        }
-        assert!(
-            saw_upper_6_nonzero
-                && saw_lower_6_nonzero
-                && saw_upper_8_nonzero
-                && saw_lower_8_nonzero
-        );
-
-        // 2. HTTP 500 with SOAP Fault surfaces WinRmError::SoapFault; empty body returns WsMan.
-        let dummy_soap = b"<s:Envelope><s:Header><a:MessageID>uuid:1</a:MessageID></s:Header><s:Body/></s:Envelope>";
-        let mut unit_conn = ();
-        assert_eq!(
-            conn_engine.send_soap_checked(&mut unit_conn, None, dummy_soap, false),
-            Err(WinRmError::SoapFault {
-                code: String::from("w:InternalError"),
-                reason: String::from("shell crashed"),
-            })
-        );
-        assert!(matches!(
-            conn_engine.send_soap_checked(&mut unit_conn, None, dummy_soap, false),
-            Err(WinRmError::WsMan(_))
-        ));
-
-        // 3. Two-round RunspacePool open verifies distinct sequential MessageIDs, and failed open
-        //    verifies Delete cleanup uses seq + 1 (not seq - 1 or seq * 1).
+    fn make_appraisal_and_cred(
+        pin: Sha512Digest,
+    ) -> Result<
+        (VerifiedTransportAppraisal, BoundCredential, Sha512Digest),
+        Box<dyn std::error::Error>,
+    > {
         let tenant_id =
             munio_contracts::ids::TenantId::parse("11111111-1111-4111-8111-111111111111")?;
         let profile = munio_execution::ConnectorProfile::new(
@@ -1432,11 +1846,7 @@ mod tests {
             2,
             1,
         )?;
-        let obs = crate::transport::WinRmTransportObservation {
-            tls_version: munio_execution::TlsVersion::Tls13,
-            tls_named_group: String::from("X25519MLKEM768"),
-            server_cert_sha512: Some(pin),
-        };
+        let obs = test_live_obs(pin);
         let app_ctx = munio_execution::TransportAppraisalContext {
             tenant_id: &tenant_id,
             crypto_profile: munio_crypto::registry::CryptoProfile::HybridDefenseInDepth,
@@ -1472,8 +1882,455 @@ mod tests {
             1_700_000_300,
             Sha512Digest::from_bytes([0x22; 64]),
         )?;
+        Ok((appraisal, cred, plan_digest))
+    }
 
-        let rpid1 = conn_engine.derive_guid(b"munio-psrp-rpid", 1, 0)?;
+    #[test]
+    fn derive_guid_mixed_endian_v4_entropy_and_http500_soap_fault()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
+        let pin = test_server_cert_pin()?;
+        let krb = WinRmAuthMechanism::KerberosSpnego(KerberosSpnegoConfig {
+            service_principal: String::from("HTTP/win01.corp.example"),
+            realm: String::from("CORP.EXAMPLE"),
+            require_channel_binding: true,
+            require_mutual_auth: true,
+        });
+        let cfg = WinRmConnectorConfig::new(
+            ep,
+            krb,
+            JeaEndpointPolicy::default_powershell(),
+            1024,
+            3,
+            [0x37; 32],
+        )?;
+        let fault_xml = wrap_soap(
+            "<s:Fault><s:Code><s:Value>s:Receiver</s:Value><s:Subcode><s:Value>w:InternalError</s:Value></s:Subcode></s:Code>\
+            <s:Reason><s:Text>shell crashed</s:Text></s:Reason></s:Fault>",
+        )
+        .into_bytes();
+        let mut conn_a = WinRmConnector::new(
+            cfg.clone(),
+            StubTransport::new(
+                vec![
+                    crate::transport::WinRmHttpResponse {
+                        status_code: 500,
+                        www_authenticate: None,
+                        content_type: Some(String::from("application/soap+xml")),
+                        body: fault_xml,
+                    },
+                    crate::transport::WinRmHttpResponse {
+                        status_code: 500,
+                        www_authenticate: None,
+                        content_type: None,
+                        body: Vec::new(),
+                    },
+                ],
+                pin,
+            ),
+            StubAuth::new(),
+        )?;
+        let conn_b =
+            WinRmConnector::new(cfg, StubTransport::new(Vec::new(), pin), StubAuth::new())?;
+
+        // 1. Two instances sharing the same nonce_seed MUST derive distinct GUIDs via OS entropy.
+        assert_ne!(
+            conn_a.derive_guid(b"munio-test", 1, 0)?,
+            conn_b.derive_guid(b"munio-test", 1, 0)?
+        );
+
+        // 2. Verify .NET mixed-endian RFC 4122 v4 bit placement (out[7] version, out[8] variant).
+        let mut saw_upper_7_nonzero = false;
+        let mut saw_lower_7_nonzero = false;
+        let mut saw_upper_8_nonzero = false;
+        let mut saw_lower_8_nonzero = false;
+        for c in 0u64..32 {
+            let g = conn_a.derive_guid(b"munio-test", 1, c)?;
+            let mut pre = Vec::new();
+            pre.extend_from_slice(&[0x37; 32]);
+            pre.extend_from_slice(&conn_a.instance_entropy);
+            pre.extend_from_slice(b"munio-test");
+            pre.extend_from_slice(&1u64.to_be_bytes());
+            pre.extend_from_slice(&c.to_be_bytes());
+            let raw = try_sha256(&pre)?;
+            let raw_b = raw.as_bytes();
+            assert_eq!(g[7], (raw_b[7] & 0x0F) | 0x40);
+            assert_eq!(g[8], (raw_b[8] & 0x3F) | 0x80);
+            let formatted = format_dotnet_guid_upper(&g);
+            assert_eq!(formatted.as_bytes()[14], b'4');
+            assert!(matches!(
+                formatted.as_bytes()[19],
+                b'8' | b'9' | b'A' | b'B'
+            ));
+            saw_upper_7_nonzero |= (raw_b[7] & 0xF0) != 0;
+            saw_lower_7_nonzero |= (raw_b[7] & 0x0F) != 0;
+            saw_upper_8_nonzero |= (raw_b[8] & 0xC0) != 0;
+            saw_lower_8_nonzero |= (raw_b[8] & 0x3F) != 0;
+        }
+        assert!(
+            saw_upper_7_nonzero
+                && saw_lower_7_nonzero
+                && saw_upper_8_nonzero
+                && saw_lower_8_nonzero
+        );
+
+        // 3. HTTP 500 with SOAP Fault surfaces WinRmError::SoapFault; empty body returns WsMan.
+        let dummy_soap = format!(
+            "<s:Envelope xmlns:s=\"{SOAP_NS}\" xmlns:a=\"{WSA_NS}\"><s:Header><a:MessageID>uuid:1</a:MessageID></s:Header><s:Body/></s:Envelope>"
+        );
+        let mut unit_conn = ();
+        assert_eq!(
+            conn_a.send_soap_checked(&mut unit_conn, None, dummy_soap.as_bytes()),
+            Err(WinRmError::SoapFault {
+                code: String::from("w:InternalError"),
+                reason: String::from("shell crashed"),
+                wsman_fault_code: None,
+            })
+        );
+        assert!(matches!(
+            conn_a.send_soap_checked(&mut unit_conn, None, dummy_soap.as_bytes()),
+            Err(WinRmError::WsMan(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn negotiate_401_continuation_no_ap_req_replay_and_operation_timeout_polling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
+        let pin = test_server_cert_pin()?;
+        let (appraisal, cred, plan_digest) = make_appraisal_and_cred(pin)?;
+        let krb = WinRmAuthMechanism::KerberosSpnego(KerberosSpnegoConfig {
+            service_principal: String::from("HTTP/win01.corp.example"),
+            realm: String::from("CORP.EXAMPLE"),
+            require_channel_binding: true,
+            require_mutual_auth: true,
+        });
+        let cfg = WinRmConnectorConfig::new(
+            ep,
+            krb,
+            JeaEndpointPolicy::default_powershell(),
+            1024,
+            4,
+            [0x37; 32],
+        )?
+        .with_operation_timeout_secs(45)?;
+
+        let mut engine = WinRmConnector::new(
+            cfg.clone(),
+            StubTransport::new(Vec::new(), pin),
+            StubAuth::new(),
+        )?;
+        let rpid = engine.derive_guid(b"munio-psrp-rpid", 1, 0)?;
+        let pid = engine.derive_guid(b"munio-psrp-pid", 1, 5)?;
+        let cmd_id = format_dotnet_guid_upper(&pid);
+
+        let cap_b64 = encode_server_psrp_b64(
+            1,
+            &PsrpMessage {
+                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
+                message_type: crate::psrp::PSRP_MSG_SESSION_CAPABILITY,
+                rpid,
+                pid: [0u8; 16],
+                data_xml: String::from(
+                    "<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>",
+                ),
+            },
+        )?;
+        let open_b64 = encode_server_psrp_b64(
+            2,
+            &PsrpMessage {
+                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
+                message_type: crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
+                rpid,
+                pid: [0u8; 16],
+                data_xml: String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
+            },
+        )?;
+        let applied_digest = Sha512Digest::from_bytes([0x91; 64]);
+        let step_json = format!(
+            "{{\"evidence_digest\":\"{}\",\"status\":\"applied\"}}",
+            applied_digest.to_hex()
+        );
+        let out_b64 = encode_server_psrp_b64(
+            3,
+            &PsrpMessage {
+                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
+                message_type: crate::psrp::PSRP_MSG_PIPELINE_OUTPUT,
+                rpid,
+                pid,
+                data_xml: format!("<S>{}</S>", escape_xml_text(&step_json)?),
+            },
+        )?;
+        let err_b64 = encode_server_psrp_b64(
+            4,
+            &PsrpMessage {
+                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
+                message_type: crate::psrp::PSRP_MSG_ERROR_RECORD,
+                rpid,
+                pid,
+                data_xml: String::from("<S>non-terminating advisory error</S>"),
+            },
+        )?;
+        let done_b64 = encode_server_psrp_b64(
+            5,
+            &PsrpMessage {
+                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
+                message_type: crate::psrp::PSRP_MSG_PIPELINE_STATE,
+                rpid,
+                pid,
+                data_xml: String::from("<Obj><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>"),
+            },
+        )?;
+
+        let create_resp =
+            wrap_soap("<rsp:Shell><rsp:ShellId>shell-unit-1</rsp:ShellId></rsp:Shell>");
+        let recv_cap = wrap_soap(&format!(
+            "<rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">{cap_b64}</rsp:Stream></rsp:ReceiveResponse>"
+        ));
+        let recv_open = wrap_soap(&format!(
+            "<rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">{open_b64}</rsp:Stream></rsp:ReceiveResponse>"
+        ));
+        let cmd_resp = wrap_soap(&format!(
+            "<rsp:CommandResponse><rsp:CommandId>{cmd_id}</rsp:CommandId></rsp:CommandResponse>"
+        ));
+        let recv_step_out = wrap_soap(&format!(
+            "<rsp:ReceiveResponse>\
+<rsp:Stream Name=\"stdout\" CommandId=\"{cmd_id}\">{out_b64}</rsp:Stream>\
+<rsp:Stream Name=\"stdout\" CommandId=\"{cmd_id}\">{err_b64}</rsp:Stream>\
+<rsp:Stream Name=\"stdout\" CommandId=\"{cmd_id}\">{done_b64}</rsp:Stream>\
+</rsp:ReceiveResponse>"
+        ));
+        let empty_ok = wrap_soap("");
+
+        // Sequence:
+        // 1. Create -> HTTP 401 Negotiate continuation challenge
+        // 2. Create retry -> HTTP 200 CreateResponse
+        // 3. Open Receive #1 -> HTTP 500 WSMan OperationTimeout (continues!)
+        // 4. Open Receive #2 -> SESSION_CAPABILITY
+        // 5. Open Receive #3 -> RUNSPACEPOOL_STATE(Opened)
+        // 6. Command -> CommandResponse
+        // 7. Pipeline Receive #1 -> OperationTimeout (continues without resending Command!)
+        // 8. Pipeline Receive #2 -> Output + non-terminating ErrorRecord + Completed
+        // 9. Signal -> OK
+        // 10. Delete -> OK
+        engine.transport.responses = vec![
+            crate::transport::WinRmHttpResponse {
+                status_code: 401,
+                www_authenticate: Some(String::from(VALID_SERVER_SPNEGO_CONTINUE)),
+                content_type: None,
+                body: Vec::new(),
+            },
+            soap_ok_resp(create_resp),
+            operation_timeout_resp(),
+            soap_ok_resp(recv_cap),
+            soap_ok_resp(recv_open),
+            soap_ok_resp(cmd_resp),
+            operation_timeout_resp(),
+            soap_ok_resp(recv_step_out),
+            soap_ok_resp(empty_ok.clone()),
+            soap_ok_resp(empty_ok),
+        ];
+
+        let mut sess = engine.acquire(&appraisal, &cred)?;
+        assert_eq!(engine.auth_provider().challenge_rounds, 1);
+        assert_eq!(sess.channel_binding().cert_hash().len(), 32);
+
+        // Verify Authorization header sent ONLY on the 2 Create/Negotiate exchanges, NOT replayed
+        // on subsequent Receive requests.
+        assert_eq!(
+            engine.transport.seen_auth_headers[0].as_deref(),
+            Some(VALID_CLIENT_SPNEGO_HDR)
+        );
+        assert_eq!(
+            engine.transport.seen_auth_headers[1].as_deref(),
+            Some(VALID_CLIENT_SPNEGO_HDR)
+        );
+        assert_eq!(engine.transport.seen_auth_headers[2], None);
+        assert_eq!(engine.transport.seen_auth_headers[3], None);
+        assert_eq!(engine.transport.seen_auth_headers[4], None);
+        // Verify configured OperationTimeout PT45S appears in envelopes.
+        assert!(
+            engine.transport.seen_envelopes[0]
+                .contains("<w:OperationTimeout>PT45S</w:OperationTimeout>")
+        );
+
+        let step_input = AgentlessStepInput {
+            target_id: String::from("target-win-01"),
+            step_id: String::from("step-timeout-poll"),
+            impact_class: ImpactClass::Observe,
+            plan_digest,
+            sealed_refs: None,
+        };
+        // Authoritative structured JSON wins over non-terminating ErrorRecord when Completed.
+        let res = engine.execute_step(&mut sess, &step_input)?;
+        assert_eq!(
+            res,
+            ConnectorStepResult::Applied {
+                evidence_digest: applied_digest
+            }
+        );
+        engine.release(sess);
+
+        // Wall-clock budget exhaustion aborts Receive immediately before exhausting rounds.
+        let cfg_zero_budget = cfg.with_receive_wall_budget_duration_for_test(Duration::ZERO);
+        let mut budget_conn = WinRmConnector::new(
+            cfg_zero_budget,
+            StubTransport::new(
+                vec![
+                    soap_ok_resp(wrap_soap(
+                        "<rsp:Shell><rsp:ShellId>shell-budget</rsp:ShellId></rsp:Shell>",
+                    )),
+                    soap_ok_resp(wrap_soap("")),
+                ],
+                pin,
+            ),
+            StubAuth::new(),
+        )?;
+        assert!(matches!(
+            budget_conn.acquire(&appraisal, &cred),
+            Err(ExecutionError::Connector(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn negotiate_401_failure_paths_and_delete_cleanup_seq() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
+        let pin = test_server_cert_pin()?;
+        let (appraisal, cred, _) = make_appraisal_and_cred(pin)?;
+        let krb = WinRmAuthMechanism::KerberosSpnego(KerberosSpnegoConfig {
+            service_principal: String::from("HTTP/win01.corp.example"),
+            realm: String::from("CORP.EXAMPLE"),
+            require_channel_binding: true,
+            require_mutual_auth: true,
+        });
+        let cfg = WinRmConnectorConfig::new(
+            ep.clone(),
+            krb,
+            JeaEndpointPolicy::default_powershell(),
+            1024,
+            2,
+            [0x37; 32],
+        )?;
+
+        // 1. Exceeding MAX_NEGOTIATE_ROUNDS (401 on every round) fails closed.
+        let endless_401 = (0..=MAX_NEGOTIATE_ROUNDS)
+            .map(|_| crate::transport::WinRmHttpResponse {
+                status_code: 401,
+                www_authenticate: Some(String::from(VALID_SERVER_SPNEGO_CONTINUE)),
+                content_type: None,
+                body: Vec::new(),
+            })
+            .collect();
+        let mut c_401_loop = WinRmConnector::new(
+            cfg.clone(),
+            StubTransport::new(endless_401, pin),
+            StubAuth::new(),
+        )?;
+        assert!(matches!(
+            c_401_loop.acquire(&appraisal, &cred),
+            Err(ExecutionError::AuthDenied(_))
+        ));
+        assert_eq!(
+            c_401_loop.auth_provider().challenge_rounds,
+            MAX_NEGOTIATE_ROUNDS
+        );
+
+        // 2. HTTP 401 missing WWW-Authenticate fails closed.
+        let mut c_401_nohdr = WinRmConnector::new(
+            cfg.clone(),
+            StubTransport::new(
+                vec![crate::transport::WinRmHttpResponse {
+                    status_code: 401,
+                    www_authenticate: None,
+                    content_type: None,
+                    body: Vec::new(),
+                }],
+                pin,
+            ),
+            StubAuth::new(),
+        )?;
+        assert!(matches!(
+            c_401_nohdr.acquire(&appraisal, &cred),
+            Err(ExecutionError::AuthDenied(_))
+        ));
+
+        // 3. HTTP 401 when step_challenge returns Ok(None) fails closed.
+        let mut auth_none = StubAuth::new();
+        auth_none.return_none_on_step = true;
+        let mut c_401_none = WinRmConnector::new(
+            cfg.clone(),
+            StubTransport::new(
+                vec![crate::transport::WinRmHttpResponse {
+                    status_code: 401,
+                    www_authenticate: Some(String::from("Negotiate")),
+                    content_type: None,
+                    body: Vec::new(),
+                }],
+                pin,
+            ),
+            auth_none,
+        )?;
+        assert!(matches!(
+            c_401_none.acquire(&appraisal, &cred),
+            Err(ExecutionError::AuthDenied(_))
+        ));
+
+        // 4. HTTP 403 on Create fails closed immediately without retrying.
+        let mut c_403 = WinRmConnector::new(
+            cfg.clone(),
+            StubTransport::new(
+                vec![crate::transport::WinRmHttpResponse {
+                    status_code: 403,
+                    www_authenticate: None,
+                    content_type: None,
+                    body: Vec::new(),
+                }],
+                pin,
+            ),
+            StubAuth::new(),
+        )?;
+        assert!(matches!(
+            c_403.acquire(&appraisal, &cred),
+            Err(ExecutionError::AuthDenied(_))
+        ));
+
+        // 5. HTTP 401 on ClientCertificate mTLS fails closed (no Negotiate continuation).
+        let mtls_cfg = WinRmConnectorConfig::new(
+            ep,
+            WinRmAuthMechanism::ClientCertificate(crate::auth::ClientCertBinding {
+                cert_sha512: cred.material_digest(),
+                issuer_sha512: Sha512Digest::from_bytes([0x88; 64]),
+            }),
+            JeaEndpointPolicy::default_powershell(),
+            1024,
+            2,
+            [0x37; 32],
+        )?;
+        let mut c_mtls_401 = WinRmConnector::new(
+            mtls_cfg,
+            StubTransport::new(
+                vec![crate::transport::WinRmHttpResponse {
+                    status_code: 401,
+                    www_authenticate: Some(String::from("Negotiate")),
+                    content_type: None,
+                    body: Vec::new(),
+                }],
+                pin,
+            ),
+            StubAuth::new(),
+        )?;
+        assert!(matches!(
+            c_mtls_401.acquire(&appraisal, &cred),
+            Err(ExecutionError::AuthDenied(_))
+        ));
+
+        // 6. Failed RunspacePool open after 2 rounds sends Delete using seq + 1.
+        let mut fail_open =
+            WinRmConnector::new(cfg, StubTransport::new(Vec::new(), pin), StubAuth::new())?;
+        let rpid1 = fail_open.derive_guid(b"munio-psrp-rpid", 1, 0)?;
         let cap_b64 = encode_server_psrp_b64(
             1,
             &PsrpMessage {
@@ -1486,203 +2343,193 @@ mod tests {
                 ),
             },
         )?;
-        let open_b64 = encode_server_psrp_b64(
-            2,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
-                rpid: rpid1,
-                pid: [0u8; 16],
-                data_xml: String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
-            },
-        )?;
-        let create_resp = String::from(
-            "<s:Envelope><s:Header><a:RelatesTo>__RELATES_TO__</a:RelatesTo></s:Header>\
-            <s:Body><rsp:Shell><rsp:ShellId>shell-unit-1</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
-        );
-        let recv_cap = format!(
-            "<s:Envelope><s:Header><a:RelatesTo>__RELATES_TO__</a:RelatesTo></s:Header>\
-            <s:Body><rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">{cap_b64}</rsp:Stream></rsp:ReceiveResponse></s:Body></s:Envelope>"
-        );
-        let recv_open = format!(
-            "<s:Envelope><s:Header><a:RelatesTo>__RELATES_TO__</a:RelatesTo></s:Header>\
-            <s:Body><rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">{open_b64}</rsp:Stream></rsp:ReceiveResponse></s:Body></s:Envelope>"
-        );
-        let empty_ok = String::from(
-            "<s:Envelope><s:Header><a:RelatesTo>__RELATES_TO__</a:RelatesTo></s:Header><s:Body/></s:Envelope>",
-        );
-
-        // 3a. Open succeeds on exact round 2 with distinct MessageIDs across rounds 1 and 2.
-        let mut two_round_open = WinRmConnector::new(
-            cfg.clone(),
-            StubTransport {
-                responses: vec![
-                    soap_ok_resp(create_resp.clone()),
-                    soap_ok_resp(recv_cap.clone()),
-                    soap_ok_resp(recv_open),
-                    soap_ok_resp(empty_ok.clone()),
-                ],
-                seen_message_ids: Vec::new(),
-                server_cert_pin: pin,
-            },
-            StubAuth,
-        );
-        let sess = two_round_open.acquire(&appraisal, &cred)?;
-        assert_eq!(two_round_open.transport.seen_message_ids.len(), 3);
-        assert_ne!(
-            two_round_open.transport.seen_message_ids[1],
-            two_round_open.transport.seen_message_ids[2]
-        );
-        two_round_open.release(sess);
-
-        // 3b. Open fails after 2 rounds without Opened -> sends Delete using seq + 1.
-        let mut fail_open = WinRmConnector::new(
-            cfg.clone(),
-            StubTransport {
-                responses: vec![
-                    soap_ok_resp(create_resp.clone()),
-                    soap_ok_resp(recv_cap),
-                    soap_ok_resp(String::from(
-                        "<s:Envelope><s:Header><a:RelatesTo>__RELATES_TO__</a:RelatesTo></s:Header>\
-                        <s:Body><rsp:ReceiveResponse/></s:Body></s:Envelope>",
-                    )),
-                    soap_ok_resp(empty_ok.clone()),
-                ],
-                seen_message_ids: Vec::new(),
-                server_cert_pin: pin,
-            },
-            StubAuth,
-        );
+        fail_open.transport.responses = vec![
+            soap_ok_resp(wrap_soap(
+                "<rsp:Shell><rsp:ShellId>shell-unit-fail</rsp:ShellId></rsp:Shell>",
+            )),
+            soap_ok_resp(wrap_soap(&format!(
+                "<rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">{cap_b64}</rsp:Stream></rsp:ReceiveResponse>"
+            ))),
+            soap_ok_resp(wrap_soap("<rsp:ReceiveResponse/>")),
+            soap_ok_resp(wrap_soap("")),
+        ];
         assert!(fail_open.acquire(&appraisal, &cred).is_err());
         assert_eq!(fail_open.transport.seen_message_ids.len(), 4);
         let expected_del_mid =
             format_message_id(&fail_open.derive_guid(b"munio-wsman-del", 1, 4)?);
         assert_eq!(fail_open.transport.seen_message_ids[3], expected_del_mid);
+        Ok(())
+    }
 
-        // 4. probe_boot_identity fails closed when pipeline reaches Completed WITH an ErrorRecord.
-        let mut boot_err_conn = WinRmConnector::new(
-            cfg,
-            StubTransport {
-                responses: Vec::new(),
-                seen_message_ids: Vec::new(),
-                server_cert_pin: pin,
-            },
-            StubAuth,
-        );
-        let rpid_b = boot_err_conn.derive_guid(b"munio-psrp-rpid", 1, 0)?;
-        let pid_b = boot_err_conn.derive_guid(b"munio-psrp-pid", 1, 3)?;
-        let cmd_id_b = format_guid_uuid_upper(&pid_b);
-        let cap_open_b64 = {
-            let m1 = PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_SESSION_CAPABILITY,
-                rpid: rpid_b,
-                pid: [0u8; 16],
-                data_xml: String::from(
-                    "<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>",
-                ),
-            }
-            .encode()?;
-            let m2 = PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
-                rpid: rpid_b,
-                pid: [0u8; 16],
-                data_xml: String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
-            }
-            .encode()?;
-            let mut raw = crate::psrp::PsrpFragment {
-                object_id: 1,
-                fragment_id: 0,
-                flags: crate::psrp::PSRP_FLAG_START | crate::psrp::PSRP_FLAG_END,
-                data: m1,
-            }
-            .encode()?;
-            raw.extend_from_slice(
-                &crate::psrp::PsrpFragment {
-                    object_id: 2,
-                    fragment_id: 0,
-                    flags: crate::psrp::PSRP_FLAG_START | crate::psrp::PSRP_FLAG_END,
-                    data: m2,
-                }
-                .encode()?,
-            );
-            crate::wsman::encode_base64_strict(&raw)
-        };
-        let boot_json = format!(
-            "{{\"boot_digest\":\"{}\",\"effect_already_applied\":true}}",
-            Sha512Digest::from_bytes([0x55; 64]).to_hex()
-        );
-        let boot_out_b64 = encode_server_psrp_b64(
-            3,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_PIPELINE_OUTPUT,
-                rpid: rpid_b,
-                pid: pid_b,
-                data_xml: format!("<S>{}</S>", crate::xml::escape_xml_text(&boot_json)?),
-            },
-        )?;
-        let err_rec_b64 = encode_server_psrp_b64(
+    #[test]
+    fn probe_boot_identity_rejects_failed_or_empty_pipeline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
+        let pin = test_server_cert_pin()?;
+        let (appraisal, cred, plan_digest) = make_appraisal_and_cred(pin)?;
+        let krb = WinRmAuthMechanism::KerberosSpnego(KerberosSpnegoConfig {
+            service_principal: String::from("HTTP/win01.corp.example"),
+            realm: String::from("CORP.EXAMPLE"),
+            require_channel_binding: true,
+            require_mutual_auth: true,
+        });
+        let cfg = WinRmConnectorConfig::new(
+            ep,
+            krb,
+            JeaEndpointPolicy::default_powershell(),
+            1024,
             4,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_ERROR_RECORD,
-                rpid: rpid_b,
-                pid: pid_b,
-                data_xml: String::from("<S>non-terminating probe error</S>"),
-            },
+            [0x42; 32],
         )?;
-        let done_b64 = encode_server_psrp_b64(
-            5,
-            &PsrpMessage {
-                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
-                message_type: crate::psrp::PSRP_MSG_PIPELINE_STATE,
-                rpid: rpid_b,
-                pid: pid_b,
-                data_xml: String::from("<Obj><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>"),
-            },
-        )?;
-        boot_err_conn.transport.responses = vec![
-            soap_ok_resp(create_resp),
-            soap_ok_resp(format!(
-                "<s:Envelope><s:Header><a:RelatesTo>__RELATES_TO__</a:RelatesTo></s:Header>\
-                <s:Body><rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">{cap_open_b64}</rsp:Stream></rsp:ReceiveResponse></s:Body></s:Envelope>"
-            )),
-            soap_ok_resp(format!(
-                "<s:Envelope><s:Header><a:RelatesTo>__RELATES_TO__</a:RelatesTo></s:Header>\
-                <s:Body><rsp:CommandResponse><rsp:CommandId>{cmd_id_b}</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>"
-            )),
-            soap_ok_resp(format!(
-                "<s:Envelope><s:Header><a:RelatesTo>__RELATES_TO__</a:RelatesTo></s:Header>\
-                <s:Body><rsp:ReceiveResponse>\
-                <rsp:Stream Name=\"stdout\" CommandId=\"{cmd_id_b}\">{boot_out_b64}</rsp:Stream>\
-                <rsp:Stream Name=\"stdout\" CommandId=\"{cmd_id_b}\">{err_rec_b64}</rsp:Stream>\
-                </rsp:ReceiveResponse></s:Body></s:Envelope>"
-            )),
-            soap_ok_resp(format!(
-                "<s:Envelope><s:Header><a:RelatesTo>__RELATES_TO__</a:RelatesTo></s:Header>\
-                <s:Body><rsp:ReceiveResponse>\
-                <rsp:Stream Name=\"stdout\" CommandId=\"{cmd_id_b}\">{done_b64}</rsp:Stream>\
-                </rsp:ReceiveResponse></s:Body></s:Envelope>"
-            )),
-            soap_ok_resp(empty_ok.clone()),
-            soap_ok_resp(empty_ok),
-        ];
-        let mut boot_sess = boot_err_conn.acquire(&appraisal, &cred)?;
         let step_input = AgentlessStepInput {
             target_id: String::from("target-win-01"),
-            step_id: String::from("step-boot-err"),
+            step_id: String::from("step-boot-probe"),
             impact_class: ImpactClass::Observe,
             plan_digest,
             sealed_refs: None,
         };
-        assert!(
-            boot_err_conn
-                .probe_boot_identity(&mut boot_sess, &step_input)
-                .is_err()
+        let boot_digest = Sha512Digest::from_bytes([0x77; 64]);
+        let boot_json = format!(
+            "{{\"boot_digest\":\"{}\",\"effect_already_applied\":true}}",
+            boot_digest.to_hex()
         );
-        boot_err_conn.release(boot_sess);
+
+        // Case 1: PipelineState::Failed (5) with a valid JSON output MUST fail closed.
+        let mut engine_failed = WinRmConnector::new(
+            cfg.clone(),
+            StubTransport::new(Vec::new(), pin),
+            StubAuth::new(),
+        )?;
+        let rpid_1 = engine_failed.derive_guid(b"munio-psrp-rpid", 1, 0)?;
+        let pid_1 = engine_failed.derive_guid(b"munio-psrp-pid", 1, 3)?;
+        let cmd_id_1 = format_dotnet_guid_upper(&pid_1);
+        let cap_1 = encode_server_psrp_b64(
+            1,
+            &PsrpMessage {
+                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
+                message_type: crate::psrp::PSRP_MSG_SESSION_CAPABILITY,
+                rpid: rpid_1,
+                pid: [0u8; 16],
+                data_xml: String::from(
+                    "<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>",
+                ),
+            },
+        )?;
+        let open_1 = encode_server_psrp_b64(
+            2,
+            &PsrpMessage {
+                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
+                message_type: crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
+                rpid: rpid_1,
+                pid: [0u8; 16],
+                data_xml: String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
+            },
+        )?;
+        let out_1 = encode_server_psrp_b64(
+            3,
+            &PsrpMessage {
+                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
+                message_type: crate::psrp::PSRP_MSG_PIPELINE_OUTPUT,
+                rpid: rpid_1,
+                pid: pid_1,
+                data_xml: format!("<S>{}</S>", crate::xml::escape_xml_text(&boot_json)?),
+            },
+        )?;
+        let fail_state_1 = encode_server_psrp_b64(
+            4,
+            &PsrpMessage {
+                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
+                message_type: crate::psrp::PSRP_MSG_PIPELINE_STATE,
+                rpid: rpid_1,
+                pid: pid_1,
+                data_xml: String::from("<Obj><MS><I32 N=\"PipelineState\">5</I32></MS></Obj>"),
+            },
+        )?;
+        engine_failed.transport.responses = vec![
+            soap_ok_resp(wrap_soap(
+                "<rsp:Shell><rsp:ShellId>shell-boot-fail</rsp:ShellId></rsp:Shell>",
+            )),
+            soap_ok_resp(wrap_soap(&format!(
+                "<rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">{cap_1}</rsp:Stream><rsp:Stream Name=\"stdout\">{open_1}</rsp:Stream></rsp:ReceiveResponse>"
+            ))),
+            soap_ok_resp(wrap_soap(&format!(
+                "<rsp:CommandResponse><rsp:CommandId>{cmd_id_1}</rsp:CommandId></rsp:CommandResponse>"
+            ))),
+            soap_ok_resp(wrap_soap(&format!(
+                "<rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">{out_1}</rsp:Stream><rsp:Stream Name=\"stdout\">{fail_state_1}</rsp:Stream></rsp:ReceiveResponse>"
+            ))),
+            soap_ok_resp(wrap_soap("<rsp:SignalResponse/>")),
+            soap_ok_resp(wrap_soap("")),
+        ];
+        let mut sess_1 = engine_failed.acquire(&appraisal, &cred)?;
+        let res_failed = engine_failed.probe_boot_identity(&mut sess_1, &step_input);
+        assert!(
+            matches!(res_failed, Err(ExecutionError::Connector(msg)) if msg.contains("boot-identity probe pipeline did not emit authoritative output")),
+            "expected authoritative output error on Failed pipeline, got {res_failed:?}"
+        );
+        engine_failed.release(sess_1);
+
+        // Case 2: PipelineState::Completed (4) with zero outputs MUST fail closed.
+        let mut engine_empty =
+            WinRmConnector::new(cfg, StubTransport::new(Vec::new(), pin), StubAuth::new())?;
+        let rpid_2 = engine_empty.derive_guid(b"munio-psrp-rpid", 1, 0)?;
+        let pid_2 = engine_empty.derive_guid(b"munio-psrp-pid", 1, 3)?;
+        let cmd_id_2 = format_dotnet_guid_upper(&pid_2);
+        let cap_2 = encode_server_psrp_b64(
+            1,
+            &PsrpMessage {
+                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
+                message_type: crate::psrp::PSRP_MSG_SESSION_CAPABILITY,
+                rpid: rpid_2,
+                pid: [0u8; 16],
+                data_xml: String::from(
+                    "<Obj><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>",
+                ),
+            },
+        )?;
+        let open_2 = encode_server_psrp_b64(
+            2,
+            &PsrpMessage {
+                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
+                message_type: crate::psrp::PSRP_MSG_RUNSPACEPOOL_STATE,
+                rpid: rpid_2,
+                pid: [0u8; 16],
+                data_xml: String::from("<Obj><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>"),
+            },
+        )?;
+        let done_state_2 = encode_server_psrp_b64(
+            3,
+            &PsrpMessage {
+                destination: crate::psrp::PSRP_DESTINATION_CLIENT,
+                message_type: crate::psrp::PSRP_MSG_PIPELINE_STATE,
+                rpid: rpid_2,
+                pid: pid_2,
+                data_xml: String::from("<Obj><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>"),
+            },
+        )?;
+        engine_empty.transport.responses = vec![
+            soap_ok_resp(wrap_soap(
+                "<rsp:Shell><rsp:ShellId>shell-boot-empty</rsp:ShellId></rsp:Shell>",
+            )),
+            soap_ok_resp(wrap_soap(&format!(
+                "<rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">{cap_2}</rsp:Stream><rsp:Stream Name=\"stdout\">{open_2}</rsp:Stream></rsp:ReceiveResponse>"
+            ))),
+            soap_ok_resp(wrap_soap(&format!(
+                "<rsp:CommandResponse><rsp:CommandId>{cmd_id_2}</rsp:CommandId></rsp:CommandResponse>"
+            ))),
+            soap_ok_resp(wrap_soap(&format!(
+                "<rsp:ReceiveResponse><rsp:Stream Name=\"stdout\">{done_state_2}</rsp:Stream></rsp:ReceiveResponse>"
+            ))),
+            soap_ok_resp(wrap_soap("<rsp:SignalResponse/>")),
+            soap_ok_resp(wrap_soap("")),
+        ];
+        let mut sess_2 = engine_empty.acquire(&appraisal, &cred)?;
+        let res_empty = engine_empty.probe_boot_identity(&mut sess_2, &step_input);
+        assert!(
+            matches!(res_empty, Err(ExecutionError::Connector(msg)) if msg.contains("boot-identity probe pipeline did not emit authoritative output")),
+            "expected authoritative output error on empty Completed pipeline, got {res_empty:?}"
+        );
+        engine_empty.release(sess_2);
         Ok(())
     }
 }

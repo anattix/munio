@@ -36,6 +36,12 @@ pub const MAX_XML_NAME_BYTES: usize = 128;
 /// Maximum admitted byte length of a single decoded text or attribute value.
 pub const MAX_XML_TEXT_BYTES: usize = 256 * 1024;
 
+/// Reserved XML Namespaces 1.0 URI for the `xml:` prefix.
+const XML_RESERVED_NS: &str = "http://www.w3.org/XML/1998/namespace";
+
+/// Reserved XML Namespaces 1.0 URI for the `xmlns:` prefix.
+const XMLNS_RESERVED_NS: &str = "http://www.w3.org/2000/xmlns/";
+
 /// Parsed XML 1.0 document containing a single validated root element.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XmlDocument {
@@ -43,14 +49,18 @@ pub struct XmlDocument {
     pub root: XmlElement,
 }
 
-/// Parsed XML 1.0 element node.
+/// Parsed XML 1.0 element node with resolved XML Namespaces 1.0 identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XmlElement {
     /// Raw qualified tag name (for example `s:Envelope` or `ShellId`).
     pub name: String,
     /// Unprefixed local tag name (for example `Envelope` or `ShellId`).
     pub local_name: String,
-    /// Validated attributes keyed by raw attribute name (duplicate names rejected at parse time).
+    /// Resolved XML Namespaces 1.0 URI for this element, or `None` if unprefixed with no active
+    /// default namespace.
+    pub namespace_uri: Option<String>,
+    /// Validated attributes keyed by raw attribute name (duplicate raw and expanded names rejected
+    /// at parse time).
     pub attributes: BTreeMap<String, String>,
     /// Ordered child elements.
     pub children: Vec<Self>,
@@ -59,6 +69,28 @@ pub struct XmlElement {
 }
 
 impl XmlElement {
+    /// Returns `true` iff this element's resolved `(namespace_uri, local_name)` matches
+    /// `(Some(ns_uri), local)`.
+    #[must_use]
+    pub fn has_ns(&self, ns_uri: &str, local: &str) -> bool {
+        self.namespace_uri.as_deref() == Some(ns_uri) && self.local_name == local
+    }
+
+    /// Return the first direct child matching `(namespace_uri == Some(ns_uri), local_name == local)`.
+    #[must_use]
+    pub fn child_by_ns(&self, ns_uri: &str, local: &str) -> Option<&Self> {
+        self.children.iter().find(|c| c.has_ns(ns_uri, local))
+    }
+
+    /// Return all direct children matching `(namespace_uri == Some(ns_uri), local_name == local)`.
+    #[must_use]
+    pub fn children_by_ns(&self, ns_uri: &str, local: &str) -> Vec<&Self> {
+        self.children
+            .iter()
+            .filter(|c| c.has_ns(ns_uri, local))
+            .collect()
+    }
+
     /// Return the first direct child whose `local_name` matches `local`.
     #[must_use]
     pub fn child_by_local(&self, local: &str) -> Option<&Self> {
@@ -252,7 +284,8 @@ pub(crate) fn parse_document_with_limits(
     }
     parser.skip_ws_and_comments()?;
     validate_xml_root_opening_token(text, parser.pos)?;
-    let root = parser.parse_element(1)?;
+    let root_ns = BTreeMap::new();
+    let root = parser.parse_element(1, &root_ns)?;
     parser.skip_ws_and_comments()?;
     if parser.pos != parser.bytes().len() {
         return Err(WinRmError::Xml("trailing content after root XML element"));
@@ -260,11 +293,105 @@ pub(crate) fn parse_document_with_limits(
     Ok(XmlDocument { root })
 }
 
-fn split_local_name(name: &str) -> &str {
+fn split_qualified_name(name: &str) -> (Option<&str>, &str) {
     match name.rsplit_once(':') {
-        Some((_, local)) => local,
-        None => name,
+        Some((prefix, local)) => (Some(prefix), local),
+        None => (None, name),
     }
+}
+
+fn split_local_name(name: &str) -> &str {
+    split_qualified_name(name).1
+}
+
+fn resolve_element_namespaces(
+    elem_name: &str,
+    attributes: &BTreeMap<String, String>,
+    inherited_ns: &BTreeMap<String, String>,
+) -> Result<(Option<String>, BTreeMap<String, String>), WinRmError> {
+    let mut active_ns = inherited_ns.clone();
+
+    // 1. Apply XML Namespaces 1.0 `xmlns` and `xmlns:<prefix>` bindings declared on this element.
+    for (attr_name, attr_val) in attributes {
+        if attr_name == "xmlns" {
+            if attr_val == XML_RESERVED_NS || attr_val == XMLNS_RESERVED_NS {
+                return Err(WinRmError::Xml(
+                    "default XML namespace cannot bind reserved xml/xmlns URI",
+                ));
+            }
+            if attr_val.is_empty() {
+                active_ns.remove("");
+            } else {
+                active_ns.insert(String::new(), attr_val.clone());
+            }
+        } else if let Some(prefix) = attr_name.strip_prefix("xmlns:") {
+            if prefix == "xmlns" {
+                return Err(WinRmError::Xml("cannot declare reserved `xmlns` prefix"));
+            }
+            if attr_val.is_empty() {
+                return Err(WinRmError::Xml(
+                    "XML Namespaces 1.0 forbids undeclaring prefixed namespaces",
+                ));
+            }
+            if prefix == "xml" {
+                if attr_val != XML_RESERVED_NS {
+                    return Err(WinRmError::Xml(
+                        "`xml` prefix may only bind to the reserved XML namespace URI",
+                    ));
+                }
+            } else if attr_val == XML_RESERVED_NS || attr_val == XMLNS_RESERVED_NS {
+                return Err(WinRmError::Xml(
+                    "reserved xml/xmlns namespace URI cannot be bound to custom prefix",
+                ));
+            }
+            active_ns.insert(prefix.to_owned(), attr_val.clone());
+        }
+    }
+
+    // 2. Resolve the element's own namespace URI.
+    let (elem_prefix, _) = split_qualified_name(elem_name);
+    let namespace_uri = match elem_prefix {
+        Some("xmlns") => {
+            return Err(WinRmError::Xml(
+                "element name cannot use reserved `xmlns` prefix",
+            ));
+        }
+        Some("xml") => Some(String::from(XML_RESERVED_NS)),
+        Some(prefix) => {
+            let uri = active_ns
+                .get(prefix)
+                .ok_or(WinRmError::Xml("unbound XML namespace prefix on element"))?;
+            Some(uri.clone())
+        }
+        None => active_ns.get("").cloned(),
+    };
+
+    // 3. Validate all non-xmlns attributes for bound prefixes and unique expanded (ns, local) keys.
+    let mut expanded_attrs: Vec<(Option<&str>, &str)> = Vec::with_capacity(attributes.len());
+    for attr_name in attributes.keys() {
+        if attr_name == "xmlns" || attr_name.starts_with("xmlns:") {
+            continue;
+        }
+        let (attr_prefix, attr_local) = split_qualified_name(attr_name);
+        let attr_ns = match attr_prefix {
+            Some("xml") => Some(XML_RESERVED_NS),
+            Some(prefix) => {
+                let uri = active_ns
+                    .get(prefix)
+                    .ok_or(WinRmError::Xml("unbound XML namespace prefix on attribute"))?;
+                Some(uri.as_str())
+            }
+            None => None,
+        };
+        if expanded_attrs.contains(&(attr_ns, attr_local)) {
+            return Err(WinRmError::Xml(
+                "duplicate expanded attribute on XML element",
+            ));
+        }
+        expanded_attrs.push((attr_ns, attr_local));
+    }
+
+    Ok((namespace_uri, active_ns))
 }
 
 const fn is_xml_ws(b: u8) -> bool {
@@ -578,7 +705,11 @@ impl<'a> XmlParser<'a> {
         decode_entity(entity)
     }
 
-    fn parse_element(&mut self, depth: usize) -> Result<XmlElement, WinRmError> {
+    fn parse_element(
+        &mut self,
+        depth: usize,
+        inherited_ns: &BTreeMap<String, String>,
+    ) -> Result<XmlElement, WinRmError> {
         if depth > self.max_depth {
             return Err(WinRmError::Xml("XML nesting depth exceeds maximum limit"));
         }
@@ -626,10 +757,14 @@ impl<'a> XmlParser<'a> {
             }
         };
 
+        let (namespace_uri, active_ns) =
+            resolve_element_namespaces(&name, &attributes, inherited_ns)?;
+
         if self_closing {
             return Ok(XmlElement {
                 name,
                 local_name,
+                namespace_uri,
                 attributes,
                 children: Vec::new(),
                 text: String::new(),
@@ -657,6 +792,7 @@ impl<'a> XmlParser<'a> {
                     return Ok(XmlElement {
                         name,
                         local_name,
+                        namespace_uri,
                         attributes,
                         children,
                         text,
@@ -675,7 +811,7 @@ impl<'a> XmlParser<'a> {
                 if self.starts_with(b"<?") {
                     return Err(WinRmError::Xml("unexpected XML processing instruction"));
                 }
-                let child = self.parse_element(depth + 1)?;
+                let child = self.parse_element(depth + 1, &active_ns)?;
                 children.push(child);
             } else if b == b'&' {
                 let ch = self.parse_entity_ref()?;
@@ -735,7 +871,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_soap_envelope_with_bom_decl_comments_and_entities() {
+    fn parses_soap_envelope_with_bom_decl_comments_and_entities()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut raw = vec![0xEF, 0xBB, 0xBF];
         raw.extend_from_slice(
             br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -748,13 +885,18 @@ mod tests {
             </s:Envelope>
             <!-- trailing -->"#,
         );
-        let doc = parse_document(&raw).ok();
-        assert!(doc.is_some(), "expected valid XML document");
-        let Some(doc) = doc else {
-            return;
-        };
+        let doc = parse_document(&raw)?;
         assert_eq!(doc.root.name, "s:Envelope");
         assert_eq!(doc.root.local_name, "Envelope");
+        assert_eq!(
+            doc.root.namespace_uri.as_deref(),
+            Some("http://www.w3.org/2003/05/soap-envelope")
+        );
+        assert!(
+            doc.root
+                .has_ns("http://www.w3.org/2003/05/soap-envelope", "Envelope")
+        );
+        assert!(!doc.root.has_ns("http://spoofed.example/soap", "Envelope"));
         assert_eq!(
             doc.root.attr_by_local("s"),
             Some("http://www.w3.org/2003/05/soap-envelope")
@@ -763,20 +905,102 @@ mod tests {
             doc.root.attr_by_local("xmlns:s"),
             Some("http://www.w3.org/2003/05/soap-envelope")
         );
-        let body = doc.root.child_by_local("Body");
-        assert!(body.is_some());
-        if let Some(body) = body {
-            assert_eq!(body.children_by_local("Item").len(), 1);
-            let item = body.child_by_local("Item");
-            assert!(item.is_some());
-            if let Some(item) = item {
-                assert_eq!(item.attr_by_local("a"), Some("1&2\"'<>"));
-                assert_eq!(item.attr_by_local("b"), Some("ok"));
-                assert_eq!(item.text, "hello <world> A B");
-            }
-            assert!(body.child_by_local("Empty").is_some());
-            assert!(body.child_by_local("Missing").is_none());
+        let body = doc
+            .root
+            .child_by_ns("http://www.w3.org/2003/05/soap-envelope", "Body")
+            .ok_or("missing namespaced Body")?;
+        assert_eq!(
+            doc.root
+                .children_by_ns("http://www.w3.org/2003/05/soap-envelope", "Body")
+                .len(),
+            1
+        );
+        assert!(
+            doc.root
+                .child_by_ns("http://spoofed.example/soap", "Body")
+                .is_none()
+        );
+        assert_eq!(body.children_by_local("Item").len(), 1);
+        let item = body.child_by_local("Item").ok_or("missing Item")?;
+        assert_eq!(item.namespace_uri, None);
+        assert_eq!(item.attr_by_local("a"), Some("1&2\"'<>"));
+        assert_eq!(item.attr_by_local("b"), Some("ok"));
+        assert_eq!(item.text, "hello <world> A B");
+        assert!(body.child_by_local("Empty").is_some());
+        assert!(body.child_by_local("Missing").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn xml_namespace_resolution_and_rejection_invariants() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // Valid alternate prefixes, default namespace inheritance, undeclaration, and xml:lang.
+        let xml = br#"<env:Envelope xmlns:env="http://www.w3.org/2003/05/soap-envelope" xmlns="urn:default:outer">
+            <env:Header xml:lang="en-US">
+                <addr:RelatesTo xmlns:addr="http://schemas.xmlsoap.org/ws/2004/08/addressing">uuid:1</addr:RelatesTo>
+                <Inherited/>
+                <Reset xmlns=""><Bare/></Reset>
+            </env:Header>
+        </env:Envelope>"#;
+        let doc = parse_document(xml)?;
+        assert!(
+            doc.root
+                .has_ns("http://www.w3.org/2003/05/soap-envelope", "Envelope")
+        );
+        let hdr = doc
+            .root
+            .child_by_ns("http://www.w3.org/2003/05/soap-envelope", "Header")
+            .ok_or("missing env:Header")?;
+        let rel = hdr
+            .child_by_ns(
+                "http://schemas.xmlsoap.org/ws/2004/08/addressing",
+                "RelatesTo",
+            )
+            .ok_or("missing addr:RelatesTo")?;
+        assert_eq!(rel.text, "uuid:1");
+        let inh = hdr
+            .child_by_ns("urn:default:outer", "Inherited")
+            .ok_or("missing Inherited")?;
+        assert_eq!(inh.namespace_uri.as_deref(), Some("urn:default:outer"));
+        let reset = hdr.child_by_local("Reset").ok_or("missing Reset")?;
+        assert_eq!(reset.namespace_uri, None);
+        let bare = reset.child_by_local("Bare").ok_or("missing Bare")?;
+        assert_eq!(bare.namespace_uri, None);
+
+        // Explicit xml prefix bound to reserved URI is valid.
+        let xml_bound = parse_document(
+            br#"<r xmlns:xml="http://www.w3.org/XML/1998/namespace"><xml:item/></r>"#,
+        )?;
+        assert!(
+            xml_bound
+                .root
+                .child_by_ns(XML_RESERVED_NS, "item")
+                .is_some()
+        );
+
+        // Unbound element/attribute prefixes, prefixed undeclaration, reserved bindings, and
+        // duplicate expanded attributes MUST all fail closed.
+        let bad_ns_cases: &[&[u8]] = &[
+            b"<s:Envelope/>",
+            b"<r p:attr=\"1\"/>",
+            b"<r xmlns:p=\"\"/>",
+            b"<r xmlns:xmlns=\"urn:bad\"/>",
+            b"<xmlns:r/>",
+            b"<r xmlns=\"http://www.w3.org/XML/1998/namespace\"/>",
+            b"<r xmlns=\"http://www.w3.org/2000/xmlns/\"/>",
+            b"<r xmlns:xml=\"urn:wrong\"/>",
+            b"<r xmlns:p=\"http://www.w3.org/XML/1998/namespace\"/>",
+            b"<r xmlns:p=\"http://www.w3.org/2000/xmlns/\"/>",
+            b"<r xmlns:a=\"urn:same\" xmlns:b=\"urn:same\" a:x=\"1\" b:x=\"2\"/>",
+        ];
+        for case in bad_ns_cases {
+            assert!(
+                parse_document(case).is_err(),
+                "expected namespace error for {:?}",
+                String::from_utf8_lossy(case)
+            );
         }
+        Ok(())
     }
 
     #[test]
@@ -873,44 +1097,36 @@ mod tests {
     }
 
     #[test]
-    fn xml_escapers_roundtrip_and_reject_illegal_chars() {
-        let escaped_text = escape_xml_text("a & b < c > d \r\n\t").ok();
+    fn xml_escapers_roundtrip_and_reject_illegal_chars() -> Result<(), Box<dyn std::error::Error>> {
+        let escaped_text = escape_xml_text("a & b < c > d \r\n\t")?;
+        assert_eq!(escaped_text, "a &amp; b &lt; c &gt; d &#xD;\n\t");
+        let escaped_attr = escape_xml_attr("a & \"b\" 'c' < > \r\n\t")?;
         assert_eq!(
-            escaped_text.as_deref(),
-            Some("a &amp; b &lt; c &gt; d &#xD;\n\t")
-        );
-        let escaped_attr = escape_xml_attr("a & \"b\" 'c' < > \r\n\t").ok();
-        assert_eq!(
-            escaped_attr.as_deref(),
-            Some("a &amp; &quot;b&quot; &apos;c&apos; &lt; &gt; &#xD;&#xA;&#x9;")
+            escaped_attr,
+            "a &amp; &quot;b&quot; &apos;c&apos; &lt; &gt; &#xD;&#xA;&#x9;"
         );
         assert!(escape_xml_text("bad\0nul").is_err());
         assert!(escape_xml_attr("bad\x07bell").is_err());
 
         // Roundtrip through parse_document
-        if let (Some(et), Some(ea)) = (escaped_text, escaped_attr) {
-            let xml = format!("<r v=\"{ea}\">{et}</r>");
-            let doc = parse_document(xml.as_bytes()).ok();
-            assert!(doc.is_some());
-            if let Some(doc) = doc {
-                assert_eq!(doc.root.text, "a & b < c > d \r\n\t");
-                assert_eq!(
-                    doc.root.attr_by_local("v"),
-                    Some("a & \"b\" 'c' < > \r\n\t")
-                );
-            }
-        }
+        let xml = format!("<r v=\"{escaped_attr}\">{escaped_text}</r>");
+        let doc = parse_document(xml.as_bytes())?;
+        assert_eq!(doc.root.text, "a & b < c > d \r\n\t");
+        assert_eq!(
+            doc.root.attr_by_local("v"),
+            Some("a & \"b\" 'c' < > \r\n\t")
+        );
+        Ok(())
     }
 
     #[test]
-    fn attribute_whitespace_normalization_and_unicode_text() {
+    fn attribute_whitespace_normalization_and_unicode_text()
+    -> Result<(), Box<dyn std::error::Error>> {
         let xml = b"<r a=\"x\ty\nz\rw\">caf\xC3\xA9</r>";
-        let doc = parse_document(xml).ok();
-        assert!(doc.is_some());
-        if let Some(doc) = doc {
-            assert_eq!(doc.root.attr_by_local("a"), Some("x y z w"));
-            assert_eq!(doc.root.text, "caf\u{00E9}");
-        }
+        let doc = parse_document(xml)?;
+        assert_eq!(doc.root.attr_by_local("a"), Some("x y z w"));
+        assert_eq!(doc.root.text, "caf\u{00E9}");
+        Ok(())
     }
 
     #[test]

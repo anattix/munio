@@ -1,23 +1,53 @@
-//! First-party WinRM / WS-Man SOAP 1.2 / MS-PSRP (rev 21.0) agentless connector for Munio.
+//! First-party WinRM / WS-Man SOAP 1.2 / `[MS-PSRP]` (rev 21.0) agentless connector protocol
+//! and policy core for Munio.
 //!
-//! This crate implements [`munio_execution::AgentlessConnector`] over HTTPS (default port `5986`)
-//! using strictly pure Rust (`#![forbid(unsafe_code)]`, zero native C `-sys` dependencies):
-//! - Hardened, bounded XML 1.0 parsing ([`xml`]) that unconditionally rejects `<!DOCTYPE`,
-//!   `<!ENTITY`, unexpected processing instructions, duplicate attributes, illegal control
-//!   characters, and resource exhaustion.
-//! - Clean-room `[MS-PSRP]` rev 21.0 binary fragment framing, bounded stateful reassembly,
-//!   40-byte message headers, and RunspacePool / Pipeline state machines ([`psrp`]).
-//! - WS-Man SOAP 1.2 envelope encoding/decoding with `RelatesTo` correlation, strict RFC 4648
-//!   Base64, and SOAP `Fault` inspection ([`wsman`]).
-//! - Kerberos SPNEGO (with TLS `tls-server-end-point` channel binding and mutual authentication)
-//!   and client-certificate authentication adapters, optional JEA constrained endpoint naming,
-//!   and unconditional fail-closed refusal of legacy NTLM/CredSSP/Basic/Digest mechanisms under
-//!   `LIM-WINRM-LEGACY-MECH` ([`auth`]).
-//! - HTTPS-only transport policy bound to [`munio_execution::VerifiedTransportAppraisal`] with
-//!   TLS 1.3 hybrid-PQ floor enforcement (`LIM-WINRM-PQ`), server certificate SHA-512 pinning,
-//!   post-connect re-verification, and bounded HTTP/1.1 SOAP framing ([`transport`]).
-//! - Typed, non-interpolated remote step execution, independent postcondition verification,
-//!   post-reboot boot-identity probing, and fail-closed `ConnectionLost` reporting ([`connector`]).
+//! # Security Boundary (Protocol Core vs. Concrete Adapters)
+//!
+//! This crate is a `#![forbid(unsafe_code)]`, pure-Rust **protocol and policy core** implementing
+//! [`munio_execution::AgentlessConnector`] over pluggable [`WinRmTransport`] and
+//! [`WinRmAuthProvider`] traits. No production socket/TLS or GSSAPI/SSPI adapter is compiled into
+//! this crate; end-to-end transport and authentication guarantees therefore depend on a validated
+//! production adapter honoring the trait contracts documented on [`WinRmTransport`] and
+//! [`WinRmAuthProvider`]:
+//! - **Handshake-time TLS group and version enforcement:** The transport adapter MUST restrict
+//!   TLS versions and key-exchange named groups at handshake time according to [`WinRmTlsPolicy`]
+//!   (post-connect re-verification is defense-in-depth and cannot undo an insecure handshake).
+//! - **Server authentication:** When unpinned, the transport adapter MUST validate the server
+//!   certificate chain against trusted roots and verify the target hostname/IP SAN against
+//!   [`WinRmEndpoint::host`], reporting `server_chain_verified` and
+//!   `server_hostname_verified_for` honestly; when pinned, the SHA-512 leaf pin is additionally
+//!   verified before any authentication token is requested or transmitted.
+//! - **Standards-defined RFC 5929 channel binding:** The transport adapter MUST supply the live
+//!   server leaf certificate DER (or its signature-algorithm-matched RFC 5929 §4.1 digest) via
+//!   [`ServerCertBindingMaterial`], and the authentication adapter MUST bind the variable-length
+//!   [`TlsChannelBinding`] `tls-server-end-point:` application data into GSSAPI/SSPI Kerberos
+//!   authentication.
+//! - **Authentication token and credential-memory custody:** The authentication adapter MUST
+//!   negotiate Kerberos only (never NTLM/CredSSP/Basic/Digest), verify mutual authentication on
+//!   handshake completion, never replay single-use `AP-REQ` tokens across requests, and zeroize
+//!   all transient credential buffers in memory.
+//!
+//! # Modules
+//!
+//! - [`xml`]: Hardened, bounded, namespace-aware XML 1.0 parser unconditionally rejecting
+//!   `<!DOCTYPE`, `<!ENTITY`, unexpected processing instructions, duplicate attributes, illegal
+//!   control characters, and resource exhaustion.
+//! - [`psrp`]: Clean-room `[MS-PSRP]` rev 21.0 binary fragment framing, bounded replay-fenced
+//!   reassembly, `[MS-PSRP]` §2.2.5.3.1 string escaping/decoding, 40-byte message headers, and
+//!   RunspacePool / Pipeline state machines (including `APPLICATION_PRIVATE_DATA` and bounded
+//!   informational streams).
+//! - [`wsman`]: Namespace-validated WS-Man SOAP 1.2 envelope builders/parsers with explicit
+//!   `<w:OperationTimeout>`, `RelatesTo` correlation, `.NET` mixed-endian GUID formatting, strict
+//!   RFC 4648 Base64, and structured SOAP `Fault` / `WSManFault` inspection.
+//! - [`auth`]: Allowlisted `Authorization` / `WWW-Authenticate` header validation (without
+//!   heap-copying secrets), SPNEGO DER OID inspection rejecting NTLM, Kerberos-only and mTLS
+//!   policies, JEA constrained endpoint naming, and `LIM-WINRM-LEGACY-MECH` enforcement.
+//! - [`transport`]: HTTPS-only endpoint and TLS policy derivation bound to
+//!   [`munio_execution::VerifiedTransportAppraisal`], RFC 5929 §4.1 `tls-server-end-point`
+//!   channel binding, unpinned chain+hostname verification, and strict RFC 9112 HTTP/1.1 framing.
+//! - [`connector`]: Typed non-interpolated remote execution (`INIT_RUNSPACEPOOL` /
+//!   `CREATE_PIPELINE`), multi-round HTTP 401 `Negotiate` continuation, idle `Receive`
+//!   `OperationTimeout` polling with wall-clock budget, and authoritative typed-result handling.
 
 #![forbid(unsafe_code)]
 
@@ -30,36 +60,47 @@ pub mod wsman;
 pub mod xml;
 
 pub use auth::{
-    AuthHeader, ClientCertBinding, JeaEndpointPolicy, KerberosSpnegoConfig, WinRmAuthMechanism,
-    WinRmAuthProvider, validate_auth_mechanism,
+    AuthHeader, ClientCertBinding, JeaEndpointPolicy, KerberosSpnegoConfig, MAX_AUTH_HEADER_BYTES,
+    MAX_JEA_CONFIG_NAME_LEN, MAX_KERBEROS_FIELD_LEN, MAX_NEGOTIATE_ROUNDS, WinRmAuthMechanism,
+    WinRmAuthProvider, validate_auth_mechanism, validate_server_negotiate_token,
+    validate_www_authenticate_challenge,
 };
 pub use connector::{
-    DEFAULT_MAX_RECEIVE_ROUNDS, TypedWinRmCommand, WinRmConnector, WinRmConnectorConfig,
+    DEFAULT_MAX_RECEIVE_ROUNDS, DEFAULT_RECEIVE_WALL_BUDGET_SECS, MAX_RECEIVE_ROUNDS_CEILING,
+    MAX_RECEIVE_WALL_BUDGET_SECS, TypedWinRmCommand, WinRmConnector, WinRmConnectorConfig,
     WinRmSession,
 };
 pub use error::WinRmError;
 pub use psrp::{
-    MAX_FRAGMENTS_PER_OBJECT, MAX_INFLIGHT_OBJECTS, MAX_PSRP_FRAGMENT_BYTES,
+    MAX_APPLICATION_PRIVATE_DATA_BYTES, MAX_FRAGMENTS_PER_OBJECT, MAX_INFLIGHT_OBJECTS,
+    MAX_PIPELINE_INFO_BYTES, MAX_PIPELINE_INFO_RECORDS, MAX_PSRP_FRAGMENT_BYTES,
     MAX_PSRP_MESSAGE_BYTES, MAX_REASSEMBLER_BUFFER_BYTES, PSRP_DESTINATION_CLIENT,
     PSRP_DESTINATION_SERVER, PSRP_FLAG_END, PSRP_FLAG_START, PSRP_FRAGMENT_HEADER_BYTES,
-    PSRP_MESSAGE_HEADER_BYTES, PSRP_MSG_CREATE_PIPELINE, PSRP_MSG_END_OF_PIPELINE_INPUT,
-    PSRP_MSG_ERROR_RECORD, PSRP_MSG_INIT_RUNSPACEPOOL, PSRP_MSG_PIPELINE_INPUT,
-    PSRP_MSG_PIPELINE_OUTPUT, PSRP_MSG_PIPELINE_STATE, PSRP_MSG_RUNSPACEPOOL_STATE,
-    PSRP_MSG_SESSION_CAPABILITY, PipelineFsm, PipelineState, PsrpFragment, PsrpFragmenter,
-    PsrpMessage, PsrpReassembler, RunspacePoolFsm, RunspacePoolState,
+    PSRP_MESSAGE_HEADER_BYTES, PSRP_MSG_APPLICATION_PRIVATE_DATA, PSRP_MSG_CREATE_PIPELINE,
+    PSRP_MSG_DEBUG_RECORD, PSRP_MSG_END_OF_PIPELINE_INPUT, PSRP_MSG_ERROR_RECORD,
+    PSRP_MSG_INFORMATION_RECORD, PSRP_MSG_INIT_RUNSPACEPOOL, PSRP_MSG_PIPELINE_HOST_CALL,
+    PSRP_MSG_PIPELINE_INPUT, PSRP_MSG_PIPELINE_OUTPUT, PSRP_MSG_PIPELINE_STATE,
+    PSRP_MSG_PROGRESS_RECORD, PSRP_MSG_RUNSPACEPOOL_HOST_CALL, PSRP_MSG_RUNSPACEPOOL_INIT_DATA,
+    PSRP_MSG_RUNSPACEPOOL_STATE, PSRP_MSG_SESSION_CAPABILITY, PSRP_MSG_VERBOSE_RECORD,
+    PSRP_MSG_WARNING_RECORD, PipelineFsm, PipelineInfoRecord, PipelineInfoStream, PipelineState,
+    PsrpFragment, PsrpFragmenter, PsrpMessage, PsrpReassembler, RunspacePoolFsm, RunspacePoolState,
+    decode_psrp_string, encode_psrp_string,
 };
 pub use transport::{
-    DEFAULT_WINRM_HTTPS_PORT, MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADER_BYTES, TlsChannelBinding,
-    WinRmEndpoint, WinRmHttpResponse, WinRmTlsPolicy, WinRmTransport, WinRmTransportObservation,
-    decode_http_soap_response, encode_http_soap_request,
+    DEFAULT_WINRM_HTTPS_PORT, MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADER_BYTES, MAX_HTTP_HEADER_COUNT,
+    MAX_SERVER_CERT_DER_BYTES, ServerCertBindingMaterial, ServerCertSignatureHash,
+    TlsChannelBinding, WinRmEndpoint, WinRmHttpResponse, WinRmTlsPolicy, WinRmTransport,
+    WinRmTransportObservation, decode_http_soap_response, encode_http_soap_request,
 };
 pub use wsman::{
-    Base64Error, CommandState, DEFAULT_PSRP_RESOURCE_URI, MAX_WSMAN_ENVELOPE_BYTES,
-    WSMAN_SOAP_CONTENT_TYPE, WsManCommandResponse, WsManCreateResponse, WsManFault,
-    WsManIdentifyResponse, WsManReceiveResponse, WsManStreamChunk, build_command_envelope,
-    build_create_envelope, build_delete_envelope, build_identify_envelope, build_receive_envelope,
-    build_send_envelope, build_signal_terminate_envelope, decode_base64_strict,
-    encode_base64_strict, parse_command_response, parse_create_response, parse_delete_response,
+    Base64Error, CommandState, DEFAULT_PSRP_RESOURCE_URI, DEFAULT_WSMAN_OPERATION_TIMEOUT_SECS,
+    MAX_WSMAN_ENVELOPE_BYTES, MAX_WSMAN_OPERATION_TIMEOUT_SECS,
+    WSMAN_FAULT_CODE_OPERATION_TIMEDOUT, WSMAN_SOAP_CONTENT_TYPE, WsManCommandResponse,
+    WsManCreateResponse, WsManIdentifyResponse, WsManReceiveResponse, WsManStreamChunk,
+    build_command_envelope, build_create_envelope, build_delete_envelope, build_identify_envelope,
+    build_receive_envelope, build_send_envelope, build_signal_terminate_envelope,
+    decode_base64_strict, encode_base64_strict, format_dotnet_guid_lower, format_dotnet_guid_upper,
+    format_message_id, parse_command_response, parse_create_response, parse_delete_response,
     parse_identify_response, parse_receive_response, parse_signal_response,
 };
 pub use xml::{

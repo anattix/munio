@@ -1,5 +1,21 @@
 //! WinRM authentication mechanism validation, JEA constrained endpoint policies, Kerberos SPNEGO
 //! / client-certificate adapters, and unconditional legacy mechanism refusal (`LIM-WINRM-LEGACY-MECH`).
+//!
+//! # Adapter Security Boundary
+//!
+//! This module provides protocol-level policy validation and strict HTTP `Authorization` /
+//! `WWW-Authenticate` framing checks. It does **not** ship a live Kerberos/GSSAPI/SSPI
+//! implementation. Production [`WinRmAuthProvider`] adapters MUST:
+//! 1. Restrict GSSAPI/SSPI negotiation strictly to Kerberos v5 (never permitting NTLM fallback).
+//! 2. Pass [`TlsChannelBinding::gss_application_data`] verbatim as the RFC 5929
+//!    `tls-server-end-point` channel binding input to the initiator security context.
+//! 3. Cryptographically verify the server's Kerberos `AP-REP` mutual-authentication token inside
+//!    [`WinRmAuthProvider::verify_server_mutual_auth`].
+//! 4. Bind established Kerberos contexts to the underlying authenticated connection (returning
+//!    `Ok(None)` from [`WinRmAuthProvider::subsequent_request_header`] when connection-oriented
+//!    authentication is active, or minting a fresh per-request token — never replaying a stale
+//!    initial `AP-REQ`).
+//! 5. Scrub secret material on drop.
 
 use std::fmt;
 
@@ -9,13 +25,40 @@ use munio_execution::BoundCredential;
 
 use crate::error::WinRmError;
 use crate::transport::{TlsChannelBinding, WinRmEndpoint};
-use crate::wsman::DEFAULT_PSRP_RESOURCE_URI;
+use crate::wsman::{DEFAULT_PSRP_RESOURCE_URI, decode_base64_strict};
 
 /// Maximum byte length of a JEA constrained endpoint configuration name.
 pub const MAX_JEA_CONFIG_NAME_LEN: usize = 128;
 
 /// Maximum byte length of a Kerberos SPN or realm string.
 pub const MAX_KERBEROS_FIELD_LEN: usize = 256;
+
+/// Maximum HTTP `401 Unauthorized` Negotiate continuation rounds permitted per WS-Man request.
+pub const MAX_NEGOTIATE_ROUNDS: usize = 4;
+
+/// Maximum byte length of an HTTP `Authorization` or `WWW-Authenticate` header value.
+pub const MAX_AUTH_HEADER_BYTES: usize = 16_384;
+
+/// DER-encoded SPNEGO OID (`1.3.6.1.5.5.2`).
+const SPNEGO_OID_DER: [u8; 8] = [0x06, 0x06, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x02];
+
+/// DER-encoded Kerberos v5 OID (`1.2.840.113554.1.2.2`).
+const KRB5_OID_DER: [u8; 11] = [
+    0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02,
+];
+
+/// DER-encoded Microsoft legacy Kerberos v5 OID (`1.2.840.48018.1.2.2`).
+const MS_KRB5_OID_DER: [u8; 11] = [
+    0x06, 0x09, 0x2A, 0x86, 0x48, 0x82, 0xF7, 0x12, 0x01, 0x02, 0x02,
+];
+
+/// DER-encoded NTLMSSP SPNEGO mechanism OID (`1.3.6.1.4.1.311.2.2.10`), unconditionally refused.
+const NTLMSSP_OID_DER: [u8; 12] = [
+    0x06, 0x0A, 0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0A,
+];
+
+/// Raw NTLMSSP binary message signature (`"NTLMSSP\0"`), unconditionally refused.
+const NTLMSSP_SIGNATURE: [u8; 8] = *b"NTLMSSP\0";
 
 /// Validated Kerberos SPNEGO authentication configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +234,197 @@ impl JeaEndpointPolicy {
     }
 }
 
+fn is_prohibited_legacy_scheme(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case("ntlm")
+        || scheme.eq_ignore_ascii_case("basic")
+        || scheme.eq_ignore_ascii_case("digest")
+        || scheme.eq_ignore_ascii_case("credssp")
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Validate DER tag + definite length framing for a top-level ASN.1 element, returning the body
+/// slice after the outer tag and length bytes.
+fn parse_der_outer_element(token: &[u8]) -> Result<(u8, &[u8]), WinRmError> {
+    let Some(&tag) = token.first() else {
+        return Err(WinRmError::AuthFailed("empty Negotiate token"));
+    };
+    let Some(&len_byte) = token.get(1) else {
+        return Err(WinRmError::AuthFailed(
+            "truncated DER length in Negotiate token",
+        ));
+    };
+    let (header_len, body_len) = if len_byte & 0x80 == 0 {
+        (2usize, usize::from(len_byte))
+    } else {
+        let len_octets = usize::from(len_byte & 0x7F);
+        if len_octets == 0 || len_octets > 4 {
+            return Err(WinRmError::AuthFailed(
+                "invalid indefinite or oversized DER length in Negotiate token",
+            ));
+        }
+        let Some(octets) = token.get(2..2 + len_octets) else {
+            return Err(WinRmError::AuthFailed(
+                "truncated multi-byte DER length in Negotiate token",
+            ));
+        };
+        if octets[0] == 0 {
+            return Err(WinRmError::AuthFailed(
+                "non-canonical DER length in Negotiate token",
+            ));
+        }
+        let mut parsed = 0usize;
+        for &b in octets {
+            parsed = (parsed << 8) + usize::from(b);
+        }
+        if parsed < 128 {
+            return Err(WinRmError::AuthFailed(
+                "non-minimal multi-byte DER length in Negotiate token",
+            ));
+        }
+        (2 + len_octets, parsed)
+    };
+    if header_len.checked_add(body_len) != Some(token.len()) {
+        return Err(WinRmError::AuthFailed(
+            "DER length mismatch in Negotiate token",
+        ));
+    }
+    Ok((tag, &token[header_len..]))
+}
+
+/// Validate decoded binary bytes of an HTTP `Negotiate` token (client or server):
+/// - rejects raw `NTLMSSP\0` payloads and NTLM SPNEGO OIDs (`LIM-WINRM-LEGACY-MECH`);
+/// - requires valid DER outer framing starting with `0x60` (`APPLICATION [0]` GSS-API token
+///   carrying the SPNEGO, Kerberos v5, or Microsoft Kerberos v5 OID) or `0xA1` (SPNEGO
+///   `NegTokenResp` continuation token).
+fn validate_negotiate_token_bytes(token: &[u8]) -> Result<(), WinRmError> {
+    if token.is_empty() {
+        return Err(WinRmError::AuthFailed("empty Negotiate token"));
+    }
+    if contains_subslice(token, &NTLMSSP_SIGNATURE) {
+        return Err(WinRmError::LegacyMechanismRefused(
+            "NTLM token signature is prohibited inside Negotiate",
+        ));
+    }
+    if contains_subslice(token, &NTLMSSP_OID_DER) {
+        return Err(WinRmError::LegacyMechanismRefused(
+            "NTLM SPNEGO OID is prohibited inside Negotiate",
+        ));
+    }
+    let (tag, body) = parse_der_outer_element(token)?;
+    match tag {
+        0x60 => {
+            if !(body.starts_with(&SPNEGO_OID_DER)
+                || body.starts_with(&KRB5_OID_DER)
+                || body.starts_with(&MS_KRB5_OID_DER))
+            {
+                return Err(WinRmError::AuthFailed(
+                    "Negotiate GSS-API token must carry SPNEGO or Kerberos v5 OID",
+                ));
+            }
+            Ok(())
+        }
+        0xA1 => {
+            if body.is_empty() {
+                return Err(WinRmError::AuthFailed(
+                    "empty SPNEGO NegTokenResp body in Negotiate token",
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(WinRmError::AuthFailed(
+            "Negotiate token must be a DER GSS-API (0x60) or SPNEGO NegTokenResp (0xA1) element",
+        )),
+    }
+}
+
+/// Validate a server `WWW-Authenticate` header from an HTTP `401` challenge or `200`
+/// mutual-authentication response.
+///
+/// Returns:
+/// - `Ok(None)` when the server offered bare `Negotiate` (prompting an initial token);
+/// - `Ok(Some(bytes))` when the server returned a validated `Negotiate <base64>` token.
+///
+/// # Errors
+///
+/// Returns [`WinRmError::LegacyMechanismRefused`] if a `Negotiate` token embeds NTLM data or if
+/// the server offered only prohibited legacy schemes (`NTLM`, `Basic`, `Digest`, `CredSSP`), or
+/// [`WinRmError::AuthFailed`] if the header is malformed or does not offer `Negotiate`.
+pub fn validate_www_authenticate_challenge(
+    www_authenticate: &str,
+) -> Result<Option<Vec<u8>>, WinRmError> {
+    if www_authenticate.is_empty() || www_authenticate.len() > MAX_AUTH_HEADER_BYTES {
+        return Err(WinRmError::AuthFailed(
+            "WWW-Authenticate header is empty or oversized",
+        ));
+    }
+    if www_authenticate.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(WinRmError::AuthFailed(
+            "WWW-Authenticate header contains illegal control bytes",
+        ));
+    }
+    let mut saw_legacy = false;
+    let mut saw_bare_negotiate = false;
+    for raw_part in www_authenticate.split(',') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (scheme, rest) = match part.split_once(' ') {
+            Some((s, r)) => (s, r.trim()),
+            None => (part, ""),
+        };
+        if scheme.eq_ignore_ascii_case("negotiate") {
+            if rest.is_empty() {
+                saw_bare_negotiate = true;
+                continue;
+            }
+            if rest.bytes().any(|b| b.is_ascii_whitespace()) {
+                return Err(WinRmError::AuthFailed(
+                    "WWW-Authenticate Negotiate token contains whitespace",
+                ));
+            }
+            let decoded = decode_base64_strict(rest).map_err(|_| {
+                WinRmError::AuthFailed("WWW-Authenticate Negotiate token is not valid base64")
+            })?;
+            validate_negotiate_token_bytes(&decoded)?;
+            return Ok(Some(decoded));
+        }
+        if is_prohibited_legacy_scheme(scheme) {
+            saw_legacy = true;
+        }
+    }
+    if saw_bare_negotiate {
+        return Ok(None);
+    }
+    if saw_legacy {
+        return Err(WinRmError::LegacyMechanismRefused(
+            "server offered only prohibited legacy authentication schemes",
+        ));
+    }
+    Err(WinRmError::AuthFailed(
+        "WWW-Authenticate header did not offer Negotiate",
+    ))
+}
+
+/// Validate a server `WWW-Authenticate` mutual-authentication header and require a concrete
+/// decoded `Negotiate` response token.
+///
+/// # Errors
+///
+/// Returns [`WinRmError::LegacyMechanismRefused`] on NTLM/legacy mechanisms or
+/// [`WinRmError::AuthFailed`] if no concrete `Negotiate <token>` payload was returned.
+pub fn validate_server_negotiate_token(www_authenticate: &str) -> Result<Vec<u8>, WinRmError> {
+    match validate_www_authenticate_challenge(www_authenticate)? {
+        Some(token) => Ok(token),
+        None => Err(WinRmError::AuthFailed(
+            "server WWW-Authenticate Negotiate response lacked a mutual-auth token",
+        )),
+    }
+}
+
 /// Opaque HTTP `Authorization` header value backed by [`SecretVec`] whose secret bytes are
 /// redacted in [`fmt::Debug`], non-cloneable, and scrubbed on [`Drop`].
 pub struct AuthHeader {
@@ -198,38 +432,57 @@ pub struct AuthHeader {
 }
 
 impl AuthHeader {
-    /// Construct a validated HTTP `Authorization` header value rejecting CRLF/control bytes and
-    /// prohibited `NTLM` / `Basic` / `Digest` / `CredSSP` prefixes.
+    /// Construct a validated HTTP `Authorization` header value without creating an unzeroized heap
+    /// copy of the secret token:
+    /// - rejects empty, oversized, or control-byte headers;
+    /// - rejects `NTLM`, `Basic`, `Digest`, and `CredSSP` (with or without arguments) as
+    ///   [`WinRmError::LegacyMechanismRefused`];
+    /// - allowlists **only** `Negotiate <strict-base64>` whose decoded bytes pass
+    ///   SPNEGO/Kerberos DER framing and NTLM-exclusion checks.
     ///
     /// # Errors
     ///
-    /// Returns [`WinRmError::LegacyMechanismRefused`] if the header uses a prohibited scheme or
-    /// [`WinRmError::AuthFailed`] if empty or containing control characters.
+    /// Returns [`WinRmError::LegacyMechanismRefused`] if a legacy scheme or NTLM token payload is
+    /// present, or [`WinRmError::AuthFailed`] if malformed or using an unsupported scheme.
     pub fn new(raw: String) -> Result<Self, WinRmError> {
-        if raw.is_empty() || raw.len() > 16_384 {
+        let secret = SecretVec::new(raw.into_bytes());
+        let bytes = secret.as_slice();
+        if bytes.is_empty() || bytes.len() > MAX_AUTH_HEADER_BYTES {
             return Err(WinRmError::AuthFailed(
                 "authentication header value is empty or oversized",
             ));
         }
-        if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        if bytes.iter().any(|&b| b < 0x20 || b == 0x7F) {
             return Err(WinRmError::AuthFailed(
                 "authentication header contains illegal control bytes",
             ));
         }
-        let lower = raw.to_ascii_lowercase();
-        if lower.starts_with("ntlm ")
-            || lower == "ntlm"
-            || lower.starts_with("basic ")
-            || lower.starts_with("digest ")
-            || lower.starts_with("credssp ")
-        {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| WinRmError::AuthFailed("authentication header is not valid UTF-8"))?;
+        let (scheme, param) = match text.split_once(' ') {
+            Some((s, p)) => (s, p),
+            None => (text, ""),
+        };
+        if is_prohibited_legacy_scheme(scheme) {
             return Err(WinRmError::LegacyMechanismRefused(
                 "prohibited legacy HTTP authentication scheme in Authorization header",
             ));
         }
-        Ok(Self {
-            value: SecretVec::new(raw.into_bytes()),
-        })
+        if !scheme.eq_ignore_ascii_case("negotiate") {
+            return Err(WinRmError::AuthFailed(
+                "unsupported HTTP authentication scheme; only Negotiate is permitted",
+            ));
+        }
+        if param.is_empty() || param.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(WinRmError::AuthFailed(
+                "Negotiate Authorization header must carry a single base64 token",
+            ));
+        }
+        let decoded = SecretVec::new(decode_base64_strict(param).map_err(|_| {
+            WinRmError::AuthFailed("Negotiate Authorization token is not valid base64")
+        })?);
+        validate_negotiate_token_bytes(decoded.as_slice())?;
+        Ok(Self { value: secret })
     }
 
     /// Borrow the raw header value for outbound HTTP framing.
@@ -246,11 +499,15 @@ impl fmt::Debug for AuthHeader {
 }
 
 /// Authentication provider trait producing step-bound Kerberos SPNEGO or mTLS client-certificate
-/// headers strictly **after** TLS hybrid-PQ floor and server certificate pin verification succeed.
+/// headers strictly **after** TLS hybrid-PQ floor and server certificate authentication succeed.
+///
+/// See the module-level *Adapter Security Boundary* documentation for mandatory GSSAPI/SSPI
+/// channel-binding, Kerberos-only negotiation, mutual-authentication, and token-lifetime
+/// obligations.
 pub trait WinRmAuthProvider {
     /// Produce the initial HTTP `Authorization` header (for Kerberos SPNEGO) or `None` (when
     /// client-certificate mTLS authenticates directly at the TLS layer), binding the live
-    /// `channel_binding` and step-bound `credential`.
+    /// RFC 5929 `channel_binding` and step-bound `credential`.
     ///
     /// # Errors
     ///
@@ -263,13 +520,55 @@ pub trait WinRmAuthProvider {
         channel_binding: &TlsChannelBinding,
     ) -> Result<Option<AuthHeader>, WinRmError>;
 
+    /// Produce the next HTTP `Authorization` header in response to an HTTP `401 Unauthorized`
+    /// `WWW-Authenticate: Negotiate [<token>]` continuation challenge.
+    ///
+    /// `server_challenge_token` is `None` when the server sent bare `WWW-Authenticate: Negotiate`,
+    /// or `Some(bytes)` containing the validated decoded SPNEGO continuation token.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WinRmError::AuthFailed`] or [`WinRmError::LegacyMechanismRefused`].
+    fn step_challenge(
+        &mut self,
+        _mechanism: &WinRmAuthMechanism,
+        _endpoint: &WinRmEndpoint,
+        _credential: &BoundCredential,
+        _channel_binding: &TlsChannelBinding,
+        _server_challenge_token: Option<&[u8]>,
+    ) -> Result<Option<AuthHeader>, WinRmError> {
+        Err(WinRmError::AuthFailed(
+            "authentication provider does not support Negotiate 401 challenge continuation",
+        ))
+    }
+
+    /// Produce an optional `Authorization` header for subsequent requests after the initial
+    /// WinRM authentication context has been established on the connection.
+    ///
+    /// Connection-oriented Kerberos adapters return `Ok(None)` (the default) so the initial
+    /// single-use `AP-REQ` is never replayed; per-request adapters may mint a fresh
+    /// context-appropriate header here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WinRmError::AuthFailed`] or [`WinRmError::LegacyMechanismRefused`].
+    fn subsequent_request_header(
+        &mut self,
+        _mechanism: &WinRmAuthMechanism,
+        _endpoint: &WinRmEndpoint,
+        _credential: &BoundCredential,
+        _channel_binding: &TlsChannelBinding,
+    ) -> Result<Option<AuthHeader>, WinRmError> {
+        Ok(None)
+    }
+
     /// Verify the server's mutual-authentication response token (`WWW-Authenticate` header) when
     /// Kerberos mutual authentication is active.
     ///
     /// # Errors
     ///
-    /// Returns [`WinRmError::AuthFailed`] if mutual authentication fails or is missing when
-    /// required.
+    /// Returns [`WinRmError::AuthFailed`] or [`WinRmError::LegacyMechanismRefused`] if mutual
+    /// authentication fails or is missing when required.
     fn verify_server_mutual_auth(
         &mut self,
         mechanism: &WinRmAuthMechanism,
@@ -280,12 +579,47 @@ pub trait WinRmAuthProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wsman::encode_base64_strict;
+    use munio_contracts::ids::TenantId;
+
+    fn sample_spnego_init_token() -> Vec<u8> {
+        // APPLICATION [0] (0x60), len 11: SPNEGO OID (8 bytes) + 3 bytes inner payload
+        let mut out = vec![0x60, 11];
+        out.extend_from_slice(&SPNEGO_OID_DER);
+        out.extend_from_slice(&[0xA0, 0x01, 0x00]);
+        out
+    }
+
+    fn sample_krb5_init_token() -> Vec<u8> {
+        let mut out = vec![0x60, 13];
+        out.extend_from_slice(&KRB5_OID_DER);
+        out.extend_from_slice(&[0x01, 0x00]);
+        out
+    }
+
+    fn sample_ms_krb5_init_token() -> Vec<u8> {
+        let mut out = vec![0x60, 13];
+        out.extend_from_slice(&MS_KRB5_OID_DER);
+        out.extend_from_slice(&[0x01, 0x00]);
+        out
+    }
+
+    fn sample_spnego_resp_token() -> Vec<u8> {
+        // CONTEXT [1] (0xA1), len 5: minimal NegTokenResp body
+        vec![0xA1, 0x05, 0x30, 0x03, 0xA0, 0x01, 0x00]
+    }
+
+    fn sample_long_der_spnego_token() -> Vec<u8> {
+        // Multi-byte DER length (>= 128 bytes): 0x60 0x81 0x80 <SPNEGO OID + padding>
+        let mut out = vec![0x60, 0x81, 0x80];
+        out.extend_from_slice(&SPNEGO_OID_DER);
+        out.resize(3 + 128, 0x00);
+        out
+    }
 
     #[test]
-    fn legacy_mechanisms_fail_closed_and_valid_configs_pass() {
-        let Some(ep) = WinRmEndpoint::parse("win01.corp.example:5986").ok() else {
-            return;
-        };
+    fn legacy_mechanisms_fail_closed_and_valid_configs_pass() -> Result<(), WinRmError> {
+        let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
         for legacy in [
             WinRmAuthMechanism::Ntlm,
             WinRmAuthMechanism::CredSsp,
@@ -351,55 +685,185 @@ mod tests {
             validate_auth_mechanism(
                 &WinRmAuthMechanism::ClientCertificate(ClientCertBinding {
                     cert_sha512: non_zero,
+                    issuer_sha512: zero,
+                }),
+                &ep
+            )
+            .is_err()
+        );
+        assert!(
+            validate_auth_mechanism(
+                &WinRmAuthMechanism::ClientCertificate(ClientCertBinding {
+                    cert_sha512: non_zero,
                     issuer_sha512: non_zero,
                 }),
                 &ep
             )
             .is_ok()
         );
+        Ok(())
     }
 
     #[test]
-    fn jea_policy_and_auth_header_redaction_and_rejection() {
+    fn jea_policy_and_auth_header_allowlist_and_ntlm_rejection() -> Result<(), WinRmError> {
         assert_eq!(
             JeaEndpointPolicy::default_powershell().resource_uri(),
             DEFAULT_PSRP_RESOURCE_URI
         );
-        let jea = JeaEndpointPolicy::constrained(String::from("Munio.Observer_v1")).ok();
+        let jea = JeaEndpointPolicy::constrained(String::from("Munio.Observer_v1"))?;
         assert_eq!(
-            jea.map(|j| j.resource_uri()),
-            Some(String::from(
-                "http://schemas.microsoft.com/powershell/Munio.Observer_v1"
-            ))
+            jea.resource_uri(),
+            "http://schemas.microsoft.com/powershell/Munio.Observer_v1"
         );
         assert!(JeaEndpointPolicy::constrained(String::new()).is_err());
         assert!(JeaEndpointPolicy::constrained(String::from("bad/path")).is_err());
         assert!(JeaEndpointPolicy::constrained(String::from("a..b")).is_err());
 
-        assert!(matches!(
-            AuthHeader::new(String::from("NTLM TlRMTVNT")),
-            Err(WinRmError::LegacyMechanismRefused(_))
-        ));
-        assert!(matches!(
-            AuthHeader::new(String::from("Basic dXNlcjpwYXNz")),
-            Err(WinRmError::LegacyMechanismRefused(_))
-        ));
-        assert!(matches!(
-            AuthHeader::new(String::from("Digest realm=\"x\"")),
-            Err(WinRmError::LegacyMechanismRefused(_))
-        ));
-        assert!(matches!(
-            AuthHeader::new(String::from("CredSSP token")),
-            Err(WinRmError::LegacyMechanismRefused(_))
-        ));
-        assert!(AuthHeader::new(String::new()).is_err());
-        assert!(AuthHeader::new(String::from("Negotiate bad\r\nX-Injected: 1")).is_err());
+        // Bare and argument-bearing legacy schemes fail closed with LegacyMechanismRefused.
+        for legacy in [
+            "NTLM",
+            "NTLM TlRMTVNT",
+            "Basic",
+            "Basic dXNlcjpwYXNz",
+            "Digest",
+            "Digest realm=\"x\"",
+            "CredSSP",
+            "CredSSP token",
+        ] {
+            assert!(
+                matches!(
+                    AuthHeader::new(String::from(legacy)),
+                    Err(WinRmError::LegacyMechanismRefused(_))
+                ),
+                "expected LegacyMechanismRefused for {legacy:?}"
+            );
+        }
 
-        let hdr = AuthHeader::new(String::from("Negotiate YII=")).ok();
-        assert!(hdr.is_some());
-        if let Some(h) = hdr {
-            assert_eq!(h.as_str(), "Negotiate YII=");
-            assert_eq!(format!("{h:?}"), "AuthHeader([REDACTED])");
+        // Unsupported schemes, bare Negotiate, whitespace, bad base64, oversized, control chars.
+        for bad in [
+            "",
+            "Bearer abcdef",
+            "Negotiate",
+            "Negotiate ",
+            "Negotiate a b",
+            "Negotiate !!!",
+            "Negotiate bad\r\nX-Injected: 1",
+            "Negotiate \x7f",
+        ] {
+            assert!(
+                matches!(
+                    AuthHeader::new(String::from(bad)),
+                    Err(WinRmError::AuthFailed(_))
+                ),
+                "expected AuthFailed for {bad:?}"
+            );
+        }
+        assert!(matches!(
+            AuthHeader::new("Negotiate ".to_owned() + &"A".repeat(MAX_AUTH_HEADER_BYTES)),
+            Err(WinRmError::AuthFailed(_))
+        ));
+
+        // NTLM signature inside Negotiate fails closed with LegacyMechanismRefused.
+        let ntlm_raw = encode_base64_strict(b"NTLMSSP\0\x01\x00\x00\x00");
+        assert!(matches!(
+            AuthHeader::new(format!("Negotiate {ntlm_raw}")),
+            Err(WinRmError::LegacyMechanismRefused(_))
+        ));
+
+        // NTLM SPNEGO OID wrapped inside a valid-looking 0x60 envelope fails closed.
+        let mut ntlm_spnego = vec![0x60, 20];
+        ntlm_spnego.extend_from_slice(&SPNEGO_OID_DER);
+        ntlm_spnego.extend_from_slice(&NTLMSSP_OID_DER);
+        assert!(matches!(
+            AuthHeader::new(format!("Negotiate {}", encode_base64_strict(&ntlm_spnego))),
+            Err(WinRmError::LegacyMechanismRefused(_))
+        ));
+
+        // Malformed DER outer elements and unknown OIDs fail closed with AuthFailed.
+        for bad_der in [
+            vec![0x60],                                     // truncated length
+            vec![0x60, 0x80, 0x00, 0x00],                   // indefinite DER length
+            vec![0x60, 0x85, 0x01, 0x02, 0x03, 0x04, 0x05], // >4 length octets
+            vec![0x60, 0x82, 0x01],                         // truncated multi-byte length
+            vec![0x60, 0x81, 0x00],                         // leading zero length octet
+            vec![
+                0x60, 0x81, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00,
+            ], // non-minimal <128
+            vec![0x60, 0x05, 0x01, 0x02],                   // length mismatch
+            vec![0x60, 0x04, 0x06, 0x02, 0x2A, 0x03],       // unknown OID under 0x60
+            vec![0xA1, 0x00],                               // empty NegTokenResp body
+            vec![0x30, 0x02, 0x05, 0x00],                   // disallowed outer tag
+        ] {
+            assert!(
+                matches!(
+                    AuthHeader::new(format!("Negotiate {}", encode_base64_strict(&bad_der))),
+                    Err(WinRmError::AuthFailed(_))
+                ),
+                "expected AuthFailed for DER {bad_der:?}"
+            );
+        }
+
+        // DER length-octet count boundaries: 4 octets accepted by length-count check (fails later
+        // on length mismatch), 5 octets rejected immediately, and non-minimal 0x81 0x7F rejected.
+        let der_four_len_octets = [0x60u8, 0x84, 0x01, 0x00, 0x00, 0x00];
+        assert_eq!(
+            AuthHeader::new(format!(
+                "Negotiate {}",
+                encode_base64_strict(&der_four_len_octets)
+            ))
+            .err(),
+            Some(WinRmError::AuthFailed(
+                "DER length mismatch in Negotiate token"
+            ))
+        );
+        let der_five_len_octets = [0x60u8, 0x85, 0x01, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(
+            AuthHeader::new(format!(
+                "Negotiate {}",
+                encode_base64_strict(&der_five_len_octets)
+            ))
+            .err(),
+            Some(WinRmError::AuthFailed(
+                "invalid indefinite or oversized DER length in Negotiate token"
+            ))
+        );
+        let mut der_non_minimal = vec![0x60u8, 0x81, 0x7F];
+        der_non_minimal.extend_from_slice(&SPNEGO_OID_DER);
+        der_non_minimal.resize(3 + 127, 0x00);
+        assert_eq!(
+            AuthHeader::new(format!(
+                "Negotiate {}",
+                encode_base64_strict(&der_non_minimal)
+            ))
+            .err(),
+            Some(WinRmError::AuthFailed(
+                "non-minimal multi-byte DER length in Negotiate token"
+            ))
+        );
+
+        // Valid 1-octet long-form (exact 128 bytes) and 2-octet long-form (258 bytes) DER tokens.
+        let mut der_128 = vec![0x60u8, 0x81, 0x80];
+        der_128.extend_from_slice(&SPNEGO_OID_DER);
+        der_128.resize(3 + 128, 0x00);
+        let mut der_258 = vec![0x60u8, 0x82, 0x01, 0x02];
+        der_258.extend_from_slice(&SPNEGO_OID_DER);
+        der_258.resize(4 + 258, 0x00);
+
+        // Valid SPNEGO, KRB5, MS-KRB5, NegTokenResp, and long-form DER tokens succeed.
+        for good_tok in [
+            sample_spnego_init_token(),
+            sample_krb5_init_token(),
+            sample_ms_krb5_init_token(),
+            sample_spnego_resp_token(),
+            sample_long_der_spnego_token(),
+            der_128,
+            der_258,
+        ] {
+            let encoded = format!("Negotiate {}", encode_base64_strict(&good_tok));
+            let hdr = AuthHeader::new(encoded.clone())?;
+            assert_eq!(hdr.as_str(), encoded);
+            assert_eq!(format!("{hdr:?}"), "AuthHeader([REDACTED])");
         }
 
         // Exact boundary checks for validate_kerberos_field and JeaEndpointPolicy::constrained.
@@ -413,5 +877,145 @@ mod tests {
         let over_jea_129 = "A".repeat(MAX_JEA_CONFIG_NAME_LEN + 1);
         assert!(JeaEndpointPolicy::constrained(exact_jea_128).is_ok());
         assert!(JeaEndpointPolicy::constrained(over_jea_129).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn www_authenticate_challenge_and_default_provider_methods() -> Result<(), WinRmError> {
+        let resp = sample_spnego_resp_token();
+        let resp_b64 = encode_base64_strict(&resp);
+        assert_eq!(validate_www_authenticate_challenge("Negotiate")?, None);
+        assert_eq!(
+            validate_www_authenticate_challenge("Basic realm=\"x\", Negotiate")?,
+            None
+        );
+        assert_eq!(
+            validate_www_authenticate_challenge(&format!("Negotiate {resp_b64}"))?,
+            Some(resp.clone())
+        );
+        assert_eq!(
+            validate_server_negotiate_token(&format!("Negotiate {resp_b64}"))?,
+            resp
+        );
+        assert!(matches!(
+            validate_server_negotiate_token("Negotiate"),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        assert!(matches!(
+            validate_www_authenticate_challenge("NTLM, Basic realm=\"x\""),
+            Err(WinRmError::LegacyMechanismRefused(_))
+        ));
+        assert!(matches!(
+            validate_www_authenticate_challenge(&format!(
+                "Negotiate {}",
+                encode_base64_strict(b"NTLMSSP\0\x02")
+            )),
+            Err(WinRmError::LegacyMechanismRefused(_))
+        ));
+        // Exact WWW-Authenticate empty, MAX_AUTH_HEADER_BYTES, and control-byte boundaries.
+        assert_eq!(
+            validate_www_authenticate_challenge(""),
+            Err(WinRmError::AuthFailed(
+                "WWW-Authenticate header is empty or oversized"
+            ))
+        );
+        let exact_www = format!(
+            "Negotiate{}",
+            ",".repeat(MAX_AUTH_HEADER_BYTES - "Negotiate".len())
+        );
+        assert_eq!(validate_www_authenticate_challenge(&exact_www)?, None);
+        let over_www_1 = format!("{exact_www},");
+        assert_eq!(
+            validate_www_authenticate_challenge(&over_www_1),
+            Err(WinRmError::AuthFailed(
+                "WWW-Authenticate header is empty or oversized"
+            ))
+        );
+        let over_www_2 = format!("{exact_www},,");
+        assert_eq!(
+            validate_www_authenticate_challenge(&over_www_2),
+            Err(WinRmError::AuthFailed(
+                "WWW-Authenticate header is empty or oversized"
+            ))
+        );
+        assert_eq!(
+            validate_www_authenticate_challenge("Negotiate\x01"),
+            Err(WinRmError::AuthFailed(
+                "WWW-Authenticate header contains illegal control bytes"
+            ))
+        );
+        assert_eq!(
+            validate_www_authenticate_challenge("Negotiate\x7F"),
+            Err(WinRmError::AuthFailed(
+                "WWW-Authenticate header contains illegal control bytes"
+            ))
+        );
+
+        for bad in [
+            "",
+            "Bearer token",
+            "Negotiate a b",
+            "Negotiate !!!",
+            "Negotiate\r\nX: 1",
+        ] {
+            assert!(matches!(
+                validate_www_authenticate_challenge(bad),
+                Err(WinRmError::AuthFailed(_))
+            ));
+        }
+
+        // Exercise default trait methods on WinRmAuthProvider.
+        struct MinimalProvider;
+        impl WinRmAuthProvider for MinimalProvider {
+            fn initial_header(
+                &mut self,
+                _mechanism: &WinRmAuthMechanism,
+                _endpoint: &WinRmEndpoint,
+                _credential: &BoundCredential,
+                _channel_binding: &TlsChannelBinding,
+            ) -> Result<Option<AuthHeader>, WinRmError> {
+                Ok(None)
+            }
+
+            fn verify_server_mutual_auth(
+                &mut self,
+                _mechanism: &WinRmAuthMechanism,
+                _www_authenticate: Option<&str>,
+            ) -> Result<(), WinRmError> {
+                Ok(())
+            }
+        }
+
+        let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
+        let mech = WinRmAuthMechanism::ClientCertificate(ClientCertBinding {
+            cert_sha512: Sha512Digest::from_bytes([1u8; 64]),
+            issuer_sha512: Sha512Digest::from_bytes([2u8; 64]),
+        });
+        let cred = BoundCredential::new(
+            TenantId::from_bytes([0x11u8; 16]),
+            String::from("op-1"),
+            String::from("lease-1"),
+            Sha512Digest::from_bytes([3u8; 64]),
+            String::from("action-alpha"),
+            String::from("target-1"),
+            1_700_000_000,
+            1_700_003_600,
+            Sha512Digest::from_bytes([1u8; 64]),
+        )
+        .map_err(|_| WinRmError::AuthFailed("bind failed"))?;
+        let cb = TlsChannelBinding::from_server_cert_der(
+            b"minimal-cert",
+            crate::transport::ServerCertSignatureHash::Sha256,
+        )?;
+        let mut p = MinimalProvider;
+        assert!(matches!(
+            p.step_challenge(&mech, &ep, &cred, &cb, None),
+            Err(WinRmError::AuthFailed(_))
+        ));
+        assert!(
+            p.subsequent_request_header(&mech, &ep, &cred, &cb)?
+                .is_none()
+        );
+        Ok(())
     }
 }

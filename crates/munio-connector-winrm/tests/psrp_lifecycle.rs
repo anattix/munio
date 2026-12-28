@@ -1,7 +1,9 @@
 //! End-to-end WinRM / WS-Man SOAP 1.2 / `[MS-PSRP]` rev 21.0 integration tests covering
-//! Kerberos SPNEGO + RFC 5929 channel binding, JEA constrained endpoints, client-certificate
-//! mTLS binding, TLS 1.3 hybrid-PQ floor enforcement, server-certificate pin re-verification,
-//! reboot-spanning boot-identity probing, mid-flight `ConnectionLost`, and hostile peer attacks.
+//! Kerberos SPNEGO + RFC 5929 §4.1 channel binding + HTTP 401 Negotiate continuation, JEA
+//! constrained endpoints, client-certificate mTLS binding, pinned and unpinned server
+//! authentication, TLS 1.3 hybrid-PQ floor enforcement, `APPLICATION_PRIVATE_DATA` and
+//! informational PSRP streams, idle `OperationTimeout` polling, reboot-spanning boot-identity
+//! probing, authoritative typed-result vs `ConnectionLost` semantics, and hostile peer attacks.
 
 use std::collections::VecDeque;
 
@@ -9,16 +11,20 @@ use munio_approver_verify::subject::ImpactClass;
 use munio_approver_verify::verifier::TrustedEpochFloors;
 use munio_connector_winrm::{
     AuthHeader, ClientCertBinding, DEFAULT_MAX_RECEIVE_ROUNDS, JeaEndpointPolicy,
-    KerberosSpnegoConfig, MAX_PSRP_FRAGMENT_BYTES, PSRP_DESTINATION_CLIENT, PSRP_MSG_ERROR_RECORD,
+    KerberosSpnegoConfig, MAX_PSRP_FRAGMENT_BYTES, PSRP_DESTINATION_CLIENT,
+    PSRP_MSG_APPLICATION_PRIVATE_DATA, PSRP_MSG_ERROR_RECORD, PSRP_MSG_INFORMATION_RECORD,
     PSRP_MSG_PIPELINE_OUTPUT, PSRP_MSG_PIPELINE_STATE, PSRP_MSG_RUNSPACEPOOL_STATE,
-    PSRP_MSG_SESSION_CAPABILITY, PsrpFragmenter, PsrpMessage, PsrpReassembler, RunspacePoolState,
-    TlsChannelBinding, WinRmAuthMechanism, WinRmAuthProvider, WinRmConnector, WinRmConnectorConfig,
-    WinRmEndpoint, WinRmError, WinRmHttpResponse, WinRmTlsPolicy, WinRmTransport,
-    WinRmTransportObservation, decode_base64_strict, decode_http_soap_response,
-    encode_base64_strict, encode_http_soap_request, parse_document,
+    PSRP_MSG_SESSION_CAPABILITY, PSRP_MSG_WARNING_RECORD, PsrpFragmenter, PsrpMessage,
+    PsrpReassembler, RunspacePoolState, ServerCertBindingMaterial, ServerCertSignatureHash,
+    TlsChannelBinding, WSMAN_FAULT_CODE_OPERATION_TIMEDOUT, WinRmAuthMechanism, WinRmAuthProvider,
+    WinRmConnector, WinRmConnectorConfig, WinRmEndpoint, WinRmError, WinRmHttpResponse,
+    WinRmTlsPolicy, WinRmTransport, WinRmTransportObservation, decode_base64_strict,
+    decode_http_soap_response, encode_base64_strict, encode_http_soap_request, encode_psrp_string,
+    parse_document, validate_server_negotiate_token,
 };
 use munio_contracts::digest::Sha512Digest;
 use munio_contracts::ids::TenantId;
+use munio_crypto::digest::try_sha512;
 use munio_crypto::registry::CryptoProfile;
 use munio_execution::{
     AgentlessConnector, AgentlessStepInput, BoundCredential, ConnectorCryptoFloor,
@@ -31,6 +37,8 @@ const WSMAN_NS: &str = "http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd";
 const SHELL_NS: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell";
 const ADDRESSING_NS: &str = "http://schemas.xmlsoap.org/ws/2004/08/addressing";
 const SOAP_NS: &str = "http://www.w3.org/2003/05/soap-envelope";
+const PSRP_NS: &str = "http://schemas.microsoft.com/powershell";
+const FAULT_NS: &str = "http://schemas.microsoft.com/wbem/wsman/1/wsmanfault";
 
 const ACTION_CREATE: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer/Create";
 const ACTION_DELETE: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer/Delete";
@@ -38,17 +46,43 @@ const ACTION_COMMAND: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/
 const ACTION_RECEIVE: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Receive";
 const ACTION_SIGNAL: &str = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Signal";
 
+const CLIENT_SPNEGO_TOKEN_HDR: &str = "Negotiate YAoGBisGAQUFAqAA";
+const SERVER_SPNEGO_COMPLETE_HDR: &str = "Negotiate oQUwAwoBAA==";
+const SERVER_SPNEGO_CONTINUE_HDR: &str = "Negotiate oQUwAwoBAQ==";
+
+const MOCK_SERVER_LEAF_DER: &[u8] = b"munio-integration-mock-winrm-server-leaf-cert-der-v1";
+
+fn mock_server_pin() -> Result<Sha512Digest, Box<dyn std::error::Error>> {
+    Ok(try_sha512(MOCK_SERVER_LEAF_DER)?)
+}
+
+fn default_obs(cert_pin: Sha512Digest) -> WinRmTransportObservation {
+    WinRmTransportObservation {
+        tls_version: TlsVersion::Tls13,
+        tls_named_group: String::from("X25519MLKEM768"),
+        server_cert_sha512: Some(cert_pin),
+        server_cert_binding: Some(ServerCertBindingMaterial::Der {
+            cert_der: MOCK_SERVER_LEAF_DER.to_vec(),
+            signature_hash: ServerCertSignatureHash::Sha256,
+        }),
+        server_chain_verified: true,
+        server_hostname_verified_for: Some(String::from("win01.corp.example")),
+    }
+}
+
 #[derive(Debug, Clone)]
 enum ScriptedReply {
     Normal,
     InlineRunspaceOpen,
+    SplitRunspaceOpenWithAppPrivateData,
     HttpStatus(u16, Vec<u8>),
     ConnectionLost,
     RawXml(Vec<u8>),
     WrongRelatesTo,
     WrongCommandId,
     WrongPidInOutput,
-    ErrorRecord,
+    ErrorRecordOnlyNoOutput,
+    OutputPlusNonTerminatingErrorAndInfo,
     PipelineFailedState,
     PrematureCommandDone,
     EmptyReceiveLoop,
@@ -66,10 +100,11 @@ struct MockWinRmServer {
     connect_calls: usize,
     close_calls: usize,
     post_calls: usize,
+    command_calls: usize,
     delete_calls: usize,
     signal_calls: usize,
     last_resource_uri: Option<String>,
-    last_auth_header: Option<String>,
+    seen_auth_headers: Vec<Option<String>>,
     captured_commands_clixml: Vec<String>,
     next_conn_id: u64,
     server_obj_id: u64,
@@ -79,6 +114,8 @@ struct MockWinRmServer {
     active_command_id: String,
     step_outputs: VecDeque<String>,
     pending_receive_chunks: VecDeque<(Option<String>, Vec<u8>, bool)>,
+    inject_401_negotiate_once: bool,
+    inject_receive_timeout_once: bool,
     reply_override: ScriptedReply,
     fail_on_action: Option<&'static str>,
     response_frag_size: usize,
@@ -91,10 +128,11 @@ impl MockWinRmServer {
             connect_calls: 0,
             close_calls: 0,
             post_calls: 0,
+            command_calls: 0,
             delete_calls: 0,
             signal_calls: 0,
             last_resource_uri: None,
-            last_auth_header: None,
+            seen_auth_headers: Vec::new(),
             captured_commands_clixml: Vec::new(),
             next_conn_id: 0,
             server_obj_id: 100,
@@ -104,6 +142,8 @@ impl MockWinRmServer {
             active_command_id: String::from("CMD-MOCK-0001"),
             step_outputs: VecDeque::new(),
             pending_receive_chunks: VecDeque::new(),
+            inject_401_negotiate_once: false,
+            inject_receive_timeout_once: false,
             reply_override: ScriptedReply::Normal,
             fail_on_action: None,
             response_frag_size: 48,
@@ -125,7 +165,7 @@ impl MockWinRmServer {
         Ok(wire)
     }
 
-    fn build_open_pool_wire(&mut self) -> Result<Vec<u8>, WinRmError> {
+    fn build_open_pool_wire_messages(&mut self) -> Result<[Vec<u8>; 3], WinRmError> {
         let cap = PsrpMessage {
             destination: PSRP_DESTINATION_CLIENT,
             message_type: PSRP_MSG_SESSION_CAPABILITY,
@@ -133,6 +173,15 @@ impl MockWinRmServer {
             pid: [0u8; 16],
             data_xml: String::from(
                 "<Obj RefId=\"0\"><MS><Version N=\"protocolversion\">2.3</Version></MS></Obj>",
+            ),
+        };
+        let app_private = PsrpMessage {
+            destination: PSRP_DESTINATION_CLIENT,
+            message_type: PSRP_MSG_APPLICATION_PRIVATE_DATA,
+            rpid: self.active_rpid,
+            pid: [0u8; 16],
+            data_xml: String::from(
+                "<Obj RefId=\"0\"><MS><S N=\"PSVersionTable\">5.1</S></MS></Obj>",
             ),
         };
         let opened = PsrpMessage {
@@ -144,9 +193,11 @@ impl MockWinRmServer {
                 "<Obj RefId=\"0\"><MS><I32 N=\"RunspaceState\">2</I32></MS></Obj>",
             ),
         };
-        let mut wire = self.encode_psrp_fragments(&cap)?;
-        wire.extend_from_slice(&self.encode_psrp_fragments(&opened)?);
-        Ok(wire)
+        Ok([
+            self.encode_psrp_fragments(&cap)?,
+            self.encode_psrp_fragments(&app_private)?,
+            self.encode_psrp_fragments(&opened)?,
+        ])
     }
 
     fn parse_client_psrp_messages(b64: &str) -> Result<Vec<PsrpMessage>, WinRmError> {
@@ -178,7 +229,7 @@ impl MockWinRmServer {
     fn make_response_envelope(relates_to: &str, body_inner: &str) -> Vec<u8> {
         format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
-<s:Envelope xmlns:s=\"{SOAP_NS}\" xmlns:a=\"{ADDRESSING_NS}\" xmlns:w=\"{WSMAN_NS}\" xmlns:rsp=\"{SHELL_NS}\">\
+<s:Envelope xmlns:s=\"{SOAP_NS}\" xmlns:a=\"{ADDRESSING_NS}\" xmlns:w=\"{WSMAN_NS}\" xmlns:rsp=\"{SHELL_NS}\" xmlns:p=\"{PSRP_NS}\" xmlns:f=\"{FAULT_NS}\">\
 <s:Header><a:RelatesTo>{relates_to}</a:RelatesTo></s:Header>\
 <s:Body>{body_inner}</s:Body>\
 </s:Envelope>"
@@ -189,13 +240,6 @@ impl MockWinRmServer {
 
 impl WinRmTransport for MockWinRmServer {
     type Connection = MockConn;
-
-    fn probe_transport(
-        &mut self,
-        _endpoint: &WinRmEndpoint,
-    ) -> Result<WinRmTransportObservation, WinRmError> {
-        Ok(self.live_obs.clone())
-    }
 
     fn connect(
         &mut self,
@@ -225,7 +269,8 @@ impl WinRmTransport for MockWinRmServer {
             return Err(WinRmError::ConnectionLost("connection already closed"));
         }
         self.post_calls += 1;
-        self.last_auth_header = auth_header.map(ToOwned::to_owned);
+        self.seen_auth_headers
+            .push(auth_header.map(ToOwned::to_owned));
 
         let doc = parse_document(soap_xml)?;
         let header = doc
@@ -250,6 +295,33 @@ impl WinRmTransport for MockWinRmServer {
             self.last_resource_uri = Some(res_uri.text.clone());
         }
 
+        if action == ACTION_CREATE && self.inject_401_negotiate_once {
+            self.inject_401_negotiate_once = false;
+            return Ok(WinRmHttpResponse {
+                status_code: 401,
+                www_authenticate: Some(String::from(SERVER_SPNEGO_CONTINUE_HDR)),
+                content_type: None,
+                body: Vec::new(),
+            });
+        }
+
+        if action == ACTION_RECEIVE && self.inject_receive_timeout_once {
+            self.inject_receive_timeout_once = false;
+            let fault_body = format!(
+                "<s:Fault>\
+<s:Code><s:Value>s:Receiver</s:Value><s:Subcode><s:Value>w:TimedOut</s:Value></s:Subcode></s:Code>\
+<s:Reason><s:Text xml:lang=\"en-US\">OperationTimeout</s:Text></s:Reason>\
+<s:Detail><f:WSManFault Code=\"{WSMAN_FAULT_CODE_OPERATION_TIMEDOUT}\" Machine=\"win01.corp.example\"/></s:Detail>\
+</s:Fault>"
+            );
+            return Ok(WinRmHttpResponse {
+                status_code: 500,
+                www_authenticate: None,
+                content_type: Some(String::from("application/soap+xml;charset=UTF-8")),
+                body: Self::make_response_envelope(&message_id, &fault_body),
+            });
+        }
+
         let applies = self.fail_on_action.is_none_or(|target| target == action);
         if applies {
             match &self.reply_override {
@@ -259,7 +331,7 @@ impl WinRmTransport for MockWinRmServer {
                 ScriptedReply::HttpStatus(code, raw) => {
                     return Ok(WinRmHttpResponse {
                         status_code: *code,
-                        www_authenticate: Some(String::from("Negotiate oRswGaADCgEAoxIEEAEAAAB==")),
+                        www_authenticate: Some(String::from(SERVER_SPNEGO_COMPLETE_HDR)),
                         content_type: Some(String::from("application/soap+xml;charset=UTF-8")),
                         body: raw.clone(),
                     });
@@ -267,7 +339,7 @@ impl WinRmTransport for MockWinRmServer {
                 ScriptedReply::RawXml(raw) => {
                     return Ok(WinRmHttpResponse {
                         status_code: 200,
-                        www_authenticate: Some(String::from("Negotiate oRswGaADCgEAoxIEEAEAAAB==")),
+                        www_authenticate: Some(String::from(SERVER_SPNEGO_COMPLETE_HDR)),
                         content_type: Some(String::from("application/soap+xml;charset=UTF-8")),
                         body: raw.clone(),
                     });
@@ -286,7 +358,7 @@ impl WinRmTransport for MockWinRmServer {
             if applies && matches!(self.reply_override, ScriptedReply::MissingMutualAuthHeader) {
                 None
             } else {
-                Some(String::from("Negotiate oRswGaADCgEAoxIEEAEAAAB=="))
+                Some(String::from(SERVER_SPNEGO_COMPLETE_HDR))
             };
 
         match action.as_str() {
@@ -303,18 +375,40 @@ impl WinRmTransport for MockWinRmServer {
                 if let Some(first) = msgs.first() {
                     self.active_rpid = first.rpid;
                 }
-                let open_wire = self.build_open_pool_wire()?;
+                let [cap_wire, app_wire, open_wire] = self.build_open_pool_wire_messages()?;
                 let body_inner = if matches!(self.reply_override, ScriptedReply::InlineRunspaceOpen)
                 {
-                    let b64 = encode_base64_strict(&open_wire);
+                    let mut combined = cap_wire;
+                    combined.extend_from_slice(&app_wire);
+                    combined.extend_from_slice(&open_wire);
+                    let b64 = encode_base64_strict(&combined);
                     format!(
-                        "<rsp:Shell><rsp:ShellId>{}</rsp:ShellId><creationXml>{b64}</creationXml></rsp:Shell>",
+                        "<rsp:Shell><rsp:ShellId>{}</rsp:ShellId><p:creationXml>{b64}</p:creationXml></rsp:Shell>",
+                        self.active_shell_id
+                    )
+                } else if matches!(
+                    self.reply_override,
+                    ScriptedReply::SplitRunspaceOpenWithAppPrivateData
+                ) {
+                    // Deliver SESSION_CAPABILITY, APPLICATION_PRIVATE_DATA, and
+                    // RUNSPACEPOOL_STATE(Opened) across three separate Receive responses.
+                    self.pending_receive_chunks
+                        .push_back((None, cap_wire, false));
+                    self.pending_receive_chunks
+                        .push_back((None, app_wire, false));
+                    self.pending_receive_chunks
+                        .push_back((None, open_wire, false));
+                    format!(
+                        "<rsp:Shell><rsp:ShellId>{}</rsp:ShellId></rsp:Shell>",
                         self.active_shell_id
                     )
                 } else {
                     if !matches!(self.reply_override, ScriptedReply::EmptyReceiveLoop) {
+                        let mut combined = cap_wire;
+                        combined.extend_from_slice(&app_wire);
+                        combined.extend_from_slice(&open_wire);
                         self.pending_receive_chunks
-                            .push_back((None, open_wire, false));
+                            .push_back((None, combined, false));
                     }
                     format!(
                         "<rsp:Shell><rsp:ShellId>{}</rsp:ShellId></rsp:Shell>",
@@ -329,6 +423,7 @@ impl WinRmTransport for MockWinRmServer {
                 })
             }
             ACTION_COMMAND => {
+                self.command_calls += 1;
                 let cmd_line = body
                     .child_by_local("CommandLine")
                     .ok_or(WinRmError::WsMan("missing CommandLine"))?;
@@ -359,7 +454,9 @@ impl WinRmTransport for MockWinRmServer {
                             pid: bad_pid,
                             data_xml: format!(
                                 "<S>{}</S>",
-                                munio_connector_winrm::escape_xml_text(&out_json)?
+                                munio_connector_winrm::escape_xml_text(&encode_psrp_string(
+                                    &out_json
+                                )?)?
                             ),
                         };
                         let wire = self.encode_psrp_fragments(&out_msg)?;
@@ -369,7 +466,7 @@ impl WinRmTransport for MockWinRmServer {
                             true,
                         ));
                     }
-                    ScriptedReply::ErrorRecord => {
+                    ScriptedReply::ErrorRecordOnlyNoOutput => {
                         let err_msg = PsrpMessage {
                             destination: PSRP_DESTINATION_CLIENT,
                             message_type: PSRP_MSG_ERROR_RECORD,
@@ -389,6 +486,60 @@ impl WinRmTransport for MockWinRmServer {
                             ),
                         };
                         let mut wire = self.encode_psrp_fragments(&err_msg)?;
+                        wire.extend_from_slice(&self.encode_psrp_fragments(&done_msg)?);
+                        self.pending_receive_chunks.push_back((
+                            Some(self.active_command_id.clone()),
+                            wire,
+                            true,
+                        ));
+                    }
+                    ScriptedReply::OutputPlusNonTerminatingErrorAndInfo => {
+                        let warn_msg = PsrpMessage {
+                            destination: PSRP_DESTINATION_CLIENT,
+                            message_type: PSRP_MSG_WARNING_RECORD,
+                            rpid: self.active_rpid,
+                            pid: self.active_pid,
+                            data_xml: String::from("<S>reboot pending check</S>"),
+                        };
+                        let info_msg = PsrpMessage {
+                            destination: PSRP_DESTINATION_CLIENT,
+                            message_type: PSRP_MSG_INFORMATION_RECORD,
+                            rpid: self.active_rpid,
+                            pid: self.active_pid,
+                            data_xml: String::from("<S>service restarted</S>"),
+                        };
+                        let err_msg = PsrpMessage {
+                            destination: PSRP_DESTINATION_CLIENT,
+                            message_type: PSRP_MSG_ERROR_RECORD,
+                            rpid: self.active_rpid,
+                            pid: self.active_pid,
+                            data_xml: String::from("<S>non-terminating advisory error</S>"),
+                        };
+                        let out_msg = PsrpMessage {
+                            destination: PSRP_DESTINATION_CLIENT,
+                            message_type: PSRP_MSG_PIPELINE_OUTPUT,
+                            rpid: self.active_rpid,
+                            pid: self.active_pid,
+                            data_xml: format!(
+                                "<S>{}</S>",
+                                munio_connector_winrm::escape_xml_text(&encode_psrp_string(
+                                    &out_json
+                                )?)?
+                            ),
+                        };
+                        let done_msg = PsrpMessage {
+                            destination: PSRP_DESTINATION_CLIENT,
+                            message_type: PSRP_MSG_PIPELINE_STATE,
+                            rpid: self.active_rpid,
+                            pid: self.active_pid,
+                            data_xml: String::from(
+                                "<Obj RefId=\"0\"><MS><I32 N=\"PipelineState\">4</I32></MS></Obj>",
+                            ),
+                        };
+                        let mut wire = self.encode_psrp_fragments(&warn_msg)?;
+                        wire.extend_from_slice(&self.encode_psrp_fragments(&info_msg)?);
+                        wire.extend_from_slice(&self.encode_psrp_fragments(&err_msg)?);
+                        wire.extend_from_slice(&self.encode_psrp_fragments(&out_msg)?);
                         wire.extend_from_slice(&self.encode_psrp_fragments(&done_msg)?);
                         self.pending_receive_chunks.push_back((
                             Some(self.active_command_id.clone()),
@@ -429,7 +580,9 @@ impl WinRmTransport for MockWinRmServer {
                             pid: self.active_pid,
                             data_xml: format!(
                                 "<S>{}</S>",
-                                munio_connector_winrm::escape_xml_text(&out_json)?
+                                munio_connector_winrm::escape_xml_text(&encode_psrp_string(
+                                    &out_json
+                                )?)?
                             ),
                         };
                         let done_msg = PsrpMessage {
@@ -550,6 +703,8 @@ impl WinRmTransport for MockWinRmServer {
 
 struct MockAuthProvider {
     initial_calls: usize,
+    challenge_calls: usize,
+    subsequent_calls: usize,
     mutual_verify_calls: usize,
     last_channel_binding: Option<TlsChannelBinding>,
     return_none_for_krb: bool,
@@ -559,6 +714,8 @@ impl MockAuthProvider {
     const fn new() -> Self {
         Self {
             initial_calls: 0,
+            challenge_calls: 0,
+            subsequent_calls: 0,
             mutual_verify_calls: 0,
             last_channel_binding: None,
             return_none_for_krb: false,
@@ -575,14 +732,14 @@ impl WinRmAuthProvider for MockAuthProvider {
         channel_binding: &TlsChannelBinding,
     ) -> Result<Option<AuthHeader>, WinRmError> {
         self.initial_calls += 1;
-        self.last_channel_binding = Some(*channel_binding);
+        self.last_channel_binding = Some(channel_binding.clone());
         match mechanism {
             WinRmAuthMechanism::KerberosSpnego(_) => {
                 if self.return_none_for_krb {
                     Ok(None)
                 } else {
                     Ok(Some(AuthHeader::new(String::from(
-                        "Negotiate YIIFegYGKwYBBQUCoIIFbjCCBWqgDTALBgkqhkiG9xIBAgK=",
+                        CLIENT_SPNEGO_TOKEN_HDR,
                     ))?))
                 }
             }
@@ -596,6 +753,31 @@ impl WinRmAuthProvider for MockAuthProvider {
         }
     }
 
+    fn step_challenge(
+        &mut self,
+        _mechanism: &WinRmAuthMechanism,
+        _endpoint: &WinRmEndpoint,
+        _credential: &BoundCredential,
+        _channel_binding: &TlsChannelBinding,
+        _server_challenge_token: Option<&[u8]>,
+    ) -> Result<Option<AuthHeader>, WinRmError> {
+        self.challenge_calls += 1;
+        Ok(Some(AuthHeader::new(String::from(
+            CLIENT_SPNEGO_TOKEN_HDR,
+        ))?))
+    }
+
+    fn subsequent_request_header(
+        &mut self,
+        _mechanism: &WinRmAuthMechanism,
+        _endpoint: &WinRmEndpoint,
+        _credential: &BoundCredential,
+        _channel_binding: &TlsChannelBinding,
+    ) -> Result<Option<AuthHeader>, WinRmError> {
+        self.subsequent_calls += 1;
+        Ok(None)
+    }
+
     fn verify_server_mutual_auth(
         &mut self,
         mechanism: &WinRmAuthMechanism,
@@ -605,20 +787,20 @@ impl WinRmAuthProvider for MockAuthProvider {
         if let WinRmAuthMechanism::KerberosSpnego(cfg) = mechanism
             && cfg.require_mutual_auth
         {
-            match www_authenticate {
-                Some(hdr) if hdr.starts_with("Negotiate ") && hdr.len() > 12 => Ok(()),
-                _ => Err(WinRmError::AuthFailed(
-                    "missing or invalid Kerberos mutual auth token",
-                )),
-            }
-        } else {
-            Ok(())
+            let Some(hdr) = www_authenticate else {
+                return Err(WinRmError::AuthFailed(
+                    "missing Kerberos mutual auth header",
+                ));
+            };
+            let _ = validate_server_negotiate_token(hdr)?;
         }
+        Ok(())
     }
 }
 
-fn build_verified_appraisal(
-    cert_pin: Sha512Digest,
+fn build_verified_appraisal_with_pin(
+    cert_pin: Option<Sha512Digest>,
+    observed_cert: Sha512Digest,
     endpoint_str: &str,
 ) -> Result<
     (
@@ -638,7 +820,7 @@ fn build_verified_appraisal(
         ConnectorTransport::WinRmHttps,
         ConnectorCryptoFloor::Tls13HybridPqOrAuthorizedException,
         endpoint_str.to_owned(),
-        Some(cert_pin),
+        cert_pin,
         None,
         None,
         2,
@@ -648,7 +830,7 @@ fn build_verified_appraisal(
         tls_version: Some(TlsVersion::Tls13),
         tls_named_group: Some(String::from("X25519MLKEM768")),
         ssh_kex_algorithm: None,
-        presented_host_identity: Some(cert_pin),
+        presented_host_identity: Some(observed_cert),
     };
     let ctx = TransportAppraisalContext {
         tenant_id: &tenant,
@@ -690,6 +872,20 @@ fn build_verified_appraisal(
     Ok((appraisal, credential, input))
 }
 
+fn build_verified_appraisal(
+    cert_pin: Sha512Digest,
+    endpoint_str: &str,
+) -> Result<
+    (
+        VerifiedTransportAppraisal,
+        BoundCredential,
+        AgentlessStepInput,
+    ),
+    ExecutionError,
+> {
+    build_verified_appraisal_with_pin(Some(cert_pin), cert_pin, endpoint_str)
+}
+
 fn krb_config(
     endpoint_str: &str,
     jea: JeaEndpointPolicy,
@@ -708,17 +904,16 @@ fn krb_config(
 #[test]
 fn kerberos_spnego_jea_full_lifecycle_step_postcondition_and_release()
 -> Result<(), Box<dyn std::error::Error>> {
-    let cert_pin = Sha512Digest::from_bytes([0xAB; 64]);
+    let cert_pin = mock_server_pin()?;
     let (appraisal, credential, input) =
         build_verified_appraisal(cert_pin, "win01.corp.example:5986")?;
     let jea = JeaEndpointPolicy::constrained(String::from("Munio.EndpointObserver"))?;
     let cfg = krb_config("win01.corp.example:5986", jea, DEFAULT_MAX_RECEIVE_ROUNDS)?;
 
-    let mut server = MockWinRmServer::new(WinRmTransportObservation {
-        tls_version: TlsVersion::Tls13,
-        tls_named_group: String::from("X25519MLKEM768"),
-        server_cert_sha512: Some(cert_pin),
-    });
+    let mut server = MockWinRmServer::new(default_obs(cert_pin));
+    server.reply_override = ScriptedReply::SplitRunspaceOpenWithAppPrivateData;
+    server.inject_401_negotiate_once = true;
+    server.inject_receive_timeout_once = true;
     let apply_digest = Sha512Digest::from_bytes([0x31; 64]);
     let verify_digest = Sha512Digest::from_bytes([0x32; 64]);
     server.push_output(format!(
@@ -730,7 +925,7 @@ fn kerberos_spnego_jea_full_lifecycle_step_postcondition_and_release()
         verify_digest.to_hex()
     ));
 
-    let mut connector = WinRmConnector::new(cfg, server, MockAuthProvider::new());
+    let mut connector = WinRmConnector::new(cfg, server, MockAuthProvider::new())?;
     assert_eq!(connector.transport(), ConnectorTransport::WinRmHttps);
     assert_eq!(
         connector.config().endpoint().authority(),
@@ -743,22 +938,38 @@ fn kerberos_spnego_jea_full_lifecycle_step_postcondition_and_release()
     assert_eq!(session.peer_protocol_version(), Some((2, 3)));
     assert_eq!(session.observation().tls_named_group, "X25519MLKEM768");
 
-    let expected_cb = TlsChannelBinding::from_server_cert_sha512(&cert_pin)?;
+    // Standards-defined RFC 5929 §4.1 SHA-256 certificate hash over live leaf DER.
+    let expected_cb = TlsChannelBinding::from_server_cert_der(
+        MOCK_SERVER_LEAF_DER,
+        ServerCertSignatureHash::Sha256,
+    )?;
     assert_eq!(connector.auth_provider().initial_calls, 1);
+    assert_eq!(connector.auth_provider().challenge_calls, 1);
     assert_eq!(connector.auth_provider().mutual_verify_calls, 1);
     assert_eq!(
-        connector.auth_provider().last_channel_binding,
-        Some(expected_cb)
+        connector.auth_provider().last_channel_binding.as_ref(),
+        Some(&expected_cb)
     );
+    assert_eq!(session.channel_binding(), &expected_cb);
     assert_eq!(
         connector.transport_adapter().last_resource_uri.as_deref(),
         Some("http://schemas.microsoft.com/powershell/Munio.EndpointObserver")
+    );
+    // Initial AP-REQ was never replayed on post-Create Receive requests.
+    assert!(
+        connector.transport_adapter().seen_auth_headers[2..]
+            .iter()
+            .all(Option::is_none)
     );
 
     let props = connector.negotiated_properties(&session)?;
     assert_eq!(props.host_endpoint, "win01.corp.example:5986");
     assert_eq!(props.observed.presented_host_identity, Some(cert_pin));
 
+    // Also test idle OperationTimeout during execute_step without resending Command.
+    connector
+        .transport_adapter_mut()
+        .inject_receive_timeout_once = true;
     let step_res = connector.execute_step(&mut session, &input)?;
     assert_eq!(
         step_res,
@@ -766,6 +977,7 @@ fn kerberos_spnego_jea_full_lifecycle_step_postcondition_and_release()
             evidence_digest: apply_digest
         }
     );
+    assert_eq!(connector.transport_adapter().command_calls, 1);
 
     let post_res = connector.verify_postcondition(&mut session, &input)?;
     assert_eq!(
@@ -774,6 +986,7 @@ fn kerberos_spnego_jea_full_lifecycle_step_postcondition_and_release()
             evidence_digest: verify_digest
         }
     );
+    assert_eq!(connector.transport_adapter().command_calls, 2);
 
     assert_eq!(
         connector.transport_adapter().captured_commands_clixml.len(),
@@ -795,8 +1008,69 @@ fn kerberos_spnego_jea_full_lifecycle_step_postcondition_and_release()
 }
 
 #[test]
+fn unpinned_server_requires_verified_chain_and_matching_hostname()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cert_pin = mock_server_pin()?;
+    let (appraisal, credential, _input) =
+        build_verified_appraisal_with_pin(None, cert_pin, "win01.corp.example:5986")?;
+
+    // 1. Unpinned with unverified chain -> UnknownHostIdentity before auth emission.
+    let mut bad_chain_obs = default_obs(cert_pin);
+    bad_chain_obs.server_chain_verified = false;
+    let mut c_bad_chain = WinRmConnector::new(
+        krb_config(
+            "win01.corp.example:5986",
+            JeaEndpointPolicy::default_powershell(),
+            DEFAULT_MAX_RECEIVE_ROUNDS,
+        )?,
+        MockWinRmServer::new(bad_chain_obs),
+        MockAuthProvider::new(),
+    )?;
+    assert!(matches!(
+        c_bad_chain.acquire(&appraisal, &credential),
+        Err(ExecutionError::UnknownHostIdentity)
+    ));
+    assert_eq!(c_bad_chain.auth_provider().initial_calls, 0);
+
+    // 2. Unpinned with wrong hostname -> UnknownHostIdentity before auth emission.
+    let mut bad_host_obs = default_obs(cert_pin);
+    bad_host_obs.server_hostname_verified_for = Some(String::from("other.corp.example"));
+    let mut c_bad_host = WinRmConnector::new(
+        krb_config(
+            "win01.corp.example:5986",
+            JeaEndpointPolicy::default_powershell(),
+            DEFAULT_MAX_RECEIVE_ROUNDS,
+        )?,
+        MockWinRmServer::new(bad_host_obs),
+        MockAuthProvider::new(),
+    )?;
+    assert!(matches!(
+        c_bad_host.acquire(&appraisal, &credential),
+        Err(ExecutionError::UnknownHostIdentity)
+    ));
+    assert_eq!(c_bad_host.auth_provider().initial_calls, 0);
+
+    // 3. Unpinned with verified chain + case-insensitive matching hostname -> succeeds.
+    let mut ok_obs = default_obs(cert_pin);
+    ok_obs.server_hostname_verified_for = Some(String::from("WIN01.CORP.EXAMPLE"));
+    let mut c_ok = WinRmConnector::new(
+        krb_config(
+            "win01.corp.example:5986",
+            JeaEndpointPolicy::default_powershell(),
+            DEFAULT_MAX_RECEIVE_ROUNDS,
+        )?,
+        MockWinRmServer::new(ok_obs),
+        MockAuthProvider::new(),
+    )?;
+    let sess = c_ok.acquire(&appraisal, &credential)?;
+    assert_eq!(sess.pool_state(), RunspacePoolState::Opened);
+    c_ok.release(sess);
+    Ok(())
+}
+
+#[test]
 fn inline_runspace_open_and_client_cert_mtls_binding() -> Result<(), Box<dyn std::error::Error>> {
-    let cert_pin = Sha512Digest::from_bytes([0xAB; 64]);
+    let cert_pin = mock_server_pin()?;
     let (appraisal, credential, _input) =
         build_verified_appraisal(cert_pin, "win01.corp.example:5986")?;
     let ep = WinRmEndpoint::parse("win01.corp.example:5986")?;
@@ -814,12 +1088,8 @@ fn inline_runspace_open_and_client_cert_mtls_binding() -> Result<(), Box<dyn std
         DEFAULT_MAX_RECEIVE_ROUNDS,
         [0x22; 32],
     )?;
-    let server = MockWinRmServer::new(WinRmTransportObservation {
-        tls_version: TlsVersion::Tls13,
-        tls_named_group: String::from("X25519MLKEM768"),
-        server_cert_sha512: Some(cert_pin),
-    });
-    let mut bad_conn = WinRmConnector::new(bad_cfg, server, MockAuthProvider::new());
+    let server = MockWinRmServer::new(default_obs(cert_pin));
+    let mut bad_conn = WinRmConnector::new(bad_cfg, server, MockAuthProvider::new())?;
     let err = bad_conn.acquire(&appraisal, &credential).err();
     assert!(matches!(err, Some(ExecutionError::AuthDenied(_))));
     assert_eq!(bad_conn.transport_adapter().connect_calls, 0);
@@ -838,17 +1108,13 @@ fn inline_runspace_open_and_client_cert_mtls_binding() -> Result<(), Box<dyn std
         DEFAULT_MAX_RECEIVE_ROUNDS,
         [0x33; 32],
     )?;
-    let mut server2 = MockWinRmServer::new(WinRmTransportObservation {
-        tls_version: TlsVersion::Tls13,
-        tls_named_group: String::from("X25519MLKEM768"),
-        server_cert_sha512: Some(cert_pin),
-    });
+    let mut server2 = MockWinRmServer::new(default_obs(cert_pin));
     server2.reply_override = ScriptedReply::InlineRunspaceOpen;
-    let mut ok_conn = WinRmConnector::new(ok_cfg, server2, MockAuthProvider::new());
+    let mut ok_conn = WinRmConnector::new(ok_cfg, server2, MockAuthProvider::new())?;
     let session = ok_conn.acquire(&appraisal, &credential)?;
     assert_eq!(session.pool_state(), RunspacePoolState::Opened);
     assert_eq!(ok_conn.transport_adapter().post_calls, 1); // Only Create, 0 Receive rounds!
-    assert_eq!(ok_conn.transport_adapter().last_auth_header, None);
+    assert_eq!(ok_conn.transport_adapter().seen_auth_headers, vec![None]);
     ok_conn.release(session);
     Ok(())
 }
@@ -856,7 +1122,7 @@ fn inline_runspace_open_and_client_cert_mtls_binding() -> Result<(), Box<dyn std
 #[test]
 fn live_tls_downgrade_and_pin_mismatch_abort_before_auth_emission()
 -> Result<(), Box<dyn std::error::Error>> {
-    let cert_pin = Sha512Digest::from_bytes([0xAB; 64]);
+    let cert_pin = mock_server_pin()?;
     let (appraisal, credential, _input) =
         build_verified_appraisal(cert_pin, "win01.corp.example:5986")?;
 
@@ -866,12 +1132,10 @@ fn live_tls_downgrade_and_pin_mismatch_abort_before_auth_emission()
         JeaEndpointPolicy::default_powershell(),
         DEFAULT_MAX_RECEIVE_ROUNDS,
     )?;
-    let server_a = MockWinRmServer::new(WinRmTransportObservation {
-        tls_version: TlsVersion::Tls12,
-        tls_named_group: String::from("X25519MLKEM768"),
-        server_cert_sha512: Some(cert_pin),
-    });
-    let mut conn_a = WinRmConnector::new(cfg_a, server_a, MockAuthProvider::new());
+    let mut obs_a = default_obs(cert_pin);
+    obs_a.tls_version = TlsVersion::Tls12;
+    let mut conn_a =
+        WinRmConnector::new(cfg_a, MockWinRmServer::new(obs_a), MockAuthProvider::new())?;
     assert!(matches!(
         conn_a.acquire(&appraisal, &credential),
         Err(ExecutionError::CryptoProfileUnavailable {
@@ -888,12 +1152,10 @@ fn live_tls_downgrade_and_pin_mismatch_abort_before_auth_emission()
         JeaEndpointPolicy::default_powershell(),
         DEFAULT_MAX_RECEIVE_ROUNDS,
     )?;
-    let server_b = MockWinRmServer::new(WinRmTransportObservation {
-        tls_version: TlsVersion::Tls13,
-        tls_named_group: String::from("X25519"),
-        server_cert_sha512: Some(cert_pin),
-    });
-    let mut conn_b = WinRmConnector::new(cfg_b, server_b, MockAuthProvider::new());
+    let mut obs_b = default_obs(cert_pin);
+    obs_b.tls_named_group = String::from("X25519");
+    let mut conn_b =
+        WinRmConnector::new(cfg_b, MockWinRmServer::new(obs_b), MockAuthProvider::new())?;
     assert!(matches!(
         conn_b.acquire(&appraisal, &credential),
         Err(ExecutionError::CryptoProfileUnavailable {
@@ -910,12 +1172,10 @@ fn live_tls_downgrade_and_pin_mismatch_abort_before_auth_emission()
         JeaEndpointPolicy::default_powershell(),
         DEFAULT_MAX_RECEIVE_ROUNDS,
     )?;
-    let server_c = MockWinRmServer::new(WinRmTransportObservation {
-        tls_version: TlsVersion::Tls13,
-        tls_named_group: String::from("X25519MLKEM768"),
-        server_cert_sha512: Some(Sha512Digest::from_bytes([0xCD; 64])),
-    });
-    let mut conn_c = WinRmConnector::new(cfg_c, server_c, MockAuthProvider::new());
+    let mut obs_c = default_obs(cert_pin);
+    obs_c.server_cert_sha512 = Some(Sha512Digest::from_bytes([0xCD; 64]));
+    let mut conn_c =
+        WinRmConnector::new(cfg_c, MockWinRmServer::new(obs_c), MockAuthProvider::new())?;
     assert!(matches!(
         conn_c.acquire(&appraisal, &credential),
         Err(ExecutionError::HostKeyMismatch)
@@ -929,24 +1189,39 @@ fn live_tls_downgrade_and_pin_mismatch_abort_before_auth_emission()
         JeaEndpointPolicy::default_powershell(),
         DEFAULT_MAX_RECEIVE_ROUNDS,
     )?;
-    let server_d = MockWinRmServer::new(WinRmTransportObservation {
-        tls_version: TlsVersion::Tls13,
-        tls_named_group: String::from("X25519MLKEM768"),
-        server_cert_sha512: None,
-    });
-    let mut conn_d = WinRmConnector::new(cfg_d, server_d, MockAuthProvider::new());
+    let mut obs_d = default_obs(cert_pin);
+    obs_d.server_cert_sha512 = None;
+    let mut conn_d =
+        WinRmConnector::new(cfg_d, MockWinRmServer::new(obs_d), MockAuthProvider::new())?;
     assert!(matches!(
         conn_d.acquire(&appraisal, &credential),
         Err(ExecutionError::UnknownHostIdentity)
     ));
     assert_eq!(conn_d.auth_provider().initial_calls, 0);
     assert_eq!(conn_d.transport_adapter().close_calls, 1);
+
+    // Case E: Missing RFC 5929 binding material -> UnknownHostIdentity, 0 auth calls.
+    let cfg_e = krb_config(
+        "win01.corp.example:5986",
+        JeaEndpointPolicy::default_powershell(),
+        DEFAULT_MAX_RECEIVE_ROUNDS,
+    )?;
+    let mut obs_e = default_obs(cert_pin);
+    obs_e.server_cert_binding = None;
+    let mut conn_e =
+        WinRmConnector::new(cfg_e, MockWinRmServer::new(obs_e), MockAuthProvider::new())?;
+    assert!(matches!(
+        conn_e.acquire(&appraisal, &credential),
+        Err(ExecutionError::UnknownHostIdentity)
+    ));
+    assert_eq!(conn_e.auth_provider().initial_calls, 0);
+    assert_eq!(conn_e.transport_adapter().close_calls, 1);
     Ok(())
 }
 
 #[test]
 fn reboot_required_and_post_reboot_boot_identity_probe() -> Result<(), Box<dyn std::error::Error>> {
-    let cert_pin = Sha512Digest::from_bytes([0xAB; 64]);
+    let cert_pin = mock_server_pin()?;
     let (appraisal, credential, input) =
         build_verified_appraisal(cert_pin, "win01.corp.example:5986")?;
     let cfg = krb_config(
@@ -958,11 +1233,7 @@ fn reboot_required_and_post_reboot_boot_identity_probe() -> Result<(), Box<dyn s
     let pre_boot = Sha512Digest::from_bytes([0x41; 64]);
     let post_boot = Sha512Digest::from_bytes([0x42; 64]);
 
-    let mut server = MockWinRmServer::new(WinRmTransportObservation {
-        tls_version: TlsVersion::Tls13,
-        tls_named_group: String::from("X25519MLKEM768"),
-        server_cert_sha512: Some(cert_pin),
-    });
+    let mut server = MockWinRmServer::new(default_obs(cert_pin));
     server.push_output(format!(
         "{{\"pre_reboot_boot_digest\":\"{}\",\"status\":\"reboot_required\"}}",
         pre_boot.to_hex()
@@ -972,7 +1243,7 @@ fn reboot_required_and_post_reboot_boot_identity_probe() -> Result<(), Box<dyn s
         post_boot.to_hex()
     ));
 
-    let mut connector = WinRmConnector::new(cfg, server, MockAuthProvider::new());
+    let mut connector = WinRmConnector::new(cfg, server, MockAuthProvider::new())?;
     let mut session = connector.acquire(&appraisal, &credential)?;
     let step_res = connector.execute_step(&mut session, &input)?;
     assert_eq!(
@@ -1005,17 +1276,71 @@ fn reboot_required_and_post_reboot_boot_identity_probe() -> Result<(), Box<dyn s
 }
 
 #[test]
+fn authoritative_output_with_info_and_non_terminating_error_vs_uncertain_connection_lost()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cert_pin = mock_server_pin()?;
+    let (appraisal, credential, input) =
+        build_verified_appraisal(cert_pin, "win01.corp.example:5986")?;
+    let apply_digest = Sha512Digest::from_bytes([0x71; 64]);
+    let verify_digest = Sha512Digest::from_bytes([0x72; 64]);
+    let boot_digest = Sha512Digest::from_bytes([0x73; 64]);
+
+    let mut server = MockWinRmServer::new(default_obs(cert_pin));
+    server.reply_override = ScriptedReply::OutputPlusNonTerminatingErrorAndInfo;
+    server.push_output(format!(
+        "{{\"evidence_digest\":\"{}\",\"status\":\"applied\"}}",
+        apply_digest.to_hex()
+    ));
+    server.push_output(format!(
+        "{{\"evidence_digest\":\"{}\",\"status\":\"verified\"}}",
+        verify_digest.to_hex()
+    ));
+    server.push_output(format!(
+        "{{\"boot_digest\":\"{}\",\"effect_already_applied\":true}}",
+        boot_digest.to_hex()
+    ));
+
+    let mut connector = WinRmConnector::new(
+        krb_config(
+            "win01.corp.example:5986",
+            JeaEndpointPolicy::default_powershell(),
+            DEFAULT_MAX_RECEIVE_ROUNDS,
+        )?,
+        server,
+        MockAuthProvider::new(),
+    )?;
+    let mut sess = connector.acquire(&appraisal, &credential)?;
+    assert_eq!(
+        connector.execute_step(&mut sess, &input)?,
+        ConnectorStepResult::Applied {
+            evidence_digest: apply_digest
+        }
+    );
+    assert_eq!(
+        connector.verify_postcondition(&mut sess, &input)?,
+        PostconditionResult::Verified {
+            evidence_digest: verify_digest
+        }
+    );
+    assert_eq!(
+        connector.probe_boot_identity(&mut sess, &input)?,
+        RebootBootObservation {
+            boot_digest,
+            effect_already_applied: true,
+        }
+    );
+    connector.release(sess);
+    Ok(())
+}
+
+#[test]
 fn mid_flight_connection_lost_and_auth_rejections() -> Result<(), Box<dyn std::error::Error>> {
-    let cert_pin = Sha512Digest::from_bytes([0xAB; 64]);
+    let cert_pin = mock_server_pin()?;
     let (appraisal, credential, input) =
         build_verified_appraisal(cert_pin, "win01.corp.example:5986")?;
 
     // 1. Mid-flight ConnectionLost during execute_step -> ConnectorStepResult::ConnectionLost.
-    let mut server = MockWinRmServer::new(WinRmTransportObservation {
-        tls_version: TlsVersion::Tls13,
-        tls_named_group: String::from("X25519MLKEM768"),
-        server_cert_sha512: Some(cert_pin),
-    });
+    let mut server = MockWinRmServer::new(default_obs(cert_pin));
     server.reply_override = ScriptedReply::ConnectionLost;
     server.fail_on_action = Some(ACTION_COMMAND);
     let mut connector = WinRmConnector::new(
@@ -1026,7 +1351,7 @@ fn mid_flight_connection_lost_and_auth_rejections() -> Result<(), Box<dyn std::e
         )?,
         server,
         MockAuthProvider::new(),
-    );
+    )?;
     let mut session = connector.acquire(&appraisal, &credential)?;
     assert_eq!(
         connector.execute_step(&mut session, &input)?,
@@ -1039,11 +1364,6 @@ fn mid_flight_connection_lost_and_auth_rejections() -> Result<(), Box<dyn std::e
     connector.release(session);
 
     // 2. Kerberos provider emits None -> AuthDenied + close.
-    let server2 = MockWinRmServer::new(WinRmTransportObservation {
-        tls_version: TlsVersion::Tls13,
-        tls_named_group: String::from("X25519MLKEM768"),
-        server_cert_sha512: Some(cert_pin),
-    });
     let mut auth2 = MockAuthProvider::new();
     auth2.return_none_for_krb = true;
     let mut conn2 = WinRmConnector::new(
@@ -1052,9 +1372,9 @@ fn mid_flight_connection_lost_and_auth_rejections() -> Result<(), Box<dyn std::e
             JeaEndpointPolicy::default_powershell(),
             DEFAULT_MAX_RECEIVE_ROUNDS,
         )?,
-        server2,
+        MockWinRmServer::new(default_obs(cert_pin)),
         auth2,
-    );
+    )?;
     assert!(matches!(
         conn2.acquire(&appraisal, &credential),
         Err(ExecutionError::AuthDenied(_))
@@ -1062,11 +1382,7 @@ fn mid_flight_connection_lost_and_auth_rejections() -> Result<(), Box<dyn std::e
     assert_eq!(conn2.transport_adapter().close_calls, 1);
 
     // 3. Missing Kerberos mutual auth header on CreateResponse -> AuthDenied + close.
-    let mut server3 = MockWinRmServer::new(WinRmTransportObservation {
-        tls_version: TlsVersion::Tls13,
-        tls_named_group: String::from("X25519MLKEM768"),
-        server_cert_sha512: Some(cert_pin),
-    });
+    let mut server3 = MockWinRmServer::new(default_obs(cert_pin));
     server3.reply_override = ScriptedReply::MissingMutualAuthHeader;
     let mut conn3 = WinRmConnector::new(
         krb_config(
@@ -1076,19 +1392,15 @@ fn mid_flight_connection_lost_and_auth_rejections() -> Result<(), Box<dyn std::e
         )?,
         server3,
         MockAuthProvider::new(),
-    );
+    )?;
     assert!(matches!(
         conn3.acquire(&appraisal, &credential),
         Err(ExecutionError::AuthDenied(_))
     ));
     assert_eq!(conn3.transport_adapter().close_calls, 1);
 
-    // 4. HTTP 401 -> AuthDenied.
-    let mut server4 = MockWinRmServer::new(WinRmTransportObservation {
-        tls_version: TlsVersion::Tls13,
-        tls_named_group: String::from("X25519MLKEM768"),
-        server_cert_sha512: Some(cert_pin),
-    });
+    // 4. Persistent HTTP 401 -> exhausts MAX_NEGOTIATE_ROUNDS -> AuthDenied.
+    let mut server4 = MockWinRmServer::new(default_obs(cert_pin));
     server4.reply_override = ScriptedReply::HttpStatus(401, Vec::new());
     let mut conn4 = WinRmConnector::new(
         krb_config(
@@ -1098,7 +1410,7 @@ fn mid_flight_connection_lost_and_auth_rejections() -> Result<(), Box<dyn std::e
         )?,
         server4,
         MockAuthProvider::new(),
-    );
+    )?;
     assert!(matches!(
         conn4.acquire(&appraisal, &credential),
         Err(ExecutionError::AuthDenied(_))
@@ -1109,7 +1421,7 @@ fn mid_flight_connection_lost_and_auth_rejections() -> Result<(), Box<dyn std::e
 #[test]
 fn hostile_peer_defenses_dtd_relatesto_pid_command_id_faults_and_round_limits()
 -> Result<(), Box<dyn std::error::Error>> {
-    let cert_pin = Sha512Digest::from_bytes([0xAB; 64]);
+    let cert_pin = mock_server_pin()?;
     let (appraisal, credential, input) =
         build_verified_appraisal(cert_pin, "win01.corp.example:5986")?;
 
@@ -1118,14 +1430,10 @@ fn hostile_peer_defenses_dtd_relatesto_pid_command_id_faults_and_round_limits()
          fail_action: Option<&'static str>,
          max_rounds: usize|
          -> Result<WinRmConnector<MockWinRmServer, MockAuthProvider>, WinRmError> {
-            let mut server = MockWinRmServer::new(WinRmTransportObservation {
-                tls_version: TlsVersion::Tls13,
-                tls_named_group: String::from("X25519MLKEM768"),
-                server_cert_sha512: Some(cert_pin),
-            });
+            let mut server = MockWinRmServer::new(default_obs(cert_pin));
             server.reply_override = reply;
             server.fail_on_action = fail_action;
-            Ok(WinRmConnector::new(
+            WinRmConnector::new(
                 krb_config(
                     "win01.corp.example:5986",
                     JeaEndpointPolicy::default_powershell(),
@@ -1133,7 +1441,7 @@ fn hostile_peer_defenses_dtd_relatesto_pid_command_id_faults_and_round_limits()
                 )?,
                 server,
                 MockAuthProvider::new(),
-            ))
+            )
         };
 
     // 1. DTD/XXE in CreateResponse -> rejected.
@@ -1204,26 +1512,31 @@ fn hostile_peer_defenses_dtd_relatesto_pid_command_id_faults_and_round_limits()
     assert!(c_pid.execute_step(&mut sess, &input).is_err());
     c_pid.release(sess);
 
-    // 7. PSRP ERROR_RECORD -> ConnectorStepResult::Failed & PostconditionResult::Failed & probe Err.
-    let mut c_err = make_connector(ScriptedReply::ErrorRecord, Some(ACTION_COMMAND), 4)?;
+    // 7. PSRP ERROR_RECORD with no authoritative output -> uncertain effect (ConnectionLost) &
+    //    boot probe Err.
+    let mut c_err = make_connector(
+        ScriptedReply::ErrorRecordOnlyNoOutput,
+        Some(ACTION_COMMAND),
+        4,
+    )?;
     let mut sess = c_err.acquire(&appraisal, &credential)?;
     assert_eq!(
         c_err.execute_step(&mut sess, &input)?,
-        ConnectorStepResult::Failed
+        ConnectorStepResult::ConnectionLost
     );
     assert_eq!(
         c_err.verify_postcondition(&mut sess, &input)?,
-        PostconditionResult::Failed
+        PostconditionResult::ConnectionLost
     );
     assert!(c_err.probe_boot_identity(&mut sess, &input).is_err());
     c_err.release(sess);
 
-    // 8. PIPELINE_STATE = Failed -> ConnectorStepResult::Failed.
+    // 8. PIPELINE_STATE = Failed (no authoritative output) -> uncertain effect (ConnectionLost).
     let mut c_pfail = make_connector(ScriptedReply::PipelineFailedState, Some(ACTION_COMMAND), 4)?;
     let mut sess = c_pfail.acquire(&appraisal, &credential)?;
     assert_eq!(
         c_pfail.execute_step(&mut sess, &input)?,
-        ConnectorStepResult::Failed
+        ConnectorStepResult::ConnectionLost
     );
     c_pfail.release(sess);
 
@@ -1246,19 +1559,22 @@ fn hostile_peer_defenses_dtd_relatesto_pid_command_id_faults_and_round_limits()
 fn http11_soap_framing_roundtrip_with_ipv6_endpoint() -> Result<(), Box<dyn std::error::Error>> {
     let ep = WinRmEndpoint::parse("[fd00::5986]:5986")?;
     let body = b"<?xml version=\"1.0\"?><s:Envelope/>".as_slice();
-    let req = encode_http_soap_request(&ep, "/wsman", Some("Negotiate ABC=="), body)?;
+    let req = encode_http_soap_request(&ep, "/wsman", Some(CLIENT_SPNEGO_TOKEN_HDR), body)?;
     let req_str = std::str::from_utf8(&req)?;
     assert!(req_str.starts_with("POST /wsman HTTP/1.1\r\nHost: [fd00::5986]:5986\r\n"));
-    assert!(req_str.contains("Authorization: Negotiate ABC==\r\n"));
+    assert!(req_str.contains(&format!("Authorization: {CLIENT_SPNEGO_TOKEN_HDR}\r\n")));
 
     let raw_resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/soap+xml;charset=UTF-8\r\nWWW-Authenticate: Negotiate XYZ==\r\nContent-Length: {}\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/soap+xml;charset=UTF-8\r\nWWW-Authenticate: {SERVER_SPNEGO_COMPLETE_HDR}\r\nContent-Length: {}\r\n\r\n{}",
         body.len(),
         std::str::from_utf8(body)?
     );
     let parsed = decode_http_soap_response(raw_resp.as_bytes())?;
     assert_eq!(parsed.status_code, 200);
-    assert_eq!(parsed.www_authenticate.as_deref(), Some("Negotiate XYZ=="));
+    assert_eq!(
+        parsed.www_authenticate.as_deref(),
+        Some(SERVER_SPNEGO_COMPLETE_HDR)
+    );
     assert_eq!(parsed.body, body);
     Ok(())
 }

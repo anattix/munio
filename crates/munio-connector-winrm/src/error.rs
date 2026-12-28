@@ -19,7 +19,8 @@ pub enum WinRmError {
     LegacyMechanismRefused(&'static str),
     /// Target failed the TLS 1.3 hybrid-PQ (or bounded exception) cryptographic transport floor.
     TransportFloorRefused(&'static str),
-    /// Remote peer presented no server certificate identity when pinning is required.
+    /// Remote peer failed server certificate authentication (missing certificate, unverified
+    /// chain, or hostname mismatch when unpinned; or missing certificate when pinned).
     UnknownHostIdentity,
     /// Remote peer server certificate SHA-512 digest did not match the enrolled pin.
     HostKeyMismatch,
@@ -35,6 +36,8 @@ pub enum WinRmError {
         code: String,
         /// Bounded sanitized SOAP fault reason text.
         reason: String,
+        /// Optional numeric `f:WSManFault/@Code` extracted from SOAP fault `Detail`.
+        wsman_fault_code: Option<u32>,
     },
     /// `[MS-PSRP]` binary fragment, reassembly, message header, or FSM violation.
     Psrp(&'static str),
@@ -80,6 +83,27 @@ impl WinRmError {
     pub const fn is_connection_lost(&self) -> bool {
         matches!(self, Self::ConnectionLost(_))
     }
+
+    /// Returns `true` if this error represents a recognized WS-Man `OperationTimeout` /
+    /// `TimedOut` SOAP fault (including numeric `f:WSManFault/@Code = 2150858793` / `0x80338029`),
+    /// indicating an idle `Receive` poll elapsed without new data rather than a command failure.
+    #[must_use]
+    pub fn is_wsman_operation_timeout(&self) -> bool {
+        const WSMAN_FAULT_OPERATION_TIMEDOUT: u32 = 2_150_858_793;
+        let Self::SoapFault {
+            code,
+            wsman_fault_code,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        if *wsman_fault_code == Some(WSMAN_FAULT_OPERATION_TIMEDOUT) {
+            return true;
+        }
+        let local = code.rsplit_once(':').map_or(code.as_str(), |(_, l)| l);
+        matches!(local, "TimedOut" | "OperationTimeout")
+    }
 }
 
 impl fmt::Display for WinRmError {
@@ -95,18 +119,23 @@ impl fmt::Display for WinRmError {
             Self::TransportFloorRefused(msg) => {
                 write!(f, "winrm transport floor refused ({LIMIT_WINRM_PQ}): {msg}")
             }
-            Self::UnknownHostIdentity => {
-                f.write_str("winrm unknown host identity (pinned certificate missing)")
-            }
+            Self::UnknownHostIdentity => f.write_str(
+                "winrm unknown host identity (server certificate authentication failed or missing)",
+            ),
             Self::HostKeyMismatch => {
                 f.write_str("winrm host key mismatch (server certificate differs from pin)")
             }
             Self::AuthFailed(msg) => write!(f, "winrm authentication failed: {msg}"),
             Self::Xml(msg) => write!(f, "winrm xml error: {msg}"),
             Self::WsMan(msg) => write!(f, "winrm wsman error: {msg}"),
-            Self::SoapFault { code, reason } => {
-                write!(f, "winrm soap fault ({code}): {reason}")
-            }
+            Self::SoapFault {
+                code,
+                reason,
+                wsman_fault_code,
+            } => match wsman_fault_code {
+                Some(fc) => write!(f, "winrm soap fault ({code}, wsman_code={fc}): {reason}"),
+                None => write!(f, "winrm soap fault ({code}): {reason}"),
+            },
             Self::Psrp(msg) => write!(f, "winrm psrp error: {msg}"),
             Self::Integrity(msg) => write!(f, "winrm integrity error: {msg}"),
             Self::ConnectionLost(msg) => write!(f, "winrm connection lost: {msg}"),
@@ -164,8 +193,10 @@ mod tests {
         let fault = WinRmError::SoapFault {
             code: String::from("s:Receiver"),
             reason: String::from("shell denied"),
+            wsman_fault_code: None,
         };
         assert!(!fault.is_connection_lost());
+        assert!(!fault.is_wsman_operation_timeout());
         assert_eq!(
             fault.to_string(),
             "winrm soap fault (s:Receiver): shell denied"
@@ -173,8 +204,34 @@ mod tests {
         let fault_exec: ExecutionError = fault.into();
         assert_eq!(fault_exec.exit_code(), MunioExitCode::GeneralError);
 
+        let timeout_by_subcode = WinRmError::SoapFault {
+            code: String::from("w:TimedOut"),
+            reason: String::from("operation timed out"),
+            wsman_fault_code: None,
+        };
+        assert!(timeout_by_subcode.is_wsman_operation_timeout());
+
+        let timeout_by_wsman_code = WinRmError::SoapFault {
+            code: String::from("s:Receiver"),
+            reason: String::from("operation timed out"),
+            wsman_fault_code: Some(2_150_858_793),
+        };
+        assert!(timeout_by_wsman_code.is_wsman_operation_timeout());
+        assert_eq!(
+            timeout_by_wsman_code.to_string(),
+            "winrm soap fault (s:Receiver, wsman_code=2150858793): operation timed out"
+        );
+
+        let timeout_by_op = WinRmError::SoapFault {
+            code: String::from("OperationTimeout"),
+            reason: String::from("idle receive"),
+            wsman_fault_code: None,
+        };
+        assert!(timeout_by_op.is_wsman_operation_timeout());
+
         let lost = WinRmError::ConnectionLost("eof");
         assert!(lost.is_connection_lost());
+        assert!(!lost.is_wsman_operation_timeout());
         let lost_exec: ExecutionError = lost.into();
         assert_eq!(lost_exec.exit_code(), MunioExitCode::GeneralError);
 
